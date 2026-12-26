@@ -376,157 +376,6 @@ index 1d1252b..e5c03aa 100644
 +    Vector<String> allowedFilePaths;
 +#endif
  };
-diff --git a/Source/WebKit/Shared/WebBackForwardListItem.cpp b/Source/WebKit/Shared/WebBackForwardListItem.cpp
-index a21607f..28dc597 100644
---- a/Source/WebKit/Shared/WebBackForwardListItem.cpp
-+++ b/Source/WebKit/Shared/WebBackForwardListItem.cpp
-@@ -34,6 +34,7 @@
- #include "WebFrameProxy.h"
- #include "WebProcessPool.h"
- #include "WebProcessProxy.h"
-+#include <wtf/CryptographicallyRandomNumber.h>
- #include <wtf/DebugUtilities.h>
- #include <wtf/URL.h>
- #include <wtf/text/MakeString.h>
-@@ -53,6 +54,9 @@ WebBackForwardListItem::WebBackForwardListItem(Ref<FrameState>&& mainFrameState,
-     , m_navigatedFrameID(navigatedFrameID)
-     , m_pageID(pageID)
-     , m_lastProcessIdentifier(navigatedFrameItem().identifier().processIdentifier())
-+#if PLATFORM(THYLACINE)
-+    , m_isOfLocalPage(URL { url() }.protocolIsFile())
-+#endif
-     , m_browsingContextGroup(browsingContextGroup)
- {
-     auto result = allItems().add(m_identifier, *this);
-@@ -79,6 +83,74 @@ WebBackForwardListItem* WebBackForwardListItem::itemForID(BackForwardItemIdentif
-     return allItems().get(identifier);
- }
- 
-+#if PLATFORM(THYLACINE)
-+bool WebBackForwardListItem::isClosedTo(const WebProcessProxy& process) const
-+{
-+    bool isLocal = process.localPlace().isGiven();
-+    // One may be from the time before the process had its place.
-+    if (belongsTo(process.coreProcessIdentifier()))
-+        return isLocal && !m_isOfLocalPage;
-+    return isLocal || m_isOfLocalPage;
-+}
-+
-+void WebBackForwardListItem::giveTo(const WebProcessProxy& process, const URL& page)
-+{
-+    if (belongsTo(process.coreProcessIdentifier()))
-+        return;
-+    m_processBefore = std::exchange(m_process, process.coreProcessIdentifier());
-+    m_wasOfLocalPage = std::exchange(m_isOfLocalPage, page.protocolIsFile() || process.localPlace().isGiven());
-+    m_isWritten = false;
-+    m_holdsAnotherPage = page != URL { url() };
-+}
-+
-+void WebBackForwardListItem::takeBackFrom(const WebProcessProxy& process)
-+{
-+    if (!belongsTo(process.coreProcessIdentifier()) || m_isWritten || !m_processBefore)
-+        return;
-+    m_process = std::exchange(m_processBefore, std::nullopt);
-+    m_isOfLocalPage = m_wasOfLocalPage;
-+    m_holdsAnotherPage = false;
-+}
-+
-+std::optional<ProcessIdentifier> WebBackForwardListItem::wasShownBy(const WebProcessProxy& process)
-+{
-+    if (!belongsTo(process.coreProcessIdentifier()))
-+        return std::nullopt;
-+    return std::exchange(m_processBefore, std::nullopt);
-+}
-+
-+void WebBackForwardListItem::wasWritten()
-+{
-+    m_isWritten = true;
-+    m_holdsAnotherPage = false;
-+}
-+
-+static int64_t numberOfNoOther()
-+{
-+    return static_cast<int64_t>(cryptographicallyRandomNumber<uint64_t>() >> 1);
-+}
-+
-+Ref<FrameState> WebBackForwardListItem::stateFor(const WebProcessProxy& process, Ref<FrameState>&& state) const
-+{
-+    auto& place = process.localPlace();
-+    URL page { url() };
-+    if (!isClosedTo(process) && !m_holdsAnotherPage && !(place.isGiven() && page.protocolIsFile() && !place.holds(page)))
-+        return WTF::move(state);
-+
-+    // Enough to ask the browser where to go with it. What stood in the forms there is nobody else's, and no document has these numbers.
-+    Ref whereItLeads = FrameState::create();
-+    whereItLeads->urlString = state->urlString;
-+    whereItLeads->originalURLString = state->originalURLString;
-+    whereItLeads->target = state->target;
-+    whereItLeads->frameID = state->frameID;
-+    whereItLeads->itemID = state->itemID;
-+    whereItLeads->frameItemID = state->frameItemID;
-+    whereItLeads->documentSequenceNumber = numberOfNoOther();
-+    whereItLeads->itemSequenceNumber = numberOfNoOther();
-+    return whereItLeads;
-+}
-+#endif
-+
- static const FrameState* NODELETE childItemWithTarget(const FrameState& frameState, const String& target)
- {
-     for (auto& child : frameState.children) {
-diff --git a/Source/WebKit/Shared/WebBackForwardListItem.h b/Source/WebKit/Shared/WebBackForwardListItem.h
-index c3e86cd..171b806 100644
---- a/Source/WebKit/Shared/WebBackForwardListItem.h
-+++ b/Source/WebKit/Shared/WebBackForwardListItem.h
-@@ -44,6 +44,9 @@ class SuspendedPageProxy;
- class WebBackForwardCache;
- class WebBackForwardCacheEntry;
- class WebBackForwardListFrameItem;
-+#if PLATFORM(THYLACINE)
-+class WebProcessProxy;
-+#endif
- 
- class WebBackForwardListItem : public API::ObjectImpl<API::Object::Type::BackForwardListItem>, public CanMakeWeakPtr<WebBackForwardListItem> {
- public:
-@@ -59,6 +62,22 @@ public:
-     WebCore::ProcessIdentifier lastProcessIdentifier() const { return m_lastProcessIdentifier; }
-     void setLastProcessIdentifier(const WebCore::ProcessIdentifier& identifier) { m_lastProcessIdentifier = identifier; }
- 
-+#if PLATFORM(THYLACINE)
-+    // An item belongs to the process that made it, or to the one that the browser has chosen since to show it. Only that one writes it, hears more of it
-+    // than where it leads, and takes it for a part of the document that it shows (HistoryItem::shouldDoSameDocumentNavigationTo): the numbers that say so
-+    // are what a process has written. Between two websites this asks nothing that WebKit does not.
-+    bool belongsTo(WebCore::ProcessIdentifier process) const { return m_process == process; }
-+    bool isClosedTo(const WebProcessProxy&) const;
-+    // The page is what the process will show there: this item's, or another one that takes its place in the list.
-+    void giveTo(const WebProcessProxy&, const URL& page);
-+    // The process did not show it, and wrote nothing.
-+    void takeBackFrom(const WebProcessProxy&);
-+    // Returns whose it was before it was given.
-+    std::optional<WebCore::ProcessIdentifier> wasShownBy(const WebProcessProxy&);
-+    void wasWritten();
-+    Ref<FrameState> stateFor(const WebProcessProxy&, Ref<FrameState>&&) const;
-+#endif
-+
-     BrowsingContextGroup* browsingContextGroup() const { return m_browsingContextGroup.get(); }
- 
-     const FrameState& NODELETE mainFrameState() const;
-@@ -123,6 +142,16 @@ private:
-     URL m_resourceDirectoryURL;
-     const WebPageProxyIdentifier m_pageID;
-     WebCore::ProcessIdentifier m_lastProcessIdentifier;
-+#if PLATFORM(THYLACINE)
-+    // None: from a session before.
-+    std::optional<WebCore::ProcessIdentifier> m_process;
-+    std::optional<WebCore::ProcessIdentifier> m_processBefore;
-+    bool m_isOfLocalPage;
-+    bool m_wasOfLocalPage { false };
-+    bool m_isWritten { false };
-+    // Until the process that it was given to has written it.
-+    bool m_holdsAnotherPage { false };
-+#endif
-     RefPtr<WebBackForwardCacheEntry> m_backForwardCacheEntry;
-     const RefPtr<BrowsingContextGroup> m_browsingContextGroup;
- #if PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)
 diff --git a/Source/WebKit/Shared/WebProcessCreationParameters.h b/Source/WebKit/Shared/WebProcessCreationParameters.h
 index af57b97..b39241c 100644
 --- a/Source/WebKit/Shared/WebProcessCreationParameters.h
@@ -559,10 +408,10 @@ index c85c399..16f2798 100644
      UnixFileDescriptor hostClientFileDescriptor;
 diff --git b/Source/WebKit/Shared/thylacine/KernelCall.h b/Source/WebKit/Shared/thylacine/KernelCall.h
 new file mode 100644
-index 0000000..af1e09f
+index 0000000..9b142ea
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/KernelCall.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,61 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -597,8 +446,6 @@ index 0000000..af1e09f
 +// The calls that libc has no function for. They answer 0, or an error's number as a negative one.
 +static constexpr long mountCall = 14; // path, its length, directory, how
 +static constexpr long chrootCall = 35; // directory
-+static constexpr long unlinkCall = 58; // directory, name, its length, how
-+static constexpr long openCall = 65; // directory, path, its length, how
 +
 +static inline long make(long number, long first, long second = 0, long third = 0, long fourth = 0)
 +{
@@ -621,26 +468,6 @@ index 0000000..af1e09f
 +{
 +    static constexpr long insteadOfWhatIsThere = 1;
 +    return make(mountCall, reinterpret_cast<long>(place), length, directory, insteadOfWhatIsThere);
-+}
-+
-+// libc's openat() and unlinkat() take no other directory than the current one.
-+static inline long takeAwayIn(int directory, const char* name, size_t length, bool isDirectory)
-+{
-+    static constexpr long anEmptyDirectory = 0x200;
-+    return make(unlinkCall, directory, reinterpret_cast<long>(name), length, isDirectory ? anEmptyDirectory : 0);
-+}
-+
-+// What the name stands for itself, also when it is a link. It is not open: neither a pipe nor a device keeps anybody waiting.
-+static inline long findIn(int directory, const char* name, size_t length)
-+{
-+    static constexpr long notOpen = 0x80;
-+    static constexpr long notWhereItLeads = 0x20;
-+    return make(openCall, directory, reinterpret_cast<long>(name), length, notOpen | notWhereItLeads);
-+}
-+
-+static inline long openToRead(int directory)
-+{
-+    return make(openCall, directory, reinterpret_cast<long>("."), 1);
 +}
 +
 +} // namespace WebKit::KernelCall
@@ -1387,7 +1214,7 @@ index 9542d43..c806a38 100644
  
      RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, child, server = WTF::move(socketPair.server)] mutable {
 diff --git a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
-index f5db2f7..50a22a7 100644
+index f5db2f7..aaec7d7 100644
 --- a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
 +++ b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
 @@ -347,6 +347,9 @@ void NetworkProcessProxy::getNetworkProcessConnection(WebProcessProxy& webProces
@@ -1400,362 +1227,54 @@ index f5db2f7..50a22a7 100644
      sendWithAsyncReply(Messages::NetworkProcess::CreateNetworkConnectionToWebProcess { webProcessProxy.coreProcessIdentifier(), webProcessProxy.sessionID(), parameters }, [weakThis = WeakPtr { *this }, reply = WTF::move(reply)](auto&& identifier, auto cookieAcceptPolicy) mutable {
          RefPtr protectedThis = weakThis.get();
          if (!protectedThis) {
-@@ -1964,6 +1967,11 @@ void NetworkProcessProxy::navigateServiceWorkerClient(WebCore::FrameIdentifier f
-     auto process = WebProcessProxy::processForIdentifier(documentIdentifier.processIdentifier());
-     if (!process)
-         return callback({ }, { });
-+#if PLATFORM(THYLACINE)
-+    // No worker belongs to a local page, and an address may be a script.
-+    if (!url.protocolIsInHTTPFamily() || process->localPlace().isGiven())
-+        return callback({ }, { });
-+#endif
-     if (RefPtr frame = WebFrameProxy::webFrame(frameIdentifier))
-         return frame->navigateServiceWorkerClient(documentIdentifier, url, WTF::move(callback));
-     callback({ }, { });
-diff --git a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
-index 097b2e9..b0c1309 100644
---- a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
-+++ b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
-@@ -188,6 +188,9 @@ ProvisionalPageProxy::~ProvisionalPageProxy()
- 
-     if (!m_wasCommitted && m_page) {
-         Ref page = *m_page;
-+#if PLATFORM(THYLACINE)
-+        page->backForwardList().takeBackFrom(process);
-+#endif
-         page->inspectorController().willDestroyProvisionalPage(*this, m_mainFrame->frameID(), protect(m_frameProcess->process())->coreProcessIdentifier());
- 
-         RefPtr dataStore = process->websiteDataStore();
-@@ -345,6 +348,13 @@ void ProvisionalPageProxy::loadRequest(API::Navigation& navigation, WebCore::Res
-     if (navigation.fromItem() && navigation.lockBackForwardList() == WebCore::LockBackForwardList::Yes)
-         navigation.fromItem()->setLastProcessIdentifier(process().coreProcessIdentifier());
- 
-+#if PLATFORM(THYLACINE)
-+    if (RefPtr item = navigation.fromItem(); item && navigation.lockBackForwardList() == WebCore::LockBackForwardList::Yes) {
-+        if (RefPtr page = m_page.get(); page && !item->isClosedTo(page->legacyMainFrameProcess()))
-+            item->giveTo(process(), request.url());
-+    }
-+#endif
-+
-     if (RefPtr page = m_page.get())
-         page->loadRequestWithNavigationShared(protect(process()), m_webPageID, navigation, WTF::move(request), navigation.shouldOpenExternalURLsPolicy(), navigationUpgradeToHTTPSBehavior, userData, shouldTreatAsContinuingLoad, isNavigatingToAppBoundDomain, WTF::move(websitePolicies), existingNetworkResourceLoadIdentifierToResume);
- }
-@@ -386,6 +396,9 @@ void ProvisionalPageProxy::goToBackForwardItem(API::Navigation& navigation, WebB
- 
-     SandboxExtension::Handle sandboxExtensionHandle;
-     URL itemURL { item.url() };
-+#if PLATFORM(THYLACINE)
-+    item.giveTo(process, itemURL);
-+#endif
-     Ref frameState = copyFrameStateForBackForwardNavigation(navigation, item);
-     page->maybeInitializeSandboxExtensionHandle(process, itemURL, item.resourceDirectoryURL(), true, [
-         weakThis = WeakPtr { *this },
-@@ -417,7 +430,14 @@ void ProvisionalPageProxy::goToBackForwardItem(API::Navigation& navigation, WebB
- 
- Ref<FrameState> ProvisionalPageProxy::copyFrameStateForBackForwardNavigation(API::Navigation& navigation, WebBackForwardListItem& item) const
- {
-+#if PLATFORM(THYLACINE)
-+    // The process has the place around the item's own address, so it is the page there that it loads: not a frame in it, which may be a website's. Which
-+    // frame the last page went on in is what that page has said.
-+    UNUSED_PARAM(navigation);
-+    Ref frameItem = item.mainFrameItem();
-+#else
-     Ref frameItem = navigation.targetFrameItem() ? *navigation.targetFrameItem() : item.mainFrameItem();
-+#endif
-     if (RefPtr page = m_page.get()) {
-         if (protect(page->preferences())->useUIProcessForBackForwardItemLoading())
-             return frameItem->copyFrameState();
-@@ -597,6 +617,11 @@ void ProvisionalPageProxy::startURLSchemeTask(IPC::Connection& connection, URLSc
- 
- void ProvisionalPageProxy::backForwardGoToItem(WebCore::BackForwardItemIdentifier identifier, CompletionHandler<void(const WebBackForwardListCounts&)>&& completionHandler)
- {
-+#if PLATFORM(THYLACINE)
-+    if (RefPtr page = m_page.get(); page && page->backForwardList().isClosedTo(identifier, process()))
-+        return completionHandler({ });
-+#endif
-+
-     if (RefPtr page = m_page.get())
-         page->backForwardGoToItemShared(identifier, WTF::move(completionHandler));
-     else
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.cpp b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-index e8bbbf5..b035538 100644
+index e8bbbf5..cbfcca0 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.cpp
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-@@ -804,6 +804,41 @@ static bool messageCheckItemURLs(Ref<FrameState>& frameState, Ref<WebProcessProx
+@@ -804,6 +804,16 @@ static bool messageCheckItemURLs(Ref<FrameState>& frameState, Ref<WebProcessProx
      return true;
  }
  
 +#if PLATFORM(THYLACINE)
-+// Who goes to an item gets the place around it. So its address is one that its process may have shown, whichever way the item came.
-+static bool mayHaveShown(const WebProcessProxy& process, const FrameState& state)
++// Who goes to an item gets the place around it. So its address is one that its process may have read, whichever way the item came.
++static bool namesOwnLocalPage(const WebProcessProxy& process, const FrameState& state)
 +{
-+    return process.localPlace().mayHaveShown(URL { state.urlString }) && process.localPlace().mayHaveShown(URL { state.originalURLString });
-+}
-+
-+bool WebBackForwardList::isClosedTo(BackForwardItemIdentifier identifier, const WebProcessProxy& process)
-+{
-+    RefPtr item = itemForID(identifier);
-+    return !item || item->isClosedTo(process);
-+}
-+
-+void WebBackForwardList::pageCame(WebBackForwardListItem& item, const WebProcessProxy& process)
-+{
-+    auto before = item.wasShownBy(process);
-+    if (!before)
-+        return;
-+    // The other addresses of the same document (pushState) lead to it as before, without a load.
-+    auto number = item.mainFrameState().documentSequenceNumber;
-+    for (auto& entry : m_entries) {
-+        if (entry->belongsTo(*before) && entry->mainFrameState().documentSequenceNumber == number) {
-+            entry->giveTo(process, URL { entry->url() });
-+            entry->wasShownBy(process);
-+        }
-+    }
-+}
-+
-+void WebBackForwardList::takeBackFrom(const WebProcessProxy& process)
-+{
-+    for (auto& entry : m_entries)
-+        entry->takeBackFrom(process);
++    return std::ranges::all_of(std::array { URL { state.urlString }, URL { state.originalURLString } }, [&](auto& url) {
++        return !url.protocolIsFile() || process.localPlace().holds(url);
++    });
 +}
 +#endif
 +
  void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, Ref<FrameState>&& navigatedFrameState, LoadedWebArchive loadedWebArchive)
  {
      Ref process = WebProcessProxy::fromConnection(connection);
-@@ -813,6 +848,15 @@ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, R
+@@ -813,6 +823,10 @@ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, R
  
      if (!messageCheckItemURLs(navigatedFrameState, process))
          return;
 +#if PLATFORM(THYLACINE)
-+    if (!navigatedFrameState->itemID || !navigatedFrameState->frameItemID)
++    if (!namesOwnLocalPage(process, navigatedFrameState))
 +        return;
-+    // What a frame in the page does is written into the page's item, or into a copy of it.
-+    if (RefPtr frame = WebFrameProxy::webFrame(navigatedFrameState->frameID); frame && !frame->isMainFrame()) {
-+        if (RefPtr item = currentItem(); item && item->isClosedTo(process))
-+            return;
-+    }
 +#endif
  
      if (RefPtr targetFrame = WebFrameProxy::webFrame(navigatedFrameState->frameID)) {
          MESSAGE_CHECK(process, targetFrame->page() == m_page.get());
-@@ -827,9 +871,17 @@ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, R
- 
-     if (RefPtr webPageProxy = m_page.get()) {
-         auto navigatedFrameID = navigatedFrameState->frameID;
--        Ref item = WebBackForwardListItem::create(completeFrameStateForNavigation(WTF::move(navigatedFrameState)), webPageProxy->identifier(), navigatedFrameID, protect(webPageProxy->browsingContextGroup()).ptr());
-+        Ref completeState = completeFrameStateForNavigation(WTF::move(navigatedFrameState));
-+#if PLATFORM(THYLACINE)
-+        if (!mayHaveShown(process, completeState))
-+            return;
-+#endif
-+        Ref item = WebBackForwardListItem::create(WTF::move(completeState), webPageProxy->identifier(), navigatedFrameID, protect(webPageProxy->browsingContextGroup()).ptr());
-         item->setResourceDirectoryURL(webPageProxy->currentResourceDirectoryURL());
-         item->setEnhancedSecurity(process->enhancedSecurity());
-+#if PLATFORM(THYLACINE)
-+        item->giveTo(process, URL { item->url() });
-+#endif
-         if (loadedWebArchive == LoadedWebArchive::Yes)
-             item->setDataStoreForWebArchive(protect(process->websiteDataStore()));
-         addItem(WTF::move(item));
-@@ -846,12 +898,22 @@ void WebBackForwardList::backForwardSetChildItem(IPC::Connection& connection, Ba
-     if (!item)
-         return;
- 
-+#if PLATFORM(THYLACINE)
-+    if (item->isClosedTo(process))
-+        return;
-+#endif
-+
-     if (RefPtr frameItem = WebBackForwardListFrameItem::itemForID(item->identifier(), frameItemID))
-         frameItem->setChild(WTF::move(frameState));
- }
- 
--void WebBackForwardList::backForwardClearChildren(BackForwardItemIdentifier itemID, BackForwardFrameItemIdentifier frameItemID)
-+void WebBackForwardList::backForwardClearChildren([[maybe_unused]] IPC::Connection& connection, BackForwardItemIdentifier itemID, BackForwardFrameItemIdentifier frameItemID)
- {
-+#if PLATFORM(THYLACINE)
-+    if (isClosedTo(itemID, WebProcessProxy::fromConnection(connection)))
-+        return;
-+#endif
-+
-     if (RefPtr frameItem = WebBackForwardListFrameItem::itemForID(itemID, frameItemID))
-         frameItem->clearChildren();
- }
-@@ -865,6 +927,10 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
+@@ -865,6 +879,10 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
      // We can safely skip the message check in these cases.
      if (!m_handlingProvisionalMessage && !messageCheckItemURLs(frameState, process))
          return;
 +#if PLATFORM(THYLACINE)
-+    if (!frameState->itemID || isClosedTo(*frameState->itemID, process))
++    if (!namesOwnLocalPage(process, frameState))
 +        return;
 +#endif
  
      RefPtr frameItem = frameState->itemID && frameState->frameItemID ? WebBackForwardListFrameItem::itemForID(*frameState->itemID, *frameState->frameItemID) : nullptr;
      if (!frameItem)
-@@ -877,21 +943,32 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
-     if (RefPtr webPageProxy = m_page.get()) {
-         MESSAGE_CHECK(process, webPageProxy->identifier() == item->pageID() && frameState->itemID == item->identifier());
- 
-+#if PLATFORM(THYLACINE)
-+        if (frameItem == &item->mainFrameItem() && !mayHaveShown(process, frameState))
-+            return;
-+        item->wasWritten();
-+#endif
-+
-         auto oldFrameID = frameItem->frameID();
-         frameItem->updateFrameStatePayload(WTF::move(frameState));
-         auto newFrameID = frameItem->frameID();
- 
-         if (oldFrameID && newFrameID && oldFrameID != newFrameID)
--            updateFrameIdentifier(*oldFrameID, *newFrameID);
-+            updateFrameIdentifier(*oldFrameID, *newFrameID, process.ptr());
- 
-         webPageProxy->updateCanGoBackAndForward();
-     }
- }
- 
--void WebBackForwardList::updateFrameIdentifier(FrameIdentifier oldFrameID, FrameIdentifier newFrameID)
-+void WebBackForwardList::updateFrameIdentifier(FrameIdentifier oldFrameID, FrameIdentifier newFrameID, [[maybe_unused]] const WebProcessProxy* process)
- {
--    for (auto& entry : m_entries)
-+    for (auto& entry : m_entries) {
-+#if PLATFORM(THYLACINE)
-+        if (process && entry->isClosedTo(*process))
-+            continue;
-+#endif
-         entry->updateFrameID(oldFrameID, newFrameID);
-+    }
- }
- 
- void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item, WebCore::FrameIdentifier frameID, Ref<FrameState>&& newFrameState)
-@@ -903,8 +980,13 @@ void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item,
-     targetFrameItem->updateFrameStatePayload(WTF::move(newFrameState));
- }
- 
--void WebBackForwardList::backForwardGoToItem(BackForwardItemIdentifier itemID, CompletionHandler<void(const WebBackForwardListCounts&)>&& completionHandler)
-+void WebBackForwardList::backForwardGoToItem([[maybe_unused]] IPC::Connection& connection, BackForwardItemIdentifier itemID, CompletionHandler<void(const WebBackForwardListCounts&)>&& completionHandler)
- {
-+#if PLATFORM(THYLACINE)
-+    if (isClosedTo(itemID, WebProcessProxy::fromConnection(connection)))
-+        return completionHandler(rawCounts());
-+#endif
-+
-     // On process swap, we tell the previous process to ignore the load, which causes it to restore its current back forward item to its previous
-     // value. Since the load is really going on in a new provisional process, we want to ignore such requests from the committed process.
-     // Any real new load in the committed process would have cleared m_provisionalPage.
-@@ -951,14 +1033,25 @@ void WebBackForwardList::backForwardGoToItemShared(BackForwardItemIdentifier ite
-     completionHandler(rawCounts());
- }
- 
--void WebBackForwardList::backForwardAllItems(FrameIdentifier frameID, CompletionHandler<void(Vector<Ref<FrameState>>&&)>&& completionHandler)
-+// All that the process may know of it.
-+static Ref<FrameState> stateFor([[maybe_unused]] IPC::Connection& connection, WebBackForwardListFrameItem& frameItem)
-+{
-+    Ref state = frameItem.copyFrameStateWithChildren();
-+#if PLATFORM(THYLACINE)
-+    if (RefPtr item = frameItem.backForwardListItem())
-+        return item->stateFor(WebProcessProxy::fromConnection(connection), WTF::move(state));
-+#endif
-+    return state;
-+}
-+
-+void WebBackForwardList::backForwardAllItems(IPC::Connection& connection, FrameIdentifier frameID, CompletionHandler<void(Vector<Ref<FrameState>>&&)>&& completionHandler)
- {
-     auto frameItems = WTF::compactMap(entries(), [frameID](const auto& item) -> RefPtr<WebBackForwardListFrameItem> {
-         return item->mainFrameItem().childItemForFrameID(frameID);
-     });
- 
--    completionHandler(WTF::map(WTF::move(frameItems), [](const auto& frameItem) {
--        return frameItem->copyFrameStateWithChildren();
-+    completionHandler(WTF::map(WTF::move(frameItems), [&](const auto& frameItem) {
-+        return stateFor(connection, frameItem);
-     }));
- }
- 
-@@ -969,8 +1062,8 @@ void WebBackForwardList::backForwardItemAtIndexForWebContent(IPC::Connection& co
-     // FIXME: This should verify that the web process requesting the item hosts the specified frame.
-     if (RefPtr item = itemAtDeltaFromCurrentIndex(delta, AllowSkippingBackForwardItems::No)) {
-         if (RefPtr frameItem = item->mainFrameItem().childItemForFrameID(frameID))
--            return completionHandler(frameItem->copyFrameStateWithChildren());
--        completionHandler(item->copyMainFrameStateWithChildren());
-+            return completionHandler(stateFor(connection, *frameItem));
-+        completionHandler(stateFor(connection, item->mainFrameItem()));
-     } else
-         completionHandler(nullptr);
- }
-diff --git a/Source/WebKit/UIProcess/WebBackForwardList.h b/Source/WebKit/UIProcess/WebBackForwardList.h
-index f1c2a0f..ba2ade2 100644
---- a/Source/WebKit/UIProcess/WebBackForwardList.h
-+++ b/Source/WebKit/UIProcess/WebBackForwardList.h
-@@ -44,6 +44,7 @@ namespace WebKit {
- 
- class FrameState;
- class WebPageProxy;
-+class WebProcessProxy;
- 
- struct BackForwardListState;
- struct WebBackForwardListCounts;
-@@ -103,7 +104,14 @@ public:
-     void backForwardGoToItemShared(WebCore::BackForwardItemIdentifier, CompletionHandler<void(const WebBackForwardListCounts&)>&&);
- 
-     FrameState* findFrameStateInItem(WebCore::BackForwardItemIdentifier, WebCore::FrameIdentifier parentFrameID, WebCore::FrameIdentifier childFrameID, uint64_t childFrameIndex);
--    void updateFrameIdentifier(WebCore::FrameIdentifier oldFrameID, WebCore::FrameIdentifier newFrameID);
-+    // In the items that the process may write, where one asks for it.
-+    void updateFrameIdentifier(WebCore::FrameIdentifier oldFrameID, WebCore::FrameIdentifier newFrameID, const WebProcessProxy* = nullptr);
-+#if PLATFORM(THYLACINE)
-+    // Also for one that is not in this list.
-+    bool isClosedTo(WebCore::BackForwardItemIdentifier, const WebProcessProxy&);
-+    void pageCame(WebBackForwardListItem&, const WebProcessProxy&);
-+    void takeBackFrom(const WebProcessProxy&);
-+#endif
- 
-     void replaceFrameStateForChild(WebBackForwardListItem&, WebCore::FrameIdentifier, Ref<FrameState>&& newFrameState);
- 
-@@ -134,10 +142,10 @@ private:
-     // IPC messages
-     void backForwardAddItem(IPC::Connection&, Ref<FrameState>&&);
-     void backForwardSetChildItem(IPC::Connection&, WebCore::BackForwardFrameItemIdentifier, Ref<FrameState>&&);
--    void backForwardClearChildren(WebCore::BackForwardItemIdentifier, WebCore::BackForwardFrameItemIdentifier);
-+    void backForwardClearChildren(IPC::Connection&, WebCore::BackForwardItemIdentifier, WebCore::BackForwardFrameItemIdentifier);
-     void backForwardUpdateItem(IPC::Connection&, Ref<FrameState>&&);
--    void backForwardGoToItem(WebCore::BackForwardItemIdentifier, CompletionHandler<void(const WebBackForwardListCounts&)>&&);
--    void backForwardAllItems(WebCore::FrameIdentifier, CompletionHandler<void(Vector<Ref<FrameState>>&&)>&&);
-+    void backForwardGoToItem(IPC::Connection&, WebCore::BackForwardItemIdentifier, CompletionHandler<void(const WebBackForwardListCounts&)>&&);
-+    void backForwardAllItems(IPC::Connection&, WebCore::FrameIdentifier, CompletionHandler<void(Vector<Ref<FrameState>>&&)>&&);
-     void backForwardItemAtIndexForWebContent(IPC::Connection&, int32_t index, WebCore::FrameIdentifier, CompletionHandler<void(RefPtr<FrameState>&&)>&&);
-     void backForwardListContainsItem(WebCore::BackForwardItemIdentifier, CompletionHandler<void(bool)>&&);
-     void backForwardListCounts(CompletionHandler<void(WebBackForwardListCounts&&)>&&);
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..106cc5e 100644
+index a3ca585..8400595 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
-@@ -1610,6 +1610,13 @@ void WebPageProxy::swapToProvisionalPage(Ref<ProvisionalPageProxy>&& provisional
-     ASSERT(!m_isClosed);
-     WEBPAGEPROXY_RELEASE_LOG(Loading, "swapToProvisionalPage: newWebPageID=%" PRIu64, provisionalPage->webPageID().toUInt64());
- 
-+#if PLATFORM(THYLACINE)
-+    // What the last page still wanted to do in the history, and what it was to ask for, went with it.
-+    if (m_legacyMainFrameProcess->localPlace().isGiven() || provisionalPage->process().localPlace().isGiven())
-+        m_sessionHistoryTraversalQueue->cancel();
-+    m_leave = std::nullopt;
-+#endif
-+
-     m_legacyMainFrameProcess = provisionalPage->process();
-     m_webPageID = provisionalPage->webPageID();
-     if (RefPtr pageClient = this->pageClient())
-@@ -1774,6 +1781,10 @@ RefPtr<API::Navigation> WebPageProxy::launchProcessForReload()
-         return nullptr;
-     }
- 
-+#if PLATFORM(THYLACINE)
-+    currentItem->giveTo(legacyMainFrameProcess(), URL { currentItem->url() });
-+#endif
-+
-     Ref navigation = m_navigationState->createReloadNavigation(legacyMainFrameProcess().coreProcessIdentifier(), protect(backForwardList().currentItem()));
- 
-     String url = currentURL();
-@@ -2070,6 +2081,17 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+@@ -2070,6 +2070,18 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
      if (!url.protocolIsFile())
          return completionHandler(std::nullopt);
  
@@ -1767,13 +1286,14 @@ index a3ca585..106cc5e 100644
 +        if (process.mayShow(url))
 +            process.willShow(url, resourceDirectoryURL);
 +        addPreviouslyVisitedPath(path);
++        m_localPagesOfBrowser.add(url.string());
 +    }
 +    completionHandler(std::nullopt);
 +#else
  #if !RELEASE_LOG_DISABLED
      auto urlHash = url.isValid() ? WTF::URLHash::hash(url) : 0;
      auto resourceDirectoryURLHash = resourceDirectoryURL.isValid() ? WTF::URLHash::hash(resourceDirectoryURL) : 0;
-@@ -2182,8 +2204,33 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+@@ -2182,8 +2194,21 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
  
      WEBPAGEPROXY_RELEASE_LOG_ERROR(Sandbox, "maybeInitializeSandboxExtensionHandle: unable to create sandbox extension");
      completionHandler(std::nullopt);
@@ -1781,24 +1301,12 @@ index a3ca585..106cc5e 100644
  }
  
 +#if PLATFORM(THYLACINE)
-+void WebPageProxy::giveLeave(const API::Navigation& navigation, const URL& url)
++bool WebPageProxy::mayGoToLocalPage(const WebProcessProxy& process, const API::Navigation& navigation, const URL& url) const
 +{
-+    if (url.protocolIsFile())
-+        m_leave = { navigation.navigationID(), url.string() };
-+    else
-+        m_leave = std::nullopt;
-+}
-+
-+bool WebPageProxy::mayGoToLocalPage(const WebProcessProxy& process, const API::Navigation& navigation, const URL& url)
-+{
-+    // To what it may have read, once to the page that the browser itself has it load now, and to where the history leads: no process puts an address of
-+    // a file there that it may not have read (WebBackForwardList).
-+    if (process.localPlace().holds(url))
++    // To what it may have read, to the very address that the browser has this page load, and to where the history leads: no process puts an address of a
++    // file there that it may not have read (WebBackForwardList).
++    if (process.localPlace().holds(url) || m_localPagesOfBrowser.contains(url.string()))
 +        return true;
-+    if (m_leave && m_leave->first == navigation.navigationID() && m_leave->second == url.string()) {
-+        m_leave = std::nullopt;
-+        return true;
-+    }
 +    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
 +    return item && URL { item->url() } == url;
 +}
@@ -1807,80 +1315,7 @@ index a3ca585..106cc5e 100644
  void WebPageProxy::prepareToLoadWebPage(WebProcessProxy& process, LoadParameters& parameters)
  {
      addPlatformLoadParameters(process, parameters);
-@@ -2233,6 +2280,10 @@ RefPtr<API::Navigation> WebPageProxy::loadRequest(WebCore::ResourceRequest&& req
- 
-     Ref navigation = m_navigationState->createLoadRequestNavigation(legacyMainFrameProcess().coreProcessIdentifier(), ResourceRequest(request), protect(backForwardList().currentItem()));
- 
-+#if PLATFORM(THYLACINE)
-+    giveLeave(navigation, request.url());
-+#endif
-+
-     if (lastNavigationAction)
-         navigation->setLastNavigationAction(*lastNavigationAction);
- 
-@@ -2398,6 +2449,10 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
- 
-     Ref navigation = m_navigationState->createLoadRequestNavigation(legacyMainFrameProcess().coreProcessIdentifier(), ResourceRequest(URL { fileURL }), protect(backForwardList().currentItem()));
- 
-+#if PLATFORM(THYLACINE)
-+    giveLeave(navigation, fileURL);
-+#endif
-+
-     navigation->markRequestAsFromClientInput();
- 
-     if (shouldForceForegroundPriorityForClientNavigation())
-@@ -2668,6 +2723,10 @@ void WebPageProxy::loadAlternateHTML(Ref<WebCore::DataSegment>&& htmlData, const
- 
- void WebPageProxy::stopLoading()
- {
-+#if PLATFORM(THYLACINE)
-+    m_leave = std::nullopt;
-+#endif
-+
-     WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading:");
- 
-     if (!hasRunningProcess()) {
-@@ -2875,6 +2934,12 @@ RefPtr<API::Navigation> WebPageProxy::goToBackForwardItem(WebBackForwardListFram
-         }
-     }
- 
-+#if PLATFORM(THYLACINE)
-+    // A new one goes on with what it is told now.
-+    if (!process->hasCommittedAnyProvisionalLoads())
-+        item->giveTo(process, URL { item->url() });
-+#endif
-+
-     Ref navigation = m_navigationState->createBackForwardNavigation(process->coreProcessIdentifier(), frameItem, protect(backForwardList().currentItem()), frameLoadType);
-     Ref pageLoadState = internals().pageLoadState;
-     auto transaction = pageLoadState->transaction();
-@@ -3015,7 +3080,12 @@ Ref<FrameState> WebPageProxy::copyFrameStateForBackForwardNavigation(WebBackForw
-     };
- 
-     Ref targetFrameItem = frameItemForNavigation();
--    return protect(preferences())->useUIProcessForBackForwardItemLoading() ? targetFrameItem->copyFrameState() : targetFrameItem->copyFrameStateWithChildren();
-+    Ref state = protect(preferences())->useUIProcessForBackForwardItemLoading() ? targetFrameItem->copyFrameState() : targetFrameItem->copyFrameStateWithChildren();
-+#if PLATFORM(THYLACINE)
-+    if (RefPtr item = targetFrameItem->backForwardListItem())
-+        return item->stateFor(processForTheFrameItem(targetFrameItem), WTF::move(state));
-+#endif
-+    return state;
- }
- 
- WebProcessProxy* WebPageProxy::frameProcessForNonCachedBackForwardNavigation(WebBackForwardListFrameItem& frameItem) const
-@@ -5981,6 +6051,12 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
-             frame->takeProvisionalFrame();
-         }
- 
-+#if PLATFORM(THYLACINE)
-+        // Another process gets it with the provisional page.
-+        if (RefPtr item = navigation->reloadItem() ? navigation->reloadItem() : navigation->targetItem(); item && !navigationChangesFrameProcess && frame->isMainFrame() && policyAction == PolicyAction::Use)
-+            item->giveTo(processNavigatingTo, URL { item->url() });
-+#endif
-+
-         if (navigationChangesFrameProcess) {
-             // Make sure the process to be used for the navigation does not get shutDown now due to destroying SuspendedPageProxy or ProvisionalPageProxy objects.
-             auto preventNavigationProcessShutdown = processNavigatingTo->shutdownPreventingScope();
-@@ -6362,6 +6438,12 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
+@@ -6362,6 +6387,12 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
      ASSERT(shouldTreatAsContinuingLoad != ShouldTreatAsContinuingLoad::No);
      navigation.setProcessID(newProcess->coreProcessIdentifier());
  
@@ -1893,92 +1328,28 @@ index a3ca585..106cc5e 100644
      if (navigation.currentRequest().url().protocolIsFile())
          newProcess->addPreviouslyApprovedFileURL(navigation.currentRequest().url());
  
-@@ -8257,6 +8339,14 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
-     m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
- }
- 
-+#if PLATFORM(THYLACINE)
-+// A process has its place before it hears of the page, so an honest one names no other.
-+static bool mayBeAddressOf(const WebProcessProxy& process, const URL& url)
-+{
-+    return !url.protocolIsFile() || process.localPlace().holds(url);
-+}
-+#endif
-+
- void WebPageProxy::didStartProvisionalLoadForFrame(IPC::Connection& connection, FrameIdentifier frameID, FrameInfoData&& frameInfo, ResourceRequest&& request, std::optional<WebCore::NavigationIdentifier> navigationID, URL&& url, URL&& unreachableURL, const UserData& userData, WallTime timestamp)
- {
-     Ref process = WebProcessProxy::fromConnection(connection);
-@@ -8284,6 +8374,10 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
-         return;
-     MESSAGE_CHECK_URL(process, url);
-     MESSAGE_CHECK_URL(process, unreachableURL);
-+#if PLATFORM(THYLACINE)
-+    // A frame may ask in vain for what the page may not read.
-+    MESSAGE_CHECK(process, !frame->isMainFrame() || (mayBeAddressOf(process, url) && mayBeAddressOf(process, unreachableURL)));
-+#endif
- 
-     if (frame->isMainFrame()) {
-         m_pageLoadTiming = nullptr;
-@@ -8489,6 +8583,9 @@ void WebPageProxy::didChangeProvisionalURLForFrameShared(Ref<WebProcessProxy>&&
-         return;
-     MESSAGE_CHECK(process, frame->frameLoadState().state() == FrameLoadState::State::Provisional);
-     MESSAGE_CHECK_URL(process, url);
-+#if PLATFORM(THYLACINE)
-+    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));
-+#endif
- 
-     Ref pageLoadState = internals().pageLoadState;
-     auto transaction = pageLoadState->transaction();
-@@ -8748,6 +8845,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
-             m_mainFrameWebsitePolicies = websitePolicies->copy();
-     }
- 
-+#if PLATFORM(THYLACINE)
-+    // A writer of the history of its own. An honest page has no use for it (WebLocalFrameLoaderClient: useUIProcessForBackForwardItemLoading only).
-+    MESSAGE_CHECK_BASE(!redirectReplaceFrameState, connection);
-+#endif
-     if (redirectReplaceFrameState) {
-         MESSAGE_CHECK_BASE(!frame->isMainFrame(), connection);
-         MESSAGE_CHECK_BASE(redirectReplaceFrameState->children.isEmpty(), connection);
-@@ -8772,6 +8873,17 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8772,6 +8803,20 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
          }
      }
  
 +#if PLATFORM(THYLACINE)
 +    // A process has its place before it is told to load a local page, so an honest one shows no other.
-+    MESSAGE_CHECK(process, mayBeAddressOf(process, request.url()));
++    MESSAGE_CHECK(process, !request.url().protocolIsFile() || process->localPlace().holds(request.url()));
 +    if (frame->isMainFrame()) {
-+        if (!request.url().protocolIsFile())
++        if (request.url().protocolIsFile()) {
++            // It is there. What comes after it in this tab has no leave to go back to it, but by the history.
++            m_localPagesOfBrowser.removeIf([path = LocalPlace::plainPath(request.url())](auto& address) {
++                return LocalPlace::plainPath(URL { address }) == path;
++            });
++        } else
 +            process->willShow(request.url(), { });
-+        if (RefPtr item = navigation ? (navigation->reloadItem() ? navigation->reloadItem() : navigation->targetItem()) : nullptr)
-+            backForwardList().pageCame(*item, process);
 +    }
 +#endif
 +
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -9321,6 +9433,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
-         return;
- 
-     MESSAGE_CHECK_URL(m_legacyMainFrameProcess, url);
-+#if PLATFORM(THYLACINE)
-+    MESSAGE_CHECK(m_legacyMainFrameProcess, !frame->isMainFrame() || mayBeAddressOf(m_legacyMainFrameProcess, url));
-+#endif
- 
-     WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrame: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
- 
-@@ -9378,6 +9493,9 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
-         return;
-     }
- 
-+#if PLATFORM(THYLACINE)
-+    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));
-+#endif
-     MESSAGE_CHECK_URL(process, url);
-     MESSAGE_CHECK(process, url.protocolIsFile() || frame->url().isEmpty() || protocolHostAndPortAreEqual(url, frame->url()));
- 
-@@ -9766,6 +9884,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9766,6 +9811,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      if (frameStateForBackForwardNavigation && navigation)
          navigation->setBackForwardFrameState(WTF::move(frameStateForBackForwardNavigation));
  
@@ -1992,19 +1363,7 @@ index a3ca585..106cc5e 100644
      if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");
  #if PLATFORM(COCOA)
-@@ -10241,6 +10366,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
-         return completionHandler({ });
- 
-     Ref process = WebProcessProxy::fromConnection(connection);
-+#if PLATFORM(THYLACINE)
-+    // A link in a local page may name any file. It leads nowhere, and nobody is ended for it.
-+    if (!mayBeAddressOf(process, request.url()))
-+        return completionHandler({ });
-+#endif
-     MESSAGE_CHECK_COMPLETION(process, frame->page() == this, completionHandler({ }));
-     MESSAGE_CHECK_COMPLETION(process, !frameInfo.webPageProxyID || *frameInfo.webPageProxyID == m_identifier, completionHandler({ }));
-     MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
-@@ -10766,6 +10896,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10766,6 +10818,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
      bool openedBlobURL = request.url().protocolIsBlob();
      Ref process = WebProcessProxy::fromConnection(connection);
  
@@ -2017,7 +1376,7 @@ index a3ca585..106cc5e 100644
      MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), reply(std::nullopt, std::nullopt));
  
-@@ -13033,6 +13169,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
+@@ -13033,6 +13091,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
  
          openPanelResultListener->invalidate();
      };
@@ -2027,7 +1386,7 @@ index a3ca585..106cc5e 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  #endif
-@@ -13172,6 +13311,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
+@@ -13172,6 +13233,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
  
          openPanelResultListener->invalidate();
      };
@@ -2038,64 +1397,34 @@ index a3ca585..106cc5e 100644
  }
  
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
-index 1bfa824..fe0a0d9 100644
+index 1bfa824..8710146 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.h
 +++ b/Source/WebKit/UIProcess/WebPageProxy.h
-@@ -3533,6 +3533,10 @@ private:
+@@ -3533,6 +3533,9 @@ private:
  
      bool checkURLReceivedFromCurrentOrPreviousWebProcess(WebProcessProxy&, const String&);
      bool checkURLReceivedFromCurrentOrPreviousWebProcess(WebProcessProxy&, const URL&);
 +#if PLATFORM(THYLACINE)
-+    void giveLeave(const API::Navigation&, const URL&);
-+    bool mayGoToLocalPage(const WebProcessProxy&, const API::Navigation&, const URL&);
++    bool mayGoToLocalPage(const WebProcessProxy&, const API::Navigation&, const URL&) const;
 +#endif
      void NODELETE willAcquireUniversalFileReadSandboxExtension(WebProcessProxy&);
  
      void handleAutoFillButtonClick(IPC::Connection&, const UserData&);
-@@ -4193,6 +4197,10 @@ private:
+@@ -4193,6 +4196,9 @@ private:
      std::optional<SpellDocumentTag> m_spellDocumentTag;
  
      HashSet<String> m_previouslyVisitedPaths;
 +#if PLATFORM(THYLACINE)
-+    // The browser itself began to load a local page, and the process that shows something else yet has to ask where to go with it. That one may, once.
-+    std::optional<std::pair<WebCore::NavigationIdentifier, String>> m_leave;
++    HashSet<String> m_localPagesOfBrowser;
 +#endif
  
      unsigned m_recentCrashCount { 0 };
  
 diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
-index 3b284fd..91ea029 100644
+index 3b284fd..101a487 100644
 --- a/Source/WebKit/UIProcess/WebProcessPool.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
-@@ -2206,6 +2206,27 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
-     return m_hasUsedSiteIsolation ? 2 : 1;
- }
- 
-+#if PLATFORM(THYLACINE)
-+// Whether the page may be shown by the process that WebKit has chosen for it.
-+static bool mayTakePage(const WebProcessProxy& process, const WebProcessProxy& asking, const WebPageProxy& page, const API::Navigation& navigation)
-+{
-+    auto& url = navigation.currentRequest().url();
-+    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
-+    if (item && item->isClosedTo(process))
-+        return false;
-+    // A Blob's address is what the process wrote that made it. So a local page's process shows one only when it asks for it itself, or had it before.
-+    bool isOwn = item ? item->belongsTo(process.coreProcessIdentifier()) : &process == &asking;
-+    if (!process.mayShow(url, isOwn))
-+        return false;
-+    // A place is as wide as the page's that it was made for. A link below it stays there. What the browser itself asks for gets its own, and so does the
-+    // page that comes after one that could not be loaded.
-+    auto& place = process.localPlace();
-+    if (url.protocolIsFile() && place.isGiven() && ((navigation.isFromAPIClientRequest() && !item) || !process.hasCommittedAnyProvisionalLoads()))
-+        return place.path() == LocalPlace::placeOf(url, item ? item->resourceDirectoryURL() : page.currentResourceDirectoryURL());
-+    return true;
-+}
-+#endif
-+
- void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& frame, const API::Navigation& navigation, const URL& sourceURL, BrowsingContextGroup& browsingContextGroup, WebProcessProxy::IsolatedProcessType isolatedProcessType, const Site& mainFrameSite, ProcessSwapRequestedByClient processSwapRequestedByClient, WebProcessProxy::LockdownMode lockdownMode, EnhancedSecurity enhancedSecurity, LoadedWebArchive loadedWebArchive, const FrameInfoData& frameInfo, Ref<WebsiteDataStore>&& dataStore, CompletionHandler<void(Ref<WebProcessProxy>&&, SuspendedPageProxy*, ASCIILiteral)>&& completionHandler)
- {
-     Site site { navigation.currentRequest().url() };
-@@ -2273,6 +2294,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
+@@ -2273,6 +2273,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
      ASSERT(isolatedProcessType != WebProcessProxy::IsolatedProcessType::Shared);
      auto [process, suspendedPage, reason] = processForNavigationInternal(page, frame, navigation, sourceURL, isolatedProcessType, mainFrameSite, processSwapRequestedByClient, lockdownMode, enhancedSecurity, frameInfo, dataStore.copyRef());
  
@@ -2104,7 +1433,7 @@ index 3b284fd..91ea029 100644
 +    // another directory.
 +    if (isMainFrameNavigation) {
 +        auto& targetURL = navigation.currentRequest().url();
-+        if (!mayTakePage(process, sourceProcess, page, navigation)) {
++        if (!process->mayShow(targetURL)) {
 +            process = createNewWebProcess(dataStore.ptr(), lockdownMode, enhancedSecurity, WebProcessProxy::EnableWebAssemblyDebugger::No, WebProcessProxy::IsPrewarmed::No, CrossOriginMode::Shared, WebKit::jscOptionsForWebProcess(protect(page.preferences())->store(), lockdownMode == WebProcessProxy::LockdownMode::Enabled));
 +            process->setIsolatedProcessType(isolatedProcessType, mainFrameSite);
 +            suspendedPage = nullptr;
@@ -2150,7 +1479,7 @@ index 15b71da..278a909 100644
      ASSERT(!workerInformation);
  
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.h b/Source/WebKit/UIProcess/WebProcessProxy.h
-index 1fe271c..4ff03d5 100644
+index 1fe271c..042e77e 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.h
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.h
 @@ -56,6 +56,9 @@
@@ -2182,7 +1511,7 @@ index 1fe271c..4ff03d5 100644
      void didCommitProvisionalLoad() { m_hasCommittedAnyProvisionalLoads = true; }
 +#if PLATFORM(THYLACINE)
 +    const LocalPlace& localPlace() const { return m_localPlace; }
-+    bool mayShow(const URL& url, bool isOwnBlob = false) const { return m_localPlace.mayShow(url, !m_hasCommittedAnyProvisionalLoads, isOwnBlob); }
++    bool mayShow(const URL& url) const { return m_localPlace.mayShow(url, !m_hasCommittedAnyProvisionalLoads); }
 +    // Before it is told to load the page.
 +    void willShow(const URL&, const URL& directory);
 +#endif
@@ -2215,23 +1544,21 @@ index 28b78d8..a229e16 100644
  
      const Ref<WebURLSchemeHandler> m_urlSchemeHandler;
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-index ea32e36..5bf8bfe 100644
+index ea32e36..416ceaa 100644
 --- a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-@@ -26,6 +26,12 @@
+@@ -26,6 +26,10 @@
  #include "config.h"
  #include "WebsiteDataStore.h"
  
 +#include "EngineProgram.h"
 +#include "KernelCall.h"
-+#include <algorithm>
 +#include <array>
 +#include <atomic>
-+#include <dirent.h>
  #include <errno.h>
  #include <fcntl.h>
  #include <mutex>
-@@ -35,7 +41,12 @@
+@@ -35,7 +39,12 @@
  #include <unistd.h>
  #include <wtf/Assertions.h>
  #include <wtf/FileSystem.h>
@@ -2244,7 +1571,7 @@ index ea32e36..5bf8bfe 100644
  
  namespace WebKit {
  
-@@ -55,28 +66,262 @@ static bool isOursToKeep(const String& directory)
+@@ -55,28 +64,205 @@ static bool isOursToKeep(const String& directory)
      return false;
  }
  
@@ -2330,8 +1657,7 @@ index ea32e36..5bf8bfe 100644
 +    std::call_once(onceFlag, [] {
 +        auto [own, kept, temporary] = prepareLibrary();
 +        library.get() = { WTF::move(own).isolatedCopy(), WTF::move(kept).isolatedCopy(), WTF::move(temporary).isolatedCopy() };
-     });
--    if (!isKept)
++    });
 +    return library;
 +}
 +
@@ -2372,70 +1698,14 @@ index ea32e36..5bf8bfe 100644
 +    return FileSystem::fileSystemRepresentation(FileSystem::pathByAppendingComponent(directory, lockName));
 +}
 +
-+static bool takeAwayIn(int directory, const CString& name, bool isDirectory)
-+{
-+#if OS(THYLACINE)
-+    return !KernelCall::takeAwayIn(directory, name.data(), name.length(), isDirectory);
-+#else
-+    return !unlinkat(directory, name.data(), isDirectory ? AT_REMOVEDIR : 0);
-+#endif
-+}
-+
-+// Null for what is no directory.
-+static DIR* openDirectoryIn(int directory, const CString& name, UnixFileDescriptor& found)
-+{
-+#if OS(THYLACINE)
-+    found = UnixFileDescriptor { static_cast<int>(std::max(-1l, KernelCall::findIn(directory, name.data(), name.length()))), UnixFileDescriptor::Adopt };
-+    int entries = found ? static_cast<int>(std::max(-1l, KernelCall::openToRead(found.value()))) : -1;
-+#else
-+    found = UnixFileDescriptor { openat(directory, name.data(), O_PATH | O_NOFOLLOW | O_CLOEXEC), UnixFileDescriptor::Adopt };
-+    int entries = found ? openat(found.value(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
-+#endif
-+    if (entries < 0)
-+        return nullptr;
-+    auto* opened = fdopendir(entries);
-+    if (!opened)
-+        close(entries);
-+    return opened;
-+}
-+
-+// The network's process of a browser that was killed may live on, and what it runs may be anybody's: it could put a link in the place of all that lies in
-+// a directory that it was given, while this process goes through it. So each name is asked for in the directory that is open, never by a whole path, and
-+// a link is taken away and not followed.
-+static void clearAwayIn(int directory, const CString& name, unsigned depth = 0)
-+{
-+    static constexpr unsigned mostDepth = 64;
-+    static constexpr size_t mostNames = 100'000;
-+    if (takeAwayIn(directory, name, false) || takeAwayIn(directory, name, true) || depth == mostDepth)
-+        return;
-+
-+    UnixFileDescriptor found;
-+    auto* entries = openDirectoryIn(directory, name, found);
-+    if (!entries)
-+        return;
-+    Vector<CString> names;
-+    while (auto* entry = readdir(entries)) {
-+        if (names.size() == mostNames)
-+            break;
-+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, ".."))
-+            names.append(CString { entry->d_name });
-+    }
-+    closedir(entries);
-+
-+    // The lock goes last: when this process is killed half way, the next browser still sees what is left.
-+    if (!depth)
-+        std::ranges::stable_partition(names, [](auto& name) { return strcmp(name.data(), lockName.characters()); });
-+    for (auto& inner : names)
-+        clearAwayIn(found.value(), inner, depth + 1);
-+    takeAwayIn(directory, name, true);
-+}
-+
-+// What a directory of this browser's own, or of the system, holds under the name.
++// The lock goes last: when this process is killed half way, the next browser still sees what is left.
 +static void clearAway(const String& directory)
 +{
-+    UnixFileDescriptor parent { open(FileSystem::fileSystemRepresentation(FileSystem::parentPath(directory)).data(), O_PATH | O_DIRECTORY | O_CLOEXEC), UnixFileDescriptor::Adopt };
-+    if (parent)
-+        clearAwayIn(parent.value(), FileSystem::fileSystemRepresentation(FileSystem::pathFileName(directory)));
++    for (auto& name : FileSystem::listDirectory(directory)) {
++        if (name != lockName)
++            FileSystem::deleteNonEmptyDirectory(FileSystem::pathByAppendingComponent(directory, name));
++    }
++    FileSystem::deleteNonEmptyDirectory(directory);
 +}
 +
 +// A browser holds the lock in its directory for as long as it lives, so one whose lock can be had is of a browser that was killed, and nobody else
@@ -2483,11 +1753,10 @@ index ea32e36..5bf8bfe 100644
 +    auto& directory = currentTemporaryDirectory();
 +    if (!directory.given.isNull())
 +        return directory.given;
-+    // Beside the stores it is the browser's own, so what the last one could not clean up goes now, and a network's process that is still there keeps
-+    // what it had and has no name for the new one.
++    // Beside the stores it is the browser's own, so what the last one could not clean up goes now.
 +    if (auto& temporary = library().temporary; !temporary.isEmpty()) {
 +        directory = { temporary, temporary };
-+        clearAway(temporary);
++        FileSystem::deleteNonEmptyDirectory(temporary);
 +        mkdir(FileSystem::fileSystemRepresentation(temporary).data(), S_IRWXU);
 +        return temporary;
 +    }
@@ -2507,7 +1776,8 @@ index ea32e36..5bf8bfe 100644
 +    static constexpr std::array names { "AlternativeServices"_s, "CacheStorage"_s, "HSTS"_s, "WebKitCache"_s, "cookies"_s, "indexeddb"_s, "itp"_s, "local"_s, "resourcemonitorthrottler"_s, "serviceworkers"_s, "storage"_s };
 +    return std::ranges::any_of(names, [&](auto known) {
 +        return name == known;
-+    });
+     });
+-    if (!isKept)
 +}
 +
 +static String inStore(const String& base, ASCIILiteral place, const String& name)
@@ -2522,7 +1792,7 @@ index ea32e36..5bf8bfe 100644
  }
  
  void WebsiteDataStore::platformInitialize()
-@@ -89,12 +334,12 @@ void WebsiteDataStore::platformDestroy()
+@@ -89,12 +275,12 @@ void WebsiteDataStore::platformDestroy()
  
  String WebsiteDataStore::cacheDirectoryFileSystemRepresentation(const String& directoryName, const String& baseCacheDirectory, ShouldCreateDirectory)
  {
@@ -2538,7 +1808,7 @@ index ea32e36..5bf8bfe 100644
  
  String WebsiteDataStore::defaultCookieStorageFile(const String& baseDataDirectory)
 diff --git a/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp b/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp
-index 076d3c4..92cf077 100644
+index 076d3c4..7357c69 100644
 --- a/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp
 +++ b/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp
 @@ -36,11 +36,22 @@
@@ -2555,7 +1825,7 @@ index 076d3c4..92cf077 100644
  void WebPageProxy::platformInitialize()
  {
 +#if PLATFORM(THYLACINE)
-+    Ref<WebURLSchemeHandler> reader = LocalFileReader::singleton();
++    Ref<WebURLSchemeHandler> reader = LocalFileReader::create();
 +    m_urlSchemeHandlersByScheme.add("file"_s, reader);
 +    internals().urlSchemeHandlersByIdentifier.add(reader->identifier(), reader);
 +#else
@@ -2566,10 +1836,10 @@ index 076d3c4..92cf077 100644
  #if USE(LIBWPE)
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
 new file mode 100644
-index 0000000..dc97388
+index 0000000..8aef9b4
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,169 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -2605,7 +1875,6 @@ index 0000000..dc97388
 +#include "WebPageProxy.h"
 +#include "WebProcessProxy.h"
 +#include "WebURLSchemeTask.h"
-+#include <WebCore/FormData.h>
 +#include <WebCore/MIMETypeRegistry.h>
 +#include <WebCore/ResourceError.h>
 +#include <WebCore/ResourceResponse.h>
@@ -2675,77 +1944,27 @@ index 0000000..dc97388
 +    task.didComplete({ });
 +}
 +
-+LocalFileReader& LocalFileReader::singleton()
-+{
-+    static NeverDestroyed<Ref<LocalFileReader>> reader { adoptRef(*new LocalFileReader) };
-+    return reader->get();
-+}
-+
-+// What this process keeps for a question, and about what goes back with the answer: the address and what the page wrote beside it, and all that is kept
-+// around them.
-+static size_t weightOf(const ResourceRequest& request)
-+{
-+    static constexpr size_t smallest = 1 * KB;
-+    size_t weight = smallest + request.url().string().sizeInBytes();
-+    for (auto& field : request.httpHeaderFields())
-+        weight += field.key.sizeInBytes() + field.value.sizeInBytes();
-+    if (RefPtr body = request.httpBody()) {
-+        for (auto& element : body->elements()) {
-+            auto* data = std::get_if<Vector<uint8_t>>(&element.data);
-+            weight += smallest + (data ? data->size() : 0);
-+        }
-+    }
-+    return weight;
-+}
-+
-+void LocalFileReader::lighten(Weights& weights, ProcessIdentifier process, size_t weight)
-+{
-+    if (auto entry = weights.find(process); !(entry->value -= weight))
-+        weights.remove(entry);
-+}
-+
 +void LocalFileReader::platformStartTask(WebPageProxy&, WebURLSchemeTask& task)
 +{
-+    // Room for tens of thousands, which no honest page asks at once.
-+    static constexpr size_t mostWaiting = 64 * MB;
++    // The path that is asked about is the one that is opened. An honest page never has this many questions waiting.
++    static constexpr size_t mostQuestions = 10'000;
 +    auto request = task.request();
++    auto path = LocalPlace::plainPath(request.url());
 +    Ref process = task.process();
-+    auto weight = weightOf(request);
-+    if (m_waiting.get(process->coreProcessIdentifier()) + weight > mostWaiting) {
-+        Ref { task }->didComplete(cannotShowURLError(request));
-+        MESSAGE_CHECK_BASE(false, process->connection());
++    if (!process->localPlace().holds(path) || isInLibrary(path) || m_questions.size() >= mostQuestions) {
++        task.didComplete(cannotShowURLError(request));
 +        return;
 +    }
 +
-+    // The path that is asked about is the one that is opened. A question with another one waits like all others: its answer has a weight too.
-+    auto path = LocalPlace::plainPath(request.url());
-+    if (!process->localPlace().holds(path) || isInLibrary(path))
-+        path = { };
-+    m_waiting.add(process->coreProcessIdentifier(), 0).iterator->value += weight;
-+    m_questions.append({ task, WTF::move(path), weight });
++    m_questions.append({ task, WTF::move(path) });
 +    readNext();
 +}
 +
 +void LocalFileReader::platformStopTask(WebPageProxy&, WebURLSchemeTask& task)
 +{
 +    m_questions.removeAllMatching([&](auto& question) {
-+        if (question.task.ptr() != &task)
-+            return false;
-+        lighten(m_waiting, task.process().coreProcessIdentifier(), question.weight);
-+        return true;
++        return question.task.ptr() == &task;
 +    });
-+}
-+
-+void LocalFileReader::wasSent(WebProcessProxy& process, size_t weight)
-+{
-+    auto identifier = process.coreProcessIdentifier();
-+    m_underWay.add(identifier, 0).iterator->value += weight;
-+    // It answers this one after it has received what was sent before, also while it waits for a file itself, and when it is gone the answer comes from
-+    // here.
-+    process.sendWithAsyncReply(Messages::AuxiliaryProcess::HasReceived(), [protectedThis = Ref { *this }, identifier, weight] {
-+        lighten(protectedThis->m_underWay, identifier, weight);
-+        protectedThis->readNext();
-+    }, 0, IPC::SendOption::DispatchMessageEvenWhenWaitingForSyncReply);
 +}
 +
 +void LocalFileReader::readNext()
@@ -2761,32 +1980,29 @@ index 0000000..dc97388
 +        return;
 +
 +    m_isReading = true;
-+    auto [task, path, weight] = WTF::move(*next);
++    auto [task, path] = WTF::move(*next);
 +    m_questions.remove(next);
-+    lighten(m_waiting, task->process().coreProcessIdentifier(), weight);
-+    if (path.isNull()) {
-+        // Not at once: many of them would make this process do nothing else.
-+        RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, task = WTF::move(task), weight] {
-+            Ref process = task->process();
-+            task->didComplete(cannotShowURLError(task->request()));
-+            protectedThis->m_isReading = false;
-+            protectedThis->wasSent(process, weight);
-+            protectedThis->readNext();
-+        });
-+        return;
-+    }
 +    // A page's process may not take more than a few hundred megabytes anyway. What it waits for goes there in one message, and this process makes
 +    // that one from copies of its own.
 +    size_t longest = task->isSync() ? 16 * MB : 256 * MB;
 +    static NeverDestroyed<Ref<WorkQueue>> queue { WorkQueue::create("WebKit: local files"_s) };
-+    queue.get()->dispatch([protectedThis = Ref { *this }, task = WTF::move(task), path = WTF::move(path).isolatedCopy(), weight, longest] mutable {
++    queue.get()->dispatch([protectedThis = Ref { *this }, task = WTF::move(task), path = WTF::move(path).isolatedCopy(), longest] mutable {
 +        auto content = readRegularFile(path, longest);
-+        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), task = WTF::move(task), path = WTF::move(path).isolatedCopy(), content = WTF::move(content), weight] mutable {
-+            auto length = weight + (content ? content->size() : 0);
++        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), task = WTF::move(task), path = WTF::move(path).isolatedCopy(), content = WTF::move(content)] mutable {
++            auto length = content ? content->size() : 0;
 +            Ref process = task->process();
 +            answer(task, path, WTF::move(content));
 +            protectedThis->m_isReading = false;
-+            protectedThis->wasSent(process, length);
++            auto identifier = process->coreProcessIdentifier();
++            if (length)
++                protectedThis->m_underWay.add(identifier, 0).iterator->value += length;
++            // It answers this one after it has received what was sent before, also while it waits for a file itself, and when it is gone the
++            // answer comes from here.
++            process->sendWithAsyncReply(Messages::AuxiliaryProcess::HasReceived(), [protectedThis, identifier, length] {
++                if (auto underWay = protectedThis->m_underWay.find(identifier); length && !(underWay->value -= length))
++                    protectedThis->m_underWay.remove(underWay);
++                protectedThis->readNext();
++            }, 0, IPC::SendOption::DispatchMessageEvenWhenWaitingForSyncReply);
 +            protectedThis->readNext();
 +        });
 +    });
@@ -2795,10 +2011,10 @@ index 0000000..dc97388
 +} // namespace WebKit
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h
 new file mode 100644
-index 0000000..650d02e
+index 0000000..4a78b02
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,59 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -2838,8 +2054,7 @@ index 0000000..650d02e
 +// so nobody else can.
 +class LocalFileReader final : public WebURLSchemeHandler {
 +public:
-+    // One for all pages: what is bounded is what a process may have this one keep, and two pages may have one process.
-+    static LocalFileReader& singleton();
++    static Ref<LocalFileReader> create() { return adoptRef(*new LocalFileReader); }
 +
 +private:
 +    LocalFileReader() = default;
@@ -2848,31 +2063,23 @@ index 0000000..650d02e
 +    void platformStopTask(WebPageProxy&, WebURLSchemeTask&) final;
 +    void readNext();
 +
-+    // In bytes.
-+    using Weights = HashMap<WebCore::ProcessIdentifier, size_t>;
-+    static void lighten(Weights&, WebCore::ProcessIdentifier, size_t);
-+    void wasSent(WebProcessProxy&, size_t);
-+
 +    struct Question {
 +        Ref<WebURLSchemeTask> task;
-+        // Null for what is not read.
 +        String path;
-+        size_t weight;
 +    };
 +    Deque<Question> m_questions;
-+    Weights m_waiting;
-+    // What was sent to a process and not received there yet. One that asks and never looks at an answer would fill the memory otherwise.
-+    Weights m_underWay;
++    // What was sent to a process and not received there yet, in bytes. One that asks and never looks at an answer would fill the memory otherwise.
++    HashMap<WebCore::ProcessIdentifier, size_t> m_underWay;
 +    bool m_isReading { false };
 +};
 +
 +} // namespace WebKit
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
 new file mode 100644
-index 0000000..95c8c92
+index 0000000..00039d6
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,94 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -2919,7 +2126,7 @@ index 0000000..95c8c92
 +    return path.startsWith('/') ? path : String { };
 +}
 +
-+// What about: shows was made in the process that goes there. The Blobs of a local page and of one without an origin are "file:" and "null".
++// What about: shows was made in the process that goes there. A Blob's address says who made it: a local page and one without an origin are "file:" and "null".
 +static bool isFromElsewhere(const URL& url)
 +{
 +    if (url.protocolIsBlob())
@@ -2927,43 +2134,30 @@ index 0000000..95c8c92
 +    return !url.isEmpty() && !url.protocolIsFile() && !url.protocolIsAbout();
 +}
 +
-+bool LocalPlace::mayShow(const URL& url, bool isFresh, bool isOwnBlob) const
++bool LocalPlace::mayShow(const URL& url, bool isFresh) const
 +{
-+    if (isFromElsewhere(url) || (url.protocolIsBlob() && !isOwnBlob))
-+        return !isGiven();
++    if (isFromElsewhere(url))
++        return m_place.isNull();
 +    if (!url.protocolIsFile())
 +        return true;
-+    return isGiven() ? holds(url) : isFresh && !m_hasWebsite;
-+}
-+
-+bool LocalPlace::mayHaveShown(const URL& url) const
-+{
-+    if (url.protocolIsFile())
-+        return holds(url);
-+    return !isGiven() || !isFromElsewhere(url);
++    return m_place.isNull() ? isFresh && !m_hasWebsite : holds(url);
 +}
 +
 +void LocalPlace::willShow(const URL& page, const URL& directory)
 +{
-+    // Nobody knows whose Blob it is that a process without a place shows.
-+    if (isFromElsewhere(page) || (page.protocolIsBlob() && !isGiven()))
++    if (isFromElsewhere(page))
 +        return willRunWebsite();
-+    if (page.protocolIsFile() && !isGiven() && !m_hasWebsite)
-+        m_place = placeOf(page, directory);
-+}
-+
-+String LocalPlace::placeOf(const URL& page, const URL& directory)
-+{
 +    auto path = plainPath(page);
-+    if (path.isNull())
-+        return { };
++    if (path.isNull() || !m_place.isNull() || m_hasWebsite)
++        return;
++
 +    auto place = plainPath(directory);
 +    if (!place.isNull() && !place.endsWith('/'))
 +        place = makeString(place, '/');
 +    // A page that lies in the root itself would have every file beside or below it.
 +    if (place.isNull() || place == "/"_s || !path.startsWith(place))
 +        place = path.left(path.reverseFind('/') + 1);
-+    return place == "/"_s ? path : place;
++    m_place = place == "/"_s ? path : place;
 +}
 +
 +void LocalPlace::willRunWebsite()
@@ -2982,10 +2176,10 @@ index 0000000..95c8c92
 +} // namespace WebKit
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalPlace.h b/Source/WebKit/UIProcess/thylacine/LocalPlace.h
 new file mode 100644
-index 0000000..f4cbcc6
+index 0000000..2367be8
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalPlace.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,58 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3021,25 +2215,18 @@ index 0000000..f4cbcc6
 +// The one place where a page's process may have files read for it (LocalFileReader): the directory of the first local page that the browser had it
 +// load, and what lies below. Only the browser gives it, before the process hears of the page. Nothing that a process says does, nor do WebKit's own
 +// lists of the addresses that a process may name in its messages: those are wider, for the sandbox stands behind them where they come from.
-+// So a website shares its process with no local page. Pages of two directories share one only when a link led from one to the other below the place.
++// So a website shares its process with no local page, and local pages of two directories do not share one either.
 +class LocalPlace {
 +public:
 +    // The path that an address of a file means once ".." and what hides a separator from the address's parser are gone. Null for every other address.
 +    static String plainPath(const URL&);
 +
-+    // The place that a page gets when the browser itself has it loaded. A directory widens it when the page lies in it.
-+    static String placeOf(const URL& page, const URL& directory);
-+
-+    // Whether a process with this place may show the page. A fresh one has shown nothing yet. A Blob's address says only what the process wrote that
-+    // made it, so whether it is this process's own is known to the caller alone.
-+    bool mayShow(const URL&, bool isFresh, bool isOwnBlob = false) const;
-+    // Whether a process with this place says so of a page that it has shown.
-+    bool mayHaveShown(const URL&) const;
-+    // The process is about to be told to load the page.
++    // Whether a process with this place may show the page. A fresh one has shown nothing yet.
++    bool mayShow(const URL&, bool isFresh) const;
++    // The process is about to be told to load the page. A directory widens the place when the page lies in it.
 +    void willShow(const URL& page, const URL& directory);
 +    void willRunWebsite();
 +
-+    bool isGiven() const { return !m_place.isNull(); }
 +    const String& path() const { return m_place; }
 +    bool holds(const String& plainPath) const;
 +    bool holds(const URL& url) const { return holds(plainPath(url)); }
