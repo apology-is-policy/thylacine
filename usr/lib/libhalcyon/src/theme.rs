@@ -400,7 +400,7 @@ const DAYLIGHT_THEME: Theme = Theme {
 /// opaque Argb; the test below pins every one against the scripture.
 #[cfg(feature = "theme-fixture")]
 pub const DAYLIGHT: Theme = DAYLIGHT_THEME;
-#[cfg(not(feature = "theme-fixture"))]
+#[cfg(all(test, not(feature = "theme-fixture")))]
 pub(crate) const DAYLIGHT: Theme = DAYLIGHT_THEME;
 
 /// The built-in theme: the floor no installation can remove, and what the

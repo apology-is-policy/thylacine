@@ -90,6 +90,14 @@ The app never follows a symbolic link on the Mac while it opens a file. It repor
 
 Programs in the guest can lock files in a shared folder, and their locks exclude each other across all sessions. The app keeps these locks itself, and drops them when the folder is no longer shared. A program on the Mac that locks the same file neither sees them nor is seen by them.
 
+### The clock
+
+The guest's clock starts with the Mac's time. While the Mac sleeps, or the machine is stopped, the guest's clock can fall behind. The kernel compares it with the machine's clock chip, which tells the Mac's time, once a minute, and moves it by what the two have come apart. After a sleep that is forward by the time that was missed. When the Mac's own clock was set back, it is back by as much.
+
+A program that waits for a number of seconds waits for the rest of them, whatever the clock does. Most programs that wait for a time of day do the same: they work out the seconds when the wait begins. A program can also give the system the time itself. A Linux program that does so is woken when that time has passed, and a ported C program looks at the clock again within an hour.
+
+A clock that was set by hand or from the network keeps its difference to the Mac's.
+
 ### When the connection is lost
 
 The app starts the machine and ends it, so the tree is normally there for as long as the guest runs. If the connection between the two breaks, the app makes another one, but a mount made over the old one fails from then on. Because each process has its own view of the file tree, copied when the process starts, mounting the tree again in one program would not mend it for the others. A new login obtains a new connection for all of its programs.

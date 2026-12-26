@@ -25,6 +25,7 @@ code:
   - usr/lib/pouch/patches/0083-pouch-names-through-net-dns.patch
   - usr/lib/pouch/patches/0084-pouch-unix-descriptors.patch
   - usr/lib/pouch/patches/0085-pouch-vectors.patch
+  - usr/lib/pouch/patches/0087-pouch-long-waits.patch
   - usr/pouch-hello/hello-sock.h
   - usr/pouch-hello/pouch-hello-dgram.c
   - usr/pouch-hello/pouch-hello-net.c
@@ -288,7 +289,14 @@ and `shutdown` (`EOPNOTSUPP`; a socket closes whole), a destination
   selected on. The guard is code in a PUBLIC header, compiled into the port's
   objects: a port is rebuilt, not relinked, to have it. It says why only where
   fd 2 is a terminal, since fd 2 is routinely another file here.
-- Timeouts are clamped before they are multiplied (0042).
+- **A wait is a count of nanoseconds (0087)**, made of a time in one place, and
+  292 years for what is longer. `SYS_POLL` takes milliseconds in an `int`, so a
+  wait of more than 24.8 days goes to `SYS_NOTE_WAIT`'s poll form, under the
+  mask that the thread has. Until 0087 it ended there (0042), and the caller
+  read the 0 as the end of its own time. The kernel's side is `poll_deadline_at`
+  ([[sub-kernel-poll]]): over a kernel without it such a wait still ends there.
+  `/pouch-hello-poll sleeper` tests none of this: it is the program that sleeps
+  under joey's eyes ([[sub-pouch-thread]]).
 
 ## Names (0083)
 
@@ -463,4 +471,5 @@ the kernel byte-mode SrvConn; [[adt-sockets12-r1]] 2 P1) →
 [[adt-pouchb0-r4]]) → [[chg-2026-09-21-srvconn-two-endpoint-poll]] (0041) →
 [[chg-2026-12-22-handle-table-grows]] (0074) → B-3k's internet sockets (0079)
 → [[chg-2026-12-25-a-socket-is-a-descriptor]] (0084) →
-[[chg-2026-12-25-one-call-for-several-buffers]] (0085).
+[[chg-2026-12-25-one-call-for-several-buffers]] (0085) → the long waits of
+`select` and `ppoll` (0087).

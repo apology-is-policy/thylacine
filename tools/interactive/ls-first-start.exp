@@ -1,6 +1,7 @@
 #!/usr/bin/expect -f
 # ls-first-start -- a system that was copied without an owner gets one at its first start
-# (docs/FIRST-START.md). Needs an image baked with FIRST_START=y.
+# (docs/FIRST-START.md). Needs an image baked with FIRST_START=y
+# (tools/build.sh kernel --config people).
 #
 #   boot 1  no login is offered: /bin/founding asks. Answers that will not do are asked for
 #           again. The phrase is shown, and the power is cut before a word of it was given.
@@ -21,7 +22,7 @@ set ::env(THYLACINE_ACCEL) hvf
 
 source [file join [file dirname [info script]] lib.exp]
 
-lc_require_image {shell noowner}
+lc_require_image {noowner}
 
 # The longest name that is taken, with every kind of character: the kernel holds the names of the
 # user's services to a length, and a name that is too long for one founds a system nobody can use.
@@ -130,6 +131,9 @@ foreach f {identity.db clearance.db system-wrap system-recovery-wrap} {
 }
 lc_disk "a founding broke off, and what it left may not be read" {*}$more
 file delete $left
+# The screen was looked at. With a graphical session in the image a login ends in a shell only on a
+# machine without a display.
+if {[lc_pool_has SESSION]} { set ::env(THYLACINE_DISPLAY) console }
 lc_boot
 must_ask "boot 2"
 name_and_passphrase "boot 2"
