@@ -244,9 +244,11 @@ ASSERT((_kernel_end - _kernel_start)
 /* A floor 256 KiB under that line. Every test static grows the image, and the
  * sanitizer's build runs rarely, so the line above is met late, by every build
  * at once. Failing here leaves room to move large test statics to the heap
- * (test_scratch, kernel/test/test.h). */
+ * (test_scratch, kernel/test/test.h). tools/build.sh says after each link how
+ * far it is. */
+KERNEL_WINDOW_FLOOR = 0x40000;
 ASSERT((_kernel_end - _kernel_start)
-       + (KERNEL_LOAD_PA & (KERNEL_WINDOW - 1)) + 0x40000 <= KERNEL_WINDOW,
+       + (KERNEL_LOAD_PA & (KERNEL_WINDOW - 1)) + KERNEL_WINDOW_FLOOR <= KERNEL_WINDOW,
        "Kernel image + firmware reservation within 256 KiB of the end of the kernel's window: move large test statics to the heap (test_scratch in kernel/test/test.h), or see the assert above for widening the window.")
 
 /* The window must lie within a single 1 GiB L2 table.
