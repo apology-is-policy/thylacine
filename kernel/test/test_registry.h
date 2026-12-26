@@ -1067,7 +1067,7 @@ void test_zero_read_fills_zeroes(void);
 void test_zero_write_consumes(void);
 void test_full_attach_open_close(void);
 void test_full_read_fills_zeroes(void);
-void test_full_write_returns_minus1(void);
+void test_full_write_says_no_space(void);
 void test_random_read_serves_bytes(void);
 void test_random_read_produces_nonzero_bytes(void);
 void test_random_read_varies_across_calls(void);
