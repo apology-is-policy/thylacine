@@ -45,7 +45,7 @@ index 0000000..df49bbd
 +    Threads::Threads
 +)
 diff --git a/Source/WTF/wtf/PlatformUse.h b/Source/WTF/wtf/PlatformUse.h
-index 0c16afb..fddff94 100644
+index 0c16afb..73d0e82 100644
 --- a/Source/WTF/wtf/PlatformUse.h
 +++ b/Source/WTF/wtf/PlatformUse.h
 @@ -83,7 +83,7 @@
@@ -53,7 +53,7 @@ index 0c16afb..fddff94 100644
  #endif
  
 -#if USE(COORDINATED_GRAPHICS) && USE(THEME_ADWAITA) && USE(SKIA)
-+#if USE(COORDINATED_GRAPHICS) && USE(THEME_ADWAITA) && USE(SKIA) && ENABLE(ASYNC_SCROLLING)
++#if USE(COORDINATED_GRAPHICS) && USE(THEME_ADWAITA) && USE(SKIA) && !PLATFORM(THYLACINE)
  #define USE_COORDINATED_GRAPHICS_ASYNC_SCROLLBAR 1
  #endif
  
