@@ -1366,6 +1366,15 @@ static int do_pouch_hello_smoke(void) {
         return -1;
     t_putstr("joey: pouch-hello-threads smoke ok (pthread + mutex over SYS_THREAD_* / SYS_TORPOR_*)\n");
 
+    // pthread_cancel over the note `threadint` (votes 227 and 233; patch 0088): a thread
+    // ends in the wait it is in, or about to be in, and no other call of it is cut short.
+    static const char pcan_name[]   = "pouch-hello-cancel";
+    static const char pcan_expect[] = POUCH_CENSUS_CANCEL;
+    if (pouch_smoke_one(pcan_name, sizeof(pcan_name) - 1,
+                        pcan_expect, sizeof(pcan_expect) - 1) != 0)
+        return -1;
+    t_putstr("joey: pouch-hello-cancel smoke ok (pthread_cancel via SYS_POSTNOTE_TID / SYS_NOTED)\n");
+
     // SYS_EXIT_GROUP (#809; ARCH §7.9.1 / invariant I-24): the cross-thread-
     // shootdown proving binary, doubling as the #91 cross-thread group_exit_code
     // witness. A multi-thread Proc calls _Exit(42) -> __NR_exit_group ->
