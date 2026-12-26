@@ -1,0 +1,70 @@
+# THROWAWAY: not to land. The Mesa series applied to its upstream tag, its tests, and the client's two files type-checked whole against Mesa's own headers. Nothing is linked and nothing runs on a GPU.
+name: aux-mesa
+on:
+  push:
+    branches: ['try/aux-mesa**']
+permissions:
+  contents: read
+jobs:
+  series:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          sudo apt-get -qq update > /dev/null
+          sudo apt-get -qq install -y clang ninja-build python3-pip python3-mako python3-packaging python3-yaml glslang-tools bison flex pkg-config libdrm-dev zlib1g-dev libexpat1-dev > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 5 "$RUNNER_TEMP/apt"; exit 1; }
+          pip3 install -q --break-system-packages 'meson>=1.4,<2' > "$RUNNER_TEMP/pip" 2>&1 || { tail -n 5 "$RUNNER_TEMP/pip"; exit 1; }
+          hash -r; clang --version | head -n 1; command -v meson; meson --version
+      - name: the series
+        run: |
+          git clone -q --depth 1 --branch mesa-26.1.6 https://gitlab.freedesktop.org/mesa/mesa.git "$RUNNER_TEMP/mesa"
+          cd "$RUNNER_TEMP/mesa" && git config user.email ci@invalid && git config user.name ci
+          git am -q "$GITHUB_WORKSPACE"/usr/ports/mesa/patches/*.patch
+          ls "$GITHUB_WORKSPACE"/usr/ports/mesa/patches/*.patch | wc -l
+          echo "tree $(git rev-parse 'HEAD^{tree}')"
+      - name: the tests
+        run: |
+          python3 -B usr/ports/mesa/test/ring-index.py "$RUNNER_TEMP/mesa" "$RUNNER_TEMP/ring" --cc clang
+          python3 -B usr/ports/mesa/test/memory-spent.py "$RUNNER_TEMP/mesa" "$RUNNER_TEMP/spent" --cc clang
+      - name: Mesa's headers
+        run: |
+          cd "$RUNNER_TEMP/mesa"
+          CC=clang CXX=clang++ meson setup "$RUNNER_TEMP/b" -Dvulkan-drivers=virtio -Dgallium-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dvideo-codecs= > "$RUNNER_TEMP/setup" 2>&1 || { tail -n 25 "$RUNNER_TEMP/setup"; exit 1; }
+          # The driver itself, for this machine: every header that is generated is there then.
+          ninja -C "$RUNNER_TEMP/b" src/virtio/vulkan/libvulkan_virtio.so > "$RUNNER_TEMP/ninja" 2>&1 || { tail -n 25 "$RUNNER_TEMP/ninja"; exit 1; }
+          tail -n 1 "$RUNNER_TEMP/ninja"
+      - name: the client's files, whole
+        run: |
+          cat > "$RUNNER_TEMP/check.py" <<'P'
+          import json, os, shlex, subprocess, sys
+          b, mesa, repo = sys.argv[1:]
+          c = [e for e in json.load(open(b + "/compile_commands.json")) if e["file"].endswith("vn_renderer_vtest.c")]
+          assert len(c) == 1, len(c)
+          words, args = shlex.split(c[0]["command"]), []
+          skip = False
+          for w in words[1:]:
+              if skip: skip = False; continue
+              if w in ("-o", "-MF", "-MQ", "-c"): skip = True; continue
+              if w in ("-MD",): continue
+              args.append(w)
+          args = [a for a in args if not a.endswith("vn_renderer_vtest.c")]
+          bad = 0
+          for f in ("src/virtio/vulkan/vn_renderer_thylacine.c", "src/gallium/winsys/virgl/thylacine/warp_client.c"):
+              def check(path, *more):
+                  return subprocess.run(["clang", *args, "-D__thylacine__=1", "-I" + mesa + "/src/gallium/winsys/virgl/thylacine", "-I" + repo + "/usr/lib/libt/include", "-Wall", "-Wextra", "-Wno-unused-parameter",
+                                         "-Wno-sign-compare", "-Wno-missing-field-initializers", "-fsyntax-only", *more, path], cwd=c[0]["directory"], capture_output=True, text=True)
+              r = check(mesa + "/" + f)
+              print(f, "rc", r.returncode, "errors", r.stderr.count(" error: "), "warnings", r.stderr.count(" warning: ")); print(r.stderr[-3000:])
+              bad += r.returncode != 0
+              # That it looks at the file at all: the same with a call of three arguments where the client wants four.
+              t = open(mesa + "/" + f).read(); g = mesa + "/" + f[:-2] + "_wrong.c"
+              old = "warp_ring_create_host3d(&tly->warp, (uint32_t)ridx," if "renderer" in f else 'return slot_mint(w, "ring", ridx,'
+              assert t.count(old) == 1, (f, t.count(old))
+              open(g, "w").write(t.replace(old, old.replace(" (uint32_t)ridx,", "").replace(" ridx,", "")))
+              w = check(g); print("   with one argument less: rc", w.returncode, [l[-90:] for l in w.stderr.splitlines() if " error: " in l][:2])
+              bad += w.returncode == 0
+          sys.exit(bad != 0)
+          P
+          python3 -B "$RUNNER_TEMP/check.py" "$RUNNER_TEMP/b" "$RUNNER_TEMP/mesa" "$GITHUB_WORKSPACE"
