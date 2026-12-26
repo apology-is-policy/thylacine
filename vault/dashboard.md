@@ -117,12 +117,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-26 [[chg-2026-12-26-a-wait-is-as-long-as-asked]] — A futex wait past an hour, and a poll or select past 24.8 days, end when they were told to
+- 2026-12-26 [[chg-2026-12-26-an-image-for-people]] — An image for people holds what a list lets in, and brings the notices of what others made
+- 2026-12-26 [[chg-2026-12-26-the-clock-follows-the-chip]] — The wall clock follows the clock chip after the machine stood still, and Pouch's sleeps are intervals
 - 2026-12-25 [[chg-2026-12-25-a-gone-terminal-refuses-a-write]] — A write to a terminal whose master has closed is an error, and not taken as written
 - 2026-12-25 [[chg-2026-12-25-a-limit-that-lets-go]] — Five wrong recovery phrases close a name for a minute
 - 2026-12-25 [[chg-2026-12-25-a-logout-that-ends]] — A logout ends all that the session started, and the home is let go of when nobody uses it
 - 2026-12-25 [[chg-2026-12-25-a-recovery-in-two-steps]] — A recovery saves nothing before its new phrase is written down
 - 2026-12-25 [[chg-2026-12-25-a-size-of-its-own]] — A program on a pts takes its size from that pts, and each screen keeps its own cursor
-- 2026-12-25 [[chg-2026-12-25-a-socket-is-a-descriptor]] — An AF_UNIX socket is a descriptor of the kernel's own
-- 2026-12-25 [[chg-2026-12-25-a-sound-device-that-can-be-saved]] — The Mac app's QEMU saves a machine with its sound device, that device does not trust its guest, and nocturned plays no period twice
-- 2026-12-25 [[chg-2026-12-25-a-tag-gets-its-terminal]] — A program that a pane's tag names has what a program has at a prompt, and a closed pane ends its terminal at once
 <!-- generated:end -->

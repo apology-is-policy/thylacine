@@ -130,6 +130,7 @@ struct test_thread_view test_thread_view(struct Proc *p, int tid) {
         v.blocked_on      = __atomic_load_n(&x->rendez_blocked_on, __ATOMIC_ACQUIRE);
         v.on_debug_rendez = v.blocked_on == &x->debug_rendez;
         v.nsched          = __atomic_load_n(&x->nsched, __ATOMIC_RELAXED);
+        v.sleep_deadline  = __atomic_load_n(&x->sleep_deadline, __ATOMIC_RELAXED);
     }
     proc_threads_unlock(p, s);
     return v;
@@ -972,7 +973,7 @@ struct test_caught_leg test_caught_run(struct Proc *p, long (*call)(void *arg),
                                        void (*release)(void *arg), void *arg,
                                        bool pre_post) {
     struct test_caught_leg leg = { false, false, false, false, false, false,
-                                   false, 0x7fffffff };
+                                   false, 0x7fffffff, 0 };
     g_tc_call = call;   g_tc_arg = arg;
     g_tc_run  = 0;      g_tc_rc  = 0x7fffffff;   g_tc_exited = false;
     if (!p) return leg;
@@ -982,6 +983,7 @@ struct test_caught_leg test_caught_run(struct Proc *p, long (*call)(void *arg),
     int tid = t->tid;
     ready(t);
     leg.parked = test_caught_settle(p, tid, 0);
+    if (leg.parked) leg.until = test_thread_view(p, tid).sleep_deadline;
     if (pre_post) {
         leg.prepped  = true;
         leg.rode_out = leg.parked;
@@ -1094,6 +1096,13 @@ struct test_case g_tests[] = {
     { "clock.settime_cap_gate",        test_clock_settime_cap_gate,        false, NULL },
     { "clock.nanosleep_caught_note",   test_clock_nanosleep_caught_note,   false, NULL },
     { "clock.nanosleep_wall_step",     test_clock_nanosleep_wall_step,     false, NULL },
+    { "clock.chip_interrupt",          test_clock_chip_interrupt,          false, NULL },
+    { "clock.look_steps_by_the_jump",  test_clock_look_steps_by_the_jump,  false, NULL },
+    { "clock.look_adds_up_short_stops", test_clock_look_adds_up_short_stops, false, NULL },
+    { "clock.look_leaves_a_set_clock", test_clock_look_leaves_a_set_clock, false, NULL },
+    { "clock.anchor_marks_the_chip",   test_clock_anchor_marks_the_chip,   false, NULL },
+    { "clock.look_invents_no_time",    test_clock_look_invents_no_time,    false, NULL },
+    { "clock.alarm_rings_the_look",    test_clock_alarm_rings_the_look,    false, NULL },
     { "hardening.detect_smoke",        test_hardening_detect_smoke,        false, NULL },
     { "alternatives.patch_applied",    test_alternatives_patch_applied,    false, NULL },
     { "alternatives.atomics_correct",  test_alternatives_atomics_correct,  false, NULL },
@@ -2708,6 +2717,8 @@ struct test_case g_tests[] = {
     { "vivarium.mmap_shared_domain",     test_vivarium_mmap_shared_domain,     false, NULL },
     { "vivarium.clone_domain",           test_vivarium_clone_domain,           false, NULL },
     { "vivarium.futex_decide",           test_vivarium_futex_decide,           false, NULL },
+    { "vivarium.futex_wait_time",        test_vivarium_futex_wait_time,        false, NULL },
+    { "vivarium.futex_wait_cut",         test_vivarium_futex_wait_cut,         false, NULL },
     { "vivarium.wait4_domain",           test_vivarium_wait4_domain,           false, NULL },
     // #150 -- the startup batch. One test per OBLIGATION rather than one per
     // syscall: the table classification (which rows are T1 vs T2 vs ENOSYS and
@@ -4341,6 +4352,8 @@ struct test_case g_tests[] = {
                                        test_p9_closer_unheld_session_ends_at_an_unmap, false, NULL },
     { "p9_closer.unheld_session_ends_at_a_handle",
                                        test_p9_closer_unheld_session_ends_at_a_handle, false, NULL },
+    { "p9_closer.unheld_session_ends_behind_the_pump",
+                                       test_p9_closer_unheld_session_ends_behind_the_pump, false, NULL },
     { "p9_closer.unheld_session_ends_behind_a_closer",
                                        test_p9_closer_unheld_session_ends_behind_a_closer, false, NULL },
     { "p9_closer.unheld_counts_an_open_once",
@@ -4373,6 +4386,16 @@ struct test_case g_tests[] = {
     { "9p_srvconn_transport.remote_attach",                 test_9p_srvconn_transport_remote_attach,                 false, NULL },
     { "9p_srvconn_transport.remote_attach_srv",             test_9p_srvconn_transport_remote_attach_srv,             false, NULL },
     { "9p_srvconn_transport.attach_stamps_conn_ends",       test_9p_srvconn_transport_attach_stamps_conn_ends,       false, NULL },
+    { "9p_srvconn_transport.unread_answers_free_the_server", test_9p_srvconn_transport_unread_answers_free_the_server, false, NULL },
+    { "9p_srvconn_transport.orphaned_answers_free_the_server", test_9p_srvconn_transport_orphaned_answers_free_the_server, false, NULL },
+    { "9p_srvconn_transport.emptied_session_is_let_go", test_9p_srvconn_transport_emptied_session_is_let_go, false, NULL },
+    { "9p_srvconn_transport.one_mark_buys_a_ring", test_9p_srvconn_transport_one_mark_buys_a_ring, false, NULL },
+    { "9p_srvconn_transport.starved_server_waits_out_a_held_role", test_9p_srvconn_transport_starved_server_waits_out_a_held_role, false, NULL },
+    { "9p_srvconn_transport.starved_session_may_go", test_9p_srvconn_transport_starved_session_may_go, false, NULL },
+    { "9p_srvconn_transport.mark_that_falls_at_the_hook", test_9p_srvconn_transport_mark_that_falls_at_the_hook, false, NULL },
+    { "9p_srvconn_transport.torn_session_is_let_go", test_9p_srvconn_transport_torn_session_is_let_go, false, NULL },
+    { "9p_srvconn_transport.server_that_asked_early_is_read", test_9p_srvconn_transport_server_that_asked_early_is_read, false, NULL },
+    { "9p_srvconn_transport.byte_conn_is_never_starved", test_9p_srvconn_transport_byte_conn_is_never_starved, false, NULL },
     { "9p_srvconn_transport.close_drops_srvconn_ref",       test_9p_srvconn_transport_close_drops_srvconn_ref,       false, NULL },
     { "9p_srvconn_transport.kernel_attached_skips_teardown_on_handle_close", test_9p_srvconn_transport_kernel_attached_skips_teardown_on_handle_close, false, NULL },
     { "9p_srvconn_transport.send_preserves_caller_deadline", test_9p_srvconn_transport_send_preserves_caller_deadline, false, NULL },
@@ -4520,6 +4543,8 @@ struct test_case g_tests[] = {
     { "poll.ready_immediately_pollout",         test_poll_ready_immediately_pollout,         false, NULL },
     { "poll.timeout_zero_not_ready",            test_poll_timeout_zero_not_ready,            false, NULL },
     { "poll.timeout_positive_fires",            test_poll_timeout_positive_fires,            false, NULL },
+    { "poll.long_timeout",                      test_poll_long_timeout,                      false, NULL },
+    { "poll.long_calls",                        test_poll_long_calls,                        false, NULL },
     { "poll.block_then_wake_pollin",            test_poll_block_then_wake_pollin,            false, NULL },
     { "poll.pollhup_on_close_write_end",        test_poll_pollhup_on_close_write_end,        false, NULL },
     { "poll.cons_deferred_block_then_wake",     test_poll_cons_deferred_block_then_wake,     false, NULL },
@@ -5552,12 +5577,14 @@ void test_run_all(void) {
         bool knob_gc    = dev9p_poll_test_gc_release();
         bool knob_walk  = poll_test_wake_hook_release();
         bool knob_arm   = dev9p_poll_test_prepared_release();
-        if (knob_bound || knob_gc || knob_walk || knob_arm) {
+        bool knob_list  = p9_attached_test_unlisted_release();
+        if (knob_bound || knob_gc || knob_walk || knob_arm || knob_list) {
             uart_puts("POLL-KNOB(");
             if (knob_bound) uart_puts("snap-bound,");
             if (knob_gc) uart_puts("gc-mode,");
             if (knob_walk) uart_puts("wake-hook,");
             if (knob_arm) uart_puts("arm-hook,");
+            if (knob_list) uart_puts("unlisted-hook,");
             uart_puts(") ");
             if (!current_test->failed)
                 test_fail("test left a poll test knob set (see POLL-KNOB)");

@@ -152,7 +152,7 @@ pub fn eval_expr(env: &Env, expr: &Expr) -> EvalResult<Value> {
         // === Operators ===
         ExprKind::BinOp(op, l, r) => eval_binop(env, *op, l, r),
         ExprKind::UnOp(op, inner) => eval_unop(env, *op, inner),
-        ExprKind::Match(op, l, r) => eval_match(env, *op, l, r, expr),
+        ExprKind::Match(op, l, r) => eval_match(env, *op, l, r),
 
         // === Case-as-expression ===
         ExprKind::Case(case_expr) => eval_case(env, case_expr, expr),
@@ -447,13 +447,7 @@ fn eval_int(env: &Env, expr: &Expr) -> EvalResult<i64> {
 // Match operators
 // ---------------------------------------------------------------------
 
-fn eval_match(
-    env: &Env,
-    op: MatchOp,
-    l: &Expr,
-    r: &Expr,
-    outer: &Expr,
-) -> EvalResult<Value> {
+fn eval_match(env: &Env, op: MatchOp, l: &Expr, r: &Expr) -> EvalResult<Value> {
     let lv = eval_expr(env, l)?;
     match op {
         MatchOp::Glob => {

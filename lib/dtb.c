@@ -658,6 +658,21 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
 #define DTB_GIC_INT_CELLS    3u      // GIC <type intid flags> (universal)
 #define DTB_GIC_SPI_TYPE     0u      // first interrupt cell: 0 = SPI
 #define DTB_GIC_SPI_BASE     32u     // GIC INTID = 32 + SPI number
+#define DTB_GIC_SPI_COUNT    988u    // INTIDs 32..1019
+#define DTB_IRQ_LEVEL_MASK   0xcu    // flags: 1, 2 = an edge; 4, 8 = a level
+
+bool dtb_get_compat_spi(const char *compat, u32 *out_intid, bool *out_level) {
+    const uint8_t *d;
+    uint32_t len;
+    if (!out_intid || !out_level) return false;
+    if (!dtb_get_compat_prop(compat, "interrupts", &d, &len)) return false;
+    if (len < DTB_GIC_INT_CELLS * 4u) return false;
+    uint32_t type = be32_load(d), number = be32_load(d + 4), flags = be32_load(d + 8);
+    if (type != DTB_GIC_SPI_TYPE || number >= DTB_GIC_SPI_COUNT) return false;
+    *out_intid = DTB_GIC_SPI_BASE + number;
+    *out_level = (flags & DTB_IRQ_LEVEL_MASK) != 0u;
+    return true;
+}
 
 bool dtb_pci_intx_route(u8 pci_dev, u8 pin, u32 *out_gic_intid) {
     if (!out_gic_intid) return false;

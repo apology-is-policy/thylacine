@@ -76,6 +76,7 @@ struct p9_mq_loopback {
     u8                    *scribble_buf;
     u32                    scribble_len;
     u32                    scribble_arm;
+    bool                   starved;     // atomic: its server asks for a reader (a test sets it)
 };
 
 // Initialize. `responder` is required (same contract as p9_loopback_responder:

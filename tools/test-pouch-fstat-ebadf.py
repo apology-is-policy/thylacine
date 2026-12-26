@@ -117,7 +117,7 @@ for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_net.h', 'src/intern
     (a.output/Path(rel).name).write_text(read(rel))
 
 (a.output/'inputs.json').write_text(json.dumps({str(x): hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}, indent=2)+'\n')
-sdk = ['-isysroot', subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()] if platform.system() == 'Darwin' else []
+sdk = ['-isysroot', subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()] if platform.system() == 'Darwin' else ['-D_DEFAULT_SOURCE']
 for opt in ('0', '2'):
     exe = a.output.resolve()/('test-O'+opt)
     cmd = [a.cc, *sdk, '-std=c11', '-O'+opt, '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror',

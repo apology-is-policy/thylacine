@@ -122,7 +122,7 @@ python3 -I tools/test-magazines.py --mutants --logs <dir>
 # (tools/build.sh sysroot). Red-checked 2026-10-19: a planted
 # VIV_NATIVE_CEILING 132 fails the build at the check, and a sabotaged kill.c
 # in a musl copy fails exactly the three kill-probe legs that read it.
-tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c, 8 at once: 30 checkers, 225 legs, about 5 minutes
+tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c, 8 jobs at once; a few minutes
 
 # Loom's ring code under real threads (loom.c and poll.c, cut out), and one driver
 # against the order rules. Clean on every build; run the long form after any change
@@ -353,6 +353,7 @@ THYLACINE_QEMU=$M/helper/qemu-system-aarch64 THYLACINE_MAC_APP=$M/app/release/th
 macrunner/app/test/service.sh build     # what the service refuses, and one that never answers
 macrunner/app/test/boot.sh build        # a guest from start to end, restarts, a full disk, the first run
 macrunner/app/test/pack.py              # what pack-guest.py refuses, and that it packs what is there
+macrunner/app/test/licences.py          # what is in the system has its notice, and nothing without one gets in
 
 # Launch a dev VM
 tools/run-vm.sh

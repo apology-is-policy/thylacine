@@ -1026,8 +1026,11 @@ paragraphs at the rows, not ceiling asserts, which `< 109` would fail).
 the subset musl's DEFAULT (non-robust, non-PI) mutex + cond + join emit, verified
 against `third_party/musl` 1.2.5. The private bit is *discarded*: all peers share
 one AddrSpace, so torpor's `(proc, addr)` key already scopes the wait. `WAIT`
-converts musl's RELATIVE `timespec` to torpor microseconds (clamped to the 1-hour
-ceiling before the multiply, so a huge `tv_sec` cannot overflow). **`REQUEUE` has
+converts musl's RELATIVE `timespec` to torpor microseconds, rounded up
+(`vivarium_futex_wait_us`). torpor takes an hour at most: a longer time is cut to
+that before the multiply, and the end of a cut wait is answered 0, a spurious wake,
+because the caller's own deadline is not over
+(`vivarium_futex_wait_answer`). **`REQUEUE` has
 no torpor primitive and is emulated as `torpor_wake(uaddr, val+val2)`** — a
 CORRECT implementation, not an approximation: `FUTEX_WAIT` is spurious-wake-
 tolerant by contract, so a woken-not-requeued waiter re-checks its word and

@@ -203,7 +203,7 @@ for f in files+['src/internal/_pouch_fd.h','src/internal/_pouch_net.h','src/inte
  dest=o/('under-test-'+Path(f).name if f.endswith('.c') else Path(f).name);dest.write_text(s)
  if f.endswith('.c'):cs.append(str(dest))
 (o/'inputs.json').write_text(json.dumps({str(q):hashlib.sha256(q.read_bytes()).hexdigest() for q in inputs},indent=2)+'\n')
-sdk=['-isysroot',subprocess.check_output(['xcrun','--show-sdk-path'],text=True).strip()] if platform.system()=='Darwin' else []
+sdk=['-isysroot',subprocess.check_output(['xcrun','--show-sdk-path'],text=True).strip()] if platform.system()=='Darwin' else ['-Wno-incompatible-pointer-types-discards-qualifiers']
 for opt in ('0','2'):
  exe=o/('test-O'+opt);cmd=[a.cc,*sdk,'-D_GNU_SOURCE','-O'+opt,'-g','-fsanitize=address,undefined','-Wall','-Wextra','-Wno-unused-parameter','-Wno-unused-function','-Wno-unused-variable','-Wno-sign-compare','-Wno-missing-field-initializers','-Wno-unterminated-string-initialization','-Werror','-I'+str(o),'-include',str(o/'syscall.h'),*cs,str(test),'-o',str(exe)]
  (o/f'compile-O{opt}.json').write_text(json.dumps(cmd)+'\n')

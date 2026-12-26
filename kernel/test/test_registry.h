@@ -57,6 +57,13 @@ void test_clock_settime_reanchors(void);
 void test_clock_settime_cap_gate(void);
 void test_clock_nanosleep_caught_note(void);           // VIVARIUM 6.29
 void test_clock_nanosleep_wall_step(void);             // VIVARIUM 6.29
+void test_clock_chip_interrupt(void);                   // ARCH 22.6: the clock chip
+void test_clock_look_steps_by_the_jump(void);
+void test_clock_look_adds_up_short_stops(void);
+void test_clock_look_leaves_a_set_clock(void);
+void test_clock_anchor_marks_the_chip(void);
+void test_clock_look_invents_no_time(void);
+void test_clock_alarm_rings_the_look(void);
 void test_hardening_detect_smoke(void);
 void test_hwdebug_dfr0_enumerate(void);
 void test_hwdebug_arm_disarm_roundtrip(void);
@@ -1327,6 +1334,8 @@ void test_vivarium_madvise_domain(void);                 // B-1b
 void test_vivarium_nanosleep_domain(void);               // VIVARIUM 6.29
 void test_vivarium_clone_domain(void);                   // LINEAGE L-3d + N-3
 void test_vivarium_futex_decide(void);                   // N-3
+void test_vivarium_futex_wait_time(void);
+void test_vivarium_futex_wait_cut(void);
 void test_vivarium_wait4_domain(void);                   // LINEAGE L-6b
 void test_vivarium_startup_batch_rows(void);             // #150 (LINEAGE L-6c)
 void test_vivarium_writev_domain(void);                  // #150
@@ -2668,6 +2677,8 @@ void test_poll_ready_immediately_pollin(void);
 void test_poll_ready_immediately_pollout(void);
 void test_poll_timeout_zero_not_ready(void);
 void test_poll_timeout_positive_fires(void);
+void test_poll_long_timeout(void);
+void test_poll_long_calls(void);
 void test_poll_block_then_wake_pollin(void);
 void test_poll_pollhup_on_close_write_end(void);
 void test_poll_cons_deferred_block_then_wake(void);   // #103
@@ -3065,9 +3076,20 @@ void test_p9_closer_unheld_session_ends_at_a_hand_over(void);
 void test_p9_closer_unheld_session_ends_at_an_unmap(void);
 void test_p9_closer_unheld_session_ends_at_a_handle(void);
 void test_p9_closer_unheld_session_ends_behind_a_closer(void);
+void test_p9_closer_unheld_session_ends_behind_the_pump(void);
 void test_p9_closer_unheld_counts_an_open_once(void);
 void test_p9_closer_dying_lock_release_flushes_shared_run(void);
 void test_9p_srvconn_transport_attach_stamps_conn_ends(void);
+void test_9p_srvconn_transport_unread_answers_free_the_server(void);
+void test_9p_srvconn_transport_orphaned_answers_free_the_server(void);
+void test_9p_srvconn_transport_emptied_session_is_let_go(void);
+void test_9p_srvconn_transport_one_mark_buys_a_ring(void);
+void test_9p_srvconn_transport_starved_server_waits_out_a_held_role(void);
+void test_9p_srvconn_transport_starved_session_may_go(void);
+void test_9p_srvconn_transport_mark_that_falls_at_the_hook(void);
+void test_9p_srvconn_transport_torn_session_is_let_go(void);
+void test_9p_srvconn_transport_server_that_asked_early_is_read(void);
+void test_9p_srvconn_transport_byte_conn_is_never_starved(void);
 void test_sys_prw_bad_buffer_is_efault(void);
 void test_sys_attach_9p_stamps_attacher_end(void);
 void test_sys_attach_9p_whose_cache(void);

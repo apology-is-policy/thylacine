@@ -129,9 +129,16 @@ whose console is the serial line the phrase is shown on it, because there is no 
 phrase in `joey` and none in the build's log. It is refused together with anything that is not for
 people (`BC_NOT_FOR_PEOPLE` in `tools/build-config.sh`): the accounts with public passwords, the tests,
 the development levers and private interfaces, a console renderer that leaves the serial line on,
-over which the phrase would go out, and a bundle that can carry the builder's own access token. It is asked
+over which the phrase would go out, a bundle that can carry the builder's own access token, and the parts that
+are not on the list of what such an image holds. It is asked
 once more when the environment was heard, since a variable there wins over the configuration.
-`--config production --set FIRST_START=y --set DEV_ACCOUNTS=n` is one that passes. The kernel, the ramfs and the
+`--config people` is the image that is given away (`configs/people.config`): a release build with the
+Halcyon session, the manual, DOSBox-X without games and Go, on a pool of 64 GB (votes M139 and M140).
+
+**What it holds is a closed list,** `tools/people-image.list`: a line for each program of the ramfs and each
+path of the pool, `in` or `out`. An image for people takes what is `in` and nothing else. A developer's image
+takes everything, but each name has to have a line: whoever adds a program says there whether people get it,
+and until then no image is made. The kernel, the ramfs and the
 pool can be of three builds, so each has a word beside it that says whom it is for, bound to its bytes, and
 the packer takes all three or none. It also looks for the public password and the levers' own words in the ramfs.
 

@@ -33,7 +33,7 @@ convention is the whole mapping; a module whose note is named otherwise
 reads as missing, which is the intended pressure.
 
 <!-- generated:begin -->
-**60 dossiered · 2 missing · 62 modules.**
+**61 dossiered · 2 missing · 63 modules.**
 
 | module | spec note | state |
 |---|---|---|
@@ -86,6 +86,7 @@ reads as missing, which is the intended pressure.
 | sched_tickless.tla | [[spec-sched-tickless]] | dossiered |
 | scheduler.tla | [[spec-scheduler]] | dossiered |
 | srv_again.tla | [[spec-srv-again]] | dossiered |
+| srv_drain.tla | [[spec-srv-drain]] | dossiered |
 | syscall_irqs.tla | [[spec-syscall-irqs]] | dossiered |
 | tag_pool.tla | [[spec-tag-pool]] | dossiered |
 | tail_order.tla | [[spec-tail-order]] | dossiered |

@@ -80,7 +80,7 @@ inputs = [source, search, header, fs_header, a.musl / 'src/process/fdop.h', r / 
 (a.output / 'inputs.json').write_text(json.dumps({str(x): hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}, indent=2)+'\n')
 for opt in ['0', '2']:
     exe = a.output.resolve() / ('test-O' + opt)
-    cmd = [a.cc, *sdk_flags, '-std=c11', '-D_DARWIN_C_SOURCE', '-g', '-O'+opt, '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror', '-I'+str(a.output.resolve()), str(r/'tools/host-tests/pouch-spawn-order.c'), '-o', str(exe)]
+    cmd = [a.cc, *sdk_flags, '-std=c11', '-D_DARWIN_C_SOURCE', '-D_DEFAULT_SOURCE', '-g', '-O'+opt, '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror', '-I'+str(a.output.resolve()), str(r/'tools/host-tests/pouch-spawn-order.c'), '-o', str(exe)]
     (a.output / ('compile-O'+opt+'.json')).write_text(json.dumps(cmd)+'\n')
     build = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     (a.output / ('compile-O'+opt+'.log')).write_text(build.stdout)

@@ -78,10 +78,10 @@ forageable = "manual"
 [fork.llvm]
 path       = "~/projects/llvm-thylacine"
 repo       = "https://github.com/llvm/llvm-project.git"
-commit     = "251b5b5"
+commit     = "67f2735"
 branch     = "thylacine"
 base       = "llvmorg-22.1.8"
-patches    = "a 6-patch series over llvmorg-22.1.8"
+patches    = "usr/ports/llvm/patches (0001 to 0015 over llvmorg-22.1.8)"
 feeds      = "the Clade device toolchain (built on thyla-keep; source pin only)"
 forageable = "remote-source"
 
