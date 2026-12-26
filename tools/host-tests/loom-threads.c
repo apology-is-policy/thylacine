@@ -9,6 +9,7 @@
 // overfilled CQ, a lock held across a call that may sleep, a use after free, a data race.
 // What it cannot: ARM ordering weaker than the host's, anything of the real 9P client, and whether
 // LINK and DRAIN keep their order (loom-ops.c asks that, of one driver).
+#define _DEFAULT_SOURCE    // usleep, which glibc hides under -std=c11
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
