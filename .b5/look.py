@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # look.py OUT.png: is page.html really on the picture? Known places have known colours; text, controls and the picture made by the script have left marks.
+# look.py OUT.png reach: the same for reach.html.
 import struct, sys, zlib
 b=open(sys.argv[1],'rb').read(); assert b[:8]==b'\x89PNG\r\n\x1a\n','not a PNG'
 at=8; data=b''; w=h=0
@@ -24,6 +25,15 @@ def look(name,ok,saw):
     global red; red+=not ok; print(('ok   ' if ok else 'RED  ')+name+('' if ok else f': {saw}'))
 def is_(name,x,y,want,by=2):
     p=px(x,y); look(f'{name} at {x},{y}',all(abs(a-b)<=by for a,b in zip(p,want)),f'{p}, wanted {want}')
+def done(): print(f'{w} x {h}, {red} red'); sys.exit(1 if red else 0)
+if sys.argv[2:]==['reach']:
+    W=(255,255,255); green,blue,yellow,brick,teal,violet=(0x0a,0x7f,0x3c),(0x1f,0x6f,0xd0),(0xe0,0xa1,0),(0xc0,0x3a,0x2b),(0,0x8b,0x8b),(0x5a,0x2c,0xa0)
+    is_('the ground',10,10,W)
+    for i,(name,c) in enumerate((('translateZ',green),('turned round',blue),('will-change',yellow),('inverted',(0,0,0)),('blurred',brick),('animated',teal),('blended',(0x80,)*3),('masked',violet))): is_(name,70+120*i,50,c)
+    is_('beside the blurred box',488,50,W,8); is_('the blurred edge',500,50,(0xdf,0x9c,0x95),24)
+    for i,(name,c) in enumerate((('the canvas',blue),('a bitmap from a canvas without a page',brick),(None,W),('fixed',green),('scrolled',teal),('an SVG filter',yellow),('a large canvas',violet))):
+        if name: is_(name,70+120*i,130,c)
+    done()
 G=(0xf4,0xf6,0xf1)
 is_('the ground',10,10,G); is_('a box by CSS',70,50,(0x0a,0x7f,0x3c)); is_('its edge outside',19,50,G); is_('its edge inside',20,50,(0x0a,0x7f,0x3c))
 is_('the canvas',145,25,(0x1f,0x6f,0xd0)); is_('the ring on it',190,30,(255,255,255),40); is_('the drawing',265,25,(0xe0,0xa1,0x00)); is_('its triangle',310,70,(0x5a,0x2c,0xa0))
@@ -34,4 +44,4 @@ n=dark(20,100,680,150); look(f'the heading ({n} dark points)',600<n<12000,n)
 n=dark(20,150,350,260); look(f'the left column ({n})',300<n<9000,n); n=dark(360,150,680,260); look(f'the right column ({n})',300<n<9000,n)
 seen={px(x,y) for y in range(100,h) for x in range(20,min(680,w))}
 look('the picture out of the canvas',(0x1f,0x6f,0xd0) in seen,'its blue is nowhere below the boxes')
-print(f'{w} x {h}, {red} red'); sys.exit(1 if red else 0)
+done()

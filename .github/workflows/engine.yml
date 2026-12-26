@@ -53,10 +53,13 @@ jobs:
           key: ccn-${{ github.run_id }}
       - name: the page
         run: |
-          cp .b5/page.html .b5/loop.html .b5/look.py "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; b=$(find /home/runner/b -name pagepaint -type f -perm -u+x | head -n 1); ls -la "$b"
+          cp .b5/page.html .b5/loop.html .b5/reach.html .b5/look.py "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; b=$(find /home/runner/b -name pagepaint -type f -perm -u+x | head -n 1); ls -la "$b"
           r=0; "$b" "file://$PWD/page.html" page.png 1024 768 60 > page.out 2>&1 || r=$?; echo "STEP page rc $r 0s" | tee -a steps; tail -n 40 page.out | cut -c1-300
           for j in 1 0; do r=0; JSC_useJIT=$j "$b" "file://$PWD/loop.html" loop.png 320 240 60 > loop$j.out 2>&1 || r=$?; echo "STEP loop$j rc $r 0s" | tee -a steps; tail -n 3 loop$j.out | cut -c1-300; done
           r=0; python3 look.py page.png || r=$?; echo "STEP look rc $r 0s" | tee -a steps
+          r=0; "$b" "file://$PWD/reach.html" reach.png 1024 768 60 > reach.out 2>&1 || r=$?; echo "STEP reach rc $r 0s" | tee -a steps; tail -n 12 reach.out | cut -c1-300
+          r=0; python3 look.py reach.png reach || r=$?; echo "STEP lookreach rc $r 0s" | tee -a steps
+          r=0; "$b" "file://$PWD/reach.html#moves" moves.png 1024 768 60 > moves.out 2>&1 || r=$?; echo "STEP moves rc $r 0s" | tee -a steps; tail -n 12 moves.out | cut -c1-300
       - name: every step
         if: always()
         run: |
@@ -67,7 +70,7 @@ jobs:
           name: native-logs
           path: |
             ${{ runner.temp }}/*.out
-            ${{ runner.temp }}/page.png
+            ${{ runner.temp }}/*.png
             build/host-boundaries/**/*.log
             build/pouch/*/*.log
             /home/runner/b/CMakeCache.txt
