@@ -17,7 +17,9 @@
 #       file, or at home under its whole name; a file that is there already stays
 #   (i) the next nora names a copy whose text the file does not have, and leaves it alone; a copy
 #       that the file has made needless goes with the next save
-#   (j) the copy of a save that was done is gone from the disk too: a power cut does not bring it back
+#   (j) a link and its file have the same copies: one is found by either name, and two are counted.
+#       That of a link to nothing has the link's own name, and a % in a name is no /
+#   (k) the copy of a save that was done is gone from the disk too: a power cut does not bring it back
 #
 # The error of a server that lost the bytes has no leg here: nothing in the image fails an fsync.
 
@@ -243,6 +245,31 @@ lc_run_expect "cat work.nora-save" "the lost one"
 lc_send "ls -a | grep -c work.nora"
 lc_expect_re {[\r\n]1[\r\n]} "the copy that nobody needs is gone"
 lc_pass "ls-nora-kept: what an earlier nora left is named, and stays while it is needed"
+
+# The start's own test of links leaves some: l_abs leads to a file, l_dir to a directory, and l_dead
+# to nothing. A user makes no file beside them, so the copies are at home.
+proc copies_of {name words} {
+    global ENTER LEAVE
+    lc_run_expect "nora $name" $ENTER
+    lc_within 20 {
+        -ex $words        { lc_step "nora says of $name: $words" }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction at a file that a link leads to" }
+        timeout           { lc_fail "nora does not say of $name: $words" }
+    }
+    colon "q" "quit"
+    lc_expect $LEAVE "nora has left"
+}
+set D %d1-symlink
+lc_run_expect "echo ithrough the link | nora /d1-symlink/l_abs" "nora: the unsaved text of /d1-symlink/l_abs is in $HOME/$D%target.nora-kept"
+copies_of /d1-symlink/target "another text of /d1-symlink/target is in"
+copies_of /d1-symlink/l_abs "another text of /d1-symlink/l_abs is in"
+lc_send "echo of an earlier save > $D%target.nora-save"
+copies_of /d1-symlink/l_abs "2 other texts of /d1-symlink/l_abs"
+lc_run_expect "echo ithrough the directory | nora /d1-symlink/l_dir/inner" "nora: the unsaved text of /d1-symlink/l_dir/inner is in $HOME/$D%sub%inner.nora-kept"
+lc_run_expect "echo iof a new file | nora /d1-symlink/l_dir/new" "nora: the unsaved text of /d1-symlink/l_dir/new is in $HOME/$D%sub%new.nora-kept"
+lc_run_expect "echo iof no file | nora /d1-symlink/l_dead" "nora: the unsaved text of /d1-symlink/l_dead is in $HOME/$D%l_dead.nora-kept"
+lc_run_expect "echo iof the root | nora /pip%ed" "nora: the unsaved text of /pip%ed is in $HOME/%pip=%ed.nora-kept"
+lc_pass "ls-nora-kept: a link and its file have the same copies"
 
 # The removal of a copy is a change of the disk like any other, and nobody saves it but nora.
 lc_send "echo first > last"

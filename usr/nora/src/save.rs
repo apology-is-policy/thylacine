@@ -5,7 +5,8 @@
 //! under it would take the place of one that nobody has read. In place the old text goes before the
 //! new one is on the disk, so the new one is put there first, in a file of its own beside it. That
 //! one goes when the save is done, and stays, and is named, when it broke off: at once, or by the
-//! next editor that opens the file by a name that leads there from the same directory.
+//! next editor that opens the file, by whichever name. In a session that has other files bound, or
+//! where only the working directory took the copy, it is found from there alone.
 //!
 //! So a save is three commits of the file's server: the copy, the file, and that the copy is gone.
 
@@ -50,8 +51,19 @@ impl Digest {
     }
 }
 
+/// The name of a file from the root, with no link left in it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Real {
+    pub name: String,
+    /// The name that was asked for is that of a link, which has this name itself.
+    pub link: Option<String>,
+}
+
 /// What the names lead to now.
 pub trait Sight {
+    /// Where `path` leads. If nothing is there, a link to nothing included, it is the name that a
+    /// file made there would have. None: nobody can say.
+    fn real(&self, path: &str) -> Option<Real>;
     /// None: nothing is there, or its server does not say what.
     fn at(&self, path: &str) -> Option<Stamp>;
     /// None: it is no file, or cannot be read.
@@ -216,9 +228,13 @@ fn broke_off(path: &str, spare: Option<&Spare>, why: &str) -> String {
     format!("{first}{path} may be incomplete: {why}")
 }
 
-/// The words for a copy that an earlier editor left. Whether its text was saved since, nobody knows.
-pub fn found(path: &str, name: &str) -> String {
-    format!("another text of {path} is in {name}")
+/// The words for a copy that an earlier editor left, the newest of `more` and itself. Whether its
+/// text was saved since, nobody knows.
+pub fn found(path: &str, name: &str, more: usize) -> String {
+    match more {
+        0 => format!("another text of {path} is in {name}"),
+        _ => format!("{} other texts of {path}, the newest in {name}", more + 1),
+    }
 }
 
 fn fill<F: Files>(files: &mut F, f: &mut F::File, data: &[u8]) -> Result<Saved, Error> {
@@ -301,7 +317,7 @@ pub fn save<F: Files + Sight>(
     may(there.stamp).map_err(untouched)?;
     let mut spare = None;
     if there.plain {
-        for base in places(path, here) {
+        for base in places(path, files.real(path).as_ref(), here) {
             match aside(files, &base.name, "save", data) {
                 Aside::At(name, Saved::OnDisk) => {
                     let (text, of) = (Digest::of(data), path.to_string());
@@ -409,32 +425,54 @@ struct Base {
     alone: bool,
 }
 
-/// `leaf` in the directory `dir`, without its beginning if it is too long.
+/// `leaf` in the directory `dir`. Of one that is too long the end stays, behind a number that is
+/// made of all of it: two that differ at the beginning alone do not get one name.
 fn base(dir: &str, leaf: &str) -> Base {
-    let mut start = leaf.len().saturating_sub(NAME_MAX - LONGEST_END.len());
-    let alone = start == 0;
-    while !leaf.is_char_boundary(start) {
-        start += 1;
+    const MOST: usize = NAME_MAX - LONGEST_END.len();
+    let mut name = format!("{dir}{leaf}");
+    if leaf.len() > MOST {
+        let mark = format!("{:016x}=", Digest::of(leaf.as_bytes()).hash);
+        let mut start = leaf.len() - (MOST - mark.len());
+        while !leaf.is_char_boundary(start) {
+            start += 1;
+        }
+        name = format!("{dir}{mark}{}", &leaf[start..]);
     }
-    Base {
-        name: format!("{}{}", dir, &leaf[start..]),
-        alone,
+    Base { name, alone: true }
+}
+
+/// The whole name of a file as one name in a directory: `%` for every `/`, and a `=` before each
+/// `%` and `=` that it has itself, so that no other file gets the same.
+fn flat(whole: &str) -> String {
+    let mut flat = String::with_capacity(whole.len());
+    for c in whole.chars() {
+        if matches!(c, '%' | '=') {
+            flat.push('=');
+        }
+        flat.push(if c == '/' { '%' } else { c });
     }
+    flat
 }
 
 /// Where the copies of a file go, the best place first: beside it, at home, in the working
-/// directory. In a directory that is not its own a copy has the whole name of its file, with `%`
-/// for every `/`, so that the next editor knows whose it is.
-fn places(path: &str, here: &Here) -> Vec<Base> {
+/// directory. In a directory that is not its own a copy has the whole name of its file, so that the
+/// next editor knows whose it is. Those of a link lie beside the file that it leads to, where who
+/// opens that one finds them, and beside the link itself where nothing else takes a file.
+fn places(path: &str, real: Option<&Real>, here: &Here) -> Vec<Base> {
+    let link = real.and_then(|r| r.link.as_deref());
+    let path = real.filter(|_| link.is_some()).map_or(path, |r| &r.name);
     let leaf = path.rsplit('/').next().unwrap_or("");
     let dir = &path[..path.len() - leaf.len()];
     let leaf = if leaf.is_empty() { "unnamed" } else { leaf };
-    let whole = here.whole(&format!("{}{}", dir, leaf));
-    let flat = whole.replace('/', "%");
+    let whole = match real {
+        Some(real) => real.name.clone(),
+        None => here.whole(&format!("{}{}", dir, leaf)),
+    };
+    let flat = flat(&whole);
     let mut all = vec![base(dir, leaf)];
     let mut also = |dir: &str| {
         let mut to = base(&format!("{}/", dir.trim_end_matches('/')), &flat);
-        to.alone &= whole.starts_with('/') && !whole.contains('%');
+        to.alone = whole.starts_with('/');
         if !all.contains(&to) {
             all.push(to);
         }
@@ -444,6 +482,13 @@ fn places(path: &str, here: &Here) -> Vec<Base> {
     }
     if let (Some(cwd), false) = (&here.cwd, dir.is_empty()) {
         also(cwd);
+    }
+    if let Some(link) = link {
+        let (dir, leaf) = link.split_at(link.rfind('/').map_or(0, |i| i + 1));
+        let to = base(dir, leaf);
+        if !all.contains(&to) {
+            all.push(to);
+        }
     }
     all
 }
@@ -493,6 +538,8 @@ pub struct Left {
     pub spares: Vec<Spare>,
     /// The newest copy with a text that the file does not have.
     pub other: Option<String>,
+    /// How many such texts there are besides that one.
+    pub more: usize,
 }
 
 /// So many names in a row without a copy, and there is none behind them: the number of a copy that
@@ -504,7 +551,19 @@ pub fn left_over(sight: &dyn Sight, path: &str, here: &Here, data: Option<&[u8]>
     let own = data.map(Digest::of);
     let mut left = Left::default();
     let mut newest = 0;
-    for base in places(path, here).iter().filter(|b| b.alone) {
+    let mut others: Vec<Digest> = Vec::new();
+    let real = sight.real(path);
+    let mut bases = places(path, real.as_ref(), here);
+    // A link that led to nothing had its copies under its own name, and a save can have made its
+    // file.
+    if let Some(link) = real.and_then(|r| r.link) {
+        for base in places(&link, None, here) {
+            if !bases.contains(&base) {
+                bases.push(base);
+            }
+        }
+    }
+    for base in bases.iter().filter(|b| b.alone) {
         for word in ["save", "kept"] {
             let mut gone = 0;
             for name in names(&base.name, word) {
@@ -522,13 +581,19 @@ pub fn left_over(sight: &dyn Sight, path: &str, here: &Here, data: Option<&[u8]>
                         let of = path.to_string();
                         left.spares.push(Spare { name, text, of });
                     }
-                } else if left.other.is_none() || mtime >= newest {
+                    continue;
+                }
+                if !others.contains(&text) {
+                    others.push(text);
+                }
+                if left.other.is_none() || mtime >= newest {
                     newest = mtime;
                     left.other = Some(name);
                 }
             }
         }
     }
+    left.more = others.len().saturating_sub(1);
     left
 }
 
@@ -541,10 +606,15 @@ pub enum Kept {
 
 /// Keep a text whose editor ends without its user in a new file, on a disk if one takes it. It is
 /// named from the root: who reads that may be somewhere else.
-pub fn keep<F: Files>(files: &mut F, path: Option<&str>, here: &Here, data: &[u8]) -> Kept {
-    let path = here.whole(path.filter(|p| !p.is_empty()).unwrap_or("unnamed"));
+pub fn keep<F: Files + Sight>(files: &mut F, path: Option<&str>, here: &Here, data: &[u8]) -> Kept {
+    let path = path.filter(|p| !p.is_empty());
+    let real = path.and_then(|p| files.real(p));
+    let path = match &real {
+        Some(real) => real.name.clone(),
+        None => here.whole(path.unwrap_or("unnamed")),
+    };
     let mut taken = None;
-    for base in places(&path, here) {
+    for base in places(&path, real.as_ref(), here) {
         match aside(files, &base.name, "kept", data) {
             Aside::At(to, Saved::OnDisk) => {
                 discard(files, taken);
@@ -613,6 +683,8 @@ mod tests {
         litter: bool,
         /// What lies here is another server's, which saves for itself.
         apart: &'static [&'static str],
+        /// The links: of files, and with a `/` at the end of directories.
+        links: &'static [(&'static str, &'static str)],
     }
 
     impl Server {
@@ -672,6 +744,19 @@ mod tests {
             })
         }
 
+        /// The name behind a link.
+        fn to(&self, path: &str) -> String {
+            for (from, to) in self.links {
+                match path.strip_prefix(from) {
+                    Some(leaf) if leaf.is_empty() || from.ends_with('/') => {
+                        return format!("{to}{leaf}");
+                    }
+                    _ => {}
+                }
+            }
+            path.to_string()
+        }
+
         fn asides(&self) -> Vec<&str> {
             let names = self.live.keys().map(|n| n.as_str());
             names.filter(|n| n.contains(".nora-")).collect()
@@ -692,6 +777,7 @@ mod tests {
     impl Files for Server {
         type File = String;
         fn look(&mut self, path: &str) -> Result<There, Error> {
+            let path = &*self.to(path);
             self.looks += 1;
             if self.meanwhile && self.looks == 2 {
                 self.put(path, b"of somebody else");
@@ -709,8 +795,10 @@ mod tests {
         }
         fn make(&mut self, path: &str, private: bool) -> Result<String, Error> {
             assert_eq!(private, path.contains(".nora-"));
+            let link = self.links.iter().any(|l| l.0 == path);
+            let path = &*self.to(path);
             let closed = self.closed.iter().any(|c| path.starts_with(c));
-            let there = self.live.contains_key(path);
+            let there = link || self.live.contains_key(path);
             let r = self.call(|s, act| {
                 if done(act) && !there && !closed {
                     s.put(path, b"");
@@ -726,6 +814,7 @@ mod tests {
             r.map(|()| path.to_string())
         }
         fn empty(&mut self, path: &str) -> Result<String, Error> {
+            let path = &*self.to(path);
             let kept = |d: &Dir| d.iter().any(|f| f.0.contains(".nora-") && f.1 == NEW);
             self.emptied = Some((self.n, kept(&self.disk)));
             self.call(|s, act| {
@@ -771,6 +860,7 @@ mod tests {
             self.stamp_of(f)
         }
         fn remove(&mut self, path: &str) -> Result<(), Error> {
+            let path = &*self.to(path);
             self.call(|s, act| {
                 if done(act) {
                     s.live.remove(path);
@@ -782,14 +872,31 @@ mod tests {
     }
 
     impl Sight for Server {
+        /// Of a name that does not begin at the root this one does not know where it leads.
+        fn real(&self, path: &str) -> Option<Real> {
+            let to = self.to(path);
+            let (dir, leaf) = path.split_at(path.rfind('/')? + 1);
+            let own = format!("{}{leaf}", self.to(dir));
+            let real = match (to == own, self.live.contains_key(&to)) {
+                (false, true) => Real {
+                    name: to,
+                    link: Some(own),
+                },
+                _ => Real {
+                    name: own,
+                    link: None,
+                },
+            };
+            path.starts_with('/').then_some(real)
+        }
         fn at(&self, path: &str) -> Option<Stamp> {
-            self.stamp_of(path)
+            self.stamp_of(&self.to(path))
         }
         fn text(&self, path: &str) -> Option<Digest> {
-            self.live.get(path).map(|t| Digest::of(t))
+            self.live.get(&self.to(path)).map(|t| Digest::of(t))
         }
         fn copy(&self, path: &str) -> Found {
-            match (self.stamp_of(path), self.text(path)) {
+            match (self.at(path), self.text(path)) {
                 _ if self.foreign.contains(&path) => Found::Foreign,
                 (Some(Stamp { mtime, .. }), Some(text)) => Found::Own { text, mtime },
                 _ => Found::Nothing,
@@ -1036,6 +1143,9 @@ mod tests {
             }
         }
         impl Sight for Dangling {
+            fn real(&self, path: &str) -> Option<Real> {
+                self.0.real(path)
+            }
             fn at(&self, path: &str) -> Option<Stamp> {
                 self.0.at(path)
             }
@@ -1163,11 +1273,14 @@ mod tests {
         };
         let left = left_over(&s, "/d/f", &here(), Some(OLD));
         assert_eq!(left.other.as_deref(), Some("/home/m/%d%f.nora-kept"));
+        assert_eq!(left.more, 2);
         let of_home = spare("/home/m/%d%f.nora-save", b"");
         assert_eq!(left.spares, [spare("/d/f.nora-save", OLD), of_home.clone()]);
         // A file that is not there has none of these texts.
         let left = left_over(&s, "/d/f", &here(), None);
         assert_eq!((left.spares, left.other.is_some()), (vec![of_home], true));
+        // Two of the four copies have one text.
+        assert_eq!(left.more, 3);
         // By the name that the person typed, in that directory.
         let mut at_d = here();
         at_d.cwd = Some("/d".to_string());
@@ -1181,6 +1294,7 @@ mod tests {
         assert_eq!(left_over(&s, "/d/g", &here(), Some(OLD)), Left::default());
         let left = left_over(&s, "/d/h", &here(), None);
         assert_eq!(left.other.as_deref(), Some("/d/h.nora-save-3"));
+        assert_eq!(left.more, 0);
         assert_eq!(left_over(&s, "/d/i", &here(), None), Left::default());
         // What somebody else put there is not named, and hides none that is.
         s.foreign = &["/d/i.nora-save", "/d/i.nora-save-2", "/d/i.nora-save-3"];
@@ -1189,9 +1303,105 @@ mod tests {
         s.put("/d/i.nora-save-3", OLD);
         s.foreign = &["/d/i.nora-save-3", "/d/i.nora-save-4"];
         assert_eq!(left_over(&s, "/d/i", &here(), None), Left::default());
-        // The name of this one is that of a copy of /d/f too.
+        // This one's copies have another name than those of /d/f.
         assert_eq!(left_over(&s, "/d%f", &here(), Some(OLD)), Left::default());
+        s.put("/home/m/%d=%f.nora-save", NEW);
+        let left = left_over(&s, "/d%f", &here(), Some(OLD));
+        assert_eq!(left.other.as_deref(), Some("/home/m/%d=%f.nora-save"));
+        // Without the working directory nobody knows whose the one at home is.
+        let mut nowhere = here();
+        nowhere.cwd = None;
+        assert_eq!(left_over(&s, "f", &nowhere, None), Left::default());
         assert_eq!(s.n, 0);
+    }
+
+    #[test]
+    fn a_link_and_its_file_have_the_same_copies() {
+        let at_home = "/home/m/%r%f.nora-save";
+        for (closed, copy) in [(&[][..], "/r/f.nora-save"), (&["/r/"], at_home)] {
+            let named = |s: &Server, path: &str| {
+                let left = left_over(s, path, &here(), None);
+                left.other.map(|name| s.to(&name))
+            };
+            for path in ["/w/l", "/w/ld/f", "/r/f"] {
+                // The call that writes the file breaks off.
+                let write = if closed.is_empty() { 6 } else { 7 };
+                let mut s = Server::new(&[("/r/f", OLD)], &[(write, Fails)]);
+                s.links = &[("/w/l", "/r/f"), ("/w/ld/", "/r/")];
+                s.closed = closed;
+                let got = save(&mut s, path, &here(), NEW, &[], |_| Ok(()));
+                let Err(Failed::Unsaved {
+                    spare: Some(spare), ..
+                }) = got
+                else {
+                    panic!("{path}: {got:?}");
+                };
+                assert_eq!((s.to(&spare.name).as_str(), &*spare.of), (copy, path));
+                assert_eq!(s.disk[copy], NEW);
+                for by in ["/w/l", "/w/ld/f", "/r/f"] {
+                    assert_eq!(named(&s, by).as_deref(), Some(copy), "{path}, {by}");
+                }
+                // One who has to end keeps it there too, and says so with a name from the root.
+                let kept = copy.replace("save", "kept");
+                let got = keep(&mut s, Some(path), &here(), OLD);
+                assert_eq!(got, Kept::OnDisk(kept), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_beside_a_link_to_nothing_is_found_when_the_file_is_there() {
+        // The link by its own name, and by one that leads to its directory.
+        for (path, closed, copy) in [
+            ("/w/l", &[][..], "/w/l.nora-save"),
+            ("/w/l", &["/w/"], "/home/m/%w%l.nora-save"),
+            ("/w/ld/l", &[], "/q/l.nora-save"),
+            ("/w/ld/l", &["/q/"], "/home/m/%q%l.nora-save"),
+        ] {
+            let write = if closed.is_empty() { 7 } else { 8 };
+            let mut s = Server::new(&[], &[(write, Fails)]);
+            s.links = &[("/w/l", "/r/f"), ("/w/ld/l", "/r/f"), ("/w/ld/", "/q/")];
+            s.closed = closed;
+            let got = save(&mut s, path, &here(), NEW, &[], |_| Ok(()));
+            let half = &NEW[..NEW.len() / 2];
+            assert!(got.is_err() && s.live["/r/f"] == half, "{got:?}");
+            let left = left_over(&s, path, &here(), Some(half));
+            assert_eq!(left.other.map(|name| s.to(&name)).as_deref(), Some(copy));
+        }
+    }
+
+    #[test]
+    fn beside_a_link_is_a_place_when_there_is_no_other() {
+        let server = |acts: &[(usize, Act)]| {
+            let mut s = Server::new(&[("/r/f", OLD)], acts);
+            s.links = &[("/w/l", "/r/f")];
+            s.closed = &["/r/", "/home/", "/w/%"];
+            s
+        };
+        let mut s = server(&[]);
+        let got = keep(&mut s, Some("/w/l"), &here(), NEW);
+        assert_eq!(got, Kept::OnDisk("/w/l.nora-kept".to_string()));
+        let left = left_over(&s, "/w/l", &here(), Some(OLD));
+        assert_eq!(left.other.as_deref(), Some("/w/l.nora-kept"));
+        // The file by its own name has no such place.
+        assert_eq!(
+            keep(&mut server(&[]), Some("/r/f"), &here(), NEW),
+            Kept::Lost
+        );
+
+        // In a save, whichever call breaks off, the text of before or the new one is somewhere.
+        let mut copies = 0;
+        for n in 1..20 {
+            let mut s = server(&[(n, Fails)]);
+            let got = save(&mut s, "/w/l", &here(), NEW, &[], |_| Ok(()));
+            let copy = s.live.get("/w/l.nora-save").is_some_and(|t| t == NEW);
+            assert!(
+                copy || s.live["/r/f"] == OLD || s.live["/r/f"] == NEW,
+                "{n}: {got:?}"
+            );
+            copies += usize::from(copy && s.live["/r/f"] != NEW);
+        }
+        assert!(copies > 0);
     }
 
     #[test]
@@ -1275,18 +1485,47 @@ mod tests {
 
     #[test]
     fn a_name_is_cut_to_what_a_server_takes() {
-        let long = "e\u{301}".repeat(85);
-        let all = places(&format!("d/{long}"), &here());
-        assert_eq!(all.len(), 3);
-        for base in &all {
+        let end = "e\u{301}".repeat(84);
+        let all = |long: &str| places(&format!("d/{long}"), None, &here());
+        let (one, other) = (all(&format!("abc{end}")), all(&format!("abd{end}")));
+        assert_eq!((one.len(), other.len()), (3, 3));
+        for base in &one {
             let leaf = base.name.rsplit('/').next().unwrap();
-            assert!(long.ends_with(leaf) && leaf.len() > 200 && !base.alone);
+            let (mark, rest) = leaf.split_once('=').unwrap();
+            assert!(end.ends_with(rest) && rest.len() > 200 && mark.len() == 16);
             assert!(leaf.len() + LONGEST_END.len() <= NAME_MAX);
+            assert!(!other.contains(base));
+            // It is found, and only for the file that it is of.
+            let mut s = Server::new(&[], &[]);
+            let copy = format!("{}.nora-save", base.name);
+            s.put(&copy, NEW);
+            let left = left_over(&s, &format!("d/abc{end}"), &here(), None);
+            assert_eq!(left.other, Some(copy));
+            let left = left_over(&s, &format!("d/abd{end}"), &here(), None);
+            assert_eq!(left, Left::default());
         }
-        let mut s = Server::new(&[], &[]);
-        s.put(&format!("{}.nora-save", all[0].name), NEW);
-        let left = left_over(&s, &format!("d/{long}"), &here(), None);
-        assert_eq!(left, Left::default());
+        // The longest that a copy can have as it is.
+        let most = "x".repeat(NAME_MAX - LONGEST_END.len());
+        assert_eq!(all(&most)[0].name, format!("d/{most}"));
+        assert_ne!(all(&format!("x{most}"))[0].name, format!("d/x{most}"));
+    }
+
+    #[test]
+    fn no_two_files_have_one_name_for_their_copies() {
+        // Every name from the root of up to six characters, of those that mean something here.
+        let mut whole = vec![String::from("/")];
+        let mut seen = BTreeMap::new();
+        while let Some(name) = whole.pop() {
+            for c in ['a', '%', '=', '/'] {
+                if !(c == '/' && name.ends_with('/')) && name.len() < 7 {
+                    whole.push(format!("{name}{c}"));
+                }
+            }
+            let of = flat(&name);
+            assert!(!of.contains('/'));
+            assert_eq!(seen.insert(of, name.clone()), None, "{name}");
+        }
+        assert!(seen.len() > 2000, "{}", seen.len());
     }
 
     #[test]
@@ -1296,7 +1535,7 @@ mod tests {
                 home: home.map(|h| h.to_string()),
                 cwd: cwd.map(|c| c.to_string()),
             };
-            let all = places(path, &here).into_iter().map(|b| b.name);
+            let all = places(path, None, &here).into_iter().map(|b| b.name);
             all.collect::<Vec<_>>()
         };
         let home = Some("/home/m/");
