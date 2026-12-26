@@ -465,10 +465,10 @@ index 3ee3ad8..c31e512 100644
              int fd;
 diff --git b/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
 new file mode 100644
-index 0000000..b7f258a
+index 0000000..8cbf0cb
 --- /dev/null
 +++ b/Source/WebKit/PlatformThylacine.cmake
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,115 @@
 +include(Headers.cmake)
 +include(Platform/Curl.cmake)
 +include(Platform/Skia.cmake)
@@ -520,17 +520,17 @@ index 0000000..b7f258a
 +
 +    UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +
-+    UIProcess/WebsiteData/playstation/WebsiteDataStorePlayStation.cpp
++    UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 +
 +    UIProcess/playstation/PageClientImpl.cpp
 +    UIProcess/playstation/PlayStationWebView.cpp
 +    UIProcess/playstation/WebPageProxyPlayStation.cpp
 +    UIProcess/playstation/WebPreferencesPlayStation.cpp
-+    UIProcess/playstation/WebProcessPoolPlayStation.cpp
 +
 +    UIProcess/skia/BackingStoreSkia.cpp
 +
 +    UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
++    UIProcess/thylacine/WebProcessPoolThylacine.cpp
 +
 +    WebProcess/InjectedBundle/playstation/InjectedBundlePlayStation.cpp
 +
@@ -569,6 +569,7 @@ index 0000000..b7f258a
 +    "${WEBKIT_DIR}/UIProcess/API/C/playstation"
 +    "${WEBKIT_DIR}/UIProcess/API/playstation"
 +    "${WEBKIT_DIR}/UIProcess/CoordinatedGraphics"
++    "${WEBKIT_DIR}/UIProcess/Launcher/thylacine"
 +    "${WEBKIT_DIR}/UIProcess/playstation"
 +    "${WEBKIT_DIR}/WebProcess/WebPage/CoordinatedGraphics"
 +)
@@ -912,25 +913,53 @@ index 0000000..3f8ae35
 +        canvas->restore();
 +    }
 +}
-diff --git a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
-index ae33a6b..ec5720a 100644
---- a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
-+++ b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
-@@ -99,7 +99,7 @@ struct ProcessLaunchOptions {
- #endif
- #endif
- 
--#if PLATFORM(PLAYSTATION)
-+#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
-     String processPath { };
-     int32_t userId { -1 };
- #endif
+diff --git b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
+new file mode 100644
+index 0000000..a774a75
+--- /dev/null
++++ b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
+@@ -0,0 +1,35 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include <wtf/Forward.h>
++
++namespace WebKit {
++
++// The file that every process of the engine is started from. Main thread only; /webkit/webkit when nobody says otherwise.
++void setEngineProgram(const String& path);
++
++} // namespace WebKit
 diff --git b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 new file mode 100644
-index 0000000..c1e79f4
+index 0000000..9706766
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,133 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -959,6 +988,7 @@ index 0000000..c1e79f4
 +#include "config.h"
 +#include "ProcessLauncher.h"
 +
++#include "EngineProgram.h"
 +#include "IPCUtilities.h"
 +#include <errno.h>
 +#include <signal.h>
@@ -967,6 +997,8 @@ index 0000000..c1e79f4
 +#include <sys/socket.h>
 +#include <sys/wait.h>
 +#include <unistd.h>
++#include <wtf/MainThread.h>
++#include <wtf/NeverDestroyed.h>
 +#include <wtf/RunLoop.h>
 +#include <wtf/SafeStrerror.h>
 +#include <wtf/Threading.h>
@@ -992,9 +1024,16 @@ index 0000000..c1e79f4
 +    RELEASE_ASSERT_NOT_REACHED();
 +}
 +
-+static CString executablePath(const ProcessLauncher::LaunchOptions& options)
++static CString& engineProgram()
 +{
-+    return options.processPath.isEmpty() ? CString("/webkit/webkit"_s) : options.processPath.utf8();
++    ASSERT(isMainThread());
++    static NeverDestroyed<CString> program { "/webkit/webkit"_s };
++    return program;
++}
++
++void setEngineProgram(const String& path)
++{
++    engineProgram() = path.utf8();
 +}
 +
 +// A child stays ours to name until it is waited for, also when it has ended by itself: its number is not given out again before.
@@ -1009,7 +1048,7 @@ index 0000000..c1e79f4
 +void ProcessLauncher::launchProcess()
 +{
 +    auto socketPair = IPC::createPlatformConnection(SOCK_SEQPACKET);
-+    auto path = executablePath(m_launchOptions);
++    auto path = engineProgram();
 +    auto role = roleName(m_launchOptions.processType);
 +    auto processIdentifier = String::number(m_launchOptions.processIdentifier.toUInt64()).utf8();
 +    auto connectionIdentifier = String::number(childConnectionDescriptor).utf8();
@@ -1093,50 +1132,6 @@ index c0d067c..c5dc3c6 100644
  void WebPreferences::platformInitializeStore()
  {
      notImplemented();
-diff --git a/Source/WebKit/UIProcess/WebProcessPool.h b/Source/WebKit/UIProcess/WebProcessPool.h
-index cad2f07..43d252c 100644
---- a/Source/WebKit/UIProcess/WebProcessPool.h
-+++ b/Source/WebKit/UIProcess/WebProcessPool.h
-@@ -540,7 +540,7 @@ public:
-     void notifyPreferencesChanged(const String& domain, const String& key, const std::optional<String>& encodedValue);
- #endif
- 
--#if PLATFORM(PLAYSTATION)
-+#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
-     const String& webProcessPath() const LIFETIME_BOUND { return m_resolvedPaths.webProcessPath; }
-     const String& networkProcessPath() const LIFETIME_BOUND { return m_resolvedPaths.networkProcessPath; }
-     int32_t userId() const { return m_userId; }
-@@ -915,7 +915,7 @@ private:
-         String injectedBundlePath;
-         String uiProcessBundleResourcePath;
- 
--#if PLATFORM(PLAYSTATION)
-+#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
-         String webProcessPath;
-         String networkProcessPath;
- #endif
-@@ -971,7 +971,7 @@ private:
-     WebProcessWithMediaStreamingCounter m_webProcessWithMediaStreamingCounter;
-     bool m_mediaStreamingActivity { false };
- 
--#if PLATFORM(PLAYSTATION)
-+#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
-     int32_t m_userId { -1 };
- #endif
- 
-diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-index 15b71da..5599ac9 100644
---- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
-+++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-@@ -609,7 +609,7 @@ void WebProcessProxy::getLaunchOptions(ProcessLauncher::LaunchOptions& launchOpt
-     if (isPrewarmed())
-         launchOptions.extraInitializationData.add<HashTranslatorASCIILiteral>("is-prewarmed"_s, "1"_s);
- 
--#if PLATFORM(PLAYSTATION)
-+#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
-     launchOptions.processPath = m_processPool->webProcessPath();
-     launchOptions.userId = m_processPool->userId();
- #endif
 diff --git a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
 index 738e401..b7d5524 100644
 --- a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
@@ -1222,6 +1217,77 @@ index 738e401..b7d5524 100644
      return websiteDataDirectoryFileSystemRepresentation("resourcemonitorthrottler"_s, baseDataDirectory);
  #else
      return websiteDataDirectoryFileSystemRepresentation("ResourceMonitorThrottler"_s, baseDataDirectory);
+diff --git b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
+new file mode 100644
+index 0000000..0908ac4
+--- /dev/null
++++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
+@@ -0,0 +1,65 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WebsiteDataStore.h"
++
++#include <stdlib.h>
++#include <wtf/FileSystem.h>
++
++namespace WebKit {
++
++static String underHome(const String& base, ASCIILiteral place, const String& name)
++{
++    if (!base.isNull())
++        return FileSystem::pathByAppendingComponent(base, name);
++    auto* home = getenv("HOME");
++    return FileSystem::pathByAppendingComponents(home && *home ? String::fromUTF8(home) : "/tmp"_s, std::initializer_list<StringView> { "lib/webkit"_s, place, name });
++}
++
++void WebsiteDataStore::platformInitialize()
++{
++}
++
++void WebsiteDataStore::platformDestroy()
++{
++}
++
++String WebsiteDataStore::cacheDirectoryFileSystemRepresentation(const String& directoryName, const String& baseCacheDirectory, ShouldCreateDirectory)
++{
++    return underHome(baseCacheDirectory, "cache"_s, directoryName);
++}
++
++String WebsiteDataStore::websiteDataDirectoryFileSystemRepresentation(const String& directoryName, const String& baseDataDirectory, ShouldCreateDirectory)
++{
++    return underHome(baseDataDirectory, "data"_s, directoryName);
++}
++
++UnifiedOriginStorageLevel WebsiteDataStore::defaultUnifiedOriginStorageLevel()
++{
++    return UnifiedOriginStorageLevel::None;
++}
++
++} // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/playstation/PlayStationWebView.cpp b/Source/WebKit/UIProcess/playstation/PlayStationWebView.cpp
 index 705c9d0..cf0bb2d 100644
 --- a/Source/WebKit/UIProcess/playstation/PlayStationWebView.cpp
@@ -1313,6 +1379,69 @@ index 0000000..1ab74a1
 +        return;
 +    pasteboard().clear();
 +    pasteboard().set(pasteboardType, text);
++}
++
++} // namespace WebKit
+diff --git b/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
+new file mode 100644
+index 0000000..3c650b3
+--- /dev/null
++++ b/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
+@@ -0,0 +1,57 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WebProcessPool.h"
++
++#include "APIProcessPoolConfiguration.h"
++#include "EngineProgram.h"
++#include "WebProcessCreationParameters.h"
++
++namespace WebKit {
++
++void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
++{
++    if (auto& program = m_configuration->webProcessPath(); !program.isEmpty())
++        setEngineProgram(program);
++}
++
++void WebProcessPool::platformInitializeNetworkProcess(NetworkProcessCreationParameters&)
++{
++}
++
++void WebProcessPool::platformInitializeWebProcess(const WebProcessProxy&, WebProcessCreationParameters&)
++{
++}
++
++void WebProcessPool::platformInvalidateContext()
++{
++}
++
++void WebProcessPool::platformResolvePathsForSandboxExtensions()
++{
 +}
 +
 +} // namespace WebKit
@@ -1578,10 +1707,10 @@ index 0000000..dd8075f
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git b/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000..13626c8
+index 0000000..65aa8b2
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,201 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1743,11 +1872,10 @@ index 0000000..13626c8
 +
 +    WKRunLoopInitializeMain();
 +    auto contextConfiguration = adoptWK(WKContextConfigurationCreate());
-+    // Started by a path, this file is the other processes' program as well; by a bare name, the installed one is.
++    // Started by a path, this file is the program of all the engine's processes; by a bare name, the installed one is.
 +    if (strchr(argv[0], '/')) {
 +        auto self = adoptWK(WKStringCreateWithUTF8CString(argv[0]));
 +        WKContextConfigurationSetWebProcessPath(contextConfiguration.get(), self.get());
-+        WKContextConfigurationSetNetworkProcessPath(contextConfiguration.get(), self.get());
 +    }
 +    auto context = adoptWK(WKContextCreateWithConfiguration(contextConfiguration.get()));
 +    auto store = adoptWK(WKWebsiteDataStoreCreateNonPersistentDataStore());
