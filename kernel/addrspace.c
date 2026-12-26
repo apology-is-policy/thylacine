@@ -305,7 +305,7 @@ static bool copy_sleep(struct AddrSpace *as) {
 
 // Lock held. The last one wakes the forks that wait for it (copy_begin). While a copy runs there
 // are none: they wait for its end, as everybody does.
-static void copy_hold_ends(struct AddrSpace *as) {
+void addrspace_let_copies_locked(struct AddrSpace *as) {
     if (as->copy_holds == 0) extinction("a hold on copies ends that nobody has");
     if (--as->copy_holds == 0 && !as->copying) poll_waiter_list_wake(&as->copy_waiters);
 }
@@ -318,25 +318,34 @@ static void copy_hold_ends(struct AddrSpace *as) {
 // likes, and the space may be another Proc's too. So a stop ends the wait, and the thread parks
 // holding nothing off (BUGGY_STOPPED_HOLDS). When it goes on it looks again.
 __attribute__((noinline))
-bool addrspace_await_copy(struct AddrSpace *as) {
+bool addrspace_await_copy_and_hold(struct AddrSpace *as) {
     struct Thread *t = current_thread();
     bool lives = true;
+    as->copy_holds++;
     while (lives && as->copying) {
         if (as->copying == t) extinction("a fork waits for its own copy");
         if (t->proc && proc_stop_requested(t->proc)) {
+            addrspace_let_copies_locked(as);
             spin_unlock(&as->lock);
             lives = proc_stop_sleeper_park(t) != SLEEP_INTR;
             spin_lock(&as->lock);
+            as->copy_holds++;
             continue;
         }
-        as->copy_holds++;
         t->stop_unwinds = true;
         lives = copy_sleep(as) || t->stop_unwound;
         t->stop_unwinds = t->stop_unwound = false;
-        copy_hold_ends(as);
     }
-    if (!lives) spin_unlock(&as->lock);
-    return lives;
+    if (lives) return true;
+    addrspace_let_copies_locked(as);
+    spin_unlock(&as->lock);
+    return false;
+}
+
+bool addrspace_await_copy(struct AddrSpace *as) {
+    if (!addrspace_await_copy_and_hold(as)) return false;
+    addrspace_let_copies_locked(as);
+    return true;
 }
 
 bool addrspace_lock_change(struct AddrSpace *as) {
@@ -378,7 +387,7 @@ bool addrspace_try_hold_copies(struct AddrSpace *as) {
 
 void addrspace_let_copies(struct AddrSpace *as) {
     spin_lock(&as->lock);
-    copy_hold_ends(as);
+    addrspace_let_copies_locked(as);
     spin_unlock(&as->lock);
 }
 

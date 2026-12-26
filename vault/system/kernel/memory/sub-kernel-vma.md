@@ -687,7 +687,9 @@ boot, 2026-12-26, 066a0d360; `measure5` in microseconds):
 
 With three walks instead of one the first row was 12,607. The last row is the longest hold known:
 16,384 mappings of one waterhole, each in a page table of its own, and each table keeps a leaf
-until the hold ([[sub-kernel-waterhole]]). `PROC_SHARED_MAP_MAX_PAGES` allows twice as many. A table
+until the hold ([[sub-kernel-waterhole]]). In five more boots that day it was 19.2 to 21.3 ms, and
+the same 16,384 side by side, with nothing between them, 4.9 to 5.5. Before the long calls gave way
+(dfe6c7492) the two were 30.1 and 18.5. `PROC_SHARED_MAP_MAX_PAGES` allows twice as many. A table
 that no other memory uses must keep its leaf too: a sibling may map and unmap beside it between
 two pieces, and that unmap gives an empty table back.
 

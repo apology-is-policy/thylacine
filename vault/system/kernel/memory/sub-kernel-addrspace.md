@@ -202,8 +202,11 @@ next copy too, which may take the leaf out again before the store has run once m
 and 8 threads that fork without a pause it met two at most, 18 ms (one boot, 2026-12-26). When a
 copy did not wait for who had been woken it met 1, 5 and 19, and 62 ms.
 An access that needs two pages is worse off, for a copy may take the first while it waits for
-the second (audit round 37, F2). Nothing rules that out; what helps is that a fork which the
-last waiter wakes comes too late to take the page back.
+the second (audit round 37, F2). Nothing rules that out. Beside 3 and 8 such threads it met 4
+forks and 9 at most, 16 and 32 ms (the worse of two boots, 2026-12-26). A page fault therefore
+lets the forks go only when its page is in (`addrspace_await_copy_and_hold`): when the last
+waiter woke them as it took the lock, they were at the lock by the time the fault was served, and
+the same access met 7 and 15, 23 and 51 ms.
 
 `copy_begin` sets `AddrSpace.copying` to the thread that forks, in a hold that found all of
 this: no other copy runs; nothing of the space is leaving, or a page on its way out would be
@@ -225,13 +228,14 @@ off; and the space maps no memory that another program lent, which no fork copie
   whose page-in from a file began before the copy ends in the middle of it: its leaf is
   read-only, on a page of a Burrow that parent and child share.
 - **Who waits holds copies off**, from the start of its wait until it has had the lock
-  (`addrspace_await_copy`), so the next copy begins after everybody that the last one woke. A
+  (`addrspace_await_copy`), and a page fault until its page is in
+  (`addrspace_await_copy_and_hold`), so the next copy begins after everybody that the last one woke. A
   stop is the exception. A stopped thread parks for as long as its debugger or its shell likes,
   and another Proc may fork the same space. So a stop ends the wait (`stop_unwinds`,
   [[sub-kernel-rendez]]), and the thread parks holding nothing off; when it goes on it looks
   again, and waits as any other if a copy runs (audit round 37, F1; `fork_copy.a_resumed_waiter`).
 - **A fork waits for them asleep** (`copy_begin`), on the same list, and the last one wakes it
-  (`copy_hold_ends`, under `lock`; its walk is as long as the forks that wait). Nobody waits
+  (`addrspace_let_copies_locked`, under `lock`; its walk is as long as the forks that wait). Nobody waits
   awake for a copy or for its beginning. Two threads that did, in the INTERACTIVE band, would
   keep the thread they wait for from their CPU for good (audit round 37, F3).
 - **A store through a leaf that is still there goes on.** No lock could stop it. The page has

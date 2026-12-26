@@ -260,6 +260,12 @@ bool addrspace_lock_change(struct AddrSpace *as);
 // begins before this thread has had the lock, unless it was stopped while it waited.
 bool addrspace_await_copy(struct AddrSpace *as);
 
+// The same, and copies stay held off if it is true. For the page fault, which ends that when its
+// page is in: a fork that is woken sooner is at the lock by then, and may take the page
+// back before the instruction has run again.
+bool addrspace_await_copy_and_hold(struct AddrSpace *as);
+void addrspace_let_copies_locked(struct AddrSpace *as);
+
 // The same for a change that must be made even by a thread that is to die: no death ends the
 // wait (Thread.death_held).
 void addrspace_lock_to_finish(struct AddrSpace *as);
@@ -267,8 +273,8 @@ void addrspace_lock_to_finish(struct AddrSpace *as);
 // Between these two no copy of `as` begins, and none runs. For a stretch whose change, or
 // whose access to the space's memory, cannot wait where it is made: an exiting thread's store
 // to its thread-id word (ARCH 7.3.1), the frame of a note, and the close of a file that unmaps.
-// Short, and without a wait of its own, for a fork waits for its end awake. The first may wait;
-// no lock may be held.
+// Short, and without a wait of its own, for the forks of every Proc on the space wait for its
+// end. The first may wait; no lock may be held.
 void addrspace_hold_copies(struct AddrSpace *as);
 // The same without the wait, for a caller that holds another lock. False, and nothing is held
 // off: a copy runs, and is to be waited for with that lock let go, by the third. That one holds
