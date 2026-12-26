@@ -139,6 +139,7 @@
 #include <thylacine/image.h>
 #include <thylacine/loom.h>
 #include <thylacine/loom_service_syscall.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/notes.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
@@ -148,6 +149,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/syscall.h>
+#include <thylacine/voucher.h>
 
 // ---------------------------------------------------------------------------
 // thread.create_user_ctx_layout
@@ -1101,6 +1103,7 @@ static struct Thread    *volatile g_ewp_peer;
 static struct AddrSpace *volatile g_ewp_old;
 static volatile bool g_ewp_ready, g_ewp_setup_failed, g_ewp_swapped, g_ewp_abandoned;
 static volatile int  g_ewp_count_after;
+static volatile bool g_ewp_maker_had, g_ewp_maker_left;     // the old image's vouchers (voucher.h)
 
 // The exec'ing thread. Its peer is FABRICATED: created, never readied, and
 // committed EXITING with on_cpu raised under the lock -- the state a real
@@ -1140,7 +1143,10 @@ static void ewp_entry(void *arg) {
         exits("abandoned");
     }
 
+    p->voucher_maker = voucher_maker_new();
+    g_ewp_maker_had  = p->voucher_maker != NULL;
     proc_exec_replace(p, nas, p->phenotype);
+    g_ewp_maker_left = p->voucher_maker != NULL;
     g_ewp_swapped = true;
     s = proc_threads_lock(p);
     g_ewp_count_after = p->thread_count;
@@ -1160,8 +1166,9 @@ void test_proc_exec_waits_for_exiting_peer(void) {
     g_ewp_peer = NULL;
     g_ewp_old  = NULL;
     g_ewp_ready = g_ewp_setup_failed = g_ewp_swapped = g_ewp_abandoned = false;
+    g_ewp_maker_had = g_ewp_maker_left = false;
     g_ewp_count_after = -1;
-    u64 waits0 = proc_exec_peer_waits_for_test();
+    u64 waits0 = proc_peer_waits_for_test();
 
     int child_pid = rfork(RFPROC, ewp_entry, NULL);
     TEST_ASSERT(child_pid > 0, "rfork failed");
@@ -1177,10 +1184,10 @@ void test_proc_exec_waits_for_exiting_peer(void) {
     if (g_ewp_ready) {
         struct Proc *cp = g_ewp_proc;
         u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (proc_exec_peer_waits_for_test() == waits0 && !ewp_as_swapped(cp) &&
+        while (proc_peer_waits_for_test() == waits0 && !ewp_as_swapped(cp) &&
                timer_now_ns() < deadline)
             sched();
-        waited = proc_exec_peer_waits_for_test() != waits0;
+        waited = proc_peer_waits_for_test() != waits0;
         // The peer stays on its CPU a while longer; exec must keep waiting.
         u64 hold = timer_now_ns() + 20000000ull;
         while (timer_now_ns() < hold)
@@ -1203,6 +1210,7 @@ void test_proc_exec_waits_for_exiting_peer(void) {
     TEST_ASSERT(waited, "exec found the peer not yet freed and waited");
     TEST_ASSERT(g_ewp_swapped, "exec finished once the peer was freed");
     TEST_EXPECT_EQ(g_ewp_count_after, 1, "the new image starts alone");
+    TEST_ASSERT(g_ewp_maker_had && !g_ewp_maker_left, "and without the old one's vouchers");
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,10 +1313,10 @@ static void ewr_tail_hook(void) {
     g_ewr_peer_cpu = smp_cpu_idx_self();
     __atomic_store_n(&g_ewr_in_tail, true, __ATOMIC_RELEASE);
     u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (proc_exec_peer_waits_for_test() == g_ewr_waits0 && !ewr_as_swapped() &&
+    while (proc_peer_waits_for_test() == g_ewr_waits0 && !ewr_as_swapped() &&
            timer_now_ns() < deadline)
         __asm__ __volatile__("yield" ::: "memory");
-    g_ewr_waited = proc_exec_peer_waits_for_test() != g_ewr_waits0;
+    g_ewr_waited = proc_peer_waits_for_test() != g_ewr_waits0;
     u64 hold = timer_now_ns() + 20000000ull;
     while (timer_now_ns() < hold)
         __asm__ __volatile__("yield" ::: "memory");
@@ -1338,7 +1346,7 @@ static void ewr_entry(void *arg) {
     g_ewr_old = p->as;
     proc_table_lock_release(s);
     g_ewr_proc   = p;
-    g_ewr_waits0 = proc_exec_peer_waits_for_test();
+    g_ewr_waits0 = proc_peer_waits_for_test();
     peer->cpu_pinned = true;
     ready_on(cpu, peer);
     (void)gic_send_ipi(cpu, IPI_RESCHED);
@@ -1869,6 +1877,7 @@ void test_thread_kernel_memory_charged_to_the_pool(void) {
                    "the reaper returned the thread's charge before its unlink");
 }
 
+static volatile u64  g_tpr_told;
 static volatile u32  g_tpr_edge, g_tpr_after_refusals, g_tpr_exempt, g_tpr_kproc, g_tpr_at_edge;
 static volatile bool g_tpr_made, g_tpr_user_refused, g_tpr_alloc_refused, g_tpr_for_refused;
 static volatile bool g_tpr_exempt_made, g_tpr_kproc_made, g_tpr_edge_made, g_tpr_full_refused;
@@ -1891,6 +1900,7 @@ static void tpr_entry(void *arg) {
     const u32 park = room - (T - 1u);
     capacity_pool_park_for_test(park);
     g_tpr_edge = capacity_pool_charged();
+    const u64 told = A->account->refused;
     struct Thread *a = thread_create_with_arg(A, c0_never_entry, NULL);
     struct Thread *b = thread_alloc_user(A, C0_USER_ENTRY, C0_USER_SP, 0, 0);
     struct Thread *f = test_kthread_create_for(A, c0_never_entry, NULL);
@@ -1898,6 +1908,7 @@ static void tpr_entry(void *arg) {
     g_tpr_alloc_refused = b == NULL;
     g_tpr_for_refused   = f == NULL;
     g_tpr_after_refusals = capacity_pool_charged();
+    g_tpr_told = A->account->refused - told;
     struct Thread *x = thread_create_with_arg(S, c0_never_entry, NULL);
     g_tpr_exempt_made = x != NULL;
     g_tpr_exempt = capacity_pool_charged();
@@ -1929,6 +1940,7 @@ void test_thread_pool_refuses_users_keeps_tcb(void) {
     // The pool's reclaim would otherwise strip the idle images earlier exec
     // tests left cached and move the refusal point.
     (void)image_cache_evict_idle_for_test();
+    g_tpr_told = 0;
     g_tpr_edge = g_tpr_after_refusals = g_tpr_exempt = g_tpr_kproc = g_tpr_at_edge = 0;
     g_tpr_made = g_tpr_user_refused = g_tpr_alloc_refused = g_tpr_for_refused = false;
     g_tpr_exempt_made = g_tpr_kproc_made = g_tpr_edge_made = g_tpr_full_refused = false;
@@ -1946,6 +1958,7 @@ void test_thread_pool_refuses_users_keeps_tcb(void) {
     TEST_ASSERT(g_tpr_alloc_refused, "so is its user thread");
     TEST_ASSERT(g_tpr_for_refused, "and a kthread that would work for it");
     TEST_EXPECT_EQ(g_tpr_after_refusals, g_tpr_edge, "the refusals charged nothing");
+    TEST_EXPECT_EQ(g_tpr_told, 3ull, "and each is the payer's to hear of");
     TEST_ASSERT(g_tpr_exempt_made, "the TCB's thread is made past the edge");
     TEST_EXPECT_EQ(g_tpr_exempt, pool + 1u, "counted, not refused");
     TEST_ASSERT(g_tpr_kproc_made, "a kproc thread is made");

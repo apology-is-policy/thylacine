@@ -869,7 +869,10 @@ EOF
     # venus-prove above in every respect: mesa-fork-fetched, ramfs bin/,
     # stripped, optional + announced, identity-witnessed against the stale-fetch
     # trap.
-    if [[ -f "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove" ]]; then
+    if [[ -f "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove" ]] \
+        && ! prebuilt_window_pays "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove"; then
+        echo "    ramfs: NOT staging thylacine-vk-sdl-prove: it was linked with a window client that names nobody who pays, and tapestryd refuses its windows (TAPESTRY.md 18.3a); link it again"
+    elif [[ -f "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove" ]]; then
         local vkp_src="$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove"
         "$LLVM_PREFIX/bin/llvm-strip" -o "$ramfs_bin/thylacine-vk-sdl-prove" "$vkp_src" 2>/dev/null \
             || cp "$vkp_src" "$ramfs_bin/thylacine-vk-sdl-prove"
@@ -888,7 +891,9 @@ EOF
     # vkquake.pak), so a ramfs-only boot runs the engine to the "couldn't
     # load pak" error and no further. Optional + announced on the same
     # terms as the witnesses above.
-    if [[ -f "$BUILD_DIR/clade/gl/vkquake" ]]; then
+    if [[ -f "$BUILD_DIR/clade/gl/vkquake" ]] && ! prebuilt_window_pays "$BUILD_DIR/clade/gl/vkquake"; then
+        echo "    ramfs: NOT staging vkquake: it was linked with a window client that names nobody who pays, and tapestryd refuses its windows (TAPESTRY.md 18.3a); fetch the venus link set and build it again"
+    elif [[ -f "$BUILD_DIR/clade/gl/vkquake" ]]; then
         local vkq_src="$BUILD_DIR/clade/gl/vkquake"
         "$LLVM_PREFIX/bin/llvm-strip" -o "$ramfs_bin/vkquake" "$vkq_src" 2>/dev/null \
             || cp "$vkq_src" "$ramfs_bin/vkquake"
@@ -1150,6 +1155,13 @@ DOSBOXCONF
     python3 "$REPO_ROOT/tools/check-expect-forms.py" --self-test \
         && python3 "$REPO_ROOT/tools/check-expect-forms.py" --root "$REPO_ROOT" \
         || { echo "==> expect form check FAILED -- see tools/check-expect-forms.py" >&2
+             exit 1; }
+
+    # An unbound chord does nothing and says nothing, and the scenario blames the system.
+    echo "==> scenario chord check (a scenario presses what is bound)"
+    python3 "$REPO_ROOT/tools/check-scenario-chords.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-scenario-chords.py" --root "$REPO_ROOT" \
+        || { echo "==> scenario chord check FAILED -- see tools/check-scenario-chords.py" >&2
              exit 1; }
 
     # WebKit's patches carry call numbers and limits of the kernel's, and most builds
@@ -4866,8 +4878,9 @@ build $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknow
     # I-47 (HALCYON.md 14.7 + 14.7.2): the inline-media E2E fixtures, baked under
     # EITHER the system-renderer lever (the console spike) OR the session lever
     # (the per-user session-path channel, 14.7.2) -- both drive `view`/`gallery`,
-    # so a session build needs /test.png too. Default aurora images stay byte-stable.
-    if [[ "$first_start" != ON ]] && [[ "${THYLACINE_HALCYON:-0}" != "0" || "${THYLACINE_HALCYON_SESSION:-0}" != "0" ]]; then
+    # so a session build needs /test.png too. So does a build that names a profile: its
+    # scenarios start a session from the shell. Default aurora images stay byte-stable.
+    if [[ "$first_start" != ON ]] && [[ "${THYLACINE_HALCYON:-0}" != "0" || "${THYLACINE_HALCYON_SESSION:-0}" != "0" || -n "${THYLACINE_HALCYON_PROFILE:-}" ]]; then
         # I-47 (HALCYON.md 14.7): the inline-media E2E fixture. A committed
         # 640x400 RGB witness card (usr/view/testdata/make-test-png.py) baked at
         # /test.png so `view /test.png` displays it inline. Gated with the
@@ -7006,6 +7019,14 @@ CC1
     mv "$out.tmp" "$out"
     echo "    dosbox-x: $(wc -c < "$out" | tr -d ' ') bytes (ET_EXEC, static)"
     ledger "dosbox-x: BUILT"
+}
+
+# Whether a program linked before this build has the SDL port's window client that names who pays
+# for its pixels. The word stands alone in that client; Mesa's own, for buffers, is a format string.
+prebuilt_window_pays() {
+    local words
+    words=$("$LLVM_PREFIX/bin/llvm-strings" -a "$1" | grep -cxF " fund=") || true
+    [[ "${words:-0}" -gt 0 ]]
 }
 
 build_vkquake() {

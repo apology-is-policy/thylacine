@@ -42,9 +42,11 @@
 #include <thylacine/addrspace.h>
 #include <thylacine/burrow.h>
 #include <thylacine/exec.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/pagemap.h>
 #include <thylacine/proc.h>
+#include <thylacine/retain.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/syscall.h>
 #include <thylacine/types.h>
@@ -584,6 +586,34 @@ void test_anon_merge_second_bias_is_never_extended(void) {
 // bias, is never extended: an extension in one space cannot see the other's
 // mapping of the offsets it would hand out. The control is the same Burrow
 // mapped into one space only, one variable away, which merges.
+// A claim is paid for the size its object had. Nothing claims lazy memory today; what does one
+// day finds that its Burrow does not grow. The control is the last leg of the test below.
+void test_anon_merge_a_claimed_burrow_is_never_extended(void) {
+    struct test_retained was = test_retained_now();
+    struct retain_claim claim = { 0 };
+    bool claimed = false, mapped = false;
+    struct Proc *p = mk();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct Burrow *b = burrow_create_anon_lazy(2 * P);
+    if (b) {
+        claimed = retain(burrow_retainee(b), account_root());
+        if (claimed) claim = retain_name(burrow_retainee(b), account_root());
+        spin_lock(&p->as->lock);
+        mapped = burrow_map(p, b, BASE, 2 * P, VMA_PROT_RW) == 0;
+        spin_unlock(&p->as->lock);
+        burrow_unref(b);
+    }
+    s64    got   = reserve(p, P, PR_RW);
+    u32    vmas  = count_vmas(p->as);
+    size_t pages = mapped ? b->page_count : 0;
+    drop(p);
+    if (claimed) retain_settle(&claim);
+    TEST_ASSERT(claimed && mapped, "a lazy Burrow with a claim, mapped once");
+    TEST_ASSERT(got > 0 && vmas == 2, "the reserve beside it is a mapping of its own");
+    TEST_EXPECT_EQ((u64)pages, 2ull, "and the claimed one has the size it was claimed at");
+    TEST_ASSERT(test_retained_same(&was), "the claim is settled");
+}
+
 void test_anon_merge_another_space_is_never_extended(void) {
     struct verdict vd = { NULL };
     s64 s_two = -1, s_one = -1;

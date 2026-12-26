@@ -344,7 +344,8 @@ create ref 1) → byte-mode flag and cape mark if selected
 → +1 ref
 for the backlog slot → `srv_backlog_push_locked` (re-checks LIVE
 atomically with the enqueue — the tombstone-between-check-and-push
-window is closed here, the pre-check being only an optimization) → wake
+window is closed here, the pre-check being only an optimization; a 9P-mode
+connection only once its session is paid for, `srv_publish_paid`) → wake
 the accept rendez + listener pollers after release. Then the endpoint
 split: byte-mode wraps the create ref into a CSRVCLIENT conn Spoor;
 9P-mode drives the blocking attach handshake LOCK-FREE (the poster,
@@ -426,8 +427,13 @@ Without the memory for it the mount is an ordinary one, which ends with its serv
   the system's mount, and only its session keeps the fast tables, first and later
   (`srv_again.the_first_opener_pays`).
 - From there it is the ordinary connect: `srv_connect_prepare` on the captured generation (a
-  post that changed in between is refused), publish, wake, and the handshake with no lock held
-  in `srv_session_of`, which `devsrv_open_connect` runs too.
+  post that changed in between is refused), `srv_publish_paid`, and the handshake with no lock held
+  in `srv_session_of`, both of which `devsrv_open_connect` runs too.
+- `srv_publish_paid` asks for the session's price before the connection stands in the backlog. A
+  payer without room is told `T_E_NOMEM` and the server hears nothing, however often it asks;
+  before 2026-12-26 each try left a dead connection in the queue (audit round 9, F5). The dead
+  session is the mount's until the new one is there, so the payer needs room for both.
+  `srv_again.no_room_is_no_connection`.
 
 It neither waits for a post nor tries twice: no service is `T_E_NOENT` at once.
 

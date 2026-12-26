@@ -174,8 +174,10 @@ static int srvconn_transport_close(void *ctx) {
 }
 
 // EOF on both rings, every party woken: the server's worker leaves its serve
-// loop. Spinlocks and wakes only, and it frees nothing -- the adapter's ref
-// stays for close, whose own teardown is then a no-op.
+// loop. It runs under the client's lock, so it only takes locks that nobody
+// holds while waiting for that one: srvconn's, then the ones under which the
+// clients' vouchers end and their records are freed. The adapter's ref stays
+// for close, whose own teardown is then a no-op.
 static void srvconn_transport_hangup(void *ctx) {
     struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;
     if (!st)                                     return;
@@ -238,8 +240,8 @@ struct SrvConn *p9_srvconn_transport_conn(const struct p9_client *c) {
     if (!c) return NULL;
     // The backend downcast (header contract): every transport ctx struct
     // leads with a distinct u32 magic, so a non-srvconn backend fails here
-    // instead of mis-casting. Reading 4 bytes of any live ctx is safe; the
-    // pointer returned is for identity comparison only.
+    // instead of mis-casting. Reading 4 bytes of any live ctx is safe, and
+    // only close, at the session's last reference, clears st->cn.
     struct p9_srvconn_transport *st =
         (struct p9_srvconn_transport *)c->transport.ops.ctx;
     if (!st || st->magic != P9_SRVCONN_TRANSPORT_MAGIC) return NULL;

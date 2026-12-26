@@ -71,6 +71,52 @@ what they read. If the reader leaves before they have sent all of it, they print
 `the connection broke off`, with the same status, when the other side resets the
 connection. What it had sent before is still printed.
 
+### End the input of a command
+
+A command that reads the terminal, such as `cat` without a file, goes on reading
+until its input ends. Press Ctrl-D on an empty line to end it. After text on the
+line, Ctrl-D gives the command that text without a newline, and a second Ctrl-D
+ends the input.
+
+At the prompt of `ut`, Ctrl-D on an empty line ends the shell. A Ctrl-D typed while
+a command runs that does not read it is dropped and does not reach the prompt.
+
+Full-screen programs receive Ctrl-D as a key.
+
+### Stop a job and continue it
+
+Press Ctrl-Z to stop the program in the foreground. `ut` prints the job's number
+and returns to the prompt:
+
+```text
+[1]+  Stopped  cat
+```
+
+Run `fg` to continue the job in the foreground, or `bg` to continue it in the
+background. Both take a job number, as in `fg %1`, and choose the newest job
+without one. `jobs` lists the jobs with their state.
+
+A program started with `&` that reads the terminal is stopped at the read, so
+that it takes none of the text typed at the prompt. Its line is printed before
+the next prompt that follows a command:
+
+```text
+[1]+  Stopped (tty input)  cat
+```
+
+Run `fg` and type the input. A full-screen program such as `prowl` that was
+started with `&` is stopped at the first key typed at the prompt, and `fg` gives
+it the screen and the keys.
+
+`wait` returns when each job it waits for has
+finished or is stopped, and `$status` is then 149 for a job stopped at a read of
+the terminal, and 148 for one stopped with Ctrl-Z.
+
+`kill %1` ends a stopped job too. It asks the job to end and continues it.
+
+A shell on the serial console has no job control. Ctrl-Z stops nothing there, and
+the input of a program started with `&` is empty.
+
 ### List the processes
 
 Run `ps`. It prints one row per process:
@@ -132,8 +178,8 @@ It reports `name`, `pid`, `state` (the word `ps` shows under `STATE`),
 `threads`, `threadcap` (the most threads the
 process may run at once), `cpu_ns`, `ppid`, the owning `principal` and `gid`,
 then the memory lines: `pages` (the charge), `tables`,
-`file`, `children`, `peak` and `budget`. A zombie reports its final figures and
-an `exit` line with its exit status, and a process that died of a fault or a
+`file`, `children`, `peak` and `budget`. A zombie holds no memory, so its charge
+reads 0; it keeps the `peak` of the memory it had last (an exec begins anew), and adds an `exit` line with its exit status, and a process that died of a fault or a
 note adds a `signal` line with the number of the signal it died of. Every
 process's status file is readable by everyone, but `cpu_ns` reads `-` to anyone
 other than the process's owner and the holders of `CAP_HOSTOWNER`.
@@ -177,7 +223,10 @@ refused with `permission denied`, and a thread directory they name answers
 `no such file or namespace entry`, as a thread that does not exist answers
 everyone. Reading `kstack` needs the authority to debug the process: its owner,
 while holding every capability the process holds, or a holder of `CAP_DEBUG` or
-`CAP_HOSTOWNER`. No one may read the stack of a process that has made itself
+`CAP_HOSTOWNER`. An owner's authority also ends at its memory account: the
+process must be charged to the same account as the program that asks, or to one
+below it. Each login has an account of its own, so a program of one login cannot
+debug a program of another. No one may read the stack of a process that has made itself
 untraceable, such as the login session. A thread that exits leaves the listing,
 and a `kstack` opened before it exited then fails with `I/O error`.
 
@@ -223,15 +272,17 @@ status 1, and the console line that reports the fault gives its process ID.
 
 ## Technical Details
 
-The pool is the machine's memory less the reserve. The reserve is an eighth of
-the memory, never less than 256 MiB and never more than half of it. A machine
-with 2 GiB has a pool of 458752 pages and a reserve of 65536 pages.
+The pool is the memory that is free when the first process starts, less the
+reserve. The reserve is an eighth of the machine's memory, never less than
+256 MiB and never more than half of what is free. A machine with 2 GiB has a
+reserve of 65536 pages and a pool of about 420000 pages. The size of the pool
+depends on the size of the system's image, which stays in memory.
 
 Every process's budget defaults to the whole pool. Processes of the kernel's own
 principal are charged but never refused. Before refusing an allocation the pool
 reclaims the pages of cached file images that no process maps.
 
-Each thread costs the pool 9 pages (36 KiB) for its kernel stack and its record,
+Each thread costs the pool 5 pages (20 KiB) for its kernel stack and its record,
 charged when the thread is created and returned when it is freed. A process may
 run 4096 threads at once (its `threadcap`), or as many as the pool can hold on a
 machine where that is fewer, and a child inherits its parent's limit. A thread
@@ -256,14 +307,18 @@ number a group that a process in the same session is already in. A group with
 nobody in it makes `posix_spawn` fail with `EPERM`. A child outside the
 terminal's foreground group does not receive Ctrl-C or Ctrl-Z, and `kill` and
 `killpg` refuse a process group with `EPERM`, so the program ends such a child by
-its process ID. `POSIX_SPAWN_SETSID` makes `posix_spawn` fail with `ENOSYS`, and
+its process ID. A read of the terminal by such a child stops its whole group with
+the note `tty:ttin`, which is `SIGTTIN` to a ported program. When the program
+handles the note, the read fails with `EINTR`. When it ignores or blocks the note,
+or no process is left in the session to continue the group, the read fails with
+`EIO` and nothing stops. `POSIX_SPAWN_SETSID` makes `posix_spawn` fail with `ENOSYS`, and
 `POSIX_SPAWN_SETSIGMASK` has no effect: a new process starts with no signal
 blocked.
 
 Page tables are charged to the address space when they are installed and
 reclaimed when they empty. A file page is charged to each process that maps it.
 The page map's index pages are charged with the pages they index. `peak` only
-rises, and a zombie reports the peak of its whole life.
+rises until the program is replaced by an exec, and a zombie reports the last one.
 
 A program's main stack is 8 MiB, reserved when the program starts and committed
 a page at a time as it is touched; the `stack` row of `/proc/<pid>/maps` shows

@@ -7,7 +7,7 @@ from pathlib import Path
 import argparse,importlib.util,os,shlex,subprocess,tempfile,re
 ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('host_sanitizer_cc',ROOT/'tools/host-sanitizer-cc.py');sanitizer_cc=importlib.util.module_from_spec(spec);spec.loader.exec_module(sanitizer_cc)
-NAMES=['client_lock','client_unlock','map_error','client_copy','client_owner','client_register','client_unregister','client_death_status_locked','client_mark_dead_locked','client_send_progress_signal','client_frame_pushed_locked','client_orphan_fid_locked','ownerless_dispatch_locked','client_fill_into_locked','client_apply_reply_locked','demux_frame_locked','p9_client_async_error','client_frame_cap','p9_client_submit_async','p9_client_progress_bind','p9_client_progress_abort','p9_client_progress_step','p9_client_init_storage','p9_client_init','p9_client_init_preallocated','p9_client_destroy','client_frame_most','client_room_seen_locked','client_await_frame_locked','client_await_send_locked','p9_client_handshake','p9_client_read_most','p9_client_read']
+NAMES=['client_lock','client_unlock','client_grow_asking','map_error','client_copy','client_owner','client_register','client_unregister','client_death_status_locked','client_mark_dead_locked','client_send_progress_signal','client_frame_pushed_locked','client_orphan_fid_locked','ownerless_dispatch_locked','client_fill_into_locked','client_apply_reply_locked','demux_frame_locked','p9_client_async_error','client_frame_cap','p9_client_submit_async','p9_client_progress_bind','p9_client_progress_abort','p9_client_progress_step','p9_client_init_storage','p9_client_init','p9_client_init_preallocated','p9_client_destroy','client_frame_most','client_room_seen_locked','client_await_frame_locked','client_await_send_locked','client_run_into','p9_client_handshake','p9_client_read_most','client_read','p9_client_read']
 # What those functions take from the file beside each other.
 MACROS=['P9_FRAME_FIXED','P9_MEMORY_ASK_NS']
 MUTANTS=[
@@ -17,7 +17,7 @@ MUTANTS=[
  ('owned-provided','c->out_buf = send_buf;','c->out_buf = send_buf; c->out_buf_owned = true;','free without allocator ownership'),
  ('leak-bulk','c->out_buf_owned = true;','c->out_buf_owned = false;','legacy bulk keeps ownership'),
  ('overwrite-tx','if (c->progress && c->progress->io.tx)', 'if (false)', 'pending TX refuses buffer overwrite'),
- ('starve-rx','if (p->io.tx && !p->rx_next)', 'if (p->io.tx)', 'blocked sender cannot starve reply'),
+ ('starve-rx','if (p->io.tx && !p->rx_next && !p->io.peer_gone)', 'if (p->io.tx && !p->io.peer_gone)', 'blocked sender cannot starve reply'),
  # The sent check refuses a premature reply before the progress arm's sending test (defence behind it), so each of
  # these mutants also empties the sent check: one defence alone cannot turn the fixture red.
  ('early-reply',('    if (te->active && !te->sent) {','(!owner || owner->sending)'), ('    if (false) {','(!owner)'), "malformed or premature reply aborts once: a reply before its request's last byte"),
@@ -28,6 +28,10 @@ MUTANTS=[
  ('lost-terminal','            r->on_complete(r, async_status, NULL);', '            (void)async_status;', 'abort completes pending TX once'),
  ('double-terminal','            r->on_complete(r, async_status, NULL);', '            r->on_complete(r, async_status, NULL); r->on_complete(r, async_status, NULL);', 'abort completes pending TX once'),
  ('retain-tx-borrow','        c->progress->sending = NULL;', '        (void)c->progress;', 'abort detaches TX before retirement'),
+ ('send-ends-it','if (rc == P9_TRANSPORT_HUNGUP) rc = 1;','if (rc == P9_TRANSPORT_HUNGUP) rc = -1;','a hang-up is ENODEV, a torn stream EIO'),
+ ('reason-lost','if (rc < 0) client_mark_dead_locked(c, p->io.hungup);\n    if (c->dead)','if (rc < 0) client_mark_dead_locked(c, false);\n    if (c->dead)','a hang-up is ENODEV, a torn stream EIO'),
+ ('always-gone','if (rc < 0) client_mark_dead_locked(c, p->io.hungup);\n    if (c->dead)','if (rc < 0) client_mark_dead_locked(c, true);\n    if (c->dead)','a hang-up is ENODEV, a torn stream EIO'),
+ ('later-visit-forgets','if (c->dead) { int rc = client_death_status_locked(c); client_unlock(c); return rc; }','if (c->dead) { client_unlock(c); return -P9_E_IO; }','a hang-up is ENODEV, a torn stream EIO'),
  ('blocking-handshake','if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);\n\n', 'if (false) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);\n\n', 'blocking engine reached'),
  ('blocking-read','if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);\n    if (c->dead)', 'if (false) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);\n    if (c->dead)', 'blocking engine reached'),
 ]

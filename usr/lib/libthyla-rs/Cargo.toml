@@ -37,7 +37,7 @@ loom-client = { path = "../loom-client" }
 #   - _start (global_asm; provided as a free symbol; ENTRY(_start) in
 #     usr/scripts/aarch64-userspace.ld keeps it alive across the rlib
 #     boundary).
-#   - #[panic_handler] — default impl maps to t_exits(1).
+#   - #[panic_handler] — says one line (last_words), then t_exits(1).
 #
 # Binaries depend on libthyla-rs and define `#[no_mangle] pub extern "C"
 # fn rs_main() -> i64` as their entry point; _start invokes rs_main and

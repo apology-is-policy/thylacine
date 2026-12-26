@@ -4146,6 +4146,98 @@ static int registry_probe_finish(struct registry_login_probe *p) {
     p->pid = -1;
     return rc > 0 && status == 0 ? 0 : -1;
 }
+// Users' memory, side by side (SHARED-MEMORY-ACCOUNTING 20). What `capacity-probe` says of the
+// account that a session is on, in KiB.
+struct session_memory { long account, taken, left; };
+static void reap_adopted_orphans(void);
+#define SESSION_SLACK_KIB 8192L     // what a session at rest may take or give back meanwhile
+#define MACHINE_SLACK_KIB 32768L    // and the whole machine, whose file cache is in the same pool
+// Runs `command` in the session, and reads the line that starts with `says` and three numbers.
+static int session_memory(struct registry_login_probe *p, const char *command, const char *says,
+                          struct session_memory *m) {
+    size_t len = 0, matched = 0;
+    long numbers[3] = {0, 0, 0};
+    int at = -1, digits = 0;        // the number that is being read, and how many digits it has
+    while (command[len]) len++;
+    if (registry_probe_send(p, command, len) < 0) return -1;
+    for (int turns = 0; turns < 120; turns++) {
+        struct pollfd pf = {.fd = (int)p->output, .events = POLLIN, .revents = 0};
+        long n = t_poll(&pf, 1, 500);
+        if (n < 0) return -1;
+        if (!n) continue;
+        unsigned char buf[256];
+        long got = t_read(p->output, buf, sizeof(buf));
+        if (got <= 0) return -1;
+        for (long j = 0; j < got; j++) {
+            unsigned char c = buf[j];
+            if (says[matched]) {
+                matched = c == (unsigned char)says[matched] ? matched + 1 : c == (unsigned char)says[0];
+                if (!says[matched]) at = 0;
+            } else if (c >= '0' && c <= '9' && digits < 16) {
+                numbers[at] = numbers[at] * 10 + (c - '0');
+                digits++;
+            } else if (digits) {
+                digits = 0;
+                if (++at < 3) { if (c == '\n') return -1; continue; }
+                m->account = numbers[0]; m->taken = numbers[1]; m->left = numbers[2];
+                return 0;
+            } else if (c == '\n') {
+                return -1;
+            }
+        }
+    }
+    return -1;
+}
+static int sessions_failed(const char *what, long got) {
+    char num[24];
+    t_putstr("joey: sessions beside each other FAILED: "); t_putstr(what);
+    t_putstr(", "); t_putstr(itoa_dec(got, num, sizeof(num))); t_putstr("\n");
+    return -1;
+}
+// `ps` holds michael, cora, susan and michael again, each logged in by /bin/login. Two of them take
+// memory and set as much aside. It is on their own accounts and on nobody else's, and cora's logout,
+// with a program that still holds it, gives it back.
+static int sessions_beside_each_other(struct registry_login_probe *ps) {
+    static const char ask[] = "capacity-probe session\r", session[] = "capacity-probe: session account=";
+    static const char hold[] = "capacity-probe: hold account=";
+    static const long takes[4] = {2 * 32 * 1024L, 2 * 64 * 1024L, 0, 0};
+    struct session_memory was[4], now[4], m;
+    for (int i = 0; i < 4; i++) {
+        if (session_memory(&ps[i], ask, session, &was[i])) return sessions_failed("no word from session", i);
+        // 1 is the root and 2 the system cache, which no session is on.
+        if (was[i].account <= 2) return sessions_failed("a session on a static account", was[i].account);
+        for (int j = 0; j < i; j++)
+            if (was[j].account == was[i].account) return sessions_failed("two sessions on account", was[i].account);
+    }
+    if (session_memory(&ps[1], "capacity-probe hold 64 &\r", hold, &m)) return sessions_failed("64 MiB not had by session", 1);
+    if (session_memory(&ps[0], "capacity-probe hold 32 &\r", hold, &m)) return sessions_failed("32 MiB not had by session", 0);
+    for (int i = 0; i < 4; i++) {
+        if (session_memory(&ps[i], ask, session, &now[i])) return sessions_failed("no word meanwhile from session", i);
+        if (now[i].account != was[i].account) return sessions_failed("another account than before", now[i].account);
+        long off = now[i].taken - was[i].taken - takes[i];
+        if (off < -SESSION_SLACK_KIB || off > SESSION_SLACK_KIB)
+            return sessions_failed(takes[i] ? "what a session took is not on its account, off by KiB"
+                                            : "a session at rest pays for another, KiB", off);
+    }
+    long gone = was[2].left - now[2].left;
+    if (gone < takes[0] + takes[1] - MACHINE_SLACK_KIB) return sessions_failed("the machine has not less, KiB", gone);
+    if (registry_probe_finish(&ps[1])) return sessions_failed("the logout of session", 1);
+    // The program that held it ends with the session, and its memory goes when init waits for it, as
+    // wait_session does while a session runs. It can still be on its way.
+    for (int looks = 0;; looks++) {
+        reap_adopted_orphans();
+        if (session_memory(&ps[2], ask, session, &m)) return sessions_failed("no word after a logout from session", 2);
+        long back = m.left - now[2].left;
+        if (back >= takes[1] - MACHINE_SLACK_KIB) break;
+        if (looks == 100) return sessions_failed("a logout gave back KiB", back);
+    }
+    if (session_memory(&ps[0], ask, session, &m)) return sessions_failed("no word after a logout from session", 0);
+    long off = m.taken - now[0].taken;
+    if (off < -SESSION_SLACK_KIB || off > SESSION_SLACK_KIB)
+        return sessions_failed("another's logout changed an account by KiB", off);
+    t_putstr("joey: four sessions, four accounts; each pays for its own memory and a logout returns it\n");
+    return 0;
+}
 static int registry_login_overlap(void) {
     struct registry_login_probe ps[4];
     for (int i = 0; i < 4; i++) ps[i].pid = ps[i].input = ps[i].output = -1;
@@ -4159,6 +4251,7 @@ static int registry_login_overlap(void) {
     t_putstr("joey: D7 three distinct login sessions simultaneously ready\n");
     if (registry_probe_start(&ps[3], a, sizeof(a)-1)) goto done;
     t_putstr("joey: D7 second same-user session ready\n");
+    if (sessions_beside_each_other(ps)) goto done;
     if (registry_probe_finish(&ps[3])) goto done;
     // The surviving login must retain its home/DEK and ability to execute.
     static const char check[] = "echo d7-survived > /home/michael/d7-survived\rcat /home/michael/d7-survived | tr a-z A-Z\r";
@@ -6269,8 +6362,8 @@ static int probe_cl5_page_budget(void) {
     }
 
     // (b) A RAISE without SPAWN_PERM_MAY_RAISE_PAGE_BUDGET is REFUSED. joey's
-    //     own budget is the default -- since B-1a' the user pool (RAM minus the
-    //     TCB reserve), a machine figure, so it is READ from joey's own status
+    //     own budget is the default -- since B-1a' the user pool (what is free
+    //     before the first Proc less the TCB reserve), a machine figure, so it is READ from joey's own status
     //     rather than restated -- and asking for one page more is a raise.
     //     The default is also the hard maximum, so this refusal is decided at
     //     validation; the authority refusal proper (a narrowed parent asking
@@ -10568,6 +10661,29 @@ static int joey_main(void) {
                 }
             }
 
+            // === /capacity-probe vouchers (MM-2c) ===
+            // Memory set aside at an end of a connection, as a program asks for it: a file
+            // of the disk's session names the connection, so this waits for the pivot.
+            {
+                static const char cv_name[] = "/bin/capacity-probe";
+                static const char cv_argv[] = "capacity-probe\0vouchers";
+                struct t_sys_spawn_args cv = {
+                    .name_va       = (unsigned long)cv_name,
+                    .name_len      = sizeof(cv_name) - 1,
+                    .argv_data_len = sizeof(cv_argv),
+                    .argv_data_va  = (unsigned long)cv_argv,
+                    .argc          = 2,
+                };
+                long cv_pid = t_spawn_full_argv(&cv);
+                int cv_status = -1;
+                if (cv_pid <= 0 || t_wait_pid_for((int)cv_pid, 0, &cv_status) != cv_pid ||
+                    cv_status != 0) {
+                    t_putstr("joey: /capacity-probe vouchers FAILED\n");
+                    return 1;
+                }
+                t_putstr("joey: /capacity-probe vouchers reaped status=0; set aside, given back, ended by an exec\n");
+            }
+
             // #57: re-establish /proc + /ctl on the pivoted root (mirror /srv +
             // /bin). mkdir each (idempotent -- the Stratum pool persists across
             // reboots), graft the pre-pivot Dev root (MREPL; the mount takes its
@@ -14668,10 +14784,14 @@ static int joey_main(void) {
         // `exit` -> drain-then-EOF + a clean reap (incl. the orphan-rule
         // teardown of the session); then `killst`: a job-stopped child
         // holding a staged 9P write is killed and must be reaped with no
-        // resume, its write flushed (DEBUG-FS-DESIGN 5g). Boot-fatal;
+        // resume, its write flushed (DEBUG-FS-DESIGN 5g). Between `health` and
+        // `spinint` the cat legs show who may read the terminal (PTY-DESIGN
+        // 4.2): the line typed at a stopped `cat` is the shell's, also when it
+        // comes in one write with the ^Z, and `cat &` stops at its first read
+        // (tty:ttin) and reads after `fg`. A shell in a script (`nested`) gives
+        // the terminal back to the script, and not when the outer one has it.
+        // Boot-fatal;
         // a silent hang is converted to a named FAIL by the probe's watchdog.
-        // (Interactive `cat`-under-^Z stays the documented TTIN follow-up --
-        // task #18; see docs/reference/136-ptyfs.md.)
         {
             const char jc_name[] = "/bin/jc-probe";
             long jc_pid = t_spawn(jc_name, sizeof(jc_name) - 1);
@@ -14686,7 +14806,8 @@ static int joey_main(void) {
                 return 1;
             }
             t_putstr("joey: PTY-4 job-control E2E OK (hosted ut: run/stop/"
-                     "jobs/fg-restop/bg/fg-int/spinint/spinnote/maskstop/"
+                     "jobs/fg-restop/bg/fg-int/catstop/ahead/ttin/nested/"
+                     "spinint/spinnote/maskstop/"
                      "exit over a live "
                      "pts; killst)\n");
         }

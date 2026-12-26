@@ -87,7 +87,9 @@ assertion that every graphical input path is authenticated.
 episode: `cons_held_put` copies the line, whole or not at all, into `g_cons_held` (`CONS_HELD_SIZE`, 8 KiB, under `g_cons.lock`,
 the lock the episode's flag flips under), and the call returns its length. After the episode the kthread `cons_held_main` takes the writer role and
 writes the ring in chunks that end after a line (`cons_held_stage`). Every writer that is not attached waits until the ring is empty
-(`cons_writer_frozen`, `cons_writer_clear`), so no later word stands before an earlier line. Four cases beside the plain one:
+(`cons_writer_frozen`, `cons_writer_clear`), so no later word stands before an earlier line. The thread is woken only while something is
+kept (`cons_held_due`), and the kernel suite's runner waits between two tests until it sleeps again (`test_wait_for_own_threads`), because tests
+assert that nothing is runnable. Four cases beside the plain one:
 
 - A line without room waits as a write does; a shorter one behind it may still be kept.
 - An episode that opens during the flush ends it at the next chunk; the ring keeps the rest.
@@ -117,13 +119,32 @@ bounded pre-SAK output as a write's in-flight first chunk (round F1, kept). The
 side queue's mover keeps that bound by stopping after a take that echoes
 (`cons_side_move_locked`; `cons_rx_fx` holds one take's echo). A queued byte is
 read under the termios in force when it moves, as bytes waiting in Linux's flip
-buffer are under throttle, with two exceptions decided when the drain read it: a
-Ctrl-C under ISIG signalled then (SIGNALLED), and a Ctrl-C under -isig is data
-(LITERAL, `cons.rx_side_literal_intr_stays_data`). A moved byte's echo goes out
+buffer are under throttle, with three exceptions decided when the drain read it: a
+Ctrl-C under ISIG signalled then (SIGNALLED), a Ctrl-C under -isig is data
+(LITERAL, `cons.rx_side_literal_intr_stays_data`), and a ^D of line mode is never a
+raw reader's key (END, below). A moved byte's echo goes out
 after the unlock, so an RX interrupt in between can echo the next byte first; in
 echoing modes only, and cosmetic.
 A SAK while an episode is open saves no owner, so the owner END restores is the
 one from before the episode began (`cons.episode_repeat_sak_keeps_saved_owner`).
+BEGIN empties the input, so what waits when the episode closes was typed to the
+authority. If the authority is gone, all of it is forgotten, for it may be the rest of a
+passphrase (S29-576, `cons.episode_abandoned_keeps_its_keys`). Of a live one, keys it left in raw mode, the mode BEGIN sets, are the next reader's. If it
+has set a line mode of its own, all of it is forgotten, by the function BEGIN uses: an
+end of input would end whoever reads next, and an unfinished line would be finished by
+them. Taking only the ends out could leave the ring empty and the side queue not, and
+then no later key wakes a reader (S29-571; `cons.eof_goes_with_its_episode`).
+
+**A ^D the feed was refused goes with its line mode (S29-572).** The feed writes short
+when a line does not fit, and the renderer offers the rest again, by then perhaps to a raw
+prompt, where ^D ends the session. `cons_feed_keep` notes the length and a sum of what a
+line mode refused, if a ^D is among it; a write that begins with those bytes is the offer
+again. The mode write that leaves the line mode marks them gone (`feed_gone`), and a ^D
+among those is taken and nothing is left of it. A refusal is judged against the count of
+line modes left (`line_modes_left`), so a mode write between it and the note is not missed.
+A renderer that has dropped the rest
+sends other bytes, and they are what they are (`cons.eof_refused_of_the_feed`). No copy is
+kept: two texts with one sum would cost one ^D.
 
 **Pollers across an episode (B-0 audit round 4 F1, 2026-09-21).** A frozen
 caller's `cons_poll` samples no readiness and files its hook on
@@ -191,6 +212,15 @@ the ring for whoever reads after it, and a read shorter than the line leaves the
 rest. A raw read takes what is there. A control byte in a canonical line echoes
 as `^X`, as N_TTY's ECHOCTL does, and erases as two columns; a tab echoes as
 itself, raw echo is unchanged, and the line holds the byte itself.
+
+**Ctrl-D ends the input, in line mode** (PTY-DESIGN 5, operator vote 2026-12-26). It
+delivers the line typed so far without itself, unechoed, and on an empty line a read
+returns 0, once. The ring's entries are 16 bits wide for it: a byte, or
+`CONS_RING_END`, which takes one place, counts for `poll`, and is refused with its
+line like a newline that does not fit. The read that takes the last byte before an
+end takes the end too, also when its buffer is just full. A consctl write that clears
+ICANON takes unread ends out of the ring (`cons_leave_line_mode_locked`): the raw
+reader is a shell's prompt, where ^D is the key that ends the session.
 
 **Echo-off is a hard guarantee**: when the flag is clear, no input byte reaches
 console output on *any* path — not the raw path, not the canonical path, and
@@ -392,7 +422,12 @@ drops the newest byte and counts it (`rx_drop_side`); a signalled Ctrl-C there
 takes the newest entry's place, the displaced byte counted. Since only a refusal
 starts the queue and both refusing arms need the ring more than half full, a
 non-empty queue implies a non-empty ring once the reader has moved, so poll's
-`count > 0` and the reader's sleep cannot strand a queued byte.
+`count > 0` and the reader's sleep cannot strand a queued byte. The mode write that
+takes ends out of the ring can empty it with no reader due, so it moves the queue in
+the same lock hold. A ^D read in line mode that must wait is an *end* entry, and that mode
+write takes those out of the queue as well: a ^D goes with the line mode it was typed in,
+and is neither the raw prompt's key nor the next job's end (S29-575,
+`cons.eof_ends_its_own_job_only`). One read raw is a key.
 
 Two properties make the refusal honest rather than a narrower drop:
 
@@ -689,7 +724,8 @@ gave up.
   must never be reachable from the crash path, and the claim must stay **raw** —
   a counted variant reintroduces main#244 exactly.
 - **A non-empty side queue means a non-empty ring once the reader has moved.**
-  Anything new that takes bytes out of the ring must move the queue after it,
+  Anything that takes entries out of the ring must move the queue after it (the
+  reader does, and the mode write that takes the ends of input),
   and anything that discards the ring (as BEGIN does) must discard the queue in
   the same lock hold, or a queued byte is stranded or outlives the SAK.
 - **The window-size post stays iff-changed.**
@@ -718,7 +754,7 @@ gave up.
   its console closing.
 
 Kept log lines: is there a state in which `g_cons_held` holds bytes, no episode is open and `cons_held_main` sleeps (every writer would wait for
-ever)? The bytes enter only while the flag is set, the flag is cleared under the same lock, and `cons_episode_wake_all` wakes the thread after it. Does anything
+ever)? The bytes enter only while the flag is set, the flag is cleared under the same lock, and `cons_episode_wake_all` asks `cons_held_due` and wakes the thread after it (an episode that opens in between has an end of its own). Does anything
 write the console between END and the flush that is not attached? Witnesses: `cons.episode_keeps_log_lines`, `cons.episode_log_line_waits_for_room`,
 `cons.episode_cuts_no_log_line`, `cons.episode_keeps_a_cut_flush`, `cons.episode_keeper_line_waits`.
 

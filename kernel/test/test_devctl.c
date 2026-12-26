@@ -5,6 +5,7 @@
 #include "test.h"
 
 
+#include <thylacine/burrow.h>
 #include <thylacine/addrspace.h>  // prowl-6: the counters the TABLES column reads
 #include <thylacine/caps.h>
 #include <thylacine/dev.h>
@@ -28,6 +29,8 @@
 #include "../../arch/arm64/gic.h"      // V-4c-2b: gic_cpu_irq_count
 #include "../../arch/arm64/fault.h"    // prowl-6: userland_demand_page
 #include "../../arch/arm64/hwfeat.h"   // V-4c-2b: hw_cpu_ident
+#include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uaccess.h"
 #include "../../mm/slub.h"     // kfree_large_watch: the snapshot's page is freed
 #include <thylacine/devctl.h>
 
@@ -1055,6 +1058,51 @@ static long read_status_of(int pid, char *buf, size_t cap) {
     long got = devproc.read(st, buf, (long)cap, 0);
     spoor_clunk(st);
     return got;
+}
+
+// A dead Proc has no memory and keeps the figure of the most it had: whoever measures a program
+// that lives 200 ms reads it before the wait.
+#define DEAD_PAGES 5u
+static volatile u32 g_dead_peak;
+static void dead_peak_child(void *arg) {
+    (void)arg;
+    struct Proc *p = current_thread()->proc;
+    u64 va = test_user_pages(p, DEAD_PAGES * PAGE_SIZE);
+    if (!va) exits("memory");
+    for (u32 i = 0; i < DEAD_PAGES; i++)
+        if (uaccess_store_u32(va + i * PAGE_SIZE, i) != 0) exits("a page");
+    g_dead_peak = __atomic_load_n(&p->as->page_peak, __ATOMIC_ACQUIRE);
+    if (burrow_detach_range(p, va, DEAD_PAGES * PAGE_SIZE) != 0) exits("the unmap");
+    exits("ok");
+}
+static long status_number(const char *buf, long got, const char *label) {
+    const char *e, *v = got > 0 ? line_after(buf, (size_t)got, label, &e) : NULL;
+    if (!v) return -1;
+    long n = 0;
+    while (v < e && *v == ' ') v++;
+    if (v == e) return -1;
+    for (; v < e && *v >= '0' && *v <= '9'; v++) n = n * 10 + (*v - '0');
+    return n;
+}
+void test_devctl_status_of_the_dead_has_its_peak(void) {
+    static char buf[2048];
+    g_dead_peak = 0;
+    int pid = rfork(RFPROC, dead_peak_child, NULL), status = -1;
+    TEST_ASSERT(pid > 0, "rfork failed");
+    long got = -1, left = -1;
+    const u64 from = timer_now_ns();
+    do {
+        sched();
+        got  = read_status_of(pid, buf, sizeof buf);
+        left = status_number(buf, got, "exit:");
+    } while (left < 0 && timer_now_ns() - from < 5000000000ull);
+    const long pages = status_number(buf, got, "pages:"), peak = status_number(buf, got, "peak:");
+    TEST_EXPECT_EQ(wait_pid(&status), pid, "the child is reaped");
+    TEST_EXPECT_EQ(status, 0, "and had its memory");
+    TEST_EXPECT_EQ(left, 0L, "premise: it was read dead, before the wait");
+    TEST_EXPECT_EQ(pages, 0L, "it holds no page");
+    TEST_ASSERT(g_dead_peak >= DEAD_PAGES, "premise: it had held some");
+    TEST_EXPECT_EQ(peak, (long)g_dead_peak, "and says how many at the most");
 }
 
 static void gate_read_all(struct gate_read *r, int self) {

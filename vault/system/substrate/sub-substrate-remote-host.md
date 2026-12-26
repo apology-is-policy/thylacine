@@ -13,7 +13,7 @@ hazards: []
 abis: []
 design: ["docs/GPU-HOST-SETUP.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-21
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -143,7 +143,8 @@ consumer read.
 scenario times a surface destroy from another client, with an unpoisoned control leg
 one variable away. It was written red, before the broker's retirement rule was scoped
 ([[sub-lictor]]); a red now is a finding. `set-aside-late`: a chain that outlives its
-compositor must not be counted by the next one's first client. `ring-late`: a program
+compositor must not be counted by the next one's first client. `fund`: a GPU buffer is paid
+for by the client whose voucher its line names (`warp-prove fund`). `ring-late`: a program
 that maps its Venus command ring over the compositor's death must not keep the next one
 out, and the ring must be freed once it is unmapped. `gap-late`: a device that answers
 every command between two compositors late must not keep the next one out, contexts and
@@ -152,7 +153,7 @@ device offers Vulkan, so warden starts Lictor and it again; the second Lictor mu
 the display and GL, and no Vulkan. `img` also begins a stall of 3 s three times and shows
 an image that the device then refuses, so its boot declares `thylacine.test-stall-for`.
 `ring-late` and `pair-restart` need Venus and the others
-virgl, so all five run on a GL host only.
+virgl, so all six run on a GL host only.
 
 `readback` and `chain-hold` need a queue the GPU works at for a known time, so
 `warp-prove` sizes it to the GPU it runs on: it times one submit by the submit's own

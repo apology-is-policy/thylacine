@@ -2050,6 +2050,7 @@ enum viv_signote viv_signal_note(u64 signum) {
     case VIV_SIGQUIT:                     return VIV_SIGNOTE_TTY_QUIT;
     case VIV_SIGWINCH:                    return VIV_SIGNOTE_TTY_WINCH;
     case VIV_SIGTSTP:                     return VIV_SIGNOTE_TTY_SUSP;
+    case VIV_SIGTTIN:                     return VIV_SIGNOTE_TTY_TTIN;
     case VIV_SIGCONT:                     return VIV_SIGNOTE_TTY_CONT;
     case VIV_SIGUSR1:                     return VIV_SIGNOTE_USR1;
     case VIV_SIGUSR2:                     return VIV_SIGNOTE_USR2;
@@ -2096,6 +2097,7 @@ bool viv_signote_is_deliverable(enum viv_signote note) {
     case VIV_SIGNOTE_TTY_QUIT:
     case VIV_SIGNOTE_TTY_WINCH:
     case VIV_SIGNOTE_TTY_SUSP:
+    case VIV_SIGNOTE_TTY_TTIN:
     case VIV_SIGNOTE_TTY_CONT:
         return true;
 
@@ -2160,6 +2162,7 @@ enum viv_kill_kind vivarium_kill_decide(u64 sig, const char **name_out) {
     case VIV_SIGNOTE_TTY_QUIT:
     case VIV_SIGNOTE_TTY_WINCH:
     case VIV_SIGNOTE_TTY_SUSP:
+    case VIV_SIGNOTE_TTY_TTIN:
     case VIV_SIGNOTE_TTY_CONT:
     case VIV_SIGNOTE_NONE:
     default:
@@ -3384,6 +3387,7 @@ enum viv_signote viv_signote_from_note_name(const char *name) {
     if (viv_name_eq(name, NOTE_NAME_TTY_QUIT))   return VIV_SIGNOTE_TTY_QUIT;
     if (viv_name_eq(name, NOTE_NAME_TTY_WINCH))  return VIV_SIGNOTE_TTY_WINCH;
     if (viv_name_eq(name, NOTE_NAME_TTY_SUSP))   return VIV_SIGNOTE_TTY_SUSP;
+    if (viv_name_eq(name, NOTE_NAME_TTY_TTIN))   return VIV_SIGNOTE_TTY_TTIN;
     if (viv_name_eq(name, NOTE_NAME_TTY_CONT))   return VIV_SIGNOTE_TTY_CONT;
 
     // snare:* deliberately absent -- viv_signote_is_deliverable says why, and a
@@ -3405,6 +3409,7 @@ const char *viv_signote_note_name(enum viv_signote note) {
     case VIV_SIGNOTE_TTY_QUIT:   return NOTE_NAME_TTY_QUIT;
     case VIV_SIGNOTE_TTY_WINCH:  return NOTE_NAME_TTY_WINCH;
     case VIV_SIGNOTE_TTY_SUSP:   return NOTE_NAME_TTY_SUSP;
+    case VIV_SIGNOTE_TTY_TTIN:   return NOTE_NAME_TTY_TTIN;
     case VIV_SIGNOTE_TTY_CONT:   return NOTE_NAME_TTY_CONT;
     default:                     return NULL;
     }
@@ -3443,8 +3448,8 @@ bool viv_signote_default_is_ignore(enum viv_signote note) {
     case VIV_SIGNOTE_THREADINT:
         return true;
 
-    // Everything else terminates, stops, or has no note. TTY_SUSP is the one
-    // worth naming: its default is STOP -- applied at post time by job_stop_cb
+    // Everything else terminates, stops, or has no note. TTY_SUSP and TTY_TTIN are
+    // the ones worth naming: their default is STOP -- applied at post time by job_stop_cb
     // or at delivery by the tail's NDFLT-stop arm (434c3fd9 built it; the
     // header's paragraph has the history). Reporting "ignore" for it would be
     // a lie in the opposite direction from the one V-6b spent its time
@@ -3473,7 +3478,7 @@ bool viv_signote_default_is_terminate(enum viv_signote note) {
     // KILL also terminates, but it is answered by the dispatcher's kill branch
     // before any disposition is consulted (non-catchable both sides), and it
     // can never sit in a sigtab. The snare:* rows never reach a queue. TTY_SUSP
-    // stops; the three above ignore; NONE has no note.
+    // and TTY_TTIN stop; the three above ignore; NONE has no note.
     default:
         return false;
     }
@@ -3828,6 +3833,7 @@ u64 viv_sigset_to_notemask(u64 sigset, const struct viv_notebit_map *m) {
         case VIV_SIGNOTE_TTY_QUIT:
         case VIV_SIGNOTE_TTY_WINCH:
         case VIV_SIGNOTE_TTY_SUSP:
+        case VIV_SIGNOTE_TTY_TTIN:
         case VIV_SIGNOTE_TTY_CONT:   out |= 1ULL << m->tty;        break;
 
         // KILL is NEVER maskable. I-19's N-4 makes it non-catchable and
@@ -3854,7 +3860,7 @@ u64 viv_notemask_to_sigset(u64 notemask, const struct viv_notebit_map *m) {
 
     // Built by asking, of each signal, "is the bit that would block YOU set?".
     // Running it in this direction is what makes the coarse tty bit report
-    // honestly: five signals ask about the same bit and all five answer yes.
+    // honestly: six signals ask about the same bit and all six answer yes.
     u64 out = 0;
     for (u64 sig = 1; sig <= VIV_NSIG; sig++) {
         u64 bit;
@@ -3876,6 +3882,7 @@ u64 viv_notemask_to_sigset(u64 notemask, const struct viv_notebit_map *m) {
         case VIV_SIGNOTE_TTY_QUIT:
         case VIV_SIGNOTE_TTY_WINCH:
         case VIV_SIGNOTE_TTY_SUSP:
+        case VIV_SIGNOTE_TTY_TTIN:
         case VIV_SIGNOTE_TTY_CONT:   bit = 1ULL << m->tty;        break;
 
         // SIGKILL is never blocked, so it is never reported blocked -- the

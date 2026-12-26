@@ -30,7 +30,7 @@
 // (the outer session died), the input pump ends the whole host
 // (`t_exit_group`) and the same master-close teardown follows.
 //
-// Two blocking pump threads, no poll: the pty DATA endpoints (master + slave)
+// Two pump threads: the pty DATA endpoints (master + slave)
 // are non-QTPOLL (reads park server-side), so the natural shape here is one
 // thread per direction. The main thread runs master->fd1 (it ends
 // deterministically at the child's exit); the spawned thread runs fd0->master
@@ -46,10 +46,13 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
+use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
     env, eprintln, t_burrow_attach, t_close, t_exit_group, t_read, t_thread_exit, t_wait_pid_for,
     t_write, thread,
 };
+use ptyhold::typed::{Offer, Typed, Wait};
 use ptyhold::{HoldError, Master};
 
 #[global_allocator]
@@ -62,40 +65,50 @@ const SIZE_QUERY_TIMEOUT_MS: u32 = 150;
 const PUMP_STACK: u64 = 64 * 1024;
 
 /// The input pump: OUTER stdin -> the master, byte-for-byte. Runs on its own
-/// thread (`arg` = the master fd). Ends the WHOLE host on outer-stdin EOF
-/// (the outer session died -- nothing left to host for); exits just itself
-/// if the master write fails (the main thread is already tearing down).
+/// thread (`arg` = the master fd). What the master refuses is held and offered
+/// again (`ptyhold::typed`), and the pump goes on listening. Ends the WHOLE host on
+/// outer-stdin EOF (the outer session died -- nothing left to host for); exits just
+/// itself if the master write fails (the main thread is already tearing down).
 extern "C" fn pump_in(arg: u64) {
     let mfd = arg as i64;
     let mut buf = [0u8; 512];
+    let mut typed = Typed::new();
+    // The outer terminal may be a pts, whose data file cannot be polled.
+    let ready = kaua::source::pts_ready_fd();
+    let mut outer = PollSet::new();
+    outer.add_raw(ready.as_ref().map_or(0, |r| r.raw()), PollEvents::READ);
+    let mut ended = false;
     loop {
-        // SAFETY: SVC wrappers over this thread's own stack buffer.
-        let n = unsafe { t_read(0, buf.as_mut_ptr(), buf.len()) };
-        if n <= 0 {
-            break;
-        }
-        let mut off = 0usize;
-        let mut zeros = 0u32;
-        while off < n as usize {
-            let w = unsafe { t_write(mfd, buf.as_ptr().add(off), n as usize - off) };
-            if w < 0 {
-                // Master unusable: the main thread owns the teardown.
-                // SAFETY: `!`-returning SVC.
-                unsafe { t_thread_exit() }
+        let heard = match typed.wait() {
+            // What was typed before the end is the program's, if it reads.
+            Wait::Idle if ended => break,
+            Wait::Listen(_) | Wait::Rest(_) if ended && typed.is_stuck() => break,
+            Wait::Listen(ms) if !ended => {
+                // An error is the read's to report.
+                outer.poll(PollTimeout::Millis(ms)).map_or(true, |mut r| r.next().is_some())
             }
-            if w == 0 {
-                // A master accepts what fits and answers 0 when its ring is
-                // full: back-pressure, not an error. Wait it out
-                // briefly; a ring full past the bound drops the rest.
-                zeros += 1;
-                if zeros > 200 {
-                    break;
-                }
-                let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(1));
+            Wait::Listen(ms) | Wait::Rest(ms) => {
+                let _ = sleep(Duration::from_millis(u64::from(ms)));
+                false
+            }
+            Wait::Idle => true,
+        };
+        if heard {
+            // SAFETY: SVC wrapper over this thread's own stack buffer.
+            let n = unsafe { t_read(0, buf.as_mut_ptr(), buf.len()) };
+            if n <= 0 {
+                ended = true;
                 continue;
             }
-            zeros = 0;
-            off += w as usize;
+            typed.push(&buf[..n as usize]);
+        }
+        // SAFETY: SVC wrapper over the bytes the callee was handed.
+        match typed.offer(&mut |b| unsafe { t_write(mfd, b.as_ptr(), b.len()) }) {
+            // Master unusable: the main thread owns the teardown.
+            // SAFETY: `!`-returning SVC.
+            Offer::Failed => unsafe { t_thread_exit() },
+            Offer::Cut(n) => eprintln!("ptyhost: {} typed bytes dropped: the program does not read", n),
+            Offer::Taken | Offer::Held => {}
         }
     }
     // Outer stdin ended: end the host (the group cascade unwinds the main

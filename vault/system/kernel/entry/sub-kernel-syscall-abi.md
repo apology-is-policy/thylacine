@@ -537,7 +537,7 @@ Reserved at MM-0 as a number and a layout; MM-1b gave it an arm, which serves th
 on the caller's own account ([[abi-memory-account]]). On corona's tree `SYS__NATIVE_TOP`
 was 141 and `VIV_NATIVE_CEILING` 140; the aux join made them 142 and 141 (the note waits,
 below). The live count below does not move. [[abi-memory-account]]
-holds the records.
+holds the records. Operation 7, `ACCOUNT_WATCH`, and the query's version 3 (2026-12-26) take no number either.
 
 **Thread-directed notes (2026-11-02, operator vote 14).** `SYS_POSTNOTE_TID` = 138:
 tid, name pointer, name length. Tid 0 is the calling thread, and the call reaches the
@@ -604,6 +604,17 @@ ENOMEM is also the held limit's answer (I-32, [[sub-kernel-handle]]): from SYS_H
 from every spawn whose child may not hold the memory of the files it is given. A call in an
 end whose last descriptor another thread closes answers EBADF.
 `T_E_MSGSIZE` = 90 came with it ([[abi-errno]]).
+
+**A read of the terminal from the background (2026-12-25, operator votes 10 to 12, PTY-DESIGN 4.2).** No call is
+new. A read may stop its caller's group by `tty:ttin` or answer EIO; the wait word of such a stop is `0x157f`, 21 where a
+suspend has 20; a take word names the note by `NOTE_TAKE_TTY_TTIN`, bit 21. libt has `WAIT_STATUS_STOPPED_BY`, `WAIT_STOPSIG` and
+`T_NOTE_TAKE_TTY_TTIN`, libthyla-rs `t_wait_status_stopped_by`, `t_wait_stopsig` and the take row, Pouch the take row
+and SIGTTIN (0086); its `WSTOPSIG` is musl's own.
+
+**A word with two groups in it (2026-12-26, operator vote 7 of that day, PTY-DESIGN 4.3).** No call is added.
+`SYS_TTY_SET_FG` takes the group in the low half of its second word, and in the high half, which was refused unless it was
+zero, the group that must be in front for the call to seat anything (`TTY_SET_FG_IF`; `-T_E_BUSY` otherwise). libthyla-rs has
+it as `t_tty_set_fg_if`; libt has only the old form, which nothing in C has outgrown.
 
 **The note waits (2026-11-03, operator vote 24; 2026-11-04, vote 28).** `SYS_NOTE_WAIT` = 141:
 `how` (`NOTE_WAIT_SUSPEND` 0, `NOTE_WAIT_TAKE` 1, `NOTE_WAIT_POLL` 2, `NOTE_WAIT_PENDING` 3),
@@ -891,7 +902,7 @@ The CSPRNG read clamps. See Caveats.
 
 **The accounts behind `SYS_ACCOUNT` (MM-1).** `kernel/account.c` now holds the account tree and its ledger, which [[sub-kernel-accounts]] owns in substance. The call is live for `ACCOUNT_QUERY` on `ACCOUNT_SELF`, and the wrappers are `t_account` in libt and `t_account` and `t_account_query` in libthyla-rs.
 
-**The query's second version (vote M97).** `ACCOUNT_QUERY_VERSION2` (2) names a 192-byte record, the 168-byte query and one `struct account_class` for the fid count at 168 (`struct account_query2`; libt's `T_ACCOUNT_QUERY_VERSION2` and `struct t_account_query2`, libthyla-rs's `ACCOUNT_QUERY_VERSION2` and `AccountQuery2`). Every other record stays version 1. All three copies pin the size and the offset, and `tools/test-account-abi.py` compares their bytes ([[abi-memory-account]]).
+**The query's second version (vote M97).** `ACCOUNT_QUERY_VERSION2` (2) names a 192-byte record, the 168-byte query and one `struct account_class` for the fid count at 168 (`struct account_query2`; libt's `T_ACCOUNT_QUERY_VERSION2` and `struct t_account_query2`, libthyla-rs's `ACCOUNT_QUERY_VERSION2` and `AccountQuery2`). Every other record stays version 1. The voucher record (48 bytes) and the funded record (96) came with their operations (MM-2c); libthyla-rs sends them with `t_voucher_create`, `t_voucher_close` and `t_allocate_funded`. All three copies pin the size and the offset, and `tools/test-account-abi.py` compares their bytes ([[abi-memory-account]]).
 
 ## Data structures
 

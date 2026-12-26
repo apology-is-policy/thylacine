@@ -857,6 +857,12 @@ esac
 if [[ "${THYLACINE_TEST_SET_ASIDE:-0}" == "1" ]]; then
     append_tokens+=("thylacine.test-set-aside")
 fi
+# Test lever (ls-graphical-keys-deaf): a test-mode Lictor switches off the interrupts of
+# its input devices as its input thread starts. Gated off by default.
+if [[ "${THYLACINE_TEST_DEAF_INPUT:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-deaf-input")
+fi
+
 # Test lever (net-again-boot): a probes build's joey kills netd just before it opens /srv/net
 # for the mount at /net. Gated off by default.
 if [[ "${THYLACINE_TEST_NET_AWAY:-0}" == "1" ]]; then

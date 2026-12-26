@@ -64,6 +64,8 @@
 
 #include "test.h"
 
+#include <thylacine/9p_client.h>
+#include <thylacine/9p_srvconn_transport.h>
 #include <thylacine/allowance.h>
 #include <thylacine/burrow.h>
 #include <thylacine/caps.h>
@@ -74,6 +76,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/image.h>
 #include <thylacine/poll.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>
@@ -84,6 +87,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
+#include <thylacine/voucher.h>
 #include <thylacine/weft.h>
 #include <thylacine/devctl.h>
 
@@ -1685,6 +1689,7 @@ void test_devsrv_seat_import_gates(void) {
     s64 id = 0, anon_va = 0, anon_id = 0, sid = 0, fd = -1, big_id = 0, raced_id = 0, kept_id = 0;
     u64 live0 = 0, plain_id = 0;
     bool shape = false;
+    struct MemoryAccount *sa = account_child(account_root()), *pa = account_child(account_root());
 
     srv_registry_reset();
     proc_test_seat_reset();
@@ -1692,7 +1697,9 @@ void test_devsrv_seat_import_gates(void) {
     service  = make_marked_test_proc();     // lictor's role
     peer     = make_linked_test_proc();     // the compositor's role
     stranger = make_linked_test_proc();     // a second client
-    IMPORT_CHECK(service && peer && stranger, "procs");
+    IMPORT_CHECK(service && peer && stranger && sa && pa, "procs");
+    test_proc_adopt(service, sa);
+    test_proc_adopt(peer, pa);
     service->caps = CAP_HW_CREATE;
     peer->caps = CAP_HW_CREATE;                          // SYS_WEFT_SHARE's gate
     stranger->caps = CAP_HW_CREATE;
@@ -1769,6 +1776,8 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, plain_id), -T_E_INVAL,
         "a plain (non-weave, non-BO) DMA region is never importable");
     IMPORT_CHECK_EQ(burrow_handle_count(plain), 0, "plain refusal drops the claimed pin");
+    IMPORT_CHECK_EQ(account_used(sa, CLASS_RETAIN), 0u, "and the service pays for neither");
+    IMPORT_CHECK_EQ(account_used(pa, CLASS_RETAIN), 2u, "nor the peer, but for the share it has left");
 
     // A dead peer imports nothing, and its share survives for the owner GC.
     sweave = seat_import_mint(stranger, SEAT_IMPORT_VA, 1, true);
@@ -1788,6 +1797,8 @@ void test_devsrv_seat_import_gates(void) {
     fd = sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id);
     IMPORT_CHECK(fd >= 0, "the designated service imports its peer's weave");
     IMPORT_CHECK_EQ(burrow_handle_count(weave), 0, "the registration pin was consumed");
+    IMPORT_CHECK_EQ(account_used(sa, CLASS_RETAIN), 2u, "the service pays to keep the weave");
+    IMPORT_CHECK_EQ(account_used(pa, CLASS_RETAIN), 0u, "and its peer no longer does");
     IMPORT_CHECK_EQ(handle_get(service, (hidx_t)fd, &got), 0, "the imported handle resolves");
     shape = got.kind == KOBJ_DMA &&
                  got.rights == (RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) &&
@@ -1807,6 +1818,7 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK_EQ(handle_close(service, (hidx_t)fd), 0, "the service closes the import");
     fd = -1;
     IMPORT_CHECK_EQ(kobj_dma_live_count(), live0, "closing the import frees the chunk");
+    IMPORT_CHECK_EQ(account_used(sa, CLASS_RETAIN), 0u, "and what it cost");
 
     // I-34 still binds the exception: a NARROWED seat service imports nothing
     // larger than its DMA allowance.
@@ -1819,6 +1831,8 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)big_id), -T_E_ACCES,
         "an import over the service's DMA allowance is refused EACCES");
     IMPORT_CHECK_EQ(burrow_handle_count(big), 0, "allowance refusal drops the claimed pin");
+    IMPORT_CHECK_EQ(account_used(sa, CLASS_RETAIN) + account_used(pa, CLASS_RETAIN), 0u,
+        "and nobody pays for it");
     vma_drain(peer);
     IMPORT_CHECK_EQ(kobj_dma_live_count(), live0, "every chunk freed");
 
@@ -1874,11 +1888,454 @@ cleanup:
     drop_linked_test_proc(stranger);
     drop_linked_test_proc(peer);
     drop_test_proc(service);
+    if (!err && account_used(sa, CLASS_RETAIN) + account_used(pa, CLASS_RETAIN) != 0u)
+        err = "a claim outlives the service and its peer";
+    if (sa) account_unref(sa);
+    if (pa) account_unref(pa);
     (void)big; (void)sweave; (void)plain; (void)svc_h;
     TEST_ASSERT(err == NULL, err ? err : "seat import gates");
 }
 #undef IMPORT_CHECK
 #undef IMPORT_CHECK_EQ
+
+// ---------------------------------------------------------------------------
+// Vouchers (SHARED-MEMORY-ACCOUNTING.md section 13): a client sets memory aside at its end of
+// a connection, and the Proc that serves the other end allocates from it.
+// ---------------------------------------------------------------------------
+
+#define VE_USED(a) account_used((a), CLASS_ALLOC)
+#define VE_HELD(a) account_reserved_for_test((a), CLASS_ALLOC)
+#define VE(c, msg) do { if (!(c)) { err = (msg); goto cleanup; } } while (0)
+
+struct voucher_ends {
+    struct MemoryAccount *sa, *ca;              // the server's account and the client's
+    struct Proc          *service, *client, *stranger;
+    hidx_t                client_h, stranger_h; // their ends
+    hidx_t                conn, conn_stranger;  // the server's
+    struct SrvConn       *cn;                   // the client's connection, held
+    hidx_t                svc_h;
+    u64                   live, vouchers, makers, conns;
+};
+// Client i's connection to the service, both ends of it.
+static bool voucher_ends_join(struct voucher_ends *f, u32 i) {
+    struct Proc *who = i ? f->stranger : f->client;
+    hidx_t *end = i ? &f->stranger_h : &f->client_h, *conn = i ? &f->conn_stranger : &f->conn;
+    struct Spoor *s = connect_byte(who, "voucher");
+    if (!s) return false;
+    *end = handle_alloc(who, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, s);
+    if (*end < 0) { spoor_clunk(s); return false; }
+    if (i == 0) { f->cn = devsrv_conn_of(s); if (f->cn) srvconn_ref(f->cn); }
+    *conn = (hidx_t)sys_srv_accept_for_proc(f->service, f->svc_h);
+    return *conn >= 0;
+}
+static bool voucher_ends_make(struct voucher_ends *f) {
+    *f = (struct voucher_ends){ .client_h = -1, .stranger_h = -1, .conn = -1, .conn_stranger = -1, .svc_h = -1,
+                                .live = kobj_dma_live_count(), .vouchers = voucher_live_for_test(),
+                                .makers = voucher_makers_live_for_test(),
+                                .conns = srvconn_total_created() - srvconn_total_freed() };
+    srv_registry_reset();
+    f->sa = account_child(account_root());
+    f->ca = account_child(account_root());
+    f->service  = make_marked_test_proc();
+    f->client   = make_linked_test_proc();
+    f->stranger = make_linked_test_proc();
+    if (!f->sa || !f->ca || !f->service || !f->client || !f->stranger) return false;
+    test_proc_adopt(f->service, f->sa);
+    test_proc_adopt(f->client, f->ca);
+    f->service->caps = CAP_HW_CREATE;
+    f->svc_h = post_svc_byte(f->service, "voucher", 7);
+    if (f->svc_h < 0) return false;
+    return voucher_ends_join(f, 0) && voucher_ends_join(f, 1) && f->cn != NULL;
+}
+static const char *voucher_ends_drop(struct voucher_ends *f, const char *err) {
+    if (f->service && f->conn >= 0)          (void)handle_close(f->service, f->conn);
+    if (f->service && f->conn_stranger >= 0) (void)handle_close(f->service, f->conn_stranger);
+    if (f->client && f->client_h >= 0)       (void)handle_close(f->client, f->client_h);
+    if (f->stranger && f->stranger_h >= 0)   (void)handle_close(f->stranger, f->stranger_h);
+    if (f->cn) srvconn_unref(f->cn);
+    srv_registry_reset();
+    if (f->stranger) proc_vouchers_end(f->stranger);
+    if (f->client) proc_vouchers_end(f->client);
+    drop_linked_test_proc(f->stranger);
+    drop_linked_test_proc(f->client);
+    drop_test_proc(f->service);
+    if (!err && f->ca && (VE_USED(f->ca) || VE_HELD(f->ca))) err = "the client pays for nothing any more";
+    if (!err && f->sa && account_used(f->sa, CLASS_RETAIN))  err = "nor does the server";
+    if (f->sa) account_unref(f->sa);
+    if (f->ca) account_unref(f->ca);
+    if (!err && kobj_dma_live_count() != f->live)            err = "every buffer is gone";
+    if (!err && voucher_live_for_test() != f->vouchers)      err = "and every voucher";
+    if (!err && voucher_makers_live_for_test() != f->makers) err = "and what counted them";
+    if (!err && srvconn_total_created() - srvconn_total_freed() != f->conns) err = "and both connections";
+    return err;
+}
+static s64 voucher_fund(struct Proc *p, hidx_t conn, u32 kind, u64 id, u64 size, struct account_outcome *out) {
+    struct account_fund_rec r = { .conn = conn, .kind = kind, .rights = RIGHT_READ | RIGHT_WRITE | RIGHT_MAP,
+                                  .id = id, .size = size };
+    s64 rc = sys_allocate_funded_for_proc(p, &r);
+    *out = r.out;
+    return rc;
+}
+
+// Who may do what at which end, and who pays.
+void test_devsrv_vouchers_cross_a_connection(void) {
+    const char *err = NULL;
+    struct voucher_ends f;
+    struct account_outcome out;
+    u64 id = 0, no = 0;
+    hidx_t fd = -1, gpu = -1, copy = -1;
+    const u32 all = RIGHT_READ | RIGHT_WRITE | RIGHT_MAP;
+    VE(voucher_ends_make(&f), "a service and two clients");
+    struct Proc *s = f.service, *c = f.client;
+
+    VE(sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_DEVICE, PAGE_SIZE, &no) == -T_E_INVAL, "one class only");
+    VE(sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, 0, &no) == -T_E_INVAL, "of something");
+    VE(sys_voucher_create_for_proc(c, f.ca, 900, CLASS_ALLOC, PAGE_SIZE, &no) == -T_E_BADF, "on a descriptor");
+    VE(sys_voucher_create_for_proc(s, f.sa, f.svc_h, CLASS_ALLOC, PAGE_SIZE, &no) == -T_E_BADF, "of a connection");
+    VE(sys_voucher_create_for_proc(s, f.sa, f.conn, CLASS_ALLOC, PAGE_SIZE, &no) == -T_E_BADF, "at the client's end");
+    VE(!c->voucher_maker && voucher_live_for_test() == f.vouchers, "no refusal leaves one");
+    // Three pages of bytes are a block of four.
+    VE(sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, 2u * PAGE_SIZE + 1u, &id) == 0 && id != 0u,
+       "a voucher for one object");
+    VE(VE_HELD(f.ca) == 4u && VE_USED(f.ca) == 0u && c->voucher_maker, "sets its whole block aside");
+    // Who was confined is confined in this too.
+    const u32 budget = c->page_budget, who = c->principal_id;
+    c->page_budget = 6;
+    c->principal_id = PRINCIPAL_INVALID;
+    s64 wide = sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, 4u * PAGE_SIZE, &no);
+    s64 fits = sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, 2u * PAGE_SIZE, &no);
+    s64 back = fits == 0 ? sys_voucher_close_for_proc(c, f.ca, f.client_h, no) : fits;
+    // The system's own programs are not, by this or by a full pool.
+    c->principal_id = PRINCIPAL_SYSTEM;
+    s64 theirs = sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, 4u * PAGE_SIZE, &no);
+    if (theirs == 0) theirs = sys_voucher_close_for_proc(c, f.ca, f.client_h, no);
+    c->page_budget = budget;
+    c->principal_id = who;
+    VE(wide == -T_E_NOMEM && fits == 0 && back == 0 && VE_HELD(f.ca) == 4u, "within its page budget, with the first");
+    VE(theirs == 0, "which binds nobody of the system's");
+
+    VE(voucher_fund(c, f.client_h, FUND_WEAVE, id, PAGE_SIZE, &out) == -T_E_ACCES &&
+       out.reason == REASON_PERMISSION_DENIED, "who may not make hardware memory may not make it here");
+    c->caps = CAP_HW_CREATE;
+    VE(voucher_fund(c, f.client_h, FUND_WEAVE, id, PAGE_SIZE, &out) == -T_E_BADF, "nor may the client's own end");
+    // The server's end in the hands of a Proc that does not serve it.
+    struct Handle hh;
+    VE(handle_get(s, f.conn, &hh) == 0, "the server's end");
+    spoor_ref((struct Spoor *)hh.obj);
+    copy = handle_alloc(c, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, hh.obj);
+    if (copy < 0) spoor_clunk((struct Spoor *)hh.obj);
+    handle_put(&hh);
+    VE(copy >= 0, "in another Proc");
+    VE(voucher_fund(c, copy, FUND_WEAVE, id, PAGE_SIZE, &out) == -T_E_ACCES &&
+       out.reason == REASON_PERMISSION_DENIED, "is not the server's");
+    // A tag of 0 names nobody, on either side.
+    const u64 tag = c->stripes, owner = f.cn->server_stripes;
+    c->stripes = f.cn->server_stripes = 0;
+    s64 nobody = voucher_fund(c, copy, FUND_WEAVE, id, PAGE_SIZE, &out);
+    c->stripes = tag;
+    f.cn->server_stripes = owner;
+    if (nobody >= 0) (void)handle_close(c, (hidx_t)nobody);
+    VE(nobody == -T_E_ACCES, "nor anybody's when neither has a name");
+    VE(voucher_fund(s, f.conn_stranger, FUND_WEAVE, id, PAGE_SIZE, &out) == -T_E_STALE &&
+       out.reason == REASON_STALE_GRANT, "nor is the number good on another connection");
+    VE(voucher_fund(s, f.conn, 3, id, PAGE_SIZE, &out) == -T_E_INVAL && out.reason == REASON_UNSUPPORTED_LAYOUT,
+       "nor is there a third kind");
+    VE(voucher_fund(s, f.conn, FUND_WEAVE, id, 0, &out) == -T_E_INVAL && out.reason == REASON_UNSUPPORTED_LAYOUT &&
+       voucher_fund(s, f.conn, FUND_GPU_BO, id, KOBJ_DMA_GPU_BO_MAX_SIZE + 1u, &out) == -T_E_INVAL &&
+       out.reason == REASON_UNSUPPORTED_LAYOUT, "nor an object of no size, or of more than the kind may have");
+    VE(voucher_fund(s, f.conn, FUND_WEAVE, id, 5u * PAGE_SIZE, &out) == -T_E_NOMEM &&
+       out.reason == REASON_ACCOUNT_LIMIT && out.requested == 8u * PAGE_SIZE && out.available == 4u * PAGE_SIZE,
+       "what is not covered is refused with the two sums");
+    struct account_fund_rec bad = { .conn = f.conn, .kind = FUND_WEAVE, .id = id, .size = PAGE_SIZE };
+    VE(sys_allocate_funded_for_proc(s, &bad) == -T_E_INVAL, "a handle has rights");
+    bad.rights = all; bad.pad = 1;
+    VE(sys_allocate_funded_for_proc(s, &bad) == -T_E_INVAL, "and a pad is zero");
+    bad.rights = all | (RIGHT_ALL + 1u); bad.pad = 0;
+    VE(sys_allocate_funded_for_proc(s, &bad) == -T_E_INVAL, "and none but the rights there are");
+
+    // Refused past the draw: the voucher has everything back.
+    handle_table_limit_for_test(s, 1);
+    s64 full = voucher_fund(s, f.conn, FUND_WEAVE, id, 3u * PAGE_SIZE, &out);
+    handle_table_limit_for_test(s, 0);
+    VE(full == -T_E_MFILE && out.reason == REASON_METADATA_LIMIT, "no number for the handle");
+    u64 limit[ACCOUNT_CLASSES];
+    for (u32 i = 0; i < ACCOUNT_CLASSES; i++) limit[i] = ACCOUNT_LIMIT_NONE;
+    limit[CLASS_RETAIN] = 3u * PAGE_SIZE;
+    VE(account_set_limits(f.sa, limit) == 0, "a server that may keep three pages");
+    full = voucher_fund(s, f.conn, FUND_WEAVE, id, 3u * PAGE_SIZE, &out);
+    limit[CLASS_RETAIN] = ACCOUNT_LIMIT_NONE;
+    VE(account_set_limits(f.sa, limit) == 0, "and then any number");
+    VE(full == -T_E_NOMEM && out.reason == REASON_RETENTION_LIMIT, "makes no block of four, and says whose limit it was");
+    u64 told = f.ca->refused, untold = f.sa->refused;
+    (void)hw_create_fault_arm_for_test(HW_FAULT_OOM, current_thread()->proc);
+    s64 dry = voucher_fund(s, f.conn, FUND_GPU_BO, id, 3u * PAGE_SIZE, &out);
+    VE(!hw_create_fault_arm_for_test(HW_FAULT_OOM, NULL) && dry == -T_E_NOMEM && out.reason == REASON_CONTIGUOUS_UNAVAILABLE,
+       "no block, though there is memory enough");
+    VE(fund_shortage(4, 4) == REASON_CONTIGUOUS_UNAVAILABLE && fund_shortage(4, 3) == REASON_PHYSICAL_PRESSURE,
+       "which is told from having too little");
+    VE(f.ca->refused == told + 1u && f.sa->refused == untold, "which the one who pays can poll for");
+    VE(VE_HELD(f.ca) == 4u && VE_USED(f.ca) == 0u && kobj_dma_live_count() == f.live, "and nothing was spent");
+
+    fd = (hidx_t)voucher_fund(s, f.conn, FUND_WEAVE, id, 3u * PAGE_SIZE, &out);
+    VE(fd >= 0 && handle_get(s, fd, &hh) == 0, "the server allocates");
+    bool shape = hh.kind == KOBJ_DMA && hh.rights == all && ((struct KObj_DMA *)hh.obj)->weave;
+    handle_put(&hh);
+    VE(shape, "a weave, with the rights it asked for");
+    VE(VE_USED(f.ca) == 4u && VE_HELD(f.ca) == 0u && VE_USED(f.sa) == 0u, "the client pays for the pages");
+    VE(account_used(f.sa, CLASS_RETAIN) == 4u && account_used(f.ca, CLASS_RETAIN) == 0u, "the server for keeping them");
+    VE(voucher_fund(s, f.conn, FUND_WEAVE, id, PAGE_SIZE, &out) == -T_E_NOMEM && out.available == 0u, "once");
+    VE(sys_voucher_close_for_proc(c, f.sa, f.client_h, id) == -T_E_STALE, "another account cannot close it");
+    VE(sys_voucher_close_for_proc(c, f.ca, f.client_h, id) == 0 && VE_USED(f.ca) == 4u, "closed, the buffer stands");
+    VE(voucher_fund(s, f.conn, FUND_WEAVE, id, PAGE_SIZE, &out) == -T_E_STALE, "and the number is dead");
+    VE(handle_close(s, fd) == 0 && VE_USED(f.ca) == 0u, "until the server lets it go");
+    fd = -1;
+
+    // The maker's end, on whichever connections it made them, and the connection's.
+    VE(handle_get(f.stranger, f.stranger_h, &hh) == 0, "the other client's end");
+    spoor_ref((struct Spoor *)hh.obj);
+    hidx_t both = handle_alloc(c, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, hh.obj);
+    if (both < 0) spoor_clunk((struct Spoor *)hh.obj);
+    handle_put(&hh);
+    VE(both >= 0, "in this one's hands too");
+    s64 two = sys_voucher_create_for_proc(c, f.ca, both, CLASS_ALLOC, PAGE_SIZE, &no);
+    (void)handle_close(c, both);
+    VE(two == 0, "a voucher there");
+    VE(sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, PAGE_SIZE, &id) == 0 &&
+       sys_voucher_create_for_proc(f.stranger, f.ca, f.stranger_h, CLASS_ALLOC, PAGE_SIZE, &no) == 0 &&
+       VE_HELD(f.ca) == 3u, "and one each on their own");
+    proc_vouchers_end(c);
+    VE(VE_HELD(f.ca) == 1u && !c->voucher_maker, "a maker's end takes both of its own");
+    VE(sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, PAGE_SIZE, &id) == 0, "another");
+    VE(handle_close(s, f.conn) == 0, "the server hangs up");
+    f.conn = -1;
+    if (copy >= 0) { (void)handle_close(c, copy); copy = -1; }
+    VE(VE_HELD(f.ca) == 1u, "the connection's end takes what was left on it");
+    VE(sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, PAGE_SIZE, &id) == -T_E_PIPE, "for good");
+
+    VE(sys_voucher_close_for_proc(f.stranger, f.ca, f.stranger_h, no) == 0 && VE_HELD(f.ca) == 0u, "the stranger's, still there on its own");
+
+    // A narrowed server makes nothing larger than it may.
+    VE(sys_voucher_create_for_proc(f.stranger, f.ca, f.stranger_h, CLASS_ALLOC, 2u * PAGE_SIZE, &id) == 0, "two pages");
+    VE(proc_confer_allowance(s, NULL, 0, NULL, 0, PAGE_SIZE, NULL, 0) == 0, "a one-page allowance");
+    VE(voucher_fund(s, f.conn_stranger, FUND_WEAVE, id, 2u * PAGE_SIZE, &out) == -T_E_ACCES &&
+       out.reason == REASON_PERMISSION_DENIED, "binds what others pay for too");
+    fd = (hidx_t)voucher_fund(s, f.conn_stranger, FUND_WEAVE, id, PAGE_SIZE, &out);
+    VE(fd >= 0 && VE_USED(f.ca) == 1u, "control: one page is allowed");
+    gpu = (hidx_t)voucher_fund(s, f.conn_stranger, FUND_GPU_BO, id, PAGE_SIZE, &out);
+    VE(gpu >= 0 && handle_get(s, gpu, &hh) == 0, "and another");
+    shape = hh.kind == KOBJ_DMA && ((struct KObj_DMA *)hh.obj)->gpu_bo && !((struct KObj_DMA *)hh.obj)->weave;
+    handle_put(&hh);
+    VE(shape && VE_USED(f.ca) == 2u && VE_HELD(f.ca) == 0u, "a GPU buffer, from the same voucher");
+
+    // Between the gate and the handle the allowance may go, and between the handle and the
+    // spending a sibling may close it.
+    VE(sys_voucher_create_for_proc(f.stranger, f.ca, f.stranger_h, CLASS_ALLOC, PAGE_SIZE, &id) == 0, "one page more");
+    struct Proc *was = allowance_revoke_at_commit_for_test(s);
+    s64 raced = voucher_fund(s, f.conn_stranger, FUND_WEAVE, id, PAGE_SIZE, &out);
+    struct Proc *left = allowance_revoke_at_commit_for_test(was);
+    if (raced >= 0) (void)handle_close(s, (hidx_t)raced);
+    VE(!left && raced == -T_E_ACCES && out.reason == REASON_PERMISSION_DENIED, "a revoke on the way to the handle refuses it");
+    VE(VE_HELD(f.ca) == 1u && VE_USED(f.ca) == 2u && kobj_dma_live_count() == f.live + 2u, "and the voucher has its page back");
+    proc_revoke_allowance(s);
+    allowance_free(s);
+    was = fund_closed_at_once_for_test(s);
+    raced = voucher_fund(s, f.conn_stranger, FUND_WEAVE, id, PAGE_SIZE, &out);
+    left = fund_closed_at_once_for_test(was);
+    VE(!left && raced >= 0, "a handle that is closed as soon as it stands");
+    VE(VE_HELD(f.ca) == 0u && VE_USED(f.ca) == 2u && kobj_dma_live_count() == f.live + 2u, "was paid for and is gone");
+cleanup:
+    if (copy >= 0) (void)handle_close(f.client, copy);
+    if (fd >= 0) (void)handle_close(f.service, fd);
+    if (gpu >= 0) (void)handle_close(f.service, gpu);
+    err = voucher_ends_drop(&f, err);
+    TEST_ASSERT(err == NULL, err);
+}
+
+#define VE_KEPT(a) account_used((a), CLASS_RETAIN)
+
+// One buffer and three who hold it: the server that made it, a client's mapping and the display
+// driver's import. In whatever order they go, each pays for keeping it until it has gone, and who
+// paid for the pages pays until the last has.
+void test_devsrv_a_buffer_is_paid_for_until_its_last_holder_goes(void) {
+    static const u8 order[6][3] = { { 0, 1, 2 }, { 0, 2, 1 }, { 1, 0, 2 }, { 1, 2, 0 }, { 2, 0, 1 }, { 2, 1, 0 } };
+    static const char *const early[3] = { "the server has gone", "the client has gone", "the driver has gone" };
+    const char *err = NULL;
+    struct voucher_ends f;
+    struct account_outcome out;
+    const u32 all = RIGHT_READ | RIGHT_WRITE | RIGHT_MAP;
+    hidx_t fd = -1, pin = -1;
+    struct MemoryAccount *da = NULL;
+    VE(voucher_ends_make(&f), "a service and two clients");
+    struct Proc *s = f.service, *c = f.client, *d = f.stranger;
+    da = account_child(account_root());
+    VE(da, "the driver's account");
+    test_proc_adopt(d, da);
+    for (u32 i = 0; i < 6u; i++) {
+        u64 id = 0;
+        struct Handle hh;
+        VE(sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, 3u * PAGE_SIZE, &id) == 0, "a voucher");
+        fd = (hidx_t)voucher_fund(s, f.conn, FUND_WEAVE, id, 3u * PAGE_SIZE, &out);
+        VE(fd >= 0 && sys_voucher_close_for_proc(c, f.ca, f.client_h, id) == 0, "spent on a buffer, and closed");
+        VE(handle_get(s, fd, &hh) == 0, "the server's handle");
+        struct KObj_DMA *k = hh.obj;
+        struct Burrow *v = burrow_create_dma(k);
+        struct retain_hold *mapped = NULL;
+        bool stands = v && retain_hold_new(burrow_retainee(v), c->account, &mapped);
+        if (stands) {
+            spin_lock(&c->as->lock);
+            stands = burrow_share_into(c, v, SEAT_IMPORT_VA, VMA_PROT_RW) == 0;
+            if (stands) vma_retain_in(c->as, SEAT_IMPORT_VA, v, mapped);
+            spin_unlock(&c->as->lock);
+            if (!stands) retain_hold_put(mapped);
+        }
+        if (v) burrow_unref(v);
+        kobj_dma_ref(k);
+        pin = handle_alloc(d, KOBJ_DMA, all, k);
+        if (pin < 0) kobj_dma_unref(k);
+        handle_put(&hh);
+        VE(stands, "the client maps it");
+        VE(pin >= 0, "and the driver imports it");
+        VE(VE_KEPT(f.sa) == 4u && VE_KEPT(f.ca) == 4u && VE_KEPT(da) == 4u, "all three pay for keeping it");
+        VE(VE_USED(f.ca) == 4u && VE_USED(f.sa) == 0u && VE_USED(da) == 0u, "and one for the pages");
+        for (u32 n = 0; n < 3u; n++) {
+            u32 who = order[i][n];
+            if (who == 0u)      { (void)handle_close(s, fd); fd = -1; }
+            else if (who == 1u) vma_drain(c);
+            else                { (void)handle_close(d, pin); pin = -1; }
+            VE(VE_KEPT(who == 0u ? f.sa : who == 1u ? f.ca : da) == 0u, early[who]);
+            VE(VE_USED(f.ca) == (n < 2u ? 4u : 0u) && kobj_dma_live_count() == f.live + (n < 2u),
+               "the pages are there and paid for until the last has gone");
+        }
+    }
+cleanup:
+    if (fd >= 0) (void)handle_close(f.service, fd);
+    if (pin >= 0) (void)handle_close(f.stranger, pin);
+    if (f.client) vma_drain(f.client);
+    err = voucher_ends_drop(&f, err);
+    if (!err && da && VE_KEPT(da)) err = "nor does the driver";
+    if (da) account_unref(da);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// A buffer given up before it was made, had, refused and had at the second try, asked for twice,
+// and cut off by a server that hangs up: a thousand rounds of it, and nothing is left of any.
+void test_devsrv_a_thousand_rounds_leave_nothing(void) {
+    const char *err = NULL;
+    struct voucher_ends f;
+    struct account_outcome out;
+    hidx_t fd = -1;
+    u32 made = 0;
+    VE(voucher_ends_make(&f), "a service and two clients");
+    struct Proc *s = f.service, *c = f.client;
+    for (u32 i = 0; i < 1000u; i++) {
+        const u32 how = i % 5u;
+        const u64 size = (1u + i % 7u) * PAGE_SIZE, block = kobj_dma_plan_pages(size);
+        u64 id = 0, beside = 0;
+        VE(sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, size, &id) == 0, "a voucher");
+        VE(VE_HELD(f.ca) == block && VE_USED(f.ca) == 0u, "is all there is");
+        if (how == 2u) {
+            (void)hw_create_fault_arm_for_test(HW_FAULT_OOM, current_thread()->proc);
+            s64 dry = voucher_fund(s, f.conn, FUND_WEAVE, id, size, &out);
+            VE(!hw_create_fault_arm_for_test(HW_FAULT_OOM, NULL) && dry == -T_E_NOMEM, "refused");
+            VE(VE_HELD(f.ca) == block, "which costs the voucher nothing");
+        }
+        if (how != 0u) {
+            fd = (hidx_t)voucher_fund(s, f.conn, how & 1u ? FUND_WEAVE : FUND_GPU_BO, id, size, &out);
+            VE(fd >= 0, "a buffer");
+            VE(VE_USED(f.ca) == block && VE_HELD(f.ca) == 0u && VE_KEPT(f.sa) == block, "paid for once");
+            made++;
+        }
+        if (how == 3u)
+            VE(voucher_fund(s, f.conn, FUND_WEAVE, id, size, &out) == -T_E_NOMEM, "nothing is left for another");
+        if (how == 4u) {
+            VE(sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, size, &beside) == 0, "one more voucher");
+            VE(handle_close(s, f.conn) == 0 && handle_close(c, f.client_h) == 0, "both ends hang up");
+            f.conn = f.client_h = -1;
+            srvconn_unref(f.cn);
+            f.cn = NULL;
+            VE(VE_HELD(f.ca) == 0u && VE_USED(f.ca) == block, "the voucher ends with that, and the buffer does not");
+            VE(voucher_ends_join(&f, 0) && f.cn, "the client connects anew");
+            VE(sys_voucher_close_for_proc(c, f.ca, f.client_h, beside) == -T_E_STALE, "with none of its old vouchers");
+        } else {
+            VE(sys_voucher_close_for_proc(c, f.ca, f.client_h, id) == 0, "closed");
+        }
+        if (fd >= 0) { VE(handle_close(s, fd) == 0, "and let go"); fd = -1; }
+        VE(!VE_USED(f.ca) && !VE_HELD(f.ca) && !VE_KEPT(f.ca) && !VE_KEPT(f.sa) && !VE_USED(f.sa) &&
+           kobj_dma_live_count() == f.live && voucher_live_for_test() == f.vouchers, "a round leaves nothing");
+    }
+    VE(made == 800u, "control: four rounds of five had their buffer");
+cleanup:
+    if (fd >= 0) (void)handle_close(f.service, fd);
+    err = voucher_ends_drop(&f, err);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// Any file of a 9P session names the connection under it, and the program that made a voucher
+// need not close it: its exit does.
+static struct MemoryAccount *volatile g_ve_payer;
+static struct Spoor *volatile g_ve_file;
+static volatile s64 g_ve_made, g_ve_held;
+static void *g_ve_client_slot;
+static void voucher_exits(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    struct Spoor *file = g_ve_file;
+    spoor_ref(file);
+    hidx_t h = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, file);
+    if (h < 0) { spoor_clunk(file); exits("handle"); }
+    u64 id = 0;
+    g_ve_made = sys_voucher_create_for_proc(self, g_ve_payer, h, CLASS_ALLOC, PAGE_SIZE, &id);
+    (void)handle_close(self, h);
+    g_ve_held = (s64)VE_HELD(g_ve_payer);
+    exits("ok");
+}
+void test_devsrv_vouchers_end_with_their_maker(void) {
+    const char *err = NULL;
+    struct Proc *s = make_linked_test_proc();       // serves the connection
+    const u64 vouchers = voucher_live_for_test(), makers = voucher_makers_live_for_test();
+    const u64 conns = srvconn_total_created() - srvconn_total_freed();
+    struct MemoryAccount *a = account_child(account_root());
+    struct SrvConn *cn = !s ? NULL : srvconn_create(proc_stripes(s), s->pid, PRINCIPAL_INVALID, false,
+                                                    proc_stripes(s), PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    struct p9_client *cl = test_fixture(&g_ve_client_slot, sizeof(*cl));
+    static struct p9_srvconn_transport tr;
+    tr = (struct p9_srvconn_transport){ 0 };
+    bool ready = false;
+    struct Spoor *file = a && cn && cl ? test_srv_file(cn, cl, &tr, &ready) : NULL;
+    int status = -1, pid = -1;
+    g_ve_payer = a; g_ve_file = file;
+    g_ve_made = g_ve_held = -1;
+    VE(file, "a file of a session over a connection");
+    pid = rfork(RFPROC, voucher_exits, NULL);
+    VE(pid > 0 && wait_pid(&status) == pid && status == 0, "a program that ends");
+    VE(g_ve_made == 0 && g_ve_held == 1, "having made a voucher by that file, whose close left it");
+    VE(VE_HELD(a) == 0u && voucher_live_for_test() == vouchers &&
+       voucher_makers_live_for_test() == makers, "its exit gives it back");
+    // Whoever serves the connection has an accepted end of it, and a file is not one.
+    spoor_ref(file);
+    hidx_t h = handle_alloc(s, KOBJ_SPOOR, RIGHT_READ, file);
+    if (h < 0) spoor_clunk(file);
+    s->caps = CAP_HW_CREATE;
+    struct account_outcome out;
+    s64 rc = h < 0 ? 0 : voucher_fund(s, h, FUND_WEAVE, 1, PAGE_SIZE, &out);
+    if (h >= 0) (void)handle_close(s, h);
+    VE(rc == -T_E_BADF, "a file is no server's end");
+cleanup:
+    if (file) spoor_clunk(file);
+    if (ready) {
+        (void)p9_client_close(cl);      // the transport's reference to the connection with it
+        p9_client_destroy(cl);
+    }
+    p9_srvconn_transport_destroy(&tr);
+    if (cn) { srvconn_teardown(cn); srvconn_unref(cn); }
+    drop_linked_test_proc(s);
+    if (a) account_unref(a);
+    if (!err && srvconn_total_created() - srvconn_total_freed() != conns) err = "the connection is gone";
+    TEST_ASSERT(err == NULL, err);
+}
+#undef VE
+#undef VE_USED
+#undef VE_HELD
 
 // ---------------------------------------------------------------------------
 // devsrv.srv_connect_gate_decides -- the (U) connect gate's DECISION, pure.
@@ -2023,7 +2480,7 @@ static void test_private_service_admission(void) {
 }
 
 // A 9P-mode open is a session, and the opener pays for it. With nothing left in the pool he is
-// told so, not of an I/O error; the connection was made by then, so the refusal is the session's.
+// told so, not of an I/O error, and before the server hears of a connection.
 void test_devsrv_open_says_no_memory(void) {
     srv_registry_reset();
     struct Proc *poster = make_marked_test_proc(), *opener = make_test_proc();
@@ -2054,7 +2511,7 @@ void test_devsrv_open_says_no_memory(void) {
     srv_registry_reset();
     TEST_ASSERT(walked, "premise: a walk to the 9P-mode service");
     TEST_ASSERT(got == NULL, "the open is refused");
-    TEST_EXPECT_EQ(made, 1, "after its connection was made");
+    TEST_EXPECT_EQ(made, 0, "before its connection goes to the server");
     TEST_EXPECT_EQ(why, -(s64)T_E_NOMEM, "with the cause");
     TEST_EXPECT_EQ(left, 0u, "and costs nothing");
 }

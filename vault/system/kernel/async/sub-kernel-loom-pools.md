@@ -22,7 +22,7 @@ abis: [abi-loom-service]
 design:
   - "docs/ASYNC-SERVICE-BUFFERS.md"
 created: 2026-10-04
-updated: 2026-10-21
+updated: 2026-12-24
 ---
 
 ## Purpose
@@ -92,9 +92,10 @@ pool-slot registry. A result remains in its cell until publication/return.
 
 ## Data structures
 
-One zero-initialized loom_pool_bank per ring has64 cells,5128bytes including
-its monotonic last-issued64-bit nonce. Each cell is80bytes: full pool reference,
-canonical backing pointer/offset/length, lease nonce, user_data, member ordinal,
+One zero-initialized loom_pool_bank per ring has 64 cells, 5640 bytes including
+its monotonic last-issued64-bit nonce. Each cell is 88 bytes: full pool reference,
+canonical backing pointer/offset/length, the backing's retention claim (carried only: whoever pins
+the backing shares it, whoever drops the pin puts it, [[sub-kernel-retention]]), lease nonce, user_data, member ordinal,
 phase, requested/result lengths and MORE. Each32-byte loom_pool descriptor
 belongs in the shared64-slot service table; this module adds no separate slot
 registry. A48-byte transient result carries a32-byte receipt and completion
@@ -198,7 +199,7 @@ caller.
 
 ## October 8, 23:22 UTC: joint pool registration and charged owner storage
 
-The private owner now allocates a zeroed7176-byte pool table (one64-cell bank
+The private owner now allocates a zeroed 7688-byte pool table (one64-cell bank
 plus64 pool descriptors indexed by the existing shared service slot). Joint
 prepare reserves both identity and member capacity before output copyout.
 Publish rechecks both provisional phases and rejects close without half commit.
@@ -211,8 +212,8 @@ Loom lock and retained owner reference; backing pins are released after unlock.
 Construction precharges two additional buddy pages and frees pool storage before
 refund on every downstream failure. Retirement requires both tables empty and
 frees them before ring settlement, metadata refund and exact image-pin release.
-Native linked DWARF measures Loom2872bytes (one buddy page), pool table7176bytes
-(two pages), plus the deliberately whole slot page: four metadata pages total.
+Native linked DWARF measured Loom 2872 bytes (one buddy page) and the pool table 7176 bytes (two
+pages, as its 7688 since December 24 are), plus the deliberately whole slot page: four metadata pages total.
 Ring backing and conservative Burrow descriptor attribution remain separate.
 See astra-takeover/pool-table-layout.json and retained native link/DWARF output.
 

@@ -245,6 +245,8 @@
 0084-pouch-unix-descriptors.patch
 # 0085 (operator vote 225, B-3k): readv, writev, preadv, pwritev, and what sendmsg and recvmsg build on them, are the kernel's one call over several buffers (SYS_VECTOR_IO). No copy, no malloc.
 0085-pouch-vectors.patch
+# 0086 (operator vote of 2026-12-25): SIGTTIN is tty:ttin, a read of the terminal from the background.
+0086-pouch-sigttin.patch
 # 0087: a wait of select, pselect or ppoll is as long as it was told, and not 24.8 days at most.
 0087-pouch-long-waits.patch
 # 0088 (operator votes 227 and 233): pthread_cancel ends a thread's wait, by the note `threadint` and SYS_NOTED's NINTR; clock_nanosleep and waitpid are cancellation points.

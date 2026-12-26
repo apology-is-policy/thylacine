@@ -39,8 +39,10 @@
 #include <thylacine/page.h>
 #include <thylacine/perm.h>       // perm_check / perm_wstat_check (LOOM.md 8.5.1)
 #include <thylacine/poll.h>
+#include <thylacine/pts.h>
 #include <thylacine/proc.h>       // kproc (the SQPOLL kthread parent)
 #include <thylacine/rendez.h>
+#include <thylacine/retain.h>
 #include <thylacine/sched.h>      // ready / sched (the SQPOLL kthread lifecycle)
 #include <thylacine/spoor.h>
 #include <thylacine/spinlock.h>
@@ -91,7 +93,10 @@ struct loom_async_op {
     // both pinned kernel memory (no fault, no sleep). NULL for scalar ops.
     u64                    op_offset;   // READ/WRITE: file offset
     u32                    op_count;    // READ/WRITE: requested byte count
+    u32                    op_fid2;     // RENAMEAT/LINK: resolved second fid; it fills the gap here,
+                                        // which keeps the op at 272 bytes, fifteen to a page
     struct Burrow         *pinned_buf;  // READ/WRITE: the I-30 buffer pin (burrow_ref)
+    struct retain_hold    *buf_hold;    // what pinned_buf costs, shared with the table slot
     u8                    *buf_kva;     // READ/WRITE: the pinned buffer slice base
     // Loom-6b-2 metadata-MUTATION ops. The pinned buffer region (buf_kva,
     // op_count bytes) holds the name(s) the build thunk reads (the WRITE-payload
@@ -104,7 +109,6 @@ struct loom_async_op {
     // at submit -- a 9P renameat/link is within one session). `pinned2` is
     // released symmetric with `pinned` at reap / abandon / loom_free.
     struct Spoor          *pinned2;     // RENAMEAT/LINK: second I-30 pin (NULL otherwise)
-    u32                    op_fid2;      // RENAMEAT/LINK: resolved second fid
     struct loom_sqe        sqe;          // TOCTOU snapshot (mutation build-thunk decode)
     // Multishot (Loom-5; specs/loom_multishot.tla). A multishot op re-arms after
     // each NON-terminal reply: loom_async_complete posts a LOOM_CQE_MORE CQE +
@@ -744,7 +748,8 @@ static int loom_private_pending(void *unused) {
 
 // A private ring retains this exact image until AFTER all table pins settle.
 // Never rediscover a Proc or follow a post-exec p->as when retiring a buffer.
-static void loom_private_drop_buffer(struct AddrSpace *as, struct Burrow *b) {
+static void loom_private_drop_buffer(struct AddrSpace *as, struct Burrow *b,
+                                     struct retain_hold *hold) {
     if (!b) return;
     u32 refund = 0;
     (void)burrow_unref_settled_in(b, as, &refund);
@@ -753,6 +758,7 @@ static void loom_private_drop_buffer(struct AddrSpace *as, struct Burrow *b) {
         addrspace_uncharge_pages(as, refund);
         spin_unlock(&as->lock);
     }
+    retain_hold_put(hold);
 }
 
 // Zero Loom references prove that no target borrower or registration transaction
@@ -876,7 +882,7 @@ static int loom_private_pools_destroy(struct Loom *l) {
        !loom_requests_empty(&l->service_requests) || l->service_fixed ||
        l->service_fixed_count || l->service_fixed_settling)return -T_E_BUSY;
     struct loom_service_pool_table *t=l->service_pools;
-    struct Burrow *pins[LOOM_SERVICE_POOL_MEMBERS];u32 count=0;
+    struct loom_pool_extent pins[LOOM_SERVICE_POOL_MEMBERS];u32 count=0;
     // Validate all records before changing any; no partially reclaimed bank.
     for(u32 i=0;i<LOOM_SERVICE_SLOT_COUNT;++i) {
         struct loom_pool *p=&t->pools[i];struct loom_service_slot *s=&l->service_slots->slots[i];
@@ -907,7 +913,7 @@ static int loom_private_pools_destroy(struct Loom *l) {
         struct loom_pool_cell *c=&t->bank.cells[i];if(c->phase==LMEMBER_FREE)continue;
         if(c->pool.slot>=LOOM_SERVICE_SLOT_COUNT ||
            t->pools[c->pool.slot].phase==LPOOL_EMPTY)return -T_E_INVAL;
-        pins[count++]=(struct Burrow *)c->extent.backing;
+        pins[count++]=c->extent;
     }
     for(u32 i=0;i<LOOM_SERVICE_POOL_MEMBERS;++i)
         if(t->bank.cells[i].phase==LMEMBER_LEASED)t->bank.cells[i].phase=LMEMBER_AVAILABLE;
@@ -919,7 +925,8 @@ static int loom_private_pools_destroy(struct Loom *l) {
     }
     // Ledger exclusions are gone but saved pins keep every backing alive until
     // its physical settled drop. Never turn this into a metadata-only memset.
-    for(u32 i=0;i<count;++i)loom_private_drop_buffer(l->service_as,pins[i]);
+    for(u32 i=0;i<count;++i)
+        loom_private_drop_buffer(l->service_as,(struct Burrow *)pins[i].backing,pins[i].hold);
     return 0;
 }
 
@@ -959,9 +966,9 @@ static void loom_private_destroy(struct Loom *l) {
     // No pool, writer or owner borrower survives here. Detach the bounded table
     // before settling each pin outside locks, while the exact image is retained.
     for (u32 i = 0; i < LOOM_MAX_REG_BUFFERS; ++i) {
-        struct Burrow *b = l->reg_buf[i].burrow;
+        struct loom_reg_buffer b = l->reg_buf[i];
         l->reg_buf[i] = (struct loom_reg_buffer){0};
-        loom_private_drop_buffer(as, b);
+        loom_private_drop_buffer(as, b.burrow, b.hold);
     }
     l->n_reg_buf = 0;
     kfree(l->service_engine);
@@ -1085,11 +1092,14 @@ static struct Proc *loom_owner_live(struct Loom *l) {
 // holder's final drop could land in that window, so the restore wrote through a
 // freed descriptor and the record was missing when the holder that DID free the
 // region looked for it. A nonzero refund now comes only from the freeing drop.
-static void loom_drop_pin_settling(struct Loom *l, struct Burrow *b) {
+//
+// `hold` is the pin's retention claim, NULL for the ring, which nobody else can keep.
+static void loom_drop_pin_settling(struct Loom *l, struct Burrow *b, struct retain_hold *hold) {
     struct burrow_charge paid;
     (void)burrow_unref_charged(b, &paid);
     // An SQPOLL ring's kthread settles its ops, and the owner may be in exec meanwhile.
     if (paid.pages) proc_page_refund(loom_owner_live(l), paid.as_id, paid.pages);
+    retain_hold_put(hold);
 }
 
 // The join predicate. Read with ACQUIRE to pair with the kthread's terminal
@@ -1240,7 +1250,7 @@ static void loom_free(struct Loom *l) {
     while (op) {
         struct loom_async_op *next = op->next;
         p9_client_abandon_async(op->client, &op->rpc);
-        if (op->pinned_buf) loom_drop_pin_settling(l, op->pinned_buf);   // Loom-6: the buffer pin
+        if (op->pinned_buf) loom_drop_pin_settling(l, op->pinned_buf, op->buf_hold);   // Loom-6: the buffer pin
         if (op->pinned2)    spoor_clunk(op->pinned2);        // Loom-6b-2: second fid pin
         spoor_clunk(op->pinned);
         op = next;
@@ -1283,8 +1293,9 @@ static void loom_free(struct Loom *l) {
         if (l->reg_buf[i].burrow) {
             // #132: settle via the charge record, never via the buffer's size.
             // The owner may have pinned a region it did not pay for.
-            loom_drop_pin_settling(l, l->reg_buf[i].burrow);
+            loom_drop_pin_settling(l, l->reg_buf[i].burrow, l->reg_buf[i].hold);
             l->reg_buf[i].burrow = NULL;
+            l->reg_buf[i].hold   = NULL;
         }
     }
     if (l->ring) {
@@ -1296,7 +1307,7 @@ static void loom_free(struct Loom *l) {
         // the two is last -- now enforced by the claim rather than argued: the
         // ring IS the owner's own charge, so the claim always finds it here
         // unless the detach already settled it.
-        loom_drop_pin_settling(l, l->ring);
+        loom_drop_pin_settling(l, l->ring, NULL);
         l->ring = NULL;
     }
     fid_payer_unref(l->service_fid_payer);
@@ -1399,10 +1410,20 @@ static int loom_resolve_buf(struct Proc *p, const struct loom_buf_reg *b,
     u8 *base = (u8 *)pa_to_kva(page_to_pa(vma->burrow->pages));
     out->burrow = vma->burrow;
     out->kva    = base + boff;
+    out->hold   = NULL;          // claimed with as->lock dropped (loom_claim_bufs)
     out->len    = (u32)len;
     out->_pad   = 0;
     burrow_note_written_past(vma->burrow);   // in this as->lock hold: no fork may come between
     burrow_ref(vma->burrow);     // the table's pin (released at re-register / loom_unref)
+    return 0;
+}
+
+// The retention claims of a resolved set, taken before any slot shows it and with no lock
+// held. On a refusal the caller drops every pin, claimed or not.
+static int loom_claim_bufs(struct Proc *p, struct loom_reg_buffer *set, u32 n) {
+    for (u32 i = 0; i < n; i++)
+        if (!retain_hold_new(burrow_retainee(set[i].burrow), p->account, &set[i].hold))
+            return -T_E_NOMEM;
     return 0;
 }
 
@@ -1434,6 +1455,7 @@ int loom_private_register_buffers(struct Loom *l, struct Proc *p,
         if (fresh[done++].burrow == l->ring) { rc = -T_E_INVAL; break; }
     }
     spin_unlock(&as->lock);
+    if (!rc) rc = loom_claim_bufs(p, fresh, n);
     if (!rc) {
         spin_lock(&l->lock);
         // Close may win while resolution runs. Both provisional and live pools
@@ -1454,7 +1476,7 @@ int loom_private_register_buffers(struct Loom *l, struct Proc *p,
     // Every refusal and replacement uses the same settled-drop primitive. An
     // unmap can have made this pin the final holder during the unlocked gap.
     for (u32 i = 0; i < done; ++i)
-        loom_private_drop_buffer(as, fresh[i].burrow);
+        loom_private_drop_buffer(as, fresh[i].burrow, fresh[i].hold);
     return rc;
 }
 
@@ -1481,7 +1503,8 @@ static int loom_private_extent_locked(struct Loom *l,
         b->len > b->burrow->size - (kva - base)) {
         return -T_E_INVAL;
     }
-    *out = (struct loom_pool_extent){b->burrow,kva - base + m->offset,m->length};
+    *out = (struct loom_pool_extent){ .backing = b->burrow, .offset = kva - base + m->offset,
+                                      .length = m->length, .hold = b->hold };
     return 0;
 }
 
@@ -1512,6 +1535,7 @@ int loom_private_fixed_acquire(struct Loom *l, struct Proc *p,
             // Existing CQ capacity bounds traversal. Actual request admission
             // still owes its own shared terminal reservation before dispatch.
             burrow_ref((struct Burrow *)e.backing);
+            (void)retain_hold_get(e.hold);
             loom_ref(l);
             *f = (struct loom_private_fixed){l->service_fixed,l,e};
             l->service_fixed = f;
@@ -1528,7 +1552,7 @@ int loom_private_fixed_release(struct Loom *l, struct loom_private_fixed *f) {
     struct loom_private_fixed **link = &l->service_fixed;
     while (*link && *link != f) link = &(*link)->next;
     if (!*link || f->owner != l) { spin_unlock(&l->lock); return -T_E_NOENT; }
-    struct Burrow *b = (struct Burrow *)f->extent.backing;
+    struct loom_pool_extent e = f->extent;
     struct AddrSpace *as = l->service_as;
     *link = f->next;
     --l->service_fixed_count;
@@ -1538,7 +1562,7 @@ int loom_private_fixed_release(struct Loom *l, struct loom_private_fixed *f) {
     // A concurrent rebind can drop the last table pin after unlink. This pin
     // still owns the pages; release it and settle before dropping the owner.
     // No reference to f or l is used after the final Loom unref.
-    loom_private_drop_buffer(as,b);
+    loom_private_drop_buffer(as,(struct Burrow *)e.backing,e.hold);
     spin_lock(&l->lock);
     --l->service_fixed_settling;
     spin_unlock(&l->lock);
@@ -1592,8 +1616,10 @@ int loom_private_pool_prepare(struct Loom *l, struct Proc *p,
         // same Burrow. Ref cannot fail; the table's pin prevents destruction.
         // Provisional membership already excludes table replacement and other
         // overlapping pool registrations before this lock is released.
-        for (u32 i = 0; i < in->count; ++i)
+        for (u32 i = 0; i < in->count; ++i) {
             burrow_ref((struct Burrow *)extents[i].backing);
+            (void)retain_hold_get(extents[i].hold);
+        }
     }
 unlock:
     spin_unlock(&l->lock);
@@ -1619,7 +1645,7 @@ int loom_private_pool_publish(struct Loom *l, struct loom_service_ref ref) {
 static int loom_private_pool_remove(struct Loom *l, struct loom_service_ref ref,
                                     bool rollback) {
     if (!l || l->magic != LOOM_MAGIC || !loom_is_private(l)) return -T_E_INVAL;
-    struct Burrow *pins[LOOM_SERVICE_POOL_MEMBERS];
+    struct loom_pool_extent pins[LOOM_SERVICE_POOL_MEMBERS];
     u32 count = 0;
     spin_lock(&l->lock);
     for (u32 i = 0; i < LOOM_SERVICE_POOL_MEMBERS; ++i) {
@@ -1627,14 +1653,15 @@ static int loom_private_pool_remove(struct Loom *l, struct loom_service_ref ref,
         if (c->phase != LMEMBER_FREE && c->pool.slot == ref.slot &&
             c->pool.incarnation == ref.incarnation &&
             c->pool.reserved == ref.reserved)
-            pins[count++] = (struct Burrow *)c->extent.backing;
+            pins[count++] = c->extent;
     }
     int rc = rollback ? loom_service_pool_rollback(l->service_slots,l->service_pools,ref)
                       : loom_service_pool_reap(l->service_slots,l->service_pools,ref);
     spin_unlock(&l->lock);
     if (!rc)
         for (u32 i = 0; i < count; ++i)
-            loom_private_drop_buffer(l->service_as,pins[i]);
+            loom_private_drop_buffer(l->service_as,(struct Burrow *)pins[i].backing,
+                                     pins[i].hold);
     return rc;
 }
 int loom_private_pool_rollback(struct Loom *l, struct loom_service_ref ref) {
@@ -1856,9 +1883,7 @@ int loom_register_buffers(struct Loom *l, struct Proc *p,
     // loom_register_handles): under p->as->lock so vma_lookup is stable. On any
     // failure roll back the refs taken so far and leave the live table untouched.
     struct loom_reg_buffer fresh[LOOM_MAX_REG_BUFFERS];
-    for (u32 i = 0; i < LOOM_MAX_REG_BUFFERS; i++) {
-        fresh[i].burrow = NULL; fresh[i].kva = NULL; fresh[i].len = 0; fresh[i]._pad = 0;
-    }
+    for (u32 i = 0; i < LOOM_MAX_REG_BUFFERS; i++) fresh[i] = (struct loom_reg_buffer){0};
     spin_lock(&p->as->lock);
     u32 done = 0;
     int rc = 0;
@@ -1866,19 +1891,20 @@ int loom_register_buffers(struct Loom *l, struct Proc *p,
         if (loom_resolve_buf(p, &bufs[done], &fresh[done]) != 0) { rc = -T_E_INVAL; break; }
     }
     spin_unlock(&p->as->lock);
+    if (rc == 0) rc = loom_claim_bufs(p, fresh, n);
     if (rc != 0) {
         // Settled, as below: a sibling may have detached one meanwhile.
-        for (u32 i = 0; i < done; i++) loom_drop_pin_settling(l, fresh[i].burrow);
+        for (u32 i = 0; i < done; i++) loom_drop_pin_settling(l, fresh[i].burrow, fresh[i].hold);
         return rc;
     }
 
     // Install: swap the table under l->lock, then unref the displaced pins OUTSIDE
     // the lock (burrow_unref may free the Burrow -> never under a spin_lock).
-    struct Burrow *old[LOOM_MAX_REG_BUFFERS];
     spin_lock(&l->lock);
     for (u32 i = 0; i < LOOM_MAX_REG_BUFFERS; i++) {
-        old[i]        = l->reg_buf[i].burrow;
+        struct loom_reg_buffer old = l->reg_buf[i];
         l->reg_buf[i] = fresh[i];
+        fresh[i]      = old;
     }
     l->n_reg_buf = n;
     spin_unlock(&l->lock);
@@ -1896,7 +1922,7 @@ int loom_register_buffers(struct Loom *l, struct Proc *p,
     // (ANON, writable, one VMA), so p could be refunded for netd's pages. The
     // claim returns 0 for exactly that case.
     for (u32 i = 0; i < LOOM_MAX_REG_BUFFERS; i++) {
-        if (old[i]) loom_drop_pin_settling(l, old[i]);
+        if (fresh[i].burrow) loom_drop_pin_settling(l, fresh[i].burrow, fresh[i].hold);
     }
     return 0;
 }
@@ -2636,7 +2662,7 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
     rights_t            need2 = 0;          // 0 => single-fid op
     bool                has_second = false;
     struct Spoor  *sp  = NULL, *sp2 = NULL; rights_t rt = 0, rt2 = 0;
-    struct Burrow *buf = NULL; u8 *buf_kva = NULL;
+    struct Burrow *buf = NULL; u8 *buf_kva = NULL; struct retain_hold *buf_hold = NULL;
     struct p9_client *cl = NULL; u32 fid = 0, fid2 = 0;
     u8 *names = NULL;
     bool buf_bad = false;
@@ -2725,6 +2751,7 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
             buf_kva     = rb->kva + buf_off;
             buf_reg_len = rb->len;           // Weft-6c: the whole registered length
             burrow_ref(buf);                 // the I-30 buffer pin
+            buf_hold    = retain_hold_get(rb->hold);
         } else {
             buf_bad = true;
         }
@@ -2765,6 +2792,14 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
         if (sqe->offset >= P9_DATA_ASK && !(sp->qid.type & QTPOLL)) {
             err = -(s32)T_E_NOTSOCK; goto fail;
         }
+    }
+    // The terminal that controls the caller's session (PTY-DESIGN 4.2). A read here is
+    // one request and cannot ask twice, so it must not be one that waits, and who is
+    // in the foreground is asked now. A readiness request takes nothing.
+    if (sqe->opcode == LOOM_OP_READ && !(sqe->offset >= P9_DATA_ASK && (sqe->offset & P9_DATA_READY))) {
+        enum pts_reader who = pts_reader_of(loom_ident_live(l), sp);
+        if (who != PTS_READ_FREE && !(sqe->offset & P9_DATA_NOWAIT)) { err = -(s32)T_E_INVAL; goto fail; }
+        if (who == PTS_READ_BEHIND)                                  { err = -(s32)T_E_IO;    goto fail; }
     }
     // T_WSTAT_SIZE audit F1/F2: LOOM_OP_SETATTR is NOT a create-from-O_PATH-base op
     // (those create a CHILD; handled above) -- it MUTATES the TARGET the fid points
@@ -2883,6 +2918,7 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
     op->op_offset   = is_weft ? (u64)weft_off : sqe->offset;
     op->op_count    = count;              // wire count / dest cap / pinned-region span
     op->pinned_buf  = buf;                // adopt the buffer pin
+    op->buf_hold    = buf_hold;
     op->buf_kva     = buf_kva;
     op->sqe         = *sqe;               // TOCTOU snapshot (mutation build-thunk decode)
     if (cgid_set) {                       // 8.5.1: the wire carries the RESOLVED group
@@ -2918,7 +2954,7 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
 
 fail:
     kfree(names);
-    if (buf) loom_drop_pin_settling(l, buf);
+    if (buf) loom_drop_pin_settling(l, buf, buf_hold);
     if (sp2) spoor_clunk(sp2);
     if (sp)  spoor_clunk(sp);
     loom_chain_done(l, chain, false);
@@ -3193,7 +3229,7 @@ short loom_poll(struct Loom *l, short events, struct poll_waiter *pw) {
 // Idempotent; safe to call when nothing is terminal.
 #define LOOM_REAP_BATCH 16
 static bool loom_reap_terminal(struct Loom *l) {
-    struct { struct Spoor *fid, *fid2; struct Burrow *buf; } pins[LOOM_REAP_BATCH];
+    struct { struct Spoor *fid, *fid2; struct Burrow *buf; struct retain_hold *hold; } pins[LOOM_REAP_BATCH];
     bool room;
     u32 n;
     do {
@@ -3206,13 +3242,14 @@ static bool loom_reap_terminal(struct Loom *l) {
             pins[n].fid  = op->pinned;        // the I-30 pin
             pins[n].fid2 = op->pinned2;       // Loom-6b-2: second fid pin
             pins[n].buf  = op->pinned_buf;    // Loom-6: buffer pin
+            pins[n].hold = op->buf_hold;
             n++;
             loom_op_put_locked(l, op);
         }
         room = l->op_free != NULL;
         spin_unlock(&l->lock);
         for (u32 i = 0; i < n; i++) {
-            if (pins[i].buf)  loom_drop_pin_settling(l, pins[i].buf);
+            if (pins[i].buf)  loom_drop_pin_settling(l, pins[i].buf, pins[i].hold);
             if (pins[i].fid2) spoor_clunk(pins[i].fid2);
             spoor_clunk(pins[i].fid);
         }

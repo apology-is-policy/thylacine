@@ -22,8 +22,9 @@ burrow_share_into charges every incoming VMA and teardown refunds that VMA.
 The underlying physical pages are not newly allocated for each mapping.
 
 The newer B-1a capacity policy already gives ordinary unconfined address spaces
-a budget derived from RAM. mm/phys.c capacity_init sets the user pool to RAM
-minus max(256 MiB,RAM/8), clamped so a small machine retains half its RAM.
+a budget derived from RAM. mm/phys.c capacity_init sets the user pool to what is
+free before the first Proc, minus max(256 MiB,RAM/8), clamped so a small machine
+retains half of that.
 alloc_user_pages charges backing once and free_pages returns a PG_USER block's
 charge on actual freeing. Sparse private heaps grow against that mechanism.
 
@@ -220,7 +221,9 @@ unlock, perform resource work and either commit or roll back. Account destructio
 waits on explicit refs/reservations. Account ancestry is immutable. Quota-unit arithmetic and actual-page arithmetic remain separate,
 with checked 64-bit counters and no saturating refund that hides an underflow.
 Never acquire account locks while holding Burrow/VMA/driver locks; take charge tokens first,
-then mutate those structures, then settle outside their locks. Charge tokens
+then mutate those structures, then settle outside their locks. One exception (operator, 2026-12-25):
+the charge of a program's own allocation (section 16, step (f)) may take the tree lock under the
+address space's lock, `as->lock`, and under no other. Charge tokens
 carry their own references, so races cannot free their ledgers beneath rollback.
 A fixed maximum hierarchy depth 16 bounds one transaction; configuration rejects
 a deeper tree rather than silently flattening it. This is a proposed metadata
@@ -292,6 +295,32 @@ notified asynchronously. If admission still fails, return a precise error and
 preserve the existing workspace. Existing lazy private-page fault OOM policy is
 unchanged in this arc; we do not claim fallible malloc handles every later page
 fault. No swap, global OOM victim selection or implicit privilege elevation.
+
+### What the compositor holds
+
+Read from the code on 2026-12-25, for the response order above. Besides the surfaces of its clients, each
+of which its client's voucher pays for, tapestryd keeps:
+
+- the screen, one buffer of the display's size, for as long as the display has that mode;
+- the save scratch, into which an upload copies the pixels a card and its effects are laid over
+  (`fx_save`), from the first card on;
+- a displaced generation of a surface, until the next frame of that surface is complete;
+- its heap, which gives back what is free by itself.
+
+It has no glyph cache: menus and chrome are drawn by their clients.
+
+**The scratch is small and whole from the start** (S29-513). It was a region of the display's size whose
+pages came by faults and stayed: one dialog, whose backdrop covers the display, committed 3.9 MiB at
+1280x800 and 31.6 MiB at 3840x2160 for good, charged to the compositor and not to the session whose card
+it was, and a fault that finds no memory ends the program. An upload lays the card over the pixels it
+carries and takes it off again, and `overlay_plan` is exact for any rectangle, so a tall upload goes in
+bands of 128 rows with one flush at the end. The scratch holds one band and the blur's margin above and
+below it, 1 MiB at 1280 and 4 MiB at 3840 as the allocator rounds it, all of it taken when it is made. A
+card there is no memory for is refused before anything changes.
+
+**Hidden windows of programs that do not take part keep their buffers** (S29-514). Only the terminals
+of Halcyon ask for suspension (TAPESTRY-STORAGE). The picture viewer, Aurora and every SDL program hold three
+buffers while hidden, 11.7 MiB each at 1280x800, on the account of the session.
 
 ## 9. Graphics admission and error reporting
 
@@ -506,6 +535,14 @@ the /proc gates. It confers no authority, and nothing may parse it to decide pol
 **Pressure through poll.** `poll` on the handle replaces section 4's ACCOUNT_WATCH.
 Section 8's rule, read the snapshot after registering interest, is then poll's own.
 
+**A program may watch its own account.** Operator vote 5 of December 26. Only the maker of an
+account holds its control, so a desktop session could not wait on what it is charged to.
+`ACCOUNT_WATCH`, through the self selector only, answers with a handle that a program can query
+and poll, and nothing else: no limit, no child, no voucher, and nobody is born under it. Its
+record is the header alone, which comes back with the account's incarnation, for a query through
+a handle has to name it. The same vote puts the room of each class in the query's record, since
+the tightest class says nothing of the others. Section 18 has both.
+
 **A voucher is bound to one connection.** There is no voucher handle. The client
 calls `VOUCHER_CREATE` naming its end of a /srv connection and receives a
 non-repeating 64-bit id, which it sends in band on the service's protocol. The server
@@ -521,7 +558,7 @@ The layout, to be pinned with `_Static_assert` and mirrored in libthyla-rs:
 ```c
 struct account_rec_hdr { u32 version; u32 size; u32 flags; u32 pad; u64 incarnation; };
 enum { ACCOUNT_QUERY=1, ACCOUNT_CHILD=2, ACCOUNT_SET_LIMITS=3,
-       VOUCHER_CREATE=4, VOUCHER_CLOSE=5, ALLOCATE_FUNDED=6 };
+       VOUCHER_CREATE=4, VOUCHER_CLOSE=5, ALLOCATE_FUNDED=6, ACCOUNT_WATCH=7 };
 enum { CLASS_ALLOC=0, CLASS_RETAIN=1, CLASS_META=2, CLASS_DEVICE=3, ACCOUNT_CLASSES=4 };
 struct account_class { u64 used, reserved, limit; };
 struct account_query {
@@ -587,9 +624,12 @@ pool, whatever the query showed. This is cgroup v2's model, where `memory.max` a
 `memory.current` report no machine figure. The counter behind account incarnations stays a
 small machine-wide channel either way.
 
-Not settled here: whether `ALLOCATE_FUNDED` returns a `KOBJ_DMA`, a Burrow or either by
-class; and whether a map needs its own operation or `burrow_share_into`'s callers charge
-inside it, section 4's MAP_ACCOUNTED (MM-2).
+**What a funded allocation returns, and where a map is charged.** Operator vote 77,
+November 6. `ALLOCATE_FUNDED` returns a `KOBJ_DMA` only, since every allocation a session
+induces in a service is one; the record's version and size leave room for a Burrow class
+later. Retention is charged inside `burrow_share_into`'s callers. Section 4's
+MAP_ACCOUNTED is not built: a legacy map would pass around an optional operation, and
+section 10 allows no bypass.
 
 ## 14. MM-1 as built
 
@@ -619,23 +659,25 @@ are charged to its payer and remembered on the thread, because its reaper runs i
 context.
 
 **A broken pairing does not stop the kernel,** because at this stage nothing depends on
-the ledger. It is counted, and the test runner reddens the test it happened under. That
-changes when a decision first reads the ledger.
+the ledger. It is counted, and the test runner reddens the test it happened under. Section 16's
+step (e) is the first decision to read the ledger, and it stays so: a figure that is too low lets an
+account keep more than it should, which harms no memory, and a machine that stopped for it would give a
+program that found such a path a way to stop it.
 
 **`ACCOUNT_QUERY` takes the self selector or a `KOBJ_ACCOUNT` handle.** Any other handle is
-`-EBADF`, and the voucher operations are `-EOPNOTSUPP`. An incarnation that is another
+`-EBADF`. The voucher operations are section 17's. An incarnation that is another
 account's is `-ESTALE` (operator vote 76), so a caller can tell a number closed and reused
 under it from a malformed record. 0 on a handle is `-EINVAL`: 0 is the self selector's word.
 
-`used` is the account's and its descendants', in bytes. Nothing charges `CLASS_RETAIN`
-or `CLASS_DEVICE` yet. `limit` is a class's nearest limit, the account's own or an
+`used` is the account's and its descendants', in bytes. `CLASS_RETAIN` is charged by the claims of
+section 16, and nothing charges `CLASS_DEVICE` yet. `limit` is a class's nearest limit, the account's own or an
 ancestor's, which is what bounds it. A class that meets none reads section 4's default: the
 pool for a RAM class, and all ones for device storage, which has no budget yet. `headroom` is the
 least of each class's room at its nearest limit, or at the root when it meets none, and the
 pool's own room when a RAM class met none, floored at zero. `limiting` names the class of the
-tightest of those rooms even when the pool is tighter still, because the pool is no class.
-`generation`, `level` and the three reclaim figures are zero, as no pressure machinery
-exists. The header is read once and the whole record then written, so a peer thread
+tightest of those rooms, and `CLASS_ALLOC` when that is the pool. `generation`, `level` and
+`reclaim_target` are section 18's; `retained_after_exit` and `awaiting_device` are still zero.
+The header is read once and the whole record then written, so a peer thread
 cannot steer a check, and a fault on the way out may leave a part-written record, which
 `-EFAULT` tells the caller not to trust.
 
@@ -658,19 +700,18 @@ can exceed what its ancestors or the pool have left. That is honest for a figure
 nothing. MM-2 must not admit on it, and critical device DMA stays outside the pool even after
 section 7's routing.
 
-**MM-1c gives sessions and resident services accounts of their own: written, not yet
-booted (votes 58 and 59).** `ACCOUNT_CHILD`, on the self selector or a handle, subdivides
+**MM-1c gives sessions and resident services accounts of their own (votes 58 and 59);
+booted.** `ACCOUNT_CHILD`, on the self selector or a handle, subdivides
 that account and returns a `KOBJ_ACCOUNT` handle. No handle crosses a Proc boundary: the
 kind is its own non-transferable partition, so it has no dup, fork does not copy it and
 spawn's descriptor array refuses it, and an exec closes it whatever its flag says. A
 `SPAWN_EXT_ACCOUNT` tail names the handle and the account's incarnation, as an operation's
 record does, so the child is born under the account the caller meant, and gives the child no
 control of it. `ACCOUNT_SET_LIMITS` needs the handle and refuses the self selector with
-`-EACCES`, so nobody adjusts the account they are charged to through any handle. A debugger is
+`-EACCES`, so nobody adjusts the account they are charged to through any handle. A debugger was
 the one other way to reach a holder, since the owner axis compares capabilities and cannot see
-a handle: a program that spawns a same-principal child under an account should know that child
-can stop it and drive it. Login and joey run as the system principal, out of the session's
-reach. MM-2, when limits begin to refuse, must seal any other holder. If the creator exits, the limits stay as they are and nobody can change
+a handle; since limits refuse, `ACCOUNT_CHILD` seals its caller against one (section 16, step
+(e)). If the creator exits, the limits stay as they are and nobody can change
 them; a Halcyon setting that adjusts a session goes through login or waits for a transfer
 path.
 
@@ -689,12 +730,12 @@ or memory `-ENOMEM`, a full table `-EMFILE`, and a fault writing the child's rec
 the handle and returns `-EFAULT`. The call returns the handle, and `created` in the record is
 the child's incarnation.
 
-**Limits change whole or not at all, and decide nothing yet.** Each is rounded down to a page.
+**Limits change whole or not at all.** Each is rounded down to a page.
 A limit above any ancestor's ceiling is `-EACCES`, every class against every ancestor under
 one hold of the tree lock, before any is written. Lowering one below current use is allowed,
-and a child above a lowered parent keeps its figure, so MM-2's refusal has to read every
+and a child above a lowered parent keeps its figure, so a refusal has to read every
 ancestor. `ACCOUNT_LIMIT_NONE`, all ones, clears one. A limit shows in the query's `limit`,
-`headroom` and `limiting`, and refuses nothing until MM-2.
+`headroom` and `limiting`. What it refuses is in sections 16 and 17.
 
 **What a query shows now.** `used` is the session's or the services' and their descendants'.
 Neither has a limit today, so `headroom` reads the chain and the pool, and a session's steps
@@ -705,7 +746,7 @@ gives one such a child yet. What a diorama Proc reaches, measured on this branch
 headroom is the session's chain and the pool (1.74 GB of a 2 GiB machine), and the total it
 reads is the machine's (2097152 kB, which viv-run checks against `/ctl/memory`'s pages). A
 container sees its session's figures, as vote 59 left it, until one gets limits of its own.
-Polling the kind is `POLLNVAL` until MM-3.
+Polling the kind is section 18's.
 
 ## 15. A count class: 9P fid slots (FT-3; votes M77 and M88)
 
@@ -726,7 +767,731 @@ allow (section 13): version 1's 168 bytes followed by one `struct account_class`
 192 bytes in all. Its `used` is the slots of the account and its descendants, `reserved` is 0,
 and `limit` is `ACCOUNT_LIMIT_NONE` until FT-3b. A caller of version 1 gets the 168-byte record
 it knew. The kernel's header, libt's and libthyla-rs's carry both versions, and
-`tools/test-account-abi.py` freezes both. Its ceiling refuses from FT-3b, with
-MM-2's first refusal, which must first seal the other holders of an account handle (section
-14); its default and its errno are decided then. Until then the figure shows which session
+`tools/test-account-abi.py` freezes both. Its ceiling refuses from FT-3b, which needs the
+holders of an account handle sealed, as they are since section 16's step (e); its default and its errno are decided then. Until then the figure shows which session
 holds a shared table's slots, and I-32 records the two residues the ceiling will close.
+
+### A mount that opens its service again needs room for two sessions
+
+The session of a server that has died is held by its mount until the new one is there: the mount
+goes on naming something at every moment, and the dead client may still have callers on their way
+out. So its price (`p9_session_charge`, about 24 pages of `CLASS_META`) and the new one's stand
+beside each other for that time. An account whose limit has room for one of them only gets ENOMEM
+on every path through the mount until it has more, or until the mount is taken away. The refusal
+costs the server nothing: the price is asked before the connection is published
+(`srv_again.no_room_is_no_connection`).
+
+## 16. MM-2a: the retention claim
+
+Section 10's MM-2 in five steps, each a chunk of its own: (a) the claim itself, with no
+holder calling it; (b) a claim at every row of section 12's holder table; (c) vouchers; (d)
+inheritance and a COW fork's pre-admission; (e) the refusal. (a) to (d) watch, as MM-1 does.
+(e) turns the refusal on for all share paths at once. It does not retire `shared_map_pages` or the
+per-Proc count of held objects: section 10 removes the 128 MiB constant in MM-4, after the
+activation gates, and until then both stand beside the accounts. No step before (e) changes what a
+program can observe, but for `CLASS_RETAIN` in a query.
+
+### Holders since section 12
+
+Counted again on December 24 at 0d9ba435c, with section 12's census. B-4 added three, and B-3k a fourth, counted when the two were merged:
+
+| Holder | Site | Retains | Charged today | Proposed claim |
+| --- | --- | --- | --- | --- |
+| Waterhole | `struct waterhole.memory`, from its size to its last descriptor | whole Burrow | the per-Proc held count, once per object and Proc | R claim for each Proc's account that has a descriptor, as a DMA handle's |
+| Unclaimed offer | `struct offer_box`, until claimed, withdrawn or shut | the offered file, so its object | the maker's held count | the maker's claim, kept until the receiver's exists |
+| Hypha queue | the end that reads it | its pages, from the user pool | the held count of a Proc with that end | R claim, as a waterhole's |
+| Members of a union | `struct union_snap`, from the open of a union's directory to its last descriptor | the list and two Spoors a member, as pages (`union_list_pages`) | the held count, once for each file and table | R claim, as a waterhole's |
+
+`waterhole_memory` and `hole_io` take a reference across one call, section 12's last row.
+
+The queue was first put down as `CLASS_META`, because nobody maps it. But its maker's account
+already pays for its pages as the blocks they are, and whoever holds the end keeps them after
+the maker has gone, which is what R measures. The held count can later go only if everything it
+counts has a claim.
+
+### One record per object, one membership per account
+
+A **unit** is the kernel's record of one retainable object: its size in pages, fixed at the
+first claim (section 3: a shared object does not grow), and its memberships. An object points
+at its unit; a DMA wrapper Burrow uses the unit of the DMA object below it, so two wrappers
+are one object, as section 6 asks.
+
+A **membership** joins one unit to one account and counts the claims under that account. A
+claim adds one to the membership of the holder's account and of every ancestor. An account is
+charged when its count leaves zero and refunded when it returns there. So a second handle, or
+a mapping beside a handle, costs nothing more, and a parent's figure is the union of what its
+subtree retains without anything having to compute a union.
+
+A holder that can be asked for its object when it lets go stores no claim: its container
+names the account, a handle table its Proc's, a share slot its owner's. A Proc's account is
+set at birth and never again, and `RFMEM` children inherit it, so an address space has one
+account from its first Proc to its last.
+
+A **hold** is a claim that is stored, named from birth and counted. Several references that
+end apart, in no order, and in places that may take no account lock, share one: the pieces of
+one mapping, a registered buffer and the operations still using it. The last to go settles it.
+
+### The unit outlives the object
+
+Section 6 wants the reference dropped before its claim is released, and the last reference
+frees the object. A claim that lived in the object would then be refunded through freed
+memory; one refunded first would leave an instant in which the pages are held and nobody is
+charged. So the unit is an allocation of its own with a count: one for the object, one for
+each membership, one for each claim being settled. Dropping is three steps, and the order is
+the point:
+
+1. name the claim: take a reference on the unit, which the object's own keeps meanwhile, so
+   this needs no lock;
+2. drop the object's reference, wherever that must happen and under whatever lock;
+3. settle: under the tree lock, take one from every membership on the chain, refund those
+   that reach zero, and let the unit go.
+
+A unit is made at an object's first claim and not with the object, so private memory, which
+nobody else can hold, costs nothing. The object's own reference goes with it, under whatever
+lock it dies.
+
+A holder's own claim keeps the unit by its membership, so for a settle the reference a name
+takes looks spare. Two others stand on it. An offer's claimer makes its claim from the name of
+the maker's (step (b) below), and by then the maker may have settled and the file have gone. And
+a path that forgot to claim is then counted as unpaired, where without the reference its settle
+could read a freed unit. `specs/retain.tla` shows both.
+
+Shared objects do not grow (section 3), and nothing that can grow is claimed: a Loom buffer and a
+Weft ring are memory of a fixed block, and a reservation is neither. A claim on an object whose size
+has changed since its first is therefore a kernel fault and stops the machine.
+
+### Taking a claim
+
+Before the first lock, `retain_prepare` sets aside one unit and one membership for each level
+of the caller's chain, at most ACCOUNT_MAX_DEPTH. That is the only step that can fail for want
+of memory. `retain_take` then runs under the tree lock, allocates nothing, uses the spares it
+needs and leaves the rest to be freed outside. The claim stands before the reference is
+reachable; if the operation fails later, it is dropped by the three steps.
+
+The tree lock is a leaf and nothing takes it under a Burrow, handle-table or driver lock, nor under
+an address space's but for the charge of step (f) (section 6). Step 3 runs outside those locks too.
+An unmap drops its references under `as->lock` and learns only there which mappings go, so it cannot
+name their claims first. So a mapping carries its hold in its own descriptor, and a cut's tail piece
+shares it, which is why a mapping's claim is a hold at all. Only a mapping that can have a claim has
+room for one: `vma_alloc` asks whether the Burrow has been claimed, and the claim is taken before
+the mapping is made. What a removal leaves to be done after the unlock is one record of the
+remover's own, `struct vma_dead`: the Burrows that lost their last mapping, and the holds that did.
+`vma_dead_finish` frees the first and only then settles the second, giving the CPU away as it goes.
+A thread that helps a long unmap adds to that record under `as->lock`, but only the remover takes
+from it, so nobody settles a claim while another is still freeing the pages, which is step 3 before
+step 2. (The first form of this was a list in the address space, searched by object at each removal.
+It cost half a second under `as->lock` for 32768 mappings, and it had to say whose each owed hold
+was.)
+
+The memberships of a chain are found in one walk of the unit's list, which holds one entry for each
+account on the chains of its holders. That is as long as the number of Procs sharing the object in the
+worst case, under one lock. Section 6 asks for a measurement before finer locking. It is owed.
+
+### What must hold
+
+- **No uncharged holder.** While a reference that can prolong the object's life exists outside
+  one kernel call, the holder's account and its ancestors have a membership.
+- **Once per account.** An account's `CLASS_RETAIN` is the sum of the sizes of the units it has
+  a membership of, whatever the number of claims.
+- **Refund last.** An account is refunded only after the reference has been dropped.
+- **Paired.** Counts never go below zero, and a unit whose object and claims are gone is freed.
+
+Section 10's mutants, for the model and for the source: the refund before the drop, a claim
+left behind by a dead holder, an alias charged twice, a fork whose child starts from zero; and
+two of this section's own: a claim kept in the object, and a chain charged only at its foot.
+
+### Step (b), row by row
+
+| Holder | Claim | State on December 24 |
+| --- | --- | --- |
+| Shared-in VMA, waterhole mapping | hold in the mapping (`struct StakeVma`, which `struct KeyedVma` begins with), its Proc's account | written |
+| Own DMA map | the same, by the DMA object's identity | written |
+| DMA handle, imported or created | `handle_alloc`, or `handle_claim` before a narrowed driver's commit, to `handle_release_owner`; one for each slot | written |
+| Weft share slot | the sharer's, from `weft_share_register` until the claimant has its own | written |
+| Weft binding | hold in the binding, the mapper's account | written |
+| Loom registered buffer, private fixed buffer, pool member, per-operation pin | one hold for each table entry, which the operations share | written |
+| Waterhole and hypha descriptors, a union's directory, unclaimed offers | one for each file and table, on the events of the held count: the file's first slot in the table, and the last slot or offer to let it go | written |
+| A fork's copy of a table, an endowed child | one for each file, on the child's account, before the child can run | written |
+| Shared anonymous memory in more than one space, an eager read-only block that a fork shares | none: both spaces are on the account that pays for the pages (step (d)) | none |
+| Burrow handle | no call makes one; its first maker owes it | none |
+| Exec image cache, vDSO, file pages | none: the system cache account pays (section 3) | none |
+| Device window (`HOSTMEM`, `MMIO`) | none: no RAM (section 7) | none |
+
+A file's Dev says through one hook, `Dev.held`, how many pages it keeps and where the claims on
+them are, so the held count of I-32 and the claims cannot disagree about either. A waterhole's
+claims are on its Burrow: a process that has a descriptor and a mapping pays once. What the open of a
+union keeps has nothing to do with the Dev of the directory it was opened on, so `slot_retainee` adds
+it, for a file whose Dev keeps nothing of its own.
+
+A process that claims an offer pays before the offer's maker stops, and it may hold nothing yet
+when it is asked to. It therefore looks at the offer twice. The first look, under the locks,
+names the maker's claim on each file, which keeps the unit though not the file. Claims of its
+own are made from those names under no lock (`retain_from`). The second look finds the same
+offer at the same end again, by its number, which no box uses twice, and installs; if the offer
+or the end has gone meanwhile the new claims are settled and the call says so. The release of
+an offer can outlast its maker's process: the maker's claims keep its account until then.
+
+A reaper's zero Burrow, which a binding pins in place of a dead server's buffer, has no claim:
+it is the client's private memory, and unmapping it frees its pages whoever pins it.
+
+### Step (d): what a fork needs
+
+Nothing new to pay, which took reading to see. A Proc's account is set at birth: the parent's, or for
+a spawn the one its record names. So a fork never leaves its account, and `RFMEM` never leaves
+its space.
+
+What a fork can share is memory that its own account already pays for. A page's sponsor is the
+account of whoever faulted it, and it stays that until the page is freed, whichever of the spaces goes
+first. A claim on the same account would say again what `CLASS_ALLOC` says, at the largest
+size the memory could have and not at the size it has. A program with a large sparse
+`MAP_SHARED` region could then not fork. Memory of another account reaches a space through
+`burrow_share_into`, a DMA map or a waterhole's map only, and a fork refuses to copy a space with one.
+
+What the child holds of others' it holds by its handles, and those claims are made before it can run
+(step (b)), for a fork's copy of a table and for a spawn's endowed descriptors on the account the child
+was born under. A refusal there fails the fork whole. A copy-on-write page costs the account nothing until
+a write copies it, as section 4 says; the space's own page budget counts it at the fork.
+
+**What this stands on.** `burrow_share_into` admits eager anonymous memory, two DMA kinds and device
+windows, all of a fixed size. If it ever admits lazy memory, that needs a claim at the memory's largest
+size, and `burrow_lazy_extend` must then refuse to grow what has one: `retain_take` stops the
+machine on a size that changed.
+
+### Step (e): the refusal
+
+A claim is refused before anything changes, under the one hold of the tree lock that would make it.
+Every account of the holder's chain that does not pay for the object yet is asked for room under its
+limit, and one that has none refuses the claim for all. An account that pays already is not asked:
+another handle or mapping costs it nothing, also when its limit has been lowered below what it keeps
+(section 4: existing memory remains valid, net-new claims are refused).
+
+An account on which nobody set a limit is not asked, the root as little as a session. Each account
+counts an object once, so the root keeps what exists and has nothing to refuse. The pool's size, which a
+query shows there, is no measure of it: device memory outside the pool is in the figure too, and a
+driver's new buffer would be refused while the reserve that it comes from is free. The pool's free room
+is not asked either. A claim takes no page: it says who may keep pages that exist, and a client must be
+able to map a buffer it was given on a machine that is nearly full.
+
+A caller sees what it sees for want of memory, `-ENOMEM` where it has an errno, and undoes what it had
+begun by the same path (section 9: legacy calls keep their shape). A limit that was set binds the
+system's programs as well, since there is no root shortcut in the allocation path (section 4).
+
+A server holds every buffer it makes for its clients, so its own account keeps all of them. What
+bounds that is what the clients can allocate, by their vouchers or by the budget the server gives a
+client that sends none, and not the server's limit, which is there for the case that both fail. A service
+that is confined to less than its clients may allocate would refuse one client for what another
+holds. Nobody confines one today.
+
+**Whoever holds the control of an account cannot be debugged.** A limit binds only while the program it
+is set on cannot have it lifted, and a program born under a child account has its maker's principal and
+may have its capabilities, which is all the debug gate compares (I-39). `ACCOUNT_CHILD` therefore sets
+`NOTRACE` on the caller and its image before the handle stands. It is one way, as that seal is, and it
+outlives the handle. `NODUMP` is not set: a handle is no secret, and reading the holder gives nobody its
+use. Section 14 owed this, and section 15's ceiling waits for the same seal.
+
+The seal protects the limit and not the account next to it. A confined program could still debug another
+program of its principal that holds no control and is born outside its account, when it had that one's
+capabilities, and have it allocate there. So the owner axis of the debug gate asks one thing more: that
+the target is charged to the debugger's own account or to one below it (I-39, `docs/DEBUG-FS-DESIGN.md`
+section 3.5; operator, 2026-12-25). `CAP_DEBUG` and `CAP_HOSTOWNER` are not bound by it, and the seal is
+still what stands between them and the holder.
+
+### Step (f): a limit on what a program allocates for itself
+
+After (e) a `CLASS_ALLOC` limit refused what a server allocates for a program by voucher, and nothing
+refused what the program takes itself: its page budget and the pool were asked, its account was not. A
+session or a sandbox was therefore confined by address space and not as one.
+
+`account_admit` is the one step: it asks the limits of the whole chain and charges the pages, or
+charges nothing. Four places call it, which are all the charges that are not a voucher's or a claim's:
+
+| what is allocated | class | where |
+|---|---|---|
+| every page of the pool: heap, stack, page tables, map nodes, rings, pipes, large kernel buffers of a program | `CLASS_ALLOC` | `alloc_user_pages_for` |
+| a program's own device memory, without a voucher | `CLASS_ALLOC` | `dma_create_body` |
+| a thread's stack and slot | `CLASS_META` | `thread_new` |
+| the page of a child account | `CLASS_META` | `account_child_as` |
+
+- **Only a limit that somebody set is asked**, at every level, as in (e). A chain without one is charged
+  as before, by atomics and with no lock. A limit binds the system's programs as well; what they are
+  exempt from is the pool.
+- **A class's first limit is announced before it is set.** From the announcement on every charge goes by
+  the lock. The charges that looked before are made with preemption off and counted per CPU, and the limit
+  is set when each of them has landed. So a limit counts all that was there when it came. Taking a late
+  charge back instead would refuse, for that moment, another program's page for which there is room.
+- **Used and reserved are held against the limit together, in one hold of the tree lock** with the charge.
+  A voucher's reservation and a program's own page cannot both see the last room. Refused at one level,
+  nothing is charged at any.
+- **The pool is asked last**, since a charge that finds it full reclaims first, which a request past
+  somebody's limit should not set off. If the pool refuses, the charge is taken back. While it reclaims,
+  another request under the same limit can be refused for room that the first does not take in the end.
+- **A refusal is the pool's refusal to the caller**: `-ENOMEM`, or for a page fault what section 8
+  leaves as it is, the end of the program.
+- **Device memory is asked for whole**, before its first block is allocated and zeroed.
+
+**The tree lock is taken under `as->lock` here, and only here** (section 6's exception). A page fault,
+a fork's copy of the page map, the page tables and an attach allocate under the address space's lock. A
+fault does not know beforehand whether it takes one page or six (a map node, up to three tables). Set the
+most aside, and two threads near the limit refuse each other for pages that neither will use, and a
+refused fault ends the program. The tree lock is a leaf: a few loads and adds for at most 16 levels,
+interrupts off, nothing allocated and no lock taken inside, so no order can turn round.
+
+**A limit that is set while a charge is on its way.** A class's first limit is announced before it is set,
+as said above, so no charge that found none is on its way when it comes. Lowering a limit below what is in use is allowed as before, and net-new
+pages are refused from then on.
+
+**What a limit does not bind.** A file's pages and the nodes that index them are the system cache
+account's, whoever faulted them in (section 3), and nobody can limit that one: a program under a limit can
+still fill the cache, and the pool reclaims it. The same holds for what a user's 9P session caches: the pages
+are the system cache account's, and the pool takes them back before it refuses anybody. The session itself is
+the attacher's, and a limit binds it. The tables it keeps of its requests and files, at most about 4 MiB, are
+on whoever makes them grow, or, where a thread of the kernel's does, on the attacher, and a limit binds them
+too. They grow under the client's lock, and the accounts' lock is not taken there (section 6). So where a limit
+is set the table does not grow by itself: whoever wants the room lets the client's lock go, has the next piece
+made with the limit asked, and gives it to the table. One that is refused waits for a tag, or hears that there
+is no memory for a file, as in a full pool. A page that a fork shares stays on the account that
+allocated it until the last sharer lets go, so a child under another account pays for its own copy and
+not for what it only reads. An exec that replaces a large image pays for both until the old one is
+gone, as it does in the pool.
+
+## 17. MM-2c: vouchers
+
+Section 16's step (c), of section 5's contract and section 13's interface (votes 47, 48 and 77).
+
+### The two ends
+
+A client's end is the byte connection it opened, or any file of a 9P session that runs over a /srv
+connection. The second is what a program usually has: it reaches a service through its session's
+mount and never sees the connection. A session's programs therefore share one, which decides two
+things. The number is 64 random bits and not a counter, or one program could name another's voucher
+to the server and have its memory spent. And a connection takes 64, which bounds what it costs the
+kernel, of which one program may have eight, so that one that forgets to close leaves room for the
+others. That does not hold against a program that forks, whose children count for themselves: they can
+fill the connection, and the next client gets `-ENOSPC` and goes by whatever the service gives a client
+that sends no voucher.
+
+What a program has set aside, over all its connections, is also bounded by its page budget, the
+number that confines it everywhere else. A reservation takes no page, and the account it is made on
+usually has no limit: a program that may hold four megabytes could otherwise set the whole pool aside
+and have every other program's voucher refused. An unconfined program's budget is the pool, as
+section 4 has it. Pages drawn and not yet spent count with it; what was spent does not, since the
+account pays for a block that exists. So this bounds what is set aside at one time, and not what a
+program has had bought for it: that is its account's limit, where one was set. The count is an object of
+its own (`struct voucher_maker`), because a server's draw may outlive the program.
+
+The server's end is an accepted connection, and the caller must be the Proc that posted the
+service, `SYS_SRV_PEER`'s test. The server allocates for itself only: `ALLOCATE_FUNDED` takes the
+self selector, and who pays is the voucher's affair.
+
+### The records
+
+Version 1, the header first, the incarnation the paying account's.
+
+```c
+struct account_voucher_rec { struct account_rec_hdr h; s32 conn; u32 cls; u64 bytes; u64 id; };  /* 48 */
+enum { FUND_WEAVE = 1, FUND_GPU_BO = 2 };
+struct account_fund_rec { struct account_rec_hdr h; s32 conn; u32 kind; u32 rights; u32 pad;
+                          u64 id; u64 size; struct account_outcome out; };                       /* 96 */
+```
+
+`bytes` is what one object of that size takes: the kernel sets the object's blocks aside, the last
+one's rounding included. A client that wants several objects from one voucher asks for the sum of
+theirs. `cls` is `CLASS_ALLOC`, the one class a server can allocate from. The outcome is written when
+the call is refused, with the pages the object would have taken and the pages that were left.
+`limiting_account` stays 0: the server is told why it was refused, and not whose account it was. The
+reason `REASON_RETENTION_LIMIT` is always about the server's own account, which would have to keep the
+buffer.
+
+### Reserved, drawn, used
+
+`MemoryAccount.reserved[]` is under the tree lock. A reservation looks at every limit on the chain
+and is refused past one, from the start, although (a) to (d) only watch: reserved pages show in
+every query of the chain, so a reservation nobody could refuse would let any program make the
+others read that no room is left.
+
+Then the pages leave the capacity pool, which has its own say (vote 65: a refusal reads every ancestor
+and the pool): it reclaims first, and at its size it refuses everybody but the system. They are the
+pool's until they are given back, or until the block that took them is freed. A server runs as the
+system and its device memory comes out of the reserve, so without this a client could have the reserve
+spent for it, which section 7 forbids. What a server allocates without a voucher stays outside the pool.
+While the pool reclaims, the reservation already stands on the chain. Another one under the same limit
+can be refused in that time for room that the first does not take in the end.
+
+An account on which nobody set a limit is not asked. The query shows the pool's size there, and that
+cannot decide: `used` has the device memory in it that never came out of the pool (section 14), so held
+against that size a reservation would be refused while the pool has room for it.
+
+A server's call draws the pages first. They have then left the voucher and are the call's, still
+reserved on the chain, so a close cannot take them and nobody else can. A block that was allocated
+goes from reserved to used in one hold of the tree lock: between two holds another reservation could
+take the room, and the payer would stand past its limit for memory it had set aside. The pages are
+spent once the handle stands. What a refused or smaller allocation leaves goes back to the voucher,
+or to the account when the voucher has ended meanwhile.
+
+### Who ends one
+
+The maker, by its number and its account; the maker's exit, and its exec, since the number died with
+the image; the end of the connection. The object that was paid for stands, charged until it is
+freed. Section 5's expiry is these three: there is no clock.
+
+### What must hold
+
+- **Conserved.** What an account has reserved is what its vouchers and the draws from them hold.
+- **Within the limit.** Reserved and used together, as far as vouchers move them. What a program
+  allocates for itself asks no account, also after (e), which refuses claims and not allocations: its
+  page budget and the pool are what refuse that.
+- **Out of the pool.** What is set aside, drawn or bought is in the pool's count, once.
+- **None after the end.** A connection that has ended has no voucher and takes none.
+- **Bounded per program.** What one program has set aside stays within its page budget.
+
+`specs/voucher.tla` has these with nine faults, each red.
+
+### The use: a surface's pixels
+
+A program that has tapestryd allocate a surface's pixels pays for them, by a word on the three ctl
+lines that allocate (TAPESTRY.md 18.3a). libtapestry sets aside what the weave takes on the
+program's own account, names the voucher in the line, and closes it with the answer. The SDL port's client,
+`thyla_tap`, does the same in C, and `tools/test-sdl-tap.py` holds the two to one word and one size. A refused
+reservation ends there, and tapestryd does not pay in place of a voucher that does not. A surface that
+was to grow keeps the size it has then, and its program goes on (TAPESTRY.md 18.3). The retention claim of the server's own handle and mapping stays on
+the server's account for every client's surface; step (e) says what bounds that.
+
+A line that names no voucher gets no pixels (operator, 2026-12-25): it is refused as malformed. So
+section 5's rule, that the operating budget is no excuse for unlimited client-selected surfaces, holds
+against a program that writes the lines itself too. `alloc_weave` takes the voucher and not an option of
+one, so there is no other way to a surface's pixels. The price is that a connection's 64 vouchers
+bound more than memory: a session whose programs hold them all opens no window until some are closed.
+
+This half runs in a guest (2026-12-25, aa8229ab9). `tapestry-storage` reads the account of the program
+that asks: its window is on it while it has one, a voucher that does not pay gets nothing, and a refused
+reservation sends no line. The scenario is red under each of seven planted faults, for the reason written down
+beforehand. `ls-gfx-session` is a whole session whose windows are paid for so, with no voucher refused.
+
+### The use: a GPU buffer
+
+The guest memory of a GPU buffer, and of a ring that has any, is allocated by tapestryd too
+(`FUND_GPU_BO`), and the line that asks for it takes the same word: `create3d ... <size>` on a buffer's
+ctl and `<bytes> <ridx>` on `ring/new` (GPU-DESIGN 4.1). Buffers are many and small, so a client keeps one voucher for its context, draws on it
+buffer by buffer, and makes the next when what is left is less than the next buffer takes.
+
+Mesa's client does that (`bo_pay` in `usr/ports/mesa/patches/0026`), with a voucher of one kernel
+block, 2 MiB, or of just the buffer when the account has no room for a block. It counts a buffer off
+before the answer: a create that the device refused has spent the voucher, one that tapestryd
+refused has not, and the answer does not say which. So tapestryd never finds the voucher short, and
+the close gives back what was not spent. `tools/test-warp-client.py` runs that client against the
+kernel's own `kobj_dma_plan_pages`.
+
+The server's half runs on the Pi's GPU (2026-12-25, e2a8ebddb). `warp-prove fund` reads its own account round every
+step: one voucher pays for two buffers and has nothing for a third or for a ring, a wrong word takes nothing, and
+the price comes back when the buffer goes and not when the voucher does. It is red when the compositor ignores the
+voucher. Mesa pays only once its archives are built again: until then its lines come without the word.
+
+### Owed
+
+The same for a GPU buffer and a ring, whose lines without a voucher are still tapestryd's own cost. It
+waits for the images: Mesa's archives are built (2026-12-25), and until a program's are the new ones its
+lines come without the word, so a refusal would take its rendering away. The test programs send some too.
+
+## 18. MM-3a: a level that can be polled
+
+Section 8's kernel half. A program can wait until the memory it may still have runs short, and
+until it no longer does.
+
+**A level belongs to a limit.** Each class of each account has one, and so has the pool. An
+account reads the levels of the limits that bound it, each class up to its nearest limit and the
+pool where a RAM class meets none, which is what vote 65 lets it read. The answer names one of
+them: the highest level first, and among equals the least room. The pool answers as
+`CLASS_ALLOC`. The fractions are section 8's: WARNING with less than an eighth of the limit free,
+CRITICAL with less than a thirty-second, and each is left when a sixty-fourth more than that is
+free. A limit of zero is NORMAL until something counts against it. `reclaim_target` is what would
+have to go for that limit to be NORMAL again.
+
+**A level is judged when somebody looks,** under the tree lock: by a query, by a poll, and when a
+limit or a reservation under it changes. Charges and refunds judge nothing. A judgement leaves two
+thresholds beside the count, the use at which the level would rise and the one below which it
+would fall. A charge or refund takes no lock: it compares the new count with one of them, and the
+one that crosses it takes the threshold down and has the teller called. So a refund, which can
+come from any caller of `free_pages`, needs no exception from section 6's rule, and an account
+that nobody looks at costs one load a level and is told of once at most.
+
+**The teller is a kernel thread,** asleep until it is called. It wakes everybody who polls an
+account, and each looks again. One list serves all accounts, so no list dies with an account. It
+walks at most once in 10 ms, whatever flaps, so a program that flaps its own level costs the
+others a bounded number of looks. It is called with a wakeup, which is lawful under every lock
+except a run queue's. The tree lock stays a leaf: what is told under it is delivered by its unlock.
+
+**A watcher sleeps between two reads.** What is new is told once the last read is 10 ms old, and a
+poll that comes sooner ends by itself then. Without that, a program that asks for too much again and
+again would keep the one that watches it from ever sleeping, since a poll looks before it waits. A
+watcher can still be woken a hundred times a second, by each account that it watches.
+
+**Nobody misses a change.** The count and the thresholds are sequentially consistent, and a
+judgement reads the count again after it has put the thresholds up. So a charge that lands beside
+a judgement has met the new thresholds or is seen by that second look. A judgement that finds the
+level changed tells too, since it may have been made by a program that only asked, while another
+sleeps on the change. A refusal is counted before it is told. `specs/pressure.tla` has this, with a
+configuration for each of seven ways to get it wrong.
+
+**`generation` says that there is something unread.** It is the account's own count of the looks that
+found something changed: a level that it reads, a refusal that it hears of, or a limit that came or
+went and with it how far up it reads. It is never 0, and it rises by one, so no earlier value comes
+back. A look adds up the counters of the levels it reads and of the account's own refusals, and
+compares the sum, and whose counters they were, with what the last look left. So it tells nothing of
+a limit beyond the nearest, and two accounts under one limit each have their own. Compare it for
+equality: how far it rose says only how often somebody looked.
+
+**A refusal is heard where it was made, and by the account that asked.** One by a limit raises that
+limit's counter, so everybody who reads the limit hears of it. An account with a nearer limit
+of its own does not read that one, and when it is the one refused it hears of that all the same: the
+room that it reads was more than it had. One by the pool or the page allocator, with room under
+every limit, is counted on the account that asked and on no other, above it, beside it or below. The
+rest read the pool's level, and a program that asks for too much again and again tells them nothing.
+
+**`poll` on a `KOBJ_ACCOUNT` handle** answers `POLLIN` while the generation is not the one last
+read through that handle and that read is 10 ms old, so always before the first read. `ACCOUNT_QUERY`
+through the handle is
+that read; one through the self selector is not. There is one control handle to an account, as it
+has no dup and no fork copies it, so what has been read through it is the account's own field.
+
+### A program's watch on its own account
+
+`ACCOUNT_WATCH` makes a `KOBJ_ACCOUNT_WATCH`. It is a kind of its own, so that no check of rights
+stands between it and the control: each operation that wants control asks for `KOBJ_ACCOUNT`, and
+finds another kind. Through a watch `ACCOUNT_QUERY` answers, every other operation is `-T_E_ACCES`,
+and a spawn that names it for its child's account is refused as for any other handle.
+
+**Each watch remembers what was read through it.** A session's programs are all charged to one
+account, so many may watch it, and one that reads must not take the news from another, or from
+login, which holds the control. A new watch has something to read, so a program that makes one,
+queries and then waits has missed nothing. Everything else is as for the control handle: the level,
+the refusals that are heard, the 10 ms between two reads, the one list that the teller walks.
+
+**It tells nothing new.** The query through the self selector gives the same figures to any Proc,
+a confined one too; what a watch saves is asking again and again. So no capability gates it, and it
+does not seal its holder as the control does, for it lifts no limit.
+
+**It is paid for and it is bounded.** A watch costs its account one page of `CLASS_META`, as a child
+account does, and is refused with `-T_E_NOMEM` past a limit. It keeps the account it reads. The kind is
+not transferable, has no dup, and no fork copies it. It closes on exec unless its holder says
+otherwise, which harms nothing: a Proc keeps its account across an exec.
+
+### The room of each class
+
+Version 3 of the query is version 2 with four numbers behind it: for each class the room left under
+its nearest limit, and for a RAM class that meets none under what the pool has left, in bytes.
+Device memory is not the pool's, so with no limit its number is only very large.
+`headroom` stays what it was, the room of the one class that `limiting` names. As with that figure,
+an ancestor beyond the nearest limit can be tighter (vote 65), and only a refusal tells the truth.
+
+Halcyon's half, which acts on a warning through a watch and on a refusal, is section 19.
+
+## 19. MM-3b: Halcyon answers a refusal
+
+Section 8's response order, as far as it needs no account handle: what the session does when it
+asked for the pixels of a tile and there was no memory for them. The terminal of a new tile is asked
+for the same way.
+
+**What there is to give back.** Read from the code, in section 8's order:
+
+- Hidden buffers are given back when a tile is hidden (TAPESTRY-STORAGE), not under pressure. The
+  menus, the dialogs and the help card have a surface only while they are open.
+- The caches that can be made again are the glyph atlas, which holds up to about 4 MiB between two
+  frames at 1280x800 and 16 MiB at 3840x2160, the kerning pairs beside it, and what the heap has free and
+  still holds.
+- There is no speculative graphics work to stop. A rebuild makes its surfaces at one pixel, and
+  every other surface is made at the size it is shown at.
+- The transcripts stay, and so do the pictures in them, which nobody can send again.
+
+**The caches go once for each tile that begins to wait,** and fill again with what is painted. They
+are not dropped again while the same tile waits, also when a newer size of it is refused: a cache
+dropped at each look, or at each step of a drag, would be drawn anew for each frame.
+
+**The session keeps room for itself when it asks for a terminal's pixels.** Its heap is charged to the same
+account, page by page as each is first touched, and the kernel ends a program that touches one past
+the limit: here with every terminal. What it touches next is above all the glyphs of what it shows, and
+those cover no more than the display. So it keeps a byte for each pixel of the display, and 2 MiB at
+the least. Without that a tile could take the very bytes that the caches had just given back, and the
+first glyph painted in it would end the session.
+
+**What a surface has to leave goes with what it is** (`libhalcyon::fund::Leaves`). The room is there to
+be used: once a tile was granted, the heap and the other programs grow into it, so room below 2 MiB is
+the ordinary state after a shortage. To keep it from everything would keep it from the bars, which are
+made anew when the scale changes, and from the dialog that asks whether a running tile may be closed.
+That dialog grows with the display's scale, and it is what ends the tile that holds the memory. So its
+pixels are kept too (`Keep`): 480 by 256 logical pixels, which is the dialog with the longest command it shows.
+
+| surface | leaves | at 1280x800, 100 % | 150 % | 200 % |
+|---|---|---|---|---|
+| a terminal, and a placard, which is as large as one | the larger of what is kept for the heap and the dialog's pixels, a quarter of the first, and the tables that map its own pixels | 2.5 MiB and the tables | 4.5 | 6.5 |
+| a menu, a dialog, the help card | a quarter of what is kept for the heap | 0.5 MiB | 0.5 | 0.5 |
+| the bar, the rail, a header, and a surface of one pixel that holds a place | nothing | 0 | 0 | 0 |
+
+The dialog that asks about a tile so fits after every grant to one, on every display and at every scale.
+A long menu and the help card may take more and can be refused. libtapestry keeps the figure (`EventRing::keep_free`)
+and refuses what would leave less as the account would, with nothing sent, the first time and later.
+The room itself is read as the account says it; what is to be left is part of what a waiting tile needs. The
+heap gives back what it has free only while the account has the room left that the surface it is done for
+leaves; else it is what the session lives on.
+
+A chrome surface outlives what it shows: a pane that is filled turns its placard into a header, and one
+that is emptied turns the header into a placard. So the size it is offered is taken by the reconcile, which has read the layout and
+knows which of the two it is now, and not where the event is read.
+
+**The compositor does not close a tile unasked because a rail is being made anew.** Super+Q goes to the
+rail's owner, who asks when a program runs. In a declared session under Instrument the chord is refused and said
+for 5 seconds after its rail went (HALCYON-INSTRUMENT 14.5). After that it closes the tile: what the tile holds
+may be the memory that the rail has none of. The session says on the bottom rail that there is none for the top one.
+
+**A tile is asked for again once memory has come back,** as the account counts it. The session
+keeps the offer that was refused, which still stands, and asks again when it reads room enough:
+for what the kernel sets aside, whole blocks of 2 MiB and a last one rounded up, which for half a
+display is 6 MiB where the pictures are 5.1. After that it asks only when less is taken than at the last try or there is more
+room, which another account may have made. A resize that was granted and only not mapped needs a page
+table, and gives the old pixels back: that one waits for any room at all. So each try has a release behind it, and a session that cannot
+have the memory for a reason the room does not show does not go on asking: every refusal is heard by
+all who read the limit (section 18).
+
+**What a tile waits for outlives the offers that come meanwhile.** A pane that changes its size keeps
+the offer to show its tile, and the tile is asked for at the new size as if for the first time. A size
+that another has overtaken changes nothing: the pixels are still on offer, and nobody offers them
+again. Only a look, which asks with the offer itself, finds out that it is over. A resize that was
+granted and could not be mapped is mapped before any other size is taken, since the compositor
+grants no other until that one has been shown. And when a resume was paid for at a size that the pane
+has no more, the compositor offers it again once the client has acknowledged the new size, or once the
+pane is back at the one the client has, which a client does not acknowledge.
+
+**It looks for that eight times in 1.3 seconds,** at once, after 10 ms, and then after twice as long
+each time, since a buffer that was given back is counted as free only when its last holder lets go.
+The looks begin again whenever the session itself holds fewer pixels than before: a tile was hidden,
+closed or made smaller, a menu or a card closed, an empty pane's placard went. A look reads the
+account and asks for nothing.
+
+**After those it looks once in two seconds, for as long as a tile waits.** Another program can give memory
+back, and a level does not tell of all of it: it has three steps, and on a machine with 1.5 GiB for programs it is CRITICAL
+from 48 MiB down until 72 are free again, while a tile needs 12. An account can also be NORMAL with less room than one
+tile takes. So what waits asks. That costs one query in two seconds while there is a dark tile on
+the screen, and nothing when there is none. A new terminal does not wait so long: it is given up with the quick looks.
+
+**A warning comes before a refusal.** The session holds a watch on its account (section 18). When the level
+rises, the caches go once, with nobody refused yet; when it falls, the quick looks begin again. Caches that went for a
+rise less than 10 seconds ago stay: what filled again so soon is in use, and dropping it gives nothing back. A refusal drops
+them all the same. A session whose account has no page left for a watch goes without one, and has the refusal and its own looks.
+
+**This also settles the order of a change of workspace.** The tile that comes may be asked for
+before the one that goes has been given back, and under a limit with room for one of them that was
+a refusal that stood until the user switched away and back.
+
+**The user is told once,** when a tile has waited 70 ms, so a picture that comes a moment late says
+nothing. The words say that it returns by itself. When its offer is over they name the way out that is left, to hide
+the tile and show it again, which makes the compositor offer anew. Of a tile that was hidden meanwhile nothing is said.
+
+**A new terminal waits in the same looks.** Nothing is started before it has its pixels: its pane
+stands empty, and when no look is left the user is told and the pane is closed, as before. The
+session does not stop for it, since what it waits for may be the session's own to give: a tile that a
+split made smaller gives its old pixels back once it has drawn the new ones. While it waits the pane
+shows no placard. A placard fills an empty pane, so it can take as much as the terminal does.
+
+**A header and a placard wait too,** with looks of their own beside the tiles', since a pane's header and
+its tile can both be short. When a look finds room, the next pass over the layout asks for all that is
+missing. Until 2026-12-26 they were asked for again only when something else changed the layout, and an
+empty pane stood black, without its way to open a terminal, although there was room.
+
+It is looked for behind the reading of the layout, which drops a pane that went, was filled or is
+hidden, so nothing opens where nobody sees it. The room is read before the pane is claimed: a claim
+reserves its pane, and a workspace with one in it does not vanish when it is left. A pane is closed for want of memory only
+while it still gives a claim, that is while it is empty and the session's own. A session whose last terminal ends while
+another waits goes on with that one, whose memory the last may have held. The display is then not the
+session's alone for a moment: the console's own surface comes forward beside the empty pane. So the
+terminal opens on a surface of one pixel, as in a rebuild, and is given its size when the pane has the
+display again, with nothing else held.
+
+**Nobody waits for a pane that another fills.** Before a wait begins, `pane/<id>/owner` says whether another
+principal made the pane. Among a user's own programs only a claim tells, as when a restore tool holds
+the panes it builds. A pane that gave none when the wait was over is remembered, and has to give one before it is waited for again.
+
+**It is asked for at the size of its pane.** The compositor carves no body for a pane that shows its
+placard, so `geometry` is zero there, and the size is the placard's less the header. The session used
+to ask for a surface of the display's size and to change it at once, with both held meanwhile.
+
+**A menu, a dialog or a card** there is no memory for is asked for once more when the caches have
+gone. It may be the dialog that closes what holds the memory. If it is refused again, what it was to
+confirm is not done.
+
+**A change of size needs the old pixels and the new ones at once,** also when the tile becomes
+smaller. Under a limit with less room than that the tile keeps the size it has, cropped to its pane or
+smaller than it, until memory comes back or the user hides it and shows it again: then the old ones
+go first.
+
+**Whose refusal it was decides whether the offer stands.** When the program's own account refuses,
+nothing has been sent and the offer stands. When the compositor could not allocate what was paid
+for, a resume's offer is over, and the next one follows the next time the tile is shown. libtapestry
+says `NoRoom` for the first and `Map` for the second. A refused resize says `NoRoom` for both, since
+its offer stands either way. A refused create says `NoRoom` when either end had no memory.
+
+**Another program on the session's account** answers a refusal the same way if it has one window made by libtapestry's
+`Window` (`gallery` is the first). It leaves the account what a session's tile leaves. Its window is made at one pixel and
+comes to its pane's size with the first offer, so it needs no more than the pane does, at the start and when it
+returns to a compositor that was restarted. It holds no other pixels whose going would make it look again, so it looks at
+the account again also when the compositor speaks to it: a pane beside it that went gives memory back. It has the slow looks
+and no watch, since it has no caches to drop. A program that keeps its pixels while it is hidden,
+as every SDL program does, still takes the room of what is shown (S29-514).
+
+### Owed
+
+- What the session keeps for itself is reckoned, not measured. In a guest its test build says what the
+  heap held before the caches went and after.
+- It is kept when pixels are asked for, and only then. What the session's heap grows by later, and what
+  other programs of the account take, can still use the room up, and then whoever touches the next page
+  is ended. A heap that is refused instead needs a way to ask for its pages before it touches them (S29-518).
+- The room is the query's own figure for the class pixels are charged to (`room`, version 3). A second limit further
+  up than the nearest can be tighter, and only a refusal tells of it (section 18). Until login sets limits nothing has two of them.
+- The run in a guest: `ls-halcyon-relief.exp`, where `capacity-probe under` starts a session in an
+  account of its own and narrows it. Nothing else can limit a session from outside login yet. It needs an image
+  with the Instrument profile. Eight legs passed on the Pi on 2026-12-26, on a whole boot, and that day two more, with joey without its
+  probes: the caches go at a warning, and a tile has its pixels once another program has ended. The second now also asks that news of
+  the level began the look, and a leg behind it that the slow look finds what changes no level; neither has run yet. Each time a tile has its pixels after a refusal the session says what is left,
+  and the scenario holds it to the table.
+
+## 20. MM-4: what each gate has
+
+Section 10 names what must have been shown before the 128 MiB constant leaves the admission path. This
+is what shows it, matched on 2026-12-25 by reading the tests. "Kernel" is the kernel's own suite, green that
+evening on the Pi (KVM, 4 CPUs): 3079 of 3079 with the constant and 3079 of 3079 on the branch without it.
+
+| section 10 asks for | what there is |
+| --- | --- |
+| aliases | kernel: `retain.an_alias_costs_nothing`, `retain.a_parent_pays_for_the_union`; `mm0.today_alias_charges_each_mapping` pins the old budget, which counts each |
+| subrange pins | kernel: `vma.pieces_share_a_claim`, `mm0.today_partial_map_retains_the_whole` |
+| wrapper aliases | kernel: `mm0.today_partial_map_retains_the_whole` (the object), `devsrv.a_buffer_is_paid_for_until_its_last_holder_goes` (a wrapper and two handles on it) |
+| mapper and sponsor exit in both orders; the last backend user after both | kernel: `devsrv.a_buffer_is_paid_for_until_its_last_holder_goes`, all six orders of a server, a client and the display driver; `account.orphan_stays_charged_until_its_last_page` when the account goes first. What the hardware still reads is the backend's own proof (TAPESTRY-STORAGE), not shown here |
+| stale vouchers, cross-session attempts, duplicate consume | kernel: `devsrv.vouchers_cross_a_connection`, `voucher.pays_for_a_block` |
+| failed multi-block allocation | kernel: `account.own_device_memory_is_asked_whole`, the first block refused and the second |
+| physical rounding | kernel: `account.rounded_block_charges_its_whole_order`, `dma_map.plan_is_what_an_object_takes` |
+| concurrent sibling reservations | kernel: `account.one_page_has_one_owner`, one CPU charging and one setting aside; `account.siblings_share_one_limit`, two programs of two accounts under one parent, each on a CPU of its own, with pages of their own, vouchers and blocks bought with them; `retain.siblings_pay_once_above`, two that claim one object at once where the parent has room for it once |
+| quota lowering | kernel: `account.limits_change_whole_or_not_at_all`, `account.a_late_limit_counts_what_was_on_its_way`, `retain.past_a_limit_is_refused_whole` |
+| fork, RFMEM, exec | kernel: `account.fork_keeps_the_account`, `account.fork_does_not_copy_the_handle`, `shared_anon.one_account_pays_for_a_fork`; a guest: `capacity-probe vouchers` has an exec |
+| full metadata and notification queues | kernel: `account.threads_and_children_stop_at_the_meta_limit`, `voucher.bounds`; pressure has no queue (section 18) |
+| 1000 reallocate, cancel and reconnect rounds | kernel: `devsrv.a_thousand_rounds_leave_nothing` |
+| pool exhaustion against fragmentation | kernel: `devsrv.vouchers_cross_a_connection` tells them apart (below), `voucher.comes_out_of_the_pool` is the first |
+| a permission failure that tells nothing | kernel: `devsrv.vouchers_cross_a_connection`, `account.syscall_refuses_by_name`, `devproc.account_read_gated` |
+| mutants: refund before the fence, uncharged orphan, alias counted twice, a budget that a fork resets | all four, and a leak of one page in 512 closes. Two more need siblings to be seen: room asked in one hold of the tree lock and taken in the next, by callers that a lock of their own account keeps apart, and a claim that decides before the lock whether the parent pays already. Each was booted alone on the Pi, and seven more against these tests: all 14 red, each by the test named for it |
+
+**Enough memory and no block is said as such.** A buffer is made of 2 MiB blocks and a last one that is
+smaller. When a block cannot be had, `ALLOCATE_FUNDED` compares what the buddy has free with what the buffer
+takes: with enough of it the reason is ContiguousUnavailable, else PhysicalPressure. Until 2026-12-25 it
+said PhysicalPressure for both. It is a reading of that moment and decides nothing.
+
+The production gate, which needs guests, has less:
+
+| section 10 asks for | what there is |
+| --- | --- |
+| multiple users | `ls-session-account` has one session's account. joey's boot check has four logins at once, three users and one of them twice (`sessions_beside_each_other`): each on an account of its own, what a session holds and sets aside on that one alone, and a logout with all of it still held gives it back (run on the Pi, 2026-12-25). One seat shows one session, so no two of them meet at the compositor; two accounts do, in `ls-halcyon-relief`, where the probe's window opens while the session has no room |
+| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after; `ls-halcyon-under-pressure` hides and shows a program that is not the session (both run on the Pi, 2026-12-26) |
+| multiple resolutions and the backend's limits | `ls-halcyon-relief` at 1280x800 and `ls-halcyon-under-pressure` at 1920x1080 read the account (both run on the Pi, 2026-12-26); the backend's limits: nothing |
+| the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16. The first ran on the Pi, 2026-12-26. The second passed there the same day on a kernel whose pool is what is free when the first program starts (corona/pool-free, S29-543, waiting for the operator). Without that the machine has less than its pool promises, and what `free 24` leaves is not there |
+| a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (run on the Pi, 2026-12-26: 2 tiles have their pixels, 16 and 20 KiB more than before) |
+| idle and peak footprint over a long run | `ls-halcyon-footprint`: 30 rounds of a terminal opened, filled, given a picture, hidden, shown and ended, after five that fill the caches, then 120 s of rest. What the session has at rest, what it took at most, looked at ten times a second, and what the machine has free may not have moved past a bound between the first five rounds and the last five. Passed on the Pi, 2026-12-26, on two whole boots: 18.3 MiB at rest, 0 and 16 KiB more after 30 rounds; 33 and 45 MiB at most, and no more; the machine 4 and 16 KiB less; the kernel's part (276 KiB) and what is retained (12,552 KiB) the same to the KiB; nothing after 120 s of rest. The bounds are 64 KiB at rest, 512 at most, 256 for the machine, set from those runs. Longer runs by its two settings |
+
+What takes the constant's place is section 11's capacity-derived ceiling: the budget of shared-in mappings
+would be the address space's page budget, as a waterhole's mapping has it already
+(`addrspace_charge_waterhole_map`), beside the RETAIN limit of the account. Not written.

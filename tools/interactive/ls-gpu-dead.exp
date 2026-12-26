@@ -55,10 +55,9 @@ expect {
 }
 
 # The surface ids in a plain listing, read up to the tag that ends it. A
-# surface minted and never created is retired when its ctl clunks, so the
-# create rides an echo of its own and the destroy needs the id the create
-# made: a diff of two listings (ut redirects no brace block and duplicates
-# no fd, so one fid cannot carry both verbs).
+# surface minted and never created is retired when its ctl clunks, so one
+# program makes it and leaves it on the shell's connection (the shell cannot pay
+# for pixels), and the destroy needs the id the create made: a diff of two listings.
 proc gd_surfaces {tag} {
     global timeout
     lc_send "ls --color=never --beacon=never /dev/tapestry/surface; echo $tag"
@@ -81,7 +80,7 @@ proc gd_surfaces {tag} {
 # Create one surface at the lever's size; return its id.
 proc gd_create {leg} {
     set before [gd_surfaces surfaces-before-$leg]
-    lc_send "echo 'create 97 89' > /dev/tapestry/surface/new"
+    lc_send "tapestry-battery --surface 97 89"
     set after [gd_surfaces surfaces-after-$leg]
     set made {}
     foreach n $after {

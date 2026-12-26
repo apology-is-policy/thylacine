@@ -15,6 +15,9 @@
 //   pipe-sink < /u-redir-out    -- stdin from the file; exit 0 iff it
 //                                  read exactly the payload     [`<`]
 //
+// and that a script is a filter: its commands read what it was started with
+// (`pipe-src | ut SCRIPT`), but one that it starts with `&` does not.
+//
 // pipe-src writes its fixed payload to fd 1; pipe-sink reads fd 0 to EOF
 // and exits 0 iff it got exactly the payload. The spawn name lookup is
 // devramfs-backed regardless of pivot (kernel/syscall.c devramfs_lookup),
@@ -30,7 +33,7 @@ use alloc::vec::Vec;
 
 use libthyla_rs::alloc::ThylaAlloc;
 use libthyla_rs::fs::File;
-use libthyla_rs::io::Read;
+use libthyla_rs::io::{Read, Write};
 use libthyla_rs::t_putstr;
 use libutopia::eval::{eval_source, Env, StatementFlow};
 
@@ -79,6 +82,26 @@ pub extern "C" fn rs_main() -> i64 {
         return fail("`<` read-redirect status");
     }
 
+    // 5. The commands of a script read the input the script was started with. The last line's
+    //    `cat` is behind, and would have left nothing for the one in front.
+    for (script, what) in [
+        ("pipe-sink\n", "a script's command does not read its input"),
+        ("cat | pipe-sink\n", "a script's pipeline does not read its input"),
+        ("let x = $(pipe-sink)\n", "a script's substitution does not read its input"),
+        ("cat &\nwait\npipe-sink\n", "a script's background job took its input"),
+    ] {
+        if !write_script(script) {
+            return fail("cannot write the script");
+        }
+        if run("pipe-src | ut /u-redir-script.ut") != 0 {
+            return fail(what);
+        }
+    }
+    // What makes those four worth something: with no input, pipe-sink says so.
+    if !write_script("pipe-sink\n") || run("ut /u-redir-script.ut") != 1 {
+        return fail("a script with no input did not fail");
+    }
+
     t_putstr("u-redir-test: all OK\n");
     0
 }
@@ -92,6 +115,10 @@ fn run(src: &str) -> i32 {
         Ok(StatementFlow::Normal) => env.status(),
         _ => -1,
     }
+}
+
+fn write_script(text: &str) -> bool {
+    File::create("/u-redir-script.ut").and_then(|mut f| f.write_all(text.as_bytes())).is_ok()
 }
 
 /// Read /u-redir-out fully into a heap buffer.

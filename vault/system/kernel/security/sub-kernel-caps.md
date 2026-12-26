@@ -157,7 +157,8 @@ for a `CAP_HOSTOWNER` reader. It is now discharged by a lock: `proc_seal` stamps
 still one obligation, not three; the third is now held by construction.
 
 **A new `/proc` surface picks its gates by what they weigh.** `devproc_debug_authorized`
-weighs capability cover and the NOTRACE seam; `devproc_owner_or_hostowner` weighs
+weighs capability cover, where the two memory accounts stand ([[dec-2026-12-25-debug-account]]) and the
+NOTRACE seam; `devproc_owner_or_hostowner` weighs
 neither capability nor any seal; the dump seal sits beside both, in
 `devproc_kind_is_image` and `devproc_read_sealed`. So the planned `/proc/<pid>/fd/`
 routes through the debug predicate (a descriptor list is closer to control than to

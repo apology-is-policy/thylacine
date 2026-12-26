@@ -298,7 +298,10 @@ structured client API the design rests on):
   argument array the kernel cannot read, `-EINVAL` for anything else. The Spoors before the failing one stay flushed and
   write through, a cost only. A successful registration drops the file's
   Larder pages, which the ring's writes would leave stale.
-  `LOOM_REGISTER_BUFFERS`: pin Burrow regions for zero-copy payload.
+  `LOOM_REGISTER_BUFFERS`: pin Burrow regions for zero-copy payload. All or
+  nothing: `-EINVAL` for a range that cannot be a buffer, `-ENOMEM` when the
+  kernel has no memory for the claim each one is
+  (`SHARED-MEMORY-ACCOUNTING.md` section 16), and the old table stands.
 
 ### 8.2 Submit + reap
 

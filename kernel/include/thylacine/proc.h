@@ -152,7 +152,7 @@ bool proc_service_snapshot_by_stripes(u64 stripes, const struct AddrSpace *as,
 //   PROC_CHILD_MAX  -- live DIRECT children (the direct-fork rate).
 //
 // B-1a': the DEFAULT anon budget a Proc is seeded with, and the hard maximum a
-// spawn may raise it to, are BOTH the user pool -- RAM minus the TCB reserve
+// spawn may raise it to, are BOTH the user pool -- free RAM minus the TCB reserve
 // (mm/phys.h, capacity_init) -- so a program is never refused memory while
 // free memory exists, and no Proc can be granted more than the machine has.
 // The per-Proc budget stays what a parent NARROWS a child with (monotonic
@@ -178,8 +178,8 @@ u32 proc_page_budget_hard_max(void);   // = capacity_pool_pages()
 #define PROC_THREAD_BUDGET_DEFAULT 4096u
 u32 proc_default_thread_budget(void);  // = min(PROC_THREAD_BUDGET_DEFAULT, hard max)
 u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_PAGES
-// CF-3 A audit F1: per-Proc cap on TRANSIENT byte-I/O bounce heap (the
-// SYS_RW_MAX kmalloc tier in the read/write/pread/pwrite handlers).
+// CF-3 A audit F1: per-Proc cap on the TRANSIENT heap of its calls (proc_stage_alloc): the
+// SYS_RW_MAX kmalloc tier in the read/write/pread/pwrite handlers, and what a path costs.
 // 512 KiB = four concurrent 128-KiB bulk ops -- ample for the measured
 // build workloads (84% of ops run at in-flight depth 1) while bounding
 // the order-5 heap a Proc's BLOCKED ops can pin (a held-open pipe / idle
@@ -196,9 +196,9 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // lazy reservation (SYS_BURROW_ATTACH_LAZY -- uncharged at attach) reopens a
 // VMA-slab DoS this axis closes. Charged at vma_insert / uncharged at vma_remove_in,
 // both under p->as->lock; TCB-exempt. 65536 * sizeof(struct Vma) (64 B) = 4 MiB of
-// Vma slab for the mappings a space has (7 MiB if every one is a struct KeyedVma with a
+// Vma slab for the mappings a space has (7.5 MiB if every one is a struct KeyedVma with a
 // struct Stake of its own), and as much again while one long unmap gives back what it took, which
-// this does not count (burrow_unmap_ahead).
+// this does not count, nor the dead Burrows that a call has not freed yet (burrow_unmap_ahead).
 #define PROC_VMA_MAX    65536u
 // PROC_SHARED_MAP_MAX_PAGES -- cross-Proc shared-in mappings (G-2; the I-32
 // FIFTH axis; TAPESTRY.md §18.12 R2-F3). burrow_share_into maps ANOTHER Proc's
@@ -215,7 +215,7 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // (addrspace_charge_waterhole_map).
 #define PROC_SHARED_MAP_MAX_PAGES  32768u   // 128 MiB at 4-KiB pages
 // PROC_HELD_MAX_PAGES -- the memory of the files a Proc's handle table names
-// (Dev.held_pages: the ends of hyphae), or its page_budget if that is smaller
+// (Dev.held: the ends of hyphae), or its page_budget if that is smaller
 // (proc_held_limit; BROWSER-IPC-DESIGN section 9). Apart from the axis above, so
 // that files held cannot keep a program from mapping its windows. Counted in
 // HandleTable.held_pages under the table lock; TCB-exempt.
@@ -303,9 +303,10 @@ struct Proc {
     // `p->as == NULL`. (The mmu API's own `pgtable_root == 0` rejects are
     // parameter validation on a bare paddr_t -- a different question, unchanged.)
     //
-    // Allocated by addrspace_alloc in proc_alloc; released by addrspace_unref
-    // in proc_free at exactly the point the inline page-table destroy used to
-    // run -- after vma_drain, before the Proc struct is freed.
+    // Allocated by addrspace_alloc in proc_alloc. An exec swaps it, and the last
+    // thread out clears it before the Proc is a ZOMBIE (ARCH 7.9), each under
+    // g_proc_table_lock; proc_free drops one that no exit did. So a published Proc
+    // that is dying is ALIVE with none for a moment.
     struct AddrSpace  *as;
 
     // P4-Ib: per-Proc capability bitmask. Drawn from CAP_* in
@@ -344,7 +345,8 @@ struct Proc {
     //                              Future core-dump paths must also refuse.
     //                              Set at startup by corvus and login, both
     //                              of which also set NOTRACE.
-    // PROC_FLAG_NOTRACE  (bit 1) — set by SYS_SET_TRACEABLE(0). The CONTROL
+    // PROC_FLAG_NOTRACE  (bit 1) — set by SYS_SET_TRACEABLE(0), and on whoever
+    //                              makes a memory account (ACCOUNT_CHILD). The CONTROL
     //                              seal: devproc_debug_authorized refuses
     //                              every caller, CAP_HOSTOWNER included --
     //                              attach, step, breakpoints, wait, kregs,
@@ -729,7 +731,9 @@ struct Proc {
     // (a new child has no pending report). A latch set while no wait
     // requests its flag stays LATCHED (a plain wait neither sees nor
     // consumes it).
-    bool               stop_report_pending;
+    // The stop's latch is the signal to report it by (NOTE_SIG_TSTP, NOTE_SIG_TTIN),
+    // 0 for none.
+    u8                 stop_report;
     bool               cont_report_pending;
 
     // EXITKILL (I-39 die-with-launcher; DEBUG-FS-DESIGN.md §5d; designed
@@ -1111,6 +1115,9 @@ struct Proc {
     // at its first walk (proc_fid_payer). Holds a reference, released at proc_free.
     struct FidPayer *fid_payer;
 
+    // Set by p's first voucher and until p's exit or exec, which without one walk no
+    // connection. Holds a reference (voucher.h).
+    struct voucher_maker *voucher_maker;
     // exec's turn (I-32): the thread that builds this Proc's next image, or NULL, and
     // those that wait for it. Taken by compare-and-swap (proc_exec_turn_take), compared
     // and never dereferenced.
@@ -1123,6 +1130,15 @@ struct Proc {
     // armed, unless there is one already, and copied to every child; nothing else writes
     // it. Under g_proc_table_lock.
     u32                     login_sid;
+
+    // The most pages the space this Proc left at its exit was ever charged, for its status
+    // file until it is reaped. Under g_proc_table_lock.
+    u32                     left_peak;
+
+    // What the image this Proc left at its exit had on record (ProcImageJoin.caps): its last
+    // thread's registers came out of that image, and whoever would debug it is still weighed
+    // against it. The seals and the taint go onto proc_flags. Under g_proc_table_lock.
+    caps_t                  left_caps;
 };
 
 #define BIRTH_HOLD_NONE    0u
@@ -1537,9 +1553,9 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // message prose carries only each field's landing RATIONALE. Absolute offsets
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
-_Static_assert(sizeof(struct Proc) == 560,
- "struct Proc size: login_sid (a u32, padded to the next 8-byte boundary) at the end: "
- "552 -> 560. Before that: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
+_Static_assert(sizeof(struct Proc) == 576,
+ "struct Proc size: left_peak (a u32) took login_sid's padding. left_caps (a caps_t) at the end: 568 -> 576. Before that: login_sid (a u32, padded to the next 8-byte boundary) at the end: "
+ "560 -> 568. Before that: MM-2c appended voucher_maker (a pointer): 552 -> 560. Before that: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
  "16-byte list): 528 -> 552. Before that: the fid share appended fid_payer (a pointer) after account: "
  "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "
  "(umask u32, padded to the next 8-byte boundary): 504 -> 520. Before that: "
@@ -1627,9 +1643,9 @@ _Static_assert(__builtin_offsetof(struct Proc, sid) == 304,
  "debug/report fields around it.");
 _Static_assert(__builtin_offsetof(struct Proc, pgid) == 308,
  "PTY-1a pgid (the POSIX process-group id) follows sid.");
-_Static_assert(__builtin_offsetof(struct Proc, stop_report_pending) == 312,
- "PTY-1e stop_report_pending appends after pgid ("
- "KP_ZERO-fresh false, never rfork-inherited).");
+_Static_assert(__builtin_offsetof(struct Proc, stop_report) == 312,
+ "PTY-1e stop_report appends after pgid ("
+ "KP_ZERO-fresh 0, never rfork-inherited).");
 _Static_assert(__builtin_offsetof(struct Proc, cont_report_pending) == 313,
  "PTY-1e cont_report_pending follows.");
 _Static_assert(__builtin_offsetof(struct Proc, debug_hw) == 288,
@@ -1811,15 +1827,25 @@ void proc_free(struct Proc *p);
 //   NULL p is treated as non-exempt (fail-closed).
 bool proc_resource_exempt(const struct Proc *p);
 
+// The vouchers p made on connections that outlive it, or its image: what is left in them goes
+// back to the account. At the last thread's exit and at exec.
+void proc_vouchers_end(struct Proc *p);
+
 // Kernel memory that a call of p's holds while it may sleep: a kmalloc_user block of n
 // bytes, counted on p->call_pages for as long. NULL, with nothing held or counted, when
 // p's calls hold page_budget already or the pool or the buddy refuses. The free is told
 // the same n; NULL is no block.
-// proc_call_try is for a call that can do without: a buddy with no such block
-// refuses at once (KP_NOWAIT).
 void *proc_call_alloc(struct Proc *p, size_t n);
-void *proc_call_try(struct Proc *p, size_t n);
 void  proc_call_free(struct Proc *p, void *block, size_t n);
+
+// What a call needs only to do its work and gives back at its end: the stage of a transfer,
+// a path joined, a link followed. Out of the Proc's bounce budget first (PROC_BOUNCE_MAX),
+// which is the kernel's own memory and asks no limit: a program at its limit can still save
+// its file and remove another. Past the budget it is proc_call_alloc's.
+// proc_stage_try is for a call that can do without: from what is free now (KP_NOWAIT).
+void *proc_stage_alloc(struct Proc *p, size_t n);
+void *proc_stage_try(struct Proc *p, size_t n);
+void  proc_stage_free(struct Proc *p, void *block, size_t n);
 
 // The same count for memory that a call takes by other means. False, with nothing
 // counted, past page_budget or without a Proc.
@@ -2556,7 +2582,7 @@ static inline bool proc_stop_requested(const struct Proc *p) {
 //     (the POSIX orphan rule's stop-suppression half; no note, no stop).
 //   - UNCAUGHT otherwise: the default STOP -- job_stop_req set + the
 //     sleeper-wake cascade (the proc_debug_stop_deliver shape) + the
-//     stop_report_pending latch + the parent's child_waiters wake (the
+//     stop_report latch + the parent's child_waiters wake (the
 //     PTY-1e WAIT_UNTRACED edge). The signal is CONSUMED by the default
 //     action (no note queued -- nothing stays pending across the stop,
 //     POSIX-exact; a stale susp delivered after a later cont would
@@ -2571,6 +2597,25 @@ static inline bool proc_stop_requested(const struct Proc *p) {
 // stopped, already stopped, or dying. Lock-free callers only (takes
 // g_proc_table_lock itself; the pts seam calls it with g_pts_lock RELEASED).
 int proc_job_stop_pgrp(u32 pgid);
+
+// A read of the caller's controlling terminal while another group is in the
+// foreground (PTY-DESIGN 4.2). `t` is the reader, current, and `sp` the terminal.
+// The fan above, for its own group and with tty:ttin; it returns after a stop that
+// it caused has ended. Whether the reader is behind is asked again in the hold of the
+// table lock that stops it: the `fg` that has put it in front since is then followed
+// by its continue, which takes that lock, and nobody would continue it otherwise.
+//   0            ask again: it was stopped and has been continued, or is in front.
+//   -T_E_INTR    a handler has the note, or the thread is dying.
+//   -T_E_IO      nothing would stop it from reading on. The note is ignored or
+//                masked, or the group is orphaned: no note goes out. Or the Proc
+//                reads its own notes: it has this one to read.
+// Holds no lock on entry; may sleep.
+int proc_job_read_behind(struct Thread *t, struct Spoor *sp);
+#ifdef KERNEL_TESTS
+// `resume` runs in a resume between the marks and the lift of the stop, under the table lock and
+// the member's threads_lock. `behind` runs in proc_job_read_behind before it takes the table lock.
+void proc_job_hooks_for_test(void (*resume)(struct Proc *m), void (*behind)(struct Thread *t));
+#endif
 
 // #15: proc_job_stop_self -- the SELF job-stop, the STOP disposition of
 // SYS_NOTED(NDFLT). A Proc whose handler received tty:susp and then asked the
@@ -2592,8 +2637,10 @@ int proc_job_stop_pgrp(u32 pgid);
 // dies rather than parking (DeathWinsOverStop). pty_stop.tla's StopJob is
 // guarded ~gflag, and the set enforces it (proc_job_stop_one_locked).
 //
+// `name` is the note whose default this is: tty:susp or tty:ttin.
+//
 // Lock-free callers only -- takes g_proc_table_lock itself.
-bool proc_job_stop_self(struct Proc *m);
+bool proc_job_stop_self(struct Proc *m, const char *name);
 
 // proc_job_cont_pgrp: the tty:cont fan-out -- SYS_TTY_CONT (the shell's
 // `fg`/`bg`), the F8 pts-teardown resume, and the orphan rule's cont half.
@@ -2753,19 +2800,22 @@ struct Thread *proc_main_thread_locked(struct Proc *p);
 //                                          gcpark-b: a death by note, the
 //                                          signal Proc.term_sig recorded; no
 //                                          core-dump bit, there are no cores)
-//   stopped:   0x7f | (20 << 8)           (20 = the SIGTSTP-shaped job-stop
-//                                          cause, the Linux value, so the
-//                                          boundary-line is the identity)
+//   stopped:   0x7f | (sig << 8)          (WAIT_STOPSIG: 20 for a job stop, 21 for
+//                                          a read from the background; the Linux
+//                                          values, so the boundary-line is the
+//                                          identity)
 //   continued: 0xffff
 #define WAIT_STATUS_EXITED(code)  ((((code) & 0xff)) << 8)
 #define WAIT_STATUS_SIGNALED(sig) ((sig) & 0x7f)
-#define WAIT_STATUS_STOPPED       (0x7f | (20 << 8))
+#define WAIT_STATUS_STOPPED_BY(sig) (0x7f | ((sig) << 8))
+#define WAIT_STATUS_STOPPED       WAIT_STATUS_STOPPED_BY(20)
 #define WAIT_STATUS_CONTINUED     0xffff
 #define WAIT_IF_EXITED(st)        (((st) & 0x7f) == 0)
 #define WAIT_EXITSTATUS(st)       (((st) >> 8) & 0xff)
 #define WAIT_IF_SIGNALED(st)      (((st) & 0x7f) != 0 && ((st) & 0x7f) != 0x7f)
 #define WAIT_TERMSIG(st)          ((st) & 0x7f)
 #define WAIT_IF_STOPPED(st)       (((st) & 0xff) == 0x7f)
+#define WAIT_STOPSIG(st)          (((st) >> 8) & 0xff)
 #define WAIT_IF_CONTINUED(st)     ((st) == 0xffff)
 
 // wait_pid_for — reap a ZOMBIE child (or, under the PTY-1e flags, REPORT a
@@ -2780,7 +2830,7 @@ struct Thread *proc_main_thread_locked(struct Proc *p);
 //   want_pid  < -1     : any child in process group -want_pid.
 //   flags & WAIT_WNOHANG   : do not block (see WAIT_WNOHANG).
 //   flags & WAIT_UNTRACED  : also report a child with a pending stop
-//                            latch (packed WAIT_STATUS_STOPPED).
+//                            latch (packed WAIT_STATUS_STOPPED_BY).
 //   flags & WAIT_CONTINUED : also report a pending continue latch
 //                            (packed WAIT_STATUS_CONTINUED).
 //
@@ -3163,19 +3213,15 @@ void proc_seal(struct Proc *p, u32 bits);
 // image is older than the parent's last unmap never holds what the parent
 // gained after it.
 struct ProcImageJoin {
-    // The union over every OTHER Proc in the table mapping this address space,
-    // ZOMBIES INCLUDED: a zombie holds its reference until it is reaped, so its
-    // bytes are still in the image and a seal it took must still refuse a read.
+    // The union over every OTHER Proc in the table mapping this address space.
     // Plus the space's record of every holder that has LEFT it (caps_ever,
-    // guards_ever): what a holder held stays in the bytes after it is gone.
+    // guards_ever): what a holder held stays in the bytes after it is gone. For
+    // a Proc that has left its own image to die, what that image answered then.
     caps_t caps;
     u32    flags;
-    // Whether another Proc could still USE this image -- which is the one
-    // question a zombie must NOT answer yes to, since a non-ALIVE Proc can be
-    // neither attached to nor stopped, so neither its memory nor its registers
-    // is reachable. Counted as "references, minus the zombies the traversal
-    // saw", which leaves an unlinked-but-unfreed Proc counted (the traversal
-    // cannot see it, so it falls in the difference) and fails safe.
+    // Whether another Proc could still USE this image: whether it has another
+    // owner. A holder drops its count in the hold that takes it out of the
+    // walk, at its exec and at its exit, so no dead Proc is one.
     // Also true while p's space is in a share family and maps shared anonymous
     // memory (votes 120 + 122; ever shared, while mapping).
     bool   shared;
@@ -3485,10 +3531,11 @@ u32 caught_repicks_for_test(void);
 void proc_close_handles_at_exit_for_test(struct Proc *p);
 u64 proc_exec_device_resets_for_test(void);
 void proc_exec_drop_image_state_for_test(struct Proc *p, struct Thread *t, u32 pheno);
-u64 proc_exec_peer_waits_for_test(void);
+u64 proc_peer_waits_for_test(void);
 u64 proc_exec_walk_a_seq_for_test(void);
 void proc_exit_close_test_set_window_hook(void (*fn)(void));
 void proc_exit_tail_test_set_hook(void (*fn)(void));
+void proc_left_space_test_set_hook(struct Proc *p, void (*fn)(void));
 void proc_rfork_test_set_link_hook(void (*fn)(struct Proc *));
 u64 proc_id_counter_swap_for_test(u64 v);
 bool proc_table_held_for_test(void);

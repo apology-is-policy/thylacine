@@ -283,7 +283,7 @@ The readlink path is two functions, so the suite drives the core without EL0:
 
 The readlink entry holds two SYS_OPEN_PATH_MAX + 1 buffers on its 16 KiB
 kernel stack (the path scratch, the core's cwd join); the target is the
-call's own memory (`proc_call_alloc`). Tests: `sys_stat.lstat_readlink_for_proc`
+call's own memory (`proc_stage_alloc`). Tests: `sys_stat.lstat_readlink_for_proc`
 (test_stalk, the cores over the D-1 symlink fixture) and
 `syscall.dispatch_symlink_reads` (both numbers reach their handlers).
 
@@ -400,11 +400,12 @@ protect against concurrent close/reuse. See [[sub-kernel-syscall-abi]].
 
 ## SYS_ACCOUNT (2026-11-03, MM-1)
 
-140 is SYS_ACCOUNT ([[abi-memory-account]]), whose arm serves the query on the caller's
-own account. The empty 139 reaches the unknown arm, and `syscall.native_holes_unassigned`
+140 is SYS_ACCOUNT ([[abi-memory-account]]). Its voucher operations are `sys_voucher_op` and
+`sys_allocate_funded`, over cores that the suite calls with a Proc; `conn_end_get` finds the connection
+behind a descriptor and says whose end it is ([[sub-kernel-voucher]]). The empty 139 reaches the unknown arm, and `syscall.native_holes_unassigned`
 pins that, with 140 as a control that does not.
 
-A record's size picks its version (`account_record_version(op, size)`: QUERY at 168 is version 1, at 192 version 2, CHILD and SET_LIMITS only version 1 at their own size); any other size is `-EINVAL` before the record is read, and `account_rec_hdr_ok` refuses a header whose version does not pair with the size. A version-2 QUERY copies out the 192-byte record; a version-1 caller still gets 168 bytes ([[sub-kernel-accounts]]).
+A record's size picks its version (`account_record_version(op, size)`: QUERY at 168 is version 1, at 192 version 2, every other operation only version 1 at its own size); any other size is `-EINVAL` before the record is read, and `account_rec_hdr_ok` refuses a header whose version does not pair with the size. A version-2 QUERY copies out the 192-byte record; a version-1 caller still gets 168 bytes ([[sub-kernel-accounts]]).
 
 ## Trusted-seat and nonblocking entries
 
@@ -705,14 +706,11 @@ the I-32 `MAY_RAISE_PAGE_BUDGET` above and its thread twin
 thunk's `proc_mark_may_raise_thread_budget`), the arm-6 `SESSION_HANGUP` (below), and
 the (U) `SEAL` (bit 9; `NOTRACE` until the F5 widening) — which stamps
 `PROC_FLAG_NODUMP` and `PROC_FLAG_NOTRACE` through the same one-way setters
-`SYS_SET_DUMPABLE(0)` and `SYS_SET_TRACEABLE(0)` use. That keeps the SPAWN_PERM
-path and the syscalls on one writer each, but the flags have a THIRD writer
-regardless:
-`proc_set_seat_service` ORs `NODUMP|NOTRACE` in directly. Harmless (an
-idempotent OR of one-way bits) and the seat arm runs first, but a comment
-claiming a single writer is the class of wrong comment this project treats as a
-future ordering licence -- so it is stated correctly here instead. (The arm's own
-code comment still made the single-writer claim until the seal rename rewrote it.)
+`SYS_SET_DUMPABLE(0)` and `SYS_SET_TRACEABLE(0)` use. The bits have one writer,
+`proc_seal` (`proc_seal_locked` for `proc_set_seat_service`, which holds the lock
+already), and five callers: this arm, the two syscalls, the seat service, and since
+2026-12-24 `SYS_ACCOUNT`'s CHILD, `sys_account_child_for_proc`, which sets `NOTRACE`
+alone on its CALLER before the new handle stands ([[sub-kernel-accounts]]).
 The mechanism is deliberately **two sites, and neither is the other's
 redundancy**:
 
@@ -1022,7 +1020,9 @@ SYS_RFORK is still -EAGAIN. SYS_WSTAT asks it for `RIGHT_WRITE` on every axis (b
 `sys_tty_fd_op_for_proc` answers `-T_E_ACCES` for ACQUIRE, SET_FG and CONT, before the fd is looked
 at: the Proc is in its parent's session (vote 23, [[dec-2026-12-22-b4-same-file-again]]; witness
 `pts.syscall_gates`), and the phenotype's TCSETS on the console answers it EPERM, as it does a Proc of
-another session (`vivarium.ioctl_cons_identity_and_gate`). A new system call that reaches a console, a name or another process without a
+another session (`vivarium.ioctl_cons_identity_and_gate`). SET_FG's second word has the group it expects in front in its high
+half (`sys_tty_groups_word`, `TTY_SET_FG_IF`), which was refused when it was not zero; CONT's is one number, as before. A new
+system call that reaches a console, a name or another process without a
 handle has to ask `proc_confined` too.
 
 **A file it was given stays as it was given.** The rights are on the handle, and a second handle to
@@ -1341,11 +1341,18 @@ the bulk-read ceiling — two thirds of a compiler build's reads were exactly on
 
 The heap tier is user-drivable kernel memory held across a potentially
 indefinite device operation, so somebody pays for it (`struct sys_stage`,
-`sys_stage_take` / `sys_stage_drop`). First the process's bounce budget
+`sys_stage_take` / `sys_stage_drop` over `proc_stage_alloc`, [[sub-kernel-proc]]). First the process's bounce budget
 (`PROC_BOUNCE_MAX`, 512 KiB), charged with the block's real size, which for the
 largest datagram and its header is 32 KiB. Past that the user pool, counted as
 the Proc's call pages (`proc_call_alloc`, [[inv-i32]]) and refused past its
 `page_budget`. The trusted boot chain is exempt from both.
+
+What a call needs for a path is taken the same way: the joined path of a create, a removal, a
+rename, a spawn or an exec, the target of a link, a union's reading batch. Such a buffer goes
+back at the end of the call, so it is no memory of the program's, and one that is at its
+account's limit can still save its file and remove another. When these buffers left the kernel
+stack (2026-12-25) they were call pages at once, which ask the limit, so `mkdir` answered
+`ENOMEM` there (audit round 9, F3). `stalk.path_calls_at_a_memory_limit`.
 
 `struct pollfds`, a long poll's copy of the caller's entries, and the guest's two arrays
 in `viv_poll_translated` are call pages too. So is what `SYS_SPAWN_FULL_ARGV`,
@@ -1364,7 +1371,9 @@ What happens when neither has room depends on the file. A file's step may be
 smaller, so it goes on with the 4 KiB of the frame. A message's
 may not (`spoor_keeps_messages`): a Dev may keep whole messages
 ([[sub-kernel-dev]], `whole_messages`), and a conversation's bytes (`QTPOLL` on the qid)
-can be one datagram. A cut one is lost in part while the caller reads success. Such a
+can be one datagram. A terminal's slave carries that bit too and is asked for by name
+(`pts_resolve_spoor`): its bytes are a row, so a long write or read of it goes on by
+the frame (`tty_read.short_of_memory`). A cut message is lost in part while the caller reads success. Such a
 call answers `-T_E_NOMEM` and the
 Dev is not asked. Judge and transfer have the same Spoor in hand, so a number that
 changes hands in between decides nothing. Until 2026-12-23 the
@@ -1372,7 +1381,7 @@ over-budget transfer was cut for every file, and sixteen threads in
 `recvfrom(64K)` were enough to cut a datagram (B-3k audit K-F2).
 
 A step that may be smaller asks for a block that is there (`KP_NOWAIT` for the kernel's
-heap, `proc_call_try` for the pool; [[sub-kernel-mm-phys]]): 128 KiB in pieces of 4 KiB is 32
+heap and for the pool, `proc_stage_try`; [[sub-kernel-mm-phys]]): 128 KiB in pieces of 4 KiB is 32
 steps, and each would ask the machine for its last try. A message is asked for with that
 try, since its refusal reaches the program.
 
@@ -1396,9 +1405,9 @@ the handle up first), SYS_VECTOR_IO, and a guest's readv and writev (by way of
 - **A write goes on until all of it is taken**, as write(2) has it. A Dev that took
   some is asked again, and waits, or says why it takes no more. With `O_NONBLOCK` (the
   handle's on a Dev with `read_now`, the open file's on every other) a
-  short step is the answer, unless the file is stored: only pipes, `/srv` connections
-  and conversations know the flag, and a terminal's server takes what fits and would
-  hold the next step.
+  short step is the answer, unless the file is stored: only pipes, `/srv` connections,
+  conversations and a terminal's slave know the flag, and the server of a terminal's
+  master takes what fits and would hold the next step.
 - **A read goes on only where the bytes are stored** (`Dev.stored`,
   [[sub-kernel-dev]]): a page of a cached file, or a 9P message, ends such a read
   short of what it asked for, with more behind it. Every other read is one question.
@@ -1580,6 +1589,17 @@ staging buffers are private by construction. Three shared concerns:
   takes the payment record with it, and a claim taken before a non-final drop
   could only be put back through a pointer another holder's final drop may
   already have freed.
+
+- **A claim is taken before the lock and settled after the drop** (MM-2,
+  [[sub-kernel-retention]]). `sys_dma_map_for_proc`, the shared arm of the file map,
+  `weft_map_claimed`, `sys_seat_import_for_proc` and `waterhole_resize_for_proc` each take the
+  claims of what they are about to publish while they hold nothing, and on every refusal give
+  them back after the reference has gone. All but the import can answer `-T_E_NOMEM` for a claim's
+  record alone; the import's is its new handle's. Every call that removes a mapping ends in
+  `vma_dead_finish`, which frees what lost its last mapping and then settles the claims that ended
+  with it ([[sub-kernel-vma]]). `dma_map.each_remover_settles` asks it of a detach, a munmap and both
+  kinds of MAP_FIXED. That order includes the call's own reference: a DMA mapping that is refused lets
+  go of the handle it borrowed before it gives the claim back.
 
 ### Detach admission is decided by identity (2026-09-16)
 
@@ -2320,9 +2340,11 @@ and `-EINVAL` for the last two; `vivarium.mmap_descriptor_errnos` drives both
 cores, with a readable descriptor reaching the `may_back_mapping` floor as the
 control), the window check
 (`mmap_fixed_window`: `[EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP]`), the
-vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a mount not marked
-`MNOEXEC`, asked of the file with `mount_noexec_covers_file`, so that a session which took a dead
-one's place is covered too, AND a Proc that is not confined, `proc_confined`) and the replace (`burrow_map_fixed` -> `vma_replace_gone_in`, the
+vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a file that is no conversation
+AND a mount not marked `MNOEXEC`, asked of the file with `mount_noexec_covers_file`, so that
+a session which took a dead one's place is covered too, AND a Proc that is not confined,
+`proc_confined`), the floor (`spoor_backs_mapping`: a `may_back_mapping` Dev AND no
+conversation, `QTPOLL`) and the replace (`burrow_map_fixed` -> `vma_replace_gone_in`, the
 B-1a' range detach, whose refusal set is the munmap gate's). The prot word
 passes straight through: a `_Static_assert` pins `BURROW_PROT_*` equal to
 `VIV_PROT_*`. One answer does not: the cores refuse an unvouched exec map with

@@ -46,6 +46,7 @@
 #include <thylacine/9p_session.h>
 #include <thylacine/9p_wire.h>
 #include <thylacine/errno.h>     // T_E_IO for the synthetic local-failure ecode
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>      // KP_ZERO
 #include <thylacine/types.h>
 
@@ -124,10 +125,13 @@ static u32 fid_lowest_free(const struct p9_session *s) {
 // What the tables grow by. How many requests wait and how many files are open is for
 // the session's users to say, so where they or its server are not the system's
 // (p9_session_use_pool) it is memory of the user pool, on the account of whoever makes
-// the table grow. The caller holds the client's spinlock: neither sleeps, and what the
-// pool reclaims first is under locks below that one.
+// the table grow. A thread of the kernel's does it for somebody else: the session's own
+// payer pays. The caller holds the client's spinlock: neither sleeps, what the pool reclaims
+// first is under locks below that one, and where the payer has a limit there is nothing to
+// have (p9_session_tag_lack).
+static struct MemoryAccount *table_payer(const struct p9_session *s) { return account_current_or(s->payer); }
 static void *table_alloc(const struct p9_session *s, size_t bytes, enum p9_grow how) {
-    return s->pooled ? alloc_user_bytes(bytes, KP_ZERO, how == P9_GROW_SPARE, how == P9_GROW_EXEMPT)
+    return s->pooled ? alloc_user_bytes(table_payer(s), bytes, KP_ZERO, how == P9_GROW_SPARE, how == P9_GROW_EXEMPT)
                      : kmalloc(bytes, KP_ZERO);
 }
 static void table_free(const struct p9_session *s, void *at, size_t bytes) {
@@ -139,10 +143,12 @@ static void table_free(const struct p9_session *s, void *at, size_t bytes) {
 // A page holds several fid chunks, and is allocated with the first of them.
 #define FID_PAGE_CHUNKS ((u32)(PAGE_SIZE / sizeof(struct p9_fid_chunk)))
 
-void p9_session_use_pool(struct p9_session *s, struct p9_tag_chunk *own, u32 n) {
+void p9_session_use_pool(struct p9_session *s, struct MemoryAccount *payer,
+                         struct p9_tag_chunk *own, u32 n) {
     // What it has grown by already is the kernel's, and is freed as such.
     if (s->n_chunks != 1 || s->fid_dir) return;
     s->pooled   = true;
+    s->payer    = payer;
     s->tags_own = own;
     s->n_own    = n;
 }
@@ -1955,10 +1961,77 @@ bool p9_session_tag_room(struct p9_session *s, enum p9_grow how) {
 
 bool p9_session_has_free_tag(struct p9_session *s) { return p9_session_tag_room(s, P9_GROW_RECLAIM); }
 
+// share_room would say no, and yes if the table grew.
+static bool share_wants(const struct p9_session *s, u32 held, u32 part, u32 most) {
+    u32 tags = s->n_chunks * P9_TAG_CHUNK;
+    return held < most && held >= tags / part && tags < s->tag_limit;
+}
+
 bool p9_session_wants_memory(const struct p9_session *s) {
     if (!s || s->magic != P9_SESSION_MAGIC) return false;
-    u32 ops = s->n_active - s->n_flush, tags = s->n_chunks * P9_TAG_CHUNK;
-    return ops < s->ops_max && ops >= tags / P9_OPS_PART && tags < s->tag_limit;
+    return share_wants(s, s->n_active - s->n_flush, P9_OPS_PART, s->ops_max);
+}
+
+// What grow and fid_grow would allocate next, or NONE: at the cap, or in memory they have.
+static enum p9_lack tag_piece(const struct p9_session *s) {
+    u32 k = s->n_chunks;
+    if (k >= P9_TAG_CHUNKS || k * P9_TAG_CHUNK >= s->tag_limit || k <= s->n_own) return P9_LACK_NONE;
+    return s->tag_dir ? P9_LACK_TAGS : P9_LACK_TAG_DIR;
+}
+static enum p9_lack fid_piece(const struct p9_session *s) {
+    u32 k = s->n_fid_chunks;
+    if (k >= P9_FID_CHUNKS || k * P9_FID_CHUNK >= s->fid_alloc_limit) return P9_LACK_NONE;
+    if (!s->fid_dir) return P9_LACK_FID_DIR;
+    return (k - 1u) % FID_PAGE_CHUNKS ? P9_LACK_NONE : P9_LACK_FIDS;
+}
+
+static bool payer_limited(const struct p9_session *s) {
+    return s && s->magic == P9_SESSION_MAGIC && s->pooled && account_limited(table_payer(s), CLASS_ALLOC);
+}
+
+static bool tags_wanted(const struct p9_session *s, bool async) {
+    return p9_session_wants_memory(s) || (async && share_wants(s, s->n_async, P9_ASYNC_PART, s->async_max));
+}
+
+enum p9_lack p9_session_tag_lack(const struct p9_session *s, bool async) {
+    return payer_limited(s) && tags_wanted(s, async) ? tag_piece(s) : P9_LACK_NONE;
+}
+
+enum p9_lack p9_session_fid_lack(const struct p9_session *s, bool exempt) {
+    return payer_limited(s) && slot_room(s, exempt) == P9_SLOT_GROW ? fid_piece(s) : P9_LACK_NONE;
+}
+
+static size_t piece_bytes(enum p9_lack lack) {
+    switch (lack) {
+    case P9_LACK_TAG_DIR: return TAG_DIR_BYTES;
+    case P9_LACK_TAGS:    return sizeof(struct p9_tag_chunk);
+    case P9_LACK_FID_DIR: return FID_DIR_BYTES;
+    case P9_LACK_FIDS:    return PAGE_SIZE;
+    case P9_LACK_NONE:    break;
+    }
+    return 0;
+}
+
+void *p9_session_piece_alloc(const struct p9_session *s, enum p9_lack lack, enum p9_grow how) {
+    size_t bytes = piece_bytes(lack);
+    return bytes ? alloc_user_bytes_asking(table_payer(s), bytes, KP_ZERO, how == P9_GROW_EXEMPT) : NULL;
+}
+
+void p9_session_piece_free(enum p9_lack lack, void *piece) { free_user_bytes(piece, piece_bytes(lack)); }
+
+bool p9_session_give(struct p9_session *s, enum p9_lack lack, void *piece) {
+    if (!s || s->magic != P9_SESSION_MAGIC || !s->pooled || !piece) return false;
+    if (lack == P9_LACK_NONE || (lack != tag_piece(s) && lack != fid_piece(s))) return false;
+    // A chunk of tags is followed by one of the same kind, so whether it is late is for the shares to say.
+    if (lack == P9_LACK_TAGS && !tags_wanted(s, true)) return false;
+    switch (lack) {
+    case P9_LACK_TAG_DIR: s->tag_dir = piece; break;
+    case P9_LACK_TAGS:    s->tag_dir[s->n_chunks++] = piece; break;
+    case P9_LACK_FID_DIR: s->fid_dir = piece; break;
+    case P9_LACK_FIDS:    s->fid_dir[s->n_fid_chunks++] = piece; break;
+    case P9_LACK_NONE:    break;
+    }
+    return true;
 }
 
 // The client asks before a walk that names a new fid, so the walk reads while a

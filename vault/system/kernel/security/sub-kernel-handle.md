@@ -114,7 +114,7 @@ first block is still there: the Proc's own teardown has not run.
 ## The held count (B-4, 2026-12-22)
 
 A Proc pays for the memory of the files that its slots or its own waiting offers name:
-`Dev.held_pages`, today a waterhole's size ([[sub-kernel-waterhole]]) and the queue
+`Dev.held`, today a waterhole's size ([[sub-kernel-waterhole]]) and the queue
 each hypha end reads from ([[sub-kernel-hypha]]), and for any Dev's Spoor what the open of a union
 keeps for its listings (`union_snap.pages`, [[sub-kernel-spoor]]). `obj_held_pages` adds the two,
 and is asked again at the last close, so neither may change while a slot names the file.
@@ -141,7 +141,7 @@ system principal.
   gives it back. `handle_held_give` is for a file that is open and has none yet: only while
   every descriptor of it is a slot of this table, for nobody else would have been counted
   ([[sub-kernel-waterhole]]). It walks the table once, joins the slots into a ring and is the
-  one change a file's `held_pages` may see. `handle_table_free` does no arithmetic: the count goes with the table.
+  one change of what a file holds. `handle_table_free` gives its pages back slot by slot, as closes do.
 - **A child at birth.** `handle_table_endow` judges a spawn's files against the child's own
   identity and budget and installs them, in one hold of both tables, inside `rfork_internal`:
   the refusal is the spawn's answer and not an exit status, and from the first look at a file
@@ -158,6 +158,32 @@ system principal.
   drops its locks, calls `handle_group_grow`, and starts over ([[sub-kernel-mycelium]]).
 - **What is not counted.** Nothing. No reference that is neither a slot nor an offer keeps the
   memory, because `fd_close` frees it.
+
+**The claim beside the count (MM-2, 2026-12-24).** A counted file is also a claim on the Proc's
+account, and so is a DMA buffer ([[sub-kernel-retention]]); `slot_retainee` says for both what a
+slot keeps. A buffer has one for each slot, a file one for the table, as it has one place in the
+count.
+
+- **In.** A call takes a claim before the table lock, for that allocates, and learns under the lock
+  whether the table names the file already. If it does, the call's claim is spare. It is named in
+  that same hold (`claim_spare_locked`), because a sibling may close the file once the lock drops,
+  and settled after. A refusal gives back every claim the call took. A claim past a limit of the
+  account, or of one above it, fails the call as want of memory does.
+  An install that must not fail refuses an object with memory (`handle_install_reserved` stops the
+  machine), unless its caller has paid: `handle_claim` before its locks, `handle_install_claimed`
+  under them, `handle_unclaim` if it does not come to that ([[sub-kernel-allowance]]).
+  `handle_unclaim` reads the object to name its claim, so it is for a caller that still holds it.
+- **Out.** `slot_left` is the one way, for a close, a replacement and the table's own end: the claim
+  is named, the file closed, the table's offers there ended, the reference dropped, the pages given
+  back, the claim settled. Named after the close it would find nothing, since a waterhole's memory
+  goes with its last descriptor.
+- **`HandleTable.account`** is the account that the table's claims are on, written once with the
+  first of them. NULL means that there is none, so a child whose birth was refused settles nothing
+  when its table is freed. Whoever releases an offer of the table's reads it without the lock,
+  perhaps after the Proc has gone.
+- **A child's table** gets its claims in `table_claim`, once both table locks are dropped and before
+  anybody can reach the child: one for each ring, whose slots it marks in `HandleBlock.seen` as it
+  goes. For want of memory it takes back what it took, and the birth fails.
 
 **The rings.** The slots that name one counted file form a ring (`Handle.next`, `prev`, two
 16-bit links beside a 32-bit magic, so a slot stays 24 bytes). A slot alone in its ring is the
@@ -445,7 +471,7 @@ property rather than a runtime check.** Every `kobj_kind` except
 | `HW` | MMIO, IRQ, DMA, Interrupt, PCI | pinned to the claiming Proc — a driver cannot leak its device |
 | `SRV` | Srv | pinned to the opening Proc, so the kernel-stamped peer identity behind it is unforgeable |
 | `LOOM` | Loom | pinned to the Proc whose address space holds the ring |
-| `ACCOUNT` | Account | pinned to the Proc that made it: no handle route carries control of a memory account to a Proc charged to it, and an exec closes it whatever its flag says (a holder a charged Proc may debug can still be driven: section 13 of SHARED-MEMORY-ACCOUNTING, MM-2's to seal) ([[sub-kernel-accounts]]) |
+| `ACCOUNT` | Account, Account watch | pinned to the Proc that made it: no handle route carries control of a memory account to a Proc charged to it, and an exec closes it whatever its flag says (a holder a charged Proc may debug can still be driven: section 13 of SHARED-MEMORY-ACCOUNTING, MM-2's to seal). A watch reads its holder's own account and controls nothing; it closes on exec unless told otherwise ([[sub-kernel-accounts]]) |
 
 Eleven `_Static_assert`s pin this: ten pairwise-disjointness checks plus one
 **completeness** check that the union covers every kind but `KOBJ_INVALID`.

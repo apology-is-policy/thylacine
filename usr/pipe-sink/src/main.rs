@@ -24,8 +24,7 @@
 // `pipe-sink late <seconds>` is another program under the same roof: it reads
 // nothing for so long, says LATE-START, reads to EOF whatever comes and says
 // COUNT <bytes>. It holds a pipe full while something happens to the writer
-// (tools/interactive/net-reset.exp). A script cannot do it: ut gives a program
-// that a script starts an empty input.
+// (tools/interactive/net-reset.exp).
 
 #![no_std]
 #![no_main]

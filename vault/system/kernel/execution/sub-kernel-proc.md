@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Session posting ownership
 
@@ -44,6 +44,10 @@ peer creates or forks hands the creator or the child one value the Proc held.
 `u32 call_pages` fills the pad after the mask: the pool pages the Proc's calls hold while they
 sleep, bounded by `page_budget` (`proc_call_alloc` / `proc_call_free`; `proc_call_charge` / `proc_call_uncharge` count alone, for
 memory taken by other means; [[inv-i32]] has the rule).
+What a call gives back at its end, a transfer's stage or what a path costs, comes first out of
+`bounce_bytes` (`proc_stage_alloc`, at most `PROC_BOUNCE_MAX`), the kernel's own heap, which asks no
+account's limit; past it out of the call pages. `proc_stage_free` tells the two apart by the
+block. `proc_stage_try` takes only what is free. `capacity.a_stage_is_the_budgets_then_the_pools`.
 `proc_free` checks that none is left.
 
 No lock covers the mask. The writers are `SYS_UMASK` and the phenotype's umask; the
@@ -103,6 +107,18 @@ availability loss only if TCB processes hang. `proc_test_seat_expire`
 (KERNEL_TESTS only) zeroes the deadline so the suite can reach the three expiry
 arms without waiting out wall clock. See [[abi-trusted-seat]] and [[sub-lictor]].
 
+## The seat says when it has news (2026-12-25, `dec-2026-12-25-pollable-waits`)
+
+`proc_seat_poll` serves `/dev/seat` for the seat service. The news is a comparison and not a flag:
+`g_seat.told` keeps what the service's last status and SEAT_CLIENT replies said, and the file is
+ready while the seat differs from it, or its timed phase is past the deadline (which only the next
+call applies). So a change that forgot to announce itself is still found by the next poll, and one
+the service made and was answered is no news. Every change of the phase, the deadline, the
+generation, the frame, the mask or the compositor calls `seat_moved_locked`, which owes a walk of the
+watchers to the table lock's release (`proc_wake_or_owe`). In a timed phase the poll names the
+deadline as its due time, since nothing in the kernel runs a timer for it. The list stands beside
+`g_seat`, which a new service zeroes. Test: `cons.graphical_seat_poll`.
+
 ## Purpose
 
 A `Proc` is the unit of isolation: one address space, one Territory, one
@@ -154,7 +170,7 @@ explicit at both ends, and the paired ACQUIRE load lives in `devproc_debug_autho
 | `rfork_init` | `rfork_with_caps` taking `PROC_ID_INIT` (1), init's pid, exactly once; a second call extincts. joey's start ([[sub-kernel-joey]]) |
 | `proc_id_alloc` / `proc_id_space_spent` | the one id space pids and tids draw from (thread-model C6, ARCH 7.3.4): a 64-bit counter seeded at 2 (0 is kproc's and its boot thread's, 1 is init's); a draw past `PROC_ID_LAST` (2^31 - 1) answers -1, a user's past `PROC_ID_USER_LAST` (the last 2^20 ids are the TCB's, vote 10), and a refused draw leaves the counter unmoved; nothing is reused |
 | `proc_spawn_thread_budget_resolve` | the spawn's thread budget (ARCH 7.3.5): 0 inherits the parent's; past `proc_thread_budget_hard_max()` refused; at or below the parent's own allowed; above it only with `PROC_FLAG_MAY_RAISE_THREAD_BUDGET`. 0 means refused |
-| `rfork_spawn_under` | `rfork_with_caps` with what a spawn gives its child before anybody can reach it (`struct proc_birth`): its files ([[sub-kernel-handle]], `handle_table_endow`), an account instead of its parent's ([[sub-kernel-accounts]]), a root of its own or none, a process group and a terminal for it (`struct proc_birth_job`), and the UNBORN mark of the `SPAWN_DEBUG_HELD` spawn ([[sub-kernel-birth-hold]]). A refusal of the files is its answer; it takes the same flag word, `RFPROC` or `RFPROC\|RFCENVG`. `rfork_spawn_held` is its kernel-test wrapper |
+| `rfork_spawn_under` | `rfork_with_caps` with what a spawn gives its child before anybody can reach it (`struct proc_birth`): its files ([[sub-kernel-handle]], `handle_table_endow`), an account instead of its parent's ([[sub-kernel-accounts]]; it extincts with `RFMEM` or a copied space, so all who map an image have one account, which the debug gate relies on), a root of its own or none, a process group and a terminal for it (`struct proc_birth_job`), and the UNBORN mark of the `SPAWN_DEBUG_HELD` spawn ([[sub-kernel-birth-hold]]). A refusal of the files is its answer; it takes the same flag word, `RFPROC` or `RFPROC\|RFCENVG`. `rfork_spawn_held` is its kernel-test wrapper |
 | `proc_confine(p)` / `proc_confined(p)` | for a child spawned with no root (`SPAWN_ROOT_NONE`; [[dec-2026-12-22-b4-confinement]]): `territory_drop_root` and `PROC_FLAG_CONFINED` (bit 26), on a Proc nobody can reach yet. It is set there and not by the child's first thread, because the parent can be killed before that runs. Never cleared, a later chroot included, and like the other `proc_flags` not inherited, which cannot matter: a confined Proc has no child. It may not turn a file into code (`exec_map_vouched`), fork or spawn (`rfork_internal`, `-T_E_ACCES`), start a session with a file server (`SYS_ATTACH_9P` and `_SRV`) or print with `SYS_PUTS`, and it is killed when its parent ends (`proc_launcher_rule_locked`, [[sub-kernel-death]]); that kill, or any other, forces its final close at once (`group_terminate`). Tests: `spawn_root.confined_from_birth`, `ends_with_its_parent`, `goes_when_ended`. The flag is in `PROC_FLAGS_ALL`, whose assert is what catches a merge that takes its bit |
 | `spawn_await_birth` / `spawn_birth_released` | the held spawn's synchronous return: the vfork park's discipline (`await_child_release`, shared with `vfork_await_release`) waiting until the child is not UNBORN, not ALIVE, stopped by a job stop, or not in the list; the park sleeps death-only, so the caller's own latch does not return it (5g) |
 | `proc_find_by_pid` / `proc_for_each` | DFS from `kproc`; the callback runs under [[lock-proc-table]] |
@@ -295,6 +311,7 @@ exit > continue > stop. Then:
   `WAIT_STATUS_SIGNALED(term_sig)` for a death by note and
   `WAIT_STATUS_EXITED(exit_status)` for an exit ([[sub-kernel-death]] records
   `term_sig`; docs/ERRORS.md "The wait status" is the binding table).
+  A stop is `WAIT_STATUS_STOPPED_BY(sig)`: 20 for a suspend, 21 for a read of the terminal from the background.
   `WAIT_PACKED` asks for that word and nothing else: it neither reports nor
   consumes a stop or continue latch. Pouch's waitpid and the phenotype wait4
   always pass it, and so does every ut wait (2026-10-13,
@@ -426,18 +443,15 @@ unmap is seen as the mapping or the fold, never neither. No VMA operation takes
 the count through zero while the bytes stay mapped. The join, the stamp, the
 taint query and the publication take no address space's lock.
 
-`shared` is **references minus the zombies the traversal saw**, and each half of
-that earns its place. It asks whether another Proc could still *use* the image,
-and a zombie cannot -- an attach refuses a non-`ALIVE` target and the stopped-only
-gate requires `ALIVE`. But a zombie keeps its reference until it is reaped, so
-counting references alone refuses every elevation its parent attempts, forever if
-the parent never waits; a vfork child that `_exit`s rather than exec'ing produces
-exactly that. Subtracting only the *seen* zombies keeps the reap window
-conservative: a Proc unlinked but not yet freed is invisible to the traversal
-while its reference still counts, so it falls in the difference and `shared` stays
-true -- the direction that matters, since a missed sharer at the redeem is a
-privilege question. The caps and flags union still counts zombies: their bytes are
-still in the image.
+`shared` is **another owner of the space**. A Proc leaves its space at its exit
+([[sub-kernel-death]]) and at its exec through one function,
+`proc_leave_space_locked`: in one `g_proc_table_lock` hold the taint goes onto its
+word, the space records what it held, `Proc.as` changes, the CPU's translation
+changes, the vfork parent's walk is owed and the owner count drops. So a dead Proc is
+no sharer, and a parent released from its suspend finds its image its own. A dying Proc
+is `ALIVE` with a NULL `as` for a moment; the join answers `left_caps` for it, the caps
+its image had on record, because its last thread's registers came from there; and
+`left_peak` keeps the space's high-water mark for the status file of the dead Proc.
 
 The traversal is **nested**: the join runs inside a walk, on a path any EL0
 program can drive, since `maps` is mode 0444 and its read asks the seal, which
@@ -519,7 +533,7 @@ family and `proc.exec_from_a_peer_takes_the_pid` in
 `kernel/test/test_thread_spawn.c`.
 
 **Before the swap, exec waits until it is the only thread on the list**
-(`proc_exec_wait_alone`: `thread_count == 1` under the thread lock), and the
+(`proc_wait_alone`: `thread_count == 1` under the thread lock), and the
 swap re-checks `live_threads == 1 && thread_count == 1` under the table lock with
 the thread lock nested. The claim returned with no live peer, and admission
 refuses while the claim is held, so every peer is EXITING; but one can still be on another CPU between
@@ -626,13 +640,14 @@ a masked-window lever.
 
 **The account (MM-1).** Every Proc holds a reference to one memory account from `proc_init_fields` to `proc_free`. `rfork_internal` replaces the default with the parent's, so a fork resets nothing, and nothing changes it after that: [[sub-kernel-accounts]].
 
-**The fid payer (FT-3a2).** `Proc.fid_payer` follows `account`: the record its 9P walks are charged to (ARCH 21.12 part 5, [[sub-kernel-ninep-client]]), NULL until the first walk installs it by CAS. It holds one reference, which `proc_free` drops before the account's; slots still charged keep the record, and so the account, alive past the Proc. `sizeof(struct Proc)` is 528.
+**The fid payer (FT-3a2).** `Proc.fid_payer` follows `account`: the record its 9P walks are charged to (ARCH 21.12 part 5, [[sub-kernel-ninep-client]]), NULL until the first walk installs it by CAS. It holds one reference, which `proc_free` drops before the account's; slots still charged keep the record, and so the account, alive past the Proc.
+
+**The voucher maker (MM-2c).** `Proc.voucher_maker` follows `fid_payer`: what the program has set aside in vouchers over all its connections, NULL until its first one ([[sub-kernel-voucher]]). `proc_vouchers_end` gives back what is left at the last thread's exit and at exec (in `proc_exec_replace`, after the swap), whose new image does not know the numbers. `sizeof(struct Proc)` is 560.
 
 ## Data structures
 
-`struct Proc` is 432 bytes (IM-2's propagating-legate pair took it 392 -> 408,
-and M8's `umask` and the thread reap's three fields 408 -> 432; the
-`_Static_assert` expression is the authority, not this line) and no longer
+`struct Proc` is 536 bytes (the `_Static_assert` in `proc.h` tells how it grew and
+is the authority, not this line) and no longer
 holds a page table at all — it holds a
 pointer to a refcounted address space, which is what makes the vfork and
 copy-on-write shapes above expressible. That extraction is the **only change in

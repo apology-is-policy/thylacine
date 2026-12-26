@@ -39,6 +39,8 @@
 #include <stdint.h>
 #include <thylacine/dtb.h>
 #include <thylacine/memaccount.h>
+#include <thylacine/retain.h>
+#include <thylacine/voucher.h>
 #include <thylacine/extinction.h>
 #include <thylacine/handle.h>
 #include <thylacine/irqfwd.h>           // irqfwd_init (P4-Ib R9 F142)
@@ -410,10 +412,6 @@ void boot_main(void) {
     if (!phys_init()) {
         extinction("phys_init failed");
     }
-    // B-1a': size the user pool (RAM minus the TCB reserve) before the first
-    // Proc is seeded with it (proc_init's kproc, then every proc_alloc).
-    capacity_init();
-
     u64 total_pages    = phys_total_pages();
     u64 free_pages_now = phys_free_pages();
     u64 reserved       = phys_reserved_pages();
@@ -451,7 +449,7 @@ void boot_main(void) {
 
     // Phase 5: bring up the GIC, ARM generic timer, and route the
     // timer IRQ (PPI 11 → INTID 27, the virtual timer) through. After this the kernel
-    // receives 1000 Hz ticks; tick observation below confirms the
+    // receives SCHED_TICK_HZ ticks; tick observation below confirms the
     // interrupt path is live.
     //
     // gic_init autodetects v2-vs-v3 from DTB; v3 is QEMU virt's
@@ -460,7 +458,7 @@ void boot_main(void) {
     if (!gic_init()) {
         extinction("gic_init returned false (no extinction caught — bug?)");
     }
-    if (!timer_init(1000)) {
+    if (!timer_init(SCHED_TICK_HZ)) {
         extinction("timer_init failed (CNTFRQ_EL0 = 0 or hz out of range)");
     }
     // LS-K: read the PL031 RTC + anchor CLOCK_REALTIME to the monotonic
@@ -556,6 +554,12 @@ void boot_main(void) {
     // kobj_dma_create fires).
     kobj_dma_init();
     account_init();
+    retain_init();
+    voucher_init();
+    // B-1a': size the user pool: what is free here, less the TCB's reserve. As late as it
+    // can be, since the first Proc is seeded with it (proc_init's kproc, then every
+    // proc_alloc). Until then only an exempt charge lands.
+    capacity_init();
     proc_init();
     thread_init();
     sched_init(0);                              // boot CPU's per-CPU sched state
@@ -806,6 +810,13 @@ void boot_main(void) {
         struct Thread *cons_held = thread_create(kproc(), cons_held_main);
         if (!cons_held) extinction("boot_main: cons_held alloc failed");
         ready(cons_held);
+    }
+    // Tells whoever polls an account that a level of memory pressure has changed. Asleep until one
+    // that somebody looked at does.
+    {
+        struct Thread *teller = thread_create(kproc(), pressure_teller_main);
+        if (!teller) extinction("boot_main: pressure_teller alloc failed");
+        ready(teller);
     }
     // net-6b-2b: the global dev9p.poll-pump kthread. Drives the 9P elected reader
     // for outstanding readiness probes (a poll() caller parks, so nothing else

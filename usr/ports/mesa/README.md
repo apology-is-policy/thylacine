@@ -493,9 +493,24 @@ Three things about that set are not guessable and cost a round each:
 - `0027` — the memory code includes the instance it writes to. 0025 does not
   compile without it. It applies with 0026 in front of it and without.
 
-  **Both are in the archives only once they are built again.** `libOSMesa.a` in
-  `build/clade/gl/` and the Venus set in `build/clade/venus/` hold their own copy
-  of the client, and every program linked from them does too.
+- `0026` — a buffer's guest memory is paid for by its program. `warp_bo_create` names
+  a voucher on the program's own memory account in the `create3d` line, one voucher
+  for buffer after buffer (Thylacine's SHARED-MEMORY-ACCOUNTING.md section 17).
+  Applied to 0025's tree, the emitted file gives the tree
+  `311183f298f6732c68897485c9e6be393ec4c1a0`. `tools/test-warp-client.py` makes the
+  client's files from the series and runs them on the host, on every build, so a patch
+  that no longer applies to them fails there.
+- `0027` — one include that 0025 left out: `vn_device_memory.c` writes to the instance,
+  and without `vn_instance.h` it does not compile. Only a build with a Mesa tree shows
+  that. Applied to 0026's tree, the emitted file gives the tree
+  `12dba40feb110e4037697fd08d16b5195441fc09`, the one that was built.
+
+  **Both archive sets were built from that tree on 2026-12-25.** `libOSMesa.a` in
+  `build/clade/gl/` and the Venus set in `build/clade/venus/` are copies, one for each
+  checkout, so a checkout has these patches only once the new set is put there. A set has
+  them when `llvm-nm` finds `warp_again` in both `libOSMesa.a` and
+  `libvulkan_virtio.a`, and the text `fund=` stands in each. Every program linked from an
+  archive holds a copy of the client too, and has to be linked again.
 
 ## Refresh — per arc, not "when the fork stops changing"
 

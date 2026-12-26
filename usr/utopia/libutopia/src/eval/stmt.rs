@@ -79,8 +79,9 @@
 //     followed by an immediate drop of the parent-side pipe end. The
 //     child gets a (functionally inert) pipe; native binaries write via
 //     their fd 1 and don't read fd 0.
-// stdin stays Piped-drop for an ordinary foreground external -- it does not
-// read the console; the shell's wait loop owns fd 0. The ONE exception
+// The input has a rule of its own, `passes_input`: under job control and in a script
+// a command gets the shell's; on the console it gets one that has ended -- it does not
+// read the console; the shell's wait loop owns fd 0. The ONE exception there
 // (LS-7 / Kaua T-4) is a full-screen TUI child (`console::is_raw_command`,
 // e.g. nora): `exec_external_raw` hands it fd 0/1/2 via Inherit + flips the
 // console to RAW for its lifetime + restores on exit -- see `exec_external_raw`.
@@ -150,7 +151,7 @@ use libthyla_rs::process::{pipe, Child, Stdio};
 use libthyla_rs::notes::{send, Note, NoteClass, NoteTarget};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::{
-    t_putstr, t_tty_cont, t_tty_set_fg, t_wait_if_stopped, t_wait_pid_for,
+    t_putstr, t_tty_cont, t_tty_set_fg, t_wait_if_stopped, t_wait_pid_for, t_wait_stopsig,
     T_WAIT_PACKED, T_WAIT_UNTRACED, T_WAIT_WNOHANG,
 };
 
@@ -160,7 +161,7 @@ use super::env::Env;
 use super::error::{EvalError, EvalErrorKind, EvalResult};
 use super::expr::{eval_expr, pattern_matches};
 use super::glob;
-use super::jobs::status_of_packed;
+use super::jobs::{status_of_packed, stop_word};
 use super::pathname;
 use super::value::Value;
 
@@ -548,14 +549,41 @@ fn heredoc_file(body: &str) -> libthyla_rs::err::Result<File> {
 /// fd-less boot-check / test harness has no 0/1/2 to inherit, so Inherit
 /// would fail the spawn). The `drop(child.std*.take())` epilogues stay
 /// correct under Inherit -- `resolve_stdio(Inherit)` keeps no parent end,
-/// so the take() yields None and the drop is a no-op. stdin keeps
-/// Piped-drop either way at LS-2 (interactive child stdin is LS-5/LS-8).
+/// so the take() yields None and the drop is a no-op. For the input see `in_stdio`.
 fn out_stdio(inherit: bool) -> Stdio {
     if inherit {
         Stdio::Inherit
     } else {
         Stdio::Piped
     }
+}
+
+/// Where a command stands that names no input of its own; of a pipeline, its first element.
+#[derive(Clone, Copy)]
+enum Place {
+    Front,
+    /// Started with `&`.
+    Behind,
+    /// In a substitution.
+    Captured,
+}
+
+/// Whether such a command gets the shell's input. Under job control that is the terminal: a
+/// command in front has it, and one behind is stopped when it reads. The shell of a script has
+/// read its file whole, so its input is its commands', as in rc and sh; one behind would race
+/// them for it and gets none, also as there. Elsewhere the line editor reads fd 0, and a command
+/// would take what is typed next.
+fn passes_input(job_control: bool, script: bool, place: Place) -> bool {
+    match place {
+        Place::Front => job_control || script,
+        Place::Behind => job_control,
+        Place::Captured => script,
+    }
+}
+
+/// `Piped` is an input that has ended: every caller drops the parent's end at once.
+fn in_stdio(env: &Env, place: Place) -> Stdio {
+    out_stdio(passes_input(env.job_control.is_some(), env.script_input, place))
 }
 
 /// Resolve an external command name to a path for spawning (#58). The kernel
@@ -712,7 +740,7 @@ fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
 /// Spawn an external command with redirects applied. Non-redirected
 /// stdout/stderr inherit the console when the shell holds one
 /// (`env.stdio_inherit`, LS-2); otherwise the U-6c `Stdio::Piped` +
-/// immediate parent-side drop. Non-redirected stdin is always Piped-drop.
+/// immediate parent-side drop. A stdin that is not redirected is `in_stdio`'s.
 fn exec_external_redirected(
     env: &mut Env,
     argv: &[String],
@@ -741,9 +769,7 @@ fn exec_external_redirected(
             spawn_cmd.stdin(s);
         }
         None => {
-            // PTY-4b: an un-redirected foreground stdin under job control is
-            // the terminal (see exec_external); a redirect always wins.
-            spawn_cmd.stdin(if jc { Stdio::Inherit } else { Stdio::Piped });
+            spawn_cmd.stdin(in_stdio(env, Place::Front));
         }
     }
     match stdout {
@@ -1027,17 +1053,11 @@ fn spawn_pipeline_elements(
                     spawn_cmd.stdin(Stdio::File(f));
                 }
                 None => {
-                    // Element 0's outer stdin. PTY-4b: a FOREGROUND job under
-                    // job control reads the terminal (the pts) -- that is what
-                    // makes `cat` interactive and `^Z`-stoppable. Background
-                    // (and the console path) keep the U-6c Piped-drop: with no
-                    // TTIN at v1.0 a background reader on fd 0 would steal
-                    // prompt keystrokes, so it must not inherit the terminal.
-                    if foreground && env.job_control.is_some() {
-                        spawn_cmd.stdin(Stdio::Inherit);
-                    } else {
-                        spawn_cmd.stdin(Stdio::Piped);
-                    }
+                    // Element 0's outer stdin. A background job that reads the
+                    // terminal is stopped (`tty:ttin`) until `fg`, and takes no
+                    // key typed at the prompt.
+                    let place = if foreground { Place::Front } else { Place::Behind };
+                    spawn_cmd.stdin(in_stdio(env, place));
                 }
             },
         }
@@ -1177,7 +1197,11 @@ fn eval_background_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<Statement
     // reclaims their zombies -- the dropped pipe ends EOF them into exit.
     let last_pid = pids[pids.len() - 1];
     let cmd = render_pipeline_cmd(&argvs);
+    let raw = is_raw_job(&argvs);
     let spec = env.jobs_mut().add(pids, cmd);
+    if raw {
+        env.jobs_mut().set_raw(spec);
+    }
     // PTY-4b: record the group so `fg %N` can foreground a running
     // background job (terminal handoff + the stop-aware wait need it).
     if pgid != 0 {
@@ -1199,6 +1223,12 @@ fn eval_background_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<Statement
         env.status_set(0);
     }
     Ok(StatementFlow::Normal)
+}
+
+/// One command, and a full-screen one: the shape `exec_external` runs raw when it is
+/// started in front, and `fg` has to as well.
+fn is_raw_job(argvs: &[Vec<String>]) -> bool {
+    matches!(argvs, [argv] if argv.first().is_some_and(|name| console::is_raw_command(name)))
 }
 
 /// Render a pipeline's evaluated argvs to a display command line: each
@@ -1456,13 +1486,9 @@ fn exec_external(
     // stdout/stderr inherit the console when the shell holds one
     // (env.stdio_inherit, LS-2) so output is visible; else the U-6c
     // Piped + immediate-drop convention (a fd-less harness has nothing
-    // to inherit). stdin: under job control (PTY-4b, a pts session) the
-    // foreground child reads the TERMINAL (Inherit) -- that is what makes
-    // it interactive and `^Z`-stoppable; on the console it stays
-    // Piped-drop at LS-2 (interactive child stdin needs a pts). See
-    // out_stdio + the module-level note.
+    // to inherit). See out_stdio, in_stdio + the module-level note.
     let jc = env.job_control.is_some();
-    spawn_cmd.stdin(if jc { Stdio::Inherit } else { Stdio::Piped });
+    spawn_cmd.stdin(in_stdio(env, Place::Front));
     spawn_cmd.stdout(out_stdio(env.stdio_inherit));
     spawn_cmd.stderr(out_stdio(env.stdio_inherit));
     if jc {
@@ -2128,8 +2154,7 @@ fn capture_external_pipeline(
     stdout_files[n - 1] = Some(cap_wr);
 
     // Spawn each element. Stdio::File ends are consumed into the child by
-    // spawn(); the outer stdin (element 0) takes the v1.0 Piped+immediate-
-    // drop convention; stderr inherits the console under LS-2 (env.stdio_-
+    // spawn(); the outer stdin (element 0) is `in_stdio`'s; stderr inherits the console under LS-2 (env.stdio_-
     // inherit) so a failing substitution's error is visible, else Piped-drop.
     // A mid-pipeline spawn failure stops spawning; we still drain + reap what
     // launched (their ends + the un-spawned ends drop at return).
@@ -2143,7 +2168,7 @@ fn capture_external_pipeline(
                 spawn_cmd.stdin(Stdio::File(f));
             }
             None => {
-                spawn_cmd.stdin(Stdio::Piped);
+                spawn_cmd.stdin(in_stdio(env, Place::Captured));
             }
         }
         match stdout_files[i].take() {
@@ -2643,10 +2668,6 @@ fn poll_loop_interrupt(env: &mut Env) -> bool {
 // (`WAIT_UNTRACED`) -- no note forwarding. Every helper here is inert while
 // `env.job_control` is `None` (the console path stays byte-identical).
 
-/// The `$status` of a job the terminal stopped (128 + SIGTSTP -- the bash
-/// value; SIGTSTP == 20 everywhere, matching the kernel's packed encoding).
-const STATUS_STOPPED: i32 = 148;
-
 /// Render a single command's argv for the job table (space-joined).
 fn render_argv_cmd(argv: &[String]) -> String {
     let mut s = String::new();
@@ -2663,10 +2684,11 @@ fn render_argv_cmd(argv: &[String]) -> String {
 enum FgOutcome {
     /// Every element exited; per-element unpacked exit statuses.
     Done(Vec<i32>),
-    /// A member job-stopped (`^Z`). `finished[i]` marks elements that had
-    /// already exited (their `statuses[i]` is real); unfinished elements'
-    /// statuses are not meaningful yet.
+    /// A member job-stopped, by `sig` (20 for `^Z`). `finished[i]` marks
+    /// elements that had already exited (their `statuses[i]` is real);
+    /// unfinished elements' statuses are not meaningful yet.
     Stopped {
+        sig: i32,
         statuses: Vec<i32>,
         finished: Vec<bool>,
     },
@@ -2693,7 +2715,7 @@ fn wait_fg_job_jc(pids: &[i32], job_pgid: u64) -> FgOutcome {
         let rc = unsafe { t_wait_pid_for(-(job_pgid as i32), T_WAIT_UNTRACED, &mut st as *mut i32) };
         if rc > 0 {
             if t_wait_if_stopped(st) {
-                return FgOutcome::Stopped { statuses, finished };
+                return FgOutcome::Stopped { sig: t_wait_stopsig(st), statuses, finished };
             }
             if let Some(i) = pids.iter().position(|&p| p == rc as i32) {
                 if !finished[i] {
@@ -2717,7 +2739,7 @@ fn wait_fg_job_jc(pids: &[i32], job_pgid: u64) -> FgOutcome {
                 let rc2 =
                     unsafe { t_wait_pid_for(pids[i], T_WAIT_UNTRACED, &mut st2 as *mut i32) };
                 if rc2 > 0 && t_wait_if_stopped(st2) {
-                    return FgOutcome::Stopped { statuses, finished };
+                    return FgOutcome::Stopped { sig: t_wait_stopsig(st2), statuses, finished };
                 }
                 // Reaped (unpack) or vanished (0, matching the reap loops).
                 statuses[i] = if rc2 > 0 { status_of_packed(st2) } else { 0 };
@@ -2741,7 +2763,8 @@ fn mode_after_child(env: &Env) -> &'static [u8] {
 /// The jc foreground run around an already-spawned job, which has the terminal
 /// from birth: the stop-aware wait -> terminal back -> what follows a child. A
 /// `resume`d one is given the terminal first, then `SYS_TTY_CONT`. Returns
-/// per-element statuses (a stopped element reports `STATUS_STOPPED`).
+/// per-element statuses (a stopped element reports 128 plus the signal, 148 for
+/// `^Z`, as bash does).
 ///
 /// Table maintenance is folded in, keyed by `existing`:
 ///   - `None` (a job born in the foreground): a STOP registers it in the
@@ -2757,7 +2780,9 @@ fn mode_after_child(env: &Env) -> &'static [u8] {
 /// CHILD's terminal, raw (`PROMPT_MODE`) is the line editor's. A job run from an
 /// accepted line or a note handler finds it cooked already and leaves it so. The
 /// write here is for anything else, and it can overwrite what a child that is already
-/// running has set, which is why nothing relies on it.
+/// running has set, which is why nothing relies on it. A full-screen program that `fg`
+/// brings to the front has the terminal raw, as `exec_external_raw` gives it: written
+/// before the handoff, since the program is not running or not reading until then.
 pub(crate) fn run_foreground_jc(
     env: &mut Env,
     pids: &[i32],
@@ -2770,9 +2795,10 @@ pub(crate) fn run_foreground_jc(
         Some(jc) => jc.own_pgid,
         None => return wait_pids_interruptible(env, pids), // defensive: not jc
     };
-    if !env.line_running {
+    let raw = existing.is_some_and(|spec| env.jobs().is_raw(spec));
+    if raw || !env.line_running {
         if let Some(fd) = env.consctl_fd {
-            console::set_mode(fd, console::CHILD_MODE);
+            console::set_mode(fd, if raw { console::RAW_MODE } else { console::CHILD_MODE });
         }
     }
     // Terminal to the job BEFORE the resume: a continued job must already be
@@ -2791,6 +2817,9 @@ pub(crate) fn run_foreground_jc(
     if let Some(fd) = env.consctl_fd {
         console::set_mode(fd, mode_after_child(env));
     }
+    if raw {
+        console::restore_screen();
+    }
     match out {
         FgOutcome::Done(statuses) => {
             if let Some(spec) = existing {
@@ -2802,6 +2831,7 @@ pub(crate) fn run_foreground_jc(
             statuses
         }
         FgOutcome::Stopped {
+            sig,
             mut statuses,
             finished,
         } => {
@@ -2815,18 +2845,19 @@ pub(crate) fn run_foreground_jc(
                 }
             }
             env.jobs_mut().set_pgid(spec, job_pgid);
-            env.jobs_mut().set_stopped(spec, true);
+            env.jobs_mut().set_stopped(spec, sig);
             let mut line = String::new();
             let _ = write!(
                 &mut line,
-                "\r\n[{}]+  Stopped  {}\r\n",
+                "\r\n[{}]+  {}  {}\r\n",
                 spec,
+                stop_word(sig),
                 env.jobs().cmd_of(spec).unwrap_or("")
             );
             env.emit_line(&line);
             for (i, st) in statuses.iter_mut().enumerate() {
                 if !finished[i] {
-                    *st = STATUS_STOPPED;
+                    *st = 128 + sig;
                 }
             }
             statuses
@@ -3067,6 +3098,28 @@ fn parse_source(env: &mut Env, src: &str) -> EvalResult<Script> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_gets_the_shells_input() {
+        // (job control, a script): the command in front, the one behind, the captured one.
+        for (jc, script, want) in [
+            (false, false, [false, false, false]), // the console, and a harness without fds
+            (true, false, [true, true, false]),
+            (false, true, [true, false, true]),
+        ] {
+            let got = [Place::Front, Place::Behind, Place::Captured]
+                .map(|place| passes_input(jc, script, place));
+            assert_eq!(got, want, "job control {jc}, script {script}");
+        }
+    }
+
+    #[test]
+    fn a_job_is_raw_when_it_is_one_full_screen_program() {
+        let argv = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(is_raw_job(&[argv("prowl")]) && is_raw_job(&[argv("/bin/nora a.txt")]));
+        assert!(!is_raw_job(&[argv("cat prowl")]) && !is_raw_job(&[]));
+        assert!(!is_raw_job(&[argv("cat f"), argv("nora")]));
+    }
 
     #[test]
     fn trim_ascii_ws_strips_both_ends() {

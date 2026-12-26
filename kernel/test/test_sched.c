@@ -87,12 +87,9 @@ void test_sched_dispatch_smoke(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 2u,
         "two ready() calls must produce two runnable");
 
-    // Yield. sched picks ta (head of NORMAL band, vd_t=0). ta runs,
-    // increments counter[0], sched()s. ta's vd_t advanced past the
-    // tree; sched picks tb. tb runs, counter[1]++, sched()s. tb's
-    // vd_t advanced; sched picks boot (now the lowest vd_t in the
-    // tree because ta and tb both had their vd_t advanced past
-    // boot's). Boot resumes here.
+    // Yield. Boot is granted a slice now, behind ta and tb, whose first was granted
+    // at their ready(). ta runs, increments counter[0] and yields, so it is granted
+    // one behind boot; tb does the same. Boot's grant is the oldest: it resumes here.
     sched();
 
     // #92-audit F4: ta and tb are pinned, so ready() placed both here and the
@@ -123,8 +120,8 @@ void test_sched_dispatch_smoke(void) {
 // ---------------------------------------------------------------------------
 //
 // Two CPU-bound threads + boot kthread share the CPU under timer-IRQ-
-// driven preemption. Each tick decrements current's slice; on slice
-// expiry, sched() switches to the next runnable thread. The threads
+// driven preemption. Each tick charges current for what it ran; once its slice is
+// over, sched() switches to the next runnable thread. The threads
 // busy-loop incrementing per-thread counters; boot waits a fixed
 // window then signals exit.
 //
@@ -660,6 +657,9 @@ static bool np_secondaries_in_wfi(void) {
 // masked through the window (no tick: neither its overload kick nor a
 // preemption can run the victim). Without the pull the secondary parks over it
 // and it does not run at all in the window.
+// The victim has run before, as far as the scheduler can tell, and is in the middle
+// of a slice: the move must cost it neither the key nor what is left, nor give it
+// any back. What is left is more than a slice, so no stall of the CPU uses it up.
 void test_sched_idle_park_steals_before_parking(void) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
@@ -674,6 +674,10 @@ void test_sched_idle_park_steals_before_parking(void) {
     struct Thread *t = test_kthread_create(np_victim_thread);
     if (t == NULL) thread_free(b);   // never readied: nothing can be running it
     TEST_ASSERT(t != NULL, "thread_create(victim) failed");
+    const s64 t_key = (s64)timer_now_ns(), t_left = 10ll * 1000 * 1000 * 1000;
+    t->nsched = 1;
+    t->vd_t = t_key;
+    t->slice_remaining = t_left;
 
     // The blocker goes to an idle secondary by push placement and holds it.
     sched_set_notify_enabled(true);
@@ -708,7 +712,15 @@ void test_sched_idle_park_steals_before_parking(void) {
     bool b_done = np_wait_terminal(b, &g_np_b_ran);
     bool t_done = np_wait_terminal(t, &g_np_t_ran);
     if (b_done) thread_free(b);
-    if (t_done) thread_free(t);
+    s64 key = 0, left = 0, ran = 0;
+    if (t_done) {
+        // EXITING is set before the switch that charges it.
+        while (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) { }
+        key = t->vd_t;
+        left = t->slice_remaining;
+        ran = (s64)t->run_ns;
+        thread_free(t);
+    }
 
     TEST_ASSERT(window, "the blocker did not land on a secondary (push placement precondition)");
     TEST_ASSERT(ran_in_window,
@@ -716,6 +728,9 @@ void test_sched_idle_park_steals_before_parking(void) {
         "while the secondary went idle (no steal before the park)");
     TEST_EXPECT_EQ(tcpu, bcpu, "the victim ran on the secondary whose blocker exited (stolen at its park)");
     TEST_ASSERT(b_done && t_done, "a test thread did not reach EXITING within budget (cleanup precondition)");
+    TEST_EXPECT_EQ(key, t_key, "the stolen thread kept its place");
+    TEST_ASSERT(ran > 0, "premise: it was charged for its run");
+    TEST_EXPECT_EQ(left, t_left - ran, "and its slice: only what it ran came off");
 }
 
 // =============================================================================
@@ -1544,7 +1559,7 @@ void test_sched_a_waking_peer_steals_only_an_unpinned_thread(void) {
 //   park's re-check and sched_yield_hint ask whether anything is queued at all,
 //   and must count a pinned thread. Assert: nothing queued -> neither; a pinned
 //   NORMAL thread alone -> queued, not surplus; an unpinned thread readied behind
-//   it (fresh threads tie on vd_t and insert_sorted keeps a tie in order) ->
+//   it (its slice is granted later, so it sorts behind) ->
 //   surplus, so the look goes past the head; a band-IDLE thread -> neither (the
 //   per-CPU idle + best-effort IDLE work are never a cross-CPU kick reason).
 //   Each look runs with IRQs masked, so no tick on this CPU runs a queued
@@ -1652,8 +1667,7 @@ void test_sched_yield_fast_path_no_work(void) {
 
     // A band-IDLE occupant is not competition either. Masked across the
     // place->peek->remove triplet so a slice-expiry preempt cannot dispatch
-    // the queued thread mid-window (the RW-2 R2-F1 pattern from
-    // ready_on_clamps_stale_vd below; the peek itself never sched()s here).
+    // the queued thread mid-window (the peek itself never sched()s here).
     struct Thread *idle_band = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(idle_band != NULL, "thread_create failed");
     idle_band->band = SCHED_BAND_IDLE;
@@ -1709,52 +1723,39 @@ void test_sched_yield_dispatches_queued_work(void) {
         "tree empty after thread_free");
 }
 
-// scheduler.ready_on_clamps_stale_vd  (RW-2 2A-F1)
-//   A thread carries its vd_t from its last yield on whatever CPU it last ran
-//   on; each CPU's vd_counter is an independent clock. A cross-CPU wake must
-//   CLAMP the (possibly stale, foreign-clock) key to THIS CPU's clock, else a
-//   high stale key tails the thread behind every fresh local yielder ->
-//   starvation (the I-17 / ARCH §8.2 "reinsert at current virtual time"
-//   violation). Pre-fix ready_on inserted the stale key verbatim.
-void test_sched_ready_on_clamps_stale_vd(void) {
-    const s64 STALE = (s64)1 << 40;   // far above any real test-time vd_counter
+// scheduler.ready_on_keeps_a_granted_key
+//   Queueing decides no thread's place but a new one's. A thread that has never
+//   run is granted its slice here, whole and keyed by the time, whatever its fields
+//   held; one that has run keeps its key and what is left of its slice, or a sleep
+//   would refill it. (A key used to be a count kept by each CPU, and one from a
+//   fast CPU's put a thread behind every other here: RW-2 2A-F1.) IRQs stay masked
+//   from each placement to its removal, so this CPU dispatches neither.
+void test_sched_ready_on_keeps_a_granted_key(void) {
     unsigned self = smp_cpu_idx_self();
-
-    // A stale-HIGH key (as if minted by a fast foreign clock) is clamped down
-    // to this CPU's vd_counter -- below STALE, and non-negative.
     struct Thread *t = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(t != NULL, "thread_create failed");
-    TEST_EXPECT_EQ(t->state, THREAD_RUNNABLE, "fresh thread RUNNABLE");
-    t->vd_t = STALE;
-    ready_on(self, t);
-    TEST_ASSERT(t->vd_t < STALE,
-        "ready_on clamped a stale-high vd_t to this CPU's clock (pre-fix: verbatim)");
-    TEST_ASSERT(t->vd_t >= 0, "clamped vd_t is sane");
-    (void)sched_claim_for_test(t);
-    thread_free(t);
-
-    // A key already at/below the clock is NOT bumped -- the clamp neither
-    // penalizes (no back-of-queue fresh key) nor credits; it preserves the
-    // benign same-CPU "brief sleeper wakes near the front" behavior.
-    struct Thread *t2 = sched_test_kthread(sched_test_thread_a);
-    TEST_ASSERT(t2 != NULL, "thread_create t2 failed");
-    t2->vd_t = 0;
-    // RW-2 R2-F1: t2's key 0 is the band HEAD on the LIVE boot CPU; a
-    // slice-expiry preemption in the place->capture->remove window would
-    // dispatch t2 (lowest vd_t), which yields + re-keys -> a host-timing
-    // false-red on the EQ below. Mask IRQs across the triplet (the sibling
-    // cross-CPU test instead targets a PARKED peer; self-target needs the
-    // mask). spin_lock_irqsave(NULL) is the "IRQ-mask only" primitive; ready_on
-    // / sched_claim_for_test nest their own cs->lock save/restore, staying
-    // masked. (The STALE half above needs no mask: its clamped key == vd_counter
-    // sorts at the TAIL, never dispatched.)
+    t->vd_t = (s64)1 << 62;
+    t->slice_remaining = 1;
     irq_state_t s = spin_lock_irqsave(NULL);
-    ready_on(self, t2);
-    s64 t2_vd = t2->vd_t;
-    (void)sched_claim_for_test(t2);
+    s64 before = (s64)timer_now_ns();
+    ready_on(self, t);
+    s64 after = (s64)timer_now_ns();
+    s64 new_key = t->vd_t, new_slice = t->slice_remaining;
+    (void)sched_claim_for_test(t);
+
+    t->nsched = 1;               // as if it had run, here, and slept
+    t->last_cpu = (u16)self;
+    t->vd_t = 12345;
+    t->slice_remaining = 777;
+    ready_on(self, t);
+    s64 old_key = t->vd_t, old_slice = t->slice_remaining;
+    (void)sched_claim_for_test(t);
     spin_unlock_irqrestore(NULL, s);
-    TEST_EXPECT_EQ(t2_vd, (s64)0, "vd_t already at/below the clock is unchanged");
-    thread_free(t2);
+    thread_free(t);
+    TEST_ASSERT(new_key >= before && new_key <= after, "a new thread's key is the time it was queued");
+    TEST_EXPECT_EQ(new_slice, (s64)THREAD_SLICE_NS, "and its slice is whole");
+    TEST_EXPECT_EQ(old_key, (s64)12345, "one that has run keeps its key");
+    TEST_EXPECT_EQ(old_slice, (s64)777, "and what is left of its slice");
 }
 
 // scheduler.wake_preempts_policy  (RW-11 SA-1b)
@@ -1862,28 +1863,42 @@ void test_spinlock_preempt_count_balance(void) {
     spin_lock_t a = SPIN_LOCK_INIT;
     spin_lock_t b = SPIN_LOCK_INIT;
 
+    // Read under the locks and judged behind them: an assertion returns.
     spin_lock(&a);
-    TEST_EXPECT_EQ(me->preempt_count, base + 1u, "spin_lock increments");
-    TEST_EXPECT_EQ(spin_trylock(&b), true, "trylock acquires a free lock");
-    TEST_EXPECT_EQ(me->preempt_count, base + 2u, "trylock-success increments");
-    TEST_EXPECT_EQ(spin_trylock(&b), false, "trylock on a held lock fails");
-    TEST_EXPECT_EQ(me->preempt_count, base + 2u, "trylock-failure is balanced");
-    spin_unlock(&b);
-    TEST_EXPECT_EQ(me->preempt_count, base + 1u, "spin_unlock decrements");
+    u32  lock    = me->preempt_count;
+    bool took    = spin_trylock(&b);
+    u32  taken   = me->preempt_count;
+    bool again   = spin_trylock(&b);
+    u32  refused = me->preempt_count;
+    if (took) spin_unlock(&b);
+    u32  unlock  = me->preempt_count;
 
     irq_state_t s1 = spin_lock_irqsave(&b);
-    TEST_EXPECT_EQ(me->preempt_count, base + 2u, "irqsave-with-lock increments");
+    u32  save    = me->preempt_count;
     spin_unlock_irqrestore(&b, s1);
-    TEST_EXPECT_EQ(me->preempt_count, base + 1u, "irqrestore-with-lock decrements");
+    u32  restore = me->preempt_count;
 
     spin_lock_raw(&b);
-    TEST_EXPECT_EQ(me->preempt_count, base + 1u, "raw lock does NOT count");
+    u32  raw     = me->preempt_count;
     spin_unlock_raw(&b);
-    TEST_EXPECT_EQ(me->preempt_count, base + 1u, "raw unlock does NOT count");
+    u32  unraw   = me->preempt_count;
 
     spin_unlock(&a);
-    TEST_EXPECT_EQ(me->preempt_count, base, "balanced at exit");
+    u32  end     = me->preempt_count;
+    me->preempt_count = base;
     spin_unlock_irqrestore(NULL, s0);
+
+    TEST_EXPECT_EQ(lock, base + 1u, "spin_lock increments");
+    TEST_EXPECT_EQ(took, true, "trylock acquires a free lock");
+    TEST_EXPECT_EQ(taken, base + 2u, "trylock-success increments");
+    TEST_EXPECT_EQ(again, false, "trylock on a held lock fails");
+    TEST_EXPECT_EQ(refused, base + 2u, "trylock-failure is balanced");
+    TEST_EXPECT_EQ(unlock, base + 1u, "spin_unlock decrements");
+    TEST_EXPECT_EQ(save, base + 2u, "irqsave-with-lock increments");
+    TEST_EXPECT_EQ(restore, base + 1u, "irqrestore-with-lock decrements");
+    TEST_EXPECT_EQ(raw, base + 1u, "raw lock does NOT count");
+    TEST_EXPECT_EQ(unraw, base + 1u, "raw unlock does NOT count");
+    TEST_EXPECT_EQ(end, base, "balanced at exit");
 }
 
 // scheduler.preempt_gate_defers_while_locked -- the #360 gate regression.

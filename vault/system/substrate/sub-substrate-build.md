@@ -61,6 +61,11 @@ form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
 an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
 rather than copied).
 
+## The scenario chord check (2026-12-26)
+
+`tools/check-scenario-chords.py` runs right after the expect form check, fatal, its self-test
+first: a scenario may press only a chord that is bound ([[sub-substrate-interactive]]).
+
 ## The kernel stack check (2026-12-25)
 
 `tools/check-kernel-stack.py`, after the deferring-lock helper check: `--self-test`, then `--elf`
@@ -361,6 +366,11 @@ can refuse a session pool before it boots one. `GLQUAKE` and `VIRGLPROVE`
 arrived the same day: `stage_clade` stages `tyr-glquake` and `virgl-prove` only
 when `build/clade/gl` holds them, so `CLADE` (verified by `clang++`) does not
 imply either.
+
+`vkquake` and `thylacine-vk-sdl-prove` come prebuilt from `build/clade/gl` too. `prebuilt_window_pays` stages one only
+if its window client names who pays for its pixels (2026-12-25), since tapestryd refuses a window that nobody pays
+for; the build says which it left out. It looks for the word ` fund=` as a string of its own: Mesa's, for
+buffers, is part of a format string, and is in a program whose window client is old.
 
 The lever selects a kernel, never a ramfs. `build/ramfs.cpio` is shared by every
 kernel dir, so its contents cannot differ by image. The bridge's EL0 probe,
@@ -793,7 +803,8 @@ Raider fixture stages. Emulator opt-out also skips its game data. Missing
 external C++ tooling is announced as a skipped build, not emulator coverage.
 View, Gallery, Manual, Nocturne and their probes are curated into the native
 ramfs binary list. Under either Halcyon lever (`THYLACINE_HALCYON` or
-`THYLACINE_HALCYON_SESSION`) the pool also carries the inline-media fixtures
+`THYLACINE_HALCYON_SESSION`), and in a build that names a profile
+(`THYLACINE_HALCYON_PROFILE`), the pool also carries the inline-media fixtures
 from `usr/view/testdata`, each readback-verified: `/test.png` and `/test.jpg`
 (the 640x400 witness card) and, since 2026-09-29, `/test-large.png` (the same
 card at 2048x1536, which a pane shows only after `view` reduces it to the

@@ -28,6 +28,7 @@
 #ifndef THYLACINE_HANDLE_H
 #define THYLACINE_HANDLE_H
 
+#include <thylacine/retain.h>
 #include <thylacine/spinlock.h>     // #844: per-Proc handle-table lock
 #include <thylacine/types.h>
 
@@ -62,14 +63,15 @@ enum kobj_kind {
     KOBJ_LOOM       = 10,   // a Loom ring (KObj_Loom), non-transferable (Loom-2a)
     KOBJ_PCI        = 11,   // a claimed VirtIO-PCI function (KObj_PCI), hardware, non-transferable (pci-1b)
     KOBJ_ACCOUNT    = 12,   // control of a memory account (MM-1c), non-transferable
-    KOBJ_KIND_COUNT = 13,
+    KOBJ_ACCOUNT_WATCH = 13, // a reader of the holder's own account, non-transferable
+    KOBJ_KIND_COUNT = 14,
 };
 
 // _Static_assert pins KIND_COUNT — adding a new kind requires bumping
 // this constant + extending the transferable/hw/srv/loom/account masks below +
 // reviewing every switch over kobj_kind in the kernel (per ARCH §18.3 typed
 // transferability).
-_Static_assert(KOBJ_KIND_COUNT == 13,
+_Static_assert(KOBJ_KIND_COUNT == 14,
                "kobj_kind drift: when adding a new kind, update "
                "KOBJ_KIND_TRANSFERABLE_MASK / KOBJ_KIND_HW_MASK / "
                "KOBJ_KIND_SRV_MASK / KOBJ_KIND_LOOM_MASK / "
@@ -117,8 +119,9 @@ _Static_assert(KOBJ_KIND_COUNT == 13,
 // MM-1c: KObj_Account is non-transferable + non-hardware, a fifth partition, so a
 // budget's control stays with the Proc that subdivided it and authority can only narrow
 // down the Proc tree (operator vote 58). docs/SHARED-MEMORY-ACCOUNTING.md section 13.
+// A watch is in it too: it reads its holder's own account, which another Proc's is not.
 #define KOBJ_KIND_ACCOUNT_MASK \
-    (1u << KOBJ_ACCOUNT)
+    ((1u << KOBJ_ACCOUNT) | (1u << KOBJ_ACCOUNT_WATCH))
 
 _Static_assert((KOBJ_KIND_TRANSFERABLE_MASK & KOBJ_KIND_HW_MASK) == 0,
                "transferable + hw kind masks must be disjoint");
@@ -161,7 +164,7 @@ struct Handle {
     u32               magic;       // HANDLE_MAGIC; 0 means free slot
     // A live slot's ring: the slots of its table that name the same object. It
     // holds every such slot when obj is a file with memory to count
-    // (Dev.held_pages), so one alone in its ring is the last that pays for it;
+    // (Dev.held), so one alone in its ring is the last that pays for it;
     // for any other object, only the slots duplicated from each other. Means
     // nothing in a snapshot.
     u16               next;
@@ -213,6 +216,7 @@ struct HandleBlock {
     // handle (Dev.read_now); every other file's is its Spoor's CNONBLOCK, and the bit
     // is clear here.
     u64           nowait[HANDLE_BLOCK_SLOTS / 64];
+    u64           seen[HANDLE_BLOCK_SLOTS / 64];     // of a walk by rings; else clear
     // Live and reserved slots, so a search passes a full block and a walk an
     // empty one without reading it.
     u32           taken;
@@ -289,7 +293,7 @@ struct HandleTable {
     // (lock_sync_table).
     struct lock_walk *walks;
     // Pages the Proc pays for in the files that its slots or its own waiting offers
-    // name (Dev.held_pages), each file once however many do (I-32). It is here and
+    // name (Dev.held), each file once however many do (I-32). It is here and
     // not on the address space because exec replaces that and keeps the table. A
     // file's pages stay in the count until the release that gives them back is over,
     // and are in it before they are allocated (handle_held_reserve), so it can run
@@ -307,6 +311,12 @@ struct HandleTable {
 #ifdef KERNEL_TESTS
     u32           test_limit;    // non-zero: this table's limit in place of the Proc's
 #endif
+    // Whom the table's retention claims are on (retain.h): the Proc's account, written once,
+    // with the first claim. There is a claim for each DMA buffer's slot, and one for each
+    // file with memory that the slots or the offers in `offered` name. A claim keeps the
+    // account alive, so a table that has one may read this after its Proc has gone, and
+    // one that has none may not.
+    struct MemoryAccount *account;
     struct HandleBlock  *first;  // numbers below HANDLE_BLOCK_SLOTS: there until the Proc is done
     struct HandleBlock **dir;    // blocks 1 and up; NULL until there is one, then set for good
     struct offered      *offered[HANDLE_OFFERED_BUCKETS];
@@ -340,6 +350,10 @@ void handle_table_unlock(struct HandleTable *t);
 const struct Handle *handle_slot_locked(const struct HandleTable *t, hidx_t h);
 // `pages` that no slot and no offer of t names any more have been given back.
 void handle_held_gone(struct HandleTable *t, u32 pages);
+// t's claim on obj, named to be settled once what it was for has gone (retain.h). The
+// caller holds obj, and t names it still or did until now.
+struct retain_claim handle_claim_name(const struct HandleTable *t, enum kobj_kind kind,
+                                      void *obj);
 
 // Allocate a handle in p's table.
 //
@@ -353,9 +367,9 @@ void handle_held_gone(struct HandleTable *t, u32 pages);
 //
 // Returns the slot index on success, -T_E_MFILE when the Proc is at its limit,
 // -T_E_NOMEM when the table must grow and no page is left or the Proc may not
-// hold the file's memory (Dev.held_pages, proc_held_limit) -- every caller passes
-// both up: operator vote M75 -- and -1 on a validation failure, which only a
-// kernel caller's bug reaches.
+// hold the file's memory (Dev.held, proc_held_limit) or there is no room to claim it
+// (retain.h) -- every caller passes both up: operator vote M75 -- and -1 on a validation
+// failure, which only a kernel caller's bug reaches.
 //
 // May allocate, as every call that can take a new number may: call with no
 // spinlock held. A caller that must publish under a lock takes the number first
@@ -379,7 +393,8 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 // kernel bug and extincts. handle_install_reserved_files takes such files, a
 // group at a time: all are installed in one hold, or -T_E_NOMEM, with every
 // reservation and every reference still the caller's. `paid` of their pages are in
-// the count already, by handle_held_reserve, and still are after a refusal.
+// the count already, by handle_held_reserve, and still are after a refusal. It takes
+// the table's claims on them, so it may allocate, as handle_alloc may.
 // handle_dup_into_reserved fills it with a dup of `src` under handle_dup_posix's
 // rules; handle_dup_posix_checked's negative errno, with the reservation kept,
 // when src is not live or may not be duplicated. handle_unreserve returns an
@@ -387,6 +402,14 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 hidx_t handle_reserve(struct Proc *p, hidx_t from);
 void   handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
                                rights_t rights, void *obj, bool cloexec);
+// The same for an object that a slot has a claim on (retain.h; a DMA buffer), which the caller
+// took with handle_claim before its locks: false for want of memory, or of room under a limit
+// of p's account or one above it. handle_unclaim gives it back, and reads the object for it, so only while the caller still holds a reference. A
+// caller that lets the object go names the claim first and settles it after (retain.h).
+bool   handle_claim(struct Proc *p, enum kobj_kind kind, void *obj);
+void   handle_unclaim(struct Proc *p, enum kobj_kind kind, void *obj);
+void   handle_install_claimed(struct Proc *p, hidx_t h, enum kobj_kind kind,
+                              rights_t rights, void *obj);
 // One file, fresh or not, into a reserved slot. 0, or -T_E_NOMEM with the slot still
 // reserved when p may not hold the file's memory (proc_held_limit): an open's own.
 int    handle_install_reserved_file(struct Proc *p, hidx_t h, rights_t rights,
@@ -396,6 +419,7 @@ struct handle_file {
     rights_t      rights;
     struct Spoor *c;
 };
+#define HANDLE_RESERVED_FILES_MAX 4
 int    handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
                                      u32 n, bool cloexec, u32 paid);
 // A claim's files: g->f[0, n) go to the n lowest free numbers of p's table, which the
@@ -403,13 +427,16 @@ int    handle_install_reserved_files(struct Proc *p, const struct handle_file *f
 // -T_E_MFILE / -T_E_NOMEM with nothing installed. A file may be listed twice. The
 // table is walked once, whatever n is; the rest of `g` is room for that.
 // -T_E_AGAIN when the table must grow first: the caller drops its locks, calls
-// handle_group_grow (0 or -T_E_NOMEM), and looks at everything again.
+// handle_group_grow (0 or -T_E_NOMEM), and looks at everything again. The caller took
+// a claim on each file first (retain.h): on 0 the table keeps those that enters[] says,
+// each a file it had none on, and the rest are the caller's to settle.
 #define HANDLE_GROUP_MAX 256
 struct handle_group {
     struct handle_file f[HANDLE_GROUP_MAX];
     hidx_t             peer[HANDLE_GROUP_MAX];      // a slot that names f[i].c already
     u16                seat[2 * HANDLE_GROUP_MAX];  // files by address: the first that
                                                     // is c, plus one
+    bool               enters[HANDLE_GROUP_MAX];
     u32                need;                        // the block to make, after -T_E_AGAIN
 };
 int    handle_install_group_locked(struct Proc *p, struct handle_group *g, u32 n,
@@ -423,11 +450,11 @@ void   handle_unreserve(struct Proc *p, hidx_t h);
 int    handle_held_reserve(struct Proc *p, u32 pages);
 void   handle_held_unreserve(struct Proc *p, u32 pages);
 // Gives memory to a file that is open already and had none, `pages` of it reserved
-// as above. `give` does it, under the table lock, so that Dev.held_pages answers
-// `pages` from there on; its refusal is passed up. Only while every descriptor of c
-// is a slot of p's table: another process holding c would not have been counted.
-// 0, with the reservation now the file's; -T_E_BADF when no slot names c;
-// -T_E_BUSY when somebody else's descriptor does.
+// as above and claimed by the caller for p's account. `give` does it, under the table
+// lock, so that Dev.held answers `pages` from there on; its refusal is passed up. Only
+// while every descriptor of c is a slot of p's table: another process holding c would
+// not have been counted. 0, with the reservation and the claim now the table's;
+// -T_E_BADF when no slot names c; -T_E_BUSY when somebody else's descriptor does.
 int    handle_held_give(struct Proc *p, struct Spoor *c, u32 pages,
                         int (*give)(struct Spoor *c, void *arg), void *arg);
 #ifdef KERNEL_TESTS
@@ -611,7 +638,9 @@ hidx_t handle_dup(struct Proc *p, hidx_t h, rights_t new_rights);
 //
 // Returns the number of slots copied (a diagnostic, and what the regression
 // tests assert on), or -T_E_NOMEM when the child's table cannot be made as large
-// as the parent's: nothing is copied then, and the hook has not run.
+// as the parent's (nothing is copied then, and the hook has not run) or there is no
+// room for the child's claims on its files (retain.h; the slots are filled then, and
+// the hook has run). Either way the child is only good for freeing.
 int handle_table_copy_into(struct Proc *dst, struct Proc *src);
 #endif // KERNEL_TESTS
 
@@ -640,7 +669,8 @@ struct handle_endowment {
 // Installs them in the empty table of a Proc that nobody can reach yet, so that the
 // child counts them from birth and no file is ever on its way. All or none: 0; -1 for
 // a number that names no open file; -T_E_OPNOTSUPP for a file that dup and fork refuse;
-// -T_E_NOMEM past the limit.
+// -T_E_NOMEM past the limit, or with no room for the child's claims on them (retain.h),
+// when the child has them and is only good for freeing.
 int handle_table_endow(struct Proc *child, const struct handle_endowment *e);
 
 #ifdef KERNEL_TESTS

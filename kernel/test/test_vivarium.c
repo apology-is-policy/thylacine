@@ -2384,6 +2384,8 @@ void test_vivarium_signal_map(void) {
                 "SIGWINCH -> tty:winch");
     TEST_ASSERT(viv_signal_note(VIV_SIGTSTP)  == VIV_SIGNOTE_TTY_SUSP,
                 "SIGTSTP -> tty:susp");
+    TEST_ASSERT(viv_signal_note(VIV_SIGTTIN)  == VIV_SIGNOTE_TTY_TTIN,
+                "SIGTTIN -> tty:ttin");
     TEST_ASSERT(viv_signal_note(VIV_SIGCONT)  == VIV_SIGNOTE_TTY_CONT,
                 "SIGCONT -> tty:cont");
 
@@ -2636,6 +2638,7 @@ void test_vivarium_signal_exclusivity(void) {
     TEST_ASSERT(viv_signal_owns_note_exclusively(VIV_SIGQUIT),  "SIGQUIT");
     TEST_ASSERT(viv_signal_owns_note_exclusively(VIV_SIGWINCH), "SIGWINCH");
     TEST_ASSERT(viv_signal_owns_note_exclusively(VIV_SIGTSTP),  "SIGTSTP");
+    TEST_ASSERT(viv_signal_owns_note_exclusively(VIV_SIGTTIN),  "SIGTTIN");
     TEST_ASSERT(viv_signal_owns_note_exclusively(VIV_SIGCONT),  "SIGCONT");
 
     // The tty family shares ONE MASK BIT but five distinct NAMES, so each still
@@ -2676,6 +2679,7 @@ void test_vivarium_signote_deliverable(void) {
     TEST_ASSERT(viv_signote_is_deliverable(VIV_SIGNOTE_TTY_QUIT),   "tty:quit");
     TEST_ASSERT(viv_signote_is_deliverable(VIV_SIGNOTE_TTY_WINCH),  "tty:winch");
     TEST_ASSERT(viv_signote_is_deliverable(VIV_SIGNOTE_TTY_SUSP),   "tty:susp");
+    TEST_ASSERT(viv_signote_is_deliverable(VIV_SIGNOTE_TTY_TTIN),   "tty:ttin");
     TEST_ASSERT(viv_signote_is_deliverable(VIV_SIGNOTE_TTY_CONT),   "tty:cont");
 
     // The snare family is NOT in g_known_notes. A SIGSEGV handler could never
@@ -2719,6 +2723,7 @@ void test_vivarium_kill_decide(void) {
     TEST_ASSERT(kd_is(VIV_SIGQUIT,  VIV_KILL_REFUSE, NULL), "SIGQUIT refused");
     TEST_ASSERT(kd_is(VIV_SIGWINCH, VIV_KILL_REFUSE, NULL), "SIGWINCH refused");
     TEST_ASSERT(kd_is(VIV_SIGTSTP,  VIV_KILL_REFUSE, NULL), "SIGTSTP refused");
+    TEST_ASSERT(kd_is(VIV_SIGTTIN,  VIV_KILL_REFUSE, NULL), "SIGTTIN refused");
     TEST_ASSERT(kd_is(VIV_SIGCONT,  VIV_KILL_REFUSE, NULL), "SIGCONT refused");
     TEST_ASSERT(kd_is(VIV_SIGSTOP,  VIV_KILL_REFUSE, NULL), "SIGSTOP refused");
     TEST_ASSERT(kd_is(14,           VIV_KILL_REFUSE, NULL), "SIGALRM refused");
@@ -2745,6 +2750,7 @@ void test_vivarium_sigtab(void) {
         { VIV_SIGQUIT,  NOTE_NAME_TTY_QUIT   },
         { VIV_SIGWINCH, NOTE_NAME_TTY_WINCH  },
         { VIV_SIGTSTP,  NOTE_NAME_TTY_SUSP   },
+        { VIV_SIGTTIN,  NOTE_NAME_TTY_TTIN   },
         { VIV_SIGCONT,  NOTE_NAME_TTY_CONT   },
     };
     for (u32 i = 0; i < sizeof(rt) / sizeof(rt[0]); i++) {
@@ -2871,8 +2877,8 @@ void test_vivarium_notemask_to_sigset(void) {
     TEST_ASSERT(viv_notemask_to_sigset(1ULL << 9, &m) == (1ULL << (VIV_SIGUSR2 - 1)),
                 "the usr2 bit reports exactly SIGUSR2");
 
-    // THE HONEST OVER-REPORT. One tty bit blocks five signals, so reading the
-    // mask back names all five. Showing the guest the tidy answer it asked for
+    // THE HONEST OVER-REPORT. One tty bit blocks six signals, so reading the
+    // mask back names all six. Showing the guest the tidy answer it asked for
     // while blocking wider is the lie this avoids.
     u64 tty = viv_notemask_to_sigset(1ULL << 5, &m);
     TEST_ASSERT(tty & (1ULL << (VIV_SIGWINCH - 1)), "SIGWINCH reported");
@@ -2880,6 +2886,7 @@ void test_vivarium_notemask_to_sigset(void) {
                 "SIGHUP reported too -- blocking SIGWINCH really does block it");
     TEST_ASSERT(tty & (1ULL << (VIV_SIGQUIT - 1)), "SIGQUIT reported");
     TEST_ASSERT(tty & (1ULL << (VIV_SIGTSTP - 1)), "SIGTSTP reported");
+    TEST_ASSERT(tty & (1ULL << (VIV_SIGTTIN - 1)), "SIGTTIN reported");
     TEST_ASSERT(tty & (1ULL << (VIV_SIGCONT - 1)), "SIGCONT reported");
     TEST_ASSERT((tty & (1ULL << (VIV_SIGPIPE - 1))) == 0,
                 "and nothing outside the family");
@@ -2957,6 +2964,7 @@ void test_vivarium_signote_reverse(void) {
     // discard a job-control signal; the kernel NDFLT-stop arm is task #15.
     TEST_ASSERT(!viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_SUSP),
                 "SIGTSTP defaults to STOP, which is not 'ignore'");
+    TEST_ASSERT(!viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_TTIN), "nor is SIGTTIN's");
 }
 
 // -----------------------------------------------------------------------------
@@ -4952,24 +4960,24 @@ void test_vivarium_sigtab_fork_exec_rule(void) {
     // the table; a reset that stopped one entry short, or zeroed the gate
     // field alone, passed everything above. Both arms: reset_caught must clear
     // a caught COUNT-1 row completely; reset must leave NO byte standing.
-    _Static_assert(VIV_SIGNOTE_THREADINT + 1u == VIV_SIGNOTE_COUNT,
+    _Static_assert(VIV_SIGNOTE_TTY_TTIN + 1u == VIV_SIGNOTE_COUNT,
                    "the last-entry seed must sit at COUNT-1");
     struct viv_ksigaction lst = { .handler = 0x400200ull, .flags = 0x10000000ull,
                                   .restorer = 0x400300ull, .mask = 0x4ull };
-    (void)viv_sigtab_set(tab, VIV_SIGNOTE_THREADINT, &lst);
-    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_THREADINT, &got)
+    (void)viv_sigtab_set(tab, VIV_SIGNOTE_TTY_TTIN, &lst);
+    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_TTY_TTIN, &got)
                 && got.flags == 0x10000000ull && got.restorer == 0x400300ull
                 && got.mask == 0x4ull,
                 "F5 pre: the COUNT-1 row is a live handler with every field set");
     viv_sigtab_reset_caught(tab);
-    TEST_ASSERT(tab->act[(u32)VIV_SIGNOTE_THREADINT].handler == VIV_SIG_DFL
-                && tab->act[(u32)VIV_SIGNOTE_THREADINT].flags == 0
-                && tab->act[(u32)VIV_SIGNOTE_THREADINT].restorer == 0
-                && tab->act[(u32)VIV_SIGNOTE_THREADINT].mask == 0,
+    TEST_ASSERT(tab->act[(u32)VIV_SIGNOTE_TTY_TTIN].handler == VIV_SIG_DFL
+                && tab->act[(u32)VIV_SIGNOTE_TTY_TTIN].flags == 0
+                && tab->act[(u32)VIV_SIGNOTE_TTY_TTIN].restorer == 0
+                && tab->act[(u32)VIV_SIGNOTE_TTY_TTIN].mask == 0,
                 "F5: reset_caught reaches the LAST entry and clears all four fields");
     TEST_ASSERT(viv_sigtab_note_ignored(tab, VIV_SIGNOTE_PIPE),
                 "F5: ...and still keeps SIG_IGN");
-    (void)viv_sigtab_set(tab, VIV_SIGNOTE_THREADINT, &lst);      // re-arm for the full reset
+    (void)viv_sigtab_set(tab, VIV_SIGNOTE_TTY_TTIN, &lst);      // re-arm for the full reset
     viv_sigtab_reset(tab);
     {
         const u8 *raw = (const u8 *)tab;

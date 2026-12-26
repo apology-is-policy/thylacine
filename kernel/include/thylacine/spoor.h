@@ -200,6 +200,7 @@ struct union_list {
     struct union_member m[];   // (opened, walkable) per member, declared order
 };
 
+struct retain_unit;
 struct union_snap {
     struct Spoor *point;       // UM-8c (F5): the ref-held UNION MOUNT POINT this
                                // snapshot was taken at. Lets an fd-relative
@@ -212,6 +213,7 @@ struct union_snap {
     struct union_list *list;   // NULL in a POINT-ONLY snapshot (an O_PATH union base,
                                // R2-F2) and after the last descriptor
     u32           pages;       // what the list costs who names the handle; fixed with it
+    struct retain_unit *retain;  // the claims on those pages (retain.h)
 };
 
 // What a list of n members costs, in pages: its array, and two Spoors a member.

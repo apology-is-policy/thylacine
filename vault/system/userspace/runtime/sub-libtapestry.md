@@ -9,6 +9,9 @@ code:
   - usr/lib/libtapestry/src/lib.rs
   - usr/lib/libtapestry/src/ring.rs
   - usr/lib/libtapestry/src/admission.rs
+  - usr/lib/libtapestry/src/relief.rs
+  - usr/lib/libtapestry/src/offers.rs
+  - usr/lib/libtapestry/src/window.rs
   - usr/lib/libtapestry/Cargo.toml
 audit: hard
 guarded-by: []
@@ -18,7 +21,7 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-12-22
+updated: 2026-12-26
 ---
 ## The re-attach's pace (December 15, M86 d)
 
@@ -55,6 +58,36 @@ compositor gives, gets 25 tries 200 ms apart. Host tests:
 tree's `ctl` to read, which a dead session fails and a living one that refused
 the verb does not.
 
+## A program with one window that gives its pixels back (2026-12-25)
+
+`window::Window` is a fullscreen storage surface (TAPESTRY-STORAGE) on a private SQPOLL ring, with the answer to a
+refusal (SHARED-MEMORY-ACCOUNTING section 19) in it. It is made at one pixel, as a session's rebuilt tile is, and comes to its pane's size in the first `turn()`: made at the
+display's size it would need more than its pane does, and that refusal would be final. `turn()` waits and takes the compositor's offers itself. It hands out
+`Paint` (the whole window, at the size it has now; never the one pixel, `paintable`), `Dark(why)` once when the user is to be told that it has nothing to show, and
+every other event. While it waits for another size with a picture at the old one, `Dark` is not said. `follows` decides which: a stale offer and pixels given back are nothing to the program; a size refused for
+memory leaves the old pixels, which want the paint all the same; a resume that failed for good leaves it dark until it is
+shown anew; a size that failed for good ends it, as `handle_configure`'s error did. The ring is SQPOLL because the waits between
+two looks at the account have an end, and a plain ring's reads are driven only inside a wait that has none. Its pixels leave the account what
+a session's tile leaves (`Keep::on`, read again with each size since the display may be another): a program of a session is on the session's account, and one that took the last of the room
+would have the kernel end the session at the next page it touches.
+
+A window holds no other pixels whose going would begin its looks again. So `Relief::came` begins them for every `CONFIGURE` that a waiting pane takes note of, also at the size
+it has: the compositor sends those when a pane beside it went. What the last try read stays, so another try needs news of the account.
+
+After its eight quick looks a pane that waits is looked for once in two seconds (`SLOW_PAUSE_NS`), as long as it waits: another program may give memory back, and
+nothing says so while the account's level stays the same. `deadline` is the next look of either kind, and `soon` the next quick one: an owner that gives up what cannot be had
+does so when that is None. `eased` begins the quick ones again for a word from outside.
+
+`relief::Watch` is a watch on the program's own account (`ACCOUNT_WATCH`, [[abi-memory-account]]), to be polled for reading. `news` reads it and has `Level` say what a change
+asks for: `Short` when the level rose, unless it said so less than 10 s ago (`AGAIN_NS`), and `Eased` when it fell. The session has one; `Window` has none, since it has no caches.
+`figures` is the query's room for the class pixels are charged to (version 3's `room`), and not worked out from its limit any more.
+
+`relief::Relief` (when to ask again for what was refused) and `offers::answer` (what an answer to an offer comes to) are halcyond's
+session's too, which has a pane for each tile ([[sub-halcyond]] says how it uses them). They came from there and are pure.
+Host tests: `relief::tests`, `offers::tests`, `window::tests`. `Window` itself ran as `gallery`'s in
+`ls-halcyon-under-pressure.exp` on the Pi (2026-12-26): its pixels are given back while it is hidden, and it has them again
+under a limit, once there is room.
+
 ## Compositor gone, and the re-attach (December 15, vote M98)
 
 `TapError::Gone` says the compositor is gone; `Closed` keeps saying that the
@@ -83,7 +116,7 @@ request the thread has not taken yet, so the ENTER comes back with a completion
 routed as ever (`settle`, the pump's reaping half). `EventRing::alive()` is
 the same question for a client about to act on the failure of a call it made
 on the session root itself (halcyond's rebuild). `Busy`, the compositor's own
-answer, and `Full`, this library's refusal, stay as they are and reap nothing.
+answer, `Full`, this library's refusal, and `NoRoom`, the one's or the other's, stay as they are and reap nothing.
 The seat, admission and ordered channels keep their own errors.
 
 `EventRing::connect_within(within_ms, flags)` re-attaches: it opens
@@ -97,7 +130,7 @@ keeper's horizon ([[sub-libdriver-discovery]]), pinned to libdriver's
 guest build does not link libdriver. Dropping every `Surface` of the old ring
 before the kernel's orphan reaper runs, 2 s after the death, is the client's
 part. `Surface::fullscreen_within(within_ms)` is the whole re-attach for a
-one-surface client (gallery, tapestry-demo): a fresh private ring by
+one-surface client (tapestry-demo; gallery by `Window`, below): a fresh private ring by
 `connect_within` and a fullscreen surface on it, a ring that dies before the
 surface is up tried again on the same pace, all within the one bound.
 
@@ -184,6 +217,11 @@ acknowledged and maps nothing. A resident surface can lack a mapping too: when a
 new generation does not fit beside the old, `reweave_once` closes the old one
 (`unmap`) and maps once more, and if that fails the surface stands with no
 pixels until its next CONFIGURE, of the same size included, or its next reveal.
+A surface without storage maps once more too, and there a second refusal is its
+end. Until 2026-12-25 the second request could not succeed, because the
+compositor repeated a share that the first had used up ([[sub-tapestryd]]). The
+probe `kaua-term-probe --storage` fills its own shared-in bound and shrinks one
+surface of each kind (scenario `tapestry-storage`).
 Host test
 `a_suspend_offer_is_taken_ahead_of_a_size_offer_and_nothing_else_moves`, two
 mutants, each red.
@@ -202,6 +240,29 @@ passes; hidden output survives reveal and resize. The matrix has50individualPASS
 Its boot coverage does not qualify graphical workloads, Pi or minimum displays;
 real Halcyon failed-reveal capture and application activation remain open. Evidence and limitations:
 docs/HALCYON-INTERACTION-STATUS.md, work/oct4-hidden-storage/self-review.md.
+
+## A surface's pixels are paid for by who asks (2026-12-24)
+
+`send_funded` sends the three lines that have the compositor allocate: `create`, `resize` at a new size
+(a hidden surface has no pixels, and the same size allocates none), and `storage resume`. It sets the
+weave's pages aside on the caller's account with a voucher of this connection, the ctl fd being its
+name, adds the word `fund=` ([[sub-libhalcyon]]), and closes the voucher after the answer, whatever it was.
+A refused reservation is returned and nothing is sent, since the compositor refuses a line that names
+nobody (2026-12-25). `ENOSPC` (the connection carries its 64, or the program its eight) and `EAGAIN` (no random
+numbers yet) come back as `ENOMEM`, so `NoRoom`: `Busy` promises another offer, and the compositor, which
+heard nothing, makes none. TAPESTRY.md 18.3a has the contract, [[sub-kernel-voucher]] the kernel's side.
+
+It is public for a program that speaks the ctl itself: `halcyon layout restore` makes its placeholder
+with it, and `tapestry-battery --surface W H` a surface for a scenario that works from the shell.
+
+A resume is paid for at the size last acknowledged. If the pane has another by then the answer is
+`Busy`, which `handle_storage` always could say, and another offer comes behind the new size.
+
+In the guest `kaua-term-probe --storage` asks `send_funded` for both of its refusals
+(`fund::sent_or_not`): after a reservation past the page budget, and after one with the program's eight
+vouchers taken, the surface can still be created, so nothing was sent. `refused_and_asked_again` has a
+resume, a size and a new surface refused with all eight taken, and the first two taken with the same events
+afterwards, the resume behind another size of the pane.
 
 ## Local ordered-stream progress
 
@@ -291,7 +352,7 @@ ring — the session closes with the last handle. Surfaces are then minted on
 the ring:
 
 - `Surface::fullscreen_on(ring)` / `open_on(ring, w, h)` — a content surface.
-- `Surface::chrome_on(ring, pane_id, w, h)` — a `Role::Chrome` tag bar bound
+- `Surface::chrome_on(ring, pane_id, w, h, leaves)` — a `Role::Chrome` tag bar bound
   to a pane (H-3b); renderer-gated server-side.
 - `Surface::menu_on(ring, w, h)` — the one ephemeral `Role::Menu` surface
   (H-3c); invisible until the compositor places it, and torn down by the
@@ -449,8 +510,28 @@ present-slot rotation the age array bounds).
 `TapError` has a `Full` variant (no free ring slot) alongside the transport
 and protocol errors; its `Busy` is load-bearing rather than informational —
 it means a resize offer went stale and the caller should keep draining.
+`NoRoom` (`ENOMEM`; 2026-12-25) is load-bearing too: the caller's account refused the voucher, or
+the compositor had no memory, before anything changed. It says that the offer stands, so the same event can
+be handled again. That holds for a size whoever refused it, and for a resume when the account did: when the
+compositor cannot allocate a resume it was paid for it ends the offer, and `resume_refused` answers `Map`.
+A surface to be made answers `NoRoom` for want of memory at either end, and `Create` for the rest. After a resize the surface keeps its size, its
+pixels and the standing offer, as one that never acks does (TAPESTRY.md 18.3), so the console
+renderers, the chrome sets and `gallery` go on where they took every error but `Busy` for the
+surface's end; a tile of a session says that its new size is unavailable, as before. It was a
+CONFIGURE all the same, so `handle_configure` invalidates every slot and the caller repaints.
+`Surface::pixel_bytes` is what the pixels a surface holds take on the account of who made it, 0 without a mapping.
+`EventRing::keep_free(keep)` keeps that much of the account's room: `pay`, through which every surface of the ring has its
+pixels allocated, answers `ENOMEM` with nothing sent when less would be left than the surface leaves. That goes with what it is
+(`Leaves` and `Keep`, [[sub-libhalcyon]]; `Mint::leaves`): a window all that is kept, a menu a quarter of the heap's part, the bar and the rail nothing, a
+chrome surface what its owner says (`chrome_on`, and `leave` when the pane was filled or emptied). `needs` is the room there has to be, on a surface for its
+own kind and on the ring for the kind it is given, and `figures` the reading, with nothing taken off. A query and
+not a second voucher, which would for a moment hold the room that another thread's next page needs. 0 by default, and then
+the account alone answers.
+A storage surface that is not dormant and has no pixels, since a granted resize could not be mapped, answers any
+`CONFIGURE` by mapping the generation that stands: the compositor grants no other until that one has been presented, and then
+offers the newer size again.
 
-`Mint` (internal) is what `create` mints: `Content`, `Chrome(pane_id)`,
+`Mint` (internal) is what `create` mints: `Content`, `Chrome(pane_id, leaves)`,
 `Menu`, `Status`, or `Claim(token)`.
 
 ## Concurrency
@@ -661,9 +742,10 @@ environment, so with no registered rail there is nothing to do but say so and
 drop them. A close must still HAPPEN: [[sub-tapestryd]]'s `deliver_chord`
 therefore reports whether the rail actually took the event, and its `Close`
 arm performs the structural close itself when there is no rail (the legacy
-profile, or a seat whose rail is not up) or when the rail's queue was too full
-to take it -- which retires that rail. So the chord can never degrade into a
-no-op, which is the property a client of this ABI should rely on.
+profile, or no session) or when the rail's queue was too full
+to take it -- which retires that rail. In a declared session under Instrument
+it is refused and said instead (2026-12-25): nobody can say whether the tile
+runs a program, and a running one is never closed unasked.
 
 The owner's half belongs to [[sub-halcyond]]: it asks with the
 HALCYON-INSTRUMENT 14.5 running-close dialog when the named tile's last

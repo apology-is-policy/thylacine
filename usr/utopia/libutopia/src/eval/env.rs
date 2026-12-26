@@ -80,13 +80,16 @@ pub struct JobControlState {
     /// The shell's own process group (== its pid after `setsid`). The
     /// terminal is restored to this group after every foreground job.
     pub own_pgid: u64,
+    /// The group that had the terminal when a nested shell made its own; the shell
+    /// gives it back as it leaves. None for a session's first shell, and for one that
+    /// was born into a group of its own, whose parent takes the terminal back itself.
+    pub found_pgid: Option<u64>,
     /// The pts index `N` (from the fd-0 qid decode) -- diagnostic only;
     /// every tty syscall goes through fd 0 itself.
     pub pts_n: u32,
-    /// The `/dev/pts/<n>ready` fd ut POLLS for fd-0 input readiness (item 10;
-    /// the pts slave is not directly pollable -- dev9p.poll is always-ready for
-    /// it). None if the ready open failed (poll degrades to fd 0, today's
-    /// behavior). ut reads fd 0 (the slave); it only POLLS this.
+    /// The `/dev/pts/<n>ready` fd ut POLLS for fd-0 input readiness (item 10).
+    /// None if the ready open failed: fd 0, the slave, answers a poll as well.
+    /// ut reads fd 0; it only POLLS this.
     pub poll_in_fd: Option<i32>,
 }
 
@@ -151,9 +154,11 @@ pub struct Env {
     /// boot-check/test harness has no 0/1/2 to inherit, so externals keep
     /// the U-6c `Stdio::Piped`-then-drop convention (Inherit would fail
     /// their spawns). Read by `exec_external` / `exec_external_redirected`
-    /// / `spawn_pipeline_elements`. stdin stays Piped-drop regardless at
-    /// LS-2 -- interactive child stdin is LS-5/LS-8.
+    /// / `spawn_pipeline_elements`. The input has its own rule: `script_input`.
     pub stdio_inherit: bool,
+    /// This shell runs a script file and was started with an input: nothing but its commands
+    /// reads it, so they get it. False in a session, whose line editor reads fd 0.
+    pub script_input: bool,
     /// The LINE-DISCIPLINE ctl fd (#94-B-b, generalized at PTY-4b). On the
     /// console this is login's forwarded `/dev/consctl` (`--consctl-fd N`);
     /// hosted on a pts it is the pts's own `/dev/pts/<n>ctl` (opened by the
@@ -292,6 +297,7 @@ impl Env {
             cwd: "/".to_string(),
             interactive: false,
             stdio_inherit: false,
+            script_input: false,
             consctl_fd: None, // #94-B-b: set by Repl::set_consctl_fd if forwarded
             job_control: None, // PTY-4b: set by Repl::init_pts_session on a pts
             line_running: false,
@@ -755,7 +761,7 @@ impl Env {
     }
 
     /// Mutable background-job table (the `&` register path + the reaper's
-    /// `mark_reaped` / `take_done_notifications`).
+    /// `mark_reaped` / `take_notifications`).
     pub fn jobs_mut(&mut self) -> &mut JobTable {
         &mut self.jobs
     }

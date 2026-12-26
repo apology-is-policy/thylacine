@@ -44,10 +44,10 @@
 //
 // Two constraints inherited from pty-4.exp's design, which paid for them:
 //
-//   NO TERMINAL READ. A v1.0 pts has no foreground-read arbitration (TTIN), so
-//   a stopped job holding an outstanding terminal read steals the shell's
-//   input. This program only ever WRITES, and asks who holds the terminal
-//   (tcgetpgrp), which reads no input.
+//   NO TERMINAL READ. Who may read the terminal is another subject (PTY-DESIGN
+//   4.2; jc-probe's cat legs), and a read would stop this one from behind by
+//   tty:ttin, not by the ^Z it is here for. It only ever WRITES, and asks who
+//   holds the terminal (tcgetpgrp), which reads no input.
 //
 //   NEVER EXITS ON ITS OWN. A job with its own deadline races the stop window
 //   from both sides -- wall clock keeps running while stopped, which is the

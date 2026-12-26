@@ -16,8 +16,8 @@ state, no mid-op release. The only locks ever taken below it are the
 allocator's, via the non-blocking `kmalloc`/`kfree` or, in a session on the user
 pool, `alloc_user_pages_spare`/`free_pages` (the lazy entry arrays, the per-slot
 4 KiB page buffers): a CPU's magazine lock for a single page, then the buddy
-zone's, and the slab's ([[lock-kmem-cache]]) when the last page of a dead account
-frees the account. All are leaves. Above it stands `g_pooled_lock` (larder.c), which
+zone's, and no account's: `alloc_user_pages_spare` counts on the system cache account and asks
+no limit ([[sub-kernel-accounts]]). All are leaves. Above it stands `g_pooled_lock` (larder.c), which
 guards the list of the sessions on the pool: `larder_reclaim` holds it while it compares
 them (`page_bufs`, read without their locks) and takes one `l->lock` at a time. An allocator's caller may hold `as->lock` there, and nobody
 may hold an `l->lock`, which is why a fill never reclaims. It may hold a `c->lock` too: a 9P

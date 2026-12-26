@@ -47,7 +47,8 @@ from an interactive Ctrl-C.
 | `proc_job_stop_proc(m)` / `proc_job_cont_proc(m)` | the single-target `/proc` verbs — **unconditional**, no note, no gate |
 | `proc_orphan_rule_locked(dying)` | at every death, hangup-then-continue any group this death newly orphans |
 | `proc_pgrp_in_session(pgid, sid)` | the membership gate the terminal calls run *before* locking |
-| `proc_job_stop_self(m)` | the **self-stop**: apply a *caught* suspend's default STOP to the caller — no note, no re-run of the catchability gate, gated instead on freshness + not-orphaned |
+| `proc_job_read_behind(t, sp)` | a read of the caller's terminal from the background: the suspend fan with `tty:ttin` for the reader's own group, then the reader's park. 0 to ask again, or the error the read ends with |
+| `proc_job_stop_self(m, name)` | the **self-stop**: apply a *caught* suspend's default STOP to the caller — no note, no re-run of the catchability gate, gated instead on freshness + not-orphaned |
 
 The two fans are called from the terminal seam ([[sub-kernel-pts]]); the two
 single-target calls from `/proc/<pid>/ctl` ([[sub-kernel-devproc]]); the orphan
@@ -117,6 +118,28 @@ stopped, since a pure note fan needs no kick.
 The periodic tick is the floor if the kick is missed, which is the same
 delivery argument the group-termination path rests on.
 
+### A read from the background
+
+The second thing that stops a job (2026-12-25, PTY-DESIGN 4.2, [[dec-2026-12-25-background-read]]). `dev9p_read`
+([[sub-kernel-ninep-dev9p]]) asks the terminal registry who is in front, and a reader that is not calls
+`proc_job_read_behind`. The fan is the suspend's, `job_stop_fan_locked`, which takes the note's name; the member's gate,
+the orphan rule and the one reschedule are the same code. Whether the reader is behind at all is asked again first
+(`pts_reader_of`, table lock then `g_pts_lock`): `fg` moves the terminal and then continues, and its continue does nothing
+to a job that is not stopped yet, so a stop on the old answer would stand with nobody to end it
+(`tty_read.fg_beats_the_stop`). What is the reader's alone comes next, in the same hold of the process-table lock: an ignored note, the reading thread's own mask, or an orphaned group end the read with EIO, and
+no note goes out. After the fan:
+
+- the default stop: the reader parks here and not at its tail, for its read is not over, and returns 0;
+- a handler: EINTR, marked so that a call that may start again does;
+- a Proc that reads its own notes: the note, and EIO. Nothing else would end a loop that reads again.
+
+**A continue wakes every sleeper**, where it used to wake only the parked. The stop's wake reaches a reader that sleeps on
+the terminal; one that is back in its sleep before it looked is not in its park when the continue comes, and would sleep on
+as if in front. The resume sets `Thread.job_continued` on each thread, then lifts the stop, then walks, and that wait ends at
+the mark. In that order, since a reader that is about to send looks at the stop and then at the mark and has to see one of
+them (`tty_read.resume_marks_first`). To any
+other sleeper the wake is a hint: it looks and sleeps again.
+
 ### The wake that must not complete
 
 Waking a stopped process's sleepers is not the same as waking a dying one's.
@@ -141,7 +164,8 @@ is woken by a resume or by death alone.
 ### The report latches
 
 A parent waiting with the untraced or continued options learns about a stop or
-a resume without reaping. Two booleans on the Proc, set under the process-table
+a resume without reaping. Two fields on the Proc: `stop_report`, the signal the stop is reported by (20 for a
+suspend, 21 for a read from the background, 0 for none), and the boolean `cont_report_pending`. Both are set under the process-table
 lock, consumed by the wait scan under that same lock — so the register-then-
 observe argument is the zombie wake's, unchanged.
 
@@ -407,6 +431,10 @@ single-target verbs arriving from the process-monitor tool. The suspend-over-
 timed-wait fix is later, from the terminal arc's own shakedown.
 
 ## Tests
+
+`tty_read.*` (kernel/test/test_tty_read.c) drives the stop from the read: the whole group stops and is reported as 21, a
+continue in the background stops it again, one in front lets the read go on, and a continue reaches a reader that never
+parked. The group of 21 in the wait word is `proc.wait_pid_for_report_not_reap`'s.
 
 `proc.job_stop_owner_algebra` is the composition — the two flags and the four
 combinations of stop and resume. `proc.job_stop_park_report_cont_live` and

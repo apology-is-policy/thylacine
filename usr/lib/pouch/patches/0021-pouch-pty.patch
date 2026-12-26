@@ -438,8 +438,8 @@ diff a/src/misc/ioctl.c b/src/misc/ioctl.c
 + * OPOST+ONLCR in c_oflag). Every other termios bit and every c_cc slot
 + * is accepted-and-ignored on set, and reported at a fixed plausible
 + * cooked baseline on get (the fixed control chars are the ldisc's:
-+ * VINTR=^C VQUIT=^\ VSUSP=^Z, VERASE=DEL [the ldisc erases on BS and
-+ * DEL], VMIN=1 VTIME=0; VEOF/VKILL report 0 — not implemented).
++ * VINTR=^C VQUIT=^\ VSUSP=^Z VEOF=^D, VERASE=DEL [the ldisc erases on
++ * BS and DEL], VMIN=1 VTIME=0; VKILL reports 0 — not implemented).
 + * cfmakeraw + tcsetattr works because it clears exactly the five
 + * honored flags (via OPOST for onlcr).
 + */
@@ -749,8 +749,8 @@ diff a/src/misc/ioctl.c b/src/misc/ioctl.c
 +		tio->c_cc[VQUIT]  = 0x1c;   /* ^\ */
 +		tio->c_cc[VSUSP]  = 0x1a;   /* ^Z */
 +		tio->c_cc[VERASE] = 0x7f;   /* DEL (the ldisc erases BS + DEL) */
-+		tio->c_cc[VMIN]   = 1;
-+		tio->c_cc[VTIME]  = 0;
++		tio->c_cc[VEOF]   = 0x04;   /* ^D  (ends a read in line mode) */
++		tio->c_cc[VMIN]   = 1;      /* VTIME is 0, as everything not set here */
 +		tio->__c_ispeed = 38400;
 +		tio->__c_ospeed = 38400;
 +		return 0;

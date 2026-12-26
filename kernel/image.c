@@ -185,6 +185,10 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
         return NULL;
     if (length > SIZE_MAX - (PAGE_SIZE - 1))
         return NULL;
+    // Every file Burrow is made below, so no page-in ever reads a conversation. The
+    // callers say why; tools/check-kernel-stack.py counts on it.
+    if (spoor->qid.type & QTPOLL)
+        return NULL;
 
     size_t size = page_round(length);
 

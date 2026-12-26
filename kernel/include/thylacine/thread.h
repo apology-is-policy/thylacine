@@ -108,7 +108,8 @@ struct Thread {
     struct Thread     *prev_in_proc;
 
     // P2-Ba: EEVDF / run-tree fields. The scheduler's per-CPU run tree
-    // (sched.c) keys on `vd_t`; band selects which of three priority
+    // (sched.c) keys on `vd_t`, the timer_now_ns of the thread's last grant of
+    // a slice; band selects which of three priority
     // tiers (INTERACTIVE / NORMAL / IDLE — sched.h SCHED_BAND_*) the
     // thread belongs to; weight is the EEVDF weight (default 1; higher
     // → more CPU share — full EEVDF math at P2-Bc).
@@ -143,18 +144,12 @@ struct Thread {
     // sleep; the per-fd hooks are a separate poll_waiter list.)
     struct Rendez     *rendez_blocked_on;
 
-    // P2-Bc: scheduler-tick preemption. `slice_remaining` is the
-    // number of remaining timer ticks before this thread's slice
-    // expires. Replenished to THREAD_DEFAULT_SLICE_TICKS on every
-    // RUNNABLE → RUNNING transition (sched() pick-next path).
-    // Decremented by sched_tick() (called from the timer IRQ
-    // handler); when ≤ 0, sets g_need_resched so preempt_check_irq
-    // triggers a context switch on IRQ-return.
-    //
-    // Read/written from IRQ context (sched_tick) AND from sched()
-    // (replenish on pick + decrement-check from preempt_check_irq).
-    // IRQ-mask discipline in sched() prevents the IRQ handler from
-    // racing with the replenish.
+    // What is left of this thread's slice, in ns of running. Every charge
+    // (switch-out and tick, where run_ns moves) comes off it, a sleep leaves it
+    // as it is, and only a grant, which moves vd_t too, refills it to
+    // THREAD_SLICE_NS (sched.c grant_slice). Written on the thread's own CPU
+    // with IRQs masked, or, for one that has never run, by the ready() that
+    // queues it.
     s64                slice_remaining;
 
     // P2-Cf: SMP wait/wake race close. True while this thread is
@@ -555,9 +550,8 @@ struct Thread {
     // on-CPU time telemetry. run_ns accumulates (now - switched_in_at) at every
     // switch-OUT and at every tick the thread is running on (so a thread that
     // keeps its CPU is charged within a tick); the per-Proc cpu_ns a /proc reader reports is the sum over
-    // p->threads (proc_cpu_ns, under p->threads_lock). READ-ONLY -- NO
-    // scheduling decision reads run_ns, so EEVDF placement / the vd_t math /
-    // liveness / latency are byte-unchanged; this is telemetry, not policy.
+    // p->threads (proc_cpu_ns, under p->threads_lock). NO scheduling decision
+    // reads run_ns; the same amounts come off slice_remaining, which is policy.
     //
     // Concurrency: run_ns is written at this thread's own switch-out and by
     // the tick that interrupts it, both on the one CPU it is running on with
@@ -572,19 +566,21 @@ struct Thread {
     // switch-IN, or the last tick's fold; timer_now_ns). It is owner-local --
     // set at switch-in and by the tick, read at switch-out, all on this
     // thread's own CPU (a thread does not migrate WHILE running) -- so it needs
-    // no atomics. 0 == "never switched in": the boot thread + the per-CPU idles
-    // become current WITHOUT a sched() switch-in stamp, so their first switch-out
-    // would compute (now - 0) = a bogus ~uptime delta; the switch-out guards on
-    // switched_in_at != 0 to drop that one-time boot-era fragment. KP_ZERO inits
+    // no atomics. 0 == "never stamped": the boot thread + the per-CPU idles
+    // become current WITHOUT a sched() switch-in stamp, so their first charge
+    // would compute (now - 0) = a bogus ~uptime delta; it only stamps them
+    // instead, dropping that one-time boot-era fragment. KP_ZERO inits
     // both to 0; NOT propagated by rfork (a child accrues its own time).
     u64                run_ns;
     u64                switched_in_at;
 
     // prowl-3a (docs/PROWL-DESIGN.md section 3.3; I-8/I-17 untouched): the
     // per-thread scheduler-introspection counters -- the /proc/<pid>/sched
-    // substrate. All READ-ONLY telemetry: NO scheduling decision reads any of
-    // them, so EEVDF placement / the vd_t math / liveness / latency are
-    // byte-unchanged; this is telemetry, not policy.
+    // substrate. nsleeps and nmigrations are telemetry alone. nsched and last_cpu
+    // are policy too: ready_on grants a thread with nsched == 0, which has never
+    // run, its first slice, behind those that wait (I-8), and a pinned one that has
+    // run is placed on last_cpu alone. So only a switch-in may move nsched, and
+    // nothing may reset it.
     //
     // Same single-writer discipline as run_ns (all stamped at the ONE switch
     // chokepoint in sched()): nsched / last_cpu / nmigrations are written when
@@ -639,7 +635,11 @@ struct Thread {
     // and every delivery write it whole, so exec has nothing to clear; a fork from
     // inside a handler copies the part that is the handler's.
     u8                 note_break;
-    u8                 _pad_prowl3[3];
+    // Has a job stop of this Proc ended since this thread last asked whether it may
+    // read its terminal (PTY-DESIGN 4.2)? Set by the resume under p->threads_lock,
+    // before it lifts the stop; cleared by the thread, before it asks.
+    bool               job_continued;
+    u8                 _pad_prowl3[2];
 
     // Task #96: the FP/SIMD half of the note-delivery context save.
     //
@@ -1107,6 +1107,7 @@ bool thread_free_allowed(const struct Thread *t);
 // test.c): thread_release takes each kproc thread off it before the Thread can
 // be recycled, so an entry never names a freed one.
 void test_kthread_forget(struct Thread *t);
+bool test_kthread_is_listed(const struct Thread *t);
 #endif // KERNEL_TESTS
 
 // How many thread_free calls waited out an in-flight switch away from their

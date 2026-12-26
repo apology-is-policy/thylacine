@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 to 21.13 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -148,7 +148,11 @@ in one hold of `c->lock` (ARCH 21.13; **Room before the frame** below).
 dying thread's Tflush sends, calls `p9_session_mark_sent`, which records the frame on the
 wire and turns its slot owed, and signals send progress when the slot turned. So a STAGED
 answer means that a fid queued to the closer is all that could free a slot: its Tclunk's
-push, or the closer's giving it up, ends the wait. The private progress
+push, or the closer's giving it up, ends the wait. One kind of request is not made at all after a stop:
+`p9_client_read_unless_stopped` (a terminal's read, whose right to be made can end while its
+Proc is stopped). `client_await_frame_locked` with `stop_ends` asks, in the hold that would build it, for a stop that is
+pending and then for the mark of one that is over (`client_stop_came`, `job_continued`), and answers
+`P9_CLIENT_STOPPED` with nothing built. A Tflush of such a read goes like any other. The private progress
 engine alone builds a frame and sends it in pieces with the lock free between them. It
 marks a frame the same way at its last byte (the cursor, and the handshake for
 its Tattach; R21), so a private walk on the wire reads OWED. No sync walk waits on a
@@ -512,6 +516,17 @@ unlocks for whoever closed). Witnesses: `9p_client.tag_wait_asks_for_memory`,
 `p9_closer.waits_for_memory_as_a_user`. An async submit with `no_wait` set (a poll's arm, under
 `g_dev9p_poll_lock`) lets the table grow out of free memory alone, and
 `p9_client_async_prepare` makes room before that lock: `9p_client.async_growth_under_a_lock`.
+
+**Where the payer has a limit** (2026-12-26, S29-546) the tables do not grow under `c->lock`, and
+`client_grow_asking` makes the next piece with the lock let go ([[sub-kernel-ninep-session]]). Four places
+call it: the tag wait, the slot wait, `p9_client_async_prepare`, and `p9_client_submit_async` when its
+submitter may let go (`no_wait` unset). Each looks at everything anew afterwards, whatever the answer, since a
+reply may have come and signalled meanwhile; and each asks once and then again only after a wait, so a refusal
+is a wait of 100 ms and no loop. A clunk that may not wait asks too: that is no wait for the server. A walk with
+nothing owed hears `-P9_E_NOMEM`. The TCB's requests pass a full pool and not a limit. Witnesses:
+`9p_client.table_waits_under_a_limit` (a tag behind the reader and as it, the TCB's, a clunk's, a slot; one page
+short it waits on), `.async_growth_under_a_limit`, and `.a_late_piece_under_a_limit`, where a peer brings the
+directory in the middle of the making.
 Witness of the wait: `9p_client.full_pool_sync_op_gets_a_tag`
 (the op share lowered to 64; an async-clunk burst of 70 fills it; a sync walk
 then gets a tag; RED before, `-EIO`). Since TP-3 the table grows past 64 and a
@@ -708,7 +723,11 @@ or any other send failure keeps the transport `-T_E_IO`. `c->devgone` keeps the
 FIRST death's reason for the session's life
 (`client_death_status_locked`), and an op submitted after the death completes
 with it too (vote M107): a ring that had nothing in flight learns the reason
-from its next op. Until 2026-12-21 the send sites passed no reason and a late
+from its next op. A private client's reason is its cursor's alone (`hungup`, operator, 2026-12-25; not
+booted yet): there a refused send ends nothing, and the reader finds the end after the replies that came
+before it. `p9_client_progress_step` answers with the reason, on every later visit too. `pc_hangup` in
+`private_client_fixture.h` cuts a reply at each byte with another request unsent, and has the send and the
+reader meet the end first in turn. Until 2026-12-21 the send sites passed no reason and a late
 submit always answered `-EIO`, so a compositor's death could read as a broken
 stream, by who took `c->lock` first. Witnesses
 `9p_srvconn_transport.sender_meets_the_gone_server_async`, `..._sync` (nothing

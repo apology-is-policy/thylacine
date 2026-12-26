@@ -480,16 +480,16 @@ fn a_connection_over_loopback() {
 fn a_reader_is_let_go_by_shutdown() {
     let p = one();
     let (a, b) = connection();
-    let (_, t) = p.thread(move || recv(a, 9, 0));
-    std::thread::sleep(Wait::from_millis(20));
+    let (q, t) = p.thread(move || recv(a, 9, 0));
+    q.waits();
     assert!(!t.is_finished());
     c!(ty_shutdown(a, 2)).unwrap();
     assert_eq!(t.join().unwrap(), Ok(vec![]));
     assert_eq!(recv(b, 9, 0), Ok(vec![]));
     // A server that waits for calls is stopped the same way.
     let (l, _) = listener();
-    let (_, t) = p.thread(move || accept(l));
-    std::thread::sleep(Wait::from_millis(20));
+    let (q, t) = p.thread(move || accept(l));
+    q.waits();
     c!(ty_shutdown(l, 0)).unwrap();
     assert_eq!(t.join().unwrap(), Err(EINVAL));
 }
@@ -561,13 +561,14 @@ fn a_call_with_no_place_for_it() {
 fn two_that_wait_for_calls() {
     let p = one();
     let (l, port) = listener();
-    let (_, t) = p.thread(move || accept(l).unwrap());
-    let (_, u) = p.thread(move || accept(l).unwrap());
-    std::thread::sleep(Wait::from_millis(20));
+    let (q, t) = p.thread(move || accept(l).unwrap());
+    let (v, u) = p.thread(move || accept(l).unwrap());
+    q.waits();
+    v.waits();
     let a = socket(STREAM);
     connect(a, HERE, port).unwrap();
     p.until("one has the call", |_| t.is_finished() || u.is_finished());
-    std::thread::sleep(Wait::from_millis(20));
+    if t.is_finished() { v.waits() } else { q.waits() }
     assert!(t.is_finished() != u.is_finished());
     let b = socket(STREAM);
     connect(b, HERE, port).unwrap();
@@ -678,8 +679,8 @@ fn a_number_that_changed_hands() {
 fn a_number_that_changed_hands_in_a_wait() {
     let p = pair();
     let (l, port) = listener();
-    let (_, t) = p.thread(move || accept(l));
-    std::thread::sleep(Wait::from_millis(20));
+    let (q, t) = p.thread(move || accept(l));
+    q.waits();
     close(l);
     let (other, his) = listener();
     assert_eq!(other, l);
@@ -692,8 +693,8 @@ fn a_number_that_changed_hands_in_a_wait() {
 
     p.lock().0.still = true;
     let s = socket(STREAM);
-    let (_, t) = p.thread(move || connect(s, THERE, 80));
-    std::thread::sleep(Wait::from_millis(20));
+    let (q, t) = p.thread(move || connect(s, THERE, 80));
+    q.waits();
     close(s);
     let u = socket(DGRAM);
     assert_eq!(u, s);
@@ -819,8 +820,8 @@ fn a_failure_is_told_once() {
     // One that is ended from here has no error of its own.
     p.lock().0.still = true;
     let d = socket(STREAM);
-    let (_, t) = p.thread(move || connect(d, THERE, 80));
-    std::thread::sleep(Wait::from_millis(20));
+    let (q, t) = p.thread(move || connect(d, THERE, 80));
+    q.waits();
     assert_eq!(c!(ty_shutdown(d, 2)), Ok(0));
     assert_eq!(t.join().unwrap(), Err(ECONNABORTED));
 }
@@ -852,10 +853,10 @@ fn a_dial_that_waits() {
         let first = connect(s, THERE, 80);
         (first, connect(s, THERE, 80), connect(s, THERE, 80))
     });
-    std::thread::sleep(Wait::from_millis(20));
+    q.waits();
     q.note.store(true, Ordering::SeqCst);
     p.until("the note is taken", |_| !q.note.load(Ordering::SeqCst));
-    std::thread::sleep(Wait::from_millis(20));
+    q.waits();
     assert!(!t.is_finished());
     p.lock().0.still = false;
     assert_eq!(t.join().unwrap(), (Err(EINTR), Ok(0), Err(EISCONN)));
@@ -864,7 +865,7 @@ fn a_dial_that_waits() {
     let s = socket(STREAM);
     p.lock().0.still = true;
     let (q, t) = p.thread(move || connect(s, THERE, 80));
-    std::thread::sleep(Wait::from_millis(20));
+    q.waits();
     q.note.store(true, Ordering::SeqCst);
     assert_eq!(t.join().unwrap(), Err(EINTR));
     p.lock().0.still = false;
@@ -935,7 +936,7 @@ fn a_wait_for_a_call_is_interrupted() {
     let p = one();
     let (l, port) = listener();
     let (q, t) = p.thread(move || (accept(l), accept(l)));
-    std::thread::sleep(Wait::from_millis(20));
+    q.waits();
     // It holds nothing that a handler which jumps out of it would leave behind.
     assert_eq!(p.lock().0.open_fds(), 1);
     q.note.store(true, Ordering::SeqCst);
@@ -963,9 +964,9 @@ fn doomed<T: Send + 'static>(p: &Proc, f: impl FnOnce() -> T + Send + 'static) -
 /// the cancellation alone does not wake it.
 fn ended<T: Send + 'static>(p: &Proc, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (q, t) = p.thread(f);
-    std::thread::sleep(Wait::from_millis(20));
+    q.waits();
     q.cancel();
-    std::thread::sleep(Wait::from_millis(20));
+    q.waits();
     assert!(!t.is_finished());
     q.note.store(true, Ordering::SeqCst);
     t.join().unwrap()
@@ -1047,7 +1048,7 @@ fn a_thread_is_cancelled() {
     assert_eq!((waiting(a), waiting(b)), (Ok(0), Ok(0)));
     // A thread that cannot be cancelled now goes on, and stays so.
     assert_eq!(send(a, b"abc", 0), Ok(3));
-    let (_, t) = p.thread(move || {
+    let (q, t) = p.thread(move || {
         let (mut m, mut was) = ([0u8; 9], 9);
         assert_eq!(c!(ty_pthread_setcancelstate(1, &mut was)), Ok(0));
         here().lock().0.before = Some(("read", Box::new(|p| p.cancel())));
@@ -1058,7 +1059,7 @@ fn a_thread_is_cancelled() {
         );
         (first, m, may!(ty_accept(l, 0, 0)))
     });
-    std::thread::sleep(Wait::from_millis(20));
+    q.waits();
     assert_eq!(send(a, b"defghi", 0), Ok(6));
     assert_eq!(t.join().unwrap(), (Some(Ok(9)), *b"abcdefghi", None));
     // The stage of a long datagram goes with the thread.
@@ -1214,13 +1215,13 @@ fn vectors_of_a_stream() {
     assert_eq!(send(a, b"thyl", 0), Ok(4));
     assert_eq!(poll(b, POLLIN, 5000), POLLIN);
     p.lock().0.calls.clear();
-    let (_, t) = p.thread(move || {
+    let (q, t) = p.thread(move || {
         let (mut x, mut y) = ([0u8; 4], [0u8; 5]);
         let mut v = [iov(&mut x), iov(&mut y)];
         (c!(ty_recvmsg(b, &mut msg(&mut v), WAITALL)), x, y)
     });
     p.until("it takes the first", |k| k.calls.contains(&"read"));
-    std::thread::sleep(Wait::from_millis(20));
+    q.waits();
     assert_eq!(send(a, b"acine", 0), Ok(5));
     assert_eq!(t.join().unwrap(), (Ok(9), *b"thyl", *b"acine"));
     assert_eq!(p.lock().0.mapped, 0);
@@ -1233,8 +1234,8 @@ fn an_error_after_some_bytes_is_told_next() {
     PORT.with(|v| v.set(me(a).unwrap().1));
     assert_eq!(send(b, b"last words", 0), Ok(10));
     assert_eq!(poll(a, POLLIN, 5000), POLLIN);
-    let (_, t) = p.thread(move || (recv(a, 99, WAITALL), recv(a, 99, 0), recv(a, 99, 0)));
-    std::thread::sleep(Wait::from_millis(20));
+    let (q, t) = p.thread(move || (recv(a, 99, WAITALL), recv(a, 99, 0), recv(a, 99, 0)));
+    q.waits();
     reset(&p, a);
     let (x, y, z) = t.join().unwrap();
     assert_eq!(x, Ok(b"last words".to_vec()));
@@ -1249,11 +1250,12 @@ fn an_error_after_some_bytes_is_told_next() {
     let (a, b) = connection();
     PORT.with(|v| v.set(me(a).unwrap().1));
     let _ = b;
-    let (_, t) = p.thread(move || {
+    let (q, t) = p.thread(move || {
         let long = pattern(500_000);
         (send(a, &long, 0), recv(a, 9, 0), recv(a, 9, 0))
     });
     std::thread::sleep(Wait::from_millis(100));
+    q.waits();
     reset(&p, a);
     let (x, y, z) = t.join().unwrap();
     assert!((1..500_000).contains(&x.unwrap()));
@@ -1262,7 +1264,7 @@ fn an_error_after_some_bytes_is_told_next() {
     let (a, b) = connection();
     PORT.with(|v| v.set(me(a).unwrap().1));
     let _ = b;
-    let (_, t) = p.thread(move || {
+    let (q, t) = p.thread(move || {
         let mut long = pattern(500_000);
         let (x, y) = long.split_at_mut(10);
         let mut v = [iov(x), iov(y)];
@@ -1270,6 +1272,7 @@ fn an_error_after_some_bytes_is_told_next() {
         (sent, recv(a, 9, 0), recv(a, 9, 0))
     });
     std::thread::sleep(Wait::from_millis(100));
+    q.waits();
     reset(&p, a);
     let (x, y, z) = t.join().unwrap();
     assert!((11..500_000).contains(&x.unwrap()));
@@ -1297,6 +1300,7 @@ fn a_note_cuts_a_long_send() {
     assert_eq!(send(a, &pattern(50_000), 0), Ok(50_000));
     let (q, t) = p.thread(move || send(a, &pattern(500_000), 0));
     std::thread::sleep(Wait::from_millis(100));
+    q.waits();
     assert!(!t.is_finished());
     q.note.store(true, Ordering::SeqCst);
     let k = t.join().unwrap().unwrap();

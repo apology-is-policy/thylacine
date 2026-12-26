@@ -11,6 +11,9 @@
 //! parent is in the tile with it; and by the end of its terminal. quarry draws its whole screen
 //! again after a benchmark. The engine is this program, bound over the real one: it prints on
 //! quarry's screen while the tile is smaller for a while.
+//!
+//! Started with `&` they are behind the shell (PTY-DESIGN 4.2): the first key that the shell gets
+//! stops them. `fg` gives them the whole picture without another key, and raw keys.
 use crate::nora_tile::{console, Result, Tile, PATIENCE_NS, PROMPT};
 use ::alloc::format;
 use libthyla_rs::{
@@ -289,6 +292,38 @@ fn filled_by(tile: &mut Tile, line: &str, p: &Shows) -> Result {
     tile.until(p.unlike[0], |t| fills(t, p))
 }
 
+fn says(t: &Tile, what: &str) -> bool {
+    (0..t.rows).any(|r| t.row(r).contains(what))
+}
+
+fn behind(p: &Shows) -> Result {
+    let mut tile = Tile::start(80, 24)?;
+    let stopped = format!("Stopped (tty input)  {}", p.name);
+    let mut watched = || -> Result {
+        tile.type_text("\n")?;
+        tile.until("no prompt in the tile", |t| t.cells.contains(&PROMPT))?;
+        tile.type_text(&format!("{} &\n", p.name))?;
+        // The shell's prompt may stand over a part of the picture.
+        tile.until("the program does not draw in the background", |t| {
+            says(t, p.top) || says(t, p.bottom)
+        })?;
+        // It waits for a key by now, or this leg fails.
+        let _ = sleep(Duration::from_millis(300));
+        // More lines than the tile has: nothing of the picture is left.
+        tile.type_text(&format!("{} -window\n", PROBE))?;
+        tile.until("a key for the shell does not stop the program behind it", |t| {
+            says(t, &stopped) && !says(t, p.top) && !says(t, p.bottom)
+        })?;
+        tile.type_text("fg\n")?;
+        tile.until("`fg` does not bring the picture back", |t| fills(t, p))?;
+        tile.type_text("q")?;
+        tile.until("after `fg` a key waits for Enter", |t| !fills(t, p))
+    };
+    let seen = watched();
+    let ended = tile.end(seen.is_err());
+    seen.and(ended)
+}
+
 fn interrupted(p: &Shows) -> Result {
     let path = format!("/bin/{}", p.name);
     let line = format!("{} --tile-follow-parent {}\n", PROBE, path);
@@ -336,7 +371,8 @@ fn test() -> Result {
     seen.and(ended)?;
     interrupted(&PROGRAMS[0])?;
     hung_up(&PROGRAMS[0])?;
-    t_putstr("tile-follow: PASS -- prowl and quarry draw for their tile, and a note or a hangup still ends prowl\n");
+    PROGRAMS.iter().try_for_each(behind)?;
+    t_putstr("tile-follow: PASS -- prowl and quarry draw for their tile, stop behind the shell, and a note or a hangup still ends prowl\n");
     Ok(())
 }
 

@@ -246,7 +246,7 @@ immutable for running processes (`proc_apply_identity` is a spawn stamp); any
 future running-identity mutation must join this invalidation discipline.
 
 `poll_scan_one` already retains its Spoor after registering a waiter, and
-`poll_unhook_all` unregisters before releasing that reference. The new watch's
+`poll_sweep` unregisters before the call releases that reference. The new watch's
 close callback therefore releases its binding reference only after every
 registered poll borrow has gone. A binding also needs a temporary wake reference
 captured **under pts** before staging a post-unlock wake. Hold it through

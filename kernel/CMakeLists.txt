@@ -62,6 +62,9 @@ set(KERNEL_SRCS
     filelock.c
     handle.c
     account.c
+    pressure.c
+    retain.c
+    voucher.c
     fid_payer.c
     burrow.c
     pagemap.c
@@ -174,6 +177,7 @@ set(KERNEL_TEST_SRCS
     test/test_switch_cost.c
     test/test_fp.c
     test/test_sched.c
+    test/test_sched_slice.c
     test/test_note_wait.c
     test/test_rendez.c
     test/test_tsleep.c
@@ -183,6 +187,7 @@ set(KERNEL_TEST_SRCS
     test/test_proc_identity.c
     test/test_resource.c
     test/test_exec_namespace.c
+    test/test_exit_space.c
     test/test_namespace_layout.c
     test/test_territory.c
     test/test_territory_mount.c
@@ -281,6 +286,7 @@ set(KERNEL_TEST_SRCS
     test/test_poll.c
     test/test_srvconn.c
     test/test_pts.c
+    test/test_tty_read.c
     test/test_devsrv_conn.c
     test/test_srv_again.c
     test/test_srv_client.c
@@ -299,6 +305,10 @@ set(KERNEL_TEST_SRCS
     test/test_anon_merge.c
     test/test_mm0_holders.c
     test/test_account.c
+    test/test_account_own.c
+    test/test_pressure.c
+    test/test_retain.c
+    test/test_voucher.c
     test/test_fid_payer.c
     test/test_torpor.c
     test/test_loom.c
@@ -354,7 +364,14 @@ if(KERNEL_TESTS)
     # (arch/arm64/kernel.ld). Its helpers inlined at each use were 400 KiB of
     # that; the kernel under test is compiled as it ships. Not -Os: that makes
     # calls to memcpy and memset, and the kernel has neither.
-    set_source_files_properties(${KERNEL_TEST_SRCS} PROPERTIES COMPILE_OPTIONS "-fno-inline-functions")
+    set(KERNEL_TEST_OPTIONS -fno-inline-functions)
+    # A sanitizer's checks make the suite larger again. There its loops are not
+    # unrolled and what it repeats is shared; every check stays, and the kernel
+    # under test and the default image are compiled as before.
+    if(THYLACINE_SANITIZE)
+        list(APPEND KERNEL_TEST_OPTIONS -fno-unroll-loops -moutline)
+    endif()
+    set_source_files_properties(${KERNEL_TEST_SRCS} PROPERTIES COMPILE_OPTIONS "${KERNEL_TEST_OPTIONS}")
     message(STATUS "Kernel: in-kernel test suite ENABLED (KERNEL_TESTS=ON)")
 else()
     message(STATUS "Kernel: production shape -- in-kernel test suite DISABLED (KERNEL_TESTS=OFF)")

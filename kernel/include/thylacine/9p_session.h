@@ -281,8 +281,11 @@ struct p9_session {
     u32                   msize;            // proposed at init, negotiated at Rversion
     u32                   negotiated_msize; // 0 until Rversion arrives
 
-    // What the two tables below grow by is user memory (p9_session_use_pool).
+    // What the two tables below grow by is user memory (p9_session_use_pool), and `payer`
+    // who pays for it when a thread of the kernel's makes them grow; NULL is the system.
+    // Borrowed from the attach's charge, which outlives the session.
     bool                  pooled;
+    struct MemoryAccount *payer;
 
     // The fid table, indexed by fid number. fids0 is chunk 0 (the root's
     // slot is in it); fid_dir[k] is chunk k for 1 <= k < n_fid_chunks, and
@@ -353,11 +356,13 @@ struct p9_session {
 // =============================================================================
 
 // The session's tables grow in the user pool from now on, on the account of whoever
-// makes them grow: for a session with a user at either end. Before its first growth;
+// makes them grow, whose limit binds it (p9_session_tag_lack): for a session with a user at
+// either end. Before its first growth;
 // one that has grown stays the kernel's. The tag table grows into the `n` chunks at
 // `own` first, which the caller has and keeps past p9_session_destroy: so many tags the
-// session has whatever memory there is.
-void p9_session_use_pool(struct p9_session *s, struct p9_tag_chunk *own, u32 n);
+// session has whatever memory there is. `payer`: see the field.
+void p9_session_use_pool(struct p9_session *s, struct MemoryAccount *payer,
+                         struct p9_tag_chunk *own, u32 n);
 
 // Initialize a session. `root_fid` is the fid number Tattach will bind; it
 // must lie in the table's first chunk (below P9_FID_CHUNK), so its slot needs
@@ -854,6 +859,21 @@ bool   p9_session_has_free_tag(struct p9_session *s);
 // The op share is full for want of memory alone: an op that waits for a tag asks again
 // after a while, for nothing tells it that there is memory (ARCH 21.11 part 3).
 bool   p9_session_wants_memory(const struct p9_session *s);
+// What a table lacks to grow by a chunk where its payer has a limit. A limit is asked under
+// the accounts' lock, which is not taken under the client's (SHARED-MEMORY-ACCOUNTING 6), so
+// such a table does not grow in the calls around: the caller lets its lock go, has the piece
+// made, and gives it. TAG: for the op share, or (`async`) the async one. NONE also where no
+// piece would help.
+enum p9_lack { P9_LACK_NONE, P9_LACK_TAG_DIR, P9_LACK_TAGS, P9_LACK_FID_DIR, P9_LACK_FIDS };
+enum p9_lack p9_session_tag_lack(const struct p9_session *s, bool async);
+enum p9_lack p9_session_fid_lack(const struct p9_session *s, bool exempt);
+// The piece, on the account of whoever calls, or NULL. No lock held.
+void *p9_session_piece_alloc(const struct p9_session *s, enum p9_lack lack, enum p9_grow how);
+void  p9_session_piece_free(enum p9_lack lack, void *piece);
+// The table takes the piece: false, and it stays the caller's, when the table has ended or
+// has grown so far in between that it has no use for it. A chunk is room; a directory is not,
+// and a chunk is then lacking.
+bool  p9_session_give(struct p9_session *s, enum p9_lack lack, void *piece);
 // Whether a walk naming a new fid, for a Proc that is (`exempt`) or is not
 // exempt, would get a slot now (ARCH 21.12). FREE: a slot is free below the
 // walker's limit (the cap, or the reserve boundary for a Proc that is not

@@ -27,7 +27,10 @@ void kfree(void *p) {
     fputs("free without allocator ownership\n",stderr);exit(1);
 }
 // The user pool, for a session that uses it: the same memory here.
-void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare, bool exempt) { (void)spare; (void)exempt; return kmalloc(bytes, flags); }
+struct MemoryAccount *account_current_or(struct MemoryAccount *behind) { return behind; }
+bool account_limited(const struct MemoryAccount *a, unsigned cls) { (void)a; (void)cls; return false; }
+void *alloc_user_bytes_asking(struct MemoryAccount *a, size_t bytes, unsigned flags, bool exempt) { (void)a; (void)bytes; (void)flags; (void)exempt; return NULL; }
+void *alloc_user_bytes(struct MemoryAccount *a, size_t bytes, unsigned flags, bool spare, bool exempt) { (void)a; (void)spare; (void)exempt; return kmalloc(bytes, flags); }
 void free_user_bytes(void *at, size_t bytes) { (void)bytes; if (at) kfree(at); }
 void extinction(const char *msg) { fprintf(stderr,"extinction: %s\n",msg);exit(1); }
 void larder_init(struct larder *l) { memset(l,0,sizeof(*l)); }
@@ -50,7 +53,7 @@ static void uart_putdec(u64 n) { (void)n; }
 static int client_run(struct p9_client *c,size_t n,struct p9_dispatch_result *r) {
     (void)c;(void)n;(void)r;fputs("blocking engine reached\n",stderr);exit(1);
 }
-static int client_run_into(struct p9_client *c,size_t n,struct p9_dispatch_result *r,struct p9_reply_into into) {
+static int client_run_ex(struct p9_client *c,size_t n,struct p9_dispatch_result *r,const struct p9_reply_into *into) {
     (void)into;return client_run(c,n,r);
 }
 // A sync op's wait for a tag and for room is the same blocking engine (sleep, reader
@@ -60,6 +63,7 @@ static struct Thread *current_thread(void) { return NULL; }
 static u64 timer_now_ns(void) { return 0; }
 static bool client_self_dying(void) { return false; }
 static bool client_stop_pending(struct Thread *t) { (void)t; return false; }
+static bool client_stop_came(struct Thread *t) { return client_stop_pending(t); }
 static int client_debug_stop_park(struct p9_client *c,struct p9_rpc *rpc) { (void)c;(void)rpc; return 0; }
 static void client_pump_or_park_locked(struct p9_client *c,struct p9_rpc *rpc,size_t room,u64 again) {
     (void)c;(void)rpc;(void)room;(void)again;fputs("blocking engine reached\n",stderr);exit(1);

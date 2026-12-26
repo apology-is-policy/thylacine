@@ -1496,22 +1496,22 @@ void test_proc_wait_pid_for_report_not_reap(void) {
     // Stop report: pid + WAIT_STATUS_STOPPED; the child is NOT reaped
     // (still ALIVE + still matched: the second poll answers 0, where a
     // reaped child would answer -1 no-match).
-    c->stop_report_pending = true;
+    c->stop_report = NOTE_SIG_TSTP;
     TEST_EXPECT_EQ(wait_pid_for(cpid, WAIT_UNTRACED | WAIT_WNOHANG, &st),
         cpid, "the stop latch reports the child's pid");
     TEST_EXPECT_EQ(st, WAIT_STATUS_STOPPED, "packed stopped status");
     TEST_ASSERT(WAIT_IF_STOPPED(st) && !WAIT_IF_EXITED(st) &&
                 !WAIT_IF_CONTINUED(st), "stopped decodes as stopped only");
     TEST_ASSERT(c->state == PROC_STATE_ALIVE, "the report did not reap");
-    TEST_ASSERT(!c->stop_report_pending, "the report consumed the latch");
+    TEST_ASSERT(!c->stop_report, "the report consumed the latch");
     TEST_EXPECT_EQ(wait_pid_for(cpid, WAIT_UNTRACED | WAIT_WNOHANG, &st), 0,
         "a consumed latch reports nothing further");
 
     // A plain wait neither sees nor consumes a latch.
-    c->stop_report_pending = true;
+    c->stop_report = NOTE_SIG_TSTP;
     TEST_EXPECT_EQ(wait_pid_for(cpid, WAIT_WNOHANG, &st), 0,
         "a plain wait does not see the stop latch");
-    TEST_ASSERT(c->stop_report_pending,
+    TEST_ASSERT(c->stop_report,
         "a plain wait did not consume the latch");
 
     // Precedence: continue outranks stop; each consumed independently.
@@ -1528,25 +1528,28 @@ void test_proc_wait_pid_for_report_not_reap(void) {
     TEST_EXPECT_EQ(st, WAIT_STATUS_STOPPED, "the second report is the stop");
 
     // The group selector composes with reports.
-    c->stop_report_pending = true;
+    c->stop_report = NOTE_SIG_TTIN;
     TEST_EXPECT_EQ(wait_pid_for(-(int)c->pgid,
         WAIT_UNTRACED | WAIT_WNOHANG, &st), cpid,
         "the pgrp selector reaches a latched child");
+    TEST_EXPECT_EQ(st, 0x7f | (21 << 8), "a read from the background is reported as SIGTTIN");
+    TEST_ASSERT(WAIT_IF_STOPPED(st) && WAIT_STOPSIG(st) == 21 && st != WAIT_STATUS_STOPPED,
+        "and decodes as a stop, not as the suspend key's");
 
     // A dying child reports neither latch (DEBUG-FS-DESIGN 5g): it is not
     // stopped, and its zombie reports the death. The latches stay set, and the
     // same child with the death unpublished -- one variable away -- reports.
-    c->stop_report_pending = true;
+    c->stop_report = NOTE_SIG_TSTP;
     c->cont_report_pending = true;
     __atomic_store_n(&c->group_exit_msg, "killed", __ATOMIC_RELEASE);
     int  dying_r = wait_pid_for(cpid,
         WAIT_UNTRACED | WAIT_CONTINUED | WAIT_WNOHANG, &st);
-    bool dying_left = c->stop_report_pending && c->cont_report_pending;
+    bool dying_left = c->stop_report && c->cont_report_pending;
     __atomic_store_n(&c->group_exit_msg, NULL, __ATOMIC_RELEASE);
     int  live_st = -42;
     int  live_r  = wait_pid_for(cpid,
         WAIT_UNTRACED | WAIT_CONTINUED | WAIT_WNOHANG, &live_st);
-    c->stop_report_pending = false;
+    c->stop_report = 0;
     legate_drop_linked(c);
     TEST_EXPECT_EQ(dying_r, 0,
         "a dying child reports neither its stop nor its continue");
@@ -1583,7 +1586,7 @@ void test_proc_wait_pid_syscall_untraced_flag(void) {
     TEST_ASSERT(c != NULL, "proc_alloc");
     proc_test_link(c);
     int cpid = c->pid;
-    c->stop_report_pending = true;
+    c->stop_report = NOTE_SIG_TSTP;
 
     // SYS_WAIT_PID(want_pid=cpid, flags=WAIT_UNTRACED, status_out=0). The
     // handler admits the flag, runs the core, and REPORTS the stop latch
@@ -1599,10 +1602,10 @@ void test_proc_wait_pid_syscall_untraced_flag(void) {
     TEST_EXPECT_EQ((s64)ctx.regs[0], (s64)cpid,
         "SYS_WAIT_PID admits WAIT_UNTRACED + reports the stop latch (pre-fix: -1)");
     TEST_ASSERT(c->state == PROC_STATE_ALIVE, "the report did not reap");
-    TEST_ASSERT(!c->stop_report_pending, "the report consumed the latch");
+    TEST_ASSERT(!c->stop_report, "the report consumed the latch");
 
     // A garbage flag bit is still rejected (the mask stayed tight).
-    c->stop_report_pending = true;
+    c->stop_report = NOTE_SIG_TSTP;
     for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
     ctx.regs[8] = SYS_WAIT_PID;
     ctx.regs[0] = (u64)(s64)cpid;
@@ -1612,7 +1615,7 @@ void test_proc_wait_pid_syscall_untraced_flag(void) {
     TEST_EXPECT_EQ((s64)ctx.regs[0], (s64)-1,
         "an unknown flag bit is still rejected");
 
-    c->stop_report_pending = false;
+    c->stop_report = 0;
     legate_drop_linked(c);
 }
 
@@ -1724,7 +1727,7 @@ void test_proc_wait_pid_syscall_packed_flag(void) {
     TEST_ASSERT(c != NULL, "proc_alloc");
     proc_test_link(c);
     int cpid = c->pid;
-    c->stop_report_pending = true;
+    c->stop_report = NOTE_SIG_TSTP;
 
     struct exception_context ctx;
     for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
@@ -1734,7 +1737,7 @@ void test_proc_wait_pid_syscall_packed_flag(void) {
     ctx.regs[2] = 0;
     TEST_SYSCALL_DISPATCH(&ctx);
     s64  r      = (s64)ctx.regs[0];
-    bool latch  = c->stop_report_pending;
+    bool latch  = c->stop_report;
     bool alive  = c->state == PROC_STATE_ALIVE;
 
     // The next bit up is still refused.
@@ -1746,7 +1749,7 @@ void test_proc_wait_pid_syscall_packed_flag(void) {
     TEST_SYSCALL_DISPATCH(&ctx);
     s64 r_bad = (s64)ctx.regs[0];
 
-    c->stop_report_pending = false;
+    c->stop_report = 0;
     legate_drop_linked(c);
     TEST_EXPECT_EQ(r, (s64)0,
         "SYS_WAIT_PID admits WAIT_PACKED: an alive child under WNOHANG answers 0 (pre-fix: -1)");
@@ -2203,11 +2206,11 @@ void test_proc_exec_reset_dispositions(void) {
                                   .restorer = 0x400100, .mask = 0x2ull };
     struct viv_ksigaction lst = { .handler = 0x400200, .flags = 0x10000000ull,
                                   .restorer = 0x400300, .mask = 0x4ull };
-    _Static_assert(VIV_SIGNOTE_THREADINT + 1u == VIV_SIGNOTE_COUNT,
+    _Static_assert(VIV_SIGNOTE_TTY_TTIN + 1u == VIV_SIGNOTE_COUNT,
                    "the last-entry seed must sit at COUNT-1");
     TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_INTERRUPT, &ign), "seed IGN");
     TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_TTY_HUP, &hnd), "seed handler");
-    TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_THREADINT, &lst), "seed COUNT-1");
+    TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_TTY_TTIN, &lst), "seed COUNT-1");
     p->sigtab     = tab;
     p->handler_va = 0x400000ull;
 
@@ -2222,7 +2225,7 @@ void test_proc_exec_reset_dispositions(void) {
                 got.mask == 0x2ull,
                 "pre: the accessor hands back the fields installed WITH the "
                 "handler (the install publishes handler last)");
-    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_THREADINT, &got),
+    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_TTY_TTIN, &got),
                 "pre: the last entry really has a handler");
 
     // Driven through the exec path's extracted note-side helper (see
@@ -2341,7 +2344,7 @@ void test_proc_job_stop_orphan_rule(void) {
         c->sid  = d->sid;
         c->pgid = (u32)c->pid;
         __atomic_store_n(&c->job_stop_req, 1u, __ATOMIC_RELEASE);
-        c->stop_report_pending = true;
+        c->stop_report = NOTE_SIG_TSTP;
         proc_test_link_child(d, c);
 
         // c2: also d's child + job-stopped, but a DIFFERENT session -- d never
@@ -2445,8 +2448,8 @@ void test_proc_dying_takes_no_stop(void) {
     proc_table_lock_release(s);
     u32  live_jreq  = __atomic_load_n(&live->job_stop_req, __ATOMIC_ACQUIRE);
     u32  dying_jreq = __atomic_load_n(&dying->job_stop_req, __ATOMIC_ACQUIRE);
-    bool live_rep   = live->stop_report_pending;
-    bool dying_rep  = dying->stop_report_pending;
+    bool live_rep   = live->stop_report;
+    bool dying_rep  = dying->stop_report;
     u32  live_dreq  = __atomic_load_n(&live->debug_stop_req, __ATOMIC_ACQUIRE);
     u32  dying_dreq = __atomic_load_n(&dying->debug_stop_req, __ATOMIC_ACQUIRE);
 

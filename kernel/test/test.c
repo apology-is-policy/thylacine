@@ -30,6 +30,7 @@
 #include <thylacine/virtio.h>       // test_virtio_device: the slot lookup
 #include <thylacine/random.h>       // test_strong_entropy: the CSPRNG's sources
 #include <thylacine/extinction.h>   // #109: terminal-park safety net
+#include <thylacine/pressure.h>
 #include <thylacine/sched.h>   // DEBUG (#857): sched_dump_runnable on any test failure
 #include <thylacine/spinlock.h>     // #109: preempt-mask across the terminal-park handshake
 #include <thylacine/spoor.h>
@@ -37,6 +38,7 @@
 #include "../../mm/magazines.h"  // test_free_pages_settled
 #include "../../mm/phys.h"   // the pool park a failing test leaves behind
 #include <thylacine/memaccount.h>   // the ledger reddens a test that breaks its pairing
+#include <thylacine/retain.h>
 #include <thylacine/torpor.h>       // a stall a failing test left armed
 #include <thylacine/devsrv.h>       // the poll hook a failing test left set
 #include <thylacine/handle.h>       // the growth hooks a failing test left armed
@@ -203,7 +205,8 @@ static struct test_case *current_test;   // defined with the runner, below
 // otherwise stops the suite. Every free of a kproc thread takes the lock
 // (test_kthread_forget, from thread_release before the Thread can be
 // recycled), so a Thread read under it is not a freed one. It nests outside a
-// CPU's run-tree lock (the sweep's walk) and inside none.
+// CPU's run-tree lock (the sweep's walk), and inside whatever an allocation of
+// user pages is made under (test_kthread_is_listed).
 #define TEST_KTHREADS_MAX 256u      // above test_kstack's largest batch (KST_N, 130)
 static spin_lock_t g_kthreads_lock = SPIN_LOCK_INIT;
 static struct {
@@ -276,6 +279,14 @@ void test_kthread_forget(struct Thread *t) {
         break;
     }
     spin_unlock_irqrestore(&g_kthreads_lock, s);
+}
+
+bool test_kthread_is_listed(const struct Thread *t) {
+    bool found = false;
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    for (u32 i = 0; i < g_nkthreads && !found; i++) found = g_kthreads[i].t == t;
+    spin_unlock_irqrestore(&g_kthreads_lock, s);
+    return found;
 }
 
 u32 test_kthreads_listed(void) {
@@ -886,6 +897,38 @@ void test_proc_free_drained(struct Proc *p) {
     proc_free(p);
 }
 
+void test_proc_adopt(struct Proc *p, struct MemoryAccount *a) {
+    account_ref(a);
+    account_unref(p->account);
+    p->account = a;
+}
+
+bool test_proc_own_account(struct Proc *p) {
+    struct MemoryAccount *a = account_child(account_root());
+    if (!a) return false;
+    test_proc_adopt(p, a);
+    account_unref(a);
+    return true;
+}
+
+u64 test_proc_retains(struct Proc *p) {
+    return account_used(p->account, CLASS_RETAIN);
+}
+
+struct test_retained test_retained_now(void) {
+    struct test_retained l;
+    retain_live_for_test(&l.units, &l.members, &l.holds);
+    l.unpaired = account_unpaired();
+    l.accounts = account_used(account_root(), CLASS_META);
+    return l;
+}
+
+bool test_retained_same(const struct test_retained *was) {
+    struct test_retained is = test_retained_now();
+    return is.units == was->units && is.members == was->members && is.holds == was->holds &&
+           is.unpaired == was->unpaired && is.accounts == was->accounts;
+}
+
 bool test_caught_root(struct Proc *p) {
     p->territory = territory_alloc();
     struct Spoor *root = territory_root_ref(current_thread()->proc->territory);
@@ -1065,6 +1108,9 @@ struct test_case g_tests[] = {
     { "phys.parked_pages_come_back",   test_phys_parked_pages_come_back,   false, NULL },
     { "phys.big_blocks_are_never_parked", test_phys_big_blocks_are_never_parked, false, NULL },
     { "phys.drain_meets_live_owners",  test_phys_drain_meets_live_owners,  false, NULL },
+    { "phys.a_peers_stock_is_free",    test_phys_a_peers_stock_is_free,    false, NULL },
+    { "phys.idle_memory_goes_for_a_block", test_phys_idle_memory_goes_for_a_block, false, NULL },
+    { "phys.a_block_that_cannot_be_made_is_given_up", test_phys_a_block_that_cannot_be_made_is_given_up, false, NULL },
     { "slub.kmem_smoke",               test_slub_kmem_smoke,               false, NULL },
     { "slub.leak_10k",                 test_slub_leak_10k,                 false, NULL },
     { "slub.kmalloc_overflow_guard",   test_slub_kmalloc_overflow_guard,   false, NULL },
@@ -1168,8 +1214,8 @@ struct test_case g_tests[] = {
                                        test_sched_yield_fast_path_no_work, false, NULL },
     { "scheduler.yield_dispatches_queued_work",
                                        test_sched_yield_dispatches_queued_work, false, NULL },
-    { "scheduler.ready_on_clamps_stale_vd",
-                                       test_sched_ready_on_clamps_stale_vd, false, NULL },
+    { "scheduler.ready_on_keeps_a_granted_key",
+                                       test_sched_ready_on_keeps_a_granted_key, false, NULL },
     { "scheduler.wake_preempts_policy",
                                        test_sched_wake_preempts_policy,    false, NULL },
     { "scheduler.wake_preempt_same_cpu",
@@ -1178,6 +1224,20 @@ struct test_case g_tests[] = {
                                        test_spinlock_preempt_count_balance, false, NULL },
     { "scheduler.preempt_gate_defers_while_locked",
                                        test_sched_preempt_gate_defers_while_locked, false, NULL },
+    { "sched_slice.a_pair_that_sleeps_is_charged",
+                                       test_sched_slice_pair_is_charged,   false, NULL },
+    { "sched_slice.a_spent_sleeper_goes_behind",
+                                       test_sched_slice_spent_goes_behind, false, NULL },
+    { "sched_slice.a_new_thread_waits_its_turn",
+                                       test_sched_slice_new_thread_waits,  false, NULL },
+    { "sched_slice.a_brief_sleeper_keeps_its_place",
+                                       test_sched_slice_brief_sleeper,     false, NULL },
+    { "sched_slice.all_the_time_is_charged",
+                                       test_sched_slice_all_time_charged,  false, NULL },
+    { "sched_slice.a_tick_ends_a_used_slice",
+                                       test_sched_slice_tick_ends_it,      false, NULL },
+    { "sched_slice.under_half_a_tick_is_over",
+                                       test_sched_slice_spent_boundary,    false, NULL },
     { "rendez.sleep_immediate_cond_true",
                                        test_rendez_sleep_immediate_cond_true,
                                                                            false, NULL },
@@ -1334,6 +1394,7 @@ struct test_case g_tests[] = {
     { "pts.syscall_gates",             test_pts_syscall_gates,             false, NULL },
     { "pts.tty_acquire_matrix",        test_pts_tty_acquire_matrix,        false, NULL },
     { "pts.tty_set_get_fg_matrix",     test_pts_tty_set_get_fg_matrix,     false, NULL },
+    { "pts.tty_groups_word",           test_pts_tty_groups_word,          false, NULL },
     { "pts.tty_signal_routing",        test_pts_tty_signal_routing,        false, NULL },
     { "pts.tty_tstp_stop_cont_seam",   test_pts_tty_tstp_stop_cont_seam,   false, NULL },
     { "pts.teardown_hup_cont",         test_pts_teardown_hup_cont,         false, NULL },
@@ -1655,6 +1716,10 @@ struct test_case g_tests[] = {
     { "weft.weave_share_and_claim",       test_weft_weave_share_and_claim,    false, NULL },
     { "weft.gpu_bo_share_and_claim",      test_weft_gpu_bo_share_and_claim,   false, NULL },
     { "weft.unshare_disarm",              test_weft_unshare_disarm,           false, NULL },
+    { "weft.share_pays_retention",        test_weft_share_pays_retention,     false, NULL },
+    { "weft.map_pays_retention",          test_weft_map_pays_retention,       false, NULL },
+    { "weft.retention_ends_last",         test_weft_retention_ends_last,      false, NULL },
+    { "weft.reap_settles_retention",      test_weft_reap_settles_retention,   false, NULL },
     { "weft.shared_map_budget_cap",       test_weft_shared_map_budget_cap,    false, NULL },
     { "weft.weave_clunk_unmap_guard",     test_weft_weave_clunk_unmap_guard,  false, NULL },
     { "weft.sharer_charge_released_at_detach", test_weft_sharer_charge_released_at_detach, false, NULL },
@@ -1751,6 +1816,7 @@ struct test_case g_tests[] = {
     { "shared_anon.node_charge_hand_over_adopts", test_shared_anon_node_charge_hand_over_adopts, false, NULL },
     { "shared_anon.node_charge_takes_all_or_none", test_shared_anon_node_charge_takes_all_or_none, false, NULL },
     { "shared_anon.node_leftovers_refunded", test_shared_anon_node_leftovers_refunded, false, NULL },
+    { "shared_anon.one_account_pays_for_a_fork", test_shared_anon_one_account_pays_for_a_fork, false, NULL },
     { "shared_anon.hand_over_in_one_step",                    test_shared_anon_hand_over_in_one_step,           false, NULL },
     { "shared_anon.the_budget_is_back_in_the_hold",           test_shared_anon_the_budget_is_back_in_the_hold,  false, NULL },
     { "demand_page.idle_image_reclaimed_under_pressure",
@@ -2036,6 +2102,8 @@ struct test_case g_tests[] = {
     { "vma.find_gap_no_fit",           test_vma_find_gap_no_fit,           false, NULL },
     { "vma.find_gap_constraints",      test_vma_find_gap_constraints,      false, NULL },
     { "vma.find_gap_straddle",         test_vma_find_gap_straddle,         false, NULL },
+    { "vma.pieces_share_a_claim",      test_vma_pieces_share_a_claim,      false, NULL },
+    { "vma.removals_share_a_list",     test_vma_removals_share_a_list,     false, NULL },
     { "sys_burrow.attach_returns_window_va",  test_sys_burrow_attach_returns_window_va,  false, NULL },
     { "sys_burrow.attach_detach_round_trip",  test_sys_burrow_attach_detach_round_trip,  false, NULL },
     { "sys_burrow.attach_distinct",           test_sys_burrow_attach_distinct,           false, NULL },
@@ -2104,7 +2172,7 @@ struct test_case g_tests[] = {
                                                test_capacity_window_sized_reservation_releases_in_bounded_steps, false, NULL },
     { "capacity.replace_window_releases_orphans", test_capacity_replace_window_releases_orphans, false, NULL },
     { "capacity.pagemap_nodes_charged_and_reclaimed", test_capacity_pagemap_nodes_charged_and_reclaimed, false, NULL },
-    { "capacity.default_is_ram_minus_reserve", test_capacity_default_is_ram_minus_reserve, false, NULL },
+    { "capacity.default_is_free_ram_minus_reserve", test_capacity_default_is_free_ram_minus_reserve, false, NULL },
     { "capacity.pool_refuses_users_keeps_tcb", test_capacity_pool_refuses_users_keeps_tcb, false, NULL },
     { "capacity.death_returns_charges_to_pool", test_capacity_death_returns_charges_to_pool, false, NULL },
     { "capacity.fork_clone_charges_pages_and_nodes", test_capacity_fork_clone_charges_pages_and_nodes, false, NULL },
@@ -2113,6 +2181,7 @@ struct test_case g_tests[] = {
     { "capacity.fork_costs_the_pool_only_its_nodes", test_capacity_fork_costs_the_pool_only_its_nodes, false, NULL },
     { "capacity.kmalloc_user_is_the_pools", test_capacity_kmalloc_user_is_the_pools, false, NULL },
     { "capacity.call_pages_are_the_procs", test_capacity_call_pages_are_the_procs, false, NULL },
+    { "capacity.a_stage_is_the_budgets_then_the_pools", test_capacity_a_stage_is_the_budgets_then_the_pools, false, NULL },
     { "mm0.today_alias_charges_each_mapping", test_mm0_today_alias_charges_each_mapping, false, NULL },
     { "mm0.today_partial_map_retains_the_whole", test_mm0_today_partial_map_retains_the_whole, false, NULL },
     { "mm0.today_orphan_pin_charges_no_proc", test_mm0_today_orphan_pin_charges_no_proc, false, NULL },
@@ -2131,6 +2200,7 @@ struct test_case g_tests[] = {
     { "account.wrong_order_release_is_counted", test_account_wrong_order_release_is_counted, false, NULL },
     { "account.grown_node_has_the_maps_sponsor", test_account_grown_node_has_the_maps_sponsor, false, NULL },
     { "account.query_reports_bytes_up_the_chain", test_account_query_reports_bytes_up_the_chain, false, NULL },
+    { "account.holder_cannot_be_driven", test_account_holder_cannot_be_driven, false, NULL },
     { "account.child_costs_its_parent_meta", test_account_child_costs_its_parent_meta, false, NULL },
     { "account.limits_change_whole_or_not_at_all", test_account_limits_change_whole_or_not_at_all, false, NULL },
     { "account.limit_bounds_the_room", test_account_limit_bounds_the_room, false, NULL },
@@ -2142,6 +2212,52 @@ struct test_case g_tests[] = {
     { "account.fid_count_is_the_subtree_sum", test_account_fid_count_is_the_subtree_sum, false, NULL },
     { "account.query_v1_writes_no_byte_past_168", test_account_query_v1_writes_no_byte_past_168, false, NULL },
     { "account.query_version_pairs_with_size", test_account_query_version_pairs_with_size, false, NULL },
+    { "account.own_pages_stop_at_the_limit", test_account_own_pages_stop_at_the_limit, false, NULL },
+    { "account.own_pages_see_what_is_set_aside", test_account_own_pages_see_what_is_set_aside, false, NULL },
+    { "account.own_limit_is_asked_before_the_pool", test_account_own_limit_is_asked_before_the_pool, false, NULL },
+    { "account.threads_and_children_stop_at_the_meta_limit", test_account_threads_and_children_stop_at_the_meta_limit, false, NULL },
+    { "account.a_fault_stops_at_the_limit", test_account_a_fault_stops_at_the_limit, false, NULL },
+    { "account.own_device_memory_is_asked_whole", test_account_own_device_memory_is_asked_whole, false, NULL },
+    { "account.own_a_session_and_what_it_caches", test_account_own_a_session_and_what_it_caches, false, NULL },
+    { "account.a_kernel_thread_names_the_payer", test_account_a_kernel_thread_names_the_payer, false, NULL },
+    { "account.a_late_limit_counts_what_was_on_its_way", test_account_a_late_limit_counts_what_was_on_its_way, false, NULL },
+    { "account.one_page_has_one_owner", test_account_one_page_has_one_owner, false, NULL },
+    { "account.siblings_share_one_limit", test_account_siblings_share_one_limit, false, NULL },
+    { "pressure.thresholds_are_where_the_level_changes", test_pressure_thresholds_are_where_the_level_changes, false, NULL },
+    { "pressure.a_level_is_left_later_than_it_is_entered", test_pressure_a_level_is_left_later_than_it_is_entered, false, NULL },
+    { "pressure.flapping_over_a_threshold_tells_once", test_pressure_flapping_over_a_threshold_tells_once, false, NULL },
+    { "pressure.a_refusal_is_heard_where_it_was_made", test_pressure_a_refusal_is_heard_where_it_was_made, false, NULL },
+    { "pressure.no_generation_comes_back", test_pressure_no_generation_comes_back, false, NULL },
+    { "pressure.a_threshold_put_up_since_stays_up", test_pressure_a_threshold_put_up_since_stays_up, false, NULL },
+    { "pressure.poll_says_what_is_unread", test_pressure_poll_says_what_is_unread, false, NULL },
+    { "pressure.a_watcher_rests_between_two_reads", test_pressure_a_watcher_rests_between_two_reads, false, NULL },
+    { "pressure.a_query_through_the_handle_is_a_read", test_pressure_a_query_through_the_handle_is_a_read, false, NULL },
+    { "pressure.a_program_watches_its_own_account", test_pressure_a_program_watches_its_own_account, false, NULL },
+    { "account.query_v3_has_the_room_of_each_class", test_account_query_v3_has_the_room_of_each_class, false, NULL },
+    { "pressure.a_change_ends_a_poll_that_has_no_end", test_pressure_a_change_ends_a_poll_that_has_no_end, false, NULL },
+    { "pressure.the_teller_walks_at_most_so_often", test_pressure_the_teller_walks_at_most_so_often, false, NULL },
+    { "pressure.a_charge_beside_a_judgement_is_not_missed", test_pressure_a_charge_beside_a_judgement_is_not_missed, false, NULL },
+    { "retain.an_alias_costs_nothing", test_retain_an_alias_costs_nothing, false, NULL },
+    { "retain.a_parent_pays_for_the_union", test_retain_a_parent_pays_for_the_union, false, NULL },
+    { "retain.settles_after_the_object_is_gone", test_retain_settles_after_the_object_is_gone, false, NULL },
+    { "retain.an_orphan_stays_charged", test_retain_an_orphan_stays_charged, false, NULL },
+    { "retain.charges_every_level_of_a_full_chain", test_retain_charges_every_level_of_a_full_chain, false, NULL },
+    { "retain.past_a_limit_is_refused_whole", test_retain_past_a_limit_is_refused_whole, false, NULL },
+    { "retain.an_unpaired_drop_is_counted", test_retain_an_unpaired_drop_is_counted, false, NULL },
+    { "retain.prepare_sets_aside_all_or_nothing", test_retain_prepare_sets_aside_all_or_nothing, false, NULL },
+    { "retain.a_claim_walks_the_list_once", test_retain_a_claim_walks_the_list_once, false, NULL },
+    { "retain.a_name_can_be_taken_back", test_retain_a_name_can_be_taken_back, false, NULL },
+    { "retain.a_claim_from_anothers"  , test_retain_a_claim_from_anothers,   false, NULL },
+    { "retain.a_hold_is_one_claim_for_many", test_retain_a_hold_is_one_claim_for_many, false, NULL },
+    { "retain.a_list_owes_what_lost_its_last", test_retain_a_list_owes_what_lost_its_last, false, NULL },
+    { "retain.a_hold_refused_leaves_nothing", test_retain_a_hold_refused_leaves_nothing, false, NULL },
+    { "retain.siblings_pay_once_above", test_retain_siblings_pay_once_above, false, NULL },
+    { "voucher.sets_pages_aside", test_voucher_sets_pages_aside, false, NULL },
+    { "voucher.pays_for_a_block", test_voucher_pays_for_a_block, false, NULL },
+    { "voucher.ends_under_a_draw", test_voucher_ends_under_a_draw, false, NULL },
+    { "voucher.bounds", test_voucher_bounds, false, NULL },
+    { "voucher.program_has_a_bound", test_voucher_program_has_a_bound, false, NULL },
+    { "voucher.comes_out_of_the_pool", test_voucher_comes_out_of_the_pool, false, NULL },
     { "vma.range_is_mapped",              test_vma_range_is_mapped,              false, NULL },
     { "pagemap.grow_keeps_every_page",    test_pagemap_grow_keeps_every_page,    false, NULL },
     { "anon_merge.adjacent_reserves_share_one_mapping", test_anon_merge_adjacent_reserves_share_one_mapping, false, NULL },
@@ -2153,6 +2269,7 @@ struct test_case g_tests[] = {
     { "anon_merge.fork_clones_the_merged_burrow", test_anon_merge_fork_clones_the_merged_burrow, false, NULL },
     { "anon_merge.unmap_releases_lazy_slots", test_anon_merge_unmap_releases_lazy_slots, false, NULL },
     { "anon_merge.second_bias_is_never_extended", test_anon_merge_second_bias_is_never_extended, false, NULL },
+    { "anon_merge.a_claimed_burrow_is_never_extended", test_anon_merge_a_claimed_burrow_is_never_extended, false, NULL },
     { "anon_merge.another_space_is_never_extended", test_anon_merge_another_space_is_never_extended, false, NULL },
     { "demand_page.eager_copy_charge_pairing", test_mmap_eager_copy_charge_pairing,      false, NULL },
     { "torpor.wait_rejects_bad_args",          test_torpor_wait_rejects_bad_args,          false, NULL },
@@ -2217,6 +2334,8 @@ struct test_case g_tests[] = {
     { "loom.register_buffers_replace",   test_loom_register_buffers_replace,   false, NULL },
     { "loom.ring_charge_balance",        test_loom_ring_charge_balance,        false, NULL },
     { "loom.regbuf_charge_balance",      test_loom_regbuf_charge_balance,      false, NULL },
+    { "loom.buffer_pays_retention",      test_loom_buffer_pays_retention,      false, NULL },
+    { "loom.private_buffer_pays_retention", test_loom_private_buffer_pays_retention, false, NULL },
     { "loom.regbuf_foreign_charge_not_refunded", test_loom_regbuf_foreign_charge_not_refunded, false, NULL },
     { "loom.a_block_it_writes_is_not_forked", test_loom_a_block_it_writes_is_not_forked, false, NULL },
     { "loom.post_cqe_back_pressure",     test_loom_post_cqe_back_pressure,     false, NULL },
@@ -2289,6 +2408,12 @@ struct test_case g_tests[] = {
     { "proc.exit_tail_runs_to_its_end",         test_proc_exit_tail_runs_to_its_end,         false, NULL },
     { "proc.exec_waits_for_exiting_peer",       test_proc_exec_waits_for_exiting_peer,       false, NULL },
     { "proc.exec_waits_for_exiting_peer_on_another_cpu", test_proc_exec_waits_for_exiting_peer_on_another_cpu, false, NULL },
+    { "exit_space.memory_goes_before_the_wait", test_exit_space_memory_goes_before_the_wait, false, NULL },
+    { "exit_space.nothing_is_translated", test_exit_space_nothing_is_translated, false, NULL },
+    { "exit_space.waits_for_a_peers_tail", test_exit_space_waits_for_a_peers_tail, false, NULL },
+    { "exit_space.the_last_word_is_written", test_exit_space_the_last_word_is_written, false, NULL },
+    { "exit_space.who_has_left_is_no_sharer", test_exit_space_who_has_left_is_no_sharer, false, NULL },
+    { "exit_space.answers_for_the_image_it_left", test_exit_space_answers_for_the_image_it_left, false, NULL },
     { "proc.spawn_refused_in_dying_proc",       test_proc_spawn_refused_in_dying_proc,       false, NULL },
     { "thread.tid_and_pid_spaces_refuse_when_spent", test_thread_tid_and_pid_spaces_refuse_when_spent, false, NULL },
     { "proc.ids_are_one_space",                test_proc_ids_are_one_space,                false, NULL },
@@ -2548,12 +2673,13 @@ struct test_case g_tests[] = {
     { "devproc.debug_authorized_predicate",   test_devproc_debug_authorized_predicate,   false, NULL },
     { "devproc.debug_cap_cover_predicate",     test_devproc_debug_cap_cover_predicate,     false, NULL },
     { "devproc.debug_cap_cover_attach",        test_devproc_debug_cap_cover_attach,        false, NULL },
+    { "devproc.debug_stays_under_the_account", test_devproc_debug_stays_under_the_account, false, NULL },
+    { "devproc.debug_account_attach",          test_devproc_debug_account_attach,          false, NULL },
     { "devproc.dump_seal_predicate",           test_devproc_dump_seal_predicate,           false, NULL },
     { "devproc.dump_seal_disclosure",          test_devproc_dump_seal_disclosure,          false, NULL },
     { "devproc.image_cover_join",              test_devproc_image_cover_join,              false, NULL },
     { "devproc.image_seal_join",               test_devproc_image_seal_join,               false, NULL },
     { "proc.seal_stamps_the_image",            test_proc_seal_stamps_the_image,            false, NULL },
-    { "proc.elevation_ignores_a_zombie_sharer", test_proc_elevation_ignores_a_zombie_sharer, false, NULL },
     { "proc.debug_taint_refuses_elevation",    test_proc_debug_taint_refuses_elevation,    false, NULL },
     { "proc.debug_taint_crosses_fork",         test_proc_debug_taint_crosses_fork,         false, NULL },
     { "devproc.share_join_cover",              test_devproc_share_join_cover,              false, NULL },
@@ -2573,6 +2699,7 @@ struct test_case g_tests[] = {
     { "devproc.debug_stop_start_resume",       test_devproc_debug_stop_start_resume,       false, NULL },
     { "devproc.debug_mem",                     test_devproc_debug_mem,                     false, NULL },
     { "devproc.mem_waits_outside_the_hold",    test_devproc_mem_waits_outside_the_hold,    false, NULL },
+    { "devproc.mem_of_a_target_that_left",     test_devproc_mem_of_a_target_that_left,     false, NULL },
     { "devproc.debug_regs",                    test_devproc_debug_regs,                    false, NULL },
     { "devproc.thread_files_name_their_thread", test_devproc_thread_files_name_their_thread, false, NULL },
     { "devproc.thread_step_names_its_thread",  test_devproc_thread_step_names_its_thread,  false, NULL },
@@ -2591,6 +2718,7 @@ struct test_case g_tests[] = {
     { "hwdebug.wp_table",                      test_hwdebug_wp_table,                      false, NULL },
     { "hwdebug.wp_encode",                     test_hwdebug_wp_encode,                     false, NULL },
     { "cons.blocking_read_wakeup",     test_cons_blocking_read_wakeup,     false, NULL },
+    { "cons.eof_wakes_a_reader", test_cons_eof_wakes_a_reader, false, NULL },
     { "cons.tx_role_serializes_writers", test_cons_tx_role_serializes_writers, false, NULL },
     { "cons.kernel_writer_bracket",    test_cons_kernel_writer_bracket,    false, NULL },
     { "cons.tx_room_wait_and_deadline", test_cons_tx_room_wait_and_deadline, false, NULL },
@@ -2678,6 +2806,7 @@ struct test_case g_tests[] = {
     { "cons.graphical_seat_episode_medium", test_cons_graphical_seat_episode_medium, false, NULL },
     { "cons.graphical_seat_service_death", test_cons_graphical_seat_service_death, false, NULL },
     { "cons.graphical_seat_service_death_grant", test_cons_graphical_seat_service_death_grant, false, NULL },
+    { "cons.graphical_seat_poll", test_cons_graphical_seat_poll, false, NULL },
     { "cons.episode_gate",             test_cons_episode_gate,             false, NULL },
     { "cons.episode_relinquish_ends",  test_cons_episode_relinquish_ends,  false, NULL },
     { "cons.episode_trusted_death_ends",
@@ -2716,6 +2845,14 @@ struct test_case g_tests[] = {
     { "cons.cook_line_overflow",       test_cons_cook_line_overflow,       false, NULL },
     { "cons.cook_mode_flip_delivers", test_cons_cook_mode_flip_delivers, false, NULL },
     { "cons.cook_isig_discards_pending_line", test_cons_cook_isig_discards_pending_line, false, NULL },
+    { "cons.eof_ends_a_read", test_cons_eof_ends_a_read, false, NULL },
+    { "cons.eof_goes_with_line_mode", test_cons_eof_goes_with_line_mode, false, NULL },
+    { "cons.eof_refused_whole", test_cons_eof_refused_whole, false, NULL },
+    { "cons.eof_behind_a_full_ring", test_cons_eof_behind_a_full_ring, false, NULL },
+    { "cons.eof_goes_with_its_episode", test_cons_eof_goes_with_its_episode, false, NULL },
+    { "cons.eof_refused_of_the_feed", test_cons_eof_refused_of_the_feed, false, NULL },
+    { "cons.eof_ends_its_own_job_only", test_cons_eof_ends_its_own_job_only, false, NULL },
+    { "cons.episode_abandoned_keeps_its_keys", test_cons_episode_abandoned_keeps_its_keys, false, NULL },
     { "cons.cook_canonical_poll_edge", test_cons_cook_canonical_poll_edge, false, NULL },
     { "cons.drain_tap_mirrors_output", test_cons_drain_tap_mirrors_output, false, NULL },
     { "cons.sys_puts_uses_shared_console_path", test_cons_sys_puts_uses_shared_console_path, false, NULL },
@@ -2892,6 +3029,7 @@ struct test_case g_tests[] = {
     { "devctl.write_rejected",         test_devctl_write_rejected,         false, NULL },
     { "devctl.read_dir_returns_neg1",  test_devctl_read_dir_returns_neg1,  false, NULL },
     { "devctl.stat_native_shapes",     test_devctl_stat_native_shapes,     false, NULL },
+    { "devctl.status_of_the_dead_has_its_peak", test_devctl_status_of_the_dead_has_its_peak, false, NULL },
     { "devctl.read_9p_sessions_format",
                                        test_devctl_read_9p_sessions_format, false, NULL },
     { "devdev.bestiary_smoke",         test_devdev_bestiary_smoke,         false, NULL },
@@ -2904,6 +3042,7 @@ struct test_case g_tests[] = {
     { "devdev.stat_native_leaves",     test_devdev_stat_native_leaves,     false, NULL },
     { "devdev.cons_gate",              test_devdev_cons_gate,              false, NULL },
     { "devdev.renderer_gate",          test_devdev_renderer_gate,          false, NULL },
+    { "devdev.seat_gate", test_devdev_seat_gate, false, NULL },
     { "devdev.drain_opath_clone_no_disarm", test_devdev_drain_opath_clone_no_disarm, false, NULL },
     { "devdev.drain_walk_off_opened_dev_no_disarm", test_devdev_drain_walk_off_opened_dev_no_disarm, false, NULL },
     { "devdev.unborn_child_runs_close", test_devdev_unborn_child_runs_close, false, NULL },
@@ -2979,6 +3118,7 @@ struct test_case g_tests[] = {
                                        test_allowance_irq_create_refusals_are_eacces, false, NULL },
     { "allowance.dma_create_refusals_are_eacces",
                                        test_allowance_dma_create_refusals_are_eacces, false, NULL },
+    { "allowance.dma_handle_pays_retention", test_allowance_dma_handle_pays_retention, false, NULL },
     { "allowance.dma_create_weave_refusals_are_eacces",
                                        test_allowance_dma_create_weave_refusals_are_eacces, false, NULL },
     { "allowance.dma_create_gpu_bo_refusals_are_eacces",
@@ -3157,6 +3297,10 @@ struct test_case g_tests[] = {
     { "devsrv.srv_peer_gate",          test_devsrv_srv_peer_gate,          false, NULL },
     { "devsrv.srv_peer_bad_args",      test_devsrv_srv_peer_bad_args,      false, NULL },
     { "devsrv.seat_import_gates",      test_devsrv_seat_import_gates,      false, NULL },
+    { "devsrv.vouchers_cross_a_connection", test_devsrv_vouchers_cross_a_connection, false, NULL },
+    { "devsrv.vouchers_end_with_their_maker", test_devsrv_vouchers_end_with_their_maker, false, NULL },
+    { "devsrv.a_buffer_is_paid_for_until_its_last_holder_goes", test_devsrv_a_buffer_is_paid_for_until_its_last_holder_goes, false, NULL },
+    { "devsrv.a_thousand_rounds_leave_nothing", test_devsrv_a_thousand_rounds_leave_nothing, false, NULL },
     { "srv_again.a_path_finds_the_new_server",
                                        test_srv_again_a_path_finds_the_new_server,
                                                                            false, NULL },
@@ -3193,6 +3337,10 @@ struct test_case g_tests[] = {
     { "srv_again.the_first_opener_pays",
                                        test_srv_again_the_first_opener_pays,
                                                                            false, NULL },
+    { "srv_again.no_room_is_no_connection", test_srv_again_no_room_is_no_connection, false, NULL },
+    { "srv_again.a_failed_opening_costs_nothing",
+                                       test_srv_again_a_failed_opening_costs_nothing,
+                                       false, NULL },
     { "srv_again.only_the_same_server_takes_the_place",
                                        test_srv_again_only_the_same_server_takes_the_place,
                                                                            false, NULL },
@@ -3278,6 +3426,7 @@ struct test_case g_tests[] = {
     { "pci.msi_allocator", test_pci_msi_allocator, false, NULL },
     { "pci.intx_recovery", test_pci_intx_recovery, false, NULL },
     { "pci.intx_close_dispatch", test_pci_intx_close_dispatch, false, NULL },
+    { "pci.irq_poll", test_pci_irq_poll, false, NULL },
     { "pci.shared_irq_tickets",        test_pci_irq_shared_tickets,        false, NULL },
     { "pci.msix_windows",             test_pci_msix_windows,             false, NULL },
     { "pci.walk_caps_shm",             test_pci_walk_caps_shm,             false, NULL },
@@ -3399,6 +3548,9 @@ struct test_case g_tests[] = {
                                        test_9p_session_shares_follow_the_table, false, NULL },
     { "9p_session.own_chunks_need_no_memory",
                                        test_9p_session_own_chunks_need_no_memory, false, NULL },
+    { "9p_session.a_limited_payer_is_asked_apart",
+                                       test_9p_session_a_limited_payer_is_asked_apart, false, NULL },
+    { "9p_session.a_limited_payer_has_its_own_chunks_first", test_9p_session_a_limited_payer_has_its_own_chunks_first, false, NULL },
     { "9p_session.tables_in_a_full_pool",
                                        test_9p_session_tables_in_a_full_pool, false, NULL },
     { "9p_session.reserved_tags_cap_the_table",
@@ -3798,6 +3950,12 @@ struct test_case g_tests[] = {
                                        test_9p_client_slot_waiters_pass_once, false, NULL },
     { "9p_client.refused_submit_reads_first",
                                        test_9p_client_refused_submit_reads_first, false, NULL },
+    { "9p_client.table_waits_under_a_limit",
+                                       test_9p_client_table_waits_under_a_limit, false, NULL },
+    { "9p_client.a_late_piece_under_a_limit",
+                                       test_9p_client_a_late_piece_under_a_limit, false, NULL },
+    { "9p_client.async_growth_under_a_limit",
+                                       test_9p_client_async_growth_under_a_limit, false, NULL },
     { "9p_client.fid_wait_asks_for_memory",
                                        test_9p_client_fid_wait_asks_for_memory, false, NULL },
     { "9p_client.parked_ops_in_a_full_pool",
@@ -3934,6 +4092,7 @@ struct test_case g_tests[] = {
     { "dev9p.qid_type_from_wire",      test_dev9p_qid_type_from_wire,      false, NULL },
     { "dev9p.content_versioned_follows_latch", test_dev9p_content_versioned_follows_latch, false, NULL },
     { "dev9p.stored_is_a_plain_versioned_file", test_dev9p_stored_is_a_plain_versioned_file, false, NULL },
+    { "dev9p.a_conversation_backs_no_mapping", test_dev9p_a_conversation_backs_no_mapping, false, NULL },
     { "dev9p.attach_client_root_spoor",test_dev9p_attach_client_root_spoor,false, NULL },
     { "dev9p.walk_one_component",      test_dev9p_walk_one_component,      false, NULL },
     { "dev9p.walk_clone",              test_dev9p_walk_clone,              false, NULL },
@@ -4017,6 +4176,7 @@ struct test_case g_tests[] = {
     { "dev9p.poll_in_a_full_pool",
                                        test_dev9p_poll_in_a_full_pool, false, NULL },
     { "dev9p.poll_unanswered_snapshot_fails_safe", test_dev9p_poll_unanswered_snapshot_fails_safe, false, NULL },
+    { "dev9p.poll_death_in_the_settle", test_dev9p_poll_death_in_the_settle, false, NULL },
     { "dev9p.poll_arm_wakes_the_parked_poller", test_dev9p_poll_arm_wakes_the_parked_poller, false, NULL },
     { "dev9p.poll_retry_timer_is_a_wake", test_dev9p_poll_retry_timer_is_a_wake, false, NULL },
     { "dev9p.poll_widen_keeps_the_old_arm_until_replaced", test_dev9p_poll_widen_keeps_the_old_arm_until_replaced, false, NULL },
@@ -4555,6 +4715,7 @@ struct test_case g_tests[] = {
     { "waterhole.map_words",                                  test_waterhole_map_words,                          false, NULL },
     { "waterhole.part_counts_the_whole",                      test_waterhole_part_counts_the_whole,              false, NULL },
     { "waterhole.map_outlives_the_handle",                    test_waterhole_map_outlives_the_handle,            false, NULL },
+    { "waterhole.map_pays_retention",                         test_waterhole_map_pays_retention,                 false, NULL },
     { "waterhole.map_unwinds",                                test_waterhole_map_unwinds,                        false, NULL },
     { "waterhole.map_limit",                                  test_waterhole_map_limit,                          false, NULL },
     { "waterhole.map_within_the_budget",                      test_waterhole_map_within_the_budget,              false, NULL },
@@ -4566,6 +4727,7 @@ struct test_case g_tests[] = {
     { "long_loops.populate",                                  test_long_loops_populate,                          false, NULL },
     { "long_loops.copy_of_a_file",                            test_long_loops_copy_of_a_file,                    false, NULL },
     { "long_loops.exec",                                      test_long_loops_exec,                              false, NULL },
+    { "long_loops.claims",                                    test_long_loops_claims,                            false, NULL },
     { "long_loops.cache_sync",                                test_long_loops_cache_sync,                        false, NULL },
     { "long_loops.jit_destroy",                               test_long_loops_jit_destroy,                      false, NULL },
     { "long_loops.jit_free",                                  test_long_loops_jit_free,                         false, NULL },
@@ -4604,6 +4766,7 @@ struct test_case g_tests[] = {
     { "long_loops.leaves_go_last",                            test_long_loops_leaves_go_last,                   false, NULL },
     { "long_loops.fork",                                      test_long_loops_fork,                             false, NULL },
     { "long_loops.one_leaves_at_a_time",                      test_long_loops_one_leaves_at_a_time,             false, NULL },
+    { "long_loops.help_frees_nothing",                        test_long_loops_help_frees_nothing,               false, NULL },
     { "long_loops.the_older_ends_first",                      test_long_loops_the_older_ends_first,             false, NULL },
     { "long_loops.kinds_that_leave",                          test_long_loops_kinds_that_leave,                 false, NULL },
     { "long_loops.protect_refused_late",                      test_long_loops_protect_refused_late,             false, NULL },
@@ -4626,12 +4789,18 @@ struct test_case g_tests[] = {
     { "mycelium.loops_end",                                   test_mycelium_loops_end,                           false, NULL },
     { "mycelium.release_gives_way",                          test_mycelium_release_gives_way,                    false, NULL },
     { "mycelium.an_end_on_itself",                           test_mycelium_an_end_on_itself,                     false, NULL },
+    { "mycelium.a_refused_claim_changes_nothing",            test_mycelium_a_refused_claim_changes_nothing,      false, NULL },
+    { "mycelium.the_offer_may_go_between_the_looks",         test_mycelium_the_offer_may_go_between_the_looks,   false, NULL },
+    { "mycelium.a_maker_gone_still_settles",                 test_mycelium_a_maker_gone_still_settles,           false, NULL },
     { "mycelium.a_claimed_end_is_its_holders",               test_mycelium_a_claimed_end_is_its_holders,         false, NULL },
     { "mycelium.long_chain",                                  test_mycelium_long_chain,                          false, NULL },
     { "mycelium.exit_ends_offers_before_it_is_seen",          test_mycelium_exit_ends_offers_before_it_is_seen,  false, NULL },
     { "mycelium.one_winner",                                  test_mycelium_one_winner,                          false, NULL },
     { "mycelium.system_calls",                                test_mycelium_system_calls,                        false, NULL },
     { "poll.ready_immediately_pollin",          test_poll_ready_immediately_pollin,          false, NULL },
+    { "poll.irq_handle", test_poll_irq_handle, false, NULL },
+    { "poll.irq_one_call", test_poll_irq_one_call, false, NULL },
+    { "poll.irq_wakes_from_handler", test_poll_irq_wakes_from_handler, false, NULL },
     { "poll.ready_immediately_pollout",         test_poll_ready_immediately_pollout,         false, NULL },
     { "poll.timeout_zero_not_ready",            test_poll_timeout_zero_not_ready,            false, NULL },
     { "poll.timeout_positive_fires",            test_poll_timeout_positive_fires,            false, NULL },
@@ -4662,6 +4831,8 @@ struct test_case g_tests[] = {
     { "poll.devsrv_client_kernel_attached_pollnval", test_poll_devsrv_client_kernel_attached_pollnval, false, NULL },
     { "poll.devsrv_client_wakes_on_teardown", test_poll_devsrv_client_wakes_on_teardown, false, NULL },
     { "poll.timeout_survives_a_busy_list", test_poll_timeout_survives_a_busy_list, false, NULL },
+    { "poll.the_first_due_time_ends_the_park", test_poll_the_first_due_time_ends_the_park, false, NULL },
+    { "poll.a_due_time_beside_the_deadline", test_poll_a_due_time_beside_the_deadline, false, NULL },
     { "poll.death_ends_a_noise_driven_poll", test_poll_death_ends_a_noise_driven_poll, false, NULL },
     { "poll.stop_parks_a_noise_driven_poll", test_poll_stop_parks_a_noise_driven_poll, false, NULL },
     { "poll.caught_note_ends_park",          test_poll_caught_note_ends_park,          false, NULL },
@@ -4671,6 +4842,7 @@ struct test_case g_tests[] = {
     { "thread.kstack_watermark_follows_the_frontier", test_thread_kstack_watermark_follows_the_frontier, false, NULL },
     { "thread.kstack_fault_off_the_range_is_no_overflow", test_thread_kstack_fault_off_the_range_is_no_overflow, false, NULL },
     { "poll.noise_keeps_it_looping", test_poll_noise_keeps_it_looping, false, NULL },
+    { "poll.a_continue_ends_no_plain_poll", test_poll_a_continue_ends_no_plain_poll, false, NULL },
     { "poll.noise_keeps_the_deadline", test_poll_noise_keeps_the_deadline, false, NULL },
     { "poll.null_obj_spoor_pollnval",           test_poll_null_obj_spoor_pollnval,           false, NULL },
     { "poll.mixed_spoor_and_srv",               test_poll_mixed_spoor_and_srv,               false, NULL },
@@ -4679,6 +4851,19 @@ struct test_case g_tests[] = {
     { "poll.long_call_is_paid_for",             test_poll_long_call_is_paid_for,             false, NULL },
     { "poll.arrays_are_counted_on_the_proc", test_poll_arrays_are_counted_on_the_proc, false, NULL },
     { "poll.pre_resolved_spoor",                test_poll_pre_resolved_spoor,                false, NULL },
+    { "tty_read.waits_for_readiness", test_tty_read_waits_for_readiness, false, NULL },
+    { "tty_read.from_behind_stops_the_job", test_tty_read_from_behind_stops_the_job, false, NULL },
+    { "tty_read.stopped_wait_takes_nothing", test_tty_read_stopped_wait_takes_nothing, false, NULL },
+    { "tty_read.resume_reaches_a_sleeper", test_tty_read_resume_reaches_a_sleeper, false, NULL },
+    { "tty_read.fg_beats_the_stop", test_tty_read_fg_beats_the_stop, false, NULL },
+    { "tty_read.stop_beats_the_request", test_tty_read_stop_beats_the_request, false, NULL },
+    { "tty_read.resume_marks_first", test_tty_read_resume_marks_first, false, NULL },
+    { "tty_read.a_handler_goes_first", test_tty_read_a_handler_goes_first, false, NULL },
+    { "tty_read.refused_when_nothing_stops", test_tty_read_refused_when_nothing_stops, false, NULL },
+    { "tty_read.caught", test_tty_read_caught, false, NULL },
+    { "tty_read.asks_its_own_session", test_tty_read_asks_its_own_session, false, NULL },
+    { "tty_read.loom", test_tty_read_loom, false, NULL },
+    { "tty_read.short_of_memory", test_tty_read_short_of_memory, false, NULL },
     { "poll.wake_reaches_every_hook_in_batches", test_poll_wake_reaches_every_hook_in_batches, false, NULL },
     { "poll.wake_batches_owe_only_older_hooks", test_poll_wake_batches_owe_only_older_hooks, false, NULL },
     { "poll.wake_steps_over_another_walks_bookmark", test_poll_wake_steps_over_another_walks_bookmark, false, NULL },
@@ -4994,6 +5179,11 @@ struct test_case g_tests[] = {
     { "dma_map.proc_free_releases_kobj",
                                        test_dma_map_proc_free_releases_kobj,
                                                                            false, NULL },
+    { "dma_map.buffer_pays_retention", test_dma_buffer_pays_retention,     false, NULL },
+    { "dma_map.each_remover_settles",  test_dma_each_remover_settles,      false, NULL },
+    { "dma_map.retention_ends_last",   test_dma_retention_ends_last,       false, NULL },
+    { "dma_map.plan_is_what_an_object_takes", test_dma_plan_is_what_an_object_takes, false, NULL },
+    { "dma_map.a_limit_refuses_a_buffer", test_dma_a_limit_refuses_a_buffer, false, NULL },
     { "skein.blocks_tile_the_buffer",  test_skein_blocks_tile_the_buffer,  false, NULL },
     { "skein.offset_resolution",       test_skein_offset_resolution,       false, NULL },
     { "skein.small_weave_stays_one_block",
@@ -5178,6 +5368,7 @@ struct test_case g_tests[] = {
     { "stalk.path_rename", test_stalk_path_rename, false, NULL },
     { "stalk.path_names_in_unions_and_mounts", test_stalk_path_names_in_unions_and_mounts, false, NULL },
     { "stalk.path_calls_need_no_handle", test_stalk_path_calls_need_no_handle, false, NULL },
+    { "stalk.path_calls_at_a_memory_limit", test_stalk_path_calls_at_a_memory_limit, false, NULL },
     { "stalk.path_too_long", test_stalk_path_too_long, false, NULL },
     { NULL, NULL, false, NULL },          // sentinel
 };
@@ -5498,6 +5689,19 @@ static void test_drain_run_tree(void) {
         sched();
 }
 
+// The kernel's own threads rest while nothing is asked of them, so a test may assert that
+// nothing is runnable. Two can still be busy when a test is over. The pressure teller comes back
+// by itself: it sleeps a gap after each walk, and is runnable for a moment when that is over, in
+// whichever test runs by then. The writer of the lines that an episode kept back is on its way to
+// sleep after the last of them. So both are waited for between two tests. One that does not come
+// to rest is left for the assertion.
+static void test_wait_for_own_threads(void) {
+    const u64 t0 = timer_now_ns();
+    while ((!pressure_teller_rests_for_test() || !cons_test_held_rests()) &&
+           timer_now_ns() - t0 < TEST_STRAY_WAIT_NS)
+        sched();
+}
+
 // #134's child-Proc wait expiries, named where they are observed: after every
 // test, and before a halt ends the run.
 static void report_proc_wait_timeouts(void) {
@@ -5552,12 +5756,25 @@ void test_run_all(void) {
         current_test->fail_msg = NULL;
         g_test_skipped = false;
         total_count++;
+        test_wait_for_own_threads();
 
         uart_puts("    [test] ");
         uart_puts(current_test->name);
         uart_puts(" ... ");
 
         current_test->fn();
+
+        // A spinlock first, since what follows may sleep, which ends the boot under one.
+        // An assertion between a lock and its unlock leaves it held, and every demand
+        // fault is refused from there on. Whose lock it was the count does not say.
+        if (current_thread()->preempt_count != 0u) {
+            uart_puts("LOCK-HELD(");
+            uart_putdec(current_thread()->preempt_count);
+            uart_puts(") ");
+            current_thread()->preempt_count = 0u;
+            if (!current_test->failed)
+                test_fail("test left a spinlock held (see LOCK-HELD)");
+        }
 
         // #130-R2 F2: release console/UART state the test left armed, and FAIL
         // the test that left it. Every one of these is armed for a window and
@@ -5633,6 +5850,13 @@ void test_run_all(void) {
             uart_puts("ADDRSPACE-OVERREFUND ");
             if (!current_test->failed)
                 test_fail("an address space count was refunded past zero (see ADDRSPACE-OVERREFUND)");
+        }
+
+        // A kernel thread took pages and did not say whose they are, so no limit was asked.
+        if (account_unnamed_take_for_test() != 0u) {
+            uart_puts("ACCOUNT-UNNAMED ");
+            if (!current_test->failed)
+                test_fail("a kernel thread allocated user pages without naming an account (see ACCOUNT-UNNAMED)");
         }
 
         // A ticking secondary steals test threads (the #810 class), and a test

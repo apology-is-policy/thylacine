@@ -11,12 +11,11 @@
 // rendez.h). Scheduler-tick preemption + IRQ-mask discipline land at
 // P2-Bc.
 //
-// At P2-Ba+P2-Bb: simplified EEVDF — each thread has an integer vd_t
-// (virtual deadline). On yield, current's vd_t is advanced past the
-// run tree's max so it lands at the back of the rotation; pick-next
-// chooses the runnable thread with min vd_t. Full EEVDF math (vd_t =
-// ve_t + slice × W_total / w_self with weighted virtual time advance)
-// lands at P2-Bc.
+// Simplified EEVDF: a thread's key vd_t is the time its slice was granted, and
+// pick-next chooses the runnable thread with the least. A slice is charged for
+// all the thread runs, over however many sleeps, and one that is used up or
+// yielded is granted anew, behind every thread already waiting. The weighted
+// math (vd_t = ve_t + slice × W_total / w_self) is not built (ARCH 8.2).
 
 #ifndef THYLACINE_SCHED_H
 #define THYLACINE_SCHED_H
@@ -42,11 +41,12 @@ struct Thread;
 // SCHED_CAPACITY_SCALE and the placement policy is inert.
 #define SCHED_CAPACITY_SCALE    1024u
 
-// Default scheduler slice in ticks. At 1000 Hz this is 6 ms, matching
-// Linux EEVDF's default `sched_latency_ns / sched_min_granularity` ~=
-// 6 ms. Per ARCH §8.2 — slice_size is tunable at /ctl/sched/slice-size
-// post-Phase 4 (when /ctl/ exists); v1.0 P2-Bc bakes the default.
-#define THREAD_DEFAULT_SLICE_TICKS  6
+// A slice: how long a thread may run, sleeps not counted, before it goes behind
+// the threads that wait (ARCH 8.2). Nanoseconds, since most runs end between
+// two ticks; the tick, every SCHED_TICK_NS, is what ends one that does not.
+#define SCHED_TICK_HZ    1000                          // what boot_main asks timer_init for
+#define SCHED_TICK_NS    (1000000000 / SCHED_TICK_HZ)
+#define THREAD_SLICE_NS  (6 * SCHED_TICK_NS)
 
 // Initialize THIS CPU's scheduler state. Must be called AFTER the CPU's
 // idle thread is parked in TPIDR_EL1 — the idle thread is what sched()
@@ -89,6 +89,11 @@ void sched_install_asid_ttbr0(struct Thread *next);
 // IRQ-mask and `isb` reasoning; the barrier is also what lets the caller then
 // tear the OUTGOING address space down.
 void sched_activate_addrspace(struct Thread *t);
+
+// The exit's half: `t`, the caller, whose Proc has no address space any more, goes on with a
+// translation that maps nothing, as a kernel thread's does. The caller holds the lock it
+// cleared Proc.as under, with interrupts masked since before that.
+void sched_leave_addrspace(struct Thread *t);
 
 // B-2e2, SYS_ICACHE_SYNC_SPACE (JIT-ON-WX-DESIGN B-2 item 4): interrupt every
 // other CPU whose last-installed address space is `as`, and return once each
@@ -212,8 +217,8 @@ void sched_kick_thread(struct Thread *t);
 // returns immediately and the caller continues running.
 //
 // Otherwise: caller transitions RUNNING → RUNNABLE, is inserted into
-// its band's run tree (with vd_t advanced past the max, putting it at
-// the back of the rotation); pick-next is removed from its band's tree
+// its band's run tree (with a slice granted now, putting it at the back
+// of the rotation); pick-next is removed from its band's tree
 // and transitioned RUNNABLE → RUNNING; cpu_switch_context performs the
 // register save/load.
 //
@@ -458,19 +463,24 @@ bool sched_yield_hint(void);
 void sched_note_switch_in(struct Thread *next, u16 cpu);
 
 // P2-Bc: scheduler tick. Called from the timer IRQ handler on every
-// fire (1000 Hz at v1.0). Decrements current_thread's slice_remaining;
-// when it drops to ≤ 0, sets the global need_resched flag so that
+// fire (1000 Hz at v1.0). Charges current_thread for what it ran; when
+// its slice is used up, sets this CPU's need_resched flag so that
 // preempt_check_irq triggers a context switch on IRQ-return. Cheap
 // fast-path when sched_init hasn't run yet (silent no-op) — boot
 // sequence safety.
 void sched_tick(void);
 
+#ifdef KERNEL_TESTS
+// Whether a slice with this much left is over (sched.c).
+bool sched_slice_spent(s64 remaining);
+#endif
+
 // P2-Bc: preemption check, called from vectors.S after the IRQ
 // handler has returned but before .Lexception_return restores the
 // interrupted thread's context. If need_resched is set + the
 // scheduler is initialized + current_thread is valid + IRQs are
-// safely maskable, transitions current → RUNNABLE + advances vd_t
-// + picks next + cpu_switch_context. On resume, returns up the
+// safely maskable, transitions current → RUNNABLE + grants it a new
+// slice + picks next + cpu_switch_context. On resume, returns up the
 // stack to vectors.S which then runs KERNEL_EXIT and erets the
 // (formerly preempted) thread back to its IRQed instruction.
 void preempt_check_irq(void);

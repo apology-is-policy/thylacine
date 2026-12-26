@@ -23,9 +23,8 @@
 
 struct waterhole {
     u32            magic;
-    u32            pages;       // what a holder pays: 0 until it has a size, then fixed
-    u64            size;        // bytes; as `pages`
-    spin_lock_t    lock;        // memory, shut, and the one change of the two above
+    u64            size;        // bytes: 0 until it is given one, then fixed
+    spin_lock_t    lock;        // the rest, and the one change of the size
     bool           shut;        // the last descriptor has closed
     struct Burrow *memory;      // one handle reference, from the size to the shut
 };
@@ -71,8 +70,7 @@ int waterhole_create(u64 size, bool exempt, struct Spoor **out) {
         kmem_cache_free(g_waterhole_cache, w);
         return -T_E_NOMEM;
     }
-    w->size  = size;
-    w->pages = pages;
+    w->size = size;
 
     c->aux      = w;
     c->mode     = 2;            // ORDWR
@@ -92,8 +90,7 @@ int waterhole_give(struct Spoor *c, void *gift) {
     if (w->shut)       rc = -T_E_BADF;
     else if (w->size)  rc = -T_E_INVAL;
     else {
-        w->memory = g->memory;
-        w->pages  = (u32)(burrow_get_size(g->memory) / PAGE_SIZE);
+        __atomic_store_n(&w->memory, g->memory, __ATOMIC_RELEASE);
         __atomic_store_n(&w->size, g->size, __ATOMIC_RELEASE);
     }
     spin_unlock(&w->lock);
@@ -155,9 +152,11 @@ u64 waterhole_total_freed(void) {
 }
 #endif
 
-static u32 devwaterhole_held_pages(struct Spoor *c) {
+// The claims are on the memory, so that a Proc with a descriptor and a mapping pays once.
+static struct retainee devwaterhole_held(struct Spoor *c) {
     struct waterhole *w = hole_of(c);
-    return w ? w->pages : 0;
+    struct Burrow *v = w ? __atomic_load_n(&w->memory, __ATOMIC_ACQUIRE) : NULL;
+    return v ? burrow_retainee(v) : (struct retainee){ 0 };
 }
 
 // One without a size has nothing to pay for yet, so it is not ready.
@@ -298,7 +297,7 @@ struct Dev devwaterhole = {
     .create         = devwaterhole_create,
     .close          = devwaterhole_close,
     .fd_close       = devwaterhole_fd_close,
-    .held_pages     = devwaterhole_held_pages,
+    .held           = devwaterhole_held,
     .offer_kind     = devwaterhole_offer_kind,
     .read           = devwaterhole_read,
     .bread          = devwaterhole_bread,

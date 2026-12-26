@@ -9,21 +9,20 @@
 // VirtioNetPci lineage); the eventq's drain + recycle discipline is the audited
 // P4-K-events probe's, verbatim.
 //
-// POLL-MODE, deliberately IRQ-free: Lictor's input thread (intake.rs) drains
-// the eventq every few milliseconds, whatever the serve loop is waiting on.
-// The avail ring carries VIRTQ_AVAIL_F_NO_INTERRUPT so the device
-// suppresses eventq interrupts entirely; no IRQ is claimed for the function.
-// (A stray assertion would also be harmless: nothing waits on the line, and
-// the GPU's own INTx is a different function/pin.)
+// Each function has an interrupt endpoint of its own, and Lictor's input thread
+// (intake.rs) sleeps on them all. A ticket holds its source masked from the
+// dispatch to `complete`, and what the device posts meanwhile raises the source
+// again at that moment: the line is a level that the ISR read lowered, and a
+// masked MSI-X vector stays pending. So the order is ISR, ring, COMPLETE, and no
+// report waits for the next one.
 
 use libdriver::Error;
 use libthyla_rs::handle::Rights;
 use libthyla_rs::hardware::{
     mmio_read16, mmio_read32, mmio_read8, mmio_write16, mmio_write32, mmio_write64, mmio_write8,
-    Dma, PciDev, PciRegion,
+    Dma, PciDev, PciIrq, PciIrqMode, PciRegion,
 };
-use libthyla_rs::virtio_rmb;
-use libthyla_rs::{T_PROT_READ, T_PROT_WRITE};
+use libthyla_rs::{poll::AsFd, virtio_rmb, TPciIrqEvent, T_PROT_READ, T_PROT_WRITE};
 
 use super::gpu::{dsb_sy, prewarm, PAGE_SIZE};
 use crate::eventq::{self, DEPTH_MAX};
@@ -38,17 +37,14 @@ const STATUS_FEATURES_OK: u8 = 8;
 const STATUS_FAILED: u8 = 128;
 
 const VIRTIO_F_VERSION_1_BIT_HI: u32 = 1 << 0;
-const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
 
 const CCFG_DEVICE_FEATURE_SELECT: u64 = 0x00;
 const CCFG_DEVICE_FEATURE: u64 = 0x04;
 const CCFG_DRIVER_FEATURE_SELECT: u64 = 0x08;
 const CCFG_DRIVER_FEATURE: u64 = 0x0C;
-const CCFG_CONFIG_MSIX_VECTOR: u64 = 0x10;
 const CCFG_DEVICE_STATUS: u64 = 0x14;
 const CCFG_QUEUE_SELECT: u64 = 0x16;
 const CCFG_QUEUE_SIZE: u64 = 0x18;
-const CCFG_QUEUE_MSIX_VECTOR: u64 = 0x1A;
 const CCFG_QUEUE_ENABLE: u64 = 0x1C;
 const CCFG_QUEUE_DESC: u64 = 0x20;
 const CCFG_QUEUE_DRIVER: u64 = 0x28;
@@ -129,6 +125,8 @@ pub enum Report {
     /// Test-mode only: the device had at most three descriptors left at this pass.
     Low { free: u16, depth: u16, avail: u16, used: u16 },
     Malformed { id: u32, len: u32 },
+    /// The device's interrupt failed: from here its ring is read on a clock.
+    Deaf,
 }
 
 #[inline(always)]
@@ -180,15 +178,14 @@ fn populate_eventq(dma_va: u64, dma_pa: u64, depth: u16) {
         unsafe { w16(avail_va + 4 + (k as u64) * 2, k) };
     }
 
-    // Poll-mode: suppress eventq used-buffer interrupts (VIRTIO 1.2
-    // 2.7.7.1); the serve loop drains on its own cadence.
-    unsafe { w16(avail_va + 0, VIRTQ_AVAIL_F_NO_INTERRUPT) };
+    // An interrupt for every used buffer (VIRTIO 1.2 2.7.7.1).
+    unsafe { w16(avail_va + 0, 0) };
     dsb_sy();
     unsafe { w16(avail_va + 2, depth) };
     dsb_sy();
 }
 
-/// A claimed virtio-input function: PCI transport + the poll-mode eventq.
+/// A claimed virtio-input function: PCI transport, interrupt endpoint and eventq.
 /// G-7c generalizes the G-3 keyboard-only claim: the SAME bring-up serves
 /// the keyboard AND the tablet (both are virtio-input id 18, reached as
 /// enumeration instances nth 0/1); the ROLE is classified afterward via
@@ -198,6 +195,9 @@ pub struct InputDev {
     depth: u16,
     last_used_idx: u16,
     avail_idx: u16,
+    isr_va: u64,
+    /// None once it has failed (`deafen`).
+    irq: Option<PciIrq>,
     pci: PciDev,
     _dma: Dma,
 }
@@ -225,6 +225,19 @@ impl InputDev {
             return Err(Error::Hardware);
         }
 
+        let isr_va = pci
+            .region(PciRegion::Isr)
+            .ok_or_else(|| {
+                say!("tapestryd: input no ISR region");
+                Error::Hardware
+            })?
+            .0;
+        // Resets the device and gives the eventq its vector, so before the queue.
+        let irq = PciIrq::for_virtio(&pci, &[INPUT_QUEUE_EVENT]).map_err(|_| {
+            say!("tapestryd: input[{}] PCI interrupt endpoint creation failed", nth);
+            Error::Hardware
+        })?;
+
         let rw_map = Rights::READ | Rights::WRITE | Rights::MAP;
         let prot = T_PROT_READ | T_PROT_WRITE;
         let dma = unsafe { Dma::new(INPUT_DMA_SIZE, rw_map, dma_va, prot) }.map_err(|_| {
@@ -236,13 +249,11 @@ impl InputDev {
         let depth;
 
         unsafe {
-            w8(common + CCFG_DEVICE_STATUS, 0);
             w8(common + CCFG_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
             w8(
                 common + CCFG_DEVICE_STATUS,
                 STATUS_ACKNOWLEDGE | STATUS_DRIVER,
             );
-            w16(common + CCFG_CONFIG_MSIX_VECTOR, VIRTIO_MSI_NO_VECTOR);
 
             w32(common + CCFG_DEVICE_FEATURE_SELECT, 0);
             let _lo = r32(common + CCFG_DEVICE_FEATURE);
@@ -284,9 +295,8 @@ impl InputDev {
             w64(common + CCFG_QUEUE_DESC, dma_pa + DESC_OFF);
             w64(common + CCFG_QUEUE_DRIVER, dma_pa + AVAIL_OFF);
             w64(common + CCFG_QUEUE_DEVICE, dma_pa + USED_OFF);
-            w16(common + CCFG_QUEUE_MSIX_VECTOR, VIRTIO_MSI_NO_VECTOR);
             // No notify doorbell: the eventq is device-filled (RX-only) and
-            // virtio-input has no notify-on-RX semantic; poll-mode skips it.
+            // virtio-input has no notify-on-RX semantic.
 
             populate_eventq(dma_va, dma_pa, depth);
             w16(common + CCFG_QUEUE_ENABLE, 1);
@@ -297,15 +307,76 @@ impl InputDev {
             );
         }
 
-        say!("tapestryd: input[{}] up (poll-mode eventq, depth {})", nth, depth);
+        if irq.mode() == PciIrqMode::Intx {
+            let _ = unsafe { r8(isr_va) };
+        }
+        dsb_sy();
+        if irq.arm().is_err() {
+            // Stop the device's DMA before the ring's memory unwinds.
+            unsafe { w8(common + CCFG_DEVICE_STATUS, 0) };
+            dsb_sy();
+            say!("tapestryd: input[{}] PCI interrupt arm failed", nth);
+            return Err(Error::Hardware);
+        }
+        say!(
+            "tapestryd: input[{}] up (eventq depth {}, PCI IRQ mode={:?} vector={})",
+            nth, depth, irq.mode(), irq.vector()
+        );
         Ok(InputDev {
             dma_va,
             depth,
             last_used_idx: 0,
             avail_idx: depth,
+            isr_va,
+            irq: Some(irq),
             pci,
             _dma: dma,
         })
+    }
+
+    /// What to poll for this device's interrupt. None: it has none any more.
+    pub fn irq_fd(&self) -> Option<i32> {
+        self.irq.as_ref().map(PciIrq::as_raw_fd)
+    }
+
+    /// Take the ticket of an interrupt that poll reported and quiet the line, before
+    /// the ring is read. `Err`: the endpoint failed.
+    pub fn take_interrupt(&mut self) -> Result<Option<TPciIrqEvent>, ()> {
+        let Some(irq) = self.irq.as_ref() else { return Ok(None) };
+        // A nanosecond: poll said there is one, and nothing else takes it.
+        let ticket = irq.wait_timeout(1).map_err(|_| ())?;
+        if ticket.is_some() && irq.mode() == PciIrqMode::Intx {
+            let _ = unsafe { r8(self.isr_va) };
+        }
+        Ok(ticket)
+    }
+
+    /// Give the ticket back once the ring is read. A line another report has raised
+    /// again keeps it, and poll reports it once more when the kernel's retry falls due.
+    pub fn complete(&mut self, ticket: TPciIrqEvent) -> Result<(), ()> {
+        dsb_sy();
+        match self.irq.as_ref().map(|irq| irq.complete(ticket)) {
+            None | Some(Ok(()) | Err(libthyla_rs::err::Error::WouldBlock)) => Ok(()),
+            Some(Err(_)) => Err(()),
+        }
+    }
+
+    /// Go on without the interrupt: the ring works as before, and the caller reads it
+    /// on a clock. The keyboard is the way to the trusted screen, so a failed endpoint
+    /// must not cost it.
+    pub fn deafen(&mut self) {
+        // SAFETY: the avail ring's flags word, in this device's own mapped page.
+        unsafe { w16(self.dma_va + AVAIL_OFF, VIRTQ_AVAIL_F_NO_INTERRUPT) };
+        dsb_sy();
+        self.irq = None;
+    }
+
+    /// The endpoint is switched off under the input thread, which then finds it failed.
+    #[cfg(feature = "test-mode")]
+    pub fn test_fail_interrupt(&self) {
+        if let Some(irq) = self.irq.as_ref() {
+            let _ = irq.disable();
+        }
     }
 
     /// One EV_BITS config query: the payload byte count the device

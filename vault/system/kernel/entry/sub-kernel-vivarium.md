@@ -189,6 +189,12 @@ bits, as the narrowing rule below requires: Linux's `do_fcntl` passes it as an
 int, so 2^32 + 10 asks for 10, and a sign-extended -1 is past every table.
 Before the fix it was kept whole, and both answered EINVAL.
 
+## SIGTTIN has a note (2026-12-25)
+
+Signal 21 is `tty:ttin`: catchable, default stop ([[sub-kernel-jobctl]]). It lies in the tty family, whose one mask bit
+blocks six signals now, and all six are reported blocked. A guest's `kill` of it is refused, as for the rest of the
+family. `VIV_SIGNOTE_TTY_TTIN` is the last row of the table.
+
 ## Purpose
 
 A Linux binary issues Linux syscall numbers. This layer decides, for each

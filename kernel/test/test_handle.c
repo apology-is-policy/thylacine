@@ -368,6 +368,10 @@ void test_handles_kind_classifiers(void) {
         "ACCOUNT must NOT be transferable");
     TEST_ASSERT(!kobj_kind_is_hw(KOBJ_ACCOUNT),  "ACCOUNT must NOT be hw");
     TEST_ASSERT(!kobj_kind_is_srv(KOBJ_ACCOUNT), "ACCOUNT must NOT be srv");
+    TEST_ASSERT(!kobj_kind_is_transferable(KOBJ_ACCOUNT_WATCH),
+        "nor a watch on one, which reads its holder's own");
+    TEST_ASSERT(!kobj_kind_is_hw(KOBJ_ACCOUNT_WATCH) && !kobj_kind_is_srv(KOBJ_ACCOUNT_WATCH),
+        "and it is no other kind that stays");
 
     // KOBJ_INVALID is neither.
     TEST_ASSERT(!kobj_kind_is_transferable(KOBJ_INVALID),
