@@ -206,7 +206,7 @@ bool cons_tx_claimed_for_dump(void);
 // Legal wherever cons_emit_bulk is -- which includes the UART RX IRQ handler.
 // Pre-arm it falls through to the direct bounded path, so boot output is
 // byte-identical. Not echo-capture-aware (a diagnostic must never land in the
-// 128-byte echo-assertion buffer).
+// echo-assertion buffer).
 #define CONS_DIAG_LINE_MAX 256u
 struct cons_diag_line {
     u8   buf[CONS_DIAG_LINE_MAX];
@@ -359,8 +359,9 @@ void cons_serial_silent_clear(void);
 // serial medium): the trusted EPISODE. A serial BREAK (the SAK) with an ARMED
 // trusted login authority opens an episode; until it ENDs the console belongs
 // to the console-ATTACHED Proc alone -- every non-attached read / write /
-// poll / consctl write / renderer feed is FROZEN (parked, never dropped). The
-// full contract is the block above cons_episode_begin in cons.c.
+// poll / consctl write / renderer feed is FROZEN (parked, never dropped); a log
+// line is kept and written after the END. The full contract is the block above
+// cons_episode_begin in cons.c.
 //
 // cons_episode_armed / _active: lockless reads of the two flags (relaxed-
 // atomic; proc_console_sak reads them under g_proc_table_lock).
@@ -384,7 +385,8 @@ bool cons_episode_abandon(void);
 // EXACTLY (proc_console_sak -> cons_episode_begin). cons_test_reader_busy /
 // _episode_parked / _line_len are non-blocking observables: the reader slot,
 // the count of non-attached readers+writers parked on the episode list, the
-// cooked partial-line length. cons_test_set_window_hook runs `fn` between the
+// cooked partial-line length. cons_test_held: the bytes of log lines kept
+// back; cons_test_held_hold(true) lets nobody write them. cons_test_set_window_hook runs `fn` between the
 // lockless episode check and the locked apply of a consctl mode write and of
 // each feed byte (NULL clears it), so a test can open an episode inside the
 // window.
@@ -392,6 +394,8 @@ void cons_test_sak_dispatch(void);
 bool cons_test_reader_busy(void);
 u32  cons_test_episode_parked(void);
 u32  cons_test_line_len(void);
+u32  cons_test_held(void);
+void cons_test_held_hold(bool on);
 void cons_test_set_window_hook(void (*fn)(void));
 #endif
 
@@ -515,6 +519,10 @@ long cons_feed_write(const void *buf, long n);
 // G-4 deferred poll-hook walks (the cons ring's + the drain's). Never returns.
 void console_mgr_main(void);
 
+// The kthread that writes the log lines an episode kept back, once it has ENDed
+// (spawned once at boot beside console_mgr; see the EPISODE block in cons.c).
+void cons_held_main(void);
+
 // =============================================================================
 // Test harness hooks (exposed like notes_queue_init / devproc_kill_authorized).
 // Harmless in production; used by kernel/test/test_cons.c to drive the ring +
@@ -607,10 +615,12 @@ bool cons_test_drain_pollwake_pending(void);
 #define CONS_TEST_OWNED_TX_ROLE       (1u << 1)
 #define CONS_TEST_OWNED_MGR_HOLD      (1u << 2)
 #define CONS_TEST_OWNED_READER_BUSY   (1u << 3)
-// Bits 4 and 5 belong to the HARNESS (test.c: the UART TX stall + the RX
-// holdback live in the arch layer and get their bits there) -- the one name
-// table in test_run_all spans both sets, so a new bit here takes the next
-// free index of THAT table, not of this one.
+// Bit 4 belongs to the HARNESS (test.c: the UART TX stall lives in the arch
+// layer and gets its bit there) -- the one name table in test_run_all spans
+// both sets, so a new bit here takes the next free index of THAT table, not
+// of this one.
+// The kept log lines held back by a test: every later writer waits behind them.
+#define CONS_TEST_OWNED_HELD_HOLD     (1u << 5)
 // IM-1: an episode (open or merely armed) a test left behind -- open, it
 // freezes every later non-attached console reader/writer (the boot hangs at
 // the login prompt); armed, a real BREAK would open one behind a synthetic,
