@@ -1,5 +1,5 @@
 diff --git a/libcxx/src/filesystem/operations.cpp b/libcxx/src/filesystem/operations.cpp
-index 745db87ce..b3675471d 100644
+index 745db87ce..958d96f23 100644
 --- a/libcxx/src/filesystem/operations.cpp
 +++ b/libcxx/src/filesystem/operations.cpp
 @@ -41,11 +41,17 @@
@@ -22,7 +22,7 @@ index 745db87ce..b3675471d 100644
  #  include <sys/sendfile.h>
  #  define _LIBCPP_FILESYSTEM_USE_SENDFILE
  #elif defined(__APPLE__) || __has_include(<copyfile.h>)
-@@ -359,6 +365,43 @@ bool copy_file_impl(FileDescriptor& read_fd, FileDescriptor& write_fd, error_cod
+@@ -359,6 +365,51 @@ bool copy_file_impl(FileDescriptor& read_fd, FileDescriptor& write_fd, error_cod
    ec.clear();
    return true;
  }
@@ -60,13 +60,21 @@ index 745db87ce..b3675471d 100644
 +    }
 +  }
 +
++  // A file system may keep what it was given and say only at the close that it had no room.
++  int closed  = ::close(write_fd.fd);
++  write_fd.fd = -1;
++  if (closed < 0) {
++    ec = capture_errno();
++    return false;
++  }
++
 +  ec.clear();
 +  return true;
 +}
  #elif defined(_LIBCPP_FILESYSTEM_USE_FSTREAM)
  bool copy_file_impl(FileDescriptor& read_fd, FileDescriptor& write_fd, error_code& ec) {
    return copy_file_impl_fstream(read_fd, write_fd, ec);
-@@ -818,7 +861,8 @@ bool __remove(const path& p, error_code* ec) {
+@@ -818,7 +869,8 @@ bool __remove(const path& p, error_code* ec) {
  //
  // The second implementation is used on platforms where `openat()` & friends are available,
  // and it threads file descriptors through recursive calls to avoid such race conditions.

@@ -165,7 +165,10 @@ static void bytes()
     auto header = store.session->cookieRequestHeaderFieldValue(URL { "http://word.example/"_s }, own, URL { "http://word.example/"_s }, std::nullopt, std::nullopt, IncludeSecureCookies::No, ApplyTrackingPrevention::Yes, ShouldRelaxThirdPartyCookieBlocking::No, IsKnownCrossSiteTracker::No).first;
     auto sent = header.latin1();
     std::string raw { sent.data(), sent.length() };
-    say(raw.find("legacy=\xfc") != std::string::npos && raw.find("name=k\xc5\xaf\xc5\x88") != std::string::npos && raw.length() == 21, "and the server gets each one's bytes");
+    std::string shown;
+    for (unsigned char c : raw)
+        shown += c < 0x7f ? std::string(1, static_cast<char>(c)) : "%" + std::string(1, "0123456789abcdef"[c >> 4]) + "0123456789abcdef"[c & 15];
+    say(shown == "legacy=%fc; name=k%c5%af%c5%88" || shown == "name=k%c5%af%c5%88; legacy=%fc", "and the server gets each one's bytes", shown);
     store.session->setCookie(cookie(String::fromUTF8("\xc5\xbe"), String::fromUTF8("\xc5\xaf"), "word.example"_s));
     store.answer("http://word.example/"_s, String::fromLatin1("\xfc=1; Path=/"));
     say(store.read("http://word.example/"_s).find("\xc5\xbe=\xc5\xaf") != std::string::npos, "a cookie of the browser's is bytes in the store too");
