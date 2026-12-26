@@ -2902,9 +2902,6 @@ void test_cons_sys_puts_uses_shared_console_path(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
-    int st = 0;
-    while (wait_pid(&st) > 0) { /* drain stragglers */ }
-
     cons_test_reset();
     TEST_EXPECT_EQ(cons_drain_open(), 0, "drain arms");
 
@@ -2951,9 +2948,6 @@ void test_cons_sys_puts_uses_shared_console_path(void) {
 void test_cons_sys_puts_is_the_log(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
-    int st = 0;
-    while (wait_pid(&st) > 0) { /* drain stragglers */ }
-
     cons_test_reset();
     int opened = cons_drain_open();
     (void)cons_set_mode_cmd("logserial 1 serialsilent 1", 26, false);

@@ -157,6 +157,10 @@ int image_cache_live_count_for_test(void);
 // left intact. Returns the count evicted. For test isolation between cases AND a
 // real regression for the detach-under-lock / unref-outside eviction lifetime.
 int image_cache_evict_idle_for_test(void);
+// The runner's, after every test: each entry that something besides the cache still holds
+// is taken out of it, so the next test finds it empty once it evicts the idle ones, which
+// stay. How many there were.
+u32 image_cache_test_release(void);
 // Cumulative diagnostic counters.
 u64 image_cache_hits_for_test(void);
 u64 image_cache_creates_for_test(void);

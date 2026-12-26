@@ -1846,15 +1846,17 @@ void test_loom_cq_waiter_wake(void) {
 
     // Register-then-observe install on the ring's CQ wait-list.
     poll_waiter_list_register(&l->cq_waiters, &pw);
-    TEST_ASSERT(pw.ready == false, "fresh CQ-waiter not ready before any post");
+    bool early = pw.ready;
 
     // A successful post wakes the registered waiter.
-    TEST_EXPECT_EQ(loom_post_cqe(l, 0xCAFEu, 0, 0), 0, "CQE post succeeds");
-    TEST_ASSERT(pw.ready == true, "post sets the registered CQ-waiter's wake flag");
+    int  posted = loom_post_cqe(l, 0xCAFEu, 0, 0);
+    bool woken  = pw.ready;
 
     poll_waiter_list_unregister(&pw);
-    pw.magic = 0;
     loom_unref(l);
+    TEST_ASSERT(!early, "fresh CQ-waiter not ready before any post");
+    TEST_EXPECT_EQ(posted, 0, "CQE post succeeds");
+    TEST_ASSERT(woken, "post sets the registered CQ-waiter's wake flag");
 }
 
 // CqWaitFlagSound: a REFUSED post (CQ full -> no completion became available)
@@ -1874,13 +1876,13 @@ void test_loom_cq_waiter_no_spurious_wake_on_full(void) {
     struct poll_waiter pw;
     poll_waiter_init(&pw, &r);
     poll_waiter_list_register(&l->cq_waiters, &pw);
-
-    TEST_EXPECT_EQ(loom_post_cqe(l, 0x99u, 0, 0), -1, "post refused (CQ full)");
-    TEST_ASSERT(pw.ready == false, "a refused post does not wake (no spurious flag)");
-
+    int  posted = loom_post_cqe(l, 0x99u, 0, 0);
+    bool woken  = pw.ready;
     poll_waiter_list_unregister(&pw);
-    pw.magic = 0;
     loom_unref(l);
+
+    TEST_EXPECT_EQ(posted, -1, "post refused (CQ full)");
+    TEST_ASSERT(!woken, "a refused post does not wake (no spurious flag)");
 }
 
 // KT-1.5: the KObj_Loom .poll hook (loom_poll), driven directly (white-box).
@@ -1898,28 +1900,31 @@ void test_loom_poll(void) {
     poll_waiter_init(&pw, &r);
 
     short re = loom_poll(l, POLLIN, &pw);
-    TEST_EXPECT_EQ((int)re, 0, "empty ring: loom_poll reports not-ready");
-    TEST_ASSERT(pw.list != NULL, "loom_poll REGISTERED the waiter on cq_waiters");
-    TEST_ASSERT(pw.ready == false, "fresh waiter not ready before any post");
-
-    TEST_EXPECT_EQ(loom_post_cqe(l, 0xF00Du, 0, 0), 0, "CQE post succeeds");
-    TEST_ASSERT(pw.ready == true, "post sets the loom_poll-registered waiter flag (I-9)");
+    bool on_list = pw.list != NULL, early = pw.ready;
+    int  posted  = loom_post_cqe(l, 0xF00Du, 0, 0);
+    bool woken   = pw.ready;
     poll_waiter_list_unregister(&pw);
 
     struct poll_waiter pw2;
     poll_waiter_init(&pw2, &r);
     short re2 = loom_poll(l, POLLIN, &pw2);
-    TEST_ASSERT((re2 & POLLIN) != 0, "ready ring: loom_poll reports POLLIN");
     poll_waiter_list_unregister(&pw2);
 
     struct poll_waiter pw3;
     poll_waiter_init(&pw3, &r);
     short re3 = loom_poll(l, POLLOUT, &pw3);
-    TEST_EXPECT_EQ((int)re3, 0, "POLLOUT-only: loom_poll reports nothing (v1.0)");
-    TEST_ASSERT(pw3.list == NULL, "POLLOUT-only: no registration");
-
-    pw.magic = 0; pw2.magic = 0; pw3.magic = 0;
+    bool on_list3 = pw3.list != NULL;
+    poll_waiter_list_unregister(&pw3);
     loom_unref(l);
+
+    TEST_EXPECT_EQ((int)re, 0, "empty ring: loom_poll reports not-ready");
+    TEST_ASSERT(on_list, "loom_poll REGISTERED the waiter on cq_waiters");
+    TEST_ASSERT(!early, "fresh waiter not ready before any post");
+    TEST_EXPECT_EQ(posted, 0, "CQE post succeeds");
+    TEST_ASSERT(woken, "post sets the loom_poll-registered waiter flag (I-9)");
+    TEST_ASSERT((re2 & POLLIN) != 0, "ready ring: loom_poll reports POLLIN");
+    TEST_EXPECT_EQ((int)re3, 0, "POLLOUT-only: loom_poll reports nothing (v1.0)");
+    TEST_ASSERT(!on_list3, "POLLOUT-only: no registration");
 }
 
 // The reworked wait phase must NOT hang on the common no-sibling path. With
