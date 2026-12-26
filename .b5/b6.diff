@@ -78,6 +78,19 @@ index ce4af34..d4a20f6 100644
  #elif OS(UNIX)
      int m_fd { -1 };
  #else
+diff --git a/Source/WebCore/page/SecurityOrigin.cpp b/Source/WebCore/page/SecurityOrigin.cpp
+index fb5959d..76bb60a 100644
+--- a/Source/WebCore/page/SecurityOrigin.cpp
++++ b/Source/WebCore/page/SecurityOrigin.cpp
+@@ -375,7 +375,7 @@ bool SecurityOrigin::canDisplay(const URL& url, const OriginAccessPatterns& patt
+     if (m_universalAccess)
+         return true;
+ 
+-#if !PLATFORM(IOS_FAMILY) && !ENABLE(BUBBLEWRAP_SANDBOX)
++#if !PLATFORM(IOS_FAMILY) && !ENABLE(BUBBLEWRAP_SANDBOX) && !PLATFORM(THYLACINE)
+     if (m_data.protocol() == "file"_s && url.protocolIsFile() && !FileSystem::filesHaveSameVolume(m_filePath, url.fileSystemPath()))
+         return false;
+ #endif
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 index 4ce5076..247702c 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
@@ -387,10 +400,10 @@ index 0000000..9b142ea
 +#endif
 diff --git b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
 new file mode 100644
-index 0000000..204e096
+index 0000000..fafc84f
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,133 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -419,8 +432,10 @@ index 0000000..204e096
 +#include "config.h"
 +#include "ProcessStart.h"
 +
++#include <array>
 +#include <errno.h>
 +#include <fcntl.h>
++#include <limits.h>
 +#include <sched.h>
 +#include <stdlib.h>
 +#include <sys/mount.h>
@@ -430,6 +445,7 @@ index 0000000..204e096
 +#include <wtf/FileSystem.h>
 +#include <wtf/SafeStrerror.h>
 +#include <wtf/Threading.h>
++#include <wtf/Vector.h>
 +#include <wtf/text/CString.h>
 +#include <wtf/text/MakeString.h>
 +
@@ -488,27 +504,33 @@ index 0000000..204e096
 +    return isDone(!mount(source.data(), target.utf8().data(), nullptr, MS_BIND | MS_REC, nullptr), target.utf8().data());
 +}
 +
++static CString nameOf(int directory)
++{
++    std::array<char, PATH_MAX> name;
++    auto length = readlink(makeString("/proc/self/fd/"_s, directory).utf8().data(), name.data(), name.size());
++    return length > 0 ? CString { std::span { name }.first(length) } : CString { };
++}
++
 +bool networkProcessEntersRoot()
 +{
 +    using namespace NetworkProcessStart;
 +    auto root = emptyDirectory();
++    Vector<std::pair<String, CString>> handedOver { { certificatesDirectory, nameOf(certificatesDescriptor) }, { temporaryDirectory, nameOf(temporaryDescriptor) } };
++    if (auto* store = getenv(storeWord.characters()))
++        handedOver.append({ String::fromUTF8(store), nameOf(storeDescriptor) });
++    bool isComplete = true;
 +    auto user = makeString(getuid(), ' ', getuid(), " 1"_s).utf8();
 +    auto group = makeString(getgid(), ' ', getgid(), " 1"_s).utf8();
 +    if (!isDone(!unshare(CLONE_NEWUSER | CLONE_NEWNS), "unshare") || !writeTo("/proc/self/setgroups", CString { "deny"_s }) || !writeTo("/proc/self/uid_map", user) || !writeTo("/proc/self/gid_map", group))
 +        return false;
 +    if (!isDone(!mount("none", "/", nullptr, MS_REC | MS_PRIVATE, nullptr) && !mount("tmpfs", root.utf8().data(), "tmpfs", 0, "mode=755"), "mount"))
 +        return false;
-+    bool isComplete = true;
++    // The descriptors are of the mounts that this process has left, and those cannot be bound here. Their names can.
++    for (auto& [place, name] : handedOver)
++        isComplete &= isDone(!name.isNull(), "a directory's name") && showAt(root, place, name);
 +    // What glibc asks for a host's address, in the place of /net.
 +    for (auto file : { "/etc/hosts"_s, "/etc/resolv.conf"_s, "/etc/nsswitch.conf"_s, "/etc/host.conf"_s, "/etc/gai.conf"_s })
 +        isComplete &= showAt(root, file, CString { file });
-+    auto handedOver = [](int descriptor) {
-+        return makeString("/proc/self/fd/"_s, descriptor).utf8();
-+    };
-+    isComplete &= showAt(root, certificatesDirectory, handedOver(certificatesDescriptor));
-+    isComplete &= showAt(root, temporaryDirectory, handedOver(temporaryDescriptor));
-+    if (auto* store = getenv(storeWord.characters()))
-+        isComplete &= showAt(root, String::fromUTF8(store), handedOver(storeDescriptor));
 +    isComplete &= isDone(!chroot(root.utf8().data()) && !chdir("/"), "chroot");
 +    prctl(PR_SET_DUMPABLE, 1);
 +    return isComplete;
@@ -1341,10 +1363,10 @@ index 076d3c4..7357c69 100644
  #if USE(LIBWPE)
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
 new file mode 100644
-index 0000000..00b8ff2
+index 0000000..2f7c875
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,125 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1389,7 +1411,6 @@ index 0000000..00b8ff2
 +#include <wtf/FileSystem.h>
 +#include <wtf/NeverDestroyed.h>
 +#include <wtf/RunLoop.h>
-+#include <wtf/SafeStrerror.h>
 +#include <wtf/WorkQueue.h>
 +#include <wtf/text/CString.h>
 +#include <wtf/unix/UnixFileDescriptor.h>
@@ -1439,7 +1460,7 @@ index 0000000..00b8ff2
 +    auto type = MIMETypeRegistry::mimeTypeForPath(path);
 +    ResourceResponse response { URL { task.request().url() }, WTF::move(type), static_cast<long long>(content ? content->size() : 0), { } };
 +    if (!content) {
-+        WTFLogAlways("%s: %s", path.utf8().data(), safeStrerror(content.error()).data());
++        // Not logged: the name is the page's, and a log line goes to the user's terminal.
 +        task.didComplete(fileDoesNotExistError(response));
 +        return;
 +    }
@@ -1800,7 +1821,7 @@ index 0000000..774fc79
 +
 +} // namespace WebKit
 diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
-index e75f195..0028631 100644
+index e75f195..cfd9c30 100644
 --- a/Tools/PagePaint/pagepaint.cpp
 +++ b/Tools/PagePaint/pagepaint.cpp
 @@ -23,7 +23,7 @@
@@ -1821,7 +1842,26 @@ index e75f195..0028631 100644
  }
  
  namespace {
-@@ -266,8 +268,14 @@ int main(int argc, char** argv)
+@@ -86,7 +88,17 @@ std::string toText(WKStringRef string)
+         return { };
+     std::vector<char> buffer(WKStringGetMaximumUTF8CStringSize(string));
+     WKStringGetUTF8CString(string, buffer.data(), buffer.size());
+-    return buffer.data();
++    std::string text = buffer.data();
++    // A page chose it, and it goes to a terminal: no control characters, neither of ASCII nor the second set (C2 80 to C2 9F).
++    for (size_t i = 0; i < text.size(); ++i) {
++        unsigned char byte = text[i];
++        bool isSecondSet = i && static_cast<unsigned char>(text[i - 1]) == 0xC2 && byte >= 0x80 && byte < 0xA0;
++        if (isSecondSet)
++            text[i - 1] = '?';
++        if (isSecondSet || byte < 0x20 || byte == 0x7F)
++            text[i] = '?';
++    }
++    return text;
+ }
+ 
+ void end(Job& job, int result)
+@@ -266,8 +278,14 @@ int main(int argc, char** argv)
          argc -= 2;
          argv += 2;
      }
@@ -1837,7 +1877,7 @@ index e75f195..0028631 100644
          return 2;
      }
      setvbuf(stdout, nullptr, _IOLBF, 0);
-@@ -286,6 +294,8 @@ int main(int argc, char** argv)
+@@ -286,6 +304,8 @@ int main(int argc, char** argv)
      endAfter(argc > 5 ? strtoul(argv[5], nullptr, 10) : 120);
  
      WKRunLoopInitializeMain();
@@ -1846,7 +1886,7 @@ index e75f195..0028631 100644
      auto contextConfiguration = adoptWK(WKContextConfigurationCreate());
      // Started by a path, this file is the program of all the engine's processes; by a bare name, the installed one is.
      if (strchr(program, '/')) {
-@@ -333,12 +343,16 @@ int main(int argc, char** argv)
+@@ -333,12 +353,16 @@ int main(int argc, char** argv)
          WKPageSetCustomUserAgent(WKViewGetPage(view.get()), adoptWK(WKStringCreateWithUTF8CString(agent)).get());
  
      auto url = adoptWK(WKURLCreateWithUTF8CString(argv[1]));

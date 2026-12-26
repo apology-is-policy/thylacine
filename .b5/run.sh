@@ -35,7 +35,7 @@ if grep -q 'STEP moves rc [1-9]' steps; then # who switches compositing on?
     sudo timeout 60 bpftrace -e "$p" > why-moves-trace.out 2>&1 & sleep 12; "$b" "$here/reach.html#moves" again.png 1024 768 30 > again-moves.out 2>&1; sleep 2; sudo pkill bpftrace; wait; rm -f core.*
     echo "== compositing"; wc -l why-moves-trace.out; grep -c 'ensureRootLayer' why-moves-trace.out; head -n 60 why-moves-trace.out | cut -c1-200
 fi
-step confinetest 60 bash confinetest.sh "$b" born
+step confinetest 120 bash confinetest.sh "$b" born
 step keeptest 60 env TRUST=1 bash keeptest.sh "$b" keep
 for f in keep/*.out keep/server.log keep/files.txt; do echo "== $f"; tail -n 25 "$f" | cut -c1-200; done > keep.out
 # A server that is not ours is told nothing of whose browser this is.

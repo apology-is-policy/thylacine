@@ -72,6 +72,7 @@ jobs:
           path: |
             ${{ runner.temp }}/*.out
             ${{ runner.temp }}/*.png
+            ${{ runner.temp }}/born/*.out
             build/host-boundaries/**/*.log
             build/pouch/*/*.log
             /home/runner/b/CMakeCache.txt

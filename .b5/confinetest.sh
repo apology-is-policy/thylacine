@@ -52,15 +52,44 @@ grep -qE '^WebKitWebProcess [0-9]+: plain words$' words.out; say $? "a child's w
 grep -qF ': ?]0;title??Password: ' words.out && ! LC_ALL=C grep -q '[^[:print:]]' words.out; say $? "they are text, whatever they were"
 grep -qE '^WebKitWebProcess [0-9]+: x{100}' words.out && [ "$(grep x words.out | awk 'length($0) > 440' | wc -l)" = 0 ]; say $? "a long line is cut"
 n=$(wc -c < words.out); grep -q 'it has said enough' words.out && [ "$n" -lt 2000000 ]; say $? "and there is an end to them ($n bytes)"
+# And a page's own words: its title, and the name of a file that is not there.
+printf '%s\n' '<!DOCTYPE html><img src="none%1B]0;d.png"><script>document.title = "a\u001b]0;b\u009bc"</script>' > says.html
+"$b" "file://$d/says.html" says.png 320 240 60 > says.out 2>&1
+grep -qF 'its title is "a?]0;b??c"' says.out && ! LC_ALL=C grep -q '[^[:print:]]' says.out; say $? "a page's title and the names it asks for are text too: $(title says.out | tr -cd '[:print:]')"
 
 # The same script in four places, two of them none of the page's business.
 for p in files/files-beside.js files/files-below/there.js files-up.js outside/outside.js; do echo 'window.wasRead = true;' > "$p"; done
 right='{"beside":"read","below":"read","outside":"refused","up":"refused"}'
 "$b" "file://$d/files/files.html?outside=file://$d/outside/outside.js" files.png 320 240 60 > files.out 2>&1
 t=$(title files.out); [ "$t" = "$right" ]; say $? "a local page's files: $t"
+# It may show what lies beside it and not look into it: every file is an origin of its own.
+cp going.png files/picture.png; cat > files/looks.html <<'PAGE'
+<!DOCTYPE html><title>...</title><body><script>
+const beside = 'files-beside.js', answers = {};
+const attempt = async (what, how) => { try { answers[what] = await how() ? 'read' : 'refused'; } catch { answers[what] = 'refused'; } };
+const loaded = (name, from) => new Promise((done, fail) => {
+    const element = document.createElement(name);
+    element.onload = () => done(element); element.onerror = () => fail(); element.src = from; document.body.append(element); });
+(async () => {
+    await attempt('fetch', async () => (await (await fetch(beside)).text()).length);
+    await attempt('xhr', () => new Promise((done, fail) => {
+        const request = new XMLHttpRequest;
+        request.onload = () => done(request.responseText.length); request.onerror = () => fail(); request.open('GET', beside); request.send(); }));
+    await attempt('frame', async () => (await loaded('iframe', beside)).contentDocument.body.textContent.length);
+    await attempt('shown', async () => (await loaded('img', 'picture.png')).naturalWidth);
+    await attempt('pixels', async () => {
+        const canvas = document.createElement('canvas'), picture = await loaded('img', 'picture.png');
+        canvas.getContext('2d').drawImage(picture, 0, 0);
+        return canvas.getContext('2d').getImageData(0, 0, 1, 1).data.length; });
+    document.title = JSON.stringify(answers);
+})();
+</script>
+PAGE
+"$b" "file://$d/files/looks.html" looks.png 320 240 60 > looks.out 2>&1
+t=$(title looks.out); [ "$t" = '{"fetch":"refused","xhr":"refused","frame":"refused","shown":"read","pixels":"refused"}' ]; say $? "a local page shows what is beside it and cannot look into it: $t"
 # The one that reads them for it ends, and another takes its place.
 "$b" "file://$d/files/files.html?after=5000&outside=file://$d/outside/outside.js" again.png 320 240 60 > again.out 2>&1 & page=$!
 for _ in $(seq 100); do grep -q 'it goes on' again.out && break; sleep .1; done
 net=$(its WebKitNetworkProcess); [ -n "$net" ] && kill -9 "$net"; say $? "the network's process ends under a page ($net)"
 wait "$page"; page=; t=$(title again.out); [ "$t" = "$right" ]; say $? "the next one reads the same files: $t"
-exit 0
+exit $((red > 0))
