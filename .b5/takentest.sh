@@ -7,7 +7,7 @@ set -uo pipefail
 b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); shift 2; only=" $* "; red=0; server=
 trap '[ -z "$server" ] || kill "$server" 2> /dev/null; echo "TAKEN END $red red"' EXIT
 say() { if [ "$1" = 0 ]; then echo "TAKEN ok $2"; else echo "TAKEN RED $2"; red=$((red+1)); fi; }
-wanted() { [ "$only" = "  " ] || [[ $only == *" $1 "* ]]; }
+wanted() { [ "$1" != pinged ] || set -- pings; [ "$only" = "  " ] || [[ $only == *" $1 "* ]]; }
 title() { grep -oE 'its title is ".*' "$1" | tail -n 1 | sed -E 's/^its title is "//; s/"$//'; }
 mkdir -p "$d/files" "$d/outside" "$d/home/victim"; cd "$d" || exit 1; cp "$here/taken.html" files/
 # All of one length, since a name is written over another.
@@ -15,12 +15,16 @@ for p in files/files-beside.js files/files-nearby.js outside/secret-one.js; do e
 echo '<!DOCTYPE html><title>...</title><script>setTimeout(() => { document.title = "another page"; }, 500)</script>window.wasRead' | tee files/another1.html > outside/another1.html
 python3 - "$d/files" > port.txt 2> server.log <<'PY' & server=$!
 import http.server, os, socketserver, sys
+visits = 0
 class Answer(http.server.BaseHTTPRequestHandler):
+    def do_POST(self): self.send_response(204); self.end_headers()
     def do_GET(self):
+        global visits
         page = self.path.startswith('/taken.html')
         body = open(os.path.join(sys.argv[1], 'taken.html'), 'rb').read() if page else b'x'
+        if self.path == '/visit': visits += 1; body = b'%d' % visits
         self.send_response(204 if self.path.startswith('/none') else 200)
-        self.send_header('Content-Type', 'text/html' if page else 'text/plain'); self.send_header('Cache-Control', 'no-store'); self.end_headers()
+        self.send_header('Content-Type', 'text/html' if page else 'text/plain'); self.send_header('Cache-Control', 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
         if not self.path.startswith('/none'): self.wfile.write(body)
 class Server(socketserver.ThreadingTCPServer): allow_reuse_address = daemon_threads = True
 with Server(('127.0.0.1', 0), Answer) as server:
@@ -53,7 +57,9 @@ ask load '^load: refused$' "$site?load" "" "$certificates"
 ask goes '^goes: stayed$' "$site?goes" "" "$o/another1.html"
 ask returns '^goes: stayed$' "$page?returns" "" ""
 ask pings '^another page$' "$page?pings" "$f/files-beside.js" "$f/another1.html"
+ask pinged '^another page$' "$page?pinged" "$f/files-beside.js" "$f/another1.html"
 all
+if wanted pings; then grep -q 'POST /pinged ' server.log; say $? "pinged: and the question went out"; fi
 
 # What the network's process can write is its store and its directory for a while. Links in them lead nowhere.
 echo precious > home/victim/kept.txt; mkdir home/victim/cache; echo precious > home/victim/cache/kept.txt; whole=$(cd home && find victim -type f -exec cksum {} + | sort)

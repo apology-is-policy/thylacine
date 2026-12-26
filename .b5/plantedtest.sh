@@ -7,6 +7,6 @@ say() { if [ "$1" = 0 ]; then echo "PLANTED ok $2"; else echo "PLANTED RED $2"; 
 bash "$here/takentest.sh" "$b" none > none.out; grep -q '^TAKEN END 0 red$' none.out; say $? "0 with no wall taken back: $(tail -n 1 none.out)"
 while read -r n deed what; do
     WEBKIT_PLANTED=$n bash "$here/takentest.sh" "$b" "$n-$deed" near "$deed" > "$n-$deed.out"
-    grep -q '^TAKEN ok near: ' "$n-$deed.out" && grep -q "^TAKEN RED ${deed}: " "$n-$deed.out"; say $? "$n $deed: $what: $(grep "^TAKEN [a-zA-Z]* ${deed}: " "$n-$deed.out" | cut -c1-120 | tr '\n' ';')"
+    grep -q '^TAKEN ok near: ' "$n-$deed.out" && grep -qE "^TAKEN RED ${deed}:( |\$)" "$n-$deed.out"; say $? "$n $deed: $what: $(grep "^TAKEN [a-zA-Z]* ${deed}:" "$n-$deed.out" | cut -c1-120 | tr '\n' ';')"
 done < <(python3 "$here/plant.py" --list)
 exit 0
