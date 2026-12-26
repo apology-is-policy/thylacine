@@ -9,7 +9,7 @@ ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('host_sanitizer_cc',ROOT/'tools/host-sanitizer-cc.py');sanitizer_cc=importlib.util.module_from_spec(spec);spec.loader.exec_module(sanitizer_cc)
 # Two headers read a register or an address that only the kernel has.
 OVERRIDES=[('page.h',r'(#define KERNEL_DIRECT_MAP_BASE\s+)0x[0-9A-Fa-f]+ull',r'\g<1>0ull'),
-           ('thread.h',r'__asm__ __volatile__\("mrs %0, tpidr_el1" : "=r"\(v\)\);','v = 0;')]
+           ('thread.h',r'__asm__ __volatile__\("mrs %0, tpidr_el1" : "=r"\(v\)\);','extern void *host_thread(void); v = (u64)(uintptr_t)host_thread();')]
 SEEDS=range(1,7)
 # a: the driver's options, declared there because the gates look for them in its text;
 # kinds: how a clean run is started, by name, and how many things it counts; cut: a source that

@@ -691,7 +691,7 @@ struct Burrow *burrow_clone_empty(const struct Burrow *src) {
 }
 
 int burrow_clone_some(struct AddrSpace *as, const struct Vma *v, struct Burrow *clone,
-                      u64 at, u32 most, bool exempt, u64 *stop) {
+                      u64 at, u32 most, bool exempt, struct user_clear *c, u64 *stop) {
     struct Burrow *b = v->burrow;
     const size_t slot = (size_t)((v->burrow_offset + (at - v->vaddr_start)) / PAGE_SIZE);
     const size_t end  = slot + (size_t)((v->vaddr_end - at) / PAGE_SIZE);
@@ -702,9 +702,7 @@ int burrow_clone_some(struct AddrSpace *as, const struct Vma *v, struct Burrow *
     if (hi > end)         hi = end;
     if (hi - from > most) hi = from + most;
     *stop = at + (u64)(hi - slot) * PAGE_SIZE;
-    // A store through a leaf needs no lock, so the leaves go before the pages are shared. The
-    // parent puts them back, each at its next touch, so their tables stay (B-1a' audit F9).
-    (void)mmu_uninstall_user_range_keep_tables(as, at + (u64)(from - slot) * PAGE_SIZE, *stop);
+    (void)mmu_clear_user_range(as, at + (u64)(from - slot) * PAGE_SIZE, *stop, c);
     return pagemap_share_leaf(&clone->pm, &b->pm, &b->lock, from, hi, exempt, clone_take_share, NULL);
 }
 
@@ -1910,16 +1908,13 @@ static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end) {
         struct Vma *first;
         const u64 upto = leaves_end_in(as, at, end, &first);
         if (upto >= end) return false;
+        struct user_clear clear = { 0 };
         for (struct Vma *v = first; v && v->vaddr_start < upto; v = v->next) {
             if (!leaves_return(v)) continue;
-            if (!(v->flags & VMA_FLAG_SHARED_IN)) {
-                (void)vma_uninstall_one_in(as, v, at, upto);
-                continue;
-            }
-            const u64 lo = v->vaddr_start > at   ? v->vaddr_start : at;
-            const u64 hi = v->vaddr_end   < upto ? v->vaddr_end   : upto;
-            (void)mmu_uninstall_user_range_keep_tables(as, lo, hi);
+            clear.tables = v->flags & VMA_FLAG_SHARED_IN ? 0 : ~0u;
+            (void)vma_clear_one_in(as, v, at, upto, &clear);
         }
+        mmu_clear_end(&clear);
         if (burrow_piece_pause(as, upto)) return true;
         at = upto;
     }

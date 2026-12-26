@@ -23,4 +23,4 @@ MUTANTS=[
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')
     p.add_argument('--only',default='',help='of the faults, those whose name matches');p.add_argument('--seeds',type=int,help='this many random runs of each kind, for a longer look')
-    burrow_host.main(p.parse_args(),'burrow-files',['burrow','vma','pagemap','addrspace','retain','image'],{'sessions':(['2500'],11)},MUTANTS)
+    burrow_host.main(p.parse_args(),'burrow-files',['burrow','vma','pagemap','addrspace','retain','image'],{'sessions':(['2500'],13)},MUTANTS)

@@ -385,6 +385,7 @@ struct copy {
     u32               left;     // mappings and pages this hold of src->lock may still take
     struct Vma       *tail;     // the child's last mapping: the source's are taken in ascending
                                 // order, so each counterpart goes after it, and no insert walks
+    struct user_clear clear;    // the source's leaves that went in this hold
 };
 
 #ifdef KERNEL_TESTS
@@ -405,6 +406,7 @@ static inline void copy_gap(struct AddrSpace *src) { (void)src; }
 // thread is to die. The lock is held either way.
 static bool copy_room(struct copy *c) {
     if (c->left) return true;
+    mmu_clear_end(&c->clear);
     spin_unlock(&c->src->lock);
     copy_gap(c->src);
     const bool dies = sched_loop_pause(SCHED_LOOP_STRIDE - 1u);
@@ -458,7 +460,7 @@ static bool clone_lazy(struct copy *c, struct Vma *v) {
 
     for (u64 at = v->vaddr_start; at < v->vaddr_end; ) {
         if (!copy_room(c)) return false;
-        const int got = burrow_clone_some(c->src, v, b->clone_cursor, at, c->left, c->exempt, &at);
+        const int got = burrow_clone_some(c->src, v, b->clone_cursor, at, c->left, c->exempt, &c->clear, &at);
         if (got < 0) return false;
         if (got && !clone_charge(c, (u32)got)) return false;    // over cap: the fork fails, not the break
         copy_took(c, (u32)got);
@@ -579,12 +581,13 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     // stayed would let the parent write into the child's memory after the fork, the I-44
     // violation. Until its leaf goes such a store lands in the page the child is about to
     // have; after that the peer faults, and waits for the copy's end.
-    struct copy c = { src, dst, exempt, SCHED_LOOP_STRIDE, NULL };
+    struct copy c = { .src = src, .dst = dst, .exempt = exempt, .left = SCHED_LOOP_STRIDE };
     bool ok = true;
     for (struct Vma *v = src->vmas; v && ok; v = v->next) {
         ok = copy_room(&c) && clone_one_vma(&c, v);
         copy_took(&c, 1);
     }
+    mmu_clear_end(&c.clear);
 
     // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): a child that maps shared anonymous
     // memory is in its parent's share family -- the parent's own, or a new one

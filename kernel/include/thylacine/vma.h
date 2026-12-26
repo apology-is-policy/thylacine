@@ -518,8 +518,11 @@ void vma_leaves_refund_in(struct AddrSpace *as, const struct Vma *v, u32 n);
 long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi);
 
 // The part of that which is `v`'s, for a caller that walks the range itself: a walk from
-// the head for each mapping would be quadratic under the lock.
+// the head for each mapping would be quadratic under the lock. vma_clear_one_in puts the wait
+// for the other CPUs off to mmu_clear_end: one for all the mappings of a hold.
+struct user_clear;
 long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi);
+long vma_clear_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi, struct user_clear *c);
 
 // The space has paid for the whole eager block that the mapping at `vaddr` names.
 // CALLER holds as->lock, or a space nobody else has.

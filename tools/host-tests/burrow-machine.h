@@ -13,10 +13,12 @@
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/pagemap.h>
+#include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/retain.h>
 #include <thylacine/sched.h>
 #include <thylacine/spoor.h>
+#include <thylacine/thread.h>
 #include <thylacine/vma.h>
 #include "../arch/arm64/mmu.h"
 #include "../mm/phys.h"
@@ -52,6 +54,7 @@ static u32 rnd(u32 n) {
 enum { LEAVES, FREED, STRUCTS, PASSED, COSTS };
 static int  g_locks;
 static bool g_no_struct;                // refused in this hold
+static bool g_wait_owed;                // leaves were cleared, and nobody has waited for the CPUs yet
 static u32 g_hold[COSTS], g_longest[COSTS];
 
 static void cost(int what) {
@@ -69,6 +72,7 @@ static void hold_ends(void) {}
 #endif
 void spin_preempt_dec(void) {
     if (g_locks == 1) hold_ends();
+    if (g_locks == 1 && g_wait_owed) FAIL("a hold ends before the wait for the other CPUs");
     if (--g_locks < 0) FAIL("an unlock of nothing");
 }
 
@@ -90,6 +94,48 @@ bool thread_die_pending(struct Thread *t) {
     return g_dying;
 }
 
+// Which thread runs: a sibling's turn is a call made in the middle of another's, and that one
+// is a thread of its own, which dies alone.
+static struct Thread g_threads[32], *g_thread = g_threads;
+void *host_thread(void) { return g_thread; }
+__attribute__((unused)) static void siblings(u32 most, void (*call)(void)) {
+    const bool dying = g_dying;
+    if (++g_thread == g_threads + 32) FAIL("too many threads for this program");
+    for (u32 k = rnd(most); k > 0; k--) {
+        g_dying = false;
+        call();
+    }
+    g_thread--;
+    g_dying = dying;
+}
+
+// The wait for the end of a fork's copy (ARCH 6.5). That copy is further up this very stack and
+// cannot go on, so whoever would wait is to die, and leaves the space as it is. A wait that
+// ends is for kernel/test/test_fork_copy.c.
+static u64 g_copy_waits;
+int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
+    (void)l;
+    spin_unlock(lock);
+    if (g_thread == g_threads) FAIL("a copy has ended, and a thread waits for it");
+    g_dying = true;
+    g_copy_waits++;
+    return SLEEP_INTR;
+}
+void poll_waiter_list_init(struct poll_waiter_list *l) { (void)l; }
+void poll_waiter_list_wake(struct poll_waiter_list *l) { (void)l; }
+
+// The space whose copies somebody holds off, and goes on when another gives way.
+static struct AddrSpace *g_held;
+static u64 g_gave_way;
+bool sched_yield_hint(void) {
+    struct AddrSpace *as = g_held;
+    if (!as) FAIL("a wait for nobody");
+    g_held = NULL;
+    addrspace_let_copies(as);
+    g_gave_way++;
+    return true;
+}
+
 // ---- Memory ---------------------------------------------------------------------------
 
 struct page *_g_struct_pages;
@@ -100,7 +146,6 @@ static bool  g_data[PAGES];             // a program's page, not an index node (
 static u32   g_leaves_of[PAGES];        // how many leaves name the page
 static u32   g_nused, g_fail_pages, g_fail_structs;
 static u32   g_born[PAGES], g_births;   // which use of the page this is
-static bool  g_wait_owed;               // leaves were cleared, and nobody has waited for the CPUs yet
 
 static u64 *words(const struct page *pg) { return (u64 *)pa_to_kva(page_to_pa(pg)); }
 static void fill(const struct page *pg, u64 with) {

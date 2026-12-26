@@ -721,12 +721,8 @@ static int detach_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     // is vestigial (all-ASID tlbi vaae1is). Mapping by mapping, so a FILE
     // mapping's leaves refund this space's holder charge (audit F8).
     struct user_clear clear = { .tables = at_once ? ~0u : GONE_TABLES };
-    for (struct Vma *v = first; v && v->vaddr_start < end; v = v->next) {
-        const u64 lo = v->vaddr_start > vaddr ? v->vaddr_start : vaddr;
-        const u64 hi = v->vaddr_end   < end   ? v->vaddr_end   : end;
-        const long n = mmu_clear_user_range(as, lo, hi, &clear);
-        if (n > 0) vma_leaves_refund_in(as, v, (u32)n);
-    }
+    for (struct Vma *v = first; v && v->vaddr_start < end; v = v->next)
+        (void)vma_clear_one_in(as, v, vaddr, end, &clear);
     mmu_clear_end(&clear);
     if (clear.kept) {
         gone->tables     = clear.kept;
@@ -996,21 +992,30 @@ void vma_leaves_refund_in(struct AddrSpace *as, const struct Vma *v, u32 n) {
     else                                     addrspace_uncharge_pages(as, n);
 }
 
-long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi) {
-    u64 a = v->vaddr_start > lo ? v->vaddr_start : lo;
-    u64 b = v->vaddr_end   < hi ? v->vaddr_end   : hi;
+long vma_clear_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi, struct user_clear *c) {
+    const u64 a = v->vaddr_start > lo ? v->vaddr_start : lo;
+    const u64 b = v->vaddr_end   < hi ? v->vaddr_end   : hi;
     if (a >= b) return 0;
-    long n = mmu_uninstall_user_range(as, a, b);
+    const long n = mmu_clear_user_range(as, a, b, c);
     if (n <= 0) return 0;
     vma_leaves_refund_in(as, v, (u32)n);
     return n;
 }
 
+long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi) {
+    struct user_clear c = { .tables = ~0u };
+    const long n = vma_clear_one_in(as, v, lo, hi, &c);
+    mmu_clear_end(&c);
+    return n;
+}
+
 long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi) {
+    struct user_clear c = { .tables = ~0u };
     long total = 0;
     for (struct Vma *v = vma_next_overlap_in(as, lo, hi);
          v && v->vaddr_start < hi; v = v->next)
-        total += vma_uninstall_one_in(as, v, lo, hi);
+        total += vma_clear_one_in(as, v, lo, hi, &c);
+    mmu_clear_end(&c);
     return total;
 }
 

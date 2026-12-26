@@ -605,8 +605,9 @@ struct Burrow *burrow_create_code(size_t size);
 //
 // burrow_clone_some shares one piece of what the mapping `v` of `as` has of its Burrow: the
 // first resident pages from `at` on, under one node of its pagemap and in at most `most`
-// slots. Their leaves in `as` go first. *stop is where the next piece starts, v's end when
-// there is none. Returns the pages and nodes the clone has more, which the caller charges to
+// slots. Their leaves in `as` go, their tables stay (`c->tables` is 0), and the caller ends `c`
+// before it lets the lock go: from then on no CPU can store to those pages. *stop is where the
+// next piece starts, v's end when there is none. Returns the pages and nodes the clone has more, which the caller charges to
 // the child as one decision, or -1 with no page shared when a node could not be allocated (a
 // user page under `exempt`'s pool policy). The caller holds as->lock, and `as` stands still
 // from the first piece to the last (addrspace_clone).
@@ -619,9 +620,10 @@ struct Burrow *burrow_create_code(size_t size);
 // A share takes the global COW lock beneath the Burrow's -- the established
 // as->lock -> v->lock -> g_cow_lock order.
 struct Vma;
+struct user_clear;
 struct Burrow *burrow_clone_empty(const struct Burrow *src);
 int burrow_clone_some(struct AddrSpace *as, const struct Vma *v, struct Burrow *clone,
-                      u64 at, u32 most, bool exempt, u64 *stop);
+                      u64 at, u32 most, bool exempt, struct user_clear *c, u64 *stop);
 
 // LINEAGE L-4b: swap a private page into one ANON_LAZY slot, replacing `expect`.
 // The COW break's commit step -- separated out so burrow.c keeps its monopoly on

@@ -1678,7 +1678,9 @@ void test_long_loops_fork_of_far_pages(void) {
     long cleared = -1;
     u64 read = mmu_uninstall_pte_calls();
     spin_lock(&p->as->lock);
-    if (ok) cleared = mmu_uninstall_user_range_keep_tables(p->as, (u64)va, (u64)va + 600 * stride);
+    struct user_clear keeps = { .tables = 0 };
+    if (ok) cleared = mmu_clear_user_range(p->as, (u64)va, (u64)va + 600 * stride, &keeps);
+    mmu_clear_end(&keeps);
     spin_unlock(&p->as->lock);
     read = mmu_uninstall_pte_calls() - read;
     ll_space_free(p);

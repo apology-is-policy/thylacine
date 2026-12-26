@@ -74,6 +74,8 @@ MUTANTS=[
  ('way-back-in-one-hold','burrow','gone->tables_end, PIECE_STEPS);\n','gone->tables_end, ~0u);\n','holds','one hold gave back'),
  ('some-more-tables-in-the-hold','vma','at_once ? ~0u : GONE_TABLES','at_once ? ~0u : 2 * GONE_TABLES','holds','one hold gave back 256'),
  ('a-wait-for-each-table','mmu','        if (!c && owed)          user_tlbi_wait();\n','        if (owed)          user_tlbi_wait();\n','holds','one hold waited'),
+ ('a-wait-for-each-mapping-ahead','burrow','            (void)vma_clear_one_in(as, v, at, upto, &clear);\n','            (void)vma_clear_one_in(as, v, at, upto, &clear);\n            mmu_clear_end(&clear);\n','holds','one hold waited'),
+ ('a-wait-for-each-mapping-copied','burrow','(from - slot) * PAGE_SIZE, *stop, c);\n','(from - slot) * PAGE_SIZE, *stop, c);\n    mmu_clear_end(c);\n','holds','one hold waited'),
  ('way-back-without-an-offer','burrow','gone->tables_end, PIECE_STEPS);\n        spin_unlock(&as->lock);\n        sched_loop_offer(SCHED_LOOP_STRIDE - 1u);\n','gone->tables_end, PIECE_STEPS);\n        spin_unlock(&as->lock);\n','holds','no offer between'),
  ('table-by-another-address','mmu','    *parent_entry = 0;\n    user_tlbi_va(vaddr);\n','    *parent_entry = 0;\n    user_tlbi_va(0);\n','random','a CPU may still'),
  ('unlinked-after-the-invalidate','mmu','    *parent_entry = 0;\n    user_tlbi_va(vaddr);\n','    user_tlbi_va(vaddr);\n    *parent_entry = 0;\n','random','a CPU may still'),

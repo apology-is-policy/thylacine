@@ -286,13 +286,15 @@ void test_cow_burrow_clone_shares_resident_pages(void) {
     TEST_ASSERT(lo && hi && clone, "two mappings, and an empty clone");
     TEST_EXPECT_EQ(burrow_lazy_resident_count(clone), 0u, "it has no page yet");
     u64 stop = 0;
+    struct user_clear clear = { .tables = 0 };
     spin_lock(&as->lock);
-    int one  = burrow_clone_some(as, lo, clone, lo->vaddr_start, 256, /*exempt=*/true, &stop);
+    int one  = burrow_clone_some(as, lo, clone, lo->vaddr_start, 256, /*exempt=*/true, &clear, &stop);
     const u64 stop_lo = stop;
     struct page *not_yet = burrow_lazy_slot_for_test(clone, 2);
-    int two  = burrow_clone_some(as, hi, clone, hi->vaddr_start, 1, /*exempt=*/true, &stop);
+    int two  = burrow_clone_some(as, hi, clone, hi->vaddr_start, 1, /*exempt=*/true, &clear, &stop);
     const u64 stop_hi = stop;
-    int none = burrow_clone_some(as, hi, clone, stop_hi, 256, /*exempt=*/true, &stop);
+    int none = burrow_clone_some(as, hi, clone, stop_hi, 256, /*exempt=*/true, &clear, &stop);
+    mmu_clear_end(&clear);
     spin_unlock(&as->lock);
     const bool to_the_end = stop == hi->vaddr_end;
     vma_free(lo);
