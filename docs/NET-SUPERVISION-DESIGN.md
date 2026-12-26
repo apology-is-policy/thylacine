@@ -31,8 +31,9 @@ descriptors do no harm: the kernel takes the device's bus mastering away when it
 and resets the device at the next claim before it gives it back.
 
 warden waits for every service it keeps at the same time. A back-off or a slow start of one does not delay the reaping of
-another. An open trusted-path panel delays them all: the console holds every line another program writes until it closes,
-warden's among them, and warden names an end before it acts on it.
+another. Nor does an open trusted-path panel: warden names an end before it acts on it, and the console keeps such log lines
+until the panel closes instead of holding up who says them (vote 235, IMPERIUM-DESIGN 11.3). Only when 8 KiB of them are kept
+does the next one wait.
 
 **During the boot** there is no mount yet that could find a new netd: joey has to open `/srv/net` once. warden's readiness
 line names the services that it starts again under their names (`READY netd`, `STAYING netd`), and where netd is one of them

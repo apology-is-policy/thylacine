@@ -1,0 +1,632 @@
+pouch boundary-line patch 0088 - pthread_cancel ends a wait.
+
+Operator votes 227 and 233. pthread_cancel stored the flag and failed with EINVAL behind it:
+SIGCANCEL has no note, so a thread that waited went on waiting. It is the note `threadint` now,
+which a process sends to one of its own threads alone.
+
+musl closes the gap between the look at the flag and the svc by moving the interrupted PC in
+SIGCANCEL's handler. A note's handler sees no PC here. It answers SYS_NOTED with NINTR: the
+next system call of the context it goes back to does not wait.
+
+  src/internal/_pouch_cancel.h, src/signal/_pouch_signal.c
+      The note's bit, the answer, and the dispatcher's arm for it. No signal of a program's has
+      the note.
+  src/thread/pthread_cancel.c, src/internal/pthread_impl.h
+      cancelpoint: the thread is in the gap or in the call. The row restarts, so a thread that
+      masks cancellation or is at no cancellation point goes on with its call. A call that no
+      row restarts (nanosleep, poll, ppoll, pselect, sigsuspend, a wait with a time) says EINTR
+      there, once for each pthread_cancel, as it does on Linux. Behind the call one that
+      never waits (getpid) takes a promise that came too late to be used.
+      pthread_cancel says it when the row or the note is refused.
+  src/signal/block.c
+      __block_all_sigs holds `threadint` too, for pthread_kill and pthread_cancel are called
+      with asynchronous cancellation on. In a saved set it stands where musl has SIGCANCEL.
+  src/time/clock_nanosleep.c
+      A cancellation point, as POSIX has it. It was none.
+  src/process/_pouch_process.c, src/internal/_pouch_process.h, src/process/waitpid.c,
+  src/linux/wait4.c, src/termios/tcdrain.c
+      waitpid, and wait and system on it, are cancellation points again. A thread that was
+      cancelled in one has reaped nobody: the call that has a child to report reports it. (With
+      PTHREAD_CANCEL_ASYNCHRONOUS the thread ends behind that call too, and the status with it.)
+      tcdrain waits for nothing here and only looks. wait3 and wait4 are none, as in musl.
+  src/process/system.c
+      A thread that was cancelled in it ends the shell, reaps it, and puts SIGINT and SIGQUIT
+      back, which are the whole process's. So does one that masks cancellation, and is told.
+  src/misc/ioctl.c, src/process/posix_spawn.c
+      Neither is a cancellation point, and both called read, write or close, which are. The first
+      write to stdout asks for the window with the stream's lock held: a thread that ended there
+      kept the lock, and every later write and exit() waited for it for ever. A thread that ended
+      behind a made child left it to nobody. The calls are raw now.
+  src/network/_pouch_pair_msg.c
+      MSG_WAITALL on a socketpair: once some bytes are there they are told, and the cancellation
+      is left for the next call, as _pouch_stream.c has it.
+
+Limits: no note is taken inside a handler, so a handler that waits is not cancelled before it
+returns, and a thread that left a handler by siglongjmp is cancelled at its next look at the
+flag alone, not out of a wait. open, openat and creat are still no cancellation points.
+
+diff -ruN a/src/internal/_pouch_cancel.h b/src/internal/_pouch_cancel.h
+--- a/src/internal/_pouch_cancel.h
++++ b/src/internal/_pouch_cancel.h
+@@ -0,0 +1,23 @@
++/* pouch: pthread_cancel over the note `threadint` (POUCH-DESIGN section 6.4,
++ * operator votes 227 and 233). musl sends SIGCANCEL, and its handler moves the
++ * interrupted PC out of the gap between the look at the flag and the svc. A note's
++ * handler sees no PC here: it answers SYS_NOTED instead that the next call of the
++ * context it goes back to shall not wait. */
++#ifndef _POUCH_CANCEL_H
++#define _POUCH_CANCEL_H
++
++#include <features.h>
++
++/* NOTE_BIT_THREADINT (kernel notes.h). No signal of a program's has this note: it
++ * can neither be named, sent nor blocked through the signal calls. */
++#define POUCH_NOTE_BIT_THREADINT (1u << 10)
++
++/* SYS_NOTED's third answer: as NCONT, and the context's next system call does not
++ * wait -- a wait it would make ends with EINTR. */
++#define POUCH_SYS_NOTED_NINTR 2u
++
++/* What the dispatcher answers SYS_NOTED to `threadint`. Does not return when the
++ * thread ends here (PTHREAD_CANCEL_ASYNCHRONOUS). */
++hidden unsigned long __pouch_threadint(void);
++
++#endif
+diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
+--- a/src/internal/_pouch_process.h
++++ b/src/internal/_pouch_process.h
+@@ -169,7 +169,8 @@
+ 
+ /* Shared helpers (_pouch_process.c). */
+ hidden int __pouch_pipe(int fd[2]);
+-hidden int __pouch_wait(int pid, int *status, int options);
++/* cp: a cancellation point. */
++hidden int __pouch_wait(int pid, int *status, int options, int cp);
+ 
+ /* The child's directory while posix_spawn's file actions are read in the
+  * parent: absolute, or relative to the parent's own; empty before the first
+diff -ruN a/src/internal/pthread_impl.h b/src/internal/pthread_impl.h
+--- a/src/internal/pthread_impl.h
++++ b/src/internal/pthread_impl.h
+@@ -39,6 +39,7 @@
+ 	volatile unsigned char canceldisable, cancelasync;
+ 	unsigned char tsd_used:1;
+ 	unsigned char dlerror_flag:1;
++	volatile unsigned char cancelpoint; /* pouch: in __syscall_cp_asm's gap or its call */
+ 	unsigned char *map_base;
+ 	size_t map_size;
+ 	void *stack;
+diff -ruN a/src/linux/wait4.c b/src/linux/wait4.c
+--- a/src/linux/wait4.c
++++ b/src/linux/wait4.c
+@@ -10,7 +10,7 @@
+  * and wait/waitpid inherit the translation. */
+ pid_t wait4(pid_t pid, int *status, int options, struct rusage *ru)
+ {
+-	pid_t r = __pouch_wait(pid, status, options);
++	pid_t r = __pouch_wait(pid, status, options, 0);
+ 	if (r > 0 && ru) memset(ru, 0, sizeof *ru);
+ 	return r;
+ }
+diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
+--- a/src/misc/ioctl.c
++++ b/src/misc/ioctl.c
+@@ -82,10 +82,21 @@
+ #include <stdint.h>
+ #include <string.h>
+ #include <errno.h>
++#include "pthread_impl.h"
+ #include "syscall.h"
+ #include "_pouch_net.h"
+ #include "_pouch_pair.h"
+ 
++/* One read of a file opened for it, and its close. Raw, for read, write and close are
++ * cancellation points and ioctl is none: a thread that ended in one would keep the file, and
++ * the lock of the stream whose first write asks for the window. */
++static long read_once(int cfd, char *buf, size_t n)
++{
++	long r = __syscall(SYS_read, cfd, buf, n);
++	__syscall(SYS_close, cfd);
++	return r;
++}
++
+ /* Mirror of the kernel struct t_stat (kernel/include/thylacine/syscall.h,
+  * 88 bytes; only its own size assert below checks this copy; the same local-mirror
+  * pattern as 0010's fstat.c). Only mode + qid_path are consumed here. */
+@@ -176,8 +187,7 @@
+ 	int cfd = open("/dev/winsize", O_RDONLY);
+ 	if (cfd < 0) return -1;
+ 	char buf[32];
+-	long r = read(cfd, buf, sizeof(buf) - 1);
+-	close(cfd);
++	long r = read_once(cfd, buf, sizeof(buf) - 1);
+ 	if (r <= 0) return -1;
+ 	buf[r] = 0;
+ 	char *w = strstr(buf, "winsize ");
+@@ -229,8 +239,7 @@
+ 	 * flags/winsize -- if any of those properties ever changes, this
+ 	 * must become a read-to-EOF loop. */
+ 	char buf[96];
+-	long r = read(cfd, buf, sizeof(buf) - 1);
+-	close(cfd);
++	long r = read_once(cfd, buf, sizeof(buf) - 1);
+ 	if (r <= 0) return -1;
+ 	buf[r] = 0;
+ 
+@@ -270,8 +279,8 @@
+ {
+ 	int cfd = pts_ctl_open(n, O_WRONLY);
+ 	if (cfd < 0) return -1;
+-	long w = write(cfd, cmd, len);
+-	close(cfd);
++	long w = __syscall(SYS_write, cfd, cmd, len);   /* raw: see read_once */
++	__syscall(SYS_close, cfd);
+ 	return (w == (long)len) ? 0 : -1;
+ }
+ 
+@@ -333,8 +342,11 @@
+ 		}
+ 		ssize_t r = v.waiting;
+ 		if (v.proto == POUCH_NET_UDP) {
++			int cs;
++			__pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+ 			r = __pouch_dgram_recv(fd, 0, 0,
+ 			        MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT, 0);
++			__pthread_setcancelstate(cs, 0);
+ 			if (r < 0 && errno != EAGAIN) return -1;
+ 			if (r < 0) r = 0;
+ 		}
+diff -ruN a/src/network/_pouch_pair_msg.c b/src/network/_pouch_pair_msg.c
+--- a/src/network/_pouch_pair_msg.c
++++ b/src/network/_pouch_pair_msg.c
+@@ -10,6 +10,7 @@
+ #include "syscall.h"
+ #include "_pouch_descriptor.h"
+ #include "_pouch_fd.h"
++#include "_pouch_net.h"
+ #include "_pouch_pair.h"
+ #include "_pouch_signal.h"
+ 
+@@ -72,20 +73,23 @@
+ 	return r;
+ }
+ 
+-/* Until the vector is full, the other end is closed, or a read fails. */
++/* Until the vector is full, the other end is closed, or a read fails. What was moved so far
++ * must be told, so an error is left for the next call, and so is a cancellation. */
+ static ssize_t stream_all(int fd, const struct iovec *iov, int cnt)
+ {
+ 	size_t got = 0;
+-	for (int i = 0; i < cnt; i++) {
+-		for (size_t at = 0; at < iov[i].iov_len; ) {
+-			ssize_t r = read(fd, (char *)iov[i].iov_base + at, iov[i].iov_len - at);
+-			if (r < 0) return got ? (ssize_t)got : -1;
+-			if (r == 0) return (ssize_t)got;
+-			at += (size_t)r;
++	ssize_t r = 1;
++	int cs = -1;
++	for (int i = 0; i < cnt && r > 0; i++) {
++		for (size_t at = 0; at < iov[i].iov_len; at += (size_t)r) {
++			r = read(fd, (char *)iov[i].iov_base + at, iov[i].iov_len - at);
++			if (r <= 0) break;
++			if (cs < 0) cs = __pouch_cancel_later();
+ 			got += (size_t)r;
+ 		}
+ 	}
+-	return (ssize_t)got;
++	if (cs >= 0) pthread_setcancelstate(cs, 0);
++	return got || r >= 0 ? (ssize_t)got : -1;
+ }
+ 
+ /* One whole message, however little of it the caller takes. Out of line, so that no other
+diff -ruN a/src/process/_pouch_process.c b/src/process/_pouch_process.c
+--- a/src/process/_pouch_process.c
++++ b/src/process/_pouch_process.c
+@@ -43,10 +43,11 @@
+  *  verbatim (docs/ERRORS.md "The wait status").
+  *
+  * Returns the reaped pid (>0), 0 for WNOHANG-with-no-ready-child, or -1 with
+- * errno = EINTR when a caught note unwound the wait, else errno = ECHILD (the
++ * errno = EINTR when a caught note unwound the wait, ECANCELED when a thread that
++ * masks cancellation (PTHREAD_CANCEL_MASKED) was cancelled in it, else ECHILD (the
+  * kernel returns a flat -1; ECHILD is the POSIX errno for "no matching child",
+  * the reachable case here). */
+-hidden int __pouch_wait(int pid, int *status, int options)
++hidden int __pouch_wait(int pid, int *status, int options, int cp)
+ {
+ 	unsigned long tf = POUCH_WAIT_PACKED;
+ 	if (options & WNOHANG)    tf |= POUCH_WAIT_WNOHANG;
+@@ -54,9 +55,10 @@
+ 	if (options & WCONTINUED) tf |= POUCH_WAIT_CONTINUED;
+ 
+ 	int word = 0;
+-	long r = __syscall3(SYS_thyla_wait_pid, pid, (long)tf, (long)&word);
++	long r = cp ? __syscall_cp(SYS_thyla_wait_pid, pid, tf, &word)
++	            : __syscall(SYS_thyla_wait_pid, pid, tf, &word);
+ 	if (r < 0) {
+-		errno = r == -EINTR ? EINTR : ECHILD;
++		errno = r == -EINTR || r == -ECANCELED ? -r : ECHILD;
+ 		return -1;
+ 	}
+ 	if (r == 0) return 0;   /* WNOHANG: no reapable child; *status untouched */
+diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
+--- a/src/process/posix_spawn.c
++++ b/src/process/posix_spawn.c
+@@ -154,7 +154,7 @@
+ 	if (__pouch_spawn_at(dir, path, at)) return 0;
+ 	long fd = __syscall(SYS_thyla_open, POUCH_FROM_ROOT, at, strlen(at), POUCH_OEXEC);
+ 	if (fd < 0) return 0;
+-	close((int)fd);
++	__syscall1(SYS_thyla_close, fd);   /* raw: posix_spawn is no cancellation point */
+ 	return 1;
+ }
+ 
+@@ -396,6 +396,7 @@
+ done:
+ 	free(argv_buf);
+ 	free(env_buf);
+-	for (int i = 0; i < nopened; i++) close(opened[i]);
++	/* Raw: close is a cancellation point, and the child would be nobody's. */
++	for (int i = 0; i < nopened; i++) __syscall1(SYS_thyla_close, opened[i]);
+ 	return ec;
+ }
+diff -ruN a/src/process/system.c b/src/process/system.c
+--- a/src/process/system.c
++++ b/src/process/system.c
+@@ -5,14 +5,31 @@
+ #include <spawn.h>
+ #include <errno.h>
+ #include "pthread_impl.h"
++#include "_pouch_process.h"
+ 
+ extern char **__environ;
+ 
++struct shell {
++	pid_t pid;
++	struct sigaction oldint, oldquit;
++};
++
++/* For a caller that was cancelled in the wait: nobody waits for the shell any more, and
++ * SIGINT and SIGQUIT are the whole process's. */
++static void end_shell(void *arg)
++{
++	struct shell *sh = arg;
++	kill(sh->pid, SIGKILL);
++	while (__pouch_wait(sh->pid, 0, 0, 0) < 0 && errno == EINTR);
++	sigaction(SIGINT, &sh->oldint, NULL);
++	sigaction(SIGQUIT, &sh->oldquit, NULL);
++}
++
+ int system(const char *cmd)
+ {
+-	pid_t pid;
++	struct shell sh;
+ 	sigset_t old, reset;
+-	struct sigaction sa = { .sa_handler = SIG_IGN }, oldint, oldquit;
++	struct sigaction sa = { .sa_handler = SIG_IGN };
+ 	int status = -1, ret;
+ 	posix_spawnattr_t attr;
+ 
+@@ -20,25 +37,32 @@
+ 
+ 	if (!cmd) return 1;
+ 
+-	sigaction(SIGINT, &sa, &oldint);
+-	sigaction(SIGQUIT, &sa, &oldquit);
++	sigaction(SIGINT, &sa, &sh.oldint);
++	sigaction(SIGQUIT, &sa, &sh.oldquit);
+ 	sigaddset(&sa.sa_mask, SIGCHLD);
+ 	sigprocmask(SIG_BLOCK, &sa.sa_mask, &old);
+ 
+ 	sigemptyset(&reset);
+-	if (oldint.sa_handler != SIG_IGN) sigaddset(&reset, SIGINT);
+-	if (oldquit.sa_handler != SIG_IGN) sigaddset(&reset, SIGQUIT);
++	if (sh.oldint.sa_handler != SIG_IGN) sigaddset(&reset, SIGINT);
++	if (sh.oldquit.sa_handler != SIG_IGN) sigaddset(&reset, SIGQUIT);
+ 	posix_spawnattr_init(&attr);
+ 	posix_spawnattr_setsigmask(&attr, &old);
+ 	posix_spawnattr_setsigdefault(&attr, &reset);
+ 	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF|POSIX_SPAWN_SETSIGMASK);
+-	ret = posix_spawn(&pid, "/bin/sh", 0, &attr,
++	ret = posix_spawn(&sh.pid, "/bin/sh", 0, &attr,
+ 		(char *[]){"sh", "-c", (char *)cmd, 0}, __environ);
+ 	posix_spawnattr_destroy(&attr);
+ 
+-	if (!ret) while (waitpid(pid, &status, 0)<0 && errno == EINTR);
+-	sigaction(SIGINT, &oldint, NULL);
+-	sigaction(SIGQUIT, &oldquit, NULL);
++	if (!ret) {
++		int r;
++		pthread_cleanup_push(end_shell, &sh);
++		while ((r = waitpid(sh.pid, &status, 0)) < 0 && errno == EINTR);
++		/* PTHREAD_CANCEL_MASKED: told, and the thread goes on. */
++		if (r < 0) ret = errno;
++		pthread_cleanup_pop(ret == ECANCELED);
++	}
++	sigaction(SIGINT, &sh.oldint, NULL);
++	sigaction(SIGQUIT, &sh.oldquit, NULL);
+ 	sigprocmask(SIG_SETMASK, &old, NULL);
+ 
+ 	if (ret) errno = ret;
+diff -ruN a/src/process/waitpid.c b/src/process/waitpid.c
+--- a/src/process/waitpid.c
++++ b/src/process/waitpid.c
+@@ -3,10 +3,8 @@
+ #include "_pouch_process.h"
+ 
+ /* pouch: SYS_WAIT_PID with the flag + status translation (see
+- * __pouch_wait). Not a cancellation point at v1.0 (a blocked wait is
+- * #811-death-interruptible in the kernel, which covers the load-bearing
+- * case; pthread_cancel of a waitpid is a v1.x nicety). */
++ * __pouch_wait). A cancellation point, and so are wait() and system() on it. */
+ pid_t waitpid(pid_t pid, int *status, int options)
+ {
+-	return __pouch_wait(pid, status, options);
++	return __pouch_wait(pid, status, options, 1);
+ }
+diff -ruN a/src/signal/_pouch_signal.c b/src/signal/_pouch_signal.c
+--- a/src/signal/_pouch_signal.c
++++ b/src/signal/_pouch_signal.c
+@@ -15,6 +15,7 @@
+ #include "pthread_impl.h"
+ #include "libc.h"
+ #include "_pouch_signal.h"
++#include "_pouch_cancel.h"
+ 
+ hidden struct sigaction __pouch_sigtab[_NSIG];
+ 
+@@ -198,12 +199,24 @@
+     si->si_code = SI_KERNEL;
+ }
+ 
++/* pthread_cancel.c has the answer; a program without it is never sent the note. */
++static unsigned long no_cancel(void)
++{
++    return POUCH_SYS_NOTED_NCONT;
++}
++weak_alias(no_cancel, __pouch_threadint);
++
+ hidden void __pouch_note_handler(const char *name, unsigned int arg, unsigned long flags)
+ {
+     (void)arg;     /* v1.0 doesn't propagate the note arg through to the
+                     * POSIX handler; the modern fd-shaped path
+                     * (SYS_NOTE_OPEN) is the way to access full note
+                     * records. */
++
++    if (__pouch_note_name_eq(name, "threadint")) {
++        __syscall(SYS_noted, __pouch_threadint());
++        for (;;);     /* unreachable */
++    }
+ 
+     int sig = __pouch_note_to_sig(name);
+ 
+diff -ruN a/src/signal/block.c b/src/signal/block.c
+--- a/src/signal/block.c
++++ b/src/signal/block.c
+@@ -4,10 +4,12 @@
+  * (raise's old implementation, abort, sigsetjmp_tail) and restore on
+  * the way out. The contract:
+  *
+- *   __block_all_sigs(set):  block every supported note, save old in *set
+- *   __block_app_sigs(set):  same (at v1.0 every supported note is "app"
+- *                           — Thylacine has no internal SIGTIMER/
+- *                           SIGCANCEL/SIGSYNCCALL)
++ *   __block_all_sigs(set):  block every note, save old in *set. `threadint`,
++ *                           SIGCANCEL's place, is one of them: pthread_kill and
++ *                           pthread_cancel must be async-cancel-safe
++ *   __block_app_sigs(set):  same. musl leaves SIGCANCEL open here; no caller
++ *                           waits at a cancellation point before it restores,
++ *                           and until then the note only stays pending
+  *   __restore_sigs(set):    set kernel mask from sigset_t *set
+  *
+  * The sigset_t shape stays POSIX so callers' on-stack storage is
+@@ -18,19 +20,26 @@
+ #include "pthread_impl.h"
+ #include "syscall.h"
+ #include "_pouch_signal.h"
++#include "_pouch_cancel.h"
+ #include <signal.h>
+ #include <stdint.h>
+ 
++/* `threadint` in a saved set stands where musl has SIGCANCEL. sigaddset refuses that
++ * signal, so a program's set never holds it. */
++#define CANCEL_WORD(set) (((sigset_t *)(set))->__bits[(SIGCANCEL-1)/8/sizeof(long)])
++#define CANCEL_BIT       (1UL << ((SIGCANCEL-1) % (8*sizeof(long))))
++
+ void __block_all_sigs(void *set)
+ {
+-	uint64_t old = __pouch_note_mask_hold();
+-	if (set) __pouch_note_to_sigset(old, (sigset_t *)set);
++	uint64_t old = 0;
++	__syscall(SYS_note_mask, (long)(POUCH_NOTE_MASK_SUPPORTED | POUCH_NOTE_BIT_THREADINT), (long)&old);
++	if (!set) return;
++	__pouch_note_to_sigset(old, (sigset_t *)set);
++	if (old & POUCH_NOTE_BIT_THREADINT) CANCEL_WORD(set) |= CANCEL_BIT;
+ }
+ 
+ void __block_app_sigs(void *set)
+ {
+-	/* At v1.0, "app" sigs == every supported note (no internal libc
+-	 * signals like SIGTIMER). */
+ 	__block_all_sigs(set);
+ }
+ 
+@@ -38,5 +47,6 @@
+ {
+ 	if (!set) return;
+ 	uint64_t m = __pouch_sigset_to_note((const sigset_t *)set);
++	if (CANCEL_WORD(set) & CANCEL_BIT) m |= POUCH_NOTE_BIT_THREADINT;
+ 	__syscall(SYS_note_mask, (long)m, 0L);
+ }
+diff -ruN a/src/termios/tcdrain.c b/src/termios/tcdrain.c
+--- a/src/termios/tcdrain.c
++++ b/src/termios/tcdrain.c
+@@ -1,10 +1,12 @@
+ #include <termios.h>
++#include <pthread.h>
+ #include <sys/ioctl.h>
+ #include "syscall.h"
+ 
+ int tcdrain(int fd)
+ {
+-	/* PTY-3 (0021): via the dispatcher (see isatty.c). Cancellation
+-	 * is a non-surface in pouch (no EINTR retry surface at v1.0). */
++	/* Via the dispatcher (see isatty.c). Nothing waits there: what was written
++	 * is with the terminal already. The cancellation point is the look alone. */
++	pthread_testcancel();
+ 	return ioctl(fd, TCSBRK, 1);
+ }
+diff -ruN a/src/thread/pthread_cancel.c b/src/thread/pthread_cancel.c
+--- a/src/thread/pthread_cancel.c
++++ b/src/thread/pthread_cancel.c
+@@ -2,12 +2,27 @@
+ #include <string.h>
+ #include "pthread_impl.h"
+ #include "syscall.h"
++#include "lock.h"
++#include "_pouch_fs.h"
++#include "_pouch_signal.h"
++#include "_pouch_cancel.h"
+ 
+ hidden long __cancel(), __syscall_cp_asm(), __syscall_cp_c();
+ 
++/* Out of the gap. A `threadint` that came in it may have promised that the next call
++ * does not wait, and the call it was meant for is over: one that never waits takes the
++ * promise, or a later call of the program's would end with an EINTR nobody sent. The
++ * flag first: a handler that runs behind it promises nothing. */
++static void cp_leave(pthread_t self, unsigned char was)
++{
++	self->cancelpoint = was;
++	if (self->cancel) __syscall(SYS_thyla_getpid);
++}
++
+ long __cancel()
+ {
+ 	pthread_t self = __pthread_self();
++	cp_leave(self, 0);
+ 	if (self->canceldisable == PTHREAD_CANCEL_ENABLE || self->cancelasync)
+ 		pthread_exit(PTHREAD_CANCELED);
+ 	self->canceldisable = PTHREAD_CANCEL_DISABLE;
+@@ -30,46 +45,35 @@
+ 	    && (st==PTHREAD_CANCEL_DISABLE || nr==SYS_close))
+ 		return __syscall(nr, u, v, w, x, y, z);
+ 
++	/* A handler that interrupts this call may make one of its own. */
++	unsigned char was = self->cancelpoint;
++	self->cancelpoint = 1;
+ 	r = __syscall_cp_asm(&self->cancel, nr, u, v, w, x, y, z);
+ 	if (r==-EINTR && nr!=SYS_close && self->cancel &&
+ 	    self->canceldisable != PTHREAD_CANCEL_DISABLE)
+-		r = __cancel();
++		return __cancel();
++	cp_leave(self, was);
+ 	return r;
+ }
+ 
+-static void _sigaddset(sigset_t *set, int sig)
++/* `threadint` reached this thread. The flag was stored before the note was posted. A
++ * thread that masks cancellation, or is at no cancellation point, goes on as if nothing
++ * had come: the row restarts the call that the note unwound, and the next look at the
++ * flag sees it. (nanosleep, poll and their kin are restarted by no row: they say EINTR,
++ * as on Linux.) In the gap or in the call itself, that call shall not wait (again): it
++ * ends with EINTR, which __syscall_cp_c reads as the cancellation.
++ *
++ * No note reaches a thread inside a handler, nor one that left a handler by siglongjmp:
++ * there the flag alone cancels, at the next look. */
++hidden unsigned long __pouch_threadint(void)
+ {
+-	unsigned s = sig-1;
+-	set->__bits[s/8/sizeof *set->__bits] |= 1UL<<(s&8*sizeof *set->__bits-1);
+-}
+-
+-extern hidden const char __cp_begin[1], __cp_end[1], __cp_cancel[1];
+-
+-static void cancel_handler(int sig, siginfo_t *si, void *ctx)
+-{
+ 	pthread_t self = __pthread_self();
+-	ucontext_t *uc = ctx;
+-	uintptr_t pc = uc->uc_mcontext.MC_PC;
+ 
+ 	a_barrier();
+-	if (!self->cancel || self->canceldisable == PTHREAD_CANCEL_DISABLE) return;
+-
+-	_sigaddset(&uc->uc_sigmask, SIGCANCEL);
+-
+-	if (self->cancelasync) {
+-		pthread_sigmask(SIG_SETMASK, &uc->uc_sigmask, 0);
+-		__cancel();
+-	}
+-
+-	if (pc >= (uintptr_t)__cp_begin && pc < (uintptr_t)__cp_end) {
+-		uc->uc_mcontext.MC_PC = (uintptr_t)__cp_cancel;
+-#ifdef CANCEL_GOT
+-		uc->uc_mcontext.MC_GOT = CANCEL_GOT;
+-#endif
+-		return;
+-	}
+-
+-	__syscall(SYS_tkill, self->tid, SIGCANCEL);
++	if (!self->cancel || self->canceldisable == PTHREAD_CANCEL_DISABLE)
++		return POUCH_SYS_NOTED_NCONT;
++	if (self->cancelasync) __cancel();
++	return self->cancelpoint ? POUCH_SYS_NOTED_NINTR : POUCH_SYS_NOTED_NCONT;
+ }
+ 
+ void __testcancel()
+@@ -79,21 +83,22 @@
+ 		__cancel();
+ }
+ 
+-static void init_cancellation()
++static long init_cancellation()
+ {
+-	struct sigaction sa = {
+-		.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK,
+-		.sa_sigaction = cancel_handler
+-	};
+-	memset(&sa.sa_mask, -1, _NSIG/8);
+-	__libc_sigaction(SIGCANCEL, &sa, 0);
++	long r = __syscall(SYS_notify, (long)__pouch_note_handler);
++	if (r >= 0) r = __syscall(SYS_note_dispose, "threadint", 9L,
++		(long)POUCH_NOTE_DISP_CAUGHT, (long)POUCH_NOTE_DISP_RESTART);
++	return r;
+ }
+ 
+ int pthread_cancel(pthread_t t)
+ {
+-	static int init;
++	static volatile int init;
++	sigset_t set;
++	long r;
+ 	if (!init) {
+-		init_cancellation();
++		/* Without the row the note is ignored and a wait would go on for ever. */
++		if ((r = init_cancellation()) < 0) return -r;
+ 		init = 1;
+ 	}
+ 	a_store(&t->cancel, 1);
+@@ -102,5 +107,11 @@
+ 			pthread_exit(PTHREAD_CANCELED);
+ 		return 0;
+ 	}
+-	return pthread_kill(t, SIGCANCEL);
++	/* As pthread_kill, which refuses this signal to a program. */
++	__block_all_sigs(&set);
++	LOCK(t->killlock);
++	r = t->tid ? __syscall(SYS_postnote_tid, t->tid, "threadint", 9L) : 0;
++	UNLOCK(t->killlock);
++	__restore_sigs(&set);
++	return -r;
+ }
+diff -ruN a/src/time/clock_nanosleep.c b/src/time/clock_nanosleep.c
+--- a/src/time/clock_nanosleep.c
++++ b/src/time/clock_nanosleep.c
+@@ -75,7 +75,7 @@
+ 
+ 		/* Nobody wakes &word: 0 = spurious (re-loop), -ETIMEDOUT = the
+ 		 * chunk elapsed (re-measure; done when the deadline passed). */
+-		r = __syscall(SYS_torpor_wait, &word, 0, (long)us);
++		r = __syscall_cp(SYS_torpor_wait, &word, 0, (long)us);
+ 		if (r == 0 || r == -ETIMEDOUT) continue;
+ 
+ 		if (rem && !(flags & TIMER_ABSTIME)) {

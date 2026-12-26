@@ -1,0 +1,49 @@
+# THROWAWAY: not to land.
+name: kernel-suite
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  suite:
+    name: ${{ matrix.g.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        g: [{"name": "control-4", "ref": "f47df031f4f1c14153c5f0e004579ccee038959c", "cpus": "4", "table": ""}, {"name": "suite-4", "ref": "", "cpus": "4", "table": ""}, {"name": "suite-1", "ref": "", "cpus": "1", "table": ""}, {"name": "kfault11", "ref": "", "cpus": "4", "table": "kfault11"}, {"name": "kfault12", "ref": "", "cpus": "4", "table": "kfault12"}, {"name": "kfault13", "ref": "", "cpus": "4", "table": "kfault13"}, {"name": "kfault14", "ref": "", "cpus": "4", "table": "kfault14"}, {"name": "kfault15", "ref": "", "cpus": "4", "table": "kfault15"}, {"name": "stack-control", "ref": "f47df031f4f1c14153c5f0e004579ccee038959c", "cpus": "4", "table": "", "tests": "ON"}, {"name": "stack-tests", "ref": "", "cpus": "4", "table": "", "tests": "ON"}, {"name": "stack-plain", "ref": "", "cpus": "4", "table": "", "tests": "OFF"}]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.g.ref }}
+      - name: tools
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 qemu-system-arm > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          clang-22 --version | head -n 1; qemu-system-aarch64 --version | head -n 1; nproc
+      - name: plant
+        if: matrix.g.table != ''
+        run: python3 .fault/${{ matrix.g.table }}.py . plant
+      - name: kernel
+        run: |
+          L=/usr/lib/llvm-22; K=build/kernel; mkdir -p build
+          cmake -S . -B $K -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE= -DKERNEL_TESTS=${{ matrix.g.tests || 'ON' }} -DTHYLACINE_NO_TICKLESS=OFF > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+          cmake --build $K -j"$(nproc)" > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; tail -n 5 build/make; exit 1; }
+          LLVM_PREFIX=$L tools/regen-halls-symtab.sh $K > build/sym 2>&1; tail -n 2 build/sym; ls -la $K/thylacine.bin
+      - name: stack
+        if: matrix.g.tests != ''
+        run: |
+          r=0; PATH=/usr/lib/llvm-22/bin:$PATH python3 -B tools/check-kernel-stack.py --elf build/kernel/thylacine.elf --show > build/stack.txt 2>&1 || r=$?
+          echo "gate rc $r"; cut -c1-220 build/stack.txt | head -n 40; echo ...; tail -n 12 build/stack.txt | cut -c1-220; exit $r
+      - name: boot
+        if: matrix.g.tests == ''
+        run: |
+          (THYLACINE_ACCEL=tcg THYLACINE_NO_SHARE=1 QEMU=qemu-system-aarch64 tools/run-vm.sh --cpus ${{ matrix.g.cpus }} < /dev/null > build/boot.log 2>&1 &)
+          t0=$(date +%s); last=$t0; had=0; while [ $(( $(date +%s) - t0 )) -lt 4200 ]; do
+            sleep 5; now=$(stat -c %s build/boot.log); [ "$now" = "$had" ] || { had=$now; last=$(date +%s); }; [ $(( $(date +%s) - last )) -lt 240 ] || { echo "stood still for 240 s"; break; }
+            grep -aqE 'EXTINCTION:|^  phase:|run-vm:.*(rror|not )' build/boot.log && { sleep 3; break; }; pgrep qemu-system > /dev/null || { echo "qemu is gone"; break; }; done
+          echo "waited $(( $(date +%s) - t0 )) s"; pkill qemu-system || true
+          echo "::group::boot"; cat -v build/boot.log; echo "::endgroup::"
+          grep -a 'EXTINCTION' build/boot.log | head -n 3 || true; grep -aE '^  tests: ' build/boot.log || true
+          grep -aqE '^  tests: [0-9]+/[0-9]+|KF sweep done' build/boot.log
