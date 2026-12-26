@@ -2343,7 +2343,7 @@ CPUs' own stacks, and not for the bodies of the kernel's tests.
 **The runtime number stands beside it.** Every boot prints `boot-kstack: peak=<bytes>
 usable=16384 pid=<n> tid=<n>` immediately before the banner, from the per-thread
 watermark, after exec, 9P and the phenotype probes have driven the deep paths; the default
-boot of the audit round measured **peak=10448 of 16384 = 63.8%**. The two are NOT the same
+boot of f5870b1c5 measured **peak=9920 of 16384 = 60.5%**. The two are NOT the same
 quantity: one is the worst case of the graph, the other the deepest path a thread
 actually TOOK on one boot. The observation that would matter is a boot whose peak
 EXCEEDS the check's figure: it would prove that the graph misses an edge.
