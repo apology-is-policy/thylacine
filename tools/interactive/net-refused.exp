@@ -25,7 +25,7 @@ lc_pass "net-refused: the interface has its lease"
 lc_run_expect "cat /net/ipifc/0/ctl && echo readable | tr a-z A-Z" "READABLE"
 lc_pass "net-refused: a user reads the interface's ctl"
 
-lc_run_expect "echo add 10.0.2.77 24 > /net/ipifc/0/ctl" "> /net/ipifc/0/ctl: open failed: PermissionDenied"
+lc_run_expect "echo add 10.0.2.77 24 > /net/ipifc/0/ctl" "> /net/ipifc/0/ctl: open failed: permission denied"
 foreach verb {"add 10.0.2.77 24" "remove" "renew"} {
     lc_run_expect "ipconfig --color=never $verb" "/net/ipifc/0/ctl: permission denied"
     lc_step "refused: ipconfig $verb"
@@ -36,6 +36,49 @@ lc_pass "net-refused: four refused writes changed nothing"
 
 lc_run_expect "ping --color=never -c 1 10.0.2.2" "1 transmitted, 1 received"
 lc_pass "net-refused: a ping still leaves and is answered"
+
+# A ping whose reader has left asks the host for no more: a minute's worth ends at once.
+lc_send "ping -c 60 10.0.2.2 | head -n 1 | tr a-z A-Z; echo left \$status"
+lc_within 20 {
+    -re {\nleft 0\r} { lc_pass "net-refused: a ping ends with its reader" }
+    -re {\nleft [1-9][0-9]*\r} { lc_fail "a ping whose reader left has failed: $expect_out(0,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during a ping" }
+    timeout { lc_fail "a ping goes on without a reader" }
+    eof { lc_fail "unexpected EOF during a ping" }
+}
+
+# What was fetched and could not be written is no fetch. The same file on a pipe comes first.
+lc_run_expect "mkdir /tmp/netref; echo fetched > /tmp/netref/f; echo made \$status" "made 0\r"
+lc_send "httpd -p 8099 /tmp/netref &"
+lc_expect "serving" "httpd serves the file"
+set U http://127.0.0.1:8099/f
+lc_run_expect "curl $U | tr a-z A-Z" "FETCHED"
+foreach {tag cmd says} [list \
+        cone "curl $U" "curl: write error" \
+        ctwo "curl -s $U" "" \
+        wone "wget -q -O - $U" "wget: write error"] {
+    lc_send "$cmd > /dev/full; echo $tag \$status"
+    set said 0
+    lc_within 30 {
+        -re {[\r\n](curl|wget): [^\r\n]+\r} {
+            if {$says eq "" || ![string match "*$says*" $expect_out(0,string)]} { lc_fail "$tag: not to be said here: [string trim $expect_out(0,string)]" }
+            set said 1
+            exp_continue
+        }
+        -re "\[\r\n\]$tag (\[0-9\]+)\r" {
+            if {$expect_out(1,string) ne "1"} { lc_fail "$tag: a fetch that could not be written ended with $expect_out(1,string)" }
+        }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during $tag" }
+        timeout { lc_fail "$tag did not end" }
+        eof { lc_fail "unexpected EOF during $tag" }
+    }
+    if {$said != ($says ne "")} { lc_fail "$tag: nothing was said of the lost output" }
+}
+lc_pass "net-refused: curl and wget say that their output was not taken"
+lc_send "fg"
+after 500
+lc_ctrlc
+lc_run_expect "rm -r /tmp/netref; echo tidied \$status" "tidied 0\r"
 
 lc_quit
 lc_pass "LS-CI net-refused: no user changes the address of the machine"

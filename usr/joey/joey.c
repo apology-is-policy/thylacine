@@ -2577,7 +2577,9 @@ static int do_git_workflow_gate(void) {
 // any failure (which fails the boot -- the suite is a boot gate).
 static int do_native_coreutil_smoke(void) {
     static const char cs_name[] = "coreutil-smoke";
-    long cs_pid = t_spawn(cs_name, sizeof(cs_name) - 1);
+    // It posts one service, a file server that refuses what is written to it.
+    long cs_pid = t_spawn_with_perms(cs_name, sizeof(cs_name) - 1, NULL, 0, 0,
+                                     T_SPAWN_PERM_MAY_POST_SERVICE);
     if (cs_pid <= 0) {
         t_putstr("joey: t_spawn(\"coreutil-smoke\") FAILED\n");
         return -1;

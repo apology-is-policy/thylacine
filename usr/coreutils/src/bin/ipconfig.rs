@@ -21,15 +21,16 @@
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 extern crate alloc;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::palette;
+use coreutils::{palette, ui};
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::fs::{File, OpenOptions};
-use libthyla_rs::io::{self, Write};
-use libthyla_rs::{eprintln, println};
+use libthyla_rs::fs::OpenOptions;
+use libthyla_rs::io::{OutSink, Write};
+use libthyla_rs::eprintln;
 
 const IPIFC_CTL: &str = "/net/ipifc/0/ctl";
 const IPIFC_STATUS: &str = "/net/ipifc/0/status";
@@ -111,28 +112,22 @@ fn run(args: Args) -> i64 {
 fn show(on: bool) -> i64 {
     let emb = color::col(palette::EMBER, on);
     let rst = color::reset(on);
-    let mut out = io::stdout();
+    let mut out = OutSink::new();
     let mut rc = 0;
 
-    println!("{}interface{}", emb, rst);
+    out.put(format!("{}interface{}\n", emb, rst).as_bytes());
     rc |= cat(&mut out, IPIFC_STATUS, on);
-    println!("{}ndb{}", emb, rst);
+    out.put(format!("{}ndb{}\n", emb, rst).as_bytes());
     rc |= cat(&mut out, NDB, on);
-    rc
+    out.finish("ipconfig", rc)
 }
 
 /// Stream a file to stdout verbatim. Errors use the EMBER prefix.
-fn cat(out: &mut impl Write, path: &str, on: bool) -> i64 {
+fn cat(out: &mut OutSink, path: &str, on: bool) -> i64 {
     let emb = color::col(palette::EMBER, on);
     let rst = color::reset(on);
-    match File::open(path) {
-        Ok(mut f) => {
-            if io::copy(&mut f, out).is_err() {
-                eprintln!("{}ipconfig:{} {}: read error", emb, rst, path);
-                return 1;
-            }
-            0
-        }
+    match ui::pour(out, path) {
+        Ok(()) => 0,
         Err(e) => {
             eprintln!("{}ipconfig:{} {}: {}", emb, rst, path, e);
             1
