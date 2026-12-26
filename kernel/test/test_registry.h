@@ -1229,6 +1229,7 @@ void test_cons_short_write_mirrors_what_went_out(void);
 void test_cons_caught_note_frozen_retry_waits(void);
 void test_cons_congested_write_whole_in_drain(void);
 void test_cons_tx_unit_diag_line_atomic(void);
+void test_cons_diag_line_small_buffer(void);
 void test_cons_tx_unit_echo_atomic(void);
 void test_cons_tx_unit_smp_no_tear(void);
 void test_cons_ring_claim_core_returns_holding(void);

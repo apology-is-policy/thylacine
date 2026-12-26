@@ -806,6 +806,14 @@ named counters, `rx_drop_modeflush` as the mode-flush drop the mode-flip section
 did not cover, and the boot-gated one-shot latch with its known-open
 disarmed-by-its-own-test hazard) at the 111-cons absorption.
 
+## A diagnostic line stands in its caller's buffer
+
+`cons_diag_line_init(l, buf, cap)`: the line is assembled in `buf`, at most `CONS_DIAG_LINE_MAX`
+bytes of it, and what does not fit is cut, with the line end still there (`cons.diag_line_small_buffer`:
+every size from 0 to 20, with a guard behind). The three lines of a close that a server refused
+(`kernel/9p_attach.c`) take 64 bytes: they lie at the bottom of every 9P chain, and the kernel's
+deepest one is 192 bytes shorter for it.
+
 ## `cons_diag_line_emit` returns whether the unit LANDED (2026-08-18)
 
 The push is **all-or-nothing**: a full ring drops the whole unit and folds it

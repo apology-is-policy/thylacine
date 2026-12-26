@@ -2306,19 +2306,16 @@ of 13312 B).
 
 | what lies on the stack | plain kernel | with its tests |
 |---|---|---|
-| a thread from user mode: a system call, everything below included | 13072 B, 79.8% | **13152 B, 80.3%** |
-| of it, an interrupt on top: a second exception frame (288) and its deepest handler | 1328 B | 1312 B |
-| the deepest kernel thread, `loom_sqpoll_main`, an interrupt included | 10848 B | 10816 B |
+| a thread from user mode: a system call, everything below included | 13008 B, 79.4% | 13008 B, 79.4% |
+| of it, an interrupt on top: a second exception frame (288) and its deepest handler | 1312 B | 1296 B |
+| the deepest kernel thread, `loom_sqpoll_main`, an interrupt included | 10592 B | 10544 B |
 
-The deepest system calls are a Linux phenotype's. In the plain kernel it is a `sendto`: the
-4 KiB staging frame of `spoor_rw_user`, whose copy from user memory faults on a page of a
-mapped file, and below the pager's read a file whose close ends a session. With the tests
-it is a `pselect6`: the 64 places of a short poll (`poll_pass`), and below them an answer of
-the 9P client that gives a file's number back. In the plain kernel that `pselect6` and an
-open of a relative path lie within 64 B of the first. The open has a KiB for the path, a second
-one for the path joined to the working directory
+The deepest system call is a Linux phenotype's open of a relative path, in both. It has a
+KiB for the path, a second one for the path joined to the working directory
 (`sys_resolve_in_cwd`), and below them the walk, which crosses a union through a symbolic
-link. A walk cannot end the session it walks in, which its own file holds; a close elsewhere can,
+link. That walk wants a number and finds none free, so it lets go of what the image cache holds
+of its session, and below the last of those closes an answer of the 9P client refuses a number and
+says so. A walk cannot end the session it walks in, which its own file holds; a close elsewhere can,
 and with it the session that took its place, and the gate counts both. `exception_irq_curr_el` and
 `preempt_check_irq` are sequential `bl`s, so they do not nest, and IRQ entry masks,
 so there is no second interrupt frame.
@@ -2336,11 +2333,12 @@ so there is no second interrupt frame.
   member, variable or parameter. An origin the check cannot follow FAILS the build.
 - **The kernel threads**, whose chains begin at the entry a `thread_create` is given.
 
-What a call graph cannot know stands in four tables of the check, each row with its
+What a call graph cannot know stands in five tables of the check, each row with its
 reason (a walk of names closes no connection; a session's transport is a pipe). A row that
 keeps nothing out fails too. One table says which functions a chain may hold more than once:
 until it did, a relative path's second resolution was refused as a repetition, and the
-chains below it were not counted at all. The figure is an upper bound where the graph follows a call
+chains below it were not counted at all. Another says below which function such a one is in a
+chain once at most after all. The figure is an upper bound where the graph follows a call
 that cannot happen in that order, and it holds for what the check reads: not for the boot
 CPUs' own stacks, and not for the bodies of the kernel's tests.
 
@@ -5295,7 +5293,7 @@ The rule now: **every producer pushes a UNIT under ONE ring-lock hold** (`cons_t
 
 | producer | context | unit | when the ring cannot take it |
 |---|---|---|---|
-| kernel diagnostic (`struct cons_diag_line`, caller-stack assembled: `cons_diag_line_puts/putdec/puthex64/emit`; the two `proc.c` sites + the #95 drop report in `cons.c`) | IRQ / under a spinlock irqsave | one line, ≤ `CONS_DIAG_LINE_MAX` (256; over-length is cut, the terminator forced) | dropped **whole**, `dropped += len` |
+| kernel diagnostic (`struct cons_diag_line`, caller-stack assembled: `cons_diag_line_puts/putdec/puthex64/emit`; the two `proc.c` sites + the #95 drop report in `cons.c`) | IRQ / under a spinlock irqsave | one line, in the buffer its caller gives, ≤ `CONS_DIAG_LINE_MAX` (256; over-length is cut, the terminator forced) | dropped **whole**, `dropped += len` |
 | echo (`cons_rx_input`'s staged `echo[]`) | UART RX IRQ | the staged bytes (≤ `CONS_ECHO_MAX`, e.g. `\b \b`) | dropped whole, counted |
 | `cons_output_write` (role held; `/dev/cons` + SYS_PUTS) | process | a staged chunk of ≤ `CONS_TX_STAGE` (512) cooked bytes, cut back to the last NL when the input continues, so lines stay whole across chunks | pushes what fits under one hold, then the #67 room-wait (deadline → short write, as before) for the rest |
 

@@ -1199,11 +1199,13 @@ _Static_assert(CONS_DIAG_LINE_MAX <= CONS_TX_RING_SIZE,
                "an all-or-nothing unit larger than the ring would be dropped forever");
 
 static void cons_diag_line_putc(struct cons_diag_line *l, u8 b) {
-    if (l->len < CONS_DIAG_LINE_MAX - 2u) l->buf[l->len++] = b;   // keep room for "\r\n"
+    if (l->len + 2u < l->cap) l->buf[l->len++] = b;   // keep room for "\r\n"
     else l->truncated = true;
 }
 
-void cons_diag_line_init(struct cons_diag_line *l) {
+void cons_diag_line_init(struct cons_diag_line *l, u8 *buf, u32 cap) {
+    l->buf = buf;
+    l->cap = cap < CONS_DIAG_LINE_MAX ? cap : CONS_DIAG_LINE_MAX;
     l->len = 0u;
     l->truncated = false;
 }
@@ -1735,8 +1737,9 @@ static void cons_service_deferred(void) {
     // line: a mode-flush drop that printed only line=0 ring=0 would spend the
     // one-shot latch without naming what fired it (the ccb597b8 round, F3).
     if (do_drop_report) {
+        u8 bytes[CONS_DIAG_LINE_MAX];
         struct cons_diag_line l;
-        cons_diag_line_init(&l);
+        cons_diag_line_init(&l, bytes, sizeof(bytes));
         cons_diag_line_puts(&l, "cons: INPUT DROP (#95) line=");
         cons_diag_line_putdec(&l, d_line);
         cons_diag_line_puts(&l, " ring=");
@@ -2380,8 +2383,9 @@ struct poll_waiter_list *cons_test_episode_waiters(void) {
 #endif
 
 static void cons_episode_diag(const char *what) {
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "cons: trusted episode ");
     cons_diag_line_puts(&l, what);
     cons_diag_line_puts(&l, "\n");

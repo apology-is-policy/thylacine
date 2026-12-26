@@ -3028,8 +3028,8 @@ void test_cons_kernel_writer_bracket(void) {
 // Sabotage S1 (per-byte pushes in cons_diag_line_emit) -> (b) fails on the
 // count, (a)/(c) still pass -- the discriminator is the boundary leg.
 
-static u32 tud_build(struct cons_diag_line *l) {
-    cons_diag_line_init(l);
+static u32 tud_build(struct cons_diag_line *l, u8 *buf, u32 cap) {
+    cons_diag_line_init(l, buf, cap);
     cons_diag_line_puts(l, "diag-unit pid=");
     cons_diag_line_putdec(l, 4242u);
     cons_diag_line_puts(l, " addr=");
@@ -3055,8 +3055,9 @@ void test_cons_tx_unit_diag_line_atomic(void) {
     TEST_ASSERT(cap <= sizeof(g_tu_filler), "filler must cover the ring -- grow g_tu_filler");
     for (u32 i = 0; i < sizeof(g_tu_filler); i++) g_tu_filler[i] = (u8)' ';
 
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    u32 built = tud_build(&l);
+    u32 built = tud_build(&l, bytes, sizeof(bytes));
     TEST_EXPECT_EQ(built, wl, "the staged line has the expected length");
     TEST_ASSERT(tud_bytes_eq(l.buf, want, wl), "the staged line is byte-exact (ONLCR applied)");
 
@@ -3076,7 +3077,7 @@ void test_cons_tx_unit_diag_line_atomic(void) {
     // exactly (no park), then emit.
     long b_fill   = cons_output_write(g_tu_filler, (long)(cap - (wl - 1u)));
     u32  b_before = cons_test_tx_ring_count();
-    tud_build(&l);
+    tud_build(&l, bytes, sizeof(bytes));
     cons_diag_line_emit(&l);
     u32  b_after = cons_test_tx_ring_count();
     u32  b_drop  = cons_test_tx_dropped();
@@ -3087,7 +3088,7 @@ void test_cons_tx_unit_diag_line_atomic(void) {
 
     // (c) room = wl exactly: lands whole; the tail of the ring is the line.
     long c_fill = cons_output_write(g_tu_filler, (long)(cap - wl));
-    tud_build(&l);
+    tud_build(&l, bytes, sizeof(bytes));
     cons_diag_line_emit(&l);
     u32  c_after = cons_test_tx_ring_count();
     u32  c_got   = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
@@ -3111,6 +3112,48 @@ void test_cons_tx_unit_diag_line_atomic(void) {
     TEST_ASSERT(c_tail, "(c) the line is the contiguous tail of the ring");
     TEST_EXPECT_EQ(c_drop, d0 + wl, "(c) no further drop");
     TEST_EXPECT_EQ(end_cnt, 0u, "filler discarded -- nothing reached the console");
+}
+
+// ---------------------------------------------------------------------------
+// cons.diag_line_small_buffer -- a line stays in the buffer its caller gave
+// ---------------------------------------------------------------------------
+//
+// Buffers of 0 to 20 bytes with a guard behind each. A text that does not fit is cut
+// and still ends as a line; one with no room for a byte beside the line end is nothing.
+void test_cons_diag_line_small_buffer(void) {
+    const u32 cap = cons_test_tx_ring_capacity();
+    TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
+    u32 bad_guard = 0, bad_len = 0, bad_end = 0, bad_text = 0, bad_landed = 0;
+    uart_test_tx_stall(true);
+    for (u32 size = 0; size <= 20u; size++) {
+        // 12 bytes and the line end: fits from 14 on. In the second round the text's own line end is what is cut.
+        for (u32 round = 0; round < 2u; round++) {
+            u8 bytes[24];
+            for (u32 i = 0; i < sizeof(bytes); i++) bytes[i] = 0xa5u;
+            const char *text = round == 0 ? "abcdefghijkl\n" : "abcdefghijkl\nm\n";
+            const u32   full = round == 0 ? 14u : 17u;
+            struct cons_diag_line l;
+            cons_test_tx_ring_free(cap, true);
+            cons_diag_line_init(&l, bytes, size);
+            cons_diag_line_puts(&l, text);
+            bool landed = cons_diag_line_emit(&l);
+            u32  got    = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
+            for (u32 i = size; i < sizeof(bytes); i++) if (bytes[i] != 0xa5u) bad_guard++;
+            if (!landed) bad_landed++;
+            if (got > size || got > full || (size > 2u && got < 3u)) bad_len++;
+            if (size >= full + 2u && got != full) bad_len++;
+            if (got != 0u && (g_tu_peek[got - 1u] != (u8)'\n' || g_tu_peek[got - 2u] != (u8)'\r')) bad_end++;
+            for (u32 i = 0; i < got && i < 12u && i + 2u < got; i++)
+                if (g_tu_peek[i] != (u8)('a' + (char)i)) bad_text++;
+        }
+    }
+    cons_test_tx_ring_free(cap, true);
+    uart_test_tx_stall(false);
+    TEST_EXPECT_EQ(bad_guard, 0u, "no byte behind the buffer is written");
+    TEST_EXPECT_EQ(bad_landed, 0u, "each line has room in the empty ring");
+    TEST_EXPECT_EQ(bad_len, 0u, "a line is no longer than its buffer, and whole where there is room");
+    TEST_EXPECT_EQ(bad_end, 0u, "a cut line still ends as a line");
+    TEST_EXPECT_EQ(bad_text, 0u, "what is there is the text from its start");
 }
 
 // ---------------------------------------------------------------------------
@@ -3217,8 +3260,9 @@ static void tus_fill_unit(u8 *u, u8 tag, u32 seq, u8 pad) {
 
 static void tus_diag_thread(void) {
     for (u32 s = 0; s < TUS_UNITS; s++) {
+        u8 bytes[CONS_DIAG_LINE_MAX];
         struct cons_diag_line l;
-        cons_diag_line_init(&l);
+        cons_diag_line_init(&l, bytes, sizeof(bytes));
         char seq[5] = { (char)('0' + (s / 1000u) % 10u), (char)('0' + (s / 100u) % 10u),
                         (char)('0' + (s / 10u) % 10u),   (char)('0' + s % 10u), 0 };
         cons_diag_line_puts(&l, "D");
@@ -5667,8 +5711,9 @@ void test_cons_congested_write_whole_in_drain(void) {
     g_cdw_ret = -999;
     g_cdw_exited = false;
 
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "q\n");
 
     uart_test_tx_stall(true);

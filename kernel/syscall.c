@@ -18096,8 +18096,9 @@ static void viv_report_unserved(u64 nr, const char *why) {
     // So: emit, and only then take the dedupe bit and charge the cap. A
     // dropped line stays unreported and unspent, and is retried the next time
     // that number is declined.
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "vivarium: unserved linux syscall nr=");
     cons_diag_line_putdec(&l, nr);
     cons_diag_line_puts(&l, " (");

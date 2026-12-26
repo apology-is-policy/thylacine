@@ -198,7 +198,7 @@ bool cons_tx_claimed_for_dump(void);
 // per-token predecessor pushed each byte under its own hold, and a peer CPU's
 // SYS_PUTS interleaved with it byte-for-byte (`ttaappeessttrryydd`). A line the
 // ring cannot take is dropped WHOLE and counted; over-length is cut at
-// CONS_DIAG_LINE_MAX - 2 with the terminator forced. The object is caller-owned
+// the caller's buffer less 2 with the terminator forced. The object is caller-owned
 // (not per-CPU) so a nested IRQ-context line cannot splice into a process-
 // context one half-assembled below it.
 //
@@ -207,13 +207,14 @@ bool cons_tx_claimed_for_dump(void);
 // Pre-arm it falls through to the direct bounded path, so boot output is
 // byte-identical. Not echo-capture-aware (a diagnostic must never land in the
 // echo-assertion buffer).
-#define CONS_DIAG_LINE_MAX 256u
+#define CONS_DIAG_LINE_MAX 256u              // no line is longer, whatever the buffer
 struct cons_diag_line {
-    u8   buf[CONS_DIAG_LINE_MAX];
+    u8  *buf;                                // the caller's: a line at the bottom of a deep chain takes a small one
+    u32  cap;
     u32  len;
     bool truncated;
 };
-void cons_diag_line_init(struct cons_diag_line *l);
+void cons_diag_line_init(struct cons_diag_line *l, u8 *buf, u32 cap);
 void cons_diag_line_puts(struct cons_diag_line *l, const char *s);   // ONLCR-translating, NULL-safe
 void cons_diag_line_putdec(struct cons_diag_line *l, u64 v);
 void cons_diag_line_puthex64(struct cons_diag_line *l, u64 v);

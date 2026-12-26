@@ -1284,8 +1284,9 @@ static void proc_reparent_children(struct Proc *p) {
         // interleaved byte-for-byte with tapestryd's posture line on another
         // CPU (`ttaappeessttrryydd`, thyla-pi). name[] is always NUL-terminated
         // (proc_set_name) and "" on a never-exec'd Proc.
+        u8 bytes[CONS_DIAG_LINE_MAX];
         struct cons_diag_line dl;
-        cons_diag_line_init(&dl);
+        cons_diag_line_init(&dl, bytes, sizeof(bytes));
         cons_diag_line_puts(&dl, "proc: orphan pid=");
         cons_diag_line_putdec(&dl, (u64)c->pid);
         cons_diag_line_puts(&dl, " name=\"");
@@ -3050,8 +3051,9 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
     // kernel and what it decided (tools/interactive: the BREAK lever). Outside
     // the lock -- the emitter takes the TX ring lock and needs nothing of the
     // table.
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "cons: SAK (");
     cons_diag_line_puts(&l, why);
     cons_diag_line_puts(&l, ")\n");
@@ -5361,8 +5363,9 @@ void proc_fault_terminate(const char *name, uintptr_t faulting_addr) {
     // was also invisible to the framebuffer console (#76). The cons_diag_line
     // API fixes both, keeps this file's emits on one sanctioned path, and lands
     // the line as ONE push (ARCH 23.5.2 "UNIT ATOMICITY").
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line dl;
-    cons_diag_line_init(&dl);
+    cons_diag_line_init(&dl, bytes, sizeof(bytes));
     cons_diag_line_puts(&dl, "user fault: pid=");
     cons_diag_line_putdec(&dl, (u64)p->pid);
     cons_diag_line_puts(&dl, " reason=\"");
