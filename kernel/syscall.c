@@ -14675,8 +14675,9 @@ static s64 viv_sock_getsockopt(struct Proc *p, u64 fd_raw, u64 level,
 
 // A caller's vector, judged whole before a byte moves, as Linux's import_iovec does:
 // 0 with the entry count and the room of all entries together, else EINVAL (more than
-// `most` entries, or lengths past SSIZE_MAX) or EFAULT. The array's
-// own span is checked before it is read: the uaccess fixup recovers a fault in the
+// `most` entries, or lengths past SSIZE_MAX) or EFAULT. The lengths come first: no address
+// is good for a length that no answer can say, so such an entry must not hide the sum. The
+// array's own span is checked before it is read: the uaccess fixup recovers a fault in the
 // user half only, so a kernel address there would end the kernel. An entry of no
 // bytes names no memory, and its base is not looked at.
 //
@@ -14686,6 +14687,7 @@ static s64 sys_vector_check(u64 vec_va, u64 count_raw, u32 most, u32 *count, u64
     *total = 0;
     if (count_raw > most)                            return -(s64)T_E_INVAL;
     *count = (u32)count_raw;                  // width: at most `most`, a u32
+    bool away = false;
     if (!sys_validate_user_buf(vec_va, (u64)*count * sizeof(struct t_vec)))
         return -(s64)T_E_FAULT;
     for (u32 i = 0; i < *count; i++) {
@@ -14693,9 +14695,9 @@ static s64 sys_vector_check(u64 vec_va, u64 count_raw, u32 most, u32 *count, u64
         if (uaccess_copy_in(&e, vec_va + (u64)i * sizeof(e), sizeof(e)) != 0)
             return -(s64)T_E_FAULT;
         if (!vivarium_writev_accumulate(total, e.len)) return -(s64)T_E_INVAL;
-        if (!sys_validate_user_buf(e.base, e.len))   return -(s64)T_E_FAULT;
+        if (!sys_validate_user_buf(e.base, e.len))   away = true;
     }
-    return 0;
+    return away ? -(s64)T_E_FAULT : 0;
 }
 
 // The datagram send past the destination's parse, given it as a kernel address:

@@ -10,7 +10,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Native ceiling 146
 
@@ -1600,7 +1600,8 @@ quiet:
 
 Now what the entries hold together is one write and what they have room for one
 read. `sys_vector_check` judges the whole array before a byte moves, as Linux's
-`import_iovec` does (its span, the count, the sum, each entry's range), and keeps
+`import_iovec` does (its span, the count, the sum, each entry's range; a length below
+0 is EINVAL before any range is EFAULT, in whichever entries they stand), and keeps
 nothing: 1024 entries are a kernel stack's worth. `sys_user_move`
 ([[sub-kernel-syscall-dispatch]], "Staging") reads them again and trusts none, so a
 peer thread that rewrites the array between the two gets EFAULT or a short count,

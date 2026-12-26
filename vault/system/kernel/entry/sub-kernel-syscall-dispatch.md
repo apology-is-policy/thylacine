@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -1438,7 +1438,8 @@ vector, and holds the Spoor for the whole call: a peer thread that closes the nu
 and opens another file on it meets no later step. `sys_vector_check` then judges the
 whole array before a byte moves: its count, its own span (before the first copy, for
 the uaccess fixup covers the caller's half alone), the sum, and the range of every
-entry that has bytes. It keeps nothing, for 1040 entries are more than a kernel stack;
+entry that has bytes. A sum past `SSIZE_MAX` is EINVAL also where an earlier entry's
+range is bad: the refusal of a range waits for the last length. It keeps nothing, for 1040 entries are more than a kernel stack;
 `sys_user_move` reads them again and trusts none. A position asks the same two things
 as SYS_PREAD's, and a pipe has the same flat -1 for it. A call for no bytes ends in the
 gates (`rw_file_write`, `rw_file_read_at`) and reaches no Dev, but for a question to a

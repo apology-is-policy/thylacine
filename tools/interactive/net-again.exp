@@ -40,7 +40,7 @@ proc one_of {seconds what arms} {
 # The pid of the netd that runs, by the process list.
 proc netd_pid {} {
     global expect_out
-    lc_send "ps --color=never | grep netd"
+    lc_send "ps --color=never | grep --color=never netd"
     one_of 20 "netd in the process list" {{[\r\n] *([0-9]+) +[0-9]+ +netd +[A-Z]+} found}
     return $expect_out(1,string)
 }
