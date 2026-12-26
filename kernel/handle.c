@@ -32,6 +32,7 @@
 // handle_acquire_obj / handle_release_obj; all are SMP-safe (burrow gained a
 // per-Burrow lock in #847, the rest are atomic ACQ_REL).
 
+#include <thylacine/cons.h>
 #include <thylacine/dev.h>
 #include <thylacine/devsrv.h>
 #include <thylacine/dma_handle.h>
@@ -2187,6 +2188,15 @@ int handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec)
     return r < 0 ? r : 0;
 }
 
+static bool slot_is_file_locked(const struct Handle *slot, const struct file_ident *want) {
+    if (!slot || slot->magic != HANDLE_MAGIC || slot->kind != KOBJ_SPOOR || !slot->obj)
+        return false;
+    struct Spoor *s = (struct Spoor *)slot->obj;
+    // SYS_FSTAT marks the console's path (cons_stat_native_fill), and no other file's.
+    u64 told = s->qid.path | (spoor_is_console(s) ? CONS_STAT_QID_FLAG : 0);
+    return s->devno == want->devno && told == want->qid_path;
+}
+
 // #157: dup onto a SPECIFIC index. The header carries the contract and why this
 // is not close-then-dup; the body is handle_dup_common's capture-and-acquire
 // followed by handle_replace's install-then-release-outside-the-lock, with the
@@ -2195,8 +2205,10 @@ int handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec)
 // A MOVE is the same call with the source slot vacated in the same hold. The
 // object keeps one descriptor, so nothing is acquired, its count of descriptors
 // stands, and the alias gate has nothing to refuse: it forbids a second handle.
+//
+// `want` (NULL: whatever stands there) is asked before anything is taken or made.
 static int handle_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec,
-                             bool move) {
+                             bool move, const struct file_ident *want) {
     struct HandleTable *t = proc_handles_or_extinct(p);
     refuse_under_lock();
     if (new_h < 0 || (u32)new_h >= handle_limit(p, t)) return -T_E_BADF;
@@ -2221,9 +2233,14 @@ again:
         return -T_E_ACCES;
     }
 
+    struct Handle *dst = slot_at(t, new_h);
+    if (want && !slot_is_file_locked(dst, want)) {
+        spin_unlock(&t->lock);
+        return -T_E_STALE;
+    }
+
     // The target's block is made with the lock dropped, and then the source is
     // looked up again: a peer may have closed it.
-    struct Handle *dst = slot_at(t, new_h);
     if (!dst) {
         spin_unlock(&t->lock);
         int rc = table_grow(p, t, (u32)new_h / HANDLE_BLOCK_SLOTS);
@@ -2284,11 +2301,16 @@ again:
 }
 
 int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec) {
-    return handle_to_checked(p, old, new_h, cloexec, /*move=*/false);
+    return handle_to_checked(p, old, new_h, cloexec, /*move=*/false, NULL);
 }
 
 int handle_move_to(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec) {
-    return handle_to_checked(p, old, new_h, cloexec, /*move=*/true);
+    return handle_to_checked(p, old, new_h, cloexec, /*move=*/true, NULL);
+}
+
+int handle_replace_expected(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec,
+                            bool move, const struct file_ident *want) {
+    return handle_to_checked(p, old, new_h, cloexec, move, want);
 }
 
 // Preserve the historical flat-error contract for existing Vivarium callers, with the

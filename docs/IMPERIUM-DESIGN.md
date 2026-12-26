@@ -521,7 +521,8 @@ State: `g_cons.episode_active` (atomic) + the saved termios word + an episode
   episode rendez until inactive, then re-acquires. **READ, attached**: normal.
 - **WRITE, non-attached, while active** (both the `devcons` and the `devdev`
   door): parks on the episode rendez before the writer role -- **FREEZE**, never
-  drop (ratified F2). Kernel writers (`cons_kernel_writer_begin`: diag lines,
+  drop (ratified F2). A **log line** (`SYS_PUTS`) is KEPT instead of parked, and
+  written after END (operator vote 235; refinement 11 below). Kernel writers (`cons_kernel_writer_begin`: diag lines,
   Halls) are unaffected; echo is off so the IRQ-context emit path is quiet.
 - **FEED** (`cons_feed_write`): refused (-1) while active (G4). **DRAIN** (the
   renderer mirror): unchanged -- the bytes are public and the mirror cannot be
@@ -662,6 +663,24 @@ can veto any of them:**
    that is neither `PRINCIPAL_SYSTEM` nor a `CAP_HOSTOWNER` holder reads `-`
    for each of them. Rounding was rejected, because `idle_ns` changes at each
    wake, so a key every 100-300 ms crosses any 10 ms step it is rounded to.
+11. **A log line does not wait for a person** (operator vote 235, 2026-12-26,
+   `dec-2026-12-26-log-lines-are-kept-behind-the-panel`). warden says what it does before it
+   does it, and netd says all of its start before it says that it is ready: with
+   the panel open, a service whose driver died was not started again until the
+   person had answered. A non-attached `SYS_PUTS` during an episode is copied
+   whole into a ring of 8 KiB under `g_cons.lock` and returns; what does not fit
+   waits as every write does. After END a kernel thread of its own writes the
+   ring (END runs under the process table's lock or in a dying Proc, and
+   `console_mgr` serves the SAK), and the non-attached writers stay parked until it is
+   out, so nothing overtakes a kept line. An episode that opens during that ends it at the
+   next chunk; the rest stays. A log write that BEGIN itself cuts goes on by the same rule. F2 holds
+   as before: nothing is dropped for the panel's sake, and nothing but the
+   authority reaches the medium while it is open. Two waits stay: a write through
+   a descriptor, and the lines of the Proc that carries a shutdown through, which
+   are spoken to the person at the console. Kept lines are lost in one case besides: a
+   serial line that nobody takes from for 20 ms costs the kept lines what it costs a
+   writer, the rest is dropped. A machine that stops with the panel
+   open loses the kept lines, as it lost the parked ones.
    corvus runs as `PRINCIPAL_SYSTEM` (joey's child) and no login session does,
    and `CAP_ALL` excludes `CAP_HOSTOWNER`, so the gate reaches every session.
    What no file gate closes is a Proc that times its own execution and sees

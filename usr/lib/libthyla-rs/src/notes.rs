@@ -512,6 +512,9 @@ pub enum Disposition {
 /// using a catch-all `SYS_NOTIFY` handler must write a row for each note it
 /// wants. Rows and the handler cross a fork. They do not cross an exec.
 ///
+/// Make that first call before a second thread waits. A wait that began
+/// without the table is not interrupted by a caught note. The next one is.
+///
 /// Errors:
 ///   - `Error::InvalidArgument`: a name with no row (a name the kernel does not
 ///     know, or `kill`), or `Caught` with neither a handler registered nor a

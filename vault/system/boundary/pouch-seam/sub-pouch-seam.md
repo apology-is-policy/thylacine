@@ -530,7 +530,7 @@ per-call errno approximation built on top of it.
 - `usr/pouch-hello/` is otherwise unclaimed — run `quaestor owner
   usr/pouch-hello/*` for the count rather than trusting one typed here
   (it was wrong two rounds running). [[sub-pouch-thread]] claims
-  `pouch-hello-threads.c` and [[sub-pouch-net]] `pouch-hello-sockets.c`;
+  `pouch-hello-threads.c` and `pouch-hello-cancel.c`, and [[sub-pouch-net]] `pouch-hello-sockets.c`;
   this one claims the two provers whose new legs pin mechanisms described
   here, not the directory. joey matches each prover on a LEG CENSUS
   (`<name>: legs=a,b,c: exit 0`), not on `exit 0` alone, so a stale binary

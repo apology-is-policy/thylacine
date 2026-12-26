@@ -1150,8 +1150,9 @@ static void chan_mark_starved(struct srvconn_chan *ch) {
 // srvconn_server_send_blocking — #348. The BLOCKING s2c producer: deliver
 // the WHOLE buffer, parking on s2c.wrendez when the ring is full until the
 // kernel client drains it (srvconn_client_recv wakes wrendez) or teardown
-// latches eof. The s2c twin of #349's c2s client_send_flow. See srvconn.h
-// for the contract + the EPIPE-close hazard it closes.
+// latches eof. The c2s side waits for room before it builds a frame
+// (client_await_frame_locked); here the frame is the server's and is already
+// whole. See srvconn.h for the contract + the EPIPE-close hazard it closes.
 //
 // The `writing` busy-guard mirrors srvconn_client_recv's `reading`: only
 // ONE blocking producer parks on wrendez (stratumd is thread-per-conn; a

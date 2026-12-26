@@ -1585,6 +1585,7 @@ struct test_case g_tests[] = {
     { "handles.reservation",           test_handles_reservation,           false, NULL },
     { "handles.dup_lowest",            test_handles_dup_lowest,            false, NULL },
     { "handles.move",                  test_handles_move,                  false, NULL },
+    { "handles.expect",                test_handles_expect,                false, NULL },
     { "handles.status_word",           test_handles_status_word,           false, NULL },
     { "handles.grow_lowest_first", test_handles_grow_lowest_first, false, NULL },
     { "handles.grow_far_number", test_handles_grow_far_number, false, NULL },
@@ -2220,6 +2221,7 @@ struct test_case g_tests[] = {
     { "account.fid_count_is_the_subtree_sum", test_account_fid_count_is_the_subtree_sum, false, NULL },
     { "account.query_v1_writes_no_byte_past_168", test_account_query_v1_writes_no_byte_past_168, false, NULL },
     { "account.query_version_pairs_with_size", test_account_query_version_pairs_with_size, false, NULL },
+    { "account.a_ring_pays_for_what_it_keeps", test_account_a_ring_pays_for_what_it_keeps, false, NULL },
     { "account.own_pages_stop_at_the_limit", test_account_own_pages_stop_at_the_limit, false, NULL },
     { "account.own_pages_see_what_is_set_aside", test_account_own_pages_see_what_is_set_aside, false, NULL },
     { "account.own_limit_is_asked_before_the_pool", test_account_own_limit_is_asked_before_the_pool, false, NULL },
@@ -2571,6 +2573,7 @@ struct test_case g_tests[] = {
     { "notewait.poll_tail_note_goes_to_the_tail",  test_notewait_poll_tail_note_goes_to_the_tail, false, NULL },
     { "notewait.poll_a_stop_that_crossed_the_mask", test_notewait_poll_a_stop_that_crossed_the_mask, false, NULL },
     { "notewait.a_stop_let_out_reaches_a_sleeper", test_notewait_a_stop_let_out_reaches_a_sleeper, false, NULL },
+    { "notewait.a_promised_call_is_not_reissued", test_notewait_a_promised_call_is_not_reissued, false, NULL },
     { "notewait.a_stop_let_out_by_its_own_handler", test_notewait_a_stop_let_out_by_its_own_handler, false, NULL },
     { "notewait.the_own_mask_is_looked_with_too", test_notewait_the_own_mask_is_looked_with_too, false, NULL },
     { "notewait.each_look_has_its_own_budget", test_notewait_each_look_has_its_own_budget, false, NULL },
@@ -2591,6 +2594,12 @@ struct test_case g_tests[] = {
     { "vivarium.mmap_order_is_linux",        test_vivarium_mmap_order_is_linux,        false, NULL },
     { "vivarium.timespec_to_ns", test_vivarium_timespec_to_ns, false, NULL },
     { "notes.unwind_sets_the_mark", test_notes_unwind_sets_the_mark, false, NULL },
+    { "notes.noted_breaks_one_call", test_notes_noted_breaks_one_call, false, NULL },
+    { "notes.break_waits_out_a_handler", test_notes_break_waits_out_a_handler, false, NULL },
+    { "notes.noted_answers", test_notes_noted_answers, false, NULL },
+    { "notes.break_ends_a_real_wait", test_notes_break_ends_a_real_wait, false, NULL },
+    { "notes.break_crosses_a_fork", test_notes_break_crosses_a_fork, false, NULL },
+    { "notes.handler_comes_during_the_wait", test_notes_handler_comes_during_the_wait, false, NULL },
     { "notes.native_class", test_notes_native_class, false, NULL },
     { "directmap.kva_round_trip",      test_directmap_kva_round_trip,      false, NULL },
     { "directmap.alloc_through_directmap",
@@ -2753,6 +2762,7 @@ struct test_case g_tests[] = {
     { "cons.caught_note_frozen_retry_waits", test_cons_caught_note_frozen_retry_waits, false, NULL },
     { "cons.congested_write_whole_in_drain", test_cons_congested_write_whole_in_drain, false, NULL },
     { "cons.tx_unit_diag_line_atomic", test_cons_tx_unit_diag_line_atomic, false, NULL },
+    { "cons.diag_line_small_buffer",   test_cons_diag_line_small_buffer,   false, NULL },
     { "cons.tx_unit_echo_atomic",      test_cons_tx_unit_echo_atomic,      false, NULL },
     { "cons.tx_unit_smp_no_tear",      test_cons_tx_unit_smp_no_tear,      false, NULL },
     { "cons.ring_claim_core_returns_holding",  test_cons_ring_claim_core_returns_holding,  false, NULL },
@@ -2801,6 +2811,16 @@ struct test_case g_tests[] = {
                                        test_cons_episode_freezes_nonattached_reader, false, NULL },
     { "cons.episode_freezes_nonattached_writer",
                                        test_cons_episode_freezes_nonattached_writer, false, NULL },
+    { "cons.episode_keeps_log_lines",  test_cons_episode_keeps_log_lines,  false, NULL },
+    { "cons.episode_log_line_waits_for_room",
+                                       test_cons_episode_log_line_waits_for_room, false, NULL },
+    { "cons.episode_cuts_no_log_line", test_cons_episode_cuts_no_log_line, false, NULL },
+    { "cons.episode_keeps_a_cut_flush",
+                                       test_cons_episode_keeps_a_cut_flush, false, NULL },
+    { "cons.episode_kept_lines_at_a_dead_line",
+                                       test_cons_episode_kept_lines_at_a_dead_line, false, NULL },
+    { "cons.episode_keeper_line_waits",
+                                       test_cons_episode_keeper_line_waits, false, NULL },
     { "cons.episode_freezes_feed_consctl_poll",
                                        test_cons_episode_freezes_feed_consctl_poll, false, NULL },
     { "cons.episode_frozen_poller_follows_end",
@@ -5709,13 +5729,15 @@ static void test_drain_run_tree(void) {
 }
 
 // The kernel's own threads rest while nothing is asked of them, so a test may assert that
-// nothing is runnable. The pressure teller comes back by itself: it sleeps a gap after each
-// walk, and is runnable for a moment when that is over, in whichever test runs by then. So it
-// is waited for between two tests; false if it does not come to rest. An idle closer of the 9P
-// client does the same while a retired peer waits for it, and its tests wait for that.
-static bool test_teller_rests(void) {
+// nothing is runnable. Two can still be busy when a test is over. The pressure teller comes back
+// by itself: it sleeps a gap after each walk, and is runnable for a moment when that is over, in
+// whichever test runs by then. The writer of the lines that an episode kept back is on its way to
+// sleep after the last of them. So both are waited for between two tests; false if one does not
+// come to rest. An idle closer of the 9P client does the same while a retired peer waits for it,
+// and its tests wait for that.
+static bool test_own_threads_rest(void) {
     const u64 t0 = timer_now_ns();
-    while (!pressure_teller_rests_for_test()) {
+    while (!pressure_teller_rests_for_test() || !cons_test_held_rests()) {
         if (timer_now_ns() - t0 >= TEST_STRAY_WAIT_NS) return false;
         sched();
     }
@@ -5770,8 +5792,8 @@ void test_run_all(void) {
     int stray_probe = -1;
     bool standing_child = wait_pid_for(-1, WAIT_WNOHANG, &stray_probe) == 0;
 
-    bool teller_awake = false;
-    (void)test_teller_rests();
+    bool own_thread_awake = false;
+    (void)test_own_threads_rest();
     for (int i = 0; g_tests[i].fn != NULL; i++) {
         current_test = &g_tests[i];
         current_test->failed = false;
@@ -5811,10 +5833,9 @@ void test_run_all(void) {
         // The UART stall lives in the arch layer, not the cons layer, so it gets
         // a bit here rather than in the CONS_TEST_OWNED_* set.
         #define TEST_OWNED_UART_TX_STALL (1u << 4)
-        // Bit 5 is free: it swept the RX holdback, which vote 73 retired. The
-        // side queue that replaced it is production state (a person typing
-        // into a full ring fills it), so cons_test_reset clears it and no sweep
-        // keys on it (the #136-audit F2 lesson).
+        // The side queue of the RX path has no bit: it is production state (a
+        // person typing into a full ring fills it), so cons_test_reset clears it
+        // and no sweep keys on it (the #136-audit F2 lesson).
         u32 owned = cons_test_release_owned_state();
         if (uart_test_tx_stalled()) {
             uart_test_tx_stall(false);
@@ -5826,7 +5847,7 @@ void test_run_all(void) {
             // UNION's bit numbers.
             static const char *const names[7] = {
                 "echo-capture", "tx-role", "mgr-hold", "reader-busy", "uart-tx-stall",
-                "-", "episode"
+                "held-hold", "episode"
             };
             uart_puts("LEAKED-STATE(");
             bool first = true;
@@ -6130,11 +6151,11 @@ void test_run_all(void) {
 
         // Last, for a release above can be news for it. One that never rests would cost
         // every later test the same wait, so it is waited for no more.
-        if (!teller_awake && !test_teller_rests()) {
-            teller_awake = true;
-            uart_puts("TELLER-AWAKE ");
+        if (!own_thread_awake && !test_own_threads_rest()) {
+            own_thread_awake = true;
+            uart_puts(pressure_teller_rests_for_test() ? "HELD-WRITER-AWAKE " : "TELLER-AWAKE ");
             if (!current_test->failed)
-                test_fail("the pressure teller does not come to rest (see TELLER-AWAKE)");
+                test_fail("a thread of the kernel's own does not come to rest (see .. -AWAKE)");
         }
 
         // #134: a bounded wait inside a CHILD PROC's entry thunk cannot fail the

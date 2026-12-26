@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -85,7 +86,20 @@ static long k_write(int fd, const void *p, size_t n) {
   sunk += take(to, sink + sunk, sizeof sink - sunk);
  }
 }
+/* Whether a cancellation would end the caller: of each read, and behind the call. */
+static char ends_here[16]; static int nends;
+static int cancellable(void) {
+ int was; pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &was); pthread_setcancelstate(was, 0);
+ return was == PTHREAD_CANCEL_ENABLE;
+}
+int __pouch_cancel_later(void) { int was; pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &was); return was; }
+static int waited(const char *want) {
+ int ok = !strcmp(ends_here, want) && cancellable();
+ memset(ends_here, 0, sizeof ends_here); nends = 0; pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, 0);
+ return ok;
+}
 static long k_read(int fd, void *p, size_t n) {
+ if (nends < 15) ends_here[nends++] = cancellable() ? 'y' : 'n';
  if (!live(fd)) return -EBADF;
  int s = fds[fd].side;
  if (n == 0) return 0;
@@ -263,6 +277,10 @@ int main(void) {
  CASE("waitall-end", __pouch_pair_recv(p[0], &v, 1, MSG_WAITALL, &cut) == 20);
  pair(SOCK_STREAM); feeds = 5; fail_read_after = 2;
  CASE("waitall-error-after-some", __pouch_pair_recv(p[0], &v, 1, MSG_WAITALL, &cut) == 20);
+ pair(SOCK_STREAM); feeds = 3; v.iov_len = 25; (void)waited("");
+ CASE("waitall-cancelled-before-the-first-byte-alone", __pouch_pair_recv(p[0], &v, 1, MSG_WAITALL, &cut) == 25 && waited("ynn"));
+ pair(SOCK_STREAM); feeds = 3; fail_read_after = 0;
+ CASE("waitall-first-read-fails", is(__pouch_pair_recv(p[0], &v, 1, MSG_WAITALL, &cut), EINTR) && waited("y"));
  pair(SOCK_STREAM); feeds = 3; two[0].iov_len = 7; two[1].iov_len = 8;
  CASE("waitall-scattered", __pouch_pair_recv(p[0], two, 2, MSG_WAITALL, &cut) == 15 && !memcmp(got, "0123456", 7) && !memcmp(got + 100, "78901234", 8));
 

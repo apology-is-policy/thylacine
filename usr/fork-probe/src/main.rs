@@ -56,6 +56,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use libthyla_rs::alloc::ThylaAlloc;
 use libthyla_rs::io::{self, Write};
+use libthyla_rs::time::{self, Duration};
 use libthyla_rs::{env, rfork_spawn, t_close, t_execve, t_exits, t_getpid, t_pipe,
                   t_putstr, t_read, t_wait_pid_for, t_wait_exitstatus,
                   t_wait_if_exited, t_write, T_RFMEM, T_RFPROC, T_SYS_RFORK,
@@ -71,6 +72,10 @@ const MARKER: u64 = 0x0000_C0FF_EE00_1234;
 static CHILD_MARKER: AtomicU64 = AtomicU64::new(0);
 static CHILD_PID_SELF: AtomicU64 = AtomicU64::new(0);
 static CHILD_TLS: AtomicU64 = AtomicU64::new(0);
+
+// Leg I's: the child's last store, made this long after its first ones.
+static CHILD_LAST: AtomicU64 = AtomicU64::new(0);
+const CHILD_STAYS: Duration = Duration::from_millis(20);
 
 // Leg G's sentinels. The parent installs PARENT_TLS in its OWN TPIDR_EL0 before
 // forking, because without that the inherit check is VACUOUS: exec zeroes
@@ -198,6 +203,10 @@ extern "C" fn child_main(arg: u64) -> ! {
         Ordering::Release,
     );
 
+    // Leg I: a parent that goes on beside us does so well before this store.
+    let _ = time::sleep(CHILD_STAYS);
+    CHILD_LAST.store(MARKER, Ordering::Release);
+
     // Exit with a recognisable status so leg E can distinguish "reaped the
     // child" from "reaped something else".
     unsafe { t_exits(0) }
@@ -288,31 +297,27 @@ pub extern "C" fn rs_main() -> i32 {
     // ---- Leg I (L-3c-2): the VFORK suspend, death arm --------------------
     //
     // FIRST thing after the fork returns, before anything can serialise us with
-    // the child: WNOHANG. If we are executing at all, the suspend has released
-    // us; child_main only ever releases by exiting, so the child must already
-    // be a reapable zombie. Without the suspend we would be here with the child
-    // barely runnable and WNOHANG would say 0.
+    // the child: its last store. If we are executing at all, the suspend has
+    // released us; child_main only ever releases by exiting, so all it did in
+    // our address space is done. Without the suspend we would be here while the
+    // child sleeps, and the word would be 0.
     //
-    // This is the WIRING half and it is not race-free in the failing direction:
-    // on another CPU a no-suspend child could conceivably reach t_exits before
-    // this line. That is why the DECISION lives in fork.vfork_release, which is
-    // deterministic. Here the window is a handful of instructions against a
-    // whole context-switch-in, so the failing kernel loses it overwhelmingly --
-    // measured by revert probe, not assumed.
-    // Waiting by pid rather than reap-any means a stray orphan cannot satisfy
-    // this (the U-7-pre selector; the same trap #94 closed in the kernel). It
-    // also carries leg E -- this IS the reap, and it succeeding non-blockingly
-    // is what makes it leg I as well. The two legs became one call rather than
-    // two because a blocking reap after this one would find nothing left.
-    let mut status: i32 = -1;
-    let reaped = unsafe {
-        t_wait_pid_for(pid as i32, T_WAIT_PACKED | T_WAIT_WNOHANG, &mut status as *mut i32)
-    };
-    if reaped == 0 {
+    // Whether it can be REAPED at once is not asked: an exiting child leaves the
+    // address space, which releases us, before it is a zombie (ARCH 7.9), so a
+    // WNOHANG here may still say 0.
+    if CHILD_LAST.load(Ordering::Acquire) != MARKER {
         fail("the parent resumed before the child released -- a child sharing \
               the address space is on the parent's frame, so rfork must not \
               return until it execs or exits (L-3c-2)");
     }
+
+    // Leg E: the reap. Waiting by pid rather than reap-any means a stray orphan
+    // cannot satisfy this (the U-7-pre selector; the same trap #94 closed in the
+    // kernel).
+    let mut status: i32 = -1;
+    let reaped = unsafe {
+        t_wait_pid_for(pid as i32, T_WAIT_PACKED, &mut status as *mut i32)
+    };
     if reaped != pid {
         fail("wait_pid_for did not reap exactly the child we forked");
     }
@@ -424,11 +429,11 @@ pub extern "C" fn rs_main() -> i32 {
     // real posix_spawn -- and the wake at proc_exec_replace is new code that
     // nothing else exercises.
     //
-    // The discriminator is that the child is STILL ALIVE when we look. We are
-    // executing, so something released us; WNOHANG says the child has not died,
-    // so it was not the death path; the only other release is the exec. And
-    // "still alive" is a fact rather than a race, because the successor blocks
-    // on a pipe only we can write.
+    // The discriminator is that the child is STILL ALIVE when we look, and ends
+    // well afterwards. We are executing, so something released us: the exec or a
+    // death. A child whose exec failed exits with 2, and that is seen here or, if
+    // it is not a zombie yet, in the status below. "Still alive" is a fact rather
+    // than a race for the successor, which blocks on a pipe only we can write.
     let (jrd, jwr) = unsafe { t_pipe() };
     if jrd < 0 {
         fail("t_pipe failed, so leg J cannot run");

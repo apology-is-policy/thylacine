@@ -11,13 +11,14 @@ code:
   - usr/lib/pouch/patches/0070-pouch-note-table.patch
   - usr/lib/pouch/patches/0072-pouch-note-wait.patch
   - usr/lib/pouch/patches/0086-pouch-sigttin.patch
+  - usr/lib/pouch/patches/0088-pouch-cancel.patch
 audit: hard
 guarded-by: [inv-i24]
 validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md", "docs/PTY-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## kill(pid, 0) is the kernel's probe (B-3b, vote 6, 2026-10-15)
 
@@ -333,6 +334,12 @@ run) ·
   `sa_mask` and `SA_NODEFER` change what a handler reads and passes on, and not what can
   interrupt it. A `sigsuspend` in a handler ends at a note its mask admits, and that note
   runs at the handler's return (OPEN-BUGS).
+- **`threadint` is no signal of a program's** (0088). The bootstrap answers it before it
+  looks for a signal, with what `__pouch_threadint` says ([[sub-pouch-thread]]): `NCONT`, or
+  `NINTR` for a thread at a cancellation point. `sigaction`, `kill` and `pthread_kill` refuse
+  its number, 33, and no program's set holds it. `__block_all_sigs` holds it with every other
+  note, because `pthread_kill` and `pthread_cancel` are called with asynchronous cancellation
+  on; in the saved set it stands at `SIGCANCEL`, which `sigaddset` refuses.
 - **What a handler does to the mask ends at its return.** A disposition is a row, and outlasts
   it.
 - **SIGPIPE at its default cannot be observed.** `raise` and `kill` of it do nothing, and a

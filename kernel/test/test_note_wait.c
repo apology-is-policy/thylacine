@@ -19,6 +19,7 @@
 
 #include "../../arch/arm64/exception.h"
 #include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uaccess.h"
 
 #define NW_HANDLER 0x4000u
 #define NW_BIT(b)  (1ull << (b))
@@ -292,6 +293,9 @@ _Static_assert(VIV_SIGFRAME_TOTAL + 16u + 64u <= NW_STACK, "a frame of either ki
 static u64           g_nw_stack;               // user pages for the frame, 0 for none
 static volatile bool g_nw_handled;             // the tail entered a handler
 static bool          g_nw_flood;               // nw_flood runs before the tail
+static bool          g_nw_call;                // a restartable call that a note or g_nw_break ends
+static u8            g_nw_break;
+static volatile u64  g_nw_back_pc, g_nw_back_x0;   // where and with what the handler goes back
 static volatile u32  g_nw_flooded;
 
 // A full queue: all but one of its notes are dropped by a look, and the last is a stop. And
@@ -325,6 +329,10 @@ static void nw_entry(void) {
             rc = g_nw_poll_answers ? g_nw_poll_result : sys_poll_sleep_for(g_nw_poll_ms);
             notes_wait_mask_end(t, rc);
         }
+    } else if (g_nw_call) {
+        t->note_interruptible = t->note_restartable = true;
+        t->note_break = g_nw_break;
+        rc = thread_caught_note_unwinds(t) ? NW_EINTR : 0;
     } else {
         rc = g_nw_take_form ? notes_wait_take(t, g_nw_set, g_nw_timeout, &g_nw_note, &d)
                             : notes_wait_suspend(t, g_nw_set);
@@ -368,6 +376,17 @@ static void nw_entry(void) {
     g_nw_mask_after  = t->note_mask;
     g_nw_flags_after = t->note_wait_flags;
     g_nw_handled     = !g_nw_tail_in_handler && t->in_handler;
+    if (g_nw_call && t->in_handler && t->proc->phenotype != PHENO_LINUX) {
+        g_nw_back_pc = t->note_saved_elr;
+        g_nw_back_x0 = t->note_saved_regs[0];
+    } else if (g_nw_call && t->in_handler) {
+        u64 pc = 0, x0 = 0;
+        if (uaccess_copy_in(&pc, ctx.sp + __builtin_offsetof(struct viv_sigframe_head, uc.uc_mcontext.pc), sizeof(pc)) == 0 &&
+            uaccess_copy_in(&x0, ctx.sp + __builtin_offsetof(struct viv_sigframe_head, uc.uc_mcontext.regs), sizeof(x0)) == 0) {
+            g_nw_back_pc = pc;
+            g_nw_back_x0 = x0;
+        }
+    }
     t->in_handler    = false;
 
     g_nw_done = 1u;
@@ -396,6 +415,7 @@ static void nw_reset(u64 old, u64 set, bool take_form, s64 timeout) {
     g_nw_sp = 0x10000000u;
     g_nw_stack = 0; g_nw_handled = false;
     g_nw_flood = false; g_nw_flooded = 0;
+    g_nw_call = false; g_nw_break = 0; g_nw_back_pc = g_nw_back_x0 = 0;
     for (u32 i = 0; i < sizeof(g_nw_note); i++) ((u8 *)&g_nw_note)[i] = 0;
 }
 
@@ -1208,6 +1228,58 @@ void test_notewait_each_look_has_its_own_budget(void) {
                 "the first look drops what nobody wants, and the second applies the stop");
     TEST_ASSERT(l.handled && l.elr == NW_HANDLER,
                 "and the caught note behind the stop runs its handler at the same return");
+}
+
+// A call that a caught note ended, at the tail that enters the note's handler: its row says
+// that the call is issued again when the handler is back. One that NINTR had promised not to
+// wait (vote 233) is over instead, and its EINTR is what the handler goes back with: issued
+// again it would wait, and nothing is left that ends it.
+struct nw_call_leg { bool ran, handled; u64 pc, x0; };
+
+static struct nw_call_leg nw_call(bool linux_pheno, u8 promised) {
+    struct nw_call_leg l = { 0 };
+    struct Proc *p = nw_proc(true);
+    if (!p) return l;
+    nw_reset(0, 0, false, -1);
+    g_nw_call  = true;
+    g_nw_break = promised;
+    bool set = nw_stack_on(p) &&
+               sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT,
+                                         NOTE_DISP_RESTART) == 0;
+    if (set && linux_pheno) {           // the same row, as rt_sigaction has it
+        struct viv_ksigaction act = {
+            .handler = NW_HANDLER, .restorer = NW_HANDLER, .mask = 0, .flags = VIV_SA_RESTART
+        };
+        p->phenotype = PHENO_LINUX;
+        set = viv_sigtab_set(p->sigtab, VIV_SIGNOTE_USR1, &act);
+    }
+    set = set && notes_post(p, NOTE_NAME_USR1, 0u, NULL, true) == 0;
+    struct nw_run r;
+    bool started = set && nw_start(&r, p);
+    l.ran     = started && nw_until_done();
+    l.handled = g_nw_handled && g_nw_rc == NW_EINTR && g_nw_unwound;
+    l.pc      = g_nw_back_pc;
+    l.x0      = g_nw_back_x0;
+    if (started) nw_finish(&r); else nw_free(p);
+    return l;
+}
+
+void test_notewait_a_promised_call_is_not_reissued(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct nw_call_leg again = nw_call(false, 0u);
+    struct nw_call_leg over  = nw_call(false, NOTE_BREAK_NOW);
+    struct nw_call_leg lagain = nw_call(true, 0u);
+    struct nw_call_leg lover  = nw_call(true, NOTE_BREAK_NOW);
+
+    TEST_ASSERT(again.ran && over.ran && lagain.ran && lover.ran, "four threads ran");
+    TEST_ASSERT(again.handled && over.handled && lagain.handled && lover.handled,
+                "each call unwound, and each tail entered the handler");
+    TEST_ASSERT(again.pc == 0x7ffcull && again.x0 == 0x77ull,
+                "control: a row that restarts goes back to the svc");
+    TEST_ASSERT(over.pc == 0x8000ull && over.x0 == (u64)NW_EINTR,
+                "a call that was promised not to wait goes back with its EINTR");
+    TEST_ASSERT(lagain.pc == 0x7ffcull && lagain.x0 == 0x77ull, "control: so with a Linux frame");
+    TEST_ASSERT(lover.pc == 0x8000ull && lover.x0 == (u64)NW_EINTR, "and so does the promise");
 }
 
 // A row that goes back to the default as its handler is entered (SA_RESETHAND), and a second

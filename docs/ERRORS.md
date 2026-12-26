@@ -296,6 +296,9 @@ gate may send either.
 `SYS_POSTNOTE` refuses the name with `-EINVAL`, the process's post to itself as a whole
 included: at a process it would mean nothing, for no thread is named.
 
+**A handler's third answer** (`SYS_NOTED(2)`, NINTR; operator vote 233) belongs to it: the interrupted
+code's next system call answers `-T_E_INTR` where it would have waited (ARCH 7.6.4).
+
 **Default action**: IGNORE (`NOTE_DFL_IGNORE`). It ends nobody and has no death signal.
 It does something only where a handler takes it. In a process that reads its notes from
 the fd it is dropped, because the fd reads for the process and one thread was meant.
@@ -730,6 +733,12 @@ same-index dup EINVAL, locked non-live source EBADF; prohibited duplication
 aliases EACCES. No EPERM is returned. Failures do not mutate slots or flags.
 Pouch alone maps legacy unknown-call raw-1 to ENOSYS at these boundaries;
 native wrappers stay raw.
+
+DUP_TO's exact form takes bit3 EXPECT (operator vote 234): x3 and x4 then name the
+file, by the devno and qid path that FSTAT told, that alone may be replaced. A
+target that is free by now or names something else (a /srv listener is no file
+here) is ESTALE, after the source's EBADF, and nothing has changed. EXPECT beside
+DUP_LOWEST is EINVAL.
 
 DUP_TO also takes bit1 DUP_LOWEST (B-3b): `target` is then a floor and the
 call returns the lowest free slot at or above it (F_DUPFD; dup is floor 0).
