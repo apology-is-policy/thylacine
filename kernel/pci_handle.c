@@ -805,6 +805,20 @@ void kobj_pci_unref(struct KObj_PCI *k) {
     if (old == 1) kobj_pci_free_internal(k);
 }
 
+#ifdef KERNEL_TESTS
+u32 kobj_pci_test_release(void) {
+    u32 n = 0;
+    for (u32 i = 0; i < KOBJ_PCI_MAX; i++) {
+        struct KObj_PCI *k = g_pci_claims[i].owner;
+        if (!k) continue;
+        __atomic_store_n(&k->ref, 1, __ATOMIC_RELAXED);
+        kobj_pci_unref(k);
+        n++;
+    }
+    return n;
+}
+#endif
+
 struct KObj_MMIO *kobj_pci_bar_mmio(struct KObj_PCI *k, u32 bar_index) {
     if (!k || k->magic != KOBJ_PCI_MAGIC) return NULL;
     if (bar_index >= PCI_BAR_COUNT)       return NULL;

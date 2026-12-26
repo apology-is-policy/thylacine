@@ -549,6 +549,30 @@ static void intr_tsleep_consumer_entry(void) {
     test_thread_park_terminal(&g_intr_exited);  // #109: EXITING park
 }
 
+// Group death, hand-rolled as the death test does it (proc_group_terminate
+// would broadcast an IPI and wake the idle secondaries): publish the message,
+// then wake whatever rendez the thread sleeps on.
+// The threads of these tests are named by tid in g_intr_proc: each is freed at
+// its last switch-out, so no pointer to one is kept past its ready().
+static void intr_publish_death_and_wake(int tid) {
+    __atomic_store_n(&g_intr_proc->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    test_thread_wake(g_intr_proc, tid, false);
+}
+
+static void intr_consumer_reap(void) {
+    TEST_YIELD_UNTIL_SOFT(g_intr_run_cnt >= 2u);
+    test_thread_join_last(g_intr_proc, &g_intr_exited);
+    test_proc_free_drained(g_intr_proc);
+    g_intr_proc = NULL;
+}
+
+static void intr_consumer_kill_reap(int tid) {
+    intr_publish_death_and_wake(tid);
+    intr_consumer_reap();
+}
+
+// It looks, ends its thread, and only then asserts: a sleeper left behind keeps
+// its deadline queued, and the timer tests read the queue's earliest.
 void test_rendez_intr_terminate_interrupts_tsleep(void) {
     g_intr_run_cnt  = 0;
     g_intr_sleep_rc = 0x7fffffff;
@@ -564,28 +588,28 @@ void test_rendez_intr_terminate_interrupts_tsleep(void) {
     TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
     int ctid = consumer->tid;
     ready(consumer);
-    TEST_YIELD_UNTIL(g_intr_run_cnt >= 1u && test_thread_sleeping(g_intr_proc, ctid));
+    TEST_YIELD_UNTIL_SOFT(g_intr_run_cnt >= 1u && test_thread_sleeping(g_intr_proc, ctid));
+    bool parked = g_intr_run_cnt == 1u && test_thread_sleeping(g_intr_proc, ctid);
 
-    TEST_EXPECT_EQ(g_intr_run_cnt, 1u, "consumer ran once before tsleeping");
-    TEST_ASSERT(test_thread_sleeping(g_intr_proc, ctid),
-        "consumer parked on the far-deadline tsleep");
-
-    TEST_EXPECT_EQ(notes_post(g_intr_proc, "interrupt", 0u, NULL, true), 0,
-        "interrupt post accepted");
+    bool posted = notes_post(g_intr_proc, "interrupt", 0u, NULL, true) == 0;
     irq_state_t s = proc_table_lock_acquire();
     proc_interrupt_terminate_wake(g_intr_proc);
     proc_table_lock_release(s);
-    TEST_YIELD_UNTIL(g_intr_run_cnt >= 2u);
+    TEST_YIELD_UNTIL_SOFT(g_intr_run_cnt >= 2u);
+    bool resumed  = g_intr_run_cnt == 2u;
+    int  rc       = g_intr_sleep_rc;
+    bool unhooked = g_intr_unhooked;
 
-    TEST_EXPECT_EQ(g_intr_run_cnt, 2u, "consumer resumed after the wake");
-    TEST_EXPECT_EQ(g_intr_sleep_rc, TSLEEP_INTR,
+    if (!resumed) intr_publish_death_and_wake(ctid);
+    intr_consumer_reap();
+
+    TEST_ASSERT(parked, "consumer parked on the far-deadline tsleep");
+    TEST_ASSERT(posted, "interrupt post accepted");
+    TEST_ASSERT(resumed, "consumer resumed after the wake");
+    TEST_EXPECT_EQ(rc, TSLEEP_INTR,
         "tsleep returned TSLEEP_INTR for the terminate-pending Proc (LS-5c)");
-    TEST_ASSERT(g_intr_unhooked,
+    TEST_ASSERT(unhooked,
         "consumer cleared its backref on the interrupted resume");
-
-    test_thread_join_last(g_intr_proc, &g_intr_exited);
-    test_proc_free_drained(g_intr_proc);
-    g_intr_proc = NULL;
 }
 
 // ---------------------------------------------------------------------------
@@ -605,24 +629,6 @@ static void death_only_consumer_entry(void) {
     g_intr_sleep_rc = sleep_death_only(&g_intr_rendez, death_cond_false, NULL);
     g_intr_run_cnt++;                            // -> 2: post-INTR run
     test_thread_park_terminal(&g_intr_exited);
-}
-
-// Group death, hand-rolled as the death test does it (proc_group_terminate
-// would broadcast an IPI and wake the idle secondaries): publish the message,
-// then wake whatever rendez the thread sleeps on.
-// The threads of these tests are named by tid in g_intr_proc: each is freed at
-// its last switch-out, so no pointer to one is kept past its ready().
-static void intr_publish_death_and_wake(int tid) {
-    __atomic_store_n(&g_intr_proc->group_exit_msg, "killed", __ATOMIC_RELEASE);
-    test_thread_wake(g_intr_proc, tid, false);
-}
-
-static void intr_consumer_kill_reap(int tid) {
-    intr_publish_death_and_wake(tid);
-    TEST_YIELD_UNTIL_SOFT(g_intr_run_cnt >= 2u);
-    test_thread_join_last(g_intr_proc, &g_intr_exited);
-    test_proc_free_drained(g_intr_proc);
-    g_intr_proc = NULL;
 }
 
 static bool intr_consumer_parked_on(int tid, struct Rendez *r) {
