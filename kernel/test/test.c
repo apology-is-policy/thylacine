@@ -2100,6 +2100,7 @@ struct test_case g_tests[] = {
     { "vma.find_gap_constraints",      test_vma_find_gap_constraints,      false, NULL },
     { "vma.find_gap_straddle",         test_vma_find_gap_straddle,         false, NULL },
     { "vma.pieces_share_a_claim",      test_vma_pieces_share_a_claim,      false, NULL },
+    { "vma.removals_share_a_list",     test_vma_removals_share_a_list,     false, NULL },
     { "sys_burrow.attach_returns_window_va",  test_sys_burrow_attach_returns_window_va,  false, NULL },
     { "sys_burrow.attach_detach_round_trip",  test_sys_burrow_attach_detach_round_trip,  false, NULL },
     { "sys_burrow.attach_distinct",           test_sys_burrow_attach_distinct,           false, NULL },

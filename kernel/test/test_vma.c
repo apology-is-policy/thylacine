@@ -602,3 +602,56 @@ void test_vma_pieces_share_a_claim(void) {
         TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
     }
 }
+
+// A removal adds to the list it is given, whichever way the mapping goes: with several in
+// one hold, as the orphan sweep has them, one finish ends the memory and the claim of each.
+enum { GOES_DETACHED, GOES_REPLACED, GOES_UNMAPPED, GOES_WAYS };
+static int removal(struct Proc *p, u32 way, u64 at, struct Burrow *over, struct vma_dead *gone) {
+    switch (way) {
+    case GOES_DETACHED: return vma_detach_range_in(p->as, false, NULL, at, VA_PAGE, 0, gone);
+    case GOES_REPLACED: return vma_replace_range_in(p->as, false, NULL, at, VA_PAGE, over, VMA_PROT_RW, 0, gone);
+    default:            return burrow_unmap_dead_in(p->as, at, VA_PAGE, gone);
+    }
+}
+static const char *removals_add(struct Proc *p, u32 way, struct Burrow *over) {
+    for (u32 i = 0; i < 2; i++) {
+        const u64 at = VA_BASE + i * VA_PAGE;
+        struct Burrow *b = burrow_create_anon(VA_PAGE, false);
+        struct retain_hold *hold = NULL;
+        struct Vma *v = b && retain_hold_new(burrow_retainee(b), p->account, &hold) && hold
+                      ? vma_alloc(at, at + VA_PAGE, VMA_PROT_RW, b, 0) : NULL;
+        if (b) burrow_unref(b);                 // the mapping alone keeps it
+        if (!v) { retain_hold_put(hold); return "a page, a claim and a mapping"; }
+        spin_lock(&p->as->lock);
+        const int rc = vma_insert_in(p->as, false, v);
+        if (rc == 0) vma_retain_in(p->as, at, b, hold);
+        spin_unlock(&p->as->lock);
+        if (rc != 0) { vma_free(v); retain_hold_put(hold); return "in its place"; }
+    }
+    if (test_proc_retains(p) == 0u) return "both are paid for";
+
+    const u64 ended = burrow_total_destroyed();
+    struct vma_dead gone = { 0 };
+    spin_lock(&p->as->lock);
+    const int one = removal(p, way, VA_BASE, over, &gone), two = removal(p, way, VA_BASE + VA_PAGE, over, &gone);
+    spin_unlock(&p->as->lock);
+    const u64 in_hold = burrow_total_destroyed() - ended;
+    vma_dead_finish(&gone);
+    if (one != 0 || two != 0) return "two removals in one hold";
+    if (in_hold != 0)         return "nothing is freed in it";
+    if (burrow_total_destroyed() - ended != 2u) return "the finish frees what both left";
+    return test_proc_retains(p) == 0u ? NULL : "and ends both claims";
+}
+void test_vma_removals_share_a_list(void) {
+    struct test_retained was = test_retained_now();
+    for (u32 way = 0; way < GOES_WAYS; way++) {
+        struct Proc *p = proc_alloc();
+        struct Burrow *over = burrow_create_anon(VA_PAGE, false);
+        const char *error = p && over && test_proc_own_account(p) ? removals_add(p, way, over)
+                                                                  : "a Proc, its account and memory";
+        if (p) test_proc_free_drained(p);
+        if (over) burrow_unref(over);
+        TEST_ASSERT(error == NULL, error);
+        TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+    }
+}

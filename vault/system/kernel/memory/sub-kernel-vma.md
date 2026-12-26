@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -409,6 +409,15 @@ vma_gone`, for the mappings that go in the hold, and one for each later piece
 (`vma_leaving_piece_in`). No mapping that leaves late has a claim: `may_leave` admits neither a
 share nor a device window, and nothing else is claimed. A free inline (`vma_free`) is for a mapping that has no claim,
 and stops the machine at one that ends there.
+
+Every removal adds to the record and none begins it anew, so a caller may give one to several under
+one hold. `vma.removals_share_a_list` has two of each kind do so (a range detach, a replace,
+`burrow_unmap_dead_in`): nothing is freed in the hold, and one finish ends both objects and both
+claims. The orphan sweep ([[sub-kernel-weft]]) is the only caller that gives one record to several: a
+batch's refills and unmaps. The bindings' pins keep the objects past the hold there, but each mapping
+has a claim of its own, and one that a later refill dropped from the record would be paid for ever.
+`long_loops.kinds_that_leave` looks, while a long unmap lets others run, that neither a device window
+nor a shared-in mapping is among the mappings that left the list.
 
 ## Data structures
 

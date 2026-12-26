@@ -674,6 +674,7 @@ void test_vma_find_gap_no_fit(void);
 void test_vma_find_gap_constraints(void);
 void test_vma_find_gap_straddle(void);
 void test_vma_pieces_share_a_claim(void);
+void test_vma_removals_share_a_list(void);
 void test_sys_burrow_attach_returns_window_va(void);
 void test_sys_burrow_attach_detach_round_trip(void);
 void test_sys_burrow_attach_distinct(void);
