@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 
 use alloc::string::String;
 use beacon::verbs::{parse as parse_verbs, Rule};
+use halcyond::ballast::{self, Ballast};
 use halcyond::chrome::{abbrev_home, body_of_placard, parse_leaves_all, parse_rect, tile_name};
 use halcyond::downq::DownQueue;
 use halcyond::input::{map_key, normal_key, Mode, NormalAct};
@@ -45,7 +46,7 @@ use libthyla_rs::io::Write;
 use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
+    memory, t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
 };
 use tapestry::offers;
 use tapestry::relief::{Answer, News, Relief, Watch};
@@ -2196,6 +2197,11 @@ pub fn run(home: Option<String>) -> i64 {
     if watch.is_none() {
         say!("halcyond: no watch on the memory account");
     }
+    // What the heap lives on when it is refused (SHARED-MEMORY-ACCOUNTING 21).
+    let laid = libthyla_rs::alloc::lay_ballast(ballast::BYTES);
+    let mut ballast = Ballast::new(laid, libthyla_rs::time::monotonic_ns());
+    // Whether the memory no allocation asks for is had, and whether to ask for it.
+    let (mut own, mut own_due) = (false, false);
     let mut dying: Vec<Dying> = Vec::new();
     // The session init child (H-4c: rio's `-i` idiom), spawned once after the
     // first present; reaped at the loop top; killed at logout.
@@ -2220,6 +2226,47 @@ pub fn run(home: Option<String>) -> i64 {
         // glyphs up afresh on repaint, so an eviction here costs one frame's
         // re-pack and nothing holds a stale id across it.
         gs.evict_if_full();
+
+        // The heap was refused something in the last pass and lived on its
+        // ballast: here nothing is borrowed, and what can go goes.
+        let there = libthyla_rs::alloc::ballast() != 0;
+        let turn = ballast.turn(
+            there,
+            libthyla_rs::time::monotonic_ns(),
+            || ring.figures().room,
+            || libthyla_rs::alloc::lay_ballast(ballast::BYTES),
+        );
+        match turn {
+            ballast::Turn::Same => {}
+            ballast::Turn::Used { tell } => {
+                drop_caches(&ring, &mut gs, Leaves::Most);
+                if tell {
+                    status.notify("Memory is short; history stops growing until some is free", true);
+                }
+                if tell || cfg!(feature = "test-mode") {
+                    say!("halcyond: the ballast is used, {} KiB left", ring.figures().room >> 10);
+                }
+            }
+            ballast::Turn::Back => {
+                for t in tiles.values_mut() {
+                    t.tile.stop_growing(false);
+                }
+                own_due = !own;
+                #[cfg(feature = "test-mode")]
+                say!("halcyond: the ballast is back, {} KiB left", ring.figures().room >> 10);
+            }
+        }
+        if ballast.used() {
+            // Each pass, for the tiles that came in the last one.
+            for t in tiles.values_mut() {
+                t.tile.stop_growing(true);
+            }
+        }
+        if core::mem::take(&mut own_due) {
+            own = have_own(&ring);
+            #[cfg(feature = "test-mode")]
+            say!("halcyond: stack and program {}, {} KiB left", if own { "had" } else { "wait" }, ring.figures().room >> 10);
+        }
 
         // (0) Reap the session init child when it exits (the bounded poll
         // below keeps this reachable while it runs).
@@ -2572,6 +2619,7 @@ pub fn run(home: Option<String>) -> i64 {
                     // first tile that presents.
                     if !up_announced {
                         up_announced = true;
+                        own_due = true;
                         say!(
                             "halcyond: session up {}x{} px{}",
                             disp_w,
@@ -3499,6 +3547,7 @@ pub fn run(home: Option<String>) -> i64 {
             (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
             relief.deadline(),
             chrome.deadline(),
+            ballast.deadline(libthyla_rs::alloc::ballast() != 0, hold_now),
             // What (3a) and the chrome changed is reconciled in the next pass.
             (relayout && down.is_none()).then_some(hold_now),
         ];
@@ -3583,6 +3632,8 @@ pub fn run(home: Option<String>) -> i64 {
                 Ok(Some(News::Eased)) => {
                     relief.eased(now);
                     chrome.eased(now);
+                    ballast.eased(now);
+                    own_due = !own;
                 }
                 Ok(None) => {}
                 Err(rc) => {
@@ -4360,6 +4411,21 @@ pub(crate) fn drop_caches(ring: &EventRing, gs: &mut GlyphSource, leaves: Leaves
     }
     #[cfg(feature = "test-mode")]
     say!("halcyond: caches dropped, heap {} -> {} KiB", before >> 10, libthyla_rs::alloc::footprint() >> 10);
+}
+
+/// How much deeper the session's calls may go: its frames, and those of a panic that says why.
+const STACK_AHEAD: usize = 1 << 20;
+
+/// Have the memory that a touch and no allocation asks for, before a limit that others reach ends the
+/// session by it (SHARED-MEMORY-ACCOUNTING 21): the stack ahead, and the program's own pages. False
+/// when there is not the room for that and a ballast.
+fn have_own(ring: &EventRing) -> bool {
+    let need = (STACK_AHEAD + memory::image_len()) as u64 + ballast::ROOM;
+    let had = ring.figures().room >= need && memory::commit_stack(STACK_AHEAD);
+    if had {
+        memory::read_image();
+    }
+    had
 }
 
 /// What a pane there was no memory for waits for.

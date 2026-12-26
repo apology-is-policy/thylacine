@@ -69,9 +69,10 @@ impl Ballast {
         }
     }
 
-    /// When to look next, for the caller's wait.
-    pub fn deadline(&self) -> Option<u64> {
-        self.look.map(|(at, _)| at)
+    /// When the next turn is due, for the caller's wait: at once when the heap has used the ballast
+    /// since the last one, `there` as for `turn`.
+    pub fn deadline(&self, there: bool, now: u64) -> Option<u64> {
+        self.look.map(|(at, _)| at).or((!there).then_some(now))
     }
 
     /// Whether the histories are to stand still.
@@ -94,16 +95,17 @@ mod tests {
     fn it_is_asked_for_again_with_longer_pauses_until_there_is_one() {
         let mut b = Ballast::new(true, 0);
         assert_eq!(b.turn(true, 60 * S, never, || panic!("laid")), Turn::Same);
-        assert!(!b.used() && b.deadline().is_none());
+        assert!(!b.used() && b.deadline(true, 60 * S).is_none());
+        assert_eq!(b.deadline(false, 60 * S), Some(60 * S), "nobody sleeps over it");
         assert_eq!(b.turn(false, 60 * S, never, || panic!("laid")), Turn::Used { tell: true });
         assert!(b.used());
         // At once, and then at 10, 30, 70, .. ms and every two seconds.
         let mut now = 60 * S;
         let mut pauses = alloc::vec::Vec::new();
         for _ in 0..11 {
-            assert_eq!(b.deadline(), Some(now));
+            assert_eq!(b.deadline(false, now), Some(now));
             assert_eq!(b.turn(false, now, || ROOM - 1, || panic!("laid without room")), Turn::Same);
-            let next = b.deadline().unwrap();
+            let next = b.deadline(false, now).unwrap();
             assert_eq!(b.turn(false, next - 1, never, || panic!("laid")), Turn::Same, "before its time");
             pauses.push((next - now) / 1_000_000);
             now = next;
@@ -113,9 +115,9 @@ mod tests {
         assert_eq!(b.turn(false, now, || ROOM, || false), Turn::Same);
         assert!(b.used());
         b.eased(now + 1);
-        assert_eq!(b.deadline(), Some(now + 1), "news is looked at at once");
+        assert_eq!(b.deadline(false, now), Some(now + 1), "news is looked at at once");
         assert_eq!(b.turn(false, now + 1, || ROOM, || true), Turn::Back);
-        assert!(!b.used() && b.deadline().is_none());
+        assert!(!b.used() && b.deadline(true, now + 1).is_none());
         assert_eq!(b.turn(true, now + 2, never, || panic!("laid")), Turn::Same);
     }
 
@@ -145,6 +147,6 @@ mod tests {
     fn news_changes_nothing_while_there_is_one() {
         let mut b = Ballast::new(true, 0);
         b.eased(5);
-        assert!(!b.used() && b.deadline().is_none());
+        assert!(!b.used() && b.deadline(true, 5).is_none());
     }
 }

@@ -72,6 +72,7 @@ mirrors:
   - "tools/interactive/nora-size.exp (EXTINCTION: only -- the terminal's answer to the editor's question for its size, and keys held down)"
   - "tools/interactive/nora-tile.exp (EXTINCTION: only -- the editor in a tile that is resized)"
   - "tools/interactive/tile-follow.exp (EXTINCTION: only -- prowl and quarry in a tile that is resized, and behind the shell)"
+  - "tools/interactive/ls-halcyon-ballast.exp (EXTINCTION: only -- a graphical session whose memory account has a limit)"
   - "tools/interactive/ls-halcyon-relief.exp (EXTINCTION: only -- a graphical session whose memory account has a limit)"
   - "tools/interactive/ls-halcyon-footprint.exp (EXTINCTION: only -- what a session takes over a long run)"
   - "tools/interactive/ls-halcyon-under-pressure.exp (EXTINCTION: only -- a compositor's restart and the trusted path with little memory)"

@@ -13,6 +13,10 @@
 // live, and a reservation dlmalloc emptied through its release. The times are
 // the cost of giving memory back eagerly: the churn of a heap that swings past
 // dlmalloc's trim threshold, beside one that stays under it.
+//
+// The last legs run this program again in an account with a limit
+// (SHARED-MEMORY-ACCOUNTING 21): what the heap gives out there can be written to, and
+// what it cannot have is null.
 
 #![no_std]
 #![no_main]
@@ -24,9 +28,16 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::vec::Vec;
+use core::hint::black_box;
 use core::ptr::{read_volatile, write_volatile};
+use libthyla_rs::account::{
+    AccountQuery3, ACCOUNT_CLASSES, ACCOUNT_LIMIT_NONE, ACCOUNT_SELF, CLASS_ALLOC,
+};
 use libthyla_rs::alloc as heap;
+use libthyla_rs::process::Command;
 use libthyla_rs::time::monotonic_ns;
+use libthyla_rs::{env, memory};
+use libthyla_rs::{t_account_child, t_account_query3_of, t_account_set_limits};
 use libthyla_rs::{t_close, t_getpid, t_open, t_putstr, t_read, T_OREAD, T_WALK_OPEN_FROM_ROOT};
 
 const PAGE: usize = 4096;
@@ -141,6 +152,12 @@ fn field(buf: &[u8], key: &[u8]) -> Option<u64> {
 // the page tables and the file pages of this program's own image, which move
 // with where things landed and what the code touched, not with the heap.
 fn census() -> Option<u64> {
+    let (pages, tables, file) = status()?;
+    pages.checked_sub(tables)?.checked_sub(file)
+}
+
+// `pages`, `tables` and `file` of /proc/<pid>/status.
+fn status() -> Option<(u64, u64, u64)> {
     let pid = unsafe { t_getpid() };
     if pid <= 0 {
         return None;
@@ -188,7 +205,7 @@ fn census() -> Option<u64> {
     let pages = field(&buf[..total], b"pages:")?;
     let tables = field(&buf[..total], b"tables:")?;
     let file = field(&buf[..total], b"file:")?;
-    pages.checked_sub(tables)?.checked_sub(file)
+    Some((pages, tables, file))
 }
 
 struct Rng(u64);
@@ -331,7 +348,7 @@ fn small_blocks(rng: &mut Rng) -> bool {
         good = false;
     }
     good &= sentinel.intact("small-blocks-sentinel");
-    time("small-alloc-and-touch", t1 - t0, rise, "(allocated, then faulted in)");
+    time("small-alloc-and-touch", t1 - t0, rise, "(allocated, then touched)");
     time("small-free", t3 - t2, high.saturating_sub(after), "(freed, trimmed and decommitted)");
     good
 }
@@ -424,7 +441,7 @@ fn large_block() -> bool {
         good = fail("large-block-small-intact");
     }
     unsafe { dealloc(small, layout(KIB)) };
-    time("large-touch", t1 - t0, (LARGE / PAGE) as u64, "(reserved, then faulted in)");
+    time("large-touch", t1 - t0, (LARGE / PAGE) as u64, "(committed, then touched)");
     time("large-free", t3 - t2, high.saturating_sub(after), "(detached)");
     good
 }
@@ -483,13 +500,13 @@ fn reservation_switch() -> bool {
 }
 
 /// The eager release's cost: a heap that swings 4 MiB past its trim threshold
-/// decommits and re-faults every cycle; one that swings 1.5 MiB never trims.
+/// decommits and commits again every cycle; one that swings 1.5 MiB never trims.
 fn churn() -> bool {
     const BLOCK: usize = 64 * KIB;
     const CYCLES: u64 = 16;
     let mut good = true;
     for (what, blocks, per) in [
-        ("churn-4mib", 64usize, "per cycle (decommitted and faulted in again)"),
+        ("churn-4mib", 64usize, "per cycle (decommitted and committed again)"),
         ("churn-1.5mib", 24usize, "per cycle (kept, under the trim threshold)"),
     ] {
         let mut v: Vec<usize> = Vec::with_capacity(blocks);
@@ -524,8 +541,190 @@ fn churn() -> bool {
     good
 }
 
+/// The limit of the programs below, and the ballast one of them lays.
+const LIMIT: u64 = 24 * MIB as u64;
+const BALLAST: usize = MIB;
+/// What the stack is committed for, and how deep the calls then go.
+const AHEAD: usize = 512 * KIB;
+const DEEP: usize = 400 * KIB;
+
+/// The bytes this program's account has left.
+fn room() -> Option<u64> {
+    let mut q = AccountQuery3::default();
+    (t_account_query3_of(ACCOUNT_SELF, 0, &mut q) == 0).then(|| q.room[CLASS_ALLOC as usize])
+}
+
+/// Allocate and write until every size is refused, or until `enough`. Says how many of the three sizes
+/// were refused. A block that the heap gives out and has not paid for ends the program here.
+fn fill(v: &mut Vec<(usize, usize)>, enough: impl Fn() -> bool) -> u64 {
+    let mut refused = 0;
+    for size in [300 * KIB, 64 * KIB, 4 * KIB] {
+        while v.len() < v.capacity() && !enough() {
+            let p = unsafe { alloc(layout(size)) };
+            if p.is_null() {
+                refused += 1;
+                break;
+            }
+            unsafe { touch(p, size, v.len() as u8) };
+            v.push((p as usize, size));
+        }
+    }
+    refused
+}
+
+fn give_back(v: &mut Vec<(usize, usize)>) -> bool {
+    let mut whole = true;
+    for (i, &(p, size)) in v.iter().enumerate() {
+        whole &= unsafe { intact(p as *mut u8, size, i as u8) };
+        unsafe { dealloc(p as *mut u8, layout(size)) };
+    }
+    v.clear();
+    heap::trim();
+    whole
+}
+
+/// `heap-probe refused`: the heap at a limit.
+fn refused() -> bool {
+    let mut v: Vec<(usize, usize)> = Vec::with_capacity(1024);
+    heap::trim();
+    let (Some(room0), held) = (room(), heap::footprint()) else {
+        return fail("limit-room");
+    };
+    // More than there is, at once: nothing changes.
+    let much = room0 as usize + MIB;
+    if !unsafe { alloc(layout(much)) }.is_null() {
+        return fail("limit-refuses-a-large-block");
+    }
+    let mut w: Vec<u8> = Vec::new();
+    if w.try_reserve_exact(much).is_ok() {
+        return fail("limit-try-reserve");
+    }
+    if room() != Some(room0) || heap::footprint() != held {
+        return fail("limit-refusal-leaves-no-trace");
+    }
+    ok("limit-refuses-a-large-block", (much / PAGE) as u64, "asked for, none taken");
+
+    // All of it, a block at a time.
+    let n = fill(&mut v, || false);
+    let took: usize = v.iter().map(|b| b.1).sum();
+    let mut good = fail_unless("limit-fill-is-refused", n, 3);
+    good &= at_least("limit-fill", took as u64, room0 / 10 * 9);
+    good &= at_most("limit-fill-leaves", room().unwrap_or(u64::MAX), 128 * KIB as u64);
+    if memory::commit_stack(4 * MIB) {
+        good = fail("limit-commit-stack-is-refused");
+    }
+    if !give_back(&mut v) {
+        good = fail("limit-fill-intact");
+    }
+    if good {
+        ok("limit-fill", (took / PAGE) as u64, "given out and written to, then null");
+    }
+
+    // With a ballast the first refusal is the program's to hear of, not the allocation's.
+    if !heap::lay_ballast(BALLAST) || heap::ballast() != BALLAST {
+        return fail("ballast-laid");
+    }
+    let n = fill(&mut v, || heap::ballast() == 0);
+    good &= fail_unless("ballast-spares-the-allocation", n, 0);
+    good &= at_most("ballast-used", heap::ballast() as u64, 0);
+    if heap::lay_ballast(BALLAST) || heap::ballast() != 0 {
+        good = fail("ballast-refused-without-room");
+    }
+    let more = v.len();
+    good &= fail_unless("ballast-only-once", fill(&mut v, || false), 3);
+    good &= at_least("ballast-is-the-heaps", (v.len() - more) as u64, 1);
+    if !give_back(&mut v) {
+        good = fail("ballast-intact");
+    }
+    if !heap::lay_ballast(BALLAST) || heap::ballast() != BALLAST {
+        good = fail("ballast-laid-again");
+    }
+    if good {
+        ok("ballast", (BALLAST / PAGE) as u64, "used at the limit and laid again");
+    }
+    good
+}
+
+fn fail_unless(leg: &str, got: u64, want: u64) -> bool {
+    got == want || fail_num(leg, got, "==", want)
+}
+
+#[inline(never)]
+fn go_down(bytes: usize) -> usize {
+    let mut frame = [0u8; PAGE];
+    let p = black_box(frame.as_mut_ptr());
+    unsafe { write_volatile(p, 1) };
+    let below = if bytes > PAGE { go_down(bytes - PAGE) } else { 0 };
+    below + unsafe { read_volatile(p) } as usize
+}
+
+/// `heap-probe deep`: with nothing left for anybody, the calls go down a stack that was committed,
+/// and all of the program is there. `heap-probe deep-bare` is the control: it has asked
+/// for nothing, so it ends on the way.
+fn deep(asked: bool) -> bool {
+    let mut v: Vec<(usize, usize)> = Vec::with_capacity(1024);
+    if asked {
+        if !memory::commit_stack(AHEAD) {
+            return fail("stack-commit");
+        }
+        memory::read_image();
+        let Some((_, _, file)) = status() else {
+            return fail("census-readable");
+        };
+        if !at_least("image-is-there", file, memory::image_len().div_ceil(PAGE) as u64) {
+            return false;
+        }
+    }
+    if !fail_unless("stack-fill-is-refused", fill(&mut v, || false), 3) {
+        return false;
+    }
+    let went = go_down(DEEP);
+    if !at_least("stack-depth", went as u64, (DEEP / PAGE) as u64) {
+        return false;
+    }
+    if asked {
+        ok("stack-and-image", went as u64, "of stack at the limit, committed before");
+    }
+    give_back(&mut v)
+}
+
+/// This program again in an account of its own with a limit. A touch that the limit refuses ends it
+/// with status 1; one that failed a leg says so with 2.
+fn under_a_limit() -> bool {
+    let mut good = true;
+    for (mode, want) in [("refused", 0), ("deep", 0), ("deep-bare", 1)] {
+        let mut made = 0u64;
+        let h = t_account_child(ACCOUNT_SELF, 0, &mut made);
+        if h < 0 {
+            return fail("limit-account");
+        }
+        let mut limit = [ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES];
+        limit[CLASS_ALLOC as usize] = LIMIT;
+        let set = t_account_set_limits(h as i32, made, &limit);
+        let ended = Command::new("/bin/heap-probe").arg(mode).account(h as u32, made).spawn().and_then(|mut c| c.wait());
+        let _ = unsafe { t_close(h) };
+        let code = ended.ok().and_then(|s| s.code()).unwrap_or(-1);
+        if set != 0 || code != want {
+            good = fail_num(mode, code as u64, "==", want as u64);
+        }
+    }
+    if good {
+        ok("under-a-limit", LIMIT / PAGE as u64, "of limit: refused, deep, and the control that ends");
+    }
+    good
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    if let Some(mode) = env::args().nth(1) {
+        let good = match mode {
+            b"refused" => refused(),
+            b"deep" => deep(true),
+            b"deep-bare" => deep(false),
+            _ => false,
+        };
+        return if good { 0 } else { 2 };
+    }
     // The census is read once before any baseline, so the stack pages a read
     // needs are resident already.
     if census().is_none() {
@@ -538,6 +737,7 @@ pub extern "C" fn rs_main() -> i64 {
     good &= large_block();
     good &= reservation_switch();
     good &= churn();
+    good &= under_a_limit();
     if !good {
         return 1;
     }

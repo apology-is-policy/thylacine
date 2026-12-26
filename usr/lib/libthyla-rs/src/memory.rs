@@ -1,0 +1,88 @@
+//! Memory of the program that no allocation asks for, had before it is needed: a touch that a limit
+//! refuses ends the program (ARCH 6.5 "Commit"). A program that has to live at its limit calls these
+//! while there is room, and lays a ballast for its heap ([`crate::alloc::lay_ballast`]).
+
+use core::hint::black_box;
+use core::ptr::{addr_of, read_volatile};
+
+use crate::{stack_base, stack_size, t_burrow_commit};
+
+const PAGE: usize = 4096;
+
+extern "C" {
+    // usr/scripts/aarch64-userspace.ld: from the first byte of .text to the end of .rodata.
+    static __thyla_image_start: u8;
+    static __thyla_image_end: u8;
+}
+
+/// The pages that hold `below` bytes under `sp` and `sp` itself, not deeper than the stack reaches:
+/// first address and length. None when `sp` is on another stack than the one at `base`.
+fn stack_range(base: usize, size: usize, sp: usize, below: usize) -> Option<(usize, usize)> {
+    if base == 0 || sp < base || sp - base >= size {
+        return None;
+    }
+    let from = sp.saturating_sub(below).max(base) & !(PAGE - 1);
+    Some((from, (sp & !(PAGE - 1)) + PAGE - from))
+}
+
+/// Commit the next `below` bytes of the initial thread's stack, for that thread to call. True: calls
+/// may go so much deeper, now and later, and no page of it is refused. False when there is no room for them,
+/// and on the stack of a peer thread, whose creator owns it.
+#[inline(never)]
+pub fn commit_stack(below: usize) -> bool {
+    let here = 0u8;
+    let sp = black_box(addr_of!(here)) as usize;
+    match stack_range(stack_base(), stack_size(), sp, below) {
+        Some((from, len)) => unsafe { t_burrow_commit(from as u64, len as u64) == 0 },
+        None => false,
+    }
+}
+
+fn image() -> (usize, usize) {
+    (addr_of!(__thyla_image_start) as usize, addr_of!(__thyla_image_end) as usize)
+}
+
+/// Bytes of the program's code and constants.
+pub fn image_len() -> usize {
+    let (start, end) = image();
+    end - start
+}
+
+/// Read each page of the program's code and constants once. They are a file's, which nobody can commit, and
+/// a page that a running program maps stays: after this no call into code that has not run yet needs memory.
+/// The reads need up to [`image_len`] bytes and a few page tables, and are refused as any touch is, so
+/// the caller looks for the room first.
+pub fn read_image() {
+    let (start, end) = image();
+    for page in (start..end).step_by(PAGE) {
+        black_box(unsafe { read_volatile(page as *const u8) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: usize = 0x7f80_0000;
+    const SIZE: usize = 8 << 20;
+
+    #[test]
+    fn a_stack_is_committed_down_from_where_it_is_and_not_past_its_end() {
+        let sp = BASE + (3 << 20) + 0x123;
+        let (from, len) = stack_range(BASE, SIZE, sp, 1 << 20).unwrap();
+        assert_eq!(from, BASE + (2 << 20), "the page that holds the last of the bytes asked for");
+        assert_eq!(from + len, BASE + (3 << 20) + PAGE, "with the page that sp is in");
+        assert_eq!(stack_range(BASE, SIZE, BASE + 0x1800, 1 << 20), Some((BASE, 0x2000)), "what is left of it");
+        assert_eq!(stack_range(BASE, SIZE, sp, 0), Some((BASE + (3 << 20), PAGE)));
+        assert_eq!(stack_range(BASE, SIZE, sp, usize::MAX), Some((BASE, (3 << 20) + PAGE)));
+    }
+
+    #[test]
+    fn another_stack_is_left_alone() {
+        assert_eq!(stack_range(0, 0, BASE + 64, 4096), None, "no exec said where the stack is");
+        assert_eq!(stack_range(BASE, SIZE, BASE - 1, 4096), None, "a stack that lies below");
+        assert_eq!(stack_range(BASE, SIZE, BASE + SIZE, 4096), None, "a peer thread's, above");
+        let last = BASE + SIZE - 1;
+        assert_eq!(stack_range(BASE, SIZE, last, 0), Some((BASE + SIZE - PAGE, PAGE)));
+    }
+}

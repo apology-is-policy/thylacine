@@ -35,7 +35,7 @@ use libthyla_rs::account::{
     VOUCHER_CREATE,
 };
 use libthyla_rs::process::{Child, Command, Stdio};
-use libthyla_rs::time::{sleep, Duration};
+use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
     t_account, t_account_child, t_account_query, t_account_query_of, t_account_set_limits,
     t_burrow_attach, t_burrow_attach_lazy, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
@@ -876,6 +876,33 @@ fn say_memory(mode: &str) -> i64 {
     0
 }
 
+// `talk N`: lines for N seconds, about 2,000 each second and none like another, from memory it has before it
+// says the first: a terminal's history grows by them while this program needs nothing more.
+fn talk_mode(secs: u64) -> i64 {
+    let mut line = *b"talk 000000000 the quick brown fox jumps over the lazy dog and does it once more\n";
+    let end = monotonic_ns().saturating_add(secs.saturating_mul(1_000_000_000));
+    let mut n = 0u64;
+    while monotonic_ns() < end {
+        for _ in 0..20 {
+            n += 1;
+            let mut v = n;
+            for d in line[5..14].iter_mut().rev() {
+                *d = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+            let mut rest = &line[..];
+            while !rest.is_empty() {
+                match unsafe { t_write(1, rest.as_ptr(), rest.len()) } {
+                    n if n > 0 => rest = &rest[n as usize..],
+                    _ => return 1, // nobody reads any more
+                }
+            }
+        }
+        let _ = sleep(Duration::from_millis(10));
+    }
+    0
+}
+
 // `capacity-probe hold <N> [<S>]`: N MiB of its own and N more set aside at the root file system's
 // connection, which every session shares, for S seconds or until something ends it. It looks at its
 // bytes each second and ends before only if one is another.
@@ -1548,6 +1575,9 @@ pub extern "C" fn rs_main() -> i64 {
             (Some(mib), Some(secs)) => hold_mode(mib, secs),
             _ => 35,
         };
+    }
+    if mode == Some(&b"talk"[..]) {
+        return args.next().and_then(parse_num).map_or(36, talk_mode);
     }
     if mode == Some(&b"account-wait"[..]) {
         return account_wait_mode();

@@ -31,6 +31,9 @@ PHDRS {
 SECTIONS {
     . = 0x400000;
 
+    /* What libthyla-rs's memory::read_image() reads; in a program only if it is asked for. */
+    PROVIDE(__thyla_image_start = .);
+
     .text : ALIGN(4096) {
         *(.text._start)
         *(.text .text.*)
@@ -39,6 +42,8 @@ SECTIONS {
     .rodata : ALIGN(16) {
         *(.rodata .rodata.*)
     } :text
+
+    PROVIDE(__thyla_image_end = .);
 
     . = ALIGN(4096);
 

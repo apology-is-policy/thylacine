@@ -65,9 +65,9 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**819 owned · 35 unowned · 854 files (95% owned) · ~13502 unswept lines.**
+**819 owned · 36 unowned · 855 files (95% owned) · ~13592 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **108 files, ~56079 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **108 files, ~56326 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
@@ -75,9 +75,9 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56079 li
 | usr/pouch-hello | 30 | 13 | 1917 |
 | usr/ports | 19 | 5 | 1864 |
 | kernel | 214 | 10 | 1243 |
+| usr/libthyla-rs | 39 | 2 | 284 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
-| usr/libthyla-rs | 39 | 1 | 196 |
-| usr/halcyond | 48 | 1 | 150 |
+| usr/halcyond | 48 | 1 | 152 |
 | usr/lib | 139 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | usr/tapestryd | 20 | 1 | 2 |
@@ -149,12 +149,13 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56079 li
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |
 | usr/ports/gnumake/generated/glob.h | 163 |
 | kernel/cpio.c | 154 |
-| usr/halcyond/src/ballast.rs | 150 |
+| usr/halcyond/src/ballast.rs | 152 |
 | usr/pouch-hello/pouch-hello-reentry.c | 133 |
 | usr/pouch-hello/pouch-hello-mallocng-torture.c | 126 |
 | kernel/include/thylacine/9p_transport_mq.h | 105 |
 | kernel/include/thylacine/9p_transport_loopback.h | 102 |
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
+| usr/lib/libthyla-rs/src/memory.rs | 88 |
 | kernel/include/thylacine/9p_spoor_transport.h | 87 |
 | usr/pouch-hello/pouch-hello-getrandom.c | 79 |
 | kernel/include/thylacine/vdso.h | 73 |

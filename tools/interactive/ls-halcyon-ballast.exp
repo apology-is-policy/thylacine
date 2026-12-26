@@ -1,0 +1,134 @@
+#!/usr/bin/expect -f
+# A graphical session at the limit of its memory account, reached by what others and its own terminals
+# take (SHARED-MEMORY-ACCOUNTING 21). Its heap is refused, uses the ballast, and the session goes on: it stops the
+# histories, says so, and lays another ballast once there is room.
+#
+# `capacity-probe under` runs the session in an account of its own and sets the limit by lines typed there, as
+# in ls-halcyon-relief. In a terminal `capacity-probe talk` prints 2,000 lines a second and asks for no memory,
+# so it is the session's history that grows.
+#
+#   used:   the limit comes down to what is taken. The history wants its next piece, is refused, and the
+#           ballast goes. Without one the session ends here.
+#   told:   the user is told that memory is short.
+#   deeper: still at the limit, the help card, another scale, the picker, a new terminal and another
+#           workspace are asked for. Each runs code that has not run yet. They may be refused; the session
+#           stands, and the terminal goes on printing.
+#   back:   with the limit gone there is a ballast again within seconds, a terminal opens, and a command in
+#           it runs.
+#   again:  the limit comes down a second time, and it is all the same.
+#
+# Needs an image with the Instrument profile, whose login starts the shell:
+# THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci.
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+source [file join [file dirname [info script]] under-limit.tcl]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+# Until the session says `want`. One pattern for all that may come before it, for the first of several that matches
+# anywhere eats the lines before it.
+proc says {where secs want} {
+    set line ""
+    while {![string match $want $line]} {
+        lc_within $secs {
+            -re {EXTINCTION:|capacity-probe: under ended[^\r\n]*[\r\n]|halcyond: [^\r\n]*[\r\n]} {
+                set line [string trim $expect_out(0,string)]
+                if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
+                if {[string match "capacity-probe:*" $line]} { lc_fail "$where: the session is gone, $line" }
+                if {[string match "halcyond: session logout*" $line]} { lc_fail "$where: $line" }
+            }
+            timeout { lc_fail "$where: not said within $secs s: $want" }
+            eof { lc_fail "EOF: $where" }
+        }
+    }
+    return $line
+}
+
+# The limit comes down to what is taken, and the ballast goes. Each time the limit is set the caches may have
+# given something back since, so it is set until the word comes.
+proc used {where} {
+    set seen 0
+    for {set i 0} {$i < 12 && !$seen} {incr i} {
+        room 0
+        set still 0
+        while {!$seen && !$still} {
+            lc_within 5 {
+                -re {EXTINCTION:|capacity-probe: under ended[^\r\n]*[\r\n]|halcyond: the ballast is used[^\r\n]*[\r\n]} {
+                    set line [string trim $expect_out(0,string)]
+                    if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
+                    if {[string match "capacity-probe:*" $line]} { lc_fail "$where: the session is gone, $line" }
+                    set seen 1
+                }
+                timeout { set still 1 }
+                eof { lc_fail "EOF: $where" }
+            }
+        }
+    }
+    if {!$seen} { lc_fail "$where: nothing of the heap was refused, so this shows nothing" }
+    lc_step "$where: $line, after $i settings of the limit"
+}
+
+# Nothing ends for `secs` seconds.
+proc stands {where secs} {
+    lc_within $secs {
+        -re {EXTINCTION:|capacity-probe: under ended[^\r\n]*[\r\n]|halcyond: session logout[^\r\n]*[\r\n]} {
+            set line [string trim $expect_out(0,string)]
+            if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
+            lc_fail "$where: the session is gone, $line"
+        }
+        timeout {}
+        eof { lc_fail "EOF: $where" }
+    }
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+instrument_or_skip
+set one [session_under_a_limit]
+key "meta_l+2"
+after 1000
+key "meta_l+n"
+set two [terminal "the terminal that prints"]
+after 1500
+typed "/bin/capacity-probe talk 600\n"
+after 3000
+
+used "the first time"
+says "the first time" 10 "halcyond: status notice \"Memory is short; history stops growing until some is free\"*"
+lc_pass "at its limit the session lives on its ballast and tells the user"
+
+foreach chord {meta_l+slash esc meta_l+equal meta_l+0 meta_l+t esc meta_l+n meta_l+3 meta_l+2 meta_l+f meta_l+f} {
+    key $chord
+    stands "$chord at the limit" 1
+}
+stands "after the chords" 5
+lc_pass "help, scale, picker, a new terminal and other workspaces at the limit: the session stands"
+
+room all
+says "the limit gone" 10 "halcyond: the ballast is back*"
+key "meta_l+4"
+after 1000
+key "meta_l+n"
+set four [terminal "a terminal after the shortage"]
+after 1500
+typed "capacity-probe session\n"
+lc_within 20 {
+    -re {EXTINCTION:|capacity-probe: (under ended|FAIL|session account=)[^\r\n]*[\r\n]} {
+        set line [string trim $expect_out(0,string)]
+        if {![string match "capacity-probe: session account=*" $line]} { lc_fail "a command after the shortage: $line" }
+    }
+    timeout { lc_fail "a command after the shortage gives no answer" }
+    eof { lc_fail "EOF at a command after the shortage" }
+}
+lc_pass "with the limit gone there is a ballast again, and a new terminal works"
+
+after 11000
+key "meta_l+2"
+used "the second time"
+says "the second time" 10 "halcyond: status notice \"Memory is short;*"
+room all
+says "the limit gone again" 10 "halcyond: the ballast is back*"
+stands "at the end" 3
+lc_pass "the same a second time"
+lc_quit
+exit 0
