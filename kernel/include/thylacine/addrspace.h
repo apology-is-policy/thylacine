@@ -64,6 +64,7 @@
 
 #include <thylacine/caps.h>      // caps_t
 #include <thylacine/page.h>      // paddr_t
+#include <thylacine/poll.h>      // struct poll_waiter_list
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
@@ -71,6 +72,7 @@ struct Vma;
 struct KeyedVma;
 struct vma_gone;
 struct Burrow;
+struct Thread;
 
 struct AddrSpace {
     // Total lifetime references, including kernel descriptor pins. Accessed
@@ -218,16 +220,77 @@ struct AddrSpace {
     // The unmaps that have pages to give back still (struct vma_gone, on the stacks of the
     // calls), under lock. Their mappings are in no list above. A fork finishes them first.
     struct vma_gone *leaving;
+
+    // The thread whose fork copies this space, or NULL: from the first piece of the copy to
+    // the last the space stands still (addrspace_lock_change). Under lock.
+    struct Thread *copying;
+
+    // Threads in a stretch that no copy may begin in (addrspace_hold_copies), and those that
+    // wait for this one's end (addrspace_await_copy). Under lock.
+    u32            copy_holds;
+
+    // Who waits for the copy to end. Registered under lock.
+    struct poll_waiter_list copy_waiters;
+
+    // The forks that are to copy this space (struct copy_turn, on the stacks of the calls), in
+    // the order they asked. The first copies it, or is the next that may. Under lock.
+    struct copy_turn *copy_turns;
+
+    // No copy begins before this time (addrspace_rest_from_copies). Under lock.
+    u64            copy_rest_until;
 };
 
-_Static_assert(sizeof(struct AddrSpace) == 128,
-               "AddrSpace is 128 bytes: ref+lock (8) + pgtable_root (8) + "
+_Static_assert(sizeof(struct AddrSpace) == 176,
+               "AddrSpace is 176 bytes: ref+lock (8) + pgtable_root (8) + "
                "context_id (8) + vmas (8) + the three I-32 u32 axes + "
                "page_budget + page_peak + pgtable_pages + file_pages + "
                "guards_ever (32) + id (8) + caps_ever (8) + owners + "
                "private_rings (8) + paid_burrows (8) + family (8) + "
-               "shared_maps + quiesced (8) + keyed (8) + leaving (8). "
+               "shared_maps + quiesced (8) + keyed (8) + leaving (8) + "
+               "copying (8) + copy_holds (8) + copy_waiters (16) + "
+               "copy_turns (8) + copy_rest_until (8). "
                "Growth is fine -- this assert is a drift alarm, not an ABI.");
+
+// A fork copies a space in pieces, with the lock and the CPU given away between them, and
+// from the first to the last nothing that it copies may change (ARCH 6.5; specs/fork_copy.tla). So
+// whoever changes the mappings, their pages or what they are to the fork takes the lock here
+// and not with spin_lock: it waits, asleep, until no copy runs. False: the thread is to
+// die, and does not hold the lock. No other spin lock may be held. A store to a page that
+// the copy has not reached is not stopped, and the child will have it.
+//
+// What only looks, or only moves the counters, needs none of this. vma.c and burrow.c check
+// every change (addrspace_check_change).
+bool addrspace_lock_change(struct AddrSpace *as);
+
+// The wait itself, for one that found `copying` set under a lock it took to look. The lock was
+// free meanwhile, so all it knew is to be looked at anew. The answer is the same. No other copy
+// begins before this thread has had the lock, unless it was stopped while it waited.
+bool addrspace_await_copy(struct AddrSpace *as);
+
+// Lock held, by a page fault that waited so and has its page in. The instruction that faulted
+// has still to run, and may need a second page; a fork that began at once could take the page
+// back first, every time. So the next one begins after a moment in which the thread can run.
+void addrspace_rest_from_copies(struct AddrSpace *as);
+
+// The same for a change that must be made even by a thread that is to die: no death ends the
+// wait (Thread.death_held).
+void addrspace_lock_to_finish(struct AddrSpace *as);
+
+// Between these two no copy of `as` begins, and none runs. For a stretch whose change, or
+// whose access to the space's memory, cannot wait where it is made: an exiting thread's store
+// to its thread-id word (ARCH 7.3.1), the frame of a note, and the close of a file that unmaps.
+// Short, and without a wait of its own, for the forks of every Proc on the space wait for its
+// end. The first may wait; no lock may be held.
+void addrspace_hold_copies(struct AddrSpace *as);
+// The same without the wait, for a caller that holds another lock. False, and nothing is held
+// off: a copy runs, and is to be waited for with that lock let go, by the third. That one holds
+// copies off from the moment the copy has ended, or nothing if it is false: the thread is to die.
+bool addrspace_try_hold_copies(struct AddrSpace *as);
+bool addrspace_wait_hold_copies(struct AddrSpace *as);
+void addrspace_let_copies(struct AddrSpace *as);
+
+// Extinct if a copy runs and it is not the caller's. Caller holds the lock.
+void addrspace_check_change(const struct AddrSpace *as);
 
 // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): the record of a share family, the
 // address spaces a chain of forks joined through shared anonymous memory --
@@ -364,7 +427,7 @@ void addrspace_destroy(struct AddrSpace *as);
 //
 // WHAT EACH VMA BECOMES
 //
-//   BURROW_TYPE_ANON_LAZY  the Burrow is CLONED (burrow_clone_cow) and BOTH VMAs
+//   BURROW_TYPE_ANON_LAZY  the Burrow is CLONED (burrow_clone_empty) and BOTH VMAs
 //                          are flagged VMA_FLAG_COW. Read-only lazy VMAs are
 //                          cloned too rather than shared: a write can never reach
 //                          them, so sharing would be safe, but cloning keeps the
@@ -416,9 +479,11 @@ void addrspace_destroy(struct AddrSpace *as);
 // PTE into a page the child now shares -- silent cross-address-space corruption,
 // the I-44 violation this whole arc exists to prevent.
 //
-// LOCKING: takes src->lock across the entire walk -- a peer thread of the forking
-// Proc may be faulting, and the write-protect pass plus the share must not
-// interleave with it.
+// LOCKING: takes src->lock, and lets it go after every SCHED_LOOP_STRIDE mappings and
+// pages. The source stands still meanwhile (addrspace_lock_change): a peer thread that
+// faults, or would change the mappings, sleeps until the copy has ended. So the child has
+// the parent's memory as it was at one instant, the end of the copy. The thread sleeps
+// first, if need be, until nothing of the source's is leaving and nobody holds copies off.
 //
 // The CHILD's counters are guarded by UNREACHABILITY, not by its lock (L-7 F3
 // corrected this paragraph, which used to claim vma_insert_in took dst->lock --
@@ -443,6 +508,13 @@ void addrspace_destroy(struct AddrSpace *as);
 // fork and the break, in the safe direction: the fork fails up front rather than
 // the break OOMing later, when there is nowhere good to put the failure.
 struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt);
+
+#ifdef KERNEL_TESTS
+// Called between two pieces of a copy, with no lock held. NULL takes it out.
+void addrspace_copy_hook_for_test(void (*hook)(struct AddrSpace *src));
+// The forks that wait for this space, and the one that copies it.
+u32  addrspace_turns_for_test(struct AddrSpace *as);
+#endif // KERNEL_TESTS
 
 // Total lifetime references, including kernel pins. 0 for NULL. Diagnostic
 // only: process-sharing and device-quiescence predicates use owner_count.
@@ -472,6 +544,7 @@ bool addrspace_charge_pages(struct AddrSpace *as, u32 npages, bool exempt);
 void addrspace_uncharge_pages(struct AddrSpace *as, u32 npages);
 bool addrspace_charge_vma(struct AddrSpace *as, bool exempt);
 void addrspace_uncharge_vma(struct AddrSpace *as);
+void addrspace_uncharge_vmas(struct AddrSpace *as, u32 n);      // the same for n of them
 bool addrspace_charge_shared_map(struct AddrSpace *as, u32 npages, bool exempt);
 // The same axis for a waterhole's mapping, whose total must also fit the space's own
 // page budget: a sharer pays for the other pages of the axis, and for these there may

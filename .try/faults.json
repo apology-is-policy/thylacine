@@ -1,0 +1,160 @@
+{
+"m_pair_a": [
+"kernel/test/test_retain.c",
+[
+[
+"void test_retain_siblings_pay_once_above(void) {\n",
+"static void pair_once(u32 round) {\n"
+],
+[
+"    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n",
+"    const u64 from = timer_now_ns();\n    u32 at[4] = { 0, 0, 0, 0 };\n    bool late = false;\n    while (!(g_pair_exited[0] && g_pair_exited[1]) && timer_now_ns() - from < 30000000000ull) {\n        if (!late && timer_now_ns() - from > 2000000000ull) {\n            late = true;\n            at[0] = g_pair_at[0]; at[1] = g_pair_at[1];\n            for (const u64 a = timer_now_ns(); timer_now_ns() - a < 100000000ull; ) sched();\n            at[2] = g_pair_at[0]; at[3] = g_pair_at[1];\n        }\n        sched();\n    }\n    uart_puts(\"\\n[measure] pair round \"); uart_putdec(round);\n    uart_puts(\" ms \"); uart_putdec((timer_now_ns() - from) / 1000000ull);\n    uart_puts(\" met \"); uart_putdec(g_pair_met[0] + g_pair_met[1]);\n    uart_puts(late ? \" LATE at 2 s: \" : \" in time \"); \n    for (u32 i = 0; i < 4u; i++) { uart_putdec(at[i]); uart_puts(\" \"); }\n    uart_puts(g_pair_error[0] ? g_pair_error[0] : \"-\"); uart_puts(\" \"); uart_puts(g_pair_error[1] ? g_pair_error[1] : \"-\"); uart_puts(\"\\n\");\n    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n"
+],
+[
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\n",
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\nvoid test_retain_siblings_pay_once_above(void) { for (u32 i = 0; i < 10u; i++) pair_once(i); }\n"
+]
+],
+"retain.siblings_pay_once_above"
+],
+"m_pair_b": [
+"kernel/test/test_retain.c",
+[
+[
+"void test_retain_siblings_pay_once_above(void) {\n",
+"static void pair_once(u32 round) {\n"
+],
+[
+"    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n",
+"    const u64 from = timer_now_ns();\n    u32 at[4] = { 0, 0, 0, 0 };\n    bool late = false;\n    while (!(g_pair_exited[0] && g_pair_exited[1]) && timer_now_ns() - from < 30000000000ull) {\n        if (!late && timer_now_ns() - from > 2000000000ull) {\n            late = true;\n            at[0] = g_pair_at[0]; at[1] = g_pair_at[1];\n            for (const u64 a = timer_now_ns(); timer_now_ns() - a < 100000000ull; ) sched();\n            at[2] = g_pair_at[0]; at[3] = g_pair_at[1];\n        }\n        sched();\n    }\n    uart_puts(\"\\n[measure] pair round \"); uart_putdec(round);\n    uart_puts(\" ms \"); uart_putdec((timer_now_ns() - from) / 1000000ull);\n    uart_puts(\" met \"); uart_putdec(g_pair_met[0] + g_pair_met[1]);\n    uart_puts(late ? \" LATE at 2 s: \" : \" in time \"); \n    for (u32 i = 0; i < 4u; i++) { uart_putdec(at[i]); uart_puts(\" \"); }\n    uart_puts(g_pair_error[0] ? g_pair_error[0] : \"-\"); uart_puts(\" \"); uart_puts(g_pair_error[1] ? g_pair_error[1] : \"-\"); uart_puts(\"\\n\");\n    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n"
+],
+[
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\n",
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\nvoid test_retain_siblings_pay_once_above(void) { for (u32 i = 0; i < 10u; i++) pair_once(i); }\n"
+]
+],
+"retain.siblings_pay_once_above"
+],
+"m_pair_c": [
+"kernel/test/test_retain.c",
+[
+[
+"void test_retain_siblings_pay_once_above(void) {\n",
+"static void pair_once(u32 round) {\n"
+],
+[
+"    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n",
+"    const u64 from = timer_now_ns();\n    u32 at[4] = { 0, 0, 0, 0 };\n    bool late = false;\n    while (!(g_pair_exited[0] && g_pair_exited[1]) && timer_now_ns() - from < 30000000000ull) {\n        if (!late && timer_now_ns() - from > 2000000000ull) {\n            late = true;\n            at[0] = g_pair_at[0]; at[1] = g_pair_at[1];\n            for (const u64 a = timer_now_ns(); timer_now_ns() - a < 100000000ull; ) sched();\n            at[2] = g_pair_at[0]; at[3] = g_pair_at[1];\n        }\n        sched();\n    }\n    uart_puts(\"\\n[measure] pair round \"); uart_putdec(round);\n    uart_puts(\" ms \"); uart_putdec((timer_now_ns() - from) / 1000000ull);\n    uart_puts(\" met \"); uart_putdec(g_pair_met[0] + g_pair_met[1]);\n    uart_puts(late ? \" LATE at 2 s: \" : \" in time \"); \n    for (u32 i = 0; i < 4u; i++) { uart_putdec(at[i]); uart_puts(\" \"); }\n    uart_puts(g_pair_error[0] ? g_pair_error[0] : \"-\"); uart_puts(\" \"); uart_puts(g_pair_error[1] ? g_pair_error[1] : \"-\"); uart_puts(\"\\n\");\n    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n"
+],
+[
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\n",
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\nvoid test_retain_siblings_pay_once_above(void) { for (u32 i = 0; i < 10u; i++) pair_once(i); }\n"
+]
+],
+"retain.siblings_pay_once_above"
+],
+"m_pair_d": [
+"kernel/test/test_retain.c",
+[
+[
+"void test_retain_siblings_pay_once_above(void) {\n",
+"static void pair_once(u32 round) {\n"
+],
+[
+"    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n",
+"    const u64 from = timer_now_ns();\n    u32 at[4] = { 0, 0, 0, 0 };\n    bool late = false;\n    while (!(g_pair_exited[0] && g_pair_exited[1]) && timer_now_ns() - from < 30000000000ull) {\n        if (!late && timer_now_ns() - from > 2000000000ull) {\n            late = true;\n            at[0] = g_pair_at[0]; at[1] = g_pair_at[1];\n            for (const u64 a = timer_now_ns(); timer_now_ns() - a < 100000000ull; ) sched();\n            at[2] = g_pair_at[0]; at[3] = g_pair_at[1];\n        }\n        sched();\n    }\n    uart_puts(\"\\n[measure] pair round \"); uart_putdec(round);\n    uart_puts(\" ms \"); uart_putdec((timer_now_ns() - from) / 1000000ull);\n    uart_puts(\" met \"); uart_putdec(g_pair_met[0] + g_pair_met[1]);\n    uart_puts(late ? \" LATE at 2 s: \" : \" in time \"); \n    for (u32 i = 0; i < 4u; i++) { uart_putdec(at[i]); uart_puts(\" \"); }\n    uart_puts(g_pair_error[0] ? g_pair_error[0] : \"-\"); uart_puts(\" \"); uart_puts(g_pair_error[1] ? g_pair_error[1] : \"-\"); uart_puts(\"\\n\");\n    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n"
+],
+[
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\n",
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\nvoid test_retain_siblings_pay_once_above(void) { for (u32 i = 0; i < 10u; i++) pair_once(i); }\n"
+]
+],
+"retain.siblings_pay_once_above"
+],
+"m_pair_e": [
+"kernel/test/test_retain.c",
+[
+[
+"void test_retain_siblings_pay_once_above(void) {\n",
+"static void pair_once(u32 round) {\n"
+],
+[
+"    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n",
+"    const u64 from = timer_now_ns();\n    u32 at[4] = { 0, 0, 0, 0 };\n    bool late = false;\n    while (!(g_pair_exited[0] && g_pair_exited[1]) && timer_now_ns() - from < 30000000000ull) {\n        if (!late && timer_now_ns() - from > 2000000000ull) {\n            late = true;\n            at[0] = g_pair_at[0]; at[1] = g_pair_at[1];\n            for (const u64 a = timer_now_ns(); timer_now_ns() - a < 100000000ull; ) sched();\n            at[2] = g_pair_at[0]; at[3] = g_pair_at[1];\n        }\n        sched();\n    }\n    uart_puts(\"\\n[measure] pair round \"); uart_putdec(round);\n    uart_puts(\" ms \"); uart_putdec((timer_now_ns() - from) / 1000000ull);\n    uart_puts(\" met \"); uart_putdec(g_pair_met[0] + g_pair_met[1]);\n    uart_puts(late ? \" LATE at 2 s: \" : \" in time \"); \n    for (u32 i = 0; i < 4u; i++) { uart_putdec(at[i]); uart_puts(\" \"); }\n    uart_puts(g_pair_error[0] ? g_pair_error[0] : \"-\"); uart_puts(\" \"); uart_puts(g_pair_error[1] ? g_pair_error[1] : \"-\"); uart_puts(\"\\n\");\n    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n"
+],
+[
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\n",
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\nvoid test_retain_siblings_pay_once_above(void) { for (u32 i = 0; i < 10u; i++) pair_once(i); }\n"
+]
+],
+"retain.siblings_pay_once_above"
+],
+"m_pair_f": [
+"kernel/test/test_retain.c",
+[
+[
+"void test_retain_siblings_pay_once_above(void) {\n",
+"static void pair_once(u32 round) {\n"
+],
+[
+"    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n",
+"    const u64 from = timer_now_ns();\n    u32 at[4] = { 0, 0, 0, 0 };\n    bool late = false;\n    while (!(g_pair_exited[0] && g_pair_exited[1]) && timer_now_ns() - from < 30000000000ull) {\n        if (!late && timer_now_ns() - from > 2000000000ull) {\n            late = true;\n            at[0] = g_pair_at[0]; at[1] = g_pair_at[1];\n            for (const u64 a = timer_now_ns(); timer_now_ns() - a < 100000000ull; ) sched();\n            at[2] = g_pair_at[0]; at[3] = g_pair_at[1];\n        }\n        sched();\n    }\n    uart_puts(\"\\n[measure] pair round \"); uart_putdec(round);\n    uart_puts(\" ms \"); uart_putdec((timer_now_ns() - from) / 1000000ull);\n    uart_puts(\" met \"); uart_putdec(g_pair_met[0] + g_pair_met[1]);\n    uart_puts(late ? \" LATE at 2 s: \" : \" in time \"); \n    for (u32 i = 0; i < 4u; i++) { uart_putdec(at[i]); uart_puts(\" \"); }\n    uart_puts(g_pair_error[0] ? g_pair_error[0] : \"-\"); uart_puts(\" \"); uart_puts(g_pair_error[1] ? g_pair_error[1] : \"-\"); uart_puts(\"\\n\");\n    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n"
+],
+[
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\n",
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\nvoid test_retain_siblings_pay_once_above(void) { for (u32 i = 0; i < 10u; i++) pair_once(i); }\n"
+]
+],
+"retain.siblings_pay_once_above"
+],
+"m_pair_g": [
+"kernel/test/test_retain.c",
+[
+[
+"void test_retain_siblings_pay_once_above(void) {\n",
+"static void pair_once(u32 round) {\n"
+],
+[
+"    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n",
+"    const u64 from = timer_now_ns();\n    u32 at[4] = { 0, 0, 0, 0 };\n    bool late = false;\n    while (!(g_pair_exited[0] && g_pair_exited[1]) && timer_now_ns() - from < 30000000000ull) {\n        if (!late && timer_now_ns() - from > 2000000000ull) {\n            late = true;\n            at[0] = g_pair_at[0]; at[1] = g_pair_at[1];\n            for (const u64 a = timer_now_ns(); timer_now_ns() - a < 100000000ull; ) sched();\n            at[2] = g_pair_at[0]; at[3] = g_pair_at[1];\n        }\n        sched();\n    }\n    uart_puts(\"\\n[measure] pair round \"); uart_putdec(round);\n    uart_puts(\" ms \"); uart_putdec((timer_now_ns() - from) / 1000000ull);\n    uart_puts(\" met \"); uart_putdec(g_pair_met[0] + g_pair_met[1]);\n    uart_puts(late ? \" LATE at 2 s: \" : \" in time \"); \n    for (u32 i = 0; i < 4u; i++) { uart_putdec(at[i]); uart_puts(\" \"); }\n    uart_puts(g_pair_error[0] ? g_pair_error[0] : \"-\"); uart_puts(\" \"); uart_puts(g_pair_error[1] ? g_pair_error[1] : \"-\"); uart_puts(\"\\n\");\n    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n"
+],
+[
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\n",
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\nvoid test_retain_siblings_pay_once_above(void) { for (u32 i = 0; i < 10u; i++) pair_once(i); }\n"
+]
+],
+"retain.siblings_pay_once_above"
+],
+"m_pair_h": [
+"kernel/test/test_retain.c",
+[
+[
+"void test_retain_siblings_pay_once_above(void) {\n",
+"static void pair_once(u32 round) {\n"
+],
+[
+"    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n",
+"    const u64 from = timer_now_ns();\n    u32 at[4] = { 0, 0, 0, 0 };\n    bool late = false;\n    while (!(g_pair_exited[0] && g_pair_exited[1]) && timer_now_ns() - from < 30000000000ull) {\n        if (!late && timer_now_ns() - from > 2000000000ull) {\n            late = true;\n            at[0] = g_pair_at[0]; at[1] = g_pair_at[1];\n            for (const u64 a = timer_now_ns(); timer_now_ns() - a < 100000000ull; ) sched();\n            at[2] = g_pair_at[0]; at[3] = g_pair_at[1];\n        }\n        sched();\n    }\n    uart_puts(\"\\n[measure] pair round \"); uart_putdec(round);\n    uart_puts(\" ms \"); uart_putdec((timer_now_ns() - from) / 1000000ull);\n    uart_puts(\" met \"); uart_putdec(g_pair_met[0] + g_pair_met[1]);\n    uart_puts(late ? \" LATE at 2 s: \" : \" in time \"); \n    for (u32 i = 0; i < 4u; i++) { uart_putdec(at[i]); uart_puts(\" \"); }\n    uart_puts(g_pair_error[0] ? g_pair_error[0] : \"-\"); uart_puts(\" \"); uart_puts(g_pair_error[1] ? g_pair_error[1] : \"-\"); uart_puts(\"\\n\");\n    bool joined = true;\n    for (u32 i = 0; i < PAIR; i++)\n        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;\n"
+],
+[
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\n",
+"    account_unref(g_pair_a[1]);\n    account_unref(p);\n    TEST_ASSERT(test_retained_same(&was), \"no record or account is left and every pair closed\");\n}\nvoid test_retain_siblings_pay_once_above(void) { for (u32 i = 0; i < 10u; i++) pair_once(i); }\n"
+]
+],
+"retain.siblings_pay_once_above"
+],
+"t_children_apart": [
+"kernel/test/test_proc_pgtable.c",
+[
+[
+"    while (!ttbr0_test_both() && timer_now_ns() < until) sched();\n    exits(ttbr0_test_both() ? \"ok\" : \"alone\");\n",
+"    (void)until;\n    (void)ttbr0_test_both();\n    exits(\"ok\");\n"
+],
+[
+"    int pid1 = rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)1);\n",
+"    for (const u64 end = timer_now_ns() + 50000000ull; timer_now_ns() < end; ) sched();\n    int pid1 = rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)1);\n"
+]
+],
+"proc.ttbr0_swap_smoke"
+]
+}
