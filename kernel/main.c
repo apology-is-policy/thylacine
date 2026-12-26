@@ -807,6 +807,9 @@ void boot_main(void) {
         struct Thread *console_mgr = thread_create(kproc(), console_mgr_main);
         if (!console_mgr) extinction("boot_main: console_mgr alloc failed");
         ready(console_mgr);
+        struct Thread *cons_held = thread_create(kproc(), cons_held_main);
+        if (!cons_held) extinction("boot_main: cons_held alloc failed");
+        ready(cons_held);
     }
     // Tells whoever polls an account that a level of memory pressure has changed. Asleep until one
     // that somebody looked at does.
