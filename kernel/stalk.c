@@ -2179,6 +2179,10 @@ restart:
         // into). Fail-closed if the Dev cannot vouch for the metadata.
         // (`per_component` is the pounce's walk_attrs-unsupported fall-through.)
 per_component:
+        // What a walk can do without gives way to what it cannot: a link's buffers, a
+        // large union's members.
+        stalk_run_free(run);
+        run = NULL;
         pounce_skip_one = false;   // D-1: the protected component reached the
                                    // per-component arm; pouncing may resume on
                                    // the components that follow it
@@ -2439,6 +2443,8 @@ per_component:
     // mount point's OWN identity so SYS_MOUNT's MREPL re-keys the same
     // underlying point even when it already hosts a mount. On failure the quarry
     // is still owned -> the fail path clunks it.
+    stalk_run_free(run);
+    run = NULL;
     if (amode != STALK_MOUNT) {
         // UM: is the quarry a UNION mount point (>= 2 grafted members)?
         bool is_union = false;

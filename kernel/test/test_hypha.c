@@ -1499,7 +1499,9 @@ static void hv_child(void *arg) {
 
 static void hv_expect(bool native) {
     g_hv_native = native;
-    TEST_ASSERT(hs_run(hv_child), "the child ran its calls");
+    const bool ran = hs_run(hv_child);
+    g_hv_native = false;               // the tests after this one make Linux calls
+    TEST_ASSERT(ran, "the child ran its calls");
     TEST_EXPECT_EQ(g_hs[0], (s64)3000, "writev of three entries");
     TEST_EXPECT_EQ(g_hs[1], (s64)3000, "is one message");
     TEST_EXPECT_EQ(g_hs[2], (s64)1, "of all their bytes in order");
