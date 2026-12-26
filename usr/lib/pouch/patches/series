@@ -249,3 +249,5 @@
 0086-pouch-sigttin.patch
 # 0087: a wait of select, pselect or ppoll is as long as it was told, and not 24.8 days at most.
 0087-pouch-long-waits.patch
+# 0091: a wait until a time of day looks at the clock once a minute, since a step of the clock ends no wait.
+0091-pouch-wall-clock-waits.patch
