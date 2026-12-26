@@ -1,17 +1,17 @@
 //! Boxed "card" output for the presentation tools: a titled `boxd` box around a
 //! set of rows. Each row carries its PLAIN text (which sizes the box) and its
 //! COLORED text (which prints), per boxd's compute-on-plain / color-at-emit
-//! rule. Backend-gated -- it writes to stdout. The net tools use it for netstat's
+//! rule. Backend-gated -- it writes to stdout's sink. The net tools use it for netstat's
 //! connection table and the nslookup / ping / dial / bench result cards, so every
 //! framed result shares one look with `ls -l`.
 
 use crate::{boxd, color, palette};
 use alloc::format;
 use alloc::string::String;
+use core::fmt::Write;
 use libthyla_rs::err::Result;
 use libthyla_rs::fs::File;
-use libthyla_rs::io::{self, Read};
-use libthyla_rs::println;
+use libthyla_rs::io::{OutSink, Read};
 use libthyla_rs::time::Duration;
 
 /// One card row. `plain` and `colored` are the same text; `colored` adds the
@@ -30,31 +30,31 @@ impl Row {
 /// Emit a DIM-bordered box titled `title` (with an optional top-right `right`
 /// label) around `rows`. Borders match `ls -l`'s furniture; the row content
 /// carries its own color.
-pub fn card(title: &str, right: &str, rows: &[Row], on: bool) {
+pub fn card(out: &mut OutSink, title: &str, right: &str, rows: &[Row], on: bool) {
     let content_w = rows.iter().map(|r| r.plain.chars().count()).max().unwrap_or(0);
     let total = boxd::fit(content_w, title, right, "");
     let dim = color::col(palette::DIM, on);
     let rst = color::reset(on);
 
-    println!("{}{}{}", dim, boxd::top(total, title, right), rst);
+    let _ = writeln!(out, "{}{}{}", dim, boxd::top(total, title, right), rst);
     for r in rows {
         let pad = boxd::pad(total, r.plain.chars().count());
         let spaces: String = core::iter::repeat_n(' ', pad).collect();
         // │ {colored}{pad} │  -- the borders DIM, the content's own color intact.
-        println!("{}{}{} {}{} {}{}{}", dim, boxd::V, rst, r.colored, spaces, dim, boxd::V, rst);
+        let _ = writeln!(out, "{}{}{} {}{} {}{}{}", dim, boxd::V, rst, r.colored, spaces, dim, boxd::V, rst);
     }
-    println!("{}{}{}", dim, boxd::bottom(total, ""), rst);
+    let _ = writeln!(out, "{}{}{}", dim, boxd::bottom(total, ""), rst);
 }
 
-/// A file's bytes to stdout as they come. The error is the file's; a write that
-/// fails is the program's to say as it ends (`io::out_status`).
-pub fn show(path: &str) -> Result<()> {
+/// Pass what is in `path` on to stdout's sink as it is. An error is one of the
+/// file's: whether stdout took it is the sink's to say.
+pub fn pour(out: &mut OutSink, path: &str) -> Result<()> {
     let mut f = File::open(path)?;
     let mut buf = [0u8; 4096];
     loop {
         match f.read(&mut buf)? {
             0 => return Ok(()),
-            n => io::out(&buf[..n]),
+            n => out.put(&buf[..n]),
         }
     }
 }
@@ -83,5 +83,5 @@ pub fn rate_card(title: &str, label: &str, bytes: u64, dt: Duration, on: bool) {
             format!("{}{}.{:02} MB/s{}", grn, mbps_x100 / 100, mbps_x100 % 100, rst),
         ),
     ];
-    card(title, "", &rows, on);
+    card(&mut OutSink::new(), title, "", &rows, on);
 }

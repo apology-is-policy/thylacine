@@ -6,7 +6,8 @@ usage: pack-guest.py [--developer] <build directory> <output directory>
        pack-guest.py --check <output directory> [<text>...]
 
   manifest   what the files are called, how long they are, and where in them their bytes belong
-  data       those bytes, one run after another
+  data       those bytes, one run after another; the manifest ends with their number and their SHA-256, by which
+             the app knows whether a system it finds was made from this guest
 
 A pool is a file of many gigabytes with little in it. A bundle's signature is made over every byte a
 file seems to have, the empty ones too, and so is each check of it; packed, it is made over what is
@@ -20,7 +21,8 @@ encrypted, so nothing here can look for them, and what the bake wrote down is as
 which says that such an image is meant, it is refused. The pool, the kernel and the ramfs can be of three builds, so each
 has to say for itself that it is for people (tools/build-config.sh, bc_say_whom), and neither the accounts' public password
 nor the test levers' own words may be in the ramfs, nor a file that tools/people-image.list does not let in. Beside
-what is packed a file says whom it is for.
+what is packed a file says whom it is for (`for`), and one which commit of this repository and of Stratum's it was made
+from (`from`), for a release to name.
 --check refuses a guest that is not for people in so many words, and one that has the accounts' public
 password or a test lever in it, a ramfs with another file than the list has, or one of the texts (the builder's home)."""
 import hashlib
@@ -79,12 +81,13 @@ def runs(fd, size):
     return found
 
 
-def copy(fd, at, length, out):
+def copy(fd, at, length, out, digest):
     while length:
         part = os.pread(fd, min(1 << 20, length), at)
         if not part:
             die("a file became shorter while it was read")
         out.write(part)
+        digest.update(part)
         at += len(part)
         length -= len(part)
 
@@ -118,11 +121,25 @@ def for_people(path):
     """Whether the build that made this file said that it is for people, and of these bytes."""
     try:
         with open(path + ".for", "rb") as f:
-            said = f.read()
+            said = f.readline()
         with open(path, "rb") as f:
             return said == b"people " + hashlib.sha256(f.read()).hexdigest().encode() + b"\n"
     except FileNotFoundError:
         return False
+
+
+def sources(build):
+    """What the kernel, the ramfs and the pool say that they were made from, by repository, in lines."""
+    said = {name: set() for name in ("thylacine", "stratum")}
+    for path, between in ("kernel/thylacine.bin.for", " "), ("ramfs.cpio.for", " "), (CONTENTS, "="):
+        try:
+            with open(os.path.join(build, path)) as f:
+                lines = dict(line.rstrip("\n").split(between, 1) for line in f if between in line)
+        except FileNotFoundError:
+            lines = {}
+        for name, found in said.items():
+            found.add(lines.get(name) or "none")
+    return "".join(f"{name} {found.pop() if len(found) == 1 else 'several'}\n" for name, found in said.items())
 
 
 def only_listed(ramfs):
@@ -145,7 +162,7 @@ def take_out(out, name, path):
             elif words[0] == "run":
                 if mine:
                     f.seek(int(words[1]))
-                    copy(data.fileno(), at, int(words[2]), f)
+                    copy(data.fileno(), at, int(words[2]), f, hashlib.sha256())
                 at += int(words[2])
 
 
@@ -205,11 +222,14 @@ def main():
     os.makedirs(out, exist_ok=False)
     with open(os.path.join(out, MARK), "w") as f:
         f.write(DEVELOPER if developer else PEOPLE)
+    with open(os.path.join(out, "from"), "w") as f:
+        f.write(sources(build))
     disk = os.path.join(out, "disk.img")
     size = os.path.getsize(os.path.join(build, "disk.img"))
     subprocess.run([sys.executable, "-B", MKDISK, disk, str(size)], check=True, stdout=subprocess.DEVNULL)
     lines = ["thylacine guest 1"]
     total = 0
+    digest = hashlib.sha256()
     with open(os.path.join(out, "data"), "wb") as data:
         for name, source in FILES:
             fd = os.open(disk if name == "disk.img" else os.path.join(build, source), os.O_RDONLY)
@@ -218,11 +238,11 @@ def main():
             lines.append(f"file {name} {size} {len(found)}")
             for at, length in found:
                 lines.append(f"run {at} {length}")
-                copy(fd, at, length, data)
+                copy(fd, at, length, data, digest)
                 total += length
             os.close(fd)
     os.remove(disk)
-    lines.append(f"end {total}")
+    lines.append(f"end {total} {digest.hexdigest()}")
     with open(os.path.join(out, "manifest"), "w", encoding="ascii") as f:
         f.write("\n".join(lines) + "\n")
     print(f"==> the guest: {total >> 20} MiB in {out}")

@@ -2,18 +2,14 @@
 // trailing newline unless -n. Bytes pass through verbatim (no backslash
 // escapes -- that is `echo -e`, a bash extension out of scope here).
 //
-// All of it leaves in one write, as in Plan 9: a control file takes each write
-// for a command, so `echo close 10 > ctl` must not arrive in pieces. A write
-// that fails is said, and the status is 1.
+// A line leaves in one write, its newline with it: a control file takes each
+// write as a command of its own, and `echo add 10.0.0.5 24 > ctl` is one.
 
 #![no_std]
 #![no_main]
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
-
-extern crate alloc;
-use alloc::vec::Vec;
 
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::io::OutSink;
@@ -48,23 +44,19 @@ fn run(args: Args) -> i64 {
         idx += 1;
     }
 
-    let mut line = Vec::new();
+    let mut out = OutSink::new();
     let mut first = true;
     while let Some(a) = args.get(idx) {
         if !first {
-            line.push(b' ');
+            out.put(b" ");
         }
-        line.extend_from_slice(a);
+        out.put(a);
         first = false;
         idx += 1;
     }
-    if newline {
-        line.push(b'\n');
-    }
 
-    let mut out = OutSink::new();
-    if !line.is_empty() {
-        out.put_whole(&line);
+    if newline {
+        out.put(b"\n");
     }
     out.finish("echo", 0)
 }

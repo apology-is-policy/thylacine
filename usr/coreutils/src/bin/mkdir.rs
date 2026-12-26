@@ -8,6 +8,7 @@
 #![no_main]
 
 extern crate alloc;
+use core::fmt::Write;
 use alloc::string::String;
 
 #[global_allocator]
@@ -15,11 +16,12 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::{Error, Result};
-use libthyla_rs::{eprintln, fs, println};
+use libthyla_rs::io::OutSink;
+use libthyla_rs::{eprintln, fs};
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    libthyla_rs::io::out_status("mkdir", run(env::args()), 1)
+    run(env::args())
 }
 
 const USAGE: &str = "\
@@ -64,6 +66,7 @@ fn run(args: Args) -> i64 {
         }
     }
 
+    let mut out = OutSink::new();
     let mut had = false;
     let mut status = 0;
     let mut i = idx;
@@ -79,12 +82,12 @@ fn run(args: Args) -> i64 {
             }
         };
         let r = if parents {
-            mkdir_p(path, verbose)
+            mkdir_p(path, verbose.then_some(&mut out))
         } else {
             match fs::create_dir(path) {
                 Ok(()) => {
                     if verbose {
-                        println!("mkdir: created directory '{}'", path);
+                        let _ = writeln!(out, "mkdir: created directory '{}'", path);
                     }
                     Ok(())
                 }
@@ -100,7 +103,7 @@ fn run(args: Args) -> i64 {
         eprintln!("mkdir: missing operand");
         return 1;
     }
-    status
+    out.finish("mkdir", status)
 }
 
 // `mkdir -p`: create each ancestor then the leaf, treating an already-present
@@ -108,7 +111,7 @@ fn run(args: Args) -> i64 {
 // (LS-4) so the ancestor loop walks the real absolute chain; pre-LS-4 this
 // short-circuited a relative path into a single create_dir, so `mkdir -p a/b`
 // silently failed for the form every interactive user types (RW-9 R4-F4).
-fn mkdir_p(path: &str, verbose: bool) -> Result<()> {
+fn mkdir_p(path: &str, mut told: Option<&mut OutSink>) -> Result<()> {
     let joined;
     let abs = if path.starts_with('/') {
         path
@@ -128,8 +131,8 @@ fn mkdir_p(path: &str, verbose: bool) -> Result<()> {
             // -v reports only the components actually created (not the
             // ones that already existed -- matches GNU mkdir -pv).
             Ok(()) => {
-                if verbose {
-                    println!("mkdir: created directory '{}'", acc);
+                if let Some(out) = told.as_deref_mut() {
+                    let _ = writeln!(out, "mkdir: created directory '{}'", acc);
                 }
             }
             Err(Error::Exists) => {}

@@ -16,6 +16,7 @@
 #![no_main]
 
 extern crate alloc;
+use core::fmt::Write;
 use alloc::format;
 
 #[global_allocator]
@@ -24,15 +25,15 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use coreutils::color::{self, ColorMode};
 use coreutils::{palette, ui};
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::io;
+use libthyla_rs::io::OutSink;
 use libthyla_rs::net::{self, IcmpSocket};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::time::{self, Duration, Instant};
-use libthyla_rs::{eprintln, println};
+use libthyla_rs::eprintln;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    libthyla_rs::io::out_status("ping", run(env::args()), 1)
+    run(env::args())
 }
 
 const USAGE: &str = "\
@@ -134,7 +135,8 @@ fn run(args: Args) -> i64 {
     };
     let ready_raw = ready.as_raw_fd();
 
-    println!("{}PING{} {}{} ({}){}: {} data bytes", dim, rst, gold, host, ip, rst, PAYLOAD_LEN);
+    let mut out = OutSink::new();
+    let _ = writeln!(out, "{}PING{} {}{} ({}){}: {} data bytes", dim, rst, gold, host, ip, rst, PAYLOAD_LEN);
 
     let mut payload = [0u8; PAYLOAD_LEN];
     for (k, b) in payload.iter_mut().enumerate() {
@@ -164,20 +166,23 @@ fn run(args: Args) -> i64 {
                 Ok(k) => {
                     let rtt = t0.elapsed();
                     received += 1;
-                    println!(
+                    let _ = writeln!(
+                        out,
                         "{} bytes from {}{}{}: icmp_seq={} time={}{}{}",
                         k, gold, ip, rst, seq, grn, FmtMs(rtt), rst
                     );
                 }
-                Err(_) => println!("{}Request timeout for icmp_seq {}{}", emb, seq, rst),
+                Err(_) => {
+                    let _ = writeln!(out, "{}Request timeout for icmp_seq {}{}", emb, seq, rst);
+                }
             }
         } else {
-            println!("{}Request timeout for icmp_seq {}{}", emb, seq, rst);
+            let _ = writeln!(out, "{}Request timeout for icmp_seq {}{}", emb, seq, rst);
         }
 
         seq += 1;
-        if io::out_failed() {
-            break;
+        if out.failed() {
+            break; // nobody reads the answers: ask for no more
         }
         if seq < count {
             let _ = time::sleep(Duration::from_secs(1));
@@ -201,14 +206,10 @@ fn run(args: Args) -> i64 {
             gold, sent, rst, gold, received, rst, loss_color, loss, rst
         ),
     );
-    ui::card("ping statistics", host, &[row], on);
+    ui::card(&mut out, "ping statistics", host, &[row], on);
 
     // Exit 0 if any reply arrived (the host is reachable), 1 otherwise.
-    if received > 0 {
-        0
-    } else {
-        1
-    }
+    out.finish("ping", if received > 0 { 0 } else { 1 })
 }
 
 /// Format a `Duration` as `X.YYY ms` (the ping convention); sub-millisecond RTTs

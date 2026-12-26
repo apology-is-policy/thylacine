@@ -127,10 +127,10 @@ fn run(args: Args) -> i64 {
         }
     }
 
-    if !had {
-        settle("stdin", emit(&mut io::stdin(), n, bytes), &mut status);
+    if !had && !settle("stdin", emit(&mut io::stdin(), n, bytes), &mut status) {
+        return status;
     }
-    status
+    coreutils::usage::close_stdout("head", status)
 }
 
 /// The line naming each input when there are several, with a blank line

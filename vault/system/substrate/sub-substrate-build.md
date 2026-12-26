@@ -288,8 +288,9 @@ names (accounts, tests, development levers, private interfaces, the console rend
 line on, the bundle that can carry the builder's token, and what the list below leaves out) and changes nothing for the caller. `bc_export` refuses
 it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
 `owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
-Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest: the
-three can be of three builds, and `pack-guest.py` asks each. `configs/people.config` is the image that is given away.
+Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest, and the
+commits of this repository and of Stratum's that it is made of (`bc_sources`; the pool's record ends with them): the three can
+be of three builds, and `pack-guest.py` asks each. `configs/people.config` is the image that is given away.
 
 **What an image for people holds is written out** (vote M139). `tools/people-image.list` has a line for each program of the
 ramfs and each path of the pool, `in` or `out`; the longest name that fits counts, and a pattern stands only in `out`.
@@ -699,7 +700,8 @@ two hand lists it replaced (round 1 F4) would have let a new checker join no
 build. `tools/test-host-boundaries.sh` runs every checker clean and under each
 mutant it declares (50 legs in 35 s when it landed), deriving the set the same way
 and the mutants from each driver's `--help`; a checker that declares no mutant
-fails it. A `--logs` driver runs its own `--mutants` as one leg, and one with no
+fails it. A long list of mutants is several jobs of the eight that run at once, so that
+one checker does not decide by itself how long the gate takes. A `--logs` driver runs its own `--mutants` as one leg, and one with no
 mutant flag must run them every time: it prints a PASS line per case, the control
 included, so a clean log with fewer than two fails it. A planted `VIV_NATIVE_CEILING` 132 stops the build at the check,
 naming the pin. Moving patch 0057's getppid number stops it there too, since

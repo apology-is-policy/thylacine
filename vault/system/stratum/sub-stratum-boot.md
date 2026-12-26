@@ -18,7 +18,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Session factory handoff
 
@@ -714,6 +714,9 @@ The capability grant is where the hardware-authority chain starts: joey
 holds `CAP_HW_CREATE` and confers it on exactly one child. `CAP_CSPRNG_READ`
 is needed because libsodium's `sodium_init` reaches `getrandom` before the
 mount can proceed.
+
+`coreutil-smoke` gets `SPAWN_PERM_MAY_POST_SERVICE` and no capability: it posts one
+file server of its own, whose file refuses what is written to it.
 
 `SPAWN_PERM_MAY_POST_SERVICE` is a *per-bit* delegation, distinct from
 console trust: it lets stratumd `bind()` onto `/srv/stratum-fs` and confers

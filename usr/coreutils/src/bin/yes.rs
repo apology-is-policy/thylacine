@@ -1,8 +1,9 @@
 // yes [STRING...] -- repeatedly print a line until the write fails.
 //
 // Prints the operands joined by spaces (or "y" if none) followed by a
-// newline, forever. Terminates when stdout's write errors: with 0 when the pipe's
-// reader has closed it, else (fd 1 unwired, a full device) with 1, and says so.
+// newline, forever. Terminates when stdout's write errors -- e.g. the pipe
+// reader closed (BrokenPipe), or fd 1 is unwired, in which case it exits
+// immediately rather than spinning.
 
 #![no_std]
 #![no_main]

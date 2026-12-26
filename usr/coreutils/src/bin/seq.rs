@@ -10,6 +10,7 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
+extern crate alloc;
 use core::fmt::Write;
 
 use libthyla_rs::env::{self, Args};
@@ -77,7 +78,7 @@ fn run(args: Args) -> i64 {
         if (incr > 0 && i > last) || (incr < 0 && i < last) {
             break;
         }
-        let _ = write!(out, "{}\n", i);
+        let _ = writeln!(out, "{}", i);
         // A dead stdout (`seq N | head -1`) stops the generator instead of
         // spinning a failing write per remaining value -- the EPIPE pipe-note
         // never terminates a non-reading native Proc (RW-9 R4-F3).

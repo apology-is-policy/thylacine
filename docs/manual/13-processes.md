@@ -44,7 +44,32 @@ test. Check the spelling of the name: `ut` looks for a name without a `/` in
 `/bin`, `/goroot/bin`, `/clade/bin`, `/viv/bin` and `/viv/abin`, in that order,
 and for a name with a `/` only where it points. When the program was to
 read or write a file with `<` or `>` and that file cannot be opened, the line
-names the file, the program does not run, and `$status` is 1.
+names the file and the reason, the program does not run, and `$status` is 1:
+
+```text
+ut: > /lib/notes: open failed: permission denied
+```
+
+### Know that the output was written
+
+A tool that cannot write its output, for example to a disk that is full, prints
+`write error` after its own name and fails:
+
+```text
+date: write error
+```
+
+`$status` is then 1, or 2 after `cmp` and `grep` and 125 after `env`. What
+follows an `&&` does not run. `cp`, `mv`, `rm` and `mkdir` with `-v` finish their
+work first. `ut` prints the line itself, `ut: write error: no space left`, for
+the output of a script and for a command that ended before `ut` closed the file.
+
+When the reader of a pipe ends early, as `head` does in `yes | head`, the tool
+before it ends without a message and has not failed. `nc` and `con` also send
+what they read. If the reader leaves before they have sent all of it, they print
+`the reader left before all input was sent` and `$status` is 1. They print
+`the connection broke off`, with the same status, when the other side resets the
+connection. What it had sent before is still printed.
 
 ### Stop a job and continue it
 

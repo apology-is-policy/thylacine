@@ -4,6 +4,7 @@ type: sub
 title: "The filters — thirty-six tools kept byte-clean by not linking the module"
 parent: moc-userspace-tools
 code:
+  - usr/coreutil-smoke/src/late.rs
   - usr/coreutil-smoke/src/main.rs
   - usr/coreutils/src/bin/aurora-push.rs
   - usr/coreutils/src/bin/basename.rs
@@ -73,19 +74,29 @@ with the status it had, so `yes | cut -c1 | head -1` ends and `cat big | head
 -1` stays clean under ut's pipefail. Any other failed write is reported on
 stderr as a write error (`cat`, `head` and `tail` add its cause) and exits one,
 and the tool stops there, since nothing more reaches stdout. A banner is
-written the way the payload is, so it fails the same way. Three kinds of tool
-differ. `tee` goes on copying its input to its files once stdout has failed,
-as POSIX has it, and stops early only when every file has failed too. It closes each file and
-looks at the answer, for a server may take the last bytes, and refuse them, only then.
-The one-shot tools (`basename`, `clear`, `cmp`, `cp`, `date`, `dirname`, `env`,
-`id`, `mkdir`, `mv`, `pwd`, `rm`, `uname`, `which`, `whoami`) print a bounded
-answer with `io::out` or `print!`, finish their work, and say a failed write as
-they end: `rs_main` passes the status through `io::out_status`
-([[sub-libthyla-rs]]), which gives 1, and for `cmp` 2 and for `env` 125, whose
-lower ones mean something else. The producers `seq` and `yes` write through
-`OutSink`, stop at the first failed write and end as the filters do. `--help` is
-written the same way in every tool (`usage::help_if_requested`); `cmp` and `grep`, whose
-1 is a verdict, say 2 when it could not be written (`usage::help_or`).
+written the way the payload is, so it fails the same way, and so does a
+`--help` text. **Lost output is no success, in every tool of the crate**: the
+one-shot tools (`echo`, `date`, `id` and their like) and the producers (`seq`,
+`yes`) say it as the filters do. The status is two for `cmp` and 125 for
+`env`, whose ones mean something else. Two kinds of tool go on when their
+stdout has failed, because printing is not their work. `tee` goes on copying its
+input to its files, as POSIX has it, and stops early only when every file has failed too.
+`cp`, `mv`, `rm` and `mkdir` under `-v` finish what they were asked to do and
+then say, once, that the telling was lost.
+
+**A close counts as a write.** The kernel gathers what is written to the
+system's own mount and sends it at the file's last close, so a full disk may
+refuse a short output only there (ARCH 21.11). Every tool closes its stdout at
+its end and asks (`OutSink::finish`, or `usage::close_stdout` where the tool
+writes for itself), and `tee` asks for each of its files too. Only the last
+descriptor hears the answer. ut lets go of a redirect's file as soon as the
+command has started, and says itself what a close of its own reports.
+`coreutil-smoke` is its own witness: it serves two files over a mount that
+gathers writes (`late.rs`), and the one refuses at the close what it took.
+
+`echo` hands its whole line to one write, newline included, so `echo a b >
+ctl` is one command to a control file and not three. The parsers behind the
+system's control files take a line with its newline.
 
 There is no shared argument parser — each tool reimplements its own flag
 loop against the runtime's argument iterator, which is why the flag
@@ -320,7 +331,10 @@ design.
 - **Every write goes through the failure path, framing included.** A banner
   written through the swallowing `print!` let `tail` go on to read an endless
   next input with no reader, and let a failed banner exit zero; the smoke
-  points `head` and `tail` at `/dev/full` to hold both.
+  points `head` and `tail` at `/dev/full` to hold both, and a table of the
+  one-shot tools and producers beside them. A host test
+  (`no_tool_prints_past_the_sink`, in [[sub-coreutils-lib]]'s `counting`)
+  reads the crate's sources and refuses the calls that drop a failed write.
 - **Within one device a move must stay a rename.** The copy fallback is taken only
   on EXDEV, where no rename was possible; taken for any other error, it would turn a
   refusal into a silent, non-atomic move.
@@ -373,7 +387,9 @@ report a symlink as a plain file even where the mode string shows `l`.
   `seq` feeding a filter whose output is dropped after two pipes' worth, which
   must then stop within 20 seconds, silent and with status zero, and the
   producer with it. A reader gone before the first write and a stdout on
-  `/dev/full` pin the banners. Every check feeds its tool's input as the pipe
+  `/dev/full` pin the banners, and `/dev/full` the tools that say one thing
+  (each on a pipe first). `ut-errors` has three network tools and the four `-v`
+  on `/dev/full`, `net-reset` has `nc` there and with a reader that leaves. Every check feeds its tool's input as the pipe
   takes it, reads its stdout and stderr as they come and kills a tool still
   running at the check's bound, so no tool can hold the boot; two checks hold
   the capture itself to that, with more than a pipe holds through `cat` and a
@@ -391,16 +407,6 @@ report a symlink as a plain file even where the mode string shows `l`.
   refusals (the same file through two shares, a service, a failed copy over an
   existing file) in a real guest, and `ls-3b` runs `mv` and `cp` within one
   device.
-
-- **`echo` makes one write of its whole line** (`OutSink::put_whole`), as Plan 9's does,
-  and exits one when that fails. A control file takes each write for a command. Until
-  2026-12-25 each word was a write of its own, so `echo close 10 > /dev/tapestry/layout` was three
-  bad commands and exited zero (S29-534).
-- **Until 2026-12-26 fourteen one-shot tools and two producers swallowed a failed
-  write** (`pwd > /dev/full` and `seq 3 > /dev/full` exited zero, S29-534).
-  `coreutil-smoke` asks eleven of them, `cmp`, `env` and a `--help`. The `-v`
-  lines of `cp`, `mkdir`, `mv` and `rm` are not asked: it runs where nothing can
-  be written. Those tools do their work whether or not a line was lost.
 
 - **`env` runs only a program the kernel loads.** The kernel execs a static
   ELF and nothing else; `ut` reads a script's `#!` line itself, but `env` does

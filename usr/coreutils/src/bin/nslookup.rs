@@ -23,11 +23,12 @@ use coreutils::color::{self, ColorMode};
 use coreutils::{palette, ui};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::eprintln;
+use libthyla_rs::io::OutSink;
 use libthyla_rs::net;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    libthyla_rs::io::out_status("nslookup", run(env::args()), 1)
+    run(env::args())
 }
 
 const USAGE: &str = "\
@@ -99,8 +100,9 @@ fn run(args: Args) -> i64 {
                     format!("{}Address:{} {}{}{}", dim, rst, gold, addr.ip(), rst),
                 ),
             ];
-            ui::card("lookup", "", &rows, on);
-            0
+            let mut out = OutSink::new();
+            ui::card(&mut out, "lookup", "", &rows, on);
+            out.finish("nslookup", 0)
         }
         Err(_) => {
             eprintln!("{}nslookup:{} can't resolve '{}'", emb, rst, host);

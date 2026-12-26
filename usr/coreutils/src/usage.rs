@@ -6,28 +6,28 @@
 
 use libthyla_rs::env::Args;
 use libthyla_rs::eprintln;
-use libthyla_rs::io::OutSink;
+use libthyla_rs::io::{self, OutSink};
 
 /// If any argument (before a `--` terminator) is `--help`, print `usage` to
-/// stdout and return the status -- the caller `return`s it. Position-independent.
+/// stdout and return the exit status -- the caller `return`s it: 0, or 1 when
+/// stdout did not take it. Position-independent.
 pub fn help_if_requested(args: Args, usage: &str) -> Option<i64> {
     help_or(args, usage, 1)
 }
 
-/// The same for a tool whose exit 1 is a verdict: help that could not be written
-/// is `failed`.
-pub fn help_or(args: Args, usage: &str, failed: i64) -> Option<i64> {
+/// The same for a tool whose status 1 is an answer: `trouble` when stdout did not
+/// take the help.
+pub fn help_or(args: Args, usage: &str, trouble: i64) -> Option<i64> {
     let mut i = 1;
     while let Some(a) = args.get_str(i) {
         if a == "--" {
             break;
         }
         if a == "--help" {
-            let prog = args.get_str(0).unwrap_or("help");
+            let prog = args.get_str(0).and_then(|p| p.rsplit('/').next()).unwrap_or("");
             let mut out = OutSink::new();
             out.put(usage.as_bytes());
-            let status = out.finish(prog.rsplit('/').next().unwrap_or(prog), 0);
-            return Some(if status == 0 { 0 } else { failed });
+            return Some(if out.finish(prog, 0) == 0 { 0 } else { trouble });
         }
         i += 1;
     }
@@ -46,4 +46,17 @@ pub fn die(prog: &str, msg: &str) -> i64 {
     eprintln!("{}: {}", prog, msg);
     hint(prog);
     2
+}
+
+/// The exit status of a tool that wrote to stdout itself, once all it wrote was
+/// taken: `status`, or 1 with a line when the close says that the last of it was
+/// not (`io::Stdout::close`). `OutSink::finish` does the same for the others.
+pub fn close_stdout(prog: &str, status: i64) -> i64 {
+    match io::stdout().close() {
+        Ok(()) => status,
+        Err(e) => {
+            eprintln!("{}: write error: {}", prog, e);
+            1
+        }
+    }
 }

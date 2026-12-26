@@ -6,6 +6,7 @@ use crate::interop::snarf::MemoryPasteboard;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const ME: u32 = 1000;
 
@@ -13,9 +14,11 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let d = std::env::temp_dir().join(format!("thylacine-tree-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let n = MADE.fetch_add(1, Ordering::Relaxed);
+        let d =
+            std::env::temp_dir().join(format!("thylacine-tree-{tag}-{}.{n}", std::process::id()));
+        fs::create_dir(&d).unwrap();
         Dir(d.canonicalize().unwrap())
     }
 }

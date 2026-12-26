@@ -12,7 +12,7 @@
 //   zero.write_consumes                 — writes return n
 //   full.attach_open_close              — lifecycle plumbing
 //   full.read_fills_zeroes              — Linux /dev/full read shape
-//   full.write_returns_minus1           — every write fails (-1)
+//   full.write_says_no_space            — every write fails (-T_E_NOSPC)
 //   random.read_serves_bytes            — a read once a strong source
 //                                          seeded the CSPRNG
 //   random.read_produces_nonzero_bytes  — ROADMAP §6.2 exit criterion
@@ -28,6 +28,7 @@
 #include "test.h"
 
 #include <thylacine/dev.h>
+#include <thylacine/errno.h>
 #include <thylacine/spoor.h>
 #include <thylacine/types.h>
 
@@ -204,17 +205,17 @@ void test_full_read_fills_zeroes(void) {
     spoor_clunk(c);
 }
 
-void test_full_write_returns_minus1(void) {
+void test_full_write_says_no_space(void) {
     struct Spoor *c = open_spoor(&devfull, 0);
     TEST_ASSERT(c != NULL, "open devfull OK");
 
     const char msg[] = "would-be-written-to-a-full-disk";
     long n = (long)sizeof(msg) - 1;
     // Every write fails — the "full disk" contract.
-    TEST_EXPECT_EQ(devfull.write(c, msg, n,   0), (long)-1, "non-empty write fails");
-    TEST_EXPECT_EQ(devfull.write(c, msg, 1,   0), (long)-1, "single-byte write fails");
-    TEST_EXPECT_EQ(devfull.write(c, msg, 0,   0), (long)-1, "n=0 also fails (Linux behavior)");
-    TEST_EXPECT_EQ(devfull.write(c, NULL, 4,  0), (long)-1, "NULL buf write fails");
+    TEST_EXPECT_EQ(devfull.write(c, msg, n,   0), (long)-T_E_NOSPC, "non-empty write fails");
+    TEST_EXPECT_EQ(devfull.write(c, msg, 1,   0), (long)-T_E_NOSPC, "single-byte write fails");
+    TEST_EXPECT_EQ(devfull.write(c, msg, 0,   0), (long)-T_E_NOSPC, "n=0 also fails (Linux behavior)");
+    TEST_EXPECT_EQ(devfull.write(c, NULL, 4,  0), (long)-T_E_NOSPC, "NULL buf write fails");
 
     spoor_clunk(c);
 }

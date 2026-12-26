@@ -226,15 +226,18 @@ and exits non-zero: two for `grep`, one for the others, and the presenter
 stops there: `ls` reads no further directory and `pelt` walks no further once
 its output has failed.
 
-The network tools do the same in their own ways. `nc` and `con` end silently when
-their reader goes, with the status they had, and report any other failed write as
-`stdout write failed` and exit one. `dial`, `nslookup`, `ping`, `netstat`,
-`ipconfig` and `tcpproxy` print with `print!` and end through `io::out_status`, as
-the one-shot tools do ([[sub-coreutils-filters]]). `ping` sends no further request
-once a write has failed. `netstat` and `ipconfig` copy a file with `ui::show`, so a
-file that cannot be read is told from a write that fails, and says its cause. Until
-2026-12-26 a failed write was dropped, and `nc host 7 | head -1` failed under ut's
-pipefail. None of this has run against a network yet.
+The network tools hold to the same rule. `nc` and `con` end at the first
+stdout write that fails, silently when the reader has gone, so
+`nc host 7 | head -1` stays clean under ut's pipefail, and otherwise with
+`write error` and its cause, exit one; what `nc` had refused before is still
+in its status. They have a second output, the peer. When the reader goes while
+input for the peer is still owed (a chunk in hand, or a stdin that has not ended
+and is no terminal), they say `the reader left before all input was sent` and
+exit one: `nc host 9 < big | head -1` has sent a part. `dial`, `nslookup`, `ping`, `netstat` and `ipconfig` write
+through the sink and ask it at their end; `ping` asks after each answer too, so
+`ping -c 1000 host | head -1` stops asking the host. `tcpproxy` serves on when
+nobody takes its log, for the lines are beside its work: each goes through a
+sink of its own, so a refused line is lost and the next is tried.
 
 `ps` reports a `/proc` listing it cannot read, or a status it cannot read or
 parse, on stderr (`ps: /proc: ...`) and exits one without printing a table. A

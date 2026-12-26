@@ -2503,6 +2503,10 @@ void p9_client_destroy(struct p9_client *c) {
     p9_session_destroy(&c->session);
 }
 
+bool p9_client_server_starved(const struct p9_client *c) {
+    return c && c->magic == P9_CLIENT_MAGIC && p9_transport_server_starved(&c->transport);
+}
+
 // #210: consistent counter + in-flight snapshot for /ctl/9p-sessions.
 void p9_client_ctl_snapshot(struct p9_client *c, struct p9_client_ctl *out) {
     if (!c || !out) return;

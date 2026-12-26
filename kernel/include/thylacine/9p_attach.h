@@ -242,8 +242,9 @@ struct Spoor *p9_attached_root_spoor(struct p9_attached *a);
 // last unref, it may sleep.
 // p9_attached_unheld: does nothing but such references hold the session? Once true it
 // stays true for every opener: a walk needs a holder's Spoor. (A fid the closer sends
-// off holds the session for that long, one that a late walk bound among them, and its
-// end asks the cache again.)
+// off holds the session for that long, one that a late walk bound among them, and the
+// poll pump does while it reads for a starved server; the end of either asks the cache
+// again.)
 void p9_attached_ref(struct p9_attached *a);
 void p9_attached_unref(struct p9_attached *a);
 void p9_attached_unhold(struct p9_attached *a);
@@ -423,6 +424,22 @@ typedef bool (*p9_attached_ctl_cb)(const char *label, int id, u32 msize,
                                    const struct p9_client_ctl *snap,
                                    void *arg);
 void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg);
+
+// Hand every attached session whose server asked for a reader and has answers
+// left unread (p9_client_server_starved) to `take`, each with a reference that
+// `take` now owns. A session on its way out is passed over: its teardown hangs
+// the connection up, which ends the server's wait.
+// `take` runs under the registry's lock: it must not sleep, and may drop the
+// reference there only if it knows of another HOLDER's (the last holder has the
+// image cache close files; one of the cache's own references is no holder's).
+void p9_attached_each_starved(void (*take)(struct p9_client *c, struct p9_attached *a,
+                                           void *arg), void *arg);
+#ifdef KERNEL_TESTS
+// Tests only: `fn` runs with each new session right before the registry has it; the
+// release is the runner's, after every test (whether one was left set).
+void p9_attached_test_set_unlisted(void (*fn)(struct p9_client *c, u32 root_fid));
+bool p9_attached_test_unlisted_release(void);
+#endif
 
 // srvconn_attach_dev9p_root_for: srvconn_attach_dev9p_root for an attacher given by value, which
 // need not be a Proc that still lives (a mount that finds its service again). `charge` is the

@@ -19,12 +19,15 @@
 // goes on, as POSIX rm and Plan 9's do. Recursion depth follows the tree's
 // depth.
 
+use core::cell::RefCell;
+use core::fmt::Write;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::{File, ReadDir};
-use libthyla_rs::{eprintln, println, T_ONOFOLLOW, T_OPATH, T_OREAD};
+use libthyla_rs::io::OutSink;
+use libthyla_rs::{eprintln, T_ONOFOLLOW, T_OPATH, T_OREAD};
 
 use crate::copy::{id_of, join, ver_of, Id, Ver};
 
@@ -33,7 +36,8 @@ pub struct Rm<'a> {
     pub tool: &'static str,
     /// A directory's contents go too; without it a directory is refused.
     pub recursive: bool,
-    pub verbose: bool,
+    /// Where each removal is told (`-v`), as in `copy::Opts`.
+    pub told: Option<&'a RefCell<OutSink>>,
     /// An entry already gone counts as removed (rm -f; mv).
     pub missing_ok: bool,
     /// Remove only these entries, sorted (mv: what it copied, each file as it
@@ -51,6 +55,12 @@ impl Rm<'_> {
         }
         eprintln!("{}: cannot remove '{}': {}", self.tool, disp, e);
         false
+    }
+
+    fn tell(&self, what: &str, disp: &str) {
+        if let Some(told) = self.told {
+            let _ = writeln!(told.borrow_mut(), "{} '{}'", what, disp);
+        }
     }
 }
 
@@ -102,9 +112,7 @@ pub fn remove_at(
         }
         return match parent.unlink_at(name, false) {
             Ok(()) => {
-                if r.verbose {
-                    println!("removed '{}'", disp);
-                }
+                r.tell("removed", disp);
                 true
             }
             Err(e) => r.fail(disp, e),
@@ -125,9 +133,7 @@ pub fn remove_at(
         Err(Error::PermissionDenied) => {
             return match parent.unlink_at(name, true) {
                 Ok(()) => {
-                    if r.verbose {
-                        println!("removed directory '{}'", disp);
-                    }
+                    r.tell("removed directory", disp);
                     true
                 }
                 Err(_) => r.fail(disp, Error::PermissionDenied),
@@ -161,9 +167,7 @@ pub fn remove_at(
     }
     match parent.unlink_at(name, true) {
         Ok(()) => {
-            if r.verbose {
-                println!("removed directory '{}'", disp);
-            }
+            r.tell("removed directory", disp);
             true
         }
         Err(e) => r.fail(disp, e),

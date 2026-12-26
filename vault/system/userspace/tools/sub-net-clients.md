@@ -20,7 +20,7 @@ hazards: []
 abis: []
 design: ["docs/NET-DESIGN.md"]
 created: 2026-08-04
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -164,6 +164,12 @@ read, which is quadratic but bounded by the head cap.
 - **The streaming path must keep being the download path.** Routing a
   large fetch through the buffered path reintroduces the heap bound the
   streaming path was written to escape.
+
+- **A body that nobody took is no fetch.** `curl` and `wget -O -` write it
+  through `OutSink` and take their status from it: `write error` and one on a
+  full disk, silence and zero when the reader has left. `-s` takes the words and
+  leaves the status. `net-refused` drives both against `httpd`, with the same
+  file on a pipe first.
 
 ## Seams
 

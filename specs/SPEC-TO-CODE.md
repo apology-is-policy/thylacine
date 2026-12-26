@@ -4663,3 +4663,29 @@ it reaches `territory.tla`'s two actions reach.
 Gate: `specs/check-srv-again.sh`. Clean counts (distinct / generated):
 - `srv_again`: 243,583 / 982,024, two stops, with `Ends`
 - `srv_again_four`: 1,695,211 / 6,853,139, one stop, safety alone
+
+## srv_drain.tla -- a server's answers are always read (docs/SRV-DRAIN-DESIGN.md, 2026-12-23)
+
+I-9, I-29. A server that waits for room in a connection the kernel's 9P client
+reads marks it and rings the poll pump thread, which reads for it while nobody
+else does. Written with the code; `loom_role.tla` stays the model of the
+role's handoff.
+
+| action | binds to |
+|---|---|
+| `STake`, `SWrite` | `srvconn_server_send_blocking`: `chan_produce`, one piece at a time |
+| `SAsk`, `SWalk1` | `chan_mark_starved`: under `ch->lock`, over a full ring, the mark and the count; then the bell |
+| `Fell` | `chan_ring_read`: the last byte takes the mark down (`chan_unmark_locked`), as `srvconn_teardown` does (`Destroy`) |
+| `SWake`, `SIntr` | `tsleep_noteintr` on `wrendez`: room or eof; a note or a death |
+| `THook` | `dev9p_poll_service_once` samples `g_dev9p_poll_gen` (`lflag` is "the generation moved") |
+| `TLook` | `dev9p_poll_collect_clients` -> `p9_attached_each_starved`: `attached_tryref` under the registry's lock |
+| `TPump`, `THookC`, `TPark`, `TRelease` | `p9_client_reader_pump_ready`, `p9_client_reader_hook`, `dev9p_poll_park_cond`, `dev9p_poll_release_clients`; after the hook, whether the mark still stands |
+| `SubmitSync`, `Elect`, `ReadOne`, `HandOff`, `Kill` | `client_wait`, its reader loop, `client_handoff_reader_locked`, the death arm with its Tflush |
+| `Doom`, `Destroy` | the last `p9_attached_unref`; `attached_destroy_inner` (off the registry, then hung up) |
+| `Unasked`, `Link` | frames behind the Rattach; `attached_ctl_link` in `p9_attached_create`, and its bell if the mark stands by then |
+| `Close`, `Latch` | `srvconn_teardown`: `SRVCONN_STATE_TORN` first, then the eofs and the mark under the rings' locks, then the wakes and the bell if a mark stood |
+| `CallerDies`, `ThreadDies` | `client_mark_dead_locked` over a malformed frame or an EOF, with the transport's hangup |
+
+Gate: `specs/check-srv-drain.sh` (`-workers 1` each, `LANES` of them side by side).
+Clean counts (distinct): `srv_drain` 4,112,980; `srv_drain_liveness` 360,382. The eleven buggy cfgs each fire
+the property their note names.

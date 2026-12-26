@@ -3315,6 +3315,11 @@ pub fn stdout_is_terminal() -> bool {
     matches!(fd_devclass(1), Some(b'c') | Some(b't'))
 }
 
+/// The same of fd 0: input that is typed, and has no end of its own.
+pub fn stdin_is_terminal() -> bool {
+    matches!(fd_devclass(0), Some(b'c') | Some(b't'))
+}
+
 // t_getpid / t_getuid / t_getgid -- the calling Proc's pid / principal_id /
 // primary_gid (LS-K). No args; the value is the return (always >= 0, < 2^32).
 // See the `identity` module for the safe u32 wrappers.
@@ -4585,9 +4590,9 @@ fn panic(info: &PanicInfo) -> ! {
 //
 // `print!`/`println!`/`eprint!`/`eprintln!` format to fd 1 / fd 2 via the
 // io::{Stdout, Stderr} handles. They are BEST-EFFORT: a write error (e.g. an
-// unwired fd 1 on a standalone run -- DOC-GAP G06) does not reach the caller, so
-// a program whose output is optional does not spuriously fail. The first one on
-// fd 1 is kept: a program whose output is its answer ends by `io::out_status`.
+// unwired fd 1 on a standalone run -- DOC-GAP G06) is swallowed, so a program
+// whose output is optional does not spuriously fail. A program that must know
+// whether output reached its sink uses `io::stdout().write_all(...)?` directly.
 //
 // Exported at the crate root, so callers write `libthyla_rs::println!(...)`.
 // `$crate` keeps the expansion hygienic without the caller importing the io
@@ -4597,8 +4602,8 @@ fn panic(info: &PanicInfo) -> ! {
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => {{
-        $crate::io::out_note(<$crate::io::Stdout as $crate::io::Write>::write_fmt(
-            &mut $crate::io::stdout(), core::format_args!($($arg)*)));
+        let _ = <$crate::io::Stdout as $crate::io::Write>::write_fmt(
+            &mut $crate::io::stdout(), core::format_args!($($arg)*));
     }};
 }
 
@@ -4606,8 +4611,8 @@ macro_rules! print {
 #[macro_export]
 macro_rules! println {
     () => {{
-        $crate::io::out_note(<$crate::io::Stdout as $crate::io::Write>::write_all(
-            &mut $crate::io::stdout(), b"\n"));
+        let _ = <$crate::io::Stdout as $crate::io::Write>::write_all(
+            &mut $crate::io::stdout(), b"\n");
     }};
     // The line AND its newline in one write (Stdout::write_fmt formats the
     // whole statement first): a newline written separately let another

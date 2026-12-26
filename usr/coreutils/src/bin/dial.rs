@@ -31,10 +31,11 @@ use libthyla_rs::err::Error;
 use libthyla_rs::net::TcpStream;
 use libthyla_rs::time::{Duration, Instant};
 use libthyla_rs::eprintln;
+use libthyla_rs::io::OutSink;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    libthyla_rs::io::out_status("dial", run(env::args()), 1)
+    run(env::args())
 }
 
 const USAGE: &str = "\
@@ -135,8 +136,9 @@ fn run(args: Args) -> i64 {
         ),
         ui::Row::new(outcome_plain, outcome_col),
     ];
-    ui::card("dial", "", &rows, on);
-    rc
+    let mut out = OutSink::new();
+    ui::card(&mut out, "dial", "", &rows, on);
+    out.finish("dial", rc)
 }
 
 /// Build a Plan 9 dial string `proto!host!service` from the operands:

@@ -23,11 +23,11 @@ extern crate alloc;
 
 use alloc::string::String;
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::io;
+use libthyla_rs::io::OutSink;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    libthyla_rs::io::out_status("which", run(env::args()), 1)
+    run(env::args())
 }
 
 const USAGE: &str = "\
@@ -48,6 +48,7 @@ fn run(args: Args) -> i64 {
     }
 
     let path_var = env::var("PATH");
+    let mut out = OutSink::new();
     let mut status = 0;
     let mut had = false;
     for op in args.operands() {
@@ -63,8 +64,8 @@ fn run(args: Args) -> i64 {
             // Explicit path: report it if it exists (fs::exists resolves a
             // relative path against the cwd since LS-4).
             if libthyla_rs::fs::exists(name) {
-                io::out(name.as_bytes());
-                io::out(b"\n");
+                out.put(name.as_bytes());
+                out.put(b"\n");
             } else {
                 status = 1;
             }
@@ -80,8 +81,8 @@ fn run(args: Args) -> i64 {
                     cand.push('/');
                     cand.push_str(name);
                     if libthyla_rs::fs::exists(&cand) {
-                        io::out(cand.as_bytes());
-                        io::out(b"\n");
+                        out.put(cand.as_bytes());
+                        out.put(b"\n");
                         found = true;
                         break;
                     }
@@ -95,5 +96,5 @@ fn run(args: Args) -> i64 {
     if !had {
         return 1;
     }
-    status
+    out.finish("which", status)
 }

@@ -22,6 +22,62 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 07:33Z-08:05Z): seven answers, room on the disk, and one cure written twice
+
+Branch corona/relief, on d722ee370. Opus 5.6.
+
+**The operator answered seven questions.** The user pool may be what is free before the first program (S29-543). A dead program may give its memory back at its exit (S29-526). A script's commands get the script's input (S29-528). A program may watch its own memory account, and the query says the room of each class (S29-520). Terminals get Ctrl-D as end of input (S29-490). A terminal's hand-over may name the group it expects in front (S29-502). And 41 old scratch and build folders could go: the Mac went from 5 to 19.6 GB free. Before that, each source file in them was looked up in git by its hash. Seven drafts were not there; copies of those were kept.
+
+**Main b6bd0bc69 is merged.** Nine commits: a server whose answers nobody reads is read by the poll pump (thylacine-main), the Mac app, and lost output of the tools (aux). 21 conflicts, eleven of them in source files.
+
+**One defect had two cures.** On 12-26 at 01:48Z I had taught fourteen tools to say a failed write, by a note that `println!` leaves (S29-534). Aux had been at the same defect, and theirs is better: each tool writes through one output object, a refused close counts as a failed write, and a test counts the tools that still print past it. So `usr/coreutils` and `io.rs` are main's, whole, and my note, its question and its dossier text are gone. What stays of mine in the smoke test is the null input and output, and one row for a reader that has gone.
+
+**Checked so far:** the changed kernel files by syntax, all native programs by type. The suite is owed; the Pi is leda's until about 09:45Z.
+
+## 2026-12-26 (aux): a kept copy under every name of its file, and output that nobody took
+
+The Mac runner arc, station 6, on main fa768852d. Opus 5.6. Three defects that reviews had found beside their subject.
+
+**What came out.** nora finds the copy of an unsaved text whether the file is opened by its own name or by a link. Every coreutil, curl and wget say when their output was not taken, and fail, also when a file's server refuses it only at the close. `echo` sends its line in one piece, so `echo a b > ctl` is one command to a control file. ut gives the reason of a refused `>` in words.
+
+**Numbers.** nora 311 host tests, 13 planted faults, ls-nora-kept in a guest. The tools and ut: 68 and 543 host tests, 154 rows of coreutil-smoke at the boot, six scenarios, sixteen planted faults, every one caught where it was meant to be; git-shell was skipped (no git in the image). The kernel: 3073 of 3073 in a guest; on GitHub, where there is no disk image, the same tests red as in the control, and the lean and UBSan shapes built. Reviews PP (0/0/3/6) and QQ (0/0/1/4), Opus 5.6 on Opus.
+
+**Wrong turns.**
+- The entry in the list of open bugs named eight tools. The vault's own dossiers had the whole class, two dozen, and said what the cure was. Reading them first would have saved the first of three passes.
+- ls-gfx-mode had a leg that a session's shell cannot set the display's mode. It asked for 1 by 1. The compositor refuses that size to everyone, and the old `echo` cut the command into three besides, so the leg was green for two reasons that had nothing to do with who was asking. It asks for 1600 by 900 now, which the settings set later in the same run, and a compositor without the check turns it red.
+- After the sweep `ping -c 1000 host | head -1` still went on asking the host: every line of it asked the sink to write and none asked whether it had. Reading the whole change once more found it, no test had.
+- `/dev/full` was cured in the wrong file. The header of kernel/full.c names the cure, and the device that a program opens is another one, a leaf of kernel/devdev.c. A review and GitHub's kernel suite found it within an hour of each other. One `git grep -n FULL kernel/` would have.
+- "Lost output is no success" was true of writes alone. The system's own mount is loose: the kernel takes the bytes, and the server's refusal comes with the last close, which an exit's close tells nobody. The scenarios all wrote to /dev/full, which refuses at the write, so none could see it. coreutil-smoke brings a file server of its own now that takes a write and refuses the close.
+- That server was refused itself at first: posted without the byte-stream bit, a service is attached by the kernel at its open.
+- Let in, it still showed nothing. The kernel gathers writes only for a server that has answered Twalkgetattr, and this one refused the request, so the refusal would have come at the write. A review read that in kernel/dev9p.c before a run could show it.
+- And the boot refused its dial after that. Only the program that posted a byte service may open it, or one with a capability for it, and here a child had posted and the parent dialled. The test posts, dials and serves by itself now, the last on a thread. With no variable at the boot, env then had nothing to print and so nothing to lose, and its row was red for being wrong. Three rules of the kernel, each written down in its source beside the call, were found one start of a guest at a time; reading `sys_attach_9p_srv` and `devsrv_srv_connect_authorized` to the end first would have shown all three.
+
+**Decisions of the operator.** None asked.
+
+**Not covered.** `io::out` and `println!` in programs outside of the coreutils (halcyon's layout list, lantern, nocturne-vol, sntp, https, tlsperf) still drop a write's error. nora: a copy in the working directory is found only from there, and a second bind of a file is another name.
+
+## 2026-12-26 (aux): a window that can be closed, a system that is kept, and an app that brings itself up to date
+
+The Mac runner arc, station 6, on main 51fcd17b9. Opus 5.6. The operator's votes: M7, M142, M144, M145, M147.
+
+**What came out.** Closing the Mac app's window puts the machine away, and the next start goes on where it was. The saved memory is sealed under a key that is made for that one state and lies in the Mac's keychain. A newer version of the app makes its system beside the one a person has and keeps the old one. The app looks for newer versions of itself by Sparkle and replaces itself with one that the operator has signed. The first start asks for a key for administrator rights, and Enter goes without.
+
+**Numbers.** 245 tests of the app, 32 of corvus, 17 of founding. 59 planted faults in the app, 59 found. Nine legs of `boot.sh` with a real machine and the first start of a bundle's own system; a save takes about a second and writes 161 to 207 MB. `ls-first-start` with three power cuts, `ls-people`. 24 source checks. One image was not baked, for want of room on the Mac: corvus and founding were put into the image of the day before.
+
+**Wrong turns.**
+- The saved state had one rule, that it is never beside disks which went on without it, and the first review found the hole in it by reading. A machine that had stopped for a full disk brought up "Continue" while it was being put away. Pressed at the right moment the machine ran on, and the state then got the marks of the disks as they were after that. The check that was to see a changed disk took the new marks for its own. Two types carry the rule now, one for "nothing waits beside these disks" and one for "QEMU has ended", and the code cannot start a machine or name a state without them.
+- An error of the keychain threw the saved machine away. One "Deny", which is the careful answer to a question that comes before there is a window, would have cost all that was open. What can never be loaded and what the Mac refuses only now are two answers since then, and for the second the person is asked.
+- The app took Sparkle's "did extract" for "a version is ready". Sparkle says it before it has looked at the signature. An archive that was refused would have made every later Close a shutdown, and whoever has the account of the releases could have had that for everybody who presses Install.
+- Three cases of the update's test could not fail. They looked for the word "error" in any window, and the test's app shows one of its own at the start. The review ran the test's own functions against a stand-in that believes any feed, and all three were green. They look at Sparkle's windows now, each beside a case that must get through.
+- Two of the app's tests made a directory of one name. They run at the same time, and one took the other's away, which was red once in many runs. Each directory has a number now. The other file of tests had the same fault and had never shown it.
+- After the rebase the feed's test was red. Main had begun to look at every guest for a list of names, and this branch's stand-in for a guest had none. Each side had been green alone.
+- The manual said that a login brings the shared folders back after the app was closed. Main had meanwhile given mounts a way to find their service again, and nobody had asked what that does here. A scenario showed that the folders come back by themselves, and that they do not on the kernel from before.
+
+- The first run with a real machine was red five times, and no test had seen any of it before. `ls-people` stood at the new question of the first start, which nobody had taught it. A bundle without updates was refused by its own check: the program names Sparkle, and such a bundle has none. Two legs of `boot.sh` asked for what had changed since they were written, and one of them had also left to chance whether a Quit comes before or after the guest's end; the app says now which it was. The legs that had passed kept several hundred MB each until the end of the run.
+- "19 of 19 source checks" had left out one that every build runs first. The set has 24 now.
+
+**What is not covered.** No test on this Mac used a person's keychain: the runs with a machine have throwaway keys, and one test on GitHub's machine uses its keychain. The app that replaced itself there had no system in it. That the window asks when it is closed while a version waits is by reading, and so is a Quit while a state is read. Whether macOS asks before an app in Applications replaces itself, a click in the Dock and the sleep of a real Mac need a person. A key for administrator rights can be neither added later nor changed.
+
 
 ## 2026-12-26 (corona, 03:56Z-04:11Z): a merge that compiled and could not have made an image
 

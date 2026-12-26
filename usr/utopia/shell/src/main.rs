@@ -237,6 +237,19 @@ fn bind_user_tmp(home: &str) {
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    let code = shell();
+    // The commands of a script write to the stdout that this shell holds until its
+    // end, so what the file's server refuses last is told here or to nobody.
+    match io::stdout().close() {
+        Ok(()) => code,
+        Err(e) => {
+            libthyla_rs::eprintln!("ut: write error: {}", e);
+            code.max(1)
+        }
+    }
+}
+
+fn shell() -> i64 {
     let started = match invocation::parse(env::args().operands()) {
         Ok(i) => i,
         Err(why) => {

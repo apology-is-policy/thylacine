@@ -15,6 +15,7 @@
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 extern crate alloc;
+use core::fmt::Write;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -23,14 +24,14 @@ use coreutils::color::{self, ColorMode};
 use coreutils::{palette, ui};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::{self, File};
-use libthyla_rs::io::Read;
-use libthyla_rs::{eprintln, println};
+use libthyla_rs::io::{OutSink, Read};
+use libthyla_rs::eprintln;
 
 const PROTOS: [&str; 3] = ["tcp", "udp", "icmp"];
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    libthyla_rs::io::out_status("netstat", run(env::args()), 1)
+    run(env::args())
 }
 
 const USAGE: &str = "\
@@ -73,16 +74,17 @@ fn run(args: Args) -> i64 {
     let dim = color::col(palette::DIM, on);
     let rst = color::reset(on);
 
+    let mut out = OutSink::new();
     let mut rc = 0;
 
     // Interfaces + per-protocol stats: streamed verbatim under EMBER headers.
-    println!("{}interfaces{}", emb, rst);
-    rc |= cat("/net/ipifc/0/status");
-    println!("{}stats{}", emb, rst);
+    let _ = writeln!(out, "{}interfaces{}", emb, rst);
+    rc |= cat(&mut out, "/net/ipifc/0/status");
+    let _ = writeln!(out, "{}stats{}", emb, rst);
     for p in PROTOS {
-        rc |= cat(&format!("/net/{}/stats", p));
+        rc |= cat(&mut out, &format!("/net/{}/stats", p));
     }
-    println!();
+    out.put(b"\n");
 
     // The live connection table, as a boxed card. The header is a DIM row; each
     // connection is a colored row. An empty table is a card with just the header.
@@ -94,15 +96,15 @@ fn run(args: Args) -> i64 {
         collect(p, on, &mut rows, &mut nconn);
     }
     let label = format!("{} conn{}", nconn, if nconn == 1 { "" } else { "s" });
-    ui::card("connections", &label, &rows, on);
+    ui::card(&mut out, "connections", &label, &rows, on);
 
-    rc
+    out.finish("netstat", rc)
 }
 
-/// A file to stdout verbatim (the per-interface / per-protocol views are already
-/// cat-able). A missing /net (netd down / not mounted) is reported.
-fn cat(path: &str) -> i64 {
-    match ui::show(path) {
+/// Stream a file to stdout verbatim (the per-interface / per-protocol views are
+/// already cat-able). A missing /net (netd down / not mounted) is reported.
+fn cat(out: &mut OutSink, path: &str) -> i64 {
+    match ui::pour(out, path) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("netstat: {}: {}", path, e);

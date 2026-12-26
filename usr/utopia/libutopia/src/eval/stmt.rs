@@ -147,7 +147,7 @@ use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::handle::Rights;
 use libthyla_rs::io::Read as IoRead;
 use libthyla_rs::mycelium::Memory;
-use libthyla_rs::process::{pipe, Stdio};
+use libthyla_rs::process::{pipe, Child, Stdio};
 use libthyla_rs::notes::{send, Note, NoteClass, NoteTarget};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::{
@@ -472,7 +472,7 @@ fn resolve_redirects(env: &Env, redirects: &[Redirect]) -> Result<ResolvedStdio,
                     render_heredoc_body(env, body, r.span).map_err(RedirError::Eval)?;
                 let f = heredoc_file(&rendered).map_err(|e| {
                     let mut s = String::new();
-                    let _ = write!(&mut s, "no room for the text after <<: {:?}", e);
+                    let _ = write!(&mut s, "no room for the text after <<: {}", e);
                     RedirError::Runtime(s)
                 })?;
                 out.stdin = Some(Stdio::File(f));
@@ -503,9 +503,9 @@ fn redir_target_path(env: &Env, r: &Redirect) -> Result<String, RedirError> {
 
 /// `<op> <path>: open failed: <Error>` -- the `$errstr` for a failed
 /// redirect-target open.
-fn redir_open_err(op: &str, path: &str, e: impl core::fmt::Debug) -> String {
+fn redir_open_err(op: &str, path: &str, e: impl core::fmt::Display) -> String {
     let mut s = String::new();
-    let _ = write!(&mut s, "{} {}: open failed: {:?}", op, path, e);
+    let _ = write!(&mut s, "{} {}: open failed: {}", op, path, e);
     s
 }
 
@@ -792,6 +792,7 @@ fn exec_external_redirected(
             drop(child.stdin.take());
             drop(child.stdout.take());
             drop(child.stderr.take());
+            let lost = say_lost(env, &child);
             let pid = child.pid();
             let statuses = if let Some(group) = child.group() {
                 run_foreground_jc(env, &[pid], group.into(), render_argv_cmd(argv), false, None)
@@ -801,7 +802,7 @@ fn exec_external_redirected(
                 // exec_external for the by-pid / vanished-pid rationale).
                 wait_pids_interruptible(env, &[pid])
             };
-            env.status_set(statuses[0]);
+            env.status_set(if lost { statuses[0].max(1) } else { statuses[0] });
             Ok(StatementFlow::Normal)
         }
         Err(e) => {
@@ -909,6 +910,9 @@ enum PipelineSpawn {
         pids: Vec<i32>,
         argvs: Vec<Vec<String>>,
         spawn_err: Option<&'static str>,
+        /// By element: its file refused what it wrote last, and only the shell
+        /// heard it (`say_lost`).
+        lost: Vec<bool>,
         /// PTY-4b: the job's process group (0 when job control is inactive or
         /// nothing was spawned). Under jc every element is born in the first
         /// element's group -- foreground AND background (a background job must
@@ -1012,7 +1016,7 @@ fn spawn_pipeline_elements(
             }
             Err(e) => {
                 let mut s = String::new();
-                let _ = write!(&mut s, "pipe() failed: {:?}", e);
+                let _ = write!(&mut s, "pipe() failed: {}", e);
                 env.emit_err(&not_run_line(&s));
                 env.errstr_set(s);
                 env.status_set(1);
@@ -1029,6 +1033,7 @@ fn spawn_pipeline_elements(
     // via the Vecs at fn return.
     let mut pids: Vec<i32> = Vec::with_capacity(n);
     let mut spawn_err: Option<&'static str> = None;
+    let mut lost: Vec<bool> = Vec::with_capacity(n);
     // PTY-4b: the job's process group under jc (0 until element 0 leads it).
     let mut pgid: u64 = 0;
     for i in 0..n {
@@ -1090,6 +1095,7 @@ fn spawn_pipeline_elements(
                 drop(child.stdin.take());
                 drop(child.stdout.take());
                 drop(child.stderr.take());
+                lost.push(say_lost(env, &child));
                 pgid = child.group().map_or(0, u64::from);
                 pids.push(child.pid());
             }
@@ -1105,6 +1111,7 @@ fn spawn_pipeline_elements(
         pids,
         argvs,
         spawn_err,
+        lost,
         pgid,
     })
 }
@@ -1112,14 +1119,15 @@ fn spawn_pipeline_elements(
 /// Foreground multi-element pipeline (U-6d-a): spawn all elements, reap each
 /// BY PID, aggregate pipefail (scripture 8.4).
 fn exec_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<StatementFlow> {
-    let (pids, argvs, spawn_err, pgid) = match spawn_pipeline_elements(env, p, true)? {
+    let (pids, argvs, spawn_err, lost, pgid) = match spawn_pipeline_elements(env, p, true)? {
         PipelineSpawn::Aborted => return Ok(StatementFlow::Normal),
         PipelineSpawn::Spawned {
             pids,
             argvs,
             spawn_err,
+            lost,
             pgid,
-        } => (pids, argvs, spawn_err, pgid),
+        } => (pids, argvs, spawn_err, lost, pgid),
     };
 
     // Reap each spawned element BY PID (U-7-pre `wait_pid_for`). A by-pid
@@ -1151,7 +1159,10 @@ fn exec_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<StatementFlow> {
     let pairs: Vec<(i32, bool)> = statuses
         .iter()
         .enumerate()
-        .map(|(i, &st)| (st, p.elements[i].tolerate_failure))
+        .map(|(i, &st)| {
+            let st = if lost[i] { st.max(1) } else { st };
+            (st, p.elements[i].tolerate_failure)
+        })
         .collect();
     env.status_set(aggregate_pipefail(&pairs));
     Ok(StatementFlow::Normal)
@@ -1170,6 +1181,7 @@ fn eval_background_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<Statement
             argvs,
             spawn_err,
             pgid,
+            ..
         } => (pids, argvs, spawn_err, pgid),
     };
 
@@ -1672,10 +1684,22 @@ fn say_not_started(env: &Env, name: &str, e: &dyn core::fmt::Display) {
     env.emit_err(&not_run_line(&why));
 }
 
-/// The same for a command substitution that gets no pipe, so starts nothing.
-fn say_no_pipe(env: &Env, e: &dyn core::fmt::Debug) {
+/// Say what the file of a command that has ended refused at its last close, which
+/// was the shell's: the command never heard it. Whether there was anything to say.
+fn say_lost(env: &Env, child: &Child) -> bool {
+    let Some(e) = child.lost() else {
+        return false;
+    };
     let mut why = String::new();
-    let _ = write!(&mut why, "pipe() failed: {:?}", e);
+    let _ = write!(&mut why, "write error: {}", e);
+    env.emit_err(&not_run_line(&why));
+    true
+}
+
+/// The same for a command substitution that gets no pipe, so starts nothing.
+fn say_no_pipe(env: &Env, e: &dyn core::fmt::Display) {
+    let mut why = String::new();
+    let _ = write!(&mut why, "pipe() failed: {}", e);
     env.emit_err(&not_run_line(&why));
 }
 

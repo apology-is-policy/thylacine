@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 area: userspace
 ---
 ## Graphical elevation banner
@@ -73,7 +73,8 @@ captures only the shell's own painting.
 
 **`ut` owns the descriptors** and the startup order. It decides whether this is a
 session (a live fd 1) or the bare-spawn boot check, opens the note queue, runs the
-session dance, installs completion and history, and drives the poll loop.
+session dance, installs completion and history, and drives the poll loop. At its end it closes
+fd 1 and says what that close refused ([[sub-utopia-eval]]).
 
 **`$cwd` starts as the kernel's cwd, in every mode.** `Env` initialises `$cwd`
 to `/`, and `cd`, a relative glob and the prompt all read that variable rather

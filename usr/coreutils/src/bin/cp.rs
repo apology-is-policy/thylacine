@@ -10,6 +10,7 @@
 #![no_main]
 
 extern crate alloc;
+use core::cell::RefCell;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -21,11 +22,12 @@ use coreutils::copy::{self, base, canon, join, Opts};
 use coreutils::usage;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::eprintln;
+use libthyla_rs::io::OutSink;
 use libthyla_rs::fs;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    libthyla_rs::io::out_status("cp", run(env::args()), 1)
+    run(env::args())
 }
 
 const USAGE: &str = "\
@@ -87,9 +89,10 @@ fn run(args: Args) -> i64 {
             break;
         }
     }
+    let told = RefCell::new(OutSink::new());
     let opts = Opts {
         tool: "cp",
-        verbose,
+        told: verbose.then_some(&told),
         no_clobber,
         preserve,
         no_deref,
@@ -159,5 +162,6 @@ fn run(args: Args) -> i64 {
             status = 1;
         }
     }
+    let status = told.borrow_mut().finish("cp", status);
     status
 }
