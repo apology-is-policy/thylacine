@@ -20,8 +20,10 @@
 #include <thylacine/exec.h>
 #include <thylacine/handle.h>
 #include <thylacine/image.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/retain.h>
 #include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
@@ -324,6 +326,40 @@ void test_long_loops_exec(void) {
     (void)image_cache_evict_idle_for_test();
     const char *err = ll_judge(&c);
     TEST_ASSERT(err == NULL, err);
+}
+
+// What the unmap of many shared-in mappings owes: a claim for each, all of them in one list.
+static struct retain_hold *ll_owe(struct retain_unit **obj, u32 n) {
+    struct retain_hold *owed = NULL;
+    for (u32 i = 0; i < n; i++) {
+        struct retain_hold *h = NULL;
+        if (!retain_hold_new((struct retainee){ obj, 1 }, account_root(), &h)) break;
+        retain_hold_drop(h, &owed);
+    }
+    return owed;
+}
+static void ll_claims_child(void *arg) {
+    (void)arg;
+    struct retain_unit *obj = NULL;
+    struct retain_hold *few = ll_owe(&obj, 64), *many = ll_owe(&obj, 600);
+    g_ll[0] = few && many && test_beside_start();
+    retain_settle_owed(few);
+    g_ll[1] = !test_beside_ran();
+    retain_settle_owed(many);
+    g_ll[2] = test_beside_ran();
+    retain_object_gone(&obj);
+    exits("ok");
+}
+void test_long_loops_claims(void) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    struct test_retained was = test_retained_now();
+    int pid = rfork(RFPROC, ll_claims_child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    bool beside = test_beside_end();
+    TEST_ASSERT(got == pid && st == 0 && beside && g_ll[0], "fixture: two lists of claims, and a thread beside");
+    TEST_ASSERT(g_ll[1], "control: 64 claims are settled in one go");
+    TEST_ASSERT(g_ll[2], "600 let the thread beside run");
+    TEST_ASSERT(test_retained_same(&was), "every claim is settled");
 }
 
 void test_long_loops_cache_sync(void) {

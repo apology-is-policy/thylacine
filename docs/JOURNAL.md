@@ -22,6 +22,18 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 11:06Z-11:12Z): another agent reads the merge
+
+Branch corona/relief. Opus 5.6. leda, whose branches these four files came from, read the merge in `9p_client.c`, `burrow.c`, `vma.c` and `addrspace.c` and what they call, by reading only: nothing that holds the landing up, and four P3. They are in this landing, because the long gates had not begun.
+
+- **A list of claims was settled in one go (S29-580).** A program maps one page of a waterhole 32,768 times and unmaps all of it in one call. Such mappings do not leave in pieces, so the claims of all of them are one list, settled inside a call that nothing preempts. The loop offers the CPU now, as the free of the Burrows before it does (`long_loops.claims`).
+- **What dies has no bound of its own (S29-581; the texts are mended, the bound is not made).** Since this morning a helper leaves dead Burrows to the unmap's own call, so that the call returns when its memory is free. The rule that one long unmap leaves at a time counts mappings only. A call that waits for its CPU can so be owed as many dead Burrows as its unmap had mappings, while the next long unmap begins. A cure would be a helper that frees too, and an owner that waits for it: a change of the hand-over, and not one for the hour before a landing.
+- **A comment stood where a check belongs (S29-582).** A lazy Burrow with a claim must not grow, and the code relied on nobody claiming one. It refuses now (`anon_merge.a_claimed_burrow_is_never_extended`).
+- **One sentence was out of date (S29-583).**
+
+**Not run when this was written:** the two new kernel tests and their two planted faults.
+
+---
 ## 2026-12-26 (corona, 10:52Z-11:08Z): the landing turn begins, and three checks that were wrong themselves
 
 Branch corona/relief, main 5e5ab15e4 merged as d1f7c1e69. Opus 5.6. The merge brings one host test and records, no line of the kernel's.

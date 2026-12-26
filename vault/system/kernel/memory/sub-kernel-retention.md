@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -65,7 +65,8 @@ The claim (`retain.h`), written December 24 and not yet booted:
 - An object with a claim keeps its size. A take that finds another stops the machine.
 - A hold (`retain_hold_new`) is one claim that several references share and the last settles. Where
   a reference ends under a lock, `retain_hold_drop` adds a hold that lost its last to a list of the
-  caller's, and `retain_settle_owed` settles that list after the unlock. A mapping keeps its hold in
+  caller's, and `retain_settle_owed` settles that list after the unlock, giving the CPU away as it
+  goes: 32,768 shared-in mappings unmapped by one call are one list (`long_loops.claims`). A mapping keeps its hold in
   its descriptor, and what a removal owes travels with the Burrows it must free ([[sub-kernel-vma]]).
 
 ## Mechanism

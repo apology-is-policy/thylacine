@@ -3,6 +3,7 @@
 
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
+#include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/thread.h>
 
@@ -339,11 +340,13 @@ void retain_hold_put(struct retain_hold *h) {
     retain_settle_owed(owed);
 }
 
+// An unmap owes a claim for each mapping it took, and shared-in ones all go in its one hold.
 void retain_settle_owed(struct retain_hold *owed) {
-    while (owed) {
+    for (size_t i = 0; owed; i++) {
         struct retain_hold *h = owed;
         owed = h->next;
         hold_settle(h);
+        sched_loop_offer(i);
     }
 }
 

@@ -684,9 +684,10 @@ void burrow_lazy_bind_va0(struct Burrow *v, u64 va0);
 // handle names it (another holder could reach it outside this address
 // space), its mapping count exceeds `maps_here` (another space maps it),
 // it is mapped at a second bias (its free addresses no longer say which
-// offsets are free), or the growth was refused.
-// No retention claim can be on `v`: burrow_share_into admits no lazy memory. One that admits it
-// has to be refused here, since a claimed object keeps its size (retain.h).
+// offsets are free), a retention claim is or was on it (a claimed object keeps
+// its size, retain.h), or the growth was refused. No caller claims lazy memory
+// today: a buffer's registration, a share and a waterhole's mapping take other
+// types only.
 int burrow_lazy_extend(struct AddrSpace *as, bool exempt, struct Burrow *v,
                        int maps_here, size_t first, size_t n);
 
@@ -1100,7 +1101,10 @@ int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length);
 // other's is left, and helps those to their ends. Others may go on unmapping for as long
 // as they like, and it waits for that, but not for a thread that is to die. So the mappings
 // of a space number PROC_VMA_MAX, as many again while one long unmap gives back, and a
-// piece for each shorter one.
+// piece for each shorter one. That counts mappings and not what they leave dead: helpers take
+// the mappings to their ends and leave the Burrows to the unmap's own call. While that waits
+// for its CPU, the next long unmap may start, so a thread can be owed the records of as many
+// Burrows as its own unmap had mappings. It frees them as soon as it runs.
 int  burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length);
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
 
