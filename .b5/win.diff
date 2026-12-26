@@ -1,0 +1,893 @@
+diff --git a/Source/WebCore/PlatformThylacine.cmake b/Source/WebCore/PlatformThylacine.cmake
+index 58c049a..bcf432e 100644
+--- a/Source/WebCore/PlatformThylacine.cmake
++++ b/Source/WebCore/PlatformThylacine.cmake
+@@ -37,7 +37,7 @@ list(APPEND WebCore_SOURCES
+     platform/graphics/egl/GLFenceEGL.cpp
+     platform/graphics/egl/GLFenceGL.cpp
+ 
+-    platform/graphics/playstation/SystemFontDatabasePlayStation.cpp
++    platform/graphics/thylacine/SystemFontDatabaseThylacine.cpp
+ 
+     platform/libwpe/PasteboardLibWPE.cpp
+ 
+@@ -50,6 +50,7 @@ list(APPEND WebCore_SOURCES
+     platform/text/Hyphenation.cpp
+     platform/text/LocaleICU.cpp
+ 
++    platform/thylacine/DragAndDropThylacine.cpp
+     platform/thylacine/PlatformKeyboardEventThylacine.cpp
+     platform/thylacine/UserAgentThylacine.cpp
+ 
+diff --git a/Source/WebCore/page/EventHandler.cpp b/Source/WebCore/page/EventHandler.cpp
+index 7a949cc..3a0fe53 100644
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -5050,7 +5050,7 @@ bool EventHandler::defaultKeyboardScrollEventHandler(KeyboardEvent& event, Scrol
+ 
+ void EventHandler::defaultPageUpDownEventHandler(KeyboardEvent& event)
+ {
+-#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(WIN)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(WIN) || PLATFORM(THYLACINE)
+     ASSERT(event.type() == eventNames().keydownEvent);
+ 
+     if (event.ctrlKey() || event.metaKey() || event.altKey() || event.shiftKey())
+@@ -5066,11 +5066,17 @@ void EventHandler::defaultPageUpDownEventHandler(KeyboardEvent& event)
+ 
+ void EventHandler::defaultHomeEndEventHandler(KeyboardEvent& event)
+ {
+-#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(WIN)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(WIN) || PLATFORM(THYLACINE)
+     ASSERT(event.type() == eventNames().keydownEvent);
+ 
++#if PLATFORM(THYLACINE)
++    // With the control key these two mean the same in a page as without it.
++    if (event.metaKey() || event.altKey() || event.shiftKey())
++        return;
++#else
+     if (event.ctrlKey() || event.metaKey() || event.altKey() || event.shiftKey())
+         return;
++#endif
+ 
+     ScrollLogicalDirection direction = event.keyIdentifier() == "Home"_s ? ScrollBlockDirectionBackward : ScrollBlockDirectionForward;
+     if (defaultKeyboardScrollEventHandler(event, direction, ScrollGranularity::Document))
+diff --git b/Source/WebCore/platform/graphics/thylacine/SystemFontDatabaseThylacine.cpp b/Source/WebCore/platform/graphics/thylacine/SystemFontDatabaseThylacine.cpp
+new file mode 100644
+index 0000000..23c365a
+--- /dev/null
++++ b/Source/WebCore/platform/graphics/thylacine/SystemFontDatabaseThylacine.cpp
+@@ -0,0 +1,45 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "SystemFontDatabase.h"
++
++#include "WebKitFontFamilyNames.h"
++
++namespace WebCore {
++
++// What a page gets for `font: menu` and the like, and what its buttons, fields and lists have unless it says otherwise: the user's font without serifs,
++// in the size that pages are made for (13 1/3 pixels, 10 points at 96 dots an inch).
++auto SystemFontDatabase::platformSystemFontShorthandInfo(FontShorthand shorthand) -> SystemFontShorthandInfo
++{
++    bool isSmall = shorthand == FontShorthand::SmallCaption || shorthand == FontShorthand::WebkitMiniControl;
++    return { WebKitFontFamilyNames::sansSerifFamily, isSmall ? 11.f : 40.f / 3, normalWeightValue() };
++}
++
++void SystemFontDatabase::platformInvalidate()
++{
++}
++
++} // namespace WebCore
+diff --git b/Source/WebCore/platform/thylacine/DragAndDropThylacine.cpp b/Source/WebCore/platform/thylacine/DragAndDropThylacine.cpp
+new file mode 100644
+index 0000000..b19c1ae
+--- /dev/null
++++ b/Source/WebCore/platform/thylacine/DragAndDropThylacine.cpp
+@@ -0,0 +1,154 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++
++#if ENABLE(DRAG_SUPPORT)
++
++#include "DocumentFragment.h"
++#include "DragController.h"
++#include "DragData.h"
++#include "DragImage.h"
++#include "Editor.h"
++#include "Pasteboard.h"
++#include "PasteboardContext.h"
++#include "SimpleRange.h"
++#include "StaticPasteboard.h"
++
++// The engine lets a pressed mouse select text only when it is built with drag and drop. A page may not begin a drag yet (WebDragClient.cpp) and none comes
++// from the desktop, so a drag has nothing in it here.
++namespace WebCore {
++
++const int DragController::MaxOriginalImageArea = 1500 * 1500;
++const int DragController::DragIconRightInset = 7;
++const int DragController::DragIconBottomInset = 3;
++const float DragController::DragImageAlpha = 0.75f;
++
++bool DragController::isCopyKeyDown(const DragData&)
++{
++    return false;
++}
++
++std::optional<DragOperation> DragController::dragOperation(const DragData&)
++{
++    return std::nullopt;
++}
++
++const IntSize& DragController::maxDragImageSize()
++{
++    static const IntSize maxDragImageSize(200, 200);
++    return maxDragImageSize;
++}
++
++void DragController::cleanupAfterSystemDrag()
++{
++}
++
++void DragController::declareAndWriteDragImage(DataTransfer&, Element&, const URL&, const String&)
++{
++}
++
++bool DragData::canSmartReplace() const
++{
++    return false;
++}
++
++bool DragData::containsColor() const
++{
++    return false;
++}
++
++bool DragData::containsFiles() const
++{
++    return false;
++}
++
++unsigned DragData::numberOfFiles() const
++{
++    return 0;
++}
++
++Vector<String> DragData::asFilenames() const
++{
++    return { };
++}
++
++bool DragData::containsPlainText() const
++{
++    return false;
++}
++
++String DragData::asPlainText() const
++{
++    return { };
++}
++
++Color DragData::asColor() const
++{
++    return { };
++}
++
++bool DragData::containsCompatibleContent(DraggingPurpose) const
++{
++    return false;
++}
++
++bool DragData::containsURL(FilenameConversionPolicy) const
++{
++    return false;
++}
++
++String DragData::asURL(FilenameConversionPolicy, String*) const
++{
++    return { };
++}
++
++bool DragData::shouldMatchStyleOnDrop() const
++{
++    return false;
++}
++
++std::unique_ptr<Pasteboard> Pasteboard::createForDragAndDrop(std::unique_ptr<PasteboardContext>&&)
++{
++    return makeUnique<StaticPasteboard>();
++}
++
++std::unique_ptr<Pasteboard> Pasteboard::create(const DragData&)
++{
++    return makeUnique<StaticPasteboard>();
++}
++
++void Pasteboard::setDragImage(DragImage, const IntPoint&)
++{
++}
++
++RefPtr<DocumentFragment> Editor::webContentFromPasteboard(Pasteboard&, const SimpleRange&, bool, bool&)
++{
++    return nullptr;
++}
++
++} // namespace WebCore
++
++#endif // ENABLE(DRAG_SUPPORT)
+diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
+index 437e9be..66548e5 100644
+--- a/Source/WebKit/PlatformThylacine.cmake
++++ b/Source/WebKit/PlatformThylacine.cmake
+@@ -45,6 +45,7 @@ list(APPEND WebKit_SOURCES
+     UIProcess/API/C/playstation/WKRunLoop.cpp
+     UIProcess/API/C/playstation/WKView.cpp
+ 
++    UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
+     UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
+ 
+     UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
+@@ -76,7 +77,7 @@ list(APPEND WebKit_SOURCES
+     WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositorPlayStation.cpp
+     WebProcess/WebPage/CoordinatedGraphics/ThreadedDisplayRefreshMonitorPlayStation.cpp
+ 
+-    WebProcess/WebPage/playstation/WebPagePlayStation.cpp
++    WebProcess/WebPage/thylacine/WebPageThylacine.cpp
+ 
+     WebProcess/thylacine/WebProcessMainThylacine.cpp
+     WebProcess/thylacine/WebProcessThylacine.cpp
+@@ -127,4 +128,5 @@ list(APPEND WebKit_PUBLIC_FRAMEWORK_HEADERS
+     UIProcess/API/C/playstation/WKRunLoop.h
+     UIProcess/API/C/playstation/WKView.h
+     UIProcess/API/C/playstation/WKViewClient.h
++    UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
+ )
+diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
+new file mode 100644
+index 0000000..2ec0c3c
+--- /dev/null
++++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
+@@ -0,0 +1,162 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WKPagePrivateThylacine.h"
++
++#include "APINavigationAction.h"
++#include "NativeWebKeyboardEvent.h"
++#include "WKAPICast.h"
++#include "WebPageProxy.h"
++#include <WebCore/WindowsKeyboardCodes.h>
++#include <array>
++#include <wtf/ASCIICType.h>
++#include <wtf/HexNumber.h>
++#include <wtf/text/MakeString.h>
++#include <wtf/unicode/CharacterNames.h>
++
++using namespace WebKit;
++
++namespace {
++
++// What a key is for a page: `code` is its place on the keyboard whatever is printed on it, `key` its name when it writes nothing, `identifier` the
++// older name that the engine itself still asks for.
++struct Key {
++    int number { 0 };
++    ASCIILiteral code { nullptr };
++    ASCIILiteral key { nullptr };
++    ASCIILiteral identifier { nullptr };
++};
++
++constexpr auto makeKeys()
++{
++    std::array<Key, 195> keys { };
++    auto row = [&](unsigned place, std::initializer_list<Key> list) {
++        for (auto& key : list)
++            keys[place++] = key;
++    };
++    row(1, { { VK_ESCAPE, "Escape"_s, "Escape"_s, "U+001B"_s },
++        { VK_1, "Digit1"_s }, { VK_2, "Digit2"_s }, { VK_3, "Digit3"_s }, { VK_4, "Digit4"_s }, { VK_5, "Digit5"_s }, { VK_6, "Digit6"_s },
++        { VK_7, "Digit7"_s }, { VK_8, "Digit8"_s }, { VK_9, "Digit9"_s }, { VK_0, "Digit0"_s }, { VK_OEM_MINUS, "Minus"_s }, { VK_OEM_PLUS, "Equal"_s },
++        { VK_BACK, "Backspace"_s, "Backspace"_s, "U+0008"_s }, { VK_TAB, "Tab"_s, "Tab"_s, "U+0009"_s },
++        { VK_Q, "KeyQ"_s }, { VK_W, "KeyW"_s }, { VK_E, "KeyE"_s }, { VK_R, "KeyR"_s }, { VK_T, "KeyT"_s }, { VK_Y, "KeyY"_s }, { VK_U, "KeyU"_s },
++        { VK_I, "KeyI"_s }, { VK_O, "KeyO"_s }, { VK_P, "KeyP"_s }, { VK_OEM_4, "BracketLeft"_s }, { VK_OEM_6, "BracketRight"_s },
++        { VK_RETURN, "Enter"_s, "Enter"_s, "Enter"_s }, { VK_CONTROL, "ControlLeft"_s, "Control"_s, "Control"_s },
++        { VK_A, "KeyA"_s }, { VK_S, "KeyS"_s }, { VK_D, "KeyD"_s }, { VK_F, "KeyF"_s }, { VK_G, "KeyG"_s }, { VK_H, "KeyH"_s }, { VK_J, "KeyJ"_s },
++        { VK_K, "KeyK"_s }, { VK_L, "KeyL"_s }, { VK_OEM_1, "Semicolon"_s }, { VK_OEM_7, "Quote"_s }, { VK_OEM_3, "Backquote"_s },
++        { VK_SHIFT, "ShiftLeft"_s, "Shift"_s, "Shift"_s }, { VK_OEM_5, "Backslash"_s },
++        { VK_Z, "KeyZ"_s }, { VK_X, "KeyX"_s }, { VK_C, "KeyC"_s }, { VK_V, "KeyV"_s }, { VK_B, "KeyB"_s }, { VK_N, "KeyN"_s }, { VK_M, "KeyM"_s },
++        { VK_OEM_COMMA, "Comma"_s }, { VK_OEM_PERIOD, "Period"_s }, { VK_OEM_2, "Slash"_s }, { VK_SHIFT, "ShiftRight"_s, "Shift"_s, "Shift"_s },
++        { VK_MULTIPLY, "NumpadMultiply"_s }, { VK_MENU, "AltLeft"_s, "Alt"_s, "Alt"_s }, { VK_SPACE, "Space"_s }, { VK_CAPITAL, "CapsLock"_s, "CapsLock"_s, "CapsLock"_s },
++        { VK_F1, "F1"_s, "F1"_s, "F1"_s }, { VK_F2, "F2"_s, "F2"_s, "F2"_s }, { VK_F3, "F3"_s, "F3"_s, "F3"_s }, { VK_F4, "F4"_s, "F4"_s, "F4"_s },
++        { VK_F5, "F5"_s, "F5"_s, "F5"_s }, { VK_F6, "F6"_s, "F6"_s, "F6"_s }, { VK_F7, "F7"_s, "F7"_s, "F7"_s }, { VK_F8, "F8"_s, "F8"_s, "F8"_s },
++        { VK_F9, "F9"_s, "F9"_s, "F9"_s }, { VK_F10, "F10"_s, "F10"_s, "F10"_s },
++        { VK_NUMLOCK, "NumLock"_s, "NumLock"_s, "NumLock"_s }, { VK_SCROLL, "ScrollLock"_s, "ScrollLock"_s, "Scroll"_s },
++        { VK_NUMPAD7, "Numpad7"_s, "Home"_s, "Home"_s }, { VK_NUMPAD8, "Numpad8"_s, "ArrowUp"_s, "Up"_s }, { VK_NUMPAD9, "Numpad9"_s, "PageUp"_s, "PageUp"_s },
++        { VK_SUBTRACT, "NumpadSubtract"_s }, { VK_NUMPAD4, "Numpad4"_s, "ArrowLeft"_s, "Left"_s }, { VK_NUMPAD5, "Numpad5"_s, "Clear"_s, "Clear"_s },
++        { VK_NUMPAD6, "Numpad6"_s, "ArrowRight"_s, "Right"_s }, { VK_ADD, "NumpadAdd"_s }, { VK_NUMPAD1, "Numpad1"_s, "End"_s, "End"_s },
++        { VK_NUMPAD2, "Numpad2"_s, "ArrowDown"_s, "Down"_s }, { VK_NUMPAD3, "Numpad3"_s, "PageDown"_s, "PageDown"_s }, { VK_NUMPAD0, "Numpad0"_s, "Insert"_s, "Insert"_s },
++        { VK_DECIMAL, "NumpadDecimal"_s, "Delete"_s, "U+007F"_s } });
++    row(86, { { VK_OEM_102, "IntlBackslash"_s }, { VK_F11, "F11"_s, "F11"_s, "F11"_s }, { VK_F12, "F12"_s, "F12"_s, "F12"_s } });
++    row(96, { { VK_RETURN, "NumpadEnter"_s, "Enter"_s, "Enter"_s }, { VK_CONTROL, "ControlRight"_s, "Control"_s, "Control"_s }, { VK_DIVIDE, "NumpadDivide"_s },
++        { VK_SNAPSHOT, "PrintScreen"_s, "PrintScreen"_s, "PrintScreen"_s }, { VK_MENU, "AltRight"_s, "Alt"_s, "Alt"_s } });
++    row(102, { { VK_HOME, "Home"_s, "Home"_s, "Home"_s }, { VK_UP, "ArrowUp"_s, "ArrowUp"_s, "Up"_s }, { VK_PRIOR, "PageUp"_s, "PageUp"_s, "PageUp"_s },
++        { VK_LEFT, "ArrowLeft"_s, "ArrowLeft"_s, "Left"_s }, { VK_RIGHT, "ArrowRight"_s, "ArrowRight"_s, "Right"_s }, { VK_END, "End"_s, "End"_s, "End"_s },
++        { VK_DOWN, "ArrowDown"_s, "ArrowDown"_s, "Down"_s }, { VK_NEXT, "PageDown"_s, "PageDown"_s, "PageDown"_s }, { VK_INSERT, "Insert"_s, "Insert"_s, "Insert"_s },
++        { VK_DELETE, "Delete"_s, "Delete"_s, "U+007F"_s } });
++    row(117, { { VK_OEM_PLUS, "NumpadEqual"_s } });
++    row(119, { { VK_PAUSE, "Pause"_s, "Pause"_s, "Pause"_s } });
++    row(125, { { VK_LWIN, "MetaLeft"_s, "Meta"_s, "Win"_s }, { VK_RWIN, "MetaRight"_s, "Meta"_s, "Win"_s }, { VK_APPS, "ContextMenu"_s, "ContextMenu"_s, "Apps"_s } });
++    row(183, { { VK_F13, "F13"_s, "F13"_s, "F13"_s }, { VK_F14, "F14"_s, "F14"_s, "F14"_s }, { VK_F15, "F15"_s, "F15"_s, "F15"_s }, { VK_F16, "F16"_s, "F16"_s, "F16"_s },
++        { VK_F17, "F17"_s, "F17"_s, "F17"_s }, { VK_F18, "F18"_s, "F18"_s, "F18"_s }, { VK_F19, "F19"_s, "F19"_s, "F19"_s }, { VK_F20, "F20"_s, "F20"_s, "F20"_s },
++        { VK_F21, "F21"_s, "F21"_s, "F21"_s }, { VK_F22, "F22"_s, "F22"_s, "F22"_s }, { VK_F23, "F23"_s, "F23"_s, "F23"_s }, { VK_F24, "F24"_s, "F24"_s, "F24"_s } });
++    return keys;
++}
++
++constexpr auto keys = makeKeys();
++
++} // namespace
++
++void WKPageHandleKey(WKPageRef page, uint16_t place, uint32_t character, WKEventModifiers wkModifiers, bool isDown, bool isRepeat)
++{
++    auto key = place < keys.size() ? keys[place] : Key { };
++    OptionSet<WebEventModifier> modifiers;
++    if (wkModifiers & kWKEventModifiersShiftKey)
++        modifiers.add(WebEventModifier::ShiftKey);
++    if (wkModifiers & kWKEventModifiersControlKey)
++        modifiers.add(WebEventModifier::ControlKey);
++    if (wkModifiers & kWKEventModifiersAltKey)
++        modifiers.add(WebEventModifier::AltKey);
++    if (wkModifiers & kWKEventModifiersMetaKey)
++        modifiers.add(WebEventModifier::MetaKey);
++    if (wkModifiers & kWKEventModifiersCapsLockKey)
++        modifiers.add(WebEventModifier::CapsLockKey);
++
++    // With Control held the layout gives a control character for a letter; the page is told the letter.
++    bool isControl = character && (character < 0x20 || character == 0x7f);
++    if (isControl && modifiers.contains(WebEventModifier::ControlKey) && character <= 26 && key.key.isNull())
++        character += modifiers.contains(WebEventModifier::ShiftKey) ? '@' : '`';
++    else if (isControl || character > UCHAR_MAX_VALUE || U_IS_SURROGATE(character))
++        character = 0;
++
++    // A keypad's key writes its digit or is the key that is printed below it.
++    bool isKeypad = StringView { key.code }.startsWith("Numpad"_s);
++    if (isKeypad && !character && place >= 71 && place <= 83) {
++        static constexpr std::array<int, 13> moves { VK_HOME, VK_UP, VK_PRIOR, VK_SUBTRACT, VK_LEFT, VK_CLEAR, VK_RIGHT, VK_ADD, VK_END, VK_DOWN, VK_NEXT, VK_INSERT, VK_DELETE };
++        key.number = moves[place - 71];
++    }
++
++    // The keys that shortcuts are made of go by what is printed on them, not by where they are.
++    if (!isKeypad && isASCIIAlphanumeric(character))
++        key.number = toASCIIUpper(character);
++
++    String text;
++    if (character)
++        text = String::fromCodePoint(character);
++    auto name = text;
++    auto identifier = String { key.identifier };
++    if (character)
++        identifier = makeString("U+"_s, hex(toASCIIUpper(character), 4));
++    else if (!key.key.isNull())
++        name = key.key;
++    else
++        name = "Unidentified"_s;
++    if (key.number == VK_RETURN)
++        text = "\r"_s;
++    else if (key.number == VK_TAB)
++        text = "\t"_s;
++    if (modifiers.contains(WebEventModifier::ControlKey) && key.number != VK_RETURN)
++        text = emptyString();
++    if (text.isNull())
++        text = emptyString();
++
++    toImpl(page)->handleKeyboardEvent(NativeWebKeyboardEvent { WebKeyboardEvent { WebEvent { isDown ? WebEventType::KeyDown : WebEventType::KeyUp, modifiers, MonotonicTime::now() },
++        text, name, key.code, identifier, key.number, place, false, std::nullopt, std::nullopt, isRepeat, isKeypad } });
++}
++
++bool WKNavigationActionIsForPageOfItsOwn(WKNavigationActionRef action)
++{
++    return toImpl(action)->mouseButton() == WebMouseEventButton::Middle || toImpl(action)->modifiers().contains(WebEventModifier::ControlKey);
++}
+diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
+new file mode 100644
+index 0000000..10e28eb
+--- /dev/null
++++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
+@@ -0,0 +1,44 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include <WebKit/WKBase.h>
++#include <WebKit/WKEvent.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// A key as Thylacine's display sends it: the number of its place on the keyboard (evdev's), and the character that the user's layout gives it, 0 for
++// none. What a page sees of it is made here.
++WK_EXPORT void WKPageHandleKey(WKPageRef, uint16_t place, uint32_t character, WKEventModifiers, bool isDown, bool isRepeat);
++
++// Whether the user asked for a link's page beside this one: with the middle button, or with Control held.
++WK_EXPORT bool WKNavigationActionIsForPageOfItsOwn(WKNavigationActionRef);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
+index 6416200..6fca863 100644
+--- a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
++++ b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
+@@ -260,8 +260,14 @@ void DrawingAreaProxyCoordinatedGraphics::update(uint64_t, UpdateInfo&& updateIn
+ 
+     incorporateUpdate(WTF::move(updateInfo));
+ 
++#if PLATFORM(THYLACINE)
++    // The page paints no other picture until this one is answered. It may have had the size that it is being told, and painted before it heard of it.
++    // An answer that nobody waits for does no harm.
++    send(Messages::DrawingArea::DisplayDidRefresh(MonotonicTime::now()));
++#else
+     if (!m_isWaitingForDidUpdateGeometry)
+         send(Messages::DrawingArea::DisplayDidRefresh(MonotonicTime::now()));
++#endif
+ }
+ 
+ void DrawingAreaProxyCoordinatedGraphics::exitAcceleratedCompositingMode(uint64_t, UpdateInfo&& updateInfo)
+diff --git a/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp b/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp
+index f99547b..0551cd6 100644
+--- a/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp
++++ b/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp
+@@ -149,21 +149,34 @@ void PageClientImpl::setCursorHiddenUntilMouseMoves(bool)
+ {
+ }
+ 
+-void PageClientImpl::registerEditCommand(Ref<WebEditCommandProxy>&&, UndoOrRedo)
++void PageClientImpl::registerEditCommand(Ref<WebEditCommandProxy>&& command, UndoOrRedo undoOrRedo)
+ {
++#if PLATFORM(THYLACINE)
++    m_undoController.registerEditCommand(WTF::move(command), undoOrRedo);
++#endif
+ }
+ 
+ void PageClientImpl::clearAllEditCommands()
+ {
++#if PLATFORM(THYLACINE)
++    m_undoController.clearAllEditCommands();
++#endif
+ }
+ 
+-bool PageClientImpl::canUndoRedo(UndoOrRedo)
++bool PageClientImpl::canUndoRedo(UndoOrRedo undoOrRedo)
+ {
++#if PLATFORM(THYLACINE)
++    return m_undoController.canUndoRedo(undoOrRedo);
++#else
+     return false;
++#endif
+ }
+ 
+-void PageClientImpl::executeUndoRedo(UndoOrRedo)
++void PageClientImpl::executeUndoRedo(UndoOrRedo undoOrRedo)
+ {
++#if PLATFORM(THYLACINE)
++    m_undoController.executeUndoRedo(undoOrRedo);
++#endif
+ }
+ 
+ void PageClientImpl::wheelEventWasNotHandledByWebCore(const NativeWebWheelEvent&)
+diff --git a/Source/WebKit/UIProcess/playstation/PageClientImpl.h b/Source/WebKit/UIProcess/playstation/PageClientImpl.h
+index 587aa4d..faff242 100644
+--- a/Source/WebKit/UIProcess/playstation/PageClientImpl.h
++++ b/Source/WebKit/UIProcess/playstation/PageClientImpl.h
+@@ -25,6 +25,7 @@
+ 
+ #pragma once
+ 
++#include "DefaultUndoController.h"
+ #include "PageClient.h"
+ #include <wtf/TZoneMalloc.h>
+ #if ENABLE(FULLSCREEN_API)
+@@ -179,6 +180,9 @@ private:
+ #endif
+ 
+     PlayStationWebView& m_view;
++#if PLATFORM(THYLACINE)
++    DefaultUndoController m_undoController;
++#endif
+ };
+ 
+ } // namespace WebKit
+diff --git a/Source/WebKit/WebProcess/WebCoreSupport/WebDragClient.cpp b/Source/WebKit/WebProcess/WebCoreSupport/WebDragClient.cpp
+index b3f2fc8..19031ef 100644
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebDragClient.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebDragClient.cpp
+@@ -50,7 +50,12 @@ void WebDragClient::willPerformDragSourceAction(DragSourceAction, const IntPoint
+ 
+ OptionSet<DragSourceAction> WebDragClient::dragSourceActionMaskForPoint(const IntPoint&)
+ {
++#if PLATFORM(THYLACINE)
++    // Nobody takes a drag over from the page yet.
++    return { };
++#else
+     return m_page.get()->allowedDragSourceActions();
++#endif
+ }
+ 
+ #if !PLATFORM(COCOA) && !PLATFORM(GTK) && !PLATFORM(WPE)
+diff --git b/Source/WebKit/WebProcess/WebPage/thylacine/WebPageThylacine.cpp b/Source/WebKit/WebProcess/WebPage/thylacine/WebPageThylacine.cpp
+new file mode 100644
+index 0000000..341e3b3
+--- /dev/null
++++ b/Source/WebKit/WebProcess/WebPage/thylacine/WebPageThylacine.cpp
+@@ -0,0 +1,197 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WebPage.h"
++
++#include <WebCore/BackForwardController.h>
++#include <WebCore/Editor.h>
++#include <WebCore/EventNames.h>
++#include <WebCore/KeyboardEvent.h>
++#include <WebCore/LocalFrameInlines.h>
++#include <WebCore/NotImplemented.h>
++#include <WebCore/Page.h>
++#include <WebCore/PlatformKeyboardEvent.h>
++#include <WebCore/PointerCharacteristics.h>
++#include <WebCore/Settings.h>
++#include <WebCore/UserAgent.h>
++#include <WebCore/WindowsKeyboardCodes.h>
++
++namespace WebKit {
++using namespace WebCore;
++
++void WebPage::platformInitialize(const WebPageCreationParameters&)
++{
++}
++
++void WebPage::platformReinitializeAccessibilityToken()
++{
++}
++
++void WebPage::platformDetach()
++{
++}
++
++bool WebPage::platformCanHandleRequest(const ResourceRequest&)
++{
++    return false;
++}
++
++String WebPage::platformUserAgent(const URL& url) const
++{
++    if (url.isNull() || !m_page->settings().needsSiteSpecificQuirks())
++        return emptyString();
++    return standardUserAgentForURL(url);
++}
++
++bool WebPage::hoverSupportedByPrimaryPointingDevice() const
++{
++    return true;
++}
++
++bool WebPage::hoverSupportedByAnyAvailablePointingDevice() const
++{
++    return true;
++}
++
++std::optional<PointerCharacteristics> WebPage::pointerCharacteristicsOfPrimaryPointingDevice() const
++{
++    return PointerCharacteristics::Fine;
++}
++
++OptionSet<PointerCharacteristics> WebPage::pointerCharacteristicsOfAllAvailablePointingDevices() const
++{
++    return PointerCharacteristics::Fine;
++}
++
++namespace {
++
++enum Modifier : unsigned { Control = 1, Alt = 2, Shift = 4 };
++
++struct Command {
++    int key;
++    unsigned modifiers;
++    ASCIILiteral name;
++};
++
++// What the keys do in a field and in a selection. The names are the editor's.
++constexpr Command commands[] = {
++    { VK_LEFT, 0, "MoveLeft"_s },
++    { VK_LEFT, Shift, "MoveLeftAndModifySelection"_s },
++    { VK_LEFT, Control, "MoveWordLeft"_s },
++    { VK_LEFT, Control | Shift, "MoveWordLeftAndModifySelection"_s },
++    { VK_RIGHT, 0, "MoveRight"_s },
++    { VK_RIGHT, Shift, "MoveRightAndModifySelection"_s },
++    { VK_RIGHT, Control, "MoveWordRight"_s },
++    { VK_RIGHT, Control | Shift, "MoveWordRightAndModifySelection"_s },
++    { VK_UP, 0, "MoveUp"_s },
++    { VK_UP, Shift, "MoveUpAndModifySelection"_s },
++    { VK_DOWN, 0, "MoveDown"_s },
++    { VK_DOWN, Shift, "MoveDownAndModifySelection"_s },
++    { VK_PRIOR, 0, "MovePageUp"_s },
++    { VK_PRIOR, Shift, "MovePageUpAndModifySelection"_s },
++    { VK_NEXT, 0, "MovePageDown"_s },
++    { VK_NEXT, Shift, "MovePageDownAndModifySelection"_s },
++    { VK_HOME, 0, "MoveToBeginningOfLine"_s },
++    { VK_HOME, Shift, "MoveToBeginningOfLineAndModifySelection"_s },
++    { VK_HOME, Control, "MoveToBeginningOfDocument"_s },
++    { VK_HOME, Control | Shift, "MoveToBeginningOfDocumentAndModifySelection"_s },
++    { VK_END, 0, "MoveToEndOfLine"_s },
++    { VK_END, Shift, "MoveToEndOfLineAndModifySelection"_s },
++    { VK_END, Control, "MoveToEndOfDocument"_s },
++    { VK_END, Control | Shift, "MoveToEndOfDocumentAndModifySelection"_s },
++    { VK_BACK, 0, "DeleteBackward"_s },
++    { VK_BACK, Shift, "DeleteBackward"_s },
++    { VK_BACK, Control, "DeleteWordBackward"_s },
++    { VK_DELETE, 0, "DeleteForward"_s },
++    { VK_DELETE, Control, "DeleteWordForward"_s },
++    { VK_DELETE, Shift, "Cut"_s },
++    { VK_INSERT, Control, "Copy"_s },
++    { VK_INSERT, Shift, "Paste"_s },
++    { VK_ESCAPE, 0, "Cancel"_s },
++    { VK_TAB, 0, "InsertTab"_s },
++    { VK_TAB, Shift, "InsertBacktab"_s },
++    { VK_RETURN, 0, "InsertNewline"_s },
++    { VK_RETURN, Control, "InsertNewline"_s },
++    { VK_RETURN, Alt, "InsertNewline"_s },
++    { VK_RETURN, Shift, "InsertLineBreak"_s },
++    { VK_A, Control, "SelectAll"_s },
++    { VK_B, Control, "ToggleBold"_s },
++    { VK_C, Control, "Copy"_s },
++    { VK_I, Control, "ToggleItalic"_s },
++    { VK_U, Control, "ToggleUnderline"_s },
++    { VK_V, Control, "Paste"_s },
++    { VK_V, Control | Shift, "PasteAsPlainText"_s },
++    { VK_X, Control, "Cut"_s },
++    { VK_Y, Control, "Redo"_s },
++    { VK_Z, Control, "Undo"_s },
++    { VK_Z, Control | Shift, "Redo"_s },
++};
++
++ASCIILiteral commandFor(int key, unsigned modifiers)
++{
++    for (auto& command : commands) {
++        if (command.key == key && command.modifiers == modifiers)
++            return command.name;
++    }
++    return { };
++}
++
++} // namespace
++
++// First comes the key and then, unless the page or this function took it, the character that it makes. A command that writes text waits for the
++// second, so that a page can refuse it: Tab moves the focus or writes a tab, and only WebCore knows which.
++bool WebPage::handleEditingKeyboardEvent(KeyboardEvent& event)
++{
++    RefPtr target = dynamicDowncast<Node>(event.target());
++    RefPtr frame = target ? target->document().frame() : nullptr;
++    auto* key = event.underlyingPlatformEvent();
++    if (!frame || !key || key->isSystemKey())
++        return false;
++
++    unsigned modifiers = (event.ctrlKey() ? Control : 0) | (event.altKey() ? Alt : 0) | (event.shiftKey() ? Shift : 0);
++    auto& names = eventNames();
++    if (event.type() == names.keydownEvent) {
++        auto command = frame->editor().command(commandFor(event.keyCode(), modifiers));
++        return !command.isTextInsertion() && command.execute(&event);
++    }
++    if (event.type() != names.keypressEvent)
++        return false;
++
++    if (event.charCode() == '\t' || event.charCode() == '\r') {
++        auto command = frame->editor().command(commandFor(event.charCode() == '\t' ? VK_TAB : VK_RETURN, modifiers));
++        return command.execute(&event);
++    }
++    if (event.charCode() < ' ' || event.charCode() == 0x7f || (modifiers & Control))
++        return false;
++    return frame->editor().insertText(key->text(), &event);
++}
++
++void WebPage::getPlatformEditorState(LocalFrame&, EditorState&) const
++{
++    notImplemented();
++}
++
++} // namespace WebKit
+diff --git a/Source/cmake/OptionsThylacine.cmake b/Source/cmake/OptionsThylacine.cmake
+index c9a1ae9..971e04e 100644
+--- a/Source/cmake/OptionsThylacine.cmake
++++ b/Source/cmake/OptionsThylacine.cmake
+@@ -73,6 +73,7 @@ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_SMOOTH_SCROLLING PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_VARIATION_FONTS PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MATHML PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_CONTEXT_MENUS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_DRAG_SUPPORT PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_OFFSCREEN_CANVAS PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_OFFSCREEN_CANVAS_IN_WORKERS PRIVATE ON)
+ 
+diff --git b/Tools/Boosty/CMakeLists.txt b/Tools/Boosty/CMakeLists.txt
+new file mode 100644
+index 0000000..251684d
+--- /dev/null
++++ b/Tools/Boosty/CMakeLists.txt
+@@ -0,0 +1,52 @@
++# The browser's own source is in Thylacine's tree (usr/boosty) and is compiled here, for it stands on the engine's insides and is linked with all of it.
++set(BOOSTY_DIR "" CACHE PATH "The directory of Boosty's source; without one there is no Boosty")
++
++set(Boosty_SOURCES
++    ${BOOSTY_DIR}/Address.cpp
++    ${BOOSTY_DIR}/Colors.cpp
++    ${BOOSTY_DIR}/Ink.cpp
++    ${BOOSTY_DIR}/LineEdit.cpp
++    ${BOOSTY_DIR}/Tab.cpp
++    ${BOOSTY_DIR}/Window.cpp
++    ${BOOSTY_DIR}/main.cpp
++    ${TOOLS_DIR}/PagePaint/pagepaint.cpp
++)
++
++# The program that paints a page without a window is this one under another name.
++set_source_files_properties(${TOOLS_DIR}/PagePaint/pagepaint.cpp PROPERTIES COMPILE_DEFINITIONS "main=pagePaintMain")
++
++set(Boosty_PRIVATE_INCLUDE_DIRECTORIES
++    ${CMAKE_BINARY_DIR}
++    ${BOOSTY_DIR}
++)
++
++set(Boosty_FRAMEWORKS
++    JavaScriptCore
++    WTF
++    WebCore
++    WebKit
++    bmalloc
++)
++
++set(Boosty_PRIVATE_LIBRARIES
++    PNG::PNG
++)
++
++if (THYLACINE)
++    # The C client of Halcyon's display, the same that SDL has.
++    set(BOOSTY_TAP_DIR "${BOOSTY_DIR}/../ports/sdl2/thylacine" CACHE PATH "The directory of thyla_tap.c")
++    list(APPEND Boosty_SOURCES
++        ${BOOSTY_DIR}/TileScreen.cpp
++        ${BOOSTY_TAP_DIR}/thyla_tap.c
++    )
++    list(APPEND Boosty_PRIVATE_INCLUDE_DIRECTORIES
++        ${BOOSTY_TAP_DIR}
++        ${BOOSTY_DIR}/../lib/libt/include
++    )
++else ()
++    list(APPEND Boosty_SOURCES ${BOOSTY_DIR}/PaperScreen.cpp)
++endif ()
++
++WEBKIT_EXECUTABLE_DECLARE(Boosty)
++WEBKIT_EXECUTABLE(Boosty)
++set_target_properties(Boosty PROPERTIES OUTPUT_NAME boosty)
+diff --git a/Tools/PlatformThylacine.cmake b/Tools/PlatformThylacine.cmake
+index b72bec6..a5ad8dc 100644
+--- a/Tools/PlatformThylacine.cmake
++++ b/Tools/PlatformThylacine.cmake
+@@ -1,3 +1,6 @@
+ if (ENABLE_WEBKIT)
+     add_subdirectory(PagePaint)
++    if (BOOSTY_DIR)
++        add_subdirectory(Boosty)
++    endif ()
+ endif ()
