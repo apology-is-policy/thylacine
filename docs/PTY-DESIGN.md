@@ -638,8 +638,11 @@ too. A ^D that came in a write waits with its writer, a terminal's window or the
 renderer. Those keep what was refused, with later keys behind it, and offer the whole again
 (`ptyhold::typed`, `feed_drain_with`; at most 4096 bytes for a program that does not read,
 the newest dropped). So ptyfs and the console's feed keep the length and a sum of what a line
-mode refused, and a write that begins with those bytes is that offer. Another writer may have
-dropped them: what it sends then is new, unless it is the same bytes, which costs one ^D. One typed in raw mode carries no mark: like
+mode refused, and a write that begins with those bytes is that offer. A terminal's window can
+hold more while its program may still read, so ptyfs keeps the sum of the first 4096 as well:
+the offer comes whole or cut to those. Another writer may have dropped them: what it sends then
+is new, unless it is the same bytes, which costs one ^D. A SAK makes the console forget what it
+kept, for the renderer that is refused in an episode drops what it holds. One typed in raw mode carries no mark: like
 the text around it, it is what the mode that takes it makes of it. And a trusted episode
 that its authority leaves in a line mode takes all that nobody has read with it, whichever
 mode it began in: the marks, the lines, the unfinished line, and what waits in the side

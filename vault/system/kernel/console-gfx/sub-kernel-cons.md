@@ -128,6 +128,9 @@ line mode refused, if a ^D is among it; a write that begins with those bytes is 
 again. The mode write that leaves the line mode marks them gone (`feed_gone`), and a ^D
 among those is taken and nothing is left of it. A refusal is judged against the count of
 line modes left (`line_modes_left`), so a mode write between it and the note is not missed.
+In the same way it is judged against the count of inputs forgotten: a SAK that falls into the
+offer leaves no note, or the user's next ^D would be taken for the one the renderer dropped
+(S29-590; `cons.episode_forgets_what_the_feed_kept`).
 A renderer that has dropped the rest
 sends other bytes, and they are what they are (`cons.eof_refused_of_the_feed`). No copy is
 kept: two texts with one sum would cost one ^D.

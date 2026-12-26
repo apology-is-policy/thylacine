@@ -22,6 +22,20 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 11:55Z-12:22Z): round 12 finds five small things, and they are cured
+
+Branch corona/after-landing, with corona/relief's test runner merged in. Opus 5.6. One Opus 5.6 reviewer read everything that no reviewer had seen: the ^D of one line mode, the settling that gives way, the helpers of an unmap, the runner's wait. Nothing of weight (0/0/0/5). It ran the console's ^D through 6000 random rounds and the helpers' protocol on four threads.
+
+**A terminal's window can hold more than ptyfs remembered (S29-589).** ptyfs knew an offer again by its first 4096 bytes. A window holds more while its program may still read, so a ^D behind them reached the raw prompt as a key. The sum of the whole is kept now, and beside it that of the first 4096, for a window that has cut.
+
+**A SAK inside an offer (S29-590).** The trusted episode makes the console forget what it kept of the renderer's bytes. The write under way then noted them again, and the user's next ^D was taken for one that had been dropped. The console counts how often it forgot, and a write that began before keeps nothing.
+
+**The runner says when the teller does not rest (S29-591),** once, and reddens the test that has just ended. Before it waited two seconds for each of 3276 tests without a word.
+
+**Two tests and some sentences (S29-592).** An unmap has three helpers in its test now, which end in another order than they came. Five comments said what is not so any more; two of them stood above the wrong function.
+
+**Checked:** ptyfs's self-test on the host, green, and red with each of 23 planted faults, the old rule among them. The kernel files compile. **Not run when this was written:** any kernel test of this commit, its four new planted faults, and what the entry below still owes.
+
 ## 2026-12-26 (corona, 11:17Z-11:32Z): a helper frees what it takes, and is waited for
 
 Branch corona/after-landing, on dfe6c7492, for after the landing. Opus 5.6.

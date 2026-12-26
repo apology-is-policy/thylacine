@@ -405,11 +405,11 @@ struct vma_gone {
 //   - a fork copies whole Burrows, so it finishes what is leaving first
 //     (burrow_fork_ahead).
 // With no struct for a part, that part is released in the hold. A mapping that another Proc
-// shared in never leaves, for its sharer's teardown looks for it in the list or not at all,
-// and a program has at most one for each open file; nor does a device window, which only a
-// driver has, and whose claim is free when the unmap returns. A waterhole's mapping leaves,
-// though it counts as shared in. The leaves of any go in the hold, and past GONE_TABLES the
-// tables they empty after it.
+// shared in never leaves, for its sharer's teardown looks for it in the list or not at all;
+// how many a program has is bounded by its budget of shared-in pages. Nor does a device
+// window, which only a driver has, and whose claim is free when the unmap returns. A
+// waterhole's mapping leaves, though it counts as shared in. The leaves of any go in the
+// hold, and past GONE_TABLES the tables they empty after it.
 #define GONE_TABLES 64u
 //
 // *out is written on every path. Caller holds as->lock, then calls burrow_gone_end.

@@ -1001,7 +1001,8 @@ void test_long_loops_help_frees_what_it_takes(void) {
 
 // An unmap whose last piece another call has taken: it ends when that one has freed it, and
 // not before, for its program may ask for as much again. One that is to die does not wait,
-// and its helper ends without it. The piece is held here, in the place of a helper.
+// and its helpers end without it. The piece is held here, in the place of three helpers, of
+// which the middle one ends first and the last to come ends last.
 static u32 g_ll_devices, g_ll_shared;
 static void ll_who_leaves_at_a_gap(u64 at);
 static struct vma_gone g_ll_helped;
@@ -1021,12 +1022,12 @@ static const char *ll_helped_unmap(struct Proc *p, bool dies) {
     const u64 live = burrow_total_created() - burrow_total_destroyed();
     const u64 va   = ll_many(p, 400);
     struct vma_dead dead = { 0 };
-    struct vma_help help;
+    struct vma_help help[3];
     if (!va) return "fixture: 400 mappings";
     spin_lock(&as->lock);
     const int rc = vma_unmap_in(as, true, p, va, 400 * PAGE_SIZE, &g_ll_helped);
     if (rc == 0) vma_leaving_piece_in(as, &g_ll_helped, &dead);
-    vma_help_begin_in(&g_ll_helped, &help);
+    for (u32 i = 0; i < 3; i++) vma_help_begin_in(&g_ll_helped, &help[i]);
     const bool all = rc == 0 && !g_ll_helped.leaving && dead.burrows;
     spin_unlock(&as->lock);
     g_ll_ended  = 0;
@@ -1043,19 +1044,35 @@ static const char *ll_helped_unmap(struct Proc *p, bool dies) {
         TEST_YIELD_UNTIL_SOFT(ll_owner_ended());
     }
     const bool early = ll_owner_ended();
-    const bool let_go = help.of == NULL;
+    u32 let_go = 0;
+    for (u32 i = 0; i < 3; i++) let_go += help[i].of == NULL;
     if (early) g_ll_helped = (struct vma_gone){ 0 };    // its stack is another call's
     vma_dead_finish(&dead);
-    spin_lock(&as->lock);
-    vma_help_end_in(&help);
-    spin_unlock(&as->lock);
+    bool each = true;
+    for (u32 i = 0; i < 3; i++) {
+        static const u8 order[3] = { 1, 0, 2 };
+        each = each && (dies || (t && test_thread_sleeping(g_ll_owner, tid)));
+        spin_lock(&as->lock);
+        vma_help_end_in(&help[order[i]]);
+        spin_unlock(&as->lock);
+    }
     TEST_YIELD_UNTIL_SOFT(ll_owner_ended());
+    const bool back = ll_owner_ended();
+    if (t && !back) {                                   // or the join below never ends
+        spin_lock(&as->lock);
+        vma_help_forget_in(&g_ll_helped);
+        (void)wakeup(&g_ll_helped.unhelped);
+        spin_unlock(&as->lock);
+        TEST_YIELD_UNTIL_SOFT(ll_owner_ended());
+    }
     if (t) test_thread_join_reaped(g_ll_owner, tid, &g_ll_exited);
     __atomic_store_n(&g_ll_owner->group_exit_msg, NULL, __ATOMIC_RELEASE);
-    if (!all || !t)        return "fixture: an unmap of 400 mappings, and a helper with the last 144";
+    if (!all || !t)        return "fixture: an unmap of 400 mappings, and helpers with the last 144";
     if (!waits)            return "the unmap waits for its helper";
     if (early != dies)     return dies ? "one that is to die does not" : "until that has freed its piece";
-    if (let_go != dies)    return "and its helper knows it";
+    if (let_go != (dies ? 3u : 0u)) return "and its helpers know it";
+    if (!each)             return "it waits for each of its helpers";
+    if (!back)             return "and comes back when the last has ended";
     if (!dies && g_ll_at_end != live) return "all of it is free when it returns";
     if (as->leaving || burrow_total_created() - burrow_total_destroyed() != live) return "nothing is left";
     return NULL;

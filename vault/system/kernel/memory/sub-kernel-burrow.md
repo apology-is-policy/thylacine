@@ -1082,8 +1082,9 @@ nothing, which left all of it to one thread (below). Now it frees and is waited 
 (`long_loops.the_unmap_waits_for_its_helper`, and on the host a sleeping unmap that ends inside its
 helper). A thread that is to die does not wait. It clears `of` in each help and leaves, for a
 helper always frees what it holds, and one that finds `of` empty touches the unmap's stack no more
-(`long_loops.a_dying_unmap_does_not_wait`). The wait is as long as one piece takes to free, which
-may include a file's last close at a server; the unmap would have made that close itself. A thread that is to die ends the
+(`long_loops.a_dying_unmap_does_not_wait`). The wait is as long as one piece takes to free. That
+includes no server's answer: a file's last close sends its clunk and goes (`dev9p_close`). The helpers
+may end in any order. A thread that is to die ends the
 call in the first step only, with nothing unmapped (`long_loops.dying_unmap`). The first form (2026-12-25, never on
 `main`) unmapped piece by piece, and what a sibling mapped meanwhile could have it refused
 after its first piece (audit round 28, F2).
@@ -1096,7 +1097,7 @@ short unmap (`long_loops.one_leaves_at_a_time`). Before that rule each thread in
 could hold 65,280 of them, counted nowhere (audit round 29, F2). What the mappings leave dead, the
 Burrows and the claims, has the same bound: who releases a piece frees it before it takes another,
 so a thread holds the records of 256 mappings (`long_loops.help_frees_what_it_takes`), and those of
-what its own hold took whole: shares, at most one for each open file, and a driver's device windows,
+what its own hold took whole: shares, as many as the budget of shared-in pages lets it have, and a driver's device windows,
 for which there is no such bound.
 While helpers left the dead to the unmap's call, that could wait for its CPU with as many as it had
 mappings, and the next long unmap start beside it; and a waterhole's mappings did not leave at all,

@@ -340,7 +340,8 @@ void retain_hold_put(struct retain_hold *h) {
     retain_settle_owed(owed);
 }
 
-// An unmap owes a claim for each mapping it took, and shared-in ones all go in its one hold.
+// An unmap owes a claim for each mapping that went in its hold: up to a piece of waterholes',
+// and every one that another Proc shared in.
 void retain_settle_owed(struct retain_hold *owed) {
     for (size_t i = 0; owed; i++) {
         struct retain_hold *h = owed;

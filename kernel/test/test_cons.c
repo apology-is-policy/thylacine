@@ -4582,6 +4582,47 @@ void test_cons_episode_feed_straddling_begin(void) {
     TEST_ASSERT(err == NULL, err ? err : "feed straddling BEGIN");
 }
 
+// A renderer offers a ^D again that a full ring refuses, and a SAK falls into the offer. The
+// renderer is refused then and drops it. The next ^D is the user's, at a job in the same line
+// mode, and ends that job's input: once, and with the first press. The control has no SAK: the
+// offer is known again, and a mode write between takes it away.
+void test_cons_episode_forgets_what_the_feed_kept(void) {
+    static const u8 end[] = { CONS_EOF };
+    static u8 buf[1024];
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    const char *err = NULL;
+    for (u32 sak = 0; sak < 2 && !err; sak++) {
+        cons_test_reset();
+        cons_test_set_termios(0u);
+        while (cons_rx_input((u8)'.', false)) { }
+        cons_test_set_termios(CONS_ICANON);
+        g_window_sak = false;
+        if (cons_feed_write(end, 1) != 0L)              { err = "premise: a full ring refuses the ^D"; break; }
+        cons_test_set_window_hook(window_open_episode);
+        g_window_sak = sak != 0;
+        long again = cons_feed_write(end, 1);
+        cons_test_set_window_hook(NULL);
+        if (again != 0L || g_window_sak)                { err = "premise: and the offer again, whatever falls into it"; break; }
+        if (sak) {
+            if (!cons_episode_active() || cons_feed_write(end, 1) != -1L)
+                                                        { err = "premise: an episode refuses the renderer"; break; }
+            (void)cons_episode_end();
+        } else {
+            (void)cons_try_drain(buf, (long)sizeof(buf));
+            (void)cons_set_mode_cmd("-icanon", 7, true);
+            (void)cons_set_mode_cmd("+icanon", 7, true);
+        }
+        long took = cons_feed_write(end, 1);
+        long got  = cons_try_drain(buf, (long)sizeof(buf));
+        if (took != 1L)                                 err = "with room the ^D is taken";
+        else if (sak && got != 0L)                      err = "after the episode a ^D ends the input, with the first press";
+        else if (!sak && got != -1L)                    err = "control: one that its line mode refused goes with that";
+    }
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "a SAK inside an offer");
+}
+
 // A SAK repeated during an open episode must not replace the saved pre-SAK
 // owner. S1 is unseated by the first SAK; S2 takes the empty owner slot
 // mid-episode; the second SAK unseats S2 and must leave S1 saved, so END hands

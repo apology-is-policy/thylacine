@@ -2797,6 +2797,8 @@ struct test_case g_tests[] = {
                                        test_cons_episode_saved_owner_death, false, NULL },
     { "cons.episode_mode_write_straddling_begin",
                                        test_cons_episode_mode_write_straddling_begin, false, NULL },
+    { "cons.episode_forgets_what_the_feed_kept",
+                                       test_cons_episode_forgets_what_the_feed_kept, false, NULL },
     { "cons.episode_feed_straddling_begin",
                                        test_cons_episode_feed_straddling_begin, false, NULL },
     { "cons.episode_repeat_sak_keeps_saved_owner",
@@ -5676,12 +5678,17 @@ static void test_drain_run_tree(void) {
 }
 
 // The kernel's own threads rest while nothing is asked of them, so a test may assert that
-// nothing is runnable. One comes back by itself: the pressure teller sleeps a gap after each
+// nothing is runnable. The pressure teller comes back by itself: it sleeps a gap after each
 // walk, and is runnable for a moment when that is over, in whichever test runs by then. So it
-// is waited for between two tests. One that does not come to rest is left for the assertion.
-static void test_wait_for_the_teller(void) {
+// is waited for between two tests; false if it does not come to rest. An idle closer of the 9P
+// client does the same while a retired peer waits for it, and its tests wait for that.
+static bool test_teller_rests(void) {
     const u64 t0 = timer_now_ns();
-    while (!pressure_teller_rests_for_test() && timer_now_ns() - t0 < TEST_STRAY_WAIT_NS) sched();
+    while (!pressure_teller_rests_for_test()) {
+        if (timer_now_ns() - t0 >= TEST_STRAY_WAIT_NS) return false;
+        sched();
+    }
+    return true;
 }
 
 // #134's child-Proc wait expiries, named where they are observed: after every
@@ -5732,13 +5739,14 @@ void test_run_all(void) {
     int stray_probe = -1;
     bool standing_child = wait_pid_for(-1, WAIT_WNOHANG, &stray_probe) == 0;
 
+    bool teller_awake = false;
+    (void)test_teller_rests();
     for (int i = 0; g_tests[i].fn != NULL; i++) {
         current_test = &g_tests[i];
         current_test->failed = false;
         current_test->fail_msg = NULL;
         g_test_skipped = false;
         total_count++;
-        test_wait_for_the_teller();
 
         uart_puts("    [test] ");
         uart_puts(current_test->name);
@@ -6087,6 +6095,15 @@ void test_run_all(void) {
             uart_puts("SCRATCH-HELD(");
             uart_putdec(scratch_held);
             uart_puts(") ");
+        }
+
+        // Last, for a release above can be news for it. One that never rests would cost
+        // every later test the same wait, so it is waited for no more.
+        if (!teller_awake && !test_teller_rests()) {
+            teller_awake = true;
+            uart_puts("TELLER-AWAKE ");
+            if (!current_test->failed)
+                test_fail("the pressure teller does not come to rest (see TELLER-AWAKE)");
         }
 
         // #134: a bounded wait inside a CHILD PROC's entry thunk cannot fail the

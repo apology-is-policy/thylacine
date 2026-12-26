@@ -205,7 +205,6 @@ impl Proc {
         (p, t)
     }
 
-    /// The flag and nothing else: the kernel has no note for SIGCANCEL, so a wait goes on.
     /// Until this thread, another's, stands in a wait and has looked in vain at what there is
     /// now: the first of the two looks may have begun before.
     pub fn waits(&self) {
@@ -216,6 +215,7 @@ impl Proc {
         }
     }
 
+    /// The flag and nothing else: the kernel has no note for SIGCANCEL, so a wait goes on.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }

@@ -1361,6 +1361,7 @@ void test_cons_episode_trusted_death_ends(void);
 void test_cons_episode_saved_owner_death(void);
 void test_cons_episode_mode_write_straddling_begin(void);
 void test_cons_episode_feed_straddling_begin(void);
+void test_cons_episode_forgets_what_the_feed_kept(void);
 void test_cons_episode_repeat_sak_keeps_saved_owner(void);
 void test_cons_episode_fixture_fails_clean(void);
 void test_proc_console_relinquish(void);
