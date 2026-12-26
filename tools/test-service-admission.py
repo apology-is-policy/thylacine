@@ -30,7 +30,7 @@ def main():
   'SNAPSHOT':source('kernel/proc.c','bool proc_service_identity_snapshot','// A-1a: proc_apply_identity'),
   'ADMISSION_DECL':source('kernel/include/thylacine/devsrv.h','struct SrvServiceTarget {','// F2 close (P5-corvus'),
   'AUTHORIZED':source('kernel/devsrv.c','bool devsrv_srv_connect_authorized','s64 devsrv_open_errno'),
-  'ADMISSION':source('kernel/devsrv.c','struct srv_post_snapshot {','struct Spoor *devsrv_open_connect'),
+  'ADMISSION':source('kernel/devsrv.c','struct srv_post_snapshot {','static struct Spoor *srv_session_of('),
  }
  fixture=(ROOT/'tools/host-tests/service-admission.c').read_text()
  for key,value in pieces.items():fixture=fixture.replace('/* ACTUAL_'+key+' */',value)

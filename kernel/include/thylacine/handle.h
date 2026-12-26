@@ -752,8 +752,8 @@ int handle_get_cloexec(struct Proc *p, hidx_t h);
 // #91-follow (non-blocking pipes): O_NONBLOCK is a per-open-file (per-Spoor)
 // status flag (CNONBLOCK), not a per-fd one, except on a file whose Dev has read_now
 // (a hypha's end): there it is the handle's own, a dup and a fork copy it, and a file
-// that comes by a spawn or a claim starts without it. set_nonblock sets/clears it (a
-// non-Spoor fd is a no-op success); get_status_flags reads the access mode (omode & 3)
+// that comes by a spawn or a claim starts without it. A /srv listener keeps its own.
+// set_nonblock sets/clears it (any other kind is a no-op success); get_status_flags reads the access mode (omode & 3)
 // + the nonblock bit for F_GETFL. Both return -1 on a bad/closed fd. See
 // kernel/handle.c for the lock-domain argument.
 int handle_set_nonblock(struct Proc *p, hidx_t h, bool on);
@@ -763,8 +763,8 @@ int handle_get_status_flags(struct Proc *p, hidx_t h,
 // B-3b: everything F_GETFD and F_GETFL report, read under ONE table-lock hold so
 // the descriptor flag and the open-file status describe the same occupant of
 // the slot (two calls could straddle a peer's close and reuse). `omode` is the
-// Spoor's open-time omode word, unmasked (access mode, OTRUNC, OAPPEND); a
-// non-Spoor fd reports 0 and nonblock false. Returns 0, or -1 for an
+// Spoor's open-time omode word, unmasked (access mode, OTRUNC, OAPPEND); a /srv
+// listener reports ORDWR and its flag, any other kind 0 and nonblock false. Returns 0, or -1 for an
 // out-of-range or free slot.
 struct handle_status {
     bool cloexec;

@@ -942,7 +942,12 @@ The discipline lives in [[lock-9p-client-c-lock]]; load-bearing here:
   `stop_unwinds` -- the reader recv for its whole tenure, the non-reader rpc
   sleep, the send/tag progress park -- so a stop returns `SLEEP_INTR` and the
   caller's loop parks the thread in `client_debug_stop_park`, bracketed by
-  `rpc->stop_parked` under `c->lock`; on resume it re-runs the election. A
+  `rpc->stop_parked` under `c->lock`; on resume it re-runs the election. Two
+  exceptions, both in a handshake, whose client nobody shares yet: a Tversion
+  (`client_run_ex`'s NOTAG branch) parks where it sleeps; and a caller that
+  others wait for (`Thread.stop_gives_up`, vote 226) does not park at all: its
+  Tversion unwinds, and `client_debug_stop_park` marks its session dead instead
+  (`client_stop_gives_up`), so the handshake fails and says why. A
   waiter parked in place re-slept on resume without re-electing, after a
   departing reader had skipped it as stopped.
 - A handoff that leaves the role free and undesignated wakes
