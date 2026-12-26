@@ -1,0 +1,32 @@
+#!/bin/bash
+# run.sh PROGRAM DIR: on a throwaway Linux machine, pagepaint over every test page. DIR holds the pages, the pictures, one .out per step and `steps` (a line
+# "STEP name rc N Ss" each). A step that is red says why in why-*.out: the stacks of what crashed, or of every process 20 seconds into a second try.
+set -uo pipefail
+b=$1; cd "$2" || exit 1
+command -v gdb > /dev/null && command -v strace > /dev/null || { sudo apt-get update -q; sudo apt-get install -y -q gdb strace; } > gdb-install.log 2>&1
+ulimit -c unlimited; sudo sysctl -q "kernel.core_pattern=$PWD/core.%p"
+stacks() { for c in core.*; do [ -f "$c" ] || continue; echo "== $c: $(file "$c" | grep -oE "execfn[^,]*|from '[^']*'" | tr '\n' ' ')"; timeout 120 gdb -batch -nx -iex 'set debuginfod enabled off' -ex 'info program' -ex 'bt 40' -ex 'info registers pc sp x0 x1 x8' -ex 'thread apply all bt 12' "$b" "$c" 2>&1 | grep -vE '^(\[New|warning|\[Thread)' | cut -c1-260 | head -n 260; sudo rm -f "$c"; done; }
+step() { # name, lines to show, command
+    local n=$1 lines=$2 r=0 s; shift 2; s=$(date +%s); "$@" > "$n.out" 2>&1 || r=$?
+    echo "STEP $n rc $r $(( $(date +%s) - s ))s" | tee -a steps; tail -n "$lines" "$n.out" | cut -c1-300
+    ls core.* > /dev/null 2>&1 && { stacks > "why-$n.out"; echo "a crash, see why-$n.out:"; grep -E '^(==|#)' "why-$n.out" | head -n 30 | cut -c1-200; }
+    return $r
+}
+hung() { # name, command: where every process stands
+    local n=$1 e p; shift; "$@" > "again-$n.out" 2>&1 & sleep 20
+    for p in $(ls /proc | grep -E '^[0-9]+$'); do e=$(readlink "/proc/$p/exe" 2> /dev/null) || continue; [ "$e" = "$b" ] || continue
+        echo "== $p $(tr '\0' ' ' < "/proc/$p/cmdline")"; sudo timeout 60 gdb -batch -nx -iex 'set debuginfod enabled off' -p "$p" -ex 'thread apply all bt 25' 2>&1 | grep -E '^(Thread|#)' | cut -c1-260 | head -n 400; done > "why-$n-hung.out"
+    wait; grep -E '^==' "why-$n-hung.out" | cut -c1-120; grep -A 14 'Thread 1 ' "why-$n-hung.out" | head -n 60 | cut -c1-200
+}
+page() { local n=$1 lines=$2; shift 2; step "$n" "$lines" "$@" || { grep -q 'not done after\|did not load' "$n.out" && hung "$n" "$@"; }; }
+here=file://$PWD
+page page 40 "$b" "$here/page.html" page.png 1024 768 60
+for j in 1 0; do page loop$j 3 env JSC_useJIT=$j "$b" "$here/loop.html" loop.png 320 240 60; done
+step look 12 python3 look.py page.png
+page reach 12 "$b" "$here/reach.html" reach.png 1024 768 60
+step lookreach 12 python3 look.py reach.png reach
+page moves 12 "$b" "$here/reach.html#moves" moves.png 1024 768 60
+step keeptest 60 env TRUST=1 bash keeptest.sh "$b" keep
+for f in keep/*.out keep/server.log keep/files.txt; do echo "== $f"; tail -n 25 "$f" | cut -c1-200; done > keep.out
+page real 5 "$b" https://example.com/ real.png 1024 768 60
+exit 0

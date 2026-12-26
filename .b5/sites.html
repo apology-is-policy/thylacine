@@ -15,7 +15,12 @@ const set = (site, lines) => ask(site + "/set", { method: "POST", body: lines.jo
     if (location.hostname == "localhost") {
         await set("", ["strict=1; SameSite=Strict", "lax=1; SameSite=Lax", "none=1; SameSite=None", "plain=1", "odd=1; SameSite=Whatever", "secure=1; Secure"].map(line => line + "; Max-Age=86400"));
         document.cookie = "written=1; SameSite=Strict; Max-Age=86400";
-        said.push("own " + names(await ask("/cookie")), "script " + names(document.cookie));
+        said.push("own " + names(await ask("/cookie")));
+        // A cookie that no script may touch, ended by a date long past: its name is free again.
+        await set("", ["ended=1; HttpOnly; Max-Age=86400"]);
+        await set("", ["ended=1; HttpOnly; Expires=Wed, 01 Jan 2020 00:00:00 GMT"]);
+        document.cookie = "ended=2";
+        said.push("script " + names(document.cookie));
     } else {
         said.push("asked " + names(await ask(other + "/cookie")));
         await set(other, ["latelax=1; SameSite=Lax; Max-Age=86400", "latenone=1; SameSite=None; Max-Age=86400"]);

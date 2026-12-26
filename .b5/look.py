@@ -28,14 +28,14 @@ def is_(name,x,y,want,by=2):
 def done(): print(f'{w} x {h}, {red} red'); sys.exit(1 if red else 0)
 if sys.argv[2:]==['reach']:
     W=(255,255,255); green,blue,yellow,brick,teal,violet=(0x0a,0x7f,0x3c),(0x1f,0x6f,0xd0),(0xe0,0xa1,0),(0xc0,0x3a,0x2b),(0,0x8b,0x8b),(0x5a,0x2c,0xa0)
-    is_('the ground',10,10,W)
+    is_('the ground',10,10,W); is_('the first point',0,0,W)
     for i,(name,c) in enumerate((('translateZ',green),('turned round',blue),('will-change',yellow),('inverted',(0,0,0)),('blurred',brick),('animated',teal),('blended',(0x80,)*3),('masked',violet))): is_(name,70+120*i,50,c)
     is_('beside the blurred box',488,50,W,8); is_('the blurred edge',500,50,(0xdf,0x9c,0x95),24)
     for i,(name,c) in enumerate((('the canvas',blue),('a bitmap from a canvas without a page',brick),(None,W),('fixed',green),('scrolled',teal),('an SVG filter',yellow),('a large canvas',violet),('a canvas drawn by a worker',blue))):
         if name: is_(name,70+120*i,130,c)
     done()
 G=(0xf4,0xf6,0xf1)
-is_('the ground',10,10,G); is_('a box by CSS',70,50,(0x0a,0x7f,0x3c)); is_('its edge outside',19,50,G); is_('its edge inside',20,50,(0x0a,0x7f,0x3c))
+is_('the ground',10,10,G); is_('the first point',0,0,G); is_('a box by CSS',70,50,(0x0a,0x7f,0x3c)); is_('its edge outside',19,50,G); is_('its edge inside',20,50,(0x0a,0x7f,0x3c))
 is_('the canvas',145,25,(0x1f,0x6f,0xd0)); is_('the ring on it',190,30,(255,255,255),40); is_('the drawing',265,25,(0xe0,0xa1,0x00)); is_('its triangle',310,70,(0x5a,0x2c,0xa0))
 is_('the gradient, left',385,50,(242,0,13),8); is_('the gradient, right',474,50,(14,0,241),8); is_('the round box',550,50,(0xc0,0x3a,0x2b)); is_('its cut corner',501,21,G)
 is_('half see-through',670,50,tuple(x//2 for x in G),2); is_('the box a script made',790,50,(0,0x8b,0x8b))

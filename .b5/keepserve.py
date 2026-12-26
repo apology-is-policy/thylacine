@@ -2,7 +2,8 @@
 # keepserve.py DIR PORT TLSPORT [CERTFILE]: serves DIR for keep.html: a cookie that no script can read, a request that is moved, an answer that is packed; for sites.html
 # what a page of another site needs (its answers name the asking page's origin), and /saw, whose title names the cookies that came;
 # on TLSPORT the same with a certificate nobody vouches for (made here, a copy to CERTFILE): a browser that shows a page from it checks nothing.
-# /how says in its title which way the request came; ?set asks for https from now on, ?forget takes that back.
+# /how says in its title which way the request came; ?set asks for https from now on, ?short for 100 seconds, ?forget takes that back.
+# /guard names the cookies that came; ?secure sets one for https alone, ?plain tries to stand three beside it. /flood leaves 400 cookies.
 import gzip, http.server, os, socketserver, ssl, subprocess, sys, tempfile, threading
 root,port,tls=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
 class Answer(http.server.SimpleHTTPRequestHandler):
@@ -19,11 +20,15 @@ class Answer(http.server.SimpleHTTPRequestHandler):
         if self.path=='/cookie': return self.say((self.headers.get('Cookie') or '').encode(),Content_Type='text/plain')
         if self.path.startswith('/hop?'): return self.say(b'',302,Location=self.path[5:])
         if self.path.startswith('/how'):
-            tls=isinstance(self.connection,ssl.SSLSocket); h={'?set':'max-age=86400; includeSubDomains','?forget':'max-age=0'}.get(self.path[4:])
+            tls=isinstance(self.connection,ssl.SSLSocket); h={'?set':'max-age=86400; includeSubDomains','?short':'max-age=100','?forget':'max-age=0'}.get(self.path[4:])
             return self.say(('<!doctype html><title>how: %s</title>'%('https' if tls else 'http')).encode(),Content_Type='text/html',**({'Strict_Transport_Security':h} if h else {}))
         if self.path=='/saw':
             n=' '.join(sorted(c.split('=')[0] for c in (self.headers.get('Cookie') or '').split('; ') if c)) or 'nothing'
             return self.say(('<!doctype html><title>saw: %s</title>'%n).encode(),Content_Type='text/html')
+        if self.path.startswith('/guard'):
+            self.cookies={'?secure':['guard=1; Secure; Domain=strict.test; Path=/; Max-Age=86400'],'?plain':['guard=2; Domain=strict.test; Path=/; Max-Age=86400','guard=3; Path=/; Max-Age=86400','guard=4; Path=/guard; Max-Age=86400']}.get(self.path[6:],[])
+            return self.say(('<!doctype html><title>guard: %s</title>'%(self.headers.get('Cookie') or 'nothing')).encode(),Content_Type='text/html')
+        if self.path=='/flood': return self.say(b'<!doctype html><script>for (let i = 0; i < 400; ++i) document.cookie = `f${i}=1; Max-Age=86400`; document.title = "flood: done"</script>',Content_Type='text/html')
         if self.path=='/framed': return self.say(b'<!doctype html><script>parent.postMessage(document.cookie, "*")</script>',Content_Type='text/html')
         if self.path=='/moved': return self.say(b'',302,Location='/packed')
         if self.path=='/packed':

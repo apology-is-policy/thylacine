@@ -375,6 +375,20 @@ index ab55403..57a4b36 100644
      markup = content.markup;
      text = content.text;
  #else
+diff --git a/Source/WebCore/platform/adwaita/ScrollbarThemeAdwaita.cpp b/Source/WebCore/platform/adwaita/ScrollbarThemeAdwaita.cpp
+index dd44090..bbaab5d 100644
+--- a/Source/WebCore/platform/adwaita/ScrollbarThemeAdwaita.cpp
++++ b/Source/WebCore/platform/adwaita/ScrollbarThemeAdwaita.cpp
+@@ -143,7 +143,8 @@ bool ScrollbarThemeAdwaita::paint(Scrollbar& scrollbar, GraphicsContext& graphic
+ 
+ void ScrollbarThemeAdwaita::paintScrollCorner(ScrollableArea& scrollableArea, GraphicsContext& graphicsContext, const IntRect& cornerRect)
+ {
+-    if (graphicsContext.paintingDisabled())
++    // Without two scrollbars there is no corner, and its border would be a dot in the page's own.
++    if (graphicsContext.paintingDisabled() || cornerRect.isEmpty())
+         return;
+ 
+     Color scrollbarBackgroundColor;
 diff --git a/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h b/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h
 index f25e1a3..56d5612 100644
 --- a/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h
@@ -430,7 +444,7 @@ index 8cd9741..8e05c66 100644
      WEBCORE_EXPORT void setProxySettings(const CurlProxySettings&);
  
 diff --git a/Source/WebCore/platform/network/curl/CookieJarDB.cpp b/Source/WebCore/platform/network/curl/CookieJarDB.cpp
-index d49c443..9ea941f 100644
+index d49c443..b90ed23 100644
 --- a/Source/WebCore/platform/network/curl/CookieJarDB.cpp
 +++ b/Source/WebCore/platform/network/curl/CookieJarDB.cpp
 @@ -59,6 +59,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
@@ -441,12 +455,15 @@ index d49c443..9ea941f 100644
      "  lastupdated INTEGER NOT NULL DEFAULT CURRENT_TIMESTAMP, "\
      "  UNIQUE(name, domain, path));"_s
  #define CREATE_DOMAIN_INDEX_SQL \
-@@ -71,9 +72,13 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
+@@ -71,9 +72,16 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
      "SELECT domain FROM Cookie WHERE ((domain = ?) OR (domain GLOB ?));"_s
  #define CHECK_EXISTS_HTTPONLY_COOKIE_SQL \
      "SELECT name FROM Cookie WHERE (name = ?) AND (domain = ?) AND (path = ?) AND (httponly = 1);"_s
-+#define CHECK_EXISTS_SECURE_COOKIE_SQL \
-+    "SELECT name FROM Cookie WHERE (name = ?) AND (domain = ?) AND (path = ?) AND (secure = 1);"_s
++#define FIND_SECURE_COOKIES_SQL \
++    "SELECT domain, path FROM Cookie WHERE (name = ?) AND (secure = 1) AND (NOT ((session = 0) AND (expires < ?)));"_s
++#define DELETE_SURPLUS_COOKIES_SQL \
++    "DELETE FROM Cookie WHERE rowid IN (SELECT rowid FROM Cookie WHERE (domain = ?) OR (domain GLOB ?) "\
++    "ORDER BY ((session = 0) AND (expires < ?)), secure DESC, rowid DESC LIMIT -1 OFFSET ?);"_s
  #define SET_COOKIE_SQL \
 -    "INSERT OR REPLACE INTO Cookie (name, value, domain, path, expires, size, session, httponly, secure) "\
 -    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"_s
@@ -457,24 +474,28 @@ index d49c443..9ea941f 100644
  #define DELETE_COOKIE_BY_NAME_DOMAIN_PATH_SQL \
      "DELETE FROM Cookie WHERE name = ? AND domain = ? AND path = ?;"_s
  #define DELETE_COOKIE_BY_NAME_DOMAIN_SQL \
-@@ -91,7 +96,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
+@@ -91,7 +99,10 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
  // If the database schema is updated:
  // - Increment schemaVersion
  // - Add upgrade logic in verifySchemaVersion to migrate databases from the previous schema version
 -static constexpr int schemaVersion = 1;
 +static constexpr int schemaVersion = 2;
++
++// What one site may leave here. Beyond it go the ended ones, then the unprotected ones, the oldest first.
++static constexpr int maximumCookiesPerSite = 180;
  
  
  CookieJarDB::CookieJarDB(const String& databasePath)
-@@ -174,6 +179,7 @@ bool CookieJarDB::openDatabase()
+@@ -174,6 +185,8 @@ bool CookieJarDB::openDatabase()
      createPrepareStatement(SET_COOKIE_SQL);
      createPrepareStatement(CHECK_EXISTS_COOKIE_SQL);
      createPrepareStatement(CHECK_EXISTS_HTTPONLY_COOKIE_SQL);
-+    createPrepareStatement(CHECK_EXISTS_SECURE_COOKIE_SQL);
++    createPrepareStatement(FIND_SECURE_COOKIES_SQL);
++    createPrepareStatement(DELETE_SURPLUS_COOKIES_SQL);
      createPrepareStatement(DELETE_COOKIE_BY_NAME_DOMAIN_PATH_SQL);
      createPrepareStatement(DELETE_COOKIE_BY_NAME_DOMAIN_SQL);
      createPrepareStatement(DELETE_COOKIES_BY_DOMAIN_SQL);
-@@ -207,6 +213,11 @@ void CookieJarDB::verifySchemaVersion()
+@@ -207,6 +220,11 @@ void CookieJarDB::verifySchemaVersion()
      case 0:
          deleteAllTables();
          break;
@@ -486,7 +507,7 @@ index d49c443..9ea941f 100644
      default:
          // This case can be reached when downgrading versions
          LOG_ERROR("Unknown cookie database version: %d", version);
-@@ -367,7 +378,27 @@ bool CookieJarDB::hasCookies(const URL& url)
+@@ -367,7 +385,27 @@ bool CookieJarDB::hasCookies(const URL& url)
      return statement.step() == SQLITE_ROW;
  }
  
@@ -515,7 +536,7 @@ index d49c443..9ea941f 100644
  {
      if (!isEnabled() || !m_database.isOpen())
          return std::nullopt;
-@@ -385,7 +416,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+@@ -385,7 +423,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
  
      RegistrableDomain registrableDomain { requestUrl };
  
@@ -524,7 +545,7 @@ index d49c443..9ea941f 100644
          "(NOT ((session = 0) AND (expires < ?)))"
          "AND (httponly = COALESCE(NULLIF(?, -1), httponly)) "\
          "AND (secure = COALESCE(NULLIF(?, -1), secure)) "\
-@@ -422,9 +453,14 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+@@ -422,9 +460,14 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
          bool cookieSecure = (pstmt->columnInt(6) == 1);
          bool cookieSession = (pstmt->columnInt(7) == 1);
  
@@ -539,7 +560,7 @@ index d49c443..9ea941f 100644
          // https://tools.ietf.org/html/rfc6265#section-5.1.4 "Paths and Path-Match"
          bool isPathMatched = cookiePath == requestPath
              || (requestPath.startsWith(cookiePath) && cookiePath.endsWith('/'))
-@@ -443,6 +479,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+@@ -443,6 +486,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
          cookie.httpOnly = cookieHttpOnly;
          cookie.secure = cookieSecure;
          cookie.session = cookieSession;
@@ -547,7 +568,7 @@ index d49c443..9ea941f 100644
          results.append(WTF::move(cookie));
      }
  
-@@ -455,7 +492,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
+@@ -455,7 +499,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
      if (!isEnabled() || !m_database.isOpen())
          return result;
  
@@ -556,7 +577,7 @@ index d49c443..9ea941f 100644
      if (!pstmt)
          return result;
  
-@@ -471,6 +508,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
+@@ -471,6 +515,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
          cookie.httpOnly = (pstmt->columnInt(5) == 1);
          cookie.secure = (pstmt->columnInt(6) == 1);
          cookie.session = (pstmt->columnInt(7) == 1);
@@ -564,25 +585,62 @@ index d49c443..9ea941f 100644
          result.append(WTF::move(cookie));
      }
      return result;
-@@ -487,6 +525,17 @@ bool CookieJarDB::hasHttpOnlyCookie(const String& name, const String& domain, co
+@@ -487,6 +532,54 @@ bool CookieJarDB::hasHttpOnlyCookie(const String& name, const String& domain, co
      return statement.step() == SQLITE_ROW;
  }
  
++static String cookieHost(const String& domain)
++{
++    return domain.startsWith('.') ? domain.substring(1) : domain;
++}
++
++static bool isHostWithin(const String& host, const String& domain)
++{
++    return host.endsWith(domain) && (host.length() == domain.length() || host[host.length() - domain.length() - 1] == '.');
++}
++
++// RFC 6265bis 5.7: a cookie of this name that a new one would replace or stand beside, at its host, above it or below it.
 +bool CookieJarDB::hasSecureCookie(const String& name, const String& domain, const String& path)
 +{
-+    auto& statement = preparedStatement(CHECK_EXISTS_SECURE_COOKIE_SQL);
++    auto& statement = preparedStatement(FIND_SECURE_COOKIES_SQL);
 +
 +    statement.bindText(1, name);
-+    statement.bindText(2, domain);
-+    statement.bindText(3, path);
++    statement.bindInt64(2, WallTime::now().secondsSinceEpoch().milliseconds());
 +
-+    return statement.step() == SQLITE_ROW;
++    auto host = cookieHost(domain);
++    while (statement.step() == SQLITE_ROW) {
++        auto knownHost = cookieHost(statement.columnText(0));
++        auto knownPath = statement.columnText(1);
++        if (!isHostWithin(host, knownHost) && !isHostWithin(knownHost, host))
++            continue;
++        if (path == knownPath || (path.startsWith(knownPath) && (knownPath.endsWith('/') || path[knownPath.length()] == '/')))
++            return true;
++    }
++    return false;
++}
++
++void CookieJarDB::deleteSurplusCookies(const String& domain)
++{
++    auto& statement = preparedStatement(DELETE_SURPLUS_COOKIES_SQL);
++
++    auto host = cookieHost(domain);
++    auto site = RegistrableDomain::uncheckedCreateFromHost(host);
++    if (CookieUtil::isIPAddress(host) || !host.contains('.') || site.isEmpty()) {
++        statement.bindText(1, host);
++        statement.bindNull(2);
++    } else {
++        statement.bindText(1, site.string());
++        statement.bindText(2, makeString("*."_s, site.string()));
++    }
++    statement.bindInt64(3, WallTime::now().secondsSinceEpoch().milliseconds());
++    statement.bindInt(4, maximumCookiesPerSite);
++    checkSQLiteReturnCode(statement.step());
 +}
 +
  static bool checkSecureCookie(const Cookie& cookie)
  {
      if (cookie.name.startsWith("__Secure-"_s) && !cookie.secure)
-@@ -499,11 +548,19 @@ static bool checkSecureCookie(const Cookie& cookie)
+@@ -499,11 +592,19 @@ static bool checkSecureCookie(const Cookie& cookie)
      return true;
  }
  
@@ -603,12 +661,25 @@ index d49c443..9ea941f 100644
      bool fromJavaScript = source == CookieJarDB::Source::Script;
      if (fromJavaScript && (cookie.httpOnly || hasHttpOnlyCookie(cookie.name, cookie.domain, cookie.path)))
          return false;
-@@ -535,10 +592,11 @@ bool CookieJarDB::setCookie(const Cookie& cookie)
+@@ -520,7 +621,7 @@ bool CookieJarDB::canAcceptCookie(const Cookie& cookie, const URL& firstParty, c
+ bool CookieJarDB::setCookie(const Cookie& cookie)
+ {
+     auto expires = cookie.expires.value_or(0.0);
+-    if (!cookie.session && MonotonicTime::fromRawSeconds(expires / msPerSecond) <= MonotonicTime::now())
++    if (!cookie.session && WallTime::fromRawSeconds(expires / msPerSecond) <= WallTime::now())
+         return deleteCookieInternal(cookie.name, cookie.domain, cookie.path);
+ 
+     auto& statement = preparedStatement(SET_COOKIE_SQL);
+@@ -535,10 +636,14 @@ bool CookieJarDB::setCookie(const Cookie& cookie)
      statement.bindInt(7, cookie.session ? 1 : 0);
      statement.bindInt(8, cookie.httpOnly ? 1 : 0);
      statement.bindInt(9, cookie.secure ? 1 : 0);
+-    return checkSQLiteReturnCode(statement.step());
 +    statement.bindInt(10, static_cast<int>(cookie.sameSite));
-     return checkSQLiteReturnCode(statement.step());
++    if (!checkSQLiteReturnCode(statement.step()))
++        return false;
++    deleteSurplusCookies(cookie.domain);
++    return true;
  }
  
 -bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const String& body, CookieJarDB::Source source, std::optional<Seconds> cappedLifetime)
@@ -616,7 +687,7 @@ index d49c443..9ea941f 100644
  {
      if (!isEnabled() || !m_database.isOpen())
          return false;
-@@ -559,7 +617,7 @@ bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const String&
+@@ -559,7 +664,7 @@ bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const String&
      if (cookie->path.isEmpty())
          cookie->path = CookieUtil::defaultPathForURL(url);
  
@@ -626,7 +697,7 @@ index d49c443..9ea941f 100644
  
      if (cappedLifetime && cookie->expires) {
 diff --git a/Source/WebCore/platform/network/curl/CookieJarDB.h b/Source/WebCore/platform/network/curl/CookieJarDB.h
-index 96e0a63..8fc0c65 100644
+index 96e0a63..34214da 100644
 --- a/Source/WebCore/platform/network/curl/CookieJarDB.h
 +++ b/Source/WebCore/platform/network/curl/CookieJarDB.h
 @@ -28,6 +28,7 @@
@@ -649,12 +720,13 @@ index 96e0a63..8fc0c65 100644
      bool setCookie(const Cookie&);
  
      bool deleteCookie(const String& url, const String& name);
-@@ -100,7 +101,8 @@ private:
+@@ -100,7 +101,9 @@ private:
  
      bool deleteCookieInternal(const String& name, const String& domain, const String& path);
      bool hasHttpOnlyCookie(const String& name, const String& domain, const String& path);
 -    bool canAcceptCookie(const Cookie&, const URL& firstParty, const URL&, CookieJarDB::Source);
 +    bool hasSecureCookie(const String& name, const String& domain, const String& path);
++    void deleteSurplusCookies(const String& domain);
 +    bool canAcceptCookie(const Cookie&, const URL& firstParty, const SameSiteInfo&, const URL&, CookieJarDB::Source);
      bool checkCookieAcceptPolicy(const URL& firstParty, const URL&);
      bool hasCookies(const URL&);
@@ -990,10 +1062,10 @@ index 815baec..9b471b2 100644
      void clearHSTSCache(PAL::SessionID, WallTime modifiedSince);
 diff --git b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
 new file mode 100644
-index 0000000..c165844
+index 0000000..4d7a6c9
 --- /dev/null
 +++ b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,225 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1033,7 +1105,7 @@ index 0000000..c165844
 +static constexpr size_t maximumHosts = 4096;
 +static constexpr unsigned maximumHostLength = 253;
 +static constexpr uint64_t maximumAge = 10ull * 365 * 24 * 60 * 60;
-+// Most answers of a host only move the end of its policy. The file follows when that has moved by this much.
++// Most answers of a host only move the end of its policy a little. The file follows when it is off by a tenth of the policy's length or by this much.
 +static constexpr Seconds noticeableChange = 24_h;
 +
 +static String normalizedHost(StringView host)
@@ -1073,7 +1145,8 @@ index 0000000..c165844
 +        auto modified = parseInteger<uint32_t>(fields[2]);
 +        if (host.isNull() || !expires || !modified || (fields[3] != "0"_s && fields[3] != "1"_s))
 +            continue;
-+        Policy policy { WallTime::fromRawSeconds(*expires), WallTime::fromRawSeconds(*modified), fields[3] == "1"_s };
++        auto end = WallTime::fromRawSeconds(*expires);
++        Policy policy { end, WallTime::fromRawSeconds(*modified), fields[3] == "1"_s, end };
 +        if (policy.expires > now)
 +            m_policies.set(WTF::move(host), policy);
 +    }
@@ -1091,8 +1164,12 @@ index 0000000..c165844
 +    }
 +    auto text = builder.toString().utf8();
 +    auto newPath = makeString(m_path, ".new"_s);
-+    if (FileSystem::overwriteEntireFile(newPath, byteCast<uint8_t>(text.span())) != text.length() || !FileSystem::moveFile(newPath, m_path))
++    if (FileSystem::overwriteEntireFile(newPath, byteCast<uint8_t>(text.span())) != text.length() || !FileSystem::moveFile(newPath, m_path)) {
 +        FileSystem::deleteFile(newPath);
++        return;
++    }
++    for (auto& policy : m_policies.values())
++        policy.expiresInFile = policy.expires;
 +}
 +
 +void HSTSPolicies::dropExpired()
@@ -1138,7 +1215,7 @@ index 0000000..c165844
 +    }
 +
 +    auto now = WallTime::now();
-+    Policy policy { now + Seconds(*maxAge), now, includesSubdomains };
++    Policy policy { now + Seconds(*maxAge), now, includesSubdomains, { } };
 +    auto known = m_policies.find(host);
 +    if (known == m_policies.end()) {
 +        dropExpired();
@@ -1158,12 +1235,12 @@ index 0000000..c165844
 +        return save();
 +    }
 +
-+    bool hasChanged = known->value.includesSubdomains != includesSubdomains || known->value.expires <= now
-+        || policy.expires < known->value.expires || policy.expires - known->value.expires > noticeableChange;
-+    if (!hasChanged)
-+        return;
++    policy.expiresInFile = known->value.expiresInFile;
++    bool isFileOff = known->value.includesSubdomains != includesSubdomains
++        || std::abs((policy.expires - policy.expiresInFile).value()) > std::min(noticeableChange, Seconds(*maxAge) / 10).value();
 +    known->value = policy;
-+    save();
++    if (isFileOff)
++        save();
 +}
 +
 +URL HSTSPolicies::upgradedURL(const URL& url) const
@@ -1216,10 +1293,10 @@ index 0000000..c165844
 +} // namespace WebKit
 diff --git b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
 new file mode 100644
-index 0000000..46f960e
+index 0000000..68acdb1
 --- /dev/null
 +++ b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,69 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1277,6 +1354,7 @@ index 0000000..46f960e
 +        WallTime expires;
 +        WallTime modified;
 +        bool includesSubdomains { false };
++        WallTime expiresInFile;
 +    };
 +
 +    void load();
@@ -2507,10 +2585,10 @@ index 9961b2b..0c60a4d 100644
      setResourceMonitorThrottlerDirectory(WebsiteDataStore::defaultResourceMonitorThrottlerDirectory(m_baseDataDirectory));
 diff --git b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 new file mode 100644
-index 0000000..4e6dd31
+index 0000000..2a333c4
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,84 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -2539,7 +2617,9 @@ index 0000000..4e6dd31
 +#include "config.h"
 +#include "WebsiteDataStore.h"
 +
++#include <mutex>
 +#include <stdlib.h>
++#include <sys/stat.h>
 +#include <wtf/FileSystem.h>
 +
 +namespace WebKit {
@@ -2553,6 +2633,13 @@ index 0000000..4e6dd31
 +    auto home = variable && *variable == '/' ? String::fromUTF8(variable) : String();
 +    if (home.isEmpty())
 +        return { };
++    // What websites leave is nobody else's to read, and the files under this directory are made with the modes of any file.
++    static std::once_flag onceFlag;
++    std::call_once(onceFlag, [&] {
++        auto library = FileSystem::pathByAppendingComponent(home, "lib"_s);
++        FileSystem::makeAllDirectories(library);
++        mkdir(FileSystem::fileSystemRepresentation(FileSystem::pathByAppendingComponent(library, "webkit"_s)).data(), S_IRWXU);
++    });
 +    return FileSystem::pathByAppendingComponents(home, std::initializer_list<StringView> { "lib/webkit"_s, place, name });
 +}
 +
@@ -3358,10 +3445,10 @@ index 0000000..dd8075f
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git b/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000..18822ae
+index 0000000..d775ae6
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,248 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3400,6 +3487,7 @@ index 0000000..18822ae
 +#include <WebKit/WKRetainPtr.h>
 +#include <WebKit/WKRunLoop.h>
 +#include <WebKit/WKString.h>
++#include <WebKit/WKType.h>
 +#include <WebKit/WKURL.h>
 +#include <WebKit/WKView.h>
 +#include <WebKit/WKWebsiteDataStoreRef.h>
@@ -3487,19 +3575,8 @@ index 0000000..18822ae
 +    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
 +}
 +
-+// Paints the page once it is done. One that goes on after it was loaded ends its title with "..." for as long as it does.
-+void paintWhenDone(void* info)
++void repaint(WKPageRef page, void* info)
 +{
-+    auto page = WKViewGetPage(static_cast<Job*>(info)->view);
-+    auto title = toText(adoptWK(WKPageCopyTitle(page)).get());
-+    if (title.ends_with("...")) {
-+        std::thread([info] {
-+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-+            WKRunLoopCallOnMainThread(paintWhenDone, info);
-+        }).detach();
-+        return;
-+    }
-+    printf("pagepaint: loaded, its title is \"%s\"\n", title.c_str());
 +    WKPageForceRepaint(page, info, [](WKErrorRef error, void* context) {
 +        auto& job = *static_cast<Job*>(context);
 +        if (error) {
@@ -3507,6 +3584,25 @@ index 0000000..18822ae
 +            return end(job, 1);
 +        }
 +        paint(job);
++    });
++}
++
++// Paints the page once it is done. One that goes on after it was loaded ends its title with "..." for as long as it does. The page itself is
++// asked: the title that WKPageCopyTitle knows comes in a message of its own, which may be later than the one that the page was loaded.
++void paintWhenDone(void* info)
++{
++    auto script = adoptWK(WKStringCreateWithUTF8CString("document.title"));
++    WKPageEvaluateJavaScriptInMainFrame(WKViewGetPage(static_cast<Job*>(info)->view), script.get(), info, [](WKTypeRef result, WKErrorRef, void* info) {
++        auto title = result && WKGetTypeID(result) == WKStringGetTypeID() ? toText(static_cast<WKStringRef>(result)) : std::string();
++        if (title.ends_with("...")) {
++            std::thread([info] {
++                std::this_thread::sleep_for(std::chrono::milliseconds(50));
++                WKRunLoopCallOnMainThread(paintWhenDone, info);
++            }).detach();
++            return;
++        }
++        printf("pagepaint: loaded, its title is \"%s\"\n", title.c_str());
++        repaint(WKViewGetPage(static_cast<Job*>(info)->view), info);
 +    });
 +}
 +
@@ -3562,8 +3658,11 @@ index 0000000..18822ae
 +        WKContextConfigurationSetWebProcessPath(contextConfiguration.get(), self.get());
 +    }
 +    auto context = adoptWK(WKContextCreateWithConfiguration(contextConfiguration.get()));
-+    WKRetainPtr<WKWebsiteDataStoreRef> store = WKWebsiteDataStoreGetDefaultDataStore();
-+    if (!keep)
++    // The default one makes its directories as soon as it is asked for.
++    WKRetainPtr<WKWebsiteDataStoreRef> store;
++    if (keep)
++        store = WKWebsiteDataStoreGetDefaultDataStore();
++    else
 +        store = adoptWK(WKWebsiteDataStoreCreateNonPersistentDataStore());
 +    auto pageConfiguration = adoptWK(WKPageConfigurationCreate());
 +    WKPageConfigurationSetContext(pageConfiguration.get(), context.get());
