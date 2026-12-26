@@ -7,7 +7,7 @@
 #include <png.h>
 #include <sstream>
 #include <string>
-#include <thread>
+#include <unistd.h>
 #include <vector>
 #include <wtf/RunLoop.h>
 #include <wtf/text/CString.h>

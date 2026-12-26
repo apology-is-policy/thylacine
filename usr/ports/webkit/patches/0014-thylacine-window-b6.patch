@@ -1,6 +1,6 @@
-From e0d2de6ae33e75aa4896c0fda2649ba329d03ce0 Mon Sep 17 00:00:00 2001
+From 841a74842b3515b32209948f7deca063c231fe42 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 21:04:37 +0100
+Date: Sat, 26 Dec 2026 21:42:37 +0100
 Subject: [PATCH] thylacine: B-6 what a browser's window needs of the engine
 
 The window itself (Boosty) is a program of ours that lies in our own tree and is compiled
@@ -878,7 +878,7 @@ index c9a1ae9490..971e04ecce 100644
  
 diff --git a/Tools/Boosty/CMakeLists.txt b/Tools/Boosty/CMakeLists.txt
 new file mode 100644
-index 0000000000..251684d4b0
+index 0000000000..bc989ba070
 --- /dev/null
 +++ b/Tools/Boosty/CMakeLists.txt
 @@ -0,0 +1,52 @@
@@ -916,7 +916,7 @@ index 0000000000..251684d4b0
 +    PNG::PNG
 +)
 +
-+if (THYLACINE)
++if (CMAKE_SYSTEM_NAME STREQUAL "Thylacine")
 +    # The C client of Halcyon's display, the same that SDL has.
 +    set(BOOSTY_TAP_DIR "${BOOSTY_DIR}/../ports/sdl2/thylacine" CACHE PATH "The directory of thyla_tap.c")
 +    list(APPEND Boosty_SOURCES

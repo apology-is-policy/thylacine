@@ -16,6 +16,7 @@ namespace Boosty {
 // Every call to the compositor may take as long as the compositor likes, so none is made on the main thread: the reader waits for events, and the queue
 // presents, takes a new size and finds the compositor again after it has died. The surface belongs to the queue, everything else here to the main
 // thread. That one has the surface's pixels between pictureIsHere() and show(), and in that time the queue does not touch them.
+// A CString counts its users for one thread only: what crosses is a copy.
 class Tile final : public ThreadSafeRefCounted<Tile> {
 public:
     static RefPtr<Tile> open(ScreenClient& client)
@@ -52,7 +53,7 @@ public:
     void setTitle(const String& title)
     {
         m_title = title.utf8();
-        m_queue->dispatch([protectedThis = Ref { *this }, title = m_title] {
+        m_queue->dispatch([protectedThis = Ref { *this }, title = m_title.isolatedCopy()] {
             thyla_tap_title(&protectedThis->m_tap, title.data());
         });
     }
@@ -155,7 +156,7 @@ private:
         takePicture();
         m_isLost = true;
         m_reader->waitForCompletion();
-        m_queue->dispatch([protectedThis = Ref { *this }, title = m_title] {
+        m_queue->dispatch([protectedThis = Ref { *this }, title = m_title.isolatedCopy()] {
             auto& tap = protectedThis->m_tap;
             auto width = tap.w, height = tap.h;
             thyla_tap_close(&tap);

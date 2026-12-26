@@ -85,6 +85,7 @@ steps (keys, clicks, a size) and copies to its paper only the rectangles that it
 Everything but the surface is the main thread's. The tile's queue makes all calls that wait for the compositor (`present`, `reweave`, `title`, `close`),
 one after the other; the reader's thread only reads events and hands them to the main thread. The pixels are written by whoever has the picture: the main
 thread between `pictureIsHere` and `show`, the queue otherwise. The reader ends before the surface is closed, for it reads through it.
+What crosses between them is a value or a copy: a WTF `CString` counts its users for one thread only, so the title goes to the queue as an `isolatedCopy()`.
 
 ## Invariants enforced
 
