@@ -18,6 +18,19 @@ The first time it runs, Thylacine asks for a name and a passphrase. Then it show
 recovery phrase, 24 words. Write them down on paper. If you forget the passphrase, they
 are the only way back to your files.
 
+Closing the window saves Thylacine as it is, with everything that is open, and ends the
+app. The next time you open it, it goes on from there and does not ask for your passphrase:
+whoever opens the app while you are logged in to this Mac has your home open. To close your
+home, choose Quit Thylacine, which shuts Thylacine down.
+
+What is saved takes up to 2 GB of this Mac's disk, and 1 GB has to stay free. It is
+encrypted with a key in your Mac's keychain, so it is as safe as the password you log in to
+this Mac with. macOS may ask for that password before a newer version of the app may use the
+key. If you say no, nothing is lost: Thylacine asks whether to try again, to quit, or to
+start from the beginning. Another version of the app may not be able to go on from what is
+saved: Thylacine then starts from the beginning and tells you, your files are there, and
+what was open and not saved is lost.
+
 Your system, and everything you keep in it, is in one folder on this Mac:
 
   Library/Application Support/Thylacine   in your home folder

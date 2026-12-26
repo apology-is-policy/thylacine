@@ -66,6 +66,14 @@ The **System** menu then has a line for each system that is kept, with the versi
 
 The app keeps the systems in `Library/Application Support/Thylacine` of the Mac's home folder. The one in use is the folder `system`; the others are `system.1`, `system.2` and so on. The file `made-from` in each names the version of the app that made it. A system that is no longer needed can be deleted with its folder while the app is not running.
 
+### Back up the systems
+
+Time Machine backs up the app's folder with the rest of the Mac's home folder, and every system in it. The disk of a system is one file, `fixtures/pool.img` in the system's folder. The Finder shows it as about 69 GB, though it takes up only the space of what is stored in it.
+
+On a backup disk in the APFS format, which is the usual one, a backup copies the parts of the file that have changed since the last one. A backup disk in the older Mac OS Extended format receives the whole 69 GB each time the system has been used. To leave the systems out, add the folder `Library/Application Support/Thylacine` to the exclusions in the Time Machine options of System Settings.
+
+To restore a system, quit the app and put the system's folder back as a whole. A machine that was saved when its window was closed is not part of a backup, so a restored system starts from the beginning. Its files are as they were last written to the disk when the backup was made.
+
 ### Errors
 
 | Message | Cause and response |

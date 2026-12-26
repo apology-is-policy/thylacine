@@ -31,6 +31,15 @@ struct Packed {
     runs: Vec<(u64, u64)>,
 }
 
+/// The Contents of this app's bundle.
+pub fn contents() -> Result<PathBuf, String> {
+    let program = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("where this app is: {e}"))?;
+    // Contents/MacOS/Thylacine
+    Ok(program.ancestors().nth(2).unwrap_or(Path::new("/")).into())
+}
+
 /// A guest as the bundle carries it.
 #[derive(Debug)]
 pub struct Template {
@@ -43,12 +52,7 @@ pub struct Template {
 
 impl Template {
     pub fn in_bundle() -> Result<Template, String> {
-        let program = std::env::current_exe()
-            .and_then(|p| p.canonicalize())
-            .map_err(|e| format!("where this app is: {e}"))?;
-        // Contents/MacOS/Thylacine
-        let contents = program.ancestors().nth(2).unwrap_or(Path::new("/"));
-        Template::read(&contents.join("Resources/guest"))
+        Template::read(&contents()?.join("Resources/guest"))
             .map_err(|e| format!("There is no system in this copy of the app. {e}"))
     }
 
@@ -344,7 +348,7 @@ pub fn own(dir: Option<PathBuf>) -> Result<(Home, Option<Template>), String> {
 }
 
 // CommonCrypto's SHA-256, which is in every macOS program's libSystem.
-struct Sum([u32; 26]);
+pub struct Sum([u32; 26]);
 
 extern "C" {
     fn CC_SHA256_Init(c: *mut [u32; 26]) -> libc::c_int;
@@ -373,6 +377,23 @@ impl Sum {
         unsafe { CC_SHA256_Final(sum.as_mut_ptr(), &mut self.0) };
         sum.iter().map(|b| format!("{b:02x}")).collect()
     }
+
+    pub fn of(data: &[u8]) -> String {
+        let mut sum = Sum::new();
+        sum.add(data);
+        sum.end()
+    }
+
+    pub fn of_file(path: &Path) -> io::Result<String> {
+        let (mut file, mut sum) = (File::open(path)?, Sum::new());
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            match file.read(&mut buf)? {
+                0 => return Ok(sum.end()),
+                n => sum.add(&buf[..n]),
+            }
+        }
+    }
 }
 
 fn sync(dir: &Path) -> io::Result<()> {
@@ -380,7 +401,7 @@ fn sync(dir: &Path) -> io::Result<()> {
 }
 
 // How many bytes a person can still write on the disk that `dir` is on.
-fn room_on(dir: &Path) -> io::Result<u64> {
+pub fn room_on(dir: &Path) -> io::Result<u64> {
     let dir = CString::new(dir.as_os_str().as_bytes())?;
     // SAFETY: a struct of numbers, for which zero is one.
     let mut disk: libc::statfs = unsafe { std::mem::zeroed() };

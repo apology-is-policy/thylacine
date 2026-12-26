@@ -708,7 +708,8 @@ As built (2026-12-23):
   worth a machine: one that cannot be made or written is said once on the standard error, and
   tried again. Nothing on the serial port is trusted: the machine has no serial SAK.
 - **Quit shuts the guest down** (4.4), whoever asks: the menu, the Dock, the end of the Mac's
-  session, SIGTERM, SIGINT and SIGHUP, and a closed window, which stays until the machine has
+  session, SIGTERM, SIGINT and SIGHUP. A closed window saves the machine (4.8), and is a Quit only
+  where nothing can be saved: the window stays then until the machine has
   ended. The machine's power is cut instead, by the monitor's `quit`, after which QEMU closes its
   disks: where the guest does not run (it is paused, or has ended), where a person says so, at a
   second signal, and at the end of a test's timed run.
@@ -1122,7 +1123,10 @@ transport and one policy point (vote M5).
 Plan 9 mount does when its server hangs up. The namespace is copied at spawn, so a remount
 mends only the program that remounts and its later children. The next login mounts the new
 line. The app's lifetime is the VM's, except after an app crash that leaves the helper
-running.
+running, and after a Close: the machine that was put away goes on with another app (4.8). It
+believes that it is connected still, and a request into a session that this app never had is
+answered by nobody. So the app connects to the line of such a machine only when its memory is
+in. QEMU then tells the guest of the change, and the driver's HELLO opens the line anew.
 
 **Quit (vote M12).**
 
@@ -1459,14 +1463,64 @@ Size: section 3.6 P4.
   initiated shutdown -> QEMU exits -> XPC invalidation -> the window closes cleanly. Sleep
   ahead: `NSWorkspace.willSleepNotification` -> `/mnt/mac/power` event -> guest flushes;
   after it the guest's clock puts itself right.
-- Suspend to disk (vote M4: Close = suspend, like Parallels): `migrate "file:state"` with
-  the disk images untouched, restore with `-incoming` (E4), then `cont`: a machine that was
-  stopped for the save comes back stopped. What the app owes besides: the state goes before the
-  machine runs on, since it belongs to the disk as it was; a machine type with a version, since an
-  update of the app brings another QEMU; and a file that nobody else can read, since it holds the
-  guest's memory. The guest's clock is behind by the time it was saved until its kernel's next
-  look at the clock chip, within a minute: QEMU loses an alarm whose time was over. With OpenGL
-  there is no save (E4): what Close does then is open.
+- Closing the window puts the machine away (votes M4 and M145; `macrunner/app/src/saved.rs`, `seal.rs`).
+  The app stops the machine and has QEMU write its memory to a socket that it hands over the
+  monitor (`getfd`, `migrate fd:`), seals the stream as it comes (AES-256 in counter mode, an HMAC
+  over each piece) and writes it to `system/state` beside the images. The key is made for this one
+  state and is in the Mac's keychain; the keys of an open home are in that memory, so the plain
+  stream is in no file. The next start gives QEMU `-incoming defer`, opens the state and has it read
+  the same way, and `cont` lets the machine go on.
+  - The order keeps what a person has. The state and its page (what it belongs to, and where the
+    window was) are on the disk before QEMU ends, and the page gets its name when QEMU has ended, if both
+    images are still what they were when the memory was out. So a crash before that leaves a machine that
+    runs or a system that starts anew, and never a state beside disks that went on without it. Loading
+    takes the page away, and has that on the disk, before the machine runs: a state is used once.
+  - The compiler holds the app to that order: to run a machine takes a `Free`, which there is once no page
+    is there, and to name a page an `Ended`, which there is once the app has let go of QEMU for good. QEMU is
+    waited for before that, 6 s at most; one that takes longer let go of both images when the memory was out,
+    and nobody can tell it to run. On the monitor's side a machine whose memory is out is not told to go on,
+    and one that stopped for a reason of its own (the Mac's disk is full) is not put away: it goes on, or is
+    asked about. So is one that QEMU does not have run again when it could not be put away.
+  - A state belongs to the helper that wrote it (the SHA-256 of its program), the Mac's processor,
+    the machine's arguments and both images, by their size and times. If one differs, or the file is
+    damaged, the app starts the system from the beginning, which for the disk is a power cut at the
+    moment of the save, and says so with the reason. The reason is in `system/state.lost` until it was
+    said, so an app that ends before that says it at its next start. So does one that a Quit ended while the
+    page could not be named. That is why no machine type with a version is named: another helper never loads it.
+  - What this Mac refuses now takes nothing away. The keychain is locked, or the person said no to its
+    question: nothing starts, and the app asks. Try Again; Quit, and the state stays; or Start From the
+    Beginning. It asks the same when the helper is ended while it reads the state, or the file does not read:
+    only bytes that are not the state's own, and QEMU's word that it cannot load them, are for good. A state
+    that is not read after 20 s is asked about too: Keep Waiting, or Start From the Beginning.
+  - A test's run says where its keys go (`--state-keys <dir>`), and the names of those keys begin with
+    `test-`. So a run on a person's home that looks in the other place does not take a key for one that is
+    gone, and one that was told of no place does not start beside a machine that waits.
+  - The keychain is the login keychain, a file on this Mac's disk that the Mac's login password opens. So
+    what is saved, with the keys of the homes that were open, is as safe as that password. And the
+    homes stay open: whoever opens the app while that person is logged in to the Mac is in the session,
+    and no passphrase is asked for. Quit is what closes them.
+  - `saved-keys` in the person's directory has the name of each key from before it is kept until the
+    keychain has deleted it, so there is none that nobody knows of. The keys that no page names are deleted
+    once the machine runs, on a thread of their own. What macOS does, measured on 2026-12-26 with two
+    copies of the program that are signed apart, which is what an app and its next version are: it asks the
+    person before the later one reads a key, and never lets it delete one (-25244). Such a key stays, and
+    leaves the list; its state is gone, and it opens only a copy that somebody made of that. With the keychain locked macOS asks for
+    its password at each of these calls, and the app stands still where it keeps or reads a key until that
+    is answered.
+  - No backup takes a state (`NSURLIsExcludedFromBackupKey`): it is as large as the guest's memory and new
+    at every Close, and one that comes back from a backup has no key once it was used.
+  - A state leaves 1 GB of the Mac's disk to everybody else. That is looked at before the window goes and after
+    each 64 MB.
+  - If the save fails, the window comes back with the reason and the machine goes on. A save that has
+    not ended after 20 s brings the window back with a question: keep waiting, or cut the power.
+  - The guest's clock is behind by the time away until its kernel looks at the clock chip, which it does once
+    a minute (vote M146).
+  - What the machine had to do with the outside ends: its connections through the network, and the
+    line to the Mac, whose mounts read EIO (4.4).
+  - With OpenGL there is no save (E4): the window closes, the machine is paused and stays in memory,
+    and a click in the Dock lets it go on. Quit wakes it to shut it down.
+  - A system that `--boot` started, and an app without its own helper, have no state: closing the
+    window is Quit there.
 
 ---
 

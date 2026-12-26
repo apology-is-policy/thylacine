@@ -45,10 +45,24 @@
 #             a machine that stopped, Cancel brings the question about that back. A Quit while the guest shuts
 #             down for a change is a Quit, and nothing is changed;
 #   cut       the app is killed while it makes the system: none is there, and the next run makes it;
+#   close     the window is closed: the app ends by itself and the guest is on the disk, sealed, with one key; the
+#             next run goes on with it, in a window where the last one was, whose size it hears of, and it saves and
+#             powers off. A copy of all of it from before that, put back, does not go on a second time: its key is gone;
+#   anew      a saved guest that belongs to another helper, one whose file was changed, and one whose disk was: the
+#             app says so, and the guest starts from the beginning. A Quit that comes while the machine is saved ends
+#             the app with it;
+#   later     the key cannot be read now: the app asks, and with Quit, or nobody to ask, the saved guest is there as
+#             before. Once the key can be read it goes on, and is saved again. A person may start without it;
+#   killed    the app is killed while it saves: nothing waits, and the guest starts from the beginning. It is killed
+#             while it loads: the guest goes on at the next start;
+#   stays     the disk has no room for the guest's memory, and then not for all of it: the window is there again, the
+#             app says why, nothing is left on the disk, and the guest runs on;
+#   close-gl  a guest that draws by OpenGL waits in memory with its window closed, takes no processor's time, and
+#             a Quit has it go on and shut down;
 #   noroom    a disk it does not fit on: the app says so and ends with 1, and leaves nothing of it. SIGTERM
 #             ends the one that says it to a person, in an alert.
 # A window opens for each but `line` and does not take focus. One guest at a time, but for `twice`.
-# `boot`, `hidden`, the two of `gl`, `restart`, `full`, `first`, `change`, `unchanged` and `cut` wait for a guest to have booted, which takes one that runs its tests
+# `boot`, `hidden`, the two of `gl`, `restart`, `full`, `first`, `change`, `unchanged`, `cut` and those that close the window wait for a guest to have booted, which takes one that runs its tests
 # at each boot a minute or two, and `lost` for one that writes.
 #
 #   macrunner/app/test/boot.sh <build directory> [<leg>...]    exit 0 pass, 1 fail, 3 the bundle has no guest: not all was run
@@ -65,7 +79,8 @@ legs=${*:-boot hidden gl gl-memory restart stopped orphan twice refused full los
 packed=$bundle/Contents/Resources/guest/data
 unrun=
 if [ $# = 0 ]; then
-    if [ -f "$packed" ]; then legs="$legs first change unchanged cut noroom"; else unrun="NOT RUN: first change unchanged cut noroom: the bundle has no guest (bundle.sh --guest)"; fi
+    own="first change unchanged cut noroom close anew later killed stays close-gl"
+    if [ -f "$packed" ]; then legs="$legs $own"; else unrun="NOT RUN: $own: the bundle has no guest (bundle.sh --guest)"; fi
 fi
 BOOT=${THYLACINE_BOOT_WAIT:-240}    # seconds a guest may take to say that it has booted
 LONG=$((2 * BOOT + 60))             # what no run of the app takes: its own end if this test is gone
@@ -193,12 +208,12 @@ nothing_left() {
     until_true 10 alone || bad "a helper is left: $(helpers)"
     [ -z "$(ls -A "$d/tmp")" ] || bad "left in the temporary directory: $(ls -A "$d/tmp")"
 }
-shown() { # <name>: the guest's display came up at the size the window told, and the picture has it
+shown() { # <name> [<it goes on>]: the guest's display came up at the size the window told, and the picture has it
     local told up texture colours
     told=$(sed -n 's/^size: .*told \([0-9]*x[0-9]*\) px.*/\1/p' "$d/$1.err" | tail -1)
     texture=$(sed -n 's/^finish: .*texture \([0-9]*x[0-9]*\),.*/\1/p' "$d/$1.err" | tail -1)
     up=$(LC_ALL=C sed -n 's/^tapestryd: gpu up -- \([0-9]*x[0-9]*\),.*/\1/p' "$d/$1/console.log" | head -1)
-    [ "$up" = "$told" ] || bad "told ${told:-nothing}, and the guest's display came up at ${up:-no size it names}"
+    [ "$up" = "$told" ] || [ -n "${2:-}" ] || bad "told ${told:-nothing}, and the guest's display came up at ${up:-no size it names}"
     [ -n "$told" ] && [ "$told" = "$texture" ] || bad "told ${told:-nothing}, and the guest's picture is ${texture:-not there}"
     colours=$(python3 - "$d/$1.ppm" <<'PY'
 import sys
@@ -295,7 +310,7 @@ by_gl() { # <words>: a guest that draws by OpenGL, whose frames come that way
     sleep 3; in_order a; shown a; way a "$1"; clean_console a; nothing_left; like_plain a
 }
 leg_gl() { by_gl "on a surface"; }
-leg_gl-memory() { THYLACINE_NO_SURFACE=1 by_gl "mapped"; }
+leg_gl_memory() { THYLACINE_NO_SURFACE=1 by_gl "mapped"; }
 leg_restart() {
     start a --exit-after $LONG --dump "$d/a.ppm" --answer Restart
     until_true 20 runs a || { bad "no first guest"; return; }
@@ -477,6 +492,207 @@ leg_noroom() {
     gone && bad "the app did not wait until it was read"
     quit; ends_with $SOON 0; nothing_left
 }
+saved_there() { ls "$system" | grep '^state' | tr '\n' ' '; }
+keyless() { [ -z "$(ls "$d/keys")" ] && [ ! -e "${system%/*}/saved-keys" ]; }
+nothing_saved() { # <when>. A key goes on a thread of its own once the machine runs
+    [ -z "$(saved_there)" ] || bad "$1, a saved machine is left: $(saved_there)"
+    until_true 5 keyless || bad "$1, keys are left: $(ls "$d/keys" | wc -l), and a list: $(ls "${system%/*}" | tr '\n' ' ')"
+}
+waits_there() { # <when>: what is there is a saved machine and its key
+    [ "$(saved_there)" = "state state.about " ] || bad "$1, what is there is not a saved machine: $(saved_there)"
+    [ "$(ls "$d/keys" | wc -l)" -eq 1 ] || bad "$1, it has not one key: $(ls "$d/keys")"
+}
+closes() { # <name> [<a signal that comes in the middle of it>]: the window is closed from the menu, and the app ends
+    local at=$SECONDS; kill -USR1 "$pid"
+    if [ -n "${2:-}" ]; then
+        until_true 10 has_said "$1" 1 'the window is closed: the machine is put away' || bad "the window does not close"
+        kill -"$2" "$pid" 2>/dev/null
+    fi
+    ends_with 30 0; says "$1" 'the machine is put away: [0-9]+ MB'; nothing_left
+    ! has_said "$1" 1 'the guest is asked to shut down' || bad "the guest was asked to shut down"
+    waits_there "after a Close"
+    echo "      $leg: $(($(stat -f %z "$system/state") / 1000000)) MB saved, $((SECONDS - at)) s"
+}
+goes_on() { has_said "$1" 1 'the machine that was put away goes on'; }
+still_in_order() { # <name>: as in_order, for a guest whose start is in another run's log
+    quit; ends_with 15 0; says "$1" 'the guest powered off'
+    grep -aq '^shutdown: everything is saved' "$d/$1/console.log" || bad "the guest did not say that it saved: $(tail -n 4 "$d/$1/console.log" | tr '\n' ' ')"
+}
+leg_close() {
+    own_system "$d/home" || return
+    mkdir "$d/keys"
+    start a --exit-after $LONG --state-keys "$d/keys" --resize-to 900x600 --choose 'Close Window'
+    boots a "no boot" || return
+    sleep 3; closes a; [ -z "$legbad" ] || return
+    [ "$(stat -f %Lp "$system/state" "$system/state.about" "$d/keys"/* | sort -u)" = 600 ] || bad "the saved machine is open to others"
+    [ "$(xattr "$system/state" "$system/state.about" | grep -c 'com_apple_backup_excludeItem')" -eq 2 ] || bad "a backup would take the saved machine"
+    # Words that the guest's memory has for certain, for it has just said them.
+    ! LC_ALL=C grep -aq 'Thylacine boot OK' "$system/state" || bad "the guest's memory is on the disk in the clear"
+    # Times and all, by clones. Then another width than the guest was told of, and the height that it was.
+    cp -Rcp "$system" "$d/copy"
+    sed -i '' -E 's/^(window [^ ]+ [^ ]+) [^ ]+ /\1 1000 /' "$system/state.about"
+    start b --exit-after $LONG --state-keys "$d/keys" --dump "$d/b.ppm"
+    until_true 20 goes_on b || { bad "the saved machine does not go on: $(tail -4 "$d/b.err" | tr '\n' ' ')"; return; }
+    # Its driver says hello when it hears that the app it knew is gone, and at no other time.
+    until_true 10 grep -aq 'hello maxframe' "$d/b.line" || bad "the guest was not told that its line to the Mac is a new one: $(tail -3 "$d/b.line" | tr '\n' ' ')"
+    sleep 3; nothing_saved "once it goes on"
+    ! runs b || bad "the guest started from the beginning"
+    still_in_order b; shown b on; clean_console b; nothing_left
+    says b '^size: view 1000x600 points'
+    mv "$system" "$d/after" && mv "$d/copy" "$system" || { bad "no copy to put back"; return; }
+    [ "$(saved_there)" = "state state.about " ] || bad "the copy has no saved machine: $(saved_there)"
+    start c --exit-after $LONG --state-keys "$d/keys" --answer OK --dump "$d/c.ppm"
+    boots c "no boot of the copy from the beginning" || return
+    says c 'cannot go on: its key is not in the keychain'; says c 'the person is told: Thylacine started from the beginning'
+    ! goes_on c || bad "a machine goes on a second time"
+    nothing_saved "thrown away"
+    sleep 3; in_order c; shown c; clean_console c; nothing_left
+}
+spoil() { python3 -I -c 'import sys; f = open(sys.argv[1], "r+b"); f.seek(int(sys.argv[2])); b = f.read(1); f.seek(-1, 1); f.write(bytes([b[0] ^ 1]))' "$system/state" "$1"; } # <where>
+leg_anew() {
+    own_system "$d/home" || return
+    mkdir "$d/keys"
+    start a --exit-after $LONG --state-keys "$d/keys" --choose 'Close Window'
+    boots a "no boot" || return
+    sleep 3; closes a TERM; [ -z "$legbad" ] || return
+    sed -i '' 's/^helper ......../helper 00000000/' "$system/state.about"
+    start b --exit-after $LONG --state-keys "$d/keys" --answer OK --choose 'Close Window'
+    boots b "no boot from the beginning" || return
+    says b 'cannot go on: another version of Thylacine saved it'; says b 'the person is told: Thylacine started from the beginning'
+    nothing_saved "thrown away"
+    sleep 3; closes b; [ -z "$legbad" ] || return
+    # In its middle: QEMU has begun to read by then.
+    spoil $(($(stat -f %z "$system/state") / 2))
+    start c --exit-after $LONG --state-keys "$d/keys" --answer OK --choose 'Close Window'
+    boots c "no boot from the beginning after a changed file" || return
+    says c 'cannot go on: .*not as it was written'; says c 'the person is told: Thylacine started from the beginning'
+    ! goes_on c || bad "a machine whose file was changed goes on"
+    nothing_saved "thrown away"
+    sleep 3; closes c; [ -z "$legbad" ] || return
+    touch "$system/fixtures/pool.img"
+    start e --exit-after $LONG --state-keys "$d/keys" --answer OK --dump "$d/e.ppm"
+    boots e "no boot from the beginning after a changed disk" || return
+    says e 'cannot go on: the machine.s disk has changed since'; says e 'the person is told: Thylacine started from the beginning'
+    ! goes_on e || bad "a machine goes on beside a disk that changed"
+    nothing_saved "thrown away"
+    sleep 3; in_order e; shown e; clean_console e; nothing_left
+}
+leg_later() {
+    own_system "$d/home" || return
+    mkdir "$d/keys"
+    local asks='the person is asked: Thylacine cannot go on from where it was now' why='cannot be read now: .*Permission denied'
+    start a --exit-after $LONG --state-keys "$d/keys" --choose 'Close Window'
+    boots a "no boot" || return
+    sleep 3; closes a; [ -z "$legbad" ] || return
+    chmod 0 "$d/keys"/*
+    start b --exit-after $LONG --state-keys "$d/keys" --answer 'Try Again' --answer Quit
+    ends_with 20 0; says b "$why"; nothing_left; waits_there "after Quit"
+    [ "$(grep -ac "$asks" "$d/b.err")" = 2 ] || bad "asked $(grep -ac "$asks" "$d/b.err") times, not 2"
+    start c --exit-after 60 --state-keys "$d/keys"
+    ends_with 20 1; says c "$why"; nothing_left; waits_there "with nobody to ask"
+    ! runs b && ! runs c || bad "a guest started"
+    chmod 600 "$d/keys"/*
+    start e --exit-after $LONG --state-keys "$d/keys" --choose 'Close Window'
+    until_true 20 goes_on e || { bad "the saved machine does not go on: $(tail -4 "$d/e.err" | tr '\n' ' ')"; return; }
+    sleep 3; nothing_saved "once it goes on"; closes e; [ -z "$legbad" ] || return
+    chmod 0 "$d/keys"/*
+    start f --exit-after $LONG --state-keys "$d/keys" --answer 'Start From the Beginning' --dump "$d/f.ppm"
+    boots f "no boot from the beginning" || return
+    says f "$asks"; nothing_saved "given up"
+    ! goes_on f || bad "a machine that was given up goes on"
+    sleep 3; in_order f; shown f; clean_console f; nothing_left
+}
+kill_once() { # <command>...: the app, as soon as that is true. No sleep: what it is at then takes a second or two
+    local end=$((SECONDS + 30)) late=
+    until "$@"; do [ $SECONDS -lt $end ] || { late=1; break; }; done
+    kill -9 "$pid"; wait "$pid" 2>/dev/null; over
+    until_true 10 alone || bad "a helper is left: $(helpers)"
+    [ -z "$late" ] || bad "it did not come to that in 30 s: $*"
+    # The next app takes away what this one left, if it is a minute old.
+    touch -t 202001010000 "$d"/tmp/*
+}
+leg_killed() {
+    own_system "$d/home" || return
+    mkdir "$d/keys"
+    start a --exit-after $LONG --state-keys "$d/keys" --choose 'Close Window'
+    boots a "no boot" || return
+    sleep 3; kill -USR1 "$pid"; kill_once [ -s "$system/state" ]; [ -z "$legbad" ] || return
+    [ "$(saved_there) $(ls "$d/keys" | wc -l | tr -d ' ')" = "state  1" ] ||
+        { bad "it was not caught at work: $(saved_there), and keys: $(ls "$d/keys" | wc -l)"; return; }
+    echo "      $leg: killed at $(($(stat -f %z "$system/state") / 1000000)) MB"
+    start b --exit-after $LONG --state-keys "$d/keys" --choose 'Close Window'
+    boots b "no boot after an app that was killed while it saved" || return
+    ! goes_on b || bad "half a machine goes on"
+    nothing_saved "after an app that was killed while it saved"
+    sleep 3; closes b; [ -z "$legbad" ] || return
+    start c --exit-after $LONG --state-keys "$d/keys"
+    kill_once has_said c 1 'the machine that was put away is read'; [ -z "$legbad" ] || return
+    ! goes_on c || { bad "it was not caught at work: the machine went on already"; return; }
+    waits_there "after an app that was killed while it loaded"
+    start e --exit-after $LONG --state-keys "$d/keys" --dump "$d/e.ppm"
+    until_true 20 goes_on e || { bad "the saved machine does not go on: $(tail -4 "$d/e.err" | tr '\n' ' ')"; return; }
+    sleep 3; nothing_saved "once it goes on"
+    still_in_order e; shown e on; clean_console e; nothing_left
+}
+leave_free() { # <MB>: on the small volume. A file takes the rest, and nothing is written for it
+    rm -f "$volume/ballast"
+    python3 -I - "$volume" "$1" <<'PY'
+import fcntl, os, struct, sys, time
+volume, leave = sys.argv[1], int(sys.argv[2])
+def free():
+    disk = os.statvfs(volume)
+    return disk.f_bavail * disk.f_frsize >> 20
+end = time.monotonic() + 10  # APFS gives the room of the last one back in a moment
+while free() < leave and time.monotonic() < end:
+    time.sleep(0.1)
+time.sleep(1)
+f = os.open(volume + "/ballast", os.O_CREAT | os.O_RDWR, 0o600)
+F_PREALLOCATE, F_ALLOCATEALL, F_PEOFPOSMODE = 42, 4, 3
+while (more := free() - leave) > 0:  # in pieces, for it gives no very large one
+    fcntl.fcntl(f, F_PREALLOCATE, struct.pack("=Iiqqq", F_ALLOCATEALL, F_PEOFPOSMODE, 0, min(more, 256) << 20, 0))
+print(f"      stays: {free()} MB are free")
+sys.exit(abs(free() - leave) > 20)
+PY
+}
+leg_stays() {
+    mkdir "$d/small" "$d/keys"
+    hdiutil create -quiet -size 6g -type SPARSE -fs APFS -volname thylacine-stays "$d/small" &&
+        hdiutil attach -quiet -nobrowse -mountpoint "$d/small" "$d/small.sparseimage" || { bad "no small volume"; return; }
+    mv "$d/small.sparseimage" "$d/small.dmg"; volume=$d/small
+    own_system "$volume/home" || return
+    start a --exit-after $LONG --state-keys "$d/keys" --answer OK --answer OK --choose 'Close Window' --choose 'Close Window' --dump "$d/a.ppm"
+    boots a "no boot" || return
+    sleep 3
+    # Room for what the guest writes, and less than the app leaves to everybody else.
+    leave_free 500 || { bad "the volume cannot be filled"; return; }
+    stays 1; [ -z "$legbad" ] || return
+    # More than that: it begins, and the guest's memory is more than the rest.
+    leave_free 1200 || { bad "the volume cannot be filled a second time"; return; }
+    stays 2; [ -z "$legbad" ] || return
+    in_order a; shown a; clean_console a; nothing_left
+}
+stays() { # <how often by now>
+    local no='the machine is not put away: there is not enough room on this Mac.s disk'
+    kill -USR1 "$pid"
+    until_true 30 has_said a "$1" "$no" || { bad "the app does not say that there is no room: $(tail -3 "$d/a.err" | tr '\n' ' ')"; return; }
+    until_true $SOON has_said a "$1" 'the person is told: Thylacine could not be saved' || bad "the person is not told"
+    nothing_saved "given up"
+    sleep 3; ! gone || bad "the app is gone"
+}
+cpu_of() { ps -o cputime= -p "$1" | awk -F'[:.]' '{print $1 * 6000 + $2 * 100 + $3}'; } # <pid>: in hundredths of a second
+leg_close_gl() {
+    own_system "$d/home" || return
+    mkdir "$d/keys"
+    start a --exit-after $LONG --state-keys "$d/keys" --gl --choose 'Close Window' --dump "$d/a.ppm"
+    boots a "no boot" || return
+    sleep 3; kill -USR1 "$pid"
+    until_true 10 has_said a 1 'the machine waits in memory' || { bad "the machine does not wait in memory"; return; }
+    sleep 1; local helper_is used; helper_is=$(helpers); used=$(cpu_of "$helper_is"); sleep 5
+    used=$(($(cpu_of "$helper_is") - used)); echo "      $leg: the helper used 0.$(printf %02d $used) s of a processor in 5 s"
+    [ $used -lt 50 ] || bad "a machine that waits is at work"
+    nothing_saved "with OpenGL"
+    in_order a; says a 'the machine that waited in memory goes on'; shown a; clean_console a; nothing_left
+}
 full_disk() { # the guest's pool on a volume of its own, with no room left. The ballast is what to remove
     # A clone, as an image is on a Mac with a backup going on: what the guest writes needs room of its own.
     mkdir "$d/small"
@@ -572,11 +788,11 @@ leg_line() { # nobody is at the socket: the app tries again until it is ended
 }
 
 for leg in $legs; do
-    legbad=; t0=$SECONDS
-    declare -F "leg_$leg" > /dev/null || { bad "no such leg"; continue; }
-    fresh && "leg_$leg"
+    legbad=; t0=$SECONDS; run=leg_${leg//-/_}
+    declare -F "$run" > /dev/null || { bad "no such leg"; continue; }
+    fresh && "$run"
     put_away
-    [ -n "$legbad" ] || echo "PASS: $leg ($((SECONDS - t0)) s)"
+    [ -n "$legbad" ] || { echo "PASS: $leg ($((SECONDS - t0)) s)"; rm -rf "${work:?}/$leg"/{guest,home,copy,after}; }   # several hundred MB
 done
 [ -z "$failed" ] || exit 1
 [ -z "$unrun" ] || { echo "$unrun"; exit 3; }
