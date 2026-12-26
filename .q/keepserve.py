@@ -33,11 +33,13 @@ class Answer(http.server.SimpleHTTPRequestHandler):
         if self.path=='/turn': return self.say(b'<!doctype html><title>turn: ...</title><style>@view-transition { navigation: auto }</style><script>onload = () => setTimeout(() => { location.href = "/turned" })</script>',Content_Type='text/html')
         if self.path=='/turned': return self.say(b'<!doctype html><title>turned: ...</title><style>@view-transition { navigation: auto }</style><script>addEventListener("pagereveal", event => { document.title = "turned: " + (event.viewTransition ? "moving" : "plain") })</script>',Content_Type='text/html')
         if self.path=='/frames': return self.say(b'''<!doctype html><title>frames: ...</title><script>
-const sites = ["one", "two"].map(name => "http://" + name + ".localhost:" + location.port), said = {}; let step = "write";
-const go = () => { for (const frame of document.querySelectorAll("iframe")) frame.contentWindow.postMessage(step, "*"); };
-onmessage = event => { (said[step] ??= {})[event.origin] = event.data; if (sites.some(site => !(site in said[step]))) return;
-    if (step == "open") { step = "write"; go(); } else if (step == "write") { step = "read"; go(); } else document.title = "frames: " + sites.map(site => said.read[site]).join(" "); };
-step = "open"; onload = () => { for (const site of sites) document.body.append(Object.assign(document.createElement("iframe"), { src: site + "/blobframe" })); };
+const sites = ["one", "two"].map(name => "http://" + name + ".localhost:" + location.port), said = []; let heard = {};
+const frames = () => document.querySelectorAll("iframe");
+const all = async start => { heard = {}; const done = new Promise(yes => { onmessage = event => { heard[event.origin] = event.data; if (sites.every(site => site in heard)) yes(); }; }); start(); await done; said.push(heard); };
+const load = () => { for (const frame of frames()) frame.remove(); for (const site of sites) document.body.append(Object.assign(document.createElement("iframe"), { src: site + "/blobframe" })); };
+const tell = step => () => { for (const frame of frames()) frame.contentWindow.postMessage(step, "*"); };
+// Loaded anew in between: a page that wrote a Blob still has it, and would not look into the database's file.
+onload = async () => { await all(load); await all(tell("write")); await all(load); await all(tell("read")); document.title = "frames: " + sites.map(site => heard[site]).join(" "); };
 setTimeout(() => { if (document.title.endsWith("...")) document.title = "frames: not done, " + JSON.stringify(said); }, 20000);
 </script><body>''',Content_Type='text/html')
         if self.path=='/blobframe': return self.say(b'''<!doctype html><script>
