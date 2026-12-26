@@ -198,13 +198,13 @@ then the copy was one hold, as long as the program's mappings were many. On the 
 went from 68 ms to 0.49 for 32,768 mappings with a page in half of them, and from 7.8 ms to 0.13 for
 256 MiB in one mapping; the forks as a whole take 66 to 99 ms and 17. A store that faults while a
 copy runs waits for its end, so for as long as the rest of that fork takes. The store can meet the
-next copy too, which may take the leaf out again before the store has run once more: beside 1, 3
-and 8 threads that fork without a pause it met two at most, 18 ms (one boot, 2026-12-26). When a
-copy did not wait for who had been woken it met 1, 5 and 19, and 62 ms.
+next copy too, which may take the leaf out again before the store has run once more. As it is now it
+met one copy at most beside 1, 3 and 8 threads that fork without a pause, 8.5 ms (one boot,
+2026-12-26). When a copy did not wait for who had been woken it met 1, 5 and 19, and 62 ms.
 An access that needs two pages is worse off, for a copy may take the first while it waits for
-the second (audit round 37, F2). The next paragraph is the cure of both. With it such an access,
-beside 3 and 8 threads that fork without a pause, met 1 fork and 2 at most, 11 and 8 ms; without
-it 7 and 15, 21 and 51 ms (one boot each, 2026-12-26).
+the second (audit round 37, F2). The next paragraph is the cure of both. With it such an access
+met one copy at most too, 9.4 ms; without it, beside 3 and 8 such threads, 7 and 15 copies, 21 and
+51 ms (one boot each, 2026-12-26).
 
 **After a page fault that waited, the space rests** (`addrspace_rest_from_copies`,
 `copy_rest_until`): no copy begins for a quarter of a tick, counted from the moment its page is
@@ -225,7 +225,8 @@ thread whose wait had just ended, before the instruction it waited for had run. 
 thread that computed on the same CPU the rest went by meanwhile, and a store was not made for as long
 as anybody looked (audit round 39, F1; `fork_copy.a_store_among_forks`). It costs a fork up to
 a tick beside a hold. Without turns a fork that slept a rest out was passed by those that asked
-later, hundreds of times (F2; `fork_copy.forks_take_turns`). A fork that is stopped in its sleep
+later, hundreds of times (F2; `fork_copy.forks_take_turns`). With them each of 8 threads that fork
+without a pause waited for the 7 others and no more (one boot). A fork that is stopped in its sleep
 gives its turn back, parks, and asks again when it goes on, for the next one may be another
 Proc's; one that is to die, or is refused, gives it back too (`fork_copy.a_stopped_fork`).
 
