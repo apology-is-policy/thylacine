@@ -11,8 +11,9 @@
 # The first rounds fill the caches and are not counted. LS_FOOTPRINT_ROUNDS is how many are, 30 unless
 # set, and LS_FOOTPRINT_IDLE the seconds of rest, 120. The first five of the counted rounds are held
 # against the last five, so what is lost each round is seen from the bound over the rounds between:
-# about 10 KiB with 30 of them, and less with more. Measured on the Pi, 2026-12-26: 18.3 MiB at rest,
-# the same within 24 KiB over 15 rounds; 45 MiB at most, within 200 KiB; nothing more after 20 s of rest.
+# about 3 KiB with 30 of them, and less with more. Measured on the Pi, 2026-12-26, in two runs of 30
+# rounds: 18.3 MiB at rest and 0 and 16 KiB more, 33 and 45 MiB at most and no more, the machine 4 and
+# 16 KiB less, the kernel's part and what is retained the same to the KiB; nothing after 120 s of rest.
 #
 # Needs an image with the Instrument profile, whose login starts the shell:
 # THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci
@@ -125,9 +126,11 @@ set five [expr {$warm + 4}]
 set rest [expr {[most 0 end-4 end] - [most 0 $warm $five]}]
 set peak [expr {[most 1 end-4 end] - [most 1 0 $five]}]
 set lost [expr {[most 2 $warm $five 1] - [most 2 end-4 end 1]}]
-if {$rest > 256} { lc_fail "$rounds rounds left $rest KiB more on the session's account at rest" }
-if {$peak > 2048} { lc_fail "$rounds rounds took the session's most $peak KiB higher" }
-if {$lost > 8192} { lc_fail "$rounds rounds left the machine $lost KiB less" }
+set held [expr {[most 3 end-4 end] - [most 3 $warm $five]}]
+if {$rest > 64} { lc_fail "$rounds rounds left $rest KiB more on the session's account at rest" }
+if {$peak > 512} { lc_fail "$rounds rounds took the session's most $peak KiB higher" }
+if {$lost > 256} { lc_fail "$rounds rounds left the machine $lost KiB less" }
+if {$held > 64} { lc_fail "$rounds rounds left $held KiB more of the kernel's and retained on the session's account" }
 if {[most 1 $warm end] < [most 0 $warm end 1] + 2048} { lc_fail "the session's most is what it takes at rest, so nobody watched it" }
 lc_pass "$rounds rounds of use: at rest $rest KiB more, at most $peak KiB more, and the machine has $lost KiB less"
 
@@ -144,9 +147,9 @@ set to [footprint "after $idle s of rest"]
 set rest [expr {[lindex $to 0] - [lindex $from 0]}]
 set peak [expr {[lindex $to 1] - [lindex $from 0]}]
 set lost [expr {[lindex $from 2] - [lindex $to 2]}]
-if {$rest > 256} { lc_fail "$idle s of rest left $rest KiB more on the session's account" }
-if {$peak > 1024} { lc_fail "a session at rest took $peak KiB more for a while" }
-if {$lost > 4096} { lc_fail "$idle s of rest left the machine $lost KiB less" }
+if {$rest > 64} { lc_fail "$idle s of rest left $rest KiB more on the session's account" }
+if {$peak > 256} { lc_fail "a session at rest took $peak KiB more for a while" }
+if {$lost > 256} { lc_fail "$idle s of rest left the machine $lost KiB less" }
 lc_pass "$idle s of rest: $rest KiB more, at most $peak KiB more, and the machine has $lost KiB less"
 lc_quit
 exit 0

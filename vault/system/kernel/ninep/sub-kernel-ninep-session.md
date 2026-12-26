@@ -402,8 +402,8 @@ taken under `c->lock` (SHARED-MEMORY-ACCOUNTING 6). So where the payer has one, 
 `p9_session_tag_lack(s, async)` and `p9_session_fid_lack(s, exempt)` answer a directory, a chunk, or NONE
 where no piece would help (no limit, room already, a table at its cap, a chunk in a page it has). The
 client lets its lock go, has the piece made with the limit asked (`p9_session_piece_alloc`), and gives it
-(`p9_session_give`), which refuses one that is no longer the next: a peer has grown the table, or the
-session has ended, and the piece goes back. A directory is given alone and stays, so a chunk refused after it
+(`p9_session_give`), which refuses one that is no longer the next, or a chunk of tags that no share wants any
+more: a peer has grown the table, or the session has ended, and the piece goes back. A directory is given alone and stays, so a chunk refused after it
 leaves the account with one or two pages. Until 2026-12-26 the growth was counted and no limit asked, and a
 program could go about 4 MiB a session past its limit (S29-546). The
 pool reclaims before it refuses, under `c->lock`: a user's 65th open file may cost somebody's

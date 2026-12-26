@@ -284,9 +284,9 @@ restarts the compositor under such a limit: every surface of the dead one is dro
 with 24 MiB left in the machine. `ls-halcyon-footprint.exp` sets no limit: it uses the session for 30 rounds and leaves it alone for
 two minutes, and holds what the session has at rest, what it took at most and what the machine has free in the first five rounds
 against the last five. The three share `under-limit.tcl`. On the Pi, on whole boots (2026-12-26), the first two passed; the last leg of the second,
-F10 with 24 MiB left, needs a kernel whose pool is what is free (S29-543, corona/pool-free). The third showed the session flat over 30 rounds
-and stopped at a wrong reading of the machine's free memory (S29-541, cured since). Not run yet: the first's leg `placard`, the second's leg `dark` and its count of the
-picture's pixels on the screen, and what the kernel holds for the session in the third's figures.
+F10 with 24 MiB left, needs a kernel whose pool is what is free (S29-543, corona/pool-free). All three passed there with that kernel,
+with the first's leg `placard` and the second's leg `dark`, which are red with the programs from before their cures. The third's 30 rounds left the session
+0 and 16 KiB more at rest in two runs, and what the kernel holds for it was the same to the KiB.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 

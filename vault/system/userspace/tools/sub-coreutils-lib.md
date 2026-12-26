@@ -324,7 +324,9 @@ must be the cleaned absolute form or no frame is emitted.
 ## Error paths
 
 The help plumbing implements the GNU convention deliberately: `--help`
-anywhere before a `--` terminator prints usage to stdout and exits zero; a
+anywhere before a `--` terminator prints usage to stdout and exits zero, or
+non-zero when it could not be written (`help_or` takes the status, for a tool
+whose 1 is a verdict); a
 usage error prints to stderr with a "try --help" hint and exits two.
 Position-independence matters -- a user types `--help` at the end as often as
 at the start.

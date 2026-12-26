@@ -2080,10 +2080,12 @@ static bool payer_limited(const struct p9_session *s) {
     return s && s->magic == P9_SESSION_MAGIC && s->pooled && account_limited(table_payer(s), CLASS_ALLOC);
 }
 
+static bool tags_wanted(const struct p9_session *s, bool async) {
+    return p9_session_wants_memory(s) || (async && share_wants(s, s->n_async, P9_ASYNC_PART, s->async_max));
+}
+
 enum p9_lack p9_session_tag_lack(const struct p9_session *s, bool async) {
-    if (!payer_limited(s)) return P9_LACK_NONE;
-    bool wants = p9_session_wants_memory(s) || (async && share_wants(s, s->n_async, P9_ASYNC_PART, s->async_max));
-    return wants ? tag_piece(s) : P9_LACK_NONE;
+    return payer_limited(s) && tags_wanted(s, async) ? tag_piece(s) : P9_LACK_NONE;
 }
 
 enum p9_lack p9_session_fid_lack(const struct p9_session *s, bool exempt) {
@@ -2111,6 +2113,8 @@ void p9_session_piece_free(enum p9_lack lack, void *piece) { free_user_bytes(pie
 bool p9_session_give(struct p9_session *s, enum p9_lack lack, void *piece) {
     if (!s || s->magic != P9_SESSION_MAGIC || !s->pooled || !piece) return false;
     if (lack == P9_LACK_NONE || (lack != tag_piece(s) && lack != fid_piece(s))) return false;
+    // A chunk of tags is followed by one of the same kind, so whether it is late is for the shares to say.
+    if (lack == P9_LACK_TAGS && !tags_wanted(s, true)) return false;
     switch (lack) {
     case P9_LACK_TAG_DIR: s->tag_dir = piece; break;
     case P9_LACK_TAGS:    s->tag_dir[s->n_chunks++] = piece; break;

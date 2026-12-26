@@ -877,8 +877,9 @@ enum p9_lack p9_session_fid_lack(const struct p9_session *s, bool exempt);
 // The piece, on the account of whoever calls, or NULL. No lock held.
 void *p9_session_piece_alloc(const struct p9_session *s, enum p9_lack lack, enum p9_grow how);
 void  p9_session_piece_free(enum p9_lack lack, void *piece);
-// The table takes the piece: false, and it stays the caller's, when the table has grown or
-// ended in between. A chunk is room; a directory is not, and a chunk is then lacking.
+// The table takes the piece: false, and it stays the caller's, when the table has ended or
+// has grown so far in between that it has no use for it. A chunk is room; a directory is not,
+// and a chunk is then lacking.
 bool  p9_session_give(struct p9_session *s, enum p9_lack lack, void *piece);
 // Whether a walk naming a new fid, for a Proc that is (`exempt`) or is not
 // exempt, would get a slot now (ARCH 21.12). FREE: a slot is free below the

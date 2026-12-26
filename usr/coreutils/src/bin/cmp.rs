@@ -33,7 +33,7 @@ Examples:
 ";
 
 fn run(args: Args) -> i64 {
-    if let Some(rc) = coreutils::usage::help_if_requested(args, USAGE) {
+    if let Some(rc) = coreutils::usage::help_or(args, USAGE, 2) {
         return rc;
     }
 

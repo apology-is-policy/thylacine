@@ -763,6 +763,9 @@ pub extern "C" fn rs_main() -> i64 {
     }
     write_fails(&mut c, "a tool reports help it could not write", "sleep", &["--help"]);
     write_fails_with(&mut c, "cmp reports a verdict it could not write", "cmp", &["/bin/version", "/bin/welcome"], 2);
+    for name in ["cmp", "grep"] {
+        write_fails_with(&mut c, &format!("{} reports help it could not write", name), name, &["--help"], 2);
+    }
     write_fails_with(&mut c, "env reports variables it could not write", "env", &["A=1"], 125);
     // A reader that has gone is no failure.
     reader_gone_first(&mut c, "uname with no reader is silent", "uname", &["-a"], 0);

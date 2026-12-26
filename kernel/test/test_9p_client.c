@@ -9366,7 +9366,7 @@ static struct mw_seen mw_wait(struct mw_leg leg) {
     if (leg.limited) {
         // It has asked, and asks twice more: the one page less is refused each time.
         u64 told = __atomic_load_n(&mine->refused, __ATOMIC_ACQUIRE);
-        TEST_YIELD_UNTIL_SOFT(!r.ran || test_dying_done(&g_dy) ||
+        TEST_YIELD_UNTIL_SOFT(!r.ran || test_dying_done(&g_dy) || leg.stop ||
                               __atomic_load_n(&mine->refused, __ATOMIC_ACQUIRE) >= told + 2u);
         r.short_sent = rec_count(type) - before;
         r.short_used = account_used(mine, CLASS_ALLOC);
@@ -9515,27 +9515,33 @@ void test_9p_client_snapshot_has_its_threads_memory(void) {
 // A stop ends the wait for memory with nothing held, the reader's role among it, and the
 // walk goes on when it is resumed.
 void test_9p_client_tag_wait_for_memory_stops(void) {
-    struct mw_seen parked = mw_wait((struct mw_leg){ .principal = 0x1234u, .reader_held = true, .stop = true }),
-                   reader = mw_wait((struct mw_leg){ .principal = 0x1234u, .stop = true });
-    TEST_ASSERT(parked.waited && reader.waited, "premise: a walk waits behind the reader, one as it");
-    TEST_ASSERT(parked.stopped, "the first parks for the stop");
-    TEST_ASSERT(reader.stopped, "and so does the reader, its role given up");
-    TEST_ASSERT(parked.sent == 1u && !parked.killed && parked.rc == 0, "resumed, the first goes on");
-    TEST_ASSERT(reader.sent == 1u && !reader.killed && reader.rc == 0, "and the second");
-    TEST_ASSERT(!parked.dead && !reader.dead, "the session stays live");
+    for (u32 limited = 0; limited < 2u; limited++) {
+        struct mw_seen parked = mw_wait((struct mw_leg){ .principal = 0x1234u, .limited = limited, .reader_held = true, .stop = true }),
+                       reader = mw_wait((struct mw_leg){ .principal = 0x1234u, .limited = limited, .stop = true });
+        TEST_ASSERT(parked.waited && reader.waited, "premise: a walk waits behind the reader, one as it");
+        TEST_ASSERT(parked.stopped, "the first parks for the stop");
+        TEST_ASSERT(reader.stopped, "and so does the reader, its role given up");
+        TEST_ASSERT(parked.sent == 1u && !parked.killed && parked.rc == 0, "resumed, the first goes on");
+        TEST_ASSERT(reader.sent == 1u && !reader.killed && reader.rc == 0, "and the second");
+        TEST_ASSERT(!parked.dead && !reader.dead, "the session stays live");
+        TEST_ASSERT(parked.left == 0u && reader.left == 0u, "and gives back what it had");
+    }
 }
 
 // The wait for memory ends at a death as every other wait for a tag does.
 void test_9p_client_tag_wait_for_memory_ends_at_a_death(void) {
-    struct mw_seen parked = mw_wait((struct mw_leg){ .principal = 0x1234u, .reader_held = true, .kill = true }),
-                   reader = mw_wait((struct mw_leg){ .principal = 0x1234u, .kill = true });
-    TEST_ASSERT(parked.waited && reader.waited, "premise: a walk waits behind the reader, one as it");
-    TEST_ASSERT(!parked.killed && !reader.killed, "a kill ends either");
-    TEST_ASSERT(parked.rc == -P9_E_IO && reader.rc == -P9_E_IO, "with the walk refused");
-    TEST_ASSERT(parked.sent == 0u && reader.sent == 0u, "nothing sent");
-    TEST_ASSERT(parked.chunks == 1u && reader.chunks == 1u, "and nothing grown");
-    TEST_ASSERT(reader.looks <= 1u, "the reader leaves at once, not at the next time to ask");
-    TEST_ASSERT(!parked.dead && !reader.dead, "the session stays live");
+    for (u32 limited = 0; limited < 2u; limited++) {
+        struct mw_seen parked = mw_wait((struct mw_leg){ .principal = 0x1234u, .limited = limited, .reader_held = true, .kill = true }),
+                       reader = mw_wait((struct mw_leg){ .principal = 0x1234u, .limited = limited, .kill = true });
+        TEST_ASSERT(parked.waited && reader.waited, "premise: a walk waits behind the reader, one as it");
+        TEST_ASSERT(!parked.killed && !reader.killed, "a kill ends either");
+        TEST_ASSERT(parked.rc == -P9_E_IO && reader.rc == -P9_E_IO, "with the walk refused");
+        TEST_ASSERT(parked.sent == 0u && reader.sent == 0u, "nothing sent");
+        TEST_ASSERT(parked.chunks == 1u && reader.chunks == 1u, "and nothing grown");
+        TEST_ASSERT(reader.looks <= 1u, "the reader leaves at once, not at the next time to ask");
+        TEST_ASSERT(!parked.dead && !reader.dead, "the session stays live");
+        TEST_ASSERT(parked.left == 0u && reader.left == 0u, "and gives back what it had");
+    }
 }
 
 // A walk that no slot is free for waits for the reply that frees one, and where only
@@ -9754,49 +9760,59 @@ void test_9p_client_async_growth_under_a_lock(void) {
     TEST_EXPECT_EQ((u64)(s64)after, 0ull, "and then there is room");
 }
 
-// While a piece is made with the client's lock let go a peer grows the table. The piece is late
-// and goes back, and the walk it was for goes out on what the peer brought and the next piece.
-// The peer comes as the pool's reclaim, which a full pool runs in the middle of the making.
-static struct { u32 park, calls; bool gave; } g_lp;
+// While a piece is made with the client's lock let go a peer grows the table, by a directory or
+// by a chunk. The piece is late and goes back, and the walk it was for goes out on what the peer
+// brought and what is lacking still. The peer comes as the pool's reclaim, which a full pool
+// runs in the middle of the making.
+static struct { u32 park, calls; enum p9_lack lack; bool gave; } g_lp;
+static bool late_piece_give(enum p9_lack lack) {
+    struct p9_client *c = fx_client();
+    void *piece = p9_session_piece_alloc(&c->session, lack, P9_GROW_RECLAIM);
+    spin_lock(&c->lock);
+    bool gave = p9_session_give(&c->session, lack, piece);
+    spin_unlock(&c->lock);
+    if (!gave) p9_session_piece_free(lack, piece);
+    return gave;
+}
 static u32 late_piece_peer(u32 npages) {
     (void)npages;
     if (g_lp.calls++ != 0u) return 0u;
     capacity_pool_unpark_for_test(g_lp.park);
-    struct p9_client *c = fx_client();
-    void *piece = p9_session_piece_alloc(&c->session, P9_LACK_TAG_DIR, P9_GROW_RECLAIM);
-    spin_lock(&c->lock);
-    g_lp.gave = p9_session_give(&c->session, P9_LACK_TAG_DIR, piece);
-    spin_unlock(&c->lock);
-    if (!g_lp.gave) p9_session_piece_free(P9_LACK_TAG_DIR, piece);
+    g_lp.gave = late_piece_give(g_lp.lack);
     return 1u;
 }
 void test_9p_client_a_late_piece_under_a_limit(void) {
-    struct MemoryAccount *a = account_child(account_root());
-    TEST_ASSERT(a != NULL && mw_limit(a, 8u), "an account, with a limit that has room for all");
-    int up = dy_client_open();
-    p9_session_use_pool(&fx_client()->session, a, NULL, 0);
-    u16 tags[TP_POOL];
-    u32 held = dy_fill_tags(TP_POOL, tags), fid = P9_NOFID;
-    (void)image_cache_evict_idle_for_test();
-    g_lp.calls = 0u;
-    g_lp.gave  = false;
-    g_lp.park  = capacity_pool_pages() - capacity_pool_charged();
-    capacity_reclaim_only_for_test(late_piece_peer);
-    capacity_pool_park_for_test(g_lp.park);
-    int walk = p9_client_walk_one(fx_client(), 0, &fid, (const u8 *)"w", 1, NULL);
-    if (g_lp.calls == 0u) capacity_pool_unpark_for_test(g_lp.park);
-    capacity_reclaim_restore_for_test();
-    u64 used   = account_used(a, CLASS_ALLOC);
-    u32 chunks = fx_client()->session.n_chunks;
-    dy_unfill_pool(held, tags);
-    dy_client_close();
-    u64 left = account_used(a, CLASS_ALLOC);
-    account_unref(a);
-    TEST_ASSERT(up == 0 && held == TP_POOL / 2u, "premise: a client, ops at half of its tags");
-    TEST_ASSERT(g_lp.calls == 1u && g_lp.gave, "premise: a peer brings the directory meanwhile");
-    TEST_ASSERT(walk == 0 && chunks == 2u, "the walk goes out");
-    TEST_EXPECT_EQ(used, 3ull, "and the account has one directory and one chunk");
-    TEST_EXPECT_EQ(left, 0ull, "until the session ends");
+    static const enum p9_lack brought[2] = { P9_LACK_TAG_DIR, P9_LACK_TAGS };
+    for (u32 leg = 0; leg < 2u; leg++) {
+        struct MemoryAccount *a = account_child(account_root());
+        TEST_ASSERT(a != NULL && mw_limit(a, 8u), "an account, with a limit that has room for all");
+        int up = dy_client_open();
+        p9_session_use_pool(&fx_client()->session, a, NULL, 0);
+        u16 tags[TP_POOL];
+        u32 held = dy_fill_tags(TP_POOL, tags), fid = P9_NOFID;
+        bool had = leg == 0u || late_piece_give(P9_LACK_TAG_DIR);
+        (void)image_cache_evict_idle_for_test();
+        g_lp.calls = 0u;
+        g_lp.gave  = false;
+        g_lp.lack  = brought[leg];
+        g_lp.park  = capacity_pool_pages() - capacity_pool_charged();
+        capacity_reclaim_only_for_test(late_piece_peer);
+        capacity_pool_park_for_test(g_lp.park);
+        int walk = p9_client_walk_one(fx_client(), 0, &fid, (const u8 *)"w", 1, NULL);
+        if (g_lp.calls == 0u) capacity_pool_unpark_for_test(g_lp.park);
+        capacity_reclaim_restore_for_test();
+        u64 used   = account_used(a, CLASS_ALLOC);
+        u32 chunks = fx_client()->session.n_chunks;
+        dy_unfill_pool(held, tags);
+        dy_client_close();
+        u64 left = account_used(a, CLASS_ALLOC);
+        account_unref(a);
+        TEST_ASSERT(up == 0 && had && held == TP_POOL / 2u, "premise: a client, ops at half of its tags");
+        TEST_ASSERT(g_lp.calls == 1u && g_lp.gave, "premise: a peer brings a piece meanwhile");
+        TEST_ASSERT(walk == 0 && chunks == 2u, "the walk goes out, and no chunk is had that nobody wants");
+        TEST_EXPECT_EQ(used, 3ull, "the account has one directory and one chunk");
+        TEST_EXPECT_EQ(left, 0ull, "until the session ends");
+    }
 }
 
 // ARCH 21.11 part 2: async ops the server defers hold at most the async share.

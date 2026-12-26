@@ -84,7 +84,8 @@ they end: `rs_main` passes the status through `io::out_status`
 ([[sub-libthyla-rs]]), which gives 1, and for `cmp` 2 and for `env` 125, whose
 lower ones mean something else. The producers `seq` and `yes` write through
 `OutSink`, stop at the first failed write and end as the filters do. `--help` is
-written the same way in every tool (`usage::help_if_requested`).
+written the same way in every tool (`usage::help_if_requested`); `cmp` and `grep`, whose
+1 is a verdict, say 2 when it could not be written (`usage::help_or`).
 
 There is no shared argument parser — each tool reimplements its own flag
 loop against the runtime's argument iterator, which is why the flag

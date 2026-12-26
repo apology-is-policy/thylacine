@@ -176,9 +176,9 @@ u64 phys_block_pages_for_test(u32 flag);
 
 // Public allocation API per ARCHITECTURE.md §6.3.
 struct page *alloc_pages(unsigned order, unsigned flags);
-// The same, but idle memory is reclaimed, 2 MiB at a time, until there is such a
-// block or nothing idle is left. Charges nothing. Same calling context as
-// alloc_user_pages; with KP_NOWAIT it is alloc_pages.
+// The same, but for a block of up to 2 MiB idle memory is reclaimed, 2 MiB at a time
+// and 32 at most, until there is one or nothing idle is left. Charges nothing. Same
+// calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
 

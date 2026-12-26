@@ -45,9 +45,10 @@ table lists it as a trigger surface in its own right.
   accepted no-ops.
 - `alloc_pages_reclaiming(order, flags)` is the same for a caller that may have
   others' idle memory taken for it: when there is no such block the reclaim steps
-  run, 512 pages asked at a time, until there is one or they have nothing left. It
-  charges nothing. An order past `MAX_ORDER` and `KP_NOWAIT` reclaim nothing. A
-  user's block (`user_block`, not exempt) and `dma_create_body` allocate by it.
+  run, 512 pages asked at a time and 16 times at most, until there is one or they
+  have nothing left. It charges nothing. An order above 9 (2 MiB) and `KP_NOWAIT`
+  reclaim nothing. A block of the user pool (`user_block`) and `dma_create_body`
+  allocate by it.
 - `free_pages(p, order)` — magazine first (`mag_free` returns false
   for non-magazine orders), buddy fallback. NULL is a no-op. A `PG_USER`
   page returns its user-pool charge here first (B-1a'; below).
@@ -177,10 +178,14 @@ which costs speed alone. Witnesses: `phys.parked_blocks_come_back` for this CPU'
 a charge can land and the allocation behind it fail while an idle image or a session's cache holds
 the pages. The reclaim steps ran for a full pool alone. They run for a missing block too
 (`alloc_pages_reclaiming`), 2 MiB at a time, because what they give back lies anywhere and seldom
-makes the block at once. A program that asks for a block no reclaim can make strips every idle
-cache for it and is refused all the same; filling the pool has always done that. Witness:
-`phys.idle_memory_goes_for_a_block`, for a program and for device memory, and that the TCB, a cache's
-page, `KP_NOWAIT` and an impossible order ask for nothing.
+makes the block at once. Two bounds stand on it, for what is taken is others' cache and the caller
+may hold `as->lock`. A block above 2 MiB takes nothing: scattered pages do not make one, and a
+confined program could strip every idle image by asking for 64 MiB again and again, refused each time
+with its charges returned (audit round 8, S29-548). And a call asks 16 times at most, 32 MiB, so
+it ends whatever peers put back meanwhile. The TCB's block reclaims as a user's does: its charge is never
+refused, its block can be. Witnesses: `phys.idle_memory_goes_for_a_block`, for a program, the TCB and
+device memory, and that a cache's page, `KP_NOWAIT` and an impossible order ask for nothing;
+`phys.a_block_that_cannot_be_made_is_given_up` for both bounds.
 
 **Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, spare, exempt)`
 and `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct

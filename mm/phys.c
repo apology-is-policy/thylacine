@@ -478,15 +478,20 @@ void capacity_uncharge(u32 npages) {
     pool_uncharge(npages);
 }
 
-// Asked for at once when it is a block that is missing: idle pages lie anywhere, so as many as
-// the block has seldom make one.
-#define BLOCK_RECLAIM_PAGES 512u
+// Idle pages lie anywhere, so as many as a block has seldom make one: a call asks for the
+// largest block's at a time, and so often and no more, for its caller may hold as->lock. Pages
+// from anywhere do not make a still larger block, and asking would take what others can use
+// for nothing.
+#define BLOCK_RECLAIM_ORDER 9u
+#define BLOCK_RECLAIM_TURNS 16u
 
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags) {
     struct page *p = alloc_pages(order, flags);
-    if (order > MAX_ORDER || (flags & KP_NOWAIT)) return p;
-    while (!p && capacity_reclaim(BLOCK_RECLAIM_PAGES) != 0)
+    if (order > BLOCK_RECLAIM_ORDER || (flags & KP_NOWAIT)) return p;
+    for (unsigned turn = 0; !p && turn < BLOCK_RECLAIM_TURNS; turn++) {
+        if (capacity_reclaim(1u << BLOCK_RECLAIM_ORDER) == 0) break;
         p = alloc_pages(order, flags);
+    }
     return p;
 }
 
@@ -500,7 +505,7 @@ static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, un
         return NULL;
     struct page *p = NULL;
     if (reclaim ? capacity_charge(n, exempt) : pool_charge(n, exempt)) {
-        p = exempt ? alloc_pages(order, flags) : alloc_pages_reclaiming(order, flags);
+        p = alloc_pages_reclaiming(order, flags);
         if (!p) pool_uncharge(n);
     }
     if (!p) {

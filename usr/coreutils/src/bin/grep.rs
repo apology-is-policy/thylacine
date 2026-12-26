@@ -315,7 +315,7 @@ fn join(dir: &str, name: &str) -> String {
 }
 
 fn run(args: Args) -> i64 {
-    if let Some(rc) = usage::help_if_requested(args, USAGE) {
+    if let Some(rc) = usage::help_or(args, USAGE, 2) {
         return rc;
     }
     let mut idx = 1;

@@ -372,9 +372,44 @@ static u32 idle_gives(u32 want) {
     return 1u << STOCKED;
 }
 
+// Memory that is given up, a page at a time and for ever, and makes no block. Far past what a call
+// may ask it says that there is no more, so that a call without an end is a red and no hang.
+#define CRUMBS_MOST 4096u
+static unsigned g_crumbs_asked;
+static u32 crumbs(u32 want) {
+    (void)want;
+    return ++g_crumbs_asked < CRUMBS_MOST ? 1u : 0u;
+}
+
+// phys.a_block_that_cannot_be_made_is_given_up: a call asks a few times, though there is always
+// more to have, and for a block larger than any it can hope for it does not ask.
+void test_phys_a_block_that_cannot_be_made_is_given_up(void) {
+    capacity_reclaim_only_for_test(crumbs);
+    struct page *all = hoard(STOCKED);
+    u32 charged = capacity_pool_charged();
+    g_crumbs_asked = 0;
+    struct page *user = alloc_user_pages(STOCKED, 0, false);
+    unsigned user_asked = g_crumbs_asked;
+    g_crumbs_asked = 0;
+    struct page *big = alloc_user_pages(STOCKED + 1u, 0, false);
+    unsigned big_asked = g_crumbs_asked;
+    u32 after = capacity_pool_charged();
+    if (user) free_pages(user, STOCKED);
+    if (big) free_pages(big, STOCKED + 1u);
+    hoard_back(all);
+    capacity_reclaim_restore_for_test();
+
+    TEST_ASSERT(all, "no blocks to begin with");
+    TEST_ASSERT(!user && !big, "a block out of nothing");
+    TEST_ASSERT(user_asked > 1u, "one page is no block, and it did not ask again");
+    TEST_ASSERT(user_asked <= 64u, "it goes on asking, with the caller's lock held");
+    TEST_ASSERT(big_asked == 0u, "others' idle memory was asked for a block that it cannot make");
+    TEST_ASSERT(after == charged, "a refusal left its charge");
+}
+
 // phys.idle_memory_goes_for_a_block: room in the pool and no block. Idle memory that holds the last
-// one gives it up for a program and for device memory. The TCB, a cache and a caller that can do
-// without ask for nothing, and a refusal charges nothing.
+// one gives it up for a program, for the TCB and for device memory. A cache and a caller that can
+// do without ask for nothing, and a refusal charges nothing.
 void test_phys_idle_memory_goes_for_a_block(void) {
     capacity_reclaim_only_for_test(idle_gives);
     struct page *held = alloc_pages(STOCKED, 0);
@@ -383,7 +418,6 @@ void test_phys_idle_memory_goes_for_a_block(void) {
 
     g_idle_block = held;
     g_idle_asked = 0;
-    struct page *tcb   = alloc_user_pages(STOCKED, 0, true);
     struct page *cache = alloc_user_pages_spare(account_root(), STOCKED, 0);
     struct page *brisk = alloc_user_pages(STOCKED, KP_NOWAIT, false);
     struct page *huge  = alloc_pages_reclaiming(MAX_ORDER + 1u, 0);
@@ -395,13 +429,15 @@ void test_phys_idle_memory_goes_for_a_block(void) {
     unsigned more_asked = g_idle_asked;
     u32 more_charged = capacity_pool_charged() - charged;
 
-    if (user) g_idle_block = user;
+    g_idle_block = user;
+    struct page *tcb = alloc_user_pages(STOCKED, 0, true);
+    bool tcb_given = g_idle_block == NULL;
+    if (tcb) g_idle_block = tcb;
     int err = 0;
     struct KObj_DMA *k = kobj_dma_create_weave((size_t)PAGE_SIZE << STOCKED, &err);
     bool given = g_idle_block == NULL;
 
     if (k) kobj_dma_unref(k);
-    if (tcb) free_pages(tcb, STOCKED);
     if (cache) free_pages(cache, STOCKED);
     if (brisk) free_pages(brisk, STOCKED);
     if (more) free_pages(more, STOCKED);
@@ -411,11 +447,12 @@ void test_phys_idle_memory_goes_for_a_block(void) {
     capacity_reclaim_restore_for_test();
 
     TEST_ASSERT(held && all, "no blocks to begin with");
-    TEST_ASSERT(!tcb && !cache && !brisk && !huge, "a block out of nothing");
+    TEST_ASSERT(!cache && !brisk && !huge, "a block out of nothing");
     TEST_ASSERT(without == 0u, "idle memory was asked for who can do without it");
     TEST_ASSERT(user != NULL, "refused while idle memory holds the block");
     TEST_ASSERT(user_asked == 1u && user_charged == 1u << STOCKED, "asked or charged more than once");
     TEST_ASSERT(more == NULL && more_asked == 2u, "a second block out of nothing");
     TEST_ASSERT(more_charged == 1u << STOCKED, "a refusal left its charge");
+    TEST_ASSERT(tcb != NULL && tcb_given, "the TCB is refused while idle memory holds the block");
     TEST_ASSERT(k != NULL && given, "device memory is refused while idle memory holds the block");
 }

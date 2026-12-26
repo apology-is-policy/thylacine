@@ -11,6 +11,12 @@ use libthyla_rs::io::OutSink;
 /// If any argument (before a `--` terminator) is `--help`, print `usage` to
 /// stdout and return the status -- the caller `return`s it. Position-independent.
 pub fn help_if_requested(args: Args, usage: &str) -> Option<i64> {
+    help_or(args, usage, 1)
+}
+
+/// The same for a tool whose exit 1 is a verdict: help that could not be written
+/// is `failed`.
+pub fn help_or(args: Args, usage: &str, failed: i64) -> Option<i64> {
     let mut i = 1;
     while let Some(a) = args.get_str(i) {
         if a == "--" {
@@ -20,7 +26,8 @@ pub fn help_if_requested(args: Args, usage: &str) -> Option<i64> {
             let prog = args.get_str(0).unwrap_or("help");
             let mut out = OutSink::new();
             out.put(usage.as_bytes());
-            return Some(out.finish(prog.rsplit('/').next().unwrap_or(prog), 0));
+            let status = out.finish(prog.rsplit('/').next().unwrap_or(prog), 0);
+            return Some(if status == 0 { 0 } else { failed });
         }
         i += 1;
     }
