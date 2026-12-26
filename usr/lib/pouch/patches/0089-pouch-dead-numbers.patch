@@ -1,0 +1,170 @@
+pouch boundary-line patch 0089 - calls that asked for a Linux number and misread the refusal.
+
+The seam gives every Linux number that has no counterpart here the value 0xFFFF, and the library
+answers that with ENOSYS itself, without a trap. These did not hand the answer on: they read it
+as something else, or not at all.
+
+  src/stdio/pclose.c
+      It asked wait4 by number. Every pclose failed, and the child it was to reap stayed.
+      Over __pouch_wait now; no cancellation point, as in musl.
+  src/stdio/tmpnam.c, src/stdio/tempnam.c
+      They look whether a name is taken with readlink by number and wait for ENOENT. A hundred
+      names in a row were "taken", and the answer was always NULL. Over readlink() now.
+  src/time/times.c, src/linux/sbrk.c
+      They gave the raw -38 back, as a time and as an address. -1 and ENOSYS now.
+  src/aio/aio.c, src/aio/lio_listio.c
+      A signal at the end of a request was queued by number and nobody looked at the answer: the
+      request ran and its signal never came. ENOSYS before anything is queued. A cleared sigevent
+      asks for signal 0, which is none, and is served.
+
+sync() has no way to refuse and does nothing: there is no call here that writes every file
+system's caches. fsync() and fdatasync() do what they say.
+
+diff -ruN a/src/aio/aio.c b/src/aio/aio.c
+--- a/src/aio/aio.c
++++ b/src/aio/aio.c
+@@ -285,6 +285,13 @@
+ 	pthread_attr_t a;
+ 	sigset_t allmask, origmask;
+ 	pthread_t td;
++	/* Nothing here sends a signal with a value. Number 0 is none at all: a cleared
++	 * aio_sigevent has it. */
++	if (cb->aio_sigevent.sigev_notify == SIGEV_SIGNAL && cb->aio_sigevent.sigev_signo) {
++		cb->__ret = -1;
++		cb->__err = errno = ENOSYS;
++		return -1;
++	}
+ 	struct aio_queue *q = __aio_get_queue(cb->aio_fildes, 1);
+ 	struct aio_args args = { .cb = cb, .op = op, .q = q };
+ 	sem_init(&args.sem, 0, 0);
+diff -ruN a/src/aio/lio_listio.c b/src/aio/lio_listio.c
+--- a/src/aio/lio_listio.c
++++ b/src/aio/lio_listio.c
+@@ -76,6 +76,12 @@
+ 		return -1;
+ 	}
+ 
++	/* As aio_read has it. */
++	if (mode != LIO_WAIT && sev && sev->sigev_notify == SIGEV_SIGNAL && sev->sigev_signo) {
++		errno = ENOSYS;
++		return -1;
++	}
++
+ 	if (mode == LIO_WAIT || (sev && sev->sigev_notify != SIGEV_NONE)) {
+ 		if (!(st = malloc(sizeof *st + cnt*sizeof *cbs))) {
+ 			errno = EAGAIN;
+@@ -100,7 +106,7 @@
+ 		}
+ 		if (ret) {
+ 			free(st);
+-			errno = EAGAIN;
++			if (errno != ENOSYS) errno = EAGAIN;
+ 			return -1;
+ 		}
+ 	}
+diff -ruN a/src/linux/sbrk.c b/src/linux/sbrk.c
+--- a/src/linux/sbrk.c
++++ b/src/linux/sbrk.c
+@@ -7,5 +7,5 @@
+ void *sbrk(intptr_t inc)
+ {
+ 	if (inc) return (void *)__syscall_ret(-ENOMEM);
+-	return (void *)__syscall(SYS_brk, 0);
++	return (void *)__syscall_ret(__syscall(SYS_brk, 0));
+ }
+diff -ruN a/src/stdio/pclose.c b/src/stdio/pclose.c
+--- a/src/stdio/pclose.c
++++ b/src/stdio/pclose.c
+@@ -1,13 +1,14 @@
+ #include "stdio_impl.h"
+ #include <errno.h>
+ #include <unistd.h>
++#include "_pouch_process.h"
+ 
+ int pclose(FILE *f)
+ {
+ 	int status, r;
+ 	pid_t pid = f->pipe_pid;
+ 	fclose(f);
+-	while ((r=__sys_wait4(pid, &status, 0, 0)) == -EINTR);
+-	if (r<0) return __syscall_ret(r);
+-	return status;
++	/* No cancellation point: the stream is gone, and the child would stay. */
++	while ((r=__pouch_wait(pid, &status, 0, 0)) < 0 && errno == EINTR);
++	return r < 0 ? -1 : status;
+ }
+diff -ruN a/src/stdio/tempnam.c b/src/stdio/tempnam.c
+--- a/src/stdio/tempnam.c
++++ b/src/stdio/tempnam.c
+@@ -5,7 +5,7 @@
+ #include <limits.h>
+ #include <string.h>
+ #include <stdlib.h>
+-#include "syscall.h"
++#include <unistd.h>
+ 
+ #define MAXTRIES 100
+ 
+@@ -14,7 +14,6 @@
+ 	char s[PATH_MAX];
+ 	size_t l, dl, pl;
+ 	int try;
+-	int r;
+ 
+ 	if (!dir) dir = P_tmpdir;
+ 	if (!pfx) pfx = "temp";
+@@ -36,12 +35,8 @@
+ 
+ 	for (try=0; try<MAXTRIES; try++) {
+ 		__randname(s+l-6);
+-#ifdef SYS_readlink
+-		r = __syscall(SYS_readlink, s, (char[1]){0}, 1);
+-#else
+-		r = __syscall(SYS_readlinkat, AT_FDCWD, s, (char[1]){0}, 1);
+-#endif
+-		if (r == -ENOENT) return strdup(s);
++		/* pouch: readlink() and not its Linux number, which no kernel here answers. */
++		if (readlink(s, (char[1]){0}, 1) < 0 && errno == ENOENT) return strdup(s);
+ 	}
+ 	return 0;
+ }
+diff -ruN a/src/stdio/tmpnam.c b/src/stdio/tmpnam.c
+--- a/src/stdio/tmpnam.c
++++ b/src/stdio/tmpnam.c
+@@ -4,7 +4,7 @@
+ #include <sys/stat.h>
+ #include <string.h>
+ #include <stdlib.h>
+-#include "syscall.h"
++#include <unistd.h>
+ 
+ #define MAXTRIES 100
+ 
+@@ -13,15 +13,10 @@
+ 	static char internal[L_tmpnam];
+ 	char s[] = "/tmp/tmpnam_XXXXXX";
+ 	int try;
+-	int r;
+ 	for (try=0; try<MAXTRIES; try++) {
+ 		__randname(s+12);
+-#ifdef SYS_readlink
+-		r = __syscall(SYS_readlink, s, (char[1]){0}, 1);
+-#else
+-		r = __syscall(SYS_readlinkat, AT_FDCWD, s, (char[1]){0}, 1);
+-#endif
+-		if (r == -ENOENT) return strcpy(buf ? buf : internal, s);
++		/* pouch: readlink() and not its Linux number, which no kernel here answers. */
++		if (readlink(s, (char[1]){0}, 1) < 0 && errno == ENOENT) return strcpy(buf ? buf : internal, s);
+ 	}
+ 	return 0;
+ }
+diff -ruN a/src/time/times.c b/src/time/times.c
+--- a/src/time/times.c
++++ b/src/time/times.c
+@@ -3,5 +3,5 @@
+ 
+ clock_t times(struct tms *tms)
+ {
+-	return __syscall(SYS_times, tms);
++	return __syscall_ret(__syscall(SYS_times, tms));
+ }

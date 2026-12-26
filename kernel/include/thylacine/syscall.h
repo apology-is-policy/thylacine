@@ -878,6 +878,10 @@ enum {
     // SYS_NOTED(arg) — return from a running note handler.
     //   x0 = arg    NCONT (= 0; restore saved user context + resume)
     //               NDFLT (= 1; take the note's default action)
+    //               NINTR (= 2; as NCONT, and the resumed code's next system
+    //               call does not wait: a wait of it that a caught note may
+    //               end answers -T_E_INTR at once. For that one call, used
+    //               or not; notes.h, "SYS_NOTED arg semantics")
     //
     // NDFLT's action is PER-NOTE since #15 -- it is NOT "exits(name)" for
     // every note, which is what this block used to say. The kernel looks the
@@ -906,7 +910,7 @@ enum {
     //
     // Returns -1 on:
     //   - caller is NOT in a handler (t->in_handler == false)
-    //   - arg is not NCONT or NDFLT
+    //   - arg is none of the three
     SYS_NOTED        = 46,
 
     // SYS_POSTNOTE(pid, name_va, name_len) — post a note to another Proc.
@@ -2629,9 +2633,12 @@ enum {
     // SYS_HANDLE_MOVE, with the exact form only (EINVAL beside DUP_LOWEST): the
     // source's number is free when the call returns, so every kind may go (no
     // EACCES). The other refusals are the exact form's.
+    // SYS_HANDLE_EXPECT, with the exact form only (EINVAL beside DUP_LOWEST): only the
+    // file that x3 (devno) and x4 (qid path) name is replaced, else ESTALE.
     // No EPERM; no cross-Proc authority.
     SYS_HANDLE_FLAGS_SET = 130, // x0 fd, x1 flags -> 0
-    SYS_HANDLE_DUP_TO = 131,    // x0 source, x1 target or floor, x2 flags -> new index
+    SYS_HANDLE_DUP_TO = 131,    // x0 source, x1 target or floor, x2 flags
+                                // (x3 devno, x4 qid path) -> new index
 
     // The calling Proc's parent's pid. 0 when the parent is kproc (pid 0) --
     // init, and an orphan adopted while init is not alive -- or there is none
@@ -2740,6 +2747,9 @@ enum {
     // the note interrupt a listed wait; the note stays queued for the fd, and the
     // kernel never restarts for it. The write re-reads what is already pending, so
     // a note stranded behind a wait is judged by the new row.
+    // Write the first row before a second thread waits: a wait that began while no
+    // table governed the Proc is not interrupted by a caught note, whichever row
+    // comes meanwhile. The next wait is.
     //
     // A handler a row caught runs with the thread's mask, plus NOTE_DISP_MASK's notes,
     // plus the note's own family unless NOTE_DISP_NODEFER; SYS_NOTED puts the mask back
@@ -3058,6 +3068,15 @@ _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 // SYS_HANDLE_DUP_TO only, without DUP_LOWEST: the source is moved, not copied
 // (operator vote 219).
 #define SYS_HANDLE_MOVE          4u
+// SYS_HANDLE_DUP_TO only, without DUP_LOWEST: x3 and x4 are the devno and the qid path
+// that SYS_FSTAT told of the file at the target. A target that is free by now, or names
+// another file, is ESTALE and nothing has changed (operator vote 234). A /srv listener is
+// no file here: as a target it is ESTALE always. So is the root of a 9P session (a mount's own
+// descriptor, or its root opened by path alone): the kernel does not keep the qid that its
+// server gives the root, and SYS_FSTAT tells the server's.
+#define SYS_HANDLE_EXPECT        8u
+_Static_assert(SYS_HANDLE_DUP_LOWEST == 2u && SYS_HANDLE_MOVE == 4u && SYS_HANDLE_EXPECT == 8u,
+               "descriptor replacement ABI");
 // SYS_HANDLE_FLAGS_GET's open-file status, beside bit0 and never accepted by
 // SYS_HANDLE_FLAGS_SET. The open mode is the Spoor's OREAD/OWRITE/ORDWR/OEXEC
 // (0-3; 0-2 are byte-equal to Linux O_RDONLY/O_WRONLY/O_RDWR); NONBLOCK is what
@@ -4960,6 +4979,8 @@ s64 sys_fsync_for_proc(struct Proc *p, hidx_t h, u64 datasync_raw);
 s64 sys_getppid_for_test(struct Proc *p);
 s64 sys_getppid_handler(u64 a0, u64 a1, u64 a2, u64 a3);
 s64 sys_handle_dup_to_for_test(struct Proc *p, u64 old, u64 target, u64 flags);
+s64 sys_handle_dup_to_expect_for_test(struct Proc *p, u64 old, u64 target, u64 flags,
+                                      u64 devno, u64 qid_path);
 s64 sys_handle_flags_get_for_test(struct Proc *p, u64 h);
 s64 sys_handle_flags_set_for_test(struct Proc *p, u64 h, u64 flags);
 s64 sys_lstat_handler(u64 path_va, u64 path_len_raw, u64 stat_va);

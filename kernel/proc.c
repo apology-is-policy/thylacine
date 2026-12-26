@@ -1284,8 +1284,9 @@ static void proc_reparent_children(struct Proc *p) {
         // interleaved byte-for-byte with tapestryd's posture line on another
         // CPU (`ttaappeessttrryydd`, thyla-pi). name[] is always NUL-terminated
         // (proc_set_name) and "" on a never-exec'd Proc.
+        u8 bytes[CONS_DIAG_LINE_MAX];
         struct cons_diag_line dl;
-        cons_diag_line_init(&dl);
+        cons_diag_line_init(&dl, bytes, sizeof(bytes));
         cons_diag_line_puts(&dl, "proc: orphan pid=");
         cons_diag_line_putdec(&dl, (u64)c->pid);
         cons_diag_line_puts(&dl, " name=\"");
@@ -2254,6 +2255,7 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
             ct->note_saved_elr    = t->note_saved_elr;
             ct->note_saved_spsr   = t->note_saved_spsr;
             ct->note_saved_mask   = t->note_saved_mask;
+            ct->note_break        = t->note_break & NOTE_BREAK_SAVED;
             for (u32 i = 0; i < sizeof(ct->note_saved_fp); i++)
                 ct->note_saved_fp[i] = t->note_saved_fp[i];
             for (u32 i = 0; i < sizeof(ct->note_handling_name); i++)
@@ -3049,8 +3051,9 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
     // kernel and what it decided (tools/interactive: the BREAK lever). Outside
     // the lock -- the emitter takes the TX ring lock and needs nothing of the
     // table.
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "cons: SAK (");
     cons_diag_line_puts(&l, why);
     cons_diag_line_puts(&l, ")\n");
@@ -4023,10 +4026,9 @@ static struct Thread *caught_pick(struct Proc *p, u32 fam, struct Thread *poster
 }
 
 // Make a designee take its note: wake it if it is blocked in an unwinding wait,
-// else kick it, so a thread running at EL0 takes an IRQ into its tail. Until a
-// table governs the Proc, a wait of that kind rides the note out and the first
-// row's re-read is what ends it, so a wake here would be for nothing. Caller
-// holds x->wait_lock.
+// else kick it, so a thread running at EL0 takes an IRQ into its tail. Only a
+// Proc that a table governs has waits of that kind (thread_caught_wait_kind).
+// Caller holds x->wait_lock.
 static void caught_rouse_locked(struct Thread *x) {
     if (caught_waits(x, CAUGHT_WAIT_UNWINDS) && notes_table_governs(x->proc)) {
         struct Rendez *r = x->rendez_blocked_on;
@@ -5360,8 +5362,9 @@ void proc_fault_terminate(const char *name, uintptr_t faulting_addr) {
     // was also invisible to the framebuffer console (#76). The cons_diag_line
     // API fixes both, keeps this file's emits on one sanctioned path, and lands
     // the line as ONE push (ARCH 23.5.2 "UNIT ATOMICITY").
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line dl;
-    cons_diag_line_init(&dl);
+    cons_diag_line_init(&dl, bytes, sizeof(bytes));
     cons_diag_line_puts(&dl, "user fault: pid=");
     cons_diag_line_putdec(&dl, (u64)p->pid);
     cons_diag_line_puts(&dl, " reason=\"");
