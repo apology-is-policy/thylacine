@@ -1478,7 +1478,7 @@ index 097b2e9..b0c1309 100644
          page->backForwardGoToItemShared(identifier, WTF::move(completionHandler));
      else
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.cpp b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-index e8bbbf5..2e0c2a3 100644
+index e8bbbf5..b035538 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.cpp
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.cpp
 @@ -804,6 +804,41 @@ static bool messageCheckItemURLs(Ref<FrameState>& frameState, Ref<WebProcessProx
@@ -1669,7 +1669,7 @@ index e8bbbf5..2e0c2a3 100644
 -    completionHandler(WTF::map(WTF::move(frameItems), [](const auto& frameItem) {
 -        return frameItem->copyFrameStateWithChildren();
 +    completionHandler(WTF::map(WTF::move(frameItems), [&](const auto& frameItem) {
-+        return stateFor(connection, *frameItem);
++        return stateFor(connection, frameItem);
      }));
  }
  
