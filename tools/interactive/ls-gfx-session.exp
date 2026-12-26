@@ -634,10 +634,13 @@ expect {
 # itself for finished. The split goes over a connection of its own (`newns`), whose end
 # leaves the pane to the session: the login's own mount would keep it. Whether the pane is
 # opened before or behind the exit is a race, and both are right; a logout is not. Only with the
-# exit in first has the session to read the layout before it ends, so it is done again, from the
-# terminal that opened, until that was the order once.
+# exit in first has the session to read the layout before it ends. Nothing here decides the
+# order, and a boot can have the same one every time, so it is done three times, from the
+# terminal that opened, and the leg says how often the exit came first. The decision itself is
+# held by halcyond's host test of `when_none_is_left`.
 set first 0
-for {set try 1} {$try <= 8 && !$first} {incr try} {
+set tries 3
+for {set try 1} {$try <= $tries} {incr try} {
 after 2000
 if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp "echo split $W h > /tmp/beside; newns /bin/tee /dev/tapestry/layout < /tmp/beside; exit\n"} err]} {
     lc_fail "qmp-sendtext split and exit (W) failed: $err"
@@ -655,7 +658,7 @@ while {$last eq "" || !$gone} {
                 "*exited (code 0)*" {
                     if {$expect_out(1,string) ne $W} { lc_fail "tile $expect_out(1,string) exited, not the one that split (leaf $W)" }
                     set gone 1
-                    if {$last eq ""} { set first 1 }
+                    if {$last eq ""} { incr first }
                 }
                 default            { lc_fail "as the last terminal ended behind a split: $m" }
             }
@@ -667,8 +670,7 @@ while {$last eq "" || !$gone} {
 if {$last in [list $A $B $W]} { lc_fail "leaf $last was opened again" }
 set W $last
 }
-if {!$first} { lc_fail "the pane was opened before the terminal ended in all of 8 tries, so the session never had to look for it" }
-lc_pass "a pane split just before the last terminal ended is opened (leaf $W, the exit first in try [expr {$try - 1}]), and the session goes on"
+lc_pass "a pane split just before the last terminal ended is opened, $tries times of $tries (last leaf $W, the exit came first $first times), and the session goes on"
 
 # --- last-tile logout -- exit the last shell -> logout ---
 #

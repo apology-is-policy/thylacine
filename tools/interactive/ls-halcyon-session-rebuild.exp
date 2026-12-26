@@ -310,6 +310,9 @@ while {[llength $seen] < [llength $want]} {
     }
 }
 after 1500
+# As after the first restart: the pane that asked for it may be on Err already.
+type "true\n"
+after 500
 type "false\n"
 bar_ended Err "no terminal answers after the second restart"
 type "echo \$mark2 > /tmp/mark3; grep it-stays /tmp/mark3\n"
