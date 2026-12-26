@@ -152,6 +152,22 @@ index 08c63d6..82e473b 100644
      void loadCancelledDownloadRedirectRequestInFrame(const WebCore::ResourceRequest&, const WebCore::FrameIdentifier&, const WebCore::PageIdentifier&);
  
      bool NODELETE isAlwaysOnLoggingAllowed() const;
+diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
+index 9a1a08d..dea94de 100644
+--- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
+@@ -446,6 +446,11 @@ void NetworkProcess::createNetworkConnectionToWebProcess(ProcessIdentifier ident
+ 
+     m_pagesWithRelaxedThirdPartyCookieBlocking.addAll(parameters.pagesWithRelaxedThirdPartyCookieBlocking);
+ 
++#if PLATFORM(THYLACINE)
++    for (auto& path : parameters.allowedFilePaths)
++        connection->allowAccessToFile(path);
++#endif
++
+     for (auto pageID : parameters.allowedWebPageProxyIdentifiers)
+         addAllowedWebPageProxyIdentifier(identifier, pageID, [] { });
+ 
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 index 027b1ff..0761245 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
@@ -195,6 +211,32 @@ index d58ae27..b5e6111 100644
      "${WEBKIT_DIR}/UIProcess/API/C/playstation"
      "${WEBKIT_DIR}/UIProcess/API/playstation"
      "${WEBKIT_DIR}/UIProcess/CoordinatedGraphics"
+diff --git a/Source/WebKit/Shared/NetworkProcessConnectionParameters.h b/Source/WebKit/Shared/NetworkProcessConnectionParameters.h
+index 054cc8f..cd608d0 100644
+--- a/Source/WebKit/Shared/NetworkProcessConnectionParameters.h
++++ b/Source/WebKit/Shared/NetworkProcessConnectionParameters.h
+@@ -45,6 +45,9 @@ struct NetworkProcessConnectionParameters {
+     HashSet<WebCore::Site> allowedFirstPartiesForCookies;
+     Vector<WebPageProxyIdentifier> allowedWebPageProxyIdentifiers;
+     HashMap<WebCore::PageIdentifier, Vector<String>> corsDisablingPatternsPerPage;
++#if PLATFORM(THYLACINE)
++    Vector<String> allowedFilePaths;
++#endif
+ };
+ 
+ } // namespace WebKit
+diff --git a/Source/WebKit/Shared/NetworkProcessConnectionParameters.serialization.in b/Source/WebKit/Shared/NetworkProcessConnectionParameters.serialization.in
+index 1d1252b..e5c03aa 100644
+--- a/Source/WebKit/Shared/NetworkProcessConnectionParameters.serialization.in
++++ b/Source/WebKit/Shared/NetworkProcessConnectionParameters.serialization.in
+@@ -30,4 +30,7 @@ struct WebKit::NetworkProcessConnectionParameters {
+     HashSet<WebCore::Site> allowedFirstPartiesForCookies;
+     Vector<WebKit::WebPageProxyIdentifier> allowedWebPageProxyIdentifiers;
+     HashMap<WebCore::PageIdentifier, Vector<String>> corsDisablingPatternsPerPage;
++#if PLATFORM(THYLACINE)
++    Vector<String> allowedFilePaths;
++#endif
+ };
 diff --git a/Source/WebKit/Shared/WebProcessCreationParameters.h b/Source/WebKit/Shared/WebProcessCreationParameters.h
 index af57b97..b39241c 100644
 --- a/Source/WebKit/Shared/WebProcessCreationParameters.h
@@ -528,8 +570,22 @@ index 9542d43..e1c3dac 100644
      }
  
      RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, child, server = WTF::move(socketPair.server)] mutable {
+diff --git a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
+index f5db2f7..aaec7d7 100644
+--- a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
++++ b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
+@@ -347,6 +347,9 @@ void NetworkProcessProxy::getNetworkProcessConnection(WebProcessProxy& webProces
+     auto& cookiesData = webProcessProxy.allowedFirstPartiesForCookiesData();
+     parameters.loadedWebArchive = cookiesData.first;
+     parameters.allowedFirstPartiesForCookies = cookiesData.second;
++#if PLATFORM(THYLACINE)
++    parameters.allowedFilePaths = copyToVector(webProcessProxy.pathsForNetworkProcess());
++#endif
+     sendWithAsyncReply(Messages::NetworkProcess::CreateNetworkConnectionToWebProcess { webProcessProxy.coreProcessIdentifier(), webProcessProxy.sessionID(), parameters }, [weakThis = WeakPtr { *this }, reply = WTF::move(reply)](auto&& identifier, auto cookieAcceptPolicy) mutable {
+         RefPtr protectedThis = weakThis.get();
+         if (!protectedThis) {
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..9d81680 100644
+index a3ca585..5f970dc 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -2135,6 +2135,7 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
@@ -548,6 +604,78 @@ index a3ca585..9d81680 100644
  
  #if PLATFORM(COCOA)
      if (!linkedOnOrAfterSDKWithBehavior(SDKAlignedBehavior::NoUnconditionalUniversalSandboxExtension))
+@@ -13033,6 +13035,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
+ 
+         openPanelResultListener->invalidate();
+     };
++#if PLATFORM(THYLACINE)
++    process->addPathsForNetworkProcess(fileURLs);
++#endif
+     protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
+ }
+ #endif
+@@ -13172,6 +13177,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
+ 
+         openPanelResultListener->invalidate();
+     };
++#if PLATFORM(THYLACINE)
++    process->addPathsForNetworkProcess(fileURLs);
++#endif
+     protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
+ }
+ 
+diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
+index 15b71da..9845007 100644
+--- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
++++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
+@@ -1087,6 +1087,10 @@ void WebProcessProxy::assumeReadAccessToBaseURL(WebPageProxy& page, const String
+     if (!networkProcessWillCheckBlobFileAccess())
+         return afterAllowAccess();
+ 
++#if PLATFORM(THYLACINE)
++    addPathsForNetworkProcess({ path });
++#endif
++
+     RefPtr networkProcess = dataStore->networkProcess();
+     std::optional<SandboxExtension::Handle> handle;
+     if (createSandboxExtension == CreateSandboxExtensionForNetworkingProcess::Yes) {
+@@ -1127,6 +1131,9 @@ void WebProcessProxy::assumeReadAccessToBaseURLs(WebPageProxy& page, const Vecto
+     if (!networkProcessWillCheckBlobFileAccess())
+         return completionHandler();
+ 
++#if PLATFORM(THYLACINE)
++    addPathsForNetworkProcess(paths);
++#endif
+     auto messagePaths = paths;
+     protect(dataStore->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(coreProcessIdentifier(), WTF::move(messagePaths)), [weakThis = WeakPtr { *this }, weakPage = WeakPtr { page }, paths = WTF::move(paths), completionHandler = WTF::move(completionHandler)] mutable {
+         if (!weakThis || !weakPage)
+diff --git a/Source/WebKit/UIProcess/WebProcessProxy.h b/Source/WebKit/UIProcess/WebProcessProxy.h
+index 1fe271c..d1a82a3 100644
+--- a/Source/WebKit/UIProcess/WebProcessProxy.h
++++ b/Source/WebKit/UIProcess/WebProcessProxy.h
+@@ -346,6 +346,12 @@ public:
+     void assumeReadAccessToBaseURL(WebPageProxy&, const String&, CompletionHandler<void()>&&, CreateSandboxExtensionForNetworkingProcess = CreateSandboxExtensionForNetworkingProcess::No);
+     void assumeReadAccessToBaseURLs(WebPageProxy&, const Vector<String>&, CompletionHandler<void()>&&);
+     bool hasAssumedReadAccessToURL(const URL&) const;
++#if PLATFORM(THYLACINE)
++    // What the network's process may read for this one. It is told with every connection between the two: it knows nothing about a process that is not
++    // connected yet, and nothing any more when it has crashed.
++    const HashSet<String>& pathsForNetworkProcess() const { return m_pathsForNetworkProcess; }
++    void addPathsForNetworkProcess(const Vector<String>& paths) { m_pathsForNetworkProcess.addAll(paths); }
++#endif
+ 
+     bool checkURLReceivedFromWebProcess(const String&, CheckBackForwardList = CheckBackForwardList::Yes);
+     bool checkURLReceivedFromWebProcess(const URL&, CheckBackForwardList = CheckBackForwardList::Yes);
+@@ -835,6 +841,9 @@ private:
+ 
+     bool m_mayHaveUniversalFileReadSandboxExtension { false }; // True if a read extension for "/" was ever granted - we don't track whether WebProcess still has it.
+     HashSet<String> m_localPathsWithAssumedReadAccess;
++#if PLATFORM(THYLACINE)
++    HashSet<String> m_pathsForNetworkProcess;
++#endif
+     HashSet<String> m_previouslyApprovedFilePaths;
+ 
+     WebPageProxyMap m_pageMap;
 diff --git a/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
 index 3c650b3..c147b25 100644
 --- a/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
@@ -606,7 +734,7 @@ index 3c650b3..c147b25 100644
  
  void WebProcessPool::platformInvalidateContext()
 diff --git a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
-index 79a2428..dfb28bc 100644
+index 79a2428..a689201 100644
 --- a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 +++ b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 @@ -27,27 +27,87 @@
@@ -651,7 +779,7 @@ index 79a2428..dfb28bc 100644
 +    // glibc finds the first thread's stack in /proc, and WTF keeps the answer.
 +    WTF::initialize();
 +    Thread::currentSingleton();
-+    auto directory = makeString("/tmp/WebKit-nothing-"_s, getuid()).utf8();
++    auto directory = makeString("/tmp/no-root-"_s, getuid()).utf8();
 +    static constexpr mode_t mayPassThrough = 0111;
 +    bool isThere = !mkdir(directory.data(), mayPassThrough) || errno == EEXIST;
 +    if (!isThere || unshare(CLONE_NEWUSER) || chroot(directory.data()) || chdir("/"))
@@ -721,10 +849,10 @@ index 79a2428..dfb28bc 100644
  
 diff --git b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
 new file mode 100644
-index 0000000..36c3ed9
+index 0000000..26b2d31
 --- /dev/null
 +++ b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,116 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -775,6 +903,8 @@ index 0000000..36c3ed9
 +    register long x8 __asm__("x8") = chrootCall;
 +    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
 +    bool isEntered = !x0;
++    if (!isEntered)
++        errno = -x0;
 +#else
 +    bool isEntered = !fchdir(PageProcessStart::fontsDescriptor) && !chroot(".") && !chdir("/");
 +#endif
