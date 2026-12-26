@@ -3433,12 +3433,16 @@ index d96e185..c304731 100644
      )
 diff --git b/Tools/PagePaint/CMakeLists.txt b/Tools/PagePaint/CMakeLists.txt
 new file mode 100644
-index 0000000..dd8075f
+index 0000000..1780867
 --- /dev/null
 +++ b/Tools/PagePaint/CMakeLists.txt
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,17 @@
 +set(PagePaint_SOURCES
 +    pagepaint.cpp
++)
++
++set(PagePaint_PRIVATE_INCLUDE_DIRECTORIES
++    ${CMAKE_BINARY_DIR}
 +)
 +
 +set(PagePaint_FRAMEWORKS WebKit)
