@@ -50,6 +50,7 @@ void pci_irq_free(struct KObj_IRQ *irq); // refcount reached zero
 void pci_irq_test_controller_fault(u32 node);
 void pci_irq_test_dispatch(u32 intid);
 void pci_irq_test_msix_dispatch(u32 intid);
+u32  pci_irq_test_release(void);            // the endpoints' part of kobj_irq_test_release
 #endif // KERNEL_TESTS
 
 #endif
