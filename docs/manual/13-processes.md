@@ -243,7 +243,7 @@ Every process's budget defaults to the whole pool. Processes of the kernel's own
 principal are charged but never refused. Before refusing an allocation the pool
 reclaims the pages of cached file images that no process maps.
 
-Each thread costs the pool 9 pages (36 KiB) for its kernel stack and its record,
+Each thread costs the pool 5 pages (20 KiB) for its kernel stack and its record,
 charged when the thread is created and returned when it is freed. A process may
 run 4096 threads at once (its `threadcap`), or as many as the pool can hold on a
 machine where that is fewer, and a child inherits its parent's limit. A thread

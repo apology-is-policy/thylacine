@@ -89,7 +89,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -1384,39 +1384,17 @@ it waits for `>= goal`, which is EVENTUAL retirement, so exactly-once is asserte
 separately as a counter DELTA, with its precondition (nothing in flight at the
 snapshot) asserted rather than assumed. Neither reads the dead image.
 
-RELEASE IS NOT WITNESSED HERE, and how that was settled is worth more to a
-reader than the conclusion, because three positions were held on it in one day.
-First: "no witness without a production counter", a leaked `struct AddrSpace`
-being one slab object nothing in this tree counts. Then: "page-granular after
-all" -- the final lifetime drop also runs `proc_pgtable_destroy`, so a reference
-never released strands PAGE TABLES, whole pages that `phys_free_pages` sees once
-`magazines_drain_all` has run. Then OUT AGAIN, which is where it stands, because
-the instrument cannot be made sound HERE. `phys_free_pages` reports
-`g_zone0.total_free_pages` alone and an order-0 free goes to a per-CPU magazine
-with its flags cleared -- "magazine ownership, not free list" -- so the reading
-exists only after a drain, and `magazines_drain_all` walks EVERY CPU's magazine
-with no lock and no IRQ mask. The tree's other 24 page-accounting call sites
-free on the CPU they measure from, so for them that cross-CPU pass is a hazard
-only. This leg cannot: the retirer frees the dying image on whatever CPU it ran
-on, which makes the cross-CPU pass LOAD-BEARING for the reading, in a suite that
-runs after `smp_init` with kthreads runnable. A measurement whose instrument
-needs a quiescence the fixture cannot establish is a DIFFERENT claim, not a
-weaker one.
+RELEASE IS NOT WITNESSED BY THIS LEG, which must not hold a reference and so
+cannot count them. The release probe at the top of the fixture does: it keeps the
+creator, reads `addrspace_ref_count` before the ring and after its retirement, and
+an omitted put alone turns it red ("private retirement releases its image lifetime
+reference", since 2a4e501c7; seen again 2026-12-26). A gauge of free pages was
+tried for it first and dropped, because `phys_free_pages` did not count what the
+CPUs keep parked and the retirer frees on whatever CPU it ran on. It counts that
+since 2026-12-26 ([[sub-kernel-mm-phys]]), and a count of references is still the
+better witness: it is exact.
 
-astra named both halves on 0161 t55: normalise the snapshots under the drain's
-required quiescence, and keep the claim narrow until an omitted-put-only mutant
-shows the gauge can redden at all -- the balanced mutant tests ACQUISITION, not
-release. The asymmetric baseline was a real defect in the first version (sample,
-then drain only at the end, so earlier legs' magazine residue could fabricate a
-positive delta or cancel a leaked page); the symmetric discipline the tree
-already encodes is `test_cow.c`, which drains BEFORE and after and states its
-claim as a delta between two runs one variable apart, and which records in its
-own header that an order-0 free never reaches the buddy. The drain's cross-CPU
-exposure is enqueued as a tracked bug against `mm/magazines.c` rather than left
-in this prose: for the other call sites it is a latent SMP hazard, not an
-instrument question.
-
-RELEASE IS PAIRED IN THE SOURCE, which is a weaker claim than witnessed and is
+RELEASE IS ALSO PAIRED IN THE SOURCE, for every path and not only the probed one,
 recorded because it tells a reader chasing a guard leak where NOT to look. The
 production set is small enough to enumerate, and the enumeration is the whole
 value -- a negative over an uncounted set is a guess. `addrspace_private_begin`

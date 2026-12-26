@@ -425,28 +425,9 @@ static const char *loom_private_fixture(void) {
     // the owner's drop IS the final lifetime drop while a ring is outstanding.
     // Under the pinned leg above, the fixture's own reference makes that drop
     // non-final, so the guard cannot fire there and the mutant stays invisible.
-    // WHAT THIS LEG DOES NOT WITNESS. The mutant below proves the ring TAKES an
-    // image reference; nothing here proves it RELEASES one. A page-granular
-    // gauge looked like the answer -- the final lifetime drop is also what runs
-    // proc_pgtable_destroy, so a reference never released strands whole PAGE
-    // TABLES, which phys_free_pages does see -- and it was written, then taken
-    // back out, because its instrument cannot be made sound HERE. phys_free_pages
-    // reports g_zone0.total_free_pages alone (mm/phys.c:267) and an order-0 free
-    // goes to a per-CPU magazine instead, flags cleared, "magazine ownership, not
-    // free list" (mm/magazines.c:141), so the reading exists only after
-    // magazines_drain_all (mm/magazines.c:163). That walk was unlocked when
-    // this was written; each set is drained under its own lock now, so it is
-    // safe, but it still gives no stable global count: a peer may refill its set
-    // the moment the drain lets go. The tree's other page-accounting tests free
-    // on the CPU they measure from. This leg cannot: the retirer frees the dying
-    // image on whatever CPU it ran on, which makes the cross-CPU pass
-    // LOAD-BEARING for the reading, in a suite that runs after smp_init
-    // (main.c:689 vs :874) with kthreads runnable. A measurement whose instrument
-    // needs a quiescence this fixture cannot establish is not a weaker witness
-    // but a different claim. So release stays OPEN and recorded, and restoring
-    // it wants a production counter, plus an omitted-put-only mutant to show the gauge can redden at
-    // all -- the balanced mutant tests acquisition (astra, yip 0161 t55; the
-    // symmetric discipline the tree does encode is test_cow.c:249-253).
+    // The mutant below proves that the ring TAKES an image reference. That it
+    // gives it back is the release probe's, at the top, which holds one itself
+    // and so can count.
     p = test_proc_make();
     LP_CHECK(p, "unpinned-reap creator allocated");
     l = loom_create_private(p, 2, 2, true);
