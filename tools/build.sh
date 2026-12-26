@@ -4252,7 +4252,7 @@ build_stratum_pool_fixture() {
     #
     # A guard must ask what the MINT decided, not re-derive it from an input.
     printf 'cipher=%s\nclade=%s\ngoroot=%s\nowner=%s\nnot-for-people=%s\n' "$mkfs_cipher" "$bake_clade" "$bake_goroot" \
-        "$([[ "$first_start" == ON ]] && echo none || echo baked)" "$(bc_not_for_people | sed 's/=n//g')" > "$BUILD_DIR/pool-contents"
+        "$([[ "$first_start" == ON ]] && echo none || echo baked)" "$(bc_not_for_people | sed 's/=[a-z]*//g')" > "$BUILD_DIR/pool-contents"
 
     # P6-pouch-stratumd-boot 16c: populate the freshly-formatted pool with
     # the boot binary corpus + a sentinel for joey's post-pivot probe. The

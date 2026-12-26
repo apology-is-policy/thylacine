@@ -21,6 +21,24 @@
 
 #include "sections.h"
 
+// Only a sanitizer's kernel with the suite in it, which nobody runs but the tests, may
+// pay for a wider window with a bit of its base (kernel/CMakeLists.txt). The suite is
+// asked for too: the feature is there for any one check of the group, and such a check
+// may one day harden the kernel that people run.
+#if !(defined(KERNEL_TESTS) && __has_feature(undefined_behavior_sanitizer))
+_Static_assert(KASLR_ALIGN_BITS == 23, "the kernel's base keeps eleven random bits");
+#endif
+
+// What C holds for the link address and the window, as symbols that kernel.ld compares
+// with its own. A disagreement would relocate the image's pointers over other memory, or
+// write the page tables past their end, before anything can report it.
+#define IN_WORDS_(x) #x
+#define IN_WORDS(x)  IN_WORDS_(x)
+__asm__(".globl c_kernel_link_va\n"
+        ".set c_kernel_link_va, " IN_WORDS(KASLR_LINK_VA) "\n"
+        ".globl c_kernel_window_bits\n"
+        ".set c_kernel_window_bits, " IN_WORDS(KERNEL_WINDOW_BITS) "\n");
+
 // ---------------------------------------------------------------------------
 // State surfaced to boot_main() for the banner.
 // ---------------------------------------------------------------------------
@@ -244,12 +262,12 @@ u64 kaslr_init(void) {
     // cookie at both prologue and epilogue — consistent.
     canary_init(mixed);
 
-    // Choose offset: 8 MiB-aligned (KASLR_ALIGN_BITS), bounded to
+    // Choose offset: window-aligned (KASLR_ALIGN_BITS), bounded to
     // < 16 GiB (KASLR_OFFSET_MASK). Always non-zero — so KASLR doesn't
     // trivially return slide=0 if the mix yields all-zero low bits.
     u64 offset = mixed & KASLR_OFFSET_MASK;
     if (offset == 0) {
-        offset = 1ull << KASLR_ALIGN_BITS;   // minimum 8 MiB
+        offset = 1ull << KASLR_ALIGN_BITS;   // the first step
     }
 
     g_kaslr_offset = offset;

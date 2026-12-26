@@ -8203,9 +8203,9 @@ void proc_test_unlink(struct Proc *p) {
 // helpers above mark every Proc they splice in and rfork never does, so the
 // rule follows from how a Proc entered the table, not from its shape: a fixture
 // with a hand-linked thread, or one fabricated a zombie, is caught as surely as
-// a thread-less one. Left linked, it holds every later
-// `while (wait_pid(&st) > 0)` drain for good (a live one never exits) or
-// extincts it (a fabricated zombie has no exiting thread to reap). Unlink each
+// a thread-less one. Left linked, it holds every later wait for any child
+// for good (a live one never exits) or extincts it (a fabricated zombie has
+// no exiting thread to reap). Unlink each
 // marked child of kproc, its subtree with it, and return how many (the first
 // `max` pids land in `pids`). The memory stays allocated, threads and all: the
 // failed test may have left pointers to it anywhere.
@@ -8229,6 +8229,33 @@ u32 proc_test_release_leaked(int *pids, u32 max) {
     }
     proc_table_lock_release(s);
     return n;
+}
+
+// proc_test_children -- the caller's children that nobody has reaped, by pid:
+// how many, of which the first `max` land in `pids`.
+u32 proc_test_children(int *pids, u32 max) {
+    u32 n = 0;
+    irq_state_t s = proc_table_lock_acquire();
+    for (struct Proc *c = current_thread()->proc->children; c; c = c->sibling) {
+        if (n < max) pids[n] = c->pid;
+        n++;
+    }
+    proc_table_lock_release(s);
+    return n;
+}
+
+// proc_test_kill_child -- kill one of the caller's children, asleep or stopped
+// as it may be. False where there is none of that pid that still lives.
+bool proc_test_kill_child(int pid) {
+    bool killed = false;
+    irq_state_t s = proc_table_lock_acquire();
+    for (struct Proc *c = current_thread()->proc->children; c && !killed; c = c->sibling) {
+        if (c->pid != pid || c->state != PROC_STATE_ALIVE) continue;
+        proc_group_kill(c);
+        killed = true;
+    }
+    proc_table_lock_release(s);
+    return killed;
 }
 
 // proc_test_legate_teardown — run the A-4a legate-scope teardown walk for

@@ -219,11 +219,11 @@ void mmu_patch_text(void *dst, const void *src, u32 n);
 //      then on, code runs through TTBR1.
 //
 // Per-section permissions (W^X invariant I-12) apply to BOTH mappings —
-// the two L3 tables covering the kernel's 4 MiB region are shared
+// the L3 tables that cover the kernel's window (mmu.c) are shared
 // between TTBR0 and TTBR1. The boot-stack guard page is non-present in
 // the shared L3, so a stack overflow faults via either translation root.
 //
-// `slide` is the KASLR offset (4 MiB-aligned, < 16 GiB), as chosen by
+// `slide` is the KASLR offset (a multiple of the window, < 16 GiB), as chosen by
 // kaslr_init(). Pass 0 to disable KASLR (used for debug builds; not
 // recommended for normal operation).
 //
@@ -558,6 +558,7 @@ long mmu_cross_proc_write(paddr_t pgtable_root, u64 vaddr, const void *src, long
 u64 mmu_kernel_tlbi_operand_for_test(u64 va);
 u64 mmu_kstack_changes_for_test(void);   // maps + unmaps
 u32 mmu_kstack_tables_for_test(void);    // L3 tables made so far
+u64 mmu_translate_for_test(const void *kva, bool write);   // PAR_EL1; bit 0 is the fault
 bool mmu_kva_readable_for_test(const void *kva);
 #endif // KERNEL_TESTS
 
