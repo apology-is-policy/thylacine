@@ -19,8 +19,8 @@
 //              has its byte, no EINTR. The thread ends once it asks (pthread_testcancel).
 //              A call that no handler restarts (poll) may say EINTR, once, as on Linux.
 //   goes-on    a thread that is cancelled while it computes goes on until it asks: ioctl of
-//              the console, which the first printf makes with stdout's lock held, posix_spawn
-//              with a file to open, and MSG_WAITALL with some of its bytes are not the end.
+//              a terminal, which the first printf to one makes with stdout's lock held,
+//              posix_spawn with a file to open, and MSG_WAITALL with some of its bytes are not the end.
 //   child      the child that a cancelled waitpid waited for is still there for the next one.
 //   masked     PTHREAD_CANCEL_MASKED: the wait says ECANCELED once and the thread goes on.
 //   async      a thread that never calls anything ends too (PTHREAD_CANCEL_ASYNCHRONOUS).
@@ -40,6 +40,7 @@
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -318,11 +319,11 @@ static struct { int ws, spawned, passed; pid_t pid; ssize_t got; char all[4]; } 
 
 static void *goes_on(void *arg) {
     struct winsize ws;
-    int cons = (int)(intptr_t)arg;
+    int tty = (int)(intptr_t)arg;
     pthread_cleanup_push(cleanup, NULL);
     sem_post(&g_ready);
     while (!g_go) ;                                  // cancelled here
-    g_on.ws = ioctl(cons, TIOCGWINSZ, &ws);
+    g_on.ws = ioctl(tty, TIOCGWINSZ, &ws);
     g_on.spawned = spawn_true(&g_on.pid);
     g_on.passed = 1;
     pthread_testcancel();
@@ -346,15 +347,15 @@ static int leg_goes_on(void) {
     pthread_t t;
     int st = 0, e;
     g_leg = "goes-on";
-    int cons = open("/dev/cons", O_WRONLY | O_CLOEXEC);
-    if (cons < 0) return fail("open /dev/cons", errno);
+    int tty = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (tty < 0) return fail("posix_openpt", errno);
     memset(&g_on, 0, sizeof g_on);
-    if (start(&t, goes_on, (size_t)cons)) return 1;
+    if (start(&t, goes_on, (size_t)tty)) return 1;
     if ((e = pthread_cancel(t)) != 0) return fail("pthread_cancel", e);
     g_go = 1;
     e = cancelled(t);
     g_go = 0;
-    close(cons);
+    close(tty);
     if (e) return e;
     if (!g_on.passed) return fail("it ended in ioctl or posix_spawn; spawned", g_on.pid);
     if (g_on.ws || g_on.spawned) return fail("ioctl or posix_spawn", g_on.ws ? g_on.ws : g_on.spawned);
@@ -407,7 +408,10 @@ int main(int argc, char **argv) {
         sem_init(&g_ready, 0, 0) || sem_init(&g_never, 0, 0))
         return fail("pipe, socketpair or sem_init", errno);
     if (start_child()) return 1;
-    if (leg_waits() || leg_gap() || leg_late() || leg_disabled() || leg_goes_on() || leg_masked() || leg_async() || leg_child()) return 1;
+    int (*const legs[])(void) = { leg_waits, leg_gap, leg_late, leg_disabled, leg_goes_on, leg_masked, leg_async, leg_child };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof legs / sizeof legs[0]; i++) bad += legs[i]();
+    if (bad) return 1;
     puts(POUCH_CENSUS_CANCEL);
     return 0;
 }
