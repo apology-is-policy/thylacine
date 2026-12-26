@@ -478,8 +478,11 @@ class Kernel:
             if f.name in ENTER:             # its end is the return to user mode, inside another symbol
                 r &= f.to
             self.to[a] = r - {a}
+        # The source is asked whom a function calls, so one that calls nobody needs none: the atomic
+        # helpers, which a macro writes, where the compiler keeps them as functions.
         self.bad += [f"{n} is in the kernel, and neither in the C nor in the assembly this reads"
-                     for n in self.by if n not in source.fns and n not in source.asm]
+                     for n in self.by if n not in source.fns and n not in source.asm and
+                     any(self.to[a] for a in self.by[n])]
         self.indirect = 0
         for a, f in fns.items():
             self._sites(a, f, where, only)
@@ -844,7 +847,9 @@ CASES = [
     ("one beside another", {"sys_read": "96 *0 *c->dev->read uaccess_store"}, "", {}, BASE),
     ("sp from a register", {"sys_close": "=mov_sp,_x3"}, "", {}, "sets sp from a register (mov sp, x3)"),
     ("assembly that calls through a register", {"entry_stub": "*0"}, None, {}, "name it in ASM"),
-    ("a function the reader does not see", {"sys_close": "odd", "odd": "16"}, None, {}, "neither in the C"),
+    ("a function the reader does not see", {"sys_close": "odd", "odd": "16 ram_read"}, None, {}, "neither in the C"),
+    ("one that calls nobody", {"sys_close": "odd", "odd": "1000"}, None, {}, BASE + 184),
+    ("one that calls through a register", {"sys_close": "odd", "odd": "16 *0"}, None, {}, "without a line"),
     ("a new call from the vectors", {"el1h_sync": "exception_sync_curr_el tick"}, "", {}, "vectors.S calls tick"),
     ("a new call from the first entry", {"userland_enter": "=mov_sp,_x9 288 el0_birth_frame_init tick"}, "", {},
      "vectors.S calls tick"),
