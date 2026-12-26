@@ -3193,6 +3193,56 @@ void test_dev9p_poll_unanswered_snapshot_fails_safe(void) {
     np_teardown(f);
 }
 
+// A death while the server's answer is out ends the call at once and takes the snapshot
+// back (specs/poll.tla SettleDeath): the slot that an answer would be written to stands in
+// the frame of the pass.
+#define NP_NO_BOUND_NS (600ull * 1000ull * 1000ull * 1000ull)
+
+static void np_dying_entry(void) {
+    struct pollfd pfd = { .fd = g_np_poll_fd, .events = POLLIN, .revents = 0 };
+    s64 r = sys_poll_for_proc(g_np_poll_proc, &pfd, 1, -1);
+    __atomic_store_n(&g_np_poll_result, r, __ATOMIC_RELEASE);
+    test_thread_park_terminal(&g_np_poll_exited);
+}
+
+void test_dev9p_poll_death_in_the_settle(void) {
+    struct np_fixture *f = np_setup();
+    TEST_ASSERT(f != NULL, "fixture");
+    g_np_hung = true;
+    u64 fs0 = poll_total_snap_failsafes();
+    poll_test_set_snap_bound_ns(NP_NO_BOUND_NS);
+    g_np_poll_proc = f->proc; g_np_poll_fd = f->fd;
+    g_np_poll_result = -999; g_np_poll_exited = false;
+    struct Thread *t = thread_create(f->proc, np_dying_entry);
+    TEST_ASSERT(t != NULL, "thread_create");
+    int tid = t->tid;
+    ready(t);
+    TEST_YIELD_UNTIL_SOFT(g_np_snaps == 1 && test_thread_sleeping(f->proc, tid));
+    bool waits = g_np_snaps == 1 && test_thread_sleeping(f->proc, tid);
+
+    __atomic_store_n(&f->proc->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    test_thread_wake(f->proc, tid, false);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_np_poll_result, __ATOMIC_ACQUIRE) != -999);
+    s64 result = __atomic_load_n(&g_np_poll_result, __ATOMIC_ACQUIRE);
+    u64 out    = dev9p_poll_snap_count_for_test();
+    bool taken = g_np_flushes >= 1 && g_np_flush_oldtag == g_np_snap_tag;
+    u64 late   = poll_total_snap_failsafes() - fs0;
+
+    // A poll that did not end has its answer now, so that the thread can be joined.
+    if (result == -999) np_inject_rread(g_np_snap_tag, POLLIN);
+    poll_test_set_snap_bound_ns(0);
+    test_thread_join_last(f->proc, &g_np_poll_exited);
+    if (!test_proc_threads_freed(f->proc)) f->proc = NULL;    // its thread may still run: left standing
+    // With a snapshot left out the teardown could only wait for it in vain, and that would be
+    // the failure reported: the runner's release does it after the verdict.
+    if (out == 0) np_teardown(f);
+    TEST_ASSERT(waits, "premise: the poll waits for the server's answer");
+    TEST_EXPECT_EQ(result, 0L, "a death ends the wait for it");
+    TEST_EXPECT_EQ(out, (u64)0, "no snapshot outlives the pass");
+    TEST_ASSERT(taken, "it was taken back at the server");
+    TEST_EXPECT_EQ(late, (u64)0, "and the bound had no part in it");
+}
+
 // The blocking path. The snapshot says not ready, so the call arms and parks;
 // the socket readies and the server answers the held arm; the kthread demuxes
 // it, walks the hook, and the woken poller samples again and returns. The arm's

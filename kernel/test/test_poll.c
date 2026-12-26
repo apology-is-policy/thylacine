@@ -1721,6 +1721,44 @@ void test_poll_noise_keeps_it_looping(void) {
     TEST_ASSERT(err == NULL, err ? err : "point");
 }
 
+// A continue of the job marks each of its threads (Thread.job_continued), and the mark ends
+// the wait of a terminal's reader (poll_readable). Any other poll goes on: a 0 from one
+// without a timeout would be the end of a wait that has no end.
+static bool pn_mark_continued(int tid) {
+    irq_state_t s = proc_threads_lock(g_pn_proc);
+    struct Thread *t = g_pn_proc->threads;
+    bool there = t && t->tid == tid;
+    if (there) __atomic_store_n(&t->job_continued, true, __ATOMIC_RELEASE);
+    proc_threads_unlock(g_pn_proc, s);
+    return there;
+}
+
+void test_poll_a_continue_ends_no_plain_poll(void) {
+    int poller = pn_start();
+    const char *err = poller ? NULL : "poller setup";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_busy_samples >= 3);
+        if (g_busy_samples < 3) err = "non-vacuous: the poller is circling on the noise";
+    }
+    if (!err && !pn_mark_continued(poller)) err = "the poller's thread is there to mark";
+    if (!err) {
+        u64 s0 = g_busy_samples;
+        TEST_YIELD_UNTIL_SOFT(g_busy_samples - s0 >= 3);
+        if (__atomic_load_n(&g_pn_result, __ATOMIC_ACQUIRE) != -999)
+            err = "a continue ended a poll that has no timeout";
+        else if (g_busy_samples - s0 < 3)
+            err = "the marked poll goes on sampling";
+    }
+    if (!err) {
+        g_busy_ready = true;
+        poll_waiter_list_wake(&g_busy_list);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_pn_result, __ATOMIC_ACQUIRE) != -999);
+        if (g_pn_result != 1 || g_pn_revents != POLLIN) err = "readiness ends it";
+    }
+    pn_finish(poller);
+    TEST_ASSERT(err == NULL, err ? err : "continue");
+}
+
 // A timed poll under the same noise returns 0 AT its deadline: the point does
 // not sleep and does not end the poll, so the loop's own `now >= deadline_ns`
 // break is what ends it -- not the point (which never returns 0) and not the

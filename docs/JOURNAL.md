@@ -23,6 +23,25 @@ needed the operator.
 
 ---
 
+## 2026-12-26 (corona, 02:47Z-03:08Z): two lines of work in one poll
+
+Branch corona/relief. Opus 5.6.
+
+**Main 57f6eaf73 (b3k-after) is merged as 45107ba65.** 25 conflicts, by the scripts that the trial merge had proved. One file was not a matter of taking both sides: `kernel/poll.c`. Their poll keeps its slots in the frame of one pass, so that a file closed after the pass has the stack to itself. Mine has a due time for the whole call, a continue that ends a terminal's wait, and one slot instead of 64 below a read. The merged file has a frame a pass in two sizes; the due time belongs to the pass, the rendez to the call.
+
+**The stack, measured on the merge:** 12,928 bytes plain and 12,912 with the tests, of 13,312. Suite: 3157 of 3157 in one boot on the Pi.
+
+**Is the merged file tested where it was written by hand?** Sixteen faults were planted in it, each one rule left out. Fourteen were red. Two passed all 98 tests of poll and of a terminal's read, and I had marked both with a question mark before the run, for I had found no test to name:
+
+- a plain poll that ends with 0 when its job is continued. Only a terminal's reader may end there; a wait without a timeout has no 0 to give;
+- a snapshot left out at the server when its caller dies while waiting for it. The answer is written to a slot in a frame that is gone.
+
+The code was right in both. Now there is a test for each, `poll.a_continue_ends_no_plain_poll` and `dev9p.poll_death_in_the_settle`, and both faults are red. With them the suite is 3159 of 3159 (one boot, S29-552).
+
+**A checker of main found a fault of mine (S29-551):** `capacity-probe` wrote its lines in pieces, between which another program's line can stand. One call a line now. My commits had run four of the source checkers; they run eighteen since.
+
+**Not run on the merge:** a whole boot, the models of poll and of a terminal's read, the host fixtures of both sides. An audit round over it is under way.
+
 ## 2026-12-26 (corona, 02:32Z-02:45Z): a terminal is not a file to map
 
 Branch corona/relief, on f86b24e98. Opus 5.6.
