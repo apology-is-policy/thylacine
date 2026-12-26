@@ -24,6 +24,9 @@ sockets at most, and no dup, fcntl, close-on-exec, select or fstat of one.
       What the kernel refuses by rights, a socket answers in its own words: ENOTCONN,
       ESPIPE, EINVAL. A pipe or a terminal has no offset either: lseek, pread and pwrite
       say ESPIPE there, where the kernel's flat -1 read as EPERM.
+  src/process/posix_spawn.c, src/internal/_pouch_process.h
+      A listener can stand at 0, 1 or 2 now, where a stream was closed before. The kernel
+      hands it to no child, so the three streams that every child gets go without it.
   src/internal/_pouch_socket.h, src/network/_pouch_socket.c   DELETED
 
 Answers that change: SO_PEERCRED is ENOPROTOOPT at the client's end (was ENOTSOCK) and
@@ -232,6 +235,17 @@ diff -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
  
  hidden ssize_t __pouch_pair_send(int fd, const struct iovec *iov, int cnt, int flags);
  /* *cut: the message was longer than the vector, and the rest of it is gone. */
+diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
+--- a/src/internal/_pouch_process.h
++++ b/src/internal/_pouch_process.h
+@@ -18,6 +18,7 @@
+ #define SYS_thyla_pipe             8  /* () -> rd in x0, wr in x1             */
+ #define SYS_thyla_dup             12  /* (oldfd, new_rights) -> newfd (lowest)*/
+ #define SYS_thyla_close           11  /* (fd) -> 0 / -1                       */
++#define SYS_thyla_fd_devclass 80  /* fd -> the letter of the device behind it | -errno */
+ 
+ /* Kernel spawn bounds (SYS_SPAWN_* in syscall.h). */
+ #define POUCH_SPAWN_NAME_MAX      256u
 diff -ruN a/src/internal/_pouch_socket.h b/src/internal/_pouch_socket.h
 --- a/src/internal/_pouch_socket.h
 +++ /dev/null
@@ -2144,6 +2158,26 @@ diff -ruN a/src/network/socketpair.c b/src/network/socketpair.c
  	               type == SOCK_STREAM ? POUCH_PAIR_STREAM_QUEUE : POUCH_PAIR_PACKET_QUEUE,
  	               p);
  	if (r < 0) return __syscall_ret(r);
+diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
+--- a/src/process/posix_spawn.c
++++ b/src/process/posix_spawn.c
+@@ -186,7 +186,15 @@
+ 	for (int i = 0; i < PSPAWN_MAXSLOT; i++) child_fd[i] = -1;
+ 	for (int i = 0; i < 3; i++) {
+ 		long flags = pspawn_handle_flags(i);
+-		if (flags >= 0) { child_fd[i] = i; child_cloexec[i] = (flags & 1) != 0; }
++		if (flags >= 0) {
++			child_fd[i] = i;
++			child_cloexec[i] = (flags & 1) != 0;
++			/* What is no file the kernel hands to no child: a listener is its
++			 * poster's own. One that took the number of a closed stream is left
++			 * out as if it were flagged, for it would fail the whole spawn. An
++			 * action that names it is still refused. */
++			if (__syscall1(SYS_thyla_fd_devclass, i) == -EBADF) child_cloexec[i] = 1;
++		}
+ 		else if (flags != -EBADF) return (int)-flags;
+ 	}
+ 
 diff -ruN a/src/select/__pouch_fdset_oob.c b/src/select/__pouch_fdset_oob.c
 --- a/src/select/__pouch_fdset_oob.c
 +++ b/src/select/__pouch_fdset_oob.c

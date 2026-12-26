@@ -552,8 +552,9 @@ static int test_cross_proc_gate(void)
     char *cargv[] = { (char *)SELF, (char *)"xproc", NULL };
     pid_t pid;
     int   st = 0;
-    if (posix_spawn(&pid, SELF, NULL, NULL, cargv, environ) != 0) {
-        printf("xproc: respawn failed errno=%d\n", errno);
+    int rc = posix_spawn(&pid, SELF, NULL, NULL, cargv, environ);
+    if (rc != 0) {
+        printf("xproc: respawn with a listener at %d failed: error %d\n", s, rc);
         close(s);
         return -1;
     }
@@ -577,8 +578,9 @@ static int test_fdset_guard(void)
     char *cargv[] = { (char *)SELF, (char *)"fdsetoob", NULL };
     pid_t pid;
     int st = 0;
-    if (posix_spawn(&pid, SELF, NULL, NULL, cargv, environ) != 0) {
-        printf("test: fdset guard: respawn failed errno=%d\n", errno);
+    int rc = posix_spawn(&pid, SELF, NULL, NULL, cargv, environ);
+    if (rc != 0) {
+        printf("test: fdset guard: respawn failed: error %d\n", rc);
         return -1;
     }
     if (waitpid(pid, &st, 0) != pid || !WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT) {

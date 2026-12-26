@@ -37,7 +37,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md", "docs/NET-DESIGN.md", "docs/BROWSER-IPC-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -434,8 +434,10 @@ object it expects closes this, which is a change of the kernel's call.
 - **Closing a listener does not take its name back**; only its poster's exit
   does. A client then waits in the queue of a service nobody serves, where
   Linux says `ECONNREFUSED`.
-- **A listener is a post and no file**: it cannot be dup'd, and a second
-  thread's waiting `accept` on one listener fails.
+- **A listener is a post and no file**: it cannot be dup'd, no child is born
+  with it, and a second thread's waiting `accept` on one listener fails. One
+  that stands at 0, 1 or 2, where a stream was closed, is left out of
+  `posix_spawn`'s three streams ([[sub-pouch-process]]).
 - A name longer than 64 bytes, or outside `/srv`, is `EINVAL`.
 - An end's `O_NONBLOCK` is the descriptor's own on a pair, so a child is born
   with an end that waits, and `F_SETFL` on one duplicate does not reach
