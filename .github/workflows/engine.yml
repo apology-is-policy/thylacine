@@ -28,4 +28,4 @@ jobs:
       - name: build
         run: |
           cd w; (while sleep 600; do echo "$(date -u +%H:%M:%SZ) $(tail -c 300 build.out | tr '\r' '\n' | tail -n 1 | cut -c1-100) | $(free -m | awk 'NR==2{print $7" MB available"}') $(df -m / | awk 'NR==2{print $4" MB disk"}')"; done) &
-          export NINJA_STATUS='[%f/%t %es] '; for t in JavaScriptCore WebCore ''; do s=$(date +%s); ninja -C b -j4 $t > build.out 2>&1; r=$?; echo "STEP ${t:-all} rc $r $(( $(date +%s) - s ))s: $(tail -n 1 build.out | cut -c1-120)"; [ $r = 0 ] || { grep -E 'error:|Killed' build.out | head -n 20; tail -n 15 build.out | cut -c1-300; exit 1; }; done; du -sm b
+          export NINJA_STATUS='[%f/%t %es] '; for t in JavaScriptCore WebCore ''; do s=$(date +%s); r=0; ninja -C b -j4 -k 40 $t > build.out 2>&1 || r=$?; echo "STEP ${t:-all} rc $r $(( $(date +%s) - s ))s: $(tail -n 1 build.out | cut -c1-120)"; [ $r = 0 ] || { (grep -E 'error:|Killed|FAILED' build.out || true) | cut -c1-300 | head -n 40; tail -n 15 build.out | cut -c1-300; exit 1; }; done; du -sm b
