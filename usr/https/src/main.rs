@@ -209,12 +209,10 @@ fn live_get(host: &str, path: &str) -> i64 {
     }
     tls.close();
 
-    println!(
-        "https: {}{} -> {} ({} bytes)",
-        host,
-        path,
-        first_line(&resp),
-        resp.len()
+    let mut out = io::OutSink::new();
+    out.put(
+        format!("https: {}{} -> {} ({} bytes)\n", host, path, first_line(&resp), resp.len())
+            .as_bytes(),
     );
-    0
+    out.finish("https", 0)
 }

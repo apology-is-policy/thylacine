@@ -363,5 +363,5 @@ forageable    = "remote-pull"
 # the rule the installer payload logic must honor.
 
 [pairing.stratum_pool]
-files  = "build/fixtures/pool.img + build/fixtures/system.key + build/ramfs.cpio"
+files  = "build/fixtures/{pool.img,system.key,system.img,system-disk.key,system-disk.version} + build/ramfs.cpio"
 policy = "one atomic unit: a fresh random key is minted per pool bake, so a pool and a ramfs from different bakes mismatch (STM_EBADTAG). Never promise a reproducible pool unless THYLACINE_MKFS_SEED is pinned; re-bake both paired, never one alone."

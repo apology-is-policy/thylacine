@@ -55,11 +55,11 @@ one a pool has.
   (md5-stable). It has served as the bit-exact restore source after a local
   bake clobbered the fixtures: reverse-sync (`ssh thyla-pi 'gzip -1 -c
   .../pool.img' | gunzip | dd of=... conv=sparse bs=1m`) + md5 both sides.
-- Artifacts pair cryptographically: `pool.img` + the key-bearing `ramfs.cpio`
+- Artifacts pair cryptographically: `pool.img`, `system.img` + the key-bearing `ramfs.cpio`
   ship TOGETHER or the guest gets `STM_EBADTAG` (stratumd `rc=-201` ->
-  `EXTINCTION: joey exited non-zero`). **A reverse-sync recovery is only valid
-  if you sync BOTH and DO NOT rebuild** -- a rebuilt ramfs carries a fresh key
+  `EXTINCTION: joey exited non-zero`), or joey's line that the system's disk is of another build.
+  **A reverse-sync recovery is only valid if you sync ALL THREE and DO NOT rebuild** -- a rebuilt ramfs carries a fresh key
   that no longer matches a reverse-synced pool. If a real code change forces a
-  rebuild, re-bake BOTH paired with `THYLACINE_MKFS_PRESERVE=0`, never `=1`.
+  rebuild, re-bake ALL THREE together with `THYLACINE_MKFS_PRESERVE=0`, never `=1`.
 
 ---

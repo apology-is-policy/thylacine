@@ -1,0 +1,119 @@
+#!/usr/bin/expect -f
+# ls-system-disk -- the system's files are on a disk of their own, and the host owner's come first
+# (docs/SYSTEM-DISK-DESIGN.md 5).
+#
+#   boot 1  the start puts the system's disk into the tree. A file of /lib/halcyon is the system's, a
+#           whole directory (/manual) is there, and nobody makes a file in either.
+#   pool    the host owner gets a /lib/halcyon/profile of their own (tools/pool-edit.sh).
+#   boot 2  theirs is found, and the rest of /lib/halcyon is still the system's.
+#   pool    it is taken away again, and its directory stays, empty.
+#   boot 3  the system's is back. Who holds the authority to write to any file (imperium dac) writes to one of
+#           the pool's, and is told of one on the system's disk that its file system is read-only.
+#
+# The disk has the same bytes after the three as before them. A power cut ends each of them.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell}
+
+set F /lib/halcyon/profile
+set system [lc_system_disk]
+if {![file exists $system]} { lc_refuse "no system disk at $system: this image is from before it had one" }
+set BAD {joey: the system's disk: [^\r\n]*[\r\n]}
+
+proc sum_of {file} { return [lindex [exec shasum -a 256 $file] 0] }
+
+# How many directories the start mounted whole, and how many behind the pool's own.
+proc in_the_tree {phase} {
+    global lc_boot_timeout timeout BAD
+    set timeout $lc_boot_timeout
+    expect {
+        -re $BAD          { lc_fail "[string trim $expect_out(0,string)] ($phase)" }
+        -re {joey: the system's disk is in the tree: ([0-9]+) directories whole, ([0-9]+) behind the pool's own OK[\r\n]} {
+            set n [list $expect_out(1,string) $expect_out(2,string)]
+        }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction before the system's disk was in the tree ($phase)" }
+        timeout           { lc_fail "the start says nothing of the system's disk ($phase)" }
+        eof               { lc_fail "qemu exited before the system's disk was in the tree ($phase)" }
+    }
+    lc_step "in the tree: [lindex $n 0] whole, [lindex $n 1] behind the pool's own ($phase)"
+    return $n
+}
+
+# The one word of $F in capitals, which is not how it is typed.
+proc profile {phase} {
+    global lc_cmd_timeout timeout F
+    lc_send "cat $F | tr a-z A-Z"
+    set timeout $lc_cmd_timeout
+    expect {
+        -re {[\r\n]([A-Z][A-Z0-9-]+)[\r\n]} { set word $expect_out(1,string) }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction while a file was read ($phase)" }
+        timeout           { lc_fail "$F has no word in it ($phase)" }
+        eof               { lc_fail "unexpected EOF ($phase)" }
+    }
+    lc_step "$F says $word ($phase)"
+    return $word
+}
+
+proc log_in {} { lc_login michael correct-horse-battery-staple-v1 }
+
+# A mode keeps an ordinary user from writing, so it says nothing of the disk. This asks as one whom no mode keeps.
+proc write_by_authority {} {
+    lc_send "imperium dac"
+    lc_expect "as pid" "the request is posted"
+    lc_raw_send "\001b" "the SAK"
+    lc_expect "cons: SAK (episode)" "the trusted path opens"
+    lc_expect "imperium key: " "the key is asked for"
+    lc_raw_send "imperium-key-michael-v1\r" "the key"
+    lc_expect "Authority conferred to the requesting process." "the key is the right one"
+    lc_raw_send "\r" "Enter closes the panel"
+    lc_expect "imperium: conferred" "the grant is redeemed"
+    lc_expect "Thylacine textual shell" "the shell with the authority"
+    lc_run_expect "echo by-the-owner | tee -a /thylacine-version | tr a-z A-Z; tail -n 1 /thylacine-version | tr y Y" "bY-the-owner"
+    lc_run_expect "echo by-the-owner | tee -a /lib/ndb/local" "read-only file system"
+    lc_send "exit"
+    lc_expect "imperium: relinquished" "the shell with the authority ends"
+}
+
+set before [sum_of $system]
+
+lc_boot
+lassign [in_the_tree "boot 1"] whole behind
+if {$whole < 1 || $behind < 1} { lc_fail "a fresh pool shares /lib with the system and has no /manual: $whole and $behind" }
+log_in
+set its [profile "boot 1"]
+if {$its ni {LEGACY INSTRUMENT}} { lc_fail "the system's $F is one of two words, and not $its" }
+lc_run_expect "ls /manual" "02-first-start"
+foreach dir {/lib/halcyon /manual} {
+    lc_run_expect "echo mine > $dir/mine; echo word-\$status | tr a-z A-Z" "WORD- 1"
+}
+lc_cut_power "boot 1"
+
+set file [file join [file dirname [lc_pool]] system-disk.profile]
+set f [open $file w]; puts $f "the-owners"; close $f
+lc_disk "the host owner has a $F of their own" "mkdir /lib/halcyon" "write $F $file"
+file delete $file
+
+lc_boot
+lassign [in_the_tree "boot 2"] whole2 behind2
+if {$whole2 != $whole || $behind2 != $behind + 1} { lc_fail "one more directory is shared, and none is lost: $whole2 and $behind2 after $whole and $behind" }
+log_in
+if {[profile "boot 2"] ne "THE-OWNERS"} { lc_fail "the host owner's own file does not come first" }
+lc_run_expect "ls /lib/halcyon | tr a-z A-Z" "THEMES"
+lc_run_expect "cat /lib/halcyon/themes/nightjar.toml > /dev/null; echo word-\$status | tr a-z A-Z" "WORD- 0"
+lc_cut_power "boot 2"
+
+lc_disk "it is taken away, and its directory stays" "rm $F"
+lc_boot
+lassign [in_the_tree "boot 3"] whole3 behind3
+if {$whole3 != $whole + 1 || $behind3 != $behind} { lc_fail "an empty directory of the pool's hides nothing: $whole3 and $behind3 after $whole and $behind" }
+log_in
+if {[profile "boot 3"] ne $its} { lc_fail "the system's file is not back" }
+write_by_authority
+lc_quit
+
+if {[sum_of $system] ne $before} { lc_fail "the system's disk has other bytes than before" }
+lc_pass "ls-system-disk: the host owner's files come before the system's, and nothing wrote to the system's disk"
+exit 0

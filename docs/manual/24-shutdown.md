@@ -24,7 +24,7 @@ Connections to the outside do not continue. A program that had a network connect
 
 The saved machine is encrypted with a key in the Mac's login keychain, which the password of the Mac's user opens. It is used once, and it works only with the same version of the app's machine, on the same Mac, and with the disks unchanged. If the machine cannot continue from it, or was not saved completely because the app or the Mac stopped, the system starts from the beginning and the app gives the reason. Files are then as they were last written to the disk, as after a power cut.
 
-If the keychain is locked, its question was refused, or the reading was interrupted, the app asks what to do. **Try Again** reads the saved machine again. **Quit** ends the app and keeps the saved machine for the next time. **Start From the Beginning** gives the saved machine up.
+If the keychain is locked, its question was refused, or the reading was interrupted, the app asks what to do. **Try Again** reads the saved machine again. **Quit** ends the app and keeps the saved machine for the next time. **Start From the Beginning** gives the saved machine up. It is not offered while one of the system's own disk images is missing, because no start works without it.
 
 A saved machine takes up to as much of the Mac's disk as the machine has memory, which is 2 GB, and leaves 1 GB of the disk free. If the machine cannot be saved, the window opens again with the reason, and the machine keeps running.
 

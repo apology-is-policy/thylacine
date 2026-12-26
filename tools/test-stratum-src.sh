@@ -152,7 +152,7 @@ echo "== build.sh: one definition of each function sliced from it"
 defs() { grep -cE "^[[:space:]]*(function[[:space:]]+)?$1[[:space:]]*(\(\))?[[:space:]]*\{" "$BUILD_SH"; }
 slice() { sed -n "/^$1() {\$/,/^}\$/p" "$BUILD_SH"; }
 FUNCS=""
-for f in stratum_host_tools_stale build_stratumd build_stratum_host_tools build_stratum_pool_fixture; do
+for f in stratum_host_tools_stale build_stratumd build_stratum_host_tools build_stratum_pool_fixture whole_bake; do
     n="$(defs "$f")"
     if [[ "$n" == 1 && -n "$(slice "$f")" ]]; then ok "$f is defined once"; FUNCS="$FUNCS$(slice "$f")"$'\n'
     else bad "$f has $n definitions in $BUILD_SH (want exactly one)"; fi
@@ -224,12 +224,29 @@ for fn in build_stratumd build_stratum_pool_fixture; do
     builder "$fn" "$src_new"
     assert_eq "$([[ "$bcm" -ge 1 ]] && echo reached || echo "not reached (rc=$brc first='$bfirst')")" reached "$fn on Stratum's tree reaches cmake (control)"
 done
-# PRESERVE reuses pool.img and system.key and runs no host tool: it needs no source.
-B="$W/bp"; rm -rf "$B"; mkdir -p "$B/fixtures"; echo POOL > "$B/fixtures/pool.img"; echo KEY > "$B/fixtures/system.key"
-( set -euo pipefail; eval "$FUNCS"; cmake() { echo "cmake $*" >> "$W/cmake.log"; }; ledger() { :; }
-  BUILD_DIR="$B" HOME="$W/none" THYLACINE_MKFS_PRESERVE=1; unset STRATUM_SRC
-  build_stratum_pool_fixture; echo RETURNED ) > "$W/pout" 2>/dev/null
-assert_eq "$([[ "$(tail -1 "$W/pout")" == RETURNED && "$(cat "$B/fixtures/pool.img")" == POOL ]] && echo kept || echo "not kept: $(tail -1 "$W/pout")")" kept "PRESERVE keeps pool.img and system.key with no Stratum source at all"
+# PRESERVE reuses the two pools of one bake and runs no host tool: it needs no source. With one of its files missing
+# it is no such pair, and a bake would delete the rest: that is refused. With none of them there is nothing to keep.
+B="$W/bp"
+kept() {
+    ( set -euo pipefail; eval "$FUNCS"; cmake() { echo "cmake $*" >> "$W/cmake.log"; }; ledger() { :; }
+      BUILD_DIR="$B" HOME="$W/none" THYLACINE_MKFS_PRESERVE=1; unset STRATUM_SRC
+      build_stratum_pool_fixture; echo RETURNED ) > "$W/pout" 2> "$W/perr"
+    if [[ "$(tail -1 "$W/pout")" == RETURNED ]]; then echo kept
+    elif grep -q "of the 5 files of one bake" "$W/perr"; then echo refused; else echo baked; fi
+}
+rm -rf "${B:?}"; mkdir -p "$B/fixtures"
+for x in pool.img system.key system.img system-disk.key system-disk.version; do echo "$x" > "$B/fixtures/$x"; done
+assert_eq "$(kept)" kept "PRESERVE keeps both pools and their keys with no Stratum source at all"
+there() { (cd "$B/fixtures" && for x in *; do [[ "$(cat "$x")" == "$x" ]] && echo "$x"; done | wc -l | tr -d ' '); }
+assert_eq "$(there)" 5 "and they have the bytes that they had"
+for x in pool.img system.key system.img system-disk.key system-disk.version; do
+    mv "$B/fixtures/$x" "$B/$x"; assert_eq "$(kept) $(there)" "refused 4" "PRESERVE without $x refuses, and the others stay"; mv "$B/$x" "$B/fixtures/$x"
+done
+rm "$B"/fixtures/*; assert_eq "$(kept)" baked "PRESERVE with none of them bakes"
+# From its first step to its last a bake has a mark, and nothing is made of what lies beside it.
+whole() { ( set -euo pipefail; eval "$FUNCS"; BUILD_DIR="$B"; whole_bake ) 2>/dev/null && echo whole || echo cut; }
+assert_eq "$(whole)" whole "a bake without the mark is whole"
+: > "$B/fixtures/system-disk.version.new"; assert_eq "$(whole)" cut "and one that has it was cut"
 
 echo "== $pass passed, $fail failed"
 [[ "$fail" == 0 ]]

@@ -277,11 +277,22 @@ void test_devsrv_registry_full(void) {
     TEST_EXPECT_EQ((u32)srv_registry_count(), SRV_MAX_SERVICES,
         "registry is full");
 
-    // One more — past the cap — fails fast.
+    // One more — past the cap — fails fast, and is told of. A user's is not.
+    struct Proc *u = make_test_proc();
+    TEST_ASSERT(u != NULL, "a user's proc");
+    u->caps |= CAP_POST_SERVICE;
     fill_name(name, SRV_MAX_SERVICES);
-    TEST_EXPECT_EQ(post_svc_9p(p, name, 6), -1,
-        "post past SRV_MAX_SERVICES → -1");
+    u32 told = srv_full_told_for_test(true);
+    int past = post_svc_9p(p, name, 6);
+    u32 after = srv_full_told_for_test(true);
+    int users = post_svc_9p(u, "users", 5);
+    u32 last = srv_full_told_for_test(false);
+    TEST_EXPECT_EQ(past, -1, "post past SRV_MAX_SERVICES → -1");
+    TEST_EXPECT_EQ(after, told + 1, "a trusted post without a place is told of");
+    TEST_EXPECT_EQ(users, -1, "nor is there a place for a user's");
+    TEST_EXPECT_EQ(last, after, "which is not told of");
 
+    drop_test_proc(u);
     drop_test_proc(p);
     // Leave the registry clean for the rest of boot.
     srv_registry_reset();
@@ -300,10 +311,8 @@ void test_devsrv_registry_full(void) {
 // TEST ROLE (G-5 F4): this pins the at-capacity ASYMMETRY SEMANTICS,
 // which are capacity-INDEPENDENT -- the loop scales with
 // SRV_MAX_SERVICES, so it passes identically at 8 and 16 and is NOT a
-// regression guard for the #30 capacity raise. The capacity guard is
-// the boot login-E2E cora leg (usr/joey/joey.c::do_login_e2e): a fresh
-// /srv/home-<user> posted past the boot's accumulated posts +
-// tombstones fails the BOOT if the registry is full.
+// guard for the capacity itself. That guard is any boot: each gate
+// takes the line `devsrv: no place for the service` for a failure.
 void test_devsrv_registry_full_tombstone_rebinds(void) {
     srv_registry_reset();
 
@@ -327,7 +336,10 @@ void test_devsrv_registry_full_tombstone_rebinds(void) {
     TEST_ASSERT(p2 != NULL, "second marked proc");
 
     // The cora shape: a FRESH name at a full registry fails fast.
-    TEST_EXPECT_EQ(post_svc_9p(p2, "srvnew", 6), -1,
+    (void)srv_full_told_for_test(true);
+    int fresh = post_svc_9p(p2, "srvnew", 6);
+    (void)srv_full_told_for_test(false);
+    TEST_EXPECT_EQ(fresh, -1,
         "fresh name at a full registry → -1 (no free slot)");
 
     // The michael shape: a TOMBSTONED name rebinds without a free slot.
