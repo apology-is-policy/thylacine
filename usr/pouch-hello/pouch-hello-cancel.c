@@ -11,6 +11,10 @@
 //   gap        the same, many times, cancelled at about the moment the wait begins. A note
 //              taken between the library's look at the flag and the kernel's wait must end
 //              that wait. Every second round SIGUSR1 comes first, and its handler reads.
+//   late       a cancellation whose note comes when the thread is in its cleanup handler
+//              already, cancelled before or leaving by pthread_exit: the handler's sleep is
+//              as long as it was. The flag is stored before the note is sent, so `gap` meets
+//              this by luck; here it is brought about.
 //   disabled   a cancellation that is not wanted now changes nothing: the read goes on and
 //              has its byte, no EINTR. The thread ends once it asks (pthread_testcancel).
 //              A call that no handler restarts (poll) may say EINTR, once, as on Linux.
@@ -179,6 +183,40 @@ static int leg_gap(void) {
         if (n % 2 && poll(&p, 1, 0) == 1) (void)read(g_usr[0], &c, 1);
     }
     return sigaction(SIGUSR1, &old, NULL) ? fail("sigaction", errno) : 0;
+}
+
+static void cleans_slowly(void *arg) {
+    struct timespec t = { 0, 50000000 };
+    (void)arg;
+    sem_post(&g_ready);
+    if (nanosleep(&t, NULL) != 0) g_cut = errno;
+    g_cleaned++;
+}
+
+static void *leaves(void *by_itself) {
+    pthread_cleanup_push(cleans_slowly, NULL);
+    if (by_itself) pthread_exit(PTHREAD_CANCELED);
+    sem_post(&g_ready);
+    in_read();
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+static int leg_late(void) {
+    g_leg = "late";
+    for (int n = 0; n < 6; n++) {
+        pthread_t t;
+        int e;
+        if (start(&t, leaves, (size_t)n % 2)) return 1;
+        if (n % 2 == 0) {
+            if ((e = pthread_cancel(t)) != 0) return fail("pthread_cancel", e);
+            while (sem_wait(&g_ready) != 0) ;
+        }
+        nap_ms(10);                                  // the handler sleeps by now
+        if ((e = pthread_cancel(t)) != 0) return fail("pthread_cancel of a thread that leaves", e);
+        if (cancelled(t)) return fail("in round", n);
+    }
+    return 0;
 }
 
 static void *disabled(void *arg) {
@@ -369,7 +407,7 @@ int main(int argc, char **argv) {
         sem_init(&g_ready, 0, 0) || sem_init(&g_never, 0, 0))
         return fail("pipe, socketpair or sem_init", errno);
     if (start_child()) return 1;
-    if (leg_waits() || leg_gap() || leg_disabled() || leg_goes_on() || leg_masked() || leg_async() || leg_child()) return 1;
+    if (leg_waits() || leg_gap() || leg_late() || leg_disabled() || leg_goes_on() || leg_masked() || leg_async() || leg_child()) return 1;
     puts(POUCH_CENSUS_CANCEL);
     return 0;
 }

@@ -270,7 +270,13 @@ the caller's Proc).
   not wait and `__syscall_cp_c` reads the `EINTR`. `cp_leave` takes a promise
   that came too late with one call that never waits, the flag cleared first:
   otherwise a later call of the program's would end with an `EINTR` nobody sent.
-  A handler's own cancellation point puts back what it found (`was`). Host test
+  A handler's own cancellation point puts back what it found (`was`). A thread
+  that ends takes no more of these notes: `__pthread_exit` says so first of all
+  (`cancel_is_over`: `cancelover`, set under `killlock`, which the sender holds
+  from its look to its post), and one that was sent before arrives where the
+  mask opens again. A thread can see the flag and be in its cleanup handlers
+  before the note comes, and a sleep there would end early (as with musl's
+  SIGCANCEL on Linux). Host test
   `tools/test-pouch-cancel.py` brings the note and one signal at every step;
   the kernel's half is `specs/note_break.tla`; `/pouch-hello-cancel` runs it.
   A thread at no cancellation point, or with cancellation disabled, may see one
