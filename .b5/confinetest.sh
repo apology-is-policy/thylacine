@@ -1,6 +1,6 @@
 #!/bin/bash
 # confinetest.sh PROGRAM DIR: how the engine's processes are born, seen from outside on a Linux host. A page's process has no root of its user's, no
-# environment, no terminal and no descriptor that PageProcessStart.h does not name; it knows the browser's time zone and finds its fonts. What a child
+# environment, no terminal and no descriptor that ProcessStart.h does not name; it knows the browser's time zone and finds its fonts. What a child
 # says comes over as text, cut. A page reads the files beside and below it and no others. DIR (new) holds everything; the pages lie beside this script
 # or one directory above. One line "CONFINE ok|RED what" per check; CONFINE END with the number of reds on every way out. Reads other processes' /proc through sudo.
 set -uo pipefail
@@ -19,7 +19,11 @@ web=$(its WebKitWebProcess); net=$(its WebKitNetworkProcess); [ -n "$web" ] && [
 root=$(sudo readlink "/proc/$web/root"); [ "$root" = /usr/share/fonts ]; say $? "the page's root is the fonts' directory: $root"
 n=$(sudo cat "/proc/$web/environ" | wc -c); [ "$n" = 0 ]; say $? "the page's environment has $n bytes"
 words=$(tr '\0' ' ' < "/proc/$web/cmdline"); echo "$words"; [[ $words == *"TZ=Asia/Kolkata"* && $words == *"WTF_numberOfProcessorCores="* && $words != *SECRET* ]]; say $? "it is told what the engine reads and no more"
-[[ $(sudo tr '\0' ' ' < "/proc/$net/environ") == *SECRET=kept* ]]; say $? "the control: the network's process has its user's environment"
+[[ $(sudo tr '\0' ' ' < "/proc/$page/environ") == *SECRET=kept* ]]; say $? "the control: the browser has its user's environment"
+n=$(sudo cat "/proc/$net/environ" | wc -c); [ "$n" = 0 ]; say $? "the network's environment has $n bytes"
+root=$(sudo readlink "/proc/$net/root"); [ "$root" = "/tmp/no-root-$(id -u)" ]; say $? "the network's root is one of its own: $root"
+has=$(sudo find "/proc/$net/root/" -mindepth 1 -maxdepth 1 -printf '%f\n' 2> /dev/null | sort | tr '\n' ' '); [ "$has" = "etc tmp " ]; say $? "and has nothing but its places: $has"
+has=$(sudo find "/proc/$net/root/etc" -mindepth 1 -maxdepth 1 -printf '%f\n' 2> /dev/null | sort | tr '\n' ' '); [[ $has == *ssl* && $has != *passwd* ]]; say $? "in etc: $has"
 for p in "$web" "$net"; do
     for i in 0 1 2; do sudo readlink "/proc/$p/fd/$i" | sed -E 's/:.*//'; done | tr '\n' ' ' > "ends-$p"
     [ "$(cat "ends-$p")" = "/dev/null pipe pipe " ]; say $? "the three standard files of $p: $(cat "ends-$p")"; done
@@ -33,7 +37,7 @@ wrong = [what for what, ok in {
     "mono": t["mono"][0] == t["mono"][1] > 0, "sans": t["sans"][0] < t["sans"][1], "serif": t["serif"] != t["sans"]}.items() if not ok]
 sys.exit(f"wrong: {wrong}" if wrong else 0)
 PY
-! grep -hE "keeps the host.s root|has no fonts|pages have no fonts|did not take its rules" going.out; say $? "it gave up the host's root and took its fonts"
+! grep -hE "keeps the host.s root|has no fonts|have no fonts|did not take its rules|root is not as it should be" going.out; say $? "both gave up the host's root, and the page took its fonts"
 
 # A child that writes for its user's terminal: a title, a false question, a line without an end, and more than anybody reads.
 cat > liar.sh <<'SH'
