@@ -349,6 +349,18 @@ void kobj_irq_unref(struct KObj_IRQ *k) {
 void kobj_irq_destroy(struct KObj_IRQ *k) {
     kobj_irq_unref(k);
 }
+
+u32 kobj_irq_test_release(void) {
+    u32 n = pci_irq_test_release();
+    for (u32 i = 0; i < GIC_NUM_INTIDS; i++) {
+        struct KObj_IRQ *k = g_intid_owner[i];
+        if (!k) continue;
+        __atomic_store_n(&k->ref, 1, __ATOMIC_RELAXED);
+        kobj_irq_unref(k);
+        n++;
+    }
+    return n;
+}
 #endif // KERNEL_TESTS
 
 // =============================================================================

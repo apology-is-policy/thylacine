@@ -486,6 +486,25 @@ static volatile int g_rev_gave_up;
 static struct AddrSpace *g_rev_probe_as = NULL;
 static int               g_rev_probe_ok = -1;
 
+// The runner's, after every test: a knob that a failed test left set answers the next
+// test's page-in.
+bool demand_page_test_release(void) {
+    bool set = g_rev_read_fail || g_rev_read_chunk != 0 || g_rev_read_eof >= 0 || g_rev_shift_vma ||
+               g_rev_protect_proc || g_rev_record_intr || g_rev_revoke_proc || g_rev_probe_as;
+    g_rev_read_fail    = false;
+    g_rev_read_chunk   = 0;
+    g_rev_read_eof     = -1;
+    g_rev_shift_vma    = NULL;
+    g_rev_protect_proc = NULL;
+    g_rev_record_intr  = false;
+    g_rev_revoke_proc  = NULL;
+    g_rev_probe_as     = NULL;
+    return set;
+}
+
+// For the runner's own test of that.
+void demand_page_test_leave(void) { g_rev_read_fail = true; }
+
 static long rev_test_read(struct Spoor *c, void *buf, long n, s64 off) {
     (void)c;
     g_rev_read_calls++;
@@ -1890,6 +1909,7 @@ void test_demand_page_file_past_limit_bus(void) {
     TEST_EXPECT_EQ(g_rev_read_calls, calls_before,
                    "refused BEFORE any read was issued");
 
+    g_rev_read_eof = -1;                     // the other tests read without an EOF
     drop_proc(p);
     burrow_unref(v);
 }
@@ -1932,6 +1952,7 @@ void test_demand_page_file_partial_page_zero_with_limit(void) {
     TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_USER_BUS,
                    "first wholly-past page refuses");
 
+    g_rev_read_eof = -1;                     // the other tests read without an EOF
     drop_proc(p);
     burrow_unref(v);
 }
@@ -1978,6 +1999,7 @@ void test_demand_page_file_cluster_clamps_at_limit(void) {
     TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_USER_BUS,
                    "past-limit slot refuses after the clamped cluster");
 
+    g_rev_read_eof = -1;                     // the other tests read without an EOF
     drop_proc(p);
     burrow_unref(v);
 }

@@ -172,6 +172,21 @@ static void srvconn_ctl_unlink(struct SrvConn *cn) {
     cn->ctl_next = NULL;
 }
 
+#ifdef KERNEL_TESTS
+// Off the list and no more: a last unref still to come unlinks nothing.
+u32 srvconn_test_unlist(void) {
+    u32 n = 0;
+    spin_lock(&g_srvconn_ctl_lock);
+    for (struct SrvConn *cn = g_srvconn_ctl_head, *next; cn; cn = next, n++) {
+        next = cn->ctl_next;
+        cn->ctl_next = NULL;
+    }
+    g_srvconn_ctl_head = NULL;
+    spin_unlock(&g_srvconn_ctl_lock);
+    return n;
+}
+#endif
+
 // =============================================================================
 // Ring buffer ops. PRECONDITION: the caller holds the channel's lock.
 // =============================================================================

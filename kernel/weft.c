@@ -881,6 +881,36 @@ void weft_reap_register_for_test(struct weft_binding *wb, const struct p9_client
 int weft_reap_sweep_for_test(u64 now_ns) {
     return weft_reap_sweep_in(now_ns, true);
 }
+
+u32 weft_test_release(void) {
+    u32 n = 0;
+    for (u32 i = 0; i < WEFT_MAX_SHARES; i++) {
+        spin_lock(&g_weft_lock);
+        struct Burrow *v = g_weft_shares[i].share_id != 0u ? g_weft_shares[i].burrow : NULL;
+        g_weft_shares[i] = (struct weft_share){ 0 };
+        spin_unlock(&g_weft_lock);
+        if (!v) continue;
+        burrow_unref(v);
+        n++;
+    }
+    spin_lock(&g_weft_reap_lock);
+    for (struct weft_binding **pp = &g_maponly_bindings; *pp;) {
+        if (!(*pp)->reap_test_only) {
+            pp = &(*pp)->reap_next;
+            continue;
+        }
+        *pp = (*pp)->reap_next;
+        n++;
+    }
+    spin_unlock(&g_weft_reap_lock);
+    return n;
+}
+
+bool weft_test_release_hook(void) {
+    bool set = __atomic_load_n(&g_weft_reap_test_window, __ATOMIC_ACQUIRE) != NULL;
+    weft_reap_test_set_window_hook(NULL);
+    return set;
+}
 #endif
 
 static int weft_reap_have_work(void *arg) {

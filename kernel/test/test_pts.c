@@ -903,12 +903,14 @@ static void pts_test_interaction_ownership(void) {
 
     struct Rendez rendez; rendez_init(&rendez);
     struct poll_waiter waiter; poll_waiter_init(&waiter, &rendez);
-    TEST_EXPECT_EQ(pti_test_poll(observer, watch, &waiter), 0, "HI1 register then observe");
+    int seen = pti_test_poll(observer, watch, &waiter);
     // A redundant SET_FG is still a handover barrier. This bypasses every
     // shell/host notification, the counterexample that required the kernel seam.
-    TEST_EXPECT_EQ(pts_tty_set_fg(subject, cn, 901, subject->pgid), 0, "HI1 direct redundant SET_FG");
+    s64  set   = pts_tty_set_fg(subject, cn, 901, subject->pgid);
     bool woken = waiter.ready;
     poll_waiter_list_unregister(&waiter);
+    TEST_EXPECT_EQ(seen, 0, "HI1 register then observe");
+    TEST_EXPECT_EQ(set, 0, "HI1 direct redundant SET_FG");
     TEST_ASSERT(woken, "HI1 direct SET_FG wakes observer");
     TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_CHECK, &c), -T_E_AGAIN, "HI1 stale admission after direct SET_FG");
     TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_ACK, &c), -T_E_AGAIN, "HI1 delayed ACK refused");
@@ -1404,6 +1406,41 @@ cleanup:
     if (linked) pts_drop_linked(host); else pts_drop_proc(host);
     TEST_ASSERT(!failure, failure);
 #undef PTI_EDGE_CHECK
+}
+
+// What the runner does with the terminals of a test that failed: a binding whose watch nobody will
+// close gives its place back, and so does a seeded ID.
+void test_pts_what_a_test_leaves_is_let_go(void) {
+    const char *failure = NULL;
+    struct Proc *host = proc_alloc();
+    struct SrvConn *cn = NULL;
+#define LEFT_CHECK(condition, message) \
+    do { if (!(condition)) { failure = message; goto cleanup; } } while (0)
+    TEST_ASSERT(host != NULL, "proc_alloc");
+    proc_test_link(host);
+    proc_seal(host, PROC_FLAG_NOTRACE | PROC_FLAG_NODUMP);
+    cn = pts_make_conn(host);
+    LEFT_CHECK(cn, "srvconn_create");
+    s64 id = pts_mint(host, cn, 970);
+    LEFT_CHECK(id > 0 && pts_bind_slave(host, cn, 971, (u64)id) == 0, "a terminal with both ends");
+    struct pts_interaction_call c = { .pts_id = (u64)id, .observer_stripes = proc_stripes(kproc()) };
+    s64 binding = proc_pts_interaction(host, PTY_INTERACTION_BIND, &c);
+    LEFT_CHECK(binding > 0, "a binding");
+    c.binding_id = (u64)binding;
+    LEFT_CHECK(proc_pts_interaction(kproc(), PTS_INTERACTION_RESERVE_WATCH, &c) == 0, "a watch of it");
+    LEFT_CHECK(pts_free(host, (u64)id) == 0 && pts_interaction_test_exchange_next_id(77) == 0,
+               "premise: the watch holds the binding's place when its terminal is gone");
+    LEFT_CHECK(pts_test_release() == 1u, "a binding with a lost watch was not found");
+    u64 next = pts_interaction_test_exchange_next_id(77);
+    LEFT_CHECK(next == (u64)binding + 1u, "it has kept its place");
+    LEFT_CHECK(pts_test_release() == 1u, "a seeded ID was not found");
+    LEFT_CHECK(pts_interaction_test_exchange_next_id(next) == next, "the one before it is not back");
+    LEFT_CHECK(pts_test_release() == 0, "something is found where nothing is left");
+cleanup:
+    pts_drop_conn(cn);
+    pts_drop_linked(host);
+    TEST_ASSERT(!failure, failure);
+#undef LEFT_CHECK
 }
 
 // A binding's pollers are unbounded, so a walk of them owes the poll chunk's
