@@ -22,6 +22,28 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (aux): a kept copy under every name of its file, and output that nobody took
+
+The Mac runner arc, station 6, on main fa768852d. Opus 5.6. Three defects that reviews had found beside their subject.
+
+**What came out.** nora finds the copy of an unsaved text whether the file is opened by its own name or by a link. Every coreutil, curl and wget say when their output was not taken, and fail, also when a file's server refuses it only at the close. `echo` sends its line in one piece, so `echo a b > ctl` is one command to a control file. ut gives the reason of a refused `>` in words.
+
+**Numbers.** nora 311 host tests, 13 planted faults, ls-nora-kept in a guest. The tools and ut: 68 and 543 host tests, 154 rows of coreutil-smoke at the boot, six scenarios, sixteen planted faults, every one caught where it was meant to be; git-shell was skipped (no git in the image). The kernel: 3073 of 3073 in a guest; on GitHub, where there is no disk image, the same tests red as in the control, and the lean and UBSan shapes built. Reviews PP (0/0/3/6) and QQ (0/0/1/4), Opus 5.6 on Opus.
+
+**Wrong turns.**
+- The entry in the list of open bugs named eight tools. The vault's own dossiers had the whole class, two dozen, and said what the cure was. Reading them first would have saved the first of three passes.
+- ls-gfx-mode had a leg that a session's shell cannot set the display's mode. It asked for 1 by 1. The compositor refuses that size to everyone, and the old `echo` cut the command into three besides, so the leg was green for two reasons that had nothing to do with who was asking. It asks for 1600 by 900 now, which the settings set later in the same run, and a compositor without the check turns it red.
+- After the sweep `ping -c 1000 host | head -1` still went on asking the host: every line of it asked the sink to write and none asked whether it had. Reading the whole change once more found it, no test had.
+- `/dev/full` was cured in the wrong file. The header of kernel/full.c names the cure, and the device that a program opens is another one, a leaf of kernel/devdev.c. A review and GitHub's kernel suite found it within an hour of each other. One `git grep -n FULL kernel/` would have.
+- "Lost output is no success" was true of writes alone. The system's own mount is loose: the kernel takes the bytes, and the server's refusal comes with the last close, which an exit's close tells nobody. The scenarios all wrote to /dev/full, which refuses at the write, so none could see it. coreutil-smoke brings a file server of its own now that takes a write and refuses the close.
+- That server was refused itself at first: posted without the byte-stream bit, a service is attached by the kernel at its open.
+- Let in, it still showed nothing. The kernel gathers writes only for a server that has answered Twalkgetattr, and this one refused the request, so the refusal would have come at the write. A review read that in kernel/dev9p.c before a run could show it.
+- And the boot refused its dial after that. Only the program that posted a byte service may open it, or one with a capability for it, and here a child had posted and the parent dialled. The test posts, dials and serves by itself now, the last on a thread. With no variable at the boot, env then had nothing to print and so nothing to lose, and its row was red for being wrong. Three rules of the kernel, each written down in its source beside the call, were found one start of a guest at a time; reading `sys_attach_9p_srv` and `devsrv_srv_connect_authorized` to the end first would have shown all three.
+
+**Decisions of the operator.** None asked.
+
+**Not covered.** `io::out` and `println!` in programs outside of the coreutils (halcyon's layout list, lantern, nocturne-vol, sntp, https, tlsperf) still drop a write's error. nora: a copy in the working directory is found only from there, and a second bind of a file is another name.
+
 ## 2026-12-26 (aux): a window that can be closed, a system that is kept, and an app that brings itself up to date
 
 The Mac runner arc, station 6, on main 51fcd17b9. Opus 5.6. The operator's votes: M7, M142, M144, M145, M147.
