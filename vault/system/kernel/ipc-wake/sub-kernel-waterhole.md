@@ -51,11 +51,16 @@ other reference to the Spoor is counted nowhere. The file drops its one handle r
 there; a mapping keeps its own, counted by the shared-in limit, and a read or write in
 flight has one for its length.
 
-**Every leaf before the call returns** (`burrow_map_waterhole`), in one hold of `as->lock`,
-128 at a time: `mmu_install_user_run` writes them and waits for the other CPUs once
-([[sub-kernel-mmu]]). The hold is as long as the mapping, and so is the unmap's. A failure halfway
-unmaps what was built, so its leaves, tables, count and VMA go together. Nothing clears a leaf
-under a live mapping: protect and decommit refuse it, and a fork clears only its COW ranges.
+**Every leaf before the call returns** (`burrow_fill_waterhole`), 256 in a hold of `as->lock`:
+`mmu_install_user_run` writes 128 and waits for the other CPUs once ([[sub-kernel-mmu]]). The
+mapping is in the space from the first hold on, and the program learns the address when the
+last leaf is in. The unmap goes in pieces too ([[sub-kernel-burrow]]), and one that is refused after its first pieces, or whose thread is to
+die, leaves the mapping with leaves missing. Then a touch faults, and the fault finds the page
+where it is and puts the leaf back. That takes no memory, for the mapping keeps a leaf in each
+page table that serves it until the hold that unmaps it (`leaves_go_in`; `long_loops.lent_comes_back`,
+`.lent_beside_own`). A failure halfway through the map
+unmaps what was built, so its leaves, tables, count and VMA go together. Nothing else clears a
+leaf under a live mapping: protect and decommit refuse it, and a fork refuses the space.
 
 ## Data structures
 
@@ -92,16 +97,19 @@ See the contract. A corrupt magic, or a page missing from the map, extincts.
 
 ## Performance
 
-A map of 32,768 pages (128 MiB) took 0.49 to 0.53 ms and its unmap 0.45 to 0.46 ms, three times
-each (2026-12-22, a guest of four CPUs on the Mac under HVF with a second guest beside it).
-Creation is not measured; it zeroes every page. Mapping and unmapping cost one leaf write and one
-broadcast TLB invalidate for each page, under `as->lock`. A map waits for the other CPUs once for
-each 128 pages; an unmap once for all of them, and once for each table it gives back
-(`waterhole.map_waits_by_the_run`; since 2026-12-25, so after the times above).
+On the Pi (KVM, one boot, 2026-12-26) a map of 32,768 pages (128 MiB) takes 6.0 ms and holds
+`as->lock` for 0.08 ms at a time; in one hold it was 6.1 ms. Creation is not measured; it zeroes
+every page. Mapping and unmapping cost one leaf write and one broadcast TLB invalidate for each
+page. A map waits for the other CPUs once for each 128 pages, an unmap once in each hold, and
+once for each table it gives back (`waterhole.map_waits_by_the_run`).
+
+Many small mappings of a waterhole, far from each other, are its dear case: the leaves that stay
+until the unmap's hold make that one 18.6 ms for 16,384 of them ([[sub-kernel-vma]]).
 
 ## Prosecution
 
-- No path may install, clear or change a leaf of a waterhole mapping but its map and unmap.
+- No path may install, clear or change a leaf of a waterhole mapping but its map, its unmap, and
+  the fault that puts back what an unfinished unmap took.
 - The shared-in charge is the whole object's, also for a part: charge and all three
   give-backs ask `vma_shared_in_pages`.
 - `handle_held_give` must refuse while any descriptor is not a slot of that table.
