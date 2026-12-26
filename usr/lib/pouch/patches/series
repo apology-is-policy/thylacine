@@ -245,3 +245,5 @@
 0084-pouch-unix-descriptors.patch
 # 0085 (operator vote 225, B-3k): readv, writev, preadv, pwritev, and what sendmsg and recvmsg build on them, are the kernel's one call over several buffers (SYS_VECTOR_IO). No copy, no malloc.
 0085-pouch-vectors.patch
+# 0087: a wait of select, pselect or ppoll is as long as it was told, and not 24.8 days at most.
+0087-pouch-long-waits.patch
