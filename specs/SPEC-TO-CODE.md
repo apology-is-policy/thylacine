@@ -4257,7 +4257,10 @@ lets the space's lock go between two pieces.
 - **`Wait`** -- `addrspace_await_copy`, for a page fault
   (`arch/arm64/fault.c::demand_page_one`) and through `addrspace_lock_change`
   for a call that changes the mappings: it looks and registers in one hold, then
-  sleeps. `Die`: a thread that is to die does not. `addrspace_check_change`
+  sleeps. **`Pass`**: it holds copies off while it waits (`copy_holds`), so the next
+  begins only when it has had the lock. **`Park`**: a stop ends that wait
+  (`stop_unwinds`), and the thread parks in one that holds nothing off.
+  `Die`: a thread that is to die does not. `addrspace_check_change`
   stops the kernel at a change that did not ask.
 - **`ExitSays`**, **`ExitStore`** -- `kernel/proc.c::thread_exit_self`:
   `addrspace_hold_copies` while the thread may sleep, then

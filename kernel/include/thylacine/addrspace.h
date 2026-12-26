@@ -225,7 +225,8 @@ struct AddrSpace {
     // the last the space stands still (addrspace_lock_change). Under lock.
     struct Thread *copying;
 
-    // Threads in a stretch that no copy may begin in (addrspace_hold_copies). Under lock.
+    // Threads in a stretch that no copy may begin in (addrspace_hold_copies), and those that
+    // wait for this one's end (addrspace_await_copy). Under lock.
     u32            copy_holds;
 
     // Who waits for the copy to end. Registered under lock.
@@ -254,7 +255,8 @@ _Static_assert(sizeof(struct AddrSpace) == 160,
 bool addrspace_lock_change(struct AddrSpace *as);
 
 // The wait itself, for one that found `copying` set under a lock it took to look. The lock was
-// free meanwhile, so all it knew is to be looked at anew. The answer is the same.
+// free meanwhile, so all it knew is to be looked at anew. The answer is the same. No other copy
+// begins before this thread has had the lock, unless it was stopped while it waited.
 bool addrspace_await_copy(struct AddrSpace *as);
 
 // The same for a change that must be made even by a thread that is to die. That one waits
@@ -269,8 +271,10 @@ void addrspace_lock_to_finish(struct AddrSpace *as);
 // no lock may be held.
 void addrspace_hold_copies(struct AddrSpace *as);
 // The same without the wait, for a caller that holds another lock. False, and nothing is held
-// off: a copy runs, and is to be waited for with that lock let go (addrspace_lock_change).
+// off: a copy runs, and is to be waited for with that lock let go, by the third. That one holds
+// copies off from the moment the copy has ended, or nothing if it is false: the thread is to die.
 bool addrspace_try_hold_copies(struct AddrSpace *as);
+bool addrspace_wait_hold_copies(struct AddrSpace *as);
 void addrspace_let_copies(struct AddrSpace *as);
 
 // Extinct if a copy runs and it is not the caller's. Caller holds the lock.

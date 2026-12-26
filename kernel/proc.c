@@ -5655,6 +5655,7 @@ static void exits_term(int code, int sig, const char *msg) {
     if (p == g_kproc)        extinction("exits from kproc (boot thread)");
     if (p->state != PROC_STATE_ALIVE)
                              extinction("exits from non-ALIVE proc (double exits?)");
+    notes_let_copies(t);        // the death may be one that the delivery of a note came upon
 
     // P3-A (R5-H F75 close): all lineage mutations + parent wakeup
     // happen UNDER g_proc_table_lock atomically. The previous code did

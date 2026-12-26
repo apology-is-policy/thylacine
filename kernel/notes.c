@@ -2324,17 +2324,20 @@ static bool notes_deliver_linux_locked(struct exception_context *ctx,
     return true;
 }
 
-static bool notes_deliver_tail(struct exception_context *ctx, u32 *passes) {
+void notes_let_copies(struct Thread *t) {
+    if (!t->note_holds_copies) return;
+    t->note_holds_copies = false;
+    addrspace_let_copies(t->proc->as);
+}
+
+// One pass over the queue. *copy, with nothing done: a frame is due, and a fork copies the space.
+static bool notes_tail_pass(struct exception_context *ctx, u32 *passes, bool *copy) {
     if (!ctx) return false;
     struct Thread *t = current_thread();
     if (!t || !t->proc || !t->proc->notes) return false;
     struct Proc *p = t->proc;
     struct NoteQueue *q = p->notes;
 
-again:
-    // From here on all is read anew after a wait for a copy: a sibling may have set another
-    // handler meanwhile, and a debugger the thread's registers, its sp among them.
-    //
     // F1 audit close: ctx->sp at this point is the attacker-controllable
     // SP_EL0 the user had at syscall entry. uaccess_store_u8 at EL1
     // does NOT validate user-VA bounds (PAN unconfigured at v1.0), so a
@@ -2356,6 +2359,7 @@ again:
     // observes a coherent value vs a concurrent SYS_NOTIFY's store.
     u64 handler_va = __atomic_load_n(&p->handler_va, __ATOMIC_ACQUIRE);
 
+again:
     // Peek under q->lock to identify the dispatcher candidate.
     spin_lock(&q->lock);
     struct Note candidate;
@@ -2740,13 +2744,29 @@ again:
     return false;                   // the handler runs next; the tail ends, as the Linux arm's does
 
 copy_runs:
-    // The note stays queued while the copy is waited for, and the queue is judged anew: a call
-    // that is to be restarted for this handler must not return EINTR because of a fork.
     spin_unlock(&q->lock);
+    *copy = true;
+    return true;
+}
+
+// The note stays queued while a copy is waited for, and then all is judged anew: a call that is
+// to be restarted for this handler must not return EINTR because of a fork, a sibling may have
+// set another handler meanwhile, and a debugger the thread's registers, its sp among them. No
+// copy begins until that is done, or siblings that fork without a pause would keep the
+// handler from running for good.
+static bool notes_deliver_tail(struct exception_context *ctx, u32 *passes) {
+    bool copy = false;
+    const bool more = notes_tail_pass(ctx, passes, &copy);
+    if (!copy) return more;
+    struct Thread *t = current_thread();
     t->debug_trapframe = ctx;        // a stop may find the thread asleep here, short of its own park
-    if (!addrspace_lock_change(p->as)) return true;     // to die: the caller looks
-    spin_unlock(&p->as->lock);
-    goto again;
+    if (!addrspace_wait_hold_copies(t->proc->as)) return true;      // to die: the caller looks
+    t->note_holds_copies = true;
+    copy = false;
+    const bool then = notes_tail_pass(ctx, passes, &copy);
+    if (copy) extinction("a copy began though a note held copies off");
+    notes_let_copies(t);
+    return then;
 }
 
 // ARCH 8.8.3: an unwind claim (thread_caught_note_claim) and a designation (the

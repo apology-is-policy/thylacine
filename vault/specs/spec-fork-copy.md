@@ -5,8 +5,8 @@ title: "fork_copy.tla"
 models: [sub-kernel-addrspace, sub-kernel-burrow, sub-kernel-fault]
 pins: [inv-i44, inv-i9]
 cfgs:
-  - "fork_copy.cfg -- clean, two pages, two other threads, two forks: CopyIsTheEnd + ChildIsAlone + ShareIsHolders + FlagHasAFork + WaitersGoOn; 274995 distinct states"
-  - "fork_copy_three.cfg -- clean, three pages, one fork, maps and unmaps: 568755 distinct states"
+  - "fork_copy.cfg -- clean, two pages, two other threads, two forks: CopyIsTheEnd + ChildIsAlone + ShareIsHolders + FlagHasAFork + WaitsOnce + WaitersGoOn + ForksGoOn; 647337 distinct states"
+  - "fork_copy_three.cfg -- clean, three pages, one fork, maps and unmaps: 1325881 distinct states"
   - "fork_copy_buggy_fault_goes_on.cfg -- a page fault does not wait for the copy, and puts a writable leaf back on a copied page: ChildIsAlone"
   - "fork_copy_buggy_change_goes_on.cfg -- a map or an unmap does not wait: CopyIsTheEnd"
   - "fork_copy_buggy_exit_uncounted.cfg -- a copy does not wait for an exiting thread, whose fault does the same: ChildIsAlone"
@@ -15,7 +15,9 @@ cfgs:
   - "fork_copy_buggy_fail_flags.cfg -- a failed fork flags what it copied: FlagHasAFork"
   - "fork_copy_buggy_late_register.cfg -- a waiter looks in one hold and registers in another: WaitersGoOn (temporal)"
   - "fork_copy_buggy_fail_stays_shut.cfg -- a failed fork wakes nobody: WaitersGoOn (temporal)"
-gate: "any change to the order of a fork's copy, to who waits for it, or to the exit's clear-child-tid store; specs/check-fork-copy.sh runs the ten cfgs, pins the clean and the temporal counts, judges each buggy cfg by the NAME TLC reports, and refuses a cfg it does not name"
+  - "fork_copy_buggy_forks_first.cfg -- a copy begins though a thread that the last one woke has not had the lock: WaitsOnce"
+  - "fork_copy_buggy_stopped_holds.cfg -- a copy waits for a thread that is stopped: ForksGoOn (temporal)"
+gate: "any change to the order of a fork's copy, to who waits for it, or to the exit's clear-child-tid store; specs/check-fork-copy.sh runs the twelve cfgs, pins the clean and the temporal counts, judges each buggy cfg by the NAME TLC reports, and refuses a cfg it does not name"
 created: 2026-12-26
 updated: 2026-12-26
 ---
@@ -34,8 +36,12 @@ ended.
   parent has them at that instant.
 - **ChildIsAlone**: nothing the parent does after it reaches a frame of the child.
 - **FlagHasAFork**: a mapping is flagged only if a fork that succeeded copied it.
-- **WaitersGoOn**: whoever waits for a copy goes on. The one fairness it needs is
-  the fork's own: a CPU for its next piece.
+- **WaitersGoOn**: whoever waits for a copy goes on. The fairness it needs is
+  a CPU, for the fork's next piece and for a thread that was woken.
+- **WaitsOnce**: it goes on after that one copy, however many forks its siblings ask for.
+  A copy begins only when everybody that the last one woke has had the lock.
+- **ForksGoOn**: a fork that is asked for begins, though a thread that waited may be stopped
+  for good. Such a one is `parked` and counts for nobody.
 
 Beneath the model, said so the green reads no larger: the free of a frame and the
 break against a peer in ANOTHER space ([[spec-cow]]), who pays ([[spec-payer]],
@@ -63,6 +69,11 @@ went on would have broken the share, and only made the child differ from the par
 nothing flagged before the end it maps the shared frame writable, and the parent stores
 into the child's memory for as long as that leaf stays. TLC said so, by the invariant that
 bugs 1 and 8 break: ChildIsAlone, where it had been CopyIsTheEnd.
+
+The first draft of the cure for forks without a pause let everybody who waits hold copies off.
+A stopped thread is in that wait as well, for as long as its debugger likes, and another Proc on
+the space could not have forked. It was found in the code of the sleep, before the model;
+`Park` and `BUGGY_STOPPED_HOLDS` keep it.
 
 ## Action-site map
 

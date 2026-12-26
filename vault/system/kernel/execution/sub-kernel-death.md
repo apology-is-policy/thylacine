@@ -541,10 +541,12 @@ thread reads the claim, marks the close, drops every lock for the handle close,
 then commits under the thread lock nested in `g_proc_table_lock` and publishes
 ZOMBIE in that same global hold, so `wait_pid_for` never sees a ZOMBIE with a
 thread still live (`thread_reap.tla` `ZombieImpliesAllExiting`). The
-clear-child-tid store follows the commit and cannot sleep, so the thread holds forks' copies off
-from before the commit until it is made (`addrspace_hold_copies`, [[sub-kernel-addrspace]]): the FILE page-in
+clear-child-tid store follows the commit and cannot sleep: the FILE page-in
 refuses a thread that is not RUNNING ([[sub-kernel-fault]],
-[[seam-exiting-tails-never-sleep]]).
+[[seam-exiting-tails-never-sleep]]). So the thread holds forks' copies off
+from before the commit until it is made (`addrspace_hold_copies`, [[sub-kernel-addrspace]]).
+A death that the delivery of a note comes upon gives back, first of all, the hold that the
+delivery had (`notes_let_copies` in `exits_term`, [[sub-kernel-notes]]).
 A bucket's lock and `wait_lock` never nest (torpor drops its lock before
 `tsleep`). `smp_resched_others` and the IPI handler take no locks. No ABBA.
 

@@ -481,7 +481,8 @@ struct Thread {
     // fix); on a stop-unwind it releases the reader role, hands it to a survivor,
     // then parks role-free + re-elects on resume. A
     // sleep with it clear parks in place (8c-2, preserves the syscall); every
-    // wait inside the 9P client sets it (the waiters-and-stops amendment).
+    // wait inside the 9P client sets it (the waiters-and-stops amendment). A wait
+    // for a fork's copy sets it too while it holds copies off (addrspace_await_copy).
     // Owner-only access (only the thread reads/writes its own flag,
     // in program order -- no atomic needed); set/cleared around one wait, never
     // persists past it; KP_ZERO inits it false; NOT propagated by rfork. Fits the
@@ -634,7 +635,11 @@ struct Thread {
     // read its terminal (PTY-DESIGN 4.2)? Set by the resume under p->threads_lock,
     // before it lifts the stop; cleared by the thread, before it asks.
     bool               job_continued;
-    u8                 _pad_prowl3[3];
+    // A note of this thread's waited for a fork's copy, and no other begins until its frame is
+    // written (notes_deliver_tail). A death before that gives the hold back (exits_term).
+    // Owner-only; KP_ZERO inits it false; not rfork-propagated. In the padding: no size change.
+    bool               note_holds_copies;
+    u8                 _pad_prowl3[2];
 
     // Task #96: the FP/SIMD half of the note-delivery context save.
     //

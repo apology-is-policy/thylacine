@@ -32,6 +32,7 @@
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
+#include <thylacine/smp.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
@@ -625,6 +626,151 @@ static bool fc_forks_too(struct Proc *p) {
 void test_fork_copy_two_at_once(void) {
     static const struct fc_case c = { "forks too", NULL, fc_forks_too, FC_PAGES };
     const char *err = fc_run(&c, fc_waits);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// A Proc that forks again at once. Who waited for the first copy has the lock before the second
+// begins: threads that fork without a pause would keep it waiting for good.
+static const char *g_fc_unfair;
+static void fc_next_gap(struct AddrSpace *as) {
+    (void)as;
+    if (g_fc.gaps++ == 0 && (!fc_until(fc_settled) || !fc_done())) g_fc_unfair = "who waited for a copy goes on before the next";
+}
+static const char *fc_twice(struct Proc *p) {
+    g_fc_unfair = NULL;
+    g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
+    if (!g_fc.peer) return "fixture: a second thread";
+    addrspace_copy_hook_for_test(fc_gap);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    if (g_fc.gaps == 0) ready(g_fc.peer);
+    g_fc.gaps = 0;
+    addrspace_copy_hook_for_test(fc_next_gap);
+    struct AddrSpace *next = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    const bool ended = fc_until(fc_done);
+    const bool whole = kid && fc_whole(kid, FC_PAGES), stored = next && fc_whole(next, 0);
+    if (kid)  addrspace_unref(kid);
+    if (next) addrspace_unref(next);
+    if (!kid || !next || !g_fc.slept || !g_fc.gaps) return "fixture: two forks, and a sibling that waits for the first";
+    if (!ended || !g_fc.ok) return "its store is served";
+    if (g_fc_unfair)        return g_fc_unfair;
+    if (!whole || !stored)  return "and the second child has it, and not the first";
+    return NULL;
+}
+void test_fork_copy_waits_once(void) {
+    static const struct fc_case c = { "stores", NULL, fc_store, 0 };
+    const char *err = fc_run(&c, fc_twice);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// But a thread that is stopped while it waits keeps no copy off, for the stop may last, and the
+// space may be another Proc's too.
+static bool fc_parked(void) {
+    return __atomic_load_n(&g_fc.peer->rendez_blocked_on, __ATOMIC_ACQUIRE) == &g_fc.peer->debug_rendez;
+}
+static bool fc_stop(struct Proc *p, bool on) {
+    irq_state_t s = proc_table_lock_acquire();
+    bool sent = true;
+    if (on) sent = proc_debug_stop_deliver(p);
+    else    proc_debug_resume(p);
+    proc_table_lock_release(s);
+    return sent;
+}
+static bool fc_stops(struct Proc *p) { return fc_stop(p, true) && fc_until(fc_parked) && fc_waiting(); }
+static const char *fc_stopped(struct Proc *p) {
+    g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
+    if (!g_fc.peer) return "fixture: a second thread";
+    g_fc.meanwhile = fc_stops;
+    addrspace_copy_hook_for_test(fc_gap);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    if (g_fc.gaps == 0) ready(g_fc.peer);
+    const bool parked = fc_parked(), held = p->as->copy_holds != 0;
+    struct AddrSpace *next = held ? NULL : addrspace_clone(p->as, true);    // it would not end
+    const bool still = fc_parked() && !fc_done();
+    (void)fc_stop(p, false);
+    const bool ended = fc_until(fc_done);
+    const bool forked = next != NULL;
+    if (kid)  addrspace_unref(kid);
+    if (next) addrspace_unref(next);
+    if (g_fc.error)               return g_fc.error;
+    if (!kid || !parked)          return "fixture: a sibling stopped while it waits for a copy";
+    if (held || !forked)          return "a stopped thread keeps no copy off";
+    if (!still)                   return "fixture: it is stopped until then";
+    if (!ended || !g_fc.ok)       return "and its store is served when it goes on";
+    if (p->as->copy_holds)        return "nobody holds copies off when all of it is over";
+    return NULL;
+}
+void test_fork_copy_a_stopped_waiter(void) {
+    static const struct fc_case c = { "stores", NULL, fc_store, FC_PAGES };
+    const char *err = fc_run(&c, fc_stopped);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// Notes, one after another, beside siblings on other CPUs that fork without a pause: the next
+// fork is asked for before the last has ended. A note waits for the copy it finds and for no
+// other, though its thread lets the lock go between the wait and the frame.
+#define FC_NOTES 100u
+#define FC_KIDS  8u
+static struct { volatile bool stop; volatile u32 forks, left, failed; } g_fc_storm;
+static void fc_storms(void *arg) {
+    struct Proc *p = (struct Proc *)arg;
+    while (!__atomic_load_n(&g_fc_storm.stop, __ATOMIC_ACQUIRE)) {
+        struct AddrSpace *kid[FC_KIDS];
+        for (u32 i = 0; i < FC_KIDS; i++) {
+            kid[i] = addrspace_clone(p->as, true);
+            __atomic_fetch_add(kid[i] ? &g_fc_storm.forks : &g_fc_storm.failed, 1u, __ATOMIC_RELEASE);
+        }
+        for (u32 i = 0; i < FC_KIDS; i++) if (kid[i]) addrspace_unref(kid[i]);
+    }
+    __atomic_fetch_sub(&g_fc_storm.left, 1u, __ATOMIC_RELEASE);
+    thread_exit_self();
+}
+static bool fc_calm(void)    { return __atomic_load_n(&g_fc_storm.left, __ATOMIC_ACQUIRE) == 0; }
+static bool fc_copying(void) { return __atomic_load_n(&g_fc.p->as->copying, __ATOMIC_ACQUIRE) != NULL; }
+static const char *fc_beside_forks(struct Proc *p) {
+    struct Thread *me = current_thread();
+    const unsigned home = smp_cpu_idx_self(), cpus = smp_cpu_online_count();
+    const char *err = NULL;
+    g_fc_storm.stop = false;
+    g_fc_storm.forks = g_fc_storm.left = g_fc_storm.failed = 0;
+    if (!fc_handler(p)) return "fixture: a handler";
+    me->cpu_pinned = true;
+    for (unsigned i = 1; i < cpus && i < 3u && !err; i++) {
+        struct Thread *t = thread_create_with_arg(p, fc_storms, p);
+        if (!t) { err = "fixture: a thread that forks"; break; }
+        t->cpu_pinned = true;                       // so its CPU is told of it
+        __atomic_fetch_add(&g_fc_storm.left, 1u, __ATOMIC_RELAXED);
+        ready_on((home + i) % cpus, t);
+    }
+    u32 met = 0, most = 0;
+    for (u32 i = 0; i < FC_NOTES && !err; i++) {
+        if (!fc_until(fc_copying)) { err = "fixture: a fork copies"; break; }
+        const u32 before = __atomic_load_n(&g_fc_storm.forks, __ATOMIC_ACQUIRE);
+        met += fc_copying();
+        if (!fc_note(p)) err = "each note is delivered";
+        const u32 ended = __atomic_load_n(&g_fc_storm.forks, __ATOMIC_ACQUIRE) - before;
+        if (ended > most) most = ended;
+        me->in_handler = false;
+        me->note_mask  = me->note_saved_mask;
+    }
+    __atomic_store_n(&g_fc_storm.stop, true, __ATOMIC_RELEASE);
+    const bool calm = fc_until(fc_calm);
+    me->cpu_pinned = false;
+    if (err)                   return err;
+    if (!calm)                 return "fixture: the forks end";
+    if (g_fc_storm.failed)     return "fixture: every fork is made";
+    if (met < FC_NOTES / 2u)   return "fixture: the notes meet copies";
+    // The copy it found, and one more whose thread had yet to count itself.
+    if (most > 2u + 1u)        return "a note waits for one copy, however many follow";
+    return p->as->copy_holds ? "nobody holds copies off when all of it is over" : NULL;
+}
+void test_fork_copy_notes_beside_forks(void) {
+    if (smp_cpu_online_count() < 2u) return;        // a fork and a note at one time
+    const char *err = fc_run(NULL, fc_beside_forks);
     TEST_ASSERT(err == NULL, err);
 }
 

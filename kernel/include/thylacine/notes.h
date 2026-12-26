@@ -896,6 +896,9 @@ void notes_post_pipe(struct Proc *writer);
 // checks: delivers the deliverable notes before the thread re-enters EL0.
 void notes_deliver_at_el0_return(struct exception_context *ctx);
 
+// A death ends the delivery it came upon: gives back what that held off (Thread.note_holds_copies).
+void notes_let_copies(struct Thread *t);
+
 #ifdef KERNEL_TESTS
 // The in-kernel tests' reach into notes.c (.claude/rules/kernel-code.md,
 // "Cross-file declarations"): hooks compiled only with the tests, and

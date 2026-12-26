@@ -197,7 +197,8 @@ at L-2; an earlier claim that it did was fiction.
 then the copy was one hold, as long as the program's mappings were many. On the Pi the longest hold
 went from 68 ms to 0.49 for 32,768 mappings with a page in half of them, and from 7.8 ms to 0.13 for
 256 MiB in one mapping; the forks as a whole take 66 to 99 ms and 17. A store that faults while a
-copy runs waits for its end, so for as long as the rest of that fork takes.
+copy runs waits for its end, so for as long as the rest of that fork takes, and for no
+other fork after it.
 
 `copy_begin` sets `AddrSpace.copying` to the thread that forks, in a hold that found all of
 this: no other copy runs; nothing of the space is leaving, or a page on its way out would be
@@ -219,13 +220,20 @@ off; and the space maps no memory that another program lent, which no fork copie
   that the child has already. Under a counted lock it is refused, as a page-in is there. One
   whose page-in from a file began before the copy ends in the middle of it: its leaf is
   read-only, on a page of a Burrow that parent and child share.
+- **Who waits holds copies off**, from the start of its wait until it has had the lock
+  (`addrspace_await_copy`). So the next copy begins after everybody that the last one woke, and
+  threads that fork without a pause keep no sibling from its memory; `copy_begin` waits awake,
+  giving its CPU away. A stop is the exception. A stopped thread parks in its sleep for as long as its
+  debugger or its shell likes, and another Proc may fork the same space. So a stop ends the
+  wait that holds copies off (`stop_unwinds`, [[sub-kernel-rendez]]), and the thread parks in one
+  that does not.
 - **A store through a leaf that is still there goes on.** No lock could stop it. The page has
   not been copied, and the child will have the store.
 - **Three accesses can neither wait nor be refused**, so they hold copies off for their length
   (`addrspace_hold_copies`, `addrspace_let_copies`): an exiting thread's store to its
   thread-id word ([[sub-kernel-death]]), the frame of a note, which is written under the
   queue's lock ([[sub-kernel-notes]]; `addrspace_try_hold_copies`, for one that holds a lock and
-  may not wait), and the unmap in the clunk of a weft binding ([[sub-kernel-ninep-dev9p]]). The
+  may not wait, and `addrspace_wait_hold_copies` when that one was refused), and the unmap in the clunk of a weft binding ([[sub-kernel-ninep-dev9p]]). The
   futex wait's load under its bucket's lock is refused, and that is a spurious return.
 
 A piece takes the parent's leaves of its pages out and shares the pages, in one hold
@@ -249,7 +257,8 @@ holders and have a writable leaf: the second is a child in which nothing ever ru
 a flag before that, for a fault waits. The walk goes in pieces as well.
 
 Tests: `fork_copy.*` (a sibling thread in the middle of a copy: who waits, who does not, the
-order of its stores, a failure at each piece, an exit, two forks, a waiter that dies),
+order of its stores, a failure at each piece, an exit, two forks, one fork after another, a
+waiter that dies, one that is stopped, notes beside forks on other CPUs),
 `long_loops.fork_pieces`, `.fork_of_far_pages`, `.fork_of_many_mappings`, `.dying_fork`,
 `.beside_what_leaves`. On the host `tools/test-burrow-ranges.py`, where siblings call anything
 at each pause and the child is held against the parent's memory at the end.
@@ -365,7 +374,7 @@ private images since vote 118, shared anonymous memory since vote 119 -- under
 [[sub-kernel-torpor]]). `leaving` links, under `lock`, what each unmap in progress has taken
 and not yet given back ([[sub-kernel-vma]], `struct vma_gone`); the final drop asserts that it
 is empty. `copying` is the thread whose fork copies the space, or NULL, `copy_holds` counts the
-stretches that hold copies off, and `copy_waiters` has who waits, all under `lock`. The claims that mappings have on the account of the space's Proc are not here but in
+stretches that hold copies off and those who wait, and `copy_waiters` has who waits, all under `lock`. The claims that mappings have on the account of the space's Proc are not here but in
 the mappings (MM-2, [[sub-kernel-vma]], [[sub-kernel-retention]]); an account may not be touched
 under `lock`, so a removal hands them to its caller. `addrspace_destroy` calls
 `burrow_payers_lapse` after `vma_drain_in`: the record-paid Burrows only this

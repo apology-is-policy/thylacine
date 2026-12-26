@@ -293,6 +293,12 @@ void addrspace_private_end(struct AddrSpace *as) {
 // before its wake, so none is missed (fork_copy.tla, BUGGY_LATE_REGISTER). Out of line: a
 // page fault comes here from the deepest frames there are. A caught note does not cut the
 // wait short, as none cuts a page-in short (fault.c, userland_demand_page).
+//
+// Whoever waits holds copies off, so the next one begins only when this thread has had the
+// lock: siblings that fork without a pause would keep it from its own memory for good
+// (BUGGY_FORKS_FIRST). But a stopped thread parks in its sleep for as long as its debugger or
+// its shell likes, and the space may be another Proc's too. So a stop ends a wait that
+// holds copies off, and the thread parks in one that does not (BUGGY_STOPPED_HOLDS).
 __attribute__((noinline))
 bool addrspace_await_copy(struct AddrSpace *as) {
     struct Thread *t = current_thread();
@@ -301,9 +307,15 @@ bool addrspace_await_copy(struct AddrSpace *as) {
     bool lives = true;
     while (lives && as->copying) {
         if (as->copying == t) extinction("a fork waits for its own copy");
-        lives = poll_block_locked(&as->copy_waiters, &as->lock) != SLEEP_INTR;
-        if (lives) spin_lock(&as->lock);
+        const bool holds = !t->proc || !proc_stop_requested(t->proc);
+        if (holds) as->copy_holds++;
+        t->stop_unwinds = holds;
+        lives = poll_block_locked(&as->copy_waiters, &as->lock) != SLEEP_INTR || t->stop_unwound;
+        t->stop_unwinds = t->stop_unwound = false;
+        spin_lock(&as->lock);
+        if (holds) as->copy_holds--;
     }
+    if (!lives) spin_unlock(&as->lock);
     t->note_interruptible = intr;
     return lives;
 }
@@ -345,6 +357,13 @@ void addrspace_hold_copies(struct AddrSpace *as) {
     addrspace_lock_to_finish(as);
     as->copy_holds++;
     spin_unlock(&as->lock);
+}
+
+bool addrspace_wait_hold_copies(struct AddrSpace *as) {
+    if (!addrspace_lock_change(as)) return false;
+    as->copy_holds++;
+    spin_unlock(&as->lock);
+    return true;
 }
 
 bool addrspace_try_hold_copies(struct AddrSpace *as) {

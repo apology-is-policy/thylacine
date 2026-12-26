@@ -14,6 +14,9 @@
 (*   FlagHasAFork    a mapping is copy-on-write only if a fork that         *)
 (*                   succeeded copied it: a failed one leaves no trace.     *)
 (*   WaitersGoOn     whoever waited for a copy goes on.                     *)
+(*   WaitsOnce       and does so after that one copy, however many forks    *)
+(*                   the program's other threads ask for.                   *)
+(*   ForksGoOn       a fork that is asked for begins, whoever is stopped.   *)
 (*                                                                          *)
 (* THE RULE. While a copy runs (`cur` # 0) the space stands still: a thread *)
 (* that would change the mappings, or whose access finds no leaf that       *)
@@ -34,6 +37,15 @@
 (* leaf it puts back would let every thread store to a page that has been   *)
 (* copied. So a thread says that it will exit while it may still sleep,     *)
 (* which waits for a copy, and a copy waits for `exiting` to be 0.          *)
+(*                                                                          *)
+(* A copy that ends wakes who waited for it, and the next begins only when  *)
+(* each of those has had the lock (`woken` is nobody). Else threads that    *)
+(* fork without a pause could keep a sibling from its own memory for good.  *)
+(* What a woken thread came for it does in the hold in which it passes;     *)
+(* here that is a step of its own, which allows more.                       *)
+(* A waiter that is stopped (a debugger, a job's stop) may be so for ever,  *)
+(* and another Proc may fork the same space. So it is `parked`, and no copy *)
+(* waits for it. When it goes on it looks again, and may wait once more.    *)
 (*                                                                          *)
 (* A page here is the program's own memory. A page-in from a file that      *)
 (* began before the copy may end in the middle of it; its leaf is read-only *)
@@ -62,6 +74,10 @@
 (*                                                -> WaitersGoOn            *)
 (*   8 BUGGY_EXIT_UNCOUNTED    a copy does not wait for an exiting thread,  *)
 (*                             whose fault goes on.  -> ChildIsAlone        *)
+(*   9 BUGGY_FORKS_FIRST       a copy begins though a thread that the last  *)
+(*                             one woke has not had the lock. -> WaitsOnce  *)
+(*  10 BUGGY_STOPPED_HOLDS     a copy waits for a parked thread as well.    *)
+(*                                                -> ForksGoOn              *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -79,7 +95,9 @@ CONSTANTS
     BUGGY_FAIL_FLAGS,
     BUGGY_LATE_REGISTER,
     BUGGY_FAIL_STAYS_SHUT,
-    BUGGY_EXIT_UNCOUNTED
+    BUGGY_EXIT_UNCOUNTED,
+    BUGGY_FORKS_FIRST,
+    BUGGY_STOPPED_HOLDS
 
 Pages  == 1..N
 Frames == 1..MaxFrames
@@ -88,7 +106,8 @@ Forks  == 1..MaxForks
 B(x) == IF x THEN 1 ELSE 0
 ASSUME B(BUGGY_FAULT_GOES_ON) + B(BUGGY_CHANGE_GOES_ON) + B(BUGGY_LEAF_STAYS)
      + B(BUGGY_FLAG_LATE) + B(BUGGY_FAIL_FLAGS) + B(BUGGY_LATE_REGISTER)
-     + B(BUGGY_FAIL_STAYS_SHUT) + B(BUGGY_EXIT_UNCOUNTED) <= 1
+     + B(BUGGY_FAIL_STAYS_SHUT) + B(BUGGY_EXIT_UNCOUNTED)
+     + B(BUGGY_FORKS_FIRST) + B(BUGGY_STOPPED_HOLDS) <= 1
 ASSUME MaxFrames >= N
 
 VARIABLES
@@ -106,12 +125,13 @@ VARIABLES
     good,       \* ghost: every fork's end found the child equal to the parent
     forked,     \* ghost: pages a fork that succeeded has copied and flagged
     owing,      \* pages to flag after the gate opened (bug 4 only)
-    pc,         \* [Threads -> {"run", "saw", "wait", "exits", "dead"}]
+    pc,         \* [Threads -> {"run", "saw", "wait", "woken", "parked", "exits", "dead"}]
+    again,      \* ghost: a woken thread found another copy running
     stores,     \* stores so far
     changes     \* maps and unmaps so far
 
 vars == <<slot, leaf, cow, val, share, used, cur, k, fate, child, snap,
-          good, forked, owing, pc, stores, changes>>
+          good, forked, owing, pc, again, stores, changes>>
 
 mem  == <<slot, leaf, cow, val, share, used>>
 frk  == <<cur, k, fate, child, snap, good, forked, owing>>
@@ -119,6 +139,7 @@ frk  == <<cur, k, fate, child, snap, good, forked, owing>>
 Copying == cur # 0
 Fate    == IF k = 0 THEN "none" ELSE fate[k]    \* TLC evaluates both sides of an \/
 Exiting == \E t \in Threads : pc[t] = "exits"
+Passing == \E t \in Threads : pc[t] = "woken" \/ (BUGGY_STOPPED_HOLDS /\ pc[t] = "parked")
 
 Init ==
     /\ slot    = [p \in Pages |-> p]
@@ -136,6 +157,7 @@ Init ==
     /\ forked  = {}
     /\ owing   = {}
     /\ pc      = [t \in Threads |-> "run"]
+    /\ again   = FALSE
     /\ stores  = 0
     /\ changes = 0
 
@@ -200,14 +222,14 @@ Map(p) ==
 Store(t, p) ==
     /\ pc[t] = "run"
     /\ Hardware(p)
-    /\ UNCHANGED <<frk, pc, changes>>
+    /\ UNCHANGED <<frk, pc, again, changes>>
 
 Fault(t, p) ==
     /\ pc[t] = "run"
     /\ ~Copying \/ BUGGY_FAULT_GOES_ON
     /\ stores < MaxStores
     /\ Resolve(p) \/ ReadResolve(p)
-    /\ UNCHANGED <<frk, pc, stores, changes>>
+    /\ UNCHANGED <<frk, pc, again, stores, changes>>
 
 Change(t, p) ==
     /\ pc[t] = "run"
@@ -216,26 +238,45 @@ Change(t, p) ==
     /\ changes' = changes + 1
     /\ Unmap(p) \/ Map(p)
     /\ forked' = forked \ {p}               \* a new mapping there was never forked
-    /\ UNCHANGED <<cur, k, fate, child, snap, good, owing, pc, stores>>
+    /\ UNCHANGED <<cur, k, fate, child, snap, good, owing, pc, again, stores>>
 
 \* Finds a copy running: registers and sleeps, all in the hold that looked.
 Wait(t) ==
     /\ pc[t] = "run"
     /\ Copying
     /\ pc' = [pc EXCEPT ![t] = IF BUGGY_LATE_REGISTER THEN "saw" ELSE "wait"]
-    /\ UNCHANGED <<mem, frk, stores, changes>>
+    /\ UNCHANGED <<mem, frk, again, stores, changes>>
 
 \* Bug 6: registers in a second hold, without looking again.
 WaitLate(t) ==
     /\ pc[t] = "saw"
     /\ pc' = [pc EXCEPT ![t] = "wait"]
+    /\ UNCHANGED <<mem, frk, again, stores, changes>>
+
+\* Has the lock after a wait. It goes on, or waits for a copy that began first.
+Pass(t) ==
+    /\ pc[t] = "woken"
+    /\ pc'    = [pc EXCEPT ![t] = IF Copying THEN "wait" ELSE "run"]
+    /\ again' = (again \/ Copying)
     /\ UNCHANGED <<mem, frk, stores, changes>>
+
+\* A stop finds the thread asleep; one that has been woken has the lock first. It
+\* may never go on.
+Park(t) ==
+    /\ pc[t] = "wait"
+    /\ pc' = [pc EXCEPT ![t] = "parked"]
+    /\ UNCHANGED <<mem, frk, again, stores, changes>>
+
+Resume(t) ==
+    /\ pc[t] = "parked"
+    /\ pc' = [pc EXCEPT ![t] = IF Copying THEN "wait" ELSE "run"]
+    /\ UNCHANGED <<mem, frk, again, stores, changes>>
 
 \* A thread that is to die does not wait for the copy.
 Die(t) ==
-    /\ pc[t] = "wait"
+    /\ pc[t] \in {"wait", "woken", "parked"}
     /\ pc' = [pc EXCEPT ![t] = "dead"]
-    /\ UNCHANGED <<mem, frk, stores, changes>>
+    /\ UNCHANGED <<mem, frk, again, stores, changes>>
 
 \* An exit: said while the thread may sleep, then a store that may not, then the
 \* thread is gone.
@@ -243,24 +284,24 @@ ExitSays(t) ==
     /\ pc[t] = "run"
     /\ ~Copying \/ BUGGY_EXIT_UNCOUNTED
     /\ pc' = [pc EXCEPT ![t] = "exits"]
-    /\ UNCHANGED <<mem, frk, stores, changes>>
+    /\ UNCHANGED <<mem, frk, again, stores, changes>>
 
 ExitFault(t, p) ==
     /\ pc[t] = "exits"
     /\ stores < MaxStores
     /\ Resolve(p)
-    /\ UNCHANGED <<frk, pc, stores, changes>>
+    /\ UNCHANGED <<frk, pc, again, stores, changes>>
 
 ExitStore(t, p) ==
     /\ pc[t] = "exits"
     /\ Hardware(p)
     /\ pc' = [pc EXCEPT ![t] = "dead"]
-    /\ UNCHANGED <<frk, changes>>
+    /\ UNCHANGED <<frk, again, changes>>
 
 ExitSkips(t) ==                             \* its word is not mapped any more
     /\ pc[t] = "exits"
     /\ pc' = [pc EXCEPT ![t] = "dead"]
-    /\ UNCHANGED <<mem, frk, stores, changes>>
+    /\ UNCHANGED <<mem, frk, again, stores, changes>>
 
 (***************************************************************************)
 (* The fork.                                                                *)
@@ -269,13 +310,14 @@ ExitSkips(t) ==                             \* its word is not mapped any more
 Begin ==
     /\ ~Copying
     /\ ~Exiting \/ BUGGY_EXIT_UNCOUNTED
+    /\ ~Passing \/ BUGGY_FORKS_FIRST
     /\ owing = {}
     /\ k < MaxForks
     /\ Fate # "copying"
     /\ k'    = k + 1
     /\ cur'  = 1
     /\ fate' = [fate EXCEPT ![k + 1] = "copying"]
-    /\ UNCHANGED <<mem, child, snap, good, forked, owing, pc, stores, changes>>
+    /\ UNCHANGED <<mem, child, snap, good, forked, owing, pc, again, stores, changes>>
 
 \* One piece, in one hold: the leaf goes and the page is shared.
 Piece ==
@@ -286,9 +328,9 @@ Piece ==
          ELSE /\ leaf'  = IF BUGGY_LEAF_STAYS THEN leaf ELSE [leaf EXCEPT ![cur] = "no"]
               /\ share' = [share EXCEPT ![slot[cur]] = @ + 1]
               /\ child' = [child EXCEPT ![k][cur] = slot[cur]]
-    /\ UNCHANGED <<slot, cow, val, used, k, fate, snap, good, forked, owing, pc, stores, changes>>
+    /\ UNCHANGED <<slot, cow, val, used, k, fate, snap, good, forked, owing, pc, again, stores, changes>>
 
-Woken == [t \in Threads |-> IF pc[t] = "wait" THEN "run" ELSE pc[t]]
+Woken == [t \in Threads |-> IF pc[t] = "wait" THEN "woken" ELSE pc[t]]
 
 Same(p) == IF slot[p] = 0 THEN child[k][p] = 0
            ELSE child[k][p] # 0 /\ val[child[k][p]] = val[slot[p]]
@@ -308,7 +350,7 @@ Finish ==
     /\ cow'    = IF BUGGY_FLAG_LATE THEN cow ELSE Flagged
     /\ owing'  = IF BUGGY_FLAG_LATE THEN Copied ELSE {}
     /\ pc'     = Woken
-    /\ UNCHANGED <<slot, leaf, val, share, used, k, child, stores, changes>>
+    /\ UNCHANGED <<slot, leaf, val, share, used, k, child, again, stores, changes>>
 
 \* Bug 4: the flags, in a hold after the one that let the others go.
 FlagLate ==
@@ -316,7 +358,7 @@ FlagLate ==
     /\ cow'   = [p \in Pages |-> cow[p] \/ (p \in owing /\ slot[p] # 0)]
     /\ owing' = {}
     /\ UNCHANGED <<slot, leaf, val, share, used, cur, k, fate, child, snap, good,
-                   forked, pc, stores, changes>>
+                   forked, pc, again, stores, changes>>
 
 \* Memory ran out, a mapping cannot be copied, or the thread is to die.
 Fail ==
@@ -327,7 +369,7 @@ Fail ==
     /\ cow'   = IF BUGGY_FAIL_FLAGS THEN Flagged ELSE cow
     /\ pc'    = IF BUGGY_FAIL_STAYS_SHUT THEN pc ELSE Woken
     /\ UNCHANGED <<slot, leaf, val, share, used, k, child, snap, good, forked,
-                   owing, stores, changes>>
+                   owing, again, stores, changes>>
 
 \* What the failed child held is given back after that, with the lock free.
 Drain(i) ==
@@ -336,21 +378,25 @@ Drain(i) ==
     /\ share' = [f \in Frames |->
                     IF \E p \in Pages : child[i][p] = f THEN share[f] - 1 ELSE share[f]]
     /\ UNCHANGED <<slot, leaf, cow, val, used, cur, k, child, snap, good,
-                   forked, owing, pc, stores, changes>>
+                   forked, owing, pc, again, stores, changes>>
 
 ForkStep == Fate = "copying" /\ (Piece \/ Finish)
 
 Next ==
     \/ \E t \in Threads :
          \/ \E p \in Pages : Store(t, p) \/ Fault(t, p) \/ Change(t, p)
-         \/ Wait(t) \/ WaitLate(t) \/ Die(t)
+         \/ Wait(t) \/ WaitLate(t) \/ Pass(t) \/ Die(t) \/ Park(t) \/ Resume(t)
          \/ ExitSays(t) \/ ExitSkips(t)
          \/ \E p \in Pages : ExitFault(t, p) \/ ExitStore(t, p)
     \/ Begin \/ ForkStep \/ Fail \/ FlagLate
     \/ \E i \in Forks : Drain(i)
 
-\* The fork is a thread with its CPU to give away and nothing to wait for.
-Spec == Init /\ [][Next]_vars /\ WF_vars(ForkStep)
+\* The fork is a thread with its CPU to give away and nothing to wait for, and
+\* a woken thread is on a run queue, as is one that exits. Forks are asked for
+\* without end.
+Spec == /\ Init /\ [][Next]_vars
+        /\ WF_vars(ForkStep) /\ WF_vars(Begin)
+        /\ \A t \in Threads : WF_vars(Pass(t)) /\ WF_vars(ExitSkips(t))
 
 (***************************************************************************)
 (* What holds.                                                              *)
@@ -364,9 +410,12 @@ TypeOk ==
     /\ used  \in Frames
     /\ cur   \in 0..(N + 1)
     /\ k     \in 0..MaxForks
-    /\ pc    \in [Threads -> {"run", "saw", "wait", "exits", "dead"}]
+    /\ pc    \in [Threads -> {"run", "saw", "wait", "woken", "parked", "exits", "dead"}]
+    /\ again \in BOOLEAN
 
 CopyIsTheEnd == good
+
+WaitsOnce == ~again
 
 ChildIsAlone ==
     \A i \in Forks : fate[i] = "lives" =>
@@ -380,8 +429,10 @@ ShareIsHolders == \A f \in Frames : share[f] = Holders(f)
 
 FlagHasAFork == ~Copying => \A p \in Pages : cow[p] => p \in forked
 
-Safety == TypeOk /\ CopyIsTheEnd /\ ChildIsAlone /\ ShareIsHolders /\ FlagHasAFork
+Safety == TypeOk /\ CopyIsTheEnd /\ ChildIsAlone /\ ShareIsHolders /\ FlagHasAFork /\ WaitsOnce
 
-WaitersGoOn == \A t \in Threads : (pc[t] = "wait") ~> (pc[t] # "wait")
+WaitersGoOn == \A t \in Threads : (pc[t] = "wait") ~> (pc[t] \notin {"wait", "woken"})
+
+ForksGoOn == <>(k = MaxForks)
 
 ====
