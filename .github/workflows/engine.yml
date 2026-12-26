@@ -39,7 +39,6 @@ jobs:
         run: |
           "$RUNNER_TEMP/step" llvm-clone git clone -q --depth 1 --branch llvmorg-22.1.8 https://github.com/llvm/llvm-project.git "$LLVMFORK"
           git -C "$LLVMFORK" apply --index "$PWD/.b5/llvm.diff" && GIT_AUTHOR_DATE='1798254322 +0000' GIT_COMMITTER_DATE='1798254322 +0000' git -C "$LLVMFORK" -c user.name=b -c user.email=b@example.invalid commit -q -m series && git -C "$LLVMFORK" rev-parse HEAD
-          [ ! -s .b5/runtime.diff ] || { git -C "$LLVMFORK" apply --index "$PWD/.b5/runtime.diff" && git -C "$LLVMFORK" -c user.name=b -c user.email=b@example.invalid commit -q -m runtime; }
       - name: the compiler
         if: steps.tc.outputs.cache-hit != 'true'
         run: |
@@ -55,6 +54,10 @@ jobs:
       - name: unpack the compiler
         if: steps.tc.outputs.cache-hit == 'true'
         run: mkdir -p "$LLVMFORK/build" && tar -I zstd -xf /home/runner/tc.tar.zst -C "$LLVMFORK/build" && "$LLVMFORK/build/bin/clang" --version | head -n 1
+      - name: the C++ runtime's source
+        run: |
+          [ ! -s .b5/runtime.diff ] || { git -C "$LLVMFORK" apply --index "$PWD/.b5/runtime.diff" && GIT_AUTHOR_DATE='1798275094 +0000' GIT_COMMITTER_DATE='1798275094 +0000' git -C "$LLVMFORK" -c user.name=b -c user.email=b@example.invalid commit -q -m runtime && git -C "$LLVMFORK" rev-parse HEAD; }
+          c=$("$LLVMFORK/build/bin/clang++" --version | head -n 1 | grep -oE '[0-9a-f]{40}'); git -C "$LLVMFORK" cat-file -e "$c" || { echo "the compiler names $c, which its source does not hold"; exit 1; }
       - name: the sanitizers from the cache
         id: rt
         uses: actions/cache/restore@v4
