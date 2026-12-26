@@ -342,6 +342,7 @@ THYLACINE_QEMU=$M/helper/qemu-system-aarch64 THYLACINE_MAC_APP=$M/app/release/th
 macrunner/app/test/service.sh build     # what the service refuses, and one that never answers
 macrunner/app/test/boot.sh build        # a guest from start to end, restarts, a full disk, the first run
 macrunner/app/test/pack.py              # what pack-guest.py refuses, and that it packs what is there
+macrunner/app/test/licences.py          # what is in the system has its notice, and nothing without one gets in
 
 # Launch a dev VM
 tools/run-vm.sh

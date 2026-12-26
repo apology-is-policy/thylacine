@@ -160,7 +160,9 @@ it once, in the schema.
 - **display** (added 2026-09-09) — `HALCYON_SESSION`, `HALCYON_CONSOLE`,
   `HALCYON_THEME`. The Halcyon axes, which had lived only as raw `THYLACINE_*`
   env vars and so were invisible to the configurator.
-- **pool-control** — `DISK_SIZE`, `MKFS_SEED`, `MKFS_PRESERVE`.
+- **pool-control** — `DISK_SIZE`, `POOL_SIZE`, `MKFS_SEED`, `MKFS_PRESERVE`. `POOL_SIZE` is empty
+  but for the preset `people`: the pool is then as large as the bake needs, with room for a gate's run. A size
+  that the bake would not fit into is refused.
 
 One symbol per independent decision — the orthogonalization that dissolves the
 bundles.
@@ -169,7 +171,7 @@ bundles.
 the display stack's test levers are compiled in: the `test-mode` cargo feature
 of tapestryd (the determinism verbs and the `probe-screen` pixel oracle),
 halcyond (the `#wedge` verb rule) and lictor (the broker's test requests).
-`y` is the default and every preset but production keeps it, because the gate
+`y` is the default and every preset but production and people keeps it, because the gate
 scenarios drive those levers. `n` -- `configs/production.config` -- makes
 build.sh leave those three crates out of the workspace build
 (`--workspace --exclude ...`) and build them in one more invocation,
@@ -290,9 +292,11 @@ without them. The resolver enforces this (MVP: if `BOOT_PROBES=y` and
 
 **An exclusion:** `FIRST_START=y` is refused with any symbol on that `BC_NOT_FOR_PEOPLE` names
 (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial line on,
-the bundle that can carry the builder's access token), and nothing is raised or lowered for the caller. `bc_export` asks
+the bundle that can carry the builder's access token, the games' data, the gates' containers and libraries, and the
+large payloads that nobody has voted into such an image), and nothing is raised or lowered for the caller. `bc_export` asks
 again: a `THYLACINE_*` variable that was set before wins over its symbol. An image that has accounts with published passwords, or
-a way to drive it from inside, must not pass for one that is for people.
+a way to drive it from inside, must not pass for one that is for people. The preset `people` has every one of those
+symbols written out.
 
 **AS-BUILT (option F, ratified 2026-08-24; supersedes the wholesale "move" above).**
 The wholesale move proved infeasible: the provisioning in `do_corvus_bringup` is
@@ -338,7 +342,7 @@ sequential Q&A that reads the schema (4.2) and writes a profile.
 
 Flow:
 1. **Start from a preset.** "Start from: [1] production  [2] dev  [3] everything
-   [4] custom (walk me through everything)." A newcomer picks a sane base in one
+   [4] custom (walk me through everything) [5] people (what the Mac app gives away)." A newcomer picks a sane base in one
    keystroke; `custom` starts from defaults and visits every symbol.
 2. **Walk the schema, grouped** (compile-shape -> bake-content -> pool-control), with
    a section header per group. For each symbol print its **name, one-line

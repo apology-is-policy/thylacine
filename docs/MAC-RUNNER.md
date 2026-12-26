@@ -1164,8 +1164,8 @@ The app's side:
   (`docs/POWER-DESIGN.md` 7), so a Quit during a start may bring the question.
 
 **Not in version 1:** `display/` (virtio-gpu already carries the size and the scale), `power`,
-`time` and `open`. Each would be an addition. Suspend's clock resync (M-10) and the Dock's
-`open` come with their stations.
+`time` and `open`. Each would be an addition. The guest needs no `time`: its kernel puts its
+clock right by itself (4.8). The Dock's `open` comes with its station.
 
 Transport detail: QEMU's side is `-device virtio-serial-pci -device
 virtserialport,chardev=mac,name=org.thylacine.mac -chardev socket,id=mac,...`. The app's side
@@ -1398,7 +1398,10 @@ Size: section 3.6 P4.
   down (`pool-contents`), and only if the pool is that bake's. The builder's home and source tree are in no
   file of such an image, for the compilers are told other names for them; nor is the public password, and the two
   boot provers that log in with it are left out. The bake looks for all three in whatever it stages, and ends if
-  it finds one. The kernel and the ramfs say it for themselves
+  it finds one. What else such an image holds is a closed list (`tools/people-image.list`, vote M139): the system,
+  Halcyon, the manual, DOSBox-X without games, and Go. No games' data, no test containers and no test program is on
+  it; the packer asks the list once more of the ramfs, and so does `--check` of a packed one. The pool is 64 GB large
+  (vote M140) and mostly hole. The kernel and the ramfs say it for themselves
   (`thylacine.bin.for`, `ramfs.cpio.for`, with the digest of what it is said of), and `pack-guest.py` searches the
   ramfs once more for the password and for the words of the test levers.
 - **What the disk's key protects.** The pool's key is in the ramfs, so every copy has the same one (vote
@@ -1408,7 +1411,11 @@ Size: section 3.6 P4.
   closes it.
 - **The licences travel with what they are for.** The app's own (GPLv3) and the text of every crate that
   is linked into it are in the app's `Resources/licences`, put there by `macrunner/licences.py`, which
-  fails on a crate without a text. The helper has its own set.
+  fails on a crate without a text. The helper has its own set. `The system` beside the app's has those of what
+  the guest holds: `licences.py --system` goes by the list of what people get, takes the crates of each Rust
+  program from cargo, and has a table for the rest; it fails on a name that is in neither. DOSBox-X is a GPL
+  program whose source is in this repository, and Stratum one with a repository of its own; the page beside the app
+  names both. DOSBox-X is built without its files under the Affero GPL (`usr/ports/dosbox-x/patches/0009`).
 - Signing: `codesign -s - --deep` is NOT enough for entitlements; sign inner binaries first,
   the helper with `--entitlements` (hypervisor only; no vm.networking, E2), then the app
   (P1). DMG (`macrunner/dmg.sh`): plain `hdiutil create -format ULMO` (lzma) with an Applications
@@ -1431,18 +1438,22 @@ Size: section 3.6 P4.
   The connection is the helper's, so the server sees it come from the Mac itself.
 - Audio: alpha `-audiodev coreaudio` in the helper (E3); product `-audiodev dbus` -> the
   app's CoreAudio output unit so volume/device selection is the app's (F8).
-- Time: `-rtc base=utc,clock=host`; after a host resume the app writes `/mnt/mac/time` and
-  raises an event the guest uses to step its clock (D7, M-10).
+- Time: `-rtc base=utc,clock=host`, so the machine's clock chip tells the Mac's time, also after
+  a stop. The guest's kernel compares it with the CPU's counter once a minute, and at once when
+  the chip's alarm rings, and steps its clock by what the machine missed (operator vote M146,
+  ARCHITECTURE 22.6). The app does nothing for it. Measured with a machine that was stopped; a
+  Mac that slept has not been measured (D7).
 - Power: Quit -> QMP `system_powerdown` (4.4); guest-
   initiated shutdown -> QEMU exits -> XPC invalidation -> the window closes cleanly. Sleep
   ahead: `NSWorkspace.willSleepNotification` -> `/mnt/mac/power` event -> guest flushes;
-  resume -> time resync.
+  after it the guest's clock puts itself right.
 - Suspend to disk (vote M4: Close = suspend, like Parallels): `migrate "file:state"` with
   the disk images untouched, restore with `-incoming` (E4), then `cont`: a machine that was
   stopped for the save comes back stopped. What the app owes besides: the state goes before the
   machine runs on, since it belongs to the disk as it was; a machine type with a version, since an
-  update of the app brings another QEMU; the guest's clock, which is behind by the time it was
-  saved; and a file that nobody else can read, since it holds the guest's memory. With OpenGL
+  update of the app brings another QEMU; and a file that nobody else can read, since it holds the
+  guest's memory. The guest's clock is behind by the time it was saved until its kernel's next
+  look at the clock chip, within a minute: QEMU loses an alarm whose time was over. With OpenGL
   there is no save (E4): what Close does then is open.
 
 ---

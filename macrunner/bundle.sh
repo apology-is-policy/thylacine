@@ -47,6 +47,7 @@ cp -R "$OUT/helper/thylacine-vmm.xpc" "$APP/Contents/XPCServices/"
 # On whose terms the app is, and all that is linked into it. The helper has its own.
 "$OUT/tools/bin/python3" -B "$HERE/licences.py" "$HERE/app/Cargo.toml" "$APP/Contents/Resources/licences"
 [ -z "$guest" ] || "$OUT/tools/bin/python3" -B "$HERE/pack-guest.py" $developer "$guest" "$APP/Contents/Resources/guest"
+[ -z "$guest" ] || "$OUT/tools/bin/python3" -B "$HERE/licences.py" --system "$APP/Contents/Resources/licences/The system"
 dsymutil "$APP/Contents/MacOS/Thylacine" -o "$APP.dSYM"
 strip -S "$APP/Contents/MacOS/Thylacine"
 # The helper inside is signed already, with its entitlement; the app has none.

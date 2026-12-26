@@ -40,7 +40,7 @@ tools/configure.sh -- guided Thylacine build-profile creation.
   configure.sh --name <name>       preset the profile name (interactive default)
   configure.sh --help
 
-Presets: production | dev | everything | custom (custom = defaults, walk all).
+Presets: production | people | dev | everything | custom (custom = defaults, walk all).
 The written profile builds with: tools/build.sh --config <name>
 EOF
 }
@@ -146,6 +146,7 @@ wz_pick_preset() {
     printf '  [2] dev          debug, loginnable, Go runtime, no tests\n'
     printf '  [3] everything   every bake chunk on, no boot tests\n'
     printf '  [4] custom       start from defaults and walk every option\n'
+    printf '  [5] people       what the Mac app gives away: no owner yet, no tests, a closed list\n'
     local ans
     while true; do
         printf 'Base [1]: '; ans=""; IFS= read -r ans || true
@@ -155,7 +156,8 @@ wz_pick_preset() {
             2|dev)        bc_apply_preset dev;        return ;;
             3|everything) bc_apply_preset everything; return ;;
             4|custom)     bc_reset;                   return ;;
-            *)            printf '  -- pick 1-4.\n' ;;
+            5|people)     bc_apply_preset people;     return ;;
+            *)            printf '  -- pick 1-5.\n' ;;
         esac
     done
 }
@@ -330,7 +332,7 @@ wz_write() {
     path="$BC_DIR_CONFIGS/$name.config"
     if [[ -e "$path" ]]; then
         case "$name" in
-            production|dev|everything|default|ci)
+            production|dev|everything|default|ci|people)
                 printf '! configs/%s.config is a SHIPPED preset -- overwriting it.\n' "$name" >&2 ;;
         esac
         if [[ "$interactive" == 1 ]]; then

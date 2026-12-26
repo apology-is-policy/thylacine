@@ -28,11 +28,12 @@ Eight files, one mechanical retarget:
   src/thread/__timedwait.c  Rewrites __futex4_cp - the FUTEX_WAIT-with-
       timeout primitive every cond / mutex / rwlock timedwait uses.
       Translates musl's struct timespec relative deadline into torpor's
-      relative microsecond timeout, clamping at LONG_MAX seconds (torpor
-      further clamps at TORPOR_MAX_TIMEOUT_US = 1 hour per
-      docs/reference/80-torpor.md). Drops the SYS_futex_time64 cascade
-      (Thylacine has one wait-on-address primitive, no 32-bit time_t
-      legacy). __timedwait_cp's clock_gettime + absolute-to-relative
+      relative microsecond timeout. torpor waits an hour at most
+      (TORPOR_MAX_TIMEOUT_US, docs/reference/80-torpor.md), so a longer
+      wait is cut there, and the end of that hour is a wake that came for
+      nothing, not a timeout: the callers all loop. Drops the
+      SYS_futex_time64 cascade (Thylacine has one wait-on-address
+      primitive, no 32-bit time_t legacy). __timedwait_cp's clock_gettime + absolute-to-relative
       conversion above is unchanged.
 
   src/thread/__wait.c  Replaces the futex spin's SYS_futex FUTEX_WAIT
@@ -193,12 +194,7 @@ CLAUDE.md 'Audit-triggering changes'.
  hidden void __acquire_ptc(void);
 --- a/src/thread/__timedwait.c
 +++ b/src/thread/__timedwait.c
-@@ -1,29 +1,64 @@
- #include <pthread.h>
- #include <time.h>
- #include <errno.h>
-+#include <limits.h>
- #include "futex.h"
+@@ -5,25 +5,49 @@
  #include "syscall.h"
  #include "pthread_impl.h"
  
@@ -214,10 +210,10 @@ CLAUDE.md 'Audit-triggering changes'.
 + * timeout is the direct match. timeout = NULL is "block indefinitely"
 + * (timeout_us = -1).
 + *
-+ * Returns 0 on success (woken OR value mismatch fast-path), -ETIMEDOUT on
-+ * timeout, -EINVAL / -EFAULT on validation failure. The TORPOR_ERR_*
-+ * values (kernel/include/thylacine/torpor.h) are Linux/musl-numeric so
-+ * __timedwait_cp can branch on them directly.
++ * Returns 0 on success (woken, value mismatch, or an hour of a longer wait
++ * gone), -ETIMEDOUT on timeout, -EINVAL / -EFAULT on validation failure. The
++ * TORPOR_ERR_* values (kernel/include/thylacine/torpor.h) are Linux/musl-numeric
++ * so __timedwait_cp can branch on them directly.
 + *
 + * No SYS_futex_time64 cascade: Thylacine has one wait-on-address
 + * primitive, not two, and no 32-bit time_t legacy. The op arg (FUTEX_WAIT
@@ -248,28 +244,18 @@ CLAUDE.md 'Audit-triggering changes'.
 +		/* Negative relative deadline => already past => immediate timeout.
 +		 * torpor returns ETIMEDOUT for timeout_us = 0. */
 +		timeout_us = 0;
++	} else if (to->tv_sec >= 3600L) {
++		/* torpor waits an hour at most (TORPOR_MAX_TIMEOUT_US) and refuses
++		 * more with EINVAL. The hour that ran out is not the caller's
++		 * timeout: it ends like a wake that came for nothing, after which
++		 * every caller looks at its word again and comes back with what is
++		 * left until its deadline. */
++		int r = __syscall_cp(SYS_torpor_wait, addr, val, 3600L * 1000000L);
++		return r == -ETIMEDOUT ? 0 : r;
 +	} else {
-+		/* F1+F3 audit close: clamp at TORPOR_MAX_TIMEOUT_US (= 1 hour in
-+		 * microseconds, per kernel/torpor.h). The kernel REJECTS
-+		 * timeout_us > TORPOR_MAX_TIMEOUT_US with -EINVAL, which
-+		 * __timedwait_cp would then translate to "no error, no wait" via
-+		 * the "if (r != EINTR && r != ETIMEDOUT && r != ECANCELED) r = 0"
-+		 * dispatch — producing an infinite spin in pthread_cond_timedwait
-+		 * when the caller's absolute deadline is far in the future. Cap
-+		 * here so torpor returns ETIMEDOUT cleanly; the caller's outer
-+		 * loop re-evaluates the absolute deadline and re-enters with a
-+		 * fresh sub-1-hour relative timespec.
-+		 *
-+		 * tv_nsec is normalized to [0, 1e9) upstream so tv_nsec/1000 is
-+		 * in [0, 999999); multiplication of tv_sec by 1e6 is bounded by
-+		 * 3600 * 1e6 = 3.6e9 (well within signed long range). */
-+		long max_us = 3600L * 1000000L;
-+		if (to->tv_sec >= 3600L) {
-+			timeout_us = max_us;
-+		} else {
-+			timeout_us = (long)to->tv_sec * 1000000L + (long)(to->tv_nsec / 1000);
-+			if (timeout_us > max_us) timeout_us = max_us;
-+		}
++		/* Rounded up: a wait must not end before its deadline. tv_nsec is
++		 * below 1e9 here, so this is an hour at most. */
++		timeout_us = (long)to->tv_sec * 1000000L + (long)((to->tv_nsec + 999) / 1000);
 +	}
 +	return __syscall_cp(SYS_torpor_wait, addr, val, timeout_us);
  }
