@@ -648,6 +648,33 @@ differ. Verb 18 closes that gap by construction (identity and grant target are t
 Proc), which makes it strictly the tighter form; prefer it wherever the caller genuinely
 runs as the user.
 
+**A third form: for a child, by name** (operator vote 238, 2026-12-26). Both forms above need the
+process that gets the authority to reach corvus. A process that was born without a root
+(`SPAWN_ROOT_NONE`, `BROWSER-IPC-DESIGN.md` section 10) cannot, and must not: a web page's process is
+one. `CLEARANCE_ACTIVATE_CHILD` (verb 22) lets its PARENT ask. Everything that verb 18 asks of the
+caller it asks of the parent (its kernel-stamped principal, a live session, eligibility); only the
+target differs:
+
+- corvus names the child to the kernel by the pid its parent knows it by, on the parent's own
+  connection (`SYS_SRV_PEER_CHILD`, section 6.3). The kernel answers for a LIVING DIRECT CHILD of that
+  connection's peer and for nothing else. The grant is registered for the child's stripes, never for a pid.
+- **Why the kernel has to say "child".** A second registration for the same stripes replaces the first.
+  If any process of the user could be named, any other could wipe out a grant that a process is waiting
+  for. A parent can do that to its child too, and could as well have ended it.
+- The child has the parent's principal, or corvus refuses: a program that runs as somebody else is not
+  given authority on this user's word.
+- The LEVEL says whether it may go to a child (`to_child`). Of the built-in ones only `jit` does. A level
+  that acts on other people's files or processes is asked for by the program that will use it.
+- The child has to take it (`SYS_CAP_USE`), within the redemption window and under the kernel's gates for
+  every redeem (an image that is debugged or shared gains nothing). A program that does not ask holds
+  nothing more than before.
+
+I-2 is untouched: nothing passes at the fork, and the capability still comes out of the `cap` device.
+Heritage: factotum acts for a client it can identify, and a Plan 9 server that starts a child in a clean
+name space gives it what it needs beforehand. The two alternatives were put to the operator. The page's
+process asks for itself and then drops its names: it needs no new call, but a process with a root keeps
+what the six refusals take. No JIT in pages: a loop took 25 times as long (Linux, 527 ms against 21 ms).
+
 This is the Plan 9 factotum shape: the agent holds the secret, and the client is identified
 by *who it is* rather than by what it can quote. Passing a token down to child processes --
 the obvious alternative -- was rejected on sight: it makes a bearer credential ambient,
@@ -763,6 +790,12 @@ corvus calls `SYS_SRV_PEER` **per request**; it never caches the result on its o
 
 **Authorization orthogonality** (audit F10; **C-11**) is unchanged by r5: every operation checks exactly the authority it needs. A verb that needs Proc capability X checks the connection peer's live `caps` for X (via `SYS_SRV_PEER`); a verb that needs session ownership of user Y checks the bound token's user. The two are orthogonal — corvus does not check the cross-product. A `CAP_HOSTOWNER` Proc presenting michael's token may run admin verbs (it has the cap) *and* unwrap michael's DEKs (the token owns michael); on a Plan-9-heritage system an admin reading user data is a feature, made explicit here.
 
+**The peer's child** (vote 238, 2026-12-26). `SYS_SRV_PEER_CHILD(connection_handle, child_pid, out_va)`
+answers the same record for a living direct child of the connection's peer, for the service's poster
+only. The peer is found by its stripes and the child in the peer's own list of children, in one walk under the
+process-table lock. No such child, a dead one, another's child, and a peer that is gone are one answer
+(`-T_E_SRCH`). Its one user is verb 22 (section 5.7).
+
 ### 6.4 Wire format: binary frames
 
 `/srv/corvus/ctl` and `/srv/corvus/ops/*` use **binary frames**, not line-based text (audit F8 resolution). A **request** frame (peer → corvus) carries a 4-byte header:
@@ -801,6 +834,7 @@ Verb table:
 | 19 | IMPERIUM_REQUEST | *(IM-3, `IMPERIUM-DESIGN.md` §11.5)* the verb-18 payload (`level_len u8` + `level` + `self_restrict u64 LE` + `valid_until_req u64 LE`) for a `DISTINCT_SECRET` level. Identity = the kernel-stamped principal; NO token and NO live-session requirement (the SAK plus the distinct key ARE the authentication). Gates, in order: a live peer whose principal is a corvus user; a known level that is `DISTINCT_SECRET` (a `RE_AUTH` level -> `PermissionDenied`: use 18); eligible; enrolled (a key verifier exists); `self_restrict` non-empty; ONE pending slot system-wide (else `Busy` at once). The reply is **DEFERRED**: corvus stages nothing and the requester's next `Tread` on `ctl` is PARKED (a 0-byte `Rread` would be EOF) until the SAK episode concludes -- `OK` {`legate_session_id u32` + `granted_caps u64`, the 15/18 shape} / `BadAuth` (denied: wrong key, declined, requester changed) / `RateLimited` / `Timeout` (no SAK within 60 s, or no key within the 60-s prompt). A `Tflush` of the parked tag, a `Tversion` reset, or the connection's close abandons the request |
 | 20 | CLEARANCE_LIST_SELF | *(IM-4, `IMPERIUM-DESIGN.md` §11.6)* the SELF form of `CLEARANCE_LIST` (14): NO payload and NO token -- identity is the connection's kernel-stamped principal (`SYS_SRV_PEER`), the verb-18 shape. Read-only disclosure of the caller's OWN eligibility ladder ("what could I become"), so NO re-auth (listing is not activation): a live corvus user reads its own ladder; `PRINCIPAL_SYSTEM` and any principal without a corvus user record get `PermissionDenied`. The `OK` reply is byte-identical to verb 14 (`count u8`, then per eligible level `name_len u8` + `name` + `auth_required u8` + `time_bound u64 LE` + `caps_tlv_len u16 LE` + `caps_tlv`) -- the two verbs share the `emit_eligible_levels` encoder so the wire forms cannot drift. Backs `imperium --list`'s eligibility half |
 | 21 | FOUND | *(vote M126, `FIRST-START.md` section 3)* the one verb of a system without an owner, in two steps on one connection. `1` + `user_len u8` + `user` + `pass_len u16` + `passphrase` + `key_len u16` + the user's `imperium` key (length 0: none; vote M147) begins it: OK carries `phrase_len u16` + the 24-word phrase, and nothing is written. `2` commits it: OK carries `principal_id u32` + `primary_gid u32`. Gate: the peer's principal is the system's AND it holds `CAP_SET_IDENTITY`, both read live at each step; on a system that has an owner, `PermissionDenied`. A commit without a begin of the same connection: `NotFound`. |
+| 22 | CLEARANCE_ACTIVATE_CHILD | *(vote 238)* `child_pid u32 LE` + the verb-18 payload (`level_len u8` + `level` + `self_restrict u64 LE` + `valid_until_req u64 LE`). Verb 18 for a living direct child of the caller: every gate of verb 18 on the caller, the level's `to_child` mark (else `PermissionDenied`), the child found by `SYS_SRV_PEER_CHILD` (else `NotFound`, one answer for a pid that is nobody's, another's, or gone) with the caller's principal (else `PermissionDenied`). Same OK reply; the grant is the CHILD's to redeem |
 
 Verbs 11-13 + the USER_CREATE extension are the A-1b identity surface; full semantics + OK-response payloads + the byte format + persistence are in §16.
 
