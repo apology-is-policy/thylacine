@@ -82,6 +82,11 @@ again, but the code went back to its old sleep, uncounted. And `WF(Pass)` says t
 thread gets a CPU, while the fork waited for it awake and could have kept it from one. The code
 was changed to what the model says.
 
+And one thing it does not claim, which cost another round (audit round 38). `Pass` is the end of a
+wait and not of what the thread waited for: after a page fault the instruction has still to run, and
+a fork could take the page back before it did. The rest that the code gives the space then
+(`copy_rest_until`, [[sub-kernel-addrspace]]) is time, which the module does not have.
+
 ## Action-site map
 
 [[dec-2026-12-26-standstill]] has the operator's vote. `specs/SPEC-TO-CODE.md`, section

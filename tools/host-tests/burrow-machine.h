@@ -115,7 +115,8 @@ __attribute__((unused)) static void siblings(u32 most, void (*call)(void)) {
 // ends is for kernel/test/test_fork_copy.c.
 //
 // A fork waits asleep for who holds copies off as well. That one goes on then, and has to wake it.
-static u64 g_copy_waits, g_holds_waited;
+// Now and then it is a page fault that has waited for a copy, and the space rests after it.
+static u64 g_copy_waits, g_holds_waited, g_now, g_rests;
 static struct AddrSpace *g_held;                // a space whose copies somebody holds off
 static struct poll_waiter_list *g_wakes_to;
 static void holder_lets_go(void) {
@@ -123,6 +124,15 @@ static void holder_lets_go(void) {
     g_held   = NULL;
     g_wakes_to = NULL;
     addrspace_let_copies(as);
+    if (rnd(2)) addrspace_rest_from_copies(as);
+}
+u64 timer_now_ns(void) { return g_now; }
+int tsleep(struct Rendez *r, int (*cond)(void *), void *arg, u64 until) {
+    if (until <= g_now || cond(arg)) FAIL("a sleep that is over before it begins");
+    (void)r;
+    g_now = until;
+    g_rests++;
+    return TSLEEP_TIMEDOUT;
 }
 int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
     spin_unlock(lock);

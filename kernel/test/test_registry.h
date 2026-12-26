@@ -2838,6 +2838,7 @@ void test_fork_copy_waits_once(void);
 void test_fork_copy_a_stopped_waiter(void);
 void test_fork_copy_a_resumed_waiter(void);
 void test_fork_copy_notes_beside_forks(void);
+void test_fork_copy_a_store_among_forks(void);
 void test_fork_copy_dying_waiter(void);
 void test_fork_copy_dying_at_the_end(void);
 void test_waterhole_map_limit(void);

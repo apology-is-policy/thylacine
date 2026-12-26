@@ -202,11 +202,19 @@ next copy too, which may take the leaf out again before the store has run once m
 and 8 threads that fork without a pause it met two at most, 18 ms (one boot, 2026-12-26). When a
 copy did not wait for who had been woken it met 1, 5 and 19, and 62 ms.
 An access that needs two pages is worse off, for a copy may take the first while it waits for
-the second (audit round 37, F2). Nothing rules that out. Beside 3 and 8 such threads it met 4
-forks and 9 at most, 16 and 32 ms (the worse of two boots, 2026-12-26). A page fault therefore
-lets the forks go only when its page is in (`addrspace_await_copy_and_hold`): when the last
-waiter woke them as it took the lock, they were at the lock by the time the fault was served, and
-the same access met 7 and 15, 23 and 51 ms.
+the second (audit round 37, F2). The next paragraph is the cure of both. With it such an access,
+beside 3 and 8 threads that fork without a pause, met 1 fork and 2 at most, 11 and 8 ms; without
+it 7 and 15, 21 and 51 ms (one boot each, 2026-12-26).
+
+**After a page fault that waited, the space rests** (`addrspace_rest_from_copies`,
+`copy_rest_until`): no copy begins for a quarter of a tick, counted from the moment its page is
+in. For the fault is not what the thread wants; the instruction has still to run. Without the
+rest a fork that is woken by the end of the wait is at the lock at once, and on the same CPU, in a
+band above, it runs before that instruction does and takes the page back, every time (audit round
+38, F1; `fork_copy.a_store_among_forks`). A fork sleeps the rest out (`copy_sleep_until`), so a
+tick wakes it, up to a millisecond later. Only who waited for a copy brings a rest about, so there
+is one to a copy at most, and forks go on. It is time and no promise: a thread that does not get
+its CPU within it can lose the page once more.
 
 `copy_begin` sets `AddrSpace.copying` to the thread that forks, in a hold that found all of
 this: no other copy runs; nothing of the space is leaving, or a page on its way out would be
@@ -228,14 +236,13 @@ off; and the space maps no memory that another program lent, which no fork copie
   whose page-in from a file began before the copy ends in the middle of it: its leaf is
   read-only, on a page of a Burrow that parent and child share.
 - **Who waits holds copies off**, from the start of its wait until it has had the lock
-  (`addrspace_await_copy`), and a page fault until its page is in
-  (`addrspace_await_copy_and_hold`), so the next copy begins after everybody that the last one woke. A
+  (`addrspace_await_copy`), so the next copy begins after everybody that the last one woke. A
   stop is the exception. A stopped thread parks for as long as its debugger or its shell likes,
   and another Proc may fork the same space. So a stop ends the wait (`stop_unwinds`,
   [[sub-kernel-rendez]]), and the thread parks holding nothing off; when it goes on it looks
   again, and waits as any other if a copy runs (audit round 37, F1; `fork_copy.a_resumed_waiter`).
 - **A fork waits for them asleep** (`copy_begin`), on the same list, and the last one wakes it
-  (`addrspace_let_copies_locked`, under `lock`; its walk is as long as the forks that wait). Nobody waits
+  (`copy_hold_ends`, under `lock`; its walk is as long as the forks that wait). Nobody waits
   awake for a copy or for its beginning. Two threads that did, in the INTERACTIVE band, would
   keep the thread they wait for from their CPU for good (audit round 37, F3).
 - **A store through a leaf that is still there goes on.** No lock could stop it. The page has
@@ -269,7 +276,8 @@ a flag before that, for a fault waits. The walk goes in pieces as well.
 
 Tests: `fork_copy.*` (a sibling thread in the middle of a copy: who waits, who does not, the
 order of its stores, a failure at each piece, an exit, two forks, one fork after another, a
-waiter that dies, one that is stopped, one that goes on after a stop, notes beside forks on other CPUs),
+waiter that dies, one that is stopped, one that goes on after a stop, notes beside forks on other CPUs,
+a store in EL0 beside two forks on its own CPU),
 `long_loops.fork_pieces`, `.fork_of_far_pages`, `.fork_of_many_mappings`, `.dying_fork`,
 `.beside_what_leaves`. On the host `tools/test-burrow-ranges.py`, where siblings call anything
 at each pause and the child is held against the parent's memory at the end.
@@ -345,7 +353,7 @@ have a buggy cfg in [[spec-cow]].
 
 ## Data structures
 
-`struct AddrSpace` — 160 bytes, asserted (a drift alarm, not an ABI).
+`struct AddrSpace` — 168 bytes, asserted (a drift alarm, not an ABI).
 `ref` / `lock` / `pgtable_root` / `context_id` / `vmas` / `page_count` /
 `vma_count` / `shared_map_pages` / `page_budget` / `page_peak` /
 `pgtable_pages` (B-1a' audit F1: the hardware tables inside `page_count`,
@@ -386,7 +394,8 @@ private images since vote 118, shared anonymous memory since vote 119 -- under
 and not yet given back ([[sub-kernel-vma]], `struct vma_gone`); the final drop asserts that it
 is empty. `copying` is the thread whose fork copies the space, or NULL, `copy_holds` counts the
 stretches that hold copies off and those who wait for the end, and `copy_waiters` has who waits, forks for the
-last of those stretches among them, all under `lock`. The claims that mappings have on the account of the space's Proc are not here but in
+last of those stretches among them, and `copy_rest_until` is the time before which no copy begins, all
+under `lock`. The claims that mappings have on the account of the space's Proc are not here but in
 the mappings (MM-2, [[sub-kernel-vma]], [[sub-kernel-retention]]); an account may not be touched
 under `lock`, so a removal hands them to its caller. `addrspace_destroy` calls
 `burrow_payers_lapse` after `vma_drain_in`: the record-paid Burrows only this

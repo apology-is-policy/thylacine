@@ -4775,6 +4775,7 @@ struct test_case g_tests[] = {
     { "fork_copy.a_stopped_waiter",                           test_fork_copy_a_stopped_waiter,                  false, NULL },
     { "fork_copy.a_resumed_waiter",                           test_fork_copy_a_resumed_waiter,                  false, NULL },
     { "fork_copy.notes_beside_forks",                         test_fork_copy_notes_beside_forks,                false, NULL },
+    { "fork_copy.a_store_among_forks",                        test_fork_copy_a_store_among_forks,               false, NULL },
     { "fork_copy.dying_waiter",                               test_fork_copy_dying_waiter,                      false, NULL },
     { "fork_copy.dying_at_the_end",                           test_fork_copy_dying_at_the_end,                  false, NULL },
     { "mycelium.a_file_crosses",                              test_mycelium_a_file_crosses,                      false, NULL },

@@ -17,6 +17,7 @@
 //   fork_copy.a_stopped_waiter      but one that is stopped keeps no copy off
 //   fork_copy.a_resumed_waiter      until it goes on
 //   fork_copy.notes_beside_forks    a note waits once too, and holds copies off to its frame's end
+//   fork_copy.a_store_among_forks   and its store is made, though a fork outranks it on its CPU
 //   fork_copy.dying_waiter          a thread that is to die does not wait
 //   fork_copy.exit_waits_when_killed   but for the word that it has to clear
 //   fork_copy.dying_at_the_end      a fork that has copied everything ends as one that is not
@@ -801,6 +802,81 @@ static const char *fc_beside_forks(struct Proc *p) {
 void test_fork_copy_notes_beside_forks(void) {
     if (smp_cpu_online_count() < 2u) return;        // a fork and a note at one time
     const char *err = fc_run(NULL, fc_beside_forks);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// A thread that stores in EL0 and two that fork without a pause, all on one CPU, one of the two in
+// the band above. Its fault is served, and then the store has to run: a fork that is woken by
+// the end of its wait gets the CPU first, and takes the page again.
+#define FC_BESIDE_FORKS 400u
+#define FC_TEXT         0x10000ull
+#define FC_BESIDE_PAGES 8192u                                   // a copy of a millisecond
+static const u32 g_fc_storer[] = {
+    0x11000421u,                                                // 1: add  w1, w1, #1
+    0xb9000001u,                                                //    str  w1, [x0]
+    0xb9400402u,                                                //    ldr  w2, [x0, #4]
+    0x34ffffa2u,                                                //    cbz  w2, 1b
+    0xd2800548u,                                                //    movz x8, #SYS_THREAD_EXIT
+    0xd4000001u,                                                //    svc  #0
+};
+_Static_assert(SYS_THREAD_EXIT == 42, "the number in g_fc_storer");
+static struct { u32 forks, failed, word, at, most; } g_fc_beside;
+
+// As exec maps a program's text, which a fork shares.
+static bool fc_text(struct Proc *p) {
+    struct Burrow *b = burrow_create_anon(PAGE_SIZE, true);
+    if (!b) return false;
+    u32 *text = (u32 *)pa_to_kva(page_to_pa(b->pages));
+    for (u32 i = 0; i < sizeof(g_fc_storer) / sizeof(u32); i++) text[i] = g_fc_storer[i];
+    arch_icache_sync_range(text, PAGE_SIZE);
+    const int rc = burrow_map(p, b, FC_TEXT, PAGE_SIZE, VMA_PROT_RX);
+    burrow_unref(b);
+    return rc == 0;
+}
+static void fc_fork_beside(struct Proc *p) {
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    if (kid) addrspace_unref(kid);
+    else     __atomic_fetch_add(&g_fc_beside.failed, 1u, __ATOMIC_RELAXED);
+    const u32 n = __atomic_add_fetch(&g_fc_beside.forks, 1u, __ATOMIC_ACQ_REL), w = fc_word(p->as, g_fc.va);
+    if (w != g_fc_beside.word) { g_fc_beside.word = w; g_fc_beside.at = n; }
+    else if (n > g_fc_beside.at && n - g_fc_beside.at > g_fc_beside.most) g_fc_beside.most = n - g_fc_beside.at;
+}
+static bool fc_all_forked(void) { return __atomic_load_n(&g_fc_beside.forks, __ATOMIC_ACQUIRE) >= FC_BESIDE_FORKS; }
+static bool fc_stores(void)     { return fc_word(g_fc.p->as, g_fc.va) > 1u; }
+static bool fc_alone(void)      { return __atomic_load_n(&g_fc.p->thread_count, __ATOMIC_ACQUIRE) == 1; }
+static void fc_outranks(void *arg) {
+    while (!fc_all_forked()) fc_fork_beside((struct Proc *)arg);
+    thread_exit_self();
+}
+static const char *fc_store_among(struct Proc *p) {
+    struct Thread *me = current_thread();
+    const unsigned home = smp_cpu_idx_self();
+    for (size_t i = 0; i < sizeof(g_fc_beside); i++) ((u8 *)&g_fc_beside)[i] = 0;
+    const s64 more = sys_burrow_attach_lazy_for_proc(p, (u64)FC_BESIDE_PAGES * PAGE_SIZE);
+    if (more <= 0) return "fixture: memory";
+    for (u32 i = 0; i < FC_BESIDE_PAGES; i++)
+        if (uaccess_store_u32((u64)more + (u64)i * PAGE_SIZE, i) != 0) return "fixture: pages";
+    if (!fc_text(p)) return "fixture: code";
+    struct Thread *storer = thread_create_user(p, FC_TEXT, 0, g_fc.va, 0), *above = thread_create_with_arg(p, fc_outranks, p);
+    if (!storer || !above) return "fixture: two threads";
+    me->cpu_pinned = storer->cpu_pinned = above->cpu_pinned = true;
+    above->band = SCHED_BAND_INTERACTIVE;
+    ready_on(home, storer);
+    const bool stores = fc_until(fc_stores);
+    ready_on(home, above);
+    while (!fc_all_forked()) fc_fork_beside(p);
+    const bool told = uaccess_store_u32(g_fc.va + 4u, 1u) == 0, alone = fc_until(fc_alone);
+    me->cpu_pinned = false;
+    if (!stores)             return "fixture: it stores";
+    if (!told || !alone)     return "fixture: both threads end";
+    if (g_fc_beside.failed)  return "fixture: every fork is made";
+    // Two threads may use their slices up before it has its turn, a few forks each.
+    if (g_fc_beside.most > FC_BESIDE_FORKS / 2u) return "a store is made, however many forks follow";
+    return p->as->copy_holds ? "nobody holds copies off when all of it is over" : NULL;
+}
+void test_fork_copy_a_store_among_forks(void) {
+    const char *err = fc_run(NULL, fc_store_among);
     TEST_ASSERT(err == NULL, err);
 }
 

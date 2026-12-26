@@ -4249,15 +4249,19 @@ lets the space's lock go between two pieces.
   `AddrSpace.copying`. Not while another copy runs (`burrow_leaving_finish`,
   which also waits until nothing is leaving), nor while `copy_holds` counts a
   thread between `ExitSays` and its store. **`ForkWaits`**: then it sleeps on
-  `copy_waiters` (`copy_sleep`). **`Wakes`**: `addrspace_let_copies_locked`, in the
-  hold that leaves nobody who holds copies off.
+  `copy_waiters` (`copy_sleep`). **`Wakes`**: `copy_hold_ends`, in the hold that
+  leaves nobody who holds copies off. The code begins later still, when the space
+  has rested after a page fault that waited (`copy_rest_until`). That is time, and
+  the module has none: it only ever puts `Begin` off, and it ends, so what is shown
+  here holds with it. What it is for, that the access itself is made, `Pass` does
+  not say; `fork_copy.a_store_among_forks` does.
 - **`Piece`** -- `kernel/burrow.c::burrow_clone_some`, from `clone_lazy`: in one
   hold the leaves of the piece go and its pages are shared.
 - **`Finish`**, **`Fail`** -- the last walk of `addrspace_clone`, which flags
   the parent only for a child that lives, then `copy_end`: the mark goes and
   every waiter is woken.
-- **`Wait`** -- `addrspace_await_copy_and_hold`, for a page fault
-  (`arch/arm64/fault.c::demand_page_one`) and, by `addrspace_await_copy`, through `addrspace_lock_change`
+- **`Wait`** -- `addrspace_await_copy`, for a page fault
+  (`arch/arm64/fault.c::demand_page_one`) and through `addrspace_lock_change`
   for a call that changes the mappings: it looks and registers in one hold, then
   sleeps. **`Pass`**: it holds copies off while it waits (`copy_holds`), so the next
   begins only when it has had the lock. **`Park`**: a stop ends that wait

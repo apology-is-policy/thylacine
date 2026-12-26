@@ -1564,18 +1564,18 @@ static enum fault_result demand_page_one(struct Proc *p,
     // The space stands still while a fork copies it (ARCH 6.5): a leaf put back in the
     // middle would let every thread store to a page the child has already. A faulter that
     // may not sleep is refused, as for a page-in, and one that is to die does not wait.
-    bool holds = false;
+    bool waited = false;
     spin_lock(&p->as->lock);
     if (p->as->copying) {
         if (freq.no_page_in) {
             spin_unlock(&p->as->lock);
             return FAULT_UNHANDLED_USER;
         }
-        holds = addrspace_await_copy_and_hold(p->as);
-        if (!holds) return FAULT_UNHANDLED_USER;
+        if (!addrspace_await_copy(p->as)) return FAULT_UNHANDLED_USER;
+        waited = true;
     }
     enum fault_result r = demand_page_locked(p, fi, &freq);
-    if (holds) addrspace_let_copies_locked(p->as);
+    if (waited) addrspace_rest_from_copies(p->as);
     spin_unlock(&p->as->lock);
 
     if (freq.needed)

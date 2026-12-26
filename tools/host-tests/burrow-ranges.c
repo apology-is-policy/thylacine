@@ -421,6 +421,7 @@ static void copied(struct AddrSpace *as) {
     if (c->what != FORK || space_of(as) != c->space) FAIL("a copy of another space's");
     if (as->copying != g_thread)                     FAIL("two copies of a space at once");
     if (as->copy_holds)                              FAIL("a copy runs, and copies are held off");
+    if (g_now < as->copy_rest_until)                 FAIL("a copy begins before its space has rested");
     for (struct vma_gone *g = as->leaving; g; g = g->next)
         if (g->leaving) FAIL("something leaves while the space is copied");
     look(c->space, "in a copy");
@@ -982,7 +983,10 @@ static void unmap_many_and_a_window(void) {
     look(s, "with nothing mapped");
     while (g_proc[s]->as->vma_count < 400) many(s);
     const u64 windows = g_windows;
-    for (u32 k = 0; k < 50 && g_windows == windows; k++) window(s);
+    for (u32 k = 0; k < 50 && g_windows == windows; k++) {
+        unmap_range(s, addr(WIN - 16u), addr(WIN));     // room for the longest there is
+        window(s);
+    }
     if (g_windows == windows) FAIL("no device window behind many mappings");
     unmap_range(s, WIN_LO, addr(WIN));
     look(s, "with many mappings and a window unmapped");
@@ -1096,7 +1100,7 @@ int main(int argc, char **argv) {
     snprintf(inside, sizeof(inside), ", %llu ended inside another, %llu stores in a copy, %llu waits for a copy",
              g_ended_inside, g_stores, g_copy_waits);
     printf("ok: %llu calls, %llu pauses, %llu gaps, %llu joins, %llu forks, %llu blocks forked, %llu refused, "
-           "%llu died, %llu lent, %llu windows, %llu claims refused, %llu pauses of a copy, %llu copies held off%s; longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_forks, g_blocks_forked,
-           g_refused, g_died, g_claims, g_windows, g_claims_refused, g_copy_pauses, g_holds_waited, g_alone ? "" : inside, g_longest[LEAVES], g_longest[FREED], g_longest[STRUCTS]);
+           "%llu died, %llu lent, %llu windows, %llu claims refused, %llu pauses of a copy, %llu copies held off, %llu rests%s; longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_forks, g_blocks_forked,
+           g_refused, g_died, g_claims, g_windows, g_claims_refused, g_copy_pauses, g_holds_waited, g_rests, g_alone ? "" : inside, g_longest[LEAVES], g_longest[FREED], g_longest[STRUCTS]);
     return 0;
 }

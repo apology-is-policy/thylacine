@@ -26,6 +26,7 @@
 #include <thylacine/vma.h>       // L-3: the last-reference drain lives here now
 
 #include "../arch/arm64/mmu.h"   // proc_pgtable_create / proc_pgtable_destroy
+#include "../arch/arm64/timer.h" // timer_now_ns
 #include "../mm/slub.h"          // kzalloc / kfree
 
 // B-1a' audit F4: address-space identities, for the records that outlive the
@@ -305,7 +306,7 @@ static bool copy_sleep(struct AddrSpace *as) {
 
 // Lock held. The last one wakes the forks that wait for it (copy_begin). While a copy runs there
 // are none: they wait for its end, as everybody does.
-void addrspace_let_copies_locked(struct AddrSpace *as) {
+static void copy_hold_ends(struct AddrSpace *as) {
     if (as->copy_holds == 0) extinction("a hold on copies ends that nobody has");
     if (--as->copy_holds == 0 && !as->copying) poll_waiter_list_wake(&as->copy_waiters);
 }
@@ -318,34 +319,43 @@ void addrspace_let_copies_locked(struct AddrSpace *as) {
 // likes, and the space may be another Proc's too. So a stop ends the wait, and the thread parks
 // holding nothing off (BUGGY_STOPPED_HOLDS). When it goes on it looks again.
 __attribute__((noinline))
-bool addrspace_await_copy_and_hold(struct AddrSpace *as) {
+bool addrspace_await_copy(struct AddrSpace *as) {
     struct Thread *t = current_thread();
     bool lives = true;
-    as->copy_holds++;
     while (lives && as->copying) {
         if (as->copying == t) extinction("a fork waits for its own copy");
         if (t->proc && proc_stop_requested(t->proc)) {
-            addrspace_let_copies_locked(as);
             spin_unlock(&as->lock);
             lives = proc_stop_sleeper_park(t) != SLEEP_INTR;
             spin_lock(&as->lock);
-            as->copy_holds++;
             continue;
         }
+        as->copy_holds++;
         t->stop_unwinds = true;
         lives = copy_sleep(as) || t->stop_unwound;
         t->stop_unwinds = t->stop_unwound = false;
+        copy_hold_ends(as);
     }
-    if (lives) return true;
-    addrspace_let_copies_locked(as);
-    spin_unlock(&as->lock);
-    return false;
+    if (!lives) spin_unlock(&as->lock);
+    return lives;
 }
 
-bool addrspace_await_copy(struct AddrSpace *as) {
-    if (!addrspace_await_copy_and_hold(as)) return false;
-    addrspace_let_copies_locked(as);
-    return true;
+// Many times what two faults take, and short beside a copy that somebody had to wait for. A fork
+// that waits for it is woken by the first tick after it.
+#define COPY_REST_NS ((u64)SCHED_TICK_NS / 4u)
+
+void addrspace_rest_from_copies(struct AddrSpace *as) { as->copy_rest_until = timer_now_ns() + COPY_REST_NS; }
+
+static int copy_rest_goes_on(void *arg) { (void)arg; return 0; }
+
+// Asleep until then; the lock as in copy_sleep, and the answer.
+static bool copy_sleep_until(struct AddrSpace *as, u64 until) {
+    struct Rendez r;
+    rendez_init(&r);
+    spin_unlock(&as->lock);
+    const int rc = tsleep(&r, copy_rest_goes_on, NULL, until);
+    spin_lock(&as->lock);
+    return rc != TSLEEP_INTR;
 }
 
 bool addrspace_lock_change(struct AddrSpace *as) {
@@ -387,7 +397,7 @@ bool addrspace_try_hold_copies(struct AddrSpace *as) {
 
 void addrspace_let_copies(struct AddrSpace *as) {
     spin_lock(&as->lock);
-    addrspace_let_copies_locked(as);
+    copy_hold_ends(as);
     spin_unlock(&as->lock);
 }
 
@@ -400,17 +410,24 @@ void addrspace_check_change(const struct AddrSpace *as) {
 // it is leaving, nobody holds copies off, and it maps no memory that another program
 // lent, which a child would have without being counted for it. It waits asleep for who holds them
 // off: one that only gave its CPU away could keep that thread from it, if it runs in a band
-// above. False with the lock free: refused, or the thread is to die. True with the lock held.
+// above. And it lets a thread that has waited for a copy use its page first. False with the
+// lock free: refused, or the thread is to die. True with the lock held.
 static bool copy_begin(struct AddrSpace *as) {
+    bool lives = true;
     spin_lock(&as->lock);
-    do {
+    while (lives) {
         if (burrow_leaving_finish(as)) return false;
-        if (as->copy_holds == 0) {
+        const u64 rest = as->copy_rest_until;
+        if (as->copy_holds) {
+            lives = copy_sleep(as);
+        } else if (timer_now_ns() < rest) {
+            lives = copy_sleep_until(as, rest);
+        } else {
             if (as->shared_map_pages) break;
             as->copying = current_thread();
             return true;
         }
-    } while (copy_sleep(as));
+    }
     spin_unlock(&as->lock);
     return false;
 }

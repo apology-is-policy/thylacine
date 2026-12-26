@@ -232,16 +232,20 @@ struct AddrSpace {
     // Who waits for the copy to end, and forks that wait for copy_holds to be 0. Registered
     // under lock.
     struct poll_waiter_list copy_waiters;
+
+    // No copy begins before this time (addrspace_rest_from_copies). Under lock.
+    u64            copy_rest_until;
 };
 
-_Static_assert(sizeof(struct AddrSpace) == 160,
-               "AddrSpace is 160 bytes: ref+lock (8) + pgtable_root (8) + "
+_Static_assert(sizeof(struct AddrSpace) == 168,
+               "AddrSpace is 168 bytes: ref+lock (8) + pgtable_root (8) + "
                "context_id (8) + vmas (8) + the three I-32 u32 axes + "
                "page_budget + page_peak + pgtable_pages + file_pages + "
                "guards_ever (32) + id (8) + caps_ever (8) + owners + "
                "private_rings (8) + paid_burrows (8) + family (8) + "
                "shared_maps + quiesced (8) + keyed (8) + leaving (8) + "
-               "copying (8) + copy_holds (8) + copy_waiters (16). "
+               "copying (8) + copy_holds (8) + copy_waiters (16) + "
+               "copy_rest_until (8). "
                "Growth is fine -- this assert is a drift alarm, not an ABI.");
 
 // A fork copies a space in pieces, with the lock and the CPU given away between them, and
@@ -260,11 +264,10 @@ bool addrspace_lock_change(struct AddrSpace *as);
 // begins before this thread has had the lock, unless it was stopped while it waited.
 bool addrspace_await_copy(struct AddrSpace *as);
 
-// The same, and copies stay held off if it is true. For the page fault, which ends that when its
-// page is in: a fork that is woken sooner is at the lock by then, and may take the page
-// back before the instruction has run again.
-bool addrspace_await_copy_and_hold(struct AddrSpace *as);
-void addrspace_let_copies_locked(struct AddrSpace *as);
+// Lock held, by a page fault that waited so and has its page in. The instruction that faulted
+// has still to run, and may need a second page; a fork that began at once could take the page
+// back first, every time. So the next one begins after a moment in which the thread can run.
+void addrspace_rest_from_copies(struct AddrSpace *as);
 
 // The same for a change that must be made even by a thread that is to die: no death ends the
 // wait (Thread.death_held).

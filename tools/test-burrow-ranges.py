@@ -38,9 +38,10 @@ MUTANTS=[
  ('helper-frees-what-it-took','burrow','        leaving_gap(as, NULL);\n','        struct vma_dead dead = g->dead;\n        g->dead = (struct vma_dead){ 0 };\n        leaving_gap(as, &dead);\n','siblings','has returned, and page'),
  ('help-is-forgotten','burrow','    while (gone->leaving || gone->dead.burrows || gone->dead.owed) {\n','    while (gone->leaving) {\n','siblings','are left|is not free'),
  ('fork-copies-what-leaves','addrspace','        if (burrow_leaving_finish(as)) return false;\n','','siblings','something leaves while the space is copied|two copies of a space'),
- ('copy-beside-a-copy','burrow','            if (!as->copying) return false;\n','            return false;\n','siblings','two copies of a space|a space changes while|has no end'),
+ ('copy-beside-a-copy','burrow','            if (!as->copying) return false;\n','            return false;\n','siblings','two copies of a space|a space changes while|has no end|in the child: space'),
  ('change-beside-a-copy','addrspace','    return !as->copying || addrspace_await_copy(as);\n','    return true;\n','siblings','a space changes while|in a copy|outlived the fork|two copies'),
- ('copy-while-held-off','addrspace','        if (as->copy_holds == 0) {\n','        {\n','siblings','copies are held off'),
+ ('copy-while-held-off','addrspace','        if (as->copy_holds) {\n','        if (false) {\n','siblings','copies are held off'),
+ ('copy-in-the-rest','addrspace','        } else if (timer_now_ns() < rest) {\n','        } else if (false) {\n','siblings','before its space has rested'),
  ('last-holder-is-silent','addrspace','    if (--as->copy_holds == 0 && !as->copying) poll_waiter_list_wake(&as->copy_waiters);\n','    as->copy_holds--;\n','siblings','woke no fork'),
  ('copy-shuts-for-good','addrspace','    as->copying = NULL;\n    spin_unlock(&as->lock);\n    poll','    spin_unlock(&as->lock);\n    poll','siblings','a copy has no end'),
  ('failed-fork-flags','addrspace','            if (ok) v->flags |= VMA_FLAG_COW;\n','            v->flags |= VMA_FLAG_COW;\n','siblings','a failed fork flagged'),
@@ -79,4 +80,4 @@ MUTANTS=[
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')
     p.add_argument('--only',default='',help='of the faults, those whose name matches');p.add_argument('--seeds',type=int,help='this many random runs of each kind, for a longer look')
-    burrow_host.main(p.parse_args(),'burrow-ranges',['burrow','vma','pagemap','addrspace','retain'],{'alone':(['40','alone'],13),'siblings':(['40'],16)},MUTANTS)
+    burrow_host.main(p.parse_args(),'burrow-ranges',['burrow','vma','pagemap','addrspace','retain'],{'alone':(['40','alone'],14),'siblings':(['40'],17)},MUTANTS)

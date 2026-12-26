@@ -410,8 +410,8 @@ refused fork leaves the parent as it was found but for the leaves.
 
 **A fault waits for a fork that copies the space** (2026-12-26; ARCH 6.5,
 [[sub-kernel-addrspace]]). `demand_page_one` finds `AddrSpace.copying` set under the lock it took
-to look, and sleeps until the copy has ended (`addrspace_await_copy_and_hold`). The next copy
-begins when the page is in, not before. In the middle of a copy no
+to look, and sleeps until the copy has ended (`addrspace_await_copy`). With its page in it asks for
+a rest (`addrspace_rest_from_copies`), in which no copy begins and the instruction can run. In the middle of a copy no
 mapping is flagged yet, so a fault that went on would put a writable leaf on a page the child
 has: [[spec-fork-copy]], bug 1, `ChildIsAlone`. A caught note does not cut the wait short, as
 none cuts a page-in short. A faulter that holds a counted lock is refused, as it is for a page-in,

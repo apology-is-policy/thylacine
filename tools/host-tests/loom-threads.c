@@ -115,7 +115,7 @@ struct Thread {
     pthread_t pt;
     u32 defer_depth;
     struct poll_defer_chain lock_owed;
-    bool kthread_join_active;
+    bool death_held;
 };
 static _Thread_local struct Thread t_self;
 static struct Thread *current_thread(void) { return &t_self; }
