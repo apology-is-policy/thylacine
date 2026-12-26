@@ -637,3 +637,20 @@ void test_clock_alarm_rings_the_look(void) {
     TEST_ASSERT(three, "the next alarm rings");
     TEST_ASSERT(near_ns(off3, off0 + 1000 * CNS_SEC, CHIP_NEAR_NS), "and has the next jump");
 }
+
+// The runner's: the wall clock's offset as the suite found it, and after every test the
+// chip's own time and that offset again. The clock follows the chip by whole seconds, so
+// less than two are no step.
+static u64 g_clock_off0;
+
+void test_clock_note(void) { g_clock_off0 = timer_wallclock_offset_ns_now(); }
+
+bool test_clock_release(void) {
+    bool left = rtc_skew_for_test(0) != 0;
+    if (left) (void)timer_wallclock_look();
+    if (!near_ns(timer_wallclock_offset_ns_now(), g_clock_off0, CHIP_NEAR_NS)) {
+        timer_reset_wallclock_anchor_ns(timer_now_ns() + g_clock_off0);
+        left = true;
+    }
+    return left;
+}

@@ -496,4 +496,15 @@ struct KObj_PCI *pci_irq_owner(struct KObj_IRQ *k) {
 void pci_irq_test_controller_fault(u32 node) { controller_fault(node); }
 void pci_irq_test_msix_dispatch(u32 intid) { pci_msix_dispatch(intid, NULL); }
 void pci_irq_test_dispatch(u32 intid) { pci_intx_dispatch(intid, NULL); }
+u32 pci_irq_test_release(void) {
+    u32 n = 0;
+    for (u32 i = 0; i < PCI_IRQ_MAX; i++) {
+        struct KObj_IRQ *k = endpoints[i];
+        if (!k) continue;
+        __atomic_store_n(&k->ref, 1, __ATOMIC_RELAXED);
+        kobj_irq_unref(k);
+        n++;
+    }
+    return n;
+}
 #endif
