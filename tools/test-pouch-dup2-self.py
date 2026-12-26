@@ -12,7 +12,7 @@ p.add_argument('musl', type=Path)
 p.add_argument('output', type=Path)
 p.add_argument('--cc', default='/opt/homebrew/opt/llvm/bin/clang')
 p.add_argument('--expect-failure', action='store_true')
-p.add_argument('--mutant', choices=['query', 'socket', 'legacy'])
+p.add_argument('--mutant', choices=['query', 'negative', 'high-number', 'legacy'])
 a = p.parse_args()
 r = Path(__file__).resolve().parent.parent
 source = a.musl/'src/unistd/dup2.c'
@@ -20,20 +20,20 @@ s = source.read_text()
 if a.mutant:
     old, new = {
         'query': ('long flags = __syscall1(SYS_thyla_handle_flags_get, old);', 'long flags = 0;'),
-        'socket': ('if (!pouch_sock_resolve(old))', 'if (0 && !pouch_sock_resolve(old))'),
+        'negative': ('if (old < 0) {', 'if (0) {'),
+        'high-number': ('if (old < 0) {', 'if (old < 0 || old > 0xffff) {'),
         'legacy': ('flags == -1 ? ENOSYS : (int)-flags', '(int)-flags'),
     }[a.mutant]
     assert s.count(old) == 1
     s = s.replace(old, new)
-for header in ('"syscall.h"', '"_pouch_process.h"', '"_pouch_socket.h"', '"_pouch_descriptor.h"'):
+for header in ('"syscall.h"', '"_pouch_process.h"', '"_pouch_descriptor.h"'):
     s = s.replace('#include '+header, '/* supplied by host boundary harness */')
 a.output.mkdir(parents=True, exist_ok=False)
 (a.output/'dup2-under-test.c').write_text(s)
 common = a.musl/'src/internal/_pouch_descriptor.h'
 if common.exists():
     body=common.read_text()
-    for h in ('syscall.h','_pouch_socket.h'):
-        body=body.replace('#include "'+h+'"','/* host boundary */')
+    body=body.replace('#include "syscall.h"','/* host boundary */')
     (a.output/'descriptor-under-test.h').write_text(body)
 else:
     (a.output/'descriptor-under-test.h').write_text('/* older source has no common helper */\n')

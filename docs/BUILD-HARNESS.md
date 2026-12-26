@@ -129,7 +129,7 @@ The **configurator** (§4.3) is the primary interface; the older flags are kept 
 | Flag | Effect |
 |---|---|
 | `--config <name>` | Start from the preset `configs/<name>.config` (`production` / `dev` / `everything` / `default` / `ci`, or one the wizard wrote). |
-| `--with <frag>` | Overlay a fragment from `configs/fragments/` (`ubsan`, `release`, `chunk-clade`, `chunk-go`). Repeatable. |
+| `--with <frag>` | Overlay a fragment from `configs/fragments/` (`ubsan`, `release`, `chunk-clade`, `chunk-go`, `pi`). Repeatable. `pi` is for an image that a processor without AES instructions will run. |
 | `--set KEY=VALUE` | Override one symbol (e.g. `--set DEV_ACCOUNTS=n`). Repeatable; wins over presets/fragments. |
 | `--show-config` | Resolve + print the config (and the build.sh knobs it maps to), then exit without building or writing anything; `build/.config` keeps recording the last build. |
 | `--release` / `--sanitize=ubsan` / `--no-tickless` | Legacy sugar for single symbols. KASLR and the hardening flags are not options: every image has both. |
@@ -220,6 +220,7 @@ container bundles), `/var/lib/corvus/*` (the host-minted system identity), and
 |---|---|---|
 | `THYLACINE_MKFS_PRESERVE` | `0` | `1` = **skip the populate step** and keep the existing `pool.img` as-is. **Trap:** a preserved pool keeps the *old* content and the *old* key — safe only if you did **not** rebuild the ramfs. Use it to iterate on kernel/ramfs without paying the ~minute pool populate; set it back to `0` (and re-bake) the moment a pool payload changes, or joey's fixtures go stale. |
 | `THYLACINE_MKFS_SEED` | (random) | Pin the mkfs RNG seed for a reproducible `pool.img`. The seed used is logged either way. |
+| `THYLACINE_MKFS_CIPHER` | `aegis256` | What seals the pool, for its whole life: `aegis256`, or `xchacha20-siv` for a processor without AES instructions (Pi 4, Pi 400; measured on a Pi 400, 130 MiB/s against 7 for `aegis256`). `--with pi` sets it. A preserved pool keeps the cipher it was made with; `build/pool-contents` names it. |
 | `THYLACINE_DISK_SIZE` | `16M` | Size of the secondary `disk.img`. |
 | `GOFORK` | `~/projects/go-thylacine` | Path to the Go-port toolchain fork (for `/goroot`). |
 | `CLADE_JOBS` | (nproc) | Parallelism for the `/clade` toolchain build. |

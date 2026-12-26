@@ -28,6 +28,7 @@ code:
   - tools/check-doc-tables.sh
   - tools/check-test-registry.py
   - tools/check-test-dying-slots.py
+  - tools/check-kernel-stack.py
   - tools/test-host-boundaries.sh
   - tools/stratum-src.sh
   - tools/test-stratum-src.sh
@@ -57,6 +58,32 @@ form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
 `STM_9P_MAX_FIDS` (`include/stratum/9p.h`); a difference, a missing or doubled define, or
 an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
 rather than copied).
+
+## The kernel stack check (2026-12-25)
+
+`tools/check-kernel-stack.py`, after the deferring-lock helper check: `--self-test`, then `--elf`
+over the kernel just linked, in both flavours (`KERNEL_TESTS`); a sanitizer build runs the self-test
+alone, since its frames are the sanitizer's. It stops the build when the deepest chain of a thread, an
+interrupt on top included, leaves less than 3 KiB of the 16 KiB stack (ARCH 8.12 has the method and
+the figures). `llvm-objdump` gives the frames and the direct calls; an indirect call is found by its
+source line (`llvm-symbolizer`), and what it reaches by every value the C puts into that member,
+variable or parameter, or into any element of a `static` array whose every mention is one element by
+value. What cannot be followed fails, and is not left out: an origin of another form,
+a function neither the C nor the assembly shows, unless it calls nobody (the atomic helpers, which a
+macro writes), a frame set from a register, a function the vectors call that the lists do not name. Values that only `kernel/test/` sets add nothing.
+A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
+path is resolved again once it is joined, and the end of a session ends the one that took its
+place. A row whose number no chain reaches fails: a function on the ring is then missing from it, and
+the way round ends there. A ring of calls that is gone round and is not in that table at all is
+counted too low, and nothing says so: whoever writes one adds its row.
+
+Three tables hold what a graph cannot know, a reason in each row: `ONLY` (an indirect call's
+receiver is one device), `NEVER` (what is not reached below a function: a walk closes no
+connection), `HELD` (the reference dropped there is not the last). A row that keeps nothing out
+fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
+small kernel of its own, with sums worked out by hand.
+
+It needs `llvm-objdump` and `llvm-symbolizer` (`LLVM_PREFIX`) and the `-g` that every kernel build has.
 
 ## The WebKit number check (2026-12-25)
 
@@ -645,7 +672,8 @@ two hand lists it replaced (round 1 F4) would have let a new checker join no
 build. `tools/test-host-boundaries.sh` runs every checker clean and under each
 mutant it declares (50 legs in 35 s when it landed), deriving the set the same way
 and the mutants from each driver's `--help`; a checker that declares no mutant
-fails it. A `--logs` driver runs its own `--mutants` as one leg, and one with no
+fails it. A long list of mutants is several jobs of the eight that run at once, so that
+one checker does not decide by itself how long the gate takes. A `--logs` driver runs its own `--mutants` as one leg, and one with no
 mutant flag must run them every time: it prints a PASS line per case, the control
 included, so a clean log with fewer than two fails it. A planted `VIV_NATIVE_CEILING` 132 stops the build at the check,
 naming the pin. Moving patch 0057's getppid number stops it there too, since
@@ -700,6 +728,17 @@ host `stratumd` is started on a temp socket, `stratum-fs write` writes each
 corpus file through the audited 9P client, stratumd is stopped. No
 Stratum-side code exists for it, so the bake exercises the same Twrite /
 Tlcreate paths the guest does.
+
+**The image names the pool's cipher.** A pool is sealed with one cipher for its
+whole life, and `stratum-mkfs` left to itself picks the one that suits the
+processor it runs on, which is the build machine's. `MKFS_CIPHER`
+(`THYLACINE_MKFS_CIPHER`) is therefore always passed as `--cipher`: `aegis256`
+in every preset, `xchacha20-siv` from the `pi` fragment, for a processor without
+AES instructions. `auto` is no value of the symbol. `cipher=` in
+`build/pool-contents` and the ledger's line say what a pool was made with; under
+`THYLACINE_MKFS_PRESERVE=1` the pool keeps its cipher whatever the symbol says.
+The option needs a Stratum that has it: an older `stratum-mkfs` refuses the
+argument and the bake stops there.
 
 **The bake stamps `PRINCIPAL_SYSTEM` ownership (A-3, the no-brick pass).** So
 the boot chain owns its own tree once dev9p enforces per-file rwx (A-3b), the

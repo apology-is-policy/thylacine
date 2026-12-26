@@ -59,11 +59,18 @@ if [[ ${#drivers[@]} -eq 0 ]]; then
     exit 1
 fi
 
-# One driver's legs, sequentially, into $OUT/<name>/<leg>; one result line each.
+# What a driver takes: its usage, on one line.
+usage_of() { COLUMNS=10000 python3 "$REPO_ROOT/tools/test-$1.py" --help | head -n 1; }
+
+# The mutants a usage line declares, by name; a driver taking --logs runs its own.
+mutants_in() { [[ "$1" == *"--logs "* ]] || printf '%s\n' "$1" | sed -n 's/.*--mutant {\([^}]*\)}.*/\1/p' | tr ',' ' '; }
+
+# One driver's legs, sequentially, into $OUT/<name>/<leg>; one result line each. Of a
+# driver with a list of mutants, `piece` legs from leg number `from` on, clean being 0.
 run_driver() {
-    local name="$1" drv="$REPO_ROOT/tools/test-$1.py" usage mutants leg rc
-    local pre=()
-    usage="$(COLUMNS=10000 python3 "$drv" --help | head -n 1)"
+    local name="$1" from="$2" piece="$3" drv="$REPO_ROOT/tools/test-$1.py" usage mutants leg rc
+    local pre=() legs
+    usage="$(cat "$OUT/$name.usage")"
     if [[ "$usage" == *"--logs "* ]]; then
         local base=(--logs "$OUT/$name/clean")
         [[ "$usage" == *"--sanitize"* ]] && base+=(--sanitize)
@@ -94,13 +101,14 @@ run_driver() {
         fi
         pre=("$MUSL")
     fi
-    mutants="$(printf '%s\n' "$usage" | sed -n 's/.*--mutant {\([^}]*\)}.*/\1/p' | tr ',' ' ')"
+    mutants="$(mutants_in "$usage")"
     if [[ -z "$mutants" ]]; then
         echo "FAIL $name: declares no --mutant, so nothing proves it can refuse"
         return
     fi
     mkdir -p "$OUT/$name"
-    for leg in clean $mutants; do
+    legs=(clean $mutants)
+    for leg in "${legs[@]:$from:$piece}"; do
         local args=("${pre[@]}" "$OUT/$name/$leg" --cc "$LLVM_PREFIX/bin/clang")
         [[ "$leg" == clean ]] || args+=(--mutant "$leg")
         rc=0
@@ -119,18 +127,33 @@ run_driver() {
 # fixture's own run timeout, so more drivers at once buy nothing and turn the gate red.
 jobs_max=8
 pids=()
+room() { while [[ "$(jobs -rp | wc -l)" -ge "$jobs_max" ]]; do sleep 0.2; done; }
 for name in "${drivers[@]}"; do
-    while [[ "$(jobs -rp | wc -l)" -ge "$jobs_max" ]]; do sleep 0.2; done
-    run_driver "$name" > "$OUT/$name.result" 2>&1 &
-    pids+=("$!")
+    room
+    usage_of "$name" > "$OUT/$name.usage" 2>&1 &
+done
+wait
+# A driver with many mutants is several jobs: the longest list, run in one line, would
+# decide by itself how long the gate takes.
+piece=20
+for name in "${drivers[@]}"; do
+    count=($(mutants_in "$(cat "$OUT/$name.usage")"))
+    for ((from = 0; from <= ${#count[@]}; from += piece)); do
+        room
+        run_driver "$name" "$from" "$piece" > "$OUT/$name.$from.result" 2>&1 &
+        pids+=("$!")
+    done
 done
 for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
 
 legs=0; failed=0
 for name in "${drivers[@]}"; do
-    cat "$OUT/$name.result"
-    legs=$((legs + $(/usr/bin/grep -c '^PASS \|^FAIL ' "$OUT/$name.result" || true)))
-    failed=$((failed + $(/usr/bin/grep -c '^FAIL ' "$OUT/$name.result" || true)))
+    count=($(mutants_in "$(cat "$OUT/$name.usage")"))
+    for ((from = 0; from <= ${#count[@]}; from += piece)); do
+        cat "$OUT/$name.$from.result"
+        legs=$((legs + $(/usr/bin/grep -c '^PASS \|^FAIL ' "$OUT/$name.$from.result" || true)))
+        failed=$((failed + $(/usr/bin/grep -c '^FAIL ' "$OUT/$name.$from.result" || true)))
+    done
 done
 [[ $failed -eq 0 ]] || fail=1
 echo "host-boundaries: ${#drivers[@]} checkers, $legs legs, $failed failed"

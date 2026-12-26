@@ -473,7 +473,7 @@ void test_spawn_env_refusals(void) {
 
 // What a spawn and an exec keep while they look their program up, each by the smallest
 // budget that serves it: 64 KiB of arguments, 32 KiB of environment, the directory, its
-// landed name and the program's joined to it.
+// landed name and the program's joined to it; an exec's path and that joined to its own.
 enum { SC_SPAWN, SC_EXEC, SC_LINUX, SC_CALLS };
 static struct { struct Proc *p; u64 va, away; u32 least[SC_CALLS], left, sound; s64 last[SC_CALLS], odd[3]; bool in; } g_sc;
 #define SC_ARGV  0u
@@ -571,8 +571,8 @@ void test_spawn_env_copies_are_counted_on_the_proc(void) {
     for (u32 k = 0; k < SC_CALLS; k++)
         TEST_EXPECT_EQ(g_sc.last[k], -(s64)T_E_NOENT, "served, each call finds no such program");
     TEST_EXPECT_EQ(g_sc.least[SC_SPAWN], 16u + 8u + 3u, "a spawn's: arguments, environment, three names");
-    TEST_EXPECT_EQ(g_sc.least[SC_EXEC], 16u, "an exec's arguments");
-    TEST_EXPECT_EQ(g_sc.least[SC_LINUX], 16u + 8u, "Linux's, and its environment");
+    TEST_EXPECT_EQ(g_sc.least[SC_EXEC], 16u + 2u, "an exec's: arguments, two paths");
+    TEST_EXPECT_EQ(g_sc.least[SC_LINUX], 16u + 8u + 2u, "Linux's, and its environment");
     TEST_EXPECT_EQ(g_sc.sound + SC_CALLS, g_sc.least[0] + g_sc.least[1] + g_sc.least[2],
                    "and each is refused below that");
     TEST_EXPECT_EQ(g_sc.odd[0], -(s64)T_E_FAULT, "records that cannot be read");

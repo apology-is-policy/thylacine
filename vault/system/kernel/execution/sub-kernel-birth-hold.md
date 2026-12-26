@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/DEBUG-FS-DESIGN.md section 5f", "docs/DELVE-PORT-DESIGN.md section 8c-4"]
 created: 2026-09-29
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -141,7 +141,8 @@ launcher. The cost is that the spawner waits while its child loads.
 A held child's thunk calls `userland_enter_held` where every other spawn calls
 `userland_enter`. Both build the same frame (since thread-model C7, when
 `userland_enter` stopped returning to EL0 straight from registers): an exception frame
-carved below the thunk's stack, zeroed, with three fields written: the return address is
+at the top of the kernel stack, over the thunk's frames, zeroed, with three fields written:
+the return address is
 the image's entry, the saved processor state is EL0 with interrupts clear, and
 the EL0 stack pointer is the user stack. That is the frame the first
 instruction would have been interrupted with. It then masks and runs the

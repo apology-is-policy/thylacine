@@ -194,9 +194,10 @@ TCB; the drivers under it are not. Responsibilities:
 - **Supervision**: a crashed driver is restarted per its manifest policy; the
   service file blinks. Bounded restart (back-off + a give-up threshold) so a
   crash-looping driver does not spin. Built for a driver's bring-up, for the
-  compositor, and for a standing driver that serves no name; a named service
-  that dies after `READY` is named in the log and stays dead, since its clients'
-  mounts died with it.
+  compositor, and for a standing driver that serves no name or whose manifest
+  says `clients = reopen` (section 6); any other named service that dies after
+  `READY` is named in the log and stays dead, since its clients' mounts died
+  with it.
 - **Lifecycle (persistent vs transient)**: a manifest's `lifecycle` declares
   whether the warden leaves a brought-up driver *resident*. A `persistent`
   service (e.g. `netd`) signals `READY` and the warden leaves it running past the
@@ -254,6 +255,7 @@ driver "rp1-eth" {
     serves    = "/dev/net/%instance"
     restart   = on-crash          # supervisor policy (section 5)
     lifecycle = persistent        # standing service; default: transient (section 5)
+    clients   = reopen            # started again when it dies; default: lost
     caps      = ["csprng"]        # optional; fork-grantable caps conferred by name
     sig       = "<ed25519 over the package>"       # optional; drives section 9
 }
@@ -264,7 +266,12 @@ resources, so a manifest cannot widen a driver's reach beyond its device. That
 intersection is the auditable-grant property (I-34) in one line. `lifecycle`
 (optional, default `transient`) declares whether the warden leaves the driver
 resident on `READY` — `persistent` for a standing service like `netd`, `transient`
-for a one-shot/demo the warden tears down (§5). `caps` (optional, default none;
+for a one-shot/demo the warden tears down (§5). `clients` (optional, default
+`lost`) says what becomes of those who mounted the driver's name when it dies:
+with `reopen` the next path that crosses such a mount opens the name again
+(NET-SUPERVISION-DESIGN.md), so the warden starts the driver again. It is for a
+service that others only mount; whoever holds a connection of its own to it has
+to connect again by itself. `caps` (optional, default none;
 added at H-4b-1) names the fork-grantable capabilities the warden confers on the
 driver beyond `CAP_HW_CREATE` — `csprng` (`CAP_CSPRNG_READ`, for a
 driver that must mint unguessable tokens: tapestryd's one-shot placement claims,

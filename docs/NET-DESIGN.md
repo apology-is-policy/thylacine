@@ -591,6 +591,12 @@ Interface configuration is `ctl` writes on `/net/ipifc/N/`, the Plan 9 idiom:
 - `bind ether <devpath>` — bind the interface to the NIC.
 - `unbind`, `remove ip` — teardown.
 
+The interface is the whole machine's, so its `ctl` is the one file of `/net` that the
+namespace does not govern alone: mode 0644, owned by the system. Anyone who can name it
+reads it, the system writes it (and who holds the capability to write any file, as
+`imperium` lends it). Until 2026-12-25 it was 0666, and any program could take the
+address from everybody. (Vote 224.)
+
 Two config sources, both native libthyla-rs tools:
 
 - **`ipconfig`** — applies static config (from a config file or argv) by
@@ -1339,8 +1345,11 @@ client); net-4..net-8 complete the surface.
   shared-netd design does not preclude adding a per-territory mode behind a
   `nic_router`-style mux. Not v1.0.
 - **IPv6 hardening, IL, raw `/net/ether0`** — smoltcp provides IPv6; the net arc
-  proves IPv4 first. Until then `/net/dns` has no `aaaa` answers, and Pouch's
-  `getaddrinfo` says `EAI_NODATA` to `AF_INET6` without asking. IL is a deliberate non-port (§3.1). A raw frame file is a
+  proves IPv4 first. Until then `/net/dns` has no `aaaa` answers, Pouch's
+  `getaddrinfo` says `EAI_NODATA` to `AF_INET6` without asking, and OpenSSL is built
+  without IPv6 (`OPENSSL_DEFINES` in tools/build.sh, vote 228): that switch goes with the
+  first AF_INET6 socket, and upstream's test of a datagram BIO then covers both. IL is a
+  deliberate non-port (§3.1). A raw frame file is a
   netd `/net/ether0` (§13), exposed only if a use case appears.
 - **`epoll`-shaped readiness** — out at v1.0 (ARCH §11.5); `poll`/`select`
   (§12.2) + Loom (§12.1) are the v1.0 readiness surfaces.

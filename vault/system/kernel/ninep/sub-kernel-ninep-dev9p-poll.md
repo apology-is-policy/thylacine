@@ -136,7 +136,9 @@ the poller looks, so the woken poller samples again.
   EVERY distinct client with a read out — a non-terminal arm or a live
   snapshot — onto an intrusive list threaded through the clients
   themselves (`poll_next`, `poll_listed`; one kthread, so one entry per
-  client and no cap), taking a session ref on each (`poll_pin`, NULL for a
+  client and no cap), beside every attached session whose server waits for a
+  reader (`p9_attached_each_starved`, looked at only while
+  `srvconn_any_starved`; [[sub-kernel-srvconn]]), taking a session ref on each (`poll_pin`, NULL for a
   test client with no attach session). It pumps each once with
   `p9_client_reader_pump_ready`, which reads only over a ready stream and
   only what is waiting (`recv_now`): no server -- pipe-served sessions are
@@ -151,8 +153,13 @@ the poller looks, so the woken poller samples again.
 - The park's condition, read under the rendez lock: the KICK generation has
   moved since the cycle sampled it (before Phase 1), or a hook flagged.
   Every change to the reads out kicks -- a generation bump, then a wake --
-  at an arm sent or answered, a snapshot sent or released, and an arm
-  cancelled at close. The kthread holds a ref and a hook on every listed
+  at an arm sent or answered, a snapshot sent or released, an arm
+  cancelled at close, and a server's starved mark put up
+  (`dev9p_poll_kick` is the bell given to `srvconn_set_starved_bell`). Its
+  fall kicks nobody: a client listed for its server alone
+  (`poll_for_server`) whose mark no longer stands once the hook is in place
+  ends the pass instead of the park. Checked before the hook, a caller could
+  empty the ring and leave in between, and the thread would keep the session. The kthread holds a ref and a hook on every listed
   client across the park, so a read that leaves must end it, or both
   outlive the reads that named the client. With a non-terminal arm linked
   the park is bounded by the 20 ms collector sweep (`DEV9P_POLL_GC_NS`): a
@@ -223,6 +230,9 @@ Lock order (verified acyclic, documented at the file head):
 g_lock), `c->lock → rendez` (a completion's wake — leaf). No completion takes
 g_lock, so the edge from g_lock to c->lock cannot close a cycle. The registry
 lock is never held across a wakeup, a pump, a snapshot submit or an unref.
+The starved sessions are collected after `dpl_unlock`, under the session
+registry's lock, each with a reference from `attached_tryref`; the one unref
+made there is never the last, the list's own pin holds another.
 Memory ordering: a snapshot's ANSWERED is a RELEASE store the settle's cond
 ACQUIRE-loads under the rendez lock; `terminal` and `live` are RELEASE/ACQUIRE
 pairs; the kick generation is a RELEASE bump before the wakeup and an
@@ -342,7 +352,11 @@ the assert that names the rule — and `reads_every_client` (seventeen
 sessions with an arm held on each; the oldest, which the old 16-client cap
 never reached, is answered and its poller wakes; the newest answers first
 as a control). A test that appends a reply to the loopback by hand walks its
-readiness list, as a real arrival does, or the kthread never reads it. The live path: the joey net-6b boot probe,
+readiness list, as a real arrival does, or the kthread never reads it.
+A starved session's own tests are in `test_9p_srvconn_transport.c`;
+`emptied_session_is_let_go` holds the kthread between its read and its hook
+(`DEV9P_POLL_HOOK_HOLD`) while the last user closes, for a close at any other
+moment wakes it by the Tclunk it pushes. The live path: the joey net-6b boot probe,
 `netd: net-6b ready E2E PASS`, the pty-probe's ready wire, viv-pheno-probe
 L113 (a ready socket at timeout 0), and [[gate-smp]].
 

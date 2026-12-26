@@ -7,7 +7,7 @@
 #   descriptor-ops  FLAGS_SET / DUP_TO through Pouch and libt: bad flags and
 #                   narrowed indices refused, rights never widened, a full
 #                   table, spawn and native exec consuming close-on-exec,
-#                   sockets refused.            Ends "OPS-END tests=N filled=M".
+#                   a socket as a file.         Ends "OPS-END tests=N filled=M".
 #   dup2-self       dup2(fd, fd) validates without changing the flag.
 #                                               Ends "DUP2-END tests=N filled=M".
 #   handle-query    FLAGS_GET: ranges, a transfer-only handle, a full table.

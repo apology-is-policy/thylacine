@@ -41,7 +41,9 @@ answer); `/net/ipifc/0/{ctl,status,local}` + `/net/ndb` are the
 interface-config views; `/net/summary` is the rollup. Modes: dirs 0555,
 control/data files 0666, introspection 0444, all SYSTEM-owned — the
 namespace is the firewall (I-1/I-28), not file modes; "anyone who can
-name /net can dial" is intended. `FK_LISTEN` reports FILE_RW (**#239**:
+name /net can dial" is intended. `/net/ipifc/0/ctl` alone is 0644 (vote 224): it
+changes the network of everybody, so the system writes it and the rest read it. The
+kernel holds an open to the mode; netd does not ask who wrote. `FK_LISTEN` reports FILE_RW (**#239**:
 the accept opens `listen` ORDWR because its fid is REBOUND onto the
 accepted connection's rw ctl; an RO mode fails the kernel's A-3
 perm_check before the Tlopen ever arrives — latent until the first
@@ -170,6 +172,15 @@ WEFT_READY_RX readiness-seq bump on real delivery — deferring like a
 byte read when empty.
 
 ## Mechanism
+
+**Who is connected.** netd serves 8 connections (`MAX_CONNS`). In practice one is in use, the
+kernel's for the mount at `/net`, and any program may open `/srv/net` beside it. Peers other than
+the system (`t_srv_peer`; one whom the kernel does not name, or who is gone, is none) may have 7
+(`Clients::take`): the mount's session is opened again when netd is a new one, and would find them
+all taken. While that place is free the listener is asked, so that nobody waits in front of the
+system in a queue that does not move; a program that finds only that place is let go at once.
+With all 8 taken the listener is not asked, and whoever comes waits. Host test:
+`the_systems_place_is_not_a_programs`; in a guest `net-again`.
 
 **qid encoding.** Static nodes occupy `[0, 19)`; a connection node is
 `CONN_FLAG(bit 40) | proto<<32 | N<<8 | filekind` — one stable qid per
@@ -426,7 +437,7 @@ construction. Three obligations a concurrency lift must re-establish
   network, which mean the network and everybody on it: no panic, but a machine nobody can
   answer. What packets could end the stack otherwise is patched in the crate
   (NET-DESIGN 14). Until 2026-12-25 `add 224.0.0.1 24` written to `/net/ipifc/0/ctl`, which
-  anyone may write, ended netd.
+  anyone could write then, ended netd.
 - **A count that is full stays full** (`opened` of each protocol): the device's programs are
   built with overflow checks, so the conversation after the 2^32nd ended netd.
 - **The security trio** on every Rgetattr (A-3 X-search compatibility).

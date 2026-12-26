@@ -1146,9 +1146,9 @@ Spec action ↔ impl mapping:
 | `Register` | `kernel/poll.c::poll_scan_one` (first scan); `kernel/pipe.c::devpipe_poll`; `kernel/srvconn.c::srvconn_poll` (BOTH endpoints, selected by its `client` argument); `kernel/devsrv.c::svc_listener_poll` + `devsrv_poll` + `srv_handle_poll` | `dev->poll(spoor, events, pw)` for KObj_Spoor; `srv_handle_poll(obj, events, pw)` for KObj_Srv. Each installs the hook AND samples readiness in one locked step under the object's lock(s) (`r->lock` for pipe; `c2s.lock` + `s2c.lock` for SrvConn; `g_srv_registry.lock` for SrvService). |
 | `EvaluateFirst` | `kernel/poll.c::sys_poll_for_proc` (the verdict after `poll_collect`) | Return on `ready_count > 0`, or on `poll_expired` -- the clock: always at timeout 0, else `now >= deadline`. |
 | `TSleepCommit` | `kernel/poll.c::sys_poll_for_proc` (the `tsleep` on the poller's private rendez with `poll_cond_any_flagged`) | The flag scan + the sleep transition are atomic under the rendez lock; a set flag beats the deadline (tsleep.tla). |
-| `Rearm` | `kernel/poll.c::poll_unhook_all` | `poll_waiter_list_unregister` every hook, THEN `handle_put` every retained ref (the RW-2 2C-F1 order), then clear each `pw->ready` -- unlisted, so no producer can race the clear. |
+| `Rearm` | `kernel/poll.c::poll_sweep`, at the end of every `poll_pass` | `poll_waiter_list_unregister` every hook; the pass's slots, `ready` flags included, are gone with its frame, and `sys_poll_for_proc_spoors` THEN does a `handle_put` of every ref (the RW-2 2C-F1 order). The next pass begins with clear hooks. |
 | `LoopCheck` / `ParkDeath` / `StopResume` | `kernel/poll.c::sys_poll_for_proc` (the loop's `thread_die_pending` + `proc_stop_requested` -> `proc_stop_sleeper_park`) | With every hook off. `SLEEP_INTR` from the park is `ParkDeath`. |
-| `Resample` / `FinalSample` | `kernel/poll.c::sys_poll_for_proc` (the re-registering `poll_scan_one(..., expired ? NULL : &waiters[i], &held[i], &snaps[i])` loop) | The first scan's install-and-sample again, and a fresh snapshot per remote fd. A pass that begins past the deadline -- timeout 0, or the pass after the park timed out -- passes a NULL hook (`ScanHooks`: sample-only). |
+| `Resample` / `FinalSample` | `kernel/poll.c::poll_pass` (the re-registering `poll_scan_one(..., expired ? NULL : &e->waiter, &e->snap)` loop), over what `poll_resolve_one` resolved for this pass | The first scan's install-and-sample again, and a fresh snapshot per remote fd. A pass that begins past the deadline -- timeout 0, or the pass after the park timed out -- passes a NULL hook (`ScanHooks`: sample-only). |
 | `Die` / `StopRequest` waking a sleeper | `kernel/proc.c::proc_group_terminate`'s cascade; `proc_stop_wake_sleepers_locked` | Wake the private rendez; tsleep re-loops through `TSleepCommit`. |
 | `NotePost` (ARCH 8.8.3) | `kernel/notes.c::notes_post` arms the caught latch (`notes_arm_caught_note_locked`); `kernel/proc.c::proc_caught_note_wake` wakes each thread's `rendez_blocked_on` except its `debug_rendez` | The wake re-loops tsleep exactly as `Die`'s does. The stop parks are skipped, so both ride the note out. |
 | `TSleepCommit`'s caught branch | `kernel/sched.c::tsleep_common`'s caught arm (`caught_ok && !cond && thread_caught_note_unwinds`), reached through poll's `tsleep_noteintr` | Last in tsleep's order, after the die-check. `TSLEEP_NOTEINTR` goes straight to the sweep and returns `-T_E_INTR`: the thread holds the note's claim, so it never parks again in the call. |
@@ -1156,13 +1156,13 @@ Spec action ↔ impl mapping:
 | `EvaluateWake` | `kernel/poll.c::sys_poll_for_proc` (the same verdict, on every pass after a park) | Every tsleep return goes round (a flag is a hint; TIMEDOUT may be the retry timer's): unhook, die/stop checks, scan, settle, collect, then ready -> return, `poll_expired` -> return 0, else count a re-sleep (`g_poll_resleeps`), `sched_yield_hint`, arm and park again. (The noise backstop this row used to name is gone with the preemption point, ARCH 8.12.) |
 | `SnapshotAnswer(f)` | the send: `poll_scan_one` -> `Dev.poll_snapshot` (`kernel/dev9p_poll.c::dev9p_poll_snapshot`); the answer: `dev9p_poll_snap_complete` (under `c->lock`, from the kthread's demux) | The answer writes the poller's `struct poll_snap` slot, stores `POLL_SNAP_ANSWERED` (RELEASE), and wakes the poller's rendez. `MayDecide` is `kernel/poll.c::poll_settle` (+ `poll_cond_settled`): no SENT or UNSENT slot; `poll_collect` then releases every snapshot (the `c->lock` barrier) before it reads one. |
 | `Arm` | `kernel/poll.c::poll_arm_remote` -> `Dev.poll_arm` (`kernel/dev9p_poll.c::dev9p_poll_arm`) | Only when the call will park, after the verdict: the hook on the poll-state's list FIRST, then an arm on the wire (a covering one reused, else a union arm, linked only once its submit returned 0). Returns 0 when a shortage, a dead session or no memory left the fd uncovered. |
-| `SettleDeath` | `kernel/poll.c::poll_settle` returns -1 on `TSLEEP_INTR` | The caller goes to the sweep, which releases every snapshot still out (`poll_release_snaps`, the Tflush) before `poll_unhook_all` drops the refs. |
+| `SettleDeath` | `kernel/poll.c::poll_settle` returns -1 on `TSLEEP_INTR` | The pass goes to its sweep, which releases every snapshot still out (`poll_release_snaps`, the Tflush); the refs are dropped after the pass. |
 | `RetryWake` | `kernel/poll.c::sys_poll_for_proc`: a park `poll_arm_remote` did not cover sleeps to `min(deadline, now + POLL_ARM_RETRY_NS)` (10 ms), counted in `g_poll_arm_retries` | On TIMEDOUT the clock decides: before the call's deadline the loop goes round like any wake (`retry_is_timeout`'s obligation). |
 | `MakeReady(f)` | devpipe: `kernel/pipe.c::devpipe_close` + `devpipe_read` (drain) + `devpipe_write` (append). srvconn: EVERY ring mutation and the teardown — `srvconn_client_send` / `_send_frame` / `_send_blocking` (c2s fill), `srvconn_server_send` / `_send_blocking` (s2c fill), `srvconn_client_recv` (s2c drain), `srvconn_server_recv` / `_recv_blocking` (c2s drain), `srvconn_io_nonblock` (all four), `srvconn_teardown`. devsrv listener: `kernel/devsrv.c::srv_conn_open_for_proc` (push) + `srv_proc_exit_notify` (tombstone) + `srv_registry_reset`. | Every readiness site calls `poll_waiter_list_wake` AFTER releasing the object lock it mutated under. For a SrvConn the one list carries four edges for two endpoints, so each walk is `MakeReady` for some pollers and `OtherEvent` for the rest. |
 | `OtherEvent(f)` | the same walks, seen from a poller that asked about something else | Until 2026-09-21 only the c2s-fill edge and the teardown walked the SrvConn list: a client poller was never woken by its reply, and a nonblocking server polling POLLOUT was never woken by a blocking client drain. |
 | `Retract(f)` | any competing consumer: a second reader of the pipe / the connection | No walk. |
 | `Timeout` | `kernel/sched.c::tsleep` deadline (landed, P5-tsleep) | poll's timeout IS a `tsleep` deadline. |
-| `NoStaleHook` / `NoSnapshotOutlivesCall` (the sweep) | `kernel/poll.c::sys_poll_for_proc` (the `unregister_and_return:` label -> `poll_release_snaps`, then `poll_unhook_all`) | Every exit path goes through the sweep; it is idempotent over a pass that already released and unhooked. |
+| `NoStaleHook` / `NoSnapshotOutlivesCall` (the sweep) | `kernel/poll.c::poll_pass` (the `sweep:` label -> `poll_sweep`: `poll_release_snaps`, then every hook off its list) | Every way out of a pass goes through the sweep, for the slots stand in its frame; the release is idempotent over a pass that already did it. |
 | the fourteen `BUGGY_*` | (none) | The disciplines the impl upholds: register-then-observe in every `.poll`; a walk at every readiness site; the unconditional sweep; clear-THEN-sample (a hook goes back on clear); sleep again on an empty re-sample; the loop's own die-check and stop park; and, from NP-4, settle every snapshot before deciding, abandon every unanswered one at the sweep, bound a park any arm failed to cover by the retry timer, and never take that timer's expiry for the call's timeout; and, from ARCH 8.8.3, ask for a caught note in every pass that found nothing, after the readiness and before the deadline. |
 
 cfgs run with `-deadlock`; `poll.tla`'s `Done` self-loop keeps a
@@ -2256,7 +2256,7 @@ The kernel half (NP-4c; `kernel/dev9p_poll.c` unless noted):
 | `KthreadWalk` | `dev9p_poll_service_once` Phase 2 | `poll_waiter_list_wake` on a terminal arm's list, in process context, then the free. |
 | `GcArm` | `dev9p_poll_service_once` Phase 1 | A non-terminal arm with an empty hook list is unlinked AND flushed under `g_dev9p_poll_lock` (`net_poll_teardown`'s `BUGGY_SPLIT_GC`), freed in Phase 2b. |
 | `GcSnapshot` | none | Snapshots live on their own list (`g_dev9p_poll_snaps`), which the collector never walks for teardown (`gc_snapshot`); the kthread only pumps their clients. The poller releases each. |
-| `Rearm` | `kernel/poll.c::poll_unhook_all` | As in `poll.tla`. |
+| `Rearm` | `kernel/poll.c::poll_sweep` | As in `poll.tla`. |
 
 The poll core's side of the settle -- where it sits in the loop, the death
 unwind, the snapshot's lifetime -- is `poll.tla`'s. Tests: `dev9p.poll_*` in
@@ -4434,3 +4434,55 @@ give the counts they had before it (7,429 / 63,356 and 606,053 / 5,808,370).
 
 `hypha_mixed` and `mycelium_loops_form` are red on purpose and are no bugs: each
 proves that the clean cfgs reach the state their model exists for.
+
+## srv_again.tla -- a mount finds its service again (operator vote 226, model-first, 2026-12-25)
+
+`docs/NET-SUPERVISION-DESIGN.md` sections 4 and 7, I-9. The record that all
+sessions made from one opened `/srv` name share: `next`, `busy`, the waiters.
+One action is one critical section under its lock; the handshake lies between
+two of them.
+
+| action | binds to |
+|---|---|
+| `TakesNext` | `kernel/9p_attach.c::again_next`: the newest session's root, if its server is there |
+| `Sleeps` | `p9_attached_again`: on the list first, then `busy` under the lock, then `tsleep_noteintr` |
+| `Elect` | the same look with `busy` clear: it sets it. With no post of the name `devsrv_open_again` answers at once, which the model folds into the look |
+| `ShakeOk`, `ShakeFails`, `ShakeLimit` | `again_open`: one way out, which sets `next` or counts a time limit, clears `busy` and wakes the list |
+| `Stop`, `Resume` | a debugger's or a job's stop on the walker's Proc and its end; neither is owed |
+| `GivesUp` | `client_stop_gives_up`: a stop ends the opener's handshake at its first sleep, in Tversion's exchange or in `client_debug_stop_park`; `again_open` goes its one way out, and `proc_stop_sleeper_park` is `parked` |
+| `Killed` | a death or a caught note, in the wait (`TSLEEP_INTR`, `TSLEEP_NOTEINTR`) or in the handshake, which returns through the same way out |
+| `Post`, `Dies`, `Breaks` | the service posted; its poster dead; one connection broken while the server lives (`p9_client_is_gone`) |
+
+The mount table is not in it. `mount_source_replace` is an unmount and a mount
+of each entry in one hold of `ns_lock`, with `mount`'s own cycle check, so what
+it reaches `territory.tla`'s two actions reach.
+
+Gate: `specs/check-srv-again.sh`. Clean counts (distinct / generated):
+- `srv_again`: 243,583 / 982,024, two stops, with `Ends`
+- `srv_again_four`: 1,695,211 / 6,853,139, one stop, safety alone
+
+## srv_drain.tla -- a server's answers are always read (docs/SRV-DRAIN-DESIGN.md, 2026-12-23)
+
+I-9, I-29. A server that waits for room in a connection the kernel's 9P client
+reads marks it and rings the poll pump thread, which reads for it while nobody
+else does. Written with the code; `loom_role.tla` stays the model of the
+role's handoff.
+
+| action | binds to |
+|---|---|
+| `STake`, `SWrite` | `srvconn_server_send_blocking`: `chan_produce`, one piece at a time |
+| `SAsk`, `SWalk1` | `chan_mark_starved`: under `ch->lock`, over a full ring, the mark and the count; then the bell |
+| `Fell` | `chan_ring_read`: the last byte takes the mark down (`chan_unmark_locked`), as `srvconn_teardown` does (`Destroy`) |
+| `SWake`, `SIntr` | `tsleep_noteintr` on `wrendez`: room or eof; a note or a death |
+| `THook` | `dev9p_poll_service_once` samples `g_dev9p_poll_gen` (`lflag` is "the generation moved") |
+| `TLook` | `dev9p_poll_collect_clients` -> `p9_attached_each_starved`: `attached_tryref` under the registry's lock |
+| `TPump`, `THookC`, `TPark`, `TRelease` | `p9_client_reader_pump_ready`, `p9_client_reader_hook`, `dev9p_poll_park_cond`, `dev9p_poll_release_clients`; after the hook, whether the mark still stands |
+| `SubmitSync`, `Elect`, `ReadOne`, `HandOff`, `Kill` | `client_wait`, its reader loop, `client_handoff_reader_locked`, the death arm with its Tflush |
+| `Doom`, `Destroy` | the last `p9_attached_unref`; `attached_destroy_inner` (off the registry, then hung up) |
+| `Unasked`, `Link` | frames behind the Rattach; `attached_ctl_link` in `p9_attached_create` |
+| `Close`, `Latch` | `srvconn_teardown`: `SRVCONN_STATE_TORN` first, then the eofs and the mark under the rings' locks |
+| `CallerDies`, `ThreadDies` | `client_mark_dead_locked` over a malformed frame or an EOF, with the transport's hangup |
+
+Gate: `specs/check-srv-drain.sh` (`-workers 1`). Clean counts (distinct):
+`srv_drain` 4,112,980; `srv_drain_liveness` 360,382. The eleven buggy cfgs each fire
+the property their note names.
