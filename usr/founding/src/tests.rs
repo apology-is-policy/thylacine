@@ -113,14 +113,18 @@ impl Machine for Fake {
     }
 }
 
-const GOOD: [Key; 6] = [
+const GOOD: [Key; 7] = [
     Text("ada"),
     Text("a pass phrase"),
     Text("a pass phrase"),
     Text(""),
+    Text(""),
     Right,
     Right,
 ];
+/// Where GOOD has no second key, and how many answers come before the first word.
+const KEY: usize = 3;
+const SHOWN: usize = 5;
 
 fn with(at: usize, instead: &[Key]) -> Vec<Key> {
     let mut keys = GOOD.to_vec();
@@ -143,13 +147,18 @@ fn a_founding() {
         step(&m.requests[0]),
         Some(Step::Begin {
             user: b"ada",
-            passphrase: b"a pass phrase"
+            passphrase: b"a pass phrase",
+            admin_key: None,
         })
     );
     assert_eq!(step(&m.requests[1]), Some(Step::Commit));
     assert_eq!(
         m.hidden,
-        ["passphrase (not shown): ", "the same once more: "]
+        [
+            "passphrase (not shown): ",
+            "the same once more: ",
+            "second key (not shown), or Enter for none: "
+        ]
     );
     assert!(!m.said.contains("a pass phrase"));
     assert!(m.said.contains("word  3: ") && m.said.contains("word 17: "));
@@ -196,9 +205,52 @@ fn an_answer_that_will_not_do_is_asked_for_again() {
         step(&m.requests[0]),
         Some(Step::Begin {
             user: b"ada",
-            passphrase: b"the third one"
+            passphrase: b"the third one",
+            admin_key: None,
         })
     );
+}
+
+#[test]
+fn a_second_key() {
+    let twice = [Text("a key of its own"), Text("a key of its own")];
+    let fault = "has to be another one";
+    for (bad, said) in [
+        (&[][..], ""),
+        (&[Text("a pass phrase")], fault),
+        (&[Text("seven77")], "at least 8 characters"),
+        (&[Text("up\u{1b}[A is no key")], "such as an arrow"),
+        (&[Long], "too long"),
+        (&[Text("a key of its own"), Text("")], "not the same"),
+        (&[Text("a key of its own"), Text("a pass phrase")], "not the same"),
+    ] {
+        let mut keys = bad.to_vec();
+        keys.extend_from_slice(&twice);
+        let mut m = fake(&with(KEY, &keys));
+        assert!(run(&mut m), "{}", m.said);
+        assert!(m.said.contains(said));
+        assert_eq!(m.said.contains(fault), said == fault);
+        assert_eq!(
+            step(&m.requests[0]),
+            Some(Step::Begin {
+                user: b"ada",
+                passphrase: b"a pass phrase",
+                admin_key: Some(b"a key of its own"),
+            })
+        );
+        assert!(!m.said.contains("a key of its own"));
+        // Who thinks better of it goes without one.
+        keys.truncate(bad.len());
+        keys.push(Text(""));
+        if !matches!(bad, [_, _]) {
+            let mut m = fake(&with(KEY, &keys));
+            assert!(run(&mut m), "{}", m.said);
+            assert!(matches!(
+                step(&m.requests[0]),
+                Some(Step::Begin { admin_key: None, .. })
+            ));
+        }
+    }
 }
 
 #[test]
@@ -209,7 +261,7 @@ fn nothing_is_saved_before_two_words_come_back() {
         &[Long],
         &[Right, Text("abandon")],
     ] {
-        let mut keys = GOOD[..4].to_vec();
+        let mut keys = GOOD[..SHOWN].to_vec();
         keys.extend_from_slice(wrong);
         let mut m = fake(&keys);
         assert!(!run(&mut m));
@@ -226,7 +278,7 @@ fn nothing_is_saved_before_two_words_come_back() {
 
 #[test]
 fn the_phrase_is_off_the_screen_when_it_is_asked_for() {
-    let mut m = fake(&GOOD[..4]);
+    let mut m = fake(&GOOD[..SHOWN]);
     assert!(!run(&mut m));
     let asked = m.said.find("word  3: ").unwrap();
     let shown = m.said.find(" 1. abandon").unwrap();
