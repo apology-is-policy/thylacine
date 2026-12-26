@@ -1,0 +1,18 @@
+#!/bin/bash
+# windowplanted.sh BOOSTY PAGEPAINT DIR: windowtest.sh over a browser whose sources windowplant.py has been over. With each cure taken back its run must turn red;
+# with none taken back all of them are right. One line "WINDOWPLANTED ok|RED number run: what"; WINDOWPLANTED END.
+set -uo pipefail
+boosty=$1 pagepaint=$2; here=$(cd "$(dirname "$0")" && pwd); mkdir "$3" || exit 1; cd "$3" || exit 1; red=0; trap 'echo "WINDOWPLANTED END $red red"' EXIT
+export here boosty pagepaint
+python3 "$here/windowplant.py" --list > list; cut -d' ' -f2 list | sort -u > runs
+ONLY=$(tr '\n' ' ' < runs) bash "$here/windowtest.sh" "$boosty" "$pagepaint" none > none.out 2>&1
+one() { read -r n run what <<< "$1"; BOOSTY_PLANTED=$n ONLY=$run bash "$here/windowtest.sh" "$boosty" "$pagepaint" "$n-$run" > "$n-$run.out" 2>&1; }
+export -f one
+tr '\n' '\0' < list | xargs -0 -P 5 -I{} bash -c 'one "$1"' one {}
+tail -n 1 none.out | grep -q '^WINDOW END 0 red$' && [ "$(grep -c '^WINDOW ok' none.out)" -ge "$(wc -l < runs)" ] || { red=1; echo "WINDOWPLANTED RED 0 with nothing taken back: $(grep -c '^WINDOW ok' none.out) ok"; grep -A 3 '^WINDOW RED' none.out | head -n 20 | cut -c1-200; }
+[ $red = 1 ] || echo "WINDOWPLANTED ok 0 with nothing taken back: $(grep -c '^WINDOW ok' none.out) runs"
+while read -r n run what; do
+    if grep -qE "^WINDOW RED $run(:| |\$)" "$n-$run.out"; then echo "WINDOWPLANTED ok $n $run: $what: $(grep -E 'waited|wrong|RED' "$n-$run.out" | sed -n 2p | cut -c1-140)"
+    else red=$((red + 1)); echo "WINDOWPLANTED RED $n $run: $what: $(tail -n 3 "$n-$run.out" | cut -c1-120 | tr '\n' ';')"; fi
+done < list
+exit 0

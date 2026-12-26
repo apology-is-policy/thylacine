@@ -58,6 +58,8 @@ if wanted links; then
     mkdir -p "$lib/tmp/deep"; ln -s "$HOME/victim" "$lib/tmp/away"; ln -s "$HOME/victim/cache" "$lib/tmp/deep/away"; echo x > "$lib/tmp/deep/x"
     "$b" --keep "file://$d/going.html#100" links.png 320 240 20 > links-2.out 2>&1; [ "$(title links-2.out)" = "gone on" ] && unhurt; say $? "links: a browser with links in its store hurts nothing behind them"
     [ ! -e "$lib/tmp" ]; say $? "links: and the directory for a while is gone: $(ls -A "$lib/tmp" 2> /dev/null | tr '\n' ' ')"
+    ln -s "$HOME/victim" "$lib/tmp"
+    "$b" --keep "file://$d/going.html#100" links.png 320 240 20 > links-4.out 2>&1; unhurt; say $? "links: nor one that is a link itself: $(find home/victim | wc -l) names"
     rm -rf "${lib:?}/kept/data"; ln -s "$HOME/victim" "$lib/kept/data"
     "$b" --keep "file://$d/going.html#100" links.png 320 240 20 > links-3.out 2>&1; unhurt; say $? "links: nor when all its data is a link: $(find home/victim | wc -l) names"
 fi

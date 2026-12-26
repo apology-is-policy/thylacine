@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+# windowserve.py DIR: the websites of windowtest.sh, one server under several names of this machine (evil.localhost, bank.localhost). It writes "port N" and
+# serves DIR's files and:
+#   /never      takes the question and never answers      /gone   hangs up without an answer
+#   /half?N     sends a page's title and nothing that could be painted, and the rest N seconds later
+#   /act?CODE   a page that runs CODE when it is clicked  /closes?MS   one that closes itself
+#   /cookies    says which cookies came with the question, and gives one that no other site's page may use
+#   /links      links to open beside the page             /find?q=WORDS   says WORDS
+import http.server, sys, time, urllib.parse
+PAGE = '<!doctype html><meta charset="utf-8"><title>%s</title><body style="margin:0;background:#eef4ee">'
+class Site(http.server.SimpleHTTPRequestHandler):
+    protocol_version = 'HTTP/1.0'
+    def __init__(self, *a): super().__init__(*a, directory=sys.argv[1])
+    def say(self, text, *headers):
+        body = text.encode(); self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        for h in headers: self.send_header(*h)
+        self.end_headers(); self.wfile.write(body)
+    def do_GET(self):
+        path, _, query = self.path.partition('?')
+        if path == '/never': time.sleep(300)
+        elif path == '/gone': pass
+        elif path == '/half':
+            self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.end_headers()
+            self.wfile.write(b'<!doctype html><title>half</title>' + b'<!--' + b' ' * 4000 + b'-->'); self.wfile.flush(); time.sleep(float(query)); self.wfile.write(b'<body style="background:#123456">here')
+        elif path == '/act': self.say(PAGE % 'ready' + '<script>onclick = () => eval(decodeURIComponent(location.search.slice(1)))</script>')
+        elif path == '/closes': self.say(PAGE % 'closes' + '<script>setTimeout(() => window.close(), Number(location.search.slice(1)))</script>')
+        elif path == '/cookies': self.say(PAGE % ('cookies: ' + (self.headers.get('Cookie') or 'none')), ('Set-Cookie', 'strict=1; SameSite=Strict; Path=/'))
+        elif path == '/find': self.say(PAGE % ('found: ' + urllib.parse.parse_qs(query.replace('+', '%2B')).get('q', ['nothing'])[0].replace('&', '&amp;')))
+        elif path == '/links':
+            port = self.server.server_address[1]; style = 'style="position:absolute;left:20px;top:%dpx;width:300px;height:30px"'
+            self.say(PAGE % 'links' + f'<a {style % 0} href="data:text/html,<title>bad</title>">data</a><a {style % 40} href="http://bank.localhost:{port}/cookies">bank</a>'
+                f'<iframe {style % 80} sandbox="allow-top-navigation" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" target="_top" href="/window.html">out of the box</a>\'></iframe>')
+        else: super().do_GET()
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    def server_bind(self): self.socket.bind(self.server_address); self.server_address = self.socket.getsockname(); self.server_name = 'localhost'; self.server_port = self.server_address[1]
+s = Server(('127.0.0.1', 0), Site); print('port', s.server_address[1], flush=True); s.serve_forever()
