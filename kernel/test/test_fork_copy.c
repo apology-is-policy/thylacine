@@ -610,7 +610,8 @@ void test_fork_copy_exit_waits(void) {
 static volatile bool g_fc_held, g_fc_asks, g_fc_copied;
 static bool fc_asks(void)   { return __atomic_load_n(&g_fc_asks, __ATOMIC_ACQUIRE); }
 static bool fc_copied(void) { return __atomic_load_n(&g_fc_copied, __ATOMIC_ACQUIRE); }
-static bool fc_fork_sleeps(void) { return __atomic_load_n(&g_fc.main->rendez_blocked_on, __ATOMIC_ACQUIRE) != NULL; }
+// Its state, which who wakes it changes; the rendez it clears itself, when it runs again.
+static bool fc_fork_sleeps(void) { return __atomic_load_n(&g_fc.main->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING; }
 static bool fc_holds(struct Proc *p) {
     addrspace_hold_copies(p->as);
     if (current_thread()->death_held) g_fc.error = "a death reaches the thread again after that call";
