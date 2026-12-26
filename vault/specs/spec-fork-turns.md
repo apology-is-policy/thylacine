@@ -25,8 +25,10 @@ for a thread that holds copies off and for a space that rests.
 
 - **OneAtATime**: a fork that copies is the first of `turns`, so no other can.
 - **EachHasATurn**: a fork that waits copies, or gives up, or is stopped. It needs a CPU for
-  each fork, a tick for the one that naps, and an end of each hold. It does not need that a
-  stopped thread ever goes on.
+  each fork, a tick for the one that naps, an end of each hold, **and an end of the holds**: there
+  are `MaxHolds` of them, two. With no such bound the property is false, for every look of the
+  first may fall into another hold (audit round 40, F4; [[sub-kernel-addrspace]], Caveats). It
+  does not need that a stopped thread ever goes on.
 - **TurnsAreTheirs**: `turns` has those that wait or copy, each once, and nobody else. They
   are on the stacks of the calls, so one that stayed there would be a pointer into a stack that
   is gone.

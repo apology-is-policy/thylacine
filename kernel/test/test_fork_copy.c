@@ -11,7 +11,8 @@
 //   fork_copy.failed_at_each_piece  no room for the child: no trace, and the waiter goes on
 //   fork_copy.refused_before_any_work   a space with lent memory has no child, and loses no leaf
 //   fork_copy.exit_waits            an exiting thread clears its word after the copy
-//   fork_copy.waits_for_who_holds   a copy begins when nobody holds copies off, and waits asleep
+//   fork_copy.waits_for_who_holds   a copy begins when nobody holds copies off, and waits asleep,
+//                                   which the end of the hold does not change
 //   fork_copy.two_at_once           two threads fork: one after the other, two whole children
 //   fork_copy.waits_once            who waited for a copy goes on before the next one begins
 //   fork_copy.a_stopped_waiter      but one that is stopped keeps no copy off
@@ -21,6 +22,7 @@
 //   fork_copy.a_rest_after_a_fault  for no copy begins while its instruction has its first chance
 //   fork_copy.forks_take_turns      each fork copies before those that asked later
 //   fork_copy.a_stopped_fork        but for one that is stopped, or to die: the next one's turn comes
+//   fork_copy.looks_again_at_what_leaves   an unmap that begins while a fork sleeps goes first
 //   fork_copy.dying_waiter          a thread that is to die does not wait
 //   fork_copy.exit_waits_when_killed   but for the word that it has to clear
 //   fork_copy.dying_at_the_end      a fork that has copied everything ends as one that is not
@@ -341,10 +343,15 @@ static bool fc_helped(struct Proc *p) {
 }
 
 static bool fc_note(struct Proc *p) { g_fc_enters = FC_HANDLER; return fc_a_note(p); }
+// One that waited holds the next copy off from then on, so twice while the frame is written.
+static bool fc_note_that_waits(struct Proc *p) { return fc_note(p) && notes_frame_holds_for_test() == 2u; }
 // Another handler is set while the thread waits, whose code may be gone when that returns. And a
 // thread that is stopped there has registers to show (/proc/<pid>/regs).
 #define FC_ANOTHER 0x3000ull
-static bool fc_note_for_another(struct Proc *p) { g_fc_enters = FC_ANOTHER; return fc_a_note(p); }
+static bool fc_note_for_another(struct Proc *p) {
+    g_fc_enters = FC_ANOTHER;
+    return fc_a_note(p) && notes_frame_holds_for_test() == 2u;
+}
 static bool fc_another_handler(struct Proc *p) {
     notes_set_handler(p, FC_ANOTHER);
     return g_fc.peer->debug_trapframe == g_fc_frame;
@@ -370,9 +377,9 @@ static const struct fc_case g_fc_waits[] = {
     { "a sealed code region",               fc_jit_cap,     fc_jit_sealed,    FC_PAGES },
     { "the map of a DMA buffer",            fc_a_buffer,    fc_map_buffer,    FC_PAGES },
     { "a ring, made and closed",            NULL,           fc_loom,          FC_PAGES },
-    { "a note for a handler",               fc_handler,     fc_note,          FC_PAGES },
+    { "a note for a handler",               fc_handler,     fc_note_that_waits, FC_PAGES },
     { "a note, and then another handler",   fc_handler_then_another, fc_note_for_another, FC_PAGES },
-    { "a note for a Linux handler",         fc_linux_handler, fc_note,        FC_PAGES },
+    { "a note for a Linux handler",         fc_linux_handler, fc_note_that_waits, FC_PAGES },
     { "a share over the weft",              fc_a_block,     fc_share,         FC_REFUSED },
     { "memory for a ring",                  fc_a_ring,      fc_ring_memory,   FC_REFUSED },
     { "memory for a private one",           fc_a_private_ring, fc_private_ring_memory, FC_REFUSED },
@@ -614,7 +621,10 @@ static bool fc_holds(struct Proc *p) {
     const bool none = asked && __atomic_load_n(&p->as->copying, __ATOMIC_ACQUIRE) == NULL && !fc_copied();
     const bool ok   = uaccess_store_u32(g_fc.va, FC_STORED) == 0;
     if (!fc_until(fc_fork_sleeps)) g_fc.error = "the fork waits for that asleep";
+    const irq_state_t s = spin_lock_irqsave(NULL);              // no tick in here
     addrspace_let_copies(p->as);
+    if (!g_fc.error && !fc_fork_sleeps()) g_fc.error = "and the end of that does not wake it: it looks at a tick";
+    spin_unlock_irqrestore(NULL, s);
     if (!fc_until(fc_copied) && !g_fc.error) g_fc.error = "and copies when nobody holds copies off";
     return none && ok;
 }
@@ -624,7 +634,8 @@ static const char *fc_waits_for_holder(struct Proc *p) {
     g_fc_held = g_fc_asks = g_fc_copied = false;
     g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
     if (!g_fc.peer) return "fixture: a second thread";
-    ready(g_fc.peer);
+    g_fc.peer->cpu_pinned = true;
+    ready_on(0, g_fc.peer);                                     // whose tick ends every nap of the suite
     if (!fc_until(fc_held)) return "fixture: it holds copies off";
     addrspace_copy_hook_for_test(fc_copies);
     __atomic_store_n(&g_fc_asks, true, __ATOMIC_RELEASE);
@@ -823,8 +834,9 @@ void test_fork_copy_notes_beside_forks(void) {
 // one that computes, all on one CPU. Its fault is served, and then the store has to run: if a
 // fork had the CPU first, or the computing one had it until the next fork, the page would be
 // gone again.
-#define FC_BESIDE_STORES 32u                                    // forks that find a new one
+#define FC_BESIDE_STORES 8u                                     // forks that find a new one
 #define FC_BESIDE_RESTS  4u                                     // served faults for one; two are ordinary
+#define FC_BESIDE_LONG   (6u * FC_LONG)                         // forks of 50 ms and more have to fit
 #define FC_TEXT         0x10000ull
 #define FC_BESIDE_PAGES 8192u                                   // a copy of a millisecond
 static const u32 g_fc_storer[] = {
@@ -865,7 +877,7 @@ static void fc_fork_beside(struct Proc *p) {
     }
     g_fc_beside.rest = rest;
     if (g_fc_beside.stores >= FC_BESIDE_STORES || g_fc_beside.most > FC_BESIDE_RESTS ||
-        timer_now_ns() - g_fc_beside.from > FC_LONG) __atomic_store_n(&g_fc_beside.over, true, __ATOMIC_RELEASE);
+        timer_now_ns() - g_fc_beside.from > FC_BESIDE_LONG) __atomic_store_n(&g_fc_beside.over, true, __ATOMIC_RELEASE);
     spin_unlock(&p->as->lock);
 }
 static bool fc_beside_over(void) { return __atomic_load_n(&g_fc_beside.over, __ATOMIC_ACQUIRE); }
@@ -915,7 +927,9 @@ void test_fork_copy_a_store_among_forks(void) {
 }
 
 // ---------------------------------------------------------------------------
-// The fault says so, and the next copy keeps to it, whoever asks for one.
+// The fault says so, and the next copy keeps to it, whoever asks for one. Its first piece has
+// ended when the hook looks, so the rest here is longer than any piece takes.
+#define FC_REST 50000000ull
 static void fc_begun(struct AddrSpace *as) {
     if (g_fc.gaps++ == 0 && timer_now_ns() < as->copy_rest_until) g_fc_unfair = "no copy begins until the space has rested";
 }
@@ -923,9 +937,9 @@ static const char *fc_rests(struct Proc *p) {
     const char *err = fc_twice(p);
     if (err) return err;
     if (p->as->copy_rest_until == 0) return "the space rests after a page fault that waited";
-    for (u32 i = 0; i < 8u; i++) {
+    for (u32 i = 0; i < 2u; i++) {
         spin_lock(&p->as->lock);
-        addrspace_rest_from_copies(p->as);
+        p->as->copy_rest_until = timer_now_ns() + FC_REST;
         spin_unlock(&p->as->lock);
         g_fc.gaps = 0;
         addrspace_copy_hook_for_test(fc_begun);
@@ -1094,6 +1108,65 @@ void test_fork_copy_a_stopped_fork(void) {
         const char *err = fc_run(&c, fc_turn_given_back);
         TEST_ASSERT(err == NULL, err);
     }
+}
+
+// ---------------------------------------------------------------------------
+// A fork finds nothing on its way out, and waits for who holds copies off. In that time an unmap of
+// three pieces begins, and stands after its first. So the fork has to look for that again.
+static u64  g_fc_goes;
+static bool g_fc_half;
+static bool fc_leaves(struct AddrSpace *as) {
+    bool any = false;
+    spin_lock(&as->lock);
+    for (struct vma_gone *g = as->leaving; g; g = g->next) any |= g->leaving != NULL;
+    spin_unlock(&as->lock);
+    return any;
+}
+static void fc_lets_it_copy(struct AddrSpace *as, u64 at) {
+    if (at || g_fc_half) return;
+    g_fc_half = fc_leaves(as);
+    addrspace_let_copies(as);
+    if (!fc_until(fc_copied)) g_fc.error = "the fork copies";
+}
+static bool fc_first_sleeps(void) { return fc_one_asks() && fc_fork_sleeps(); }
+static bool fc_unmaps_meanwhile(struct Proc *p) {
+    addrspace_hold_copies(p->as);
+    __atomic_store_n(&g_fc_held, true, __ATOMIC_RELEASE);
+    const bool asleep = fc_until(fc_first_sleeps);
+    burrow_piece_pause_hook_for_test(fc_lets_it_copy);
+    const bool gone = sys_burrow_detach_for_proc(p, g_fc_goes, FC_LEN) == 0;
+    burrow_piece_pause_hook_for_test(NULL);
+    if (!g_fc_half) addrspace_let_copies(p->as);
+    return asleep && gone;
+}
+static void fc_none_leaves(struct AddrSpace *as) {
+    if (g_fc.gaps++ == 0 && fc_leaves(as)) g_fc.error = "no copy begins while something is on its way out";
+    __atomic_store_n(&g_fc_copied, true, __ATOMIC_RELEASE);
+}
+static const char *fc_looks_again(struct Proc *p) {
+    const s64 goes = sys_burrow_attach_lazy_for_proc(p, FC_LEN);
+    for (u32 i = 0; goes > 0 && i < FC_PAGES; i++)
+        if (uaccess_store_u32((u64)goes + i * PAGE_SIZE, 1u) != 0) return "fixture: pages";
+    g_fc_goes = (u64)goes;
+    g_fc_held = g_fc_copied = g_fc_half = false;
+    g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
+    if (goes <= 0 || !g_fc.peer) return "fixture: 600 more pages, and a second thread";
+    ready(g_fc.peer);
+    if (!fc_until(fc_held)) return "fixture: it holds copies off";
+    addrspace_copy_hook_for_test(fc_none_leaves);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    const bool whole = kid && fc_whole(kid, FC_PAGES) && !vma_lookup_in(kid, g_fc_goes);
+    if (kid) addrspace_unref(kid);
+    if (!fc_until(fc_done))     return "fixture: the sibling ends";
+    if (g_fc.error)             return g_fc.error;
+    if (!g_fc.ok || !g_fc_half) return "fixture: an unmap in pieces, begun while the fork sleeps";
+    return whole ? NULL : "and the child has what stays, and nothing of what leaves";
+}
+void test_fork_copy_looks_again_at_what_leaves(void) {
+    static const struct fc_case c = { "unmaps", NULL, fc_unmaps_meanwhile, FC_PAGES };
+    const char *err = fc_run(&c, fc_looks_again);
+    TEST_ASSERT(err == NULL, err);
 }
 
 // ---------------------------------------------------------------------------

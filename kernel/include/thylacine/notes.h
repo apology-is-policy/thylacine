@@ -915,6 +915,8 @@ void notes_tail_unconsume_for_test(struct Proc *p, struct Thread *t, int direct,
                                    const struct Note *n);
 u64  notes_interrupted_mask_for_test(const struct Thread *t);
 void notes_handler_mask_enter_for_test(struct Thread *t, u64 handler_mask);
+// How many held copies off as the last handler's frame was begun, itself among them.
+u32 notes_frame_holds_for_test(void);
 void notes_handler_resets_for_test(struct Proc *p, u32 sn);   // an enum viv_signote
 #endif // KERNEL_TESTS
 

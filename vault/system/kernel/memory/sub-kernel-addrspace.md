@@ -224,7 +224,7 @@ two looks. **The end of a hold wakes no fork**, on purpose: such a wake took the
 thread whose wait had just ended, before the instruction it waited for had run. With a third
 thread that computed on the same CPU the rest went by meanwhile, and a store was not made for as long
 as anybody looked (audit round 39, F1; `fork_copy.a_store_among_forks`). It costs a fork up to
-a tick beside a hold. Without turns a fork that slept a rest out was passed by those that asked
+a tick for each look that finds a hold (Caveats). Without turns a fork that slept a rest out was passed by those that asked
 later, hundreds of times (F2; `fork_copy.forks_take_turns`). With them each of 8 threads that fork
 without a pause waited for the 7 others and no more (one boot). A fork that is stopped in its sleep
 gives its turn back, parks, and asks again when it goes on, for the next one may be another
@@ -232,7 +232,8 @@ Proc's; one that is to die, or is refused, gives it back too (`fork_copy.a_stopp
 
 `copy_begin` sets `AddrSpace.copying` to the thread that forks, in a hold that found all of
 this: it is this fork's turn, so no other copy runs; nothing of the space is leaving, or a page on its way out would be
-the child's for life (`burrow_leaving_finish`, [[sub-kernel-burrow]]); nobody holds copies
+the child's for life (`burrow_leaving_finish`, [[sub-kernel-burrow]]; asked again after each sleep,
+`fork_copy.looks_again_at_what_leaves`); nobody holds copies
 off; it does not rest; and it maps no memory that another program lent, which no fork copies.
 `copy_end` clears it, calls the next fork, and wakes `copy_waiters`. In between:
 
@@ -257,7 +258,8 @@ off; it does not rest; and it maps no memory that another program lent, which no
   again, and waits as any other if a copy runs (audit round 37, F1; `fork_copy.a_resumed_waiter`).
 - **Nobody waits awake** for a copy or for its beginning. Two threads that did, in the
   INTERACTIVE band, would keep the thread they wait for from their CPU for good (audit round
-  37, F3; `fork_copy.waits_for_who_holds`).
+  37, F3; `fork_copy.waits_for_who_holds`, which also looks that the end of a hold leaves the
+  fork asleep).
 - **A store through a leaf that is still there goes on.** No lock could stop it. The page has
   not been copied, and the child will have the store.
 - **Three accesses can neither wait nor be refused**, so they hold copies off for their length
@@ -650,6 +652,17 @@ What a change must re-establish:
 
 ## Caveats
 
+- **Nothing bounds how long a fork waits for a moment without a hold.** The first in turn looks
+  once a tick, and no hold tells it that it ends. Threads that take caught notes one after
+  another on other CPUs, or exit with a thread-id word, each hold copies off for a few
+  microseconds; a look that falls into one costs a tick more, and the forks behind wait
+  too. Before 2026-12-26 the last hold's end woke the fork, so it tried at each. Two things make
+  this bearable: the holds are the program's own, and a hold is short beside a tick
+  (audit round 40, F4).
+- **A fork whose thread gets no CPU holds up every other fork of the space**, those of another Proc on it
+  too, whether it copies already or is only the first in turn. Two threads of the INTERACTIVE
+  band that compute on its CPU can bring that about for a NORMAL one; it is what the bands
+  do to any lock that sleeps.
 - **The header states a lock precondition the implementation explicitly
   documents as corrected — three times, and the correction sits three
   lines below one of them.** `addrspace.h` says the lock "guards the three

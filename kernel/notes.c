@@ -2139,12 +2139,20 @@ u64 notes_interrupted_mask_for_test(const struct Thread *t) {
 void notes_handler_mask_enter_for_test(struct Thread *t, u64 handler_mask) {
     notes_handler_mask_enter(t, handler_mask);
 }
+static u32 g_frame_holds;
+u32 notes_frame_holds_for_test(void) { return g_frame_holds; }
 #endif
 
 // Both kinds of handler get a frame that is written under q->lock, where a fault may not
 // sleep. While a fork copies the space every fault has to (ARCH 6.5), so no copy may run from
 // before the first store until after the last. False: one does.
-static bool notes_frame_begin(struct Proc *p) { return !p->as || addrspace_try_hold_copies(p->as); }
+static bool notes_frame_begin(struct Proc *p) {
+    if (p->as && !addrspace_try_hold_copies(p->as)) return false;
+#ifdef KERNEL_TESTS
+    if (p->as) g_frame_holds = __atomic_load_n(&p->as->copy_holds, __ATOMIC_RELAXED);
+#endif
+    return true;
+}
 static void notes_frame_end(struct Proc *p)   { if (p->as) addrspace_let_copies(p->as); }
 
 // VIVARIUM V-6c: deliver the head note to a Linux-phenotype handler.
@@ -2753,8 +2761,8 @@ copy_runs:
 // The note stays queued while a copy is waited for, and then all is judged anew: a call that is
 // to be restarted for this handler must not return EINTR because of a fork, a sibling may have
 // set another handler meanwhile, and a debugger the thread's registers, its sp among them. No
-// copy begins until that is done, or siblings that fork without a pause would keep the
-// handler from running for good.
+// copy begins until that is done, or siblings that fork without a pause could keep the
+// handler from running.
 static bool notes_deliver_tail(struct exception_context *ctx, u32 *passes) {
     bool copy = false;
     const bool more = notes_tail_pass(ctx, passes, &copy);
