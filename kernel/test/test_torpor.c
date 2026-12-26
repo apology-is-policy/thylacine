@@ -9,14 +9,10 @@
 //     circuits userland_demand_page), so these tests cover the negative
 //     paths only.
 //
-//   - Consumer-thread tests for paths that DO need the uaccess load to
-//     succeed. The boot thread proc_alloc()s a fresh Proc, installs an
-//     anon page in it via the burrow-attach API, then spawns a consumer
-//     thread on that Proc. The consumer thread inherits the Proc's
-//     TTBR0; uaccess_load_u32 demand-pages cleanly. (Two threads in one
-//     Proc — a sibling-thread sharing the address space is the
-//     pthread_create case sub-chunk 9 builds on; this test stands as
-//     the v1.0 dress rehearsal.)
+//   - Waiter-thread tests for paths that DO need the uaccess load to
+//     succeed. The boot thread proc_alloc()s a fresh Proc, attaches an
+//     anon page to it, and starts threads of that Proc, whose TTBR0 the
+//     load demand-pages through.
 //
 // Coverage:
 //
@@ -30,15 +26,15 @@
 //                                              → -EINVAL
 //   torpor.wake_empty_bucket_returns_zero   — no waiters → 0; count==0
 //                                              → 0
-//   torpor.wait_value_mismatch_fast_path    — consumer-thread test;
+//   torpor.wait_value_mismatch_fast_path    — waiter-thread test;
 //                                              value != expected
 //                                              → 0 without sleeping
-//   torpor.wait_timeout_zero_returns_etimedout — consumer-thread test;
+//   torpor.wait_timeout_zero_returns_etimedout — waiter-thread test;
 //                                              value == expected,
 //                                              timeout_us == 0 → -ETIMEDOUT
 //                                              via the tsleep
 //                                              past-deadline-immediate path
-//   torpor.wait_wake_handoff                — consumer-thread test;
+//   torpor.wait_wake_handoff                — waiter-thread test;
 //                                              full register-sleep-wake-
 //                                              resume chain.
 
@@ -155,341 +151,177 @@ void test_torpor_wake_empty_bucket_returns_zero(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Consumer-thread fixture — shared by the uaccess-success tests below.
+// Waiters: threads of a fresh Proc with one anon page, which a kproc thread cannot
+// wait on.
 // ---------------------------------------------------------------------------
 //
-// Each test proc_allocs a fresh Proc, attaches an anon page in it
-// (sys_burrow_attach_for_proc — same path pouch would use), creates a
-// consumer thread on that Proc, and lets the boot thread interact with
-// it. Boot's TTBR0 stays on kproc; the consumer's TTBR0 swaps to the
-// fresh Proc's on its first cpu_switch_context — so the consumer's
-// uaccess_load_u32 demand-pages through the fresh Proc's VMA list.
-//
-// Per-test globals (one consumer at a time; tests run serially):
-//   g_torpor_proc      — the fresh Proc whose VMAs the consumer touches.
-//   g_torpor_vaddr     — the attached user VA inside g_torpor_proc.
-//   g_torpor_expected  — the value the consumer passes as `expected`.
-//   g_torpor_timeout   — the timeout the consumer passes (µs / -1).
-//   g_torpor_done      — consumer's progress beacon (boot reads).
-//   g_torpor_wait_rc   — return code the consumer's WAIT produced.
+// A test looks first, lets every waiter go, and asserts last, so a red one leaves no
+// waiter in a bucket. A waiter takes its Proc from its own thread: one that outlives its
+// test does not read what the next test set up.
 
-static struct Proc  *g_torpor_proc;
-static u64           g_torpor_vaddr;
-static u32           g_torpor_expected;
-static s64           g_torpor_timeout;
-static volatile u32  g_torpor_done;
-static volatile s64  g_torpor_wait_rc;
-static volatile bool g_torpor_exited;   // #109: terminal-park reap handshake
+#define TQ_WAITERS 3u
+static struct Thread *g_tq_t[TQ_WAITERS];
+static int            g_tq_tid[TQ_WAITERS];
+static volatile u32   g_tq_ticket;
+static volatile u32   g_tq_done[TQ_WAITERS];
+static volatile s64   g_tq_rc[TQ_WAITERS];
+static volatile bool  g_tq_exited[TQ_WAITERS];
+static volatile u64   g_tq_va;
+static volatile u32   g_tq_expected;
+static volatile s64   g_tq_timeout_us;
 
-static void torpor_consumer_entry(void) {
-    g_torpor_done++;       // → 1: pre-wait
-    g_torpor_wait_rc = sys_torpor_wait_for_proc(g_torpor_proc,
-                                                g_torpor_vaddr,
-                                                g_torpor_expected,
-                                                g_torpor_timeout);
-    g_torpor_done++;       // → 2: post-wait
-    // #109: terminal EXITING park (was for(;;)sched()); reaped by the teardown.
-    test_thread_park_terminal(&g_torpor_exited);
+static void tq_entry(void) {
+    u32 me = __atomic_fetch_add(&g_tq_ticket, 1u, __ATOMIC_ACQ_REL);
+    g_tq_rc[me] = sys_torpor_wait_for_proc(current_thread()->proc, g_tq_va, g_tq_expected,
+                                           g_tq_timeout_us);
+    __atomic_store_n(&g_tq_done[me], 1u, __ATOMIC_RELEASE);
+    test_thread_park_terminal(&g_tq_exited[me]);
 }
 
-// Set up the per-test consumer fixture. Returns 0 on success, -1 on a
-// setup failure (caller's TEST_ASSERT short-circuits the test then).
-static int torpor_consumer_setup(u32 expected, s64 timeout_us) {
-    g_torpor_proc      = NULL;
-    g_torpor_vaddr     = 0;
-    g_torpor_expected  = expected;
-    g_torpor_timeout   = timeout_us;
-    g_torpor_done      = 0;
-    g_torpor_exited    = false;
-    g_torpor_wait_rc   = (s64)-999;
-
-    g_torpor_proc = proc_alloc();
-    if (!g_torpor_proc) return -1;
-
-    s64 r = sys_burrow_attach_for_proc(g_torpor_proc, PAGE_SIZE);
-    if (r <= 0) {
-        test_proc_free_drained(g_torpor_proc);
-        g_torpor_proc = NULL;
-        return -1;
-    }
-    g_torpor_vaddr = (u64)r;
-    return 0;
-}
-
-// Tear down: wait for the consumer thread to be freed, then free the proc
-// (which drains its VMAs). Caller passes the consumer thread; safe to pass NULL.
-static void torpor_consumer_teardown(struct Thread *consumer) {
-    if (consumer) test_thread_join_last(g_torpor_proc, &g_torpor_exited);
-    if (g_torpor_proc) {
-        test_proc_free_drained(g_torpor_proc);
-        g_torpor_proc = NULL;
+static void tq_reset(u64 va, s64 timeout_us) {
+    g_tq_ticket = 0; g_tq_va = va; g_tq_expected = 0; g_tq_timeout_us = timeout_us;
+    for (u32 i = 0; i < TQ_WAITERS; i++) {
+        g_tq_t[i] = NULL; g_tq_tid[i] = 0; g_tq_done[i] = 0; g_tq_rc[i] = (s64)-999;
+        g_tq_exited[i] = false;
     }
 }
 
-// ---------------------------------------------------------------------------
-// torpor.wait_value_mismatch_fast_path
-// ---------------------------------------------------------------------------
-//
-// Consumer's WAIT compares the (demand-zero anon) page word against
-// `expected = 0xDEADBEEF`; mismatch → returns 0 immediately without
-// sleeping. The consumer runs to completion in a single sched() yield.
+static bool tq_ready(struct Proc *p, u32 i) {
+    g_tq_t[i] = thread_create(p, tq_entry);
+    if (!g_tq_t[i]) return false;
+    g_tq_tid[i] = g_tq_t[i]->tid;
+    ready(g_tq_t[i]);
+    return true;
+}
 
+static bool tq_done(u32 i) { return __atomic_load_n(&g_tq_done[i], __ATOMIC_ACQUIRE) != 0; }
+
+// Thread `i` sleeps in its wait, which it registered for first. It may run on a peer
+// CPU, so one sched() here does not show that it ran.
+static bool tq_asleep(struct Proc *p, u32 i) {
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (!test_thread_sleeping(p, g_tq_tid[i]) && test_proc_holds_tid(p, g_tq_tid[i]) &&
+           timer_now_ns() < dl)
+        sched();
+    return test_thread_sleeping(p, g_tq_tid[i]);
+}
+
+// Start waiter `i` in `p` and let it reach the bucket before the next one starts.
+static bool tq_start(struct Proc *p, u32 i) {
+    return tq_ready(p, i) && tq_asleep(p, i);
+}
+
+static bool tq_finished(u32 i) {
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (!tq_done(i) && timer_now_ns() < dl) sched();
+    return tq_done(i);
+}
+
+// One waiter in a Proc of its own; with `wake`, one wake once it sleeps.
+struct tq_leg {
+    bool ran, slept, finished;
+    s64  woken, rc;
+};
+static struct tq_leg tq_one(u32 expected, s64 timeout_us, bool wake) {
+    struct tq_leg leg = { .woken = (s64)-999, .rc = (s64)-999 };
+    struct Proc *p = proc_alloc();
+    if (!p) return leg;
+    s64 r = sys_burrow_attach_for_proc(p, PAGE_SIZE);
+    if (r > 0) {
+        tq_reset((u64)r, timeout_us);
+        g_tq_expected = expected;
+        leg.ran = tq_ready(p, 0);
+    }
+    if (leg.ran) {
+        if (wake) {
+            leg.slept = tq_asleep(p, 0);
+            leg.woken = sys_torpor_wake_for_proc(p, g_tq_va, 1);
+        }
+        leg.finished = tq_finished(0);
+        leg.rc       = g_tq_rc[0];
+        (void)sys_torpor_wake_for_proc(p, g_tq_va, (u32)~0u);
+        test_thread_join_last(p, &g_tq_exited[0]);
+    }
+    test_proc_free_drained(p);
+    return leg;
+}
+
+// The word (demand-zero, so 0) is not what the caller expects: back at once with OK. With
+// no deadline and no wake, a wait that slept would not finish.
 void test_torpor_wait_value_mismatch_fast_path(void) {
-    TEST_EXPECT_EQ(torpor_consumer_setup(/*expected=*/0xDEADBEEFu,
-                                         /*timeout_us=*/-1),
-                   0, "consumer fixture setup");
-
-    TEST_EXPECT_EQ(sched_runnable_count(), 0u,
-        "run tree must be empty at test entry");
-
-    struct Thread *consumer = thread_create(g_torpor_proc,
-                                            torpor_consumer_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
-    ready(consumer);
-
-    // Consumer runs, takes the bucket's lock, loads the user VA (demand-zero,
-    // reads 0), 0 != 0xDEADBEEF → fast path returns 0 without sleeping.
-    // SMP (#20): ready() may place the consumer on a peer CPU's runqueue,
-    // so one local sched() does not guarantee it ran — yield until it
-    // completes. Bounded (#134): an unbounded spin here hangs the boot with
-    // no message if the consumer never completes.
-    TEST_YIELD_UNTIL(g_torpor_done >= 2u);
-
-    TEST_EXPECT_EQ(g_torpor_done, 2u,
-        "consumer must have completed (no sleep)");
-    TEST_EXPECT_EQ(g_torpor_wait_rc, (s64)TORPOR_OK,
-        "value-mismatch fast path returns 0");
-
-    torpor_consumer_teardown(consumer);
-    TEST_EXPECT_EQ(sched_runnable_count(), 0u,
-        "run tree empty after consumer freed");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct tq_leg leg = tq_one(0xDEADBEEFu, -1, false);
+    TEST_ASSERT(leg.ran, "the waiter started");
+    TEST_ASSERT(leg.finished, "it came back with no wake: it did not sleep");
+    TEST_EXPECT_EQ(leg.rc, (s64)TORPOR_OK, "value-mismatch fast path returns 0");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
 }
 
-// ---------------------------------------------------------------------------
-// torpor.wait_timeout_zero_returns_etimedout
-// ---------------------------------------------------------------------------
-//
-// Consumer's WAIT compares value (0) against expected (0) — match;
-// timeout_us == 0 → deadline lapses at the tsleep-entry past-deadline
-// check; tsleep returns TIMEDOUT; torpor maps to -ETIMEDOUT. No actual
-// sleep happens.
-
+// The word matches and the deadline has passed at tsleep's entry.
 void test_torpor_wait_timeout_zero_returns_etimedout(void) {
-    TEST_EXPECT_EQ(torpor_consumer_setup(/*expected=*/0u, /*timeout_us=*/0),
-                   0, "consumer fixture setup");
-
-    TEST_EXPECT_EQ(sched_runnable_count(), 0u,
-        "run tree must be empty at test entry");
-
-    struct Thread *consumer = thread_create(g_torpor_proc,
-                                            torpor_consumer_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
-    ready(consumer);
-
-    // SMP (#20): yield until the consumer completes — see
-    // wait_value_mismatch_fast_path.
-    TEST_YIELD_UNTIL(g_torpor_done >= 2u);
-
-    TEST_EXPECT_EQ(g_torpor_done, 2u,
-        "consumer must have completed (no real sleep)");
-    TEST_EXPECT_EQ(g_torpor_wait_rc, (s64)TORPOR_ERR_ETIMEDOUT,
-        "timeout_us == 0 returns ETIMEDOUT");
-
-    torpor_consumer_teardown(consumer);
-    TEST_EXPECT_EQ(sched_runnable_count(), 0u,
-        "run tree empty after consumer freed");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct tq_leg leg = tq_one(0u, 0, false);
+    TEST_ASSERT(leg.ran, "the waiter started");
+    TEST_ASSERT(leg.finished, "it came back with no wake");
+    TEST_EXPECT_EQ(leg.rc, (s64)TORPOR_ERR_ETIMEDOUT, "timeout_us == 0 returns ETIMEDOUT");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
 }
 
-// ---------------------------------------------------------------------------
-// torpor.wait_wake_handoff
-// ---------------------------------------------------------------------------
-//
-// End-to-end register-sleep-wake-resume chain. Consumer thread on the
-// fresh Proc tsleeps inside torpor_wait with a far deadline; boot thread
-// WAKEs via sys_torpor_wake_for_proc. The wake walks the bucket, finds
-// the consumer's registered waiter, sets awoken + calls wakeup on the
-// private rendez. Consumer returns TORPOR_OK.
-
+// Register, sleep, wake, resume. The deadline is far: the wake is what ends the wait.
 void test_torpor_wait_wake_handoff(void) {
-    TEST_EXPECT_EQ(torpor_consumer_setup(
-        /*expected=*/0u,
-        /*timeout_us=*/60ll * 1000000ll),   // 60 s — wake wins this race
-                   0, "consumer fixture setup");
-
-    TEST_EXPECT_EQ(sched_runnable_count(), 0u,
-        "run tree must be empty at test entry");
-
-    struct Thread *consumer = thread_create(g_torpor_proc,
-                                            torpor_consumer_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
-    int ctid = consumer->tid;
-    ready(consumer);
-
-    // Consumer: runs, increments to 1, takes the bucket's lock, loads (0 == 0
-    // match), registers in the bucket, tsleeps with the far deadline →
-    // SLEEPING. SMP (#20): it may run on a peer CPU — yield until it is
-    // observably SLEEPING (registration precedes the SLEEPING
-    // transition, so SLEEPING implies registered).
-    TEST_YIELD_UNTIL(test_thread_sleeping(g_torpor_proc, ctid));
-
-    TEST_EXPECT_EQ(g_torpor_done, 1u,
-        "consumer must have run once before sleeping");
-    TEST_ASSERT(test_thread_sleeping(g_torpor_proc, ctid),
-        "consumer must be SLEEPING inside torpor_wait");
-
-    // WAKE: walks the bucket, finds the consumer's waiter, sets
-    // awoken + wakeup(rendez). Consumer transitions RUNNABLE.
-    s64 wake_rc = sys_torpor_wake_for_proc(g_torpor_proc, g_torpor_vaddr, 1);
-    TEST_EXPECT_EQ(wake_rc, (s64)1, "wake reports one waiter woken");
-
-    // Consumer resumes inside tsleep (cond true now), returns
-    // TSLEEP_AWOKEN; torpor_wait unlinks the waiter + returns TORPOR_OK;
-    // consumer increments to 2 and parks. SMP (#20): it may resume on a
-    // peer CPU, so a RUNNABLE point-check here is unsound (it can
-    // already be RUNNING or parked) — completion is the sound witness.
-    TEST_YIELD_UNTIL(g_torpor_done >= 2u);
-
-    TEST_EXPECT_EQ(g_torpor_done, 2u,
-        "consumer must have completed wait and parked");
-    TEST_EXPECT_EQ(g_torpor_wait_rc, (s64)TORPOR_OK,
-        "torpor_wait must return TORPOR_OK after the wake");
-
-    torpor_consumer_teardown(consumer);
-    TEST_EXPECT_EQ(sched_runnable_count(), 0u,
-        "run tree empty after consumer freed");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct tq_leg leg = tq_one(0u, 60ll * 1000000ll, true);
+    TEST_ASSERT(leg.slept, "the waiter slept in its wait");
+    TEST_EXPECT_EQ(leg.woken, (s64)1, "the wake reports one waiter woken");
+    TEST_ASSERT(leg.finished, "and its wait ended");
+    TEST_EXPECT_EQ(leg.rc, (s64)TORPOR_OK, "as a wake");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
 }
 
-// ---------------------------------------------------------------------------
-// torpor.wake_two_waiters_count_bound — F9 (P3 audit) coverage.
-// ---------------------------------------------------------------------------
-//
-// Two consumer threads on the same Proc sleep on the same `(Proc, addr_va)`.
-// First WAKE(count=1) transitions exactly one — F1 (P2 audit): wakeup()'s
-// return value is now the count source, so the count is precise. The
-// other consumer stays SLEEPING. A second WAKE(count=1) transitions the
-// other. Both return TORPOR_OK on their own resume.
-//
-// Verifies: (i) the bucket walk visits multiple waiters on the same key;
-// (ii) the `count` bound stops the walk; (iii) WAKE() wakes exactly N
-// matched (not "N matched-and-skipped-because-awoken"); (iv) the
-// `awoken == 0` filter prevents re-waking on the subsequent call.
-
-static volatile u32  g_torpor_done_a;
-static volatile u32  g_torpor_done_b;
-static volatile s64  g_torpor_rc_a;
-static volatile s64  g_torpor_rc_b;
-static volatile bool g_torpor_exited_a;  // #109: terminal-park reap handshake (consumer A)
-static volatile bool g_torpor_exited_b;  // #109: terminal-park reap handshake (consumer B)
-
-static void torpor_consumer_a_entry(void) {
-    g_torpor_done_a++;
-    g_torpor_rc_a = sys_torpor_wait_for_proc(g_torpor_proc, g_torpor_vaddr,
-                                             /*expected=*/0,
-                                             /*timeout_us=*/60ll * 1000000ll);
-    g_torpor_done_a++;
-    test_thread_park_terminal(&g_torpor_exited_a);  // #109: EXITING park
-}
-
-static void torpor_consumer_b_entry(void) {
-    g_torpor_done_b++;
-    g_torpor_rc_b = sys_torpor_wait_for_proc(g_torpor_proc, g_torpor_vaddr,
-                                             /*expected=*/0,
-                                             /*timeout_us=*/60ll * 1000000ll);
-    g_torpor_done_b++;
-    test_thread_park_terminal(&g_torpor_exited_b);  // #109: EXITING park
-}
-
+// Two waiters on one key: a wake of one ends one wait and leaves the other asleep, a second
+// ends the other, and a third finds nobody. They race to the bucket, so which goes first is
+// not known; torpor.wake_takes_the_oldest orders them.
 void test_torpor_wake_two_waiters_count_bound(void) {
-    g_torpor_done_a = 0; g_torpor_rc_a = (s64)-999; g_torpor_exited_a = false;
-    g_torpor_done_b = 0; g_torpor_rc_b = (s64)-999; g_torpor_exited_b = false;
-    g_torpor_proc   = NULL;
-    g_torpor_vaddr  = 0;
-
-    g_torpor_proc = proc_alloc();
-    TEST_ASSERT(g_torpor_proc != NULL, "proc_alloc failed");
-    s64 r = sys_burrow_attach_for_proc(g_torpor_proc, PAGE_SIZE);
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc failed");
+    s64 r = sys_burrow_attach_for_proc(p, PAGE_SIZE);
+    if (r <= 0) test_proc_free_drained(p);
     TEST_ASSERT(r > 0, "burrow_attach failed");
-    g_torpor_vaddr = (u64)r;
+    tq_reset((u64)r, 60ll * 1000000ll);
 
-    TEST_EXPECT_EQ(sched_runnable_count(), 0u,
-        "run tree must be empty at test entry");
+    bool made0 = tq_ready(p, 0), made1 = tq_ready(p, 1);
+    bool slept = made0 && tq_asleep(p, 0);
+    slept = made1 && tq_asleep(p, 1) && slept;
 
-    struct Thread *ca = thread_create(g_torpor_proc, torpor_consumer_a_entry);
-    struct Thread *cb = thread_create(g_torpor_proc, torpor_consumer_b_entry);
-    TEST_ASSERT(ca != NULL && cb != NULL, "thread_create failed");
-    int atid = ca->tid, btid = cb->tid;
-    ready(ca);
-    ready(cb);
+    s64 wake1 = sys_torpor_wake_for_proc(p, g_tq_va, 1);
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (!tq_done(0) && !tq_done(1) && timer_now_ns() < dl) sched();
+    bool one    = tq_done(0) != tq_done(1);
+    bool stands = test_thread_sleeping(p, g_tq_tid[0]) != test_thread_sleeping(p, g_tq_tid[1]);
 
-    // Both consumers run and end up SLEEPING in the bucket. SMP (#20):
-    // ready() may place a consumer on a peer CPU's runqueue, so N local
-    // sched() calls do NOT guarantee N consumer runs (the observed
-    // 1-in-10 ubsan-smp4 failure: B runnable on cpu3, not yet
-    // dispatched when boot asserted after two sched() calls). Yield
-    // until both are observably SLEEPING — registration precedes the
-    // SLEEPING transition, so this also guarantees both are in the
-    // bucket before the first WAKE (wake1 == 1 stays deterministic).
-    TEST_YIELD_UNTIL(test_thread_sleeping(g_torpor_proc, atid) &&
-                     test_thread_sleeping(g_torpor_proc, btid));
+    s64  wake2 = sys_torpor_wake_for_proc(p, g_tq_va, 1);
+    bool both  = tq_finished(0);
+    both = tq_finished(1) && both;
+    s64  wake3 = sys_torpor_wake_for_proc(p, g_tq_va, 100);
+    s64  rc0 = g_tq_rc[0], rc1 = g_tq_rc[1];
 
-    TEST_EXPECT_EQ(g_torpor_done_a, 1u, "consumer A reached pre-wait");
-    TEST_EXPECT_EQ(g_torpor_done_b, 1u, "consumer B reached pre-wait");
-    TEST_EXPECT_EQ(ca->state, THREAD_SLEEPING, "A must be SLEEPING");
-    TEST_EXPECT_EQ(cb->state, THREAD_SLEEPING, "B must be SLEEPING");
+    (void)sys_torpor_wake_for_proc(p, g_tq_va, (u32)~0u);
+    // Each parks at the place its ticket gave it, and only one that was made takes one.
+    for (u32 i = 0; i < (u32)made0 + (u32)made1; i++)
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_tq_exited[i], __ATOMIC_ACQUIRE));
+    TEST_YIELD_UNTIL_SOFT(test_proc_threads_freed(p));
+    test_proc_free_drained(p);
 
-    // First WAKE(count=1) wakes exactly ONE. They raced to the bucket, so
-    // which is not known here; torpor.wake_takes_the_oldest orders them.
-    // SMP (#20): the woken consumer may resume on a peer CPU, so a
-    // RUNNABLE point-check right here is unsound (it can already be
-    // RUNNING or parked) — the sound partition is over COMPLETION:
-    // yield until exactly one has finished its wait; the other must
-    // still be waiting (no spurious wakes; only wake2 can release it).
-    s64 wake1 = sys_torpor_wake_for_proc(g_torpor_proc, g_torpor_vaddr, 1);
-    TEST_EXPECT_EQ(wake1, (s64)1,
-        "first WAKE(count=1) reports exactly one woken");
-
-    // De Morgan: `while (a < 2 && b < 2)` waits until EITHER completes.
-    TEST_YIELD_UNTIL(g_torpor_done_a >= 2u || g_torpor_done_b >= 2u);
-
-    int a_woke_first = (g_torpor_done_a == 2u);
-    TEST_ASSERT((g_torpor_done_a == 2u) != (g_torpor_done_b == 2u),
-        "exactly one of {A, B} completes after first WAKE");
-
-    if (a_woke_first) {
-        TEST_EXPECT_EQ(g_torpor_rc_a, (s64)TORPOR_OK, "A returned OK");
-        TEST_EXPECT_EQ(g_torpor_done_b, 1u, "B is still waiting");
-        TEST_EXPECT_EQ(cb->state, THREAD_SLEEPING, "B remains SLEEPING");
-    } else {
-        TEST_EXPECT_EQ(g_torpor_rc_b, (s64)TORPOR_OK, "B returned OK");
-        TEST_EXPECT_EQ(g_torpor_done_a, 1u, "A is still waiting");
-        TEST_EXPECT_EQ(ca->state, THREAD_SLEEPING, "A remains SLEEPING");
-    }
-
-    // Second WAKE(count=1) wakes the remaining consumer (deterministic:
-    // the survivor was just asserted SLEEPING + registered; its 60 s
-    // deadline cannot lapse).
-    s64 wake2 = sys_torpor_wake_for_proc(g_torpor_proc, g_torpor_vaddr, 1);
-    TEST_EXPECT_EQ(wake2, (s64)1,
-        "second WAKE(count=1) reports exactly one woken");
-
-    // SMP (#20): yield until both have completed. De Morgan: `while (a < 2 ||
-    // b < 2)` waits until BOTH are done -- the opposite of the wait above.
-    TEST_YIELD_UNTIL(g_torpor_done_a >= 2u && g_torpor_done_b >= 2u);
-
-    TEST_EXPECT_EQ(g_torpor_rc_a, (s64)TORPOR_OK, "A returned OK overall");
-    TEST_EXPECT_EQ(g_torpor_rc_b, (s64)TORPOR_OK, "B returned OK overall");
-
-    // Third WAKE — bucket emptied — returns 0.
-    s64 wake3 = sys_torpor_wake_for_proc(g_torpor_proc, g_torpor_vaddr, 100);
-    TEST_EXPECT_EQ(wake3, (s64)0,
-        "third WAKE on emptied bucket returns 0");
-
-    TEST_YIELD_UNTIL(__atomic_load_n(&g_torpor_exited_a, __ATOMIC_ACQUIRE));
-    test_thread_join_last(g_torpor_proc, &g_torpor_exited_b);
-    test_proc_free_drained(g_torpor_proc);
-    g_torpor_proc = NULL;
-    TEST_EXPECT_EQ(sched_runnable_count(), 0u,
-        "run tree empty after both consumers freed");
+    TEST_ASSERT(slept, "both waiters slept in their wait");
+    TEST_EXPECT_EQ(wake1, (s64)1, "the first wake(1) reports exactly one woken");
+    TEST_ASSERT(one, "exactly one wait ended after it");
+    TEST_ASSERT(stands, "and the other waiter is still asleep");
+    TEST_EXPECT_EQ(wake2, (s64)1, "the second wake(1) reports exactly one woken");
+    TEST_ASSERT(both, "and both waits have ended");
+    TEST_ASSERT(rc0 == (s64)TORPOR_OK && rc1 == (s64)TORPOR_OK, "each as a wake");
+    TEST_EXPECT_EQ(wake3, (s64)0, "a third finds the bucket empty");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
 }
 
 // ---------------------------------------------------------------------------
@@ -545,48 +377,6 @@ void test_torpor_caught_note_ends_wait(void) {
 // ---------------------------------------------------------------------------
 // C8: the order, the key, the count and the record's lifetime.
 // ---------------------------------------------------------------------------
-
-#define TQ_WAITERS 3u
-static struct Thread *g_tq_t[TQ_WAITERS];
-static volatile u32   g_tq_ticket;
-static volatile u32   g_tq_done[TQ_WAITERS];
-static volatile s64   g_tq_rc[TQ_WAITERS];
-static volatile bool  g_tq_exited[TQ_WAITERS];
-static volatile u64   g_tq_va;
-static volatile s64   g_tq_timeout_us;
-
-static void tq_entry(void) {
-    u32 me = __atomic_fetch_add(&g_tq_ticket, 1u, __ATOMIC_ACQ_REL);
-    g_tq_rc[me] = sys_torpor_wait_for_proc(current_thread()->proc, g_tq_va, 0, g_tq_timeout_us);
-    __atomic_store_n(&g_tq_done[me], 1u, __ATOMIC_RELEASE);
-    test_thread_park_terminal(&g_tq_exited[me]);
-}
-
-static void tq_reset(u64 va, s64 timeout_us) {
-    g_tq_ticket = 0; g_tq_va = va; g_tq_timeout_us = timeout_us;
-    for (u32 i = 0; i < TQ_WAITERS; i++) {
-        g_tq_t[i] = NULL; g_tq_done[i] = 0; g_tq_rc[i] = (s64)-999; g_tq_exited[i] = false;
-    }
-}
-
-// Start waiter `i` in `p` and let it reach the bucket before the next one starts.
-static bool tq_start(struct Proc *p, u32 i) {
-    g_tq_t[i] = thread_create(p, tq_entry);
-    if (!g_tq_t[i]) return false;
-    int tid = g_tq_t[i]->tid;
-    ready(g_tq_t[i]);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!test_thread_sleeping(p, tid) && timer_now_ns() < dl) sched();
-    return test_thread_sleeping(p, tid);
-}
-
-static bool tq_done(u32 i) { return __atomic_load_n(&g_tq_done[i], __ATOMIC_ACQUIRE) != 0; }
-
-static bool tq_finished(u32 i) {
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!tq_done(i) && timer_now_ns() < dl) sched();
-    return tq_done(i);
-}
 
 // A wake takes the oldest waiter, so a mutex's first waiter cannot starve (F-9).
 void test_torpor_wake_takes_the_oldest(void) {
@@ -935,7 +725,7 @@ static void tr_replace(void *arg) {
     struct Proc *p = (struct Proc *)arg;
     struct Burrow *gone = NULL;
     spin_lock(&p->as->lock);
-    g_tr_map_rc = burrow_map_fixed(p, g_tr_file, g_torpor_vaddr, PAGE_SIZE, VMA_PROT_READ,
+    g_tr_map_rc = burrow_map_fixed(p, g_tr_file, g_tq_va, PAGE_SIZE, VMA_PROT_READ,
                                    0, &gone);
     spin_unlock(&p->as->lock);
     if (gone) burrow_free_deferred(gone);
@@ -945,31 +735,35 @@ static void tr_entry(void) {
     struct Proc *p = current_thread()->proc;
     torpor_after_prefault_for_test(tr_replace, p);
     for (int i = 0; i < 2; i++) {
-        g_tr_rc[i] = sys_torpor_wait_for_proc(p, g_torpor_vaddr, 0, 1000000);
+        g_tr_rc[i] = sys_torpor_wait_for_proc(p, g_tq_va, 0, 1000000);
         g_tr_reads_at[i] = g_tr_reads;
     }
-    __atomic_store_n(&g_torpor_done, 1u, __ATOMIC_RELEASE);
-    test_thread_park_terminal(&g_torpor_exited);
+    __atomic_store_n(&g_tq_done[0], 1u, __ATOMIC_RELEASE);
+    test_thread_park_terminal(&g_tq_exited[0]);
 }
 
 void test_torpor_word_replaced_under_the_wait(void) {
-    TEST_EXPECT_EQ(torpor_consumer_setup(0, 1000000), 0, "consumer fixture setup");
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc failed");
+    s64 r = sys_burrow_attach_for_proc(p, PAGE_SIZE);
+    struct Spoor *s = r > 0 ? spoor_alloc(&g_tr_dev) : NULL;
+    g_tr_file = s ? burrow_create_file(s, 0, PAGE_SIZE, false) : NULL;
+    if (!g_tr_file) {
+        if (s) spoor_clunk(s);
+        test_proc_free_drained(p);
+    }
+    TEST_ASSERT(g_tr_file != NULL, "the page and the file");
     g_tr_reads = 0;
     g_tr_map_rc = -999;
     g_tr_rc[0] = g_tr_rc[1] = (s64)-999;
     g_tr_reads_at[0] = g_tr_reads_at[1] = -1;
-    struct Spoor *s = spoor_alloc(&g_tr_dev);
-    TEST_ASSERT(s != NULL, "spoor_alloc");
-    g_tr_file = burrow_create_file(s, 0, PAGE_SIZE, false);
-    TEST_ASSERT(g_tr_file != NULL, "burrow_create_file");
+    tq_reset((u64)r, 1000000);
 
-    struct Thread *consumer = thread_create(g_torpor_proc, tr_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create failed");
-    ready(consumer);
-    TEST_YIELD_UNTIL(__atomic_load_n(&g_torpor_done, __ATOMIC_ACQUIRE) != 0u);
-    bool done = __atomic_load_n(&g_torpor_done, __ATOMIC_ACQUIRE) != 0u;
-
-    torpor_consumer_teardown(consumer);
+    struct Thread *waiter = thread_create(p, tr_entry);
+    if (waiter) ready(waiter);
+    bool done = waiter && tq_finished(0);
+    if (waiter) test_thread_join_last(p, &g_tq_exited[0]);
+    test_proc_free_drained(p);
     burrow_unref(g_tr_file);
     g_tr_file = NULL;
 

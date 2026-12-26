@@ -710,6 +710,9 @@ short srvconn_poll(struct SrvConn *cn, bool client, short events,
 // Cumulative counters. (created - freed) == live SrvConn count.
 u64 srvconn_total_created(void);
 u64 srvconn_total_freed(void);
+// The runner's, after every test: every connection a test left in the registry of
+// /ctl/9p-sessions is taken off it (the reference it leaked keeps the memory). How many.
+u32 srvconn_test_unlist(void);
 #endif // KERNEL_TESTS
 
 // #210: one live connection's counter snapshot for /ctl/9p-sessions.
