@@ -34,7 +34,9 @@ structs; requests above `SLUB_MAX_OBJECT_SIZE` (2048) bypass to
   and, through `free_pages`, the charge. For poll's long calls and for a transfer
   past the bounce budget. `capacity.kmalloc_user_is_the_pools`. A call takes it through
   `proc_call_alloc`, which counts it on the Proc as well ([[inv-i32]]);
-  `kmalloc_user_pages(n)` says what such a block takes, 0 where there is none.
+  `kmalloc_user_pages(n)` says what such a block takes, 0 where there is none, and
+  `kmalloc_is_user(p)` whether a live block is one, by its head page's `PG_USER`
+  (`proc_stage_free`, whose blocks come from either heap).
 - `kzalloc` = `| KP_ZERO`; `kcalloc` (tests build only) overflow-checks n*size.
 - `kfree(p)` — NULL no-op; slab pages validate **slot-boundary**
   (F32: an interior pointer would corrupt the freelist or deref the

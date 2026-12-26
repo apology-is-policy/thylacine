@@ -44,6 +44,10 @@ peer creates or forks hands the creator or the child one value the Proc held.
 `u32 call_pages` fills the pad after the mask: the pool pages the Proc's calls hold while they
 sleep, bounded by `page_budget` (`proc_call_alloc` / `proc_call_free`; `proc_call_charge` / `proc_call_uncharge` count alone, for
 memory taken by other means; [[inv-i32]] has the rule).
+What a call gives back at its end, a transfer's stage or what a path costs, comes first out of
+`bounce_bytes` (`proc_stage_alloc`, at most `PROC_BOUNCE_MAX`), the kernel's own heap, which asks no
+account's limit; past it out of the call pages. `proc_stage_free` tells the two apart by the
+block. `proc_stage_try` takes only what is free. `capacity.a_stage_is_the_budgets_then_the_pools`.
 `proc_free` checks that none is left.
 
 No lock covers the mask. The writers are `SYS_UMASK` and the phenotype's umask; the

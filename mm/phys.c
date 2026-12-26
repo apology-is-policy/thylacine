@@ -497,11 +497,15 @@ struct page *alloc_pages_reclaiming(unsigned order, unsigned flags) {
 
 // `ask`: a limit is asked, and before the pool, which reclaims before it refuses. That takes
 // the accounts' lock, so a caller that may hold a spinlock has a block only where no limit is.
+// Without `reclaim` the caller takes only what is free, and does without or asks again: nobody
+// is told of its refusal.
 static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, unsigned flags,
                                bool exempt, bool reclaim, bool ask) {
     if (order > MAX_ORDER) return NULL;
     u32 n = 1u << order;
-    if (!(ask ? account_admit(sponsor, CLASS_ALLOC, n) : account_admit_unlimited(sponsor, CLASS_ALLOC, n)))
+    if (!(!ask    ? account_admit_unlimited(sponsor, CLASS_ALLOC, n)
+          : reclaim ? account_admit(sponsor, CLASS_ALLOC, n)
+                    : account_admit_quiet(sponsor, CLASS_ALLOC, n)))
         return NULL;
     struct page *p = NULL;
     if (reclaim ? capacity_charge(n, exempt) : pool_charge(n, exempt)) {
@@ -510,7 +514,6 @@ static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, un
     }
     if (!p) {
         account_refund(sponsor, CLASS_ALLOC, n);
-        // Who takes only what is free can do without, or asks again.
         if (reclaim) account_refused(sponsor);
         return NULL;
     }
@@ -523,7 +526,7 @@ static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, un
 
 struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
                                   unsigned flags, bool exempt) {
-    return user_block(sponsor, order, flags, exempt, true, true);
+    return user_block(sponsor, order, flags, exempt, !(flags & KP_NOWAIT), true);
 }
 
 struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {

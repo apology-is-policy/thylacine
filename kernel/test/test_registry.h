@@ -733,6 +733,7 @@ void test_capacity_page_tables_charged_and_reclaimed(void);
 void test_capacity_memory_bomb_leaves_the_reserve(void);
 void test_capacity_kmalloc_user_is_the_pools(void);
 void test_capacity_call_pages_are_the_procs(void);
+void test_capacity_a_stage_is_the_budgets_then_the_pools(void);
 void test_capacity_fork_costs_the_pool_only_its_nodes(void);
 void test_mm0_today_alias_charges_each_mapping(void);
 void test_mm0_today_partial_map_retains_the_whole(void);
@@ -1906,6 +1907,7 @@ void test_srv_again_a_server_does_not_wait_for_itself(void);
 void test_srv_again_a_covered_directory_stays_covered(void);
 void test_srv_again_a_full_queue_keeps_a_place(void);
 void test_srv_again_the_first_opener_pays(void);
+void test_srv_again_no_room_is_no_connection(void);
 void test_srv_again_the_entry_takes_the_new_source(void);
 void test_srv_client_no_per_proc_cap(void);
 void test_srv_client_byte_mode_propagates_to_conn(void);
@@ -3195,6 +3197,7 @@ void test_stalk_path_unlink(void);
 void test_stalk_path_rename(void);
 void test_stalk_path_names_in_unions_and_mounts(void);
 void test_stalk_path_calls_need_no_handle(void);
+void test_stalk_path_calls_at_a_memory_limit(void);
 void test_stalk_path_too_long(void);
 
 #endif // THYLACINE_KERNEL_TEST_REGISTRY_H

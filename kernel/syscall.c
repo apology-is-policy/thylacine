@@ -1832,39 +1832,12 @@ static s64 waterhole_resize_for_proc(struct Proc *p, struct Spoor *c, u64 old, u
 // Rights gate: SYS_READ requires RIGHT_READ on the handle; SYS_WRITE
 // requires RIGHT_WRITE.
 
-// CF-3 A audit F1: the per-Proc bounce budget (an I-32-shaped resource
-// axis; PROC_BOUNCE_MAX, proc.h). The byte-I/O heap tier is TRANSIENT
-// kernel memory a Proc can hold across an indefinitely-blocking
-// dev->read/write (a held-open pipe, an idle /net socket, a hung server)
-// -- unbudgeted, threads x SYS_RW_MAX of order-5 heap per Proc, fork-
-// aggregable and buddy-fragmenting. PRINCIPAL_SYSTEM is exempt (the
-// TCB pattern shared with page/thread/child caps); charge and uncharge
-// gate on the same predicate, so the counter stays balanced.
-static bool sys_bounce_charge(struct Proc *p, u64 n) {
-    if (proc_resource_exempt(p)) return true;
-    u64 cur = __atomic_load_n(&p->bounce_bytes, __ATOMIC_RELAXED);
-    do {
-        if (cur + n > (u64)PROC_BOUNCE_MAX) return false;
-    } while (!__atomic_compare_exchange_n(&p->bounce_bytes, &cur, cur + n,
-                                          false, __ATOMIC_RELAXED,
-                                          __ATOMIC_RELAXED));
-    return true;
-}
-
-static void sys_bounce_uncharge(struct Proc *p, u64 n) {
-    if (proc_resource_exempt(p)) return;
-    __atomic_fetch_sub(&p->bounce_bytes, n, __ATOMIC_RELAXED);
-}
-
 // Where the bytes of one transfer stand in the kernel while the call sleeps in a
 // Dev: in the call's own frame up to SYS_RW_STACK, above it in one block of the
-// heap. The block is paid for either way: out of the Proc's bounce budget, by its
-// real size, or once that is used up out of the user pool, as one of the Proc's
-// call pages (proc_call_alloc).
+// heap, which the Proc pays for (proc_stage_alloc).
 struct sys_stage {
     void *heap;
-    u64   size;      // of the block
-    bool  pooled;    // it is the pool's, not the bounce budget's
+    u64   size;      // as it was asked for
 };
 
 // Room for `len` bytes. NULL, with nothing held, when neither has any or the
@@ -1875,21 +1848,13 @@ static u8 *sys_stage_take(struct Proc *p, struct sys_stage *st, u8 *frame, u64 l
                           bool shortens) {
     *st = (struct sys_stage){ .heap = NULL };
     if (frame && len <= SYS_RW_STACK) return frame;
-    st->size = PAGE_SIZE;
-    while (st->size < len) st->size <<= 1;
-    st->pooled = !sys_bounce_charge(p, st->size);
-    if (!st->pooled)   st->heap = kmalloc(st->size, shortens ? KP_NOWAIT : 0);
-    else if (shortens) st->heap = proc_call_try(p, st->size);
-    else               st->heap = proc_call_alloc(p, st->size);
-    if (!st->heap && !st->pooled) sys_bounce_uncharge(p, st->size);
+    st->size = len;
+    st->heap = shortens ? proc_stage_try(p, len) : proc_stage_alloc(p, len);
     return st->heap;
 }
 
 static void sys_stage_drop(struct Proc *p, struct sys_stage *st) {
-    if (!st->heap) return;
-    if (st->pooled) { proc_call_free(p, st->heap, st->size); return; }
-    kfree(st->heap);
-    sys_bounce_uncharge(p, st->size);
+    proc_stage_free(p, st->heap, st->size);
 }
 
 // Bytes of its caller's that a call keeps while it sleeps past them, as a spawn or an
@@ -2942,7 +2907,7 @@ static s64 sys_readlink_for_proc(struct Proc *p, const char *path, u64 path_len,
 
     // Not on the stack: the caller's path and the joined one are there already, with a
     // resolution under them.
-    char *tgt = proc_call_alloc(p, SYS_OPEN_PATH_MAX + 1u);
+    char *tgt = proc_stage_alloc(p, SYS_OPEN_PATH_MAX + 1u);
     if (!tgt)                                        return -(s64)T_E_NOMEM;
     s64 n = sys_readlink_target_for_proc(p, path, path_len, tgt);
 
@@ -2953,7 +2918,7 @@ static s64 sys_readlink_for_proc(struct Proc *p, const char *path, u64 path_len,
     if (n > 0 && (u64)n > bufsiz) n = (s64)bufsiz;
     if (n >= 0 && (!sys_validate_user_buf(buf_va, (u64)n) ||
                    uaccess_copy_out(buf_va, tgt, (u64)n) != 0)) n = -(s64)T_E_FAULT;
-    proc_call_free(p, tgt, SYS_OPEN_PATH_MAX + 1u);
+    proc_stage_free(p, tgt, SYS_OPEN_PATH_MAX + 1u);
     return n;
 }
 
@@ -5497,11 +5462,11 @@ static s64 sys_open_create_names(struct Proc *p, struct Spoor *start, u64 start_
 static s64 sys_open_create_from(struct Proc *p, struct Spoor *start, u64 start_fd_raw,
                                 const char *kpath, u64 klen, u64 omode_raw, u64 perm_raw,
                                 const struct sys_open_finish *how) {
-    struct create_path *own_path = proc_call_alloc(p, sizeof(*own_path));
+    struct create_path *own_path = proc_stage_alloc(p, sizeof(*own_path));
     if (!own_path)                                  return -(s64)T_E_NOMEM;
     s64 rc = sys_open_create_names(p, start, start_fd_raw, kpath, klen, omode_raw, perm_raw,
                                    how, own_path);
-    proc_call_free(p, own_path, sizeof(*own_path));
+    proc_stage_free(p, own_path, sizeof(*own_path));
     return rc;
 }
 
@@ -5721,7 +5686,7 @@ static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
 // one and the next page would pass over a name. `out` is filled with whole dirents up to
 // `want`; the return is the byte count (> 0), 0 at end-of-directory, or the reason it
 // ended with nothing.
-enum { UNION_RD_TMP = 2048 };   // per-member read batch (a call page, off-stack)
+enum { UNION_RD_TMP = 2048 };   // per-member read batch (off-stack)
 
 // `p` is the resolving Proc (its Territory holds the union's mount table);
 // spoor_readdir_run passes current_thread()->proc. Visible to the tests so the merge /
@@ -5746,7 +5711,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     // the last descriptor has closed: its call does (I-32).
     const u32 pages = c->union_snap->pages;
     const bool counted = proc_call_charge(p, pages);
-    u8 *tmp = counted ? proc_call_alloc(p, UNION_RD_TMP) : NULL;
+    u8 *tmp = counted ? proc_stage_alloc(p, UNION_RD_TMP) : NULL;
     if (!tmp) {
         union_list_unref(list);
         if (counted) proc_call_uncharge(p, pages);
@@ -5822,7 +5787,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
         }
     }
 
-    proc_call_free(p, tmp, UNION_RD_TMP);
+    proc_stage_free(p, tmp, UNION_RD_TMP);
     union_list_unref(list);
     proc_call_uncharge(p, pages);
     // `full` with nothing emitted means the FIRST eligible entry did not fit in
@@ -6131,10 +6096,10 @@ static s64 dir_entry_joined(struct Proc *p, const char *kpath, u64 klen, char *j
 // resolution under both.
 static s64 dir_entry_of_kpath(struct Proc *p, const char *kpath, u64 klen,
                               struct dir_entry *e) {
-    char *joined = p ? proc_call_alloc(p, SYS_OPEN_PATH_MAX + 1u) : NULL;
+    char *joined = p ? proc_stage_alloc(p, SYS_OPEN_PATH_MAX + 1u) : NULL;
     if (!joined)                                     return p ? -(s64)T_E_NOMEM : -(s64)T_E_INVAL;
     s64 rc = dir_entry_joined(p, kpath, klen, joined, e);
-    proc_call_free(p, joined, SYS_OPEN_PATH_MAX + 1u);
+    proc_stage_free(p, joined, SYS_OPEN_PATH_MAX + 1u);
     return rc;
 }
 
@@ -10725,12 +10690,12 @@ static struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *
     const char *rpath = name;
     u64 rlen = (u64)name_len;
     if (name[0] != '/') {
-        joined = proc_call_alloc(p, SYS_OPEN_PATH_MAX + 1u);
+        joined = proc_stage_alloc(p, SYS_OPEN_PATH_MAX + 1u);
         if (!joined)          { *errp = T_E_NOMEM; spoor_clunk(start); return NULL; }
         int jl = territory_join_cwd(p->territory, name, (u64)name_len,
                                     joined, SYS_OPEN_PATH_MAX + 1u);
         if (jl < 0) {
-            proc_call_free(p, joined, SYS_OPEN_PATH_MAX + 1u);
+            proc_stage_free(p, joined, SYS_OPEN_PATH_MAX + 1u);
             spoor_clunk(start);
             return NULL;
         }
@@ -10745,7 +10710,7 @@ static struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *
     *errp = T_E_NOENT;
     struct Spoor *quarry = stalk_exec(p, start, rpath, rlen, STALK_OPEN,
                                       3u /* OEXEC */, errp, &crossed_pheno);
-    proc_call_free(p, joined, SYS_OPEN_PATH_MAX + 1u);
+    proc_stage_free(p, joined, SYS_OPEN_PATH_MAX + 1u);
     spoor_clunk(start);   // borrowed by stalk; release the ref we took
     if (!quarry)                                   return NULL;
     spoor_union_forget(quarry);                    // no table names it (sys_open_private)
@@ -11833,14 +11798,14 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     struct Spoor *exe = NULL;
     int exe_err = 0;
     if (cwd && name[0] != '/') {
-        char *jbuf = proc_call_alloc(p, SYS_OPEN_PATH_MAX + 1u);
+        char *jbuf = proc_stage_alloc(p, SYS_OPEN_PATH_MAX + 1u);
         int jl = jbuf ? cwd_join(cwd, name, (u64)name_len, jbuf, SYS_OPEN_PATH_MAX + 1u) : -1;
         if (jl > 0)
             exe = exec_resolve_from_namespace_ex(p, jbuf, (size_t)jl,
                                                  &exe_size, &exe_pheno_linux, &exe_err);
         else
             exe_err = jbuf ? T_E_INVAL : T_E_NOMEM;
-        proc_call_free(p, jbuf, SYS_OPEN_PATH_MAX + 1u);
+        proc_stage_free(p, jbuf, SYS_OPEN_PATH_MAX + 1u);
     } else {
         exe = exec_resolve_from_namespace_ex(p, name, name_len,
                                              &exe_size, &exe_pheno_linux, &exe_err);
@@ -12065,14 +12030,14 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
     char *cwd_buf = NULL;
     const char *landed = NULL;
     if (cwd) {
-        cwd_buf = proc_call_alloc(p, cwd_room);
+        cwd_buf = proc_stage_alloc(p, cwd_room);
         if (!cwd_buf)                                  return -(int)T_E_NOMEM;
         char *name_out = cwd_buf + SYS_OPEN_PATH_MAX + 1u;
         s64 crc = sys_dir_landed_name(p, cwd, (u64)cwd_len,
                                       cwd_buf, SYS_OPEN_PATH_MAX + 1u,
                                       name_out, SYS_OPEN_PATH_MAX + 1u);
         if (crc < 0) {
-            proc_call_free(p, cwd_buf, cwd_room);
+            proc_stage_free(p, cwd_buf, cwd_room);
             return (int)crc;
         }
         landed = name_out;
@@ -12089,7 +12054,7 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
                                                       env_set, env_block, env_len,
                                                       account,
                                                       root_set, root, job);
-    proc_call_free(p, cwd_buf, cwd_room);
+    proc_stage_free(p, cwd_buf, cwd_room);
     return pid;
 }
 

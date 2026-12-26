@@ -111,8 +111,9 @@ client's lock are deferred past it (Concurrency below).
   an entry named twice counts twice.
 - What a call keeps for an entry is a `struct poll_slot` (its waiter, the
   snapshot; `slot_of`) and the held reference (`held_of`). For the first
-  `POLL_FEW_NFDS` = 64 the slots stand on the frame of `poll_pass` and the
-  references on that of its caller; for the others both stand in single pages, 46
+  `POLL_FEW_NFDS` = 64 the slots stand on the frame of `pass_few` and the
+  references on that of its caller (`pass_one` and one of each for the wait of a
+  terminal's reader, `poll_readable`); for the others both stand in single pages, 46
   a page, which one page more names. The frame
   bound is what the stack allows: 88 bytes an entry, so 1024 of them would walk
   through a 16 KiB kernel stack into its guard. Two frames and not one, because the
@@ -493,8 +494,9 @@ number: every snapshot is sent before the settle waits.
 
 - The end of a pass keeps its order: snapshots released → unregister →
   scribble → the frame popped → put. Each inversion is a distinct UAF/extinction.
-- `poll_pass` and what it calls never drop an object reference, and it is
-  `noinline`: either would put a last close under the slots again.
+- `poll_pass` and what it calls never drop an object reference, and the two frames it
+  runs in, `pass_few` and `pass_one`, are `noinline`: either would put a last close under
+  the slots again.
 - A new registering path must either be reachable from a retained
   handle kind or add its own ref — the inert-listener caveat is the
   worked counterexample.

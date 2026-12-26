@@ -475,6 +475,10 @@ void *kmalloc_user(size_t n, unsigned flags, bool exempt) {
     return pa_to_kva(page_to_pa(p));
 }
 
+bool kmalloc_is_user(const void *p) {
+    return (pa_to_page(kva_to_pa(p))->flags & PG_USER) != 0;
+}
+
 void *kzalloc(size_t n, unsigned flags) {
     return kmalloc(n, flags | KP_ZERO);
 }

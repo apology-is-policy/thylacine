@@ -808,6 +808,52 @@ void test_srv_again_the_first_opener_pays(void) {
     TEST_ASSERT(now[1].charge.pages == 0 && !was[1].pooled && !now[1].pooled, "CONTROL: nobody pays for the system's");
 }
 
+// ---- a payer that has no room for the new session ----------------------------------------------------
+// The dead session is held by its mount until the next one is there, so its payer needs room for two.
+// Without it the path and an open are refused, and the server hears of neither.
+void test_srv_again_no_room_is_no_connection(void) {
+    srv_registry_reset();
+    struct sa_srv *a = &g_sa_s[0], *b = &g_sa_s[1];
+    struct MemoryAccount *mine = account_child(account_root());
+    struct Proc *who = sa_maker();
+    if (who && mine) test_proc_adopt(who, mine);
+    struct Spoor *root = who && mine && sa_post(a) ? sa_open(who) : NULL;
+    u64  price = sa_paid_for(root).charge.pages;
+    bool dead  = root && sa_kill(a) && sa_post_as(b, PRINCIPAL_SYSTEM, SA_SHUT);
+    u64  lim[ACCOUNT_CLASSES];
+    for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) lim[c] = ACCOUNT_LIMIT_NONE;
+    lim[CLASS_META] = (2u * price - 1u) << PAGE_SHIFT;
+    bool bound = dead && account_set_limits(mine, lim) == 0;
+    u64  told  = bound ? mine->refused : 0;
+    int  why = 0, then_why = -1, depth = -1;
+    struct Spoor *no     = bound ? root->dev->again(root, &why) : NULL;
+    struct Spoor *opened = bound ? sa_open(who) : NULL;
+    if (bound) { depth = srv_backlog_depth(b->svc); told = mine->refused - told; }
+    lim[CLASS_META] = (2u * price) << PAGE_SHIFT;
+    bool room = bound && account_set_limits(mine, lim) == 0;
+    b->shut = false;
+    struct Spoor *then = room ? root->dev->again(root, &then_why) : NULL;
+    bool found   = then != NULL && then_why == 0;
+    u32  dropped = b->dropped;
+    if (no)     spoor_clunk(no);
+    if (opened) spoor_clunk(opened);
+    if (then)   spoor_clunk(then);
+    if (root)   spoor_clunk(root);
+    bool buried = sa_kill(b);
+    sa_maker_ends(who);
+    u64 left = mine ? account_used(mine, CLASS_META) : 1u;
+    if (mine) account_unref(mine);
+    srv_registry_reset();
+    TEST_ASSERT(bound && price > 0, "premise: a dead session, and room for another but for a page");
+    TEST_ASSERT(buried, "every thread ended");
+    TEST_ASSERT(!no && why == T_E_NOMEM, "a path through the mount is refused for want of memory");
+    TEST_ASSERT(!opened, "and so is an open");
+    TEST_EXPECT_EQ(told, 2ull, "the account is told of both");
+    TEST_ASSERT(depth == 0 && dropped == 0, "the server hears of neither");
+    TEST_ASSERT(room && found, "CONTROL: with room for two the path goes through");
+    TEST_EXPECT_EQ(left, 0ull, "and all of it is returned");
+}
+
 // ---- the one who opens is stopped: another takes the turn -----------------------------------------
 static void sa_stop(struct Proc *p, bool job, bool on) {
     irq_state_t s = proc_table_lock_acquire();

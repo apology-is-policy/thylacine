@@ -35,6 +35,7 @@
 #include <thylacine/exec.h>
 #include <thylacine/errno.h>    // errno-rollout: T_E_NOENT / T_E_ACCES assertions
 #include <thylacine/handle.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/path.h>     // #66: quarry->path assertions
 #include <thylacine/perm.h>
 #include <thylacine/proc.h>
@@ -50,6 +51,7 @@
 #include <thylacine/devsrv.h>
 #include <thylacine/vivarium.h>
 
+#include "../../mm/phys.h"
 #include "../../mm/slub.h"
 
 #include "../../arch/arm64/uart.h"
@@ -5794,6 +5796,88 @@ void test_stalk_path_names_in_unions_and_mounts(void) {
     TEST_EXPECT_EQ(x_calls, 0, "and no server was asked");
 }
 
+// What a path costs the kernel goes back at the end of its call and is no memory of the
+// program's: at its limit it still makes, removes and renames by path, and through a link.
+// With its bounce budget spent as well a link is refused, and a walk goes on one name at a
+// time, of which its account is not told.
+struct at_limit {
+    struct Proc *p;
+    struct MemoryAccount *a;
+    bool full, quiet, walked, link;
+    s64  made, un, rn, through;
+    int  batched, single;
+    u64  told_calls, told_walk, told_link;
+};
+static struct at_limit g_al;
+
+static void al_program(void *arg) {
+    (void)arg;
+    struct at_limit *l = &g_al;
+    struct Proc *self = current_thread()->proc, *p = l->p;
+    struct Spoor *root = p->territory->root_spoor;
+    const u64 dmdir = (u64)SYS_WALK_CREATE_DMDIR | 0755;
+    test_proc_adopt(self, l->a);
+    self->principal_id = 4242u;             // no exemption
+    struct page *last = alloc_user_pages(0, 0, false);
+    u64 t = l->a->refused;
+    l->full  = last && !alloc_user_pages(0, 0, false) && l->a->refused == t + 1u;
+    t = l->a->refused;
+    l->quiet = !alloc_user_pages(0, KP_NOWAIT, false) && l->a->refused == t;
+
+    g_fix_walkattrs_calls = 0;
+    l->made    = sys_mkdir_kpath_for_proc(p, "/a/two", 6, dmdir);
+    l->un      = sys_unlink_kpath_for_proc(p, "/a/b", 4, 0);
+    l->rn      = sys_rename_kpath_for_proc(p, "/a/b", 4, "/a/c", 4);
+    l->through = sys_unlink_kpath_for_proc(p, "/lndir/leaf", 11, 0);
+    l->batched = g_fix_walkattrs_calls;
+    l->told_calls = l->a->refused - t;
+
+    self->bounce_bytes = PROC_BOUNCE_MAX;
+    g_fix_walkattrs_calls = 0;
+    t = l->a->refused;
+    struct Spoor *q = stalk(p, root, "a/deep/leaf", 11, STALK_WALK, 0);
+    l->walked    = q != NULL;
+    l->single    = g_fix_walkattrs_calls;
+    l->told_walk = l->a->refused - t;
+    if (q) spoor_clunk(q);
+    t = l->a->refused;
+    q = stalk(p, root, "lndir/leaf", 10, STALK_WALK, 0);
+    l->link      = q != NULL;
+    l->told_link = l->a->refused - t;
+    if (q) spoor_clunk(q);
+    self->bounce_bytes = 0;
+    if (last) free_pages(last, 0);
+    exits("ok");
+}
+
+void test_stalk_path_calls_at_a_memory_limit(void) {
+    fixmade_reset();
+    g_al = (struct at_limit){ .p = ocp_proc("/"), .a = account_child(account_root()) };
+    u64 lim[ACCOUNT_CLASSES];
+    for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) lim[c] = ACCOUNT_LIMIT_NONE;
+    lim[CLASS_ALLOC] = PAGE_SIZE;
+    bool up = g_al.p && g_al.a && account_set_limits(g_al.a, lim) == 0;
+    int status = -1, pid = up ? rfork(RFPROC, al_program, NULL) : -1;
+    bool ran = pid > 0 && wait_pid(&status) == pid;
+    u64 left = g_al.a ? account_used(g_al.a, CLASS_ALLOC) : 1u;
+    if (g_al.a) account_unref(g_al.a);
+    if (g_al.p) ocp_teardown(g_al.p);
+
+    TEST_ASSERT(up && ran, "a program with one page");
+    TEST_ASSERT(g_al.full, "premise: it has it, and is refused another");
+    TEST_ASSERT(g_al.quiet, "who can do without is refused too, and nobody is told");
+    TEST_EXPECT_EQ(g_al.made, (s64)0, "mkdir at the limit");
+    TEST_EXPECT_EQ(g_al.un, (s64)0, "unlink");
+    TEST_EXPECT_EQ(g_al.rn, (s64)0, "rename");
+    TEST_EXPECT_EQ(g_al.through, (s64)0, "and through a link");
+    TEST_ASSERT(g_al.batched > 0, "their walks go in runs");
+    TEST_EXPECT_EQ(g_al.told_calls, 0ull, "and the account is told of no refusal");
+    TEST_ASSERT(g_al.walked && g_al.single == 0, "with the budget spent a walk goes name by name");
+    TEST_EXPECT_EQ(g_al.told_walk, 0ull, "of which the account is not told either");
+    TEST_ASSERT(!g_al.link && g_al.told_link == 1u, "CONTROL: what a link needs is refused once, and told");
+    TEST_EXPECT_EQ(left, 0ull, "nothing is left on the account");
+}
+
 // The reason for the path form: with every handle in use a Proc can still remove,
 // rename and make a directory. The control is the call that answers a handle.
 void test_stalk_path_calls_need_no_handle(void) {
@@ -6980,8 +7064,9 @@ void test_stalk_union_shortage_is_no_hole(void) {
 }
 
 // What a walk keeps while it asks a server is counted on the Proc whose thread walks
-// (I-32): the buffers of a symlink's expansion, and the members of a union too large for
-// the stack. Each by the smallest budget that serves it; the control walks for the kernel.
+// (I-32), here with its bounce budget spent: the buffers of a symlink's expansion, and the
+// members of a union too large for the stack. Each by the smallest page budget that serves
+// it; the control walks for the kernel.
 static struct { struct Proc *p, *ns; struct Spoor *root; u64 q[2]; u32 least[2], sound, left; } g_wb;
 static struct Spoor *wb_walk(u32 k, int *e) {
     return k == 0 ? stalk_err(g_wb.ns, g_wb.root, "lnb", 3, STALK_WALK, 0, e)
@@ -6990,6 +7075,7 @@ static struct Spoor *wb_walk(u32 k, int *e) {
 static long wb_legs(void *arg) {
     (void)arg;
     const u32 whole = g_wb.p->page_budget;
+    g_wb.p->bounce_bytes = PROC_BOUNCE_MAX;
     for (u32 k = 0; k < 2; k++)
         for (u32 b = 0; b <= 8u; b++) {
             int e = 0;
@@ -7004,7 +7090,8 @@ static long wb_legs(void *arg) {
             }
             g_wb.sound += e == T_E_NOMEM;
         }
-    g_wb.p->page_budget = whole;
+    g_wb.p->page_budget  = whole;
+    g_wb.p->bounce_bytes = 0;
     return 0;
 }
 

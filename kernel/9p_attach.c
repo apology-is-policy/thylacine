@@ -452,20 +452,25 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
                                         const u8 *aname, size_t aname_len,
                                         const struct Proc *who, u32 flags,
                                         int *out_err) {
-    if (!who) { if (out_err) *out_err = -T_E_INVAL; return NULL; }
+    if (!who || !cn) { if (out_err) *out_err = -T_E_INVAL; return NULL; }
+    struct p9_session_charge charge;
+    if (!p9_session_charge(who, srvconn_msize(cn), srvconn_msize(cn), &charge)) {
+        if (out_err) *out_err = -T_E_NOMEM;
+        return NULL;
+    }
     return srvconn_attach_dev9p_root_for(cn, aname, aname_len,
-        __atomic_load_n(&who->principal_id, __ATOMIC_ACQUIRE), who->primary_gid, who->account,
+        __atomic_load_n(&who->principal_id, __ATOMIC_ACQUIRE), who->primary_gid, &charge,
         flags, out_err);
 }
 
 struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn,
                                             const u8 *aname, size_t aname_len,
                                             u32 principal, u32 gid,
-                                            struct MemoryAccount *payer, u32 flags,
+                                            struct p9_session_charge *charge, u32 flags,
                                             int *out_err) {
     const bool systems = principal == PRINCIPAL_SYSTEM;    // as proc_resource_exempt says of a Proc
     if (out_err) *out_err = 0;
-    if (!cn) { if (out_err) *out_err = -T_E_INVAL; return NULL; }
+    if (!cn) { p9_session_refund(charge); if (out_err) *out_err = -T_E_INVAL; return NULL; }
     // The header calls `flags` the VALIDATED word; enforce that here rather than
     // trusting it, so the helper's admissible domain is its own property. What
     // this catches is precisely a word the /srv handler would NOT have admitted:
@@ -475,6 +480,7 @@ struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn,
     // construction. Fails closed, and never fires for the two current callers
     // (devsrv's literal 0, and a word syscall.c already validated).
     if (!sys_attach_9p_flags_ok(flags, /*srv=*/true)) {
+        p9_session_refund(charge);
         if (out_err) *out_err = -T_E_INVAL;
         return NULL;
     }
@@ -492,19 +498,14 @@ struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn,
     // does the refusal of a conn taken already (below: *out_err 0, and the
     // caller must not tear it down); every other post-init failure goes through
     // the adapter's close, which tears cn down.
-    struct p9_session_charge charge;
-    if (!p9_session_charge_to(payer, systems, srvconn_msize(cn), srvconn_msize(cn), &charge)) {
-        if (out_err) *out_err = -T_E_NOMEM;
-        return NULL;
-    }
     struct p9_srvconn_transport *adapter = kmalloc(sizeof(*adapter), KP_ZERO);
     if (!adapter) {
-        p9_session_refund(&charge);
+        p9_session_refund(charge);
         if (out_err) *out_err = -T_E_NOMEM;
         return NULL;
     }
     if (p9_srvconn_transport_init(adapter, cn) != 0) {
-        p9_session_refund(&charge);
+        p9_session_refund(charge);
         kfree(adapter);
         if (out_err) *out_err = -T_E_IO;
         return NULL;
@@ -520,7 +521,7 @@ struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn,
     // the deadline is written. The first mount keeps the conn, so the adapter's
     // reference goes without the close's teardown, and the answer is the bare -1.
     if (!srvconn_set_kernel_attached(cn)) {
-        p9_session_refund(&charge);
+        p9_session_refund(charge);
         srvconn_unref(cn);
         p9_srvconn_transport_destroy(adapter);
         kfree(adapter);
@@ -557,7 +558,7 @@ struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn,
         // adapter still holds its srvconn_ref; its close drops it AND tears cn
         // down (EOF both rings).
         struct p9_transport_ops cops = p9_srvconn_transport_ops(adapter);
-        p9_session_refund(&charge);
+        p9_session_refund(charge);
         if (cops.close) (void)cops.close(cops.ctx);
         p9_srvconn_transport_destroy(adapter);
         kfree(adapter);
@@ -589,9 +590,9 @@ struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn,
         // as the user serves.
         if (!systems || cn->server_principal != PRINCIPAL_SYSTEM ||
             srvconn_cape(cn) || srvconn_remote(cn))
-            p9_client_use_pool(att->client, charge.sponsor);
+            p9_client_use_pool(att->client, charge->sponsor);
     }
-    p9_attached_take_charge(att, &charge);
+    p9_attached_take_charge(att, charge);
 
     // B1 per-attach loose mode (I-38 opt-in), the identity cape and the remote
     // declaration: stamped on the still-private client BEFORE the root Spoor

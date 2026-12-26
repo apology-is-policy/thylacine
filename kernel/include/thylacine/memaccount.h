@@ -90,6 +90,8 @@ void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
 // charged at any level. The caller asks the pool afterwards, if it does at all, and gives the
 // charge back when the pool or the allocator refuses. May be called under as->lock.
 bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages);
+// The same for a caller that can do without: a refusal is told to nobody.
+bool account_admit_quiet(struct MemoryAccount *a, unsigned cls, u64 pages);
 // The same for a caller that may hold any spinlock, below which no limit can be asked: false,
 // with nothing charged, where one is set or announced, on `a` or above it. Takes no lock.
 bool account_admit_unlimited(struct MemoryAccount *a, unsigned cls, u64 pages);
@@ -105,7 +107,7 @@ void account_fid_charge(struct MemoryAccount *a);
 void account_fid_refund(struct MemoryAccount *a);
 // Section 6's tree lock, for retain.c, whose records it also guards. A leaf: nothing inside
 // allocates, frees, sleeps or takes another lock. It is never taken under a Burrow, handle-table
-// or driver lock, and under an address space's only by account_admit. The unlock delivers what
+// or driver lock, and under an address space's only by account_admit and its quiet form. The unlock delivers what
 // was to be told of a level meanwhile (pressure.h).
 irq_state_t account_tree_lock(void);
 void account_tree_unlock(irq_state_t irq);

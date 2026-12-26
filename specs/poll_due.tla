@@ -171,11 +171,11 @@ Drop(o) ==
     /\ UNCHANGED <<now, flag, poller>>
 
 (***************************************************************************)
-(* The poll call (sys_poll_for_proc_spoors).                               *)
+(* The poll call (poll_run and its poll_pass).                             *)
 (***************************************************************************)
 
-\* poll_unhook_all, then `expired`: every hook comes off clear, with its due
-\* time. `last` is already set only by the buggy wake below.
+\* poll_sweep and slots_init, then `expired`: every hook comes off clear, with its
+\* due time. `last` is already set only by the buggy wake below.
 Begin ==
     /\ pc = "begin"
     /\ pc' = "scan"

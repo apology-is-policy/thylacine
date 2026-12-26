@@ -1289,17 +1289,33 @@ void devsrv_connect_release(struct SrvConnectAdmission *a) {
     *a = (struct SrvConnectAdmission){0};
 }
 
+// Take the connection to its server once the session on it is paid for: one that its payer has
+// no room for never stands in the queue. 0 with *charge taken, or -errno with nothing held.
+static int srv_publish_paid(struct SrvConnectAdmission *a, struct MemoryAccount *payer,
+                            bool exempt, struct p9_session_charge *charge) {
+    const u32 msize = srvconn_msize(a->conn);
+    int rc = p9_session_charge_to(payer, exempt, msize, msize, charge) ? devsrv_connect_publish(a)
+                                                                      : -T_E_NOMEM;
+    if (rc) {
+        p9_session_refund(charge);
+        devsrv_connect_release(a);
+        return rc;
+    }
+    devsrv_connect_wake(a);
+    return 0;
+}
+
 // Make the published connection of a 9P-mode service a session: its root, or NULL with *err the
 // reason (0: a conn that carries a session already) and the conn torn down. Runs the handshake,
-// with no lock held. Drops the admission either way.
+// with no lock held. Drops the admission either way, and `charge` is the session's or returned.
 static struct Spoor *srv_session_of(struct SrvConnectAdmission *a, u32 principal, u32 gid,
-                                    struct MemoryAccount *payer, int *err) {
+                                    struct p9_session_charge *charge, int *err) {
     // Strict and uncaped: the cape's no-escalation argument rests on the
     // attacher holding the raw transport, which a 9P-mode opener never does
     // (a DMSRVCAPE post is byte-mode only, so none reaches here).
     *err = 0;
     struct Spoor *root = srvconn_attach_dev9p_root_for(a->conn, NULL, 0, principal, gid,
-                                                       payer, /*flags=*/0, err);
+                                                       charge, /*flags=*/0, err);
     // A refused take answers no errno (vote M68): that conn carries another
     // mount's session. Unreachable for the conn this open just minted, which
     // it takes first, but the helper's contract binds every caller.
@@ -1339,11 +1355,11 @@ struct Spoor *devsrv_open_again(const struct SrvAgain *of, u64 walker, int *why)
     if (rc) { *why = -rc; return NULL; }
     // Everybody's paths wait for the system's mount, so nobody's connections keep it out.
     a.last_place = of->peer_principal == PRINCIPAL_SYSTEM;
-    rc = devsrv_connect_publish(&a);
-    if (rc) { devsrv_connect_release(&a); *why = -rc; return NULL; }
-    devsrv_connect_wake(&a);
+    struct p9_session_charge charge;
+    rc = srv_publish_paid(&a, of->payer, of->peer_principal == PRINCIPAL_SYSTEM, &charge);
+    if (rc) { *why = -rc; return NULL; }
     int err = 0;
-    struct Spoor *root = srv_session_of(&a, of->peer_principal, of->peer_gid, of->payer, &err);
+    struct Spoor *root = srv_session_of(&a, of->peer_principal, of->peer_gid, &charge, &err);
     *why = root ? 0 : err ? -err : T_E_IO;
     return root;
 }
@@ -1374,12 +1390,12 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
         if (rc != -T_E_NOENT && rc != -T_E_INVAL) ref->open_errno = rc;
         return NULL;
     }
-    rc = devsrv_connect_publish(&admission);
-    if (rc) { devsrv_connect_release(&admission); return NULL; }
-    devsrv_connect_wake(&admission);
     struct SrvConn *cn = admission.conn;
 
     if (cn->byte_mode) {
+        rc = devsrv_connect_publish(&admission);
+        if (rc) { devsrv_connect_release(&admission); return NULL; }
+        devsrv_connect_wake(&admission);
         // Byte-mode endpoint: a CLIENT-direction conn Spoor. devsrv_make_conn_spoor
         // takes a dedicated ref (devsrv_close drops it).
         // The only v1.0 byte client (joey -> stratum-fs) immediately SYS_ATTACH_
@@ -1400,10 +1416,17 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
 
     // 9p-mode endpoint: wrap the SrvConn's CLIENT side into a dev9p root Spoor.
     // The blocking handshake runs lock-free here; the poster (corvus), woken
-    // above, accepts + responds concurrently. On any failure the conn is torn
-    // down so the poster's accept sees a dead conn.
+    // by the publication, accepts + responds concurrently. On any failure the conn
+    // is torn down so the poster's accept sees a dead conn.
+    const bool exempt = proc_resource_exempt(p);
+    struct p9_session_charge charge;
+    rc = srv_publish_paid(&admission, p->account, exempt, &charge);
+    if (rc) {
+        if (rc == -T_E_NOMEM) ref->open_errno = rc;
+        return NULL;
+    }
     struct SrvAgain of = {
-        .view = ref->reg, .payer = proc_resource_exempt(p) ? NULL : p->account,
+        .view = ref->reg, .payer = exempt ? NULL : p->account,
         .peer_stripes = id.stripes, .peer_pid = id.pid,
         .peer_principal = id.access.principal_id, .peer_gid = id.access.primary_gid,
         .server_principal = cn->server_principal, .server_cap_posted = admission.cap_posted,
@@ -1412,10 +1435,10 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
     for (u32 i = 0; i < ref->name_len; i++) of.name[i] = ref->name[i];
     int err = 0;
     struct Spoor *root = srv_session_of(&admission, id.access.principal_id,
-                                        id.access.primary_gid, of.payer, &err);
+                                        id.access.primary_gid, &charge, &err);
     if (!root) {
         // A handshake a caught note cancelled reports that, or the call reads EIO and
-        // no restart follows (ARCH 8.8.3), and so does a session the opener has no memory
+        // no restart follows (ARCH 8.8.3), and so does one that the kernel had no memory
         // for. Any other failure keeps the generic open error above.
         if (err == -T_E_INTR || err == -T_E_NOMEM) ref->open_errno = err;
         return NULL;

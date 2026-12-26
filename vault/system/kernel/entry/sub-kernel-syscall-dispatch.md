@@ -283,7 +283,7 @@ The readlink path is two functions, so the suite drives the core without EL0:
 
 The readlink entry holds two SYS_OPEN_PATH_MAX + 1 buffers on its 16 KiB
 kernel stack (the path scratch, the core's cwd join); the target is the
-call's own memory (`proc_call_alloc`). Tests: `sys_stat.lstat_readlink_for_proc`
+call's own memory (`proc_stage_alloc`). Tests: `sys_stat.lstat_readlink_for_proc`
 (test_stalk, the cores over the D-1 symlink fixture) and
 `syscall.dispatch_symlink_reads` (both numbers reach their handlers).
 
@@ -1334,11 +1334,18 @@ the bulk-read ceiling — two thirds of a compiler build's reads were exactly on
 
 The heap tier is user-drivable kernel memory held across a potentially
 indefinite device operation, so somebody pays for it (`struct sys_stage`,
-`sys_stage_take` / `sys_stage_drop`). First the process's bounce budget
+`sys_stage_take` / `sys_stage_drop` over `proc_stage_alloc`, [[sub-kernel-proc]]). First the process's bounce budget
 (`PROC_BOUNCE_MAX`, 512 KiB), charged with the block's real size, which for the
 largest datagram and its header is 32 KiB. Past that the user pool, counted as
 the Proc's call pages (`proc_call_alloc`, [[inv-i32]]) and refused past its
 `page_budget`. The trusted boot chain is exempt from both.
+
+What a call needs for a path is taken the same way: the joined path of a create, a removal, a
+rename, a spawn or an exec, the target of a link, a union's reading batch. Such a buffer goes
+back at the end of the call, so it is no memory of the program's, and one that is at its
+account's limit can still save its file and remove another. When these buffers left the kernel
+stack (2026-12-25) they were call pages at once, which ask the limit, so `mkdir` answered
+`ENOMEM` there (audit round 9, F3). `stalk.path_calls_at_a_memory_limit`.
 
 `struct pollfds`, a long poll's copy of the caller's entries, and the guest's two arrays
 in `viv_poll_translated` are call pages too. So is what `SYS_SPAWN_FULL_ARGV`,
@@ -1367,7 +1374,7 @@ over-budget transfer was cut for every file, and sixteen threads in
 `recvfrom(64K)` were enough to cut a datagram (B-3k audit K-F2).
 
 A step that may be smaller asks for a block that is there (`KP_NOWAIT` for the kernel's
-heap, `proc_call_try` for the pool; [[sub-kernel-mm-phys]]): 128 KiB in pieces of 4 KiB is 32
+heap and for the pool, `proc_stage_try`; [[sub-kernel-mm-phys]]): 128 KiB in pieces of 4 KiB is 32
 steps, and each would ask the machine for its last try. A message is asked for with that
 try, since its refusal reaches the program.
 

@@ -1257,3 +1257,74 @@ void test_capacity_call_pages_are_the_procs(void) {
     TEST_ASSERT(tcb != NULL && c_tcb == 0, "the TCB is neither refused nor counted");
     TEST_ASSERT(end == 0 && pool1 == pool0, "all of it is back");
 }
+
+// What a call gives back at its end (proc_stage_alloc): the bounce budget's as long as there is
+// any, and then the pool's, each returned to the one that paid. Who can do without takes only
+// what is free, so nobody's idle memory goes for it.
+static unsigned g_stage_asked;
+static u32 stage_reclaim(u32 npages) { (void)npages; g_stage_asked++; return 0; }
+
+void test_capacity_a_stage_is_the_budgets_then_the_pools(void) {
+    struct Proc *p = mk();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    p->principal_id = 0x1234u;
+    (void)image_cache_evict_idle_for_test();
+    capacity_reclaim_only_for_test(stage_reclaim);
+    g_stage_asked = 0;
+    const u32 pool0 = capacity_pool_charged();
+    void *one = proc_stage_alloc(p, 1000), *three = proc_stage_alloc(p, 3 * PAGE_SIZE);
+    const u64 b_two = p->bounce_bytes;
+    const u32 c_two = p->call_pages, p_two = capacity_pool_charged();
+    // One page of the budget is left, and the next block is of two.
+    p->bounce_bytes += PROC_BOUNCE_MAX - PAGE_SIZE - b_two;
+    void *past = proc_stage_alloc(p, PAGE_SIZE + 1u);
+    const u32 c_past = p->call_pages, p_past = capacity_pool_charged();
+    void *last = proc_stage_alloc(p, 1);
+    const u64 b_last = p->bounce_bytes;
+    p->bounce_bytes -= PROC_BOUNCE_MAX - PAGE_SIZE - b_two;
+    proc_stage_free(p, one, 1000);
+    proc_stage_free(p, past, PAGE_SIZE + 1u);
+    const u32 c_back = p->call_pages, p_back = capacity_pool_charged();
+    const u64 b_back = p->bounce_bytes;
+    proc_stage_free(p, three, 3 * PAGE_SIZE);
+    proc_stage_free(p, last, 1);
+    proc_stage_free(p, NULL, PAGE_SIZE);
+    const u64 b_none = p->bounce_bytes;
+    void *none = proc_stage_alloc(p, 0), *wrap = proc_stage_alloc(p, ~(size_t)0);
+
+    const u32 room = capacity_pool_pages() - pool0;
+    capacity_pool_park_for_test(room);
+    p->bounce_bytes = PROC_BOUNCE_MAX;
+    void *full_try = proc_stage_try(p, 1);
+    const unsigned asked_try = g_stage_asked;
+    void *full = proc_stage_alloc(p, 1);
+    const unsigned asked = g_stage_asked;
+    p->bounce_bytes = 0;
+    void *budget_try = proc_stage_try(p, 1);
+    const u64 b_try = p->bounce_bytes;
+    proc_stage_free(p, budget_try, 1);
+    capacity_pool_unpark_for_test(room);
+    p->bounce_bytes = PROC_BOUNCE_MAX;
+    void *pool_try = proc_stage_try(p, 1);
+    const u32 c_try = p->call_pages;
+    proc_stage_free(p, pool_try, 1);
+    p->bounce_bytes = 0;
+    const u32 end = p->call_pages, pool1 = capacity_pool_charged();
+    capacity_reclaim_restore_for_test();
+    drop(p);
+
+    TEST_ASSERT(one && three, "two stages");
+    TEST_EXPECT_EQ(b_two, (u64)5 * PAGE_SIZE, "are the budget's by whole blocks, a small one a page");
+    TEST_ASSERT(c_two == 0 && p_two == pool0, "and neither call pages nor the pool's");
+    TEST_ASSERT(past && c_past == 2 && p_past == pool0 + 2u, "one that the budget has no room for is both");
+    TEST_ASSERT(last && b_last == PROC_BOUNCE_MAX, "a smaller one after it is the budget's again");
+    TEST_ASSERT(c_back == 0 && p_back == pool0, "the pool's goes back to the pool");
+    TEST_EXPECT_EQ(b_back, (u64)5 * PAGE_SIZE, "and the budget's to the budget");
+    TEST_EXPECT_EQ(b_none, (u64)0, "all of it");
+    TEST_ASSERT(!none && !wrap, "a size there is no block of");
+    TEST_ASSERT(!full_try && asked_try == 0, "with neither, who can do without is refused, and nothing is reclaimed for it");
+    TEST_ASSERT(!full && asked > 0, "CONTROL: for one that cannot it is");
+    TEST_ASSERT(budget_try && b_try == PAGE_SIZE, "a full pool takes nothing from the budget");
+    TEST_ASSERT(pool_try && c_try == 1, "nor a spent budget from the pool");
+    TEST_ASSERT(end == 0 && pool1 == pool0, "all of it is back");
+}

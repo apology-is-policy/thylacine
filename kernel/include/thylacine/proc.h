@@ -178,8 +178,8 @@ u32 proc_page_budget_hard_max(void);   // = capacity_pool_pages()
 #define PROC_THREAD_BUDGET_DEFAULT 4096u
 u32 proc_default_thread_budget(void);  // = min(PROC_THREAD_BUDGET_DEFAULT, hard max)
 u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_PAGES
-// CF-3 A audit F1: per-Proc cap on TRANSIENT byte-I/O bounce heap (the
-// SYS_RW_MAX kmalloc tier in the read/write/pread/pwrite handlers).
+// CF-3 A audit F1: per-Proc cap on the TRANSIENT heap of its calls (proc_stage_alloc): the
+// SYS_RW_MAX kmalloc tier in the read/write/pread/pwrite handlers, and what a path costs.
 // 512 KiB = four concurrent 128-KiB bulk ops -- ample for the measured
 // build workloads (84% of ops run at in-flight depth 1) while bounding
 // the order-5 heap a Proc's BLOCKED ops can pin (a held-open pipe / idle
@@ -1824,11 +1824,17 @@ void proc_vouchers_end(struct Proc *p);
 // bytes, counted on p->call_pages for as long. NULL, with nothing held or counted, when
 // p's calls hold page_budget already or the pool or the buddy refuses. The free is told
 // the same n; NULL is no block.
-// proc_call_try is for a call that can do without: a buddy with no such block
-// refuses at once (KP_NOWAIT).
 void *proc_call_alloc(struct Proc *p, size_t n);
-void *proc_call_try(struct Proc *p, size_t n);
 void  proc_call_free(struct Proc *p, void *block, size_t n);
+
+// What a call needs only to do its work and gives back at its end: the stage of a transfer,
+// a path joined, a link followed. Out of the Proc's bounce budget first (PROC_BOUNCE_MAX),
+// which is the kernel's own memory and asks no limit: a program at its limit can still save
+// its file and remove another. Past the budget it is proc_call_alloc's.
+// proc_stage_try is for a call that can do without: from what is free now (KP_NOWAIT).
+void *proc_stage_alloc(struct Proc *p, size_t n);
+void *proc_stage_try(struct Proc *p, size_t n);
+void  proc_stage_free(struct Proc *p, void *block, size_t n);
 
 // The same count for memory that a call takes by other means. False, with nothing
 // counted, past page_budget or without a Proc.

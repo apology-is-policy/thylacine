@@ -538,15 +538,18 @@ void account_retain_refused(struct MemoryAccount *a, struct MemoryAccount *by) {
     limit_refused(a, by, CLASS_RETAIN);
 }
 
-// Whether every limit set on `a` or above it has room for `pages` beside what is used and set
-// aside there. One that has not is told of as refusing. The caller holds the tree lock.
+// The first account, `a` or above it, whose limit has no room for `pages` beside what is used and
+// set aside there. The caller holds the tree lock.
+static struct MemoryAccount *chain_full_at(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    while (a && limit_fits(a, cls, account_used(a, cls) + a->reserved[cls], pages)) a = a->parent;
+    return a;
+}
+
+// Whether there is none. One is told of as refusing. The caller holds the tree lock.
 static bool chain_fits(struct MemoryAccount *a, unsigned cls, u64 pages) {
-    for (struct MemoryAccount *at = a; at; at = at->parent) {
-        if (limit_fits(at, cls, account_used(at, cls) + at->reserved[cls], pages)) continue;
-        limit_refused(a, at, cls);
-        return false;
-    }
-    return true;
+    struct MemoryAccount *full = chain_full_at(a, cls, pages);
+    if (full) limit_refused(a, full, cls);
+    return !full;
 }
 
 bool account_limited(const struct MemoryAccount *a, unsigned cls) {
@@ -592,13 +595,21 @@ bool account_admit_unlimited(struct MemoryAccount *a, unsigned cls, u64 pages) {
 
 // Every charge of a chain with a limit is made under the tree lock, with the question, so two
 // cannot both take the last room. A refund takes no lock and can only make room.
-bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages) {
+static bool admit(struct MemoryAccount *a, unsigned cls, u64 pages, bool quiet) {
     if (account_admit_unlimited(a, cls, pages)) return true;
     irq_state_t s = account_tree_lock();
-    bool room = chain_fits(a, cls, pages);
+    bool room = quiet ? !chain_full_at(a, cls, pages) : chain_fits(a, cls, pages);
     if (room) charge(a, cls, pages);
     account_tree_unlock(s);
     return room;
+}
+
+bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    return admit(a, cls, pages, false);
+}
+
+bool account_admit_quiet(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    return admit(a, cls, pages, true);
 }
 
 // After what is set aside on `a` and above it has changed. The caller holds the tree lock.

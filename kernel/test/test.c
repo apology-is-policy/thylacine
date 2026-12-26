@@ -2159,6 +2159,7 @@ struct test_case g_tests[] = {
     { "capacity.fork_costs_the_pool_only_its_nodes", test_capacity_fork_costs_the_pool_only_its_nodes, false, NULL },
     { "capacity.kmalloc_user_is_the_pools", test_capacity_kmalloc_user_is_the_pools, false, NULL },
     { "capacity.call_pages_are_the_procs", test_capacity_call_pages_are_the_procs, false, NULL },
+    { "capacity.a_stage_is_the_budgets_then_the_pools", test_capacity_a_stage_is_the_budgets_then_the_pools, false, NULL },
     { "mm0.today_alias_charges_each_mapping", test_mm0_today_alias_charges_each_mapping, false, NULL },
     { "mm0.today_partial_map_retains_the_whole", test_mm0_today_partial_map_retains_the_whole, false, NULL },
     { "mm0.today_orphan_pin_charges_no_proc", test_mm0_today_orphan_pin_charges_no_proc, false, NULL },
@@ -3274,6 +3275,7 @@ struct test_case g_tests[] = {
     { "srv_again.the_first_opener_pays",
                                        test_srv_again_the_first_opener_pays,
                                                                            false, NULL },
+    { "srv_again.no_room_is_no_connection", test_srv_again_no_room_is_no_connection, false, NULL },
     { "srv_again.only_the_same_server_takes_the_place",
                                        test_srv_again_only_the_same_server_takes_the_place,
                                                                            false, NULL },
@@ -5222,6 +5224,7 @@ struct test_case g_tests[] = {
     { "stalk.path_rename", test_stalk_path_rename, false, NULL },
     { "stalk.path_names_in_unions_and_mounts", test_stalk_path_names_in_unions_and_mounts, false, NULL },
     { "stalk.path_calls_need_no_handle", test_stalk_path_calls_need_no_handle, false, NULL },
+    { "stalk.path_calls_at_a_memory_limit", test_stalk_path_calls_at_a_memory_limit, false, NULL },
     { "stalk.path_too_long", test_stalk_path_too_long, false, NULL },
     { NULL, NULL, false, NULL },          // sentinel
 };

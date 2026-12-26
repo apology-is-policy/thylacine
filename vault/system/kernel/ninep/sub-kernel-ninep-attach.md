@@ -97,8 +97,9 @@ The charge is a value the attach holds until the session exists
 buffer, `9p_srvconn_transport.session_is_paid_for`. An exempt attacher pays nothing: login's one
 session per home is the reserve's.
 A session that a mount opens again is charged to the account that paid for the first one
-(`p9_session_charge_to`, the `payer` of `srvconn_attach_dev9p_root_for`), whoever's path asked for
-it ([[sub-kernel-devsrv]]).
+(`p9_session_charge_to`), whoever's path asked for it ([[sub-kernel-devsrv]]).
+`srvconn_attach_dev9p_root_for` is given the charge and does not take it: `/srv` takes it before
+its server hears of the connection. It hands the charge to the session or returns it.
 
 ## The create ends are the conn's (2026-10-19, B-3e M7)
 

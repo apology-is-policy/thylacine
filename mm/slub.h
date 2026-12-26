@@ -132,6 +132,9 @@ void *kmalloc_user(size_t n, unsigned flags, bool exempt);
 // The pages such a block takes; 0 for a size there is no block of.
 u32   kmalloc_user_pages(size_t n);
 
+// Whether `p`, live and from kmalloc or kmalloc_user, is the second's.
+bool  kmalloc_is_user(const void *p);
+
 
 #ifdef KERNEL_TESTS
 // Live (currently-allocated) object count for one cache.

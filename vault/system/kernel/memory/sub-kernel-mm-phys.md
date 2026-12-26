@@ -198,6 +198,11 @@ be asked, so where one is set, on the account or above it, they get nothing
 2026-12-26 such a block was counted on the account and could take it past its limit (S29-546). A `spare`
 request that is refused counts as no refusal on its account: its caller does without, or asks again.
 
+`alloc_user_pages` with `KP_NOWAIT` is the third way: it asks the limits, but takes only what is
+free. Nothing is reclaimed for it, by the pool or by the buddy, and no account is told of its
+refusal (`account_admit_quiet`). Until 2026-12-26 the flag reached the buddy alone (S29-553 F4).
+`stalk.path_calls_at_a_memory_limit`, `capacity.a_stage_is_the_budgets_then_the_pools`.
+
 **The account ledger (MM-1, MM-2 step (f)).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. The account is asked and charged first (`account_admit`), so a request past a limit reclaims nothing, and the charge goes back when the pool or the buddy refuses, which `account_refused` tells the account. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
 
 ## Data structures

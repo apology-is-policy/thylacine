@@ -62,7 +62,11 @@ macro = dict(re.findall(r'^#define (NOTE_NAME_\w+)\s+"([^"]+)"', hdr, re.M))
 table = re.search(r'g_known_notes\[\] = \{\n(.*?)^\};', (root/'kernel/notes.c').read_text(), re.M | re.S).group(1)
 known = {macro.get(n, n.strip('"')) for n in re.findall(r'^    \{ ("[^"]+"|NOTE_NAME_\w+),', table, re.M)}
 assert {'interrupt', 'tty:hup'} <= known, known
-bad += [f'BAD {n}: a note of the kernel that no signal names' for n in sorted(known - have - {'sak'})]
+# Two notes stand for no signal: the trusted key's, which goes to the TCB, and the one that ends a
+# wait of one of the program's own threads. One that gets a row in Pouch leaves this list.
+no_signal = {'sak', 'threadint'}
+bad += [f'BAD {n}: a note of the kernel that no signal names' for n in sorted(known - have - no_signal)]
+bad += [f'BAD {n}: named here as a note without a signal' for n in sorted((no_signal - known) | (no_signal & have))]
 kernel = dict(re.findall(r'^\s*(?:#define )?NOTE_TAKE_(TTY_\w+)\s*=?\s*\(?1u?l*\s*<<\s*(\d+)', hdr, re.M))
 pouch = dict(re.findall(r'^#define POUCH_NOTE_TAKE_(TTY_\w+)\s+\(1ull << (\d+)\)', text[HDR], re.M))
 assert len(kernel) >= 5, kernel

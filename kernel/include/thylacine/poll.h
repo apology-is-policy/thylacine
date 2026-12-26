@@ -40,9 +40,10 @@
 //
 // HOOK LIFETIME — STACK-ALLOCATED FOR ONE PASS OF A poll CALL
 //
-//   One hook per pollfd, `nfds ≤ POLL_MAX_NFDS`: on the frame of
-//   `poll_pass` up to POLL_FEW_NFDS of them, in pages of the call's
-//   own above that. The hook MUST be unregistered before the pass
+//   One hook per pollfd, `nfds ≤ POLL_MAX_NFDS`: on the frame a pass
+//   has to itself (`pass_few`, or `pass_one` for the wait of a
+//   terminal's reader) up to POLL_FEW_NFDS of them, in pages of the
+//   call's own above that. The hook MUST be unregistered before the pass
 //   returns; a leftover hook is a dangling pointer the next
 //   readiness event will walk. specs/poll.tla `NoStaleHook` is the
 //   invariant. The references that keep the polled objects alive are

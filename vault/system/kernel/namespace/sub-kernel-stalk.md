@@ -835,14 +835,14 @@ pointers), `char namebuf[SYS_WALK_OPEN_NAME_MAX + 1]` per component, and
 logical offsets = 104 B, the served-link anchor record) — all on the 16 KiB
 kernel stack. The POUNCE run (`struct stalk_run`: `names`/`lens`/`ends[16]` +
 `struct t_stat sts[16]`, 1.8 KiB) is not: every crossing, link and 9P call of a
-resolution would lie below it. The first batched run takes it (`proc_call_alloc`,
-counted on the Proc), each way out gives it back, and without memory for it the
-path is walked one name at a time, which refuses nothing. It goes back as soon as the walk goes on by single names, and
+resolution would lie below it. The first batched run takes it (`proc_stage_try`: the bounce budget's, or
+what is free), each way out gives it back, and without memory for it the
+path is walked one name at a time, which refuses nothing and is told to nobody. It goes back as soon as the walk goes on by single names, and
 before the leaf's own steps: kept, it took the last page of a budget from the buffers of a link or the members of a large
 union, and refused a walk that has no need of it (`stalk.a_walks_memory_is_counted`). `stalk_landed` adds a `struct stalk_name` on its own frame (40
 `u16` ends + the caller's buffer pointer, ~104 B); the name buffer is the
 caller's. Symlink expansion allocates a
-`struct stalk_expand` on demand (two call pages of the walking thread's Proc, [[inv-i32]]; the double path buffer it flips
+`struct stalk_expand` on demand (two pages of the walking thread's bounce budget, or of its calls' once that is spent: `proc_stage_alloc`, [[inv-i32]]; the double path buffer it flips
 between, a target scratch, a consumed-prefix record, the follow counter, the
 ref-held `owned_base` re-anchor root, and the ref-held `owned_anchor` served
 re-anchor with its `anchor_pheno`) — freed at `stalk_expand_free`;

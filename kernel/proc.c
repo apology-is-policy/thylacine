@@ -1354,12 +1354,55 @@ static void *call_block(struct Proc *p, size_t n, unsigned flags) {
 }
 
 void *proc_call_alloc(struct Proc *p, size_t n) { return call_block(p, n, 0); }
-void *proc_call_try(struct Proc *p, size_t n)   { return call_block(p, n, KP_NOWAIT); }
 
 void proc_call_free(struct Proc *p, void *block, size_t n) {
     if (!block) return;
     kfree(block);
     proc_call_uncharge(p, kmalloc_user_pages(n));
+}
+
+// CF-3 A audit F1: the per-Proc bounce budget (an I-32-shaped resource axis). It is TRANSIENT
+// kernel memory that a Proc can hold across an indefinitely-blocking dev->read/write (a
+// held-open pipe, an idle /net socket, a hung server) -- unbudgeted, threads x SYS_RW_MAX of
+// order-5 heap per Proc, fork-aggregable and buddy-fragmenting. PRINCIPAL_SYSTEM is exempt (the
+// TCB pattern shared with page/thread/child caps); charge and uncharge gate on the same
+// predicate, so the counter stays balanced.
+static bool bounce_charge(struct Proc *p, u64 bytes) {
+    if (proc_resource_exempt(p)) return true;
+    u64 cur = __atomic_load_n(&p->bounce_bytes, __ATOMIC_RELAXED);
+    do {
+        if (cur + bytes > (u64)PROC_BOUNCE_MAX) return false;
+    } while (!__atomic_compare_exchange_n(&p->bounce_bytes, &cur, cur + bytes, false,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return true;
+}
+
+static void bounce_uncharge(struct Proc *p, u64 bytes) {
+    if (proc_resource_exempt(p)) return;
+    __atomic_fetch_sub(&p->bounce_bytes, bytes, __ATOMIC_RELAXED);
+}
+
+// By whole pages, whatever the heap makes of a small one.
+static u64 stage_bytes(size_t n) { return (u64)kmalloc_user_pages(n) << PAGE_SHIFT; }
+
+static void *stage_block(struct Proc *p, size_t n, unsigned flags) {
+    const u64 bytes = stage_bytes(n);
+    if (!p || bytes == 0) return NULL;
+    if (!bounce_charge(p, bytes)) return call_block(p, n, flags);
+    void *block = kmalloc(n, flags);
+    if (!block) bounce_uncharge(p, bytes);
+    return block;
+}
+
+void *proc_stage_alloc(struct Proc *p, size_t n) { return stage_block(p, n, 0); }
+void *proc_stage_try(struct Proc *p, size_t n)   { return stage_block(p, n, KP_NOWAIT); }
+
+// The block says which of the two paid for it.
+void proc_stage_free(struct Proc *p, void *block, size_t n) {
+    if (!block) return;
+    if (kmalloc_is_user(block)) { proc_call_free(p, block, n); return; }
+    kfree(block);
+    bounce_uncharge(p, stage_bytes(n));
 }
 
 // LINEAGE L-2: these six are now POLICY ONLY. The counters live in the

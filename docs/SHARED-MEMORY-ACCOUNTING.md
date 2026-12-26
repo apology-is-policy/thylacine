@@ -762,6 +762,16 @@ it knew. The kernel's header, libt's and libthyla-rs's carry both versions, and
 holders of an account handle sealed, as they are since section 16's step (e); its default and its errno are decided then. Until then the figure shows which session
 holds a shared table's slots, and I-32 records the two residues the ceiling will close.
 
+### A mount that opens its service again needs room for two sessions
+
+The session of a server that has died is held by its mount until the new one is there: the mount
+goes on naming something at every moment, and the dead client may still have callers on their way
+out. So its price (`p9_session_charge`, about 24 pages of `CLASS_META`) and the new one's stand
+beside each other for that time. An account whose limit has room for one of them only gets ENOMEM
+on every path through the mount until it has more, or until the mount is taken away. The refusal
+costs the server nothing: the price is asked before the connection is published
+(`srv_again.no_room_is_no_connection`).
+
 ## 16. MM-2a: the retention claim
 
 Section 10's MM-2 in five steps, each a chunk of its own: (a) the claim itself, with no
