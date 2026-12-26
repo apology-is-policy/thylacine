@@ -21,6 +21,7 @@
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/gic.h"     // a witness wakes a parked peer
 
+#include <thylacine/dev.h>
 #include <thylacine/cons.h>         // #130-R2 F2: the leaked-global-state backstop
 #include <thylacine/dev9p.h>        // the poll collector's test mode, released per test
 #include <thylacine/9p_attach.h>    // the closer's test knobs, released per test
@@ -6167,6 +6168,13 @@ static u32 test_kproc_handles(bool note) {
 
 static bool leftover_handles(void) { return test_kproc_handles(false) != 0; }
 
+// The kernel's own threads are not attached to the console (cons_caller_frozen).
+static bool leftover_attach(void) {
+    if (!proc_is_console_attached(kproc())) return false;
+    proc_revoke_console_attached(kproc());
+    return true;
+}
+
 // A device function first: its interrupts name it, and it holds the claims on its windows.
 static bool leftover_hw_claims(void) {
     u32 n = kobj_irq_test_release();
@@ -6231,6 +6239,7 @@ static const struct {
     bool        frees;
 } g_test_leftovers[] = {
     { "KPROC-NARROWED ", allowance_test_release, "test left kproc's allowance narrowed (see KPROC-NARROWED)", false },
+    { "KPROC-ATTACHED ", leftover_attach, "test left kproc attached to the console (see KPROC-ATTACHED)", false },
     { "KPROC-HANDLE ", leftover_handles, "test left a handle open in kproc's table (see KPROC-HANDLE)", false },
     { "HW-CLAIM ", leftover_hw_claims, "test left a claim on hardware (see HW-CLAIM)", true },
     { "WEFT-LEFT ", leftover_weft, "test left a weft share or binding (see WEFT-LEFT)", true },
@@ -6248,7 +6257,7 @@ static const struct {
 static void left_window(void) {}
 static void test_release_leftovers(bool standing, bool ended);
 static void test_harness_leftovers_are_put_back(void) {
-    bool none = true, found[10], again = true;
+    bool none = true, found[11], again = true;
     for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
         none = !g_test_leftovers[k].release() && none;
 
@@ -6292,6 +6301,9 @@ static void test_harness_leftovers_are_put_back(void) {
     demand_page_test_leave();
     found[8] = demand_page_test_release();
 
+    proc_mark_console_attached(kproc());
+    found[10] = leftover_attach() && !proc_is_console_attached(kproc());
+
     // A lock of its own, which stays taken.
     static spin_lock_t left_lock;
     spin_lock_init(&left_lock);
@@ -6314,6 +6326,7 @@ static void test_harness_leftovers_are_put_back(void) {
     TEST_ASSERT(found[7], "and so is a window hook left set");
     TEST_ASSERT(found[8], "a page-in knob left set is put back");
     TEST_ASSERT(found[9], "a lock walked out of, with its interrupts, is taken off this thread");
+    TEST_ASSERT(found[10], "kproc is not attached to the console any more");
     TEST_ASSERT(again, "and nothing is left then");
 }
 
@@ -6322,6 +6335,15 @@ static void test_harness_leftovers_are_put_back(void) {
 static void test_blame(const char *why, bool excused) {
     if (excused) uart_puts("(laid to no test: a stray has ended) ");
     else if (!current_test->failed) test_fail(why);
+}
+
+static void diag_after(const char *name) {
+    static u64 was; static int devs;
+    u64 now = srvconn_total_created() - srvconn_total_freed();
+    int n = 0;
+    while (n < BESTIARY_MAX && bestiary[n]) n++;
+    if (now != was) { uart_puts("\n@CONNS "); uart_puts(name); uart_puts(" "); uart_putdec(was); uart_puts(" "); uart_putdec(now); uart_puts("\n"); was = now; }
+    if (n != devs) { uart_puts("\n@DEVS "); uart_puts(name); uart_puts(" "); uart_putdec((u64)n); uart_puts("\n"); devs = n; }
 }
 
 static void test_release_leftovers(bool standing, bool ended) {
@@ -6357,6 +6379,128 @@ static void check_accounts(bool excused) {
     }
 }
 
+#include "sab.h"
+static struct Thread *g_sab_runner;
+static u32 g_sab_n, g_sab_at;
+static u16 g_sab_count[4096];
+// An assertion that something was MADE is no point to fail: where the fork worked, a forced
+// "rfork failed" leaves a child that no real failure of that line would.
+static bool sab_made(const char *m) {
+    static const char *const words[] = { "fork", "thread", "child)", "a dying", "test_dying_done" };
+    for (u32 w = 0; w < sizeof(words) / sizeof(words[0]); w++)
+        for (const char *p = m; *p; p++) {
+            u32 k = 0;
+            while (words[w][k] && p[k] == words[w][k]) k++;
+            if (!words[w][k]) return true;
+        }
+    return false;
+}
+static bool g_sab_done;
+bool test_sab(const char *msg) {
+    if (current_thread() != g_sab_runner) return false;
+    u32 n = ++g_sab_n;
+    if (g_sab_at == 0 || g_sab_done || n < g_sab_at || (msg && sab_made(msg))) return false;
+    g_sab_done = true;
+    return true;
+}
+static int g_sab_pass, g_sab_i, g_sab_sub, g_sab_tests;
+// The canaries: after each second run of a test that was made to fail, these three; the first red of each names who did it.
+#define SAB_CANS 4
+static const char *const g_sab_can_name[SAB_CANS] = { "account.query_v3_has_the_room_of_each_class", "account.ledger_reconciles_with_the_pool", "account.blocks_that_exist_are_the_ledger", "timerwait.earliest_deadline" };
+static int g_sab_can[SAB_CANS] = { -1, -1, -1, -1 };
+static bool g_sab_can_red[SAB_CANS], g_sab_can_now;
+static int g_sab_can_at = SAB_CANS;
+static const char *g_sab_who = "-";
+static u32 g_sab_who_at;
+static u32 sab_point(u32 n, int which) {
+    if (which == 0) return 1;
+    if (which == 1) return n > 2 ? n / 2 + 1 : 0;
+    return n > 1 ? n : 0;
+}
+// The next run: its index, or -1 at the end.
+static int sab_next(void) {
+    g_sab_n = 0;
+    g_sab_at = 0;
+    g_sab_done = false;
+    if (g_sab_pass == 0) {
+        while (g_tests[g_sab_tests].fn != NULL) g_sab_tests++;
+        g_sab_runner = current_thread();
+        g_sab_pass = 1;
+        g_sab_i = -1;
+    }
+    if (g_sab_pass == 1) {
+        if (++g_sab_i < g_sab_tests) return g_sab_i;
+        uart_puts("\n@PASS 2\n");
+        g_sab_pass = 2;
+        g_sab_i = (int)((u64)g_sab_tests * SAB_PART / SAB_PARTS);
+        g_sab_sub = 0;
+    }
+    g_sab_can_now = false;
+    while (g_sab_pass == 2 && g_sab_can_at < SAB_CANS) {
+        int k = g_sab_can_at++;
+        for (int t = 0; g_sab_can[k] < 0 && t < g_sab_tests; t++) {
+            const char *a = g_tests[t].name, *b = g_sab_can_name[k];
+            while (*a && *a == *b) { a++; b++; }
+            if (*a == *b) g_sab_can[k] = t;
+        }
+        if (g_sab_can[k] < 0) { uart_puts("\n@C no canary\n"); continue; }
+        g_sab_can_now = true;
+        return g_sab_can[k];
+    }
+    if (g_sab_pass == 2) {
+        int end = SAB_CONTROL ? 0 : (int)((u64)g_sab_tests * (SAB_PART + 1) / SAB_PARTS);
+        for (; g_sab_i < end; g_sab_i++, g_sab_sub = 0) {
+            u32 n = g_sab_count[g_sab_i];
+            while (g_sab_sub < 6) {
+                int s = g_sab_sub++;
+                u32 at = n ? sab_point(n, s / 2) : 0;
+                if (at == 0) continue;
+                if ((s & 1) == 0) g_sab_at = at;
+                else { g_sab_can_at = 0; g_sab_who = g_tests[g_sab_i].name; g_sab_who_at = at; }
+                return g_sab_i;
+            }
+        }
+        uart_puts("\n@PASS 3\n");
+        g_sab_pass = 3;
+        g_sab_i = -1;
+    }
+    if (++g_sab_i < g_sab_tests) return g_sab_i;
+    return -1;
+}
+static void sab_num(const char *what, u64 v) { uart_puts(" "); uart_puts(what); uart_puts("="); uart_putdec(v); }
+static void sab_canary(void) {
+    // Only a change is told.
+    int at = 0;
+    for (int k = 0; k < SAB_CANS; k++) if (g_sab_can[k] == (int)(current_test - g_tests)) at = k;
+    if (g_sab_can_red[at] == current_test->failed) return;
+    g_sab_can_red[at] = current_test->failed;
+    if (!current_test->failed) { uart_puts("\n@C "); uart_puts(current_test->name); uart_puts(" green after "); uart_puts(g_sab_who); uart_puts("\n"); return; }
+    uart_puts("\n@C "); uart_puts(current_test->name); uart_puts(" red after "); uart_puts(g_sab_who);
+    uart_puts(" at "); uart_putdec(g_sab_who_at); uart_puts(" | "); uart_puts(current_test->fail_msg ? current_test->fail_msg : "-");
+    struct MemoryAccount *r = account_root();
+    sab_num("pool", capacity_pool_pages()); sab_num("charged", capacity_pool_charged());
+    for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) { sab_num("used", account_used(r, c)); }
+    struct account_query3 q;
+    account_query3_fill(r, &q);
+    for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) sab_num("room", q.room[c]);
+    uart_puts("\n");
+}
+static void sab_record(int i) {
+    if (g_sab_can_now) { sab_canary(); return; }
+    u32 n = g_sab_n;
+    if (g_sab_pass == 1) g_sab_count[i] = (u16)(n > 65535u ? 65535u : n);
+    uart_puts("\n@R ");
+    uart_puts(g_sab_pass == 1 ? "1" : g_sab_pass == 3 ? "3" : g_sab_at ? "sab" : "rec");
+    uart_puts(" "); uart_putdec((u64)i);
+    uart_puts(" "); uart_putdec(g_sab_at);
+    uart_puts("/"); uart_putdec(g_sab_count[i]);
+    uart_puts(current_test->failed ? " FAIL " : g_test_skipped ? " SKIP " : " PASS ");
+    uart_puts(current_test->name);
+    uart_puts(" | ");
+    if (current_test->failed) uart_puts(current_test->fail_msg ? current_test->fail_msg : "-");
+    uart_puts("\n");
+}
+
 void test_run_all(void) {
     // Legacy console transition tests require the serial recovery posture.
     // Select it explicitly for the fixture; the real boot policy is restored
@@ -6379,7 +6523,7 @@ void test_run_all(void) {
     spin_unlock_irqrestore(NULL, g_test_irqs);
     clock_test_note();
 
-    for (int i = 0; g_tests[i].fn != NULL; i++) {
+    for (int i = sab_next(); i >= 0; i = sab_next()) {
         current_test = &g_tests[i];
         current_test->failed = false;
         current_test->fail_msg = NULL;
@@ -6387,7 +6531,7 @@ void test_run_all(void) {
         total_count++;
         test_wait_for_own_threads();
 
-        uart_puts("    [test] ");
+        uart_puts(g_sab_at ? "    [sab] " : "    [test] ");
         uart_puts(current_test->name);
         uart_puts(" ... ");
 
@@ -6696,6 +6840,7 @@ void test_run_all(void) {
 
         // After the threads, the Procs and the children, which may hold any of it.
         test_release_leftovers(strays.standing, strays.ended);
+        diag_after(current_test->name);
         check_accounts(strays.ended);
 
         // Held while any child of the runner lives. A test's own stray is already
@@ -6742,6 +6887,7 @@ void test_run_all(void) {
             uart_puts("PASS\n");
             passed_count++;
         }
+        sab_record(i);
     }
 
     // The waits' positive control (test.h). "spun" counts guards that actually
