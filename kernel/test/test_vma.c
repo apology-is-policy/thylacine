@@ -544,18 +544,19 @@ static int claimed_detach(struct Proc *p, u64 at, u64 len) {
     vma_dead_finish(&gone);
     return rc;
 }
-static const char *claim_pieces(struct Proc *p, struct Burrow *b, u64 pages) {
+static const char *claim_pieces(struct Proc *p, struct Burrow *b, bool claimed, u64 pages) {
     const char *error = NULL;
     const u64 each = 3u * VA_PAGE, at[2] = { VA_BASE, VA_BASE + each };
     struct retain_hold *hold[2] = { NULL, NULL };
 #define CP(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
     for (u32 i = 0; i < 2; i++) {
-        CP(retain_hold_new(burrow_retainee(b), p->account, &hold[i]) && hold[i], "a claim for each mapping");
+        CP(!claimed || (retain_hold_new(burrow_retainee(b), p->account, &hold[i]) && hold[i]),
+           "a claim for each mapping");
         struct Vma *v = vma_alloc(at[i], at[i] + each, VMA_PROT_RW, b, i * each);
         CP(v, "a mapping of three pages");
         spin_lock(&p->as->lock);
         int rc = vma_insert_in(p->as, false, v);
-        if (rc == 0) {
+        if (rc == 0 && claimed) {
             vma_retain_in(p->as, at[i], b, hold[i]);
             hold[i] = NULL;
         }
@@ -586,11 +587,15 @@ done:
 }
 void test_vma_pieces_share_a_claim(void) {
     struct test_retained was = test_retained_now();
-    for (u32 lazy = 0; lazy < 2; lazy++) {
+    // Neighbours that differ in stake and claim, in the claim alone, and in the stake alone.
+    static const struct { bool lazy, claimed; u64 pages; } turn[3] = {
+        { false, true, 8u }, { true, true, 6u }, { false, false, 0u },
+    };
+    for (u32 i = 0; i < 3; i++) {
         struct Proc *p = proc_alloc();
-        struct Burrow *b = lazy ? burrow_create_anon_lazy(6u * VA_PAGE) : burrow_create_anon(6u * VA_PAGE, false);
+        struct Burrow *b = turn[i].lazy ? burrow_create_anon_lazy(6u * VA_PAGE) : burrow_create_anon(6u * VA_PAGE, false);
         const char *error = p && b && test_proc_own_account(p)
-                          ? claim_pieces(p, b, lazy ? 6u : 8u) : "a Proc, its account and memory";
+                          ? claim_pieces(p, b, turn[i].claimed, turn[i].pages) : "a Proc, its account and memory";
         if (p) test_proc_free_drained(p);
         if (b) burrow_unref(b);
         TEST_ASSERT(error == NULL, error);
