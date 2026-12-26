@@ -1930,6 +1930,12 @@ static void leaving_gap(struct AddrSpace *as, struct vma_dead *dead) {
     spin_lock(&as->lock);
 }
 
+static struct vma_gone *leaving_left_in(const struct AddrSpace *as) {
+    struct vma_gone *g = as->leaving;
+    while (g && !g->leaving) g = g->next;
+    return g;
+}
+
 // Gives back what other calls' unmaps have taken and still hold. Others may go on
 // unmapping for as long as they like, so a thread that is to die does not wait for that:
 // true, and then the lock is free. What dies is left to the unmap's own call, which does not
@@ -1938,12 +1944,6 @@ static void leaving_gap(struct AddrSpace *as, struct vma_dead *dead) {
 //
 // The caller goes on to change the space or to copy it, so no other thread's copy runs
 // either when this returns: the lock was free, and one may have begun.
-static struct vma_gone *leaving_left_in(const struct AddrSpace *as) {
-    struct vma_gone *g = as->leaving;
-    while (g && !g->leaving) g = g->next;
-    return g;
-}
-
 bool burrow_leaving_finish(struct AddrSpace *as) {
     for (;;) {
         struct vma_gone *g = leaving_left_in(as);

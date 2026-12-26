@@ -3338,7 +3338,7 @@ struct ShareFamily *proc_image_share_fork_locked(struct Proc *parent, struct Pro
     // the child onto the parent's: a space is in one family, and the parent's
     // is published. A published space's pointer is written only here, under
     // this lock, once (NULL to a family), and without the parent's as->lock,
-    // which a clone holds across its copy (audit round 37 P2-1). The two
+    // which others hold for long walks (audit round 37 P2-1). The two
     // readers that do not hold this lock see it either way and are sound
     // either way: a clone that reads NULL gives its child a new family, which
     // its own publication moves onto this one (the arm below); an unmap fold

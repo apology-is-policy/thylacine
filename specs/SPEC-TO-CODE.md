@@ -4017,7 +4017,7 @@ site:
   COW read arm's `install_prot = vma->prot & ~WRITE` is `ptew` staying FALSE.
 - **`Held(s)` / `InitShare` / `ShareIsHolderCount`** ->
   `kernel/addrspace.c::clone_one_vma`'s `clone_cursor` dedupe: ONE
-  `burrow_clone_cow` per SOURCE Burrow per fork, every later piece of the same
+  `burrow_clone_empty` per SOURCE Burrow per fork, every later piece of the same
   Burrow mapping that clone. `cow_buggy_clone_per_piece` (`Pieces = 2`) is the
   pre-B-1a clone-per-VMA shape, and it is violated by the INITIAL state -- the
   fork itself is where that bug lives. Runtime twin:
@@ -4208,7 +4208,7 @@ second invariant and why both buggy cfgs are judged on it.
   20:36Z). Witness: `anon_merge.unmap_releases_lazy_slots`.
 
 What the model cannot see, listed so the green reads no larger: one address
-space, so no fork clone of the pagemap (`pagemap_mirror` is `cow.tla`'s
+space, so no fork clone of the pagemap (`pagemap_share_leaf` is `cow.tla`'s
 territory); the pool as a second bound above `page_count`, PHYSICAL since the round-1
 close -- charged at `alloc_user_pages`, returned at `free_pages`, a mirror of
 no counter (`capacity.pool_refuses_users_keeps_tcb`: refused at exactly K

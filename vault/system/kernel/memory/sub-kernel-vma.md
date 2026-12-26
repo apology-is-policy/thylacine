@@ -41,7 +41,7 @@ count drops `vma_remove_in` folds the share family's taint into the space's
 `guards_ever`, so a taint taken through another member outlives this space's
 mapping, and then lowers the count with a release store; the image join reads
 the count (acquire), the family and `guards_ever` without this lock (audit round
-37 P2-1: a clone holds it across its whole copy), so it sees the mapping or the
+37 P2-1: others hold it for long walks), so it sees the mapping or the
 fold, never neither (an `mprotect` split shrinks the original and inserts the
 pieces, a merge removes a piece beside its counted survivor, so the count never
 passes through zero while the bytes stay mapped; a `MAP_FIXED` replace of the
