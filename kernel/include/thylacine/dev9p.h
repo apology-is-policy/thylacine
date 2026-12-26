@@ -139,6 +139,10 @@ struct dev9p_priv {
     bool               fid_owned;  // true iff close should clunk; root Spoor's fid
                                    // (the one from p9_client_handshake) is NOT clunked
                                    // by dev9p — the higher layer manages it.
+    // The session's root, or a clone of it: set where the root is made, copied by a walk of
+    // no names, before the priv is published. The qid does not say so: the root's path is a
+    // placeholder 0 (dev9p_attach_client), which a server may give a directory below it.
+    bool               at_root;
     // G2 (the dir-fid cache; docs/FID-LIFECYCLE-DESIGN.md section 4):
     // fid_gen is the Larder invalidation-gen snapshot at the fid's MINT (the
     // RPC bind tail or a dir-fid consume). dev9p_close parks an unopened dir
@@ -510,6 +514,8 @@ void dev9p_poll_init(void);
 // (borrowing the client through a session ref), walks the poll-state hook lists
 // when an arm is answered (in process context), reaps answered arms, and
 // garbage-collects stranded ones. Snapshots are their pollers' to release.
+// Reads too for every session whose server waits for a reader
+// (docs/SRV-DRAIN-DESIGN.md).
 void dev9p_poll_pump_main(void);
 
 // Release a priv's poll state at dev9p_close (#294 cancel-at-close,
@@ -539,6 +545,7 @@ enum dev9p_poll_test_gc_mode {
     DEV9P_POLL_GC_RUN  = 0,   // collect stranded arms (production)
     DEV9P_POLL_GC_SKIP = 1,   // leave them for a close to cancel
     DEV9P_POLL_GC_HOLD = 2,   // stop between the collect and the frees
+    DEV9P_POLL_HOOK_HOLD = 3, // stop before the hooks, over a starved session's emptied ring
 };
 #ifdef KERNEL_TESTS
 void dev9p_poll_test_gc(enum dev9p_poll_test_gc_mode mode);

@@ -720,6 +720,13 @@ static bool bh_frame_is_birth(const struct exception_context *f) {
     return true;
 }
 
+// The frame lies at the top of its thread's kstack. The enter functions reset sp:
+// what stays under a first frame stays under every later syscall of the thread.
+static bool bh_frame_is_topmost(const struct Thread *th, const struct exception_context *f) {
+    return f && (u64)(uintptr_t)(f + 1) ==
+                    (u64)(uintptr_t)th->kstack_base + THREAD_KSTACK_TOTAL_SIZE;
+}
+
 static void bh_release_locked_pair(struct Proc *c) {
     // The start verb's order: clear the hold, then the resume's wake.
     irq_state_t s = proc_table_lock_acquire();
@@ -731,7 +738,7 @@ static void bh_release_locked_pair(struct Proc *c) {
 // Read a SETTLED child's head thread and its published frame. Under the lock
 // and only while the child is ALIVE: on a failing run the child may have run
 // and exited, and its thread would then be no longer ours to read.
-static void bh_inspect_parked(struct Proc *c, bool *one_thread, bool *birth,
+static void bh_inspect_parked(struct Proc *c, bool *one_thread, bool *birth, bool *topmost,
                               const struct exception_context **frame, u64 *elr) {
     irq_state_t s = proc_table_lock_acquire();
     if (c->state == PROC_STATE_ALIVE) {
@@ -740,6 +747,7 @@ static void bh_inspect_parked(struct Proc *c, bool *one_thread, bool *birth,
         const struct exception_context *f = th ? th->debug_trapframe : NULL;
         if (one_thread) *one_thread = th && th->next_in_proc == NULL;
         if (birth)      *birth = bh_frame_is_birth(f);
+        if (topmost)    *topmost = th && bh_frame_is_topmost(th, f);
         if (frame)      *frame = f;
         if (elr)        *elr = f ? f->elr : 0;
         proc_threads_unlock(c, ts);
@@ -797,9 +805,9 @@ void test_birth_hold_held_spawn_parks(void) {
     struct Proc *c = (pid > 0) ? proc_find_by_pid(pid) : NULL;
     u32 hold = c ? bh_hold_of(c) : BH_UNSEEN;
     bool settled = c && bh_wait(bh_parked_pred, c, BH_BUDGET_NS);
-    bool one_thread = false, birth = false;
+    bool one_thread = false, birth = false, topmost = false;
     if (settled)
-        bh_inspect_parked(c, &one_thread, &birth, NULL, NULL);
+        bh_inspect_parked(c, &one_thread, &birth, &topmost, NULL, NULL);
     u32 stop_req = c ? (u32)__atomic_load_n(&c->debug_stop_req, __ATOMIC_ACQUIRE) : 1u;
     int st = -1, reaped = -1;
     bool killed = false;
@@ -813,6 +821,7 @@ void test_birth_hold_held_spawn_parks(void) {
     TEST_ASSERT(settled, "the head thread settled on its own debug_rendez");
     TEST_ASSERT(one_thread, "the held child has exactly its head thread");
     TEST_ASSERT(birth, "the published frame is the zeroed first-entry frame");
+    TEST_ASSERT(topmost, "nothing of the held thunk is left on the stack above it");
     TEST_EXPECT_EQ(stop_req, 0u,
         "no debug stop is pending: the hold alone keeps the child, so the "
         "stopped-only surface stays closed, and the stop scan, which wants the "
@@ -830,7 +839,7 @@ void test_birth_hold_held_spawn_parks(void) {
     const struct exception_context *f1 = NULL, *f2 = NULL;
     u64 entry1 = 0, entry2 = 0;
     if (settled1)
-        bh_inspect_parked(c, NULL, NULL, &f1, &entry1);
+        bh_inspect_parked(c, NULL, NULL, NULL, &f1, &entry1);
     bool settled2 = false;
     u32 hold2 = BH_UNSEEN, stop2 = 0;
     st = -1;
@@ -846,7 +855,7 @@ void test_birth_hold_held_spawn_parks(void) {
         // settled, with its stopped PC still the entry.
         settled2 = bh_wait(bh_parked_pred, c, BH_BUDGET_NS);
         if (settled2)
-            bh_inspect_parked(c, NULL, NULL, &f2, &entry2);
+            bh_inspect_parked(c, NULL, NULL, NULL, &f2, &entry2);
         hold2 = bh_hold_of(c);
         stop2 = (u32)__atomic_load_n(&c->debug_stop_req, __ATOMIC_ACQUIRE);
         s = proc_table_lock_acquire();
@@ -1125,6 +1134,7 @@ struct fe_parked {
     struct Proc *c;
     int          tid;    // 0: the Proc's head thread
     bool         birth;  // the published frame is a fresh first-entry frame
+    bool         topmost;   // and lies at the top of the kstack
     u64          elr, sp, nsched;
 };
 
@@ -1145,6 +1155,7 @@ static bool fe_parked_read(struct fe_parked *w) {
             const struct exception_context *f = th->debug_trapframe;
             if (parked && f) {
                 w->birth = bh_frame_is_birth(f);
+                w->topmost = bh_frame_is_topmost(th, f);
                 w->elr   = f->elr;
                 w->sp    = f->sp;
             }
@@ -1308,6 +1319,7 @@ void test_first_entry_exec_into_stop_parks(void) {
     TEST_ASSERT(pid > 0 && c != NULL, "rfork made the exec'ing Proc");
     TEST_ASSERT(parked, "the image parked at its first entry");
     TEST_ASSERT(w.birth, "its published frame is a fresh first-entry frame");
+    TEST_ASSERT(w.topmost, "nothing of the thunk is left on the stack above it");
     TEST_ASSERT(entry != 0, "the exec published its entry");
     TEST_ASSERT(insn != 0, "the entry page was resident before the first entry (its first word read)");
     TEST_EXPECT_EQ(w.elr, entry, "its stopped PC is the image's entry");

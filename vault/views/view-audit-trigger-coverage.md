@@ -40,7 +40,7 @@ that would catch it — has the owning dossier been updated since the row last
 changed on main? — is the next increment, tracked as task #169.
 
 <!-- generated:begin -->
-**275 declared surfaces · 265 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 1 unparsed · 29 cited path(s) that do not resolve.**
+**280 declared surfaces · 270 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 1 unparsed · 30 cited path(s) that do not resolve.**
 
 ### Cited paths that do not resolve
 
@@ -48,6 +48,7 @@ changed on main? — is the next increment, tracked as task #169.
 |---|---|---|
 | **A free is a debt at once, a program's textures have a share, and wha… | `usr/ports/mesa/patches/0024` | no such file in the tree |
 | **A free is a debt at once, a program's textures have a share, and wha… | `usr/ports/mesa/patches/0025` | no such file in the tree |
+| **A server's answers are always read: the starved mark, its bell, the … | `specs/srv_drain.tla` | no such file in the tree |
 | **B-1b: the Pouch memory seam -- `mmap` at the asked prot over `SYS_BU… | `arch/aarch64/bits/syscall.h.in` | no such file in the tree |
 | **HALCYON-INSTRUMENT I-1: the second theme schema + the dispatching lo… | `usr/lib/halcyon/themes/{13` | no such file in the tree |
 | **HALCYON-INSTRUMENT I-8c-3a: the `motion` verb -- a fifth member of t… | `lib/halcyon` | no such file in the tree |

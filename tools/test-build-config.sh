@@ -282,6 +282,23 @@ bc_reset; bc_apply_preset ci; bc_export
 eq "a caller-set PROFILE outranks the ci pin" "${THYLACINE_HALCYON_PROFILE:-}" "instrument"
 unset THYLACINE_HALCYON_PROFILE
 
+echo "== T-pool-cipher: the image names it; the pi fragment asks for the one without AES =="
+unset THYLACINE_MKFS_CIPHER
+for mc_preset in "$BC_DIR_CONFIGS"/*.config; do
+    mc_name="$(basename "$mc_preset" .config)"
+    bc_reset; bc_apply_preset "$mc_name"
+    eq "$mc_name pool cipher" "$(bc_get MKFS_CIPHER)" "aegis256"
+done
+bc_reset; bc_apply_preset ci; bc_apply_fragment pi; bc_export
+eq "export MKFS_CIPHER (ci with pi)" "${THYLACINE_MKFS_CIPHER:-}" "xchacha20-siv"
+unset THYLACINE_MKFS_CIPHER
+bc_reset
+if bc_set_one MKFS_CIPHER auto >/dev/null 2>&1; then
+    eq "a cipher left to the build machine is refused" "accepted" "refused"
+else
+    eq "a cipher left to the build machine is refused" "refused" "refused"
+fi
+
 # Explicitly nondefault: a release preset must not expose the new endpoint.
 unset THYLACINE_INTERACTION_QUALIFICATION
 bc_reset; bc_apply_preset production; bc_export
