@@ -1325,7 +1325,7 @@ static void ll_guess_the_address(struct AddrSpace *as, u64 at) {
         g_ll_did = false;
     } else if (g_ll_guess == LL_REFUSED_SWAPS && g_ll_calls == 3) {
         g_ll_did        = true;          // the refused one's leaves are on their way out
-        as->page_budget = full + 100;
+        as->page_budget = full + LL_HOLE_PAGES + 100;   // the whole of a waterhole must fit
         g_ll_made       = ll_swap_hole() ? 0 : -1;
     }
 }

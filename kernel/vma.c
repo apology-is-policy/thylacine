@@ -395,14 +395,20 @@ static inline void vma_lookup_step(void) {}
 #endif
 
 // Whether taking `v` out of the list is all that taking it out of the space is: no futex list
-// names it, and no record of the space is owed anything (vma_remove_in).
+// names it, and no record of the space is owed anything (vma_remove_in). By the type, since a
+// long unmap asks it of every mapping and futex_id is in another cache line of the Burrow;
+// vma_keyed_link stops at a type with a futex_id that is missing here.
 static bool vma_in_list_alone(const struct Vma *v) {
-    return !v->burrow || (v->burrow->type != BURROW_TYPE_ANON_SHARED && !vma_is_keyed(v));
+    if (!v->burrow) return true;
+    const enum burrow_type type = v->burrow->type;
+    return type != BURROW_TYPE_ANON_SHARED && type != BURROW_TYPE_WATERHOLE;
 }
 
 // The keyed list has no order. Its head is read without the lock (torpor_key_of), so
 // it is stored whole.
 static void vma_keyed_link(struct AddrSpace *as, struct Vma *v) {
+    if (vma_in_list_alone(v))
+        extinction("vma_keyed_link: a type with futexes of its own that vma_in_list_alone does not name");
     struct KeyedVma *k = (struct KeyedVma *)v;
     k->kprev = NULL;
     k->knext = as->keyed;

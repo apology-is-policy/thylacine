@@ -204,7 +204,9 @@ from the root for each mapping. And past the first 256 the mappings leave in one
 each other as they were (`vma_run_leaves_in`), if each may leave and the list is all that knows
 it (`vma_in_list_alone`): shared anonymous memory is in `shared_maps` too and a waterhole in
 `keyed`, and one of those in the range has each mapping taken out by itself
-(`long_loops.a_run_leaves`).
+(`long_loops.a_run_leaves`). The walk asks that by the Burrow's type. Its `futex_id`, which
+says who is in `keyed`, is in another cache line, a miss for each mapping; so `vma_keyed_link`
+stops the kernel at a type that has one and is not named there.
 
 *Phase 1 decides every refusal and mutates nothing.* The shape first
 (`-T_E_INVAL`: a zero length, an unaligned base or length, a wrap, an end above
