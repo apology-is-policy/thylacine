@@ -246,6 +246,10 @@ struct Spoor *pts_interaction_watch(struct Proc *p, u64 binding_id, s64 *error);
 bool pts_interaction_test_counters(u64 binding_id, u64 epoch, u64 revision);
 u64 pts_interaction_test_exchange_next_id(u64 next);
 s64 sys_pty_register_test_native(u64 op, u64 a1, u64 a2, u64 a3);
+// Every terminal the registry holds, freed, and no hang-up posted for it: a finished test's
+// session has nobody left to tell. With them the bindings, watched or not, and a seeded next ID.
+// Returns how many there were.
+u32 pts_test_release(void);
 #endif
 
 #endif // THYLACINE_PTS_H
