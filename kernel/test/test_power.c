@@ -361,8 +361,7 @@ void test_power_no_session_after(void) {
 // one, and there with no identity asked for, as the warden starts a driver.
 void test_power_no_spawn_after(void) {
     struct Proc *me = current_thread()->proc;
-    int drained, pid[3] = { 0 }, reaped[3] = { 0 }, status[3] = { -1, -1, -1 };
-    while (wait_pid(&drained) > 0) { }
+    int pid[3] = { 0 }, reaped[3] = { 0 }, status[3] = { -1, -1, -1 };
     for (int i = 0; i < 3; i++) {
         const bool user = i < 2;
         if (i == 1) proc_sessions_close(SESSIONS_END_OFF);
@@ -389,10 +388,9 @@ static bool same(const char *a, const char *b) {
 // has let its program's file go.
 void test_power_no_session_starts(void) {
     struct Proc *me = current_thread()->proc;
-    int drained, pid[4] = { 0 }, reaped[4] = { 0 }, status[4] = { -1, -1, -1, -1 };
+    int pid[4] = { 0 }, reaped[4] = { 0 }, status[4] = { -1, -1, -1, -1 };
     bool said[4] = { false };
     s64 kept[4] = { 0 };
-    while (wait_pid(&drained) > 0) { }
     const u32 lent = PROC_FLAG_MAY_POST_SERVICE & ~__atomic_load_n(&me->proc_flags, __ATOMIC_ACQUIRE);
     __atomic_or_fetch(&me->proc_flags, lent, __ATOMIC_RELEASE);
     for (int i = 0; i < 4; i++) {
@@ -428,8 +426,7 @@ void test_power_no_session_starts(void) {
 // The mark is set from what the thunk has stamped by then: the perms come first.
 void test_power_home_is_marked(void) {
     struct Proc *me = current_thread()->proc;
-    int drained, status = -1, reaped = 0;
-    while (wait_pid(&drained) > 0) { }
+    int status = -1, reaped = 0;
     // The kernel's Proc stands in for a login until the child has ended.
     const u32 lent = (PROC_FLAG_SESSION_REGISTRY | PROC_FLAG_MAY_POST_SERVICE) &
         ~__atomic_load_n(&me->proc_flags, __ATOMIC_ACQUIRE);

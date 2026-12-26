@@ -33,7 +33,9 @@
 
 #include "../../arch/arm64/kaslr.h"
 #include "../../arch/arm64/mmu.h"
+#include "../../arch/arm64/sections.h"
 
+#include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
 #include <thylacine/types.h>
@@ -129,7 +131,7 @@ void test_directmap_vmalloc_mmio_smoke(void) {
 
 void test_directmap_stays_in_blocks(void) {
     // Nothing writes a direct-map leaf at runtime, so the buddy zone keeps the
-    // blocks build_page_tables gave it. Only the image's 8 MiB, four L3 tables that
+    // blocks build_page_tables gave it. Only the kernel's window, whose L3 tables
     // carry the image's own permissions, is page-mapped. Anything else would be
     // table memory and TLB reach spent for nothing.
     paddr_t base = 0, end = 0;
@@ -146,7 +148,7 @@ void test_directmap_stays_in_blocks(void) {
         if (mmu_directmap_is_pagemapped(pa)) paged++;
     }
     TEST_ASSERT(checked > 0, "the sweep checked no blocks");
-    TEST_ASSERT(paged <= 4u, "a block of the buddy zone outside the image is page-mapped");
+    TEST_ASSERT(paged <= (1ull << KASLR_ALIGN_BITS) / TWO_MIB, "a block of the buddy zone outside the image is page-mapped");
 
     // The query can say no: a sub-1-GiB PA is outside the direct map.
     TEST_ASSERT(!mmu_directmap_is_pagemapped(0x10000000ull),
@@ -155,6 +157,49 @@ void test_directmap_stays_in_blocks(void) {
     // And it can say yes, where the image sits inside the direct map's reach.
     paddr_t image = kaslr_kernel_pa_start();
     if ((image >> 30) >= 1u && (image >> 30) <= 8u)
-        TEST_ASSERT(mmu_directmap_is_pagemapped(image),
-            "the image's own 2 MiB is page-mapped");
+        for (u64 at = 0; at < (1ull << KASLR_ALIGN_BITS); at += TWO_MIB)
+            TEST_ASSERT(mmu_directmap_is_pagemapped((image & ~(TWO_MIB - 1)) + at),
+                "the kernel's window is page-mapped from end to end");
+}
+
+// The image and the direct map have tables of their own for the window, wired slice by
+// slice. A slice past the image's end is first used by whichever image grows into it, so
+// every page is asked for here: where it leads, whether it can be written, and whether
+// the two mappings say the same.
+void test_directmap_window_is_whole_in_both(void) {
+    const u64 window = 1ull << KASLR_ALIGN_BITS, slide = kaslr_get_offset();
+    const u64 in_block = 0x200000ull - 1u;
+    const u64 par_pa = 0x0000fffffffff000ull, par_kind = (0xffull << 56) | (3ull << 7);
+    const u64 text = (u64)(uintptr_t)_kernel_start, ro_end = (u64)(uintptr_t)_rodata_end;
+    const u64 va0 = text & ~in_block;
+    const paddr_t pa0 = kaslr_kernel_pa_start() & ~(paddr_t)in_block;
+    const bool direct = (pa0 >> 30) >= 1u && (pa0 >> 30) <= 8u;
+
+    TEST_ASSERT(slide != 0 && (slide & (window - 1u)) == 0, "the kernel's base is not a step of the slide");
+    unsigned there = 0, holes = 0, astray = 0, loose = 0, apart = 0;
+    for (u64 at = 0; at < window; at += PAGE_SIZE) {
+        const u64 va = va0 + at;
+        const u64 rd = mmu_translate_for_test((const void *)(uintptr_t)va, false);
+        const bool wr = (mmu_translate_for_test((const void *)(uintptr_t)va, true) & 1u) == 0;
+        if (rd & 1u) {
+            if (va >= text) holes++;
+        } else {
+            there++;
+            if ((rd & par_pa) != pa0 + at) astray++;
+            if (wr != (va >= ro_end)) loose++;
+        }
+        if (!direct) continue;
+        const void *alias = pa_to_kva(pa0 + at);
+        const u64 ard = mmu_translate_for_test(alias, false);
+        const bool awr = (mmu_translate_for_test(alias, true) & 1u) == 0;
+        if ((rd & 1u) != (ard & 1u) || wr != awr) apart++;
+        else if (!(rd & 1u) && ((rd ^ ard) & (par_pa | par_kind)) != 0) apart++;
+    }
+    TEST_EXPECT_EQ(astray, 0u, "a page of the kernel's window leads to another page");
+    TEST_EXPECT_EQ(loose, 0u, "a page of the kernel's window can be written and must not be, or the reverse");
+    TEST_EXPECT_EQ(apart, 0u, "the image's mapping and the direct map differ over the kernel's window");
+    // The guards: the boot stack's, one for each other CPU's boot stack and for cpu0's idle stack,
+    // and one for each overflow stack.
+    TEST_EXPECT_EQ(holes, 1u + (DTB_MAX_CPUS - 1u) + 1u + DTB_MAX_CPUS, "a page of the kernel's window is missing, or a guard is there");
+    TEST_EXPECT_EQ(there + holes, (unsigned)((va0 + window - text) / PAGE_SIZE), "a page in front of the image is mapped");
 }

@@ -401,6 +401,8 @@ unsigned sched_runnable_count(void);
 unsigned sched_runnable_count_band(unsigned band);
 void sched_dump_runnable(const char *tag);   // DEBUG (#857): all-CPU runnable set + RX-IRQ counters
 bool sched_run_counts_match_trees_for_test(void);
+bool sched_at_rest_for_test(void);                      // nothing but the caller runs or is queued, on any CPU
+bool sched_at_rest_as_cpu_takes_for_test(unsigned cpu); // the same, asked while `cpu` holds its run lock
 #endif // KERNEL_TESTS
 
 // TI-4d work-conservation telemetry. A core that parks in WFI while a runqueue

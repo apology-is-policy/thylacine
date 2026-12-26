@@ -294,8 +294,8 @@ without them. The resolver enforces this (MVP: if `BOOT_PROBES=y` and
 **An exclusion:** `FIRST_START=y` is refused with any symbol on that `BC_NOT_FOR_PEOPLE` names
 (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial line on,
 the bundle that can carry the builder's access token, the games' data, the gates' containers and libraries, and the
-large payloads that nobody has voted into such an image), and nothing is raised or lowered for the caller. `bc_export` asks
-again: a `THYLACINE_*` variable that was set before wins over its symbol. An image that has accounts with published passwords, or
+large payloads that nobody has voted into such an image) and with `SANITIZE=ubsan`, whose kernel has fewer random bits in its
+base (ARCH 6.2). Nothing is raised or lowered for the caller. `bc_export` asks again: a `THYLACINE_*` variable that was set before wins over its symbol. An image that has accounts with published passwords, or
 a way to drive it from inside, must not pass for one that is for people. The preset `people` has every one of those
 symbols written out.
 

@@ -14,7 +14,7 @@ abis: []
 design:
   - "docs/ARCHITECTURE.md section 5.3"
 created: 2026-08-02
-updated: 2026-10-27
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -30,7 +30,7 @@ counter at the load physical address. Returns the chosen slide. After it returns
 the accessors reporting the offset, the seed source, the runtime high base, and
 the cached load-PA bounds are all valid, and the canary cookie is live.
 
-The slide is **always non-zero** and always 8 MiB-aligned. Non-zero is a
+The slide is **always non-zero** and always aligned to the kernel's window, 8 MiB. Non-zero is a
 contract, not an accident: if the entropy mixes to zero in the masked bits the
 result is forced to the minimum alignment rather than left at zero, so there is
 no input under which the kernel runs unslid.
@@ -51,12 +51,16 @@ testing precisely because it is the one part of this file that is a pure functio
 — everything else is entangled with the machine state.
 
 **The slide.** Masking preserves eleven bits at 8 MiB alignment, giving 2048
-masked values inside a 16 GiB window; the non-zero contract folds the zero value
+masked values inside a 16 GiB range; the non-zero contract folds the zero value
 onto the first step, so 2047 distinct slides. That is deliberately narrower than the
 address space allows. The alignment has been widened twice, each time because a
 sanitizer build's image outgrew the fixed page-grain mapping, and each widening
 costs a bit of entropy — the current figure is the accumulated result of image
-growth, not a security calculation. Bounding the window also keeps the slide
+growth, not a security calculation. The third widening is the sanitizer's alone:
+its kernel, which only the tests run, has a window of 16 MiB and a slide of ten
+bits, and an assertion in `kaslr.c` refuses to compile any other kernel with a
+window that is not 8 MiB. The size comes from `KERNEL_WINDOW_BITS` in
+`kernel/CMakeLists.txt`, for the compiler and the linker both. Bounding the range also keeps the slide
 inside a single top-level table entry, which is what lets the table builder stay
 simple.
 
@@ -146,9 +150,11 @@ Irrelevant. One counter read, one hash, a walk over an empty section.
 
 ## Seams
 
-- [[seam-kaslr-link-va-unchecked]] — the link-time base is duplicated between
-  this header and the linker script, and both documents claim a build-time
-  cross-check that does not exist.
+None. The link-time base stands in this header and in the linker script, since
+position-independent code cannot read the linker's. `kaslr.c` exports C's value and
+C's window as the absolute symbols `c_kernel_link_va` and `c_kernel_window_bits`,
+and `kernel.ld` refuses to link when either differs from its own
+([[seam-kaslr-link-va-unchecked]], closed).
 
 ## Caveats
 
@@ -159,9 +165,10 @@ entries. Every boot that reaches the banner exercises the walk. The test it lack
 is a direct one: nothing compares a relocated slot with its expected value.
 
 **Widening the slide is not free in the way it looks.** The alignment is coupled
-to the fixed page-grain kernel mapping, and the coupling is recorded in three
-places (this header, the linker assertions, and the table builder) that must move
-together. The header's comment enumerates them.
+to the fixed page-grain kernel mapping: this header, the linker assertions and
+the table builder all take it from the build's `KERNEL_WINDOW_BITS`. Raising that
+number for the kernel people run takes a bit from its base, and the assertion in
+`kaslr.c` is there so that nobody does it in passing.
 
 **A fault-test provoker sits in `kaslr_init` (2026-10-27).** Under
 `THYLACINE_FAULT_TEST_vbar_pre_reloc` it calls `fault_test_unaligned_load` right

@@ -439,6 +439,8 @@ void p9_attached_each_starved(void (*take)(struct p9_client *c, struct p9_attach
 // release is the runner's, after every test (whether one was left set).
 void p9_attached_test_set_unlisted(void (*fn)(struct p9_client *c, u32 root_fid));
 bool p9_attached_test_unlisted_release(void);
+// As srvconn_test_unlist (srvconn.h), for the attached sessions.
+u32 p9_attached_test_unlist(void);
 #endif
 
 // srvconn_attach_dev9p_root_for: srvconn_attach_dev9p_root for an attacher given by value, which

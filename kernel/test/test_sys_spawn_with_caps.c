@@ -35,13 +35,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
-static void drain_zombies(void) {
-    int status = 0;
-    while (wait_pid(&status) > 0) { /* drain */ }
-}
-
 void test_sys_spawn_with_caps_happy_path_zero_mask(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -60,7 +54,6 @@ void test_sys_spawn_with_caps_happy_path_zero_mask(void) {
 }
 
 void test_sys_spawn_with_caps_happy_path_subset_of_parent(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -82,7 +75,6 @@ void test_sys_spawn_with_caps_happy_path_subset_of_parent(void) {
 }
 
 void test_sys_spawn_with_caps_clamps_to_parent(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -106,7 +98,6 @@ void test_sys_spawn_with_caps_clamps_to_parent(void) {
 }
 
 void test_sys_spawn_with_caps_rejects_missing_binary(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -115,7 +106,6 @@ void test_sys_spawn_with_caps_rejects_missing_binary(void) {
 }
 
 void test_sys_spawn_with_caps_rejects_oversize_name(void) {
-    drain_zombies();
     char name[SYS_SPAWN_NAME_MAX + 2];
     for (size_t i = 0; i < sizeof(name); i++) name[i] = 'a';
     name[sizeof(name) - 1] = '\0';
