@@ -376,7 +376,7 @@ index 19c4683..99dedd6 100644
  #include "PasteboardStrategy.h"
 diff --git b/Source/WebCore/platform/network/thylacine/CurlSSLHandleThylacine.cpp b/Source/WebCore/platform/network/thylacine/CurlSSLHandleThylacine.cpp
 new file mode 100644
-index 0000000..a5b6d08
+index 0000000..31dc368
 --- /dev/null
 +++ b/Source/WebCore/platform/network/thylacine/CurlSSLHandleThylacine.cpp
 @@ -0,0 +1,36 @@
@@ -412,7 +412,7 @@ index 0000000..a5b6d08
 +
 +void CurlSSLHandle::platformInitialize()
 +{
-+    setCACertPath("/etc/ssl/cert.pem"_s);
++    setCACertPath("/etc/ssl/certs/ca-certificates.crt"_s);
 +}
 +
 +} // namespace WebCore
