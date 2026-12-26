@@ -17,12 +17,20 @@ timedemo timings lie.
 Mechanism notes:
   - A single torpor wait clamps at TORPOR_MAX_TIMEOUT_US = 1 hour
     (docs/reference/80-torpor.md), so the loop re-measures remaining
-    time against a deadline computed on the requested clock
-    (SYS_CLOCK_GETTIME = 75, wired by 0001) and waits in <= 50-minute
-    chunks. Spurious returns cost one re-measure.
+    time against a deadline (SYS_CLOCK_GETTIME = 75, wired by 0001) and
+    waits in <= 50-minute chunks. Spurious returns cost one re-measure.
+  - An interval's deadline is on CLOCK_MONOTONIC whichever clock is
+    named. The kernel steps CLOCK_REALTIME by itself (it follows the
+    clock chip once a minute) and a time server steps it back; measured
+    there, a sleep of a millisecond could last as long as the step.
+    POSIX: setting CLOCK_REALTIME changes no relative sleep.
   - TIMER_ABSTIME uses the caller's deadline directly on the requested
     clock; only CLOCK_REALTIME/CLOCK_MONOTONIC are supported (EINVAL
-    otherwise, per POSIX option behavior).
+    otherwise, per POSIX option behavior). A step of the clock is seen
+    when the chunk under way ends.
+  - What is left is clamped at 285 years: a sleep of LONG_MAX seconds,
+    the usual "for ever", overflowed and returned at once. A negative
+    absolute second count is EINVAL, as on Linux.
   - An interrupt-class return (a caught note unwinding the wait)
     surfaces as EINTR with rem filled per POSIX. The death unwind
     (#811) never returns to EL0, so it needs no arm here.
@@ -31,7 +39,7 @@ Mechanism notes:
 
 --- a/src/time/clock_nanosleep.c
 +++ b/src/time/clock_nanosleep.c
-@@ -2,37 +2,81 @@
+@@ -2,37 +2,90 @@
  #include <errno.h>
  #include "syscall.h"
  
@@ -44,11 +52,13 @@ Mechanism notes:
 + * timeout ran out -- which for a sleep means the chunk COMPLETED). A single
 + * torpor wait clamps at TORPOR_MAX_TIMEOUT_US = 1 hour
 + * (docs/reference/80-torpor.md), so the loop below re-measures the remaining
-+ * time on each iteration against a deadline computed on the requested clock;
-+ * spurious returns re-loop the same way, costing only a re-measure.
-+ * TIMER_ABSTIME uses the caller's deadline directly. An interrupt-class
-+ * return (a caught note unwinding the wait) surfaces as EINTR with rem
-+ * filled per POSIX; the death unwind never returns to EL0 at all.
++ * time on each iteration against a deadline; spurious returns re-loop the same
++ * way, costing only a re-measure. An interval's deadline is on CLOCK_MONOTONIC
++ * whichever clock is named: the wall clock can be set, and stepped back, while
++ * the caller sleeps, and POSIX has that change no interval. TIMER_ABSTIME uses
++ * the caller's deadline on the caller's clock. An interrupt-class return (a
++ * caught note unwinding the wait) surfaces as EINTR with rem filled per POSIX;
++ * the death unwind never returns to EL0 at all.
 + *
 + * SDL_Delay and every port-side frame pacer sit on this path -- before this
 + * patch nanosleep was an unwired 0xFFFF sentinel (-ENOSYS) and delays
@@ -57,15 +67,25 @@ Mechanism notes:
  
 +#define THYLA_TORPOR_CHUNK_US 3000000000LL /* 50 min, under the 1 h clamp */
 +
-+static void thyla_clock_now(clockid_t clk, struct timespec *out)
++/* 285 years: what a long long holds in nanoseconds. A longer sleep, the usual
++ * "for ever", is this long. */
++#define THYLA_SLEEP_MAX_S 9000000000LL
++
++static long long thyla_left_ns(clockid_t clk, const struct timespec *dl)
 +{
-+	__syscall(SYS_clock_gettime, clk, out);
++	struct timespec now;
++	long long s;
++
++	__syscall(SYS_clock_gettime, clk, &now);
++	s = dl->tv_sec - now.tv_sec;
++	if (s < 0) return 0;
++	if (s > THYLA_SLEEP_MAX_S) s = THYLA_SLEEP_MAX_S;
++	return s * 1000000000LL + (dl->tv_nsec - now.tv_nsec);
 +}
 +
  int __clock_nanosleep(clockid_t clk, int flags, const struct timespec *req, struct timespec *rem)
  {
-+	struct timespec dl, now;
-+	long long rem_ns;
++	struct timespec dl;
 +
  	if (clk == CLOCK_THREAD_CPUTIME_ID) return EINVAL;
 -#ifdef SYS_clock_nanosleep_time64
@@ -87,14 +107,16 @@ Mechanism notes:
 -		rem->tv_sec = ts32[0] + extra;
 -		rem->tv_nsec = ts32[1];
 +	if (clk != CLOCK_REALTIME && clk != CLOCK_MONOTONIC) return EINVAL;
++	if (req->tv_sec < 0) return EINVAL;
 +	if (req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) return EINVAL;
 +
 +	if (flags & TIMER_ABSTIME) {
 +		dl = *req;
 +	} else {
-+		if (req->tv_sec < 0) return EINVAL;
-+		thyla_clock_now(clk, &dl);
-+		dl.tv_sec += req->tv_sec;
++		clk = CLOCK_MONOTONIC;
++		__syscall(SYS_clock_gettime, clk, &dl);
++		dl.tv_sec += req->tv_sec < THYLA_SLEEP_MAX_S
++			? req->tv_sec : THYLA_SLEEP_MAX_S;
 +		dl.tv_nsec += req->tv_nsec;
 +		if (dl.tv_nsec >= 1000000000L) {
 +			dl.tv_nsec -= 1000000000L;
@@ -109,16 +131,13 @@ Mechanism notes:
 -#endif
 +
 +	for (;;) {
-+		long long us;
++		long long us, left = thyla_left_ns(clk, &dl);
 +		unsigned int word = 0;
 +		long r;
 +
-+		thyla_clock_now(clk, &now);
-+		rem_ns = (long long)(dl.tv_sec - now.tv_sec) * 1000000000LL
-+		       + (dl.tv_nsec - now.tv_nsec);
-+		if (rem_ns <= 0) return 0;
++		if (left <= 0) return 0;
 +
-+		us = (rem_ns + 999) / 1000;
++		us = (left + 999) / 1000;
 +		if (us > THYLA_TORPOR_CHUNK_US) us = THYLA_TORPOR_CHUNK_US;
 +
 +		/* Nobody wakes &word: 0 = spurious (re-loop), -ETIMEDOUT = the
@@ -127,12 +146,10 @@ Mechanism notes:
 +		if (r == 0 || r == -ETIMEDOUT) continue;
 +
 +		if (rem && !(flags & TIMER_ABSTIME)) {
-+			thyla_clock_now(clk, &now);
-+			rem_ns = (long long)(dl.tv_sec - now.tv_sec) * 1000000000LL
-+			       + (dl.tv_nsec - now.tv_nsec);
-+			if (rem_ns < 0) rem_ns = 0;
-+			rem->tv_sec = rem_ns / 1000000000LL;
-+			rem->tv_nsec = rem_ns % 1000000000LL;
++			left = thyla_left_ns(clk, &dl);
++			if (left < 0) left = 0;
++			rem->tv_sec = left / 1000000000LL;
++			rem->tv_nsec = left % 1000000000LL;
 +		}
 +		return r == -EINTR ? EINTR : (int)-r;
 +	}

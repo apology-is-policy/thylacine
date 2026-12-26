@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -72,8 +72,12 @@ behaviour, and exec init.
 - **Identity-map retirement after secondaries.** Their bring-up trampoline runs
   through the identity map until it re-anchors to high addresses. Retiring
   earlier strands them.
-- **The wall-clock anchor before SMP.** Written once while one CPU runs, which is
-  what makes a single unsynchronized value sufficient for every later reader.
+- **The wall-clock anchor before SMP.** Written while one CPU runs, so every later
+  reader finds one; what changes it at runtime is one word under the writers' lock
+  ([[sub-kernel-timer]]). The chip's line is reserved for the kernel before any
+  driver can ask (`clockwatch_init`). The thread that compares the clock with the
+  chip (`clockwatch_start`) starts after the suite. It always sleeps with a
+  deadline, and the tests of the timed sleepers count every one there is.
 - **The tree relocated after the allocator, before retirement.** It needs
   somewhere to go, and it must be somewhere durable before its original mapping
   is withdrawn.

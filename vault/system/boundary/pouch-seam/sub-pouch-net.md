@@ -31,7 +31,7 @@ validated-by: [prose, gate-smp]
 locks: [lock-pouch-sock-table]
 design: ["docs/POUCH-DESIGN.md", "docs/NET-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -437,7 +437,8 @@ round against this surface before it had a node).
   round-up carried into `tv_sec` with a `+= 1` that overflowed at TIME_MAX
   (then `select()` answered `EINVAL`). 0042 clamps before the multiply
   (anything above `INT_MAX/1000` s is the `INT_MAX`-ms ceiling) and stops the
-  carry at `INT_MAX` s. `/pouch-hello-poll` leg 5 pins all three with a
+  carry at `INT_MAX` s. (`/pouch-hello-poll sleeper` is no leg of it but joey's sleeping
+  program, [[sub-pouch-thread]].) `/pouch-hello-poll` leg 5 pins all three with a
   helper thread whose late byte the call must still be parked to receive.
 - **The tag-aware set is still not the POSIX set** (census 2026-09-21: every
   site in the patched `src/` that passes an fd to a raw syscall, outside
