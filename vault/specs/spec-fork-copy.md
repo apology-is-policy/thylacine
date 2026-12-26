@@ -1,0 +1,60 @@
+---
+id: spec-fork-copy
+type: spec
+title: "fork_copy.tla"
+models: [sub-kernel-addrspace, sub-kernel-burrow, sub-kernel-fault]
+pins: [inv-i44, inv-i9]
+cfgs:
+  - "fork_copy.cfg -- clean, two pages, two other threads, two forks: CopyIsTheEnd + ChildIsAlone + ShareIsHolders + FlagHasAFork + WaitersGoOn; 274995 distinct states"
+  - "fork_copy_three.cfg -- clean, three pages, one fork, maps and unmaps: 568755 distinct states"
+  - "fork_copy_buggy_fault_goes_on.cfg -- a page fault does not wait for the copy: CopyIsTheEnd"
+  - "fork_copy_buggy_change_goes_on.cfg -- a map or an unmap does not wait: CopyIsTheEnd"
+  - "fork_copy_buggy_exit_uncounted.cfg -- a copy does not wait for an exiting thread, whose fault puts a writable leaf back on a copied page: CopyIsTheEnd"
+  - "fork_copy_buggy_leaf_stays.cfg -- a piece shares the page and leaves the leaf: ChildIsAlone"
+  - "fork_copy_buggy_flag_late.cfg -- the mappings are flagged after the others were let go: ChildIsAlone"
+  - "fork_copy_buggy_fail_keeps_flag.cfg -- a failed fork leaves its flags: FlagHasAFork"
+  - "fork_copy_buggy_late_register.cfg -- a waiter looks in one hold and registers in another: WaitersGoOn (temporal)"
+  - "fork_copy_buggy_fail_stays_shut.cfg -- a failed fork wakes nobody: WaitersGoOn (temporal)"
+gate: "any change to the order of a fork's copy, to who waits for it, or to the exit's clear-child-tid store; specs/check-fork-copy.sh runs the ten cfgs, pins the clean and the temporal counts, judges each buggy cfg by the NAME TLC reports, and refuses a cfg it does not name"
+created: 2026-12-26
+updated: 2026-12-26
+---
+## Abstraction
+
+[[spec-cow]] begins where a fork has ended. This is the fork: a copy that lets the
+address space's lock go between two pieces, and the parent's other threads in the
+middle of it. One step is one hold of that lock, or one store in hardware.
+
+A page stands for a mapping of one page. `slot` is the parent's frame of it, `leaf`
+its page table entry, `cow` the routing to the break, `val` what a frame holds. The
+child is the frames it was given (`child`), and `snap` what they held when the copy
+ended.
+
+- **CopyIsTheEnd**: at its end the child has every page and every mapping as the
+  parent has them at that instant.
+- **ChildIsAlone**: nothing the parent does after it reaches a frame of the child.
+- **FlagHasAFork**: a mapping is flagged only if a fork that succeeded copied it.
+- **WaitersGoOn**: whoever waits for a copy goes on. The one fairness it needs is
+  the fork's own: a CPU for its next piece.
+
+Beneath the model, said so the green reads no larger: the free of a frame and the
+break against a peer in ANOTHER space ([[spec-cow]]), who pays ([[spec-payer]],
+[[spec-capacity]]), the cursors a copy parks on Burrows and stakes, and how a
+sleeper is registered and woken (one step here). Whether every caller that changes
+a space waits is a question to the code, where the four functions that change it ask.
+
+A load under a counted lock is refused while a copy runs and has no step here: its
+caller tries again without the lock, which is `Wait`.
+
+## What the model found
+
+The first draft let an access that may not sleep go on in the middle of a copy. An
+exiting thread's store to its thread-id word would then have put a writable leaf back
+on a page already copied, and every thread could have stored through it: the child
+would miss that store and have a later one. Hence `ExitSays`. It was found in writing
+the action down; `BUGGY_EXIT_UNCOUNTED` keeps it.
+
+## Action-site map
+
+The code is not written. [[dec-2026-12-26-standstill]] has the operator's vote, and
+`specs/SPEC-TO-CODE.md`, section "fork_copy.tla", what each action demands.
