@@ -1901,7 +1901,11 @@ anchors are the H-2 / H-3b / H-3c / H-3d / KT-1 trigger rows +
   (`LaidBlock.blobs`, `LaidImage`); the frame's blob table shares it too (`cartoon::Blob`
   counts its holders). It is had by a reservation that can be refused: the place is then a
   plain rect for that frame. A guess (`View::Last`, `View::Likely`) resamples nothing and
-  vouches for no row when an image lies among its own.
+  vouches for no row when an image lies among its own. The live tail is kept between frames for
+  the click's sake, with all its lines and no picture; the frame lays it again for the view
+  when a picture is in it, and the blob table goes once the frame is painted. Before that a
+  session held two whole copies of the last picture it had shown: 8 MiB of the room that the
+  limit for the next one was made of (S29-625, measured with a picture of 256 x 4096).
 
 ## Error paths
 

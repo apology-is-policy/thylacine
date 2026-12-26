@@ -28,8 +28,8 @@ use alloc::vec::Vec;
 
 use crate::grid::Grid;
 use crate::layout::{
-    block_gap_between, caret_in_block, layout_block_in, layout_block_media, render_block, View, LaidBlock,
-    LaidLine, Sheet,
+    block_gap_between, caret_in_block, layout_block_in, render_block, LaidBlock, LaidLine, Sheet,
+    View,
 };
 use crate::menu::{run_rect, ObjRun};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
@@ -822,7 +822,7 @@ impl Tile {
         // at the full. Nothing under legacy (the lane is 0).
         let lane = crate::indicator::lane(sheet);
         let mut passes = 0u8;
-        let (lay_w, mut open_lb, live_lb, prov, total, tail_gap, content_h) = loop {
+        let (lay_w, mut open_lb, live_b, live_lb, prov, total, tail_gap, content_h) = loop {
             passes += 1;
             let lay_w = widthi - if self.lane { lane } else { 0 };
             self.laid_last += self.sync_heights(lay_w, sheet, gs);
@@ -860,7 +860,9 @@ impl Tile {
                 &self.spans,
                 self.grid.top_continues(),
             );
-            let live_lb = layout_block_media(&live_b, lay_w, sheet, gs, Some(&self.media));
+            // All its lines, for a click finds its cell among them, and no
+            // picture: one can be taller than the view.
+            let live_lb = layout_block_in(&live_b, lay_w, sheet, gs, Some(&self.media), View::Last(i32::MAX), None);
             self.laid_last += 1;
             self.laid_lines_last += live_lb.lines.len();
 
@@ -887,10 +889,10 @@ impl Tile {
                 // it): the flag clears so a later Instrument sheet decides
                 // afresh rather than inheriting a stale reservation.
                 self.lane = false;
-                break (lay_w, open_lb, live_lb, prov, total, tail_gap, content_h);
+                break (lay_w, open_lb, live_b, live_lb, prov, total, tail_gap, content_h);
             }
             if overflow == self.lane {
-                break (lay_w, open_lb, live_lb, prov, total, tail_gap, content_h);
+                break (lay_w, open_lb, live_b, live_lb, prov, total, tail_gap, content_h);
             }
             // BOUNDED (r2 B-F1): the loop rested on "narrowing never
             // shortens", and a layout rule that was not monotone in the
@@ -904,7 +906,7 @@ impl Tile {
             // picture is stable across frames, never a per-frame flip.
             if passes >= 2 {
                 if self.lane {
-                    break (lay_w, open_lb, live_lb, prov, total, tail_gap, content_h);
+                    break (lay_w, open_lb, live_b, live_lb, prov, total, tail_gap, content_h);
                 }
                 self.lane = true;
                 continue;
@@ -1042,7 +1044,12 @@ impl Tile {
                 });
             }
         }
-        render_block(cart, &live_lb, y, gs);
+        if live_lb.keeps(-y, view_end - y) {
+            render_block(cart, &live_lb, y, gs);
+        } else {
+            let view = View::Rows(-y, view_end - y);
+            render_block(cart, &layout_block_in(&live_b, lay_w, sheet, gs, Some(&self.media), view, None), y, gs);
+        }
         // The caret: ONE source of truth (the grid cursor), placed at the
         // proportional x of its character boundary (HALCYON 14.13; subsumes s2,
         // the stray cursor adrift from the rows).
@@ -5539,6 +5546,98 @@ mod tests {
         assert!(t.place_image(0xd, 1, 1, vec![1]));
         t.forget_history();
         assert!(t.media.contains(0xd));
+    }
+
+    /// A frame lays and keeps what its view shows. The oracle is the same tile
+    /// drawn so tall that all of it is in view: a frame at any place in the
+    /// history is those rows of it.
+    #[test]
+    fn a_frame_is_the_whole_tile_cut_to_its_view() {
+        let mut gs = GlyphSource::new_vendored(512);
+        let sheet = crate::layout::daylight_sheet(100);
+        let mut t = daylight_tile(40, 6);
+        let line = |text: &str, span: u32| -> Vec<Cell> { text.chars().map(|c| Cell { span, ..cell(c) }).collect() };
+        let scroll = |t: &mut Tile, rows: Vec<Vec<Cell>>| {
+            t.apply(Record::ScrollOff { wrapped: vec![false; rows.len()], rows });
+        };
+        assert!(t.place_image(0xa, 64, 900, (0..64 * 900).map(|p| 0xFF00_0000 | p).collect()));
+        assert!(t.place_image(0xb, 50, 40, (0..2000).map(|p| 0xFF10_0000 | p).collect()));
+        t.apply(osc(1, "zone;k=output"));
+        t.apply(osc(2, &alloc::format!("obj;type=inline-image;ref={:032x}", 0xau128)));
+        t.apply(osc(3, "/obj"));
+        t.apply(osc(4, &alloc::format!("obj;type=inline-image;ref={:032x}", 0xbu128)));
+        t.apply(osc(5, "/obj"));
+        for part in 0..3 {
+            for i in 0..90 {
+                scroll(&mut t, vec![line(&alloc::format!("part {part} line {i} of a long history"), 0)]);
+            }
+            scroll(&mut t, vec![line("a tall picture", 2), line("a small one", 4)]);
+            if part == 0 {
+                t.apply(osc(6, "/zone"));
+                t.apply(osc(7, "zone;k=output"));
+            }
+        }
+        let row = |r: u16, cells: Vec<Cell>| cells.into_iter().enumerate().map(move |(c, cell)| (r, c as u16, cell));
+        t.apply(Record::CellDiff {
+            changed: row(0, line("a tall picture", 2)).chain(row(1, line("the prompt", 0))).collect(),
+            cursor: (1, 4, true),
+            wrapped: vec![],
+            top_continues: false,
+        });
+        assert!(t.scrollback.frozen_blocks().iter().any(|b| b.items.len() > 80), "premise: a long frozen block");
+        assert!(t.scrollback.open_block().items.len() > 150, "premise: a long open one");
+
+        let (w, h) = (300usize, 260usize);
+        let rows = crate::select::Rows::of(&t.scrollback, 6);
+        let mark = |t: &Tile, i: usize| {
+            let fr = rows.get(&t.scrollback, i).unwrap();
+            Mark { block: block_key(&t.scrollback, fr).unwrap(), item: fr.item, row: fr.row, obj: None }
+        };
+        let last = rows.len() - 1;
+        let mut selection = crate::select::Sel::at(rows.hist(), crate::select::Stamp::default());
+        selection.anchor = Some(40);
+        let bands = selection_bands(&t.scrollback, &rows, &selection);
+        let (mut seen_open_twice, mut most) = (0, 0);
+        for (at, bands) in [
+            (None, None),
+            (Some(0), None),
+            (Some(50), bands),
+            (Some(rows.hist() - 100), bands),
+            (Some(rows.hist() - 3), None),
+            (Some(rows.hist()), bands),
+            (Some(last), None),
+        ] {
+            let mark = at.map(|i| mark(&t, i));
+            let mut draw = |t: &mut Tile, h: usize, su: &mut i32| {
+                let mut cart = Cartoon::new();
+                let content = t.render_selected(&mut cart, w, h, &mut gs, &sheet, su, mark, bands.as_ref());
+                let mut px = vec![0u32; w * h];
+                cartoon::execute(&cart, &gs.packer.store, &cart.blobs, &mut px, w, None);
+                let copied: usize = cart.blobs.blobs.iter().map(|b| b.argb.capacity()).sum();
+                (content, px, copied, cart.ops.len())
+            };
+            let (content, _, _, _) = draw(&mut t, 1, &mut 0);
+            let (again, whole, _, ops) = draw(&mut t, content as usize, &mut 0);
+            assert_eq!(again, content);
+            let max_up = content - h as i32;
+            assert!(max_up > 4000, "premise: {content} px of content");
+            for su in (0..max_up).step_by(331).chain([1, max_up - 1, max_up]) {
+                let mut su = su;
+                let laid = t.laid_last;
+                let (c, px, copied, n) = draw(&mut t, h, &mut su);
+                seen_open_twice += usize::from(t.laid_last > laid);
+                assert_eq!(c, content);
+                let top = (content - h as i32 - su) as usize;
+                let differ = (0..h).find(|&y| px[y * w..][..w] != whole[(top + y) * w..][..w]);
+                assert_eq!(differ, None, "row {differ:?} of the view at {su}, the cursor on {at:?}");
+                most = most.max(copied);
+                assert!(copied <= w * h, "{copied} pixels copied for a view of {}", w * h);
+                assert!(n < ops / 2 || ops < 100, "{n} ops for a view, {ops} for all of it");
+                assert!(t.live_laid.as_ref().is_some_and(|l| l.0.blobs.is_empty()), "no picture is held between frames");
+            }
+        }
+        assert!(seen_open_twice > 0, "premise: a guess at the view was wrong once");
+        assert!(most >= 64 * h, "premise: a view full of the tall picture, not {most} pixels");
     }
 
     #[test]

@@ -1045,6 +1045,8 @@ impl SessionTile {
             return Ok(());
         };
         cartoon::execute(cart, &gs.packer.store, &cart.blobs, surf.pixels(), sw, None);
+        // A picture's rows were this frame's; the next has its own.
+        cart.blobs = cartoon::BlobStore::new();
         let presented = surf.present(None);
         if presented.is_err() {
             // A dropped frame, never death (#31); re-render next pass.
