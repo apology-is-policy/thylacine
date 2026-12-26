@@ -1122,6 +1122,75 @@ void test_handles_move(void) {
     test_proc_drop(p);
 }
 
+// SYS_HANDLE_DUP_TO + SYS_HANDLE_EXPECT (operator vote 234): only the file that the
+// caller means is replaced. Each refusal must leave both numbers as they were.
+void test_handles_expect(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    const u64 mv = SYS_HANDLE_MOVE, ex = SYS_HANDLE_EXPECT, cx = SYS_HANDLE_CLOSE_ON_EXEC;
+
+    hidx_t rd = -1, wr = -1, rd2 = -1, wr2 = -1;
+    TEST_ASSERT(sys_pipe_for_proc(p, &rd, &wr) == 0, "pipe");
+    TEST_ASSERT(sys_pipe_for_proc(p, &rd2, &wr2) == 0, "a second pipe");
+    struct Spoor *target = (struct Spoor *)handle_peek_for_test(p, wr2)->obj;
+    struct Spoor *source = (struct Spoor *)handle_peek_for_test(p, wr)->obj;
+    struct t_stat st, other;
+    TEST_ASSERT(sys_fstat_for_proc(p, (u64)wr2, &st) == 0, "fstat of the target");
+    TEST_ASSERT(sys_fstat_for_proc(p, (u64)wr, &other) == 0, "fstat of the source");
+    TEST_ASSERT(st.devno != other.devno || st.qid_path != other.qid_path,
+                "fixture: the two pipes are two files");
+    int held = handle_table_count(p->handles);
+    int refs = __atomic_load_n(&target->ref, __ATOMIC_ACQUIRE);
+
+    // (1) NOT THE FILE THAT IS THERE: another path, another device, and each of them with
+    // the plain form too.
+    for (u64 how = 0; how <= mv; how += mv) {
+        TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, (u64)wr, (u64)wr2, how | ex,
+                           st.devno, st.qid_path + 1), -(s64)T_E_STALE, "another qid path");
+        TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, (u64)wr, (u64)wr2, how | ex,
+                           st.devno + 1, st.qid_path), -(s64)T_E_STALE, "another device");
+        TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, (u64)wr, 40, how | ex,
+                           st.devno, st.qid_path), -(s64)T_E_STALE, "a free number");
+        TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, (u64)wr, 700, how | ex,
+                           st.devno, st.qid_path), -(s64)T_E_STALE, "one with no block yet");
+    }
+    TEST_ASSERT(handle_peek_for_test(p, wr)->obj == (void *)source, "the source stands");
+    TEST_ASSERT(handle_peek_for_test(p, wr2)->obj == (void *)target, "and so does the target");
+    TEST_EXPECT_EQ(handle_table_count(p->handles), held, "as many handles as before");
+    TEST_EXPECT_EQ(__atomic_load_n(&target->ref, __ATOMIC_ACQUIRE), refs, "none let go");
+    struct Handle got;
+    TEST_ASSERT(handle_get(p, 40, &got) != 0, "and nothing was installed");
+
+    // (2) What is no file is never the file that was meant.
+    hidx_t th = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    TEST_ASSERT(th >= 0, "a handle that is no file");
+    TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, (u64)wr, (u64)th, mv | ex, 0, 0),
+                   -(s64)T_E_STALE, "a thread handle");
+
+    // (3) The lowest-free form has no target to compare, and a source that names nothing
+    // is told as ever.
+    TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, (u64)wr, 0, SYS_HANDLE_DUP_LOWEST | ex,
+                       st.devno, st.qid_path), -(s64)T_E_INVAL, "beside DUP_LOWEST");
+    TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, 41, (u64)wr2, mv | ex,
+                       st.devno, st.qid_path), -(s64)T_E_BADF, "a source that is closed");
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)wr, (u64)wr2, 16), -(s64)T_E_INVAL,
+                   "control: the next bit is still unknown");
+
+    // (4) THE FILE THAT IS THERE: the plain form leaves the source, the move does not.
+    TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, (u64)wr, (u64)wr2, ex | cx,
+                       st.devno, st.qid_path), (s64)wr2, "a dup onto it");
+    TEST_ASSERT(handle_peek_for_test(p, wr2)->obj == (void *)source, "names the source's object");
+    TEST_ASSERT(handle_peek_for_test(p, wr)->obj == (void *)source, "whose number stands");
+    TEST_EXPECT_EQ(handle_get_cloexec(p, wr2), 1, "close-on-exec as asked");
+    TEST_ASSERT(sys_fstat_for_proc(p, (u64)rd2, &st) == 0, "fstat of the next target");
+    TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, (u64)wr, (u64)rd2, mv | ex,
+                       st.devno, st.qid_path), (s64)rd2, "a move onto it");
+    TEST_ASSERT(handle_peek_for_test(p, rd2)->obj == (void *)source, "names the source's object");
+    TEST_ASSERT(handle_get(p, wr, &got) != 0, "and its old number names nothing");
+
+    test_proc_drop(p);
+}
+
 // B-3b: everything F_GETFD and F_GETFL report, in one word read under one lock
 // hold. A pipe is the fixture because its two ends are open for different
 // access modes and its nonblock flag is real (devpipe acts on it).

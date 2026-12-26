@@ -10082,10 +10082,12 @@ static s64 sys_handle_flags_set_in(struct Proc *p, u64 hraw, u64 flags) {
 // can, since the source's own slot is occupied. A floor too wide to be a number
 // is clamped to HANDLE_NUMBER_MAX rather than refused here, so the checked core
 // decides it AFTER the source (a closed source is EBADF whatever the floor).
-static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) {
-    if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE))
+static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags,
+                                u64 devno, u64 qid_path) {
+    if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE |
+                       SYS_HANDLE_EXPECT))
         return -(s64)T_E_INVAL;
-    if ((flags & SYS_HANDLE_DUP_LOWEST) && (flags & SYS_HANDLE_MOVE))
+    if ((flags & SYS_HANDLE_DUP_LOWEST) && (flags & (SYS_HANDLE_MOVE | SYS_HANDLE_EXPECT)))
         return -(s64)T_E_INVAL;
     bool cloexec = (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0;
     if (old >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
@@ -10096,6 +10098,11 @@ static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) 
     }
     if (target >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
     if (old == target) return -(s64)T_E_INVAL;
+    if (flags & SYS_HANDLE_EXPECT) {
+        const struct file_ident want = { devno, qid_path };
+        return handle_replace_expected(p, (hidx_t)old, (hidx_t)target, cloexec,
+                                       (flags & SYS_HANDLE_MOVE) != 0, &want);
+    }
     if (flags & SYS_HANDLE_MOVE)
         return handle_move_to(p, (hidx_t)old, (hidx_t)target, cloexec);
     return handle_dup_to_checked(p, (hidx_t)old, (hidx_t)target, cloexec);
@@ -10113,10 +10120,10 @@ static s64 sys_handle_flags_set_handler(u64 hraw, u64 flags) {
     return sys_handle_flags_set_in(t->proc, hraw, flags);
 }
 
-static s64 sys_handle_dup_to_handler(u64 old, u64 target, u64 flags) {
+static s64 sys_handle_dup_to_handler(u64 old, u64 target, u64 flags, u64 devno, u64 qid_path) {
     struct Thread *t = current_thread();
     if (!t || !t->proc) return -(s64)T_E_INVAL;
-    return sys_handle_dup_to_in(t->proc, old, target, flags);
+    return sys_handle_dup_to_in(t->proc, old, target, flags, devno, qid_path);
 }
 
 #ifdef KERNEL_TESTS
@@ -10131,7 +10138,11 @@ s64 sys_handle_flags_set_for_test(struct Proc *p, u64 h, u64 flags) {
 #endif // KERNEL_TESTS
 #ifdef KERNEL_TESTS
 s64 sys_handle_dup_to_for_test(struct Proc *p, u64 old, u64 target, u64 flags) {
-    return sys_handle_dup_to_in(p, old, target, flags);
+    return sys_handle_dup_to_in(p, old, target, flags, 0, 0);
+}
+s64 sys_handle_dup_to_expect_for_test(struct Proc *p, u64 old, u64 target, u64 flags,
+                                      u64 devno, u64 qid_path) {
+    return sys_handle_dup_to_in(p, old, target, flags, devno, qid_path);
 }
 #endif // KERNEL_TESTS
 
@@ -18852,7 +18863,8 @@ static void syscall_native_switch(struct exception_context *ctx) {
         return;
 
     case SYS_HANDLE_DUP_TO:
-        ctx->regs[0] = (u64)sys_handle_dup_to_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2]);
+        ctx->regs[0] = (u64)sys_handle_dup_to_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2],
+                                                      ctx->regs[3], ctx->regs[4]);
         return;
 
     case SYS_DUP:
