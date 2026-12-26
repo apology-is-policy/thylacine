@@ -1351,10 +1351,12 @@ void test_long_loops_lent_and_refused(void) {
 }
 
 static struct AddrSpace *g_ll_child;
+static bool g_ll_still_leaves;
 static void ll_fork_at_a_gap(u64 at) {
     if (at || g_ll_did) return;
     g_ll_did   = true;
     g_ll_child = addrspace_clone(g_ll_p->as, true);
+    g_ll_still_leaves = g_ll_p->as->leaving && g_ll_p->as->leaving->leaving;
 }
 static void ll_map_at_a_gap(u64 at) {
     if (at || g_ll_did) return;
@@ -1363,7 +1365,8 @@ static void ll_map_at_a_gap(u64 at) {
 }
 
 // While an unmap gives back what it took, a fork must not copy it: no mapping of the child
-// names it.
+// names it. And no copy runs beside that, for the space stands still: the fork gives back
+// what is left first.
 void test_long_loops_beside_what_leaves(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -1372,6 +1375,7 @@ void test_long_loops_beside_what_leaves(void) {
     bool ok = va > 0 && ll_touch(p, (u64)va, 1600, PAGE_SIZE);
     g_ll_child  = NULL;
     g_ll_beside = ll_fork_at_a_gap;
+    g_ll_still_leaves = true;
     s64 one = ok ? ll_counted_detach(p, (u64)va + 200 * PAGE_SIZE, 600 * PAGE_SIZE) : -1;
     const u32 gaps = g_ll_gaps;
     struct Vma *cv = g_ll_child ? vma_lookup_in(g_ll_child, (u64)va) : NULL;
@@ -1381,7 +1385,8 @@ void test_long_loops_beside_what_leaves(void) {
     proc_free(p);
     TEST_ASSERT(ok && one == 0 && cv, "fixture: a fork while 600 of 1600 pages leave");
     TEST_EXPECT_EQ(copied, 1000u, "the child has the pages it maps and no other");
-    TEST_EXPECT_EQ(gaps, 3u, "the fork gave the rest back, and the unmap found it done");
+    TEST_ASSERT(!g_ll_still_leaves, "the fork gave the rest back before it copied");
+    TEST_EXPECT_EQ(gaps, 3u, "and the unmap found it done");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 

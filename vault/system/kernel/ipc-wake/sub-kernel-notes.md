@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-note-names]
 design: ["docs/ARCHITECTURE.md", "docs/ERRORS.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -1037,6 +1037,16 @@ sleeps. The stated justification and the real one differ, and the real one
 depends on a property (no writable file-backed mapping) that
 [[sub-kernel-fault]] records as a v1.x seam. See Caveats.
 
+**A fork's copy is the other thing such a fault would wait for** (2026-12-26, ARCH 6.5): while a
+sibling's fork copies the space every fault sleeps, and one under a counted lock is refused.
+The refusal would leave the note queued and the call that it ended with `-T_E_INTR`, handler not
+run, though the handler asks for a restart. So both arms hold copies off from before the first
+store until after the last (`notes_frame_begin`, `notes_frame_end`, over
+`addrspace_try_hold_copies`, which never sleeps). When a copy runs already, the tail lets the
+queue's lock go, waits for the copy to end, and judges the queue anew from `again:`. A thread
+that is to die does not wait: the tail returns true, and the caller's die check ends it.
+Witness: `fork_copy.who_waits`, a note for each kind of handler.
+
 The caught-note claim takes no lock: a CAS on `Proc.note_caught` takes it, an atomic
 AND releases it, and only the release's walk -- run from the EL0-return tail,
 which holds nothing, and only while the family is still caught -- takes the
@@ -1092,7 +1102,8 @@ failure path inside it re-enqueues; that kill keeps its two asymmetries (scanned
 before the mask, skipped by the fd path); that the `tty:` prefix gate survives —
 it is one string comparison holding an [[inv-i39]] boundary; that the stack
 pointer validation stays *first*; that the two 32-byte structs keep the assert
-tying them to **each other**, not only to 32; that any new note name lands
+tying them to **each other**, not only to 32; that no store to user memory under the queue
+lock lies outside `notes_frame_begin` and `_end`, and that no path between them ends the thread; that any new note name lands
 in both the name table and [[abi-note-names]]; and that a terminating name
 carries a death signal and a non-terminating one carries none
 (`notes.death_signal_table` walks both tables, so a new row is checked without

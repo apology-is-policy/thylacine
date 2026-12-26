@@ -264,9 +264,13 @@ void addrspace_lock_to_finish(struct AddrSpace *as);
 
 // Between these two no copy of `as` begins, and none runs. For a stretch whose change, or
 // whose access to the space's memory, cannot wait where it is made: an exiting thread's store
-// to its thread-id word (ARCH 7.3.1), and the close of a file that unmaps. Short, and
-// without a wait of its own, for a fork waits for its end awake. The first may wait; no lock may be held.
+// to its thread-id word (ARCH 7.3.1), the frame of a note, and the close of a file that unmaps.
+// Short, and without a wait of its own, for a fork waits for its end awake. The first may wait;
+// no lock may be held.
 void addrspace_hold_copies(struct AddrSpace *as);
+// The same without the wait, for a caller that holds another lock. False, and nothing is held
+// off: a copy runs, and is to be waited for with that lock let go (addrspace_lock_change).
+bool addrspace_try_hold_copies(struct AddrSpace *as);
 void addrspace_let_copies(struct AddrSpace *as);
 
 // Extinct if a copy runs and it is not the caller's. Caller holds the lock.

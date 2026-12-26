@@ -1111,7 +1111,7 @@ in one hold ([[sub-kernel-syscall-dispatch]]). A fork copies in pieces of its ow
 Tests: `long_loops.detach`, `.detach_pieces`, `.kinds_that_leave`, `.dying_file_map`,
 `.protect_refused_late`, `.map_over`, `.map_over_in_one_step`,
 `.many_mappings`, `.no_struct`, `.refused_at_the_end`, `.refused_by_a_sibling`,
-`.beside_what_leaves`, `.mapped_where_it_leaves`, `.map_file_over`, `.fork_pieces`. The walk
+`.beside_what_leaves` (a fork gives back first what is leaving), `.mapped_where_it_leaves`, `.map_file_over`, `.fork_pieces`. The walk
 of the list is one per piece, `protect.range_walk_is_linear`. `tools/test-burrow-ranges.py` runs this file with
 `vma.c`, `pagemap.c` and `addrspace.c` on the host at every build: random calls against a
 shadow of every address, more of them at each pause, among them an unmap that falls asleep

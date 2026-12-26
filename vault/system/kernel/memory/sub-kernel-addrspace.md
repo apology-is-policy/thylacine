@@ -214,10 +214,12 @@ off; and the space maps no memory that another program lent, which no fork copie
   that the child has already. Under a counted lock it is refused, as a page-in is there.
 - **A store through a leaf that is still there goes on.** No lock could stop it. The page has
   not been copied, and the child will have the store.
-- **Two accesses can neither wait nor be refused**, so they hold copies off for their length
+- **Three accesses can neither wait nor be refused**, so they hold copies off for their length
   (`addrspace_hold_copies`, `addrspace_let_copies`): an exiting thread's store to its
-  thread-id word ([[sub-kernel-death]]), and the unmap in the clunk of a weft binding
-  ([[sub-kernel-ninep-dev9p]]).
+  thread-id word ([[sub-kernel-death]]), the frame of a note, which is written under the
+  queue's lock ([[sub-kernel-notes]]; `addrspace_try_hold_copies`, for one that holds a lock and
+  may not wait), and the unmap in the clunk of a weft binding ([[sub-kernel-ninep-dev9p]]). The
+  futex wait's load under its bucket's lock is refused, and that is a spurious return.
 
 A piece takes the parent's leaves of its pages out and shares the pages, in one hold
 (`burrow_clone_some`). Holding the lock is no substitute for taking the leaves out: a peer that

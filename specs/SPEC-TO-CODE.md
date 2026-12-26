@@ -4262,6 +4262,7 @@ lets the space's lock go between two pieces.
 - **`ExitSays`**, **`ExitStore`** -- `kernel/proc.c::thread_exit_self`:
   `addrspace_hold_copies` while the thread may sleep, then
   `thread_clear_child_tid_handoff` when it may not, then `addrspace_let_copies`.
+  The frame of a note is another such stretch (`kernel/notes.c::notes_frame_begin`).
 - **`Store`** -- a store through a leaf that is still writable. The hardware
   does it, and nothing stops it.
 

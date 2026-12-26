@@ -27,6 +27,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/loom.h>
 #include <thylacine/loom_service_syscall.h>
+#include <thylacine/notes.h>
 #include <thylacine/page.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
@@ -39,10 +40,12 @@
 #include <thylacine/vma.h>
 #include <thylacine/weft.h>
 
+#include "../../arch/arm64/exception.h"
 #include "../../arch/arm64/mmu.h"
 #include "../../arch/arm64/timer.h"
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/uaccess.h"
+#include "../../mm/slub.h"
 
 #define FC_PAGES  600u                      // three pieces
 #define FC_LEN    ((u64)FC_PAGES * PAGE_SIZE)
@@ -149,6 +152,7 @@ static const char *fc_fork(struct Proc *p) {
     if (g_fc.gaps < 2)   return "fixture: in pieces";
     if (!whole)          return "the child has the space as it was at the end of the copy";
     if (!g_fc.ok)        return "and the sibling's call is served";
+    if (p->as->copy_holds) return "nobody holds copies off when all of it is over";
     return NULL;
 }
 
@@ -277,6 +281,38 @@ static bool fc_private_loom(struct Proc *p) {
 }
 #endif
 
+// A thread on its way back to EL0 takes a note, and writes the handler's frame to pages that the
+// copy has passed, under the queue's lock. The call that the note ended is to be restarted.
+#define FC_HANDLER 0x1000ull
+static bool fc_handler(struct Proc *p) { notes_set_handler(p, FC_HANDLER); return true; }
+static bool fc_linux_handler(struct Proc *p) {
+    static const struct viv_ksigaction act = { .handler = FC_HANDLER, .flags = VIV_SA_RESTART, .restorer = 0x2000, .mask = 0 };
+    p->sigtab = (struct viv_sigtab *)kzalloc(sizeof(struct viv_sigtab), 0);
+    if (!p->sigtab) return false;
+    p->phenotype = PHENO_LINUX;
+    (void)viv_sigtab_set(p->sigtab, VIV_SIGNOTE_USR1, &act);
+    viv_sigaction_settled_for_test(p, VIV_SIGNOTE_USR1, &act);
+    return true;
+}
+static bool fc_note(struct Proc *p) {
+    struct Thread *t = current_thread();
+    struct exception_context ctx;
+    for (size_t i = 0; i < sizeof(ctx); i++) ((u8 *)&ctx)[i] = 0;
+    ctx.sp      = g_fc.va + 3 * PAGE_SIZE;
+    ctx.elr     = 0x8000u;
+    ctx.regs[0] = (u64)-(s64)T_E_INTR;
+    t->note_call_unwound = t->note_restartable = true;
+    t->note_call_x0 = 5u;
+    if (notes_post(p, NOTE_NAME_USR1, 0u, NULL, true) != 0) return false;
+    irq_state_t s = spin_lock_irqsave(NULL);    // the tail runs masked (#713)
+    notes_deliver_at_el0_return(&ctx);
+    spin_unlock_irqrestore(NULL, s);
+    u32 w = 0;
+    const bool entered = ctx.elr == FC_HANDLER && ctx.sp < g_fc.va + 3 * PAGE_SIZE && uaccess_load_u32(ctx.sp, &w) == 0;
+    if (p->phenotype != PHENO_LINUX) return entered && w == 0x31727375u;        // "usr1"
+    return entered && t->note_saved_elr == 0x8000u - 4u && t->note_saved_regs[0] == 5u;
+}
+
 static const struct fc_case g_fc_waits[] = {
     { "a store to a page that is copied",   NULL,           fc_store,         FC_PAGES },
     { "a load from one",                    NULL,           fc_load,          FC_PAGES },
@@ -295,6 +331,8 @@ static const struct fc_case g_fc_waits[] = {
     { "a sealed code region",               fc_jit_cap,     fc_jit_sealed,    FC_PAGES },
     { "the map of a DMA buffer",            fc_a_buffer,    fc_map_buffer,    FC_PAGES },
     { "a ring, made and closed",            NULL,           fc_loom,          FC_PAGES },
+    { "a note for a handler",               fc_handler,     fc_note,          FC_PAGES },
+    { "a note for a Linux handler",         fc_linux_handler, fc_note,        FC_PAGES },
     { "a share over the weft",              fc_a_block,     fc_share,         FC_REFUSED },
     { "memory for a ring",                  fc_a_ring,      fc_ring_memory,   FC_REFUSED },
     { "memory for a private one",           fc_a_private_ring, fc_private_ring_memory, FC_REFUSED },

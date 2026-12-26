@@ -23,6 +23,7 @@
 
 #include <thylacine/notes.h>
 
+#include <thylacine/addrspace.h>
 #include <thylacine/context.h>      // #96: fp_save_area / fp_restore_area
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
@@ -2139,16 +2140,23 @@ void notes_handler_mask_enter_for_test(struct Thread *t, u64 handler_mask) {
 }
 #endif
 
+// Both kinds of handler get a frame that is written under q->lock, where a fault may not
+// sleep. While a fork copies the space every fault has to (ARCH 6.5), so no copy may run from
+// before the first store until after the last. False: one does.
+static bool notes_frame_begin(struct Proc *p) { return !p->as || addrspace_try_hold_copies(p->as); }
+static void notes_frame_end(struct Proc *p)   { if (p->as) addrspace_let_copies(p->as); }
+
 // VIVARIUM V-6c: deliver the head note to a Linux-phenotype handler.
 //
-// Enters with q->lock HELD and the note still queued; ALWAYS releases it. The
+// Enters with q->lock HELD and the note still queued; releases it. False: a fork copies the
+// space, and nothing is done, the lock still held. The
 // caller has established that `act` is a real handler (not SIG_DFL/SIG_IGN).
 //
 // The frame is written for READING and `rt_sigreturn` restores from the
 // per-Thread snapshot below -- so no field of the user frame ever reaches
 // pstate, pc or sp, and §8's "reject any frame that would elevate" obligation
 // is discharged structurally rather than by a validator. See VIVARIUM.md §6.22.
-static void notes_deliver_linux_locked(struct exception_context *ctx,
+static bool notes_deliver_linux_locked(struct exception_context *ctx,
                                        struct Proc *p, struct Thread *t,
                                        struct NoteQueue *q,
                                        enum viv_signote sn,
@@ -2157,7 +2165,7 @@ static void notes_deliver_linux_locked(struct exception_context *ctx,
     u64 signum = viv_signote_to_signal(sn);
     if (signum == 0) {                  // defence in depth: no entry can exist
         spin_unlock(&q->lock);          // for a note no signal maps to
-        return;
+        return true;
     }
 
     // The Linux aarch64 stack layout, growing DOWN from the interrupted sp:
@@ -2167,15 +2175,16 @@ static void notes_deliver_linux_locked(struct exception_context *ctx,
     u64 sp0 = ctx->sp;
     if (sp0 < (u64)VIV_SIGFRAME_TOTAL + 16u) {     // +16 for the align-down slack
         spin_unlock(&q->lock);
-        return;                          // note stays queued; retried next tail
+        return true;                     // note stays queued; retried next tail
     }
     u64 next_frame = (sp0 - VIV_FRAME_RECORD_SIZE) & ~(u64)0xf;
     u64 sigframe   = next_frame - VIV_SIGFRAME_SIZE;
     if (sigframe == 0 || sigframe >= next_frame ||
         next_frame >= UACCESS_USER_VA_TOP) {
         spin_unlock(&q->lock);
-        return;
+        return true;
     }
+    if (!notes_frame_begin(p)) return false;
 
     // Build in kernel memory, then ONE copy-out. The alternative -- the
     // per-byte loop the Plan 9 path uses for its 16-byte name -- would be ~600
@@ -2223,11 +2232,13 @@ static void notes_deliver_linux_locked(struct exception_context *ctx,
     // COW, pageout -- has to be checked against THIS site, which is why the
     // property is stated as "which arm" rather than "which memory".
     u64 fr[2] = { ctx->regs[29], ctx->regs[30] };   // fp, lr of the interrupted frame
-    if (uaccess_copy_out(sigframe, &frame, sizeof(frame)) != 0 ||
-        uaccess_copy_out(next_frame, fr, sizeof(fr)) != 0) {
+    const bool wrote = uaccess_copy_out(sigframe, &frame, sizeof(frame)) == 0 &&
+                       uaccess_copy_out(next_frame, fr, sizeof(fr)) == 0;
+    notes_frame_end(p);
+    if (!wrote) {
         spin_unlock(&q->lock);
         if (rewound) { ctx->elr += 4u; ctx->regs[0] = unwound_x0; }
-        return;                          // nothing consumed yet -- see below
+        return true;                     // nothing consumed yet -- see below
     }
 
     // Consume LAST. Everything that can fail has already succeeded, so unlike
@@ -2237,7 +2248,7 @@ static void notes_deliver_linux_locked(struct exception_context *ctx,
     if (!notes_tail_consume_locked(p, t, direct, &popped)) {
         spin_unlock(&q->lock);
         if (rewound) { ctx->elr += 4u; ctx->regs[0] = unwound_x0; }
-        return;
+        return true;
     }
     if (act->flags & VIV_SA_RESETHAND) notes_handler_resets_locked(p, sn);
     spin_unlock(&q->lock);
@@ -2310,6 +2321,7 @@ static void notes_deliver_linux_locked(struct exception_context *ctx,
     // instead, which would make one mandatory on a guarded page. Otherwise the
     // handler runs with the PSTATE EL0 had, as the Plan 9 note path leaves it.
     ctx->spsr    &= ~SPSR_EL1_BTYPE;
+    return true;
 }
 
 static bool notes_deliver_tail(struct exception_context *ctx, u32 *passes) {
@@ -2514,8 +2526,8 @@ again:
 
         if (have_handler && p->phenotype == PHENO_LINUX) {
             notes_tail_yield_or_die_locked(p, q, candidate.name);
-            notes_deliver_linux_locked(ctx, p, t, q, sn, &act, direct);
-            return false;               // the helper owns the unlock either way
+            if (!notes_deliver_linux_locked(ctx, p, t, q, sn, &act, direct)) goto copy_runs;
+            return false;               // the helper let the lock go
         }
         row_flags = have_handler ? act.flags : 0;
         if (have_handler) { row_caught = true; row_mask = act.mask; row_sn = sn; }
@@ -2624,8 +2636,10 @@ again:
     // head without losing the note (round-2 close M2 — the F5/F6 race).
     struct Note popped;
     notes_tail_yield_or_die_locked(p, q, candidate.name);
+    if (!notes_frame_begin(p)) goto copy_runs;
     int got = notes_tail_consume_locked(p, t, direct, &popped);
     if (!got) {
+        notes_frame_end(p);
         // Defense-in-depth: peek returned a candidate, dequeue under the
         // same lock must return the same note. Reaching here would be a
         // queue-mutation bug. Drop the lock and bail.
@@ -2636,6 +2650,7 @@ again:
     // Compute new_sp under lock. Defense-in-depth on alignment-down.
     u64 new_sp = (ctx->sp - NOTE_NAME_MAX) & ~(u64)0xf;
     if (new_sp == 0 || new_sp >= UACCESS_USER_VA_TOP) {
+        notes_frame_end(p);
         notes_tail_unconsume_locked(p, t, direct, &popped);
         spin_unlock(&q->lock);
         proc_wake_or_owe(&q->owed);
@@ -2647,13 +2662,14 @@ again:
     // non-blocking at v1.0; so holding q->lock through uaccess is safe.
     // On failure: re-enqueue at head under the same lock (no race — the
     // queue could not have been filled by others during our hold).
-    for (u32 i = 0; i < NOTE_NAME_MAX; i++) {
-        if (uaccess_store_u8(new_sp + i, (u8)popped.name[i]) != 0) {
-            notes_tail_unconsume_locked(p, t, direct, &popped);
-            spin_unlock(&q->lock);
-            proc_wake_or_owe(&q->owed);
-            return false;
-        }
+    u32 pushed = 0;
+    while (pushed < NOTE_NAME_MAX && uaccess_store_u8(new_sp + pushed, (u8)popped.name[pushed]) == 0) pushed++;
+    notes_frame_end(p);
+    if (pushed < NOTE_NAME_MAX) {
+        notes_tail_unconsume_locked(p, t, direct, &popped);
+        spin_unlock(&q->lock);
+        proc_wake_or_owe(&q->owed);
+        return false;
     }
 
     if (row_flags & VIV_SA_RESETHAND) notes_handler_resets_locked(p, row_sn);
@@ -2719,6 +2735,14 @@ again:
     // the PSTATE EL0 had.
     ctx->spsr   &= ~SPSR_EL1_BTYPE;
     return false;                   // the handler runs next; the tail ends, as the Linux arm's does
+
+copy_runs:
+    // The note stays queued while the copy is waited for, and the queue is judged anew: a call
+    // that is to be restarted for this handler must not return EINTR because of a fork.
+    spin_unlock(&q->lock);
+    if (!addrspace_lock_change(p->as)) return true;     // to die: the caller looks
+    spin_unlock(&p->as->lock);
+    goto again;
 }
 
 // ARCH 8.8.3: an unwind claim (thread_caught_note_claim) and a designation (the

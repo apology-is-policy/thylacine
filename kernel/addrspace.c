@@ -328,6 +328,14 @@ void addrspace_hold_copies(struct AddrSpace *as) {
     spin_unlock(&as->lock);
 }
 
+bool addrspace_try_hold_copies(struct AddrSpace *as) {
+    spin_lock(&as->lock);
+    const bool none = !as->copying;
+    if (none) as->copy_holds++;
+    spin_unlock(&as->lock);
+    return none;
+}
+
 void addrspace_let_copies(struct AddrSpace *as) {
     spin_lock(&as->lock);
     if (as->copy_holds == 0) extinction("addrspace_let_copies without a hold");
