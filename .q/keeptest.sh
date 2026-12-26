@@ -21,6 +21,7 @@ run homeless "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless.png" 640 48
 run homeless-again "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless2.png" 640 480 60
 [ -s "$d/home/lib/webkit/data/cookies/cookies.db" ]; say $? "the cookies lie in lib/webkit/data/cookies/cookies.db"
 mkdir "$d/frames"; run frames "frames: one.localhost two.localhost" env HOME="$d/frames" "$b" --keep http://127.0.0.1:8731/frames "$d/frames.png" 320 240 60
+run frames-homeless "frames: one.localhost two.localhost" env -u HOME "$b" --keep http://127.0.0.1:8731/frames "$d/frames2.png" 320 240 60
 left=$(ls -dA /tmp/WebKit* /tmp/Blob* 2> /dev/null | tr '\n' ' '); [ -z "$left" ]; say $? "nothing is left in /tmp: $left"
 left=$(ls -A "$d/cwd" | tr '\n' ' '); [ -z "$left" ]; say $? "nothing is left where the program was started: $left"
 other=$(cd "$d/home" && find . -mindepth 1 -maxdepth 2 ! -path ./lib ! -path ./lib/webkit | tr '\n' ' '); [ -z "$other" ]; say $? "nothing else is in the home: $other"
