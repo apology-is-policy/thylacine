@@ -34,9 +34,8 @@
 //     response just gets dropped by us in P4-Ja (no RX). A future
 //     P4-Jb probe will set up RX + reap the response.
 //
-// QEMU virtio-net slot: P4-Ja places -device virtio-net-device AFTER
-// disk_flags in run-vm.sh, so it lands in slot 30 (one below blk's
-// slot 31). The probe scans all 32 slots for DeviceID=1.
+// QEMU virtio-net slot: the highest one that no disk has by name (30).
+// The probe scans all 32 slots for DeviceID=1.
 //
 // INTID = 48 + slot, same as blk. Edge-triggered SPI per the kernel-side
 // gic_set_spi_edge_triggered called inside kobj_irq_create.

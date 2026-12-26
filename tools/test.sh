@@ -502,6 +502,19 @@ case "$result" in
             grep -a '9p: close: flush of fid' "$LOG_FILE" >&2 || true
             exit 1
         fi
+        # What the pool has in the way of the system's disk joey only says, for a person. A pool out of the bake
+        # has nothing there (docs/SYSTEM-DISK-DESIGN.md 5).
+        if grep -aq "joey: the system's disk: " "$LOG_FILE"; then
+            echo "==> FAIL: the start left something of the system's disk out of the tree." >&2
+            grep -a "joey: the system's disk: " "$LOG_FILE" >&2 || true
+            exit 1
+        fi
+        # A service of the system's that is missing for the whole start: the kernel has a place for each name of one.
+        if grep -aq 'devsrv: no place for the service ' "$LOG_FILE"; then
+            echo "==> FAIL: the kernel's table of services is full (SRV_MAX_SERVICES, kernel/include/thylacine/devsrv.h)." >&2
+            grep -a 'devsrv: no place for the service ' "$LOG_FILE" >&2 || true
+            exit 1
+        fi
         # A close's unlock that never reached a live server: the open keeps its
         # locks until its last reference clunks the fid.
         if grep -aq '9p: close: unlock of fid' "$LOG_FILE"; then
@@ -556,7 +569,8 @@ case "$result" in
                         return 1 ;;
                     thylacine.virtio-blk)
                         [[ ! -f "${THYLACINE_DISK_IMG:-$REPO_ROOT/build/disk.img}" \
-                           && ! -f "${THYLACINE_POOL_IMG:-$REPO_ROOT/build/fixtures/pool.img}" ]] ;;
+                           && ! -f "${THYLACINE_POOL_IMG:-$REPO_ROOT/build/fixtures/pool.img}" \
+                           && ! -f "${THYLACINE_SYSTEM_IMG:-$REPO_ROOT/build/fixtures/system.img}" ]] ;;
                     thylacine.smp) [[ -n "$q_smp" ]] && (( q_smp < 2 )) ;;
                     thylacine.msi)
                         [[ -n "$q_gic" && -n "$q_its" && -n "$q_accel" ]] || return 1
