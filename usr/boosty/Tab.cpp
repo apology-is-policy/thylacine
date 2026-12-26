@@ -7,6 +7,7 @@
 #include <WebKit/WKNavigationResponseRef.h>
 #include <WebKit/WKPage.h>
 #include <WebKit/WKPageNavigationClient.h>
+#include <WebKit/WKPagePrivate.h>
 #include <WebKit/WKPagePrivatePlayStation.h>
 #include <WebKit/WKPagePrivateThylacine.h>
 #include <WebKit/WKPageStateClient.h>

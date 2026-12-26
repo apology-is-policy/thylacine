@@ -291,10 +291,10 @@ index 437e9be..66548e5 100644
  )
 diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
 new file mode 100644
-index 0000000..ad47da7
+index 0000000..fe42116
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,222 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -328,6 +328,7 @@ index 0000000..ad47da7
 +#include "APINavigationAction.h"
 +#include "APIURLRequest.h"
 +#include "NativeWebKeyboardEvent.h"
++#include "PageLoadState.h"
 +#include "WKAPICast.h"
 +#include "WebFrameProxy.h"
 +#include "WebPageProxy.h"
