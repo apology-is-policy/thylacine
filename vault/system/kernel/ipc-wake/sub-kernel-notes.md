@@ -949,6 +949,9 @@ outliving the handler.
 
 ### A masked STOP-class note becomes pending, and is consumed by its own scan
 
+`tty:ttin` (2026-12-25, a read of the terminal from the background) is the second STOP row, and what is said of
+`tty:susp` here holds for it; `notes_stop_signal` gives the signal a stop by either is reported as.
+
 Most `tty:susp` suspends never reach the note queue: the job-control fan
 ([[sub-kernel-jobctl]]) takes the stop at POST time. The queue path exists for one
 POSIX case — **every** thread masks `NOTE_BIT_TTY`, so the fan cannot stop and

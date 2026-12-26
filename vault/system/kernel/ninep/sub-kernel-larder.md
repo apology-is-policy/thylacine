@@ -386,11 +386,13 @@ makes a file cacheable, and there is no limit on how many sessions there are. So
 both attaches ([[sub-kernel-ninep-attach]], `sys_attach_9p_for_proc`) call
 `p9_client_use_pool`, and that `larder_use_pool`, for it before the first fill, and from
 then on the tables and pages are user pages: `mem_alloc` takes them with
-`alloc_user_pages_spare`, on the account of whoever fills, and `mem_free` gives
+`alloc_user_pages_spare`, on the system cache account, and `mem_free` gives
 them back at `larder_destroy`. What the pool refuses is not cached. The fill holds
-`l->lock`, so it asks the pool for what is free and never makes it reclaim. The
-last page of a dead account frees the account to its slab, under `l->lock`: a
-leaf. A table rounds up to a power of two of pages, and its zeroed array is asked for
+`l->lock`, so it asks the pool for what is free and never makes it reclaim.
+A cached page is nobody's own, as an image's is not ([[sub-kernel-accounts]]): on the account of
+whoever read first it would stand after that program's end, and a program with a limit would be
+refused memory for what it has read (corona's merge, 2026-12-26; witness
+`account.own_a_session_and_what_it_caches`). A table rounds up to a power of two of pages, and its zeroed array is asked for
 after its hashes, so that a pool with little left refuses it cheaply on every fill.
 
 **The pool takes the pages back.** They are copies, so an allocation is not refused while

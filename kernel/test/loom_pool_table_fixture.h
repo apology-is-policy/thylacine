@@ -12,7 +12,7 @@ static const char *loom_pool_table_fixture(void) {
     for (size_t i = 0; i < sizeof(slots); ++i) ((u8 *)&slots)[i] = 0;
     for (size_t i = 0; i < sizeof(pools); ++i) ((u8 *)&pools)[i] = 0;
     struct loom_service_ref a, b, c, failed = {.slot=999,.incarnation=999};
-    struct loom_pool_extent e = {backing,0,64};
+    struct loom_pool_extent e = {.backing=backing,.length=64};
     PT_CHECK(loom_service_pools_empty(&pools), "new pool table empty");
     PT_CHECK(!loom_service_pool_prepare(&slots,&pools,&e,1,&a), "prepare joint reservation");
     PT_CHECK(loom_slot_pin(&slots,a,LOOM_SERVICE_POOL)==-T_E_NOENT &&

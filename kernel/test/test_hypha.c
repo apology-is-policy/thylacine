@@ -360,11 +360,13 @@ void test_hypha_last_descriptor_ends_it(void) {
 
 void test_hypha_held_pages(void) {
     TEST_ASSERT(hy_make(5000), "create");
-    u32 a = devhypha.held_pages(g_end[0]), b = devhypha.held_pages(g_end[1]);
+    struct retainee a = devhypha.held(g_end[0]), b = devhypha.held(g_end[1]);
+    bool own = a.slot && b.slot && a.slot != b.slot;
     hy_close(0);
     hy_close(1);
-    TEST_EXPECT_EQ(a, 2u, "an end costs the queue it reads from, as it was made");
-    TEST_EXPECT_EQ(b, 2u, "each of them");
+    TEST_EXPECT_EQ(a.pages, 2ull, "an end costs the queue it reads from, as it was made");
+    TEST_EXPECT_EQ(b.pages, 2ull, "each of them");
+    TEST_ASSERT(own, "and each is claimed for itself");
 
     TEST_EXPECT_EQ(proc_held_limit_for(0x1234u, 10), 10u, "the limit is the page budget");
     TEST_EXPECT_EQ(proc_held_limit_for(0x1234u, PROC_HELD_MAX_PAGES + 1), PROC_HELD_MAX_PAGES, "or 128 MiB if that is less");
@@ -810,10 +812,15 @@ static struct Proc *held_proc(u32 budget) {
     if (!p) return NULL;
     p->principal_id = 0x1234u;
     p->page_budget  = budget;
-    return p;
+    if (test_proc_own_account(p)) return p;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    return NULL;
 }
+// What p's table counts, what its slots add up to, and what its claims cost its account.
 static bool held_is(struct Proc *p, u32 pages) {
-    return handle_held_pages(p) == pages && handle_held_recount(p) == pages;
+    return handle_held_pages(p) == pages && handle_held_recount(p) == pages &&
+           test_proc_retains(p) == pages;
 }
 static void held_proc_free(struct Proc *p) {
     p->state = PROC_STATE_ZOMBIE;
@@ -975,6 +982,20 @@ void test_sys_hypha_held_by_every_install(void) {
     hidx_t again  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
     bool   againc = held_is(p, 4);
     if (again < 0) spoor_clunk(in[1]);
+
+    // The first file that a table pays for may come by a swap.
+    struct Proc  *q   = held_proc(2);
+    hidx_t        w   = q ? (hidx_t)sys_waterhole_for_proc(q, 0, 0) : -1;
+    struct Handle was = { 0 };
+    int  sw = -1;
+    if (fits >= 0 && w >= 0 && handle_get(q, w, &was) == 0) {
+        spoor_ref(in[1]);
+        sw = handle_replace(q, w, was.obj, KOBJ_SPOOR, RIGHT_READ, in[1]);
+        if (sw != 0) spoor_clunk(in[1]);
+        handle_put(&was);
+    }
+    bool swc = sw == 0 && held_is(q, 2) && handle_close(q, w) == 0 && held_is(q, 0);
+    if (q) held_proc_free(q);
     held_proc_free(p);
 
     TEST_ASSERT(grp == 0 && one, "one file at two numbers of a group costs once");
@@ -984,6 +1005,7 @@ void test_sys_hypha_held_by_every_install(void) {
     TEST_ASSERT(full == -T_E_MFILE && fullc, "into a full table: EMFILE, and nothing stays counted");
     TEST_ASSERT(fits == 9 && fitsc, "control: with a number and room it goes in");
     TEST_ASSERT(again == 11 && againc, "and once more for nothing, at the limit");
+    TEST_ASSERT(swc, "a swap that brings a table its first pays, until the close");
 }
 
 // A file whose last close takes a fork while it runs: the pages are the closing
@@ -991,8 +1013,16 @@ void test_sys_hypha_held_by_every_install(void) {
 static struct Proc *g_held_kid;
 static struct Proc *g_held_parent;
 static bool         g_held_in_close;
-static u32 held_dev_pages(struct Spoor *c) { (void)c; return 3; }
-static int held_dev_close(struct Spoor *c) { (void)c; return 0; }
+static struct retain_unit *g_held_unit;     // of its one file
+static struct retainee held_dev_held(struct Spoor *c) {
+    (void)c;
+    return (struct retainee){ &g_held_unit, 3 };
+}
+static int held_dev_close(struct Spoor *c) {
+    (void)c;
+    retain_object_gone(&g_held_unit);
+    return 0;
+}
 static int held_dev_fd_close(struct Spoor *c, bool heard) {
     (void)c; (void)heard;
     (void)handle_table_copy_into(g_held_kid, g_held_parent);
@@ -1005,7 +1035,7 @@ static struct Dev g_held_dev = {
     .name       = "held",
     .close      = held_dev_close,
     .fd_close   = held_dev_fd_close,
-    .held_pages = held_dev_pages,
+    .held       = held_dev_held,
 };
 
 // A move leaves the file with as many names as it had, so the count stands, whatever the

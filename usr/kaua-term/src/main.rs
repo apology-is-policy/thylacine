@@ -21,13 +21,14 @@
 // ships resolved RGB and cannot be re-themed downstream. Absent = the vt
 // default -- a kaua-term nobody themed is just a terminal.
 //
-// Two blocking threads, like ptyhost, because the pts master is non-QTPOLL:
+// Two threads, like ptyhost, because the pts master is non-QTPOLL:
 //   - OUTPUT (this thread): master -> the vt parser -> the record producer ->
 //     encode -> fd 1. Ends deterministically at the app's exit (drain-then-EOF).
 //   - INPUT  (spawned): fd 0 -> decode Input -> encode Key to the master;
 //     Resize -> pts winsize (kernel SIGWINCH to the fg pgrp) + flag the output
 //     thread to resize its vt; Rebind -> a fresh interaction binding, announced
-//     on fd 1.
+//     on fd 1. What the pts refuses it holds and offers again (ptyhold::typed), and
+//     goes on listening.
 // The two directions share exactly two lock-free flags (DECCKM state + a pending
 // resize), benign-racy by terminal-mux convention: a mode/size flip observed one
 // key or frame late is cosmetic and self-corrects. Both write fd 1, each whole
@@ -45,9 +46,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kaua_term::cmdline;
 use kaua_term::wire::{encode_record, parse_input, FrameDecoder, Input};
 use kaua_term::{encode_key, Control, Producer, Record};
+use ptyhold::typed::{Offer, Typed, Wait};
 use ptyhold::{set_winsize, Master};
 use vt::Vt;
 
+use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
+use libthyla_rs::sync::Mutex;
+use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
     env, t_burrow_attach, t_close, t_exit_group, t_putstr, t_read, t_wait_pid_for, t_write, thread,
     torpor,
@@ -77,11 +82,9 @@ const UP_FD: i64 = 1;
 const PUMP_STACK: u64 = 64 * 1024;
 
 // A blocking (parking) mutex, the 3-state futex pattern: 0 = free, 1 = held with
-// no waiters, 2 = held with possible waiters. It serializes MASTER writes across
-// the two threads (see write_master). A spinlock would be wrong here -- a master
-// write can block server-side, so the holder may park mid-write; a waiter must
-// park too, not burn a core. fd 1 has one too: a rebind's announcement comes
-// from the input thread.
+// no waiters, 2 = held with possible waiters. It keeps the two threads' frames on
+// fd 1 whole: a rebind's announcement comes from the input thread. The holder may
+// park mid-write, so a waiter must park too, not burn a core.
 struct WriteLock(AtomicU32);
 
 impl WriteLock {
@@ -125,11 +128,12 @@ struct Shared {
     // a lock -- read only when the flag is set, which is set last.
     palette_pending: AtomicBool,
     pending_palette: [AtomicU32; 18],
-    // Serializes the master's TWO writers: the output thread's terminal replies
-    // (CPR/DSR/DA) and the input thread's re-encoded keys. Without it a reply
-    // written during a keystroke could interleave mid-sequence and corrupt the
-    // app's stdin (ut/kaua emits [6n for its size handshake, so this is live).
-    master_write: WriteLock,
+    // What the master has not taken. Its lock serializes the master's TWO writers: the
+    // output thread's terminal replies (CPR/DSR/DA) and the input thread's re-encoded
+    // keys. Without it a reply written during a keystroke could interleave mid-sequence
+    // and corrupt the app's stdin (ut/kaua emits [6n for its size handshake, so this is
+    // live). A thread that finds it held parks: a master write can block server-side.
+    typed: Mutex<Typed>,
     // Whole frames on fd 1 from both threads (a rebind's announcement).
     up_write: WriteLock,
     // Spawned with `--interaction`: only then is a Rebind answered.
@@ -167,14 +171,27 @@ fn write_all(fd: i64, buf: &[u8]) {
     }
 }
 
-// A master write held under the lock, so a reply and a key never interleave.
-fn write_master(sh: &Shared, buf: &[u8]) {
-    if buf.is_empty() {
-        return;
+// Types `buf` at the app, behind what the master has refused so far. Only the input
+// thread leaves something held, for it is the one that offers again.
+fn type_in(sh: &Shared, buf: &[u8]) {
+    let mut typed = sh.typed.lock();
+    typed.push(buf);
+    // SAFETY: SVC wrapper over the bytes the callee was handed.
+    if let Offer::Cut(n) = typed.offer(&mut |b| unsafe { t_write(sh.mfd, b.as_ptr(), b.len()) }) {
+        drop(typed);
+        t_putstr(&alloc::format!("kaua-term: {} typed bytes dropped: the program does not read\n", n));
     }
-    sh.master_write.lock();
-    write_all(sh.mfd, buf);
-    sh.master_write.unlock();
+}
+
+// The terminal's own reply. With nothing held it goes out by itself: the input thread may be
+// asleep then, and would not offer the rest.
+fn reply_in(sh: &Shared, buf: &[u8]) {
+    let mut typed = sh.typed.lock();
+    if typed.is_empty() {
+        write_all(sh.mfd, buf);
+    } else {
+        typed.push(buf);
+    }
 }
 
 fn write_up(sh: &Shared, buf: &[u8]) {
@@ -270,7 +287,23 @@ extern "C" fn pump_in(arg: u64) {
     let mut dec = FrameDecoder::new();
     let mut rbuf = [0u8; 1024];
     let mut kbuf: Vec<u8> = Vec::new();
+    let mut down = PollSet::new();
+    down.add_raw(DOWN_FD as i32, PollEvents::READ);
     'down: loop {
+        let wait = sh.typed.lock().wait();
+        let heard = match wait {
+            Wait::Idle => true,
+            // An error is the read's to report.
+            Wait::Listen(ms) => down.poll(PollTimeout::Millis(ms)).map_or(true, |mut r| r.next().is_some()),
+            Wait::Rest(ms) => {
+                let _ = sleep(Duration::from_millis(u64::from(ms)));
+                false
+            }
+        };
+        if !heard {
+            type_in(sh, &[]);
+            continue;
+        }
         // SAFETY: SVC wrapper over this thread's own stack buffer.
         let n = unsafe { t_read(DOWN_FD, rbuf.as_mut_ptr(), rbuf.len()) };
         if n <= 0 {
@@ -283,10 +316,10 @@ extern "C" fn pump_in(arg: u64) {
                     Ok(Input::Key(ev)) => {
                         kbuf.clear();
                         encode_key(&ev, sh.app_cursor.load(Ordering::Relaxed), &mut kbuf);
-                        write_master(sh, &kbuf);
+                        type_in(sh, &kbuf);
                     }
                     // H-4d: a chosen verb's command line, as typed.
-                    Ok(Input::Text(b)) => write_master(sh, &b),
+                    Ok(Input::Text(b)) => type_in(sh, &b),
                     // I-7: a live theme change -- post it to the output thread
                     // (the vt is its). The flag is set LAST, after every
                     // colour, so the reader never sees a half-written palette.
@@ -455,7 +488,7 @@ fn run() -> i64 {
         pending_resize: AtomicU32::new(0),
         palette_pending: AtomicBool::new(false),
         pending_palette: core::array::from_fn(|_| AtomicU32::new(0)),
-        master_write: WriteLock::new(),
+        typed: Mutex::new(Typed::new()),
         up_write: WriteLock::new(),
         interaction: cmd.interaction,
         binding: AtomicU64::new(binding.unwrap_or(0)),
@@ -522,7 +555,7 @@ fn run() -> i64 {
         // The terminal's own replies (CPR etc.) go back to the app on the master,
         // under the lock so they never interleave with an input-thread key write.
         if !vt.reply.is_empty() {
-            write_master(sh, &vt.reply);
+            reply_in(sh, &vt.reply);
             vt.reply.clear();
         }
         // The aurora-config OSC channel is not a tile concern; drop it.

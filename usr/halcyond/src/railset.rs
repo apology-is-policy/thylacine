@@ -150,19 +150,21 @@ impl RailBar {
 
     /// Mint the rail if there is none and the profile has one: the display
     /// width by the carve's `rail_h` at the sheet's scale. Said once on a
-    /// refusal; retried per re-arm.
-    pub fn ensure(&mut self, sheet: &Sheet) {
+    /// refusal; retried per re-arm. True when the user is to be told that there
+    /// is no memory for it: while it is missing, nothing asks before a tile is
+    /// closed.
+    pub fn ensure(&mut self, sheet: &Sheet) -> bool {
         if self.surf.is_some() || !self.want_mint || sheet.profile != Profile::Instrument {
-            return;
+            return false;
         }
         self.want_mint = false;
         let (dw, _) = match self.ring.display_dims() {
             Some(d) => d,
-            None => return,
+            None => return false,
         };
         let h = sheet.metrics.rail_h.max(0) as u32;
         if h == 0 {
-            return;
+            return false;
         }
         match Surface::rail_on(&self.ring, dw, h) {
             Ok(s) => {
@@ -178,12 +180,14 @@ impl RailBar {
                 self.failed_said = false;
                 self.hover = None;
                 self.ink = RailInk::default();
+                false
             }
             Err(e) => {
-                if !self.failed_said {
-                    self.failed_said = true;
+                let first = !core::mem::replace(&mut self.failed_said, true);
+                if first {
                     say(&format!("halcyond: rail failed {:?}", e));
                 }
+                first && matches!(e, TapError::NoRoom)
             }
         }
     }
@@ -207,6 +211,7 @@ impl RailBar {
                                 configured = true;
                                 self.painted = None;
                             }
+                            Err(TapError::NoRoom) => self.painted = None,
                             Err(TapError::Busy) => {}
                             Err(_) => {
                                 dead = true;

@@ -368,11 +368,10 @@ impl Mmio {
 /// A claimed IRQ line. Created by [`Irq::new`]; the kernel forwards
 /// matching GIC dispatches to the handle's per-Proc pending counter.
 ///
-/// Block on [`Irq::wait`] to consume one or more pending IRQs. An `Irq` is
-/// deliberately NOT pollable: the kernel `poll(2)` has no KOBJ_IRQ readiness
-/// arm (it returns POLLNVAL), so there is no `AsFd` impl and passing an `Irq`
-/// to a `PollSet` is a compile error. A caller that wants to multiplex the IRQ
-/// against fds runs `wait()` on a dedicated thread and signals its poll loop.
+/// Block on [`Irq::wait`] to consume one or more pending IRQs, or poll it beside
+/// other handles: `POLLIN` says that `wait` would return a count at once. A poll
+/// consumes nothing and re-enables nothing. One `poll` call at a time may have it;
+/// a second gets `POLLERR` for the entry.
 ///
 /// Non-transferable per invariant I-5.
 pub struct Irq {
@@ -443,7 +442,9 @@ impl Irq {
 }
 
 /// A function-bound PCI interrupt. Unlike `Irq`, WAIT never re-arms it.
-/// No AsFd: endpoint poll registration has not been implemented.
+/// Pollable as an `Irq` is: `POLLIN` while WAIT would return a ticket at once, at the
+/// time a held-back retry falls due included, `POLLERR` after a fault and `POLLHUP`
+/// once revoked. Neither of the last two ever clears: drop the endpoint from the set.
 pub struct PciIrq { handle: Handle, mode: PciIrqMode, vector: u16 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PciIrqMode { Intx = 1, Msix = 2 }
@@ -566,6 +567,12 @@ impl PciIrq {
 }
 impl Drop for PciIrq {
     fn drop(&mut self) { let _ = self.disable(); }
+}
+impl crate::poll::AsFd for PciIrq {
+    fn as_raw_fd(&self) -> i32 { self.handle.raw() }
+}
+impl crate::poll::AsFd for Irq {
+    fn as_raw_fd(&self) -> i32 { self.handle.raw() }
 }
 
 // =============================================================================

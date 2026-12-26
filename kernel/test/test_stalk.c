@@ -35,9 +35,11 @@
 #include <thylacine/exec.h>
 #include <thylacine/errno.h>    // errno-rollout: T_E_NOENT / T_E_ACCES assertions
 #include <thylacine/handle.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/path.h>     // #66: quarry->path assertions
 #include <thylacine/perm.h>
 #include <thylacine/proc.h>
+#include <thylacine/retain.h>
 #include <thylacine/sched.h>    // sched: the dying thread's yield-wait
 #include <thylacine/thread.h>
 #include <thylacine/spoor.h>
@@ -49,10 +51,10 @@
 #include <thylacine/devsrv.h>
 #include <thylacine/vivarium.h>
 
+#include "../../mm/phys.h"
 #include "../../mm/slub.h"
 
 #include "../../arch/arm64/uart.h"
-#include "../../mm/slub.h"
 
 // POUNCE (docs/POUNCE-DESIGN.md): stalkfix implements Dev.walk_attrs, so the
 // ENTIRE pre-existing battery below now resolves through the pounce fast path
@@ -2613,20 +2615,25 @@ void test_stalk_union_readdir(void) {
     TEST_EXPECT_EQ(urd_entry(buf, (long)got, 3, &qp, &ck, nm, sizeof(nm)), (long)0,
                    "exactly 3 merged entries");
 
-    // The batch it reads into is a page of the caller's, and so are the members meanwhile.
+    // The members it holds meanwhile are a page of the caller's, and so is the batch it reads
+    // into once the bounce budget is spent.
     p.principal_id = 1000;
     const s64 none = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
     p.page_budget  = 1;
+    const s64 one  = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
+    p.bounce_bytes = PROC_BOUNCE_MAX;
     const s64 half = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
     p.page_budget  = 2;
-    const s64 one  = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
-    const u32 left = p.call_pages;
+    const s64 two  = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
+    p.bounce_bytes -= PROC_BOUNCE_MAX;
+    const u64 left = p.call_pages + p.bounce_bytes;
     p.page_budget  = 0;
     p.principal_id = PRINCIPAL_SYSTEM;
     TEST_EXPECT_EQ(none, -(s64)T_E_NOMEM, "no page in the budget, no listing");
-    TEST_EXPECT_EQ(half, -(s64)T_E_NOMEM, "nor with one");
-    TEST_ASSERT(one != -(s64)T_E_NOMEM, "two are enough");
-    TEST_EXPECT_EQ(left, 0u, "and it is given back");
+    TEST_ASSERT(one != -(s64)T_E_NOMEM, "one is enough for the members");
+    TEST_EXPECT_EQ(half, -(s64)T_E_NOMEM, "but not for the batch as well");
+    TEST_ASSERT(two != -(s64)T_E_NOMEM, "for which it takes two");
+    TEST_EXPECT_EQ(left, 0ull, "and all of it is given back");
 
     // Resume past the last ordinal -> end-of-directory.
     TEST_EXPECT_EQ((long)union_readdir_run(&p, q, buf, (long)sizeof(buf), 3), (long)0,
@@ -5793,6 +5800,104 @@ void test_stalk_path_names_in_unions_and_mounts(void) {
     TEST_EXPECT_EQ(x_calls, 0, "and no server was asked");
 }
 
+// What a path costs the kernel goes back at the end of its call and is no memory of the
+// program's: at its limit it still makes, removes and renames by path, and through a link.
+// With its bounce budget spent as well a link is refused, and a walk goes on one name at a
+// time, of which its account is not told.
+struct at_limit {
+    struct Proc *p;
+    struct MemoryAccount *a;
+    bool full, quiet, walked, link;
+    s64  made, un, rn, through, target;
+    int  code, home, code_there;
+    int  batched, single;
+    u64  told_calls, told_walk, told_link;
+};
+static struct at_limit g_al;
+
+static int al_spawn(struct Proc *p, const char *name, const char *cwd) {
+    return sys_spawn_full_argv_cwd_for_proc(p, name, mut_len(name), NULL, 0u, 0u, NULL, 0u,
+            CAP_NONE, 0u, false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, 0u, cwd, (u32)mut_len(cwd), 0u);
+}
+
+static void al_program(void *arg) {
+    (void)arg;
+    struct at_limit *l = &g_al;
+    struct Proc *self = current_thread()->proc, *p = l->p;
+    struct Spoor *root = p->territory->root_spoor;
+    const u64 dmdir = (u64)SYS_WALK_CREATE_DMDIR | 0755;
+    test_proc_adopt(self, l->a);
+    self->principal_id = 4242u;             // no exemption
+    struct page *last = alloc_user_pages(0, 0, false);
+    u64 t = l->a->refused;
+    l->full  = last && !alloc_user_pages(0, 0, false) && l->a->refused == t + 1u;
+    t = l->a->refused;
+    l->quiet = !alloc_user_pages(0, KP_NOWAIT, false) && l->a->refused == t;
+
+    g_fix_walkattrs_calls = 0;
+    l->made    = sys_mkdir_kpath_for_proc(p, "/a/two", 6, dmdir);
+    l->un      = sys_unlink_kpath_for_proc(p, "/a/b", 4, 0);
+    l->rn      = sys_rename_kpath_for_proc(p, "/a/b", 4, "/a/c", 4);
+    l->through = sys_unlink_kpath_for_proc(p, "/lndir/leaf", 11, 0);
+    l->batched = g_fix_walkattrs_calls;
+    // Each of these ends in its own refusal, past the block it needs.
+    size_t size;
+    l->target = sys_readlink_for_proc(p, "/lndir", 6, ~(u64)0 - PAGE_SIZE, 8);
+    (void)exec_resolve_interp(p, "nosuch", 6, &size, &l->code);
+    l->home       = al_spawn(p, "nosuch", "/nosuch");
+    l->code_there = al_spawn(p, "nosuch", "/a");
+    l->told_calls = l->a->refused - t;
+
+    self->bounce_bytes = PROC_BOUNCE_MAX;
+    g_fix_walkattrs_calls = 0;
+    t = l->a->refused;
+    struct Spoor *q = stalk(p, root, "a/deep/leaf", 11, STALK_WALK, 0);
+    l->walked    = q != NULL;
+    l->single    = g_fix_walkattrs_calls;
+    l->told_walk = l->a->refused - t;
+    if (q) spoor_clunk(q);
+    t = l->a->refused;
+    q = stalk(p, root, "lndir/leaf", 10, STALK_WALK, 0);
+    l->link      = q != NULL;
+    l->told_link = l->a->refused - t;
+    if (q) spoor_clunk(q);
+    self->bounce_bytes = 0;
+    if (last) free_pages(last, 0);
+    exits("ok");
+}
+
+void test_stalk_path_calls_at_a_memory_limit(void) {
+    fixmade_reset();
+    g_al = (struct at_limit){ .p = ocp_proc("/"), .a = account_child(account_root()) };
+    u64 lim[ACCOUNT_CLASSES];
+    for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) lim[c] = ACCOUNT_LIMIT_NONE;
+    lim[CLASS_ALLOC] = PAGE_SIZE;
+    bool up = g_al.p && g_al.a && account_set_limits(g_al.a, lim) == 0;
+    int status = -1, pid = up ? rfork(RFPROC, al_program, NULL) : -1;
+    bool ran = pid > 0 && wait_pid(&status) == pid;
+    u64 left = g_al.a ? account_used(g_al.a, CLASS_ALLOC) : 1u;
+    if (g_al.a) account_unref(g_al.a);
+    if (g_al.p) ocp_teardown(g_al.p);
+
+    TEST_ASSERT(up && ran, "a program with one page");
+    TEST_ASSERT(g_al.full, "premise: it has it, and is refused another");
+    TEST_ASSERT(g_al.quiet, "who can do without is refused too, and nobody is told");
+    TEST_EXPECT_EQ(g_al.made, (s64)0, "mkdir at the limit");
+    TEST_EXPECT_EQ(g_al.un, (s64)0, "unlink");
+    TEST_EXPECT_EQ(g_al.rn, (s64)0, "rename");
+    TEST_EXPECT_EQ(g_al.through, (s64)0, "and through a link");
+    TEST_ASSERT(g_al.batched > 0, "their walks go in runs");
+    TEST_EXPECT_EQ(g_al.target, -(s64)T_E_FAULT, "a link is read, up to the caller's bad buffer");
+    TEST_EXPECT_EQ(g_al.code, T_E_NOENT, "a program is looked for");
+    TEST_EXPECT_EQ(g_al.home, -T_E_NOENT, "and the directory of a child");
+    TEST_EXPECT_EQ(g_al.code_there, -T_E_NOENT, "and a program from there");
+    TEST_EXPECT_EQ(g_al.told_calls, 0ull, "and the account is told of no refusal");
+    TEST_ASSERT(g_al.walked && g_al.single == 0, "with the budget spent a walk goes name by name");
+    TEST_EXPECT_EQ(g_al.told_walk, 0ull, "of which the account is not told either");
+    TEST_ASSERT(!g_al.link && g_al.told_link == 1u, "CONTROL: what a link needs is refused once, and told");
+    TEST_EXPECT_EQ(left, 0ull, "nothing is left on the account");
+}
+
 // The reason for the path form: with every handle in use a Proc can still remove,
 // rename and make a directory. The control is the call that answers a handle.
 void test_stalk_path_calls_need_no_handle(void) {
@@ -6979,9 +7084,10 @@ void test_stalk_union_shortage_is_no_hole(void) {
 }
 
 // What a walk keeps while it asks a server is counted on the Proc whose thread walks
-// (I-32): the buffers of a symlink's expansion, and the members of a union too large for
-// the stack. Each by the smallest budget that serves it; the control walks for the kernel.
-static struct { struct Proc *p, *ns; struct Spoor *root; u64 q[2]; u32 least[2], sound, left; } g_wb;
+// (I-32): the buffers of a symlink's expansion, and the members of a union too large for the
+// stack. They need no page of its own while it has its bounce budget; with that spent, each
+// by the smallest page budget that serves it. The control walks for the kernel.
+static struct { struct Proc *p, *ns; struct Spoor *root; u64 q[2], free_q[2], left; u32 least[2], sound; } g_wb;
 static struct Spoor *wb_walk(u32 k, int *e) {
     return k == 0 ? stalk_err(g_wb.ns, g_wb.root, "lnb", 3, STALK_WALK, 0, e)
                   : stalk_err(g_wb.ns, g_wb.root, "umpt/only2", 10, STALK_WALK, 0, e);
@@ -6989,6 +7095,14 @@ static struct Spoor *wb_walk(u32 k, int *e) {
 static long wb_legs(void *arg) {
     (void)arg;
     const u32 whole = g_wb.p->page_budget;
+    g_wb.p->page_budget = 0;
+    for (u32 k = 0; k < 2; k++) {
+        struct Spoor *c = wb_walk(k, NULL);
+        g_wb.left += g_wb.p->call_pages + g_wb.p->bounce_bytes;
+        g_wb.free_q[k] = c ? c->qid.path : 0;
+        if (c) spoor_clunk(c);
+    }
+    g_wb.p->bounce_bytes = PROC_BOUNCE_MAX;
     for (u32 k = 0; k < 2; k++)
         for (u32 b = 0; b <= 8u; b++) {
             int e = 0;
@@ -7003,7 +7117,8 @@ static long wb_legs(void *arg) {
             }
             g_wb.sound += e == T_E_NOMEM;
         }
-    g_wb.p->page_budget = whole;
+    g_wb.p->page_budget  = whole;
+    g_wb.p->bounce_bytes = 0;
     return 0;
 }
 
@@ -7039,10 +7154,11 @@ void test_stalk_a_walks_memory_is_counted(void) {
     TEST_ASSERT(leg.joined && mounted == 17, "a thread of the Proc's own, and a union of seventeen");
     TEST_ASSERT(ctl[0] != 0 && ctl[1] == 27, "control: the kernel's own walks arrive");
     TEST_ASSERT(g_wb.q[0] == ctl[0] && g_wb.q[1] == ctl[1], "and so do the Proc's, with room");
-    TEST_EXPECT_EQ(g_wb.least[0], 2u, "a symlink's expansion is two pages");
+    TEST_ASSERT(g_wb.free_q[0] == ctl[0] && g_wb.free_q[1] == ctl[1], "without a page as well, out of the bounce budget");
+    TEST_EXPECT_EQ(g_wb.least[0], 2u, "past that a symlink's expansion is two pages");
     TEST_EXPECT_EQ(g_wb.least[1], 1u, "the members of a large union one");
     TEST_EXPECT_EQ(g_wb.sound, 3u, "below that the walk says that it had no memory");
-    TEST_EXPECT_EQ(g_wb.left, 0u, "and none stays counted");
+    TEST_EXPECT_EQ(g_wb.left, 0ull, "and none stays counted");
     TEST_EXPECT_EQ(live1, live0, "nor any Spoor behind");
 }
 
@@ -7063,6 +7179,7 @@ void test_stalk_an_open_union_is_counted(void) {
         mounted += pt && um[i] && mount(p->territory, um[i], pt, i == 0 ? MREPL : MAFTER) == 0;
     }
     const u32 each = union_list_pages(MEMBERS), budget = p->page_budget;
+    const bool apart = test_proc_own_account(p);
     const u64 live0 = spoor_total_allocated() - spoor_total_freed();
     p->principal_id = 1000;
 
@@ -7075,6 +7192,7 @@ void test_stalk_an_open_union_is_counted(void) {
     p->page_budget = each + 1;
     const s64 a = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
     const u32 a_calls = p->call_pages, a_held = handle_held_pages(p);
+    const u64 a_claim = test_proc_retains(p);
     const u64 live1 = spoor_total_allocated() - spoor_total_freed();
     const s64 second = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
     const u32 second_calls = p->call_pages, second_held = handle_held_pages(p);
@@ -7097,14 +7215,17 @@ void test_stalk_an_open_union_is_counted(void) {
     p->page_budget = each + 1;
     const hidx_t b = a >= 0 ? handle_dup(p, (hidx_t)a, RIGHT_READ) : -1;
     const u32 b_held = handle_held_pages(p), b_again = handle_held_recount(p);
+    const u64 b_claim = test_proc_retains(p);
 
     struct Handle got = { 0 };
     struct Spoor *c = a >= 0 && handle_get(p, (hidx_t)a, &got) == 0 ? (struct Spoor *)got.obj : NULL;
     const int close_a = a >= 0 ? handle_close(p, (hidx_t)a) : -1;
     const u32 one_held = handle_held_pages(p);
+    const u64 one_claim = test_proc_retains(p);
     struct union_list *listing = c ? union_list_ref(c) : NULL;
     const int close_b = b >= 0 ? handle_close(p, b) : -1;
     const u32 none_held = handle_held_pages(p);
+    const u64 none_claim = test_proc_retains(p);
     const bool left = c && c->union_snap && !c->union_snap->list;
     const int n = listing ? listing->n : -1;
     const u64 live3 = spoor_total_allocated() - spoor_total_freed();
@@ -7139,6 +7260,8 @@ void test_stalk_an_open_union_is_counted(void) {
     TEST_ASSERT(b >= 0 && b_held == each && b_again == each, "a second descriptor costs nothing");
     TEST_ASSERT(close_a == 0 && one_held == each, "a close of one of two gives nothing back");
     TEST_ASSERT(close_b == 0 && none_held == 0, "the last gives all back");
+    TEST_ASSERT(apart && a_claim == each && b_claim == each && one_claim == each && none_claim == 0,
+                "and the account claims them for as long, once");
     TEST_ASSERT(left && n == MEMBERS, "the handle, kept, has no list; the listing in flight has");
     TEST_EXPECT_EQ(late, -(s64)T_E_BADF, "none begins any more");
     TEST_EXPECT_EQ(live3 - live4, (u64)(2 * MEMBERS - 1), "every member goes, but for one's twin");
@@ -7163,12 +7286,13 @@ static struct Proc *union_proc(void) {
 
 // The last descriptor closes while a listing sleeps on a member: no table pays for the
 // members any more, so the call does. The listing is whole, and the rest goes with it.
-static struct { struct Proc *p; hidx_t fd; int closed; u32 before, held, calls; } g_ll;
+static struct { struct Proc *p; hidx_t fd; int closed; u32 before, held, calls; u64 stage; } g_ll;
 static void ll_close(void) {
     g_ll.before = handle_held_pages(g_ll.p);
     g_ll.closed = handle_close(g_ll.p, g_ll.fd);
     g_ll.held   = handle_held_pages(g_ll.p);
     g_ll.calls  = g_ll.p->call_pages;
+    g_ll.stage  = g_ll.p->bounce_bytes;
 }
 
 void test_stalk_a_listing_outlasts_the_close(void) {
@@ -7184,7 +7308,7 @@ void test_stalk_a_listing_outlasts_the_close(void) {
     g_fix_readdir_hook = ll_close;
     const s64 n = held ? union_readdir_run(p, (struct Spoor *)got.obj, buf, (long)sizeof(buf), 0) : -1;
     g_fix_readdir_hook = NULL;
-    const u32 after = p->call_pages;
+    const u64 after = p->call_pages + p->bounce_bytes;
     if (held) handle_put(&got);
     const u64 live1 = spoor_total_allocated() - spoor_total_freed();
     p->principal_id = PRINCIPAL_SYSTEM;
@@ -7192,10 +7316,11 @@ void test_stalk_a_listing_outlasts_the_close(void) {
     u64 qp = 0, ck = 0; char nm[64];
     TEST_ASSERT(held && g_ll.closed == 0, "closed in the middle of a listing");
     TEST_ASSERT(g_ll.before == 1 && g_ll.held == 0, "the table paid a page for the members, and no longer");
-    TEST_EXPECT_EQ(g_ll.calls, 2u, "the call pays for them, beside its own page");
+    TEST_EXPECT_EQ(g_ll.calls, 1u, "the call pays for them");
+    TEST_EXPECT_EQ(g_ll.stage, (u64)PAGE_SIZE, "beside the page it reads into, out of the bounce budget");
     TEST_ASSERT(n > 0 && urd_entry(buf, (long)n, 2, &qp, &ck, nm, sizeof(nm)) > 0 && qp == 27,
                 "all three names are there, the last out of um2 (27)");
-    TEST_EXPECT_EQ(after, 0u, "nothing stays counted");
+    TEST_EXPECT_EQ(after, 0ull, "nothing stays counted");
     TEST_EXPECT_EQ(live1, live0, "nor any Spoor behind");
 }
 
@@ -7248,19 +7373,23 @@ void test_stalk_a_private_open_keeps_no_list(void) {
     TEST_EXPECT_EQ(listed, 2, "control: a descriptor's open has both members");
 }
 
+static u64 spoors_live(void) { return spoor_total_allocated() - spoor_total_freed(); }
+
 // A fork leaves a hole for a /srv handle, and a hole costs the child nothing, also when the
 // handle is a union's with /srv as its first member. The other way round it is copied, and
-// the child pays as its parent does.
+// the child pays as its parent does. Each account claims the members for itself, and the last
+// is refunded when they are gone.
 void test_stalk_a_fork_with_an_open_srv_union(void) {
-    struct { s64 fd; int copied; u32 held, child, again; } r[2] = {{ 0 }};
+    struct { s64 fd; int copied; u32 held, child, again; u64 claim[4], at_refund, after; bool same; } r[2] = {{ 0 }};
     for (u32 k = 0; k < 2; k++) {
+        const struct test_retained was = test_retained_now();
         struct Proc *p = ocp_proc("/"), *kid = proc_alloc();
         struct Spoor *root = p ? p->territory->root_spoor : NULL;
         struct Spoor *srv = devsrv_attach_registry(srv_boot_registry());
         struct Spoor *um1 = root ? stalk(p, root, "um1",  3, STALK_WALK,  0) : NULL;
         struct Spoor *pt  = root ? stalk(p, root, "umpt", 4, STALK_MOUNT, 0) : NULL;
         r[k].fd = r[k].copied = -99;
-        if (kid && srv && um1 && pt &&
+        if (kid && srv && um1 && pt && test_proc_own_account(p) && test_proc_own_account(kid) &&
             mount(p->territory, k ? um1 : srv, pt, MREPL) == 0 &&
             mount(p->territory, k ? srv : um1, pt, MAFTER) == 0) {
             r[k].fd     = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
@@ -7268,18 +7397,33 @@ void test_stalk_a_fork_with_an_open_srv_union(void) {
             r[k].copied = handle_table_copy_into(kid, p);
             r[k].child  = handle_held_pages(kid);
             r[k].again  = handle_held_recount(kid);
+            r[k].claim[0] = test_proc_retains(p);
+            r[k].claim[1] = test_proc_retains(kid);
+            if (r[k].fd >= 0) handle_close(p, (hidx_t)r[k].fd);
+            r[k].claim[2] = test_proc_retains(p);
+            r[k].claim[3] = test_proc_retains(kid);
+            retain_watch_for_test(spoors_live);
+            if (r[k].copied == 1) handle_close(kid, (hidx_t)r[k].fd);
+            r[k].at_refund = retain_watch_for_test(NULL);
+            r[k].after = spoors_live();
         }
         if (srv) spoor_clunk(srv);
         if (um1) spoor_clunk(um1);
         if (pt)  spoor_clunk(pt);
         if (kid) ocp_teardown(kid);
         if (p)   ocp_teardown(p);
+        r[k].same = test_retained_same(&was);
     }
     TEST_ASSERT(r[0].fd >= 0 && r[1].fd >= 0, "both unions open");
     TEST_ASSERT(r[0].held > 0 && r[1].held == r[0].held, "and are paid for");
     TEST_ASSERT(r[0].copied == 0 && r[0].child == 0 && r[0].again == 0, "/srv first: a hole, for nothing");
     TEST_ASSERT(r[1].copied == 1 && r[1].child == r[1].held && r[1].again == r[1].held,
                 "control: the other way round the child has it, and pays");
+    TEST_ASSERT(r[0].claim[0] == r[0].held && r[0].claim[1] == 0, "a hole has no claim either");
+    TEST_ASSERT(r[1].claim[0] == r[1].held && r[1].claim[1] == r[1].held, "and a copy has the child's own");
+    TEST_ASSERT(r[1].claim[2] == 0 && r[1].claim[3] == r[1].held, "the parent's close ends the parent's alone");
+    TEST_ASSERT(r[1].at_refund == r[1].after, "the child's ends when the members are gone");
+    TEST_ASSERT(r[0].same && r[1].same, "and nothing of a claim is left behind");
 }
 
 // A create by the handle of a dissolved union binds a fid for the handle's member[0]:

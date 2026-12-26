@@ -34,10 +34,13 @@ use halcyond::chrome::{
 };
 use halcyond::layout::Sheet;
 use halcyond::raster::GlyphSource;
+use libhalcyon::fund::{Figures, Leaves};
 use libhalcyon::instrument::Profile;
 use libthyla_rs::{t_close, t_open, t_read, t_write, T_OREAD, T_OWRITE};
+use libthyla_rs::time::monotonic_ns;
+use tapestry::relief::{Answer, Relief};
 use tapestry::{
-    EventRing, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_PTR_BTN, TEV_PTR_LEAVE,
+    Event, EventRing, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_PTR_BTN, TEV_PTR_LEAVE,
     TEV_PTR_MOVE,
 };
 
@@ -181,8 +184,23 @@ enum Kind {
     Placard { can_spawn: bool },
 }
 
+impl Kind {
+    /// What its pixels leave of the room the session keeps for itself
+    /// (SHARED-MEMORY-ACCOUNTING 19): a placard is as large as a terminal.
+    fn leaves(self) -> Leaves {
+        match self {
+            Kind::Strip | Kind::Header => Leaves::Nothing,
+            Kind::Placard { .. } => Leaves::Most,
+        }
+    }
+}
+
 struct Tile {
     surf: Surface,
+    /// The size last offered, until the reconcile, which knows what the
+    /// surface is now, has it. One there was no memory for stays, and the pane
+    /// is among those that wait (`ChromeSet::waits`).
+    offer: Option<Event>,
     kind: Kind,
     /// The legacy key (the strip's row).
     key: Key,
@@ -264,6 +282,12 @@ pub struct ChromeSet {
     /// closed -- and the bar keeps its own default rather than painting a
     /// guess.
     workspaces: Option<(Vec<u8>, u8)>,
+    /// The panes whose chrome there was no memory for, or no memory for its
+    /// size (SHARED-MEMORY-ACCOUNTING 19). A wait of its own beside the tiles':
+    /// a pane's header and its tile can both be short.
+    waits: Relief<()>,
+    /// The next reconcile asks for them again because of what `look` read.
+    looked: bool,
 }
 
 impl ChromeSet {
@@ -278,7 +302,39 @@ impl ChromeSet {
             actions: Vec::new(),
             pane_count: 1,
             workspaces: None,
+            waits: Relief::new(),
+            looked: false,
         }
+    }
+
+    /// Whether a surface there was no memory for is to be asked for again, by
+    /// the next reconcile: the account is looked at when it is time to.
+    pub fn look(&mut self, figures: impl Fn() -> Figures, now: u64) -> bool {
+        while self.waits.due(now) && self.waits.look(figures(), now).is_some() {
+            self.looked = true;
+        }
+        self.looked
+    }
+
+    /// The bytes of pixels the session holds now: fewer than before is memory
+    /// on its way back.
+    pub fn holds(&mut self, bytes: u64, now: u64) {
+        self.waits.holds(bytes, now);
+    }
+
+    /// Memory runs less short than it did.
+    pub fn eased(&mut self, now: u64) {
+        self.waits.eased(now);
+    }
+
+    /// Whether the caches are to be dropped for one that begins to wait.
+    pub fn take_caches(&mut self) -> bool {
+        self.waits.take_caches()
+    }
+
+    /// When the account is to be looked at next.
+    pub fn deadline(&self) -> Option<u64> {
+        self.waits.deadline()
     }
 
     /// 8.2: the panes of the last layout read (a stack counts once).
@@ -322,7 +378,9 @@ impl ChromeSet {
     /// the trail (section 4.1), its fate and its command facts under
     /// Instrument; a leaf it does not describe shows its `tag` text as the
     /// name and no trail. `can_spawn`: whether this owner may fill an empty
-    /// pane (the placard's action shows only then).
+    /// pane (the placard's action shows only then). `opening`: the empty panes
+    /// where a terminal waits for memory. A placard may take as much as the
+    /// terminal, so they show none.
     pub fn reconcile(
         &mut self,
         troot: i64,
@@ -331,6 +389,7 @@ impl ChromeSet {
         gs: &mut GlyphSource,
         describe: Describe,
         can_spawn: bool,
+        opening: &[u32],
     ) {
         if troot < 0 {
             return;
@@ -424,6 +483,9 @@ impl ChromeSet {
             let kind = if !inst {
                 Kind::Strip
             } else if t.empty && t.count == 1 {
+                if opening.contains(&l.id) {
+                    continue;
+                }
                 Kind::Placard { can_spawn }
             } else {
                 Kind::Header
@@ -450,10 +512,19 @@ impl ChromeSet {
                 meta,
             });
         }
+        let now = monotonic_ns();
+        let looked = core::mem::take(&mut self.looked);
+        let keep: Vec<u32> = want.iter().map(|w| w.id).collect();
+        self.waits.keep(|id, _| keep.contains(&id));
+        for w in &want {
+            if let Some(t) = self.tiles.get_mut(&w.id) {
+                let answer = t.take_size(w.kind);
+                self.waits.tried(w.id, (), answer, looked, now);
+            }
+        }
         // Gone (or bar-free): drop -- the tile lives on the shared session,
         // so its Drop says `destroy` (the explicit retire) before closing
         // its fds; a bare close would leak the slot server-side.
-        let keep: Vec<u32> = want.iter().map(|w| w.id).collect();
         self.tiles.retain(|id, t| keep.contains(id) && !t.dead);
         for w in want {
             match self.tiles.get_mut(&w.id) {
@@ -491,7 +562,7 @@ impl ChromeSet {
                         t.state.hover_close = false;
                     }
                     // A strip resize arrives as the surface's own CONFIGURE
-                    // (pump handles it); a same-size relayout needs a repaint
+                    // (`take_size`, above); a same-size relayout needs a repaint
                     // anyway -- the compositor's structural repaint blanked
                     // the strip to its resting fill.
                     t.dirty = true;
@@ -502,12 +573,13 @@ impl ChromeSet {
                 // and every further mint became a 5 s blocking connect
                 // inside this single-threaded loop; and (H-3c-2) a ring of
                 // its own left its events unread until a pane-tree RPC.
-                None => match Surface::chrome_on(&self.ring, w.id, w.w, w.h) {
+                None => match Surface::chrome_on(&self.ring, w.id, w.w, w.h, w.kind.leaves()) {
                     Ok(surf) => {
                         #[cfg(feature = "test-mode")]
                         say_name(w.id, &w.name);
                         let mut t = Tile {
                             surf,
+                            offer: None,
                             kind: w.kind,
                             key: w.key,
                             state: w.state,
@@ -534,9 +606,15 @@ impl ChromeSet {
                             ));
                         }
                         self.failed_said.retain(|&f| f != w.id);
+                        self.waits.settled(w.id);
                         self.tiles.insert(w.id, t);
                     }
                     Err(e) => {
+                        let answer = match e {
+                            TapError::NoRoom => Answer::Refused(self.ring.needs(w.kind.leaves(), w.w, w.h)),
+                            _ => Answer::Over,
+                        };
+                        self.waits.tried(w.id, (), answer, looked, now);
                         if !self.failed_said.contains(&w.id) {
                             self.failed_said.push(w.id);
                             say(&format!("halcyond: chrome for pane {} failed {:?}", w.id, e));
@@ -552,6 +630,11 @@ impl ChromeSet {
         }
     }
 
+    /// The bytes of the pixels it holds.
+    pub fn pixel_bytes(&self) -> u64 {
+        self.tiles.values().map(|t| t.surf.pixel_bytes()).sum()
+    }
+
     /// Every strip repaints on the next reconcile (a sheet change: the
     /// scale moved and the compositor re-carved every bar).
     pub fn invalidate(&mut self) {
@@ -560,11 +643,13 @@ impl ChromeSet {
         }
     }
 
-    /// Drain every tile's events (non-blocking): a CONFIGURE reweaves to the
-    /// new strip size (the compositor sends one on a relayout AND on a focus
-    /// move -- same-size = the redraw request); a CLOSE or a dead stream
+    /// Drain every tile's events (non-blocking): a CONFIGURE is noted (the
+    /// compositor sends one on a relayout AND on a focus move -- same-size =
+    /// the redraw request); a CLOSE or a dead stream
     /// marks the tile. Returns true when any CONFIGURE was seen: the caller
-    /// then reconciles, which re-reads the layout (focus, statuses, names)
+    /// then reconciles, which re-reads the layout (focus, statuses, names),
+    /// takes the sizes offered, since only the layout says whether a pane was
+    /// filled or emptied and its strip is a placard now or the reverse,
     /// and paints -- painting here would flash the stale state first. FRAME
     /// is droppable and never queues up. The tiles share the console's ring,
     /// so a focus-only CONFIGURE (no console event) still wakes the loop's
@@ -587,10 +672,11 @@ impl ChromeSet {
                     Ok(Some(e)) => match e.kind {
                         TEV_CONFIGURE => {
                             relayout = true;
-                            match t.surf.handle_configure(&e) {
-                                Ok(_) => t.dirty = true,
-                                Err(TapError::Busy) => {}
-                                Err(_) => t.dead = true,
+                            if e.value == t.surf.w << 16 | t.surf.h {
+                                t.dead |= t.surf.handle_configure(&e).is_err();
+                                t.dirty = true;
+                            } else {
+                                t.offer = Some(e);
                             }
                         }
                         TEV_CLOSE => t.dead = true,
@@ -660,6 +746,25 @@ impl ChromeSet {
         }
         self.tiles.retain(|_, t| !t.dead);
         relayout
+    }
+}
+
+impl Tile {
+    /// Take the size the compositor offered, as the `kind` the surface is now.
+    fn take_size(&mut self, kind: Kind) -> Answer {
+        self.surf.leave(kind.leaves());
+        let Some(e) = self.offer.take() else { return Answer::Done };
+        match self.surf.handle_configure(&e) {
+            Ok(_) | Err(TapError::Busy) => Answer::Done,
+            Err(TapError::NoRoom) => {
+                self.offer = Some(e);
+                Answer::Refused(self.surf.needs(e.value >> 16, e.value & 0xffff))
+            }
+            Err(_) => {
+                self.dead = true;
+                Answer::Over
+            }
+        }
     }
 }
 

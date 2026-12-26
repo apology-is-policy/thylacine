@@ -303,6 +303,7 @@ int main(int argc, char **argv) {
     _g_zone_base_pfn = kva_to_pa(g_arena) / PAGE_SIZE;
     burrow_init();
     vma_init();
+    retain_init();
     image_cache_init();
     burrow_piece_pause_hook_for_test(paused);
     const u64 structs = g_structs;
@@ -331,12 +332,13 @@ int main(int argc, char **argv) {
     if (image_cache_live_count_for_test()) FAIL("%d images stay cached", image_cache_live_count_for_test());
     if (g_structs != structs) FAIL("%u structs are left", (u32)(g_structs - structs));
     if (g_nused != pages)     FAIL("%u pages are left", g_nused - pages);
-    // A fork closes a file only by finishing another call's unmap.
+    // What a fork takes over of another call's unmap is that call's to free.
+    if (g_closed[FORK]) FAIL("a fork closed %llu files", g_closed[FORK]);
     const struct { const char *what; u64 n; } seen[] = {
         { "calls", g_calls }, { "gaps", g_gaps }, { "deaths", g_died }, { "refusals", g_refused },
         { "sessions", g_sessions }, { "images found", image_cache_hits_for_test() },
         { "closed by a map", g_closed[MAP] }, { "by an unmap", g_closed[UNMAP] },
-        { "by a fork", g_closed[FORK] }, { "by an exit", g_closed[EXIT] },
+        { "by an exit", g_closed[EXIT] },
         { "by a session's end", g_closed[SESSION] }, { "by a pin's", g_closed[PIN] } };
     printf("ok:");
     for (u32 i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) printf("%s %llu %s", i ? "," : "", seen[i].n, seen[i].what);

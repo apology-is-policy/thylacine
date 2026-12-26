@@ -148,10 +148,11 @@ bool p9_srvconn_transport_is_open(const struct p9_srvconn_transport *st);
 // SrvConn). The pts registry (PTY-1c) uses this for the slave-fd -> pts
 // correlation. Discrimination is the ctx magic: every transport backend's
 // ctx struct in the tree leads with a DISTINCT u32 magic, so a non-srvconn
-// ctx fails the check rather than mis-casting. IDENTITY USE ONLY -- the
-// returned pointer is borrowed under the caller's client liveness and is
-// meant for pointer comparison against independently ref-held SrvConns
-// (the pts binding refs), not for dereference.
+// ctx fails the check rather than mis-casting. The returned pointer is
+// borrowed: the transport lets go of the connection only at its close, which
+// is the session's last reference (attached_destroy_inner), so it stands for
+// as long as the caller holds a file of that session. Whoever needs it longer
+// takes a srvconn_ref meanwhile.
 struct p9_client;
 struct SrvConn *p9_srvconn_transport_conn(const struct p9_client *c);
 

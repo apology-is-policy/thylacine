@@ -65,20 +65,20 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**805 owned · 35 unowned · 840 files (95% owned) · ~13423 unswept lines.**
+**820 owned · 35 unowned · 855 files (95% owned) · ~13446 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **106 files, ~54399 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **108 files, ~56185 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
-| usr/warp-prove | 0 | 1 | 7728 |
+| usr/warp-prove | 1 | 1 | 7733 |
+| usr/pouch-hello | 31 | 13 | 1877 |
 | usr/ports | 19 | 5 | 1864 |
-| usr/pouch-hello | 31 | 13 | 1859 |
-| kernel | 208 | 10 | 1243 |
+| kernel | 214 | 10 | 1243 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
-| usr/libthyla-rs | 38 | 1 | 196 |
+| usr/libthyla-rs | 39 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
-| usr/lib | 133 | 1 | 72 |
+| usr/lib | 139 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | usr/tapestryd | 20 | 1 | 2 |
 | arch | 43 | 0 | 0 |
@@ -99,7 +99,7 @@ Excluded as harness and counted here rather than dropped: **106 files, ~54399 li
 | usr/joey | 1 | 0 | 0 |
 | usr/kaua-term | 4 | 0 | 0 |
 | usr/lantern | 4 | 0 | 0 |
-| usr/lictor | 39 | 0 | 0 |
+| usr/lictor | 40 | 0 | 0 |
 | usr/login | 1 | 0 | 0 |
 | usr/loom-fixture | 1 | 0 | 0 |
 | usr/loom-stress | 1 | 0 | 0 |
@@ -136,14 +136,14 @@ Excluded as harness and counted here rather than dropped: **106 files, ~54399 li
 
 | file | lines |
 |---|---:|
-| usr/warp-prove/src/main.rs | 7728 |
+| usr/warp-prove/src/main.rs | 7733 |
 | usr/ports/gnumake/config.h | 1357 |
 | usr/pouch-hello/pouch-hello-stream.c | 465 |
 | kernel/include/thylacine/spinlock.h | 287 |
 | usr/pouch-hello/pouch-hello.c | 277 |
 | kernel/include/thylacine/smp.h | 274 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 262 |
-| usr/pouch-hello/pouch-hello-pty.c | 238 |
+| usr/pouch-hello/pouch-hello-pty.c | 256 |
 | usr/ports/rust/r1-hello/src/main.rs | 233 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |

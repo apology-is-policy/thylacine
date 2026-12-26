@@ -399,12 +399,16 @@ struct loom_reg_handle {
 // Burrow is one contiguous alloc_pages chunk), `len` its byte length. A
 // data-path op (READ / WRITE) resolves buf_idx -> this slot at submit, takes
 // its OWN burrow_ref (the I-30 buffer pin held for the op's lifetime), and
-// bounds-checks its slice against `len`. `burrow == NULL` => empty slot.
+// bounds-checks its slice against `len`. `burrow == NULL` => empty slot. `hold`
+// is what the pin costs the registering Proc's account, shared by the slot and
+// every op that pinned the buffer through it: a re-register can empty the slot
+// while an op still keeps the pages.
 struct loom_reg_buffer {
-    struct Burrow *burrow;
-    u8            *kva;
-    u32            len;
-    u32            _pad;
+    struct Burrow      *burrow;
+    u8                 *kva;
+    struct retain_hold *hold;
+    u32                 len;
+    u32                 _pad;
 };
 
 #include <thylacine/loom_service_fixed.h>
@@ -754,8 +758,10 @@ int loom_register_handles(struct Loom *l, struct Spoor **spoors,
 // registered buffer. On SUCCESS any previously-registered buffers are unref'd
 // (outside the lock) and the new set installed atomically; on FAILURE (any
 // range invalid / OOB / non-anon / not writable / n out of range) NOTHING is
-// changed and every Burrow ref taken so far is rolled back. Returns 0 /
-// -T_E_INVAL.
+// changed and every Burrow ref taken so far is rolled back. Each entry is also a
+// retention claim of p's account on its whole Burrow (SHARED-MEMORY-ACCOUNTING.md
+// 16), which the ops that pin the buffer share. Returns 0, -T_E_INVAL, or
+// -T_E_NOMEM when a claim's record could not be allocated.
 // Internal only: retained private Loom + creator Proc in its stable syscall
 // image, immutable kernel input. Resolves/pins ANON RW buffers; no usercopy.
 // Public setup/register and private I/O activation remain disabled.

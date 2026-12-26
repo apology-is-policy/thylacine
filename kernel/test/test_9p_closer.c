@@ -520,7 +520,7 @@ void test_p9_closer_waits_for_memory_as_a_user(void) {
     g_wm_there = g_wm_go = g_wm_end = false;
     if (opened) {
         struct p9_client *c = w.a->client;
-        p9_session_use_pool(&c->session, NULL, 0);
+        p9_session_use_pool(&c->session, NULL, NULL, 0);
         spin_lock(&c->lock);
         for (; held < HALF; held++) {
             u32 size; u8 type;

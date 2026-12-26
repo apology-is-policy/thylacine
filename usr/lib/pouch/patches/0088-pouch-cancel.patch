@@ -375,7 +375,7 @@ diff -ruN a/src/signal/_pouch_signal.c b/src/signal/_pouch_signal.c
  
  hidden struct sigaction __pouch_sigtab[_NSIG];
  
-@@ -191,12 +192,24 @@
+@@ -198,12 +199,24 @@
      si->si_code = SI_KERNEL;
  }
  

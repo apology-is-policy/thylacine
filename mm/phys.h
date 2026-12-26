@@ -27,7 +27,7 @@ bool phys_init(void);
 #define DIRECTMAP_USABLE_RAM_MAX (8ull << 30)   // what the direct map reaches: 8 GiB
 
 u64 phys_total_pages(void);     // total pages in the zone
-u64 phys_free_pages(void);      // free pages in the buddy, all orders; per-CPU magazines hold more
+u64 phys_free_pages(void);      // free pages, the buddy's and what the CPUs keep in stock
 u64 phys_reserved_pages(void);  // total - free, computed at init
 
 // True iff `pa` lies in the zone: the RAM the buddy allocator manages,
@@ -54,8 +54,8 @@ paddr_t phys_ram_end(void);
 // =============================================================================
 //
 // The memory bar: a program is never refused memory while free memory exists.
-// So the I-32 default budget is the whole machine but a reserve -- RAM minus
-// the TCB's working set (the Larder page cache, DMA, the slabs; NOT the Image
+// So the I-32 default budget is all that is free when the first Proc is made but
+// a reserve -- the TCB's working set (the Larder page cache, DMA, the slabs; NOT the Image
 // cache, which is pool memory) -- and that same figure is every Proc's hard
 // maximum. A per-Proc
 // budget alone cannot keep the bar's other half (the TCB keeps running under a
@@ -66,7 +66,7 @@ paddr_t phys_ram_end(void);
 // a page can leave (free_pages), so a page that lives is counted and a page
 // that is freed is not, whoever frees it and under whatever counter it was
 // held. A NON-exempt allocation is refused when it would take the pool past
-// RAM minus the reserve; an exempt one (the TCB) is counted but never refused,
+// its size; an exempt one (the TCB) is counted but never refused,
 // which is what the reserve is for. There is no OOM victim selection: a
 // refused allocation fails the syscall or the fault (proc_fault_terminate) of
 // the Proc that asked, never a bystander.
@@ -79,7 +79,11 @@ paddr_t phys_ram_end(void);
 // exists: the clone costs the pool only its node mirror (audit F5).
 //
 // The reserve is max(CAPACITY_RESERVE_MIN_PAGES, total / 8), clamped to half
-// the machine so a tiny guest still boots with a usable pool. 256 MiB is the
+// of what is free so a tiny guest still boots with a usable pool. The pool is
+// the rest of what is FREE there, not of all RAM: the kernel's image, the page
+// array and the initrd (118 MiB of a 2 GiB guest) never come back, and while the
+// pool was counted from all RAM, programs could take the last page there was with
+// the pool 77 MiB short of its bound. 256 MiB is the
 // TCB's measured ceiling with headroom: the Larder of a session with the system at both
 // ends caches at most 128 MiB (LARDER_PAGE_ENTRIES; any other's is user memory, and so are
 // the session's own buffers when a user attached it), the DMA envelope 64 MiB, the slabs,
@@ -104,14 +108,18 @@ paddr_t phys_ram_end(void);
 // (16 TiB), like page_count.
 #define CAPACITY_RESERVE_MIN_PAGES  65536u    // 256 MiB at 4 KiB
 
-void capacity_init(void);           // after phys_init, before the first Proc
-u32  capacity_pool_pages(void);     // RAM minus the reserve: the default budget and the hard max
+void capacity_init(void);           // right before the first Proc; until then only an exempt charge lands
+u32  capacity_pool_pages(void);     // free there, minus the reserve: the default budget and the hard max
 u32  capacity_pool_charged(void);   // user pages allocated and not yet freed, exempt included
+struct pressure;
+struct pressure *capacity_pressure(void);   // the pool's level; judged under the account tree's lock
+const u64 *capacity_pool_count(void);       // what capacity_pool_charged reads, for that judgement
 u32  capacity_reserve_pages(void);  // the TCB reserve
 
 // A user allocation: charged to the pool (refused past it unless `exempt`),
 // then allocated like alloc_pages, then tagged PG_USER so free_pages returns
-// the charge. NULL, with nothing charged, when the pool or the buddy refuses.
+// the charge. NULL, with nothing charged, when the pool or the buddy refuses. A
+// buddy without such a block reclaims like a full pool (alloc_pages_reclaiming).
 struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt);
 // The same with the account named: alloc_user_pages charges the caller's own.
 struct MemoryAccount;
@@ -119,14 +127,19 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
                                   unsigned flags, bool exempt);
 
 // The same from what is free now, for a cache: never exempt, and a refusal reclaims
-// nothing, so a caller may hold a spinlock. The caller's account is the sponsor.
-struct page *alloc_user_pages_spare(unsigned order, unsigned flags);
+// nothing and counts as none on `sponsor`. A caller may hold a spinlock, so no limit is
+// asked: where one is set, on `sponsor` or above it, there is nothing to have.
+struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
 
-// Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on the
-// caller's account. `spare`: from what is free now, as above; else a refusal reclaims first,
-// and `exempt` is never refused. None sleeps. free_user_bytes takes the same `bytes`; NULL is
+// Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on
+// `sponsor`. The first for a caller that may hold a spinlock: NULL where a limit is set, as
+// above. The second asks the limits, and its caller holds no lock that account_admit's may
+// not. `spare`: from what is free now, as above; else a refusal reclaims first, and `exempt`
+// is never refused by the pool. None sleeps. free_user_bytes takes the same `bytes`; NULL is
 // nothing.
-void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare, bool exempt);
+void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned flags,
+                       bool spare, bool exempt);
+void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt);
 void free_user_bytes(void *at, size_t bytes);
 
 // The kernel memory a user Proc's existence costs that is not a user page (a
@@ -145,7 +158,7 @@ void capacity_uncharge(u32 npages);
 // then the Larder larder_reclaim. Runs in
 // the allocating context, under whatever that holds (as->lock for a fault):
 // the function must take no lock an allocator's caller can hold,
-// and must allocate nothing.
+// and must allocate nothing. alloc_pages_reclaiming runs the same steps.
 typedef u32 (*capacity_reclaim_fn)(u32 npages);
 void capacity_set_reclaim(capacity_reclaim_fn fn);   // one step more; at boot, before the first Proc
 
@@ -154,6 +167,9 @@ void capacity_set_reclaim(capacity_reclaim_fn fn);   // one step more; at boot, 
 // never refused), and give them back.
 void capacity_pool_park_for_test(u32 npages);
 void capacity_pool_unpark_for_test(u32 npages);
+// `fn` alone, or nothing at all, in place of every registered step, until the restore.
+void capacity_reclaim_only_for_test(capacity_reclaim_fn fn);
+void capacity_reclaim_restore_for_test(void);
 // The runner releases whatever a test left parked, after every test, and
 // reddens a test that passed while leaking it; answers the pages released.
 u32 capacity_pool_unpark_all_for_test(void);
@@ -164,6 +180,10 @@ u64 phys_block_pages_for_test(u32 flag);
 
 // Public allocation API per ARCHITECTURE.md §6.3.
 struct page *alloc_pages(unsigned order, unsigned flags);
+// The same, but for a block of up to 2 MiB idle memory is reclaimed, 2 MiB at a time
+// and 32 at most, until there is one or nothing idle is left. Charges nothing. Same
+// calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
+struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
 // Zero the `n` pages from `p` on; every CPU reads zeroes when it returns. For a
 // caller that allocates without KP_ZERO to zero a large block in pieces.

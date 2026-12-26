@@ -18,7 +18,7 @@ static struct loom_service_ref lp_ref(u32 slot,u64 gen) {
     return (struct loom_service_ref){.slot=slot,.incarnation=gen};
 }
 static struct loom_pool_extent lp_extent(u64 off,u64 len) {
-    return (struct loom_pool_extent){lp_backing,off,len};
+    return (struct loom_pool_extent){.backing=lp_backing,.offset=off,.length=len};
 }
 static struct loom_pool_bank lp_bank;
 static struct loom_pool lp_pool;

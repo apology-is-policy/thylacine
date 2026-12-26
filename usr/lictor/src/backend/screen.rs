@@ -167,6 +167,8 @@ impl Screen {
         }
         Ok(())
     }
+    /// `follow` has nothing to do before the device's next display event.
+    pub fn rests(&self, gpu: &Gpu) -> bool { self.follow.rests(gpu.display_events()) }
     /// A pass of the service while the seat is normal. A display that has
     /// changed and stood is asked about, and the trusted screen made the one
     /// for it. Nothing here is needed to enter SAK, and nothing is done while

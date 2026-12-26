@@ -38,6 +38,7 @@ const NOTIFY: i64 = 2;
 // The kernel's errno registry (kernel/include/thylacine/errno.h).
 const E_NOENT: i32 = 2;
 const E_IO: i32 = 5;
+const E_NODEV: i32 = 19;
 const E_BADF: i32 = 9;
 const E_ACCES: i32 = 13;
 const E_BUSY: i32 = 16;
@@ -332,13 +333,13 @@ fn hostile_read(ring: &ServiceRing, name: &[u8]) -> R<(Target<K>, Scope<K>, Fid<
     Ok((t, s, f))
 }
 
-// The Tread's reply is malformed or the peer hung up: the READ answers -EIO by
-// itself, and the whole scope goes with it.
-fn broken_read(ring: &ServiceRing, st: &Fid<K>, name: &[u8]) -> R<()> {
+// The Tread's reply is malformed (-EIO), or the peer hung up between two frames
+// (-ENODEV): the READ answers so by itself, and the whole scope goes with it.
+fn broken_read(ring: &ServiceRing, st: &Fid<K>, name: &[u8], errno: i32) -> R<()> {
     let (_t, s, f) = hostile_read(ring, name)?;
     let base = stats(ring, st)?;
-    done_refused!(ring, ok!(f.read(range(4, 0, PAGE), 0, soon(ring)), "submit a READ"), E_IO,
-                  "a malformed READ reply fails the READ");
+    done_refused!(ring, ok!(f.read(range(4, 0, PAGE), 0, soon(ring)), "submit a READ"), errno,
+                  "a malformed READ reply or a hang-up fails the READ");
     let v = stats_until(ring, st, ENDED, base[ENDED] + 1)?;
     check!(v[FAULTS] == base[FAULTS] + 1, "the fault was the service's", v[FAULTS]);
     refused!(s.walk(b"data", soon(ring)), E_NOENT, "no FID reserves under the scope the peer broke");
@@ -415,9 +416,9 @@ fn hostile_peers(ring: &ServiceRing, st: &Fid<K>, data: &Fid<K>) -> R<()> {
     drop(t);
 
     say("a peer that garbles a reply or hangs up");
-    broken_read(ring, st, b"garbled-read")?;
-    broken_read(ring, st, b"wrong-read")?;
-    broken_read(ring, st, b"hangup-read")?;
+    broken_read(ring, st, b"garbled-read", E_IO)?;
+    broken_read(ring, st, b"wrong-read", E_IO)?;
+    broken_read(ring, st, b"hangup-read", E_NODEV)?;
 
     // None of it touched a sibling scope, and none of it was the client's fault.
     let r = done!(ring, ok!(data.read(range(0, 0, PAGE), 2 * PAGE, soon(ring)), "submit a READ"), "a READ");

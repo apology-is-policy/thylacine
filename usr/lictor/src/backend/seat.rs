@@ -111,8 +111,8 @@ pub struct Seat {
     pub test_blind: bool,
     /// The serve thread's half of the intake swap, kept for its capacity.
     taken: VecDeque<(u8, Entry)>,
-    /// The seat returned when the input thread had finished fewer passes than this: what it
-    /// hands over until then was pressed at a trusted screen (`drain_episode_tail`).
+    /// The sweep asked for as the seat returned: what the input thread hands over until it
+    /// has answered was pressed at a trusted screen (`drain_episode_tail`).
     tail_until: Option<u64>,
 }
 #[cfg(feature = "test-mode")]
@@ -138,7 +138,7 @@ impl Seat {
 
     pub fn input(&mut self, inputs: &mut [Input]) {
         let mut lost = false;
-        let passes = intake::passes();
+        let answered = intake::answered();
         let mut taken = core::mem::take(&mut self.taken);
         let dropped = intake::take(&mut taken);
         for (index, entry) in taken.drain(..) {
@@ -149,6 +149,8 @@ impl Seat {
                     "tapestryd: input eventq LOW: {} free of {} (avail {} used {})\n", free, depth, avail, used)),
                 Entry::Report(Report::Malformed { id, len }) => super::diagnostic(&alloc::format!(
                     "tapestryd: input malformed used elem id={} len={}\n", id, len)),
+                Entry::Report(Report::Deaf) => super::diagnostic(&alloc::format!(
+                    "lictor: input[{}] lost its interrupt; its reports are read on a clock from here\n", index)),
                 Entry::Overran => self.release_held(input, "input ring", &mut lost),
             }
         }
@@ -169,7 +171,7 @@ impl Seat {
                 super::diagnostic(&alloc::format!(
                     "lictor: {} input events pressed at a trusted screen kept from the compositor\n", kept_back));
             }
-            if passes >= until { self.tail_until = None; }
+            if answered >= until { self.tail_until = None; }
         }
         // A refused chord moves no generation, so nothing else tells the compositor
         // that a release it was owed is gone.
@@ -197,13 +199,19 @@ impl Seat {
         }
     }
     // Whatever the devices had placed as the seat returns was pressed at a trusted screen,
-    // and the input thread may not have moved it yet: it moves the rings every few ms, later
-    // under load. The kernel and `held` still read it; the compositor must not, until a
-    // pass begun after this point has been taken. A pass under way now ends at passes() + 1
-    // and may have read its ring already, so the first pass begun after it ends at + 2.
+    // and the input thread may not have moved it yet. The kernel and `held` still read it;
+    // the compositor must not, until a sweep begun after this point has been taken.
     fn drain_episode_tail(&mut self, inputs: &mut [Input]) {
-        self.tail_until = Some(intake::passes() + 2);
+        self.tail_until = Some(intake::ask());
         self.input(inputs);
+    }
+    /// The kernel's seat is not the one the last `step` saw: something else asked for the
+    /// status since (`diagnostic` does), so the kernel counts the change as told, and
+    /// `/dev/seat` will not report it.
+    pub fn moved_unseen(&self) -> bool {
+        let mut m = ep::Message::default();
+        self.phase == 0 && (ep::call(ep::STATUS, &mut m).is_err()
+            || (m.phase, m.generation) != (self.phase, self.generation))
     }
     fn deliver(&mut self, input: &mut Input, event: RawInputEvent, lost: &mut bool) {
         #[cfg(feature = "test-mode")]

@@ -9,7 +9,7 @@
 //     its maker's table letting go of the maker's end, or the close of the end it
 //     waits at. mycelium_release then gives back what it held.
 //   - Its maker pays for its files as for those in its own table (struct offered),
-//     until that release is over.
+//     until that release is over; a claimer pays from before it begins.
 //   - Release works from a list and never recurses: a program chooses how long a
 //     chain of ends waiting inside each other is.
 //
@@ -89,6 +89,9 @@ u64 mycelium_offers_live(void);
 u64 mycelium_files_live(void);
 // Refuse the `nth` allocation from now; 0 refuses none. What was left of the count.
 u32 mycelium_fail_alloc_for_test(u32 nth);
+// Runs fn(arg) once, on p's next claim, between its two looks at the offer: a peer's turn
+// in that window. NULL for p disarms it.
+void mycelium_looked_hook_for_test(struct Proc *p, void (*fn)(void *), void *arg);
 #endif
 
 #endif  // THYLACINE_MYCELIUM_H

@@ -82,7 +82,7 @@ static s64 bridge_weft_share(struct Proc *p, u64 va, u64 len) {
     s64 id = sys_weft_share_for_proc(p, va, len);
     __atomic_store_n(&p->caps, caps, __ATOMIC_RELEASE);
     if (id > 0) {
-        struct Burrow *v = weft_share_claim_from((u64)id, proc_stripes(p));
+        struct Burrow *v = weft_share_claim_from((u64)id, proc_stripes(p), NULL);
         if (v) burrow_unref(v);
     }
     return id;

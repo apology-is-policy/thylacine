@@ -320,6 +320,12 @@ static void cache_free_locked(struct kmem_cache *c, void *obj, struct page *slab
     }
 }
 
+struct kmem_cache *kmem_cache_of(const void *obj) {
+    struct page *slab = pa_to_page(kva_to_pa(obj));
+    if (!(slab->flags & PG_SLAB)) extinction("kmem_cache_of: not an object of any cache");
+    return slab->holder.slab_cache;
+}
+
 void kmem_cache_free(struct kmem_cache *c, void *obj) {
     if (!obj) return;
     // P3-Bb: obj is a kernel direct-map VA; convert to PA via kva_to_pa
@@ -468,6 +474,10 @@ void *kmalloc_user(size_t n, unsigned flags, bool exempt) {
     if (!p) return NULL;
     refuse_count(1);        // kfree takes it back
     return pa_to_kva(page_to_pa(p));
+}
+
+bool kmalloc_is_user(const void *p) {
+    return (pa_to_page(kva_to_pa(p))->flags & PG_USER) != 0;
 }
 
 void *kzalloc(size_t n, unsigned flags) {

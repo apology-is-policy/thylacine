@@ -1,6 +1,6 @@
 // The calls over a range of memory, held against a shadow of what every address should
-// hold. kernel/burrow.c, vma.c, pagemap.c and addrspace.c are the tree's own, compiled for
-// the host by tools/test-burrow-ranges.py; this file is the rest of the kernel to them.
+// hold. kernel/burrow.c, vma.c, pagemap.c, addrspace.c and retain.c are the tree's own, compiled
+// for the host by tools/test-burrow-ranges.py; this file is the rest of the kernel to them.
 //
 // Such a call lets the space's lock go as it works (ARCH 8.12), and then the space belongs
 // to anybody. So at every pause the test looks at everything and lets random other calls
@@ -14,16 +14,22 @@
 //     payer's death; what is dead is paid for by nobody, even before it is freed;
 //   - an eager block is paid for once by the space that made it, to its last piece or
 //     handle, and once by each fork that has it, to that one's last piece;
-//   - one unmap at a time has more than a piece still to give back;
+//   - one unmap at a time has more than a piece still to give back, and when it returns what
+//     nothing else holds is free, though a fork took a part of it over;
+//   - memory that is lent, and a device's buffer, are paid for by the account of whoever maps
+//     them, once however many mappings, pieces and spaces that is, until the call that takes
+//     the last away returns;
 //   - no leaf names a page that is gone, writes into a page that a fork shares, or admits
 //     more than its mapping;
 //   - what sends its leaves ahead lets the lock go after 256 of them, and not before;
 //   - alone, no hold of the lock takes more than a piece: 256 leaves, pages or mappings.
 //     (But one that is refused a struct for a part of a mapping releases that part itself.)
 //
-// One thread, no page tables, no devices or code, and no files (burrow-files.c). Usage: SEED ROUNDS [alone]
+// One thread, no page tables, no touch of a device's buffer, no code, and no files (burrow-files.c). Usage: SEED ROUNDS [alone]
 
+#define WINDOWS
 #include "burrow-machine.h"
+#include <thylacine/dma_handle.h>
 
 #define WIN_LO   0x100000000ull         // the window every mapping is in
 #define WIN      2600u                  // its pages
@@ -43,7 +49,7 @@ void spoor_unkeep(struct Spoor *c) { (void)c; FAIL("spoor_unkeep was called"); }
 
 // ---- The spaces, their leaves, and the shadow -----------------------------------------
 
-enum kind { NOTHING, LAZY, EAGER, SHARED, COMMON, GUARD };   // SHARED: lent; COMMON: a fork's too
+enum kind { NOTHING, LAZY, EAGER, SHARED, COMMON, GUARD, WINDOW };   // SHARED: lent; COMMON: a fork's too
 struct want { enum kind kind; u32 word; };      // what an address holds: the last word written
 struct leaf { struct page *page; bool writes; };
 
@@ -52,7 +58,7 @@ static struct want  g_want[SPACES][WIN];
 static struct leaf  g_leaf[SPACES][WIN];
 static u32          g_count_bias[SPACES];       // to stand just below PROC_VMA_MAX
 static u32          g_word;
-static struct Burrow *g_server;                 // what a waterhole or a weave would share in
+static struct Burrow *g_server;                 // what a waterhole or a weave would share in, or NULL
 static struct { struct Burrow *burrow; int space; } g_pin[PINS];
 
 // Who pays for an eager block: the space that attached it, or a fork that has it too
@@ -139,27 +145,68 @@ static u32 leaves_in(int s) {
     return n;
 }
 
+static bool busy(int s);
 static enum kind kind_of(const struct Vma *v) {
     if (!v->burrow)                     return GUARD;
     if (v->flags & VMA_FLAG_SHARED_IN)  return SHARED;
     switch (v->burrow->type) {
     case BURROW_TYPE_ANON:        return EAGER;
     case BURROW_TYPE_ANON_SHARED: return COMMON;
+    case BURROW_TYPE_DMA:         return WINDOW;
     default:                      return LAZY;
     }
 }
 
-// A space's list of what it pays for names nothing that is dead: at every offer of the CPU.
+// A space's list of what it pays for names nothing that is dead: at every offer of the CPU,
+// which a sleeper may have.
+static void offered(void);
 static void look_at_records(void) {
     for (int s = 0; s < SPACES; s++) {
         if (!g_proc[s]) continue;
         for (struct Burrow *b = g_proc[s]->as->paid_burrows; b; b = b->paid_next)
             if (!b->handle_count && !b->mapping_count) FAIL("space %d pays for what is dead", s);
     }
+    offered();
+}
+
+// The accounts against the mappings that have a claim. An unmap in progress may still pay
+// for what it took.
+static void look_at_claims(const char *when) {
+    bool ending = false;
+    u64 whole = 0;
+    static struct retain_unit **claimed[2 * WIN];
+    u32 n = 0;
+    for (int a = 0; a < PROGRAMS; a++) {
+        u64 must = 0;
+        const u32 mine = n;
+        bool ends = false;
+        for (int s = a; s < SPACES; s += PROGRAMS) {
+            if (!g_proc[s]) continue;
+            ends |= busy(s);
+            for (struct Vma *v = g_proc[s]->as->vmas; v; v = v->next) {
+                if (kind_of(v) != SHARED && kind_of(v) != WINDOW) continue;
+                const struct retainee r = burrow_retainee(v->burrow);
+                u32 k = mine, other = 0;
+                while (k < n && claimed[k] != r.slot) k++;
+                if (k < n) continue;
+                while (other < mine && claimed[other] != r.slot) other++;
+                claimed[n++] = r.slot;
+                must += r.pages;
+                if (other == mine) whole += r.pages;
+            }
+        }
+        const u64 pays = g_account[a].used[CLASS_RETAIN];
+        if (pays < must || (pays > must && !ends))
+            FAIL("%s: program %d pays for %llu pages by claims, and maps %llu", when, a, pays, must);
+        ending |= ends;
+    }
+    const u64 pays = g_account[PROGRAMS].used[CLASS_RETAIN];
+    if (pays < whole || (pays > whole && !ending))
+        FAIL("%s: the session pays for %llu pages by claims, and maps %llu", when, pays, whole);
 }
 
 static struct page *page_at(const struct Vma *v, u64 va) {
-    if (!v->burrow) return NULL;
+    if (!v->burrow || v->burrow->type == BURROW_TYPE_DMA) return NULL;
     const size_t slot = (size_t)((v->burrow_offset + (va - v->vaddr_start)) / PAGE_SIZE);
     return v->burrow->type == BURROW_TYPE_ANON ? v->burrow->pages + slot
                                                : pagemap_get(&v->burrow->pm, slot);
@@ -267,6 +314,7 @@ static void look(int s, const char *when) {
     if (as->shared_map_pages != shared_in)    FAIL("%s: %u pages shared in, %u counted", when, shared_in, as->shared_map_pages);
     if (as->page_count != pays)               FAIL("%s: space %d pays for %u pages, holds %u", when, s, as->page_count, pays);
     if (addrspace_overrefunds())              FAIL("%s: a charge was given back twice", when);
+    look_at_claims(when);
 }
 
 // ---- Calls in progress ----------------------------------------------------------------
@@ -276,7 +324,7 @@ struct call { int space; enum what what; u64 lo, hi, at; u32 leaving; bool taken
 static struct call g_call[2 * DEPTH];
 static int  g_depth;
 static bool g_alone, g_quiet;           // no sibling has a turn: never, or not now
-static u64  g_blocks_forked, g_calls, g_pauses, g_gaps, g_joins, g_forks, g_refused, g_died;
+static u64  g_blocks_forked, g_claims, g_windows, g_ended_inside, g_calls, g_pauses, g_gaps, g_joins, g_forks, g_refused, g_died;
 
 static void any_call(void);
 
@@ -478,14 +526,17 @@ static void range(int s, u64 *lo, u64 *hi) {
     *hi = addr(at + n);
 }
 
-static void unmap(int s) {
-    u64 lo, hi;
-    range(s, &lo, &hi);
+static void unmap_range(int s, u64 lo, u64 hi) {
     struct call *c = enter(s, UNMAP, lo, hi);
     const int rc = burrow_detach_range(g_proc[s], lo, hi - lo);
     if (rc == 0)       taken(c);
     else if (c->taken) FAIL("an unmap was refused (%d) after it took its range", rc);
     leave(rc);
+}
+static void unmap(int s) {
+    u64 lo, hi;
+    range(s, &lo, &hi);
+    unmap_range(s, lo, hi);
 }
 
 static void release(int s) {
@@ -540,7 +591,13 @@ static void protect(int s) {
 // A sibling's unmap that sleeps between its hold and its end, which no call that runs to
 // its own end inside another's pause can do. Every call in progress sees one more unmap.
 enum { NOBODY, BEGINS, ASLEEP };
-static struct { struct vma_gone gone; u64 lo, hi; int space, state; } g_sleeper[2];
+#define DIES 40u
+static struct {
+    struct vma_gone gone;
+    u64 lo, hi;
+    int space, state;
+    u32 ndies, dies[DIES], born[DIES];      // pages of shared memory that nothing else holds
+} g_sleeper[2];
 static void unmaps_seen(int s, int by) {
     for (int i = 0; i < g_depth; i++) if (g_call[i].space == s) g_call[i].leaving += (u32)by;
 }
@@ -551,21 +608,54 @@ static void wake(u32 q) {
     c->taken    = true;
     g_sleeper[q].state = BEGINS;
     burrow_gone_end(g_proc[s]->as, &g_sleeper[q].gone);
+    for (u32 k = 0; k < g_sleeper[q].ndies; k++) {
+        const u32 pg = g_sleeper[q].dies[k];
+        if (g_used[pg] && g_born[pg] == g_sleeper[q].born[k]) FAIL("an unmap has returned, and page %u is not free", pg);
+    }
     g_sleeper[q].state = NOBODY;
     leave(0);
     unmaps_seen(s, -linked);
 }
+// While another frees what is dead, or at its end.
+static void offered(void) {
+    const u32 q = rnd(2);
+    if (g_quiet || g_alone || g_sleeper[q].state != ASLEEP || rnd(4)) return;
+    const bool dying = g_dying;
+    const u32 walked = g_walked, depth = (u32)g_depth;
+    // Between an unmap's hold and its first gap nobody has told the shadow.
+    struct call *c = depth ? &g_call[depth - 1] : NULL;
+    if (c && c->what == UNMAP && !vma_next_overlap_in(g_proc[c->space]->as, c->lo, c->hi)) taken(c);
+    wake(q);
+    g_ended_inside += depth > 0;
+    g_dying  = dying;
+    g_walked = walked;
+}
+static u64 common(int s, u32 pages);
 static void sleeper(int s) {
     const u32 q = rnd(2), n = 300 + rnd(900);
     if (g_sleeper[q].state == ASLEEP) { wake(q); return; }
     if (g_sleeper[q].state == BEGINS) return;
-    const u64 va = reserve(s, n, VMA_PROT_RW), length = (u64)n * PAGE_SIZE;
+    u64 va = reserve(s, n, VMA_PROT_RW), length = (u64)n * PAGE_SIZE;
     if (!va) return;
     for (u32 i = 0; i < n; i++) touch(s, index_(va) + i, true);
+    // Shared memory behind it, which leaves with it, and dies with its one mapping.
+    const u64 also = common(s, DIES);
+    for (u32 i = 0; also && i < DIES; i++) touch(s, index_(also) + i, true);
+    if (also > va) length = also + DIES * PAGE_SIZE - va;
     g_sleeper[q].state = BEGINS;
     struct call *c = enter(s, UNMAP, va, va + length);
     int rc = burrow_unmap_ahead(g_proc[s], va, length);
     if (rc == 0) {
+        g_sleeper[q].ndies = 0;
+        const struct Vma *v = also > va ? vma_lookup(g_proc[s], also) : NULL;
+        if (v && kind_of(v) == COMMON && v->burrow->mapping_count == 1 && !v->burrow->handle_count)
+            for (u64 at = v->vaddr_start; at < v->vaddr_end && g_sleeper[q].ndies < DIES; at += PAGE_SIZE) {
+                const struct page *pg = page_at(v, at);
+                if (!pg) continue;
+                const u32 k = g_sleeper[q].ndies++;
+                g_sleeper[q].dies[k] = (u32)(pg - _g_struct_pages);
+                g_sleeper[q].born[k] = g_born[pg - _g_struct_pages];
+            }
         rc = vma_unmap_in(g_proc[s]->as, false, g_proc[s], va, length, &g_sleeper[q].gone);
         if (rc == 0) taken(c);
         spin_unlock(&g_proc[s]->as->lock);
@@ -613,6 +703,7 @@ static void fork_(int s, int child) {
         if (g_leaf[s][i].page && g_want[s][i].kind == LAZY) FAIL("a leaf of the parent's outlived the fork");
     if (g_proc[child]) space_end(child);        // a fork inside this one made it
     g_proc[child] = calloc(1, sizeof(struct Proc));
+    g_proc[child]->account = &g_account[child % PROGRAMS];
     g_proc[child]->as = as;
     for (u32 i = 0; i < WIN; i++) g_want[child][i] = g_want[s][i];
     struct Burrow *last = NULL;
@@ -648,14 +739,81 @@ static void pin(int s) {
     }
 }
 
+// The claim is taken before the mapping, and the server may let its memory go at any time.
+static void server(bool again) {
+    if (g_server) burrow_unref(g_server);
+    g_server = again ? burrow_create_anon((1 + rnd(12)) * PAGE_SIZE, true) : NULL;
+}
 static void share_in(int s) {
     struct Proc *p = g_proc[s];
+    if (!g_server || rnd(12) == 0) server(true);
+    if (!g_server) return;
     const u64 length = burrow_get_size(g_server);
+    struct retain_hold *hold;
+    if (!retain_hold_new(burrow_retainee(g_server), p->account, &hold)) return;
     spin_lock(&p->as->lock);
     const u64 va = room(s, length);
     const bool mapped = va && burrow_share_into(p, g_server, va, VMA_PROT_RW) == 0;
+    if (mapped) {
+        vma_retain_in(p->as, va, g_server, hold);
+        hold = NULL;
+        g_claims++;
+    }
     spin_unlock(&p->as->lock);
+    retain_hold_put(hold);
     if (mapped) want(s, va, va + length, SHARED);
+}
+
+// A device's buffer, which the program that made it maps, often more than once, and may
+// close before. An unmap cuts such a mapping, and the pieces share its claim.
+static struct KObj_DMA *g_buffer[4];
+void kobj_dma_ref(struct KObj_DMA *k) { k->ref++; }
+void kobj_dma_unref(struct KObj_DMA *k) {
+    if (--k->ref) return;
+    retain_object_gone(&k->retain);
+    g_structs--;
+    free(k);
+}
+struct retainee kobj_dma_retainee(struct KObj_DMA *k) {
+    return (struct retainee){ &k->retain, 1ull << k->blk[0].order };
+}
+static void buffer(u32 q, bool again) {
+    if (g_buffer[q]) kobj_dma_unref(g_buffer[q]);
+    g_buffer[q] = again ? calloc(1, sizeof(*g_buffer[q])) : NULL;
+    if (!again) return;
+    g_structs++;
+    g_buffer[q]->magic = KOBJ_DMA_MAGIC;
+    g_buffer[q]->ref   = 1;
+    g_buffer[q]->blk[0].order = 1 + rnd(4);
+    g_buffer[q]->size  = ((size_t)PAGE_SIZE << g_buffer[q]->blk[0].order) - rnd(2) * PAGE_SIZE;
+}
+static void window(int s) {
+    struct Proc *p = g_proc[s];
+    const u32 q = rnd(4);
+    if (!g_buffer[q] || rnd(4) == 0) buffer(q, true);
+    struct KObj_DMA *k = g_buffer[q];
+    const u64 length = k->size;
+    struct retain_hold *hold;
+    if (!retain_hold_new(kobj_dma_retainee(k), p->account, &hold)) return;
+    struct Burrow *b = burrow_create_dma(k);
+    spin_lock(&p->as->lock);
+    const u64 va = b ? room(s, length) : 0;
+    const bool mapped = va && burrow_map(p, b, va, length, VMA_PROT_RW) == 0;
+    if (mapped) {
+        vma_retain_in(p->as, va, b, hold);
+        hold = NULL;
+        g_windows++;
+    }
+    if (b) burrow_unref(b);
+    spin_unlock(&p->as->lock);
+    retain_hold_put(hold);
+    if (mapped) want(s, va, va + length, WINDOW);
+    if (rnd(3) == 0) buffer(q, false);
+    // Often in two pieces at once, and then without the first.
+    if (!mapped || length <= 2 * PAGE_SIZE || rnd(2)) return;
+    unmap_range(s, va + PAGE_SIZE, va + 2 * PAGE_SIZE);
+    look(s, "after a cut");
+    if (rnd(2)) unmap_range(s, va, va + PAGE_SIZE);
 }
 
 static u64 common(int s, u32 pages) {
@@ -726,7 +884,10 @@ static void any_call(void) {
     case 11: map_over(s); break;
     case 12: protect(s); break;
     case 13: pin(s); break;
-    case 14: if (rnd(2)) share_in(s); break;
+    case 14:
+        if (rnd(2))           share_in(s);
+        else if (rnd(2) == 0) window(s);
+        break;
     case 15: if (g_depth || rnd(3) == 0) fork_(s, 1 + (int)rnd(SPACES - 1)); break;
     case 16: if (rnd(4) == 0) many(s); break;
     case 17: (void)common(s, 1 + rnd(rnd(2) ? 600 : 12)); break;
@@ -739,14 +900,15 @@ static void any_call(void) {
 
 static void space_begin(void) {
     g_proc[0] = calloc(1, sizeof(struct Proc));
+    g_proc[0]->account = &g_account[0];
     g_proc[0]->as = addrspace_alloc(rnd(3) ? 20000 : 1500 + rnd(3000));
     if (!g_proc[0]->as) FAIL("no first space");
     if (rnd(3) == 0) g_proc[0]->as->vma_count = g_count_bias[0] = (u32)PROC_VMA_MAX - 4u - rnd(8);
 }
 static void space_end(int s) {
+    const bool quiet = g_quiet;
     g_quiet = true;
     for (u32 q = 0; q < 2; q++) if (g_sleeper[q].state == ASLEEP && g_sleeper[q].space == s) wake(q);
-    g_quiet = false;
     for (u32 q = 0; q < PINS; q++) if (g_pin[q].burrow && g_pin[q].space == s) unpin(q);
     g_proc[s]->as->vma_count -= g_count_bias[s];
     g_count_bias[s] = 0;
@@ -758,6 +920,7 @@ static void space_end(int s) {
     addrspace_unref(g_proc[s]->as);
     free(g_proc[s]);
     g_proc[s] = NULL;
+    g_quiet = quiet;
 }
 
 int main(int argc, char **argv) {
@@ -770,8 +933,8 @@ int main(int argc, char **argv) {
     _g_zone_base_pfn = kva_to_pa(g_arena) / PAGE_SIZE;
     burrow_init();
     vma_init();
+    retain_init();
     burrow_piece_pause_hook_for_test(paused);
-    g_server = burrow_create_anon(8 * PAGE_SIZE, true);
     const u32 pages = g_nused;
     const u64 structs = g_structs;
     for (u32 r = 0; r < rounds; r++) {
@@ -779,21 +942,30 @@ int main(int argc, char **argv) {
         g_fail_structs = rnd(2) ? 40 : 0;
         g_fail_pages   = g_fail_structs * 10;
         g_may_die      = rnd(4) == 0;
+        g_no_room      = rnd(2) ? 8 : 0;
         for (u32 k = 0; k < STEPS; k++) {
             g_op++;
             any_call();
         }
-        g_fail_structs = g_fail_pages = 0;
+        g_fail_structs = g_fail_pages = g_no_room = 0;
         g_may_die = false;
+        if (rnd(2)) server(false);          // a mapping of a program's is then the last
         for (int s = SPACES - 1; s >= 0; s--) if (g_proc[s]) space_end(s);
+        server(false);
+        for (u32 q = 0; q < 4; q++) buffer(q, false);
+        for (int a = 0; a <= PROGRAMS; a++)
+            if (g_account[a].used[CLASS_RETAIN] || g_account[a].refs != 1)
+                FAIL("account %d is left with %llu pages and %u references", a, g_account[a].used[CLASS_RETAIN], g_account[a].refs);
         if (g_nused != pages)     FAIL("%u pages are left", g_nused - pages);
         if (g_structs != structs) FAIL("%u structs are left", (u32)(g_structs - structs));
     }
     static const char *const names[COSTS] = { "leaves", "pages", "structs", "mappings passed" };
     for (int i = 0; g_alone && i < COSTS; i++)
         if (g_longest[i] > HOLD_MAX) FAIL("one hold of the lock took %u %s", g_longest[i], names[i]);
+    char inside[48];
+    snprintf(inside, sizeof(inside), ", %llu ended inside another", g_ended_inside);
     printf("ok: %llu calls, %llu pauses, %llu gaps, %llu joins, %llu forks, %llu blocks forked, %llu refused, "
-           "%llu died; longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_forks, g_blocks_forked,
-           g_refused, g_died, g_longest[LEAVES], g_longest[FREED], g_longest[STRUCTS]);
+           "%llu died, %llu lent, %llu windows, %llu claims refused%s; longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_forks, g_blocks_forked,
+           g_refused, g_died, g_claims, g_windows, g_claims_refused, g_alone ? "" : inside, g_longest[LEAVES], g_longest[FREED], g_longest[STRUCTS]);
     return 0;
 }

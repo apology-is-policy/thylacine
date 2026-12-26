@@ -7,13 +7,10 @@ use alloc::{vec::Vec, vec};
 use libdriver::{driver::{run, Driver}, resource::BoundResources, Error};
 use libthyla_rs::{io::Write, *};
 use lictor::{backend::{gpu::Gpu, input::InputDev, intake, screen::Screen, device::{Device, Presentation, Retire},
-    server::Conn, seat::{Seat, Input}}, endpoint as ep, gap::{self, Gap, Glass, Next}, gpu_api::{admit, met, Met, Request, Stats}, news, wire::Wire};
+    server::Conn, seat::{Seat, Input}}, endpoint as ep, gap::{self, Gap, Glass, Next}, gpu_api::{admit, met, Met, Request, Stats}, news, rest::Left, wire::Wire};
 #[global_allocator]
 static ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 const MAX_CONNS: usize = 16;
-/// How often the kernel is asked whether an owner with no connection lives: a
-/// dying compositor's last hang-up can be seen before the kernel stops naming it.
-const CLIENT_CHECK_MS: u64 = 100;
 /// The peer on a broker connection, and whom the kernel designates.
 struct Peer { info: TSrvPeerInfo, designated: ep::Message, known: bool, seen: bool }
 impl Peer {
@@ -100,6 +97,9 @@ struct Lictor {
     seat: Seat,
     /// Readable once the input thread has queued something since the last drain.
     wake: i64,
+    /// `/dev/seat`: readable while the kernel has news of the seat or of the
+    /// compositor it designates that STATUS or CLIENT has not told.
+    news: i64,
 }
 impl Driver for Lictor {
     fn probe(resources: &BoundResources) -> Result<Self, Error> {
@@ -133,11 +133,18 @@ impl Driver for Lictor {
             device.test_declare_set_aside(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_SET_ASIDE_WORD));
             device.test_declare_gap_late(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_GAP_LATE_WORD));
             device.test_declare_stall_for(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_STALL_FOR_WORD));
+            intake::test::declare_deaf(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_DEAF_WORD));
+        }
+        // SAFETY: a path literal and its length.
+        let news = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/dev/seat".as_ptr(), 9, T_OREAD) };
+        if news < 0 {
+            lictor::backend::diagnostic(&alloc::format!("lictor: /dev/seat did not open ({})\n", news));
+            return Err(Error::Hardware);
         }
         // The input devices go to their own thread, so a GPU wait here never leaves a
         // ring undrained. Last: nothing after it can fail the probe.
         let wake = intake::start(devices)?;
-        Ok(Self { device, screen, inputs, seat: Seat::default(), wake })
+        Ok(Self { device, screen, inputs, seat: Seat::default(), wake, news })
     }
     fn serve(mut self, _resources: &BoundResources) -> Result<(), Error> {
         let srv = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv".as_ptr(), 4, T_OPATH) };
@@ -158,12 +165,12 @@ impl Driver for Lictor {
         let mut witnessed_park = 0;
         // Takes served per news queue (news.rs): counted only when one ran.
         let mut takes = [0u64; news::QUEUES];
-        // A compositor's death to its successor's first frame, the designated
-        // peers held early in it, and when the kernel is next asked whether an
-        // owner with no connection lives.
+        // A compositor's death to its successor's first frame, and the designated
+        // peers held early in it.
         let mut gap: Option<Gap> = None;
         let mut held: Vec<i64> = Vec::new();
-        let mut client_check_ms = 0u64;
+        #[cfg(feature = "test-mode")]
+        let mut rested = false;
         loop {
             self.seat.input(&mut self.inputs);
             #[cfg(feature = "test-mode")]
@@ -294,19 +301,16 @@ impl Driver for Lictor {
                 self.screen.field_down();
                 if gap.as_ref().is_some_and(|g| g.retired) { gap = None; }
             }
+            // Whom the kernel designates now, asked in every pass and last in it: an
+            // answer anything got is one `/dev/seat` no longer reports.
+            let mut designated = ep::Message::default();
+            let named = ep::call(ep::CLIENT, &mut designated).is_ok();
             // The owner's last connection gone: is the compositor? The kernel
-            // stops naming it at its death, and names no other before.
-            if conns.is_empty() && self.device.owner() != 0 && gap.as_ref().is_none_or(|g| g.retired) {
-                let now = now_ms();
-                if now >= client_check_ms {
-                    client_check_ms = now + CLIENT_CHECK_MS;
-                    let mut designated = ep::Message::default();
-                    if ep::call(ep::CLIENT, &mut designated).is_ok() && designated.sequence != self.device.owner() {
-                        gap = Some(self.gap_begins());
-                    }
-                }
-            } else {
-                client_check_ms = 0;
+            // stops naming it at its death, and names no other before. The last
+            // hang-up can be seen first: then the file reports the death.
+            if conns.is_empty() && self.device.owner() != 0 && gap.as_ref().is_none_or(|g| g.retired)
+                && named && designated.sequence != self.device.owner() {
+                gap = Some(self.gap_begins());
             }
             // Not past `HOLD_MS`: refused, a start ends and is tried again.
             let holds = gap.as_ref().is_some_and(|g| g.holds(now_ms()));
@@ -332,16 +336,44 @@ impl Driver for Lictor {
             for conn in &conns { poll.push(TPollFd { fd: conn.fd as i32, events: conn.events(), revents: 0 }); }
             let wake_at = poll.len();
             poll.push(TPollFd { fd: self.wake as i32, events: T_POLLIN, revents: 0 });
-            // The GPU interrupt is not pollable, so while fenced chains are out
-            // this loop is what finds them retired: their news waits on its pace.
-            // Not in an episode: parked chains stay held, and no take is admitted.
-            let fencing = self.seat.phase == 0 && !self.device.gpu.engine_dead()
-                && self.device.gpu.fenced_outstanding() > 0;
-            // A retire takes one step a pass.
-            let retiring = self.seat.phase == 0 && gap.as_ref().is_some_and(Gap::retiring);
-            let result = unsafe { t_poll(poll.as_mut_ptr(), poll.len(), if fencing || retiring { 1 } else { 10 }) };
+            let news_at = poll.len();
+            poll.push(TPollFd { fd: self.news as i32, events: T_POLLIN, revents: 0 });
+            // The next pass's pump takes the ticket, or finds the endpoint failed
+            // and the engine with it.
+            if let Some(fd) = self.device.gpu.irq_fd() { poll.push(TPollFd { fd, events: T_POLLIN, revents: 0 }); }
+            let normal = self.seat.phase == 0;
+            let gpu = &self.device.gpu;
+            let left = Left {
+                // Last of the pass, for the same reason as CLIENT above.
+                ready: conns.iter().any(Conn::ready) || self.seat.moved_unseen(),
+                // Not in an episode: parked chains stay held, and no retire goes on.
+                stepping: normal && (gpu.chains_parked() || gap.as_ref().is_some_and(Gap::retiring)),
+                episode: !normal,
+                gap: gap.is_some() || !held.is_empty(),
+                parked: conns.iter().any(|c| c.pending.is_some()),
+                display: !self.screen.rests(gpu),
+                debts: self.device.owes(),
+                stalled: gpu.lane_stalled(),
+                chains: gpu.fenced_in_flight() > 0,
+                look_ms: self.device.leftover_look(normal && gap.as_ref().is_none_or(|g| g.retired)),
+                levers: self.device.levers(),
+            };
+            let sleep_ms = left.sleep_ms();
+            // Said once, with a compositor served: a scenario's proof that the loop
+            // does come to rest, where a reason that never ends would keep it at a pace.
+            #[cfg(feature = "test-mode")]
+            if sleep_ms < 0 && !conns.is_empty() && !core::mem::replace(&mut rested, true) {
+                lictor::backend::diagnostic("lictor: the serve loop is at rest\n");
+                // The line asked for the status.
+                continue;
+            }
+            let result = unsafe { t_poll(poll.as_mut_ptr(), poll.len(), sleep_ms) };
             if result < 0 { lictor::backend::diagnostic(&alloc::format!("lictor: poll failed {}\n", result)); return Err(Error::Hardware); }
             if poll[wake_at].revents & T_POLLIN != 0 { intake::drain_wake(self.wake); }
+            if poll[news_at].revents & !T_POLLIN != 0 {
+                lictor::backend::diagnostic("lictor: the kernel took the seat's news away\n");
+                return Err(Error::Hardware);
+            }
             for (i, conn) in conns.iter_mut().enumerate() { conn.io(poll[base + i].revents); }
             if poll[0].revents & T_POLLIN != 0 {
                 let fd = unsafe { t_srv_accept(listener) };
@@ -418,4 +450,7 @@ impl Lictor {
     }
 }
 #[no_mangle]
-pub extern "C" fn rs_main() -> i64 { run::<Lictor>() }
+pub extern "C" fn rs_main() -> i64 {
+    libthyla_rs::last_words::withhold();
+    run::<Lictor>()
+}

@@ -607,9 +607,13 @@ This is the natural Thylacine model — Phase 6 made notes fd-readable; `poll()`
 
 Same as Ctrl-C but with `snare:stop`. The shell suspends the foreground job (records its state, removes its fd from the active poll set), prints fresh prompt. `fg N` un-suspends.
 
+**As-built (PTY-4b; PTY-DESIGN 4.2, votes 10 to 12 of 2026-12-25).** On a pts the kernel stops the foreground process group by `tty:susp`, and the shell's group wait reports it with the signal: `[N]+  Stopped  cmd`, `$status` 148 (128 + 20). A job that reads the terminal from the background is stopped by `tty:ttin`: `[N]+  Stopped (tty input)  cmd`, 149 where a status is asked. The console has no groups, and nothing stops a job there.
+
 ### 10.4 Ctrl-D
 
-Line discipline returns EOF on the input fd. If the input buffer is empty, the shell treats this as a request to exit. If the buffer has content, EOF is ignored (or, optionally, signals end-of-input to a command reading via `read`).
+At the prompt the line editor reads keys raw and gets ^D as one: on an empty line it ends the session, and on any other it deletes the character under the cursor.
+
+A command in front has the terminal in line mode, and there ^D is the line discipline's (PTY-DESIGN 5, "Ctrl-D ends the input"): it hands over what is typed so far, and on an empty line the command's read returns 0. `cat` ends so. A ^D that the command never read does not reach the next prompt.
 
 ### 10.5 Background jobs
 
@@ -618,6 +622,22 @@ long_running_command &
 ```
 
 `&` ends its statement as `;` does, so another may follow on the line: `a & b &` runs both in the background. Spawns the command; the shell prints `[N] PID` where N is the jobspec; adds the child's notes fd to the poll set; continues the prompt. When the child exits, the shell prints `[N]+ Done <cmd>`. **As-built (through LS-8c):** the notification is reported ASYNCHRONOUSLY while the user is idle at the prompt -- LS-8a made `/dev/cons` pollable, and the LS-8c multi-fd loop (`usr/utopia/shell/src/main.rs`) polls cons + the shell's note fd together, so the child's `child_exit` note wakes the idle loop and `Repl::on_notes_ready` reaps + prints the `[N]+ Done` line the instant the job exits (bash-style immediate, not the fish-style lazy "at next prompt cycle" the U-7a interim used while cons had no `.poll` hook).
+
+Under job control a background job has the terminal as its input, as in bash, and its first read of it stops it (`tty:ttin`) until `fg`: no key typed at the prompt goes to it. A stop posts no note, so its line comes with the next prompt after a command, and once. On the console its input is empty.
+
+**Where a command's input comes from**, if it names none (`<`, a heredoc, a pipe):
+
+| The shell | A command in front | One started with `&` | The first of a `$(...)` |
+|---|---|---|---|
+| a session on a pts | the terminal | the terminal, and a read of it stops it | empty |
+| a session on the console | empty | empty | empty |
+| a script | the script's own input | empty | the script's own input |
+
+A script is a filter, then, as in rc and sh: `pipe | ut script` gives its commands the pipe. The shell has read the script's file whole before the first of them runs, so it takes nothing from them. One started with `&` would race the others for the input, and gets none; both of those shells do the same without job control. On the console the line editor reads the terminal, and a command there would take what is typed next. The full-screen programs, `ptyhost` and `imperium` are the exceptions, by name.
+
+A substitution in a script reads the same input as the commands around it: `$(cat)` leaves them nothing. An interactive `$(cat)` reads nothing, where bash would read the terminal.
+
+The script's row is the operator's decision of 2026-12-26. Before it a script's commands had an empty input everywhere.
 
 ### 10.6 Job control builtins
 
@@ -642,10 +662,19 @@ sketch above, toward the bash standard the shell emulates):
   S-2 registered `term` (`docs/ERRORS.md`), the terminate request §9.1 meant, so
   a job ended by `kill %N` reads `$status` 143. `interrupt` stays the catchable
   Ctrl-C analogue (the note the shell's own Ctrl-C path delivers at U-7c);
-  `kill` is the non-catchable force. Syntax: `kill {%N | pid} [note]`.
-- **STOPPED-job resume** (`bg` / `fg` of a Ctrl-Z'd job) needs a kernel stopped
-  thread-state, which is **U-PTY**; v1.0 has no stopped jobs, so `bg` reports
-  the named job is already running in the background.
+  `kill` is the non-catchable force. Syntax: `kill {%N | pid} [note]`. A stopped
+  job takes no `term` until it runs, so `kill %N` also continues it, as bash does.
+- **A stopped job** is continued by `fg` (with the terminal) and by `bg`
+  (without it); `bg` of one that runs says so, after a look at what has stopped
+  since the last prompt. One stopped element of a pipeline makes the job stopped,
+  since the others wait for it, and ends a `wait` for all of them.
+- **A nested shell** gives the terminal back, as it leaves, to the group that had
+  it: its own is then empty, and every reader would be in the background. It takes
+  the terminal only from the group it was started in and gives back only what is
+  still its own, each in one step (`docs/PTY-DESIGN.md` 4.3).
+- **`wait` ends at a stop** (2026-12-25): the job cannot finish until this shell
+  continues it. `$status` is 128 + the signal, for `wait` with no argument too, so
+  that 0 means that every job has finished. bash answers 0 there.
 
 ### 10.7 The `on note` construct
 

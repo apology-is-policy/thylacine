@@ -248,7 +248,7 @@ u64 phys_total_pages(void) {
 }
 
 u64 phys_free_pages(void) {
-    return g_zone0.total_free_pages;
+    return g_zone0.total_free_pages + magazines_held_pages();
 }
 
 u64 phys_reserved_pages(void) {
@@ -283,15 +283,19 @@ paddr_t phys_ram_end(void) {
 
 static u32 g_user_pool_pages;
 static u32 g_user_reserve_pages;
-static u32 g_user_pool_charged;
+static u64 g_user_pool_charged;      // never more than 32 bits can say (pool_charge)
+// The pool's own level (thylacine/pressure.h), judged by account.c for whoever reads the pool.
+static struct pressure g_user_pool_pressure;
 
 void capacity_init(void) {
     if (g_user_pool_pages) extinction("capacity_init called twice");
-    u64 total   = phys_total_pages();
-    u64 reserve = total / 8;
+    // Not of all RAM: what the boot image and the kernel have by now never comes back, and a
+    // pool that promised it would let programs take the last free page and the reserve with it.
+    u64 free    = phys_free_pages();
+    u64 reserve = phys_total_pages() / 8;
     if (reserve < CAPACITY_RESERVE_MIN_PAGES) reserve = CAPACITY_RESERVE_MIN_PAGES;
-    if (reserve > total / 2)                  reserve = total / 2;   // a tiny guest keeps a pool
-    u64 pool = total - reserve;
+    if (reserve > free / 2)                   reserve = free / 2;    // a tiny guest keeps a pool
+    u64 pool = free - reserve;
     if (pool == 0)             extinction("capacity_init: no RAM left for a user pool");
     if (pool > 0xFFFFFFFFull)  pool = 0xFFFFFFFFull;                  // u32 pages: 16 TiB
     g_user_reserve_pages = (u32)reserve;
@@ -301,20 +305,25 @@ void capacity_init(void) {
 u32 capacity_pool_pages(void)    { return g_user_pool_pages; }
 u32 capacity_reserve_pages(void) { return g_user_reserve_pages; }
 u32 capacity_pool_charged(void)  {
-    return __atomic_load_n(&g_user_pool_charged, __ATOMIC_ACQUIRE);
+    return (u32)__atomic_load_n(&g_user_pool_charged, __ATOMIC_SEQ_CST);
 }
+const u64 *capacity_pool_count(void) { return &g_user_pool_charged; }
+struct pressure *capacity_pressure(void) { return &g_user_pool_pressure; }
 
 // Refuses a non-exempt charge that would take the pool past its size, counts
 // every charge that proceeds. Returns false having changed nothing.
 static bool pool_charge(u32 npages, bool exempt) {
     u32 pool = g_user_pool_pages;
-    u32 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
+    u64 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
     for (;;) {
         if (npages > 0xFFFFFFFFu - cur)      return false;   // counter overflow (refuse)
         if (!exempt && cur + npages > pool)  return false;   // the machine-wide bound
         if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, cur + npages,
-                                        true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                                        true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            pressure_rose(&g_user_pool_pressure, cur + npages);
+            pressure_deliver();
             return true;
+        }
     }
 }
 
@@ -322,12 +331,15 @@ static bool pool_charge(u32 npages, bool exempt) {
 // wrap would mean the pairing is already broken, and a four-billion-page
 // counter would hide it behind a pool that refuses everyone.
 static void pool_uncharge(u32 npages) {
-    u32 cur = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
+    u64 cur = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
     for (;;) {
-        u32 nv = (cur >= npages) ? cur - npages : 0;
+        u64 nv = (cur >= npages) ? cur - npages : 0;
         if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, nv,
-                                        true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                                        true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            pressure_fell(&g_user_pool_pressure, nv);
+            pressure_deliver();
             return;
+        }
     }
 }
 
@@ -377,7 +389,23 @@ void capacity_set_reclaim(capacity_reclaim_fn fn) {
     extinction("capacity_set_reclaim: no room for another");
 }
 
+#ifdef KERNEL_TESTS
+static bool g_reclaim_replaced;
+static capacity_reclaim_fn g_reclaim_stand_in;
+void capacity_reclaim_only_for_test(capacity_reclaim_fn fn) {
+    g_reclaim_stand_in = fn;
+    __atomic_store_n(&g_reclaim_replaced, true, __ATOMIC_RELEASE);
+}
+void capacity_reclaim_restore_for_test(void) {
+    __atomic_store_n(&g_reclaim_replaced, false, __ATOMIC_RELEASE);
+}
+#endif
+
 static u32 capacity_reclaim(u32 want) {
+#ifdef KERNEL_TESTS
+    if (__atomic_load_n(&g_reclaim_replaced, __ATOMIC_ACQUIRE))
+        return g_reclaim_stand_in ? g_reclaim_stand_in(want) : 0u;
+#endif
     u32 got = 0;
     for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX && got < want && g_capacity_reclaim[i]; i++)
         got += g_capacity_reclaim[i](want - got);
@@ -444,31 +472,63 @@ void capacity_uncharge(u32 npages) {
     pool_uncharge(npages);
 }
 
-static struct page *user_block(struct MemoryAccount *sponsor, unsigned order,
-                               unsigned flags, bool exempt, bool reclaim) {
+// Idle pages lie anywhere, so as many as a block has seldom make one: a call asks for the
+// largest block's at a time, and so often and no more, for its caller may hold as->lock. Pages
+// from anywhere do not make a still larger block, and asking would take what others can use
+// for nothing.
+#define BLOCK_RECLAIM_ORDER 9u
+#define BLOCK_RECLAIM_TURNS 16u
+
+struct page *alloc_pages_reclaiming(unsigned order, unsigned flags) {
+    struct page *p = alloc_pages(order, flags);
+    if (order > BLOCK_RECLAIM_ORDER || (flags & KP_NOWAIT)) return p;
+    for (unsigned turn = 0; !p && turn < BLOCK_RECLAIM_TURNS; turn++) {
+        if (capacity_reclaim(1u << BLOCK_RECLAIM_ORDER) == 0) break;
+        p = alloc_pages(order, flags);
+    }
+    return p;
+}
+
+// `ask`: a limit is asked, and before the pool, which reclaims before it refuses. That takes
+// the accounts' lock, so a caller that may hold a spinlock has a block only where no limit is.
+// Without `reclaim` the caller takes only what is free, and does without or asks again: nobody
+// is told of its refusal.
+static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, unsigned flags,
+                               bool exempt, bool reclaim, bool ask) {
     if (order > MAX_ORDER) return NULL;
     u32 n = 1u << order;
-    if (!(reclaim ? capacity_charge(n, exempt) : pool_charge(n, exempt))) return NULL;
-    struct page *p = alloc_pages(order, flags);
-    if (!p) { pool_uncharge(n); return NULL; }
+    if (!(!ask    ? account_admit_unlimited(sponsor, CLASS_ALLOC, n)
+          : reclaim ? account_admit(sponsor, CLASS_ALLOC, n)
+                    : account_admit_quiet(sponsor, CLASS_ALLOC, n)))
+        return NULL;
+    struct page *p = NULL;
+    if (reclaim ? capacity_charge(n, exempt) : pool_charge(n, exempt)) {
+        p = alloc_pages_reclaiming(order, flags);
+        if (!p) pool_uncharge(n);
+    }
+    if (!p) {
+        account_refund(sponsor, CLASS_ALLOC, n);
+        if (reclaim) account_refused(sponsor);
+        return NULL;
+    }
     // The tag rides the block's HEAD page: the descriptor the buddy keys
     // everything on (flags, order, refcount) and the one free_pages is given.
     p->flags |= PG_USER;
-    account_sponsor_block(p, sponsor);
+    account_sponsor_admitted(p, sponsor);
     return p;
 }
 
 struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
                                   unsigned flags, bool exempt) {
-    return user_block(sponsor, order, flags, exempt, true);
+    return user_block(sponsor, order, flags, exempt, !(flags & KP_NOWAIT), true);
 }
 
 struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
     return alloc_user_pages_for(account_current(), order, flags, exempt);
 }
 
-struct page *alloc_user_pages_spare(unsigned order, unsigned flags) {
-    return user_block(account_current(), order, flags | KP_NOWAIT, false, false);
+struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags) {
+    return user_block(sponsor, order, flags | KP_NOWAIT, false, false, false);
 }
 
 static unsigned bytes_order(size_t bytes) {
@@ -477,10 +537,16 @@ static unsigned bytes_order(size_t bytes) {
     return order;
 }
 
-void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare, bool exempt) {
+void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned flags,
+                       bool spare, bool exempt) {
     unsigned order = bytes_order(bytes);
-    struct page *pg = spare ? alloc_user_pages_spare(order, flags)
-                            : alloc_user_pages(order, flags, exempt);
+    struct page *pg = spare ? alloc_user_pages_spare(sponsor, order, flags)
+                            : user_block(sponsor, order, flags, exempt, true, false);
+    return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
+}
+
+void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt) {
+    struct page *pg = user_block(sponsor, bytes_order(bytes), flags, exempt, true, true);
     return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
 }
 

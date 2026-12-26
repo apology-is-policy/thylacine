@@ -163,6 +163,12 @@ impl Follow {
         self.seen
     }
 
+    /// No event waits: `step` will say `Wait` for as long as the device's count
+    /// stays `count`, so nothing here needs a pass.
+    pub fn rests(&self, count: u32) -> bool {
+        count == self.seen && self.due_at.is_none()
+    }
+
     /// One pass. A count that moved restarts the quiet time, so a train of
     /// events is answered once, after its last. An event that has stood is
     /// reported once, and then forgotten unless `retry` says otherwise.
@@ -283,6 +289,24 @@ impl Default for Backoff {
 mod tests {
     use super::*;
     use crate::scale::scale_pct;
+
+    #[test]
+    fn a_follow_rests_only_while_no_event_waits() {
+        let mut f = Follow::new();
+        assert!(f.rests(0));
+        // An event no pass has seen, and then one that has not stood.
+        assert!(!f.rests(1));
+        assert_eq!(f.step(1, 0), Step::Wait);
+        assert!(!f.rests(1));
+        assert_eq!(f.step(1, QUIET_MS), Step::Ask);
+        assert!(f.rests(1));
+        // An asking that failed, or could not be made, waits again.
+        assert!(f.retry(QUIET_MS));
+        assert!(!f.rests(1));
+        assert_eq!(f.step(1, 100 * QUIET_MS), Step::Ask);
+        f.hold(100 * QUIET_MS);
+        assert!(!f.rests(1));
+    }
 
     #[test]
     fn a_mode_is_the_hosts_size_over_or_times_a_whole_number() {

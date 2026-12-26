@@ -16,6 +16,10 @@ code:
   - usr/halcyond/src/session_seat.rs
   - usr/halcyond/src/relink.rs
   - usr/halcyond/src/relayout.rs
+  - tools/interactive/ls-halcyon-relief.exp
+  - tools/interactive/ls-halcyon-under-pressure.exp
+  - tools/interactive/ls-halcyon-footprint.exp
+  - tools/interactive/under-limit.tcl
   - usr/halcyond/src/rebinds.rs
   - usr/halcyond/src/lib.rs
   - usr/halcyond/src/clipboard.rs
@@ -63,7 +67,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -219,6 +223,81 @@ by path beside `paneplace.rs`. Host tests
 `an_end_with_no_live_lane_owes_no_verdict`; six mutants, each red. The
 owner's wiring is guest code with no host test.
 
+## A size there is no memory for (2026-12-25)
+
+A resize that the program's account or the compositor refuses for want of memory (`TapError::NoRoom`,
+[[sub-libtapestry]]) changes nothing: the console, the chrome bars, the menu, the status line and the
+rail keep the size they have and paint it again, and the compositor fits it into the pane. A session's tile does too,
+and is asked for again. A menu that cannot be made is tried once more after `drop_caches`.
+
+**The session answers a refusal** (`relief.rs` of [[sub-libtapestry]], SHARED-MEMORY-ACCOUNTING section 19). `Relief` keeps what was refused
+for each pane (`Ask`: an offer, a resume or a size, or a terminal to open), and says what to do: drop the caches once for each
+pane that begins to wait (`drop_caches`: `GlyphSource::give_back`, then the heap's `trim` if there is room to touch it anew), read the
+account at 0, 10, 30, 70 ... 1270 ms (`EventRing::figures`), and ask again when there is room. After a first try it asks only when the account
+has taken less than at the last one or has more room, and once in a look. The looks begin again when the session's tiles, chrome and menus hold fewer pixels than before (`holds`,
+summed before the looks and before each wait, so no path that frees them has to say so), and when the account's level falls. After the eighth
+there is one in two seconds while a tile waits; what may be given up, a terminal to open, is given up when the quick ones are over (`Relief::soon`). The user is told
+once, after 70 ms: "No memory for this tile's display; it returns when memory is free". The layout is read first, since
+nothing tells a tile without pixels that it was hidden.
+
+`Keep` is what the session keeps of its account's room: for its heap a byte for each pixel of the
+display, at least 2 MiB, and the pixels of the dialog that closes a tile, at the display's scale. `new_ring` gives it to each ring (`keep_free`), and so does each layout pass. The heap is
+charged to the same account at first touch, and a touch past the limit ends the session. A tile and a placard leave room for
+the dialog that closes it, a dialog a quarter of the heap's part, the bars and headers nothing (`Leaves`, [[sub-libhalcyon]]). `ChromeSet::pump` only notes the size a chrome surface is offered; `reconcile` takes it
+(`Tile::take_size`), since the layout says whether the pane shows a placard or a header now, and tries one there was no memory for again each time.
+`drop_caches` trims the heap only while the account has left what the surface it is called for leaves.
+
+**A warning comes first.** The session polls a watch on its account (`relief::Watch`) beside its other descriptors, behind the places' and before the
+undelivered input's. `News::Short` drops the caches with nobody refused yet, and `News::Eased` begins the quick looks of the tiles and of the chrome. A watch that
+cannot be read is dropped, since one that is polled and never read would spin the loop. A session that could not have one says so once and goes on.
+
+The chrome waits in a `Relief` of its own (`ChromeSet::waits`), beside the tiles': a pane's header and its tile can both be short. `ChromeSet::look`
+reads the account when it is time and says that the chrome is to be reconciled; `Relief::tried` then keeps apart a surface refused again at a look, which waits for more news, and one
+refused by a pass that the layout asked for. Without it an empty pane stood without its placard, and so without `Open shell`, until something else moved the layout (audit round 7).
+`RailBar::ensure` has the bottom rail say `NO MEMORY FOR THE TOP BAR` when that is why there is none, since without it Super+Shift+Q asks nobody.
+
+`offers::answer` says what a tile's answer to an offer comes to (`Answer`), and `Relief::came` and `asked` what follows,
+for an event and for a look. An offer outlives its refusal after `NoRoom`, and after `Map` for a size, which was accepted
+and only not mapped (a page of room is asked for then). `Map` after a resume ends it, as the compositor did. A size
+that a tile without pixels takes note of does not settle it: its resume is still on offer, the compositor makes no
+other, and `needs` has it asked for at the new size. `Busy` on an event settles nothing for the same reason: it may be a size that
+another overtook, and what the tile waits for its pixels. `Busy` in a look does, since there it was the offer itself.
+
+A new terminal waits as `Ask::Open`, with nothing started and its pane empty. `open_tile` is called by `reconcile` the
+first time and by the looks after that; `reconcile` only corrects the size, and drops the ask when the pane is gone,
+filled or hidden. So the looks come behind it in the loop. `open_tile` reads the room before it mints the claim, which would
+reserve the pane and keep its workspace from vanishing. `ChromeSet::reconcile` makes no placard for such a pane (`opening`). When no look is left
+`refuse_tile` tells the user, closes the pane and puts it in `closed`, if the pane still gives a claim: it may have been
+filled, or be another program's. Such a pane goes into `not_ours`, and has to give a claim before it is waited for again; one of another
+principal (`may_be_ours`, by `pane/<id>/owner`) is never waited for. The session does not end with its last tile while `opening` names a pane (below), and with no tile left `open_tile`
+makes the surface at `UNSIZED`: the console's surface has come forward beside the pane, and the size follows when the display is the session's again (`sized`). The same is done when the program cannot be
+started: there the pane goes with its surface, and the user was not told (S29-511).
+
+**The end of the session** is `tiles::when_none_is_left`. With no tile left and none waiting, the layout is read once more before the
+loop ends (`Seen::Before`): a pane may have been split beside the last terminal since it was read, and `reconcile` opens it.
+Only a pass that has just reconciled and still has nothing ends (`Seen::Now`), or one without a compositor to ask (`Seen::Nobody`). The same
+holds when the last pane that waited for memory was given up. A pane that its splitter still holds gives no claim, and the session ends without it.
+`ls-gfx-session.exp` splits a pane and exits the last shell in one line, until the exit was first once (not run yet).
+
+`leaf_size` is the size a terminal is made at: `geometry`, or for a pane that shows its placard `body_of_placard` of
+its `tagbar`, since the compositor carves no body there.
+
+Host tests: `offers::tests` and `relief::tests`, one of them over random histories of an account that several programs share. In a guest
+`ls-halcyon-relief.exp` runs a session in an account that `capacity-probe under` narrows, and `ls-halcyon-under-pressure.exp`
+restarts the compositor under such a limit: every surface of the dead one is dropped before the first is asked for on the new one
+(`session_gone`), so with room for no tile the session comes back whole and none waits. It also presses F10 while a tile waits, and
+with 24 MiB left in the machine. `ls-halcyon-footprint.exp` sets no limit: it uses the session for 30 rounds and leaves it alone for
+two minutes, and holds what the session has at rest, what it took at most and what the machine has free in the first five rounds
+against the last five. The three share `under-limit.tcl`. On the Pi, on whole boots (2026-12-26), the first two passed; the last leg of the second,
+F10 with 24 MiB left, needs a kernel whose pool is what is free (S29-543, corona/pool-free). All three passed there with that kernel,
+with the first's leg `placard` and the second's leg `dark`, which are red with the programs from before their cures. The third's 30 rounds left the session
+0 and 16 KiB more at rest in two runs, and what the kernel holds for it was the same to the KiB.
+The first's legs `short` (the caches go at a warning) and `given` (a tile has its pixels once another program ended), and the second's `dark`,
+where the picture comes by itself, passed on the Pi on 2026-12-26 (27722b6a2, joey without its probes). The slow look alone kept `given` green, so
+nothing held the watch's half (audit round 10 A, F4). A tile that a slow look relieved is now said to be, `given` refuses that, and `little` has it: 6 MiB
+come back of about 100, which changes no level. Not run yet: `given` as it is now, and `little`. The second's leg `pool` wants an image with joey's boot
+probes, one of which gives michael the level imperium.
+
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 
 In renderer mode (main.rs) a `TapError::Gone` from the console surface's event
@@ -324,7 +403,10 @@ service. `paneplace` then exits the whole process if the member may owe a cancel
 (`Participant::may_owe`) or the service was published, because only process death
 answers for a member the table holds (`tools/interactive/ls-graphical-sak-unread.exp`).
 A member the table refused owes nothing, so its failure leaves the session running
-without the service.
+without the service. So does a name that is refused after the Join, which every session gets that
+`login` did not start (no `MAY_POST_SERVICE`): `leave_seat` retires the member, bounded at 4 s,
+and only then says that there is no service. Until 2026-12-25 such a session ended there with
+status 1 and no word (S29-530).
 `session_seat::Link` dispatches Bind/Unbind through the already-preopened ordered
 HIA channel on the dedicated service executor. Interaction supplies the shared
 request sequence and transport slot. `hostbindings::Bindings` separately tracks
@@ -1283,7 +1365,10 @@ specifies.
   confirmation): a header, a wrapped `secondary` body, right-aligned buttons; the
   default carries an `amber` border and `text` ink, a destructive one `error` and
   is NEVER pre-focused. Esc and click-away are the compositor's, and for a dialog
-  both read as Cancel.
+  both read as Cancel. Whether a tile runs something is `Tile::running`: its program
+  is live and its last command has not ended. The transcript alone would say so of a
+  shell left with `exit`, which marks a command that began and is gone before its end,
+  and a retained tile was asked about a process that no longer was.
 
   **A commit moves the seat only after the compositor ACCEPTS the push (9.4 (b)).**
   `push_theme` writes the gated `theme <wire>` verb, retrying `VERB_RETRIES` on

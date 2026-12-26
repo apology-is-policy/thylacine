@@ -86,6 +86,20 @@ static int srv_backlog_push_locked(struct SrvService *s,struct SrvConn *c,bool l
 }
 static void wakeup(int *x) {(void)x;CHECK(!locked,"wakeup outside registry lock");wakes++;}
 static void poll_waiter_list_wake(int *x) {wakeup(x);}
+// Who pays for a session: an account with room for so many more, or an exempt one.
+struct MemoryAccount { unsigned room,charged; };
+struct p9_session_charge { u32 pages; struct MemoryAccount *sponsor; };
+static u32 srvconn_msize(const struct SrvConn *c) {return c->msize;}
+static bool p9_session_charge_to(struct MemoryAccount *a,bool exempt,size_t recv_cap,u32 msize,struct p9_session_charge *out) {
+    CHECK(!locked,"payment outside registry lock");CHECK(recv_cap==msize,"a session is as large as its ring");
+    *out=(struct p9_session_charge){0,NULL};if(exempt)return true;
+    if(a->charged==a->room)return false;
+    a->charged++;*out=(struct p9_session_charge){msize/4096,a};return true;
+}
+static void p9_session_refund(struct p9_session_charge *c) {
+    if(!c->pages)return;
+    CHECK(c->sponsor->charged,"payment returned once");c->sponsor->charged--;*c=(struct p9_session_charge){0,NULL};
+}
 /* ACTUAL_AUTHORIZED */
 /* ACTUAL_ADMISSION */
 static void post(struct SrvRegistry *r,unsigned slot,const char *name,u64 gen) {
@@ -114,6 +128,32 @@ static void identity_cases(void) {
     p.state=PROC_STATE_ZOMBIE;CHECK(!proc_service_snapshot_by_stripes(55,&next,&id),"zombie cannot admit");
     table[0]=NULL;CHECK(!proc_service_snapshot_by_stripes(55,&next,&id),"dead identity cannot admit");
     CHECK(!proc_service_snapshot_by_stripes(0,&next,&id)&&!proc_service_snapshot_by_stripes(55,NULL,&id),"invalid identity refused");
+}
+// The session is paid for before its connection stands in the queue, by whom the caller names.
+static void payment_cases(void) {
+    struct SrvDomain domain={1};
+    struct SrvRegistry view={.magic=SRV_REGISTRY_MAGIC,.refs=1,.lock=PTHREAD_MUTEX_INITIALIZER,.domain=&domain};
+    struct Spoor root={.dc='s',.aux=&view,.flag=CWALKONLY,.qid={QTDIR}};
+    post(&view,0,"own",1);
+    struct SrvService *own=&view.svc[0];
+    struct ProcServiceIdentity id={.access={.principal_id=42},.stripes=55,.pid=123};
+    struct SrvServiceTarget t;struct SrvConnectAdmission a;struct p9_session_charge c;
+    struct MemoryAccount poor={0},payer={.room=1};
+    const unsigned woken=wakes;
+    CHECK(!devsrv_service_target_init(&root,"own",3,&t),"target of a paid open");
+    CHECK(!devsrv_service_prepare(&t,&id,&a),"prepare with no room to pay");
+    CHECK(srv_publish_paid(&a,&poor,false,&c)==-T_E_NOMEM&&!own->backlog_count&&wakes==woken,"nobody queues unpaid");
+    CHECK(!a.conn&&!c.pages,"a refused payer holds nothing");
+    CHECK(!devsrv_service_prepare(&t,&id,&a)&&!srv_publish_paid(&a,&payer,false,&c),"a paid open is published");
+    CHECK(own->backlog_count==1&&wakes==woken+2&&payer.charged==1&&c.sponsor==&payer,"and its payer charged once");
+    devsrv_connect_release(&a);
+    p9_session_refund(&c);
+    CHECK(!devsrv_service_prepare(&t,&id,&a)&&!srv_publish_paid(&a,&poor,true,&c)&&!c.pages,"an exempt payer is asked for nothing");
+    devsrv_connect_release(&a);
+    CHECK(!devsrv_service_prepare(&t,&id,&a)&&srv_publish_paid(&a,&payer,false,&c)==-T_E_NOSPC,"a full queue refuses a paid open");
+    CHECK(!payer.charged&&!c.pages&&!a.conn,"a refused open is paid back");
+    drain(own);devsrv_service_target_clear(&t);
+    CHECK(view.refs==1&&allocations==frees,"paid opens balanced");
 }
 static void admission_cases(void) {
     struct SrvDomain domain={1};
@@ -162,4 +202,4 @@ static void admission_cases(void) {
     CHECK(view.refs==1&&provider.refs==1&&allocations==frees,"all local ownership balanced");
     CHECK(!devsrv_srv_connect_authorized(true,false,false,0)&&devsrv_srv_connect_authorized(true,false,false,CAP_TCB_DIAL),"ordinary byte capability gate unchanged");
 }
-int main(void){identity_cases();admission_cases();puts("PASS actual admission source: identity, DAC, route/domain, publication, ABA, cancellation, quota and reference balance");}
+int main(void){identity_cases();admission_cases();payment_cases();puts("PASS actual admission source: identity, DAC, route/domain, publication, ABA, cancellation, quota, payment and reference balance");}

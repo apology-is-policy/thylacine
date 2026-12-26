@@ -348,11 +348,47 @@ test; `pty-4.exp` requires 130 after `fg` + Ctrl-C, and 139 for
 `pouch-hello-fault` in a `let x = $(...)` and as a script's exit code (a
 failed command ends a script, which exits with that `$status`).
 
-The pts slave is not directly pollable — `dev9p.poll` reports it always-ready —
-so for fd-0 input readiness the shell polls a side fd, `/dev/pts/<n>ready`
+**Who reads the shell's input** (2026-12-25, UTOPIA-SHELL-DESIGN 10.5, PTY-DESIGN 4.2).
+`passes_input` is the one rule, for a command that names no input of its own and stands
+in front, behind (`&`) or in a substitution. Under job control one in front has the
+terminal, and so has one behind: it is stopped by `tty:ttin` when it reads, so it takes
+nothing typed at the prompt. In a script (`Env.script_input`, set by `ut` when it runs a file
+and its fd 0 is open) one in front and a substitution's first get the script's input, and one
+behind gets none, as in rc and sh. Everywhere else the input is a pipe that has ended, because
+the line editor reads fd 0. Until 2026-12-25 a script's commands got that too, and no
+script could be a filter. The table is `who_gets_the_shells_input` on the host; on the device
+`u-redir-test` runs four scripts behind a pipe and one without an input, which must fail, and
+`jc-probe`'s leg nested has a `head` and a `ut` in a script read the terminal.
+
+A stop is kept per element (`JobPid.stop`, the signal) and announced per job, once:
+`mark_stopped` notes the step from running to stopped, `take_notifications` says it,
+and a continue before that takes it back. `set_stopped` is for the caller that prints
+the stop itself, `fg`'s wait: the group wait takes one element's report, the others'
+stay latched in the kernel, and the next sweep reads them as the same stop.
+`job_pid_news` is the one by-pid wait of the reaper and of `wait`
+(`T_WAIT_UNTRACED | T_WAIT_CONTINUED | T_WAIT_PACKED`); the kernel keeps only the
+latest of a child's stops and continues, so one call per sweep has the news. `wait`
+ends at a stop, with 128 plus the signal, since only this shell would continue the
+job. A stop posts no `child_exit`, so what finds one is the note poll's own 100 ms
+timeout, and an idle prompt prints it only after the next command. A stopped job is stopped for each of its
+elements (`JobTable::job_stop_of_pid`), so that `wait` on a pipeline does not go on for the one that reads its own notes
+and runs. Each pass of `wait` asks about every live pid of the jobs it was given, also when it was given one pid
+(`live_pids_of_jobs_with`). `bg` and `kill %N` sweep first, for the stop may be news; `kill %N` continues a stopped job after `term`, which
+it could not take otherwise. On the device:
+`jc-probe`'s legs catstop, ahead and ttin.
+
+For fd-0 input readiness the shell polls a side fd, `/dev/pts/<n>ready`
 (`JobControlState.poll_in_fd`), while still reading fd 0 itself; a failed
-ready-open degrades to polling fd 0, the prior behaviour. That bridge is what
+ready-open degrades to polling fd 0, which ptyfs answers as well. That is what
 lets a native `ut` service Ctrl-C at an otherwise-idle pts prompt.
+
+### `fg` gives a full-screen program the terminal raw
+
+A job of one command that is in the raw-mode set is marked so when it is started with
+`&` (`JobTable::set_raw`). `fg` then writes `RAW_MODE` before the handoff and puts the
+screen back after the job, as `exec_external_raw` does for the same program in front.
+Until 2026-12-25 it got the line mode of an ordinary child, and its keys waited for
+Enter (S29-485). A pipeline is never marked: in front it is not run raw either.
 
 ### The raw-mode set is a closed allowlist, and joining it is a deliberate act
 
@@ -509,7 +545,8 @@ next page.
   readings) and `eval_depth` are `Cell`s so the `&Env` expression path can
   write them; every other field is plain.
 - **`JobTable` / `Job`** — a job is a `&`-launched *pipeline*, so it tracks N
-  pids and is Done only when all of them are reaped. Specs climb while jobs
+  pids and is Done only when all of them are reaped, and stopped as soon as one is.
+  Specs climb while jobs
   coexist and reset to 1 when the table drains.
 - **`StatementFlow`** — the four-way control-flow result the block walker
   interprets.

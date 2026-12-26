@@ -55,7 +55,8 @@ tid changes. Its old tid is retired, never reused.
 stack block and its slot: `THREAD_POOL_PAGES` = 5, four stack pages and the
 slot charged as a whole page though the slab packs two (both pinned by
 `_Static_assert`). `thread_new` is the one place every create takes, in order,
-the tid, the pool charge (`capacity_charge`, [[sub-kernel-mm-phys]]), the slot
+the tid, the charge to the payer's account (`account_admit`, which a limit on `CLASS_META`
+refuses, [[sub-kernel-accounts]]), the pool charge (`capacity_charge`, [[sub-kernel-mm-phys]]), the slot
 and the stack, undoing each on a later failure. Its band starts NORMAL, and
 `thread_link_into_proc_locked` writes INTERACTIVE for one joining the Proc warden
 designated as the compositor with fewer than two live ([[sub-kernel-sched]]), the one
@@ -65,8 +66,8 @@ A kthread charged to the compositor lives in kproc and stays NORMAL. The charge 
 `thread_create_kthread_for(owner, ...)`, whose thread lives in kproc and is
 charged to `owner` (the SQPOLL poller and a private ring's executor,
 [[sub-kernel-loom]]). kproc pays
-nothing, since its threads are reserve memory; an exempt payer is counted and
-never refused; a non-exempt one is refused at the pool's bound and the create
+nothing, since its threads are reserve memory; the pool counts an exempt payer and
+never refuses it; a non-exempt one is refused at the pool's bound and the create
 returns NULL with nothing charged. The thread keeps the count in `pool_pages`
 and returns it exactly once.
 
@@ -287,7 +288,10 @@ caught arm latches `note_unwound` for it; no die-check reads them since the
 seam-90 close, [[chg-2026-10-06-seam90-close]]), and since 2026-09-29
 `note_interruptible`: whether a caught note may unwind the thread's current
 wait, set only by the vivarium dispatcher for signal(7)'s list and cleared at
-the syscall exit and around a page-in ([[sub-kernel-notes]]); since 2026-12-25
+the syscall exit and around a page-in ([[sub-kernel-notes]]); and since
+2026-12-25 `job_continued`, a job stop of this Proc has ended since the thread last asked whether it may read its
+terminal ([[sub-kernel-jobctl]]): the resume sets it under `threads_lock` before it lifts the stop, the thread clears it before it
+asks; since 2026-12-25
 `stop_gives_up` (a `u8` of three values, the last byte of that hole): a stop ends the
 handshake its thread is in instead of parking it there, for the one who opens a service's
 name for everybody that waits ([[sub-kernel-ninep-attach]]); and since

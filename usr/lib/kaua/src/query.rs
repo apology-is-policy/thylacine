@@ -145,9 +145,8 @@ pub fn terminal_size(timeout_ms: u32) -> ProbeResult {
     use crate::encode::{PARK_CURSOR_FAR, REQUEST_CURSOR_POS, RESTORE_CURSOR, SAVE_CURSOR};
     use libthyla_rs::io::{stdout, Write};
 
-    // On a pts slave the data fd polls as always readable (kernel/dev9p_poll.c),
-    // so a read would wait for a reply or a key past the deadline: the probe
-    // polls the ready sibling, as kaua::source does, and hands it on.
+    // On a pts slave the deadline is kept by a poll of the ready sibling, as
+    // kaua::source keeps it, and the source is handed that file on.
     let ready = crate::source::pts_ready_fd();
     if let Some(size) = read_winsize() {
         return ProbeResult {
@@ -252,7 +251,8 @@ pub fn request_resize_probe() {
 /// Drains on `readable` even if HUP is co-reported (F3).
 #[cfg(feature = "backend")]
 fn read_cpr(timeout_ms: u32, ready: Option<i32>) -> (Option<(u16, u16)>, alloc::vec::Vec<u8>) {
-    use libthyla_rs::io::{stdin, Read};
+    use libthyla_rs::err::Error;
+    use libthyla_rs::io::stdin;
     use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
     use libthyla_rs::time::{Duration, Instant};
 
@@ -308,13 +308,15 @@ fn read_cpr(timeout_ms: u32, ready: Option<i32>) -> (Option<(u16, u16)>, alloc::
         if !readable {
             break;
         }
-        let mut b = [0u8; 1];
-        match inp.read(&mut b) {
-            Ok(0) => break, // EOF
-            Ok(_) => {
-                buf[len] = b[0];
+        match crate::source::take_byte(&mut inp, ready.is_some()) {
+            Ok(None) => break, // EOF
+            // Another job had the byte: started behind the shell, this program was
+            // stopped by the read, and it is gone after `fg`.
+            Err(Error::WouldBlock) => {}
+            Ok(Some(b)) => {
+                buf[len] = b;
                 len += 1;
-                if b[0] == b'R' {
+                if b == b'R' {
                     if let Some((cols, rows, esc)) = parse_cpr_at(&buf[..len]) {
                         // The bytes before the report are type-ahead.
                         return (Some((cols, rows)), buf[..esc].to_vec());

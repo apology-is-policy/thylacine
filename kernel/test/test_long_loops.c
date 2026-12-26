@@ -20,8 +20,10 @@
 #include <thylacine/exec.h>
 #include <thylacine/handle.h>
 #include <thylacine/image.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/retain.h>
 #include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
@@ -320,8 +322,44 @@ void test_long_loops_copy_of_a_file(void) {
 
 void test_long_loops_exec(void) {
     static const struct ll_case c = { ll_exec, true };
+    // The case empties the cache of what any test left in it, and that is not its own to count.
+    (void)image_cache_evict_idle_for_test();
     const char *err = ll_judge(&c);
     TEST_ASSERT(err == NULL, err);
+}
+
+// What the unmap of many shared-in mappings owes: a claim for each, all of them in one list.
+static struct retain_hold *ll_owe(struct retain_unit **obj, u32 n) {
+    struct retain_hold *owed = NULL;
+    for (u32 i = 0; i < n; i++) {
+        struct retain_hold *h = NULL;
+        if (!retain_hold_new((struct retainee){ obj, 1 }, account_root(), &h)) break;
+        retain_hold_drop(h, &owed);
+    }
+    return owed;
+}
+static void ll_claims_child(void *arg) {
+    (void)arg;
+    struct retain_unit *obj = NULL;
+    struct retain_hold *few = ll_owe(&obj, 64), *many = ll_owe(&obj, 600);
+    g_ll[0] = few && many && test_beside_start();
+    retain_settle_owed(few);
+    g_ll[1] = !test_beside_ran();
+    retain_settle_owed(many);
+    g_ll[2] = test_beside_ran();
+    retain_object_gone(&obj);
+    exits("ok");
+}
+void test_long_loops_claims(void) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    struct test_retained was = test_retained_now();
+    int pid = rfork(RFPROC, ll_claims_child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    bool beside = test_beside_end();
+    TEST_ASSERT(got == pid && st == 0 && beside && g_ll[0], "fixture: two lists of claims, and a thread beside");
+    TEST_ASSERT(g_ll[1], "control: 64 claims are settled in one go");
+    TEST_ASSERT(g_ll[2], "600 let the thread beside run");
+    TEST_ASSERT(test_retained_same(&was), "every claim is settled");
 }
 
 void test_long_loops_cache_sync(void) {
@@ -475,11 +513,11 @@ static long ll_drop_read(struct Spoor *c, void *buf, long n, s64 off) {
     (void)c;
     if (off == g_ll_drop_off) {
         struct AddrSpace *as = current_thread()->proc->as;
-        struct Burrow *dead = NULL;
+        struct vma_dead dead = { 0 };
         spin_lock(&as->lock);
         (void)vma_detach_range_in(as, true, NULL, g_ll_drop_va, PAGE_SIZE, 0, &dead);
         spin_unlock(&as->lock);
-        burrow_free_deferred(dead);
+        vma_dead_finish(&dead);
     }
     for (long i = 0; i < n; i++) ((u8 *)buf)[i] = 0x5A;
     return n;
@@ -521,11 +559,11 @@ static bool ll_image_dropped_by_a_fault(struct Proc *self, size_t pages) {
     for (size_t i = 0; ok && i < pages; i++)
         ok = ll_fault_from_el0(self, va + i * PAGE_SIZE, FAULT_HANDLED);
     ok = ok && burrow_image_resident_count(b) == pages;
-    struct Burrow *dead = NULL;
+    struct vma_dead dead = { 0 };
     spin_lock(&self->as->lock);
     ok = ok && vma_detach_range_in(self->as, true, NULL, va, pages * PAGE_SIZE, 0, &dead) == 0;
     spin_unlock(&self->as->lock);
-    burrow_free_deferred(dead);
+    vma_dead_finish(&dead);
     burrow_unref(b);
     g_ll_drop_va  = last;
     g_ll_drop_off = (s64)(pages * PAGE_SIZE);
@@ -931,6 +969,37 @@ void test_long_loops_one_leaves_at_a_time(void) {
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
+// A fork finishes what another's unmap has still to give back, and frees nothing of it: that
+// is left to the unmap, which does not return before. Freed by the fork, the last of it could
+// still count at a limit when the program of the unmap asks for as much again.
+static u64 g_ll_live, g_ll_kept;
+static void ll_help_at_a_gap(u64 at) {
+    if (at || g_ll_did) return;
+    g_ll_did = true;
+    spin_lock(&g_ll_p->as->lock);
+    if (burrow_fork_ahead(g_ll_p->as)) return;
+    bool left = false;
+    for (struct vma_gone *g = g_ll_p->as->leaving; g; g = g->next) left |= g->leaving != NULL;
+    spin_unlock(&g_ll_p->as->lock);
+    g_ll_made = left ? -1 : 0;
+    g_ll_kept = burrow_total_created() - burrow_total_destroyed() - g_ll_live;
+}
+void test_long_loops_help_frees_nothing(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    g_ll_live   = burrow_total_created() - burrow_total_destroyed();
+    u64 va      = ll_many(p, 600);
+    g_ll_made   = -1;
+    g_ll_kept   = 0;
+    g_ll_beside = ll_help_at_a_gap;
+    s64 rc = va ? ll_counted_detach(p, va, 600 * PAGE_SIZE) : -1;
+    const u64 after = burrow_total_created() - burrow_total_destroyed() - g_ll_live;
+    ll_space_free(p);
+    TEST_ASSERT(va && rc == 0 && g_ll_made == 0, "fixture: a fork takes over the last of 600 mappings");
+    TEST_EXPECT_EQ(g_ll_kept, 88ull, "their Burrows are the unmap's to free");
+    TEST_EXPECT_EQ(after, 0ull, "and it has when it returns");
+}
+
 // Two calls give back at once and the one that began first ends first: only its own entry
 // goes, for the other's is on a stack that is still in use.
 void test_long_loops_the_older_ends_first(void) {
@@ -959,14 +1028,17 @@ void test_long_loops_the_older_ends_first(void) {
 
 // Every kind of memory may leave: a block paid for whole, shared memory, a guard, a file.
 // What each cost comes back with it. A device's window may not: its claim is free when the
-// call returns, whatever came first. What leaves last goes back first, and the look comes
-// after a piece: 300 mappings behind the window have it still there if it left with them.
-static u32 g_ll_devices;
-static void ll_no_device_at_a_gap(u64 at) {
+// call returns, whatever came first. Nor may memory that another Proc shared in, whose
+// teardown looks for the mapping in the list. What leaves last goes back first, and the look
+// comes after a piece: 300 mappings behind the two have them still there if they left too.
+static u32 g_ll_devices, g_ll_shared;
+static void ll_who_leaves_at_a_gap(u64 at) {
     if (at) return;
     for (struct vma_gone *g = g_ll_p->as->leaving; g; g = g->next)
-        for (struct Vma *v = g->leaving; v; v = v->next)
+        for (struct Vma *v = g->leaving; v; v = v->next) {
             g_ll_devices += v->burrow && v->burrow->type == BURROW_TYPE_DMA;
+            g_ll_shared  += (v->flags & VMA_FLAG_SHARED_IN) != 0;
+        }
 }
 void test_long_loops_kinds_that_leave(void) {
     struct Proc *p = proc_alloc();
@@ -993,17 +1065,23 @@ void test_long_loops_kinds_that_leave(void) {
     else if (f) spoor_clunk(f);
     if (window) burrow_unref(window);
     if (k)      kobj_dma_unref(k);
-    ok = ok && ll_many(p, 300) == at + 18 * PAGE_SIZE;
+    struct Burrow *theirs = burrow_create_anon(PAGE_SIZE, false);
+    spin_lock(&p->as->lock);
+    ok = ok && theirs && burrow_share_into(p, theirs, at + 18 * PAGE_SIZE, VMA_PROT_RW) == 0;
+    spin_unlock(&p->as->lock);
+    if (theirs) burrow_unref(theirs);
+    ok = ok && p->as->shared_map_pages == 1 && ll_many(p, 300) == at + 19 * PAGE_SIZE;
     const u32 then = ll_data(p);
-    g_ll_devices = 0;
-    g_ll_beside  = ll_no_device_at_a_gap;
-    s64 rc = ok ? ll_counted_detach(p, va, 618 * PAGE_SIZE) : -1;
+    g_ll_devices = g_ll_shared = 0;
+    g_ll_beside  = ll_who_leaves_at_a_gap;
+    s64 rc = ok ? ll_counted_detach(p, va, 619 * PAGE_SIZE) : -1;
     const u32 gaps = g_ll_gaps, after = ll_data(p);
-    const bool none = !p->as->vmas && p->as->vma_count == 0;
+    const bool none = !p->as->vmas && p->as->vma_count == 0 && p->as->shared_map_pages == 0;
     ll_space_free(p);
-    TEST_ASSERT(ok && then >= paid + 12, "fixture: a block, shared memory, a guard, a file and a window between 300 mappings and 300");
+    TEST_ASSERT(ok && then >= paid + 12, "fixture: a block, shared memory, a guard, a file, a window and a share between 300 mappings and 300");
     TEST_ASSERT(rc == 0 && gaps == 2 && none, "256 go in the hold, the rest in two pieces");
     TEST_EXPECT_EQ(g_ll_devices, 0u, "but the window in the hold");
+    TEST_EXPECT_EQ(g_ll_shared, 0u, "and what another Proc shared in");
     TEST_EXPECT_EQ(after, paid, "and every page they cost is back");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }

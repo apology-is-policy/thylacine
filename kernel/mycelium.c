@@ -53,6 +53,22 @@ static bool alloc_refused(void) {
     return n == 1;
 }
 
+static struct Proc *g_looked_proc;
+static void       (*g_looked_fn)(void *);
+static void        *g_looked_arg;
+
+void mycelium_looked_hook_for_test(struct Proc *p, void (*fn)(void *), void *arg) {
+    g_looked_fn  = fn;
+    g_looked_arg = arg;
+    __atomic_store_n(&g_looked_proc, p, __ATOMIC_RELEASE);
+}
+
+static void looked_for_test(struct Proc *p) {
+    if (__atomic_compare_exchange_n(&g_looked_proc, &p, NULL, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        g_looked_fn(g_looked_arg);
+}
+
 u64 mycelium_offers_live(void) {
     return __atomic_load_n(&g_offers_live, __ATOMIC_RELAXED);
 }
@@ -62,6 +78,7 @@ u64 mycelium_files_live(void) {
 }
 #else
 static bool alloc_refused(void) { return false; }
+static void looked_for_test(struct Proc *p) { (void)p; }
 #endif
 
 // =============================================================================
@@ -232,9 +249,13 @@ static bool spare_alloc(struct offered **spare, u32 n) {
 // Gives back one file of an offer. If that was its last descriptor the file closes
 // here, and when it is an end, what waited at it joins `more`: its own close then
 // finds nothing left to release, so the depth never grows.
+//
+// Its maker's claim is named while the record of the file stands: until that has gone
+// somebody owes the claim, and only then is it known whether this release does.
 static struct offer *file_release(struct HandleTable *by, struct Spoor *c,
                                   struct offer *more, u32 *work) {
-    u32 pages = c->dev->held_pages(c);
+    u32 pages = (u32)c->dev->held(c).pages;
+    struct retain_claim own = handle_claim_name(by, KOBJ_SPOOR, c);
     *work += RELEASE_FILE + pages;
     if (spoor_fd_drop(c)) {
         u32 side;
@@ -251,7 +272,11 @@ static struct offer *file_release(struct HandleTable *by, struct Spoor *c,
     // Before the clunk: another file may take c's address after it.
     u32 give = offered_drop(by, c, pages);
     spoor_clunk(c);
-    if (give) handle_held_gone(by, give);
+    if (give) {
+        handle_held_gone(by, give);
+        retain_settle(&own);
+    }
+    retain_unname(&own);
     return more;
 }
 
@@ -369,11 +394,21 @@ static bool claim_accepts(const struct offer *o, const struct t_claim_file *w) {
     return true;
 }
 
-static s64 claim_locked(struct Proc *p, struct offer_box *b, u32 side, u64 number,
-                        struct t_claim_file *w, u32 n, bool cloexec, struct Spoor **got,
-                        bool *told, struct handle_group *g, struct offer **taken) {
-    struct offer **at = box_find(b, side, number);
-    struct offer  *o  = *at;
+// A claim looks at the offer twice, because the claimer's claims on the memory of its files
+// (retain.h) allocate and so are made under no lock. The first look names the maker's
+// claim on each file, to make them from: the files may go in between, and what a claim is
+// made on does not. The second look installs. The claimer pays before the maker stops.
+struct claiming {
+    struct Spoor       *end;    // the claimer's: a reference, for `number` is one of its box's
+    struct offer_box   *box;
+    u32                 side;
+    struct handle_group g;
+    struct retain_claim own[];
+};
+
+static s64 claim_look_locked(struct claiming *k, u64 number, struct t_claim_file *w, u32 n,
+                             bool *told) {
+    struct offer *o = *box_find(k->box, k->side, number);
     if (!o)        return -T_E_NOENT;
     if (o->n != n) return -T_E_RANGE;
     if (!claim_accepts(o, w)) {
@@ -381,6 +416,20 @@ static s64 claim_locked(struct Proc *p, struct offer_box *b, u32 side, u64 numbe
         *told = true;
         return -T_E_INVAL;
     }
+    for (u32 i = 0; i < n; i++)
+        k->own[i] = handle_claim_name(o->by, KOBJ_SPOOR, o->file[i].c);
+    return 0;
+}
+
+// The box is the one that was looked at, and no number is used twice, so what waits under
+// this one is the offer that was accepted.
+static s64 claim_locked(struct Proc *p, struct claiming *k, u64 number,
+                        struct t_claim_file *w, u32 n, bool cloexec, struct Spoor **got,
+                        struct offer **taken) {
+    struct handle_group *g = &k->g;
+    struct offer **at = box_find(k->box, k->side, number);
+    struct offer  *o  = *at;
+    if (!o) return -T_E_NOENT;
     // The new handles take references of their own, and the offer's go as they do
     // when it is dropped: one way out for every offer.
     for (u32 i = 0; i < n; i++)
@@ -393,7 +442,7 @@ static s64 claim_locked(struct Proc *p, struct offer_box *b, u32 side, u64 numbe
         spoor_ref(got[i]);
         w[i] = claim_answer(o, i, g->f[i].h);
     }
-    *taken = box_take(b, side, at);
+    *taken = box_take(k->box, k->side, at);
     return 0;
 }
 
@@ -401,28 +450,55 @@ s64 mycelium_claim(struct Proc *p, hidx_t end, u64 number, struct t_claim_file *
                    u32 n, bool cloexec, struct Spoor **got, bool *told) {
     if (n == 0 || n > SYS_OFFER_FILES_MAX) extinction("mycelium_claim: bad count");
     *told = false;
-    struct handle_group *g = alloc_refused() ? NULL : kmalloc(sizeof(*g), 0);
-    if (!g) return -T_E_NOMEM;
+    struct claiming *k = alloc_refused() ? NULL
+                       : kmalloc(sizeof(*k) + n * sizeof(k->own[0]), 0);
+    if (!k) return -T_E_NOMEM;
 
     struct HandleTable *t = p->handles;
+    s64 rc = -T_E_BADF;
+    handle_table_lock(t);
+    k->box = box_of_handle_locked(t, end, RIGHT_READ, &k->side);
+    if (k->box) {
+        k->end = handle_slot_locked(t, end)->obj;
+        spoor_ref(k->end);
+        box_lock(k->box);
+        rc = claim_look_locked(k, number, w, n, told);
+        box_unlock(k->box);
+    }
+    handle_table_unlock(t);
+    if (rc < 0) {
+        if (k->box) spoor_clunk(k->end);
+        kfree(k);
+        return rc;
+    }
+
+    u32 paid = 0;
+    while (paid < n && retain_from(&k->own[paid], p->account)) paid++;
+    looked_for_test(p);
+
     struct offer *taken = NULL;
-    s64 rc;
-    u32 side;
-    do {
+    if (paid < n) rc = -T_E_NOMEM;
+    else do {
         rc = -T_E_BADF;
+        u32 side;
         handle_table_lock(t);
-        struct offer_box *b = box_of_handle_locked(t, end, RIGHT_READ, &side);
-        if (b) {
-            box_lock(b);
-            rc = claim_locked(p, b, side, number, w, n, cloexec, got, told, g, &taken);
-            box_unlock(b);
+        if (box_of_handle_locked(t, end, RIGHT_READ, &side) == k->box && side == k->side) {
+            box_lock(k->box);
+            rc = claim_locked(p, k, number, w, n, cloexec, got, &taken);
+            box_unlock(k->box);
         }
         handle_table_unlock(t);
         // No room without another block, which no lock may be held to make. By then
         // the end, the offer or the room may be gone: all of it is asked again.
-    } while (rc == -T_E_AGAIN && (rc = handle_group_grow(p, g)) == 0);
+    } while (rc == -T_E_AGAIN && (rc = handle_group_grow(p, &k->g)) == 0);
 
-    kfree(g);
+    for (u32 i = 0; i < n; i++) {
+        // Past `paid` they are the maker's still, and one that entered is the table's.
+        if (i < paid && !(rc == 0 && k->g.enters[i])) retain_settle(&k->own[i]);
+        else                                          retain_unname(&k->own[i]);
+    }
+    spoor_clunk(k->end);
+    kfree(k);
     mycelium_release(taken);
     return rc;
 }

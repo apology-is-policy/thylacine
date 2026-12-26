@@ -3,17 +3,22 @@
 // docs/LARDER-DESIGN.md for the full scripture; ARCH section 28 I-38.
 
 #include <thylacine/larder.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>     // KP_ZERO for the lazy page-entry array
 #include "../mm/phys.h"   // the user page pool, for a user's session
 #include "../mm/slub.h"   // kmalloc / kfree for the L1e page-buffer pool
 
 // A session with the system at both ends caches in the reserve, which was sized for it. Any
 // other can have a server that says what its owner likes, a user's or a foreign machine's, so
-// its tables and pages are user memory, and what the pool refuses is not cached. Both leave l->lock a near-leaf. A table's
-// zeroed array is asked for last: a pool with little left refuses a session on every fill, and
-// should not have the array zeroed for each.
+// its tables and pages are user memory, and what the pool refuses is not cached. They are on
+// the system cache account, as an image's pages are: whoever reads first would else pay for
+// what all find there, and be refused memory of its own for it, past its own end too
+// (SHARED-MEMORY-ACCOUNTING 3). Both leave l->lock a near-leaf. A table's zeroed array is
+// asked for last: a pool with little left refuses a session on every fill, and should not
+// have the array zeroed for each.
 static void *mem_alloc(const struct larder *l, size_t bytes, unsigned flags) {
-    return l->pooled ? alloc_user_bytes(bytes, flags, /*spare=*/true, /*exempt=*/false) : kmalloc(bytes, flags | KP_NOWAIT);
+    return l->pooled ? alloc_user_bytes(account_system_cache(), bytes, flags, /*spare=*/true, /*exempt=*/false)
+                     : kmalloc(bytes, flags | KP_NOWAIT);
 }
 static void mem_free(const struct larder *l, void *at, size_t bytes) {
     if (l->pooled) free_user_bytes(at, bytes);

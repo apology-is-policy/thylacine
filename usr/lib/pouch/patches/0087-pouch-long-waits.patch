@@ -22,7 +22,7 @@ the new way with a peer that writes at once: it shows that the call is right, an
 diff -ruN a/src/internal/_pouch_signal.h b/src/internal/_pouch_signal.h
 --- a/src/internal/_pouch_signal.h
 +++ b/src/internal/_pouch_signal.h
-@@ -94,6 +94,8 @@
+@@ -95,6 +95,8 @@
  #include <signal.h>
  #include <stdint.h>
  #include <features.h>
@@ -31,7 +31,7 @@ diff -ruN a/src/internal/_pouch_signal.h b/src/internal/_pouch_signal.h
  #include <poll.h>
  #include <sys/select.h>
  
-@@ -221,14 +223,26 @@
+@@ -223,14 +225,26 @@
  hidden void __pouch_note_to_sigset(uint64_t m, sigset_t *out);
  
  /* poll and select with a mask in for the one call, for ppoll and pselect. A NULL mask is

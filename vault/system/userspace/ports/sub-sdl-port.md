@@ -69,6 +69,23 @@ FRAME arm before new frames are published; otherwise a DOS mode change silently
 creates an untitled, throttle-eligible surface that paces on a timeout. The session DOSBox gate captures the
 native pane and zoom and requires keyboard exit back to the shell.
 
+**A window's pixels are paid for by its program** (2026-12-24; TAPESTRY.md 18.3a).
+`tap_write_funded` sends the two lines that have the compositor allocate, `create` and
+`resize`: it sets the weave's pages aside on the program's account with a voucher, adds the
+word `fund=`, and closes the voucher after the answer, whatever it was. It is [[sub-libtapestry]]'s
+`send_funded` in C. A refused reservation fails the open or the reweave with nothing
+sent. A reweave that is refused for want of memory, there or by the compositor, answers -3 and not the
+fatal -1: nothing has changed, so the window keeps its size and declines the offer as a window of a
+fixed size does, where the program was told to close before (2026-12-25). When the kernel refuses to
+map the new pixels beside the old, the old go and the map is asked for once more; refused again, the
+window has no pixels (`map_va` 0, SDL's window surface no longer valid) and the program is told to close. No line goes without the word (2026-12-25): `ENOSPC` and `EAGAIN` from the voucher
+are -3 as a want of memory is, since -2 would wait for an offer that the compositor, which heard nothing, does not make.
+A program linked with an older client can open no window, and `build.sh` does not stage one
+(`prebuilt_window_pays`: `vkquake`, `thylacine-vk-sdl-prove`).
+`THYLA_WEAVE_SLOTS` and the word's form are [[sub-libhalcyon]]'s `fund`, and
+`tools/test-sdl-tap.py` fails the build when one end moves alone. In the guest `sdl-probe`
+reads its account before, during and after its window (scenario `tapestry-storage`).
+
 **One window per process** (`:174-176`): the compositor session is
 process-scoped, so a second `CreateWindow` is refused.
 

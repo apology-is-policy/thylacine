@@ -172,7 +172,7 @@ void test_resource_page_peak_high_water(void) {
 // Rules: 0 inherits; <= the parent's own budget needs no authority (monotonic
 // reduction, the I-2 shape); above it needs PROC_FLAG_MAY_RAISE_PAGE_BUDGET;
 // over the hard maximum is refused for EVERYONE. B-1a': the default AND the
-// hard maximum are the user pool (RAM minus the reserve), so a fresh Proc
+// hard maximum are the user pool (free RAM minus the reserve), so a fresh Proc
 // already carries the maximum and the authority path is exercised from a
 // NARROWED parent, which is the only parent a raise can matter to.
 void test_resource_spawn_budget_resolve(void) {
@@ -249,7 +249,7 @@ void test_resource_measured_compile_needs_raise(void) {
     struct Proc *p = res_make(A_REAL_USER);          // NOT exempt -- a real user
 
     // The measured stressor fits the default with room: the default is the
-    // pool, and the pool is most of the machine (a 2 GiB guest: 1792 MiB).
+    // pool, and the pool is most of the machine (a 2 GiB guest: some 1640 MiB).
     TEST_ASSERT(CL5_MEASURED_CC1_PEAK_PAGES < proc_default_page_budget(),
                 "the measured stressor fits the default budget");
     TEST_ASSERT(proc_page_charge(p, CL5_MEASURED_CC1_PEAK_PAGES),

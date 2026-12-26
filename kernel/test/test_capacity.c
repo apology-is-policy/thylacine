@@ -37,12 +37,13 @@
 //   capacity.pagemap_nodes_charged_and_reclaimed
 //     a 1 GiB map's nodes are charged as touched (root + leaf, then a second
 //     leaf) and reclaimed as decommitted, root included.
-//   capacity.default_is_ram_minus_reserve
-//     pool + reserve == RAM, the pool is never empty, the reserve is between
-//     RAM/8 and RAM/2 and at least 256 MiB when RAM can spare it (facts a
+//   capacity.default_is_free_ram_minus_reserve
+//     pool + reserve is less than what was free when the allocator came up, by
+//     what the kernel took before the first Proc and by no more; the pool is
+//     never empty, the reserve at least 256 MiB when RAM can spare it (facts a
 //     wrong formula would break, none of them the formula itself); the CI
-//     guest's concrete figures pinned; the default budget and the hard max
-//     are the pool; a fresh Proc and its address space carry it.
+//     guest's reserve pinned; the default budget and the hard max are the
+//     pool; a fresh Proc and its address space carry it.
 //   capacity.pool_refuses_users_keeps_tcb
 //     with the pool parked to K pages, a user Proc far below its own budget
 //     is refused at exactly K -- pages, nodes and tables all counted; the
@@ -745,7 +746,9 @@ void test_capacity_pagemap_nodes_charged_and_reclaimed(void) {
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
 }
 
-void test_capacity_default_is_ram_minus_reserve(void) {
+#define CAPACITY_BOOT_PAGES 2048ull    // 8 MiB: more than the kernel takes before the first Proc
+
+void test_capacity_default_is_free_ram_minus_reserve(void) {
     u64 total   = phys_total_pages();
     u64 pool    = capacity_pool_pages();
     u64 reserve = capacity_reserve_pages();
@@ -754,19 +757,16 @@ void test_capacity_default_is_ram_minus_reserve(void) {
     // Facts a wrong formula would break -- none of them the formula itself
     // (the round-1 audit's F7: a test that recomputes the rule compares the
     // rule with itself).
-    TEST_EXPECT_EQ(pool + reserve, total, "pool + reserve is the machine");
-    TEST_ASSERT(pool > 0, "the pool is never empty");
-    TEST_ASSERT(reserve >= total / 8, "the reserve is at least an eighth of RAM");
-    TEST_ASSERT(reserve <= total / 2, "and at most half");
-    if (total >= 2ull * CAPACITY_RESERVE_MIN_PAGES)
-        TEST_ASSERT(reserve >= CAPACITY_RESERVE_MIN_PAGES, "at least 256 MiB when RAM can spare it");
-    else
-        TEST_EXPECT_EQ(reserve, total / 2, "half of a machine that cannot");
-    // The CI guest (2 GiB): the concrete figures, so a changed formula shows.
-    if (total == 524288ull) {
-        TEST_EXPECT_EQ(reserve, 65536ull, "2 GiB: the reserve is 256 MiB");
-        TEST_EXPECT_EQ(pool, 458752ull, "2 GiB: the pool is 1792 MiB");
+    const u64 first = total - phys_reserved_pages();      // free when the allocator came up
+    TEST_ASSERT(pool + reserve < first, "neither promises a page that the boot had taken");
+    TEST_ASSERT(pool + reserve + CAPACITY_BOOT_PAGES > first, "and nothing else is left out");
+    TEST_ASSERT(pool >= reserve, "the reserve is at most half of it");
+    if (first >= 2ull * CAPACITY_RESERVE_MIN_PAGES + CAPACITY_BOOT_PAGES) {
+        TEST_ASSERT(reserve >= CAPACITY_RESERVE_MIN_PAGES, "at least 256 MiB when there is room for it");
+        TEST_ASSERT(reserve >= total / 8 || pool - reserve <= 1, "and an eighth of RAM");
     }
+    // The CI guest (2 GiB): a concrete figure, so a changed formula shows.
+    if (total == 524288ull) TEST_EXPECT_EQ(reserve, 65536ull, "2 GiB: the reserve is 256 MiB");
     TEST_EXPECT_EQ(proc_default_page_budget(), capacity_pool_pages(), "the default budget is the pool");
     TEST_EXPECT_EQ(proc_page_budget_hard_max(), capacity_pool_pages(), "and so is the hard max");
 
@@ -884,11 +884,11 @@ void test_capacity_fork_clone_charges_pages_and_nodes(void) {
 
     // Detaching M1 in the child refunds exactly M1's footprint: M2's stays on
     // the child, and the parent's stays on the pool.
-    struct Burrow *dead = NULL;
+    struct vma_dead dead = { 0 };
     spin_lock(&child->lock);
     int rc = vma_detach_range_in(child, false, NULL, (u64)r1, GIB(1), 0, &dead);
     spin_unlock(&child->lock);
-    burrow_free_deferred(dead);
+    vma_dead_finish(&dead);
     TEST_EXPECT_EQ(rc, 0, "the child detaches M1");
     TEST_EXPECT_EQ(pages_of(child), 3u, "M2's page and its two nodes remain on the child");
     TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 16u, "the pool: the parent's 14 + the child's 2 remaining mirror nodes");
@@ -1255,5 +1255,81 @@ void test_capacity_call_pages_are_the_procs(void) {
     TEST_ASSERT(none == NULL && wrap == NULL, "a size there is no block of");
     TEST_ASSERT(full == NULL && c_full == 0, "refused by the pool, nothing is counted");
     TEST_ASSERT(tcb != NULL && c_tcb == 0, "the TCB is neither refused nor counted");
+    TEST_ASSERT(end == 0 && pool1 == pool0, "all of it is back");
+}
+
+// What a call gives back at its end (proc_stage_alloc): the bounce budget's as long as there is
+// any, and then the pool's, each returned to the one that paid. Who can do without takes only
+// what is free, so nobody's idle memory goes for it.
+static unsigned g_stage_asked;
+static u32 stage_reclaim(u32 npages) { (void)npages; g_stage_asked++; return 0; }
+
+void test_capacity_a_stage_is_the_budgets_then_the_pools(void) {
+    struct Proc *p = mk();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    p->principal_id = 0x1234u;
+    (void)image_cache_evict_idle_for_test();
+    capacity_reclaim_only_for_test(stage_reclaim);
+    g_stage_asked = 0;
+    const u32 pool0 = capacity_pool_charged();
+    void *one = proc_stage_alloc(p, 1000), *three = proc_stage_alloc(p, 3 * PAGE_SIZE);
+    const u64 b_two = p->bounce_bytes;
+    const u32 c_two = p->call_pages, p_two = capacity_pool_charged();
+    // One page of the budget is left, and the next block is of two.
+    p->bounce_bytes += PROC_BOUNCE_MAX - PAGE_SIZE - b_two;
+    void *past = proc_stage_alloc(p, PAGE_SIZE + 1u);
+    const u32 c_past = p->call_pages, p_past = capacity_pool_charged();
+    void *last = proc_stage_alloc(p, 1);
+    const u64 b_last = p->bounce_bytes;
+    p->bounce_bytes -= PROC_BOUNCE_MAX - PAGE_SIZE - b_two;
+    proc_stage_free(p, one, 1000);
+    proc_stage_free(p, past, PAGE_SIZE + 1u);
+    const u32 c_back = p->call_pages, p_back = capacity_pool_charged();
+    const u64 b_back = p->bounce_bytes;
+    proc_stage_free(p, three, 3 * PAGE_SIZE);
+    proc_stage_free(p, last, 1);
+    proc_stage_free(p, NULL, PAGE_SIZE);
+    const u64 b_none = p->bounce_bytes;
+    void *none = proc_stage_alloc(p, 0), *wrap = proc_stage_alloc(p, ~(size_t)0);
+    kmem_cache_test_refuse("kmalloc-large", 0);
+    void *dry = proc_stage_alloc(p, 3 * PAGE_SIZE);
+    const bool fired = kmem_cache_test_refused();
+    const u64 b_dry = p->bounce_bytes;
+
+    const u32 room = capacity_pool_pages() - pool0;
+    capacity_pool_park_for_test(room);
+    p->bounce_bytes = PROC_BOUNCE_MAX;
+    void *full_try = proc_stage_try(p, 1);
+    const unsigned asked_try = g_stage_asked;
+    void *full = proc_stage_alloc(p, 1);
+    const unsigned asked = g_stage_asked;
+    p->bounce_bytes = 0;
+    void *budget_try = proc_stage_try(p, 1);
+    const u64 b_try = p->bounce_bytes;
+    proc_stage_free(p, budget_try, 1);
+    capacity_pool_unpark_for_test(room);
+    p->bounce_bytes = PROC_BOUNCE_MAX;
+    void *pool_try = proc_stage_try(p, 1);
+    const u32 c_try = p->call_pages;
+    proc_stage_free(p, pool_try, 1);
+    p->bounce_bytes = 0;
+    const u32 end = p->call_pages, pool1 = capacity_pool_charged();
+    capacity_reclaim_restore_for_test();
+    drop(p);
+
+    TEST_ASSERT(one && three, "two stages");
+    TEST_EXPECT_EQ(b_two, (u64)5 * PAGE_SIZE, "are the budget's by whole blocks, a small one a page");
+    TEST_ASSERT(c_two == 0 && p_two == pool0, "and neither call pages nor the pool's");
+    TEST_ASSERT(past && c_past == 2 && p_past == pool0 + 2u, "one that the budget has no room for is both");
+    TEST_ASSERT(last && b_last == PROC_BOUNCE_MAX, "a smaller one after it is the budget's again");
+    TEST_ASSERT(c_back == 0 && p_back == pool0, "the pool's goes back to the pool");
+    TEST_EXPECT_EQ(b_back, (u64)5 * PAGE_SIZE, "and the budget's to the budget");
+    TEST_EXPECT_EQ(b_none, (u64)0, "all of it");
+    TEST_ASSERT(!none && !wrap, "a size there is no block of");
+    TEST_ASSERT(fired && !dry && b_dry == 0, "one that the heap refuses costs the budget nothing");
+    TEST_ASSERT(!full_try && asked_try == 0, "with neither, who can do without is refused, and nothing is reclaimed for it");
+    TEST_ASSERT(!full && asked > 0, "CONTROL: for one that cannot it is");
+    TEST_ASSERT(budget_try && b_try == PAGE_SIZE, "a full pool takes nothing from the budget");
+    TEST_ASSERT(pool_try && c_try == 1, "nor a spent budget from the pool");
     TEST_ASSERT(end == 0 && pool1 == pool0, "all of it is back");
 }

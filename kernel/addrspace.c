@@ -244,9 +244,9 @@ void addrspace_destroy(struct AddrSpace *as) {
     //
     // RW-7 R3-F1: the devices mapped here stop before the drain frees the DMA
     // buffers they were handed. A dying holder checks too, but reads the count at
-    // its exit close and again at its reap, and drops its ownership only at the
-    // reap, so two holders leaving at once can each read the other's and both
-    // skip the reset; the last owner cannot be missed.
+    // its exit close and drops its ownership later, so two holders leaving at once
+    // can each read the other's and both skip the reset; the last owner cannot be
+    // missed.
     int reset = addrspace_quiesce_mapped_devices(as);
 #ifdef KERNEL_TESTS
     __atomic_fetch_add(&g_drain_device_resets, (u64)reset, __ATOMIC_RELEASE);

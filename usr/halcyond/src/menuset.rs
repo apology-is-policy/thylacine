@@ -24,6 +24,7 @@ use halcyond::layout::Sheet;
 use halcyond::menu::{menu_key, menu_list, menu_size, Action, Menu};
 use halcyond::picker::{self, Picker};
 use halcyond::raster::GlyphSource;
+use libhalcyon::fund::Leaves;
 use tapestry::{
     EventRing, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_KEY, TEV_PTR_BTN, TEV_PTR_MOVE,
     TEV_SCROLL,
@@ -181,7 +182,13 @@ impl MenuSet {
         gs: &mut GlyphSource,
     ) -> bool {
         self.close();
-        let surf = match Surface::menu_on(&self.ring, w, h) {
+        let mut surf = Surface::menu_on(&self.ring, w, h);
+        if matches!(surf, Err(TapError::NoRoom)) {
+            // It may be the dialog that ends what holds the memory.
+            crate::session::drop_caches(&self.ring, gs, Leaves::Quarter);
+            surf = Surface::menu_on(&self.ring, w, h);
+        }
+        let surf = match surf {
             Ok(s) => s,
             Err(e) => {
                 say(&format!("halcyond: menu surface failed {:?}", e));
@@ -259,7 +266,7 @@ impl MenuSet {
                         }
                     }
                     TEV_CONFIGURE => match o.surf.handle_configure(&e) {
-                        Ok(_) => repaint = true,
+                        Ok(_) | Err(TapError::NoRoom) => repaint = true,
                         Err(TapError::Busy) => {}
                         Err(_) => {
                             dead = true;
@@ -297,6 +304,11 @@ impl MenuSet {
             }
         }
         MenuEvent::None
+    }
+
+    /// The bytes of the pixels it holds.
+    pub fn pixel_bytes(&self) -> u64 {
+        self.open.as_ref().map_or(0, |o| o.surf.pixel_bytes())
     }
 
     /// This side's dismiss (after a choice): tell the compositor, drop the

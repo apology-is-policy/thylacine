@@ -21,6 +21,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/irqfwd.h>       // kobj_irq_live_count
+#include <thylacine/memaccount.h>
 #include <thylacine/mmio_handle.h>  // kobj_mmio_live_count
 #include <thylacine/page.h>
 #include <thylacine/pci_handle.h>   // kobj_pci_resolve_bdf (the PCI gate leg)
@@ -31,6 +32,8 @@
 #include <thylacine/virtio.h>       // VIRTIO_DEVICE_ID_RNG
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
+
+#include "../../mm/slub.h"
 
 // Mirror the test_handle.c proc make/drop: proc_alloc gives a fresh Proc with
 // an empty handle table + a NULL (broad) allowance; test_proc_drop ZOMBIEs +
@@ -633,6 +636,80 @@ void test_allowance_dma_create_weave_refusals_are_eacces(void) {
 
 void test_allowance_dma_create_gpu_bo_refusals_are_eacces(void) {
     hw_dma_refusals_are_eacces(SYS_DMA_CREATE_GPU_BO);
+}
+
+// A narrowed driver's buffer is paid for as anyone's is (SHARED-MEMORY-ACCOUNTING.md section
+// 16). Its commit has more ways to fail, and none of them may keep the claim or the number.
+static hidx_t narrow_commit(struct Proc *p, struct KObj_DMA **kd) {
+    hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, *kd);
+    if (h >= 0) *kd = NULL;                             // the handle's now
+    return h;
+}
+static hidx_t lowest_free(struct Proc *p) {
+    hidx_t h = handle_reserve(p, 0);
+    if (h >= 0) handle_unreserve(p, h);
+    return h;
+}
+static const char *narrow_retention(struct Proc *p, const struct MemoryAccount *mine) {
+    static const char *const step[] = { "retain_unit", "retain_member" };
+    const struct hw_grant g = { .dma_max = 2u * PAGE_SIZE };
+    const char *error = NULL;
+    struct KObj_DMA *kd = kobj_dma_create(2u * PAGE_SIZE, NULL);
+#define NR(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
+#define PAID account_used(mine, CLASS_RETAIN)
+    NR(kd && hw_narrow(p, &g) == 0, "a buffer, and a driver narrowed to its size");
+    for (unsigned i = 0; i < 2; i++) {
+        struct test_retained now = test_retained_now();
+        kmem_cache_test_refuse(step[i], 0);
+        hidx_t no = narrow_commit(p, &kd);
+        NR(kmem_cache_test_refused() && no == -T_E_NOMEM, "a handle whose claim is refused is not made");
+        NR(PAID == 0u && test_retained_same(&now), "and leaves nothing");
+        NR(lowest_free(p) == 0, "nor keeps its number");
+    }
+    struct test_retained now = test_retained_now();
+    u32 slots = 0;
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
+    for (hidx_t h = 0; h < HANDLE_TEST_LIMIT; h++) slots += handle_reserve(p, h) == h;
+    hidx_t full = narrow_commit(p, &kd);
+    for (hidx_t h = 0; h < HANDLE_TEST_LIMIT; h++) handle_unreserve(p, h);
+    handle_table_limit_for_test(p, 0);
+    NR(slots == HANDLE_TEST_LIMIT && full == -T_E_MFILE, "a full table refuses it");
+    NR(PAID == 0u && test_retained_same(&now), "before it is paid for");
+
+    struct Proc *was  = allowance_revoke_at_commit_for_test(p);
+    hidx_t late       = narrow_commit(p, &kd);
+    struct Proc *left = allowance_revoke_at_commit_for_test(was);
+    NR(!was && !left && late == -T_E_ACCES, "a revoke that wins the race to the commit refuses it");
+    NR(PAID == 0u && test_retained_now().members == now.members, "and the claim goes back");
+    NR(lowest_free(p) == 0, "with the number");
+
+    hw_broaden(p);
+    NR(hw_narrow(p, &g) == 0, "narrowed again");
+    hidx_t h = narrow_commit(p, &kd);
+    NR(h >= 0 && PAID == 2u, "the same commit with no revoke stands, and pays");
+    NR(handle_close(p, h) == 0 && PAID == 0u, "until its close");
+    kd = kobj_dma_create(2u * PAGE_SIZE, NULL);
+    NR(kd && narrow_commit(p, &kd) >= 0 && PAID == 2u, "one is left for the Proc's end");
+done:
+    if (kd) kobj_dma_unref(kd);
+#undef PAID
+#undef NR
+    return error;
+}
+void test_allowance_dma_handle_pays_retention(void) {
+    struct test_retained was = test_retained_now();
+    u64 live = kobj_dma_live_count();
+    struct MemoryAccount *mine = account_child(account_root());
+    struct Proc *p = proc_alloc();
+    if (p && mine) test_proc_adopt(p, mine);
+    const char *error = p && mine ? narrow_retention(p, mine) : "a Proc and its account";
+    if (p) test_proc_free_drained(p);
+    u64 left = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    if (mine) account_unref(mine);
+    TEST_ASSERT(error == NULL, error);
+    TEST_EXPECT_EQ(left, 0ull, "a Proc's end gives back what it held");
+    TEST_EXPECT_EQ(kobj_dma_live_count(), live, "and no buffer outlives it");
+    TEST_ASSERT(test_retained_same(&was), "nor a claim, a record or the account");
 }
 
 void test_allowance_pci_claim_refusals_are_eacces(void) {

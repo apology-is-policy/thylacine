@@ -523,13 +523,10 @@ per-call errno approximation built on top of it.
   its own copy (`src/janus/janusd.c`) — true on every libc, new here, and
   OPEN on the Stratum side (`setvbuf(_IONBF)` before the read, or wipe and
   close the stream).
-- **OPEN: tty type-ahead is swallowed, and 0035 is what makes it visible.**
-  A canonical-mode read must return at most one line; neither tty layer
-  bounds it (`kernel/cons.c`'s read and ptyfs' `ring_drain` both drain past
-  the newline). 0002's byte-at-a-time reads hid that. A BUFSIZ read now
-  takes the whole type-ahead into the first reader's `FILE`, so a line
-  typed ahead for the NEXT program is consumed by this one. The defect is
-  in the tty layers (both audit surfaces), tracked as its own item.
+- **On a terminal in line mode, reading ahead stops at the line.** Both tty
+  layers end a canonical read there ([[sub-kernel-cons]], [[sub-ptyfs]]), so a
+  BUFSIZ read leaves a line typed ahead for the next program. Until 2026-11-05
+  neither did, and the first reader's `FILE` took it.
 - `usr/pouch-hello/` is otherwise unclaimed — run `quaestor owner
   usr/pouch-hello/*` for the count rather than trusting one typed here
   (it was wrong two rounds running). [[sub-pouch-thread]] claims

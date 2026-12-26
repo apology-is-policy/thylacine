@@ -42,6 +42,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
+#include <thylacine/voucher.h>
 #include <thylacine/page.h>
 #include <thylacine/types.h>
 
@@ -210,8 +211,8 @@ static struct KObj_DMA *dma_refuse(int *err, int e) {
     return NULL;
 }
 
-static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
-                                        enum dma_subtype subtype, int *err) {
+static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_subtype subtype,
+                                        bool funded, int *err) {
     if (!g_dma_initialized)               return dma_refuse(err, -T_E_NODEV);
     if (size == 0)                        return dma_refuse(err, -T_E_INVAL);
 
@@ -267,6 +268,15 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
     struct KObj_DMA *k = kmalloc(sizeof(*k), KP_ZERO);
     if (!k) return dma_refuse(err, -T_E_NOMEM);
 
+    // The whole buddy blocks, tail included: section 7 of SHARED-MEMORY-ACCOUNTING charges
+    // what is taken, not the logical length. All of it before the first block is zeroed.
+    struct MemoryAccount *payer = funded ? NULL : account_current();
+    u64 unmarked = funded ? 0 : kobj_dma_plan_pages(aligned_size);
+    if (!account_admit(payer, CLASS_ALLOC, unmarked)) {
+        kfree(k);
+        return dma_refuse(err, -T_E_NOMEM);
+    }
+
     // Allocate the backing runs. KP_ZERO so the driver sees zeroed memory
     // (matches the security expectation that DMA-reachable pages don't
     // carry residual data from prior users — defense against driver-bug
@@ -290,9 +300,9 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
                                           : (size_t)SKEIN_BLOCK_PAGES);
         unsigned order = order_for_pages(want);
 
-        struct page *pages = alloc_pages(order, KP_ZERO);
+        struct page *pages = alloc_pages_reclaiming(order, KP_ZERO);
 #ifdef KERNEL_TESTS
-        if (pages && hw_create_fault_take_for_test(HW_FAULT_OOM)) {
+        if (pages && hw_create_fault_take_for_test(i ? HW_FAULT_OOM_LATER : HW_FAULT_OOM)) {
             free_pages(pages, order);
             pages = NULL;
         }
@@ -302,12 +312,15 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
             // would strand up to 62 MiB in the buddy for the object's life --
             // and the object is never returned, so nothing would ever free it.
             dma_free_blocks(k, i);
+            account_refund(payer, CLASS_ALLOC, unmarked);
+            account_refused(payer);
             kfree(k);
             return dma_refuse(err, -T_E_NOMEM);
         }
-        // The whole buddy block, tail included: section 7 of
-        // SHARED-MEMORY-ACCOUNTING charges what was taken, not the logical length.
-        account_sponsor_block(pages, account_current());
+        if (!funded) {
+            account_sponsor_admitted(pages, payer);
+            unmarked -= 1ull << order;
+        }
         k->blk[i].pages = pages;
         k->blk[i].order = order;
         k->blk[i].pa    = page_to_pa(pages);
@@ -327,15 +340,32 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
 }
 
 struct KObj_DMA *kobj_dma_create(size_t size, int *err) {
-    return dma_create_body(size, KOBJ_DMA_MAX_SIZE, DMA_SUBTYPE_PLAIN, err);
+    return dma_create_body(size, KOBJ_DMA_MAX_SIZE, DMA_SUBTYPE_PLAIN, false, err);
 }
 
 struct KObj_DMA *kobj_dma_create_weave(size_t size, int *err) {
-    return dma_create_body(size, KOBJ_DMA_WEAVE_MAX_SIZE, DMA_SUBTYPE_WEAVE, err);
+    return dma_create_body(size, KOBJ_DMA_WEAVE_MAX_SIZE, DMA_SUBTYPE_WEAVE, false, err);
 }
 
 struct KObj_DMA *kobj_dma_create_gpu_bo(size_t size, int *err) {
-    return dma_create_body(size, KOBJ_DMA_GPU_BO_MAX_SIZE, DMA_SUBTYPE_GPU_BO, err);
+    return dma_create_body(size, KOBJ_DMA_GPU_BO_MAX_SIZE, DMA_SUBTYPE_GPU_BO, false, err);
+}
+
+struct KObj_DMA *kobj_dma_create_funded(size_t size, bool gpu_bo, int *err) {
+    return gpu_bo
+        ? dma_create_body(size, KOBJ_DMA_GPU_BO_MAX_SIZE, DMA_SUBTYPE_GPU_BO, true, err)
+        : dma_create_body(size, KOBJ_DMA_WEAVE_MAX_SIZE, DMA_SUBTYPE_WEAVE, true, err);
+}
+
+// dma_create_body's blocks: full ones, and a last one of its own order.
+u64 kobj_dma_plan_pages(u64 size) {
+    u64 rest = size % SKEIN_BLOCK;
+    u64 last = rest ? 1ull << order_for_pages((size_t)((rest + PAGE_SIZE - 1) / PAGE_SIZE)) : 0;
+    return size / SKEIN_BLOCK * SKEIN_BLOCK_PAGES + last;
+}
+
+void kobj_dma_spend(struct KObj_DMA *k, struct funding *f) {
+    for (u32 i = 0; i < k->nblk; i++) funding_spend(f, k->blk[i].pages);
 }
 
 void kobj_dma_ref(struct KObj_DMA *k) {
@@ -351,6 +381,12 @@ void kobj_dma_ref(struct KObj_DMA *k) {
     }
 }
 
+struct retainee kobj_dma_retainee(struct KObj_DMA *k) {
+    u64 pages = 0;
+    for (u32 i = 0; i < k->nblk; i++) pages += 1ull << k->blk[i].order;
+    return (struct retainee){ &k->retain, pages };
+}
+
 static void kobj_dma_free_internal(struct KObj_DMA *k) {
     if (k->magic != KOBJ_DMA_MAGIC)
         extinction("kobj_dma_free_internal of corrupted KObj_DMA");
@@ -362,6 +398,7 @@ static void kobj_dma_free_internal(struct KObj_DMA *k) {
         extinction("kobj_dma_free_internal with NULL pages (double-free?)");
 
     dma_free_blocks(k, k->nblk);
+    retain_object_gone(&k->retain);
 
     // Defensive: clobber magic before kfree so any stale-pointer
     // dereference between free and SLUB-list-write extincts on the

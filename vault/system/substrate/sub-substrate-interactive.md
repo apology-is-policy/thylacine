@@ -118,6 +118,11 @@ A bounded wait with a braced block goes through `lc_within`. `expect -timeout N 
 reads the block as one pattern and arms nothing, so it waits out its time and returns,
 whatever arrived. `tools/check-expect-forms.py` refuses that form on every build.
 
+An unbound chord does nothing and says nothing, so a scenario that presses one blames the
+system for what cannot come. `tools/check-scenario-chords.py` reads the bound chords from
+[[sub-tapestryd]]'s default table on every build and refuses any other in a scenario, but for
+those a scenario's own config binds. It does not read a chord with a variable in it.
+
 `ls-nora-stopped-copy` needs the private-async kernel on the CI image and posts through
 `imperium post`. Its probe hosts a real Nora on a pts of its own against
 [[sub-loom-fixture]], since ut cannot give a child an environment and the session's service

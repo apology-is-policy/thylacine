@@ -434,8 +434,11 @@ teardown takes nests there: `cn->lock` around the one store (nothing
 outside this file takes it), then `c2s.lock` and `s2c.lock` in
 `srvconn_poll`'s order, with every wake outside the channel locks
 ([[lock-9p-client-c-lock]]). Nothing srvconn.c does under those locks
-calls back into the client. Teardown frees nothing, so the adapter's ref
-stays for the close.
+calls back into the client. Teardown frees nothing of the connection, so the
+adapter's ref stays for the close. It does end the vouchers its clients left
+(`voucher_list_close`, [[sub-kernel-voucher]]): the list's lock, then the account
+tree's, then the slab's and the pool's, one after another and none of them held
+while another part of srvconn runs.
 
 **Free** (`srvconn_unref` last drop): teardown (idempotent) → clobber
 magic → free both ring buffers → free the struct. Sound because every
@@ -477,6 +480,10 @@ prove rather than suggest. Pinned by `srvconn.ctl_counters`
 (conservation + the frame count + unlink-on-free).
 
 ## Data structures
+
+`vouchers`, the memory its clients set aside for its server ([[sub-kernel-voucher]]),
+is the one member that is not the transport's. `srvconn_vouchers_end(maker)` takes a
+Proc's off every connection, under the registry lock.
 
 `struct SrvConn`: `magic` @0 (`SRV_CONN_MAGIC`, `_Static_assert`-pinned
 — the first-u64 discriminator the KObj_Srv release path and

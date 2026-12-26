@@ -1,15 +1,39 @@
 #!/usr/bin/expect -f
-# Console boot: real generation-bound surface protocol and library handling.
+# Console boot: real generation-bound surface protocol and library handling, and who pays for
+# the pixels (TAPESTRY.md 18.3a), asked of an SDL program and of the storage probe. Both are
+# heard before either fails the scenario.
 set ::env(THYLACINE_ACCEL) hvf
 source [file join [file dirname [info script]] lib.exp]
+set bad {}
+set told {}
 lc_boot
 lc_login michael correct-horse-battery-staple-v1
+lc_send "/bin/sdl-probe"
+lc_within 60 {
+    -re {sdl-probe: PASS[^\r\n]*[\r\n]} {lc_pass "an SDL program pays for its window, for as long as it has one"}
+    -re {sdl-probe: FAIL[^\r\n]*[\r\n]} {lappend bad [string trim $expect_out(0,string)]}
+    -re {EXTINCTION:} {lc_extinction_fail "kernel extinction at the SDL program"}
+    timeout {lc_fail "the SDL program never finished (60s)"}
+    eof {lc_fail "unexpected EOF at the SDL program"}
+}
 lc_send "kaua-term-probe --storage"
 expect {
-    -ex "storage-probe: PASS" {lc_pass "live Tapestry storage generations and retry"}
-    -re {storage-probe: FAIL[^\r\n]*\r?\n} {lc_fail "storage protocol probe failed"}
+    -ex "FUND resume at another size PASS" {lappend told resume; lc_pass "a resume that was paid for at another size is offered again"; exp_continue}
+    -ex "FUND refused and asked again PASS" {lappend told again; lc_pass "an offer that this program's account refused stands, and is taken once there is room"; exp_continue}
+    -ex "FUND short resume PASS" {lappend told short; lc_pass "a resume whose voucher is too small ends its offer, and the next reveal has another"; exp_continue}
+    -ex "STORAGE a pane that comes back to its size PASS" {lappend told back; lc_pass "a pane that comes back to the size its program has is offered pixels again"; exp_continue}
+    -ex "STORAGE resize without room for both sizes PASS" {lappend told room; lc_pass "pixels that do not fit beside the old ones are mapped in their place"; exp_continue}
+    -ex "FUND refusals PASS" {lappend told refusals; lc_pass "the asker pays, and a voucher that does not pay gets nothing"; exp_continue}
+    -ex "FUND sent or not PASS" {lappend told sent; lc_pass "a refused reservation sends nothing, whatever there was none of"; exp_continue}
+    -ex "FUND reckoned PASS" {lappend told reckoned; lc_pass "a program reckons what its pixels take as the kernel does, and what it keeps for itself is left"; exp_continue}
+    -ex "storage-probe: PASS" {lappend told all; lc_pass "live Tapestry storage generations and retry"}
+    -re {storage-probe: FAIL[^\r\n]*[\r\n]} {lappend bad [string trim $expect_out(0,string)]}
+    -re {EXTINCTION:} {lc_extinction_fail "kernel extinction at the storage probe"}
     timeout {lc_fail "storage protocol probe timed out"}
+    eof {lc_fail "unexpected EOF at the storage probe"}
 }
+if {[llength $bad]} {lc_fail [join $bad "; "]}
+if {$told ne {resume again short back room refusals sent reckoned all}} {lc_fail "the storage probe passed without all of its parts: $told"}
 lc_run_expect "echo storage-shell-live | tr a-z A-Z" "STORAGE-SHELL-LIVE"
 lc_quit
 exit 0

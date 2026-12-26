@@ -215,7 +215,8 @@ the H-4 file format at v1 (a save is the active workspace's tree).
     workspace 1's root, framed, with the focus on the console leaf, so the
     keys went to the hidden console renderer. The seat's last tile of all
     still closes outright, and the session ends (halcyond exits with no
-    tiles). The seat's own teardown never keeps a pane; another conn's
+    tiles, once it has read the layout again: a pane split beside that tile a
+    moment before is opened, and the session goes on). The seat's own teardown never keeps a pane; another conn's
     (a program's window, a restore tool's placeholder) keeps one like any
     close, since a plain close would leave an unmarked empty pane the
     session fills unasked.

@@ -1070,7 +1070,7 @@ pub extern "C" fn rs_main() -> i64 {
             };
             if relayout {
                 relayout = false;
-                chrome.reconcile(troot, surf.id, &sheet, &mut gs, &describe, false);
+                chrome.reconcile(troot, surf.id, &sheet, &mut gs, &describe, false, &[]);
                 trail_painted = alloc::string::String::from(t.cwd());
                 hints = hints_from_chords(&chromeset::read_file(troot, "chords").unwrap_or_default());
             }
@@ -1092,7 +1092,7 @@ pub extern "C" fn rs_main() -> i64 {
                 let st = if code == 0 { "ok" } else { "err" };
                 pending_exit = None;
                 match surf.global_ctl(&alloc::format!("tag {} status {}", pane, st)) {
-                    Ok(()) => chrome.reconcile(troot, surf.id, &sheet, &mut gs, &describe, false),
+                    Ok(()) => chrome.reconcile(troot, surf.id, &sheet, &mut gs, &describe, false, &[]),
                     Err(e) => {
                         if !status_refusal_said {
                             status_refusal_said = true;
@@ -1129,7 +1129,7 @@ pub extern "C" fn rs_main() -> i64 {
             // buttons act here as the renderer (pane ctl), the picker and
             // the help say what they are not yet.
             rail.rearm();
-            rail.ensure(&sheet);
+            let _ = rail.ensure(&sheet);
             let _ = rail.pump(&sheet, &mut gs);
             let (cwd, title) = match chrome.focused() {
                 Some((id, _, _)) if Some(*id) == chrome.own_pane() => {
@@ -1882,8 +1882,9 @@ pub extern "C" fn rs_main() -> i64 {
                 }
                 TEV_CONFIGURE => {
                     match surf.handle_configure(&e) {
-                        Ok(false) => {
-                            dirty = true; // same-size redraw request
+                        // The same size asked for again, or another that was declined.
+                        Ok(false) | Err(TapError::NoRoom) => {
+                            dirty = true;
                             relayout = true; // a structural relayout fanned it
                         }
                         Ok(true) => {

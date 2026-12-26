@@ -805,7 +805,9 @@ command is RUNNING. The lack of a final-tile protection is preserved
 DELIBERATELY and explicitly — `pending_close` carries a `protected` flag
 that the header's × sets and the chord clears, so the two paths share one
 dialog and one resolution without sharing that rule. With no rail to ask,
-the compositor closes the pane itself, so the chord never becomes a no-op.
+the compositor closes the pane itself, but in a declared session not within
+5 seconds of its rail's end, when the chord is refused and said (§14.5 (i),
+as amended 2026-12-25 and 12-26).
 
 ### 6.6 Migration
 
@@ -1526,7 +1528,9 @@ from a `layout` file it may have read a wake ago. It is the one delivered
 chord with a fallback: the picker and the reference exist only in the
 environment, so with no rail there is nothing to do but say it, while a
 close with no rail (or onto a rail whose queue is too full, which retires
-it) is performed by the compositor itself, exactly as before I-7b. So
+it) is performed by the compositor itself, exactly as before I-7b -- in the
+legacy profile and with no session declared. In a declared session under
+Instrument it is refused and said for 5 seconds after the rail went (§14.5). So
 `deliver_chord` returns whether the owner actually has the chord, and
 only the close arm reads that answer. Since 2026-11-13 neither happens for a
 pane that hosts a system surface: the compositor refuses the chord (9.5's
@@ -1732,10 +1736,12 @@ wake ago. The owner asks with §14.5's running-close dialog when that tile's
 last command is RUNNING, and otherwise closes at once, by verb, under its
 own authority. It carries NO final-tile protection: §6.5 reads Super+Q as
 the structural act, and that is the only reading under which a pane holding
-a retained tile can be removed at all. With NO rail — the legacy profile,
-or a seat whose rail is not up — there is nobody to ask, so the compositor
-closes the pane itself exactly as before; the same fallback catches a rail
-whose event queue was too full to take the chord (which retires it).
+a retained tile can be removed at all. With NO rail in the legacy profile, or
+with no session declared, there is nobody to ask, so the compositor closes the
+pane itself exactly as before. A declared session's rail that went, also one
+whose event queue was too full to take the chord (which retires it), is waited
+for: the chord is refused for 5 seconds, and closes the pane after that
+(§14.5, as amended 2026-12-26).
 
 **Amended 2026-11-13 (operator vote on round R3's F9): the close chord never
 closes a pane that hosts a system surface.** A system surface is one whose
@@ -2664,14 +2670,28 @@ all), and the plan runs on `Reset layout` exactly as before. The header's
 footer's RUNNING fact, §14.3) open `Close <tile>?` / `A process is still
 running.` + the command under §8.2's sanitising rule, with `Cancel`
 (default, pre-focused) · `Close tile` (destructive); a tile that is not
-running closes at once as before. **`Super+Q` asks too, since I-7b**: the
+running closes at once as before. A retained tile (§14.6) runs nothing,
+whatever its transcript says: a shell left with `exit` marks that as a command
+that began and is gone before it can end it. **`Super+Q` asks too, since I-7b**: the
 compositor no longer acts on `ChordAction::Close` itself but delivers it
 (§9.3's `code` 3, the focused pane's id in `value`), and the owner opens
 this same `Close <tile>?` dialog when that tile's last command is RUNNING
 — `Cancel` default and pre-focused, `Close tile` destructive — closing at
 once by verb otherwise. The chord's close carries NO final-tile
 protection (§6.5), which is the one way it differs from the header's ×;
-with no rail to ask, the compositor closes the pane itself as before. The dirty-close variant (`This tile has unsaved changes.`)
+with no rail to ask, the compositor closes the pane itself as before. **Amended
+2026-12-25 (audit round 6, S29-519): not in a declared session under this
+profile.** Its rail may be down for a while, since a memory limit can refuse it
+when a scale change has it made anew, and the compositor cannot tell whether
+the tile runs a program. The chord is refused and said, `tapestryd: chord close
+refused: pane <id> and no rail to ask on`, and the header's × is left. **Bounded
+2026-12-26 (audit round 7, S29-545): for 5 seconds after the rail went**
+(`chords::closes_unasked`). An owner that lives and has the memory makes another
+in its next pass. After that time, or when the session never had a rail, the
+compositor closes the pane as it did before: a session that does not answer, or
+declares itself and makes no rail, would else take the chord away for good, and
+the chord is the one way to remove a pane that holds an ended program. When there
+is no memory for the rail the bottom rail says `NO MEMORY FOR THE TOP BAR`. The dirty-close variant (`This tile has unsaved changes.`)
 and the one-line prompt have no producer yet (no program declares
 "unsaved"; Rename waits on the workspaces mechanism) and are not built.
 Test-mode says: the placement say with `for dialog <kind>`;

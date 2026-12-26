@@ -4,10 +4,10 @@ type: inv
 title: "I-8 — every runnable thread eventually runs"
 number: I-8
 guards: [sub-kernel-sched, sub-kernel-sched-smp, sub-kernel-rendez]
-validated-by: [spec-scheduler, spec-sched-alpha, spec-sched-rebalance, spec-sched-tickless, gate-smp]
+validated-by: [spec-scheduler, spec-sched-slice, spec-sched-alpha, spec-sched-rebalance, spec-sched-tickless, gate-smp]
 strength: spec
 created: 2026-08-01
-updated: 2026-08-01
+updated: 2026-12-25
 ---
 ## Statement
 
@@ -25,9 +25,15 @@ Four mechanisms compose, and the interesting history is that removing any
 one of them has, at some point, produced a real starvation:
 
 - **Dispatch order.** `pick_next` serves the highest-priority non-empty
-  band; within a band the min-`vd_t` head, with the yield stamp pushing a
-  yielder behind everything currently queued. That gives rotation within
-  a band — but explicitly **not across** bands ([[sub-kernel-sched]]).
+  band; within a band the thread whose slice was granted first. A slice is
+  charged for all its thread runs, across sleeps, and a new grant is always
+  the latest, so a waiting thread is behind a fixed set of threads, and the one
+  that was running when it woke, each for the rest of one slice. That gives
+  rotation within a band — but explicitly
+  **not across** bands ([[sub-kernel-sched]]). Until 2026-12-25 only a yield
+  or a preemption moved a key, and threads that slept before their slice ended
+  starved a waiting one (S29-482); `scheduler.tla` assumes the fair choice
+  and stayed green, [[spec-sched-slice]] derives it.
 - **Preemption.** The 1 kHz tick ages the slice and requests a reschedule
   at expiry; `preempt_check_irq` consumes it at IRQ-return and at the
   syscall-return tail. The wake path adds a fourth producer so a

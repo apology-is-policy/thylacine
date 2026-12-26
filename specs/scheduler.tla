@@ -514,13 +514,13 @@ WakeAll ==
 (* lock and acquires victim's via try_lock, unlinks one thread, releases  *)
 (* the victim's lock. Modeling as a single atomic step is sound because   *)
 (* the impl's two-lock window contains the entire transfer (no            *)
-(* observable intermediate state between unlink and rebase).               *)
+(* observable intermediate state after the unlink).                       *)
 (*                                                                         *)
 (* The thread keeps its RUNNABLE state; only its runqueue location moves. *)
 (*                                                                         *)
-(* The impl's vd_t rebasing (peer's clock → caller's clock) is omitted —  *)
-(* the spec doesn't model vd_t (deferred to Phase 2 close LatencyBound    *)
-(* refinement).                                                            *)
+(* The thread keeps its key and what is left of its slice (a key is a     *)
+(* time, the same on every CPU). This module models neither; what they are *)
+(* for is sched_slice.tla.                                                 *)
 (***************************************************************************)
 Steal(stealer, victim) ==
     /\ ~wfi[stealer]              \* P3-G: WFI'd CPU cannot run try_steal.

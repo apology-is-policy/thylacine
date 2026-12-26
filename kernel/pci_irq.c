@@ -53,7 +53,7 @@ static void endpoint_pin(struct KObj_IRQ *k) {
     __atomic_fetch_add(&k->pci->dispatch_pins, 1u, __ATOMIC_RELAXED);
 }
 static void endpoint_wake_unpin(struct KObj_IRQ *k) {
-    wakeup(&k->rendez);
+    kobj_irq_wake(k);
     // Last access: a destructor on another CPU may free immediately after it.
     __atomic_fetch_sub(&k->pci->dispatch_pins, 1u, __ATOMIC_RELEASE);
 }
@@ -242,6 +242,7 @@ struct KObj_IRQ *pci_irq_create(struct KObj_PCI *pci, u32 mode, u32 ordinal, int
     if (!k || !p) { kfree(k); kfree(p); *error = -T_E_NOMEM; return NULL; }
     k->magic = KOBJ_IRQ_MAGIC; k->ref = 1; k->intid = intid; k->pci = p;
     rendez_init(&k->rendez);
+    poll_waiter_list_init(&k->poll_list);
     p->pci = pci; p->mode = mode; p->state = PCI_IRQ_DISARMED;
     p->table_index = mode == PCI_IRQ_MSIX ? ordinal : 0xffffffffu;
     kobj_pci_ref(pci);
@@ -352,7 +353,7 @@ int pci_irq_arm(struct KObj_IRQ *k) {
     spin_unlock(&k->rendez.lock);
     spin_unlock_irqrestore(&domain_lock, ds);
     if (rc == -T_E_IO) fault_function(k->pci->pci);
-    else if (rc == -T_E_CANCELED) wakeup(&k->rendez);
+    else if (rc == -T_E_CANCELED) kobj_irq_wake(k);
     return rc;
 }
 
@@ -365,6 +366,16 @@ static int event_due(void *arg) {
     struct PciIrq *p = ((struct KObj_IRQ *)arg)->pci;
     return p->state >= PCI_IRQ_REVOKED ||
         (p->state == PCI_IRQ_DELIVERED && timer_now_ns() >= p->not_before);
+}
+// event_due and the refusals of WAIT, as poll says them.
+short pci_irq_ready_locked(struct KObj_IRQ *k, struct poll_waiter *pw) {
+    struct PciIrq *p = k->pci;
+    if (p->state == PCI_IRQ_FAULT)   return POLLERR;
+    if (p->state == PCI_IRQ_REVOKED) return POLLHUP;
+    if (p->state != PCI_IRQ_DELIVERED) return 0;
+    if (timer_now_ns() >= p->not_before) return POLLIN;
+    poll_waiter_due(pw, p->not_before);
+    return 0;
 }
 int pci_irq_wait(struct KObj_IRQ *k, u64 timeout_ns, struct pci_irq_event *event) {
     if (!k || !k->pci || !event) return -T_E_INVAL;
@@ -427,7 +438,7 @@ int pci_irq_complete(struct KObj_IRQ *k, u64 generation, u64 sequence) {
     spin_unlock(&k->rendez.lock);
     spin_unlock_irqrestore(&domain_lock, ds);
     if (rc == -T_E_IO) fault_function(k->pci->pci);
-    else if (rc == -T_E_CANCELED) wakeup(&k->rendez);
+    else if (rc == -T_E_CANCELED) kobj_irq_wake(k);
     return rc;
 }
 
@@ -439,7 +450,7 @@ int pci_irq_disable(struct KObj_IRQ *k) {
     spin_unlock(&k->rendez.lock);
     spin_unlock_irqrestore(&domain_lock, ds);
     if (failed) fault_function(k->pci->pci);
-    wakeup(&k->rendez); // caller holds a reference
+    kobj_irq_wake(k); // caller holds a reference
     return 0;
 }
 void pci_irq_revoke_function(struct KObj_PCI *pci) {

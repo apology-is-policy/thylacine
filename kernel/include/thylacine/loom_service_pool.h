@@ -8,7 +8,10 @@
 // and pool publication. No internal allocation, locks, usercopy or callbacks.
 // Extents are canonical offsets within PINNED Burrows, resolved by the caller;
 // virtual addresses and user buffer indices are deliberately absent here.
-struct loom_pool_extent { const void *backing; u64 offset, length; };
+// `hold` is the retention claim of the buffer the extent was cut from, NULL for none. The
+// pool only carries it: whoever pins the backing gets it, whoever drops the pin puts it.
+struct retain_hold;
+struct loom_pool_extent { const void *backing; u64 offset, length; struct retain_hold *hold; };
 enum loom_pool_phase { LPOOL_EMPTY, LPOOL_RESERVED, LPOOL_LIVE };
 enum loom_member_phase { LMEMBER_FREE, LMEMBER_AVAILABLE, LMEMBER_BUSY,
                          LMEMBER_PENDING, LMEMBER_LEASED };
@@ -34,8 +37,8 @@ struct loom_pool_result {
     bool more;
 };
 // Pin the internal storage ledger before the owner allocates/charges it.
-_Static_assert(sizeof(struct loom_pool_cell) == 80, "pool cell ledger");
-_Static_assert(sizeof(struct loom_pool_bank) == 5128, "pool bank ledger");
+_Static_assert(sizeof(struct loom_pool_cell) == 88, "pool cell ledger");
+_Static_assert(sizeof(struct loom_pool_bank) == 5640, "pool bank ledger");
 _Static_assert(sizeof(struct loom_pool) == 32, "pool descriptor ledger");
 _Static_assert(sizeof(struct loom_pool_result) == 48, "pool result ledger");
 // All storage is zero-initialized once by its owning ring/slot allocator.

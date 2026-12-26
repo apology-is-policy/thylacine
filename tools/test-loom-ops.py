@@ -21,6 +21,7 @@ MUTANTS=[
  ('spare-lost','    if (spare) loom_op_put_locked(l, spare);\n','','ops of'),
  ('reap-loses','            loom_op_put_locked(l, op);\n        }\n        room','        }\n        room','ops of'),
  ('pin-twice','            *pp = op->next;\n','            *pp = op->next; if (n && n % 7 == 0) pins[n - 1].fid2 = op->pinned;\n','references left'),
+ ('claim-of-another','loom_drop_pin_settling(l, pins[i].buf, pins[i].hold)','loom_drop_pin_settling(l, pins[i].buf, pins[0].hold)','without its own claim'),
  ('stream-gives-back','            if (!op->terminal) {','            if (!op->terminal && !op->rearm) {','stuck'),
  ('says-terminal','        room = l->op_free != NULL;\n','        room = n != 0;\n','with room for it'),
  ('no-reap','            if (loom_reap_terminal(l)) goto again;\n','            if (0) goto again;\n','with room for it'),

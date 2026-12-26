@@ -6,7 +6,7 @@ title: "poll — one thread waiting on N readiness sources"
 code: ["kernel/poll.c", "kernel/include/thylacine/poll.h", "kernel/test/test_poll.c"]
 audit: hard
 guarded-by: [inv-i9]
-validated-by: [spec-poll, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
+validated-by: [spec-poll, spec-poll-due, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
 locks: [lock-poll-list, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
 updated: 2026-12-26
@@ -32,6 +32,30 @@ under the process table lock begin at its release, walks reached under a 9P
 client's lock are deferred past it (Concurrency below).
 
 ## Contract
+
+- **Memory accounts** (MM-3a): `KOBJ_ACCOUNT` and `KOBJ_ACCOUNT_WATCH` go to `account_poll`, each with its own reader, POLLIN while the account's generation is not the
+  one last read through the handle, and that read 10 ms old: before that it names the time as due ([[sub-kernel-accounts]]). All of them share one static hook list, walked by a kernel
+  thread at most once in 10 ms, so a wake is often another account's and the pass finds nothing.
+- **Interrupt handles** (2026-12-25, `dec-2026-12-25-pollable-waits`): `KOBJ_IRQ` goes to
+  `kobj_irq_poll`, with `RIGHT_SIGNAL` or POLLNVAL. Its list is walked by an interrupt handler, so it
+  takes one call's hook: `poll_waiter_list_register_sole` lists `pw` only on an empty list, answers
+  true for a second hook of the same call (the Rendez names the call) and false for another call's,
+  which `kobj_irq_poll` reports as POLLERR. One hook is less than a batch, so that walk never parks a
+  bookmark. No other list is walked by a handler.
+- **Readiness that falls due** (same decision): a `.poll` that finds a time instead of an event calls
+  `poll_waiter_due(pw, ns)`. The park ends at the earliest of the due times of the pass
+  (`poll_park.due_ns`), the retry timer and the call's deadline. Its end is a wake like the retry
+  timer's: the next pass samples, and only the clock says that the call timed out. The hooks of a
+  call share one `struct poll_park`, its rendez and that first time, and none keeps a time of its own:
+  64 hooks stand in a frame of the deepest call chain, and 8 bytes in each were 512 of 16,384. A pass
+  starts without a time, so one that no longer holds bounds no later park. The contract on the
+  object: name the time only while it is ahead and the object is not ready, and walk the list when it
+  moves EARLIER. A later time (a renewed seat deadline, a PCI ticket put back for a retry) or none
+  owes no walk: the park ends at the old time, for nothing, and the next pass names the new one.
+  `/dev/seat` and a PCI interrupt endpoint use it ([[spec-poll-due]]). Tests:
+  `poll.the_first_due_time_ends_the_park` (three times, one that moves) and
+  `poll.a_due_time_beside_the_deadline` (a later one, and a call without a deadline); their times
+  count from the asking that names them, so a CPU that stands still leaves no asking out.
 
 - `sys_poll_for_proc(p, kfds, nfds, timeout_ms)` → count of pollfds
   with `revents != 0`, or -1 (bad args). `timeout_ms < 0` blocks
@@ -70,6 +94,10 @@ client's lock are deferred past it (Concurrency below).
   Timeout 0 never sleeps; like a lapsed deadline it asks for the note
   last, so a pending one is `-EINTR`. The callers return a negative result
   before writing anything back.
+- `poll_readable(sp)` (2026-12-25) is the same loop for one file, inside a read of a terminal
+  ([[sub-kernel-ninep-dev9p]]): until `sp` may be read, hangs up or fails. It ends with 0 as well when a job stop of the
+  caller's Proc has ended (`Thread.job_continued`). The loop is `poll_run`, and its caller gives it the slots of the
+  frame: 64 for a poll, one here, for a read stands on more stack than a poll does.
 - `sys_poll_for_proc_spoors(p, kfds, nfds, timeout_ms, pre)` (NP-5,
   2026-09-29) is the same poll over entries the caller has already resolved:
   where `pre[i]` is non-NULL, `poll_resolve_one` builds the Spoor Handle
@@ -89,8 +117,9 @@ client's lock are deferred past it (Concurrency below).
   an entry named twice counts twice.
 - What a call keeps for an entry is a `struct poll_slot` (its waiter, the
   snapshot; `slot_of`) and the held reference (`held_of`). For the first
-  `POLL_FEW_NFDS` = 64 the slots stand on the frame of `poll_pass` and the
-  references on that of its caller; for the others both stand in single pages, 46
+  `POLL_FEW_NFDS` = 64 the slots stand on the frame of `pass_few` and the
+  references on that of its caller (`pass_one` and one of each for the wait of a
+  terminal's reader, `poll_readable`); for the others both stand in single pages, 46
   a page, which one page more names. The frame
   bound is what the stack allows: 88 bytes an entry, so 1024 of them would walk
   through a 16 KiB kernel stack into its guard. Two frames and not one, because the
@@ -120,7 +149,7 @@ client's lock are deferred past it (Concurrency below).
   `POLLNVAL`, never always-ready (a buggy caller must not spin on fake
   readiness); `KOBJ_SRV` dispatches through `srv_handle_poll` (magic
   discriminates listener vs connection); every other kobj kind ⇒
-  `POLLNVAL`, `KOBJ_ACCOUNT` among them until MM-3 gives it pressure to report. No `RIGHT_READ`/`RIGHT_WRITE` gate — polling asks about
+  `POLLNVAL`. No `RIGHT_READ`/`RIGHT_WRITE` gate — polling asks about
   readiness, not access, and POSIX permits polling a write-only fd.
 - The `Dev.poll` vtable op: `dev->poll(spoor, events, pw)` returns
   current revents and, iff `pw != NULL`, registers it — **atomically
@@ -471,8 +500,9 @@ number: every snapshot is sent before the settle waits.
 
 - The end of a pass keeps its order: snapshots released → unregister →
   scribble → the frame popped → put. Each inversion is a distinct UAF/extinction.
-- `poll_pass` and what it calls never drop an object reference, and it is
-  `noinline`: either would put a last close under the slots again.
+- `poll_pass` and what it calls never drop an object reference, and the two frames it
+  runs in, `pass_few` and `pass_one`, are `noinline`: either would put a last close under
+  the slots again.
 - A new registering path must either be reachable from a retained
   handle kind or add its own ref — the inert-listener caveat is the
   worked counterexample.

@@ -459,17 +459,16 @@ void thread_init(void) {
     // kstack_base stays NULL via KP_ZERO. thread_free's free_pages
     // call is gated on kstack_base != NULL.
     //
-    // EEVDF defaults: vd_t = 0 (via KP_ZERO; reserved kthread slot —
-    // P2-Ba sched.c starts g_vd_counter at 1 so kthread keeps its
-    // initial 0 until first sched() advances it). weight = 1 (full
-    // EEVDF weight semantics at P2-Bc). band = SCHED_BAND_NORMAL.
+    // EEVDF defaults: vd_t = 0 (via KP_ZERO), a slice granted at boot; its
+    // first sched() grants the next. weight = 1 (the weighted math is not
+    // built, ARCH 8.2). band = SCHED_BAND_NORMAL.
     g_kthread->magic  = THREAD_MAGIC;
     g_kthread->tid    = 0;
     g_kthread->state  = THREAD_RUNNING;
     g_kthread->proc   = kproc();
     g_kthread->weight = 1;
     g_kthread->band   = SCHED_BAND_NORMAL;
-    g_kthread->slice_remaining = THREAD_DEFAULT_SLICE_TICKS;
+    g_kthread->slice_remaining = THREAD_SLICE_NS;
     g_kthread->on_cpu = true;       // P2-Cf: kthread is the boot CPU's running thread
     // SMP redesign: kthread runs on cpu0's _boot_stack (kstack_base==NULL); it
     // is CPU-pinned so try_steal's new !cpu_pinned gate never migrates it off
@@ -530,7 +529,7 @@ struct Thread *thread_init_per_cpu_idle(unsigned cpu_idx) {
     t->band   = SCHED_BAND_IDLE;          // lowest priority band; only
                                           // runs when nothing else
                                           // is runnable on this CPU.
-    t->slice_remaining = THREAD_DEFAULT_SLICE_TICKS;
+    t->slice_remaining = THREAD_SLICE_NS;
     t->on_cpu = true;                     // P2-Cf: per-CPU idle is
                                           // the executing thread on
                                           // this CPU at sched_init.
@@ -583,7 +582,7 @@ struct Thread *thread_create_bootcpu_idle(void (*entry)(void), void *stack_top) 
     t->band   = SCHED_BAND_IDLE;           // lowest band; runs only when nothing
                                            // else is runnable on cpu0.
     t->cpu_pinned = true;                  // unstealable (ARCH 8.4.2)
-    t->slice_remaining = THREAD_DEFAULT_SLICE_TICKS;
+    t->slice_remaining = THREAD_SLICE_NS;
 
     // First-switch-in ctx: cpu_switch_context's `ret` lands at thread_trampoline,
     // which releases the run-tree lock + unmasks IRQs + `blr`s entry. Same layout
@@ -613,9 +612,9 @@ static void thread_pool_return(u32 pool, struct MemoryAccount *sponsor) {
 // A new thread of `proc` whose kernel memory `payer` is charged for, with the
 // fields every create shares set: the tid, the pool charge, the slot and the
 // stack, in that order, each undone if a later one fails. NULL when the id
-// space is spent, the pool refuses `payer`, or memory is short. kproc pays
-// nothing (its threads are the reserve's); an exempt payer is counted, never
-// refused, as in alloc_user_pages.
+// space is spent, a limit on `payer`'s account or the pool refuses, or memory is
+// short. kproc pays nothing (its threads are the reserve's); the pool counts an
+// exempt payer and never refuses it, as in alloc_user_pages.
 static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
     // The tid first: a spent id space refuses before anything is allocated
     // (one a later failure burns is skipped, never reused).
@@ -623,15 +622,18 @@ static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
     if (tid < 0) return NULL;
 
     u32 pool = (payer == kproc()) ? 0u : THREAD_POOL_PAGES;
-    if (pool && !capacity_charge(pool, proc_resource_exempt(payer))) return NULL;
     struct MemoryAccount *sponsor = pool ? payer->account : NULL;
-    if (sponsor) {
-        account_ref(sponsor);
-        account_charge(sponsor, CLASS_META, pool);
+    if (!account_admit(sponsor, CLASS_META, pool)) return NULL;
+    if (pool && !capacity_charge(pool, proc_resource_exempt(payer))) {
+        account_refund(sponsor, CLASS_META, pool);
+        account_refused(sponsor);
+        return NULL;
     }
+    if (sponsor) account_ref(sponsor);
 
     struct Thread *t = kmem_cache_alloc(g_thread_cache, KP_ZERO);
     if (!t) {
+        account_refused(sponsor);
         thread_pool_return(pool, sponsor);
         return NULL;
     }
@@ -640,16 +642,15 @@ static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
     void *kalloc_base = kstack_alloc();
     if (!kalloc_base) {
         kmem_cache_free(g_thread_cache, t);
+        account_refused(sponsor);
         thread_pool_return(pool, sponsor);
         return NULL;
     }
 
     // KP_ZERO leaves every field 0/NULL; only the non-zero-default
     // values get explicit setters. EEVDF defaults: weight=1, band=
-    // NORMAL, vd_t=0 (caller can ready() to insert into run tree;
-    // ready picks up the current vd_t — fresh threads at vd_t=0 sort
-    // ahead of long-running threads whose vd_t has advanced via
-    // sched() yields).
+    // NORMAL. vd_t stays 0: the ready() that first queues the thread
+    // grants its slice, behind the threads that already wait.
     t->magic       = THREAD_MAGIC;
     t->tid         = tid;
     t->state       = THREAD_RUNNABLE;
@@ -658,7 +659,7 @@ static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
     t->kstack_size = THREAD_KSTACK_TOTAL_SIZE;
     t->weight      = 1;
     t->band        = SCHED_BAND_NORMAL;
-    t->slice_remaining = THREAD_DEFAULT_SLICE_TICKS;
+    t->slice_remaining = THREAD_SLICE_NS;
     t->pool_pages  = (u8)pool;
     t->pool_sponsor = sponsor;
     return t;

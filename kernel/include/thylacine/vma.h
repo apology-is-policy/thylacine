@@ -22,6 +22,7 @@
 
 struct Proc;
 struct Burrow;
+struct retain_hold;
 struct AddrSpace;   // LINEAGE L-1/L-2: the *_in forms address by address space
 struct Thread;
 
@@ -146,12 +147,15 @@ struct Stake {
                             // its leaves are not. Never taken back while the space lives.
 };
 
-// The descriptor of such a mapping. vma_alloc chooses the descriptor by the Burrow, whose
-// type, record and futex_id are fixed before anything can map it; an ordinary mapping
-// keeps to one cache line.
+// The descriptor of such a mapping, and of one with a claim (retain.h), which can keep
+// memory alive that its space's page count does not pay for: a shared-in object or the
+// Proc's own DMA buffer. vma_alloc chooses the descriptor by the Burrow, whose type, record
+// and futex_id are fixed before anything can map it, and whose claim is taken before the
+// mapping that has it is made; an ordinary mapping keeps to one cache line.
 struct StakeVma {
-    struct Vma    v;
-    struct Stake *stake;
+    struct Vma          v;
+    struct Stake       *stake;      // NULL for a kind that has none
+    struct retain_hold *hold;       // shared by the pieces of one mapping; NULL for no claim
 };
 
 // The descriptor of a mapping whose Burrow names its futexes (Burrow.futex_id): the
@@ -163,6 +167,16 @@ struct KeyedVma {
     struct KeyedVma *knext;
     struct KeyedVma *kprev;
 };
+
+// What removing mappings leaves to be done once as->lock is dropped: the Burrows that lost
+// their last one, whose free may sleep, and the claims that ended with them. A removal adds
+// to it; whoever began it empty calls vma_dead_finish.
+struct vma_dead {
+    struct Burrow      *burrows;    // by deferred_free_next
+    struct retain_hold *owed;
+};
+// No lock held. The pages go before the account that paid for them stops.
+void vma_dead_finish(struct vma_dead *dead);
 
 // What `v` was counted for against its space's shared-in limit, and so what its
 // teardown gives back: 0 unless VMA_FLAG_SHARED_IN. The mapping's length, but a
@@ -232,17 +246,13 @@ struct Vma *vma_alloc_guard(u64 vaddr_start, u64 vaddr_end);
 // + next/prev != NULL detection).
 void vma_free(struct Vma *v);
 
-// vma_free, additionally reporting whether releasing this mapping was the drop
-// that freed the Burrow's pages (#130 -- see burrow_unref_freed). False for a
-// VMA with no Burrow.
-bool vma_free_freed(struct Vma *v);
-
 // D-3c F1: vma_free that DEFERS the Burrow free. Frees the Vma struct and drops
-// the mapping ref, but returns the Burrow still owing a free (or NULL) instead
-// of freeing it inline -- so a caller holding as->lock can free it AFTER the
-// unlock (the FILE arm's spoor_clunk may sleep). *out_freed reports the same
-// event vma_free_freed's bool does. See burrow_free_deferred + deferred_free_next.
-struct Burrow *vma_free_deferred(struct Vma *v, bool *out_freed);
+// the mapping ref, but leaves the Burrow's own free in *dead instead of doing it
+// inline -- so a caller holding as->lock can do it AFTER the unlock (the FILE
+// arm's spoor_clunk may sleep) -- and the mapping's claim beside it. Answers whether
+// this mapping was the Burrow's last reference. A mapping with a claim of its own is
+// freed only by this.
+bool vma_free_deferred(struct Vma *v, struct vma_dead *dead);
 
 
 #ifdef KERNEL_TESTS
@@ -356,21 +366,20 @@ void vma_drain(struct Proc *p);
 //          for the piece
 // `payer` opts in to refunding eager charges (each record is matched against
 // `as`, the space refunded); NULL settles none (an eager region freed then
-// stays charged -- the safe direction). `*out_dead`
-// (mandatory; written on every path) receives the chain (deferred_free_next) of
-// Burrows whose last mapping went, for the caller to hand to
-// burrow_free_deferred AFTER the unlock (a FILE Burrow's free may sleep).
+// stays charged -- the safe direction). What the removal leaves to do is added to
+// `*dead` (mandatory), for the caller to finish AFTER the unlock (a FILE Burrow's
+// free may sleep).
 //
 // CALLER MUST HOLD as->lock. The whole release is in that hold, so this form is for a
 // range the caller knows to be short; a program's own range goes through vma_unmap_in.
 int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                         u64 vaddr, u64 length, u32 extra_vmas,
-                        struct Burrow **out_dead);
+                        struct vma_dead *dead);
 
 // What an unmap took from its addresses and has still to give back. It lives with the
 // call, which does not return before burrow_gone_end has emptied it.
 struct vma_gone {
-    struct Burrow   *dead;      // whose last mapping went: burrow_free_deferred
+    struct vma_dead  dead;      // of the mappings that are gone; while `linked`, under as->lock
     struct Vma      *leaving;   // mappings in no list of the space, linked by `next`
     struct vma_gone *next;      // AddrSpace.leaving
     u64              tables;    // from here to tables_end empty tables are still linked
@@ -400,8 +409,8 @@ int vma_unmap_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                  u64 vaddr, u64 length, struct vma_gone *out);
 
 // Releases SCHED_LOOP_STRIDE pages of what is leaving, a mapping with none counting for
-// one. False when nothing is left. Caller holds as->lock, and frees *dead after it.
-bool vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct Burrow **dead);
+// one. Any call may, under as->lock; what is dead then is in gone->dead, for the unmap's own.
+void vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone);
 
 // DISTRO D-3b / B-1a': place a mapping at a CHOSEN address over whatever is
 // there. The MAP_FIXED primitive: musl's map_library reserves a whole-span
@@ -417,13 +426,13 @@ bool vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct Bu
 //
 // Returns 0 or the detach's -T_E_* (a NULL `nb` is INVAL; W+X and W-without-R
 // are refused by vma_alloc as NOMEM, so I-12 needs no separate gate here).
-// `*out_free` (mandatory; written on every path) receives the dead-Burrow chain
-// for burrow_free_deferred AFTER the unlock. CALLER MUST HOLD as->lock --
-// burrow_map_fixed is the wrapper callers outside vma.c use.
+// `*dead` (mandatory) is added to, for vma_dead_finish AFTER the unlock. CALLER
+// MUST HOLD as->lock. The whole release is in that hold, so this form is for a range
+// known to be short; burrow_map_fixed goes through the next.
 int vma_replace_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                          u64 vaddr, u64 length,
                          struct Burrow *nb, u32 prot, u64 nb_offset,
-                         struct Burrow **out_free);
+                         struct vma_dead *dead);
 
 // The same over a range of any length (vma_unmap_in): what was there may be leaving still
 // when the new mapping stands.
@@ -453,6 +462,12 @@ int         vma_insert_in(struct AddrSpace *as, bool exempt, struct Vma *v);
 int         vma_insert_after_in(struct AddrSpace *as, bool exempt, struct Vma *v,
                                 struct Vma *prev);
 void        vma_remove_in(struct AddrSpace *as, struct Vma *v);
+
+// The mapping of `b` that starts at vaddr, just made in this hold of as->lock, keeps `h`, the
+// caller's claim on b (NULL: b costs nothing), taken before the mapping was made. What is
+// left of the claim when the mapping is removed is in the removal's vma_dead.
+void        vma_retain_in(struct AddrSpace *as, u64 vaddr, const struct Burrow *b,
+                          struct retain_hold *h);
 #ifdef KERNEL_TESTS
 // Every list node an insert's walk visits (vma_insert_in; the cursor form walks
 // none), counted only on the owner thread, so no other Proc's insert moves it.

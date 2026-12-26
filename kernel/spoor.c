@@ -10,6 +10,7 @@
 #include <thylacine/extinction.h>
 #include <thylacine/path.h>     // #66: the per-Spoor namespace-name Path (I-33)
 #include <thylacine/spinlock.h>
+#include <thylacine/retain.h>
 #include <thylacine/spoor.h>
 #include <thylacine/types.h>
 #include <atomic_lse.h>   // t_atomic_fetch_{add,sub}_acqrel_int (W1.5 LSE-patchable refcount)
@@ -136,6 +137,7 @@ void spoor_union_left(struct Spoor *c) {
 void union_snap_free(struct union_snap *snap) {
     if (!snap) return;
     union_list_unref(snap->list);
+    retain_object_gone(&snap->retain);
     if (snap->self)  spoor_clunk(snap->self);
     if (snap->point) spoor_clunk(snap->point);   // UM-8c (F5): the retained point
     kfree(snap);

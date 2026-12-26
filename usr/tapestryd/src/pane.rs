@@ -607,6 +607,43 @@ pub fn overlay_plan(r: Rect, fx: Option<&MenuEffects>, card: Rect, disp_w: u32, 
     })
 }
 
+/// The widest margin a blur reads above and below a band, both together.
+const SAVE_MARGIN: u32 = 2 * cartoon::GLOW_RADIUS_MAX;
+/// The save scratch is one run of memory, and the kernel's own largest block is
+/// this: a larger one may not be had while much is free.
+const SAVE_RUN: u64 = 2 << 20;
+
+/// The most rows a card or an effect may change in one band of an upload on a
+/// display `disp_w` wide: 128, or as many as a save fits one block with.
+pub fn save_rows(disp_w: u32) -> u32 {
+    let rows = SAVE_RUN / (disp_w.max(1) as u64 * 4);
+    rows.saturating_sub(SAVE_MARGIN as u64).clamp(8, 128) as u32
+}
+
+/// What one band's save needs at most on a display `disp_w` wide, in bytes.
+pub fn save_scratch_bytes(disp_w: u32) -> u64 {
+    disp_w as u64 * 4 * (save_rows(disp_w) + SAVE_MARGIN) as u64
+}
+
+/// `r` in bands from the top down, with at most `rows` rows of `touch` in
+/// each. `touch` is the `OverlayPlan`'s for `r`; each band has a plan of its
+/// own, and laid on one after the other they show what `r` would as a whole.
+pub fn overlay_bands(r: Rect, touch: Rect, rows: u32) -> impl Iterator<Item = Rect> {
+    let end = r.y + r.h;
+    let last = touch.y + touch.h;
+    let mut y = r.y;
+    core::iter::from_fn(move || {
+        if y >= end {
+            return None;
+        }
+        let cut = y.max(touch.y) + rows;
+        let next = if cut < last { cut } else { end };
+        let band = Rect { x: r.x, y, w: r.w, h: next - y };
+        y = next;
+        Some(band)
+    })
+}
+
 pub fn admit_rail(r: &RailReq) -> StatusAdmit {
     if !r.instrument
         || r.rail_h == 0
@@ -4496,6 +4533,138 @@ mod tests {
             }
         }
         assert!(checked > 100_000, "the comparison ran: {}", checked);
+    }
+
+    /// An upload's bands are the upload, each row once and in order, and none
+    /// has more rows to save than the scratch holds: at every width a mode may
+    /// have, for both cards at every scale, wherever the upload begins.
+    #[test]
+    fn the_bands_of_an_upload_are_all_of_it_and_fit_the_scratch() {
+        let mut many = 0;
+        for (dw, dh) in [(320u32, 200u32), (1280, 800), (2560, 1664), (3840, 2160)] {
+            let card = Rect { x: dw / 4, y: dh / 4, w: dw / 2, h: dh / 2 };
+            for (class, pct, radius) in [
+                (MenuClass::Menu, 100, None),
+                (MenuClass::Menu, 400, None),
+                (MenuClass::Dialog, 100, None),
+                (MenuClass::Dialog, 100, Some(1000)),
+            ] {
+                let mut fx = menu_effects(card, class, true, pct, dw, dh);
+                if let (Some(b), Some(radius)) = (fx.as_mut().and_then(|e| e.backdrop.as_mut()), radius) {
+                    b.radius = radius;
+                }
+                for (y, h) in [(0, dh), (1, dh - 1), (dh / 4 - 1, 2), (dh / 2, 1), (dh / 3, dh / 3), (dh - 1, 1)] {
+                    let r = Rect { x: 0, y, w: dw, h };
+                    let touch = overlay_plan(r, fx.as_ref(), card, dw, dh).map_or(Rect::ZERO, |p| p.touch);
+                    let (mut next, mut bands, mut touched) = (r.y, 0, 0);
+                    for b in overlay_bands(r, touch, save_rows(dw)) {
+                        assert_eq!((b.x, b.y, b.w), (r.x, next, r.w), "{:?} {} {:?}", class, pct, r);
+                        assert!(b.h > 0);
+                        next += b.h;
+                        bands += 1;
+                        if let Some(p) = overlay_plan(b, fx.as_ref(), card, dw, dh) {
+                            touched += p.touch.h;
+                            let need = p.save.w as u64 * p.save.h as u64 * 4;
+                            assert!(need <= save_scratch_bytes(dw), "{:?} {} {:?}: {} bytes", class, pct, b, need);
+                        }
+                    }
+                    assert_eq!(next, r.y + r.h, "to the last row");
+                    assert_eq!(touched, touch.h, "what the card can change, once");
+                    assert_eq!(bands, touch.h.div_ceil(save_rows(dw)).max(1), "no more bands than needed");
+                    many += u32::from(bands > 1);
+                }
+            }
+        }
+        assert!(many > 10, "uploads of several bands: {}", many);
+        // An upload no card meets is one.
+        let r = Rect { x: 5, y: 7, w: 30, h: 2000 };
+        assert_eq!(overlay_bands(r, Rect::ZERO, 128).collect::<Vec<_>>(), [r]);
+        // One whose touched rows end with a band has none after it.
+        let two = Rect { x: 0, y: 10, w: 30, h: 2 * 128 };
+        assert_eq!(overlay_bands(r, two, 128).count(), 2);
+    }
+
+    /// The scratch is one run of memory at every width a display may have, and
+    /// up to 2730 pixels a band has all its 128 rows.
+    #[test]
+    fn the_scratch_is_one_block_at_any_width() {
+        for w in 1..=7000u32 {
+            assert!(save_scratch_bytes(w) <= SAVE_RUN, "{w}");
+            assert!((8..=128).contains(&save_rows(w)), "{w}");
+        }
+        assert_eq!([1280, 2560, 2730, 2731, 3840].map(save_rows), [128, 128, 128, 127, 72]);
+        assert_eq!(save_rows(u32::MAX), 8);
+        assert_eq!(save_rows(0), 128);
+    }
+
+    /// The bands laid on, carried and taken off one after the other show what
+    /// the upload would as a whole. `an_upload_shows_exactly_the_whole_display_overlay`
+    /// is the same claim for one band.
+    #[test]
+    fn an_upload_in_bands_shows_what_it_would_whole() {
+        let (w, h) = (96usize, 64usize);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let atlas = cartoon::AtlasStore { gen: 0, pages: Vec::new(), glyphs: Vec::new() };
+        let blobs = cartoon::BlobStore::new();
+        let card = Rect { x: 30, y: 20, w: 24, h: 16 };
+        let scene: Vec<u32> = (0..w * h).map(|_| rnd() as u32 | 0xFF00_0000).collect();
+        let mut several = 0;
+        for class in [MenuClass::Menu, MenuClass::Dialog] {
+            let fx = menu_effects(card, class, true, 200, w as u32, h as u32).unwrap();
+            let (blur, blend) = effect_cartoons(&fx);
+            // One upload of `q`: what the display gets of it, the buffer as before.
+            let send = |buf: &mut Vec<u32>, display: &mut Vec<u32>, q: Rect| {
+                let clean = buf.clone();
+                let p = overlay_plan(q, Some(&fx), card, w as u32, h as u32);
+                if let Some(p) = p {
+                    let clip = |r: Rect| {
+                        Some(cartoon::ClipRect { x0: r.x as i32, y0: r.y as i32, x1: (r.x + r.w) as i32, y1: (r.y + r.h) as i32 })
+                    };
+                    cartoon::execute(&blur, &atlas, &blobs, buf, w, clip(p.save));
+                    cartoon::execute(&blend, &atlas, &blobs, buf, w, clip(p.touch));
+                    let c = q.intersect(card);
+                    for y in c.y..c.y + c.h {
+                        for x in c.x..c.x + c.w {
+                            buf[y as usize * w + x as usize] = 0xFF00_0000 | (y << 8) | x;
+                        }
+                    }
+                }
+                for y in q.y..q.y + q.h {
+                    for x in q.x..q.x + q.w {
+                        display[y as usize * w + x as usize] = buf[y as usize * w + x as usize];
+                    }
+                }
+                if let Some(s) = p.map(|p| p.save) {
+                    for y in s.y..s.y + s.h {
+                        for x in s.x..s.x + s.w {
+                            buf[y as usize * w + x as usize] = clean[y as usize * w + x as usize];
+                        }
+                    }
+                }
+            };
+            for _ in 0..60 {
+                let (x, y) = ((rnd() % 90) as u32, (rnd() % 60) as u32);
+                let r = Rect { x, y, w: (rnd() % (96 - x as u64)) as u32 + 1, h: (rnd() % (64 - y as u64)) as u32 + 1 };
+                let touch = overlay_plan(r, Some(&fx), card, w as u32, h as u32).map_or(Rect::ZERO, |p| p.touch);
+                let (mut buf, mut whole) = (scene.clone(), alloc::vec![0u32; w * h]);
+                send(&mut buf, &mut whole, r);
+                for rows in [1, 5, 16] {
+                    let mut banded = alloc::vec![0u32; w * h];
+                    let bands: Vec<Rect> = overlay_bands(r, touch, rows).collect();
+                    several += usize::from(bands.len() > 1);
+                    bands.into_iter().for_each(|b| send(&mut buf, &mut banded, b));
+                    assert!(banded == whole, "{:?} {:?} in bands of {}", class, r, rows);
+                    assert!(buf == scene, "the buffer is the scene again");
+                }
+            }
+        }
+        assert!(several > 200, "uploads of several bands: {}", several);
     }
 
     /// A dragged rule under Instrument at 100 %: section 10's literal, its

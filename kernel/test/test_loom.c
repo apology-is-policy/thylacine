@@ -32,9 +32,11 @@
 #include <thylacine/exec.h>
 #include <thylacine/handle.h>
 #include <thylacine/image.h>   // image_cache_evict_idle_for_test: the pool measured quiet
+#include <thylacine/memaccount.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
+#include <thylacine/retain.h>
 #include <thylacine/sched.h>   // sched() -- cooperative yield to the SQPOLL kthread
 #include <thylacine/spoor.h>   // Spoor.ref -- the register rollback observation
 #include <thylacine/thread.h>  // THREAD_SLEEPING -- the F2 park observation
@@ -46,6 +48,8 @@
 static struct Proc *test_proc_make(void) {
     return proc_alloc();
 }
+
+static u64 kept(const struct MemoryAccount *a) { return account_used(a, CLASS_RETAIN); }
 
 static void test_proc_drop(struct Proc *p) {
     if (!p) return;
@@ -425,7 +429,7 @@ static const char *loom_private_buffers_fixture(void) {
              "ring backing refused without retaining a pin");
     PB_CHECK(lp_detach_settling(p,ring_va,ring_size), "self-ring test mapping detached");
     ring_va = 0;
-    struct loom_pool_extent extent = {b,0,64};
+    struct loom_pool_extent extent = {.backing=b,.length=64};
     spin_lock(&l->lock);
     rc = loom_service_pool_prepare(l->service_slots,l->service_pools,&extent,1,&pool);
     spin_unlock(&l->lock);
@@ -508,12 +512,15 @@ static const char *loom_private_pool_pins_fixture(void) {
     struct Loom *l = NULL;
     struct loom_service_ref pool = {0}, again = {0};
     u64 goal = lp_settled(), va = 0;
+    struct test_retained was = test_retained_now();
+    struct MemoryAccount *mine = account_child(account_root());
     u32 baseline = 0;
     struct loom_service_pool_create in;
     for (u32 i = 0; i < sizeof(in); ++i) ((u8 *)&in)[i] = 0;
     in.size = sizeof(in); in.version = 1; in.count = 2;
 #define PP_CHECK(c,msg) do { if (!(c)) { error = msg; goto done; } } while (0)
-    PP_CHECK(p, "pool pin creator allocated");
+    PP_CHECK(p && mine, "pool pin creator allocated");
+    test_proc_adopt(p,mine);
     baseline = p->as->page_count;
     l = loom_create_private(p,2,2,true);
     if (l) goal++;
@@ -536,6 +543,10 @@ static const char *loom_private_pool_pins_fixture(void) {
     in.members[1].offset = 64;
     PP_CHECK(!loom_private_pool_prepare(l,p,&in,&pool) &&
              burrow_handle_count(b)==handles+4,"disjoint members acquire independent pins");
+    PP_CHECK(kept(mine)==1u && l->reg_buf[0].hold &&
+             l->service_pools->bank.cells[0].extent.hold==l->reg_buf[0].hold &&
+             l->service_pools->bank.cells[1].extent.hold==l->reg_buf[1].hold,
+             "a member shares its table entry's claim");
     struct loom_pool_cell *c = &l->service_pools->bank.cells[0];
     PP_CHECK(c->extent.backing==b && c->extent.offset==192 && c->extent.length==64,
              "canonical offset includes registered slice offset");
@@ -578,6 +589,7 @@ static const char *loom_private_pool_pins_fixture(void) {
     PP_CHECK(!loom_private_register_buffers(l,p,NULL,0) &&
              burrow_total_destroyed()==destroyed+1 && p->as->page_count==owner_pages,
              "final table pins free and refund backing exactly once");
+    PP_CHECK(kept(mine)==0u,"and give back the claims, members' and all");
     attached=sys_burrow_attach_for_proc(p,PAGE_SIZE);
     PP_CHECK(attached>0,"close-race backing attached");va=(u64)attached;
     buffers[0]=(struct loom_buf_reg){va,PAGE_SIZE};
@@ -602,6 +614,8 @@ done:
     if (p && !error && (p->as->page_count!=baseline || p->as->private_rings))
         error="private pool pin retirement refunds creator";
     if (p) test_proc_drop(p);
+    if (mine) account_unref(mine);
+    if (!error && !test_retained_same(&was)) error="private pool pins left a claim";
 #undef PP_CHECK
     return error;
 }
@@ -616,8 +630,11 @@ static const char *loom_private_fixed_fixture(void) {
     in.size=sizeof(in);in.version=1;in.count=1;
     u64 goal=lp_settled(), va=0;
     u32 baseline=0;
+    struct test_retained was = test_retained_now();
+    struct MemoryAccount *mine = account_child(account_root());
 #define FX_CHECK(c,msg) do { if (!(c)) { error=msg; goto done; } } while (0)
-    FX_CHECK(p,"fixed creator allocated");baseline=p->as->page_count;
+    FX_CHECK(p && mine,"fixed creator allocated");baseline=p->as->page_count;
+    test_proc_adopt(p,mine);
     l=loom_create_private(p,2,2,true);if(l)goal++;
     FX_CHECK(l,"fixed owner allocated");
     u32 owner_pages=p->as->page_count;
@@ -651,8 +668,10 @@ static const char *loom_private_fixed_fixture(void) {
     FX_CHECK(!sys_burrow_detach_for_proc(p,va,PAGE_SIZE),"fixed backing unmapped");va=0;
     FX_CHECK(p->as->page_count==owner_pages+burrow_backing_pages(PAGE_SIZE),
              "fixed pins retain unmapped backing charge");
+    FX_CHECK(kept(mine)==1u,"a fixed pin keeps the claim its table entry gave up");
     FX_CHECK(!loom_private_fixed_release(l,&first) && l->refcount==2 &&
              l->service_fixed_count==1,"first release drops one ring and backing pin");
+    FX_CHECK(kept(mine)==1u,"and the other pin still pays");
     FX_CHECK(loom_private_fixed_release(l,&first)==-T_E_NOENT && l->refcount==2,
              "double release changes no ownership");
     loom_exec_latch(l);
@@ -665,6 +684,7 @@ static const char *loom_private_fixed_fixture(void) {
     FX_CHECK(second.owner==borrowed && borrowed->refcount==1,
              "fixed borrower retains owner after handle drop");
     FX_CHECK(!loom_private_fixed_release(borrowed,&second),"final fixed release after close");
+    FX_CHECK(kept(mine)==0u,"the last pin gives the claim back");
 done:
     if (first.owner) (void)loom_private_fixed_release(first.owner,&first);
     if (second.owner) (void)loom_private_fixed_release(second.owner,&second);
@@ -676,6 +696,8 @@ done:
     if (p && !error && (p->as->page_count!=baseline || p->as->private_rings))
         error="fixed retirement refunds exact image";
     if (p) test_proc_drop(p);
+    if (mine) account_unref(mine);
+    if (!error && !test_retained_same(&was)) error="fixed pins left a claim";
 #undef FX_CHECK
     return error;
 }
@@ -1741,9 +1763,10 @@ void test_loom_admission_counts_admitting(void) {
     TEST_EXPECT_EQ(n1, 1, "one consume fits beside three admitting siblings");
     TEST_EXPECT_EQ((u64)h->overflow, (u64)0, "no completion dropped");
     spin_lock(&l->lock);
-    TEST_EXPECT_EQ((u64)l->admitting, (u64)3, "this driver returned its own reservation");
+    u32 still = l->admitting;
     l->admitting = 0;                                 // the siblings' dispositions land
     spin_unlock(&l->lock);
+    TEST_EXPECT_EQ((u64)still, (u64)3, "this driver returned its own reservation");
 
     __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
     int n2 = loom_enter(l, 4, 0, LOOM_ENTER_NONBLOCK);
@@ -2500,8 +2523,9 @@ void test_loom_regbuf_foreign_charge_not_refunded(void) {
     // below 4 GiB is unreachable to the detach half of this test.
     const u64 uva = 0x140000000ull;
     spin_lock(&user->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(user, v, uva, VMA_PROT_RW), 0, "share into the user");
+    int shared = burrow_share_into(user, v, uva, VMA_PROT_RW);
     spin_unlock(&user->as->lock);
+    TEST_EXPECT_EQ(shared, 0, "share into the user");
     TEST_EXPECT_EQ((u64)__atomic_load_n(&user->as->page_count, __ATOMIC_ACQUIRE),
                    (u64)ubase, "a share does not charge the user's page_count");
 
@@ -2537,6 +2561,93 @@ void test_loom_regbuf_foreign_charge_not_refunded(void) {
     TEST_EXPECT_EQ(handle_close(user, loom_fd), 0, "close the loom fd");
     test_proc_drop(user);
     test_proc_drop(payer);
+}
+
+// What a registered buffer costs the account that can keep it alive, which need not be the
+// one that made it: SHARED-MEMORY-ACCOUNTING.md section 16.
+// Two slices of one shared-in region, its maker gone and its mapping too: the table alone
+// keeps it, and is charged for the whole of it, once. `priv` runs it on a private ring.
+static u64 burrows_live(void) { return burrow_total_created() - burrow_total_destroyed(); }
+static const char *loom_buffer_retention(bool priv) {
+    const char *error = NULL;
+    struct test_retained was = test_retained_now();
+    struct MemoryAccount *mine = account_child(account_root()), *theirs = account_child(account_root());
+    struct Proc *p = test_proc_make(), *maker = test_proc_make();
+    struct Loom *l = NULL;
+    u64 goal = lp_settled();
+    const u64 at = 0x140000000ull, len = 3u * PAGE_SIZE;     // a block of four pages
+    int (*reg)(struct Loom *, struct Proc *, const struct loom_buf_reg *, u32) =
+        priv ? loom_private_register_buffers : loom_register_buffers;
+#define RB(c,msg) do { if (!(c)) { error = msg; goto done; } } while (0)
+    RB(mine && theirs && p && maker, "two Procs and an account for each");
+    test_proc_adopt(p, mine);
+    test_proc_adopt(maker, theirs);
+    l = priv ? loom_create_private(p, 2, 2, true) : loom_create(2, 2, false);
+    if (l && priv) goal++;
+    RB(l, "a ring");
+    s64 va = sys_burrow_attach_for_proc(maker, len);
+    RB(va > 0, "the maker's region");
+    struct Burrow *b = vma_lookup(maker, (u64)va)->burrow;
+    spin_lock(&p->as->lock);
+    int rc = burrow_share_into(p, b, at, VMA_PROT_RW);
+    spin_unlock(&p->as->lock);
+    RB(!rc, "shared in");
+    RB(kept(mine) == 0u && kept(theirs) == 0u, "the fixture's own mapping makes no claim");
+    struct loom_buf_reg two[3] = { { at, 64 }, { at + PAGE_SIZE, 64 }, { at, 0 } };
+    RB(!reg(l, p, two, 2), "two slices registered");
+    RB(kept(mine) == 4u && kept(theirs) == 0u, "the registrant pays for the whole block, once");
+    RB(reg(l, p, two, 3) == -T_E_INVAL && kept(mine) == 4u, "a refused set costs nothing");
+    static const char *const step[] = { "retain_hold", "retain_unit", "retain_member" };
+    for (unsigned i = 0; i < 3; i++) {
+        struct test_retained now = test_retained_now();
+        int pins = burrow_handle_count(b);
+        // The first buffer's claim is granted, so that the second's refusal has one to undo.
+        kmem_cache_test_refuse(step[i], i == 2 ? 2 : 1);
+        rc = reg(l, p, two, 2);
+        RB(kmem_cache_test_refused(), "the allocation meant to be refused was");
+        RB(rc == -T_E_NOMEM && l->n_reg_buf == 2 && l->reg_buf[0].hold, "and the old table stands");
+        RB(burrow_handle_count(b) == pins && kept(mine) == 4u && test_retained_same(&now),
+           "with no pin and no claim left over");
+    }
+    RB(!reg(l, p, two, 2) && kept(mine) == 4u, "registering it again changes nothing");
+    RB(!sys_burrow_detach_for_proc(maker, (u64)va, len) && !sys_burrow_detach_for_proc(p, at, len),
+       "both mappings gone");
+    RB(kept(mine) == 4u, "what the table keeps is still paid for");
+    u64 live = burrows_live();
+    (void)retain_watch_for_test(burrows_live);
+    rc = reg(l, p, two, 0);
+    u64 seen = retain_watch_for_test(NULL);
+    RB(!rc && kept(mine) == 0u, "until the table is cleared");
+    RB(seen == live - 1u, "which frees the memory before its price goes back");
+    va = sys_burrow_attach_for_proc(p, PAGE_SIZE);
+    RB(va > 0, "a page of its own");
+    struct loom_buf_reg own = { (u64)va, PAGE_SIZE };
+    RB(!reg(l, p, &own, 1) && kept(mine) == 1u, "its own memory costs it the same way");
+    if (priv) {                         // and a live pool of it, left for the ring's end
+        static const struct loom_service_pool_create in = {
+            .size = sizeof(in), .version = 1, .count = 1, .members = { { .length = 64 } } };
+        struct loom_service_ref pool = { 0 };
+        RB(!loom_private_pool_prepare(l, p, &in, &pool) && !loom_private_pool_publish(l, pool), "a pool");
+    }
+done:
+    if (l) loom_unref(l);
+    if (!lp_wait(goal) && !error) error = "the private ring did not retire";
+    if (!error && kept(mine) != 0u) error = "the ring's end gives back the rest";
+    if (p) test_proc_drop(p);
+    if (maker) test_proc_drop(maker);
+    if (mine) account_unref(mine);
+    if (theirs) account_unref(theirs);
+    if (!error && !test_retained_same(&was)) error = "a record, a claim or an account is left";
+#undef RB
+    return error;
+}
+void test_loom_buffer_pays_retention(void) {
+    const char *error = loom_buffer_retention(false);
+    TEST_ASSERT(error == NULL, error);
+}
+void test_loom_private_buffer_pays_retention(void) {
+    const char *error = loom_buffer_retention(true);
+    TEST_ASSERT(error == NULL, error);
 }
 
 // LOOM.md 8.5.1 (audit F2): a blocking ENTER must not give up while a sibling
@@ -3234,8 +3345,11 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
     struct loom_cqe *cq=(void *)(l->ring_kva+l->cqe_off);
     u32 pages=creator->as->page_count;
 #define LC(c,m) do { if (!(c)) { error=m; goto done; } } while(0)
-    // Success in both classes; cancellation, timeout and last-owner close.
-    for (u32 mode=0;mode<6;++mode) {
+    // Success in both classes; cancellation; timeout; the ways a server ends the handshake: 4
+    // and 7 refuse, 5 and 8 hang up, 6 goes inside its reply. Last the owner's close, which is
+    // for good: the ring takes no destination after it.
+    for (u32 mode=0;mode<10;++mode) {
+        const bool hungup=mode==5 || mode==8, closes=mode==9;
         LC(!loom_private_node_prepare(l,creator,&reserve,&scope) &&
            !loom_private_node_publish(l,scope),"CONNECT destination reservation");
         if (!mode) {
@@ -3272,21 +3386,25 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
             LC(loom_private_connect_step(p,1001)==1 && !p->abort_reason,
                "CONNECT deadline ends after committed success");
         }
-        if (mode==4) {
+        if (mode>=4 && !closes) {
             // Real Rlerror during version negotiation; ABI maps protocol failure
-            // to EIO while retaining the attempted handshake phase.
-            u8 denied[11]={11,0,0,0,P9_RLERROR,255,255,T_E_ACCES,0,0,0};
-            LC(srvconn_server_send(server,denied,sizeof(denied))==(long)sizeof(denied),
-               "CONNECT stages protocol error");
+            // to EIO while retaining the attempted handshake phase. One that names
+            // ENODEV is a refusal all the same, and only a hang-up is ENODEV.
+            u8 denied[11]={11,0,0,0,P9_RLERROR,255,255,mode==7?T_E_NODEV:T_E_ACCES,0,0,0};
+            long said=hungup?0:mode==6?5:(long)sizeof(denied);
+            LC(mode==8 || !loom_private_connect_step(p,3),"CONNECT sends its version");
+            LC(!said || srvconn_server_send(server,denied,said)==said,"CONNECT stages protocol error");
+            if (hungup || mode==6) srvconn_teardown(server);
             int rc=0;
-            for (u32 visit=0;visit<32 && !rc;++visit) rc=loom_private_connect_step(p,3+visit);
-            LC(rc==-T_E_IO && p->locally_retired && p->failure_phase==P9_HS_VERSION_RECV,
+            for (u32 visit=0;visit<32 && !rc;++visit) rc=loom_private_connect_step(p,4+visit);
+            LC(rc==(hungup?-T_E_NODEV:-T_E_IO) && p->locally_retired &&
+               p->failure_phase==(mode==8?P9_HS_VERSION_SEND:P9_HS_VERSION_RECV),
                "CONNECT protocol failure records version phase and retires");
         } else if (mode==3) {
             LC(loom_private_connect_step(p,1000)==-T_E_TIMEDOUT && p->locally_retired,
                "CONNECT deadline retires incomplete handshake");
         } else {
-            if (mode==5) loom_exec_latch(l);
+            if (closes) loom_exec_latch(l);
             else {
                 LC(!loom_private_connect_abort(p,-T_E_CANCELED) && !p->locally_retired &&
                    l->service_nodes->nodes[scope.slot].state==LOOM_SERVICE_ABORTING,
@@ -3300,7 +3418,8 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
                "CONNECT cursor quiescence establishes local retirement");
         }
         struct loom_service_request *r=&l->service_requests.records[p->request.index];
-        s32 expected=mode<2?(s32)scope.slot:mode==3?-T_E_TIMEDOUT:mode==4?-T_E_IO:-T_E_CANCELED;
+        s32 expected=mode<2?(s32)scope.slot:mode==3?-T_E_TIMEDOUT:hungup?-T_E_NODEV:
+                     mode>=4 && !closes?-T_E_IO:-T_E_CANCELED;
         LC(r->phase==LREQ_TERMINAL && r->result==expected && !r->borrows,
            "CONNECT terminal success or cancellation immutable after retirement");
         // Fill the two-slot CQ with ordinary prior scalar completions.

@@ -5,6 +5,8 @@ title: "ptyhold -- the shared PTY master-hold, and the fd-ownership contract it 
 parent: moc-userspace-runtime
 code:
   - usr/lib/ptyhold/src/lib.rs
+  - usr/lib/ptyhold/src/hold.rs
+  - usr/lib/ptyhold/src/typed.rs
   - usr/lib/ptyhold/Cargo.toml
 audit: light
 guarded-by: []
@@ -14,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md section 5", "docs/PTY-DESIGN.md section 10"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -27,8 +29,9 @@ master-hold rather than growing a second copy of a delicate sequence.
 What differs between hosts is the relay policy over the master -- ptyhost
 pumps raw bytes to an outer terminal, the kaua-term parses master bytes into a
 cell stream -- and that stays in each host. This crate holds only the shared
-mint / seed / spawn, and its whole value is that the fd-lifetime discipline of
-that sequence is written down once and correct.
+mint / seed / spawn (`hold`), whose whole value is that the fd-lifetime discipline of
+that sequence is written down once and correct, and what is typed until the pts takes
+it (`typed`).
 
 ## Contract
 
@@ -51,6 +54,17 @@ kaua-term) use to advertise a Beacon tier to the console; `relayed_tier()` retur
 what THIS relay's own sink renders, so a nested host declares the tier it will
 actually relay rather than guessing one. Keeping the writer in the crate is what
 stops the two hosts drifting apart on the consctl grammar.
+
+**What is typed is held until it is taken (`typed::Typed`, S29-574).** A master answers 0
+when its reader does not read. `push` puts bytes behind what is held, `offer` writes the
+whole of it until it is taken or refused, and `wait` says what the host may do until the
+next offer: listen for a millisecond, rest without listening while 4096 bytes or more are
+held (a paste waits in the pipe it comes from), or, after 200 refusals in a row, listen for
+50 ms at a time with at most 4096 bytes held, the newest dropped and said once. Both hosts
+used to give up on each write after 200 tries. Then a `^D` that was given up could not be
+told from one that was offered again, and each key typed behind it waited its turn in the
+pipe, unseen by the line mode it was typed in ([[sub-ptyfs]]). The rule needs no system:
+the crate without its feature `hold` is that module, with four host tests.
 
 ## Mechanism
 

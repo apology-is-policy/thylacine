@@ -1669,14 +1669,14 @@ static bool g_ut_cut;   // that page loses its execute right, before the child i
 static u32  g_ut_back;  // what the space is given back when it detaches the segment in the end
 
 static u32 ut_back(struct AddrSpace *as, u32 from, u32 pages) {
-    struct Burrow *dead = NULL;
+    struct vma_dead dead = { 0 };
     const u32 before = as->page_count;
     spin_lock(&as->lock);
     const int rc = vma_detach_range_in(as, false, current_thread()->proc,
                                        0x10000ull + (u64)from * PAGE_SIZE,
                                        (u64)pages * PAGE_SIZE, 0, &dead);
     spin_unlock(&as->lock);
-    burrow_free_deferred(dead);
+    vma_dead_finish(&dead);
     return rc == 0 ? before - as->page_count : 0xffffffffu;
 }
 

@@ -58,10 +58,12 @@
 
 #include <thylacine/page.h>         // #194: PAGE_SIZE (burrow_file_limit_known)
 #include <thylacine/pagemap.h>      // B-1a': the charged sparse slot table (FILE / ANON_LAZY)
+#include <thylacine/retain.h>
 #include <thylacine/spinlock.h>     // #847: per-Burrow lock (spin_lock_t)
 #include <thylacine/types.h>
 
 struct Proc;
+struct vma_dead;
 
 // VMO_MAGIC — sentinel set at burrow_create_anon; checked at burrow_ref /
 // burrow_unref / burrow_acquire_mapping / burrow_release_mapping. Sits at offset
@@ -395,6 +397,10 @@ struct Burrow {
     u64              lazy_va0;
     bool             lazy_va0_set;
     bool             lazy_multi_bias;
+
+    // Who can keep this Burrow alive pays through here (retain.h). NULL for memory that
+    // nobody has shared or registered, and for a DMA wrapper, whose object has the record.
+    struct retain_unit *retain;
 };
 
 _Static_assert(__builtin_offsetof(struct Burrow, magic) == 0,
@@ -678,7 +684,10 @@ void burrow_lazy_bind_va0(struct Burrow *v, u64 va0);
 // handle names it (another holder could reach it outside this address
 // space), its mapping count exceeds `maps_here` (another space maps it),
 // it is mapped at a second bias (its free addresses no longer say which
-// offsets are free), or the growth was refused.
+// offsets are free), a retention claim is or was on it (a claimed object keeps
+// its size, retain.h), or the growth was refused. No caller claims lazy memory
+// today: a buffer's registration, a share and a waterhole's mapping take other
+// types only.
 int burrow_lazy_extend(struct AddrSpace *as, bool exempt, struct Burrow *v,
                        int maps_here, size_t first, size_t n);
 
@@ -1017,11 +1026,14 @@ int burrow_unmap(struct Proc *p, u64 vaddr, size_t length);
 s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
 #endif // KERNEL_TESTS
 
-// burrow_unmap against an address space the caller names rather than a Proc's
-// current one: a caller that resolved the space under g_proc_table_lock and
-// holds its lock keeps working on THAT space after an exec swaps the Proc's
-// pointer. Caller holds as->lock.
+// burrow_unmap against an address space the caller names, whose lock it holds.
 int burrow_unmap_in(struct AddrSpace *as, u64 vaddr, size_t length);
+// The same, leaving the Burrow's free and the mapping's claim in *dead, for the caller to
+// finish after the unlock (vma.h): the only one for a mapping that has a claim. The space is
+// named because the reaper found it under g_proc_table_lock, and an exec may have moved the
+// Proc to another since.
+int burrow_unmap_dead_in(struct AddrSpace *as, u64 vaddr, size_t length,
+                         struct vma_dead *dead);
 
 // =============================================================================
 // Overcommit / I-32: lazy-anon decommit + resident-page accounting (ARCH §6.5).
@@ -1072,8 +1084,8 @@ int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 // leaves of a long range go ahead in pieces, which nobody sees; then one hold decides,
 // and takes the whole range from its addresses (vma_unmap_in); then what it held is given
 // back in pieces. So a refused call changes nothing, and a sibling thread finds the range
-// mapped whole or not at all. The budget has every page back when the call returns; the
-// free of the last of them may still be under way, if another call took that over.
+// mapped whole or not at all. When the call returns every page is free that nothing else
+// holds, and paid for by nobody, whoever helped.
 //
 // The caller holds no lock and has checked that the range may go. Returns 0; the
 // detach's refusal; -T_E_IO for a thread that is to die, with nothing unmapped.
@@ -1089,7 +1101,10 @@ int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length);
 // other's is left, and helps those to their ends. Others may go on unmapping for as long
 // as they like, and it waits for that, but not for a thread that is to die. So the mappings
 // of a space number PROC_VMA_MAX, as many again while one long unmap gives back, and a
-// piece for each shorter one.
+// piece for each shorter one. That counts mappings and not what they leave dead: helpers take
+// the mappings to their ends and leave the Burrows to the unmap's own call. While that waits
+// for its CPU, the next long unmap may start, so a thread can be owed the records of as many
+// Burrows as its own unmap had mappings. It frees them as soon as it runs.
 int  burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length);
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
 
@@ -1158,6 +1173,11 @@ u32 burrow_image_strip(struct Burrow *v, u32 want);
 // burrow_create_code refuse to produce a Burrow at all). Full rationale,
 // including why the underlying waste is deliberate, at the definition.
 size_t burrow_backing_pages(size_t size);
+
+// What a holder of `v` keeps alive and pays for (docs/SHARED-MEMORY-ACCOUNTING.md section
+// 16): the whole object, a DMA wrapper's being the DMA object's own. Nothing for a device
+// window, and nothing for file pages, which the system cache account pays for.
+struct retainee burrow_retainee(struct Burrow *v);
 
 // =============================================================================
 // Weft-2 / I-37: cross-Proc Burrow share (the per-flow dataplane ring).
@@ -1235,7 +1255,7 @@ bool burrow_futex_key(const struct Vma *vma, u64 va, u64 *id, u64 *offset);
 // #130-R2 F3/F4: the two counts are SNAPSHOTS. They do not take v->lock (a
 // caller may hold it), so an ACQUIRE load is all they promise: the value was
 // true at some instant. "Did this drop free the pages?" is answered by
-// burrow_unref_freed / burrow_release_mapping_freed / burrow_unmap_reporting,
+// burrow_unref_freed / burrow_release_mapping_freed,
 // which decide it under the lock and REPORT it -- never by reading these first.
 // Branching a lifecycle decision on a snapshot is legitimate ONLY with an
 // external lock that makes it stable AND a ref-discipline argument for why no

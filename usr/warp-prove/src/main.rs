@@ -34,6 +34,8 @@ extern crate alloc;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
+mod fund;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -485,6 +487,9 @@ pub extern "C" fn rs_main() -> i64 {
     // shmem + a doorbell), so it runs on the local 2D device.
     if libthyla_rs::env::args().get_str(1) == Some("ring") {
         return ring_prove();
+    }
+    if libthyla_rs::env::args().get_str(1) == Some("fund") {
+        return fund::prove();
     }
 
     // V-3b-2 (WARP-V3-DESIGN 0.12): the HOST3D ring witness. A host3d ring lives

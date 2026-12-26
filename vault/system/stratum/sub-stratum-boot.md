@@ -7,6 +7,8 @@ code:
   - usr/joey/joey.c
   - tools/test-joey-owner.py
   - tools/host-tests/joey-owner.c
+  - tools/test-joey-sessions.py
+  - tools/host-tests/joey-sessions.c
   - tools/test-joey-sysdisk.py
   - tools/host-tests/joey-sysdisk.c
   - tools/test-joey-warden.py
@@ -25,7 +27,23 @@ updated: 2026-12-26
 Kernel bootstrap stamps Joey with the explicit session-registry factory role.
 Userspace Joey delegates it only to login, whose first namespace operation
 creates the private resident-service view. CI boot probes exercise three
-users, same-principal overlap and twenty distinct login/logout cycles. The
+users, same-principal overlap and twenty distinct login/logout cycles.
+While michael, cora, susan and michael again are logged in at once,
+`sessions_beside_each_other` looks at their memory (SHARED-MEMORY-ACCOUNTING
+20) through `capacity-probe session`, typed into each shell: four accounts,
+none of them the root's or the cache's. cora's session then holds 64 MiB and
+sets 64 aside, michael's first 32 and 32, by `capacity-probe hold`. Each amount
+has to be on the account of the session that took it and on no other, and to be
+missing from the machine. cora logs out with the program still holding, which
+the end of the session ends: the machine has to have that back, and michael's
+account to be as it was. A dead program's memory goes when its parent waits for
+it, so joey sweeps its orphans before each look, as `wait_session` does at
+once in service (S29-526). Boot-fatal (`joey: sessions beside each other FAILED:`
+and what). A session at rest may move by 8 MiB meanwhile and the machine by 32,
+since the file cache is in the same pool; neither figure is measured yet. The
+look runs over mocked logins in `tools/test-joey-sessions.py`, a broken world
+for each message. A pipe login's programs get an input that has ended, as the
+console's do, which is why `hold` waits for no line and is run with `&`. The
 extra THYLA_D7_HOLD_LOGINS fixture is default-OFF and exists solely to hold
 two pipe-fed logins during a third interactive Haul session; normal production
 builds do not retain fixture users.
@@ -123,7 +141,8 @@ the rest detached in one range with the census back at its baseline (and an
 empty range answering 0), a 512 MiB reservation detaching, an eager region
 staying charged until its last piece goes, and the refusals (unaligned, zero
 length, below the window) changing nothing. Boot-fatal like every other rung
-(`joey: /capacity-probe FAILED`). **B-1c rung (2026-09-24).** After it, joey
+(`joey: /capacity-probe FAILED`). It runs a second time, as `capacity-probe vouchers`, once the disk is
+the root, because a voucher needs a file of a 9P session (`joey: /capacity-probe vouchers FAILED`). **B-1c rung (2026-09-24).** After it, joey
 spawns `/heap-probe` and reaps it by pid, requiring status 0 -- libthyla-rs's
 heap as a program sees it ([[sub-thyla-heap]]): 64 MiB of small blocks raise the
 data view by at least their pages and by no more than the heap's footprint, and

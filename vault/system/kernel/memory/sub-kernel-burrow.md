@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -51,16 +51,14 @@ the model.
 
 **Mapping** is `burrow_map(p, v, vaddr, length, prot)` / `burrow_unmap`, which
 install and remove a VMA and take the mapping ref as a side effect.
-`burrow_unmap_reporting` is that same removal with one extra out-parameter:
-whether *this* unmap was the drop that freed the pages. It exists because no
-caller can compute that beforehand — the Burrow's type does not say it, and a
-handle count sampled before the drop answers a different question — so the
-operation has to report its own effect. Resource accounting is its only caller.
-`burrow_unmap_in(as, ..)` / `burrow_unmap_reporting_in` are the same removal
-against an address space the caller names (2026-10-08): the Proc forms resolve
-`p->as` and call them. The weft reaper uses the space form, because it locked
+`burrow_unmap_in(as, ..)` is the same removal
+against an address space the caller names (2026-10-08): the Proc form resolves
+`p->as` and calls it. The weft reaper uses the space form, because it locked
 the space it found under the process table lock, and an exec may have moved the
 Proc to another by the time it unmaps.
+`burrow_unmap_dead_in(as, .., &dead)` leaves the Burrow's free and the end of the
+mapping's claim to the caller, after the unlock ([[sub-kernel-vma]]). It is the only form for a
+mapping that has a claim: the other two free inline, and stop the machine at one.
 `burrow_map_fixed(p, v, vaddr, length, prot, burrow_offset, &gone)` places a mapping at
 a caller-chosen address over whatever is there (the MAP_FIXED primitive; since B-1a'
 [[sub-kernel-vma]]'s range detach followed by an insert, so the wrapper owns
@@ -116,8 +114,8 @@ Burrow that still owes its physical free, collected on a `deferred_free_next`
 stack and passed to `burrow_free_deferred` after the unlock. (The unsettled
 `burrow_release_mapping_deferred` went with AS-R9: every deferred mapping drop
 is this one.) The full mechanism —
-the `out_free` out-parameter every teardown path must thread and must never drop
-(a NULL `out_free` would leak the chain) — lives on [[sub-kernel-vma]].
+the `struct vma_gone` that every teardown path must thread and must never drop
+(a NULL would leak what is in it) — lives on [[sub-kernel-vma]].
 `burrow_free_deferred(v)` frees `v` and every Burrow chained behind it on
 `deferred_free_next` (B-1a': a range detach drops several last refs in one
 locked pass), NULL-safe, unlinking as it goes. One count runs through the chain, so many
@@ -137,8 +135,8 @@ An unmap that gives back in pieces hands such an image back with the piece it is
 **Charge attribution** is `burrow_charge_record` plus the settled drops —
 `burrow_unref_settled` / `burrow_unref_settled_in` and
 `burrow_release_mapping_settled_deferred`, which settle the record inside the
-drop that decides it (AS-R9). They exist for the same reason
-`burrow_unmap_reporting` does, one axis over; see below.
+drop that decides it (AS-R9): no caller can compute beforehand whether its drop
+will be the one that frees the pages, so the operation reports its own effect; see below.
 
 `burrow_backing_pages(size)` reports what a region of that size actually
 **occupies**, which is not what it requests. Every resource-accounting site must
@@ -247,7 +245,7 @@ times to answer a question about something else, and it was wrong every time:
 
 Each was fixed the same way: **the property moved onto the object, minted by
 the kernel, unforgeable by the caller.** `BURROW_TYPE_CODE` carries
-executability. `burrow_unmap_reporting` reports its own effect. The charge
+executability. A settled drop reports its own effect. The charge
 record names its payer. The three landed independently, in different arcs, for
 different reasons — which is what makes the convergence worth writing down
 rather than treating as one design.
@@ -554,10 +552,12 @@ node, the child pays only its leaf, and the free refunds it all) and
 payer lapses inside the mint, so the node charge makes the hand-over and the
 fault adopts again), `node_charge_takes_all_or_none` (audit round 36 F2: a
 payer with room for the page and one of a path's two nodes is refused whole,
-and neither the record nor the payer keeps a part) and
+and neither the record nor the payer keeps a part),
 `node_leftovers_refunded` (round 36 F2: the pagemap probe lets the child build
 the path in the first installer's window, and the first installer refunds the
-two nodes it no longer needs).
+two nodes it no longer needs) and `one_account_pays_for_a_fork` (a Proc on an
+account of its own forks: the account pays for a shared page once, keeps paying
+when the first space has gone, retains nothing, and is at zero after the last).
 
 **No share record on the Burrow (operator vote 122, 2026-11-14; DEBUG-FS-DESIGN
 3.4).** Vote 120's first build kept the image guards of every sharer on each
@@ -679,7 +679,10 @@ outside the class (audit round 32 F2; [[sub-kernel-fault]], [[sub-kernel-vma]]).
 ## Data structures
 
 `struct Burrow`: magic, type, size, page count, the lock, the two counts, the
-charge record (`charge_as_id` / `charge_pages` / `shared_out`), B-1a's
+charge record (`charge_as_id` / `charge_pages` / `shared_out`), `retain` (the record of the accounts
+that can keep this memory alive, NULL until the first claims it; `burrow_retainee` says how much that
+is, the whole block for contiguous memory, and for a DMA wrapper answers with its object's own record, for a device window or file pages
+with nothing; the free lets go of it, and the claims outlive the Burrow: [[sub-kernel-retention]]), B-1a's
 `clone_cursor` (the fork's per-source dedupe slot, meaningful only under the
 source's lock during one clone -- NULL at all other times), `offered` (above), and then a
 union-by-convention of per-type fields — `pages`/`order` for contiguous
@@ -869,7 +872,7 @@ the handle's drop, which settles no charge, would be the last.
   claim of its own. Making the claim non-clearing lets two racing settlers both
   refund, which under-counts — the direction that breaks the bound.
 - **Never snapshot the VMA to reach the Burrow across an unmap.**
-  `burrow_unmap_reporting` frees the `Vma`, so `vma->burrow` dangles the moment
+  `burrow_unmap` frees the `Vma`, so `vma->burrow` dangles the moment
   it returns. Snapshot the Burrow pointer first.
 - **`charge_pages` is the sentinel, not `charge_as_id`.** Zero pages is
   "nothing held"; the id is the KEY -- the paying address space, never a pid,
@@ -880,7 +883,7 @@ the handle's drop, which settles no charge, would be the last.
 - **[[seam-kobj-handle-release]]** — the hardware-backed types hold a reference
   to a separately-refcounted object, so the user's handle to *that* object and
   the user's mapping of *this* Burrow can be dropped in either order.
-- `burrow_unmap` / `burrow_unmap_reporting` still match a VMA's range exactly;
+- `burrow_unmap` and its two space forms still match a VMA's range exactly;
   the range form is [[sub-kernel-vma]]'s `vma_detach_range_in`, which both
   detach syscalls use. The exact-match removers remain for the paths that own a
   whole mapping (the weft share, the hardware maps).
@@ -1065,11 +1068,15 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    A mapping past that leaves the list with what it holds.
 3. *What left is given back* (`burrow_gone_end`), a piece at a time. `struct vma_gone` is on
    the call's stack and linked in `AddrSpace.leaving` until it is empty, and the call does
-   not return before.
+   not return before. Another call that helps (`leaving_finish_in`) takes pieces, under the lock,
+   but what is dead after one it leaves in `gone->dead` for the unmap's own call, which frees it.
 
 So a refused call changes nothing, a sibling finds the range mapped whole or not at all,
-and the budget has every page back when the call returns. (The free of the last of them may
-still be under way, if another call took that over.) A thread that is to die ends the
+and when the call returns every page that nothing else holds is free: the space's budget, the
+account and the pool have it back. Until 2026-12-26 a helper freed what it had taken, so an unmap
+could return first, and a program at its account's limit be refused the memory it had just given
+back (audit round 10 B, F2; `long_loops.help_frees_nothing`, and on the host a sleeping unmap
+that ends inside its helper). A thread that is to die ends the
 call in the first step only, with nothing unmapped (`long_loops.dying_unmap`). The first form (2026-12-25, never on
 `main`) unmapped piece by piece, and what a sibling mapped meanwhile could have it refused
 after its first piece (audit round 28, F2).
@@ -1079,7 +1086,10 @@ list. That is why a long unmap finishes the others' first. It then takes its own
 same hold, so at most one call at a time has more than a piece still to give back, and a
 space has at most `PROC_VMA_MAX` mappings, as many again that leave, and 256 for each
 short unmap (`long_loops.one_leaves_at_a_time`). Before that rule each thread in an unmap
-could hold 65,280 of them, counted nowhere (audit round 29, F2). Two calls that give back at
+could hold 65,280 of them, counted nowhere (audit round 29, F2). The rule counts mappings. The
+Burrows they leave dead wait for the unmap's own call, whoever helped, and the next long unmap may
+start meanwhile, so for those the scheduler is the bound and no rule (leda's reading of the
+landing, 2026-12-26, S29-581). Two calls that give back at
 once are two entries in `AddrSpace.leaving`, and either may end first
 (`long_loops.the_older_ends_first`).
 
@@ -1184,7 +1194,10 @@ Burrow a handle names, or one whose `mapping_count` exceeds `maps_here`, the
 caller's count of its mappings in `as` (another space maps it): a handle or a
 second space could reach it from outside this address
 space, and none does today (`ANON_LAZY` keeps no handle past construction,
-`burrow_share_into` refuses it, and Loom and weft need eager `ANON`). It then
+`burrow_share_into` refuses it, and Loom and weft need eager `ANON`). For the same
+reason nothing claims it today ([[sub-kernel-retention]]). One that is or was claimed
+is refused all the same, since a claimed object keeps its size
+(`anon_merge.a_claimed_burrow_is_never_extended`). It then
 checks, rather than trusts, that the slots that already exist hold no page
 (`pagemap_next_resident`, O(depth) over an empty range). The caller found
 their addresses unmapped, so by `NoOrphan` none is resident; a resident one
@@ -1197,7 +1210,7 @@ Burrow that ends short of the range grows (`pagemap_grow`, nodes charged to
 
 **NoOrphan on every unmap path.** Finding the slots empty is sound only if
 every path that unmaps a lazy range releases its slots first, and one did not:
-the exact-match unmap (`burrow_unmap_reporting_in`) removed the VMA and left
+the exact-match unmap (today `burrow_unmap_dead_in`) removed the VMA and left
 its resident slots in the Burrow. Its callers unmap a VA the kernel placed,
 but the Loom ring setup's three failure paths and weft map's failure and
 CAS-loser paths re-take `as->lock` between their map and their unmap, so a

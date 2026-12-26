@@ -26,6 +26,9 @@
 # VACUOUS rather than wrong, and the CPU-level obligation (whose it always was,
 # per round-7 F2) is specs/syscall_irqs.tla's CpuGetsItsInterrupts, gated by
 # specs/check-syscall-irqs.sh.
+#
+# poll_due_clock_wakes is red on purpose and is not a bug: a park that the clock
+# ends must be able to end the call ready, and ClockNeverHelps failing shows it.
 # TLC_WORKERS overrides -workers auto when the host is shared.
 set -u
 cd "$(dirname "$0")"
@@ -52,7 +55,11 @@ poll_owed_h2:-
 poll_owed_liveness:-
 poll_defer:-
 poll_defer_h2:-
-poll_defer_liveness:-"
+poll_defer_liveness:-
+poll_due:166168
+poll_due_notimeout:208609
+poll_due_liveness:166168
+poll_due_liveness_notimeout:208609"
 
 # buggy: cfg, invariant that must be the one reported
 BUGGY="poll_buggy_check_before_register:NoMissedPoll
@@ -91,11 +98,19 @@ poll_defer_buggy_drain_inner:NoWalkUnderLock
 poll_defer_buggy_skip_drain:ChainDrained
 poll_defer_buggy_skip_drain_live:OwedReached
 poll_defer_buggy_skip_drain_free:FreeEnds
-poll_defer_buggy_owe_joins_walk:OwedCovered"
+poll_defer_buggy_owe_joins_walk:OwedCovered
+poll_due_clock_wakes:ClockNeverHelps
+poll_due_buggy_ignored:NoMissedDue
+poll_due_buggy_ignored_live:DueReturns
+poll_due_buggy_is_timeout:NoSpuriousZero
+poll_due_buggy_no_walk_earlier:NoMissedDue
+poll_due_buggy_replaces:DeadlineKept
+poll_due_buggy_last:NoMissedDue
+poll_due_buggy_kept:ParkIsAhead"
 
 run() {  # $1 = cfg basename -> sets RC and LOG
     LOG="$TMP/$1.log"
-    case $1 in poll_walk*) MOD=poll_walk ;; poll_owed*) MOD=poll_owed ;; poll_defer*) MOD=poll_defer ;; *) MOD=poll ;; esac
+    case $1 in poll_walk*) MOD=poll_walk ;; poll_owed*) MOD=poll_owed ;; poll_defer*) MOD=poll_defer ;; poll_due*) MOD=poll_due ;; *) MOD=poll ;; esac
     java -cp "$JAR" tlc2.TLC -workers "${TLC_WORKERS:-auto}" -deadlock -metadir "$TMP/$1.meta" \
         -config "$1.cfg" "$MOD.tla" > "$LOG" 2>&1
     RC=$?
@@ -152,7 +167,7 @@ done
 # A violation drops a <module>_TTrace_<epoch>.{tla,bin} pair beside the spec.
 # They are gitignored, but quaestor's spec census counts files: sweep the ones
 # THIS run made, and only those.
-find . -maxdepth 1 \( -name 'poll_TTrace_*' -o -name 'poll_walk_TTrace_*' -o -name 'poll_owed_TTrace_*' -o -name 'poll_defer_TTrace_*' \) -newer "$STAMP" -exec rm -f {} +
+find . -maxdepth 1 \( -name 'poll_TTrace_*' -o -name 'poll_walk_TTrace_*' -o -name 'poll_owed_TTrace_*' -o -name 'poll_defer_TTrace_*' -o -name 'poll_due_TTrace_*' \) -newer "$STAMP" -exec rm -f {} +
 
 fail=0
 [ -f "$TMP/failed" ] && fail=1

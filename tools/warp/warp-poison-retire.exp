@@ -72,7 +72,7 @@ proc pr_surfaces {tag} {
 
 proc pr_create {leg} {
     set before [pr_surfaces surfaces-before-$leg]
-    lc_send "echo 'create 640 480' > /dev/tapestry/surface/new"
+    lc_send "tapestry-battery --surface 640 480"
     set after [pr_surfaces surfaces-after-$leg]
     set made {}
     foreach n $after {

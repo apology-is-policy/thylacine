@@ -502,10 +502,10 @@ struct p9_client {
 };
 
 // The session has a user at one end: what it caches and what its tables grow by is
-// user memory. Before the root is published.
-static inline void p9_client_use_pool(struct p9_client *c) {
+// user memory. Before the root is published. `payer` is the attach's (p9_session_charge).
+static inline void p9_client_use_pool(struct p9_client *c, struct MemoryAccount *payer) {
     larder_use_pool(&c->larder);
-    p9_session_use_pool(&c->session, c->tags_own, P9_CLIENT_TAG_CHUNKS);
+    p9_session_use_pool(&c->session, payer, c->tags_own, P9_CLIENT_TAG_CHUNKS);
 }
 
 // Stamp the identity cape on a client no other thread can reach yet: the
@@ -784,6 +784,15 @@ int  p9_client_lcreate(struct p9_client *c, u32 fid,
 int  p9_client_read(struct p9_client *c, u32 fid, u64 offset,
                      u32 count, u8 *out_data, u32 *out_count);
 
+// The same for a read whose right to be made can end while its Proc is stopped (a
+// terminal's, PTY-DESIGN 4.2). It is never sent once a stop has come since the caller
+// cleared its job_continued: one that met it in the wait for a tag or for room is never
+// built, and this answers P9_CLIENT_STOPPED. The
+// caller parks, clears the mark and asks again whether it may read.
+#define P9_CLIENT_STOPPED 1
+int  p9_client_read_unless_stopped(struct p9_client *c, u32 fid, u64 offset,
+                                   u32 count, u8 *out_data, u32 *out_count);
+
 // The most one of them reads: what a message of the negotiated size carries.
 u32  p9_client_read_most(const struct p9_client *c);
 
@@ -907,7 +916,8 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
                            p9_session_build_fn build, void *build_ctx);
 
 // Room for one async op more in the session's tables, if memory allows: what the
-// pool reclaims for it is reclaimed here. Promises nothing to the submit.
+// pool reclaims for it is reclaimed here, and a limit asked. Promises nothing to the
+// submit.
 void p9_client_async_prepare(struct p9_client *c);
 
 // Bind a fresh, unpublished client to caller-owned progress storage; queues
@@ -917,7 +927,9 @@ int p9_client_progress_bind(struct p9_client *c, struct p9_client_progress *p,
                             u64 deadline_ns);
 // One transport callback and at most one complete reply per visit. Alternates
 // partial TX/RX so a full sender cannot starve replies. Returns 0 pending,
-// 1 ready/progress, or negative terminal error. Caller supplies monotonic time.
+// 1 ready/progress, or negative terminal error: -P9_E_NODEV when the server hung
+// up between two frames, whether a send or the reader met it first, and -P9_E_IO
+// for every other death. Caller supplies monotonic time.
 int p9_client_progress_step(struct p9_client *c, u64 now_ns);
 // Abort only this exclusive client, complete every accepted RPC exactly once,
 // and detach all parser/TX borrows locally. Does not free enclosing storage.

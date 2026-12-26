@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -85,7 +85,9 @@ Input (a master write — the emulator's keystrokes), in order:
    overflow, so a distinct class can never be lost behind a same-class
    run — the G-3-era F2 fix.
 3. **ICANON** — erase pops the last unflushed byte and echoes `\b \b` per column;
-   NL flushes the line *including its newline*; anything else assembles.
+   NL flushes the line *including its newline*; `^D` flushes it without itself and
+   unechoed, and on an empty line the slave's read returns 0, once (PTY-DESIGN 5);
+   anything else assembles.
 4. **raw** — straight into `m2s`.
 
 Output (a slave write) is ONLCR only, and its expansion is pair-atomic:
@@ -112,7 +114,10 @@ continues": it delivers the pending canonical line to the slave
 as raw bytes (`deliver_partial_line`) rather than discarding it, because
 discarding it dropped the head of a type-ahead line between a job's last
 output and the shell's prompt-mode re-arm — "mode writes deliver, never
-discard". Every *other* flag write leaves the assembly alone.
+discard". Every *other* flag write leaves the assembly alone. The same write takes
+the ends of input that nobody has read out of `m2s` (`leave_line_mode`): the raw
+reader is a shell's prompt, where `^D` ends the session, and one typed at a job that
+does not read would log its user out.
 
 **pts bytes are never cached, and the fail-safe is a refusal.** ptyfs
 answers `Twalkgetattr` — and every T-message it does not implement — with
@@ -123,18 +128,31 @@ stale bytes into a live terminal; the property holds because ptyfs
 declines the capability rather than because a consumer opts out of it,
 which is the prosecuted shape — a fail-*safe*, not a fail-open.
 
-**The `<n>ready` companion is why a native slave poller does not spin.** A
-pts slave (`/dev/pts/<n>`) is a non-QTPOLL file, which `dev9p_poll`
-reports as always-ready — so a native poller of its slave fd would
-`poll()` ready, `read()`, and block server-side, where a caught
-`interrupt` note cannot wake it (the "^C eats the next line" shape). The
-fix is netd's `ready`-file precedent: a **separate** per-pts
+**The slave file answers for itself (PTY-DESIGN 4.2, 2026-12-25).** Its qid
+carries QTPOLL, so the kernel polls it truly and puts marks at the top of a
+request's offset (`P9_DATA_*`, [[sub-kernel-ninep-wire]]); `slave_may_wait` reads
+them. `P9_DATA_READY` makes a Tread the readiness request below.
+`P9_DATA_NOWAIT` turns every park into `EAGAIN`, for a read of an empty ring and
+for a write that finds no room or an earlier write still queued. `P9_DATA_REST`,
+what goes on with a long write, asks for nothing here. PEEK, ADDR and ENDS are
+`ENOTSOCK`, an unknown mark `EINVAL`, both before a byte moves. The kernel reads
+the terminal that controls a session only with NOWAIT, which is what keeps a
+stopped job's read from standing here and taking the shell's next line
+([[sub-kernel-pts]]). A reader of another session still parks. The master's and
+the ctl file carry no QTPOLL: their requests have no marks and wait as before.
+
+**The `<n>ready` companion** is for a poller with no slave fd of its own to ask,
+and is what `ut` and kaua poll. It is older than the marks: until them a poll of the
+slave said "ready" always, so a poller read, and blocked server-side, where a caught
+`interrupt` note cannot wake it (the "^C eats the next line" shape). It is a
+**separate** per-pts
 `/dev/pts/<n>ready` whose qid carries QTPOLL, walkable but hidden from
 readdir (the master precedent). A read on it carries the wanted poll mask
 in the Tread *offset* and gets back the revents as a u32 LE, cut to the
 read's count — POLLIN iff a line is queued or the master is gone
-(EOF-as-readable), POLLOUT iff `s2m` has room or the master is gone (the
-write then fails at once), POLLHUP and POLLERR iff the master is gone (both
+(EOF-as-readable), POLLOUT iff `s2m` has room for two bytes or the master is gone
+(the write then fails at once; two, because ONLCR makes two of a newline, and a
+writer that does not wait would be told "writable" and `EAGAIN` by turns), POLLHUP and POLLERR iff the master is gone (both
 always, the poll(2) contract; Linux's hung-up terminal answers the four bits
 too, and `select` wakes a writer by POLLERR, never by POLLHUP). `ninep::ready_answer` decides, as for
 netd's `ready` ([[sub-netd-server]]): a SNAPSHOT (offset bit 16) replies at
@@ -142,9 +160,8 @@ once even when zero; any other bit above the mask is refused `EINVAL`; an
 ARM replies now if satisfied, else **parks as a `PendingRead{probe: true,
 mask, cap}` in the same flat Vec** as data reads, so `poll_reads`
 re-evaluates it non-consumingly and the same Tflush/clunk/teardown cancel
-paths dispose it — no separate machinery to miss. It is a distinct fid,
-never the slave's, because the slave's read offset is real data and a
-4-byte data read must never be misread as a probe. Scope is SLAVE
+paths dispose it — no separate machinery to miss. On the slave's own fid the
+READY mark tells the request from a 4-byte read of data. Scope is SLAVE
 readiness only (ptyhost pumps the master with blocking threads); pts is
 `dev9p_poll`'s second QTPOLL client after netd, kernel-side unchanged.
 `ut`'s idle loop polls `<n>ready`, not fd 0; a ready-open failure degrades
@@ -153,7 +170,8 @@ to polling fd 0, never fails the pts dance.
 ## Data structures
 
 `Pts`: the two `VecDeque` rings (`m2s`, `s2m`, 4 KiB each — the classic
-tty buffer size), the termios word, a 4095-byte ICANON assembly line, the
+tty buffer size; an entry of `m2s` is a byte or `INPUT_END`, which takes a place
+as a byte does), the termios word, a 4095-byte ICANON assembly line, the
 3-bit signal set, the winsize pair, the kernel `pts_id`, and **two
 distinct counts**:
 
@@ -344,11 +362,17 @@ The global FRAME coalescing that a compositor needs has no analogue here
   `FILE_RW`, and the fix (per-pts owner + `0600`) needs either
   per-session submounts or per-op principal forwarding, because the
   shared kernel mount arrives as SYSTEM.
-- **A cooked line goes whole or waits.** A newline whose line and terminator
+- **A ^D goes with the line mode it was typed in, also from its writer's hands.** What a
+  line mode refuses comes again in the next write, for our hosts hold it ([[sub-ptyhold]]).
+  If a `^D` is among it, `Pts.refused` keeps its length (at most 4096) and a sum, and the
+  next write that begins with those bytes is that offer. Leaving the line mode marks them
+  `gone`: a `^D` among those is dropped, at the raw prompt and in the next job's line mode
+  too (S29-575). A bare count was wrong (S29-573), for a writer may drop what was refused
+  and send other bytes. One that drops a lone `^D` and sends another loses that one key.
+- **A cooked line goes whole or waits.** A newline or `^D` whose line and terminator
   do not both fit in `m2s` is refused: nothing moves, nothing echoes, the line
   stays assembled, and the write returns short, so the writer re-offers the
-  newline (`kaua-term` and `ptyhost` wait out a count of 0 for 200 ms, then
-  drop the rest of that buffer). This is the kernel console's `#129` rule.
+  newline. This is the kernel console's `#129` rule.
   `LINE_MAX` plus the newline fits an empty ring, so no line waits for ever
   behind a reader that reads. A signal byte is not held up, even behind the
   refused newline in one write: it discards that line and whatever the write
@@ -439,7 +463,9 @@ order, transparency, no echo), the cooked battery (ICRNL+flush+ONLCR
 echo in one stroke, assembly-holds-until-NL, erase, erase-on-empty, the
 ISIG trio, the same-class-run overflow, ECHO-off no-leak, raw+ISIG,
 output ONLCR, line overflow), the ctl battery (render, atomic reject,
-winsize-changed-only, mixed apply, TCSAFLUSH, the walk grammar), the
+winsize-changed-only, mixed apply, TCSAFLUSH, the walk grammar), the end of input
+(`selftest_input_end`: alone, after text, at a buffer's exact length, unread at a
+mode write, raw, and refused by a full ring), the
 teardown tail (drain-then-EOF, the hup edge fires once, a slave close is
 not an edge, free-on-last-unref), and the gone master
 (`selftest_gone_master`, through the 9P dispatch: a write that is taken, two
@@ -452,7 +478,10 @@ bound, one excess fid refusal, clunk/reuse and complete pair reclamation over tw
 waves. Its local pairs have no kernel IDs, so it cannot unregister live terminals
 or signal real process groups. Three actual-handler parking legs also prove
 80 accepted data reads, readiness reads or writes, refusal of operation 81,
-and teardown reclamation. The October 4 graphical capacity scenario retains
+and teardown reclamation. The marks leg (`selftest_marks`) drives the same handlers
+with every mark on a slave, empty, with a line, with a full ring, behind a queued
+write and after the hang-up, and checks which qids carry QTPOLL; 13 planted faults,
+one a claim, each fail it (on a host, with the calls stubbed). The October 4 graphical capacity scenario retains
 14 authenticated controller processes across all 16 live terminal pairs; this
 is not a thirty-two-controller qualification.
 

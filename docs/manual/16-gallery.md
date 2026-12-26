@@ -26,9 +26,13 @@ Press Escape or Q to close the image and return to the shell. Closing the
 surface through the workspace also ends the viewer. The original shell
 transcript, including any inline images, remains in place.
 
-The viewer repaints when its surface is resized or uncovered. A small image
-is enlarged to fit; a large image is reduced. Scaling preserves the aspect
-ratio and uses nearest-neighbour sampling.
+The viewer repaints when its surface is resized or shown again. While it is
+hidden, on another workspace for instance, it holds the image and no pixel
+buffers. If there is no memory for them when it is shown again, it says so in
+the shell it was started from, and shows the image as soon as there is.
+
+A small image is enlarged to fit; a large image is reduced. Scaling preserves
+the aspect ratio and uses nearest-neighbour sampling.
 
 ### Recognize a refused image
 

@@ -734,6 +734,15 @@ static bool client_stop_pending(struct Thread *t) {
     return t && t->proc && proc_stop_requested(t->proc);
 }
 
+// Has a stop of the caller's Proc come since the caller cleared its thread's
+// job_continued? It may be over: it parked the thread in a wait, or came and went while
+// the thread was still waking. The mark of the continue says so (thread.h). The resume
+// sets it before it lifts the stop, so read in this order one of the two is seen.
+static bool client_stop_came(struct Thread *t) {
+    return client_stop_pending(t) ||
+           (t && __atomic_load_n(&t->job_continued, __ATOMIC_ACQUIRE));
+}
+
 // Whether a stop ends this thread's handshake instead of parking it there
 // (Thread.stop_gives_up); if so, says that it did. Others wait for what such a
 // caller opens, and a parked one would keep them for as long as it is stopped.
@@ -1215,6 +1224,22 @@ static size_t client_frame_most(const struct p9_client *c, size_t vary) {
     return vary >= cap || P9_FRAME_FIXED >= cap - vary ? cap : P9_FRAME_FIXED + vary;
 }
 
+// A table's next piece, for a payer with a limit (p9_session_tag_lack). c->lock is HELD, let
+// go meanwhile and taken again, so the caller looks at everything anew whatever the answer:
+// false when the limit or the pool refused, and it asks again only after a wait.
+static bool client_grow_asking(struct p9_client *c, enum p9_lack lack, enum p9_grow how) {
+    client_unlock(c);
+    void *piece = p9_session_piece_alloc(&c->session, lack, how);
+    client_lock(c);
+    if (!piece) return false;
+    if (!p9_session_give(&c->session, lack, piece)) {
+        client_unlock(c);                       // a peer has grown the table
+        p9_session_piece_free(lack, piece);
+        client_lock(c);
+    }
+    return true;
+}
+
 // ARCH 21.13: wait until the op share has a tag AND the ring has room for a frame
 // of `bytes`, both seen in the hold of c->lock this returns in, in which the caller
 // builds and pushes. It waits holding neither: every sync op's wait, and the
@@ -1225,31 +1250,38 @@ static size_t client_frame_most(const struct p9_client *c, size_t vary) {
 // one; room comes when the server reads its ring, which wakes who lacks room. The
 // wait ends because the share's holders are ops the server owes a reply and the
 // async share of ops that may park (ARCH 21.11, "Why the wait ends"), and neither
-// waits for a sender. Where the table may not grow for want of memory, ops hold no
-// more than half of it, and the wait asks for memory again every P9_MEMORY_ASK_NS
-// too: nothing announces that there is some, as in Plan 9's resrcwait. `how` is
-// whose memory: the caller's op may be the TCB's, a clunk is never (closers send
-// them for everybody). A stop parks it, a death ends it, a caught note does neither.
-// c->lock HELD; returns 0, -P9_E_IO (the session died) or -P9_E_AGAIN (the caller is
-// dying on a live session, or `may_wait` is false and something is missing; nothing
-// was built, so a clunk's fid is still bound and goes to the closer).
+// waits for a sender. Where the table may not grow for want of memory, or of room
+// under its payer's limit, ops hold no more than half of it, and the wait asks again
+// every P9_MEMORY_ASK_NS too: nothing announces that there is some, as in Plan 9's
+// resrcwait. `how` is whose memory: the caller's op may be the TCB's, a clunk is never
+// (closers send them for everybody). A stop parks it, a death ends it, a caught note
+// does neither. With `stop_ends` a stop ends it too, one that is over already as well.
+// c->lock HELD; returns 0, -P9_E_IO (the session died), -P9_E_AGAIN (the caller is
+// dying on a live session, or `may_wait` is false and something is missing) or
+// P9_CLIENT_STOPPED. Nothing was built then, so a clunk's fid is still bound and goes to
+// the closer.
 #define P9_MEMORY_ASK_NS  100000000ull
 static int client_await_frame_locked(struct p9_client *c, enum p9_grow how,
-                                     size_t bytes, bool may_wait) {
+                                     size_t bytes, bool may_wait, bool stop_ends) {
     struct p9_rpc token;         // never on a tag: the pump's and the park's "me"
     bool zeroed = false;
-    for (;;) {
+    for (bool refused = false;;) {
         // Death first (FID-LIFECYCLE section 9): a dying caller's Tclunk goes to
         // the closer, with the fid still bound because nothing was built.
         if (c->dead)             return -P9_E_IO;
         if (client_self_dying()) return -P9_E_AGAIN;
+        if (stop_ends && client_stop_came(current_thread())) return P9_CLIENT_STOPPED;
         const bool tag  = p9_session_tag_room(&c->session, how);
         const bool room = p9_transport_send_ready(&c->transport, bytes, NULL);
         if (tag && room) {
             client_room_seen_locked(c, bytes);
             return 0;
         }
+        const enum p9_lack lack = tag || refused ? P9_LACK_NONE
+                                                 : p9_session_tag_lack(&c->session, false);
+        if (lack != P9_LACK_NONE) { refused = !client_grow_asking(c, lack, how); continue; }
         if (!may_wait)           return -P9_E_AGAIN;
+        refused = false;
         if (!zeroed) {
             for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
             zeroed = true;
@@ -1280,7 +1312,7 @@ static enum p9_grow client_grow_class(void) {
 // (nothing built, nothing sent). c->lock HELD.
 static int client_await_send_locked(struct p9_client *c, size_t vary) {
     return client_await_frame_locked(c, client_grow_class(), client_frame_most(c, vary),
-                                     /*may_wait=*/true) == 0 ? 0 : -P9_E_IO;
+                                     /*may_wait=*/true, /*stop_ends=*/false) == 0 ? 0 : -P9_E_IO;
 }
 
 // ARCH 21.12: a sync walk naming a new fid that finds no slot below its limit
@@ -1321,11 +1353,16 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
     // last park: were each wait to earn another, the end of one walk's pass would wake
     // the next walk into its own, and two would go on so until the reply came.
     u64 asked = asked0;
-    for (;;) {
+    for (bool refused = false;;) {
         if (c->dead) return -P9_E_IO;
         if (client_self_dying()) return -P9_E_IO;
         enum p9_slot_room room = p9_session_fid_room(&c->session, exempt);
         if (room == P9_SLOT_FREE) return 0;
+        const enum p9_lack lack = refused ? P9_LACK_NONE : p9_session_fid_lack(&c->session, exempt);
+        if (lack != P9_LACK_NONE) {
+            refused = !client_grow_asking(c, lack, exempt ? P9_GROW_EXEMPT : P9_GROW_RECLAIM);
+            continue;
+        }
         if (!zeroed) {
             for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
             zeroed = true;
@@ -1359,6 +1396,7 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
         if (client_stop_pending(self))              (void)client_debug_stop_park(c, &token);
         else if (none || room == P9_SLOT_STAGED)    client_park_for_progress_locked(c, 0, again);
         else                                        client_pump_or_park_locked(c, &token, 0, again);
+        refused = false;
         // A wait for a pass alone earns no pass past the one it waits for: a walk
         // racing others' passes would otherwise never be refused.
         if (!none) asked = c->reclaims;
@@ -1705,9 +1743,12 @@ int p9_client_async_error(struct p9_client *c, int rc) {
 void p9_client_async_prepare(struct p9_client *c) {
     if (!c || c->magic != P9_CLIENT_MAGIC) return;
     client_lock(c);
-    if (!c->dead && p9_session_is_open(&c->session) &&
-        p9_session_async_room(&c->session, P9_GROW_RECLAIM))
-        (void)p9_session_tag_room(&c->session, P9_GROW_RECLAIM);
+    while (!c->dead && p9_session_is_open(&c->session) &&
+           !(p9_session_async_room(&c->session, P9_GROW_RECLAIM) &&
+             p9_session_tag_room(&c->session, P9_GROW_RECLAIM))) {
+        const enum p9_lack lack = p9_session_tag_lack(&c->session, true);
+        if (lack == P9_LACK_NONE || !client_grow_asking(c, lack, P9_GROW_RECLAIM)) break;
+    }
     client_unlock(c);
 }
 
@@ -1722,6 +1763,7 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
     // Whose memory: the snapshot of a poll is sent by the thread that waits for it.
     const enum p9_grow how = rpc->no_wait ? P9_GROW_SPARE
                            : rpc->awaited ? client_grow_class() : P9_GROW_RECLAIM;
+    bool refused = rpc->no_wait;        // its caller holds a lock, and has asked before
     for (u32 reads = 0;; client_lock(c)) {
         if (c->dead || !p9_session_is_open(&c->session)) {
             // A dead session answers with the reason it died, as it answered the
@@ -1746,7 +1788,10 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
         // One that is `awaited` is answered at once, as a sync op is, and is counted as one.
         if ((rpc->awaited || p9_session_async_room(&c->session, how)) &&
             p9_session_tag_room(&c->session, how)) break;
+        const enum p9_lack lack = refused ? P9_LACK_NONE : p9_session_tag_lack(&c->session, !rpc->awaited);
+        if (lack != P9_LACK_NONE) refused = !client_grow_asking(c, lack, how);
         client_unlock(c);
+        if (lack != P9_LACK_NONE) continue;
         // The replies that give tags back may have come with nobody to read them:
         // whoever sends a clunk does not wait for it, and a ring with nothing in
         // flight reads for no session. So read what is there, a chunk's worth at most.
@@ -1883,18 +1928,21 @@ int p9_client_progress_step(struct p9_client *c, u64 now_ns) {
     client_lock(c);
     struct p9_client_progress *p = c->progress;
     if (!p) { client_unlock(c); return -P9_E_INVAL; }
-    if (c->dead) { client_unlock(c); return -P9_E_IO; }
+    if (c->dead) { int rc = client_death_status_locked(c); client_unlock(c); return rc; }
     if (p->handshake.phase != P9_HS_READY) {
         int rc = p9_handshake_progress_step(&p->handshake, now_ns);
-        if (rc < 0) client_mark_dead_locked(c, false);
+        if (rc < 0) client_mark_dead_locked(c, p->io.hungup);
         client_unlock(c);
         return rc;
     }
     int rc;
-    if (p->io.tx && !p->rx_next) {
+    if (p->io.tx && !p->rx_next && !p->io.peer_gone) {
         p->rx_next = true;
         rc = p9_transport_progress_send(&p->io);
-        if (rc > 0) {
+        // The reader gives the reason, after the replies that came before the end:
+        // which of the two meets it first is a race, and both must answer the same.
+        if (rc == P9_TRANSPORT_HUNGUP) rc = 1;
+        else if (rc > 0) {
             if (p9_session_mark_sent(&c->session, p->sending->tag)) client_send_progress_signal(c);
             p->sending->sending = false;
             p->sending = NULL;
@@ -1904,8 +1952,8 @@ int p9_client_progress_step(struct p9_client *c, u64 now_ns) {
         rc = p9_transport_progress_recv(&p->io);
         if (rc > 0) { demux_frame_locked(c, (size_t)rc); rc = 1; }
     }
-    if (rc < 0) client_mark_dead_locked(c, false);
-    if (c->dead) rc = -P9_E_IO;
+    if (rc < 0) client_mark_dead_locked(c, p->io.hungup);
+    if (c->dead) rc = client_death_status_locked(c);
     client_unlock(c);
     return rc;
 }
@@ -2540,7 +2588,8 @@ int p9_client_clunk(struct p9_client *c, u32 fid) {
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
     // A tag and room before the build, as p9_client_clunk_async: a build that found
     // no tag would fail with the fid still bound, and -P9_E_IO would strand it.
-    int de = client_await_frame_locked(c, P9_GROW_RECLAIM, P9_TCLUNK_LEN, /*may_wait=*/true);
+    int de = client_await_frame_locked(c, P9_GROW_RECLAIM, P9_TCLUNK_LEN, /*may_wait=*/true,
+                                       /*stop_ends=*/false);
     if (de != 0) CLIENT_UNLOCK_RET(c, de);
     int len = p9_session_send_clunk(&c->session, c->out_buf,
                                      client_frame_cap(c), fid,
@@ -2588,7 +2637,8 @@ static int client_clunk_async(struct p9_client *c, u32 fid, bool no_wait,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int de = client_await_frame_locked(c, P9_GROW_RECLAIM, P9_TCLUNK_LEN, !no_wait);
+    int de = client_await_frame_locked(c, P9_GROW_RECLAIM, P9_TCLUNK_LEN, !no_wait,
+                                       /*stop_ends=*/false);
     if (de != 0) CLIENT_UNLOCK_RET(c, de);
 
     int len = p9_session_send_clunk(&c->session, c->out_buf,
@@ -2693,8 +2743,8 @@ static u32 client_max_write_payload(const struct p9_client *c) {
     return (ms > P9_HDR_LEN + 16u) ? ms - (P9_HDR_LEN + 16u) : 0;
 }
 
-int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
-                    u32 count, u8 *out_data, u32 *out_count) {
+static int client_read(struct p9_client *c, u32 fid, u64 offset, u32 count,
+                       u8 *out_data, u32 *out_count, bool stop_ends) {
     if (!c) return -P9_E_INVAL;
     if (c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
     if (count > 0 && !out_data) return -P9_E_INVAL;
@@ -2708,8 +2758,9 @@ int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
     // on. Unreachable from any v1.0 mount (all >= 4096); fail closed.
     if (rmax == 0 && count > 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (count > rmax) count = rmax;      // short read; the caller loops
-    int te = client_await_send_locked(c, 0);
-    if (te != 0) CLIENT_UNLOCK_RET(c, te);
+    int te = client_await_frame_locked(c, client_grow_class(), client_frame_most(c, 0),
+                                       /*may_wait=*/true, stop_ends);
+    if (te != 0) CLIENT_UNLOCK_RET(c, te == P9_CLIENT_STOPPED ? te : -P9_E_IO);
     int len = p9_session_send_read(&c->session, c->out_buf,
                                     client_frame_cap(c),
                                     fid, offset, count);
@@ -2722,6 +2773,16 @@ int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
     if (out_count) *out_count = r.read_count;
     client_unlock(c);
     return 0;
+}
+
+int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
+                    u32 count, u8 *out_data, u32 *out_count) {
+    return client_read(c, fid, offset, count, out_data, out_count, false);
+}
+
+int p9_client_read_unless_stopped(struct p9_client *c, u32 fid, u64 offset,
+                                  u32 count, u8 *out_data, u32 *out_count) {
+    return client_read(c, fid, offset, count, out_data, out_count, true);
 }
 
 int p9_client_write(struct p9_client *c, u32 fid, u64 offset,

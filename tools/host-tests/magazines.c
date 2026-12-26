@@ -16,6 +16,7 @@
 #define PG_KERNEL 0x4u
 /* MAGAZINE_DEFINES */
 typedef uint32_t u32;
+typedef uint64_t u64;
 typedef int irq_state_t;
 typedef struct { pthread_mutex_t m; } spin_lock_t;
 // Inline (and a macro for init, which -Wunused-function still reports when
@@ -116,9 +117,15 @@ static void *owner(void *arg) {
     while(k){page_put(held[--k]);permit_back();}
     return NULL;
 }
+#ifndef NO_HELD
+#define held_pages() magazines_held_pages()
+#else
+#define held_pages() 0u
+#endif
 static void *drainer(void *arg) {
     t_cpu=(int)(long)arg;
-    for(int i=0;i<g_iters;i++)magazines_drain_all();
+    volatile u64 seen=0;(void)seen;   // or a count whose lock is gone is no read at all
+    for(int i=0;i<g_iters;i++){seen=held_pages();magazines_drain_all();}
     return NULL;
 }
 // The last try's three rules, each in the one order of steps that needs it, played by one
@@ -164,9 +171,9 @@ int main(int argc,char **argv) {
     for(int c=0;c<NCPUS;c++)pthread_join(t[c],NULL);
     // Conservation: after a final drain every page is in the zone exactly once.
     magazines_drain_all();
-    int seen[POOL]={0},dup=0;
+    int seen[POOL]={0},dup=0,held=(int)held_pages();
     for(int i=0;i<g_zone0.nfree;i++)if(seen[g_zone0.free[i]->id]++)dup++;
-    printf("summary iters=%d alias=%d double_free=%d guard=%d zone=%d/%d dup=%d refused=%d scenes=%d\n",
-           g_iters,g_alias,g_double_free,g_guard,g_zone0.nfree,g_pool,dup,g_refused,g_scenes);
-    return g_alias||g_double_free||g_guard||dup||g_zone0.nfree!=g_pool ? 3 : g_refused||g_scenes ? 4 : 0;
+    printf("summary iters=%d alias=%d double_free=%d guard=%d zone=%d/%d dup=%d held=%d refused=%d scenes=%d\n",
+           g_iters,g_alias,g_double_free,g_guard,g_zone0.nfree,g_pool,dup,held,g_refused,g_scenes);
+    return g_alias||g_double_free||g_guard||dup||held||g_zone0.nfree!=g_pool ? 3 : g_refused||g_scenes ? 4 : 0;
 }

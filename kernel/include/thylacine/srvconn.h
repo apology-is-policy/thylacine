@@ -53,6 +53,7 @@
 #include <thylacine/rendez.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
+#include <thylacine/voucher.h>
 
 struct poll_waiter;
 
@@ -264,6 +265,10 @@ struct SrvConn {
     // its whole walk, so it can never observe a freed conn).
     struct SrvConn     *ctl_next;
     struct SrvDomain   *domain; // owned admission ticket; NULL = boot
+
+    // Memory its clients have set aside for its server to allocate from. Closed by the
+    // teardown, which can run under a 9P client's lock: nothing it takes waits for that.
+    struct voucher_list vouchers;
 
     // Pollers registered on this connection's server endpoint (P5-poll-b).
     // The hook list is connection-wide because the server endpoint Spoor
@@ -521,6 +526,9 @@ bool srvconn_peer_console(const struct SrvConn *cn);
 // srvconn_server_stripes — the service poster's (corvus's) stripes tag at
 // mint. SYS_SRV_PEER's poster gate compares this against the caller.
 u64 srvconn_server_stripes(const struct SrvConn *cn);
+
+// Every voucher that the maker did not close, on any connection.
+void srvconn_vouchers_end(const struct voucher_maker *maker);
 
 // =============================================================================
 // Raw byte transport.

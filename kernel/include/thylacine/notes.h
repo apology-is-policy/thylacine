@@ -225,9 +225,12 @@ struct Thread;
 // (Thylacine has no core files at v1.0 -- tty:quit terminates without one).
 enum note_default {
     NOTE_DFL_TERMINATE = 0,  // interrupt, kill, pipe, tty:quit, tty:hup
-    NOTE_DFL_STOP      = 1,  // tty:susp -- the job-control suspend (I-20)
+    NOTE_DFL_STOP      = 1,  // tty:susp, tty:ttin -- the job-control stops (I-20)
     NOTE_DFL_IGNORE    = 2,  // child_exit, tty:winch, tty:cont
 };
+
+// The signal a parent's wait reports a job stop by, for a note whose default is one.
+u8 notes_stop_signal(const char *name);
 
 #ifdef KERNEL_TESTS
 // The default action for a supported note name; NOTE_DFL_TERMINATE for an
@@ -392,12 +395,15 @@ _Static_assert(sizeof(NOTE_NAME_THREADINT) <= NOTE_NAME_MAX,
 // or self-management catches it, when EVERY thread masks the family (POSIX
 // pending -- the EL0 tail's stop consumer takes it once the mask lifts), or
 // when the Proc has no thread yet, and the tail's stop arm applies the
-// deferred default for the last two); tty:winch /
+// deferred default for the last two); tty:ttin (a read of the terminal from the
+// background, PTY-DESIGN 4.2) stops the same way, but the kernel posts it for the
+// reader's own group and never for an orphaned one; tty:winch /
 // tty:cont are informational (queue for the fd-read path, no default
 // action -- the pipe/child_exit shape; cont's RESUME side effect is the
 // kernel stop-clear -- proc_job_cont_pgrp -- not a note disposition).
 #define NOTE_NAME_TTY_WINCH  "tty:winch"  // SIGWINCH -- winsize changed
 #define NOTE_NAME_TTY_SUSP   "tty:susp"   // SIGTSTP  -- default STOP (PTY-1f)
+#define NOTE_NAME_TTY_TTIN   "tty:ttin"   // SIGTTIN  -- default STOP (PTY-DESIGN 4.2)
 #define NOTE_NAME_TTY_CONT   "tty:cont"   // SIGCONT  -- resume (kernel side)
 #define NOTE_NAME_TTY_QUIT   "tty:quit"   // SIGQUIT  -- default terminate
 #define NOTE_NAME_TTY_HUP    "tty:hup"    // SIGHUP   -- default terminate
@@ -406,6 +412,8 @@ _Static_assert(sizeof(NOTE_NAME_TTY_WINCH) <= NOTE_NAME_MAX,
                "NOTE_NAME_TTY_WINCH does not fit NOTE_NAME_MAX");
 _Static_assert(sizeof(NOTE_NAME_TTY_SUSP) <= NOTE_NAME_MAX,
                "NOTE_NAME_TTY_SUSP does not fit NOTE_NAME_MAX");
+_Static_assert(sizeof(NOTE_NAME_TTY_TTIN) <= NOTE_NAME_MAX,
+               "NOTE_NAME_TTY_TTIN does not fit NOTE_NAME_MAX");
 _Static_assert(sizeof(NOTE_NAME_TTY_CONT) <= NOTE_NAME_MAX,
                "NOTE_NAME_TTY_CONT does not fit NOTE_NAME_MAX");
 _Static_assert(sizeof(NOTE_NAME_TTY_QUIT) <= NOTE_NAME_MAX,
@@ -449,6 +457,7 @@ enum note_death_sig {
     NOTE_SIG_TRAP = 5,  NOTE_SIG_ABRT = 6,  NOTE_SIG_BUS  = 7,  NOTE_SIG_FPE  = 8,
     NOTE_SIG_KILL = 9,  NOTE_SIG_USR1 = 10, NOTE_SIG_SEGV = 11, NOTE_SIG_USR2 = 12,
     NOTE_SIG_PIPE = 13, NOTE_SIG_TERM = 15,
+    NOTE_SIG_TSTP = 20, NOTE_SIG_TTIN = 21,   // what a job stop is reported by
 };
 
 // The signal a death by the note `name` records: a snare:* name, or a
@@ -609,7 +618,7 @@ bool notes_table_governs(const struct Proc *p);
 // table's ignored row. Pure; no lock required (each read is a single atomic load).
 //
 // Exists because a decider that runs INSTEAD of notes_post cannot rely on the
-// SIG_IGN drop inside it. proc_tty_susp_would_stop_locked is the caller that
+// SIG_IGN drop inside it. proc_tty_would_stop_locked is the caller that
 // needs this: its uncaught arm stops the Proc directly, generating no note, so
 // a phenotyped Proc's disposition has to be consulted before the decision
 // rather than during the post.

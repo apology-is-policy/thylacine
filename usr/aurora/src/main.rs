@@ -954,6 +954,13 @@ pub extern "C" fn rs_main() -> i64 {
                                 // Stale offer -- a newer CONFIGURE is in
                                 // the queue and carries the current one.
                             }
+                            // The console stays the size it was, in the bigger or
+                            // smaller pane: the sub-floor arm's case, and its repaint.
+                            Err(TapError::NoRoom) => {
+                                for d in term.dirty.iter_mut() {
+                                    *d = true;
+                                }
+                            }
                             Err(TapError::Gone) => {
                                 console = console_gone();
                                 continue 'pass;

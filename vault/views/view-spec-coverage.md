@@ -33,7 +33,7 @@ convention is the whole mapping; a module whose note is named otherwise
 reads as missing, which is the intended pressure.
 
 <!-- generated:begin -->
-**63 dossiered · 2 missing · 65 modules.**
+**69 dossiered · 2 missing · 71 modules.**
 
 | module | spec note | state |
 |---|---|---|
@@ -75,15 +75,20 @@ reads as missing, which is the intended pressure.
 | pipe.tla | [[spec-pipe]] | dossiered |
 | poll.tla | [[spec-poll]] | dossiered |
 | poll_defer.tla | [[spec-poll-defer]] | dossiered |
+| poll_due.tla | [[spec-poll-due]] | dossiered |
 | poll_owed.tla | [[spec-poll-owed]] | dossiered |
 | poll_walk.tla | [[spec-poll-walk]] | dossiered |
+| pressure.tla | [[spec-pressure]] | dossiered |
 | pty.tla | [[spec-pty]] | dossiered |
+| pty_read.tla | [[spec-pty-read]] | dossiered |
 | pty_stop.tla | [[spec-pty-stop]] | dossiered |
 | reader_frame.tla | [[spec-reader-frame]] | dossiered |
+| retain.tla | [[spec-retain]] | dossiered |
 | sched_alpha.tla | [[spec-sched-alpha]] | dossiered |
 | sched_ctxsw.tla | [[spec-sched-ctxsw]] | dossiered |
 | sched_oncpu.tla | [[spec-sched-oncpu]] | dossiered |
 | sched_rebalance.tla | [[spec-sched-rebalance]] | dossiered |
+| sched_slice.tla | [[spec-sched-slice]] | dossiered |
 | sched_tickless.tla | [[spec-sched-tickless]] | dossiered |
 | scheduler.tla | [[spec-scheduler]] | dossiered |
 | send_room.tla | [[spec-send-room]] | dossiered |
@@ -100,6 +105,7 @@ reads as missing, which is the intended pressure.
 | torpor.tla | [[spec-torpor]] | dossiered |
 | torpor_key.tla | [[spec-torpor-key]] | dossiered |
 | tsleep.tla | [[spec-tsleep]] | dossiered |
+| voucher.tla | [[spec-voucher]] | dossiered |
 | weft.tla | [[spec-weft]] | dossiered |
 | weft_readiness.tla | [[spec-weft-readiness]] | dossiered |
 <!-- generated:end -->

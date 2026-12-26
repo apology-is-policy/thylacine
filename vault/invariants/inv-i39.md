@@ -7,13 +7,16 @@ guards: [sub-kernel-devproc, sub-kernel-proc, sub-kernel-hwdebug]
 validated-by: [spec-debug-stop, spec-debug-step, prose, gate-smp]
 strength: spec
 created: 2026-08-02
-updated: 2026-08-03
+updated: 2026-12-25
 ---
 ## Statement
 
 Debugging another Proc requires **naming it** (it is reachable in the
 debugger's namespace) **and** passing a two-axis gate: the debugger is the
 target's owner, or holds the host-owner or the cross-identity debug capability.
+An owner passes only when its capabilities cover the target's and the target is
+charged to its own memory account or to one below it
+([[dec-2026-12-25-debug-account]]).
 
 Given authority, three further clauses bound what it may do:
 

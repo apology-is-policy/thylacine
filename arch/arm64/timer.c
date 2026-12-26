@@ -201,8 +201,8 @@ void timer_irq_handler(u32 intid, void *arg) {
     // and avoiding a multi-writer read-modify-write data race.
     if (smp_cpu_idx_self() == 0) g_ticks++;
 
-    // P2-Bc: scheduler tick. Decrements current's slice; sets
-    // need_resched if expired so preempt_check_irq triggers a
+    // P2-Bc: scheduler tick. Charges current for what it ran; sets
+    // need_resched if its slice is over so preempt_check_irq triggers a
     // context switch on IRQ-return. No-op before sched_init. Runs on
     // EVERY CPU's tick (per-CPU state); secondaries get it now too.
     sched_tick();

@@ -440,6 +440,8 @@
 (*                                   EventuallyRetired +                  *)
 (*                                   PresentableEventuallyRetired.        *)
 (*                                   Expected: green.                     *)
+(*   tapestry_present_ask_again.cfg          ALLOW_ASK_AGAIN on top of   *)
+(*                                   the clean cfg. Expected: green.      *)
 (*   tapestry_present_buggy_punbind_skipped.cfg  NoTornPresentable --     *)
 (*                                   expected VIOLATED (W-3b gap 7).      *)
 (*   tapestry_present_buggy_pdrain_skipped.cfg   NoTornPresentable --     *)
@@ -469,7 +471,8 @@ CONSTANTS
     BUGGY_READBACK_FREE,       \* BOOLEAN -- retire is blind to an in-flight readback (C-6).
     ALLOW_PRESENTABLE,         \* BOOLEAN -- enable the W-3b presentable (venus WSI) path.
     BUGGY_PUNBIND_SKIPPED,     \* BOOLEAN -- unref the presentable without unbinding (W-3b).
-    BUGGY_PDRAIN_SKIPPED       \* BOOLEAN -- presentable teardown blind to its compose (W-3b).
+    BUGGY_PDRAIN_SKIPPED,      \* BOOLEAN -- presentable teardown blind to its compose (W-3b).
+    ALLOW_ASK_AGAIN            \* BOOLEAN -- enable a refused map and a repeated Tweft.
 
 ASSUME ALLOW_DESTROY            \in BOOLEAN
 ASSUME ALLOW_REWEAVE            \in BOOLEAN
@@ -486,6 +489,7 @@ ASSUME BUGGY_READBACK_FREE      \in BOOLEAN
 ASSUME ALLOW_PRESENTABLE        \in BOOLEAN
 ASSUME BUGGY_PUNBIND_SKIPPED    \in BOOLEAN
 ASSUME BUGGY_PDRAIN_SKIPPED     \in BOOLEAN
+ASSUME ALLOW_ASK_AGAIN          \in BOOLEAN
 
 VARIABLES
     wstate,      \* [Gens -> {"none","woven","live","retiring","gone"}]
@@ -697,6 +701,31 @@ MapStale(g) ==
     /\ staleMapped' = TRUE
     /\ UNCHANGED <<wstate, backed, serverRef, slot, intransfer, displayed,
                    attached, inblit, filled, inread, destroyReq>>
+    /\ UNCHANGED pvars
+
+\* The kernel refuses the map AFTER it took the token: the client has no room
+\* for the pages. The token is spent and nothing is mapped.
+MapRefused(g) ==
+    /\ ALLOW_ASK_AGAIN
+    /\ armed[g]
+    /\ wstate[g] \in {"woven", "live"}
+    /\ armed' = [armed EXCEPT ![g] = FALSE]
+    /\ UNCHANGED <<wstate, backed, serverRef, mapped, slot, intransfer, displayed,
+                   attached, inblit, filled, inread, staleMapped, destroyReq>>
+    /\ UNCHANGED pvars
+
+\* The client asks again. The server is not told what became of the token, so
+\* it arms another whether the last map was refused or stands; one that was not
+\* claimed is disarmed first, so there is never a second (a second one, which a
+\* retire would not know of, is BUGGY_STALE_MAP's token). mapped[g] reads "at
+\* least one mapping", and ClunkMap the end of the last.
+AskAgain(g) ==
+    /\ ALLOW_ASK_AGAIN
+    /\ ~armed[g]
+    /\ wstate[g] \in {"woven", "live"}
+    /\ armed' = [armed EXCEPT ![g] = TRUE]
+    /\ UNCHANGED <<wstate, backed, serverRef, mapped, slot, intransfer, displayed,
+                   attached, inblit, filled, inread, staleMapped, destroyReq>>
     /\ UNCHANGED pvars
 
 ClunkMap(g) ==
@@ -1138,6 +1167,7 @@ Next ==
     \/ PDestroy \/ PClientRelease \/ PServerRelease \/ PFree
     \/ \E g \in Gens :
          \/ Map(g) \/ MapStale(g) \/ ClunkMap(g)
+         \/ MapRefused(g) \/ AskAgain(g)
          \/ ServerRelease(g) \/ Free(g) \/ FreeNoQuiesce(g)
          \/ Attach(g) \/ Detach(g)
          \/ ComposeBlit(g) \/ ComposeComplete(g)

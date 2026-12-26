@@ -4,7 +4,7 @@ use super::wire::*;
 use super::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration as Wait;
 
@@ -90,6 +90,8 @@ pub struct Proc {
     whole: Arc<Mutex<Whole>>,
     /// A note is there for this thread.
     pub note: Arc<AtomicBool>,
+    /// How often it has looked in vain at what it waits for.
+    looks: Arc<AtomicU64>,
     /// Somebody asked for its end: pthread_cancel(3).
     pub cancelled: Arc<AtomicBool>,
 }
@@ -173,6 +175,7 @@ impl Proc {
         let p = Proc {
             whole: Arc::new(Mutex::new(Whole(k))),
             note: Arc::default(),
+            looks: Arc::default(),
             cancelled: Arc::default(),
         };
         p.enter();
@@ -191,6 +194,7 @@ impl Proc {
         let p = Proc {
             whole: self.whole.clone(),
             note: Arc::default(),
+            looks: Arc::default(),
             cancelled: Arc::default(),
         };
         let q = p.clone();
@@ -199,6 +203,16 @@ impl Proc {
             f()
         });
         (p, t)
+    }
+
+    /// Until this thread, another's, stands in a wait and has looked in vain at what there is
+    /// now: the first of the two looks may have begun before.
+    pub fn waits(&self) {
+        let (t0, n) = (Instant::now(), self.looks.load(Ordering::SeqCst));
+        while self.looks.load(Ordering::SeqCst) < n + 2 {
+            assert!(t0.elapsed() < PATIENCE, "it does not wait");
+            std::thread::sleep(Wait::from_micros(100));
+        }
     }
 
     /// The flag and nothing else: the kernel has no note for SIGCANCEL, so a wait goes on.
@@ -265,6 +279,7 @@ impl Proc {
                 return Err(EINTR);
             }
             assert!(t0.elapsed() < PATIENCE, "a system call never returned");
+            self.looks.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Wait::from_micros(100));
         }
     }
@@ -450,6 +465,7 @@ impl Proc {
                 if slow && self.note.swap(false, Ordering::SeqCst) {
                     return Err(EINTR);
                 }
+                self.looks.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Wait::from_micros(100));
             }
             f.lock().unwrap().at += b.len() as u64;
@@ -563,6 +579,7 @@ impl Proc {
                 return Err(EINTR);
             }
             assert!(t0.elapsed() < PATIENCE, "a poll never returned");
+            self.looks.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Wait::from_micros(200));
         }
     }

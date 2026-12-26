@@ -15,7 +15,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON.md", "docs/BROWSER-IPC-DESIGN.md section 10"]
 created: 2026-09-09
-updated: 2026-12-22
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -32,8 +32,8 @@ compositor or kernel code.
 Two deliberate reuses keep the new surface small: the DECODE is [[sub-view]]'s
 (`view::confined::decode`: a `view-decode` child that can reach nothing parses the
 picture, since 2026-12-22, operator vote 16; before that gallery decoded in its own
-process), and the compositor path is libtapestry's identical
-`Surface::fullscreen` cycle tapestry-demo uses.
+process), and the compositor path is libtapestry's `Window` ([[sub-libtapestry]]), which
+gives the pixels back while the window is hidden and has them painted anew when it is shown.
 
 ## Contract
 
@@ -68,9 +68,9 @@ than panics.
 **The client body (`main.rs`).** Read (`slurp_capped`, `view::READ_CAP`, 16 MiB) -> sniff
 (anything but a PNG or JPEG ends here, with no child started) ->
 `view::confined::decode(bytes, GALLERY_MAX_PIXELS)`, which takes the bytes, so the
-compressed input is gone before the event loop -> `Surface::fullscreen`
-(bounded connect retry, a labelled block that yields the Surface -- no post-loop
-`unwrap`) -> a `Gallery · <path>` pane title -> `FrameIntent::Static` -> `paint` into `pixels()` -> `present(None)`.
+compressed input is gone before the event loop -> `Window::fullscreen`
+(bounded connect retry, a labelled block that yields the Window -- no post-loop
+`unwrap`) -> a `Gallery · <path>` pane title -> `FrameIntent::Static` -> at each `Turn::Paint`, the first of which brings the pane's size, `paint` into `pixels()` -> `present(None)`.
 `GALLERY_MAX_PIXELS` = 12 Mpx is told to the decoder, which checks it from the headers
 BEFORE the decode, and again to `Answer::parse` and the claim, which hold the answer to
 it. The decoder's page budget follows from it (`view::decoder_pages`, 432 MiB: the
@@ -81,8 +81,9 @@ now follow the system's memory is an open policy question (OPEN-BUGS). The succe
 (`gallery: <path> WxH shown FWxFH at OX,OY on DWxDH`, where WxH is the NATIVE
 raster and FWxFH the fitted size) -- printed only after a successful present, so
 it is the end-to-end witness the E2E keys on. Then an event loop: `TEV_KEY` ->
-`is_exit_key`; `TEV_CLOSE` -> exit; `TEV_CONFIGURE` -> `handle_configure` and, on
-ANY `Ok`, a full repaint + present. A refused present is retried every 100 ms for
+`is_exit_key`; `TEV_CLOSE` -> exit; `Turn::Paint` -> a full repaint + present (`repaint`), after a new size, a redraw request or
+pixels that came back; `Turn::Dark` -> one line for the user, `no memory for its display; it is shown when memory is free`. Only the
+raster is held while the window is hidden. A refused present is retried every 100 ms for
 31 s (`present_retrying`): the compositor's engine refuses work while it is stalled
 behind another client's GPU queue and revives when that work retires, and past its
 30-s abandonment bound it is dead and the refusal stands (vote 72).
@@ -115,11 +116,12 @@ EventRing + one Loom ring), whose ring lifecycle libtapestry owns.
 - `no compositor` (connect retries exhausted) -> exit 1.
 - `not a PNG or JPEG picture`, a decode error, or one of the decoder's own failures
   ([[sub-view]], Error paths) -> exit 1 (no fallback).
-- `present failed` / `re-present failed` / `event stream ended` -> exit 1.
+- `present failed` / `its window ended` -> exit 1.
+- No memory for the pixels, at the start or when the window is shown again -> it stays, dark, asks again as memory comes back, and says so once.
 - The compositor gone (`TapError::Gone` from an event, a present, the title
   ctl or a configure; COMPOSITOR-SUPERVISION 6) -> the pass ends, dropping the
   surface and its mapping before the kernel's reaper, and the viewer
-  re-attaches (`Surface::fullscreen_within`, the keeper's horizon), names,
+  re-attaches (`Window::fullscreen_within`, the keeper's horizon), names,
   paints and presents its decoded raster again; `no compositor came back`
   past the horizon -> exit 1. The present retry returns `Gone` at once.
 - usage / non-UTF-8 path -> exit 2.

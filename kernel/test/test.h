@@ -107,6 +107,13 @@ int test_probe_lookup(const char *path, const void **blob, size_t *size);
 #define TEST_SCRATCH_MAX 8u
 void *test_scratch(size_t n);
 
+// What a scripted 9P server answers to Tversion, Tattach and Twalk (every walked name
+// is a file with P9_QTPOLL, the first at path 0x10), and a reply that is a header
+// alone. The frame's length, or -1. Bodies in test_dev9p.c.
+int test_p9_handshake_reply(const u8 *req, size_t req_len, u8 type, u16 tag,
+                            u8 *resp, size_t resp_cap);
+int test_p9_header_reply(u8 *resp, size_t cap, u8 type, u16 tag);
+
 // A zeroed heap block for a fixture a kernel thread may still reach after its
 // test returns (the case test_scratch bars): kept for the life of the kernel,
 // as a static would be, at no cost to the image. `slot` is the file's pointer:
@@ -265,6 +272,32 @@ bool test_proc_threads_freed(struct Proc *p);
 // the suite.
 void test_proc_free_drained(struct Proc *p);
 
+// A file of a 9P session over `cn` with no server behind it: only the handshake is answered,
+// from a script. The transport and the client are the caller's to end, the client when *ready.
+struct p9_client;
+struct p9_srvconn_transport;
+struct Spoor;
+struct SrvConn;
+struct Spoor *test_srv_file(struct SrvConn *cn, struct p9_client *cl,
+                            struct p9_srvconn_transport *tr, bool *ready);
+
+// Only a test rewrites a Proc's account: SHARED-MEMORY-ACCOUNTING.md section 4 keeps it for
+// the Proc's life. Takes a reference of its own, and only on a Proc that holds nothing yet.
+struct MemoryAccount;
+void test_proc_adopt(struct Proc *p, struct MemoryAccount *a);
+// The same with a new account that only p refers to, so that what p's claims cost can be
+// read on it. False when there is no memory for one.
+bool test_proc_own_account(struct Proc *p);
+// The pages that the claims on p's account cost.
+u64 test_proc_retains(struct Proc *p);
+
+// Everything the retention claims have out, and the refunds nobody had paid for. The suite
+// runs alone, so what differs across one test is that test's. An account costs the root a
+// page of CLASS_META until its last reference goes, which is how `accounts` counts them.
+struct test_retained { u64 units, members, holds, unpaired, accounts; };
+struct test_retained test_retained_now(void);
+bool test_retained_same(const struct test_retained *was);
+
 // A user-Proc fixture thread is freed at its last switch-out (ARCH 7.3.2), so
 // once readied it is read by tid under its Proc's threads_lock, never through
 // the pointer its create returned. present is false once it has been freed.
@@ -368,9 +401,9 @@ struct test_caught_leg test_caught_run(struct Proc *p, long (*call)(void *arg),
                                        void (*release)(void *arg), void *arg,
                                        bool pre_post);
 
-// The buddy's free count with every CPU's magazine returned to it. A page in a
-// magazine is free but phys_free_pages does not count it, so an exact round trip
-// over the raw count moves with a refill, a drain or a migration, nothing leaked.
+// The free count with every CPU's magazine returned to the buddy. phys_free_pages reads
+// the buddy and then the sets, so a page that a peer moves between them meanwhile is
+// counted twice or not at all: an exact round trip is over this one.
 u64 test_free_pages_settled(void);
 
 // TEST_YIELD_UNTIL(cond) — wait for a PEER-THREAD observable, bounded.

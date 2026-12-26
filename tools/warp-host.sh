@@ -20,6 +20,7 @@
 #   tools/warp-host.sh set-aside-late  # is a chain that ends after its compositor died counted by the next one?
 #   tools/warp-host.sh gap-late   # does a device that answers every command of the gap late keep the next compositor out?
 #   tools/warp-host.sh pair-restart  # does a Lictor started after one that was ended serve the display and no Vulkan? (venus)
+#   tools/warp-host.sh fund      # who pays for a GPU buffer: one voucher for buffer after buffer, read off the client's account
 #   tools/warp-host.sh ring-late  # does a ring a program maps keep the next compositor out? (venus)
 #   tools/warp-host.sh handles    # 4096 live buffers, a handle each in the compositor and in Lictor, then a new client
 #   tools/warp-host.sh readback  # Warp-C C-6 gate: the compositor readback arm is fenced + deferred under a deep queue (+ the F2b measurement)
@@ -799,6 +800,17 @@ prove)
         echo "WARP-2 GATE: VERIFIED"
     else
         echo "WARP-2 GATE: UNVERIFIED (need WARP-PROVE PASS + the scenario pass line)"
+        exit 1
+    fi
+    ;;
+fund)
+    out="$REPO_ROOT/build/warp-fund.log"
+    ssh "$HOST" "cd $RREPO && ${RENV}expect tools/warp/warp-fund.exp" | tee "$out" || true
+    echo "== fund verdict =="
+    if grep -q "WARP-FUND PASS" "$out" && grep -q "PASS: warp-fund" "$out"; then
+        echo "GPU FUNDING GATE: VERIFIED"
+    else
+        echo "GPU FUNDING GATE: UNVERIFIED (need WARP-FUND PASS + the scenario pass line)"
         exit 1
     fi
     ;;

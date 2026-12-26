@@ -16,16 +16,27 @@
 
 #include "test.h"
 
+#include <thylacine/addrspace.h>
 #include <thylacine/burrow.h>
+#include <thylacine/caps.h>
 #include <thylacine/dma_handle.h>
 #include <thylacine/handle.h>   // handle_alloc/close for the SYS_DMA_SEGMENTS legs
+#include <thylacine/errno.h>
+#include <thylacine/exec.h>
 #include <thylacine/extinction.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
+#include <thylacine/retain.h>
+#include <thylacine/spoor.h>
+#include <thylacine/thread.h>
+#include <thylacine/vivarium.h>
 #include <thylacine/proc.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
+#include <thylacine/voucher.h>
 
 #include "../../arch/arm64/uart.h"
+#include "../../mm/slub.h"
 #include "../../mm/phys.h"   // alloc_pages/free_pages for the hand-built skein
 #include <thylacine/syscall.h>
 
@@ -252,6 +263,279 @@ void test_dma_map_proc_free_releases_kobj(void) {
     proc_free(p);
     TEST_EXPECT_EQ(kobj_dma_live_count(), live_before,
                    "kobj freed after proc_free walks VMAs + Burrows");
+}
+
+// A buffer of four pages at `at` that nothing but its mapping keeps.
+static bool dma_mapped_alone(struct Proc *p, u64 at) {
+    struct KObj_DMA *kd = kobj_dma_create(TEST_DMA_SIZE_4PAGE, NULL);
+    hidx_t h = kd ? handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd) : -1;
+    if (kd && h < 0) kobj_dma_unref(kd);
+    return h >= 0 && sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0 && handle_close(p, h) == 0;
+}
+
+// A driver's buffer costs its account once, whatever names it: a handle, a mapping, the
+// pieces a mapping is cut into (SHARED-MEMORY-ACCOUNTING.md section 16).
+static const char *dma_retention(struct Proc *p, const struct MemoryAccount *mine) {
+    const char *error = NULL;
+    const u64 at = 0x140000000ull, len = TEST_DMA_SIZE_4PAGE;
+    struct KObj_DMA *kd = kobj_dma_create(len, NULL);
+#define DR(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
+#define PAID account_used(mine, CLASS_RETAIN)
+    DR(kd, "a buffer");
+    static const char *const step[] = { "retain_unit", "retain_member", "retain_hold" };
+    for (unsigned i = 0; i < 2; i++) {
+        struct test_retained now = test_retained_now();
+        kmem_cache_test_refuse(step[i], 0);
+        hidx_t no = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
+        DR(kmem_cache_test_refused() && no == -T_E_NOMEM, "a handle whose claim is refused is not made");
+        DR(PAID == 0u && test_retained_same(&now), "and leaves nothing");
+    }
+    u32 slots = 0;
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
+    for (hidx_t at_h = 0; at_h < HANDLE_TEST_LIMIT; at_h++) slots += handle_reserve(p, at_h) == at_h;
+    struct test_retained full = test_retained_now();
+    hidx_t h = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
+    bool even = PAID == 0u;
+    for (hidx_t at_h = 0; at_h < HANDLE_TEST_LIMIT; at_h++) handle_unreserve(p, at_h);
+    handle_table_limit_for_test(p, 0);
+    DR(slots == HANDLE_TEST_LIMIT && h == -T_E_MFILE && even, "a handle with no slot left costs nothing");
+    DR(test_retained_now().members == full.members, "nor stays in a list");
+    h = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
+    DR(h >= 0, "a handle");
+    kd = NULL;                                          // the handle's now
+    DR(PAID == 4u, "pays for the whole buffer");
+    for (unsigned i = 0; i < 3; i++) {
+        struct test_retained now = test_retained_now();
+        kmem_cache_test_refuse(step[i], 0);
+        s64 no = sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW);
+        DR(kmem_cache_test_refused() && no == -T_E_NOMEM, "a mapping whose claim is refused is not made");
+        DR(!vma_lookup(p, at) && PAID == 4u && test_retained_same(&now), "and leaves nothing");
+    }
+    DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0, "mapped");
+    DR(PAID == 4u, "a mapping beside the handle costs nothing more");
+    struct test_retained mapped = test_retained_now();
+    DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) == -1, "a second at its address is refused");
+    DR(PAID == 4u && test_retained_same(&mapped), "and its claim goes back");
+    DR(handle_close(p, h) == 0 && PAID == 4u, "without the handle the mapping pays");
+    DR(!sys_burrow_detach_for_proc(p, at + PAGE_SIZE, PAGE_SIZE), "a hole in the middle");
+    DR(vma_lookup(p, at) && vma_lookup(p, at + 2u * PAGE_SIZE), "two pieces are left");
+    DR(PAID == 4u, "which still keep all of it");
+    DR(!sys_burrow_detach_for_proc(p, at, PAGE_SIZE) && PAID == 4u, "one goes, the other pays");
+    DR(!sys_burrow_detach_for_proc(p, at + 2u * PAGE_SIZE, 2u * PAGE_SIZE) && PAID == 0u,
+       "the last piece gives it back");
+
+    // Who removes a mapping pays until its pages have gone, whoever settles meanwhile.
+    DR(dma_mapped_alone(p, at), "a second buffer, mapped alone");
+    struct vma_dead gone = { 0 }, other = { 0 };
+    spin_lock(&p->as->lock);
+    int rc = vma_detach_range_in(p->as, true, p, at, len, 0, &gone);
+    spin_unlock(&p->as->lock);
+    bool left = gone.burrows && gone.owed;
+    vma_dead_finish(&other);                            // as a close among the frees would
+    u64 due = PAID;
+    vma_dead_finish(&gone);
+    DR(rc == 0 && left, "removed, with its pages and its claim still to go");
+    DR(due == 4u, "nobody else's removal settles it");
+    DR(PAID == 0u && !gone.burrows && !gone.owed, "its own does, once");
+
+    // And with the Proc: a handle, a whole mapping and the pieces of another buffer.
+    kd = kobj_dma_create(len, NULL);
+    DR(kd, "a third buffer");
+    h = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
+    DR(h >= 0, "its handle");
+    kd = NULL;
+    DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0 &&
+       sys_dma_map_for_proc(p, (u64)h, at + len, VMA_PROT_RW) >= 0, "mapped twice");
+    DR(!sys_burrow_detach_for_proc(p, at + PAGE_SIZE, PAGE_SIZE) && PAID == 4u, "one in pieces");
+done:
+    if (kd) kobj_dma_unref(kd);
+#undef PAID
+#undef DR
+    return error;
+}
+void test_dma_buffer_pays_retention(void) {
+    struct test_retained was = test_retained_now();
+    u64 live = kobj_dma_live_count();
+    struct MemoryAccount *mine = account_child(account_root());
+    struct Proc *p = proc_alloc();
+    if (p && mine) test_proc_adopt(p, mine);
+    if (p) p->caps = CAP_HW_CREATE;
+    const char *error = p && mine ? dma_retention(p, mine) : "a Proc and its account";
+    if (p) test_proc_free_drained(p);
+    u64 left = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    if (mine) account_unref(mine);
+    TEST_ASSERT(error == NULL, error);
+    TEST_EXPECT_EQ(left, 0ull, "a Proc's end gives back what it held");
+    TEST_EXPECT_EQ(kobj_dma_live_count(), live, "and no buffer outlives it");
+    TEST_ASSERT(test_retained_same(&was), "nor a claim, a record or the account");
+}
+
+// Each call that can take a mapping away gives its claim back, and only with the last piece.
+enum { BY_DETACH, BY_MUNMAP, BY_FIXED_MEMORY, BY_FIXED_FILE, REMOVERS };
+static bool removed_by(struct Proc *p, u32 door, hidx_t file, u64 at, u64 len) {
+    const u32 rw = (u32)(VIV_PROT_READ | VIV_PROT_WRITE);
+    switch (door) {
+    case BY_DETACH:       return sys_burrow_detach_for_proc(p, at, len) == 0;
+    case BY_MUNMAP:       return sys_munmap_range_for_proc(p, at, len) == 0;
+    case BY_FIXED_MEMORY: return sys_mmap_fixed_anon_for_proc(p, at, len, rw) == (s64)at;
+    default:              return sys_mmap_fixed_file_for_proc(p, at, (u64)file, len, rw, 0) == (s64)at;
+    }
+}
+static const char *removers_settle(struct Proc *p, const struct MemoryAccount *mine, hidx_t file) {
+    static const char *const kept[REMOVERS] = {
+        "a detach of one page keeps the claim", "a munmap of one page keeps the claim",
+        "MAP_FIXED memory over one page keeps the claim", "a MAP_FIXED file over one page keeps the claim" };
+    static const char *const settled[REMOVERS] = {
+        "a detach gives the claim back", "a munmap gives the claim back",
+        "MAP_FIXED memory gives the claim back", "a MAP_FIXED file gives the claim back" };
+    const u64 at = EXEC_USER_BURROW_BASE + 0x200000ull, len = TEST_DMA_SIZE_4PAGE;
+    struct test_retained none = test_retained_now();
+    u64 live = kobj_dma_live_count();
+    for (u32 door = 0; door < REMOVERS; door++) {
+        if (!dma_mapped_alone(p, at) || account_used(mine, CLASS_RETAIN) != 4u) return "a mapping that pays alone";
+        if (!removed_by(p, door, file, at + PAGE_SIZE, PAGE_SIZE))              return "the second page removed";
+        if (account_used(mine, CLASS_RETAIN) != 4u)                             return kept[door];
+        if (!removed_by(p, door, file, at, len))                                return "all four removed";
+        if (account_used(mine, CLASS_RETAIN) != 0u || !test_retained_same(&none)) return settled[door];
+        if (kobj_dma_live_count() != live)                                      return "and the buffer is gone";
+        if (sys_burrow_detach_for_proc(p, at, len) != 0)                        return "the range is empty again";
+    }
+    return NULL;
+}
+void test_dma_each_remover_settles(void) {
+    struct test_retained was = test_retained_now();
+    size_t size = 0;
+    struct Spoor *exe = exec_resolve_from_namespace(current_thread()->proc, "/bin/hello", 10, &size);
+    struct MemoryAccount *mine = account_child(account_root());
+    struct Proc *p = proc_alloc();
+    if (p && mine) test_proc_adopt(p, mine);
+    if (p) p->caps = CAP_HW_CREATE;
+    hidx_t file = p && exe ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, exe) : -1;
+    if (exe && file < 0) spoor_clunk(exe);
+    const char *error = p && mine && file >= 0 ? removers_settle(p, mine, file) : "a Proc, its account and a file";
+    if (p) test_proc_free_drained(p);
+    if (mine) account_unref(mine);
+    TEST_ASSERT(error == NULL, error);
+    TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+}
+
+// The limit of the account that would have to keep a buffer refuses the handle, as want of
+// memory does, and the caller still has the buffer.
+void test_dma_a_limit_refuses_a_buffer(void) {
+    struct test_retained was = test_retained_now();
+    struct MemoryAccount *mine = account_child(account_root());
+    struct Proc *p = proc_alloc();
+    struct KObj_DMA *four = kobj_dma_create(TEST_DMA_SIZE_4PAGE, NULL), *one = kobj_dma_create(PAGE_SIZE, NULL);
+    const char *error = p && mine && four && one ? NULL : "a Proc, its account and two buffers";
+    if (!error) {
+        test_proc_adopt(p, mine);
+        p->caps = CAP_HW_CREATE;
+        u64 limit[ACCOUNT_CLASSES];
+        for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) limit[c] = ACCOUNT_LIMIT_NONE;
+        limit[CLASS_RETAIN] = TEST_DMA_SIZE_4PAGE;
+        if (account_set_limits(mine, limit) != 0) error = "it may keep four pages";
+    }
+    hidx_t h = error ? -1 : handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, four);
+    if (!error && h < 0) error = "control: a handle to four";
+    if (h >= 0) four = NULL;
+    hidx_t fifth = error ? -1 : handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, one);
+    if (!error && fifth != -T_E_NOMEM) error = "a fifth page is refused";
+    if (!error && account_used(mine, CLASS_RETAIN) != 4u) error = "and not paid for";
+    if (!error && sys_dma_map_for_proc(p, (u64)h, 0x140000000ull, VMA_PROT_READ) < 0) error = "what it keeps already it may map";
+    if (h >= 0) (void)handle_close(p, h);
+    if (!error) fifth = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, one);
+    if (!error && fifth != -T_E_NOMEM) error = "the mapping still keeps the four";
+    if (fifth >= 0) one = NULL;         // granted after all: the table's
+    if (p) test_proc_free_drained(p);
+    if (four) kobj_dma_unref(four);
+    if (one) kobj_dma_unref(one);
+    if (mine) account_unref(mine);
+    TEST_ASSERT(error == NULL, error);
+    TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+}
+
+// An account pays until the pages have gone: at the refund there is no buffer left, whichever
+// was the last to keep it. The figures before and after are the same in either order.
+enum { LAST_CLOSE, LAST_DETACH, LAST_HANDLE_AT_EXIT, LAST_MAPPING_AT_EXIT, LASTS };
+void test_dma_retention_ends_last(void) {
+    static const char *const made_of[LASTS] = {
+        "a handle, closed", "a mapping, detached", "a handle and a Proc that ends",
+        "a mapping and a Proc that ends" };
+    static const char *const late[LASTS] = {
+        "a close frees the buffer before its price goes back",
+        "a detach frees it before", "a table's end frees it before", "a space's end frees it before" };
+    const u64 at = EXEC_USER_BURROW_BASE + 0x200000ull;
+    struct test_retained was = test_retained_now();
+    for (u32 last = 0; last < LASTS; last++) {
+        u64 none = kobj_dma_live_count();
+        struct Proc *p = proc_alloc();
+        bool ok = p && test_proc_own_account(p);
+        if (p) p->caps = CAP_HW_CREATE;
+        hidx_t h = -1;
+        if (ok && (last == LAST_CLOSE || last == LAST_HANDLE_AT_EXIT)) {
+            struct KObj_DMA *kd = kobj_dma_create(TEST_DMA_SIZE_4PAGE, NULL);
+            h  = kd ? handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd) : -1;
+            ok = h >= 0;
+            if (kd && !ok) kobj_dma_unref(kd);
+            if (ok) h = handle_move_to(p, h, 40, false);        // its claim goes along
+            ok = h == 40;
+        } else if (ok) {
+            ok = dma_mapped_alone(p, at);
+        }
+        ok = ok && test_proc_retains(p) == 4u && kobj_dma_live_count() == none + 1u;
+        (void)retain_watch_for_test(kobj_dma_live_count);
+        if (ok && last == LAST_CLOSE)  ok = handle_close(p, h) == 0;
+        if (ok && last == LAST_DETACH) ok = sys_burrow_detach_for_proc(p, at, TEST_DMA_SIZE_4PAGE) == 0;
+        if (p) test_proc_free_drained(p);
+        u64 seen = retain_watch_for_test(NULL);
+        TEST_ASSERT(ok, made_of[last]);
+        TEST_EXPECT_EQ(seen, none, late[last]);
+    }
+    TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+}
+
+// What a voucher sets aside for an object is what the object takes, tail block and rounding
+// included, and whoever paid for it pays until it goes.
+void test_dma_plan_is_what_an_object_takes(void) {
+    static const u64 sizes[] = {
+        1, PAGE_SIZE, PAGE_SIZE + 1u, 3u * PAGE_SIZE, 5u * PAGE_SIZE - 1u, SKEIN_BLOCK - PAGE_SIZE,
+        SKEIN_BLOCK - 1u, SKEIN_BLOCK, SKEIN_BLOCK + 1u, 2u * SKEIN_BLOCK + 3u * PAGE_SIZE,
+    };
+    struct MemoryAccount *a = account_child(account_root());
+    struct voucher_maker *m = voucher_maker_new();
+    TEST_ASSERT(a && m, "an account and a program");
+    struct voucher_list l = { 0 };
+    const char *error = NULL;
+    const u32 pool = capacity_pool_charged();
+    for (u32 i = 0; !error && i < 2u * sizeof(sizes) / sizeof(sizes[0]); i++) {
+        u64 size = sizes[i / 2u], id = 0, left = 0, pages = kobj_dma_plan_pages(size);
+        struct funding f = { 0 };
+        if (voucher_make(&l, a, m, pages, CLASS_ALLOC, pages, &id) != 0 ||
+            voucher_draw(&l, id, CLASS_ALLOC, pages, &f, &left) != 0) error = "a voucher for one object, drawn";
+        struct KObj_DMA *k = error ? NULL : kobj_dma_create_funded((size_t)size, i % 2u, NULL);
+        if (!error && !k) error = "the object";
+        if (k) {
+            if (kobj_dma_retainee(k).pages != pages)                     error = "it takes what was planned";
+            for (u32 b = 0; b < k->nblk; b++)
+                if (k->blk[b].pages->flags & PG_SPONSORED)               error = "and has charged nobody";
+            if (k->weave == (i % 2u != 0u) || k->gpu_bo != (i % 2u != 0u)) error = "of the kind asked for";
+            if (!error) kobj_dma_spend(k, &f);
+            if (!error && (f.pages != 0u || account_used(a, CLASS_ALLOC) != pages)) error = "all of it spent";
+            for (u32 b = 0; !error && b < k->nblk; b++)
+                if (!(k->blk[b].pages->flags & PG_USER))                 error = "on blocks that are the pool's now";
+            if (!error && capacity_pool_charged() != pool + pages)       error = "which counts each page once";
+        }
+        funding_end(&f, &l);
+        (void)voucher_close(&l, id, a);
+        if (k) kobj_dma_unref(k);
+        if (!error && (account_used(a, CLASS_ALLOC) != 0u || account_reserved_for_test(a, CLASS_ALLOC) != 0u))
+            error = "and it goes back with the object";
+        if (!error && capacity_pool_charged() != pool) error = "to the pool as well";
+    }
+    voucher_list_close(&l);
+    voucher_maker_unref(m);
+    account_unref(a);
+    TEST_ASSERT(error == NULL, error);
 }
 
 // =============================================================================

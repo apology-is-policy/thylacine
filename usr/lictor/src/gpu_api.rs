@@ -768,6 +768,8 @@ pub const TEST_SET_ASIDE_WORD: &[u8] = b"thylacine.test-set-aside";
 pub const TEST_GAP_LATE_WORD: &[u8] = b"thylacine.test-gap-late";
 /// The same as `TEST_LEVERS_WORD` for a stall of a chosen length (`Request::TestStallFor`).
 pub const TEST_STALL_FOR_WORD: &[u8] = b"thylacine.test-stall-for";
+/// Every input device's interrupt fails at the start (`backend::intake`).
+pub const TEST_DEAF_WORD: &[u8] = b"thylacine.test-deaf-input";
 /// The longest such stall: under the 30 s after which an unanswered chain is
 /// given up and the engine is dead.
 pub const TEST_STALL_FOR_MAX_MS: u32 = 20_000;

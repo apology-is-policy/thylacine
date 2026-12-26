@@ -89,7 +89,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -382,6 +382,11 @@ K-F3). On a conversation it goes out as it is. A marked op whose buffer is the f
 ring takes the byte path, since a Tweftio's offset is the ring's and cannot say what
 the mark asks. `9p_client.loom_marked_offset`.
 
+**A READ of the terminal that controls the ring's creator** (2026-12-25, PTY-DESIGN 4.2) is one request and cannot ask
+twice. Without `P9_DATA_NOWAIT` it is EINVAL, since it could wait at the server past a stop; from the background it is EIO,
+and nobody is stopped. It is the creator (`l->ident`) that is asked about, never `l->owner`, which names who paid. A ring
+whose creator is gone is refused as from the background. A readiness request goes out. `tty_read.loom`.
+
 **`SETATTR` is where the submit-time snapshot meets its limit, and the async
 path fail-closes rather than guess.** A `SETATTR` operation's authority is not
 uniform. The SIZE axis — a truncate — is authorized by `RIGHT_WRITE` on the fd,
@@ -561,7 +566,9 @@ entry is started twice, which the model shows. Tests: `loom.chain_costs_its_leng
 `loom.chain_moves_under_a_look`.
 
 **So do the operations** (audit round 4 of B-4, B4-3). `with_ops` gives a ring `cq_entries` of them,
-fifteen to a page, in single pages of the user pool that `loom_op_pages` adds to the same charge. An
+fifteen to a page, in single pages of the user pool that `loom_op_pages` adds to the same charge.
+One is 272 bytes, and fifteen leave eight of the page's 4,088 for them: a field that fits no gap
+costs a 64-entry ring a tenth page (`loom.held_ops_need_room` counts them). An
 op is on `op_free`, on `inflight_ops`, or in the hand of the driver that took it together with its
 `admitting` reservation: `loom_submit_one` adopts it when it goes to the engine, and `loom_admitted`
 gives it back when it did not. With none free, what has finished is reaped first; then a new SQE stays
@@ -607,7 +614,8 @@ bound: in a boot the op pages are refused right after, so only a passing overdra
 of the chain's walk it lets a reply come or a sibling make a whole call; it holds each walk to twice the chain's
 length, and twice more for each such event; and after each it says, without the walk's own words, that no entry
 is left which may start. `chain_pass`'s `undone` is a fault there like the other gates: while each look began at
-the head, the walk's order covered it. Neither has the real 9P client or ARM's
+the head, the walk's order covered it. Both refuse a buffer's
+pin that goes without its own hold, the claim on what the buffer costs its owner. Neither has the real 9P client or ARM's
 weaker ordering. A cut function that is renamed, or a new one that a cut one calls, needs its name in the
 driver's list.
 
@@ -831,7 +839,7 @@ object is caught rather than acted on.
 
 **An in-flight operation** — carries the engine's request record at offset zero,
 so the completion callback recovers the container with a cast. Plus the pinned
-handle, the optional second handle, the pinned buffer and its kernel address,
+handle, the optional second handle, the pinned buffer, its kernel address and its claim,
 the resolved fids, the copied entry, the multishot state and the chain
 back-pointer. It is one of the ring's own, and zeroed when it is adopted.
 
@@ -1133,6 +1141,15 @@ an exec never refunds against the successor's space (the audit's F4;
   not. Boundedness is what you conclude *after* that answer, not what you
   check instead of it — the old spin was bounded in every author's head and
   hung 100% of uniprocessor boots for nineteen days.
+- **A registered buffer's claim is shared, not copied** (MM-2, [[sub-kernel-retention]]).
+  `loom_claim_bufs` takes one hold for each entry of a new set, before any slot shows it and with no
+  lock held; an operation that pins the buffer shares it (`retain_hold_get`), because a
+  re-registration can empty the slot while the operation keeps the pages. Whoever drops a pin puts
+  its share after the drop (`loom_drop_pin_settling`, `loom_private_drop_buffer`). A pin whose share
+  is lost keeps an account charged for ever, and one that puts a share it never got settles
+  somebody else's. The two
+  functions that drop a pin put its share after it, so a cleared table is charged until the memory
+  is gone; `loom.buffer_pays_retention` and its private twin read the count at the refund.
 - **A registered buffer must stay contiguous-by-type.** The single-base kernel
   address is only valid because the region is one physical chunk; admitting a
   scatter-gather type without making the address computation walk chunks yields
@@ -1382,39 +1399,17 @@ it waits for `>= goal`, which is EVENTUAL retirement, so exactly-once is asserte
 separately as a counter DELTA, with its precondition (nothing in flight at the
 snapshot) asserted rather than assumed. Neither reads the dead image.
 
-RELEASE IS NOT WITNESSED HERE, and how that was settled is worth more to a
-reader than the conclusion, because three positions were held on it in one day.
-First: "no witness without a production counter", a leaked `struct AddrSpace`
-being one slab object nothing in this tree counts. Then: "page-granular after
-all" -- the final lifetime drop also runs `proc_pgtable_destroy`, so a reference
-never released strands PAGE TABLES, whole pages that `phys_free_pages` sees once
-`magazines_drain_all` has run. Then OUT AGAIN, which is where it stands, because
-the instrument cannot be made sound HERE. `phys_free_pages` reports
-`g_zone0.total_free_pages` alone and an order-0 free goes to a per-CPU magazine
-with its flags cleared -- "magazine ownership, not free list" -- so the reading
-exists only after a drain, and `magazines_drain_all` walks EVERY CPU's magazine
-with no lock and no IRQ mask. The tree's other 24 page-accounting call sites
-free on the CPU they measure from, so for them that cross-CPU pass is a hazard
-only. This leg cannot: the retirer frees the dying image on whatever CPU it ran
-on, which makes the cross-CPU pass LOAD-BEARING for the reading, in a suite that
-runs after `smp_init` with kthreads runnable. A measurement whose instrument
-needs a quiescence the fixture cannot establish is a DIFFERENT claim, not a
-weaker one.
+RELEASE IS NOT WITNESSED BY THIS LEG, which must not hold a reference and so
+cannot count them. The release probe at the top of the fixture does: it keeps the
+creator, reads `addrspace_ref_count` before the ring and after its retirement, and
+an omitted put alone turns it red ("private retirement releases its image lifetime
+reference", since 2a4e501c7; seen again 2026-12-26). A gauge of free pages was
+tried for it first and dropped, because `phys_free_pages` did not count what the
+CPUs keep parked and the retirer frees on whatever CPU it ran on. It counts that
+since 2026-12-26 ([[sub-kernel-mm-phys]]), and a count of references is still the
+better witness: it is exact.
 
-astra named both halves on 0161 t55: normalise the snapshots under the drain's
-required quiescence, and keep the claim narrow until an omitted-put-only mutant
-shows the gauge can redden at all -- the balanced mutant tests ACQUISITION, not
-release. The asymmetric baseline was a real defect in the first version (sample,
-then drain only at the end, so earlier legs' magazine residue could fabricate a
-positive delta or cancel a leaked page); the symmetric discipline the tree
-already encodes is `test_cow.c`, which drains BEFORE and after and states its
-claim as a delta between two runs one variable apart, and which records in its
-own header that an order-0 free never reaches the buddy. The drain's cross-CPU
-exposure is enqueued as a tracked bug against `mm/magazines.c` rather than left
-in this prose: for the other call sites it is a latent SMP hazard, not an
-instrument question.
-
-RELEASE IS PAIRED IN THE SOURCE, which is a weaker claim than witnessed and is
+RELEASE IS ALSO PAIRED IN THE SOURCE, for every path and not only the probed one,
 recorded because it tells a reader chasing a guard leak where NOT to look. The
 production set is small enough to enumerate, and the enumeration is the whole
 value -- a negative over an uncounted set is a guess. `addrspace_private_begin`
@@ -2647,7 +2642,13 @@ request, drops the other scope pin, destroys local storage, refunds the exact
 image and drops Loom last. Explicit metadata reap still requires no child pins.
 A server-retained endpoint keeps its own native lifetime and weighted credits.
 Protocol failures use EIO and record the attempted handshake phase as required
-by the existing ABI; timeout/cancellation preserve their distinct reasons.
+by the existing ABI; timeout/cancellation preserve their distinct reasons. A server
+that hangs up between two frames is ENODEV instead, with the phase (operator,
+2026-12-25; the kernel half not booted yet): CONNECT asks the cursor's `hungup` and
+not the errno, since a server can refuse with ENODEV too, and after READY the
+reason is `p9_client_progress_step`'s, which `action_io` aborts the scope with.
+`loom_connect_cases` has the refusals, a hang-up before and after the first send
+and a torn reply.
 
 Final actual-C host ASan/UBSan evidence connect-control-20261009T170708Z passes
 11 controls and 12 named mutations, including abort during progress, a second

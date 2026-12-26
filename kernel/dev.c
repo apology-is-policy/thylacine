@@ -72,10 +72,10 @@ int dev_register(struct Dev *d) {
     // A message has no offset.
     if (d->whole_messages && d->seekable)
         extinction("dev_register: .whole_messages beside .seekable");
-    if (d->held_pages && !d->fd_close)
-        extinction("dev_register: .held_pages without the .fd_close that gives them back");
-    if ((d->offer_kind || d->offers) && !d->held_pages)
-        extinction("dev_register: .offer_kind or .offers without .held_pages");
+    if (d->held && !d->fd_close)
+        extinction("dev_register: .held without the .fd_close that gives it back");
+    if ((d->offer_kind || d->offers) && !d->held)
+        extinction("dev_register: .offer_kind or .offers without .held");
     if (!d->read_now != !d->write_now)
         extinction("dev_register: .read_now or .write_now without the other");
 

@@ -156,6 +156,14 @@ pub struct Repl {
     imperium: Option<fasces::Imperium>,
 }
 
+/// Undoes the group that a nested shell made for itself, when it cannot take the terminal.
+fn rejoin_group(found: Option<u64>) {
+    if let Some(group) = found {
+        // SAFETY: the SYS_SETPGID wrapper, on this process itself.
+        let _ = unsafe { libthyla_rs::t_setpgid(0, group as i64) };
+    }
+}
+
 impl Default for Repl {
     fn default() -> Self {
         Self::new()
@@ -324,6 +332,12 @@ impl Repl {
         self.env.stdio_inherit = v;
     }
 
+    /// Set whether the commands of a script get the input this shell was started with
+    /// (`Env::script_input`).
+    pub fn set_script_input(&mut self, v: bool) {
+        self.env.script_input = v;
+    }
+
     /// #94-B-b: record the inherited `/dev/consctl` fd that login forwarded
     /// (`--consctl-fd N`). A session `ut` -- not login -- owns the console line
     /// discipline for the session; LS-7's editor dance reads it from the Env
@@ -355,12 +369,32 @@ impl Repl {
         self.env.job_control.is_some()
     }
 
-    /// The terminal as a command has it: for whatever runs after a shell that leaves, and for
-    /// the program that a shell was started to run. Whether the mode was taken.
+    /// The terminal in the line mode of a command: for the program that a shell was started to
+    /// run, and for whatever runs after a shell that leaves. Whether the mode was taken.
     pub fn lend_terminal(&self) -> bool {
         match (&self.env.job_control, self.env.consctl_fd) {
             (Some(_), Some(fd)) => crate::eval::console::set_mode(fd, crate::eval::console::CHILD_MODE),
             _ => false,
+        }
+    }
+
+    /// A shell that leaves gives the terminal back as a command's, to whatever runs next:
+    /// in the line mode of one, and to the group that had it, for this shell's own is then
+    /// empty and every reader behind it. Only if it still has it: a shell above this one
+    /// takes the terminal back when the program between them stops, and would be put behind
+    /// that program.
+    pub fn leave_terminal(&self) {
+        if let (Some(jc), Some(_)) = (&self.env.job_control, self.env.consctl_fd) {
+            // SAFETY: the SYS_TTY_GET_FG wrapper on fd 0, the shell's terminal.
+            if unsafe { libthyla_rs::t_tty_get_fg(0) } != jc.own_pgid as i64 {
+                return;
+            }
+            self.lend_terminal();
+            if let Some(group) = jc.found_pgid {
+                // The mode went to a server, and this shell can have lost the terminal since.
+                // SAFETY: the SYS_TTY_SET_FG wrapper on fd 0, the shell's terminal.
+                let _ = unsafe { libthyla_rs::t_tty_set_fg_if(0, group as u32, jc.own_pgid as u32) };
+            }
         }
     }
 
@@ -392,6 +426,7 @@ impl Repl {
         // Only an already-foreground caller may seat a nested shell; it gets
         // its own group so ^C does not also terminate the waiting parent tool.
         let mut foreground = unsafe { libthyla_rs::t_tty_get_fg(0) };
+        let mut found_pgid = None;
         let own_pgid = if foreground >= 0 {
             // ut's own jobs have the terminal from birth, but a parent that hands it
             // over after the start (as a fork-and-exec shell may) can be late: a
@@ -410,9 +445,12 @@ impl Repl {
                 return false;
             }
             let pid = unsafe { libthyla_rs::t_getpid() };
-            if group != pid && unsafe { libthyla_rs::t_setpgid(0, 0) } < 0 {
-                t_putstr("ut: pts session: nested group creation failed\n");
-                return false;
+            if group != pid {
+                if unsafe { libthyla_rs::t_setpgid(0, 0) } < 0 {
+                    t_putstr("ut: pts session: nested group creation failed\n");
+                    return false;
+                }
+                found_pgid = Some(group as u64);
             }
             pid as u64
         } else {
@@ -428,10 +466,7 @@ impl Repl {
             }
             sid as u64
         };
-        if unsafe { libthyla_rs::t_tty_set_fg(0, own_pgid) } < 0 {
-            t_putstr("ut: pts session: tty_set_fg failed\n");
-            return false;
-        }
+        // The terminal is taken last: a step that fails before leaves it with the group that has it.
         let mut path = String::new();
         {
             use core::fmt::Write as _;
@@ -449,14 +484,28 @@ impl Repl {
         };
         if ctl < 0 {
             t_putstr("ut: pts session: ctl open failed\n");
+            rejoin_group(found_pgid);
+            return false;
+        }
+        // Opening the ctl went to a server, and in that time a `^Z` can have stopped the program
+        // this shell was started by. Its parent has the terminal then, and must not lose it to a
+        // shell that nobody waits for. The group in front is the one this shell was started in, or
+        // its own where it leads that one: a job's first program, and the terminal's first shell.
+        // The kernel compares and seats in one step.
+        let expected = found_pgid.unwrap_or(own_pgid);
+        // SAFETY: the SYS_TTY_SET_FG wrapper on fd 0, the shell's terminal.
+        if unsafe { libthyla_rs::t_tty_set_fg_if(0, own_pgid as u32, expected as u32) } < 0 {
+            t_putstr("ut: pts session: tty_set_fg failed\n");
+            // SAFETY: closes the fd opened above, which nobody else has.
+            let _ = unsafe { libthyla_rs::t_close(ctl) };
+            rejoin_group(found_pgid);
             return false;
         }
         // Open the poll-readiness sibling (item 10): ut POLLS this for fd-0 input
-        // readiness because the pts slave itself is not pollable (dev9p.poll is
-        // always-ready for it, so a poll on fd 0 returns at once and the shell
-        // blocks in read() -- where a caught `interrupt` note cannot wake it). A
-        // ready open failure degrades to polling fd 0 (today's behavior); it does
-        // NOT fail the dance (job control is unaffected).
+        // readiness. It dates from when a poll of the slave itself was always
+        // ready; the slave answers now, from the same queue, so a failed open
+        // degrades to polling fd 0 and does NOT fail the dance (job control is
+        // unaffected).
         let mut rpath = String::new();
         {
             use core::fmt::Write as _;
@@ -480,6 +529,7 @@ impl Repl {
         self.env.consctl_fd = Some(ctl as i32);
         self.env.job_control = Some(crate::eval::env::JobControlState {
             own_pgid,
+            found_pgid,
             pts_n: n,
             poll_in_fd,
         });
@@ -1184,7 +1234,7 @@ impl Repl {
         // refresh (`builtin::reap_background`); the drain-and-print half is the
         // prompt-cycle's own. One poll per live pid -- never a busy-loop.
         builtin::reap_background(&mut self.env);
-        self.env.jobs_mut().take_done_notifications()
+        self.env.jobs_mut().take_notifications()
     }
 
     /// Open the shell's own note queue so `on note` / `mask note` handlers
@@ -1219,9 +1269,9 @@ impl Repl {
     }
 
     /// The fd the shell's idle loop should POLL for fd-0 input readiness
-    /// (item 10). Some(`/dev/pts/<n>ready`) when pts-hosted -- the pts slave is
-    /// not directly pollable; None otherwise, so the caller polls fd 0 itself
-    /// (the console, made pollable by LS-8a). ut always READS fd 0 regardless.
+    /// (item 10). Some(`/dev/pts/<n>ready`) when pts-hosted; None otherwise, so
+    /// the caller polls fd 0 itself (the slave answers a poll too, and LS-8a made
+    /// the console do so). ut always READS fd 0 regardless.
     pub fn poll_in_fd(&self) -> Option<i32> {
         self.env.job_control.as_ref().and_then(|jc| jc.poll_in_fd)
     }
@@ -1647,6 +1697,14 @@ mod tests {
         assert_eq!(repl.env().get("0").as_scalar(), "/s.ut");
         assert_eq!(repl.env().get("1").as_scalar(), "foo");
         assert_eq!(repl.env().get("2").as_scalar(), "bar");
+    }
+
+    /// `let` in a loop's body sets the variable the condition reads.
+    #[test]
+    fn a_counted_loop_ends_at_its_count() {
+        let mut repl = Repl::new();
+        let src = "let i = 0; while ($i < 100) { let i = (( $i + 1 )) }; exit $i\n";
+        assert_eq!(repl.run_script("/s.ut", &[], src), 100);
     }
 
     #[test]

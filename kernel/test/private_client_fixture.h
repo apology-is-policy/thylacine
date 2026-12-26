@@ -5,7 +5,7 @@ struct pc_pipe {
     u8 tx[2048], rx[2048];
     u32 sent, received, available, calls, aborts;
     u32 chunk;
-    bool tx_block, rx_block;
+    bool tx_block, rx_block, gone;
 };
 struct pc_op { struct p9_rpc rpc; int completions, result; u32 bytes; };
 struct pc_fixture {
@@ -22,6 +22,7 @@ static void pc_zero(void *v, size_t n) { for (size_t i=0;i<n;i++) ((u8 *)v)[i]=0
 static void pc_u32(u8 *p, u32 n) { for (u32 i=0;i<4;i++) p[i]=(u8)(n>>(8*i)); }
 static int pc_send(void *ctx, const u8 *b, size_t n) {
     struct pc_pipe *p=ctx;p->calls++;
+    if (p->gone) return P9_TRANSPORT_HUNGUP;
     if (p->tx_block) return P9_TRANSPORT_EAGAIN;
     if (n>p->chunk) n=p->chunk;
     if (n>sizeof(p->tx)-p->sent) return -1;
@@ -30,7 +31,8 @@ static int pc_send(void *ctx, const u8 *b, size_t n) {
 }
 static int pc_recv(void *ctx, u8 *b, size_t n) {
     struct pc_pipe *p=ctx;p->calls++;
-    if (p->rx_block || p->received==p->available) return P9_TRANSPORT_EAGAIN;
+    if (p->rx_block) return P9_TRANSPORT_EAGAIN;
+    if (p->received==p->available) return p->gone ? 0 : P9_TRANSPORT_EAGAIN;
     if (n>p->chunk) n=p->chunk;
     if (n>p->available-p->received) n=p->available-p->received;
     for(size_t i=0;i<n;i++)b[i]=p->rx[p->received++];
@@ -215,6 +217,26 @@ static const char *pc_cursor_marks_walk(void) {
     PC_CHECK(pc->op[0].completions==1&&pc->op[0].result<0,"abort completes the walk once");
     return 0;
 }
+// The server goes with one request answered up to `have` bytes and another still to be sent. Whoever
+// meets the end first, the send or the reader, the answers are the same.
+static const char *pc_hangup(void) {
+    for(unsigned have=0;have<=15;have++)for(unsigned reader=0;reader<2;reader++) {
+        const char *err=pc_ready();if(err)return err;
+        PC_CHECK(!p9_client_submit_async(&pc->client,&pc->op[0].rpc,pc_build,0),"request before the hang-up");
+        PC_CHECK(p9_client_progress_step(&pc->client,1)>=0&&!pc->progress.io.tx,"wholly sent");
+        pc_reply(pc->op[0].rpc.tag);pc->pipe.available-=15-have;
+        PC_CHECK(!p9_client_submit_async(&pc->client,&pc->op[1].rpc,pc_build,0),"a request that cannot be sent");
+        pc->pipe.gone=true;pc->progress.rx_next=reader;
+        int rc=0;
+        for(unsigned i=0;i<8&&rc>=0;i++)rc=p9_client_progress_step(&pc->client,1);
+        int want=have%15?-P9_E_IO:-P9_E_NODEV;
+        PC_CHECK(rc==want&&p9_client_progress_step(&pc->client,1)==want,"a hang-up is ENODEV, a torn stream EIO");
+        PC_CHECK(pc->op[0].completions==1&&pc->op[0].result==(have==15?0:want),"a reply sent before the end counts");
+        PC_CHECK(pc->op[1].completions==1&&pc->op[1].result==want&&!pc->progress.sending,"what was not sent ends as the stream did");
+        PC_CHECK(pc->pipe.aborts==1,"hang-up ends the transport once");
+    }
+    return 0;
+}
 static const char *pc_storage(void) {
     if(pc->client.magic==P9_CLIENT_MAGIC)p9_client_destroy(&pc->client);
     pc_zero(pc,sizeof(*pc));
@@ -244,6 +266,7 @@ static const char *private_client_fixture_run(struct pc_fixture *storage) {
     if(!err)err=pc_cancel_and_malformed();
     if(!err)err=pc_callback_release();
     if(!err)err=pc_cursor_marks_walk();
+    if(!err)err=pc_hangup();
     if(pc->client.magic==P9_CLIENT_MAGIC)p9_client_destroy(&pc->client);
     return err;
 }

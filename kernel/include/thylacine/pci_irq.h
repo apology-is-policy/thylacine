@@ -4,6 +4,7 @@
 #include <thylacine/types.h>
 struct KObj_PCI;
 struct KObj_IRQ;
+struct poll_waiter;
 
 #define PCI_IRQ_INTX 1u
 #define PCI_IRQ_MSIX 2u
@@ -34,6 +35,8 @@ void pci_irq_init(void); // boot, before SMP/EL0
 struct KObj_IRQ *pci_irq_create(struct KObj_PCI *pci, u32 mode, u32 ordinal, int *error);
 int pci_irq_arm(struct KObj_IRQ *irq);
 int pci_irq_wait(struct KObj_IRQ *irq, u64 timeout_ns, struct pci_irq_event *event);
+// What poll reports, with irq->rendez.lock held; a ticket held back names its time.
+short pci_irq_ready_locked(struct KObj_IRQ *irq, struct poll_waiter *pw);
 int pci_irq_complete(struct KObj_IRQ *irq, u64 generation, u64 sequence);
 int pci_irq_disable(struct KObj_IRQ *irq);
 int pci_irq_get_info(struct KObj_IRQ *irq, struct pci_irq_info *info);

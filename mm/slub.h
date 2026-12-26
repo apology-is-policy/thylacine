@@ -104,6 +104,8 @@ bool kmem_cache_test_refused(void);
 long kmem_cache_test_balance(void);
 #endif
 void  kmem_cache_free(struct kmem_cache *c, void *obj);
+// The cache a live object came from.
+struct kmem_cache *kmem_cache_of(const void *obj);
 
 // Generic kmalloc / kfree. kmalloc finds the smallest power-of-two
 // cache that fits; sizes > SLUB_MAX_OBJECT_SIZE allocate via
@@ -129,6 +131,9 @@ void *kmalloc_user(size_t n, unsigned flags, bool exempt);
 
 // The pages such a block takes; 0 for a size there is no block of.
 u32   kmalloc_user_pages(size_t n);
+
+// Whether `p`, live and from kmalloc or kmalloc_user, is the second's.
+bool  kmalloc_is_user(const void *p);
 
 
 #ifdef KERNEL_TESTS

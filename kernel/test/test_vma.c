@@ -3,12 +3,18 @@
 
 #include "test.h"
 
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/retain.h>
+#include <thylacine/spinlock.h>
 #include <thylacine/thread.h>     // the step counter keys on this thread
 #include <thylacine/vma.h>
 #include <thylacine/burrow.h>
+
+#include "../../mm/slub.h"
 
 // User-VA test ranges. We use bits 47:0 directly (TTBR0 user-half).
 // 0x10000000 = 256 MiB; well within any reasonable user-VA bound.
@@ -518,4 +524,134 @@ void test_vma_find_gap_straddle(void) {
     p->state = 2;
     proc_free(p);
     burrow_unref(burrow);
+}
+
+// The pieces of one mapping share its claim, and the last to go gives it back. A mapping with
+// a claim of its own is no piece of its neighbour, though the two show one window of one
+// object at one prot. An eager block's mappings differ by their stakes besides; a lazy
+// region that nobody pays for has none, so there the claim is all that tells them apart.
+static int claimed_protect(struct Proc *p, u64 at, u64 len, u32 prot) {
+    spin_lock(&p->as->lock);
+    int rc = vma_reprotect_range_in(p->as, false, at, len, prot, false);
+    spin_unlock(&p->as->lock);
+    return rc;
+}
+static int claimed_detach(struct Proc *p, u64 at, u64 len) {
+    struct vma_dead gone = { 0 };
+    spin_lock(&p->as->lock);
+    int rc = vma_detach_range_in(p->as, false, p, at, len, 0, &gone);
+    spin_unlock(&p->as->lock);
+    vma_dead_finish(&gone);
+    return rc;
+}
+static const char *claim_pieces(struct Proc *p, struct Burrow *b, bool claimed, u64 pages) {
+    const char *error = NULL;
+    const u64 each = 3u * VA_PAGE, at[2] = { VA_BASE, VA_BASE + each };
+    struct retain_hold *hold[2] = { NULL, NULL };
+#define CP(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
+    for (u32 i = 0; i < 2; i++) {
+        CP(!claimed || (retain_hold_new(burrow_retainee(b), p->account, &hold[i]) && hold[i]),
+           "a claim for each mapping");
+        struct Vma *v = vma_alloc(at[i], at[i] + each, VMA_PROT_RW, b, i * each);
+        CP(v, "a mapping of three pages");
+        spin_lock(&p->as->lock);
+        int rc = vma_insert_in(p->as, false, v);
+        if (rc == 0 && claimed) {
+            vma_retain_in(p->as, at[i], b, hold[i]);
+            hold[i] = NULL;
+        }
+        spin_unlock(&p->as->lock);
+        if (rc != 0) vma_free(v);
+        CP(rc == 0, "in its place");
+    }
+    CP(p->as->vma_count == 2u && test_proc_retains(p) == pages, "one object, whole, paid for once");
+
+    CP(!claimed_protect(p, at[0] + VA_PAGE, VA_PAGE, VMA_PROT_READ) && p->as->vma_count == 4u,
+       "a protect in the middle cuts one in three");
+    CP(!claimed_protect(p, at[0] + VA_PAGE, VA_PAGE, VMA_PROT_RW) && p->as->vma_count == 2u,
+       "which join again, and not with the neighbour");
+    CP(!claimed_protect(p, at[0], 2u * each, VMA_PROT_READ) && p->as->vma_count == 2u,
+       "a protect of both leaves two");
+
+    kmem_cache_test_refuse("vma-stake", 1);     // the mappings that can have a claim (struct StakeVma)
+    int no = claimed_protect(p, at[0] + VA_PAGE, VA_PAGE, VMA_PROT_RW);
+    CP(kmem_cache_test_refused() && no == -T_E_NOMEM && p->as->vma_count == 2u,
+       "a cut whose second piece is refused is not made");
+    CP(!claimed_detach(p, at[1], each) && test_proc_retains(p) == pages, "one mapping goes, the other pays");
+    CP(!claimed_detach(p, at[0], each) && test_proc_retains(p) == 0u,
+       "and then nothing, whatever a refused cut had begun");
+done:
+    for (u32 i = 0; i < 2; i++) retain_hold_put(hold[i]);
+#undef CP
+    return error;
+}
+void test_vma_pieces_share_a_claim(void) {
+    struct test_retained was = test_retained_now();
+    // Neighbours that differ in stake and claim, in the claim alone, and in the stake alone.
+    static const struct { bool lazy, claimed; u64 pages; } turn[3] = {
+        { false, true, 8u }, { true, true, 6u }, { false, false, 0u },
+    };
+    for (u32 i = 0; i < 3; i++) {
+        struct Proc *p = proc_alloc();
+        struct Burrow *b = turn[i].lazy ? burrow_create_anon_lazy(6u * VA_PAGE) : burrow_create_anon(6u * VA_PAGE, false);
+        const char *error = p && b && test_proc_own_account(p)
+                          ? claim_pieces(p, b, turn[i].claimed, turn[i].pages) : "a Proc, its account and memory";
+        if (p) test_proc_free_drained(p);
+        if (b) burrow_unref(b);
+        TEST_ASSERT(error == NULL, error);
+        TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+    }
+}
+
+// A removal adds to the list it is given, whichever way the mapping goes: with several in
+// one hold, as the orphan sweep has them, one finish ends the memory and the claim of each.
+enum { GOES_DETACHED, GOES_REPLACED, GOES_UNMAPPED, GOES_WAYS };
+static int removal(struct Proc *p, u32 way, u64 at, struct Burrow *over, struct vma_dead *gone) {
+    switch (way) {
+    case GOES_DETACHED: return vma_detach_range_in(p->as, false, NULL, at, VA_PAGE, 0, gone);
+    case GOES_REPLACED: return vma_replace_range_in(p->as, false, NULL, at, VA_PAGE, over, VMA_PROT_RW, 0, gone);
+    default:            return burrow_unmap_dead_in(p->as, at, VA_PAGE, gone);
+    }
+}
+static const char *removals_add(struct Proc *p, u32 way, struct Burrow *over) {
+    for (u32 i = 0; i < 2; i++) {
+        const u64 at = VA_BASE + i * VA_PAGE;
+        struct Burrow *b = burrow_create_anon(VA_PAGE, false);
+        struct retain_hold *hold = NULL;
+        struct Vma *v = b && retain_hold_new(burrow_retainee(b), p->account, &hold) && hold
+                      ? vma_alloc(at, at + VA_PAGE, VMA_PROT_RW, b, 0) : NULL;
+        if (b) burrow_unref(b);                 // the mapping alone keeps it
+        if (!v) { retain_hold_put(hold); return "a page, a claim and a mapping"; }
+        spin_lock(&p->as->lock);
+        const int rc = vma_insert_in(p->as, false, v);
+        if (rc == 0) vma_retain_in(p->as, at, b, hold);
+        spin_unlock(&p->as->lock);
+        if (rc != 0) { vma_free(v); retain_hold_put(hold); return "in its place"; }
+    }
+    if (test_proc_retains(p) == 0u) return "both are paid for";
+
+    const u64 ended = burrow_total_destroyed();
+    struct vma_dead gone = { 0 };
+    spin_lock(&p->as->lock);
+    const int one = removal(p, way, VA_BASE, over, &gone), two = removal(p, way, VA_BASE + VA_PAGE, over, &gone);
+    spin_unlock(&p->as->lock);
+    const u64 in_hold = burrow_total_destroyed() - ended;
+    vma_dead_finish(&gone);
+    if (one != 0 || two != 0) return "two removals in one hold";
+    if (in_hold != 0)         return "nothing is freed in it";
+    if (burrow_total_destroyed() - ended != 2u) return "the finish frees what both left";
+    return test_proc_retains(p) == 0u ? NULL : "and ends both claims";
+}
+void test_vma_removals_share_a_list(void) {
+    struct test_retained was = test_retained_now();
+    for (u32 way = 0; way < GOES_WAYS; way++) {
+        struct Proc *p = proc_alloc();
+        struct Burrow *over = burrow_create_anon(VA_PAGE, false);
+        const char *error = p && over && test_proc_own_account(p) ? removals_add(p, way, over)
+                                                                  : "a Proc, its account and memory";
+        if (p) test_proc_free_drained(p);
+        if (over) burrow_unref(over);
+        TEST_ASSERT(error == NULL, error);
+        TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+    }
 }

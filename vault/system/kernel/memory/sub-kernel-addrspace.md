@@ -10,7 +10,7 @@ validated-by: [spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-vma, lock-cow]
 design: ["docs/LINEAGE.md", "docs/ARCHITECTURE.md"]
 created: 2026-08-06
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 
 ## Shared retention design review
@@ -170,7 +170,7 @@ execquiesce). Before `vma_drain_in`, `addrspace_unref` runs
 `addrspace_quiesce_mapped_devices`: every device a `BURROW_TYPE_MMIO` mapping in
 the space claims is reset (a PCI function quiesced) before the drain frees the
 DMA buffers it was handed (RW-7 R3-F1). A dying holder also checks, but reads the
-count at its exit close and its reap and drops its reference only at the reap, so
+count at its exit close and drops its reference later, so
 two holders leaving at once can each read the other's and both skip; the last
 reference is the one point that cannot be skipped -- the same argument that moved
 the drain here. The walk is a no-op on a space with no device mapping (a failed
@@ -350,7 +350,9 @@ private images since vote 118, shared anonymous memory since vote 119 -- under
 `lock` in the same two places and tested against NULL without it ([[sub-kernel-vma]],
 [[sub-kernel-torpor]]). `leaving` links, under `lock`, what each unmap in progress has taken
 and not yet given back ([[sub-kernel-vma]], `struct vma_gone`); the final drop asserts that it
-is empty. `addrspace_destroy` calls
+is empty. The claims that mappings have on the account of the space's Proc are not here but in
+the mappings (MM-2, [[sub-kernel-vma]], [[sub-kernel-retention]]); an account may not be touched
+under `lock`, so a removal hands them to its caller. `addrspace_destroy` calls
 `burrow_payers_lapse` after `vma_drain_in`: the record-paid Burrows only this
 space held were freed by the drain (refunding a count that dies with the
 space), and every record left -- an image or a shared region surviving in a
@@ -377,7 +379,8 @@ not a bound.**
 
 `page_peak` is pure telemetry and lives here rather than on `Proc` because
 it mirrors `page_count` — a high-water mark separated from the counter it
-tracks is how a merge nearly shipped a silently-reverted CL-5.
+tracks is how a merge nearly shipped a silently-reverted CL-5. A Proc that leaves its
+space at its exit takes the figure with it (`Proc.left_peak`), so a zombie still says it.
 
 `page.cow_share` — the per-page count, taking a previously-free pad word,
 so `sizeof(struct page)` is unchanged. Its contract is stated at both
@@ -675,7 +678,7 @@ untouched). The `nodedupe` sabotage -- a clone per VMA again -- fails exactly
 counterexample cfgs are [[spec-cow]]'s.
 
 B-1a' (`kernel/test/test_capacity.c`, [[sub-kernel-pagemap]]):
-`capacity.default_is_ram_minus_reserve` (the reserve and pool formulas; the
+`capacity.default_is_free_ram_minus_reserve` (the reserve and pool formulas; the
 default budget and the hard maximum are the pool; a fresh Proc and its space
 carry it), `capacity.pool_refuses_users_keeps_tcb` (with the pool parked at K
 pages a user Proc far below its own budget is refused at exactly K, the TCB is

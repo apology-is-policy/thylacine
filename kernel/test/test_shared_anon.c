@@ -18,10 +18,12 @@
 #include <thylacine/addrspace.h>
 #include <thylacine/burrow.h>
 #include <thylacine/image.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/pagemap.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/syscall.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
 
@@ -908,6 +910,56 @@ void test_shared_anon_node_leftovers_refunded(void) {
     TEST_EXPECT_EQ(dc, c0 + 1u, "the child paid its one leaf");
 }
 
+// SHARED-MEMORY-ACCOUNTING.md section 16, step (d): a fork's child is on its parent's account,
+// so pages that the two share are paid for once, where they were allocated, whichever space
+// goes first, and need no retention claim. Run by a Proc with an account of its own, because
+// a page's sponsor is the account of the thread that faults it.
+static struct MemoryAccount *volatile g_sa_payer;
+static const char *volatile g_sa_error;
+static void sa_one_account(void *arg) {
+    (void)arg;
+    const char *error = NULL;
+    struct MemoryAccount *a = g_sa_payer;
+    test_proc_adopt(current_thread()->proc, a);
+    struct Proc *p = proc_alloc(), *q = proc_alloc();
+    struct AddrSpace *qown = NULL, *c = NULL;
+    // The two empty spaces have tables of their own, which stay to the end.
+    u64 va = p && q ? sa_map(p, true) : 0, before = account_used(a, CLASS_ALLOC);
+    if (!va || sa_fault(p, va, true) != FAULT_HANDLED || sa_fault(p, va + PAGE_SIZE, true) != FAULT_HANDLED)
+        error = "two shared pages";
+    u64 two = account_used(a, CLASS_ALLOC);
+    if (!error && two < before + 2u) error = "on the account of who faulted them";
+    if (!error && !(c = sa_fork(p, q, &qown))) error = "a fork";
+    u64 forked = account_used(a, CLASS_ALLOC);
+    if (!error && forked - two >= 2u) error = "costs its tables and not the pages again";
+    if (!error && (sa_fault(q, va, true) != FAULT_HANDLED || sa_burrow(q, va) != sa_burrow(p, va)))
+        error = "the child writes the same page";
+    if (!error && account_used(a, CLASS_RETAIN) != 0u) error = "with nothing claimed";
+    struct Burrow *b = error ? NULL : sa_burrow(q, va);
+    sa_drop(p);
+    if (!error && (pagemap_resident(&b->pm) != 2u || account_used(a, CLASS_ALLOC) < 2u))
+        error = "the parent's end leaves them, and their price";
+    if (q) {
+        if (c) sa_unfork(q, qown, c);
+        sa_drop(q);
+    }
+    g_sa_error = error;
+    exits(error ? error : "ok");
+}
+void test_shared_anon_one_account_pays_for_a_fork(void) {
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "an account");
+    g_sa_payer = a;
+    g_sa_error = "it never ran";
+    int status = -1, pid = rfork(RFPROC, sa_one_account, NULL);
+    bool ended = pid > 0 && wait_pid(&status) == pid;
+    u64 left = account_used(a, CLASS_ALLOC);
+    account_unref(a);
+    TEST_ASSERT(ended, "a Proc of its own");
+    TEST_ASSERT(g_sa_error == NULL, g_sa_error);
+    TEST_EXPECT_EQ(left, 0u, "and the last space gives everything back");
+}
+
 // A hand-over costs a fault the same however many pages the new payer has mapped and into
 // however many pieces it has cut its view: it walks neither the mappings nor the page
 // tables. It refunds every leaf, those of the pieces with them, and leaves each mapped.
@@ -980,13 +1032,13 @@ void test_shared_anon_the_budget_is_back_in_the_hold(void) {
     u64 sva = sa_map(p, true);
     enum fault_result r = sva ? sa_fault(p, sva, true) : FAULT_UNHANDLED_USER;
     const u32 paid = sa_data(p->as);
-    struct Burrow *dead = NULL;
+    struct vma_dead dead = { 0 };
     spin_lock(&p->as->lock);
     int rc = vma_detach_range_in(p->as, true, p, sva, SA_LEN, 0, &dead);
     const u32 then = sa_data(p->as);
     spin_unlock(&p->as->lock);
-    const bool had = dead != NULL;
-    burrow_free_deferred(dead);
+    const bool had = dead.burrows != NULL;
+    vma_dead_finish(&dead);
     const u32 after = sa_data(p->as);
     sa_drop(p);
     TEST_ASSERT(r == FAULT_HANDLED && rc == 0 && had && paid > 0, "fixture: a touched shared mapping goes");

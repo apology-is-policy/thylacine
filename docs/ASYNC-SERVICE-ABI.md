@@ -76,7 +76,10 @@ CLUNK retires or, for a FID that never ran one, when the FID is reaped. CONNECT 
 for one 9P tag per request the ring admits, past the 64 every session has, so a ring
 admitting more than 64 can get -ENOMEM from CONNECT where a smaller one would not.
 REAP, ABORT, QUERY and RETURN allocate nothing and are not refused for memory.
-This adds no errno number. Protocol failure uses-EIO plus a recorded phase;
+This adds no errno number. Protocol failure uses-EIO plus a recorded phase; a
+service that hangs up between two frames is-ENODEV, during CONNECT with its phase
+and afterwards alike, and a stream that ends inside a frame is a protocol failure
+(operator, 2026-12-25);
 timeout-ETIMEDOUT and cancellation-ECANCELED retain their current numeric values.
 
 States: EMPTY0, RESERVED1, ADMITTED2, VERSION3, ATTACH4, READY5, ABORTING6,

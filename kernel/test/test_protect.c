@@ -489,8 +489,9 @@ void test_protect_refusals_change_nothing(void) {
     struct Vma *g = vma_alloc_guard(EXPLICIT_VA, EXPLICIT_VA + P);
     TEST_ASSERT(g != NULL, "guard alloc");
     spin_lock(&p->as->lock);
-    TEST_EXPECT_EQ(vma_insert(p, g), 0, "guard insert");
+    int put = vma_insert(p, g);
     spin_unlock(&p->as->lock);
+    TEST_EXPECT_EQ(put, 0, "guard insert");
     TEST_EXPECT_EQ(protect(p, EXPLICIT_VA, P, PR_R, 0), ERR(T_E_NOMEM), "a guard is ENOMEM");
     TEST_EXPECT_EQ(vma_lookup(p, EXPLICIT_VA)->prot, 0u, "and stays a guard");
 
@@ -505,8 +506,9 @@ void test_protect_refusals_change_nothing(void) {
     struct Burrow *bc = burrow_create_code(P);
     TEST_ASSERT(bc != NULL, "code Burrow");
     spin_lock(&p->as->lock);
-    TEST_EXPECT_EQ(burrow_map(p, bc, cva, P, VMA_PROT_RW), 0, "map the writer alias");
+    int mapped = burrow_map(p, bc, cva, P, VMA_PROT_RW);
     spin_unlock(&p->as->lock);
+    TEST_EXPECT_EQ(mapped, 0, "map the writer alias");
     burrow_unref(bc);
     TEST_EXPECT_EQ(protect(p, cva, P, PR_R, 0), ERR(T_E_ACCES), "a CODE alias is EACCES");
     TEST_EXPECT_EQ(vma_lookup(p, cva)->prot, (u32)VMA_PROT_RW, "and is unchanged");

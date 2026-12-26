@@ -36,7 +36,7 @@ updated: 2026-12-25
   locks. Neither pipe.c nor srvconn.c calls into the client, so no lock ranks
   above `c->lock`.
 - **The pool's reclaim runs under it** (2026-12-24): a user session's table that grows asks
-  the user pool, which may strip idle images (`g_image_lock` -> `v->lock` -> buddy) and take
+  no account's limit, only counts there ([[sub-kernel-accounts]]), and then asks the user pool, which may strip idle images (`g_image_lock` -> `v->lock` -> buddy) and take
   cached pages (`g_pooled_lock` -> `l->lock` -> buddy), its own session's too. Nothing that
   holds one of those calls into a client, so all of them rank below `c->lock`. A submit under
   `g_dev9p_poll_lock`, which ranks above, does not reclaim ([[lock-dev9p-poll-glock]]).

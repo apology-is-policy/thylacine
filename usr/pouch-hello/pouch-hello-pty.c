@@ -24,6 +24,8 @@
  *                                    line (POSIX NOFLSH-clear; PTY-DESIGN
  *                                    "ISIG characters DISCARD the pending
  *                                    line", 2026-08-17)
+ *   cooked ^D                     -> a read ends without it; on an empty
+ *                                    line it returns 0, once
  *   close(master)                 -> SIGHUP handler fires + slave EOF
  *                                    (drain-then-EOF)
  *   kill/raise of a tty signum    -> EPERM (receive-only; the kernel
@@ -137,6 +139,7 @@ int main(int argc, char **argv)
 	CHECK((tio0.c_oflag & OPOST) && (tio0.c_oflag & ONLCR),
 	      "cooked default oflag (opost+onlcr)");
 	CHECK(tio0.c_cc[VINTR] == 0x03, "VINTR is ^C");
+	CHECK(tio0.c_cc[VEOF] == 0x04, "VEOF is ^D");
 
 	/* --- D. raw + restore ------------------------------------------ */
 	struct termios raw = tio0;
@@ -205,18 +208,33 @@ int main(int argc, char **argv)
 	CHECK(r == 4 && buf[0] == 'x' && buf[1] == 'y' &&
 	      buf[2] == '\r' && buf[3] == '\n', "echo is xy CRNL (no ^C leak)");
 
+	/* --- H2. cooked ^D: the end of the input, never a byte --------- */
+	struct pollfd in = { .fd = sfd, .events = POLLIN };
+	CHECK(write(mfd, "z\x04\x04", 3) == 3, "master types z ^D ^D");
+	CHECK(poll(&in, 1, 5000) == 1 && read(sfd, buf, sizeof(buf)) == 1 && buf[0] == 'z',
+	      "the first ^D hands over z, and is not in it");
+	CHECK(poll(&in, 1, 5000) == 1 && read(sfd, buf, sizeof(buf)) == 0,
+	      "the second, on an empty line, ends the input");
+	CHECK(poll(&in, 1, 0) == 0, "once: the terminal goes on");
+	r = read(mfd, buf, sizeof(buf));
+	CHECK(r == 1 && buf[0] == 'z', "echo is z (no ^D)");
+
 	/* --- I. the receive-only tty family + widened sigaction -------- */
 	sa.sa_handler = on_hup;
 	CHECK(sigaction(SIGHUP, &sa, 0) == 0, "sigaction(SIGHUP)");
 	sa.sa_handler = SIG_DFL;
 	CHECK(sigaction(SIGTSTP, &sa, 0) == 0, "sigaction(SIGTSTP) accepted");
 	CHECK(sigaction(SIGQUIT, &sa, 0) == 0, "sigaction(SIGQUIT) accepted");
+	CHECK(sigaction(SIGTTIN, &sa, 0) == 0, "sigaction(SIGTTIN) accepted");
 	errno = 0;
 	CHECK(kill(0, SIGHUP) == -1 && errno == EPERM,
 	      "kill(SIGHUP) is EPERM (receive-only; the kernel POST gate)");
 	errno = 0;
 	CHECK(raise(SIGTSTP) == -1 && errno == EPERM,
 	      "raise(SIGTSTP) is EPERM (receive-only)");
+	errno = 0;
+	CHECK(raise(SIGTTIN) == -1 && errno == EPERM,
+	      "raise(SIGTTIN) is EPERM (receive-only)");
 
 	/* --- J. forkpty: honest-fail (fork is ENOSYS in pouch) --------- */
 	{

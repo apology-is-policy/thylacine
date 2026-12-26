@@ -116,7 +116,8 @@ void test_notewait_take_word(void) {
     TEST_ASSERT(notes_take_word_valid(0), "an empty word: sigwait of signals with no note");
     TEST_ASSERT(!notes_take_word_valid(NW_BIT(NOTE_BIT_KILL)), "kill is nobody's to take");
     TEST_ASSERT(!notes_take_word_valid(NW_BIT(NOTE_BIT_SNARE)), "no snare is ever queued");
-    TEST_ASSERT(!notes_take_word_valid(NW_BIT(21)), "above the tty rows");
+    TEST_ASSERT(notes_take_word_valid(NOTE_TAKE_TTY_TTIN), "the last tty row");
+    TEST_ASSERT(!notes_take_word_valid(NW_BIT(22)), "above the tty rows");
     TEST_ASSERT(!notes_take_word_valid(NW_BIT(12)), "between the families and the rows");
 
     const u64 sig = 1ull;
@@ -1097,6 +1098,9 @@ void test_notewait_pending_sigset_names_the_row(void) {
                    "the winch row is SIGWINCH and no other tty signal");
     TEST_EXPECT_EQ(notes_take_for_sigset(notes_sigset_for_take(NW_USR2 | NOTE_TAKE_TTY_HUP)),
                    NW_USR2 | NOTE_TAKE_TTY_HUP, "and back");
+    TEST_EXPECT_EQ(notes_sigset_for_take(NOTE_TAKE_TTY_TTIN), 1ull << (21u - 1u),
+                   "the ttin row is SIGTTIN and not SIGTSTP");
+    TEST_EXPECT_EQ(notes_take_for_sigset(1ull << (21u - 1u)), NOTE_TAKE_TTY_TTIN, "and back, alone");
     TEST_EXPECT_EQ(notes_sigset_for_take(0), 0ull, "nothing is nothing");
 }
 

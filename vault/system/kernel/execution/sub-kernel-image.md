@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -42,6 +42,13 @@ consumed nothing.
 
 That asymmetry is the part a caller gets wrong. The function reads like a
 lookup and behaves like a transfer.
+
+**A conversation has no Image** (2026-12-26, S29-550). For a Spoor whose qid carries
+`QTPOLL` (a terminal, a socket's data, a readiness file) the answer is NULL. Every file
+Burrow is made here, so no page fault ever reads one: such a read takes a message or waits
+for the keyboard, and goes deeper into the kernel stack than a page-in may. The callers
+refuse it first and say why ([[sub-kernel-syscall-dispatch]]); a file's type is written
+when it is walked to, opened or created, so none becomes one under its mapping.
 
 **Only versioned content is cached (operator vote 114, round 31 F1).** Before
 the search, the lookup asks the Spoor's Dev `content_versioned`. A file that

@@ -30,6 +30,7 @@ use libthyla_rs::hardware::{
     mmio_read16, mmio_read32, mmio_read8, mmio_write16, mmio_write32, mmio_write64, mmio_write8,
     Dma, PciIrq, PciIrqMode, PciDev, PciRegion,
 };
+use libthyla_rs::poll::AsFd;
 use libthyla_rs::time::Instant;
 use libthyla_rs::virtio_rmb;
 use libthyla_rs::{
@@ -5574,6 +5575,35 @@ impl Gpu {
 
     pub fn engine_dead(&self) -> bool {
         self.ctrl.dead
+    }
+
+    /// What the serve loop polls for the device's interrupt; the pump takes the ticket
+    /// (`service_completions`). None once the engine is dead: nothing takes one then, and
+    /// a ticket nobody takes would keep the poll from ever sleeping.
+    pub fn irq_fd(&self) -> Option<i32> {
+        (!self.ctrl.dead).then(|| self.ctrl.irq.as_raw_fd())
+    }
+
+    /// A lane stands behind a chain that missed its deadline, and a clock bounds it.
+    pub fn lane_stalled(&self) -> bool {
+        !self.ctrl.dead && (self.ctrl.stalled.is_some() || self.cursor_stalled())
+    }
+
+    /// A parked chain is published by a pump and by nothing else, and what it waited for
+    /// may have been drained by a synchronous command's wait since the last one.
+    pub fn chains_parked(&self) -> bool {
+        !self.ctrl.parked.is_empty()
+    }
+
+    /// Frees owed to a device that can still take them, or freed and not yet handed
+    /// back (`take_retired_resources`).
+    pub fn owes_frees(&self) -> bool {
+        (!self.ctrl.dead && !self.owed_frees.is_empty()) || !self.retired_resources.is_empty()
+    }
+
+    /// Host rings kept for a program that maps them. Nothing tells when it lets go.
+    pub fn rings_parked(&self) -> bool {
+        !self.hostmem_parked.is_empty()
     }
 
     pub fn engine(&self) -> crate::gpu_api::Engine {

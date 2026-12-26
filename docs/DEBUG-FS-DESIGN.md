@@ -100,7 +100,9 @@ loop with no blockers:
 > owner OR the domain cap, as the kill gate is owner OR
 > `CAP_HOSTOWNER`/`CAP_KILL`) **with the owner axis narrowed by the
 > capability-cover rule of §3.1 — debug is the one axis where same-principal is
-> necessary but not sufficient.** `CAP_HOSTOWNER` is a debug axis (the Plan 9 "eve"
+> necessary but not sufficient — and by the account rule of §3.5: the target is
+> charged to the caller's memory account or to one below it.** `CAP_HOSTOWNER` is a
+> debug axis (the Plan 9 "eve"
 > super-user shape; the host owner already kills/chowns/DAC-overrides any target,
 > and debug is strictly less invasive than kill — user-voted 2026-07-15);
 > `CAP_DEBUG` is the clearance-grantable cross-identity axis for a non-hostowner
@@ -564,19 +566,20 @@ holders that have left it (below; the share family's part, 3.4) -- no other owne
 walk -- which is the overwhelmingly common case, so a
 per-operation join costs nothing in the ordinary one.
 
-**`shared` is "references, minus the zombies the traversal saw".** It asks whether
-another Proc could still *use* the image, and a ZOMBIE cannot: an attach refuses a
-non-`ALIVE` target and the stopped-only gate requires `ALIVE`, so neither its
-memory nor its registers is reachable. It keeps its address-space reference until
-it is reaped, though, so counting references alone would refuse every elevation
-its parent attempts — permanently, for a parent that never waits, which a vfork
-child that `_exit`s instead of exec'ing produces. Subtracting only the zombies the
-traversal *saw* keeps the reap window conservative: a Proc unlinked but not yet
-freed is invisible to the traversal while its reference still counts, so it lands
-in the difference and `shared` stays true. That is the direction that matters,
-since a missed sharer at the redeem is a privilege question rather than a cosmetic
-one. (The caps and flags union still includes zombies — their bytes are still in
-the image.)
+**`shared` is "another owner".** It asks whether another Proc could still *use* the
+image. A Proc leaves its space at its exit, before it is a ZOMBIE (ARCH 7.9; operator
+vote 2026-12-26), and its owner count drops in the `g_proc_table_lock` hold that takes
+it out of the traversal, as an exec's does. So no dead Proc is ever a sharer, and a
+parent whose vfork child has `_exit`ed or exec'd may elevate from the moment it runs
+again. Until then a dead child kept its reference to the reap, and the traversal had to
+count the zombies it saw and subtract them.
+
+**A Proc that has left its own image still answers for it.** Between the leaving and the
+ZOMBIE the Proc is ALIVE with no address space, and its last thread can still park for a
+debugger in a wait of its last drops. There is no memory to read, but the thread's
+registers came out of that image. So the leaving stores what the join says of the image
+at that moment: the caps in `Proc.left_caps`, which is what the join answers from then
+on, and the seals and the taint on the Proc's own word.
 
 **The traversal is iterative, deliberately.** `proc_for_each_walk` descends one C
 frame per tree level, and the join runs *inside* a walk already doing that, so a
@@ -633,18 +636,17 @@ that path and the only one on a DMA window, which is RAM); and a seal, since sea
 still in the shared bytes. So the `AddrSpace` keeps `caps_ever`, the OR of the caps
 of every holder that has left it, and `guards_ever`, the OR of those holders'
 `NODUMP`, `NOTRACE` and `DEBUG_TAINTED` bits, and the join ORs both in, sole mapper
-or not. Live holders, zombies included, are the walk; holders that have left are
+or not. Live holders are the walk; holders that have left are
 the record; the union is every Proc that has ever held the image.
 
-A holder leaves at exactly three points, and each records: its ZOMBIE transition
-(`proc_become_zombie_locked`), its exec onto a fresh space (`proc_exec_replace`'s
-swap), and `proc_free`. Only the first two carry a production departure: every
+A holder leaves at exactly three points, and each records: its exit and its exec onto
+a fresh space (both `proc_leave_space_locked`), and `proc_free`. Only the first two carry a production departure: every
 `proc_free` that does not follow a reap frees a Proc that was never published (the
 `proc_alloc_in` and `rfork` rollbacks, whose caps are the parent's or none), so the
 third repeats an OR, or records a unit fixture's unlinked Proc. The first two run
 under `g_proc_table_lock`, the lock every join reads the record under, so the
 record needs no ordering argument of its own; and the
-ZOMBIE transition records before any reap can unlink the Proc, which closes the
+exit records in the hold that takes the Proc out of the walk, which closes the
 reap-window miss named below. A live Proc's caps only grow (every write is a
 `fetch_or`, and a legate scope ends by tearing its members down, not by clearing
 bits), so the caps a holder carries when it leaves are every cap it held.
@@ -917,6 +919,66 @@ call the carve, as it does.
   traffic.
 - A COW child's *private* copies are untouched: whether a copy of a secret is
   itself secret is still decision A.
+
+### 3.5 The account rule (operator-voted 2026-12-25)
+
+> **The owner axis admits only a target that is charged to the caller's memory
+> account or to an account below it.** A same-principal caller anywhere else in the
+> tree needs `CAP_DEBUG`/`CAP_HOSTOWNER`, as one that does not cover the target does.
+
+**The defect.** A limit on a memory account binds the programs born under it
+(SHARED-MEMORY-ACCOUNTING section 16). Such a program has its maker's principal and
+may have all of its capabilities, so cover admitted it to any peer of equal
+authority outside the account. It could attach, write that peer's registers and
+memory, and have it allocate there. A limit was then no boundary against the other
+programs of the same user. This is the general shape 3.1 names, authority that is
+not a capability: which account a Proc is charged to is one more thing that cover
+cannot see.
+
+**Why the tree and not the limits.** The rule asks where the two accounts stand and
+never whether a limit is set. Limits change while a debugger is attached, and a
+debugger would learn from a refusal that somebody had set one. Where an account
+stands never changes: a Proc's account is set at its birth, and an account's parent
+when it is made. So the answer for one pair of Procs is the same for as long as both
+live, and nothing has to be asked again when a limit moves.
+
+**Why only the owner axis.** `CAP_DEBUG` and `CAP_HOSTOWNER` are authority over
+Procs of any owner, given through the trusted path. A session and the boot services
+are charged to accounts beside each other, so the rule on those axes would leave
+nobody able to debug a service from a session. A program that is to be confined must
+not be given either, which I-2 sees to at every fork.
+
+**The image needs no join here.** Every other guard on an image is asked over all
+who map it (3.3, 3.4). All who map one have one account: a fork gives the child its
+parent's, with the space shared or copied, and only a spawn names another, for a
+child that starts with an empty space. `rfork_internal` ends the kernel on a birth
+that names an account and shares or copies memory, so a new caller cannot make the
+sentence false in silence. Memory passed by offer and claim, and a Weft ring, is
+shared across accounts and is outside the join for 3.4's reason.
+
+**What it costs.** Each login has an account of its own, so a user logged in twice
+cannot debug a program of one login from the other without `CAP_DEBUG`. A shell
+still debugs everything it starts, under its own account or under a child account
+that it made. The diagnostics behind the same predicate go the same way: `kstack`,
+`wait`, and the addresses of code rows in `maps`.
+
+**What it does not close.** Run control rests on the attach slot alone (4.3), so a
+control file that is already attached and is then handed to a confined program still
+stops and resumes its target. It writes neither registers nor memory for that
+program: each of those asks the gate of whoever calls.
+
+**Prior art.** Linux's Landlock lets a sandboxed process trace another only when the
+tracee is in the tracer's own domain or one nested in it, which is this rule for
+another kind of confinement. Linux cgroups have no such rule, and a process there
+may drive a peer outside its memory cgroup.
+
+**Tests.** `devproc.debug_stays_under_the_account` asks every pair of a tree of six
+accounts, on the owner axis with equal and with greater capabilities and on both
+capability axes, and then beside and below an account that has a limit.
+`devproc.debug_account_attach` has a Proc born under an account write `attach` to one
+charged there and to one outside. `/capacity-probe` does the same from EL0 with four
+real programs. The check in `rfork_internal` is by review alone, since it ends the
+kernel.
 
 ## 4. 8a-1 — the software-checkpoint tier
 

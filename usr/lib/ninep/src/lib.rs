@@ -161,6 +161,7 @@ pub const E_NOSYS: u32 = 38;
 pub const E_TIMEDOUT: u32 = 110; // POSIX ETIMEDOUT (a connect that got no SYN-ACK)
 pub const E_CONNREFUSED: u32 = 111; // POSIX ECONNREFUSED (a connect RST/reset)
 pub const E_PIPE: u32 = 32;
+pub const E_NOTSOCK: u32 = 88;
 pub const E_DESTADDRREQ: u32 = 89;
 pub const E_MSGSIZE: u32 = 90;
 pub const E_AFNOSUPPORT: u32 = 97;

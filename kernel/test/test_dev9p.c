@@ -32,13 +32,16 @@
 #include <thylacine/caps.h>
 #include <thylacine/handle.h>
 #include <thylacine/loom.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/path.h>
 #include <thylacine/territory.h>
 #include <thylacine/9p_attach.h>
 #include <thylacine/errno.h>
+#include <thylacine/exec.h>
 #include <thylacine/fid_payer.h>
 #include <thylacine/image.h>
 #include <thylacine/larder.h>
+#include <thylacine/vivarium.h>
 #include <thylacine/vma.h>
 
 #include "../../mm/phys.h"             // the user pool, full
@@ -2583,7 +2586,7 @@ static int np_rread(u8 *resp, size_t cap, u16 tag, u16 revents) {
     return (int)total;
 }
 
-static int np_rhdr(u8 *resp, size_t cap, u8 type, u16 tag) {
+int test_p9_header_reply(u8 *resp, size_t cap, u8 type, u16 tag) {
     if (cap < P9_HDR_LEN) return -1;
     resp[0] = 7; resp[1] = 0; resp[2] = 0; resp[3] = 0;
     resp[4] = type;
@@ -2593,8 +2596,8 @@ static int np_rhdr(u8 *resp, size_t cap, u8 type, u16 tag) {
 
 // Tversion / Tattach / Twalk for the fixture: every walked name is the
 // readiness file (QTFILE | QTPOLL).
-static int np_handshake(const u8 *req, size_t req_len, u8 type, u16 tag,
-                        u8 *resp, size_t resp_cap) {
+int test_p9_handshake_reply(const u8 *req, size_t req_len, u8 type, u16 tag,
+                            u8 *resp, size_t resp_cap) {
     if (type == P9_TVERSION) {
         size_t total = P9_HDR_LEN + 4 + 2 + 8;
         if (resp_cap < total) return -1;
@@ -2645,7 +2648,7 @@ static int np_responder(void *ctx, const u8 *req, size_t req_len,
     if (p9_peek_header(req, req_len, &size, &type, &tag) < 0) return -1;
     g_np_seq++;
     if (type == P9_TVERSION || type == P9_TATTACH || type == P9_TWALK)
-        return np_handshake(req, req_len, type, tag, resp, resp_cap);
+        return test_p9_handshake_reply(req, req_len, type, tag, resp, resp_cap);
     if (type == P9_TREAD) {
         if (req_len < P9_HDR_LEN + 4 + 8 + 4) return -1;
         g_np_ready_fid = le32_at(req + 7);
@@ -2670,13 +2673,13 @@ static int np_responder(void *ctx, const u8 *req, size_t req_len,
         g_np_flush_seq = g_np_seq;
         if (req_len >= P9_HDR_LEN + 2)
             g_np_flush_oldtag = (u16)(req[7] | ((u16)req[8] << 8));
-        return np_rhdr(resp, resp_cap, P9_RFLUSH, tag);
+        return test_p9_header_reply(resp, resp_cap, P9_RFLUSH, tag);
     }
     if (type == P9_TCLUNK) {
         g_np_clunks++;
         if (req_len >= P9_HDR_LEN + 4 && le32_at(req + 7) == g_np_ready_fid)
             g_np_ready_clunked = true;
-        return np_rhdr(resp, resp_cap, P9_RCLUNK, tag);
+        return test_p9_header_reply(resp, resp_cap, P9_RCLUNK, tag);
     }
     return -1;
 }
@@ -2841,7 +2844,7 @@ static struct npf_slot *g_npf[NPF_CLIENTS];
 static bool             g_npf_live;
 static u32              g_npf_ops0;
 
-// The slot's server: the handshake as np_handshake, every arm held for the test
+// The slot's server: the shared handshake, every arm held for the test
 // to answer, a snapshot answered not-ready, flushes and clunks answered.
 static int npf_responder(void *ctx, const u8 *req, size_t req_len,
                          u8 *resp, size_t resp_cap) {
@@ -2849,7 +2852,7 @@ static int npf_responder(void *ctx, const u8 *req, size_t req_len,
     u32 size; u8 type; u16 tag;
     if (p9_peek_header(req, req_len, &size, &type, &tag) < 0) return -1;
     if (type == P9_TVERSION || type == P9_TATTACH || type == P9_TWALK)
-        return np_handshake(req, req_len, type, tag, resp, resp_cap);
+        return test_p9_handshake_reply(req, req_len, type, tag, resp, resp_cap);
     if (type == P9_TREAD) {
         if (req_len < P9_HDR_LEN + 4 + 8 + 4) return -1;
         if (le64_at(req + 11) & P9_POLL_SNAPSHOT) return np_rread(resp, resp_cap, tag, 0);
@@ -2857,8 +2860,8 @@ static int npf_responder(void *ctx, const u8 *req, size_t req_len,
         s->arm_tag = tag;
         return 0;
     }
-    if (type == P9_TFLUSH) return np_rhdr(resp, resp_cap, P9_RFLUSH, tag);
-    if (type == P9_TCLUNK) return np_rhdr(resp, resp_cap, P9_RCLUNK, tag);
+    if (type == P9_TFLUSH) return test_p9_header_reply(resp, resp_cap, P9_RFLUSH, tag);
+    if (type == P9_TCLUNK) return test_p9_header_reply(resp, resp_cap, P9_RCLUNK, tag);
     return -1;
 }
 
@@ -3117,7 +3120,7 @@ void test_dev9p_poll_in_a_full_pool(void) {
     static u8 bytes[LARDER_PAGE_SIZE];
     struct np_fixture *f = np_setup();
     TEST_ASSERT(f != NULL, "fixture");
-    p9_session_use_pool(&fx_np_client()->session, NULL, 0);
+    p9_session_use_pool(&fx_np_client()->session, NULL, NULL, 0);
     g_npm_held = g_npm_parked = 0;
     npm_hold(NPM_SHARE);
     u32 held = g_npm_held;
@@ -3189,6 +3192,56 @@ void test_dev9p_poll_unanswered_snapshot_fails_safe(void) {
                 "the snapshot was flushed at the server");
     TEST_EXPECT_EQ((u64)dev9p_poll_snap_count_for_test(), (u64)0, "and released");
     np_teardown(f);
+}
+
+// A death while the server's answer is out ends the call at once and takes the snapshot
+// back (specs/poll.tla SettleDeath): the slot that an answer would be written to stands in
+// the frame of the pass.
+#define NP_NO_BOUND_NS (600ull * 1000ull * 1000ull * 1000ull)
+
+static void np_dying_entry(void) {
+    struct pollfd pfd = { .fd = g_np_poll_fd, .events = POLLIN, .revents = 0 };
+    s64 r = sys_poll_for_proc(g_np_poll_proc, &pfd, 1, -1);
+    __atomic_store_n(&g_np_poll_result, r, __ATOMIC_RELEASE);
+    test_thread_park_terminal(&g_np_poll_exited);
+}
+
+void test_dev9p_poll_death_in_the_settle(void) {
+    struct np_fixture *f = np_setup();
+    TEST_ASSERT(f != NULL, "fixture");
+    g_np_hung = true;
+    u64 fs0 = poll_total_snap_failsafes();
+    poll_test_set_snap_bound_ns(NP_NO_BOUND_NS);
+    g_np_poll_proc = f->proc; g_np_poll_fd = f->fd;
+    g_np_poll_result = -999; g_np_poll_exited = false;
+    struct Thread *t = thread_create(f->proc, np_dying_entry);
+    TEST_ASSERT(t != NULL, "thread_create");
+    int tid = t->tid;
+    ready(t);
+    TEST_YIELD_UNTIL_SOFT(g_np_snaps == 1 && test_thread_sleeping(f->proc, tid));
+    bool waits = g_np_snaps == 1 && test_thread_sleeping(f->proc, tid);
+
+    __atomic_store_n(&f->proc->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    test_thread_wake(f->proc, tid, false);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_np_poll_result, __ATOMIC_ACQUIRE) != -999);
+    s64 result = __atomic_load_n(&g_np_poll_result, __ATOMIC_ACQUIRE);
+    u64 out    = dev9p_poll_snap_count_for_test();
+    bool taken = g_np_flushes >= 1 && g_np_flush_oldtag == g_np_snap_tag;
+    u64 late   = poll_total_snap_failsafes() - fs0;
+
+    // A poll that did not end has its answer now, so that the thread can be joined.
+    if (result == -999) np_inject_rread(g_np_snap_tag, POLLIN);
+    poll_test_set_snap_bound_ns(0);
+    test_thread_join_last(f->proc, &g_np_poll_exited);
+    if (!test_proc_threads_freed(f->proc)) f->proc = NULL;    // its thread may still run: left standing
+    // With a snapshot left out the teardown could only wait for it in vain, and that would be
+    // the failure reported: the runner's release does it after the verdict.
+    if (out == 0) np_teardown(f);
+    TEST_ASSERT(waits, "premise: the poll waits for the server's answer");
+    TEST_EXPECT_EQ(result, 0L, "a death ends the wait for it");
+    TEST_EXPECT_EQ(out, (u64)0, "no snapshot outlives the pass");
+    TEST_ASSERT(taken, "it was taken back at the server");
+    TEST_EXPECT_EQ(late, (u64)0, "and the bound had no part in it");
 }
 
 // The blocking path. The snapshot says not ready, so the call arms and parks;
@@ -8212,6 +8265,63 @@ void test_dev9p_stored_is_a_plain_versioned_file(void) {
     TEST_EXPECT_EQ(fc, 0, "close");
 }
 
+// A terminal or a socket has no bytes at an offset, so it backs no mapping, whatever
+// size its server gives: ENODEV as Linux has it, and EPERM where code is asked for, whose
+// floor stands before it. The control is the same open as a plain file: it passes all
+// four, so each refusal is the type's.
+void test_dev9p_a_conversation_backs_no_mapping(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    const u8 type = o ? o->qid.type : 0xff;
+    struct Proc *p = m29_proc();
+    hidx_t fd = -1;
+    if (o && p && p->territory) {
+        spoor_ref(o);
+        fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, o);
+        if (fd < 0) spoor_clunk(o);
+    }
+    const u64 at = EXEC_USER_BURROW_BASE + 0x200000ull;
+    const u32 ro = (u32)VIV_PROT_READ, rw = (u32)(VIV_PROT_READ | VIV_PROT_WRITE);
+    s64  r[2][4] = { { 0 } };
+    bool image[2] = { false, false };
+    g_tread_file_size = 100;
+    for (u32 conv = 0; fd >= 0 && conv < 2; conv++) {
+        if (conv) o->qid.type = QTPOLL;
+        r[conv][0] = sys_mmap_file_for_proc(p, (u64)fd, PAGE_SIZE, false, 0);
+        r[conv][1] = sys_mmap_fixed_file_for_proc(p, at, (u64)fd, PAGE_SIZE, ro, 0);
+        r[conv][2] = sys_mmap_fixed_file_for_proc(p, at, (u64)fd, PAGE_SIZE, rw, 0);
+        r[conv][3] = sys_mmap_file_for_proc(p, (u64)fd, PAGE_SIZE, true, 0);
+        spoor_ref(o);
+        struct Burrow *b = image_lookup_or_create(o, 0, PAGE_SIZE, /*exec=*/false,
+                                                  PAGE_SIZE, NULL, false);
+        image[conv] = b != NULL;
+        if (b) burrow_unref(b);
+        else   spoor_clunk(o);
+        o->qid.type = type;
+    }
+    g_tread_file_size = 0;
+    m29_proc_end(p);
+    (void)image_cache_evict_idle_for_test();
+    int oc = o ? d9_close(o) : -1;
+    larder_destroy(&fx_client()->larder);
+    m23_end(root);
+
+    TEST_ASSERT(fd >= 0, "a file, and a Proc to map it in");
+    TEST_EXPECT_EQ(type, QTFILE, "premise: a plain file");
+    TEST_ASSERT(r[0][0] > 0, "control: a file maps");
+    TEST_EXPECT_EQ(r[0][1], (s64)at, "control: at a fixed address");
+    TEST_EXPECT_EQ(r[0][2], (s64)at, "control: as a private copy");
+    TEST_ASSERT(r[0][3] > 0, "control: as code");
+    TEST_ASSERT(image[0], "control: a file has an Image");
+    TEST_EXPECT_EQ(r[1][0], -(s64)T_E_NODEV, "a conversation does not map");
+    TEST_EXPECT_EQ(r[1][1], -(s64)T_E_NODEV, "nor at a fixed address");
+    TEST_EXPECT_EQ(r[1][2], -(s64)T_E_NODEV, "nor is it read for a private copy");
+    TEST_EXPECT_EQ(r[1][3], -(s64)T_E_PERM, "nor is it code");
+    TEST_ASSERT(!image[1], "nor has it an Image, whoever asks");
+    TEST_EXPECT_EQ(oc, 0, "no mapping keeps it open");
+}
+
 void test_dev9p_m29_holder_maps_privately(void) {
     (void)image_cache_evict_idle_for_test();
     struct Spoor *root = NULL;
@@ -12241,7 +12351,7 @@ void test_dev9p_no_memory_is_told(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
     struct p9_client *c = fx_client();
-    p9_session_use_pool(&c->session, NULL, 0);
+    p9_session_use_pool(&c->session, account_root(), NULL, 0);
     size_t used = p9_session_fill_fids_for_test(&c->session, P9_FID_CHUNK);
     int walk[2], many[2], stat[2];
     bool ran[2] = { false, false };

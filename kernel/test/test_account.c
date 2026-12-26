@@ -1,8 +1,9 @@
 // The MM-1 ledger: docs/SHARED-MEMORY-ACCOUNTING.md sections 3, 4, 7 and 14.
 //
 // The suite runs alone, so a delta read across one operation is that operation's,
-// as in test_mm0_holders.c. Nothing here is enforcement. Those tests still pin today's
-// limits, and they must stay green while this ledger only watches.
+// as in test_mm0_holders.c. Those tests still pin the limits of before the accounts, and they
+// must stay green until section 10 retires them. What an account's own limit refuses is asked in
+// test_retain.c and test_voucher.c.
 
 #include "test.h"
 
@@ -10,6 +11,7 @@
 #include "../../mm/phys.h"
 
 #include <thylacine/burrow.h>
+#include <thylacine/devproc.h>
 #include <thylacine/dma_handle.h>
 #include <thylacine/handle.h>
 #include <thylacine/image.h>
@@ -24,13 +26,6 @@
 
 static u64 alloc_of(const struct MemoryAccount *a) { return account_used(a, CLASS_ALLOC); }
 static u64 meta_of(const struct MemoryAccount *a) { return account_used(a, CLASS_META); }
-
-// Only a test rewrites a Proc's account: section 4 keeps it for the Proc's life.
-static void adopt(struct Proc *p, struct MemoryAccount *a) {
-    account_ref(a);
-    account_unref(p->account);
-    p->account = a;
-}
 
 void test_account_rounded_block_charges_its_whole_order(void) {
     struct MemoryAccount *root = account_root();
@@ -204,7 +199,7 @@ static void fk_grandchild(void *arg) {
 
 static void fk_child(void *arg) {
     (void)arg;
-    adopt(current_thread()->proc, g_fk_account);
+    test_proc_adopt(current_thread()->proc, g_fk_account);
     int pid = rfork(RFPROC, fk_grandchild, NULL);
     if (pid <= 0) exits("rfork");
     int status = -1;
@@ -261,7 +256,7 @@ void test_account_thread_charges_meta_to_its_payer(void) {
     TEST_ASSERT(a != NULL, "an account");
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "a Proc");
-    adopt(p, a);
+    test_proc_adopt(p, a);
     u64 root0 = meta_of(account_root());
     struct Thread *t = thread_create_with_arg(p, never_entry, NULL);
     TEST_ASSERT(t != NULL, "a thread");
@@ -459,8 +454,8 @@ void test_account_query_reports_bytes_up_the_chain(void) {
     TEST_EXPECT_EQ(plain.c[CLASS_RETAIN].limit, pool, "every RAM class");
     TEST_EXPECT_EQ(plain.c[CLASS_META].limit, pool, "every RAM class");
     TEST_EXPECT_EQ(plain.c[CLASS_DEVICE].limit, ~0ull, "nothing bounds device storage here");
-    TEST_EXPECT_EQ(plain.level, (u32)ACCOUNT_NORMAL, "no pressure machinery yet");
-    TEST_EXPECT_EQ(plain.generation, 0ull, "so no generation either");
+    TEST_EXPECT_EQ(plain.level, (u32)ACCOUNT_NORMAL, "with room, and no limit, the level is NORMAL");
+    TEST_ASSERT(plain.generation != 0u, "and a generation is never 0, which a handle starts from");
 
     TEST_EXPECT_EQ(by_alloc.headroom, five_pages, "the tightest ancestor bounds the child");
     TEST_EXPECT_EQ(by_alloc.limiting, (u32)CLASS_ALLOC, "and the class it is tight in is named");
@@ -479,6 +474,44 @@ static s64 account_call(u64 handle, u64 op, u64 va, u64 size) {
     ctx.regs[8] = SYS_ACCOUNT;
     TEST_SYSCALL_DISPATCH(&ctx);
     return (s64)ctx.regs[0];
+}
+
+// Whoever holds the control of an account is out of reach of those it was set for: a program
+// born under it has the holder's principal, and may have all of its capabilities.
+void test_account_holder_cannot_be_driven(void) {
+    struct Proc *holder = proc_alloc(), *child = proc_alloc();
+    struct MemoryAccount *c = NULL, *deep = account_child(account_root());
+    const char *error = holder && child && deep ? NULL : "a holder, its child and an account";
+    s64 h = -1, none = 0;
+    u64 created = 0;
+    if (!error) {
+        holder->principal_id = child->principal_id = 0xA11CEu;
+        holder->state = child->state = PROC_STATE_ALIVE;
+        if (!devproc_debug_authorized(child, holder)) error = "control: the same principal, and all it can do";
+    }
+    // Nothing is made at the last depth, so nothing is held.
+    while (!error && deep->depth + 1u < ACCOUNT_MAX_DEPTH) {
+        struct MemoryAccount *next = account_child(deep);
+        if (!next) { error = "a chain of accounts"; break; }
+        account_unref(deep);
+        deep = next;
+    }
+    if (!error) none = sys_account_child_for_proc(holder, deep, &c, &created);
+    if (!error && (none != -(s64)T_E_NOSPC || !devproc_debug_authorized(child, holder))) error = "who holds nothing is as before";
+    if (!error) h = sys_account_child_for_proc(holder, account_root(), &c, &created);
+    if (!error && (h < 0 || created == 0u)) error = "control of an account";
+    if (!error && devproc_debug_authorized(child, holder)) error = "whose holder no child drives";
+    if (!error) {
+        child->caps = CAP_DEBUG | CAP_HOSTOWNER;
+        if (devproc_debug_authorized(child, holder)) error = "nor anybody else";
+        child->caps = 0;            // a debugger's have to cover the target's
+        if (!devproc_debug_authorized(holder, child)) error = "control: the holder debugs its child";
+    }
+    if (h >= 0) (void)handle_close(holder, (hidx_t)h);
+    if (deep) account_unref(deep);
+    if (child) { child->state = PROC_STATE_ZOMBIE; proc_free(child); }
+    if (holder) { holder->state = PROC_STATE_ZOMBIE; proc_free(holder); }
+    TEST_ASSERT(error == NULL, error);
 }
 
 // Section 13: each account pays META, here a page on its parent's chain and in the pool, for
@@ -512,7 +545,9 @@ void test_account_child_costs_its_parent_meta(void) {
     (void)image_cache_evict_idle_for_test();
     u32 room = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(room);
+    u64 told = parent->refused;
     struct MemoryAccount *refused = account_child_as(parent, false);
+    told = parent->refused - told;
     u64 meta_refused = meta_of(parent);
     struct MemoryAccount *exempt = account_child_as(parent, true);
     u64 meta_exempt = meta_of(parent);
@@ -520,13 +555,14 @@ void test_account_child_costs_its_parent_meta(void) {
     if (exempt) account_unref(exempt);
     TEST_ASSERT(refused == NULL, "a full pool refuses an ordinary payer");
     TEST_EXPECT_EQ(meta_refused, 0u, "and charges nothing");
+    TEST_EXPECT_EQ(told, 1u, "and the payer can poll for it");
     TEST_ASSERT(exempt != NULL, "control: the TCB is counted, never refused");
     TEST_EXPECT_EQ(meta_exempt, 1u, "so it does land");
     TEST_EXPECT_EQ(meta_of(parent), 0u, "and comes back");
     account_unref(parent);
 }
 
-static void limits_read(const struct MemoryAccount *a, u64 out[ACCOUNT_CLASSES]) {
+static void limits_read(struct MemoryAccount *a, u64 out[ACCOUNT_CLASSES]) {
     struct account_query q;
     account_query_fill(a, &q);
     for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) out[cls] = q.c[cls].limit;
@@ -883,9 +919,12 @@ void test_account_syscall_refuses_by_name(void) {
     TEST_EXPECT_EQ(account_call(self, ALLOCATE_FUNDED + 1u, va, size), (s64)-T_E_INVAL,
                    "nor is one past the last");
     for (op = VOUCHER_CREATE; op <= ALLOCATE_FUNDED; op++) {
-        TEST_EXPECT_EQ(account_call(self, op, va, size), (s64)-T_E_OPNOTSUPP,
-                       "an operation with no code behind it says so");
+        u64 own = op == ALLOCATE_FUNDED ? sizeof(struct account_fund_rec) : sizeof(struct account_voucher_rec);
+        TEST_EXPECT_EQ(account_call(self, op, va, own), (s64)-T_E_FAULT, "a voucher's record is read");
+        TEST_EXPECT_EQ(account_call(self, op, va, size), (s64)-T_E_INVAL, "when it has its own size");
     }
+    TEST_EXPECT_EQ(account_call(3, ALLOCATE_FUNDED, va, sizeof(struct account_fund_rec)), (s64)-T_E_INVAL,
+                   "a server allocates for itself only: who pays is the voucher's");
     TEST_EXPECT_EQ(account_call(self, ACCOUNT_CHILD, va, sizeof(struct account_child_rec)),
                    (s64)-T_E_FAULT, "control: a child's record stops at the range check too");
     TEST_EXPECT_EQ(account_call(self, ACCOUNT_CHILD, va, size), (s64)-T_E_INVAL,
@@ -905,7 +944,7 @@ void test_account_syscall_refuses_by_name(void) {
 }
 
 // Section 15's fid count, read as the query reports it.
-static u64 fids_of(const struct MemoryAccount *a) {
+static u64 fids_of(struct MemoryAccount *a) {
     struct account_query2 q;
     account_query2_fill(a, &q);
     return q.fids.used;
@@ -1025,6 +1064,44 @@ void test_account_query_v1_writes_no_byte_past_168(void) {
     TEST_EXPECT_EQ(v2.fids.used, 1ull, "control: and the slot shows there");
 }
 
+// Version 3 has the room of each class: under its nearest limit, wherever on the way up that is,
+// and for a RAM class that meets none in the pool. The tightest class alone, which `headroom`
+// gives, says nothing of the others.
+void test_account_query_v3_has_the_room_of_each_class(void) {
+    struct MemoryAccount *up = account_child(account_root()), *a = up ? account_child(up) : NULL;
+    TEST_ASSERT(a != NULL, "an account below another");
+    struct account_query3 bare;
+    account_query3_fill(a, &bare);
+    const u64 all = (u64)(capacity_pool_pages() - capacity_pool_charged()) << PAGE_SHIFT;
+    u64 of_up[ACCOUNT_CLASSES] = { 9u << PAGE_SHIFT, ~0ull, ~0ull, ~0ull };
+    u64 of_a[ACCOUNT_CLASSES]  = { ~0ull, ~0ull, 7u << PAGE_SHIFT, 3u << PAGE_SHIFT };
+    bool set = account_set_limits(up, of_up) == 0 && account_set_limits(a, of_a) == 0;
+    account_charge(a, CLASS_ALLOC, 2);
+    account_charge(up, CLASS_ALLOC, 1);         // a neighbour's, under the same limit
+    struct account_query3 q;
+    for (unsigned i = 0; i < sizeof(q); i++) ((u8 *)&q)[i] = 0xa5u;
+    account_query3_fill(a, &q);
+    const u64 left = (u64)(capacity_pool_pages() - capacity_pool_charged()) << PAGE_SHIFT;
+    account_refund(up, CLASS_ALLOC, 1);
+    account_refund(a, CLASS_ALLOC, 2);
+    account_unref(a);
+    account_unref(up);
+
+    TEST_ASSERT(bare.room[CLASS_ALLOC] == all && bare.room[CLASS_META] == all && bare.room[CLASS_RETAIN] == all,
+                "with no limit on the way up every RAM class has what the pool has");
+    TEST_ASSERT(bare.room[CLASS_DEVICE] > all, "and device memory, which is not the pool's, more");
+    TEST_EXPECT_EQ(bare.q.q.headroom, all, "headroom too");
+    TEST_ASSERT(set, "limits on both");
+    TEST_ASSERT(q.q.q.h.version == ACCOUNT_QUERY_VERSION3 && q.q.q.h.size == 224u, "version 3 is 224 bytes");
+    TEST_EXPECT_EQ(q.q.fids.limit, ACCOUNT_LIMIT_NONE, "with version 2's record in front");
+    TEST_EXPECT_EQ(q.room[CLASS_ALLOC], 6ull << PAGE_SHIFT, "what an ancestor's limit leaves, after a neighbour too");
+    TEST_EXPECT_EQ(q.room[CLASS_META], 7ull << PAGE_SHIFT, "what the account's own does");
+    TEST_EXPECT_EQ(q.room[CLASS_DEVICE], 3ull << PAGE_SHIFT, "in every class");
+    TEST_EXPECT_EQ(q.room[CLASS_RETAIN], left, "and with no limit what the pool has");
+    TEST_EXPECT_EQ(q.q.q.headroom, 3ull << PAGE_SHIFT, "headroom is one of them");
+    TEST_EXPECT_EQ(q.q.q.limiting, (u32)CLASS_DEVICE, "the class that is named");
+}
+
 static struct account_rec_hdr rec_hdr(u32 version, u32 size) {
     struct account_rec_hdr h = { .version = version, .size = size, .flags = 0u, .pad = 0u,
                                  .incarnation = 0u };
@@ -1055,6 +1132,12 @@ void test_account_query_version_pairs_with_size(void) {
     TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_QUERY, 176u, &v0_176), "a size with no version is not matched by version 0");
     TEST_ASSERT(account_rec_hdr_ok(ACCOUNT_CHILD, 32u, &v1_32), "control: a child's record is version 1");
     TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_CHILD, 32u, &v2_32), "and only the query has a version 2");
+    struct account_rec_hdr v3_224 = rec_hdr(ACCOUNT_QUERY_VERSION3, 224u), v2_224 = rec_hdr(ACCOUNT_QUERY_VERSION2, 224u);
+    struct account_rec_hdr v1_24 = rec_hdr(ACCOUNT_VERSION, 24u);
+    TEST_ASSERT(account_rec_hdr_ok(ACCOUNT_QUERY, 224u, &v3_224), "version 3 in 224 bytes is a query");
+    TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_QUERY, 224u, &v2_224), "and version 2 is not");
+    TEST_ASSERT(account_rec_hdr_ok(ACCOUNT_WATCH, 24u, &v1_24), "a watch's record is the header");
+    TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_WATCH, 32u, &v1_32), "and no more");
 
     struct account_query2 rec;
     const u64 va = (u64)&rec;

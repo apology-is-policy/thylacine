@@ -1,0 +1,25 @@
+#!/usr/bin/expect -f
+# ls-graphical-keys-deaf -- an input device whose interrupt has failed is read on a clock
+# (docs/TRUSTED-PATH.md): the keyboard is the way to the trusted screen, so a failed
+# interrupt must not cost it.
+#
+# THYLACINE_TEST_DEAF_INPUT=1 has a test-mode Lictor switch off the interrupt of each of
+# its input devices as its input thread starts. The thread must find that out from the
+# kernel, say so once for each device, and go on: the same legs as ls-graphical-rest,
+# whose boot differs in nothing else.
+#
+# Runs under HVF on the ci image.
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_SERIAL_SAK) 0
+set ::env(THYLACINE_TEST_DEAF_INPUT) 1
+source [file join [file dirname [info script]] lib.exp]
+source [file join [file dirname [info script]] serve-rest.tcl]
+lc_require_image {shell}
+
+boot_heard
+if {[llength $up] == 0} { lc_fail "no input device came up" }
+if {[lsort $deaf] ne [lsort $up]} { lc_fail "REST RED: devices {$up} are up and {$deaf} said that they lost their interrupts" }
+lc_pass "DEAF: each of the [llength $up] input devices lost its interrupt and said so once"
+rest_legs
+lc_quit
+exit 0

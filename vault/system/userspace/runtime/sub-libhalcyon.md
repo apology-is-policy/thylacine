@@ -19,6 +19,7 @@ code:
   - usr/lib/libhalcyon/src/layout.rs
   - usr/lib/libhalcyon/src/skeleton.rs
   - usr/lib/libhalcyon/src/dump.rs
+  - usr/lib/libhalcyon/src/fund.rs
   - usr/lib/libhalcyon/src/place.rs
   - usr/lib/libhalcyon/src/tag.rs
   - usr/lib/libhalcyon/src/instrument.rs
@@ -41,6 +42,25 @@ design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-I
 created: 2026-09-05
 updated: 2026-12-26
 ---
+## `fund` -- who pays for a surface's pixels (2026-12-24)
+
+What libtapestry and tapestryd must agree on when a program pays for the weave it asks for
+(TAPESTRY.md 18.3a): `WEAVE_SLOTS`, `slot_stride` and `weave_bytes`, which size the voucher and the object
+alike, and the ctl word `fund=<16 hex digits>` (`push`, `parse`, and `tail` for a line that ends with
+it). `funded_bytes` is what the weave takes of an account, as the kernel plans an object (`kobj_dma_plan_pages`): blocks of
+2 MiB and a last one of a power of two in pages. `Figures` is what an account query says of pixels: taken, and the room. `Leaves` is what a
+surface's pixels leave of the room a program keeps, by what the surface is (`of`, and `need` with what they take). `Keep` is that room:
+`own` for the heap, a byte for each pixel of the display and 2 MiB at the least, and `card`, the pixels of the dialog that asks whether a window may be closed
+(`CARD`, 480 by 256 logical pixels), which grow with the scale (`Keep::on`). A window leaves the larger of the two, a quarter of `own`, and the page tables that map
+its own pixels (`table_bytes`, at most); a card a quarter of `own`; a bar nothing, one pixel nothing. So the dialog fits after every window that was granted
+(`a_card_fits_after_every_grant_to_a_window`: six displays, five scales), and halcyond's
+`what_asks_about_a_tile_is_no_larger_than_the_room_kept_for_it` holds the real dialog to `CARD`. A size that nobody can have saturates. Zero, another length, a sign or a second word names
+no voucher. Host tests: `a_weave_is_whole_pages_a_slot`, `a_word_is_read_as_it_was_written`,
+`another_form_names_no_voucher`, `an_account_pays_for_whole_blocks_and_a_rounded_last_one`,
+`what_is_left_goes_with_what_the_surface_is`,
+`a_program_keeps_room_for_what_it_paints_and_for_a_card`, `a_table_maps_two_mib`; twenty-four planted faults, each red. In the guest
+`kaua-term-probe --storage` compares `funded_bytes` with what the kernel sets aside.
+
 ## The layout dump and the skeleton's executor (December 15, M86 d2)
 
 `dump` holds the compositor's `layout` dump with its pane ids (`Dump`,
@@ -83,7 +103,8 @@ refused twice at one snapshot raced nothing and retrying would spin. A member th
 has not joined samples and waits: `Coordinator::sample` reads a reserving peer's own
 record before its lane is pinned, and pins nothing and certifies nothing.
 `Participant::may_owe` holds from the send of a Join, because the table serves one
-before its reply can be read, and only a refusal of a first Join clears it.
+before its reply can be read, and only a refusal of a first Join or the answer to a Retire
+clears it.
 `Participant::parked` says the compositor cannot answer, so that time is not the
 member's to account for. It stops holding `PARKED_CEILING_MS` (120 s) after the first
 reply away, whatever replies follow: the kernel gives FAILED no deadline and a held
@@ -783,7 +804,8 @@ change; and the count may wrap, since only a change of it is read. `Follow::new`
 starts at a count of zero, as the driver does, so a first count that is not zero
 is an event since the driver's own first question. `unpin` does not ask by
 itself (its caller does) and leaves an event that is still waiting out its quiet
-time to be asked for when it ends. A clock that reads earlier than the event is
+time to be asked for when it ends. `rests(count)` says that no event waits, so that a
+caller that sleeps between events knows when it may ([[sub-lictor]]). A clock that reads earlier than the event is
 a `Wait`, not a wrap.
 
 An asking can be pointless to make, or fail, for a reason that passes, and the

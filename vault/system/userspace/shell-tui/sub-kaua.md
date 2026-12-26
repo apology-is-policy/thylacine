@@ -109,8 +109,9 @@ loop is `kaua::intake`, pure and driven by a scripted terminal in the host
 tests; `kaua::source` supplies its two operations, a readiness wait and a
 one-byte read.
 
-**On a pts.** dev9p reports a pts slave's data fd as always readable, so the
-source waits on the `/dev/pts/<n>ready` sibling and reads fd 0. Since #98 a
+**On a pts.** The source waits on the `/dev/pts/<n>ready` sibling and reads fd 0. The
+sibling dates from when a poll of the slave itself was always readable; ptyfs marks
+the slave too now, and both answer from one queue. Since #98 a
 zero-timeout poll of the sibling answers from a fresh snapshot
 ([[sub-kernel-ninep-dev9p-poll]]), so an app's own mux and the source may both
 poll it: nora polls `poll_fd()` beside its server pipes, then runs a
@@ -121,6 +122,18 @@ holds one ready fid, the one ptyfs's budget of seven per pts counts
 ([[sub-ptyfs]]). A
 pts slave whose ready file will not open falls back to polling fd 0, where no
 timeout ever lapses, and kaua says so on the diagnostic UART.
+
+**The read on a pts does not wait** (`source::take_byte`, `P9_DATA_NOWAIT`; 2026-12-25, S29-484), the
+launch probe's neither. A key makes the
+terminal ready for everybody who polls it, so a program behind the shell wakes for the shell's
+key. Its read stops it there ([[sub-kernel-syscall-abi]], PTY-DESIGN 4.2), and after `fg` the key is
+gone: `Byte::Gone`, and the program waits as before, with its timeout and its terminal's size. A
+read that waited would hold it until the next key. A program that follows its size holds the
+terminal's notes while it works, and the kernel refuses its read from behind with EIO where it would
+stop another's. The source then reads once more with the notes let in (`PollNote::let_in`), which
+stops it, and hands out the size again, which every follower takes for a whole repaint. A program that
+reads its own notes (nora) is not stopped: its read is EIO, and it ends. nora is behind the shell only
+when it was started with `&`, for in front it has the terminal raw and no key stops it.
 
 **The size is read from a file, and each terminal has its own** (ARCH 23.5.3). The
 console's is `/dev/winsize`. A pts's is in `/dev/pts/<n>ctl`, where whoever hosts the terminal

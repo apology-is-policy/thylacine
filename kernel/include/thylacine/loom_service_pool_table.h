@@ -8,7 +8,7 @@ struct loom_service_pool_table {
     struct loom_pool_bank bank;
     struct loom_pool pools[LOOM_SERVICE_SLOT_COUNT];
 };
-_Static_assert(sizeof(struct loom_service_pool_table) == 7176, "pool table ledger");
+_Static_assert(sizeof(struct loom_service_pool_table) == 7688, "pool table ledger");
 // Every call holds the owning Loom lock and a retained Loom reference. Caller
 // has resolved/pinned canonical Burrows and checked fixed-I/O conflicts before
 // prepare. These helpers neither allocate nor own backing pins; drop pins only

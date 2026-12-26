@@ -750,7 +750,10 @@ Wayland-xdg-shell-class (configure/ack, serialized), realized Thylacine-shaped:
 1. tapestryd emits `CONFIGURE {serial, W, H}` on the surface's event stream
    (the client learns sizes ONLY this way — it cannot ask for placement).
 2. The client acks: `resize W H <serial>` on `ctl`. tapestryd allocates a NEW
-   weave + resource at the new size (state REWEAVE). The client obtains the new
+   weave + resource at the new size (state REWEAVE). Without the memory for them the
+   ack is refused, `ENOMEM`, by the program's own account (18.3a) or by tapestryd: the
+   current weave and the offer stand, and the client goes on at the size it has, as one
+   that never acks does. The client obtains the new
    mapping by **re-opening `surface/<id>/weave` (a FRESH fid per generation)**
    and calling the map syscall on it — NOT by re-calling map on the old fid
    (§18.11 F3 CORRECTS the earlier "same fid" prose: `SYS_WEFT_MAP` is
@@ -758,7 +761,12 @@ Wayland-xdg-shell-class (configure/ack, serialized), realized Thylacine-shaped:
    fid carries no stale binding cache; the old weave fid is clunked as its
    presents drain. The `resize`-ack `Rwrite` reply completes only AFTER g2 is
    allocated (§18.12 R2-F5), so the client's fresh-fid re-open is guaranteed to
-   bind g2 and never resolve to g1.
+   bind g2 and never resolve to g1. The kernel may still refuse the mapping: the
+   program has no room for the new pixels beside the old. The client then closes the
+   old mapping, which g2 has no use for, and asks once more on another fresh fid; only
+   if that is refused as well does the surface have no pixels. A share is good for one
+   mapping, refused or not, and tapestryd is not told which it was, so every `Tweft` for a
+   weave or a GPU buffer gets a new share, and the one before can no longer be claimed.
 3. The client's first present into the new weave **completes** (its terminal
    CQE — the first frame has transferred) and tapestryd then switches scanout
    composition (`SET_SCANOUT`) to it (§18.11 F16 aligns this with the spec's
@@ -775,6 +783,42 @@ Wayland-xdg-shell-class (configure/ack, serialized), realized Thylacine-shaped:
    serialization is what bounds a surface to ≤2 live weave generations, the
    bound the spec models; a resize burst queues, it does not stack
    generations).
+
+### 18.3a Who pays for the pixels
+
+The compositor allocates a weave, and the program that asked for it pays (SHARED-MEMORY-ACCOUNTING.md
+sections 5 and 17). Three ctl lines have one allocated: `create W H ...`, `resize W H <serial>` and
+`storage resume TOKEN`. Each names, in one more word, `fund=<16 hex digits>`, the number of a voucher
+that the client has set aside on this connection. On `create` it stands among the optional words, in
+any order; on the other two it is the last. It is a text extension of the ctl, as `role=` is, and no
+record changes.
+
+- The client sets aside what the weave takes, `libhalcyon::fund::weave_bytes(W, H)`, three slots of whole
+  pages, sends the line, and closes the voucher when the answer comes. libtapestry does this for
+  every surface and the SDL port's client for every window, and no program changes. What the
+  compositor did not take goes back.
+- The compositor allocates with the voucher or not at all. A number that is none of this
+  connection's, a malformed word, a second one, or one on a line that allocates nothing is
+  `E_INVAL`; a voucher for less than the weave is `E_NOMEM`. It never pays in place of a voucher that does not.
+- A reservation that is refused, past a limit of the client's account or its page budget or with the
+  pool full, is the client's failure, and libtapestry sends nothing. Without a voucher the compositor
+  would pay for what the client may not have.
+- A line that has pixels allocated and names nobody is `E_INVAL` (operator, 2026-12-25; the compositor
+  paid for them before, without a bound). It changes nothing: an offer to resume or to resize
+  stands. A `resize` to the size a surface has, or of a hidden one, has nothing allocated and
+  needs no word.
+- Where no voucher can be had for now, on a connection that carries its 64, for a program that has
+  its eight, or before there are random numbers, the client libraries send nothing and answer as for a
+  lack of room. So a session whose programs use up a connection's 64 opens no window until some
+  are closed. A session that is not over a /srv connection has no windows.
+- The pixels are charged until they are freed, which is when both ends have let go: a resize pays
+  for two generations until the old one has retired.
+
+**Resuming at another size.** `storage resume` allocates at the size that the pane has when it comes, and
+a client that pays has to know it. When the pane has another size than the client last acknowledged,
+a funded resume allocates nothing and answers `E_AGAIN`, and that offer has ended. The new size is in the client's
+event stream, and when it is acknowledged the compositor offers to resume again, as it does when the
+pane comes back to the size that the client has. So there is one offer for each size the two agree on, and none for a client that acknowledges nothing until it is hidden and shown.
 
 ### 18.4 The event stream — one wire, fixed records
 
@@ -900,6 +944,7 @@ struct tevent {              /* little-endian, 24 bytes, version-pinned wire */
     new                # read: allocate a surface, yields <id>
     <id>/
       ctl              # create W H | resize W H <serial> | title ... | destroy
+                       #   (the first two may name who pays: 18.3a)
       weave            # the map-capability fid (V2 Tweft target);
                        #   read: geometry text (W H stride slots fmt)
       present          # the Loom present fid (LOOM_OP_WRITE of tpresent)
@@ -1059,9 +1104,9 @@ carries all its devices" binding is realized transport-shifted (PCI, per
 the G-1 rule). gpud retired (absorbed). Stage-0 realization notes: the
 present engine is SYNCHRONOUS (the quiesce set is empty at every retire
 by construction — the pipelined-controlq G-6 lift must land a real drain
-first, the recorded SPEC-TO-CODE obligation); the Tweft mint is lazy +
-idempotent per surface (`armed` at first Tweft; the Map guard is timing-
-indifferent); a retired surface's event stream ends in EOF (the
+first, the recorded SPEC-TO-CODE obligation); the Tweft mint is lazy
+(`armed` at the Tweft; the Map guard is timing-indifferent) and, since
+2026-12-25, new at every Tweft (§18.3 step 2); a retired surface's event stream ends in EOF (the
 queued-CLOSE record rides the pane layer, G-6); client event reads are
 single-shot re-armed (the multishot + provided-buffer-pool client lift
 is a G-6 seam; §18.4's multishot idiom stands as the design). The
@@ -1198,7 +1243,9 @@ failure leaves the current one untouched, the offer standing), swaps the
 surface onto it, and ONLY THEN sends the Rwrite (reply-after-alloc,
 R2-F5); the conn stream is FIFO, so every post-ack present validates +
 blits against the new geometry. Bounded to <=2 generations
-(`old_weave.is_some()` → E_AGAIN); a stale serial → E_AGAIN, an
+(`old_weave.is_some()` → E_AGAIN); a stale serial → E_AGAIN, also when
+the offer that overtook it is over (a resume granted at the client's own size
+ends it), an
 unknown/mismatched echo → E_INVAL — none consume the offer. AS-BUILT
 (the H-arc round-1 audit, A-F2, 2026-09-05): an ack refused for the
 DRAINING reason is re-offered by the compositor when the drain

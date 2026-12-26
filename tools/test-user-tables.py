@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The page tables of a user address space: the code of arch/arm64/mmu.c between table_page and its
-diagnostics, cut out of it, with kernel/burrow.c, vma.c, pagemap.c and addrspace.c whole. Random installs and
-clears against a second walk that looks at every entry; and what one hold of the space's lock may read when
-a program keeps one leaf in each of many tables. tools/host-tests/user-tables.c says what is asked. --mutants
-plants each fault below, and the run must then stop with that fault's own words.
+diagnostics, cut out of it, with kernel/burrow.c, vma.c, pagemap.c, addrspace.c and retain.c whole. Random
+installs and clears against a second walk that looks at every entry; and what one hold of the space's lock
+may read when a program keeps one leaf in each of many tables. tools/host-tests/user-tables.c says what is
+asked. --mutants plants each fault below, and the run must then stop with that fault's own words.
 """
 from pathlib import Path
 import argparse,importlib.util
@@ -82,4 +82,4 @@ MUTANTS=[
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')
     p.add_argument('--only',default='',help='of the faults, those whose name matches');p.add_argument('--seeds',type=int,help='this many random runs of each kind, for a longer look')
-    burrow_host.main(p.parse_args(),'user-tables',['burrow','vma','pagemap','addrspace','mmu'],{'random':(['60','random'],10),'holds':(['1500','holds'],0)},MUTANTS,{'mmu':('arch/arm64/mmu.c',cut)})
+    burrow_host.main(p.parse_args(),'user-tables',['burrow','vma','pagemap','addrspace','retain','mmu'],{'random':(['60','random'],10),'holds':(['1500','holds'],0)},MUTANTS,{'mmu':('arch/arm64/mmu.c',cut)})

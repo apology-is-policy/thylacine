@@ -602,6 +602,9 @@ lc_pass "session-instrument: Super+/ opens the 540-wide keyboard reference on th
 #          changes under the dim. The frozen design uploaded nothing outside
 #          the card until the dismiss, so the strip read the same before and
 #          after -- the failure this leg exists to see.
+#   whole: so does every 32-row slice of the rect's columns, from the top of
+#          the display to its foot, that read the ground before: an upload goes
+#          in bands of rows, and one left out or undimmed shows here alone.
 #   back : after Esc the rect reads the ground it read before.
 proc region_off {png x0 y0 x1 y1 rgb} {
     global repo
@@ -617,8 +620,18 @@ set sx1 [expr {($W - 540) / 2 - 80}]
 set sy0 [expr {$H / 2 - 40}]
 set sy1 [expr {$H / 2 + 40}]
 if {$sx1 - $sx0 < 60} { lc_fail "no room left of the reference for the sample rect (W=$W)" }
-set ground [dom_of [dump_screen] $sx0 $sy0 $sx1 $sy1]
+set gpng [dump_screen]
+set ground [dom_of $gpng $sx0 $sy0 $sx1 $sy1]
 lassign $ground gr gg gb
+set slices {}
+set bands {}
+for {set y 0} {$y + 32 <= $H} {incr y 32} {
+    if {[dom_of $gpng $sx0 $y $sx1 [expr {$y + 32}]] eq $ground} {
+        lappend slices $y
+        lappend bands [expr {$y / 128}]
+    }
+}
+if {[llength [lsort -unique $bands]] < 3} { lc_fail "the sample column reads the ground {$ground} at rows {$slices} alone, which is less than three bands of an upload" }
 set dimmed [list [expr {(3 * 184 + $gr * 72) >> 8}] [expr {(4 * 184 + $gg * 72) >> 8}] [expr {(4 * 184 + $gb * 72) >> 8}]]
 set timeout 60
 htype "sleep 12\n"
@@ -642,11 +655,17 @@ expect {
 }
 set v ""
 for {set i 0} {$i < 12} {incr i} {
-    set v [dom_of [dump_screen] $sx0 $sy0 $sx1 $sy1]
+    set dpng [dump_screen]
+    set v [dom_of $dpng $sx0 $sy0 $sx1 $sy1]
     if {$v eq $dimmed} break
     after 500
 }
 if {$v ne $dimmed} { lc_fail "with the reference up the sample rect read {$v}, not the backdrop over its ground {$ground} = {$dimmed}" }
+foreach y $slices {
+    set v [dom_of $dpng $sx0 $y $sx1 [expr {$y + 32}]]
+    if {$v ne $dimmed} { lc_fail "with the reference up rows $y to [expr {$y + 31}] beside it read {$v}, not {$dimmed}: a band of the upload was left out or not dimmed" }
+}
+lc_step "every one of the [llength $slices] slices that read the ground reads the dim, over the display's height"
 lc_step "the reference dims the display: the ground {$ground} reads {$dimmed} beside it"
 set fy0 [expr {$H - 25}]
 set fpng [dump_screen]

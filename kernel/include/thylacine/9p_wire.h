@@ -237,7 +237,7 @@ struct p9_qid {
 #define P9_QTAUTH       0x08u
 #define P9_QTTMP        0x04u         // O_TMPFILE-shape
 // Thylacine extension (net-6b-2b; NET-DESIGN section 12.2): a "pollable" file --
-// one whose server (netd's per-connection `data` and `ready`, ptyfs's `<n>ready`)
+// one whose server (netd's per-connection `data` and `ready`, ptyfs's `<n>` and `<n>ready`)
 // answers non-consuming readiness reads (P9_POLL_* below) and reads the marks at the
 // top of an offset (P9_DATA_* below), which the kernel sends to no other file. 0x01 is unused in 9P2000.L.
 // dev9p.poll reads ONLY a file whose cached qid.type carries this bit; an
@@ -259,9 +259,10 @@ _Static_assert((P9_POLL_SNAPSHOT & P9_POLL_MASK) == 0,
                "the snapshot bit lies above the event mask");
 
 // The offset of a Tread or Twrite on a conversation's `data` file (netd;
-// NET-DESIGN section 3.5) says what the request is. Below P9_DATA_ASK it is
-// the reader's cursor, which a conversation ignores. A server refuses a
-// combination it does not know. They lie under bit 63 so that a positioned read
+// NET-DESIGN section 3.5) or a terminal's (ptyfs; PTY-DESIGN 4.2) says what the
+// request is. Below P9_DATA_ASK it is the reader's cursor, which neither has a use
+// for. A server refuses a combination it does not know; a terminal knows no PEEK,
+// ADDR or ENDS. They lie under bit 63 so that a positioned read
 // or write can carry them: an offset is signed there.
 #define P9_DATA_ASK         (1ull << 58)  // nothing by itself: a conversation has to be there
 #define P9_DATA_NOWAIT      (1ull << 59)  // EAGAIN where it would wait

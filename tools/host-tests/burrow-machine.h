@@ -1,17 +1,20 @@
-// The rest of the kernel to kernel/burrow.c, vma.c, pagemap.c and addrspace.c when they are
+// The rest of the kernel to kernel/burrow.c, vma.c, pagemap.c, addrspace.c and retain.c when they are
 // compiled for the host: locks that are counted, pages and structs that are watched, and
 // nothing that sleeps. For burrow-ranges.c, burrow-files.c and user-tables.c, which add what
 // a file is to them, and look_at_records(), called wherever the CPU is offered with no lock
 // held. REAL_TABLES: the page tables are the kernel's own; table_page_freed() and hold_ends() are told.
+// WINDOWS: the file has device buffers of its own.
 #pragma once
 
 #include <thylacine/types.h>
 #include <thylacine/addrspace.h>
 #include <thylacine/burrow.h>
 #include <thylacine/errno.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/pagemap.h>
 #include <thylacine/proc.h>
+#include <thylacine/retain.h>
 #include <thylacine/sched.h>
 #include <thylacine/spoor.h>
 #include <thylacine/vma.h>
@@ -20,6 +23,7 @@
 
 extern int   printf(const char *, ...);
 extern int   dprintf(int, const char *, ...);
+extern int   snprintf(char *, unsigned long, const char *, ...);
 extern void  exit(int) __attribute__((noreturn));
 extern void *calloc(unsigned long, unsigned long);
 extern void  free(void *);
@@ -95,6 +99,7 @@ static bool  g_used[PAGES];
 static bool  g_data[PAGES];             // a program's page, not an index node (a few to a page at most)
 static u32   g_leaves_of[PAGES];        // how many leaves name the page
 static u32   g_nused, g_fail_pages, g_fail_structs;
+static u32   g_born[PAGES], g_births;   // which use of the page this is
 static bool  g_wait_owed;               // leaves were cleared, and nobody has waited for the CPUs yet
 
 static u64 *words(const struct page *pg) { return (u64 *)pa_to_kva(page_to_pa(pg)); }
@@ -113,6 +118,7 @@ struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
         if (k < n) continue;
         for (k = 0; k < n; k++) {
             g_used[at + k] = true;
+            g_born[at + k] = ++g_births;
             fill(&_g_struct_pages[at + k], flags & KP_ZERO ? 0 : 0xAAAAAAAAAAAAAAAAull);
         }
         g_nused += n;
@@ -160,7 +166,9 @@ bool cow_page_put(struct page *p) {
     return --p->cow_share == 0;
 }
 
+// An object knows its cache, as a page of the slab's does.
 struct kmem_cache { size_t size; };
+struct object { struct kmem_cache *cache; u64 pad; u64 words[]; };
 static u64 g_structs;
 struct kmem_cache *kmem_cache_create(const char *name, size_t size, size_t align, unsigned flags) {
     (void)name; (void)align; (void)flags;
@@ -174,18 +182,66 @@ void *kmem_cache_alloc(struct kmem_cache *c, unsigned flags) {
         g_no_struct = true;
         return NULL;
     }
+    struct object *o = calloc(1, sizeof(*o) + c->size);
+    o->cache = c;
     g_structs++;
-    return calloc(1, c->size);
+    return o->words;
 }
+static struct object *object_of(const void *p) {
+    return (struct object *)((u8 *)(uintptr_t)p - __builtin_offsetof(struct object, words));
+}
+struct kmem_cache *kmem_cache_of(const void *p) { return object_of(p)->cache; }
 void kmem_cache_free(struct kmem_cache *c, void *p) {
-    (void)c;
+    if (kmem_cache_of(p) != c) FAIL("a struct goes back to another cache than its own");
     g_structs--;
     cost(STRUCTS);
-    free(p);
+    free(object_of(p));
 }
 void *kmalloc(size_t n, unsigned flags) { (void)flags; return calloc(1, n); }
 void *kzalloc(size_t n, unsigned flags) { (void)flags; return calloc(1, n); }
 void  kfree(const void *p)              { free((void *)p); }
+
+// ---- Who pays for a claim (retain.c) --------------------------------------------------
+
+// Two programs' accounts and, as the last one, the session's above them. The references are
+// the fixture's own and never the last.
+#define PROGRAMS 2
+static struct MemoryAccount g_account[PROGRAMS + 1] = {
+    { .parent = &g_account[PROGRAMS], .refs = 1, .depth = 1 },
+    { .parent = &g_account[PROGRAMS], .refs = 1, .depth = 1 },
+    { .refs = 1 },
+};
+static bool g_tree_locked;
+static u32  g_no_room;                  // of so many looks at a limit, one finds none
+static u64  g_claims_refused;
+
+irq_state_t account_tree_lock(void) {
+    if (g_locks || g_tree_locked) FAIL("the accounts' lock is taken under another");
+    g_tree_locked = true;
+    return 0;
+}
+void account_tree_unlock(irq_state_t irq) { (void)irq; g_tree_locked = false; }
+void account_ref(struct MemoryAccount *a) { a->refs++; }
+void account_unref(struct MemoryAccount *a) {
+    if (g_locks || g_tree_locked) FAIL("an account is let go under a lock");
+    if (--a->refs == 0) FAIL("an account lost a reference that it did not have");
+}
+bool account_retain_fits(const struct MemoryAccount *a, u64 pages) {
+    (void)a; (void)pages;
+    return !g_no_room || rnd(g_no_room) != 0;
+}
+static void account_move(struct MemoryAccount *a, u64 pages, bool back) {
+    if (!g_tree_locked)                             FAIL("an account is charged without the accounts' lock");
+    if (back && a->used[CLASS_RETAIN] < pages)      FAIL("a claim is given back twice");
+    a->used[CLASS_RETAIN] += back ? -pages : pages;
+}
+void account_retain_charge(struct MemoryAccount *a, u64 pages) { account_move(a, pages, false); }
+void account_retain_refund(struct MemoryAccount *a, u64 pages) { account_move(a, pages, true); }
+void account_retain_refused(struct MemoryAccount *a, struct MemoryAccount *by) {
+    (void)a; (void)by;
+    g_claims_refused++;
+}
+void account_count_unpaired(void) { FAIL("a claim is settled that nobody took"); }
 
 // ---- The rest of the kernel -----------------------------------------------------------
 
@@ -193,8 +249,11 @@ u64 __stack_chk_guard = 1;
 void extinction(const char *why) { FAIL("extinction: %s", why); }
 
 #define NOT_REACHED(name) void name(void) { FAIL(#name " was called"); }
+#ifndef WINDOWS
 NOT_REACHED(kobj_dma_ref)
+NOT_REACHED(kobj_dma_retainee)
 NOT_REACHED(kobj_dma_unref)
+#endif
 NOT_REACHED(kobj_mmio_ref)
 NOT_REACHED(kobj_mmio_unref)
 NOT_REACHED(kobj_pci_bar_mmio)

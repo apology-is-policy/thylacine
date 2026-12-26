@@ -12,6 +12,8 @@
 //   /dev/urandom  — alias of random (POSIX compat; same handler)
 //   /dev/cons     — the console (delegates to the shared cons.c API)
 //   /dev/consctl  — console mode control (LS-8b termios; the five line flags)
+//   /dev/seat     — the display seat's news, for the seat service alone: it
+//                   polls ready, and has nothing to read or write
 //   /dev/pts      — EMPTY synthetic mount-stub DIRECTORY (PTY-2a-2): joey
 //                   MREPL-mounts ptyfs's devpts tree over it (the devhw
 //                   /hw/pci precedent). Ungated visibility; no data node.
@@ -31,6 +33,7 @@
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/random.h>
+#include <thylacine/seat.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>              // t_stat + T_S_IF* (devdev_stat_native)
 #include <thylacine/thread.h>
@@ -64,6 +67,7 @@ enum {
     DEV_KIND_NOCTURNE  = 15, // the /dev/nocturne mount-stub DIRECTORY (Nocturne
                              // N-1): EMPTY pre-mount, joey MREPL-mounts nocturned's
                              // tree over it -- the pts/tapestry shape
+    DEV_KIND_SEAT      = 16, // the seat service's: something to poll, nothing to read
 };
 
 #define DEV_QID_ROOT_PATH  0ULL
@@ -85,6 +89,7 @@ static const struct dev_leaf g_dev_leaves[] = {
     { "consfeed",  DEV_KIND_CONSFEED  },
     { "winsize",   DEV_KIND_WINSIZE   },   // #55: trivial-leaf class (ungated)
     { "beacon",    DEV_KIND_BEACON    },   // H-1: trivial-leaf class (ungated)
+    { "seat",      DEV_KIND_SEAT      },
 };
 
 #define DEV_LEAF_COUNT  (sizeof(g_dev_leaves) / sizeof(g_dev_leaves[0]))
@@ -373,7 +378,8 @@ static int devdev_stat_native(struct Spoor *c, struct t_stat *out) {
         return 0;
     case DEV_KIND_CONSDRAIN:
     case DEV_KIND_CONSFEED:
-        // The G-4 renderer pair: single-holder, never world-usable.
+    case DEV_KIND_SEAT:
+        // The G-4 renderer pair and the seat: single-holder, never world-usable.
         out->qid_type = QTFILE;
         out->mode     = T_S_IFCHR | 0600u;
         return 0;
@@ -446,6 +452,11 @@ static struct Spoor *devdev_open(struct Spoor *c, int omode) {
             if (!o) cons_drain_close();
             return o;
         }
+    }
+    // The poll asks again: this Spoor can be inherited, the role cannot.
+    if ((u32)c->qid.path == DEV_KIND_SEAT) {
+        struct Thread *t = current_thread();
+        if (!t || !proc_is_seat_service(t->proc)) return NULL;
     }
     return dev_simple_open(c, omode);
 }
@@ -649,6 +660,10 @@ static short devdev_poll(struct Spoor *c, short events, struct poll_waiter *pw) 
         if (!devdev_renderer_gate_ok()) return POLLNVAL;
         if (kind == DEV_KIND_CONSDRAIN) return cons_drain_poll(events, pw);
         return (short)(events & POLL_REQUESTABLE);
+    }
+    if (kind == DEV_KIND_SEAT) {
+        struct Thread *t = current_thread();
+        return proc_seat_poll(t ? t->proc : NULL, events, pw);
     }
     // consctl + the trivial leaves: never block -- always ready for the requested
     // events. consctl poll is UNGATED (#94-B): it returns a state-INDEPENDENT
