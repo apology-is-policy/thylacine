@@ -645,6 +645,10 @@ int  weft_reap_sweep_for_test(u64 now_ns);
 // Runs `fn` between a sweep's find and its unmap (NULL clears it), where an
 // exec's address-space swap can land.
 void weft_reap_test_set_window_hook(void (*fn)(void));
+
+// The runner's, after a test: drops the shares, the reaper's test bindings and the window
+// hook that the test left, and answers how many. A full share table refuses every later one.
+u32  weft_test_release(void);
 #endif
 
 // Boot init + the reaper kthread main (spawned as a kproc thread).

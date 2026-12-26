@@ -59,7 +59,7 @@ void rtc_alarm_clear(void);
 
 #ifdef KERNEL_TESTS
 // What rtc_now_seconds adds to the chip's time.
-void rtc_skew_for_test(s64 seconds);
+s64 rtc_skew_for_test(s64 seconds);       // answers the one before
 #endif // KERNEL_TESTS
 
 #endif // THYLACINE_ARCH_ARM64_RTC_H

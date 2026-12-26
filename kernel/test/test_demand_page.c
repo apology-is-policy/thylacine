@@ -486,6 +486,22 @@ static volatile int g_rev_gave_up;
 static struct AddrSpace *g_rev_probe_as = NULL;
 static int               g_rev_probe_ok = -1;
 
+// The runner's, after every test: a knob that a failed test left set answers the next
+// test's page-in.
+bool test_demand_page_release(void) {
+    bool set = g_rev_read_fail || g_rev_read_chunk != 0 || g_rev_read_eof >= 0 || g_rev_shift_vma ||
+               g_rev_protect_proc || g_rev_record_intr || g_rev_revoke_proc || g_rev_probe_as;
+    g_rev_read_fail    = false;
+    g_rev_read_chunk   = 0;
+    g_rev_read_eof     = -1;
+    g_rev_shift_vma    = NULL;
+    g_rev_protect_proc = NULL;
+    g_rev_record_intr  = false;
+    g_rev_revoke_proc  = NULL;
+    g_rev_probe_as     = NULL;
+    return set;
+}
+
 static long rev_test_read(struct Spoor *c, void *buf, long n, s64 off) {
     (void)c;
     g_rev_read_calls++;
