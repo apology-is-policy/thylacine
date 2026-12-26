@@ -22,6 +22,13 @@ MUTANTS = {
     'cons-null-eperm': [('ioctl.c', 'errno = ws ? EPERM : EFAULT;', 'errno = EPERM;')],
     'fionread-stream-lost': [('ioctl.c', 'ssize_t r = v.waiting;', 'ssize_t r = 0;')],
     'fionread-empty-fails': [('ioctl.c', 'if (r < 0) r = 0;', 'if (r < 0) return -1;')],
+    'read-is-cancellable': [('ioctl.c', 'long r = __syscall(SYS_read, cfd, buf, n);', 'long r = read(cfd, buf, n);')],
+    'read-leaves-it-open': [('ioctl.c', '\t__syscall(SYS_close, cfd);\n\treturn r;\n', '\treturn r;\n')],
+    'close-is-cancellable': [('ioctl.c', '\t__syscall(SYS_close, cfd);\n\treturn r;\n', '\tclose(cfd);\n\treturn r;\n')],
+    'write-is-cancellable': [('ioctl.c', 'long w = __syscall(SYS_write, cfd, cmd, len);', 'long w = write(cfd, cmd, len);')],
+    'write-close-is-cancellable': [('ioctl.c', '\t__syscall(SYS_close, cfd);\n\treturn (w', '\tclose(cfd);\n\treturn (w')],
+    'fionread-is-cancellable': [('ioctl.c', '\t\t\t__pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);\n', '\t\t\tcs = PTHREAD_CANCEL_ENABLE;\n')],
+    'fionread-keeps-the-state': [('ioctl.c', '\t\t\t__pthread_setcancelstate(cs, 0);\n', '\t\t\t(void)cs;\n')],
     'fionread-not-a-socket': [('ioctl.c', 'if (kind < 0) return refuse_fd(fd);', 'if (kind < 0) return -1;')],
     'pair-any-file': [('_pouch_pair.c', '\tif (!S_ISSOCK(st.st_mode)) {\n', '\tif (0) {\n')],
     'pair-null': [('ioctl.c', 'return refuse_fd(fd);\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n\t\t\t*(int *)arg = (int)p.waiting;', 'return refuse_fd(fd);\n\t\t\tif (arg) *(int *)arg = (int)p.waiting;')],
@@ -65,7 +72,7 @@ def under_test(rel, dest):
         if rel.endswith('/'+file):
             assert s.count(old) == 1, (a.mutant, old)
             s = s.replace(old, new)
-    s = re.sub(r'(?m)^#include "syscall\.h"$', '/* host boundary: harness dispatch */', s)
+    s = re.sub(r'(?m)^#include "(?:syscall|pthread_impl)\.h"$', '/* host boundary: harness dispatch */', s)
     s = re.sub(r'(?m)^#include <sys/stat\.h>$', '#include "linux-stat.h"', s)
     s = re.sub(r'(?m)^#include <(?:sys/ioctl|termios)\.h>$', '#include "linux-tty.h"', s)
     (a.output/dest).write_text(s)
@@ -83,7 +90,7 @@ final = dict(re.findall(r'(?m)^#define __NR_(\w+) (\S+)$', macros))
 unimpl = re.findall(r'(?m)^#define POUCH_SYSCALL_UNIMPL\s+(\S+)$', read('arch/aarch64/syscall_arch.h'))
 assert len(unimpl) == 1, unimpl
 nums = ['#define POUCH_SYSCALL_UNIMPL %s' % unimpl[0]]
-for name in ('fstat', 'poll', 'write', 'io_setup', 'tty_acquire', 'tty_set_fg', 'tty_get_fg', 'thyla_set_nonblock'):
+for name in ('fstat', 'poll', 'read', 'write', 'close', 'io_setup', 'tty_acquire', 'tty_set_fg', 'tty_get_fg', 'thyla_set_nonblock'):
     assert name in final, name
     nums.append('#define SYS_%s %s' % (name, final[name]))
 assert int(final['fstat'], 0) != int(unimpl[0], 0), 'SYS_fstat is still the unimplemented sentinel'
@@ -98,7 +105,9 @@ assert len(disp) == 7, disp
 stat = re.sub(r'\b__unused\b', '__unused_pad', bits('stat.h'))
 modes = re.findall(r'(?m)^#define S_IS?F?(?:MT|SOCK)\b.*$', read('include/sys/stat.h'))
 assert len(modes) == 3, modes
-(a.output/'linux-stat.h').write_text('#ifndef LINUX_STAT_H\n#define LINUX_STAT_H\n'+stat+'\n'.join(modes)+'\n#endif\n')
+# glibc's <fcntl.h> defines a struct stat and two of the modes of its own: musl's go by another name.
+undef = ''.join('#undef %s\n' % re.match(r'#define (\w+)', m)[1] for m in modes)
+(a.output/'linux-stat.h').write_text('#ifndef LINUX_STAT_H\n#define LINUX_STAT_H\n#define stat pouch_stat\n'+stat+undef+'\n'.join(modes)+'\n#endif\n')
 termios = read('include/termios.h')
 types = re.findall(r'(?m)^typedef unsigned (?:char|int) (?:cc_t|speed_t|tcflag_t);$|^#define NCCS \d+$', termios)
 assert len(types) == 4, types
@@ -117,7 +126,7 @@ for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_net.h', 'src/intern
     (a.output/Path(rel).name).write_text(read(rel))
 
 (a.output/'inputs.json').write_text(json.dumps({str(x): hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}, indent=2)+'\n')
-sdk = ['-isysroot', subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()] if platform.system() == 'Darwin' else []
+sdk = ['-isysroot', subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()] if platform.system() == 'Darwin' else ['-D_DEFAULT_SOURCE']
 for opt in ('0', '2'):
     exe = a.output.resolve()/('test-O'+opt)
     cmd = [a.cc, *sdk, '-std=c11', '-O'+opt, '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror',

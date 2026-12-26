@@ -13,12 +13,25 @@ code:
   - usr/ports/webkit/patches/0006-thylacine-jsc-wasm-b2e3.patch
   - usr/ports/webkit/patches/0007-thylacine-wtf-hypha-b4.patch
   - usr/ports/webkit/patches/0008-thylacine-webkit-ipc-b4.patch
+  - usr/ports/webkit/patches/0009-thylacine-port-options-b5.patch
+  - usr/ports/webkit/patches/0010-thylacine-port-webcore-b5.patch
+  - usr/ports/webkit/patches/0011-thylacine-port-webkit-b5.patch
+  - usr/ports/webkit/patches/0012-thylacine-pagepaint-b5.patch
+  - usr/ports/webkit/patches/0013-thylacine-confined-pages-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
   - usr/lib/thylajit/thyla_jit_thunk.h
   - usr/pouch-hello/pouch-hello-jitthunk.c
   - tools/interactive/ls-jsc.exp
+  - tools/interactive/ls-webkit.exp
+  - tools/interactive/page-look.py
+  - usr/ports/webkit/nogl/mknogl.py
+  - usr/ports/webkit/tests/page.html
+  - usr/ports/webkit/tests/loop.html
+  - usr/ports/webkit/tests/reach.html
+  - usr/ports/webkit/tests/keep.html
+  - usr/ports/webkit/tests/files.html
   - tools/check-webkit-numbers.py
   - tools/webkit-ipc.py
   - tools/webkit-ipc/hypha-linux.cpp
@@ -33,14 +46,16 @@ hazards: []
 abis: []
 design: [docs/BROWSER-DESIGN.md, docs/BROWSER-IPC-DESIGN.md]
 created: 2026-09-21
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
 The WebKit port for Boosty, the Thylacine web browser
 ([[dec-2026-09-21-browser-engine-order]]: WebKit first, then Servo). It is
-still ONE thing: JavaScriptCore alone (`PORT=JSCOnly`), static, built against
-Pouch + libc++ + a cross-built ICU, proven to run on the device. B-0 ran it
+two programs from one source: `jsc`, JavaScriptCore alone (`PORT=JSCOnly`), and
+`pagepaint`, WebCore and WebKit2 (`PORT=Thylacine`, B-5), which paints a page
+without a display. Both are static, built against Pouch, libc++ and a cross-built
+ICU; the engine adds the browser's libraries. B-0 ran `jsc`
 with every JIT tier off to measure what a real engine asks of the platform
 before any kernel work was designed — the findings list in
 `docs/browser-status.md` is its product as much as the binary is. Since B-2c
@@ -51,13 +66,13 @@ tier upstream builds, each held off at run time until its own chunk opened it
 ([[dec-2026-10-08-jsc-tiers-run-time]]).
 
 Since B-4 the series also carries the first part of the engine above it: how WebKit's
-processes talk (patches 0007 and 0008). `jsc` contains 0007. Nothing builds 0008 until
-WebCore is here (B-5).
+processes talk (patches 0007 and 0008). `jsc` contains 0007, `pagepaint` both.
 
 The source is NOT vendored. WebKit is about 13 GB; it lives in a sparse,
 partial clone beside the other forks (`~/projects/webkit-thylacine`, branch
-`thylacine`), pinned to `webkitgtk-2.54.0` =
-`5220e80b97a253c60ed899361654142ab5021998`. This directory carries the patch
+`thylacine`), pinned to `webkitgtk-2.54.6` =
+`57bd049a46a7b7259b5c6af5acc9d4ac8322b752`, a release
+of upstream's stable line `webkitglib/2.54`. This directory carries the patch
 series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
 `CHUNK_WEBKIT=y` (default off) builds and bakes it -- the wiring is described in
 [[sub-substrate-build]].
@@ -106,9 +121,40 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
   runs its interpreters. Any refusal does the same; only EACCES is quiet.
 - `USE_SYSTEM_MALLOC=ON`: bmalloc/libpas is out, mallocng is in. Gigacage
   is therefore off.
+- `MonotonicTime`, `ContinuousTime` and their approximations are the clock since
+  the boot (`SYS_CLOCK_GETTIME` 1), and `numberOfProcessorCores` is the C
+  library's `_SC_NPROCESSORS_ONLN`, so the collector's markers and the
+  compilers' threads are as many as on Linux. WTF's branches for a system it
+  does not know take the wall clock, which stands still for every timer after
+  somebody set it back, and one processor. A process that sees no `/ctl/sched`
+  counts one still; `WTF_numberOfProcessorCores` in its environment says otherwise.
 - `Thread::suspend` is fatal on Thylacine rather than silently wrong, and
   since gcpark no collector path reaches it: the conservative scan reads the
   stack image a thread parks when it releases heap access (see Mechanism).
+
+- `/webkit/pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]` ends with 0 only when the page
+  loaded, its view was told that pixels changed, and the picture was written; with 1 for a page that
+  did not load, a page process that ended, or SECONDS gone by; with 2 for wrong arguments.
+  `--find` marks every place of TEXT first, and ends with 1 when the page has none.
+  `--agent` sends TEXT as the user agent. The port's own names Thylacine, so a test that loads a page of a
+  server outside the project gives another one. `--program` starts PATH in the engine's place, for a test's own
+  program that has to be born as a page's or the network's process is; no page is painted then.
+- The engine is three processes of ONE program. The launcher starts the file that the client named
+  (`WKContextConfigurationSetWebProcessPath`; `/webkit/webkit` when it named none) and says the
+  role in `argv[0]`: `WebKitWebProcess` or `WebKitNetworkProcess`.
+- Only the page's process holds `CAP_JIT`. The browser has corvus make it out to that child by name
+  (`thyla_capjit_for_child`, corvus verb 22), and the child takes it (`thyla_capjit_take`) before `InitializeWebKit2`.
+- Both children are born with no root, no capability and an empty environment. What they find is said in `ProcessStart.h` and
+  nowhere else: the channel as descriptor 3, and words behind the arguments. A page's process has the pipe with the browser's word
+  on compiling as 4 and the fonts' directory as 5. The network's has five directories, of which it makes its root: an empty tree as 4,
+  `/net` as 5, the certificates as 6, one for temporary files as 7, and the stores as 8, which is absent when the browser keeps nothing.
+- The network's process has no name for a file of its user's. It refuses every `file:` address, and it reads a file for a form or a Blob only
+  when the user chose it in a file dialog of that page.
+- Neither child holds the browser's terminal. Input is `/dev/null`, and output a pipe that the browser reads.
+- The browser reads local pages itself (`LocalFileReader`): what lies beside and below the page's own file, regular files only, at most 256 MB each.
+- A client that is about to end calls `endEngine` (`EngineProgram.h`): a process without a root is killed with its parent at once, and the
+  network's has to write first what websites stored. `keepNothing`, called before the first page, leaves no store on the disk.
+- The engine opens no display. It paints on the CPU, and `WKPagePaint` copies into the caller's pixels.
 
 ## Mechanism
 
@@ -199,10 +245,10 @@ on another CPU after its previous holder patched. HotSpot's
 `cross_modify_fence` at safepoint exit is the precedent. `build_jsc`
 disassembles the symbol-bearing `jsc` and refuses the build when that function
 holds no `isb` (after checking it disassembled at least eight instructions),
-because no run can show the fence missing. With jump islands off,
-`ARM64Assembler.h`'s three 26-bit branch encoders (`linkJumpOrCall`,
-`replaceWithJump`, `fillNearTailCall`) checked the range only in debug builds
-and masked the offset in release; they `RELEASE_ASSERT` it now. The pool's
+because no run can show the fence missing. A branch out of its 26-bit range
+stops the process: upstream's `unconditionalBranchImmediate`, which every such
+branch goes through (`linkJumpOrCall`, `replaceWithJump`, `fillNearTailCall`),
+has a `RELEASE_ASSERT` on the offset. The pool's
 `static_assert` puts every branch inside the pool in range; the check catches
 a target outside it. The DFG emits ARMv8.0 code only: Pouch compiles for
 `armv8-a`, and `collectCPUFeatures` has no Thylacine arm, so LSE atomics,
@@ -434,9 +480,9 @@ loop's lock and only while the loop polls. Readiness is a level: the callback ru
 turn until it has read, or stopped the monitor. A nested loop leaves out the source whose
 callback started it. `wtf/thylacine/HyphaCalls.{h,cpp}` holds the native calls that Pouch
 has no function for: make a hypha with a chosen queue, offer, claim, drop, and duplicate
-with fewer rights. The patch also mends a fault of upstream's: the loop keeps its timers in WTF's `RedBlackTree`,
-whose `remove()` left the removed node checked pointers to its former children. A timer that had fired
-and outlived the next one then ended the process, `jsc` too.
+with fewer rights. The loop keeps its timers in WTF's `RedBlackTree`, whose `remove()`
+resets the removed node (upstream's since 2.54.6): with checked pointers left to its former children, a timer
+that had fired and outlived the next one would end the process, `jsc` too.
 A loop takes 63 monitors at most (`maxDescriptorSources`), which with the wake pipe is a `poll()` of 64
 entries. The kernel takes more, but keeps only 64 without asking for memory, and the loop has no answer to
 `ENOMEM`: it would spin and call nobody. A connection's own loop has two. `tools/check-webkit-numbers.py`
@@ -536,6 +582,151 @@ called itself valid. `IPCSemaphoreThylacine.cpp` is a hypha with the smallest qu
 signal one byte; the side that made it keeps both ends and signals both ways.
 `SharedMemoryUnix.cpp` makes a read-only handle by taking the write right off, which
 upstream's Unix ports leave open (their bug 131542).
+
+**The port (B-5, patches 0009 to 0012).** `PORT=Thylacine` starts from upstream's PlayStation
+port, the one that hands its picture to its caller and needs no toolkit. 0009 holds the options and WTF's
+list of files, 0010 WebCore, 0011 WebKit2, 0012 `pagepaint`. The files of PlayStation's that are empty
+answers, or that know of no display, are named in the port's lists (accessibility, screen, network notices, MIME
+types, the view, the page client, preferences); what is Sony's or libwpe's has a file of this port's
+under `thylacine/`.
+
+- *Painting.* Accelerated compositing is off (`WebPreferencesPlayStation.cpp`), so
+  `DrawingAreaCoordinatedGraphics` makes no layer tree host: Skia paints in the page's process into shared
+  memory and sends rectangles, `BackingStoreSkia` keeps them in the client's process, and `WKPagePaint` draws them
+  into the caller's pixels, the page's background where nothing was painted. No `PlatformDisplay` exists. Two parts of upstream switch
+  compositing on without a look at the setting: a page overlay (find in page with its overlay) and a view transition. A page's process
+  that follows them has half a tree of layers and ends at the next scrollbar that comes or goes.
+  `RenderLayerCompositor::enableCompositingMode` therefore refuses while the setting is off, and `enterAcceleratedCompositingMode`
+  makes no host. An overlay is then not seen; matches are shown by `kWKFindOptionsShowHighlight`, which paints. A view transition is
+  skipped, as upstream skips one of a hidden page: `Document::startViewTransition` still runs the page's change, `ready` is refused and
+  `finished` kept, and `Document::resolveViewTransitionRule` answers for changes from page to page. Threaded scrolling is off, and
+  `DrawingAreaCoordinatedGraphics::updatePreferences` takes the layers of scrolled boxes away with it. EGL and
+  GLES are archives to link against: the EGL has no display, a GLES function aborts with its name.
+- *A page's process that was taken over.* `isUpdateOfThisView` drops an update whose view is not of the size that this process gave
+  last, whose scale it never gave, or that lists more rectangles than an honest process sends. The area to scroll is cut to the view.
+  Upstream has assertions there, which a release build does not make, and would end the client or fill its memory.
+  What the client is told to draw again is cut to the view as well. A page's process that sends no picture is waited for once,
+  for half a second, and then not again until it has sent one (`m_isUpdateOverdue`).
+- *Input* is WebKit's own events (`NativeWebMouseEvent`, `NativeWebWheelEvent`, `NativeWebKeyboardEvent` wrap them).
+- *A context menu* is the client's: `WebContextMenuProxyThylacine` hands it the items and the place
+  (`WKPageSetPageContextMenuClient`), and shows nothing when the client has none of that. A page's process that sends a menu
+  without the hit test's result fails a `MESSAGE_CHECK`; the code behind it takes the result for given.
+- *Processes.* `ProcessLauncher::launchProcess` spawns through `posix_spawn`, with the child's end of the channel as
+  descriptor 3 and `/dev/null` as 0. Descriptors 1 and 2 are a pipe: `showWordsOf`, a thread for each child, writes on the browser's
+  own error output what comes through it, line by line behind the child's name and number, each cut to 400 characters of
+  printable ASCII and all of them together to 256 KB. (A child that held the terminal itself could read it.) Without one of the
+  descriptors there is no child. `endChild` waits on a thread
+  of its own and kills again every second until the child is gone: until then the number names nobody else, and a process that is not
+  confined can hold its end up at a file server until a second kill. A page's process is killed at once. The network's process has
+  five seconds after its connection closed, in which it writes what websites stored. A child that
+  could not be started leaves the other end with no holder, so the connection closes and WebKit takes its
+  usual road for a process that died.
+- *The words.* `wordsFor` chooses what of the browser's environment a child is told, and no others: `LANG`, `LC_*`, `TZ` and the number of processors for both,
+  `JSC_*` for a page's process, curl's names of proxies, `WEBKIT_CURL_*` and the stores' path (`WEBKIT_STORE`) for the network's.
+  `ProcessStart::takeWords` makes them the child's environment before anything of the engine runs.
+- *The page's process* is `WebProcessMainThylacine`. It takes its words, waits five seconds at most for the browser's word on compiling, takes
+  `CAP_JIT` or switches the compilers off, then starts Skia and the engine. The browser asks corvus on the work queue
+  "WebKit: clearances" (`sayWhetherToCompile`), over a connection for that one question, because the window must not wait for corvus.
+  Random numbers come from `getentropy` (`RandomDevice`).
+- *Its fonts.* `WebProcessPool::platformInitializeWebProcess` sends the text of the files that the browser's fontconfig reads, the outermost first;
+  `loadFonts` gives them to fontconfig from memory, takes the directory of descriptor 5 as its root (`SYS_CHROOT`, which leaves every refusal
+  of a birth without a root in place) and adds what is in there name by name: fontconfig shortens `/` to an empty name, so a root cannot be a
+  directory of fonts to it. The interval at which it looks for changed files is 0, for it would find none.
+- *The network's process* makes its root before anything is opened (`NetworkProcessStart::enterRoot`): `SYS_CHROOT` to the empty tree that a bake lays at
+  `/webkit/network`, and one `SYS_MOUNT` for each directory it was handed; then it closes them. The launcher opens all of them to walk from
+  (`O_PATH`), for a file server lets nobody walk from a directory that is open for reading. The browser shows `$HOME/lib/webkit` at `/webkit/store` in its own
+  namespace too, so a path under it means the same to both.
+- *Local files.* `LocalFileReader` is the browser's handler for the scheme `file`, put in place for each page by `WebPageProxy::platformInitialize`. A path has to be
+  absolute, without a NUL and in its shortest form, and `checkURLReceivedFromWebProcess` has to say that this page may read there: `WebPageProxy` allows a local
+  page its own directory, and upstream's answer for a page without one, `/`, is off in this port. It reads on the work queue "WebKit: local files",
+  without waiting for a writer (`O_NONBLOCK`) and only what is a regular file.
+- *Files and the network's process.* `NetworkConnectionToWebProcess::namesOnlyAllowedFiles` looks at the address of a request and at every file in its
+  body: a `file:` address is never allowed, a file only when the browser passed it with the connection (`pathsForNetworkProcess`: what the user chose).
+  `NetworkResourceLoader::startNetworkLoad` lets a load fail; a ping, a download and a load that becomes one are a `MESSAGE_CHECK`, which ends the process.
+  Upstream asks its list for Blobs alone and leaves the rest to a sandbox; and its list never matches an allowed directory, for it keeps "/a/b/" and climbs over "/a/b".
+- *On a Linux host* the two make their roots by themselves (`LinuxStandIns.cpp`: a user namespace, for a page's process an empty directory, for the network's
+  a mount namespace with an empty tree and binds), so the tests see what is still opened by name.
+- *Form controls and scrollbars* are Adwaita's, which WebKit draws itself. The corner between two scrollbars is painted only where
+  there is one (upstream painted its border into the first point of every page with one scrollbar).
+- *Files.* Certificates come from `/etc/ssl/certs/ca-certificates.crt`, website data goes under `$HOME/lib/webkit` and,
+  without a home, nowhere (an empty path is no directory for its users). `lib/webkit` is made with mode 0700, because the files under
+  it have the modes of any file; one that stands there already keeps its mode. Cookies lie in `data/cookies/cookies.db` there
+  (`defaultCookieStorageFile`, which upstream has for Cocoa alone); a session without a file keeps them in memory, where upstream's
+  curl half would open `cookie.jar.db` in the directory the program was started in. Fonts come through fontconfig from `/lib/font`. The
+  pasteboard is kept in memory by type; more than 4 Mi characters empty it, for a page's process writes unasked.
+- *One browser of a user keeps data at a time.* A database file cannot be shared by two processes here: its log's index would be a shared
+  map of a file. `isOursToKeep` (`WebsiteDataStoreThylacine.cpp`) takes `lib/webkit/lock` with `flock`, and the browser's process holds it until it
+  ends, however it ends. A second one is refused, keeps nothing, as without a home, and says so in one line. `SQLiteDatabase::open` asks for
+  `EXCLUSIVE` itself, so that a build for Linux meets the same rule, and waits up to 6 s: the network's process of the last browser has 5 to
+  end. A file that cannot be opened or read is neither broken nor empty: `CookieJarDB` deletes its file only when SQLite calls it corrupt and
+  keeps this session's cookies in memory otherwise (`saysThatFileIsBroken`, `continueInMemory`), and `SQLiteStorageArea::isEmpty` answers no.
+  Upstream's curl half deleted the cookies, and its local storage every area that it met, when another process had the database.
+- *Cookies between sites* follow RFC 6265bis, which upstream's curl half did not: `CookieUtil::parseCookieHeader` reads `SameSite`
+  (nothing said, or something unknown, is `Lax`), `CookieJarDB` keeps it, and `searchCookies` leaves out what may not go with a
+  request of another site: `Lax` cookies go only with a safe walk of the top frame, `Strict` ones never. Setting one obeys the same
+  line, and only `https` makes a secure cookie, writes over one or stands another of its name beside it (`hasSecureCookie`: the same
+  host, one above it or below it, the same path or one below). `NetworkDataTaskCurl` judges each redirect again: a request that its
+  own site moves to another is a request of another site. A request without credentials (`ResourceRequest::allowCookies`: `fetch` with
+  `omit`, or to another site with `same-origin`) carries no cookie and its answer sets none (`appendCookieHeader`, `handleCookieHeaders`, a
+  WebSocket's handshake as well): upstream's curl half never asks, so such a request went out as the user's own, and an answer with
+  `Access-Control-Allow-Origin: *` was the other page's to read. One site keeps at most `maximumCookiesPerSite` cookies
+  (`deleteSurplusCookies`: ended ones go first, then unprotected ones, the oldest first) and gets all of them, and a cookie that a
+  past date ends is deleted. Upstream has no bound for what is kept, stops reading after eighty with the oldest first, so that a
+  site's newest cookies are the ones it never sees again, and compares that date with the time since boot.
+- *What a cookie may say* (the same RFC). `CookieUtil::domainMatch` wants the host itself or a domain above it with its dot, and never a part of an
+  address: upstream looked whether the host begins with the domain, so `other.te` wrote over and deleted the cookies of `other.test`.
+  `parseCookieHeader` refuses control characters, because curl sends a header as it gets it and a line break in a cookie wrote header lines into
+  every request the cookie went with. A cookie without a name is judged by the name that a server reads out of it (`nameAsRead`), and `__Host-` and
+  `__Secure-` count in any case. The jar holds bytes; scripts read and write them as UTF-8, each name and each value for itself, so that one
+  cookie that is none garbles no other (`bytesOfText`, `textOfBytes`). A host that is a public suffix itself keeps cookies for itself alone.
+  A cookie that a page's process hands over ready made is judged like one from a script (`CookieJarDB::setCookie`).
+- *Hosts that want https alone* (RFC 6797), which upstream's curl half did not remember either: `HSTSPolicies` of the network session
+  keeps them in `cache/HSTS/hsts.txt` (at most 4096, and 64 of one site: `makeRoom` takes from the site itself first, so that no site
+  can push the others out; inside a site, `makeRoomInSite` gives each name of the next level half of what its parent has and takes from the
+  newcomer's own side, never a promise that stands above it, so that a user's page on a shared site cannot push out the site's own), `NetworkDataTaskCurl::upgradeToHTTPS` sends a page's own request there at
+  once, as if its server had redirected it, and `noteTransportSecurity` learns from https answers alone whose certificate was
+  checked, and only from the page's own host. Requests of a page for its parts are not upgraded (libsoup's port draws the same line):
+  the upgrades of many hosts would tell a site who was there before. Every answer moves the end of a promise in memory; the file is
+  written when it is off by a tenth of the promise's length or by a day.
+- *The disk cache keeps every body in its record.* `shouldStoreBodyAsBlob` says no here: elsewhere a large body is a file of its own
+  that its records share by hard links and that is filled through a shared map, and the C library has neither. What a database keeps
+  beside itself is copied where upstream would link it (`hardLinkOrCopyFile`). No call tells a program how much room a disk has, so the
+  cache takes the smallest size that upstream has for a browser, 100 MB, and counts the sizes of its files as they are.
+- *Answers from the cache alone.* `NetworkDataTaskCurl::resume` refuses a request with the policy `ReturnCacheDataDontLoad`: the loader has asked the
+  cache by then. A page asks so with `only-if-cached`, and the engine itself on the way back to a page that a form had sent for: it learns
+  from the refusal that the form would be sent again, and loads once more as `NavigationType::FormResubmitted`, which the client may refuse.
+  Upstream leaves this to Apple's library; the other ports send the form again without a word.
+- *A service worker's script* of a page of memory or more is written with `write`, checked and mapped privately (`mapToFile`, WTF), and one that did
+  not get written whole is deleted. Upstream fills the file through a shared map, which the C library refuses: the worker was gone at the next start.
+- *Databases in memory* (all of them without a home, and those of other sites' frames always) have a directory of their own for
+  what they keep in files: `SQLiteIDBBackingStore::addRecord` makes it in `/tmp` at the first Blob, `~SQLiteMemoryIDBBackingStore`
+  deletes it, and `NetworkProcess::didClose` closes the storage behind its last sync, so that the destructor runs. Upstream writes
+  `1.blob` into the directory the program was started in, under the same name for every site: one site's frame was given what another
+  site had stored in an earlier run. A private session refuses Blobs in databases (upstream's rule, webkit.org/b/156347).
+- *Canvases without a page* (`OffscreenCanvas`, in workers too) are on, as in GTK and WPE: their pictures reach the page through its
+  ordinary painting.
+- *A host without hyphae.* The port also builds for the Linux host that builds it: `CMAKE_SYSTEM_NAME` picks
+  WebKit's unix sockets there and leaves the native calls out. So a page can be painted and judged
+  before there is a device. `usr/ports/webkit/tests/linux/` holds what is asked there and not on the device: `keeptest.sh` with a test server
+  of several names (which cookie goes where, what a second browser gets), and `storetest.cpp`, linked as `pagepaint` is, which asks
+  `CookieJarDB`, `NetworkStorageSession` and `HSTSPolicies` directly.
+
+**The engine's gate.** `tools/interactive/ls-webkit.exp`, as the logged-in user: it paints `usr/ports/webkit/tests/page.html`,
+takes the PNG over the console, and `tools/interactive/page-look.py` looks for known colours at known
+places. The judge must refuse a blank page. `tests/reach.html` asks for what a GPU paints elsewhere (3D transforms, filters,
+animations, large canvases, WebGL): the page's title says whether a script met something wrong, the judge looks at the
+picture, and with `#moves` the same page has to live through sixty frames of everything moving at once and a view transition.
+A page that goes on after it was loaded ends its title with `...` for as long as it does, and `pagepaint` paints it after that. It asks
+the page itself for the title (`document.title`): the browser is told a new title in a message of its own, which may come after the one that
+the page was loaded. `tests/loop.html` puts the time of a loop into its title: with
+the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. `tests/keep.html`
+comes over HTTP from the device's own `httpd`, with `pagepaint --keep` (the default data store in the place of one in memory): the
+first load leaves a word in a cookie, local storage, a database and a script's cache, and 100 KiB in the last two, which keep that
+much in files of their own, an answer in the disk's cache and a service worker whose script is larger than a page of memory; the second, a
+program with processes of its own, has to find all of it, the cookies' file has to lie in the home, and nothing where the program was started.
+`tests/hold.html` keeps the same stores open and is never done: a program beside it has to say that it keeps nothing, and after the first one was
+killed the next has to find everything. A page that is not there
+is said not to have loaded and ends with 1, and no process of the engine is left.
 
 ## Data structures
 
@@ -639,6 +830,10 @@ when the scan runs is fatal (`FATAL: the conservative scan found thread N
 running without a published stack image`), never skipped: skipping it would
 lose its roots silently.
 
+A page's process that dies is told to the client (`webProcessDidTerminate`); `pagepaint` ends with 1.
+A program path that cannot be started is a log line with the reason and ends the same way. A GLES function that is reached
+after all prints `nogl:` with its name and aborts.
+
 A WebKit `CRASH()`/`RELEASE_ASSERT` is `abort()`. Since gcpark-b (2026-10-12)
 a Pouch `abort()` dies of `snare:abort` ([[sub-pouch-process]]): the console
 prints `user fault: pid=… reason="snare:abort" … pc=… lr=…`, so a crash
@@ -684,7 +879,7 @@ gain needs a longer benchmark.
   the deny path. B-2d (patch 0004) has its own row: enumerate every thread
   that writes code and show the thread that next runs it synchronizes its CPU
   first; no multi-instruction rewrite of a range some thread is executing;
-  the 26-bit release checks; the tier gate with the DFG on. gcpark (patch
+  the 26-bit release check, now upstream's; the tier gate with the DFG on. gcpark (patch
   0003) has its own row: prosecute that every
   release of heap access parks and every acquire unparks, that the image is a
   copy covering the callee-saves and the stack to its origin, the exclusion
@@ -703,6 +898,17 @@ gain needs a longer benchmark.
   monitor is stopped before its descriptor closes, that no wake is lost between the
   loop's lock and `poll`, and that a claimed end is made not to wait by the side that
   claimed it.
+- The birth of the two children (patch 0013): what else they hold than `ProcessStart.h` says (`mycelium-probe` in the engine's place lists it), and what the network's process reaches from the root it made;
+  that nothing a child sends or writes reaches a terminal unfiltered; that no request of a page's process names a file without
+  `namesOnlyAllowedFiles` being asked (a new message that carries a `ResourceRequest`, a path or a form's body is one more place); that the grant is asked for
+  the number of a child that was not yet waited for; that a browser without corvus, without fonts or without descriptors still starts or says why;
+  that no path from a page's process makes `LocalFileReader` open what is not at or below the page's own directory, or something that is no regular file; that the
+  browser's end never waits without a bound for a child (`endEngine`).
+- The port (patches 0009 to 0012): that no path reaches EGL or GLES with compositing off
+  (`WebProcessMainThylacine` sets `ProcessCapabilities::canUseAcceleratedBuffers` to false, for its value is true until somebody
+  says otherwise; `sharedDisplay()` asserts, `sharedDisplayIfExists()` answers null); that a child is
+  waited for exactly once and never signalled after that, and that none can outlast its kills; that the child holds no descriptor that the launcher did not name;
+  that `CAP_JIT` is held by the page's process alone; what `WKPagePaint` writes when sizes disagree.
 - Writer-address residue beyond the scrubbed struct and array (compiler
   temporaries, the kernel's out-struct copy) and a `CAP_JIT` that is never
   dropped are recorded (Fable r1 F4); the answer is a kernel-emitted thunk
@@ -721,6 +927,20 @@ B-2e2's kernel sync. B-2e3 also fixed the `ref.cast` that dropped its null
 check with no fault handler and the exit stubs that crashed on a full pool
 (both OPEN-BUGS 2026-10-13).
 
+A file that a page sends must be named where the network's process has a name for it, so a file dialog has to copy the chosen file under the stores first (B-6e);
+`File.lastModified` is unknown to a page's process; and a local file that the engine cannot show must not become a download, which the network's process would answer with
+that page's end. One slow file server holds up all local pages, for one thread reads them. Pages see the
+fonts of `/lib/font` alone, not those in a user's own directory. `WebPasteboardProxyThylacine` answers any
+page's process that asks, so one that was taken over reads what the user copied in another page: a read has to follow a paste of the user's.
+
+Nothing tells the engine that memory runs short. The port takes WTF's generic files, so `memoryFootprint()` is 0 and
+`MemoryPressureHandler` never fires; GTK and WPE free their caches near a limit and end a page above it. Here a page's
+process grows until the kernel refuses it a page (I-32) and ends by itself: contained, but with nothing given back first.
+A cure needs the process's own page count.
+
+A process that is killed leaves its temporary Blob files in `/tmp` (`WebKit-*`, mode 0700), which is memory: nothing takes them away
+before the next boot. The lock covers `$HOME/lib/webkit` alone: a client that names directories of its own has to keep a second browser out of them.
+
 ## Caveats
 
 - `build_sysroot` wipes `build/pouch/`, which holds the ICU and JSC objects
@@ -735,7 +955,7 @@ check with no fault handler and the exit stubs that crashed on a full pool
 - The patches carry numbers of the kernel's: call numbers, rights, and limits that they stay below. WebKit cannot
   include the kernel's headers, so `tools/check-webkit-numbers.py` compares them in every build. It was written when
   a program's 1024 handles had become 4096 and the patches still said 1024.
-- Patch 0008 has never been compiled for the device as part of WebKit. Its evidence is
+- The evidence for patch 0008 by itself is
   WebKit's own tests and ours on Linux over a stand-in for the calls (`tools/webkit-ipc.py`); `docs/BROWSER-IPC-DESIGN.md`
   section 12 lists what waits for B-5. What it has inside `ENABLE(IPC_TESTING_API)` was compiled by nothing: no
   build here turns that flag on.

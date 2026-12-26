@@ -1,0 +1,409 @@
+From 2472f21ea289a52650513ac6ba28e0e02db81bf6 Mon Sep 17 00:00:00 2001
+From: Michal Frdlik <noreply@example.invalid>
+Date: Sat, 26 Dec 2026 14:08:26 +0100
+Subject: [PATCH 12/12] thylacine: B-5 pagepaint, a program that paints a page
+ without a display
+
+pagepaint URL OUT.png [WIDTH HEIGHT [SECONDS]] loads a page through WebKit's C
+API, waits until it was loaded and repainted, and writes what WKPagePaint gives.
+It is the program of its own web and network process.
+
+For a page whose title ends in "..." it says once that the page was loaded and goes
+on, so that a test knows when the page has its stores open.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
+---
+ Tools/PagePaint/CMakeLists.txt |  17 ++
+ Tools/PagePaint/pagepaint.cpp  | 344 +++++++++++++++++++++++++++++++++
+ Tools/PlatformThylacine.cmake  |   3 +
+ 3 files changed, 364 insertions(+)
+ create mode 100644 Tools/PagePaint/CMakeLists.txt
+ create mode 100644 Tools/PagePaint/pagepaint.cpp
+ create mode 100644 Tools/PlatformThylacine.cmake
+
+diff --git a/Tools/PagePaint/CMakeLists.txt b/Tools/PagePaint/CMakeLists.txt
+new file mode 100644
+index 0000000000..1780867b70
+--- /dev/null
++++ b/Tools/PagePaint/CMakeLists.txt
+@@ -0,0 +1,17 @@
++set(PagePaint_SOURCES
++    pagepaint.cpp
++)
++
++set(PagePaint_PRIVATE_INCLUDE_DIRECTORIES
++    ${CMAKE_BINARY_DIR}
++)
++
++set(PagePaint_FRAMEWORKS WebKit)
++
++set(PagePaint_PRIVATE_LIBRARIES
++    PNG::PNG
++)
++
++WEBKIT_EXECUTABLE_DECLARE(PagePaint)
++WEBKIT_EXECUTABLE(PagePaint)
++set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
+diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
+new file mode 100644
+index 0000000000..e75f195732
+--- /dev/null
++++ b/Tools/PagePaint/pagepaint.cpp
+@@ -0,0 +1,344 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
++// Ends with 0 only when the page finished loading, its view was told that pixels changed, and the picture was written.
++#if defined(HAVE_CONFIG_H) && HAVE_CONFIG_H && defined(BUILDING_WITH_CMAKE)
++#include "cmakeconfig.h"
++#endif
++#include <WebKit/WKContext.h>
++#include <WebKit/WKContextConfigurationPlayStation.h>
++#include <WebKit/WKContextConfigurationRef.h>
++#include <WebKit/WKErrorRef.h>
++#include <WebKit/WKFindOptions.h>
++#include <WebKit/WKFramePolicyListener.h>
++#include <WebKit/WKNavigationActionRef.h>
++#include <WebKit/WKPage.h>
++#include <WebKit/WKPageConfigurationRef.h>
++#include <WebKit/WKPageFindClient.h>
++#include <WebKit/WKPageNavigationClient.h>
++#include <WebKit/WKPagePrivatePlayStation.h>
++#include <WebKit/WKRetainPtr.h>
++#include <WebKit/WKRunLoop.h>
++#include <WebKit/WKString.h>
++#include <WebKit/WKType.h>
++#include <WebKit/WKURL.h>
++#include <WebKit/WKView.h>
++#include <WebKit/WKWebsiteDataStoreRef.h>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <png.h>
++#include <memory>
++#include <set>
++#include <string>
++#include <thread>
++#include <unistd.h>
++#include <utility>
++#include <vector>
++
++namespace WebKit {
++int WebProcessMain(int argc, char** argv);
++int NetworkProcessMain(int argc, char** argv);
++}
++
++namespace {
++
++struct Job {
++    const char* output { nullptr };
++    unsigned width { 1024 };
++    unsigned height { 768 };
++    const char* find { nullptr };
++    WKViewRef view { nullptr };
++    unsigned displayRequests { 0 };
++    unsigned document { 0 };
++    bool goesOn { false };
++    bool isDone { false };
++    int result { 1 };
++};
++
++std::string toText(WKStringRef string)
++{
++    if (!string)
++        return { };
++    std::vector<char> buffer(WKStringGetMaximumUTF8CStringSize(string));
++    WKStringGetUTF8CString(string, buffer.data(), buffer.size());
++    return buffer.data();
++}
++
++void end(Job& job, int result)
++{
++    job.result = result;
++    WKRunLoopStopMain();
++}
++
++void paint(Job& job)
++{
++    std::vector<unsigned char> pixels(static_cast<size_t>(job.width) * job.height * 4);
++    WKPagePaint(WKViewGetPage(job.view), pixels.data(), WKSizeMake(job.width, job.height), WKRectMake(0, 0, job.width, job.height));
++
++    std::set<uint32_t> colors;
++    for (size_t i = 0; i < pixels.size(); i += 4) {
++        uint32_t color;
++        memcpy(&color, &pixels[i], 4);
++        colors.insert(color);
++    }
++
++    png_image image { };
++    image.version = PNG_IMAGE_VERSION;
++    image.width = job.width;
++    image.height = job.height;
++    image.format = PNG_FORMAT_BGRA;
++    if (!png_image_write_to_file(&image, job.output, 0, pixels.data(), 0, nullptr)) {
++        printf("pagepaint: %s was not written: %s\n", job.output, image.message);
++        return end(job, 1);
++    }
++    printf("pagepaint: %s, %u x %u, %zu colours, %u display requests\n", job.output, job.width, job.height, colors.size(), job.displayRequests);
++    end(job, job.displayRequests ? 0 : 1);
++}
++
++// A page may never finish. A thread and not alarm(): Pouch has no interval timers. The engine's processes end with their connections.
++void endAfter(unsigned seconds)
++{
++    std::thread([seconds] {
++        std::this_thread::sleep_for(std::chrono::seconds(seconds));
++        printf("pagepaint: not done after %u seconds\n", seconds);
++        fflush(stdout);
++        _exit(1);
++    }).detach();
++}
++
++void failed(WKPageRef, WKNavigationRef, WKErrorRef error, WKTypeRef, const void* info)
++{
++    // The engine calls a load off when it puts another one in its place. With none behind it, endAfter speaks.
++    if (WKErrorGetErrorCode(error) == kWKErrorCodeCancelled) {
++        printf("pagepaint: a load was called off\n");
++        return;
++    }
++    printf("pagepaint: the page did not load: %s\n", toText(adoptWK(WKErrorCopyLocalizedDescription(error)).get()).c_str());
++    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
++}
++
++// A browser asks its user here before it sends a form a second time.
++void decide(WKPageRef, WKNavigationActionRef action, WKFramePolicyListenerRef listener, WKTypeRef, const void*)
++{
++    if (WKNavigationActionGetNavigationType(action) == kWKFrameNavigationTypeFormResubmitted)
++        printf("pagepaint: a form is sent again\n");
++    WKFramePolicyListenerUse(listener);
++}
++
++void repaint(WKPageRef page, void* info)
++{
++    WKPageForceRepaint(page, info, [](WKErrorRef error, void* context) {
++        auto& job = *static_cast<Job*>(context);
++        if (error) {
++            printf("pagepaint: no repaint: %s\n", toText(adoptWK(WKErrorCopyLocalizedDescription(error)).get()).c_str());
++            return end(job, 1);
++        }
++        paint(job);
++    });
++}
++
++// The document that is asked, by its number: another one may take its place while the answer is on its way.
++struct Question {
++    Job& job;
++    unsigned document;
++};
++
++// Paints the page once it is done. One that goes on after it was loaded ends its title with "..." for as long as it does. The page itself is
++// asked: the title that WKPageCopyTitle knows comes in a message of its own, which may be later than the one that the page was loaded.
++void paintWhenDone(void* info)
++{
++    std::unique_ptr<Question> question(static_cast<Question*>(info));
++    if (question->document != question->job.document)
++        return;
++    auto script = adoptWK(WKStringCreateWithUTF8CString("document.title"));
++    auto page = WKViewGetPage(question->job.view);
++    WKPageEvaluateJavaScriptInMainFrame(page, script.get(), question.release(), [](WKTypeRef result, WKErrorRef, void* info) {
++        std::unique_ptr<Question> question(static_cast<Question*>(info));
++        auto& job = question->job;
++        // The next document has begun, and its title may not be there yet: it is asked once it was loaded.
++        if (question->document != job.document)
++            return;
++        bool isAnswered = result && WKGetTypeID(result) == WKStringGetTypeID();
++        auto title = isAnswered ? toText(static_cast<WKStringRef>(result)) : std::string();
++        if (!isAnswered || title.ends_with("...")) {
++            if (!std::exchange(job.goesOn, true)) {
++                printf("pagepaint: loaded, and it goes on\n");
++                fflush(stdout);
++            }
++            std::thread([info = question.release()] {
++                std::this_thread::sleep_for(std::chrono::milliseconds(50));
++                WKRunLoopCallOnMainThread(paintWhenDone, info);
++            }).detach();
++            return;
++        }
++        if (std::exchange(job.isDone, true))
++            return;
++        printf("pagepaint: loaded, its title is \"%s\"\n", title.c_str());
++        if (!job.find)
++            return repaint(WKViewGetPage(job.view), &job);
++        auto text = adoptWK(WKStringCreateWithUTF8CString(job.find));
++        WKPageFindString(WKViewGetPage(job.view), text.get(), kWKFindOptionsCaseInsensitive | kWKFindOptionsWrapAround | kWKFindOptionsShowOverlay | kWKFindOptionsShowHighlight, 1000);
++    });
++}
++
++// What was found stays marked while the page's scrollbar goes and comes.
++void textFound(WKPageRef page, WKStringRef text, unsigned matches, const void* info)
++{
++    printf("pagepaint: \"%s\" found %u times\n", toText(text).c_str(), matches);
++    auto script = adoptWK(WKStringCreateWithUTF8CString("{ const { style } = document.body, before = style.height; for (const height of ['10px', '5000px', '10px', before]) { style.height = height; document.body.offsetHeight; } }"));
++    WKPageEvaluateJavaScriptInMainFrame(page, script.get(), const_cast<void*>(info), [](WKTypeRef, WKErrorRef, void* info) {
++        repaint(WKViewGetPage(static_cast<Job*>(info)->view), info);
++    });
++}
++
++void textNotFound(WKPageRef, WKStringRef text, const void* info)
++{
++    printf("pagepaint: \"%s\" is not on the page\n", toText(text).c_str());
++    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
++}
++
++void committed(WKPageRef, WKNavigationRef, WKTypeRef, const void* info)
++{
++    ++static_cast<Job*>(const_cast<void*>(info))->document;
++}
++
++void finished(WKPageRef, WKNavigationRef, WKTypeRef, const void* info)
++{
++    auto& job = *static_cast<Job*>(const_cast<void*>(info));
++    paintWhenDone(new Question { job, job.document });
++}
++
++void webProcessEnded(WKPageRef, WKProcessTerminationReason reason, const void* info)
++{
++    printf("pagepaint: the page's process ended (reason %u)\n", static_cast<unsigned>(reason));
++    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
++}
++
++} // namespace
++
++int main(int argc, char** argv)
++{
++    // The page's and the network's process are this program too: the launcher names the role.
++    if (!strcmp(argv[0], "WebKitWebProcess"))
++        return WebKit::WebProcessMain(argc, argv);
++    if (!strcmp(argv[0], "WebKitNetworkProcess"))
++        return WebKit::NetworkProcessMain(argc, argv);
++
++    // With --keep the page's cookies, databases and caches stay under $HOME for the next run.
++    const char* program = argv[0];
++    bool keep = argc > 1 && !strcmp(argv[1], "--keep");
++    argc -= keep;
++    argv += keep;
++    // With --find the picture shows the page with every place of TEXT marked.
++    const char* find = argc > 2 && !strcmp(argv[1], "--find") ? argv[2] : nullptr;
++    if (find) {
++        argc -= 2;
++        argv += 2;
++    }
++    // With --agent the page's servers are told TEXT instead of the port's own name for itself.
++    const char* agent = argc > 2 && !strcmp(argv[1], "--agent") ? argv[2] : nullptr;
++    if (agent) {
++        argc -= 2;
++        argv += 2;
++    }
++    if (argc < 3) {
++        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
++        return 2;
++    }
++    setvbuf(stdout, nullptr, _IOLBF, 0);
++
++    Job job;
++    job.output = argv[2];
++    job.find = find;
++    if (argc > 4) {
++        job.width = strtoul(argv[3], nullptr, 10);
++        job.height = strtoul(argv[4], nullptr, 10);
++    }
++    if (!job.width || !job.height || job.width > 8192 || job.height > 8192) {
++        fprintf(stderr, "pagepaint: a picture has 1 to 8192 pixels each way\n");
++        return 2;
++    }
++    endAfter(argc > 5 ? strtoul(argv[5], nullptr, 10) : 120);
++
++    WKRunLoopInitializeMain();
++    auto contextConfiguration = adoptWK(WKContextConfigurationCreate());
++    // Started by a path, this file is the program of all the engine's processes; by a bare name, the installed one is.
++    if (strchr(program, '/')) {
++        auto self = adoptWK(WKStringCreateWithUTF8CString(program));
++        WKContextConfigurationSetWebProcessPath(contextConfiguration.get(), self.get());
++    }
++    auto context = adoptWK(WKContextCreateWithConfiguration(contextConfiguration.get()));
++    // The default one makes its directories as soon as it is asked for.
++    WKRetainPtr<WKWebsiteDataStoreRef> store;
++    if (keep)
++        store = WKWebsiteDataStoreGetDefaultDataStore();
++    else
++        store = adoptWK(WKWebsiteDataStoreCreateNonPersistentDataStore());
++    auto pageConfiguration = adoptWK(WKPageConfigurationCreate());
++    WKPageConfigurationSetContext(pageConfiguration.get(), context.get());
++    WKPageConfigurationSetWebsiteDataStore(pageConfiguration.get(), store.get());
++
++    auto view = adoptWK(WKViewCreate(pageConfiguration.get()));
++    job.view = view.get();
++    WKViewClientV0 viewClient { };
++    viewClient.base.clientInfo = &job;
++    viewClient.setViewNeedsDisplay = [](WKViewRef, WKRect, const void* info) {
++        static_cast<Job*>(const_cast<void*>(info))->displayRequests++;
++    };
++    WKViewSetViewClient(view.get(), &viewClient.base);
++    WKViewSetSize(view.get(), WKSizeMake(job.width, job.height));
++
++    WKPageNavigationClientV1 navigationClient { };
++    navigationClient.base.version = 1;
++    navigationClient.base.clientInfo = &job;
++    navigationClient.decidePolicyForNavigationAction = decide;
++    navigationClient.didFailProvisionalNavigation = failed;
++    navigationClient.didFailNavigation = failed;
++    navigationClient.didCommitNavigation = committed;
++    navigationClient.didFinishNavigation = finished;
++    navigationClient.webProcessDidTerminate = webProcessEnded;
++    WKPageSetPageNavigationClient(WKViewGetPage(view.get()), &navigationClient.base);
++    WKPageFindClientV0 findClient { };
++    findClient.base.clientInfo = &job;
++    findClient.didFindString = textFound;
++    findClient.didFailToFindString = textNotFound;
++    WKPageSetPageFindClient(WKViewGetPage(view.get()), &findClient.base);
++
++    if (agent)
++        WKPageSetCustomUserAgent(WKViewGetPage(view.get()), adoptWK(WKStringCreateWithUTF8CString(agent)).get());
++
++    auto url = adoptWK(WKURLCreateWithUTF8CString(argv[1]));
++    if (!strncmp(argv[1], "file:", 5))
++        WKPageLoadFile(WKViewGetPage(view.get()), url.get(), adoptWK(WKURLCreateWithUTF8CString("file:///")).get());
++    else
++        WKPageLoadURL(WKViewGetPage(view.get()), url.get());
++
++    WKRunLoopRunMain();
++    WKPageClose(WKViewGetPage(view.get()));
++    return job.result;
++}
+diff --git a/Tools/PlatformThylacine.cmake b/Tools/PlatformThylacine.cmake
+new file mode 100644
+index 0000000000..b72bec6695
+--- /dev/null
++++ b/Tools/PlatformThylacine.cmake
+@@ -0,0 +1,3 @@
++if (ENABLE_WEBKIT)
++    add_subdirectory(PagePaint)
++endif ()
+-- 
+2.43.0
+

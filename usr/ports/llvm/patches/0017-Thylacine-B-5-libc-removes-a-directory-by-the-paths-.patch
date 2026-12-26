@@ -1,0 +1,32 @@
+From d9a327083c78c440c9fb7b07e5219256ce1e48f7 Mon Sep 17 00:00:00 2001
+From: Michal Frdlik <noreply@example.invalid>
+Date: Sat, 26 Dec 2026 09:41:39 +0100
+Subject: [PATCH] Thylacine B-5: libc++ removes a directory by the paths in it
+
+remove_all opens a directory and removes what is in it by names relative to
+that descriptor. The C library has openat and unlinkat for the current
+directory alone and answers ENOTSUP for any other, so remove_all of a directory
+that is not empty failed. The implementation for systems without the two calls
+goes by whole paths. Its race is upstream's: who may write in the directory can
+put a link where a directory was between the look and the removal.
+---
+ libcxx/src/filesystem/operations.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/libcxx/src/filesystem/operations.cpp b/libcxx/src/filesystem/operations.cpp
+index 063386c1c..e205bbf43 100644
+--- a/libcxx/src/filesystem/operations.cpp
++++ b/libcxx/src/filesystem/operations.cpp
+@@ -819,7 +819,8 @@ bool __remove(const path& p, error_code* ec) {
+ //
+ // The second implementation is used on platforms where `openat()` & friends are available,
+ // and it threads file descriptors through recursive calls to avoid such race conditions.
+-#if defined(_LIBCPP_WIN32API) || defined(__MVS__)
++// Thylacine's openat() and unlinkat() take the current directory alone.
++#if defined(_LIBCPP_WIN32API) || defined(__MVS__) || defined(__thylacine__)
+ #  define REMOVE_ALL_USE_DIRECTORY_ITERATOR
+ #endif
+ 
+-- 
+2.43.0
+

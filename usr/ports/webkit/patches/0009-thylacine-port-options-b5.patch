@@ -1,0 +1,428 @@
+From 336ba100ad564e7cd70085b5e4c9b3bb9d0c0f49 Mon Sep 17 00:00:00 2001
+From: Michal Frdlik <noreply@example.invalid>
+Date: Sat, 26 Dec 2026 14:08:24 +0100
+Subject: [PATCH 09/12] thylacine: B-5 the port's options and its platform
+ files
+
+PORT=Thylacine: WebCore and WebKit2 for a screen that the program itself draws
+on, with Skia on the CPU. It starts from the PlayStation port, which paints into
+a buffer of its caller's and wants no toolkit, and takes that port's files where
+they are stubs or know nothing of a display.
+
+What the options say: no GPU process, no accelerated compositing, no video, no
+WebGL, no Web Audio, no XSLT for now; curl, OpenSSL, HarfBuzz,
+FreeType and fontconfig; Adwaita's controls, which WebKit draws itself; every
+library an archive, since the system runs static programs only. EGL and GLES are
+there to compile against.
+
+Thylacine leaves two branches of WTF for an unknown system: time is the clock
+since the boot, where the wall clock stood in for it and every timer waited when
+somebody set that back, and the number of processors is asked for, where it was
+one.
+
+The port can be built for the host that builds it too (CMAKE_SYSTEM_NAME other
+than Thylacine): with WebKit's own unix sockets in place of hyphae, so its page
+can be looked at before there is a device.
+
+FileSystem::createTemporaryDirectory() of the systems without an implementation
+of their own left out the slash and the end of the string.
+
+A file's dates (fileTimes) had an answer on systems that WTF knows and none on
+others, and a function without a return runs into the next one: the disk cache
+asks it at every hit. Such a function is an error of the build now.
+
+mapToFile writes the file, looks at every result and maps it privately. A shared
+map that is written through, which it was filled by, is refused here.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
+---
+ .../Preferences/UnifiedWebPreferences.yaml    |   8 +-
+ Source/WTF/wtf/CurrentTime.cpp                |  10 +-
+ Source/WTF/wtf/FileSystem.cpp                 |  40 +++++-
+ Source/WTF/wtf/NumberOfCores.cpp              |   4 +-
+ Source/WTF/wtf/PlatformThylacine.cmake        |  52 +++++++
+ Source/WTF/wtf/PlatformUse.h                  |   2 +-
+ Source/cmake/OptionsThylacine.cmake           | 128 ++++++++++++++++++
+ Source/cmake/WebKitCommon.cmake               |   1 +
+ 8 files changed, 231 insertions(+), 14 deletions(-)
+ create mode 100644 Source/WTF/wtf/PlatformThylacine.cmake
+ create mode 100644 Source/cmake/OptionsThylacine.cmake
+
+diff --git a/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml b/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
+index f0e43a5faf..21c3ed4939 100644
+--- a/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
++++ b/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
+@@ -6351,10 +6351,10 @@ OffscreenCanvasEnabled:
+       "PLATFORM(COCOA)": true
+       default: false
+     WebKit:
+-      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)": true
++      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(THYLACINE)": true
+       default: false
+     WebCore:
+-      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)": true
++      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(THYLACINE)": true
+       default: false
+ 
+ OffscreenCanvasInWorkersEnabled:
+@@ -6369,10 +6369,10 @@ OffscreenCanvasInWorkersEnabled:
+       "PLATFORM(COCOA)": true
+       default: false
+     WebKit:
+-      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)": true
++      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(THYLACINE)": true
+       default: false
+     WebCore:
+-      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)": true
++      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(THYLACINE)": true
+       default: false
+ 
+ OpenPseudoClassEnabled:
+diff --git a/Source/WTF/wtf/CurrentTime.cpp b/Source/WTF/wtf/CurrentTime.cpp
+index f4b97e5614..c1acbade00 100644
+--- a/Source/WTF/wtf/CurrentTime.cpp
++++ b/Source/WTF/wtf/CurrentTime.cpp
+@@ -303,7 +303,7 @@ MonotonicTime MonotonicTime::now()
+     return fromMachAbsoluteTime(mach_absolute_time());
+ #elif OS(FUCHSIA)
+     return fromRawSeconds(zx_clock_get_monotonic() / static_cast<double>(ZX_SEC(1)));
+-#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD)
++#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD) || OS(THYLACINE)
+     struct timespec ts { };
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+@@ -348,6 +348,10 @@ ContinuousTime ContinuousTime::now()
+     struct timespec ts { };
+     clock_gettime(CLOCK_BOOTTIME, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
++#elif OS(THYLACINE)
++    struct timespec ts { };
++    clock_gettime(CLOCK_MONOTONIC, &ts); // Since the boot.
++    return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+ #else
+     static double lastTime = 0;
+     double currentTimeNow = currentTime();
+@@ -366,6 +370,10 @@ ContinuousApproximateTime ContinuousApproximateTime::now()
+     struct timespec ts { };
+     clock_gettime(CLOCK_BOOTTIME, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
++#elif OS(THYLACINE)
++    struct timespec ts { };
++    clock_gettime(CLOCK_MONOTONIC, &ts); // Since the boot.
++    return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+ #else
+     static double lastTime = 0;
+     double currentTimeNow = currentTime();
+diff --git a/Source/WTF/wtf/FileSystem.cpp b/Source/WTF/wtf/FileSystem.cpp
+index 7771695d64..498610135d 100644
+--- a/Source/WTF/wtf/FileSystem.cpp
++++ b/Source/WTF/wtf/FileSystem.cpp
+@@ -386,6 +386,35 @@ void finalizeMappedFileData(MappedFileData& mappedFileData, size_t bytesSize)
+ #endif
+ }
+ 
++#if PLATFORM(THYLACINE)
++// A file cannot be filled through a map here: it is written, and what comes back is a map of the written file that nobody else sees changes of.
++MappedFileData mapToFile(const String& path, size_t bytesSize, NOESCAPE const Function<void(const Function<bool(std::span<const uint8_t>)>&)>& apply, FileHandle* outputHandle)
++{
++    constexpr bool failIfFileExists = true;
++    auto handle = openFile(path, FileOpenMode::ReadWrite, FileAccessPermission::User, { }, failIfFileExists);
++    if (!handle)
++        return { };
++
++    size_t written = 0;
++    bool isWhole = true;
++    apply([&](std::span<const uint8_t> chunk) {
++        isWhole = isWhole && handle.write(chunk) == chunk.size();
++        written += chunk.size();
++        return isWhole;
++    });
++
++    auto mappedFile = isWhole && written == bytesSize ? handle.map(MappedFileMode::Private) : std::nullopt;
++    if (!mappedFile) {
++        handle = { };
++        deleteFile(path);
++        return { };
++    }
++
++    if (outputHandle)
++        *outputHandle = WTF::move(handle);
++    return WTF::move(*mappedFile);
++}
++#else
+ MappedFileData mapToFile(const String& path, size_t bytesSize, NOESCAPE const Function<void(const Function<bool(std::span<const uint8_t>)>&)>& apply, FileHandle* outputHandle)
+ {
+     auto mappedFile = createMappedFileData(path, bytesSize, outputHandle);
+@@ -403,6 +432,7 @@ MappedFileData mapToFile(const String& path, size_t bytesSize, NOESCAPE const Fu
+ 
+     return mappedFile;
+ }
++#endif
+ 
+ static Salt makeSalt()
+ {
+@@ -837,17 +867,15 @@ String pathByAppendingComponents(StringView path, std::span<const StringView> co
+ String createTemporaryDirectory()
+ {
+     std::error_code ec;
+-    std::string tempDir = std::filesystem::temp_directory_path(ec);
++    auto temporaryDirectory = std::filesystem::temp_directory_path(ec);
+     if (ec)
+         return String();
+ 
+-    std::string newTempDirTemplate = tempDir + "XXXXXXXX";
+-
+-    Vector<char> newTempDir(std::span<const char> { newTempDirTemplate });
+-    if (!mkdtemp(newTempDir.mutableSpan().data()))
++    auto newDirectory = (temporaryDirectory / "WebKit-XXXXXX").string();
++    if (!mkdtemp(newDirectory.data()))
+         return String();
+ 
+-    return stringFromFileSystemRepresentation(newTempDir.span().data());
++    return stringFromFileSystemRepresentation(newDirectory.c_str());
+ }
+ 
+ #endif // !OS(WINDOWS) && !PLATFORM(COCOA)
+diff --git a/Source/WTF/wtf/NumberOfCores.cpp b/Source/WTF/wtf/NumberOfCores.cpp
+index 74e17da4de..70cb071fb6 100644
+--- a/Source/WTF/wtf/NumberOfCores.cpp
++++ b/Source/WTF/wtf/NumberOfCores.cpp
+@@ -33,7 +33,7 @@
+ 
+ #if OS(DARWIN)
+ #include <sys/sysctl.h>
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU) || OS(THYLACINE)
+ #include <unistd.h>
+ #elif OS(QNX)
+ #include <sys/syspage.h>
+@@ -75,7 +75,7 @@ int numberOfProcessorCores()
+     int sysctlResult = sysctl(name.data(), name.size(), &result, &length, 0, 0);
+ 
+     s_numberOfCores = sysctlResult < 0 ? defaultIfUnavailable : result;
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU) || OS(THYLACINE)
+     long sysconfResult = sysconf(_SC_NPROCESSORS_ONLN);
+ 
+     s_numberOfCores = sysconfResult < 0 ? defaultIfUnavailable : static_cast<int>(sysconfResult);
+diff --git a/Source/WTF/wtf/PlatformThylacine.cmake b/Source/WTF/wtf/PlatformThylacine.cmake
+new file mode 100644
+index 0000000000..af83368a3f
+--- /dev/null
++++ b/Source/WTF/wtf/PlatformThylacine.cmake
+@@ -0,0 +1,52 @@
++list(APPEND WTF_SOURCES
++    generic/MainThreadGeneric.cpp
++    generic/MemoryFootprintGeneric.cpp
++    generic/RunLoopGeneric.cpp
++    generic/WorkQueueGeneric.cpp
++
++    posix/CPUTimePOSIX.cpp
++    posix/FileHandlePOSIX.cpp
++    posix/FileSystemPOSIX.cpp
++    posix/MappedFileDataPOSIX.cpp
++    posix/OSAllocatorPOSIX.cpp
++    posix/ThreadingPOSIX.cpp
++
++    text/unix/TextBreakIteratorInternalICUUnix.cpp
++
++    unix/LanguageUnix.cpp
++    unix/LoggingUnix.cpp
++    unix/UniStdExtrasUnix.cpp
++)
++
++list(APPEND WTF_PUBLIC_HEADERS
++    generic/DescriptorMonitor.h
++
++    unix/UnixFileDescriptor.h
++)
++
++# The port compiles for a Linux host too, where its tools are tried without a device.
++if (CMAKE_SYSTEM_NAME STREQUAL "Thylacine")
++    list(APPEND WTF_SOURCES
++        generic/MemoryPressureHandlerGeneric.cpp
++
++        thylacine/HyphaCalls.cpp
++    )
++    list(APPEND WTF_PUBLIC_HEADERS
++        thylacine/HyphaCalls.h
++    )
++elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    list(APPEND WTF_SOURCES
++        linux/CurrentProcessMemoryStatus.cpp
++        linux/HighPriorityThreads.cpp
++
++        unix/MemoryPressureHandlerUnix.cpp
++    )
++    list(APPEND WTF_PUBLIC_HEADERS
++        linux/CurrentProcessMemoryStatus.h
++        linux/HighPriorityThreads.h
++    )
++endif ()
++
++list(APPEND WTF_LIBRARIES
++    Threads::Threads
++)
+diff --git a/Source/WTF/wtf/PlatformUse.h b/Source/WTF/wtf/PlatformUse.h
+index 0c16afbd6f..73d0e8244e 100644
+--- a/Source/WTF/wtf/PlatformUse.h
++++ b/Source/WTF/wtf/PlatformUse.h
+@@ -83,7 +83,7 @@
+ #define USE_SOUP 1
+ #endif
+ 
+-#if USE(COORDINATED_GRAPHICS) && USE(THEME_ADWAITA) && USE(SKIA)
++#if USE(COORDINATED_GRAPHICS) && USE(THEME_ADWAITA) && USE(SKIA) && !PLATFORM(THYLACINE)
+ #define USE_COORDINATED_GRAPHICS_ASYNC_SCROLLBAR 1
+ #endif
+ 
+diff --git a/Source/cmake/OptionsThylacine.cmake b/Source/cmake/OptionsThylacine.cmake
+new file mode 100644
+index 0000000000..c9a1ae9490
+--- /dev/null
++++ b/Source/cmake/OptionsThylacine.cmake
+@@ -0,0 +1,128 @@
++# The Thylacine port: WebKit2 over curl, OpenSSL, Skia on the CPU, FreeType, HarfBuzz and fontconfig, static, for aarch64-thylacine (Pouch).
++set(PORT Thylacine)
++
++add_definitions(-DWTF_PLATFORM_THYLACINE=1)
++add_definitions(-DBPLATFORM_THYLACINE=1)
++
++set(ENABLE_WEBKIT_LEGACY OFF)
++set(ENABLE_WEBINSPECTORUI OFF)
++
++# A function that some #if chain left without its return runs on into whatever the linker put behind it.
++if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
++    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Werror=return-type>")
++endif ()
++
++set(CMAKE_C_VISIBILITY_PRESET hidden)
++set(CMAKE_CXX_VISIBILITY_PRESET hidden)
++set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
++
++# The libraries come from the roots that the toolchain file names. A pkg-config on the build host would answer with the host's.
++set(CMAKE_DISABLE_FIND_PACKAGE_PkgConfig ON)
++macro(pkg_check_modules _prefix _module0)
++endmacro()
++
++find_package(Threads REQUIRED)
++find_package(ICU 70.1 REQUIRED COMPONENTS data i18n uc)
++
++if (ENABLE_WEBCORE)
++    find_package(CURL 7.85.0 REQUIRED)
++    find_package(EGL REQUIRED)
++    find_package(Fontconfig REQUIRED)
++    find_package(Freetype REQUIRED)
++    find_package(HarfBuzz REQUIRED COMPONENTS ICU)
++    find_package(JPEG 1.5.2 REQUIRED)
++    find_package(LibPSL 0.20.2 REQUIRED)
++    find_package(LibXml2 2.9.7 REQUIRED)
++    find_package(OpenGLES2 REQUIRED)
++    find_package(OpenSSL REQUIRED)
++    find_package(PNG REQUIRED)
++    find_package(SQLite3 3.23.1 REQUIRED)
++    if (NOT TARGET SQLite3::SQLite3)
++        add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
++    endif ()
++    find_package(WebP REQUIRED COMPONENTS demux)
++    # A static libwebp does not name the library that it converts colours with.
++    if (CMAKE_SYSTEM_NAME STREQUAL "Thylacine")
++        find_library(SharpYuv_LIBRARY sharpyuv REQUIRED)
++        target_link_libraries(WebP::libwebp INTERFACE "${SharpYuv_LIBRARY}")
++    endif ()
++    find_package(ZLIB 1.2.11 REQUIRED)
++    # Skia and WebCore include these two by their system names and link them as files. Each library has a root of its own here.
++    include_directories(SYSTEM ${EGL_INCLUDE_DIRS} ${Fontconfig_INCLUDE_DIR})
++endif ()
++
++WEBKIT_OPTION_BEGIN()
++
++SET_AND_EXPOSE_TO_BUILD(ENABLE_DEVELOPER_MODE ${DEVELOPER_MODE})
++WEBKIT_OPTION_DEFINE(ENABLE_STATIC_JSC "Control whether to build a non-shared JSC" PUBLIC ON)
++WEBKIT_OPTION_DEFINE(USE_SYSTEM_UNIFDEF "Whether to use a system-provided unifdef" PRIVATE ON)
++WEBKIT_OPTION_DEFINE(USE_LIBBACKTRACE "Whether to enable usage of libbacktrace." PRIVATE OFF)
++
++# The three compilers are on in tools/build.sh's jsc and were gated there (B-2c to B-2e).
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_JIT PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_DFG_JIT PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_FTL_JIT PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_SAMPLING_PROFILER PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_SYSTEM_MALLOC PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_ISO_MALLOC PRIVATE OFF)
++
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_SKIA PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_SKIA_ENCODERS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_FULLSCREEN_API PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_SMOOTH_SCROLLING PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_VARIATION_FONTS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MATHML PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_CONTEXT_MENUS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_OFFSCREEN_CANVAS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_OFFSCREEN_CANVAS_IN_WORKERS PRIVATE ON)
++
++# Nothing serves these yet.
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_REMOTE_INSPECTOR PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_RESOURCE_USAGE PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_ASYNC_SCROLLING PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_GPU_PROCESS PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_VIDEO PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEB_AUDIO PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBGL PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_GEOLOCATION PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_GAMEPAD PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_NOTIFICATIONS PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_IMAGE_DIFF PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_USER_MESSAGE_HANDLERS PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBDRIVER PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_XSLT PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_TOUCH_EVENTS PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_AVIF PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_JPEGXL PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_LCMS PRIVATE OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_WOFF2 PRIVATE OFF)
++
++WEBKIT_OPTION_END()
++
++SET_AND_EXPOSE_TO_BUILD(USE_GENERIC_EVENT_LOOP 1)
++SET_AND_EXPOSE_TO_BUILD(WTF_DEFAULT_EVENT_LOOP 0)
++# Named for its files (Platform/IPC/unix): ours are Platform/IPC/thylacine, over hyphae.
++SET_AND_EXPOSE_TO_BUILD(USE_UNIX_DOMAIN_SOCKETS ON)
++
++if (ENABLE_WEBCORE)
++    SET_AND_EXPOSE_TO_BUILD(USE_CURL ON)
++    SET_AND_EXPOSE_TO_BUILD(USE_OPENSSL ON)
++    SET_AND_EXPOSE_TO_BUILD(USE_HARFBUZZ ON)
++    SET_AND_EXPOSE_TO_BUILD(USE_THEME_ADWAITA ON)
++    SET_AND_EXPOSE_TO_BUILD(USE_TEXTURE_MAPPER ON)
++    SET_AND_EXPOSE_TO_BUILD(USE_COORDINATED_GRAPHICS ON)
++    SET_AND_EXPOSE_TO_BUILD(ENABLE_SCROLLING_THREAD ${ENABLE_ASYNC_SCROLLING})
++endif ()
++
++# Archives all the way: an object library does not reach a program through a static WebKit.
++set(bmalloc_LIBRARY_TYPE STATIC)
++set(WTF_LIBRARY_TYPE STATIC)
++set(JavaScriptCore_LIBRARY_TYPE STATIC)
++set(PAL_LIBRARY_TYPE STATIC)
++set(WebCore_LIBRARY_TYPE STATIC)
++set(WebKit_LIBRARY_TYPE STATIC)
++
++check_symbol_exists(memmem string.h HAVE_MEMMEM)
++if (HAVE_MEMMEM)
++    add_definitions(-DHAVE_MEMMEM=1)
++endif ()
+diff --git a/Source/cmake/WebKitCommon.cmake b/Source/cmake/WebKitCommon.cmake
+index d96e185036..c304731b16 100644
+--- a/Source/cmake/WebKitCommon.cmake
++++ b/Source/cmake/WebKitCommon.cmake
+@@ -78,6 +78,7 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
+         JSCOnly
+         Mac
+         PlayStation
++        Thylacine
+         WPE
+         Win
+     )
+-- 
+2.43.0
+

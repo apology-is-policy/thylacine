@@ -1,7 +1,7 @@
-From dda5c5450e49b64de85a1e049c63374ae13a30c3 Mon Sep 17 00:00:00 2001
+From c0ee98bf0d22a950404ff22ea31ed7158f3ee3dd Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Mon, 21 Sep 2026 11:55:55 +0200
-Subject: [PATCH] thylacine: B-0 JSCOnly port patches (WIP, local only)
+Subject: [PATCH 1/8] thylacine: B-0 JSCOnly port patches (WIP, local only)
 
 ---
  Source/JavaScriptCore/assembler/ARM64Assembler.h      |  8 ++++++++
@@ -17,10 +17,10 @@ Subject: [PATCH] thylacine: B-0 JSCOnly port patches (WIP, local only)
  10 files changed, 60 insertions(+), 3 deletions(-)
 
 diff --git a/Source/JavaScriptCore/assembler/ARM64Assembler.h b/Source/JavaScriptCore/assembler/ARM64Assembler.h
-index 6cf574e1..e8ba1ef8 100644
+index 206dc419cd..188cea7fa5 100644
 --- a/Source/JavaScriptCore/assembler/ARM64Assembler.h
 +++ b/Source/JavaScriptCore/assembler/ARM64Assembler.h
-@@ -4043,6 +4043,14 @@ public:
+@@ -4036,6 +4036,14 @@ public:
          linuxPageFlush(current, end);
  #elif OS(WINDOWS)
          FlushInstructionCache(GetCurrentProcess(), code, size);
@@ -36,7 +36,7 @@ index 6cf574e1..e8ba1ef8 100644
  #error "The cacheFlush support is missing on this platform."
  #endif
 diff --git a/Source/JavaScriptCore/offlineasm/arm64.rb b/Source/JavaScriptCore/offlineasm/arm64.rb
-index e792bb0d..09cd5f61 100644
+index e792bb0d52..09cd5f61f7 100644
 --- a/Source/JavaScriptCore/offlineasm/arm64.rb
 +++ b/Source/JavaScriptCore/offlineasm/arm64.rb
 @@ -1459,7 +1459,7 @@ class Instruction
@@ -49,7 +49,7 @@ index e792bb0d..09cd5f61 100644
              $asm.puts "adrp #{operands[1].arm64Operand(:quad)}, :got:#{operands[0].asmLabel}"
              $asm.putStr("#if CPU(ADDRESS32)")
 diff --git a/Source/JavaScriptCore/runtime/Options.cpp b/Source/JavaScriptCore/runtime/Options.cpp
-index 683bc60a..0cf9ec41 100644
+index 683bc60a7a..0cf9ec4133 100644
 --- a/Source/JavaScriptCore/runtime/Options.cpp
 +++ b/Source/JavaScriptCore/runtime/Options.cpp
 @@ -1034,6 +1034,16 @@ void Options::notifyOptionsChanged()
@@ -70,7 +70,7 @@ index 683bc60a..0cf9ec41 100644
      // If we have JITCage we don't need to restrict ourselves to pacibsp.
      if (!Options::useMachForExceptions() || Options::useJITCage())
 diff --git a/Source/JavaScriptCore/wasm/WasmFaultSignalHandler.cpp b/Source/JavaScriptCore/wasm/WasmFaultSignalHandler.cpp
-index 516fbdc0..0c29a910 100644
+index 516fbdc088..0c29a91021 100644
 --- a/Source/JavaScriptCore/wasm/WasmFaultSignalHandler.cpp
 +++ b/Source/JavaScriptCore/wasm/WasmFaultSignalHandler.cpp
 @@ -60,6 +60,7 @@ static constexpr bool verbose = false;
@@ -105,7 +105,7 @@ index 516fbdc0..0c29a910 100644
  }
  
 diff --git a/Source/WTF/wtf/InlineASM.h b/Source/WTF/wtf/InlineASM.h
-index 2937c456..5268a10d 100644
+index 2937c45683..5268a10de5 100644
 --- a/Source/WTF/wtf/InlineASM.h
 +++ b/Source/WTF/wtf/InlineASM.h
 @@ -70,7 +70,8 @@
@@ -127,7 +127,7 @@ index 2937c456..5268a10d 100644
      // GNU as-compatible syntax.
  #define LOCAL_LABEL_STRING(name) ".L" #name
 diff --git a/Source/WTF/wtf/PlatformOS.h b/Source/WTF/wtf/PlatformOS.h
-index e3184e90..1a2c4169 100644
+index e3184e90a1..1a2c4169f4 100644
 --- a/Source/WTF/wtf/PlatformOS.h
 +++ b/Source/WTF/wtf/PlatformOS.h
 @@ -97,6 +97,11 @@
@@ -143,7 +143,7 @@ index e3184e90..1a2c4169 100644
  #if defined(__HAIKU__)
  #define WTF_OS_HAIKU 1
 diff --git a/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp b/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp
-index 393310d0..c39a0469 100644
+index 393310d007..c39a04692c 100644
 --- a/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp
 +++ b/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp
 @@ -33,8 +33,13 @@ namespace WTF {
@@ -161,7 +161,7 @@ index 393310d0..c39a0469 100644
  
  } // namespace WTF
 diff --git a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
-index ca44751e..2c60170a 100644
+index ca44751e7d..2c60170a18 100644
 --- a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
 +++ b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
 @@ -221,11 +221,15 @@ void* OSAllocator::tryReserveUncommittedAligned(size_t bytes, size_t alignment,
@@ -194,10 +194,10 @@ index ca44751e..2c60170a 100644
          CRASH();
  }
 diff --git a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
-index 9ea11e2d..e9f6b338 100644
+index a64641f83b..86329b5b37 100644
 --- a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
 +++ b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
-@@ -192,6 +192,13 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+@@ -206,6 +206,13 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
      }
      g_wtfConfig.isThreadSuspendResumeSignalConfigured = true;
  
@@ -211,7 +211,7 @@ index 9ea11e2d..e9f6b338 100644
  #if !OS(DARWIN)
      globalSemaphoreForSuspendResume.construct(0);
  
-@@ -481,6 +488,9 @@ bool Thread::signal(int signalNumber)
+@@ -575,6 +582,9 @@ bool Thread::signal(int signalNumber)
  auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspendError>
  {
      RELEASE_ASSERT_WITH_MESSAGE(this != &Thread::currentSingleton(), "We do not support suspending the current thread itself.");
@@ -222,7 +222,7 @@ index 9ea11e2d..e9f6b338 100644
      kern_return_t result = thread_suspend(m_platformThread);
      if (result != KERN_SUCCESS)
 diff --git a/Source/cmake/OptionsJSCOnly.cmake b/Source/cmake/OptionsJSCOnly.cmake
-index bac11011..8f53c1ef 100644
+index bac11011aa..8f53c1eff1 100644
 --- a/Source/cmake/OptionsJSCOnly.cmake
 +++ b/Source/cmake/OptionsJSCOnly.cmake
 @@ -43,7 +43,7 @@ set(ENABLE_WEBINSPECTORUI OFF)

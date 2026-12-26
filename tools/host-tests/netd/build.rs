@@ -94,6 +94,8 @@ fn main() {
         let name = Path::new(&src).file_stem().unwrap().to_str().unwrap();
         let obj = format!("{out}/{name}.o");
         let mut c = Command::new(&cc);
+        // rustc's linker line has no library with the outlined atomics
+        if cfg!(all(target_os = "linux", target_arch = "aarch64")) { c.arg("-mno-outline-atomics"); }
         c.args([
             "-std=gnu11",
             "-ffreestanding",

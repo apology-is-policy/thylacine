@@ -38,6 +38,9 @@
 #include <mutex>
 #include <iostream>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <system_error>
 
 namespace fs = std::filesystem;
 
@@ -191,21 +194,9 @@ int main() {
         if (cwd.empty() || cwd.native()[0] != '/') return fail("filesystem", "cwd not absolute");
 
         fs::path dir = "/pouch-cxx-probe";
-        // Best-effort pre-clean via the AT_FDCWD-safe wire -- NOT fs::remove_all,
-        // which recurses through dirfd-relative unlinkat(dirfd,name) -> the v1.0
-        // AT_FDCWD-only ENOTSUP seam (the CL-4 lift noted below), so on a
-        // surviving populated dir it is DEAD (files remain). If a prior boot's
-        // prover failed between create and the cleanup loop and the pool is
-        // reused (PRESERVE=1), a dead pre-clean would leave create_directory
-        // returning false-with-cleared-ec -> a boot-fatal "create_directory
-        // FAIL" that MASKS the true prior cause. The probe creates only flat
-        // files, so one directory_iterator level + fs::remove(abspath) empties
-        // it (the same AT_FDCWD path the cleanup loop below uses).
-        if (fs::exists(dir)) {
-            std::error_code ec2;
-            for (const auto &e : fs::directory_iterator(dir, ec2)) fs::remove(e.path(), ec2);
-            fs::remove(dir, ec2);
-        }
+        // What a boot that failed here may have left in a pool that is used again.
+        fs::remove_all(dir, ec);
+        if (ec) return fail("filesystem", "remove_all of what was left");
         if (!fs::create_directory(dir, ec) || ec) return fail("filesystem", "create_directory");
 
         for (const char *name : {"a.txt", "b.txt", "c.txt"}) {
@@ -228,13 +219,33 @@ int main() {
         if (fs::file_size(dir / "renamed.txt", ec) != 6 || ec)
             return fail("filesystem", "file_size (stat) wrong");
 
-        // fs::remove each file (absolute path), then rmdir the now-empty dir.
-        // fs::remove -> ::remove(3) -> the pouch-wired unlink()/rmdir() (0027).
-        // std::filesystem::remove_all + recursive_directory_iterator are NOT used:
-        // they walk via dirfd-relative openat(fd,name)/unlinkat(fd,name), and the
-        // pouch FS wire is AT_FDCWD-only at v1.0 (a real dirfd -> ENOTSUP; a CL-4
-        // seam). fs::remove(abspath) rides the working AT_FDCWD wire.
-        for (const char *name : {"renamed.txt", "b.txt", "c.txt"}) {
+        // A copy, one over a file that is there, and one that must leave it. 10,000 bytes
+        // are more than any stream's buffer.
+        const std::string big(10000, 'w');
+        std::ofstream(dir / "big") << big;
+        auto holds = [](const fs::path &p, const std::string &want) {
+            std::ifstream in(p);
+            return std::string(std::istreambuf_iterator<char>(in), {}) == want;
+        };
+        if (!fs::copy_file(dir / "big", dir / "copy", ec) || ec || !holds(dir / "copy", big))
+            return fail("filesystem", "copy_file");
+        if (fs::copy_file(dir / "b.txt", dir / "copy", ec) || ec != std::errc::file_exists || !holds(dir / "copy", big))
+            return fail("filesystem", "copy_file over a file, unasked");
+        if (!fs::copy_file(dir / "b.txt", dir / "copy", fs::copy_options::overwrite_existing, ec) || ec || !holds(dir / "copy", "clade\n"))
+            return fail("filesystem", "copy_file over a file");
+
+        // A tree of five, walked and removed as a whole.
+        if (!fs::create_directories(dir / "deep/er", ec) || ec) return fail("filesystem", "create_directories");
+        for (const char *name : {"deep/one", "deep/er/two", "deep/er/three"})
+            if (!fs::copy_file(dir / "big", dir / name, ec) || ec) return fail("filesystem", "copy_file into the tree");
+        int walked = 0;
+        for (fs::recursive_directory_iterator it(dir / "deep", ec), end; !ec && it != end; it.increment(ec)) walked++;
+        if (ec || walked != 4) return fail("filesystem", "recursive_directory_iterator");
+        if (fs::remove_all(dir / "deep", ec) != 5 || ec || fs::exists(dir / "deep")) return fail("filesystem", "remove_all");
+        if (fs::remove_all(dir / "deep", ec) != 0 || ec) return fail("filesystem", "remove_all of nothing");
+
+        // fs::remove each file, then the directory that is empty now.
+        for (const char *name : {"renamed.txt", "b.txt", "c.txt", "big", "copy"}) {
             if (!fs::remove(dir / name, ec) || ec)
                 return fail("filesystem", "remove file");
         }

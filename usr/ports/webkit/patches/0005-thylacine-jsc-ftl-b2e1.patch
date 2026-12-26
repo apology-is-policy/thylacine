@@ -1,7 +1,7 @@
-From 5a2724d70f483b28276f93d6b56f40b1c35e7b44 Mon Sep 17 00:00:00 2001
+From d10ab175cdeebf45c5c67a092796ffd5f151cf03 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Tue, 13 Oct 2026 08:29:22 +0200
-Subject: [PATCH] thylacine: B-2e1 the FTL on at run time, an ISB where a
+Subject: [PATCH 5/8] thylacine: B-2e1 the FTL on at run time, an ISB where a
  thread takes a finished Wasm plan
 
 The FTL joins Baseline, the DFG and the RegExp JIT at run time; Wasm's BBQ
@@ -84,10 +84,10 @@ index 807d8b5158..9d7f3b3632 100644
      // results, so that later when memory imports become available, the appropriate CalleeGroup can be used.
      // If IPInt is disabled, we instead defer compilation to module evaluation.
 diff --git a/Source/WTF/wtf/Threading.cpp b/Source/WTF/wtf/Threading.cpp
-index 7249ada7d7..2e65de9bbb 100644
+index 830f8b7f89..d062577f12 100644
 --- a/Source/WTF/wtf/Threading.cpp
 +++ b/Source/WTF/wtf/Threading.cpp
-@@ -123,7 +123,7 @@ static std::optional<size_t> NODELETE stackSize(ThreadType threadType)
+@@ -120,7 +120,7 @@ static std::optional<size_t> NODELETE stackSize(ThreadType threadType)
  
  #if defined(DEFAULT_THREAD_STACK_SIZE_IN_KB) && DEFAULT_THREAD_STACK_SIZE_IN_KB > 0
      return DEFAULT_THREAD_STACK_SIZE_IN_KB * 1024;

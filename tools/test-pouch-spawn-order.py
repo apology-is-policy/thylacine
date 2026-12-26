@@ -18,7 +18,9 @@ p.add_argument('output', type=Path)
 p.add_argument('--cc', default=os.environ.get('CC') or shutil.which('/opt/homebrew/opt/llvm/bin/clang') or 'clang')
 p.add_argument('--mutant', choices=['close', 'query', 'legacy', 'flags', 'self-flags', 'open-flags', 'status-word',
     'listener', 'cwd-tail', 'cwd-open', 'cwd-probe', 'cwd-join', 'search-cwd', 'search-probe',
-    'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session'])
+    'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session', 'close-cancellable', 'close-forgotten', 'probe-cancellable',
+    'root-tail', 'root-bit', 'root-place', 'root-step', 'root-none', 'root-zero', 'root-unasked', 'root-chdir', 'root-late',
+    'caps-unasked', 'caps-ignored', 'setroot-below', 'setroot-forgets', 'setroot-alone', 'setcaps-alone'])
 a = p.parse_args()
 r = Path(__file__).resolve().parent.parent
 sdk_flags = []
@@ -29,6 +31,8 @@ source = a.musl / 'src/process/posix_spawn.c'
 text = source.read_text()
 search = a.musl / 'src/process/posix_spawnp.c'
 search_text = search.read_text()
+setters = {n: a.musl / f'src/process/posix_spawnattr_{n}_np.c' for n in ('setroot', 'setcaps')}
+setter_text = {n: f.read_text() for n, f in setters.items()}
 if a.mutant:
     old, new = {
         'flags': ('if (child_cloexec[i])', 'if (0 && child_cloexec[i])'),
@@ -39,10 +43,10 @@ if a.mutant:
         'close': ('if (prior && prior->cmd == FDOP_CLOSE)', 'if (0 && prior && prior->cmd == FDOP_CLOSE)'),
         'query': ('if (!prior) {', 'if (0 && !prior) {'),
         'legacy': ('return flags == -1 ? -ENOSYS : flags;', 'return flags;'),
-        'cwd-tail': ('memcpy(tail, &cwd, sizeof cwd);\n\t\ttail += POUCH_SPAWN_TAIL;', 'memcpy(tail, &cwd, sizeof cwd);'),
+        'cwd-tail': ('memcpy(tail, &cwd, sizeof cwd);\n\t\ttail += sizeof cwd;', 'memcpy(tail, &cwd, sizeof cwd);'),
         'group-tail': ('memcpy(tail, &job, sizeof job);', '(void)job;'),
         'group-bit': ('sa->ext_flags |= POUCH_SPAWN_EXT_JOB;', ''),
-        'group-place': ('memcpy(tail, &env, sizeof env);\n\ttail += POUCH_SPAWN_TAIL;', 'memcpy(tail, &env, sizeof env);'),
+        'group-place': ('memcpy(tail, &env, sizeof env);\n\ttail += sizeof env;', 'memcpy(tail, &env, sizeof env);'),
         'group-flag': ('int in_group = (attrs & POSIX_SPAWN_SETPGROUP) != 0;', 'int in_group = attr != 0;'),
         'group-errno': ('ec = EPERM;', 'ec = EACCES;'),
         'group-ask': ('pspawn_may_run(&dir, path))', '(pspawn_may_run(&dir, path) || 1))'),
@@ -51,6 +55,24 @@ if a.mutant:
         'group-late': ('if (in_group && attr->__pgrp < 0) return EINVAL;', ''),
         'group-unasked': ('if (in_group && attr->__pgrp < 0) return EINVAL;', 'if (attr && attr->__pgrp < 0) return EINVAL;'),
         'session': ('if (attrs & POSIX_SPAWN_SETSID) return ENOSYS;', ''),
+        'close-cancellable': ('__syscall1(SYS_thyla_close, opened[i]);', 'close(opened[i]);'),
+        'close-forgotten': ('i < nopened; i++) __syscall1', 'i < nopened - 1; i++) __syscall1'),
+        'probe-cancellable': ('__syscall1(SYS_thyla_close, fd);', 'close((int)fd);'),
+        'root-tail': ('memcpy(tail, &root, sizeof root);', '(void)root;'),
+        'root-bit': ('sa->ext_flags |= POUCH_SPAWN_EXT_ROOT;', ''),
+        'root-place': ('tail += sizeof root;', ''),
+        'root-step': ('tail += sizeof root;', 'tail += 16;'),
+        'root-none': ('if (attr->__root != -1)', ''),
+        'root-zero': ('if (attr->__root != -1)', 'if (attr->__root > 0)'),
+        'root-unasked': ('int root_ec = ', 'int root_ec = 0; if (0) root_ec = '),
+        'root-chdir': ('if (op->cmd == FDOP_CHDIR) return EINVAL;', 'if (0 && op->cmd == FDOP_CHDIR) return EINVAL;'),
+        'root-late': ('return flags < 0 ? (int)-flags : 0;', '(void)flags; return 0;'),
+        'caps-unasked': ('more & POUCH_SPAWNATTR_CAPS ? attr->__caps : ~0ULL', 'attr ? attr->__caps : ~0ULL'),
+        'caps-ignored': ('more & POUCH_SPAWNATTR_CAPS ? attr->__caps : ~0ULL', '~0ULL'),
+        'setroot-below': ('if (fd < -1) return EBADF;', ''),
+        'setroot-forgets': ('attr->__more |= POUCH_SPAWNATTR_ROOT;', ''),
+        'setroot-alone': ('attr->__more |= POUCH_SPAWNATTR_ROOT;', 'attr->__flags |= 1 << 8; attr->__more |= POUCH_SPAWNATTR_ROOT;'),
+        'setcaps-alone': ('attr->__more |= POUCH_SPAWNATTR_CAPS;', 'attr->__more = POUCH_SPAWNATTR_CAPS;'),
         'cwd-open': ('int pf = open(at, ', 'int pf = open(op->path, '),
         'cwd-probe': ('if (stat(to, &st)) return errno;', 'if (0 && stat(to, &st)) return errno;'),
         'cwd-join': ("size_t dl = path[0] == '/' ? 0 : strlen(dir->path)", 'size_t dl = 0 * strlen(dir->path)'),
@@ -60,6 +82,10 @@ if a.mutant:
     if a.mutant.startswith('search-'):
         assert search_text.count(old) == 1
         search_text = search_text.replace(old, new)
+    elif a.mutant.startswith('set'):
+        n = a.mutant.split('-')[0]
+        assert setter_text[n].count(old) == 1
+        setter_text[n] = setter_text[n].replace(old, new)
     else:
         assert text.count(old) >= 1
         text = text.replace(old, new)
@@ -68,19 +94,22 @@ if a.mutant:
 for header in ['<spawn.h>', '"syscall.h"', '"fdop.h"', '"_pouch_process.h"', '"_pouch_fs.h"']:
     text = text.replace('#include ' + header, '/* supplied by host boundary harness */')
     search_text = search_text.replace('#include ' + header, '/* supplied by host boundary harness */')
+    setter_text = {n: t.replace('#include ' + header, '/* supplied by host boundary harness */') for n, t in setter_text.items()}
 (a.output / 'spawn-under-test.c').write_text(text)
 (a.output / 'spawnp-under-test.c').write_text(search_text)
+for n, t in setter_text.items():
+    (a.output / f'{n}-under-test.c').write_text(t)
 fdop = (a.musl / 'src/process/fdop.h').read_text().split('#define malloc')[0]
 (a.output / 'fdop-test.h').write_text(fdop)
 header = a.musl / 'src/internal/_pouch_process.h'
 (a.output / '_pouch_process.h').write_bytes(header.read_bytes())
 fs_header = a.musl / 'src/internal/_pouch_fs.h'
 (a.output / '_pouch_fs.h').write_bytes(fs_header.read_bytes())
-inputs = [source, search, header, fs_header, a.musl / 'src/process/fdop.h', r / 'tools/host-tests/pouch-spawn-order.c', Path(__file__)]
+inputs = [source, search, *setters.values(), header, fs_header, a.musl / 'src/process/fdop.h', r / 'tools/host-tests/pouch-spawn-order.c', Path(__file__)]
 (a.output / 'inputs.json').write_text(json.dumps({str(x): hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}, indent=2)+'\n')
 for opt in ['0', '2']:
     exe = a.output.resolve() / ('test-O' + opt)
-    cmd = [a.cc, *sdk_flags, '-std=c11', '-D_DARWIN_C_SOURCE', '-g', '-O'+opt, '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror', '-I'+str(a.output.resolve()), str(r/'tools/host-tests/pouch-spawn-order.c'), '-o', str(exe)]
+    cmd = [a.cc, *sdk_flags, '-std=c11', '-D_DARWIN_C_SOURCE', '-D_DEFAULT_SOURCE', '-g', '-O'+opt, '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror', '-I'+str(a.output.resolve()), str(r/'tools/host-tests/pouch-spawn-order.c'), '-o', str(exe)]
     (a.output / ('compile-O'+opt+'.json')).write_text(json.dumps(cmd)+'\n')
     build = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     (a.output / ('compile-O'+opt+'.log')).write_text(build.stdout)

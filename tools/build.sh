@@ -33,9 +33,9 @@
 # CACHING / STALENESS — the two footguns that bite sessions:
 # ----------------------------------------------------------------------------
 # 1. The pouch SYSROOT (musl libc) is CACHED. `kernel`/`all` REUSE build/sysroot
-#    if present -- EXCEPT this script now AUTO-REBUILDS it when any pouch patch
-#    is newer than the built libc.a (see sysroot_is_stale). So editing a
-#    usr/lib/pouch/patches/*.patch and running `all` rebuilds the libc + every
+#    if present -- EXCEPT this script AUTO-REBUILDS it when it was built from
+#    something else than this tree's sources, series and recipes (see
+#    sysroot_is_stale). So editing a usr/lib/pouch/patches/*.patch and running `all` rebuilds the libc + every
 #    pouch consumer (stratumd) in lockstep. (Before this check, a patched ABI
 #    silently linked against a STALE libc -- e.g. the A-2a t_stat 72->80 growth
 #    overflowing stratumd's stale 72-byte buffer.) To FORCE it: `clean` then
@@ -66,6 +66,31 @@
 #   --verbose        Verbose CMake/Cargo output.
 
 set -euo pipefail
+
+# What the caller's shell keeps for other builds would be in this one and in no record of it: configure, cmake, make,
+# cargo, go and clang each read some of these by themselves, and RUSTFLAGS takes the place of usr/.cargo/config.toml,
+# linker script and hardening included. What this script is to be told has a name of its own (LLVM_PREFIX, POUCH_CC,
+# WEBKIT_CMAKE_ARGS and the rest). A compiler launcher and a number of jobs change no program and stay.
+shed_environment() {
+    local v gone=""
+    for v in $(compgen -e); do
+        case "$v" in
+            TQ_EXTRA_CFLAGS|CMAKE_BUILD_PARALLEL_LEVEL|CMAKE_*_COMPILER_LAUNCHER|CARGO_BUILD_JOBS|CARGO_BUILD_RUSTC_WRAPPER) continue ;;
+            CC|CXX|CPP|LD|AR|AS|NM|RANLIB|STRIP|OBJCOPY|OBJDUMP|READELF|OBJC|OBJCXX|CROSS_COMPILE) ;;
+            CC_*|CXX_*|AR_*|*_FOR_BUILD|HOST_CC|HOST_CXX|TARGET_CC|TARGET_CXX) ;;
+            *FLAGS|CFLAGS_*|CXXFLAGS_*|LIBS|LDLIBS|LIBCC|MAKEOVERRIDES|DESTDIR|CONFIG_SITE) ;;
+            CPATH|*_INCLUDE_PATH|LIBRARY_PATH|COMPILER_PATH|GCC_EXEC_PREFIX|CCC_*|POUCH_SYSROOT) ;;
+            CMAKE_*|PKG_CONFIG|PKG_CONFIG_*) ;;
+            RUSTC|CARGO_BUILD_*|CARGO_TARGET_*|CARGO_PROFILE_*) ;;
+            GOROOT|GOOS|GOARCH|GOARM64|GOEXPERIMENT|GOWORK|GO111MODULE|CGO_*) ;;
+            *) continue ;;
+        esac
+        [[ -z "${!v}" ]] || gone+=" $v"
+        unset "$v"
+    done
+    [[ -z "$gone" ]] || echo "==> set in the environment and not used, this build takes no tools, flags or search paths from there:$gone" >&2
+}
+shed_environment
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$REPO_ROOT/build"
@@ -326,9 +351,69 @@ disk_floor_check() {
     exit 1
 }
 
+# One sum over the files under PATHS (named from the tree's root): their names and their
+# bytes, in the same order on every machine. A document is no input.
+files_sum() {
+    ( cd "$REPO_ROOT" && find "$@" -type f ! -name '*.md' ! -name '*.pyc' ! -name .DS_Store | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256 ) \
+        | shasum -a 256 | cut -c1-64
+}
+
+# The recipes NAMED, as this file has them, without their comments, and every setting at the
+# top of this file that they name: what a thing was made by, for a comparison. Read as text,
+# never by `declare -f`, which every bash prints in its own way.
+recipe_text() {
+    local script="$REPO_ROOT/tools/build.sh"
+    awk -v want="$*" '
+        FNR == 1 { pass++ }
+        /^[[:space:]]*#/ { next }
+        pass == 1 && /^[a-z_0-9]+\(\) \{$/ { name = $1; sub(/\(\)$/, "", name); on = index(" " want " ", " " name " ") > 0; n += on }
+        pass == 1 && on { print; line = $0; gsub(/[^A-Za-z0-9_]+/, " ", line); m = split(line, word, " "); for (i = 1; i <= m; i++) named[word[i]] = 1 }
+        pass == 1 && /^\}/ { on = 0 }
+        pass == 2 && /^[A-Z][A-Z0-9_]*=/ { name = $0; sub(/=.*/, "", name); on = (name in named); list = ($0 ~ /^[A-Z0-9_]*=\(/) }
+        pass == 2 && on { print }
+        pass == 2 && (!list || /\)[[:space:]]*$/) { on = 0 }
+        END { exit (n != split(want, all, " ")) }' "$script" "$script" \
+        || { echo "==> a recipe of these is not in $script: $*" >&2; return 1; }
+}
+
+# The compiler of the C library, the build host's own: what it says of itself, its directory
+# included, and its file. The file alone tells nothing where it is a small front of a shared library.
+host_compiler_sum() {
+    local clang="$LLVM_PREFIX/bin/clang" said
+    said="$("$clang" --version)" || return 1
+    { echo "$said"; shasum -a 256 < "$clang"; } | shasum -a 256 | cut -c1-64
+}
+
+# What the environment changes in the C library, and what it is set to now.
+sysroot_switches() {
+    if [[ "${POUCH_MALLOCNG_DIAG:-0}" == "1" ]]; then echo "POUCH_MALLOCNG_DIAG"; else echo none; fi
+}
+
+# What the sysroot is built from, and by what: libc.a by the host's compiler, libc.so by the fork's.
+sysroot_made_of() {
+    local source recipes host fork
+    source="$(files_sum third_party/musl third_party/compiler-rt third_party/libsodium third_party/mesa-gl-headers usr/lib/pouch)" \
+        && recipes="$(recipe_text apply_patch_exact build_sysroot build_compiler_rt build_libc_shared build_libsodium | shasum -a 256 | cut -c1-64)" \
+        && host="$(host_compiler_sum)" \
+        || { echo "==> pouch sysroot: what it is built from could not be read" >&2; return 1; }
+    fork="$(fork_compiler_sum)" || fork=none
+    echo "source $source"
+    echo "recipes $recipes"
+    echo "compilers $host $fork"
+    echo "switches $(sysroot_switches)"
+}
+
+# The C library's headers and those that lie beside them, summed when build_sysroot has put the
+# last one there: ports install their own later (zlib's, SDL's), and those are no part of it. The
+# system call headers are no library's: nothing that is installed in the sysroot includes one.
+sysroot_headers_sum() {
+    ( cd "$BUILD_DIR/sysroot/include" && find . -type f ! -path './thyla/*' ! -path './c++/*' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256 ) \
+        | shasum -a 256 | cut -c1-64
+}
+
 # sysroot_is_stale — true (0) iff the pouch POSIX sysroot must be rebuilt: it
-# is MISSING, or any boundary-line patch / the series file is NEWER than the
-# built libc.a (i.e. a pouch patch was edited since the last sysroot build).
+# is MISSING, or was built from something else than what this tree holds now
+# (sysroot_made_of: the sources, the boundary-line series and the recipes).
 #
 # This is the cache-invalidation that makes `all` (and any target that links
 # pouch code) TRUSTWORTHY. Without it, editing a pouch patch left `all` silently
@@ -357,20 +442,18 @@ sysroot_is_stale() {
     # The names its sources have in the image are an input too, and no file's date tells of them. The
     # directories they stand for are none: a clone of build/ in another tree has the same bytes.
     [[ "$(cat "$BUILD_DIR/sysroot/.source-names" 2>/dev/null)" == "${SOURCE_NAMES[*]##*=}" ]] || return 0
-    # Every in-tree SOURCE the sysroot is built from. `patches/` is the musl
-    # boundary-line series; `compiler-rt/` is the Thylacine arm of the builtins
-    # (W1u-b, #71) -- it was NOT watched when it landed, so a `build.sh all`
-    # happily reused a sysroot predating it and the change looked inert.
-    # A change to the RECIPE (this file) still needs an explicit
-    # `tools/build.sh sysroot`; watching build.sh would rebuild the sysroot on
-    # every unrelated edit. The durable backstop is the boot probe: a stale
-    # libclang_rt fails /pouch-hello's outline-atomics agreement check.
-    local d
-    for d in patches compiler-rt; do
-        if [[ -n "$(find "$REPO_ROOT/usr/lib/pouch/$d" -type f -newer "$libc" 2>/dev/null)" ]]; then
-            return 0
-        fi
-    done
+    # Everything in the tree that it is built from, by content. A file's date says nothing when the
+    # file came from another machine or an older commit, and nothing at all about a recipe.
+    # What cannot be read is no input that has stayed the same, though a missing record is empty too.
+    local made; made="$(sysroot_made_of)" || return 0
+    [[ -n "$made" && "$(cat "$BUILD_DIR/sysroot/.made-of" 2>/dev/null)" == "$made" ]] || return 0
+    [[ -s "$BUILD_DIR/sysroot/.headers" ]] || return 0
+    # The system call headers are copied, and nothing in the sysroot is built from them: a change
+    # in them is a copy, not a new C library with everything that is linked with it.
+    if ! diff -r "$REPO_ROOT/usr/lib/libt/include/thyla" "$BUILD_DIR/sysroot/include/thyla" > /dev/null 2>&1; then
+        rm -rf "$BUILD_DIR/sysroot/include/thyla"
+        cp -R "$REPO_ROOT/usr/lib/libt/include/thyla" "$BUILD_DIR/sysroot/include/" || return 0
+    fi
     return 1
 }
 
@@ -557,7 +640,12 @@ build_kernel() {
     # Boosty B-0: ICU + JavaScriptCore (-> /webkit/jsc in the pool). DEFAULT-OFF:
     # ~40 min cold on this host, and the source is a sibling sparse clone. Must
     # follow build_libcxx (it links libc++) and precede the pool fixture.
-    [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" ]] && build_jsc
+    if [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" ]]; then
+        build_jsc
+        webkit_stage_fits
+        # An engine paints text, and the library tests that stage the fonts too may not be asked for.
+        [[ ! -e "$BUILD_DIR/webkit/stage/pagepaint" ]] || build_font_runtime
+    fi
     # Boosty B-3: the browser libraries' compiled upstream tests and their data
     # (-> /var/icu_tests in the pool; ls-libs runs them). DEFAULT-OFF: ~200 MiB
     # staged and ~10 min of ICU on a cold build.
@@ -950,7 +1038,7 @@ EOF
     # build_rust_progs, staged into $pouch_progs like the pouch binaries). The
     # -f guard in the copy loop below stages nothing when build_rust_progs
     # self-skipped off the track-R box, so this entry is inert there.
-    local pouch_bins=( "pouch-hello" "pouch-hello-stdio" "pouch-hello-printf" "pouch-hello-malloc" "pouch-hello-mallocng-torture" "pouch-hello-threads" "pouch-hello-exitgroup" "pouch-hello-poll" "pouch-hello-getrandom" "pouch-hello-sockets" "pouch-hello-net" "pouch-hello-pair" "pouch-hello-dgram" "pouch-hello-stream" "pouch-hello-signals" "pouch-hello-sodium" "pouch-hello-argv" "pouch-hello-fault" "pouch-hello-pty" "pouch-hello-fopen" "pouch-hello-fd" "pouch-hello-links" "pouch-hello-times" "pouch-hello-tz" "pouch-hello-locks" "pouch-hello-fs" "pouch-hello-env" "pouch-hello-spawn" "pouch-hello-susp" "pouch-hello-reentry" "pouch-hello-identity" "pouch-hello-mem" "pouch-hello-guard" "pouch-hello-jitthunk" "pouch-hello-descriptor-ops" "pouch-hello-dup2-self" "pouch-hello-handle-query" "pouch-hello-spawn-actions" "pouch-hello-fdfull" "pouch-hello-dlopen" "pouch-hello-cxx" "sdl-probe" "sdl-audio-probe" "make" "r1hello" )
+    local pouch_bins=( "pouch-hello" "pouch-hello-stdio" "pouch-hello-printf" "pouch-hello-malloc" "pouch-hello-mallocng-torture" "pouch-hello-threads" "pouch-hello-cancel" "pouch-hello-exitgroup" "pouch-hello-poll" "pouch-hello-getrandom" "pouch-hello-sockets" "pouch-hello-net" "pouch-hello-pair" "pouch-hello-dgram" "pouch-hello-stream" "pouch-hello-signals" "pouch-hello-sodium" "pouch-hello-argv" "pouch-hello-fault" "pouch-hello-pty" "pouch-hello-fopen" "pouch-hello-fd" "pouch-hello-links" "pouch-hello-times" "pouch-hello-tz" "pouch-hello-locks" "pouch-hello-fs" "pouch-hello-env" "pouch-hello-spawn" "pouch-hello-susp" "pouch-hello-reentry" "pouch-hello-identity" "pouch-hello-mem" "pouch-hello-guard" "pouch-hello-jitthunk" "pouch-hello-descriptor-ops" "pouch-hello-dup2-self" "pouch-hello-handle-query" "pouch-hello-spawn-actions" "pouch-hello-fdfull" "pouch-hello-dlopen" "pouch-hello-cxx" "sdl-probe" "sdl-audio-probe" "make" "r1hello" )
     local pouch_progs="$BUILD_DIR/pouch/progs"
     # DX-2 (Cryptid): dosbox-x (17.6 MB) is DEFAULT-ON (operator direction
     # 2026-09-03; mirrors build_go_goroot's opt-out). THYLACINE_BAKE_DOSBOX=0
@@ -2931,6 +3019,9 @@ build_sysroot() {
         exit 1
     fi
 
+    # Asked before anything is read: a file that changes meanwhile makes the result another tree's.
+    local made; made="$(sysroot_made_of)" || exit 1
+
     echo "==> pouch sysroot: $sysroot"
 
     # 1. fresh working copy — third_party/musl/ stays pristine.
@@ -3154,6 +3245,9 @@ build_sysroot() {
     echo "    headers   $(find "$sysroot/include" -name '*.h' | wc -l | tr -d ' ') files"
     echo "    seam      syscall table retargeted to the Thylacine ABI"
     printf '%s\n' "${SOURCE_NAMES[*]##*=}" > "$sysroot/.source-names"
+    printf '%s\n' "$made" > "$sysroot/.made-of"
+    local headers; headers="$(sysroot_headers_sum)" || { echo "==> pouch sysroot: its headers could not be read" >&2; exit 1; }
+    printf '%s\n' "$headers" > "$sysroot/.headers"
     # Completion sentinel, LAST: the rm -rf at step 1 removed it, so its
     # presence certifies every install step above ran to the end.
     touch "$sysroot/.complete"
@@ -3967,12 +4061,15 @@ pool_data_stage() {
                     [[ "${THYLACINE_BAKE_DOSBOX:-1}" == "1" && "${THYLACINE_BAKE_TOMBRAIDER:-1}" == "1" && -f "$d/TOMB.EXE" ]] ;;
         webkit)     d="$BUILD_DIR/webkit/stage"
                     [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$d/jsc" ]] ;;
+        fonts)      d="$BUILD_DIR/pouch/fonts/stage"    # fontconfig's runtime and faces, for its two users
+                    [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" || ( "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$BUILD_DIR/webkit/stage/pagepaint" ) ]] \
+                        && [[ -x "$d/usr/bin/fc-match" ]] ;;
         vivarium)   d="$BUILD_DIR/vivarium"    # test containers, for the boot probes and the gates
                     [[ "$first_start" != ON && -d "$d/probe/rootfs" ]] ;;
         *)          echo "pool_data_stage: unknown chunk $1" >&2; return 2 ;;
     esac && echo "$d"
 }
-POOL_DATA_CHUNKS="quake duke3d tombraider webkit vivarium"
+POOL_DATA_CHUNKS="quake duke3d tombraider webkit fonts vivarium"
 
 # disk_of <path in the guest's tree>: which of the two disks a bake writes it to: the system's, which nobody
 # writes to again, or the pool, which is the person's (docs/SYSTEM-DISK-DESIGN.md 2). Both have the directories
@@ -5180,7 +5277,7 @@ build $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknow
         || { echo "==> populate pool: ca-certificates.crt readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     echo "==> populate pool: /etc/ssl/certs/ca-certificates.crt baked + readback-verified ($(grep -c 'BEGIN CERTIFICATE' "$cabundle_src" | tr -d ' ') roots, NET-DESIGN s9)"
 
-    # --- B-3g: fontconfig's runtime, staged with the library tests
+    # --- B-3g: fontconfig's runtime, for the library tests and the engine
     # (stage_font_runtime): /etc/fonts, /usr/share/fontconfig,
     # /usr/share/xml/fontconfig, its tools in /usr/bin, and /lib/font. Here,
     # after the blocks that make /etc and /lib with single-level mkdirs that
@@ -5188,13 +5285,14 @@ build $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknow
     # /var/cache/fontconfig: there is no system font cache
     # (dec-2026-10-21-no-system-font-cache), so a user's lookups cache in
     # their own home. Read-only SYSTEM masters, like /var/lib_tests. ---
-    if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$libt_stage/usr/bin/fc-match" ]]; then
+    if pool_data_stage fonts > /dev/null; then
+        local font_stage="$BUILD_DIR/pouch/fonts/stage"
         for d in /usr /usr/share /usr/share/xml; do
             on_disk mkdir "$d" \
                 || { echo "==> populate pool: mkdir $d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         done
         for d in etc/fonts usr/share/fontconfig usr/share/xml/fontconfig usr/bin lib/font; do
-            pool_put "$libt_stage/$d" "/$d" \
+            pool_put "$font_stage/$d" "/$d" \
                 || { echo "==> populate pool: put /$d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         done
         on_disk sync \
@@ -5202,15 +5300,15 @@ build $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknow
         # Every conf.d link reads back as the link that was staged: one put as
         # a file, or with another target, would load nothing from conf.avail.
         local fcl fcn=0
-        for fcl in "$libt_stage/etc/fonts/conf.d"/*.conf; do
+        for fcl in "$font_stage/etc/fonts/conf.d"/*.conf; do
             [[ -L "$fcl" ]] || continue
             [[ "$(on_disk readlink "/etc/fonts/conf.d/${fcl##*/}")" == "$(readlink "$fcl")" ]] \
                 || { echo "==> populate pool: /etc/fonts/conf.d/${fcl##*/} readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
             fcn=$((fcn + 1))
         done
         (( fcn > 0 )) \
-            || { echo "==> populate pool: $libt_stage/etc/fonts/conf.d holds no links to read back" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        echo "==> populate pool: fontconfig baked (/etc/fonts, $fcn conf.d links readback-verified; /usr/share/fontconfig; /usr/bin/fc-*; /lib/font, $(find "$libt_stage/lib/font" -name '*.ttf' | wc -l | tr -d ' ') faces)"
+            || { echo "==> populate pool: $font_stage/etc/fonts/conf.d holds no links to read back" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+        echo "==> populate pool: fontconfig baked (/etc/fonts, $fcn conf.d links readback-verified; /usr/share/fontconfig; /usr/bin/fc-*; /lib/font, $(find "$font_stage/lib/font" -name '*.ttf' | wc -l | tr -d ' ') faces)"
     fi
 
     # --- #101: VERIFY THE ARTIFACT, NOT THE INTENT --------------------------
@@ -5317,6 +5415,16 @@ DBXCONF /lib/dosbox-x/dosbox-x.conf"
 WEBKIT /webkit/jsc
 SUNSPIDER /webkit/sunspider/run.js"
     fi
+    if [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$vp_webkit/pagepaint" ]]; then
+        bake_want="$bake_want
+PAGEPAINT /webkit/pagepaint
+PAGETEST /webkit/tests/page.html
+PAGELOOP /webkit/tests/loop.html
+PAGEREACH /webkit/tests/reach.html
+PAGEKEEP /webkit/tests/keep.html
+PAGEWORK /webkit/tests/keepworker.js
+PAGEHOLD /webkit/tests/hold.html"
+    fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/var/icu_tests/bin/intltest" ]]; then
         bake_want="$bake_want
 ICUTEST /var/icu_tests/bin/intltest
@@ -5349,7 +5457,7 @@ CURLTESTS /var/lib_tests/curl.manifest
 CURLTOOL /var/lib_tests/bin/curl
 CURLEMBED /var/lib_tests/bin/curl-embed"
     fi
-    if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/usr/bin/fc-match" ]]; then
+    if pool_data_stage fonts > /dev/null; then
         bake_want="$bake_want
 FCCONF /etc/fonts/fonts.conf
 FCAVAIL /usr/share/fontconfig/conf.avail/60-latin.conf
@@ -5684,7 +5792,7 @@ build_pouch_progs() {
     rm -f "$progs_out"/pouch-hello*.o "$progs_out"/pouch-hello*
 
     local prog
-    for prog in pouch-hello pouch-hello-stdio pouch-hello-printf pouch-hello-malloc pouch-hello-mallocng-torture pouch-hello-threads pouch-hello-exitgroup pouch-hello-poll pouch-hello-getrandom pouch-hello-sockets pouch-hello-net pouch-hello-pair pouch-hello-dgram pouch-hello-stream pouch-hello-signals pouch-hello-sodium pouch-hello-argv pouch-hello-fault pouch-hello-pty pouch-hello-fopen pouch-hello-fd pouch-hello-links pouch-hello-times pouch-hello-tz pouch-hello-locks pouch-hello-fs pouch-hello-env pouch-hello-spawn pouch-hello-susp pouch-hello-reentry pouch-hello-identity pouch-hello-mem pouch-hello-guard pouch-hello-jitthunk pouch-hello-descriptor-ops pouch-hello-dup2-self pouch-hello-handle-query pouch-hello-spawn-actions pouch-hello-fdfull; do
+    for prog in pouch-hello pouch-hello-stdio pouch-hello-printf pouch-hello-malloc pouch-hello-mallocng-torture pouch-hello-threads pouch-hello-cancel pouch-hello-exitgroup pouch-hello-poll pouch-hello-getrandom pouch-hello-sockets pouch-hello-net pouch-hello-pair pouch-hello-dgram pouch-hello-stream pouch-hello-signals pouch-hello-sodium pouch-hello-argv pouch-hello-fault pouch-hello-pty pouch-hello-fopen pouch-hello-fd pouch-hello-links pouch-hello-times pouch-hello-tz pouch-hello-locks pouch-hello-fs pouch-hello-env pouch-hello-spawn pouch-hello-susp pouch-hello-reentry pouch-hello-identity pouch-hello-mem pouch-hello-guard pouch-hello-jitthunk pouch-hello-descriptor-ops pouch-hello-dup2-self pouch-hello-handle-query pouch-hello-spawn-actions pouch-hello-fdfull; do
         echo "==> pouch prog: $prog"
         # 1. compile (clang). -nostdinc + -isystem: pouch owns the include
         #    path. -fno-pie: non-PIC codegen for a fixed-address ET_EXEC.
@@ -6835,7 +6943,7 @@ build_dosbox_x() {
         return 0
     fi
     if [[ ! -f "$sysroot/lib/libSDL2.a" ]]; then build_sdl2; fi
-    if [[ ! -f "$sysroot/lib/libc++.a" ]]; then build_libcxx; fi
+    need_cxx_sysroot
     if [[ ! -f "$sysroot/lib/libz.a" ]]; then build_zlib; fi
 
     # Staleness: reuse when the binary is newer than the tree + port + extractor
@@ -7327,6 +7435,55 @@ build_gnumake() {
     ledger "make (GNU make 4.4.1): BUILT"
 }
 
+# The compiler that everything linked with libc++ is built with: its bytes, because one that
+# was built again from another source has the same name and version. Fails without one.
+fork_compiler_sum() {
+    local bin="${LLVMFORK:-$HOME/projects/llvm-thylacine}/build/bin"
+    local cc="${POUCH_CC:-$bin/clang}" cxx="${POUCH_CXX:-$bin/clang++}"
+    [[ -f "$cc" && -f "$cxx" ]] || return 1
+    if [[ "$cc" -ef "$cxx" ]]; then shasum -a 256 < "$cxx" | cut -c1-64; return; fi
+    { shasum -a 256 < "$cc" && shasum -a 256 < "$cxx"; } | shasum -a 256 | cut -c1-64
+}
+
+# What the C++ runtime takes from the LLVM fork. No part of it is in the compiler.
+RUNTIME_SOURCES=( libcxx libcxxabi libunwind libc runtimes cmake llvm/cmake )
+
+# Those files as they lie in the fork, committed or not: each one's mode, sum and name.
+runtime_sources_sum() {
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}" idx index files rc=0
+    idx="$(mktemp -d "${TMPDIR:-/tmp}/runtime-sources.XXXXXX")" || return 1
+    { index="$(git -C "$fork" rev-parse --git-path index)" \
+        && ( cd "$fork" && cp "$index" "$idx/index" ) \
+        && GIT_INDEX_FILE="$idx/index" git -C "$fork" add -A -- "${RUNTIME_SOURCES[@]}" \
+        && files="$(GIT_INDEX_FILE="$idx/index" git -C "$fork" ls-files -s -- "${RUNTIME_SOURCES[@]}")"; } || rc=1
+    rm -rf "$idx"
+    (( rc == 0 )) || { echo "==> the C++ runtime's sources in $fork could not be read" >&2; return 1; }
+    shasum -a 256 <<< "$files" | cut -c1-64
+}
+
+# What the C++ runtime in the sysroot is built by. The sysroot itself is no part of it: a new
+# one has no runtime.
+libcxx_made_of() {
+    local recipe sources compiler; recipe="$(recipe_text build_libcxx | shasum -a 256 | cut -c1-64)" || return 1
+    sources="$(runtime_sources_sum)" && compiler="$(fork_compiler_sum)" || return 1
+    echo "recipe $recipe"
+    echo "sources $sources"
+    echo "compiler $compiler"
+}
+
+libcxx_is_stale() {
+    local sysroot="$BUILD_DIR/sysroot" made
+    [[ -f "$sysroot/lib/libc++.a" && -f "$sysroot/include/c++/v1/__config_site" ]] || return 0
+    made="$(libcxx_made_of)" && [[ -n "$made" ]] || return 0
+    [[ "$(cat "$sysroot/.libcxx-made-of" 2>/dev/null)" != "$made" ]]
+}
+
+# The C library and the C++ runtime of this tree and this compiler are in the sysroot, whatever
+# was there before: for everything that is linked with them.
+need_cxx_sysroot() {
+    if sysroot_is_stale || libcxx_is_stale; then build_libcxx; fi
+}
+
 build_libcxx() {
     # Clade CL-2 (docs/LLVM-DESIGN.md) -- the C++ runtime: libunwind + libc++abi
     # + libc++, static, cross-built for aarch64-thylacine against the pouch sysroot
@@ -7392,19 +7549,10 @@ build_libcxx() {
         build_sysroot
     fi
 
-    # Reuse the installed runtime when libc++.a is newer than the fork's libc++
-    # tree marker + this build.sh (a recipe/config change forces a rebuild).
-    local need_runtime=1
-    if [[ -f "$sysroot/lib/libc++.a" && -f "$sysroot/include/c++/v1/__config_site" ]]; then
-        if [[ "$sysroot/lib/libc++.a" -nt "$fork/libcxx/CMakeLists.txt" \
-              && "$sysroot/lib/libc++.a" -nt "$fork/libcxxabi/CMakeLists.txt" \
-              && "$sysroot/lib/libc++.a" -nt "$fork/libunwind/CMakeLists.txt" \
-              && "$sysroot/lib/libc++.a" -nt "${BASH_SOURCE[0]}" ]]; then
-            # F3: key freshness on ALL three runtime trees (a fork edit touching
-            # only libcxxabi/libunwind must still force a rebuild, not ship stale).
-            need_runtime=0
-            ledger "libcxx (libunwind+libc++abi+libc++): REUSED (cached + up-to-date)"
-        fi
+    local need_runtime=1 made; made="$(libcxx_made_of)" || exit 1
+    if ! libcxx_is_stale; then
+        need_runtime=0
+        ledger "libcxx (libunwind+libc++abi+libc++): REUSED (cached + up-to-date)"
     fi
 
     if [[ "$need_runtime" -eq 1 ]]; then
@@ -7413,12 +7561,9 @@ build_libcxx() {
         # _GNU_SOURCE stays explicit -- the target auto-defines it only for C++,
         # and libunwind/libc++abi have C/ASM TUs that need the musl POSIX surface.
         local cflags="${SOURCE_NAMES[*]} -march=armv8-a -moutline-atomics -fno-pic -nostdlibinc -isystem $sysroot/include -D_GNU_SOURCE=1"
-        # (Re)configure when the CMake cache is absent OR this build.sh is newer
-        # than the cache -- so a CMake-flag change in THIS recipe actually takes
-        # effect (a stale cache would silently ignore it). Otherwise ninja is
-        # incremental over the existing cache. The reconfigure is paid once per
-        # build.sh edit, then the need_runtime reuse gate above skips it.
-        if [[ ! -f "$bdir/CMakeCache.txt" || "${BASH_SOURCE[0]}" -nt "$bdir/CMakeCache.txt" ]]; then
+        # Configured afresh when it was configured by another recipe or for another
+        # compiler: a CMake cache keeps the flags it has, whatever is said later.
+        if [[ ! -f "$bdir/CMakeCache.txt" || "$(cat "$bdir/.made-of" 2>/dev/null)" != "$made" ]]; then
             rm -rf "$bdir"
             local cmake_args=(
                 -G Ninja -S "$fork/runtimes" -B "$bdir"
@@ -7459,6 +7604,7 @@ build_libcxx() {
                 -DLIBUNWIND_INCLUDE_TESTS=OFF
             )
             cmake "${cmake_args[@]}" >/dev/null
+            printf '%s\n' "$made" > "$bdir/.made-of"
         fi
         ninja -C "$bdir" install-unwind install-cxxabi install-cxx >/dev/null
 
@@ -7503,6 +7649,7 @@ build_libcxx() {
         # tripwire that pinned its inertness retires with it (LLVM-DESIGN 16.15).
         cp "$bdir/install/lib/libc++.a" "$sysroot/lib/libc++.a.tmp"
         mv "$sysroot/lib/libc++.a.tmp" "$sysroot/lib/libc++.a"
+        printf '%s\n' "$made" > "$sysroot/.libcxx-made-of"
         ledger "libcxx (libunwind+libc++abi+libc++): BUILT"
     fi
 
@@ -7560,7 +7707,7 @@ build_libcxx() {
 # `tools/forage.sh webkit` gathers both. Everything lands under build/pouch/ ON
 # PURPOSE: a sysroot rebuild wipes it, and a static binary linked against the old
 # libc.a is exactly what must not survive one.
-WEBKIT_PIN="5220e80b97a253c60ed899361654142ab5021998"   # tag webkitgtk-2.54.0
+WEBKIT_PIN="57bd049a46a7b7259b5c6af5acc9d4ac8322b752"   # tag webkitgtk-2.54.6
 ICU_VER="78.3"
 ICU_TGZ="icu4c-78.3-sources.tgz"
 ICU_SHA256="3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0"
@@ -7632,6 +7779,7 @@ OPENSSL_OPTIONS=( linux-aarch64 no-shared no-module no-dso no-async no-afalgeng 
 # options, because no recipe asks for it: the recording stands with and without.
 OPENSSL_DEFINES=( -DOPENSSL_USE_IPV6=0 )
 
+
 # --- Boosty B-3l: libpsl (which names may not hold a cookie) and curl. Pins
 # mirror [cache.libpsl] and [cache.curl]. ---
 PSL_VER="0.23.3"
@@ -7658,6 +7806,14 @@ webkit_jobs() {
     mem_gib="$(( $(sysctl -n hw.memsize 2>/dev/null || echo 8589934592) / 1073741824 ))"
     j=$(( mem_gib * 5 / 8 )); (( j > ncpu )) && j="$ncpu"; (( j < 2 )) && j=2
     echo "$j"
+}
+
+# The machine that builds, for a configure that is told --host. Told no --build, autoconf finds out
+# whether it crosses by starting the first program it links. An ARM Linux does start one of
+# Thylacine's: its system calls mean something else there, the one that ends it too, and
+# configure waits for it for ever. (The OS version is left out: it is no input of a library.)
+build_machine() {
+    "$LLVM_PREFIX/bin/clang" -dumpmachine | sed 's/darwin.*/darwin/'
 }
 
 build_icu() {
@@ -7690,7 +7846,7 @@ build_icu() {
         echo "==> icu: $ICU_TGZ sha256 mismatch (got $have, want $ICU_SHA256)" >&2
         exit 1
     fi
-    [[ -f "$sysroot/lib/libc++.a" ]] || build_libcxx
+    need_cxx_sysroot
 
     # U_HAVE_MMAP=0: a data file ICU opens by path (the tests' packages; none of
     # the common data, which libicudata.a carries) is read into memory, not
@@ -7699,14 +7855,15 @@ build_icu() {
     local tflags="${SOURCE_NAMES[*]} --target=aarch64-thylacine -march=armv8-a -moutline-atomics"
     local cflags="-O2 -fPIC -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include"
     local cxxflags="-O2 -fPIC -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include/c++/v1 -isystem $sysroot/include"
-    local cfgargs=( --host=aarch64-unknown-linux-musl --with-cross-build="$host"
+    local cfgargs=( --build="$(build_machine)" --host=aarch64-unknown-linux-musl --with-cross-build="$host"
           --disable-shared --enable-static --with-data-packaging=static --enable-tests
           --disable-samples --disable-extras --disable-icuio --disable-layoutex
           --disable-dyload --prefix=/ )
     # The reuse test compares the flags too: a stage built under other flags is
     # not up to date because its files are newer than their inputs.
     local stamp="$stage/.thylacine-config"
-    local want_stamp="$tflags | $cflags | $cxxflags | ${cfgargs[*]}"
+    local recipe; recipe="$(recipe_sum_cxx build_icu)" || exit 1
+    local want_stamp="$recipe | $tflags | $cflags | $cxxflags | ${cfgargs[*]}"
 
     if [[ -f "$stage/lib/libicuuc.a" && -f "$stage/lib/libicui18n.a" && -f "$stage/lib/libicudata.a" \
           && ! "$sysroot/lib/libc++.a" -nt "$stage/lib/libicuuc.a" \
@@ -7788,7 +7945,7 @@ cmake_lib() {
         [[ "$have" == "${x#*=}" ]] \
             || { echo "==> $name: ${x%%=*} sha256 mismatch (got $have, want ${x#*=})" >&2; exit 1; }
     done
-    [[ -f "$sysroot/lib/libc++.a" ]] || build_libcxx
+    need_cxx_sysroot
 
     # The patches by content: an edited patch rebuilds even when its name stays.
     local patch_sums=""
@@ -7804,7 +7961,8 @@ cmake_lib() {
         fi
     done
     local -a common=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON )
-    local want_stamp="$sha | $patch_sums | ${extras[*]-} | $dep_sums| ${common[*]} | $*"
+    local recipe; recipe="$(recipe_sum_cxx cmake_lib "${FUNCNAME[1]}")" || exit 1
+    local want_stamp="$sha | $patch_sums | ${extras[*]-} | $dep_sums| $recipe | ${common[*]} | $*"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" \
           && ! "$sysroot/lib/libc.a" -nt "$stamp" && ! "$sysroot/lib/libc++.a" -nt "$stamp" \
@@ -7958,7 +8116,7 @@ meson_lib() {
     local have; have="$(shasum -a 256 "$file" | awk '{print $1}')"
     [[ "$have" == "$sha" ]] \
         || { echo "==> $name: $tarball sha256 mismatch (got $have, want $sha)" >&2; exit 1; }
-    [[ -f "$sysroot/lib/libc++.a" ]] || build_libcxx
+    need_cxx_sysroot
     local meson; meson="$(meson_tool)" || exit 1
     local pkgconf; pkgconf="$(command -v pkg-config)" \
         || { echo "==> $name: this host has no pkg-config (brew install pkgconf)" >&2; exit 1; }
@@ -8009,7 +8167,8 @@ endian = 'little'
     dep_sums="$(for d in "${pcdirs[@]}"; do find "$d" "$d/.." -maxdepth 1 -type f \( -name '*.pc' -o -name '*.a' \); done \
                 | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')"
     cross_sum="$(printf '%s' "$cross" | shasum -a 256 | awk '{print $1}')"
-    local want_stamp="$sha | $patch_sums | meson $MESON_VER | cross $cross_sum | deps $dep_sums | ${prefix:+prefix $prefix | }$*"
+    local recipe; recipe="$(recipe_sum_cxx meson_tool meson_lib "${FUNCNAME[1]}")" || exit 1
+    local want_stamp="$sha | $patch_sums | meson $MESON_VER | $recipe | cross $cross_sum | deps $dep_sums | ${prefix:+prefix $prefix | }$*"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" ]]; then
         ledger "$name: REUSED (cached + up-to-date)"
@@ -8182,14 +8341,15 @@ build_sqlite() {
     [[ "$have" == "$SQLITE_SHA256" ]] \
         || { echo "==> $name: $SQLITE_ZIP sha256 mismatch (got $have, want $SQLITE_SHA256)" >&2; exit 1; }
 
-    local -a common=( --host=aarch64-unknown-linux-musl --disable-tcl --disable-readline --disable-shared --disable-rpath )
+    local -a common=( --build="$(build_machine)" --host=aarch64-unknown-linux-musl --disable-tcl --disable-readline --disable-shared --disable-rpath )
     local test_opts="-DSQLITE_MAX_MMAP_SIZE=0"
     local lib_opts="-DSQLITE_DEFAULT_LOCKING_MODE=1 -DSQLITE_MAX_MMAP_SIZE=0"
     local cflags="-O2 -fPIC" ldflags="-static"
     # Every input by content: the pin, the port's test, the compiler wrapper,
     # and the archives linked.
     local in_sums; in_sums="$(shasum -a 256 "$modes" "$cc" "$sysroot/lib/libc.a" "$sysroot/lib/libz.a" | awk '{print $1}' | tr '\n' ' ')"
-    local want_stamp="$SQLITE_SHA256 | $in_sums| ${common[*]} | $cflags | $ldflags | build $test_opts | lib --disable-load-extension $lib_opts"
+    local recipe; recipe="$(recipe_sum build_sqlite)" || exit 1
+    local want_stamp="$SQLITE_SHA256 | $in_sums$recipe | ${common[*]} | $cflags | $ldflags | build $test_opts | lib --disable-load-extension $lib_opts"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
         ledger "$name: REUSED (cached + up-to-date)"
@@ -8268,7 +8428,8 @@ build_openssl() {
     # Every input by content: the pin, the patches, the recording (it names the
     # programs to link), the linking tool, the compiler wrapper, and libc.
     local in_sums; in_sums="$(shasum -a 256 "${patches[@]}" "$rec/recording.json" "$onebin" "$cc" "$sysroot/lib/libc.a" | awk '{print $1}' | tr '\n' ' ')"
-    local want_stamp="$OPENSSL_SHA256 | $in_sums| ${OPENSSL_OPTIONS[*]} ${OPENSSL_DEFINES[*]}"
+    local recipe; recipe="$(recipe_sum build_openssl)" || exit 1
+    local want_stamp="$OPENSSL_SHA256 | $in_sums$recipe | ${OPENSSL_OPTIONS[*]} ${OPENSSL_DEFINES[*]}"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
         ledger "$name: REUSED (cached + up-to-date)"
@@ -8328,10 +8489,20 @@ need_source() {
         || { echo "==> $name: $2 sha256 mismatch (got $have, want $3)" >&2; exit 1; }
 }
 
-# One sum of a recipe's own text and of every header it compiles against, for its stamp.
+# The recipes NAMED, the compiler and the sysroot's headers, for the stamp of a library's stage:
+# with another of these the same source gives another library. The headers as build_sysroot summed
+# them, not as they lie there now: a port that installs its own beside them later (zlib) would have
+# every library that was built before it built again. Who links libz.a has its bytes in the stamp.
 recipe_sum() {
-    { declare -f "$1"; find "$BUILD_DIR/sysroot/include" -type f | LC_ALL=C sort | xargs shasum -a 256; } \
-        | shasum -a 256 | cut -c1-64
+    { recipe_text "$@" && fork_compiler_sum && grep -s . "$BUILD_DIR/sysroot/.headers"; } | shasum -a 256 | cut -c1-64 \
+        || { echo "==> what $* works with could not be read" >&2; return 1; }
+}
+
+# The same for a recipe that has a C++ compiler: the C++ runtime's headers are an input then.
+recipe_sum_cxx() {
+    local sum; sum="$(recipe_sum "$@")" || return 1
+    { echo "$sum" && grep -s . "$BUILD_DIR/sysroot/.libcxx-made-of"; } | shasum -a 256 | cut -c1-64 \
+        || { echo "==> $*: no C++ runtime in $BUILD_DIR/sysroot" >&2; return 1; }
 }
 
 # libpsl, for curl's cookies and WebKit's: the public suffix list compiled in.
@@ -8351,9 +8522,10 @@ build_libpsl() {
 
     local -a options=( --disable-shared --enable-static --with-pic --disable-runtime --enable-builtin )
     local in_sums; in_sums="$(shasum -a 256 "$cc" "$sysroot/lib/libc.a" | awk '{print $1}' | tr '\n' ' ')"
-    options+=( --host=aarch64-linux-musl --prefix=/usr CC="$cc" CFLAGS="-O2 -fPIC"
+    options+=( --build="$(build_machine)" --host=aarch64-linux-musl --prefix=/usr CC="$cc" CFLAGS="-O2 -fPIC"
         AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" )
-    local want_stamp="$PSL_SHA256 | $in_sums$(recipe_sum build_libpsl) | ${options[*]}"
+    local recipe; recipe="$(recipe_sum build_libpsl)" || exit 1
+    local want_stamp="$PSL_SHA256 | $in_sums$recipe | ${options[*]}"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
         ledger "$name: REUSED (cached + up-to-date)"
@@ -8409,10 +8581,11 @@ build_curl() {
         "$ssl/lib/libssl.a" "$ssl/lib/libcrypto.a" | awk '{print $1}' | tr '\n' ' ')"
     # PKG_CONFIG=false: the build host's would name the build host's libraries.
     local -a found=( PKG_CONFIG=false ac_cv_func_eventfd=no ac_cv_func_accept4=no )
-    local -a options=( --host=aarch64-linux-musl --prefix=/usr "${CURL_OPTIONS[@]}"
+    local -a options=( --build="$(build_machine)" --host=aarch64-linux-musl --prefix=/usr "${CURL_OPTIONS[@]}"
         --with-openssl="$ssl" --with-zlib="$sysroot" --with-libpsl="$psl" CC="$cc" CFLAGS="-O2 -fPIC"
         AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" )
-    local want_stamp="$CURL_SHA256 | $in_sums$(recipe_sum build_curl) | ${found[*]} ${options[*]}"
+    local recipe; recipe="$(recipe_sum build_curl)" || exit 1
+    local want_stamp="$CURL_SHA256 | $in_sums$recipe | ${found[*]} ${options[*]}"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
         ledger "$name: REUSED (cached + up-to-date)"
@@ -8724,11 +8897,11 @@ lib_tests_muster() {
 # face's name table; Plex's only by reference). Writes fonts.count and
 # confd.count, which ls-libs.exp checks fc-list and fc-conflist against; each
 # set is derived from its sources and the stage must match it name for name,
-# so a stage that lost or gained an entry cannot agree with itself. Baked only
-# with the library tests, while they are its one consumer. ---
+# so a stage that lost or gained an entry cannot agree with itself. Baked with
+# the library tests and with the engine (pool_data_stage fonts). ---
 stage_font_runtime() {
     local fc="$BUILD_DIR/pouch/fontconfig/stage"
-    local out="$BUILD_DIR/pouch/lib-tests"
+    local out="$BUILD_DIR/pouch/fonts"
     local stage="$out/stage"
     local file="$BUILD_DIR/cache/$DEJAVU_TARBALL" dv="$BUILD_DIR/pouch/dejavu" have f
     local ttf="$dv/dejavu-fonts-ttf-$DEJAVU_VER/ttf"
@@ -8836,6 +9009,11 @@ PY
     ledger "fonts: fontconfig $FC_VER's config, $(ls "$stage/usr/bin" | wc -l | tr -d ' ') tools and $(cat "$out/fonts.count") faces STAGED ($n conf.d links)"
 }
 
+build_font_runtime() {
+    build_fontconfig
+    stage_font_runtime
+}
+
 # The tree the pin plus the patch series builds, applied IN ORDER in a scratch
 # index: the series is stacked, so a later patch may edit lines an earlier one
 # added, and no patch can be asked about alone. Prints the tree id, or the first
@@ -8885,101 +9063,44 @@ webkit_checkout_ok() {
     return 0
 }
 
-# SunSpider 1.0.2 (the fork's PerformanceTests, in the manifest's sparse cone) and
-# its driver, staged beside jsc so the bake carries /webkit/sunspider. 23 of its 26
+# SunSpider 1.0.2 (the fork's PerformanceTests, in the manifest's sparse cone),
+# staged with its driver beside jsc so the bake carries /webkit/sunspider. 23 of its 26
 # tests check their own result, so the benchmark is also a correctness run for
 # those (date-format-tofte, date-format-xparb and string-validate-input check
 # nothing).
 stage_jsc_bench() {
-    local wk="$1" stage="$2" port_dir="$3"
-    local src="$wk/PerformanceTests/SunSpider/tests/sunspider-1.0.2" n
+    local src="$1/PerformanceTests/SunSpider/tests/sunspider-1.0.2" stage="$2"
     [[ -f "$src/LIST" ]] || { echo "==> jsc: SunSpider 1.0.2 is not in the checkout ($src)" \
         "-- run 'tools/forage.sh webkit' (the manifest's sparse cone names it)" >&2; exit 1; }
     rm -rf "${stage:?}/sunspider"
     mkdir -p "$stage/sunspider"
     cp "$src/LIST" "$src"/*.js "$stage/sunspider/"
-    cp "$port_dir/sunspider-run.js" "$stage/sunspider/run.js"
-    n="$(grep -c . "$src/LIST")"
-    [[ "$(find "$stage/sunspider" -name '*.js' | wc -l | tr -d ' ')" == "$((n + 1))" ]] \
-        || { echo "==> jsc: the SunSpider stage does not hold LIST's $n tests plus run.js" >&2; exit 1; }
 }
 
-build_jsc() {
-    local sysroot="$BUILD_DIR/sysroot"
-    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
-    local wk="${WEBKITFORK:-$HOME/projects/webkit-thylacine}"
-    local port_dir="$REPO_ROOT/usr/ports/webkit"
-    local icu_stage="$BUILD_DIR/pouch/icu/stage"
-    local bdir="$BUILD_DIR/pouch/jsc"
-    local stage="$BUILD_DIR/webkit/stage"
-    local strip="$LLVM_PREFIX/bin/llvm-strip"
-    local readelf="$LLVM_PREFIX/bin/llvm-readelf"
-    local jobs; jobs="$(webkit_jobs)"
+# The driver is this tree's at every bake, also beside a program from another machine.
+stage_jsc_runner() {
+    local stage="$1" port_dir="$2" n
+    cp "$port_dir/sunspider-run.js" "$stage/sunspider/run.js" && n="$(grep -c . "$stage/sunspider/LIST")" \
+        && [[ "$(find "$stage/sunspider" -name '*.js' | wc -l | tr -d ' ')" == "$((n + 1))" ]] \
+        || { echo "==> jsc: $stage/sunspider does not hold the tests of its LIST plus run.js" >&2; exit 1; }
+}
 
-    if [[ ! -x "$fork/build/bin/clang++" ]]; then
-        echo "==> jsc: fork clang++ not found under $fork/build -- skipping (build the LLVM fork)"
-        return 0
-    fi
-    local why
-    if ! why="$(webkit_checkout_ok "$wk" "$port_dir")"; then
-        echo "==> jsc: WebKit source is not usable: $why" >&2
-        echo "    run 'tools/forage.sh webkit' (pin: [source.webkit]; recipe: usr/ports/webkit/README.md)" >&2
-        exit 1
-    fi
-    command -v unifdef >/dev/null 2>&1 \
-        || { echo "==> jsc: host 'unifdef' not found (the sparse clone has no ThirdParty/unifdef)" >&2; exit 1; }
-    build_icu
-    [[ -f "$icu_stage/lib/libicuuc.a" ]] || { echo "==> jsc: ICU stage absent -- skipping"; return 0; }
-
-    local out="$bdir/bin/jsc"
-    if [[ -f "$out" && -f "$stage/jsc" && -z "${WEBKIT_FORCE:-}" ]]; then
-        local stale
-        stale="$(find "$port_dir" "$REPO_ROOT/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
-                      "$REPO_ROOT/cmake/Platform/Thylacine.cmake" "$REPO_ROOT/usr/lib/thylajit" \
-                      -type f ! -name sunspider-run.js -newer "$out" -print -quit 2>/dev/null)"
-        if [[ -z "$stale" && ! "$sysroot/lib/libc.a" -nt "$out" && ! "$sysroot/lib/libc++.a" -nt "$out" \
-              && ! "$icu_stage/lib/libicuuc.a" -nt "$out" && ! "$wk/.git/HEAD" -nt "$out" \
-              && "$(cat "$bdir/.webkit-head" 2>/dev/null)" == "$(git -C "$wk" rev-parse HEAD)" ]]; then
-            stage_jsc_bench "$wk" "$stage" "$port_dir"
-            ledger "jsc (JavaScriptCore, every tier built and on): REUSED (cached + up-to-date)"
-            return 0
-        fi
-    fi
-
-    echo "==> building JavaScriptCore (WebKit $WEBKIT_PIN, PORT=JSCOnly, static, every tier built and on, -j$jobs)"
-    mkdir -p "$bdir" "$stage"
-    # A changed toolchain file or sysroot invalidates the cache wholesale; ninja's
-    # depfiles handle the rest (they track -isystem headers).
-    cmake -S "$wk" -B "$bdir" -G Ninja \
-        -DCMAKE_TOOLCHAIN_FILE="$REPO_ROOT/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
-        -DLLVMFORK="$fork/build" -DHOSTLLVM="$LLVM_PREFIX" \
-        -DTHYLACINE_SYSROOT="$sysroot" -DTHYLACINE_EXTRA_ROOTS="$icu_stage" \
-        -DTHYLACINE_EXTRA_INCLUDES="$REPO_ROOT/usr/lib/thylajit" \
-        -DICU_ROOT="$icu_stage" -DCMAKE_BUILD_TYPE=Release \
-        -DPORT=JSCOnly -DENABLE_STATIC_JSC=ON \
-        -DENABLE_JIT=ON -DENABLE_DFG_JIT=ON -DENABLE_FTL_JIT=ON -DENABLE_C_LOOP=OFF \
-        -DENABLE_WEBASSEMBLY_BBQJIT=ON -DENABLE_WEBASSEMBLY_OMGJIT=ON \
-        -DENABLE_WEBASSEMBLY=ON -DUSE_SYSTEM_MALLOC=ON \
-        -DENABLE_SAMPLING_PROFILER=OFF -DENABLE_REMOTE_INSPECTOR=OFF \
-        -DDEVELOPER_MODE=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_SYSTEM_UNIFDEF=ON \
-        > "$bdir/configure.log" 2>&1 \
-        || { echo "==> jsc: cmake configure failed -- see $bdir/configure.log" >&2; tail -20 "$bdir/configure.log" >&2; exit 1; }
-    rm -f "$out"   # libc.a is not a ninja input: force the relink
-    ninja -C "$bdir" -j"$jobs" jsc > "$bdir/build.log" 2>&1 \
-        || { echo "==> jsc: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
-
+# What every program that holds JavaScriptCore has to be, asked of the linked file with its
+# symbols (jsc, and the engine's program): ends the build with a message otherwise. NAME OUT.
+webkit_program_ok() {
+    local name="$1" out="$2"
     # The shape the platform requires (I-12 by construction): a static ET_EXEC,
     # no PT_DYNAMIC, and NO segment both writable and executable.
-    local ph; ph="$("$readelf" -lW "$out")"
+    local ph; ph="$("$LLVM_PREFIX/bin/llvm-readelf" -lW "$out")"
     grep -q 'Elf file type is EXEC' <<< "$ph" \
-        || { echo "==> jsc: not an ET_EXEC" >&2; exit 1; }
-    if grep -qE '^[[:space:]]*DYNAMIC[[:space:]]' <<< "$ph"; then echo "==> jsc: has PT_DYNAMIC" >&2; exit 1; fi
+        || { echo "==> $name: not an ET_EXEC" >&2; exit 1; }
+    if grep -qE '^[[:space:]]*DYNAMIC[[:space:]]' <<< "$ph"; then echo "==> $name: has PT_DYNAMIC" >&2; exit 1; fi
     # readelf prints the flags as three columns ("R E", "RW ", "RWE").
     if grep -qE '^[[:space:]]*LOAD[[:space:]].*[[:space:]][R ]WE[[:space:]]+0x' <<< "$ph"; then
-        echo "==> jsc: a LOAD segment is both writable and executable (I-12)" >&2; exit 1
+        echo "==> $name: a LOAD segment is both writable and executable (I-12)" >&2; exit 1
     fi
     [[ "$(grep -cE '^[[:space:]]*LOAD[[:space:]]' <<< "$ph")" -ge 2 ]] \
-        || { echo "==> jsc: readelf printed no LOAD segments -- the W+X check saw nothing" >&2; exit 1; }
+        || { echo "==> $name: readelf printed no LOAD segments -- the W+X check saw nothing" >&2; exit 1; }
     # A thread runs an ISB before it runs code written or patched on another CPU: where
     # it resumes the VM's code (patch 0004), where it takes a finished Wasm plan's stubs
     # (patch 0005), and where the FTL installs a compiler thread's code (upstream's).
@@ -8993,16 +9114,16 @@ build_jsc() {
         isbdis="$("$LLVM_PREFIX/bin/llvm-objdump" -d --no-show-raw-insn \
             --disassemble-symbols="$isbsym" "$out")"
         [[ "$(grep -cE '^[[:space:]]*[0-9a-f]+:' <<< "$isbdis")" -ge 8 ]] \
-            || { echo "==> jsc: no $isbname to disassemble -- the ISB check saw nothing" >&2; exit 1; }
+            || { echo "==> $name: no $isbname to disassemble -- the ISB check saw nothing" >&2; exit 1; }
         grep -qE '^[[:space:]]*[0-9a-f]+:[[:space:]]+isb([[:space:]]|$)' <<< "$isbdis" \
-            || { echo "==> jsc: $isbname has no isb" >&2; exit 1; }
+            || { echo "==> $name: $isbname has no isb" >&2; exit 1; }
         [[ -z "$isbafter" ]] && continue
         isbpos="$(awk -v c="<$isbafter" '
             /^[[:space:]]*[0-9a-f]+:[[:space:]]+isb([[:space:]]|$)/ && !i { i = NR }
             /^[[:space:]]*[0-9a-f]+:[[:space:]]+bl[[:space:]]/ && index($0, c) && !b { b = NR }
             END { print (b == 0 ? "no such call" : (i < b ? "before" : "after it")) }' <<< "$isbdis")"
         [[ "$isbpos" == before ]] \
-            || { echo "==> jsc: $isbname: its isb is not before its call to $isbafter ($isbpos)" >&2; exit 1; }
+            || { echo "==> $name: $isbname: its isb is not before its call to $isbafter ($isbpos)" >&2; exit 1; }
     done <<'ISBSYMS'
 _ZN3JSC14MachineThreads19unparkCurrentThreadEv MachineThreads::unparkCurrentThread(patch-0004)
 _ZN3JSC4Wasm6Module11compileSyncERNS_2VMENS_10MemoryModeE Wasm::Module::compileSync(patch-0005)
@@ -9018,18 +9139,301 @@ ISBSYMS
     syncdis="$("$LLVM_PREFIX/bin/llvm-objdump" -d --no-show-raw-insn \
         --disassemble-symbols=_ZN3JSC4Wasm33resetInstructionCacheOnAllThreadsEv "$out")"
     [[ "$(grep -cE '^[[:space:]]*[0-9a-f]+:' <<< "$syncdis")" -ge 3 ]] \
-        || { echo "==> jsc: no Wasm::resetInstructionCacheOnAllThreads to disassemble -- the sync check saw nothing" >&2; exit 1; }
+        || { echo "==> $name: no Wasm::resetInstructionCacheOnAllThreads to disassemble -- the sync check saw nothing" >&2; exit 1; }
     [[ "$(awk '
         /^[[:space:]]*[0-9a-f]+:[[:space:]]+[a-z][a-z0-9.]*[[:space:]]+[xw]8,/ {
             w8 = ($0 ~ /[[:space:]]mov[[:space:]]+[xw]8, #(0x80|128)([[:space:]]|$)/) }
         /^[[:space:]]*[0-9a-f]+:[[:space:]]+svc[[:space:]]+#0([[:space:]]|$)/ && w8 { ok = 1 }
         END { print (ok ? "yes" : "no") }' <<< "$syncdis")" == yes ]] \
-        || { echo "==> jsc: Wasm::resetInstructionCacheOnAllThreads issues no SYS_ICACHE_SYNC_SPACE (x8 = 128, then svc #0)" >&2; exit 1; }
+        || { echo "==> $name: Wasm::resetInstructionCacheOnAllThreads issues no SYS_ICACHE_SYNC_SPACE (x8 = 128, then svc #0)" >&2; exit 1; }
+}
+
+# The compiler under FORK is the one that this tree's patches make: the commit that its clang++
+# names holds the base with the series and nothing else. The C++ runtime is not in the compiler,
+# which compiles it from the files that lie in FORK: a patch of the runtime asks for no other
+# compiler, and those files are the series' too. Prints why not.
+fork_compiler_ok() {
+    local fork="$1" said commit base have want other
+    [[ -z "${POUCH_CC:-}" || "$POUCH_CC" -ef "$fork/build/bin/clang" ]] && [[ -z "${POUCH_CXX:-}" || "$POUCH_CXX" -ef "$fork/build/bin/clang++" ]] \
+        || { echo "POUCH_CC and POUCH_CXX name another one for the C++ runtime: ${POUCH_CC:-} ${POUCH_CXX:-}"; return 1; }
+    said="$("$fork/build/bin/clang++" --version)" || { echo "its clang++ does not run"; return 1; }
+    commit="$(sed -nE '1s/^clang version .* ([0-9a-f]{40})\)$/\1/p' <<< "$said")"
+    [[ -n "$commit" ]] || { echo "its clang++ does not name the commit that it was built from"; return 1; }
+    have="$(git -C "$fork" rev-parse -q --verify "${commit}^{tree}" 2>/dev/null)" \
+        || { echo "it does not hold $commit, which its clang++ was built from"; return 1; }
+    base="$(fork_llvm_base)" || { echo "tools/build-manifest.toml names no base"; return 1; }
+    want="$(webkit_series_tree "$fork" "$base" "$REPO_ROOT"/usr/ports/llvm/patches/*.patch)" || { echo "$want"; return 1; }
+    other="$(git -C "$fork" diff --name-only "$have" "$want" -- . "${RUNTIME_SOURCES[@]/#/:!}")" || { echo "$have and $want could not be compared"; return 1; }
+    [[ -z "$other" ]] || { echo "its clang++ was built from $commit, which is not $base with usr/ports/llvm/patches: ${other%%$'\n'*}"; return 1; }
+    other="$(git -C "$fork" diff --name-only "$want" -- "${RUNTIME_SOURCES[@]}")" || { echo "the C++ runtime's sources in it could not be compared"; return 1; }
+    [[ -z "$other" ]] || { echo "the C++ runtime's sources in it are not $base with usr/ports/llvm/patches: ${other%%$'\n'*}"; return 1; }
+}
+
+fork_llvm_base() {
+    awk '/^\[/ { on = ($0 == "[fork.llvm]") } on && $1 == "base" { gsub(/"/, "", $3); print $3; n++ } END { exit (n != 1) }' "$REPO_ROOT/tools/build-manifest.toml"
+}
+
+# webkit_build_dir DIR MADE -- the build directory of a program of the engine, which is made of MADE.
+# Ninja asks for dates and commands: not for the compiler's bytes, and a library's header has the
+# date that its tarball gave it, which is older than the objects of the header before it. So what was
+# built with another compiler or other libraries goes. The engine's own files are left to ninja: git
+# dates them when it writes them. CMake keeps every option it was ever told or chose by itself: both
+# programs are configured with --fresh.
+webkit_build_dir() {
+    local bdir="$1" compiler with
+    compiler="$(fork_compiler_sum)" && with="$(grep -Ev '^(webkit|port|arguments) ' <<< "$2")" \
+        || { echo "==> webkit: what $bdir is built with could not be read" >&2; exit 1; }
+    with="$with"$'\n'"by $compiler"
+    if [[ -d "$bdir" && "$(cat "$bdir/.built-with" 2>/dev/null)" != "$with" ]]; then rm -rf "$bdir"; fi
+    mkdir -p "$bdir"
+    echo "$with" > "$bdir/.built-with"
+}
+
+build_jsc() {
+    local sysroot="$BUILD_DIR/sysroot"
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
+    local wk="${WEBKITFORK:-$HOME/projects/webkit-thylacine}"
+    local port_dir="$REPO_ROOT/usr/ports/webkit"
+    local icu_stage="$BUILD_DIR/pouch/icu/stage"
+    local bdir="$BUILD_DIR/pouch/jsc"
+    local stage="$BUILD_DIR/webkit/stage"
+    local strip="$LLVM_PREFIX/bin/llvm-strip"
+    local jobs; jobs="$(webkit_jobs)"
+    local made
+
+    # This tree's program may come from another machine: then nothing it is made with is asked for.
+    if [[ -z "${WEBKIT_FORCE:-}" ]] && webkit_staged jsc; then
+        stage_jsc_runner "$stage" "$port_dir"
+        ledger "jsc (JavaScriptCore, every tier built and on): REUSED (made of this tree's inputs)"
+        return 0
+    fi
+    made="$(webkit_made_of jsc)" || exit 1
+    if [[ ! -x "$fork/build/bin/clang++" ]]; then
+        [[ ! -e "$stage/jsc" ]] \
+            || { echo "==> jsc: no fork clang++ under $fork/build to build it again: take $stage/jsc out of the stage" >&2; exit 1; }
+        echo "==> jsc: fork clang++ not found under $fork/build -- skipping (build the LLVM fork)"
+        return 0
+    fi
+    local why
+    why="$(fork_compiler_ok "$fork")" \
+        || { echo "==> jsc: the compiler under $fork is not this tree's: $why" >&2; exit 1; }
+    if ! why="$(webkit_checkout_ok "$wk" "$port_dir")"; then
+        echo "==> jsc: WebKit source is not usable: $why" >&2
+        echo "    run 'tools/forage.sh webkit' (pin: [source.webkit]; recipe: usr/ports/webkit/README.md)" >&2
+        exit 1
+    fi
+    command -v unifdef >/dev/null 2>&1 \
+        || { echo "==> jsc: host 'unifdef' not found (the sparse clone has no ThirdParty/unifdef)" >&2; exit 1; }
+    need_cxx_sysroot
+    build_icu
+    [[ -f "$icu_stage/lib/libicuuc.a" ]] || { echo "==> jsc: no ICU under $icu_stage" >&2; exit 1; }
+
+    local out="$bdir/bin/jsc"
+    echo "==> building JavaScriptCore (WebKit $WEBKIT_PIN, PORT=JSCOnly, static, every tier built and on, -j$jobs)"
+    mkdir -p "$stage"
+    webkit_build_dir "$bdir" "$made"
+    # Ninja's depfiles name the sysroot's headers too.
+    cmake --fresh -S "$wk" -B "$bdir" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$REPO_ROOT/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
+        -DLLVMFORK="$fork/build" -DHOSTLLVM="$LLVM_PREFIX" \
+        -DTHYLACINE_SYSROOT="$sysroot" -DTHYLACINE_EXTRA_ROOTS="$icu_stage" \
+        -DTHYLACINE_EXTRA_INCLUDES="$REPO_ROOT/usr/lib/thylajit" \
+        -DICU_ROOT="$icu_stage" -DCMAKE_BUILD_TYPE=Release \
+        -DPORT=JSCOnly -DENABLE_STATIC_JSC=ON \
+        -DENABLE_JIT=ON -DENABLE_DFG_JIT=ON -DENABLE_FTL_JIT=ON -DENABLE_C_LOOP=OFF \
+        -DENABLE_WEBASSEMBLY_BBQJIT=ON -DENABLE_WEBASSEMBLY_OMGJIT=ON \
+        -DENABLE_WEBASSEMBLY=ON -DUSE_SYSTEM_MALLOC=ON \
+        -DENABLE_SAMPLING_PROFILER=OFF -DENABLE_REMOTE_INSPECTOR=OFF \
+        -DDEVELOPER_MODE=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_SYSTEM_UNIFDEF=ON \
+        ${WEBKIT_CMAKE_ARGS:+$WEBKIT_CMAKE_ARGS} \
+        > "$bdir/configure.log" 2>&1 \
+        || { echo "==> jsc: cmake configure failed -- see $bdir/configure.log" >&2; tail -20 "$bdir/configure.log" >&2; exit 1; }
+    rm -f "$out"   # libc.a is not a ninja input: force the relink
+    ninja -C "$bdir" -j"$jobs" jsc > "$bdir/build.log" 2>&1 \
+        || { echo "==> jsc: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
+
+    webkit_program_ok jsc "$out"
+    rm -f "$stage/jsc.made-of"
     "$strip" -o "$stage/jsc" "$out"
-    git -C "$wk" rev-parse HEAD > "$bdir/.webkit-head"
-    stage_jsc_bench "$wk" "$stage" "$port_dir"
+    stage_jsc_bench "$wk" "$stage"
+    stage_jsc_runner "$stage" "$port_dir"
+    webkit_stage_record jsc "$made"
     echo "    jsc: $(wc -c < "$stage/jsc" | tr -d ' ') bytes stripped ($(wc -c < "$out" | tr -d ' ') with symbols; ET_EXEC, static, no W+X, every cross-CPU ISB present, the Wasm space sync)"
     ledger "jsc (JavaScriptCore, every tier built and on): BUILT -> $stage/jsc (baked at /webkit/jsc)"
+}
+
+# --- Boosty B-5: the browser engine. ---
+
+# An EGL and a GLES for a system that has neither (usr/ports/webkit/nogl): WebKit's
+# TextureMapper and Skia's GL half name their functions, and a static program wants every
+# name. EGL answers that there is no display, which is what the engine asks first; a call
+# to GLES ends the program and names itself.
+build_nogl() {
+    if sysroot_is_stale; then build_sysroot; fi
+    local base="$BUILD_DIR/pouch/nogl" cc="$REPO_ROOT/tools/pouch-clang"
+    local stage="$base/stage" gen="$REPO_ROOT/usr/ports/webkit/nogl/mknogl.py" f
+    local headers; headers="$(files_sum third_party/khronos-headers)" || exit 1
+    local recipe; recipe="$(recipe_sum build_nogl)" || exit 1
+    local want_stamp; want_stamp="$headers $(shasum -a 256 "$gen" "$cc" | awk '{print $1}' | tr '\n' ' ')$recipe"
+    if [[ -f "$stage/.thylacine-config" && "$(cat "$stage/.thylacine-config")" == "$want_stamp" ]]; then
+        ledger "nogl: REUSED (cached + up-to-date)"
+        return 0
+    fi
+    rm -rf "$base"; mkdir -p "$base" "$stage/usr/lib" "$stage/usr/include"
+    for f in EGL GLES2 GLES3 KHR; do cp -R "$REPO_ROOT/third_party/khronos-headers/$f" "$stage/usr/include/" || exit 1; done
+    python3 "$gen" "$stage/usr/include" "$base" || { echo "==> nogl: the headers could not be read" >&2; exit 1; }
+    for f in egl:EGL gles:GLESv2; do
+        "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$stage/usr/include" -c "$base/${f%:*}.c" -o "$base/${f%:*}.o" \
+            && "$LLVM_PREFIX/bin/llvm-ar" crs "$stage/usr/lib/lib${f#*:}.a" "$base/${f%:*}.o" \
+            || { echo "==> nogl: lib${f#*:} did not build" >&2; exit 1; }
+    done
+    printf '%s' "$want_stamp" > "$stage/.thylacine-config"
+    ledger "nogl (Khronos' headers; an EGL without a display): BUILT"
+}
+
+# What /webkit/PROGRAM (pagepaint or jsc) is made of, one line each. The program is hours of
+# work on a small machine and may come from another one, so its stage carries this and the bake
+# compares: a program of another port, by another compiler, or over another C library, OpenSSL
+# or curl than this tree's is no part of an image. The stage adds the program's own sum: the
+# record of one program says nothing about another that was copied over it. No line may say
+# anything of the machine: the C library in it was compiled by that machine's own clang, whose
+# sum stands in the sysroot's record and not here.
+webkit_made_of() {
+    local fns pins base recipes port pouch compiler libraries lib
+    local -a libs=() trees=()
+    case "$1" in
+        jsc)       fns="build_icu webkit_build_dir build_jsc"
+                   pins="$ICU_SHA256"
+                   libs=( icu ) ;;
+        pagepaint) fns="cmake_lib meson_tool meson_lib build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl webkit_build_dir build_webkit"
+                   pins="$ICU_SHA256 $PNG_SHA256 $JPEG_SHA256 $WEBP_SHA256 $XML_SHA256 $FT_SHA256 $HB_SHA256 $FC_SHA256 $SQLITE_SHA256 $OPENSSL_SHA256 $PSL_SHA256 $CURL_SHA256"
+                   libs=( icu libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl )
+                   trees=( usr/ports/webkit/nogl third_party/khronos-headers third_party/zlib ) ;;
+        *)         echo "==> webkit_made_of: no program $1" >&2; exit 1 ;;
+    esac
+    fns="build_machine build_sysroot build_compiler_rt build_libcxx $fns"
+    for lib in "${libs[@]}"; do
+        [[ ! -d "$REPO_ROOT/usr/ports/$lib/patches" ]] || trees+=( "usr/ports/$lib/patches" )
+    done
+    recipes="$(recipe_text $fns)" || exit 1
+    base="$(fork_llvm_base)" \
+        && port="$(files_sum usr/ports/webkit/patches usr/lib/thylajit)" \
+        && pouch="$(files_sum third_party/musl third_party/compiler-rt third_party/mesa-gl-headers usr/lib/pouch usr/lib/libt/include/thyla)" \
+        && compiler="$(files_sum usr/ports/llvm/patches cmake/Toolchain-aarch64-pouch.cmake cmake/Toolchain-aarch64-pouch-cxx.cmake cmake/Platform tools/pouch-clang tools/pouch-ld)" \
+        && libraries="$([[ ${#trees[@]} -eq 0 ]] || files_sum "${trees[@]}")" \
+        || { echo "==> webkit: what $1 is made of could not be read" >&2; exit 1; }
+    echo "webkit $WEBKIT_PIN"
+    echo "port $port"
+    echo "pouch $pouch"
+    echo "compiler $(shasum -a 256 <<< "$base $compiler" | cut -c1-64)"
+    echo "libraries $(shasum -a 256 <<< "$pins $libraries" | cut -c1-64)"
+    echo "recipes $(shasum -a 256 <<< "$recipes" | cut -c1-64)"
+    echo "switches $(sysroot_switches)"
+    echo "arguments ${WEBKIT_CMAKE_ARGS:-none}"
+}
+
+# PROGRAM is in the stage now: what it is made of (MADE, asked before it was built), and which one it is.
+webkit_stage_record() {
+    local stage="$BUILD_DIR/webkit/stage"
+    [[ "$(webkit_made_of "$1")" == "$2" ]] \
+        || { echo "==> $1: the tree changed while it was built: build it again" >&2; exit 1; }
+    { echo "$2"; echo "program $(shasum -a 256 "$stage/$1" | cut -c1-64)"; } > "$stage/$1.made-of"
+}
+
+# Is PROGRAM in the stage, and this tree's? Says what differs if it is another's.
+webkit_staged() {
+    local stage="$BUILD_DIR/webkit/stage" want
+    [[ -f "$stage/$1" ]] || return 1
+    want="$(webkit_made_of "$1")" || exit 1
+    want="$want"$'\n'"program $(shasum -a 256 "$stage/$1" | cut -c1-64)"
+    [[ "$(cat "$stage/$1.made-of" 2>/dev/null)" != "$want" ]] || return 0
+    echo "==> webkit: $stage/$1 was made of something else than this tree:" >&2
+    diff <(echo "$want") "$stage/$1.made-of" >&2 || true
+    return 1
+}
+
+# The engine's program in the stage, if there is one, is this tree's: asked before a bake
+# (a kernel build makes jsc, never the engine: `tools/build.sh webkit` does).
+webkit_stage_fits() {
+    local stage="$BUILD_DIR/webkit/stage"
+    if [[ ! -e "$stage/pagepaint" ]]; then
+        ledger "webkit (the engine): NOT STAGED -- 'tools/build.sh webkit' makes /webkit/pagepaint"
+        return 0
+    fi
+    webkit_staged pagepaint \
+        || { echo "    build it again ('tools/build.sh webkit'), or take it out of the stage" >&2; exit 1; }
+    # The pages it is tried on are no part of it: this tree's, at every bake.
+    rm -rf "${stage:?}/tests"
+    mkdir -p "$stage/tests"
+    cp "$REPO_ROOT"/usr/ports/webkit/tests/* "$stage/tests/"
+    # Empty places: the root of the network's process, and where the browser shows the user's
+    # store under the name that it has in there (WebKit's Shared/thylacine/ProcessStart.h).
+    rm -rf "${stage:?}/network" "${stage:?}/store"
+    mkdir -p "$stage"/network/{net,etc/ssl/certs,tmp,webkit/store} "$stage/store"
+    ledger "webkit (the engine): STAGED -> $stage/pagepaint (baked at /webkit/pagepaint)"
+}
+
+# WebCore, WebKit2 and the program that paints a page without a display, PORT=Thylacine:
+# static archives all the way, one program for every role (docs/BROWSER-DESIGN.md 4.2).
+build_webkit() {
+    local sysroot="$BUILD_DIR/sysroot"
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
+    local wk="${WEBKITFORK:-$HOME/projects/webkit-thylacine}"
+    local port_dir="$REPO_ROOT/usr/ports/webkit"
+    local bdir="$BUILD_DIR/pouch/webkit" stage="$BUILD_DIR/webkit/stage"
+    local jobs; jobs="$(webkit_jobs)"
+    local tool why lib made roots=""
+
+    made="$(webkit_made_of pagepaint)" || exit 1
+    [[ -x "$fork/build/bin/clang++" ]] \
+        || { echo "==> webkit: fork clang++ not found under $fork/build (build the LLVM fork)" >&2; exit 1; }
+    why="$(fork_compiler_ok "$fork")" \
+        || { echo "==> webkit: the compiler under $fork is not this tree's: $why" >&2; exit 1; }
+    why="$(webkit_checkout_ok "$wk" "$port_dir")" \
+        || { echo "==> webkit: the source is not usable: $why" >&2
+             echo "    run 'tools/forage.sh engine' (recipe: usr/ports/webkit/README.md)" >&2; exit 1; }
+    [[ -f "$wk/Source/WebKit/CMakeLists.txt" && -f "$wk/Source/ThirdParty/skia/CMakeLists.txt" ]] \
+        || { echo "==> webkit: $wk holds JavaScriptCore's part only -- run 'tools/forage.sh engine'" >&2; exit 1; }
+    for tool in unifdef gperf ruby perl; do
+        command -v "$tool" >/dev/null 2>&1 || { echo "==> webkit: host '$tool' not found" >&2; exit 1; }
+    done
+    need_cxx_sysroot
+    build_icu
+    build_libwebp
+    build_libxml2
+    build_fontconfig
+    build_sqlite
+    build_curl
+    build_nogl
+    for lib in icu libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl nogl; do
+        [[ -d "$BUILD_DIR/pouch/$lib/stage" ]] || { echo "==> webkit: no $lib under $BUILD_DIR/pouch/$lib/stage" >&2; exit 1; }
+        roots="$roots;$BUILD_DIR/pouch/$lib/stage"
+    done
+
+    echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, pagepaint; static, -j$jobs)"
+    mkdir -p "$stage"
+    webkit_build_dir "$bdir" "$made"
+    # Half of the stages are installed under /usr, the others under /, and the platform file
+    # names neither: without the prefix path cmake looks at the top of each root for no library.
+    cmake --fresh -S "$wk" -B "$bdir" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$REPO_ROOT/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
+        -DLLVMFORK="$fork/build" -DHOSTLLVM="$LLVM_PREFIX" \
+        -DTHYLACINE_SYSROOT="$sysroot" "-DTHYLACINE_EXTRA_ROOTS=${roots#;}" \
+        -DTHYLACINE_EXTRA_INCLUDES="$REPO_ROOT/usr/lib/thylajit" \
+        "-DCMAKE_PREFIX_PATH=/;/usr" -DICU_ROOT="$BUILD_DIR/pouch/icu/stage" -DCMAKE_BUILD_TYPE=Release \
+        -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON \
+        ${WEBKIT_CMAKE_ARGS:+$WEBKIT_CMAKE_ARGS} \
+        > "$bdir/configure.log" 2>&1 \
+        || { echo "==> webkit: cmake configure failed -- see $bdir/configure.log" >&2; tail -20 "$bdir/configure.log" >&2; exit 1; }
+    local out="$bdir/bin/pagepaint"
+    rm -f "$out"   # libc.a is not a ninja input: force the relink
+    ninja -C "$bdir" -j"$jobs" ${WEBKIT_KEEP_GOING:+-k 0} PagePaint > "$bdir/build.log" 2>&1 \
+        || { echo "==> webkit: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
+    webkit_program_ok webkit "$out"
+    rm -f "$stage/pagepaint.made-of"
+    "$LLVM_PREFIX/bin/llvm-strip" -o "$stage/pagepaint" "$out"
+    webkit_stage_record pagepaint "$made"
+    ledger "webkit (WebCore, WebKit2, PORT=Thylacine): BUILT -> $stage/pagepaint ($(wc -c < "$stage/pagepaint" | tr -d ' ') bytes stripped; baked at /webkit/pagepaint)"
 }
 
 build_clade() {
@@ -9068,13 +9472,8 @@ build_clade() {
         echo "    ninja -C \"$fork/build\" llvm-tblgen clang-tblgen"
         return 0
     fi
-    if sysroot_is_stale; then
-        build_sysroot
-    fi
-    if [[ ! -f "$sysroot/lib/libc++.a" ]]; then
-        # The toolchain is C++ -- it links the pouch libc++ group. Ensure it exists.
-        build_libcxx
-    fi
+    # The toolchain is C++ -- it links the pouch libc++ group.
+    need_cxx_sysroot
 
     # The multicall is a multi-hour build: reuse it when newer than this recipe
     # AND the fork Support patch surface (Path.inc carries the CL-4 getMainExecutable
@@ -9803,6 +10202,7 @@ case "$target" in
     openssl)     build_openssl     ;;
     curl)        build_curl        ;;
     jsc)         build_jsc         ;;
+    webkit)      build_webkit      ;;
     quake-host)  build_quake_host  ;;
     clade)       build_clade       ;;
     stage-clade) stage_clade       ;;
@@ -9827,7 +10227,7 @@ case "$target" in
     clean)       clean             ;;
     *)
         echo "Unknown target: $target" >&2
-        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, curl, jsc, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
+        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, curl, jsc, webkit, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
         exit 1
         ;;
 esac

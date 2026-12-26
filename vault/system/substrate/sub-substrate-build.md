@@ -18,6 +18,10 @@ code:
   - tools/build-manifest.toml
   - tools/forage.sh
   - tools/test-forage.sh
+  - tools/test-webkit-program.py
+  - tools/test-webkit-nogl.py
+  - tools/test-webkit-made-of.py
+  - tools/test-build-inputs.py
   - tools/test-build-config.sh
   - tools/configure.sh
   - tools/test-configure.sh
@@ -75,7 +79,8 @@ a function neither the C nor the assembly shows, unless it calls nobody (the ato
 macro writes), a frame set from a register, a function the vectors call that the lists do not name. Values that only `kernel/test/` sets add nothing.
 A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
 path is resolved again once it is joined, and the end of a session ends the one that took its
-place. A row whose number no chain reaches fails: a function on the ring is then missing from it, and
+place, whose cached images then go in the same chain. `ONCE` takes that back below a function that
+holds the session: there each of them is in a chain once at most. A row whose number no chain reaches fails: a function on the ring is then missing from it, and
 the way round ends there. A ring of calls that is gone round and is not in that table at all is
 counted too low, and nothing says so: whoever writes one adds its row.
 
@@ -84,7 +89,8 @@ receiver is one device), `NEVER` (what is not reached below a function: a walk c
 connection), `HELD` (the reference dropped there is not the last). The pipe ends of a pipe mount are in
 no row of `NEVER`: whoever holds the last file of its session closes them, an unmap too. A row that
 keeps nothing out fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
-small kernel of its own, with sums worked out by hand.
+small kernel of its own, with sums worked out by hand, and the search over 400 small graphs beside a
+walk of every chain in them: it leaves out what an answer it has already says is not the deepest.
 
 It needs `llvm-objdump` and `llvm-symbolizer` (`LLVM_PREFIX`) and the `-g` that every kernel build has.
 
@@ -436,17 +442,44 @@ after a stale artifact shipped.**
 editing a boundary-line patch used to link every pouch consumer against a
 STALE libc. That is exactly what masked the A-2a `t_stat` 72→80 growth: the
 kernel wrote 80 bytes into stratumd's stale 72-byte buffer, a silent stack
-overflow that a "passing" boot hid. The check rebuilds when any file under
-`usr/lib/pouch/{patches,compiler-rt}` is newer than the built `libc.a`.
+overflow that a "passing" boot hid. `build_sysroot` leaves a record of what it
+read (`sysroot_made_of`, kept as `.made-of`): one sum over the vendored sources and
+everything under `usr/lib/pouch`, one over the text of its recipes, the two compilers
+(`host_compiler_sum`: what the host's clang says of itself with its directory, and its file,
+which alone tells nothing where it is a small front of a shared library; `fork_compiler_sum`
+for `libc.so`), and `sysroot_switches`, what the environment changes in it. The check
+compares the record with the tree, and an input that cannot be read is stale: its empty
+answer once equalled the empty answer of a record that was not there. It used to compare dates, for two directories
+that somebody had thought of; a date is silent about a file that came with an
+older commit or from another machine, and about a recipe. The system call headers
+are copied into the sysroot and nothing in it is built from them, so a change
+in them is a copy and no new libc. The boot probe stays underneath: a wrong
+`libclang_rt` fails `/pouch-hello`'s outline-atomics agreement check.
 
-`compiler-rt` was **not** watched when it landed, so `all` happily reused a
-sysroot predating it and the change looked inert — the same
-enumerate-what-you-expect failure as #91. A change to the *recipe*
-(`build.sh` itself) still needs an explicit `sysroot`, deliberately:
-watching build.sh would rebuild on every unrelated edit. The durable
-backstop is a boot probe — a stale `libclang_rt` fails `/pouch-hello`'s
-outline-atomics agreement check. Cheap mtime check on top, in-guest proof
-underneath.
+The C++ runtime has the same (`libcxx_is_stale`, `.libcxx-made-of`): its recipe,
+its sources in the LLVM fork as they lie there (`runtime_sources_sum` over
+`RUNTIME_SOURCES`; a file nobody committed counts), and the bytes of the compiler
+that built it. `need_cxx_sysroot` asks both and is
+what everything linked with libc++ calls first. `recipe_text NAME...` is how a recipe
+is read: the functions' lines without comments, and every setting at the top of
+`build.sh` that they name. `recipe_sum NAME...` adds the compiler and the sysroot's
+headers and stands in the stamp of every library's stage, so another recipe,
+option or compiler builds the library again; `recipe_sum_cxx` adds the C++ runtime's record for a
+recipe that has a C++ compiler. The headers are summed once, when `build_sysroot` has put
+the last one there (`sysroot_headers_sum`, kept as `.headers`): `build_zlib` and SDL install
+theirs beside them later, and a sum taken at every question made each library that was built
+before them another one at the next build. `tools/test-build-inputs.py` changes each
+of these alone, and lists every variable of the environment that a recipe reads with the
+record that holds it: a new one is red until somebody says which. `tools/test-libcxx-copy.py`
+takes `copy_file`'s loop out of the LLVM series and drives it with short, broken-off and failing calls and
+a failing close.
+
+What the tools read from the environment by themselves stands in no recipe, so it could stand in no record:
+`CFLAGS`, `CPATH`, `CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`, `MAKEFLAGS`, `RUSTFLAGS` (which would replace the linker
+script and the hardening), `GOFLAGS`, `POUCH_SYSROOT` and their kin. `shed_environment` is the first thing that
+`tools/build.sh` does: it unsets them and names in one line what was set. Its own knobs have names of their own and stay, and so do
+a compiler launcher and a number of jobs, which change no program. The part `shed` of the same test sets every such name, and
+derives two lists from the script itself: what it reads as `${NAME:-...}` has to stay, what its recipes hand to a tool has to go.
 
 `stratum_host_tools_stale` mirrors it for the host-native Stratum tools. Its
 predecessor rebuilt only when a *binary was missing*, so a Stratum source
@@ -878,7 +911,8 @@ defaults off, so reaching `build_jsc` means it was asked for by name, and
 The objects live under `build/pouch/{icu,jsc}` deliberately: `build_sysroot` wipes
 `build/pouch/`, and a static binary linked against the old `libc.a` is exactly
 what must not survive a libc change. The ICU HOST tools (`build/icu-host`) do not
-depend on the sysroot and survive it. `libc.a` is not a ninja input, so
+depend on the sysroot and survive it. The staged programs survive it too: what they are
+made of is compared by content, below. `libc.a` is not a ninja input, so
 `build_jsc` removes `bin/jsc` to force the relink. After the link it asserts the
 shape the platform requires -- `ET_EXEC`, no `PT_DYNAMIC`, no `LOAD` segment both
 writable and executable, and at least two `LOAD` segments seen, so a parse that
@@ -912,6 +946,62 @@ predicate the populate arm uses; `check-v80-floor.py --all` scans the stage; the
 device gate is `tools/interactive/ls-jsc.exp` (SKIPs with 77 when nothing is
 staged).
 
+**The engine: `tools/build.sh webkit`.** `build_webkit` makes WebCore, WebKit2 and
+`pagepaint` (`PORT=Thylacine`, [[sub-webkit]]) out of the same checkout as `jsc`.
+No kernel build calls it: it is hours of work on a small machine, so a kernel build with
+`CHUNK_WEBKIT` makes `jsc` and bakes the engine only if it finds it staged.
+
+- *The source.* `jsc` needs a narrow cone, the engine all of `Source`.
+  `tools/forage.sh engine` gathers the engine's inputs and then widens the checkout by
+  the directories that the key `whole` of `[source.webkit]` names (`widen_whole`).
+  A checkout with the narrow cone is refused by name.
+- *The libraries.* ICU and the browser's libraries by their own build functions, and
+  `build_nogl`: Khronos' EGL and GLES headers (`third_party/khronos-headers`) with two archives
+  that `usr/ports/webkit/nogl/mknogl.py` writes from those headers. The EGL answers
+  that there is no display. A GLES function prints its own name and aborts. WebKit's
+  sources need both to compile, and the port paints on the CPU.
+  `tools/test-webkit-nogl.py` holds what the script reads and writes.
+- *A configure that crosses.* Each one is told `--build` beside `--host` (`build_machine`).
+  With `--host` alone autoconf starts the first program that it links to find out whether
+  it crosses. macOS cannot start one of Thylacine's; an ARM Linux can, and it never ends.
+- *The program.* `webkit_program_ok NAME OUT` asks a linked program for the shape and the
+  fences described above, for `jsc` and `pagepaint` alike;
+  `tools/test-webkit-program.py` runs it over programs made to break each rule.
+- *A program from another machine.* The stage carries `pagepaint.made-of` and `jsc.made-of`,
+  one line each (`webkit_made_of PROGRAM`): the pin; a sum over the port's series and the JIT
+  thunk's headers; one over the C library, which is musl, the compiler runtime, Pouch's series
+  with its order, and the system call headers; one over the compiler's base, its series, the
+  cross files and the C compiler's wrappers; one over the pinned sums, the series and the
+  vendored sources of every library that is linked in; one over the recipes that make them
+  (`recipe_text`, with the settings they name); and the `WEBKIT_CMAKE_ARGS` of the day. `files_sum`
+  takes names and bytes in one order on every machine and leaves documents out. The record is
+  taken when the build begins, and the build ends in an error if the tree says something else at
+  its end (`webkit_stage_record`, which adds the program's own sum: the record of one program says
+  nothing about another that was copied over it). `sysroot_switches` is a line of it. The host's own
+  compiler, which compiles the C library, is not: it differs between the machines, and stands in the sysroot's record.
+- *The build follows the record.* `build_jsc` and `build_webkit` call `need_cxx_sysroot` before the first
+  library. `fork_compiler_ok` asks the fork's clang++ which commit it was built from and refuses it
+  unless that commit's tree is the base with `usr/ports/llvm/patches`. The C++ runtime is no part of the
+  compiler: a patch that touches `RUNTIME_SOURCES` alone leaves it this tree's, and what lies in the fork
+  there has to be the series' too, and `POUCH_CC` and `POUCH_CXX` may name no other. `webkit_build_dir` empties a
+  directory in which something was built with another compiler, C library or library, because ninja asks for dates and
+  commands only, and an installed header has the date that its tarball gave it. What git writes, the engine's own files, it dates anew. Both
+  programs are configured with `--fresh`: a CMake cache keeps every option it was told or chose by
+  itself, so a new default of the port, or an option of yesterday, would stay.
+- *What a bake does with it.* `webkit_staged` compares and names the lines that differ.
+  `webkit_stage_fits` refuses any other engine: one with last month's OpenSSL is not this
+  tree's, and no kernel build makes it. No engine staged is a ledger line, not an error.
+  `build_jsc` takes a `jsc` that fits with neither the compiler, WebKit's source nor ICU on
+  the machine, builds any other again, and ends in an error where it cannot, because the
+  stage is baked whole. The test pages and SunSpider's driver are no part of the record; a
+  bake copies the tree's own. `tools/test-webkit-made-of.py` changes each input alone and
+  wants its own line to change in the record of each program that it goes into.
+
+`WEBKIT_CMAKE_ARGS` hands both programs' cmake further arguments (a compiler cache), and
+`WEBKIT_KEEP_GOING` lets ninja go on after an error, to count them all. bake-verify adds
+`PAGEPAINT` and `PAGETEST`. The device gate is `tools/interactive/ls-webkit.exp`
+([[sub-webkit]]).
+
 **`CHUNK_LIBTESTS` (default OFF, since Boosty B-3, 2026-10-14;
 `THYLACINE_BAKE_LIBS`)** builds the browser libraries' compiled upstream test
 programs against the same static archives the browser links
@@ -939,7 +1029,7 @@ which let any user make system-owned files there; a create through the pool's
 session is now admitted only to system (IDENTITY-DESIGN 9.7 M7). Like `CHUNK_WEBKIT`, a missing input is an error
 once the chunk is on.
 
-`build_icu`'s reuse test also compares a stamp of the configure line and flags
+`build_icu`'s reuse test also compares a stamp of its recipe, the configure line and flags
 (`stage/.thylacine-config`). Before B-3c it compared only timestamps, so a stage
 built under different flags (B-3c added `-DU_HAVE_MMAP=0` and `--enable-tests`)
 counted as up to date because its files were newer than their inputs: the same
@@ -954,7 +1044,7 @@ upstream's test programs -- and installed at `<name>/stage`. It installs with
 the stage as the prefix, not under `DESTDIR` with a prefix of `/`:
 GNUInstallDirs maps that prefix to `/usr`, and the first build left the
 stages' `lib/` empty for libwebp's link to miss. Its reuse stamp carries the
-pin, each patch's sha256 and the configure line, and libc, libc++ and the
+pin, each patch's sha256, the recipes and the configure line, and libc, libc++ and the
 toolchain files are checked against it by time. `build_libwebp` builds
 libpng and libjpeg-turbo first and links cwebp/dwebp to them, so libwebp's
 checks also cross the other two codecs (`tools/build.sh codecs`).
@@ -1070,7 +1160,7 @@ libraries, stages `test/4x6.pcf` for those two tests, skips the pytest suite
 by name when the build host has pytest (meson registers it only then), and
 lists `test_d1f48f11` as not run (`dec-2026-10-21-d1f48f11-not-run`; its
 fixture needs `symlink()`). `stage_font_runtime` then stages what fontconfig
-reads on the device into the library-test stage: `/etc/fonts` with
+reads on the device into a stage of its own, `build/pouch/fonts/stage`: `/etc/fonts` with
 `conf.d`'s relative links into `conf.avail` kept as links (each checked to
 resolve), `/usr/share/fontconfig`, `/usr/share/xml/fontconfig`, the stripped
 `fc-*` tools in `/usr/bin`, and `/lib/font`. `/lib/font` is the vendored
@@ -1079,7 +1169,7 @@ Sans Mono from `[cache.dejavu]`, the release the vendored faces came from:
 the tarball is checked by its sha256 and the four vendored faces must be
 byte-identical to its copies. Each family's licence text goes beside its
 faces. `var/` is never staged: there is no system font cache
-(`dec-2026-10-21-no-system-font-cache`). It writes `fonts.count` and
+(`dec-2026-10-21-no-system-font-cache`). Beside the stage it writes `fonts.count` and
 `confd.count` for `ls-libs.exp`, from sets derived apart from the stage: the
 faces are the vendored ones (each vendored directory must hold one) plus the
 twelve named, and `conf.d` is fontconfig's own `conf_links` list in
@@ -1094,8 +1184,10 @@ an empty Plex directory, were each refused with their own message. The populate 
 blocks that make `/etc` and `/lib`, makes `/usr`, `/usr/share` and
 `/usr/share/xml`, and reads back every `conf.d` link; bake-verify adds
 `FCTESTS`, `FCDATA`, `FCCONF`, `FCAVAIL`, `FCDTD`, `FCMATCH`, `FONTSANS`,
-`FONTSERIF`, `FONTMONO` and `FONTPLEX`. All of it is baked only with the
-library tests (`CHUNK_LIBTESTS`), their one consumer until the browser.
+`FONTSERIF`, `FONTMONO` and `FONTPLEX`. `pool_data_stage fonts` is the one
+place that says when: with the library tests (`CHUNK_LIBTESTS`), and with
+`CHUNK_WEBKIT` when the engine's program is staged, which paints text. The pool's
+size, the populate and bake-verify all ask it. An image with `jsc` alone has no fonts.
 
 **SQLite (B-3i).** `build_sqlite` builds SQLite 3.55.0 from the source zip
 (`[cache.sqlite]`, whose sha256 was taken from a download checked against the

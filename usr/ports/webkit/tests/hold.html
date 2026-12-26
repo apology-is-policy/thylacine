@@ -1,0 +1,9 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>hold: ...</title>
+<p>Never done: it has the stores of keep.html open while another program comes for them.</p>
+<script>
+document.cookie.length + localStorage.length;
+indexedDB.open("keep", 1).onupgradeneeded = event => event.target.result.createObjectStore("words");
+caches.open("keep");
+</script>

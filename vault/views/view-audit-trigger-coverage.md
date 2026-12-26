@@ -40,7 +40,7 @@ that would catch it — has the owning dossier been updated since the row last
 changed on main? — is the next increment, tracked as task #169.
 
 <!-- generated:begin -->
-**282 declared surfaces · 272 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 1 unparsed · 29 cited path(s) that do not resolve.**
+**284 declared surfaces · 274 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 1 unparsed · 29 cited path(s) that do not resolve.**
 
 ### Cited paths that do not resolve
 

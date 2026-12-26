@@ -176,7 +176,11 @@ read, which is quadratic but bounded by the head cap.
 
 HTTP/1.0 only: no chunked transfer, no keep-alive, no redirects.
 Address resolution is version-four only. The server is single-connection
-and supports two methods.
+and supports two methods. A file goes out with its date (`Last-Modified`), and a
+request that names exactly that date (`If-Modified-Since`) is answered with 304
+and no body; a browser keeps nothing of a server that sends no date. A file of
+the running second has none yet: it may change again under the same one.
+`ls-curl` asks both ways.
 
 **The time client trusts the answering server**, and its boundary is
 stated precisely: the originate-nonce echo defends against an *off-path*

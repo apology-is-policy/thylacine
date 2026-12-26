@@ -1,0 +1,36 @@
+From feb78d8f3d8dad937c79cc7d413cc5ddffd78706 Mon Sep 17 00:00:00 2001
+From: Michal Frdlik <noreply@example.invalid>
+Date: Sat, 26 Dec 2026 09:38:43 +0100
+Subject: [PATCH] Thylacine B-5: libc++ copies a file through its streams
+
+copy_file asks copy_file_range, then sendfile, and falls back to the streams
+only for errors that a special file gives. musl declares both calls, and on
+Thylacine both answer ENOSYS: sendfile's ends the copy, so every
+std::filesystem::copy_file failed. Neither is chosen there now, which leaves
+the implementation that upstream has for a system without them.
+---
+ libcxx/src/filesystem/operations.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/libcxx/src/filesystem/operations.cpp b/libcxx/src/filesystem/operations.cpp
+index 745db87ce..063386c1c 100644
+--- a/libcxx/src/filesystem/operations.cpp
++++ b/libcxx/src/filesystem/operations.cpp
+@@ -41,11 +41,12 @@
+ #include <time.h>
+ 
+ // since Linux 4.5 and FreeBSD 13, but the Linux libc wrapper is only provided by glibc >= 2.27 and musl
+-#if _LIBCPP_GLIBC_PREREQ(2, 27) || _LIBCPP_HAS_MUSL_LIBC || defined(__FreeBSD__)
++// Thylacine's musl declares both calls, but its kernel has neither: ENOSYS from sendfile would end every copy.
++#if (_LIBCPP_GLIBC_PREREQ(2, 27) || _LIBCPP_HAS_MUSL_LIBC || defined(__FreeBSD__)) && !defined(__thylacine__)
+ #  define _LIBCPP_FILESYSTEM_USE_COPY_FILE_RANGE
+ #endif
+ 
+-#if __has_include(<sys/sendfile.h>)
++#if __has_include(<sys/sendfile.h>) && !defined(__thylacine__)
+ #  include <sys/sendfile.h>
+ #  define _LIBCPP_FILESYSTEM_USE_SENDFILE
+ #elif defined(__APPLE__) || __has_include(<copyfile.h>)
+-- 
+2.43.0
+

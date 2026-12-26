@@ -29,8 +29,11 @@ MUTANTS={
  'vector-long-first':(P,'for (int i = 0; i < cnt; i++) {','for (int i = 0; i < cnt && i < 1; i++) {'),
  'cut-unsaid':(M,'*cut = 1;',''),
  'cut-length':(M,'return flags & MSG_TRUNC ? r : (ssize_t)want;','return r;'),
- 'waitall-one-read':(M,'at < iov[i].iov_len; )','at < 1; )'),
- 'waitall-loses-count':(M,'if (r < 0) return got ? (ssize_t)got : -1;','if (r < 0) return -1;'),
+ 'waitall-one-read':(M,'at < iov[i].iov_len; at','at < 1; at'),
+ 'waitall-loses-count':(M,'return got || r >= 0 ? (ssize_t)got : -1;','return r >= 0 ? (ssize_t)got : -1;'),
+ 'waitall-cancelled-with-bytes':(M,'if (cs < 0) cs = __pouch_cancel_later();',''),
+ 'waitall-never-cancelled':(M,'\tint cs = -1;\n\tfor (int i = 0; i < cnt && r > 0; i++) {','\tint cs = __pouch_cancel_later();\n\tfor (int i = 0; i < cnt && r > 0; i++) {'),
+ 'waitall-keeps-the-state':(M,'if (cs >= 0) pthread_setcancelstate(cs, 0);',''),
  'peek-taken':(M,'if (flags & ~known)','if (0 & known)'),
  'any-send-flag':(M,'if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR))','if (0)'),
  'rights-dropped':('src/network/sendmsg.c','if (msg->msg_controllen || (msg','if ((msg'),
@@ -119,7 +122,7 @@ for f in files+['src/internal/_pouch_net.h','src/internal/_pouch_pair.h','src/in
  dest=o/('under-test-'+Path(f).name if f.endswith('.c') else Path(f).name);dest.write_text(s)
  if f.endswith('.c'):cs.append(str(dest))
 (o/'inputs.json').write_text(json.dumps({str(q):hashlib.sha256(q.read_bytes()).hexdigest() for q in inputs},indent=2)+'\n')
-sdk=['-isysroot',subprocess.check_output(['xcrun','--show-sdk-path'],text=True).strip()] if platform.system()=='Darwin' else []
+sdk=['-isysroot',subprocess.check_output(['xcrun','--show-sdk-path'],text=True).strip()] if platform.system()=='Darwin' else ['-Wno-incompatible-pointer-types-discards-qualifiers']
 for opt in ('0','2'):
  exe=o/('test-O'+opt);cmd=[a.cc,*sdk,'-D_GNU_SOURCE','-O'+opt,'-g','-fsanitize=address,undefined','-Wall','-Wextra','-Wno-unused-parameter','-Wno-sign-compare','-Wno-missing-field-initializers','-Werror','-I'+str(o),'-I'+str(test.parent),*cs,str(test),'-o',str(exe)]
  (o/f'compile-O{opt}.json').write_text(json.dumps(cmd)+'\n')

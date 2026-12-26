@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Exercise Pouch's thread cancellation: the note and one signal at every step of a cancellable call."""
+if not __debug__:raise SystemExit(__file__+': run without -O or PYTHONOPTIMIZE: its verdicts are asserts')
+import argparse,hashlib,json,platform,re,subprocess
+from pathlib import Path
+CANCEL,BLOCK='src/thread/pthread_cancel.c','src/signal/block.c'
+# Each fault, and the cases that have to turn red for it.
+MUTANTS={
+ 'goes-on-waiting':(CANCEL,'return self->cancelpoint ? POUCH_SYS_NOTED_NINTR : POUCH_SYS_NOTED_NCONT;','return POUCH_SYS_NOTED_NCONT;',['a-wait-ends']),
+ 'cuts-any-call':(CANCEL,'return self->cancelpoint ? POUCH_SYS_NOTED_NINTR : POUCH_SYS_NOTED_NCONT;','return POUCH_SYS_NOTED_NINTR;',['no-other-call-is-cut']),
+ 'gap-not-marked':(CANCEL,'\tself->cancelpoint = 1;\n','',['a-wait-ends']),
+ 'promise-kept-for-later':(CANCEL,'\tif (self->cancel) __syscall(SYS_thyla_getpid);\n','',['no-other-call-is-cut']),
+ 'promise-taken-too-early':(CANCEL,'\tself->cancelpoint = was;\n\tif (self->cancel) __syscall(SYS_thyla_getpid);\n','\tif (self->cancel) __syscall(SYS_thyla_getpid);\n\tself->cancelpoint = was;\n',['no-other-call-is-cut']),
+ 'handler-ends-the-gap':(CANCEL,'\tcp_leave(self, was);\n','\t(void)was; cp_leave(self, 0);\n',['a-wait-ends-beside-a-handler-that-reads']),
+ 'gap-never-left':(CANCEL,'\tcp_leave(self, was);\n','\t(void)was; cp_leave(self, 1);\n',['a-signal-alone','no-other-call-is-cut']),
+ 'cleanup-is-cut':(CANCEL,'\tcp_leave(self, 0);\n','',['a-wait-ends']),
+ 'disabled-is-cut':(CANCEL,'\tif (!self->cancel || self->canceldisable == PTHREAD_CANCEL_DISABLE)\n\t\treturn POUCH_SYS_NOTED_NCONT;\n','\tif (!self->cancel) return POUCH_SYS_NOTED_NCONT;\n',['not-while-disabled']),
+ 'running-thread-goes-on':(CANCEL,'\tif (self->cancelasync) __cancel();\n','',['a-running-thread-ends-at-once']),
+ 'interrupted-is-an-error':(CANCEL,'r==-EINTR && nr!=SYS_close','0 && nr!=SYS_close',['a-wait-ends','masked-is-told']),
+ 'note-before-the-flag':(CANCEL,'\ta_store(&t->cancel, 1);\n','\tif (t != pthread_self() && t->tid) __syscall(SYS_postnote_tid, t->tid, "threadint", 9L);\n\ta_store(&t->cancel, 1);\n',['the-flag-then-the-note']),
+ 'row-interrupts':(CANCEL,'(long)POUCH_NOTE_DISP_RESTART','0L',['the-row']),
+ 'no-row-goes-unsaid':(CANCEL,'if ((r = init_cancellation()) < 0) return -r;','init_cancellation();',['no-row-no-cancel']),
+ 'sent-unlocked':(CANCEL,'\tLOCK(t->killlock);\n','\tLOCK(t->killlock); UNLOCK(t->killlock);\n',['sent-under-the-lock-with-every-note-held']),
+ 'refusal-unsaid':(CANCEL,'\treturn -r;\n}\n','\treturn 0;\n}\n',['the-post-is-refused']),
+ 'threadint-not-held':(BLOCK,'(long)(POUCH_NOTE_MASK_SUPPORTED | POUCH_NOTE_BIT_THREADINT)','(long)POUCH_NOTE_MASK_SUPPORTED',['sent-under-the-lock-with-every-note-held','held-and-given-back']),
+ 'threadint-opened-by-an-inner':(BLOCK,'\tif (old & POUCH_NOTE_BIT_THREADINT) CANCEL_WORD(set) |= CANCEL_BIT;\n','',['held-and-given-back']),
+ 'threadint-not-given-back':(BLOCK,'\tif (CANCEL_WORD(set) & CANCEL_BIT) m |= POUCH_NOTE_BIT_THREADINT;\n','\tm |= POUCH_NOTE_BIT_THREADINT;\n',['held-and-given-back']),
+}
+p=argparse.ArgumentParser(description=__doc__);p.add_argument('musl',type=Path);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=MUTANTS);a=p.parse_args();r=Path(__file__).resolve().parents[1]
+a.output.mkdir(parents=True,exist_ok=False);inputs=[Path(__file__),r/'tools/host-tests/pouch-cancel.c']
+def one(path,pattern):
+ inputs.append(path);found=re.findall(pattern,path.read_text());assert len(found)==1,(path,pattern,found);return found[0]
+# The library's numbers have to be the kernel's.
+kern=r/'kernel/include/thylacine/syscall.h';notes=r/'kernel/include/thylacine/notes.h'
+sig,can=a.musl/'src/internal/_pouch_signal.h',a.musl/'src/internal/_pouch_cancel.h'
+bit=int(one(can,r'(?m)^#define POUCH_NOTE_BIT_THREADINT \(1u << (\d+)\)$'));assert str(bit)==one(notes,r'(?m)^#define NOTE_BIT_THREADINT\s+(\d+)u')
+nintr=one(can,r'(?m)^#define POUCH_SYS_NOTED_NINTR (\d+)u$');supported=int(one(sig,r'(?m)^#define POUCH_NOTE_MASK_SUPPORTED\s+(0x[0-9a-f]+)u$'),16);assert not supported>>bit&1
+defs=['-DPOUCH_NOTE_BIT_THREADINT=%du'%(1<<bit),'-DPOUCH_SYS_NOTED_NINTR=%sul'%nintr,'-DPOUCH_NOTE_MASK_SUPPORTED=%#xu'%supported]
+defs+=['-D%s=%sul'%(n,one(sig,r'(?m)^#define %s\s+(\d+)u'%n)) for n in ('POUCH_SYS_NOTED_NCONT','POUCH_NOTE_DISP_CAUGHT','POUCH_NOTE_DISP_RESTART')]
+bits=a.musl/'arch/aarch64/bits/syscall.h.in'
+for lib,sys in [('notify','SYS_NOTIFY'),('note_mask','SYS_NOTE_MASK'),('postnote_tid','SYS_POSTNOTE_TID'),('note_dispose','SYS_NOTE_DISPOSE')]:
+ assert one(bits,r'(?m)^#define __NR_%s\s+(\d+)'%lib)==one(kern,r'\b%s\s*=\s*(\d+)'%sys),lib
+m=MUTANTS.get(a.mutant)
+for source,dest in [(CANCEL,'cancel-under-test.c'),(BLOCK,'block-under-test.c')]:
+ f=a.musl/source;inputs.append(f);s=f.read_text()
+ if m and source==m[0]:
+  assert s.count(m[1])==1,(a.mutant,s.count(m[1]));s=s.replace(m[1],m[2])
+ s=re.sub(r'(?m)^#include .*$','/* host boundary */',s)
+ if source==CANCEL:
+  proto='hidden long __cancel(), __syscall_cp_asm(), __syscall_cp_c();\n';assert s.count(proto)==1;s=s.replace(proto,'')
+  s,n=re.subn(r'\nlong __syscall_cp_asm\(volatile void \*,[^;]*;\n','\n',s);assert n==1
+  s=s.replace('long __cancel()\n','long __cancel(void)\n').replace('static long init_cancellation()','static long init_cancellation(void)').replace('void __testcancel()','static void __testcancel(void)')
+  s,n=re.subn(r'self->(canceldisable|cancelasync|cancelpoint|cancel)\b(?!, nr)',r'(*(step(), &self->\1))',s);assert n>12,n
+ (a.output/dest).write_text(s)
+(a.output/'inputs.json').write_text(json.dumps({str(q):hashlib.sha256(q.read_bytes()).hexdigest() for q in inputs},indent=2)+'\n')
+sdk=['-isysroot',subprocess.check_output(['xcrun','--show-sdk-path'],text=True).strip()] if platform.system()=='Darwin' else []
+exe=a.output.resolve()/'test';cmd=[a.cc,*sdk,'-O1','-g','-fsanitize=address,undefined','-Wall','-Wextra','-Werror','-Wno-sign-compare','-Wno-unused-function',*defs,'-I',str(a.output.resolve()),str(r/'tools/host-tests/pouch-cancel.c'),'-o',str(exe)]
+(a.output/'compile.json').write_text(json.dumps(cmd)+'\n')
+with (a.output/'compile.log').open('w') as log:subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True)
+result=subprocess.run([str(exe)],capture_output=True,text=True,timeout=120);(a.output/'run.log').write_text(result.stdout+result.stderr);print(result.stdout,end='')
+assert 'AddressSanitizer' not in result.stderr and 'runtime error:' not in result.stderr
+assert result.returncode==(1 if a.mutant else 0)
+red=re.findall(r'(?m)^FAIL (.*)$',result.stdout)
+assert not a.mutant or set(m[3])<=set(red),(a.mutant,red)
