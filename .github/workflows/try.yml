@@ -1,0 +1,22 @@
+# THROWAWAY: not to land. Runs one model's check script with TLC.
+name: leda-tlc
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  tlc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: jar
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          sha256sum "$RUNNER_TEMP/tla2tools.jar"; java -version 2>&1 | head -n 1; nproc
+      - name: check
+        run: |
+          mkdir -p logs; set +e
+          time TLA_JAR=$RUNNER_TEMP/tla2tools.jar KEEP=$PWD/logs JAVA_TOOL_OPTIONS="-Xmx10g" sh specs/check-caught-target.sh; rc=$?
+          for f in logs/*.log; do [ -f "$f" ] && { echo "::group::$f"; tail -n 150 "$f"; echo "::endgroup::"; }; done; exit $rc
