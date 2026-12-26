@@ -1119,7 +1119,7 @@ static u64 ll_lend(struct Proc *p, enum ll_lent kind, u32 pages, u32 **word) {
         *word = burrow_waterhole_kva(vma_lookup(p, (u64)va)->burrow, 5);
         return (u64)va;
     }
-    const u64 va = 0x40000000ull;
+    const u64 va = EXEC_USER_BURROW_BASE;
     struct KObj_DMA *k = kind == LL_WEAVE ? kobj_dma_create_weave(size, NULL)
                        : kind == LL_GPU   ? kobj_dma_create_gpu_bo(size, NULL) : NULL;
     struct Burrow *b = kind == LL_RING ? burrow_create_anon(size, false) : k ? burrow_create_dma(k) : NULL;
