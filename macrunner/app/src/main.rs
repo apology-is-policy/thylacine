@@ -2338,7 +2338,7 @@ const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build di
   the window: [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--scripted-input]
     [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>]
   the line to the Mac: [--mac-line <socket>] [--share <name>=<path>[:ro]]... [--line-log <path>]
-    [--snarf-memory <text>] [--line-once]";
+    [--snarf-memory <text> | --snarf-board <name>] [--line-once]";
 
 // The signals that ask a program to end: kill's, a terminal's Control-C, and a terminal that closes.
 // Each ends the app as Quit does: the guest shuts down and nothing of the app's is left behind. The
@@ -2407,9 +2407,13 @@ fn more_files() {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // Before anything of the app's: this is one of the processes that use the pasteboard for it.
+    if args.get(1).is_some_and(|a| a == interop::PASTEBOARD) {
+        interop::pasteboard_process(&args[2..]);
+    }
     let ends = block_ends();
     more_files();
-    let args: Vec<String> = std::env::args().collect();
     let mut qmp = None;
     let mut opts = Options::default();
     let mut activate = true;
@@ -2417,6 +2421,7 @@ fn main() {
     let mut shares = Vec::new();
     let mut line_log: Option<PathBuf> = None;
     let mut memory_snarf: Option<String> = None;
+    let mut snarf_board: Option<String> = None;
     let mut line_once = false;
     let mut boot: Option<PathBuf> = None;
     let mut home: Option<PathBuf> = None;
@@ -2502,6 +2507,11 @@ fn main() {
             // A test's: snarf is this text in memory, and the person's pasteboard is not touched.
             "--snarf-memory" => {
                 memory_snarf = args.get(i + 1).cloned();
+                i += 1;
+            }
+            // A test's too: the pasteboard of this name in the place of the person's.
+            "--snarf-board" => {
+                snarf_board = args.get(i + 1).cloned();
                 i += 1;
             }
             "--line-once" => line_once = true,
@@ -2592,8 +2602,11 @@ fn main() {
     } else {
         None
     };
-    let line_option =
-        !shares.is_empty() || line_log.is_some() || memory_snarf.is_some() || line_once;
+    let line_option = !shares.is_empty()
+        || line_log.is_some()
+        || memory_snarf.is_some()
+        || snarf_board.is_some()
+        || line_once;
     let mut folders = None;
     if guest.is_some() || mac_line.is_some() {
         // What a person chose is kept with their own system, and --share is this run's.
@@ -2687,7 +2700,7 @@ fn main() {
             };
             let pasteboard: Arc<dyn interop::Pasteboard> = match memory_snarf {
                 Some(text) => Arc::new(interop::MemoryPasteboard::new(&text)),
-                None => Arc::new(interop::SystemPasteboard),
+                None => Arc::new(interop::SystemPasteboard::new(snarf_board)),
             };
             Some((
                 interop::Config {
@@ -2702,7 +2715,7 @@ fn main() {
         }
         _ => {
             if line_option && refused.is_none() {
-                eprintln!("thylacine-mac: --share, --line-log, --snarf-memory and --line-once need a line to the Mac: --attach alone has none");
+                eprintln!("thylacine-mac: --share, --line-log, --snarf-memory, --snarf-board and --line-once need a line to the Mac: --attach alone has none");
                 std::process::exit(2);
             }
             None
