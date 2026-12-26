@@ -1,0 +1,96 @@
+# THROWAWAY: not to land.
+name: engine-on-linux
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  native:
+    name: native
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    env:
+      WEBKITFORK: /home/runner/projects/webkit-thylacine
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang lld unifdef pkg-config ruby gperf ccache libegl-dev libgles-dev zlib1g-dev libharfbuzz-dev libicu-dev libjpeg-dev libpng-dev libwebp-dev libxml2-dev libsqlite3-dev libfreetype-dev libfontconfig-dev libcurl4-openssl-dev libpsl-dev libssl-dev fonts-dejavu-core fonts-liberation autoconf automake libtool > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          cat > "$RUNNER_TEMP/step" <<'S'
+          #!/bin/bash
+          # step NAME CMD...: runs CMD, its output to a file; one line with rc and seconds, the end of the output when red
+          n=$1; shift; t=$(date +%s); "$@" > "$RUNNER_TEMP/$n.out" 2>&1; r=$?; e=$(( $(date +%s) - t ))
+          echo "STEP $n rc $r ${e}s $(df -m / | awk 'NR==2{print $4}') MB free" | tee -a "$RUNNER_TEMP/steps"
+          grep -E '\[build.sh\]' "$RUNNER_TEMP/$n.out" | tail -n 12; [ $r = 0 ] || tail -n 40 "$RUNNER_TEMP/$n.out"; exit $r
+          S
+          chmod +x "$RUNNER_TEMP/step"; nproc; free -m | head -n 2; df -m / | tail -n 1; cmake --version | head -n 1; clang --version | head -n 1
+      - name: the engine's source from the last run
+        id: src
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/wksrc.tar.zst
+          key: wksrc-${{ hashFiles('usr/ports/webkit/patches/**', 'tools/build-manifest.toml') }}
+      - name: or from its home
+        if: steps.src.outputs.cache-hit != 'true'
+        run: |
+          "$RUNNER_TEMP/step" forage tools/forage.sh webkit
+          cd "$WEBKITFORK" && "$RUNNER_TEMP/step" whole git sparse-checkout add Source Tools/Scripts
+          tar -C "$(dirname "$WEBKITFORK")" -cf - "$(basename "$WEBKITFORK")" | zstd -q -6 -T4 -o /home/runner/wksrc.tar.zst; ls -la /home/runner/wksrc.tar.zst
+      - uses: actions/cache/save@v4
+        if: steps.src.outputs.cache-hit != 'true'
+        with:
+          path: /home/runner/wksrc.tar.zst
+          key: wksrc-${{ hashFiles('usr/ports/webkit/patches/**', 'tools/build-manifest.toml') }}
+      - name: the port
+        run: |
+          [ -d "$WEBKITFORK" ] || { mkdir -p "$(dirname "$WEBKITFORK")"; "$RUNNER_TEMP/step" unpack tar -C "$(dirname "$WEBKITFORK")" -I zstd -xf /home/runner/wksrc.tar.zst; git -C "$WEBKITFORK" update-index --refresh > /dev/null; }; rm -f /home/runner/wksrc.tar.zst
+          cd "$WEBKITFORK" && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && { [ ! -s "$GITHUB_WORKSPACE/.b5/b6.diff" ] || git apply --index "$GITHUB_WORKSPACE/.b5/b6.diff"; } && git apply --index "$GITHUB_WORKSPACE/.b5/win.diff" && git diff --cached --stat | tail -n 1; du -sm Source
+      - name: compiled objects from the last run
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccn-${{ github.run_id }}
+          restore-keys: ccn-
+      - name: configure
+        run: |
+          sed -i '/HyphaCalls/d' "$WEBKITFORK/Source/WTF/wtf/PlatformThylacine.cmake"
+          "$RUNNER_TEMP/step" configure cmake -S "$WEBKITFORK" -B /home/runner/b -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ '-DCMAKE_CXX_FLAGS=-Xclang -fno-pch-timestamp -DENABLE_IPC_TESTING_API=1' -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_BUILD_TYPE=Release -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON "-DBOOSTY_DIR=$GITHUB_WORKSPACE/usr/boosty" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache || { grep -nE 'CMake Error|Could NOT|missing:' "$RUNNER_TEMP/configure.out" | head -n 40; exit 1; }
+          grep -E 'ENABLE_|USE_' "$RUNNER_TEMP/configure.out" | grep -E ' ON$' | awk '{print $2}' | tr '\n' ' ' | cut -c1-3000
+      - name: build
+        run: |
+          export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime CCACHE_MAXSIZE=3G NINJA_STATUS='[%f/%t %es] '; ccache -z > /dev/null
+          (while sleep 600; do echo "$(date -u +%H:%M:%SZ) $(tail -c 300 "$RUNNER_TEMP/build.out" | tr '\r' '\n' | tail -n 1 | cut -c1-100) | $(free -m | awk 'NR==2{print $7" MB available"}') $(df -m / | awk 'NR==2{print $4" MB disk"}')"; done) &
+          r=0; s=$(date +%s); timeout 270m ninja -C /home/runner/b -j4 -k 0 Boosty > "$RUNNER_TEMP/build.out" 2>&1 || r=$?
+          echo "STEP PagePaint rc $r $(( $(date +%s) - s ))s: $(tail -n 1 "$RUNNER_TEMP/build.out" | cut -c1-140)" | tee -a "$RUNNER_TEMP/steps"; ccache -c; ccache -sv | head -n 40
+          python3 .b5/errs.py "$RUNNER_TEMP/build.out"
+      - name: the window
+        run: |
+          cp .b5/window.html .b5/second.html .b5/windowtest.sh .b5/page.html "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; find /home/runner/b/bin -maxdepth 1 -type f -perm -u+x | xargs ls -la
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0; sudo sysctl -q "kernel.core_pattern=|/usr/bin/dd of=$PWD/core.%p status=none"
+          r=0; s=$(date +%s); ln -s /home/runner/b/bin/boosty pagepaint; bash windowtest.sh /home/runner/b/bin/boosty "$PWD/pagepaint" "$PWD/win" > windowtest.out 2>&1 || r=$?; echo "STEP windowtest rc $r $(( $(date +%s) - s ))s" | tee -a steps; cut -c1-300 windowtest.out | tail -n 150
+          for f in win/*.out win/*.err; do echo "== $f"; tail -n 25 "$f" | cut -c1-300; done > win.out; cp win/*.png . || true
+          mkdir prog; strip --strip-debug -o prog/boosty /home/runner/b/bin/boosty; zstd -q -10 -T4 --rm prog/boosty; ls -la prog
+          if ls core.* > /dev/null 2>&1; then sudo apt-get install -y -q gdb > gdb-install.log 2>&1; for c in core.*; do echo "== $c $(file "$c" | grep -oE "execfn[^,]*" | head -n 1)"; timeout 200 gdb -batch -nx -iex 'set debuginfod enabled off' -ex 'bt 40' -ex 'info registers pc sp x0 x1 x2' /home/runner/b/bin/boosty "$c" 2>&1 | grep -E '^(#|pc|sp|x[0-2]|Program)' | cut -c1-260; done > why-window.out; head -n 60 why-window.out; rm -f core.*; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-program
+          path: ${{ runner.temp }}/prog/boosty.zst
+          compression-level: 0
+          retention-days: 5
+      - name: every step
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/steps"; ! grep -v ' rc 0 ' "$RUNNER_TEMP/steps"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-logs
+          path: |
+            ${{ runner.temp }}/*.out
+            ${{ runner.temp }}/*.png
+            ${{ runner.temp }}/born/*.out
+            build/host-boundaries/**/*.log
+            build/pouch/*/*.log
+            /home/runner/b/CMakeCache.txt
+            /home/runner/b/cmakeconfig.h
+          retention-days: 5
