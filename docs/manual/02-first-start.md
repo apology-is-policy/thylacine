@@ -24,9 +24,14 @@ is shown once and has to be written down. The questions come in this order:
    is at most 24 characters long. The names `system`, `.` and `..` are refused.
 2. The passphrase, typed twice. It is not displayed, and it must be at least 8
    characters long. Control characters are refused; an arrow key sends some.
-3. The recovery phrase, as a table of 24 numbered words. Write down each word
+3. A second key for administrative work, typed twice, or Enter for none. The
+   same rules apply to it, and it must differ from the passphrase. `imperium`
+   asks for it when the owner needs to change files of the system, end other
+   users' programs, or shut the machine down from a shell. See Imperium and
+   secure attention. The key cannot be added or changed after the first start.
+4. The recovery phrase, as a table of 24 numbered words. Write down each word
    with its number, then press Enter. The screen is cleared.
-4. Two of the words, asked for by their numbers. An empty line or a wrong answer
+5. Two of the words, asked for by their numbers. An empty line or a wrong answer
    shows the same phrase again, and two other words are asked for after it.
 
 An answer that cannot be used is asked for again, with the reason. When both
@@ -130,8 +135,8 @@ must not accept the next person at the console as its owner.
 The keys are made before the recovery phrase is shown, and they are kept in
 memory until both words have been confirmed. This holds for the first start and for
 `!recover`. At the first start they are then written in a fixed
-order: first the user, then the system's own identity. Last, the file `unfounded`
-is renamed to `founded`. Each step is on the disk before the next one begins. An
+order: first the user, with the check value of the second key if there is one, then the
+system's own identity. Last, the file `unfounded` is renamed to `founded`. Each step is on the disk before the next one begins. An
 interruption before the last step therefore leaves a system that asks again and
 replaces whatever the interrupted run had written, and an interruption after it
 leaves a complete one.

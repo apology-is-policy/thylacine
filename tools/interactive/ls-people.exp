@@ -80,7 +80,8 @@ set t0 [clock milliseconds]
 lc_boot
 lc_start_says {This system has no owner yet\.} {Thylacine login: } "boot 1"
 lc_step "MEASURED [expr {[clock milliseconds] - $t0}] ms from the start to the questions"
-foreach {prompt answer} [list "name: " $NAME "passphrase (not shown): " $PASS "the same once more: " $PASS] {
+foreach {prompt answer} [list "name: " $NAME "passphrase (not shown): " $PASS "the same once more: " $PASS \
+                         "or Enter for none: " ""] {
     lc_expect $prompt "'[string trim $prompt]' is asked for"
     lc_send $answer
 }
