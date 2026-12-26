@@ -742,6 +742,8 @@ proc lc_boot {} {
 proc lc_never {{arms ""}} {
     set all {
         -re {login: logout: the home is still in use after} { lc_fail "something held the home past the logout, and login ended its server" }
+        -re {devsrv: no place for the service [^\r\n]*[\r\n]} { lc_fail "the kernel's table of services is full: [string trim $expect_out(0,string)]" }
+        -re {joey: the system's disk: [^\r\n]*(?:not seen there|of that name)[\r\n]} { lc_fail "the start left something of the system's disk out of the tree: [string trim $expect_out(0,string)]" }
     }
     uplevel 1 [list expect_before "$all$arms"]
 }
@@ -1050,6 +1052,12 @@ proc lc_login {user pass} {
 proc lc_pool {} {
     if {[info exists ::env(THYLACINE_POOL_IMG)]} { return $::env(THYLACINE_POOL_IMG) }
     return [file join $::lc_repo build fixtures pool.img]
+}
+
+# The disk with the system's files, which a machine only reads (docs/SYSTEM-DISK-DESIGN.md).
+proc lc_system_disk {} {
+    if {[info exists ::env(THYLACINE_SYSTEM_IMG)]} { return $::env(THYLACINE_SYSTEM_IMG) }
+    return [file join $::lc_repo build fixtures system.img]
 }
 
 # Change the disk of the machine that is off: one command of tools/pool-edit.sh to an argument.

@@ -8,6 +8,8 @@
 # The system, as joey, login, the warden and the session start it.
 in bin/joey
 in bin/system.key
+in bin/system-disk.key
+in bin/system-disk.version
 in bin/stratumd
 in bin/corvus
 in bin/founding

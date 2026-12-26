@@ -44,6 +44,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt::Write as _;
 
 use halcyon::{
     argv_of, device_layout_path, lint_active_lines, lint_files, list_rows, name_is_valid,
@@ -150,8 +151,9 @@ fn run() -> i64 {
     }
     match parse_cmd(&toks) {
         Ok(Cmd::Help) => {
-            io::out(USAGE.as_bytes());
-            0
+            let mut out = io::OutSink::new();
+            out.put(USAGE.as_bytes());
+            out.finish("halcyon", 0)
         }
         Ok(Cmd::LayoutSave { name }) => layout_save(name),
         Ok(Cmd::LayoutRestore { name }) => layout_restore(name),
@@ -256,7 +258,9 @@ fn theme_lint_one(path: &str) -> i64 {
         path,
         text: Some(&text),
     }]);
-    print_lint(&r)
+    let mut out = io::OutSink::new();
+    let code = print_lint(&mut out, &r);
+    out.finish("halcyon", code)
 }
 
 fn theme_lint_tiers() -> i64 {
@@ -336,6 +340,7 @@ fn theme_lint_tiers() -> i64 {
         None => None,
     };
 
+    let mut out = io::OutSink::new();
     let mut files: Vec<ThemeFile> = Vec::new();
     if let Some(p) = &pick_file_path {
         files.push(ThemeFile {
@@ -344,7 +349,7 @@ fn theme_lint_tiers() -> i64 {
             text: pick_file.as_deref(),
         });
     } else if let Some(w) = pick.as_deref() {
-        println!("pick {}: REFUSED -- not a gallery id", pick_path.as_deref().unwrap_or(""));
+        let _ = writeln!(out, "pick {}: REFUSED -- not a gallery id", pick_path.as_deref().unwrap_or(""));
         let _ = w;
     }
     files.push(ThemeFile {
@@ -360,7 +365,7 @@ fn theme_lint_tiers() -> i64 {
         });
     }
     let r = lint_files(&files);
-    let code = print_lint(&r);
+    let code = print_lint(&mut out, &r);
 
     // Only claim an active tier when both tiers were actually checked: with
     // $HOME unset the user file might exist and win, so naming the system one
@@ -374,17 +379,16 @@ fn theme_lint_tiers() -> i64 {
             user_file: user.as_deref(),
             system_file: sys.as_deref(),
         });
-        println!("{}", active);
-        println!("{}", profile);
+        let _ = writeln!(out, "{}\n{}", active, profile);
     } else {
-        println!("active: not determined -- $HOME is unset, so the user tier was not read");
+        out.put(b"active: not determined -- $HOME is unset, so the user tier was not read\n");
     }
-    code
+    out.finish("halcyon", code)
 }
 
-fn print_lint(r: &LintReport) -> i64 {
+fn print_lint(out: &mut io::OutSink, r: &LintReport) -> i64 {
     for l in &r.lines {
-        println!("{}", l);
+        let _ = writeln!(out, "{}", l);
     }
     if r.refused {
         1
@@ -1152,13 +1156,13 @@ fn stdout_is_rich() -> bool {
     ) == beacon::Tier::Rich
 }
 
-/// A `beacon::sink::Out` straight onto fd 1 (the orphan rule keeps this
-/// adapter in the bin).
-struct StdoutOut;
+/// A `beacon::sink::Out` onto fd 1, a line at a time (the orphan rule keeps
+/// this adapter in the bin).
+struct StdoutOut(io::OutSink);
 
 impl beacon::sink::Out for StdoutOut {
     fn out(&mut self, bytes: &[u8]) {
-        io::out(bytes);
+        self.0.put(bytes);
     }
 }
 
@@ -1174,8 +1178,9 @@ fn layout_list() -> i64 {
     let device = dir_names(DEVICE_LAYOUTS_DIR);
     let rows = list_rows(&session, &device);
     if rows.is_empty() {
-        println!("halcyon: no saved layouts");
-        return 0;
+        let mut out = io::OutSink::new();
+        out.put(b"halcyon: no saved layouts\n");
+        return out.finish("halcyon", 0);
     }
     if stdout_is_rich() {
         let mut t = beacon::sink::Table::new("lll").hdr();
@@ -1191,19 +1196,17 @@ fn layout_list() -> i64 {
                 beacon::sink::Cell::plain(if r.shadowed { "shadowed" } else { "" }),
             ]);
         }
-        let mut out = StdoutOut;
+        let mut out = StdoutOut(io::OutSink::new());
         let mut s = beacon::sink::Sink::new(&mut out, beacon::Tier::Rich);
         t.realize(&mut s);
-        return 0;
+        return out.0.finish("halcyon", 0);
     }
+    let mut out = io::OutSink::new();
     for r in &rows {
-        if r.shadowed {
-            println!("{}\t{}\t(shadowed)", r.name, r.tier.as_str());
-        } else {
-            println!("{}\t{}", r.name, r.tier.as_str());
-        }
+        let shadowed = if r.shadowed { "\t(shadowed)" } else { "" };
+        let _ = writeln!(out, "{}\t{}{}", r.name, r.tier.as_str(), shadowed);
     }
-    0
+    out.finish("halcyon", 0)
 }
 
 /// One `key: value` field of a /ctl file (`cpus: 4`), trimmed; None when the
@@ -1283,7 +1286,7 @@ fn welcome() -> i64 {
     let systems = loaded_systems();
     {
         use beacon::sink::{Cell, Em, HdrClass, ObjType, Sink, Table};
-        let mut out = StdoutOut;
+        let mut out = StdoutOut(io::OutSink::new());
         let tier = if rich {
             beacon::Tier::Rich
         } else {

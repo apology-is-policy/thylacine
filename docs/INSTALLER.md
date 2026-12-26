@@ -73,6 +73,11 @@ Given a target block device, the core performs **the founding**:
 5. **Write the boot artifacts** (the boot/firmware partition: firmware + kernel +
    DTBs + the pool-unlock wiring).
 
+**The system corpus of step 2 is going to a disk of its own** (operator vote 2026-12-25, M143;
+`docs/SYSTEM-DISK-DESIGN.md`). A bake makes a second pool that is the same for everybody and is only
+read, and the target gets it as it is. The pool of step 1 then has nothing in it but the places that
+something is mounted on, and what belongs to its owner, so an update can change the one and leave the other.
+
 This exact sequence already exists as the host-bake. The three callers differ only in
 *when* and *which disk*: the **host bake** (build time, the QEMU/flashable image), the
 **first-boot wizard** (runtime, the pool you booted from), and the **live installer**
@@ -119,7 +124,7 @@ framework in the initramfs.
 Stratum is a pool/dataset filesystem (ZFS-like), so the installer does not
 partition-and-format-many. The disk step is usually just a small **boot/firmware
 partition** (FAT, for the Pi firmware + kernel + the universal DTB set) + **one
-Stratum pool partition.** Per-user structure (homes) are *datasets inside the pool*,
+Stratum pool partition**, and one that the system's own disk is copied to (section 3). Per-user structure (homes) are *datasets inside the pool*,
 minted by corvus as accounts are created. The "partitioning" screen is therefore
 small — pick the disk, confirm the wipe, done.
 

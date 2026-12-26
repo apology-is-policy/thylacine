@@ -1,6 +1,6 @@
-From a4f36b56b04e0a06ee6dc844e51c834ec5ab90b0 Mon Sep 17 00:00:00 2001
+From 84bc11fb26df29595a664938aa8d161a48b2de65 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 09:48:24 +0100
+Date: Sat, 26 Dec 2026 10:21:23 +0100
 Subject: [PATCH 10/12] thylacine: B-5 WebCore
 
 The shared conditions that name PlayStation, or WPE for its keyboard and its
@@ -31,9 +31,17 @@ page. Both a transition and a page overlay switched the mode on without a look
 at the setting, and the page's process ended at the next scrollbar that came or
 went.
 
+A database that is kept in memory (the frames of other sites, every site of a
+browser without a home) has no directory. The files of its Blobs were joined to
+an empty path: "1.blob" in the current directory, one name for every website,
+so that a site read what another had stored in an earlier run. Each such
+database makes a directory of its own with its first Blob, and removes it.
+
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
+ .../server/SQLiteIDBBackingStore.cpp          |   9 ++
+ .../server/SQLiteMemoryIDBBackingStore.cpp    |  10 ++
  .../WebCore/PAL/pal/PlatformThylacine.cmake   |  10 ++
  Source/WebCore/PlatformThylacine.cmake        |  58 ++++++++
  Source/WebCore/accessibility/AXCoreObject.h   |   4 +-
@@ -61,13 +69,62 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../PlatformKeyboardEventThylacine.cpp        |  46 ++++++
  .../platform/thylacine/UserAgentThylacine.cpp |  48 +++++++
  .../rendering/RenderLayerCompositor.cpp       |   4 +
- 27 files changed, 400 insertions(+), 55 deletions(-)
+ 29 files changed, 419 insertions(+), 55 deletions(-)
  create mode 100644 Source/WebCore/PAL/pal/PlatformThylacine.cmake
  create mode 100644 Source/WebCore/PlatformThylacine.cmake
  create mode 100644 Source/WebCore/platform/network/thylacine/CurlSSLHandleThylacine.cpp
  create mode 100644 Source/WebCore/platform/thylacine/PlatformKeyboardEventThylacine.cpp
  create mode 100644 Source/WebCore/platform/thylacine/UserAgentThylacine.cpp
 
+diff --git a/Source/WebCore/Modules/indexeddb/server/SQLiteIDBBackingStore.cpp b/Source/WebCore/Modules/indexeddb/server/SQLiteIDBBackingStore.cpp
+index 68d8b1f0ba..5d89968cc4 100644
+--- a/Source/WebCore/Modules/indexeddb/server/SQLiteIDBBackingStore.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/SQLiteIDBBackingStore.cpp
+@@ -1988,6 +1988,15 @@ IDBError SQLiteIDBBackingStore::addRecord(const IDBResourceIdentifier& transacti
+         return IDBError { ExceptionCode::UnknownError, "Attempt to store a record in an object store in a read-only transaction"_s };
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // A database in memory has no directory, and an empty path is the process' current one: there the databases of all websites would share their names.
++    if (!value.blobURLs().isEmpty() && m_databaseDirectory.isEmpty()) {
++        m_databaseDirectory = FileSystem::createTemporaryDirectory();
++        if (m_databaseDirectory.isEmpty())
++            return IDBError { ExceptionCode::UnknownError, "Unable to make a directory for Blob/File data"_s };
++    }
++#endif
++
+     auto keyBuffer = serializeIDBKeyData(keyData);
+     if (!keyBuffer) {
+         LOG_ERROR("Unable to serialize IDBKey to be stored in an object store");
+diff --git a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
+index d9ee863c58..b39d78aad8 100644
+--- a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
+@@ -31,6 +31,7 @@
+ #include "IDBSerialization.h"
+ #include "Logging.h"
+ #include "SQLiteDatabase.h"
++#include <wtf/FileSystem.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore {
+@@ -43,7 +44,16 @@ SQLiteMemoryIDBBackingStore::SQLiteMemoryIDBBackingStore(const IDBDatabaseIdenti
+ {
+ }
+ 
++#if PLATFORM(THYLACINE)
++SQLiteMemoryIDBBackingStore::~SQLiteMemoryIDBBackingStore()
++{
++    // Made by addRecord() for the files of Blobs.
++    if (!databaseDirectory().isEmpty())
++        FileSystem::deleteNonEmptyDirectory(databaseDirectory());
++}
++#else
+ SQLiteMemoryIDBBackingStore::~SQLiteMemoryIDBBackingStore() = default;
++#endif
+ 
+ IDBError SQLiteMemoryIDBBackingStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info)
+ {
 diff --git a/Source/WebCore/PAL/pal/PlatformThylacine.cmake b/Source/WebCore/PAL/pal/PlatformThylacine.cmake
 new file mode 100644
 index 0000000000..0a85df10d5

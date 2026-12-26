@@ -31,7 +31,7 @@ KINDS = ["virtio-blk", "virtio-net", "virtio-input", "virtio-gpu", "virtio-rng",
 # The kinds test.sh's mirror explains; the others no kernel test needs.
 MIRRORED = ["virtio-blk", "virtio-net", "virtio-input", "virtio-gpu", "virtio-rng",
             "virtio-pci-rng", "virtio-pci-input", "smp", "msi"]
-FULL = {"virtio-blk": 2, "virtio-net": 1, "virtio-pci-net": 1, "virtio-input": 1,
+FULL = {"virtio-blk": 3, "virtio-net": 1, "virtio-pci-net": 1, "virtio-input": 1,
         "virtio-pci-input": 3, "virtio-gpu": 1, "virtio-pci-gpu": 1, "virtio-rng": 1,
         "virtio-pci-rng": 1, "smp": 1}
 
@@ -40,9 +40,10 @@ def drop(d, *kinds):
     return {k: v for k, v in d.items() if k not in kinds}
 
 
-def configs(disk, pool):
+def configs(disk, pool, system):
     base = {"THYLACINE_ACCEL": "hvf", "THYLACINE_NO_AUDIO": "1",
-            "THYLACINE_DISK_IMG": disk, "THYLACINE_POOL_IMG": pool}
+            "THYLACINE_DISK_IMG": disk, "THYLACINE_POOL_IMG": pool, "THYLACINE_SYSTEM_IMG": system}
+    none = "/nonexistent/disk.img"
     gic2 = dict(FULL, msi=1)
     return [
         ("hvf-full", dict(base), 4, gic2),
@@ -53,9 +54,11 @@ def configs(disk, pool):
         ("display-console", dict(base, THYLACINE_DISPLAY="console"), 4,
          drop(gic2, "virtio-gpu", "virtio-pci-gpu")),
         ("one-cpu", dict(base), 1, drop(gic2, "smp")),
-        ("no-disk-no-pool", dict(base, THYLACINE_DISK_IMG="/nonexistent/disk.img",
-                                 THYLACINE_POOL_IMG="/nonexistent/pool.img"), 4, drop(gic2, "virtio-blk")),
-        ("disk-only", dict(base, THYLACINE_POOL_IMG="/nonexistent/pool.img"), 4, dict(gic2, **{"virtio-blk": 1})),
+        ("no-disk-at-all", dict(base, THYLACINE_DISK_IMG=none, THYLACINE_POOL_IMG=none, THYLACINE_SYSTEM_IMG=none), 4,
+         drop(gic2, "virtio-blk")),
+        ("disk-only", dict(base, THYLACINE_POOL_IMG=none, THYLACINE_SYSTEM_IMG=none), 4, dict(gic2, **{"virtio-blk": 1})),
+        ("system-only", dict(base, THYLACINE_DISK_IMG=none, THYLACINE_POOL_IMG=none), 4, dict(gic2, **{"virtio-blk": 1})),
+        ("no-system", dict(base, THYLACINE_SYSTEM_IMG=none), 4, dict(gic2, **{"virtio-blk": 2})),
         # hvf, GICv3, its=auto: an MSI controller either way (QEMU's own GICv3 its ITS,
         # Apple's in-kernel one under QEMU 11.1 the v2m frame); its=on: the host's ITS.
         ("hvf-gic3-auto", dict(base, THYLACINE_GIC="3"), 4, dict(FULL, msi=1)),
@@ -167,15 +170,16 @@ def main():
         fake.chmod(0o755)
         (work / "kernel").mkdir()
         (work / "kernel/thylacine.bin").write_bytes(b"\0" * 64)
-        disk, pool = work / "disk.img", work / "pool.img"
-        disk.write_bytes(b"\0" * 4096)
-        pool.write_bytes(b"\0" * 4096)
+        # Each has a name of its own here: the tree's own images, which a build has made by now, say nothing.
+        disks = [work / name for name in ("disk.img", "pool.img", "system.img")]
+        for image in disks:
+            image.write_bytes(b"\0" * 4096)
         block = work / "skip-block.sh"
         block.write_text("#!/bin/bash\nset -euo pipefail\nLOG_FILE=$1\nREPO_ROOT=$2\n" + cut +
                          'echo "skip block: passed"\n')
         report = []
 
-        for name, env, cpus, want in configs(str(disk), str(pool)):
+        for name, env, cpus, want in configs(*map(str, disks)):
             words, qemu = launch(work, env, cpus)
             assert f"accel={env['THYLACINE_ACCEL']} " in qemu, f"{name}: {qemu}"
             if env["THYLACINE_ACCEL"] == "kvm":

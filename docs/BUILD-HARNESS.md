@@ -218,7 +218,7 @@ container bundles), `/var/lib/corvus/*` (the host-minted system identity), and
 
 | Env var | Default | Effect |
 |---|---|---|
-| `THYLACINE_MKFS_PRESERVE` | `0` | `1` = **skip the populate step** and keep the existing `pool.img` as-is. **Trap:** a preserved pool keeps the *old* content and the *old* key — safe only if you did **not** rebuild the ramfs. Use it to iterate on kernel/ramfs without paying the ~minute pool populate; set it back to `0` (and re-bake) the moment a pool payload changes, or joey's fixtures go stale. |
+| `THYLACINE_MKFS_PRESERVE` | `0` | `1` = **skip the populate step** and keep the existing `pool.img` and `system.img` as they are, with their keys. When only some of the five files of a bake are there, the build stops and deletes none. **Trap:** a preserved pool keeps the *old* content and the *old* key — safe only if you did **not** rebuild the ramfs. Use it to iterate on kernel/ramfs without paying the ~minute pool populate; set it back to `0` (and re-bake) the moment a pool payload changes, or joey's fixtures go stale. |
 | `THYLACINE_MKFS_SEED` | (random) | Pin the mkfs RNG seed for a reproducible `pool.img`. The seed used is logged either way. |
 | `THYLACINE_MKFS_CIPHER` | `aegis256` | What seals the pool, for its whole life: `aegis256`, or `xchacha20-siv` for a processor without AES instructions (Pi 4, Pi 400; measured on a Pi 400, 130 MiB/s against 7 for `aegis256`). `--with pi` sets it. A preserved pool keeps the cipher it was made with; `build/pool-contents` names it. |
 | `THYLACINE_DISK_SIZE` | `16M` | Size of the secondary `disk.img`. |

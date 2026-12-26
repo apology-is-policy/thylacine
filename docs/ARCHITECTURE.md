@@ -303,7 +303,9 @@ boot_main()
 init (userspace, /sbin/joey) — full sequence in CORVUS-DESIGN.md §3 D4
     ↓ fork stratumd-system (file-key from ESP; verifies pool serial per CORVUS-DESIGN.md C-14)
     ↓ kernel-side 9P mount /sysroot via stratumd-system's Spoor
+    ↓ if the initrd has /bin/system-disk.version: a second stratumd, read-only, for the disk with the system's files (§14.3c)
     ↓ pivot root to /sysroot; explicit_bzero the in-memory system.key
+    ↓ bind what the system's disk has into the tree, behind the pool's own files (§14.3c)
     ↓ start /sbin/corvus (Thylacine's key agent; CORVUS-DESIGN.md)
     ↓ start /sbin/login (or Halcyon login at Phase 8)
     ↓ (per-user stratumd processes spawned on login; CORVUS-DESIGN.md §5.1)
@@ -3971,6 +3973,15 @@ Stratum exposes a second 9P surface (admin / observability) per `stratum/docs/re
 Auth is via `SO_PEERCRED` on the Unix socket (stratumd reads the connecting process's UID and gates admin verbs server-side). Thylacine's kernel preserves this credential through the 9P attach path so the trust boundary is intact. Stratum stamps a create with its connection's credential rather than the caller's, so the kernel admits a create through a 9P session only from a principal at one of the session's two ends (IDENTITY-DESIGN 9.7 M7). Stratum applies no mask to a create's mode either, so the kernel reduces it by the creator's umask and bounds it by the parent directory's mode, as Plan 9's create(5) does (M8).
 
 Coordination with Thylacine's `/ctl` (kernel admin Dev introduced at Phase 4 P4-D): the two surfaces are distinct namespaces. Thylacine's `/ctl` is OS-level (procs, memory, devices, kernel-base, sched); Stratum's `/ctl/` is storage-level (pools, datasets, snapshots, scrub). Userspace tools dial both as needed.
+
+### 14.3c The system's files on a disk of their own (operator vote 2026-12-25, M143)
+
+A bake makes two pools. `system.img` has what a build brings and nobody on the machine changes: `/goroot`, `/manual`, `/deck`, `/etc/ssl` and `/lib` without `/lib/aurora`. `pool.img` has the rest: homes, `/var`, aurora's settings. An update brings another `system.img` and leaves the pool as it is. `docs/SYSTEM-DISK-DESIGN.md` is the binding design; the points that other sections rest on:
+
+- **The pool stays the root.** A second `stratumd --read-only` serves the system's disk at `/srv/system-fs`, under a key of its own that is public. After the pivot joey mounts each of its directories that the pool has none of, or an empty one, whole; where both have files the two are a union with the pool's first (§9.6), and a directory below that both have is a union again. What the pool has in the way of one, a file or a directory that cannot be read, stays in front of the system's with a line in the log.
+- **Which disk is which is said, not searched.** Whoever makes the machine writes `thylacine.pool-disk=<slot>` and `thylacine.system-disk=<slot>` on the kernel's command line. The initrd's `/bin/system-disk.version` holds the text of that disk's `/thylacine-version`, with a number drawn for the bake, and joey ends the start when the two differ. An initrd without that file has no such disk, and every file is in the pool.
+- **Nothing writes to it.** The hypervisor opens the file for reading, stratumd mounts it so, and no union member of it takes a create. So a page that a program was mapped from cannot change under it (I-12, I-36).
+- **A stratumd holds one page of the virtio-mmio bank**, the eight slots that its own disk's is in, so two of them need disks in different pages (I-5, I-34).
 
 ### 14.4 In-kernel Stratum driver — DESIGNED-NOT-IMPLEMENTED for v2.0
 

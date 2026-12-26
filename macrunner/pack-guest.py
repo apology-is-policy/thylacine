@@ -12,7 +12,8 @@ usage: pack-guest.py [--developer] <build directory> <output directory>
 A pool is a file of many gigabytes with little in it. A bundle's signature is made over every byte a
 file seems to have, the empty ones too, and so is each check of it; packed, it is made over what is
 there. The pool is the one the build baked and not the one its guests have written to since, and the
-disk of the block tests, which they write to as well, is made anew.
+disk of the block tests, which they write to as well, is made anew. The disk with the system's files is as
+the bake left it, since no guest can write to it (docs/SYSTEM-DISK-DESIGN.md).
 
 An image for people is one that tools/build.sh made with FIRST_START=y: nobody owns it, and each copy asks
 for its owner (docs/FIRST-START.md). Every other one has the system's own identity in its pool, under a
@@ -38,6 +39,7 @@ FILES = [
     ("kernel/thylacine.bin", "kernel/thylacine.bin"),
     ("ramfs.cpio", "ramfs.cpio"),
     ("disk.img", "disk.img"),
+    ("fixtures/system.img", "fixtures/system.img"),
     ("fixtures/pool.img", "fixtures/pool.img.baked-snapshot"),
 ]
 # joey.c's, for the first of the two accounts it makes in an image that has them.
@@ -46,6 +48,8 @@ PUBLIC_PASSWORD = b"correct-horse-battery-staple-v1"
 LEVERS = b"test levers compiled in"
 KEY = "fixtures/system.key.baked-snapshot"
 LAST_KEY = "fixtures/system.key"
+# What opens the system's disk, and the text by which joey knows that it is this ramfs's.
+SYSTEM_KEY, SYSTEM_VERSION = "fixtures/system-disk.key", "fixtures/system-disk.version"
 CONTENTS = "pool-contents"
 MARK = "for"
 PEOPLE, DEVELOPER = "people\n", "a developer\n"
@@ -206,6 +210,14 @@ def main():
         key = f.read()
     if len(key) < 32 or not contains(ramfs, key):
         die("the ramfs has not the key of the baked pool: they are of two bakes, and the pool would not open")
+    for name, least, what in (SYSTEM_KEY, 32, "key"), (SYSTEM_VERSION, 1, "version"):
+        try:
+            with open(os.path.join(build, name), "rb") as f:
+                of_disk = f.read()
+        except FileNotFoundError:
+            die(f"no {name} in {build}: tools/build.sh makes it with the system's disk")
+        if len(of_disk) < least or not contains(ramfs, of_disk):
+            die(f"the ramfs has not the {what} of the system's disk: they are of two bakes, and it would not start")
     if not developer and not ownerless(build, key):
         die("this image's system passphrase and recovery phrase are in this repository: it is not one to give to"
             " people, which tools/build.sh makes with FIRST_START=y. --developer packs it all the same")

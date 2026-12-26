@@ -1,6 +1,6 @@
-From a8a815536ee31541a63e7496d20ab6a08db6b288 Mon Sep 17 00:00:00 2001
+From ca8673d2809d66c0e046c7d7909d467f4f2b7777 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 09:48:24 +0100
+Date: Sat, 26 Dec 2026 10:21:23 +0100
 Subject: [PATCH 11/12] thylacine: B-5 WebKit2: one program for every process,
  a page painted for its caller
 
@@ -25,10 +25,13 @@ hard links and a shared map that is written through, and there are neither.
 The curl half remembers the hosts that asked for https alone (RFC 6797), as
 libsoup's does: a page there is not asked for over http first.
 
+The network process closes its sessions' storage before it ends: only then do the
+databases in memory remove the files of their Blobs.
+
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
- .../WebKit/NetworkProcess/NetworkProcess.cpp  |  10 +-
+ .../WebKit/NetworkProcess/NetworkProcess.cpp  |  14 +-
  Source/WebKit/NetworkProcess/NetworkProcess.h |   2 +-
  .../cache/NetworkCacheStorage.cpp             |   6 +
  .../NetworkProcess/curl/HSTSPoliciesCurl.cpp  | 227 ++++++++++++++++++
@@ -87,7 +90,7 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../LayerTreeHostPlayStation.cpp              |   2 +-
  Source/WebKit/WebProcess/WebPage/WebPage.cpp  |   4 +-
  .../thylacine/WebProcessMainThylacine.cpp     |  63 +++++
- 59 files changed, 1444 insertions(+), 52 deletions(-)
+ 59 files changed, 1448 insertions(+), 52 deletions(-)
  create mode 100644 Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
  create mode 100644 Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
  create mode 100644 Source/WebKit/PlatformThylacine.cmake
@@ -103,10 +106,21 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  create mode 100644 Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 
 diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
-index 3ee848dddf..cd1990ae8f 100644
+index 3ee848dddf..9a1a08d3ac 100644
 --- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
-@@ -1908,7 +1908,7 @@ void NetworkProcess::fetchWebsiteData(PAL::SessionID sessionID, OptionSet<Websit
+@@ -275,6 +275,10 @@ void NetworkProcess::didClose(IPC::Connection&)
+     forEachNetworkSession([protectedThis = Ref { *this }, callbackAggregator = WTF::move(callbackAggregator)](auto& session) {
+         protectedThis->platformFlushCookies(session.sessionID(), [callbackAggregator] { });
+         session.storageManager().syncLocalStorage([callbackAggregator] { });
++#if PLATFORM(THYLACINE)
++        // A database in memory removes the files of its Blobs when it goes, and nobody ends a session before the process ends.
++        session.storageManager().close([callbackAggregator] { });
++#endif
+         session.notifyAdAttributionKitOfSessionTermination();
+     });
+ 
+@@ -1908,7 +1912,7 @@ void NetworkProcess::fetchWebsiteData(PAL::SessionID sessionID, OptionSet<Websit
          }
      }
  
@@ -115,7 +129,7 @@ index 3ee848dddf..cd1990ae8f 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
          callbackAggregator->m_websiteData.hostNamesWithHSTSCache = hostNamesWithHSTSCache(sessionID);
  #endif
-@@ -2030,7 +2030,7 @@ void NetworkProcess::deleteWebsiteDataImpl(PAL::SessionID sessionID, OptionSet<W
+@@ -2030,7 +2034,7 @@ void NetworkProcess::deleteWebsiteDataImpl(PAL::SessionID sessionID, OptionSet<W
      RELEASE_LOG(Storage, "NetworkProcess::deleteWebsiteDataImpl starts deleting data modified since %f for session %" PRIu64, modifiedSince.secondsSinceEpoch().value(), sessionID.toUInt64());
      CheckedPtr session = networkSession(sessionID);
  
@@ -124,7 +138,7 @@ index 3ee848dddf..cd1990ae8f 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
          clearHSTSCache(sessionID, modifiedSince);
  #endif
-@@ -2148,7 +2148,7 @@ void NetworkProcess::deleteWebsiteDataForOrigins(PAL::SessionID sessionID, Optio
+@@ -2148,7 +2152,7 @@ void NetworkProcess::deleteWebsiteDataForOrigins(PAL::SessionID sessionID, Optio
              networkStorageSession->deleteCookiesForHostnames(cookieHostNames, [clearTasksHandler] { });
      }
  
@@ -133,7 +147,7 @@ index 3ee848dddf..cd1990ae8f 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
          deleteHSTSCacheForHostNames(sessionID, HSTSCacheHostNames);
  #endif
-@@ -2308,7 +2308,7 @@ void NetworkProcess::deleteAndRestrictWebsiteDataForRegistrableDomains(PAL::Sess
+@@ -2308,7 +2312,7 @@ void NetworkProcess::deleteAndRestrictWebsiteDataForRegistrableDomains(PAL::Sess
      }
  
      Vector<String> hostnamesWithHSTSToDelete;
@@ -142,7 +156,7 @@ index 3ee848dddf..cd1990ae8f 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache)) {
          hostNamesWithHSTSCache = this->hostNamesWithHSTSCache(sessionID);
          hostnamesWithHSTSToDelete = filterForRegistrableDomains(domainsToDeleteAllScriptWrittenStorageFor, hostNamesWithHSTSCache);
-@@ -2450,7 +2450,7 @@ void NetworkProcess::registrableDomainsWithWebsiteData(PAL::SessionID sessionID,
+@@ -2450,7 +2454,7 @@ void NetworkProcess::registrableDomainsWithWebsiteData(PAL::SessionID sessionID,
              networkStorageSession->getHostnamesWithCookies(websiteData.hostNamesWithCookies);
      }
      

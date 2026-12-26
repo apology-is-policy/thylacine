@@ -4,7 +4,8 @@
 An image for people names neither its builder nor where it was built, and has no secret of the test account. What
 tools/build.sh does for that is taken out of it here and driven: the names it gives to compilers, no_builder_paths,
 the two ways into the pool with what tools/people-image.list keeps out of it, and the look at the end that lets the
-pool's record say `builder-paths=none`, `test-secrets=none` and `people-list=kept`. A stand-in for stratum-fs keeps the pool as a directory.
+pool's record say `builder-paths=none`, `test-secrets=none` and `people-list=kept`. A stand-in for stratum-fs keeps each of the two disks
+as a directory. Which disk a path goes to is asked for every path that the bake names.
 So are two places that take what this build did not make: Go's checkout, and the DOSBox-X of an earlier build. What cannot
 be driven here is read in the script, where a form that is not known is refused.
 tools/build.sh runs this before every target but clean; --mutants plants a fault for each case and wants it red.
@@ -24,14 +25,17 @@ SECRETS = {"usr/joey/joey.c": (r'#define DEV_MICHAEL_PASS "([^"]*)"', r'the trus
            "macrunner/pack-guest.py": (r'PUBLIC_PASSWORD = b"([^"]*)"',)}
 RECORD = "builder-paths=none\ntest-secrets=none\npeople-list=kept\n"
 # What the bench's own image for people has.
-LIST = "in /lib/\nin /version\nout /lib/games/\nout /game\nout bin/probe\nin bin/cat\n"
+LIST = "in /lib/\nin /thylacine-version\nout /lib/games/\nout /quake/\nout bin/probe\nin bin/cat\n"
 TOOLCHAINS = {name: f"cmake/Toolchain-aarch64-{name}.cmake" for name in ("pouch", "pouch-cxx", "userspace")}
 FILES = {"sh": "tools/build.sh", "wrapper": "tools/pouch-clang", "check": "tools/check-builder-paths.py", "people": "tools/people-image.py", "list": "tools/people-image.list",
          "config": "tools/build-config.sh", "preset": "configs/people.config", **TOOLCHAINS, **{path: path for path in SECRETS}}
+# The first word is -s, the second the socket: the name of a disk here.
 FS = '''#!/bin/sh
+on="$DISKS/$2"
 case "$3" in
-write) [ "$4" != /lib/refuse ] || exit 1; mkdir -p "$POOL$(dirname "$4")" && cat > "$POOL$4" ;;
-put) mkdir -p "$POOL$5" && cp -R "$4/." "$POOL$5" ;;
+write) [ "$4" != /lib/refuse ] || exit 1; mkdir -p "$on$(dirname "$4")" && cat > "$on$4" ;;
+put) mkdir -p "$on$5" && cp -R "$4/." "$on$5" ;;
+mkdir) mkdir "$on$4" ;;
 esac
 '''
 # What a toolchain gives to every compiler: by the command that a script cannot call, or in a list.
@@ -82,7 +86,8 @@ class Bench:
         # What it is built from is test-build-inputs.py's question.
         self.sysroot = cut(sh, "\nsysroot_is_stale() {", "\n}\n") + "sysroot_made_of() { echo made; }\n"
         self.sysroot_says = cut(sh, "\n    printf '%s\\n' \"${SOURCE_NAMES[", '.source-names"\n')
-        ways = cut(sh, "\n    pool_put() {", "\n    }\n") + cut(sh, "\n    pool_write() {", "\n    }\n")
+        self.disk_of = cut(sh, "\ndisk_of() {", "\n}\n")
+        ways = self.disk_of + "".join(cut(sh, f"\n    {way}() {{", "\n    }\n") for way in ("on_disk", "pool_put", "pool_write"))
         place = cut(sh, '\n    local pool_files="', 'mkdir -p "$pool_files"\n').replace("local ", "")
         end = cut(sh, "\n    no_builder_paths \"the pool's single files\"", "people-list=kept\\n' >> \"$BUILD_DIR/pool-contents\"\n")
         self.pool_first, self.pool_last = place + ways, end
@@ -98,19 +103,22 @@ class Bench:
         return p
 
     def bash(self, what, body, first_start="OFF", f=""):
-        """(exit, all that was said, the pool, the pool's record, are the copies there); each run has a build
-        directory of its own. No path is written into the script, since a directory may have any name."""
+        """(exit, all that was said, what is on the disks, the pool's record, are the copies there); each run has a build
+        directory of its own. No path is written into the script, since a directory may have any name. A file of the
+        system's disk has "system:" before its path."""
         b = tempfile.mkdtemp(prefix="b.", dir=self.top)
-        pool, contents = os.path.join(b, "pool"), os.path.join(b, "pool-contents")
-        os.mkdir(pool)
-        script = ("set -euo pipefail\nledger() { echo \"LEDGER $*\"; }\nstratum_fs_bin=$REPO_ROOT/fs sock_path=s\n"
+        disks, contents = os.path.join(b, "disks"), os.path.join(b, "pool-contents")
+        for disk in ("pool", "system"):
+            os.makedirs(os.path.join(disks, disk))
+        script = ("set -euo pipefail\nledger() { echo \"LEDGER $*\"; }\nstratum_fs_bin=$REPO_ROOT/fs sock_path=pool system_sock=system\n"
                   "stratumd_pid=$(sh -c 'sleep 20 > /dev/null 2>&1 & echo $!')\ntrap 'kill $stratumd_pid 2> /dev/null || true' EXIT\n"
                   + self.names + self.look + what + "\n" + body + "\n")
         env = {"PATH": os.path.join(self.repo, "bin") + ":" + os.environ["PATH"], "PYTHON": sys.executable, "PYTHONDONTWRITEBYTECODE": "1",
-               "HOME": self.home, "REPO_ROOT": self.repo, "BUILD_DIR": b, "B": b, "POOL": pool, "F": f,
+               "HOME": self.home, "REPO_ROOT": self.repo, "BUILD_DIR": b, "B": b, "DISKS": disks, "F": f,
                "first_start": first_start, "LC_ALL": "C", "TMPDIR": self.top}
         p = subprocess.run(["bash", "-c", script], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
-        has = sorted("/" + os.path.relpath(os.path.join(d, name), pool) for d, _, names in os.walk(pool) for name in names)
+        has = sorted(before + "/" + os.path.relpath(os.path.join(d, name), os.path.join(disks, disk)) for disk, before in (("pool", ""), ("system", "system:"))
+                     for d, _, names in os.walk(os.path.join(disks, disk)) for name in names)
         record = open(contents).read() if os.path.exists(contents) else ""
         return p.returncode, p.stdout, has, record, os.path.exists(os.path.join(b, "pool-files"))
 
@@ -149,18 +157,80 @@ def writers(sh):
     return found
 
 
+
+def words_of(var, lines, at, wanted):
+    """The words that `var` can have in lines[at]: those of the loop that the line is in, or of what set it last; x where
+    the script makes them only when it runs. None: a loop that is over by then set it, or a line that not every run comes
+    by, or a way that is not known here."""
+    indent = lambda line: len(line) - len(line.lstrip())
+    fixed = lambda words: ["x"] if re.search(r"[$`*]", words) else words.split()
+    if m := re.search(rf"\bfor {var} in ([^;]*); do\b", lines[at]):
+        return fixed(m[1])
+    least = indent(lines[at])
+    for before in reversed(lines[:at]):
+        inside, aside = indent(before) < least, indent(before) > least
+        if before.strip():
+            least = min(least, indent(before))
+        if m := re.match(rf"\s*for {var} in ([^;]*)(; do)?$", before):
+            return fixed(m[1]) if inside else None
+        if re.search(rf"\bread -r (\w+ )*{var}\b", before):
+            return wanted if inside else None
+        if re.search(rf"\bfor {var} in\b|\b{var}\+=|\b(read|readarray|mapfile|printf -v)\b[^;|&]*\s{var}\b", before):
+            return None
+        if m := re.search(rf"(?:^|[\s;&|(]){var}=(\"[^\"]*\"|[^\s;]*)", before):
+            if aside or re.search(r"\|\||&&|\bthen\b|\bdo\b", before[:m.start(1)]):
+                return None
+            return fixed(m[1].strip('"')) or ["x"]
+    return ["x"]
+
+
+def named(sh):
+    """({a path that the bake makes, writes or asks for: how it is written there}, what of it is not known). A name in a
+    path is one of the words of its loop where those are in the script, and x elsewhere."""
+    bake = cut(sh, "\npopulate_stratum_pool() {", "\n}\n")
+    lines = re.sub(r"\s*\\\n\s*", " ", re.sub(r"(?m)^\s*#.*\n", "", bake)).splitlines()
+    wanted = re.findall(r'(?m)^[A-Z][A-Z0-9]* (/[^\s"]+)"?$', bake)
+    paths, odd = {}, []
+    for at, line in enumerate(lines):
+        calls = re.findall(r'\bon_disk (?:put|chmod) \S+ ("[^"]*"|[^\s"]+)|\bon_disk (?:mkdir|read|readlink|stat|write) ("[^"]*"|[^\s"]+)'
+                           r'|\bpool_put "[^"]*" ("[^"]*"|[^\s"]+)|\bpool_write ("[^"]*"|[^\s"]+)', line)
+        if len(calls) != len(re.findall(r"\b(?:on_disk|pool_put|pool_write)\b(?!\(\)| sync)", line)):
+            odd.append(line.strip())
+        for as_written in ("".join(c).strip('"') for c in calls):
+            if as_written in ("$1", "$2"):    # inside the ways themselves
+                continue
+            ways = [as_written]
+            for var in re.findall(r"\$\{?(\w+)[^/}\"]*\}?", as_written):
+                words = words_of(var, lines, at, wanted)
+                if words is None:
+                    odd.append(f"{line.strip()}: who sets ${var}?")
+                    words = ["x"]
+                ways = [re.sub(rf"\$(?:{var}\b|\{{{var}[^}}]*\}})", word, way) for way in ways for word in words]
+            for way in ways:
+                paths[way] = as_written
+    return paths, odd + [f"{p} ({w})" for p, w in paths.items() if not p.startswith("/")]
+
+
 def read(sh):
     """[(name, a function that says (held, what was seen))] for what is read in the script, its long lines joined."""
     lines = re.sub(r"\s*\\\n\s*", " ", re.sub(r"(?m)^\s*#.*\n", "", sh)).splitlines()
     whole = "\n".join(lines)
-    fs = re.compile(r'"\$stratum_fs_bin" -s "\$sock_path"\s+(\w+)')
-    into = sorted(v for v in fs.findall(whole) if v not in ("sync", "read", "readlink", "stat", "mkdir", "chmod"))
-    odd = [x for x in lines if "stratum_fs_bin" in fs.sub("", x) and not re.match(r"\s*(local stratum_fs_bin=|(if )?\[\[ (! )?-[fx] |echo [^|]*$)", x)]
+    # One way alone gives the program a disk, and it is asked for by its name and with a word that is known.
+    way = re.sub(r"\s*\\\n\s*", " ", cut(sh, "\n    on_disk() {", "\n    }\n"))
+    into = sorted(v for v in re.findall(r"\bon_disk (\S+)", whole) if v not in ("sync", "read", "readlink", "stat", "mkdir", "chmod"))
+    odd = [x for x in whole.replace(way, "\n").splitlines()
+           if "stratum_fs_bin" in x and not re.match(r"\s*(local stratum_fs_bin=|(if )?\[\[ (! )?-[fx] |echo [^|]*$)", x)]
     calls = [x for x in lines if re.search(r"\bpool_(put|write)\b(?!\(\) \{)", x)]
     loose = [x for x in calls if not re.search(r"\bpool_(put|write) [^|]*\|\| \{ [^}]*exit 1; \}$", x)]
     # A linker gets objects and no source, so it has no use for the names.
     compilers = [x for x in lines if "--target=aarch64-thylacine" in x and (" -c " in x or ".o" not in x)]
     nameless = [x for x in compilers if "SOURCE_NAMES[" not in x and 'CFLAGS="$musl_cflags"' not in x]
+
+    def trapped():
+        at = [i for i, x in enumerate(lines) if x.strip() == "local stratumd_pid=$!"]
+        after = [x.strip() for x in lines[at[0] + 1:at[0] + 4]] if len(at) == 1 else []
+        return (len(after) == 3 and after[0].startswith('"$stratumd_bin" "$system_img" ') and after[0].endswith(" &") and after[1] == "local system_pid=$!"
+                and after[2].startswith('trap "kill -TERM $stratumd_pid $system_pid ')), f"behind the first stratumd: {after}"
 
     def next_to(*texts):
         there = re.search(r"(?m)^\s*" + r"\n\s*".join(map(re.escape, texts)), whole) is not None
@@ -175,7 +245,16 @@ def read(sh):
         ("the ramfs is sorted, looked at, and next packed", next_to(
             'people_image ramfs "$ramfs_src" || exit 1', 'no_builder_paths "the ramfs" "$ramfs_src" || exit 1',
             'python3 "$REPO_ROOT/tools/mkcpio.py" "$ramfs_src" "$ramfs_out"')),
-        ("nothing that can fail stands between stratumd and its trap", next_to("local stratumd_pid=$!", 'trap "kill -TERM $stratumd_pid')),
+        ("nothing that can fail stands between the two stratumds and their trap", trapped),
+        ("a bake has its mark from the first step", next_to(
+            'rm -f "$pool_img" "$keyfile" "$system_img" "$system_key" "$fixtures/system-disk.version"', ': > "$fixtures/system-disk.version.new"')),
+        ("a ramfs beside half a bake is refused", next_to('whole_bake || exit 1', 'if [[ -f "$BUILD_DIR/fixtures/system-disk.version" ]]; then')),
+        ("one file of a bake has its name before the end", lambda: (
+            len(re.findall(r'> "\$fixtures/system-disk\.version"', whole)) == 0 and whole.count('"$fixtures/system-disk.version"') == 3, "it is written under its own name")),
+        ("the text that says a bake is whole gets its name when both have ended", next_to(
+            'wait "$stratumd_pid" 2>/dev/null || ended=$?', 'wait "$system_pid" 2>/dev/null || ended=$?',
+            '[[ "$ended" == 0 ]] || { echo "==> populate pool: a file server ended with $ended, and what it held may not be on its disk" >&2; exit 1; }',
+            'mv "$fixtures/system-disk.version.new" "$fixtures/system-disk.version" || exit 1')),
     ]
 
 
@@ -228,6 +307,26 @@ def cases(files):
                     and (rc != 0 or not left)), f"exit {rc}, the pool has {pool}, its record {record!r}, copies left {left}: {out}"
         return run
 
+    def places():
+        """Each path that the bake names has a disk, and the directory that it is made in is on that disk too."""
+        paths, odd = named(files["sh"])
+        asked = sorted({p for path in paths for p in (path, os.path.dirname(path)) if p != "/"} | {"/lib/halcyon/profile", "/lib/aurora/config.tmp"})
+        rc, out, *_ = b.bash(b.disk_of, "while read -r p; do echo \"$p: $(disk_of \"$p\" || true)\"; done <<'PATHS'\n" + "\n".join(asked) + "\nPATHS\ndisk_of /nobody/x || echo NONE")
+        disks = dict(re.findall(r"(?m)^(/\S*): ([a-z ]*)$", out))
+        none = [p for p in asked if not disks.get(p)]
+        apart = [p for p in paths if os.path.dirname(p) != "/" and not set(disks.get(p, "").split()) <= set(disks.get(os.path.dirname(p), "").split())]
+        want = {"/thylacine-version": "system pool", "/lib": "system pool", "/etc": "system pool", "/goroot": "system", "/manual": "system", "/lib/halcyon/profile": "system",
+                "/etc/ssl/certs/ca-certificates.crt": "system", "/tmp": "pool", "/var/lib/corvus": "pool", "/lib/aurora/config.tmp": "pool", "/lib/pouch-links": "pool"}
+        other = {p: disks.get(p) for p, d in want.items() if disks.get(p) != d}
+        return (rc == 0 and len(paths) > 60 and not (odd or none or apart or other) and out.rstrip().endswith("NONE"),
+                f"{len(paths)} paths; not known: {odd}; no disk: {none}; not where their directory is: {apart}; elsewhere than meant: {other}; {out[-200:]}")
+
+    def ways(body, want_rc, want):
+        def run():
+            rc, out, has, *_ = b.bash(b.pool_first, body)
+            return rc == want_rc and has == want, f"exit {rc}, the disks have {has}: {out}"
+        return run
+
     def sorted_out(first_start, names, want_rc, want):
         def run():
             d = f"r{first_start}{len(names)}"
@@ -275,8 +374,9 @@ def cases(files):
         out = b.bash(b.sysroot, body)[1]
         return out.splitlines() == ["same fresh", "moved fresh", "renamed stale", "none stale"], out
     # As the bakes do it: a file made for this, written, and gone before anybody looks at the end.
-    gone = 'echo fine > "$B/tmp"; pool_write /lib/a < "$B/tmp"; rm "${B:?}/tmp"; echo word | pool_write /version'
-    named = gone + '; printf "x %s y" "$HOME/a.c" | pool_write /lib/b'
+    gone = 'echo fine > "$B/tmp"; pool_write /lib/a < "$B/tmp"; rm "${B:?}/tmp"; echo word | pool_write /thylacine-version'
+    with_name = gone + '; printf "x %s y" "$HOME/a.c" | pool_write /lib/b'
+    both = ["/thylacine-version", "system:/lib/a", "system:/thylacine-version"]
     late = 'printf "x %s y" "$HOME/a.c" | pool_write /lib/late || { echo "not written"; exit 9; }'
     return (b, outside), [
         ("clang is told both names, in both spellings", clang), ("rustc too", rust), ("tools/pouch-clang too", pouch),
@@ -298,32 +398,50 @@ def cases(files):
         ("a test account's password, for people", look(b, word, "ON", 7, "REFUSED")), ("the password, for a developer", look(b, word, "OFF", 0, "none says")),
         ("its imperium key, for people", look(b, key, "ON", 7, "REFUSED")), ("they are the ones that joey gives it", secrets),
         ("what is not there, for people", look(b, "", "ON", 7, "NOT LOOKED AT")), ("what is not there, for a developer", look(b, "", "OFF", 7, "NOT LOOKED AT")),
-        ("a tree goes into the pool", tree("ON", "fine", 0, ["/lib/x/lib/a"])), ("one with a path does not, for people", tree("ON", b.home + "/a", 7, [])),
-        ("nor by a link", tree("ON", b.home + "/a", 7, [], True)), ("and does for a developer", tree("OFF", b.home + "/b", 0, ["/lib/x/lib/a"])),
-        ("single files whose sources are gone", single("ON", gone, 0, ["/lib/a", "/version"], RECORD)),
-        ("a file that people do not get", single("ON", "echo a | pool_write /game || { echo 'not written'; exit 9; }", 9, [], "", "not written")),
-        ("a file that only a developer gets", single("OFF", "echo a | pool_write /game", 0, ["/game"], "")),
+        ("a tree goes into the pool", tree("ON", "fine", 0, ["system:/lib/x/lib/a"])), ("one with a path does not, for people", tree("ON", b.home + "/a", 7, [])),
+        ("nor by a link", tree("ON", b.home + "/a", 7, [], True)), ("and does for a developer", tree("OFF", b.home + "/b", 0, ["system:/lib/x/lib/a"])),
+        ("single files whose sources are gone", single("ON", gone, 0, both, RECORD)),
+        ("a file that people do not get", single("ON", "echo a | pool_write /quake/x || { echo 'not written'; exit 9; }", 9, [], "", "not written")),
+        ("a file that only a developer gets", single("OFF", "echo a | pool_write /quake/x", 0, ["/quake/x"], "")),
         ("a file nobody has decided on", single("OFF", "echo a | pool_write /new || { echo 'not written'; exit 9; }", 9, [], "", "no line in")),
         ("a tree with something that people do not get", single("ON", 'mkdir -p "$B/t/games"; echo a > "$B/t/games/x"; pool_put "$B/t" /lib || { echo "not put"; exit 9; }', 9, [], "", "not put")),
         ("a program that people do not get", sorted_out("ON", ["bin/cat", "bin/probe"], 0, ["bin/cat"])),
         ("a program that people are to have and that is not there", sorted_out("ON", ["bin/probe"], 1, [])),
-        ("a file that people are to have and that is not there", single("ON", "echo a | pool_write /version", 1, ["/version"], "", "people are to have")),
-        ("the same, for a developer's pool", single("OFF", "echo a | pool_write /version", 0, ["/version"], "")),
+        ("a file that people are to have and that is not there", single("ON", "echo a | pool_write /thylacine-version", 1, [both[0], both[2]], "", "people are to have")),
+        ("the same, for a developer's pool", single("OFF", "echo a | pool_write /thylacine-version", 0, [both[0], both[2]], "")),
         ("a developer keeps it", sorted_out("OFF", ["bin/cat", "bin/probe"], 0, ["bin/cat", "bin/probe"])),
         ("a program nobody has decided on", sorted_out("OFF", ["bin/cat", "bin/new", "bin/probe"], 1, ["bin/cat", "bin/new", "bin/probe"])),
-        ("a developer's pool says nothing of it", single("OFF", gone, 0, ["/lib/a", "/version"], "")),
-        ("a path in a single file, for people", single("ON", named, 1, ["/lib/a", "/lib/b", "/version"], "", "pool-files/lib/b")),
-        ("a path in a single file, for a developer", single("OFF", named, 0, ["/lib/a", "/lib/b", "/version"], "", "LEDGER")),
-        ("a path in its name in the pool", single("ON", 'echo a | pool_write "/lib$HOME/b"', 1, ["/lib" + b.home + "/b"], "", "REFUSED")),
+        ("a developer's pool says nothing of it", single("OFF", gone, 0, both, "")),
+        ("a path in a single file, for people", single("ON", with_name, 1, sorted(both + ["system:/lib/b"]), "", "pool-files/lib/b")),
+        ("a path in a single file, for a developer", single("OFF", with_name, 0, sorted(both + ["system:/lib/b"]), "", "LEDGER")),
+        ("a path in its name in the pool", single("ON", 'echo a | pool_write "/lib$HOME/b"', 1, ["system:/lib" + b.home + "/b"], "", "REFUSED")),
         ("a write that fails is told", single("ON", 'echo a | pool_write /lib/refuse || { echo "not written"; exit 9; }', 9, [], "", "not written")),
-        ("a write behind the look at the end", single("ON", gone, 9, ["/lib/a", "/version"], RECORD, "not written", late)),
+        ("a write behind the look at the end", single("ON", gone, 9, both, RECORD, "not written", late)),
+        ("each path of the bake has a disk", places),
+        ("a directory of both disks is made on both", ways('on_disk mkdir /lib && on_disk mkdir /lib/aurora && on_disk mkdir /lib/beacon\n'
+                                                          'for d in "$DISKS"/*/lib/*; do echo x > "$d/f"; done', 0, ["/lib/aurora/f", "system:/lib/beacon/f"])),
+        ("a path that no disk is named for stops the bake", ways('on_disk mkdir /nobody || exit 9', 9, [])),
         *read(files["sh"]),
     ]
 
 
 LOOK_AT_THE_END = """    no_builder_paths "the pool's single files" "$pool_files" ||"""
 LOOK_AT_THE_RAMFS = '    no_builder_paths "the ramfs" "$ramfs_src" || exit 1\n'
+AT = "    local cabundle_src="    # a line of the bake, behind its loops
 MUTANTS = [  # (name, which file, from, to, the case that is meant)
+    ("a new place by a name that a loop used", "sh", AT, '    d=/new\n    on_disk mkdir "$d" || { echo no >&2; kill -TERM "$stratumd_pid"; exit 1; }\n' + AT, "each path of the bake has a disk"),
+    ("a new file by a name that a loop used", "sh", AT, '    d=/new/file\n    echo a | pool_write "$d" || { echo no >&2; kill -TERM "$stratumd_pid"; exit 1; }\n' + AT, "each path of the bake has a disk"),
+    ("a new place in one branch", "sh", AT, '    if [[ -d /x ]]; then\n        d=/new\n    else\n        d=/lib\n    fi\n    on_disk mkdir "$d" || { echo no >&2; kill -TERM "$stratumd_pid"; exit 1; }\n' + AT, "each path of the bake has a disk"),
+    ("a new place unless", "sh", AT, '    d=/new\n    [[ ! -d /x ]] || d=/lib\n    on_disk mkdir "$d" || { echo no >&2; kill -TERM "$stratumd_pid"; exit 1; }\n' + AT, "each path of the bake has a disk"),
+    ("a new place by a longer name", "sh", AT, '    d=/lib\n    d+=/../new\n    on_disk mkdir "$d" || { echo no >&2; kill -TERM "$stratumd_pid"; exit 1; }\n' + AT, "each path of the bake has a disk"),
+    ("a new place that is read", "sh", AT, '    d=/lib\n    IFS= read -rd "" d <<< /new\n    on_disk mkdir "$d" || { echo no >&2; kill -TERM "$stratumd_pid"; exit 1; }\n' + AT, "each path of the bake has a disk"),
+    ("the name before both have ended", "sh", '    local ended=0\n', '    mv "$fixtures/system-disk.version.new" "$fixtures/system-disk.version" || exit 1\n    local ended=0\n', "one file of a bake has its name before the end"),
+    ("a server that ended badly", "sh", '    wait "$system_pid" 2>/dev/null || ended=$?\n', '    wait "$system_pid" 2>/dev/null || true\n', "the text that says a bake is whole gets its name when both have ended"),
+    ("a bake begins without its mark", "sh", '    : > "$fixtures/system-disk.version.new"\n', "", "a bake has its mark from the first step"),
+    ("nobody asks whether the bake is whole", "sh", "    whole_bake || exit 1\n", "", "a ramfs beside half a bake is refused"),
+    ("the name before the end of the bake", "sh", '> "$fixtures/system-disk.version.new"\n', '> "$fixtures/system-disk.version"\n', "one file of a bake has its name before the end"),
+    ("a new place in a loop of one line", "sh", AT, '    for d in /new; do on_disk mkdir "$d" || { echo no >&2; kill -TERM "$stratumd_pid"; exit 1; }; done\n' + AT, "each path of the bake has a disk"),
+    ("a new place in a loop of another form", "sh", AT, '    for d in /new\n    do\n        on_disk mkdir "$d" || { echo no >&2; kill -TERM "$stratumd_pid"; exit 1; }\n    done\n' + AT, "each path of the bake has a disk"),
     ("clang is not told the real home", "sh", '"-ffile-prefix-map=$HOME_REAL=/build"\n', '\n', "clang is told both names, in both spellings"),
     ("the tree without its links", "sh", ' "-ffile-prefix-map=$REPO_REAL=/thylacine" )', " )", "clang is told both names, in both spellings"),
     ("rustc is told of the home last", "sh", '"$1" "$HOME" "$HOME_REAL" "$REPO_ROOT" "$REPO_REAL"', '"$1" "$REPO_ROOT" "$REPO_REAL" "$HOME" "$HOME_REAL"', "rustc too"),
@@ -357,9 +475,15 @@ MUTANTS = [  # (name, which file, from, to, the case that is meant)
     ("a traceback is a find", "sh", "        3:*)  ledger", "        [123]:*)  ledger", "what is not there, for a developer"),
     ("a tree is not looked at", "sh", '        no_builder_paths "$2" "$1" || return 1\n', "", "one with a path does not, for people"),
     ("a link is looked at by its name alone", "check", "    if not os.path.isdir(path):\n", "    if os.path.islink(path):\n        yield path, '/'\n        return\n    if not os.path.isdir(path):\n", "nor by a link"),
-    ("the copy is not kept", "sh", 'cat > "$pool_files$1" \\\n            && "$stratum_fs_bin" -s "$sock_path" write "$1" < "$pool_files$1"',
-     '"$stratum_fs_bin" -s "$sock_path" write "$1"', "a path in a single file, for people"),
-    ("a failed write is not told", "sh", 'write "$1" < "$pool_files$1"\n', 'write "$1" < "$pool_files$1" || true\n', "a write that fails is told"),
+    ("the copy is not kept", "sh", '            && on_disk write "$1"\n', '            && on_disk write "$1" && rm "$pool_files$1"\n', "a path in a single file, for people"),
+    ("a failed write is not told", "sh", '            && on_disk write "$1"\n', '            && on_disk write "$1" || true\n', "a write that fails is told"),
+    ("nor by the way to a disk", "sh", '-s "$d" "$@"; fi || return 1\n', '-s "$d" "$@"; fi || true\n', "a write that fails is told"),
+    ("/tmp is on no disk", "sh", "        /tmp/|/var/*|", "        /var/*|", "each path of the bake has a disk"),
+    ("the test links are the system's", "sh", "        /lib/pouch-links/*)  ", "        /lib/no-links/*)  ", "each path of the bake has a disk"),
+    ("the certificates are the pool's", "sh", "/deck/*|/etc/ssl/*)", "/deck/*)", "each path of the bake has a disk"),
+    ("the system's files go into the pool", "sh", "/etc/ssl/*)          echo system ;;", "/etc/ssl/*)          echo pool ;;", "a tree goes into the pool"),
+    ("a directory of both is made on one", "sh", '-s "$d" "$@"; fi || return 1\n', '-s "$d" "$@"; fi; return $?\n', "a directory of both disks is made on both"),
+    ("a path of nobody's is the pool's", "sh", '(disk_of)" >&2; return 1 ;;', '(disk_of)" >&2; echo pool ;;', "a path that no disk is named for stops the bake"),
     ("the end is not looked at", "sh", LOOK_AT_THE_END, LOOK_AT_THE_END.replace("$pool_files", "$REPO_ROOT/fs"), "a path in its name in the pool"),
     ("nor in a developer's image", "sh", LOOK_AT_THE_END, LOOK_AT_THE_END.replace("$pool_files", "$REPO_ROOT/fs"), "a path in a single file, for a developer"),
     ("a developer's pool says that it is clean", "sh", """    [[ "$first_start" != ON ]] || printf 'builder-paths=none""", """    printf 'builder-paths=none""", "a developer's pool says nothing of it"),
@@ -392,7 +516,7 @@ MUTANTS = [  # (name, which file, from, to, the case that is meant)
     ("the kernel is not looked at", "sh", '    no_builder_paths "the kernel" "$KERNEL_BUILD/thylacine.bin" || exit 1\n', "", "the kernel is looked at, and next said whom it is for"),
     ("the ramfs is not looked at", "sh", LOOK_AT_THE_RAMFS, "", "the ramfs is sorted, looked at, and next packed"),
     ("a file comes behind the look at the ramfs", "sh", LOOK_AT_THE_RAMFS, LOOK_AT_THE_RAMFS + '    cp x "$ramfs_src/bin/"\n', "the ramfs is sorted, looked at, and next packed"),
-    ("a step between stratumd and its trap", "sh", "    local stratumd_pid=$!\n", '    local stratumd_pid=$!\n    mkdir -p "$BUILD_DIR/more"\n', "nothing that can fail stands between stratumd and its trap"),
+    ("a step between stratumd and its trap", "sh", "    local stratumd_pid=$!\n", '    local stratumd_pid=$!\n    mkdir -p "$BUILD_DIR/more"\n', "nothing that can fail stands between the two stratumds and their trap"),
 ]
 
 

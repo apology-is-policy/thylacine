@@ -629,6 +629,11 @@ under `thylacine/`.
 - *The disk cache keeps every body in its record.* `shouldStoreBodyAsBlob` says no here: elsewhere a large body is a file of its own
   that its records share by hard links and that is filled through a shared map, and the C library has neither. What a database keeps
   beside itself is copied where upstream would link it (`hardLinkOrCopyFile`).
+- *Databases in memory* (all of them without a home, and those of other sites' frames always) have a directory of their own for
+  what they keep in files: `SQLiteIDBBackingStore::addRecord` makes it in `/tmp` at the first Blob, `~SQLiteMemoryIDBBackingStore`
+  deletes it, and `NetworkProcess::didClose` closes the storage behind its last sync, so that the destructor runs. Upstream writes
+  `1.blob` into the directory the program was started in, under the same name for every site: one site's frame was given what another
+  site had stored in an earlier run. A private session refuses Blobs in databases (upstream's rule, webkit.org/b/156347).
 - *Canvases without a page* (`OffscreenCanvas`, in workers too) are on, as in GTK and WPE: their pictures reach the page through its
   ordinary painting.
 - *A host without hyphae.* The port also builds for the Linux host that builds it: `CMAKE_SYSTEM_NAME` picks

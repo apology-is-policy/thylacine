@@ -57,8 +57,9 @@ fn parse_args() -> Result<(Mode, BeaconMode), i64> {
             } else if arg == "--check" {
                 check = true;
             } else if arg == "-h" || arg == "--help" {
-                io::out(USAGE.as_bytes());
-                return Err(0);
+                let mut out = io::OutSink::new();
+                out.put(USAGE.as_bytes());
+                return Err(out.finish("manual", 0));
             } else if let Some(when) = arg.strip_prefix("--beacon=") {
                 match BeaconMode::parse_when(when) {
                     Some(m) => flag = m,
@@ -199,11 +200,7 @@ fn contents(tier: Tier) -> i64 {
         .collect();
     let mut out = io::OutSink::new();
     render::render_contents(&listed, tier, &mut |chunk| out.put(chunk));
-    if out.failed() {
-        eprintln!("manual: write error");
-        return 1;
-    }
-    0
+    out.finish("manual", 0)
 }
 
 fn show(operand: &str, tier: Tier) -> i64 {
@@ -254,11 +251,7 @@ fn show(operand: &str, tier: Tier) -> i64 {
     let width = plain_width(tier);
     let mut out = io::OutSink::new();
     render::render(&src, tier, width, &mut |chunk| out.put(chunk));
-    if out.failed() {
-        eprintln!("manual: write error");
-        return 1;
-    }
-    0
+    out.finish("manual", 0)
 }
 
 fn check(paths: &[String]) -> i64 {

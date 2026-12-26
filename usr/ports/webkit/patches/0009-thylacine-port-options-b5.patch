@@ -1,6 +1,6 @@
-From a192219a8b9d5b62d247ce2d58cd49249f082957 Mon Sep 17 00:00:00 2001
+From 093c93a4abeb8df4e9d53de01bea896bea6a4054 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 09:48:23 +0100
+Date: Sat, 26 Dec 2026 10:21:22 +0100
 Subject: [PATCH 09/12] thylacine: B-5 the port's options and its platform
  files
 
@@ -24,17 +24,21 @@ The port can be built for the host that builds it too (CMAKE_SYSTEM_NAME other
 than Thylacine): with WebKit's own unix sockets in place of hyphae, so its page
 can be looked at before there is a device.
 
+FileSystem::createTemporaryDirectory() of the systems without an implementation
+of their own left out the slash and the end of the string.
+
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  .../Preferences/UnifiedWebPreferences.yaml    |   8 +-
  Source/WTF/wtf/CurrentTime.cpp                |  10 +-
+ Source/WTF/wtf/FileSystem.cpp                 |  10 +-
  Source/WTF/wtf/NumberOfCores.cpp              |   4 +-
  Source/WTF/wtf/PlatformThylacine.cmake        |  52 ++++++++
  Source/WTF/wtf/PlatformUse.h                  |   2 +-
  Source/cmake/OptionsThylacine.cmake           | 123 ++++++++++++++++++
  Source/cmake/WebKitCommon.cmake               |   1 +
- 7 files changed, 192 insertions(+), 8 deletions(-)
+ 8 files changed, 196 insertions(+), 14 deletions(-)
  create mode 100644 Source/WTF/wtf/PlatformThylacine.cmake
  create mode 100644 Source/cmake/OptionsThylacine.cmake
 
@@ -103,6 +107,32 @@ index f4b97e5614..c1acbade00 100644
  #else
      static double lastTime = 0;
      double currentTimeNow = currentTime();
+diff --git a/Source/WTF/wtf/FileSystem.cpp b/Source/WTF/wtf/FileSystem.cpp
+index 7771695d64..3bb3d94c04 100644
+--- a/Source/WTF/wtf/FileSystem.cpp
++++ b/Source/WTF/wtf/FileSystem.cpp
+@@ -837,17 +837,15 @@ String pathByAppendingComponents(StringView path, std::span<const StringView> co
+ String createTemporaryDirectory()
+ {
+     std::error_code ec;
+-    std::string tempDir = std::filesystem::temp_directory_path(ec);
++    auto temporaryDirectory = std::filesystem::temp_directory_path(ec);
+     if (ec)
+         return String();
+ 
+-    std::string newTempDirTemplate = tempDir + "XXXXXXXX";
+-
+-    Vector<char> newTempDir(std::span<const char> { newTempDirTemplate });
+-    if (!mkdtemp(newTempDir.mutableSpan().data()))
++    auto newDirectory = (temporaryDirectory / "WebKit-XXXXXX").string();
++    if (!mkdtemp(newDirectory.data()))
+         return String();
+ 
+-    return stringFromFileSystemRepresentation(newTempDir.span().data());
++    return stringFromFileSystemRepresentation(newDirectory.c_str());
+ }
+ 
+ #endif // !OS(WINDOWS) && !PLATFORM(COCOA)
 diff --git a/Source/WTF/wtf/NumberOfCores.cpp b/Source/WTF/wtf/NumberOfCores.cpp
 index 74e17da4de..70cb071fb6 100644
 --- a/Source/WTF/wtf/NumberOfCores.cpp

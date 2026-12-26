@@ -63,6 +63,32 @@ index f4b97e5..c1acbad 100644
  #else
      static double lastTime = 0;
      double currentTimeNow = currentTime();
+diff --git a/Source/WTF/wtf/FileSystem.cpp b/Source/WTF/wtf/FileSystem.cpp
+index 7771695..3bb3d94 100644
+--- a/Source/WTF/wtf/FileSystem.cpp
++++ b/Source/WTF/wtf/FileSystem.cpp
+@@ -837,17 +837,15 @@ String pathByAppendingComponents(StringView path, std::span<const StringView> co
+ String createTemporaryDirectory()
+ {
+     std::error_code ec;
+-    std::string tempDir = std::filesystem::temp_directory_path(ec);
++    auto temporaryDirectory = std::filesystem::temp_directory_path(ec);
+     if (ec)
+         return String();
+ 
+-    std::string newTempDirTemplate = tempDir + "XXXXXXXX";
+-
+-    Vector<char> newTempDir(std::span<const char> { newTempDirTemplate });
+-    if (!mkdtemp(newTempDir.mutableSpan().data()))
++    auto newDirectory = (temporaryDirectory / "WebKit-XXXXXX").string();
++    if (!mkdtemp(newDirectory.data()))
+         return String();
+ 
+-    return stringFromFileSystemRepresentation(newTempDir.span().data());
++    return stringFromFileSystemRepresentation(newDirectory.c_str());
+ }
+ 
+ #endif // !OS(WINDOWS) && !PLATFORM(COCOA)
 diff --git a/Source/WTF/wtf/NumberOfCores.cpp b/Source/WTF/wtf/NumberOfCores.cpp
 index 74e17da..70cb071 100644
 --- a/Source/WTF/wtf/NumberOfCores.cpp
@@ -156,6 +182,55 @@ index 0c16afb..73d0e82 100644
  #define USE_COORDINATED_GRAPHICS_ASYNC_SCROLLBAR 1
  #endif
  
+diff --git a/Source/WebCore/Modules/indexeddb/server/SQLiteIDBBackingStore.cpp b/Source/WebCore/Modules/indexeddb/server/SQLiteIDBBackingStore.cpp
+index 68d8b1f..5d89968 100644
+--- a/Source/WebCore/Modules/indexeddb/server/SQLiteIDBBackingStore.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/SQLiteIDBBackingStore.cpp
+@@ -1988,6 +1988,15 @@ IDBError SQLiteIDBBackingStore::addRecord(const IDBResourceIdentifier& transacti
+         return IDBError { ExceptionCode::UnknownError, "Attempt to store a record in an object store in a read-only transaction"_s };
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // A database in memory has no directory, and an empty path is the process' current one: there the databases of all websites would share their names.
++    if (!value.blobURLs().isEmpty() && m_databaseDirectory.isEmpty()) {
++        m_databaseDirectory = FileSystem::createTemporaryDirectory();
++        if (m_databaseDirectory.isEmpty())
++            return IDBError { ExceptionCode::UnknownError, "Unable to make a directory for Blob/File data"_s };
++    }
++#endif
++
+     auto keyBuffer = serializeIDBKeyData(keyData);
+     if (!keyBuffer) {
+         LOG_ERROR("Unable to serialize IDBKey to be stored in an object store");
+diff --git a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
+index d9ee863..b39d78a 100644
+--- a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
+@@ -31,6 +31,7 @@
+ #include "IDBSerialization.h"
+ #include "Logging.h"
+ #include "SQLiteDatabase.h"
++#include <wtf/FileSystem.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore {
+@@ -43,7 +44,16 @@ SQLiteMemoryIDBBackingStore::SQLiteMemoryIDBBackingStore(const IDBDatabaseIdenti
+ {
+ }
+ 
++#if PLATFORM(THYLACINE)
++SQLiteMemoryIDBBackingStore::~SQLiteMemoryIDBBackingStore()
++{
++    // Made by addRecord() for the files of Blobs.
++    if (!databaseDirectory().isEmpty())
++        FileSystem::deleteNonEmptyDirectory(databaseDirectory());
++}
++#else
+ SQLiteMemoryIDBBackingStore::~SQLiteMemoryIDBBackingStore() = default;
++#endif
+ 
+ IDBError SQLiteMemoryIDBBackingStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info)
+ {
 diff --git b/Source/WebCore/PAL/pal/PlatformThylacine.cmake b/Source/WebCore/PAL/pal/PlatformThylacine.cmake
 new file mode 100644
 index 0000000..0a85df1
@@ -1135,10 +1210,21 @@ index 55bea0d..1748b24 100644
          m_compositing = enable;
          
 diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
-index 3ee848d..cd1990a 100644
+index 3ee848d..9a1a08d 100644
 --- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
-@@ -1908,7 +1908,7 @@ void NetworkProcess::fetchWebsiteData(PAL::SessionID sessionID, OptionSet<Websit
+@@ -275,6 +275,10 @@ void NetworkProcess::didClose(IPC::Connection&)
+     forEachNetworkSession([protectedThis = Ref { *this }, callbackAggregator = WTF::move(callbackAggregator)](auto& session) {
+         protectedThis->platformFlushCookies(session.sessionID(), [callbackAggregator] { });
+         session.storageManager().syncLocalStorage([callbackAggregator] { });
++#if PLATFORM(THYLACINE)
++        // A database in memory removes the files of its Blobs when it goes, and nobody ends a session before the process ends.
++        session.storageManager().close([callbackAggregator] { });
++#endif
+         session.notifyAdAttributionKitOfSessionTermination();
+     });
+ 
+@@ -1908,7 +1912,7 @@ void NetworkProcess::fetchWebsiteData(PAL::SessionID sessionID, OptionSet<Websit
          }
      }
  
@@ -1147,7 +1233,7 @@ index 3ee848d..cd1990a 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
          callbackAggregator->m_websiteData.hostNamesWithHSTSCache = hostNamesWithHSTSCache(sessionID);
  #endif
-@@ -2030,7 +2030,7 @@ void NetworkProcess::deleteWebsiteDataImpl(PAL::SessionID sessionID, OptionSet<W
+@@ -2030,7 +2034,7 @@ void NetworkProcess::deleteWebsiteDataImpl(PAL::SessionID sessionID, OptionSet<W
      RELEASE_LOG(Storage, "NetworkProcess::deleteWebsiteDataImpl starts deleting data modified since %f for session %" PRIu64, modifiedSince.secondsSinceEpoch().value(), sessionID.toUInt64());
      CheckedPtr session = networkSession(sessionID);
  
@@ -1156,7 +1242,7 @@ index 3ee848d..cd1990a 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
          clearHSTSCache(sessionID, modifiedSince);
  #endif
-@@ -2148,7 +2148,7 @@ void NetworkProcess::deleteWebsiteDataForOrigins(PAL::SessionID sessionID, Optio
+@@ -2148,7 +2152,7 @@ void NetworkProcess::deleteWebsiteDataForOrigins(PAL::SessionID sessionID, Optio
              networkStorageSession->deleteCookiesForHostnames(cookieHostNames, [clearTasksHandler] { });
      }
  
@@ -1165,7 +1251,7 @@ index 3ee848d..cd1990a 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
          deleteHSTSCacheForHostNames(sessionID, HSTSCacheHostNames);
  #endif
-@@ -2308,7 +2308,7 @@ void NetworkProcess::deleteAndRestrictWebsiteDataForRegistrableDomains(PAL::Sess
+@@ -2308,7 +2312,7 @@ void NetworkProcess::deleteAndRestrictWebsiteDataForRegistrableDomains(PAL::Sess
      }
  
      Vector<String> hostnamesWithHSTSToDelete;
@@ -1174,7 +1260,7 @@ index 3ee848d..cd1990a 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache)) {
          hostNamesWithHSTSCache = this->hostNamesWithHSTSCache(sessionID);
          hostnamesWithHSTSToDelete = filterForRegistrableDomains(domainsToDeleteAllScriptWrittenStorageFor, hostNamesWithHSTSCache);
-@@ -2450,7 +2450,7 @@ void NetworkProcess::registrableDomainsWithWebsiteData(PAL::SessionID sessionID,
+@@ -2450,7 +2454,7 @@ void NetworkProcess::registrableDomainsWithWebsiteData(PAL::SessionID sessionID,
              networkStorageSession->getHostnamesWithCookies(websiteData.hostNamesWithCookies);
      }
      

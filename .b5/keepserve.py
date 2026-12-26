@@ -3,6 +3,7 @@
 # what a page of another site needs (its answers name the asking page's origin), and /saw, whose title names the cookies that came;
 # on TLSPORT the same with a certificate nobody vouches for (made here, a copy to CERTFILE): a browser that shows a page from it checks nothing.
 # /how says in its title which way the request came; ?set asks for https from now on, ?short for 100 seconds, ?forget takes that back.
+# /frames holds two frames of other sites; each puts its name into a Blob in a database of the same name, and says what it finds there when both have.
 # /guard names the cookies that came; ?secure sets one for https alone, ?plain tries to stand three beside it. /flood leaves 400 cookies. /turn goes on to /turned, both ask for a moving change.
 import gzip, http.server, os, socketserver, ssl, subprocess, sys, tempfile, threading
 root,port,tls=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
@@ -31,6 +32,30 @@ class Answer(http.server.SimpleHTTPRequestHandler):
         if self.path=='/flood': return self.say(b'<!doctype html><script>for (let i = 0; i < 400; ++i) document.cookie = `f${i}=1; Max-Age=86400`; document.title = "flood: " + (document.cookie.includes("f399=1") ? "done" : "lost")</script>',Content_Type='text/html')
         if self.path=='/turn': return self.say(b'<!doctype html><title>turn: ...</title><style>@view-transition { navigation: auto }</style><script>onload = () => setTimeout(() => { location.href = "/turned" })</script>',Content_Type='text/html')
         if self.path=='/turned': return self.say(b'<!doctype html><title>turned: ...</title><style>@view-transition { navigation: auto }</style><script>addEventListener("pagereveal", event => { document.title = "turned: " + (event.viewTransition ? "moving" : "plain") })</script>',Content_Type='text/html')
+        if self.path=='/frames': return self.say(b'''<!doctype html><title>frames: ...</title><script>
+const sites = ["one", "two"].map(name => "http://" + name + ".localhost:" + location.port), said = []; let heard = {};
+const frames = () => document.querySelectorAll("iframe");
+const all = async start => { heard = {}; const done = new Promise(yes => { onmessage = event => { heard[event.origin] = event.data; if (sites.every(site => site in heard)) yes(); }; }); start(); await done; said.push(heard); };
+const load = () => { for (const frame of frames()) frame.remove(); for (const site of sites) document.body.append(Object.assign(document.createElement("iframe"), { src: site + "/blobframe" })); };
+const tell = step => () => { for (const frame of frames()) frame.contentWindow.postMessage(step, "*"); };
+// Loaded anew in between: a page that wrote a Blob still has it, and would not look into the database's file.
+onload = async () => { await all(load); await all(tell("write")); await all(load); await all(tell("read")); document.title = "frames: " + sites.map(site => heard[site]).join(" "); };
+setTimeout(() => { if (document.title.endsWith("...")) document.title = "frames: not done, " + JSON.stringify(said); }, 20000);
+</script><body>''',Content_Type='text/html')
+        if self.path=='/worker.js': return self.say(b'onmessage = event => (0, eval)(event.data);',Content_Type='text/javascript')
+        if self.path=='/blobframe': return self.say(b'''<!doctype html><script>
+const tools = `const asked = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error); });
+const opened = (() => { const request = indexedDB.open("frame", 1); request.onupgradeneeded = () => request.result.createObjectStore("blobs"); return asked(request); })();`;
+(0, eval)(tools.replace(/const /g, "var "));
+// A worker writes and is ended: whoever still holds the Blob it wrote is answered from memory, and not from the database's file.
+const writer = `${tools} (async () => { const db = await opened, t = db.transaction("blobs", "readwrite"); t.objectStore("blobs").put(new Blob([location.hostname]), 1); await new Promise((yes, no) => { t.oncomplete = yes; t.onabort = () => no(t.error); }); db.close(); postMessage("written"); })().catch(error => postMessage("wrong: " + error.message));`;
+const steps = {
+    write: () => new Promise((yes, no) => { const worker = new Worker("/worker.js"); worker.onerror = event => no(new Error(event.message || "a worker's error")); worker.onmessage = event => { worker.terminate(); setTimeout(yes, 300, event.data); }; worker.postMessage(writer); }),
+    read: async () => (await asked((await opened).transaction("blobs").objectStore("blobs").get(1))).text(),
+};
+onmessage = event => steps[event.data]().catch(error => "wrong: " + error.message).then(text => event.source.postMessage(text, "*"));
+opened.then(() => "open", error => "wrong: " + error.message).then(text => parent.postMessage(text, "*"));
+</script>''',Content_Type='text/html')
         if self.path=='/framed': return self.say(b'<!doctype html><script>parent.postMessage(document.cookie, "*")</script>',Content_Type='text/html')
         if self.path=='/moved': return self.say(b'',302,Location='/packed')
         if self.path=='/packed':

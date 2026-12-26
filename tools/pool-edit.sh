@@ -12,7 +12,8 @@
 #   write <path> <file>    the file is written over with those of <file>
 #
 # What a command changed is saved when it returns. Every file belongs to the system principal, and
-# so does the caller. The key is the build's own (build/fixtures/system.key). For scenarios that
+# so does the caller. The key is the build's own (build/fixtures/system.key; THYLACINE_POOL_KEY names
+# another, as for a copy of the system's disk). For scenarios that
 # damage a disk, and for a person who wants to see one. An image that a machine runs on is refused.
 set -euo pipefail
 
@@ -72,7 +73,7 @@ SOCK="$D/s"
 # The path of a socket has room for 103 bytes on macOS and 107 on Linux.
 [[ ${#SOCK} -le 103 ]] || die "the path of the socket is too long: $SOCK"
 
-"$BIN/stratumd/stratumd" "$IMG" --listen "$SOCK" --keyfile "$REPO/build/fixtures/system.key" \
+"$BIN/stratumd/stratumd" "$IMG" --listen "$SOCK" --keyfile "${THYLACINE_POOL_KEY:-$REPO/build/fixtures/system.key}" \
     --root-dataset 1 --backlog 4 --bake-owner-uid $SYSTEM --bake-owner-gid $SYSTEM \
     > "$D/log" 2>&1 &
 PID=$!
