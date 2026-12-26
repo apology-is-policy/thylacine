@@ -269,6 +269,8 @@ u64 pci_bar_decode_size(u32 lo_mask, u32 hi_rb, bool is64);
 // The errno of a BAR whose exclusive claim kobj_mmio_create refused with `merr`.
 int pci_bar_claim_errno(int merr);
 
+u32 kobj_pci_test_release(void);            // the runner's, as kobj_mmio_test_release
+
 // Resolve the VIRTIO_PCI_CAP_* regions from d's config-space capability list
 // into k->regions[], validating each region's BAR index + extent against the
 // assigned BAR sizes. Returns 0 (resolved + validated) or -1 (malformed: cap
