@@ -1,0 +1,31 @@
+# THROWAWAY: not to land.
+name: engine-on-linux
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  upstream:
+    name: upstream
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - name: tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang lld unifdef pkg-config ruby gperf gettext libglib2.0-dev libharfbuzz-dev libicu-dev libjpeg-dev libpng-dev libwebp-dev libepoxy-dev \
+            libgcrypt20-dev libsoup-3.0-dev libtasn1-6-dev libxkbcommon-dev libxml2-dev libsqlite3-dev zlib1g-dev libfreetype-dev libfontconfig-dev libwoff-dev libdrm-dev libgbm-dev libegl-dev libgles-dev \
+            libseccomp-dev > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          nproc; free -m | head -n 2; df -m / | tail -n 1
+      - name: source
+        run: |
+          mkdir w && cd w && curl -sSfLO https://wpewebkit.org/releases/wpewebkit-2.54.6.tar.xz && echo "4f13364740c9fb2d406fb838f5d0369cfc7e9e8037fee5f42b3c7283ac36ffcb  wpewebkit-2.54.6.tar.xz" | sha256sum -c && tar xJf *.tar.xz
+      - name: configure
+        run: |
+          cd w && CC=clang CXX=clang++ cmake -S wpewebkit-2.54.6 -B b -G Ninja -DPORT=WPE -DCMAKE_BUILD_TYPE=Release -DENABLE_VIDEO=OFF -DENABLE_WEB_AUDIO=OFF -DENABLE_WEB_CODECS=OFF -DENABLE_MEDIA_STREAM=OFF -DENABLE_MEDIA_RECORDER=OFF \
+            -DENABLE_ENCRYPTED_MEDIA=OFF -DENABLE_WEBDRIVER=OFF -DENABLE_XSLT=OFF -DENABLE_SPEECH_SYNTHESIS=OFF -DENABLE_GAMEPAD=OFF -DENABLE_DOCUMENTATION=OFF -DENABLE_INTROSPECTION=OFF -DENABLE_JOURNALD_LOG=OFF -DENABLE_PDFJS=OFF \
+            -DENABLE_BUBBLEWRAP_SANDBOX=OFF -DENABLE_WPE_PLATFORM=ON -DENABLE_WPE_PLATFORM_HEADLESS=ON -DENABLE_WPE_PLATFORM_DRM=OFF -DENABLE_WPE_PLATFORM_WAYLAND=OFF -DENABLE_WPE_LEGACY_API=OFF -DUSE_ATK=OFF -DUSE_FLITE=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_LIBHYPHEN=OFF -DUSE_AVIF=OFF -DUSE_JPEGXL=OFF -DUSE_LCMS=OFF \
+            -DUSE_SYSPROF_CAPTURE=OFF > conf.out 2>&1 || { grep -vE '^--' conf.out | tail -n 40; exit 1; }
+          tail -n 3 conf.out; ninja -C b -t targets all | wc -l
+      - name: build
+        run: |
+          cd w; (while sleep 600; do echo "$(date -u +%H:%M:%SZ) $(tail -c 300 build.out | tr '\r' '\n' | tail -n 1 | cut -c1-100) | $(free -m | awk 'NR==2{print $7" MB available"}') $(df -m / | awk 'NR==2{print $4" MB disk"}')"; done) &
+          export NINJA_STATUS='[%f/%t %es] '; for t in JavaScriptCore WebCore ''; do s=$(date +%s); ninja -C b -j4 $t > build.out 2>&1; r=$?; echo "STEP ${t:-all} rc $r $(( $(date +%s) - s ))s: $(tail -n 1 build.out | cut -c1-120)"; [ $r = 0 ] || { grep -E 'error:|Killed' build.out | head -n 20; tail -n 15 build.out | cut -c1-300; exit 1; }; done; du -sm b
