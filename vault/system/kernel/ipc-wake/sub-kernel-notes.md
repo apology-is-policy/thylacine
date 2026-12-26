@@ -243,6 +243,20 @@ does nothing where the Proc is self-managing already. It is no signal's note:
 `viv_signal_note` never answers `VIV_SIGNOTE_THREADINT`, whose row in `struct viv_sigtab`
 exists because `SYS_NOTE_DISPOSE` keeps a native Proc's dispositions there.
 
+**A handler's third answer, NINTR (operator vote 233, 2026-12-26, `dec-2026-12-26-a-handler-can-say-do-not-wait`).**
+`SYS_NOTED(2)` is NCONT, and the resumed code's next system call does not wait. The window it closes: a thread looks at a
+flag that its handler sets, finds nothing, and is interrupted before the `svc` of the wait; the note is spent on the
+handler, and the wait has nothing left to end it. Three bits in `Thread.note_break` carry the promise. `notes_noted_break`
+sets `NOTE_BREAK_NEXT`; `notes_break_enter`, at every call's entry, makes that `NOTE_BREAK_NOW` for this call and drops
+what the last call had; `notes_handler_mask_enter`, which both deliveries go through, puts it aside as `NOTE_BREAK_SAVED`,
+and `notes_noted_restore` puts it back, so the calls of a second handler neither use the promise nor lose it. In the call,
+`thread_wait_breaks` makes `thread_caught_note_unwinds` answer true with no note and no claim, for every wait of the call
+that a caught note may end (`thread_caught_wait_kind`, a table that governs). The unwind sets `note_call_unwound` like any
+other, because the 9P and handle code read their errors by it; `notes_call_unwound_eintr` then refuses the re-issue.
+Both deliveries ask that before `notes_handler_mask_enter`, which ends the promise: asked behind it, a caught note at
+the tail of such a call issues it again, and it waits with nothing left that ends it
+(`notewait.a_promised_call_is_not_reissued`).
+
 The lesson generalises past this pair: in a design where the name is the
 identity, **collapsing two identities onto one name is a decision that cannot
 be un-made downstream** — no later layer can recover the distinction, because
@@ -286,7 +300,8 @@ Operator votes 18, 19 and 20 ([[dec-2026-11-03-note-dispose-table]], ARCH 8.8.3)
 a note does is read from one per-note table, `struct viv_sigtab`, for the Linux
 phenotype and for a native Proc alike. `SYS_NOTE_DISPOSE` (139) writes a native row:
 default, ignore or caught, with a restart flag on a caught one. The first call sets
-`PROC_FLAG_NOTE_TABLE` (bit 25), and the table governs until the next exec. A native
+`PROC_FLAG_NOTE_TABLE` (bit 25), and the table governs until the next exec. It belongs
+before a second thread waits: a wait that is older than the table rides notes out. A native
 fork copies the flag, the table and `handler_va`, as Plan 9's `sysrfork` copies
 `p->notify`; exec clears all three. `notes_table_governs` is the one spelling of the
 question, and every disposition reader asks it, never the phenotype. `SYS_NOTIFY` with
@@ -330,8 +345,11 @@ note, which ARCH 8.8.2's committed death relies on, since the two die with diffe
 signals; a latch drains when the last queued note of its name goes.
 
 **Which native calls a note may unwind** is `native_note_class` (syscall.c). It runs
-only where a table governs and there is a handler or a notes fd, so a program that only
-ignores SIGPIPE pays no stat per open file.
+wherever a table governs, whether a handler or a notes fd stands yet or not. The class is
+settled when the call begins, and a peer can bring the first handler while it waits: the
+first `pthread_cancel` of a program does just that, and with the class taken only behind a
+handler its note ended nothing (`notes.handler_comes_during_the_wait`). `file_is_slow` asks a
+stat of a file only when its Dev does not say that its bytes are stored or made up.
 
 | call | unwinds | restarts |
 |---|---|---|
@@ -553,10 +571,10 @@ the wait's kind (`Thread.caught_wait`: none, unwinds, holds) under the thread's
 `wait_lock` before anything else (`sleep_caught_wait_enter`), and restore the
 outer kind on the way out, since a stop park nests a wait inside a wait.
 `thread_caught_wait_kind` answers "unwinds" exactly when every gate of
-`thread_caught_note_unwinds` that cannot change during the wait passes. Whether a
-table governs the Proc can change, since a peer's first row can come while the
-wait stands, so the kind does not read it: the walk designates nobody until one
-does, and from then on it finds that wait. A
+`thread_caught_note_unwinds` that cannot change during the wait passes. The calls of a
+native Proc that no table governs are given no class, so its waits hold until they end:
+a first row that a peer writes meanwhile reaches the next wait and not that one, which
+`SYS_NOTE_DISPOSE` and `notes::dispose` say to the program. A
 designation the wait cannot honour -- every family when it holds, a masked one
 when it unwinds -- is handed off before the thread blocks
 (`notes_handoff_target`): the wait lock is dropped, the families leave the
@@ -873,9 +891,8 @@ no `noted`.
 `note_saved_mask` until the handler's return or the call's tail. `notes_interrupted_mask`
 reads through it, so a frame's `uc_sigmask` reads the caller's mask and never the wait's.
 `NOTE_WF_NOHAND` is Linux's `ERESTARTNOHAND`: re-issue the call if it unwound and no handler
-ran. The call sets it itself and not its class, because `native_note_class` runs only for
-a Proc with a table and either a handler or a fd, and a call with neither must still
-re-issue after its tail. A tail that refuses the sp takes nothing, so the settle does not
+ran. The call sets it itself: it is no row of `native_note_class`, whose answers are only
+"unwinds" and "restarts". A tail that refuses the sp takes nothing, so the settle does not
 re-issue there. It sets `note_interruptible` the same way: a peer can install the
 first handler while the wait stands, and the wait has no other end. At the tail's end, in order: settle, restore if held, clear the
 byte, release claims. The settle rewinds on `note_restartable || NOHAND`; the handler arm's

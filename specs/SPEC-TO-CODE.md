@@ -4945,3 +4945,21 @@ role's handoff.
 Gate: `specs/check-srv-drain.sh` (`-workers 1` each, `LANES` of them side by side).
 Clean counts (distinct): `srv_drain` 4,112,980; `srv_drain_liveness` 360,382. The eleven buggy cfgs each fire
 the property their note names.
+
+## note_break.tla -- a wait that a handler has already ended (operator vote 233, 2026-12-26)
+
+ARCH 7.6.4 (`SYS_NOTED`, arg 2), I-9 and I-19. A thread looks at a flag that its handler
+sets, and then waits; the note comes between the two. One thread goes once through one
+cancellation point, another cancels it, and other notes come at any time.
+
+| action | binds to |
+|---|---|
+| `Begin`, `Look`, `Svc`, `Return`, `Clear` | the C library's cancellation point (Pouch's `__syscall_cp_c`, patch 0088): its word up, the look at the flag, the call, the look behind it, and the call that never waits |
+| `Enter` | `notes_break_enter`, at every call's entry (`syscall_dispatch_body`) |
+| `Handle` | `notes_handler_mask_enter`, which both deliveries go through |
+| `Answers` | `sys_noted_handler`: `notes_noted_restore`, and `notes_noted_break` for the third answer |
+| `Breaks` | `thread_wait_breaks` in `thread_caught_note_unwinds`; `notes_call_unwound_eintr` refuses the re-issue, asked before `notes_handler_mask_enter` ends the promise |
+| `Unwinds` | a wait that a caught note ends: `notes_call_rewind`, then the handler |
+
+Gate: `specs/check-note-break.sh`. Clean counts (distinct / generated): `note_break` 261 / 488,
+`note_break_data` 499 / 983. The library's half is patch 0088; `tools/test-pouch-cancel.py` runs it against a kernel of the test's own.

@@ -14613,6 +14613,21 @@ static int joey_main(void) {
                      "receive-only via the tty ioctl dispatcher)\n");
         }
 
+        // pthread_cancel over the note `threadint` (votes 227 and 233; patch 0088): a
+        // thread ends in the wait it is in, or about to be in, and no other call of it is
+        // cut short. Here and not beside pouch-hello-threads, for it asks a terminal of
+        // its own (/dev/pts), and the console opens for nobody but the console's. Boot-fatal.
+        {
+            static const char pcan_name[]   = "/bin/pouch-hello-cancel";
+            static const char pcan_expect[] = POUCH_CENSUS_CANCEL;
+            if (pouch_smoke_one(pcan_name, sizeof(pcan_name) - 1,
+                                pcan_expect, sizeof(pcan_expect) - 1) != 0) {
+                t_putstr("joey: pouch-hello-cancel FAILED\n");
+                return 1;
+            }
+            t_putstr("joey: pouch-hello-cancel smoke ok (pthread_cancel via SYS_POSTNOTE_TID / SYS_NOTED)\n");
+        }
+
         // Task #50: the create-mode fopen / unlink-family prover
         // (0024-pouch-fopen-create). Spawn /bin/pouch-hello-fopen -- it
         // drives fopen("w"/"a") create + O_TRUNC truncation + O_EXCL +
