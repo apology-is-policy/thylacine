@@ -1502,7 +1502,8 @@ would be the address space's page budget, as a waterhole's mapping has it alread
 Section 8 left one thing as it was: a page is charged at its first touch, and a touch that a limit refuses
 ends the program. For a session that is every terminal in it. The operator chose on 2026-12-26 that a program
 may ask beforehand (`dec-2026-12-26-heap-commit`; S29-518). The contract of the call, `SYS_BURROW_COMMIT` = 148,
-is ARCHITECTURE 6.5, "Commit". This section says how it is built and who uses it. NOT BUILT YET (2026-12-26).
+is ARCHITECTURE 6.5, "Commit". This section says how it is built and who uses it. State on 2026-12-26: the call and the heap's
+policy are built and tested; Halcyon's part is written and has not run.
 
 ### In the kernel
 

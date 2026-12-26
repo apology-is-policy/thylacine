@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/PORTABILITY.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -466,6 +466,18 @@ whole ASID would not promise for the kernel's `vaae1` forms.
 
 Tests: `waterhole.no_stale_page`, `waterhole.map_waits_by_the_run`, which counts the waits made
 on one thread.
+
+## A table that is paid for already (2026-12-26, S29-518)
+
+`mmu_install_user_pte_attr` and `mmu_replace_user_pte_attr` take a `struct user_stock *` after the space
+([[sub-kernel-mm-phys]]): a commit's pages, or NULL for every other caller. With a stock
+`user_table_alloc` takes the table from it, where it lies charged, and only counts it
+(`addrspace_table_from_stock`). An empty stock is a refusal like an empty pool's. The run
+(`mmu_install_user_run`) and `mmu_install_user_pte` pass NULL.
+
+`mmu_tables_lacking(as, vaddr, prev)` is how many tables an install at `vaddr` would add, less those that one at
+`prev` would have added too (`~0` for none before it). Summed over a run of pages, each asked with the one before
+it, that is what the run adds. It reads the tree and changes nothing; the caller holds `as->lock`.
 
 ## User page tables are charged and reclaimed (2026-09-23; B-1a' audit F1)
 

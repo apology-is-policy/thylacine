@@ -526,6 +526,9 @@ The counter CAS loops are uncontended in the common case. The COW lock is
 held for a single compare; contention exists only between concurrent
 breaks.
 
+`addrspace_table_from_stock` counts a page table in `pgtable_pages` and leaves `page_count` alone: the table is one of a
+commit's pages, whose charge the space made before (2026-12-26, [[sub-kernel-mm-phys]]).
+
 ## Prosecution
 
 What a change must re-establish:

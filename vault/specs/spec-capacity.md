@@ -10,10 +10,29 @@ cfgs:
   - "capacity_buggy_detach_no_refund.cfg -- a detach unmaps a resident slot without releasing it (the pre-B-1a piece-detach shape): NoOrphan, at the first Detach of a touched slot; ChargeConserved listed ahead of it and HOLDING"
   - "capacity_buggy_extend_alias.cfg -- B-3e: the anonymous-mapping merge's extension maps whatever offset it is handed instead of the one the Burrow's bias names: NoAlias, at the first Extend onto a mapped offset; ChargeConserved, NoOrphan and ZeroRead listed ahead of it and HOLDING (the accounting cannot see an alias)"
   - "capacity_buggy_extend_over_leaving.cfg -- 2026-12-25: the extension takes a Burrow of which a long unmap still has something to give back, whose release then takes the new mapping's page: NoAlias, at the first Extend after an Unmap; ChargeConserved, NoOrphan and ZeroRead listed ahead of it and HOLDING"
+  - "capacity_commit.cfg -- 2026-12-26: a commit beside every other step, three slots and a limit of three that can refuse: the clean cfg's laws with WholeOrNothing, PutIsThere, NoLostWrite and UnderLimit; 4605094 distinct states and 43001994 generated, both pinned"
+  - "capacity_buggy_commit_pays_as_it_goes.cfg -- a commit that pays for each page as it puts it in: WholeOrNothing, when another thread's touch takes the last room half way"
+  - "capacity_buggy_commit_undoes.cfg -- a commit that takes out again what it had put in when it is refused half way: NoLostWrite, for a sibling had written there"
+  - "capacity_buggy_commit_keeps_surplus.cfg -- a commit that keeps what a sibling's touch made unnecessary: ChargeConserved"
 gate: "any change to vma_detach_range_in's phase order (the release BEFORE the reshape), to vma_unmap_in / vma_replace_range_in / vma_replace_gone_in and what they leave (struct vma_gone, vma_leaving_piece_in), to the merge's look at mapping_count (burrow_lazy_extend), to burrow_release_lazy_range_in / advise_release, to the ANON_LAZY fault arm's charge, to burrow_free_internal's Proc-agnostic free, or to alloc_user_pages / free_pages' pool charge and return (mm/phys.c), or to the MMU's table charge and reclaim; specs/check-capacity.sh runs the five cfgs, pins the clean count and judges each buggy cfg by the NAME of the invariant TLC reports"
 created: 2026-09-23
-updated: 2026-12-25
+updated: 2026-12-26
 ---
+## The commit (2026-12-26, S29-518)
+
+`burrow_commit` ([[sub-kernel-burrow]]) is four actions behind the constant `COMMITS`: `CommitPay(R)` pays for all
+that the range `R` lacks in one step, `CommitPut(a)` puts one address in, `CommitMore` pays for what became lacking
+since, `CommitEnd` gives the rest back. `held` is what the call has paid for and not put in, and
+`ChargeConserved` counts it. Between any two of them every other action may run, which is what
+the pieces allow in the kernel. `Limit` bounds the charge, so a touch or a payment can be refused.
+
+Four laws are new. `WholeOrNothing`: while nobody gives a part of the range back, a call that has paid holds enough for
+all it still has to put in. `PutIsThere`: and what it has passed is there. `NoLostWrite`: a page that somebody wrote to stays until the program gives it back.
+`UnderLimit`: the charge never passes the limit. The other configurations have `COMMITS` off, so their counts are the old ones.
+
+What it does not say: the count of nodes and tables, and the copies of shared pages.
+`commit.costs_what_the_touches_do` and `commit.copies_what_a_fork_shares` are their witness.
+
 ## The unmap that gives back afterwards (2026-12-25)
 
 A long unmap takes its range from the addresses in one step and frees the pages

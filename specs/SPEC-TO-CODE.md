@@ -4341,6 +4341,15 @@ second invariant and why both buggy cfgs are judged on it.
   `maps != maps_here`: a mapping that is leaving counts in `mapping_count`
   and not in the list. Witnesses: `long_loops.mapped_where_it_leaves`,
   `.beside_what_leaves` (the fork), `.detach_pieces`, `.map_over_in_one_step`.
+- **`CommitPay(R)`** (2026-12-26, `SYS_BURROW_COMMIT`) -> `kernel/burrow.c::stock_whole`: the count of what the
+  range lacks (`lack_in`), then `stock_more`, which charges the space, the account and the pool each once and
+  fetches the pages. `held` is `struct user_stock`. The kernel counts with the lock free between two pieces of 256
+  pages, so its count may be stale; `CommitMore` covers that.
+- **`CommitPut(a)`** -> `put_piece_in`: `userland_put_in` per page, 256 in one hold of `as->lock`. The model puts one in at a
+  time, which allows more than the kernel does.
+- **`CommitMore`** -> the second count in `burrow_commit`'s loop and the `stock_more` after it.
+- **`CommitEnd`** -> `stock_back`. Its `refused` arm is a `stock_more` that fails in the middle: what is in stays.
+- **`Write(a)`** -> a store of the program's; it is in the model for `NoLostWrite` alone.
 - **`FreeIfLast`** -> `burrow_free_internal` (`pagemap_destroy` with the COW
   put): Proc-agnostic, refunds nothing. The load-bearing fact.
 - **The address space's death** (not modelled: one address space that never

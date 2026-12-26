@@ -3,7 +3,7 @@ id: sub-kernel-burrow
 type: sub
 parent: moc-kernel-memory
 title: "The Burrow — a memory object with two refcounts and nine backings"
-code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c", "kernel/test/test_shared_anon.c"]
+code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c", "kernel/test/test_shared_anon.c", "kernel/test/test_commit.c"]
 audit: hard
 guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
@@ -74,6 +74,8 @@ space's lock let go between them (the caller holds no lock), and since
 B-1b speaking errno (`-T_E_NOMEM` for a hole, `-T_E_INVAL` for a mapping the
 release cannot apply to) for the phenotype `madvise` row and the Pouch wrapper
 -- the native `SYS_BURROW_DECOMMIT` still flattens to -1;
+`burrow_commit(p, vaddr, length)` is its twin (2026-12-26): every page of the range that is not
+there is charged, zeroed and mapped, all of them or none (below, "The commit");
 `burrow_dontneed(p, vaddr, length)` (2026-11-14, the phenotype's
 `MADV_DONTNEED`) is the same core, `advise_release`, with shared
 ranges admitted: over an ANON_SHARED mapping it only uninstalls this space's
@@ -1185,6 +1187,49 @@ arm of the repair it pins. What changes is that churn in that file now flags THI
 dossier, which is the point of ownership.
 
 `burrow_map_in` answers `-T_E_NOMEM` for a Vma the slab refused and for the VMA cap, and `-1` for an argument the caller got wrong or an overlap. Exec reads that `-1` as the image's fault, and a shell runs a file at fault as a script.
+
+## The commit (2026-12-26, `dec-2026-12-26-heap-commit`, S29-518)
+
+`burrow_commit` is behind `SYS_BURROW_COMMIT` (148) and the phenotype's `MADV_POPULATE_WRITE`. A lazy page is
+charged at its first touch, and a touch that a limit refuses ends the program; a commit asks
+beforehand. ARCH 6.5 "Commit" is the contract and SHARED-MEMORY-ACCOUNTING 21 the design. The
+caller holds no lock.
+
+1. *Look* (`commit_admits_in`, `stock_whole`). The range has to be covered without a hole by plain lazy
+   mappings that may be written (`commit_admits`: what a decommit admits, and `VMA_PROT_WRITE`), wherever they lie,
+   else `-T_E_INVAL`. `lack_in` then counts what it lacks, 256 pages at a time with the lock free in
+   between: `pages` of the pool, and of these `charged`, which the space pays for. The two differ by
+   the copies of pages that a fork shares, since `page_count` has the shared page already. A node of the
+   map or a page table is counted with the first page under it (`pagemap_lacks`,
+   `mmu_tables_lacking`, each asked about the address before), so the sum is exact and not a bound.
+2. *Pay and fetch* (`stock_more`). `charged` on the space's budget, then `pages` on the account and the pool
+   (`user_pages_pay`), each in one step; then the pages, zeroed, with no lock held, onto a
+   `struct user_stock` ([[sub-kernel-mm-phys]]) that lies on the call's stack. A request for more than
+   the pool has is refused before anybody is asked, so no account is told of a shortage. Nothing is asked for
+   nothing: a space over a budget that came later commits what it has already.
+3. *Put in* (`put_piece_in`). 256 pages in one hold of `as->lock`, each through `userland_put_in`, which is the
+   demand-zero fault arm with the stock as the place its pages come from ([[sub-kernel-fault]]). There is
+   no second copy of the install, the copy-on-write break or the table walk. In the same hold and before it, the piece is
+   counted again: a sibling may have decommitted something since, and the call then pays for the
+   difference first. So the stock never runs out inside a hold.
+4. *Give back* (`stock_back`). What a sibling's own touches made unnecessary leaves the stock, and its charges
+   with it.
+
+There is no undo, because a page belongs to the program once it is mapped: a sibling may have
+written to it. So `-T_E_NOMEM` from the first payment means that nothing changed, and one from a top-up in the
+middle leaves in what the stock had covered. A thread that is to die stops between two pieces with
+`-T_E_IO`. What a sibling unmaps or protects meanwhile is passed over.
+
+The stock is a parameter all the way down and never a field of the address space: the fill of a sealed
+code region installs without `as->lock`, and would have taken pages from another thread's stock.
+
+A sibling's first touch of a page while a commit of the same pages is under way at the limit is refused, for the
+call holds what that page needs. The heap gives nobody a page before its call is over.
+
+Tests: `commit.*` (eight) and `long_loops.commit`. `commit.costs_what_the_touches_do` compares the count with what a
+twin program pays by touching, over 24 random ranges that cross the seam of a mapping or the end of a table;
+`commit.beside_a_sibling` runs one that touches, gives back, unmaps or protects. The model is
+`specs/capacity.tla` with `capacity_commit.cfg` and three buggy configurations ([[spec-capacity]]).
 
 ## The lazy bias and the extension (2026-10-19, B-3e vote 2)
 

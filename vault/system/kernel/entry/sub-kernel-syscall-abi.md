@@ -573,6 +573,15 @@ descriptor, then the count, then the lengths of all entries, then the memory the
 146. libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
 calls are on it (0085).
 
+**The commit (2026-12-26, `dec-2026-12-26-heap-commit`).** `SYS_BURROW_COMMIT` = 148: `vaddr` (x0, page-aligned), `length`
+(x1, rounded up to a page). 0: every page of the range is there and charged, and no touch of it can
+be refused until the program changes the range itself. `-T_E_INVAL`: a zero or absurd length, an
+unaligned address, a hole, or anything but plain lazy memory that may be written. `-T_E_NOMEM`: a limit or the
+machine has no room, and only that. `-T_E_IO`: the thread is to die. Unlike the decommit it answers an errno and is
+not confined to the burrow window. libthyla-rs has `t_burrow_commit`; its heap and its `memory` module use it
+([[sub-libthyla-rs]]). `SYS__NATIVE_TOP` is 149 and `VIV_NATIVE_CEILING` 148; 147 is held for
+`SYS_SRV_PEER_CHILD`.
+
 **Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of
 `struct t_offer_file` (`fd`, `rights`; 8 bytes), `count` 1 to 256, `flags` 0; answers a positive
 number. `SYS_CLAIM` = 145: `end`, `number`, an array of `struct t_claim_file` (`kinds`, `rights`,

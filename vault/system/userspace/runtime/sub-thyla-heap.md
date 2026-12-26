@@ -18,12 +18,12 @@ abis: []
 design:
   - "docs/ARCHITECTURE.md section 6.5"
 created: 2026-09-24
-updated: 2026-09-24
+updated: 2026-12-26
 ---
 ## Purpose
 
 The heap under every native Thylacine program. libthyla-rs's `ThylaAlloc` is a
-`Heap` over three burrow calls ([[sub-libthyla-rs]]), and this crate is the
+`Heap` over four burrow calls ([[sub-libthyla-rs]]), and this crate is the
 policy: which memory a block comes from, when memory goes back, and what the
 heap holds. It exists so the operator's memory bar holds for native code (ARCH
 6.5 "Capacity"): a program is never refused memory the system has, and memory
@@ -34,20 +34,25 @@ and the fixed 16 to 192 MiB variants six programs declared (B-1c, 2026-09-24;
 ## Contract
 
 - `Heap<B>` implements `GlobalAlloc` over any `Backend`: `reserve(len,
-  align_log2)` is a lazy, read-write, demand-zero reservation; `decommit(va,
+  align_log2)` is a lazy, read-write, demand-zero reservation; `commit(va, len)` has
+  every page of it charged and mapped, or changes nothing; `decommit(va,
   len)` returns the pages and leaves the range reserved, reading zero; `detach(va,
   len)` returns pages and address space. A refusal (`None`, `false`) changes
   nothing. libthyla-rs's backend is `SYS_BURROW_RESERVE` (124) at read-write,
-  `SYS_BURROW_DECOMMIT` (84) and the range `SYS_BURROW_DETACH` (38); the host
+  `SYS_BURROW_COMMIT` (148), `SYS_BURROW_DECOMMIT` (84) and the range `SYS_BURROW_DETACH` (38); the host
   tests and the manual's bounds test supply their own.
 - A block under 256 KiB (`DIRECT_MIN`) and aligned to less than 256 KiB comes
   from dlmalloc, which pads an alignment past a page inside a segment. Any other
   block is a reservation of its own, at its alignment, and is detached when
   freed.
+- What the heap hands out is committed, so no store to it is refused at a limit (2026-12-26,
+  `dec-2026-12-26-heap-commit`; SHARED-MEMORY-ACCOUNTING 21).
+- `lay_ballast(bytes)` commits a block that nobody gets, and `ballast()` is its size, 0 when there is
+  none. The first time the kernel refuses memory the heap gives the ballast back and asks again.
 - A refusal returns null. There is no fixed size and no initialization: the heap
   is a constant static, and nothing is reserved before the first allocation.
 - `footprint()` is every byte the heap holds from the system: what dlmalloc has
-  carved, in use or free, plus the direct blocks. A reader on any thread never
+  carved, in use or free, plus the direct blocks and the ballast. A reader on any thread never
   sees less than the heap holds, and it bounds from above the data pages the
   kernel charges for the heap; the kernel's count of the program's pages adds
   the page tables and pagemap nodes that map them, about one page in 256. `peak()` is the most the footprint has been
@@ -93,6 +98,18 @@ one VMA, and the segment dlmalloc trims is always the latest reservation's. A
 length the kernel refuses is asked for again at half, down to the carve's own
 size.
 
+### Everything handed out is committed
+
+A carve is committed before dlmalloc gets it, in dlmalloc's own steps of 64 KiB or more; a refused
+one moves no bump and is no carve. A direct block is committed whole, and a refused one gives its reservation
+back. What a trim decommits is committed again by the carve that reuses it. So the footprint is what
+the heap costs, and what is committed and unused is what dlmalloc holds unused: at most the 2 MiB it keeps before a trim.
+
+The ballast is spent under the heap's lock (`spend_ballast`): detached, counted off and asked for no second time. A
+thread whose commit was refused while a peer spent the ballast asks again too, which the `spent` count tells
+it. A program that wants to go on looks at `ballast()` where nothing is borrowed, gives up what it
+can and lays another; Halcyon's session is the one that does ([[sub-halcyond]]).
+
 ### Direct blocks
 
 A block of 256 KiB or more, or one aligned to 256 KiB or more, is a reservation
@@ -124,7 +141,7 @@ that much, and past it the counts could overflow.
 ## Data structures
 
 - `Reservation { base, len, bump }`: dlmalloc's segment in it is `[base, bump)`.
-- `Table { live: [Reservation; 64], n, carved, direct, peak }`, oldest first, in
+- `Table { live: [Reservation; 64], n, carved, direct, peak, ballast, spent }`, oldest first, in
   a `RefCell` inside `Reservations`, which dlmalloc owns inside the heap's lock.
 - `Heap { small: Spinlock<Dlmalloc<Reservations<B>>>, backend: B }`, built by a
   `const fn`, so a program's heap is a plain static.
@@ -141,8 +158,8 @@ platform only while locked and every `Heap` accessor locks first.
 
 ## Invariants enforced
 
-**[[inv-i32]]** — a reservation is lazy, so the heap's pages are charged to the
-program's page budget as they are touched and uncharged as the heap decommits
+**[[inv-i32]]** — a reservation costs nothing, and the heap's pages are charged to the
+program's page budget as the heap commits them and uncharged as it decommits
 or detaches them; the footprint follows what the program holds, both ways. The
 reservation layer keeps the heap's VMAs at one per live reservation plus one per
 live direct block, so the allocator's bookkeeping cannot eat the VMA axis
@@ -153,6 +170,8 @@ through repeated trims.
 - A refused reservation: a carve asks again at half, down to its own size, then
   returns nothing, and dlmalloc's `malloc` returns null; a direct block returns
   null at once.
+- A refused commit: the ballast goes if there is one and the kernel is asked once more; then the carve or
+  the direct block is refused as a refused reservation is.
 - A refused decommit: `free_part` returns false, dlmalloc keeps the segment's
   size, and the bump stays. The memory is kept, not lost.
 - A refused detach: the reservation or direct block stays in the table and the
@@ -163,7 +182,9 @@ through repeated trims.
 
 ## Performance
 
-Growth inside a reservation costs no syscall; dlmalloc's 2 MiB trim threshold is
+Growth inside a reservation costs one syscall a carve, 64 KiB or more, since 2026-12-26, and the pages are then
+mapped in one go instead of a fault each; the figures below are from before that and are to be measured again.
+ dlmalloc's 2 MiB trim threshold is
 the hysteresis between giving back and churning. Measured at boot by
 `/heap-probe` (QEMU, -smp 4, 2026-09-24), in nanoseconds per page:
 allocating and first touching small blocks 1630, freeing them (trim and
@@ -180,9 +201,10 @@ bump rollback against dlmalloc's own trim arithmetic), segment merging (a carve
 that fills its reservation or a reservation landing against a segment),
 accounting drift between the footprint and the kernel's census, the realloc
 paths across the threshold, alignment past a page, and overflow in the length
-arithmetic. Host tests (twelve, `cargo test -p thyla-heap --target
+arithmetic. Host tests (sixteen, `cargo test -p thyla-heap --target
 aarch64-apple-darwin`) run the real dlmalloc over the real `Reservations` with a
-first-fit model of the kernel that poisons every page it takes back; thirteen
+first-fit model of the kernel that poisons every page it takes back, counts what is committed against a limit
+and finds a store to a page that is not; thirteen
 platform sabotages each turn them red, three of them the direct block's counting
 order (a backend that reads the footprint, as a peer thread would, at each
 reserve and detach), one the alignment routing and one the footprint's bound.

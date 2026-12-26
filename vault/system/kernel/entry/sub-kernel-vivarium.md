@@ -240,7 +240,7 @@ touches EL0.
 | `vivarium_{mmap_file,mmap_fixed_file,mmap_fixed_anon}_decide` | verdict | DISTRO D-3 file-backed mmap; PROT_WRITE **refused** to keep I-36; the fixed-anon arm admits PROT_NONE since B-1a; both fixed arms are confined to the burrow window since B-1a' (`fixed_addr_ok`) |
 | `vivarium_mmap_shared_anon_decide`, `vivarium_mmap_fixed_shared_anon_decide` | verdict | votes 117 + 119 (2026-11-14): exactly `MAP_SHARED\|MAP_ANONYMOUS` (and that with `MAP_FIXED`, window-confined by `fixed_addr_ok`), prot within READ\|WRITE, fd -1, offset 0; both are in `vivarium_mmap_arms_disjoint` |
 | `vivarium_mprotect_decide` | verdict | B-1a: the prot word alone; `addr` / `len` are the shell's (a zero length succeeds, an unaligned address is EINVAL) |
-| `vivarium_madvise_decide` | verdict + kind | B-1b: the advice word alone -- DONTNEED over the DONTNEED core (its own kind since 2026-11-14: it admits a shared range and only uninstalls there), FREE as RELEASE over the decommit core, HINT (twelve) answers 0 / ENOMEM and changes nothing, everything else declines; `addr` / `len` are the shell's |
+| `vivarium_madvise_decide` | verdict + kind | B-1b: the advice word alone -- POPULATE_WRITE as POPULATE over the commit (since 2026-12-26), DONTNEED over the DONTNEED core (its own kind since 2026-11-14: it admits a shared range and only uninstalls there), FREE as RELEASE over the decommit core, HINT (eleven) answers 0 / ENOMEM and changes nothing, everything else declines; `addr` / `len` are the shell's |
 | `vivarium_{ppoll,pselect6}_decide` | verdict + params | the poll family; `exceptfds`/POLLPRI is the load-bearing decline (Error paths). A mask is served since vote 28: `ppoll`'s size is judged here beside a mask, `pselect6`'s pair in `viv_pselect6`, and the mask goes in right before the wait, with everything that could still refuse the call behind it. A note that interrupts a socket's readiness open fails the whole call with EINTR, as a shortage does, and does not pose as a broken fd ([[fnd-note-wait-r2-f2]]) |
 | `vivarium_clock_nanosleep_decide` | errno + clock + abstime | 6.29: EINVAL exactly where the gettime map refuses (derived), EOPNOTSUPP for MONOTONIC_RAW and both COARSE clocks; only `TIMER_ABSTIME` is read |
 | `vivarium_sleep_req_ns`, `vivarium_sleep_verdict` | bool / verdict | 6.29: the request's validity and saturation; at the deadline the clock beats every wait outcome |
@@ -998,6 +998,13 @@ space's leaves, releasing no page; [[sub-kernel-burrow]]) and FREE to the
 decommit core as before, which refuses a shared range (`EINVAL`).
 `vivarium.madvise_domain` expects the two kinds; `shared_anon.dontneed_keeps_contents`
 drives both cores and the native call over one shared range.
+
+**POPULATE_WRITE is a commit (2026-12-26, `dec-2026-12-26-heap-commit`).** Advice 23 was a hint and is now
+`VIV_MADVISE_POPULATE`, which the shell hands to `sys_burrow_commit_for_proc` ([[sub-kernel-burrow]]). It
+differs from Linux in two ways. It is whole or nothing, where Linux may leave a part. And over a mapping that a commit is not
+for (a file's, a shared one, one that may not be written) it answers `EINVAL`, which is what a kernel before 5.14
+answers to an advice it does not know; a program that asks has to touch the pages itself then.
+POPULATE_READ (22) stays a hint.
 
 ## Native ceiling 126 (2026-09-24, B-1d)
 

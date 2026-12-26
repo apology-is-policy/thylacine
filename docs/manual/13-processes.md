@@ -263,12 +263,16 @@ then refuses: a program that asked for memory receives `ENOMEM`, and a program
 that touched a page it had reserved is terminated with a fault note. The kernel
 and its services are charged but never refused.
 
-A native program reserves its heap as address space and is charged for each page
-when it first touches that page, so at exhaustion a native program is usually
-terminated at a page rather than refused. The process terminated is the one
-whose touch found the pool full, which need not be the process that filled it,
-because the kernel does not choose which process to end. Its parent sees exit
-status 1, and the console line that reports the fault gives its process ID.
+A native program's heap asks for memory before it hands it out, so at exhaustion
+the program's request is refused. Most programs then stop with a message that
+names the size they asked for, and exit with status 1; a program that is written
+for it goes on. A page that is not the heap's, such as the next page of a
+growing stack, is charged when the program first touches it, and so is all
+memory of a program ported from another system. At such a page the program is
+terminated. The process terminated is the one whose touch found the pool full,
+which need not be the process that filled it, because the kernel does not choose
+which process to end. Its parent sees exit status 1, and the console line that
+reports the fault gives its process ID.
 
 ## Technical Details
 

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -709,6 +709,15 @@ there. `protect.file_pagein_racing_protect_bails_{single,cluster}` interpose
 the protect from inside the stub `dev->read` (the same stand-in the #190
 geometry-shift pair uses) and assert no PTE, the slot resident, and a raise
 back to R resolving with no second read.
+
+## A touch whose page is paid for (2026-12-26, S29-518)
+
+The arms are `demand_vma_locked(p, vma, fi, freq, stock)`; `demand_page_locked` looks the mapping up and calls it with no
+stock. A commit ([[sub-kernel-burrow]]) calls it through `userland_put_in(p, vma, vaddr, stock)`, as a
+write to that page. The three places that take a page for the space then take it from the stock: the page of a
+demand-zero touch or the copy of a shared one (`touch_page_new`), a node of the map, a page
+table. A page that a sibling made unnecessary goes back with `touch_page_back`, and must still be zero. A page
+taken from a stock is charged nowhere, for it has its charges already.
 
 ## Error paths
 

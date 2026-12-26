@@ -24,6 +24,7 @@ code:
   - usr/lib/libthyla-rs/src/io.rs
   - usr/lib/libthyla-rs/src/jit.rs
   - usr/lib/libthyla-rs/src/loom.rs
+  - usr/lib/libthyla-rs/src/memory.rs
   - usr/lib/libthyla-rs/src/loom/ring_abi.rs
   - usr/lib/libthyla-rs/src/mycelium.rs
   - usr/lib/libthyla-rs/src/net.rs
@@ -233,19 +234,20 @@ display dead for up to about 90 s).
 
 ## Mechanism
 
-### The prologue does one auxv walk and services two tags
+### The prologue does one auxv walk and services four tags
 
 Before `rs_main` runs, the shim walks past argv and envp to the auxv and reads
-it once, servicing both tags the runtime cares about:
+it once, servicing the tags the runtime cares about:
 
 - the vDSO clock page (a Thylacine-private tag, deliberately outside the
   System V range so a ported libc ignores it) — validated for magic, version
   and a non-zero frequency, then cached in a static;
 - the standard hardware-capability word, which is republished into
   `compiler_builtins`' `__aarch64_have_lse_atomics` byte when the CPU reports
-  FEAT_LSE.
+  FEAT_LSE;
+- the base and the size of the initial thread's stack, for `stack_base()` and `stack_size()`.
 
-That second one is the userspace twin of the kernel's boot-time atomics
+The second one is the userspace twin of the kernel's boot-time atomics
 patcher: same question (does this core have LSE?), same answer source (the ID
 registers, via the kernel), different mechanism (a byte the outline helpers
 branch on, rather than rewritten instructions). It is per-binary rather than
@@ -307,12 +309,23 @@ trim decommits the free tail of its top segment once that tail passes 2 MiB,
 and releases a reservation it has emptied; a large block's pages leave with its
 detach.
 
-This module supplies the three kernel calls the policy is built from —
-`SYS_BURROW_RESERVE` at read-write, `SYS_BURROW_DECOMMIT` and the range form of
-`SYS_BURROW_DETACH` — and exposes the heap's `footprint()`, `trim()` and
-`reservations()`. dlmalloc runs under a spinlock, so peer threads' small
+This module supplies the four kernel calls the policy is built from —
+`SYS_BURROW_RESERVE` at read-write, `SYS_BURROW_COMMIT`, `SYS_BURROW_DECOMMIT` and the range form of
+`SYS_BURROW_DETACH` — and exposes the heap's `footprint()`, `trim()`,
+`reservations()`, `lay_ballast()` and `ballast()`. Since 2026-12-26 the heap commits what it hands out, so at a
+limit an allocation is refused and no store to it is. dlmalloc runs under a spinlock, so peer threads' small
 allocations serialize; a large block's reserve and detach run outside it, taking
 the lock only to count the block.
+
+### Memory that no allocation asks for
+
+A program at its limit can still end by a touch: its stack goes deeper, or a page of its own code runs for
+the first time. `memory` has that memory before it is needed (2026-12-26, S29-518). `commit_stack(below)` commits
+the pages from the stack pointer down, not past the stack's end, and is false on any stack but the initial
+thread's. `read_image()` reads each page of `.text` and `.rodata` once: a file's mapping cannot be committed, but a page
+that a running program maps is not taken back. The reads are touches like any other, so the caller looks first whether the
+account has room for `image_len()` bytes. The two bounds are symbols that `usr/scripts/aarch64-userspace.ld` provides
+to a program that asks for them. Halcyon's session calls both ([[sub-halcyond]]).
 
 ### The kernel resolves; userspace only splits
 
@@ -685,9 +698,9 @@ does is *compose* with several invariants, in one of two ways:
 **[[inv-i5]]** and **I-42** — composed by absence, as described in Mechanism.
 The library cannot express the violating operation.
 
-**[[inv-i32]]** — the heap's reservations are lazy, so its pages are charged
-to the program's page budget as they are touched, not at reservation, and
-uncharged as the heap decommits or detaches them: a native program's footprint
+**[[inv-i32]]** — the heap's reservations cost nothing, and its pages are charged
+to the program's page budget as the heap commits them, before it hands them out, and
+uncharged as it decommits or detaches them: a native program's footprint
 follows what it holds, in both directions.
 
 **I-2** and **I-6** (capability and rights monotonic reduction — neither has a
@@ -882,12 +895,10 @@ instant, and falling back to the syscall when the page is absent.
 - **Exhausting memory and a panic are one exit status.** A refused allocation
   panics, and its line names the allocator's source (2026-12-25; until then no
   panic said anything). A program that the kernel ends at a page it finds no
-  memory for says nothing. The fallible forms (`Vec::try_reserve` and the like) see a refusal, but the
-  heap reserves lazily, so a refusal means the address space ran out; memory
-  runs out at the page a program first touches, and the kernel ends whichever
-  program touched it -- not necessarily the one that grew, since nothing picks
-  a victim (ARCH 6.5) -- with the same status 1. So no allocation form lets a
-  program survive exhaustion, and a program whose status 1 is a verdict
+  memory for says nothing. Since 2026-12-26 the heap is refused at the allocation, so the fallible forms
+  (`Vec::try_reserve` and the like) report want of memory and the program goes on; a touch that is not the
+  heap's still ends it with the same status 1, and whichever program touches ends, since nothing picks a
+  victim (ARCH 6.5). So a program whose status 1 is a verdict
   (`cmp`'s "differ", `grep`'s "no match") must not hold an input of unbounded
   size -- the filters stream theirs, a line of at most `LINE_MAX`
   (`coreutils::stream`, sub-coreutils-lib).

@@ -445,6 +445,20 @@ returning everything, the second round refused at the same point), and
 the REDs `nopool` (the refusal skipped) and `nofreereturn` (the return
 skipped).
 
+### Pages paid for together (2026-12-26, S29-518)
+
+`user_pages_pay(sponsor, n, exempt)` asks the account's limits and then the pool for `n` single pages in one step;
+refused by the pool, the account has its charge back and is told. `alloc_user_page_paid` then takes one of
+them: it is the sponsor's as any other is, so `free_pages` returns the charge. `user_pages_unpay` returns
+what was paid for and not taken. A page that is paid for and that the machine has not got is NULL and stays
+paid for.
+
+`struct user_stock` is a list of such pages on their way into an address space, with the number of charges the space
+has made for pages that are not in it yet. It belongs to one thread, on whose stack it lies, and it is
+handed down as a parameter to whoever takes a page for the space. `user_stock_take(s, own)` and
+`user_stock_put(s, pg, own)` move one page; `own` says that a charge of the space goes with it, as for all but the
+copy of a page that a fork shares.
+
 ## Prosecution
 
 - Any new caller of `pa_to_kva` on an allocator-returned PA is bound
