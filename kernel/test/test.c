@@ -2269,6 +2269,7 @@ struct test_case g_tests[] = {
     { "pressure.a_query_through_the_handle_is_a_read", test_pressure_a_query_through_the_handle_is_a_read, false, NULL },
     { "pressure.a_program_watches_its_own_account", test_pressure_a_program_watches_its_own_account, false, NULL },
     { "account.query_v3_has_the_room_of_each_class", test_account_query_v3_has_the_room_of_each_class, false, NULL },
+    { "account.room_is_not_less_by_what_no_pool_pays", test_account_room_is_not_less_by_what_no_pool_pays, false, NULL },
     { "pressure.a_change_ends_a_poll_that_has_no_end", test_pressure_a_change_ends_a_poll_that_has_no_end, false, NULL },
     { "pressure.the_teller_walks_at_most_so_often", test_pressure_the_teller_walks_at_most_so_often, false, NULL },
     { "pressure.a_charge_beside_a_judgement_is_not_missed", test_pressure_a_charge_beside_a_judgement_is_not_missed, false, NULL },
@@ -6101,16 +6102,17 @@ static void test_harness_a_thread_left_running_comes_to_rest(void) {
 // nothing is runnable. Two can still be busy when a test is over. The pressure teller comes back
 // by itself: it sleeps a gap after each walk, and is runnable for a moment when that is over, in
 // whichever test runs by then. The writer of the lines that an episode kept back is on its way to
-// sleep after the last of them. So both are waited for between two tests; false if one does not
-// come to rest. An idle closer of the 9P client does the same while a retired peer waits for it,
+// sleep after the last of them. So both are waited for between two tests; the answer names one that
+// does not come to rest. An idle closer of the 9P client does the same while a retired peer waits for it,
 // and its tests wait for that.
-static bool test_own_threads_rest(void) {
+static const char *test_own_threads_rest(void) {
     const u64 t0 = timer_now_ns();
-    while (!pressure_teller_rests_for_test() || !cons_test_held_rests()) {
-        if (timer_now_ns() - t0 >= TEST_STRAY_WAIT_NS) return false;
+    for (;;) {
+        const char *awake = !pressure_teller_rests_for_test() ? "TELLER-AWAKE "
+                          : !cons_test_held_rests() ? "HELD-WRITER-AWAKE " : NULL;
+        if (!awake || timer_now_ns() - t0 >= TEST_STRAY_WAIT_NS) return awake;
         sched();
     }
-    return true;
 }
 
 // #134's child-Proc wait expiries, named where they are observed: after every
@@ -6730,9 +6732,10 @@ void test_run_all(void) {
 
         // Last, for a release above can be news for it. One that never rests would cost
         // every later test the same wait, so it is waited for no more.
-        if (!own_thread_awake && !test_own_threads_rest()) {
+        const char *awake = own_thread_awake ? NULL : test_own_threads_rest();
+        if (awake) {
             own_thread_awake = true;
-            uart_puts(pressure_teller_rests_for_test() ? "HELD-WRITER-AWAKE " : "TELLER-AWAKE ");
+            uart_puts(awake);
             if (!current_test->failed)
                 test_fail("a thread of the kernel's own does not come to rest (see .. -AWAKE)");
         }

@@ -674,7 +674,9 @@ section 16, and nothing charges `CLASS_DEVICE` yet. `limit` is a class's nearest
 ancestor's, which is what bounds it. A class that meets none reads section 4's default: the
 pool for a RAM class, and all ones for device storage, which has no budget yet. `headroom` is the
 least of each class's room at its nearest limit, or at the root when it meets none, and the
-pool's own room when a RAM class met none, floored at zero. `limiting` names the class of the
+pool's own room when a RAM class met none, floored at zero. At the root the blocks of drivers' DMA
+that no pool paid for are left out: they are on the ledger, and they come out of the kernel's
+reserve. `limiting` names the class of the
 tightest of those rooms, and `CLASS_ALLOC` when that is the pool. `generation`, `level` and
 `reclaim_target` are section 18's; `retained_after_exit` and `awaiting_device` are still zero.
 The header is read once and the whole record then written, so a peer thread
