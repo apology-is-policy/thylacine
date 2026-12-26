@@ -28,6 +28,63 @@ index f0e43a5..21c3ed4 100644
        default: false
  
  OpenPseudoClassEnabled:
+diff --git a/Source/WTF/wtf/CurrentTime.cpp b/Source/WTF/wtf/CurrentTime.cpp
+index f4b97e5..c1acbad 100644
+--- a/Source/WTF/wtf/CurrentTime.cpp
++++ b/Source/WTF/wtf/CurrentTime.cpp
+@@ -303,7 +303,7 @@ MonotonicTime MonotonicTime::now()
+     return fromMachAbsoluteTime(mach_absolute_time());
+ #elif OS(FUCHSIA)
+     return fromRawSeconds(zx_clock_get_monotonic() / static_cast<double>(ZX_SEC(1)));
+-#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD)
++#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD) || OS(THYLACINE)
+     struct timespec ts { };
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+@@ -348,6 +348,10 @@ ContinuousTime ContinuousTime::now()
+     struct timespec ts { };
+     clock_gettime(CLOCK_BOOTTIME, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
++#elif OS(THYLACINE)
++    struct timespec ts { };
++    clock_gettime(CLOCK_MONOTONIC, &ts); // Since the boot.
++    return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+ #else
+     static double lastTime = 0;
+     double currentTimeNow = currentTime();
+@@ -366,6 +370,10 @@ ContinuousApproximateTime ContinuousApproximateTime::now()
+     struct timespec ts { };
+     clock_gettime(CLOCK_BOOTTIME, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
++#elif OS(THYLACINE)
++    struct timespec ts { };
++    clock_gettime(CLOCK_MONOTONIC, &ts); // Since the boot.
++    return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+ #else
+     static double lastTime = 0;
+     double currentTimeNow = currentTime();
+diff --git a/Source/WTF/wtf/NumberOfCores.cpp b/Source/WTF/wtf/NumberOfCores.cpp
+index 74e17da..70cb071 100644
+--- a/Source/WTF/wtf/NumberOfCores.cpp
++++ b/Source/WTF/wtf/NumberOfCores.cpp
+@@ -33,7 +33,7 @@
+ 
+ #if OS(DARWIN)
+ #include <sys/sysctl.h>
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU) || OS(THYLACINE)
+ #include <unistd.h>
+ #elif OS(QNX)
+ #include <sys/syspage.h>
+@@ -75,7 +75,7 @@ int numberOfProcessorCores()
+     int sysctlResult = sysctl(name.data(), name.size(), &result, &length, 0, 0);
+ 
+     s_numberOfCores = sysctlResult < 0 ? defaultIfUnavailable : result;
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU) || OS(THYLACINE)
+     long sysconfResult = sysconf(_SC_NPROCESSORS_ONLN);
+ 
+     s_numberOfCores = sysconfResult < 0 ? defaultIfUnavailable : static_cast<int>(sysconfResult);
 diff --git b/Source/WTF/wtf/PlatformThylacine.cmake b/Source/WTF/wtf/PlatformThylacine.cmake
 new file mode 100644
 index 0000000..af83368
@@ -306,6 +363,19 @@ index c884441..7b180d2 100644
      virtual void postAccessibilityNotification(AccessibilityObject&, AXNotification) = 0;
      virtual void postAccessibilityNodeTextChangeNotification(AccessibilityObject*, AXTextChange, unsigned, const String&) = 0;
      virtual void postAccessibilityFrameLoadingEventNotification(AccessibilityObject*, AXLoadingEvent) = 0;
+diff --git a/Source/WebCore/page/NavigatorBase.cpp b/Source/WebCore/page/NavigatorBase.cpp
+index 93a8e71..074076d 100644
+--- a/Source/WebCore/page/NavigatorBase.cpp
++++ b/Source/WebCore/page/NavigatorBase.cpp
+@@ -110,6 +110,8 @@ String NavigatorBase::platform() const
+     return "Win32"_s;
+ #elif OS(HAIKU)
+     return "Haiku"_s;
++#elif OS(THYLACINE)
++    return "Thylacine aarch64"_s;
+ #else
+     return ""_s;
+ #endif
 diff --git a/Source/WebCore/page/Page.cpp b/Source/WebCore/page/Page.cpp
 index 00eb128..7819a39 100644
 --- a/Source/WebCore/page/Page.cpp
