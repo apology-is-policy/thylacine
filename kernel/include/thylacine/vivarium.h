@@ -663,8 +663,11 @@ enum {
 // has an argument of its own in vivarium.c, and setreuid, which has no row.
 //
 // SYS_VECTOR_IO lands at 146 (operator vote 225), over setuid, whose argument is
-// setgid's. The lowest row still argued by the ceiling is setpgid (154).
-#define VIV_NATIVE_CEILING 146
+// setgid's.
+//
+// SYS_SRV_PEER_CHILD lands at 147 (operator vote 238), over setresuid, which has no row;
+// its argument is in vivarium.c. The lowest row still argued by the ceiling is setpgid (154).
+#define VIV_NATIVE_CEILING 147
 
 // -----------------------------------------------------------------------------
 // TIER 2 — translators (V-2b).

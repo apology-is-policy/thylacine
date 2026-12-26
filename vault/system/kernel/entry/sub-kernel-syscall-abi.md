@@ -566,6 +566,13 @@ an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and i
 before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
 file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
 
+**The peer's child (2026-12-26, operator vote 238).** `SYS_SRV_PEER_CHILD` = 147: `connection_handle`,
+`child_pid`, `out_va`. It answers `SYS_SRV_PEER`'s record (`struct srv_peer_info`, unchanged) for a living
+direct child of the connection's peer, for the service's poster only. `console` is the child's mark now, where
+`SYS_SRV_PEER` gives the peer's at the mint. It answers errnos where `SYS_SRV_PEER` answers -1: EBADF, EINVAL
+(0, or a pid past 0x7FFFFFFF: never cut), ESRCH (one answer for nobody's pid, another's child, a dead one and a
+peer that is gone), EFAULT. libthyla-rs has `t_srv_peer_child`; libt mirrors neither call.
+
 **One transfer over several buffers (2026-12-25, operator vote 225).** `SYS_VECTOR_IO` = 146:
 `fd`, an array of `struct t_vec` (`base`, `len`; 16 bytes, a Linux iovec's layout), `count` up
 to `SYS_VECTOR_MAX` = 1040, `off`, `flags` (`SYS_VECTOR_WRITE` 1, `SYS_VECTOR_AT` 2). It answers

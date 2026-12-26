@@ -216,6 +216,7 @@ pub const T_SYS_WATERHOLE: u64        = 143;
 pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
 pub const T_SYS_VECTOR_IO: u64        = 146;
+pub const T_SYS_SRV_PEER_CHILD: u64   = 147;
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -2693,6 +2694,29 @@ pub unsafe fn t_srv_peer(connection_handle: i64, out: *mut TSrvPeerInfo) -> i64 
         inlateout("x0") x0,
         in("x1") out as u64,
         in("x8") T_SYS_SRV_PEER,
+        options(nostack)
+    );
+    x0
+}
+
+// t_srv_peer_child — the same record, of a living direct child of the
+// connection's peer, named by the pid the peer knows it by. For the service's
+// poster only. `stripes` is the child's; `console` says whether the child is
+// console-attached now.
+//
+// Returns 0, or -EBADF (no connection of a service this process posted),
+// -ESRCH (no such living child, or the peer is gone), -EINVAL, -EFAULT.
+//
+// Safety: `out` must point to a writable TSrvPeerInfo.
+#[inline(always)]
+pub unsafe fn t_srv_peer_child(connection_handle: i64, child_pid: u32, out: *mut TSrvPeerInfo) -> i64 {
+    let mut x0: i64 = connection_handle;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") child_pid as u64,
+        in("x2") out as u64,
+        in("x8") T_SYS_SRV_PEER_CHILD,
         options(nostack)
     );
     x0

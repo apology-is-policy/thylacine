@@ -49,6 +49,10 @@
 //     revocation-correct live re-check), and fail-closed 0 for a dead peer
 //     even while the (dangling) role pointer still names it.
 //
+//   devsrv.srv_peer_child, devsrv.srv_peer_child_gate
+//     SYS_SRV_PEER_CHILD: the peer's living direct child and nobody else, for
+//     the poster only.
+//
 //   devsrv.srv_peer_gate
 //     Only the service poster may query a connection's peer — a non-poster,
 //     even one holding the connection endpoint, is refused; the endpoint
@@ -1608,6 +1612,141 @@ void test_devsrv_srv_peer_gate(void) {
     drop_test_proc(stranger);
     drop_linked_test_proc(client);
     drop_test_proc(corvus);
+}
+
+// ---------------------------------------------------------------------------
+// devsrv.srv_peer_child — the peer's living direct child, and nobody else.
+// devsrv.srv_peer_child_gate — for the service's poster only, arguments whole.
+// ---------------------------------------------------------------------------
+
+#define CHILD_CHECK(cond, text) do { if (!(cond)) { why = (text); goto out; } } while (0)
+
+// A service, a connection to it, and the family around its peer. Everything is taken
+// down by family_down whatever a check said, so a red run leaves nothing in the table.
+struct peer_family {
+    struct Proc *service, *peer, *child, *grandchild, *sibling, *nephew;
+    int          conn;
+};
+
+static bool family_up(struct peer_family *f) {
+    srv_registry_reset();
+    f->conn    = -1;
+    f->service = make_marked_test_proc();
+    f->peer = make_linked_test_proc();
+    f->sibling = make_linked_test_proc();
+    f->child = proc_alloc();
+    f->grandchild = proc_alloc();
+    f->nephew = proc_alloc();
+    if (!f->service || !f->peer || !f->sibling || !f->child || !f->grandchild || !f->nephew)
+        return false;
+    proc_test_link_child(f->peer, f->child);
+    proc_test_link_child(f->child, f->grandchild);
+    proc_test_link_child(f->sibling, f->nephew);
+    int svc = post_svc_byte(f->service, "corvus", 6);
+    struct Spoor *cs = svc >= 0 ? connect_byte(f->peer, "corvus") : NULL;
+    if (!cs || handle_alloc(f->peer, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs) < 0) return false;
+    f->conn = sys_srv_accept_for_proc(f->service, (hidx_t)svc);
+    return f->conn >= 0;
+}
+
+static void family_down(struct peer_family *f) {
+    if (f->conn >= 0) handle_close(f->service, (hidx_t)f->conn);
+    srv_registry_reset();
+    if (f->grandchild) drop_linked_test_proc(f->grandchild);
+    if (f->nephew)     drop_linked_test_proc(f->nephew);
+    if (f->child)      drop_linked_test_proc(f->child);
+    if (f->peer)       drop_linked_test_proc(f->peer);
+    if (f->sibling)    drop_linked_test_proc(f->sibling);
+    if (f->service)    drop_test_proc(f->service);
+}
+
+void test_devsrv_srv_peer_child(void) {
+    struct peer_family f = {0};
+    const char *why = NULL;
+    struct srv_peer_info info = {0};
+    CHILD_CHECK(family_up(&f), "the service, its connection and the family stand");
+    hidx_t conn = (hidx_t)f.conn;
+
+    proc_apply_identity(f.child, 4711u, 815u, NULL, 0);
+    f.child->caps = CAP_LOCK_PAGES;
+    f.peer->caps = CAP_CSPRNG_READ;
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, (u64)f.child->pid, &info) == 0,
+        "the peer's living child is answered for");
+    CHILD_CHECK(info.stripes == proc_stripes(f.child) && info.stripes != proc_stripes(f.peer),
+        "the stripes are the child's, not the peer's");
+    CHILD_CHECK(info.pid == (u32)f.child->pid && info.alive == 1u, "its pid, and it is alive");
+    CHILD_CHECK(info.principal_id == 4711u && info.primary_gid == 815u, "the identity is the child's");
+    CHILD_CHECK((caps_t)info.caps == CAP_LOCK_PAGES, "the caps are the child's");
+    CHILD_CHECK(info.console == 0u, "a child without the console mark");
+    proc_mark_console_attached(f.child);
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, (u64)f.child->pid, &info) == 0 &&
+                info.console == 1u, "and one with it: read now, not at the mint");
+
+    // One answer for everybody who is not the peer's own living child, and no word of
+    // whether there is such a process.
+    info.stripes = 0x5A5Au;
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, (u64)f.grandchild->pid, &info) == -T_E_SRCH,
+        "a grandchild is not the peer's child");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, (u64)f.nephew->pid, &info) == -T_E_SRCH,
+        "another process's child is not the peer's");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, (u64)f.sibling->pid, &info) == -T_E_SRCH,
+        "a sibling is not the peer's child");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, (u64)f.peer->pid, &info) == -T_E_SRCH,
+        "the peer is not its own child");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, 0x7FFFFFFFu, &info) == -T_E_SRCH,
+        "a pid that is nobody's");
+    f.child->state = PROC_STATE_ZOMBIE;
+    s64 dead = sys_srv_peer_child_for_proc(f.service, conn, (u64)f.child->pid, &info);
+    f.child->state = PROC_STATE_ALIVE;
+    CHILD_CHECK(dead == -T_E_SRCH, "a dead child is answered as none");
+    f.peer->state = PROC_STATE_ZOMBIE;
+    dead = sys_srv_peer_child_for_proc(f.service, conn, (u64)f.child->pid, &info);
+    f.peer->state = PROC_STATE_ALIVE;
+    CHILD_CHECK(dead == -T_E_SRCH, "a peer that is gone has no child to ask for");
+    CHILD_CHECK(info.stripes == 0x5A5Au, "a refusal leaves the record alone");
+out:
+    family_down(&f);
+    TEST_ASSERT(why == NULL, why);
+}
+
+void test_devsrv_srv_peer_child_gate(void) {
+    struct peer_family f = {0};
+    const char *why = NULL;
+    struct srv_peer_info info = {0};
+    struct Spoor *endpoint = NULL;
+    hidx_t shared = -1;
+    CHILD_CHECK(family_up(&f), "the service, its connection and the family stand");
+    hidx_t conn = (hidx_t)f.conn;
+    u64 pid = (u64)f.child->pid;
+
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.sibling, conn, pid, &info) == -T_E_BADF,
+        "a process without the connection asks nothing");
+    struct Handle eh;
+    CHILD_CHECK(handle_get(f.service, conn, &eh) == 0, "the endpoint's handle");
+    endpoint = (struct Spoor *)eh.obj;
+    spoor_ref(endpoint);
+    handle_put(&eh);
+    shared = handle_alloc(f.sibling, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, endpoint);
+    if (shared < 0) spoor_clunk(endpoint);
+    CHILD_CHECK(shared >= 0, "the endpoint stands in another process's table");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.sibling, shared, pid, &info) == -T_E_BADF,
+        "one that holds the connection and did not post the service");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.peer, 0, pid, &info) == -T_E_BADF,
+        "the peer asks nothing on its own end");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, 0, &info) == -T_E_INVAL, "pid 0");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, 0x80000000u, &info) == -T_E_INVAL,
+        "a pid that would be negative");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, (1ull << 32) + pid, &info) == -T_E_INVAL,
+        "a pid is never cut to the child's");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(NULL, conn, pid, &info) == -T_E_INVAL &&
+                sys_srv_peer_child_for_proc(f.service, conn, pid, NULL) == -T_E_INVAL, "no caller, no record");
+    CHILD_CHECK(info.stripes == 0u && info.alive == 0u, "a refusal says nothing");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, pid, &info) == 0,
+        "and the poster is answered, on the same connection");
+out:
+    if (shared >= 0) handle_close(f.sibling, shared);
+    family_down(&f);
+    TEST_ASSERT(why == NULL, why);
 }
 
 // ---------------------------------------------------------------------------

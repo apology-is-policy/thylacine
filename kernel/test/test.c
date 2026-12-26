@@ -3155,6 +3155,8 @@ struct test_case g_tests[] = {
     { "devsrv.srv_peer_dead_peer",     test_devsrv_srv_peer_dead_peer,     false, NULL },
     { "devsrv.srv_peer_renderer_flag", test_devsrv_srv_peer_renderer_flag, false, NULL },
     { "devsrv.srv_peer_gate",          test_devsrv_srv_peer_gate,          false, NULL },
+    { "devsrv.srv_peer_child",         test_devsrv_srv_peer_child,         false, NULL },
+    { "devsrv.srv_peer_child_gate",    test_devsrv_srv_peer_child_gate,    false, NULL },
     { "devsrv.srv_peer_bad_args",      test_devsrv_srv_peer_bad_args,      false, NULL },
     { "devsrv.seat_import_gates",      test_devsrv_seat_import_gates,      false, NULL },
     { "srv_again.a_path_finds_the_new_server",

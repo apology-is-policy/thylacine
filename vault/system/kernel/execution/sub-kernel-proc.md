@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Session posting ownership
 
@@ -931,7 +931,8 @@ not being hot. `proc_alloc_in`'s fallible-first ordering costs nothing;
 - `proc_find_by_pid` returns an **unrefcounted** pointer
   ([[seam-proc-find-no-refcount]]) — safe today only because every consumer
   either holds the table lock across its use or lets only *values* escape
-  (`proc_peer_snapshot_by_stripes` is the model to copy).
+  (`proc_peer_snapshot_by_stripes` is the model to copy; `proc_child_snapshot_by_stripes` takes the same
+  fields of a living direct child, found in the parent's own list inside that one walk).
 
 ## Seams
 
