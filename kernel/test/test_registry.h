@@ -1334,6 +1334,7 @@ void test_vivarium_madvise_domain(void);                 // B-1b
 void test_vivarium_nanosleep_domain(void);               // VIVARIUM 6.29
 void test_vivarium_clone_domain(void);                   // LINEAGE L-3d + N-3
 void test_vivarium_futex_decide(void);                   // N-3
+void test_vivarium_futex_wait_time(void);
 void test_vivarium_wait4_domain(void);                   // LINEAGE L-6b
 void test_vivarium_startup_batch_rows(void);             // #150 (LINEAGE L-6c)
 void test_vivarium_writev_domain(void);                  // #150

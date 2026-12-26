@@ -2715,6 +2715,7 @@ struct test_case g_tests[] = {
     { "vivarium.mmap_shared_domain",     test_vivarium_mmap_shared_domain,     false, NULL },
     { "vivarium.clone_domain",           test_vivarium_clone_domain,           false, NULL },
     { "vivarium.futex_decide",           test_vivarium_futex_decide,           false, NULL },
+    { "vivarium.futex_wait_time",        test_vivarium_futex_wait_time,        false, NULL },
     { "vivarium.wait4_domain",           test_vivarium_wait4_domain,           false, NULL },
     // #150 -- the startup batch. One test per OBLIGATION rather than one per
     // syscall: the table classification (which rows are T1 vs T2 vs ENOSYS and

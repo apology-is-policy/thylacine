@@ -241,6 +241,7 @@ touches EL0.
 | `vivarium_clock_sleep` | 0 / `-EINTR` | 6.29: the one entry here that sleeps; a relative sleep counts on the monotonic clock, an absolute `CLOCK_REALTIME` one hooks the step list |
 | `vivarium_{recvfrom,recvmsg,sendto}_decide` | bool + errno | V-5 socket data path |
 | `vivarium_{faccessat,ioctl,futex,getsockopt}_decide` | verdict | the 6.26 git batch + misc |
+| `vivarium_futex_wait_us`, `vivarium_futex_wait_answer` | bool + time + cut / answer | a `FUTEX_WAIT`'s time in microseconds, rounded up. torpor takes an hour at most ([[sub-kernel-torpor]]), so a longer time is cut, and the end of a cut wait is answered 0, the spurious wake that every caller has to expect. Passed on as ETIMEDOUT it told musl and Go that their own deadline was over |
 | `vivarium_stat_to_linux`, `vivarium_build_sigframe`, `vivarium_uname_fill` | void | fully write `out`, pads included |
 
 Every `_decide` **fails closed on a NULL out-param** — returning FORWARD or

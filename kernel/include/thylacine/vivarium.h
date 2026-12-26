@@ -2797,6 +2797,18 @@ enum {
 // for every other op. Fail-closed on a NULL out-param.
 enum viv_verdict vivarium_futex_decide(u32 op, enum viv_futex_op *op_out);
 
+// PURE. A FUTEX_WAIT's relative time as torpor takes it: microseconds, rounded up,
+// so that no wait is shorter than the caller asked. torpor refuses more than
+// TORPOR_MAX_TIMEOUT_US; a longer time is cut to that, and *cut_out says so. False
+// for a time that Linux refuses, and for a NULL out-param.
+bool vivarium_futex_wait_us(s64 tv_sec, s64 tv_nsec, s64 *us_out, bool *cut_out);
+
+// PURE. What the caller of a FUTEX_WAIT is told, from torpor's answer. A wait that
+// was cut and ran out is a wake without a cause (0): the caller looks at its word
+// and its own deadline, and waits again. ETIMEDOUT would say that a time is over
+// which is not. Every other answer goes through as it is.
+s64 vivarium_futex_wait_answer(s64 torpor_rc, bool cut);
+
 // -----------------------------------------------------------------------------
 // TIER 2 — `wait4` (LINEAGE L-6b). See docs/LINEAGE.md §5.5.
 //

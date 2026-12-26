@@ -6977,6 +6977,7 @@ static s64 viv_futex(struct Proc *p, u64 uaddr, u64 op_raw, u64 val,
         // Block while *uaddr == val. x3 is a POINTER to a RELATIVE timespec, or 0
         // = block indefinitely.
         s64 timeout_us = -1;   // torpor: < 0 blocks with no deadline
+        bool cut = false;      // longer than torpor waits in one go
         if (timeout_or_val2 != 0) {
             struct { s64 tv_sec; s64 tv_nsec; } ts;
             // VALIDATE THE POINTER before uaccess_copy_in reads it -- that is the
@@ -6991,24 +6992,15 @@ static s64 viv_futex(struct Proc *p, u64 uaddr, u64 op_raw, u64 val,
                 return -(s64)T_E_FAULT;
             if (uaccess_copy_in(&ts, timeout_or_val2, sizeof(ts)) != 0)
                 return -(s64)T_E_FAULT;
-            if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+            if (!vivarium_futex_wait_us(ts.tv_sec, ts.tv_nsec, &timeout_us, &cut))
                 return -(s64)T_E_INVAL;
-            // us = sec*1e6 + nsec/1e3, clamped to torpor's 1-hour ceiling. The
-            // seconds bound is checked BEFORE the multiply so a huge tv_sec
-            // cannot overflow the u64 arithmetic.
-            if ((u64)ts.tv_sec >= TORPOR_MAX_TIMEOUT_US / 1000000ull) {
-                timeout_us = (s64)TORPOR_MAX_TIMEOUT_US;
-            } else {
-                u64 us = (u64)ts.tv_sec * 1000000ull + (u64)ts.tv_nsec / 1000ull;
-                if (us > TORPOR_MAX_TIMEOUT_US) us = TORPOR_MAX_TIMEOUT_US;
-                timeout_us = (s64)us;
-            }
         }
         // torpor returns Linux-numbered errnos (torpor.h): OK(0) on wake OR on a
         // value-mismatch at entry (Linux's EAGAIN collapsed onto 0 -- musl
-        // re-checks the predicate either way), else ETIMEDOUT/EFAULT/EINVAL.
-        // Passed straight through; already the values a Linux caller expects.
-        return sys_torpor_wait_for_proc(p, uaddr, (u32)val, timeout_us);
+        // re-checks the predicate either way), else ETIMEDOUT/EFAULT/EINVAL: the
+        // values a Linux caller expects, but for the end of a wait that was cut.
+        return vivarium_futex_wait_answer(
+            sys_torpor_wait_for_proc(p, uaddr, (u32)val, timeout_us), cut);
     }
 
     case VIV_FUTEX_OP_WAKE:

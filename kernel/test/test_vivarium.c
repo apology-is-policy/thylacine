@@ -2099,6 +2099,66 @@ void test_vivarium_futex_decide(void) {
     }
 }
 
+// vivarium.futex_wait_time -- torpor waits an hour at most, and a FUTEX_WAIT may ask
+// for more. The numbers are written out: a limit that moved would move both sides of
+// a comparison with the constant.
+void test_vivarium_futex_wait_time(void) {
+    const s64 hour_us = 3600000000ll;
+    const s64 top     = 0x7FFFFFFFFFFFFFFFll;
+    static const struct { s64 sec, nsec, us; bool cut; } ok[] = {
+        { 0, 0, 0, false },                          // a look, not a wait
+        { 0, 1, 1, false },                          // a wait, not a look
+        { 0, 1000, 1, false },
+        { 0, 1001, 2, false },
+        { 1, 999999999, 2000000, false },
+        { 3599, 999999000, 3599999999ll, false },
+        { 3599, 999999999, 3600000000ll, false },    // rounded up to the hour: not cut
+        { 3600, 0, 3600000000ll, false },
+    };
+    for (u32 i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+        s64 us = -7;
+        bool cut = !ok[i].cut;
+        TEST_ASSERT(vivarium_futex_wait_us(ok[i].sec, ok[i].nsec, &us, &cut), "a valid time");
+        TEST_EXPECT_EQ(us, ok[i].us, "the time in microseconds, rounded up");
+        TEST_EXPECT_EQ(cut, ok[i].cut, "a time of an hour at most is not cut");
+    }
+
+    static const struct { s64 sec, nsec; } longer[] = {
+        { 3600, 1 }, { 3601, 0 }, { 7200, 0 },
+        { 0x7FFFFFFFFFFFFFFFll / 1000000, 0 },       // the last that fits as microseconds
+        { 0x7FFFFFFFFFFFFFFFll / 1000000 + 1, 0 },
+        { 0x7FFFFFFFFFFFFFFFll, 999999999 },         // "for ever"
+    };
+    for (u32 i = 0; i < sizeof(longer) / sizeof(longer[0]); i++) {
+        s64 us = -7;
+        bool cut = false;
+        TEST_ASSERT(vivarium_futex_wait_us(longer[i].sec, longer[i].nsec, &us, &cut),
+                    "a time longer than an hour is valid");
+        TEST_EXPECT_EQ(us, hour_us, "it is cut to an hour");
+        TEST_ASSERT(cut, "and the cut is told");
+    }
+
+    s64 us = -7;
+    bool cut = false;
+    TEST_ASSERT(!vivarium_futex_wait_us(-1, 0, &us, &cut), "negative seconds are refused");
+    TEST_ASSERT(!vivarium_futex_wait_us(-top - 1, 0, &us, &cut), "the least number too");
+    TEST_ASSERT(!vivarium_futex_wait_us(0, -1, &us, &cut), "negative nanoseconds are refused");
+    TEST_ASSERT(!vivarium_futex_wait_us(0, 1000000000, &us, &cut), "a whole second of them too");
+    TEST_ASSERT(!vivarium_futex_wait_us(7200, 1000000000, &us, &cut), "also behind a long time");
+    TEST_ASSERT(us == -7 && !cut, "a refusal writes nothing");
+    TEST_ASSERT(!vivarium_futex_wait_us(1, 0, NULL, &cut), "a NULL time is refused");
+    TEST_ASSERT(!vivarium_futex_wait_us(1, 0, &us, NULL), "a NULL cut is refused");
+
+    // -110 is what the caller reads as "your time is over".
+    TEST_EXPECT_EQ(vivarium_futex_wait_answer(-110, false), -110ll, "a whole wait ran out");
+    TEST_EXPECT_EQ(vivarium_futex_wait_answer(-110, true), 0ll, "a cut wait ran out: go on");
+    static const s64 through[] = { 0, -4, -14, -22 };   // a wake, EINTR, EFAULT, EINVAL
+    for (u32 i = 0; i < sizeof(through) / sizeof(through[0]); i++) {
+        TEST_EXPECT_EQ(vivarium_futex_wait_answer(through[i], false), through[i], "as it is");
+        TEST_EXPECT_EQ(vivarium_futex_wait_answer(through[i], true), through[i], "cut or not");
+    }
+}
+
 // -----------------------------------------------------------------------------
 // vivarium.wait4_domain — the option-word map (LINEAGE L-6b, §5.5).
 //
