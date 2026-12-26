@@ -36,9 +36,11 @@
 #include <thylacine/territory.h>
 #include <thylacine/9p_attach.h>
 #include <thylacine/errno.h>
+#include <thylacine/exec.h>
 #include <thylacine/fid_payer.h>
 #include <thylacine/image.h>
 #include <thylacine/larder.h>
+#include <thylacine/vivarium.h>
 #include <thylacine/vma.h>
 
 #include "../../mm/phys.h"             // the user pool, full
@@ -8210,6 +8212,63 @@ void test_dev9p_stored_is_a_plain_versioned_file(void) {
     TEST_ASSERT(!r[0][1] && !r[1][1], "a conversation never is");
     TEST_ASSERT(!r[0][2] && !r[1][2], "nor is a directory");
     TEST_EXPECT_EQ(fc, 0, "close");
+}
+
+// A terminal or a socket has no bytes at an offset, so it backs no mapping, whatever
+// size its server gives: ENODEV as Linux has it, and EPERM where code is asked for, whose
+// floor stands before it. The control is the same open as a plain file: it passes all
+// four, so each refusal is the type's.
+void test_dev9p_a_conversation_backs_no_mapping(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    const u8 type = o ? o->qid.type : 0xff;
+    struct Proc *p = m29_proc();
+    hidx_t fd = -1;
+    if (o && p && p->territory) {
+        spoor_ref(o);
+        fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, o);
+        if (fd < 0) spoor_clunk(o);
+    }
+    const u64 at = EXEC_USER_BURROW_BASE + 0x200000ull;
+    const u32 ro = (u32)VIV_PROT_READ, rw = (u32)(VIV_PROT_READ | VIV_PROT_WRITE);
+    s64  r[2][4] = { { 0 } };
+    bool image[2] = { false, false };
+    g_tread_file_size = 100;
+    for (u32 conv = 0; fd >= 0 && conv < 2; conv++) {
+        if (conv) o->qid.type = QTPOLL;
+        r[conv][0] = sys_mmap_file_for_proc(p, (u64)fd, PAGE_SIZE, false, 0);
+        r[conv][1] = sys_mmap_fixed_file_for_proc(p, at, (u64)fd, PAGE_SIZE, ro, 0);
+        r[conv][2] = sys_mmap_fixed_file_for_proc(p, at, (u64)fd, PAGE_SIZE, rw, 0);
+        r[conv][3] = sys_mmap_file_for_proc(p, (u64)fd, PAGE_SIZE, true, 0);
+        spoor_ref(o);
+        struct Burrow *b = image_lookup_or_create(o, 0, PAGE_SIZE, /*exec=*/false,
+                                                  PAGE_SIZE, NULL, false);
+        image[conv] = b != NULL;
+        if (b) burrow_unref(b);
+        else   spoor_clunk(o);
+        o->qid.type = type;
+    }
+    g_tread_file_size = 0;
+    m29_proc_end(p);
+    (void)image_cache_evict_idle_for_test();
+    int oc = o ? d9_close(o) : -1;
+    larder_destroy(&fx_client()->larder);
+    m23_end(root);
+
+    TEST_ASSERT(fd >= 0, "a file, and a Proc to map it in");
+    TEST_EXPECT_EQ(type, QTFILE, "premise: a plain file");
+    TEST_ASSERT(r[0][0] > 0, "control: a file maps");
+    TEST_EXPECT_EQ(r[0][1], (s64)at, "control: at a fixed address");
+    TEST_EXPECT_EQ(r[0][2], (s64)at, "control: as a private copy");
+    TEST_ASSERT(r[0][3] > 0, "control: as code");
+    TEST_ASSERT(image[0], "control: a file has an Image");
+    TEST_EXPECT_EQ(r[1][0], -(s64)T_E_NODEV, "a conversation does not map");
+    TEST_EXPECT_EQ(r[1][1], -(s64)T_E_NODEV, "nor at a fixed address");
+    TEST_EXPECT_EQ(r[1][2], -(s64)T_E_NODEV, "nor is it read for a private copy");
+    TEST_EXPECT_EQ(r[1][3], -(s64)T_E_PERM, "nor is it code");
+    TEST_ASSERT(!image[1], "nor has it an Image, whoever asks");
+    TEST_EXPECT_EQ(oc, 0, "no mapping keeps it open");
 }
 
 void test_dev9p_m29_holder_maps_privately(void) {

@@ -3961,6 +3961,7 @@ struct test_case g_tests[] = {
     { "dev9p.qid_type_from_wire",      test_dev9p_qid_type_from_wire,      false, NULL },
     { "dev9p.content_versioned_follows_latch", test_dev9p_content_versioned_follows_latch, false, NULL },
     { "dev9p.stored_is_a_plain_versioned_file", test_dev9p_stored_is_a_plain_versioned_file, false, NULL },
+    { "dev9p.a_conversation_backs_no_mapping", test_dev9p_a_conversation_backs_no_mapping, false, NULL },
     { "dev9p.attach_client_root_spoor",test_dev9p_attach_client_root_spoor,false, NULL },
     { "dev9p.walk_one_component",      test_dev9p_walk_one_component,      false, NULL },
     { "dev9p.walk_clone",              test_dev9p_walk_clone,              false, NULL },

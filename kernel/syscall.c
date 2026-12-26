@@ -7927,6 +7927,7 @@ static bool exec_map_vouched(struct Proc *p, const struct Spoor *sp) {
     // installed, and no MNOEXEC flag can ever cover them. An environment
     // variable is not code; nor is a /proc field, a /srv endpoint or a console.
     if (!sp->dev->may_back_exec) return false;
+    if (sp->qid.type & QTPOLL)   return false;        // see spoor_backs_mapping
     // A confined Proc runs the program it was given and no other code. What vouches for
     // a file is a mount, and it has none but those it makes for itself.
     if (proc_confined(p)) return false;
@@ -7993,6 +7994,14 @@ static s64 mmap_file_window(u64 length_raw, u64 offset, u64 *length_out) {
 static s64 mmap_file_body(struct Proc *p, struct Spoor *sp, u64 length,
                           bool exec, u64 offset);
 
+// Whether a page can be filled from this open at all. A conversation (QTPOLL: a
+// terminal, a socket's data, a readiness file) has no bytes at an offset: a read of it
+// takes a message, or waits for the keyboard, and the fault that made the read would
+// wait with it. Linux has no mmap for these either, and says ENODEV.
+static bool spoor_backs_mapping(const struct Spoor *sp) {
+    return sp->dev->may_back_mapping && !(sp->qid.type & QTPOLL);
+}
+
 // Returns the mapped VA, or a negated T_E_* the caller passes straight out.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
@@ -8056,7 +8065,7 @@ static s64 mmap_file_body(struct Proc *p, struct Spoor *sp, u64 length,
         return -(s64)T_E_INVAL;
     }
     // After the exec floor, as Linux checks noexec before a missing mmap.
-    if (!sp->dev->may_back_mapping) {                // Dev.may_back_mapping
+    if (!spoor_backs_mapping(sp)) {
         spoor_clunk(sp);
         return -(s64)T_E_NODEV;
     }
@@ -8307,7 +8316,7 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
         return -(s64)T_E_PERM;
     }
     // After the exec floor, as in the non-fixed arm.
-    if (!sp->dev->may_back_mapping) {                // Dev.may_back_mapping
+    if (!spoor_backs_mapping(sp)) {
         spoor_clunk(sp);
         return -(s64)T_E_NODEV;
     }

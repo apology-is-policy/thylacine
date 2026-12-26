@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -2289,8 +2289,9 @@ and `-EINVAL` for the last two; `vivarium.mmap_descriptor_errnos` drives both
 cores, with a readable descriptor reaching the `may_back_mapping` floor as the
 control), the window check
 (`mmap_fixed_window`: `[EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP]`), the
-vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a mount not marked
-`MNOEXEC` AND a Proc that is not confined, `proc_confined`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
+vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a file that is no conversation
+AND a mount not marked `MNOEXEC` AND a Proc that is not confined, `proc_confined`), the
+floor (`spoor_backs_mapping`: a `may_back_mapping` Dev AND no conversation, `QTPOLL`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
 B-1a' range detach, whose refusal set is the munmap gate's). The prot word
 passes straight through: a `_Static_assert` pins `BURROW_PROT_*` equal to
 `VIV_PROT_*`. One answer does not: the cores refuse an unvouched exec map with

@@ -2301,6 +2301,7 @@ void test_dev9p_registered(void);
 void test_dev9p_qid_type_from_wire(void);
 void test_dev9p_content_versioned_follows_latch(void);
 void test_dev9p_stored_is_a_plain_versioned_file(void);
+void test_dev9p_a_conversation_backs_no_mapping(void);
 void test_dev9p_attach_client_root_spoor(void);
 void test_dev9p_walk_one_component(void);
 void test_dev9p_walk_clone(void);

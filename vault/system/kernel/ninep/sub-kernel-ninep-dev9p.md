@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## An op refused for want of room goes out once more (vote 214, 2026-12-22)
 
@@ -359,6 +359,9 @@ fd would and no mapper reads another's rendering (round 31 F1). A Haul or
 host-share export, which never latches, still maps and executes, unshared.
 An open that can stage answers no on any session (vote M29; **A holder's
 mappings are private**, below).
+A `QTPOLL` file maps on no session, whatever size its server gives
+(`dev9p.a_conversation_backs_no_mapping`): until 2026-12-26 it did, and only the size 0 that
+ptyfs answers kept a page fault from reading a terminal (S29-550).
 `dev9p.content_versioned_follows_latch` holds the answer to the latch.
 `dev9p_stored` ([[sub-kernel-dev]] `stored`) asks the same latch, of a plain file only
 (`qid.type` 0), and does not ask whether the open can stage: a holder's bytes are no less

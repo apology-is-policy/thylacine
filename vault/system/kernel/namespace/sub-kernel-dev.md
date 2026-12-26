@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -336,7 +336,9 @@ bytes the first mapper's Spoor read. So a Dev whose files keep state per
 open or render per reader stays out: devenv's variables have no version and
 their Spoor holds an environment, a `/ctl/procs` open file holds a snapshot
 page rendered for its reader, a pipe end holds its ring, a `/srv` endpoint
-its connection (audit round 30 F1). Sharing is a second question, the
+its connection (audit round 30 F1). The slot speaks for a Dev, and dev9p's files are not
+all alike: one whose qid carries `QTPOLL` is refused beside it, with the same errno
+([[sub-kernel-syscall-dispatch]], `spoor_backs_mapping`). Sharing is a second question, the
 per-file slot `content_versioned` (vote 114, round 31 F1): dev9p, which
 reaches every userspace server, answers per session from the Larder's L1e
 latch; devramfs answers yes; a NULL slot means no, and the file maps
