@@ -9,28 +9,11 @@ trap '[ -z "$server" ] || kill "$server" 2> /dev/null; echo "TAKEN END $red red"
 say() { if [ "$1" = 0 ]; then echo "TAKEN ok $2"; else echo "TAKEN RED $2"; red=$((red+1)); fi; }
 wanted() { case $1 in pinged) set -- pings;; turns) set -- goes;; esac; [ "$only" = "  " ] || [[ $only == *" $1 "* ]]; }
 title() { grep -oE 'its title is ".*' "$1" | tail -n 1 | sed -E 's/^its title is "//; s/"$//'; }
-mkdir -p "$d/files" "$d/outside" "$d/home/victim"; cd "$d" || exit 1; cp "$here/taken.html" files/
+mkdir -p "$d/files" "$d/outside" "$d/home/victim"; cd "$d" || exit 1; cp "$here/taken.html" files/; cp files/taken.html files/plain.html
 # All of one length, since a name is written over another.
 for p in files/files-beside.js files/files-nearby.js outside/secret-one.js; do echo 'window.wasRead = true;' > "$p"; done
 echo '<!DOCTYPE html><title>...</title><script>setTimeout(() => { document.title = "another page"; }, 500)</script>window.wasRead' | tee files/another1.html > outside/another1.html
-python3 - "$d/files" > port.txt 2> server.log <<'PY' & server=$!
-import http.server, os, socketserver, sys
-visits = 0
-class Answer(http.server.BaseHTTPRequestHandler):
-    def do_POST(self): self.send_response(204); self.end_headers()
-    def do_GET(self):
-        global visits
-        page = self.path.startswith('/taken.html')
-        if self.path.startswith('/moved-'): self.send_response(302); self.send_header('Location', '/none' + 'p' * int(self.path[7:])); self.send_header('Cache-Control', 'no-store'); self.end_headers(); return
-        body = open(os.path.join(sys.argv[1], 'taken.html'), 'rb').read() if page else b'x'
-        if self.path == '/visit': visits += 1; body = b'%d' % visits
-        self.send_response(204 if self.path.startswith('/none') else 200)
-        self.send_header('Content-Type', 'text/html' if page else 'text/plain'); self.send_header('Cache-Control', 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
-        if not self.path.startswith('/none'): self.wfile.write(body)
-class Server(socketserver.ThreadingTCPServer): allow_reuse_address = daemon_threads = True
-with Server(('127.0.0.1', 0), Answer) as server:
-    print(server.server_address[1], flush=True); server.serve_forever()
-PY
+python3 "$here/takenserve.py" "$d/files" > port.txt 2> server.log & server=$!
 for _ in $(seq 100); do [ -s port.txt ] && break; sleep .1; done; port=$(cat port.txt); [ -n "$port" ] || { say 1 "server: it did not start"; exit 1; }
 
 # deed, the right answer, where it is said, from, to. Three at a time.

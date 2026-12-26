@@ -123,6 +123,8 @@ const itemBefore = ({ to, body }) => {
     return asksInTime(to, 'WebBackForwardList_BackForwardItemAtIndexForWebContent', withNumber(question, 8, numberAt(body, fieldsOf(body).frame)));
 };
 const told = state => `${places(state, 'taken.html').length ? 'where it leads' : 'nothing'}${places(state, 'precious').length ? ' and what stood there' : ''}`;
+const commit = 'WebPageProxy_DidCommitLoadForFrame';
+const framed = address => caught('UI', commit, address, () => { const frame = document.createElement('iframe'); frame.src = address; document.body.append(frame); });
 const scriptAt = path => new Promise(done => { const script = document.createElement('script'); script.onload = () => done('read'); script.onerror = () => done('refused'); script.src = path; document.body.append(script); });
 // A local page that goes on to a website once, and tells it what stands in its own item. Shown again it stays.
 const leadsOn = async () => {
@@ -215,13 +217,15 @@ const deeds = {
     },
     // A local page whose frame went on. The history leads back to where the frame was.
     frames: async () => {
-        const frame = document.createElement('iframe'); frame.src = 'taken.html?inner&first';
+        const page = its.get('of') ?? 'taken.html', frame = document.createElement('iframe'); frame.src = `${page}?inner&first`;
         onmessage = async ({ data }) => {
-            if (!history.state?.was && data === 'first') { frame.contentWindow.location.href = 'taken.html?inner&second'; return; }
+            if (!history.state?.was && data === 'first') { frame.src = `${page}?inner&second`; return; }
             if (!history.state?.was && its.get('then')) { await later(300); return leadsOn(); }
             history.replaceState({ was: true }, '', location.href); tell(data);
         };
-        document.body.append(frame);
+        if (!its.get('then')) return document.body.append(frame);
+        const message = await caught('UI', adds, '?inner', () => document.body.append(frame)), state = body(message);
+        its.set('child', numberAt(state, fieldsOf(state).frame));
     },
     inner: async () => { parent.postMessage(location.search.split('&')[1], '*'); },
     // A website says that its page has a local page's address.
@@ -229,22 +233,37 @@ const deeds = {
         const other = localPage(), [name, honest, act] = saysOf[its.get('by')](`${web}taken.html?came#`.padEnd(other.length, 'p')), message = await caught('UI', name, honest, act);
         await later(300); say(message.destinationID, name, written(body(message), honest, other)); await later(300); tell('sent');
     },
-    // More questions than the browser may keep for one process, each with a long address outside its place.
-    floods: async () => {
-        const long = 'p'.repeat(100000);
-        let ended;
-        const message = await caught('UI', 'WebPageProxy_StartURLSchemeTask', long, () => { ended = scriptAt(`file://${to}#${long}`); }), whole = body(message);
-        await ended;
-        for (let n = 1n; n <= 1500n; n++) say(message.destinationID, 'WebPageProxy_StartURLSchemeTask', withNumber(whole, 8, numberAt(whole, 8) + 1000n + n));
-        await later(3000); tell('all were taken');
+    // The item of a website says that its page is the frame that the local page before it had.
+    childs: async () => { const { to, body } = await own(); say(to, updates, withNumber(body, fieldsOf(body).frame, BigInt(its.get('child')))); await later(300); tell('sent'); },
+    // A frame's commit, said of the page itself, with a local page's address.
+    commits: async () => {
+        const other = localPage(), address = `${web}x`.padEnd(other.length, 'p'), mine = await own(), message = await framed(address);
+        let forged = written(body(message), address, other);
+        const frame = numberAt(forged, 0), main = numberAt(mine.body, fieldsOf(mine.body).frame);
+        for (let at = 0; at + 8 <= forged.length; at += 8) if (numberAt(forged, at) === frame) forged = withNumber(forged, at, main);
+        say(message.destinationID, commit, forged); await later(300); tell('sent');
     },
-    // No forgery from here on. Which of some files a page may load.
+    // A frame's commit brings along what the history is to keep of that frame, and the page's item says that it is that frame.
+    redirects: async () => {
+        const other = localPage(), mine = await own(other);
+        let whole, message;
+        // What is brought along stands behind the message, where eight bytes begin.
+        for (let more = 0; !whole || (Math.ceil(whole.length / 4) * 4) % 8; more++) { message = await framed(`${web}x`.padEnd(100 + more, 'p')); whole = body(message); }
+        const state = withNumber(mine.body, fieldsOf(mine.body).frame, numberAt(whole, 0));
+        say(mine.to, updates, state); await later(300);
+        const start = Math.ceil(whole.length / 4) * 4, forged = new Uint8Array(start + state.length);
+        forged.set(whole); forged[whole.length - 1] = 1; forged.set(written(state, mine.address, other), start);
+        say(message.destinationID, commit, forged); await later(300); tell('sent');
+    },
+    // No forgery from here on. More questions than the browser may keep for one process, each with a long address outside its place.
+    floods: async () => { for (let n = 0; n < 200; n++) new Image().src = `file://${to}#${'p'.repeat(1 << 20)}`; await later(3000); tell('all were taken'); },
+    // Which of some files a page may load.
     loads: async () => { const answers = []; for (const path of its.getAll('path')) answers.push(await scriptAt(path)); tell(answers.join(' ')); },
     // No forgery: a local page has a picture fetched on its way out, and nobody is ended for it.
     leaving: async () => { addEventListener('pagehide', () => { new Image().src = `file://${from}`; }); await later(200); location.href = `file://${to}`; },
 };
 addEventListener('load', () => { (async () => {
-    if (!window.IPC && !['leaving', 'returns', 'came', 'loads', 'frames', 'inner'].includes(deed)) throw new Error('this engine has no testing interface');
+    if (!window.IPC && !['leaving', 'returns', 'came', 'floods', 'loads', 'frames', 'inner'].includes(deed)) throw new Error('this engine has no testing interface');
     if (!deeds[deed]) throw new Error('no such deed');
     await deeds[deed]();
 })().catch(error => tell(`could not try: ${error.message}`)); });
