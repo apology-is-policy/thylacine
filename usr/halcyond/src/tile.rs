@@ -41,6 +41,10 @@ use cartoon::{Cartoon, Op};
 use kaua_term::{Control, Record, ScreenMode};
 use vt::{Palette, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE};
 
+/// A history that stops growing keeps at least this much: a terminal that has just
+/// begun has something to scroll back to.
+const STILL_MIN_COST: usize = 64 << 10;
+
 /// PL-4b-ii: a render's cached proportional live tail -- the laid live block,
 /// the per-grid-row provenance `(item, row within the item, start column)`
 /// (the row is `usize::MAX` for a plain line; a rebuilt table's rows and a
@@ -52,6 +56,10 @@ pub struct Tile {
     pub grid: Grid,
     pub media: crate::inlinecache::InlineCache,
     pub scrollback: Transcript,
+    /// What history and images may take together, and what they took when they
+    /// were told to stop growing, each.
+    allowance: usize,
+    stopped: Option<(usize, usize)>,
     pub mode: ScreenMode,
     /// OSC 0/2 title (the child's own; "" until it sets one).
     pub title: String,
@@ -175,6 +183,8 @@ impl Tile {
                 t
             },
             media: crate::inlinecache::InlineCache::new(max_cost / 2),
+            allowance: max_cost,
+            stopped: None,
             mode: ScreenMode::Normal,
             title: String::new(),
             fate: crate::chrome::Fate::Live,
@@ -342,8 +352,28 @@ impl Tile {
     /// Text and raster retention split one per-pane allowance; a quota change
     /// invalidates all height entries whose inline references may have expired.
     pub fn set_content_budget(&mut self, bytes: usize) {
-        self.scrollback.set_max_cost(bytes / 2);
-        if self.media.set_limit(bytes / 2) { self.heights.clear(); }
+        self.allowance = bytes;
+        self.share_out();
+    }
+
+    /// While there is no memory to grow by, history and images take no more than
+    /// they do now: the oldest goes as new comes, and nothing goes before that.
+    pub fn stop_growing(&mut self, stop: bool) {
+        if stop == self.stopped.is_some() {
+            return;
+        }
+        self.stopped = stop.then(|| (self.scrollback.stored_cost().max(STILL_MIN_COST), self.media.bytes()));
+        self.share_out();
+    }
+
+    fn share_out(&mut self) {
+        let half = self.allowance / 2;
+        let (text, images) = self.stopped.unwrap_or((half, half));
+        let cost = half.min(text);
+        if cost != self.scrollback.max_cost() {
+            self.scrollback.set_max_cost(cost);
+        }
+        if self.media.set_limit(half.min(images)) { self.heights.clear(); }
     }
 
     /// TC-1b (HALCYON 14.13): the user's Super+K -- forget this tile's
@@ -1531,7 +1561,7 @@ fn paint_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::Item;
+    use crate::transcript::{Item, OPEN_BLOCK_MAX_COST};
     use alloc::vec;
     use alloc::vec::Vec;
     use libhalcyon::theme::DAYLIGHT;
@@ -1549,6 +1579,42 @@ mod tests {
 
     fn tile() -> Tile {
         Tile::new(20, 4, vt::BONFIRE)
+    }
+
+    #[test]
+    fn a_history_that_stops_growing_keeps_what_it_has() {
+        let mut t = tile();
+        let share = 8 << 20;
+        t.set_content_budget(share);
+        let feed = |t: &mut Tile, rows: usize| {
+            for _ in 0..rows {
+                let row: Vec<Cell> = (0..128).map(|_| cell('x')).collect();
+                t.scrollback.push_scrolled_rows(&[row], &[false], &SpanMap::new());
+            }
+        };
+        feed(&mut t, 400);
+        let had = t.scrollback.stored_cost();
+        assert!(had > STILL_MIN_COST && had < share / 4, "fixture: {had} bytes of history");
+        let blocks = t.scrollback.frozen_blocks().len();
+        t.stop_growing(true);
+        assert_eq!(t.scrollback.frozen_blocks().len(), blocks, "nothing goes when it begins");
+        t.stop_growing(true);
+        t.set_content_budget(share / 2);
+        assert_eq!(t.scrollback.max_cost(), had, "a new share gives it no more");
+        feed(&mut t, 4000);
+        assert!(t.scrollback.stored_cost() <= had + OPEN_BLOCK_MAX_COST, "it grew to {}", t.scrollback.stored_cost());
+        t.set_content_budget(32 << 10);
+        assert_eq!(t.scrollback.max_cost(), 16 << 10, "a smaller share holds");
+        t.set_content_budget(share);
+        t.stop_growing(false);
+        assert_eq!(t.scrollback.max_cost(), share / 2, "and with memory again it has its share");
+        feed(&mut t, 4000);
+        assert!(t.scrollback.stored_cost() > had + OPEN_BLOCK_MAX_COST);
+
+        let mut new = tile();
+        new.stop_growing(true);
+        assert_eq!(new.scrollback.max_cost(), STILL_MIN_COST, "one that has just begun");
+        assert_eq!(new.media.max_pixels(), 0, "and has no images gets none");
     }
 
     #[test]
@@ -2526,6 +2592,8 @@ mod tests {
                 t
             },
             media: crate::inlinecache::InlineCache::new(DEFAULT_MAX_COST / 2),
+            allowance: 2 * DEFAULT_MAX_COST,
+            stopped: None,
             mode: ScreenMode::Normal,
             title: String::new(),
             fate: crate::chrome::Fate::Live,

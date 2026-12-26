@@ -16,6 +16,8 @@ impl InlineCache {
         Self { images: BTreeMap::new(), order: VecDeque::new(), bytes: 0, limit }
     }
     pub fn max_pixels(&self) -> u64 { (self.limit / 4) as u64 }
+    /// What the images held take.
+    pub fn bytes(&self) -> usize { self.bytes }
     fn evict(&mut self) {
         if let Some(id) = self.order.pop_front() {
             if let Some(r) = self.images.remove(&id) { self.bytes -= r.argb.len() * 4; }

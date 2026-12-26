@@ -1,0 +1,150 @@
+//! When the session's ballast has been used (SHARED-MEMORY-ACCOUNTING 21). The heap gives it up
+//! by itself, in the middle of whatever was refused; here, once in each turn of the loop, the
+//! session finds out, gives up what it can, and asks for another until there is one.
+
+/// The ballast: a frame's worth of the session's own allocations, many times over.
+pub const BYTES: usize = 2 << 20;
+/// It is asked for again when the account has room for it twice. With less, the caches that fill
+/// again would have it used at once.
+pub const ROOM: u64 = 2 * BYTES as u64;
+/// The pause between the first two looks; each after it is twice as long as the last, up to
+/// `SLOW_PAUSE_NS`.
+pub const FIRST_PAUSE_NS: u64 = 10_000_000;
+pub const SLOW_PAUSE_NS: u64 = 2_000_000_000;
+/// The user is told again only of a ballast that had been there for so long.
+pub const AGAIN_NS: u64 = 10_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// Nothing has changed.
+    Same,
+    /// It has been used since the last turn: the caches go and the histories stop growing.
+    Used { tell: bool },
+    /// There is one again.
+    Back,
+}
+
+#[derive(Debug)]
+pub struct Ballast {
+    /// Some while there is none: the next look, and the pause after it.
+    look: Option<(u64, u64)>,
+    /// When the last one was laid.
+    since: Option<u64>,
+}
+
+impl Ballast {
+    /// `laid`: whether there was room for the first.
+    pub fn new(laid: bool, now: u64) -> Self {
+        Ballast { look: None, since: laid.then_some(now) }
+    }
+
+    /// `there`: whether the heap still has one. `room` is what the account has left, and `lay` asks
+    /// for a new one.
+    pub fn turn(&mut self, there: bool, now: u64, room: impl FnOnce() -> u64, lay: impl FnOnce() -> bool) -> Turn {
+        let Some((at, pause)) = self.look else {
+            if there {
+                return Turn::Same;
+            }
+            // From the next turn on, when what is given up now has come back.
+            self.look = Some((now, FIRST_PAUSE_NS));
+            let tell = self.since.is_none_or(|t| now.saturating_sub(t) >= AGAIN_NS);
+            return Turn::Used { tell };
+        };
+        if now < at {
+            return Turn::Same;
+        }
+        if room() >= ROOM && lay() {
+            self.look = None;
+            self.since = Some(now);
+            return Turn::Back;
+        }
+        self.look = Some((now.saturating_add(pause), (2 * pause).min(SLOW_PAUSE_NS)));
+        Turn::Same
+    }
+
+    /// Memory runs less short than it did.
+    pub fn eased(&mut self, now: u64) {
+        if self.look.is_some() {
+            self.look = Some((now, FIRST_PAUSE_NS));
+        }
+    }
+
+    /// When to look next, for the caller's wait.
+    pub fn deadline(&self) -> Option<u64> {
+        self.look.map(|(at, _)| at)
+    }
+
+    /// Whether the histories are to stand still.
+    pub fn used(&self) -> bool {
+        self.look.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: u64 = 1_000_000_000;
+
+    fn never() -> u64 {
+        panic!("the account was asked")
+    }
+
+    #[test]
+    fn it_is_asked_for_again_with_longer_pauses_until_there_is_one() {
+        let mut b = Ballast::new(true, 0);
+        assert_eq!(b.turn(true, 60 * S, never, || panic!("laid")), Turn::Same);
+        assert!(!b.used() && b.deadline().is_none());
+        assert_eq!(b.turn(false, 60 * S, never, || panic!("laid")), Turn::Used { tell: true });
+        assert!(b.used());
+        // At once, and then at 10, 30, 70, .. ms and every two seconds.
+        let mut now = 60 * S;
+        let mut pauses = alloc::vec::Vec::new();
+        for _ in 0..11 {
+            assert_eq!(b.deadline(), Some(now));
+            assert_eq!(b.turn(false, now, || ROOM - 1, || panic!("laid without room")), Turn::Same);
+            let next = b.deadline().unwrap();
+            assert_eq!(b.turn(false, next - 1, never, || panic!("laid")), Turn::Same, "before its time");
+            pauses.push((next - now) / 1_000_000);
+            now = next;
+        }
+        assert_eq!(pauses, [10, 20, 40, 80, 160, 320, 640, 1280, 2000, 2000, 2000]);
+        // A refusal of the ballast itself is one more pause.
+        assert_eq!(b.turn(false, now, || ROOM, || false), Turn::Same);
+        assert!(b.used());
+        b.eased(now + 1);
+        assert_eq!(b.deadline(), Some(now + 1), "news is looked at at once");
+        assert_eq!(b.turn(false, now + 1, || ROOM, || true), Turn::Back);
+        assert!(!b.used() && b.deadline().is_none());
+        assert_eq!(b.turn(true, now + 2, never, || panic!("laid")), Turn::Same);
+    }
+
+    #[test]
+    fn the_user_is_told_once_of_a_shortage_that_comes_and_goes() {
+        let mut b = Ballast::new(true, 0);
+        assert_eq!(b.turn(false, AGAIN_NS - 1, never, || true), Turn::Used { tell: false }, "right after the start");
+        let mut now = 100 * S;
+        assert_eq!(b.turn(false, now, || ROOM, || true), Turn::Back);
+        for _ in 0..5 {
+            now += S;
+            assert_eq!(b.turn(false, now, never, || true), Turn::Used { tell: false });
+            assert_eq!(b.turn(false, now, || ROOM, || true), Turn::Back);
+        }
+        now += AGAIN_NS;
+        assert_eq!(b.turn(false, now, never, || true), Turn::Used { tell: true });
+    }
+
+    #[test]
+    fn a_session_that_begins_without_one_says_so() {
+        let mut b = Ballast::new(false, 0);
+        assert_eq!(b.turn(false, 1, never, || true), Turn::Used { tell: true });
+        assert_eq!(b.turn(false, 2, || ROOM, || true), Turn::Back);
+    }
+
+    #[test]
+    fn news_changes_nothing_while_there_is_one() {
+        let mut b = Ballast::new(true, 0);
+        b.eased(5);
+        assert!(!b.used() && b.deadline().is_none());
+    }
+}

@@ -1566,21 +1566,30 @@ and if not it gives up what it can and lays in a new one.
 
 ### Halcyon
 
-The session lays in 2 MiB at the start, commits the part of its stack that it has not touched, and looks at
-the ballast once in each turn of its loop. When it is gone:
+The ballast helps only against a refusal that the heap hears of. Two touches of the session's own are not the heap's:
+a deeper stack, and a page of its program that has not run yet, which wants a page table too. A limit that others
+reach would end the session at its next help card. So once the first tile is up it commits the next MiB of its stack
+and reads each page of its code and constants once, if the account has room for them. A page that a running
+program maps is not taken back.
+
+The session lays in 2 MiB at the start and looks at the ballast once in each turn of its loop. When it is gone:
 
 1. The caches go, as for a warning (section 19).
-2. A new ballast is asked for, now and at each of section 19's looks until there is one.
-3. While there is none, the histories do not grow: each takes the size it has as its bound, and its oldest rows go as new ones come. Nothing that is
-   on the screen is lost, and no history is cut to make room.
-4. The user is told once.
+2. A new ballast is asked for, after 10 ms, 20 ms and so on up to every two seconds, and at once when the account's
+   level falls. Only when there is room for it twice: with less, the caches that fill again would have it used at once.
+3. While there is none, histories and images do not grow: each takes the size it has as its bound, at least 64 KiB for a history, and its
+   oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room.
+4. The user is told, and not again of a ballast that had been back for less than ten seconds.
 
 ### What this does not cover
 
 - Two refusals within one turn of the loop that together need more than the ballast. The allocation that cannot fail then ends
   the session, as before.
-- A page table for a part of the program's own file that has not run yet. The table is the account's, and nobody can
-  commit a file's mapping.
+- A page of a program's own file that has not run yet, and its page table. Nobody can commit a file's mapping;
+  Halcyon reads its own once.
+- A sibling's first touch of a page while a call for the same pages is under way at the limit. The call holds what
+  that page will need, so the touch is refused as if the page were one too many. The heap gives nobody a page before
+  its call is over.
 - Memory a later fork shares. The session does not fork.
 
 ### What must hold
