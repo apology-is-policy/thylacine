@@ -1210,10 +1210,21 @@ index 55bea0d..1748b24 100644
          m_compositing = enable;
          
 diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
-index 3ee848d..cd1990a 100644
+index 3ee848d..9a1a08d 100644
 --- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
-@@ -1908,7 +1908,7 @@ void NetworkProcess::fetchWebsiteData(PAL::SessionID sessionID, OptionSet<Websit
+@@ -275,6 +275,10 @@ void NetworkProcess::didClose(IPC::Connection&)
+     forEachNetworkSession([protectedThis = Ref { *this }, callbackAggregator = WTF::move(callbackAggregator)](auto& session) {
+         protectedThis->platformFlushCookies(session.sessionID(), [callbackAggregator] { });
+         session.storageManager().syncLocalStorage([callbackAggregator] { });
++#if PLATFORM(THYLACINE)
++        // A database in memory removes the files of its Blobs when it goes, and nobody ends a session before the process ends.
++        session.storageManager().close([callbackAggregator] { });
++#endif
+         session.notifyAdAttributionKitOfSessionTermination();
+     });
+ 
+@@ -1908,7 +1912,7 @@ void NetworkProcess::fetchWebsiteData(PAL::SessionID sessionID, OptionSet<Websit
          }
      }
  
@@ -1222,7 +1233,7 @@ index 3ee848d..cd1990a 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
          callbackAggregator->m_websiteData.hostNamesWithHSTSCache = hostNamesWithHSTSCache(sessionID);
  #endif
-@@ -2030,7 +2030,7 @@ void NetworkProcess::deleteWebsiteDataImpl(PAL::SessionID sessionID, OptionSet<W
+@@ -2030,7 +2034,7 @@ void NetworkProcess::deleteWebsiteDataImpl(PAL::SessionID sessionID, OptionSet<W
      RELEASE_LOG(Storage, "NetworkProcess::deleteWebsiteDataImpl starts deleting data modified since %f for session %" PRIu64, modifiedSince.secondsSinceEpoch().value(), sessionID.toUInt64());
      CheckedPtr session = networkSession(sessionID);
  
@@ -1231,7 +1242,7 @@ index 3ee848d..cd1990a 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
          clearHSTSCache(sessionID, modifiedSince);
  #endif
-@@ -2148,7 +2148,7 @@ void NetworkProcess::deleteWebsiteDataForOrigins(PAL::SessionID sessionID, Optio
+@@ -2148,7 +2152,7 @@ void NetworkProcess::deleteWebsiteDataForOrigins(PAL::SessionID sessionID, Optio
              networkStorageSession->deleteCookiesForHostnames(cookieHostNames, [clearTasksHandler] { });
      }
  
@@ -1240,7 +1251,7 @@ index 3ee848d..cd1990a 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
          deleteHSTSCacheForHostNames(sessionID, HSTSCacheHostNames);
  #endif
-@@ -2308,7 +2308,7 @@ void NetworkProcess::deleteAndRestrictWebsiteDataForRegistrableDomains(PAL::Sess
+@@ -2308,7 +2312,7 @@ void NetworkProcess::deleteAndRestrictWebsiteDataForRegistrableDomains(PAL::Sess
      }
  
      Vector<String> hostnamesWithHSTSToDelete;
@@ -1249,7 +1260,7 @@ index 3ee848d..cd1990a 100644
      if (websiteDataTypes.contains(WebsiteDataType::HSTSCache)) {
          hostNamesWithHSTSCache = this->hostNamesWithHSTSCache(sessionID);
          hostnamesWithHSTSToDelete = filterForRegistrableDomains(domainsToDeleteAllScriptWrittenStorageFor, hostNamesWithHSTSCache);
-@@ -2450,7 +2450,7 @@ void NetworkProcess::registrableDomainsWithWebsiteData(PAL::SessionID sessionID,
+@@ -2450,7 +2454,7 @@ void NetworkProcess::registrableDomainsWithWebsiteData(PAL::SessionID sessionID,
              networkStorageSession->getHostnamesWithCookies(websiteData.hostNamesWithCookies);
      }
      
