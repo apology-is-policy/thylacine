@@ -39,6 +39,7 @@
 // the program's own data (ARCH 6.5). A program that has to live lays a ballast.
 
 use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use thyla_heap::{Backend, Heap};
 
@@ -80,11 +81,11 @@ pub struct ThylaAlloc;
 
 unsafe impl GlobalAlloc for ThylaAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        HEAP.alloc(layout)
+        told(HEAP.alloc(layout), layout.size())
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        HEAP.alloc_zeroed(layout)
+        told(HEAP.alloc_zeroed(layout), layout.size())
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -92,8 +93,24 @@ unsafe impl GlobalAlloc for ThylaAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        HEAP.realloc(ptr, layout, new_size)
+        told(HEAP.realloc(ptr, layout, new_size), new_size)
     }
+}
+
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+fn told(p: *mut u8, size: usize) -> *mut u8 {
+    if p.is_null() {
+        REFUSED.store(size, Ordering::Relaxed);
+    }
+    p
+}
+
+/// The bytes last asked for that this program was refused, 0 if it never was. The
+/// line a panic says has it: a program without memory for a list and one without
+/// memory for a picture end at the same line of `alloc`.
+pub fn refused() -> usize {
+    REFUSED.load(Ordering::Relaxed)
 }
 
 /// Bytes the heap holds from the system: dlmalloc's segments, the direct blocks

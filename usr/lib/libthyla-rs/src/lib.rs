@@ -4646,7 +4646,7 @@ fn panic(info: &PanicInfo) -> ! {
     }
     let (file, line) = info.location().map_or(("?", 0), |l| (l.file(), l.line()));
     let name = env::args().next().unwrap_or(b"?");
-    let said = last_words::Line::new(name, file, line, info.message().as_str());
+    let said = last_words::Line::new(name, file, line, info.message().as_str(), alloc::refused());
     let said = said.bytes();
     // SAFETY: SVC wrappers over the live line.
     unsafe {

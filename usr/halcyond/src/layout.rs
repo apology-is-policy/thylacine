@@ -1037,7 +1037,7 @@ impl<'a> LineBuilder<'a> {
         }
     }
 
-    /// View the line, or let it go. Under `View::Last` what was kept leaves
+    /// Keep the line, or let it go. Under `View::Last` what was kept leaves
     /// as the flow goes on: looked for each time as much again has come.
     fn line(&mut self, l: LaidLine) {
         let (item, row) = (l.src_item, l.src_row);
@@ -4057,7 +4057,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_view_is_the_whole_block_cut_to_it() {
-        let (mut cut, mut pictures) = (0, 0);
+        let (mut cut, mut pictures, mut part_and_whole) = (0, 0, 0);
         for (sheet, t, media) in documents() {
             let mut g = gs();
             for w in [600, 240] {
@@ -4065,22 +4065,26 @@ pub(crate) mod tests {
                     let full = layout_block_media(b, w, &sheet, &mut g, Some(&media));
                     let reach = 40; // more than any line's ink leaves its box here
                     let h = full.height;
-                    for (top, end) in (-60..h + 60).step_by(37).flat_map(|top| [(top, top + 1), (top, top + 90)]) {
+                    for (top, end) in (-60..h + 60).step_by(37).flat_map(|top| [(top, top + 1), (top, top + 90), (top, top + 1200)]) {
                         let v = layout_block_in(b, w, &sheet, &mut g, Some(&media), View::Rows(top, end), None);
                         assert_eq!(v.height, h, "{top}..{end}");
                         assert!(v.keeps(top, end));
+                        assert!(!v.keeps(top - 1, end) || top <= 0 || top >= h.min(end), "no more than {top}..{end}");
                         let ((want, under), (got, under_got)) = (seen(&full, top, end, 0), seen(&v, top, end, 0));
                         assert_eq!(got, want, "lines of {top}..{end}");
                         assert_eq!(under_got, under, "under the lines of {top}..{end}");
                         assert!(v.lines.iter().all(|l| l.y < end + 2 * reach && l.y + l.h > top - 2 * reach));
                         cut += usize::from(v.lines.len() < full.lines.len());
                         pictures += usize::from(!v.images.is_empty());
+                        let sizes: Vec<_> = v.images.iter().map(|i| v.image_size(i)).collect();
+                        part_and_whole += usize::from(sizes.contains(&(40, 70)) && sizes.iter().any(|s| s.0 == 40 && s.1 < 70));
                     }
                     for px in [0, 1, 50, h - 1, h, h + 100] {
                         let v = layout_block_in(b, w, &sheet, &mut g, Some(&media), View::Last(px), None);
                         assert_eq!(v.height, h);
                         let shows_one = full.images.iter().any(|i| i.y + full.image_size(i).1 as i32 > h - px);
                         assert_eq!(v.keeps(h - px, h), px <= 0 || h == 0 || !shows_one, "the last {px} of {h}");
+                        assert!(!(0..h).contains(&px) || !v.keeps(h - px - 1, h), "no more than the last {px} of {h}");
                         assert_eq!(seen(&v, h - px, h, 0).0, seen(&full, h - px, h, 0).0, "lines of the last {px}");
                         if !shows_one {
                             assert_eq!(seen(&v, h - px, h, 0).1, seen(&full, h - px, h, 0).1);
@@ -4090,6 +4094,7 @@ pub(crate) mod tests {
             }
         }
         assert!(cut > 100 && pictures > 10, "premise: {cut} views were cut and {pictures} showed a picture");
+        assert!(part_and_whole > 2, "premise: {part_and_whole} views showed part of a picture and the whole of it below");
     }
 
     #[test]

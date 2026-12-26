@@ -5619,6 +5619,8 @@ mod tests {
             let (content, _, _, _) = draw(&mut t, 1, &mut 0);
             let (again, whole, _, ops) = draw(&mut t, content as usize, &mut 0);
             assert_eq!(again, content);
+            let of_the_middle = whole.iter().filter(|&&p| p == 0xFF00_0000 | (64 * 450 + 32)).count();
+            assert_eq!(of_the_middle, 4, "the tall picture is in each part and in the live tail");
             let max_up = content - h as i32;
             assert!(max_up > 4000, "premise: {content} px of content");
             for su in (0..max_up).step_by(331).chain([1, max_up - 1, max_up]) {
@@ -5638,6 +5640,34 @@ mod tests {
         }
         assert!(seen_open_twice > 0, "premise: a guess at the view was wrong once");
         assert!(most >= 64 * h, "premise: a view full of the tall picture, not {most} pixels");
+    }
+
+    #[test]
+    fn the_bands_are_the_selected_rows_and_no_other() {
+        let mut t = daylight_tile(40, 4);
+        for part in 0..3 {
+            t.apply(osc(2 * part + 1, "zone;k=output"));
+            for i in 0..5 {
+                let cells = alloc::format!("part {part} line {i}").chars().map(cell).collect();
+                t.apply(Record::ScrollOff { rows: vec![cells], wrapped: vec![false] });
+            }
+            if part < 2 {
+                t.apply(osc(2 * part + 2, "/zone"));
+            }
+        }
+        let rows = crate::select::Rows::of(&t.scrollback, 4);
+        let (frozen, n) = (t.scrollback.frozen_blocks().len(), rows.len());
+        assert!(frozen >= 2 && rows.hist() == 15 && n == 19, "premise: {frozen} frozen blocks, an open one and a grid");
+        for (anchor, cursor) in (0..n).flat_map(|a| (0..n).map(move |c| (a, c))) {
+            let mut sel = crate::select::Sel::at(cursor, crate::select::Stamp::default());
+            sel.anchor = Some(anchor);
+            let bands = selection_bands(&t.scrollback, &rows, &sel).unwrap();
+            for i in 0..n {
+                let fr = rows.get(&t.scrollback, i).unwrap();
+                let has = bands.has(block_key(&t.scrollback, fr).unwrap(), fr.item, fr.row);
+                assert_eq!(has, (anchor.min(cursor)..=anchor.max(cursor)).contains(&i), "row {i} of {anchor} to {cursor}");
+            }
+        }
     }
 
     #[test]

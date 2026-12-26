@@ -7,8 +7,12 @@
 #   small:  the largest image that there is room for is taken, though its own bytes take of that room while
 #           they come.
 #   none:   a program prints until the session's heap is refused and its ballast goes. The program with the
-#           image is told ENOMEM at the first byte, and the session stands.
+#           image is told ENOMEM at the first byte, and the session stands. (There is no room for an image then,
+#           ballast or none; that a session without one takes none whatever the room is a host test's to show.)
 #   after:  with the memory given back there is a ballast again, and an image is taken.
+#
+# Each terminal here opens while there is memory. So it has all it will ever need, and none may end or say that it
+# lacks some.
 #
 # Needs HALCYON_SESSION=y and THYLACINE_HALCYON_PROFILE=instrument.
 set ::env(THYLACINE_ACCEL) hvf
@@ -25,14 +29,14 @@ proc next {where secs} {
     global there
     set line ""
     lc_within $secs {
-        -re {EXTINCTION:|capacity-probe: (?:FAIL|image \d+ pixels of|under free)[^\r\n]*[\r\n]|halcyond: (?:session logout|the ballast is)[^\r\n]*[\r\n]} {
+        -re {EXTINCTION:|capacity-probe: (?:FAIL|image \d+ pixels of|under free)[^\r\n]*[\r\n]|kaua-term: memory is short[^\r\n]*[\r\n]|halcyond: (?:session logout|the ballast is|session tile leaf=\d+ disconnected)[^\r\n]*[\r\n]} {
             set line [string trim $expect_out(0,string)]
         }
         timeout { return "" }
         eof { lc_fail "EOF: $where" }
     }
     if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
-    if {[string match "halcyond: session logout*" $line]} { lc_fail "$where: $line" }
+    if {[string match "halcyond: session *" $line] || [string match "kaua-term:*" $line]} { lc_fail "$where: $line" }
     lc_step "$where: $line"
     if {![string match "halcyond: the ballast is*" $line]} { return $line }
     set there [string match "*ballast is back*" $line]
@@ -129,13 +133,16 @@ if {$what ne "taken"} { lc_fail "the largest image there is room for is $what" }
 lc_pass "an image as large as there is room for is taken, whose own bytes lower that room"
 
 free "all of it again" all
+# On a workspace of its own: beside the program with the images a new terminal would cover that one's.
+key "meta_l+2"
+after 1000
 key "meta_l+n"
 terminal "the terminal that prints"
 after 1500
 typed "/bin/capacity-probe talk 600\n"
 after 3000
-key "meta_l+left"
-after 700
+key "meta_l+1"
+after 1000
 set used 0
 for {set i 1} {$i <= 12 && !$used} {incr i} {
     free "no memory" 0
@@ -144,8 +151,9 @@ for {set i 1} {$i <= 12 && !$used} {incr i} {
 if {!$used} { lc_fail "nothing of the session's heap was refused, so this shows nothing" }
 after 1000
 lassign [image "with the ballast gone"] what
-if {$what ne "refused 12 at byte 0"} { lc_fail "with the ballast gone an image is $what" }
-lc_pass "with the ballast gone an image is refused, and the session stands"
+if {$there} { lc_fail "the ballast came back before the image was asked for, so this shows nothing" }
+if {$what ne "refused 12 at byte 0"} { lc_fail "with no memory an image is $what" }
+lc_pass "with no memory left an image is refused, and the session stands"
 
 free "the memory given back" all
 if {![ballast "the memory given back" 10 1]} { lc_fail "there is no ballast again within 10 s" }

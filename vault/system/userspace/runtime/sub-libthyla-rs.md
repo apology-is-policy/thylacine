@@ -221,7 +221,10 @@ walks the auxv once, then calls `rs_main` and tail-calls the exit syscall with
 its return value. A panic says one line and exits with status 1 (`last_words.rs`):
 `NAME: panicked at FILE:LINE`, and the text where that is fixed in the source. A message
 made of values is left out, for it can hold what the program was given, and some are
-given passphrases. The line goes to fd 2 where that is a terminal. A program started
+given passphrases. Where the heap has refused something the line ends in
+`; the heap last refused N KiB` (`alloc::refused`): every allocation that fails panics at the
+same line of the `alloc` crate, and the size tells which it was. In whole KiB, so no
+passphrase's length is told. The line goes to fd 2 where that is a terminal. A program started
 without standard files has something else there, a connection or a file of its own, and
 says it on the kernel's console. A program that called `last_words::withhold` says nothing:
 a trusted episode holds whoever writes to the console until it ends, and the death of the seat's
