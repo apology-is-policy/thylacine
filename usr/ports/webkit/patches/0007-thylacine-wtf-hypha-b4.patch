@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From b646cdef56a6b6c80a848119ac2b2e4e502afc87 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Fri, 25 Dec 2026 05:58:11 +0100
-Subject: [PATCH] thylacine: B-4 the run loop waits on descriptors; the native
- calls for hyphae
+Subject: [PATCH 7/8] thylacine: B-4 the run loop waits on descriptors; the
+ native calls for hyphae
 
 WebKit's processes talk over hyphae (docs/BROWSER-IPC-DESIGN.md). A connection
 reads and writes on its own queue without waiting, so that queue's run loop has
@@ -18,10 +18,6 @@ HyphaCalls holds the four native calls that Pouch does not cover: make a hypha,
 offer files at an end, claim them at the other, and duplicate a descriptor with
 fewer rights.
 
-A node that is removed from WTF's red-black tree forgets its children. It kept
-checked pointers to them, and the run loop's timers are such nodes: when one that
-had fired outlived the next one, the process ended.
-
 Whoever settles a NativePromise with a function may give it a gate as well. It is
 asked on the target's queue before the result is delivered there, and may deliver
 it later, unless the promise is disconnected. A connection does so while messages
@@ -31,13 +27,12 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  Source/WTF/wtf/NativePromise.h             |  44 +++-
  Source/WTF/wtf/PlatformJSCOnly.cmake       |  12 ++
- Source/WTF/wtf/RedBlackTree.h              |   2 +
  Source/WTF/wtf/RunLoop.h                   |  20 ++
  Source/WTF/wtf/generic/DescriptorMonitor.h |  64 ++++++
  Source/WTF/wtf/generic/RunLoopGeneric.cpp  | 223 ++++++++++++++++++++-
  Source/WTF/wtf/thylacine/HyphaCalls.cpp    |  90 +++++++++
  Source/WTF/wtf/thylacine/HyphaCalls.h      |  85 ++++++++
- 8 files changed, 530 insertions(+), 10 deletions(-)
+ 7 files changed, 528 insertions(+), 10 deletions(-)
  create mode 100644 Source/WTF/wtf/generic/DescriptorMonitor.h
  create mode 100644 Source/WTF/wtf/thylacine/HyphaCalls.cpp
  create mode 100644 Source/WTF/wtf/thylacine/HyphaCalls.h
@@ -133,10 +128,10 @@ index c9a495f792..d73cc879f7 100644
      {
          ASSERT(m_promise, "used after move");
 diff --git a/Source/WTF/wtf/PlatformJSCOnly.cmake b/Source/WTF/wtf/PlatformJSCOnly.cmake
-index fe97ed9c9c..62945dca5c 100644
+index 09d0dff82f..3e87ef2f1e 100644
 --- a/Source/WTF/wtf/PlatformJSCOnly.cmake
 +++ b/Source/WTF/wtf/PlatformJSCOnly.cmake
-@@ -121,6 +121,15 @@ else ()
+@@ -124,6 +124,15 @@ else ()
      )
  endif ()
  
@@ -152,7 +147,7 @@ index fe97ed9c9c..62945dca5c 100644
  if (LOWERCASE_EVENT_LOOP_TYPE STREQUAL "glib")
      list(APPEND WTF_PUBLIC_HEADERS
          glib/FilePathWatcher.h
-@@ -156,6 +165,9 @@ if (LOWERCASE_EVENT_LOOP_TYPE STREQUAL "glib")
+@@ -159,6 +168,9 @@ if (LOWERCASE_EVENT_LOOP_TYPE STREQUAL "glib")
          GLib::GioUnix
      )
  else ()
@@ -162,24 +157,11 @@ index fe97ed9c9c..62945dca5c 100644
      list(APPEND WTF_SOURCES
          generic/RunLoopGeneric.cpp
      )
-diff --git a/Source/WTF/wtf/RedBlackTree.h b/Source/WTF/wtf/RedBlackTree.h
-index 3a122a4d99..aef56a66b4 100644
---- a/Source/WTF/wtf/RedBlackTree.h
-+++ b/Source/WTF/wtf/RedBlackTree.h
-@@ -286,6 +286,8 @@ public:
-         } else if (y->color() == Black)
-             removeFixup(x, xParent);
- 
-+        // Its former children may be destroyed before it is.
-+        z->reset();
-         return z;
-     }
-     
 diff --git a/Source/WTF/wtf/RunLoop.h b/Source/WTF/wtf/RunLoop.h
-index e29c37ed27..3fec0a725d 100644
+index bc5be6e70f..f5faa3252d 100644
 --- a/Source/WTF/wtf/RunLoop.h
 +++ b/Source/WTF/wtf/RunLoop.h
-@@ -391,9 +391,29 @@ private:
+@@ -388,9 +388,29 @@ private:
      };
      void runImpl(RunMode);
      bool populateTasks(RunMode, Status&, Deque<Ref<TimerBase::ScheduledTask>>&);
@@ -737,3 +719,6 @@ index 0000000000..9e5caff7c6
 +} // namespace WTF::Hypha
 +
 +namespace Hypha = WTF::Hypha;
+-- 
+2.43.0
+

@@ -20,19 +20,19 @@ already built. The pins live in
 | | |
 |---|---|
 | Upstream | https://github.com/WebKit/WebKit.git |
-| Pin | tag `webkitgtk-2.54.0` = `5220e80b97a253c60ed899361654142ab5021998` (2026-09-16) |
+| Pin | tag `webkitgtk-2.54.6` = `57bd049a46a7b7259b5c6af5acc9d4ac8322b752` (2026-12-23) |
 | Checkout | `~/projects/webkit-thylacine` (branch `thylacine`), sparse cone: `Source/JavaScriptCore Source/WTF Source/bmalloc Source/cmake Tools/Scripts PerformanceTests/SunSpider/tests/sunspider-1.0.2 Source/WebCore/platform/unix Source/WebKit/Platform/IPC` |
 | ICU | 78.3, `icu4c-78.3-sources.tgz`, sha256 `3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0` |
 
 Recreate the checkout by hand (what `tools/forage.sh webkit` does):
 
 ```
-git clone --filter=blob:none --no-checkout --depth 1 --branch webkitgtk-2.54.0 \
+git clone --filter=blob:none --no-checkout --depth 1 --branch webkitgtk-2.54.6 \
     https://github.com/WebKit/WebKit.git ~/projects/webkit-thylacine
 cd ~/projects/webkit-thylacine && git sparse-checkout init --cone
 git sparse-checkout set Source/JavaScriptCore Source/WTF Source/bmalloc Source/cmake Tools/Scripts PerformanceTests/SunSpider/tests/sunspider-1.0.2 \
     Source/WebCore/platform/unix Source/WebKit/Platform/IPC
-git checkout webkitgtk-2.54.0 && git checkout -b thylacine
+git checkout webkitgtk-2.54.6 && git checkout -b thylacine
 git am /path/to/thylacine/usr/ports/webkit/patches/*.patch
 ```
 

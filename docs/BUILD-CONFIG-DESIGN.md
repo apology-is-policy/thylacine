@@ -392,7 +392,7 @@ copies), incl. the isolation guard that the real `configs/` is never touched.
 - **One pinned UPSTREAM + an in-repo patch series** (`[source.webkit]`, kind
   `clone-sparse`, since Boosty B-0): not a fork, because nothing of ours is
   hosted. WebKit is ~13 GB whole; `forage` makes a partial (`blob:none`) sparse
-  clone of the cone JavaScriptCore and our patches need (~230 MB) at tag `webkitgtk-2.54.0`,
+  clone of the cone JavaScriptCore and our patches need (~230 MB) at tag `webkitgtk-2.54.6`,
   REFUSES unless that tag resolves to the manifest's commit, and `git am`s
   `usr/ports/webkit/patches/*` onto a local branch. It is idempotent, and a
   checkout that has drifted is reported, never reset -- it may hold work.

@@ -7421,7 +7421,7 @@ build_libcxx() {
 # `tools/forage.sh webkit` gathers both. Everything lands under build/pouch/ ON
 # PURPOSE: a sysroot rebuild wipes it, and a static binary linked against the old
 # libc.a is exactly what must not survive one.
-WEBKIT_PIN="5220e80b97a253c60ed899361654142ab5021998"   # tag webkitgtk-2.54.0
+WEBKIT_PIN="57bd049a46a7b7259b5c6af5acc9d4ac8322b752"   # tag webkitgtk-2.54.6
 ICU_VER="78.3"
 ICU_TGZ="icu4c-78.3-sources.tgz"
 ICU_SHA256="3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0"
