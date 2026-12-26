@@ -1,0 +1,582 @@
+// A space stands still while a fork copies it (ARCH 6.5, "A fork's copy"; specs/fork_copy.tla).
+// The copy goes in pieces and lets the lock go between them, so here a sibling thread of the
+// forking Proc runs in the middle of it: the first pause makes it ready and goes on when it
+// sleeps for the copy, or has been answered.
+//
+//   fork_copy.who_waits             each call that changes the mappings or takes their pages, and a
+//                                   fault: asleep to the copy's end, and none of it in the child
+//   fork_copy.who_does_not_wait     a store that still has its leaf, a look, and a touch of a
+//                                   copied page by who may not sleep, which is refused
+//   fork_copy.stores_in_order       the child has a sibling's stores up to one of them
+//   fork_copy.failed_at_each_piece  no room for the child: no trace, and the waiter goes on
+//   fork_copy.exit_waits            an exiting thread clears its word after the copy
+//   fork_copy.waits_for_who_holds   a copy begins when nobody holds copies off
+//   fork_copy.two_at_once           two threads fork: one after the other, two whole children
+//   fork_copy.dying_waiter          a thread that is to die does not wait
+//   fork_copy.dying_at_the_end      a fork that has copied everything ends as one that is not
+
+#include "test.h"
+
+#include <thylacine/addrspace.h>
+#include <thylacine/burrow.h>
+#include <thylacine/caps.h>
+#include <thylacine/cow.h>
+#include <thylacine/dma_handle.h>
+#include <thylacine/errno.h>
+#include <thylacine/handle.h>
+#include <thylacine/loom.h>
+#include <thylacine/page.h>
+#include <thylacine/poll.h>
+#include <thylacine/proc.h>
+#include <thylacine/sched.h>
+#include <thylacine/spinlock.h>
+#include <thylacine/syscall.h>
+#include <thylacine/thread.h>
+#include <thylacine/types.h>
+#include <thylacine/vivarium.h>
+#include <thylacine/vma.h>
+
+#include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uart.h"
+#include "../../arch/arm64/uaccess.h"
+
+#define FC_PAGES  600u                      // three pieces
+#define FC_LEN    ((u64)FC_PAGES * PAGE_SIZE)
+#define FC_LONG   5000000000ull
+#define FC_STORED 7777u
+
+struct fc_case {
+    const char *name;
+    bool (*first)(struct Proc *p);          // before the fork: what the call needs, or NULL
+    bool (*call)(struct Proc *p);           // the sibling's: true when it is answered as it should be
+    u32  stored;                            // a page the child has the sibling's store in, or FC_PAGES
+};
+
+static struct {
+    const struct fc_case *c;
+    struct Proc   *p;
+    struct Thread *main, *peer;
+    u64            va;                      // FC_PAGES of touched memory: page i holds i + 1
+    u64            other;                   // what `first` made
+    hidx_t         fd;
+    u32            gaps;
+    volatile bool  done, ok;
+    bool           slept, early;            // the sibling slept for the copy; was answered in the middle
+    const char    *error;
+} g_fc;
+
+static bool fc_until(bool (*is)(void)) {
+    const u64 from = timer_now_ns();
+    while (!is()) {
+        if (timer_now_ns() - from > FC_LONG) return false;
+        sched();
+    }
+    return true;
+}
+static bool fc_done(void)    { return __atomic_load_n(&g_fc.done, __ATOMIC_ACQUIRE); }
+static bool fc_waiting(void) { return !poll_waiter_list_empty(&g_fc.p->as->copy_waiters); }
+static bool fc_settled(void) { return fc_waiting() || fc_done(); }
+
+static void fc_peer(void *arg) {
+    (void)arg;
+    g_fc.ok = g_fc.c->call(g_fc.p);
+    __atomic_store_n(&g_fc.done, true, __ATOMIC_RELEASE);
+    thread_exit_self();
+}
+static void fc_gap(struct AddrSpace *as) {
+    (void)as;
+    if (current_thread() != g_fc.main) return;                  // the sibling's own fork
+    if (g_fc.gaps++ == 0) {
+        ready(g_fc.peer);
+        if (!fc_until(fc_settled)) g_fc.error = "the sibling neither waits nor ends";
+        g_fc.slept = fc_waiting();
+    }
+    g_fc.early = fc_done();
+}
+
+// The word in the page a space holds for `va`, or 0 for none.
+static u32 fc_word(struct AddrSpace *as, u64 va) {
+    struct Vma *v = vma_lookup_in(as, va);
+    if (!v || !v->burrow || v->burrow->type != BURROW_TYPE_ANON_LAZY) return 0;
+    const u32 *w = burrow_lazy_slot_kva(v->burrow, (size_t)((v->burrow_offset + va - v->vaddr_start) / PAGE_SIZE));
+    return w ? *w : 0;
+}
+static bool fc_whole(struct AddrSpace *as, u32 stored) {
+    struct Vma *v = vma_lookup_in(as, g_fc.va);
+    if (!v || v->vaddr_start != g_fc.va || v->vaddr_end != g_fc.va + FC_LEN || v->prot != VMA_PROT_RW) return false;
+    for (u32 i = 0; i < FC_PAGES; i++)
+        if (fc_word(as, g_fc.va + i * PAGE_SIZE) != (i == stored ? FC_STORED : i + 1u)) return false;
+    return true;
+}
+static bool fc_memory(struct Proc *p) {
+    const s64 va = sys_burrow_attach_lazy_for_proc(p, FC_LEN);
+    g_fc.va = (u64)va;
+    for (u32 i = 0; va > 0 && i < FC_PAGES; i++)
+        if (uaccess_store_u32(g_fc.va + i * PAGE_SIZE, i + 1u) != 0) return false;
+    // A mapping of its own above it, which nothing merges with and the calls below may name.
+    const s64 other = va > 0 ? sys_burrow_reserve_for_proc(p, 4 * PAGE_SIZE, BURROW_PROT_READ, 0) : -1;
+    g_fc.other = (u64)other;
+    return other > 0;
+}
+static u32 fc_mappings(struct AddrSpace *as) {
+    u32 n = 0;
+    for (struct Vma *v = as->vmas; v; v = v->next) n++;
+    return n;
+}
+
+// Forks with the sibling made ready at the first pause. The space is as it was before the call
+// when the child has it.
+static const char *fc_fork(struct Proc *p) {
+    g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
+    if (!g_fc.peer) return "fixture: a second thread";
+    const u32 maps = fc_mappings(p->as);
+    addrspace_copy_hook_for_test(fc_gap);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    if (g_fc.gaps == 0) ready(g_fc.peer);                       // it has to end
+    const bool ended = fc_until(fc_done);
+    const bool whole = kid && fc_whole(kid, g_fc.c->stored) && fc_mappings(kid) == maps;
+    if (kid) addrspace_unref(kid);
+    if (!ended)          return "the sibling goes on when the copy has ended";
+    if (g_fc.error)      return g_fc.error;
+    if (!kid)            return "fixture: the space is forked";
+    if (g_fc.gaps < 2)   return "fixture: in pieces";
+    if (!whole)          return "the child has the space as it was at the end of the copy";
+    if (!g_fc.ok)        return "and the sibling's call is served";
+    return NULL;
+}
+
+static void fc_run_child(void *arg) {
+    const char *(*body)(struct Proc *) = (const char *(*)(struct Proc *))(uintptr_t)arg;
+    struct Proc *p = current_thread()->proc;
+    g_fc.p    = p;
+    g_fc.main = current_thread();
+    g_fc.error = fc_memory(p) ? body(p) : "fixture: 600 pages";
+    exits(g_fc.error ? "failed" : "ok");
+}
+static const char *fc_run(const struct fc_case *c, const char *(*body)(struct Proc *)) {
+    for (size_t i = 0; i < sizeof(g_fc); i++) ((u8 *)&g_fc)[i] = 0;
+    g_fc.c = c;
+    int pid = rfork(RFPROC, fc_run_child, (void *)(uintptr_t)body), status = -1;
+    if (pid <= 0 || wait_pid_for(pid, 0, &status) != pid) return "fixture: a child, and its end";
+    addrspace_copy_hook_for_test(NULL);
+    if (g_fc.error) return g_fc.error;
+    return status == 0 ? NULL : "a clean exit";
+}
+
+// ---------------------------------------------------------------------------
+// Three faults, and the calls that change the mappings or take pages away. None is refused for
+// having come in the middle of a copy.
+static bool fc_store(struct Proc *p) { return uaccess_store_u32(g_fc.va, FC_STORED) == 0 && fc_word(p->as, g_fc.va) == FC_STORED; }
+static bool fc_load(struct Proc *p) {
+    u32 w = 0;
+    (void)p;
+    return uaccess_load_u32(g_fc.va, &w) == 0 && w == 1u;
+}
+static bool fc_fresh(struct Proc *p) { (void)p; return uaccess_store_u32(g_fc.other, 1u) != 0; }    // read-only
+static bool fc_attach(struct Proc *p)       { return sys_burrow_attach_for_proc(p, 4 * PAGE_SIZE) > 0; }
+static bool fc_attach_lazy(struct Proc *p)  { return sys_burrow_attach_lazy_for_proc(p, 4 * PAGE_SIZE) > 0; }
+static bool fc_reserve(struct Proc *p)      { return sys_burrow_reserve_for_proc(p, 4 * PAGE_SIZE, BURROW_PROT_READ, 0) > 0; }
+static bool fc_detach(struct Proc *p) {
+    return sys_burrow_detach_for_proc(p, g_fc.va, PAGE_SIZE) == 0 && !vma_lookup(p, g_fc.va);
+}
+static bool fc_detach_all(struct Proc *p) {
+    return sys_burrow_detach_for_proc(p, g_fc.va, FC_LEN) == 0 && !vma_lookup(p, g_fc.va);
+}
+static bool fc_protect(struct Proc *p) {
+    return sys_burrow_protect_for_proc(p, g_fc.va, PAGE_SIZE, BURROW_PROT_READ, 0) == 0 &&
+           vma_lookup(p, g_fc.va)->prot == VMA_PROT_READ;
+}
+static bool fc_decommit(struct Proc *p) {
+    return sys_burrow_decommit_for_proc(p, g_fc.va, PAGE_SIZE) == 0 && fc_word(p->as, g_fc.va) == 0;
+}
+static bool fc_dontneed(struct Proc *p) {
+    return burrow_dontneed(p, g_fc.va, PAGE_SIZE) == 0 && fc_word(p->as, g_fc.va) == 0;
+}
+static bool fc_map_over(struct Proc *p) {
+    return sys_mmap_fixed_anon_for_proc(p, g_fc.va, PAGE_SIZE, VIV_PROT_READ | VIV_PROT_WRITE) == (s64)g_fc.va &&
+           fc_word(p->as, g_fc.va) == 0;
+}
+static bool fc_a_waterhole(struct Proc *p) {
+    g_fc.fd = (hidx_t)sys_waterhole_for_proc(p, 4 * PAGE_SIZE, 0);
+    return g_fc.fd >= 0;
+}
+static bool fc_map_waterhole(struct Proc *p) {
+    return sys_burrow_map_file_for_proc(p, (u64)g_fc.fd, 0, 4 * PAGE_SIZE, BURROW_PROT_READ, BURROW_MAP_SHARED, 0) > 0;
+}
+static bool fc_jit_cap(struct Proc *p) { p->caps |= CAP_JIT; return true; }
+static bool fc_jit(struct Proc *p) {
+    u64 w = 0, x = 0;
+    return sys_jit_create_region(p, 4 * PAGE_SIZE, &w, &x) == 0 && sys_jit_destroy_for_proc(p, w) == 0;
+}
+static const u32 g_fc_code[2] = { 0xd65f03c0u, 0xd65f03c0u };
+static bool fc_jit_sealed(struct Proc *p) {
+    u64 x = 0;
+    return sys_jit_create_sealed_region(p, (const u8 *)g_fc_code, 0, sizeof(g_fc_code), &x) == 0;
+}
+static bool fc_a_buffer(struct Proc *p) {
+    struct KObj_DMA *k = kobj_dma_create(4 * PAGE_SIZE, NULL);
+    g_fc.fd = k ? handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, k) : -1;
+    if (k && g_fc.fd < 0) kobj_dma_unref(k);
+    return g_fc.fd >= 0;
+}
+static bool fc_map_buffer(struct Proc *p) {
+    return sys_dma_map_for_proc(p, (u64)g_fc.fd, 0x140000000ull, VMA_PROT_RW) >= 0;
+}
+static bool fc_loom(struct Proc *p) {
+    struct loom_params kp;
+    hidx_t fd = -1;
+    return sys_loom_setup_for_proc(p, 8, 0, &kp, &fd) == 0 && handle_close(p, fd) == 0;
+}
+
+static const struct fc_case g_fc_waits[] = {
+    { "a store to a page that is copied",   NULL,           fc_store,         FC_PAGES },
+    { "a load from one",                    NULL,           fc_load,          FC_PAGES },
+    { "a touch that is refused",            NULL,           fc_fresh,         FC_PAGES },
+    { "an attach",                          NULL,           fc_attach,        FC_PAGES },
+    { "a lazy attach",                      NULL,           fc_attach_lazy,   FC_PAGES },
+    { "a reservation",                      NULL,           fc_reserve,       FC_PAGES },
+    { "the unmap of a page",                NULL,           fc_detach,        FC_PAGES },
+    { "the unmap of all",                   NULL,           fc_detach_all,    FC_PAGES },
+    { "a protect",                          NULL,           fc_protect,       FC_PAGES },
+    { "a decommit",                         NULL,           fc_decommit,      FC_PAGES },
+    { "Linux's MADV_DONTNEED",              NULL,           fc_dontneed,      FC_PAGES },
+    { "a map over it",                      NULL,           fc_map_over,      FC_PAGES },
+    { "the map of a waterhole",             fc_a_waterhole, fc_map_waterhole, FC_PAGES },
+    { "a code region, made and destroyed",  fc_jit_cap,     fc_jit,           FC_PAGES },
+    { "a sealed code region",               fc_jit_cap,     fc_jit_sealed,    FC_PAGES },
+    { "the map of a DMA buffer",            fc_a_buffer,    fc_map_buffer,    FC_PAGES },
+    { "a ring, made and closed",            NULL,           fc_loom,          FC_PAGES },
+};
+
+static const char *fc_waits(struct Proc *p) {
+    if (g_fc.c->first && !g_fc.c->first(p)) return "fixture: what the call needs";
+    const char *err = fc_fork(p);
+    if (err)                       return err;
+    if (!g_fc.slept || g_fc.early) return "it sleeps until the copy has ended";
+    return NULL;
+}
+static const char *fc_does_not(struct Proc *p) {
+    const char *err = fc_fork(p);
+    if (err)                       return err;
+    if (g_fc.slept || !g_fc.early) return "it is answered in the middle of the copy";
+    return NULL;
+}
+static const char *fc_each(const struct fc_case *c, u32 n, const char *(*body)(struct Proc *)) {
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    for (u32 i = 0; i < n; i++) {
+        const char *err = fc_run(&c[i], body);
+        if (err) { uart_puts("    "); uart_puts(c[i].name); uart_puts("\n"); return err; }
+        if (burrow_total_created() - burrow_total_destroyed() != live) return "nothing is left";
+    }
+    return NULL;
+}
+#define FC_EACH(cases, body) fc_each(cases, sizeof(cases) / sizeof((cases)[0]), body)
+
+void test_fork_copy_who_waits(void) {
+    const char *err = FC_EACH(g_fc_waits, fc_waits);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// The last page is copied last, so at the first pause its leaf is in.
+static bool fc_store_last(struct Proc *p) {
+    (void)p;
+    return uaccess_store_u32(g_fc.va + FC_LEN - PAGE_SIZE, FC_STORED) == 0;
+}
+static bool fc_look(struct Proc *p) {
+    spin_lock(&p->as->lock);
+    struct Vma *v = vma_lookup_in(p->as, g_fc.va);
+    const bool there = v && v->vaddr_end == g_fc.va + FC_LEN && !(v->flags & VMA_FLAG_COW);
+    spin_unlock(&p->as->lock);
+    return there;
+}
+static spin_lock_t g_fc_lock = SPIN_LOCK_INIT;
+static bool fc_store_under_a_lock(struct Proc *p) {
+    (void)p;
+    spin_lock(&g_fc_lock);
+    const bool refused = uaccess_store_u32(g_fc.va, FC_STORED) != 0;
+    spin_unlock(&g_fc_lock);
+    return refused;
+}
+static const struct fc_case g_fc_goes_on[] = {
+    { "a store to a page not copied yet",     NULL, fc_store_last,         FC_PAGES - 1u },
+    { "a look at the mappings",               NULL, fc_look,               FC_PAGES },
+    { "a store under a lock that is counted", NULL, fc_store_under_a_lock, FC_PAGES },
+};
+void test_fork_copy_who_does_not_wait(void) {
+    const char *err = FC_EACH(g_fc_goes_on, fc_does_not);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// A sibling that counts up, first in the page that is copied first and then in the one that is
+// copied last, while its Proc forks again and again. A child that has the second of two stores
+// and not the first saw an order that never was.
+#define FC_FORKS 40u
+static volatile bool g_fc_stop;
+static bool fc_counts(struct Proc *p) {
+    (void)p;
+    bool ok = true;
+    for (u32 n = 1; ok && !__atomic_load_n(&g_fc_stop, __ATOMIC_ACQUIRE); n++) {
+        ok = uaccess_store_u32(g_fc.va, n) == 0 && uaccess_store_u32(g_fc.va + FC_LEN - PAGE_SIZE, n) == 0;
+        if (n % 64u == 0) sched();
+    }
+    return ok;
+}
+static const char *fc_in_order(struct Proc *p) {
+    const char *err = NULL;
+    g_fc_stop = false;
+    g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
+    if (!g_fc.peer) return "fixture: a second thread";
+    // From one count for both pages.
+    if (uaccess_store_u32(g_fc.va, 0u) != 0 || uaccess_store_u32(g_fc.va + FC_LEN - PAGE_SIZE, 0u) != 0)
+        return "fixture: two pages";
+    ready(g_fc.peer);
+    u32 before = 0, moved = 0;
+    for (u32 i = 0; i < FC_FORKS && !err; i++) {
+        struct AddrSpace *kid = addrspace_clone(p->as, true);
+        if (!kid) { err = "fixture: the space is forked"; break; }
+        const u32 first = fc_word(kid, g_fc.va), last = fc_word(kid, g_fc.va + FC_LEN - PAGE_SIZE);
+        if (first != last && first != last + 1u) err = "the child has the stores up to one of them, in their order";
+        moved += first != before;
+        before = first;
+        addrspace_unref(kid);
+        for (u32 k = 0; k < 4; k++) sched();
+    }
+    __atomic_store_n(&g_fc_stop, true, __ATOMIC_RELEASE);
+    if (!fc_until(fc_done)) return "the sibling goes on between the copies";
+    if (err)                return err;
+    if (!g_fc.ok)           return "every store of the sibling's is served";
+    if (moved < 2u)         return "fixture: it counts while its Proc forks";
+    return NULL;
+}
+void test_fork_copy_stores_in_order(void) {
+    static const struct fc_case c = { "counts", NULL, fc_counts, FC_PAGES };
+    const char *err = fc_run(&c, fc_in_order);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// The child may hold what its parent may, so a parent whose budget has shrunk under what it
+// holds has no room for one: here in the first piece, in the second and in the third.
+static const char *fc_fails(struct Proc *p) {
+    static const u32 rooms[] = { 100u, 300u, 550u };
+    struct Vma *v = vma_lookup(p, g_fc.va);
+    struct page *pg[2] = { burrow_lazy_slot_for_test(v->burrow, 0), burrow_lazy_slot_for_test(v->burrow, FC_PAGES - 1u) };
+    const u32 budget = p->as->page_budget, paid = p->as->page_count;
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    for (u32 i = 0; i < 3; i++) {
+        g_fc.gaps = 0;
+        g_fc.done = g_fc.slept = g_fc.early = false;
+        g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
+        if (!g_fc.peer) return "fixture: a second thread";
+        p->as->page_budget = rooms[i];
+        addrspace_copy_hook_for_test(fc_gap);
+        struct AddrSpace *kid = addrspace_clone(p->as, false);
+        addrspace_copy_hook_for_test(NULL);
+        p->as->page_budget = budget;
+        if (g_fc.gaps == 0) ready(g_fc.peer);
+        const bool ended = fc_until(fc_done);
+        if (kid) { addrspace_unref(kid); return "a child that may not hold as much is not made"; }
+        if (g_fc.error)      return g_fc.error;
+        if (g_fc.gaps != i)  return "fixture: the room ends in the first piece, the second and the third";
+        if (!ended || !g_fc.ok || (i && !g_fc.slept)) return "who waited for a copy that failed goes on";
+        if (v->flags & VMA_FLAG_COW || v->burrow->clone_cursor) return "the parent's mapping is as it was";
+        if (cow_page_share_for_test(pg[0]) != 1u || cow_page_share_for_test(pg[1]) != 1u) return "and its pages are its own";
+        if (p->as->page_count != paid) return "and it pays what it paid";
+        if (burrow_total_created() - burrow_total_destroyed() != live) return "nothing is left of the child";
+        if (uaccess_store_u32(g_fc.va, 1u) != 0 || !fc_whole(p->as, FC_PAGES)) return "every page can be used";
+    }
+    return NULL;
+}
+void test_fork_copy_failed_at_each_piece(void) {
+    static const struct fc_case c = { "stores", NULL, fc_store, FC_PAGES };
+    const char *err = fc_run(&c, fc_fails);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// Its store after the commit may not sleep, so the thread waits before that. Its word is on a
+// page the copy has already, where a store in the middle would be missing from the child
+// while later ones are in it.
+static void fc_exits(void *arg) {
+    (void)arg;
+    current_thread()->clear_child_tid = g_fc.va;
+    thread_exit_self();
+}
+static bool fc_word_cleared(void) { return fc_word(g_fc.p->as, g_fc.va) == 0 || fc_waiting(); }
+static bool fc_cleared(void)      { return fc_word(g_fc.p->as, g_fc.va) == 0; }
+static void fc_exit_gap(struct AddrSpace *as) {
+    (void)as;
+    if (g_fc.gaps++ == 0) {
+        ready(g_fc.peer);
+        if (!fc_until(fc_word_cleared)) g_fc.error = "the exiting thread neither waits nor clears its word";
+        g_fc.slept = fc_waiting();
+    }
+    g_fc.early = fc_cleared();
+}
+static const char *fc_exit(struct Proc *p) {
+    g_fc.peer = thread_create_with_arg(p, fc_exits, NULL);
+    if (!g_fc.peer) return "fixture: a second thread";
+    addrspace_copy_hook_for_test(fc_exit_gap);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    const bool whole = kid && fc_whole(kid, FC_PAGES);
+    if (kid) addrspace_unref(kid);
+    const bool cleared = fc_until(fc_cleared);
+    if (g_fc.error)                return g_fc.error;
+    if (!kid || g_fc.gaps < 2)     return "fixture: the space is forked, in pieces";
+    if (!g_fc.slept || g_fc.early) return "the thread sleeps until the copy has ended";
+    if (!whole)                    return "the child has the word as it was";
+    if (!cleared)                  return "and then the word is cleared";
+    // Nobody is counted any more, or this would not end.
+    kid = addrspace_clone(p->as, true);
+    if (!kid) return "and the space can be forked again";
+    addrspace_unref(kid);
+    return NULL;
+}
+void test_fork_copy_exit_waits(void) {
+    const char *err = fc_run(NULL, fc_exit);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// The other way round: the sibling is in the stretch where it may not wait, and touches memory
+// at its end, 20 ms after the fork has asked.
+static volatile bool g_fc_held, g_fc_asks, g_fc_copied;
+static bool fc_asks(void) { return __atomic_load_n(&g_fc_asks, __ATOMIC_ACQUIRE); }
+static bool fc_holds(struct Proc *p) {
+    addrspace_hold_copies(p->as);
+    __atomic_store_n(&g_fc_held, true, __ATOMIC_RELEASE);
+    const bool asked = fc_until(fc_asks);
+    const u64 until = timer_now_ns() + 20000000ull;
+    while (timer_now_ns() < until) sched();
+    const bool none = asked && __atomic_load_n(&p->as->copying, __ATOMIC_ACQUIRE) == NULL && !g_fc_copied;
+    const bool ok   = uaccess_store_u32(g_fc.va, FC_STORED) == 0;
+    addrspace_let_copies(p->as);
+    return none && ok;
+}
+static bool fc_held(void) { return __atomic_load_n(&g_fc_held, __ATOMIC_ACQUIRE); }
+static void fc_copies(struct AddrSpace *as) { (void)as; g_fc_copied = true; }
+static const char *fc_waits_for_holder(struct Proc *p) {
+    g_fc_held = g_fc_asks = g_fc_copied = false;
+    g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
+    if (!g_fc.peer) return "fixture: a second thread";
+    ready(g_fc.peer);
+    if (!fc_until(fc_held)) return "fixture: it holds copies off";
+    addrspace_copy_hook_for_test(fc_copies);
+    __atomic_store_n(&g_fc_asks, true, __ATOMIC_RELEASE);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    const bool whole = kid && fc_whole(kid, 0);
+    if (kid) addrspace_unref(kid);
+    if (!fc_until(fc_done)) return "fixture: the sibling ends";
+    if (!g_fc.ok)           return "no copy runs while it holds them off, and its store is served";
+    if (!whole)             return "and the child, copied after that, has the store";
+    return NULL;
+}
+void test_fork_copy_waits_for_who_holds(void) {
+    static const struct fc_case c = { "holds", NULL, fc_holds, 0 };
+    const char *err = fc_run(&c, fc_waits_for_holder);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+static bool fc_forks_too(struct Proc *p) {
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    const bool whole = kid && fc_whole(kid, FC_PAGES);
+    if (kid) addrspace_unref(kid);
+    return whole;
+}
+void test_fork_copy_two_at_once(void) {
+    static const struct fc_case c = { "forks too", NULL, fc_forks_too, FC_PAGES };
+    const char *err = fc_run(&c, fc_waits);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// A second Proc on the same space, as a vfork makes one, whose thread is to die while it waits.
+static struct Proc *volatile g_fc_other;
+static volatile bool g_fc_go;
+static volatile s64  g_fc_answer;
+static bool fc_went(void)  { return __atomic_load_n(&g_fc_go, __ATOMIC_ACQUIRE); }
+static bool fc_there(void) { return __atomic_load_n(&g_fc_other, __ATOMIC_ACQUIRE) != NULL; }
+static void fc_dying_entry(void *arg) {
+    (void)arg;
+    struct Proc *q = current_thread()->proc;
+    __atomic_store_n(&g_fc_other, q, __ATOMIC_RELEASE);
+    if (fc_until(fc_went)) g_fc_answer = sys_burrow_attach_lazy_for_proc(q, PAGE_SIZE);
+    __atomic_store_n(&g_fc.done, true, __ATOMIC_RELEASE);
+    exits("ok");
+}
+static void fc_kills_it(struct AddrSpace *as) {
+    (void)as;
+    if (g_fc.gaps++) return;
+    __atomic_store_n(&g_fc_go, true, __ATOMIC_RELEASE);
+    if (!fc_until(fc_waiting)) { g_fc.error = "fixture: a thread of another Proc waits"; return; }
+    proc_group_terminate(g_fc_other, 0, "killed");
+    g_fc.early = fc_until(fc_done);
+}
+static const char *fc_dying(struct Proc *p) {
+    g_fc_other  = NULL;
+    g_fc_go     = false;
+    g_fc_answer = 1;
+    int pid = rfork(RFPROC | RFMEM, fc_dying_entry, NULL), status = -1;
+    if (pid <= 0 || !fc_until(fc_there)) return "fixture: a second Proc on the space";
+    const u32 maps = fc_mappings(p->as);
+    addrspace_copy_hook_for_test(fc_kills_it);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    __atomic_store_n(&g_fc_go, true, __ATOMIC_RELEASE);
+    const bool whole = kid && fc_whole(kid, FC_PAGES);
+    if (kid) addrspace_unref(kid);
+    if (wait_pid_for(pid, 0, &status) != pid) return "fixture: the second Proc ends";
+    if (g_fc.error)         return g_fc.error;
+    if (!whole)             return "the copy goes on to its end";
+    if (!g_fc.early)        return "the thread does not wait for that";
+    if (g_fc_answer >= 0 || fc_mappings(p->as) != maps) return "and has changed nothing";
+    return NULL;
+}
+void test_fork_copy_dying_waiter(void) {
+    const char *err = fc_run(NULL, fc_dying);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// The walk at the end is as long as the mappings are many, and the fork's thread may be told to
+// die in the middle of it. The child is there by then and holds the pages: a parent whose
+// mappings are flagged in part would write into it.
+#define FC_MANY 600u
+static void fc_told_to_die(struct AddrSpace *as) {
+    if (vma_lookup_in(as, g_fc.va)->flags & VMA_FLAG_COW) {
+        g_fc.gaps++;
+        __atomic_store_n(&g_fc.p->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    }
+}
+static const char *fc_dies_late(struct Proc *p) {
+    for (u32 i = 0; i < FC_MANY; i++)
+        if (sys_burrow_reserve_for_proc(p, PAGE_SIZE, i % 2 ? BURROW_PROT_READ : BURROW_PROT_READ | BURROW_PROT_WRITE, 0) <= 0)
+            return "fixture: 600 mappings more";
+    const u32 maps = fc_mappings(p->as);
+    addrspace_copy_hook_for_test(fc_told_to_die);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    __atomic_store_n(&p->group_exit_msg, NULL, __ATOMIC_RELEASE);
+    const bool whole = kid && fc_whole(kid, FC_PAGES) && fc_mappings(kid) == maps;
+    u32 flagged = 0, parked = 0;
+    for (struct Vma *v = p->as->vmas; v; v = v->next) {
+        flagged += (v->flags & VMA_FLAG_COW) != 0;
+        parked  += v->burrow && v->burrow->clone_cursor;
+    }
+    if (kid) addrspace_unref(kid);
+    if (maps < FC_MANY || g_fc.gaps == 0) return "fixture: told to die in the last walk";
+    if (!whole)                           return "the child is whole";
+    if (flagged != maps)                  return "and every mapping of the parent is copy-on-write";
+    if (parked)                           return "and names no clone";
+    return NULL;
+}
+void test_fork_copy_dying_at_the_end(void) {
+    const char *err = fc_run(NULL, fc_dies_late);
+    TEST_ASSERT(err == NULL, err);
+}
