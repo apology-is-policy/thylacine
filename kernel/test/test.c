@@ -2634,6 +2634,14 @@ struct test_case g_tests[] = {
                                        test_cons_episode_freezes_nonattached_reader, false, NULL },
     { "cons.episode_freezes_nonattached_writer",
                                        test_cons_episode_freezes_nonattached_writer, false, NULL },
+    { "cons.episode_keeps_log_lines",  test_cons_episode_keeps_log_lines,  false, NULL },
+    { "cons.episode_log_line_waits_for_room",
+                                       test_cons_episode_log_line_waits_for_room, false, NULL },
+    { "cons.episode_cuts_no_log_line", test_cons_episode_cuts_no_log_line, false, NULL },
+    { "cons.episode_keeps_a_cut_flush",
+                                       test_cons_episode_keeps_a_cut_flush, false, NULL },
+    { "cons.episode_keeper_line_waits",
+                                       test_cons_episode_keeper_line_waits, false, NULL },
     { "cons.episode_freezes_feed_consctl_poll",
                                        test_cons_episode_freezes_feed_consctl_poll, false, NULL },
     { "cons.episode_frozen_poller_follows_end",
@@ -5482,10 +5490,9 @@ void test_run_all(void) {
         // The UART stall lives in the arch layer, not the cons layer, so it gets
         // a bit here rather than in the CONS_TEST_OWNED_* set.
         #define TEST_OWNED_UART_TX_STALL (1u << 4)
-        // Bit 5 is free: it swept the RX holdback, which vote 73 retired. The
-        // side queue that replaced it is production state (a person typing
-        // into a full ring fills it), so cons_test_reset clears it and no sweep
-        // keys on it (the #136-audit F2 lesson).
+        // The side queue of the RX path has no bit: it is production state (a
+        // person typing into a full ring fills it), so cons_test_reset clears it
+        // and no sweep keys on it (the #136-audit F2 lesson).
         u32 owned = cons_test_release_owned_state();
         if (uart_test_tx_stalled()) {
             uart_test_tx_stall(false);
@@ -5497,7 +5504,7 @@ void test_run_all(void) {
             // UNION's bit numbers.
             static const char *const names[7] = {
                 "echo-capture", "tx-role", "mgr-hold", "reader-busy", "uart-tx-stall",
-                "-", "episode"
+                "held-hold", "episode"
             };
             uart_puts("LEAKED-STATE(");
             bool first = true;
