@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/CORVUS-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## D7 implementation (October 1)
 
@@ -227,6 +227,11 @@ handle whose post was tombstoned can name an entry that is another poster's by n
 neither reads nor writes that one's flag; it is a socket with path 0 that waits. Every
 post starts with the flag off. Tests `devsrv.listener_is_a_socket`,
 `devsrv.listener_nowait`, `devsrv.accept_lifetime`.
+
+**`SYS_SRV_PEER_CHILD`** (`sys_srv_peer_child_for_proc`; the caller holds `CAP_GRANT_CLEARANCE`) — the same record for a living direct child of the
+peer, named by its pid; behind the same gate. corvus makes a grant out to the stripes in it, for a process that
+was born without a root and cannot ask (CORVUS-DESIGN.md 5.7). Whoever is not the peer's own living child is
+ESRCH, one answer. Tests: `devsrv.srv_peer_child`, `devsrv.srv_peer_child_gate`.
 
 **`SYS_SRV_PEER`** (`sys_srv_peer_for_proc`) — the kernel's unforgeable
 "who is on the other end". Resolves the conn Spoor (RIGHT_READ), rejects

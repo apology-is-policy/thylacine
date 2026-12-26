@@ -4247,7 +4247,7 @@ pty_stop, reader_frame, ...) are recorded per-row in
 
 | Spec action / invariant | Code |
 |---|---|
-| `RedeemFresh(p, G, prop)` | `kernel/devcap.c::cap_redeem_grant_for_writer` (the CLEARANCE arm, under `g_cap_grants.lock`) -> `kernel/proc.c::proc_become_legate` FRESH arm: `legate_scope_alloc` + `legate_caps = G` + `legate_flags = prop` written before the `legate_scope_id` RELEASE store; `PROC_FLAG_LEGATE_ROOT` |
+| `RedeemFresh(p, G, prop)` | `kernel/devcap.c::cap_redeem_grant_for_writer` (the CLEARANCE arm, under `g_proc_table_lock`) -> `kernel/proc.c::proc_become_legate_locked` FRESH arm: `legate_scope_alloc` + `legate_caps = G` + `legate_flags = prop` written before the `legate_scope_id` RELEASE store; `PROC_FLAG_LEGATE_ROOT` |
 | `RedeemFurther(p, G)` | `proc_become_legate` FURTHER arm (`legate_scope_id != 0`): caps OR'd; tag, root status, `legate_caps`, `legate_flags` kept; `legate_valid_until` = the earlier nonzero |
 | the refused PROPAGATING further redeem (no clean action; `BuggyRedeemNest` is admitting it) | `cap_redeem_grant_for_writer`: `writer->legate_scope_id != 0` with `CAP_GRANT_FLAG_PROPAGATING` -> -1 WITHOUT consuming; `proc_become_legate`'s defensive twin |
 | `Fork(parent, child)` / `Flow(parent)` | `kernel/proc.c::rfork_internal`: `pscope` ACQUIRE-loaded first; `flow = legate_caps iff LEGATE_FLAG_PROPAGATING`; `child->caps = (parent & mask) & ~(CAP_ELEVATION_ONLY & ~flow)`; the tag inherit keyed on `pscope`; `child->legate_caps = flow & child->caps` |
@@ -4550,3 +4550,21 @@ role's handoff.
 Gate: `specs/check-srv-drain.sh` (`-workers 1` each, `LANES` of them side by side).
 Clean counts (distinct): `srv_drain` 4,112,980; `srv_drain_liveness` 360,382. The eleven buggy cfgs each fire
 the property their note names.
+
+## note_break.tla -- a wait that a handler has already ended (operator vote 233, 2026-12-26)
+
+ARCH 7.6.4 (`SYS_NOTED`, arg 2), I-9 and I-19. A thread looks at a flag that its handler
+sets, and then waits; the note comes between the two. One thread goes once through one
+cancellation point, another cancels it, and other notes come at any time.
+
+| action | binds to |
+|---|---|
+| `Begin`, `Look`, `Svc`, `Return`, `Clear` | the C library's cancellation point (owed: Pouch's `__syscall_cp_c`): its word up, the look at the flag, the call, the look behind it, and the call that never waits |
+| `Enter` | `notes_break_enter`, at every call's entry (`syscall_dispatch_body`) |
+| `Handle` | `notes_handler_mask_enter`, which both deliveries go through |
+| `Answers` | `sys_noted_handler`: `notes_noted_restore`, and `notes_noted_break` for the third answer |
+| `Breaks` | `thread_wait_breaks` in `thread_caught_note_unwinds`; `notes_call_unwound_eintr` refuses the re-issue |
+| `Unwinds` | a wait that a caught note ends: `notes_call_rewind`, then the handler |
+
+Gate: `specs/check-note-break.sh`. Clean counts (distinct / generated): `note_break` 261 / 488,
+`note_break_data` 499 / 983. The library's half is not written yet, so its actions are what it has to do.

@@ -28,8 +28,8 @@ indirect call of its function.
 
 What a graph cannot know stands in the tables below, each row with its reason, and a row
 that names nothing any more, or changes nothing, fails too. A function counts once in a
-chain, but for those AGAIN names: a ring of calls that a thread goes round more often than
-that, and that AGAIN does not have, is counted too low. Calls that end the machine are not
+chain, but for those AGAIN names (and once again below what ONCE names): a ring of calls that
+a thread goes round more often than that, and that AGAIN does not have, is counted too low. Calls that end the machine are not
 followed: the dump may use the rest.
 
 Not covered: the boot CPUs' own stacks (start.S, smp.c) and kernel/test/.
@@ -43,6 +43,7 @@ import collections
 import itertools
 import os
 import pathlib
+import random
 import re
 import shutil
 import subprocess
@@ -96,7 +97,7 @@ NEVER = [
     ("stalk_cross_src", _DIRS, "a mount's source is a directory"),
     ("union_list_unref", _DIRS, "a union is made of directories"),
     ("p9_attached_unref", _DIRS, "a session holds its root"),
-    ("wb_holder_flush", _FILES, "a holder is an open 9P file"),
+    ("wb_holder_flush", _FILES + ["=union_list_unref"], "a holder is an open 9P file"),
     ("spoor_unkeep", _FILES + ["=union_list_unref"], "what a mapping or a writeback keeps is a file"),
     ("burrow_free_counted", _FILES + ["=union_list_unref"], "a mapping's source is a file"),
     ("dev9p_lock_flush_job_release", _FILES, "the job holds a 9P file"),
@@ -105,6 +106,11 @@ NEVER = [
     ("viv_poll_translated", ["=sys_resolve_in_cwd"], "it opens its sockets' `ready`, and /net/... is absolute"),
     ("sys_open_create_kpath_how", ["=sys_resolve_in_cwd"], "it has joined the path before it opens it"),
     ("dev9p_reclaim", ["=attached_destroy_inner"], "whose walk wants a number holds the session"),
+    ("p9_attached_unhold", ["=attached_destroy_inner"], "the file that is handed over holds its session"),
+    ("attached_let_go", ["=attached_destroy_inner", "=p9_attached_unhold"],
+     "the caller's reference keeps the session, and the cache's files of it are no holders"),
+    ("weft_binding_clunk_unmap", ["=image_cache_reclaim_dev", "=burrow_free_counted"], "the binding holds the ring's memory"),
+    ("weft_binding_release", ["=image_cache_reclaim_dev", "=spoor_unkeep", "=spoor_clunk"], "a ring's memory is no file's"),
 ]
 # (functions, times, reason): how often each of them may be in one chain.
 AGAIN = [
@@ -113,6 +119,17 @@ AGAIN = [
      "a session's last file ends the session that took its place, and that one's last holder lets the "
      "image cache's files of it go"),
     (["attached_destroy_inner"], 2, "the one that took its place ends below it"),
+    (["image_cache_reclaim_dev", "burrow_free_counted", "spoor_unkeep"], 2,
+     "the last image of a dead session ends it, and the one that took its place lets its images go"),
+    (["burrow_unref", "burrow_unref_charged"], 3,
+     "the drop that leaves an image to the cache alone sends the cache for it, and then as above"),
+]
+# (function, functions, reason): of those AGAIN names, which are at most once in what is below the function.
+_IMAGE = ["image_cache_reclaim_dev", "burrow_free_counted", "spoor_unkeep", "burrow_unref", "burrow_unref_charged"]
+ONCE = [
+    ("dev9p_reclaim", _IMAGE, "whose walk wants a number holds the session, so none of its images is the last"),
+    ("p9_attached_unhold", _IMAGE, "the file that is handed over holds its session, so none of its images is the last"),
+    ("attached_let_go", _IMAGE, "the caller's reference holds the session, so none of its images is the last"),
 ]
 # (caller, callee, reason): the reference the caller drops there is never the last one, so
 # nothing is freed below it.
@@ -465,9 +482,10 @@ def parse(lines):
 class Kernel:
     """The call graph, and what is wrong with it (`bad`)."""
 
-    def __init__(self, fns, where, source, only=ONLY, never=NEVER, held=HELD, again=AGAIN):
+    def __init__(self, fns, where, source, only=ONLY, never=NEVER, held=HELD, again=AGAIN, once=ONCE):
         # where: site -> [(function, file, line, column)], innermost first
-        self.f, self.bad, self.memo, self.used, self.entered = fns, [], {}, set(), set()
+        self.f, self.bad, self.memo, self.used = fns, [], {}, set()
+        self.solved, self.guess, self.bit, self.mine, self.many = collections.defaultdict(list), {}, {}, {}, 0
         self.by = collections.defaultdict(list)
         for a, f in fns.items():
             self.by[f.name].append(a)
@@ -503,6 +521,17 @@ class Kernel:
                 if name not in self.by:
                     self.bad.append(f"AGAIN names {name}, which is gone")
                 self.times.update((a, n) for a in self.by.get(name, ()))
+        self.once, self.lone = {}, []
+        for top, names, _ in once:
+            if top not in self.by:
+                self.bad.append(f"ONCE names {top}, which is gone")
+            for name in names:
+                more = {a: sum(self._bits(a)) for a in self.by.get(name, ()) if self.times.get(a, 1) > 1}
+                if not more:
+                    self.bad.append(f"ONCE {top}: AGAIN does not have {name}")
+                self.lone.append((top, name, set(more)))
+                for a in self.by.get(top, ()):
+                    self.once.setdefault(a, []).extend(more.values())
         for f in fns.values():
             if f.sp and f.name not in SP and not self._of_test(f):
                 self.bad.append(f"{f.name} sets sp from a register ({f.sp[0]}): its frame cannot be read")
@@ -564,7 +593,7 @@ class Kernel:
         for caller, prefix, _ in only:
             if caller not in self.used:
                 self.bad.append(f"ONLY {caller}: no call there has {prefix}* among others; drop the row")
-        self.never, self.rows = collections.defaultdict(set), []
+        self.never, self.name, self.rows = {}, {}, []
         for top, below, _ in never:
             if top not in self.by:
                 self.bad.append(f"NEVER names {top}, which is gone")
@@ -572,7 +601,7 @@ class Kernel:
                 goal = {x for n in self._slot(row) for x in self.by[n]}
                 self.rows.append((top, row, goal))
                 for a in self.by.get(top, ()):
-                    self.never[a] |= goal
+                    self.never[a] = self.never.get(a, 0) | sum(self.name.setdefault(x, 1 << len(self.name)) for x in goal)
 
     def stale(self):
         """The rows that keep nothing out."""
@@ -582,11 +611,14 @@ class Kernel:
         for a in self.times:
             if not self._reaches(a, {a}):
                 self.bad.append(f"AGAIN {self.f[a].name}: nothing below it calls it; drop it")
+        for top, name, goal in self.lone:
+            if goal and self.by.get(top) and not any(self._reaches(a, goal) for a in self.by[top]):
+                self.bad.append(f"ONCE {top}: reaches no {name} anyway; drop it")
 
     def unused(self):
         """AGAIN's entries that no chain made: after the sums."""
         for a, n in self.times.items():
-            had = sum((a, i) in self.entered for i in range(1, n)) + 1
+            had = self.deepest(a, count=a)[0]
             if had < n and self._reaches(a, {a}):
                 self.bad.append(f"AGAIN {self.f[a].name}: {n} times, and no chain has it more than {had}; a function "
                                 "between two of them is missing from the row, or the number is too high")
@@ -599,38 +631,75 @@ class Kernel:
         for a in above:
             self.to[a].add(key)
 
-    def deepest(self, a, until=None):
-        """(bytes, chain) of the deepest chain from `a`; with `until`, of those that end there."""
+    def deepest(self, a, until=None, count=None):
+        """(bytes, chain) of the deepest chain from `a`; with `until`, of those that end there; with
+        `count`, how often that function is in the chain that has it most."""
         self._parts()
         ends = {x for n in ENDS for x in self.by.get(n, ())}
         goal = None if until is None else {x for n in until for x in self.by.get(n, ())}
+        what = (until, count)
+
+        def told(a, ban, path):
+            """(is it known, the answer, what it is at most) by the answers for `a` so far. One that was
+            allowed more is this one's as well if its chain has nothing that is not allowed here."""
+            most = None
+            for ban0, path0, r, held in self.solved[a, what]:
+                if not (ban0 & ~ban or path0 & ~path):
+                    if r is None or not ban & held[0] and (not path & ~path0 & held[1] or self._fits(r[1], path)):
+                        return True, r, None
+                    if most is None or r[0] < most:
+                        most = r[0]
+            return False, None, most
 
         def go(a, ban, path):
-            ban = ban | frozenset(self.never.get(a, ()))
-            key = (a, ban, path & self.marks[a], until)
+            ban, path = ban | self.never.get(a, 0), path & self.marks[a]
+            key = (a, ban, path, what)
             if key in self.memo:
                 return self.memo[key]
-            best = (0, ()) if goal is None or a in goal else None
-            if goal is None or a not in goal:
-                below = path | {self._mark(a, path)}
-                for c in self.to[a]:
-                    m = None if c in ends or c in ban else self._mark(c, below)
-                    if m is None:
-                        continue
-                    self.entered.add(m)
+            known, r, _ = told(a, ban, path)
+            if not known:
+                best = (0, ()) if goal is None or a in goal else None
+                todo = []
+                if goal is None or a not in goal:
+                    below = path | self._mark(a, path)
+                    for m in self.once.get(a, ()):
+                        left = m & ~below
+                        below |= left & (left - 1)          # all that are left but one
+                    todo = [c for c in self.to[a] if c not in ends and not ban & self.name.get(c, 0) and self._mark(c, below)]
+                # The most promising first: the others may then be told off by what they are at most.
+                for c in sorted(todo, key=lambda c: (-self.guess.get((c, what), 1 << 30), c)):
+                    if best is not None:
+                        most = told(c, ban | self.never.get(c, 0), below & self.marks[c])[2]
+                        if most is not None and most <= best[0]:
+                            continue
                     r = go(c, ban, below)
                     if r is not None and (best is None or r[0] > best[0]):
                         best = r
-            # What `until` names is left, not returned from: its own frame is gone.
-            own = 0 if goal is not None and a in goal else self.f[a].frame
-            r = None if best is None else (best[0] + own, (a,) + best[1])
+                # What `until` names is left, not returned from: its own frame is gone.
+                own = int(a == count) if count is not None else 0 if goal is not None and a in goal else self.f[a].frame
+                r = None if best is None else (best[0] + own, (a,) + best[1])
+                held = (0, 0) if r is None else [sum({t.get(f, 0) for f in r[1]}) for t in (self.name, self.mine)]
+                self.solved[a, what].append((ban, path, r, held))
+                self.guess[a, what] = max(self.guess.get((a, what), 0), r[0] if r else 0)
             self.memo[key] = r
             return r
-        return go(a, frozenset(), frozenset())
+        return go(a, 0, 0)
+
+    def _bits(self, a):
+        """The marks of `a`, one for each time it may be in a chain."""
+        if a not in self.bit:
+            self.bit[a] = [1 << (self.many + i) for i in range(self.times.get(a, 1))]
+            self.many += len(self.bit[a])
+            self.mine[a] = sum(self.bit[a])
+        return self.bit[a]
 
     def _mark(self, a, path):
-        """What `path` holds for one more entry of `a`, or None if it has had them all."""
-        return next((m for m in [a] + [(a, i) for i in range(1, self.times.get(a, 1))] if m not in path), None)
+        """What `path` holds for one more entry of `a`, or 0 if it has had them all."""
+        return next((m for m in self._bits(a) if not path & m), 0)
+
+    def _fits(self, chain, path):
+        """Does a chain leave each function what `path` has had of it?"""
+        return all(chain.count(f) <= sum(not path & m for m in self._bits(f)) for f in set(chain))
 
     def _parts(self):
         """marks[a]: the marks of the functions that `a` calls and that call it back."""
@@ -664,7 +733,7 @@ class Kernel:
                         while v not in c:
                             c.add(stack.pop())
                         on -= c
-                        m = frozenset(c) | {(w, i) for w in c for i in range(1, self.times.get(w, 1))}
+                        m = sum(sum(self._bits(w)) for w in c)
                         for w in c:
                             self.marks[w] = m
 
@@ -841,6 +910,16 @@ CASES = [
      {"again": [(["ram_read"], 3, ROW)]}, "AGAIN ram_read: 3 times, and no chain has it more than 2"),
     ("AGAIN for what does not come back", {}, "", {"again": [(["tick"], 2, ROW)]}, "AGAIN tick: nothing below"),
     ("AGAIN for what is gone", {}, "", {"again": [(["tock"], 2, ROW)]}, "AGAIN names tock"),
+    ("twice, but once below another", {"ram_read": "8 ring", "ring": "400 again", "again": "64 ring"}, "",
+     {"again": [(["ring", "again"], 2, ROW)], "once": [("ram_read", ["ring", "again"], ROW)]}, BASE - 400 + 8 + 464),
+    ("once below, and once above it", {"ram_read": "400 again", "again": "64 ram_read low", "low": "8 ram_read"}, "",
+     {"again": [(["ram_read"], 3, ROW), (["again"], 2, ROW)], "once": [("low", ["ram_read"], ROW)]}, BASE + 64 + 464 + 8 + 400),
+    ("ONCE below what is gone", {"ram_read": "400 again", "again": "64 ram_read"}, "",
+     {"again": [(["ram_read"], 2, ROW)], "once": [("tock", ["ram_read"], ROW)]}, "ONCE names tock"),
+    ("ONCE for what AGAIN does not have", {"ram_read": "400 again", "again": "64 ram_read"}, "",
+     {"again": [(["ram_read"], 2, ROW)], "once": [("ram_read", ["again"], ROW)]}, "AGAIN does not have again"),
+    ("ONCE where it is not reached", {"ram_read": "400 again", "again": "64 ram_read"}, "",
+     {"again": [(["ram_read"], 2, ROW)], "once": [("tick", ["ram_read"], ROW)]}, "ONCE tick: reaches no ram_read"),
     ("the longer way round a ring", {"sys_close": "one two", "one": "16 two low", "two": "16 one lower",
                                      "low": "1600", "lower": "1500"}, "", {}, 288 + 16 + 32 + 1600 + 496),
     ("the same ring from the other side", {"sys_close": "one two", "two": "16 one lower", "one": "16 two low",
@@ -977,14 +1056,49 @@ def tiny(fns, more, tables):
             lines.append(f"{a:x}:      \t{op}")
             a += 4
         lines.append(f"{a:x}:      \tret")
-    rows = {"only": [], "never": [], "held": [], "again": [], **tables}
+    rows = {"only": [], "never": [], "held": [], "again": [], "once": [], **tables}
     k = Kernel(parse(lines), where, Source(texts), **rows)
     k.context = 288
     return k
 
 
+def same_as_all(rounds, rng):
+    """The search leaves out what it can tell is not the deepest. Small graphs, where every chain can be
+    walked, say whether it is right: how many are not alike."""
+    wrong = 0
+    for _ in range(rounds):
+        n = rng.randint(4, 9)
+        names = ["f%d" % i for i in range(n)]
+        calls = {a: rng.sample(names, rng.randint(0, min(4, n))) for a in names}
+        frames = {a: 16 * rng.randint(1, 40) for a in names}
+        k = Kernel({i: Func(a) for i, a in enumerate(names)}, {}, Source({}), [], [], [], [], [])
+        k.bad, k.times = [], {i: rng.randint(2, 3) for i in range(n) if rng.random() < .35}
+        for i, a in enumerate(names):
+            k.f[i].frame, k.to[i] = frames[a], {names.index(c) for c in calls[a]} - {i}
+        lone = {i: rng.sample(sorted(k.times), rng.randint(1, len(k.times))) for i in range(n) if k.times and rng.random() < .3}
+        k.once = {i: [sum(k._bits(f)) for f in fs] for i, fs in lone.items()}
+        never = {i: set(rng.sample(range(n), 2)) for i in range(n) if rng.random() < .2}
+        for i, goal in never.items():
+            k.never[i] = sum(k.name.setdefault(x, 1 << len(k.name)) for x in goal)
+
+        def every(a, left, ban, count):
+            ban, left = ban | never.get(a, set()), {**left, a: left[a] - 1}
+            left.update({f: min(left[f], 1) for f in lone.get(a, ())})
+            below = [every(c, left, ban, count) for c in k.to[a] if left[c] and c not in ban]
+            return max(below, default=0) + (int(a == count) if count is not None else k.f[a].frame)
+        for a, count in [(rng.randrange(n), None), (rng.randrange(n), None), (rng.randrange(n), rng.randrange(n))]:
+            size, chain = k.deepest(a, count=count)
+            made = sum(int(x == count) if count is not None else k.f[x].frame for x in chain)
+            wrong += size != every(a, {i: k.times.get(i, 1) for i in range(n)}, set(), count) or made != size
+    return wrong
+
+
 def self_test():
     failed = 0
+    wrong = same_as_all(400, random.Random(1))
+    if wrong:
+        failed += 1
+        print(f"FAIL: {wrong} chains of small graphs are not the deepest")
     for name, fns, more, tables, want in CASES:
         try:
             k = tiny(fns, more, tables)
@@ -999,7 +1113,7 @@ def self_test():
         if not ok:
             failed += 1
             print(f"FAIL: {name}: {want} was expected; the sum is {got}" + "".join(f"\n    {b}" for b in bad))
-    print(f"check-kernel-stack: self-test: {len(CASES) - failed} of {len(CASES)} cases answer as they should")
+    print(f"check-kernel-stack: self-test: {len(CASES) + 1 - failed} of {len(CASES) + 1} cases answer as they should")
     return 1 if failed else 0
 
 

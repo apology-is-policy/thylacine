@@ -113,8 +113,9 @@ bool poll_test_snap_bound_release(void) {
 static void poll_note_failsafe(u64 waited_ns, bool quiet) {
     u64 n = __atomic_add_fetch(&g_poll_snap_failsafes, 1u, __ATOMIC_RELAXED);
     if (quiet || n > POLL_FAILSAFE_PRINTS) return;
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "poll: FAILSAFE a readiness snapshot went unanswered for ");
     cons_diag_line_putdec(&l, waited_ns / 1000000u);
     cons_diag_line_puts(&l, " ms and was reported not ready (count=");

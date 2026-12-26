@@ -231,7 +231,9 @@ confer no authority.
   form decides everything else under the hold -- a non-live source EBADF (a
   closed fd outranks a bad floor, as on Linux), the floor's range EINVAL, a
   forbidden alias EACCES, no free index at or above the floor EMFILE. Rights
-  are copied verbatim, never widened.
+  are copied verbatim, never widened. `SYS_HANDLE_EXPECT` (8, exact form only) reads x3 and x4 as
+  the devno and the qid path of the one file that may be replaced; a target that is free, names another
+  or is a /srv listener or a 9P session's root is ESTALE. Without the bit the two registers are not read.
 - `SYS_GETPPID` (132, vote 6) returns the parent's pid through
   `proc_parent_pid` under `g_proc_table_lock`: 0 when the parent is kproc
   (pid 0 -- init, and an orphan adopted while init is not alive) and for
@@ -549,6 +551,10 @@ Measured on this tree: **128** live numbers, the span runs to 138 with holes at 
 differences are empty. `syscall.native_holes_unassigned`, then named `native_gap_unassigned`, counts the eight holes above 128.
 libt has `t_postnote_tid`, libthyla-rs the same name.
 
+**`SYS_NOTED` = 46 knows three answers**: 0 goes on, 1 takes the note's default action, 2 (NINTR, operator vote 233,
+2026-12-26) goes on and lets the interrupted code's next system call answer `-EINTR` where it would wait
+([[sub-kernel-notes]]). Any other is -1, and the handler runs on.
+
 **The note table (2026-11-03, operator votes 18 and 20).** `SYS_NOTE_DISPOSE` = 139:
 name pointer, name length, disposition (`NOTE_DISP_DEFAULT` 0, `_IGNORE` 1, `_CAUGHT` 2),
 flags (`NOTE_DISP_RESTART` 1, on a caught row only). A name with no row (`sak`, any
@@ -560,6 +566,15 @@ an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and i
 before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
 file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
 
+**The peer's child (2026-12-26, operator vote 238).** `SYS_SRV_PEER_CHILD` = 147: `connection_handle`,
+`child_pid`, `out_va`. It answers `SYS_SRV_PEER`'s record (`struct srv_peer_info`, unchanged) for a living
+direct child of the connection's peer, for the service's poster only. `console` is the child's mark now, where
+`SYS_SRV_PEER` gives the peer's at the mint. It answers errnos where `SYS_SRV_PEER` answers -1: EBADF, EINVAL
+(0, or a pid past 0x7FFFFFFF: never cut), ESRCH (one answer for nobody's pid, another's child, a dead one and a
+peer that is gone), EFAULT; and EPERM before all of them for a caller without `CAP_GRANT_CLEARANCE`, because a
+child, unlike a peer, did not show itself to the service. libthyla-rs has `t_srv_peer_child`; libt mirrors neither
+call. `SYS__NATIVE_TOP` is 148 and `VIV_NATIVE_CEILING` 147.
+
 **One transfer over several buffers (2026-12-25, operator vote 225).** `SYS_VECTOR_IO` = 146:
 `fd`, an array of `struct t_vec` (`base`, `len`; 16 bytes, a Linux iovec's layout), `count` up
 to `SYS_VECTOR_MAX` = 1040, `off`, `flags` (`SYS_VECTOR_WRITE` 1, `SYS_VECTOR_AT` 2). It answers
@@ -569,8 +584,7 @@ sixteen entries that a library may put around its caller's own: a header in fron
 room for the end of a message that is longer than the caller asked for. The array is judged
 whole before a byte moves, and the order of the refusals is flags and `off`, then the
 descriptor, then the count, then the lengths of all entries, then the memory they name. The call is
-[[sub-kernel-syscall-dispatch]]'s "Staging". `SYS__NATIVE_TOP` is 147 and `VIV_NATIVE_CEILING`
-146. libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
+[[sub-kernel-syscall-dispatch]]'s "Staging". libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
 calls are on it (0085).
 
 **Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of

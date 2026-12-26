@@ -232,6 +232,20 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 
 struct FidPayer;
 
+// A grant of the `cap` device that waits to be taken (kernel/devcap.c, CORVUS-DESIGN.md
+// 5.5.1): made out by corvus to one Proc and kept in that Proc. None waits when cap_mask is 0.
+struct cap_grant {
+    caps_t cap_mask;
+    u64    expiry_ns;      // until when it can be taken (timer_now_ns)
+    u64    valid_for_ns;   // CLEARANCE: how long the legate lives from the redeem on, 0 = unbounded
+    u32    session_id;     // CLEARANCE: corvus's audit tag
+    u8     kind;           // enum cap_grant_kind
+    u8     flags;          // CLEARANCE: CAP_GRANT_FLAG_*
+    bool   seat_held;      // a graphical grant that waits for SEAT_RESTORED
+    u8     pad;
+};
+_Static_assert(sizeof(struct cap_grant) == 32, "cap_grant is in every Proc");
+
 struct Proc {
     u64               magic;            // PROC_MAGIC
     int               pid;
@@ -1123,6 +1137,10 @@ struct Proc {
     // armed, unless there is one already, and copied to every child; nothing else writes
     // it. Under g_proc_table_lock.
     u32                     login_sid;
+
+    // The one grant that waits for this Proc (kernel/devcap.c). Under g_proc_table_lock.
+    // KP_ZERO-fresh, so a child is born with none; an exec keeps it, as it keeps `stripes`.
+    struct cap_grant        cap_grant;
 };
 
 #define BIRTH_HOLD_NONE    0u
@@ -1537,8 +1555,9 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // message prose carries only each field's landing RATIONALE. Absolute offsets
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
-_Static_assert(sizeof(struct Proc) == 560,
- "struct Proc size: login_sid (a u32, padded to the next 8-byte boundary) at the end: "
+_Static_assert(sizeof(struct Proc) == 592,
+ "struct Proc size: cap_grant (32 bytes) after login_sid and its pad: 560 -> 592. Before "
+ "that: login_sid (a u32, padded to the next 8-byte boundary): "
  "552 -> 560. Before that: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
  "16-byte list): 528 -> 552. Before that: the fid share appended fid_payer (a pointer) after account: "
  "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "
@@ -3095,6 +3114,28 @@ bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
                                    u32 *principal_out, u32 *primary_gid_out,
                                    bool *renderer_out, int *pid_out,
                                    bool *console_owner_out);
+
+// proc_find_by_stripes_locked — the ALIVE Proc that carries `stripes`, or NULL (0 is
+// nobody's). The caller holds g_proc_table_lock, and uses the answer under it only.
+struct Proc *proc_find_by_stripes_locked(u64 stripes);
+
+// proc_child_snapshot_by_stripes — the same facts, of a living direct child of the
+// ALIVE Proc that carries `parent_stripes`, named by the child's pid (corvus's grant to
+// a process that cannot ask for itself, CORVUS-DESIGN.md 5.7). The parent, the child and
+// every field are read in one walk under g_proc_table_lock, and only values leave it.
+// False, with *out untouched: no such parent, no child of that pid in the parent's own
+// list, or one that is not ALIVE.
+struct proc_child_facts {
+    u64    stripes;            // the child's own tag, never the parent's
+    caps_t caps;
+    u32    principal_id;
+    u32    primary_gid;
+    bool   renderer;
+    bool   console_owner;
+    bool   console_attached;
+};
+bool proc_child_snapshot_by_stripes(u64 parent_stripes, int child_pid,
+                                    struct proc_child_facts *out);
 
 // =============================================================================
 // A-1a: identity mutation (the single audited write site).

@@ -6,6 +6,8 @@ title: "pthreads and sleeping — over SYS_THREAD_SPAWN and torpor"
 code:
   - usr/lib/pouch/patches/0004-pouch-pthread.patch
   - usr/lib/pouch/patches/0022-pouch-nanosleep.patch
+  - usr/lib/pouch/patches/0088-pouch-cancel.patch
+  - usr/pouch-hello/pouch-hello-cancel.c
   - usr/lib/pouch/patches/0033-pouch-getattr-np-main-stack.patch
   - usr/lib/pouch/patches/0045-pouch-main-stack-auxv.patch
   - usr/pouch-hello/pouch-hello-threads.c
@@ -15,7 +17,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -248,8 +250,30 @@ the caller's Proc).
   mapping at two prots, and `__unmapself` (0004) detaches both in one range
   detach. (Until B-1b the guard was writable — pouch's `mmap` minted RW
   whatever the prot and `mprotect` was ENOSYS; [[sub-pouch-mem]].)
-- `pthread_cancel` sets the flag but cannot interrupt a blocked syscall
-  (no `SIGCANCEL`); `pthread_atfork` is a no-op (no fork);
+- **`pthread_cancel` ends a wait** (0088; operator votes 227 and 233). It stores
+  the flag, then posts `threadint` ([[sub-pouch-signal]]) at the thread, which
+  takes it in `__pouch_threadint`: with cancellation disabled, or at no
+  cancellation point, it goes on and the row restarts the call; with
+  `PTHREAD_CANCEL_ASYNCHRONOUS` the thread ends there; in `__syscall_cp_asm`'s
+  gap or call (`cancelpoint`) it answers `SYS_NOTED(NINTR)`, so that call does
+  not wait and `__syscall_cp_c` reads the `EINTR`. `cp_leave` takes a promise
+  that came too late with one call that never waits, the flag cleared first:
+  otherwise a later call of the program's would end with an `EINTR` nobody sent.
+  A handler's own cancellation point puts back what it found (`was`). Host test
+  `tools/test-pouch-cancel.py` brings the note and one signal at every step;
+  the kernel's half is `specs/note_break.tla`; `/pouch-hello-cancel` runs it.
+  A thread at no cancellation point, or with cancellation disabled, may see one
+  `EINTR` per `pthread_cancel` from a call that no row restarts (`nanosleep`,
+  `poll`, `sigsuspend`, a wait with a time), as on Linux.
+  What is no cancellation point calls none: `ioctl` and `posix_spawn` read, write
+  and close with raw calls, for the first write to stdout asks for the window with the
+  stream's lock held, and a thread that ended there kept it for ever (0088; the host
+  tests of both count such calls, `/pouch-hello-cancel` leg `goes-on`).
+  Limits: `open`, `openat` and `creat` are no cancellation points; no note is taken inside a handler, so a handler that waits is not
+  cancelled before it returns, and a thread that left a handler by
+  `siglongjmp` is cancelled at its next look at the flag, never out of a wait
+  ([[sub-pouch-signal]], `in_handler`).
+- `pthread_atfork` is a no-op (no fork);
   `SYS_set_robust_list` is a sentinel, so a thread that dies mid-hold
   leaves a robust mutex held with no kernel-side cleanup.
 - `tl_lock_count` would go stale if a future caller took

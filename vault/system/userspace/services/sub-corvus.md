@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: ["docs/CORVUS-DESIGN.md", "docs/IDENTITY-DESIGN.md", "docs/USER-AUTHORITY-DESIGN.md", "docs/FIRST-START.md"]
 created: 2026-08-04
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 
 ## Administrative authority specification
@@ -322,7 +322,7 @@ the lost one is written anew, `unread_user_is_back` moves the record to the live
 registers the user's dataset. Without that, one damaged file shut a person out for good who held
 the key to it, and a start on which no wrap could be read left nobody who could log in.
 
-**Clearance activation has two forms, and the newer one quotes nothing.**
+**Clearance activation has three forms, and the newer two quote nothing.**
 `CLEARANCE_ACTIVATE` (verb 15) is the **bearer** form: present a session
 token, and the grant lands on whoever presented it. `CLEARANCE_ACTIVATE_SELF`
 (verb 18) is the same verb with the token removed — the identity comes from
@@ -331,6 +331,13 @@ it demonstrably *is* rather than what it can quote. That is the Plan 9
 factotum shape, and it is strictly tighter on two axes: there is no bearer
 secret to steal or delegate, and the identity axis and the grant target
 become the same Proc, where verb 15 lets them differ.
+`CLEARANCE_ACTIVATE_CHILD` (verb 22) is verb 18 with another target: a living direct child of the caller,
+named by its pid, that was born without a root and cannot reach corvus. Every gate is about the caller; then
+`child::target` decides whom the grant is made out to: only for a level marked `to_child` (`jit` alone), only a
+child the kernel vouches for on this connection (`SYS_SRV_PEER_CHILD`), only one that runs as the user the
+clearance was decided for. A second registration for the same stripes replaces the first, which is why any other
+process has to be out of reach. Host tests in `child.rs`; `/bin/jit-prover child` is the proof on the device
+(ls-ci).
 
 Both survive because both are needed. The boot provers run as the system
 principal — joey spawns them with a plain spawn, no identity stamp — so they
