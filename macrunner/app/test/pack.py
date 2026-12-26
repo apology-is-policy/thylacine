@@ -53,6 +53,9 @@ def unpack(out):
                 at, n = int(w[1]), int(w[2])
                 files[name][at:at + n] = data.read(n)
         assert not data.read(1)
+        length = data.tell()
+        data.seek(0)
+        assert w == ["end", str(length), hashlib.sha256(data.read()).hexdigest()], w
     return files
 
 
@@ -91,9 +94,9 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
     refused("one whose last bake left no key", "in this repository", build, out)
     put(last, [(0, key)])
     kernel, ramfs = os.path.join(build, "kernel/thylacine.bin"), os.path.join(build, "ramfs.cpio")
-    def whom(path, word, of=None):
+    def whom(path, word, of=None, made="a" * 40):
         with open(of or path, "rb") as f:
-            put(path + ".for", [(0, f"{word} {hashlib.sha256(f.read()).hexdigest()}\n".encode())])
+            put(path + ".for", [(0, f"{word} {hashlib.sha256(f.read()).hexdigest()}\nthylacine {made}\nstratum {'c' * 40}\n".encode())])
     refused("a build that does not say what it was", "thylacine.bin does not say", build, out)
     whom(ramfs, "people")
     whom(kernel, "developer")
@@ -114,6 +117,15 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
     people = os.path.join(tmp, "people")
     rc, said = pack(build, people)
     say(rc == 0 and pack("--check", people, "/no/such/home")[0] == 0, f"one without an owner is for people{'' if rc == 0 else ': ' + said}")
+    come = lambda where: open(os.path.join(where, "from")).read() if os.path.exists(os.path.join(where, "from")) else "nothing"
+    say(come(people) == "thylacine several\nstratum several\n", "a pool that names no commit is not of the kernel's")
+    with open(word, "ab") as f:
+        f.write(f"thylacine={'a' * 40}\nstratum={'c' * 40}\n".encode())
+    one, two = os.path.join(tmp, "one"), os.path.join(tmp, "two")
+    say(pack(build, one)[0] == 0 and come(one) == f"thylacine {'a' * 40}\nstratum {'c' * 40}\n", "one that is made of two commits alone names them")
+    whom(kernel, "people", made="b" * 40)
+    say(pack(build, two)[0] == 0 and come(two) == f"thylacine several\nstratum {'c' * 40}\n", "a kernel of another commit is seen")
+    whom(kernel, "people")
     rc, said = pack("--developer", build, out)  # which holds for one without an owner too
     say(rc == 0, f"a developer's is packed{'' if rc == 0 else ': ' + said}")
     if rc == 0:
@@ -122,7 +134,7 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
         say(same("kernel/thylacine.bin", "kernel/thylacine.bin") and same("ramfs.cpio", "ramfs.cpio"), "its kernel and ramfs are the build's")
         say(same("fixtures/pool.img", "fixtures/pool.img.baked-snapshot"), "its pool is the baked one, holes and all")
         say(bytes(got["disk.img"]) == fresh, "its disk is a new one")
-        say(sorted(os.listdir(out)) == ["data", "for", "manifest"], "and nothing else is there")
+        say(sorted(os.listdir(out)) == ["data", "for", "from", "manifest"], "and nothing else is there")
         say(os.path.getsize(os.path.join(out, "data")) < 8 * MIB, "what is empty is not packed")
         refused("a developer's image, asked about", "developer's", "--check", out)
         mark = os.path.join(out, "for")

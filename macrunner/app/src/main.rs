@@ -12,8 +12,11 @@ mod interop;
 mod keymap;
 mod private;
 mod record;
+mod saved;
+mod seal;
 mod stuck;
 mod surfaces;
+mod updates;
 mod view;
 mod vm;
 // The guest's own rule for a scale, compiled into the tests from its source, so that what the
@@ -29,8 +32,8 @@ use std::collections::VecDeque;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant, SystemTime};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
@@ -38,29 +41,30 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
-    NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
-    NSEventModifierFlags, NSEventType, NSMenu, NSMenuDidBeginTrackingNotification, NSMenuItem,
-    NSModalResponse, NSModalResponseAbort, NSModalResponseOK, NSOpenPanel, NSProgressIndicator,
-    NSResponder, NSTextField, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSMenu,
+    NSMenuDidBeginTrackingNotification, NSMenuItem, NSModalResponse, NSModalResponseAbort,
+    NSModalResponseOK, NSOpenPanel, NSProgressIndicator, NSResponder, NSTextField, NSWindow,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSActivityOptions, NSArray, NSNotification, NSNotificationCenter,
-    NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes,
-    NSSize, NSString, NSTimer,
+    ns_string, MainThreadMarker, NSActivityOptions, NSArray, NSDate, NSDateFormatter,
+    NSDateFormatterStyle, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
+    NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 
-use display::{Display, Qemu};
+use display::{Display, Memory, Qemu, QmpError, Told};
 use folders::Folders;
-use helper::Helper;
-use install::{Home, Template};
+use helper::{Ended, Helper};
+use install::{Home, Origin, Sum, Template};
 use interop::Share;
 use private::{Private, LINE};
 use record::{Logs, Record};
+use saved::{Belongs, Free, Keys, Loading, Mark, No, Place, Saving};
 use stuck::Stuck;
 use surfaces::Surfaces;
+use updates::Updates;
 use view::{GuestView, Options};
 use vm::{Guest, Machine};
 
@@ -117,12 +121,48 @@ struct Boot {
     line_dir: Option<Private>,
     // A person's own system, which no other app has while this one runs.
     home: Option<Arc<Home>>,
+    // Where the key of a machine that is put away is kept. None: a timed run that was not told.
+    keys: Option<Keys>,
+}
+
+impl Boot {
+    // Where the machine is put away when its window is closed, if it is a person's own.
+    fn place(&self) -> Option<Place> {
+        let (home, keys) = (self.home.as_ref()?, self.keys.clone()?);
+        Some(Place::new(&home.system(), keys))
+    }
+
+    // That nothing waits, for a machine that starts from the beginning. What does is gone then; a run that has
+    // no place for one leaves it alone.
+    fn free(&self) -> Result<Free, String> {
+        match (self.place(), &self.home) {
+            (Some(place), _) => place.throw_away(None).map_err(|e| cannot_throw_away(&e)),
+            (None, Some(home)) => {
+                let system = home.system();
+                Free::where_none_waits(&system).map_err(|e| format!("{}: {e}", system.display()))
+            }
+            (None, None) => Ok(Free::without_a_place()),
+        }
+    }
+
+    // What its memory belongs to: the helper that runs it, and its disks as they are now.
+    fn belongs(&self, helper: &str) -> Result<Belongs, String> {
+        let mark = |file: &Path| Mark::of(file).map_err(|e| format!("{}: {e}", file.display()));
+        Ok(Belongs {
+            helper: helper.into(),
+            mac: saved::mac()?,
+            machine: Sum::of(self.machine.kind().as_bytes()),
+            pool: mark(&self.machine.guest.pool)?,
+            disk: mark(&self.machine.guest.disk)?,
+        })
+    }
 }
 
 // A machine of this app's that is running. Dropped, it ends.
 struct Running {
     number: u64,
-    _helper: Helper,
+    helper: Helper,
+    build: Option<Result<String, String>>, // which helper that is, for a machine that has a place to be put away in
     said: Record,
     console: Record,
     _awake: Awake,
@@ -148,13 +188,82 @@ impl Drop for Awake {
     }
 }
 
-// How far a Quit has come.
+// How far a Quit has come, or the closing of the window, or a change to another system.
 #[derive(Clone, Copy, PartialEq)]
 enum Leaving {
     No,
+    // The window is closed, and the machine is being put away. A Quit may wait for that.
+    Saving { quit: bool },
     // The guest has been asked to shut down, and AppKit is told once it has.
     Asked,
+    // The same, and once it has the machine starts from another system.
+    Changing(To),
     Over,
+}
+impl Leaving {
+    fn waits(self) -> bool {
+        matches!(self, Leaving::Asked | Leaving::Changing(_))
+    }
+
+    // What comes next when the machine is gone that it was about.
+    fn then(self) -> Then {
+        match self {
+            Leaving::Asked | Leaving::Saving { quit: true } | Leaving::Over => Then::Ends,
+            Leaving::Changing(to) => Then::Changes(to),
+            Leaving::No | Leaving::Saving { quit: false } => Then::Asks,
+        }
+    }
+}
+#[derive(Debug, PartialEq)]
+enum Then {
+    Ends,        // the app does, and what there is to tell the next start tells
+    Changes(To), // another system's machine starts
+    Asks,        // the person says what is to be done
+}
+
+// What the closing of the window finds.
+struct Now {
+    leaving: bool, // a Quit or another system waits already, or another Close
+    update: bool, // another version takes this one's place then, and could not go on with what this one saves
+    reads: bool,  // the machine that was put away has not gone on yet
+    runs: bool,   // the machine does, and has a place to be put away in
+    asked: bool,  // a question is up
+    gl: bool,     // it draws by OpenGL, and QEMU has no way to write that down
+}
+// And what becomes of the machine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Closing {
+    Quit, // the guest is asked to shut down
+    Ask,  // the same, once the person knows that nothing is saved
+    StaysSaved,
+    InMemory,
+    ToDisk,
+}
+impl Now {
+    fn closing(&self) -> Closing {
+        if self.leaving {
+            Closing::Quit
+        } else if self.reads && !self.update {
+            Closing::StaysSaved
+        } else if !self.runs || self.asked {
+            Closing::Quit
+        } else if self.gl {
+            // The app does not end.
+            Closing::InMemory
+        } else if self.update {
+            Closing::Ask
+        } else {
+            Closing::ToDisk
+        }
+    }
+}
+
+// Another system of the person's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum To {
+    // One that is still to be made, from the guest this app carries.
+    New,
+    Kept(u32),
 }
 
 struct Ivars {
@@ -164,19 +273,35 @@ struct Ivars {
     first_run: Cell<Option<Template>>, // what the person's system is still to be made from
     running: RefCell<Option<Running>>,
     folders: Option<Folders>, // what the line to the Mac shares, if there is one
+    line: RefCell<Option<mpsc::Sender<()>>>, // let go of, it lets the line connect to the machine
     folder_menu: Retained<NSMenu>, // made anew at every change of them
+    system_menu: Retained<NSMenu>, // made anew when another system is started
     bar: OnceCell<Retained<NSMenu>>,
+    // What looks for newer versions of the app, in one that is given to people.
+    updates: OnceCell<Updates>,
     starts: Cell<u64>, // how many machines have been started; a machine's number
     sheet: RefCell<Option<Retained<NSAlert>>>, // the question that is asked now
     paused: Cell<bool>, // the machine is there and does not run: the Mac's disk is full
+    pause: RefCell<String>, // why, in QEMU's words
     went_on: Cell<Option<(u64, Instant)>>, // the machine that was last told to go on, and when
     leaving: Cell<Leaving>,
+    closed: Cell<bool>,              // the window is, and the app is still there
+    saving: RefCell<Option<Saving>>, // the machine's memory on its way to the disk
+    waiting: RefCell<Option<(Loading, UnixStream)>>, // and on its way back: for a machine that is not told yet
+    loading: RefCell<Option<Loading>>,               // for one that is reading it
+    anew: RefCell<Option<String>>, // why a machine that was put away does not go on, until the person is told
+    failed: RefCell<Option<String>>, // why the last try to have it go on ended, for the question about the next
     pressed: Cell<u64>, // where the guest's console was when its power button was pressed last
     looks: RefCell<Option<Retained<NSTimer>>>, // looks after a guest that was asked to shut down
+    no_machine: RefCell<(&'static str, String)>, // why there is none, as the person was told it
     answers: RefCell<VecDeque<String>>, // a test's: the buttons it presses, in order
+    choices: RefCell<VecDeque<String>>, // a test's: the menu items it chooses, one at each SIGUSR1
     opts: Options,
     activate: bool,
 }
+
+// What follows a button.
+type Follows = Box<dyn Fn(&Delegate)>;
 
 // How long what a machine said last may take to arrive once it has ended.
 const LAST_LINE: Duration = Duration::from_secs(1);
@@ -185,6 +310,10 @@ const AT_ONCE: Duration = Duration::from_secs(10);
 // How long a guest that was asked to shut down is waited for before the person is asked. It takes a second
 // or two; what it gives a program and its file server to end is longer than this, and seldom needed.
 const GUEST_LEAVES: Duration = Duration::from_secs(20);
+// The question about a machine that was put away and takes long to come back.
+const STILL_READ: &str = "Thylacine is still being read from the disk";
+// The question of a Close while a newer version waits for the app's end.
+const NOT_SAVED: &str = "Thylacine cannot be saved for its newer version";
 // A test's run ends with this when its machine ended first.
 const MACHINE_STOPPED: i32 = 3;
 // A test presses its button this many seconds after the question came up.
@@ -224,16 +353,20 @@ define_class!(
             }
         }
 
+        // A click on the app in the Dock. A machine that waits in memory goes on.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+            let closed = self.ivars().closed.get();
+            self.wake();
+            !closed
+        }
+
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _n: &NSNotification) {
             if let Some(v) = self.ivars().view.get() {
                 v.part();
-                // No machine of this app's outlives it, and QEMU is waited for so that what it
-                // has not written yet is written.
-                if let Some(run) = self.ivars().running.take() {
-                    v.halt_machine();
-                    drop(run);
-                }
+                // No machine of this app's outlives it.
+                self.end_machine();
             }
             if let Some(all) = &self.ivars().folders {
                 all.end();
@@ -247,25 +380,44 @@ define_class!(
         // to become of it, and need not wait until it is late.
         #[unsafe(method(quitAgain))]
         fn quit_again(&self) -> bool {
-            let waits = self.ivars().leaving.get() == Leaving::Asked;
-            if waits && self.has_a_person() {
-                self.guest_stays();
+            let saves = self.ivars().leaving.get() == Leaving::Saving { quit: true };
+            let waits = saves || self.ivars().leaving.get() == Leaving::Asked;
+            match self.has_a_person() {
+                true if saves => self.state_is_late(),
+                true if waits => {
+                    self.guest_stays();
+                }
+                _ => {}
             }
             waits
         }
     }
 
-    // The Folders menu. Its items have no target, so they come here at the end of the responders.
+    // The menus' items. They have no target, so they come here at the end of the responders.
     impl Delegate {
+        #[unsafe(method(closeWindow:))]
+        fn close_window(&self, _sender: Option<&AnyObject>) {
+            if let Some(window) = self.ivars().window.get() {
+                window.performClose(None);
+            }
+        }
+
         #[unsafe(method(shareFolder:))]
         fn share_folder(&self, _sender: Option<&AnyObject>) {
             self.choose_folder();
         }
 
-        // A folder is chosen in a sheet of the window, and the first run has none yet.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            item.action() != Some(sel!(shareFolder:)) || self.ivars().window.get().is_some()
+            match item.action() {
+                // A folder is chosen in a sheet of the window, and the first run has none yet.
+                Some(a) if a == sel!(shareFolder:) => self.open_window().is_some(),
+                Some(a) if a == sel!(closeWindow:) => {
+                    self.open_window().is_some_and(|w| w.attachedSheet().is_none())
+                }
+                Some(a) if a == sel!(newSystem:) || a == sel!(otherSystem:) => self.may_change(),
+                _ => true,
+            }
         }
 
         #[unsafe(method(toggleReadOnly:))]
@@ -276,6 +428,18 @@ define_class!(
         #[unsafe(method(stopSharing:))]
         fn stop_sharing(&self, item: &NSMenuItem) {
             self.with_folder(item, |all, s| all.stop(&s.name));
+        }
+
+        #[unsafe(method(newSystem:))]
+        fn new_system(&self, _sender: Option<&AnyObject>) {
+            self.offer(To::New);
+        }
+
+        #[unsafe(method(otherSystem:))]
+        fn other_system(&self, item: &NSMenuItem) {
+            if let Ok(n) = u32::try_from(item.tag()) {
+                self.offer(To::Kept(n));
+            }
         }
 
         // A menu that is open takes the key events, releases included, and the window stays key
@@ -322,11 +486,13 @@ define_class!(
             self.give_pointer_back();
         }
 
-        // The window stays until the machine has ended: the guest's last words are in it, and a
-        // question needs it.
+        // The machine is put away. Where it cannot be, closing the window is a Quit, and the window stays
+        // until the machine has ended: the guest's last words are in it, and a question needs it.
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self, _window: &NSWindow) -> bool {
-            NSApplication::sharedApplication(self.mtm()).terminate(None);
+            if !self.put_away() {
+                NSApplication::sharedApplication(self.mtm()).terminate(None);
+            }
             false
         }
     }
@@ -368,19 +534,24 @@ impl Delegate {
         // and fits as it is; at scale 1 it is 640x400 and the trusted screen is twice that.
         window.setContentMinSize(NSSize::new(640.0, 400.0));
         window.center();
+        // A machine that was put away is shown where it was, if the Mac's screen still has that place.
+        if let Some((loading, _)) = self.ivars().waiting.borrow().as_ref() {
+            if !loading.window().is_empty() {
+                window.setFrameFromString(&NSString::from_str(loading.window()));
+            }
+        }
         window.makeKeyAndOrderFront(None);
         // Before anything else is sent: a guest that has not started yet starts at this size,
         // and one of this app's own waits for it.
         view.tell_size();
-        if matches!(self.ivars().source, Source::Boot(_)) {
-            view.run_machine();
-        }
         self.appear();
         self.ivars().window.set(window).ok();
         self.ivars().view.set(view).ok();
+        self.begin();
         if let Some(all) = &self.ivars().folders {
             self.folders_changed(all.all_taken());
         }
+        self.fill_system_menu();
         // SAFETY: the delegate lives as long as the application, and the selector is its own.
         unsafe {
             NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
@@ -392,21 +563,42 @@ impl Delegate {
         }
     }
 
-    // The first run: the person's system is made, and a small window says how far it is.
+    // The first run: the person's system is made.
     fn install(&self, template: Template) {
-        let mtm = self.mtm();
-        let home = match &self.ivars().source {
+        self.make(
+            "Setting up Thylacine on this Mac. This happens once.",
+            move |home, told| home.install(&template, told),
+            |this, made| match made {
+                Ok(()) => this.open(),
+                Err(e) => this.could_not_start(e),
+            },
+        );
+    }
+
+    // The directory of a person's own systems, if the machine starts from one of them.
+    fn home(&self) -> Option<Arc<Home>> {
+        match &self.ivars().source {
             Source::Boot(boot) => boot.home.clone(),
             _ => None,
-        };
-        let home = home.expect("only a person's own system is made");
-        let (window, bar) = first_run_window(mtm);
+        }
+    }
+
+    // Make a system. A small window says how far it is, and `then` hears what became of it.
+    fn make(
+        &self,
+        what: &str,
+        how: impl FnOnce(&Home, &dyn Fn(u64, u64)) -> Result<(), String> + Send + 'static,
+        then: fn(&Delegate, &Result<(), String>),
+    ) {
+        let mtm = self.mtm();
+        let home = self.home().expect("only a person's own system is made");
+        let (window, bar) = progress_window(mtm, what);
         window.makeKeyAndOrderFront(None);
         self.appear();
         let this = Arc::new(MainThreadBound::new((self.retain(), window, bar), mtm));
         let make = move || {
             let last = Cell::new(0);
-            let made = home.install(&template, &|done, of| {
+            let made = how(&home, &|done, of| {
                 let part = done * 100 / of.max(1);
                 if last.replace(part) != part {
                     let this = this.clone();
@@ -421,10 +613,7 @@ impl Delegate {
                     let mtm = MainThreadMarker::new().expect("the main queue's thread");
                     let (this, window, _) = this.get(mtm);
                     window.close();
-                    match &made {
-                        Ok(()) => this.open(),
-                        Err(e) => this.could_not_start(e),
-                    }
+                    then(this, &made);
                 });
                 // By the run loop and not in the queue: an alert waits for a person, and the queue
                 // brings nothing, a signal neither, while a block of its own runs.
@@ -433,9 +622,162 @@ impl Delegate {
             });
         };
         std::thread::Builder::new()
-            .name("first run".into())
+            .name("make a system".into())
             .spawn(make)
-            .expect("a thread for the first run");
+            .expect("a thread for the making of a system");
+    }
+
+    // The system that runs, the one this version of the app would make, and those that are kept.
+    fn fill_system_menu(&self) {
+        let Some(home) = self.home() else { return };
+        let mtm = self.mtm();
+        let menu = &self.ivars().system_menu;
+        menu.removeAllItems();
+        let none = NSEventModifierFlags::empty();
+        let (runs, kept) = (home.origin(), home.beside());
+        // It cannot be chosen, only read: it has no action.
+        let this = NSMenuItem::new(mtm);
+        this.setTitle(&NSString::from_str(&format!("System of {}", told(&runs))));
+        menu.addItem(&this);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let mut all = kept.iter().map(|(_, origin)| origin).chain([&runs]);
+        if Template::in_bundle().is_ok_and(|t| all.all(|origin| origin.sum != t.sum)) {
+            menu.addItem(&item(
+                mtm,
+                "Start With This Version's System\u{2026}",
+                sel!(newSystem:),
+                "",
+                none,
+            ));
+        }
+        for (n, origin) in &kept {
+            let title = format!("Change to the System of {}\u{2026}", told(origin));
+            let it = item(mtm, &title, sel!(otherSystem:), "", none);
+            it.setTag(*n as isize);
+            menu.addItem(&it);
+        }
+    }
+
+    // Whether the person may be asked about another system now: the machine runs or has stopped, and no
+    // other question is up but the one about that.
+    fn may_change(&self) -> bool {
+        let iv = self.ivars();
+        let Some(window) = self.open_window().filter(|_| iv.loading.borrow().is_none()) else {
+            return false;
+        };
+        let runs = iv.running.borrow().is_some();
+        iv.leaving.get() == Leaving::No
+            && match runs {
+                true => !iv.paused.get() && window.attachedSheet().is_none(),
+                false => iv.sheet.borrow().is_some(),
+            }
+    }
+
+    fn offer(&self, to: To) {
+        let Some(home) = self.home().filter(|_| self.may_change()) else {
+            return;
+        };
+        let first = match self.ivars().running.borrow().is_some() {
+            true => "Thylacine shuts down first, as it does when you quit. ",
+            false => "",
+        };
+        let stays =
+            "The system you have now stays on this Mac as it is, with everything in it. You can \
+             change back to it in the System menu.";
+        // What would refuse the change is found out before a guest is shut down for it.
+        let cannot = "Thylacine cannot change the system";
+        let (what, why, yes) = match to {
+            To::New => {
+                let template = Template::in_bundle();
+                let mb = match template.and_then(|t| home.room(&t).map(|()| t.total)) {
+                    Ok(total) => total.div_ceil(1_000_000),
+                    Err(why) => return self.tell(cannot, &why),
+                };
+                (
+                    "Start with the system of this version?".to_string(),
+                    format!(
+                        "{first}{stays}\n\nThe new system is empty, asks for a name and a passphrase, and takes \
+                         {mb} MB of this Mac's disk. A folder that you share is in both, so files can go \
+                         across through one."
+                    ),
+                    "Start New System",
+                )
+            }
+            To::Kept(n) => {
+                let kept = home.beside().into_iter().find(|(k, _)| *k == n);
+                let Some((_, origin)) = kept else { return };
+                if let Err(why) = home.whole(n) {
+                    return self.tell(cannot, &why);
+                }
+                (
+                    format!("Change to the system of {}?", told(&origin)),
+                    format!("{first}{stays}"),
+                    "Change",
+                )
+            }
+        };
+        self.ask(
+            &what,
+            &why,
+            (yes, move |this: &Delegate| this.change(to)),
+            ("Cancel", Delegate::ask_about_none),
+        );
+    }
+
+    // Another system, once the guest that runs has shut down.
+    fn change(&self, to: To) {
+        let iv = self.ivars();
+        // It may have stopped, or be paused, since the question came up.
+        if iv.running.borrow().is_none() {
+            return self.change_now(to);
+        }
+        iv.leaving.set(Leaving::Changing(to));
+        self.ask_to_shut_down();
+    }
+
+    // The machine is not there any more.
+    fn change_now(&self, to: To) {
+        let iv = self.ivars();
+        iv.leaving.set(Leaving::Changing(to));
+        if let Some(timer) = iv.looks.take() {
+            timer.invalidate();
+        }
+        self.take_back();
+        match to {
+            To::Kept(n) => {
+                let home = self.home().expect("the systems that are kept are in it");
+                self.changed(&home.take(n));
+            }
+            To::New => self.make(
+                "Setting up the new system.",
+                |home, told| {
+                    let n = home.add(&Template::in_bundle()?, told)?;
+                    home.take(n)
+                },
+                Delegate::changed,
+            ),
+        }
+    }
+
+    fn changed(&self, done: &Result<(), String>) {
+        let iv = self.ivars();
+        iv.leaving.set(Leaving::No);
+        if let Some(window) = iv.window.get() {
+            window.setTitle(&NSString::from_str(view::TITLE));
+            window.makeKeyAndOrderFront(None);
+        }
+        self.fill_system_menu();
+        match done {
+            Ok(()) => {
+                eprintln!("thylacine-mac: another system starts");
+                self.restart();
+            }
+            Err(why) => {
+                eprintln!("thylacine-mac: the system is not changed: {why}");
+                let why = format!("{why}\n\nThe system you had is as it was.");
+                self.none_runs("Thylacine could not change the system", &why);
+            }
+        }
     }
 
     fn choose_folder(&self) {
@@ -538,11 +880,35 @@ impl Delegate {
         let app = NSApplication::sharedApplication(mtm);
         let bar = self.ivars().bar.get_or_init(|| {
             let bar = menu(mtm);
+            // A test's run, which ends by itself or has keys of its own, neither looks for one nor leaves
+            // Sparkle's settings behind.
+            let a_tests = match &self.ivars().source {
+                Source::Boot(boot) => matches!(boot.keys, Some(Keys::In(_))),
+                _ => false,
+            };
+            let stays = self.has_a_person() && self.ivars().opts.exit_after.is_none() && !a_tests;
+            let updates = stays.then(|| {
+                let this = self.retain();
+                Updates::start(mtm, Box::new(move || this.update_changed()))
+            });
+            let updates = updates.flatten();
+            if let Some(updates) = updates {
+                if let Some(first) = bar.itemAtIndex(0).and_then(|top| top.submenu()) {
+                    first.insertItem_atIndex(&updates.item(mtm), 0);
+                    first.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), 1);
+                }
+                self.ivars().updates.set(updates).ok();
+            }
             if self.ivars().folders.is_some() {
                 self.fill_folder_menu();
                 let top = NSMenuItem::new(mtm);
                 top.setSubmenu(Some(&self.ivars().folder_menu));
                 bar.insertItem_atIndex(&top, 1);
+            }
+            if self.home().is_some() {
+                let top = NSMenuItem::new(mtm);
+                top.setSubmenu(Some(&self.ivars().system_menu));
+                bar.insertItem_atIndex(&top, bar.numberOfItems() - 1);
             }
             bar
         });
@@ -557,12 +923,24 @@ impl Delegate {
     fn could_not_start(&self, why: &str) -> ! {
         eprintln!("thylacine-mac: {why}");
         self.tidy();
-        if self.has_a_person() {
+        while self.has_a_person() {
             // Said by an app that may have no window yet, and nothing in the Dock.
             self.appear();
             let alert = alert(self.mtm(), "Thylacine could not start", why);
             alert.addButtonWithTitle(&NSString::from_str("Quit"));
-            alert.runModal();
+            // A version that never starts is brought up to date from here or not at all: nothing else takes a
+            // click while this is up.
+            let updates = self.ivars().updates.get();
+            if updates.is_some() {
+                alert.addButtonWithTitle(&NSString::from_str("Check for Updates\u{2026}"));
+            }
+            if let Some(title) = self.ivars().answers.borrow_mut().pop_front() {
+                press(&alert, &title);
+            }
+            match (alert.runModal() - NSAlertFirstButtonReturn, updates) {
+                (1, Some(updates)) => updates.look(self.mtm()),
+                _ => break,
+            }
         }
         std::process::exit(1)
     }
@@ -591,6 +969,19 @@ impl Delegate {
         let iv = self.ivars();
         let number = iv.starts.get() + 1;
         iv.starts.set(number);
+        // Before the helper runs: an app that is brought up to date meanwhile has another one.
+        let mut build = boot.place().map(|_| helper::build());
+        let waiting = match (boot.place(), &mut build) {
+            (Some(place), Some(build)) => self.waits(boot, &place, build)?,
+            _ => boot.free().map(|_| None)?,
+        };
+        if let Some(Err(why)) = &build {
+            eprintln!("thylacine-mac: which helper this is: {why}");
+        }
+        let mut argv = boot.machine.argv();
+        if waiting.is_some() {
+            argv.extend(["-incoming", "defer"].map(String::from));
+        }
 
         let pair = || UnixStream::pair().map_err(|e| format!("a socket for the machine: {e}"));
         let (display, its_display) = pair()?;
@@ -617,7 +1008,7 @@ impl Delegate {
             });
         });
         let helper = Helper::start(
-            &boot.machine.argv(),
+            &argv,
             &[
                 ("display", its_display.into()),
                 ("monitor", its_monitor.into()),
@@ -646,9 +1037,11 @@ impl Delegate {
         guests.came_up();
         said.came_up();
         iv.paused.set(false);
+        iv.waiting.replace(waiting);
         iv.running.replace(Some(Running {
             number,
-            _helper: helper,
+            helper,
+            build,
             said,
             console: guests,
             _awake: Awake::new(),
@@ -656,10 +1049,537 @@ impl Delegate {
         Ok(shown)
     }
 
+    // The machine that was put away when the window was closed, if there is one and it can go on. One
+    // that never can is thrown away: the guest starts anew, and changes the disk that it belongs to. One that
+    // the Mac does not give out now is asked about, and nothing starts before the answer.
+    fn waits(
+        &self,
+        boot: &Boot,
+        place: &Place,
+        helper: &mut Result<String, String>,
+    ) -> Result<Option<(Loading, UnixStream)>, String> {
+        let anew = &self.ivars().anew;
+        let mut failed = self.ivars().failed.take();
+        loop {
+            let found = match place.waits() {
+                Ok(true) => match failed.take() {
+                    Some(why) => Err(No::Now(why)),
+                    None => helper
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|helper| boot.belongs(helper))
+                        .map_err(No::Now)
+                        .and_then(|now| place.load(&now)),
+                },
+                Ok(false) => {
+                    if anew.borrow().is_none() {
+                        anew.replace(place.lost().inspect(|why| {
+                            eprintln!("thylacine-mac: no machine waits that was put away: {why}")
+                        }));
+                    }
+                    return Ok(None);
+                }
+                Err(e) => Err(No::Now(e.to_string())),
+            };
+            match found {
+                Ok(it) => return Ok(Some(it)),
+                Err(No::Never(why)) => self.throw_away(place, Some(&why))?,
+                Err(No::Now(why)) if self.starts_all_the_same(&why)? => {
+                    self.throw_away(place, None)?
+                }
+                // Everything is looked at again.
+                Err(No::Now(_)) if helper.is_err() => *helper = helper::build(),
+                Err(No::Now(_)) => {}
+            }
+        }
+    }
+
+    // What the window's closing saved cannot be read now. Whether the person wants to go on without it: if
+    // not, it is tried again.
+    fn starts_all_the_same(&self, why: &str) -> Result<bool, String> {
+        eprintln!("thylacine-mac: the machine that was put away cannot be read now: {why}");
+        if !self.has_a_person() {
+            return Err(format!(
+                "What was saved when the window was closed cannot be read now: {why}"
+            ));
+        }
+        self.appear();
+        let what = "Thylacine cannot go on from where it was now";
+        let alert = alert(
+            self.mtm(),
+            what,
+            &format!(
+                "It was saved as it was when you closed its window, and it cannot be read now: {why}.\n\nIt stays saved if you try again or quit. If you start from the beginning, your files are \
+                 there as they were last written to the disk, and what was open and not saved is lost."
+            ),
+        );
+        for title in ["Try Again", "Quit", "Start From the Beginning"] {
+            alert.addButtonWithTitle(&NSString::from_str(title));
+        }
+        eprintln!("thylacine-mac: the person is asked: {what}");
+        if let Some(title) = self.ivars().answers.borrow_mut().pop_front() {
+            press(&alert, &title);
+        }
+        match alert.runModal() - NSAlertFirstButtonReturn {
+            0 => Ok(false),
+            2 => Ok(true),
+            _ => {
+                self.quit();
+                Err("Thylacine was told to quit.".into())
+            }
+        }
+    }
+
+    // `why` is told the person once the guest runs, in this run of the app or the next.
+    fn throw_away(&self, place: &Place, why: Option<&str>) -> Result<(), String> {
+        if let Some(why) = why {
+            eprintln!("thylacine-mac: the machine that was put away cannot go on: {why}");
+            self.ivars().anew.replace(Some(why.into()));
+        }
+        match place.throw_away(why) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(cannot_throw_away(&e)),
+        }
+    }
+
+    // The machine runs from here on. One that was put away gets its memory first.
+    fn begin(&self) {
+        let iv = self.ivars();
+        let (Some(view), Source::Boot(boot)) = (iv.view.get(), &iv.source) else {
+            return;
+        };
+        if let Some((loading, way)) = iv.waiting.take() {
+            iv.loading.replace(Some(loading));
+            eprintln!("thylacine-mac: the machine that was put away is read");
+            let told = self.hears(Delegate::taken_out);
+            view.take_out(Memory { way, told });
+            return self.wait_for_memory();
+        }
+        // Nothing waits, by now. It is seen to once more, for the guest changes the disks from here on.
+        let free = match boot.free() {
+            Ok(free) => free,
+            Err(why) => {
+                self.end_machine();
+                return self.none_runs("Thylacine could not start", &why);
+            }
+        };
+        iv.line.take();
+        view.run_machine(free);
+        let Some(place) = boot.place() else { return };
+        place.forget_old_keys();
+        if let (true, Some(why)) = (self.has_a_person(), iv.anew.take()) {
+            self.tell(
+                "Thylacine started from the beginning",
+                &format!(
+                    "It was saved as it was when you closed its window, and could not go on from there: {why}.\n\n\
+                     Your files are there as they were last written to the disk. What was open and not saved is lost."
+                ),
+            );
+            place.told();
+        }
+    }
+
+    // What is said on the input's thread of the memory of the machine that is there now, on this one.
+    fn hears(&self, then: fn(&Delegate, u64, Result<(), QmpError>)) -> Told {
+        let number = self.ivars().starts.get();
+        let this = MainThreadBound::new(self.retain(), self.mtm());
+        Box::new(move |done| {
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                then(this.get(mtm), number, done);
+            });
+        })
+    }
+
+    // The machine has the memory of the one that was put away, or QEMU says why not.
+    fn taken_out(&self, number: u64, done: Result<(), QmpError>) {
+        let iv = self.ivars();
+        if self.number() != Some(number) {
+            return;
+        }
+        let (Some(loading), Some(view)) = (iv.loading.take(), iv.view.get()) else {
+            return;
+        };
+        // The question of one that takes long, and the look at it.
+        if self.asks(STILL_READ) {
+            self.take_back();
+        }
+        if let Some(timer) = iv.looks.take() {
+            timer.invalidate();
+        }
+        let used = match done {
+            Ok(()) => loading.used(),
+            Err(why) => {
+                // It lets go of the other end, if it has not yet.
+                self.end_machine();
+                Err(loading.failed(why.refused()))
+            }
+        };
+        match used {
+            Ok((n, free)) => {
+                eprintln!(
+                    "thylacine-mac: the machine that was put away goes on: {} MB",
+                    n / 1_000_000
+                );
+                iv.line.take();
+                view.run_machine(free);
+                self.forget_old_keys();
+                // A Quit that came before it could hear one.
+                if iv.leaving.get().waits() {
+                    self.press_power();
+                }
+            }
+            Err(why) => self.not_taken(why),
+        }
+    }
+
+    // The machine that was to go on does not. If what was put away is as good as before, the person is asked as
+    // when it could not be read at all, and a Quit that waits has its answer.
+    fn not_taken(&self, why: No) {
+        // Whatever is asked now is about the machine that was read.
+        self.take_back();
+        let why = match why {
+            No::Never(why) => return self.starts_anew(Some(&why)),
+            No::Now(why) => why,
+        };
+        let iv = self.ivars();
+        self.end_machine();
+        match iv.leaving.get().then() {
+            Then::Ends => self.leave(),
+            Then::Changes(to) => self.change_now(to),
+            Then::Asks => {
+                iv.failed.replace(Some(why));
+                self.restart()
+            }
+        }
+    }
+
+    fn forget_old_keys(&self) {
+        if let Source::Boot(boot) = &self.ivars().source {
+            if let Some(place) = boot.place() {
+                place.forget_old_keys();
+            }
+        }
+    }
+
+    // The machine that was put away does not go on. The guest starts on the disk that it left, as after a
+    // power cut. `why` is told, unless the person wants it so.
+    fn starts_anew(&self, why: Option<&str>) {
+        let iv = self.ivars();
+        self.end_machine();
+        let Source::Boot(boot) = &iv.source else {
+            return;
+        };
+        let gone = boot.place().map_or(Ok(()), |p| self.throw_away(&p, why));
+        match (iv.leaving.get().then(), gone) {
+            (Then::Ends, _) => self.leave(),
+            (_, Err(e)) => {
+                iv.leaving.set(Leaving::No);
+                self.none_runs("Thylacine could not start", &e)
+            }
+            (Then::Changes(to), _) => self.change_now(to),
+            (Then::Asks, _) => self.restart(),
+        }
+    }
+
+    fn wait_for_memory(&self) {
+        let this = self.retain();
+        let late = RcBlock::new(move |_: NonNull<NSTimer>| this.memory_is_late());
+        self.look_in(GUEST_LEAVES.as_secs_f64(), false, &late);
+    }
+
+    // A machine is taken out in a second or two. One that never comes to an end would be there again at
+    // each start.
+    fn memory_is_late(&self) {
+        if self.ivars().loading.borrow().is_none() {
+            return;
+        }
+        eprintln!("thylacine-mac: the machine that was put away is not read yet");
+        if !self.has_a_person() {
+            self.ivars().loading.take();
+            return self.not_taken(No::Now("it was not read to its end".into()));
+        }
+        self.ask(
+            STILL_READ,
+            "It was saved as it was when you closed its window. If you start from the beginning, your files are \
+             there as they were last written to the disk, and what was open and not saved is lost.",
+            ("Keep Waiting", Delegate::wait_for_memory),
+            ("Start From the Beginning", |this: &Delegate| {
+                if this.ivars().loading.take().is_some() {
+                    this.starts_anew(None);
+                }
+            }),
+        );
+    }
+
+    // The window is closed: what the machine has in memory goes to the disk, and the app ends. A machine
+    // that draws by OpenGL cannot be put away so, and waits in this Mac's memory. False: there is none
+    // that can wait, or another version of the app would find it.
+    fn put_away(&self) -> bool {
+        let iv = self.ivars();
+        let (Some(view), Some(window), Source::Boot(boot)) =
+            (iv.view.get(), self.open_window(), &iv.source)
+        else {
+            return false;
+        };
+        let known = iv.running.borrow().as_ref().and_then(|r| r.build.clone());
+        let now = Now {
+            leaving: iv.leaving.get() != Leaving::No,
+            update: self.waits_for_update(),
+            reads: iv.loading.borrow().is_some(),
+            runs: known.is_some() && !iv.paused.get(),
+            asked: window.attachedSheet().is_some(),
+            gl: boot.machine.gl,
+        };
+        let closing = now.closing();
+        match closing {
+            Closing::Quit => return false,
+            Closing::Ask => return self.ask_for_update(),
+            Closing::StaysSaved => {
+                eprintln!("thylacine-mac: the machine that was put away stays so");
+                iv.loading.take();
+                self.end_machine();
+                return false;
+            }
+            Closing::InMemory | Closing::ToDisk => {}
+        }
+        // What the guest holds, and a captured pointer.
+        view.part();
+        if closing == Closing::InMemory {
+            eprintln!("thylacine-mac: the window is closed: the machine waits in memory");
+            view.stop_machine();
+            iv.closed.set(true);
+            window.close();
+            return true;
+        }
+        let (Some(place), Some(known)) = (boot.place(), known) else {
+            return false;
+        };
+        if let Err(why) = known {
+            self.stays_open(&why);
+            return true;
+        }
+        eprintln!("thylacine-mac: the window is closed: the machine is put away");
+        match place.save() {
+            Ok((mut saving, way)) => {
+                let over = saving.over();
+                iv.saving.replace(Some(saving));
+                iv.leaving.set(Leaving::Saving { quit: false });
+                iv.closed.set(true);
+                window.close();
+                let hears = self.hears(Delegate::is_out);
+                let told = Box::new(move |done: Result<(), QmpError>| {
+                    // The machine stands still, and so may the input's thread. This one has to answer a
+                    // person while a slow disk takes the last of it.
+                    if let (Ok(()), Some(over)) = (&done, over) {
+                        over.recv().ok();
+                    }
+                    hears(done);
+                });
+                view.put_away(Memory { way, told });
+                self.wait_for_state();
+            }
+            Err(e) => self.stays_open(&e.to_string()),
+        }
+        true
+    }
+
+    fn waits_for_update(&self) -> bool {
+        self.ivars().updates.get().is_some_and(Updates::wait)
+    }
+
+    // Another version waits for the app's end now, or does not any more. A question that says otherwise goes.
+    fn update_changed(&self) {
+        if self.asks(NOT_SAVED) && !self.waits_for_update() {
+            self.take_back();
+        } else if self.asks(STILL_READ) && self.ivars().leaving.get().waits() {
+            self.take_back();
+            self.guest_stays();
+        }
+    }
+
+    // The window is closed while another version waits for the app's end. That one could not go on from here, and
+    // whoever closes the window counts on it. False: nobody is there to ask.
+    fn ask_for_update(&self) -> bool {
+        if !self.has_a_person() {
+            return false;
+        }
+        self.ask(
+            NOT_SAVED,
+            "A newer version takes this one's place as soon as this one ends, and it starts the system from the \
+             beginning. So Thylacine shuts down instead of being saved, and what is open and not saved is lost.",
+            ("Shut Down", Delegate::quit),
+            ("Cancel", |_: &Delegate| {}),
+        );
+        true
+    }
+
+    // The machine's memory is out, or QEMU says why not, and runs it on.
+    fn is_out(&self, number: u64, done: Result<(), QmpError>) {
+        let iv = self.ivars();
+        let (Some(view), Source::Boot(boot)) = (iv.view.get(), &iv.source) else {
+            return;
+        };
+        // The end of its process comes too (`machine_ended`), and it is told there.
+        if self.number() != Some(number) || done.as_ref().is_err_and(QmpError::is_gone) {
+            return;
+        }
+        let build = iv.running.borrow().as_ref().and_then(|r| r.build.clone());
+        let (Some(mut saving), Some(Ok(build))) = (iv.saving.take(), build) else {
+            return;
+        };
+        let window = self.place_of_window();
+        let out = done.is_ok();
+        // One that has come since the window was closed: Sparkle goes on with what it does.
+        let update = self.waits_for_update();
+        let whole = done.map_err(|e| e.to_string()).and_then(|()| {
+            if update {
+                return Err("a newer version waits, which could not go on with it".into());
+            }
+            let now = boot.belongs(&build)?;
+            saving.whole(&now, &window).map_err(|e| e.to_string())
+        });
+        if let Err(why) = whole {
+            let (files, free) = saving.give_up();
+            // QEMU was done with it, and the disk was not.
+            if out {
+                view.run_machine(free);
+            }
+            self.forget_old_keys();
+            return self.stays_open(&files.unwrap_or(why));
+        }
+        let Some(ended) = self.end_machine() else {
+            return;
+        };
+        match saving.keep(ended, boot.belongs(&build)) {
+            Ok(n) => {
+                eprintln!(
+                    "thylacine-mac: the machine is put away: {} MB",
+                    n / 1_000_000
+                );
+                self.leave();
+            }
+            Err(why) => self.is_lost(&why),
+        }
+    }
+
+    // The machine was to be put away, and is gone with what it had in memory. The reason is on the disk: with a
+    // Quit that waits, the next start tells of it.
+    fn is_lost(&self, why: &str) {
+        let iv = self.ivars();
+        eprintln!("thylacine-mac: the machine could not be put away, and is gone: {why}");
+        self.window_back();
+        if iv.leaving.get().then() == Then::Ends {
+            return self.leave();
+        }
+        iv.leaving.set(Leaving::No);
+        self.none_runs("Thylacine could not be saved", why);
+        self.told();
+    }
+
+    // The person knows of the machine that was put away, or was to be, and is not there.
+    fn told(&self) {
+        if let Source::Boot(boot) = &self.ivars().source {
+            if let Some(place) = boot.place() {
+                place.told();
+            }
+        }
+    }
+
+    // The machine could not be put away, and runs on.
+    fn stays_open(&self, why: &str) {
+        let iv = self.ivars();
+        eprintln!("thylacine-mac: the machine is not put away: {why}");
+        let quit = iv.leaving.replace(Leaving::No) == (Leaving::Saving { quit: true });
+        if let Some(timer) = iv.looks.take() {
+            timer.invalidate();
+        }
+        self.window_back();
+        if quit {
+            // It is the Quit that waits now, and there is a guest to ask unless its disk is full.
+            iv.leaving.set(Leaving::Asked);
+            return match iv.paused.get() {
+                true => self.leave(),
+                false => {
+                    self.take_back();
+                    self.ask_to_shut_down()
+                }
+            };
+        }
+        // A disk that is full is asked about now.
+        if iv.paused.get() {
+            return self.ask_about_pause();
+        }
+        if self.waits_for_update() && self.ask_for_update() {
+            return;
+        }
+        self.tell(
+            "Thylacine could not be saved",
+            &format!(
+                "Closing the window saves Thylacine as it is, for the next time. That did not work: {why}.\n\n\
+                 It is still running, as you left it. If you quit, it shuts down."
+            ),
+        );
+    }
+
+    // The window is there again, if it was closed.
+    fn window_back(&self) {
+        if self.ivars().closed.replace(false) {
+            if let Some(window) = self.ivars().window.get() {
+                window.makeKeyAndOrderFront(None);
+            }
+        }
+    }
+
+    // The same, and with it a machine that waits in memory.
+    fn wake(&self) {
+        let iv = self.ivars();
+        if !iv.closed.get() || iv.leaving.get() != Leaving::No {
+            return;
+        }
+        self.window_back();
+        if let Some(view) = iv.view.get() {
+            eprintln!("thylacine-mac: the machine that waited in memory goes on");
+            view.continue_machine();
+        }
+    }
+
+    fn open_window(&self) -> Option<&Retained<NSWindow>> {
+        let iv = self.ivars();
+        iv.window.get().filter(|_| !iv.closed.get())
+    }
+
+    // Where the window is, in AppKit's own words. One that fills the screen says nothing of where it
+    // would be without.
+    fn place_of_window(&self) -> String {
+        let window = self.ivars().window.get();
+        window
+            .filter(|w| !w.styleMask().contains(NSWindowStyleMask::FullScreen))
+            .map(|w| w.stringWithSavedFrame().to_string())
+            .unwrap_or_default()
+    }
+
+    // The machine that is there now.
+    fn number(&self) -> Option<u64> {
+        self.ivars().running.borrow().as_ref().map(|r| r.number)
+    }
+
+    // The machine ends, if there is one, as if its power were cut. QEMU is waited for, so that what it
+    // has not written yet is written.
+    fn end_machine(&self) -> Option<Ended> {
+        let iv = self.ivars();
+        let (run, view) = (iv.running.take()?, iv.view.get()?);
+        view.halt_machine();
+        Some(run.helper.end())
+    }
+
     // A signal that ends a program: a Quit, and the second one does not wait for the guest any more. A
     // timed run leaves its picture and its figures, as at its deadline.
     fn asked_to_quit(&self) {
-        if self.ivars().leaving.get() == Leaving::Asked {
+        if matches!(
+            self.ivars().leaving.get(),
+            Leaving::Asked | Leaving::Saving { quit: true }
+        ) {
             eprintln!("thylacine-mac: told to end again: the machine's power is cut");
             return self.leave();
         }
@@ -679,19 +1599,43 @@ impl Delegate {
         let Some(view) = iv.view.get() else {
             return false;
         };
-        let runs = iv.running.borrow().is_some() && !iv.paused.get();
-        if iv.leaving.get() == Leaving::Over || !runs || view.overdue() {
+        let there = iv.running.borrow().is_some();
+        if iv.leaving.get() == Leaving::Over || !there || view.overdue() {
             return false;
         }
+        // One that is being put away has its state on the disk in a moment, and the Quit has its end. That it
+        // may have stopped for a full disk as well is asked about when it cannot be put away.
+        if let Leaving::Saving { .. } = iv.leaving.get() {
+            iv.leaving.set(Leaving::Saving { quit: true });
+            return true;
+        }
+        if iv.paused.get() {
+            return false;
+        }
+        self.wake();
+        // Whether to go on without what is being read is no question any more.
+        if iv.loading.borrow().is_some() {
+            self.take_back();
+        }
+        // One that shuts down for another system does it for the Quit now, and the system stays.
+        let asked = iv.leaving.replace(Leaving::Asked).waits();
+        if !asked {
+            self.ask_to_shut_down();
+        }
+        true
+    }
+
+    fn ask_to_shut_down(&self) {
+        let iv = self.ivars();
         // The keys of the Quit itself, which the guest saw go down, and a captured pointer.
-        view.part();
+        if let Some(view) = iv.view.get() {
+            view.part();
+        }
         eprintln!("thylacine-mac: the guest is asked to shut down");
         if let Some(window) = iv.window.get() {
             window.setTitle(&NSString::from_str(view::LEAVING_TITLE));
         }
-        iv.leaving.set(Leaving::Asked);
         self.press_power();
-        true
     }
 
     // A guest that is shutting down takes no notice of another press. One that has said what the next press
@@ -711,22 +1655,68 @@ impl Delegate {
         let (this, since) = (self.retain(), Instant::now());
         let look = RcBlock::new(move |timer: NonNull<NSTimer>| {
             let late = since.elapsed() >= GUEST_LEAVES;
-            if this.ivars().leaving.get() != Leaving::Asked
+            if !this.ivars().leaving.get().waits()
                 || ((late || this.stuck().is_some()) && this.guest_stays())
             {
                 // SAFETY: the timer that fires, on the thread of its run loop.
                 unsafe { timer.as_ref() }.invalidate();
             }
         });
+        self.look_in(1.0, true, &look);
+    }
+
+    // `look` is run in so many seconds, or after each so many. Nothing else is looked after then.
+    fn look_in(
+        &self,
+        seconds: f64,
+        again: bool,
+        look: &RcBlock<dyn Fn(NonNull<NSTimer>) + 'static>,
+    ) {
         // SAFETY: the block runs on this thread, whose run loop the timer is added to. All its common modes:
         // a run loop that waits for the answer to a Quit is in one of its own.
         let timer = unsafe {
-            let timer = NSTimer::timerWithTimeInterval_repeats_block(1.0, true, &look);
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(seconds, again, look);
             NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
             timer
         };
         if let Some(before) = self.ivars().looks.replace(Some(timer)) {
             before.invalidate();
+        }
+    }
+
+    // A machine is put away in a second or two. One that is not has a disk that does not write, or a
+    // QEMU that does not answer.
+    fn wait_for_state(&self) {
+        let this = self.retain();
+        let late = RcBlock::new(move |_: NonNull<NSTimer>| this.state_is_late());
+        self.look_in(GUEST_LEAVES.as_secs_f64(), false, &late);
+    }
+
+    fn state_is_late(&self) {
+        let iv = self.ivars();
+        if !matches!(iv.leaving.get(), Leaving::Saving { .. }) || iv.sheet.borrow().is_some() {
+            return;
+        }
+        eprintln!("thylacine-mac: the machine is not put away yet");
+        if !self.has_a_person() {
+            return self.cut_power();
+        }
+        self.window_back();
+        self.ask(
+            "Thylacine is still being saved",
+            "If its power is cut now, what its programs have not saved is lost.",
+            ("Keep Waiting", Delegate::wait_for_state),
+            ("Power Off", |this: &Delegate| {
+                this.told();
+                this.cut_power()
+            }),
+        );
+        // The state may be there before the answer is, and the app ends then. AppKit refuses that while
+        // a sheet is up, unless the sheet says otherwise.
+        if let Some(asked) = iv.sheet.borrow().as_ref() {
+            asked
+                .window()
+                .setPreventsApplicationTerminationWhenModal(false);
         }
     }
 
@@ -758,14 +1748,26 @@ impl Delegate {
             ),
         }
         if !person {
-            eprintln!("thylacine-mac: the machine's power is cut");
-            self.leave();
+            self.cut_power();
             return true;
         }
-        let cut = |this: &Delegate| {
-            eprintln!("thylacine-mac: the machine's power is cut");
-            this.leave()
-        };
+        let cut = Delegate::cut_power;
+        if self.ivars().loading.borrow().is_some() {
+            let then = match self.waits_for_update() {
+                true => {
+                    "If you quit now, a newer version of Thylacine takes this one's place, and cannot go on from \
+                     there: it starts the system from the beginning, and what was open and not saved is lost."
+                }
+                false => "If you quit now, it stays saved.",
+            };
+            self.ask(
+                STILL_READ,
+                &format!("It was saved as it was when you closed its window. {then}"),
+                ("Keep Waiting", Delegate::wait_for_guest),
+                ("Quit", cut),
+            );
+            return true;
+        }
         match stuck {
             Some(s) => self.ask(
                 "Thylacine could not shut down",
@@ -783,10 +1785,29 @@ impl Delegate {
         true
     }
 
-    // The Quit that waits has its answer: the app ends, and with it a machine that is there still.
+    // The guest is not waited for any more.
+    fn cut_power(&self) {
+        let iv = self.ivars();
+        eprintln!("thylacine-mac: the machine's power is cut");
+        let Leaving::Changing(to) = iv.leaving.get() else {
+            return self.leave();
+        };
+        self.end_machine();
+        self.change_now(to);
+    }
+
+    // The app ends, and with it a machine that is there still. A Quit that waits has its answer.
     fn leave(&self) {
-        if self.ivars().leaving.replace(Leaving::Over) == Leaving::Asked {
-            NSApplication::sharedApplication(self.mtm()).replyToApplicationShouldTerminate(true);
+        let app = NSApplication::sharedApplication(self.mtm());
+        match self.ivars().leaving.replace(Leaving::Over) {
+            Leaving::Asked | Leaving::Saving { quit: true } => {
+                app.replyToApplicationShouldTerminate(true)
+            }
+            Leaving::Saving { quit: false } => {
+                self.take_back();
+                app.terminate(None)
+            }
+            _ => {}
         }
     }
 
@@ -802,33 +1823,69 @@ impl Delegate {
     fn machine_ended(&self, number: u64) {
         let iv = self.ivars();
         // Of one that never came up, or that was ended here, there is nothing more to tell.
-        if iv.running.borrow().as_ref().map(|r| r.number) != Some(number) {
+        if self.number() != Some(number) {
             return;
         }
         let Some(run) = iv.running.take() else { return };
+        if let Some(loading) = iv.loading.take() {
+            return self.not_taken(loading.failed(None));
+        }
         let why = iv.view.get().and_then(|v| v.why_ended());
+        let (saving, then) = (iv.saving.take(), iv.leaving.get().then());
         if why.as_deref() == Some("guest-shutdown") {
             eprintln!("thylacine-mac: the guest powered off");
-            return self.quit();
+            // It was on its way down when the window was closed.
+            saving.map(Saving::give_up);
+            return match then {
+                Then::Changes(to) => self.change_now(to),
+                Then::Ends => self.leave(),
+                Then::Asks => {
+                    iv.leaving.set(Leaving::No);
+                    self.quit()
+                }
+            };
         }
         let why = stop_reason(why.as_deref(), run.said.last_words(LAST_LINE));
-        if iv.leaving.get() == Leaving::Asked {
-            eprintln!("thylacine-mac: the machine stopped before its guest had shut down: {why}");
-            return self.leave();
+        if let Some(saving) = saving {
+            saving.gone("the program that runs it ended before all of it was on the disk");
+            return self.is_lost(&why);
         }
-        self.stopped(&why);
+        if then == Then::Asks {
+            return self.stopped(&why);
+        }
+        eprintln!("thylacine-mac: the machine stopped before its guest had shut down: {why}");
+        match then {
+            Then::Changes(to) => self.change_now(to),
+            _ => self.leave(),
+        }
     }
 
     // The machine is not there any more and nobody asked for that. The window keeps the last picture.
     fn stopped(&self, why: &str) {
         eprintln!("thylacine-mac: the machine stopped: {why}");
+        self.none_runs("Thylacine stopped", why);
+    }
+
+    // There is no machine, and the person is asked what is to be done.
+    fn none_runs(&self, what: &'static str, why: &str) {
         if !self.has_a_person() {
             self.tidy();
             std::process::exit(MACHINE_STOPPED);
         }
+        self.window_back();
+        self.ivars().no_machine.replace((what, why.to_string()));
+        self.ask_about_none();
+    }
+
+    // The same question again, if another one took its place. With a machine there is none.
+    fn ask_about_none(&self) {
+        if self.ivars().running.borrow().is_some() {
+            return;
+        }
+        let (what, why) = self.ivars().no_machine.borrow().clone();
         self.ask(
-            "Thylacine stopped",
-            why,
+            what,
+            &why,
             ("Restart", Delegate::restart),
             ("Quit", Delegate::quit),
         );
@@ -837,33 +1894,47 @@ impl Delegate {
     // QEMU could not write to an image: the Mac's disk is full. The machine is there and does not run,
     // and the guest knows nothing of it. Told to run, it makes the same write again.
     fn machine_paused(&self, number: u64, why: &str) {
-        if self.ivars().running.borrow().as_ref().map(|r| r.number) != Some(number) {
+        if self.number() != Some(number) {
             return;
         }
         self.ivars().paused.set(true);
-        let went_on = self.ivars().went_on.get();
-        let again = went_on.is_some_and(|(n, at)| n == number && at.elapsed() < AT_ONCE);
-        let still = if again { "still " } else { "" };
+        let still = if self.paused_again() { "still " } else { "" };
         eprintln!("thylacine-mac: the machine is {still}paused: {why}");
-        if !self.has_a_person() {
-            return;
+        self.ivars().pause.replace(why.into());
+        // One that is being put away goes to the disk or comes back, and is asked about then.
+        if !matches!(self.ivars().leaving.get(), Leaving::Saving { .. }) {
+            self.ask_about_pause();
         }
+    }
+
+    // Whether it was told to go on a moment ago, which did not help.
+    fn paused_again(&self) -> bool {
+        let went_on = self.ivars().went_on.get();
+        went_on.is_some_and(|(n, at)| Some(n) == self.number() && at.elapsed() < AT_ONCE)
+    }
+
+    fn ask_about_pause(&self) {
+        let (true, Some(number)) = (self.has_a_person(), self.number()) else {
+            return;
+        };
+        self.window_back();
         // A disk that found out at a flush that it had no room is one QEMU does not try again.
-        let what = if again {
+        let what = if self.paused_again() {
             "If there is room by now, Thylacine cannot go on from here: quit and open it again. What \
              it wrote last may not be there then."
         } else {
             "Make room on the Mac's disk, and Thylacine goes on from where it was."
         };
+        let why = self.ivars().pause.borrow().clone();
         let why = format!("The Mac could not write to Thylacine's disk ({why}). {what}");
         let go_on = move |this: &Delegate| {
             let iv = this.ivars();
             iv.went_on.set(Some((number, Instant::now())));
             iv.paused.set(false);
             if let Some(view) = iv.view.get() {
-                view.run_machine();
+                view.continue_machine();
             }
-            if iv.leaving.get() == Leaving::Asked {
+            if iv.leaving.get().waits() {
                 this.wait_for_guest();
             }
         };
@@ -875,8 +1946,7 @@ impl Delegate {
         );
     }
 
-    // Ask something in a sheet on the window. It has two answers, and what follows each. A question that
-    // is up already is taken back.
+    // Ask something in a sheet on the window. It has two answers, and what follows each.
     fn ask(
         &self,
         what: &str,
@@ -884,27 +1954,47 @@ impl Delegate {
         first: (&str, impl Fn(&Delegate) + 'static),
         second: (&str, impl Fn(&Delegate) + 'static),
     ) {
+        eprintln!("thylacine-mac: the person is asked: {what}");
+        self.sheet(
+            what,
+            why,
+            vec![
+                (first.0, Box::new(first.1) as Follows),
+                (second.0, Box::new(second.1)),
+            ],
+        );
+    }
+
+    // Tell the person something, if there is one, in the same way.
+    fn tell(&self, what: &str, why: &str) {
+        if self.has_a_person() {
+            eprintln!("thylacine-mac: the person is told: {what}");
+            self.sheet(what, why, vec![("OK", Box::new(Delegate::ask_about_none))]);
+        }
+    }
+
+    // A sheet with its buttons, and what follows each. One that is up already is taken back.
+    fn sheet(&self, what: &str, why: &str, buttons: Vec<(&str, Follows)>) {
         let iv = self.ivars();
         let Some(window) = iv.window.get() else {
             return;
         };
         // Nothing takes them now, and a captured pointer would be held over the question.
         self.let_go();
-        if let Some(asked) = iv.sheet.take() {
-            window.endSheet_returnCode(&asked.window(), NSModalResponseAbort);
-        }
+        self.take_back();
         let alert = alert(self.mtm(), what, why);
-        alert.addButtonWithTitle(&NSString::from_str(first.0));
-        alert.addButtonWithTitle(&NSString::from_str(second.0));
-        let (this, first, second) = (self.retain(), first.1, second.1);
+        let mut then = Vec::new();
+        for (title, follows) in buttons {
+            alert.addButtonWithTitle(&NSString::from_str(title));
+            then.push(follows);
+        }
+        let this = self.retain();
         let answer = RcBlock::new(move |button: NSModalResponse| {
             // Any other is no person's answer: this one was taken back.
-            if button == NSAlertFirstButtonReturn {
+            let which = usize::try_from(button - NSAlertFirstButtonReturn).ok();
+            if let Some(follows) = which.and_then(|n| then.get(n)) {
                 this.ivars().sheet.take();
-                first(&this);
-            } else if button == NSAlertSecondButtonReturn {
-                this.ivars().sheet.take();
-                second(&this);
+                follows(&this);
             }
         });
         alert.beginSheetModalForWindow_completionHandler(window, Some(&answer));
@@ -914,7 +2004,53 @@ impl Delegate {
         iv.sheet.replace(Some(alert));
     }
 
+    // Whether that is the question that is up.
+    fn asks(&self, what: &str) -> bool {
+        let sheet = self.ivars().sheet.borrow();
+        sheet
+            .as_ref()
+            .is_some_and(|asked| asked.messageText().to_string() == what)
+    }
+
+    // The question that is up goes without an answer.
+    fn take_back(&self) {
+        let iv = self.ivars();
+        if let (Some(window), Some(asked)) = (iv.window.get(), iv.sheet.take()) {
+            window.endSheet_returnCode(&asked.window(), NSModalResponseAbort);
+        }
+    }
+
+    // A test's choice of a menu's item, as a person's reaches it, by how its title begins.
+    fn choose_next(&self) {
+        let Some(title) = self.ivars().choices.borrow_mut().pop_front() else {
+            return eprintln!("thylacine-mac: SIGUSR1: there is no --choose left");
+        };
+        let bar = self.ivars().bar.get();
+        let menus = bar.iter().flat_map(|bar| bar.itemArray().to_vec());
+        for menu in menus.filter_map(|top| top.submenu()) {
+            menu.update();
+            for (i, it) in menu.itemArray().iter().enumerate() {
+                if it.title().to_string().starts_with(&title) && it.isEnabled() {
+                    return menu.performActionForItemAtIndex(i as isize);
+                }
+            }
+        }
+        eprintln!("thylacine-mac: --choose: no item {title} can be chosen now");
+    }
+
+    // By the run loop and not in the queue: it may ask something, and the queue brings nothing, a signal
+    // neither, while a block of its own runs.
     fn restart(&self) {
+        let this = MainThreadBound::new(self.retain(), self.mtm());
+        let start = RcBlock::new(move || {
+            let mtm = MainThreadMarker::new().expect("the main thread's run loop");
+            this.get(mtm).start_again();
+        });
+        // SAFETY: this is the main thread already.
+        unsafe { NSRunLoop::currentRunLoop().performBlock(&start) };
+    }
+
+    fn start_again(&self) {
         let (Some(view), Source::Boot(boot)) = (self.ivars().view.get(), &self.ivars().source)
         else {
             return;
@@ -922,7 +2058,7 @@ impl Delegate {
         match self.start(boot) {
             Ok(display) => {
                 view.show(display);
-                view.run_machine();
+                self.begin();
             }
             Err(e) => {
                 // Asked again once the sheet that was just answered has gone.
@@ -957,8 +2093,26 @@ impl Delegate {
     }
 }
 
+// When a system was made and by which version, as a person reads it.
+fn told(origin: &Origin) -> String {
+    let since = origin.made.duration_since(SystemTime::UNIX_EPOCH);
+    let date = NSDate::dateWithTimeIntervalSince1970(since.unwrap_or_default().as_secs_f64());
+    let date = NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+        &date,
+        NSDateFormatterStyle::MediumStyle,
+        NSDateFormatterStyle::ShortStyle,
+    );
+    match origin.app.as_str() {
+        "" => date.to_string(),
+        app => format!("{date} (version {app})"),
+    }
+}
+
 // A line of text over a bar that goes from 0 to 100.
-fn first_run_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<NSProgressIndicator>) {
+fn progress_window(
+    mtm: MainThreadMarker,
+    what: &str,
+) -> (Retained<NSWindow>, Retained<NSProgressIndicator>) {
     let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
     // SAFETY: released-when-closed is turned off below, as a window outside a controller needs.
     let window = unsafe {
@@ -972,10 +2126,7 @@ fn first_run_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<NSPr
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(view::TITLE));
-    let text = NSTextField::labelWithString(
-        &NSString::from_str("Setting up Thylacine on this Mac. This happens once."),
-        mtm,
-    );
+    let text = NSTextField::labelWithString(&NSString::from_str(what), mtm);
     text.setFrame(rect(20.0, 56.0, 380.0, 20.0));
     let bar = NSProgressIndicator::initWithFrame(
         NSProgressIndicator::alloc(mtm),
@@ -1024,6 +2175,13 @@ fn alert(mtm: MainThreadMarker, what: &str, why: &str) -> Retained<NSAlert> {
     alert.setMessageText(&NSString::from_str(what));
     alert.setInformativeText(&NSString::from_str(why));
     alert
+}
+
+fn cannot_throw_away(e: &std::io::Error) -> String {
+    format!(
+        "What was saved when its window was closed does not go on, and it cannot be deleted: {e}. Thylacine does \
+         not run beside it."
+    )
 }
 
 // What a person is told of a machine that ended: QEMU's word for the reason if it had one, and the
@@ -1099,13 +2257,23 @@ fn menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     };
     add(
         "Thylacine",
-        &[item(
-            mtm,
-            "Quit Thylacine",
-            sel!(terminate:),
-            "q",
-            NSEventModifierFlags::Command,
-        )],
+        &[
+            // With no shortcut: Command-W is the guest's.
+            item(
+                mtm,
+                "Close Window",
+                sel!(closeWindow:),
+                "",
+                NSEventModifierFlags::empty(),
+            ),
+            item(
+                mtm,
+                "Quit Thylacine",
+                sel!(terminate:),
+                "q",
+                NSEventModifierFlags::Command,
+            ),
+        ],
     );
     // The view answers the second: it is the window's first responder.
     add(
@@ -1132,7 +2300,7 @@ fn menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
 
 const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build directory> | --attach <qmp socket>]
   a machine of its own: [--cpus <n>] [--memory <MiB>] [--silent] [--gl] [--logs <directory>] [--boot-word <word>]...
-    [--print-machine] [--answer <button>]...
+    [--print-machine] [--answer <button>]... [--choose <menu item>]... [--state-keys <directory>]
   the window: [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--scripted-input]
     [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>]
   the line to the Mac: [--mac-line <socket>] [--share <name>=<path>[:ro]]... [--line-log <path>]
@@ -1140,14 +2308,15 @@ const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build di
 
 // The signals that ask a program to end: kill's, a terminal's Control-C, and a terminal that closes.
 // Each ends the app as Quit does: the guest shuts down and nothing of the app's is left behind. The
-// second one cuts the machine's power. They are blocked before there is a second thread, so that each
-// one is born with them blocked and the one thread that waits for them gets them.
+// second one cuts the machine's power. SIGUSR1 is a test's, which chooses a menu's item by it. They are
+// blocked before there is a second thread, so that each one is born with them blocked and the one thread
+// that waits for them gets them.
 fn block_ends() -> libc::sigset_t {
     // SAFETY: a set of this function's own, made empty before anything is added.
     unsafe {
         let mut set = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGUSR1] {
             libc::sigaddset(&mut set, signal);
         }
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
@@ -1168,7 +2337,10 @@ fn quit_on(ends: libc::sigset_t, delegate: Retained<Delegate>) {
                 DispatchQueue::main().exec_async(move || {
                     let quit = RcBlock::new(move || {
                         let mtm = MainThreadMarker::new().expect("the main queue's thread");
-                        this.get(mtm).asked_to_quit();
+                        match which {
+                            libc::SIGUSR1 => this.get(mtm).choose_next(),
+                            _ => this.get(mtm).asked_to_quit(),
+                        }
                     });
                     // By the run loop and not in the queue: a Quit waits for the guest in here, and the
                     // queue, which tells of the machine's end, brings nothing while a block of its own runs.
@@ -1223,6 +2395,8 @@ fn main() {
     let mut logs: Option<PathBuf> = None;
     let mut print_machine = false;
     let mut answers = VecDeque::new();
+    let mut choices = VecDeque::new();
+    let mut state_keys: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -1244,7 +2418,8 @@ fn main() {
                 }
                 i += 1;
             }
-            option @ ("--cpus" | "--memory" | "--boot-word" | "--logs" | "--answer") => {
+            option @ ("--cpus" | "--memory" | "--boot-word" | "--logs" | "--answer"
+            | "--choose" | "--state-keys") => {
                 let given = args.get(i + 1);
                 match (option, given) {
                     // The kernel brings up no more (DTB_MAX_CPUS).
@@ -1253,6 +2428,8 @@ fn main() {
                     ("--boot-word", Some(w)) => words.push(w.clone()),
                     ("--logs", Some(d)) => logs = Some(PathBuf::from(d)),
                     ("--answer", Some(button)) => answers.push_back(button.clone()),
+                    ("--choose", Some(title)) => choices.push_back(title.clone()),
+                    ("--state-keys", Some(d)) => state_keys = Some(PathBuf::from(d)),
                     _ => fail(format!("{option} takes a value")),
                 }
                 boot_option = Some(option);
@@ -1428,12 +2605,19 @@ fn main() {
                 }
                 return;
             }
+            // A test touches nobody's keychain: a timed run says where its keys go, or has none.
+            let keys = match (state_keys, opts.exit_after) {
+                (Some(dir), _) => Some(Keys::In(dir)),
+                (None, None) => Some(Keys::Keychain),
+                (None, Some(_)) => None,
+            };
             Some(Boot {
                 machine,
                 log_dir,
                 logs: OnceCell::new(),
                 line_dir,
                 home,
+                keys,
             })
         }
         None => {
@@ -1442,6 +2626,13 @@ fn main() {
             }
             None
         }
+    };
+    let (begins, from) = match boot {
+        Some(_) => {
+            let (begins, from) = mpsc::channel();
+            (Some(begins), Some(from))
+        }
+        None => (None, None),
     };
     let line = match (mac_line, &folders) {
         (Some(socket), Some(all)) => {
@@ -1463,6 +2654,7 @@ fn main() {
                     socket,
                     shares: all.shares(),
                     once: line_once,
+                    from,
                 },
                 pasteboard,
                 log,
@@ -1515,17 +2707,29 @@ fn main() {
             source,
             first_run: Cell::new(first_run),
             folders,
+            line: RefCell::new(begins),
             folder_menu: NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Folders")),
+            system_menu: NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("System")),
             bar: OnceCell::new(),
+            updates: OnceCell::new(),
             running: RefCell::new(None),
             starts: Cell::new(0),
             sheet: RefCell::new(None),
             paused: Cell::new(false),
+            pause: RefCell::default(),
             went_on: Cell::new(None),
             leaving: Cell::new(Leaving::No),
+            closed: Cell::new(false),
+            saving: RefCell::new(None),
+            waiting: RefCell::new(None),
+            loading: RefCell::new(None),
+            anew: RefCell::new(None),
+            failed: RefCell::new(None),
             pressed: Cell::new(0),
             looks: RefCell::new(None),
+            no_machine: RefCell::new(("", String::new())),
             answers: RefCell::new(answers),
+            choices: RefCell::new(choices),
             opts,
             activate,
         });
@@ -1534,4 +2738,83 @@ fn main() {
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     quit_on(ends, delegate.clone());
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn what_becomes_of_the_machine_when_its_window_is_closed() {
+        let first = |leaving, update, reads, runs, asked, gl| {
+            let now = Now {
+                leaving,
+                update,
+                reads,
+                runs,
+                asked,
+                gl,
+            };
+            now.closing()
+        };
+        let (no, yes) = (false, true);
+        let now = |leaving, reads, runs, asked, gl| first(leaving, no, reads, runs, asked, gl);
+        assert_eq!(now(no, no, yes, no, no), Closing::ToDisk);
+        assert_eq!(now(no, no, yes, no, yes), Closing::InMemory);
+        // What is on the disk stays whole, whatever the machine that reads it does.
+        for (runs, asked, gl) in [(no, no, no), (yes, no, no), (yes, yes, no), (yes, no, yes)] {
+            assert_eq!(now(no, yes, runs, asked, gl), Closing::StaysSaved);
+        }
+        // One that does not run has something to say first, and so has a question that is up.
+        for gl in [no, yes] {
+            assert_eq!(now(no, no, no, no, gl), Closing::Quit);
+            assert_eq!(now(no, no, yes, yes, gl), Closing::Quit);
+        }
+        // A Quit that waits is not made a Close, also while the machine is read: its guest shuts down.
+        for (reads, gl) in [(no, no), (no, yes), (yes, no), (yes, yes)] {
+            assert_eq!(now(yes, reads, yes, no, gl), Closing::Quit);
+            assert_eq!(first(yes, yes, reads, yes, no, gl), Closing::Quit);
+        }
+        // Nothing is saved for a version that could not go on with it, nor stays so without a word.
+        for reads in [no, yes] {
+            assert_eq!(first(no, yes, reads, yes, no, no), Closing::Ask);
+            assert_eq!(first(no, yes, reads, yes, yes, no), Closing::Quit);
+        }
+        assert_eq!(first(no, yes, no, yes, no, yes), Closing::InMemory);
+    }
+
+    // The app ends only for a Quit. For anybody else there is something to answer or to start.
+    #[test]
+    fn what_becomes_of_the_app_when_its_machine_is_gone() {
+        for quit in [Leaving::Asked, Leaving::Saving { quit: true }] {
+            assert_eq!(quit.then(), Then::Ends);
+        }
+        assert_eq!(Leaving::Over.then(), Then::Ends);
+        for to in [To::New, To::Kept(3)] {
+            assert_eq!(Leaving::Changing(to).then(), Then::Changes(to));
+        }
+        for stays in [Leaving::No, Leaving::Saving { quit: false }] {
+            assert_eq!(stays.then(), Then::Asks);
+        }
+    }
+
+    // Only QEMU's own word says anything against what was put away.
+    #[test]
+    fn what_becomes_of_a_state_is_not_said_by_a_qemu_that_is_gone() {
+        let refused = QmpError::Refused("no such device".into());
+        assert!(!refused.is_gone());
+        assert_eq!(refused.refused().as_deref(), Some("no such device"));
+        for (kind, gone) in [
+            (ErrorKind::UnexpectedEof, true),
+            (ErrorKind::BrokenPipe, true),
+            (ErrorKind::ConnectionReset, true),
+            (ErrorKind::TimedOut, false),
+            (ErrorKind::WouldBlock, false),
+        ] {
+            let e = QmpError::Io(kind.into());
+            assert_eq!(e.is_gone(), gone, "{kind}");
+            assert_eq!(e.refused(), None, "{kind}");
+        }
+    }
 }
