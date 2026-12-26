@@ -1,6 +1,6 @@
-From 14bb29228966e133a95155f38b253bbcb1a39556 Mon Sep 17 00:00:00 2001
+From 18d9bd4d4d34dee6fc28eb511ae1709610542139 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 06:07:33 +0100
+Date: Sat, 26 Dec 2026 06:13:20 +0100
 Subject: [PATCH 09/12] thylacine: B-5 the port's options and its platform
  files
 
@@ -22,20 +22,20 @@ can be looked at before there is a device.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
- Source/WTF/wtf/PlatformThylacine.cmake |  40 +++++++++
+ Source/WTF/wtf/PlatformThylacine.cmake |  47 ++++++++++
  Source/WTF/wtf/PlatformUse.h           |   2 +-
  Source/cmake/OptionsThylacine.cmake    | 114 +++++++++++++++++++++++++
  Source/cmake/WebKitCommon.cmake        |   1 +
- 4 files changed, 156 insertions(+), 1 deletion(-)
+ 4 files changed, 163 insertions(+), 1 deletion(-)
  create mode 100644 Source/WTF/wtf/PlatformThylacine.cmake
  create mode 100644 Source/cmake/OptionsThylacine.cmake
 
 diff --git a/Source/WTF/wtf/PlatformThylacine.cmake b/Source/WTF/wtf/PlatformThylacine.cmake
 new file mode 100644
-index 0000000000..df49bbd64f
+index 0000000000..18cf27c5a5
 --- /dev/null
 +++ b/Source/WTF/wtf/PlatformThylacine.cmake
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,47 @@
 +list(APPEND WTF_SOURCES
 +    generic/MainThreadGeneric.cpp
 +    generic/MemoryFootprintGeneric.cpp
@@ -70,6 +70,13 @@ index 0000000000..df49bbd64f
 +    )
 +    list(APPEND WTF_PUBLIC_HEADERS
 +        thylacine/HyphaCalls.h
++    )
++elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    list(APPEND WTF_SOURCES
++        linux/HighPriorityThreads.cpp
++    )
++    list(APPEND WTF_PUBLIC_HEADERS
++        linux/HighPriorityThreads.h
 +    )
 +endif ()
 +

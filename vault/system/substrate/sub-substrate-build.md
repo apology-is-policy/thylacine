@@ -923,7 +923,7 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
   program of another port or over another C library. No engine staged is a ledger line,
   not an error.
 
-`WEBKIT_CMAKE_ARGS` hands cmake one more argument (a compiler cache), and
+`WEBKIT_CMAKE_ARGS` hands cmake further arguments (a compiler cache), and
 `WEBKIT_KEEP_GOING` lets ninja go on after an error, to count them all. bake-verify adds
 `PAGEPAINT` and `PAGETEST`. The device gate is `tools/interactive/ls-webkit.exp`
 ([[sub-webkit]]).

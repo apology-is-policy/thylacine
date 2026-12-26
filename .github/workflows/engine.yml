@@ -122,8 +122,8 @@ jobs:
         run: '"$RUNNER_TEMP/step" engine tools/forage.sh engine'
       - name: the engine
         run: |
-          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=6G WEBKIT_KEEP_GOING=1 WEBKIT_CMAKE_ARGS='-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache'; ccache -z > /dev/null
-          r=0; "$RUNNER_TEMP/step" webkit timeout 270m tools/build.sh webkit || r=$?; ccache -s | head -n 12; cp build/pouch/webkit/build.log "$RUNNER_TEMP/build.out" 2>/dev/null || true
+          export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime CCACHE_MAXSIZE=6G WEBKIT_KEEP_GOING=1 WEBKIT_CMAKE_ARGS='-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache'; ccache -z > /dev/null
+          r=0; "$RUNNER_TEMP/step" webkit timeout 270m tools/build.sh webkit || r=$?; ccache -sv | head -n 40; cp build/pouch/webkit/build.log "$RUNNER_TEMP/build.out" 2>/dev/null || true
           [ $r = 0 ] || { python3 .b5/errs.py "$RUNNER_TEMP/build.out"; exit $r; }
           "$LLVM_PREFIX/bin/llvm-nm" build/pouch/webkit/bin/pagepaint | sort > build/webkit/pagepaint.symbols; tar -C build/webkit -I 'zstd -12 -T4' -cf "$RUNNER_TEMP/stage.tar.zst" stage pagepaint.symbols; ls -la build/webkit/stage "$RUNNER_TEMP/stage.tar.zst"; cat build/webkit/stage/pagepaint.made-of
       - uses: actions/upload-artifact@v4

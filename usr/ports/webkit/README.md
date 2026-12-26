@@ -25,7 +25,7 @@ already built. The pins live in
 |---|---|
 | Upstream | https://github.com/WebKit/WebKit.git |
 | Pin | tag `webkitgtk-2.54.6` = `57bd049a46a7b7259b5c6af5acc9d4ac8322b752` (2026-12-23) |
-| Checkout | `~/projects/webkit-thylacine` (branch `thylacine`), sparse cone: `Source/JavaScriptCore Source/WTF Source/bmalloc Source/cmake Tools/Scripts PerformanceTests/SunSpider/tests/sunspider-1.0.2 Source/WebCore/platform/unix Source/WebKit/Platform/IPC` |
+| Checkout | `~/projects/webkit-thylacine` (branch `thylacine`), sparse cone: the directories that the key `sparse` of `[source.webkit]` names; `tools/forage.sh engine` adds those of `whole` |
 | ICU | 78.3, `icu4c-78.3-sources.tgz`, sha256 `3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0` |
 
 Recreate the checkout by hand (what `tools/forage.sh webkit` does):
@@ -34,8 +34,7 @@ Recreate the checkout by hand (what `tools/forage.sh webkit` does):
 git clone --filter=blob:none --no-checkout --depth 1 --branch webkitgtk-2.54.6 \
     https://github.com/WebKit/WebKit.git ~/projects/webkit-thylacine
 cd ~/projects/webkit-thylacine && git sparse-checkout init --cone
-git sparse-checkout set Source/JavaScriptCore Source/WTF Source/bmalloc Source/cmake Tools/Scripts PerformanceTests/SunSpider/tests/sunspider-1.0.2 \
-    Source/WebCore/platform/unix Source/WebKit/Platform/IPC
+git sparse-checkout set $(sed -n 's/^sparse *= *"\(.*\)"/\1/p' /path/to/thylacine/tools/build-manifest.toml)   # [source.webkit]
 git checkout webkitgtk-2.54.6 && git checkout -b thylacine
 git am /path/to/thylacine/usr/ports/webkit/patches/*.patch
 ```

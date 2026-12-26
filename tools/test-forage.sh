@@ -79,6 +79,13 @@ for pin in "source.webkit commit" "cache.icu4c sha256" "cache.icu4c file"; do
     fi
 done
 assert_grep "$(manifest_sections source.)" "source.webkit" "A10 enum: source. includes webkit"
+# The cone holds every path of the series that is in the tree: a patch that brings a directory
+# of its own is refused by every forage otherwise, and by nothing before that.
+wk_cone="$(manifest_get source.webkit sparse)"
+wk_out="$(outside_cone "$wk_cone" "$REPO_ROOT"/usr/ports/webkit/patches/*.patch)"
+if [[ -n "$wk_cone" && -z "$wk_out" ]]; then ok "A10 cone: holds the whole WebKit series"; else bad "A10 cone: ${wk_out:-no cone}"; fi
+wk_out="$(outside_cone "${wk_cone% *}" "$REPO_ROOT"/usr/ports/webkit/patches/*.patch)"
+if [[ -n "$wk_out" ]]; then ok "A10 cone: one directory fewer is seen ($wk_out)"; else bad "A10 cone: one directory fewer goes unseen"; fi
 # The engine's own headers' pin, and that `engine` gathers all that build_webkit asks for.
 for key in sha256 file; do
     pval="$(manifest_get cache.libglvnd "$key")"

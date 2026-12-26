@@ -569,6 +569,9 @@ under `thylacine/`.
   memory and sends rectangles, `BackingStoreSkia` keeps them in the client's process, and `WKPagePaint` draws them
   into the caller's pixels, the page's background where nothing was painted. No `PlatformDisplay` exists. EGL and
   GLES are archives to link against: the EGL has no display, a GLES function aborts with its name.
+- *A page's process that was taken over.* `isUpdateOfThisView` drops an update whose view is not of the size that this process gave
+  last, whose scale it never gave, or that lists more rectangles than an honest process sends. The area to scroll is cut to the view.
+  Upstream has assertions there, which a release build does not make, and would end the client or fill its memory.
 - *Input* is WebKit's own events (`NativeWebMouseEvent`, `NativeWebWheelEvent`, `NativeWebKeyboardEvent` wrap them).
 - *Processes.* `ProcessLauncher::launchProcess` spawns through `posix_spawn`, with the child's end of the channel as
   descriptor 3. `endChild` kills and then waits on a thread of its own: until then the number names nobody else. A child that
@@ -780,7 +783,7 @@ B-2e2's kernel sync. B-2e3 also fixed the `ref.cast` that dropped its null
 check with no fault handler and the exit stubs that crashed on a full pool
 (both OPEN-BUGS 2026-10-13).
 
-B-5 leaves for the hardening (B-7): the page's process keeps the connection to corvus over which it got `CAP_JIT`
+B-5 leaves for the confined processes of B-6: the page's process keeps the connection to corvus over which it got `CAP_JIT`
 (`thyla_acquire_cap_jit` leaves it open), and it can open whatever its user can.
 
 ## Caveats
