@@ -394,12 +394,32 @@ pub enum Input {
     // Not sent: from here on the pointer is captured, or is not.
     Capture(bool),
     Size(UiInfo),
-    Run,  // a machine that was started stopped runs from here
-    PowerButton, // of the machine: the guest hears it and shuts down, if it can
-    Halt, // the machine ends here, as if its power were cut
+    Run,             // a machine that was started stopped runs from here
+    PowerButton,     // of the machine: the guest hears it and shuts down, if it can
+    Halt,            // the machine ends here, as if its power were cut
+    Stop,            // the machine stands still until a Run
+    PutAway(Memory), // the machine stops, and what it has in memory goes out; if it cannot, it runs on
+    TakeOut(Memory), // a machine that has not run yet gets what another one put away
     Runs, // not sent: the machine runs again, whoever told it to
     Sync, // not sent: answered once everything before it has been
     Gone, // not sent: QEMU has ended, and what its monitor still holds is read
+}
+
+/// A machine's memory on its way: the other end of what QEMU writes to or reads from, and who is told
+/// when QEMU is done with it, on the input's thread.
+pub struct Memory {
+    pub way: UnixStream,
+    pub told: Box<dyn FnOnce(Result<(), String>) + Send>,
+}
+impl std::fmt::Debug for Memory {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Memory({:?})", self.way)
+    }
+}
+impl PartialEq for Memory {
+    fn eq(&self, other: &Memory) -> bool {
+        self.way.as_raw_fd() == other.way.as_raw_fd()
+    }
 }
 
 struct State {
@@ -903,6 +923,50 @@ impl Monitor {
     }
 }
 
+// How long between two questions to QEMU about how far it is.
+const HOW_FAR: Duration = Duration::from_millis(20);
+// Faster than any memory: QEMU's own limit is there for a network, and other machines on it.
+const NO_LIMIT: u64 = 1 << 40;
+
+impl Monitor {
+    // A migration, which is what QEMU calls it when a machine's memory goes to a descriptor or comes
+    // from one. `way` is closed here, so that its other end hears when QEMU has let go of it.
+    fn migrate(&mut self, command: &str, more: &str, way: UnixStream) -> Result<(), QmpError> {
+        self.cmd(
+            r#"{"execute":"getfd","arguments":{"fdname":"state"}}"#,
+            Some(way.as_raw_fd()),
+            None,
+        )?;
+        drop(way);
+        let begun = self.cmd(
+            &format!(r#"{{"execute":"{command}","arguments":{{"uri":"fd:state"{more}}}}}"#),
+            None,
+            None,
+        );
+        if let Err(QmpError::Refused(_)) = &begun {
+            // It may have been refused before the descriptor was taken: the monitor would hold that for
+            // good, and whoever has the other end would wait for ever. If it was taken, there is none
+            // by that name, which is as well.
+            let close = r#"{"execute":"closefd","arguments":{"fdname":"state"}}"#;
+            if let Err(QmpError::Io(e)) = self.cmd(close, None, None) {
+                return Err(QmpError::Io(e));
+            }
+        }
+        begun?;
+        loop {
+            let how = self.ask(r#"{"execute":"query-migrate"}"#, None, None)?;
+            match member(&how, "status") {
+                Some("completed") => return Ok(()),
+                Some("failed" | "cancelled") => {
+                    let why = member(&how, "error-desc").unwrap_or("QEMU gives no reason");
+                    return Err(QmpError::Refused(why.into()));
+                }
+                _ => std::thread::sleep(HOW_FAR),
+            }
+        }
+    }
+}
+
 // A tablet's axis runs from 0 to this whatever the screen's size (QEMU's INPUT_EVENT_ABS_MAX).
 const AXIS_MAX: u64 = 0x7fff;
 // The display device the pointer's events are addressed to. A tablet bound to it (`display=gpu0`
@@ -1185,6 +1249,62 @@ impl Hands {
         self.on(device, at, (if up { 3 } else { 4 }, true))
     }
 
+    // Everything the guest holds is let go of first: it would hold it still when it is taken out, and
+    // nobody would be there to let go. A machine that has stopped for a reason of its own takes no
+    // release, and is not put away.
+    fn put_away(&mut self, way: UnixStream) -> Result<(), QmpError> {
+        for b in 0..BUTTONS.len() {
+            let owed = |o: &Owed| matches!(o, Owed::Button(o, _) if *o == b);
+            if self.down[b].is_some() && !self.owed.iter().any(owed) {
+                self.owed.push(Owed::Button(b, self.last));
+            }
+        }
+        for &k in &self.keys {
+            if !self
+                .owed
+                .iter()
+                .any(|o| matches!(o, Owed::Key(o) if *o == k))
+            {
+                self.owed.push(Owed::Key(k));
+            }
+        }
+        self.settle()?;
+        self.monitor.cmd(r#"{"execute":"stop"}"#, None, None)?;
+        let fast = format!(
+            r#"{{"execute":"migrate-set-parameters","arguments":{{"max-bandwidth":{NO_LIMIT}}}}}"#
+        );
+        let out = self
+            .monitor
+            .cmd(&fast, None, None)
+            .and_then(|()| self.monitor.migrate("migrate", "", way));
+        if let Err(QmpError::Refused(_)) = out {
+            self.monitor.cmd(r#"{"execute":"cont"}"#, None, None)?;
+        }
+        out
+    }
+
+    // QEMU's own way with a state that it cannot read is to end; it is to say why instead.
+    fn take_out(&mut self, way: UnixStream) -> Result<(), QmpError> {
+        self.monitor
+            .migrate("migrate-incoming", r#","exit-on-error":false"#, way)
+    }
+
+    // The one who waits is told, also when QEMU is gone.
+    fn moved(
+        done: Result<(), QmpError>,
+        told: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) -> Result<(), QmpError> {
+        match done {
+            Ok(()) => told(Ok(())),
+            Err(QmpError::Refused(why)) => told(Err(why)),
+            Err(QmpError::Io(e)) => {
+                told(Err(e.to_string()));
+                return Err(QmpError::Io(e));
+            }
+        }
+        Ok(())
+    }
+
     // The keys' and the pointer's events are sent from here. Any other is handed back, for the
     // display connection, once the releases the guest is owed have been tried: they go before what
     // happened after them. It is handed back whether or not QEMU took them this time.
@@ -1210,6 +1330,9 @@ impl Hands {
                     .cmd(r#"{"execute":"system_powerdown"}"#, None, None)?
             }
             Input::Halt => self.monitor.cmd(r#"{"execute":"quit"}"#, None, None)?,
+            Input::Stop => self.monitor.cmd(r#"{"execute":"stop"}"#, None, None)?,
+            Input::PutAway(m) => Hands::moved(self.put_away(m.way), m.told)?,
+            Input::TakeOut(m) => Hands::moved(self.take_out(m.way), m.told)?,
             other => {
                 return match self.settle() {
                     Err(QmpError::Io(e)) => Err(QmpError::Io(e)),
@@ -2486,6 +2609,36 @@ mod tests {
         Monitor::new(ours, paused, mpsc::channel().0).unwrap()
     }
 
+    // Reads as QEMU does, which takes the descriptors that come with a command. macOS keeps one that
+    // was sent and that a plain read passed over, for good: its other end never hears of an end.
+    struct Taking(UnixStream);
+    impl std::io::Read for Taking {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let mut room = [0u64; 8];
+            // SAFETY: a message of one buffer and room for one descriptor, all of this frame's; what
+            // the kernel puts into the room is read by its own macros, and the descriptor is ours.
+            unsafe {
+                let mut m: libc::msghdr = std::mem::zeroed();
+                (m.msg_iov, m.msg_iovlen) = (&mut iov, 1);
+                m.msg_control = room.as_mut_ptr().cast();
+                m.msg_controllen = size_of_val(&room) as _;
+                let n = libc::recvmsg(self.0.as_raw_fd(), &mut m, 0);
+                if n < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let c = libc::CMSG_FIRSTHDR(&m);
+                if !c.is_null() && (*c).cmsg_type == libc::SCM_RIGHTS {
+                    libc::close(libc::CMSG_DATA(c).cast::<i32>().read_unaligned());
+                }
+                Ok(n as usize)
+            }
+        }
+    }
+
     // A monitor whose other end is played by `script`: for each command read, the lines to answer
     // with; when the script is over the connection closes.
     fn scripted(script: Vec<String>) -> (Monitor, std::thread::JoinHandle<Vec<String>>) {
@@ -2496,7 +2649,7 @@ mod tests {
             theirs
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            let mut r = BufReader::new(theirs.try_clone().unwrap());
+            let mut r = BufReader::new(Taking(theirs.try_clone().unwrap()));
             let mut seen = Vec::new();
             for lines in script {
                 let mut cmd = String::new();
@@ -2509,6 +2662,158 @@ mod tests {
             seen
         });
         (heard_on(ours), played)
+    }
+
+    fn memory() -> (Memory, UnixStream, mpsc::Receiver<Result<(), String>>) {
+        let (way, other) = UnixStream::pair().unwrap();
+        // Now, for macOS lets nobody set it once the other end is closed.
+        let limit = Some(Duration::from_secs(10));
+        other.set_read_timeout(limit).unwrap();
+        let (tx, told) = mpsc::channel();
+        let told_by = Box::new(move |r| tx.send(r).unwrap());
+        (Memory { way, told: told_by }, other, told)
+    }
+
+    fn how(status: &str, more: &str) -> String {
+        format!("{{\"return\": {{\"status\": \"{status}\"{more}}}}}\r\n")
+    }
+
+    // The command's name in each line that was sent.
+    fn names(seen: &[String]) -> Vec<&str> {
+        seen.iter()
+            .map(|l| l.split('"').nth(3).unwrap_or(l))
+            .collect()
+    }
+
+    #[test]
+    fn a_machine_is_put_away_with_nothing_held() {
+        let done = || DONE.to_string();
+        let (monitor, played) = scripted(vec![
+            done(), // a key goes down
+            done(), // and up, before the machine stops
+            done(), // stop
+            done(), // the limit
+            done(), // the descriptor
+            done(), // the migration
+            how("active", ", \"ram\": {\"total\": 1}"),
+            how("completed", ""),
+        ]);
+        let mut hands = Hands::new(monitor, true, true);
+        let key = |down| Input::Key { qnum: 30, down };
+        assert_eq!(hands.take(key(true)).unwrap(), None);
+        let (m, mut other, told) = memory();
+        assert_eq!(hands.take(Input::PutAway(m)).unwrap(), None);
+        assert_eq!(told.try_recv(), Ok(Ok(())));
+        // This end was given to QEMU and not kept: the other one hears when QEMU lets go.
+        let seen = played.join().unwrap();
+        assert_eq!(std::io::Read::read(&mut other, &mut [0; 1]).unwrap(), 0);
+        assert_eq!(seen[1], key_event(true, 30, false));
+        assert_eq!(
+            names(&seen[2..]),
+            [
+                "stop",
+                "migrate-set-parameters",
+                "getfd",
+                "migrate",
+                "query-migrate",
+                "query-migrate"
+            ]
+        );
+        assert!(seen[5].contains(r#""uri":"fd:state""#));
+    }
+
+    #[test]
+    fn a_machine_that_cannot_be_put_away_runs_on_and_the_reason_is_told() {
+        let done = || DONE.to_string();
+        let (monitor, played) = scripted(vec![
+            done(),
+            done(),
+            done(),
+            done(),
+            how("failed", ", \"error-desc\": \"No space\""),
+            done(),
+        ]);
+        let mut hands = Hands::new(monitor, true, true);
+        let (m, _other, told) = memory();
+        assert_eq!(hands.take(Input::PutAway(m)).unwrap(), None);
+        assert_eq!(told.try_recv(), Ok(Err("No space".into())));
+        assert_eq!(names(&played.join().unwrap())[5], "cont");
+
+        // One that QEMU does not even begin with: it is not left with the descriptor.
+        let (monitor, played) = scripted(vec![
+            done(),
+            done(),
+            done(),
+            NOT_RUNNING.into(),
+            done(),
+            done(),
+        ]);
+        let mut hands = Hands::new(monitor, true, true);
+        let (m, _other, told) = memory();
+        assert_eq!(hands.take(Input::PutAway(m)).unwrap(), None);
+        assert_eq!(told.try_recv(), Ok(Err("VM not running".into())));
+        let seen = played.join().unwrap();
+        assert_eq!(names(&seen)[3..], ["migrate", "closefd", "cont"]);
+        assert!(seen[4].contains(r#""fdname":"state""#));
+
+        // One that is stopped already, as by a disk that is full, keeps its key and its state.
+        let (monitor, played) = scripted(vec![DONE.into(), NOT_RUNNING.into()]);
+        let mut hands = Hands::new(monitor, true, true);
+        assert_eq!(
+            hands
+                .take(Input::Key {
+                    qnum: 30,
+                    down: true
+                })
+                .unwrap(),
+            None
+        );
+        let (m, _other, told) = memory();
+        assert_eq!(hands.take(Input::PutAway(m)).unwrap(), None);
+        assert_eq!(told.try_recv(), Ok(Err("VM not running".into())));
+        assert_eq!(played.join().unwrap().len(), 2, "no stop, no migration");
+
+        // And a QEMU that is gone in the middle of it.
+        let (monitor, played) = scripted(vec![done(), done()]);
+        let mut hands = Hands::new(monitor, true, true);
+        let (m, _other, told) = memory();
+        assert!(matches!(
+            hands.take(Input::PutAway(m)),
+            Err(QmpError::Io(_))
+        ));
+        assert!(told.try_recv().unwrap().is_err(), "whoever waits is told");
+        played.join().unwrap();
+    }
+
+    #[test]
+    fn a_machine_is_taken_out_before_it_runs() {
+        let done = || DONE.to_string();
+        let (monitor, played) = scripted(vec![
+            done(),
+            done(),
+            how("setup", ""),
+            how("completed", ""),
+            done(),
+            done(),
+            how("failed", ", \"error-desc\": \"not a state\""),
+        ]);
+        let mut hands = Hands::new(monitor, true, true);
+        for want in [Ok(()), Err("not a state".to_string())] {
+            let (m, _other, told) = memory();
+            assert_eq!(hands.take(Input::TakeOut(m)).unwrap(), None);
+            assert_eq!(told.try_recv(), Ok(want));
+        }
+        let seen = played.join().unwrap();
+        assert_eq!(
+            names(&seen)[..4],
+            [
+                "getfd",
+                "migrate-incoming",
+                "query-migrate",
+                "query-migrate"
+            ]
+        );
+        assert!(seen[1].contains(r#""exit-on-error":false"#));
     }
 
     #[test]
