@@ -1,0 +1,501 @@
+From dfd5a27f07708b2a617578cf7c98dd5159e0d9fb Mon Sep 17 00:00:00 2001
+From: thylacine <thylacine@invalid>
+Date: Sat, 26 Dec 2026 15:48:36 +0100
+Subject: [PATCH] thylacine venus: a refused ring gives its number back
+
+warp_ring_create_host3d answered -1 for every failure, because the ring might
+have been made, and the renderer kept the ring's number then. A context at its
+memory limit is refused as often as it asks, and nothing is made; after 64
+refusals it had no number left and could never have a ring again, whatever it
+freed. A ring that was made and could not be mapped lost its number too, and
+stood at the server until the context ended.
+
+The memory and the image mints already tell the cases apart, in two copies of
+one text. They are one function now, slot_mint, with one slot_reclaim, and the
+ring's mint is its third caller: ENOMEM, ESTALE, a stall that outlasts the
+wait and a request that never got out leave nothing standing; EINVAL is a
+duplicate, whose ring is live; after anything else the server is asked to tear
+the slot down, and its answer decides. What the memory and image mints answer
+is unchanged in all 80 cases of the test beside the patches. A ring that
+cannot be mapped is torn down.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01U4k41bR7Cvc7jZ1iznAXWU
+---
+ .../winsys/virgl/thylacine/warp_client.c      | 304 ++++++------------
+ .../winsys/virgl/thylacine/warp_client.h      |   6 +-
+ src/virtio/vulkan/vn_renderer_thylacine.c     |  38 +--
+ 3 files changed, 111 insertions(+), 237 deletions(-)
+
+diff --git a/src/gallium/winsys/virgl/thylacine/warp_client.c b/src/gallium/winsys/virgl/thylacine/warp_client.c
+index c8af807..c33bc89 100644
+--- a/src/gallium/winsys/virgl/thylacine/warp_client.c
++++ b/src/gallium/winsys/virgl/thylacine/warp_client.c
+@@ -508,46 +508,107 @@ void warp_bo_destroy(struct warp_conn *w, uint32_t bo, long map_fd)
+    (void)write_verb(w->root, path, "destroy");
+ }
+ 
+-/* ---- Warp-6 V-3b-3 host3d ring path (Model B / Venus) ---- */
++/* ---- slots the client numbers: ring/<n>, mem/<n>, img/<n> ---- */
+ 
+-int warp_ring_create_host3d(struct warp_conn *w, uint32_t ridx, uint32_t bytes,
+-                            uint32_t *res_id_out)
++/* A mint that failed may have installed its slot. Ask for the slot to be torn
++ * down: 1 = nothing stands there now (the server did it, which it says by
++ * taking the whole write, or it knows no such slot), -1 = it did not say.
++ *
++ * NEVER after a duplicate's EINVAL: that slot is live and an earlier mint's.
++ * After any other failure what stands there is this mint's or nobody's: the
++ * number was free, and the server looks for a duplicate before all else.
++ *
++ * ENOENT from the write is the server's own word. From the open it is not:
++ * the kernel answers it for every walk that fails, so a slot may stand after
++ * all. Its number is then handed out again, the next mint meets the duplicate
++ * and keeps the number: one failure too many, and never a live slot lost. */
++static int slot_reclaim(struct warp_conn *w, const char *family, uint32_t slot)
+ {
+    char path[64];
+-   char verb[48];
+-   char info[160];
++   static const char verb[] = "destroy";
++   long fd, n;
++
++   snprintf(path, sizeof(path), "ctx/%u/%s/%u/ctl", w->ctx, family, slot);
++   fd = open_at(w->root, path, T_OWRITE);
++   if (fd < 0)
++      return (fd == -ENOENT) ? 1 : -1;
++   n = t_write(fd, verb, sizeof(verb) - 1);
++   t_close(fd);
++   if (n == (long)(sizeof(verb) - 1) || n == -ENOENT)
++      return 1;
++   return -1;
++}
++
++/* Write `verb` to <family>/new and read the resource id back from
++ * <family>/<slot>/info. The server installs the slot only when it takes the
++ * verb, so the way it fails says whether the number is free again:
++ *    0          made, *res_id_out set
++ *    1          nothing stands at the slot: the caller frees its number
++ *    WARP_SPENT as 1, and the memory object cannot be exported any more
++ *   -1          something stands there, or may: the number stays taken until
++ *               the context ends
++ * It needs the server's own errno, which t_write returns. */
++static int slot_mint(struct warp_conn *w, const char *family, uint32_t slot,
++                     const char *verb, uint32_t *res_id_out)
++{
++   char path[64];
++   char info[192];
+    struct warp_again again = {0};
++   size_t vlen = strlen(verb);
+    long long rid;
+-   long rc;
++   long n;
+ 
+    if (w->wedged || w->ctx == 0)
+-      return -1;
++      return 1;
+ 
+-   /* "<bytes> <ridx> host3d" -> ctx/<id>/ring/new. The third token arms the
+-    * Model B path (host3d=true); minting the first host3d ring lazily arms
+-    * the ctx's venus device-context server-side. bytes must be a nonzero
+-    * multiple of the page and <= WARP_RING_MAX; the caller rounds up. */
+-   snprintf(path, sizeof(path), "ctx/%u/ring/new", w->ctx);
+-   snprintf(verb, sizeof(verb), "%u %u host3d", bytes, ridx);
++   snprintf(path, sizeof(path), "ctx/%u/%s/new", w->ctx, family);
+    do {
+-      rc = write_verb_rc(w->root, path, verb);
+-   } while (rc == -EAGAIN && mint_again(w, &again));
+-   if (rc != 0)
+-      return -1;
++      long fd = open_at(w->root, path, T_OWRITE);
++      if (fd < 0)
++         return 1; /* it never reached the server */
++      n = t_write(fd, verb, vlen);
++      t_close(fd);
++   } while (n == -EAGAIN && mint_again(w, &again));
++   if (n != (long)vlen) {
++      if (n == -EAGAIN)
++         return 1; /* a stall kept it from the device */
++      if (n == -ESTALE)
++         return WARP_SPENT;
++      if (n == -ENOMEM)
++         return 1; /* the context is at its limit; a duplicate was ruled out */
++      if (n == -EINVAL)
++         return -1; /* a duplicate: the slot is live */
++      return slot_reclaim(w, family, slot); /* EIO, EINTR: made, or not */
++   }
+ 
+-   /* The res_id the venus stream names (vkCreateRingMESA.resourceId) is read
+-    * back from ring/<ridx>/info: "res <id> ridx <n> bytes <sz> hdr 64". */
+-   snprintf(path, sizeof(path), "ctx/%u/ring/%u/info", w->ctx, ridx);
++   snprintf(path, sizeof(path), "ctx/%u/%s/%u/info", w->ctx, family, slot);
+    if (open_read_snapshot(w->root, path, info, sizeof(info)) <= 0)
+-      return -1;
++      return slot_reclaim(w, family, slot);
+    rid = parse_field(info, "res");
+    if (rid <= 0)
+-      return -1;
++      return slot_reclaim(w, family, slot);
+ 
+    *res_id_out = (uint32_t)rid;
+    return 0;
+ }
+ 
++/* ---- Warp-6 V-3b-3 host3d ring path (Model B / Venus) ---- */
++
++int warp_ring_create_host3d(struct warp_conn *w, uint32_t ridx, uint32_t bytes,
++                            uint32_t *res_id_out)
++{
++   char verb[48];
++
++   /* "<bytes> <ridx> host3d" -> ctx/<id>/ring/new. The third token arms the
++    * Model B path (host3d=true); minting the first host3d ring lazily arms
++    * the ctx's venus device-context server-side. bytes must be a nonzero
++    * multiple of the page and <= WARP_RING_MAX; the caller rounds up. The
++    * res_id read back is the one the venus stream names
++    * (vkCreateRingMESA.resourceId): "res <id> ridx <n> bytes <sz> hdr 64". */
++   snprintf(verb, sizeof(verb), "%u %u host3d", bytes, ridx);
++   return slot_mint(w, "ring", ridx, verb, res_id_out);
++}
++
+ void *warp_ring_map(struct warp_conn *w, uint32_t ridx, long *map_fd_out)
+ {
+    char path[64];
+@@ -599,135 +660,20 @@ int warp_ring_destroy(struct warp_conn *w, uint32_t ridx)
+ 
+ /* ---- Warp-6 V-3b-3c device memory (HOST_VISIBLE VkDeviceMemory) ---- */
+ 
+-/* The F9 convergence (vkQuake-arc W-1): on a MAYBE-installed mint failure,
+- * resolve the ambiguity with a best-effort destroy instead of leaking the
+- * handle. Returns 1 (free) iff the server CONFIRMED the teardown (a full
+- * "destroy" write -- the server's success Rwrite always carries the full
+- * count, and wmem_destroy is the only reachable verb) OR asserted absence.
+- *
+- * The two -ENOENT legs are NOT equally exact, and only the write leg matters
+- * for correctness. The WRITE-leg -ENOENT is exact: dev9p_write propagates the
+- * raw Rlerror ecode, so it is genuinely wmem_destroy's owner-scan miss. The
+- * OPEN-leg -ENOENT is BEST-EFFORT: the kernel's Dev.walk vtable has no errno
+- * channel, so dev9p_walk collapses EVERY walk failure (a server Rlerror of any
+- * ecode, a dead transport, a kernel OOM) to NULL, which stalk reports as
+- * T_E_NOENT. So a mint that installed the slot, then failed its info read for
+- * an environmental reason (server fid-table full, transport pressure), can see
+- * reclaim's open fail for the SAME reason and manufacture a -ENOENT -> free a
+- * bit whose slot IS installed. That residue is BOUNDED and self-healing, not a
+- * leak-to-wedge: the freed bit is the lowest free index, so the next
+- * vkAllocateMemory re-hands it, the mint hits `taken` FIRST (the F8 order) ->
+- * E_INVAL -> rc=-1 -> the bit re-marks, costing exactly one spurious
+- * VK_ERROR_OUT_OF_DEVICE_MEMORY. The DESTRUCTIVE direction stays closed
+- * regardless (below).
+- *
+- * NEVER call this on the duplicate -EINVAL arm: there the slot is LIVE and
+- * belongs to an earlier successful mint, and this destroy would tear down real
+- * memory under it (the ring-F1 wedge's data-loss twin). The reclaim sites
+- * (info-read-fail / malformed-info / non-ENOMEM-non-EINVAL write failure) can
+- * only ever name the just-minted orphan's own handle -- a live earlier mint at
+- * the same handle would have failed THIS mint with E_INVAL before reaching
+- * here -- so a confirmed teardown tears down only the failed allocation's own
+- * slot. */
+-static int warp_mem_reclaim(struct warp_conn *w, uint32_t handle)
+-{
+-   char path[64];
+-   static const char verb[] = "destroy";
+-   long fd, n;
+-
+-   snprintf(path, sizeof(path), "ctx/%u/mem/%u/ctl", w->ctx, handle);
+-   fd = open_at(w->root, path, T_OWRITE);
+-   if (fd < 0)
+-      return (fd == -ENOENT) ? 1 : -1; /* best-effort: see the open-leg note */
+-   n = t_write(fd, verb, sizeof(verb) - 1);
+-   t_close(fd);
+-   if (n == (long)(sizeof(verb) - 1) || n == -ENOENT)
+-      return 1;
+-   return -1;
+-}
+-
+ int warp_mem_new(struct warp_conn *w, uint32_t handle, uint32_t bytes,
+                  uint64_t mem_id, uint32_t *res_id_out)
+ {
+-   char path[64];
+    char verb[64];
+-   char info[160];
+-   long long rid;
+-
+-   /* Three-valued failure so the caller frees the handle iff the server slot is
+-    * provably NOT installed (F2): the server installs the mem slot ONLY on the
+-    * Ok path of the mem/new Twrite. The decision turns on WHICH failure it was
+-    * (V-3b-3c-2b F5/F6 -- the round-1 "refused Twrite -> free" was too coarse):
+-    *   rc=1  (free)  = provably not installed: a wedged/ctx-less conn, an open
+-    *                   failure (the Twrite never reached the server), the
+-    *                   routine -ENOMEM holistic-cap refusal (Rlerror = nothing
+-    *                   installed; keeping F2's "cap loop must not burn slots"),
+-    *                   an -EAGAIN that outlasted warp_again's bound (a stall
+-    *                   kept it from the device: nothing installed either),
+-    *                   OR a maybe-installed failure RESOLVED by warp_mem_reclaim
+-    *                   (the F9 convergence: server asserted absence or confirmed
+-    *                   the teardown -- covers E_IO device faults under global
+-    *                   hostmem pressure, -EINTR maybe-commits, info-read fails).
+-    *   rc=-1 (keep)  = the residue: the duplicate handle -EINVAL (the slot IS
+-    *                   installed and LIVE -- a reclaim there would destroy an
+-    *                   earlier mint's real memory, so it is never attempted;
+-    *                   the transport mutex makes this arm defense-in-depth
+-    *                   only, F6/F8), or a reclaim whose own transport failed
+-    *                   (bounded leak, ctx-death reaped).
+-    *   rc=2          = WARP_SPENT: free as for 1, and make the memory anew.
+-    *   rc=0          = success.
+-    * The ring twin (warp_ring_create_host3d) is NOT converged -- its failures
+-    * are device faults, its leak stays documented-bounded (tracked). This
+-    * relies on dev9p propagating the real Rlerror ecode (t_write returns the
+-    * negative errno, never a collapsed -1). */
+-   if (w->wedged || w->ctx == 0)
+-      return 1;
+ 
+    /* "<bytes> <handle> <mem_id>" -> ctx/<id>/mem/new. blob_id = mem_id binds
+     * the host allocation; the server parses bytes:u64 handle:u32 mem_id:u64.
+     * bytes is a nonzero page multiple <= WARP_CTX_BACKING_MAX; the caller
+     * rounds up. Minting the first host3d blob (ring or mem) lazily arms the
+-    * ctx's venus device-context. */
+-   snprintf(path, sizeof(path), "ctx/%u/mem/new", w->ctx);
++    * ctx's venus device-context. The res_id read back is the value the
++    * vkAllocateMemory command names in resourceId: "res <id> size <sz>". */
+    snprintf(verb, sizeof(verb), "%u %u %llu", bytes, handle,
+             (unsigned long long)mem_id);
+-   /* Open+write inline (not write_verb) to inspect the failure errno for the
+-    * F5/F6 install-state decision above. */
+-   {
+-      struct warp_again again = {0};
+-      size_t vlen = strlen(verb);
+-      long n;
+-      do {
+-         long fd = open_at(w->root, path, T_OWRITE);
+-         if (fd < 0)
+-            return 1; /* never reached the server -> nothing installed -> free */
+-         n = t_write(fd, verb, vlen);
+-         t_close(fd);
+-      } while (n == -EAGAIN && mint_again(w, &again));
+-      if (n != (long)vlen) {
+-         if (n == -EAGAIN)
+-            return 1;  /* kept from the device: nothing installed */
+-         if (n == -ESTALE)
+-            return WARP_SPENT; /* nothing installed, and mem_id is used up */
+-         if (n == -ENOMEM)
+-            return 1;  /* holistic-cap refusal: provably nothing installed */
+-         if (n == -EINVAL)
+-            return -1; /* duplicate: the slot is LIVE -- never reclaim */
+-         return warp_mem_reclaim(w, handle); /* F9: resolve maybe-installed */
+-      }
+-   }
+-
+-   /* res_id (the value the vkAllocateMemory command names in resourceId) reads
+-    * back from mem/<handle>/info: "res <id> size <sz>". */
+-   snprintf(path, sizeof(path), "ctx/%u/mem/%u/info", w->ctx, handle);
+-   if (open_read_snapshot(w->root, path, info, sizeof(info)) <= 0)
+-      return warp_mem_reclaim(w, handle); /* installed but unreadable */
+-   rid = parse_field(info, "res");
+-   if (rid <= 0)
+-      return warp_mem_reclaim(w, handle); /* installed but info malformed */
+-
+-   *res_id_out = (uint32_t)rid;
+-   return 0;
++   return slot_mint(w, "mem", handle, verb, res_id_out);
+ }
+ 
+ void *warp_mem_map(struct warp_conn *w, uint32_t handle, long *map_fd_out)
+@@ -767,87 +713,19 @@ int warp_mem_destroy(struct warp_conn *w, uint32_t handle)
+    return write_verb(w->root, path, "destroy");
+ }
+ 
+-/* The img-family reclaim twin of warp_mem_reclaim: resolve a maybe-installed
+- * img/new failure by a best-effort img/<h>/ctl destroy. Same open-leg caveat
+- * (dev9p_walk collapses walk failures to -ENOENT, so the -ENOENT arm is
+- * exact on the write leg, best-effort on the open leg -- the residue is a
+- * self-healing spurious registration failure, never a live-slot free). */
+-static int warp_img_reclaim(struct warp_conn *w, uint32_t handle)
+-{
+-   char path[64];
+-   static const char verb[] = "destroy";
+-   long fd, n;
+-
+-   snprintf(path, sizeof(path), "ctx/%u/img/%u/ctl", w->ctx, handle);
+-   fd = open_at(w->root, path, T_OWRITE);
+-   if (fd < 0)
+-      return (fd == -ENOENT) ? 1 : -1;
+-   n = t_write(fd, verb, sizeof(verb) - 1);
+-   t_close(fd);
+-   if (n == (long)(sizeof(verb) - 1) || n == -ENOENT)
+-      return 1;
+-   return -1;
+-}
+-
+ int warp_img_new(struct warp_conn *w, uint32_t handle, uint32_t width,
+                  uint32_t height, uint32_t format, uint32_t stride,
+                  uint64_t mem_id, uint32_t *res_id_out)
+ {
+-   char path[64];
+    char verb[96];
+-   char info[192];
+-   long long rid;
+ 
+-   /* The mem-family three-valued contract, transplanted (see the header for
+-    * the one img-specific caveat: E_INVAL covers duplicate AND validation,
+-    * so the caller must keep its inputs client-valid and E_INVAL is treated
+-    * as the duplicate -- keep). */
+-   if (w->wedged || w->ctx == 0)
+-      return 1;
+-
+-   snprintf(path, sizeof(path), "ctx/%u/img/new", w->ctx);
++   /* EINVAL covers a duplicate AND a shape the server refuses, so the caller
++    * keeps its inputs client-valid (see the header). EIO includes the clean
++    * refusal of a memory object's second export, which installs nothing; it
++    * cannot be told from a transport's EIO after the slot was made. */
+    snprintf(verb, sizeof(verb), "%u %u %u %u %u %llu", handle, width, height,
+             format, stride, (unsigned long long)mem_id);
+-   {
+-      struct warp_again again = {0};
+-      size_t vlen = strlen(verb);
+-      long n;
+-      do {
+-         long fd = open_at(w->root, path, T_OWRITE);
+-         if (fd < 0)
+-            return 1; /* never reached the server -> nothing installed -> free */
+-         n = t_write(fd, verb, vlen);
+-         t_close(fd);
+-      } while (n == -EAGAIN && mint_again(w, &again));
+-      if (n != (long)vlen) {
+-         if (n == -EAGAIN)
+-            return 1;  /* kept from the device: nothing installed */
+-         if (n == -ESTALE)
+-            return WARP_SPENT; /* nothing installed, and mem_id is used up */
+-         if (n == -ENOMEM)
+-            return 1;  /* backing-cap refusal: provably nothing installed
+-                        * (the server checks taken BEFORE over, F8) */
+-         if (n == -EINVAL)
+-            return -1; /* duplicate (or a validation refusal the caller's
+-                        * client-valid inputs make unreachable): keep */
+-         /* -EIO includes the server's clean create_presentable refusal
+-          * (the one-export refusal lands there; nothing installed) -- but
+-          * the client cannot distinguish it from a transport EIO after a
+-          * commit, so it resolves via the reclaim like every other
+-          * maybe-installed failure (the mem family's F9 shape). */
+-         return warp_img_reclaim(w, handle);
+-      }
+-   }
+-
+-   snprintf(path, sizeof(path), "ctx/%u/img/%u/info", w->ctx, handle);
+-   if (open_read_snapshot(w->root, path, info, sizeof(info)) <= 0)
+-      return warp_img_reclaim(w, handle); /* installed but unreadable */
+-   rid = parse_field(info, "res");
+-   if (rid <= 0)
+-      return warp_img_reclaim(w, handle); /* installed but info malformed */
+-
+-   *res_id_out = (uint32_t)rid;
+-   return 0;
++   return slot_mint(w, "img", handle, verb, res_id_out);
+ }
+ 
+ int warp_img_destroy(struct warp_conn *w, uint32_t handle)
+diff --git a/src/gallium/winsys/virgl/thylacine/warp_client.h b/src/gallium/winsys/virgl/thylacine/warp_client.h
+index a791eaa..7ed7337 100644
+--- a/src/gallium/winsys/virgl/thylacine/warp_client.h
++++ b/src/gallium/winsys/virgl/thylacine/warp_client.h
+@@ -194,7 +194,9 @@ uint64_t warp_transfer(struct warp_conn *w, uint32_t bo, bool to_host,
+  * after which warp_venus_submit routes to it (no separate arm verb).
+  * `bytes` must be a nonzero multiple of the page and <= WARP_RING_MAX
+  * (1 MiB, server-enforced). The caller owns ridx allocation (a duplicate
+- * index is refused server-side). Returns 0 + *res_id_out, or -1. */
++ * index is refused server-side). Returns 0 + *res_id_out, or what warp_mem_new
++ * returns for a failure: > 0 = no ring stands at ridx, which the caller frees;
++ * -1 = one stands there, or may, and ridx stays taken. */
+ int warp_ring_create_host3d(struct warp_conn *w, uint32_t ridx, uint32_t bytes,
+                             uint32_t *res_id_out);
+ 
+@@ -248,7 +250,7 @@ int warp_ring_destroy(struct warp_conn *w, uint32_t ridx);
+  * or whose -ENOENT asserts absence -- exact on the write leg, best-effort on
+  * the open leg since dev9p_walk collapses any walk failure to a manufactured
+  * -ENOENT; the residue there is one self-healing spurious alloc failure, NEVER
+- * a live-slot free -- see warp_mem_reclaim; covers E_IO device faults under
++ * a live-slot free -- see slot_reclaim; covers E_IO device faults under
+  * global hostmem pressure [F9], -EINTR maybe-commits [F5], info-read failures).
+  * -1 = failed, keep the handle marked (else a re-handed handle collides with
+  * the still-installed slot, the ring-F1 wedge). The -1 set is now only: the
+diff --git a/src/virtio/vulkan/vn_renderer_thylacine.c b/src/virtio/vulkan/vn_renderer_thylacine.c
+index 03203ec..7f1861b 100644
+--- a/src/virtio/vulkan/vn_renderer_thylacine.c
++++ b/src/virtio/vulkan/vn_renderer_thylacine.c
+@@ -174,7 +174,9 @@ struct thylacine {
+  * (`ring/<ridx>/ctl destroy`) that runs the server's per-ring teardown AND
+  * frees `ring_slots[ridx]`, so shmem_destroy_now can free BOTH the guest ridx
+  * (here) and the server ring -- reuse is now sound, and the 64-slot cap no
+- * longer leaks under VkDeviceMemory/TLS-ring churn.
++ * longer leaks under VkDeviceMemory/TLS-ring churn. A create that fails frees
++ * the ridx too whenever no ring stands at it: a context at its memory limit is
++ * refused as often as it asks, and 64 refusals must not cost it every ring.
+  */
+ static int
+ thylacine_ridx_alloc(struct thylacine *tly)
+@@ -202,13 +204,12 @@ thylacine_ridx_free(struct thylacine *tly, uint32_t ridx)
+  * freed on a confirmed server retire (warp_mem_destroy == 0) OR on a create
+  * failure resolved provably-not-installed (warp_mem_new's three-valued return
+  * rc==1: the routine -ENOMEM cap refusal, an open failure, OR -- since the F9
+- * convergence at W-1 -- a maybe-installed failure that warp_mem_reclaim
++ * convergence at W-1 -- a maybe-installed failure that slot_reclaim
+  * resolved by a best-effort destroy). It is NEVER freed while the slot may be
+  * live (rc==-1: the duplicate -EINVAL, or a reclaim whose own transport
+  * failed), so a re-handed bit can never collide with a still-installed server
+- * slot (the ring-F1 wedge class). The mem half of the old "F2 follow-on" is
+- * thus landed; only the RING twin (thylacine_ridx_alloc) stays unconverged --
+- * its failures are device faults, its bounded leak documented there.
++ * slot (the ring-F1 wedge class). The ring slots (thylacine_ridx_alloc) are
++ * freed by the same rule.
+  */
+ static int
+ thylacine_mem_alloc(struct thylacine *tly)
+@@ -334,27 +335,21 @@ thylacine_shmem_create(struct vn_renderer *renderer, size_t size)
+       goto out;
+ 
+    uint32_t res_id = 0;
+-   if (warp_ring_create_host3d(&tly->warp, (uint32_t)ridx, (uint32_t)rounded,
+-                               &res_id) != 0) {
+-      /* The mint may have installed the ring server-side before the info read
+-       * failed; on this error path the ridx is NOT freed -- a bounded leak (one
+-       * slot, reaped at ctx death), the conservative direction (never a
+-       * collision). Converging it -- attempt `ring/<ridx>/ctl destroy` and free
+-       * the ridx on success, as the happy path does -- is a V-3b-3c-2 follow-on
+-       * (audit F2); the info-read failure is a device fault, not a client path. */
++   int rc = warp_ring_create_host3d(&tly->warp, (uint32_t)ridx,
++                                    (uint32_t)rounded, &res_id);
++   if (rc != 0) {
++      if (rc > 0)
++         thylacine_ridx_free(tly, (uint32_t)ridx);
+       goto out;
+    }
+ 
+    long map_fd = -1;
+    void *ptr = warp_ring_map(&tly->warp, (uint32_t)ridx, &map_fd);
+    if (!ptr) {
+-      /* The ring is minted (installed server-side) but unmapped; on this error
+-       * path the ridx is NOT freed -- a bounded leak (one slot, ctx-death
+-       * reaped). The server DOES retire the ring on the destroy verb now, so
+-       * converging this arm (issue `ring/<ridx>/ctl destroy` + free the ridx on
+-       * success) is a V-3b-3c-2 follow-on (audit F2). It matters most for a
+-       * client at its shared-map budget, whose every map fails here: 64 such
+-       * leaks re-enter the F1 permanent-shmem_create-failure symptom. */
++      /* The ring stands and nobody has it mapped. A client at its budget of
++       * shared mappings comes here on every try. */
++      if (warp_ring_destroy(&tly->warp, (uint32_t)ridx) == 0)
++         thylacine_ridx_free(tly, (uint32_t)ridx);
+       goto out;
+    }
+ 
+@@ -461,8 +456,7 @@ thylacine_bo_create_from_device_memory(
+        * LIVE -- never destroyed; defense-in-depth under the transport
+        * mutex, F6/F8) or a reclaim whose own transport failed -> keep the
+        * handle marked (bounded leak, ctx-death reaped; NEVER free a handle
+-       * whose server slot may be live -> the ring-F1 wedge class). The ring
+-       * twin stays unconverged (device-fault-only failures; tracked). */
++       * whose server slot may be live -> the ring-F1 wedge class). */
+       if (rc > 0)
+          thylacine_mem_free(tly, (uint32_t)handle);
+       if (rc == WARP_SPENT)
+-- 
+2.43.0
+

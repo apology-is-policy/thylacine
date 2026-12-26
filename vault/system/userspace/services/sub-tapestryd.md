@@ -3,7 +3,7 @@ id: sub-tapestryd
 type: sub
 title: "tapestryd — the compositor: the weave lifecycle, the present engine, and the retire ordering"
 parent: moc-userspace
-code: [usr/ports/mesa/test/memory-spent.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
+code: [usr/ports/mesa/test/memory-spent.c, usr/ports/mesa/test/ring-index.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
 audit: hard
 guarded-by: [inv-i40, inv-i5, inv-i34, inv-i1, inv-i45, inv-i9]
 validated-by: [spec-tapestry-storage, spec-tapestry-present, prose, gate-smp]
@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -1407,6 +1407,15 @@ host3d ring is bounded EXACTLY like a guest-blob ring), branches to
 install `WarpRing { dma_fd: -1, host3d: Some(hr), .. }`. A venus-ctx or engine
 failure fails the mint CLEAN (the engine unwinds its own partial state; a venus
 ctx created-then-mint-fails is cleaned at `wctx_finish`).
+
+The client numbers its rings, its memory and its images, and the answer to a mint
+tells it whether the number is free again. `E_NOMEM`, `E_AGAIN` and `E_STALE` say that
+nothing stands there, which holds because `wring_mint`, `wmem_mint` and `wimg_mint` look
+for a duplicate before the budget. `E_INVAL` is the duplicate, and the number stays taken.
+After any other failure Mesa writes `destroy` to the slot's `ctl`, and a full write or
+`E_NOENT` frees the number (`slot_mint` and `slot_reclaim` in its `warp_client.c`;
+`usr/ports/mesa/test/ring-index.py` asks all three over a made-up server). A ring that
+the client cannot map is destroyed the same way.
 
 **Teardown routes to the engine.** `WarpRing` gains `host3d: Option<HostObject>`;
 `wring_teardown` moves the non-`Copy` token into `retire_host3d_ring` and `return`s

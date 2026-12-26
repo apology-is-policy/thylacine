@@ -492,8 +492,18 @@ Three things about that set are not guessable and cost a round each:
   `763485ee8ff1e9593e105ab707ee65d4b9c9ff5d`, the commit's own.
 - `0027` — the memory code includes the instance it writes to. 0025 does not
   compile without it. It applies with 0026 in front of it and without.
+- `0028` — a refused ring gives its number back. The client numbers its rings, 64 to
+  a context, and kept the number after every failure, so a context at its memory limit
+  had no number left after 64 refusals and could never have a ring again. Rings, memory
+  and images are minted by one function now (`slot_mint`): a refusal that leaves nothing
+  standing frees the number, a duplicate keeps it, and after anything else the server is
+  asked to tear the slot down. A ring that cannot be mapped is torn down
+  (`test/ring-index.py <mesa> <new directory>` compiles the client whole over a made-up
+  server and counts the numbers that are left, with twenty faults; run it when 0028 is
+  exported). It applies with 0026 in front of it and without. Applied to 0025's tree, the
+  emitted file gives the tree `36d1fec09b59b1049928750520e6412d3948d952`, the commit's own.
 
-  **Both are in the archives only once they are built again.** `libOSMesa.a` in
+  **All of these are in the archives only once they are built again.** `libOSMesa.a` in
   `build/clade/gl/` and the Venus set in `build/clade/venus/` hold their own copy
   of the client, and every program linked from them does too.
 

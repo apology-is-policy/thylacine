@@ -397,8 +397,8 @@ const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 /// map, no guest VA), so the window does NOT bound the img half and this
 /// constant is the imgs' only bound (behind the trusted host). Past the
 /// window the host refuses a MEM mint and the seam surfaces E_IO (the
-/// maybe-installed arm; the client resolves it via warp_img_reclaim /
-/// the mem three-valued contract), NOT the clean E_NOMEM this comment
+/// maybe-installed arm; the client resolves it by asking for a destroy,
+/// slot_reclaim in Mesa's warp_client.c), NOT the clean E_NOMEM this comment
 /// used to claim. So this cap is per-ctx FAIRNESS inside the window (one
 /// game cannot starve a second client's swapchain -- though the PARKED
 /// hostage bound widens with it: a dead ctx's maps can pin up to this
