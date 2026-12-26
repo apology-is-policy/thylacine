@@ -321,9 +321,12 @@ static const char *own_ring_keeps_foreign(struct MemoryAccount *a) {
     OC(rc == 0, "a share");
     struct loom_buf_reg buf = { .va = va, .len = OWN_BUF };
     OC(sys_loom_register_buffers_for_proc(me, fd, &buf, 1) == 0, "is registered");
-    OC(USED(a) == base + OWN_BUF_PAGES, "the ring's claim is on this account");
-    OC(sys_burrow_detach_for_proc(me, va, OWN_BUF) == 0 && USED(a) == base + OWN_BUF_PAGES, "and stays when the mapping goes");
-    OC(sys_loom_register_buffers_for_proc(me, fd, NULL, 0) == 0 && USED(a) == base, "until the ring lets go");
+    // The mapping's tables are this account's as well, so what counts is what comes and goes.
+    OC(USED(a) >= base + OWN_BUF_PAGES, "the ring's claim is on this account");
+    OC(sys_burrow_detach_for_proc(me, va, OWN_BUF) == 0, "the mapping goes");
+    u64 kept = USED(a);
+    OC(kept >= base + OWN_BUF_PAGES, "and the claim stays");
+    OC(sys_loom_register_buffers_for_proc(me, fd, NULL, 0) == 0 && USED(a) + OWN_BUF_PAGES == kept, "until the ring lets go");
 done:
     (void)own_limit(a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE);
     if (fd >= 0) (void)handle_close(me, fd);
