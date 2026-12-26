@@ -80,8 +80,8 @@ static void srvconn_teardown(struct SrvConn *c) {CHECK(!locked,"teardown outside
 static void srvconn_set_byte_mode(struct SrvConn *c) {c->byte_mode=true;}
 static void srvconn_set_cape(struct SrvConn *c) {c->cape=true;}
 static void srvconn_set_remote(struct SrvConn *c) {c->remote=true;}
-static int srv_backlog_push_locked(struct SrvService *s,struct SrvConn *c) {
-    CHECK(locked,"publication lock");if(s->state!=SRV_STATE_LIVE||s->backlog_count==2)return -1;
+static int srv_backlog_push_locked(struct SrvService *s,struct SrvConn *c,bool last_place) {
+    CHECK(!last_place,"an ordinary open asks for no more than its place");CHECK(locked,"publication lock");if(s->state!=SRV_STATE_LIVE||s->backlog_count==2)return -1;
     s->backlog[s->backlog_count++]=c;return 0;
 }
 static void wakeup(int *x) {(void)x;CHECK(!locked,"wakeup outside registry lock");wakes++;}

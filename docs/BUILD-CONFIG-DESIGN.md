@@ -125,6 +125,7 @@ CHUNK_LIBTESTS=n          # Boosty B-3: the browser libraries' compiled tests ->
 CHUNK_AURORA_CFG=n
 DISK_SIZE=16M
 MKFS_SEED=                # empty = random
+MKFS_CIPHER=aegis256      # aegis256|xchacha20-siv (the pi fragment) -> what seals the pool
 MKFS_PRESERVE=n
 ```
 
@@ -160,7 +161,7 @@ it once, in the schema.
 - **display** (added 2026-09-09) — `HALCYON_SESSION`, `HALCYON_CONSOLE`,
   `HALCYON_THEME`. The Halcyon axes, which had lived only as raw `THYLACINE_*`
   env vars and so were invisible to the configurator.
-- **pool-control** — `DISK_SIZE`, `MKFS_SEED`, `MKFS_PRESERVE`.
+- **pool-control** — `DISK_SIZE`, `MKFS_SEED`, `MKFS_CIPHER`, `MKFS_PRESERVE`.
 
 One symbol per independent decision — the orthogonalization that dissolves the
 bundles.

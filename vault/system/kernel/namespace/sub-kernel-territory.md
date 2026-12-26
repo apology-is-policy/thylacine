@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -384,6 +384,27 @@ was broken on `main` from the day the 23rd entry arrived. **A leak that
 only wastes a resource is invisible until something else wants that
 resource** — and then it presents as the other feature's bug.
 
+**A source gives its place to its successor (vote 226; `mount_source_replace(t, old, now)`).**
+When a mounted service has died and its name is served again, the resolver that found the new
+session ([[sub-kernel-stalk]]) puts the new root into every entry of ITS namespace whose source
+is the old one, by pointer, in one hold of `ns_lock`. Each entry is checked by
+`would_create_mount_cycle` with the new root's key, since a mount point may lie in the new tree
+already, made through a descriptor. The first that would close a ring stops the replacement with
+`MOUNT_REPLACE_RING` and keeps its old source; those before it are replaced, each valid by itself.
+Before any of that, `MOUNT_REPLACE_INSIDE` refuses the whole of it to a namespace that has an entry
+to replace and a mount point inside the old tree (by the point's `dc` and `devno`): points are keyed
+by instance, so the inner mount would not be found in the new tree and the directory it covers would
+lie open. The mount stays dead there until the inner one is unmounted. A covered entry
+is left alone. Every replaced entry drops one reference on the old root after the lock; the
+caller holds one, so none of them is the last. Point, flags, order and `mp_path` stay. Other
+namespaces replace theirs when a path of their own meets the dead source (I-1).
+
+Two questions asked of a source by its device look further than its own `devno` since then, because
+a new session has a new one. `mount_noexec_covers_file` asks for a file, and holds for every
+session of the source's `Dev.family`: those that died and one this namespace has not met yet, since
+a file of it may have come by birth or by an offer (I-12). `shed_reach` reaches from a source
+into the tree of `Dev.newest` as well as its own.
+
 **The shed (ARCH 9.6.10; `territory_shed_unreachable_locked`).** In the
 same `ns_lock` hold that installs a new root, `territory_pivot_root` and
 `territory_chroot` drop every entry whose mount point lies in a device
@@ -662,8 +683,8 @@ The bind cycle check is fixed-point reachability: O(N²) worst case at
 N = 8 binds (~64 inner iterations). The mount cycle check visits each
 point reachable from the source's key once and looks up each of its
 members' source keys by hash, so it costs the reachable members, at most
-the table. Both run once per `mount` (and per the tests' `bind`), never on the resolution
-path.
+the table. Both run once per `mount` (and per the tests' `bind`). On the resolution path the
+mount cycle check runs only where a dead source is replaced, once per entry replaced.
 
 The shed finds a device instance's points by scanning every point (the
 hash is keyed on the whole identity), so it costs (members of the reached
@@ -686,8 +707,8 @@ the average is 16. The hash is not keyed, though, and a user's own 9P
 server picks the qid.paths it serves, so it can put every point of its
 Territory in one chain: the worst case is the table's points (OPEN-BUGS,
 P3, with the shed). `mount_member_at` adds a walk to its index, and
-`mount_noexec_covers` is a scan of every entry (a source's instance is not
-a key), bounded by the cap.
+`mount_noexec_covers` and `mount_noexec_covers_file` scan every entry (a source's instance is
+not a key), bounded by the cap. So does `mount_source_replace`.
 
 `territory_format_ns` takes `ns_lock` with IRQs enabled, and asserts it.
 A read renders one window: a line before the window costs a few
@@ -746,11 +767,17 @@ On any change to this file, prosecute:
   conjunction hides a wrong one) and `territory.shed_*`, whose
   `per_walker` test carries its own control one variable away.
 - **Shedding an `MNOEXEC` entry can un-cover an instance still reachable
-  through a second, unflagged mount** (`mount_noexec_covers` is an
+  through a second, unflagged mount** (`mount_noexec_covers_file` is an
   any-scan over the surviving table). It is the loosening the ungated
   `unmount` already gives the same caller, and the Linux phenotype serves
   neither `chroot` nor `mount`, so a container cannot trigger it. If
   either of those ever changes, this becomes a hole.
+- **A question asked of a source's device asks for its successors too.** A new one that compares
+  `(dc, devno)` with an entry's source and forgets `Dev.family` holds for the first session
+  alone, and a restarted server's files escape it. Witnesses: for the entry and `MNOEXEC`
+  `srv_again.the_entry_takes_the_new_source`, for the covered member that stays its point's own
+  directory `srv_again.a_mount_upon_a_mount_is_followed`, and for the shed, which has to reach
+  what was mounted in the newer tree, `srv_again.a_root_swap_keeps_the_newer_tree`.
 - **Nothing is allocated or freed under `ns_lock`.** A node allocated under
   it would add a slab edge and a failure path inside an edit; a node freed
   or a source clunked under it can sleep in a Dev close hook. `mount()`

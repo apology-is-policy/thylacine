@@ -660,9 +660,11 @@ enum {
 // setregid, which has none either.
 //
 // SYS_OFFER lands at 144 and SYS_CLAIM at 145 (the same votes), over setgid, which now
-// has an argument of its own in vivarium.c, and setreuid, which has no row. The lowest
-// row still argued by the ceiling is setuid (146).
-#define VIV_NATIVE_CEILING 145
+// has an argument of its own in vivarium.c, and setreuid, which has no row.
+//
+// SYS_VECTOR_IO lands at 146 (operator vote 225), over setuid, whose argument is
+// setgid's. The lowest row still argued by the ceiling is setpgid (154).
+#define VIV_NATIVE_CEILING 146
 
 // -----------------------------------------------------------------------------
 // TIER 2 — translators (V-2b).
@@ -1409,12 +1411,13 @@ enum viv_signote {
     VIV_SIGNOTE_TTY_CONT,        // SIGCONT
     VIV_SIGNOTE_USR1,            // SIGUSR1
     VIV_SIGNOTE_USR2,            // SIGUSR2
+    VIV_SIGNOTE_THREADINT,       // no signal: a native process's, to one of its threads
 };
 
 enum viv_signote viv_signal_note(u64 signum);
 
 // One past the last real note kind -- the array bound for a per-note table.
-#define VIV_SIGNOTE_COUNT ((u32)VIV_SIGNOTE_USR2 + 1u)
+#define VIV_SIGNOTE_COUNT ((u32)VIV_SIGNOTE_THREADINT + 1u)
 
 #ifdef KERNEL_TESTS
 // Does `signum` EXCLUSIVELY own its note -- is it the ONLY Linux signal this
@@ -2922,6 +2925,10 @@ enum viv_verdict vivarium_wait4_decide(u64 options, u64 rusage,
 // not a byte length. The kernel would write `iovcnt` bytes of the iovec array
 // itself -- the guest's own pointers -- to the fd. The rule exists for exactly
 // this: registers lining up is not arguments meaning the same thing.
+//
+// Linux answers EINVAL for more entries than this, and for a negative count: the
+// argument is an `int`, and read as a u64 a negative one is far above it. None at all
+// is in the domain, and the fd is still looked up.
 #define VIV_UIO_MAXIOV 1024
 
 // Linux `struct iovec` on aarch64: two 64-bit words, and the LP64 layout is
@@ -2979,17 +2986,6 @@ struct viv_linux_timezone {
 
 _Static_assert(sizeof(struct viv_linux_timezone) == 8,
                "Linux struct timezone is two 32-bit ints");
-
-// Bound the entry count. Split out as a pure decide because it carries the one
-// real judgement in the row -- everything else writev does is uaccess and a loop
-// over the existing byte-I/O core. Linux answers EINVAL for a count over
-// UIO_MAXIOV and for a negative one (the argument is an `int`, so a huge u64
-// with bit 31 set is negative on the Linux side; comparing as u64 catches both).
-//
-// Returns VIV_TRANSLATED with *out_count set, or VIV_FORWARD for out-of-domain.
-// A count of 0 is IN domain and legal: Linux still validates the fd, so the
-// shell issues a zero-length write rather than short-circuiting to 0.
-enum viv_verdict vivarium_writev_decide(u64 iovcnt, u32 *out_count);
 
 // Accumulate a total byte count with Linux's overflow rule. Linux rejects a
 // writev whose lengths sum past SSIZE_MAX (it would make the return value

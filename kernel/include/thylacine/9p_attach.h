@@ -71,6 +71,8 @@ struct p9_client;
 struct Spoor;
 struct p9_spoor_transport;
 struct p9_closer_entry;
+struct p9_again;
+struct SrvAgain;
 
 #define P9_ATTACHED_MAGIC  0x50394154u  // "P9AT" little-endian
 
@@ -106,6 +108,9 @@ struct Proc;
 struct p9_session_charge { u32 pages; struct MemoryAccount *sponsor; };
 bool p9_session_charge(const struct Proc *payer, size_t recv_cap, u32 msize,
                        struct p9_session_charge *out);   // false, nothing charged: refused
+// The same for a payer that need not live any more: `account`, or nobody if `exempt`.
+bool p9_session_charge_to(struct MemoryAccount *account, bool exempt, size_t recv_cap, u32 msize,
+                          struct p9_session_charge *out);
 void p9_session_refund(struct p9_session_charge *c);     // once; a second is a no-op
 
 struct p9_attached {
@@ -157,10 +162,29 @@ struct p9_attached {
     u64                          closes_queued;
     u64                          closes_done;
     struct poll_waiter_list      closes_waiters;
+    // How a mount of this session's root finds the service again, or NULL. Shared
+    // by every session made of one opened name; set before the root is published,
+    // and never changed after.
+    struct p9_again             *again;
 };
 
 // The session now returns `c` itself.
 void p9_attached_take_charge(struct p9_attached *a, struct p9_session_charge *c);
+
+// A mount finds its service again by name (docs/NET-SUPERVISION-DESIGN.md). `root` is a new
+// session's, not yet published. Takes over what `of` owns and answers true, or answers false
+// for want of memory and takes nothing.
+bool p9_attached_remember(struct Spoor *root, const struct SrvAgain *of);
+
+// `src` is a mount's source and `a` its session. Where the server is gone and the source is the
+// session's root: the root of the session that serves the name now, referenced.
+// The first path that asks opens the name, with no lock held; the others sleep till it has. One
+// that is stopped meanwhile gives the turn up, and looks again once it goes on. NULL: there is
+// nothing to replace, or nothing to replace it with; *why is then the errno of a caller that ran
+// out of memory, was interrupted or is the server itself (T_E_IO), else 0.
+struct Spoor *p9_attached_again(struct p9_attached *a, struct Spoor *src, int *why);
+// The devno of the session that took the place of `src`'s, 0 for none. Does not sleep.
+u64 p9_attached_newest(struct p9_attached *a, const struct Spoor *src);
 
 // Create + handshake + return ownership. `transport_ops` is the byte-
 // pipe backend (loopback for tests; Spoor-backed when P5-spoor-transport
@@ -399,6 +423,14 @@ typedef bool (*p9_attached_ctl_cb)(const char *label, int id, u32 msize,
                                    const struct p9_client_ctl *snap,
                                    void *arg);
 void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg);
+
+// srvconn_attach_dev9p_root_for: srvconn_attach_dev9p_root for an attacher given by value, which
+// need not be a Proc that still lives (a mount that finds its service again). `payer` is the
+// account that pays for the session unless the principal is the system.
+struct SrvConn;
+struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn, const u8 *aname, size_t aname_len,
+                                            u32 principal, u32 gid, struct MemoryAccount *payer,
+                                            u32 flags, int *out_err);
 
 // srvconn_attach_dev9p_root -- wrap a byte-transport SrvConn's CLIENT side into
 // a mountable dev9p root Spoor (stalk-3b-β). kmalloc a p9_srvconn_transport

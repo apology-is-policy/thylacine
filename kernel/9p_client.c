@@ -738,6 +738,17 @@ static bool client_stop_pending(struct Thread *t) {
     return t && t->proc && proc_stop_requested(t->proc);
 }
 
+// Whether a stop ends this thread's handshake instead of parking it there
+// (Thread.stop_gives_up); if so, says that it did. Others wait for what such a
+// caller opens, and a parked one would keep them for as long as it is stopped.
+// Its client is private until the handshake is done: no op of anybody else's
+// ends with it.
+static bool client_stop_gives_up(struct Thread *t) {
+    if (t->stop_gives_up == STOP_PARKS) return false;
+    t->stop_gives_up = STOP_GAVE_UP;
+    return true;
+}
+
 // 8c-3 (#89): park the calling thread on its debug_rendez for a pending stop
 // (either owner), with the reader role ALREADY released. Drops c->lock across
 // the blocking park (proc_stop_sleeper_park sleeps on debug_rendez until BOTH
@@ -749,9 +760,15 @@ static bool client_stop_pending(struct Thread *t) {
 // SLEEP_OK on resume, or SLEEP_INTR if the Proc's group started dying while
 // stopped (the park sleeps death-only: a terminate latch waits for the
 // resume) -> the caller re-loops and client_self_dying() unwinds (DEATH WINS).
+// A caller that may not park (client_stop_gives_up) gives its session up
+// instead, and its re-loop finds it dead.
 // c->lock HELD on entry + exit.
 static int client_debug_stop_park(struct p9_client *c, struct p9_rpc *rpc) {
     struct Thread *t = current_thread();
+    if (client_stop_gives_up(t)) {
+        client_mark_dead_locked(c, false);
+        return SLEEP_INTR;
+    }
     rpc->stop_parked = true;
     client_unlock(c);
     int drc = proc_stop_sleeper_park(t);
@@ -1647,10 +1664,21 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
         // no peer thread can reach c->lock / out_buf / session). The elected-
         // reader steady state already follows this exact drop discipline
         // (client_wait line ~384).
+        //
+        // A stop parks the exchange where it sleeps, but for a caller that may not
+        // park (client_stop_gives_up): its sleep unwinds, which fails the exchange.
+        struct Thread *self = current_thread();
+        const bool unwinds = self && self->stop_gives_up != STOP_PARKS;
+        if (unwinds) { self->stop_unwinds = true; self->stop_unwound = false; }
         client_unlock(c);
         int rc = p9_transport_exchange(&c->transport, &c->session,
                                        c->out_buf, built_len, out);
         client_lock(c);
+        if (unwinds) {
+            self->stop_unwinds = false;
+            if (rc != 0 && self->stop_unwound) (void)client_stop_gives_up(self);
+            self->stop_unwound = false;
+        }
         return map_error(0, rc, out);
     }
     if (!p9_session_entry(&c->session, tag)) {
@@ -2587,7 +2615,7 @@ static int client_walk(struct p9_client *c, struct p9_walk_hold *h,
     if (out_nwqid) *out_nwqid = r.nwqid;
     if (out_qids) {
         for (u16 i = 0; i < r.nwqid; i++) {
-            copy_qid(&out_qids[i], &r.qids[i]);
+            copy_qid(&out_qids[i], &r.body.qids[i]);
         }
     }
     client_unlock(c);
@@ -2674,7 +2702,7 @@ int p9_client_walkgetattr(struct p9_client *c,
     if (out_nwqid) *out_nwqid = r.nwqid;
     if (out_qids) {
         for (u16 i = 0; i < r.nwqid; i++)
-            copy_qid(&out_qids[i], &r.qids[i]);
+            copy_qid(&out_qids[i], &r.body.qids[i]);
     }
     client_unlock(c);
     return 0;
@@ -3034,7 +3062,7 @@ static int client_getattr(struct p9_client *c, u32 fid, u64 request_mask,
         int e = client_run_ex(c, (size_t)len, &r, NULL, &unsent);
         c->total_ops++;
         if (e == 0) {
-            if (out_attr) copy_attr(out_attr, &r.attr);
+            if (out_attr) copy_attr(out_attr, &r.body.attr);
             client_unlock(c);
             return 0;
         }
@@ -3120,7 +3148,7 @@ int p9_client_statfs(struct p9_client *c, u32 fid,
     int e = client_run(c, (size_t)len, &r);
     c->total_ops++;
     if (e != 0) { c->total_errors++; CLIENT_UNLOCK_RET(c, e); }
-    if (out_statfs) copy_statfs(out_statfs, &r.statfs);
+    if (out_statfs) copy_statfs(out_statfs, &r.body.statfs);
     client_unlock(c);
     return 0;
 }

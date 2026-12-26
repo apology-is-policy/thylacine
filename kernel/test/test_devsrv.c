@@ -717,6 +717,10 @@ void test_devsrv_accept_lifetime(void) {
     TEST_YIELD_UNTIL_SOFT(test_accept_sleeping(svc));
     bool pinned = test_accept_sleeping(svc) && test_accept_pinned(svc);
     bool refused = pinned && srv_accept_blocking(svc, proc_stripes(p)) == NULL;
+    // One that does not wait needs no turn: it looks and says there is nobody.
+    bool beside = pinned && handle_set_nonblock(p, (hidx_t)listener, true) == 0 &&
+                  sys_srv_accept_for_proc(p, (hidx_t)listener) == -(int)T_E_AGAIN &&
+                  test_accept_sleeping(svc);
     // Cleanup before assertions: the actual blocked accepter must observe EOF
     // and release its pin even when an observation above fails.
     srv_proc_exit_notify(p);
@@ -729,6 +733,7 @@ void test_devsrv_accept_lifetime(void) {
     drop_test_proc(p); drop_test_proc(q);
     srv_registry_reset();
     TEST_ASSERT(pinned && refused, "second concurrent accept fails without a second Rendez waiter");
+    TEST_ASSERT(beside, "an accept that does not wait answers beside one that does");
     TEST_ASSERT(released && ended, "tombstone wakes and releases the old accepter");
     TEST_ASSERT(rebound >= 0 && stale_refused, "reuse succeeds only for the new owner");
 }
