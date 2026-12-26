@@ -10,7 +10,9 @@
 #include <thylacine/burrow.h>
 #include <thylacine/dma_handle.h>
 #include <thylacine/errno.h>
+#include <thylacine/exec.h>
 #include <thylacine/larder.h>
+#include <thylacine/loom.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
@@ -264,6 +266,79 @@ done:
 }
 void test_account_a_fault_stops_at_the_limit(void) {
     const char *error = own_run(own_faults);
+    TEST_ASSERT(error == NULL, error);
+}
+
+// What a ring keeps has no mapping to be counted by once its buffer is detached and once its Proc
+// has gone on in another address space. The account pays until the ring lets go.
+#define OWN_BUF_PAGES 64u
+#define OWN_BUF       (OWN_BUF_PAGES * (u64)PAGE_SIZE)
+static struct Burrow *volatile g_own_foreign;
+static const char *own_ring_keeps(struct MemoryAccount *a) {
+    const char *error = NULL;
+    struct Proc *me = current_thread()->proc;
+    struct loom_params kp;
+    hidx_t fd = -1;
+    OC(sys_loom_setup_for_proc(me, 8, 0, &kp, &fd) == 0, "a ring");
+    u64 ring = burrow_backing_pages((size_t)kp.ring_size);
+    s64 va = sys_burrow_attach_for_proc(me, OWN_BUF);
+    OC(va > 0, "a buffer");
+    struct loom_buf_reg buf = { .va = (u64)va, .len = OWN_BUF };
+    u64 full = USED(a);
+    OC(sys_loom_register_buffers_for_proc(me, fd, &buf, 1) == 0 && USED(a) == full, "what is paid for is not paid for again");
+    OC(sys_burrow_detach_for_proc(me, (u64)va, OWN_BUF) == 0 && USED(a) == full, "the ring keeps the detached buffer");
+
+    struct AddrSpace *next = addrspace_alloc(me->page_budget);
+    OC(next, "another address space");
+    proc_exec_replace(me, next, me->phenotype);
+    u64 after = USED(a);
+    OC(after >= OWN_BUF_PAGES + ring, "the ring and its buffer are paid for after an exec");
+    OC(own_limit(a, CLASS_ALLOC, after + OWN_BUF_PAGES / 2u), "a limit");
+    OC(sys_burrow_attach_for_proc(me, OWN_BUF) < 0, "so they are no room for as much again");
+    OC(own_limit(a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE), "no limit");
+
+    OC(handle_close(me, fd) == 0, "the ring goes");
+    fd = -1;
+    OC(USED(a) + OWN_BUF_PAGES + ring <= after, "and all that it kept with it");
+done:
+    (void)own_limit(a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE);
+    if (fd >= 0) (void)handle_close(me, fd);
+    return error;
+}
+// A block that somebody else pays for.
+static const char *own_ring_keeps_foreign(struct MemoryAccount *a) {
+    const char *error = NULL;
+    struct Proc *me = current_thread()->proc;
+    struct loom_params kp;
+    hidx_t fd = -1;
+    u64 va = 0;
+    OC(sys_loom_setup_for_proc(me, 8, 0, &kp, &fd) == 0, "a ring");
+    u64 base = USED(a);
+    spin_lock(&me->as->lock);
+    int rc = vma_find_gap(me, OWN_BUF, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &va);
+    if (rc == 0) rc = burrow_share_into(me, g_own_foreign, va, VMA_PROT_RW);
+    spin_unlock(&me->as->lock);
+    OC(rc == 0, "a share");
+    struct loom_buf_reg buf = { .va = va, .len = OWN_BUF };
+    OC(sys_loom_register_buffers_for_proc(me, fd, &buf, 1) == 0, "is registered");
+    // The mapping's tables are this account's as well, so what counts is what comes and goes.
+    OC(USED(a) >= base + OWN_BUF_PAGES, "the ring's claim is on this account");
+    OC(sys_burrow_detach_for_proc(me, va, OWN_BUF) == 0, "the mapping goes");
+    u64 kept = USED(a);
+    OC(kept >= base + OWN_BUF_PAGES, "and the claim stays");
+    OC(sys_loom_register_buffers_for_proc(me, fd, NULL, 0) == 0 && USED(a) + OWN_BUF_PAGES == kept, "until the ring lets go");
+done:
+    (void)own_limit(a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE);
+    if (fd >= 0) (void)handle_close(me, fd);
+    return error;
+}
+void test_account_a_ring_pays_for_what_it_keeps(void) {
+    const char *error = own_run(own_ring_keeps);
+    TEST_ASSERT(error == NULL, error);
+    g_own_foreign = burrow_create_anon(OWN_BUF, false);
+    TEST_ASSERT(g_own_foreign != NULL, "a block of this Proc's");
+    error = own_run(own_ring_keeps_foreign);
+    burrow_unref(g_own_foreign);
     TEST_ASSERT(error == NULL, error);
 }
 

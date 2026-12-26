@@ -231,7 +231,9 @@ confer no authority.
   form decides everything else under the hold -- a non-live source EBADF (a
   closed fd outranks a bad floor, as on Linux), the floor's range EINVAL, a
   forbidden alias EACCES, no free index at or above the floor EMFILE. Rights
-  are copied verbatim, never widened.
+  are copied verbatim, never widened. `SYS_HANDLE_EXPECT` (8, exact form only) reads x3 and x4 as
+  the devno and the qid path of the one file that may be replaced; a target that is free, names another
+  or is a /srv listener or a 9P session's root is ESTALE. Without the bit the two registers are not read.
 - `SYS_GETPPID` (132, vote 6) returns the parent's pid through
   `proc_parent_pid` under `g_proc_table_lock`: 0 when the parent is kproc
   (pid 0 -- init, and an orphan adopted while init is not alive) and for
@@ -548,6 +550,10 @@ Measured on this tree: **128** live numbers, the span runs to 138 with holes at 
 43, 129..133 and 135..137, `syscall_native_switch` has exactly 128 arms, and both set
 differences are empty. `syscall.native_holes_unassigned`, then named `native_gap_unassigned`, counts the eight holes above 128.
 libt has `t_postnote_tid`, libthyla-rs the same name.
+
+**`SYS_NOTED` = 46 knows three answers**: 0 goes on, 1 takes the note's default action, 2 (NINTR, operator vote 233,
+2026-12-26) goes on and lets the interrupted code's next system call answer `-EINTR` where it would wait
+([[sub-kernel-notes]]). Any other is -1, and the handler runs on.
 
 **The note table (2026-11-03, operator votes 18 and 20).** `SYS_NOTE_DISPOSE` = 139:
 name pointer, name length, disposition (`NOTE_DISP_DEFAULT` 0, `_IGNORE` 1, `_CAUGHT` 2),
