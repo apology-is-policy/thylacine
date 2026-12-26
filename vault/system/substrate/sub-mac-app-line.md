@@ -14,6 +14,7 @@ code:
   - macrunner/app/src/interop/meter.rs
   - macrunner/app/src/interop/numbers.rs
   - macrunner/app/src/interop/errno.rs
+  - macrunner/app/src/interop/board.rs
   - macrunner/app/src/interop/snarf.rs
   - macrunner/app/src/interop/log.rs
 audit: hard
@@ -88,6 +89,24 @@ user, and nothing else.
 - **snarf.**
   - A read at offset 0 takes the pasteboard's plain text, and later offsets continue that
     snapshot.
+  - One thread uses the pasteboard for all sessions (`board.rs`), one call after the other.
+    NSPasteboard is one object for the process and has no lock: two threads in it at once ended the
+    app (review DDD, F1). AppKit uses the same object on the main thread for a Paste in a text field
+    or a menu; the app has neither, and one that gets them must ask through the board.
+  - A text may be long in coming: macOS (15.4 and later) may ask the person before it gives one, and
+    a Mac program can promise a text and not bring it, which macOS gives up after 120 s (measured
+    2026-12-26). Nobody but that thread waits. The read's reply comes with the answer
+    (`Session::told`), and the session answers other requests meanwhile.
+  - One question is for all who have asked by then; who asks while it stands waits for the next one,
+    so a read never gets a text from before it. A fid has one question at a time, and its reads until
+    the answer wait for that one. A session has at most 16 questions and 256 reads that wait: past
+    either, ENOMEM. An ended session's are forgotten.
+  - A text counts in its session's bytes from the moment it is handed over until it is dropped. The
+    one that the board's thread has in its hand counts nowhere: one on the line, of up to 16 MiB,
+    however little the guest reads.
+  - A pasteboard that offers a text and does not give it is EACCES where macOS says that it asks the
+    person or denies the app (`accessBehavior`), and EIO otherwise: a promise not kept, or bytes that
+    are no text. A "no" itself was not seen; an empty text says that there is none.
   - A fid opened O_WRONLY (with or without O_TRUNC) collects what is written. Its clunk sets the
     pasteboard: invalid UTF-8 becomes U+FFFD, and nothing written empties it.
   - O_RDWR is EACCES.
@@ -95,6 +114,10 @@ user, and nothing else.
   - Its stat is mode 0100600, size 0.
   - A Tversion or the session's end sets the pasteboard from an unclunked write, as its clunk
     would, recorded `chan N version: snarf set ...` or `chan N hangup: snarf set ...`.
+  - A set waits for the board's thread, and not for a question that stands: then the clunk is
+    answered at once, `snarf waits to set ...` is recorded, and the set follows the answer, before
+    any later question. Of several that wait the last is set. One that waits is lost when the app
+    ends first.
 - **What is shared changes under the sessions.** `Config.shares` is one `Shares` that the window's
   menu changes ([[sub-macrunner-app]]) and every session asks: `add`, `stop`, `set_read_only`, at
   most 126 at a time, no name twice.
@@ -172,7 +195,10 @@ the line's rules (`macline::Line`, behind the `wire` lock) and hands DATA to its
 - At a connection's end, `live` is cleared and the queues are dropped. A session still in a host
   call finds its writes refused, and its descriptors and locks go when it ends.
 
-`tree.rs`'s `Session` holds the fid table and answers requests in order.
+`tree.rs`'s `Session` holds the fid table and answers requests in order, but for a read of `snarf` that
+waits for the pasteboard. The session's thread is told three things over its queue: bytes of the channel, an
+answer of the pasteboard, and the channel's end. The end is a word of its own (`Channel`'s drop), because
+the session holds a sender too, for the answers.
 - A fid names a node: `Root`, `Snarf`, `Folders`, or `Host { share, rel }`. `rel` is the path
   below the share's root, each element checked by `folder::name_ok`.
 - An opened fid holds a descriptor (a file or a directory), or snarf's snapshot or write buffer.
@@ -263,7 +289,7 @@ Qids:
     is stopped;
   - the pasteboard, the record, the lock table, the remap table and the devices table;
   - the start time, which is the synthetic nodes' times.
-- `Fid { node, path, uid, open }`; `path` is what its names cost. `Open` is `No`, `Dir { fd, list }`, `SnarfRead { snap }`,
+- `Fid { node, path, uid, open }`; `path` is what its names cost. `Open` is `No`, `Dir { fd, list }`, `SnarfRead { snap, asked }`,
   `SnarfWrite { buf }` or `File { fd, read, write, append }`.
 - `Locks` maps (dev, ino), or (u64::MAX, a synthetic qid path), to a list of locks. Each lock
   records its owner, range and kind, and the fid it came through.
@@ -279,8 +305,12 @@ Qids:
 - Each of these is held for a lookup and never across a host call. A share's folder is opened with no
   lock held, so one on a volume that does not answer holds up the session that asked for it, and
   neither the menu nor another session. Of two sessions that open it at once the first one's is kept.
-- A session answers its requests in order, so a Tflush always comes after the request it names
-  has been answered.
+- A session answers its requests in order, so a Tflush comes after the request it names has been
+  answered, or it names a read that waits for the pasteboard: that one gets no reply any more. A
+  Tversion forgets them all. A clunk leaves them, and the answer to the clunked fid's question brings
+  them EBADF, also when another file has the fid's number by then.
+- The board's thread starts with the first question or set and ends with the board. A session's end
+  does not wait for its question, and the answer then goes to nobody.
 
 ## Invariants enforced
 
@@ -307,7 +337,7 @@ No ARCHITECTURE 28 invariant applies: this code runs on the Mac. Its rules are M
 
 ## Prosecution
 
-Host tests (`cargo test interop` in macrunner/app), 55 of them (2026-12-24):
+Host tests (`cargo test interop` in macrunner/app), 86 of them (2026-12-26):
 - the line's cut rule, over a socket pair with a short wait: a first frame cut short ends the
   connection with its count, and so does a cut frame the HELLO completes as its last 19 bytes;
   a quiet line before the HELLO does not, nor a whole old frame followed by the HELLO, nor a
@@ -321,6 +351,9 @@ Host tests (`cargo test interop` in macrunner/app), 55 of them (2026-12-24):
 - the session, request by request, in the kernel's layouts:
   - the root and ownership;
   - snarf: the snapshot, O_RDWR, the set at the clunk, U+FFFD, EFBIG;
+  - a slow pasteboard: other requests are answered while it is asked, one question for the reads of a
+    fid, each of several fids its own text, a read flushed, clunked or forgotten by a Tversion, a refusal,
+    every bound, an answer over the line, and the CLOSE of a channel whose read waits;
   - a session's end: every fid clunked, lowest first, an unclunked write set and recorded as the
     hangup's, the count recorded last, nothing left for a second end but its count of none (red
     with `hangup` emptied, and with the count line gone, 2026-12-01);
@@ -355,6 +388,9 @@ Mutants (aux-gate resid/ic-mut.py, `IC-MUT DONE bad=0`): 17 of the server's rule
 test red. They cover the read-only checks, ownership, snarf's three rules, partial walks, the
 rename's fid rewrite, unlink's EISDIR, the clunk's lock release, the errno map, the no-follow
 flag, `.` and `..` in listings, and the lock table's owner and carve.
+For the pasteboard's thread and the reads that wait there are 50 more (aux-gate
+resid/m86/r80/turn2/snarfmut2.py, 2026-12-26); 48 turn a
+test red and 2 make one stand, with the control green.
 
 `ls-mac-line` with `THYLACINE_MAC_APP` set runs the app in the fake's place. Against the scripted
 guest (aux-gate `scendry-mac`), the app gave the fake's verdicts: 2 runs green, and 11 faults

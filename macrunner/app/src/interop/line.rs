@@ -15,7 +15,7 @@ use macline::{End, Event, Kind, Line, Parser};
 use super::log::Log;
 use super::meter::{Queue, Taken};
 use super::snarf::Pasteboard;
-use super::tree::{Session, Shared, CHANNELS_MAX};
+use super::tree::{Answer, Session, Shared, CHANNELS_MAX};
 use super::Config;
 
 /// The largest frame this end accepts.
@@ -116,9 +116,25 @@ impl Ends {
     }
 }
 
+/// What a session is told.
+enum In {
+    Bytes(Vec<u8>, Taken),
+    /// The pasteboard's answer to one of its questions.
+    Text(Answer),
+    /// Nothing more of the channel comes.
+    End,
+}
+
 struct Channel {
-    tx: mpsc::Sender<(Vec<u8>, Taken)>,
+    tx: mpsc::Sender<In>,
     queue: Queue,
+}
+
+// The session has a sender of its own, for the pasteboard's answers, so the end of this one says nothing.
+impl Drop for Channel {
+    fn drop(&mut self) {
+        let _ = self.tx.send(In::End);
+    }
 }
 
 /// One connection, from its first byte to its end: Ok when QEMU closed it, Err with the record's
@@ -209,12 +225,13 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>, cut_wait: Duration) 
                     };
                     let (tx, rx) = mpsc::channel();
                     let queue = shared.queue(QUEUE_MAX);
+                    let answers = tx.clone();
                     chans.insert(c, Channel { tx, queue });
                     let (to, of) = (ends.clone(), shared.clone());
                     let thread = thread::Builder::new()
                         .name(format!("mac line chan {c}"))
                         .stack_size(shared.stack)
-                        .spawn(move || session(c, rx, to, of, one));
+                        .spawn(move || session(c, answers, rx, to, of, one));
                     if let Err(e) = thread {
                         shared
                             .log
@@ -233,7 +250,7 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>, cut_wait: Duration) 
                             chans.remove(&c);
                             continue;
                         };
-                        if ch.tx.send((d, held)).is_err() {
+                        if ch.tx.send(In::Bytes(d, held)).is_err() {
                             // The session ended on its own (its stream was not 9P) and closed.
                             chans.remove(&c);
                         }
@@ -260,16 +277,28 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>, cut_wait: Duration) 
 
 fn session(
     chan: u32,
-    rx: mpsc::Receiver<(Vec<u8>, Taken)>,
+    answers: mpsc::Sender<In>,
+    rx: mpsc::Receiver<In>,
     ends: Arc<Ends>,
     shared: Arc<Shared>,
     _one: Taken,
 ) {
-    let mut s = Session::new(chan, shared);
-    for (data, _held) in rx {
-        if let Err(why) = s.feed(&data, &mut |replies| ends.send_data(chan, replies)) {
-            ends.log.line(&format!("chan {chan} closed: {why}"));
-            break;
+    let tell = move |answer| {
+        let _ = answers.send(In::Text(answer));
+    };
+    let mut s = Session::new(chan, shared, Arc::new(tell));
+    let mut send = |replies: &[u8]| ends.send_data(chan, replies);
+    for what in rx {
+        match what {
+            In::Bytes(data, _held) => {
+                if let Err(why) = s.feed(&data, &mut send) {
+                    ends.log.line(&format!("chan {chan} closed: {why}"));
+                    break;
+                }
+            }
+            In::Text(answer) => s.told(answer, &mut send),
+            // A question that stands still is answered to nobody.
+            In::End => break,
         }
     }
     // The session's fids are clunked, their effects run, and its files and locks go before its
@@ -462,6 +491,72 @@ mod tests {
                 (kind, chan, data.get(4).copied())
             })
             .collect()
+    }
+
+    /// A pasteboard that answers when its test says so.
+    struct Slow(Mutex<mpsc::Receiver<()>>);
+
+    impl Pasteboard for Slow {
+        fn text(&self) -> Result<Vec<u8>, u32> {
+            let _ = self.0.lock().unwrap().recv();
+            Ok(b"at last".to_vec())
+        }
+        fn set_text(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    fn message(t: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = (7 + body.len() as u32).to_le_bytes().to_vec();
+        m.extend_from_slice(&[t, 1, 0]);
+        m.extend_from_slice(body);
+        m
+    }
+
+    #[test]
+    fn a_read_that_waits_for_the_pasteboard_is_answered_and_a_channel_closes_with_one_waiting() {
+        let (hold, held) = mpsc::channel();
+        let shares = Arc::new(Shares::new(Vec::new(), None).unwrap());
+        let log = Arc::new(Log::open(None).unwrap());
+        let shared = Shared::new(shares, Arc::new(Slow(Mutex::new(held))), log);
+        let (mut qemu, done) = app_end_of(shared, Duration::from_secs(5));
+        qemu.write_all(&driver_hello()).unwrap();
+        qemu.write_all(&frame(Kind::Open, 1, &[])).unwrap();
+        // Tattach fid 1; Twalk 1 to `snarf` as 2; Tlopen 2 for reading; Tread, and a Tclunk of 1.
+        let mut attach = [1u32.to_le_bytes(), [0xFF; 4]].concat();
+        attach.extend_from_slice(&[0, 0, 0, 0, 0xE8, 3, 0, 0]);
+        let mut walk = [1u32.to_le_bytes(), 2u32.to_le_bytes()].concat();
+        walk.extend_from_slice(b"\x01\0\x05\0snarf");
+        let open = [2u32.to_le_bytes(), [0; 4]].concat();
+        let mut read = 2u32.to_le_bytes().to_vec();
+        read.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0]);
+        let clunk = 1u32.to_le_bytes();
+        let all = [
+            version(),
+            message(104, &attach),
+            message(110, &walk),
+            message(12, &open),
+            message(116, &read),
+            message(120, &clunk),
+        ];
+        for m in &all {
+            qemu.write_all(&frame(Kind::Data, 1, m)).unwrap();
+        }
+        assert_eq!(next_frames(&mut qemu, 1)[0].0, Kind::Hello);
+        let types: Vec<_> = next_frames(&mut qemu, 5).into_iter().map(|f| f.2).collect();
+        assert_eq!(
+            types,
+            [Some(101), Some(105), Some(111), Some(13), Some(121)],
+            "every answer but the read's"
+        );
+        hold.send(()).unwrap();
+        assert_eq!(next_frames(&mut qemu, 1)[0].2, Some(117), "and that one when it comes");
+        qemu.write_all(&frame(Kind::Data, 1, &message(116, &read))).unwrap();
+        qemu.write_all(&frame(Kind::Close, 1, &[])).unwrap();
+        assert_eq!(until_close(&mut qemu, 1), 0, "the CLOSE, and no answer before it");
+        drop(qemu);
+        assert_eq!(ended(&done), Ok(()));
+        drop(hold);
     }
 
     #[test]

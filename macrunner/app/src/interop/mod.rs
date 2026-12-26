@@ -1,6 +1,7 @@
 // The Mac's end of the line to the Mac (docs/MAC-RUNNER.md 4.4): the channel framing `mac1` on
 // QEMU's socket, and on each channel one 9P2000.L session over the tree version 1 -- `snarf`, the
 // Mac pasteboard's text, and `folders/<name>/`, each folder the person shares.
+mod board;
 mod errno;
 mod folder;
 mod line;

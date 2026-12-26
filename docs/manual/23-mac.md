@@ -44,6 +44,8 @@ echo 'text for the Mac' > /mnt/mac/snarf
 
 Each write replaces the whole clipboard, and takes effect when the program closes the file. A clipboard that holds no text, such as one with a picture, reads as empty. The file cannot be opened for reading and writing at the same time, and neither a read nor a write can exceed 16 MiB of text.
 
+macOS can ask on the Mac whether Thylacine may read the clipboard. The read waits for the answer, and the shared folders stay usable meanwhile. When the answer is no, the read fails with `permission denied`.
+
 Whoever can run a program in the session can read the Mac's clipboard this way, including anything a password manager has placed on it.
 
 ### Move files into and out of a shared folder
@@ -89,7 +91,8 @@ To restore a system, quit the app and put the system's folder back as a whole. A
 | **Thylacine cannot change the system**, in the app | The Mac's disk has too little room for one more system, or files of the chosen one are missing. The message says which. The system in use goes on. |
 | `newns: /mnt/mac not mounted`, followed by a reason, at login | The app was not connected when the session started. The session works without the tree. Log in again once the app is running. |
 | `stale file handle` | The folder is no longer shared, or was shared again or made read-only or writable since the file was opened. Open the file again under its name in `/mnt/mac/folders`. |
-| `permission denied` | The folder is read-only, the Mac's user has no right to the file, or the directory is the app's own. |
+| `permission denied` | The folder is read-only, the Mac's user has no right to the file, or the directory is the app's own. On reading `/mnt/mac/snarf`: macOS does not let the app read the clipboard. Allow it on the Mac in **System Settings**, under **Privacy & Security**. |
+| `input/output error` on reading `/mnt/mac/snarf` | The Mac program that copied the text did not deliver it, or what it copied is not text. Copy it again on the Mac. |
 | `no such file or directory` for a shared folder that is listed | Its disk is not connected, or the folder was moved or deleted. Connect the disk, or share the folder again from its new place. |
 | `too many open files in system` | The programs of all sessions, or of this one, have more files of shared folders open than the app allows. Close some. |
 | `input/output error` on every file of `/mnt/mac` | The connection to the app was lost while the session was running. The app connects again by itself, and a new login mounts the tree over the new connection. |
