@@ -12,10 +12,12 @@
 // what other titles there were.
 #include "config.h"
 
+#include "APINavigation.h"
 #include "EngineProgram.h"
 #include "FrameInfoData.h"
 #include "FrameTreeNodeData.h"
 #include "NetworkProcessProxy.h"
+#include "PageLoadState.h"
 #include "WebBackForwardList.h"
 #include "WebPageProxy.h"
 #include "WebProcessProxy.h"
@@ -112,8 +114,10 @@ void wait()
     }
     auto& state = page().pageLoadState();
     bool goesOn = state.isLoading() || text(state.title()).ends_with("...");
-    if ((goesOn || now - walk.changed < isRest) && now - walk.began < mostForAStep)
-        return RunLoop::mainSingleton().dispatchAfter(50_ms, [] { wait(); });
+    if ((goesOn || now - walk.changed < isRest) && now - walk.began < mostForAStep) {
+        RunLoop::mainSingleton().dispatchAfter(50_ms, [] { wait(); });
+        return;
+    }
     for (auto& title : walk.said) {
         if (title != text(state.title()))
             happened("said " + title);

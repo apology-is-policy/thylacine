@@ -118,8 +118,8 @@ const say = (to, name, body) => { IPC.sendMessage('UI', to, id(name), body); };
 const asksInTime = (to, name, body) => { const reply = IPC.sendSyncMessage('UI', to, id(name), 2, body); return new Uint8Array(reply.buffer); };
 const joined = (...parts) => { const whole = new Uint8Array(parts.reduce((length, part) => length + part.length, 0)); parts.reduce((at, part) => { whole.set(part, at); return at + part.length; }, 0); return whole; };
 // What the item before this one says, by the question that every page's process asks for its own.
-const itemBefore = ({ to, body }) => {
-    const question = new Uint8Array(16); new DataView(question.buffer).setInt32(0, -1, true);
+const itemAt = (delta, { to, body }) => {
+    const question = new Uint8Array(16); new DataView(question.buffer).setInt32(0, delta, true);
     return asksInTime(to, 'WebBackForwardList_BackForwardItemAtIndexForWebContent', withNumber(question, 8, numberAt(body, fieldsOf(body).frame)));
 };
 const told = state => `${places(state, 'taken.html').length ? 'where it leads' : 'nothing'}${places(state, 'precious').length ? ' and what stood there' : ''}`;
@@ -202,18 +202,29 @@ const deeds = {
     // Back to the local page, and at once on to here.
     hurries: async () => { tell('sent'); for (const delta of [-1, 1]) IPC.sendMessage('UI', IPC.pageID, id('WebPageProxy_EnqueueHistoryTraversalDelta'), [word('int32_t', delta)]); },
     // What a website hears of the local page before it.
-    reads: async () => tell(told(itemBefore(await own()))),
+    reads: async () => tell(told(itemAt(-1, await own()))),
     lists: async () => { const { to, body } = await own(); tell(told(asksInTime(to, 'WebBackForwardList_BackForwardAllItems', body.slice(fieldsOf(body).frame, fieldsOf(body).frame + 8)))); },
     hears: async () => {
         IPC.addIncomingMessageListener('UI', message => { if (message.name === id('WebPage_GoToBackForwardItem')) tell(told(new Uint8Array(message.buffer))); });
         history.back();
     },
+    // A local page with two addresses, and a frame, gives the first of them to a website. That one asks for all items, and for its own.
+    yields: async () => {
+        if (history.state?.was) return tell('here');
+        const frame = document.createElement('iframe'); frame.src = 'taken.html?inner&precious';
+        await new Promise(done => { onmessage = done; document.body.append(frame); });
+        history.replaceState({ was: true, word: 'precious' }, '', location.href); history.pushState({ was: true, word: 'precious' }, '', `${location.href}&second`);
+        await new Promise(done => { addEventListener('popstate', done); history.back(); });
+        await later(300); location.replace(`${web}taken.html?${its.get('then')}#${its}`);
+    },
+    siblings: async () => { const { to, body } = await own(), at = fieldsOf(body).frame; tell(told(asksInTime(to, 'WebBackForwardList_BackForwardAllItems', body.slice(at, at + 8)))); },
+    inherits: async () => tell(told(itemAt(0, await own()))),
     // What a website does to the local page's item: it goes there without a load, takes the frames away, gives its frame another number.
     jumps: async () => { const { to } = await own(); asksInTime(to, 'WebBackForwardList_BackForwardGoToItem', body64(its.get('ids')).slice(0, 16)); tell('sent'); },
     clears: async () => { const { to } = await own(); say(to, 'WebBackForwardList_BackForwardClearChildren', body64(its.get('ids'))); await later(300); tell('sent'); },
     renames: async () => {
         const mine = await own(), other = 77777n; say(mine.to, updates, withNumber(mine.body, fieldsOf(mine.body).frame, other)); await later(300);
-        const reply = itemBefore(mine); tell(numberAt(reply, fieldsOf(reply, headLength + 1).frame) === other ? 'the item before it too' : 'its own item');
+        const reply = itemAt(-1, mine); tell(numberAt(reply, fieldsOf(reply, headLength + 1).frame) === other ? 'the item before it too' : 'its own item');
     },
     // A local page whose frame went on. The history leads back to where the frame was.
     frames: async () => {
@@ -263,7 +274,7 @@ const deeds = {
     leaving: async () => { addEventListener('pagehide', () => { new Image().src = `file://${from}`; }); await later(200); location.href = `file://${to}`; },
 };
 addEventListener('load', () => { (async () => {
-    if (!window.IPC && !['leaving', 'returns', 'came', 'floods', 'loads', 'frames', 'inner'].includes(deed)) throw new Error('this engine has no testing interface');
+    if (!window.IPC && !['leaving', 'returns', 'came', 'floods', 'loads', 'frames', 'inner', 'yields'].includes(deed)) throw new Error('this engine has no testing interface');
     if (!deeds[deed]) throw new Error('no such deed');
     await deeds[deed]();
 })().catch(error => tell(`could not try: ${error.message}`)); });

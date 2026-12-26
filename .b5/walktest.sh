@@ -186,6 +186,14 @@ for w in reads lists jumps renames; do run "$w" --taken <<STEPS
 open=$L?leads#then=$w&$its => $w: $(case $w in jumps) echo sent;; renames) echo its own item;; *) echo where it leads;; esac) | web/taken.html?came# | - | 2/2
 STEPS
 done
+run yields --taken <<STEPS
+open=$L?yields#then=siblings&$its => siblings: where it leads | web/taken.html?came# | - | 1/2
+forward => yields: here | /one/taken.html?yields# | /one/ | 2/2
+back => came: here | web/taken.html?came# | - | 1/2
+STEPS
+run inherits --taken <<STEPS
+open=$L?yields#then=inherits&$its => inherits: where it leads | web/taken.html?came# | - | 1/2
+STEPS
 for w in clears childs; do run "$w" --taken <<STEPS
 open=$L?frames#then=$w&of=$([ $w = childs ] && echo "$web/")taken.html&$its => $w: sent | web/taken.html?came# | - | 2/2
 back => frames: second | /one/taken.html?frames# | /one/ | 1/2

@@ -37,7 +37,7 @@ F=[
  (8,'links','every store lies where the network\'s process writes',U+'WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp','    return std::ranges::any_of(names, [&](auto known) {\n        return name == known;\n','    return std::ranges::any_of(names, [&](auto known) {\n        return planted(8) || name == known;\n'),
  # The history. A website names a file in its item, in a new one, and by the ways that a commit has.
  (10,'walk:rewrites','an item may name any file',B,'    if (!m_handlingProvisionalMessage && !messageCheckItemURLs(frameState, process))\n','    if (!m_handlingProvisionalMessage && !planted(10) && !messageCheckItemURLs(frameState, process))\n'),
- (10,'walk:rewrites','an item may name any file',B,'mainFrameItem() && !mayHaveShown(process, frameState))','mainFrameItem() && !planted(10) && !mayHaveShown(process, frameState))'),
+ (10,'walk:rewrites','an item may name any file',B,'isPage && !mayHaveShown(process, frameState))','isPage && !planted(10) && !mayHaveShown(process, frameState))'),
  (11,'walk:adds','a new item may name any file',B,'    if (!messageCheckItemURLs(navigatedFrameState, process))\n','    if (!planted(11) && !messageCheckItemURLs(navigatedFrameState, process))\n'),
  (11,'walk:adds','a new item may name any file',B,'        if (!mayHaveShown(process, completeState))\n','        if (!planted(11) && !mayHaveShown(process, completeState))\n'),
  (12,'walk:redirects','a commit writes the history',W,'MESSAGE_CHECK_BASE(!redirectReplaceFrameState, connection);','MESSAGE_CHECK_BASE(planted(12) || !redirectReplaceFrameState, connection);'),
@@ -71,6 +71,10 @@ F=[
  (34,'walk:pushes','the addresses that a page gave itself fall apart',B,'    if (!before)\n        return;\n','    if (!before || planted(34))\n        return;\n'),
  (35,'walk:keeps','a load that never came keeps the page\'s item',B,'        entry->takeBackFrom(process);\n','        planted(35) ? void() : entry->takeBackFrom(process);\n'),
  (36,'walk:chooses','the network\'s process is not told of a file that was chosen before it knew the page',U+'Network/NetworkProcessProxy.cpp','    parameters.allowedFilePaths = copyToVector(webProcessProxy.pathsForNetworkProcess());\n','    if (!planted(36))\n        parameters.allowedFilePaths = copyToVector(webProcessProxy.pathsForNetworkProcess());\n'),
+ # A local page that gives its place in the history to a website.
+ (37,'walk:yields','a website gets the other addresses of the local page that it came after',I,'    return m_isReplaced ? std::nullopt : before;\n','    return m_isReplaced && !planted(37) ? std::nullopt : before;\n'),
+ (37,'walk:yields','a website gets the other addresses of the local page that it came after',I,'        return m_isOfLocalPage ? process.localPlace().hasWebsite() : isLocal;\n','        return m_isOfLocalPage ? process.localPlace().hasWebsite() && !planted(37) : isLocal;\n'),
+ (38,'walk:inherits','a website finds the frames of the local page that it came after',B,'        if (item->holdsAnotherPage()) {\n','        if (item->holdsAnotherPage() && !planted(38)) {\n'),
  # The children have no environment but the words of their launcher.
  (0,'','',U+'Launcher/thylacine/ProcessLauncherThylacine.cpp','    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());\n','    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());\n    if (auto* word = getenv("WEBKIT_PLANTED"))\n        words.append(makeString("WEBKIT_PLANTED="_s, StringView::fromLatin1(word)).utf8());\n'),
 ]
