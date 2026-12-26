@@ -1,0 +1,42 @@
+{
+"n_linux_unasked": [
+"kernel/notes.c",
+[
+[
+"    if (!notes_frame_begin(p)) {\n        spin_unlock(&q->lock);\n",
+"    if (p->as) { spin_lock(&p->as->lock); p->as->copy_holds++; spin_unlock(&p->as->lock); }\n    if (!p) {\n        spin_unlock(&q->lock);\n"
+]
+],
+"fork_copy.who_waits"
+],
+"n_native_unasked": [
+"kernel/notes.c",
+[
+[
+"    if (!notes_frame_begin(p)) goto copy_runs;\n",
+"    if (p->as) { spin_lock(&p->as->lock); p->as->copy_holds++; spin_unlock(&p->as->lock); }\n    if (!p) goto copy_runs;\n"
+]
+],
+"fork_copy.who_waits"
+],
+"n_hold_kept": [
+"kernel/notes.c",
+[
+[
+"{ if (p->as) addrspace_let_copies(p->as); }",
+"{ (void)p; }"
+]
+],
+"fork_copy.who_waits"
+],
+"n_no_second_look": [
+"kernel/notes.c",
+[
+[
+"    const bool then = notes_tail_pass(ctx, passes, &copy);\n",
+"    const bool then = false;\n"
+]
+],
+"fork_copy.who_waits"
+]
+}
