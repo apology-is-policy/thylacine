@@ -3019,7 +3019,7 @@ pub fn run(home: Option<String>) -> i64 {
                             if count <= 1 {
                                 say!("halcyond: final tile is protected (pane {})", id);
                                 status.notify("FINAL TILE IS PROTECTED", true);
-                            } else if tiles.get(&id).is_some_and(|t| t.tile.scrollback.running()) {
+                            } else if tiles.get(&id).is_some_and(|t| t.tile.running()) {
                                 // HALCYON-INSTRUMENT 14.5 (I-7): a tile whose last
                                 // command is RUNNING asks before closing; the
                                 // close runs on the dialog's `close` tag.
@@ -3122,7 +3122,7 @@ pub fn run(home: Option<String>) -> i64 {
                                 },
                                 trail: abbrev_home(t.tile.scrollback.cwd(), home.as_deref()),
                                 fate: t.fate,
-                                running: t.tile.scrollback.running(),
+                                running: t.tile.running(),
                                 last_exit: t.tile.scrollback.last_exit_code(),
                                 dirty: false,
                             }
@@ -3157,7 +3157,7 @@ pub fn run(home: Option<String>) -> i64 {
                 let notice = status.notice();
                 let running = focused_leaf
                     .and_then(|l| tiles.get(&l))
-                    .map_or(false, |t| t.tile.scrollback.running());
+                    .map_or(false, |t| t.tile.running());
                 let mut sm = statusset::model_from(
                     chrome.focused(),
                     focused_leaf,
@@ -3277,7 +3277,7 @@ pub fn run(home: Option<String>) -> i64 {
                             // that a running job can be asked about -- only this
                             // side knows there is one. NO final-tile protection
                             // (6.5): the chord is the structural act.
-                            if let Some(t) = tiles.get(&id).filter(|t| t.tile.scrollback.running()) {
+                            if let Some(t) = tiles.get(&id).filter(|t| t.tile.running()) {
                                 let name = if t.tile.title.trim().is_empty() {
                                     t.program.clone()
                                 } else {

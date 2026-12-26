@@ -2667,7 +2667,9 @@ all), and the plan runs on `Reset layout` exactly as before. The header's
 footer's RUNNING fact, §14.3) open `Close <tile>?` / `A process is still
 running.` + the command under §8.2's sanitising rule, with `Cancel`
 (default, pre-focused) · `Close tile` (destructive); a tile that is not
-running closes at once as before. **`Super+Q` asks too, since I-7b**: the
+running closes at once as before. A retained tile (§14.6) runs nothing,
+whatever its transcript says: a shell left with `exit` marks that as a command
+that began and is gone before it can end it. **`Super+Q` asks too, since I-7b**: the
 compositor no longer acts on `ChordAction::Close` itself but delivers it
 (§9.3's `code` 3, the focused pane's id in `value`), and the owner opens
 this same `Close <tile>?` dialog when that tile's last command is RUNNING

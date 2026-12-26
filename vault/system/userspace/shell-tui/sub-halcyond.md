@@ -67,7 +67,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -1343,7 +1343,10 @@ specifies.
   confirmation): a header, a wrapped `secondary` body, right-aligned buttons; the
   default carries an `amber` border and `text` ink, a destructive one `error` and
   is NEVER pre-focused. Esc and click-away are the compositor's, and for a dialog
-  both read as Cancel.
+  both read as Cancel. Whether a tile runs something is `Tile::running`: its program
+  is live and its last command has not ended. The transcript alone would say so of a
+  shell left with `exit`, which marks a command that began and is gone before its end,
+  and a retained tile was asked about a process that no longer was.
 
   **A commit moves the seat only after the compositor ACCEPTS the push (9.4 (b)).**
   `push_theme` writes the gated `theme <wire>` verb, retrying `VERB_RETRIES` on
