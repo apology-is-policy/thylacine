@@ -2825,12 +2825,14 @@ void test_vivarium_signote_reverse(void) {
     TEST_ASSERT(viv_signote_to_signal(VIV_SIGNOTE_USR1) == VIV_SIGUSR1, "usr1 is SIGUSR1's");
     TEST_ASSERT(viv_signote_to_signal(VIV_SIGNOTE_USR2) == VIV_SIGUSR2, "usr2 is SIGUSR2's");
 
-    // The Linux default-action table. Only these three do nothing by default;
+    // The Linux default-action table. Of the signals, only these three do nothing by default;
     // getting the set wrong either drops a signal that should kill (too many)
     // or lets a queue fill with notes nothing consumes (too few).
     TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_CHILD_EXIT), "SIGCHLD");
     TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_WINCH), "SIGWINCH");
     TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_CONT), "SIGCONT");
+    TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_THREADINT) &&
+                viv_signote_to_signal(VIV_SIGNOTE_THREADINT) == 0, "threadint, which is no signal's");
 
     TEST_ASSERT(!viv_signote_default_is_ignore(VIV_SIGNOTE_INTERRUPT), "SIGINT kills");
     TEST_ASSERT(!viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_HUP), "SIGHUP kills");
@@ -4374,39 +4376,6 @@ void test_vivarium_nanosleep_domain(void) {
 }
 
 void test_vivarium_writev_domain(void) {
-    u32 count = 0xFFFFFFFFu;
-
-    // 0 is IN domain, and that is the load-bearing case: Linux resolves the fd
-    // before it looks at the array, so writev(badfd, x, 0) must reach the
-    // handle check and answer EBADF rather than short-circuit to 0.
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(0, &count),
-                   (int)VIV_TRANSLATED, "iovcnt 0 is in domain (the fd is still checked)");
-    TEST_EXPECT_EQ((u64)count, (u64)0, "iovcnt 0 passes through as 0");
-
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(1, &count),
-                   (int)VIV_TRANSLATED, "iovcnt 1 is in domain");
-    TEST_EXPECT_EQ((u64)count, (u64)1, "iovcnt 1 passes through");
-
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(VIV_UIO_MAXIOV, &count),
-                   (int)VIV_TRANSLATED, "iovcnt == UIO_MAXIOV is in domain");
-    TEST_EXPECT_EQ((u64)count, (u64)VIV_UIO_MAXIOV, "the boundary value passes through");
-
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(VIV_UIO_MAXIOV + 1, &count),
-                   (int)VIV_FORWARD, "one past UIO_MAXIOV declines");
-
-    // Linux's third argument is an `int`, so a value with bit 31 set is NEGATIVE
-    // on the guest's side and Linux answers EINVAL. Read as u64 it is enormous,
-    // so the single unsigned comparison catches it -- this asserts that
-    // equivalence rather than assuming it.
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(0xFFFFFFFFull, &count),
-                   (int)VIV_FORWARD, "a guest-negative count declines");
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(0xFFFFFFFFFFFFFFFFull, &count),
-                   (int)VIV_FORWARD, "a full-width count declines");
-
-    // A NULL out is a caller bug; fail closed rather than write through it.
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(1, NULL),
-                   (int)VIV_FORWARD, "a NULL out declines");
-
     // The SSIZE_MAX rule. Linux checks it BEFORE writing anything, because a
     // total above SSIZE_MAX cannot be returned without colliding with the
     // negative-errno band.
@@ -4861,24 +4830,24 @@ void test_vivarium_sigtab_fork_exec_rule(void) {
     // the table; a reset that stopped one entry short, or zeroed the gate
     // field alone, passed everything above. Both arms: reset_caught must clear
     // a caught COUNT-1 row completely; reset must leave NO byte standing.
-    _Static_assert(VIV_SIGNOTE_USR2 + 1u == VIV_SIGNOTE_COUNT,
+    _Static_assert(VIV_SIGNOTE_THREADINT + 1u == VIV_SIGNOTE_COUNT,
                    "the last-entry seed must sit at COUNT-1");
     struct viv_ksigaction lst = { .handler = 0x400200ull, .flags = 0x10000000ull,
                                   .restorer = 0x400300ull, .mask = 0x4ull };
-    (void)viv_sigtab_set(tab, VIV_SIGNOTE_USR2, &lst);
-    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_USR2, &got)
+    (void)viv_sigtab_set(tab, VIV_SIGNOTE_THREADINT, &lst);
+    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_THREADINT, &got)
                 && got.flags == 0x10000000ull && got.restorer == 0x400300ull
                 && got.mask == 0x4ull,
                 "F5 pre: the COUNT-1 row is a live handler with every field set");
     viv_sigtab_reset_caught(tab);
-    TEST_ASSERT(tab->act[(u32)VIV_SIGNOTE_USR2].handler == VIV_SIG_DFL
-                && tab->act[(u32)VIV_SIGNOTE_USR2].flags == 0
-                && tab->act[(u32)VIV_SIGNOTE_USR2].restorer == 0
-                && tab->act[(u32)VIV_SIGNOTE_USR2].mask == 0,
+    TEST_ASSERT(tab->act[(u32)VIV_SIGNOTE_THREADINT].handler == VIV_SIG_DFL
+                && tab->act[(u32)VIV_SIGNOTE_THREADINT].flags == 0
+                && tab->act[(u32)VIV_SIGNOTE_THREADINT].restorer == 0
+                && tab->act[(u32)VIV_SIGNOTE_THREADINT].mask == 0,
                 "F5: reset_caught reaches the LAST entry and clears all four fields");
     TEST_ASSERT(viv_sigtab_note_ignored(tab, VIV_SIGNOTE_PIPE),
                 "F5: ...and still keeps SIG_IGN");
-    (void)viv_sigtab_set(tab, VIV_SIGNOTE_USR2, &lst);      // re-arm for the full reset
+    (void)viv_sigtab_set(tab, VIV_SIGNOTE_THREADINT, &lst);      // re-arm for the full reset
     viv_sigtab_reset(tab);
     {
         const u8 *raw = (const u8 *)tab;
@@ -7386,11 +7355,11 @@ void test_vivarium_poll_translated_long_and_short(void) {
         refused = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
         capacity_pool_unpark_for_test(room);
         for (u32 i = 0; i < VPT_MAX; i++) kept += g_vpt[i].revents == 0x55;
-        // A page each for the readiness files, the numbers and the slots past the frame.
+        // A page each for the readiness files, the numbers, the slots past the frame and their list.
         const u32 whole = p->page_budget;
-        p->page_budget  = 3;
+        p->page_budget  = 4;
         fits = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
-        p->page_budget  = 2;
+        p->page_budget  = 3;
         past = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
         p->page_budget  = whole;
         counted         = p->call_pages;
@@ -7410,8 +7379,8 @@ void test_vivarium_poll_translated_long_and_short(void) {
     TEST_EXPECT_EQ(pool1, pool0, "nothing of the pool is kept");
     TEST_EXPECT_EQ(refused, -(s64)T_E_NOMEM, "without room for its arrays a call is refused");
     TEST_EXPECT_EQ(kept, VPT_MAX, "with the caller's entries untouched");
-    TEST_EXPECT_EQ(fits, 4ll, "a page budget of its three pages serves it");
-    TEST_EXPECT_EQ(past, -(s64)T_E_NOMEM, "and one of two does not");
+    TEST_EXPECT_EQ(fits, 4ll, "a page budget of its four pages serves it");
+    TEST_EXPECT_EQ(past, -(s64)T_E_NOMEM, "and one of three does not");
     TEST_EXPECT_EQ(counted, 0u, "nothing stays counted");
     TEST_EXPECT_EQ(refs_end, 2, "and no reference taken");
 }

@@ -89,7 +89,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -461,6 +461,9 @@ through dev9p's one conversion, which already reports the cape's owner.
 directly, so its completion copy applies the cape itself: the cape's uid and gid
 replace the server's and are marked valid, as the kernel's own stat reports
 them. Userspace sees the owner the kernel's DAC enforces.
+The record goes out whole, padding included, and so does `STATFS`'s; the
+padding is 0 because the session clears a result by words before it parses a
+reply ([[sub-kernel-ninep-session]]).
 `9p_client.loom_cape` holds both rules.
 
 ### Back-pressure at submit, not at completion

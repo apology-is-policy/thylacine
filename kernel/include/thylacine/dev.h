@@ -197,6 +197,21 @@ struct Dev {
     // its caller's instance (devno_per_walker) needs, and one that would fail.
     bool       (*lends)(struct Spoor *c);
 
+    // again(c, why) -- `c` is a mount's source, and its server may be gone. The root of the
+    // session that serves the same name now, referenced, which the resolver crosses into
+    // instead (docs/NET-SUPERVISION-DESIGN.md); or NULL, and it crosses `c` as ever. With a
+    // NULL, *why is the errno of a caller that ran out of memory, was interrupted or is the
+    // server itself, else 0.
+    // Sleeps while the name is opened. No hook: a source is never replaced.
+    struct Spoor *(*again)(struct Spoor *c, int *why);
+    // family(c) -- one value for the Spoors of every session that took another's place this
+    // way, the first one's among them; NULL for a Spoor of none. What a mount says of its
+    // source's device (MNOEXEC) holds for all of them. Constant for `c`; takes no lock.
+    const void  *(*family)(const struct Spoor *c);
+    // newest(c) -- the devno of the session that took the place of c's, 0 for none. Does not
+    // sleep; called under a Territory's ns_lock.
+    u64          (*newest)(const struct Spoor *c);
+
     // Lifecycle: called by the kernel.
     //   reset()    — re-initialize the dev (Plan 9 `dev->reset`);
     //                kernel-driven on hardware reset.

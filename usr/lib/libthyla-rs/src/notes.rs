@@ -41,7 +41,7 @@ use crate::{
     t_note_dispose, t_note_mask, t_note_open, t_notify, t_postnote, t_read, t_poll, TNoteRecord, TPollFd,
     T_NOTE_BIT_CHILD_EXIT, T_NOTE_BIT_INTERRUPT, T_NOTE_BIT_KILL, T_NOTE_BIT_PIPE,
     T_NOTE_BIT_SAK, T_NOTE_BIT_SNARE, T_NOTE_BIT_TERM, T_NOTE_BIT_TTY, T_NOTE_BIT_USR1,
-    T_NOTE_BIT_USR2, T_NOTE_MASK_SUPPORTED,
+    T_NOTE_BIT_THREADINT, T_NOTE_BIT_USR2, T_NOTE_MASK_SUPPORTED,
     T_NOTE_DISP_CAUGHT, T_NOTE_DISP_DEFAULT, T_NOTE_DISP_IGNORE, T_NOTE_DISP_RESTART,
     T_NOTE_NAME_MAX, T_NOTED_NCONT,
     T_POLLIN, T_POSTNOTE_SELF_PID, T_SYS_NOTED,
@@ -159,6 +159,9 @@ pub enum NoteClass {
     Usr1,
     /// `usr2` — SIGUSR2: the program's own. Catchable; default terminate.
     Usr2,
+    /// `threadint` — a process ends a wait of one of its own threads. Only the
+    /// process itself posts it, to one thread. Catchable; default IGNORE.
+    ThreadInt,
 }
 
 impl NoteClass {
@@ -177,12 +180,13 @@ impl NoteClass {
             NoteClass::Term => T_NOTE_BIT_TERM,
             NoteClass::Usr1 => T_NOTE_BIT_USR1,
             NoteClass::Usr2 => T_NOTE_BIT_USR2,
+            NoteClass::ThreadInt => T_NOTE_BIT_THREADINT,
         }
     }
 
     /// Every class, in bit order. The one place a new variant has to be
     /// added for `MASK_SUPPORTED_COVERS_EVERY_CLASS` below to see it.
-    pub const ALL: [NoteClass; 10] = [
+    pub const ALL: [NoteClass; 11] = [
         NoteClass::Interrupt,
         NoteClass::Kill,
         NoteClass::Pipe,
@@ -193,6 +197,7 @@ impl NoteClass {
         NoteClass::Term,
         NoteClass::Usr1,
         NoteClass::Usr2,
+        NoteClass::ThreadInt,
     ];
 }
 

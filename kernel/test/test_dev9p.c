@@ -2418,10 +2418,10 @@ void test_dev9p_unlink_rename_errno_propagates(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
 
-    // ENOTEMPTY (39) -- rmdir on a populated directory. No T_E_* name exists for
-    // it, and none is needed: a server errno crosses the syscall boundary BY
-    // VALUE. This is exactly the case that must reach userspace intact.
-    g_unlinkat_fail_ecode = 39;
+    // ENOTEMPTY -- rmdir on a populated directory: a server errno crosses the
+    // syscall boundary BY VALUE, named here or not. This is exactly the case that
+    // must reach userspace intact.
+    g_unlinkat_fail_ecode = T_E_NOTEMPTY;
     TEST_EXPECT_EQ((u64)(s64)dev9p.unlink(root, "populated", P9_UNLINK_AT_REMOVEDIR),
                    (u64)(s64)(-39),
                    "rmdir(non-empty) surfaces the server's -ENOTEMPTY, not -1");

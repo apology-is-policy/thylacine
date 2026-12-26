@@ -972,6 +972,93 @@ void test_devsrv_kernel_attach_answers_a_poll_registering_after_it(void) {
 // devsrv.accept_immediate
 // ---------------------------------------------------------------------------
 
+// devsrv.listener_is_a_socket -- a listener is no Spoor, and answers fstat and
+// F_GETFL all the same: a socket, open both ways, that is not the file /srv/<name>
+// and not another listener. A handle whose post is gone says nothing of the next one's.
+void test_devsrv_listener_is_a_socket(void) {
+    srv_registry_reset();
+    struct Proc *p = make_marked_test_proc(), *q = make_marked_test_proc();
+    TEST_ASSERT(p && q, "allocate posters");
+    int a = post_svc_byte(p, "a", 1), b = post_svc_byte(p, "b", 1);
+    TEST_ASSERT(a >= 0 && b >= 0, "post a and b");
+    struct Spoor *root = devsrv_attach_registry(srv_boot_registry());
+    TEST_ASSERT(root != NULL, "attach the boot registry");
+    u64 names = root->devno;
+    spoor_clunk(root);
+
+    struct t_stat sa, sb, old, now;
+    s64 ra = sys_fstat_for_proc(p, (u64)a, &sa), rb = sys_fstat_for_proc(p, (u64)b, &sb);
+    struct handle_status st;
+    int rs = handle_get_status(p, (hidx_t)a, &st);
+
+    srv_proc_exit_notify(p);
+    int next = post_svc_byte(q, "a", 1);
+    s64 ro = sys_fstat_for_proc(p, (u64)a, &old);
+    s64 rn = next >= 0 ? sys_fstat_for_proc(q, (u64)next, &now) : -1;
+    srv_proc_exit_notify(q);
+    drop_test_proc(p); drop_test_proc(q);
+    srv_registry_reset();
+
+    TEST_ASSERT(ra == 0 && rb == 0, "a listener answers fstat");
+    TEST_EXPECT_EQ(sa.mode, T_S_IFSOCK | 0666u, "and is a socket");
+    TEST_EXPECT_EQ(sa.size, 0, "of no size");
+    TEST_ASSERT(sa.devno != names, "it is not the file /srv/a");
+    TEST_ASSERT(sa.devno == sb.devno && sa.qid_path != sb.qid_path, "two listeners are two files");
+    TEST_ASSERT(rs == 0 && (st.omode & 3u) == 2 && !st.nonblock, "open both ways, and it waits");
+    TEST_ASSERT(next >= 0 && ro == 0 && rn == 0, "a handle whose post is gone answers still");
+    TEST_EXPECT_EQ(old.mode, T_S_IFSOCK | 0666u, "as a socket");
+    TEST_ASSERT(old.qid_path != now.qid_path && old.qid_path != sa.qid_path,
+                "that is no post, neither its own nor the next");
+}
+
+// devsrv.listener_nowait -- O_NONBLOCK on a listener (vote 222): kept, told, and obeyed
+// by accept. It belongs to one post: the next one of the name starts without it, and the
+// old handle can neither see nor set that one's.
+void test_devsrv_listener_nowait(void) {
+    srv_registry_reset();
+    struct Proc *p = make_marked_test_proc(), *q = make_marked_test_proc();
+    struct Proc *client = make_test_proc();
+    TEST_ASSERT(p && q && client, "allocate procs");
+    int h = post_svc_byte(p, "a", 1);
+    TEST_ASSERT(h >= 0, "post a");
+
+    struct handle_status st;
+    bool set  = handle_set_nonblock(p, (hidx_t)h, true) == 0;
+    bool told = handle_get_status(p, (hidx_t)h, &st) == 0 && st.nonblock;
+    int  none = sys_srv_accept_for_proc(p, (hidx_t)h);
+    struct Spoor *cs = connect_byte(client, "a");
+    int  got  = cs ? sys_srv_accept_for_proc(p, (hidx_t)h) : -1;
+    int  then = sys_srv_accept_for_proc(p, (hidx_t)h);
+    if (cs) spoor_clunk(cs);
+
+    srv_proc_exit_notify(p);
+    int  gone = sys_srv_accept_for_proc(p, (hidx_t)h);
+    int  next = post_svc_byte(q, "a", 1);
+    bool fresh  = next >= 0 && handle_get_status(q, (hidx_t)next, &st) == 0 && !st.nonblock;
+    bool quiet  = handle_set_nonblock(p, (hidx_t)h, true) == 0 &&
+                  handle_get_status(p, (hidx_t)h, &st) == 0 && !st.nonblock;
+    bool apart  = next >= 0 && handle_get_status(q, (hidx_t)next, &st) == 0 && !st.nonblock;
+    bool q_set  = next >= 0 && handle_set_nonblock(q, (hidx_t)next, true) == 0;
+    bool unseen = handle_get_status(p, (hidx_t)h, &st) == 0 && !st.nonblock;
+    bool kept   = handle_set_nonblock(p, (hidx_t)h, false) == 0 && q_set &&
+                  handle_get_status(q, (hidx_t)next, &st) == 0 && st.nonblock;
+    bool off    = next >= 0 && handle_set_nonblock(q, (hidx_t)next, false) == 0 &&
+                  handle_get_status(q, (hidx_t)next, &st) == 0 && !st.nonblock;
+    srv_proc_exit_notify(q);
+    drop_test_proc(client); drop_test_proc(p); drop_test_proc(q);
+    srv_registry_reset();
+
+    TEST_ASSERT(set && told, "the flag is kept and told");
+    TEST_EXPECT_EQ(none, -(int)T_E_AGAIN, "nobody there: accept says so and does not wait");
+    TEST_ASSERT(cs != NULL && got >= 0, "a client that waits is accepted");
+    TEST_EXPECT_EQ(then, -(int)T_E_AGAIN, "and then there is nobody again");
+    TEST_EXPECT_EQ(gone, -1, "a post that is gone is no empty one");
+    TEST_ASSERT(fresh, "the next post of the name waits");
+    TEST_ASSERT(quiet && apart, "the old handle does not set the next post's flag");
+    TEST_ASSERT(unseen && kept, "nor see it, nor clear it");
+    TEST_ASSERT(off, "and the flag comes off");
+}
+
 void test_devsrv_accept_immediate(void) {
     srv_registry_reset();
 

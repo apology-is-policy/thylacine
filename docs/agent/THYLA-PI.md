@@ -41,6 +41,12 @@ a shell scenario needs `tools/build.sh kernel --config ci`, a `/clade` one
 `THYLACINE_BAKE_CLADE=1` over a staged `build/clade/stage`.
 Working fixtures + logs in `~/warp/`.
 
+**An image for the Pi is baked with `--with pi`** (`tools/build.sh kernel
+--config ci --with pi`): it seals the pool with XChaCha20-SIV. The default,
+AEGIS-256, works there too, but the processor has no AES instructions: measured
+on a Pi 400, 7 MiB/s against 130. `cipher=` in `build/pool-contents` says which
+one a pool has.
+
 **Care**:
 - 4 GB RAM: ONE 2048 MiB guest at a time.
 - SD-card I/O is the bottleneck — FS-round-trip-heavy guest work (go builds)

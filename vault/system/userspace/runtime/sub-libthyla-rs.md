@@ -155,8 +155,13 @@ masks only `pipe`), so a native program with no handler and no notes reader
 dies of a `term` by the kernel's default, as of an `interrupt`.
 
 **The `usr1` and `usr2` notes (2026-11-02).** `T_NOTE_BIT_USR1` is 8, `T_NOTE_BIT_USR2`
-is 9 and `T_NOTE_MASK_SUPPORTED` 0x3ff; `NoteClass::ALL` has ten classes. Bit positions
+is 9 and `T_NOTE_MASK_SUPPORTED` 0x3ff then; `NoteClass::ALL` had ten classes. Bit positions
 are `u8` here, and every mask built from one shifts a `u64`, so nothing narrows them.
+
+**The `threadint` note (2026-12-25, operator vote 227).** `T_NOTE_BIT_THREADINT` is 10,
+`T_NOTE_MASK_SUPPORTED` 0x7ff, and `NoteClass::ThreadInt` the eleventh class in
+`NoteClass::ALL`. A program posts it to one of its own threads to end that thread's wait; it
+is ignored where no handler takes it, and never comes from the note fd.
 
 **`PollNote`, one note that ends a poll (2026-12-25).** A program that opens its note queue is
 ended by `kill` alone. `PollNote::catch` leaves it an ordinary program: the first row it writes
@@ -522,8 +527,8 @@ None crossing a boundary; every ABI record belongs to
   which is one more unpinned copy of a bound the kernel also states as a
   literal.
 - **`Error`** — a flat enum of errno-mapped variants (measured from `as_errno`,
-  2026-11-02: 24 of the registry's 38 values, `NoLocks` 37 and `StaleFile` 116
-  the newest, plus `DirectoryNotEmpty`'s 39, which has no `T_E_*`), a catch-all
+  2026-12-25: 33 of the registry's 48 values, `DirectoryNotEmpty`'s 39 among
+  them since the kernel names it, vote 223), a catch-all
   carrying an integer, and two library-only variants for a read that ended
   early and a write that stopped making progress. No allocation: variants are
   unit or carry one integer, and `Display` uses static strings.

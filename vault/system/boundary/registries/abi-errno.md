@@ -5,12 +5,12 @@ kind: registry
 stability: append-only
 title: "The errno registry — T_E_* and the POSIX-value contract"
 pinned-by:
-  - "_Static_assert per value (kernel/include/thylacine/errno.h, 47 asserts)"
+  - "_Static_assert per value (kernel/include/thylacine/errno.h, 49 asserts)"
 mirrors:
   - "usr/lib/libthyla-rs/src/err.rs: enum Error + From<i32> + as_errno + Display"
   - "usr/lib/pouch/patches/0001-pouch-syscall-seam.patch: __syscall_ret (range contract, not a value list)"
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The surface
 
@@ -53,10 +53,11 @@ anywhere.
 | 36 | `T_E_NAMETOOLONG` | ENAMETOOLONG | file name too long: a server's answer, named at vote M15; `SYS_CHDIR`'s over-long path does not answer it yet |
 | 37 | `T_E_NOLCK` | ENOLCK | `SYS_FILE_LOCK`: the Dev serves no locks, the server refuses (Rlock ERROR/GRACE/undefined status, a Tlock/Tgetlock Rlerror ENOSYS), or the Proc's lock-owner table is full (I-32) |
 | 38 | `T_E_NOSYS` | ENOSYS | dispatch slot exists, handler is a placeholder |
+| 39 | `T_E_NOTEMPTY` | ENOTEMPTY | an `rmdir` whose last component is `..` (the kernel, before any server is asked), or a server's answer for a directory that holds something; named at vote 223 |
 | 40 | `T_E_LOOP` | ELOOP | a symlink chain past `STALK_MAX_FOLLOWS` (40), `O_NOFOLLOW` on a final symlink (DISTRO D-1), or a mount that would close a cycle in the mount graph (`SYS_MOUNT`, I-3) |
 | 80 | `T_E_LIBBAD` | ELIBBAD | a good program whose interpreter is not a runnable image; `execve` answers it so a shell reports it instead of running a binary as a script (Linux's value; POSIX has none; operator vote 32) |
 | 88 | `T_E_NOTSOCK` | ENOTSOCK | a socket call names an fd with no socktab entry |
-| 90 | `T_E_MSGSIZE` | EMSGSIZE | a write to a hypha of more than its largest message; nothing was sent |
+| 90 | `T_E_MSGSIZE` | EMSGSIZE | a write to a hypha of more than its largest message; nothing was sent. Also the phenotype's `recvmsg` with more than 1024 entries (vote 223) |
 | 93 | `T_E_PROTONOSUPPORT` | EPROTONOSUPPORT | a `SOCK_*`/`IPPROTO_*` the `/net` tree has no directory for |
 | 95 | `T_E_OPNOTSUPP` | EOPNOTSUPP | appended at PTY-1d; emitted by `SYS_TTY_SIGNAL`'s stop class (PTY-1f) and `SYS_WSTAT` (a Dev with no metadata slot, dev9p's fidless cached open; G12) |
 | 97 | `T_E_AFNOSUPPORT` | EAFNOSUPPORT | AF_INET6 and everything that is not AF_INET |
@@ -117,13 +118,13 @@ The three ranges a return value can fall in, as the seam reads them:
 ## Where the registry is mirrored, and where it has drifted
 
 **`usr/lib/libthyla-rs/src/err.rs`** is the only value-by-value mirror. It
-enumerates **31** of the 46 non-zero values (`as_errno`, re-derived 2026-11-30): 1, 2, 3, 5, 8, 9, 11,
-12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 27, 28, 30, 32, 34, 36, 37, 38, 40, 80, 95, 110, 111, 116. FT-2 added
+enumerates **33** of the 48 non-zero values (`as_errno`, re-derived 2026-12-25): 1, 2, 3, 5, 8, 9, 11,
+12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 24, 27, 28, 30, 32, 34, 36, 37, 38, 39, 40, 80, 95, 110, 111, 116. FT-2 added
 `TooManyFilesInSystem` (23); `DQUOT` (122, vote M28) was appended past the mirror. Vote M15 added
 `CrossesDevices` (18), `FileTooLarge` (27), `ReadOnlyFilesystem` (30) and `NameTooLong` (36); the ENOEXEC
 chunk's `NotExecutable` (8) and `BadInterpreter` (80) had joined unrecorded here. Missing —
 **15** — is dominated by the V-5 socket family: `INTR` (4), `2BIG` (7),
-`CHILD` (10), `NODEV` (19), `MFILE` (24), `NOTTY` (25), `NOTSOCK` (88),
+`CHILD` (10), `NODEV` (19), `NOTTY` (25), `NOTSOCK` (88), `MSGSIZE` (90),
 `PROTONOSUPPORT` (93), `AFNOSUPPORT` (97), `ADDRINUSE` (98),
 `CONNABORTED` (103), `ISCONN` (106), `NOTCONN` (107), `DQUOT` (122) and `CANCELED` (125).
 B-3h's `NOLCK` (37, `NoLocks`) and `STALE` (116, `StaleFile`) landed with the
@@ -145,11 +146,9 @@ that a native program cannot name them. A cancelled Loom chain op surfaces as
 `Error::Other(125)`, displaying as `kernel error (errno 125)` and matchable only
 against a magic number.
 
-The asymmetry runs the other way once, too: `err.rs` names
-`DirectoryNotEmpty` → **39** (`ENOTEMPTY`), a server-originated value (#80)
-that has **no** `T_E_*` in `errno.h` — the kernel never mints it; a 9P
-`Rlerror` carries it through the `[-4095, -2]` passthrough. So the two lists
-disagree in both directions.
+The asymmetry ran the other way once, too: `err.rs` named
+`DirectoryNotEmpty` (39) from #80 on, a server's value that crossed by itself,
+before `errno.h` had `T_E_NOTEMPTY` (vote 223).
 
 **Nothing catches the lag.** The kernel's discipline is a `_Static_assert`
 per value; the Rust side has no equivalent, and no test compares the two
