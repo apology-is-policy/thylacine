@@ -37,6 +37,13 @@
 //                                           arm dequeues and stops us)
 //   driver `fg`  ->  ticks resume  ->  DONE
 //
+// With the argument `wait` (tools/interactive/pty-susp-wait.exp) it lets the held
+// stop in another way: not by unmasking, but by a wait whose own mask is empty,
+// SYS_NOTE_WAIT's poll form. This program has no note table, so that call does not
+// go to the return tail for the stop; the kernel takes it at the start of the wait,
+// and the wait parks. After `fg` the wait ends at its deadline, and MASKPAST says
+// what it answered.
+//
 // Nothing here waits on a clock for the driver. The unmask follows the `^Z` by
 // a count of our own ticks, and we learn that the `^Z` has come by asking the
 // kernel what is queued behind our mask (SYS_NOTE_WAIT's pending form, POSIX
@@ -56,7 +63,9 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use core::time::Duration;
 use libthyla_rs::notes::{self, NoteClass, NoteMask};
-use libthyla_rs::{t_exits, t_note_wait, t_write, T_NOTE_TAKE_TTY_SUSP, T_NOTE_WAIT_PENDING};
+use libthyla_rs::{
+    t_exits, t_note_poll, t_note_wait, t_write, T_NOTE_TAKE_TTY_SUSP, T_NOTE_WAIT_PENDING,
+};
 
 /// Tick cadence. Fast enough that the driver's per-leg waits are short, slow
 /// enough that a tick is never mistaken for the driver's own round-trip.
@@ -88,6 +97,12 @@ const M_HELD: &[u8] = b"MASKHELD\n";
 const M_UNMASK: &[u8] = b"MASKOFF\n";
 const M_DONE: &[u8] = b"MASKDONE\n";
 const M_FAIL_MASK: &[u8] = b"MASKFAIL\n";
+const M_PAST: &[u8] = b"MASKPAST 0\n";
+const M_PAST_OTHER: &[u8] = b"MASKPAST other\n";
+
+/// How long the `wait` form's wait is. The driver must see `Stopped` before it is
+/// over, and after `fg` it must end: long enough for the one, short for the other.
+const WAIT_NS: i64 = 4_000_000_000;
 
 fn emit(b: &[u8]) {
     // SAFETY: SVC wrapper; `b` is a valid slice and fd 1 is our stdout (the
@@ -116,6 +131,7 @@ fn susp_held() -> bool {
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    let by_wait = libthyla_rs::env::args().get_str(1) == Some("wait");
     // Install the mask, then READ IT BACK FROM THE KERNEL. A bare "set_mask
     // returned Ok" would only prove the syscall was accepted -- and this whole
     // scenario is a negative assertion (the ^Z does NOT stop us), which a mask
@@ -164,7 +180,11 @@ pub extern "C" fn rs_main() -> i64 {
     // had already resumed us -- too late to be the marker the driver waits on
     // before expecting `Stopped`.
     emit(M_UNMASK);
-    if notes::set_mask(NoteMask::NONE).is_err() {
+    if by_wait {
+        // SAFETY: SVC wrapper; with no fds the kernel reads no record.
+        let r = unsafe { t_note_poll(NoteMask::NONE.bits(), core::ptr::null_mut(), 0, WAIT_NS) };
+        emit(if r == 0 { M_PAST } else { M_PAST_OTHER });
+    } else if notes::set_mask(NoteMask::NONE).is_err() {
         emit(M_FAIL_MASK);
         // SAFETY: `!`-returning SVC.
         unsafe { t_exits(2) }
