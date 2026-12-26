@@ -1,0 +1,13 @@
+# THROWAWAY: not to land.
+name: arm-question
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  q:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: question
+        run: cd .q && chmod +x * && echo "=====ANSWER" && bash ./q.sh 2>&1; echo "=====END rc $?"
