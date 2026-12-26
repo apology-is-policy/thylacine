@@ -1481,7 +1481,7 @@ _Static_assert(__builtin_offsetof(struct bp_async, rpc) == 0,
 
 static struct Proc    *g_bp_proc;
 // SRVCONN_MSIZE bytes each, on the heap, allocated once and never freed: every static
-// counts against the image's 8 MiB window (the UBSan build sits near it), and a writer
+// counts against the kernel's window (ARCH 6.2; the image with the tests sits near it), and a writer
 // thread that outlives a failed test still reads g_bp_data, so test_scratch will not do.
 static u8             *g_bp_data;
 static u8             *g_bp_req;
