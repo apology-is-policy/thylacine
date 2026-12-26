@@ -1072,6 +1072,21 @@ int burrow_unmap_dead_in(struct AddrSpace *as, u64 vaddr, size_t length,
 // under v->lock. Lock order as->lock -> v->lock for the per-slot take.
 int burrow_decommit(struct Proc *p, u64 vaddr, size_t length);
 
+// burrow_commit: the twin (SYS_BURROW_COMMIT; ARCH 6.5 "Commit", SHARED-MEMORY-ACCOUNTING
+// 21). Every page of [vaddr, vaddr+length) that a write would have to fault for is there
+// when it returns 0, with the map's nodes and the page tables, and a page that a fork
+// shares has been copied: no touch of the range can be refused until the program changes
+// it. What that takes is counted, paid for in one step (the space's budget, the account's
+// limits, the pool) and in hand before the first page goes in.
+//
+// -T_E_NOMEM: one of the three has no room, or the machine no page. Nothing has changed,
+// unless a sibling gave back memory of the range during the call: then what is in stays,
+// zeroed, for the program may have written to it. -T_E_INVAL: a bad range, a hole, or a
+// mapping that is not plain lazy memory the program may write. -T_E_IO: the calling thread
+// is to die. The caller holds no lock. as->lock is held for a piece at a time, as in
+// burrow_decommit, and the pages are fetched and zeroed with no lock held.
+int burrow_commit(struct Proc *p, u64 vaddr, size_t length);
+
 // burrow_dontneed: the phenotype's madvise(MADV_DONTNEED) (votes 117 + 119;
 // VIVARIUM 6.21). burrow_decommit, except that a shared anonymous mapping in
 // the range is admitted too, and only unmapped: its pages stay in the Burrow

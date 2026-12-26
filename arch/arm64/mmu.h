@@ -433,9 +433,16 @@ void    proc_pgtable_destroy(paddr_t root);
 int mmu_install_user_pte(struct AddrSpace *as, bool exempt,
                          u64 vaddr, paddr_t pa, u32 prot,
                          bool device_memory);
-int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
+// `stock`, here and in mmu_replace_user_pte_attr: where a missing table comes from, paid
+// for (mm/phys.h), or NULL to charge and allocate it.
+struct user_stock;
+int mmu_install_user_pte_attr(struct AddrSpace *as, struct user_stock *stock, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx);
+
+// How many tables an install at `vaddr` would add, less those that one at `prev` would have
+// added too (~0: none went before). Caller holds as->lock.
+u32 mmu_tables_lacking(const struct AddrSpace *as, u64 vaddr, u64 prev);
 
 // mmu_install_user_run installs `n` leaves at consecutive pages from `vaddr`, page i
 // of them on pa[i], with one wait for the other CPUs per table and not per leaf. Every
@@ -453,7 +460,7 @@ int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
 // already maps. Returns 1 when the leaf already is the one asked for, 0 on a
 // replace; with no valid leaf it is mmu_install_user_pte_attr (grows tables,
 // may refuse). The same argument checks, the same -1s.
-int mmu_replace_user_pte_attr(struct AddrSpace *as, bool exempt,
+int mmu_replace_user_pte_attr(struct AddrSpace *as, struct user_stock *stock, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx);
 

@@ -307,7 +307,7 @@ static void some_installs(void) {
     } else {
         for (u32 i = 0; i < n && va < TOP; i++, va += stride)
             put(va, rnd(8) ? mmu_install_user_pte(g_as, false, va, 0x1000, VMA_PROT_READ, false)
-                           : mmu_replace_user_pte_attr(g_as, false, va, 0x1000, VMA_PROT_READ, MAIR_IDX_NORMAL_WB));
+                           : mmu_replace_user_pte_attr(g_as, NULL, false, va, 0x1000, VMA_PROT_READ, MAIR_IDX_NORMAL_WB));
     }
     g_fail_pages = 0;
 }

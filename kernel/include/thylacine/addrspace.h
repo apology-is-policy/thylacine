@@ -495,6 +495,8 @@ void addrspace_uncharge_shared_map(struct AddrSpace *as, u32 npages);
 // from alloc_user_pages, which is the pool's charge.
 bool addrspace_charge_table(struct AddrSpace *as, bool exempt);
 void addrspace_uncharge_table(struct AddrSpace *as);
+// The table of a page that page_count has already: a commit's (mm/phys.h, struct user_stock).
+void addrspace_table_from_stock(struct AddrSpace *as);
 
 // B-1a' audit F8: a FILE page this space maps is charged like a COW-shared
 // page -- to page_count (the cap decides) and to file_pages (telemetry) -- per

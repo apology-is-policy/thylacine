@@ -8545,6 +8545,13 @@ s64 sys_burrow_decommit_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) 
     return sys_burrow_decommit_core(p, vaddr_raw, length_raw) == 0 ? 0 : -1;
 }
 
+// SYS_BURROW_COMMIT: the shape, and burrow_commit's answer.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_burrow_commit_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
+    if (!p || length_raw == 0 || length_raw > USER_VA_TOP) return -(s64)T_E_INVAL;
+    return burrow_commit(p, vaddr_raw, (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1));
+}
+
 static s64 sys_burrow_decommit_handler(u64 vaddr_raw, u64 length_raw) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
@@ -17568,7 +17575,10 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         spin_lock(&p->as->lock);
         bool mapped = vma_range_is_mapped_in(p->as, args[0], args[0] + hlen);
         spin_unlock(&p->as->lock);
-        return mapped ? 0 : -(s64)T_E_NOMEM;
+        if (!mapped) return -(s64)T_E_NOMEM;
+        // Whole or nothing, where Linux may leave a part. What a commit is not for is
+        // EINVAL, as from a kernel before 5.14: the program touches the pages by hand.
+        return kind == VIV_MADVISE_POPULATE ? sys_burrow_commit_for_proc(p, args[0], args[1]) : 0;
     }
 
     case VIV_LINUX_RT_SIGACTION: {
@@ -19641,6 +19651,13 @@ static void syscall_native_switch(struct exception_context *ctx) {
         ctx->regs[0] = (u64)sys_burrow_decommit_handler(ctx->regs[0],
                                                         ctx->regs[1]);
         return;
+
+    case SYS_BURROW_COMMIT: {
+        struct Thread *t = current_thread();
+        ctx->regs[0] = (u64)sys_burrow_commit_for_proc(t ? t->proc : NULL, ctx->regs[0],
+                                                       ctx->regs[1]);
+        return;
+    }
 
     case SYS_BURROW_RESERVE:
         ctx->regs[0] = (u64)sys_burrow_reserve_handler(ctx->regs[0], ctx->regs[1],

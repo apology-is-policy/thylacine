@@ -187,7 +187,7 @@ void test_pgtable_install_user_pte_attr_index(void) {
     // _attr with NORMAL_NC: the new capability -- an AttrIndx == 1 (NC) PTE.
     paddr_t nc_pa = page_to_pa(alloc_pages(0, KP_ZERO));
     TEST_ASSERT(nc_pa != 0, "alloc NC backing");
-    TEST_EXPECT_EQ(mmu_install_user_pte_attr(p->as, proc_resource_exempt(p), USER_VA,
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(p->as, NULL, proc_resource_exempt(p), USER_VA,
                        nc_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_NC), 0,
         "install NC PTE via _attr");
     u64 nc = walk_to_l3_entry(p->as->pgtable_root, USER_VA);
@@ -198,7 +198,7 @@ void test_pgtable_install_user_pte_attr_index(void) {
     // _attr with NORMAL_WB.
     paddr_t wb_pa = page_to_pa(alloc_pages(0, KP_ZERO));
     TEST_ASSERT(wb_pa != 0, "alloc WB backing");
-    TEST_EXPECT_EQ(mmu_install_user_pte_attr(p->as, proc_resource_exempt(p),
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(p->as, NULL, proc_resource_exempt(p),
                        USER_VA + ONE_PAGE, wb_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_WB), 0,
         "install WB PTE via _attr");
     u64 wb = walk_to_l3_entry(p->as->pgtable_root, USER_VA + ONE_PAGE);

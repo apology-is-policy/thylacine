@@ -122,10 +122,12 @@ int  pagemap_install(struct pagemap *pm, spin_lock_t *lock, size_t idx,
 // Who pays the nodes an install allocates, when that is not an address space
 // (a Burrow's payer record). `charge` takes all `n` or none; `uncharge` returns
 // what a charge took. Both run with no lock held.
+struct user_stock;
 struct pagemap_payer {
     bool (*charge)(void *ctx, u32 n, bool exempt);
     void (*uncharge)(void *ctx, u32 n);
     void  *ctx;
+    struct user_stock *stock;   // or the nodes come from here, paid for (mm/phys.h)
 };
 
 // pagemap_install with the node charge routed through `payer` (NULL: the pool
@@ -133,6 +135,16 @@ struct pagemap_payer {
 int  pagemap_install_paid(struct pagemap *pm, spin_lock_t *lock, size_t idx,
                           struct page *pg, const struct pagemap_payer *payer,
                           bool exempt, struct page **out_winner);
+
+// pagemap_install with the nodes from `stock`: nothing is allocated or charged.
+int  pagemap_install_from(struct pagemap *pm, spin_lock_t *lock, size_t idx,
+                          struct page *pg, struct user_stock *stock,
+                          struct page **out_winner);
+
+// How many nodes an install at `idx` would add, less those that one at `prev` would have
+// added too (SIZE_MAX: none went before). So the sum over a run of slots, each with the one
+// before it, is what the run adds. Caller holds the lock.
+u32  pagemap_lacks(const struct pagemap *pm, size_t idx, size_t prev);
 
 // Take slot `idx`'s page out (*out_pg, or NULL if it was absent) and NULL the
 // slot. A node emptied by the take is unlinked and handed back in `freed[]`

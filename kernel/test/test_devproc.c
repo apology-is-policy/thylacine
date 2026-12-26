@@ -2833,9 +2833,9 @@ void test_devproc_debug_mem(void) {
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RO_VA, ro_pa, VMA_PROT_READ, false), 0, "map RO page");
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, DEV_VA,  dev_pa, VMA_PROT_RW, true), 0, "map a device leaf");
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, DEV2_VA, dev_pa, VMA_PROT_RW, true), 0, "map a second device leaf");
-    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, exempt, DEVWB_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_WB), 0,
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, NULL, exempt, DEVWB_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_WB), 0,
                    "map the device address behind Normal-WB");
-    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, exempt, DEVNC_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_NC), 0,
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, NULL, exempt, DEVNC_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_NC), 0,
                    "map the device address behind Normal-NC");
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RAMDEV_VA, rw_pa, VMA_PROT_RW, true), 0,
                    "map the RW page behind the Device attribute");

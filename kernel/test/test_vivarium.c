@@ -4369,12 +4369,14 @@ void test_vivarium_madvise_domain(void) {
     TEST_EXPECT_EQ((int)vivarium_madvise_decide((u64)VIV_MADV_FREE, &k),
                    (int)VIV_TRANSLATED, "MADV_FREE translates");
     TEST_EXPECT_EQ((int)k, (int)VIV_MADVISE_RELEASE, "MADV_FREE is a release");
+    TEST_EXPECT_EQ((int)vivarium_madvise_decide((u64)VIV_MADV_POPULATE_WRITE, &k),
+                   (int)VIV_TRANSLATED, "MADV_POPULATE_WRITE translates");
+    TEST_EXPECT_EQ((int)k, (int)VIV_MADVISE_POPULATE, "MADV_POPULATE_WRITE is a commit");
     // The pure hints: 0 over a mapped range, ENOMEM over a hole, nothing changed.
     const u32 hints[] = { VIV_MADV_NORMAL, VIV_MADV_RANDOM, VIV_MADV_SEQUENTIAL,
                           VIV_MADV_WILLNEED, VIV_MADV_HUGEPAGE, VIV_MADV_NOHUGEPAGE,
                           VIV_MADV_DONTDUMP, VIV_MADV_DODUMP, VIV_MADV_COLD,
-                          VIV_MADV_PAGEOUT, VIV_MADV_POPULATE_READ,
-                          VIV_MADV_POPULATE_WRITE };
+                          VIV_MADV_PAGEOUT, VIV_MADV_POPULATE_READ };
     for (u32 i = 0; i < sizeof(hints) / sizeof(hints[0]); i++) {
         k = (enum viv_madvise_kind)77;
         TEST_EXPECT_EQ((int)vivarium_madvise_decide((u64)hints[i], &k),

@@ -45,6 +45,7 @@
 //     via the user-mode fault path lands at P3-Dc.
 //   - Single-CPU lifecycle; Phase 5+ adds atomic ops.
 
+#include "../arch/arm64/fault.h"      // userland_put_in
 #include "../arch/arm64/mmu.h"        // R12-vaddr: USER_VA_TOP for burrow_map upper bound
 #include <thylacine/addrspace.h>     // LINEAGE L-4a: addrspace_charge_pages for the populate charge
 #include <thylacine/cow.h>           // LINEAGE L-4b: the per-page COW share count
@@ -971,7 +972,7 @@ int burrow_record_install(struct Burrow *v, struct AddrSpace *faulter, size_t sl
     if (!v || !v->payer_record || !faulter)
         extinction("burrow_record_install without a payer record");
     struct record_node_payer rp = { v, faulter };
-    struct pagemap_payer pp = { record_node_charge, record_node_uncharge, &rp };
+    struct pagemap_payer pp = { record_node_charge, record_node_uncharge, &rp, NULL };
     return pagemap_install_paid(&v->pm, &v->lock, slot, pg, &pp, exempt, out_winner);
 }
 
@@ -2131,6 +2132,176 @@ int burrow_decommit(struct Proc *p, u64 vaddr, size_t length) {
 
 int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length) {
     return advise_release(p, vaddr, length, true);
+}
+
+// SYS_BURROW_COMMIT: see burrow_commit in burrow.h for the contract.
+static bool commit_admits(const struct Vma *v) {
+    return lazy_release_admits(v) && (v->prot & VMA_PROT_WRITE);
+}
+
+static bool commit_admits_in(struct AddrSpace *as, u64 vaddr, u64 end) {
+    u64 cur = vaddr;
+    for (struct Vma *v = vma_next_overlap_in(as, vaddr, end);
+         v && v->vaddr_start < end; v = v->next) {
+        if (v->vaddr_start > cur || !commit_admits(v)) return false;
+        cur = v->vaddr_end;
+    }
+    return cur >= end;
+}
+
+// What a run of pages lacks, and the last one looked at. A node or a table is counted with
+// the first page under it, so the sum is exact and not a bound.
+struct lack {
+    u32 pages;                  // of the pool
+    u32 charged;                // of these, what the space pays for: all but copies
+    u64 last;                   // the address, ~0 for none
+    const struct Burrow *of;    // and its slot; compared, never followed
+    size_t slot;
+};
+#define LACK_NONE ((struct lack){ .last = ~0ull, .slot = SIZE_MAX })
+
+// Adds what [at, upto) lacks. What is not admitted any more is passed over. Caller holds
+// as->lock.
+static void lack_in(struct AddrSpace *as, u64 at, u64 upto, struct lack *l) {
+    for (struct Vma *v = vma_next_overlap_in(as, at, upto);
+         v && v->vaddr_start < upto; v = v->next) {
+        if (!commit_admits(v)) continue;
+        struct Burrow *b = v->burrow;
+        const u64 lo = v->vaddr_start > at   ? v->vaddr_start : at;
+        const u64 hi = v->vaddr_end   < upto ? v->vaddr_end   : upto;
+        for (u64 va = lo; va < hi; va += PAGE_SIZE) {
+            if (mmu_user_pte_admits(as, va, true, false)) continue;
+            const size_t slot = (size_t)((v->burrow_offset + (va - v->vaddr_start)) / PAGE_SIZE);
+            spin_lock(&b->lock);
+            struct page *pg = pagemap_get(&b->pm, slot);
+            const u32 nodes = pg ? 0 : pagemap_lacks(&b->pm, slot, b == l->of ? l->slot : SIZE_MAX);
+            spin_unlock(&b->lock);
+            const u32 own = (pg ? 0u : 1u) + nodes + mmu_tables_lacking(as, va, l->last);
+            const bool copy = pg && (v->flags & VMA_FLAG_COW) && !cow_page_break_is_sole(pg);
+            l->pages += own + copy;
+            l->charged += own;
+            l->last = va;
+            l->of = b;
+            l->slot = slot;
+        }
+    }
+}
+
+// Pays for `pages` and `charged` more and fetches the pages. Called with as->lock held,
+// which is free after it. What was had when it is refused stays in the stock.
+static int stock_more(struct AddrSpace *as, struct user_stock *stock, u32 pages, u32 charged,
+                      struct MemoryAccount *payer, bool exempt) {
+    // Nobody is short of what the machine never had; and an exempt program, which nothing
+    // refuses, does not empty the machine to learn that it cannot have it.
+    const bool absurd = pages > (exempt ? phys_free_pages() : capacity_pool_pages());
+    const bool paid = !absurd && addrspace_charge_pages(as, charged, exempt);
+    if (paid) stock->charged += charged;
+    spin_unlock(&as->lock);
+    if (!paid) return -(int)T_E_NOMEM;
+    // Nothing is asked for nothing: the account may be past a limit that was lowered.
+    if (pages != 0 && !user_pages_pay(payer, pages, exempt)) return -(int)T_E_NOMEM;
+    for (u32 got = 0; got < pages; got++) {
+        const bool dies = got > 0 && sched_loop_pause(got - 1u);
+        struct page *pg = dies ? NULL : alloc_user_page_paid(payer, KP_ZERO);
+        if (!pg) {
+            user_pages_unpay(payer, pages - got);
+            return dies ? -(int)T_E_IO : -(int)T_E_NOMEM;
+        }
+        user_stock_put(stock, pg, false);
+    }
+    return 0;
+}
+
+static void stock_back(struct AddrSpace *as, struct user_stock *stock) {
+    for (size_t i = 0; stock->head; i++) {
+        free_pages(user_stock_take(stock, false), 0);
+        sched_loop_offer(i);
+    }
+    addrspace_uncharge_pages(as, stock->charged);
+    stock->charged = 0;
+}
+
+static u64 commit_piece_end(u64 at, u64 end) {
+    const u64 most = (u64)SCHED_LOOP_STRIDE * PAGE_SIZE;
+    return end - at > most ? at + most : end;
+}
+
+// Everything [vaddr, end) lacks, into the stock. as->lock is held at the call and free after.
+static int stock_whole(struct AddrSpace *as, struct user_stock *stock, u64 vaddr, u64 end,
+                       struct MemoryAccount *payer, bool exempt) {
+    struct lack all = LACK_NONE;
+    for (u64 at = vaddr; ; ) {
+        const u64 upto = commit_piece_end(at, end);
+        lack_in(as, at, upto, &all);
+        if (upto >= end) break;
+        if (burrow_piece_pause(as, upto)) return -(int)T_E_IO;
+        at = upto;
+    }
+    return stock_more(as, stock, all.pages, all.charged, payer, exempt);
+}
+
+// The pages of [at, upto), each as the program's write would. The caller holds as->lock and
+// has counted in this hold that the stock has what they take.
+static bool put_piece_in(struct Proc *p, u64 at, u64 upto, struct user_stock *stock) {
+    for (struct Vma *v = vma_next_overlap_in(p->as, at, upto);
+         v && v->vaddr_start < upto; v = v->next) {
+        if (!commit_admits(v)) continue;
+        const u64 lo = v->vaddr_start > at   ? v->vaddr_start : at;
+        const u64 hi = v->vaddr_end   < upto ? v->vaddr_end   : upto;
+        for (u64 va = lo; va < hi; va += PAGE_SIZE)
+            if (!userland_put_in(p, v, va, stock)) return false;
+    }
+    return true;
+}
+
+int burrow_commit(struct Proc *p, u64 vaddr, size_t length) {
+    if (!p || !p->as)                return -(int)T_E_INVAL;
+    if (length == 0)                 return -(int)T_E_INVAL;
+    if (vaddr & (PAGE_SIZE - 1))     return -(int)T_E_INVAL;
+    if (length & (PAGE_SIZE - 1))    return -(int)T_E_INVAL;
+    const u64 end = vaddr + length;
+    if (end < vaddr)                 return -(int)T_E_INVAL;     // overflow
+    if (end > USER_VA_TOP)           return -(int)T_E_INVAL;
+
+    struct AddrSpace *as = p->as;
+    const bool exempt = proc_resource_exempt(p);
+    struct MemoryAccount *payer = account_current();    // the caller's own, which outlives the call
+    struct user_stock stock = { NULL, 0, 0 };
+
+    spin_lock(&as->lock);
+    // All of the range is in the space's count in the end, so this bounds the looks too.
+    const u64 most = exempt ? phys_total_pages() : as->page_budget;
+    int rc = !commit_admits_in(as, vaddr, end) ? -(int)T_E_INVAL
+           : length / PAGE_SIZE > most         ? -(int)T_E_NOMEM : 0;
+    if (rc != 0) {
+        spin_unlock(&as->lock);
+        return rc;
+    }
+    rc = stock_whole(as, &stock, vaddr, end, payer, exempt);
+    if (rc == 0) spin_lock(&as->lock);
+    for (u64 at = vaddr; rc == 0; ) {
+        const u64 upto = commit_piece_end(at, end);
+        // The lock was free since the whole was counted.
+        struct lack l = LACK_NONE;
+        lack_in(as, at, upto, &l);
+        if (l.pages > stock.pages || l.charged > stock.charged) {
+            rc = stock_more(as, &stock, l.pages > stock.pages ? l.pages - stock.pages : 0u,
+                            l.charged > stock.charged ? l.charged - stock.charged : 0u,
+                            payer, exempt);
+            if (rc == 0) spin_lock(&as->lock);
+            continue;
+        }
+        // A miscount would be ours, and is a refusal like another; the tests hold it exact.
+        if (!put_piece_in(p, at, upto, &stock)) rc = -(int)T_E_NOMEM;
+        if (rc != 0 || upto >= end) {
+            spin_unlock(&as->lock);
+            break;
+        }
+        if (burrow_piece_pause(as, upto)) rc = -(int)T_E_IO;
+        at = upto;
+    }
+    stock_back(as, &stock);
+    return rc;
 }
 
 // burrow_lazy_resident_count: O(1) since B-1a' -- the pagemap keeps the count.

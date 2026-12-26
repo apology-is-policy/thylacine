@@ -3011,6 +3011,16 @@ enum {
     // Linux's 146 is setuid, whose row never reaches the native switch (vivarium.c).
     SYS_VECTOR_IO = 146,
 
+    // SYS_BURROW_COMMIT(vaddr, length) -> 0 / -errno. The twin of SYS_BURROW_DECOMMIT
+    //   (operator vote 2026-12-26; ARCH 6.5 "Commit"): every page of the range that is not
+    //   there is charged, zeroed and mapped now, all or none, so no touch of the range can
+    //   be refused afterwards until the program changes it. `length` is rounded up to a
+    //   page. The range is plain lazy memory that the caller may write, anywhere in its
+    //   space. -EINVAL: the shape, a hole, any other mapping. -ENOMEM: a limit, the pool or
+    //   the machine has no room; nothing has changed, unless another thread gave back
+    //   memory of the range meanwhile, and then what is in stays.
+    SYS_BURROW_COMMIT = 148,  // arg: vaddr (x0), length (x1)
+
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
     // rather than to a symbol a person must remember to re-point.
@@ -4782,6 +4792,7 @@ s64 sys_burrow_attach_lazy_for_proc(struct Proc *p, u64 length_raw);
 s64 sys_burrow_decommit_core(struct Proc *p, u64 vaddr_raw, u64 length_raw);
 s64 sys_burrow_dontneed_core(struct Proc *p, u64 vaddr_raw, u64 length_raw);
 s64 sys_burrow_decommit_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
+s64 sys_burrow_commit_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
 s64 sys_burrow_map_file_for_proc(struct Proc *p, u64 fd_raw, u64 offset,
                                  u64 length_raw, u64 prot_raw, u64 flags_raw,
                                  u64 addr_raw);

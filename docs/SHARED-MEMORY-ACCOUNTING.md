@@ -1496,3 +1496,102 @@ The production gate, which needs guests, has less:
 What takes the constant's place is section 11's capacity-derived ceiling: the budget of shared-in mappings
 would be the address space's page budget, as a waterhole's mapping has it already
 (`addrspace_charge_waterhole_map`), beside the RETAIN limit of the account. Not written.
+
+## 21. The commit call, and a heap that can be refused
+
+Section 8 left one thing as it was: a page is charged at its first touch, and a touch that a limit refuses
+ends the program. For a session that is every terminal in it. The operator chose on 2026-12-26 that a program
+may ask beforehand (`dec-2026-12-26-heap-commit`; S29-518). The contract of the call, `SYS_BURROW_COMMIT` = 148,
+is ARCHITECTURE 6.5, "Commit". This section says how it is built and who uses it. NOT BUILT YET (2026-12-26).
+
+### In the kernel
+
+A commit has four steps:
+
+1. **Look.** Under `as->lock`: all of the range is plain lazy memory that may be written, else `-EINVAL`. Then what it
+   lacks is counted: `pages`, which it needs from the pool, and `charged`, the part of them that the address space pays for.
+   The difference is the copies of pages that a fork shares: such a page is in the space's count already.
+2. **Pay.** `charged` on the space's budget, `pages` on the account and then on the pool, each in one step. Refused by
+   one, what the others took goes back, and the answer is `-ENOMEM`.
+3. **Fetch.** The pages come from the buddy, zeroed, with no lock held, onto a list that the call has on its stack: the stock.
+   Each page is the account's from here on, as any page of the pool is, so whatever becomes of the call,
+   freeing the stock gives the charge back.
+4. **Put in.** In pieces of 256 pages, under `as->lock`, each page through the demand-zero fault arm as if the program had
+   written to it. The arm is handed the stock, and the three places that take a page for a space (a data page or its
+   copy, a node of the map, a page table) take it from there.
+
+**What a piece lacks is counted again before it is put in,** in the same hold. If the stock has less, because a sibling gave
+something back meanwhile, the call goes back to the second step for the difference. So within a hold the stock never
+runs out.
+
+**The stock is a parameter all the way down, and not a field of the address space.** A field would be seen by whoever installs
+for the same space at that moment, and not all of them hold `as->lock`: the fill of a sealed code region (`SYS_JIT_CREATE_SEALED`)
+charges and installs without it. It would have taken pages out of another thread's stock.
+
+**What is left over goes back at the end:** a page that a sibling touched meanwhile was paid by its own fault.
+
+The count is exact. A node or a table is counted at the first page of the range that lies under it, and only if
+it is not there. A page is counted as shared when the copy-on-write count says so, which only falls while the
+space's lock is held.
+
+### The heap
+
+The native heap (`thyla-heap`) commits what it hands to its small-block allocator, and nothing else changes in its policy:
+
+- dlmalloc grows by pieces of 64 KiB or more, each at the end of what it has. The heap commits the piece before dlmalloc
+  gets it. A refused piece is no piece: the allocation gives null.
+- A large block is a reservation of its own, committed whole. If it is refused, the reservation goes back.
+- What a trim gives back is decommitted, as before, and committed again when it is needed again.
+
+So all that the heap holds is paid for, and `footprint()` is what it costs and no longer the most that it may. An
+allocation that finds no memory returns null: `try_reserve` and its like report it, and an allocation that cannot fail
+ends the program with a message that names the size, where before a store ended it without one.
+
+The vote's sketch had the steps double up to 1 MiB, to save calls. They follow dlmalloc's own steps instead: what is committed
+and unused is then what dlmalloc holds unused. To be measured before it is called settled: a heap's growth with
+and without the call.
+
+Programs with another heap are as they were. Pouch's malloc and Go's follow Linux, where memory is charged at the touch.
+
+### The ballast
+
+`Vec::push` cannot fail, only end the program. And what a program could give up, its caches, may be borrowed by
+the very code that is allocating, so the heap cannot call back for them. So a program that has to live keeps a ballast: a
+block that it committed and does not use. When the heap is refused it gives the ballast back to the kernel, once,
+and asks again. The program finds out at a place of its own choosing, where nothing is borrowed: it asks whether the ballast is still there,
+and if not it gives up what it can and lays in a new one.
+
+    alloc::lay_ballast(bytes) -> bool     // at the start, and again when there is room
+    alloc::ballast() -> usize             // 0 when the heap has used it
+
+### Halcyon
+
+The session lays in 2 MiB at the start, commits the part of its stack that it has not touched, and looks at
+the ballast once in each turn of its loop. When it is gone:
+
+1. The caches go, as for a warning (section 19).
+2. A new ballast is asked for, now and at each of section 19's looks until there is one.
+3. While there is none, the histories do not grow: each takes the size it has as its bound, and its oldest rows go as new ones come. Nothing that is
+   on the screen is lost, and no history is cut to make room.
+4. The user is told once.
+
+### What this does not cover
+
+- Two refusals within one turn of the loop that together need more than the ballast. The allocation that cannot fail then ends
+  the session, as before.
+- A page table for a part of the program's own file that has not run yet. The table is the account's, and nobody can
+  commit a file's mapping.
+- Memory a later fork shares. The session does not fork.
+
+### What must hold
+
+| | why |
+|---|---|
+| A refused commit leaves the page count, the pool, the account and the page tables as they were | whole or nothing |
+| After a 0, a write to every page of the range succeeds at the limit | the promise |
+| No page of the stock outlives the call, and none is charged twice | I-32 |
+| A page that a sibling wrote to is never taken back or replaced | no undo |
+| Nobody but the call takes a page from its stock | a fault or a fill of another thread pays for itself |
+| Nothing but plain lazy memory is put in | I-12: no device, file or code mapping gains a leaf here |
+
+`specs/capacity.tla` has the paying and the putting in as steps of their own, with what a call holds in between.

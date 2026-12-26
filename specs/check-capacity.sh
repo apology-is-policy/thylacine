@@ -37,13 +37,17 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states, expected generated states ("-" = do not pin)
-CLEAN="capacity:121841:1219489"
+CLEAN="capacity:121841:1219489
+capacity_commit:-:-"
 
 # buggy: cfg, invariant that must be the one reported
 BUGGY="capacity_buggy_replace_orphans:NoOrphan
 capacity_buggy_detach_no_refund:NoOrphan
 capacity_buggy_extend_alias:NoAlias
-capacity_buggy_extend_over_leaving:NoAlias"
+capacity_buggy_extend_over_leaving:NoAlias
+capacity_buggy_commit_pays_as_it_goes:WholeOrNothing
+capacity_buggy_commit_undoes:NoLostWrite
+capacity_buggy_commit_keeps_surplus:ChargeConserved"
 
 run() {  # $1 = cfg basename -> sets RC and LOG
     LOG="$TMP/$1.log"

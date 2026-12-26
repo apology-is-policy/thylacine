@@ -218,6 +218,7 @@ pub const T_SYS_WATERHOLE: u64        = 143;
 pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
 pub const T_SYS_VECTOR_IO: u64        = 146;
+pub const T_SYS_BURROW_COMMIT: u64    = 148;  // charge and map every missing page now, all or none
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -3101,6 +3102,24 @@ pub unsafe fn t_burrow_decommit(vaddr: u64, length: u64) -> i64 {
         inlateout("x0") x0,
         in("x1") length,
         in("x8") T_SYS_BURROW_DECOMMIT,
+        options(nostack)
+    );
+    x0
+}
+
+// t_burrow_commit -- memory before it is touched (ARCH 6.5 "Commit"): every page of
+// [vaddr, vaddr + length) that is not there is charged, zeroed and mapped, all or none. 0,
+// or -errno: -ENOMEM when a limit or the machine has no room (nothing changed), -EINVAL for
+// a hole or for anything but lazy memory that may be written. After a 0 no touch of the
+// range ends the program for want of memory, until it is decommitted, protected or forked.
+#[inline(always)]
+pub unsafe fn t_burrow_commit(vaddr: u64, length: u64) -> i64 {
+    let mut x0: i64 = vaddr as i64;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") length,
+        in("x8") T_SYS_BURROW_COMMIT,
         options(nostack)
     );
     x0

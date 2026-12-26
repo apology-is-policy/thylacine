@@ -531,6 +531,28 @@ struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned orde
     return user_block(sponsor, order, flags | KP_NOWAIT, false, false, false);
 }
 
+bool user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt) {
+    if (!account_admit(sponsor, CLASS_ALLOC, n)) return false;
+    if (capacity_charge(n, exempt)) return true;
+    account_refund(sponsor, CLASS_ALLOC, n);
+    account_refused(sponsor);
+    return false;
+}
+
+void user_pages_unpay(struct MemoryAccount *sponsor, u32 n) {
+    if (n == 0) return;
+    pool_uncharge(n);
+    account_refund(sponsor, CLASS_ALLOC, n);
+}
+
+struct page *alloc_user_page_paid(struct MemoryAccount *sponsor, unsigned flags) {
+    struct page *p = alloc_pages_reclaiming(0, flags);
+    if (!p) return NULL;
+    p->flags |= PG_USER;
+    account_sponsor_admitted(p, sponsor);
+    return p;
+}
+
 static unsigned bytes_order(size_t bytes) {
     unsigned order = 0;
     while (((size_t)PAGE_SIZE << order) < bytes) order++;

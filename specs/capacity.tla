@@ -48,6 +48,19 @@
 (* offset whose page is on its way out: the release would take the new     *)
 (* mapping's page.                                                         *)
 (*                                                                         *)
+(* A commit (SYS_BURROW_COMMIT, 2026-12-26) pays for pages before they are  *)
+(* there: all that a range lacks in one step, then the pages one by one    *)
+(* with the lock free in between. So the first law has a second term,      *)
+(* `held`, and four more say what the call promises:                       *)
+(*                                                                         *)
+(*   WholeOrNothing   once it has paid, nothing it still needs can be       *)
+(*                    refused, unless the program itself gives back a part  *)
+(*                    of the range meanwhile.                               *)
+(*   PutIsThere       what it has passed is resident: the 0 is true.        *)
+(*   NoLostWrite      no page that a thread wrote to is taken out by the    *)
+(*                    kernel's own doing. A commit that undid itself would.  *)
+(*   UnderLimit       nothing is charged past the limit.                    *)
+(*                                                                         *)
 (* Modeling decisions:                                                     *)
 (*                                                                         *)
 (*   The window's pages are the set Slots, which is ALSO each Burrow's     *)
@@ -90,6 +103,13 @@
 (*       the extension takes a Burrow of which something is leaving.        *)
 (*       NoAlias violated at the Extend, the others HOLDING.                *)
 (*                                                                         *)
+(*   capacity_commit.cfg                   COMMITS, three slots, a limit   *)
+(*       that can refuse -- all hold. The others have COMMITS FALSE and     *)
+(*       their old state counts.                                            *)
+(*   capacity_buggy_commit_pays_as_it_goes.cfg, _undoes.cfg,                *)
+(*   _keeps_surplus.cfg                    WholeOrNothing, NoLostWrite and  *)
+(*       ChargeConserved violated, in that order of names.                  *)
+(*                                                                         *)
 (* Maps to the code (specs/SPEC-TO-CODE.md, "capacity.tla"):               *)
 (*   Touch    -> arch/arm64/fault.c, the ANON_LAZY miss (charge, alloc,    *)
 (*               pagemap_install)                                           *)
@@ -109,6 +129,10 @@
 (*               bias is the Burrow's lazy_va0, stamped and checked in      *)
 (*               vma_insert_in (a second bias bars the Burrow from any      *)
 (*               Extend); ZeroRead is its pre-extension empty check         *)
+(*   CommitPay, CommitMore -> kernel/burrow.c::burrow_commit (count, pay,  *)
+(*               fetch); CommitPut -> its piece under as->lock, through the  *)
+(*               ANON_LAZY fault arm, handed the stock; CommitEnd -> the    *)
+(*               stock's return                                             *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -117,13 +141,23 @@ CONSTANTS
     BUGGY_REPLACE_KEEPS_ORPHANS,    \* BOOLEAN
     BUGGY_DETACH_NO_REFUND,         \* BOOLEAN
     BUGGY_EXTEND_ALIAS,             \* BOOLEAN
-    BUGGY_EXTEND_OVER_LEAVING       \* BOOLEAN
+    BUGGY_EXTEND_OVER_LEAVING,      \* BOOLEAN
+    COMMITS,                        \* BOOLEAN: programs commit, and write
+    Limit,                          \* the most that may be charged
+    BUGGY_COMMIT_PAYS_AS_IT_GOES,   \* BOOLEAN
+    BUGGY_COMMIT_UNDOES,            \* BOOLEAN
+    BUGGY_COMMIT_KEEPS_SURPLUS      \* BOOLEAN
 
 ASSUME Cardinality(Slots) >= 1
 ASSUME BUGGY_REPLACE_KEEPS_ORPHANS \in BOOLEAN
 ASSUME BUGGY_DETACH_NO_REFUND \in BOOLEAN
 ASSUME BUGGY_EXTEND_ALIAS \in BOOLEAN
 ASSUME BUGGY_EXTEND_OVER_LEAVING \in BOOLEAN
+ASSUME COMMITS \in BOOLEAN
+ASSUME Limit \in Nat
+ASSUME BUGGY_COMMIT_PAYS_AS_IT_GOES \in BOOLEAN
+ASSUME BUGGY_COMMIT_UNDOES \in BOOLEAN
+ASSUME BUGGY_COMMIT_KEEPS_SURPLUS \in BOOLEAN
 
 Burrows == {"old", "new"}
 
@@ -134,9 +168,16 @@ VARIABLES
     at,         \* [Slots -> (Burrows \X Slots) \cup {Free}]: what each address maps
     leaving,    \* SUBSET (Burrows \X Slots): what an unmap took and still holds
     resident,   \* [Burrows -> [Slots -> BOOLEAN]]: offset holds a page
-    charge      \* Nat: the address space's page_count
+    charge,     \* Nat: the address space's page_count
+    range,      \* SUBSET Slots: what the commit under way was asked for; {} is none
+    todo,       \* SUBSET range: what of it has not been put in yet
+    held,       \* Nat: pages that commit has paid for and not put in
+    put,        \* SUBSET (Burrows \X Slots): what it has put in
+    gave,       \* BOOLEAN: the program has given back some of the range meanwhile
+    wrote       \* SUBSET (Burrows \X Slots): offsets the program has written to
 
-vars == <<live, at, leaving, resident, charge>>
+vars == <<live, at, leaving, resident, charge, range, todo, held, put, gave, wrote>>
+commit == <<range, todo, held, put>>
 
 TypeOk ==
     /\ live \in [Burrows -> BOOLEAN]
@@ -144,6 +185,12 @@ TypeOk ==
     /\ leaving \in SUBSET (Burrows \X Slots)
     /\ resident \in [Burrows -> [Slots -> BOOLEAN]]
     /\ charge \in Nat
+    /\ range \in SUBSET Slots
+    /\ todo \in SUBSET range
+    /\ held \in Nat
+    /\ put \in SUBSET (Burrows \X Slots)
+    /\ gave \in BOOLEAN
+    /\ wrote \in SUBSET (Burrows \X Slots)
 
 (* The addresses that map offset s of Burrow b, and whether b is mapped at  *)
 (* all in a given `at`.                                                     *)
@@ -164,6 +211,17 @@ Init ==
     /\ leaving = {}
     /\ resident = [b \in Burrows |-> [s \in Slots |-> FALSE]]
     /\ charge = 0
+    /\ range = {} /\ todo = {} /\ held = 0 /\ put = {} /\ gave = FALSE
+    /\ wrote = {}
+
+(* The program takes the page or the mapping of address a away by itself: *)
+(* what was written there is given up, and a commit whose range has a may *)
+(* find something missing that it did not count.                         *)
+GivesBack(a) ==
+    /\ gave' = (gave \/ a \in range)
+    /\ wrote' = {m \in wrote : resident'[m[1]][m[2]]}
+    /\ UNCHANGED commit
+NotCommit == UNCHANGED <<range, todo, held, put, gave, wrote>>
 
 ResidentCount == Cardinality({<<b, s>> \in Burrows \X Slots : resident[b][s]})
 
@@ -175,9 +233,11 @@ Touch(a) ==
     LET m == at[a] IN
     /\ m # Free
     /\ live[m[1]] /\ ~resident[m[1]][m[2]]
+    /\ charge < Limit
     /\ resident' = [resident EXCEPT ![m[1]][m[2]] = TRUE]
     /\ charge' = charge + 1
     /\ UNCHANGED <<live, at, leaving>>
+    /\ NotCommit
 
 (***************************************************************************)
 (* Decommit(a) -- madvise(DONTNEED): the page under a mapped address is    *)
@@ -190,6 +250,7 @@ Decommit(a) ==
     /\ resident' = [resident EXCEPT ![m[1]][m[2]] = FALSE]
     /\ charge' = charge - 1
     /\ UNCHANGED <<live, at, leaving>>
+    /\ GivesBack(a)
 
 (***************************************************************************)
 (* The two-step every unmapping path is built from: release the offset's   *)
@@ -230,6 +291,7 @@ Detach(a) ==
           /\ charge' = charge - cost
           /\ live' = [live EXCEPT ![b] = Held(m2, leaving, b)]
           /\ UNCHANGED leaving
+          /\ GivesBack(a)
 
 (***************************************************************************)
 (* Replace(a) -- the D-3b MAP_FIXED window over one address of the old     *)
@@ -262,6 +324,7 @@ Replace(a) ==
           /\ charge' = charge - cost
           /\ live' = [live EXCEPT !["old"] = Held(m2, leaving, "old"), !["new"] = TRUE]
           /\ UNCHANGED leaving
+          /\ GivesBack(a)
 
 (***************************************************************************)
 (* Unmap(a) -- the long form of Detach: the address is free at once, and   *)
@@ -273,6 +336,7 @@ Unmap(a) ==
     /\ at' = [at EXCEPT ![a] = Free]
     /\ leaving' = leaving \cup {at[a]}
     /\ UNCHANGED <<live, resident, charge>>
+    /\ GivesBack(a)
 
 ReplaceLeft(a) ==
     /\ at[a] # Free
@@ -282,6 +346,7 @@ ReplaceLeft(a) ==
     /\ leaving' = leaving \cup {at[a]}
     /\ live' = [live EXCEPT !["new"] = TRUE]
     /\ UNCHANGED <<resident, charge>>
+    /\ GivesBack(a)
 
 (***************************************************************************)
 (* ReleaseLeft(m) -- one step of the giving back: the page and its charge, *)
@@ -295,7 +360,8 @@ ReleaseLeft(m) ==
           /\ resident' = FreeIfLast(b, at, l2, [resident EXCEPT ![b][m[2]] = FALSE])
           /\ charge' = charge - ReleaseCost(b, m[2])
           /\ live' = [live EXCEPT ![b] = Held(at, l2, b)]
-          /\ UNCHANGED at
+          /\ wrote' = {w \in wrote : resident'[w[1]][w[2]]}
+          /\ UNCHANGED <<at, range, todo, held, put, gave>>
 
 (***************************************************************************)
 (* Extend(a, b) -- a fresh reservation lands at the free address a and is  *)
@@ -321,6 +387,75 @@ Extend(a, b) ==
         /\ ~resident[b][s]
         /\ at' = [at EXCEPT ![a] = <<b, s>>]
     /\ UNCHANGED <<live, leaving, resident, charge>>
+    /\ NotCommit
+
+(***************************************************************************)
+(* Write(a) -- the program, or a sibling thread of the one that commits,   *)
+(* writes to a page that is there. No step of the kernel's may lose it.    *)
+(***************************************************************************)
+Write(a) ==
+    /\ COMMITS
+    /\ at[a] # Free /\ resident[at[a][1]][at[a][2]]
+    /\ wrote' = wrote \cup {at[a]}
+    /\ UNCHANGED <<live, at, leaving, resident, charge, range, todo, held, put, gave>>
+
+(***************************************************************************)
+(* A commit (SYS_BURROW_COMMIT): all of a mapped range, or nothing. It     *)
+(* pays for what the range lacks in one step, puts the pages in one at a   *)
+(* time with the lock free in between, and gives back what it did not use. *)
+(* While it runs `held` pages are charged and not resident.                *)
+(*                                                                         *)
+(* A payment past the limit is no step at all: refused, nothing changed.   *)
+(* BUGGY_COMMIT_PAYS_AS_IT_GOES starts with nothing paid.                  *)
+(***************************************************************************)
+Lacks(R) == {a \in R : at[a] # Free /\ ~resident[at[a][1]][at[a][2]]}
+
+CommitPay(R) ==
+    /\ COMMITS
+    /\ range = {} /\ R # {}
+    /\ \A a \in R : at[a] # Free
+    /\ LET n == IF BUGGY_COMMIT_PAYS_AS_IT_GOES THEN 0 ELSE Cardinality(Lacks(R))
+       IN /\ charge + n <= Limit
+          /\ charge' = charge + n
+          /\ held' = n
+    /\ range' = R /\ todo' = R /\ put' = {} /\ gave' = FALSE
+    /\ UNCHANGED <<live, at, leaving, resident, wrote>>
+
+(* One address: a page of the call's goes in if there is none yet. What a *)
+(* sibling touched or unmapped meanwhile is passed over.                  *)
+CommitPut(a) ==
+    /\ a \in todo
+    /\ todo' = todo \ {a}
+    /\ IF a \in Lacks(todo)
+       THEN /\ held > 0
+            /\ held' = held - 1
+            /\ resident' = [resident EXCEPT ![at[a][1]][at[a][2]] = TRUE]
+            /\ put' = put \cup {at[a]}
+       ELSE UNCHANGED <<held, resident, put>>
+    /\ UNCHANGED <<live, at, leaving, charge, range, gave, wrote>>
+
+(* The call has fewer pages than the rest lacks, and pays for one more.   *)
+CommitMore ==
+    /\ held < Cardinality(Lacks(todo))
+    /\ charge < Limit
+    /\ charge' = charge + 1 /\ held' = held + 1
+    /\ UNCHANGED <<live, at, leaving, resident, range, todo, put, gave, wrote>>
+
+(* The end: all is in, or a further payment is refused. What is held goes *)
+(* back; what is in stays. BUGGY_COMMIT_UNDOES takes it out again on a     *)
+(* refusal, to have changed nothing. BUGGY_COMMIT_KEEPS_SURPLUS forgets    *)
+(* what a sibling's touch left over.                                       *)
+CommitEnd ==
+    /\ range # {}
+    /\ LET refused == held < Cardinality(Lacks(todo)) /\ charge >= Limit
+           back    == IF refused /\ BUGGY_COMMIT_UNDOES
+                      THEN {m \in put : resident[m[1]][m[2]]} ELSE {}
+       IN /\ todo = {} \/ refused
+          /\ resident' = [b \in Burrows |-> [s \in Slots |-> resident[b][s] /\ <<b, s>> \notin back]]
+          /\ charge' = charge - Cardinality(back)
+                       - (IF BUGGY_COMMIT_KEEPS_SURPLUS THEN 0 ELSE held)
+    /\ range' = {} /\ todo' = {} /\ held' = 0 /\ put' = {} /\ gave' = FALSE
+    /\ UNCHANGED <<live, at, leaving, wrote>>
 
 Next ==
     \/ \E a \in Slots : Touch(a)
@@ -331,6 +466,11 @@ Next ==
     \/ \E a \in Slots : Unmap(a)
     \/ \E a \in Slots : ReplaceLeft(a)
     \/ \E m \in Burrows \X Slots : ReleaseLeft(m)
+    \/ \E a \in Slots : Write(a)
+    \/ \E R \in SUBSET Slots : CommitPay(R)
+    \/ \E a \in Slots : CommitPut(a)
+    \/ CommitMore
+    \/ CommitEnd
 
 Spec == Init /\ [][Next]_vars
 
@@ -338,8 +478,21 @@ Spec == Init /\ [][Next]_vars
 (* ============================== INVARIANTS ============================== *)
 (***************************************************************************)
 
-(* Every resident page is charged, and nothing else is: page_count == RSS. *)
-ChargeConserved == charge = ResidentCount
+(* Every resident page is charged, and so is each that a commit holds and *)
+(* has not put in; nothing else is. With no commit page_count == RSS.      *)
+ChargeConserved == charge = ResidentCount + held
+
+(* A commit that nobody gave pages away under has all it needs in hand, so *)
+(* nothing after its payment can be refused: it is whole, or was nothing.  *)
+WholeOrNothing == ~gave => held >= Cardinality(Lacks(todo))
+
+(* And what it has passed is there: the 0 it answers is true.              *)
+PutIsThere == ~gave => Lacks(range \ todo) = {}
+
+(* What the program wrote stays until the program gives it back.           *)
+NoLostWrite == \A m \in wrote : resident[m[1]][m[2]]
+
+UnderLimit == charge <= Limit
 
 (* A resident page is always reachable, through a mapped address or        *)
 (* through what is leaving, so a detach, a decommit or a ReleaseLeft can   *)
@@ -368,5 +521,9 @@ Invariants ==
     /\ LiveIsMapped
     /\ NoAlias
     /\ ZeroRead
+    /\ WholeOrNothing
+    /\ PutIsThere
+    /\ NoLostWrite
+    /\ UnderLimit
 
 ====

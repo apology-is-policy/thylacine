@@ -611,8 +611,12 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
 
 bool addrspace_charge_table(struct AddrSpace *as, bool exempt) {
     if (!addrspace_charge_pages(as, 1, exempt)) return false;
-    __atomic_add_fetch(&as->pgtable_pages, 1, __ATOMIC_RELAXED);
+    addrspace_table_from_stock(as);
     return true;
+}
+
+void addrspace_table_from_stock(struct AddrSpace *as) {
+    __atomic_add_fetch(&as->pgtable_pages, 1, __ATOMIC_RELAXED);
 }
 
 static u64 g_addrspace_overrefunds;
