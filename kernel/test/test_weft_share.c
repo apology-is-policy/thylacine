@@ -40,6 +40,7 @@
 #include <thylacine/memaccount.h>
 #include <thylacine/proc.h>
 #include <thylacine/retain.h>
+#include <thylacine/sched.h>
 #include <thylacine/types.h>
 #include <thylacine/vdso.h>
 #include <thylacine/vma.h>
@@ -943,6 +944,62 @@ void test_weft_reap_orphan_reclaimed(void) {
     proc_test_unlink(client);
     drop_proc(server);
     drop_proc(client);
+}
+
+// A weave may be leaving with the rest of a long unmap when its lender lets it go. No list of the
+// space has it then and it has no leaf: the fid's close and the sweep find nothing to
+// unmap, and take nothing else for it, but for the same weave mapped there again. The
+// memory and what it is counted for stay until the mapping has gone.
+void test_weft_weave_let_go_while_it_leaves(void) {
+    struct Proc *server = make_proc();
+    struct Proc *client = make_proc();
+    TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
+    struct Burrow *v = NULL;
+    struct weft_binding *b = NULL;
+    reap_fixture(server, client, &v, &b);
+    TEST_ASSERT(b != NULL, "fixture built");
+    struct AddrSpace *as = client->as;
+    const u64 from = WEFT_TEST_VA - SCHED_LOOP_STRIDE * PAGE_SIZE;
+    bool ok = true;
+    spin_lock(&as->lock);
+    for (u64 at = from; ok && at < WEFT_TEST_VA; at += PAGE_SIZE) {      // what goes in the hold
+        struct Vma *g = vma_alloc_guard(at, at + PAGE_SIZE);
+        ok = g && vma_insert_in(as, true, g) == 0;
+    }
+    struct vma_gone gone;
+    int rc = vma_unmap_in(as, true, client, from, WEFT_TEST_VA + 2u * PAGE_SIZE - from, &gone);
+    const bool leaves = gone.leaving && gone.leaving->burrow == v && !gone.leaving->next;
+    spin_unlock(&as->lock);
+    const u32 counted = as->shared_map_pages;
+    const int close_finds = weft_binding_clunk_unmap(b, client);
+    const int again = share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW);
+    const int close_unmaps = weft_binding_clunk_unmap(b, client);
+    const bool only_that = !vma_lookup(client, WEFT_TEST_VA) && gone.leaving && as->shared_map_pages == 2u;
+
+    proc_test_link(client);
+    reap_fake_session_init(true);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
+    vma_drain(server);
+    reap_fake_session_kill();
+    const u64 now = 1000ull * 1000 * 1000, chunks = kobj_dma_live_count();
+    const int stamps = weft_reap_sweep_for_test(now);
+    const int reaps  = weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1);
+    const bool kept  = kobj_dma_live_count() == chunks && as->shared_map_pages == 2u;
+    burrow_gone_end(as, &gone);
+    const bool ends  = kobj_dma_live_count() == chunks - 1 && as->shared_map_pages == 0u && !as->leaving;
+    weft_reap_unregister(b);
+    weft_binding_release(b);
+    proc_test_unlink(client);
+    drop_proc(server);
+    drop_proc(client);
+
+    TEST_ASSERT(ok && rc == 0 && leaves, "fixture: 256 guards go in the hold, and the weave leaves");
+    TEST_EXPECT_EQ(counted, 2u, "a weave that leaves is counted");
+    TEST_EXPECT_EQ(close_finds, -1, "the close finds nothing to unmap");
+    TEST_ASSERT(again == 0 && close_unmaps == 0 && only_that, "and the weave mapped there again, and only that");
+    TEST_ASSERT(stamps == 0 && reaps == 1, "the sweep lets the orphan go");
+    TEST_ASSERT(kept, "its memory stays for the mapping that leaves");
+    TEST_ASSERT(ends, "and goes with it");
 }
 
 // vmaguard audit F1: exec swaps a Proc's address space under g_proc_table_lock

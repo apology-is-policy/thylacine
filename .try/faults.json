@@ -1,0 +1,22 @@
+{
+"x_look_then_charge": [
+"kernel/retain.c",
+[
+[
+"    for (struct MemoryAccount *up = a; up; up = up->parent) {\n        struct retain_member *m = at[up->depth];\n        if (!m) {\n            m = s->members;\n",
+"    { irq_state_t was; __asm__ __volatile__(\"mrs %x0, daif\" : \"=r\" (was)); account_tree_unlock(was); (void)account_tree_lock(); }\n    for (struct MemoryAccount *up = a; up; up = up->parent) {\n        struct retain_member *m = at[up->depth];\n        if (!m) {\n            m = s->members;\n"
+]
+],
+"retain.siblings_pay_once_above"
+],
+"x_settle_lets_go": [
+"kernel/retain.c",
+[
+[
+"    irq_state_t irq = account_tree_lock();\n    chain_find(u, a, at);\n    for (",
+"    irq_state_t irq = account_tree_lock();\n    chain_find(u, a, at);\n    account_tree_unlock(irq); irq = account_tree_lock();\n    for ("
+]
+],
+"retain.siblings_pay_once_above, or an extinction"
+]
+}
