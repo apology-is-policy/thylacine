@@ -23,6 +23,18 @@ needed the operator.
 
 ---
 
+## 2026-12-26 -- aux: what a passing test leaves behind
+
+The probe that makes every kernel test fail was run again over the new main, to close the runner's old entry. Nothing that a failure left spoiled a later test any more, two known tests excepted. Its control, which breaks nothing and only runs the suite twice in one boot, had seventeen red tests in the second run, thirteen of them the console's.
+
+Five tests had left marks on the kernel's own process: four attached it to the console, one made it a keeper of the power file. A comment beside the four said that this was harmless, because a child does not inherit the mark. The kernel's own threads run in that process, and the console asks the mark when it decides whether a line of theirs is kept through a trusted episode. So every image that the gates run cut the kernel's lines into the episode, and the image that ships keeps them. No gate could have seen a fault there. The comment was right about children and named nobody else.
+
+My first cure looked for the one mark I had found, and the next run showed the second. The runner compares all of the process's flags with those before the first test now. With that no console test is red in a second run. Four other tests are, and each has a reason to be: they ask for something that only the first run has, or follow a test that needs a system image, which GitHub's machines have not.
+
+The other change is small. The linker refuses a kernel that ends within 256 KiB of the end of its window, and whoever adds the last static meets that without a warning. The build prints after each link how much is left. It takes the margin from the ELF, so the number stands in one place.
+
+`retain.siblings_pay_once_above` was red a third time, with the same picture as before: its two threads needed more than the two seconds that the test waits, and ended by themselves. Leda measured it and cured it on main (`7f86578b4`) before this landed.
+
 ## 2026-12-26 -- leda: a space stands still while a fork copies it, and an unmap looks once
 
 Branch long-calls, begun on corona/pressure dfe6c7492, with main 6e3a3cf82 merged. Opus 5.6. The operator's vote 31 asked for the two calls that still held an address space's lock for as long as their program liked; votes 32 and 33 approved the words of ARCHITECTURE.md 6.5.
