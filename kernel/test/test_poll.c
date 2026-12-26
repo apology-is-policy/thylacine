@@ -261,7 +261,7 @@ static volatile s64 g_sel_rc;
 static u32          g_sel_bits;
 static u8           g_sel_rd[8], g_sel_wr[8];
 
-static void sel_run(s32 timeout_ms) {
+static void sel_run(s64 timeout_ms) {
     struct pollfd q[2] = {
         { .fd = g_sel_gone,  .events = POLLOUT, .revents = 0 },
         { .fd = g_sel_other, .events = POLLIN,  .revents = 0 },
@@ -312,6 +312,67 @@ void test_poll_select_waits_past_a_hangup(void) {
     TEST_ASSERT(g_sel_rd[g_sel_other / 8] == (u8)(1u << (g_sel_other % 8)), "the other's, to read");
     TEST_ASSERT(g_sel_wr[g_sel_gone / 8] == 0, "and the hung-up one is not writable");
     TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
+
+    drop_test_proc(p);
+}
+
+// 49 days and a bit, whose low 32 bits are 0: cut to an int anywhere on its way, it is no
+// wait at all.
+#define POLL_LONG_MS (1ll << 32)
+
+static void sel_long_entry(void *arg) {
+    (void)arg;
+    sel_run(POLL_LONG_MS);
+}
+
+static void sleep_long_entry(void *arg) {
+    (void)arg;
+    s64 rc = sys_poll_sleep_for(POLL_LONG_MS);
+    __atomic_store_n(&g_poll_result, rc, __ATOMIC_RELEASE);
+}
+
+void test_poll_long_timeout(void) {
+    const u64 day = 86400ull * 1000ull;
+    TEST_EXPECT_EQ(poll_deadline_at(7, 0), 0ull, "no wait has no deadline");
+    TEST_EXPECT_EQ(poll_deadline_at(7, -1), 0ull, "nor has a wait for ever");
+    TEST_EXPECT_EQ(poll_deadline_at(7, 1), 1000007ull, "a millisecond from now");
+    TEST_EXPECT_EQ(poll_deadline_at(7, (s64)(30 * day)), 30 * day * 1000000ull + 7, "thirty days");
+    TEST_EXPECT_EQ(poll_deadline_at(7, 0x7FFFFFFFFFFFFFFFll), ~0ull, "the longest: the clock's end");
+    TEST_EXPECT_EQ(poll_deadline_at(~0ull - 1000005ull, 1), ~0ull - 5, "a time that just fits");
+    TEST_EXPECT_EQ(poll_deadline_at(~0ull - 999999ull, 1), ~0ull, "and one that does not");
+
+    struct Proc *p = make_test_proc();
+    struct Spoor *rd = NULL, *wr = NULL, *rd2 = NULL, *wr2 = NULL;
+    TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "a pipe");
+    TEST_EXPECT_EQ(pipe_create(&rd2, &wr2), 0, "another pipe");
+    g_pollee_proc = p;
+    g_sel_gone    = install_spoor(p, rd, RIGHT_READ);
+    hidx_t hwr    = install_spoor(p, wr, RIGHT_WRITE);
+    g_sel_other   = install_spoor(p, rd2, RIGHT_READ);
+    hidx_t hwr2   = install_spoor(p, wr2, RIGHT_WRITE);
+    TEST_ASSERT(g_sel_gone >= 0 && hwr >= 0 && g_sel_other >= 0 && hwr2 >= 0, "installed");
+    TEST_ASSERT(g_sel_gone < 64 && g_sel_other < 64, "both fit the sets");
+
+    g_sel_rc = -999;
+    TEST_ASSERT(test_dying_start(&g_poll_slot, sel_long_entry, NULL, /*dead_now=*/false),
+                "start a select with a long timeout");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot), "it sleeps");
+    static const u8 byte = 0x5A;
+    TEST_EXPECT_EQ(wr2->dev->write(wr2, &byte, 1, 0), 1L, "a byte");
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_sel_rc, __ATOMIC_ACQUIRE) != -999);
+    TEST_EXPECT_EQ(g_sel_rc, 0L, "it wakes");
+    TEST_EXPECT_EQ((long)g_sel_bits, 1L, "with the bit");
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
+
+    g_poll_result = -999;
+    TEST_ASSERT(test_dying_start(&g_poll_slot, sleep_long_entry, NULL, /*dead_now=*/false),
+                "start a sleep as long");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot), "it sleeps too");
+    TEST_EXPECT_EQ(g_poll_result, -999L, "and has not returned");
+    test_dying_kill(&g_poll_slot);
+    TEST_ASSERT(poll_reap(), "death ends it");
 
     drop_test_proc(p);
 }

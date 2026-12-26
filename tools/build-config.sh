@@ -30,8 +30,6 @@ BC_GROUP=(); BC_NAME=(); BC_TYPE=(); BC_DEFAULT=(); BC_MAP=(); BC_DESC=(); BC_HE
 #           sanitize:<name>  -> shell var, none -> "" else the value
 #           def:<NAME>       -> a -DNAME=ON/OFF CMake define (via extra_cmake_args)
 #           env:<NAME>       -> exported env var, y/n -> 1/0 (bool) or raw (string)
-#           want:<NAME>      -> exported want-flag (1 when y); orchestration deferred
-#                               to the manifest/wiring sub-chunk (no clean toggle today)
 bc_def() {
     BC_GROUP+=("$1"); BC_NAME+=("$2"); BC_TYPE+=("$3"); BC_DEFAULT+=("$4")
     BC_MAP+=("$5"); BC_DESC+=("$6"); BC_HELP+=("$7")
@@ -79,7 +77,7 @@ bc_def bake CHUNK_CLADE bool n "env:THYLACINE_BAKE_CLADE" \
 bc_def bake CHUNK_CHASE_W2 bool n "env:THYLACINE_CHASE_W2" \
   "Chase-W2 bench marker (/chase-w2)" \
   "A marker that gates joey's heavy on-device compile benchmark. Dev/bench only."
-bc_def bake CHUNK_ALPINE bool n "want:THYLACINE_WANT_ALPINE" \
+bc_def bake CHUNK_ALPINE bool y "env:THYLACINE_BAKE_ALPINE" \
   "Alpine bundle (VIVARIUM)" \
   "An Alpine minirootfs + busybox bundle for the VIVARIUM Linux-binary phenotype. Needs the two cache inputs (alpine rootfs + busybox apk); the manifest/forage step resolves their paths."
 bc_def bake CHUNK_GITNET bool n "env:THYLACINE_BAKE_GITNET" \
@@ -88,7 +86,7 @@ bc_def bake CHUNK_GITNET bool n "env:THYLACINE_BAKE_GITNET" \
 bc_def bake CHUNK_GITWF bool n "env:THYLACINE_BAKE_GITWF" \
   "Git-workflow gate bundle (VIVARIUM, C1)" \
   "The HERMETIC non-interactive git-workflow verify bundle (branch/checkout/diff/status/merge/rebase/reset/stash/worktree/gc; no net). Needs the static-git tarball; absent -> skipped (run 'forage'). Off by default; the C1 self-hosting-floor gate vehicle."
-bc_def bake CHUNK_QUAKE bool n "want:THYLACINE_WANT_QUAKE" \
+bc_def bake CHUNK_QUAKE bool y "env:THYLACINE_BAKE_QUAKE" \
   "Quake (tyrquake, /quake)" \
   "Bakes the tyrquake port + the shareware pak (fetched from the network). A demo/fun chunk; the build runs the tyrquake stage when this is on."
 bc_def bake CHUNK_DOSBOX bool y "env:THYLACINE_BAKE_DOSBOX" \
@@ -144,6 +142,9 @@ bc_def display HALCYON_INTERACTION_QUALIFICATION bool n "env:THYLACINE_INTERACTI
 bc_def pool DISK_SIZE string 16M "env:THYLACINE_DISK_SIZE" \
   "Scratch disk size" \
   "Size of the scratch disk.img (NOT the Stratum pool). Default 16M; rarely changed."
+bc_def pool POOL_SIZE string "" "env:THYLACINE_POOL_SIZE" \
+  "Pool size" \
+  "How large the Stratum pool is, as 64G or 3072M. Empty = as large as the bake needs, with room for a gate's run. It cannot grow later, and it takes on this machine only what is written to it."
 bc_def pool MKFS_SEED string "" "env:THYLACINE_MKFS_SEED" \
   "mkfs RNG seed" \
   "Pin the pool mkfs RNG seed to make pool.img reproducible. Empty = a fresh random seed each pool bake (which also re-keys ramfs -- keep the paired set together)."
@@ -246,8 +247,10 @@ bc_apply_fragment() { bc_load_file "$BC_DIR_CONFIGS/fragments/$1.config"; }
 # What an image for people must not have: an account whose password is in this repository, what
 # tests or drives the system from inside, an interface that is nobody's to use, and a console
 # renderer that leaves the serial line on, over which the recovery phrase would go out. The
-# git-net bundle can carry the builder's own access token (THYLACINE_GITNET_PAT).
-BC_NOT_FOR_PEOPLE="DEV_ACCOUNTS BOOT_PROBES TESTS TEST_LEVERS READINESS_QUAL PRIVATE_ASYNC_QUAL HALCYON_CONSOLE HALCYON_INTERACTION_QUALIFICATION CHUNK_GITNET"
+# git-net bundle can carry the builder's own access token (THYLACINE_GITNET_PAT). Nor what the list
+# of its contents leaves out (vote M139, tools/people-image.list): the games' data, which is others'
+# work, the containers and libraries of the gates, and the large payloads that nobody has voted in.
+BC_NOT_FOR_PEOPLE="DEV_ACCOUNTS BOOT_PROBES TESTS TEST_LEVERS READINESS_QUAL PRIVATE_ASYNC_QUAL HALCYON_CONSOLE HALCYON_INTERACTION_QUALIFICATION CHUNK_GITNET CHUNK_GITWF CHUNK_ALPINE CHUNK_QUAKE CHUNK_DUKE3D CHUNK_TOMBRAIDER CHUNK_CLADE CHUNK_CHASE_W2 CHUNK_WEBKIT CHUNK_LIBTESTS CHUNK_AURORA_CFG"
 bc_not_for_people() {
     local n
     for n in $BC_NOT_FOR_PEOPLE; do
@@ -260,7 +263,7 @@ bc_people_ok() {
     local not
     not="$(bc_not_for_people)"
     if [[ "$(bc_get FIRST_START)" == y && -n "$not" ]]; then
-        echo "build-config: FIRST_START=y makes an image for people: it needs$not too" >&2
+        echo "build-config: FIRST_START=y makes an image for people: it needs$not too (--config people has them)" >&2
         return 1
     fi
 }
@@ -324,7 +327,6 @@ bc_export() {
             sanitize)  printf -v "$target" '%s' "$([[ "$val" == none ]] && echo "" || echo "$val")" ;;
             def)       extra_cmake_args+=("-D${target}=$(bc__onoff "$val")") ;;
             env)       bc__export_env "$target" "$(bc__envval "$val")" "$name" "${BC_TYPE[$i]}" ;;
-            want)      [[ "$val" == y ]] && export "$target"=1 || export "$target"=0 ;;
         esac
     done
     # A variable that the caller had set has turned its symbol back.
