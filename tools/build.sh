@@ -5258,7 +5258,8 @@ SUNSPIDER /webkit/sunspider/run.js"
         bake_want="$bake_want
 PAGEPAINT /webkit/pagepaint
 PAGETEST /webkit/tests/page.html
-PAGELOOP /webkit/tests/loop.html"
+PAGELOOP /webkit/tests/loop.html
+PAGEREACH /webkit/tests/reach.html"
     fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/var/icu_tests/bin/intltest" ]]; then
         bake_want="$bake_want
@@ -7605,6 +7606,14 @@ webkit_jobs() {
     echo "$j"
 }
 
+# The machine that builds, for a configure that is told --host. Told no --build, autoconf finds out
+# whether it crosses by starting the first program it links. An ARM Linux does start one of
+# Thylacine's: its system calls mean something else there, the one that ends it too, and
+# configure waits for it for ever. (The OS version is left out: it is no input of a library.)
+build_machine() {
+    "$LLVM_PREFIX/bin/clang" -dumpmachine | sed 's/darwin.*/darwin/'
+}
+
 build_icu() {
     # Two passes, because ICU's build runs its own tools (genrb, pkgdata, icupkg):
     # a HOST build supplies them, the CROSS build consumes it via --with-cross-build.
@@ -7644,7 +7653,7 @@ build_icu() {
     local tflags="${SOURCE_NAMES[*]} --target=aarch64-thylacine -march=armv8-a -moutline-atomics"
     local cflags="-O2 -fPIC -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include"
     local cxxflags="-O2 -fPIC -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include/c++/v1 -isystem $sysroot/include"
-    local cfgargs=( --host=aarch64-unknown-linux-musl --with-cross-build="$host"
+    local cfgargs=( --build="$(build_machine)" --host=aarch64-unknown-linux-musl --with-cross-build="$host"
           --disable-shared --enable-static --with-data-packaging=static --enable-tests
           --disable-samples --disable-extras --disable-icuio --disable-layoutex
           --disable-dyload --prefix=/ )
@@ -8127,7 +8136,7 @@ build_sqlite() {
     [[ "$have" == "$SQLITE_SHA256" ]] \
         || { echo "==> $name: $SQLITE_ZIP sha256 mismatch (got $have, want $SQLITE_SHA256)" >&2; exit 1; }
 
-    local -a common=( --host=aarch64-unknown-linux-musl --disable-tcl --disable-readline --disable-shared --disable-rpath )
+    local -a common=( --build="$(build_machine)" --host=aarch64-unknown-linux-musl --disable-tcl --disable-readline --disable-shared --disable-rpath )
     local test_opts="-DSQLITE_MAX_MMAP_SIZE=0"
     local lib_opts="-DSQLITE_DEFAULT_LOCKING_MODE=1 -DSQLITE_MAX_MMAP_SIZE=0"
     local cflags="-O2 -fPIC" ldflags="-static"
@@ -8296,7 +8305,7 @@ build_libpsl() {
 
     local -a options=( --disable-shared --enable-static --with-pic --disable-runtime --enable-builtin )
     local in_sums; in_sums="$(shasum -a 256 "$cc" "$sysroot/lib/libc.a" | awk '{print $1}' | tr '\n' ' ')"
-    options+=( --host=aarch64-linux-musl --prefix=/usr CC="$cc" CFLAGS="-O2 -fPIC"
+    options+=( --build="$(build_machine)" --host=aarch64-linux-musl --prefix=/usr CC="$cc" CFLAGS="-O2 -fPIC"
         AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" )
     local want_stamp="$PSL_SHA256 | $in_sums$(recipe_sum build_libpsl) | ${options[*]}"
     local stamp="$stage/.thylacine-config"
@@ -8354,7 +8363,7 @@ build_curl() {
         "$ssl/lib/libssl.a" "$ssl/lib/libcrypto.a" | awk '{print $1}' | tr '\n' ' ')"
     # PKG_CONFIG=false: the build host's would name the build host's libraries.
     local -a found=( PKG_CONFIG=false ac_cv_func_eventfd=no ac_cv_func_accept4=no )
-    local -a options=( --host=aarch64-linux-musl --prefix=/usr "${CURL_OPTIONS[@]}"
+    local -a options=( --build="$(build_machine)" --host=aarch64-linux-musl --prefix=/usr "${CURL_OPTIONS[@]}"
         --with-openssl="$ssl" --with-zlib="$sysroot" --with-libpsl="$psl" CC="$cc" CFLAGS="-O2 -fPIC"
         AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" )
     local want_stamp="$CURL_SHA256 | $in_sums$(recipe_sum build_curl) | ${found[*]} ${options[*]}"
@@ -9018,13 +9027,31 @@ build_nogl() {
     ledger "nogl (libglvnd $GLVND_VER's headers; an EGL without a display): BUILT"
 }
 
-# What /webkit/pagepaint was made of, one line each. The program is hours of work on a small
+# What /webkit/pagepaint is made of, one line each. The program is hours of work on a small
 # machine and may come from another one, so its stage carries this and the bake compares: a
-# program of another port, or over another C library, is no part of an image.
+# program of another port, by another compiler, or over another C library, OpenSSL or curl
+# than this tree's is no part of an image. Read as text, never by `declare -f`, which every
+# bash prints in its own way: the two machines need not have the same one.
 webkit_made_of() {
+    local ports="$REPO_ROOT/usr/ports" script="$REPO_ROOT/tools/build.sh" recipes lib
+    recipes="$(awk -v want="build_machine cmake_lib meson_tool meson_lib build_libcxx build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl build_webkit" '
+        /^[a-z_0-9]+\(\) \{$/ { name = $1; sub(/\(\)$/, "", name); on = index(" " want " ", " " name " ") > 0; n += on }
+        on && !/^[[:space:]]*#/ { print }
+        /^\}/ { on = 0 }
+        END { exit (n != split(want, all, " ")) }' "$script")" \
+        || { echo "==> webkit: a recipe that the engine is made with is not in $script" >&2; exit 1; }
     echo "webkit $WEBKIT_PIN"
-    echo "port $(cat "$REPO_ROOT"/usr/ports/webkit/patches/*.patch "$REPO_ROOT"/usr/lib/thylajit/* | shasum -a 256 | cut -c1-64)"
+    echo "port $(cat "$ports"/webkit/patches/*.patch "$REPO_ROOT"/usr/lib/thylajit/* | shasum -a 256 | cut -c1-64)"
     echo "pouch $(cat "$REPO_ROOT"/usr/lib/pouch/patches/*.patch | shasum -a 256 | cut -c1-64)"
+    echo "compiler $(cat "$ports"/llvm/patches/*.patch "$REPO_ROOT"/cmake/Toolchain-aarch64-pouch*.cmake "$REPO_ROOT"/cmake/Platform/* | shasum -a 256 | cut -c1-64)"
+    echo "libraries $({
+        echo "$ICU_SHA256 $PNG_SHA256 $JPEG_SHA256 $WEBP_SHA256 $XML_SHA256 $FT_SHA256 $HB_SHA256 $FC_SHA256 $SQLITE_SHA256 $OPENSSL_SHA256 $PSL_SHA256 $CURL_SHA256 $GLVND_SHA256"
+        for lib in icu libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl; do
+            [[ ! -d "$ports/$lib/patches" ]] || cat "$ports/$lib"/patches/*.patch
+        done
+        cat "$ports"/webkit/nogl/*.py "$REPO_ROOT"/third_party/zlib/*.[ch]
+    } | shasum -a 256 | cut -c1-64)"
+    echo "recipes $(shasum -a 256 <<< "$recipes" | cut -c1-64)"
 }
 
 # The engine's program in the stage, if there is one, is this tree's: asked before a bake
@@ -9035,12 +9062,15 @@ webkit_stage_fits() {
         ledger "webkit (the engine): NOT STAGED -- 'tools/build.sh webkit' makes /webkit/pagepaint"
         return 0
     fi
-    if [[ ! -f "$stage/tests/page.html" || ! -f "$stage/tests/loop.html" || "$(cat "$stage/pagepaint.made-of" 2>/dev/null)" != "$(webkit_made_of)" ]]; then
+    if [[ "$(cat "$stage/pagepaint.made-of" 2>/dev/null)" != "$(webkit_made_of)" ]]; then
         echo "==> webkit: $stage/pagepaint was made of something else than this tree:" >&2
-        diff <(webkit_made_of) "$stage/pagepaint.made-of" >&2
+        diff <(webkit_made_of) "$stage/pagepaint.made-of" >&2 || true
         echo "    build it again ('tools/build.sh webkit'), or take it out of the stage" >&2
         exit 1
     fi
+    # The pages it is tried on are no part of it: this tree's, at every bake.
+    mkdir -p "$stage/tests"
+    cp "$REPO_ROOT"/usr/ports/webkit/tests/*.html "$stage/tests/"
     ledger "webkit (the engine): STAGED -> $stage/pagepaint (baked at /webkit/pagepaint)"
 }
 
@@ -9053,8 +9083,9 @@ build_webkit() {
     local port_dir="$REPO_ROOT/usr/ports/webkit"
     local bdir="$BUILD_DIR/pouch/webkit" stage="$BUILD_DIR/webkit/stage"
     local jobs; jobs="$(webkit_jobs)"
-    local tool why lib roots=""
+    local tool why lib made roots=""
 
+    made="$(webkit_made_of)"
     [[ -x "$fork/build/bin/clang++" ]] \
         || { echo "==> webkit: fork clang++ not found under $fork/build (build the LLVM fork)" >&2; exit 1; }
     why="$(webkit_checkout_ok "$wk" "$port_dir")" \
@@ -9078,7 +9109,7 @@ build_webkit() {
     done
 
     echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, pagepaint; static, -j$jobs)"
-    mkdir -p "$bdir" "$stage/tests"
+    mkdir -p "$bdir" "$stage"
     cmake -S "$wk" -B "$bdir" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="$REPO_ROOT/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
         -DLLVMFORK="$fork/build" -DHOSTLLVM="$LLVM_PREFIX" \
@@ -9094,9 +9125,11 @@ build_webkit() {
     ninja -C "$bdir" -j"$jobs" ${WEBKIT_KEEP_GOING:+-k 0} PagePaint > "$bdir/build.log" 2>&1 \
         || { echo "==> webkit: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
     webkit_program_ok webkit "$out"
+    [[ "$(webkit_made_of)" == "$made" ]] \
+        || { echo "==> webkit: the tree changed while the engine was built: build it again" >&2; exit 1; }
+    rm -f "$stage/pagepaint.made-of"
     "$LLVM_PREFIX/bin/llvm-strip" -o "$stage/pagepaint" "$out"
-    cp "$port_dir"/tests/{page,loop}.html "$stage/tests/"
-    webkit_made_of > "$stage/pagepaint.made-of"
+    echo "$made" > "$stage/pagepaint.made-of"
     ledger "webkit (WebCore, WebKit2, PORT=Thylacine): BUILT -> $stage/pagepaint ($(wc -c < "$stage/pagepaint" | tr -d ' ') bytes stripped; baked at /webkit/pagepaint)"
 }
 

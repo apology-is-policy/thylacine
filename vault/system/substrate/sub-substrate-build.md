@@ -20,6 +20,7 @@ code:
   - tools/test-forage.sh
   - tools/test-webkit-program.py
   - tools/test-webkit-nogl.py
+  - tools/test-webkit-made-of.py
   - tools/test-build-config.sh
   - tools/configure.sh
   - tools/test-configure.sh
@@ -914,14 +915,22 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
   that there is no display. A GLES function prints its own name and aborts. WebKit's
   sources need both to compile, and the port paints on the CPU.
   `tools/test-webkit-nogl.py` holds what the script reads and writes.
+- *A configure that crosses.* Each one is told `--build` beside `--host` (`build_machine`).
+  With `--host` alone autoconf starts the first program that it links to find out whether
+  it crosses. macOS cannot start one of Thylacine's; an ARM Linux can, and it never ends.
 - *The program.* `webkit_program_ok NAME OUT` asks a linked program for the shape and the
   fences described above, for `jsc` and `pagepaint` alike;
   `tools/test-webkit-program.py` runs it over programs made to break each rule.
-- *A program from another machine.* The stage carries `pagepaint.made-of`: the
-  pin, a sum over the port's series and the JIT thunk's header, a sum over Pouch's series
-  (`webkit_made_of`). `webkit_stage_fits` compares it before a bake and refuses a
-  program of another port or over another C library. No engine staged is a ledger line,
-  not an error.
+- *A program from another machine.* The stage carries `pagepaint.made-of`, one line each
+  (`webkit_made_of`): the pin; a sum over the port's series and the JIT thunk's header; one
+  over Pouch's series; one over the compiler's series and the cross files; one over the
+  pinned sums, the series and the vendored sources of every library that is linked in; and
+  one over the text of the recipes that make them, comments left out. It is taken when the
+  build begins, and the build ends in an error if the tree says something else at its end.
+  `webkit_stage_fits` compares it before a bake and refuses any other program: an engine
+  with last month's OpenSSL is not this tree's. The test pages are no part of it; a bake
+  copies the tree's own. No engine staged is a ledger line, not an error.
+  `tools/test-webkit-made-of.py` changes each input alone and wants its own line to change.
 
 `WEBKIT_CMAKE_ARGS` hands cmake further arguments (a compiler cache), and
 `WEBKIT_KEEP_GOING` lets ninja go on after an error, to count them all. bake-verify adds

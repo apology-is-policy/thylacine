@@ -322,7 +322,7 @@ python3 DIR/webkit-ipc.py faults DIR
 # at the picture. The engine is hours of work on a small machine, so no kernel build makes it: the
 # first line does, or its stage (build/webkit/stage, with pagepaint.made-of) comes from another
 # machine that built the same tree. A stage of another tree is refused by the bake.
-tools/forage.sh engine && tools/build.sh webkit     # when a patch of the port or of Pouch changed
+tools/forage.sh engine && tools/build.sh webkit     # when anything that it is made of changed
 THYLACINE_BAKE_WEBKIT=1 tools/build.sh kernel --config ci && tools/test-interactive.sh ls-webkit
 
 # Signal witness (#200): NAME the sender of the SIGKILL that makes a QEMU vanish

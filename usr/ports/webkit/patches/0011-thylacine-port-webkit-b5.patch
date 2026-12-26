@@ -1,6 +1,6 @@
-From 702cfdbafc643227352749157f74aa024f65a1c1 Mon Sep 17 00:00:00 2001
+From 6c84c7db86d857c2097ea4ec2f70a78ca4637354 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 06:13:21 +0100
+Date: Sat, 26 Dec 2026 06:31:11 +0100
 Subject: [PATCH 11/12] thylacine: B-5 WebKit2: one program for every process,
  a page painted for its caller
 
@@ -59,8 +59,8 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../DrawingAreaCoordinatedGraphics.cpp        |   2 +-
  .../LayerTreeHostPlayStation.cpp              |   2 +-
  Source/WebKit/WebProcess/WebPage/WebPage.cpp  |   4 +-
- .../thylacine/WebProcessMainThylacine.cpp     |  60 +++++++
- 39 files changed, 853 insertions(+), 43 deletions(-)
+ .../thylacine/WebProcessMainThylacine.cpp     |  63 +++++++
+ 39 files changed, 856 insertions(+), 43 deletions(-)
  create mode 100644 Source/WebKit/PlatformThylacine.cmake
  create mode 100644 Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
  create mode 100644 Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
@@ -1418,10 +1418,10 @@ index 979839e239..85a7fc37c4 100644
          settings.setAcceleratedCompositingEnabled(true);
 diff --git a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 new file mode 100644
-index 0000000000..069294964d
+index 0000000000..79a242877e
 --- /dev/null
 +++ b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,63 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1452,6 +1452,7 @@ index 0000000000..069294964d
 +
 +#include "AuxiliaryProcessMain.h"
 +#include "WebProcess.h"
++#include <WebCore/ProcessCapabilities.h>
 +#include <skia/core/SkGraphics.h>
 +
 +#if OS(THYLACINE) && ENABLE(JIT)
@@ -1471,6 +1472,8 @@ index 0000000000..069294964d
 +        // stays empty and the interpreters run.
 +        thyla_acquire_cap_jit("WebKitWebProcess");
 +#endif
++        // No display and no GL behind the port: WebCore takes it for granted that a buffer may be on the GPU until it is told otherwise.
++        WebCore::ProcessCapabilities::setCanUseAcceleratedBuffers(false);
 +        SkGraphics::Init();
 +        return true;
 +    }

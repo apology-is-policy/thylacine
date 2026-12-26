@@ -28,6 +28,7 @@ code:
   - usr/ports/webkit/nogl/mknogl.py
   - usr/ports/webkit/tests/page.html
   - usr/ports/webkit/tests/loop.html
+  - usr/ports/webkit/tests/reach.html
   - tools/check-webkit-numbers.py
   - tools/webkit-ipc.py
   - tools/webkit-ipc/hypha-linux.cpp
@@ -587,7 +588,9 @@ under `thylacine/`.
 
 **The engine's gate.** `tools/interactive/ls-webkit.exp`, as the logged-in user: it paints `usr/ports/webkit/tests/page.html`,
 takes the PNG over the console, and `tools/interactive/page-look.py` looks for known colours at known
-places. The judge must refuse a blank page. `tests/loop.html` puts the time of a loop into its title: with
+places. The judge must refuse a blank page. `tests/reach.html` asks for what a GPU paints elsewhere (3D transforms, filters,
+animations, large canvases, WebGL): the page's title says whether a script met something wrong, the judge looks at the
+picture, and with `#moves` the same page has to live through everything moving at once. `tests/loop.html` puts the time of a loop into its title: with
 the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. A page that is not there
 ends with 1, and no process of the engine is left.
 
@@ -762,7 +765,8 @@ gain needs a longer benchmark.
   loop's lock and `poll`, and that a claimed end is made not to wait by the side that
   claimed it.
 - The port (patches 0009 to 0012): that no path reaches EGL or GLES with compositing off
-  (`ProcessCapabilities::canUseAcceleratedBuffers` stays false, `sharedDisplay()` asserts); that a child is
+  (`WebProcessMainThylacine` sets `ProcessCapabilities::canUseAcceleratedBuffers` to false, for its value is true until somebody
+  says otherwise; `sharedDisplay()` asserts, `sharedDisplayIfExists()` answers null); that a child is
   waited for exactly once and never signalled after that; that descriptor 3 is the child's only extra descriptor;
   that `CAP_JIT` is held by the page's process alone; what `WKPagePaint` writes when sizes disagree.
 - Writer-address residue beyond the scrubbed struct and array (compiler

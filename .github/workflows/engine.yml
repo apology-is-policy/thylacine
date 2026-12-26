@@ -84,7 +84,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /home/runner/libs.tar.zst
-          key: libs-${{ hashFiles('.b5/llvm.diff', '.b5/base') }}
+          key: libs-e1d8152c74e5243953132b547c72974afb320bc1
       - name: the C library
         if: steps.libs.outputs.cache-hit != 'true'
         run: '"$RUNNER_TEMP/step" sysroot tools/build.sh sysroot'
@@ -108,7 +108,7 @@ jobs:
         if: steps.libs.outputs.cache-hit != 'true'
         with:
           path: /home/runner/libs.tar.zst
-          key: libs-${{ hashFiles('.b5/llvm.diff', '.b5/base') }}
+          key: libs-e1d8152c74e5243953132b547c72974afb320bc1
       - name: unpack the libraries
         if: steps.libs.outputs.cache-hit == 'true'
         run: tar -I zstd -xf /home/runner/libs.tar.zst
@@ -123,8 +123,11 @@ jobs:
       - name: the engine
         run: |
           export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime CCACHE_MAXSIZE=6G WEBKIT_KEEP_GOING=1 WEBKIT_CMAKE_ARGS='-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache'; ccache -z > /dev/null
-          r=0; "$RUNNER_TEMP/step" webkit timeout 270m tools/build.sh webkit || r=$?; ccache -sv | head -n 40; cp build/pouch/webkit/build.log "$RUNNER_TEMP/build.out" 2>/dev/null || true
+          # The libraries out of the cache are older than the files that were fetched and checked out since, and are made of the same bytes (their key says so).
+          touch "$RUNNER_TEMP/now"; find build/sysroot build/cache build/pouch/*/stage usr/lib/pouch cmake -type f -print0 | xargs -0 touch -r "$RUNNER_TEMP/now"
+          r=0; "$RUNNER_TEMP/step" webkit timeout 270m tools/build.sh webkit || r=$?; grep -E 'REUSED|BUILT' "$RUNNER_TEMP/webkit.out" | cut -c1-120; ccache -sv | head -n 40; cp build/pouch/webkit/build.log "$RUNNER_TEMP/build.out" 2>/dev/null || true
           [ $r = 0 ] || { python3 .b5/errs.py "$RUNNER_TEMP/build.out"; exit $r; }
+          e=0; PATH="$LLVM_PREFIX/bin:$PATH" python3 .b5/sentinels.py build/pouch/webkit/bin/pagepaint > "$RUNNER_TEMP/sentinels.out" || e=$?; echo "STEP sentinels rc $e 0s" | tee -a "$RUNNER_TEMP/steps"; cut -c1-300 "$RUNNER_TEMP/sentinels.out" | head -n 80
           "$LLVM_PREFIX/bin/llvm-nm" build/pouch/webkit/bin/pagepaint | sort > build/webkit/pagepaint.symbols; tar -C build/webkit -I 'zstd -12 -T4' -cf "$RUNNER_TEMP/stage.tar.zst" stage pagepaint.symbols; ls -la build/webkit/stage "$RUNNER_TEMP/stage.tar.zst"; cat build/webkit/stage/pagepaint.made-of
       - uses: actions/upload-artifact@v4
         with:
