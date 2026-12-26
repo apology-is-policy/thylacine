@@ -284,39 +284,6 @@ void Tab::endProcess(const String& words)
     m_end = makeString(words, " Ctrl+R loads it again."_s);
 }
 
-int Tab::processIdentifier() const
-{
-    return WKPageGetProcessIdentifier(page());
-}
-
-bool Tab::maySleep() const
-{
-    if (m_isVisible || !m_hasPage || m_isAsleep || isAsked() || isLoading() || !m_trouble.heading.isNull())
-        return false;
-    // What came as the answer to a form would have to be asked for with the form again.
-    if (WKPageIsPlayingAudio(page()) || WKPageAnsweredForm(page()))
-        return false;
-    // A page that another one has written, or made out of its own memory, is nowhere else.
-    URL address { toString(adoptWK(WKPageCopyCommittedURL(page()))) };
-    return address.protocolIsInHTTPFamily() || address.protocolIsFile();
-}
-
-void Tab::fallAsleep()
-{
-    m_nameAsleep = name();
-    m_isAsleep = true;
-    endProcess("Boosty had put it aside to have room for others."_s);
-    setCovered(true);
-    changed();
-}
-
-// The engine saved the page's place and the words in its forms when it was seen last, and brings them back with the page.
-void Tab::wake()
-{
-    if (m_isAsleep && !isLoading())
-        reload();
-}
-
 void Tab::processIsSilent()
 {
     // What is asked for begins without the process of a page that does not answer.
@@ -387,20 +354,12 @@ void Tab::leaveRequest()
     m_againTimer.stop();
     if (m_hasPage && !m_awaitsPicture)
         setCovered(false);
-    setTrouble(troubleOfEnd());
-}
-
-Tab::Trouble Tab::troubleOfEnd() const
-{
-    if (m_end.isNull())
-        return { };
-    return { m_isAsleep ? "This page is not loaded"_s : "This page has ended"_s, m_end };
+    setTrouble(m_end.isNull() ? Trouble { } : Trouble { "This page has ended"_s, m_end });
 }
 
 void Tab::processEnded(const String& words)
 {
     m_end = words;
-    m_isAsleep = false;
     if (isAwaited()) {
         m_navigation = nullptr;
         setTrouble({ "This page did not load"_s, "The process that was to show it came to an end."_s });
@@ -413,8 +372,6 @@ void Tab::stop()
 {
     WKPageStopLoading(page());
     leaveRequest();
-    if (m_isAsleep)
-        setTrouble(troubleOfEnd());
     changed();
 }
 
@@ -464,7 +421,6 @@ void Tab::pageCame(WKNavigationRef navigation)
         m_navigation = nullptr;
     }
     ++m_pagesSoFar;
-    m_isAsleep = false;
     // What the user pressed was the page's before this one.
     m_mayOpen = false;
 
@@ -509,12 +465,8 @@ void Tab::failed(WKNavigationRef navigation, WKErrorRef error)
                 leaveRequest();
         } else
             setTrouble({ "This page did not load"_s, WTF::move(words) });
-    } else if (!words.isNull() && !isAsked()) {
-        if (m_isAsleep)
-            setTrouble({ "This page did not load"_s, words });
-        else
-            m_client.tell(*this, words);
-    }
+    } else if (!words.isNull() && !isAsked())
+        m_client.tell(*this, words);
     changed();
 }
 
@@ -568,7 +520,7 @@ void Tab::describe() const
             m_shownAddress.mark = ShownAddress::Mark::None;
     }
 
-    m_name = isAsked() ? String { } : m_isAsleep ? m_nameAsleep : oneLine(toString(adoptWK(WKPageCopyTitle(page())).get(), longestTitle));
+    m_name = isAsked() ? String { } : oneLine(toString(adoptWK(WKPageCopyTitle(page())).get(), longestTitle));
     if (m_name.isEmpty())
         m_name = m_shownAddress.site;
     if (m_name.isEmpty())
@@ -610,11 +562,8 @@ void Tab::setState(bool isVisible, bool isActive, bool hasKeys)
     hasKeys &= isActive;
     // The engine takes a new view for one that is seen and has the keys.
     bool isFirst = !std::exchange(m_hasState, true);
-    if (std::exchange(m_isVisible, isVisible) != isVisible || isFirst) {
-        if (!isFirst)
-            m_lastSeen = MonotonicTime::now();
+    if (std::exchange(m_isVisible, isVisible) != isVisible || isFirst)
         WKViewSetVisible(m_view.get(), isVisible);
-    }
     if (std::exchange(m_isActive, isActive) != isActive || isFirst)
         WKViewSetActive(m_view.get(), isActive);
     if (std::exchange(m_hasKeys, hasKeys) != hasKeys || isFirst)

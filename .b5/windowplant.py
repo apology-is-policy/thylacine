@@ -20,7 +20,7 @@ W,T,TH,A,S='Window.cpp','Tab.cpp','Tab.h','Address.cpp','TileScreen.cpp'
 P='Source/WebKit/UIProcess/WebPageProxy.cpp'; K='Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp'
 # number, run, what, file, old, new
 F=[
- (1,'asks','the page before gets the keys while another one is awaited',TH,'!m_isAsleep && !isAsked() && m_trouble','!m_isAsleep && (planted(1) || !isAsked()) && m_trouble'),
+ (1,'asks','the page before gets the keys while another one is awaited',TH,'return m_hasPage && !isAsked() && m_trouble','return m_hasPage && (planted(1) || !isAsked()) && m_trouble'),
  (2,'asks','an awaited address has a sign and is no other than one that is here',W,'    bool isAsked = tab && tab->isAsked();','    bool isAsked = tab && tab->isAsked() && !planted(2);'),
  (3,'writes-behind','a tab that closes behind takes the line',W,'    if (index < m_current)\n        --m_current;\n    updateStates();\n','    if (index < m_current)\n        --m_current;\n    if (planted(3))\n        return showTab(m_current);\n    updateStates();\n'),
  (4,'writes-here','the tab that the user writes in closes itself',W,'bool isWrittenIn = index == m_current && m_isEditing;','bool isWrittenIn = index == m_current && m_isEditing && !planted(4);'),
@@ -59,7 +59,7 @@ F=[
  (35,'hangs','a page that does not answer keeps its tab',T,'    if (WKPageStandsInTheWay(page()))','    if (!planted(35) && WKPageStandsInTheWay(page()))'),
  (36,'silent','a page that does not answer cannot be loaded again',T,'    if (doesNotAnswer())\n        endProcess("It did not answer any more."_s);\n    WKPageReload','    if (doesNotAnswer() && !planted(36))\n        endProcess("It did not answer any more."_s);\n    WKPageReload'),
  (37,'held-goes','a key that is held goes on in the next page',W,'held.tab == taker && held.page == page &&','held.tab == taker && (planted(37) || held.page == page) &&'),
- (38,'waits','a new page stays covered when its place was painted over',T,'void Tab::pictureWasDamaged()\n{\n    if (m_awaitsPicture)','void Tab::pictureWasDamaged()\n{\n    if (m_awaitsPicture && !planted(38))'),
+ (38,'uncovers','the picture of the page before stands beside what was painted over',T,'void Tab::pictureWasDamaged()\n{\n    if (m_awaitsPicture)','void Tab::pictureWasDamaged()\n{\n    if (m_awaitsPicture && !planted(38))'),
  (39,'waits','the notice still says that a page is awaited which is here',W,'    if ((m_noticeUntil == Until::PageIsHere && ','    if ((m_noticeUntil == Until::PageIsHere && !planted(39) && '),
  (40,'covers','a click goes to a page that nobody has seen',W,'        if (!tab->takesClicks())\n','        if (!tab->takesClicks() && !planted(40))\n'),
  (41,'trouble-stays','the page behind a trouble takes away what the user asked for',T,'    if (isOwn(navigation)) {\n        m_requested','    if (isOwn(navigation) || (planted(41) && !isAwaited())) {\n        m_requested'),
@@ -74,15 +74,7 @@ F=[
  (50,'ends-pushed','a page that has ended shows an address that it had left',T,'        tab.m_lastAddress = WTF::move(address);','        if (!planted(50))\n            tab.m_lastAddress = WTF::move(address);'),
  (51,'ends-awaited','nobody tells that the process of the page before has ended',T,'    if (isAwaited()) {\n        m_navigation = nullptr;\n        setTrouble({ "This page did not load"_s, "The process','    if (isAwaited() && !planted(51)) {\n        m_navigation = nullptr;\n        setTrouble({ "This page did not load"_s, "The process'),
  (61,'answers','the notice still says that a page does not answer which answers again',W,' || (m_noticeUntil == Until::PageAnswers && ',' || (m_noticeUntil == Until::PageAnswers && !planted(61) && '),
- (52,'sleeps','a page that the user has written into goes like any other',TH,'return m_writtenPage && m_writtenPage','return !planted(52) && m_writtenPage && m_writtenPage'),
- (53,'sleeps-not','one of two that share a process is put aside',W,'return other->processIdentifier() == process; }) > 1)','return other->processIdentifier() == process; }) > (planted(53) ? 100 : 1))'),
- (54,'sleeps-not','the answer to a form is put aside',T,' || WKPageAnsweredForm(page()))',' || (WKPageAnsweredForm(page()) && !planted(54)))'),
- (55,'sleeps','a page that was put aside does not come back',T,'    if (m_isAsleep && !isLoading())\n','    if (m_isAsleep && !isLoading() && !planted(55))\n'),
- (56,'sleeps-gone','a page that cannot come back says nothing',T,'        if (m_isAsleep)\n            setTrouble({ "This page did not load"','        if (m_isAsleep && !planted(56))\n            setTrouble({ "This page did not load"'),
- (57,'sleeps','more pages take more processes',W,'    if (processes() <= mostProcesses)\n        return;\n','    if (processes() <= mostProcesses || planted(57))\n        return;\n'),
- (58,'sleeps','the tab that was opened first goes, although it was seen just now',T,'        if (!isFirst)\n            m_lastSeen','        if (!isFirst && !planted(58))\n            m_lastSeen'),
- (59,'strip','the tab that comes to the front is not to be seen in the line',W,'    else if (place.maxX() > strip.maxX())\n','    else if (place.maxX() > strip.maxX() && !planted(59))\n'),
- (60,'strip','the signs at the ends do nothing',W,'        moveTabs(-stripRect().width() / 2);','        moveTabs(planted(60) ? 0 : -stripRect().width() / 2);'),
+ (62,'behind','the link opened last stands first',W,'    while (place < m_tabs.size() && m_tabs[place]->linkedFrom()','    while (!planted(62) && place < m_tabs.size() && m_tabs[place]->linkedFrom()'),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)

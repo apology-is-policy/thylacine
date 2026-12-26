@@ -3,17 +3,13 @@
 
 #include "Address.h"
 #include "Ink.h"
-#include <WebKit/WKContextPrivateThylacine.h>
 #include <WebKit/WKEvent.h>
 #include <WebKit/WKEventPlayStation.h>
-#include <WebKit/WKPageConfigurationRef.h>
 #include <WebKit/WKPagePrivate.h>
 #include <WebKit/WKPagePrivatePlayStation.h>
 #include <WebKit/WKPagePrivateThylacine.h>
 #include <WebKit/WKRunLoop.h>
-#include <algorithm>
 #include <stdio.h>
-#include <utility>
 #include <wtf/RunLoop.h>
 #include <wtf/text/MakeString.h>
 
@@ -37,8 +33,6 @@ static char16_t letterOf(const Event& event)
 Window::Window(WKPageConfigurationRef configuration, const Colors& colors)
     : m_configuration(configuration)
     , m_colors(colors)
-    , m_roomTimer(RunLoop::mainSingleton(), "Boosty: room for another page"_s, [this] { makeRoom(); })
-    , m_wakeTimer(RunLoop::mainSingleton(), "Boosty: a page that was put aside"_s, [this] { wakeCurrent(); })
 {
 }
 
@@ -63,10 +57,6 @@ Tab* Window::addTab(size_t at, WKPageConfigurationRef configuration, const Tab* 
 {
     if (m_tabs.size() >= mostTabs) {
         setNotice(makeString(mostTabs, " pages are open, and more than that Boosty does not keep. Close one first."_s));
-        return nullptr;
-    }
-    if (processes() >= mostProcesses + spareProcesses && !nextToSleep()) {
-        setNotice("The pages that are open are all in use, and there is no room for another. Close one first."_s);
         return nullptr;
     }
     auto tab = makeUnique<Tab>(static_cast<TabClient&>(*this), ++m_lastNumber, configuration, opener);
@@ -137,9 +127,14 @@ void Window::openBehind(Tab& opener, WKURLRequestRef request)
     // A page can say that its user held Control: the last places are the user's here too.
     if (m_tabs.size() >= mostTabsForPages)
         return tell(opener, "So many pages are open that this one may not open another."_s);
-    if (auto* tab = addTab(at + 1, m_configuration.get(), nullptr)) {
-        if (at < m_current)
+    // Links that are opened one after the other stand in that order.
+    auto place = at + 1;
+    while (place < m_tabs.size() && m_tabs[place]->linkedFrom() == opener.number())
+        ++place;
+    if (auto* tab = addTab(place, m_configuration.get(), nullptr)) {
+        if (place <= m_current)
             ++m_current;
+        tab->setLinkedFrom(opener.number());
         tab->load(request);
         updateStates();
     }
@@ -159,17 +154,7 @@ void Window::bringToFront(size_t index)
 {
     setNotice({ });
     m_current = index;
-    // All of it, and with a little of the one beside it.
-    static constexpr int margin = 24;
-    auto place = tabRect(index);
-    if (auto strip = stripRect(); place.x() < strip.x())
-        moveTabs(place.x() - strip.x() - margin);
-    else if (place.maxX() > strip.maxX())
-        moveTabs(place.maxX() - strip.maxX() + margin);
     updateStates();
-    // Whoever only passes by on the way to another tab wakes nothing.
-    if (current()->isAsleep())
-        m_wakeTimer.startOneShot(150_ms);
     updateTitle();
     damage({ { }, m_size });
 }
@@ -193,49 +178,6 @@ void Window::closeTab(size_t index)
 }
 
 // Whoever is done with a page that another one opened goes on with that one.
-unsigned Window::processes() const
-{
-    return WKContextCountPageProcesses(WKPageConfigurationGetContext(m_configuration.get()));
-}
-
-// Of the tabs behind, the one that was not seen for the longest time; one that the user has typed into only when there is no other. Never one of two that
-// live in one process: that would end both, and what they are to each other.
-Tab* Window::nextToSleep() const
-{
-    Tab* next = nullptr;
-    for (auto& tab : m_tabs) {
-        if (tab.get() == current() || !tab->maySleep())
-            continue;
-        auto process = tab->processIdentifier();
-        if (process <= 0 || std::ranges::count_if(m_tabs, [&](auto& other) { return other->processIdentifier() == process; }) > 1)
-            continue;
-        if (!next || std::pair { tab->isWrittenIn(), tab->lastSeen() } < std::pair { next->isWrittenIn(), next->lastSeen() })
-            next = tab.get();
-    }
-    return next;
-}
-
-void Window::makeRoom()
-{
-    if (processes() <= mostProcesses)
-        return;
-    // First the pages that the engine only keeps so that going back to them is quick.
-    WKContextForgetPagesLeft(WKPageConfigurationGetContext(m_configuration.get()));
-    // What has been told to end may still be counted for a moment, so as many as are too many now and not until the count is right.
-    for (auto count = processes(); count > mostProcesses; --count) {
-        auto* tab = nextToSleep();
-        if (!tab)
-            return;
-        tab->fallAsleep();
-    }
-}
-
-void Window::wakeCurrent()
-{
-    if (auto* tab = current())
-        tab->wake();
-}
-
 size_t Window::neighbourOf(size_t index) const
 {
     auto opener = indexOf(m_tabs[index]->opener());
@@ -330,8 +272,6 @@ void Window::updateTitle()
 void Window::tabChanged(Tab& tab)
 {
     damageLines();
-    if (processes() > mostProcesses && !m_roomTimer.isActive())
-        m_roomTimer.startOneShot(500_ms);
     if (&tab != current())
         return;
     if ((m_noticeUntil == Until::PageIsHere && !tab.isAwaited()) || (m_noticeUntil == Until::PageAnswers && !tab.doesNotAnswer()))
@@ -362,40 +302,11 @@ void Window::tell(Tab& tab, const String& words, Until until)
 
 IntRect Window::tabRect(size_t index) const
 {
+    static constexpr int widest = 240;
     int count = std::max<size_t>(m_tabs.size(), 1);
-    int all = lengthOfTabs();
+    int all = std::min(std::max(m_size.width() - newTabRect().width(), 0), count * widest);
     int left = all * static_cast<int>(index) / count;
-    return { stripRect().x() + left - leftOfTabs(), 0, all * (static_cast<int>(index) + 1) / count - left, tabLine - 1 };
-}
-
-// The signs at its ends, when there are more tabs than it can show.
-static constexpr int moreSign = 20;
-
-int Window::lengthOfTabs() const
-{
-    static constexpr int widest = 240, narrowest = 72;
-    int count = std::max<size_t>(m_tabs.size(), 1);
-    return std::clamp(std::max(m_size.width() - newTabRect().width(), 0), count * narrowest, count * widest);
-}
-
-IntRect Window::stripRect() const
-{
-    int room = std::max(m_size.width() - newTabRect().width(), 0);
-    if (lengthOfTabs() <= room)
-        return { 0, 0, lengthOfTabs(), tabLine - 1 };
-    return { moreSign, 0, std::max(room - 2 * moreSign, 0), tabLine - 1 };
-}
-
-int Window::leftOfTabs() const
-{
-    return std::clamp(m_leftOfTabs, 0, std::max(lengthOfTabs() - stripRect().width(), 0));
-}
-
-void Window::moveTabs(int pixels)
-{
-    m_leftOfTabs = leftOfTabs() + pixels;
-    m_leftOfTabs = leftOfTabs();
-    damageLines();
+    return { left, 0, all * (static_cast<int>(index) + 1) / count - left, tabLine - 1 };
 }
 
 IntRect Window::newTabRect() const
@@ -443,13 +354,8 @@ Window::Hit Window::hitTest(IntPoint point) const
     if (noticeRect().contains(point))
         return { Place::Notice };
     if (point.y() < tabLine) {
-        auto strip = stripRect();
-        if (strip.x() && point.x() < strip.x())
-            return { Place::TabsBefore };
-        if (strip.x() && point.x() >= strip.maxX() && !newTabRect().contains(point))
-            return { Place::TabsBehind };
         for (size_t i = 0; i < m_tabs.size(); ++i) {
-            if (strip.contains(point) && tabRect(i).contains(point))
+            if (tabRect(i).contains(point))
                 return { Place::Tab, i };
         }
         return { newTabRect().contains(point) ? Place::NewTab : Place::Nowhere };
@@ -479,8 +385,6 @@ void Window::handle(const Event& event)
     case Event::Kind::PointerButton:
         return handleButton(event);
     case Event::Kind::Wheel:
-        if (event.position.y() < tabLine)
-            return moveTabs(-event.notches * 72);
         // The page may still be read while another one is awaited.
         if (tab->isSeen() && hitTest(event.position).place == Place::Page)
             sendWheel(event);
@@ -554,8 +458,6 @@ void Window::handleKey(const Event& event)
     m_held[event.place].tab = tab->number();
     m_held[event.place].page = tab->pagesSoFar();
     tab->giveLeaveToOpen();
-    if (event.character >= ' ' && !(event.modifiers & (Modifier::Control | Modifier::Alt)))
-        tab->wasWrittenIn();
     sendKey(*tab, event, event.character, true, false);
 }
 
@@ -744,12 +646,6 @@ void Window::handleButton(const Event& event)
     case Place::NewTab:
         openEmptyTab();
         break;
-    case Place::TabsBefore:
-        moveTabs(-stripRect().width() / 2);
-        break;
-    case Place::TabsBehind:
-        moveTabs(stripRect().width() / 2);
-        break;
     case Place::Back:
         tab->goBack();
         break;
@@ -913,8 +809,7 @@ auto Window::state() const -> State
     auto* tab = current();
     if (!tab)
         return { };
-    return { m_tabs.size(), static_cast<int>(WKPageGetProcessIdentifier(tab->page())), m_paintedLine, m_notice, tab->trouble().heading, tab->trouble().words, tab->isLoading(), tab->awaitsPicture(),
-        static_cast<size_t>(std::ranges::count_if(m_tabs, [](auto& tab) { return tab->isAsleep(); })) };
+    return { m_tabs.size(), static_cast<int>(WKPageGetProcessIdentifier(tab->page())), m_paintedLine, m_notice, tab->trouble().heading, tab->trouble().words, tab->isLoading(), tab->awaitsPicture() };
 }
 
 void Window::screenIsGone()
@@ -947,6 +842,9 @@ void Window::paint()
 {
     if (m_picture.isEmpty() || m_damage.isEmpty())
         return;
+    // Where a page has no picture yet the one before it stands, whole or not at all.
+    if (auto* tab = current(); tab && m_damage.intersects(pageRect()))
+        tab->pictureWasDamaged();
     static constexpr size_t most = 16;
     Vector<IntRect> rects { m_damage.rects().span() };
     if (rects.size() > most)
@@ -984,15 +882,6 @@ void Window::paintTabs(Ink& ink)
         static constexpr int padding = 10;
         IntRect text { rect.x() + padding, 1, std::max(rect.width() - 2 * padding, 0), tabLine - 2 };
         ink.text(m_tabs[i]->name(), text, isOpen ? Type::OpenTab : Type::Tab, isOpen ? m_colors.ink : m_colors.quiet);
-    }
-    if (auto strip = stripRect(); strip.x()) {
-        for (IntRect end : { IntRect { 0, 0, moreSign, tabLine - 1 }, IntRect { strip.maxX(), 0, m_size.width() - strip.maxX(), tabLine - 1 } })
-            ink.fill(end, m_colors.lifted);
-        ink.fill({ 0, tabLine - 1, moreSign, 1 }, m_colors.line);
-        ink.fill({ strip.maxX(), tabLine - 1, m_size.width() - strip.maxX(), 1 }, m_colors.line);
-        // Dimmed when there is nothing more on that side.
-        ink.sign(Ink::Sign::Back, { 0, 0, moreSign, tabLine - 1 }, leftOfTabs() ? m_colors.ink : m_colors.line);
-        ink.sign(Ink::Sign::Forward, { strip.maxX(), 0, moreSign, tabLine - 1 }, leftOfTabs() + strip.width() < lengthOfTabs() ? m_colors.ink : m_colors.line);
     }
     ink.sign(Ink::Sign::Plus, newTabRect(), m_colors.quiet);
 }
@@ -1072,8 +961,6 @@ void Window::paintPage(const IntRect& rect)
 {
     // A page paints what it has, and that may be nothing yet: what was here before is another one's.
     auto* tab = current();
-    if (tab)
-        tab->pictureWasDamaged();
     Ink ink { m_picture, rect };
     ink.fill(rect, m_colors.ground);
     if (tab && tab->isSeen()) {

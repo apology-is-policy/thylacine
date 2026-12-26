@@ -31,9 +31,8 @@ namespace Boosty {
 //   shot FILE     writes the paper
 //   whole         asks for all of it again: nothing on the paper may change
 //   tabs N        there are N tabs
-//   asleep N      waits until N tabs have been put aside
 //   process NAME  the page's process is called NAME from now on
-//   same NAME     the page's process is the one that was called NAME; other NAME: it is not
+//   other NAME    the page's process is not the one that was called NAME
 //   line TEXT     waits until the address line has been painted as TEXT (Screen.h says how that is written); "line!" looks once
 //   notice TEXT   waits until the window says TEXT, or something that begins with it when it ends in "..."; nothing for an empty one
 //   trouble TEXT  the same for the heading that stands in the page's place
@@ -325,13 +324,16 @@ private:
             return m_client.closeWasAsked();
         else if (step == "title")
             return waitFor(line, [this, rest] { return m_title == rest; });
-        else if (step == "color") {
+        else if (step == "color" || step == "color!") {
             size_t x = 0, y = 0;
             uint32_t wanted = 0;
             words >> x >> y >> std::hex >> wanted;
             if (words.fail() || x >= static_cast<size_t>(m_size.width()) || y >= static_cast<size_t>(m_size.height()))
                 printf("paper: wrong: %s, there is no such place\n", line.c_str());
-            else
+            else if (auto is = m_paper[y * m_size.width() + x] & 0xFFFFFF; step == "color!") {
+                if (is != wanted)
+                    printf("paper: wrong: %s, it is %06x\n", line.c_str(), is);
+            } else
                 return waitFor(line, [this, x, y, wanted] { return (m_paper[y * m_size.width() + x] & 0xFFFFFF) == wanted; });
         } else if (step == "still") {
             m_lastShown = Clock::now();
@@ -359,16 +361,9 @@ private:
             words >> wanted;
             if (auto there = m_client.state().tabs; there != wanted)
                 printf("paper: wrong: %s, there are %zu\n", line.c_str(), there);
-        } else if (step == "asleep") {
-            size_t wanted = 0;
-            words >> wanted;
-            return waitFor(line, [this, wanted] { return m_client.state().asleep == wanted; });
         } else if (step == "process")
             m_processes[rest] = m_client.state().pageProcess;
-        else if (step == "same") {
-            if (int process = m_client.state().pageProcess; process <= 0 || process != m_processes[rest])
-                printf("paper: wrong: %s, it is %d\n", line.c_str(), process);
-        } else if (step == "other") {
+        else if (step == "other") {
             auto named = m_processes.find(rest);
             int process = m_client.state().pageProcess;
             if (process <= 0 || named == m_processes.end() || named->second <= 0 || process == named->second)

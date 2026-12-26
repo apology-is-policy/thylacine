@@ -40,6 +40,9 @@ public:
     Number number() const { return m_number; }
     // The tab whose page opened this one, 0 for the user's own.
     Number opener() const { return m_opener; }
+    // The tab whose link the user opened behind it here: no page knows the other.
+    Number linkedFrom() const { return m_linkedFrom; }
+    void setLinkedFrom(Number number) { m_linkedFrom = number; }
     // Rises with each page that comes. What the user holds down belongs to one page and not to the tab.
     unsigned pagesSoFar() const { return m_pagesSoFar; }
     WKPageRef page() const;
@@ -74,27 +77,15 @@ public:
     bool canGoForward() const;
 
     // The page is what stands below the address line, and not something in its place.
-    bool isSeen() const { return m_hasPage && !m_isAsleep && !m_isCovered && m_trouble.heading.isNull(); }
+    bool isSeen() const { return m_hasPage && !m_isCovered && m_trouble.heading.isNull(); }
     // Another page has come, and what is seen is still the picture of the one before it, or nothing.
     bool awaitsPicture() const { return m_awaitsPicture; }
     // Keys go to a page that is there and that the address line names. Never to one that the user has just left for another.
-    bool takesInput() const { return m_hasPage && !m_isAsleep && !isAsked() && m_trouble.heading.isNull(); }
+    bool takesInput() const { return m_hasPage && !isAsked() && m_trouble.heading.isNull(); }
     // A click goes to what the user sees at that place.
     bool takesClicks() const { return takesInput() && isSeen() && !m_awaitsPicture; }
     // Its process has been silent for some seconds.
     bool doesNotAnswer() const;
-
-    // Put aside while the user is at other pages: its process has gone. The tab keeps its name and its address, and loads the page again when it is shown.
-    bool isAsleep() const { return m_isAsleep; }
-    // Only what the engine can bring back as it was: the page by its address, its place, and the words in its forms.
-    bool maySleep() const;
-    void fallAsleep();
-    void wake();
-    int processIdentifier() const;
-    MonotonicTime lastSeen() const { return m_lastSeen; }
-    // The user has typed into the page that is there.
-    bool isWrittenIn() const { return m_writtenPage && m_writtenPage == m_pagesSoFar; }
-    void wasWrittenIn() { m_writtenPage = m_pagesSoFar; }
 
     // A page may open one other for each time that its user presses something.
     void giveLeaveToOpen() { m_mayOpen = true; }
@@ -128,7 +119,6 @@ private:
     void pageCame(WKNavigationRef);
     void failed(WKNavigationRef, WKErrorRef);
     void setTrouble(Trouble&&);
-    Trouble troubleOfEnd() const;
     void setCovered(bool);
     void needsDisplay();
     void describe() const;
@@ -136,6 +126,7 @@ private:
     TabClient& m_client;
     const Number m_number;
     const Number m_opener;
+    Number m_linkedFrom { 0 };
     WKRetainPtr<WKViewRef> m_view;
 
     // What the user asked for: until its page is there, or, with a trouble, until something else is done.
@@ -153,10 +144,6 @@ private:
     IntSize m_size;
     int m_zoom { 0 };
     unsigned m_pagesSoFar { 0 };
-    unsigned m_writtenPage { 0 };
-    MonotonicTime m_lastSeen { MonotonicTime::now() };
-    String m_nameAsleep;
-    bool m_isAsleep { false };
     bool m_isEndingProcess { false };
     bool m_hasPage;
     bool m_mayOpen { false };

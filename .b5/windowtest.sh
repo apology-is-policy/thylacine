@@ -233,8 +233,8 @@ title the second page
 key 38 12 2
 STEPS
 
-run many "$page" < <(echo "title the window's page"; for ((i = 0; i < 99; ++i)); do echo "key 20 20 2"; echo "title New page"; done; echo "tabs 100"; echo "key 20 20 2"; echo "notice 100 pages are open..."; echo "tabs 100"; echo still; echo "shot many.png"; echo whole
-    for ((i = 0; i < 99; ++i)); do echo "key 17 23 2"; done; echo "title the window's page"; echo still; echo "shot one.png"; echo whole)
+run many "$page" < <(echo "title the window's page"; for ((i = 0; i < 24; ++i)); do echo "key 20 20 2"; echo "title New page"; done; echo still; echo "shot many.png"; echo whole
+    for ((i = 0; i < 23; ++i)); do echo "key 17 23 2"; done; echo "title the window's page"; echo still; echo "shot one.png"; echo whole)
 
 run closes "$page" <<'STEPS'
 title the window's page
@@ -490,6 +490,20 @@ color 600 500 0b0d0e
 color 600 500 123456
 title half
 STEPS
+# What the page before leaves of its picture goes at once when a part of it is painted over.
+run uncovers "$evil/window.html" <<STEPS
+title the window's page
+color 600 500 eef4ee
+key 38 12 2
+type bank.localhost:$port/half?4,1500
+key 28 13 0
+key 30 97 0
+notice Boosty waits for bank.localhost...
+color! 600 500 eef4ee
+line http://|bank.localhost|:$port/half?4,1500|open|here
+color! 600 500 0b0d0e
+color 600 500 123456
+STEPS
 run waits "$evil/window.html" <<STEPS
 title the window's page
 key 38 12 2
@@ -623,28 +637,7 @@ title New page
 tabs 1
 line editing||start
 STEPS
-run behind-most "$evil/links" < <(echo "title links"; for ((i = 0; i < 79; ++i)); do echo "key 20 20 2"; echo "title New page"; done; printf '%s\n' "key 2 49 2" "title links" "middle 100 117" "notice So many pages are open..." "tabs 80")
-
-# More tabs than the line can show: it moves, by the signs at its ends, by the wheel, and to the tab that comes to the front.
-run strip "$evil/find?q=0" < <(echo "title found: 0"; for ((i = 1; i < 15; ++i)); do printf '%s\n' "key 20 20 2" "type evil.localhost:$port/find?q=$i" "key 28 13 0" "title found: $i"; done
-    printf '%s\n' still "shot strip.png" "click 868 10" "title found: 14" "click 10 10" "click 122 10" "title found: 1" "wheel 300 10 -3" "click 868 10" "title found: 14" "key 2 49 2" "title found: 0" "click 50 10" "title found: 0" whole)
-
-# More pages than processes. The one that was not seen for the longest time is put aside, and comes back as it was; one that the user has written into goes last.
-others() { # FROM TO [STEP...]: a page each of a site of its own, and what is done there
-    local i s; for ((i = $1; i <= $2; ++i)); do printf '%s\n' "key 20 20 2" "type site$i.localhost:$port/sleeper?$i" "key 28 13 0" "title $i at 0 says -"; for s in "${@:3}"; do echo "${s//%/$i}"; done; done
-}
-run sleeps "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "click 100 77" "type words" "title 0 at 0 says words" "process written"
-    others 1 1 "wheel 500 300 -5" "title % at 300 says -" "process scrolled"; others 2 24
-    printf '%s\n' "asleep 1" "key 2 49 2" "title 0 at 0 says words" "same written" "key 3 50 2" "line http://|site1.localhost|:$port/sleeper?1|open|here" "title 1 at 300 says -" "other scrolled" "process back" "asleep 1"
-    printf '%s\n' "key 4 51 2" "line http://|site2.localhost|:$port/sleeper?2|open|here" "title 2 at 0 says -" "asleep 1" "key 3 50 2" "title 1 at 300 says -" "same back" "asleep 1" "tabs 25")
-run sleeps-written "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "click 100 77" "type w0" "title 0 at 0 says w0" "process first"
-    others 1 24 "click 100 77" "type w%" "title % at 0 says w%"; printf '%s\n' "asleep 1" "key 2 49 2" "line http://|evil.localhost|:$port/sleeper?0|open|here" "title 0 at 0 says w0" "other first")
-# What nobody could bring back stays: the answer to a form, a page that another one has written, and the two that know each other.
-run sleeps-not "$evil/form" < <(printf '%s\n' "title form" "click 100 77" "title answer" "process answer" "key 20 20 2" "type bank.localhost:$port/act?w=open('about:blank');w.document.title='written'" "key 28 13 0"
-    printf '%s\n' "title ready" "process pair" "click 600 300" "title written" "same pair"; others 1 24
-    printf '%s\n' "asleep 2" "key 2 49 2" "title answer" "same answer" "key 3 50 2" "title ready" "same pair" "key 4 51 2" "title written" "same pair" "asleep 2")
-run sleeps-gone "$evil/once?1" < <(echo "title once 1"; others 1 24; printf '%s\n' "asleep 1" "key 2 49 2" "trouble This page did not load" "line http://|evil.localhost|:$port/once?1|none|here" "key 19 18 2" "sleep 500"
-    printf '%s\n' "trouble This page did not load" "tabs 25")
+run behind-most "$evil/links" < <(echo "title links"; for ((i = 0; i < 19; ++i)); do echo "key 20 20 2"; echo "title New page"; done; printf '%s\n' "key 2 49 2" "title links" "middle 100 117" "notice So many pages are open..." "tabs 20")
 
 # A key that is held.
 run held-goes "$evil/act?setTimeout(()=>{location='$bank/window.html%23keys'},500)" <<'STEPS'
@@ -740,6 +733,8 @@ tabs 2
 middle 100 237
 still
 tabs 3
+key 4 51 2
+title the window's page
 key 3 50 2
 title cookies: none
 key 38 12 2
