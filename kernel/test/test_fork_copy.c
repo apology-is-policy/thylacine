@@ -68,6 +68,7 @@ static struct {
     u64            other;                   // what `first` made
     hidx_t         fd;
     u32            gaps;
+    bool (*meanwhile)(struct Proc *p);      // by the fork's thread while the sibling waits, or NULL
     volatile bool  done, ok;
     bool           slept, early;            // the sibling slept for the copy; was answered in the middle
     const char    *error;
@@ -98,6 +99,7 @@ static void fc_gap(struct AddrSpace *as) {
         ready(g_fc.peer);
         if (!fc_until(fc_settled)) g_fc.error = "the sibling neither waits nor ends";
         g_fc.slept = fc_waiting();
+        if (g_fc.slept && g_fc.meanwhile && !g_fc.meanwhile(g_fc.p)) g_fc.error = "what is done meanwhile";
     }
     g_fc.early = fc_done();
 }
@@ -294,9 +296,12 @@ static bool fc_linux_handler(struct Proc *p) {
     viv_sigaction_settled_for_test(p, VIV_SIGNOTE_USR1, &act);
     return true;
 }
-static bool fc_note(struct Proc *p) {
+static struct exception_context *g_fc_frame;
+static u64 g_fc_enters;
+static bool fc_a_note(struct Proc *p) {
     struct Thread *t = current_thread();
     struct exception_context ctx;
+    g_fc_frame = &ctx;
     for (size_t i = 0; i < sizeof(ctx); i++) ((u8 *)&ctx)[i] = 0;
     ctx.sp      = g_fc.va + 3 * PAGE_SIZE;
     ctx.elr     = 0x8000u;
@@ -308,10 +313,21 @@ static bool fc_note(struct Proc *p) {
     notes_deliver_at_el0_return(&ctx);
     spin_unlock_irqrestore(NULL, s);
     u32 w = 0;
-    const bool entered = ctx.elr == FC_HANDLER && ctx.sp < g_fc.va + 3 * PAGE_SIZE && uaccess_load_u32(ctx.sp, &w) == 0;
+    const bool entered = ctx.elr == g_fc_enters && ctx.sp < g_fc.va + 3 * PAGE_SIZE && uaccess_load_u32(ctx.sp, &w) == 0;
     if (p->phenotype != PHENO_LINUX) return entered && w == 0x31727375u;        // "usr1"
     return entered && t->note_saved_elr == 0x8000u - 4u && t->note_saved_regs[0] == 5u;
 }
+
+static bool fc_note(struct Proc *p) { g_fc_enters = FC_HANDLER; return fc_a_note(p); }
+// Another handler is set while the thread waits, whose code may be gone when that returns. And a
+// thread that is stopped there has registers to show (/proc/<pid>/regs).
+#define FC_ANOTHER 0x3000ull
+static bool fc_note_for_another(struct Proc *p) { g_fc_enters = FC_ANOTHER; return fc_a_note(p); }
+static bool fc_another_handler(struct Proc *p) {
+    notes_set_handler(p, FC_ANOTHER);
+    return g_fc.peer->debug_trapframe == g_fc_frame;
+}
+static bool fc_handler_then_another(struct Proc *p) { g_fc.meanwhile = fc_another_handler; return fc_handler(p); }
 
 static const struct fc_case g_fc_waits[] = {
     { "a store to a page that is copied",   NULL,           fc_store,         FC_PAGES },
@@ -332,6 +348,7 @@ static const struct fc_case g_fc_waits[] = {
     { "the map of a DMA buffer",            fc_a_buffer,    fc_map_buffer,    FC_PAGES },
     { "a ring, made and closed",            NULL,           fc_loom,          FC_PAGES },
     { "a note for a handler",               fc_handler,     fc_note,          FC_PAGES },
+    { "a note, and then another handler",   fc_handler_then_another, fc_note_for_another, FC_PAGES },
     { "a note for a Linux handler",         fc_linux_handler, fc_note,        FC_PAGES },
     { "a share over the weft",              fc_a_block,     fc_share,         FC_REFUSED },
     { "memory for a ring",                  fc_a_ring,      fc_ring_memory,   FC_REFUSED },
@@ -656,6 +673,55 @@ static const char *fc_dying(struct Proc *p) {
 }
 void test_fork_copy_dying_waiter(void) {
     const char *err = fc_run(NULL, fc_dying);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// The same Proc is killed and its thread has a word to clear. It dies on its way back to EL0,
+// where interrupts are masked, and the store waits for the other Proc's fork: awake, but not
+// masked, for that is as long as the other's memory.
+static u32 g_fc_awake, g_fc_masked;
+static bool fc_awake(void) { return addrspace_waits_awake_for_test(false) != g_fc_awake; }
+static void fc_dies_with_a_word(void *arg) {
+    (void)arg;
+    current_thread()->clear_child_tid = g_fc.va;
+    __atomic_store_n(&g_fc_other, current_thread()->proc, __ATOMIC_RELEASE);
+    (void)fc_until(fc_went);
+    (void)spin_lock_irqsave(NULL);
+    thread_exit_self();
+}
+static void fc_kills_the_exiting(struct AddrSpace *as) {
+    (void)as;
+    if (g_fc.gaps++ == 0) {
+        proc_group_terminate(g_fc_other, 0, "killed");
+        __atomic_store_n(&g_fc_go, true, __ATOMIC_RELEASE);
+        if (!fc_until(fc_awake)) g_fc.error = "the thread to die waits for the copy";
+    }
+    g_fc.early = fc_cleared();
+}
+static const char *fc_exit_killed(struct Proc *p) {
+    g_fc_other  = NULL;
+    g_fc_go     = false;
+    g_fc_awake  = addrspace_waits_awake_for_test(false);
+    g_fc_masked = addrspace_waits_awake_for_test(true);
+    int pid = rfork(RFPROC | RFMEM, fc_dies_with_a_word, NULL), status = -1;
+    if (pid <= 0 || !fc_until(fc_there)) return "fixture: a second Proc on the space";
+    addrspace_copy_hook_for_test(fc_kills_the_exiting);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    __atomic_store_n(&g_fc_go, true, __ATOMIC_RELEASE);
+    const bool whole = kid && fc_whole(kid, FC_PAGES);
+    if (kid) addrspace_unref(kid);
+    if (wait_pid_for(pid, 0, &status) != pid) return "fixture: the second Proc ends";
+    if (g_fc.error)               return g_fc.error;
+    if (!whole || g_fc.gaps < 2)  return "the child has the word as it was";
+    if (g_fc.early)               return "which is cleared when the copy has ended";
+    if (!fc_cleared())            return "and it is";
+    if (addrspace_waits_awake_for_test(true) != g_fc_masked) return "with interrupts on meanwhile";
+    return NULL;
+}
+void test_fork_copy_exit_waits_unmasked(void) {
+    const char *err = fc_run(NULL, fc_exit_killed);
     TEST_ASSERT(err == NULL, err);
 }
 

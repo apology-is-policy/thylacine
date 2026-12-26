@@ -56,8 +56,9 @@ flight has one for its length.
 mapping is in the space from the first hold on, and the program learns the address when the
 last leaf is in. The unmap goes in pieces too ([[sub-kernel-burrow]]), and one that is refused after its first pieces, or whose thread is to
 die, leaves the mapping with leaves missing. Then a touch faults, and the fault finds the page
-where it is and puts the leaf back; the tables were kept, so that takes no memory
-(`long_loops.lent_comes_back`). A failure halfway through the map
+where it is and puts the leaf back. That takes no memory, for the mapping keeps a leaf in each
+page table that serves it until the hold that unmaps it (`leaves_go_in`; `long_loops.lent_comes_back`,
+`.lent_beside_own`). A failure halfway through the map
 unmaps what was built, so its leaves, tables, count and VMA go together. Nothing else clears a
 leaf under a live mapping: protect and decommit refuse it, and a fork refuses the space.
 

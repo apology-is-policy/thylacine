@@ -313,13 +313,32 @@ bool addrspace_lock_change(struct AddrSpace *as) {
     return !as->copying || addrspace_await_copy(as);
 }
 
+#ifdef KERNEL_TESTS
+static u32 g_waits_awake[2];             // looks of a thread to die; [1] with interrupts masked
+static void copy_wait_awake_note(void) {
+    __atomic_fetch_add(&g_waits_awake[0], 1u, __ATOMIC_RELAXED);
+    if (irqs_masked()) __atomic_fetch_add(&g_waits_awake[1], 1u, __ATOMIC_RELAXED);
+}
+u32 addrspace_waits_awake_for_test(bool masked) { return __atomic_load_n(&g_waits_awake[masked], __ATOMIC_RELAXED); }
+#endif
+
 // The caller holds no lock. Another CPU has what is waited for, or this one has it queued.
 static void give_way(void) {
     if (!sched_yield_hint()) __asm__ __volatile__("yield" ::: "memory");
 }
 
+// A thread that dies on its way back to EL0 comes here with interrupts masked, and another
+// Proc's fork may be as long as its memory (ARCH 8.12).
 void addrspace_lock_to_finish(struct AddrSpace *as) {
-    while (!addrspace_lock_change(as)) give_way();
+    if (addrspace_lock_change(as)) return;
+    const struct sched_body wait = sched_body_begin();
+    do {
+#ifdef KERNEL_TESTS
+        copy_wait_awake_note();
+#endif
+        give_way();
+    } while (!addrspace_lock_change(as));
+    sched_body_end(wait);
 }
 
 void addrspace_hold_copies(struct AddrSpace *as) {
@@ -577,7 +596,8 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     if (!dst) return NULL;
 
     // The source stands still from here to copy_end, though its lock is let go between
-    // pieces: no other thread changes its mappings, or puts a leaf in.
+    // pieces: no other thread changes its mappings, or puts a leaf in, but one whose page-in
+    // from a file began before. That leaf is read-only, on a page the child shares for good.
     if (!copy_begin(src)) {
         addrspace_unref(dst);
         return NULL;

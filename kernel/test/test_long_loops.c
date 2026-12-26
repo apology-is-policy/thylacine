@@ -1135,10 +1135,11 @@ static u64 ll_lend(struct Proc *p, enum ll_lent kind, u32 pages, u32 **word) {
 }
 
 // Its leaves go ahead of the hold as those of other memory do, and one that is touched
-// meanwhile comes back: the same page, with the mapping's rights and no more, in a space that
-// has no page left to pay for a table. At the last pause, for by then the table of the
-// sixth page has no other leaf.
+// meanwhile comes back: the same page, with the mapping's rights and no more. A waterhole's does
+// in a space that has no page left to pay for a table. At the last pause, for by then all
+// leaves that go have gone from the table of the sixth page.
 static u32 *g_ll_word;
+static u32  g_ll_costs;                  // the tables that the touch may need
 static void ll_read_what_was_lent(u64 at) {
     if (g_ll_did || at < g_ll_lo + 768 * PAGE_SIZE) return;
     g_ll_did = true;
@@ -1146,13 +1147,13 @@ static void ll_read_what_was_lent(u64 at) {
     const u64 va = g_ll_lo + 5 * PAGE_SIZE;
     const u32 paid = as->page_count, tables = as->pgtable_pages, budget = as->page_budget;
     u32 read = 0;
-    as->page_budget = paid;
+    as->page_budget = paid + g_ll_costs;
     bool ok = !mmu_user_pte_admits(as, va, false, false) && ll_access(g_ll_p, va, false);
     ok = ok && mmu_user_pte_admits(as, va, false, false) && !mmu_user_pte_admits(as, va, true, false) &&
          !ll_access(g_ll_p, va, true);
     ok = ok && mmu_cross_proc_read(as->pgtable_root, va, &read, 4) == 4 && read == *g_ll_word;
     as->page_budget = budget;
-    g_ll_made = ok && as->page_count == paid && as->pgtable_pages == tables ? 0 : -1;
+    g_ll_made = ok && as->page_count == paid + g_ll_costs && as->pgtable_pages == tables + g_ll_costs ? 0 : -1;
 }
 void test_long_loops_lent_comes_back(void) {
     struct test_retained was = test_retained_now();
@@ -1164,6 +1165,7 @@ void test_long_loops_lent_comes_back(void) {
         if (va) {
             made++;
             *g_ll_word  = 0x1E570000u + kind;
+            g_ll_costs  = kind == LL_HOLE ? 0 : 1;
             g_ll_made   = -1;
             g_ll_beside = ll_read_what_was_lent;
             s64 rc = ll_counted_detach(p, va, 1024 * PAGE_SIZE);
@@ -1174,7 +1176,7 @@ void test_long_loops_lent_comes_back(void) {
         if (p) ll_space_free(p);
     }
     TEST_EXPECT_EQ(made, (u32)LL_LENT_KINDS, "fixture: 1024 pages of each kind, lent to be read");
-    TEST_EXPECT_EQ(back, (u32)LL_LENT_KINDS, "the leaves go in four pieces, and a touch puts one back for nothing");
+    TEST_EXPECT_EQ(back, (u32)LL_LENT_KINDS, "the leaves go in four pieces, and a touch puts one back, a waterhole's for nothing");
     TEST_EXPECT_EQ(clean, (u32)LL_LENT_KINDS, "which goes with the rest, and with all that it cost");
     TEST_ASSERT(burrow_total_created() - burrow_total_destroyed() == live && kobj_dma_live_count() == dma &&
                 test_retained_same(&was), "nothing is left");
@@ -1293,9 +1295,9 @@ void test_long_loops_a_run_leaves(void) {
 }
 
 // The map of a waterhole puts its leaves in a piece a hold. Between two of them a sibling that
-// guesses the address touches the mapping, or unmaps it, or puts another there; and one
-// whose tables are refused half way goes, but not what stands in its place by then.
-enum ll_guess { LL_TOUCHES, LL_UNMAPS, LL_SWAPS, LL_REFUSED, LL_REFUSED_SWAPS, LL_GUESSES };
+// guesses the address touches the mapping, or unmaps it, or puts another there, or memory of
+// its own; and one whose tables are refused half way goes, but not what stands in its place by then.
+enum ll_guess { LL_TOUCHES, LL_UNMAPS, LL_SWAPS, LL_OWN, LL_REFUSED, LL_REFUSED_SWAPS, LL_GUESSES };
 #define LL_HOLE_PAGES 1024u
 static enum ll_guess g_ll_guess;
 static hidx_t        g_ll_other;
@@ -1320,6 +1322,8 @@ static void ll_guess_the_address(struct AddrSpace *as, u64 at) {
         case LL_TOUCHES: g_ll_made = ll_access(g_ll_p, far, true) && mmu_user_pte_admits(as, far, true, false) ? 0 : -1; break;
         case LL_UNMAPS:  g_ll_made = sys_burrow_detach_for_proc(g_ll_p, g_ll_lo, LL_HOLE_PAGES * PAGE_SIZE); break;
         case LL_SWAPS:   g_ll_made = ll_swap_hole() ? 0 : -1; break;
+        case LL_OWN:     g_ll_made = sys_burrow_detach_for_proc(g_ll_p, g_ll_lo, LL_HOLE_PAGES * PAGE_SIZE) == 0 &&
+                                     sys_burrow_attach_lazy_for_proc(g_ll_p, LL_HOLE_PAGES * PAGE_SIZE) == (s64)g_ll_lo ? 0 : -1; break;
         default:         g_ll_made = 0; as->page_budget = as->page_count; break;
         }
         g_ll_did = false;
@@ -1368,6 +1372,8 @@ void test_long_loops_map_a_waterhole(void) {
             else if (swapped)            // a leaf that the refused one's unmap took comes back
                 right += v && w == 0 && as->vma_count == 1 && as->shared_map_pages == LL_HOLE_PAGES &&
                          (refused ? ll_access(p, g_ll_lo + 1000 * PAGE_SIZE, false) : r == LL_HOLE_PAGES);
+            else if (g_ll_guess == LL_OWN)       // nothing is put into it
+                right += v && v->burrow->type == BURROW_TYPE_ANON_LAZY && r == 0 && as->shared_map_pages == 0;
             else
                 right += !v && !as->vmas && r == 0 && as->page_count == 0 && as->shared_map_pages == 0;
         }
@@ -1511,6 +1517,41 @@ void test_long_loops_lent_and_refused(void) {
     TEST_EXPECT_EQ(there, 700u, "and every page can be read, with no memory to be had");
     TEST_ASSERT(same, "none was taken");
     TEST_ASSERT(whole == 0 && none, "control: with nothing across it, the range goes");
+}
+
+// A page table serves whatever is mapped in its 2 MiB, the program's own memory too. Neither
+// the refused unmap of a waterhole and what lies beside it, nor the unmap of that alone, may
+// empty the table that a touch of the waterhole needs.
+void test_long_loops_lent_beside_own(void) {
+    struct Proc *p = ll_borrower();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u32 *word;
+    const u64 va  = ll_lend(p, LL_HOLE, 64, &word);
+    const s64 own = va ? sys_burrow_attach_lazy_for_proc(p, 960 * PAGE_SIZE) : -1;
+    const bool beside = own == (s64)(va + 64 * PAGE_SIZE) && ll_touch(p, (u64)own, 960, PAGE_SIZE);
+    g_ll_made   = 0;
+    g_ll_beside = ll_shared_across_the_end;
+    s64 cut = beside ? ll_counted_detach(p, va, 1200 * PAGE_SIZE) : 0;
+    const bool across = beside && g_ll_made == (s64)(va + 1024 * PAGE_SIZE);
+    const bool out = beside && !mmu_user_pte_admits(p->as, va, false, false) && !mmu_user_pte_admits(p->as, (u64)own, false, false);
+    s64 alone = beside ? sys_burrow_detach_for_proc(p, (u64)own, 960 * PAGE_SIZE) : -1;
+    const u32 paid = p->as->page_count, budget = p->as->page_budget;
+    p->as->page_budget = paid;
+    u32 there = 0;
+    for (u32 i = 0; beside && i < 64; i++) there += ll_access(p, va + i * PAGE_SIZE, false);
+    p->as->page_budget = budget;
+    const bool same = p->as->page_count == paid;
+    struct Vma *v = across ? vma_lookup(p, (u64)g_ll_made) : NULL;
+    if (v) v->flags &= ~VMA_FLAG_SHARED_IN;
+    s64 whole = va ? ll_counted_detach(p, va, 1600 * PAGE_SIZE) : -1;
+    const bool none = !p->as->vmas && p->as->shared_map_pages == 0 && p->as->page_count == 0;
+    ll_space_free(p);
+    TEST_ASSERT(across && out, "fixture: a waterhole and 960 pages beside it, whose leaves went ahead of a refusal");
+    TEST_EXPECT_EQ(cut, (s64)-1, "the unmap is refused");
+    TEST_EXPECT_EQ(alone, 0, "then the memory beside it goes");
+    TEST_EXPECT_EQ(there, 64u, "and every page of the waterhole can be read, with no memory to be had");
+    TEST_ASSERT(same, "none was taken");
+    TEST_ASSERT(whole == 0 && none, "control: with nothing across it, the range goes, and all that it cost");
 }
 
 static struct AddrSpace *g_ll_child;

@@ -755,6 +755,7 @@ static int detach_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     int rc = detach_decide_in(as, exempt, vaddr, length, extra_vmas, &plan);
     struct Vma *first = plan.first, *piece = plan.piece;
     if (rc != 0 || !first)                              return rc;
+    addrspace_check_change(as);                         // the cuts below change a mapping in place
     const u64 end = vaddr + length;
 
     // PHASE 2 -- the range's leaf PTEs go BEFORE any page is freed or any

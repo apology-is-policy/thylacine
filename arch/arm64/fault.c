@@ -891,8 +891,8 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
     case BURROW_TYPE_WATERHOLE: {
         // Every leaf is there when the call that maps it returns (burrow_fill_waterhole),
         // and step 2b answers an access that finds it. An unmap takes them out ahead of its
-        // hold (leaves_ahead) and keeps the tables: one that is touched in between comes
-        // back, needing no memory.
+        // hold, but for one in each table (leaves_go_in): so one that is touched in between
+        // comes back into a table that is there, and needs no memory.
         struct Burrow *v = vma->burrow;
         spin_lock(&v->lock);
         struct page *there = pagemap_get(&v->pm, (size_t)(burrow_byte_off / PAGE_SIZE));

@@ -196,8 +196,8 @@ at L-2; an earlier claim that it did was fiction.
 (`copy_room`, `copy_took`). Between two holds the lock is free and the CPU is offered. Until
 then the copy was one hold, as long as the program's mappings were many. On the Pi the longest hold
 went from 68 ms to 0.49 for 32,768 mappings with a page in half of them, and from 7.8 ms to 0.13 for
-256 MiB in one mapping; the forks as a whole take 66 ms and 17. A store of another thread waits
-at most 70 us beside a thread that forks without a pause, and no longer beside eight.
+256 MiB in one mapping; the forks as a whole take 66 to 99 ms and 17. A store that faults while a
+copy runs waits for its end, so for as long as the rest of that fork takes.
 
 `copy_begin` sets `AddrSpace.copying` to the thread that forks, in a hold that found all of
 this: no other copy runs; nothing of the space is leaving, or a page on its way out would be
@@ -209,11 +209,16 @@ off; and the space maps no memory that another program lent, which no fork copie
   call that changes the mappings, takes their pages, or changes what a block is to a fork (a
   share over the weft, memory registered with a ring). False: the thread is to die, and does
   not have the lock. So the list cannot change, and the copy keeps its place in it.
-  `addrspace_check_change`, in the five functions that change a space, stops the kernel at a
+  `addrspace_check_change`, wherever the list or a mapping in it changes, stops the kernel at a
   change by anybody but the forking thread. A change that even a dying thread has to make takes
-  `addrspace_lock_to_finish`.
+  `addrspace_lock_to_finish`. That one waits awake, for a sleep ends at once in a thread that is
+  to die, and with interrupts on: it may come from the way back to EL0, where they are masked,
+  and the fork may be another Proc's on this space, as long as its memory (audit round 36, F1;
+  `fork_copy.exit_waits_unmasked`).
 - **A page fault waits too** ([[sub-kernel-fault]]). It would put a writable leaf back on a page
-  that the child has already. Under a counted lock it is refused, as a page-in is there.
+  that the child has already. Under a counted lock it is refused, as a page-in is there. One
+  whose page-in from a file began before the copy ends in the middle of it: its leaf is
+  read-only, on a page of a Burrow that parent and child share.
 - **A store through a leaf that is still there goes on.** No lock could stop it. The page has
   not been copied, and the child will have the store.
 - **Three accesses can neither wait nor be refused**, so they hold copies off for their length

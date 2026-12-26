@@ -1898,22 +1898,40 @@ static u64 leaves_end_in(struct AddrSpace *as, u64 at, u64 end, struct Vma **fir
     return end;
 }
 
+// The leaves of `v` in [at, upto) go. A waterhole keeps one in each page table that serves it,
+// that of its last page there: a touch of a waterhole never needs memory, not even after an
+// unmap that was refused, and a table with a leaf in it is given back by nobody, whoever
+// else's memory it serves.
+#define TABLE_SPAN ((u64)PAGE_SIZE << 9)
+static void leaves_go_in(struct AddrSpace *as, const struct Vma *v, u64 at, u64 upto,
+                         struct user_clear *clear) {
+    if (v->burrow->type != BURROW_TYPE_WATERHOLE) {
+        (void)vma_clear_one_in(as, v, at, upto, clear);
+        return;
+    }
+    if (at   < v->vaddr_start) at   = v->vaddr_start;
+    if (upto > v->vaddr_end)   upto = v->vaddr_end;
+    while (at < upto) {
+        u64 next = (at | (TABLE_SPAN - 1)) + 1;
+        if (next > v->vaddr_end) next = v->vaddr_end;
+        const u64 kept = next - PAGE_SIZE;
+        (void)vma_clear_one_in(as, v, at, upto < kept ? upto : kept, clear);
+        at = next;
+    }
+}
+
 // Takes the leaves of all but the last piece of [at, end) out, ahead of a call that needs
 // them gone in one hold. Nobody sees it: a touch puts a leaf back, and that hold takes
-// what it finds. The tables of lent memory stay: a touch of a waterhole never needs memory,
-// not even after an unmap that was refused. Called with as->lock held. True for a thread
-// that is to die, and then the lock is free.
+// what it finds. Called with as->lock held. True for a thread that is to die, and then the
+// lock is free.
 static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end) {
     for (;;) {
         struct Vma *first;
         const u64 upto = leaves_end_in(as, at, end, &first);
         if (upto >= end) return false;
-        struct user_clear clear = { 0 };
-        for (struct Vma *v = first; v && v->vaddr_start < upto; v = v->next) {
-            if (!leaves_return(v)) continue;
-            clear.tables = v->flags & VMA_FLAG_SHARED_IN ? 0 : ~0u;
-            (void)vma_clear_one_in(as, v, at, upto, &clear);
-        }
+        struct user_clear clear = { .tables = ~0u };
+        for (struct Vma *v = first; v && v->vaddr_start < upto; v = v->next)
+            if (leaves_return(v)) leaves_go_in(as, v, at, upto, &clear);
         mmu_clear_end(&clear);
         if (burrow_piece_pause(as, upto)) return true;
         at = upto;

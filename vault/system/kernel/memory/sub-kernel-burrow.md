@@ -1052,9 +1052,14 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    counting for 256 and so does a leaf table with no leaf. A hold waits for the other CPUs once,
    for the leaves of all its mappings. Nobody sees that: a touch puts a leaf back, and the
    next step takes what it finds. Only leaves that a fault brings back go this way
-   (`leaves_return`). Lent memory's do since 2026-12-26: a fault finds the page where it is, and
-   the tables stay until the hold, so that a touch of a waterhole needs no memory even after an
-   unmap that was refused (`long_loops.lent_comes_back`, `.lent_and_refused`). A device window's
+   (`leaves_return`). Lent memory's do since 2026-12-26: a fault finds the page where it is. A
+   table that this empties goes back to the pool, and a touch may need one again, as it does in
+   the program's own memory. Not so for a waterhole, whose touch never needs memory, not even
+   after an unmap that was refused: `leaves_go_in` leaves it one leaf in each table that serves
+   it, that of its last page there. A table with a leaf in it is given back by nobody, neither by this
+   call nor by the unmap of other memory in the same 2 MiB. To keep the tables that this call
+   empties was not enough for that (audit round 36, F2; `long_loops.lent_comes_back`,
+   `.lent_and_refused`, `.lent_beside_own`). A device window's
    leaves stay. If another call took something meanwhile, both again, four times
    at most (`READY_LOOKS`); then only the wait. The lock stays held after the last of it. A second
    look passes over the pages whose leaves have gone, so in dense memory it does not let the lock

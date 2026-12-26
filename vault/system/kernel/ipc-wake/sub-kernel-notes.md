@@ -1043,9 +1043,14 @@ The refusal would leave the note queued and the call that it ended with `-T_E_IN
 run, though the handler asks for a restart. So both arms hold copies off from before the first
 store until after the last (`notes_frame_begin`, `notes_frame_end`, over
 `addrspace_try_hold_copies`, which never sleeps). When a copy runs already, the tail lets the
-queue's lock go, waits for the copy to end, and judges the queue anew from `again:`. A thread
+queue's lock go, waits for the copy to end, and judges all of it anew from `again:`: the
+thread's sp, which a debugger may have written, the handler, which a sibling may have replaced
+(audit round 36, F3), and the queue. A stop may find the thread asleep in that wait, short of
+its own park, so `debug_trapframe` is set before it, or `/proc/<pid>/regs` would have nothing to
+show (F4). A thread
 that is to die does not wait: the tail returns true, and the caller's die check ends it.
-Witness: `fork_copy.who_waits`, a note for each kind of handler.
+Witness: `fork_copy.who_waits`, a note for each kind of handler, and one whose handler is
+replaced meanwhile.
 
 The caught-note claim takes no lock: a CAS on `Proc.note_caught` takes it, an atomic
 AND releases it, and only the release's walk -- run from the EL0-return tail,

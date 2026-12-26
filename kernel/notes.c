@@ -2331,6 +2331,10 @@ static bool notes_deliver_tail(struct exception_context *ctx, u32 *passes) {
     struct Proc *p = t->proc;
     struct NoteQueue *q = p->notes;
 
+again:
+    // From here on all is read anew after a wait for a copy: a sibling may have set another
+    // handler meanwhile, and a debugger the thread's registers, its sp among them.
+    //
     // F1 audit close: ctx->sp at this point is the attacker-controllable
     // SP_EL0 the user had at syscall entry. uaccess_store_u8 at EL1
     // does NOT validate user-VA bounds (PAN unconfigured at v1.0), so a
@@ -2352,7 +2356,6 @@ static bool notes_deliver_tail(struct exception_context *ctx, u32 *passes) {
     // observes a coherent value vs a concurrent SYS_NOTIFY's store.
     u64 handler_va = __atomic_load_n(&p->handler_va, __ATOMIC_ACQUIRE);
 
-again:
     // Peek under q->lock to identify the dispatcher candidate.
     spin_lock(&q->lock);
     struct Note candidate;
@@ -2740,6 +2743,7 @@ copy_runs:
     // The note stays queued while the copy is waited for, and the queue is judged anew: a call
     // that is to be restarted for this handler must not return EINTR because of a fork.
     spin_unlock(&q->lock);
+    t->debug_trapframe = ctx;        // a stop may find the thread asleep here, short of its own park
     if (!addrspace_lock_change(p->as)) return true;     // to die: the caller looks
     spin_unlock(&p->as->lock);
     goto again;

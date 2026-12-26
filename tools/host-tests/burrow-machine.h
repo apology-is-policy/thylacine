@@ -137,6 +137,9 @@ bool sched_yield_hint(void) {
     return true;
 }
 
+struct sched_body sched_body_begin(void) { return (struct sched_body){ 0 }; }
+void sched_body_end(struct sched_body was) { (void)was; }
+
 // ---- Memory ---------------------------------------------------------------------------
 
 struct page *_g_struct_pages;

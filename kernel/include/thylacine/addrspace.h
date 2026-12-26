@@ -258,8 +258,8 @@ bool addrspace_lock_change(struct AddrSpace *as);
 bool addrspace_await_copy(struct AddrSpace *as);
 
 // The same for a change that must be made even by a thread that is to die. That one waits
-// awake, giving its CPU away, and not for long: the copy waits for nothing but a CPU, and ends
-// at its next piece if its own thread is to die.
+// awake, with interrupts on, and gives its CPU to whoever is queued there. The copy waits for
+// nothing but a CPU, but it may be another Proc's on this space, and as long as its memory.
 void addrspace_lock_to_finish(struct AddrSpace *as);
 
 // Between these two no copy of `as` begins, and none runs. For a stretch whose change, or
@@ -496,6 +496,8 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt);
 #ifdef KERNEL_TESTS
 // Called between two pieces of a copy, with no lock held. NULL takes it out.
 void addrspace_copy_hook_for_test(void (*hook)(struct AddrSpace *src));
+// How often a thread to die has looked again for a copy's end, or has with interrupts masked.
+u32 addrspace_waits_awake_for_test(bool masked);
 #endif // KERNEL_TESTS
 
 // Total lifetime references, including kernel pins. 0 for NULL. Diagnostic
