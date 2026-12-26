@@ -33,18 +33,24 @@ class Answer(http.server.SimpleHTTPRequestHandler):
         if self.path=='/turn': return self.say(b'<!doctype html><title>turn: ...</title><style>@view-transition { navigation: auto }</style><script>onload = () => setTimeout(() => { location.href = "/turned" })</script>',Content_Type='text/html')
         if self.path=='/turned': return self.say(b'<!doctype html><title>turned: ...</title><style>@view-transition { navigation: auto }</style><script>addEventListener("pagereveal", event => { document.title = "turned: " + (event.viewTransition ? "moving" : "plain") })</script>',Content_Type='text/html')
         if self.path=='/frames': return self.say(b'''<!doctype html><title>frames: ...</title><script>
-const sites = ["one", "two"].map(name => "http://" + name + ".localhost:" + location.port), said = {}; let step = "write";
-const go = () => { for (const frame of document.querySelectorAll("iframe")) frame.contentWindow.postMessage(step, "*"); };
-onmessage = event => { (said[step] ??= {})[event.origin] = event.data; if (sites.some(site => !(site in said[step]))) return;
-    if (step == "open") { step = "write"; go(); } else if (step == "write") { step = "read"; go(); } else document.title = "frames: " + sites.map(site => said.read[site]).join(" "); };
-step = "open"; onload = () => { for (const site of sites) document.body.append(Object.assign(document.createElement("iframe"), { src: site + "/blobframe" })); };
+const sites = ["one", "two"].map(name => "http://" + name + ".localhost:" + location.port), said = []; let heard = {};
+const frames = () => document.querySelectorAll("iframe");
+const all = async start => { heard = {}; const done = new Promise(yes => { onmessage = event => { heard[event.origin] = event.data; if (sites.every(site => site in heard)) yes(); }; }); start(); await done; said.push(heard); };
+const load = () => { for (const frame of frames()) frame.remove(); for (const site of sites) document.body.append(Object.assign(document.createElement("iframe"), { src: site + "/blobframe" })); };
+const tell = step => () => { for (const frame of frames()) frame.contentWindow.postMessage(step, "*"); };
+// Loaded anew in between: a page that wrote a Blob still has it, and would not look into the database's file.
+onload = async () => { await all(load); await all(tell("write")); await all(load); await all(tell("read")); document.title = "frames: " + sites.map(site => heard[site]).join(" "); };
 setTimeout(() => { if (document.title.endsWith("...")) document.title = "frames: not done, " + JSON.stringify(said); }, 20000);
 </script><body>''',Content_Type='text/html')
+        if self.path=='/worker.js': return self.say(b'onmessage = event => (0, eval)(event.data);',Content_Type='text/javascript')
         if self.path=='/blobframe': return self.say(b'''<!doctype html><script>
-const asked = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error); });
-const opened = (() => { const request = indexedDB.open("frame", 1); request.onupgradeneeded = () => request.result.createObjectStore("blobs"); return asked(request); })();
+const tools = `const asked = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error); });
+const opened = (() => { const request = indexedDB.open("frame", 1); request.onupgradeneeded = () => request.result.createObjectStore("blobs"); return asked(request); })();`;
+(0, eval)(tools.replace(/const /g, "var "));
+// A worker writes and is ended: whoever still holds the Blob it wrote is answered from memory, and not from the database's file.
+const writer = `${tools} (async () => { const db = await opened, t = db.transaction("blobs", "readwrite"); t.objectStore("blobs").put(new Blob([location.hostname]), 1); await new Promise((yes, no) => { t.oncomplete = yes; t.onabort = () => no(t.error); }); db.close(); postMessage("written"); })().catch(error => postMessage("wrong: " + error.message));`;
 const steps = {
-    write: async () => { const t = (await opened).transaction("blobs", "readwrite"); t.objectStore("blobs").put(new Blob([location.hostname]), 1); await new Promise((yes, no) => { t.oncomplete = yes; t.onabort = () => no(t.error); }); return "written"; },
+    write: () => new Promise((yes, no) => { const worker = new Worker("/worker.js"); worker.onerror = event => no(new Error(event.message || "a worker's error")); worker.onmessage = event => { worker.terminate(); setTimeout(yes, 300, event.data); }; worker.postMessage(writer); }),
     read: async () => (await asked((await opened).transaction("blobs").objectStore("blobs").get(1))).text(),
 };
 onmessage = event => steps[event.data]().catch(error => "wrong: " + error.message).then(text => event.source.postMessage(text, "*"));

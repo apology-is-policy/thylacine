@@ -12,10 +12,10 @@ jobs:
       - run: |
           google-chrome --version; google-chrome --headless=new --no-sandbox --hide-scrollbars --window-size=1024,768 --screenshot="$PWD/out.png" "file://$PWD/.b5/page.html" > chrome.log 2>&1 || tail -n 5 chrome.log
           r=0; python3 .b5/look.py out.png || r=$?; echo "LOOK rc $r"
-          google-chrome --headless=new --no-sandbox --hide-scrollbars --window-size=1024,768 --virtual-time-budget=8000 --screenshot="$PWD/reach.png" "file://$PWD/.b5/reach.html" > chrome.log 2>&1 || tail -n 5 chrome.log
-          r=0; python3 .b5/look.py reach.png reach || r=$?; echo "LOOK reach rc $r"; r=0; python3 .b5/look.py out.png reach > /dev/null || r=$?; echo "LOOK the other page as reach rc $r (1 wanted)"
+          r=0; python3 .b5/look.py out.png reach > /dev/null || r=$?; echo "LOOK the other page as reach rc $r (1 wanted)"
           r=0; python3 .b5/look.py out.png find > /dev/null || r=$?; echo "LOOK a page with nothing marked rc $r (1 wanted)"
           for h in "" "#moves"; do python3 .b5/drive.py "file://$PWD/.b5/reach.html$h" "drive${h#\#}.png" || echo "LOOK drive failed"; done; ls -la drive*.png
+          r=0; python3 .b5/look.py drive.png reach || r=$?; echo "LOOK reach rc $r" # not --screenshot with a virtual clock: that does not wait for a worker
           mkdir www; cp .b5/keep.html .b5/sites.html www/; python3 .b5/keepserve.py www 8731 8732 > server.log 2>&1 & sleep 3
           for i in 1 2; do PROFILE="$PWD/prof" python3 .b5/drive.py "http://127.0.0.1:8731/keep.html?served" "drivekeep$i.png" || echo "LOOK drive failed"; done
           for u in localhost:8731/sites.html 127.0.0.1:8731/sites.html "127.0.0.1:8731/hop?http://localhost:8731/saw" localhost:8731/saw localhost:8731/turn localhost:8731/flood 127.0.0.1:8731/frames; do PROFILE="$PWD/prof2" python3 .b5/drive.py "http://$u" site.png || echo "LOOK drive failed"; done
@@ -24,6 +24,5 @@ jobs:
           name: picture
           path: |
             out.png
-            reach.png
             drive*.png
           retention-days: 3
