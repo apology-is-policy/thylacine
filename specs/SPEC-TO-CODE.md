@@ -1372,7 +1372,7 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 |---|---|---|
 | `CookData` (a non-signal input byte becomes ring data) | `server.rs::Ptys::master_write` — the per-byte input cook (ICRNL → ISIG → ICANON assembly/flush \| raw push into `m2s`) | `RingConserved` (`SignalXorByte`'s data leg): every consumed non-signal byte is ring data on the raw arm; the cooked arm's assembly and its dispositions sit above the model (`spec-pty`). |
 | `CookSignal` (an ISIG control char raises, is NOT a byte) | `server.rs::Ptys::master_write` — the ISIG arm (collect the class into `p.sigs`, `continue` = never enqueued, never echoed); raised by `h_write`'s master arm via the pts-scoped `t_tty_signal` | `SignalXorByte`: signal XOR data per consumed byte (the `signal_also_byte` counterexample). `SignalToFgOnly` rides the kernel seam (the server names only `(pts_id, class)`). |
-| `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_send` over `slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. The code does less than the model since 2026-12-25: after `CloseMaster` it refuses the write (`EIO`), where the model's guard has no `~mClosed` and still lets the ring take a byte. Every state of the code is one of the model's, so what holds of the model's states holds of the code's. |
+| `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_send` over `slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. After `CloseMaster` the code refuses the write (`EIO`), as the model's `~mClosed` guard does. |
 | `SlaveDrain` / `MasterDrain` (a reader drains its ring) | `server.rs::Ptys::slave_read` / `master_read` → `ring_drain` (Data while non-empty **regardless of the peer's closure** = drain-then-EOF) | `TeardownDrainsThenEof` (the `lost_teardown_byte` counterexample): a byte in the ring is delivered before EOF. |
 | `SlaveSleep` / `MasterSleep` (a reader parks on empty-but-open) | `server.rs::Conn::h_read` — `RecvOutcome::WouldBlock` → a `PendingRead` parks (`Disp::Deferred`); `Conn::poll_reads` at the serve-loop top re-drains + delivers the held `Rread` | `NoStuckMasterReader`/`SlaveCanRead` (the I-9 family): ptyfs is single-threaded, a ring fills only via a serviced frame, so every parked read is re-checked before the loop parks. |
 | `CloseMaster` / `CloseSlave` (an endpoint fully closes) | `server.rs::Conn::close_endpoint` at every opened-endpoint drop (`fid_clunk` / `fid_set` / `teardown` / `drop_all_fids` — a dying emulator connection IS carrier loss); `ring_drain`'s `other_open == 0` arm returns `Eof` only on an EMPTY ring | drain-then-EOF as above. The `CloseMaster` → `tty:hup` raise (PTY-2d): `open_dec` reports the `n_master` 1→0 edge and `close_endpoint` raises `TTY_SIG_HUP` before the unref. `HupAtMostOnce` is BY CONSTRUCTION — exactly one master fd per pts can ever exist (mint-only; no walk resolves a master path; 9P forbids walking FROM an opened fid; a walk to an existing newfid is rejected), so the edge fires at most once per pts lifetime. |
@@ -1405,13 +1405,54 @@ scope (its SCOPE block), audited at PTY-1g against real code.
 | the park PREDICATE (`stopOwners = {} ⇒ proceed`) | `kernel/proc.c::proc_stop_requested` (the `debug\|job` disjunction) read at `el0_return_stop_check` / `stop_park_wake_cond` / the `sleep`/`tsleep` detours / `client_stop_pending` — a woken thread re-parks while EITHER owner holds | both owners must clear to run (the per-owner clear realized). |
 | `SetGflag` / `GroupDie` (death wins over the stop) | `kernel/proc.c::proc_group_terminate` (`group_exit_msg`) + every stop path's death check (the `el0_stop_park` loop top, and its re-check after the wake condition, which `debug_stop.tla` models as `NoEretIntoDeath`; the `sleep`/`tsleep` `thread_die_pending` bail; the recv-loop dying check) | `DeathWinsOverJobStop` (`gflag ~> grpDead`): a group-terminate reaps even a job-stopped group. `BUGGY_DEATH_BLOCKED` = `GroupDie` gated on `~stopped`. |
 
-Pre-commit gate: `pty_stop.cfg` + `pty_stop_liveness.cfg` clean GREEN + both
+Pre-commit gate (`specs/check-pty.sh =pty_stop` and its siblings, or the whole
+script): `pty_stop.cfg` + `pty_stop_liveness.cfg` clean GREEN + both
 buggy cfgs confirmed, on any change to the stop-ownership protocol (the
 `job_stop_req`/`debug_stop_req` flags, `proc_job_stop_one_locked` /
 `proc_job_resume_one_locked` / `proc_debug_resume`, `proc_stop_requested`, or
 the park-predicate fan-out sites). The elected-9P-reader release under a job
 stop rides `debug_stop.tla` + the 8c-3 machinery (re-verified GREEN — the
 reader-role + the job owner are below its abstraction).
+
+## pty_stop_post.tla -- where a suspend's default stop is decided
+
+The stop of a program that does not catch the suspend is applied by its poster,
+which reads the threads' masks to decide. A wait with a mask of its own changes
+that mask and looks at the queue once before it sleeps. `pty_stop.tla` says who
+HOLDS a stop; this module says that a stop which was asked for is applied once,
+or waits behind a mask, and is never slept over by a thread that lets it in.
+
+| cfg | knob | property | outcome | distinct / generated |
+|---|---|---|---|---|
+| `pty_stop_post.cfg` | none | `TypeOK`, `NoStopSleptOver`, `OneStopForOneKey` | clean | 2302 / 5796 |
+| `pty_stop_post_buggy_ask_once.cfg` | `BUGGY_ASK_ONCE` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_buggy_ask_early.cfg` | `BUGGY_ASK_EARLY` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_buggy_stop_anyway.cfg` | `BUGGY_STOP_ANYWAY` | `OneStopForOneKey` | violation | -- |
+| `pty_stop_post_reach_taken.cfg` | none | `NeverTaken`, red on purpose: the poster takes a note back | violation | -- |
+| `pty_stop_post_reach_beaten.cfg` | none | `NeverBeaten`, red on purpose: a thread took it first | violation | -- |
+
+| Spec action | Code site |
+|---|---|
+| `Swap` (the wait's mask goes in), `Look` (one look at the queue, then sleep) | `kernel/notes.c::notes_wait_mask_begin` (in a Proc no table governs the look is for a default stop alone), `notes_wait_suspend` |
+| `Tail` (a thread takes the note and applies its stop) | the `NOTE_DFL_STOP` arm of `kernel/notes.c::notes_deliver_at_el0_return`, `kernel/proc.c::proc_job_stop_self` |
+| `Ready` (the wait ends for a reason of its own) | a ready file or the deadline of `kernel/poll.c`'s sleep; `notes_wait_mask_end` |
+| `Ask` (the first answer) | `kernel/proc.c::job_stop_cb`, the first `proc_tty_susp_would_stop_locked` |
+| `Post` | `job_stop_cb`, `notes_post` |
+| `AskAgain` (the second answer, after the post) | `job_stop_cb`, the second `proc_tty_susp_would_stop_locked` |
+| `Take` (the note is taken back, and the stop is applied if there was one) | `job_stop_cb`, `notes_discard_name`, then `proc_job_stop_one_locked` |
+
+Posters are serialized by `g_proc_table_lock`, and `tty:*` notes have no other
+poster: `notes_name_user_postable` refuses them. The model leaves out a queue
+with no room, for which the code stops on the second answer alone (nothing was
+posted, so no thread can have taken it), a handler that changes between the two
+answers, and the orphan rule. `notes.susp_crosses_a_masked_wait` holds the first
+and the last of these.
+
+`notewait.poll_no_table_stop_goes_to_the_tail` holds the look of a Proc without a table.
+
+Pre-commit gate: `specs/check-pty.sh`, on any change to `job_stop_cb`, to
+`proc_tty_susp_would_stop_locked`, or to the order of the mask and the look in
+`notes_wait_mask_begin`.
 
 ---
 

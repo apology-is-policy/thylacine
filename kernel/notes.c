@@ -3009,15 +3009,21 @@ s64 notes_wait_mask_begin(struct Thread *t, u64 mask, bool forever) {
 
     struct Proc *p = t->proc;
     // A self-managing Proc's fd holds its notes, and no tail will take them. With no table
-    // the tail leaves a note whose default ignores queued, so a re-issue would find it again.
-    if (!p || !p->notes || !notes_table_governs(p) || proc_is_self_managing_notes(p)) return 0;
-    struct Note candidate;
-    int direct;
+    // the tail leaves a note whose default ignores queued, so a re-issue would find it again;
+    // a default stop it takes, and nothing else would tell this wait of one.
+    if (!p || !p->notes || proc_is_self_managing_notes(p)) return 0;
+    bool to_tail;
     spin_lock(&p->notes->lock);
-    int queued = notes_tail_candidate_locked(p, t, &candidate, &direct);
-    bool caught = queued && notes_proc_has_live_handler(p, candidate.name);
+    if (notes_table_governs(p)) {
+        struct Note candidate;
+        int direct;
+        to_tail = notes_tail_candidate_locked(p, t, &candidate, &direct) &&
+                  !notes_proc_has_live_handler(p, candidate.name);
+    } else {
+        to_tail = notes_stop_pending_idx_locked(p, t) >= 0;
+    }
     spin_unlock(&p->notes->lock);
-    if (!queued || caught) return 0;
+    if (!to_tail) return 0;
     t->note_wait_flags  |= NOTE_WF_NOHAND;
     t->note_call_unwound = true;
     return -(s64)T_E_INTR;
