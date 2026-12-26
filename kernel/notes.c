@@ -3010,14 +3010,20 @@ s64 notes_wait_mask_begin(struct Thread *t, u64 mask, bool forever) {
     struct Proc *p = t->proc;
     // A self-managing Proc's fd holds its notes, and no tail will take them. With no table
     // the tail leaves a note whose default ignores queued, so a re-issue would find it again.
-    if (!p || !p->notes || !notes_table_governs(p) || proc_is_self_managing_notes(p)) return 0;
-    struct Note candidate;
+    if (!p || !p->notes || proc_is_self_managing_notes(p)) return 0;
+    struct Note n;
     int direct;
+    bool stop = false;
     spin_lock(&p->notes->lock);
-    int queued = notes_tail_candidate_locked(p, t, &candidate, &direct);
-    bool caught = queued && notes_proc_has_live_handler(p, candidate.name);
+    bool to_tail = notes_table_governs(p) && notes_tail_candidate_locked(p, t, &n, &direct) &&
+                   !notes_proc_has_live_handler(p, n.name);
+    // A call that goes on to its wait would sleep over a default stop, which arms nothing a
+    // wait reads: one behind a caught note that a peer may have claimed, or any with no
+    // table. So the stop is taken here, and the wait parks for it like any other sleep.
+    while (!to_tail && notes_stop_dequeue_locked(p, t, &n)) stop = true;
     spin_unlock(&p->notes->lock);
-    if (!queued || caught) return 0;
+    if (stop) (void)proc_job_stop_self(p);
+    if (!to_tail) return 0;
     t->note_wait_flags  |= NOTE_WF_NOHAND;
     t->note_call_unwound = true;
     return -(s64)T_E_INTR;

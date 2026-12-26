@@ -7094,7 +7094,8 @@ static void proc_job_resume_one_locked(struct Proc *m) {
 // at least one thread leaves NOTE_BIT_TTY unmasked (the POSIX
 // any-thread-unblocked delivery shape; all-masked defers to a note-only post,
 // whose stop is then applied at delivery -- see the NOTE_DFL_STOP arm in
-// notes_deliver_at_el0_return).
+// notes_deliver_at_el0_return -- or by the poster's second answer, in
+// job_stop_cb).
 //
 // The disposition test is DELEGATED rather than spelled here, and that is the
 // whole point of the round-2 F1 fix: this function used to load handler_va
@@ -7274,19 +7275,53 @@ static bool job_stop_waits_for_spawner_locked(const struct Proc *q) {
            __atomic_load_n(&par->job_stop_req, __ATOMIC_ACQUIRE) == 0;
 }
 
+// Between the fan's post to a member and its second answer, where a thread of that
+// member may let the class in, or take the note. A test runs a function there, on the
+// thread that set it (NULL clears it), with g_proc_table_lock held.
+#ifdef KERNEL_TESTS
+static void (*g_job_stop_test_window)(struct Proc *q);
+static struct Thread *g_job_stop_test_owner;
+
+void proc_test_set_job_stop_window(void (*fn)(struct Proc *q)) {
+    __atomic_store_n(&g_job_stop_test_owner, fn ? current_thread() : NULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_job_stop_test_window, fn, __ATOMIC_RELEASE);
+}
+
+static inline void job_stop_test_window(struct Proc *q) {
+    void (*fn)(struct Proc *) = __atomic_load_n(&g_job_stop_test_window, __ATOMIC_ACQUIRE);
+    if (fn && __atomic_load_n(&g_job_stop_test_owner, __ATOMIC_RELAXED) == current_thread())
+        fn(q);
+}
+#else
+static inline void job_stop_test_window(const struct Proc *q) { (void)q; }
+#endif
+
 static int job_stop_cb(struct Proc *q, void *arg) {
     struct job_stop_ctx *c = arg;
     if (q->state != PROC_STATE_ALIVE || q->pgid != c->pgid) return 0;
     if (job_stop_waits_for_spawner_locked(q)) return 0;
-    if (!proc_tty_susp_would_stop_locked(q)) {
+    bool stops = proc_tty_susp_would_stop_locked(q);
+    if (!stops) {
         // CAUGHT (handler / self-managing / all-masked): the note delivers
         // on the target's own terms; NO stop (round-2 R2-F3 -- tmux/bash
         // catch SIGTSTP to save terminal state; an uncatchable susp would
         // fail PTY-4's own gate).
-        if (notes_post(q, NOTE_NAME_TTY_SUSP, 0u, NULL, true) == 0)
-            c->affected++;
-        proc_caught_note_wake(q);   // ARCH 8.8.3: the handler runs now, not a wait late
-    } else if (!c->orphaned) {
+        bool posted = notes_post(q, NOTE_NAME_TTY_SUSP, 0u, NULL, true) == 0;
+        job_stop_test_window(q);
+        // Asked again (specs/pty_stop_post.tla). A wait with a mask of its own may have
+        // let the class in since the first answer, looked at the queue before the post,
+        // and gone to sleep, and a queued default stop wakes nobody. That look and the
+        // post are ordered by the queue's lock, so the mask it was made with is seen
+        // here. What was queued is taken back, and the stop is applied here if there
+        // was something: else a thread at its tail has taken it, and applies it.
+        stops = proc_tty_susp_would_stop_locked(q) &&
+                (notes_discard_name(q, NOTE_NAME_TTY_SUSP) != 0 || !posted);
+        if (!stops) {
+            if (posted) c->affected++;
+            proc_caught_note_wake(q);   // ARCH 8.8.3: the handler runs now, not a wait late
+        }
+    }
+    if (stops && !c->orphaned) {
         // UNCAUGHT + resumable: the default STOP consumes the signal.
         if (proc_job_stop_one_locked(q)) c->any_stopped = true;
         c->affected++;
@@ -7347,7 +7382,8 @@ bool proc_job_stop_self(struct Proc *m) {
         !pgrp_orphaned_locked(m->pgid, NULL))
         stopped = proc_job_stop_one_locked(m);
     // The peers, not the caller: this thread parks at its own EL0-return tail
-    // a few instructions from here, but a peer RUNNING at EL0 on another CPU
+    // a few instructions from here, or in the wait it is about to begin
+    // (notes_wait_mask_begin), but a peer RUNNING at EL0 on another CPU
     // only reaches its tail when something traps it. Sleeping peers were woken
     // inside the one_locked helper.
     if (stopped) smp_resched_others();
