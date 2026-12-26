@@ -774,6 +774,41 @@ is the `debug_stop.tla`/8c-3 domain (R2-F2), the cook↔stop linkage is `pty.tla
 data-path domain, and catchability is the notes boundary (R2-F3) — none re-modeled
 here; step-vs-resume composes `debug_step.tla`.
 
+*Added 2026-12-26:* `specs/pty_stop_post.tla` models the step that this scope left to the notes boundary: the moment
+at which the poster of a suspend decides between a stop and a note. It decides by the threads' masks, and a wait with a
+mask of its own (`ppoll`) puts its mask in and looks at the queue once before it sleeps. With one answer, read before the
+post, both can happen in between, and the thread then sleeps over a stop that its mask lets in until the wait ends for
+another reason. The poster therefore asks again after the post. The queue's lock orders the look and the post, so a look
+that found nothing was made with a mask that the second answer sees. If the answer is now "stop", the note is taken back
+and the stop applied; if a thread has taken the note first, the stop is that thread's. The look has a duty of its own: a
+call that goes on to its wait though a stop is queued (behind a caught note, or in a Proc with no note table) takes the
+stop and applies it, and the wait then parks for it.
+
+Other events can let a queued stop out, and each looks for it. The end of such a wait puts the thread's own mask back,
+so the tail passes over the queue once more under that one. A disposition set back to the default makes a stop of a note
+that was a handler's, so the change asks what the poster's second answer asks (`proc_job_stop_queued`). A wait for notes
+that puts a stop back, because its copy to the program faulted, asks the same: a thread may have let the class in
+meanwhile and found no note.
+
+A fatal note that a thread lets in beside the stop goes first: stopped first, the program would die only when somebody
+continues it. So the stop is left, and `specs/pty_stop_left.tla` models what follows. Leaving it decides no death. A poll
+whose file is ready still answers it, and puts back a mask that may hold both notes; another thread may take the fatal
+note with a wait for notes. The stop is not slept over by that, for three reasons. The thread looks again when its mask
+changes. Whoever takes the fatal note looks for others, a wait for notes as well as a reader of a notes fd, and such a
+look asks thread by thread: one that lets in the stop alone is reason enough to apply it, whatever another one lets in.
+The entry of a handler is the one change of a mask with no look after it, so the tail takes the stop first where the
+handler's mask holds the fatal note and lets the stop in. That mask goes in under the lock of the tail's look: a peer
+that lets a stop out in between would otherwise judge the mask that is about to go.
+
+A handler that hands its suspend back to the default (`SYS_NOTED`) asks what the tail behind it would do. It dies of a
+fatal note that the restored mask lets in, unless another handler comes first whose mask holds that note; what the tail
+would drop on the way there is dropped. While a stop is in force it asks nothing, since the tail parks before it looks at
+a note, and the fatal note is met when the job goes on.
+
+A thread that has exited, or that an exec has doomed, looks at no note again, and nobody asks its mask. The poster's own
+answers do not weigh a fatal note: a key that comes while one is on its way stops the job, and the note is taken when the
+job goes on (DEBUG-FS-DESIGN 5g).
+
 **F7 [P2] — the anti-steal acquisition guard (inline §3).** Acquisition requires
 the pts is not already ANY other session's controlling terminal (a second such
 open inherits, never steals); explicit `TIOCSCTTY` stealing stays
