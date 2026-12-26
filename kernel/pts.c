@@ -361,8 +361,9 @@ enum pts_reader pts_reader_of(const struct Proc *p, struct Spoor *sp) {
 // cannot route), so a pts whose leader outlives its master can be read off
 // the console log rather than inferred.
 static void pts_hup_diag(u64 pts_id, u32 ct_sid, u32 fg, s64 posted) {
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line dl;
-    cons_diag_line_init(&dl);
+    cons_diag_line_init(&dl, bytes, sizeof(bytes));
     cons_diag_line_puts(&dl, "pts: carrier loss pts_id=");
     cons_diag_line_putdec(&dl, pts_id);
     cons_diag_line_puts(&dl, " ct_sid=");

@@ -15,6 +15,8 @@
     "pouch-hello-poll: legs=poll,select,no-fds,huge,high-fd,high-closed,many-fds,both-ways,hup-not-writable,hup-waits: exit 0"
 #define POUCH_CENSUS_THREADS \
     "pouch-hello-threads: legs=pthread,mutex,main-stack-maps-row,main-stack-8mib,deep-frame,guard-vma,held-counted,exited-freed,join-churn,mask,mask-c11,mask-queued,kill-worker,kill-usr,kill-masked,raise-masked,kill-blocked,kill-answers: exit 0"
+#define POUCH_CENSUS_CANCEL \
+    "pouch-hello-cancel: legs=waits,gap,late,disabled,goes-on,masked,async,child: exit 0"
 #define POUCH_CENSUS_SOCKETS \
     "pouch-hello-sockets: legs=refusals,paths,round-trip,peercred,stdio,ppoll,ppoll-eof,given-back,xproc-gate,fdset-guard,many,fresh,nonblock,accept4,select,vectors,recv-parts,note-intr: exit 0"
 #define POUCH_CENSUS_SIGNALS \

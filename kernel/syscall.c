@@ -7124,6 +7124,7 @@ static s64 sys_notify_handler(u64 handler_va) {
 // SYS_NOTED(ctx, arg) — return from a handler.
 //   arg = 0 (NCONT) — restore ctx from t->note_saved_*
 //   arg = 1 (NDFLT) — exits with the note name
+//   arg = 2 (NINTR) — NCONT, and the next system call does not wait
 // On invalid arg / not-in-handler, sets ctx->regs[0] = -1 + returns.
 static void sys_noted_handler(struct exception_context *ctx, u64 arg) {
     struct Thread *t = current_thread();
@@ -7166,6 +7167,10 @@ static void sys_noted_handler(struct exception_context *ctx, u64 arg) {
         if (notes_noted_default(ctx, t) != 0) {
             ctx->regs[0] = (u64)(s64)-1;
         }
+        return;
+    }
+    if (arg == 2) {
+        if (notes_noted_break(ctx, t) != 0) ctx->regs[0] = (u64)(s64)-1;
         return;
     }
     // Anything else — -EINVAL via -1.
@@ -10143,10 +10148,12 @@ static s64 sys_handle_flags_set_in(struct Proc *p, u64 hraw, u64 flags) {
 // can, since the source's own slot is occupied. A floor too wide to be a number
 // is clamped to HANDLE_NUMBER_MAX rather than refused here, so the checked core
 // decides it AFTER the source (a closed source is EBADF whatever the floor).
-static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) {
-    if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE))
+static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags,
+                                u64 devno, u64 qid_path) {
+    if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE |
+                       SYS_HANDLE_EXPECT))
         return -(s64)T_E_INVAL;
-    if ((flags & SYS_HANDLE_DUP_LOWEST) && (flags & SYS_HANDLE_MOVE))
+    if ((flags & SYS_HANDLE_DUP_LOWEST) && (flags & (SYS_HANDLE_MOVE | SYS_HANDLE_EXPECT)))
         return -(s64)T_E_INVAL;
     bool cloexec = (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0;
     if (old >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
@@ -10157,6 +10164,11 @@ static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) 
     }
     if (target >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
     if (old == target) return -(s64)T_E_INVAL;
+    if (flags & SYS_HANDLE_EXPECT) {
+        const struct file_ident want = { devno, qid_path };
+        return handle_replace_expected(p, (hidx_t)old, (hidx_t)target, cloexec,
+                                       (flags & SYS_HANDLE_MOVE) != 0, &want);
+    }
     if (flags & SYS_HANDLE_MOVE)
         return handle_move_to(p, (hidx_t)old, (hidx_t)target, cloexec);
     return handle_dup_to_checked(p, (hidx_t)old, (hidx_t)target, cloexec);
@@ -10174,10 +10186,10 @@ static s64 sys_handle_flags_set_handler(u64 hraw, u64 flags) {
     return sys_handle_flags_set_in(t->proc, hraw, flags);
 }
 
-static s64 sys_handle_dup_to_handler(u64 old, u64 target, u64 flags) {
+static s64 sys_handle_dup_to_handler(u64 old, u64 target, u64 flags, u64 devno, u64 qid_path) {
     struct Thread *t = current_thread();
     if (!t || !t->proc) return -(s64)T_E_INVAL;
-    return sys_handle_dup_to_in(t->proc, old, target, flags);
+    return sys_handle_dup_to_in(t->proc, old, target, flags, devno, qid_path);
 }
 
 #ifdef KERNEL_TESTS
@@ -10192,7 +10204,11 @@ s64 sys_handle_flags_set_for_test(struct Proc *p, u64 h, u64 flags) {
 #endif // KERNEL_TESTS
 #ifdef KERNEL_TESTS
 s64 sys_handle_dup_to_for_test(struct Proc *p, u64 old, u64 target, u64 flags) {
-    return sys_handle_dup_to_in(p, old, target, flags);
+    return sys_handle_dup_to_in(p, old, target, flags, 0, 0);
+}
+s64 sys_handle_dup_to_expect_for_test(struct Proc *p, u64 old, u64 target, u64 flags,
+                                      u64 devno, u64 qid_path) {
+    return sys_handle_dup_to_in(p, old, target, flags, devno, qid_path);
 }
 #endif // KERNEL_TESTS
 
@@ -18393,8 +18409,9 @@ static void viv_report_unserved(u64 nr, const char *why) {
     // So: emit, and only then take the dedupe bit and charge the cap. A
     // dropped line stays unreported and unspent, and is retried the next time
     // that number is declined.
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "vivarium: unserved linux syscall nr=");
     cons_diag_line_putdec(&l, nr);
     cons_diag_line_puts(&l, " (");
@@ -18595,10 +18612,11 @@ s64 viv_session_for_test(struct Proc *p, u64 linux_num, u64 a0, u64 a1) {
 #endif
 
 // ARCH 8.8.3: is `fd` a signal(7)-"slow" file -- a socket, a pipe or FIFO, a
-// character device? A socket is its socktab row (whatever Dev backs it); any
-// other file is its Dev's stat type, learned on the first call that asks and
-// cached on the Spoor, so a 9P file costs one Tgetattr per open file, not one
-// per read. A failed stat answers "not slow" UNCACHED: a stat that a group exit
+// character device? A socket is its socktab row (whatever Dev backs it). A file
+// whose Dev says that its bytes are stored or made up never keeps a reader waiting,
+// and costs no stat. Any other file is its Dev's stat type, learned on the first
+// call that asks and cached on the Spoor, so a 9P file costs one Tgetattr per open
+// file, not one per read. A failed stat answers "not slow" UNCACHED: a stat that a group exit
 // cut short must not pin a pts that fork shares with a live Proc as
 // uninterruptible. A peer thread may close and reuse the fd between this and
 // the call. That misclassifies only that one call, for a guest racing its own
@@ -18610,6 +18628,7 @@ static bool file_is_slow(struct Proc *p, hidx_t fd) {
 
     struct Spoor *c = sys_lookup_rw_handle(p, fd, 0);
     if (!c) return false;
+    if (spoor_is_stored(c)) { spoor_clunk(c); return false; }
     u32 f = spoor_flag_get(c);
     if (!(f & CSLOWKNOWN)) {
         struct t_stat ks;
@@ -18933,6 +18952,7 @@ static void syscall_dispatch_body(struct exception_context *ctx) {
             vt->note_call_x0      = ctx->regs[0];
             vt->note_call_unwound = false;
             vt->note_restartable  = false;
+            vt->note_break        = notes_break_enter(vt->note_break);
         }
         if (vp && vp->phenotype == PHENO_LINUX) {
             // Linux hands back every register but x0 as the guest left it, and a
@@ -18948,13 +18968,9 @@ static void syscall_dispatch_body(struct exception_context *ctx) {
             ctx->regs[8] = kept_x8;
             return;
         }
-        // SYS_NOTE_DISPOSE refuses a caught row with no handler and no notes fd, and
-        // SYS_NOTIFY(0) takes them back, so without one no note can unwind a wait,
-        // and a program that only ignores SIGPIPE pays no stat per open file. A
-        // handler a peer is installing right now makes this call's note late.
-        if (vp && notes_table_governs(vp) &&
-            (__atomic_load_n(&vp->handler_va, __ATOMIC_ACQUIRE) != 0 ||
-             proc_is_self_managing_notes(vp)))
+        // Whether or not a handler stands yet: a peer can install the first one while
+        // this call waits, and the kind of a wait is settled when it begins.
+        if (vp && notes_table_governs(vp))
             native_note_class(vt, vp, ctx);
     }
     syscall_native_switch(ctx);
@@ -19149,7 +19165,8 @@ static void syscall_native_switch(struct exception_context *ctx) {
         return;
 
     case SYS_HANDLE_DUP_TO:
-        ctx->regs[0] = (u64)sys_handle_dup_to_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2]);
+        ctx->regs[0] = (u64)sys_handle_dup_to_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2],
+                                                      ctx->regs[3], ctx->regs[4]);
         return;
 
     case SYS_DUP:
@@ -19752,6 +19769,7 @@ static void syscall_native_switch(struct exception_context *ctx) {
         //   - NCONT (arg=0): rewrites ctx with the saved pre-handler
         //     state; regs[0] becomes the saved value. NO post-write.
         //   - NDFLT (arg=1): exits, never returns.
+        //   - NINTR (arg=2): as NCONT.
         //   - Invalid: sets ctx->regs[0] = -1 internally.
         sys_noted_handler(ctx, ctx->regs[0]);
         return;

@@ -33,7 +33,7 @@ convention is the whole mapping; a module whose note is named otherwise
 reads as missing, which is the intended pressure.
 
 <!-- generated:begin -->
-**73 dossiered · 2 missing · 75 modules.**
+**74 dossiered · 2 missing · 76 modules.**
 
 | module | spec note | state |
 |---|---|---|
@@ -72,6 +72,7 @@ reads as missing, which is the intended pressure.
 | mycelium.tla | [[spec-mycelium]] | dossiered |
 | net_poll.tla | [[spec-net-poll]] | dossiered |
 | net_poll_teardown.tla | [[spec-net-poll-teardown]] | dossiered |
+| note_break.tla | [[spec-note-break]] | dossiered |
 | payer.tla | [[spec-payer]] | dossiered |
 | pipe.tla | [[spec-pipe]] | dossiered |
 | poll.tla | [[spec-poll]] | dossiered |

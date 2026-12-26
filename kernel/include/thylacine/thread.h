@@ -633,6 +633,11 @@ struct Thread {
     // 0; not rfork-propagated; exec clears it. Carved from this pad when a
     // family word outgrew the byte beside note_interruptible.
     u16                note_claim;
+    // NOTE_BREAK_* (notes.h; SYS_NOTED's NINTR): a handler told the interrupted code
+    // that its next system call does not wait. Owner-only; KP_ZERO. Every call's entry
+    // and every delivery write it whole, so exec has nothing to clear; a fork from
+    // inside a handler copies the part that is the handler's.
+    u8                 note_break;
     // Has a job stop of this Proc ended since this thread last asked whether it may
     // read its terminal (PTY-DESIGN 4.2)? Set by the resume under p->threads_lock,
     // before it lifts the stop; cleared by the thread, before it asks.
@@ -641,7 +646,7 @@ struct Thread {
     // written (notes_deliver_tail). A death before that gives the hold back (exits_term).
     // Owner-only; KP_ZERO inits it false; not rfork-propagated. In the padding: no size change.
     bool               note_holds_copies;
-    u8                 _pad_prowl3[2];
+    u8                 _pad_prowl3[1];
 
     // Task #96: the FP/SIMD half of the note-delivery context save.
     //

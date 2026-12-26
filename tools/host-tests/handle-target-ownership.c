@@ -15,11 +15,20 @@ typedef uint64_t u64;typedef uint32_t u32;typedef int hidx_t;typedef unsigned ri
 #define T_E_ACCES 13
 #define T_E_BUSY 16
 #define T_E_NOMEM 12
+#define T_E_STALE 116
 #define HANDLE_RESERVED 88
 #define RIGHT_NONE 0u
 #define HANDLE_DUP_TO_BUSY (-2)
-enum kobj_kind {KOBJ_INVALID,KOBJ_PROCESS,KOBJ_SRV,KOBJ_SPOOR};
-struct Object {atomic_int refs;};
+enum kobj_kind {KOBJ_INVALID,KOBJ_PROCESS,KOBJ_SRV};
+/* An object is a file here: what the comparison of a target reads of it stands in it. */
+#define KOBJ_SPOOR KOBJ_PROCESS
+#define Spoor Object
+struct Object {atomic_int refs;u64 devno;struct {u64 path;} qid;};
+struct file_ident {u64 devno,qid_path;};
+/* The file that is the console: SYS_FSTAT marks its path. */
+#define CONS_STAT_QID_FLAG (1ull<<41)
+static const struct Object *console;
+__attribute__((unused)) static bool spoor_is_console(struct Object *o){return o==console;}
 struct Handle {int magic;enum kobj_kind kind;rights_t rights;void *obj;};
 struct HandleTable {pthread_mutex_t lock;struct Handle slots[1024];bool flags[1024],nowait[1024];unsigned installs,joins;u32 held_pages,held_loose;bool missing[8];};
 struct Proc {struct HandleTable table;};
@@ -117,6 +126,25 @@ int main(void){
    proc.table.slots[3].magic=HANDLE_RESERVED;assert(handle_move_to(&proc,5,3,false)==-T_E_BUSY && proc.table.slots[5].magic==HANDLE_MAGIC);proc.table.slots[3].magic=0;
    assert(handle_move_to(&proc,5,5,false)==-22 && handle_move_to(&proc,9,5,false)==-9 && handle_move_to(&proc,5,1024,false)==-9 && handle_move_to(&proc,-1,5,false)==-9);
    assert(proc.table.slots[5].magic==HANDLE_MAGIC);assert(handle_move_to(&proc,5,3,false)==3);proc.table.slots[3].kind=KOBJ_PROCESS;}
+ { /* only the file that is meant is replaced: a refusal takes no reference, makes no block and lets nothing go */
+   objects[0].devno=objects[1].devno=5;objects[0].qid.path=70;objects[1].qid.path=71;install(6,1);
+   int r0=atomic_load(&objects[0].refs),r1=atomic_load(&objects[1].refs),h0=atomic_load(&g_lock_hook_calls),g0=grow_calls;
+   struct file_ident is={5,71},path={5,70},dev={6,71};
+   for(int m=0;m<2;m++) for(int i=0;i<4;i++){
+     int at=i==2?8:i==3?900:6;const struct file_ident *w=i==0?&path:i==1?&dev:&is;bool gone=proc.table.missing[7];if(i==3)proc.table.missing[7]=true;
+     assert(handle_replace_expected(&proc,3,at,true,m,w)==-T_E_STALE);if(i==3)proc.table.missing[7]=gone;}
+   proc.table.slots[6].kind=KOBJ_SRV;assert(handle_replace_expected(&proc,3,6,true,true,&is)==-T_E_STALE);proc.table.slots[6].kind=KOBJ_PROCESS;
+   assert(handle_replace_expected(&proc,9,6,true,true,&is)==-9 && handle_replace_expected(&proc,3,3,true,true,&is)==-22);
+   assert(grow_calls==g0 && atomic_load(&objects[0].refs)==r0 && atomic_load(&objects[1].refs)==r1 && atomic_load(&g_lock_hook_calls)==h0);
+   assert(proc.table.slots[6].obj==&objects[1] && !proc.table.flags[6] && proc.table.slots[3].obj==&objects[0]);
+   console=&objects[1];struct file_ident marked={5,71|CONS_STAT_QID_FLAG};
+   assert(handle_replace_expected(&proc,3,6,true,true,&is)==-T_E_STALE && proc.table.slots[6].obj==&objects[1]);
+   assert(handle_replace_expected(&proc,3,6,true,false,&marked)==6 && proc.table.slots[6].obj==&objects[0]);
+   remove_slot(6);install(6,1);console=0;assert(handle_replace_expected(&proc,3,6,true,true,&marked)==-T_E_STALE);
+   assert(handle_replace_expected(&proc,3,6,true,false,&is)==6 && proc.table.slots[6].obj==&objects[0] && proc.table.flags[6] && proc.table.slots[3].magic==HANDLE_MAGIC);
+   assert(atomic_load(&objects[0].refs)==r0+1 && atomic_load(&objects[1].refs)==r1-1);
+   assert(handle_replace_expected(&proc,3,6,false,true,&path)==6 && !proc.table.slots[3].magic && atomic_load(&objects[0].refs)==r0);
+   assert(handle_move_to(&proc,6,3,false)==3);}
  pthread_t a,b;assert(!pthread_create(&a,0,reuse,0));assert(!pthread_create(&b,0,duplicate,0));assert(!pthread_join(a,0));assert(!pthread_join(b,0));
  for(int i=0;i<1024;i++) if(!proc.table.slots[i].magic) install(i,0);
  assert(handle_dup_to_checked(&proc,1,2,true)==2); // no free slots required
@@ -125,5 +153,5 @@ int main(void){
  assert(proc.table.held_pages==0 && proc.table.held_loose==0 && proc.table.joins>0);
  assert(atomic_load(&g_ended)==atomic_load(&g_lock_hook_calls));
  assert(atomic_load(&g_named)==atomic_load(&g_lock_hook_calls) && atomic_load(&g_owing)==0);
- puts("PASS actual target replacement and move: rights, flags, errors, references, full table, 20000 concurrent close/reuse iterations");
+ puts("PASS actual target replacement, move and expected target: rights, flags, errors, references, full table, 20000 concurrent close/reuse iterations");
 }
