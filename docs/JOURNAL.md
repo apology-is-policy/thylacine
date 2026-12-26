@@ -22,13 +22,19 @@ needed the operator.
 
 
 ---
-## 2026-12-26 (corona, 10:11Z-10:15Z): an episode's end forgets a line mode's input whole
+## 2026-12-26 (corona, 10:11Z-10:21Z): three more holes in the late ^D
 
 Branch corona/relief, on f122c9999. Opus 5.6. Read again before a third reviewer reads it; not booted.
 
 **My rule for a trusted episode's end had two holes (S29-571).** On 82dbc9a19 a close out of a line mode of the authority's own took its unfinished line and its unread ends of input, but only where the console had been raw before. Had it been in line mode, the authority's ^D ended the next `cat`, and its unfinished line became the next reader's. And where the rule did apply, it looked at the ring and not at the serial side queue behind it. A ring of 512 ends goes empty with keys still waiting; every later key queues behind them, and no reader wakes again. The comment beside the queue says that this cannot be, and names the one other place that empties the ring. No program sets a line mode in an episode today: corvus reads raw.
 
 The close now forgets all that waits, with the function BEGIN uses, so there is no part to get wrong. The test runs four times, over both modes before the episode and with the ring full or not. By reading, the old rule fails three of the four; that is still to be shown on the Pi. What is left of a raw episode still goes to the next reader, as it did.
+
+**A third door (S29-572).** Round 10 found that a ^D kept out by a full ring arrived at the shell's raw prompt and ended the session. I cured the serial side queue and ptyfs. The console has another way in, the renderer's feed, whose refused bytes wait in the renderer and are offered again. It now notes the length and a sum of what a line mode refused, and a write that begins with those bytes has its ^D taken for what it was.
+
+**And ptyfs counted where it had to recognise (S29-573).** My count of refused bytes trusted the writer to offer them again. `ptyhost` and `kaua-term` give up after 200 tries and drop them. The next bytes typed, as many as were dropped, would have lost every ^D among them, at a prompt. ptyfs keeps the same length and sum now. Two planted faults passed at first, one that took any write of that length for the offer and one that remembered a raw refusal too; the self-test asks both now, and 17 of 17 are red.
+
+**Read, not found by a test.** All three were in code I wrote this morning and had called done. The two planted-fault runs of `magazines` and `loom-threads` that ended red on f122c9999 were the known hang of a sanitizer's report in `atos`; with LLVM's symbolizer 11 of 11 and 29 of 29 pass.
 
 ---
 ## 2026-12-26 (corona, 09:54Z-10:10Z): the host fixtures build again, and an unmap returns when its memory is free

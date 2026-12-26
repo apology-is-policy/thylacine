@@ -120,6 +120,14 @@ end of input would end whoever reads next, and an unfinished line would be finis
 them. Taking only the ends out could leave the ring empty and the side queue not, and
 then no later key wakes a reader (S29-571; `cons.eof_goes_with_its_episode`).
 
+**A ^D the feed was refused goes with its line mode (S29-572).** The feed writes short
+when a line does not fit, and the renderer offers the rest again, by then perhaps to a raw
+prompt, where ^D ends the session. `cons_feed_keep` notes the length and a sum of what a
+line mode refused, if a ^D is among it; a write that begins with those bytes is the offer
+again, and its ^D carries the side queue's END mark. A renderer that has dropped the rest
+sends other bytes, and they are what they are (`cons.eof_refused_of_the_feed`). No copy is
+kept: two texts with one sum would cost one ^D.
+
 **Pollers across an episode (B-0 audit round 4 F1, 2026-09-21).** A frozen
 caller's `cons_poll` samples no readiness and files its hook on
 `episode_poll_list`, which the per-byte relay never walks: every hook wake costs

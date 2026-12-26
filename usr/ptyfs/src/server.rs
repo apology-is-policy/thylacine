@@ -135,6 +135,11 @@ const _: () = assert!(LINE_MAX < RING_CAP);
 /// The entry of `m2s` that is no byte: the input ends here.
 const INPUT_END: u16 = 0x100;
 
+/// FNV-1a, to know a write again (`Pts.cut_line`).
+fn byte_sum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, &b| (sum ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
 /// The cooked signal classes collected per master write, as a 3-bit SET
 /// (bit `class-1`: INT->b0, QUIT->b1, TSTP->b2). A set, not an array: it
 /// dedups repeats on collect (the kernel note-bit delivery dedups anyway)
@@ -359,9 +364,10 @@ struct Pts {
     /// master -> slave (the child reads): bytes, and `INPUT_END` where a ^D ended the
     /// line. Only line mode has those (`leave_line_mode`).
     m2s: VecDeque<u16>,
-    /// How much of the last master write a line mode left with its writer, who offers
-    /// it first the next time: a ^D in it was typed in that line mode and goes with it.
-    cut_line: usize,
+    /// What a line mode refused of the last master write, if a ^D is among it: so many
+    /// bytes, with this sum. Its writer offers it again, first, and the ^D in it goes with
+    /// that line mode. A writer that has dropped it sends other bytes.
+    cut_line: (usize, u64),
     s2m: VecDeque<u8>, // slave -> master (the emulator reads)
     /// Bound fids naming this pts (master or slave). The slot frees when this hits
     /// 0 (the only free path).
@@ -465,7 +471,7 @@ impl Ptys {
             live: true,
             pts_id: 0,
             m2s: VecDeque::new(),
-            cut_line: 0,
+            cut_line: (0, 0),
             s2m: VecDeque::new(),
             refs: 0,
             n_master: 0,
@@ -650,7 +656,8 @@ impl Ptys {
         };
         let mut consumed = 0usize;
         let mut held = false;
-        let again = p.cut_line;
+        let (len, sum) = p.cut_line;
+        let again = if len != 0 && data.get(..len).is_some_and(|d| byte_sum(d) == sum) { len } else { 0 };
         for (at, &raw) in data.iter().enumerate() {
             let mut b = raw;
             // 1. ICRNL: CR -> NL on input.
@@ -747,11 +754,9 @@ impl Ptys {
                 consumed = at + 1;
             }
         }
-        p.cut_line = if p.tio & TIO_ICANON != 0 {
-            data.len() - consumed
-        } else {
-            again.saturating_sub(consumed)
-        };
+        let left = if p.tio & TIO_ICANON != 0 { data.len() } else { again.max(consumed) };
+        let refused = &data[consumed..left];
+        p.cut_line = if refused.contains(&CH_EOF) { (refused.len(), byte_sum(refused)) } else { (0, 0) };
         consumed
     }
 
@@ -2640,8 +2645,31 @@ fn selftest_input_end(ptys: &mut Ptys, n: u32) -> Result<(), &'static str> {
     if !typed(ptys, b"\n\x04k\x04") || read(ptys, 16).as_deref() != Some(b"\nk\x04") {
         return Err("eof-held-outlived-line-mode");
     }
-    if !typed(ptys, &[CH_EOF]) || read(ptys, 16).as_deref() != Some(&[CH_EOF][..]) {
+    if !typed(ptys, b"\n\x04") || read(ptys, 16).as_deref() != Some(b"\n\x04") {
         return Err("eof-held-eats-the-next");
+    }
+    // A writer that has dropped what was refused sends other bytes: its ^D is a key.
+    if !typed(ptys, &fill) || !typed(ptys, b".") || ptys.ctl_apply(n, b"+icanon").is_err() {
+        return Err("eof-dropped-fill");
+    }
+    if ptys.master_write(n, b"\n\x04") != 0 || ptys.ctl_apply(n, b"-icanon").is_err() {
+        return Err("eof-dropped-not-refused");
+    }
+    if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {
+        return Err("eof-dropped-drain");
+    }
+    if !typed(ptys, b"l\x04") || read(ptys, 16).as_deref() != Some(b"l\x04") {
+        return Err("eof-dropped-eats-a-key");
+    }
+    // One that raw mode refused is a key when it is offered again.
+    if !typed(ptys, &fill) || !typed(ptys, b".") || ptys.master_write(n, &[CH_EOF]) != 0 {
+        return Err("eof-raw-not-refused");
+    }
+    if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {
+        return Err("eof-raw-drain");
+    }
+    if !typed(ptys, &[CH_EOF]) || read(ptys, 16).as_deref() != Some(&[CH_EOF][..]) {
+        return Err("eof-raw-refused-is-gone");
     }
     if ptys.ctl_apply(n, b"+icanon").is_err() {
         return Err("eof-held-restore");

@@ -631,9 +631,12 @@ erase is: not a drop, and not counted. What it says is about a line-mode reader'
 input, and there is none any more.
 
 The rule follows the key and not the ring. A ^D that a full ring kept out was typed in
-line mode too: the console marks it as it goes to the serial side queue, and ptyfs counts
-how much of a write a line mode left with its writer, who offers it again. Taken in line
-mode such a ^D is an end; taken raw it is gone. One typed in raw mode carries no mark: like
+line mode too. The console marks it as it goes to the serial side queue. A ^D that came
+in a write waits with its writer, a terminal's window or the console's renderer, who
+offers what was refused again: ptyfs and the console's feed keep the length and a sum of
+what a line mode refused, and a write that begins with those bytes is that offer. A writer
+may instead have dropped them (`ptyhost` and `kaua-term` do, after 200 tries), and what it
+sends then is new. Taken in line mode such a ^D is an end; taken raw it is gone. One typed in raw mode carries no mark: like
 the text around it, it is what the mode that takes it makes of it. And a trusted episode
 that its authority leaves in a line mode takes all that nobody has read with it, whichever
 mode it began in: the marks, the lines, the unfinished line, and what waits in the side

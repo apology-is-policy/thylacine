@@ -223,6 +223,11 @@ struct cons_input {
     u32         side_head;
     u32         side_count;
 
+    // What a line mode refused of the feed's last write, if a ^D is among it: so many
+    // bytes, with this sum (cons_feed_keep).
+    u32         feed_kept;
+    u64         feed_kept_sum;
+
     // #95: set by any drop site, drained by console_mgr, which emits ONE loud
     // line in process context (the intr/sak/pollwake deferred-relay pattern --
     // the drop sites run in IRQ context under this lock and must not do the
@@ -1504,8 +1509,9 @@ static bool cons_rx_take_locked(u8 byte, bool is_break, u32 marks,
 // `feed`: the byte comes from the renderer's feed, which an open episode
 // refuses. Asked under the lock BEGIN discards the ring under, so a byte that
 // passed cons_feed_write's lockless check while BEGIN ran is not the first
-// byte the trusted reader sees.
-static bool cons_rx_accept(u8 byte, bool is_break, bool feed) {
+// byte the trusted reader sees. `marks` as for cons_rx_take_locked. A refusal says in
+// `*line_mode` whether it was a line mode's.
+static bool cons_rx_accept(u8 byte, bool is_break, bool feed, u32 marks, bool *line_mode) {
     struct cons_rx_fx fx;
     cons_rx_fx_init(&fx);
     irq_state_t s = spin_lock_irqsave(&g_cons.lock);
@@ -1513,14 +1519,16 @@ static bool cons_rx_accept(u8 byte, bool is_break, bool feed) {
         spin_unlock_irqrestore(&g_cons.lock, s);
         return false;
     }
-    bool accepted = cons_rx_take_locked(byte, is_break, 0u, &fx);
+    bool accepted = cons_rx_take_locked(byte, is_break, marks, &fx);
+    if (!accepted) *line_mode = (cons_termios_load() & CONS_ICANON) != 0u;
     spin_unlock_irqrestore(&g_cons.lock, s);
     cons_rx_fx_release(&fx);
     return accepted;
 }
 
 bool cons_rx_input(u8 byte, bool is_break) {
-    return cons_rx_accept(byte, is_break, /*feed=*/false);
+    bool line_mode;
+    return cons_rx_accept(byte, is_break, /*feed=*/false, 0u, &line_mode);
 }
 
 // The ISIG arm for a Ctrl-C a feed holds behind a refused terminator (see
@@ -2828,6 +2836,32 @@ short cons_drain_poll(short events, struct poll_waiter *pw) {
     return revents;
 }
 
+// A ^D that a line mode refused goes with that mode, as one that waits in the side
+// queue does (CONS_SIDE_END). It waits with the renderer, which offers what was refused
+// again, first: so a write that begins with those bytes is that offer. A renderer that
+// has dropped them sends others, and its next ^D is the key it is.
+static u64 cons_feed_sum(const u8 *b, u32 n) {
+    u64 sum = 0xcbf29ce484222325ull;                 // FNV-1a
+    for (u32 i = 0; i < n; i++) sum = (sum ^ b[i]) * 0x100000001b3ull;
+    return sum;
+}
+static u32 cons_feed_again(const u8 *b, long n) {
+    irq_state_t s = spin_lock_irqsave(&g_cons.lock);
+    u32 kept = g_cons.feed_kept;
+    u64 sum  = g_cons.feed_kept_sum;
+    spin_unlock_irqrestore(&g_cons.lock, s);
+    return kept != 0u && (long)kept <= n && cons_feed_sum(b, kept) == sum ? kept : 0u;
+}
+static void cons_feed_keep(const u8 *b, u32 n) {
+    bool end = false;
+    for (u32 i = 0; i < n && !end; i++) end = b[i] == CONS_EOF;
+    u64 sum = end ? cons_feed_sum(b, n) : 0u;
+    irq_state_t s = spin_lock_irqsave(&g_cons.lock);
+    g_cons.feed_kept     = end ? n : 0u;
+    g_cons.feed_kept_sum = sum;
+    spin_unlock_irqrestore(&g_cons.lock, s);
+}
+
 // The feed: the renderer's decoded keyboard bytes enter the EXISTING LS-8 line
 // discipline EXACTLY as UART RX bytes do -- cooking, ECHO (whose emit lands in
 // BOTH the UART and the drain -- the renderer paints its own echo), ISIG (a
@@ -2876,16 +2910,22 @@ long cons_feed_write(const void *buf, long n) {
     if (!buf || n < 0) return -1;
     if (cons_episode_active_load()) return -1;
     const u8 *bytes = (const u8 *)buf;
+    const long again = (long)cons_feed_again(bytes, n);
+    bool line_mode = false;
     long i = 0;
     for (; i < n; i++) {
         if (cons_episode_active_load()) break;
         cons_test_window();
-        if (cons_rx_accept(bytes[i], /*is_break=*/false, /*feed=*/true)) continue;
+        u32 marks = i < again && bytes[i] == CONS_EOF ? CONS_SIDE_END : 0u;
+        if (cons_rx_accept(bytes[i], /*is_break=*/false, /*feed=*/true, marks, &line_mode)) continue;
         long at = i + 1;
         while (at < n && bytes[at] != 0x03u) at++;
         if (at == n || !cons_feed_intr_past_refusal()) break;
         i = at;
+        line_mode = false;
     }
+    long left = i == n ? 0 : line_mode ? n - i : again > i ? again - i : 0;
+    cons_feed_keep(bytes + i, (u32)left);
     return i;
 }
 

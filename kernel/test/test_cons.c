@@ -1079,6 +1079,55 @@ void test_cons_feed_write_short_on_full(void) {
     cons_settle_mgr();
 }
 
+// A ^D that a line mode refused of the renderer's feed goes with that mode, for the renderer
+// offers it again and the next reader is a shell's raw prompt. In line mode it is an end then, and
+// one from a renderer that has dropped what was refused, or that was refused raw, is a key.
+static long feed_refused_then(const u8 *held, long n, u32 refusing, u32 taking) {
+    static u8 sink[1024];
+    cons_test_reset();
+    while (cons_rx_input((u8)'.', false)) { }
+    cons_test_set_termios(refusing);
+    long took = cons_feed_write(held, n);
+    cons_test_set_termios(taking);
+    (void)cons_try_drain(sink, (long)sizeof(sink));
+    return took;
+}
+void test_cons_eof_refused_of_the_feed(void) {
+    static const u8 held[] = { '\n', CONS_EOF }, more[] = { '\n', CONS_EOF, 'k', CONS_EOF };
+    static const u8 other[] = { 'l', CONS_EOF }, key[] = { CONS_EOF };
+    static u8 raw[8], alone[8], line[8], old[8], twice[8];
+    sched();
+    long refused = feed_refused_then(held, 2, CONS_ICANON, 0u);
+    long more_n  = cons_feed_write(more, 4);
+    long raw_n   = cons_try_drain(raw, (long)sizeof(raw));
+    long next_n  = cons_feed_write(held, 2);
+    long twice_n = cons_try_drain(twice, (long)sizeof(twice));
+
+    refused += feed_refused_then(held, 2, CONS_ICANON, 0u);
+    long key_n   = cons_feed_write(other, 2);
+    long alone_n = cons_try_drain(alone, (long)sizeof(alone));
+
+    refused += feed_refused_then(held, 2, CONS_ICANON, CONS_ICANON);
+    long same_n  = cons_feed_write(held, 2);
+    long line_n  = cons_try_drain(line, (long)sizeof(line));
+    long end_n   = cons_try_drain(line + 4, 4);
+
+    refused += feed_refused_then(key, 1, 0u, 0u);
+    long old_n   = cons_feed_write(key, 1);
+    long was_n   = cons_try_drain(old, (long)sizeof(old));
+    cons_settle_mgr();
+
+    TEST_EXPECT_EQ(refused, 0L, "premise: a full ring takes none of it, four times");
+    TEST_EXPECT_EQ(more_n, 4L, "offered again to a raw mode, with more behind it, it is taken");
+    TEST_EXPECT_EQ(raw_n, 3L, "but the ^D that the line mode refused is gone");
+    TEST_ASSERT(raw[0] == '\n' && raw[1] == 'k' && raw[2] == CONS_EOF, "and the one behind it is a key");
+    TEST_ASSERT(next_n == 2L && twice_n == 2L && twice[1] == CONS_EOF, "as the next is, in the same write once more");
+    TEST_ASSERT(key_n == 2L && alone_n == 2L && alone[1] == CONS_EOF, "a renderer that dropped the rest sends a key");
+    TEST_ASSERT(same_n == 2L && line_n == 1L && line[0] == '\n', "in line mode the line is a line");
+    TEST_EXPECT_EQ(end_n, 0L, "and the ^D ends the input");
+    TEST_ASSERT(old_n == 1L && was_n == 1L && old[0] == CONS_EOF, "one that raw mode refused is a key");
+}
+
 // #129's rule for a lone Ctrl-C holds for one behind a refused terminator in one
 // write: it is not held up, and it takes the line with it. A raw one waits its turn.
 void test_cons_feed_intr_behind_refused_line(void) {
