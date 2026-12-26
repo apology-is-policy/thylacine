@@ -1,0 +1,21 @@
+# THROWAWAY: not to land.
+name: netd-faults
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  faults:
+    name: ${{ matrix.g.name }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        g: [{"set": "netd", "lane": "0/9", "name": "netd-0"}, {"set": "netd", "lane": "1/9", "name": "netd-1"}, {"set": "netd", "lane": "2/9", "name": "netd-2"}, {"set": "netd", "lane": "3/9", "name": "netd-3"}, {"set": "netd", "lane": "4/9", "name": "netd-4"}, {"set": "netd", "lane": "5/9", "name": "netd-5"}, {"set": "netd", "lane": "6/9", "name": "netd-6"}, {"set": "netd", "lane": "7/9", "name": "netd-7"}, {"set": "netd", "lane": "8/9", "name": "netd-8"}, {"set": "dgram", "lane": "0/2", "name": "dgram-0"}, {"set": "dgram", "lane": "1/2", "name": "dgram-1"}]
+    steps:
+      - uses: actions/checkout@v4
+      - name: run
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --no-self-update > /dev/null 2>&1; rustup default 1.97.1 > /dev/null 2>&1; rustc --version; nproc
+          set +e; date -u; python3 -u tools/test-netd-faults.py ${{ matrix.g.set }} "$RUNNER_TEMP/w" --lane ${{ matrix.g.lane }} 2>&1; r=$?; date -u; echo "rc $r"; exit $r
