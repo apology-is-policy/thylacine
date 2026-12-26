@@ -22,6 +22,19 @@ needed the operator.
 
 
 ---
+## 2026-12-26 -- aux: a query the Mac could not answer, and waits that slept past their hour
+
+Three small defects, none of them seen by a person, and a test of mine that was red. They wait together because each needed the Mac for a few minutes.
+
+- **A query of primitives cost a program its context** (`--gl`). The first plan said that the extension for tessellation brings the query to OpenGL ES; the registry (gl.xml) says that it does not. The counting was compared with desktop OpenGL over 6000 random draws. My guess at why 151 of them differed was half wrong: macOS counts a line for a loop of one vertex, and nothing else differs. Review YY then measured the cost: 40 draws of 12 indices from 64 MB took 263 ms, because ANGLE threw away its converted indices at every unmap. ANGLE patch 0003 brings that to 2.4 ms.
+- **A C program's wait until a time of day** could be up to an hour late after the Mac had slept. It looks once a minute now (Pouch 0091). YY found the other direction, which was older than the patch: with the clock set back during the last chunk, the wait ended before its time by as much. I had tested the step back only under a sleep, where it was right.
+- **A Go program with nothing but a timer more than an hour away kept a CPU busy.** YY had left open how Go waits, and reading it for the clock showed this instead: `futexsleep` hands the kernel any time, and the kernel refuses more than an hour at once. In a guest go-exec used 1.0004 s of processor time in 1.0010 s before the fork's commit, and 0.0001 s after it.
+- **Two cases of `test-warp-image-gate` had been red on main** since I made an image for people one word (`--config people`): the harness's sentence changed and the test kept the old one. No build runs that test. All the host tests of `tools/`, run over this landing for another reason, found it.
+
+One image carried these and the next landing, so that the Mac was baked for once: ls-ci, pty-observer, go-sleeps and ls-clock-still passed on it, with 3293 of 3293 kernel tests (21 of them the next landing's). In ls-clock-still the Mac's guest stood still for 65 s, and its clock was right again as it went on.
+
+Not covered: no program in a guest has asked the query of primitives, and a timed wait of the C library across a step has only its host test.
+
 ## 2026-12-26 (corona, 13:41Z-16:35Z): the session images, twenty boots, and two more tests that were wrong
 
 Branch corona/relief, image bcfebe1e9, tip b4d9bcdc7. Opus 5.6. The commits after the image change tests, one boot limit and texts. The programs of the session images are the gate image's byte for byte: put into its archive, their `ut` gives the gate image's hash again, and only the system disk's keys and version are new with each bake.

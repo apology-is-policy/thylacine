@@ -119,7 +119,7 @@ Programs in the guest can lock files in a shared folder, and their locks exclude
 
 The guest's clock starts with the Mac's time. While the Mac sleeps, or the machine is stopped, the guest's clock can fall behind. The kernel compares it with the machine's clock chip, which tells the Mac's time, once a minute, and moves it by what the two have come apart. After a sleep that is forward by the time that was missed. When the Mac's own clock was set back, it is back by as much.
 
-A program that waits for a number of seconds waits for the rest of them, whatever the clock does. Most programs that wait for a time of day do the same: they work out the seconds when the wait begins. A program can also give the system the time itself. A Linux program that does so is woken when that time has passed, and a ported C program looks at the clock again within an hour.
+A program that waits for a number of seconds waits for the rest of them, whatever the clock does. Most programs that wait for a time of day do the same: they work out the seconds when the wait begins. A program can also give the system the time itself. A Linux program that does so is woken when that time has passed, and a ported C program looks at the clock again within a minute.
 
 A clock that was set by hand or from the network keeps its difference to the Mac's.
 

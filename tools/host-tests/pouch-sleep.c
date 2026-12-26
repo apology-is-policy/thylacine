@@ -115,6 +115,15 @@ int main(void) {
  CASE("time-of-day-interrupted", sleeps(CLOCK_REALTIME, TIMER_ABSTIME, 1766700000 + 5000 + 600, 0) == EINTR && rem.tv_sec == -7);
  reset(); PLAN(3, 0, 0, -EINTR);
  CASE("time-of-day-for-ever", sleeps(CLOCK_REALTIME, TIMER_ABSTIME, LONG_MAX, 0) == EINTR && waits == 4);
+ /* The machine stands still for 500 s, and the kernel steps the clock by that: ten seconds into a wait of 600. */
+ reset(); PLAN(0, 10 * NS, 500 * NS, 0);
+ CASE("time-of-day-steps-within-a-chunk", sleeps(CLOCK_REALTIME, TIMER_ABSTIME, 1766700000 + 5000 + 600, 0) == 0 && lasted(100 * NS - 123));
+ reset(); PLAN(1, -1, 500 * NS, 0);
+ CASE("time-of-day-after-a-stop", sleeps(CLOCK_REALTIME, TIMER_ABSTIME, 1766700000 + 5000 + 600, 0) == 0 && gone() <= 120 * NS && waits == 2);
+ reset(); PLAN(0, -1, -500 * NS, 0);
+ CASE("time-of-day-set-back", sleeps(CLOCK_REALTIME, TIMER_ABSTIME, 1766700000 + 5000 + 600, 0) == 0 && lasted(1100 * NS - 123) && waits == 19);
+ reset(); CASE("long-interval-is-not-cut", sleeps(CLOCK_REALTIME, 0, 2400, 0) == 0 && lasted(2400 * NS) && waits == 1
+  && sleeps(CLOCK_MONOTONIC, TIMER_ABSTIME, counter / NS + 2400, 0) == 0 && waits == 2);
  reset(); CASE("time-of-day-past", sleeps(CLOCK_REALTIME, TIMER_ABSTIME, 1, 0) == 0 && waits == 0);
  reset(); CASE("refused", sleeps(CLOCK_REALTIME, 0, -1, 0) == EINVAL && sleeps(CLOCK_REALTIME, TIMER_ABSTIME, LONG_MIN, 0) == EINVAL
   && sleeps(CLOCK_MONOTONIC, 0, 0, -1) == EINVAL && sleeps(CLOCK_MONOTONIC, 0, 0, NS) == EINVAL
@@ -127,6 +136,24 @@ int main(void) {
  reset(); CASE("wait-past", waits_until(CLOCK_MONOTONIC, t0 - NS, &word) == ETIMEDOUT && waits == 0);
  reset(); PLAN(0, NS, 0, -EINTR);
  { struct timespec at = { (time_t)(t0 / NS + 7200), 0 }; CASE("wait-interrupted", __timedwait(&word, 0, CLOCK_MONOTONIC, &at, 1) == EINTR && gone() == NS); }
+ long long wall0 = 1766700000 * NS + 5000 * NS + 123;
+ reset(); CASE("wall-wait-short", waits_until(CLOCK_REALTIME, wall0 + 59 * NS, &word) == ETIMEDOUT && lasted(59 * NS) && waits == 1);
+ reset(); CASE("wall-wait-long", waits_until(CLOCK_REALTIME, wall0 + 3000 * NS + 5, &word) == ETIMEDOUT && gone() >= 3000 * NS + 5 && gone() < 3000 * NS + 5000 && waits == 51);
+ reset(); PLAN(1, -1, 500 * NS, 0);
+ CASE("wall-wait-after-a-stop", waits_until(CLOCK_REALTIME, wall0 + 600 * NS, &word) == ETIMEDOUT && gone() <= 120 * NS && waits == 2);
+ /* The clock is set back while the last chunk runs: the wait goes on until the clock shows its time. */
+ reset(); PLAN(0, -1, -500 * NS, 0);
+ CASE("wall-wait-set-back", waits_until(CLOCK_REALTIME, wall0 + 30 * NS, &word) == ETIMEDOUT && lasted(530 * NS) && waits == 10);
+ reset(); PLAN(2, -1, -HOUR, 0);
+ CASE("wall-wait-set-back-late", waits_until(CLOCK_REALTIME, wall0 + 150 * NS, &word) == ETIMEDOUT && lasted(HOUR + 150 * NS) && waits == 63);
+ reset(); PLAN(0, -1, -NS / 4, 0);
+ CASE("wall-wait-set-back-a-little", waits_until(CLOCK_REALTIME, wall0 + 30 * NS + NS / 2, &word) == ETIMEDOUT && lasted(30 * NS + 3 * NS / 4) && waits == 2);
+ reset(); CASE("wait-before-the-epoch", waits_until(CLOCK_REALTIME, LONG_MIN / NS * NS, &word) == ETIMEDOUT && waits == 0
+  && __timedwait(&word, 0, CLOCK_REALTIME, &(struct timespec){ LONG_MIN, 0 }, 1) == ETIMEDOUT
+  && __timedwait(&word, 0, CLOCK_MONOTONIC, &(struct timespec){ LONG_MIN, 0 }, 1) == ETIMEDOUT && waits == 0);
+ reset(); PLAN(0, NS, 0, -EINTR);
+ { struct timespec at = { (time_t)(wall0 / NS + 7200), 0 }; CASE("wall-wait-interrupted", __timedwait(&word, 0, CLOCK_REALTIME, &at, 1) == EINTR && gone() == NS); }
+ reset(); CASE("long-wait-is-not-cut", waits_until(CLOCK_MONOTONIC, t0 + 2400 * NS, &word) == ETIMEDOUT && lasted(2400 * NS) && waits == 1);
  reset(); CASE("wait-without-end", __timedwait(&word, 0, CLOCK_MONOTONIC, 0, 1) == 0 && last_us == -1);
  reset(); word = 1; CASE("wait-word-changed", waits_until(CLOCK_MONOTONIC, t0 + 2 * HOUR, &word) == 0 && waits == 1 && gone() == 0);
  return failures ? 1 : 0;
