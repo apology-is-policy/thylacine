@@ -132,6 +132,9 @@ const LINE_MAX: usize = RING_CAP - 1;
 // A flush goes whole or not at all, so a line longer than the ring holds could never go.
 const _: () = assert!(LINE_MAX < RING_CAP);
 
+/// The entry of `m2s` that is no byte: the input ends here.
+const INPUT_END: u16 = 0x100;
+
 /// The cooked signal classes collected per master write, as a 3-bit SET
 /// (bit `class-1`: INT->b0, QUIT->b1, TSTP->b2). A set, not an array: it
 /// dedups repeats on collect (the kernel note-bit delivery dedups anyway)
@@ -151,6 +154,8 @@ fn sig_class_bit(class: u64) -> u8 {
 const CH_INTR: u8 = 0x03; // Ctrl-C  -> TTY_SIG_INT
 const CH_QUIT: u8 = 0x1c; // Ctrl-\  -> TTY_SIG_QUIT
 const CH_SUSP: u8 = 0x1a; // Ctrl-Z  -> TTY_SIG_TSTP
+/// VEOF. In line mode it ends a read and is no byte; raw, it is a key (PTY-DESIGN 5).
+const CH_EOF: u8 = 0x04;
 const CH_BS: u8 = 0x08;
 const CH_DEL: u8 = 0x7f;
 const CH_NL: u8 = 0x0a;
@@ -351,7 +356,9 @@ struct Pts {
     /// The kernel pts id from SYS_PTY_REGISTER(MINT). 0 = not registered (the
     /// in-server selftest mints a local pts with no kernel entry).
     pts_id: i64,
-    m2s: VecDeque<u8>, // master -> slave (the child reads)
+    /// master -> slave (the child reads): bytes, and `INPUT_END` where a ^D ended the
+    /// line. Only line mode has those (`leave_line_mode`).
+    m2s: VecDeque<u16>,
     s2m: VecDeque<u8>, // slave -> master (the emulator reads)
     /// Bound fids naming this pts (master or slave). The slot frees when this hits
     /// 0 (the only free path).
@@ -560,6 +567,18 @@ impl Ptys {
         k
     }
 
+    /// The pending line and its end into m2s, whole or not at all.
+    fn commit_line(p: &mut Pts, end: u16) -> bool {
+        if RING_CAP.saturating_sub(p.m2s.len()) < p.line_len + 1 {
+            return false;
+        }
+        let line = &p.line[..p.line_len];
+        p.m2s.extend(line.iter().map(|&b| u16::from(b)));
+        p.m2s.push_back(end);
+        p.line_len = 0;
+        true
+    }
+
     /// Whether a byte of a canonical line echoes as ^X (N_TTY's ECHOCTL). Written
     /// raw, an arrow key would move the cursor and Alt-] would leave a terminal
     /// emulator in an OSC.
@@ -608,13 +627,14 @@ impl Ptys {
     /// keystrokes) -- the kernel cons_rx_input algorithm per-pts, in the LS-8
     /// order: ICRNL first -> ISIG (collect the class + CONSUME the byte: never
     /// enqueued, never echoed -- pty.tla CookSignal / SignalXorByte) -> ICANON
-    /// (erase / line assembly / NL flush, the line INCLUDING its newline) ->
+    /// (erase / line assembly / NL flush, the line INCLUDING its newline / ^D
+    /// flush, the line alone) ->
     /// raw (pty.tla CookData). Echo goes toward the master via echo().
     ///
     /// Returns the count of input bytes CONSUMED (the Rwrite count). An assembled
     /// byte past LINE_MAX drops un-echoed (tty input overrun, the cons contract).
     /// Otherwise a full m2s stops consumption and returns the short count, and
-    /// the writer re-offers: raw at the byte, cooked at the newline of a line
+    /// the writer re-offers: raw at the byte, cooked at the newline or ^D of a line
     /// that does not fit whole (the console's #129 rule). Only a signal byte
     /// reads past a held byte: it must not wait on a reader that may never come,
     /// and it discards what was typed before it and not yet delivered, as it
@@ -677,23 +697,22 @@ impl Ptys {
                         };
                         Ptys::echo_unit(p, erase);
                     }
-                } else if b == CH_NL {
-                    // NL: the line INCLUDING its newline flushes to the slave;
-                    // echo the NL (ONLCR-aware). A flush that does not fit is
-                    // refused and changes nothing, so the line stays assembled,
-                    // and what the screen shows is still what the reader will
-                    // get. A short flush lost the tail and the newline, and the
-                    // head ran on into the next line, which the echo had shown
-                    // apart from it.
-                    let len = p.line_len;
-                    if RING_CAP.saturating_sub(p.m2s.len()) < len + 1 {
+                } else if b == CH_NL || b == CH_EOF {
+                    // The line flushes to the slave: with its newline, which is
+                    // echoed (ONLCR-aware), or up to a ^D, which is not. A flush
+                    // that does not fit is refused and changes nothing, so the
+                    // line stays assembled, and what the screen shows is still
+                    // what the reader will get. A short flush lost the tail and
+                    // the newline, and the head ran on into the next line, which
+                    // the echo had shown apart from it.
+                    let end = if b == CH_NL { u16::from(b) } else { INPUT_END };
+                    if !Ptys::commit_line(p, end) {
                         held = true;
                         continue;
                     }
-                    let _ = Ptys::ring_push(&mut p.m2s, &p.line[..len]);
-                    let _ = Ptys::ring_push(&mut p.m2s, &[CH_NL]);
-                    p.line_len = 0;
-                    Ptys::echo(p, CH_NL);
+                    if b == CH_NL {
+                        Ptys::echo(p, b);
+                    }
                 } else if p.line_len < LINE_MAX {
                     p.line[p.line_len] = b;
                     p.line_len += 1;
@@ -711,9 +730,10 @@ impl Ptys {
                 //    it waits its turn: there is no assembly for it to discard,
                 //    and counting past this byte would leave a hole in the stream
                 //    the reader cannot see (pty.tla's CookData + SignalXorByte).
-                if Ptys::ring_push(&mut p.m2s, &[b]) == 0 {
+                if p.m2s.len() >= RING_CAP {
                     break;
                 }
+                p.m2s.push_back(u16::from(b));
                 Ptys::echo(p, b);
                 consumed = at + 1;
             }
@@ -796,11 +816,20 @@ impl Ptys {
         if len == 0 {
             return;
         }
-        let took = Ptys::ring_push(&mut p.m2s, &p.line[..len]);
+        let took = len.min(RING_CAP.saturating_sub(p.m2s.len()));
+        p.m2s.extend(p.line[..took].iter().map(|&b| u16::from(b)));
         if took < len {
             note_drop(&mut p.drop_modeflush, (len - took) as u32, "mode-change flush (m2s full)");
         }
         p.line_len = 0;
+    }
+
+    /// ICANON is cleared. An end of input that nobody has read goes with line mode:
+    /// the raw reader is a shell's prompt, and there ^D is the key that ends the
+    /// session (PTY-DESIGN "The mark goes with line mode").
+    fn leave_line_mode(p: &mut Pts) {
+        p.m2s.retain(|&e| e != INPUT_END);
+        Ptys::deliver_partial_line(p);
     }
 
     /// Set the per-pts termios word (the 2c ctl surface + the selftest). A
@@ -812,7 +841,7 @@ impl Ptys {
             let was_canon = p.tio & TIO_ICANON != 0;
             p.tio = tio;
             if was_canon && tio & TIO_ICANON == 0 {
-                Ptys::deliver_partial_line(p);
+                Ptys::leave_line_mode(p);
             }
         }
     }
@@ -935,28 +964,44 @@ impl Ptys {
         // (TCSAFLUSH) -- and lost the head of every type-ahead line that landed
         // between a foreground job's last output and ut's PROMPT-mode re-arm.
         if was_canon && p.tio & TIO_ICANON == 0 {
-            Ptys::deliver_partial_line(p);
+            Ptys::leave_line_mode(p);
         }
         Ok(winch)
     }
 
     /// Drain up to buf.len() bytes toward the slave (from m2s). A canonical read
     /// ends at its line, so a reader that takes one line leaves the next for
-    /// whoever reads after it. Empty + master closed -> Eof; empty + master open
-    /// -> WouldBlock.
+    /// whoever reads after it. An `INPUT_END` is taken with what stands before it,
+    /// also when that has filled `buf`, and alone it is Data(0). Empty + master
+    /// closed -> Eof; empty + master open -> WouldBlock.
     fn slave_read(&mut self, n: u32, buf: &mut [u8]) -> RecvOutcome {
-        match self.slot_mut(n) {
-            Some(p) => {
-                let line = if p.tio & TIO_ICANON != 0 {
-                    p.m2s.iter().position(|&b| b == CH_NL).map(|at| at + 1)
-                } else {
-                    None
-                };
-                let want = line.map_or(buf.len(), |line| line.min(buf.len()));
-                Ptys::ring_drain(&mut p.m2s, &mut buf[..want], p.n_master)
-            }
-            None => RecvOutcome::Eof,
+        let p = match self.slot_mut(n) {
+            Some(p) => p,
+            None => return RecvOutcome::Eof,
+        };
+        if p.m2s.is_empty() {
+            return if p.n_master == 0 {
+                RecvOutcome::Eof
+            } else {
+                RecvOutcome::WouldBlock
+            };
         }
+        let line = p.tio & TIO_ICANON != 0;
+        let mut k = 0usize;
+        while let Some(&entry) = p.m2s.front() {
+            let byte = u8::try_from(entry).ok();
+            if byte.is_some() && k == buf.len() {
+                break;
+            }
+            p.m2s.pop_front();
+            let Some(b) = byte else { break };
+            buf[k] = b;
+            k += 1;
+            if line && b == CH_NL {
+                break;
+            }
+        }
+        RecvOutcome::Data(k)
     }
 
     /// Drain up to buf.len() bytes toward the master (from s2m). Empty + slave
@@ -982,12 +1027,13 @@ impl Ptys {
     fn read_ready(&self, n: u32, master: bool) -> bool {
         match self.slot(n) {
             Some(p) => {
-                let (ring, other_open) = if master {
-                    (&p.s2m, if p.slave_opened_once { p.n_slave } else { 1 })
+                let (empty, other_open) = if master {
+                    let slaves = if p.slave_opened_once { p.n_slave } else { 1 };
+                    (p.s2m.is_empty(), slaves)
                 } else {
-                    (&p.m2s, p.n_master)
+                    (p.m2s.is_empty(), p.n_master)
                 };
-                !ring.is_empty() || other_open == 0
+                !empty || other_open == 0
             }
             None => true, // slot gone -> the drain returns Eof; deliver it
         }
@@ -2487,6 +2533,89 @@ fn selftest_gone_master() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// ^D in line mode (PTY-DESIGN 5): a read ends there without it, and on an empty line
+/// reads nothing, once; unread, it goes with line mode; raw, it is a key. `n` is
+/// canonical with echo, a master open and nothing pending, and is left so.
+fn selftest_input_end(ptys: &mut Ptys, n: u32) -> Result<(), &'static str> {
+    let mut buf = [0u8; 16];
+    let mut read = |ptys: &mut Ptys, len: usize| match ptys.slave_read(n, &mut buf[..len]) {
+        RecvOutcome::Data(k) => Some(buf[..k].to_vec()),
+        _ => None,
+    };
+    let typed = |ptys: &mut Ptys, keys: &[u8]| ptys.master_write(n, keys) == keys.len();
+
+    if !typed(ptys, &[CH_EOF]) || ptys.ready_revents(n, POLLIN) != POLLIN {
+        return Err("eof-alone-unready");
+    }
+    if read(ptys, 16).as_deref() != Some(b"") || read(ptys, 16).is_some() {
+        return Err("eof-alone-not-once");
+    }
+    if !typed(ptys, b"ab\x04c\n") || read(ptys, 16).as_deref() != Some(b"ab") {
+        return Err("eof-after-text");
+    }
+    if read(ptys, 16).as_deref() != Some(b"c\n") {
+        return Err("eof-next-line");
+    }
+    // A buffer as long as the text: the end goes with it, and nobody meets it later.
+    if !typed(ptys, b"ab\x04") || read(ptys, 2).as_deref() != Some(b"ab") {
+        return Err("eof-exact");
+    }
+    if read(ptys, 2).is_some() {
+        return Err("eof-exact-left-an-end");
+    }
+    if !typed(ptys, b"abc\x04") || read(ptys, 2).as_deref() != Some(b"ab") {
+        return Err("eof-short-read");
+    }
+    if read(ptys, 2).as_deref() != Some(b"c") || read(ptys, 2).is_some() {
+        return Err("eof-short-rest");
+    }
+    let mut echo = [0u8; 16];
+    match ptys.master_read(n, &mut echo) {
+        RecvOutcome::Data(10) if &echo[..10] == b"abc\r\nababc" => {}
+        _ => return Err("eof-echoed"),
+    }
+
+    // Unread ends go with line mode; the text stays, and a raw ^D is a key.
+    if !typed(ptys, b"x\n\x04ab\x04\x04cd") || ptys.ctl_apply(n, b"-icanon -echo").is_err() {
+        return Err("eof-flip");
+    }
+    if read(ptys, 16).as_deref() != Some(b"x\nabcd") || read(ptys, 16).is_some() {
+        return Err("eof-outlived-line-mode");
+    }
+    if !typed(ptys, &[CH_EOF]) || read(ptys, 16).as_deref() != Some(&[CH_EOF][..]) {
+        return Err("eof-raw-key");
+    }
+    if ptys.ctl_apply(n, b"+icanon").is_err() || !typed(ptys, &[CH_EOF]) {
+        return Err("eof-alone-flip");
+    }
+    if ptys.ctl_apply(n, b"-icanon").is_err() || ptys.ready_revents(n, POLLIN) != 0 {
+        return Err("eof-alone-outlived-line-mode");
+    }
+
+    // One that does not fit is refused with its line, as a newline is.
+    let fill = alloc::vec![b'.'; RING_CAP];
+    if !typed(ptys, &fill) || ptys.ctl_apply(n, b"+icanon").is_err() {
+        return Err("eof-fill");
+    }
+    if ptys.master_write(n, b"ab\x04") != 2 {
+        return Err("eof-not-refused");
+    }
+    let mut sink = alloc::vec![0u8; RING_CAP];
+    if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {
+        return Err("eof-drain");
+    }
+    if !typed(ptys, &[CH_EOF]) || read(ptys, 16).as_deref() != Some(b"ab") {
+        return Err("eof-refused-line");
+    }
+    if ptys.ctl_apply(n, b"+echo").is_err() {
+        return Err("eof-restore");
+    }
+    match ptys.master_read(n, &mut echo) {
+        RecvOutcome::Data(7) if &echo[..7] == b"x\r\nabcd" => Ok(()),
+        _ => Err("eof-echo-left"),
+    }
+}
+
 pub fn selftest() -> Result<(), &'static str> {
     selftest_fid_capacity()?;
     selftest_pending_capacity()?;
@@ -3238,6 +3367,8 @@ pub fn selftest() -> Result<(), &'static str> {
     if ptys.ctl_apply(n, b"+isig").is_err() {
         return Err("isigflush-restore");
     }
+
+    selftest_input_end(&mut ptys, n)?;
 
     // (f) The walk grammar: "<n>ctl" resolves while live; degenerate shapes do
     // not ("ctl" bare, a leading-zero prefix, a suffix mismatch).

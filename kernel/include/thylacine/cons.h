@@ -63,6 +63,10 @@ struct poll_waiter;   // <thylacine/poll.h> -- the cons_poll hook parameter
 // coincidence, not by construction.
 #define CONS_LINE_MAX     256u
 
+// VEOF: with CONS_ICANON set, Ctrl-D delivers the line typed so far without itself,
+// and on an empty line a read returns 0 (PTY-DESIGN 5). Raw, it is a key.
+#define CONS_EOF          0x04u
+
 // Feed one byte to the console input layer, refusable: the renderer's feed
 // and the kernel tests come through here; the PL011 drain uses cons_rx_receive
 // (below). Safe in IRQ context. `is_break` is
@@ -81,7 +85,7 @@ struct poll_waiter;   // <thylacine/poll.h> -- the cons_poll hook parameter
 // count; the serial side queue keeps it for cons_rx_receive.)
 //
 // Refusal is confined to the two arms that push ring bytes -- the raw/cbreak
-// byte and the canonical terminator's line_len + 1 flush. Everything that
+// byte and the canonical terminator's (or ^D's) line_len + 1 flush. Everything that
 // pushes nothing is ALWAYS accepted, which is load-bearing for two of them:
 // a BREAK (the A-4c-2 SAK) and a cooked Ctrl-C must never be blocked by a full
 // ring, or a wedged reader could suppress the I-27 trusted-path trigger and the
@@ -106,7 +110,7 @@ void cons_rx_receive(u8 byte, bool is_break);
 // `devdev`'s /dev/cons leaf (the namespace path) both call these, so the
 // single-reader busy-guard bounds the console to one reader across both doors.
 // cons_input_read: blocking RX-ring drain (death-interruptible; -1 on
-// bad-args/reader-busy; >= 1 on data). cons_output_write: forward each byte to
+// bad-args/reader-busy; >= 1 on data, 0 at a ^D). cons_output_write: forward each byte to
 // the UART -- n, or short on the #67 stalled-consumer drop or a death. Both
 // return -T_E_INTR when a caught note ends a wait before a byte moved (ARCH
 // 8.8.3; a Linux caller in a listed call only), and a write it ends later

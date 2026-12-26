@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -85,7 +85,9 @@ Input (a master write — the emulator's keystrokes), in order:
    overflow, so a distinct class can never be lost behind a same-class
    run — the G-3-era F2 fix.
 3. **ICANON** — erase pops the last unflushed byte and echoes `\b \b` per column;
-   NL flushes the line *including its newline*; anything else assembles.
+   NL flushes the line *including its newline*; `^D` flushes it without itself and
+   unechoed, and on an empty line the slave's read returns 0, once (PTY-DESIGN 5);
+   anything else assembles.
 4. **raw** — straight into `m2s`.
 
 Output (a slave write) is ONLCR only, and its expansion is pair-atomic:
@@ -112,7 +114,10 @@ continues": it delivers the pending canonical line to the slave
 as raw bytes (`deliver_partial_line`) rather than discarding it, because
 discarding it dropped the head of a type-ahead line between a job's last
 output and the shell's prompt-mode re-arm — "mode writes deliver, never
-discard". Every *other* flag write leaves the assembly alone.
+discard". Every *other* flag write leaves the assembly alone. The same write takes
+the ends of input that nobody has read out of `m2s` (`leave_line_mode`): the raw
+reader is a shell's prompt, where `^D` ends the session, and one typed at a job that
+does not read would log its user out.
 
 **pts bytes are never cached, and the fail-safe is a refusal.** ptyfs
 answers `Twalkgetattr` — and every T-message it does not implement — with
@@ -165,7 +170,8 @@ to polling fd 0, never fails the pts dance.
 ## Data structures
 
 `Pts`: the two `VecDeque` rings (`m2s`, `s2m`, 4 KiB each — the classic
-tty buffer size), the termios word, a 4095-byte ICANON assembly line, the
+tty buffer size; an entry of `m2s` is a byte or `INPUT_END`, which takes a place
+as a byte does), the termios word, a 4095-byte ICANON assembly line, the
 3-bit signal set, the winsize pair, the kernel `pts_id`, and **two
 distinct counts**:
 
@@ -356,7 +362,7 @@ The global FRAME coalescing that a compositor needs has no analogue here
   `FILE_RW`, and the fix (per-pts owner + `0600`) needs either
   per-session submounts or per-op principal forwarding, because the
   shared kernel mount arrives as SYSTEM.
-- **A cooked line goes whole or waits.** A newline whose line and terminator
+- **A cooked line goes whole or waits.** A newline or `^D` whose line and terminator
   do not both fit in `m2s` is refused: nothing moves, nothing echoes, the line
   stays assembled, and the write returns short, so the writer re-offers the
   newline (`kaua-term` and `ptyhost` wait out a count of 0 for 200 ms, then
@@ -451,7 +457,9 @@ order, transparency, no echo), the cooked battery (ICRNL+flush+ONLCR
 echo in one stroke, assembly-holds-until-NL, erase, erase-on-empty, the
 ISIG trio, the same-class-run overflow, ECHO-off no-leak, raw+ISIG,
 output ONLCR, line overflow), the ctl battery (render, atomic reject,
-winsize-changed-only, mixed apply, TCSAFLUSH, the walk grammar), the
+winsize-changed-only, mixed apply, TCSAFLUSH, the walk grammar), the end of input
+(`selftest_input_end`: alone, after text, at a buffer's exact length, unread at a
+mode write, raw, and refused by a full ring), the
 teardown tail (drain-then-EOF, the hup edge fires once, a slave close is
 not an edge, free-on-last-unref), and the gone master
 (`selftest_gone_master`, through the 9P dispatch: a write that is taken, two

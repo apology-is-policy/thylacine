@@ -1377,6 +1377,10 @@ void test_cons_stat_devno_full_width(void);      // devno-u64
 void test_cons_cook_line_overflow(void);         // LS-8b
 void test_cons_cook_mode_flip_delivers(void);    // PTY-DESIGN: mode writes deliver, never discard
 void test_cons_cook_isig_discards_pending_line(void); // PTY-DESIGN F5: an ISIG char discards the pending line
+void test_cons_eof_wakes_a_reader(void);
+void test_cons_eof_ends_a_read(void);
+void test_cons_eof_goes_with_line_mode(void);
+void test_cons_eof_refused_whole(void);
 void test_cons_cook_canonical_poll_edge(void);   // LS-8b audit F2a
 void test_cons_drain_tap_mirrors_output(void);       // G-4
 void test_cons_sys_puts_uses_shared_console_path(void);  // #76

@@ -60,6 +60,11 @@
 //   ttin   `cat &` reads the terminal from behind: `tty:ttin` stops it. `wait`
 //          ends at the stop with 149, 128 + SIGTTIN, and the next prompt says
 //          `Stopped (tty input)`. `fg` gives it the terminal: it reads a line.
+//   eof    `^D` in line mode (PTY-DESIGN 5): after text it hands the text to
+//          `cat`, on an empty line it ends cat's input, and cat ends with 0
+//          (EOFWAS-0; a `^C` gives 130). Then a `^D` at a job that reads
+//          nothing, and `^C`: it must not reach the prompt behind the job, where
+//          it is the key that ends the session (ALIVE).
 //   nested A shell inside a script. The one that leaves gives the terminal back
 //          to the script's group, whose next command reads it. Then the script is
 //          stopped under the shell: the outer shell has the terminal, the inner
@@ -637,8 +642,7 @@ fn cat_answers(d: &mut Driver, line: &[u8], leg: &str) -> bool {
     d.send(line, leg) && d.send(b"\r", leg) && d.read_until(m, line, 2, leg)
 }
 
-/// `^C` ends the `cat` in front, and ut has the terminal again. (A pts has no key for
-/// the end of input.)
+/// `^C` ends the `cat` in front, and ut has the terminal again.
 fn cat_ends(d: &mut Driver, shell_fg: i64, leg: &str) -> bool {
     let m = d.mark();
     d.send(&[0x03], leg)
@@ -1035,7 +1039,52 @@ fn run() -> i64 {
         return 18;
     }
 
-    // (h1d) A shell in a script: which group has the terminal after it.
+    // (h1d) The end of the input, read and unread.
+    leg("eof");
+    let m = d.mark();
+    if !d.send(b"cat; echo eofwas-^$status | tr a-z A-Z\r", "eof-spawn")
+        || !await_handoff(d.mfd, shell_fg, "eof")
+        || !cat_answers(&mut d, b"fifthline", "eof-fifth")
+    {
+        return 20;
+    }
+    let part = d.mark();
+    if !d.send(b"unfinished\x04", "eof-part")
+        || !d.read_until(part, b"unfinished", 2, "eof-part")
+        || !d.send(&[0x04], "eof-end")
+        || !d.read_until(m, b"EOFWAS-0", 1, "eof-end")
+    {
+        return 20;
+    }
+    let after = d.past(m, b"EOFWAS-0").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "eof-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "eof")
+    {
+        return 20;
+    }
+    let m = d.mark();
+    if !d.send(JOB_LINE, "eof-unread")
+        || !await_handoff(d.mfd, shell_fg, "eof-unread")
+        || !d.read_until(m, TICK, 1, "eof-unread")
+    {
+        return 20;
+    }
+    let m = d.mark();
+    if !d.send(&[0x04, 0x03], "eof-unread-int")
+        || !d.read_until(m, PROMPT, 1, "eof-unread-prompt")
+        || !d.send(b"echo alive | tr a-z A-Z\r", "eof-unread-alive")
+        || !d.read_until(m, b"ALIVE", 1, "eof-unread-alive")
+    {
+        return 20;
+    }
+    let after = d.past(m, b"ALIVE").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "eof-alive-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "eof-alive")
+    {
+        return 20;
+    }
+
+    // (h1e) A shell in a script: which group has the terminal after it.
     leg("nested");
     if !nested(&mut d, shell_fg) {
         return 19;

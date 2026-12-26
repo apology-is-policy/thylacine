@@ -568,6 +568,45 @@ counted discard: a raw-mode program that stops reading is left by closing its te
 `cons.feed_intr_behind_refused_line` (kernel) and ptyfs selftest leg (e4) and
 step 12 pin it in each ldisc.
 
+**Ctrl-D ends the input, in line mode (operator vote, 2026-12-26).** Until then no
+terminal here had such a key: `cat` at a prompt ended only by ^C. Plan 9's `devcons`
+sends the line it has when it meets ^D, without the ^D, and an empty line makes a
+read of no bytes; POSIX's VEOF is the same rule, and N_TTY and the BSDs have it. So,
+in both ldiscs, with ICANON set:
+
+- **^D commits what is typed as Enter does, without a newline and without itself.**
+  A read ends there. With nothing typed since the last line, the read returns 0, the
+  end of the input. That is one read's answer, not a state of the terminal: the next
+  read waits for the next line. ^D after text gives that text at once, and a second
+  ^D ends the input.
+- **It is not echoed**, and it is no signal: ISIG does not matter to it.
+- **A read that has taken everything before the mark takes the mark with it**, also
+  when the text filled its buffer to the byte. Else a reader whose buffer is as long
+  as the line would find an end of input that nobody typed (N_TTY's `*nr + 1`).
+- **It takes one place in the ring**, so a held-down ^D is bounded as any key is, and
+  one that does not fit, with its line, is refused and re-offered as a newline is
+  (the console's #129). A mark alone makes the terminal readable to `poll`: the read
+  returns at once.
+
+**The mark goes with line mode.** A write that clears ICANON takes the marks nobody
+has read out of the ring; the text before them stays and is delivered. With ICANON
+clear ^D is a key like any other, which nora and ut's line editor get as they did.
+Without this rule a ^D at a job that does not read (`sleep 30`) would wait in the ring
+for the shell's raw prompt, be the key that ends a session there, and log its user
+out; after a ^C too, which leaves committed lines where they are. The systems differ:
+on Linux the raw reader finds a NUL in its place, which a line editor ignores; on the
+BSDs it finds the ^D, and the shell ends. It is a disposition of the key (I-20), as an
+erase is: not a drop, and not counted. What it says is about a line-mode reader's
+input, and there is none any more.
+
+A mode write can thus empty the console's ring without a reader, so it also moves
+what waits in the serial side queue (vote 73), whose promise was that a queue with
+something in it means a ring with something in it.
+
+`c_cc[VEOF]` is 4 in both termios views, Pouch's and the Linux phenotype's, and cannot
+be set to another key, as the signal keys cannot. No other editing key comes with this
+one (VKILL, VWERASE).
+
 *As-built (PTY-2d)*: the teardown legs. Drain-then-EOF was structural since 2a
 (`ring_drain` serves Data while non-empty regardless of the peer's closure;
 Eof only on empty+peer-closed) — 2d adds the **HUP raise**: `open_dec` reports
