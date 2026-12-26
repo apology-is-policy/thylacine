@@ -33,7 +33,7 @@ convention is the whole mapping; a module whose note is named otherwise
 reads as missing, which is the intended pressure.
 
 <!-- generated:begin -->
-**69 dossiered · 2 missing · 71 modules.**
+**72 dossiered · 2 missing · 74 modules.**
 
 | module | spec note | state |
 |---|---|---|
@@ -82,6 +82,9 @@ reads as missing, which is the intended pressure.
 | pty.tla | [[spec-pty]] | dossiered |
 | pty_read.tla | [[spec-pty-read]] | dossiered |
 | pty_stop.tla | [[spec-pty-stop]] | dossiered |
+| pty_stop_left.tla | [[spec-pty-stop-left]] | dossiered |
+| pty_stop_pair.tla | [[spec-pty-stop-pair]] | dossiered |
+| pty_stop_post.tla | [[spec-pty-stop-post]] | dossiered |
 | reader_frame.tla | [[spec-reader-frame]] | dossiered |
 | retain.tla | [[spec-retain]] | dossiered |
 | sched_alpha.tla | [[spec-sched-alpha]] | dossiered |

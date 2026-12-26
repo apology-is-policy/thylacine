@@ -253,3 +253,5 @@
 0088-pouch-cancel.patch
 # 0089: pclose, tmpnam and tempnam asked for Linux numbers that no kernel here answers, and took the refusal for an answer.
 0089-pouch-dead-numbers.patch
+# 0091: a wait until a time of day looks at the clock once a minute, since a step of the clock ends no wait.
+0091-pouch-wall-clock-waits.patch
