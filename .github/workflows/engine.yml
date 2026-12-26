@@ -42,7 +42,7 @@ jobs:
           key: wksrc-${{ hashFiles('usr/ports/webkit/patches/**', 'tools/build-manifest.toml') }}
       - name: the port
         run: |
-          [ -d "$WEBKITFORK" ] || { mkdir -p "$(dirname "$WEBKITFORK")"; "$RUNNER_TEMP/step" unpack tar -C "$(dirname "$WEBKITFORK")" -I zstd -xf /home/runner/wksrc.tar.zst; }; rm -f /home/runner/wksrc.tar.zst
+          [ -d "$WEBKITFORK" ] || { mkdir -p "$(dirname "$WEBKITFORK")"; "$RUNNER_TEMP/step" unpack tar -C "$(dirname "$WEBKITFORK")" -I zstd -xf /home/runner/wksrc.tar.zst; git -C "$WEBKITFORK" update-index --refresh > /dev/null; }; rm -f /home/runner/wksrc.tar.zst
           cd "$WEBKITFORK" && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && { [ ! -s "$GITHUB_WORKSPACE/.b5/b6.diff" ] || git apply --index "$GITHUB_WORKSPACE/.b5/b6.diff"; } && git diff --cached --stat | tail -n 1; du -sm Source
       - name: compiled objects from the last run
         uses: actions/cache/restore@v4
