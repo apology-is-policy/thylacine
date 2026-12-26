@@ -1,0 +1,93 @@
+#!/usr/bin/expect -f
+# tools/interactive/pty-susp-wait.exp -- a ^Z that a program holds behind its mask,
+# let in by a WAIT with a mask of its own (ppoll), stops the program then and not
+# when the wait is over.
+#
+# A queued default stop wakes nobody and arms nothing that a wait reads, so a wait
+# that lets one in has to look for it. Two programs, because the kernel has two ways:
+#
+#   susp-mask-child wait     native, with no note table: the start of the wait takes
+#                            the stop itself, and the wait parks
+#   pouch-hello-susp ppoll   Pouch, whose table governs: the call goes to the return
+#                            tail, which takes the stop, and is issued again
+#
+# And `pouch-hello-susp suspend`: a caught signal is pending ahead of the stop, and
+# sigsuspend lets both in. The stop comes before the handler, whose end puts back the
+# mask that would hold it.
+#
+# Each says when it holds the key (it runs on, no stop), then waits, the first two for four
+# seconds, then says that the wait is over. `Stopped` must come between the two: a wait that
+# slept over the stop says that it is over first. After `fg` the wait must still end: at
+# its deadline and with 0, or by the handler, which is what makes the stop a pause.
+
+source [file join [file dirname [info script]] lib.exp]
+
+# Wait for `Stopped`; the program's word that its wait is over is a failure before it.
+proc wait_stopped {over phase} {
+    global lc_cmd_timeout
+    lc_within $lc_cmd_timeout {
+        -ex "Stopped" { lc_step "saw: $phase" }
+        -ex $over { lc_fail "$phase: the program went on before the stop: saw $over" }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during '$phase'" }
+        timeout { lc_fail "timeout (${lc_cmd_timeout}s) waiting for Stopped during '$phase'" }
+        eof { lc_fail "unexpected EOF during '$phase'" }
+    }
+}
+
+# Wait for the word that the program holds the key; `Stopped` is a failure before it.
+proc wait_held {held phase} {
+    global lc_cmd_timeout
+    lc_within $lc_cmd_timeout {
+        -ex $held { lc_step "saw: $phase" }
+        -ex "Stopped" { lc_fail "$phase: the program was stopped though it masks the note" }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during '$phase'" }
+        timeout { lc_fail "timeout (${lc_cmd_timeout}s) waiting for $held during '$phase'" }
+        eof { lc_fail "unexpected EOF during '$phase'" }
+    }
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+lc_send "ptyhost"
+lc_expect "job control active" "the hosted ut's session dance"
+sleep 1
+
+# The native program. The shell starts a foreground job with the terminal its own, so
+# the key may be typed as soon as the program says that its mask is in.
+lc_send "susp-mask-child wait"
+lc_expect "MASKREADY" "the native program masks the terminal's notes"
+send "\x1a"
+wait_held "MASKOFF" "native: the key is held, and the program runs on"
+wait_stopped "MASKPAST" "native: the wait's own mask lets the stop in"
+lc_send "fg"
+lc_expect "MASKPAST 0" "native: resumed, the wait ends at its deadline"
+lc_expect "MASKDONE" "native: and the program goes on to its end"
+lc_run_expect "echo wait-native | tr a-z A-Z" "WAIT-NATIVE"
+
+# The Pouch program.
+lc_send "pouch-hello-susp ppoll"
+lc_expect "SUSP-MASKED" "the Pouch program blocks SIGTSTP"
+send "\x1a"
+wait_held "SUSP-HELD" "Pouch: the key is held, and the program runs on"
+wait_stopped "SUSP-PAST" "Pouch: ppoll's own mask lets the stop in"
+lc_send "fg"
+lc_expect "SUSP-PAST 0" "Pouch: resumed, ppoll ends at its deadline"
+lc_run_expect "echo wait-pouch | tr a-z A-Z" "WAIT-POUCH"
+
+# The same program, with a handler's signal ahead of the stop.
+lc_send "pouch-hello-susp suspend"
+lc_expect "SUSP-MASKED" "the Pouch program blocks both signals, one of them pending"
+send "\x1a"
+wait_held "SUSP-HELD" "a handler's signal ahead: the key is held, and the program runs on"
+wait_stopped "SUSP-HANDLER" "a handler's signal ahead: the stop comes first"
+lc_send "fg"
+lc_expect "SUSP-HANDLER" "a handler's signal ahead: resumed, the handler runs"
+lc_expect "SUSP-PAST -1" "a handler's signal ahead: and it ends sigsuspend"
+lc_run_expect "echo wait-suspend | tr a-z A-Z" "WAIT-SUSPEND"
+
+lc_send "exit"
+sleep 1
+lc_run_expect "echo wait-outer | tr a-z A-Z" "WAIT-OUTER"
+
+lc_pass "PTY-SUSP-WAIT: a ^Z held behind a program's mask stops it as soon as a wait lets the note in, with and without a note table and ahead of a handler, and the wait goes on after fg"

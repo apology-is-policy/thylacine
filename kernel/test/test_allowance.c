@@ -881,3 +881,12 @@ void test_allowance_narrowed_proc_cannot_spawn(void) {
     int rst = -1;
     TEST_EXPECT_EQ(wait_pid_for(rpid, 0, &rst), rpid, "reap the post-restore child");
 }
+
+// The runner's, after every test: a kproc left narrowed is refused every later child.
+bool allowance_test_release(void) {
+    struct Proc *me = kproc();
+    if (!me || !me->allowance) return false;
+    proc_revoke_allowance(me);
+    allowance_free(me);
+    return true;
+}
