@@ -102,6 +102,13 @@ int sleep_noteintr(struct Rendez *r, int (*cond)(void *arg), void *arg);
 // stop parks and the two parent suspends.
 int sleep_death_only(struct Rendez *r, int (*cond)(void *arg), void *arg);
 
+// For a wait that nothing but CPUs bounds: no server, no peer's pace, no person. To the pick
+// of a caught note (ARCH 8.8.3) the thread is in no wait: it may be designated and keeps what
+// it is designated for, since it reaches its tail soon. SLEEP_INTR is a death that is decided,
+// group death or a committed one. A terminate latch does not end it: at the tail the note
+// waits its turn behind a handler that comes first, and a wait must not decide otherwise.
+int sleep_brief(struct Rendez *r, int (*cond)(void *arg), void *arg);
+
 // Wake the (at most one) thread sleeping on r. If no thread is
 // sleeping, wakeup is a no-op. Returns 1 if a waiter was woken,
 // 0 otherwise.

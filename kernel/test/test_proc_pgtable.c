@@ -95,6 +95,11 @@ void test_proc_pgtable_lifecycle_stress(void) {
 static volatile u64 g_ttbr0_test_ttbr0[2];
 static volatile u64 g_ttbr0_test_pgtable[2];
 
+// Each stays until the other has recorded, so that both spaces are there at once. A Proc gives its
+// tables back as it ends (ARCH 7.9), and the next one may get the very page.
+static volatile u32 g_ttbr0_test_there;
+static bool ttbr0_test_both(void) { return __atomic_load_n(&g_ttbr0_test_there, __ATOMIC_ACQUIRE) == 2u; }
+
 static void ttbr0_swap_child(void *arg) {
     int idx = (int)(uintptr_t)arg;
 
@@ -107,7 +112,10 @@ static void ttbr0_swap_child(void *arg) {
     g_ttbr0_test_ttbr0[idx]   = ttbr0;
     g_ttbr0_test_pgtable[idx] = t->proc->as->pgtable_root;
 
-    exits("ok");
+    __atomic_fetch_add(&g_ttbr0_test_there, 1u, __ATOMIC_ACQ_REL);
+    const u64 until = timer_now_ns() + 5000000000ull;
+    while (!ttbr0_test_both() && timer_now_ns() < until) sched();
+    exits(ttbr0_test_both() ? "ok" : "alone");
 }
 
 void test_proc_ttbr0_swap_smoke(void) {
@@ -115,16 +123,18 @@ void test_proc_ttbr0_swap_smoke(void) {
         g_ttbr0_test_ttbr0[i]   = 0;
         g_ttbr0_test_pgtable[i] = 0;
     }
+    g_ttbr0_test_there = 0;
 
     int pid0 = rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)0);
     TEST_ASSERT(pid0 > 0, "rfork pid0 failed");
     int pid1 = rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)1);
     TEST_ASSERT(pid1 > 0, "rfork pid1 failed");
 
-    int status;
-    int reaped0 = wait_pid(&status);
-    int reaped1 = wait_pid(&status);
+    int status0 = -1, status1 = -1;
+    int reaped0 = wait_pid(&status0);
+    int reaped1 = wait_pid(&status1);
     TEST_ASSERT(reaped0 > 0 && reaped1 > 0, "wait_pid failed");
+    TEST_ASSERT(status0 == 0 && status1 == 0, "fixture: both children are there at once");
 
     u64 asid_max = (1ull << asid_bits()) - 1u;   // 255 (8-bit) or 65535 (16-bit)
     u64 child_asid[2];

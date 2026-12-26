@@ -1,0 +1,23 @@
+# THROWAWAY: not to land. The host programs alone, on the branch and on main as the control.
+name: leda-hosts
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  hosts:
+    name: ${{ matrix.w }}-${{ matrix.i }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {w: [ours, main], i: [0, 1, 2, 3]}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        if: matrix.w == 'main'
+        with: {ref: '6e3a3cf829277ff1cf6348ddea736a065532477d', path: base}
+      - run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 libclang-rt-22-dev > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true; T=.; [ "${{ matrix.w }}" = ours ] || T=base; python3 .try/hosts.py $T logs ${{ matrix.i }} 4

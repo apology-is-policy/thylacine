@@ -436,11 +436,11 @@ identity at all. So the ordering is no longer derived. `proc_seal` is the **only
 writer of both bits and stamps them under `g_proc_table_lock`; every `/proc` reader
 that tests them runs under that same lock (`proc_for_each`) and renders there too --
 except `ns` and `maps`, which render after the lock drops (a namespace shed, or a
-fork's clone of the space, can hold the lock the render needs for a long walk) and then
+walk of a space's list, can hold the lock the render needs for long) and then
 ask their admission again under the lock, refusing what they rendered if a seal landed
 meanwhile (`maps` holds its space by a lifetime pin taken under the lock). `mem`
 copies inside the hold that admitted it, but that hold never *waits* for the target
-space's lock, which a sharing sibling's fork can hold across a whole clone: when the
+space's lock, which a sharing sibling's call can hold for a walk of its whole list: when the
 lock is busy, `mem` pins the space, drops the hold without copying, waits for the
 space's lock outside with interrupts on, and then runs the resolve, the gates and the
 copy again from the start -- a resume, a death or a seal in the gap is judged afresh --
@@ -798,8 +798,8 @@ stay mapped:
 
 An earlier draft took `as->lock` for this read (round 36's close). That made every
 join, taint read and elevation check under the global lock wait on any holder of a
-family space's lock, including a clone, which holds it across its whole copy (audit
-round 37 P2-1). The lock-free read also removes the `g_cap_grants.lock -> as->lock`
+family space's lock, including a clone, which held it across its whole copy then (audit
+round 37 P2-1; in pieces since 2026-12-26, ARCH 6.5). The lock-free read also removes the `g_cap_grants.lock -> as->lock`
 edge that the clearance redeem's join took.
 
 **What the family costs in precision.** The family is coarser than the bytes, in two

@@ -563,7 +563,11 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     // vma_lookup (or another mapper) races this vma_insert. Lock order
     // as->lock -> buddy zone->lock holds (burrow_unref-on-failure ->
     // free_pages). burrow_create_mmio stays outside (no VMA touch).
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(b);
+        handle_put(&hh);
+        return -1;
+    }
     int rc = burrow_map(p, b, vaddr, km->size, prot);
     if (rc < 0) {
         burrow_unref(b);
@@ -810,7 +814,11 @@ static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
     // shape). burrow_map takes the mapping ref; drop the construction ref so the
     // VMA owns the Burrow (mapping_count=1 keeps it alive). The whole
     // find-gap -> map runs under p->as->lock (the #713 vmas-mutator rule).
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(b);
+        handle_put(&hh);
+        return -1;
+    }
     u64 va;
     if (vma_find_gap(p, (size_t)length, EXEC_USER_BURROW_BASE,
                      EXEC_USER_BURROW_TOP, &va) != 0) {
@@ -1009,7 +1017,12 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     // so it MUST hold p->as->lock -- same discipline as SYS_BURROW_ATTACH /
     // SYS_MMIO_MAP. stratumd (multi-thread, CAP_HW_CREATE) maps its
     // virtio-blk DMA buffer here concurrently with sibling-thread faults.
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(b);
+        handle_put(&hh);
+        retain_hold_put(hold);
+        return -1;
+    }
     int rc = burrow_map(p, b, vaddr, kd->size, prot);
     if (rc < 0) {
         burrow_unref(b);
@@ -1300,7 +1313,11 @@ static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
     // discipline). Lock order as->lock -> buddy zone->lock holds. km->size is the
     // full decoded BAR size; the user maps the whole BAR and indexes the
     // VIRTIO_PCI_CAP regions within it.
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(b);
+        handle_put(&hh);
+        return -1;
+    }
     int rc = burrow_map(p, b, vaddr, length, prot);
     if (rc < 0) {
         burrow_unref(b);
@@ -7638,8 +7655,10 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // mapping_count = 0; pages allocated eagerly (power-of-2 rounded).
     struct Burrow *b = burrow_create_anon(length, proc_resource_exempt(p));
 
-    spin_lock(&p->as->lock);
-    if (!b) {
+    const bool lives = addrspace_lock_change(p->as);
+    if (!lives) spin_lock(&p->as->lock);    // to give the charge back
+    if (!b || !lives) {
+        if (b) burrow_unref(b);
         proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
         return -T_E_NOMEM;              // the pool refused: the cap's verdict (audit F10)
@@ -7778,7 +7797,7 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
         return burrow_detach_range(p, vaddr_raw, length) == 0 ? 0 : -1;
     struct vma_dead gone = { 0 };
     int rc = -1;
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) return -1;
     if (detach_is_hw_map_locked(p, vaddr_raw, length))
         rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
                                  vaddr_raw, length, 0, &gone);
@@ -7836,7 +7855,7 @@ static s64 sys_burrow_detach_handler(u64 vaddr_raw, u64 length_raw) {
 // would take the neighbour's). Returns the address, or -T_E_NOMEM.
 static s64 lazy_reserve_core(struct Proc *p, u64 length, u64 align, u32 prot,
                              u32 ceiling, bool shared) {
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) return -(s64)T_E_NOMEM;
     u64 vaddr;
     if (vma_find_gap_aligned(p, length, align, EXEC_USER_BURROW_BASE,
                              EXEC_USER_BURROW_TOP, &vaddr) != 0) {
@@ -8140,7 +8159,10 @@ static s64 mmap_file_body(struct Proc *p, struct Spoor *sp, u64 length,
     // gates).
     u32 prot = exec ? (u32)(VMA_PROT_READ | VMA_PROT_EXEC) : (u32)VMA_PROT_READ;
 
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(b);
+        return -(s64)T_E_NOMEM;
+    }
     u64 vaddr;
     if (vma_find_gap(p, length, EXEC_USER_BURROW_BASE,
                      EXEC_USER_BURROW_TOP, &vaddr) != 0) {
@@ -8676,17 +8698,20 @@ static s64 map_shared_for_proc(struct Proc *p, u64 fd_raw, u64 offset, u64 lengt
         rc = -(s64)T_E_INVAL;
     } else if (!retain_hold_new(burrow_retainee(v), p->account, &hold)) {
         rc = -(s64)T_E_NOMEM;
+    } else if (!addrspace_lock_change(p->as)) {
+        rc = -(s64)T_E_NOMEM;
     } else {
         u64 length = (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
-        spin_lock(&p->as->lock);
         rc = vma_find_gap(p, length, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &vaddr) != 0
            ? -(s64)T_E_NOMEM
            : burrow_map_waterhole(p, v, vaddr, (size_t)length, prot, offset);
         if (rc == 0) {
             vma_retain_in(p->as, vaddr, v, hold);
             hold = NULL;
+            rc = burrow_fill_waterhole(p, v, vaddr, (size_t)length);
+        } else {
+            spin_unlock(&p->as->lock);
         }
-        spin_unlock(&p->as->lock);
     }
     burrow_unref(v);                                 // the mapping holds its own
     retain_hold_put(hold);
@@ -8893,7 +8918,7 @@ s64 sys_jit_create_region(struct Proc *p, u64 length_raw,
     u64 rnd[2];
     if (jit_draw(rnd, 2) != 0)                       return -T_E_AGAIN;
 
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as))               return -T_E_NOMEM;
 
     // B-2a: a code region is a RESERVATION. Nothing is allocated or charged
     // here; each page is committed, zeroed, I-cache-invalidated and charged
@@ -9063,7 +9088,7 @@ s64 sys_jit_create_sealed_region(struct Proc *p, const u8 *ksrc, u64 usrc,
         }
     }
 
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) goto fail;
     u64 xva = 0;
     if (jit_place_locked(p, length, rnd, &xva) != 0 ||
         burrow_map(p, b, xva, length, VMA_PROT_EXEC) != 0) {
@@ -9165,7 +9190,7 @@ s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va) {
                    "a sealed region is one step: more than one has a peer");
     struct Vma *w, *x;
     u64 length;
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as))               return -T_E_IO;
     for (u64 at = 0; ; at += step) {
         // Asked anew in each hold: a sibling can destroy the region in between.
         if (!jit_region_at_locked(p, writer_va, &w, &x)) {
@@ -9358,7 +9383,7 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     // TEMPORARY ref so v survives the gap between dropping as->lock and
     // weft_share_register taking its own (registration) ref -- a multi-thread
     // netd could SYS_BURROW_DETACH the ring concurrently in that window.
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) return -1;       // the mark below counts to a fork
     struct Vma *vma = vma_lookup(p, ring_va);
     if (!vma || vma->burrow == NULL || vma->vaddr_start != ring_va) {
         spin_unlock(&p->as->lock);
@@ -9421,7 +9446,8 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
 // still exactly what sits there. The caller dropped as->lock since the map,
 // and a sibling thread may have detached it and placed its own mapping at
 // the same VA: the weft clunk's identity guard (G-2 audit F1). Caller holds
-// as->lock, and finishes `gone` after it.
+// as->lock, and finishes `gone` after it. No fork's copy runs if it is still there: a space
+// that maps lent memory is not copied.
 static void unmap_if_still_ours(struct Proc *p, struct Burrow *b, u64 va, size_t len,
                                 struct vma_dead *gone) {
     struct Vma *v = vma_lookup(p, va);
@@ -9479,7 +9505,12 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // charges the guest's shared-in budget (Proc.shared_map_pages, the I-32
     // fifth axis -- R2-F3): the pages are the SHARER's commit, so page_count is
     // untouched, but the cross-Proc pin is bounded + accounted.
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(v);                 // drop the claimed registration pin
+        retain_hold_put(mapped);
+        retain_hold_put(pinned);
+        return -1;
+    }
     u64 va;
     if (vma_find_gap(p, bsize, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &va) != 0) {
         spin_unlock(&p->as->lock);
@@ -9679,7 +9710,10 @@ int sys_loom_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
     // its handle_count ref, so the ring stays alive while EITHER side holds it
     // (the #847 dual-refcount). vma_find_gap + burrow_map under one as->lock so
     // a sibling thread cannot claim the same gap.
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        loom_unref(l);
+        return -T_E_NOMEM;
+    }
     u64 vaddr;
     if (vma_find_gap(p, (size_t)l->ring_size, EXEC_USER_BURROW_BASE,
                      EXEC_USER_BURROW_TOP, &vaddr) != 0) {
@@ -9869,7 +9903,7 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
 bool sys_loom_ring_detach(struct Proc *p, struct Loom *l, u64 ring_va, u32 ring_size) {
     struct vma_dead gone = { 0 };
     bool detached = false;
-    spin_lock(&p->as->lock);
+    addrspace_lock_to_finish(p->as);        // the ring goes even if the thread is to die
     // The exact mapping setup made, decided in the hold that removes it: a range
     // detach would remove whatever a sibling thread mapped there since. Not
     // burrow_unmap either: that drops the mapping with no payer, so when it is
