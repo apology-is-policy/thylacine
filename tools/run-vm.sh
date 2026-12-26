@@ -857,6 +857,11 @@ esac
 if [[ "${THYLACINE_TEST_SET_ASIDE:-0}" == "1" ]]; then
     append_tokens+=("thylacine.test-set-aside")
 fi
+# Test lever (net-again-boot): a probes build's joey kills netd just before it opens /srv/net
+# for the mount at /net. Gated off by default.
+if [[ "${THYLACINE_TEST_NET_AWAY:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-net-away")
+fi
 # Test lever (ls-graphical-sak-client-death): a test-mode tapestryd dies, saying nothing,
 # in the boot's first trusted episode. Gated off by default.
 if [[ "${THYLACINE_TEST_EPISODE_DEATH:-0}" == "1" ]]; then

@@ -215,6 +215,7 @@ pub const T_SYS_HYPHA: u64            = 142;
 pub const T_SYS_WATERHOLE: u64        = 143;
 pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
+pub const T_SYS_VECTOR_IO: u64        = 146;
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -967,6 +968,9 @@ pub const T_NOTE_BIT_TERM:       u8 = 7;
 // it likes. Catchable, default terminate, a bit each.
 pub const T_NOTE_BIT_USR1:       u8 = 8;
 pub const T_NOTE_BIT_USR2:       u8 = 9;
+// `threadint` -- a process ends a wait of one of its own threads. Posted to a thread
+// alone (SYS_POSTNOTE_TID), by its own process alone. Default ignore.
+pub const T_NOTE_BIT_THREADINT:  u8 = 10;
 
 // NOTE_MASK_SUPPORTED — the union of every NOTE_BIT_* the kernel knows
 // about today. Setting bits outside this is tolerated (no-op) so future
@@ -979,7 +983,7 @@ pub const T_NOTE_BIT_USR2:       u8 = 9;
 // ties it to the NoteClass set at compile time, which catches a variant added
 // without the bit; it CANNOT catch the kernel growing a bit this file never
 // hears about, because both sides of that check live here.
-pub const T_NOTE_MASK_SUPPORTED: u64 = 0x3ff;
+pub const T_NOTE_MASK_SUPPORTED: u64 = 0x7ff;
 
 // SYS_POSTNOTE sentinel for "send to my own Proc" (kernel maps pid == 0
 // to the calling Proc's pid; matches POSIX kill(0, sig) "send to my
@@ -2639,10 +2643,11 @@ pub const T_SRV_PEER_FLAG_CONSOLE_OWNER: u32 = 1 << 1;
 // concurrency lands at v1.x. At v1.0 corvus serves all conns single-
 // threaded via t_poll.
 //
-// Returns the connection Spoor fd (>=0) on success, -1 on:
+// Returns the connection Spoor fd (>=0) on success, -T_E_INTR when a caught note
+// ended the wait, -T_E_AGAIN on a listener that does not wait (t_set_nonblock) when no
+// client stands there, -1 on:
 //   - service_handle is not a KObj_Srv listener
 //   - listener torn down (poster exited / unposted)
-//   - blocked accept woken by signal (v1.x — at v1.0 there are none)
 #[inline(always)]
 pub unsafe fn t_srv_accept(service_handle: i64) -> i64 {
     let mut x0: i64 = service_handle;
@@ -3259,6 +3264,11 @@ pub fn stdout_is_terminal() -> bool {
     matches!(fd_devclass(1), Some(b'c') | Some(b't'))
 }
 
+/// The same of fd 0: input that is typed, and has no end of its own.
+pub fn stdin_is_terminal() -> bool {
+    matches!(fd_devclass(0), Some(b'c') | Some(b't'))
+}
+
 // t_getpid / t_getuid / t_getgid -- the calling Proc's pid / principal_id /
 // primary_gid (LS-K). No args; the value is the return (always >= 0, < 2^32).
 // See the `identity` module for the safe u32 wrappers.
@@ -3713,6 +3723,44 @@ pub unsafe fn t_pwrite(spoor_fd: i64, buf: *const u8, len: usize, off: i64) -> i
         in("x2") len as u64,
         in("x3") off,
         in("x8") T_SYS_PWRITE,
+        options(nostack)
+    );
+    x0
+}
+
+/// An entry of `t_vector_io`: a buffer, or a part of one.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TVec {
+    pub base: *mut u8,
+    pub len: usize,
+}
+const _: () = assert!(core::mem::size_of::<TVec>() == 16);
+/// The most entries that `t_vector_io` takes.
+pub const T_VECTOR_MAX: usize = 1040;
+/// `t_vector_io`: a write, else a read.
+pub const T_VECTOR_WRITE: u64 = 1;
+/// `t_vector_io`: at the position given, else at the file's own.
+pub const T_VECTOR_AT: u64 = 2;
+
+// t_vector_io — one read or one write over several buffers: what t_read, t_write, t_pread
+// or t_pwrite does with one buffer as long as all of `vec` together. `off` is 0 without
+// T_VECTOR_AT. Returns bytes moved (>=0), or -errno.
+//
+// # Safety
+// Every entry names memory of the caller's that may be read, and without T_VECTOR_WRITE
+// written, for its length.
+#[inline(always)]
+pub unsafe fn t_vector_io(spoor_fd: i64, vec: &[TVec], off: i64, flags: u64) -> i64 {
+    let mut x0: i64 = spoor_fd;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") vec.as_ptr() as u64,
+        in("x2") vec.len() as u64,
+        in("x3") off,
+        in("x4") flags,
+        in("x8") T_SYS_VECTOR_IO,
         options(nostack)
     );
     x0

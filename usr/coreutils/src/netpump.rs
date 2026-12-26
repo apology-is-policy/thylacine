@@ -16,6 +16,8 @@ use libthyla_rs::net::{Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::time::{Duration, Instant};
 
+use crate::usage::close_stdout;
+
 // Staging size. Larger than netd's 4 KiB TCP window (so a read rarely fragments
 // a chunk) but small enough to keep stack frames modest.
 const BUF: usize = 8 * 1024;
@@ -47,6 +49,24 @@ pub fn cs_resolve(dialstr: &str) -> Result<SocketAddrV4> {
     Ok(SocketAddrV4::new(ip, port))
 }
 
+/// The exit status of a pump whose stdout took no more, None while it does. A
+/// reader that went away is no error, as for any filter. But a pump has two
+/// outputs: while the peer is `owed` input, ending cuts that one short.
+fn lost(wrote: Result<()>, owed: bool, prog: &str) -> Option<i64> {
+    match wrote {
+        Ok(()) => None,
+        Err(Error::BrokenPipe) if owed => {
+            eprintln!("{}: the reader left before all input was sent", prog);
+            Some(1)
+        }
+        Err(Error::BrokenPipe) => Some(0),
+        Err(e) => {
+            eprintln!("{}: write error: {}", prog, e);
+            Some(1)
+        }
+    }
+}
+
 /// Pump bytes between stdin/stdout and a TCP connection (the `nc`/`con` core).
 /// Polls fd 0 and the connection's readiness sibling: stdin -> socket and socket
 /// -> stdout, half-duplex-buffered, waiting on POLLOUT under window backpressure.
@@ -54,7 +74,8 @@ pub fn cs_resolve(dialstr: &str) -> Result<SocketAddrV4> {
 /// the request terminate; the socket then drains until the peer FINs. A connection
 /// that takes no more bytes ends the sending alone: what the peer sent before it
 /// hung up is still printed. `prog` prefixes diagnostics. Returns 0 when the peer
-/// FINs (the normal close), 1 on a poll/write error.
+/// FINs (the normal close) or the reader of stdout has left and no input is owed, 1
+/// on any other end.
 pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
     let ready = match stream.ready_fd() {
         Ok(r) => r,
@@ -72,6 +93,8 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
     let mut stdin_open = true;
     let mut want_fin = false;
     let mut failed = false;
+    // What somebody types has no end to wait for.
+    let typed = libthyla_rs::stdin_is_terminal();
 
     loop {
         let pending = o_off < o_len;
@@ -114,17 +137,42 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
             }
         }
 
+        // Refill from stdin only once the prior chunk is fully sent. Before the inbound
+        // side, which has to know whether the input has ended.
+        if stdin_open && !pending && in_r {
+            match io::stdin().read(&mut obuf) {
+                Ok(0) => {
+                    stdin_open = false;
+                    want_fin = true;
+                }
+                Ok(n) => {
+                    o_len = n;
+                    o_off = 0;
+                }
+                Err(_) => {
+                    stdin_open = false;
+                    want_fin = true;
+                }
+            }
+        }
+
         // Inbound: socket -> stdout. A 0-read is the peer's FIN: done.
         if sock_r {
             match stream.read(&mut rbuf) {
-                Ok(0) => return failed as i64,
+                Ok(0) => return close_stdout(prog, failed as i64),
+                Err(_) => {
+                    // Said already by a write that it refused.
+                    if !failed {
+                        eprintln!("{}: the connection broke off", prog);
+                    }
+                    return close_stdout(prog, 1);
+                }
                 Ok(n) => {
-                    if io::stdout().write_all(&rbuf[..n]).is_err() {
-                        eprintln!("{}: stdout write failed", prog);
-                        return 1;
+                    let owed = o_off < o_len || (stdin_open && !typed);
+                    if let Some(rc) = lost(io::stdout().write_all(&rbuf[..n]), owed, prog) {
+                        return rc.max(failed as i64);
                     }
                 }
-                Err(_) => return failed as i64,
             }
         }
 
@@ -145,24 +193,6 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
                     stdin_open = false;
                     o_len = 0;
                     o_off = 0;
-                }
-            }
-        }
-
-        // Refill from stdin only once the prior chunk is fully sent.
-        if stdin_open && !pending && in_r {
-            match io::stdin().read(&mut obuf) {
-                Ok(0) => {
-                    stdin_open = false;
-                    want_fin = true;
-                }
-                Ok(n) => {
-                    o_len = n;
-                    o_off = 0;
-                }
-                Err(_) => {
-                    stdin_open = false;
-                    want_fin = true;
                 }
             }
         }
@@ -386,7 +416,7 @@ const UDP_DRAIN_MS: u32 = 2000;
 /// close, so on stdin EOF this drains replies for `UDP_DRAIN_MS` (extended by each
 /// arrival) then exits. A datagram netd has no room for waits here for POLLOUT, and what
 /// comes in is printed meanwhile; one that netd refuses ends the pump. Returns 0 on a clean
-/// finish, 1 on a poll/stdout error or a refused datagram.
+/// finish or when the reader of stdout has left and no input is owed, 1 on any other end.
 pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
     let ready = match sock.ready_fd() {
         Ok(r) => r,
@@ -401,6 +431,7 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
     let mut obuf = [0u8; DATAGRAM];
     let mut held = 0; // the length of the datagram in `obuf` that has not left
     let mut stdin_open = true;
+    let typed = libthyla_rs::stdin_is_terminal();
 
     loop {
         let mut ps = PollSet::new();
@@ -439,14 +470,22 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
             }
         }
 
+        // The next chunk of stdin, before the inbound side asks whether any is owed.
+        if held == 0 && in_r {
+            match io::stdin().read(&mut obuf) {
+                Ok(0) | Err(_) => stdin_open = false, // EOF: enter the drain window
+                Ok(n) => held = n,
+            }
+        }
+
         // Inbound: one datagram -> stdout.
         if sock_r {
             match sock.recv(&mut rbuf) {
                 Ok(0) => {}
                 Ok(n) => {
-                    if io::stdout().write_all(&rbuf[..n]).is_err() {
-                        eprintln!("{}: stdout write failed", prog);
-                        return 1;
+                    let owed = held > 0 || (stdin_open && !typed);
+                    if let Some(rc) = lost(io::stdout().write_all(&rbuf[..n]), owed, prog) {
+                        return rc;
                     }
                 }
                 Err(_) => {}
@@ -454,12 +493,6 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
         }
 
         // Outbound: one stdin chunk -> one datagram.
-        if held == 0 && in_r {
-            match io::stdin().read(&mut obuf) {
-                Ok(0) | Err(_) => stdin_open = false, // EOF: enter the drain window
-                Ok(n) => held = n,
-            }
-        }
         if held > 0 {
             match sock.try_send(&obuf[..held]) {
                 Ok(_) => held = 0,
@@ -471,7 +504,7 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
             }
         } else if !stdin_open && !any {
             // The drain window elapsed with no datagram: the transfer is done.
-            return 0;
+            return close_stdout(prog, 0);
         }
     }
 }

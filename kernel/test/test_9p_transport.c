@@ -373,7 +373,7 @@ void test_9p_transport_exchange_drives_session_walk(void) {
     TEST_ASSERT(p9_session_fid_bound(&s, nf),      "new_fid bound after Rwalk");
     TEST_EXPECT_EQ((u64)rw.kind, (u64)P9_TWALK,    "result kind = TWALK");
     TEST_EXPECT_EQ((u64)rw.nwqid, (u64)1,          "nwqid = 1");
-    TEST_EXPECT_EQ(rw.qids[0].path, (u64)99,       "walked qid.path = 99");
+    TEST_EXPECT_EQ(rw.body.qids[0].path, (u64)99,       "walked qid.path = 99");
 
     p9_transport_destroy(&t);
     p9_loopback_destroy(&lb);

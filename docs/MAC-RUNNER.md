@@ -708,7 +708,8 @@ As built (2026-12-23):
   worth a machine: one that cannot be made or written is said once on the standard error, and
   tried again. Nothing on the serial port is trusted: the machine has no serial SAK.
 - **Quit shuts the guest down** (4.4), whoever asks: the menu, the Dock, the end of the Mac's
-  session, SIGTERM, SIGINT and SIGHUP, and a closed window, which stays until the machine has
+  session, SIGTERM, SIGINT and SIGHUP. A closed window saves the machine (4.8), and is a Quit only
+  where nothing can be saved: the window stays then until the machine has
   ended. The machine's power is cut instead, by the monitor's `quit`, after which QEMU closes its
   disks: where the guest does not run (it is paused, or has ended), where a person says so, at a
   second signal, and at the end of a test's timed run.
@@ -1119,10 +1120,14 @@ Shared folders are served by the app's own 9P server, not by QEMU's `-virtfs loc
 transport and one policy point (vote M5).
 
 **When the app goes away.** Every channel closes, and every mount of the line reads EIO, as a
-Plan 9 mount does when its server hangs up. The namespace is copied at spawn, so a remount
-mends only the program that remounts and its later children. The next login mounts the new
-line. The app's lifetime is the VM's, except after an app crash that leaves the helper
-running.
+Plan 9 mount does when its server hangs up. When there is an app again, the next walk into such a
+mount has the kernel open `/srv/mac` again by its name, for the user whose mount it is
+(NET-SUPERVISION-DESIGN.md, vote 226). So a session has its folders and its clipboard back without a login. What
+was open stays EIO: a program opens it again. The app's lifetime is the VM's, except after an app crash that leaves the helper
+running, and after a Close: the machine that was put away goes on with another app (4.8). It
+believes that it is connected still, and a request into a session that this app never had is
+answered by nobody. So the app connects to the line of such a machine only when its memory is
+in. QEMU then tells the guest of the change, and the driver's HELLO opens the line anew.
 
 **Quit (vote M12).**
 
@@ -1164,8 +1169,8 @@ The app's side:
   (`docs/POWER-DESIGN.md` 7), so a Quit during a start may bring the question.
 
 **Not in version 1:** `display/` (virtio-gpu already carries the size and the scale), `power`,
-`time` and `open`. Each would be an addition. Suspend's clock resync (M-10) and the Dock's
-`open` come with their stations.
+`time` and `open`. Each would be an addition. The guest needs no `time`: its kernel puts its
+clock right by itself (4.8). The Dock's `open` comes with its station.
 
 Transport detail: QEMU's side is `-device virtio-serial-pci -device
 virtserialport,chardev=mac,name=org.thylacine.mac -chardev socket,id=mac,...`. The app's side
@@ -1387,7 +1392,19 @@ Size: section 3.6 P4.
 - **The four files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so
   the ramfs of a newer app could not open an older pool; and the programs in `/bin` are the ramfs's
   while `/lib` is the pool's. An app that carries a newer guest therefore goes on with the system
-  that is there. How a person's system is brought up to date is the updater's question, below.
+  that is there.
+- **A newer guest gets a system of its own, beside the old one** (vote M142, for the test versions). The menu
+  System has "Start With This Version's System" when the bundle's guest is one that no system here was made from:
+  a system says in `made-from` the SHA-256 of the packed bytes it came from, and the manifest ends with
+  its own. The app asks, the guest shuts down as at a Quit, the new system is made as at the first run, and the
+  machine starts from it: empty, it asks for its owner. The old one stays whole as `system.<n>`, and the menu has
+  "Change to the System of <date>" for each that is kept. A change is one step of the file system (two directories
+  trade names, `renamex_np` with `RENAME_SWAP`), so there is a `system` at any moment, whenever the power goes. A
+  new one is therefore made as a kept one first and changed to when it is whole. The app deletes no system. What
+  is shared (`folders`) is the person's and goes with neither, so files can go across through a folder. A Quit
+  while the guest shuts down for a change is a Quit, and nothing is changed; "Power Off", when the guest does not
+  shut down, goes on with the change. From the beta on the system's files are to be on a disk of their own, and
+  an update replaces that (vote M143).
 - **Whose image it may be.** `bundle.sh` refuses every guest unless `--developer` says that it is meant,
   and names what it knows to be wrong with it (the passwords of `DEV_ACCOUNTS`, another bake's key);
   `dmg.sh` refuses such a one too, and one that names the builder's home. The packed guest says whom it is
@@ -1398,7 +1415,10 @@ Size: section 3.6 P4.
   down (`pool-contents`), and only if the pool is that bake's. The builder's home and source tree are in no
   file of such an image, for the compilers are told other names for them; nor is the public password, and the two
   boot provers that log in with it are left out. The bake looks for all three in whatever it stages, and ends if
-  it finds one. The kernel and the ramfs say it for themselves
+  it finds one. What else such an image holds is a closed list (`tools/people-image.list`, vote M139): the system,
+  Halcyon, the manual, DOSBox-X without games, and Go. No games' data, no test containers and no test program is on
+  it; the packer asks the list once more of the ramfs, and so does `--check` of a packed one. The pool is 64 GB large
+  (vote M140) and mostly hole. The kernel and the ramfs say it for themselves
   (`thylacine.bin.for`, `ramfs.cpio.for`, with the digest of what it is said of), and `pack-guest.py` searches the
   ramfs once more for the password and for the words of the test levers.
 - **What the disk's key protects.** The pool's key is in the ramfs, so every copy has the same one (vote
@@ -1408,7 +1428,11 @@ Size: section 3.6 P4.
   closes it.
 - **The licences travel with what they are for.** The app's own (GPLv3) and the text of every crate that
   is linked into it are in the app's `Resources/licences`, put there by `macrunner/licences.py`, which
-  fails on a crate without a text. The helper has its own set.
+  fails on a crate without a text. The helper has its own set. `The system` beside the app's has those of what
+  the guest holds: `licences.py --system` goes by the list of what people get, takes the crates of each Rust
+  program from cargo, and has a table for the rest; it fails on a name that is in neither. DOSBox-X is a GPL
+  program whose source is in this repository, and Stratum one with a repository of its own; the page beside the app
+  names both. DOSBox-X is built without its files under the Affero GPL (`usr/ports/dosbox-x/patches/0009`).
 - Signing: `codesign -s - --deep` is NOT enough for entitlements; sign inner binaries first,
   the helper with `--entitlements` (hypervisor only; no vm.networking, E2), then the app
   (P1). DMG (`macrunner/dmg.sh`): plain `hdiutil create -format ULMO` (lzma) with an Applications
@@ -1416,9 +1440,48 @@ Size: section 3.6 P4.
 - First launch: Gatekeeper refuses (quarantined, unsigned by an identity); the README and
   the DMG background say: open once, then System Settings > Privacy & Security > Open
   Anyway (P2). The app itself, once running, strips nothing.
-- Updates: Sparkle 2 with EdDSA signatures and a signed appcast; Sparkle removes
-  quarantine from the installed update (P3); measure the App Management prompt (M-7). If
-  it bites, the in-app updater alternative (P3).
+- Updates (votes M7, M144): Sparkle 2, a pinned release that `macrunner/updates/sparkle.sh` thins to arm64
+  and to what an app outside a sandbox uses. `bundle.sh --updates <public key> <feed>` puts it into the app
+  with the feed's address and the key; an app made without them has neither, and never looks. The person is
+  asked before the first look and before every install.
+  - Both the feed and the archive have to be signed with the operator's EdDSA key, and the archive's signature
+    is looked at before it is unpacked. Of the new app's own signature, which is ad hoc, Sparkle asks that it is
+    whole. **There is no second way in without a Developer ID: with the private key lost, no app that is out
+    can be updated again.**
+  - It stays so. Sparkle by itself would read a feed with a bad signature after 20 days without a good one, so
+    that an app with a Developer ID can change its key; the app forbids it
+    (`SUSignedFeedFailureExpirationInterval` 0). A feed says which app it is for, and the app takes no other
+    app's, though one key may sign for several (`SURequireFeedBundleIdentifier`).
+  - The feed is a file of a GitHub release whose name stays the same, `mac-feed`, and has one version in it, the
+    newest. That version's image is in a release of its own, `mac-<version>`. The operator, who has the key
+    (Sparkle's `generate_keys` makes it, once; `sparkle.sh` leaves it in the build directory's `sparkle/bin`),
+    makes both with `macrunner/release.sh <image>` from what `dmg.sh` left. Sparkle's `sign_update` signs, with
+    the key in the operator's keychain; `updates/feed.py` writes the feed, and then reads feed and image as an
+    app does, with the key that the app has in it. `release.sh` refuses an app that does not come from one commit
+    alone (`bundle.sh` writes the commit into it; a changed file counts against it, and so does one that git does
+    not know, or a tree that was at another commit when the build began), a guest that is of another commit or has
+    a file server that no commit of Stratum's has (kernel, ramfs and pool each say it), a guest that is not for people, a version that is not higher than the one that is out, and an app
+    with another key than the feed that is out is signed with: no app that is out would take it. It refuses as
+    well when something is at the image's address already, since a feed's signature fits one image alone, and
+    when the feed's release is there without its feed: then nobody can tell what is out. It publishes nothing.
+    Its last lines are one command that does, the image's part first, because the apps look at the feed.
+  - **What a signature does not say is when.** Whoever has the network, or the account that the releases are in,
+    can show an app an old feed for ever, and the app then says that it is the newest. No date in a feed is looked
+    at. An older version is never installed over a newer one.
+  - The new version takes the old one's place when that one has ended. Sparkle ends it by a Quit, so the guest
+    shuts down first (4.8). Once the archive is fetched, Sparkle's installer looks at its signature, unpacks it
+    and waits for the app's end. From there on nobody can take it back: Sparkle's window about it has one button
+    and cannot be closed, and its "Skip This Version" is for one that is not fetched yet. The next version
+    cannot go on with a machine that this one saved, so closing the window asks from then on: the machine shuts
+    down, or the window stays. If the installer finds something wrong with the archive, nothing waits any more once
+    the person has closed Sparkle's window about that: a question of the app's that says otherwise goes, and
+    closing the window saves the machine again.
+  - What becomes of the system at an update is M142's and M143's: the person's own goes on.
+  - `macrunner/updates/test.sh` makes two versions and a key, has `release.sh` make the release, and the one
+    version replaces itself by the other. It runs on a Mac that is nobody's; with `-` for the program it looks
+    at the release alone, on any. Sparkle removes the quarantine from the installed update (P3).
+    Whether macOS asks before an app that a person has put into Applications replaces itself (M-7) is still to
+    be measured. If that is in the way, there is the in-app updater of P3.
 
 ### 4.8 Networking, audio, time, power, suspend
 
@@ -1431,19 +1494,77 @@ Size: section 3.6 P4.
   The connection is the helper's, so the server sees it come from the Mac itself.
 - Audio: alpha `-audiodev coreaudio` in the helper (E3); product `-audiodev dbus` -> the
   app's CoreAudio output unit so volume/device selection is the app's (F8).
-- Time: `-rtc base=utc,clock=host`; after a host resume the app writes `/mnt/mac/time` and
-  raises an event the guest uses to step its clock (D7, M-10).
+- Time: `-rtc base=utc,clock=host`, so the machine's clock chip tells the Mac's time, also after
+  a stop. The guest's kernel compares it with the CPU's counter once a minute, and at once when
+  the chip's alarm rings, and steps its clock by what the machine missed (operator vote M146,
+  ARCHITECTURE 22.6). The app does nothing for it. Measured with a machine that was stopped; a
+  Mac that slept has not been measured (D7).
 - Power: Quit -> QMP `system_powerdown` (4.4); guest-
   initiated shutdown -> QEMU exits -> XPC invalidation -> the window closes cleanly. Sleep
   ahead: `NSWorkspace.willSleepNotification` -> `/mnt/mac/power` event -> guest flushes;
-  resume -> time resync.
-- Suspend to disk (vote M4: Close = suspend, like Parallels): `migrate "file:state"` with
-  the disk images untouched, restore with `-incoming` (E4), then `cont`: a machine that was
-  stopped for the save comes back stopped. What the app owes besides: the state goes before the
-  machine runs on, since it belongs to the disk as it was; a machine type with a version, since an
-  update of the app brings another QEMU; the guest's clock, which is behind by the time it was
-  saved; and a file that nobody else can read, since it holds the guest's memory. With OpenGL
-  there is no save (E4): what Close does then is open.
+  after it the guest's clock puts itself right.
+- Closing the window puts the machine away (votes M4 and M145; `macrunner/app/src/saved.rs`, `seal.rs`).
+  The app stops the machine and has QEMU write its memory to a socket that it hands over the
+  monitor (`getfd`, `migrate fd:`), seals the stream as it comes (AES-256 in counter mode, an HMAC
+  over each piece) and writes it to `system/state` beside the images. The key is made for this one
+  state and is in the Mac's keychain; the keys of an open home are in that memory, so the plain
+  stream is in no file. The next start gives QEMU `-incoming defer`, opens the state and has it read
+  the same way, and `cont` lets the machine go on.
+  - The order keeps what a person has. The state and its page (what it belongs to, and where the
+    window was) are on the disk before QEMU ends, and the page gets its name when QEMU has ended, if both
+    images are still what they were when the memory was out. So a crash before that leaves a machine that
+    runs or a system that starts anew, and never a state beside disks that went on without it. Loading
+    takes the page away, and has that on the disk, before the machine runs: a state is used once.
+  - The compiler holds the app to that order: to run a machine takes a `Free`, which there is once no page
+    is there, and to name a page an `Ended`, which there is once the app has let go of QEMU for good. QEMU is
+    waited for before that, 6 s at most; one that takes longer let go of both images when the memory was out,
+    and nobody can tell it to run. On the monitor's side a machine whose memory is out is not told to go on,
+    and one that stopped for a reason of its own (the Mac's disk is full) is not put away: it goes on, or is
+    asked about. So is one that QEMU does not have run again when it could not be put away.
+  - A state belongs to the helper that wrote it (the SHA-256 of its program), the Mac's processor,
+    the machine's arguments and both images, by their size and times. If one differs, or the file is
+    damaged, the app starts the system from the beginning, which for the disk is a power cut at the
+    moment of the save, and says so with the reason. The reason is in `system/state.lost` until it was
+    said, so an app that ends before that says it at its next start. So does one that a Quit ended while the
+    page could not be named. That is why no machine type with a version is named: another helper never loads it.
+  - The same file is there from before the first byte of a state, and says then that the app ended before all of
+    it was on the disk. It goes when the page has its name or the machine goes on. So the start after an app, a
+    helper or a Mac that ended in the middle of a save tells what became of the machine. If the helper ends then
+    and the app does not, the app says at once that what was open is lost.
+  - What this Mac refuses now takes nothing away. The keychain is locked, or the person said no to its
+    question: nothing starts, and the app asks. Try Again; Quit, and the state stays; or Start From the
+    Beginning. It asks the same when the helper is ended while it reads the state, or the file does not read:
+    only bytes that are not the state's own, and QEMU's word that it cannot load them, are for good. A state
+    that is not read after 20 s is asked about too: Keep Waiting, or Start From the Beginning.
+  - A test's run says where its keys go (`--state-keys <dir>`), and the names of those keys begin with
+    `test-`. So a run on a person's home that looks in the other place does not take a key for one that is
+    gone, and one that was told of no place does not start beside a machine that waits.
+  - The keychain is the login keychain, a file on this Mac's disk that the Mac's login password opens. So
+    what is saved, with the keys of the homes that were open, is as safe as that password. And the
+    homes stay open: whoever opens the app while that person is logged in to the Mac is in the session,
+    and no passphrase is asked for. Quit is what closes them.
+  - `saved-keys` in the person's directory has the name of each key from before it is kept until the
+    keychain has deleted it, so there is none that nobody knows of. The keys that no page names are deleted
+    once the machine runs, on a thread of their own. What macOS does, measured on 2026-12-26 with two
+    copies of the program that are signed apart, which is what an app and its next version are: it asks the
+    person before the later one reads a key, and never lets it delete one (-25244). Such a key stays, and
+    leaves the list; its state is gone, and it opens only a copy that somebody made of that. With the keychain locked macOS asks for
+    its password at each of these calls, and the app stands still where it keeps or reads a key until that
+    is answered.
+  - No backup takes a state (`NSURLIsExcludedFromBackupKey`): it is as large as the guest's memory and new
+    at every Close, and one that comes back from a backup has no key once it was used.
+  - A state leaves 1 GB of the Mac's disk to everybody else. That is looked at before the window goes and after
+    each 64 MB.
+  - If the save fails, the window comes back with the reason and the machine goes on. A save that has
+    not ended after 20 s brings the window back with a question: keep waiting, or cut the power.
+  - The guest's clock is behind by the time away until its kernel looks at the clock chip, which it does once
+    a minute (vote M146).
+  - What the machine had to do with the outside ends: its connections through the network, and the
+    files that were open over the line to the Mac. The line's mounts come back by themselves (4.4).
+  - With OpenGL there is no save (E4): the window closes, the machine is paused and stays in memory,
+    and a click in the Dock lets it go on. Quit wakes it to shut it down.
+  - A system that `--boot` started, and an app without its own helper, have no state: closing the
+    window is Quit there.
 
 ---
 
@@ -1812,6 +1933,7 @@ overturn any of them.
 | F24 power-off | a kernel control file only the host owner can open (`off` -> PSCI `SYSTEM_OFF`, `reboot` -> `SYSTEM_RESET`), written in userspace after the sessions are ended and stratumd is halted; the power-key driver does all of it itself (4.4) | votes M16 (2026-11-14), M131 (2026-12-25) | a power syscall; the key driver sending a note to the service supervisor |
 | F25 who may power off | a fork-grantable right of its own, `CAP_POWER` (bit 15), for the power-key driver, beside `CAP_HOSTOWNER`; an imperium may confer it (`docs/POWER-DESIGN.md` 2) | votes M124 (2026-12-24), M132 (2026-12-25) | the host owner alone, which no program that the system starts can be; every process of the system's identity |
 | F26 the sessions at Quit | every login session ends first, and with it every program of a user's; unsaved work is lost, as at a logout (`docs/POWER-DESIGN.md` 4) | vote M125 (2026-12-24) | no session is ended: what a program has not closed or synced is lost; login ending its own session, a third axis on the kill gate |
+| F27 a newer guest in a newer app | the old system stays and a new one is made beside it when the person asks; either can be gone back to (4.7). For the test versions only | vote M142 (2026-12-25) | going on with the old one for ever; writing the new files into the person's pool |
 | F17 capturing the pointer | the person's chord, Control-Command-G, now; a surface's own request once the guest can reach the app (4.2, 4.4) | aux, 2026-11-12, under the 2026-09-01 authorization | capture on a click or on full screen; a chord of modifiers alone; motion straight from the device |
 
 ## 12. What was not read, and what is UNVERIFIED

@@ -2,16 +2,17 @@
 id: seam-pouch-readyfd-aba
 type: seam
 title: "The lazy ready-fd open can bind the old connection's fd after slot reuse"
-status: open
+status: closed
+closed-by: chg-2026-12-25-a-socket-is-a-descriptor
 surface: [sub-pouch-net]
 opened-by: chg-2026-06-18-net6b4-close
 tracker: "#222"
 created: 2026-08-01
-updated: 2026-08-01
+updated: 2026-12-25
 ---
 ## Owed
 
-`pouch_sock_poll_fd` drops [[lock-pouch-sock-table]] across the
+`pouch_sock_poll_fd` drops the slot table's lock across the
 `SYS_open` of `/net/<proto>/N/ready`, then re-acquires to publish. It
 reconciles the two outcomes it can SEE (the slot went vacant; a peer won
 the race) -- but not a close-and-REUSE of the same slot index in that
@@ -29,3 +30,9 @@ had no vault node yet.
 A per-slot generation counter for the WHOLE table (bumped at alloc), and
 a re-check of it alongside `in_use` at every publish point. That also
 retires the same class for `kernel_fd` and `ctl_fd`.
+
+## Closed
+
+There is no second descriptor to open lazily: a conversation's readiness is asked of its
+`data` file (Pouch 0079), and the slot table went with 0084
+([[chg-2026-12-25-a-socket-is-a-descriptor]]).

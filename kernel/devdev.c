@@ -27,6 +27,7 @@
 
 #include <thylacine/cons.h>
 #include <thylacine/dev.h>
+#include <thylacine/errno.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/random.h>
@@ -583,7 +584,7 @@ static long devdev_write(struct Spoor *c, const void *buf, long n, s64 off) {
         return n;                               // v1.x ergonomic; the CSPRNG
                                                 // reseeds on its own cadence)
     case DEV_KIND_FULL:                         // full disk -- writes fail
-        return -1;
+        return -T_E_NOSPC;
     case DEV_KIND_CONS:                         // the shared console-output path
         return cons_output_write(buf, n);
     case DEV_KIND_CONSCTL:                      // LS-8b: stty-style +/-flag parse

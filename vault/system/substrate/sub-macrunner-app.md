@@ -20,7 +20,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-11
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -64,10 +64,18 @@ between. It starts its own QEMU, hidden in the app's bundle
   so a caller with a long path starts the app in the socket's directory.
 - **The window** is 1280x800 points, titled Thylacine, resizable down to
   640x400 points, and goes
-  full screen (Control-Command-F). Command-Q quits; closing the window quits,
-and the window stays until the machine has ended.
+  full screen (Control-Command-F). Command-Q quits. Closing the window, by its button or by
+  **Close Window** in the menu, puts the machine away and ends the app
+  ([[sub-mac-app-machine]]; votes M4, M145); with `--gl` the machine is stopped and stays in memory,
+  and a click in the Dock shows the window again and runs it. Where neither can be, it is a Quit,
+  and the window stays until the machine has ended.
   Either way everything the guest holds is let go of first, and the releases
   are given up to half a second to reach QEMU.
+- **Check for Updates** is in the app's menu when the app has Sparkle in it
+  ([[sub-mac-app-machine]]); any other never looks, and a timed run or a test's does not either. While a
+  newer version waits for this one's end, closing the window saves nothing: the app asks whether to shut
+  down, or the window stays (`Now.update`). The question goes by itself when that version turns out to be
+  no good (`update_changed`), so it never asks about what is not so any more.
 - **The guest is told the window's size** (`Console.SetUIInfo`): the view's
   size in pixels, and the size in millimetres of a screen that many POINTS
   across at 96 to the inch, so that a guest which takes its scale from pixels
@@ -218,6 +226,13 @@ and the window stays until the machine has ended.
   it leads now, and no link in it is followed later. A path that cannot be a line of text is shared for this run, and the
   person is told that it will not be remembered. A folder from `--share` is
   this run's alone and is not written there.
+- **The System menu**, there when the machine is a person's own system
+  ([[sub-mac-app-machine]]), says which app made it, and lists the ones that are kept
+  beside it, each to change back to. **Start With This Version's System** is in it
+  while no system there was made from the guest that this app carries. A change is
+  asked about first, with the room it takes; what would refuse it is found out before
+  the guest is shut down for it. No question is put over another one, and none about
+  a system while a machine is read or on its way down (`may_change`).
 - **The click that activates the window is not sent** to the guest (AppKit's
   `acceptsFirstMouse:` default).
 - **A test's arguments** (`view::Options`): `--stats`, `--no-activate`,
@@ -272,7 +287,10 @@ so QEMU takes keys and the pointer in the order they happened. A `monitor`
 thread (`listen`) reads all QEMU says there, from the greeting to the end: the
 answers it hands to whoever asked, the reason of a `SHUTDOWN` it keeps, a
 `STOP` after a write that failed is told as a pause, and a `RESUME` is an event
-for the input thread (`Input::Runs`). It reads whether or not a command is
+for the input thread (`Input::Runs`). The machine is told to run in two ways: `Input::Run` starts it and takes a
+`saved::Free`, the word that no saved memory waits beside its disks; `Input::Continue` has one that stopped go on, and
+is refused once the memory is out (`Hands.away`). To put it away (`Input::PutAway`) the thread lets go of what is
+held, sends `stop`, and asks `query-status`: a machine that is not `paused` then had stopped for a reason of its own. It reads whether or not a command is
 asked, because QEMU keeps what is not read without a bound, and a guest that
 starts over and over decides how much that is. A guest of ours does not
 keep that order between devices: Lictor drains its input devices one after
@@ -562,7 +580,8 @@ in another, so a drag should be told where it ends; no test drags.
 
 What QEMU does with it, read in 11.1.3 (`ui/console.c`, `qemu_console_set_ui_info`;
 `hw/display/virtio-gpu-base.c`, `virtio_gpu_ui_info`): it drops a repeat of the
-same size, and otherwise a timer on the real-time clock, which runs while the
+same size, so after a load, which brings the device's old state back, a size with one bit of a millimetre changed goes
+ahead of the right one (`UiInfo::another`); and otherwise a timer on the real-time clock, which runs while the
 machine does not, hands the size to the device. The device overwrites the size
 its `xres` and `yres` properties seeded, answers `GET_DISPLAY_INFO` and
 `GET_EDID` from it, and raises `VIRTIO_GPU_EVENT_DISPLAY`. Measured with no
@@ -607,6 +626,12 @@ for half a second at most, until the input thread has handed QEMU what was
 queued (`Input::Sync`, answered in its turn). QEMU lifts the keys itself when
 a display client goes away (`ui/dbus-console.c`), and not the buttons; and an
 app that is killed runs none of this.
+
+**Close.** `Leaving::Saving` stands from the moment the window goes until the state is on the disk. The
+input thread has QEMU stop, take the socket and write (`Input::PutAway`; `TakeOut` is the way back,
+before the first `Run`), and tells the main thread, which ends the machine only when the page is
+durable. A Quit that comes meanwhile waits for that. After 20 s the window comes back with a question,
+whose sheet does not keep AppKit from ending the app: the state may be there before the answer is.
 
 **The pointer the Mac wears.** The display thread keeps the last image and
 whether the guest shows it. On a tick, if either changed or the view's scale
@@ -796,6 +821,9 @@ every step of a drag is a mode the guest sets at every step.
 - **Nobody has clicked the Folders menu.** Tests cover the list, what a
   session answers after a change of it, and the file; the menu, the sheet that
   asks for a folder and the one that says what went wrong are untried.
+- **Sparkle's windows are driven on a Mac that is nobody's** (`macrunner/updates/test.sh`), with an app that
+  has no system in it. What a Close does while a version waits has a unit test (`Now::closing`); that the
+  window asks for it then is by reading, and a guest that ran behind an update has not been seen.
 - **Where it departs from the design's text.** `docs/MAC-RUNNER.md` 4.2 has the
   mapped scanout uploaded into an IOSurface-backed texture; the app uses an
   ordinary texture and `replaceRegion`. 4.5 names the `qemu-display` crate; the app makes its few

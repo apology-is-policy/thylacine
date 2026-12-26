@@ -278,7 +278,7 @@ s64 dev9p_open_errno(struct Spoor *c) {
 // a 9P-client-layer bug rather than a server verdict -> EIO.
 //
 // Note what does NOT need a registry entry: a server errno crosses BY VALUE,
-// named or not (ENOTEMPTY 39 has no T_E_* name). pouch's __syscall_ret and
+// named or not (EMLINK 31 has no T_E_* name). pouch's __syscall_ret and
 // libthyla-rs's Error::from_syscall_return both map numerically, so the
 // motivating cases (unlink-a-directory, rmdir-a-non-empty-directory) reached
 // userspace correctly with no ABI append at all. Only errnos the KERNEL
@@ -1411,6 +1411,7 @@ struct Spoor *dev9p_attach_client(struct p9_client *client, u32 root_fid) {
         spoor_clunk(c);
         return NULL;
     }
+    p->at_root = true;
     c->aux = p;
     // Per-instance device number (Plan 9 Chan.dev). EVERY dev9p Spoor shares
     // dc='9' and every attach root has qid.path 0, so without a per-session
@@ -1546,6 +1547,23 @@ static bool dev9p_lends(struct Spoor *c) {
     return p && !p9_client_is_gone(p->client);
 }
 
+static struct Spoor *dev9p_again(struct Spoor *c, int *why) {
+    struct dev9p_priv *p = priv_of(c);
+    if (!p || !p->attached_owner) return NULL;
+    return p9_attached_again(p->attached_owner, c, why);
+}
+
+static const void *dev9p_family(const struct Spoor *c) {
+    const struct dev9p_priv *p = c ? (const struct dev9p_priv *)c->aux : NULL;
+    return p && p->magic == DEV9P_PRIV_MAGIC && p->attached_owner ? p->attached_owner->again : NULL;
+}
+
+static u64 dev9p_newest(const struct Spoor *c) {
+    const struct dev9p_priv *p = c ? (const struct dev9p_priv *)c->aux : NULL;
+    return p && p->magic == DEV9P_PRIV_MAGIC && p->attached_owner
+               ? p9_attached_newest(p->attached_owner, c) : 0;
+}
+
 static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
                                     const char **name, int nname) {
     struct dev9p_priv *src_priv = priv_of(c);
@@ -1669,6 +1687,7 @@ static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
         __atomic_store_n(&new_priv->lock_ident, ident, __ATOMIC_RELEASE);
         new_priv->wb_gen  = src_priv->wb_gen;
         new_priv->wb_name = src_priv->wb_name;
+        new_priv->at_root = src_priv->at_root;
     }
     // A navigation handle's sample (votes M22a, M27); an open takes its own.
     if (nc->qid.type == 0)
@@ -4457,6 +4476,9 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .attach   = dev9p_attach_spec,
     .walk     = dev9p_walk,
     .lends    = dev9p_lends,
+    .again    = dev9p_again,
+    .family   = dev9p_family,
+    .newest   = dev9p_newest,
     .walk_attrs = dev9p_walk_attrs,   // POUNCE: Twalkgetattr (the stalk fast path)
     .open_cached = dev9p_open_cached, // FID-LIFECYCLE: the fidless cached open
     .stat     = dev9p_stat,

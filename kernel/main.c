@@ -61,6 +61,7 @@
 #include <thylacine/vdso.h>     // vdso_init (the clock vDSO page, #343)
 #include <thylacine/weft.h>
 #include <thylacine/loom.h>     // loom_retire_init / loom_retirer_main
+#include <thylacine/clockwatch.h>
 #include <thylacine/cons.h>     // console_mgr_main (A-4c-1)
 #include <thylacine/dev.h>
 #include <thylacine/9p_attach.h>  // p9_closer_start (FID-LIFECYCLE section 9)
@@ -462,10 +463,10 @@ void boot_main(void) {
     if (!timer_init(1000)) {
         extinction("timer_init failed (CNTFRQ_EL0 = 0 or hz out of range)");
     }
-    // LS-K: read the PL031 RTC once + anchor CLOCK_REALTIME to the monotonic
+    // LS-K: read the PL031 RTC + anchor CLOCK_REALTIME to the monotonic
     // counter. Runs after timer_init (g_freq set, timer_now_ns live) and after
     // the MMU/vmalloc are up (gic_init mapped MMIO above), strictly before
-    // smp_init (the write-once-before-SMP anchor discipline). Fails soft to a 0
+    // smp_init, so no other CPU tells the time before it is set. Fails soft to a 0
     // epoch (no extinction) -> realtime reads 1970 + uptime if no RTC.
     timer_set_wallclock_anchor(rtc_read_epoch_seconds());
     if (!gic_attach(TIMER_INTID_EL1_VIRT, timer_irq_handler, NULL)) {
@@ -805,8 +806,9 @@ void boot_main(void) {
     }
     // net-6b-2b: the global dev9p.poll-pump kthread. Drives the 9P elected reader
     // for outstanding readiness probes (a poll() caller parks, so nothing else
-    // pumps the reader) + walks the poll hook lists in process context. Parked
-    // until the first /net poll submits a probe; no cost when nothing polls.
+    // pumps the reader) + walks the poll hook lists in process context, and reads
+    // for a 9P server whose answers nobody reads (docs/SRV-DRAIN-DESIGN.md).
+    // Parked until a poll submits a probe or a server asks.
     {
         struct Thread *poll_pump = thread_create(kproc(), dev9p_poll_pump_main);
         if (!poll_pump) extinction("boot_main: dev9p_poll_pump alloc failed");
@@ -816,6 +818,9 @@ void boot_main(void) {
     // 9): it sends the Tclunks a dying thread could not, and spawns a spare
     // when it takes work. Idle until the first hand-off; no cost otherwise.
     if (p9_closer_start() != 0) extinction("boot_main: p9 closer alloc failed");
+
+    // The clock chip's interrupt, for the wall clock's look at the chip.
+    clockwatch_init();
 
     // G-3 (R2-F3): the orphaned-weave reaper -- force-reclaims a dead
     // compositor's stale client weave mappings after a bounded grace
@@ -903,6 +908,10 @@ void boot_main(void) {
     // "EXTINCTION:" prefix are the binding tooling ABI (TOOLING.md §10).
     uart_puts("  tests: DISABLED (KERNEL_TESTS=OFF production build)\n");
 #endif
+
+    // The look itself, once a minute. After the suite, whose tests of the timed sleepers
+    // count every one there is: this thread always is one.
+    clockwatch_start();
 
     // Wait for ticks to confirm IRQ delivery, then print the count.
     // 5 ticks at 1000 Hz = 5 ms — enough to demonstrate the path is

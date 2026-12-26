@@ -42,7 +42,7 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 72
+## Open seams: 70
 
 - [[seam-242-selftest-nonfatal]] (sub-netd-nic)
 - [[seam-350-async-eagain]] (sub-kernel-ninep-client)
@@ -94,10 +94,8 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-pouch-errno-channel]] (sub-pouch-seam, sub-pouch-fs, sub-pouch-net)
 - [[seam-pouch-forkpty]] (sub-pouch-tty)
 - [[seam-pouch-process-shared]] (sub-pouch-thread)
-- [[seam-pouch-readyfd-aba]] (sub-pouch-net)
 - [[seam-pouch-sendmsg]] (sub-pouch-net)
 - [[seam-pouch-sigmask-per-thread]] (sub-pouch-signal)
-- [[seam-pouch-sock-single-user]] (sub-pouch-net)
 - [[seam-proc-find-no-refcount]] (sub-kernel-proc)
 - [[seam-proc-name-torn-read]] (sub-kernel-devproc, sub-kernel-devctl, sub-kernel-proc)
 - [[seam-proxy-coord-eof]] (sub-stratum-session)
@@ -119,12 +117,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-26 [[chg-2026-12-26-a-kept-copy-under-every-name]] — nora finds a kept copy under every name of its file
+- 2026-12-26 [[chg-2026-12-26-a-key-for-imperium-at-the-first-start]] — The first start asks for a key for administrator rights, and Enter goes without
+- 2026-12-26 [[chg-2026-12-26-a-wait-is-as-long-as-asked]] — A futex wait past an hour, and a poll or select past 24.8 days, end when they were told to
+- 2026-12-26 [[chg-2026-12-26-a-window-that-can-be-closed]] — Closing the Mac app's window puts the machine away, a new version's system comes beside the old one, and the app brings itself up to date
+- 2026-12-26 [[chg-2026-12-26-an-image-for-people]] — An image for people holds what a list lets in, and brings the notices of what others made
+- 2026-12-26 [[chg-2026-12-26-lost-output-is-no-success]] — Output that nobody took is no success, in every coreutil, curl and wget; echo's line is one write
+- 2026-12-26 [[chg-2026-12-26-the-clock-follows-the-chip]] — The wall clock follows the clock chip after the machine stood still, and Pouch's sleeps are intervals
 - 2026-12-25 [[chg-2026-12-25-a-gone-terminal-refuses-a-write]] — A write to a terminal whose master has closed is an error, and not taken as written
-- 2026-12-25 [[chg-2026-12-25-a-limit-that-lets-go]] — Five wrong recovery phrases close a name for a minute
-- 2026-12-25 [[chg-2026-12-25-a-logout-that-ends]] — A logout ends all that the session started, and the home is let go of when nobody uses it
-- 2026-12-25 [[chg-2026-12-25-a-recovery-in-two-steps]] — A recovery saves nothing before its new phrase is written down
-- 2026-12-25 [[chg-2026-12-25-a-size-of-its-own]] — A program on a pts takes its size from that pts, and each screen keeps its own cursor
-- 2026-12-25 [[chg-2026-12-25-a-sound-device-that-can-be-saved]] — The Mac app's QEMU saves a machine with its sound device, that device does not trust its guest, and nocturned plays no period twice
-- 2026-12-25 [[chg-2026-12-25-a-tag-gets-its-terminal]] — A program that a pane's tag names has what a program has at a prompt, and a closed pane ends its terminal at once
-- 2026-12-25 [[chg-2026-12-25-an-image-that-does-not-name-its-builder]] — No program of the image says on whose machine it was built, and an image for people is refused if one does
 <!-- generated:end -->

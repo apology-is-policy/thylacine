@@ -2099,6 +2099,118 @@ void test_vivarium_futex_decide(void) {
     }
 }
 
+// vivarium.futex_wait_time -- torpor waits an hour at most, and a FUTEX_WAIT may ask
+// for more. The numbers are written out: a limit that moved would move both sides of
+// a comparison with the constant.
+void test_vivarium_futex_wait_time(void) {
+    const s64 hour_us = 3600000000ll;
+    const s64 top     = 0x7FFFFFFFFFFFFFFFll;
+    static const struct { s64 sec, nsec, us; bool cut; } ok[] = {
+        { 0, 0, 0, false },                          // a look, not a wait
+        { 0, 1, 1, false },                          // a wait, not a look
+        { 0, 1000, 1, false },
+        { 0, 1001, 2, false },
+        { 1, 999999999, 2000000, false },
+        { 3599, 999999000, 3599999999ll, false },
+        { 3599, 999999999, 3600000000ll, false },    // rounded up to the hour: not cut
+        { 3600, 0, 3600000000ll, false },
+    };
+    for (u32 i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+        s64 us = -7;
+        bool cut = !ok[i].cut;
+        TEST_ASSERT(vivarium_futex_wait_us(ok[i].sec, ok[i].nsec, &us, &cut), "a valid time");
+        TEST_EXPECT_EQ(us, ok[i].us, "the time in microseconds, rounded up");
+        TEST_EXPECT_EQ(cut, ok[i].cut, "a time of an hour at most is not cut");
+    }
+
+    static const struct { s64 sec, nsec; } longer[] = {
+        { 3600, 1 }, { 3601, 0 }, { 7200, 0 },
+        { 0x7FFFFFFFFFFFFFFFll / 1000000, 0 },       // the last that fits as microseconds
+        { 0x7FFFFFFFFFFFFFFFll / 1000000 + 1, 0 },
+        { 0x7FFFFFFFFFFFFFFFll, 999999999 },         // "for ever"
+    };
+    for (u32 i = 0; i < sizeof(longer) / sizeof(longer[0]); i++) {
+        s64 us = -7;
+        bool cut = false;
+        TEST_ASSERT(vivarium_futex_wait_us(longer[i].sec, longer[i].nsec, &us, &cut),
+                    "a time longer than an hour is valid");
+        TEST_EXPECT_EQ(us, hour_us, "it is cut to an hour");
+        TEST_ASSERT(cut, "and the cut is told");
+    }
+
+    s64 us = -7;
+    bool cut = false;
+    TEST_ASSERT(!vivarium_futex_wait_us(-1, 0, &us, &cut), "negative seconds are refused");
+    TEST_ASSERT(!vivarium_futex_wait_us(-top - 1, 0, &us, &cut), "the least number too");
+    TEST_ASSERT(!vivarium_futex_wait_us(0, -1, &us, &cut), "negative nanoseconds are refused");
+    TEST_ASSERT(!vivarium_futex_wait_us(0, 1000000000, &us, &cut), "a whole second of them too");
+    TEST_ASSERT(!vivarium_futex_wait_us(7200, 1000000000, &us, &cut), "also behind a long time");
+    TEST_ASSERT(us == -7 && !cut, "a refusal writes nothing");
+    TEST_ASSERT(!vivarium_futex_wait_us(1, 0, NULL, &cut), "a NULL time is refused");
+    TEST_ASSERT(!vivarium_futex_wait_us(1, 0, &us, NULL), "a NULL cut is refused");
+
+    // -110 is what the caller reads as "your time is over".
+    TEST_EXPECT_EQ(vivarium_futex_wait_answer(-110, false), -110ll, "a whole wait ran out");
+    TEST_EXPECT_EQ(vivarium_futex_wait_answer(-110, true), 0ll, "a cut wait ran out: go on");
+    static const s64 through[] = { 0, -4, -14, -22 };   // a wake, EINTR, EFAULT, EINVAL
+    for (u32 i = 0; i < sizeof(through) / sizeof(through[0]); i++) {
+        TEST_EXPECT_EQ(vivarium_futex_wait_answer(through[i], false), through[i], "as it is");
+        TEST_EXPECT_EQ(vivarium_futex_wait_answer(through[i], true), through[i], "cut or not");
+    }
+}
+
+// vivarium.futex_wait_cut -- the call itself, with an "hour" of 5 ms. A wait that asked for
+// more ends as a wake, and one that asked for less has had its time.
+static struct { u64 va; long rc[2]; u64 took_ns[2]; volatile bool over; } g_fc;
+
+static long fc_waits(void *arg) {
+    (void)arg;
+    const u32 word = 1;
+    const s64 time[2][2] = { { 3600, 0 }, { 0, 3000000 } };
+    for (u32 i = 0; i < 2; i++) {
+        struct exception_context x;
+        for (int r = 0; r < 31; r++) x.regs[r] = 0;
+        if (uaccess_copy_out(g_fc.va, &word, sizeof(word)) != 0 ||
+            uaccess_copy_out(g_fc.va + 64u, time[i], sizeof(time[i])) != 0) break;
+        x.regs[8] = VIV_LINUX_FUTEX; x.regs[0] = g_fc.va; x.regs[1] = VIV_FUTEX_PRIVATE_FLAG;
+        x.regs[2] = word;            x.regs[3] = g_fc.va + 64u;
+        const u64 t0 = timer_now_ns();
+        TEST_SYSCALL_DISPATCH(&x);
+        g_fc.took_ns[i] = timer_now_ns() - t0;
+        g_fc.rc[i] = (long)x.regs[0];
+    }
+    __atomic_store_n(&g_fc.over, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+// No note is posted before both waits are over.
+static bool fc_until_over(void *arg) {
+    (void)arg;
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (!__atomic_load_n(&g_fc.over, __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
+    return false;
+}
+
+void test_vivarium_futex_wait_cut(void) {
+    struct Proc *p = test_caught_proc(/*linux_pheno=*/true);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    g_fc.over  = false;
+    g_fc.rc[0] = g_fc.rc[1] = 0x7fffffff;
+    g_fc.took_ns[0] = g_fc.took_ns[1] = 0;
+    g_fc.va    = test_user_pages(p, PAGE_SIZE);
+    const s64 hour = g_viv_futex_longest_us;
+    g_viv_futex_longest_us = 5000;
+    struct test_caught_leg leg = test_caught_run(g_fc.va ? p : NULL, fc_waits, fc_until_over, NULL, NULL, false);
+    g_viv_futex_longest_us = hour;
+    test_caught_proc_free(p, &leg);
+    TEST_ASSERT(leg.joined && g_fc.over, "both waits came to an end");
+    TEST_EXPECT_EQ(g_fc.rc[0], 0L, "a cut wait that ran out is a wake");
+    TEST_EXPECT_EQ(g_fc.rc[1], -(long)T_E_TIMEDOUT, "a whole one that ran out is over");
+    // Whoever asks again after a wake would otherwise do so without a pause.
+    TEST_ASSERT(g_fc.took_ns[0] >= 4990000u, "the cut wait slept until the cut");
+    TEST_ASSERT(g_fc.took_ns[1] >= 2990000u, "the whole one for its time");
+}
+
 // -----------------------------------------------------------------------------
 // vivarium.wait4_domain — the option-word map (LINEAGE L-6b, §5.5).
 //
@@ -2825,12 +2937,14 @@ void test_vivarium_signote_reverse(void) {
     TEST_ASSERT(viv_signote_to_signal(VIV_SIGNOTE_USR1) == VIV_SIGUSR1, "usr1 is SIGUSR1's");
     TEST_ASSERT(viv_signote_to_signal(VIV_SIGNOTE_USR2) == VIV_SIGUSR2, "usr2 is SIGUSR2's");
 
-    // The Linux default-action table. Only these three do nothing by default;
+    // The Linux default-action table. Of the signals, only these three do nothing by default;
     // getting the set wrong either drops a signal that should kill (too many)
     // or lets a queue fill with notes nothing consumes (too few).
     TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_CHILD_EXIT), "SIGCHLD");
     TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_WINCH), "SIGWINCH");
     TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_CONT), "SIGCONT");
+    TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_THREADINT) &&
+                viv_signote_to_signal(VIV_SIGNOTE_THREADINT) == 0, "threadint, which is no signal's");
 
     TEST_ASSERT(!viv_signote_default_is_ignore(VIV_SIGNOTE_INTERRUPT), "SIGINT kills");
     TEST_ASSERT(!viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_HUP), "SIGHUP kills");
@@ -3550,7 +3664,8 @@ void test_vivarium_listen_decide(void) {
 // -- truncating a sub-millisecond wait to 0 turns a poll into a spin, and a
 // spin is the failure a poll loop would never notice and never stop paying for.
 void test_vivarium_timespec_to_ms(void) {
-    s32 ms = -99, err = -1;
+    s64 ms = -99;
+    s32 err = -1;
 
     TEST_ASSERT(vivarium_timespec_to_ms(0, 0, &ms, &err), "zero timespec converts");
     TEST_ASSERT(ms == 0, "and is 0 ms -- a genuine non-blocking poll");
@@ -3567,10 +3682,19 @@ void test_vivarium_timespec_to_ms(void) {
     TEST_ASSERT(vivarium_timespec_to_ms(0, 1000000, &ms, &err), "exactly 1ms converts");
     TEST_ASSERT(ms == 1, "to 1 ms exactly -- the round-up adds nothing here");
 
+    // Past an int of milliseconds, 24.8 days, a time is still its own.
+    TEST_ASSERT(vivarium_timespec_to_ms(2592000, 1, &ms, &err), "thirty days convert");
+    TEST_EXPECT_EQ(ms, 2592000001ll, "whole, and rounded up");
+
     // Saturation, not overflow. The multiply is guarded BEFORE it happens.
-    TEST_ASSERT(vivarium_timespec_to_ms(0x7FFFFFFFFFFF, 0, &ms, &err),
+    const s64 top = 0x7FFFFFFFFFFFFFFFll;
+    TEST_ASSERT(vivarium_timespec_to_ms(top / 1000 - 1, 999999999, &ms, &err), "the longest");
+    TEST_EXPECT_EQ(ms, (top / 1000 - 1) * 1000 + 1000, "is still counted");
+    TEST_ASSERT(vivarium_timespec_to_ms(top / 1000, 0, &ms, &err), "a second more converts");
+    TEST_EXPECT_EQ(ms, top, "to the largest number");
+    TEST_ASSERT(vivarium_timespec_to_ms(top, 999999999, &ms, &err),
                 "an absurd timeout converts rather than overflowing");
-    TEST_ASSERT(ms == 0x7FFFFFFF, "saturated at INT32_MAX ms");
+    TEST_EXPECT_EQ(ms, top, "to the largest number too");
 
     // Linux's own validation.
     err = -1;
@@ -4374,39 +4498,6 @@ void test_vivarium_nanosleep_domain(void) {
 }
 
 void test_vivarium_writev_domain(void) {
-    u32 count = 0xFFFFFFFFu;
-
-    // 0 is IN domain, and that is the load-bearing case: Linux resolves the fd
-    // before it looks at the array, so writev(badfd, x, 0) must reach the
-    // handle check and answer EBADF rather than short-circuit to 0.
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(0, &count),
-                   (int)VIV_TRANSLATED, "iovcnt 0 is in domain (the fd is still checked)");
-    TEST_EXPECT_EQ((u64)count, (u64)0, "iovcnt 0 passes through as 0");
-
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(1, &count),
-                   (int)VIV_TRANSLATED, "iovcnt 1 is in domain");
-    TEST_EXPECT_EQ((u64)count, (u64)1, "iovcnt 1 passes through");
-
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(VIV_UIO_MAXIOV, &count),
-                   (int)VIV_TRANSLATED, "iovcnt == UIO_MAXIOV is in domain");
-    TEST_EXPECT_EQ((u64)count, (u64)VIV_UIO_MAXIOV, "the boundary value passes through");
-
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(VIV_UIO_MAXIOV + 1, &count),
-                   (int)VIV_FORWARD, "one past UIO_MAXIOV declines");
-
-    // Linux's third argument is an `int`, so a value with bit 31 set is NEGATIVE
-    // on the guest's side and Linux answers EINVAL. Read as u64 it is enormous,
-    // so the single unsigned comparison catches it -- this asserts that
-    // equivalence rather than assuming it.
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(0xFFFFFFFFull, &count),
-                   (int)VIV_FORWARD, "a guest-negative count declines");
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(0xFFFFFFFFFFFFFFFFull, &count),
-                   (int)VIV_FORWARD, "a full-width count declines");
-
-    // A NULL out is a caller bug; fail closed rather than write through it.
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(1, NULL),
-                   (int)VIV_FORWARD, "a NULL out declines");
-
     // The SSIZE_MAX rule. Linux checks it BEFORE writing anything, because a
     // total above SSIZE_MAX cannot be returned without colliding with the
     // negative-errno band.
@@ -4861,24 +4952,24 @@ void test_vivarium_sigtab_fork_exec_rule(void) {
     // the table; a reset that stopped one entry short, or zeroed the gate
     // field alone, passed everything above. Both arms: reset_caught must clear
     // a caught COUNT-1 row completely; reset must leave NO byte standing.
-    _Static_assert(VIV_SIGNOTE_USR2 + 1u == VIV_SIGNOTE_COUNT,
+    _Static_assert(VIV_SIGNOTE_THREADINT + 1u == VIV_SIGNOTE_COUNT,
                    "the last-entry seed must sit at COUNT-1");
     struct viv_ksigaction lst = { .handler = 0x400200ull, .flags = 0x10000000ull,
                                   .restorer = 0x400300ull, .mask = 0x4ull };
-    (void)viv_sigtab_set(tab, VIV_SIGNOTE_USR2, &lst);
-    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_USR2, &got)
+    (void)viv_sigtab_set(tab, VIV_SIGNOTE_THREADINT, &lst);
+    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_THREADINT, &got)
                 && got.flags == 0x10000000ull && got.restorer == 0x400300ull
                 && got.mask == 0x4ull,
                 "F5 pre: the COUNT-1 row is a live handler with every field set");
     viv_sigtab_reset_caught(tab);
-    TEST_ASSERT(tab->act[(u32)VIV_SIGNOTE_USR2].handler == VIV_SIG_DFL
-                && tab->act[(u32)VIV_SIGNOTE_USR2].flags == 0
-                && tab->act[(u32)VIV_SIGNOTE_USR2].restorer == 0
-                && tab->act[(u32)VIV_SIGNOTE_USR2].mask == 0,
+    TEST_ASSERT(tab->act[(u32)VIV_SIGNOTE_THREADINT].handler == VIV_SIG_DFL
+                && tab->act[(u32)VIV_SIGNOTE_THREADINT].flags == 0
+                && tab->act[(u32)VIV_SIGNOTE_THREADINT].restorer == 0
+                && tab->act[(u32)VIV_SIGNOTE_THREADINT].mask == 0,
                 "F5: reset_caught reaches the LAST entry and clears all four fields");
     TEST_ASSERT(viv_sigtab_note_ignored(tab, VIV_SIGNOTE_PIPE),
                 "F5: ...and still keeps SIG_IGN");
-    (void)viv_sigtab_set(tab, VIV_SIGNOTE_USR2, &lst);      // re-arm for the full reset
+    (void)viv_sigtab_set(tab, VIV_SIGNOTE_THREADINT, &lst);      // re-arm for the full reset
     viv_sigtab_reset(tab);
     {
         const u8 *raw = (const u8 *)tab;
@@ -6326,7 +6417,7 @@ void test_vivarium_readv_writev_guard_iovec_array(void) {
     const u64 user_ok = 0x40000ull;
     const u64 kern_va = 0x0000800000000000ull;
     const u64 closed  = 60;
-    s64 r[2][9];
+    s64 r[2][10];
     for (u32 w = 0; w < 2; w++) {
         s64 (*io)(struct Proc *, u64, u64, u64) = w ? viv_writev_for_test : viv_readv_for_test;
         r[w][0] = io(p, fd, kern_va, 1);
@@ -6338,6 +6429,7 @@ void test_vivarium_readv_writev_guard_iovec_array(void) {
         r[w][6] = io(p, closed, 0, 0);
         r[w][7] = io(p, w ? rd : wronly, kern_va, 1);
         r[w][8] = io(p, nav, 0, 0);
+        r[w][9] = io(p, nav, kern_va, 1);
     }
     const u32 calls = g_vc.calls;
     p->state = PROC_STATE_ZOMBIE;
@@ -6354,6 +6446,7 @@ void test_vivarium_readv_writev_guard_iovec_array(void) {
         TEST_EXPECT_EQ(r[w][6], -(s64)T_E_BADF, "and with no entries at all");
         TEST_EXPECT_EQ(r[w][7], -(s64)T_E_BADF, "so does a file not open for it");
         TEST_EXPECT_EQ(r[w][8], -(s64)T_E_BADF, "and one open for its name alone");
+        TEST_EXPECT_EQ(r[w][9], -(s64)T_E_BADF, "that too before a bad array");
     }
     TEST_EXPECT_EQ(calls, 0u, "none of it reached the file");
 }
@@ -7386,11 +7479,11 @@ void test_vivarium_poll_translated_long_and_short(void) {
         refused = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
         capacity_pool_unpark_for_test(room);
         for (u32 i = 0; i < VPT_MAX; i++) kept += g_vpt[i].revents == 0x55;
-        // A page each for the readiness files, the numbers and the slots past the frame.
+        // A page each for the readiness files, the numbers, the slots past the frame and their list.
         const u32 whole = p->page_budget;
-        p->page_budget  = 3;
+        p->page_budget  = 4;
         fits = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
-        p->page_budget  = 2;
+        p->page_budget  = 3;
         past = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
         p->page_budget  = whole;
         counted         = p->call_pages;
@@ -7410,8 +7503,8 @@ void test_vivarium_poll_translated_long_and_short(void) {
     TEST_EXPECT_EQ(pool1, pool0, "nothing of the pool is kept");
     TEST_EXPECT_EQ(refused, -(s64)T_E_NOMEM, "without room for its arrays a call is refused");
     TEST_EXPECT_EQ(kept, VPT_MAX, "with the caller's entries untouched");
-    TEST_EXPECT_EQ(fits, 4ll, "a page budget of its three pages serves it");
-    TEST_EXPECT_EQ(past, -(s64)T_E_NOMEM, "and one of two does not");
+    TEST_EXPECT_EQ(fits, 4ll, "a page budget of its four pages serves it");
+    TEST_EXPECT_EQ(past, -(s64)T_E_NOMEM, "and one of three does not");
     TEST_EXPECT_EQ(counted, 0u, "nothing stays counted");
     TEST_EXPECT_EQ(refs_end, 2, "and no reference taken");
 }

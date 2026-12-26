@@ -830,12 +830,15 @@ impl Command {
         // the child-end pipe fds (and File(f) handles) must drop here
         // -- the kernel either took its refcount on success, or
         // released the pipe pair on failure (no extra clean-up needed
-        // beyond Drop running). Pull the Files out of PreparedStdio
-        // into a let-binding whose scope ends after this point so the
-        // borrow checker doesn't tangle.
-        let _drop_stdin = stdin_p.keep_through_syscall;
-        let _drop_stdout = stdout_p.keep_through_syscall;
-        let _drop_stderr = stderr_p.keep_through_syscall;
+        // beyond Drop running). A child that has ended by now has left
+        // the last close of its files to this side, and with it the
+        // answer to what it wrote last.
+        drop(stdin_p.keep_through_syscall);
+        let lost = [stdout_p.keep_through_syscall, stderr_p.keep_through_syscall]
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.close().err())
+            .next();
 
         let pid = pid_or_err?;
 
@@ -845,6 +848,7 @@ impl Command {
             stdin: stdin_p.parent_keeps,
             stdout: stdout_p.parent_keeps,
             stderr: stderr_p.parent_keeps,
+            lost,
         })
     }
 }
@@ -871,9 +875,18 @@ pub struct Child {
     /// The parent end of the stderr pipe, if `Stdio::Piped` was set
     /// for stderr. Read from this to receive the child's stderr.
     pub stderr: Option<File>,
+    lost: Option<Error>,
 }
 
 impl Child {
+    /// What the server of the child's stdout or stderr refused at the file's
+    /// last close, where that fell to this side because the child had ended
+    /// already. The child could not hear it.
+    #[inline]
+    pub fn lost(&self) -> Option<Error> {
+        self.lost
+    }
+
     /// The child's process id.
     #[inline]
     pub fn pid(&self) -> i32 {

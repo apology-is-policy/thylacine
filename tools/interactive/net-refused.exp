@@ -1,14 +1,16 @@
 #!/usr/bin/expect -f
-# net-refused -- an address no machine can have is refused, and /net goes on.
+# net-refused -- a user reads the interface's ctl and changes nothing with it.
 #
-# netd is one process for the whole machine and nothing starts it again. smoltcp asserts
-# that an interface address and a next hop are some machine's, so until 2026-12-25 one line
-# written to /net/ipifc/0/ctl, which any program may do, was the end of every connection.
-# tools/host-tests/netd has the rest of what could end it; this is the way through the shell.
+# The address is the whole machine's, so /net/ipifc/0/ctl is the system's to write (mode
+# 0644, vote 224). Until 2026-12-25 any program could, and one line there with an address no
+# machine can have ended netd, and every program's connections with it. joey writes such lines
+# at every boot, as the system; tools/host-tests/netd has the rest of what could end it.
 #
-# Asserted for each bad line:
-#   1. the interface still has the address it had, so netd answers and changed nothing;
-#   2. at the end a ping still goes out by the network card, and its answer comes in.
+# Asserted:
+#   1. a user reads the file, and is refused a write to it by the shell and by ipconfig,
+#      with a line that would have been taken;
+#   2. the interface still has the address and the lease it had;
+#   3. a ping still goes out by the network card, and its answer comes in.
 
 set ::env(THYLACINE_ACCEL) hvf
 
@@ -20,27 +22,64 @@ lc_login cora kora
 lc_run_expect "cat /net/ipifc/0/status" "addr 10.0.2.15/24"
 lc_pass "net-refused: the interface has its lease"
 
-set k 0
-foreach line {
-    "add 224.0.0.1 24"
-    "add 255.255.255.255 24"
-    "add 0.0.0.0 24"
-    "add 10.0.2.15 0"
-    "add 10.0.2.15 24 239.1.1.1"
-    "add 10.0.2.15 24 0.0.0.0"
-} {
-    incr k
-    lc_send "echo $line > /net/ipifc/0/ctl"
-    # The mode tells a refused line from one that was taken with the same address.
-    lc_run_expect "grep mode /net/ipifc/0/status | tr a-z A-Z; echo asked-$k | tr a-z A-Z" "MODE DHCP"
-    lc_expect "ASKED-$k" "the answer to line $k ends"
-    lc_step "refused: $line"
+lc_run_expect "cat /net/ipifc/0/ctl && echo readable | tr a-z A-Z" "READABLE"
+lc_pass "net-refused: a user reads the interface's ctl"
+
+lc_run_expect "echo add 10.0.2.77 24 > /net/ipifc/0/ctl" "> /net/ipifc/0/ctl: open failed: permission denied"
+foreach verb {"add 10.0.2.77 24" "remove" "renew"} {
+    lc_run_expect "ipconfig --color=never $verb" "/net/ipifc/0/ctl: permission denied"
+    lc_step "refused: ipconfig $verb"
 }
-lc_pass "net-refused: six lines changed nothing, and netd answers"
+lc_run_expect "cat /net/ipifc/0/status" "addr 10.0.2.15/24"
+lc_run_expect "grep mode /net/ipifc/0/status | tr a-z A-Z" "MODE DHCP"
+lc_pass "net-refused: four refused writes changed nothing"
 
 lc_run_expect "ping --color=never -c 1 10.0.2.2" "1 transmitted, 1 received"
 lc_pass "net-refused: a ping still leaves and is answered"
 
+# A ping whose reader has left asks the host for no more: a minute's worth ends at once.
+lc_send "ping -c 60 10.0.2.2 | head -n 1 | tr a-z A-Z; echo left \$status"
+lc_within 20 {
+    -re {\nleft 0\r} { lc_pass "net-refused: a ping ends with its reader" }
+    -re {\nleft [1-9][0-9]*\r} { lc_fail "a ping whose reader left has failed: $expect_out(0,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during a ping" }
+    timeout { lc_fail "a ping goes on without a reader" }
+    eof { lc_fail "unexpected EOF during a ping" }
+}
+
+# What was fetched and could not be written is no fetch. The same file on a pipe comes first.
+lc_run_expect "mkdir /tmp/netref; echo fetched > /tmp/netref/f; echo made \$status" "made 0\r"
+lc_send "httpd -p 8099 /tmp/netref &"
+lc_expect "serving" "httpd serves the file"
+set U http://127.0.0.1:8099/f
+lc_run_expect "curl $U | tr a-z A-Z" "FETCHED"
+foreach {tag cmd says} [list \
+        cone "curl $U" "curl: write error" \
+        ctwo "curl -s $U" "" \
+        wone "wget -q -O - $U" "wget: write error"] {
+    lc_send "$cmd > /dev/full; echo $tag \$status"
+    set said 0
+    lc_within 30 {
+        -re {[\r\n](curl|wget): [^\r\n]+\r} {
+            if {$says eq "" || ![string match "*$says*" $expect_out(0,string)]} { lc_fail "$tag: not to be said here: [string trim $expect_out(0,string)]" }
+            set said 1
+            exp_continue
+        }
+        -re "\[\r\n\]$tag (\[0-9\]+)\r" {
+            if {$expect_out(1,string) ne "1"} { lc_fail "$tag: a fetch that could not be written ended with $expect_out(1,string)" }
+        }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during $tag" }
+        timeout { lc_fail "$tag did not end" }
+        eof { lc_fail "unexpected EOF during $tag" }
+    }
+    if {$said != ($says ne "")} { lc_fail "$tag: nothing was said of the lost output" }
+}
+lc_pass "net-refused: curl and wget say that their output was not taken"
+lc_send "fg"
+after 500
+lc_ctrlc
+lc_run_expect "rm -r /tmp/netref; echo tidied \$status" "tidied 0\r"
+
 lc_quit
-lc_pass "LS-CI net-refused: no line written to ipifc ends the network"
+lc_pass "LS-CI net-refused: no user changes the address of the machine"
 exit 0

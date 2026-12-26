@@ -28,7 +28,7 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## October 1 spawn and foreground recheck
 
@@ -208,6 +208,14 @@ being re-checked: reading the script to peek needs the caller's **R**, and the
 kernel still gates the actual exec on the `OEXEC` **X**-bit — so a script needs
 both, and the shell adds no gate of its own. A spawn failure (bad `$path`, a
 kernel rejection) sets `$status = 127`, the bash convention.
+
+### What a redirect's file refuses last
+
+A server may refuse a file's last writes only at the file's last close, and only that close hears it. The command's own
+is the last as a rule, and a coreutil says so and fails. When the command has ended before `spawn` lets go of the shell's
+copy, the answer comes to the shell (`Child::lost`): `say_lost` prints `ut: write error: <cause>`, and a `$status` of 0
+becomes 1. A background job's loss is printed only. A script's commands write to the stdout that the script's `ut` holds
+until its end, so `ut` closes it itself then, with the same line and status (`shell/src/main.rs`).
 
 ### A here-document is a file, not a pipe
 
@@ -552,7 +560,11 @@ argument, a missing file, a failed spawn — is not an error: it sets `$status`
 command that was not started also gets one line on the shell's stderr
 (`say_not_started`, vote M119), since it can say nothing itself: in front, behind
 (`&`), in a pipeline, in a command substitution, and when a redirect's target
-does not open (`not_run_line`, which shows a control character as `?`). An
+does not open (`not_run_line`, which shows a control character as `?`). The
+line gives the system's words for the reason (`> f: open failed: permission
+denied`), as a here-document without room, `source` and a refused `pipe()` do.
+`$errstr` after a refused start is the exception: it keeps the error's name
+(`spawn failed: NotFound`), which the manual gives to scripts. An
 *evaluator* error — non-numeric arithmetic, division by zero, an unimplemented
 form, recursion exhaustion — is an `Err` carrying a span.
 

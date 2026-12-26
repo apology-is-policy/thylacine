@@ -85,6 +85,10 @@ assert_eq "$(cfg_val "$TMP/c3n.config" FIRST_START)" n "3 constraint: FIRST_STAR
 assert_eq "$(cfg_val "$TMP/c3f.config" FIRST_START)" y "3 constraint: FIRST_START=y honored without accounts"
 assert_eq "$(cfg_val "$TMP/c3f.config" TEST_LEVERS)" n "3 constraint: TEST_LEVERS pinned n behind it"
 
+# The menu's fifth base is an image for people, which has no owner.
+{ echo 5; nblank 80; } | run --name c5 >/dev/null 2>&1
+assert_eq "$(cfg_val "$TMP/c5.config" FIRST_START)" y "3 menu: base 5 is an image for people"
+
 # --- 4. ?-help reprint (interactive) -----------------------------------------
 # '?' at the first prompt must REPRINT the long help (so it appears twice: the
 # always-shown display + the reprint) and must NOT be treated as an invalid value.

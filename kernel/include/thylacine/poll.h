@@ -38,14 +38,17 @@
 //   `Rearm` / `Resample` / `EvaluateWake`; `NoSpuriousZero`;
 //   cons_poll.tla `BUGGY_NO_REREGISTER`.
 //
-// HOOK LIFETIME — STACK-ALLOCATED FOR ONE poll CALL
+// HOOK LIFETIME — STACK-ALLOCATED FOR ONE PASS OF A poll CALL
 //
 //   One hook per pollfd, `nfds ≤ POLL_MAX_NFDS`: on the frame of
-//   `sys_poll_for_proc` up to POLL_FEW_NFDS of them, in pages of the
-//   call's own above that. The hook MUST be unregistered before the
-//   poll returns; a leftover hook is a dangling pointer the next
+//   `poll_pass` up to POLL_FEW_NFDS of them, in pages of the call's
+//   own above that. The hook MUST be unregistered before the pass
+//   returns; a leftover hook is a dangling pointer the next
 //   readiness event will walk. specs/poll.tla `NoStaleHook` is the
-//   invariant.
+//   invariant. The references that keep the polled objects alive are
+//   on the caller's frame, `sys_poll_for_proc`'s, and dropped there
+//   once the pass's frame is gone: the last one of an object closes
+//   it, which can be the deepest thing a poll does.
 //
 // PER-OBJECT LIST OWNS ITS OWN LOCK
 //
@@ -119,11 +122,11 @@
 //   dangling -> `poll_waiter_list_unregister` would spin_lock freed
 //   memory (and `poll_waiter_list_wake` would walk a freed list).
 //
-//   FIX (applied): `poll_scan_one`'s register scan RETAINS the
-//   `handle_get` obj ref (the `struct Handle` snapshot) whenever it
-//   actually registers a waiter (`pw->list != NULL`), instead of
-//   dropping it before the sleep. `sys_poll_for_proc` drops every
-//   retained ref AFTER the unregister sweep.
+//   FIX (applied): `poll_resolve_one` takes the `handle_get` obj ref
+//   (the `struct Handle` snapshot) before the pass, for every entry whose
+//   object can register a waiter or be sent a snapshot, and
+//   `sys_poll_for_proc` drops them all AFTER the pass has returned, and so
+//   after its unregister sweep.
 //
 //   Two of the three REAL registering paths are KOBJ_SPOOR, and the
 //   retained Spoor handle ref keeps the object alive TRANSITIVELY (the
@@ -531,7 +534,8 @@ struct poll_snap {
 //   < 0 — block indefinitely (no deadline).
 //   = 0 — return immediately after the first scan (a non-blocking
 //         readiness probe). No tsleep.
-//   > 0 — block for at most `timeout_ms` milliseconds.
+//   > 0 — block for at most `timeout_ms` milliseconds. SYS_POLL's own is an
+//         int; a Linux timespec and SYS_NOTE_WAIT ask for longer.
 //
 // `nfds` MUST be 1..POLL_MAX_NFDS — the bound is on the ARRAY LENGTH, not on the
 // fd VALUES in it, which may be any handle the Proc holds. specs/
@@ -553,18 +557,23 @@ struct poll_snap {
 // its CPU each re-loop; the syscall body runs interrupts-on throughout (ARCH
 // 8.12), so no re-loop holds off an interrupt.
 s64 sys_poll_for_proc(struct Proc *p, struct pollfd *kfds, u64 nfds,
-                      s32 timeout_ms);
+                      s64 timeout_ms);
+
+// The instant, on timer_now_ns's clock, at which a wait of `timeout_ms` begun at
+// `now_ns` is over. PURE. 0 is "no deadline" to a sleep and stands for timeouts <= 0
+// alone; a time past the end of the clock is the end of the clock.
+u64 poll_deadline_at(u64 now_ns, s64 timeout_ms);
 
 // The same poll, with entries the caller has already resolved: where pre[i] is
 // non-NULL the pass polls that Spoor and never looks kfds[i].fd up in `p`'s
 // handle table, so an object held outside the table (the vivarium's socket
 // readiness cache, NP-5) is polled without minting an fd for it; kfds[i].fd
 // still names the entry for the caller. The call takes its own reference per
-// pass, as a table lookup would; the caller keeps pre[i] alive across it.
+// pass, as a table lookup does; the caller keeps pre[i] alive across it.
 // pre == NULL is sys_poll_for_proc.
 struct Spoor;
 s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
-                             s32 timeout_ms, struct Spoor *const *pre);
+                             s64 timeout_ms, struct Spoor *const *pre);
 
 // Park the caller for `timeout_ms` (negative ⇒ indefinitely), then return 0,
 // or -T_E_INTR when a caught note ends the wait or is pending as it ends -- a
@@ -588,7 +597,7 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
 // wait also opts in to the caught-note unwind. Nothing is held across the sleep — no
 // lock, no handle, no ref — and the Rendez is stack-local, so nothing can
 // reference it after the return.
-s64 sys_poll_sleep_for(s32 timeout_ms);
+s64 sys_poll_sleep_for(s64 timeout_ms);
 
 // =============================================================================
 // Diagnostics.
