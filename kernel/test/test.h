@@ -153,9 +153,10 @@ bool test_strong_entropy(void);
 // Convenience macros. TEST_ASSERT short-circuits the current test on
 // failure (returns from the test_case's fn). TEST_EXPECT_EQ is a
 // thin wrapper that stringifies operands for a more useful message.
+bool test_sab(const char *msg);
 #define TEST_ASSERT(cond, msg)                                  \
     do {                                                        \
-        if (!(cond)) {                                          \
+        if (!(cond) || test_sab(msg)) {                            \
             test_fail(msg);                                     \
             return;                                             \
         }                                                       \
