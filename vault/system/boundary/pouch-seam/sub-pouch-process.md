@@ -145,10 +145,15 @@ is a Burrow.
 - `waitpid` / `wait4` → `SYS_WAIT_PID` (22), with flag and status-word
   translation; `wait4`'s `rusage` is zero-filled. `waitpid`, and `wait` and
   `system` on it, are cancellation points (0088, [[sub-pouch-thread]]); `wait3`,
-  `wait4` and `pclose` are none, as in musl. A cancelled wait has reaped nobody.
+  `wait4` and `pclose` are none, as in musl. A cancelled wait has reaped nobody; with
+  asynchronous cancellation the thread may end behind a wait that did, and the status
+  with it. A cancelled `system` ends and reaps its shell and puts SIGINT and SIGQUIT
+  back. `posix_spawn` is none either: its closes are raw calls (0088).
   `pclose` waits through the same `__pouch_wait` (0089): by its Linux number it
-  was always ENOSYS and left its child. `waitid` still is ENOSYS. Host test
-  `tools/test-pouch-wait.py`.
+  was always ENOSYS and left its child. `waitid` still is ENOSYS. So are `times`,
+  `sbrk(0)` and an aio request that ends with a signal, which gave the raw -38 back or
+  lost the signal before (0089); a cleared `sigevent` asks for signal 0, which is none.
+  `sync` does nothing and cannot say so. Host test `tools/test-pouch-wait.py`.
 - `pipe` / `pipe2` → `SYS_PIPE` (8) through a bespoke two-register asm
   shim. `dup2`/`dup3` onto a chosen target are native `DUP_TO` (0055).
 - `abort()` → one `brk #0xab06`, which the kernel turns into the fault note

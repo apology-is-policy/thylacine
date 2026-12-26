@@ -2747,6 +2747,9 @@ enum {
     // the note interrupt a listed wait; the note stays queued for the fd, and the
     // kernel never restarts for it. The write re-reads what is already pending, so
     // a note stranded behind a wait is judged by the new row.
+    // Write the first row before a second thread waits: a wait that began while no
+    // table governed the Proc is not interrupted by a caught note, whichever row
+    // comes meanwhile. The next wait is.
     //
     // A handler a row caught runs with the thread's mask, plus NOTE_DISP_MASK's notes,
     // plus the note's own family unless NOTE_DISP_NODEFER; SYS_NOTED puts the mask back
@@ -3068,7 +3071,9 @@ _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 // SYS_HANDLE_DUP_TO only, without DUP_LOWEST: x3 and x4 are the devno and the qid path
 // that SYS_FSTAT told of the file at the target. A target that is free by now, or names
 // another file, is ESTALE and nothing has changed (operator vote 234). A /srv listener is
-// no file here: as a target it is ESTALE always.
+// no file here: as a target it is ESTALE always. So is the root of a 9P session (a mount's own
+// descriptor, or its root opened by path alone): the kernel does not keep the qid that its
+// server gives the root, and SYS_FSTAT tells the server's.
 #define SYS_HANDLE_EXPECT        8u
 _Static_assert(SYS_HANDLE_DUP_LOWEST == 2u && SYS_HANDLE_MOVE == 4u && SYS_HANDLE_EXPECT == 8u,
                "descriptor replacement ABI");

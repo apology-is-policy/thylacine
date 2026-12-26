@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Exercise Pouch's waits for a child, pclose, tcdrain, tmpnam and tempnam against a mocked kernel."""
+"""Exercise Pouch's waits for a child, system, pclose, tcdrain, and the calls that nothing here answers
+(tmpnam, tempnam, times, sbrk, a signal at the end of an aio request) against a mocked kernel."""
 if not __debug__:raise SystemExit(__file__+': run without -O or PYTHONOPTIMIZE: its verdicts are asserts')
 import argparse,hashlib,json,platform,re,subprocess
 from pathlib import Path
 FILES={'process':'src/process/_pouch_process.c','waitpid':'src/process/waitpid.c','wait':'src/process/wait.c','wait4':'src/linux/wait4.c','wait3':'src/linux/wait3.c',
- 'tcdrain':'src/termios/tcdrain.c','pclose':'src/stdio/pclose.c','tmpnam':'src/stdio/tmpnam.c','tempnam':'src/stdio/tempnam.c'}
+ 'tcdrain':'src/termios/tcdrain.c','pclose':'src/stdio/pclose.c','tmpnam':'src/stdio/tmpnam.c','tempnam':'src/stdio/tempnam.c',
+ 'system':'src/process/system.c','times':'src/time/times.c','sbrk':'src/linux/sbrk.c','aio':'src/aio/aio.c','lio':'src/aio/lio_listio.c'}
+# Of the aio files, what is asked before anything is queued.
+CUT={'aio':r'(?ms)^static int submit\(.*?(?=^\tstruct aio_queue \*q = )','lio':r'(?ms)^struct lio_state \{.*?^\};\n|^int lio_listio\(.*?(?=^\tif \(mode == LIO_WAIT\) \{)'}
+TAIL={'aio':'\treturn queued(cb, op);\n}\n','lio':'\tfree(st);\n\treturn 0;\n}\n'}
 # Each fault, and the cases that have to turn red for it.
 MUTANTS={
  'never-a-cancellation-point':('process','cp ? __syscall_cp(','(cp && 0) ? __syscall_cp(',['cancellation-points']),
@@ -23,6 +28,24 @@ MUTANTS={
  'tcdrain-never-looks':('tcdrain','\tpthread_testcancel();\n','\tif (0) pthread_testcancel();\n',['tcdrain-looks-once']),
  'tmpnam-takes-any-refusal':('tmpnam',' && errno == ENOENT','',['tmpnam','tmpnam-cannot-look']),
  'tempnam-takes-any-refusal':('tempnam',' && errno == ENOENT','',['tempnam']),
+ 'system-leaves-the-shell':('system','pthread_cleanup_push(end_shell, &sh);','pthread_cleanup_push(end_shell, &sh); handlers[0].f = nothing;',['system-cancelled']),
+ 'system-shell-goes-on':('system','\tkill(sh->pid, SIGKILL);\n','\tif (!sh) kill(sh->pid, SIGKILL);\n',['system-cancelled','system-told-of-a-cancellation']),
+ 'system-shell-unreaped':('system','while (__pouch_wait(sh->pid, 0, 0, 0) < 0 && errno == EINTR);','',['system-cancelled']),
+ 'system-reaps-once':('system','0, 0, 0) < 0 && errno == EINTR','0, 0, 0) < 0 && 0',['system-cancelled-and-interrupted']),
+ 'system-int-stays-ignored':('system','sigaction(SIGINT, &sh->oldint, NULL);','',['system-cancelled']),
+ 'system-quit-stays-ignored':('system','sigaction(SIGQUIT, &sh->oldquit, NULL);','',['system-cancelled']),
+ 'system-goes-on-when-told':('system','pthread_cleanup_pop(ret == ECANCELED);','pthread_cleanup_pop(0);',['system-told-of-a-cancellation']),
+ 'system-ends-a-stranger':('system','pthread_cleanup_pop(ret == ECANCELED);','pthread_cleanup_pop(ret);',['system-shell-reaped-by-another']),
+ 'system-unsaid':('system','if (r < 0) ret = errno;','(void)r;',['system-told-of-a-cancellation']),
+ 'times-raw':('times','__syscall_ret(__syscall(SYS_times, tms))','__syscall(SYS_times, tms)',['times-and-sbrk-refuse']),
+ 'sbrk-raw':('sbrk','__syscall_ret(__syscall(SYS_brk, 0))','__syscall(SYS_brk, 0)',['times-and-sbrk-refuse']),
+ 'aio-signal-lost':('aio','if (cb->aio_sigevent.sigev_notify == SIGEV_SIGNAL && cb->aio_sigevent.sigev_signo)','if (0)',['aio-signal-refused']),
+ 'aio-cleared-refused':('aio',' && cb->aio_sigevent.sigev_signo','',['aio-cleared-event']),
+ 'aio-refusal-unsaid':('aio','cb->__err = errno = ENOSYS;','errno = ENOSYS;',['aio-signal-refused']),
+ 'lio-signal-lost':('lio','if (mode != LIO_WAIT && sev && sev->sigev_notify == SIGEV_SIGNAL && sev->sigev_signo)','if (0)',['lio-signal-refused']),
+ 'lio-cleared-refused':('lio',' && sev->sigev_signo','',['lio-cleared-event']),
+ 'lio-wait-refused':('lio','if (mode != LIO_WAIT && sev','if (sev',['lio-cleared-event']),
+ 'lio-says-again':('lio','if (errno != ENOSYS) errno = EAGAIN;','errno = EAGAIN;',['lio-signal-refused']),
  'tmpnam-takes-a-link':('tmpnam','1) < 0 && errno == ENOENT','1) > 0 || errno == ENOENT',['tmpnam']),
 }
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('musl',type=Path);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=sorted(MUTANTS));a=p.parse_args();r=Path(__file__).resolve().parents[1]
@@ -36,6 +59,9 @@ defs=['-DKERNEL_SYS_WAIT_PID='+number,'-DSYS_thyla_wait_pid='+number]
 for n in ('WNOHANG','UNTRACED','CONTINUED','PACKED'):
  v=one(proc,r'(?m)^#define WAIT_%s\s+(\d+)'%n);assert one(head,r'(?m)^#define POUCH_WAIT_%s\s+(\d+)u'%n)==v,n
  defs+=['-DKERNEL_WAIT_%s=%s'%(n,v),'-DPOUCH_WAIT_%s=%su'%(n,v)]
+# What a cleared sigevent asks for is musl's to say; the host's numbers differ.
+defs+=['-DMUSL_SIGEV_%s=%s'%(n,one(a.musl/'include/signal.h',r'(?m)^#define SIGEV_%s (\d)$'%n)) for n in ('SIGNAL','NONE','THREAD')]
+defs+=['-DMUSL_LIO_%s=%s'%(n,one(a.musl/'include/aio.h',r'(?m)^#define LIO_%s (\d)$'%n)) for n in ('READ','WRITE','WAIT','NOWAIT')]
 m=MUTANTS.get(a.mutant)
 for name,source in FILES.items():
  f=a.musl/source;inputs.append(f);s=f.read_text()
@@ -44,7 +70,8 @@ for name,source in FILES.items():
   s,n=re.subn(r'(?ms)^hidden int __pouch_pipe\(int fd\[2\]\)\n\{.*?^\}\n','',s);assert n==1
  if m and name==m[0]:
   assert s.count(m[1])==1,(a.mutant,s.count(m[1]));s=s.replace(m[1],m[2])
- code=re.sub(r'(?s)/\*.*?\*/','',s);assert not re.search(r'\bSYS_(?!thyla_)|__sys_wait4',code),(source,'asks for a Linux number')
+ if name in CUT:s=''.join(re.findall(CUT[name],s))+TAIL[name]
+ code=re.sub(r'(?s)/\*.*?\*/','',s);assert name in ('times','sbrk') or not re.search(r'\bSYS_(?!thyla_)|__sys_wait4',code),(source,'asks for a Linux number')
  (a.output/(name+'-under-test.c')).write_text(re.sub(r'(?m)^#(include|define _GNU_SOURCE).*$','/* host boundary */',s))
 (a.output/'inputs.json').write_text(json.dumps({str(q):hashlib.sha256(q.read_bytes()).hexdigest() for q in inputs},indent=2)+'\n')
 sdk=['-isysroot',subprocess.check_output(['xcrun','--show-sdk-path'],text=True).strip()] if platform.system()=='Darwin' else []

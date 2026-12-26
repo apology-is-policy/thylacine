@@ -1867,7 +1867,10 @@ owning thread. The vivarium dispatcher sets it for a call on the list, and the
   `pwrite64` and `ioctl`. A slow file is a socket, a pipe or FIFO, or a
   character device such as a pts. It is recognised by a socket-table row, or
   else by the Dev's stat type (`S_IFIFO` or `S_IFCHR`). The answer is learned
-  once per open file and cached on the Spoor.
+  once per open file and cached on the Spoor. A file whose Dev says that its bytes
+  are stored or made up (`Dev.stored`: a file of the ramfs, `/dev/zero`,
+  `/dev/full`, `/dev/random`, `/dev/urandom`) never keeps a reader waiting, so it
+  is not slow whatever its type, and no stat is asked.
 - **Never:** everything else, including every page fault.
   `userland_demand_page` clears the flag for the page-in and restores it
   afterwards. A copy-out that faults inside an interruptible `read` therefore
@@ -1898,7 +1901,7 @@ for it:
 trip per open. The bit covers the open's wait and not the walk to it: a failed walk
 has no errno to carry `EINTR` and reads as `ENOENT`, so the resolver rides a caught
 note through the walk, as a Linux path lookup does, for either phenotype. A native slow file is its stat type: `S_IFIFO`, `S_IFCHR` or
-`S_IFSOCK`. netd's `data` reports `S_IFSOCK`, and its question files `cs` and
+`S_IFSOCK`, with the same exception for `Dev.stored`. netd's `data` reports `S_IFSOCK`, and its question files `cs` and
 `dns`, whose answer may be ten seconds away, report `S_IFCHR`. Its `listen` is a
 plain file: a note that unwound the read of it would lose the connection it names.
 

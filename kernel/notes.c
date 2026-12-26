@@ -1961,10 +1961,10 @@ static void notes_call_rewind(struct exception_context *ctx, const struct Thread
 // gate of thread_caught_note_unwinds that cannot change during the wait passes:
 // the caller opted in (caught_ok), the call is on signal(7)'s list, and no
 // handler, exit close or kthread join holds the thread. What is left can change:
-// per family, the mask, the queued note and the claim, which the walk re-checks;
-// and whether a table governs the Proc, since a peer's first row can come while
-// the wait stands. Until one does the walk designates nobody and the wait's own
-// re-read refuses, so the wait rides the note out.
+// per family, the mask, the queued note and the claim, which the walk re-checks.
+// The calls of a native Proc no table governs are given no class, so its waits
+// hold until they end, and a peer's first row in the meantime does not reach
+// them (SYS_NOTE_DISPOSE says so to the program).
 u8 thread_caught_wait_kind(const struct Thread *t, bool caught_ok) {
     if (!caught_ok || !t->note_interruptible || t->in_handler ||
         t->exit_close_active || t->kthread_join_active)
@@ -2970,8 +2970,7 @@ s64 notes_wait_suspend(struct Thread *t, u64 mask) {
     if (!p || !p->notes) return -(s64)T_E_INVAL;
     // Its waits never unwind for a caught note: nothing could end this one.
     if (!notes_table_governs(p)) return -(s64)T_E_INVAL;
-    // Here and not only in the class, which skips a Proc with no handler yet: a peer can
-    // install one while this waits, and this wait has no other end.
+    // Here, for the class does not name SYS_NOTE_WAIT; and this wait has no other end.
     t->note_interruptible = true;
 
     if (t->in_handler) {

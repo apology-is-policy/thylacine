@@ -14,6 +14,9 @@
 //   disabled   a cancellation that is not wanted now changes nothing: the read goes on and
 //              has its byte, no EINTR. The thread ends once it asks (pthread_testcancel).
 //              A call that no handler restarts (poll) may say EINTR, once, as on Linux.
+//   goes-on    a thread that is cancelled while it computes goes on until it asks: ioctl of
+//              the console, which the first printf makes with stdout's lock held, posix_spawn
+//              with a file to open, and MSG_WAITALL with some of its bytes are not the end.
 //   child      the child that a cancelled waitpid waited for is still there for the next one.
 //   masked     PTHREAD_CANCEL_MASKED: the wait says ECANCELED once and the thread goes on.
 //   async      a thread that never calls anything ends too (PTHREAD_CANCEL_ASYNCHRONOUS).
@@ -34,6 +37,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -77,7 +81,8 @@ static void cleanup(void *held) {
 }
 
 static void in_read(void)    { char c; (void)read(g_pipe[0], &c, 1); }
-static void in_sleep(void)   { struct timespec t = { 3600, 0 }; (void)nanosleep(&t, NULL); }
+// A signal ends the sleep, and it may come before the cancellation: then the next one is it.
+static void in_sleep(void)   { struct timespec t = { 3600, 0 }; for (;;) (void)nanosleep(&t, NULL); }
 static void in_poll(void)    { struct pollfd p = { g_pipe[0], POLLIN, 0 }; (void)poll(&p, 1, -1); }
 static void in_recv(void)    { char c; (void)recv(g_pair[0], &c, 1, 0); }
 static void in_suspend(void) { sigset_t s; sigemptyset(&s); (void)sigsuspend(&s); }
@@ -261,6 +266,78 @@ static int leg_masked(void) {
     return r == (void *)1 ? 0 : fail("the thread did not go on", (long)(intptr_t)r);
 }
 
+static int spawn_true(pid_t *pid) {
+    char *av[] = { SELF, "ends", NULL };
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    int e = posix_spawn(pid, SELF, &fa, NULL, av, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    return e;
+}
+
+static struct { int ws, spawned, passed; pid_t pid; ssize_t got; char all[4]; } g_on;
+
+static void *goes_on(void *arg) {
+    struct winsize ws;
+    int cons = (int)(intptr_t)arg;
+    pthread_cleanup_push(cleanup, NULL);
+    sem_post(&g_ready);
+    while (!g_go) ;                                  // cancelled here
+    g_on.ws = ioctl(cons, TIOCGWINSZ, &ws);
+    g_on.spawned = spawn_true(&g_on.pid);
+    g_on.passed = 1;
+    pthread_testcancel();
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+// Two bytes come, then the cancellation: they are told, and the next look at the flag is the end.
+static void *takes_all(void *arg) {
+    (void)arg;
+    pthread_cleanup_push(cleanup, NULL);
+    sem_post(&g_ready);
+    g_on.got = recv(g_pair[0], g_on.all, sizeof g_on.all, MSG_WAITALL);
+    g_on.passed = 1;
+    pthread_testcancel();
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+static int leg_goes_on(void) {
+    pthread_t t;
+    int st = 0, e;
+    g_leg = "goes-on";
+    int cons = open("/dev/cons", O_WRONLY | O_CLOEXEC);
+    if (cons < 0) return fail("open /dev/cons", errno);
+    memset(&g_on, 0, sizeof g_on);
+    if (start(&t, goes_on, (size_t)cons)) return 1;
+    if ((e = pthread_cancel(t)) != 0) return fail("pthread_cancel", e);
+    g_go = 1;
+    e = cancelled(t);
+    g_go = 0;
+    close(cons);
+    if (e) return e;
+    if (!g_on.passed) return fail("it ended in ioctl or posix_spawn; spawned", g_on.pid);
+    if (g_on.ws || g_on.spawned) return fail("ioctl or posix_spawn", g_on.ws ? g_on.ws : g_on.spawned);
+    if (waitpid(g_on.pid, &st, 0) != g_on.pid || !WIFEXITED(st) || WEXITSTATUS(st) != 8) return fail("the child", st);
+
+    memset(&g_on, 0, sizeof g_on);
+    if (start(&t, takes_all, 0)) return 1;
+    if (write(g_pair[1], "ab", 2) != 2) return fail("write", errno);
+    // Once nothing is left unread it has them, however late it ran.
+    int left = 2;
+    for (int i = 0; i < JOIN_S * 1000 && left; i++) {
+        nap_ms(1);
+        if (ioctl(g_pair[0], FIONREAD, &left) != 0) return fail("FIONREAD", errno);
+    }
+    if (left) return fail("nobody took the bytes", left);
+    if ((e = pthread_cancel(t)) != 0) return fail("pthread_cancel", e);
+    if (cancelled(t)) return 1;
+    if (!g_on.passed || g_on.got != 2 || memcmp(g_on.all, "ab", 2)) return fail("the bytes of MSG_WAITALL", (long)g_on.got);
+    return 0;
+}
+
 static void *spins(void *arg) {
     (void)arg;
     pthread_cleanup_push(cleanup, NULL);
@@ -285,14 +362,14 @@ static int leg_async(void) {
 
 int main(int argc, char **argv) {
     char c;
-    (void)argv;
+    if (argc > 1 && !strcmp(argv[1], "ends")) return 8;
     if (argc > 1) return read(STDIN_FILENO, &c, 1) == 0 ? 7 : 1;
     g_leg = "setup";
     if (pipe(g_pipe) || pipe(g_usr) || socketpair(AF_UNIX, SOCK_STREAM, 0, g_pair) ||
         sem_init(&g_ready, 0, 0) || sem_init(&g_never, 0, 0))
         return fail("pipe, socketpair or sem_init", errno);
     if (start_child()) return 1;
-    if (leg_waits() || leg_gap() || leg_disabled() || leg_masked() || leg_async() || leg_child()) return 1;
+    if (leg_waits() || leg_gap() || leg_disabled() || leg_goes_on() || leg_masked() || leg_async() || leg_child()) return 1;
     puts(POUCH_CENSUS_CANCEL);
     return 0;
 }

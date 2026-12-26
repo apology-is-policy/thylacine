@@ -1,8 +1,8 @@
-pouch boundary-line patch 0089 - three calls that asked the kernel for a Linux number.
+pouch boundary-line patch 0089 - calls that asked for a Linux number and misread the refusal.
 
-The seam gives every Linux number that has no counterpart here the value 0xFFFF, which the
-kernel answers with ENOSYS. These three did not hand that answer on: they read it as something
-else.
+The seam gives every Linux number that has no counterpart here the value 0xFFFF, and the library
+answers that with ENOSYS itself, without a trap. These did not hand the answer on: they read it
+as something else, or not at all.
 
   src/stdio/pclose.c
       It asked wait4 by number. Every pclose failed, and the child it was to reap stayed.
@@ -10,7 +10,68 @@ else.
   src/stdio/tmpnam.c, src/stdio/tempnam.c
       They look whether a name is taken with readlink by number and wait for ENOENT. A hundred
       names in a row were "taken", and the answer was always NULL. Over readlink() now.
+  src/time/times.c, src/linux/sbrk.c
+      They gave the raw -38 back, as a time and as an address. -1 and ENOSYS now.
+  src/aio/aio.c, src/aio/lio_listio.c
+      A signal at the end of a request was queued by number and nobody looked at the answer: the
+      request ran and its signal never came. ENOSYS before anything is queued. A cleared sigevent
+      asks for signal 0, which is none, and is served.
 
+sync() has no way to refuse and does nothing: there is no call here that writes every file
+system's caches. fsync() and fdatasync() do what they say.
+
+diff -ruN a/src/aio/aio.c b/src/aio/aio.c
+--- a/src/aio/aio.c
++++ b/src/aio/aio.c
+@@ -285,6 +285,13 @@
+ 	pthread_attr_t a;
+ 	sigset_t allmask, origmask;
+ 	pthread_t td;
++	/* Nothing here sends a signal with a value. Number 0 is none at all: a cleared
++	 * aio_sigevent has it. */
++	if (cb->aio_sigevent.sigev_notify == SIGEV_SIGNAL && cb->aio_sigevent.sigev_signo) {
++		cb->__ret = -1;
++		cb->__err = errno = ENOSYS;
++		return -1;
++	}
+ 	struct aio_queue *q = __aio_get_queue(cb->aio_fildes, 1);
+ 	struct aio_args args = { .cb = cb, .op = op, .q = q };
+ 	sem_init(&args.sem, 0, 0);
+diff -ruN a/src/aio/lio_listio.c b/src/aio/lio_listio.c
+--- a/src/aio/lio_listio.c
++++ b/src/aio/lio_listio.c
+@@ -76,6 +76,12 @@
+ 		return -1;
+ 	}
+ 
++	/* As aio_read has it. */
++	if (mode != LIO_WAIT && sev && sev->sigev_notify == SIGEV_SIGNAL && sev->sigev_signo) {
++		errno = ENOSYS;
++		return -1;
++	}
++
+ 	if (mode == LIO_WAIT || (sev && sev->sigev_notify != SIGEV_NONE)) {
+ 		if (!(st = malloc(sizeof *st + cnt*sizeof *cbs))) {
+ 			errno = EAGAIN;
+@@ -100,7 +106,7 @@
+ 		}
+ 		if (ret) {
+ 			free(st);
+-			errno = EAGAIN;
++			if (errno != ENOSYS) errno = EAGAIN;
+ 			return -1;
+ 		}
+ 	}
+diff -ruN a/src/linux/sbrk.c b/src/linux/sbrk.c
+--- a/src/linux/sbrk.c
++++ b/src/linux/sbrk.c
+@@ -7,5 +7,5 @@
+ void *sbrk(intptr_t inc)
+ {
+ 	if (inc) return (void *)__syscall_ret(-ENOMEM);
+-	return (void *)__syscall(SYS_brk, 0);
++	return (void *)__syscall_ret(__syscall(SYS_brk, 0));
+ }
 diff -ruN a/src/stdio/pclose.c b/src/stdio/pclose.c
 --- a/src/stdio/pclose.c
 +++ b/src/stdio/pclose.c
@@ -96,4 +157,14 @@ diff -ruN a/src/stdio/tmpnam.c b/src/stdio/tmpnam.c
 +		if (readlink(s, (char[1]){0}, 1) < 0 && errno == ENOENT) return strcpy(buf ? buf : internal, s);
  	}
  	return 0;
+ }
+diff -ruN a/src/time/times.c b/src/time/times.c
+--- a/src/time/times.c
++++ b/src/time/times.c
+@@ -3,5 +3,5 @@
+ 
+ clock_t times(struct tms *tms)
+ {
+-	return __syscall(SYS_times, tms);
++	return __syscall_ret(__syscall(SYS_times, tms));
  }

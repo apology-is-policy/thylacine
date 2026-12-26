@@ -297,7 +297,8 @@ Operator votes 18, 19 and 20 ([[dec-2026-11-03-note-dispose-table]], ARCH 8.8.3)
 a note does is read from one per-note table, `struct viv_sigtab`, for the Linux
 phenotype and for a native Proc alike. `SYS_NOTE_DISPOSE` (139) writes a native row:
 default, ignore or caught, with a restart flag on a caught one. The first call sets
-`PROC_FLAG_NOTE_TABLE` (bit 25), and the table governs until the next exec. A native
+`PROC_FLAG_NOTE_TABLE` (bit 25), and the table governs until the next exec. It belongs
+before a second thread waits: a wait that is older than the table rides notes out. A native
 fork copies the flag, the table and `handler_va`, as Plan 9's `sysrfork` copies
 `p->notify`; exec clears all three. `notes_table_governs` is the one spelling of the
 question, and every disposition reader asks it, never the phenotype. `SYS_NOTIFY` with
@@ -564,10 +565,10 @@ the wait's kind (`Thread.caught_wait`: none, unwinds, holds) under the thread's
 `wait_lock` before anything else (`sleep_caught_wait_enter`), and restore the
 outer kind on the way out, since a stop park nests a wait inside a wait.
 `thread_caught_wait_kind` answers "unwinds" exactly when every gate of
-`thread_caught_note_unwinds` that cannot change during the wait passes. Whether a
-table governs the Proc can change, since a peer's first row can come while the
-wait stands, so the kind does not read it: the walk designates nobody until one
-does, and from then on it finds that wait. A
+`thread_caught_note_unwinds` that cannot change during the wait passes. The calls of a
+native Proc that no table governs are given no class, so its waits hold until they end:
+a first row that a peer writes meanwhile reaches the next wait and not that one, which
+`SYS_NOTE_DISPOSE` and `notes::dispose` say to the program. A
 designation the wait cannot honour -- every family when it holds, a masked one
 when it unwinds -- is handed off before the thread blocks
 (`notes_handoff_target`): the wait lock is dropped, the families leave the

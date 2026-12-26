@@ -265,6 +265,10 @@ the caller's Proc).
   A thread at no cancellation point, or with cancellation disabled, may see one
   `EINTR` per `pthread_cancel` from a call that no row restarts (`nanosleep`,
   `poll`, `sigsuspend`, a wait with a time), as on Linux.
+  What is no cancellation point calls none: `ioctl` and `posix_spawn` read, write
+  and close with raw calls, for the first write to stdout asks for the window with the
+  stream's lock held, and a thread that ended there kept it for ever (0088; the host
+  tests of both count such calls, `/pouch-hello-cancel` leg `goes-on`).
   Limits: `open`, `openat` and `creat` are no cancellation points; no note is taken inside a handler, so a handler that waits is not
   cancelled before it returns, and a thread that left a handler by
   `siglongjmp` is cancelled at its next look at the flag, never out of a wait

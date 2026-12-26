@@ -7061,10 +7061,24 @@ static struct Dev g_intr_test_dev = {
     .stat_native = intr_test_stat,
 };
 
-static hidx_t intr_install(struct Proc *p) {
-    struct Spoor *s = spoor_alloc(&g_intr_test_dev);
+static bool intr_test_stored(struct Spoor *c) { (void)c; return true; }
+
+// The same Dev, whose files are stored or made up.
+static struct Dev g_intr_stored_dev = {
+    .dc          = '?',
+    .name        = "intrstored",
+    .stat_native = intr_test_stat,
+    .stored      = intr_test_stored,
+};
+
+static hidx_t intr_install_of(struct Proc *p, struct Dev *dev) {
+    struct Spoor *s = spoor_alloc(dev);
     if (!s) return (hidx_t)-1;
     return handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, s);
+}
+
+static hidx_t intr_install(struct Proc *p) {
+    return intr_install_of(p, &g_intr_test_dev);
 }
 
 void test_vivarium_fd_is_slow_cached(void) {
@@ -7096,6 +7110,13 @@ void test_vivarium_fd_is_slow_cached(void) {
     TEST_ASSERT(file_is_slow_for_test(p, (u64)chr), "a character device is slow");
     TEST_ASSERT(file_is_slow_for_test(p, (u64)chr), "still slow");
     TEST_EXPECT_EQ(g_intr_stat_calls, 1, "learned once");
+
+    // One whose bytes are made up (/dev/zero, /dev/random) is not, and is not asked.
+    g_intr_stat_calls = 0;
+    hidx_t made = intr_install_of(p, &g_intr_stored_dev);
+    TEST_ASSERT(made >= 0, "install a file whose bytes are made up");
+    TEST_ASSERT(!file_is_slow_for_test(p, (u64)made), "made-up bytes never wait");
+    TEST_EXPECT_EQ(g_intr_stat_calls, 0, "and no stat is asked");
 
     // A byte connection stats as a socket (ARCH 8.8.3): netd's data file, devsrv's
     // open connection.

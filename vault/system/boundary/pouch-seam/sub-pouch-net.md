@@ -122,6 +122,8 @@ all the others.
   gives up the rest of its message. No call here copies, allocates or maps.
 - A stream's vector is one call, and the kernel sends all of it.
   `MSG_WAITALL` alone goes on by itself.
+  Behind the first bytes a cancellation is left for the next call, on a socketpair as on
+  a connection, so what was moved is told (`__pouch_cancel_later`).
 - `recvmsg` gives `IP_PKTINFO` whenever there is room for it: the option that
   asks for it would be state.
 - `setsockopt` accepts what already holds (no Nagle, fixed buffers, no

@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -43,7 +44,31 @@ enum { FD_DEAD = 7, FD_FILE, FD_OLD, FD_MASTER, FD_SLAVE, FD_CONS, FD_EACCES, FD
        FD_DGRAM /* one of 7 bytes waits */, FD_DGRAM_EMPTY, FD_STREAM /* 9 bytes wait */ };
 /* The kernel's answers to the terminal calls, and the group last given. */
 static struct { long acquire, get, set; int gave; } g_tty = { -EINVAL, -EINVAL, -EINVAL, -1 };
+/* The one file the library may open: the console's window, or the ctl file of a pts. */
+#define FD_CTL 9000
+static const char *g_ctl_name, *g_ctl_says;
+static char g_ctl_got[48];
+static int g_ctl_open;
+/* Calls of the public read, write and close, which are cancellation points and ioctl is none. */
+static int g_points;
+static int cancellable(void) {
+    int was;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &was);
+    pthread_setcancelstate(was, 0);
+    return was == PTHREAD_CANCEL_ENABLE;
+}
 static long harness_sys(long n, long a, long b, long c) {
+    if (n == SYS_close || n == SYS_read || n == SYS_write) {
+        if (a != FD_CTL || !g_ctl_open) return -EBADF;
+        if (n == SYS_close) return g_ctl_open = 0;
+        if (n == SYS_write) {
+            snprintf(g_ctl_got, sizeof g_ctl_got, "%.*s", (int)c, (const char *)b);
+            return c;
+        }
+        assert(strlen(g_ctl_says) < (size_t)c);
+        memcpy((void *)b, g_ctl_says, strlen(g_ctl_says));
+        return (long)strlen(g_ctl_says);
+    }
     if (n == SYS_tty_acquire || n == SYS_tty_get_fg || n == SYS_tty_set_fg) {
         if (n == SYS_tty_set_fg) g_tty.gave = (int)b;
         return n == SYS_tty_acquire ? g_tty.acquire : n == SYS_tty_get_fg ? g_tty.get : g_tty.set;
@@ -81,11 +106,25 @@ static long harness_sys(long n, long a, long b, long c) {
 #define syscall_cp syscall
 long __syscall_ret(unsigned long r);
 
-/* No file opens on the host: the winsize leaf and pts ctl files are absent. */
-static int mock_open(const char *path, int flags, ...) { (void)path; (void)flags; return -1; }
-static ssize_t mock_read(int fd, void *buf, size_t n) { (void)fd; (void)buf; (void)n; return -1; }
-static ssize_t mock_write(int fd, const void *buf, size_t n) { (void)fd; (void)buf; (void)n; return -1; }
-static int mock_close(int fd) { (void)fd; return 0; }
+static int mock_open(const char *path, int flags, ...) {
+    (void)flags;
+    if (!g_ctl_name || strcmp(path, g_ctl_name)) return -1;
+    assert(!g_ctl_open);
+    g_ctl_open = 1;
+    return FD_CTL;
+}
+static ssize_t __attribute__((unused)) mock_read(int fd, void *buf, size_t n) {
+    g_points++;
+    return harness_sys(SYS_read, fd, (long)buf, (long)n);
+}
+static ssize_t __attribute__((unused)) mock_write(int fd, const void *buf, size_t n) {
+    g_points++;
+    return harness_sys(SYS_write, fd, (long)buf, (long)n);
+}
+static int __attribute__((unused)) mock_close(int fd) {
+    g_points++;
+    return (int)harness_sys(SYS_close, fd, 0, 0);
+}
 /* fcntl() as src/fcntl/fcntl.c answers it: a dead fd first, then the command. */
 static struct kfd *live(int fd) {
     for (int i = 0; i < g_nkfds; i++) if (g_kfds[i].fd == fd) return &g_kfds[i];
@@ -132,11 +171,13 @@ ssize_t __pouch_dgram_recv(int fd, const struct iovec *iov, int cnt, int flags,
                            struct pouch_dgram_info *info) {
     (void)iov;
     assert(cnt == 0 && !info && flags == (MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT));
+    g_points += cancellable();
     if (fd == FD_DGRAM) return 7;
     assert(fd == FD_DGRAM_EMPTY);
     errno = EAGAIN;
     return -1;
 }
+#define __pthread_setcancelstate pthread_setcancelstate
 #define fcntl mock_fcntl
 #define open mock_open
 #define read mock_read
@@ -162,13 +203,16 @@ static int failures, tests;
 
 static void verdict(const char *name, int ok, int rc, int err) {
     ++tests;
+    ok = ok && !g_points && !g_ctl_open && cancellable();
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, 0);
     failures += !ok;
     printf("%s %s rc=%d errno=%d fstat-calls=%d\n",
            ok ? "PASS" : "FAIL", name, rc, err, g_fstat_calls);
 }
 
 static void reset(void) {
-    g_fstat_calls = g_other_calls = 0;
+    g_fstat_calls = g_other_calls = g_points = g_ctl_open = 0;
+    g_ctl_got[0] = 0;
     errno = EDOM;
 }
 
@@ -211,6 +255,29 @@ static void tty_case(const char *name, int req, long acquire, long get, long set
     if (ok && req == (int)TIOCSPGRP) ok = g_tty.gave == 501;
     if (ok && req == (int)TIOCGPGRP) ok = group == (rc ? 501 : (int)get);
     verdict(name, ok, rc, err);
+}
+
+/* A terminal's window, whose file is there: what it says, and what it is told. */
+static void window_case(const char *name, int fd, const char *file, const char *says) {
+    struct winsize ws;
+    g_ctl_name = file; g_ctl_says = says;
+    memset(&ws, 0, sizeof ws);
+    reset();
+    int rc = tested_ioctl(fd, TIOCGWINSZ, &ws);
+    int err = errno;
+    verdict(name, rc == 0 && err == EDOM && ws.ws_col == 80 && ws.ws_row == 24, rc, err);
+    g_ctl_name = 0;
+}
+static void set_window_case(const char *name) {
+    struct winsize ws;
+    g_ctl_name = "/dev/pts/3ctl"; g_ctl_says = "";
+    memset(&ws, 0, sizeof ws);
+    ws.ws_col = 132; ws.ws_row = 43;
+    reset();
+    int rc = tested_ioctl(FD_SLAVE, TIOCSWINSZ, &ws);
+    int err = errno;
+    verdict(name, rc == 0 && err == EDOM && !strcmp(g_ctl_got, "winsize 132 43"), rc, err);
+    g_ctl_name = 0;
 }
 
 /* A NULL argument: the descriptor and the file are judged before the pointer. */
@@ -337,6 +404,9 @@ int main(void) {
     ioctl_case("ptn-master", FD_MASTER, TIOCGPTN, 0, EDOM, 1);
     ioctl_case("ptn-slave", FD_SLAVE, TIOCGPTN, -1, ENOTTY, 2);
     ioctl_case("ptn-dead", FD_DEAD, TIOCGPTN, -1, EBADF, 2);
+    window_case("winsz-console", FD_CONS, "/dev/winsize", "winsize 80 24\n");
+    window_case("winsz-pts", FD_SLAVE, "/dev/pts/3ctl", "+icanon +echo +isig +icrnl +onlcr winsize 80 24\n");
+    set_window_case("swinsz-pts");
     ioctl_case("winsz-dead", FD_DEAD, TIOCGWINSZ, -1, EBADF, 3);
     ioctl_case("winsz-int-min", INT_MIN, TIOCGWINSZ, -1, EBADF, 2);
     ioctl_case("swinsz-console-eperm", FD_CONS, TIOCSWINSZ, -1, EPERM, 2);
