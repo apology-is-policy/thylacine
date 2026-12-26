@@ -1,0 +1,252 @@
+{
+"g_no_turns": [
+"kernel/addrspace.c",
+[
+[
+"        if (as->copy_turns != me) {\n",
+"        if (!as) {\n"
+]
+],
+"fork_copy.forks_take_turns"
+],
+"g_nobody_called": [
+"kernel/addrspace.c",
+[
+[
+"    if (!next) return;\n",
+"    if (!next || as) return;\n"
+]
+],
+"fork_copy.forks_take_turns, fork_copy.a_stopped_fork"
+],
+"g_gives_up_silently": [
+"kernel/addrspace.c",
+[
+[
+"    if (!next) return;\n",
+"    if (!next || proc_stop_requested(current_thread()->proc) || thread_die_pending(current_thread())) return;\n"
+]
+],
+"fork_copy.a_stopped_fork"
+],
+"g_turn_kept_by_stop": [
+"kernel/addrspace.c",
+[
+[
+"        turn_leave(as, me);\n        spin_unlock(&as->lock);\n        lives = proc",
+"        spin_unlock(&as->lock);\n        lives = proc"
+],
+[
+"        spin_lock(&as->lock);\n        turn_join(as, me);\n",
+"        spin_lock(&as->lock);\n"
+]
+],
+"fork_copy.a_stopped_fork"
+],
+"g_stop_not_seen": [
+"kernel/addrspace.c",
+[
+[
+"    t->stop_unwinds = true;\n    bool lives",
+"    bool lives"
+]
+],
+"fork_copy.a_stopped_fork"
+],
+"g_first_is_silent": [
+"kernel/addrspace.c",
+[
+[
+"        if (now < until) {\n            lives = turn_sleep(as, me, until);\n",
+"        if (now < until) {\n            lives = turn_sleep(as, me, 0);\n"
+]
+],
+"fork_copy.waits_for_who_holds"
+],
+"g_hold_wakes": [
+"kernel/addrspace.c",
+[
+[
+"static void copy_hold_ends(struct AddrSpace *as) {\n",
+"static void turn_call(struct AddrSpace *as);\nstatic void copy_hold_ends(struct AddrSpace *as) {\n"
+],
+[
+"    as->copy_holds--;\n}\n",
+"    if (--as->copy_holds == 0 && !as->copying) turn_call(as);\n}\n"
+],
+[
+"static int turn_called(",
+"static void turn_call(struct AddrSpace *as) {\n    if (!as->copy_turns) return;\n    as->copy_turns->called = true;\n    wakeup(&as->copy_turns->r);\n}\nstatic int turn_called("
+]
+],
+"fork_copy.a_store_among_forks"
+],
+"g_fork_waits_awake": [
+"kernel/addrspace.c",
+[
+[
+"        if (now < until) {\n            lives = turn_sleep(as, me, until);\n",
+"        if (now < until) {\n            spin_unlock(&as->lock); sched(); spin_lock(&as->lock);\n"
+]
+],
+"fork_copy.waits_for_who_holds"
+],
+"g_copy_ignores_holds": [
+"kernel/addrspace.c",
+[
+[
+"        if (as->copy_holds && until < now",
+"        if (!as && until < now"
+]
+],
+"fork_copy.waits_for_who_holds"
+],
+"g_no_rest": [
+"kernel/addrspace.c",
+[
+[
+"        u64 until = as->copy_rest_until;\n",
+"        u64 until = 0;\n"
+]
+],
+"fork_copy.a_rest_after_a_fault"
+],
+"g_rest_unset": [
+"arch/arm64/fault.c",
+[
+[
+"    if (waited) addrspace_rest_from_copies(p->as);\n",
+"    (void)waited;\n"
+]
+],
+"fork_copy.a_rest_after_a_fault"
+],
+"g_copy_beside_copy": [
+"kernel/burrow.c",
+[
+[
+"            if (!as->copying) return false;\n            if (!addrspace_await_copy(as)) return true;\n            continue;\n",
+"            return false;\n"
+]
+],
+"fork_copy.who_waits"
+],
+"g_end_no_wake": [
+"kernel/addrspace.c",
+[
+[
+"    poll_waiter_list_wake(&as->copy_waiters);\n",
+""
+]
+],
+"fork_copy.who_waits"
+],
+"g_fail_stays_shut": [
+"kernel/addrspace.c",
+[
+[
+"    copy_end(src, &turn);\n",
+"    if (ok) copy_end(src, &turn);\n    else spin_unlock(&src->lock);\n"
+]
+],
+"fork_copy.failed_at_each_piece, slab_refusal.clone"
+],
+"g_lent_refused_late": [
+"kernel/addrspace.c",
+[
+[
+"        if (as->shared_map_pages) break;\n",
+""
+]
+],
+"fork_copy.refused_before_any_work"
+],
+"g_forks_first": [
+"kernel/addrspace.c",
+[
+[
+"        as->copy_holds++;\n        t->stop_unwinds = true;\n",
+"        t->stop_unwinds = true;\n"
+],
+[
+"        copy_hold_ends(as);\n    }\n    if (!lives)",
+"    }\n    if (!lives)"
+]
+],
+"fork_copy.waits_once, fork_copy.a_resumed_waiter, fork_copy.notes_beside_forks"
+],
+"g_stopped_holds": [
+"kernel/addrspace.c",
+[
+[
+"        t->stop_unwinds = true;\n",
+"        t->stop_unwinds = false;\n"
+]
+],
+"fork_copy.a_stopped_waiter, fork_copy.a_resumed_waiter"
+],
+"g_stop_is_death": [
+"kernel/addrspace.c",
+[
+[
+"        lives = copy_sleep(as) || t->stop_unwound;\n",
+"        lives = copy_sleep(as);\n"
+]
+],
+"fork_copy.a_stopped_waiter, fork_copy.a_resumed_waiter"
+],
+"g_resumed_uncounted": [
+"kernel/addrspace.c",
+[
+[
+"            spin_unlock(&as->lock);\n            lives = proc_stop_sleeper_park(t) != SLEEP_INTR;\n            spin_lock(&as->lock);\n            continue;\n",
+"            lives = copy_sleep(as);\n            continue;\n"
+]
+],
+"fork_copy.a_resumed_waiter"
+],
+"g_killed_waits_awake": [
+"kernel/addrspace.c",
+[
+[
+"    if (!addrspace_lock_change(as)) extinction(\"addrspace_lock_to_finish: a death ended the wait\");\n",
+"    t->death_held = held;\n    while (!addrspace_lock_change(as)) sched();\n"
+]
+],
+"fork_copy.exit_waits_when_killed"
+],
+"g_death_stays_held": [
+"kernel/addrspace.c",
+[
+[
+"    t->death_held = held;\n",
+"    (void)held;\n"
+]
+],
+"fork_copy.waits_for_who_holds"
+],
+"n_unheld": [
+"kernel/notes.c",
+[
+[
+"    t->note_holds_copies = true;\n    copy = false;\n    const bool then = notes_tail_pass(ctx, passes, &copy);\n    if (copy) extinction(\"a copy began though a note held copies off\");\n    notes_let_copies(t);\n    return then;\n",
+"    addrspace_let_copies(t->proc->as);\n    return notes_deliver_tail(ctx, passes);\n"
+],
+[
+"static bool notes_deliver_tail(struct",
+"static bool notes_deliver_tail(struct exception_context *ctx, u32 *passes);\nstatic bool notes_deliver_tail(struct"
+]
+],
+"fork_copy.notes_beside_forks"
+],
+"n_old_handler": [
+"kernel/notes.c",
+[
+[
+"    u64 handler_va = __atomic_load_n(&p->handler_va, __ATOMIC_ACQUIRE);\n\nagain:\n    // Peek under q->lock",
+"    static u64 handler_va; if (handler_va != 0x1000u || p->handler_va != 0x3000u) handler_va = __atomic_load_n(&p->handler_va, __ATOMIC_ACQUIRE);\n\nagain:\n    // Peek under q->lock"
+]
+],
+"fork_copy.who_waits"
+]
+}

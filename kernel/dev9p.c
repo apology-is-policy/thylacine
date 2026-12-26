@@ -3001,8 +3001,13 @@ static int dev9p_close(struct Spoor *c) {
         // vma_drain-at-exit lifetime untouched (the helper skips it).
         {
             struct Thread *ct = current_thread();
-            if (ct && ct->proc)
+            struct AddrSpace *as = ct && ct->proc ? ct->proc->as : NULL;
+            if (as) {
+                // The zero pages are ordinary memory, which a sibling's fork may be copying.
+                addrspace_hold_copies(as);
                 (void)weft_binding_clunk_unmap(wb, ct->proc);
+                addrspace_let_copies(as);
+            }
         }
         weft_binding_release(wb);
     }

@@ -178,7 +178,7 @@ its image files to nobody but itself; `status`, `sched` and `imperium` stay read
 of both seal bits and stamps them under `g_proc_table_lock`; every read above tests the
 seal under that same lock and renders there too (environ under `env->lock`, the mem
 copy directly -- leaves below it). ns and maps render after the lock is dropped -- a
-shed can hold its `ns_lock` for about a million steps, and a fork's clone holds a
+shed can hold its `ns_lock` for about a million steps, and an insert may hold a
 space's lock for a walk of every mapping it has -- and each asks its admission again
 under the lock once the render is done, of the Proc that still holds what was rendered
 (`devproc.ns_admission_after_render`, `devproc.maps_render_after_the_walk`). maps
