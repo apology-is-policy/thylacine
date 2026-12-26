@@ -40,11 +40,13 @@
 // SrvBind / SrvAccept / ProcExit; specs/handles.tla — KObj_Srv.
 
 #include <thylacine/9p_attach.h>
+#include <thylacine/cons.h>        // a trusted post that finds no place is told
 #include <thylacine/dev.h>
 #include <thylacine/devsrv.h>
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/handle.h>
+#include <thylacine/memaccount.h>   // who pays for a session
 #include <thylacine/page.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
@@ -72,12 +74,16 @@ struct SrvRegistry {
     int               ref;            // instance refcount (atomic)
     spin_lock_t       lock;
     u64               last_qid_path;  // the last service qid.path handed out
+    u64               devno;          // of the listeners, which no root's walk reaches
     struct SrvService entries[SRV_MAX_SERVICES];
     struct SrvDomain *domain; // NULL for boot/internal test registries
     struct SrvRegistry *source; // owned boot reference; never exposed
     u32 route_count;
     struct srv_route routes[SRV_MAX_ROUTES];
 };
+
+_Static_assert(sizeof(struct SrvRegistry) <= 2 * PAGE_SIZE,
+               "a registry is two pages: one place more takes four");
 
 // Deduplicated Proc-owned references, detached at death before teardown.
 struct SrvPostMembership {
@@ -163,6 +169,7 @@ static void srv_clear_locked(struct SrvService *e) {
     e->ring_msize     = 0;
     e->cape           = false;
     e->remote         = false;
+    e->nowait         = false;
     e->backlog_head   = 0;
     e->backlog_tail   = 0;
     e->backlog_count  = 0;
@@ -172,12 +179,12 @@ static void srv_clear_locked(struct SrvService *e) {
 // holds the registry lock. The caller transfers ownership of one
 // srvconn_ref to the backlog slot. Returns 0 on success, -1 if the entry
 // is no longer LIVE (re-checked here atomically with the push) or the
-// backlog is full.
-static int srv_backlog_push_locked(struct SrvService *e, struct SrvConn *cn) {
+// backlog is full: all of it with `last_place`, else but for one place.
+static int srv_backlog_push_locked(struct SrvService *e, struct SrvConn *cn, bool last_place) {
     if (e->state != SRV_STATE_LIVE)                 return -1;
-    if (e->backlog_count >= SRV_ACCEPT_BACKLOG)     return -1;
+    if (e->backlog_count >= (last_place ? SRV_BACKLOG_ROOM : SRV_ACCEPT_BACKLOG)) return -1;
     e->backlog[e->backlog_head] = cn;
-    e->backlog_head = (e->backlog_head + 1) % SRV_ACCEPT_BACKLOG;
+    e->backlog_head = (e->backlog_head + 1) % SRV_BACKLOG_ROOM;
     e->backlog_count++;
     return 0;
 }
@@ -189,7 +196,7 @@ static struct SrvConn *srv_backlog_pop_locked(struct SrvService *e) {
     if (e->backlog_count == 0) return NULL;
     struct SrvConn *cn = e->backlog[e->backlog_tail];
     e->backlog[e->backlog_tail] = NULL;
-    e->backlog_tail = (e->backlog_tail + 1) % SRV_ACCEPT_BACKLOG;
+    e->backlog_tail = (e->backlog_tail + 1) % SRV_BACKLOG_ROOM;
     e->backlog_count--;
     return cn;
 }
@@ -197,6 +204,26 @@ static struct SrvConn *srv_backlog_pop_locked(struct SrvService *e) {
 // =============================================================================
 // Registry lifecycle (stalk-3a).
 // =============================================================================
+
+// Everything that waits in the backlog, into `out` (SRV_BACKLOG_ROOM entries). Caller holds
+// the registry lock.
+static u32 srv_backlog_take_locked(struct SrvService *e, struct SrvConn **out) {
+    u32 n = 0;
+    for (struct SrvConn *cn; n < SRV_BACKLOG_ROOM && (cn = srv_backlog_pop_locked(e)); )
+        out[n++] = cn;
+    return n;
+}
+
+// The rest of an entry that is no longer LIVE, with no lock held: its waiting connections end,
+// and a thread that accepts on it or polls the listener observes the state and returns.
+static void srv_entry_end(struct SrvService *e, struct SrvConn **waiting, u32 n) {
+    for (u32 i = 0; i < n; i++) {
+        srvconn_teardown(waiting[i]);
+        srvconn_unref(waiting[i]);
+    }
+    wakeup(&e->accept_rendez);
+    poll_waiter_list_wake(&e->poll_list);
+}
 
 // srv_registry_drain — tear down every pending connection in `reg`,
 // wiping each entry to FREE, then wake any accept/poll waiter. Shared by
@@ -206,35 +233,16 @@ static struct SrvConn *srv_backlog_pop_locked(struct SrvService *e) {
 // OUTSIDE reg->lock — the srvconn.c teardown discipline keeps those off
 // any path that re-enters the registry lock.
 static void srv_registry_drain(struct SrvRegistry *reg) {
-    struct SrvConn *drained[SRV_MAX_SERVICES * SRV_ACCEPT_BACKLOG];
-    u32             n_drained = 0;
-    // Snapshot the per-entry accept Rendez + poll-list pointers BEFORE
-    // clearing — a thread blocked in srv_accept_blocking or polling the
-    // listener must be woken so it observes state != LIVE and returns.
-    struct Rendez           *waked[SRV_MAX_SERVICES];
-    struct poll_waiter_list *poll_waked[SRV_MAX_SERVICES];
-
-    irq_state_t s = spin_lock_irqsave(&reg->lock);
+    // One entry at a time: what this holds of them lies on the kernel stack, and the end of a
+    // 9P session deep in a path's resolution comes here (devsrv_again_clear).
     for (u32 i = 0; i < SRV_MAX_SERVICES; i++) {
         struct SrvService *e = &reg->entries[i];
-        for (;;) {
-            struct SrvConn *cn = srv_backlog_pop_locked(e);
-            if (!cn) break;
-            drained[n_drained++] = cn;
-        }
+        struct SrvConn *drained[SRV_BACKLOG_ROOM];
+        irq_state_t s = spin_lock_irqsave(&reg->lock);
+        u32 n = srv_backlog_take_locked(e, drained);
         srv_clear_locked(e);
-        waked[i]      = &e->accept_rendez;
-        poll_waked[i] = &e->poll_list;
-    }
-    spin_unlock_irqrestore(&reg->lock, s);
-
-    for (u32 i = 0; i < n_drained; i++) {
-        srvconn_teardown(drained[i]);
-        srvconn_unref(drained[i]);
-    }
-    for (u32 i = 0; i < SRV_MAX_SERVICES; i++) {
-        wakeup(waked[i]);
-        poll_waiter_list_wake(poll_waked[i]);
+        spin_unlock_irqrestore(&reg->lock, s);
+        srv_entry_end(e, drained, n);
     }
 }
 
@@ -246,6 +254,7 @@ struct SrvRegistry *srv_registry_create(void) {
     reg->magic = SRV_REGISTRY_MAGIC;
     spin_lock_init(&reg->lock);
     __atomic_store_n(&reg->ref, 1, __ATOMIC_RELAXED);
+    reg->devno = spoor_next_devno();
 
     // Stamp each entry's permanent type tag, reg back-pointer, and
     // poll-list (the list lock is the all-zero SPIN_LOCK_INIT from
@@ -312,6 +321,37 @@ u64 srv_registry_total_destroyed(void) { return __atomic_load_n(&g_srv_registry_
 // =============================================================================
 // Registry API — the reserve / commit / abort two-phase post.
 // =============================================================================
+
+#ifdef KERNEL_TESTS
+static u32  g_srv_full_told;
+static bool g_srv_full_quiet;
+
+u32 srv_full_told_for_test(bool quiet) {
+    __atomic_store_n(&g_srv_full_quiet, quiet, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_srv_full_told, __ATOMIC_RELAXED);
+}
+#endif // KERNEL_TESTS
+
+// A trusted service that finds no place is missing for the whole start, and its
+// program knows only that the post was refused. A user's post has a quota of its
+// own and is not told of here. The name is printable: devsrv_post_listener looks.
+static void srv_say_full(const char *name, u8 name_len) {
+#ifdef KERNEL_TESTS
+    __atomic_fetch_add(&g_srv_full_told, 1u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&g_srv_full_quiet, __ATOMIC_RELAXED)) return;
+#endif
+    char text[SRV_NAME_MAX + 1];
+    for (u8 i = 0; i < name_len; i++) text[i] = name[i];
+    text[name_len] = '\0';
+    struct cons_diag_line dl;
+    cons_diag_line_init(&dl);
+    cons_diag_line_puts(&dl, "devsrv: no place for the service ");
+    cons_diag_line_puts(&dl, text);
+    cons_diag_line_puts(&dl, ": all ");
+    cons_diag_line_putdec(&dl, SRV_MAX_SERVICES);
+    cons_diag_line_puts(&dl, " names are taken\n");
+    cons_diag_line_emit(&dl);
+}
 
 // srv_reserve_in — phase 1 against an explicit `reg`. The public
 // srv_reserve binds the boot registry (the retained syscall path).
@@ -435,6 +475,7 @@ static int srv_reserve_in(struct SrvRegistry *reg,
         }
         if (!e) {
             spin_unlock_irqrestore(&reg->lock, s);
+            if (!cap_post) srv_say_full(name, name_len);
             return -1;   // registry full
         }
         *prior_out = SRV_STATE_FREE;
@@ -460,6 +501,7 @@ static int srv_reserve_in(struct SrvRegistry *reg,
     e->ring_msize     = ring_msize;
     e->cape           = cape;
     e->remote         = remote;
+    e->nowait         = false;
     *svc_out = e;
 
     spin_unlock_irqrestore(&reg->lock, s);
@@ -619,22 +661,15 @@ static void srv_proc_exit_notify_in(struct SrvRegistry *reg, struct Proc *p) {
     u64 stripes = proc_stripes(p);
     if (stripes == 0) return;
 
-    // Collect this poster's pending connections + tombstoned services so
-    // the heavy work (srvconn_teardown / srvconn_unref take the SrvConn's
-    // own locks; wakeup takes a Rendez lock) runs OUTSIDE the registry
-    // lock — the srvconn.c teardown discipline keeps those off any path
-    // that re-enters the registry lock. A Proc may post more than one
-    // service (test_devsrv post_basic posts two), so every matching entry
-    // is tombstoned, not just the first.
-    struct SrvConn    *drained[SRV_MAX_SERVICES * SRV_ACCEPT_BACKLOG];
-    u32                n_drained = 0;
-    struct SrvService *tombed[SRV_MAX_SERVICES];
-    u32                n_tombed = 0;
-
-    irq_state_t s = spin_lock_irqsave(&reg->lock);
+    // A Proc may post more than one service, so every matching entry is tombstoned. One at a
+    // time, as in srv_registry_drain; the Proc posts nothing more (srv_posts_closed).
     for (u32 i = 0; i < SRV_MAX_SERVICES; i++) {
         struct SrvService *e = &reg->entries[i];
-        if (e->state == SRV_STATE_LIVE && e->poster_stripes == stripes) {
+        struct SrvConn *drained[SRV_BACKLOG_ROOM];
+        u32 n = 0;
+        irq_state_t s = spin_lock_irqsave(&reg->lock);
+        bool mine = e->state == SRV_STATE_LIVE && e->poster_stripes == stripes;
+        if (mine) {
             // Tombstone: the name stays reserved (re-postable only by a
             // joey-marked Proc — CORVUS-DESIGN.md §6.1), the dead poster
             // identity is cleared so a tombstone carries no live poster.
@@ -642,32 +677,13 @@ static void srv_proc_exit_notify_in(struct SrvRegistry *reg, struct Proc *p) {
             e->poster_stripes = 0;
             e->poster_pid     = 0;
             e->poster_principal = PRINCIPAL_INVALID;
-            // Drain the accept backlog: no live server remains to accept
-            // these connections, so each is torn down (its client wakes
-            // with EOF rather than hanging on a dead server).
-            for (;;) {
-                struct SrvConn *cn = srv_backlog_pop_locked(e);
-                if (!cn) break;
-                drained[n_drained++] = cn;
-            }
-            tombed[n_tombed++] = e;
+            n = srv_backlog_take_locked(e, drained);
         }
-    }
-    spin_unlock_irqrestore(&reg->lock, s);
-
-    for (u32 i = 0; i < n_drained; i++) {
-        srvconn_teardown(drained[i]);   // EOF both rings — wakes the client
-        srvconn_unref(drained[i]);      // drop the backlog reference
-    }
-    // Wake any thread blocked accepting on a tombstoned service — it sees
-    // state != LIVE and srv_accept_blocking returns NULL. Defensive: the
-    // exiting poster is normally its service's only accepter.
-    //
-    // Also wake every listener poller (P5-poll-b): a tombstone surfaces
-    // POLLHUP on the listener. specs/poll.tla MakeReady.
-    for (u32 i = 0; i < n_tombed; i++) {
-        wakeup(&tombed[i]->accept_rendez);
-        poll_waiter_list_wake(&tombed[i]->poll_list);
+        spin_unlock_irqrestore(&reg->lock, s);
+        // No live server remains to accept these connections: each client wakes with EOF
+        // rather than hanging on a dead server, a poller of the listener with POLLHUP
+        // (specs/poll.tla MakeReady).
+        if (mine) srv_entry_end(e, drained, n);
     }
 }
 
@@ -761,20 +777,33 @@ static int accept_cond_is_ready(void *arg) {
 // Sleep returns on death; every exit below releases the pin before the
 // EL0-return die check. With `noted`, a caught note ends the wait too, and sets it
 // with nothing taken (ARCH 8.8.3).
+//
+// A listener that does not wait looks once, in one hold of the lock: there is no sleep
+// to pin, so it answers beside an accepter that waits. `empty` says that is what
+// NULL means.
 static struct SrvConn *srv_accept_wait(struct SrvService *svc, u64 poster_stripes,
-                                       bool *noted) {
+                                       bool *noted, bool *empty) {
     if (!svc || svc->magic != SRV_SERVICE_MAGIC || !svc->reg || !poster_stripes)
         return NULL;
     irq_state_t s = spin_lock_irqsave(&svc->reg->lock);
-    if (svc->state != SRV_STATE_LIVE || svc->poster_stripes != poster_stripes ||
-        svc->accept_active) {
+    if (svc->state != SRV_STATE_LIVE || svc->poster_stripes != poster_stripes) {
+        spin_unlock_irqrestore(&svc->reg->lock, s);
+        return NULL;
+    }
+    struct SrvConn *cn = NULL;
+    if (empty && svc->nowait) {
+        cn = srv_backlog_pop_locked(svc);
+        *empty = cn == NULL;
+        spin_unlock_irqrestore(&svc->reg->lock, s);
+        return cn;
+    }
+    if (svc->accept_active) {
         spin_unlock_irqrestore(&svc->reg->lock, s);
         return NULL;
     }
     svc->accept_active = true;
     spin_unlock_irqrestore(&svc->reg->lock, s);
 
-    struct SrvConn *cn = NULL;
     for (;;) {
         s = spin_lock_irqsave(&svc->reg->lock);
         enum srv_state st = svc->state;
@@ -799,12 +828,47 @@ static struct SrvConn *srv_accept_wait(struct SrvService *svc, u64 poster_stripe
 }
 
 struct SrvConn *srv_accept_blocking(struct SrvService *svc, u64 poster_stripes) {
-    return srv_accept_wait(svc, poster_stripes, NULL);
+    return srv_accept_wait(svc, poster_stripes, NULL, NULL);
 }
 
 struct SrvConn *srv_accept_interruptible(struct SrvService *svc, u64 poster_stripes,
-                                         bool *noted) {
-    return srv_accept_wait(svc, poster_stripes, noted);
+                                         bool *noted, bool *empty) {
+    return srv_accept_wait(svc, poster_stripes, noted, empty);
+}
+
+// The caller's own live post, under reg->lock?
+static bool srv_is_posted_by_locked(const struct SrvService *svc, u64 poster_stripes) {
+    return poster_stripes && svc->state == SRV_STATE_LIVE &&
+           svc->poster_stripes == poster_stripes;
+}
+
+bool srv_listener_nowait(struct SrvService *svc, u64 poster_stripes) {
+    irq_state_t s = spin_lock_irqsave(&svc->reg->lock);
+    bool on = srv_is_posted_by_locked(svc, poster_stripes) && svc->nowait;
+    spin_unlock_irqrestore(&svc->reg->lock, s);
+    return on;
+}
+
+void srv_listener_set_nowait(struct SrvService *svc, u64 poster_stripes, bool on) {
+    irq_state_t s = spin_lock_irqsave(&svc->reg->lock);
+    if (srv_is_posted_by_locked(svc, poster_stripes)) svc->nowait = on;
+    spin_unlock_irqrestore(&svc->reg->lock, s);
+}
+
+// A listener is a socket and not the file /srv/<name>: the registry's listeners have a
+// device number of their own, and in it the post's path. A handle whose post is gone
+// has path 0, which is no post's.
+void srv_listener_stat(struct SrvService *svc, u64 poster_stripes, struct t_stat *out) {
+    for (size_t i = 0; i < sizeof(*out); i++) ((u8 *)out)[i] = 0;
+    irq_state_t s = spin_lock_irqsave(&svc->reg->lock);
+    if (srv_is_posted_by_locked(svc, poster_stripes)) out->qid_path = svc->qid_path;
+    spin_unlock_irqrestore(&svc->reg->lock, s);
+    out->mode     = T_S_IFSOCK | 0666u;
+    out->nlink    = 1;
+    out->devno    = svc->reg->devno;
+    out->blksize  = 4096;
+    out->uid      = PRINCIPAL_SYSTEM;
+    out->gid      = GID_SYSTEM;
 }
 
 struct Spoor *devsrv_make_conn_spoor(struct SrvConn *cn) {
@@ -1214,7 +1278,7 @@ static int srv_connect_prepare(struct SrvRegistry *view, const char *name, u8 le
     srv_registry_ref(view);
     *out = (struct SrvConnectAdmission) {
         .view = view, .service = post.service, .conn = cn,
-        .generation = post.generation,
+        .generation = post.generation, .cap_posted = post.cap_posted,
     };
     return 0;
 }
@@ -1239,7 +1303,7 @@ int devsrv_connect_publish(struct SrvConnectAdmission *a) {
     irq_state_t s = spin_lock_irqsave(&reg->lock);
     int rc = -T_E_NOENT;
     if (svc->generation == a->generation && svc->state == SRV_STATE_LIVE) {
-        rc = srv_backlog_push_locked(svc, a->conn) == 0 ? 0 : -T_E_NOSPC;
+        rc = srv_backlog_push_locked(svc, a->conn, a->last_place) == 0 ? 0 : -T_E_NOSPC;
         if (!rc) a->published = true;
     }
     spin_unlock_irqrestore(&reg->lock, s);
@@ -1261,6 +1325,89 @@ void devsrv_connect_release(struct SrvConnectAdmission *a) {
     *a = (struct SrvConnectAdmission){0};
 }
 
+// Take the connection to its server once the session on it is paid for: one that its payer has
+// no room for never stands in the queue. 0 with *charge taken, or -errno with nothing held.
+static int srv_publish_paid(struct SrvConnectAdmission *a, struct MemoryAccount *payer,
+                            bool exempt, struct p9_session_charge *charge) {
+    const u32 msize = srvconn_msize(a->conn);
+    int rc = p9_session_charge_to(payer, exempt, msize, msize, charge) ? devsrv_connect_publish(a)
+                                                                      : -T_E_NOMEM;
+    if (rc) {
+        p9_session_refund(charge);
+        devsrv_connect_release(a);
+        return rc;
+    }
+    devsrv_connect_wake(a);
+    return 0;
+}
+
+// Make the published connection of a 9P-mode service a session: its root, or NULL with *err the
+// reason (0: a conn that carries a session already) and the conn torn down. Runs the handshake,
+// with no lock held. Drops the admission either way, and `charge` is the session's or returned.
+static struct Spoor *srv_session_of(struct SrvConnectAdmission *a, u32 principal, u32 gid,
+                                    struct p9_session_charge *charge, int *err) {
+    // Strict and uncaped: the cape's no-escalation argument rests on the
+    // attacher holding the raw transport, which a 9P-mode opener never does
+    // (a DMSRVCAPE post is byte-mode only, so none reaches here).
+    *err = 0;
+    struct Spoor *root = srvconn_attach_dev9p_root_for(a->conn, NULL, 0, principal, gid,
+                                                       charge, /*flags=*/0, err);
+    // A refused take answers no errno (vote M68): that conn carries another
+    // mount's session. Unreachable for the conn this open just minted, which
+    // it takes first, but the helper's contract binds every caller.
+    if (!root && *err != 0) srvconn_teardown(a->conn);   // idempotent (the helper may already have torn it)
+    devsrv_connect_release(a);      // the root owns the session, the poster the backlog ref
+    return root;
+}
+
+bool devsrv_again_is_mine(const struct SrvAgain *of, u64 walker) {
+    struct srv_post_snapshot post;
+    return srv_capture_post(of->view, of->name, of->name_len, 0, NULL, false, &post) == 0 &&
+           post.poster_stripes == walker;
+}
+
+struct Spoor *devsrv_open_again(const struct SrvAgain *of, u64 walker, int *why) {
+    *why = T_E_NOENT;
+    struct srv_post_snapshot post;
+    int rc = srv_capture_post(of->view, of->name, of->name_len, 0, NULL, false, &post);
+    if (rc) { *why = -rc; return NULL; }
+    // The name of a user's own post may be taken by another user once its poster is dead; a
+    // trusted one's may not (srv_reserve_in). A mount goes on with the server it was made for.
+    if (post.mode != SRV_MODE_9P || post.cap_posted != of->server_cap_posted ||
+        post.poster_principal != of->server_principal) { *why = T_E_ACCES; return NULL; }
+    // The server itself on a path through its own mount: it would wait for its own answer.
+    if (post.poster_stripes == walker) { *why = T_E_IO; return NULL; }
+
+    // For the one the first session was made for, never for the walker, whose path only
+    // happens to be the first over a dead session that others share. Without the console:
+    // that is something a Proc has now, not something its mount keeps.
+    struct ProcServiceIdentity id = {
+        .access  = { .principal_id = of->peer_principal, .primary_gid = of->peer_gid },
+        .stripes = of->peer_stripes, .pid = of->peer_pid, .console_attached = false,
+    };
+    struct SrvConnectAdmission a;
+    rc = srv_connect_prepare(of->view, of->name, of->name_len, post.generation, post.service,
+                             false, &id, &a);
+    if (rc) { *why = -rc; return NULL; }
+    // Everybody's paths wait for the system's mount, so nobody's connections keep it out.
+    a.last_place = of->peer_principal == PRINCIPAL_SYSTEM;
+    struct p9_session_charge charge;
+    rc = srv_publish_paid(&a, of->payer, of->peer_principal == PRINCIPAL_SYSTEM, &charge);
+    if (rc) { *why = -rc; return NULL; }
+    int err = 0;
+    struct Spoor *root = srv_session_of(&a, of->peer_principal, of->peer_gid, &charge, &err);
+    *why = root ? 0 : err ? -err : T_E_IO;
+    return root;
+}
+
+void devsrv_again_clear(struct SrvAgain *of) {
+    struct SrvRegistry *view = of->view;
+    struct MemoryAccount *payer = of->payer;
+    *of = (struct SrvAgain){0};
+    if (view) srv_registry_unref(view);
+    if (payer) account_unref(payer);
+}
+
 VISIBLE_IF_KERNEL_TESTS
 struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
     (void)omode;
@@ -1279,12 +1426,12 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
         if (rc != -T_E_NOENT && rc != -T_E_INVAL) ref->open_errno = rc;
         return NULL;
     }
-    rc = devsrv_connect_publish(&admission);
-    if (rc) { devsrv_connect_release(&admission); return NULL; }
-    devsrv_connect_wake(&admission);
     struct SrvConn *cn = admission.conn;
 
     if (cn->byte_mode) {
+        rc = devsrv_connect_publish(&admission);
+        if (rc) { devsrv_connect_release(&admission); return NULL; }
+        devsrv_connect_wake(&admission);
         // Byte-mode endpoint: a CLIENT-direction conn Spoor. devsrv_make_conn_spoor
         // takes a dedicated ref (devsrv_close drops it).
         // The only v1.0 byte client (joey -> stratum-fs) immediately SYS_ATTACH_
@@ -1305,27 +1452,38 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
 
     // 9p-mode endpoint: wrap the SrvConn's CLIENT side into a dev9p root Spoor.
     // The blocking handshake runs lock-free here; the poster (corvus), woken
-    // above, accepts + responds concurrently. On any failure the conn is torn
-    // down so the poster's accept sees a dead conn.
-    // Strict and uncaped: the cape's no-escalation argument rests on the
-    // attacher holding the raw transport, which a 9P-mode opener never does
-    // (a DMSRVCAPE post is byte-mode only, so none reaches here).
-    int err = 0;
-    struct Spoor *root = srvconn_attach_dev9p_root(cn, NULL, 0, p, /*flags=*/0,
-                                                   &err);
-    if (!root) {
-        // A handshake a caught note cancelled reports that, or the call reads EIO and
-        // no restart follows (ARCH 8.8.3). Any other failure keeps the generic open
-        // error above.
-        if (err == -T_E_INTR) ref->open_errno = err;
-        // A refused take answers no errno (vote M68): that conn carries another
-        // mount's session. Unreachable for the conn this open just minted, which
-        // it takes first, but the helper's contract binds every caller.
-        if (err != 0) srvconn_teardown(cn);   // idempotent (the helper may already have torn it)
-        devsrv_connect_release(&admission);         // drop admission refs; the poster drains the backlog ref
+    // by the publication, accepts + responds concurrently. On any failure the conn
+    // is torn down so the poster's accept sees a dead conn.
+    const bool exempt = proc_resource_exempt(p);
+    struct p9_session_charge charge;
+    rc = srv_publish_paid(&admission, p->account, exempt, &charge);
+    if (rc) {
+        if (rc == -T_E_NOMEM) ref->open_errno = rc;
         return NULL;
     }
-    devsrv_connect_release(&admission);             // drop admission refs; root owns the session, the poster the backlog ref
+    struct SrvAgain of = {
+        .view = ref->reg, .payer = exempt ? NULL : p->account,
+        .peer_stripes = id.stripes, .peer_pid = id.pid,
+        .peer_principal = id.access.principal_id, .peer_gid = id.access.primary_gid,
+        .server_principal = cn->server_principal, .server_cap_posted = admission.cap_posted,
+        .name_len = ref->name_len,
+    };
+    for (u32 i = 0; i < ref->name_len; i++) of.name[i] = ref->name[i];
+    int err = 0;
+    struct Spoor *root = srv_session_of(&admission, id.access.principal_id,
+                                        id.access.primary_gid, &charge, &err);
+    if (!root) {
+        // A handshake a caught note cancelled reports that, or the call reads EIO and
+        // no restart follows (ARCH 8.8.3), and so does one that the kernel had no memory
+        // for. Any other failure keeps the generic open error above.
+        if (err == -T_E_INTR || err == -T_E_NOMEM) ref->open_errno = err;
+        return NULL;
+    }
+    // A mount made of this root finds the service again by its name. Without the memory for
+    // that it is an ordinary one, which its server's death ends.
+    srv_registry_ref(of.view);
+    if (of.payer) account_ref(of.payer);
+    if (!p9_attached_remember(root, &of)) devsrv_again_clear(&of);
     return root;
 }
 
@@ -1528,7 +1686,7 @@ static long devsrv_write(struct Spoor *c, const void *buf, long n, s64 off) {
     // a 0 from a full s2c ring -- its write_full treats 0 as EPIPE and
     // CLOSES the kernel-attached mount mid-build. srvconn_server_send_
     // blocking parks the writer until the kernel client drains s2c (the s2c
-    // twin of #349's c2s client_send_flow). A 2nd concurrent blocking writer
+    // twin of #349's wait for room in c2s). A 2nd concurrent blocking writer
     // PARKS until the first releases the role (#354 close -- pre-fix it was
     // refused -1, sound only while stratumd's own write_mu serialized its
     // CF-2 worker threads' replies; the kernel no longer leans on that).

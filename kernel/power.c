@@ -2,9 +2,10 @@
 //
 // The kernel does two things that no program can: it ends the login sessions
 // (proc_sessions_close) and it asks the firmware to switch off. The order around
-// them -- homes unmounted, the file server stopped, then the power -- is
-// fshalt's. devctl.c has the file; this has what its words do.
+// them -- homes unmounted, the file server stopped, then the power -- is the
+// power button's driver's. devctl.c has the file; this has what its words do.
 
+#include <thylacine/9p_attach.h>
 #include <thylacine/caps.h>
 #include <thylacine/cons.h>
 #include <thylacine/errno.h>
@@ -48,8 +49,15 @@ bool power_may_write(const struct Proc *p) {
     return (caps_of(p) & (CAP_POWER | CAP_HOSTOWNER)) != 0;
 }
 
-bool power_keeper_open(const struct Proc *p) {
-    if (!(caps_of(p) & CAP_POWER)) return false;
+// Can p carry a shutdown through? The right alone does not do: an imperium gives it to
+// programs of a session, which the hangup ends.
+static bool carries(const struct Proc *p) {
+    return (caps_of(p) & CAP_POWER) && proc_outlives_sessions(p);
+}
+
+bool power_keeper_open(struct Proc *p) {
+    if (!carries(p)) return false;
+    __atomic_fetch_or(&p->proc_flags, PROC_FLAG_POWER_KEEPER, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_power_keepers, 1u, __ATOMIC_ACQ_REL);
     return true;
 }
@@ -68,16 +76,15 @@ static long hangup(const struct Proc *p, enum sessions_end end, long n) {
     // init would find its file server gone and fail its boot, which ends in an
     // extinction instead of a switched-off machine.
     if (!is_up()) return -(long)T_E_AGAIN;
-    // The caller is ended with its own session, so somebody else has to go on.
-    if (!(caps_of(p) & CAP_POWER) &&
-        __atomic_load_n(&g_power_keepers, __ATOMIC_ACQUIRE) == 0)
+    // A caller that is ended with its own session needs somebody else to go on.
+    if (!carries(p) && __atomic_load_n(&g_power_keepers, __ATOMIC_ACQUIRE) == 0)
         return -(long)T_E_OPNOTSUPP;
     proc_sessions_close(end);
     poll_waiter_list_wake(&g_power_waiters);
     return n;
 }
 
-// What fshalt has said last is on the wire before the power goes.
+// What the driver has said last is on the wire before the power goes.
 static long finish(bool reboot) {
     cons_kernel_flush();
     uart_puts(reboot ? "power: restarting\n" : "power: switching off\n");
@@ -96,6 +103,14 @@ long power_write(const struct Proc *p, const char *buf, long n) {
     return -(long)T_E_INVAL;
 }
 
+// What a shutdown waits for: the homes, the programs that were ended, and what one that was
+// killed in its last close left for the kernel to write. A program leaves that before it is
+// no longer counted, so the programs are looked at first.
+static u32 unfinished(void) {
+    u32 left = proc_sessions_left();
+    return left + p9_closer_jobs_left();
+}
+
 size_t power_format(const struct Proc *reader, char *buf, size_t cap) {
     (void)reader;
     enum sessions_end end = proc_sessions_end();
@@ -104,7 +119,7 @@ size_t power_format(const struct Proc *reader, char *buf, size_t cap) {
     char num[10];
     size_t digits = 0, n = 0;
     if (end != SESSIONS_OPEN) {
-        u32 left = proc_sessions_left();
+        u32 left = unfinished();
         do { num[digits++] = (char)('0' + left % 10u); left /= 10u; } while (left);
     }
     while (*s && n < cap) buf[n++] = *s++;

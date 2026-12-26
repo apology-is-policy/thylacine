@@ -3,11 +3,14 @@
 // test_voucher.c's and test_retain.c's.
 #include "test.h"
 
+#include <thylacine/9p_attach.h>
+#include <thylacine/9p_session.h>
 #include <thylacine/addrspace.h>
 #include <thylacine/allowance.h>
 #include <thylacine/burrow.h>
 #include <thylacine/dma_handle.h>
 #include <thylacine/errno.h>
+#include <thylacine/larder.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
@@ -135,7 +138,7 @@ void test_account_own_limit_is_asked_before_the_pool(void) {
     struct Thread *t = NULL;
     u32 parked = 0;
     g_own_reclaims = 0;
-    capacity_reclaim_fn was = capacity_swap_reclaim_for_test(own_reclaim);
+    capacity_reclaim_only_for_test(own_reclaim);
     struct Proc *p = proc_alloc();
     OC(own_begin(&o) && p, "two accounts and a Proc");
     test_proc_adopt(p, o.a);
@@ -153,7 +156,7 @@ void test_account_own_limit_is_asked_before_the_pool(void) {
 done:
     if (t) thread_free(t);
     if (parked) capacity_pool_unpark_for_test(parked);
-    (void)capacity_swap_reclaim_for_test(was);
+    capacity_reclaim_restore_for_test();
     if (p) {
         p->state = PROC_STATE_ZOMBIE;
         proc_free(p);
@@ -414,46 +417,85 @@ done:
     TEST_ASSERT(error == NULL, error);
 }
 
-// One page of room, one CPU that charges it and one that sets it aside. Whoever has it is
-// alone with it. It is had for a few instructions, fewer than the lock takes to change
-// hands, so the first time, and once in RACE_KEPT, it is kept until the other has been refused.
-#define RACERS    2u
-#define RACES     40000u
-#define RACE_KEPT 64u
+// One page of room, one CPU that charges it and one that sets it aside. In each round both ask at
+// once. One of them gets it and is alone with it until the other has been refused; the other goes on
+// asking while it is given back, and has it next. Left to ask and give back as they like, one of
+// them can be refused for as long as anybody cares to try: a hypervisor that has only one CPU for
+// the two takes it from each while that one has the page.
+// That hypervisor also makes each of a round's waits last milliseconds, so the rounds have a time.
+#define RACERS       2u
+#define RACE_LATE    32u                    // in a round of each, one asks after the other has
+#define RACE_LEAST   (RACERS * RACE_LATE)
+#define RACE_ROUNDS  20000u
+#define RACE_FOR_NS  1000000000ull
 #define RACE_WAIT_NS 2000000000ull
 static struct MemoryAccount *volatile g_race_a;
-static volatile bool g_race_exited[RACERS];
-static volatile bool g_race_done[RACERS];
-static volatile u32  g_race_here, g_race_bad, g_race_vain, g_race_had[RACERS], g_race_taken[RACERS];
+static volatile bool g_race_exited[RACERS], g_race_done[RACERS];
+static volatile u32  g_race_at[RACERS], g_race_asked[RACERS], g_race_refused[RACERS], g_race_first[RACERS];
+static volatile u32  g_race_last;
+static const char *volatile g_race_error;
 
-// Whoever calls has the page. False: the other neither was refused nor is through.
-static bool race_keep(u32 other) {
-    u32 before = __atomic_load_n(&g_race_taken[other], __ATOMIC_ACQUIRE);
+static void race_wrong(const char *what) {
+    const char *none = NULL;
+    __atomic_compare_exchange_n(&g_race_error, &none, what, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+static void race_alone(const struct MemoryAccount *a) {
+    if (USED(a) + HELD(a) != 1u) race_wrong("a page was charged and set aside at once");
+}
+
+static bool race_ask(struct MemoryAccount *a, u32 id) {
+    if (!(id ? account_reserve(a, CLASS_ALLOC, 1, true) : account_admit(a, CLASS_ALLOC, 1))) return false;
+    race_alone(a);
+    return true;
+}
+
+static void race_give_back(struct MemoryAccount *a, u32 id) {
+    race_alone(a);
+    if (id) account_unreserve(a, CLASS_ALLOC, 1);
+    else    account_refund(a, CLASS_ALLOC, 1);
+}
+
+static bool race_await(const volatile u32 *at, u32 round, const char *or_else) {
     u64 since = timer_now_ns();
-    while (__atomic_load_n(&g_race_taken[other], __ATOMIC_ACQUIRE) == before &&
-           !__atomic_load_n(&g_race_done[other], __ATOMIC_ACQUIRE))
-        if (timer_now_ns() - since > RACE_WAIT_NS) return false;
+    while (__atomic_load_n(at, __ATOMIC_ACQUIRE) < round) {
+        if (timer_now_ns() - since > RACE_WAIT_NS) race_wrong(or_else);
+        if (__atomic_load_n(&g_race_error, __ATOMIC_ACQUIRE)) return false;
+    }
     return true;
 }
 
 static void racer(void *arg) {
-    u32 id = (u32)(uintptr_t)arg;
-    bool stuck = false;
+    u32 id = (u32)(uintptr_t)arg, other = 1u - id;
     struct MemoryAccount *a = g_race_a;
-    __atomic_fetch_add(&g_race_here, 1u, __ATOMIC_ACQ_REL);
     u64 born = timer_now_ns();
-    while (__atomic_load_n(&g_race_here, __ATOMIC_ACQUIRE) < RACERS && timer_now_ns() - born < RACE_WAIT_NS)
-        ;
-    for (u32 i = 0; i < RACES && !stuck; i++) {
-        bool got = id ? account_reserve(a, CLASS_ALLOC, 1, true) : account_admit(a, CLASS_ALLOC, 1);
-        if (!got) { __atomic_fetch_add(&g_race_taken[id], 1u, __ATOMIC_ACQ_REL); continue; }
-        u32 had = g_race_had[id]++;
-        if (USED(a) + HELD(a) != 1u) __atomic_fetch_add(&g_race_bad, 1u, __ATOMIC_RELAXED);
-        else if (had % RACE_KEPT == 0) stuck = !race_keep(1u - id);
-        if (id) account_unreserve(a, CLASS_ALLOC, 1);
-        else    account_refund(a, CLASS_ALLOC, 1);
+    for (u32 round = 1; round <= __atomic_load_n(&g_race_last, __ATOMIC_RELAXED); round++) {
+        // Before it comes to the round, so that the other knows when it has met this one there.
+        if (id == 0u && round >= RACE_LEAST && timer_now_ns() - born > RACE_FOR_NS)
+            __atomic_store_n(&g_race_last, round, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_race_at[id], round, __ATOMIC_RELEASE);
+        if (!race_await(&g_race_at[other], round, "the other does not come")) break;
+        // One of them a little later than the other, by another while each time.
+        u32 late = round % RACE_LEAST;
+        if (late / RACE_LATE == id) {
+            if (late % RACE_LATE == 0u) (void)race_await(&g_race_asked[other], round, "the other does not ask");
+            for (volatile u32 n = 8u * (late % RACE_LATE); n; n--) { }
+        }
+        bool first = race_ask(a, id);
+        __atomic_store_n(&g_race_asked[id], round, __ATOMIC_RELEASE);
+        if (first) {
+            __atomic_fetch_add(&g_race_first[id], 1u, __ATOMIC_RELAXED);
+            (void)race_await(&g_race_refused[other], round, "nobody is refused while the page is taken");
+            race_give_back(a, id);
+            continue;
+        }
+        __atomic_store_n(&g_race_refused[id], round, __ATOMIC_RELEASE);
+        u64 since = timer_now_ns();
+        bool got;
+        while (!(got = race_ask(a, id)) && !__atomic_load_n(&g_race_error, __ATOMIC_ACQUIRE))
+            if (timer_now_ns() - since > RACE_WAIT_NS) race_wrong("a page that was given back is not had again");
+        if (got) race_give_back(a, id);
     }
-    if (stuck) __atomic_fetch_add(&g_race_vain, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_race_done[id], true, __ATOMIC_RELEASE);
     test_kthread_park_terminal(&g_race_exited[id]);
 }
@@ -469,11 +511,14 @@ void test_account_one_page_has_one_owner(void) {
     OC(own_begin(&o), "two accounts");
     OC(own_limit(o.up, CLASS_ALLOC, 1), "one page");
     g_race_a = o.a;
-    g_race_here = g_race_bad = g_race_vain = 0;
+    g_race_error = NULL;
     unsigned me = smp_cpu_idx_self(), ncpu = smp_cpu_count();
     for (u32 i = 0; i < RACERS; i++) {
         g_race_exited[i] = g_race_done[i] = false;
-        g_race_had[i] = g_race_taken[i] = 0;
+        g_race_at[i] = g_race_asked[i] = g_race_refused[i] = g_race_first[i] = 0;
+    }
+    g_race_last = RACE_ROUNDS;
+    for (u32 i = 0; i < RACERS; i++) {
         t[i] = test_kthread_create_with_arg(racer, (void *)(uintptr_t)i);
         OC(t[i], "a racer");
     }
@@ -482,17 +527,41 @@ void test_account_one_page_has_one_owner(void) {
         ready_on(peer, t[i]);
         (void)gic_send_ipi(peer, IPI_RESCHED);
     }
+    // A join waits no longer than a racer does before it says what is wrong.
+    u64 since = timer_now_ns();
+    for (u32 i = 0; i < RACERS; i++)
+        while (!__atomic_load_n(&g_race_done[i], __ATOMIC_ACQUIRE) && timer_now_ns() - since < 5u * RACE_WAIT_NS)
+            sched();
     bool joined = true;
     for (u32 i = 0; i < RACERS; i++)
         if (!test_kthread_join_free(t[i], &g_race_exited[i])) joined = false;
     if (!joined) return;                // the test has failed, and a racer may still use the accounts
-    OC(g_race_bad == 0u, "a page was charged and set aside at once");
-    OC(g_race_vain == 0u, "the one without the page is refused while the other has it");
-    for (u32 i = 0; i < RACERS; i++) {
-        OC(g_race_had[i] != 0u, "each has it at times");
-        OC(g_race_taken[i] != 0u, "and finds it taken at others");
+    if (g_race_last != RACE_ROUNDS) {
+        uart_putdec(g_race_last);
+        uart_puts(" of ");
+        uart_putdec(RACE_ROUNDS);
+        uart_puts(" rounds, for the CPUs are slow or shared ... ");
     }
+    error = g_race_error;
+    OC(error == NULL, error);
+    OC(g_race_first[0] + g_race_first[1] == g_race_last, "one of the two gets a page that is free");
+    OC(g_race_first[0] && g_race_first[1], "and not always the same one");
 done:
+    if (error && t[RACERS - 1u]) {
+        uart_puts("round ");
+        uart_putdec(g_race_at[0]);
+        uart_puts(" of ");
+        uart_putdec(g_race_last);
+        uart_puts(", first charged ");
+        uart_putdec(g_race_first[0]);
+        uart_puts(" times and set aside ");
+        uart_putdec(g_race_first[1]);
+        uart_puts(", left charged ");
+        uart_putdec(USED(o.a));
+        uart_puts(" and set aside ");
+        uart_putdec(HELD(o.a));
+        uart_puts("\n");
+    }
     error = own_end(&o, error);
     TEST_ASSERT(error == NULL, error);
 }
@@ -514,12 +583,14 @@ static struct sib {
     struct voucher_maker *maker;
     struct voucher_list   l;
     struct sib_hold       hold[SIB_HOLDS];
-    u32                   had, refused, beside;
+    u32                   had, refused;
     const char           *error;
+    volatile u32          at;
+    volatile u32          turn;
+    u32                   beside;       // own turns in which the other had one too
     volatile bool         exited;
 } g_sib[SIBS];
 static struct MemoryAccount *g_sib_up;
-static volatile u32 g_sib_here;
 
 static bool sib_take(struct sib *s, struct sib_hold *h, u32 way, u32 order) {
     struct page *block = NULL;
@@ -549,16 +620,32 @@ static void sib_give(struct sib *s, struct sib_hold *h, u32 order) {
     h->pages = 0u;
 }
 
+static void sib_meet(struct sib *s, u32 at) {
+    const struct sib *other = &g_sib[s == g_sib];
+    __atomic_store_n(&s->at, at, __ATOMIC_RELEASE);
+    u64 since = timer_now_ns();
+    while (__atomic_load_n(&other->at, __ATOMIC_ACQUIRE) < at && !s->error)
+        if (timer_now_ns() - since > RACE_WAIT_NS) s->error = "the other does not come";
+}
+
 static void sib_run(void *arg) {
     struct sib *s = arg;
     u32 rnd = 0x9e3779b9u * (u32)(1 + (s - g_sib));
     u64 aside = 0, used = 0;
-    __atomic_fetch_add(&g_sib_here, 1u, __ATOMIC_ACQ_REL);
-    u64 born = timer_now_ns();
-    while (__atomic_load_n(&g_sib_here, __ATOMIC_ACQUIRE) < SIBS && timer_now_ns() - born < RACE_WAIT_NS)
-        ;
+    const struct sib *other = &g_sib[s == g_sib];
+    u32 seen = 0;
+    // Each has a page while the other has one, whatever the turns after that make of it.
+    if (!sib_take(s, &s->hold[0], 0u, 0u)) s->error = "a page of eight for each";
+    else used = 1u;
+    sib_meet(s, 1u);
+    if (!s->error && USED(g_sib_up) != SIBS) s->error = "above them is counted what both have";
+    sib_meet(s, 2u);
     for (u32 i = 0; i < SIB_TURNS && !s->error; i++) {
         rnd = rnd * 1664525u + 1013904223u;
+        __atomic_store_n(&s->turn, i + 1u, __ATOMIC_RELAXED);
+        u32 theirs = __atomic_load_n(&other->turn, __ATOMIC_RELAXED);
+        if (theirs != seen) s->beside++;
+        seen = theirs;
         struct sib_hold *h = &s->hold[(rnd >> 30) % SIB_HOLDS];
         u32 pages = h->pages;
         if (pages) {
@@ -577,7 +664,6 @@ static void sib_run(void *arg) {
         if (USED(s->a) != used || HELD(s->a) != aside) s->error = "each account counts what its own program has";
         else if (all > SIB_ROOM)     s->error = "both together are never past their parent's limit";
         else if (all < used + aside) s->error = "which counts what each of them has";
-        else if (all > used + aside) s->beside++;
     }
     for (u32 i = 0; i < SIB_HOLDS; i++)
         if (s->hold[i].pages) sib_give(s, &s->hold[i], s->hold[i].block ? s->hold[i].block->order : 0u);
@@ -601,6 +687,7 @@ void test_account_siblings_share_one_limit(void) {
         s->error = NULL;
         s->had = s->refused = s->beside = 0u;
         s->exited = false;
+        s->at = s->turn = 0u;
         for (u32 j = 0; j < SIB_HOLDS; j++) s->hold[j].pages = 0u;
     }
     OC(own_begin(&o) && (b = account_child(o.up)), "two accounts under one");
@@ -608,7 +695,6 @@ void test_account_siblings_share_one_limit(void) {
     g_sib_up = o.up;
     g_sib[0].a = o.a;
     g_sib[1].a = b;
-    g_sib_here = 0;
     for (u32 i = 0; i < SIBS; i++) {
         OC((g_sib[i].maker = voucher_maker_new()), "a program");
         t[i] = test_kthread_create_with_arg(sib_run, &g_sib[i]);
@@ -624,10 +710,13 @@ void test_account_siblings_share_one_limit(void) {
     for (u32 i = 0; i < SIBS; i++)
         if (!test_kthread_join_free(t[i], &g_sib[i].exited)) joined = false;
     if (!joined) return;                // the test has failed, and a program may still use the accounts
+    // Two CPUs of a guest can share one real one, and each then has all its turns by itself. That
+    // is no fault, and shows nothing of two at once.
+    if (!g_sib[0].beside || !g_sib[1].beside)
+        uart_puts("    account.siblings_share_one_limit: the two never had a turn beside each other\n");
     for (u32 i = 0; i < SIBS; i++) {
         OC(!g_sib[i].error, g_sib[i].error);
         OC(g_sib[i].had && g_sib[i].refused, "each had some of the room, and was refused some");
-        OC(g_sib[i].beside, "while the other had some too");
         OC(g_sib[i].l.n == 0u, "and leaves no voucher");
     }
     OC(USED(o.up) == 0u && HELD(o.up) == 0u && USED(b) == 0u && HELD(b) == 0u, "all of it is back");
@@ -639,5 +728,102 @@ done:
     if (b) account_unref(b);
     error = own_end(&o, error);
     if (!error && (voucher_live_for_test() != vouchers || voucher_makers_live_for_test() != makers)) error = "a voucher is left";
+    TEST_ASSERT(error == NULL, error);
+}
+
+// A 9P session of a user's. What it costs from the start is asked of the attacher's limits. What
+// its tables grow by is on whoever makes them grow, or, where a thread of the kernel's does, on
+// the attacher; where that one has a limit they do not grow by themselves (9p_client.*_a_limit
+// has them asked for). What the session caches is on neither: it is the system cache's.
+#define SES_TAGS (3u * P9_TAG_CHUNK)
+#define SES_GROW 4u         // two pages of directory, and two chunks
+static struct p9_session g_ses;
+static struct larder g_ses_cache;
+static struct MemoryAccount *volatile g_ses_user;
+static volatile u64 g_ses_grew, g_ses_read, g_ses_cached;
+static u8 g_ses_page[LARDER_PAGE_SIZE];
+static bool ses_open(struct MemoryAccount *payer) {
+    if (p9_session_init(&g_ses, 0, 8192) != 0) return false;
+    p9_session_use_pool(&g_ses, payer, NULL, 0);
+    return true;
+}
+static void ses_program(void *arg) {
+    (void)arg;
+    struct MemoryAccount *a = g_ses_user, *cache = account_system_cache();
+    test_proc_adopt(current_thread()->proc, a);
+    u64 was = USED(a);
+    bool grown = p9_session_reserve_tags(&g_ses, SES_TAGS) == 0;
+    g_ses_grew = grown ? USED(a) - was : 0u;
+    was = USED(a);
+    u64 cached = USED(cache);
+    larder_page_install(&g_ses_cache, larder_gen_snapshot(&g_ses_cache), 7, 0, 1, g_ses_page, LARDER_PAGE_SIZE);
+    g_ses_read   = USED(a) - was;
+    g_ses_cached = g_ses_cache.page_bufs == 1u ? USED(cache) - cached : 0u;
+    exits("ok");
+}
+
+void test_account_own_a_session_and_what_it_caches(void) {
+    struct own o;
+    const char *error = NULL;
+    struct p9_session_charge c = { 0, NULL };
+    bool open = false;
+    struct Proc *p = proc_alloc();
+    larder_init(&g_ses_cache);
+    larder_use_pool(&g_ses_cache);
+    g_ses_grew = g_ses_read = g_ses_cached = 0u;
+    OC(own_begin(&o) && p, "two accounts and a Proc");
+    test_proc_adopt(p, o.a);
+
+    OC(p9_session_charge(p, 4096, 4096, &c) && c.pages != 0u && META(o.a) == c.pages, "a session is on the attacher");
+    u32 price = c.pages;
+    p9_session_refund(&c);
+    OC(META(o.a) == 0u, "until it ends");
+    OC(own_limit(o.up, CLASS_META, price + OWN_META - 1u), "one page too few for it");
+    u32 pool = capacity_pool_charged();
+    u64 told = o.a->refused;
+    OC(!p9_session_charge(p, 4096, 4096, &c) && c.pages == 0u, "is a refusal");
+    OC(META(o.a) == 0u && capacity_pool_charged() == pool && o.a->refused > told, "that costs nothing and is told");
+    OC(own_limit(o.up, CLASS_META, ACCOUNT_LIMIT_NONE), "no limit");
+    u32 parked = capacity_pool_pages() - capacity_pool_charged();
+    capacity_reclaim_only_for_test(NULL);
+    capacity_pool_park_for_test(parked);
+    told = o.a->refused;
+    bool had = p9_session_charge(p, 4096, 4096, &c);
+    capacity_pool_unpark_for_test(parked);
+    capacity_reclaim_restore_for_test();
+    OC(!had && META(o.a) == 0u && o.a->refused == told + 1u, "a full pool's refusal leaves nothing either");
+
+    // This thread is the kernel's.
+    OC(own_limit(o.a, CLASS_ALLOC, SES_GROW), "a limit with room for all of it");
+    OC((open = ses_open(o.a)) && p9_session_reserve_tags(&g_ses, SES_TAGS) != 0, "is not asked where a lock is held");
+    OC(USED(o.a) == 0u, "so nothing is taken");
+    OC(own_limit(o.a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE), "no limit");
+    OC(p9_session_reserve_tags(&g_ses, SES_TAGS) == 0, "tables that a kernel thread makes grow");
+    OC(USED(o.a) == SES_GROW, "are the attacher's");
+    p9_session_destroy(&g_ses);
+    open = false;
+    OC(USED(o.a) == 0u, "until the session ends");
+    u64 root = USED(account_root());
+    OC((open = ses_open(NULL)) && p9_session_reserve_tags(&g_ses, SES_TAGS) == 0 && USED(account_root()) >= root + SES_GROW,
+       "and the root's, where the system attached it");
+    p9_session_destroy(&g_ses);
+    open = false;
+
+    OC((open = ses_open(o.up)), "a session that somebody else attached");
+    g_ses_user = o.a;
+    int status = -1, pid = rfork(RFPROC, ses_program, NULL);
+    OC(pid > 0 && wait_pid(&status) == pid, "a program with an account of its own");
+    OC(g_ses_grew == SES_GROW, "what it makes the tables grow by is on its account");
+    OC(USED(o.a) == SES_GROW, "and stays there past its end");
+    OC(g_ses_cached > 1u && g_ses_read == 0u, "what it reads into the cache is the system cache's alone");
+done:
+    if (open) p9_session_destroy(&g_ses);
+    larder_destroy(&g_ses_cache);
+    p9_session_refund(&c);
+    if (p) {
+        p->state = PROC_STATE_ZOMBIE;
+        proc_free(p);
+    }
+    error = own_end(&o, error);
     TEST_ASSERT(error == NULL, error);
 }

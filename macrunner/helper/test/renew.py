@@ -63,7 +63,9 @@ def build(out, work):
 def suite(qemu, guest, work):
     shutil.copytree(REPO / "tools", work / "tools", symlinks=True)
     (work / "build/fixtures").mkdir(parents=True)
-    for name in ("kernel", "ramfs.cpio", "disk.img", "fixtures/pool.img", "fixtures/system.key"):
+    for name in ("kernel", "ramfs.cpio", "disk.img", "fixtures/pool.img", "fixtures/system.key", "fixtures/system.img"):
+        if name == "fixtures/system.img" and not (guest / name).exists():
+            continue    # an image of before the system's files had a disk
         subprocess.run(["cp", "-cR", guest / name, work / "build" / name], check=True)
     log = work / "log"
     env = dict(os.environ, THYLACINE_QEMU=str(qemu), THYLACINE_ACCEL="hvf")

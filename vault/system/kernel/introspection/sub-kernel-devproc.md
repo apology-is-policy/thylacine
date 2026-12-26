@@ -21,7 +21,7 @@ design:
   - "docs/IMPERIUM-DESIGN.md section 11.3 item 10"
   - "docs/IDENTITY-DESIGN.md reserved ids (none owns nothing)"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -203,7 +203,9 @@ the start, so a resume, a death or a seal in the gap is judged afresh; after
 not-stopped -1, so a debugger can tell a busy lock from a target that resumed. Any
 holder can cause it, a `maps` reader of an unsealed target included, since the lock
 is not fair (audit round 40 F5; DEBUG-FS-DESIGN 3.2; ERRORS.md "The debug memory
-file"). So a read
+file"). A target that has left its space to die ([[sub-kernel-death]]) can still park for
+its debugger in a wait of its last drops: it answers the not-stopped -1, for there is no
+memory (`devproc.mem_of_a_target_that_left`). So a read
 happens wholly before or wholly after a seal, whichever axis admitted the reader,
 including against a Proc that seals itself and then loads a secret, and
 `SPAWN_PERM_SEAL`'s two bits land in one critical section. That holds for the
@@ -292,7 +294,9 @@ re-check, is why it is acceptable. Do not "fix" it by re-gating run control: a
 target must not be able to escape its debugger by self-sealing.
 
 **`/proc/PID/imperium` (2026-09-17).** The kernel exposes the current
-scope's unforgeable identity, deadline and flowing capability mask. `imperium
+scope's unforgeable identity, deadline and flowing capability mask. `caps` has the
+elevation-only rights that the process holds and what its scope gave beside them, so a right
+that every fork may carry (`CAP_POWER`) is seen too. `imperium
 --list` and the shell's fasces use this data rather than environment variables.
 Plain processes report no scope. The process snapshot observes the published
 scope id before its dependent fields; [[sub-imperium]] owns the display/parser.
@@ -392,6 +396,9 @@ the bytes mean*, and a monitor or a Linux `/proc` shim breaks if they drift:
   readers match a key as a substring (joey's `proc_status_field` does), and
   `budget:` is the page budget's, so a key ending in it would be read for the
   wrong line.
+- **A dead Proc's `status` keeps its peak.** It has no address space, so `pages`, `tables`
+  and `file` read 0; `peak` is what the Proc kept as it left (`left_peak`), which is how
+  a program that lives 200 ms is measured: read it before the wait.
 - **`cpu_ns` is cumulative and monotonic** — the sum of every thread's `run_ns`
   plus what the Proc's freed threads left (`proc_cpu_ns`, under
   [[lock-proc-threads]]; `thread_reap_dead` and a joiner's `thread_free` each

@@ -94,15 +94,23 @@ _Static_assert((CAP_GRANTABLE_CLEARANCE & ~(caps_t)CAP_ELEVATION_ONLY) == 0,
 // imperium level (11.5): fs-admin, kill and scoped service posting. NOT
 // the whole clearance set: CAP_DEBUG propagating would hand a debugger's own
 // debuggee the debug authority (I-39's two-axis gate is per-grant), CAP_JIT is
-// "non-heritable" by I-42's letter (a bounded legate, never inheritance). These
+// "non-heritable" by I-42's letter (a bounded legate, never inheritance). CAP_POWER is
+// here and in no clearance (vote M132): see the asserts. These
 // stay plain (non-propagating) clearances, so their heritability clauses
 // hold BY CONSTRUCTION here, not by corvus's policy alone. A PROPAGATING grant
 // whose cap_mask escapes this mask is rejected at register.
-#define CAP_GRANTABLE_IMPERIUM  (CAP_POST_SERVICE | CAP_DAC_OVERRIDE | CAP_CHOWN | CAP_KILL)
-_Static_assert((CAP_GRANTABLE_IMPERIUM & ~(caps_t)CAP_GRANTABLE_CLEARANCE) == 0,
-               "CAP_GRANTABLE_IMPERIUM must be a subset of CAP_GRANTABLE_CLEARANCE: "
-               "a propagating grant is a clearance grant with a flag, never a "
-               "wider one.");
+#define CAP_GRANTABLE_IMPERIUM  (CAP_POST_SERVICE | CAP_DAC_OVERRIDE | CAP_CHOWN | CAP_KILL | CAP_POWER)
+_Static_assert((CAP_GRANTABLE_IMPERIUM & ~(caps_t)(CAP_GRANTABLE_CLEARANCE | CAP_POWER)) == 0,
+               "CAP_GRANTABLE_IMPERIUM must be within CAP_GRANTABLE_CLEARANCE but for "
+               "CAP_POWER: a propagating grant is a clearance grant with a flag.");
+// CAP_POWER is fork-grantable, because the system hands it down to the power button's
+// driver. A child has it by the ordinary mask, so a plain clearance could not take it back:
+// outside a propagating scope the children are no members that the teardown looks for with
+// it. Inside one every descendant carries the scope's tag, whatever its mask, and is ended
+// with it. The one child that could get the right and no tag, made while a peer thread
+// redeems, loses it where it is linked (rfork_internal).
+_Static_assert((CAP_GRANTABLE_IMPERIUM & ~(caps_t)CAP_ELEVATION_ONLY) == CAP_POWER,
+               "CAP_POWER is the one fork-grantable cap that a propagating grant carries.");
 
 // /grant flags -- the 40-byte form's fifth word (SYS_CAP_GRANT_IMPERIUM x4).
 //   CAP_GRANT_FLAG_PROPAGATING: the redeemed caps FLOW to the root's rfork

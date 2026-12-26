@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/CORVUS-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## D7 implementation (October 1)
 
@@ -38,7 +38,11 @@ The registry lock never surrounds allocation or teardown. Handle, poll,
 namespace and service-leaf references retain their earlier lifetime rules.
 See [[sub-kernel-srvconn]] for the ratified 96/192/256 credit admission
 (default1/bulk4) and retained-domain lifetime. Private names, resident routes
-and the 16-entry accept backlog are unchanged.
+and the 16-entry accept backlog are unchanged. Behind the 16 is one place more
+(`SRV_BACKLOG_ROOM`), which only `devsrv_open_again` takes, for a mount made for
+the system (`SrvConnectAdmission.last_place`): every process waits for that one,
+and connections of programs that are not accepted yet do not keep it out. Test:
+`srv_again.a_full_queue_keeps_a_place`.
 
 The older capacity diagnosis below is historical. The implementation and its
 multi-session dependencies are under final verification in
@@ -53,11 +57,12 @@ claim. [[seam-srv-registry-lifecycle]] remains open until runtime verification.
 
 ## October 1 capacity recheck
 
-The stable Main/Aux reconciliation still defines `SRV_MAX_SERVICES` as 16.
+`SRV_MAX_SERVICES` was 16 then, and is 24 since 2026-12-26 (Constants, below).
 Trusted-service tombstones retain names and slots; the restricted recycling of
 capability-posted tombstones does not reclaim boot/home services. The September
 15/16 one-user observation remains historical, not a fresh occupancy measurement.
-Both registry drain and poster exit still have capacity-scaled stack arrays.
+Since 2026-12-25 neither the registry's drain nor a poster's exit holds a stack array
+scaled by the capacity: both end one service at a time.
 The open repair must address headroom and stale-handle lifetime together, with
 three-user/service-post coverage; increasing the constant alone is insufficient.
 See `docs/ASTRA-2026-09-24-STATUS.md` for the reconciled operator queue.
@@ -199,9 +204,9 @@ boundary).
 
 **`SYS_SRV_ACCEPT`** (`sys_srv_accept_for_proc`) — the poster's blocking
 accept. Gates: a KObj_Srv handle with `RIGHT_READ` whose obj magic is
-`SRV_SERVICE_MAGIC` (a #844 by-value handle snapshot; the borrow is
-released immediately — the registry entry is registry-owned and outlives
-the handle), PLUS the stripes match `svc->poster_stripes == proc_stripes(p)`
+`SRV_SERVICE_MAGIC` (a #844 by-value handle snapshot, held until the wait is
+over: it pins the registry the entry lies in, as the poster's membership does),
+PLUS the stripes match `svc->poster_stripes == proc_stripes(p)`
 (rejects a stale handle into a tombstoned-and-rebound service). Blocks
 in `srv_accept_interruptible`, which a caught note ends with nothing taken (item 11c;
 `srv_accept_blocking` is the same wait with no such end); wraps the dequeued SrvConn in a pre-opened
@@ -209,6 +214,19 @@ server-endpoint conn Spoor (`devsrv_make_conn_spoor`) installed as a
 KOBJ_SPOOR handle; on any endpoint-build failure the connection is torn
 down so the client wakes with EOF rather than waiting on a server it
 will never reach.
+
+**The listener as an open file (vote 222).** `SYS_FSTAT` on a listener answers
+`S_IFSOCK | 0666` (`srv_listener_stat`): the registry's listeners have a device
+number of their own (`reg->devno`), and the path is the post's `qid_path`, so it is
+neither the file `/srv/<name>` nor another listener. `SYS_SET_NONBLOCK` sets
+`svc->nowait` under the registry lock, `F_GETFL`'s native half reports it with
+ORDWR, and `srv_accept_interruptible` then looks once in one hold of that lock and
+answers `-T_E_AGAIN` when no client stands there. It takes no accept pin, so it answers
+beside a thread that waits. All three compare the caller's stripes with the post's: a
+handle whose post was tombstoned can name an entry that is another poster's by now, and
+neither reads nor writes that one's flag; it is a socket with path 0 that waits. Every
+post starts with the flag off. Tests `devsrv.listener_is_a_socket`,
+`devsrv.listener_nowait`, `devsrv.accept_lifetime`.
 
 **`SYS_SRV_PEER`** (`sys_srv_peer_for_proc`) — the kernel's unforgeable
 "who is on the other end". Resolves the conn Spoor (RIGHT_READ), rejects
@@ -326,7 +344,8 @@ create ref 1) → byte-mode flag and cape mark if selected
 → +1 ref
 for the backlog slot → `srv_backlog_push_locked` (re-checks LIVE
 atomically with the enqueue — the tombstone-between-check-and-push
-window is closed here, the pre-check being only an optimization) → wake
+window is closed here, the pre-check being only an optimization; a 9P-mode
+connection only once its session is paid for, `srv_publish_paid`) → wake
 the accept rendez + listener pollers after release. Then the endpoint
 split: byte-mode wraps the create ref into a CSRVCLIENT conn Spoor;
 9P-mode drives the blocking attach handshake LOCK-FREE (the poster,
@@ -384,10 +403,53 @@ overtook gets `POLLNVAL` from the same call, which re-reads the flag after the
 sample and unregisters its hook (register, then observe; KERNEL_TESTS hook
 `g_devsrv_poll_test_hook`, released by the test runner). Roots and svc-refs report no events.
 
+**A mount opens its name again (vote 226, `docs/NET-SUPERVISION-DESIGN.md` 4 and 5).** A
+successful 9P-mode open leaves a `struct SrvAgain` with the session it made
+(`p9_attached_remember`, [[sub-kernel-ninep-attach]]): the registry, referenced, the name, for
+whom the session was made (principal, gid, pid, stripes), who paid for it (`payer`, the opener's
+memory account, referenced; NULL for the system's mount), and who served it (the poster's
+principal and whether the post was a user's, `cap_posted`, which the admission now carries).
+Without the memory for it the mount is an ordinary one, which ends with its server.
+`devsrv_open_again(of, walker, &why)` opens that name for a mount whose server is gone:
+
+- The post must be 9P-mode, by the same principal, and trusted if the first one was, else
+  `T_E_ACCES`. A trusted name cannot be taken by a user's post (`srv_reserve_in`); a user's
+  own name can be taken by another user, and a mount does not follow it there (I-23).
+- The poster itself on a path through its own mount is refused with `T_E_IO` before anything
+  is made: it would wait for its own answer. `walker` is used for this alone. Those who only wait
+  for an opener are asked the same by `devsrv_again_is_mine`, without opening anything.
+- The connection carries the FIRST opener's identity by value, never the walker's (I-22), and
+  `console_attached = false`: that is something a Proc has now. The first opener may be dead;
+  its pid is a number in `/ctl/9p-sessions`, not a claim that it lives.
+- **The maker's account pays** for the new session, not the walker's (`SrvAgain.payer`, which the
+  record keeps alive when the maker is gone): whoever's path happens to be the first would else pay
+  for a session that all who share the mount use, or be told `T_E_NOMEM` for it. Nobody pays for
+  the system's mount, and only its session keeps the fast tables, first and later
+  (`srv_again.the_first_opener_pays`).
+- From there it is the ordinary connect: `srv_connect_prepare` on the captured generation (a
+  post that changed in between is refused), `srv_publish_paid`, and the handshake with no lock held
+  in `srv_session_of`, both of which `devsrv_open_connect` runs too.
+- `srv_publish_paid` asks for the session's price before the connection stands in the backlog. A
+  payer without room is told `T_E_NOMEM` and the server hears nothing, however often it asks;
+  before 2026-12-26 each try left a dead connection in the queue (audit round 9, F5). The dead
+  session is the mount's until the new one is there, so the payer needs room for both.
+  `srv_again.no_room_is_no_connection`.
+
+It neither waits for a post nor tries twice: no service is `T_E_NOENT` at once.
+
+**One service at a time.** `srv_registry_drain`, at the last reference, and
+`srv_proc_exit_notify_in`, at a poster's death, take one entry after the other: change its state
+and take its backlog under the lock (`srv_backlog_take_locked`), then end the connections and
+wake its accepter and its pollers with no lock held (`srv_entry_end`). Nobody can post between two
+entries: the registry has no reference left, or the Proc's posting is closed. So what lies on the
+kernel stack is one backlog, whatever `SRV_MAX_SERVICES` is. It matters because the end of a 9P
+session deep inside a path's resolution can be the registry's last reference
+(`devsrv_again_clear`).
+
 ## Data structures
 
 `struct SrvRegistry` — magic @0 (`SRV_REGISTRY_MAGIC`), atomic ref,
-irqsave lock, 16 entries. `struct SrvService` — magic @0
+irqsave lock, 24 entries. `struct SrvService` — magic @0
 (`SRV_SERVICE_MAGIC`, permanent), state, name (not NUL-terminated;
 `name_len` authoritative), poster stripes/pid/principal by value (the
 principal taken at the post, cleared with the rest at a tombstone), `mode`
@@ -406,11 +468,14 @@ four magics (`SRVSVC`/`SRVCONN`/`SRVNODE`/`SRVREGI`) are pairwise
 distinct — the whole aux/obj discrimination scheme rests on the first
 u64.
 
-Constants: `SRV_NAME_MAX` 32 · `SRV_MAX_SERVICES` 16 (raised 8→16 at
-#30 when permanent tombstones filled the registry at the login prompt;
-the raise discipline + the ~2 KiB drain-stack cost live in the header
-comment) · `SRV_ACCEPT_BACKLOG` 16 (a connect past a full backlog fails
-fast) · `SRV_MAX_CONNS` 64 (the allocator's atomic reservation bound limiting
+Constants: `SRV_NAME_MAX` 32 · `SRV_MAX_SERVICES` 24 (raised 8→16 at
+#30 when permanent tombstones filled the registry at the login prompt, and
+16→24 when a start of the test image came to 17 trusted names; the ledger of
+names is the header's comment, and 24 is what fits into the two pages that a
+registry takes anyway, which an assert holds. A trusted post that finds no
+place has a line in the log, `devsrv: no place for the service NAME`, which
+tools/test.sh and every scenario take for a failure) · `SRV_ACCEPT_BACKLOG` 16 (a connect past a full backlog fails
+fast; `SRV_BACKLOG_ROOM` is one more, for the system's mounts) · `SRV_MAX_CONNS` 64 (the allocator's atomic reservation bound limiting
 ring memory at ≈32 MiB all-bulk).
 
 ## Concurrency
@@ -466,7 +531,9 @@ collision, mode/class/cape rebind flip, a caped 9P-mode post, registry full, han
 for `spoor_open_errno`, and refused BEFORE the SrvConn is minted so nothing
 reaches the poster's backlog; dead/missing service, raced tombstone at the push, global cap, backlog
 full [double-unref: backlog + create refs], OOM, handshake failure
-[teardown-then-unref so the poster sees a dead conn]); accept (wrong
+[teardown-then-unref so the poster sees a dead conn], a 9P-mode session the
+opener has no memory for [the same; `T_E_NOMEM` on the service-ref, like a
+cancelled handshake's `T_E_INTR`; `devsrv.open_says_no_memory`]); accept (wrong
 kind/rights/magic, stripes mismatch, service died while blocked,
 endpoint-build failure [teardown so the client EOFs]); peer (bad handle,
 non-conn Spoor, CSRVCLIENT, poster mismatch, bad user VA, store fault
@@ -476,14 +543,17 @@ non-conn Spoor, CSRVCLIENT, poster mismatch, bad user VA, store fault
 
 Cold-path throughout: posts and connects are boot/session-rate events;
 lookups scan ≤16 entries under a spinlock. The accept path adds one
-rendez sleep per idle wait. The costs that matter are memory bounds
-(the constants above) and the drain-stack note on
-[[lock-srv-registry-lock]].
+rendez sleep per idle wait. The costs that matter are the memory bounds
+(the constants above).
 
 ## Prosecution
 
 What an auditor attacks here:
 
+- **Who may take a dead server's place**: the same principal, the same kind of post and a 9P
+  service, never the walker itself. The mode check stands alone for a user's byte post, which
+  the connect gate lets anybody open (`srv_again.another_kind_of_post_is_refused`,
+  `srv_again.only_the_same_server_takes_the_place`).
 - **The connect gate (U)**: it is DEFAULT-DENY -- only the last line of
   `devsrv_srv_connect_authorized` consults a capability, so a byte-mode TCB
   service nobody considered is refused rather than admitted. `cap_posted` is

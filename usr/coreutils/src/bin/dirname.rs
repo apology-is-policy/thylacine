@@ -13,7 +13,8 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::Path;
-use libthyla_rs::{eprintln, io};
+use libthyla_rs::eprintln;
+use libthyla_rs::io::OutSink;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
@@ -43,7 +44,7 @@ fn run(args: Args) -> i64 {
         }
     };
 
-    let out: &str = match Path::new(path).parent() {
+    let name: &str = match Path::new(path).parent() {
         Some(p) if p.as_str().is_empty() => ".", // bare relative name -> "."
         Some(p) => p.as_str(),
         None => {
@@ -56,7 +57,8 @@ fn run(args: Args) -> i64 {
         }
     };
 
-    io::out(out.as_bytes());
-    io::out(b"\n");
-    0
+    let mut out = OutSink::new();
+    out.put(name.as_bytes());
+    out.put(b"\n");
+    out.finish("dirname", 0)
 }

@@ -1,0 +1,31 @@
+# power-key -- the power button (docs/POWER-DESIGN.md section 7). The warden-bound driver of the
+# PL061 whose line the device tree's gpio-keys node calls KEY_POWER: it carries a shutdown
+# through at a press, and one that somebody else began.
+#
+# Host tests (the device tree's words and the controller's registers): `cargo test -p power-key
+#   --lib --no-default-features --target <host-triple>`.
+
+[package]
+name = "power-key"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+name = "power_key"
+path = "src/lib.rs"
+
+[[bin]]
+name = "power-key"
+path = "src/main.rs"
+required-features = ["driver"]
+
+[features]
+default = ["driver"]
+driver = ["dep:fshalt", "dep:libdriver", "dep:libthyla-rs"]
+
+[dependencies]
+fshalt = { path = "../fshalt", optional = true }
+libdriver = { path = "../lib/libdriver", optional = true }
+libthyla-rs = { path = "../lib/libthyla-rs", optional = true }

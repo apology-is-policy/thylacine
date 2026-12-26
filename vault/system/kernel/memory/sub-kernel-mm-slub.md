@@ -9,7 +9,7 @@ guarded-by: []
 validated-by: [gate-smp]
 locks: [lock-kmem-cache, lock-cache-list, lock-buddy-zone]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -34,7 +34,9 @@ structs; requests above `SLUB_MAX_OBJECT_SIZE` (2048) bypass to
   and, through `free_pages`, the charge. For poll's long calls and for a transfer
   past the bounce budget. `capacity.kmalloc_user_is_the_pools`. A call takes it through
   `proc_call_alloc`, which counts it on the Proc as well ([[inv-i32]]);
-  `kmalloc_user_pages(n)` says what such a block takes, 0 where there is none.
+  `kmalloc_user_pages(n)` says what such a block takes, 0 where there is none, and
+  `kmalloc_is_user(p)` whether a live block is one, by its head page's `PG_USER`
+  (`proc_stage_free`, whose blocks come from either heap).
 - `kzalloc` = `| KP_ZERO`; `kcalloc` (tests build only) overflow-checks n*size.
 - `kfree(p)` — NULL no-op; slab pages validate **slot-boundary**
   (F32: an interior pointer would corrupt the freelist or deref the
@@ -51,7 +53,8 @@ structs; requests above `SLUB_MAX_OBJECT_SIZE` (2048) bypass to
   (`kmem_cache_test_refuse`, tests build), and asserts each unwind leaves nothing.
   `kmem_cache_test_balance` is what the thread has allocated since then, less what it has
   freed. Both see kmalloc's requests above 2048 bytes too, which no cache serves: the
-  refusal has the name `kmalloc-large` for them.
+  refusal has the name `kmalloc-large` for them. `kmalloc_user` takes part in both under that
+  name, since `kfree` counts what it gave.
   The lever sits beside the real allocation, so a refusal leaves by the path a
   shortfall takes. A thread's fork shape, with a copied handle table, is not driven.
 - `kmem_cache_destroy(c)` (tests build only) — **caller-quiesce contract** (RW-1 F-S2:
@@ -66,8 +69,8 @@ structs; requests above `SLUB_MAX_OBJECT_SIZE` (2048) bypass to
 
 ## Mechanism
 
-Alloc: pop the cache's first partial slab (or `slab_new` from the
-buddy), pop its freelist head, bump the inuse count; a now-full slab
+Alloc: pop the cache's first partial slab (or `slab_new`, a page from
+`alloc_pages`, which gets the caller's `KP_NOWAIT` and no other flag), pop its freelist head, bump the inuse count; a now-full slab
 moves partial → full (**F33** — the explicit full list exists
 precisely because untracked full slabs leaked at destroy). Free:
 push onto the slab freelist; full → partial on the transition;

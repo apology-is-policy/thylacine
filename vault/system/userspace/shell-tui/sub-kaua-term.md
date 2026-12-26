@@ -207,20 +207,31 @@ desync). `MAX_FRAME` = 4 MiB, `MAX_TITLE` = 256.
 The bin's shared state: libthyla-rs's growable `ThylaAlloc` ([[sub-thyla-heap]];
 until B-1c a fixed 32 MiB `ThylaAllocN`, because the 4 MiB default could not hold
 one capped `ScrollOff` and its two serializations -- B-F4),
-`master_write: WriteLock` (a `torpor` futex), and two relaxed atomics —
-`app_cursor` and `pending_resize`.
+`typed: Mutex<Typed>`, what the master has not taken ([[sub-ptyhold]]), and two
+relaxed atomics — `app_cursor` and `pending_resize`. The input thread offers it
+again while it listens, so a resize or a `^C` behind a refused key is not held up. The
+output thread's replies go behind what is held; with nothing held they are written at
+once, with 200 tries, for the input thread may be asleep.
 
 ## Concurrency
 
-Two threads, one lock. The master-write futex (`WriteLock`) serializes the
+Two threads, a lock for each direction. The lock of `typed` serializes the
 input thread's key writes against the output thread's terminal replies (CPR,
 DSR, DA); a reply interleaved mid-keystroke would corrupt the app's stdin.
 Master reads are lock-free. The two atomics are benign by design: `app_cursor`
 (the input thread's key-encoding mode) and `pending_resize` (posted by input,
 applied on output) — a late observation costs one frame and self-corrects. A
-zero-count master write is raw-mode back-pressure: `write_all` retries 200 x
-1 ms parked (not spun) under the lock, so a CPR reply waits at most a bounded
-~400 ms before the remainder is dropped (B-F8).
+zero-count master write is back-pressure: what is refused is held, and the lock is
+let go between two offers. Only a reply with nothing held is written with 200 tries a
+millisecond apart under the lock (B-F8).
+
+Either thread can end the process, and one of them reaps the app. When the app ends, the
+output thread reads the end of the master, reaps it and reports its status. When the down
+channel closes, the input thread kills the app (`killgrp`), reaps it and ends the whole process.
+It does not wait for a job of the app's that still holds the slave: the master closes with this
+process, and that is such a job's hangup (`tty:hup`, and the end of its input). A tag's program is
+always such a job, since the shell runs it. The kernel lets both threads wait for one child, and
+the one that does not get it leaves the end to the other.
 
 ## Invariants enforced
 
@@ -253,6 +264,10 @@ plus one capped record regardless of how much the app dumps at once.
 
 ## Prosecution
 
+- **A closed pane.** With an editor in it that holds the terminal, the process ends in less than
+  halcyond's two seconds, and the editor keeps its text (`kaua-term-probe --tag-tile`, "a closed
+  pane takes its terminal along"). An app that does not end under the kill still holds the
+  process, and halcyond's kill ends that.
 - **The decoder against a hostile frame.** Malformed / oversize / truncated /
   interleaved down-frames: a length past `MAX_FRAME` yields `TooLarge` and
   tears down; a payload under-running its declared length is refused; a title
@@ -291,13 +306,17 @@ plus one capped record regardless of how much the app dumps at once.
 
 ## Seams
 
-- **fd 2 is inherited by the untrusted parser** (B-F11, OPEN): `Stdio::Null`
-  is unimplemented in libthyla-rs, so the parser process shares the parent's
-  stderr rather than a null sink.
+- **fd 2 is inherited by the untrusted parser** (B-F11, OPEN): the parser process
+  shares the parent's stderr rather than a null sink. `Stdio::Null` was missing in
+  libthyla-rs until 2026-12-25 and works now; its use here is still owed.
 - **The encode-straight-into-`out` refactor** (one fewer copy per record) is
   open; the bounds above hold without it.
 
 ## Caveats
+
+- **That the binding is retired when a pane closes is not looked at.** `tag-tile` sees that the terminal ends
+  in time. Whether the input thread has given its clipboard binding back before that (`unbind`), and with which
+  status the process ends, no test asks; the process's end retires the binding in any case.
 
 - **`feed` accumulates the whole chunk's records; only the bin may use the
   accumulating form through a shipping sink.** A new caller that feeds bulk

@@ -33,6 +33,7 @@
 #include <thylacine/burrow.h>
 #include <thylacine/vdso.h>     // vdso_clock_burrow (map the RO clock page, #343)
 #include "../arch/arm64/hwfeat.h" // g_hw_features.linux_hwcap (the AT_HWCAP word)
+#include <thylacine/sched.h>    // sched_loop_pause
 #include <thylacine/dev.h>      // REVENANT R-4: exe->dev->read for the file-backed path
 #include <thylacine/spoor.h>    // REVENANT R-4: spoor_ref / spoor_clunk
 #include <thylacine/path.h>     // prowl-1: exe->path->s -- the process name source
@@ -1087,7 +1088,12 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
             return -T_E_NOMEM;
         }
         size_t got = 0;
-        while (got < seg->filesz) {
+        for (size_t step = 0; got < seg->filesz; step++) {
+            // The reads need not sleep: the pages may all be cached.
+            if (step > 0 && sched_loop_pause(step - 1)) {
+                (void)lazy_populate_unwind(as, b, paid);
+                return -(int)T_E_IO;
+            }
             // #149: the destination walks from Burrow offset `lead`, not 0. The
             // SOURCE offset (seg->file_offset + got) is unchanged -- the leading
             // slack is not read from the file, it stays demand-zero.
@@ -1724,13 +1730,15 @@ int exec_setup_from_spoor(struct Proc *p, struct Spoor *exe, size_t exe_size,
     // access is needed or wanted.
     char *env_data = NULL;
     u32 env_len = 0, envc = 0;
-    if (exec_stage_env(p, &env_data, &env_len, &envc) != 0) {
-        exec_report_fail("environment does not fit the exec frame, pid",
+    static const char no_memory[] = "no memory (its account, its budget or the pool), terminating pid";
+    int rc = exec_stage_env(p, &env_data, &env_len, &envc);
+    if (rc != 0) {
+        exec_report_fail(rc == -(int)T_E_NOMEM ? no_memory : "environment does not fit the exec frame, pid",
                          (u64)p->pid);
         return -1;
     }
 
-    int rc = exec_load_into(p->as, proc_resource_exempt(p), p, exe, exe_size,
+    rc = exec_load_into(p->as, proc_resource_exempt(p), p, exe, exe_size,
                             prog_name, prog_name_len,
                             argv_data, argv_data_len, argc,
                             env_data, env_len, envc, entry_out, sp_out);
@@ -1740,8 +1748,9 @@ int exec_setup_from_spoor(struct Proc *p, struct Spoor *exe, size_t exe_size,
         // here, and all three answer a failure with a bare exits("fail-exec")
         // -- so without this the parent sees a healthy positive pid and a child
         // that exited 1 having executed nothing, with no log line naming it.
-        // exec_load_into has already said WHY; this says WHO.
-        exec_report_fail("load failed, terminating pid", (u64)p->pid);
+        // exec_load_into has already said WHY, but for a refusal of memory, which
+        // leaves it from a dozen places as the one errno; this says WHO.
+        exec_report_fail(rc == -(int)T_E_NOMEM ? no_memory : "load failed, terminating pid", (u64)p->pid);
         return -1;
     }
 

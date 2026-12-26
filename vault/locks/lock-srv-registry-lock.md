@@ -6,7 +6,7 @@ kind: spin-irqsave
 orders-before: []
 guards: "All 16 SrvService entries of one registry: state machine (FREE/RESERVING/LIVE/TOMBSTONED), name, poster identity, mode + ring_msize, and every accept-backlog ring (backlog[]/head/tail/count)."
 created: 2026-07-31
-updated: 2026-10-01
+updated: 2026-12-25
 ---
 ## Posting transaction lock order
 
@@ -40,8 +40,8 @@ while holding the local registry lock.
 - The lockless cond read in `accept_cond_is_ready` (backlog_count/state
   without this lock) is sound by the rendez-lock happens-before: every
   producer mutates under this lock then wakes.
-- **Drain stack cost**: `srv_registry_drain` carries
-  `SRV_MAX_SERVICES × SRV_ACCEPT_BACKLOG` pointers on the kernel stack
-  (~2 KiB at 16×16) — the recorded brake on raising `SRV_MAX_SERVICES`.
+- **One entry per hold**: both paths take one service's backlog
+  (`SRV_ACCEPT_BACKLOG` pointers on the kernel stack), let the lock go, end
+  it, and go on to the next service.
 
 See [[sub-kernel-devsrv]] Concurrency.

@@ -158,7 +158,8 @@ Its console posture is the abstention the shell-side contract requires: it
 owns the screen on stdout and reads keys on stdin, and never touches the
 line discipline. The shell puts the console into raw mode around it and
 restores it afterwards — including after a crash, since a native binary
-aborts on panic and its cleanup does not run.
+aborts on panic and its cleanup does not run. That it does not get the screen it says on
+standard error.
 
 So prowl is never console-attached and the trusted-path invariant is
 untouched. A buggy prowl corrupts its own screen.

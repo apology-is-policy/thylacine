@@ -32,7 +32,7 @@ use libthyla_rs::io::{Read, Write};
 use libthyla_rs::poll::PollTimeout;
 use libthyla_rs::procs;
 use libthyla_rs::time::Instant;
-use libthyla_rs::{env, t_putstr};
+use libthyla_rs::{env, eprintln};
 
 use kaua::event::{Event, KeyCode, KeyEvent};
 use kaua::rect::Rect;
@@ -228,7 +228,7 @@ pub extern "C" fn rs_main() -> i64 {
     let mut term = match Terminal::enter(Rect::new(0, 0, cols, rows)) {
         Ok(t) => t,
         Err(_) => {
-            t_putstr("prowl: cannot acquire the console screen\n");
+            eprintln!("prowl: cannot acquire the console screen");
             return 1;
         }
     };

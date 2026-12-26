@@ -10,7 +10,7 @@
 //                                 usr/scripts/aarch64-userspace.ld keeps it
 //                                 alive across the rlib boundary so the
 //                                 binary doesn't need to redeclare it.
-//   - #[panic_handler]          — default impl tail-calls t_exits(1). A
+//   - #[panic_handler]          — says where in one line, then t_exits(1). A
 //                                 binary that wants a richer handler depends
 //                                 on libthyla-rs with `default-features =
 //                                 false` and provides its own (Phase 5+
@@ -114,6 +114,8 @@ pub mod hardware;
 pub mod identity;
 pub mod io;
 pub mod jit;
+#[cfg_attr(feature = "host-test", allow(dead_code))]
+pub mod last_words;
 pub mod loom;
 pub mod mycelium;
 pub mod net;
@@ -215,6 +217,7 @@ pub const T_SYS_HYPHA: u64            = 142;
 pub const T_SYS_WATERHOLE: u64        = 143;
 pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
+pub const T_SYS_VECTOR_IO: u64        = 146;
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -335,7 +338,8 @@ pub const T_SYS_CONSOLE_OPEN: u64     = 64;
 // IM-2 (IMPERIUM-DESIGN.md 11.4): the clearance grant with a flags word (the
 // 40-byte /cap/grant form). flags 0 = a plain clearance grant;
 // T_CAP_GRANT_FLAG_PROPAGATING = the redeemed caps FLOW to the legate root's
-// rfork descendants (bounded to DAC_OVERRIDE|CHOWN|KILL by the kernel).
+// rfork descendants (bounded to DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE|POWER
+// by the kernel).
 pub const T_SYS_CAP_GRANT_IMPERIUM: u64 = 111;
 pub const T_CAP_GRANT_FLAG_PROPAGATING: u64 = 1 << 0;
 pub const T_SYS_OPEN: u64             = 65;     // A-5b-0/stalk-1 multi-component open
@@ -967,6 +971,9 @@ pub const T_NOTE_BIT_TERM:       u8 = 7;
 // it likes. Catchable, default terminate, a bit each.
 pub const T_NOTE_BIT_USR1:       u8 = 8;
 pub const T_NOTE_BIT_USR2:       u8 = 9;
+// `threadint` -- a process ends a wait of one of its own threads. Posted to a thread
+// alone (SYS_POSTNOTE_TID), by its own process alone. Default ignore.
+pub const T_NOTE_BIT_THREADINT:  u8 = 10;
 
 // NOTE_MASK_SUPPORTED — the union of every NOTE_BIT_* the kernel knows
 // about today. Setting bits outside this is tolerated (no-op) so future
@@ -979,7 +986,7 @@ pub const T_NOTE_BIT_USR2:       u8 = 9;
 // ties it to the NoteClass set at compile time, which catches a variant added
 // without the bit; it CANNOT catch the kernel growing a bit this file never
 // hears about, because both sides of that check live here.
-pub const T_NOTE_MASK_SUPPORTED: u64 = 0x3ff;
+pub const T_NOTE_MASK_SUPPORTED: u64 = 0x7ff;
 
 // SYS_POSTNOTE sentinel for "send to my own Proc" (kernel maps pid == 0
 // to the calling Proc's pid; matches POSIX kill(0, sig) "send to my
@@ -1118,8 +1125,9 @@ pub unsafe fn t_puts(buf: *const u8, len: usize) -> i64 {
     x0
 }
 
-// t_putstr — convenience: write a `&str` via t_puts. Safe wrapper
-// because `&str` carries length and points to valid memory.
+// t_putstr — convenience: write a `&str` to the log via t_puts. Safe wrapper
+// because `&str` carries length and points to valid memory. A screen need not
+// show the log: what a person has to know goes to a console descriptor.
 #[inline]
 pub fn t_putstr(s: &str) -> i64 {
     unsafe { t_puts(s.as_ptr(), s.len()) }
@@ -2638,10 +2646,11 @@ pub const T_SRV_PEER_FLAG_CONSOLE_OWNER: u32 = 1 << 1;
 // concurrency lands at v1.x. At v1.0 corvus serves all conns single-
 // threaded via t_poll.
 //
-// Returns the connection Spoor fd (>=0) on success, -1 on:
+// Returns the connection Spoor fd (>=0) on success, -T_E_INTR when a caught note
+// ended the wait, -T_E_AGAIN on a listener that does not wait (t_set_nonblock) when no
+// client stands there, -1 on:
 //   - service_handle is not a KObj_Srv listener
 //   - listener torn down (poster exited / unposted)
-//   - blocked accept woken by signal (v1.x — at v1.0 there are none)
 #[inline(always)]
 pub unsafe fn t_srv_accept(service_handle: i64) -> i64 {
     let mut x0: i64 = service_handle;
@@ -2721,6 +2730,36 @@ pub fn t_account_query_of(handle: i32, expected: u64, q: &mut account::AccountQu
     let rec = q as *mut account::AccountQuery as *mut u8;
     // SAFETY: rec is the whole of an exclusively borrowed record of that size.
     unsafe { t_account(handle as i64, account::ACCOUNT_QUERY as u64, rec, size as u64) }
+}
+
+/// The same with the fid slots and the room of each class behind it.
+pub fn t_account_query3_of(handle: i32, expected: u64, q: &mut account::AccountQuery3) -> i64 {
+    let size = core::mem::size_of::<account::AccountQuery3>();
+    *q = account::AccountQuery3::default();
+    let h = &mut q.q.q.h;
+    h.version = account::ACCOUNT_QUERY_VERSION3;
+    h.size = size as u32;
+    h.incarnation = expected;
+    let rec = q as *mut account::AccountQuery3 as *mut u8;
+    // SAFETY: rec is the whole of an exclusively borrowed record of that size.
+    unsafe { t_account(handle as i64, account::ACCOUNT_QUERY as u64, rec, size as u64) }
+}
+
+/// A handle on the caller's own account that can be queried and polled and nothing else. Returns
+/// it or a negated errno, and writes the account's incarnation, which a query through it names.
+/// It is ready until it is first queried, so to query and then to wait misses nothing.
+pub fn t_account_watch(incarnation: &mut u64) -> i64 {
+    let size = core::mem::size_of::<account::AccountWatchRec>();
+    let mut r = account::AccountWatchRec::default();
+    r.h.version = account::ACCOUNT_VERSION;
+    r.h.size = size as u32;
+    let rec = &mut r as *mut account::AccountWatchRec as *mut u8;
+    // SAFETY: rec is the whole of a local record of that size.
+    let h = unsafe { t_account(account::ACCOUNT_SELF as i64, account::ACCOUNT_WATCH as u64, rec, size as u64) };
+    if h >= 0 {
+        *incarnation = r.h.incarnation;
+    }
+    h
 }
 
 /// Reads the caller's own account into `q`. Returns 0 or a negated errno.
@@ -2928,7 +2967,7 @@ pub unsafe fn t_cap_grant_clearance(
 // with a `flags` word. `flags` is 0 (a plain clearance grant) or
 // T_CAP_GRANT_FLAG_PROPAGATING (the target's scope becomes PROPAGATING: its
 // redeemed caps flow to its rfork descendants, which die with it; `cap_mask`
-// must then be within DAC_OVERRIDE|CHOWN|KILL). Caller must hold
+// must then be within DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE|POWER). Caller must hold
 // CAP_GRANT_CLEARANCE (corvus). The target redeems via t_cap_use; a
 // PROPAGATING grant is redeemable only by a Proc in NO legate scope. Returns
 // 0 on success, -1 on gate fail / bad args / unknown flag / table full.
@@ -3306,6 +3345,11 @@ pub fn stdout_is_terminal() -> bool {
     matches!(fd_devclass(1), Some(b'c') | Some(b't'))
 }
 
+/// The same of fd 0: input that is typed, and has no end of its own.
+pub fn stdin_is_terminal() -> bool {
+    matches!(fd_devclass(0), Some(b'c') | Some(b't'))
+}
+
 // t_getpid / t_getuid / t_getgid -- the calling Proc's pid / principal_id /
 // primary_gid (LS-K). No args; the value is the return (always >= 0, < 2^32).
 // See the `identity` module for the safe u32 wrappers.
@@ -3404,6 +3448,13 @@ pub unsafe fn t_tty_set_fg(fd: i64, pgid: u64) -> i64 {
     asm!(svc!(), inlateout("x0") x0, in("x1") pgid,
          in("x8") T_SYS_TTY_SET_FG, options(nostack));
     x0
+}
+
+// t_tty_set_fg_if -- the same, only while `expected` has the terminal; else
+// -T_E_BUSY with nothing changed (docs/PTY-DESIGN.md 4.3).
+#[inline(always)]
+pub unsafe fn t_tty_set_fg_if(fd: i64, pgid: u32, expected: u32) -> i64 {
+    t_tty_set_fg(fd, (expected as u64) << 32 | pgid as u64)
 }
 
 #[inline(always)]
@@ -3760,6 +3811,44 @@ pub unsafe fn t_pwrite(spoor_fd: i64, buf: *const u8, len: usize, off: i64) -> i
         in("x2") len as u64,
         in("x3") off,
         in("x8") T_SYS_PWRITE,
+        options(nostack)
+    );
+    x0
+}
+
+/// An entry of `t_vector_io`: a buffer, or a part of one.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TVec {
+    pub base: *mut u8,
+    pub len: usize,
+}
+const _: () = assert!(core::mem::size_of::<TVec>() == 16);
+/// The most entries that `t_vector_io` takes.
+pub const T_VECTOR_MAX: usize = 1040;
+/// `t_vector_io`: a write, else a read.
+pub const T_VECTOR_WRITE: u64 = 1;
+/// `t_vector_io`: at the position given, else at the file's own.
+pub const T_VECTOR_AT: u64 = 2;
+
+// t_vector_io — one read or one write over several buffers: what t_read, t_write, t_pread
+// or t_pwrite does with one buffer as long as all of `vec` together. `off` is 0 without
+// T_VECTOR_AT. Returns bytes moved (>=0), or -errno.
+//
+// # Safety
+// Every entry names memory of the caller's that may be read, and without T_VECTOR_WRITE
+// written, for its length.
+#[inline(always)]
+pub unsafe fn t_vector_io(spoor_fd: i64, vec: &[TVec], off: i64, flags: u64) -> i64 {
+    let mut x0: i64 = spoor_fd;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") vec.as_ptr() as u64,
+        in("x2") vec.len() as u64,
+        in("x3") off,
+        in("x4") flags,
+        in("x8") T_SYS_VECTOR_IO,
         options(nostack)
     );
     x0
@@ -4506,13 +4595,30 @@ pub(crate) fn vdso_now_pair_ns() -> Option<(u64, u64)> {
 // Panic handler.
 // =============================================================================
 //
-// Required by no_std. v1.0 P4-Ic4 response: SYS_EXITS(1). Phase 5+ can
-// add a richer panic path (panic message → t_puts) via a Cargo feature
-// flag once the runtime crate matures.
+// Required by no_std: one line (`last_words`), then status 1. The line goes to fd 2 only where that
+// is a terminal. A program that was started without standard files has something else there, a
+// connection or a file of its own, and says it on the kernel's console, as services do. One that
+// asked for it (`last_words::withhold`) says nothing.
 #[cfg(not(feature = "host-test"))]
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    unsafe { t_exits(1) }
+fn panic(info: &PanicInfo) -> ! {
+    if last_words::withheld() {
+        // SAFETY: SVC wrapper; does not return.
+        unsafe { t_exits(1) }
+    }
+    let (file, line) = info.location().map_or(("?", 0), |l| (l.file(), l.line()));
+    let name = env::args().next().unwrap_or(b"?");
+    let said = last_words::Line::new(name, file, line, info.message().as_str());
+    let said = said.bytes();
+    // SAFETY: SVC wrappers over the live line.
+    unsafe {
+        if !matches!(fd_devclass(2), Some(b'c') | Some(b't'))
+            || t_write(2, said.as_ptr(), said.len()) != said.len() as i64
+        {
+            let _ = t_puts(said.as_ptr(), said.len());
+        }
+        t_exits(1)
+    }
 }
 
 // =============================================================================

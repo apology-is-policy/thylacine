@@ -142,7 +142,7 @@ Refuse(i) ==
     /\ gen' = IF BUGGY_TELLS_FIRST THEN gen ELSE gen + 1
     /\ told' = (told \/ BUGGY_TELLS_FIRST)
     /\ c' = [c EXCEPT ![i].pc = "refused"]
-    /\ UNCHANGED <<used, rise, fall, level, refusals, lock, called, teller, j, listed, ready, seen, timed, asks>>
+    /\ UNCHANGED <<used, rise, fall, level, lock, called, teller, j, listed, ready, seen, timed, asks>>
 
 Refused(i) ==
     /\ c[i].pc = "refused"

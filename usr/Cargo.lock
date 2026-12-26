@@ -650,6 +650,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fshalt"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "gallery"
 version = "0.1.0"
 dependencies = [
@@ -1500,6 +1507,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "power-key"
+version = "0.1.0"
+dependencies = [
+ "fshalt",
+ "libdriver",
+ "libthyla-rs",
+]
+
+[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1596,6 +1612,7 @@ name = "ptyhost"
 version = "0.1.0"
 dependencies = [
  "kaua",
+ "libhalcyon",
  "libthyla-rs",
  "ptyhold",
 ]

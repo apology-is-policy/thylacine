@@ -76,8 +76,8 @@ bool pipe_hangup_write(struct Spoor *write_end);
 
 // Whether a whole frame of `need` bytes fits the ring a pipe's write end feeds
 // (a CNBFRAME write commits whole frames only), or the next write fails at once
-// (an end hung up or closed, or not a pipe's write end). False for a frame no
-// ring could hold. With `pw` non-NULL the hook goes on the ring's room list
+// (an end hung up or closed, not a pipe's write end, or a frame no ring could hold,
+// for which a wait would not end). With `pw` non-NULL the hook goes on the ring's room list
 // under the ring lock, which every read that drains bytes walks, and every
 // close and hang-up; no write does. Spinlock only, so it is legal under the 9P
 // client's c->lock.

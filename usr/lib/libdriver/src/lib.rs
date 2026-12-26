@@ -45,8 +45,8 @@ pub use source::{
     MAX_IDS, NODE_RECORD_VERSION,
 };
 pub use supervise::{
-    backoff_ms, next_step, Disposition, KeeperStep, Keeper, KeptExit, RunOutcome, SuperviseStep,
-    BACKOFF_MAX_MS, KEEPER_REFUSED_WINDOW_MS, KEEPER_SERVED_RESET_MS, RESTART_LIMIT,
+    backoff_ms, next_step, Disposition, Due, KeeperStep, Keeper, KeptExit, RunOutcome,
+    SuperviseStep, Watch, BACKOFF_MAX_MS, KEEPER_REFUSED_WINDOW_MS, KEEPER_SERVED_RESET_MS, RESTART_LIMIT,
 };
 
 #[cfg(feature = "driver")]

@@ -5,6 +5,7 @@
 extern crate alloc;
 
 use corvus::founding::{user_name_ok, MAX_NEW_USER_LEN, STEP_BEGIN, STEP_COMMIT};
+pub use corvus::recover;
 pub use corvus::secret::Secret;
 use corvus::MAX_PASS_LEN;
 use corvus_crypto::{wipe, BIP39_MAX_WORD_LEN, RECOVERY_PHRASE_MAX, RECOVERY_WORD_COUNT as WORDS};
@@ -32,6 +33,18 @@ const WELCOME: &str = "
 const PASSPHRASE: &str = "
   Now a passphrase, at least 8 characters long. It locks your files: without it,
   or the recovery phrase that comes next, nobody can read them, you included.
+
+";
+
+const ADMIN_KEY: &str = "
+  A second key, if you want one. With it you can act on the whole system from a
+  shell: change files that are not yours, end any program, switch the machine
+  off. The command for that is `imperium`. It asks for this key after you press
+  Ctrl-Alt-F10. Do not type the key without pressing those first: a program can
+  draw the same question, and only the system answers those keys.
+
+  Press Enter to go without one. This version of the system can neither add the
+  key later nor change it.
 
 ";
 
@@ -139,30 +152,30 @@ fn converse(m: &mut impl Machine) -> Result<Secret, Stop> {
 
     m.say(PASSPHRASE.as_bytes());
     let mut pass = Secret::with_room(MAX_PASS_LEN);
-    let mut again = Secret::with_room(MAX_PASS_LEN);
-    loop {
-        until_right(
-            m,
-            b"passphrase (not shown): ",
-            false,
-            &mut pass,
-            passphrase_fault,
-        )?;
-        until_right(m, b"the same once more: ", false, &mut again, |_| None)?;
-        if *pass == *again {
-            break;
-        }
-        m.say(b"The two are not the same.\n");
-    }
-    drop(again);
+    typed_twice(
+        m,
+        b"passphrase (not shown): ",
+        &mut pass,
+        passphrase_fault,
+    )?;
+
+    m.say(ADMIN_KEY.as_bytes());
+    let mut key = Secret::with_room(MAX_PASS_LEN);
+    typed_twice(
+        m,
+        b"second key (not shown), or Enter for none: ",
+        &mut key,
+        |k| admin_key_fault(k, &pass),
+    )?;
 
     m.say(b"\nMaking your keys. This takes a few seconds.\n");
-    let mut request = Secret::with_room(2 + MAX_NEW_USER_LEN + 2 + MAX_PASS_LEN);
+    let mut request = Secret::with_room(2 + MAX_NEW_USER_LEN + 2 * (2 + MAX_PASS_LEN));
     let whole = request.push(&[STEP_BEGIN, name.len() as u8])
         && request.push(&name)
-        && request.push(&(pass.len() as u16).to_le_bytes())
-        && request.push(&pass);
-    drop(pass);
+        && [&pass, &key]
+            .iter()
+            .all(|s| request.push(&(s.len() as u16).to_le_bytes()) && request.push(s));
+    drop((pass, key));
     let mut reply = Secret::with_room(2 + RECOVERY_PHRASE_MAX);
     if !whole || m.found(&request, &mut reply) != Some(STATUS_OK) {
         return Err(Stop::Failed(
@@ -183,12 +196,34 @@ fn converse(m: &mut impl Machine) -> Result<Secret, Stop> {
     }
 }
 
+/// Ask for something that is not shown until it comes twice in a row. An empty line, where `fault`
+/// takes one, is asked for once.
+fn typed_twice(
+    m: &mut impl Machine,
+    prompt: &[u8],
+    into: &mut Secret,
+    fault: impl Fn(&[u8]) -> Option<&'static str>,
+) -> Result<(), Stop> {
+    let mut again = Secret::with_room(MAX_PASS_LEN);
+    loop {
+        until_right(m, prompt, false, into, &fault)?;
+        if into.is_empty() {
+            return Ok(());
+        }
+        until_right(m, b"the same once more: ", false, &mut again, |_| None)?;
+        if **into == *again {
+            return Ok(());
+        }
+        m.say(b"The two are not the same.\n");
+    }
+}
+
 fn until_right(
     m: &mut impl Machine,
     prompt: &[u8],
     shown: bool,
     into: &mut Secret,
-    fault: fn(&[u8]) -> Option<&'static str>,
+    fault: impl Fn(&[u8]) -> Option<&'static str>,
 ) -> Result<(), Stop> {
     loop {
         let line = m.ask(prompt, shown, into);
@@ -210,17 +245,14 @@ fn until_right(
     }
 }
 
-/// Show, after `before`, a phrase that is in force already, until two of its words come back right:
-/// it is all that opens the account beside the passphrase, so a key typed too early must not wipe it.
-/// The end of the input ends it too, for nobody is there: a `Terminal` must not say so of a read that
-/// failed. False, with nothing shown, when `reply` is not a length and 24 words.
-pub fn in_force(t: &mut impl Terminal, before: &str, reply: &[u8]) -> bool {
-    let Some(words) = words(reply) else {
-        return false;
-    };
-    let _ = written_down(t, before, &words);
+/// Show, after `before`, the phrase that a recovery is about to save, until two of its words come back
+/// right, and wipe it. False: the input ended first, so nobody has it, and a `Terminal` must not say
+/// so of a read that failed. None, with nothing shown: `reply` is not a length and 24 words.
+pub fn confirmed(t: &mut impl Terminal, before: &str, reply: &[u8]) -> Option<bool> {
+    let words = words(reply)?;
+    let done = written_down(t, before, &words).is_ok();
     t.say(WIPE);
-    true
+    Some(done)
 }
 
 /// Show the phrase until two of its words, drawn anew each time, come back right.
@@ -315,6 +347,18 @@ fn passphrase_fault(pass: &[u8]) -> Option<&'static str> {
         Some("That is too short: it needs at least 8 characters.")
     } else {
         None
+    }
+}
+
+/// Why a key for `imperium` will not do. None at all will. The passphrase will not: whoever has seen
+/// it typed at a login would have both.
+fn admin_key_fault(key: &[u8], pass: &[u8]) -> Option<&'static str> {
+    if key.is_empty() {
+        None
+    } else if key == pass {
+        Some("That is your passphrase. The second key has to be another one.")
+    } else {
+        passphrase_fault(key)
     }
 }
 

@@ -25,7 +25,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 area: userspace
 ---
 ## Purpose
@@ -42,8 +42,10 @@ that child uses to paint on it. Neither owns the other's half, and the split is
 deliberate — kaua never touches the line discipline.
 
 **Structurally this crate is two crates.** Nine modules are pure values and pure
-functions with no I/O at all; three (`term`, `source`, `query`) sit behind a
-`backend` feature because they are the only ones needing libthyla-rs. That is not
+functions with no I/O at all; three (`term`, `source`, `query`) sit behind
+features because they are the only ones needing libthyla-rs: `source` has the input and
+what follows the terminal's size, `backend` adds `term` and the size probe of a launch,
+and a program without the alternate screen (lantern) takes `source` alone. That is not
 tidiness — it is what makes the pure nine host-testable, and unlike most of the
 native tree, here the tests genuinely run.
 

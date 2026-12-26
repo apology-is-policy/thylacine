@@ -351,10 +351,10 @@ static size_t format_status(const struct Proc *caller, struct Proc *p, char *buf
         n = fmt_sdec(buf, cap, off, (int)kids);    if (!n && kids != 0) return 0; off += n;
         n = fmt_str(buf, cap, off, "\n");          if (!n) return 0; off += n;
         // CL-5: the peak holder count (Linux VmHWM). Monotonic, so a read taken
-        // any time after the peak reports it -- and a read of a ZOMBIE (which
-        // can no longer charge) reports the FINAL peak with no sampling race.
+        // any time after the peak reports it -- and a read of a ZOMBIE, whose
+        // memory is gone, reports what its space came to, with no sampling race.
         // That is how a short-lived compiler's true footprint is measured.
-        u32 peak  = p->as ? __atomic_load_n(&p->as->page_peak, __ATOMIC_ACQUIRE) : 0u;
+        u32 peak  = p->as ? __atomic_load_n(&p->as->page_peak, __ATOMIC_ACQUIRE) : p->left_peak;
         n = fmt_str(buf, cap, off, "peak:    ");   if (!n) return 0; off += n;
         n = fmt_sdec(buf, cap, off, (int)peak);    if (!n && peak != 0) return 0; off += n;
         n = fmt_str(buf, cap, off, "\n");          if (!n) return 0; off += n;
@@ -1358,8 +1358,8 @@ size_t devproc_sched_read_gated(const struct Proc *caller, struct Proc *target,
 // reports the same value as its root); rods = popcount(legate_caps), the
 // number of caps that FLOW to this Proc's children (the fasces the shell
 // prompt shows); axe = CAP_KILL held (the executioner's axe among the rods);
-// caps = the Proc's elevation-only caps as held (a further redeem's extras
-// show here and NOT in rods); until = legate_valid_until (0 = no deadline).
+// caps = the Proc's elevation-only caps as held, and what else its scope gave (a
+// further redeem's extras show here and NOT in rods); until = legate_valid_until (0 = no deadline).
 // This is the section-4 "unforgeable kernel flag": userspace can only read
 // it. Every load is atomic where a concurrent writer exists (caps: a peer
 // thread's redeem; valid_until: a further redeem); the rest is set once
@@ -1371,7 +1371,7 @@ static size_t format_imperium(struct Proc *p, char *buf, size_t cap) {
     u32    sess  = scope ? p->legate_session_id : 0u;
     bool   prop  = scope && (p->legate_flags & LEGATE_FLAG_PROPAGATING);
     caps_t lc    = scope ? p->legate_caps : (caps_t)0;
-    caps_t held  = __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & (caps_t)CAP_ELEVATION_ONLY;
+    caps_t held  = __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & ((caps_t)CAP_ELEVATION_ONLY | lc);
     u64    until = scope ? __atomic_load_n(&p->legate_valid_until, __ATOMIC_RELAXED) : 0u;
     unsigned rods = 0;
     for (caps_t x = lc; x; x &= x - 1) rods++;
@@ -1523,9 +1523,10 @@ static int devproc_read_cb(struct Proc *p, void *arg) {
         }
         // A pin, not the space's lock: that is taken for the render, after the
         // table lock drops, so a long holder of it (a fork's clone) never stalls
-        // this walk with interrupts off. A Proc in the table owns its space (an
-        // exec swaps it under this lock; the reap unlinks before proc_free drops
-        // it), so the pin is taken from a live owner.
+        // this walk with interrupts off. What a Proc in the table names it
+        // owns (an exec swaps it under this lock and an exit clears it), so the
+        // pin is taken from a live owner. None: the Proc is dying, and its file
+        // reads empty.
         r->as        = p->as;
         r->show_code = devproc_maps_code_visible_locked(r->caller, p);
         if (r->as) addrspace_pin(r->as);
@@ -2299,7 +2300,10 @@ static int devproc_mem_walk_cb(struct Proc *target, void *arg) {
     // Interrupts are already masked (proc_for_each), so the plain try serves.
     // A busy space is pinned -- the target, a live owner, links it under this
     // lock -- and nothing is copied: the caller waits, then judges it all again.
+    // A dying target parks for its debugger too, in a wait of its last drops, and has
+    // left its space by then: there is nothing to read.
     struct AddrSpace *as = target->as;
+    if (!as) { m->result = -1; return 1; }
     if (!spin_trylock(&as->lock)) {
         addrspace_pin(as);
         m->busy = as;

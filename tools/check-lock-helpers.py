@@ -41,6 +41,7 @@ and the controls it must pass (the same text in a comment and in a string, a
 `.value` read, another struct's own lock).
 """
 
+import functools
 import pathlib
 import re
 import sys
@@ -69,6 +70,13 @@ CLIENT_MEMBER = re.compile(
 FUNC = re.compile(r"^[A-Za-z_][\w \t\*]*?\b(\w+)\s*\([^;]*$")
 
 
+# Each of these four depends on its arguments alone, and the self-test asks about every
+# file of the kernel once for each plant: remembered, the files a plant leaves alone cost
+# nothing.
+remembered = functools.lru_cache(maxsize=None)
+
+
+@remembered
 def blank(text):
     """Comments and string/char literals to spaces; newlines and offsets kept."""
     out, i, n = [], 0, len(text)
@@ -94,6 +102,7 @@ def blank(text):
     return "".join(out)
 
 
+@remembered
 def owners(code):
     """For each line, the function whose body it is in (by the FUNC heuristic)."""
     cur, res = None, []
@@ -181,6 +190,7 @@ def rule_client(path, text, helpers):
     return out
 
 
+@remembered
 def rule_client_elsewhere(path, text, members):
     code = blank(text)
     lines = text.split("\n")
@@ -192,11 +202,16 @@ def rule_client_elsewhere(path, text, members):
     return out
 
 
+@remembered
+def members_of(text):
+    return frozenset(CLIENT_MEMBER.findall(blank(text)))
+
+
 def header_members(sources):
-    members = set()
+    members = frozenset()
     for path, text in sources.items():
         if path.endswith(".h"):
-            members |= set(CLIENT_MEMBER.findall(blank(text)))
+            members |= members_of(text)
     return members
 
 
@@ -330,6 +345,10 @@ def self_test():
               "\nint planted_w(struct p9_client *c) {\n    return __atomic_load_n(&c->lock.value, __ATOMIC_RELAXED) != 0;\n}\n")
     must_flag("client lock through a header member", "kernel/dev9p.c",
               "\nstatic void planted_m(struct dev9p_priv *priv) {\n    spin_lock(&priv->client->lock);\n}\n",
+              "struct p9_client's lock")
+    # A file that declares no client of its own, so that only the header can name it.
+    must_flag("client lock through a member only a header declares", "kernel/9p_attach.c",
+              "\nstatic void planted_z(struct dev9p_priv *priv) {\n    spin_lock(&priv->client->lock);\n}\n",
               "struct p9_client's lock")
     must_flag("client lock through a member of a struct value", "kernel/dev9p.c",
               "\nstatic void planted_x(struct dev9p_priv p) {\n    spin_lock(&(p.client->lock));\n}\n",

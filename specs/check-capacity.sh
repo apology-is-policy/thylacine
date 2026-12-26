@@ -13,12 +13,12 @@
 # model no longer says so. The alias cfg lists ChargeConserved, NoOrphan and
 # ZeroRead AHEAD of NoAlias and must be judged on NoAlias, for the same
 # reason: an offset mapped at two addresses is charged once, reachable, and
-# leaves every free address empty.
+# leaves every free address empty. So is the cfg that extends over what is
+# leaving.
 #
-# The clean pin is TWO numbers. The distinct-state count cannot see the
-# B-3e Extend action: every per-address shape it reaches (old, new or free,
-# resident or not) was reachable before by detaches and replaces, so Extend
-# adds TRANSITIONS between existing states and the count stays 625. The
+# The clean pin is TWO numbers. The distinct-state count cannot see an action
+# that only adds TRANSITIONS between states others reach, as the B-3e Extend
+# did (625 states before it and after). The
 # generated-state count sums every state's successors, so it moves when an
 # action is added or changed; it is deterministic for a full exploration.
 #
@@ -37,12 +37,13 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states, expected generated states ("-" = do not pin)
-CLEAN="capacity:625:5785"
+CLEAN="capacity:121841:1219489"
 
 # buggy: cfg, invariant that must be the one reported
 BUGGY="capacity_buggy_replace_orphans:NoOrphan
 capacity_buggy_detach_no_refund:NoOrphan
-capacity_buggy_extend_alias:NoAlias"
+capacity_buggy_extend_alias:NoAlias
+capacity_buggy_extend_over_leaving:NoAlias"
 
 run() {  # $1 = cfg basename -> sets RC and LOG
     LOG="$TMP/$1.log"

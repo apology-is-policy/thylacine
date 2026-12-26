@@ -20,7 +20,7 @@ hazards: []
 abis: []
 design: ["docs/NET-DESIGN.md"]
 created: 2026-08-04
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -134,6 +134,10 @@ the plain paths need no capability at all.
 
 ## Error paths
 
+`sntp` and `https` print results and errors to their descriptors. joey runs their self-tests at the
+start with the console as output and error (`console_tool`, [[sub-stratum-boot]]), so the boot log has the lines
+that the gates look for.
+
 Errors are strings, formatted for a person, and every failure is fatal to
 the operation but not to the boot unless it is the self-test. A malformed
 URL, an unresolvable host, a failed handshake and a connect failure are
@@ -160,6 +164,13 @@ read, which is quadratic but bounded by the head cap.
 - **The streaming path must keep being the download path.** Routing a
   large fetch through the buffered path reintroduces the heap bound the
   streaming path was written to escape.
+
+- **A body that nobody took is no fetch.** `curl` and `wget -O -` write it
+  through `OutSink` and take their status from it: `write error` and one on a
+  full disk, silence and zero when the reader has left. `-s` takes the words and
+  leaves the status. `net-refused` drives both against `httpd`, with the same
+  file on a pipe first. The one line of `https` and the answer of `sntp` go the same
+  way; a clock that was stepped stays stepped when its line was lost.
 
 ## Seams
 

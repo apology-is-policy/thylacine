@@ -113,6 +113,40 @@ pub unsafe fn t_srv_accept(fd: i64) -> i64 {
     told(c::accept(fd as i32, std::ptr::null_mut(), std::ptr::null_mut()) as isize)
 }
 
+/// The kernel's record of a peer, but for what netd does not read.
+#[derive(Copy, Clone, Default, Debug)]
+pub struct TSrvPeerInfo {
+    pub alive: u32,
+    pub principal_id: u32,
+}
+
+thread_local! {
+    static PEERS: std::cell::RefCell<std::collections::VecDeque<Option<(u32, u32)>>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// What the kernel says of the next peers it is asked about, in that order: (alive, principal),
+/// or nothing at all. After those each is the system.
+pub fn peers(who: &[Option<(u32, u32)>]) {
+    PEERS.with(|p| p.borrow_mut().extend(who));
+}
+
+/// # Safety
+/// `out` is a record to write to.
+pub unsafe fn t_srv_peer(_handle: i64, out: *mut TSrvPeerInfo) -> i64 {
+    let next = PEERS.with(|p| p.borrow_mut().pop_front());
+    match next.unwrap_or(Some((1, T_PRINCIPAL_SYSTEM))) {
+        Some((alive, principal_id)) => {
+            *out = TSrvPeerInfo {
+                alive,
+                principal_id,
+            };
+            0
+        }
+        None => -1,
+    }
+}
+
 /// As poll(2)'s own.
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/PORTABILITY.md"]
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -140,7 +140,11 @@ the image's 8 MiB, which carries the image's own permissions, is page-mapped
 (`directmap.stays_in_blocks`). The race went with the transition it needed.
 
 **Unmapping and the invalidate.** Clearing a user PTE is not enough; the stale
-translation must be flushed. The range clear (`mmu_uninstall_user_range`)
+translation must be flushed. The range clear (`mmu_uninstall_user_range`) goes from leaf table
+to leaf table (`next_leaf_table`): each step starts from the root, so that a table may be
+reclaimed between two, and passes the absent entries of one table in place. Until 2026-12-25
+it walked from the root for each of them, 512 times for a page in a GiB (audit round 30, F1;
+`protect.uninstall_range_passes_tables_in_place`). It
 clears each leaf, then broadcasts an invalidate by address and waits for it. Skipping this was a real
 bug: detached memory kept working through cached translations, and when the
 allocator returned a *different* physical page for the same address on
@@ -429,18 +433,18 @@ reservation is the producer the chunk exists for, and the burrow window is
 64 TiB. The range form now descends the tree once per subtree: an absent (or
 malformed) L0 / L1 / L2 entry skips 512 GiB / 1 GiB / 2 MiB at once
 (`uninstall_next_block`, clamped to the range end; `v < 2^47` and the shift is
-at most 39, so the arithmetic cannot wrap), and only inside a PRESENT L3 table
-is each page visited. Its valid leaves are cleared, and then invalidated together
+at most 39, so the arithmetic cannot wrap), and inside a PRESENT L3 table only
+the lines with a valid entry are read (`page->table_lines`, below). Its valid leaves are cleared, and then invalidated together
 (`user_tlbi_set`, below). The load-bearing invariant is that no stale cached translation is
 observable when the call returns, and no caller frees a page before that. The per-leaf cost is
 bounded by the pages the address space has faulted in, which I-32 bounds, and by those of its
 shared mappings. A
 malformed intermediate entry is skipped like an absent one; the per-page walk
 answered -1 for it and the range loop ignored that, so nothing changed there
-either. `mmu_uninstall_pte_calls()` counts the per-page calls and
+either. `mmu_uninstall_pte_calls()` counts what the clears read to find their leaves and
 `protect.uninstall_range_skips_absent_subtrees` pins the walk: a GiB with one
-resident page costs exactly 512 calls (its present 2 MiB table), an empty GiB
-zero, where the per-page loop cost 262144 each.
+resident page costs 24 reads at most (a line of each table on the way, and the walks), an empty GiB
+8, where the per-page loop cost 262144 each.
 
 ## One wait for a run of leaves (2026-12-22; B-4 audit round 1, B6)
 
@@ -455,7 +459,8 @@ whole ASID would not promise for the kernel's `vaae1` forms.
 - `mmu_install_user_run(as, exempt, va, pa[], n, prot, mair)` installs consecutive leaves, one
   wait for each table it touches. It checks every argument before the first leaf. A refusal in
   the middle leaves the ones before it installed and invalidated, and the caller clears the range.
-- `uninstall_range` waits once for each present table, before the table is reclaimed.
+- `uninstall_range` waits once for each present table, before the table is reclaimed; for a
+  caller that waits itself (`mmu_clear_user_range`, below) not even that.
 - The single-leaf paths (`mmu_install_user_pte_attr`, `mmu_replace_user_pte_attr`) wait for
   each leaf. There is no single-leaf uninstall: every clear is a range's. `user_l3_grow` and `user_leaf_put` are their halves, shared with the run.
 
@@ -517,6 +522,11 @@ the L3's count for each valid leaf it clears (`table_occupancy_drop`: 0 -> -1
 is a miscount and extincts) and, when the L3 reaches 0, calls
 `user_tables_reclaim(as, va)` -- leaf upward, stopping at the first occupied
 table, since its ancestors are then occupied too.
+
+`proc_pgtable_destroy` clears and frees one table for each 2 MiB in which the space
+touched a page, about a microsecond each, as many as the page budget allows. It counts
+the L3 tables and offers the CPU as it goes (`sched_loop_offer`, [[sub-kernel-sched]];
+`long_loops.tables`): the tree is nobody's by then.
 
 **`user_table_free` is a break-before-make on a TABLE descriptor**: the
 parent entry is written invalid, `dsb ishst` orders that write before the
@@ -586,8 +596,36 @@ break tests pin the L3 table's PA and `mmu_uninstall_pte_calls()` unchanged
 across it, because a free-then-realloc of the table leaves every count equal
 (round 3's F16: the count-only witness was satisfied by the defect it named).
 
+**`mmu_leaves_end(as, lo, hi, &left)`** says where a piece of a range's leaves ends, and
+clears nothing. `struct leaf_budget` has two limits: the leaves, and the steps that finding
+them may take, an entry read that is not valid being one, and a walk from the root. So the walk
+is as long as the budget and not as the range, however far the leaves are apart. A leaf table
+with no leaf, as a fork leaves them, counts `MMU_EMPTY_TABLE_STEPS`; this walk does not read it, and a
+range clear only if it gives the table back (`user_table_free` looks through all 512 entries first). It is how a call that sends its leaves ahead cuts its pieces
+([[sub-kernel-burrow]], `leaves_ahead`).
+
+**`page->table_lines`** says which cache lines of a user table, 8 entries each, hold a valid
+entry: a bit for each of the 64, beside the count, in the word that is SLUB's free list in a
+slab. An install sets the bit and a clear drops it with the line's last entry
+(`table_entry_put`, `table_entries_gone`, under `as->lock` like the count); the root has
+neither. `table_next` is the one search of the walks that clear, count or give back leaves and
+tables, and it reads no line without an entry; the end of a space (`proc_pgtable_destroy`) reads all. Without it a program that keeps one leaf in each of many tables made every walk pass 511
+entries of two tables for each of them, 33 million in the one hold of a fork or an unmap that
+the pieces go ahead of (audit round 33, F1). `long_loops.hold_reads_lines` pins the reads of
+that hold. `tools/test-user-tables.py` runs this file's table code on the host at every build,
+with random installs and clears: count, lines, the leaves that are there, the invalidate and
+the wait of each that went, and every piece's end against a second walk. It also keeps the
+tables a CPU may have read the way to, and none may go back to the pool while one of them may.
+
+**`mmu_clear_user_range` and `mmu_clear_end`** are the clear for a hold that others wait for:
+one wait for the other CPUs at its end for the leaves of however many tables, and only so many
+of the emptied tables given back in it. Each of those has a wait of its own (`user_table_free`), before
+that end: an unmap's hold gives back at most 64 leaf tables with what they empty above them, so it
+waits 129 times when each is alone in its GiB. The first that stays is named, and `mmu_reclaim_tables` gives those
+back later, in pieces. An unmap's one hold uses them ([[sub-kernel-vma]]).
+
 **`mmu_uninstall_user_range_keep_tables`** is the same range clear without the
-reclaim (a static `uninstall_range(as, lo, hi, reclaim)` sits behind both public
+reclaim (a static `uninstall_range` sits behind all three public
 forms, which now return the number of valid leaves cleared -- what a FILE
 mapping's holder is refunded, [[sub-kernel-vma]]). The clone's phase 1 uses it:
 every leaf it takes the parent re-faults, so the emptied tables stay linked --
@@ -599,8 +637,7 @@ death frees it with the rest); its parents' counts are untouched because
 nothing was unlinked, so a kept L3 keeps its L2 occupied. What it costs: the
 parent's `pgtable_pages` (and `tables:`) over-report by the kept tables until
 its next range clear or its death -- telemetry, no policy reads it -- and a
-range clear visits the 512 slots of a kept table exactly as it visits any
-present table (the B-1a F2 bound is per PRESENT table and unchanged).
+range clear passes a kept table without reading it.
 Witnesses: `capacity.fork_clone_charges_pages_and_nodes` and
 `capacity.fork_costs_the_pool_only_its_nodes` (the parent's six and three
 tables stay across the fork; the pool pays the child only its node mirror),

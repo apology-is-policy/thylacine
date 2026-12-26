@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -281,11 +281,29 @@ The readlink path is two functions, so the suite drives the core without EL0:
   user-half addresses (the getdents64 P0 class). The phenotype's readlinkat
   answers as it did before the split.
 
-The readlink entry holds three SYS_OPEN_PATH_MAX + 1 buffers on its 16 KiB
-kernel stack (the path scratch, the target, the core's cwd join), the depth
-the phenotype's readlinkat already had. Tests: `sys_stat.lstat_readlink_for_proc`
+The readlink entry holds two SYS_OPEN_PATH_MAX + 1 buffers on its 16 KiB
+kernel stack (the path scratch, the core's cwd join); the target is the
+call's own memory (`proc_stage_alloc`). Tests: `sys_stat.lstat_readlink_for_proc`
 (test_stalk, the cores over the D-1 symlink fixture) and
 `syscall.dispatch_symlink_reads` (both numbers reach their handlers).
+
+**An open joins a relative path in a frame of its own (2026-12-25).** `sys_resolve_kpath_for_proc`
+sends a relative path with the `FROM_ROOT` sentinel to `sys_resolve_in_cwd` (noinline), which
+joins it to the cwd and comes back with an absolute one. The joined path is a KiB of the kernel
+stack with the whole resolution below it; an absolute path, and the open leg of a create, which
+has joined already, do without. It is entered once, since what it hands back begins with '/'.
+
+**What lies on the stack above a resolution (2026-12-25).** A path is a KiB, and a resolution
+with a 9P client under it takes up to seven. So:
+
+- `viv_linux_dispatch` is out of line, and the Linux calls that take a path (`openat`,
+  `newfstatat`, `faccessat`, `fchmodat`, `readlinkat`, `utimensat`) keep its copy in functions of
+  their own (`viv_open_path` and its neighbours). A buffer in `viv_tier2` lay under every call of
+  either ABI, since the compiler gives a function one frame for all its cases.
+- An `execve`'s path (either ABI's), a relative program name's join, a link's target, the join of
+  an entry to remove, and a create's join and leaf name (`struct create_path`) are the call's own
+  memory, counted on the Proc; without it the call answers `-T_E_NOMEM` before it has done
+  anything.
 
 ## The sync create chokepoint: session ends, the created mode, SYS_UMASK (2026-10-19, B-3e M7 + M8)
 
@@ -309,7 +327,9 @@ already stamped, since the kernel cannot name the server behind a
 caller-supplied transport; the `/srv` attach stamps the conn's own ends
 ([[sub-kernel-ninep-attach]]). Loom's `MKDIR`, `MKNOD` and `SYMLINK`, the one
 other way to create through a session, ask the same at their own gate
-([[sub-kernel-loom]]).
+([[sub-kernel-loom]]). The same function charges an unexempt attacher
+for the session's memory and puts its cache on the user pool
+([[sub-kernel-ninep-attach]], "Whose memory a session is").
 
 After the `/srv` branch and the DMSRV reject, the create's rwx bits are
 rewritten ([[dec-2026-10-19-create-mode-bound-and-umask]], M8): `perm = (perm &
@@ -780,7 +800,12 @@ and charged once by its first touch through either alias
 resident pages plus pagemap nodes, exact because every commit runs under
 `as->lock`, which destroy holds -- and refunds it only when both unmaps
 succeed; a surviving alias keeps the charge for a retry or for exit, where the
-count dies with the address space. `SYS_ICACHE_SYNC` walks the range slot by
+count dies with the address space. A region can be 128 MiB, so since 2026-12-25
+destroy takes its leaves out 256 pages at a time with the lock free in between
+(`burrow_piece_pause`), asks for the region anew in each hold, and frees the pages
+after the last one (`long_loops.jit_destroy`, `.jit_free`, `.jit_destroyed_beside`).
+Nobody sees that: the page of a leaf that is gone is still there, and a touch puts the
+leaf back until the last hold takes both mappings. `SYS_ICACHE_SYNC` walks the range slot by
 slot under `b->lock` and syncs only committed pages: an uncommitted slot holds
 nothing the caller wrote, and its own commit will invalidate it. A page it
 reads stays valid after the lock drops, because no code slot is ever emptied or
@@ -981,6 +1006,9 @@ named. The entry asks `pts_tty_may_set_fg` before anything is made ([[sub-kernel
 `rfork_internal` judges the group and writes both ([[sub-kernel-proc]]). Tests: `spawn_job.*`,
 of which `the_tail` reads the tail behind each combination of lower ones a caller can send.
 
+**`SYS_PUTS` is the log.** It hands its bytes to `cons_log_write`, not to `cons_output_write`: the same writer,
+but a renderer may keep the log off its screen ([[sub-kernel-cons]]).
+
 **What a confined Proc is refused here** ([[dec-2026-12-22-b4-confinement]]). `SYS_PUTS` answers
 `-T_E_ACCES` before it looks at its arguments: it needs no name, so nothing else stands between
 such a Proc and the terminal a password is typed at. `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV`
@@ -992,7 +1020,9 @@ SYS_RFORK is still -EAGAIN. SYS_WSTAT asks it for `RIGHT_WRITE` on every axis (b
 `sys_tty_fd_op_for_proc` answers `-T_E_ACCES` for ACQUIRE, SET_FG and CONT, before the fd is looked
 at: the Proc is in its parent's session (vote 23, [[dec-2026-12-22-b4-same-file-again]]; witness
 `pts.syscall_gates`), and the phenotype's TCSETS on the console answers it EPERM, as it does a Proc of
-another session (`vivarium.ioctl_cons_identity_and_gate`). A new system call that reaches a console, a name or another process without a
+another session (`vivarium.ioctl_cons_identity_and_gate`). SET_FG's second word has the group it expects in front in its high
+half (`sys_tty_groups_word`, `TTY_SET_FG_IF`), which was refused when it was not zero; CONT's is one number, as before. A new
+system call that reaches a console, a name or another process without a
 handle has to ask `proc_confined` too.
 
 **A file it was given stays as it was given.** The rights are on the handle, and a second handle to
@@ -1069,6 +1099,10 @@ cape's two words:
   so the fd create and the path create refuse it with no new code.
   `sys_srv_post_perm_ok` admits it with either mode: the cape's byte-mode
   rule protects an authority, and a label grants none.
+
+The label grants nothing, and one thing in the kernel does read it: a session that
+carries it, or the cape, caches in the user pool even when the system attached it
+([[sub-kernel-larder]], "Whose memory").
 
 `spoor_create_install`'s devsrv branch hands the bit to
 `devsrv_post_listener` as `remote`. The pipe inner stamps
@@ -1307,11 +1341,18 @@ the bulk-read ceiling — two thirds of a compiler build's reads were exactly on
 
 The heap tier is user-drivable kernel memory held across a potentially
 indefinite device operation, so somebody pays for it (`struct sys_stage`,
-`sys_stage_take` / `sys_stage_drop`). First the process's bounce budget
+`sys_stage_take` / `sys_stage_drop` over `proc_stage_alloc`, [[sub-kernel-proc]]). First the process's bounce budget
 (`PROC_BOUNCE_MAX`, 512 KiB), charged with the block's real size, which for the
 largest datagram and its header is 32 KiB. Past that the user pool, counted as
 the Proc's call pages (`proc_call_alloc`, [[inv-i32]]) and refused past its
 `page_budget`. The trusted boot chain is exempt from both.
+
+What a call needs for a path is taken the same way: the joined path of a create, a removal, a
+rename, a spawn or an exec, the target of a link, a union's reading batch. Such a buffer goes
+back at the end of the call, so it is no memory of the program's, and one that is at its
+account's limit can still save its file and remove another. When these buffers left the kernel
+stack (2026-12-25) they were call pages at once, which ask the limit, so `mkdir` answered
+`ENOMEM` there (audit round 9, F3). `stalk.path_calls_at_a_memory_limit`.
 
 `struct pollfds`, a long poll's copy of the caller's entries, and the guest's two arrays
 in `viv_poll_translated` are call pages too. So is what `SYS_SPAWN_FULL_ARGV`,
@@ -1339,11 +1380,17 @@ changes hands in between decides nothing. Until 2026-12-23 the
 over-budget transfer was cut for every file, and sixteen threads in
 `recvfrom(64K)` were enough to cut a datagram (B-3k audit K-F2).
 
+A step that may be smaller asks for a block that is there (`KP_NOWAIT` for the kernel's
+heap and for the pool, `proc_stage_try`; [[sub-kernel-mm-phys]]): 128 KiB in pieces of 4 KiB is 32
+steps, and each would ask the machine for its last try. A message is asked for with that
+try, since its refusal reaches the program.
+
 There is one staging function each way, `spoor_write_staged` and `spoor_read_staged`,
 on a file the caller holds, at the cursor or at an offset. Each is one STEP of a
 transfer, and `spoor_rw_user` is the one loop over steps, for SYS_READ, SYS_PREAD,
 SYS_WRITE, SYS_PWRITE (by way of `sys_write_staged` / `sys_read_staged`, which look
-the handle up first) and a guest's readv and writev:
+the handle up first), SYS_VECTOR_IO, and a guest's readv and writev (by way of
+`sys_vector_io`):
 
 - A step stages `SYS_RW_MAX` (128 KiB) at most, and to or from a conversation
   `SYS_RW_CONV`: its largest datagram behind the header, and a byte more for netd to
@@ -1386,8 +1433,8 @@ descriptor and an unmapped buffer is EBADF, as on Linux; until 2026-12-23 the
 copy came first and it was EFAULT.) `viv_sock_dgram_send` and `viv_sock_recvmsg`
 take their message's room from the same `sys_stage`.
 
-The caller's side of a transfer is a `struct sys_user`: one buffer, or a Linux
-guest's vector from some byte of it on. `sys_user_move` copies between it and the
+The caller's side of a transfer is a `struct sys_user`: one buffer, or a vector from
+some byte of it on, native (`struct t_vec`) or a Linux guest's (the same sixteen bytes). `sys_user_move` copies between it and the
 stage and answers how many bytes went. It reads a vector's entries again, whatever
 judged them before, and checks each one's range right before it is used. A gather
 that comes up short is a fault, because it would send what the heap block held
@@ -1396,8 +1443,22 @@ the answer. A conversation's, a pipe's or a terminal's bytes are gone, and the c
 EFAULT. The cursor goes by the answer, once, after the copy (`rw_file_read_at`, then
 `spoor_read_done`). Until round 3 of the audit it went by what was read and came back
 (R2K-2), so a peer thread's lseek in between left it negative; and it asked `seekable`,
-which a terminal is (R3K-2). The vector calls are
-[[sub-kernel-vivarium]]'s (`viv_vector_io`).
+which a terminal is (R3K-2).
+
+**The vector calls are one function**, `sys_vector_io`: SYS_VECTOR_IO with a direction
+and perhaps a position, and a guest's readv and writev, which differ in the most
+entries they may have (1040 and 1024). It looks the descriptor up once, before the
+vector, and holds the Spoor for the whole call: a peer thread that closes the number
+and opens another file on it meets no later step. `sys_vector_check` then judges the
+whole array before a byte moves: its count, its own span (before the first copy, for
+the uaccess fixup covers the caller's half alone), the sum, and the range of every
+entry that has bytes. A sum past `SSIZE_MAX` is EINVAL also where an earlier entry's
+range is bad: the refusal of a range waits for the last length. It keeps nothing, for 1040 entries are more than a kernel stack;
+`sys_user_move` reads them again and trusts none. A position asks the same two things
+as SYS_PREAD's, and a pipe has the same flat -1 for it. A call for no bytes ends in the
+gates (`rw_file_write`, `rw_file_read_at`) and reaches no Dev, but for a question to a
+conversation. Tests: `sys_hypha.native_vector_is_one_transfer`,
+`waterhole.a_vector_is_one_transfer`.
 
 ### The copy happens before the lock, on purpose
 
@@ -1534,7 +1595,7 @@ staging buffers are private by construction. Three shared concerns:
   claims of what they are about to publish while they hold nothing, and on every refusal give
   them back after the reference has gone. All but the import can answer `-T_E_NOMEM` for a claim's
   record alone; the import's is its new handle's. Every call that removes a mapping ends in
-  `vma_gone_finish`, which frees what lost its last mapping and then settles the claims that ended
+  `vma_dead_finish`, which frees what lost its last mapping and then settles the claims that ended
   with it ([[sub-kernel-vma]]). `dma_map.each_remover_settles` asks it of a detach, a munmap and both
   kinds of MAP_FIXED. That order includes the call's own reference: a DMA mapping that is refused lets
   go of the handle it borrowed before it gives the claim back.
@@ -2011,7 +2072,7 @@ lock (#193).
 **`sys_burrow_protect_for_proc(p, vaddr, length, prot, flags)`**: the prot
 word check, then flags (only `BURROW_PROTECT_SEAL`), length 0, an unaligned
 `vaddr`, the round-up wrap and the span wrap (all `-T_E_INVAL`), `USER_VA_TOP`
-(`-T_E_NOMEM`: never mapped), and then `burrow_protect` under `as->lock`. **No
+(`-T_E_NOMEM`: never mapped), and then `burrow_protect`, which takes `as->lock` itself. **No
 window confinement, deliberately**: RELRO is in the image region, a thread
 stack in the burrow window, a library's data wherever ldso placed it, and what
 may be protected is decided by the mapping (type, flags, ceiling) in the
@@ -2094,8 +2155,9 @@ replace is a detach of the window, whose release runs before the swap
 
 **`sys_burrow_detach_for_proc(p, vaddr, length)`** is a shape check
 (`detach_shape_check`: -1 for a zero length, an unaligned base, a span
-leaving user VA), the window-or-identity admission (`detach_in_window` OR
-`detach_is_hw_map_locked`, under `as->lock`), and ONE call:
+leaving user VA) and then `burrow_detach_range` for a range in the window
+(`detach_in_window`; [[sub-kernel-burrow]]), or, for exactly a hardware window
+(`detach_is_hw_map_locked`), ONE call under `as->lock`:
 `vma_detach_range_in(p->as, proc_resource_exempt(p), p, vaddr, length, 0,
 &dead)`; the chain of dead Burrows goes to `burrow_free_deferred` after the
 unlock (the possibly-sleeping FILE frees run with no lock held). The ABI stays
@@ -2136,8 +2198,10 @@ a span past `EXEC_USER_BURROW_TOP` (`-T_E_NOMEM`); the W-to-RW promotion
 (B-1a's F4) stays. `sys_mmap_fixed_file_for_proc` and
 `sys_mmap_fixed_anon_for_proc` return `burrow_map_fixed`'s `-T_E_*` (INVAL for
 the shape, ACCES for a CODE alias or a cut shared-in mapping, NOMEM for
-headroom or slab) where they answered a flat ENOMEM, and the anon arm's
-replaced Burrows are a chain, freed past the unlock. A writable file arm that
+headroom or slab) where they answered a flat ENOMEM. What was there goes as an unmap's
+range does ([[sub-kernel-burrow]]): its leaves ahead, itself in the hold that puts the new
+mapping in, and what it held given back after it (`burrow_unmap_ahead`,
+`burrow_map_fixed`, `burrow_gone_end`). A writable file arm that
 fails after its copy gives back the copy's footprint, pages and pagemap nodes
 (`mmap_eager_unwind`; `demand_page.eager_copy_charge_pairing` asks it of a
 run with nodes and of one without).
@@ -2149,7 +2213,7 @@ slot is touched, so `page_count` (pages and nodes, at fault) and `PROC_VMA_MAX`
 bound the real resource use, never the reservation's byte size -- which is why
 a JS engine's 4 GiB region and a Wasm linear memory's reservation are both
 admitted. `sys_burrow_decommit_for_proc` is bounded by the window too and, via
-`burrow_decommit_in`, spans the pieces a protect cut -- refusing, changing
+`advise_release`, spans the pieces a protect cut -- refusing, changing
 nothing, a hole or any mapping in the range that is not a plain ANON_LAZY one
 ([[sub-kernel-burrow]]). The spawn validator
 (`sys_spawn_full_argv_validate_req`) refuses a `page_budget` over
@@ -2275,8 +2339,11 @@ and `-EINVAL` for the last two; `vivarium.mmap_descriptor_errnos` drives both
 cores, with a readable descriptor reaching the `may_back_mapping` floor as the
 control), the window check
 (`mmap_fixed_window`: `[EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP]`), the
-vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a mount not marked
-`MNOEXEC` AND a Proc that is not confined, `proc_confined`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
+vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a file that is no conversation
+AND a mount not marked `MNOEXEC`, asked of the file with `mount_noexec_covers_file`, so that
+a session which took a dead one's place is covered too, AND a Proc that is not confined,
+`proc_confined`), the floor (`spoor_backs_mapping`: a `may_back_mapping` Dev AND no
+conversation, `QTPOLL`) and the replace (`burrow_map_fixed` -> `vma_replace_gone_in`, the
 B-1a' range detach, whose refusal set is the munmap gate's). The prot word
 passes straight through: a `_Static_assert` pins `BURROW_PROT_*` equal to
 `VIV_PROT_*`. One answer does not: the cores refuse an unvouched exec map with
@@ -2835,8 +2902,8 @@ ceiling and a shared bit. A shared reservation never extends a neighbour (an
 extension serves the range from another Burrow, which would make private
 memory shared or shared memory private), and neither does one under a ceiling
 below RW; otherwise it mints `burrow_create_anon_shared(length, p->as,
-exempt)` -- the payer set BEFORE `burrow_map`, so `vma_payer_mark_fresh` flags
-the creator's mapping ([[sub-kernel-vma]]) -- or the private lazy Burrow, then
+exempt)` -- the payer set BEFORE `burrow_map`, so `vma_payer_mark_fresh` finds
+that the creator pays ([[sub-kernel-vma]]) -- or the private lazy Burrow, then
 sets the ceiling. The two existing callers pass `(VMA_PROT_RW, false)` and are
 unchanged. `sys_mmap_anon_core(p, length, prot, ceiling, shared)` is the
 phenotype's anonymous body over it (`prot` above the ceiling `-T_E_ACCES`, a

@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -535,7 +535,7 @@ Reserved at MM-0 as a number and a layout; MM-1b gave it an arm, which serves th
 on the caller's own account ([[abi-memory-account]]). On corona's tree `SYS__NATIVE_TOP`
 was 141 and `VIV_NATIVE_CEILING` 140; the aux join made them 142 and 141 (the note waits,
 below). The live count below does not move. [[abi-memory-account]]
-holds the records.
+holds the records. Operation 7, `ACCOUNT_WATCH`, and the query's version 3 (2026-12-26) take no number either.
 
 **Thread-directed notes (2026-11-02, operator vote 14).** `SYS_POSTNOTE_TID` = 138:
 tid, name pointer, name length. Tid 0 is the calling thread, and the call reaches the
@@ -560,13 +560,26 @@ an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and i
 before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
 file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
 
+**One transfer over several buffers (2026-12-25, operator vote 225).** `SYS_VECTOR_IO` = 146:
+`fd`, an array of `struct t_vec` (`base`, `len`; 16 bytes, a Linux iovec's layout), `count` up
+to `SYS_VECTOR_MAX` = 1040, `off`, `flags` (`SYS_VECTOR_WRITE` 1, `SYS_VECTOR_AT` 2). It answers
+what `SYS_READ`, `SYS_WRITE`, `SYS_PREAD` or `SYS_PWRITE` would for one buffer as long as all of
+them together. An `off` without `SYS_VECTOR_AT` is EINVAL. 1040 is POSIX's IOV_MAX (1024) and
+sixteen entries that a library may put around its caller's own: a header in front, and behind it
+room for the end of a message that is longer than the caller asked for. The array is judged
+whole before a byte moves, and the order of the refusals is flags and `off`, then the
+descriptor, then the count, then the lengths of all entries, then the memory they name. The call is
+[[sub-kernel-syscall-dispatch]]'s "Staging". `SYS__NATIVE_TOP` is 147 and `VIV_NATIVE_CEILING`
+146. libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
+calls are on it (0085).
+
 **Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of
 `struct t_offer_file` (`fd`, `rights`; 8 bytes), `count` 1 to 256, `flags` 0; answers a positive
 number. `SYS_CLAIM` = 145: `end`, `number`, an array of `struct t_claim_file` (`kinds`, `rights`,
 `size`, `fd`, reserved; 24 bytes, read and overwritten), `count`, `flags`
 (`SYS_HANDLE_CLOSE_ON_EXEC`, or `SYS_CLAIM_DROP` = 2 alone, with no array). Kinds are
 `SYS_OFFER_HYPHA` 1 and `SYS_OFFER_WATERHOLE` 2. The contract is [[sub-kernel-mycelium]]'s.
-`SYS__NATIVE_TOP` is 146 and `VIV_NATIVE_CEILING` 145. libt and libthyla-rs have `t_offer` and
+`SYS__NATIVE_TOP` was 146 then and `VIV_NATIVE_CEILING` 145. libt and libthyla-rs have `t_offer` and
 `t_claim`; Pouch has nothing yet.
 
 **The waterhole (2026-12-22, B-4 vote 5).** `SYS_WATERHOLE` = 143: `size`, `flags`
@@ -591,6 +604,11 @@ new. A read may stop its caller's group by `tty:ttin` or answer EIO; the wait wo
 suspend has 20; a take word names the note by `NOTE_TAKE_TTY_TTIN`, bit 21. libt has `WAIT_STATUS_STOPPED_BY`, `WAIT_STOPSIG` and
 `T_NOTE_TAKE_TTY_TTIN`, libthyla-rs `t_wait_status_stopped_by`, `t_wait_stopsig` and the take row, Pouch the take row
 and SIGTTIN (0086); its `WSTOPSIG` is musl's own.
+
+**A word with two groups in it (2026-12-26, operator vote 7 of that day, PTY-DESIGN 4.3).** No call is added.
+`SYS_TTY_SET_FG` takes the group in the low half of its second word, and in the high half, which was refused unless it was
+zero, the group that must be in front for the call to seat anything (`TTY_SET_FG_IF`; `-T_E_BUSY` otherwise). libthyla-rs has
+it as `t_tty_set_fg_if`; libt has only the old form, which nothing in C has outgrown.
 
 **The note waits (2026-11-03, operator vote 24; 2026-11-04, vote 28).** `SYS_NOTE_WAIT` = 141:
 `how` (`NOTE_WAIT_SUSPEND` 0, `NOTE_WAIT_TAKE` 1, `NOTE_WAIT_POLL` 2, `NOTE_WAIT_PENDING` 3),

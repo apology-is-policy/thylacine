@@ -14,7 +14,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/PTY-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -71,16 +71,14 @@ that `O_APPEND` cannot be changed are `fcntl`'s ([[sub-pouch-fs]]), stated once.
 Until 0078 they answered `ENOTTY` on everything but an AF_INET socket's
 `FIONBIO`, and Rust's `std`, which flags a new pipe or socket by `FIOCLEX` on a
 system it does not know by name, could not read a child's output or connect. A
-live socket slot answers `FIOCLEX` with 0: the slot is the program's own memory,
-no spawn or exec hands it on, and `socket()` takes `SOCK_CLOEXEC` for the same
-reason. It refuses `FIONCLEX` with `fcntl`'s `ENOSYS`. An AF_INET slot keeps its
-own `FIONBIO` ([[sub-pouch-net]]); an AF_UNIX one blocks, and answers `ENOTTY`.
+socket is a descriptor like the others here ([[sub-pouch-net]]).
 
 **The termios subset is honest about what survives.** Exactly five ldisc
 flags round-trip (ICANON / ECHO / ISIG in `c_lflag`, ICRNL in `c_iflag`,
 OPOST+ONLCR in `c_oflag`); every other bit and every `c_cc` slot is
 accepted-and-ignored on set, and reported at a fixed cooked baseline on
-get (VINTR ^C, VQUIT ^\, VSUSP ^Z, VERASE DEL, VMIN 1, VTIME 0).
+get (VINTR ^C, VQUIT ^\, VSUSP ^Z, VEOF ^D, VERASE DEL, VMIN 1, VTIME 0; VKILL is 0,
+the ldisc has none).
 `cfmakeraw` + `tcsetattr` works because it clears exactly those five.
 All three TCSETS variants collapse onto the one atomic ctl write —
 drain/flush distinctions are moot because a pts write lands in the peer

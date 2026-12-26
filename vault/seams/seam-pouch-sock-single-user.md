@@ -2,17 +2,18 @@
 id: seam-pouch-sock-single-user
 type: seam
 title: "Socket state transitions are not locked — one fd, one user"
-status: open
+status: closed
+closed-by: chg-2026-12-25-a-socket-is-a-descriptor
 surface: [sub-pouch-net]
 opened-by: chg-2026-05-23-p6-sockets
 tracker: "sockets-12 F4"
 created: 2026-08-01
-updated: 2026-08-01
+updated: 2026-12-25
 ---
 ## Owed
 
 `pouch_sock_resolve` returns a slot pointer under
-[[lock-pouch-sock-table]], but the post-resolve state inspection
+the slot table's lock, but the post-resolve state inspection
 (`FRESH`/`LISTENING`/`CONNECTED`) and the slot-field writes happen
 WITHOUT re-acquiring. Two pthreads concurrently calling `bind()` on one
 fresh fd can each see `FRESH`, each post a service, and the second's
@@ -31,3 +32,9 @@ itself leaves concurrent same-fd socket setup undefined.
 A CAS-style transition helper: compare-and-set the state and publish the
 fd under one lock hold, so a loser sees the winner's state instead of
 overwriting it.
+
+## Closed
+
+The state is the kernel's object, and a step replaces it whole: a thread that loses the race
+finds the descriptor bound, or replaces a listener the kernel then closes. No handle is
+orphaned ([[chg-2026-12-25-a-socket-is-a-descriptor]]).

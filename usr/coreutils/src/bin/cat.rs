@@ -124,10 +124,10 @@ fn run(args: Args) -> i64 {
         }
     }
 
-    if !had {
-        settle("stdin", cat_reader(&mut io::stdin(), &mut lines, &mut staged), &mut status);
+    if !had && !settle("stdin", cat_reader(&mut io::stdin(), &mut lines, &mut staged), &mut status) {
+        return status;
     }
-    status
+    coreutils::usage::close_stdout("cat", status)
 }
 
 /// Why one input was not all written: the input, or stdout.

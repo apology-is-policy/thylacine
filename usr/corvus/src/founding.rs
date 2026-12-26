@@ -18,6 +18,8 @@ pub enum Step<'a> {
     Begin {
         user: &'a [u8],
         passphrase: &'a [u8],
+        /// The user's key for `imperium`, if there is to be one.
+        admin_key: Option<&'a [u8]>,
     },
     Commit,
 }
@@ -29,20 +31,30 @@ pub fn step(payload: &[u8]) -> Option<Step<'_>> {
         STEP_COMMIT if rest.is_empty() => Some(Step::Commit),
         STEP_BEGIN => {
             let (&n, rest) = rest.split_first()?;
-            let n = n as usize;
-            if rest.len() < n + 2 {
+            let (user, rest) = rest.split_at_checked(n as usize)?;
+            let (passphrase, rest) = secret(rest)?;
+            let (admin_key, rest) = secret(rest)?;
+            if !rest.is_empty() || passphrase.is_empty() || !user_name_ok(user) {
                 return None;
             }
-            let (user, rest) = rest.split_at(n);
-            let (len, passphrase) = rest.split_at(2);
-            let len = u16::from_le_bytes([len[0], len[1]]) as usize;
-            if passphrase.len() != len || len == 0 || len > MAX_PASS_LEN || !user_name_ok(user) {
-                return None;
-            }
-            Some(Step::Begin { user, passphrase })
+            Some(Step::Begin {
+                user,
+                passphrase,
+                admin_key: (!admin_key.is_empty()).then_some(admin_key),
+            })
         }
         _ => None,
     }
+}
+
+/// A secret with its length before it (2 bytes, LE), and what follows it.
+fn secret(from: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = from.split_first_chunk::<2>()?;
+    let len = u16::from_le_bytes(*len) as usize;
+    if len > MAX_PASS_LEN {
+        return None;
+    }
+    rest.split_at_checked(len)
 }
 
 /// Whether this caller may found this system: nobody a second time, and only the system itself with
@@ -77,43 +89,59 @@ mod tests {
     use super::*;
     use std::vec::Vec;
 
-    fn begin(user: &[u8], pass: &[u8]) -> Vec<u8> {
+    fn begin(user: &[u8], pass: &[u8], key: &[u8]) -> Vec<u8> {
         let mut v = std::vec![STEP_BEGIN, user.len() as u8];
         v.extend_from_slice(user);
-        v.extend_from_slice(&(pass.len() as u16).to_le_bytes());
-        v.extend_from_slice(pass);
+        for secret in [pass, key] {
+            v.extend_from_slice(&(secret.len() as u16).to_le_bytes());
+            v.extend_from_slice(secret);
+        }
         v
     }
 
     #[test]
     fn the_two_steps() {
-        assert_eq!(
-            step(&begin(b"ada", b"a pass phrase")),
-            Some(Step::Begin {
-                user: b"ada",
-                passphrase: b"a pass phrase"
-            })
-        );
-        assert_eq!(step(&begin(&[b'a'; 24], &[0xff; 256])).is_some(), true);
+        for (key, admin_key) in [
+            (&b""[..], None),
+            (b"k", Some(&b"k"[..])),
+            (&[0xff; 256], Some(&[0xff; 256])),
+        ] {
+            assert_eq!(
+                step(&begin(b"ada", b"a pass phrase", key)),
+                Some(Step::Begin {
+                    user: b"ada",
+                    passphrase: b"a pass phrase",
+                    admin_key,
+                })
+            );
+        }
+        assert!(step(&begin(&[b'a'; 24], &[0xff; 256], &[0xff; 256])).is_some());
         assert_eq!(step(&[STEP_COMMIT]), Some(Step::Commit));
     }
 
     #[test]
     fn what_is_no_step() {
-        let ok = begin(b"ada", b"a pass phrase");
-        for cut in 0..ok.len() {
-            assert_eq!(step(&ok[..cut]), None, "cut at {cut}");
+        for ok in [
+            begin(b"ada", b"a pass phrase", b""),
+            begin(b"ada", b"a pass phrase", b"a second key"),
+        ] {
+            assert!(step(&ok).is_some());
+            for cut in 0..ok.len() {
+                assert_eq!(step(&ok[..cut]), None, "cut at {cut}");
+            }
+            let mut more = ok.clone();
+            more.push(0);
+            assert_eq!(step(&more), None, "a byte too many");
         }
-        let mut more = ok.clone();
-        more.push(0);
-        assert_eq!(step(&more), None, "a byte too many");
         assert_eq!(step(&[STEP_COMMIT, 0]), None);
         assert_eq!(step(&[0]), None);
         assert_eq!(step(&[3]), None);
-        assert_eq!(step(&begin(b"ada", b"")), None, "no passphrase");
-        assert_eq!(step(&begin(b"ada", &[b'x'; 257])), None, "one too long");
-        assert_eq!(step(&begin(b"a/b", b"pass")), None, "a name that is none");
-        assert_eq!(step(&begin(&[b'a'; 25], b"pass")), None);
+        assert_eq!(step(&begin(b"ada", b"", b"")), None, "no passphrase");
+        assert_eq!(step(&begin(b"ada", b"", b"key")), None, "nor with a key");
+        assert_eq!(step(&begin(b"ada", &[b'x'; 257], b"")), None, "too long");
+        assert_eq!(step(&begin(b"ada", b"pass", &[b'x'; 257])), None, "too long");
+        assert_eq!(step(&begin(b"a/b", b"pass", b"")), None, "a name that is none");
+        assert_eq!(step(&begin(&[b'a'; 25], b"pass", b"")), None);
     }
 
     #[test]

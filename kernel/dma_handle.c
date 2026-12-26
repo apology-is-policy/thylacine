@@ -300,7 +300,7 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
                                           : (size_t)SKEIN_BLOCK_PAGES);
         unsigned order = order_for_pages(want);
 
-        struct page *pages = alloc_pages(order, KP_ZERO);
+        struct page *pages = alloc_pages_reclaiming(order, KP_ZERO);
 #ifdef KERNEL_TESTS
         if (pages && hw_create_fault_take_for_test(i ? HW_FAULT_OOM_LATER : HW_FAULT_OOM)) {
             free_pages(pages, order);

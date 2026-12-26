@@ -47,6 +47,7 @@
 #include <thylacine/visibility.h>
 #include <atomic_lse.h>   // t_atomic_fetch_add_relaxed_u32 (W1.5 LSE-patchable)
 
+#include "../arch/arm64/mmu.h"      // sched_leave_addrspace: the root that maps nothing
 #include "../arch/arm64/asid.h"     // RW-1 B-F1: asid_resolve (context-switch ASID pre-hook).
 #include "../arch/arm64/exception.h" // #214 F1: exception_sync_depth_reset_this_cpu at the switch
 #include "../arch/arm64/hwdebug.h"  // 8a-2b: hwdebug_switch_in (context-switch HW-breakpoint install).
@@ -1302,6 +1303,18 @@ void sched_activate_addrspace(struct Thread *t) {
     spin_unlock_irqrestore(NULL, s);
 }
 
+// With Proc.as NULL a switch composes no value for `t` and loads what the last one saved. So a
+// switch between that store and this load would bring `t` back on the old space's ASID, which a
+// rollover may have given to another space by then, and a speculative walk of the old tables
+// would fill the TLB in that space's name (I-31).
+void sched_leave_addrspace(struct Thread *t) {
+    if (!t || !t->proc || t->proc->as) extinction("sched_leave_addrspace: the Proc has a space");
+    if (!irqs_masked())                extinction("sched_leave_addrspace with interrupts on");
+    t->ctx.ttbr0 = (u64)mmu_kernel_ttbr0_pa();
+    __asm__ __volatile__("msr ttbr0_el1, %0\n\tisb" :: "r"(t->ctx.ttbr0) : "memory");
+    sched_record_space(NULL);
+}
+
 // The resume half of every switch, run on the CPU that switched, by the thread
 // it switched to, before anything else runs there: sched()'s tail, and
 // sched_finish_task_switch for the trampolines and thread_switch. IRQs are
@@ -2303,7 +2316,8 @@ static int sleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
                 // vfork parent would return with its child on its stack), and
                 // only the 9P client's waits set stop_unwinds (the reader's
                 // recv, the rpc sleep, the progress park, the self-pump's wait
-                // for a reply or room), none of which waits so.
+                // for a reply or room, a Tversion whose caller may not park),
+                // none of which waits so.
                 if (unwind == SLEEP_UNWIND_DEATH)
                     extinction("sleep_death_only: a stop-unwinding 9P wait");
                 t->stop_unwound = true;
@@ -2365,7 +2379,7 @@ static int sleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
         // 11b-9p finding #1: DATA/reply wins over a caught note (`!cond(arg)`).
         // A wake whose cond is now true (the reply demuxed, a frame is ready)
         // must return the data, not EINTR -- and abandoning a just-demuxed reply
-        // would LOSE its bytes (client_run's NOTEINTR path frees reply_buf). The
+        // would LOSE its bytes (client_run's NOTEINTR path flushes the op). The
         // guard is gated behind caught_ok so the 39 non-opted callers never pay
         // the extra cond() call. Death still wins regardless (checked above).
         // The claim goes LAST: it is taken only by a sleeper that then unwinds,
@@ -3119,6 +3133,8 @@ void sched_tick(void) {
         (void)sched_notify_idle_peer();
 }
 
+// Not inlined: tools/check-kernel-stack.py names it, for a system call that goes no further.
+__attribute__((noinline))
 void preempt_check_irq(void) {
     // Fast path: scheduler isn't initialized OR no preemption pending.
     // Every IRQ-return runs this; keep it cheap. P2-Cd: per-CPU flag.
@@ -3195,6 +3211,33 @@ void preempt_check_irq(void) {
 // the EL0 return.
 void sched_yield_if_asked(void) {
     if (need_resched_pending(smp_cpu_idx_self())) sched();
+}
+
+bool sched_loop_pause(size_t i) {
+    if (i % SCHED_LOOP_STRIDE != SCHED_LOOP_STRIDE - 1u) return false;
+    struct Thread *t = current_thread();
+    ASSERT_OR_DIE(!t || t->preempt_count == 0u, "sched_loop_pause under a spin lock");
+    sched_yield_if_asked();
+    return thread_die_pending(t);
+}
+
+void sched_loop_offer(size_t i) {
+    if (i % SCHED_LOOP_STRIDE != SCHED_LOOP_STRIDE - 1u) return;
+    struct Thread *t = current_thread();
+    if (t && t->in_syscall && t->preempt_count == 0u) sched_yield_if_asked();
+}
+
+struct sched_body sched_body_begin(void) {
+    struct Thread *t = current_thread();
+    const struct sched_body was = { irqs_masked(), t->in_syscall };
+    t->in_syscall = 1u;
+    irq_unmask_local();
+    return was;
+}
+
+void sched_body_end(struct sched_body was) {
+    if (was.masked) irq_mask_local();
+    current_thread()->in_syscall = was.marker;
 }
 
 // The thread-context twin, for a preempt hold that drops with IRQs on (the

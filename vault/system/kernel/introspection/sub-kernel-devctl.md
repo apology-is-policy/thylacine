@@ -109,7 +109,7 @@ exception to three rules of this Dev:
   the refusal comes from `devctl_open_errno`, which `spoor_open_errno` ([[sub-kernel-dev]])
   asks; it goes by the leaf and knows no cause for any other, so a leaf that begins to
   refuse opens has to name its own;
-- an open for writing by a holder of `CAP_POWER` is counted. The Spoor's `aux` is then a
+- an open for writing by a holder of `CAP_POWER` that no closing of the sessions ends is counted. The Spoor's `aux` is then a
   tag's address, and the last close, which knows it from a `/ctl/procs` snapshot by that
   address, uncounts it;
 - its `.poll` waits. Every other leaf is always ready, as a plain file is.
@@ -250,7 +250,8 @@ and the predicate's legs are checked on their own.
 counters are shown only to the principals at its two ends, to the system
 principal and to a hostowner. The counters are the ring byte counts, the
 server's frame count, the demux counters, the reader flag, the send waiters
-and the in-flight tags. Each moves once per message, and a pty-served terminal
+(those that read while they wait too: such a session has a reader and nothing in
+flight, and is not idle) and the in-flight tags. Each moves once per message, and a pty-served terminal
 carries a message per key. Everyone else reads `-`. The row itself stays
 readable to every reader but one running as none: peer pid, label, msize, a
 connection's two admission figures, mode and state.

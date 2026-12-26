@@ -11,11 +11,12 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
+use core::fmt::Write;
 use coreutils::stream::{self, Diff};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::File;
-use libthyla_rs::io::Read;
-use libthyla_rs::{eprintln, println};
+use libthyla_rs::io::{OutSink, Read};
+use libthyla_rs::eprintln;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
@@ -33,7 +34,7 @@ Examples:
 ";
 
 fn run(args: Args) -> i64 {
-    if let Some(rc) = coreutils::usage::help_if_requested(args, USAGE) {
+    if let Some(rc) = coreutils::usage::help_or(args, USAGE, 2) {
         return rc;
     }
 
@@ -64,8 +65,12 @@ fn run(args: Args) -> i64 {
     match stream::compare(|b| f1.read(b), |b| f2.read(b)) {
         Ok(Diff::Same) => 0,
         Ok(Diff::At { byte, line }) => {
-            println!("{} {} differ: byte {}, line {}", p1, p2, byte, line);
-            1
+            let mut out = OutSink::new();
+            let _ = writeln!(out, "{} {} differ: byte {}, line {}", p1, p2, byte, line);
+            match out.finish("cmp", 0) {
+                0 => 1,
+                _ => 2,
+            }
         }
         Ok(Diff::Eof(side)) => {
             eprintln!("cmp: EOF on {}", name(side));

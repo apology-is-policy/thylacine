@@ -4,7 +4,7 @@ type: moc
 title: "Kernel memory: the physical allocator stack"
 parent: moc-kernel
 created: 2026-08-01
-updated: 2026-09-23
+updated: 2026-12-26
 ---
 Where every kernel byte comes from, and what names a region once it
 exists. Four layers, and the slot table that sits between the object and
@@ -75,7 +75,7 @@ it.** That is what lets the gate be a single `if` — nothing downstream
 re-derives a permission.
 
 [[sub-kernel-mm-phys]] carries the user pool (B-1a'; physical since the
-round-1 close): RAM minus a TCB reserve, charged at `alloc_user_pages` and
+round-1 close): the RAM free before the first Proc minus a TCB reserve, charged at `alloc_user_pages` and
 returned at `free_pages`, reclaiming idle images' pages before it refuses
 (the round-2 close; [[sub-kernel-image]]), the machine-wide bound above every
 address space's cap -- which [[sub-kernel-addrspace]] keeps as the I-32 default and hard

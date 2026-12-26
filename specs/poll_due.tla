@@ -82,7 +82,7 @@ VARIABLES
     todo,     \* objects this pass has still to ask
     hooked,   \* [Objs -> BOOLEAN]
     flag,     \* [Objs -> BOOLEAN]: poll_waiter.ready
-    due,      \* [Objs -> time]: poll_waiter.due_ns
+    due,      \* [Objs -> time]: what it names; poll_park.due_ns is their first
     asked,    \* [Objs -> time]: when this pass sampled the object
     found,    \* this pass has seen something ready
     last,     \* this pass returns whatever it finds
@@ -171,11 +171,11 @@ Drop(o) ==
     /\ UNCHANGED <<now, flag, poller>>
 
 (***************************************************************************)
-(* The poll call (sys_poll_for_proc_spoors).                               *)
+(* The poll call (poll_run and its poll_pass).                             *)
 (***************************************************************************)
 
-\* poll_unhook_all, then `expired`: every hook comes off clear, with its due
-\* time. `last` is already set only by the buggy wake below.
+\* poll_sweep and slots_init, then `expired`: every hook comes off clear, with its
+\* due time. `last` is already set only by the buggy wake below.
 Begin ==
     /\ pc = "begin"
     /\ pc' = "scan"
@@ -211,7 +211,7 @@ Return(r) ==
 
 Named == {due[o] : o \in Objs} \ {0}
 
-\* poll_first_due, then the comparison with the call's deadline.
+\* The time the call's hooks share (struct poll_park), then the comparison with its deadline.
 ParkEnd ==
     LET first == IF Named = {} THEN 0
                  ELSE IF BUGGY_LAST_DUE THEN Max(Named) ELSE Min(Named)

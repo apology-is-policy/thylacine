@@ -28,6 +28,8 @@ code:
   - tools/interactive/ls-halcyon-session-dosbox.exp
   - tools/interactive/ls-halcyon-session-route.exp
   - tools/interactive/pci-net-load.exp
+  - tools/interactive/ls-clock-still.exp
+  - tools/qmp-pause.py
   - tools/interactive/pci-net-load-peer.py
   - tools/interactive/gfx_media.py
   - tools/interactive/gfx_shift.py
@@ -62,7 +64,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -115,6 +117,11 @@ syncs: the mode chip does not follow an application yet.
 A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
 reads the block as one pattern and arms nothing, so it waits out its time and returns,
 whatever arrived. `tools/check-expect-forms.py` refuses that form on every build.
+
+An unbound chord does nothing and says nothing, so a scenario that presses one blames the
+system for what cannot come. `tools/check-scenario-chords.py` reads the bound chords from
+[[sub-tapestryd]]'s default table on every build and refuses any other in a scenario, but for
+those a scenario's own config binds. It does not read a chord with a variable in it.
 
 `ls-nora-stopped-copy` needs the private-async kernel on the CI image and posts through
 `imperium post`. Its probe hosts a real Nora on a pts of its own against
@@ -528,6 +535,12 @@ image that a machine has open: it asks for an fcntl lock itself, since QEMU's lo
 server's do not see each other on Linux, and `qemu-img info` does not refuse on macOS. The lock lasts
 as long as the script or its server does, and is gone when the script returns. The library
 has the four steps for any scenario: `lc_pool`, `lc_disk`, `lc_cut_power` and `lc_start_says`.
+`THYLACINE_POOL_KEY` names another key than the build's, which a copy of the system's disk needs.
+
+All lanes read one `system.img` (`lc_system_disk`), since no machine can write to it. `ls-system-disk` gives the pool
+a file of the host owner's in a directory of the system's, takes it away again, and holds the disk's sum after three
+starts against the one before. `ls-system-disk-no` starts without that disk, without the pool, with a disk of zeros and
+with one of another build: each start has to say its line and end. It needs no login, so any image will do.
 
 `ls-lean-accounts` is for an image without the start's probes and skips on any other.
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default
@@ -538,6 +551,12 @@ refuses it for every scenario that does not name the need `noowner`, and refuses
 one that does. `ls-first-start` cuts the power, and saves a file before it, as `ls-corvus-kept` does.
 It also looks at the screen (`picture`): the serial line ends its lines itself, so a program that never
 set the console's mode reads right there and wrong on the screen.
+
+`ls-people` uses the image that is given away as its owner does: Halcyon on a display, Go, DOSBox-X,
+the power button, and the files after the next start. Such an image has no test mode, so Halcyon says
+nothing of its state on the serial line, and a tile's shell cannot write there. The scenario types on
+the machine's keyboard and has the shell tell by `nc` what it has, to a listener inside the
+scenario (`hear`). Expect serves that listener while it waits for the serial line.
 
 ## Performance
 

@@ -69,6 +69,14 @@
 //     the home still in its namespace. `leaver drop` lets the home go first and,
 //     once the session's leader is gone, reads from the console and says TOOK
 //     with whatever it was given: what somebody typed at the next login.
+//   * `debug-child unsynced <file>` (ls-power.exp, which switches the machine off
+//     under it) writes a line to the file, keeps it open, asks nobody to save it,
+//     and waits without running. It says WRITTEN once write() took the line, and
+//     REFUSED, with status 1, if it did not. Where the line is then depends on
+//     the mount: a home's server has it, and for a file of the system's the kernel
+//     holds it back until the close.
+//   * `debug-child stray <file>` starts the same in a session of its own, passes
+//     on what that one says, STRAY in the place of WRITTEN, and exits.
 //
 // debug-probe guarantees termination (it writes the flags + `start`, or `killgrp`
 // on any failure path), so both loops are deliberately unbounded -- the parent
@@ -85,8 +93,8 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use libthyla_rs::fs::File;
-use libthyla_rs::io::Write;
-use libthyla_rs::process::{Command, Stdio};
+use libthyla_rs::io::{Read, Write};
+use libthyla_rs::process::{pipe, Command, Stdio};
 use libthyla_rs::thread;
 use libthyla_rs::{t_chdir, t_exits, t_getpgid, t_getpid, t_getsid, t_read, t_setsid};
 use libthyla_rs::{t_tty_get_fg, t_unmount, t_write};
@@ -407,7 +415,9 @@ fn dirty(ptr: *mut u64) -> ! {
     spin(ptr);
 }
 
-// Leaver mode. MUST match ls-logout.exp.
+// Leaver mode MUST match ls-logout.exp, unsynced and stray modes ls-power.exp.
+const UNSYNCED_PAYLOAD: &[u8] = b"written and never synced\n";
+
 fn tell(text: &[u8]) {
     // SAFETY: SVC wrapper; `text` is a valid buffer.
     let _ = unsafe { t_write(1, text.as_ptr(), text.len()) };
@@ -466,6 +476,63 @@ fn leaver_child(drop_home: bool) -> ! {
     }
 }
 
+fn path_operand() -> &'static str {
+    let path = libthyla_rs::env::args().operands().nth(1);
+    path.and_then(|p| core::str::from_utf8(p).ok())
+        .unwrap_or("")
+}
+
+fn unsynced(mark: &[u8]) -> ! {
+    let taken = File::create(path_operand()).is_ok_and(|mut f| {
+        let ok = f.write_all(UNSYNCED_PAYLOAD).is_ok();
+        core::mem::forget(f); // the exit close owns the fd
+        ok
+    });
+    if !taken {
+        tell(b"REFUSED\n");
+        // SAFETY: `!`-returning SVC.
+        unsafe { t_exits(1) }
+    }
+    tell(mark);
+    loop {
+        let _ = libthyla_rs::time::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn stray() -> ! {
+    let null = || File::open("/dev/null").map(Stdio::File);
+    let told = (|| {
+        let (mut from, to) = pipe()?;
+        Command::new("/bin/debug-child")
+            .arg("stray-child")
+            .arg(path_operand())
+            .stdin(null()?)
+            .stdout(Stdio::File(to))
+            .stderr(null()?)
+            .spawn()?;
+        let mut text = [0u8; 32];
+        let n = from.read(&mut text)?;
+        tell(&text[..n]);
+        Ok::<bool, libthyla_rs::err::Error>(text.starts_with(b"STRAY"))
+    })();
+    if told.is_err() {
+        tell(b"REFUSED\n");
+    }
+    // SAFETY: `!`-returning SVC.
+    unsafe { t_exits(if told == Ok(true) { 0 } else { 1 }) }
+}
+
+// A child of stray's, because the leader of a job cannot leave its session.
+fn stray_child() -> ! {
+    // SAFETY: SVC wrapper.
+    if unsafe { t_setsid() } < 0 {
+        tell(b"NO SESSION\n");
+        // SAFETY: `!`-returning SVC.
+        unsafe { t_exits(1) }
+    }
+    unsynced(b"STRAY\n")
+}
+
 // NB: debug-child prints NOTHING to the console. It runs concurrently with
 // debug-probe on another CPU; any console write would interleave (byte-race)
 // with the probe's output and make the E2E report unreadable. Its liveness is
@@ -505,6 +572,15 @@ pub extern "C" fn rs_main() -> i64 {
     }
     if libthyla_rs::env::args().operands().next() == Some(&b"leaver-child"[..]) {
         leaver_child(libthyla_rs::env::args().operands().nth(1) == Some(&b"drop"[..]));
+    }
+    if libthyla_rs::env::args().operands().next() == Some(&b"unsynced"[..]) {
+        unsynced(b"WRITTEN\n");
+    }
+    if libthyla_rs::env::args().operands().next() == Some(&b"stray"[..]) {
+        stray();
+    }
+    if libthyla_rs::env::args().operands().next() == Some(&b"stray-child"[..]) {
+        stray_child();
     }
     if libthyla_rs::env::args().operands().next() == Some(&b"tick"[..]) {
         tick();

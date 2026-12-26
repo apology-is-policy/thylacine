@@ -571,7 +571,7 @@ void weft_binding_release(struct weft_binding *b) {
 }
 
 int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer) {
-    if (!wb || !closer) return -1;
+    if (!wb || !closer || !closer->as) return -1;     // dying: its mappings went with its space
     if (!weft_kind_maponly((int)wb->kind)) return -1; // RING keeps its lifetime
     // proc_alloc issues only positive pids, so the conversion is exact.
     if ((u32)closer->pid != wb->map_pid) return -1;   // not the mapping Proc
@@ -585,11 +585,11 @@ int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer) {
     // handle -- the weave's mapping).
     struct Vma *v = vma_lookup(closer, wb->guest_va);
     int rc = -1;
-    struct vma_gone gone = { 0 };
+    struct vma_dead gone = { 0 };
     if (v && v->burrow == wb->burrow && v->vaddr_start == wb->guest_va)
-        rc = burrow_unmap_gone_in(closer->as, wb->guest_va, (size_t)wb->ring_size, &gone);
+        rc = burrow_unmap_dead_in(closer->as, wb->guest_va, (size_t)wb->ring_size, &gone);
     spin_unlock(&closer->as->lock);
-    vma_gone_finish(&gone);
+    vma_dead_finish(&gone);
     return rc;
 }
 
@@ -662,7 +662,7 @@ void weft_reap_unregister(struct weft_binding *wb) {
 // Proc itself can hold it for a whole clone or insert walk, and the find would
 // wait that long with the global lock held and IRQs off. So the callback only
 // MATCHES the pid, gates ALIVE, and pins the space: a Proc on the table owns
-// its space (exec swaps q->as under gptl; proc_free drops it after the reap),
+// the space it names (exec swaps q->as under gptl, and an exit clears it),
 // so the pin is taken on a live descriptor, and it keeps the descriptor and its
 // page table alive once gptl drops. The sweep then takes the space's lock
 // IRQs-on and unmaps under that lock only -- the same envelope as the normal
@@ -743,7 +743,7 @@ static inline void weft_reap_test_window(void) {}
 // leaf locks, so it drops here.
 static struct Burrow *weft_reap_refill_in(struct AddrSpace *as, bool exempt,
                                           const struct Vma *v, u64 va, u32 len,
-                                          struct vma_gone *gone) {
+                                          struct vma_dead *gone) {
     u32 prot = v->prot & ~(u32)VMA_PROT_EXEC;
     u32 ceiling = vma_prot_max(v) & ~(u32)VMA_PROT_EXEC;
     struct Burrow *z = burrow_create_anon_lazy((size_t)len);
@@ -763,7 +763,7 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
     struct Burrow *drop[WEFT_REAP_MAX_DROP];
     struct retain_hold *paid[WEFT_REAP_MAX_DROP];
     struct AddrSpace *unpin[WEFT_REAP_MAX_DROP];
-    struct vma_gone gone = { 0 };
+    struct vma_dead gone = { 0 };
     int ndrop = 0;
     int nunpin = 0;
     int reclaimed = 0;
@@ -813,7 +813,7 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
         // then work IRQs-on under that space's lock alone, identity-guarded,
         // unless a death path's unlocked walk owns the list: a weave's stale
         // mapping is unmapped (the mapping ref + the shared-in budget drop
-        // inside burrow_unmap_gone_in), a GPU buffer's or a host-visible range's
+        // inside burrow_unmap_dead_in), a GPU buffer's or a host-visible range's
         // is refilled with the client's own zero pages (weft.h). Then strip
         // the registration pin (deferred unref -- the free path takes buddy
         // locks) and repoint wb->burrow under THIS lock, so the eventual
@@ -840,7 +840,7 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
                                                      wb->ring_size, &gone);
                         short_of_slab = refill == NULL;
                     } else {
-                        (void)burrow_unmap_gone_in(as, wb->guest_va, (size_t)wb->ring_size,
+                        (void)burrow_unmap_dead_in(as, wb->guest_va, (size_t)wb->ring_size,
                                                    &gone);
                     }
                 }
@@ -866,7 +866,7 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
     *more = *pp != NULL;
     spin_unlock(&g_weft_reap_lock);
 
-    vma_gone_finish(&gone);
+    vma_dead_finish(&gone);
     for (int i = 0; i < ndrop; i++) {
         if (drop[i]) burrow_unref(drop[i]);
         retain_hold_put(paid[i]);

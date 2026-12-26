@@ -22,7 +22,6 @@
 #define SYS_openat 0xFFFF
 #define hidden
 #define weak_alias(old, new)
-#define POUCH_SOCK_TAG 0x40000000
 #include "fs-under-test.h"
 #define NCALL 16
 static long nums[NCALL], args[NCALL][6];
@@ -30,7 +29,6 @@ static char paths[NCALL][POUCH_PATH_MAX + 8];
 static int calls, failures, checks, fstat_calls, fstat_errno, fstat_fd;
 static long r_open, r_create, r_flags;
 static unsigned fstat_mode;
-static void *pouch_sock_resolve(int fd) { (void)fd; return 0; }
 static void note_path(int i, long ptr, long len) {
  if (i < NCALL && len >= 0 && len < (long)sizeof paths[0]) { memcpy(paths[i], (const void *)ptr, (size_t)len); paths[i][len] = 0; }
 }

@@ -28,7 +28,7 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## October 1 spawn and foreground recheck
 
@@ -209,6 +209,14 @@ kernel still gates the actual exec on the `OEXEC` **X**-bit — so a script need
 both, and the shell adds no gate of its own. A spawn failure (bad `$path`, a
 kernel rejection) sets `$status = 127`, the bash convention.
 
+### What a redirect's file refuses last
+
+A server may refuse a file's last writes only at the file's last close, and only that close hears it. The command's own
+is the last as a rule, and a coreutil says so and fails. When the command has ended before `spawn` lets go of the shell's
+copy, the answer comes to the shell (`Child::lost`): `say_lost` prints `ut: write error: <cause>`, and a `$status` of 0
+becomes 1. A background job's loss is printed only. A script's commands write to the stdout that the script's `ut` holds
+until its end, so `ut` closes it itself then, with the same line and status (`shell/src/main.rs`).
+
 ### A here-document is a file, not a pipe
 
 `heredoc_file` puts the rendered text in a waterhole
@@ -313,6 +321,11 @@ reached the shell and not the job.
 is inert while `job_control` is `None`, so the console path is unchanged by the
 existence of the other one.
 
+`run_program(env, argv)` is the way in for words that nobody typed (`ut --run`,
+[[sub-utopia-interactive]]): straight to `exec_external`, so that a program gets the
+raw mode, the group of its own and the messages of a typed command, and a function
+or a built-in of the same name is not looked at.
+
 The stop-aware wait returns the kernel's packed `wait(2)` word, and
 `jobs::status_of_packed` turns a reaped one into `$status`: the exit code for
 an exit, **128 + the signal** for a death by note or fault (gcpark-b,
@@ -335,11 +348,17 @@ test; `pty-4.exp` requires 130 after `fg` + Ctrl-C, and 139 for
 `pouch-hello-fault` in a `let x = $(...)` and as a script's exit code (a
 failed command ends a script, which exits with that `$status`).
 
-**Who reads the terminal** (2026-12-25, PTY-DESIGN 4.2). Under job control the
-first element of a pipeline has the terminal as its input in the background too.
-One that reads it there is stopped by `tty:ttin`, so it takes nothing typed at the
-prompt. Until then it got an empty pipe, because nothing would have stopped it; the
-console path still does that.
+**Who reads the shell's input** (2026-12-25, UTOPIA-SHELL-DESIGN 10.5, PTY-DESIGN 4.2).
+`passes_input` is the one rule, for a command that names no input of its own and stands
+in front, behind (`&`) or in a substitution. Under job control one in front has the
+terminal, and so has one behind: it is stopped by `tty:ttin` when it reads, so it takes
+nothing typed at the prompt. In a script (`Env.script_input`, set by `ut` when it runs a file
+and its fd 0 is open) one in front and a substitution's first get the script's input, and one
+behind gets none, as in rc and sh. Everywhere else the input is a pipe that has ended, because
+the line editor reads fd 0. Until 2026-12-25 a script's commands got that too, and no
+script could be a filter. The table is `who_gets_the_shells_input` on the host; on the device
+`u-redir-test` runs four scripts behind a pipe and one without an input, which must fail, and
+`jc-probe`'s leg nested has a `head` and a `ut` in a script read the terminal.
 
 A stop is kept per element (`JobPid.stop`, the signal) and announced per job, once:
 `mark_stopped` notes the step from running to stopped, `take_notifications` says it,
@@ -578,14 +597,21 @@ argument, a missing file, a failed spawn — is not an error: it sets `$status`
 command that was not started also gets one line on the shell's stderr
 (`say_not_started`, vote M119), since it can say nothing itself: in front, behind
 (`&`), in a pipeline, in a command substitution, and when a redirect's target
-does not open (`not_run_line`, which shows a control character as `?`). An
+does not open (`not_run_line`, which shows a control character as `?`). The
+line gives the system's words for the reason (`> f: open failed: permission
+denied`), as a here-document without room, `source` and a refused `pipe()` do.
+`$errstr` after a refused start is the exception: it keeps the error's name
+(`spawn failed: NotFound`), which the manual gives to scripts. An
 *evaluator* error — non-numeric arithmetic, division by zero, an unimplemented
 form, recursion exhaustion — is an `Err` carrying a span.
 
 `Env::emit_err` is the shell's stderr, as `emit_line` is its stdout: fd 2 where the
-shell holds one, the UART otherwise. A script's own error and the trace go there too.
-Both went to the UART until 2026-12-22, so on a pts they came out on the machine's
-console and not on the user's terminal.
+shell holds one, the log otherwise. A script's own error and the trace go there too.
+Both went to the log until 2026-12-22, so on a pts they came out on the machine's
+console and not on the user's terminal. **What a terminal that is gone does not take
+is dropped, and not logged** (`say_or_log`): a job that outlives its closed tile goes
+on writing, the log is the machine's, and until 2026-12-25 the lines of such a job
+went there once the ring of its dead terminal was full.
 
 Depth exhaustion goes through the ordinary error channel, so a runaway
 recursion is a message and a prompt rather than a dead shell.

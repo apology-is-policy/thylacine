@@ -12,7 +12,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md", "docs/POUCH-DESIGN.md section 14"]
 created: 2026-08-02
-updated: 2026-08-04
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -35,8 +35,12 @@ drift without either side noticing.
 serves blocking read/write/fsync/fdatasync plus synchronous-completion
 `submit_*` stubs. `discard` and `resize` are `STM_ENOTSUPPORTED`.
 
-The `path` argument is **purely informational** — the slot is found by
-scanning MMIO, so joey passes `/dev/virtio-blk` as a label, not a lookup.
+The path names the disk: `/dev/virtio-blk/<slot>` is the one in that slot of
+the virtio-mmio bank, in decimal, and `/dev/virtio-blk` the one in the highest
+slot that has a disk. Any other path is refused. A bdev holds the one 4 KiB
+page of the bank that its slot is in (8 slots of 32) from open to close, and a
+claim is exclusive, so two daemons can each serve a disk in different pages.
+An open that fails writes one line with the slot and the reason.
 
 Six invariants are named in the file header (B-1 … B-6). The load-bearing
 ones: offsets are sector multiples or `STM_EINVAL` (B-1); at most one
@@ -48,19 +52,18 @@ descriptor and ring writes are visible to the device (B-5).
 ## Mechanism
 
 **Fixed user VAs, and why they are safe.** MMIO bank at `0x00500000` (4
-pages), ring DMA at `0x00600000` (1 page), data DMA at `0x00700000`
+pages, of which the claimed one is mapped), ring DMA at `0x00600000` (1 page), data DMA at `0x00700000`
 (1 MiB). These are hardcoded rather than allocated because the kernel's
 anonymous mapping allocator draws from `BURROW_VA_BASE` and never picks
 below `0x01000000` — so the low region is reservation-safe by construction.
 The mallocng heap, which requests anonymous mappings, cannot collide.
 
-**The slot scan runs HIGH-to-LOW, and the direction is load-bearing.** QEMU
-assigns virtio-mmio slots in *reverse* creation order, so the first
-`-device` on the command line lands at slot 31. `tools/run-vm.sh` lists the
-pool first, so `pool.img` is at 31 and `disk.img` at 30. This driver scans
-downward and picks the pool; the legacy probe binaries scan upward and pick
-the disk. Two devices, two scan directions, no coordination needed — see
-[[sub-substrate-machine]] for the board side of the same arrangement.
+**A slot that is not named is searched from the highest down**, a page at a
+time: each is claimed, looked at, and given back when it has no disk. The
+probe binaries search upward, so with one pool and one scratch disk each finds
+its own. That is not enough beside a second pool, where the search could end at
+the other daemon's disk, so joey names both slots there
+(`docs/SYSTEM-DISK-DESIGN.md` 4; [[sub-substrate-machine]] has the board side).
 
 **Three descriptors, and a fourth shape for FLUSH.** desc[0] is the request
 header (OUT), desc[1] the data buffer, desc[2] the status byte (device-
@@ -169,10 +172,10 @@ path is single-threaded, so the bottleneck is elsewhere.
 
 ## Seams
 
-[[seam-kobj-handle-release]] — there is no syscall to release an
-individual `KOBJ_MMIO`/`IRQ`/`DMA` handle, so `op_close` frees the struct
-and leaves kernel-side cleanup to process exit. Correct for a single-bdev
-daemon; a multi-bdev context would leak.
+[[seam-kobj-handle-release]] — closing a handle ends a `KOBJ_MMIO`/`IRQ`/`DMA`
+grant once its mapping is gone too. `op_close`, and an open that fails, reset
+the device first, since it writes into the DMA pages until then, and give the
+page, the interrupt and the two buffers back.
 
 ## Caveats
 

@@ -21,6 +21,7 @@ code:
   - usr/ports/dosbox-x/patches/0006-thylacine-dynrec-capjit.patch
   - usr/ports/dosbox-x/patches/0007-thylacine-cycle-telemetry.patch
   - usr/ports/dosbox-x/patches/0008-thylacine-system-config.patch
+  - usr/ports/dosbox-x/patches/0009-thylacine-no-retrowave.patch
   - usr/ports/dosbox-x/tombraider/dosbox-x.conf
 audit: hard
 guarded-by: [inv-i12]
@@ -30,7 +31,7 @@ hazards: []
 abis: []
 design: [docs/DOSBOX.md]
 created: 2026-09-17
-updated: 2026-10-08
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -52,6 +53,12 @@ game state belongs in the operator's home, not the read-only bundled master.
 links a static ET_EXEC using Pouch, libc++, SDL2 and zlib. The source extractor
 uses upstream Makefile source declarations with explicit disabled-feature
 exclusions. The port configuration selects the AArch64 dynrec backend.
+
+`hardware/RetroWaveLib` is not in the program: it drives a sound board on a serial
+port of the host and is the one part under the Affero GPL, on whose terms the whole
+program would have to be given away. The extractor leaves its files out and ends the
+build at any other source whose head names that licence. Patch 0009 takes out what
+names them: `oplemu`'s value for the board and its three settings.
 
 Patch 0006 acquires the process's own JIT clearance, then uses
 `thyla_jit_create` to obtain distinct writable and executable aliases. Upstream

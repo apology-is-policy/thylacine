@@ -39,14 +39,14 @@
 #   6. [Zoom] Super+F shows one tile; Super+F again shows them all.
 #   7. [RESET] the rail's RESET asks first (the dialog) and Enter resets.
 #   8. [Close] Super+Shift+Q over a running command (in the stack's second
-#      tile) asks; Close tile closes the
-#      tile, the compositor kills the terminal the command holds open after its
-#      2 s grace, and no live sleep remains (`ps | grep sleep | grep ALIVE`
-#      exits 1; the ended command stays a ZOMBIE row until joey reaps it after
-#      the session). The header's x refuses a pane's only tile. A job started
-#      in the background outlives its tile's close (the same check exits 0,
-#      before the close too: the control, and the positive twin of 8a's
-#      negative), and a shell with only a background job closes without asking.
+#      tile) asks; Close tile closes the tile, its terminal ends at once
+#      although the command has it open, and no live sleep remains
+#      (`ps | grep sleep | grep ALIVE` exits 1; the ended command stays a ZOMBIE
+#      row until joey reaps it after the session). The header's x refuses a
+#      pane's only tile. A job started in the background outlives its tile's
+#      close (the same check exits 0, before the close too: the control, and the
+#      positive twin of 8a's negative), and a shell with only a background job
+#      closes without asking.
 #   9. [Workspaces] Super+2 creates workspace 2 with an empty pane whose Open
 #      shell starts a shell; Super+Shift+1 moves that tile to workspace 1; Super+1
 #      returns and the empty workspace 2 vanishes; `halcyon workspace 3` switches
@@ -732,14 +732,13 @@ want {halcyond: menu [0-9]+ placed at [0-9]+ [0-9]+ \([0-9]+x[0-9]+\) for dialog
 capture close-dialog
 key "right"
 key "ret"
-# The running command holds the terminal open after the shell is killed, so
-# the compositor kills the terminal after its 2 s grace (the manual's words).
-# A hang-up inside the grace would mean nothing held it: not the chain the
-# manual describes.
+# The terminal ends the shell and then itself, although the running command has
+# its other side open: that end is the command's hangup (the manual's words). A
+# terminal that waited for the command would be killed after the 2 s grace.
 expect {
     -timeout 15
-    -re "halcyond: tile $N1 killed after the hangup grace" {}
-    -re "halcyond: tile $N1 hung up" { lc_fail "leaf $N1 hung up inside the grace: the running command did not hold its terminal" }
+    -re "halcyond: tile $N1 hung up" {}
+    -re "halcyond: tile $N1 killed after the hangup grace" { lc_fail "leaf $N1 was killed after the grace: its terminal waited for the running command" }
     -re {EXTINCTION:} { lc_extinction_fail "closing leaf $N1" }
     timeout { lc_fail "Close tile did not end leaf $N1 within 15 s" }
     eof { lc_fail "EOF closing leaf $N1" }
@@ -752,7 +751,7 @@ focused "after the close"
 drain
 cmd "ps | grep sleep | grep ALIVE"
 want {halcyond: status bar \d+ painted [^\r\n]*exit 1 notice "[^"]*" running false} "no live sleep outlives its closed tile" 15
-lc_pass "manual(8a): Super+Shift+Q over a running command asks first; Close tile closes the tile, the compositor kills the terminal the command held after the grace, and the command has ended"
+lc_pass "manual(8a): Super+Shift+Q over a running command asks first; Close tile closes the tile, its terminal ends at once although the command has it open, and the command has ended"
 
 # With the stacked tile closed the tour's pane holds one tile again: its x is refused.
 set th [header_of $T]
@@ -772,12 +771,12 @@ drain
 cmd "ps | grep sleep | grep ALIVE"
 want {halcyond: status bar \d+ painted [^\r\n]*exit 0 notice "[^"]*" running false} "control: the check finds the live background sleep" 15
 key "meta_l+shift+q"
-# The background job holds the terminal on its output, so the grace kill is
-# the expected end; either end closes the tile, and which one is recorded.
+# The background job has the terminal open on its output, and that holds nothing up.
 expect {
     -timeout 15
     -re {halcyond: menu [0-9]+ placed at [0-9]+ [0-9]+ \([0-9]+x[0-9]+\) for dialog close} { lc_fail "a background job alone made the close ask" }
-    -re "halcyond: tile $S (killed after the hangup grace|hung up)" { lc_step "leaf $S: $expect_out(1,string)" }
+    -re "halcyond: tile $S hung up" {}
+    -re "halcyond: tile $S killed after the hangup grace" { lc_fail "leaf $S was killed after the grace: its terminal waited for the background job" }
     -re {EXTINCTION:} { lc_extinction_fail "closing leaf $S" }
     timeout { lc_fail "Super+Shift+Q did not end leaf $S within 15 s" }
     eof { lc_fail "EOF closing leaf $S" }
@@ -1033,7 +1032,8 @@ lc_step "the restore built leaf $R3 ${rc}x$rr ($rcmd) beside leaf $W3"
 # restore builds there. Its tile must start with no Open shell pressed -- the
 # pane the restore leaves is one it asked for; the restore above, onto the
 # workspace the layout was saved from, is the control. The bar and the spawn
-# may be said in either order.
+# may be said in either order, so one pattern reads both: of two, the first would
+# throw the other's line away when both are there.
 drain
 type "halcyon workspace 4; halcyon layout restore manualtest\n"
 set r4_bar 0
@@ -1041,8 +1041,9 @@ set R4 ""
 set timeout 40
 while {!$r4_bar || $R4 eq ""} {
     expect {
-        -re {halcyond: status bar \d+ painted [^\r\n]*workspaces 1,3,4 active0 2} { set r4_bar 1 }
-        -re {halcyond: session tile leaf=([0-9]+) spawned pid=[0-9]+ } { set R4 $expect_out(1,string) }
+        -re {halcyond: (status bar \d+ painted [^\r\n]*workspaces 1,3,4 active0 2|session tile leaf=([0-9]+) spawned pid=[0-9]+ )} {
+            if {[string match "status bar*" $expect_out(1,string)]} { set r4_bar 1 } else { set R4 $expect_out(2,string) }
+        }
         -re {EXTINCTION:} { lc_extinction_fail "the restore onto workspace 4" }
         timeout { lc_fail "the restore onto workspace 4: bar $r4_bar, tile '$R4' (the restored pane left waiting?)" }
         eof { lc_fail "EOF during the restore onto workspace 4" }

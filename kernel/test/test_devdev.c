@@ -12,6 +12,7 @@
 
 #include <thylacine/cons.h>                  // #94-B: cons_test_termios + CONS_ICANON
 #include <thylacine/dev.h>
+#include <thylacine/errno.h>
 #include <thylacine/devsrv.h>               // H-4d: spoor_devclass never confers 't' on devsrv
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
@@ -228,7 +229,7 @@ void test_devdev_trivial_leaves(void) {
     struct Spoor *ful = walk_to("full");
     TEST_ASSERT(ful != NULL && devdev.open(ful, 0) != NULL, "open /dev/full");
     TEST_EXPECT_EQ(devdev.read(ful, buf, 8, 0), (long)8, "/dev/full reads 8");
-    TEST_EXPECT_EQ(devdev.write(ful, "x", 1, 0), (long)-1, "/dev/full write fails");
+    TEST_EXPECT_EQ(devdev.write(ful, "x", 1, 0), (long)-T_E_NOSPC, "/dev/full write says no space");
     devdev.close(ful); spoor_unref(ful);
 
     // /dev/random: CSPRNG (two reads differ); write consumed.

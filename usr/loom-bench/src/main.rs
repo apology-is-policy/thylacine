@@ -36,7 +36,7 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use libthyla_rs::loom::{RegisteredBuffer, Ring, Sqe, ENTER_GETEVENTS};
 use libthyla_rs::{
-    t_exits, t_fsync, t_putstr, t_puts, t_walk_create, t_walk_open, t_write, T_ORDWR,
+    io, println, t_exits, t_fsync, t_walk_create, t_walk_open, t_write, T_ORDWR,
     T_WALK_OPEN_FROM_ROOT,
 };
 
@@ -49,7 +49,7 @@ const WARMUP: u32 = 4;
 const TMP_NAME: &[u8] = b"loom-bench-tmp";
 
 fn fail(msg: &str) -> ! {
-    t_putstr(msg);
+    io::err(msg.as_bytes());
     unsafe { t_exits(1) }
 }
 
@@ -79,25 +79,6 @@ fn ticks_to_ns(ticks: u64, freq: u64) -> u64 {
         0
     } else {
         ticks.saturating_mul(1_000_000_000) / freq
-    }
-}
-
-// Print a u64 decimal (no alloc; a fixed stack buffer).
-fn put_u64(v: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = 20usize;
-    let mut n = v;
-    if n == 0 {
-        i -= 1;
-        buf[i] = b'0';
-    }
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    unsafe {
-        let _ = t_puts(buf[i..].as_ptr(), 20 - i);
     }
 }
 
@@ -148,7 +129,7 @@ fn loom_fsync_batch(ring: &Ring, n: u32) -> bool {
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    t_putstr("loom-bench: starting (Loom-6d-3 trap-amortization)\n");
+    println!("loom-bench: starting (Loom-6d-3 trap-amortization)");
     let freq = read_cntfrq();
 
     let temp = {
@@ -298,30 +279,18 @@ pub extern "C" fn rs_main() -> i64 {
     // Report. speedup x10 (one decimal) of serial vs batched per-op.
     let speedup_x10 = if batch_per_op == 0 { 0 } else { serial_per_op * 10 / batch_per_op };
 
-    t_putstr("loom-bench: NOP trap-amortization (n=");
-    put_u64(N_NOP as u64);
-    t_putstr(") syscall-per-op=");
-    put_u64(nop_indiv_per_op);
-    t_putstr(" ns, loom-batched=");
-    put_u64(nop_batch_per_op);
-    t_putstr(" ns (speedup x10=");
-    put_u64(nop_speedup_x10);
-    t_putstr(")\n");
-
-    t_putstr("loom-bench: FSYNC per-op syscall-per-op=");
-    put_u64(serial_per_op);
-    t_putstr(" ns, loom-batched=");
-    put_u64(batch_per_op);
-    t_putstr(" ns (n=");
-    put_u64(N_FSYNC as u64);
-    t_putstr(", speedup x10=");
-    put_u64(speedup_x10);
-    t_putstr(")\n");
-
-    t_putstr("loom-bench: present-proxy WRITE round-trip = ");
-    put_u64(present_ns);
-    t_putstr(" ns\n");
-
-    t_putstr("loom-bench: PASS\n");
+    println!(
+        "loom-bench: NOP trap-amortization (n={}) syscall-per-op={} ns, loom-batched={} ns (speedup x10={})",
+        N_NOP, nop_indiv_per_op, nop_batch_per_op, nop_speedup_x10
+    );
+    println!(
+        "loom-bench: FSYNC per-op syscall-per-op={} ns, loom-batched={} ns (n={}, speedup x10={})",
+        serial_per_op, batch_per_op, N_FSYNC, speedup_x10
+    );
+    println!(
+        "loom-bench: present-proxy WRITE round-trip = {} ns",
+        present_ns
+    );
+    println!("loom-bench: PASS");
     0
 }

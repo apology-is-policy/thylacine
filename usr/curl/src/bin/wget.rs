@@ -13,6 +13,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use core::fmt::Write as _;
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
@@ -20,8 +21,8 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use curl::{fetch, selftest, split_response, status_line, url_basename};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::File;
-use libthyla_rs::io::{self, Write};
-use libthyla_rs::{eprintln, println};
+use libthyla_rs::eprintln;
+use libthyla_rs::io::{OutSink, Write};
 
 const USAGE: &str = "\
 usage: wget [-q] [-O FILE] URL
@@ -61,8 +62,9 @@ fn run(args: Args) -> i64 {
         match a {
             "--selftest" => return run_selftest(),
             "-h" | "--help" => {
-                println!("{}", USAGE);
-                return 0;
+                let mut out = OutSink::new();
+                let _ = writeln!(out, "{}", USAGE);
+                return out.finish("wget", 0);
             }
             "-q" | "--quiet" => quiet = true,
             "-O" | "--output-document" => {
@@ -100,9 +102,10 @@ fn download(raw: &str, out: Option<&str>, quiet: bool) -> i64 {
     // URL's last path segment.
     let target: String = match out {
         Some("-") => {
-            let mut so = io::stdout();
-            let _ = so.write_all(body);
-            if !quiet {
+            let mut so = OutSink::new();
+            so.put(body);
+            let taken = !so.failed();
+            if taken && !quiet {
                 eprintln!(
                     "wget: {} ({} bytes, {})",
                     raw,
@@ -110,7 +113,7 @@ fn download(raw: &str, out: Option<&str>, quiet: bool) -> i64 {
                     status_line(head)
                 );
             }
-            return 0;
+            return so.finish("wget", 0);
         }
         Some(f) => String::from(f),
         None => url_basename(raw),
@@ -139,11 +142,13 @@ fn download(raw: &str, out: Option<&str>, quiet: bool) -> i64 {
 fn run_selftest() -> i64 {
     match selftest() {
         Ok(n) => {
-            println!(
+            let mut out = OutSink::new();
+            let _ = writeln!(
+                out,
                 "wget: SELFTEST OK ({} URL cases, basename, request build, response split)",
                 n
             );
-            0
+            out.finish("wget", 0)
         }
         Err(e) => {
             eprintln!("wget: SELFTEST FAILED: {}", e);

@@ -34,7 +34,7 @@ use libthyla_rs::fs::{self, File};
 use libthyla_rs::io::{slurp_capped, Write};
 use libthyla_rs::poll::PollTimeout;
 use libthyla_rs::process::{Command, Stdio};
-use libthyla_rs::t_putstr;
+use libthyla_rs::{eprintln, t_putstr};
 use libthyla_rs::time::Instant;
 
 use kaua::event::Event;
@@ -98,7 +98,7 @@ pub extern "C" fn rs_main() -> i64 {
     let there = match filename.as_deref().map(load) {
         Some(Ok(c)) => c,
         Some(Err(e)) => {
-            t_putstr(&format!("nora: {}: {}\n", filename.as_deref().unwrap_or(""), e));
+            eprintln!("nora: {}: {}", filename.as_deref().unwrap_or(""), e);
             return 1;
         }
         None => None,
@@ -122,7 +122,7 @@ pub extern "C" fn rs_main() -> i64 {
     let mut term = match Terminal::enter(Rect::new(0, 0, cols, rows)) {
         Ok(t) => t,
         Err(_) => {
-            t_putstr("nora: cannot acquire the console screen\n");
+            eprintln!("nora: cannot acquire the console screen");
             return 1;
         }
     };
@@ -205,8 +205,11 @@ pub extern "C" fn rs_main() -> i64 {
     }
     // Explicit restore (Drop also runs it; both are idempotent).
     let _ = term.leave();
+    // To whoever has the standard error; the log has it when that is the terminal that is gone.
     for line in &kept {
-        t_putstr(line);
+        if libthyla_rs::io::stderr().write_all(line.as_bytes()).is_err() {
+            t_putstr(line);
+        }
     }
     code as i64
 }

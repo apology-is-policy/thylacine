@@ -5,9 +5,9 @@ title: "pressure.tla"
 models: [sub-kernel-accounts]
 pins: [inv-i9]
 cfgs:
-  - "pressure.cfg -- clean: two chargers, four moves, below CRITICAL; TypeOk + NothingMissed + Rested (not run yet)"
-  - "pressure_beside.cfg -- clean: two chargers, two moves with a refusal, a look by another; the same three (not run yet)"
-  - "pressure_levels.cfg -- clean: one charger, three moves with a refusal, all three levels, a look by another; the same three (not run yet)"
+  - "pressure.cfg -- clean: two chargers, four moves, below CRITICAL; TypeOk + NothingMissed + Rested (3393219 distinct states)"
+  - "pressure_beside.cfg -- clean: two chargers, two moves with a refusal, a look by another; the same three (2154388)"
+  - "pressure_levels.cfg -- clean: one charger, three moves with a refusal, all three levels, a look by another; the same three (3798612)"
   - "pressure_reached.cfg -- red on purpose: everything comes to rest at CRITICAL after a refusal (Reached fails)"
   - "pressure_one_look_buggy.cfg -- no second look at the count once the thresholds are up (NothingMissed counterexample)"
   - "pressure_clears_late_buggy.cfg -- the teller clears after its walk (NothingMissed counterexample)"
@@ -18,7 +18,7 @@ cfgs:
   - "pressure_no_due_buggy.cfg -- a poll that is too early for news names no time (NothingMissed counterexample)"
 gate: "any change to how a level is judged or told, to the order of the count and the thresholds, or to the teller -- specs/check-pressure.sh"
 created: 2026-12-25
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Abstraction
 

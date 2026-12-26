@@ -15,9 +15,9 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="pressure:-
-pressure_beside:-
-pressure_levels:-"
+CLEAN="pressure:3393219
+pressure_beside:2154388
+pressure_levels:3798612"
 
 # red: cfg, invariant that must be the one reported ("~Name" = a temporal
 # property, which TLC reports in its own words)

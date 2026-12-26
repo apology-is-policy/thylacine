@@ -13,7 +13,7 @@
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::io;
+use libthyla_rs::io::OutSink;
 
 const USAGE: &str = "\
 usage: clear
@@ -31,6 +31,7 @@ fn run(args: Args) -> i64 {
     if let Some(rc) = coreutils::usage::help_if_requested(args, USAGE) {
         return rc;
     }
-    io::out(b"\x1b[H\x1b[2J\x1b[3J");
-    0
+    let mut out = OutSink::new();
+    out.put(b"\x1b[H\x1b[2J\x1b[3J");
+    out.finish("clear", 0)
 }

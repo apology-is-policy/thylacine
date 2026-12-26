@@ -15,7 +15,13 @@
 
 #include <thylacine/9p_session.h>
 #include <thylacine/9p_wire.h>
+#include <thylacine/image.h>   // image_cache_evict_idle_for_test
+#include <thylacine/larder.h>
+#include <thylacine/memaccount.h>
+#include <thylacine/page.h>
 #include <thylacine/types.h>
+
+#include "../../mm/phys.h"
 
 // 4 KiB scratch buffer.
 static u8 g_buf[4096];
@@ -419,7 +425,7 @@ void test_9p_session_walk_round_trip(void) {
     TEST_ASSERT(p9_session_fid_bound(&s, nf), "new_fid bound after Rwalk");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TWALK, "result kind = TWALK");
     TEST_EXPECT_EQ((u64)r.nwqid, (u64)1, "Rwalk nwqid round-trip");
-    TEST_EXPECT_EQ(r.qids[0].path, (u64)200, "Rwalk qid[0].path round-trip");
+    TEST_EXPECT_EQ(r.body.qids[0].path, (u64)200, "Rwalk qid[0].path round-trip");
 }
 
 // RW-4 round-2 R-B-F1: a LOCAL fid-table-full condition must NOT latch the shared
@@ -657,48 +663,6 @@ void test_9p_session_flushed_reply_honoured_for_waiting_owner(void) {
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFLUSH, ft, NULL, 0);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rflush");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "all reclaimed");
-
-    p9_session_destroy(&s);
-}
-
-// A flush that never reached the wire, for an owner that still waits: the
-// retract frees the flush's tag and leaves the op LIVE -- unlike rollback's
-// abandon, it still guards its fid -- and its reply completes it.
-void test_9p_session_flush_retract_restores_live_op(void) {
-    struct p9_session s;
-    TEST_EXPECT_EQ(drive_session_open(&s, /*root_fid=*/0), 0, "drive_session_open");
-    u32 sz; u8 ty;
-    u16 t;
-    struct p9_dispatch_result r;
-
-    u32 nf = P9_NOFID;
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "send_walk(0->new)");
-    p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
-    int rlen = synth_rwalk_single(g_buf, sizeof(g_buf), t, P9_QTFILE, 1, 205);
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "the walked fid bound");
-
-    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), nf, 0);
-    TEST_ASSERT(len > 0, "send_fsync(walked fid)");
-    p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
-    p9_session_flush_retract(&s, t);
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1, "no-op before any flush");
-    len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t);
-    TEST_ASSERT(len > 0, "send_flush(fsync)");
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)2, "op + flush staged");
-
-    p9_session_flush_retract(&s, t);
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1, "the flush's tag is freed");
-    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true) < 0,
-                "the op is live again: a clunk of its fid is refused");
-
-    rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFSYNC, t, NULL, 0);
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0,
-                   "its reply completes it");
-    TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TFSYNC, "as the fsync");
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "and frees its tag");
-    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true) > 0,
-                "then the clunk builds");
 
     p9_session_destroy(&s);
 }
@@ -1308,6 +1272,20 @@ static int synth_rfsync(u8 *out, size_t cap, u16 tag) {
     return synth_rmsg(out, cap, P9_RFSYNC, tag, NULL, 0);
 }
 
+// A result is a reader's local: before a reply is parsed into it, whatever that kernel
+// stack held is there. `at` is a record's padding, which no field's write reaches, and a
+// ring hands the record to user memory whole (LOOM_OP_GETATTR, LOOM_OP_STATFS).
+static void soil_result(struct p9_dispatch_result *r) {
+    for (size_t i = 0; i < sizeof(*r); i++) ((u8 *)r)[i] = 0xA5u;
+}
+
+static bool gap_is_clear(const void *record, size_t at, size_t end) {
+    if (at >= end) return false;             // the record has no padding there any more
+    for (; at < end; at++)
+        if (((const u8 *)record)[at] != 0) return false;
+    return true;
+}
+
 void test_9p_session_getattr_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, /*root_fid=*/0);
@@ -1323,13 +1301,21 @@ void test_9p_session_getattr_round_trip(void) {
 
     len = synth_rgetattr(g_buf, sizeof(g_buf), tag);
     struct p9_dispatch_result r;
+    soil_result(&r);
     int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
     TEST_EXPECT_EQ(rc, 0,                                "dispatch Rgetattr ok");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TGETATTR,        "result kind = TGETATTR");
-    TEST_EXPECT_EQ(r.attr.valid, (u64)P9_GETATTR_BASIC,  "Rgetattr valid round-trip");
-    TEST_EXPECT_EQ(r.attr.qid.path, (u64)808,            "Rgetattr qid.path");
-    TEST_EXPECT_EQ((u64)r.attr.mode, (u64)0644,          "Rgetattr mode");
-    TEST_EXPECT_EQ(r.attr.size, (u64)999,                "Rgetattr size");
+    TEST_EXPECT_EQ(r.body.attr.valid, (u64)P9_GETATTR_BASIC,  "Rgetattr valid round-trip");
+    TEST_EXPECT_EQ(r.body.attr.qid.path, (u64)808,            "Rgetattr qid.path");
+    TEST_EXPECT_EQ((u64)r.body.attr.mode, (u64)0644,          "Rgetattr mode");
+    TEST_EXPECT_EQ(r.body.attr.size, (u64)999,                "Rgetattr size");
+    size_t qid = __builtin_offsetof(struct p9_attr, qid);
+    TEST_ASSERT(gap_is_clear(&r.body.attr, qid + __builtin_offsetof(struct p9_qid, type) + 1u,
+                             qid + __builtin_offsetof(struct p9_qid, version)),
+        "nothing of the stack is left behind the qid's type");
+    TEST_ASSERT(gap_is_clear(&r.body.attr, __builtin_offsetof(struct p9_attr, gid) + sizeof(u32),
+                             __builtin_offsetof(struct p9_attr, nlink)),
+        "nothing of the stack is left behind the gid");
 }
 
 void test_9p_session_setattr_round_trip(void) {
@@ -1415,13 +1401,17 @@ void test_9p_session_statfs_round_trip(void) {
 
     len = synth_rstatfs(g_buf, sizeof(g_buf), tag);
     struct p9_dispatch_result r;
+    soil_result(&r);
     int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
     TEST_EXPECT_EQ(rc, 0,                                "dispatch Rstatfs ok");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TSTATFS,         "result kind = TSTATFS");
-    TEST_EXPECT_EQ((u64)r.statfs.type, (u64)0x53544D31u, "statfs.type round-trip");
-    TEST_EXPECT_EQ((u64)r.statfs.bsize, (u64)4096,       "statfs.bsize");
-    TEST_EXPECT_EQ(r.statfs.blocks, (u64)1000,           "statfs.blocks");
-    TEST_EXPECT_EQ(r.statfs.fsid, (u64)0xCAFE,           "statfs.fsid");
+    TEST_EXPECT_EQ((u64)r.body.statfs.type, (u64)0x53544D31u, "statfs.type round-trip");
+    TEST_EXPECT_EQ((u64)r.body.statfs.bsize, (u64)4096,       "statfs.bsize");
+    TEST_EXPECT_EQ(r.body.statfs.blocks, (u64)1000,           "statfs.blocks");
+    TEST_EXPECT_EQ(r.body.statfs.fsid, (u64)0xCAFE,           "statfs.fsid");
+    TEST_ASSERT(gap_is_clear(&r.body.statfs, __builtin_offsetof(struct p9_statfs, namelen) + sizeof(u32),
+                             sizeof(struct p9_statfs)),
+        "nothing of the stack is left behind the last field");
 }
 
 // Weft-6a-1: send_weft (read-shaped) -> dispatch Rweft -> the share_id +
@@ -1977,35 +1967,35 @@ void test_9p_session_late_reply_does_not_free_awaiting_flush(void) {
     p9_session_destroy(&s);
 }
 
-// #52: a never-sent op's tag is reclaimed by abort_unsent and the freed slot
+// #52: a never-sent op's tag is reclaimed by retract_unsent and the freed slot
 // completes a fresh op end-to-end. Also pins the fail-soft guards: an
 // inactive tag and an awaiting_flush victim are both left untouched.
-void test_9p_session_abort_unsent_reclaims_tag(void) {
+void test_9p_session_retract_unsent_reclaims_tag(void) {
     struct p9_session s;
     TEST_EXPECT_EQ(drive_session_open(&s, /*root_fid=*/0), 0, "drive_session_open");
 
-    // Mark an op (the frame is built but -- per the #52 scenario -- never
-    // pushed to the wire: reply-buffer OOM / self-dying / spill-OOM).
+    // Mark an op whose frame is built and never pushed to the wire, as an async
+    // submit's that the ring has no room for.
     int len = p9_session_send_getattr(&s, g_buf, sizeof(g_buf), 0, P9_GETATTR_BASIC);
     TEST_ASSERT(len > 0, "send_getattr ok");
     u32 sz; u8 ty; u16 t;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1, "1 inflight (marked)");
 
-    // Never-sent abort reclaims the slot immediately (I-10-safe: the server
+    // The retract reclaims the slot immediately (I-10-safe: the server
     // never saw the tag).
-    p9_session_abort_unsent(&s, t);
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "abort_unsent reclaimed");
+    TEST_EXPECT_EQ(p9_session_retract_unsent(&s, t), 0, "taken back");
+    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "the tag is reclaimed");
 
     // Idempotent / fail-soft on the now-inactive tag.
-    p9_session_abort_unsent(&s, t);
+    TEST_EXPECT_EQ(p9_session_retract_unsent(&s, t), -1, "nothing there to take back");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "no-op on inactive tag");
 
     // The reclaimed tag completes a fresh op end-to-end (reuse proof).
     u32 nf = P9_NOFID;
     len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), /*src=*/0, true, &nf,
                                 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "post-abort walk ok");
+    TEST_ASSERT(len > 0, "post-retract walk ok");
     u32 sz2; u8 ty2; u16 wt;
     p9_peek_header(g_buf, (size_t)len, &sz2, &ty2, &wt);
     int wlen = synth_rwalk_single(g_buf, sizeof(g_buf), wt, P9_QTDIR, 1, 7);
@@ -2016,16 +2006,16 @@ void test_9p_session_abort_unsent_reclaims_tag(void) {
     TEST_ASSERT(p9_session_fid_bound(&s, nf), "reused-tag walk bound its fid");
 
     // Fail-soft: an AWAITING_FLUSH victim is owned by the flush protocol --
-    // abort_unsent must leave it reserved.
+    // retract_unsent must leave it reserved.
     len = p9_session_send_getattr(&s, g_buf, sizeof(g_buf), 0, P9_GETATTR_BASIC);
     TEST_ASSERT(len > 0, "send_getattr 2 ok");
     u16 t2; p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t2);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t2);
     TEST_ASSERT(len > 0, "send_flush ok");
     u64 before = (u64)p9_session_inflight(&s);
-    p9_session_abort_unsent(&s, t2);
+    TEST_EXPECT_EQ(p9_session_retract_unsent(&s, t2), -1, "refused");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), before,
-                   "awaiting_flush victim untouched by abort_unsent");
+                   "awaiting_flush victim untouched by retract_unsent");
 
     p9_session_destroy(&s);
 }
@@ -2113,17 +2103,17 @@ void test_9p_session_flush_rollback_restores_victim(void) {
                    "abandoned victim's late reply consumed");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0,
                    "all tags reclaimed (abandoned bit does not block reclaim)");
-    // abort_unsent must NOT touch an abandoned (sent) tag: park + roll back
-    // another victim, then abort_unsent it -- the slot must survive.
+    // retract_unsent must NOT touch an abandoned (sent) tag: park + roll back
+    // another victim, then retract it -- the slot must survive.
     len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), 0, 0);
     TEST_ASSERT(len > 0, "send_fsync 3");
     u16 vt3; p9_peek_header(g_buf, (size_t)len, &szw, &tyw, &vt3);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), vt3);
     TEST_ASSERT(len > 0, "send_flush 3");
     p9_session_flush_rollback(&s, vt3);
-    p9_session_abort_unsent(&s, vt3);
+    TEST_EXPECT_EQ(p9_session_retract_unsent(&s, vt3), -1, "refused");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1,
-                   "abort_unsent refuses an abandoned (sent) tag");
+                   "an abandoned (sent) tag stays");
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFSYNC, vt3, NULL, 0);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0,
                    "victim 3 drained");
@@ -2172,10 +2162,10 @@ static u32 fill_op_share(struct p9_session *s, u32 n, u16 *first) {
 }
 
 // ARCH 21.11 parts 1 and 2: with the op share full an op finds no tag, but a
-// Tflush still does -- on a chunk the table grows for it -- and its Rflush
-// frees both tags. One variable away, a table that cannot grow past the share
-// (tag_limit at the share: a failed chunk allocation) leaves the Tflush none,
-// the flush-less abandon the headroom exists to prevent.
+// Tflush still does -- the table grew before ops held half of it -- and its
+// Rflush frees both tags. One variable away, a table capped at the share
+// (tag_limit, as a reservation caps it) leaves the Tflush none, the flush-less
+// abandon the headroom exists to prevent.
 void test_9p_session_flush_headroom_grows_table(void) {
     const u32 share = P9_TAG_CHUNK;
     static struct p9_session s;      // two would nearly fill a thread stack
@@ -2208,12 +2198,267 @@ void test_9p_session_flush_headroom_grows_table(void) {
     TEST_EXPECT_EQ((u64)held, (u64)share, "the op share filled");
     TEST_ASSERT(op_refused && no_op_tag, "an op finds no tag");
     TEST_ASSERT(flen > 0, "a Tflush finds one");
-    TEST_EXPECT_EQ((u64)ft, (u64)share, "on the first tag of a grown chunk");
+    TEST_EXPECT_EQ((u64)ft, (u64)share, "on the first tag past the ops' own");
     TEST_EXPECT_EQ((u64)chunks, 2ull, "the table grew one chunk");
     TEST_EXPECT_EQ(drc, 0, "the Rflush dispatches");
     TEST_EXPECT_EQ(after, (u64)(share - 1), "and frees the flush and its victim");
     TEST_EXPECT_EQ((u64)cheld, (u64)share, "control: the share filled");
     TEST_ASSERT(cflen < 0, "control: capped at the share, the Tflush finds no tag");
+}
+
+// What the tables of a session with a user at one end grow by comes out of the user pool, and
+// goes back with the session; the system's costs the pool nothing. Six fid chunks share a page.
+void test_9p_session_tables_are_paid_for(void) {
+    enum { TAGS = 3 * P9_TAG_CHUNK, FIDS = 9 * P9_FID_CHUNK };
+    const u32 per_page = (u32)(PAGE_SIZE / sizeof(struct p9_fid_chunk));
+    static struct p9_session s;
+    u32 paid[2], left[2], filled[2];
+    int grown[2];
+    (void)image_cache_evict_idle_for_test();
+    for (u32 k = 0; k < 2; k++) {
+        TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+        if (k == 0) p9_session_use_pool(&s, NULL, NULL, 0);
+        u32 was   = capacity_pool_charged();
+        grown[k]  = p9_session_reserve_tags(&s, TAGS) | p9_session_reserve_fids(&s, FIDS);
+        filled[k] = (u32)p9_session_fill_fids_for_test(&s, FIDS);
+        paid[k]   = capacity_pool_charged() - was;
+        p9_session_destroy(&s);
+        left[k]   = capacity_pool_charged() - was;
+    }
+    TEST_ASSERT(per_page > 1u && per_page < 8u, "premise: nine chunks take two pages");
+    TEST_ASSERT(grown[0] == 0 && grown[1] == 0, "both grow");
+    TEST_ASSERT(filled[0] == FIDS && filled[1] == FIDS, "and every fid has a slot of its own");
+    // The tags' directory is two pages and each chunk one; the fids' directory is one.
+    TEST_EXPECT_EQ(paid[0], 2u + 2u + 1u + 2u, "a user's session: so many pages of the pool");
+    TEST_EXPECT_EQ(left[0], 0u, "and all go back");
+    TEST_EXPECT_EQ(paid[1], 0u, "control: the system's takes none of them");
+}
+
+// The shares hold in a table that memory does not let grow (ARCH 21.11 part 2). In a full
+// pool, async ops take a quarter of the first chunk and sync ops fill up to half; then neither
+// kind has room, and yet every op's Tflush still finds a tag. Control: with memory both do.
+void test_9p_session_shares_follow_the_table(void) {
+    enum { HALF = P9_TAG_CHUNK / 2, QUARTER = P9_TAG_CHUNK / 4 };
+    static struct p9_session s;
+    static u16 tag[HALF];
+    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+    p9_session_use_pool(&s, NULL, NULL, 0);
+    (void)image_cache_evict_idle_for_test();
+    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    u32 ops = 0, async = 0, flushes = 0;
+    for (u32 i = 0; i < P9_TAG_CHUNK; i++) {
+        bool a = p9_session_async_room(&s, P9_GROW_RECLAIM);
+        u16 t = P9_NOTAG;
+        if (fill_op_share(&s, 1, &t) == 0) break;
+        if (a) { p9_session_mark_async(&s, t, true); async++; }
+        if (ops < HALF) tag[ops] = t;
+        ops++;
+    }
+    bool no_room = !p9_session_has_free_tag(&s) && !p9_session_async_room(&s, P9_GROW_RECLAIM);
+    for (u32 i = 0; i < ops && i < HALF; i++)
+        if (p9_session_send_flush(&s, g_buf, sizeof(g_buf), tag[i]) > 0) flushes++;
+    u32 chunks = s.n_chunks;
+    capacity_pool_unpark_for_test(park);
+    bool sync_room  = p9_session_has_free_tag(&s);
+    bool async_room = p9_session_async_room(&s, P9_GROW_RECLAIM);
+    p9_session_destroy(&s);
+    TEST_EXPECT_EQ(async, (u32)QUARTER, "async ops hold at most a quarter of the tags there are");
+    TEST_EXPECT_EQ(ops, (u32)HALF, "and ops of both kinds half");
+    TEST_ASSERT(no_room, "then there is room for neither");
+    TEST_EXPECT_EQ(flushes, ops, "each op's Tflush finds a tag");
+    TEST_EXPECT_EQ(chunks, 1u, "in a table that never grew");
+    TEST_ASSERT(sync_room && async_room, "control: with memory it grows, for either");
+}
+
+// The chunks a session has of its own are part of its table whatever memory there is, clean
+// of what they held before; past them it asks the pool, and gives back what it had from there.
+void test_9p_session_own_chunks_need_no_memory(void) {
+    enum { OWN = 3, TAGS = (OWN + 1) * P9_TAG_CHUNK };
+    static struct p9_session s;
+    static struct p9_tag_chunk own[OWN];
+    for (size_t i = 0; i < sizeof(own); i++) ((u8 *)own)[i] = 0xff;
+    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+    p9_session_use_pool(&s, NULL, own, OWN);
+    (void)image_cache_evict_idle_for_test();
+    u32 was  = capacity_pool_charged(), park = capacity_pool_pages() - was;
+    capacity_pool_park_for_test(park);
+    u32 async = 0, ops = 0, flushes = 0;
+    u16 first = P9_NOTAG;
+    for (; async < TAGS && p9_session_async_room(&s, P9_GROW_RECLAIM); async++, ops++) {
+        u16 t = P9_NOTAG;
+        if (fill_op_share(&s, 1, &t) != 1) break;
+        if (ops == 0) first = t;
+        p9_session_mark_async(&s, t, true);
+    }
+    ops += fill_op_share(&s, TAGS, &first);
+    static u8 frame[64];
+    for (u32 t = 0; t < TAGS && flushes < ops; t++)
+        if (p9_session_send_flush(&s, frame, sizeof(frame), (u16)t) > 0) flushes++;
+    u32 held = s.n_active, chunks = s.n_chunks;
+    bool from_memory = s.tag_dir != NULL;
+    capacity_pool_unpark_for_test(park);
+    u32 free_pages = capacity_pool_charged() - was;
+    bool grew = p9_session_has_free_tag(&s) && s.n_chunks == OWN + 2u;
+    u32 paid = capacity_pool_charged() - was;
+    p9_session_destroy(&s);
+    u32 left = capacity_pool_charged() - was;
+    TEST_EXPECT_EQ(async, (u32)TAGS / 4u, "async ops have a quarter of the chunks it has");
+    TEST_EXPECT_EQ(ops, (u32)TAGS / 2u, "and ops half");
+    TEST_EXPECT_EQ(flushes, ops, "each op's Tflush finds a tag");
+    TEST_EXPECT_EQ(held, (u32)TAGS, "which fills the table");
+    TEST_ASSERT(chunks == OWN + 1u && !from_memory && free_pages == 0u, "with no page of the pool");
+    TEST_ASSERT(grew && paid == 3u, "past them it takes a directory and a chunk");
+    TEST_EXPECT_EQ(left, 0u, "and gives back those alone");
+}
+
+// A full pool: a session's tables stay as they are, and the caller waits for a tag or hears
+// that there is no memory for a fid. But what others have cached makes room first.
+void test_9p_session_tables_in_a_full_pool(void) {
+    static struct p9_session s, t;
+    static struct larder cache;
+    static u8 bytes[LARDER_PAGE_SIZE];
+    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+    p9_session_use_pool(&s, NULL, NULL, 0);
+    larder_init(&cache);
+    larder_use_pool(&cache);
+    s.ops_max = 2u * P9_TAG_CHUNK;
+    u16 first = P9_NOTAG;
+    u32 ops   = fill_op_share(&s, P9_TAG_CHUNK, &first);
+    size_t fids = p9_session_fill_fids_for_test(&s, P9_FID_CHUNK);
+    TEST_EXPECT_EQ(drive_session_open(&t, 0), 0, "open another, for the TCB");
+    p9_session_use_pool(&t, NULL, NULL, 0);
+    u32 tops = fill_op_share(&t, P9_TAG_CHUNK / 2u, &first);
+    fids += p9_session_fill_fids_for_test(&t, P9_FID_CHUNK);
+    (void)image_cache_evict_idle_for_test();
+    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    bool no_tag = !p9_session_has_free_tag(&s);
+    enum p9_slot_room full = p9_session_fid_room(&s, false);
+    bool tcb = !p9_session_has_free_tag(&t) && p9_session_fid_room(&t, false) == P9_SLOT_NOMEM &&
+               p9_session_tag_room(&t, P9_GROW_EXEMPT) && p9_session_fid_room(&t, true) == P9_SLOT_FREE;
+    capacity_pool_unpark_for_test(park);
+    p9_session_destroy(&t);
+    for (u64 i = 0; i < 16; i++)
+        larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, sizeof(bytes));
+    u32 cached = cache.page_bufs;
+    park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    enum p9_slot_room room = p9_session_fid_room(&s, false);
+    bool tag  = p9_session_has_free_tag(&s);
+    u32  kept = cache.page_bufs;
+    capacity_pool_unpark_for_test(park);
+    larder_destroy(&cache);
+    p9_session_destroy(&s);
+    TEST_ASSERT(ops == P9_TAG_CHUNK && tops == P9_TAG_CHUNK / 2u && fids == 2u * P9_FID_CHUNK,
+                "ops hold their half, and the fids are taken");
+    TEST_ASSERT(no_tag, "with nothing in the pool there is no tag more");
+    TEST_EXPECT_EQ((u64)full, (u64)P9_SLOT_NOMEM, "and no memory for a fid");
+    TEST_ASSERT(tcb, "but the TCB, where a user is refused, has either from the reserve");
+    TEST_EXPECT_EQ(cached, 16u, "control: somebody caches pages");
+    TEST_EXPECT_EQ((u64)room, (u64)P9_SLOT_FREE, "they make room for a fid");
+    TEST_ASSERT(tag && kept < cached, "and for a tag");
+}
+
+static bool limit_alloc(struct MemoryAccount *a, u64 pages) {
+    u64 lim[ACCOUNT_CLASSES];
+    for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) lim[c] = ACCOUNT_LIMIT_NONE;
+    lim[CLASS_ALLOC] = pages * PAGE_SIZE;
+    return account_set_limits(a, lim) == 0;
+}
+
+// Where the payer has a limit a table does not grow in the calls made under the client's lock.
+// It says what it lacks, a directory and then a chunk, and takes the pieces its caller has had
+// made: one that comes after a peer's stays the caller's.
+void test_9p_session_a_limited_payer_is_asked_apart(void) {
+    static struct p9_session s;
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "an account");
+    int opened = drive_session_open(&s, 0);
+    p9_session_use_pool(&s, a, NULL, 0);
+    u16 first = P9_NOTAG;
+    enum p9_lack idle = p9_session_tag_lack(&s, true);
+    u32 ops = fill_op_share(&s, P9_TAG_CHUNK / 2u, &first);
+    size_t fids = p9_session_fill_fids_for_test(&s, P9_FID_CHUNK);
+    enum p9_lack free_tag = p9_session_tag_lack(&s, false), free_fid = p9_session_fid_lack(&s, false);
+    bool set = limit_alloc(a, 8u);
+    bool shut = !p9_session_has_free_tag(&s) && p9_session_fid_room(&s, false) == P9_SLOT_NOMEM &&
+                account_used(a, CLASS_ALLOC) == 0u;
+    enum p9_lack want[4] = { P9_LACK_TAG_DIR, P9_LACK_TAGS, P9_LACK_FID_DIR, P9_LACK_FIDS };
+    u32 said = 0, taken = 0, late = 0, room = 0;
+    for (u32 i = 0; i < 4u; i++) {
+        enum p9_lack lack = i < 2u ? p9_session_tag_lack(&s, false) : p9_session_fid_lack(&s, false);
+        if (lack != want[i]) break;
+        said++;
+        void *one = p9_session_piece_alloc(&s, lack, P9_GROW_RECLAIM);
+        void *two = p9_session_piece_alloc(&s, lack, P9_GROW_RECLAIM);
+        if (p9_session_give(&s, lack, one)) taken++; else p9_session_piece_free(lack, one);
+        // A second one is late, a chunk of tags too: with the first there is room.
+        if (!p9_session_give(&s, lack, two)) { late++; p9_session_piece_free(lack, two); }
+        if (i == 1u && p9_session_tag_lack(&s, false) == P9_LACK_NONE && p9_session_has_free_tag(&s)) room++;
+        if (i == 3u && p9_session_fid_lack(&s, false) == P9_LACK_NONE && p9_session_fid_room(&s, false) == P9_SLOT_FREE) room++;
+    }
+    u64 used = account_used(a, CLASS_ALLOC);
+    // The page has more chunks in it, which take no memory.
+    size_t more = p9_session_fill_fids_for_test(&s, 3u * P9_FID_CHUNK);
+    u64 same = account_used(a, CLASS_ALLOC);
+    void *spare = p9_session_piece_alloc(&s, P9_LACK_TAGS, P9_GROW_RECLAIM);
+    p9_session_destroy(&s);
+    bool ended = spare && !p9_session_give(&s, P9_LACK_TAGS, spare);
+    p9_session_piece_free(P9_LACK_TAGS, spare);
+    u64 left = account_used(a, CLASS_ALLOC);
+    account_unref(a);
+    TEST_EXPECT_EQ(opened, 0, "open");
+    TEST_ASSERT(ops == P9_TAG_CHUNK / 2u && fids == P9_FID_CHUNK, "ops hold their half, and the fids are taken");
+    TEST_ASSERT(idle == P9_LACK_NONE && free_tag == P9_LACK_NONE && free_fid == P9_LACK_NONE,
+                "without a limit the table lacks nothing that it does not take itself");
+    TEST_ASSERT(set && shut, "with one it takes nothing");
+    TEST_EXPECT_EQ(said, 4u, "a directory and a chunk are lacking, of either table");
+    TEST_EXPECT_EQ(taken, 4u, "and taken");
+    TEST_EXPECT_EQ(late, 4u, "a second one is not");
+    TEST_EXPECT_EQ(room, 2u, "with them there is room");
+    TEST_EXPECT_EQ(used, 5u, "for the account's five pages");
+    TEST_ASSERT(more == 3u * P9_FID_CHUNK && same == used, "a chunk more in the same page costs nothing");
+    TEST_ASSERT(ended, "a session that has ended takes no piece");
+    TEST_EXPECT_EQ(left, 0ull, "and has given back what it had");
+}
+
+// A limited payer's session has the chunks of its own first, for nothing. The chunk that it is
+// given comes behind them, and its tags are used like the others.
+void test_9p_session_a_limited_payer_has_its_own_chunks_first(void) {
+    enum { TAGS = 3 * P9_TAG_CHUNK };
+    static struct p9_session s;
+    static struct p9_tag_chunk own[1];
+    static u8 frame[64];
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL && limit_alloc(a, 8u), "an account, with a limit");
+    int opened = drive_session_open(&s, 0);
+    p9_session_use_pool(&s, a, own, 1);
+    u16 first = P9_NOTAG;
+    u32 ops = fill_op_share(&s, TAGS, &first), chunks = s.n_chunks, taken = 0, flushes = 0;
+    u64 nothing = account_used(a, CLASS_ALLOC);
+    static const enum p9_lack want[2] = { P9_LACK_TAG_DIR, P9_LACK_TAGS };
+    for (u32 i = 0; i < 2u; i++) {
+        enum p9_lack lack = p9_session_tag_lack(&s, false);
+        void *piece = lack == want[i] ? p9_session_piece_alloc(&s, lack, P9_GROW_RECLAIM) : NULL;
+        if (piece && p9_session_give(&s, lack, piece)) taken++;
+        else p9_session_piece_free(lack, piece);
+    }
+    u64 used = account_used(a, CLASS_ALLOC);
+    u32 more = taken == 2u ? fill_op_share(&s, TAGS, &first) : 0u;
+    for (u32 t = 0; t < TAGS && flushes < ops + more; t++)
+        if (p9_session_send_flush(&s, frame, sizeof(frame), (u16)t) > 0) flushes++;
+    u32 held = s.n_active;
+    p9_session_destroy(&s);
+    u64 left = account_used(a, CLASS_ALLOC);
+    account_unref(a);
+    TEST_EXPECT_EQ(opened, 0, "open");
+    TEST_ASSERT(ops == P9_TAG_CHUNK && chunks == 2u && nothing == 0u, "ops hold half of the chunks that cost nothing");
+    TEST_EXPECT_EQ(taken, 2u, "then a directory and a chunk are lacking, and taken");
+    TEST_EXPECT_EQ(used, 3ull, "for three pages");
+    TEST_ASSERT(more == P9_TAG_CHUNK / 2u && flushes == ops + more, "ops have half of the three, and each one's Tflush a tag");
+    TEST_EXPECT_EQ(held, (u32)TAGS, "which fills all three");
+    TEST_EXPECT_EQ(left, 0ull, "and the session gives the pages back");
 }
 
 // A session whose owner reserved its tags up front never grows again: past them, with
@@ -2236,7 +2481,7 @@ void test_9p_session_reserved_tags_cap_the_table(void) {
 
     struct p9_session c;
     TEST_EXPECT_EQ(drive_session_open(&c, 0), 0, "open (control)");
-    c.ops_max = cap + 1u;
+    c.ops_max = cap + 1u;            // so the last of the fill needs four chunks
     u16 cfirst = P9_NOTAG;
     u32 cheld = fill_op_share(&c, cap, &cfirst);
     bool cfree = p9_session_has_free_tag(&c);
@@ -2252,7 +2497,7 @@ void test_9p_session_reserved_tags_cap_the_table(void) {
     TEST_ASSERT(too_many, "a reservation past the tag space refuses");
     TEST_EXPECT_EQ((u64)cheld, (u64)cap, "control: the fill");
     TEST_ASSERT(cfree, "control: an unreserved table has another tag");
-    TEST_EXPECT_EQ((u64)cafter, 3ull, "control: on a chunk it grew for it");
+    TEST_EXPECT_EQ((u64)cafter, 5ull, "control: on a chunk it grew for it");
 }
 
 // A reservation of the whole tag space allocates the chunk holding 0xFFFF, NOTAG, which
@@ -2301,7 +2546,7 @@ void test_9p_session_sync_owner_index(void) {
     int async_tok = 0, sync_tok = 0;
     u32 at = (u32)first + 5u;
     u32 st = (u32)first + 2u * P9_TAG_CHUNK;
-    p9_session_mark_async(&s, (u16)at);
+    p9_session_mark_async(&s, (u16)at, true);
     bool areg = p9_session_set_owner(&s, at, &async_tok);
     bool sreg = p9_session_set_owner(&s, st, &sync_tok);
     bool idle = !p9_session_set_owner(&s, (u32)first + held, &sync_tok);
@@ -2319,7 +2564,7 @@ void test_9p_session_sync_owner_index(void) {
     (void)p9_session_set_owner(&s, st, &sync_tok);
     u32 t4 = 0;
     bool back = p9_session_next_sync_owned(&s, &t4) != NULL && t4 == st;
-    p9_session_abort_unsent(&s, (u16)st);
+    (void)p9_session_retract_unsent(&s, (u16)st);
     u32 t5 = 0;
     bool gone_freed = p9_session_next_sync_owned(&s, &t5) == NULL;
     u32 chunks = s.n_chunks;
@@ -2328,7 +2573,7 @@ void test_9p_session_sync_owner_index(void) {
     p9_session_destroy(&s);
 
     TEST_EXPECT_EQ((u64)held, (u64)(2u * P9_TAG_CHUNK + 1u), "three chunks of ops");
-    TEST_EXPECT_EQ((u64)chunks, 3ull, "the table grew to three chunks");
+    TEST_EXPECT_EQ((u64)chunks, 5ull, "premise: grown for them, to where ops hold less than half");
     TEST_ASSERT(areg && sreg, "both owners register on active tags");
     TEST_ASSERT(idle, "an owner does not register on a tag with no op");
     TEST_ASSERT(found, "the walk finds the sync owner in the grown chunk");

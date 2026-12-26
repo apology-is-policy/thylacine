@@ -1,20 +1,20 @@
 // /menagerie-probe -- the warden's bind-loop proof (Menagerie build-arc 5c), and
 // the first real `impl libdriver::Driver`. The warden discovers the QEMU-virt
-// pl061 GPIO node in /hw, intersects it with this driver's manifest, and spawns
+// fw-cfg node in /hw, intersects it with this driver's manifest, and spawns
 // us with the conferred (narrowed) hardware allowance + the grant descriptor.
 //
 // We prove the loop end to end with one positive and one negative:
-//   - POSITIVE: map the granted pl061 MMIO window. The warden's grant came from
-//     the node's own `reg`, the kernel allowance gate (I-34) admits exactly that
-//     window, and pl061 is undriven/unreserved -- so the map succeeds. This is
-//     the descriptor round-trip (we received the exact window the warden granted)
-//     plus the allowance permitting the grant.
+//   - POSITIVE: map the granted fw-cfg MMIO window. The warden's grant came from
+//     the node's own `reg`, the kernel allowance gate (I-34) admits exactly the
+//     page it lies in, and nothing of ours drives fw-cfg -- so the map succeeds.
+//     This is the descriptor round-trip (we received the exact window the warden
+//     granted) plus the allowance permitting the grant.
 //   - NEGATIVE: try to create an MMIO handle for a PA *outside* the grant. Our
-//     allowance is narrowed to pl061, so the kernel gate rejects it -- proving the
+//     allowance is narrowed to that page, so the kernel gate rejects it -- proving the
 //     conferred allowance is active, not broad. A success here would mean the
 //     allowance was not enforced (the bug we are guarding against).
 //
-// We hold no long-lived device (a GPIO controller we never program); `serve`
+// We hold no long-lived device (we read and write none of its registers); `serve`
 // returns immediately so the warden can reap us and read the lifecycle status.
 // A real driver (5d: netdev) serves until DeviceRemoved.
 //
@@ -46,7 +46,7 @@ macro_rules! say {
     }};
 }
 
-/// A PA the warden never grants this driver -- well outside pl061's window and
+/// A PA the warden never grants this driver -- well outside its window and
 /// not a real device region, so the narrowed allowance is the *only* thing that
 /// can reject it.
 const OUT_OF_GRANT_PA: u64 = 0xDEAD_0000;

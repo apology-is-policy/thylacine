@@ -107,7 +107,7 @@ def compare(app, gl):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp).resolve()
         build = tmp / "build"
-        for name in ["kernel/thylacine.bin", "ramfs.cpio", "fixtures/pool.img", "disk.img"]:
+        for name in ["kernel/thylacine.bin", "ramfs.cpio", "fixtures/system.img", "fixtures/pool.img", "disk.img"]:
             (build / name).parent.mkdir(parents=True, exist_ok=True)
             (build / name).write_bytes(b"x")
         fake = tmp / "qemu-system-aarch64"
@@ -121,6 +121,7 @@ def compare(app, gl):
             "THYLACINE_BUILD_DIR": str(build / "kernel"),
             "THYLACINE_RAMFS_CPIO": str(build / "ramfs.cpio"),
             "THYLACINE_POOL_IMG": str(build / "fixtures/pool.img"),
+            "THYLACINE_SYSTEM_IMG": str(build / "fixtures/system.img"),
             "THYLACINE_DISK_IMG": str(build / "disk.img"),
             "THYLACINE_DISPLAY": "app",
             "THYLACINE_ACCEL": "hvf",

@@ -202,10 +202,12 @@ bool test_kthread_join_free(struct Thread *t, volatile bool *exited);
 // exited, or never readied. One that is running, or asleep without having
 // exited, is not freed: false, the test failed, and the sweep judges it.
 bool test_kthread_claim_free(struct Thread *t);
-// Does a long syscall give its CPU away? test_beside_start, called inside it, queues
-// a kernel thread on the caller's CPU and pins it there: nothing preempts a syscall
-// and no peer may take a pinned thread, so test_beside_ran turns true only when the
-// caller has yielded. test_beside_end joins the thread; false if it never ran.
+// Does a long syscall give its CPU away? test_beside_start, called inside it by a
+// thread that exits when its test is over, marks the caller as in a syscall, queues
+// a kernel thread on its CPU, pins it there and asks for the CPU, as the tick would
+// when the caller's slice is up. Nothing preempts a syscall and no peer may take a
+// pinned thread, so test_beside_ran turns true only when the caller has yielded.
+// test_beside_end joins the thread; false if it never ran.
 bool test_beside_start(void);
 bool test_beside_ran(void);
 bool test_beside_end(void);
@@ -307,6 +309,7 @@ struct test_thread_view {
     struct Rendez *blocked_on;
     bool           on_debug_rendez;  // blocked_on is its own debug_rendez
     u64            nsched;           // dispatch count: moves at a switch-in only
+    u64            sleep_deadline;   // of its last sleep that had one, in counter units
 };
 struct test_thread_view test_thread_view(struct Proc *p, int tid);
 bool test_thread_sleeping(struct Proc *p, int tid);   // present and SLEEPING
@@ -380,6 +383,7 @@ struct test_caught_leg {
     bool joined;     // the call returned and its thread was reclaimed
     bool stranded;   // it never returned and is left asleep: keep what it uses
     long rc;         // what the call returned
+    u64  until;      // when the wait it parked in ends by itself, in counter units; 0 never
 };
 struct Proc *test_caught_proc(bool linux_pheno);
 // A territory for it, with the caller's root. proc_free drops both.
@@ -397,9 +401,9 @@ struct test_caught_leg test_caught_run(struct Proc *p, long (*call)(void *arg),
                                        void (*release)(void *arg), void *arg,
                                        bool pre_post);
 
-// The buddy's free count with every CPU's magazine returned to it. A page in a
-// magazine is free but phys_free_pages does not count it, so an exact round trip
-// over the raw count moves with a refill, a drain or a migration, nothing leaked.
+// The free count with every CPU's magazine returned to the buddy. phys_free_pages reads
+// the buddy and then the sets, so a page that a peer moves between them meanwhile is
+// counted twice or not at all: an exact round trip is over this one.
 u64 test_free_pages_settled(void);
 
 // TEST_YIELD_UNTIL(cond) — wait for a PEER-THREAD observable, bounded.

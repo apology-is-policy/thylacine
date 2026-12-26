@@ -64,8 +64,8 @@ int main(int argc,char **argv){
  for(int i=0;i<n;i++)failures+=t_close(held[i])!=0;
  check(n>900 && n<MOST && a==0 && b==40 && c==0,"full-table-mutation");check(failures==0,"full-table-cleanup");
  int sock=socket(AF_UNIX,SOCK_STREAM,0);check(sock>=0,"socket-open");errno=0;
- check(fcntl(sock,F_SETFD,FD_CLOEXEC)==-1 && errno==ENOSYS,"socket-flags-refused");errno=0;
- check(dup2(fd,sock)==-1 && errno==ENOSYS && dup2(sock,sock)==sock,"socket-target-intact");check(close(sock)==0,"socket-cleanup");
+ check(fcntl(sock,F_SETFD,FD_CLOEXEC)==0 && fcntl(sock,F_GETFD)==FD_CLOEXEC,"socket-flags");
+ check(dup2(sock,sock)==sock && dup2(fd,sock)==sock && fcntl(sock,F_GETFD)==0,"socket-target-replaced");check(close(sock)==0,"socket-cleanup");
  check(fcntl(2,F_SETFD,FD_CLOEXEC)==0,"flag-stderr");
  check(child(argv[0],"stderr-closed",0)==0,"spawn-excludes-flagged-stream");
  posix_spawn_file_actions_t fa;check(posix_spawn_file_actions_init(&fa)==0 && posix_spawn_file_actions_adddup2(&fa,2,2)==0,"self-action-setup");

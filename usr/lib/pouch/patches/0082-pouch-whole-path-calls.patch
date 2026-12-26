@@ -8,7 +8,6 @@ process with no descriptor left could not remove its own temporary files.
       __pouch_leaf_is_dir_errno go; __pouch_path_len checks a path before the call.
   src/unistd/unlinkat.c, src/unistd/renameat.c, src/stat/mkdirat.c   One call each. The kernel
       answers for a last component that is ".", ".." or the root, or that ends in '/'.
-      rmdir's EEXIST reads ENOTEMPTY, Linux's name for it.
   src/fcntl/openat.c   O_CREAT is one SYS_OPEN_CREATE; the descriptor it answers with is the
       only one it takes.
 
@@ -565,7 +564,7 @@ diff -ruN a/src/unistd/renameat.c b/src/unistd/renameat.c
 diff -ruN a/src/unistd/unlinkat.c b/src/unistd/unlinkat.c
 --- a/src/unistd/unlinkat.c
 +++ b/src/unistd/unlinkat.c
-@@ -1,36 +1,21 @@
+@@ -1,36 +1,18 @@
 -/* pouch boundary-line (CL-1a): unlinkat -> Thylacine SYS_UNLINK (58), a
 - * (parent_fd, leaf, len, flags) primitive. AT_REMOVEDIR maps to the kernel
 - * REMOVEDIR flag. AT_FDCWD only. */
@@ -607,8 +606,5 @@ diff -ruN a/src/unistd/unlinkat.c b/src/unistd/unlinkat.c
 +	if (len < 0) return __syscall_ret(len);
 +	long r = __syscall(SYS_thyla_unlink, POUCH_NAME_IS_PATH, path, len,
 +	                   (flag & AT_REMOVEDIR) ? POUCH_REMOVEDIR : 0u);
-+	/* rmdir: POSIX has two names for a directory that is not empty, and the
-+	 * kernel says EEXIST for "..". Programs look for Linux's. */
-+	if (r == -EEXIST && (flag & AT_REMOVEDIR)) r = -ENOTEMPTY;
  	return __syscall_ret(r);
  }

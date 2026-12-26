@@ -4,8 +4,8 @@
 use super::*;
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    t_close, t_poll, t_set_nonblock, t_srv_accept, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN,
-    T_POLLNVAL, T_POLLOUT,
+    t_close, t_poll, t_set_nonblock, t_srv_accept, t_srv_peer, TPollFd, TSrvPeerInfo, T_POLLERR,
+    T_POLLHUP, T_POLLIN, T_POLLNVAL, T_POLLOUT,
 };
 
 /// Everybody netd answers: in practice one connection, the kernel's, for the whole machine.
@@ -22,10 +22,15 @@ impl Clients {
         }
     }
 
-    /// One more, by our end of its connection.
+    /// One more, by our end of its connection. One that finds only the system's place left is
+    /// let go: it would keep the whole machine from the network, not only itself.
     pub fn take(&mut self, handle: i64) {
-        if unsafe { t_set_nonblock(handle, true) } == 0 {
-            self.conns.push(Conn::new(handle));
+        let mut c = Conn::new(handle);
+        c.the_systems = is_the_systems(handle);
+        let others = self.conns.iter().filter(|c| !c.the_systems).count();
+        let room = c.the_systems || others < MAX_CONNS - 1;
+        if room && unsafe { t_set_nonblock(handle, true) } == 0 {
+            self.conns.push(c);
         } else {
             let _ = unsafe { t_close(handle) };
         }
@@ -115,4 +120,12 @@ impl Clients {
         c.teardown(net);
         let _ = unsafe { t_close(c.handle()) };
     }
+}
+
+/// Whether the peer is the system, as the mount at /net is, which joey made and the kernel makes
+/// again in its name. A peer that nobody can name is not.
+fn is_the_systems(handle: i64) -> bool {
+    let mut who = TSrvPeerInfo::default();
+    let told = unsafe { t_srv_peer(handle, &mut who) } == 0;
+    told && who.alive != 0 && who.principal_id == T_PRINCIPAL_SYSTEM
 }

@@ -80,7 +80,7 @@ after 1500
 key "meta_l+shift+t"
 key "meta_l+n"
 expect {
-    -re {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut} {}
+    -re {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut( --home [^ \r\n]+)?\r} {}
     timeout { lc_fail "initial full-width tab did not produce a terminal" }
 }
 after 600
@@ -89,7 +89,7 @@ for {set i 0} {$i < 14} {incr i} {
     if {$i > 0} {
         key "meta_l+n"
         expect {
-            -re {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut} {}
+            -re {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut( --home [^ \r\n]+)?\r} {}
             -re {tapestryd: chord new-tile refused[^\r\n]*} { lc_fail "pane creation refused before target: $i" }
             -re {halcyond: session tile leaf=[0-9]+ refused Map -- closing} { capture clipboard-map-refusal; lc_fail "surface mapping refused at controller $i" }
             timeout { lc_fail "new terminal missing at $i" }

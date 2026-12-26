@@ -3,8 +3,10 @@
 //! Standalone and syscall-free, so that test can compile it alone.
 
 pub const ACCOUNT_VERSION: u32 = 1;
-/// The query's second record, [`AccountQuery2`]; every other record is version 1.
+/// The query's longer records, [`AccountQuery2`] and [`AccountQuery3`]; every other record is
+/// version 1.
 pub const ACCOUNT_QUERY_VERSION2: u32 = 2;
+pub const ACCOUNT_QUERY_VERSION3: u32 = 3;
 
 /// In place of a handle, the caller's own account. No handle is negative.
 pub const ACCOUNT_SELF: i32 = -1;
@@ -18,6 +20,7 @@ pub const ACCOUNT_SET_LIMITS: u32 = 3;
 pub const VOUCHER_CREATE: u32 = 4;
 pub const VOUCHER_CLOSE: u32 = 5;
 pub const ALLOCATE_FUNDED: u32 = 6;
+pub const ACCOUNT_WATCH: u32 = 7;
 
 pub const CLASS_ALLOC: u32 = 0;
 pub const CLASS_RETAIN: u32 = 1;
@@ -83,6 +86,23 @@ pub struct AccountQuery {
 pub struct AccountQuery2 {
     pub q: AccountQuery,
     pub fids: AccountClass,
+}
+
+/// `ACCOUNT_QUERY` version 3: version 2's record, then the room of each class in bytes, under its
+/// nearest limit and, for a RAM class that meets none, in the pool. `headroom` is one of them.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountQuery3 {
+    pub q: AccountQuery2,
+    pub room: [u64; ACCOUNT_CLASSES],
+}
+
+/// `ACCOUNT_WATCH`, through the self selector: returns a handle on the caller's own account that
+/// can be queried and polled and nothing else. `h.incarnation` comes back as the account's.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountWatchRec {
+    pub h: AccountRecHdr,
 }
 
 /// `ACCOUNT_CHILD`: `h.incarnation` is the account being subdivided. The call returns the
@@ -151,6 +171,9 @@ const _: () = {
     assert!(offset_of!(AccountQuery, c) == 72);
     assert!(size_of::<AccountQuery2>() == 192);
     assert!(offset_of!(AccountQuery2, fids) == 168);
+    assert!(size_of::<AccountQuery3>() == 224);
+    assert!(offset_of!(AccountQuery3, room) == 192);
+    assert!(size_of::<AccountWatchRec>() == 24);
     assert!(size_of::<AccountChildRec>() == 32);
     assert!(offset_of!(AccountChildRec, created) == 24);
     assert!(size_of::<AccountLimitsRec>() == 56);

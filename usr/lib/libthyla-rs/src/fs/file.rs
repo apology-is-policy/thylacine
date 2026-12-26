@@ -40,6 +40,8 @@
 //     RIGHT-bearing dev9p Dev now gates reads/writes by the handle RIGHT in
 //     addition to the server-side omode -- an OREAD handle is RIGHT_READ-only.
 
+use alloc_crate::string::String;
+
 use crate::err::{Error, Result};
 use crate::handle::{Handle, Rights};
 use crate::io::{Read, Seek, SeekFrom, Write};
@@ -48,6 +50,9 @@ use crate::{
     T_OREAD, T_OTRUNC, T_OWRITE, T_SEEK_CUR, T_SEEK_END, T_SEEK_SET, T_WALK_OPEN_FROM_ROOT,
 };
 use super::path::Path;
+
+/// The longest path that an open takes, and its end (SYS_OPEN_PATH_MAX).
+const NAME_BUF: usize = 1025;
 
 /// An open file on Thylacine.
 ///
@@ -196,6 +201,19 @@ impl File {
     #[inline]
     pub fn as_raw_fd(&self) -> i32 {
         self.handle.raw()
+    }
+
+    /// The name from the root by which this file was reached, with every link on the way followed
+    /// (SYS_FD2PATH). It is of the moment of the opening: the file can have another name since, so
+    /// look at that name again before relying on it. None: the kernel kept none, it is longer than a
+    /// path can be, or it is not UTF-8.
+    pub fn reached_by(&self) -> Option<String> {
+        let mut buf = [0u8; NAME_BUF];
+        // SAFETY: buf is a valid writable byte buffer of len NAME_BUF.
+        let len = unsafe { crate::t_fd2path(self.handle.raw(), buf.as_mut_ptr(), buf.len()) };
+        let name = buf.get(..usize::try_from(len).ok()?)?;
+        let name = core::str::from_utf8(name).ok()?;
+        (!name.is_empty()).then(|| String::from(name))
     }
 
     /// The rights the kernel granted on this File's handle. Since A-3b the

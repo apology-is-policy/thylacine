@@ -44,10 +44,10 @@ const EINTR: i32 = 4;
 /// fd 0's `/dev/pts/<n>ready` sibling, closed when dropped. The launch probe
 /// (kaua::query) opens it and the source keeps it (`PollSource::with_probe`), so
 /// a program holds one ready fid, the one ptyfs's per-pts budget counts.
-pub(crate) struct ReadyFd(i32);
+pub struct ReadyFd(i32);
 
 impl ReadyFd {
-    pub(crate) fn raw(&self) -> i32 {
+    pub fn raw(&self) -> i32 {
         self.0
     }
 }
@@ -90,7 +90,7 @@ pub(crate) fn pts_slave_n() -> Option<u32> {
 /// console path, unchanged). A pts slave whose ready file will not open is also
 /// `None`, and said on the diagnostic UART: fd 0 then polls as always readable,
 /// so the app's timeout never lapses and a lone Escape waits for the next key.
-pub(crate) fn pts_ready_fd() -> Option<ReadyFd> {
+pub fn pts_ready_fd() -> Option<ReadyFd> {
     let n = pts_slave_n()?;
     let rpath = alloc::format!("/dev/pts/{}ready", n);
     // SAFETY: t_open SVC wrapper; rpath is a valid NUL-free byte slice.

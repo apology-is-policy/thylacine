@@ -489,6 +489,10 @@ s64 pts_tty_may_set_fg(struct Proc *p, const struct SrvConn *cn, u64 qid) {
 }
 
 s64 pts_tty_set_fg(struct Proc *p, struct SrvConn *cn, u64 qid, u32 pgid) {
+    return pts_tty_set_fg_if(p, cn, qid, pgid, 0);
+}
+
+s64 pts_tty_set_fg_if(struct Proc *p, struct SrvConn *cn, u64 qid, u32 pgid, u32 expected) {
     if (!p || !cn || qid == 0)  return -T_E_INVAL;
     if (pgid == 0 || (s32)pgid < 0) return -T_E_INVAL;
     // The membership gate runs UNLOCKED before the seat (no g_pts_lock ->
@@ -505,6 +509,8 @@ s64 pts_tty_set_fg(struct Proc *p, struct SrvConn *cn, u64 qid, u32 pgid) {
         ret = -T_E_NOENT;
     } else if (e->ct_sid == 0 || e->ct_sid != p->sid) {
         ret = -T_E_ACCES;              // not the caller's controlling terminal
+    } else if (expected != 0 && e->fg_pgid != expected) {
+        ret = -T_E_BUSY;
     } else {
         e->fg_pgid = pgid;
         ret = 0;

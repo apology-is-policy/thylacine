@@ -487,10 +487,9 @@ static long devpipe_write(struct Spoor *c, const void *buf, long n, s64 off) {
     // shared stream; do_send treats a mid-frame EAGAIN as fatal, #349), never
     // sleep (a blocking write under the 9P client's held c->lock is the #360
     // lock-across-sleep extinction -- the round-B F1 defect). The caller
-    // (client_send_flow) recovers from -T_E_AGAIN == P9_TRANSPORT_EAGAIN by
-    // dropping c->lock in client_pump_or_park_locked; a frame <= msize <=
-    // PIPE_BUF_SIZE always fits an empty pipe, so progress is guaranteed once
-    // the reader drains. Same read_eof -> pipe-note + -T_E_PIPE as the loop.
+    // asks for room first (pipe_frame_fits; ARCH 21.13) and waits for it with
+    // c->lock dropped; a frame <= msize <= PIPE_BUF_SIZE always fits an empty
+    // pipe, so progress is guaranteed once the reader drains. Same read_eof -> pipe-note + -T_E_PIPE as the loop.
     // Lockless read of `flag` (a fork-shared write end can be fcntl'd O_NONBLOCK
     // concurrently -- see spoor.h; CNBFRAME itself is transport-tx-only).
     if (spoor_flag_get(c) & CNBFRAME) {
@@ -640,7 +639,7 @@ bool pipe_frame_fits(struct Spoor *write_end, long need, struct poll_waiter *pw)
     if (!write_end || write_end->dev != &devpipe) return true;
     struct pipe_endpoint *p = priv_of(write_end);
     if (!p || p->is_read_end || !p->ring) return true;
-    if (need > (long)PIPE_BUF_SIZE) return false;
+    if (need > (long)PIPE_BUF_SIZE) return true;
     struct pipe_ring *r = p->ring;
     spin_lock(&r->lock);
     bool fits = r->read_eof || r->write_eof ||

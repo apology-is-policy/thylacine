@@ -49,6 +49,7 @@ cases=[
  ('unjoined-retires',c,'let send = self.joined.then_some(Op::Retire);','let send = Some(Op::Retire);','a_stopping_participant_retires_only_what_it_joined'),
  ('sample-before-pin-refused',c,'if self.members[i].unwrap().lane.is_none() {','if false {','a_sample_is_refused_to_another_peer_and_pins_nothing'),
  ('sample-any-peer',c,'lane != 0 && self.members[i].unwrap().peer.stripes == stripes','lane != 0','a_sample_is_refused_to_another_peer_and_pins_nothing'),
+ ('retired-still-owes',c,'            self.retired = true;\n            self.may_owe = false;\n','            self.retired = true;\n','a_stopping_participant_retires_only_what_it_joined'),
  ('unread-join-owes-nothing',c,'self.may_owe |= op == Op::Join;','','a_join_may_owe_from_its_send_until_a_first_join_is_refused'),
  ('refused-join-still-owes',c,'                self.may_owe = false;\n','','a_join_may_owe_from_its_send_until_a_first_join_is_refused'),
  ('refused-rejoin-forgets',c,'if q.op == Op::Join && !self.joined {','if q.op == Op::Join {','a_join_may_owe_from_its_send_until_a_first_join_is_refused'),

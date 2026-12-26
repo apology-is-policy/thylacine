@@ -27,17 +27,19 @@ pub extern "C" fn rs_main() -> i64 {
     if let Some(rc) = coreutils::usage::help_if_requested(libthyla_rs::env::args(), USAGE) {
         return rc;
     }
-    match libthyla_rs::env::current_dir() {
+    let mut out = libthyla_rs::io::OutSink::new();
+    let status = match libthyla_rs::env::current_dir() {
         Ok(cwd) => {
-            libthyla_rs::io::out(cwd.as_bytes());
-            libthyla_rs::io::out(b"\n");
+            out.put(cwd.as_bytes());
+            out.put(b"\n");
             0
         }
         // cwd defaults to "/" (territory root); a getcwd failure still reports
         // the root anchor but with a nonzero status.
         Err(_) => {
-            libthyla_rs::io::out(b"/\n");
+            out.put(b"/\n");
             1
         }
-    }
+    };
+    out.finish("pwd", status)
 }

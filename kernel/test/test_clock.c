@@ -10,13 +10,24 @@
 
 #include "test.h"
 
+#include "../../arch/arm64/gic.h"
+#include "../../arch/arm64/rtc.h"
 #include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uart.h"
+#include <thylacine/burrow.h>
 #include <thylacine/caps.h>
+#include <thylacine/clockwatch.h>
+#include <thylacine/dtb.h>
 #include <thylacine/errno.h>
+#include <thylacine/irqfwd.h>
+#include <thylacine/page.h>
+#include <thylacine/poll.h>
 #include <thylacine/proc.h>
+#include <thylacine/rendez.h>
 #include <thylacine/sched.h>
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
+#include <thylacine/vdso.h>
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>
 
@@ -392,4 +403,237 @@ void test_clock_nanosleep_wall_step(void) {
     TEST_ASSERT(rel.joined, "and returned");
     TEST_EXPECT_EQ(rel.rc, 0L, "with 0 on its deadline");
     TEST_ASSERT(rel_ns >= 300 * CNS_MS, "which the step did not bring forward");
+}
+
+// ---------------------------------------------------------------------------
+// The wall clock follows the clock chip (ARCH 22.6). The chip is the machine's own, and
+// rtc_skew_for_test adds to what is read from it, as if it had run on alone.
+// ---------------------------------------------------------------------------
+
+static bool near_ns(u64 got, u64 want, u64 by) {
+    return got + by >= want && got <= want + by;
+}
+
+// A machine may have no clock chip, or one whose interrupt its tree does not name.
+static bool have_chip(void) {
+    return test_requires(rtc_present(), "thylacine.rtc", 0, false, "the device tree names no clock chip");
+}
+static bool have_chip_irq(u32 *intid, bool *level) {
+    return have_chip() && test_requires(dtb_get_compat_spi("arm,pl031", intid, level),
+                                        "thylacine.rtc-irq", 0, false, "the clock chip has no interrupt");
+}
+
+// What the chip's whole seconds, and the time between two reads, can make of a step.
+#define CHIP_NEAR_NS (1500 * CNS_MS)
+
+// The device tree names the chip's interrupt, and nobody can take it from the kernel. The
+// same question about the UART gives the number that the kernel has for it, and one about
+// the CPU's timers, which are no SPIs, gives none.
+void test_clock_chip_interrupt(void) {
+    u32 intid = 0;
+    bool level = false;
+    TEST_ASSERT(dtb_get_compat_spi("arm,pl011", &intid, &level), "the UART has an interrupt");
+    TEST_EXPECT_EQ(intid, (u32)UART_INTID_PL011, "and it is the one the kernel uses");
+    intid = 7;
+    TEST_ASSERT(!dtb_get_compat_spi("arm,armv8-timer", &intid, &level), "a PPI is no answer");
+    TEST_ASSERT(!dtb_get_compat_spi("arm,no-such-chip", &intid, &level), "nor is nothing");
+    TEST_EXPECT_EQ(intid, 7u, "and what is refused writes nothing");
+    if (!have_chip_irq(&intid, &level)) return;
+    TEST_ASSERT(level, "a level, as the chip's line is");
+    TEST_ASSERT(kobj_irq_intid_claimed(intid), "it is the kernel's");
+    TEST_ASSERT(!irqfwd_reserve(intid), "and cannot be reserved twice");
+}
+
+// What a look does. The thread that looks once a minute starts after the suite.
+void test_clock_look_steps_by_the_jump(void) {
+    if (!have_chip()) return;
+    u64 off0 = timer_wallclock_offset_ns_now();
+    (void)timer_wallclock_look();
+    TEST_EXPECT_EQ(timer_wallclock_offset_ns_now(), off0, "nothing happened: nothing changes");
+
+    // Less than two seconds is the chip's whole seconds and no jump, both ways.
+    rtc_skew_for_test(1);
+    (void)timer_wallclock_look();
+    u64 off1 = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(0);
+    (void)timer_wallclock_look();
+    u64 off2 = timer_wallclock_offset_ns_now();
+
+    // A sleeper to an instant on the wall clock hears of a step.
+    struct Rendez r = RENDEZ_INIT;
+    struct poll_waiter pw;
+    poll_waiter_init(&pw, &r);
+    timer_wallclock_step_register(&pw);
+    rtc_skew_for_test(1000);
+    (void)timer_wallclock_look();
+    u64 off3 = timer_wallclock_offset_ns_now();
+    bool told = pw.ready;
+    poll_waiter_list_unregister(&pw);
+    const struct vdso_clock *pg = pa_to_kva(page_to_pa(vdso_clock_burrow()->pages));
+    u64 page = pg->wall_offset_ns;
+    (void)timer_wallclock_look();
+    u64 off4 = timer_wallclock_offset_ns_now();
+
+    // The host's clock was set back.
+    rtc_skew_for_test(0);
+    (void)timer_wallclock_look();
+    u64 off5 = timer_wallclock_offset_ns_now();
+
+    // A chip that gives no time is no jump, and nor is its return.
+    rtc_skew_for_test(-4000000000ll);
+    bool none = rtc_now_seconds() == 0;
+    (void)timer_wallclock_look();
+    u64 off6 = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(0);
+    (void)timer_wallclock_look();
+    u64 off7 = timer_wallclock_offset_ns_now();
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);
+
+    TEST_EXPECT_EQ(off1, off0, "one second ahead is no jump");
+    TEST_EXPECT_EQ(off2, off0, "nor is one second back");
+    TEST_ASSERT(near_ns(off3, off0 + 1000 * CNS_SEC, CHIP_NEAR_NS), "a jump steps the clock by as much");
+    TEST_ASSERT(told, "and wakes who sleeps to an instant on it");
+    TEST_EXPECT_EQ(page, off3, "and the page that programs read has it");
+    TEST_EXPECT_EQ(off4, off3, "and a second look adds nothing");
+    TEST_ASSERT(near_ns(off5, off0, CHIP_NEAR_NS), "a jump back steps it back");
+    TEST_ASSERT(none, "the chip gives no time");
+    TEST_EXPECT_EQ(off6, off5, "then nothing changes");
+    TEST_EXPECT_EQ(off7, off5, "and nothing when it gives one again");
+}
+
+// Stops that are each too short for a step add up until they make one. What is left at the end
+// is less than a step, and the chip's whole seconds.
+void test_clock_look_adds_up_short_stops(void) {
+    if (!have_chip()) return;
+    u64 off0 = timer_wallclock_offset_ns_now();
+    for (s64 s = 1; s <= 10; s++) {
+        rtc_skew_for_test(s);
+        (void)timer_wallclock_look();
+    }
+    u64 off1 = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(0);
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);
+    TEST_ASSERT(near_ns(off1, off0 + 10 * CNS_SEC, 2 * CNS_SEC + CHIP_NEAR_NS),
+                "ten stops of a second are ten seconds");
+}
+
+// A clock that somebody has set keeps its own difference to the chip, and one that is set after
+// the machine stood still, before the look, is not stepped a second time.
+void test_clock_look_leaves_a_set_clock(void) {
+    if (!have_chip()) return;
+    u64 off0 = timer_wallclock_offset_ns_now();
+    timer_reset_wallclock_anchor_ns(timer_realtime_ns() + 3600 * CNS_SEC);
+    u64 set = timer_wallclock_offset_ns_now();
+    (void)timer_wallclock_look();
+    u64 kept = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(1000);
+    (void)timer_wallclock_look();
+    u64 both = timer_wallclock_offset_ns_now();
+
+    rtc_skew_for_test(2000);
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);
+    u64 late = timer_wallclock_offset_ns_now();
+    (void)timer_wallclock_look();
+    u64 once = timer_wallclock_offset_ns_now();
+
+    // Set while the chip gives no time: what it says when it is back is no jump either.
+    rtc_skew_for_test(-4000000000ll);
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);
+    u64 blind = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(3000);
+    (void)timer_wallclock_look();
+    u64 back = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(4000);
+    (void)timer_wallclock_look();
+    u64 then = timer_wallclock_offset_ns_now();
+
+    rtc_skew_for_test(0);
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);
+    TEST_ASSERT(near_ns(set, off0 + 3600 * CNS_SEC, CHIP_NEAR_NS), "an hour ahead");
+    TEST_EXPECT_EQ(kept, set, "a look leaves the difference that somebody made");
+    TEST_ASSERT(near_ns(both, set + 1000 * CNS_SEC, CHIP_NEAR_NS), "and a jump comes on top of it");
+    TEST_EXPECT_EQ(once, late, "a clock that was set after the jump has it already");
+    TEST_EXPECT_EQ(back, blind, "nor does a chip that was away bring one");
+    TEST_ASSERT(near_ns(then, blind + 1000 * CNS_SEC, CHIP_NEAR_NS), "the next jump counts from there");
+}
+
+// The boot's anchor marks the chip as a setting does, so a stop in the machine's first minute
+// is found by its first look.
+void test_clock_anchor_marks_the_chip(void) {
+    if (!have_chip()) return;
+    u64 off0 = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(-4000000000ll);
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);   // no chip, no mark
+    rtc_skew_for_test(0);
+    timer_set_wallclock_anchor(rtc_now_seconds());
+    u64 set = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(1000);
+    bool step = timer_wallclock_look();
+    u64 then = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(0);
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);
+    TEST_ASSERT(step, "the first look after the anchor finds the jump");
+    TEST_ASSERT(near_ns(then, set + 1000 * CNS_SEC, CHIP_NEAR_NS), "and steps by it");
+}
+
+// A clock that has no time gets none from a jump, and a jump back never leads to a time before
+// the epoch.
+void test_clock_look_invents_no_time(void) {
+    if (!have_chip()) return;
+    u64 off0 = timer_wallclock_offset_ns_now();
+    timer_reset_wallclock_anchor_ns(0);
+    rtc_skew_for_test(1000);
+    (void)timer_wallclock_look();
+    u64 unknown = timer_wallclock_offset_ns_now();
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + 5 * CNS_SEC);
+    u64 small = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(0);
+    (void)timer_wallclock_look();
+    u64 kept = timer_wallclock_offset_ns_now();
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);
+
+    TEST_EXPECT_EQ(unknown, 0u, "a clock that nobody has set stays so");
+    TEST_ASSERT(near_ns(small, 5 * CNS_SEC, CHIP_NEAR_NS), "five seconds after the epoch");
+    TEST_EXPECT_EQ(kept, small, "a thousand seconds back from there is no time");
+}
+
+// The whole way: the chip's alarm, its interrupt, the wake, the look. And without the
+// interrupt, as on a chip whose alarm does not come: the deadline, the look. A ring before
+// that turn does not count for it.
+void test_clock_alarm_rings_the_look(void) {
+    u32 intid = 0;
+    bool level = false;
+    if (!have_chip_irq(&intid, &level)) return;
+    u64 off0 = timer_wallclock_offset_ns_now();
+
+    rtc_skew_for_test(1000);
+    u64 t0 = timer_now_ns();
+    bool one = clockwatch_turn(1);
+    u64 took = timer_now_ns() - t0;
+    u64 off1 = timer_wallclock_offset_ns_now();
+
+    rtc_skew_for_test(0);
+    bool held = gic_disable_irq(intid);
+    t0 = timer_now_ns();
+    bool two = clockwatch_turn(0);
+    u64 late = timer_now_ns() - t0;
+    u64 off2 = timer_wallclock_offset_ns_now();
+    rtc_alarm_clear();
+    bool back = gic_enable_irq(intid);
+
+    rtc_skew_for_test(1000);
+    bool three = clockwatch_turn(1);
+    u64 off3 = timer_wallclock_offset_ns_now();
+    rtc_skew_for_test(0);
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);
+
+    TEST_ASSERT(held && back, "premise: the interrupt was withheld for one turn");
+    TEST_ASSERT(one, "the alarm rang");
+    TEST_ASSERT(took < 2 * CNS_SEC, "and ended the sleep before its deadline");
+    TEST_ASSERT(near_ns(off1, off0 + 1000 * CNS_SEC, CHIP_NEAR_NS), "the clock has the jump");
+    TEST_ASSERT(!two, "no interrupt: the deadline ends the sleep");
+    TEST_ASSERT(late >= CNS_SEC, "a second after the alarm's time");
+    TEST_ASSERT(near_ns(off2, off0, CHIP_NEAR_NS), "and the look is the same");
+    TEST_ASSERT(three, "the next alarm rings");
+    TEST_ASSERT(near_ns(off3, off0 + 1000 * CNS_SEC, CHIP_NEAR_NS), "and has the next jump");
 }

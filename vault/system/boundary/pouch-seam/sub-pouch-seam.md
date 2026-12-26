@@ -22,7 +22,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## 0078: ioctl's descriptor requests (2026-12-22)
 
@@ -89,6 +89,9 @@ looking at the descriptor ([[sub-pouch-tty]]). `tools/test-pouch-fstat-ebadf.py`
 the real `fstat.c`, `ioctl.c`, `isatty.c` and `syscall_ret.c` over a mocked
 `SYS_fstat`. The census line `POUCH_CENSUS_FD` gains `fstat-ebadf` and
 `isatty-ebadf` ([[sub-pouch-fs]]).
+Since 0085 (2026-12-25) it names `writev-whole`, a blocking vector write of
+300,000 bytes that a pipe takes whole, and `long` in the place of `heap`: three
+MiB in one positioned vector call each way, which the library used to cut up.
 
 ## 0060: musl's raw opens through openat's translation (2026-10-20)
 
@@ -454,8 +457,8 @@ cache it, and nothing hot asks.
   `fread` followed by a scan, and checks VALUES, so a scan that "succeeds"
   on the wrong bytes still fails; it was measured RED on the 0002 backend
   (`n=1 w1=[]`) before 0035 was applied.
-- The stdio backends are fd CONSUMERS that issue raw syscalls, so the
-  socket tag reaches them ([[sub-pouch-net]], 0038).
+- The stdio backends are fd CONSUMERS that issue raw syscalls: a rule that a
+  public wrapper keeps for a descriptor does not reach them by itself.
 - The `sysconf` memory figures are pinned from the device side by
   `pouch-hello-malloc`, which re-reads `/ctl/memory` with a DIFFERENT
   parser (stdio) and requires `_SC_PHYS_PAGES` to equal the kernel's total
@@ -520,13 +523,10 @@ per-call errno approximation built on top of it.
   its own copy (`src/janus/janusd.c`) — true on every libc, new here, and
   OPEN on the Stratum side (`setvbuf(_IONBF)` before the read, or wipe and
   close the stream).
-- **OPEN: tty type-ahead is swallowed, and 0035 is what makes it visible.**
-  A canonical-mode read must return at most one line; neither tty layer
-  bounds it (`kernel/cons.c`'s read and ptyfs' `ring_drain` both drain past
-  the newline). 0002's byte-at-a-time reads hid that. A BUFSIZ read now
-  takes the whole type-ahead into the first reader's `FILE`, so a line
-  typed ahead for the NEXT program is consumed by this one. The defect is
-  in the tty layers (both audit surfaces), tracked as its own item.
+- **On a terminal in line mode, reading ahead stops at the line.** Both tty
+  layers end a canonical read there ([[sub-kernel-cons]], [[sub-ptyfs]]), so a
+  BUFSIZ read leaves a line typed ahead for the next program. Until 2026-11-05
+  neither did, and the first reader's `FILE` took it.
 - `usr/pouch-hello/` is otherwise unclaimed — run `quaestor owner
   usr/pouch-hello/*` for the count rather than trusting one typed here
   (it was wrong two rounds running). [[sub-pouch-thread]] claims

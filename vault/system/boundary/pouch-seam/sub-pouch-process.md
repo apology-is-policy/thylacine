@@ -30,7 +30,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Descriptor operations checkpoint (October 11; main B-3b)
 
@@ -168,7 +168,11 @@ through the model (a source not in the model is a raw parent fd);
 the slot. The dominant toolchain pattern (open a redirect, dup2 it onto
 0/1/2, close the temp) resolves to `{0,1,2}`. Slots 0/1/2 are seeded by
 asking for the flags of the parent's std fds (0053) — a parent lacking stderr
-must not list a non-existent fd and fail the whole spawn.
+must not list a non-existent fd and fail the whole spawn. A seeded slot that
+holds no file, a socket that listens above all (0084), is taken as flagged
+close-on-exec: the kernel hands such an object to nobody, and one entry of
+the list that it refuses fails the spawn. An action that names it still
+does, with `EIO` (`tools/test-pouch-spawn-order.py`, the `listener` cases).
 
 **The child's directory is text until the kernel resolves it (0076).**
 `posix_spawn` keeps one path while it reads the actions: an absolute
@@ -526,7 +530,8 @@ non-functional). Closed: [[seam-pouch-spawn-envp]] (0064).
   fopen "e", opendir, shm_open, mkostemp, the loader's opens, Rust std's
   File::open, the read end of `popen("r")`'s pipe -- gets it there flagged;
   spawn's final exclusion drops it from the child, and the hole is the
-  sparse list spawn refuses. Linux would give the child a closed fd 0. Before
+  sparse list spawn refuses. A listener there makes the same hole. Linux would
+  give the child a closed fd 0, or the listener. Before
   0056 open ignored O_CLOEXEC and the child inherited the descriptor.
   OPEN-BUGS 2026-10-15 owns the inheritance model this belongs to.
 

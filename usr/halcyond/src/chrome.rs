@@ -55,6 +55,15 @@ pub fn program_name(cmdline: &str) -> String {
     String::from(if base.is_empty() { first } else { base })
 }
 
+/// The name of a tile that starts: the program that its pane's tag names,
+/// though the shell runs it, and for no tag the program that is started.
+pub fn tile_name(tag: &str, argv: &[String]) -> String {
+    match program_name(tag) {
+        own if !own.is_empty() => own,
+        _ => program_name(argv.first().map_or("", |s| s.as_str())),
+    }
+}
+
 /// `path` with the home directory folded to `~` (the shell tile's trail
 /// reads `~/kernel/sched`, the operator's mockups): the exact home, or a
 /// path under it; any other path, and a path under a mere prefix of home
@@ -1299,6 +1308,15 @@ mod tests {
         assert_eq!(program_name(""), "");
         assert_eq!(program_name("   "), "");
         assert_eq!(program_name("/bin/"), "/bin/", "a trailing slash names nothing: verbatim");
+    }
+
+    #[test]
+    fn a_tile_has_the_name_of_its_tags_program() {
+        let named = |tag| tile_name(tag, &libhalcyon::tag::tile_command(tag, Some("/home/m")));
+        assert_eq!(named("nora notes.txt"), "nora");
+        assert_eq!(named("/goroot/bin/go build"), "go");
+        assert_eq!(named(" "), "ut");
+        assert_eq!(named("/bin/ut s.ut"), "ut");
     }
 
     #[test]

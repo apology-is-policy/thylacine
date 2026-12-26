@@ -10,7 +10,7 @@ validated-by: [spec-death-wake, gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Session registry retirement
 
@@ -317,6 +317,12 @@ whole finding: `group_exit_msg` is set on *every* `SYS_EXIT_GROUP` — a clean
 "dying" and every sleep-capable hook short-circuited, silently dropping the
 dev9p write-behind flush and skipping the close-time Tclunk.
 
+The close is as long as what the Proc holds, and a thread that dies on its way back to
+EL0 comes to it with interrupts masked. Since 2026-12-25 it runs as a syscall body does
+(ARCH 8.12): interrupts served, `in_syscall` set so that no switch comes but the frees' own
+offers ([[sub-kernel-sched]], `sched_loop_offer`), and both put back at its end
+(`sched_body_begin`, `sched_body_end`; `long_loops.exit_close`; audit round 28, F4).
+
 A second kill ends that hold (ARCH 7.9.1 part B, `dec-2026-10-07-exit-close`).
 `proc_group_kill` -- the `kill` note's cascade (syscall.c), the `/proc` ctl
 `kill` (devproc.c) and a second `proc_sessions_close`, never a session's hangup, `EXITKILL` or a legate scope's end, which
@@ -361,6 +367,21 @@ as gone, the orphan rule does not count it as a stopped member, and
 `/ctl/procs` does not show it STOPPED ([[sub-kernel-jobctl]],
 [[sub-kernel-devproc]]).
 
+**The address space goes in the same window, before the territory** (S29-526, operator
+vote 2026-12-26; ARCH 7.9). Until then a dead Proc kept its whole memory until its parent
+waited for it. `proc_leave_space_at_exit` does the last thread's own clear-child-tid
+handoff while there is memory to write it to, waits until every peer is freed
+(`proc_wait_alone`, exec's wait: a peer's tail writes that memory too), leaves the space
+under [[lock-proc-table]] (`proc_leave_space_locked`, [[sub-kernel-proc]]) and, when it was
+the last owner, runs `addrspace_destroy` with no lock held and interrupts served. The
+dying thread goes on with `sched_leave_addrspace`'s translation, a kernel thread's, which
+maps nothing: the pointer and the translation change in one masked hold, for a switch
+between them would bring the thread back on an ASID that a rollover may have given away.
+From there on nothing may touch user memory (a uaccess is refused by its fixup), and
+`Proc.as` is NULL on a Proc still `ALIVE`: devproc's `mem`, `maps` and `status`, weft's
+reaper and clunk, and the image join take that for an answer.
+`proc_become_zombie_locked` extincts on a Proc that still has a space.
+
 **The territory release rides the same window** (arm-6 Part D, IDENTITY-DESIGN
 9.9.1; extends #926/#68 from the handle table to the namespace). A Proc's
 Territory — its per-Proc mounts + name-based cwd — was released only at reap
@@ -369,7 +390,9 @@ inherited, a per-user encrypted-home `--single-session` 9P proxy mount included;
 login's synchronous `proxy.wait()` at logout then deadlocked on an orphan the
 kernel could not reap in time (joey blocked in `wait(login)`; login blocked in
 `proxy.wait`). `proc_release_territory_at_exit` releases it in the SAME
-last-live-thread window as the handle close, with one added subtlety: devproc's
+last-live-thread window as the handle close, and like it with interrupts served
+(`sched_body_begin`; a namespace holds up to 1,024 mounts, and their release offers the CPU;
+audit round 29, F5), with one added subtlety: devproc's
 ns read (which takes a weak ref on the Territory there) and `format_cwd` read
 `p->territory` under [[lock-proc-table]] (the #66c envelope), so the free cannot
 run lock-free the way the handle-table free does. It is a
@@ -841,7 +864,7 @@ function (each holds a reference) and no hostmem client still maps one of its
 BARs (each hostmem Burrow holds one too).
 
 The mapped-device walk moved too. A dying holder reads the space's count at its
-exit close and again at its reap, and drops its reference only at the reap, so
+exit close and drops its reference later, so
 two holders leaving at once can each read the other's reference and both skip
 the walk, and the last drop then drained with the device armed. `addrspace_unref` now runs the
 walk (`addrspace_quiesce_mapped_devices`, [[sub-kernel-addrspace]]) at the last

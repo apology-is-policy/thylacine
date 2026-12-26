@@ -490,7 +490,7 @@ a tail that neither sleeps nor is switched out at an interrupt return.
 **Amended at thread-model C1 (2026-10-22).** Exec frees no peer itself. Each
 peer is freed by the resume path of its own last switch-out (ARCH 7.3.2), so
 the commit waits until the caller is the only thread on the list
-(`proc_exec_wait_alone`, `thread_count == 1` under the Proc's thread lock) and
+(`proc_wait_alone`, `thread_count == 1` under the Proc's thread lock) and
 re-checks that, with the live count, at the swap. The bound is the same: one
 switch and one free per remaining peer, each on its own CPU.
 
@@ -1425,7 +1425,7 @@ it should not.
 **The fork.** `clone_one_vma` maps the parent's Burrow into the child at the
 same addresses, with the parent's ceiling and nothing else: no
 `VMA_FLAG_COW` (so no break or take-in-place can ever reach a page of it, and
-the parent's leaves stay writable), no payer flag, and no charge. Writes are
+the parent's leaves stay writable), a stake that does not pay, and no charge. Writes are
 then every sharer's, as the object's semantics require; I-44's "a break leaves
 every other sharer's view unchanged" is a statement about COW Burrows, which
 this never is. It is never executable, so I-12 holds; and an unmap never

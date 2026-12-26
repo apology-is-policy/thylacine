@@ -30,7 +30,6 @@ _Static_assert(!(O_PATH & (O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O
 _Static_assert(!(AT_BOGUS & (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)), "AT_BOGUS collides");
 #define hidden
 #define weak_alias(old, new)
-#define POUCH_SOCK_TAG 0x40000000
 #include "fs-under-test.h"
 #define NCALL 16
 static long nums[NCALL], args[NCALL][6];
@@ -40,7 +39,6 @@ static long r_open, r_create, r_stat, r_wstat, r_readlink;
 static unsigned fstat_mode, t_mode;
 static unsigned long t_size;
 static const char *rl_target;
-static void *pouch_sock_resolve(int fd) { (void)fd; return 0; }
 static void note_path(int i, long ptr, long len) {
  if (i < NCALL && len >= 0 && len < (long)sizeof paths[0]) { memcpy(paths[i], (const void *)ptr, (size_t)len); paths[i][len] = 0; }
 }

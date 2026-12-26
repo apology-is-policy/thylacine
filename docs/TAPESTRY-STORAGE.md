@@ -22,6 +22,9 @@ and generation stamping within the existing 160-byte per-fid reservation. If
 that reservation cannot hold the fields, revise the layout, not the bound.
 Unsupported clients retain the existing lifecycle. Initial adoption is Halcyon
 terminal content; chrome, menus, status/rail and external GL sources are excluded.
+Since 2026-12-25 `gallery` adopts it too, through libtapestry's `Window`, which any
+program with one window can use. An SDL program cannot yet: it may keep the pointer to
+its pixels while the window is hidden (S29-514).
 
 ## Wire contract
 

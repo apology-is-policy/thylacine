@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -85,7 +85,9 @@ Input (a master write — the emulator's keystrokes), in order:
    overflow, so a distinct class can never be lost behind a same-class
    run — the G-3-era F2 fix.
 3. **ICANON** — erase pops the last unflushed byte and echoes `\b \b` per column;
-   NL flushes the line *including its newline*; anything else assembles.
+   NL flushes the line *including its newline*; `^D` flushes it without itself and
+   unechoed, and on an empty line the slave's read returns 0, once (PTY-DESIGN 5);
+   anything else assembles.
 4. **raw** — straight into `m2s`.
 
 Output (a slave write) is ONLCR only, and its expansion is pair-atomic:
@@ -112,7 +114,10 @@ continues": it delivers the pending canonical line to the slave
 as raw bytes (`deliver_partial_line`) rather than discarding it, because
 discarding it dropped the head of a type-ahead line between a job's last
 output and the shell's prompt-mode re-arm — "mode writes deliver, never
-discard". Every *other* flag write leaves the assembly alone.
+discard". Every *other* flag write leaves the assembly alone. The same write takes
+the ends of input that nobody has read out of `m2s` (`leave_line_mode`): the raw
+reader is a shell's prompt, where `^D` ends the session, and one typed at a job that
+does not read would log its user out.
 
 **pts bytes are never cached, and the fail-safe is a refusal.** ptyfs
 answers `Twalkgetattr` — and every T-message it does not implement — with
@@ -146,7 +151,7 @@ readdir (the master precedent). A read on it carries the wanted poll mask
 in the Tread *offset* and gets back the revents as a u32 LE, cut to the
 read's count — POLLIN iff a line is queued or the master is gone
 (EOF-as-readable), POLLOUT iff `s2m` has room for two bytes or the master is gone
-(the write then returns at once; two, because ONLCR makes two of a newline, and a
+(the write then fails at once; two, because ONLCR makes two of a newline, and a
 writer that does not wait would be told "writable" and `EAGAIN` by turns), POLLHUP and POLLERR iff the master is gone (both
 always, the poll(2) contract; Linux's hung-up terminal answers the four bits
 too, and `select` wakes a writer by POLLERR, never by POLLHUP). `ninep::ready_answer` decides, as for
@@ -165,7 +170,8 @@ to polling fd 0, never fails the pts dance.
 ## Data structures
 
 `Pts`: the two `VecDeque` rings (`m2s`, `s2m`, 4 KiB each — the classic
-tty buffer size), the termios word, a 4095-byte ICANON assembly line, the
+tty buffer size; an entry of `m2s` is a byte or `INPUT_END`, which takes a place
+as a byte does), the termios word, a 4095-byte ICANON assembly line, the
 3-bit signal set, the winsize pair, the kernel `pts_id`, and **two
 distinct counts**:
 
@@ -251,10 +257,15 @@ master read that drained `s2m` in this pass frees room the write sees in
 the *same* pass — the [[inv-i9]] argument's output half. It re-runs
 `slave_write` (which re-cooks ONLCR and re-applies back-pressure, so
 parking the raw input is correct) and replies the count that fit: `>=1`
-is a legal short write the guest's `write_all` loops on; `0` with the
-master still present keeps it parked; `0` with the master **gone** unparks
-with `Rwrite 0` so the writer sees `WriteZero` and exits — a closed tile
-has no terminal and its `s2m` never drains. Queued writes for one pts stay
+is a legal short write the guest's `write_all` loops on; a full ring keeps
+it parked. **With the master gone a write is refused, `EIO`**, a parked one
+and a new one alike (`slave_send`, whose `SendOutcome` both arms go by): a
+closed tile has no terminal and its `s2m` never drains. The ring may have
+room still, and until 2026-12-25 the write went into it and was answered as
+written, so a program that tells its terminal, or else the log, where it put
+an unsaved text told nobody; and a full one was answered `Rwrite 0`, which
+ends a native program and a Pouch one, and which a Linux program's stdio
+tries again for ever. Queued writes for one pts stay
 **FIFO**: `h_write` refuses to `slave_write` ahead of an already-parked
 write for the same slot, so a later write never takes freed room ahead of
 an earlier parked one.
@@ -289,7 +300,7 @@ and is load-bearing for a safety property — its absence in
 ordering above (both re-attempt at the serve-loop top before the loop can
 block in `t_poll`). The write-park also holds [[inv-i20]]'s **byte
 conservation** across a park: it never acks bytes the ring did not take
-(no `Rwrite 0` on a non-empty write while the master lives) and re-runs
+(no `Rwrite 0` on a non-empty write, ever) and re-runs
 the cook on retry, so no input byte is dropped or double-counted. Each
 parked read or write pins its 9P tag until the deferred reply, which is
 [[inv-i10]] (the tag is released exactly once, at that reply) — see
@@ -351,11 +362,17 @@ The global FRAME coalescing that a compositor needs has no analogue here
   `FILE_RW`, and the fix (per-pts owner + `0600`) needs either
   per-session submounts or per-op principal forwarding, because the
   shared kernel mount arrives as SYSTEM.
-- **A cooked line goes whole or waits.** A newline whose line and terminator
+- **A ^D goes with the line mode it was typed in, also from its writer's hands.** What a
+  line mode refuses comes again in the next write, for our hosts hold it ([[sub-ptyhold]]).
+  If a `^D` is among it, `Pts.refused` keeps its length (at most 4096) and a sum, and the
+  next write that begins with those bytes is that offer. Leaving the line mode marks them
+  `gone`: a `^D` among those is dropped, at the raw prompt and in the next job's line mode
+  too (S29-575). A bare count was wrong (S29-573), for a writer may drop what was refused
+  and send other bytes. One that drops a lone `^D` and sends another loses that one key.
+- **A cooked line goes whole or waits.** A newline or `^D` whose line and terminator
   do not both fit in `m2s` is refused: nothing moves, nothing echoes, the line
   stays assembled, and the write returns short, so the writer re-offers the
-  newline (`kaua-term` and `ptyhost` wait out a count of 0 for 200 ms, then
-  drop the rest of that buffer). This is the kernel console's `#129` rule.
+  newline. This is the kernel console's `#129` rule.
   `LINE_MAX` plus the newline fits an empty ring, so no line waits for ever
   behind a reader that reads. A signal byte is not held up, even behind the
   refused newline in one write: it discards that line and whatever the write
@@ -446,9 +463,14 @@ order, transparency, no echo), the cooked battery (ICRNL+flush+ONLCR
 echo in one stroke, assembly-holds-until-NL, erase, erase-on-empty, the
 ISIG trio, the same-class-run overflow, ECHO-off no-leak, raw+ISIG,
 output ONLCR, line overflow), the ctl battery (render, atomic reject,
-winsize-changed-only, mixed apply, TCSAFLUSH, the walk grammar), and the
+winsize-changed-only, mixed apply, TCSAFLUSH, the walk grammar), the end of input
+(`selftest_input_end`: alone, after text, at a buffer's exact length, unread at a
+mode write, raw, and refused by a full ring), the
 teardown tail (drain-then-EOF, the hup edge fires once, a slave close is
-not an edge, free-on-last-unref).
+not an edge, free-on-last-unref), and the gone master
+(`selftest_gone_master`, through the 9P dispatch: a write that is taken, two
+parked ones answered in their order with what the ring took, and then
+`EIO` for a new write and for a parked one, each with its own tag).
 
 The capacity leg exercises the actual Conn binding table with all sixteen
 ordinary terminal shapes and sixteen root/transient entries. It checks the pair

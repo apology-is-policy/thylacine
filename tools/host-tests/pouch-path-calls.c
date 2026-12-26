@@ -65,8 +65,9 @@ int main(void) {
  RESET(-EISDIR); CASE("unlink-errno", tested_unlinkat(AT_FDCWD, p, 0) == -1 && errno == EISDIR && calls == 1);
  RESET(-EEXIST); CASE("mkdir-errno", tested_mkdirat(AT_FDCWD, p, 0755) == -1 && errno == EEXIST && calls == 1);
  RESET(-EXDEV); CASE("rename-errno", tested_renameat(AT_FDCWD, p, AT_FDCWD, q) == -1 && errno == EXDEV && calls == 1);
- /* rmdir's EEXIST is a directory that is not empty, under Linux's name; unlink's stays. */
- RESET(-EEXIST); CASE("rmdir-not-empty", tested_unlinkat(AT_FDCWD, p, AT_REMOVEDIR) == -1 && errno == ENOTEMPTY);
+ /* rmdir's too: POSIX has two names for a directory that is not empty, and the kernel says Linux's. */
+ RESET(-ENOTEMPTY); CASE("rmdir-not-empty", tested_unlinkat(AT_FDCWD, p, AT_REMOVEDIR) == -1 && errno == ENOTEMPTY);
+ RESET(-EEXIST); CASE("rmdir-eexist", tested_unlinkat(AT_FDCWD, p, AT_REMOVEDIR) == -1 && errno == EEXIST);
  RESET(-ENOTDIR); CASE("rmdir-errno", tested_unlinkat(AT_FDCWD, p, AT_REMOVEDIR) == -1 && errno == ENOTDIR);
  RESET(-EEXIST); CASE("unlink-eexist", tested_unlinkat(AT_FDCWD, p, 0) == -1 && errno == EEXIST);
  /* Refused before the kernel is asked. */

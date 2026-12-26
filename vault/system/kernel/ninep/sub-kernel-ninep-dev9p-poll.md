@@ -12,7 +12,7 @@ hazards: [haz-death-path-wake]
 abis: []
 design: [docs/NET-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-23
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -64,7 +64,9 @@ and the vivarium widened a zero timeout to 10 ms to hide it.
   `dev9p_close` calls BEFORE the `ready`-fd Tclunk.
 - Test accessors: `dev9p_poll_op_count_for_test` (the arm registry's
   length), `dev9p_poll_snap_count_for_test` (snapshots still linked),
-  `dev9p_poll_parked_for_test` (the kthread asleep on its park), and the
+  `dev9p_poll_parked_for_test` (the kthread asleep on its park),
+  `dev9p_poll_test_set_prepared` (run once by the next arm, between its preparation
+  and its lock), and the
   collector hold `dev9p_poll_test_hold_gc` / `dev9p_poll_gc_held_for_test` /
   `dev9p_poll_test_hold_release` (the runner's release after every test).
 
@@ -134,7 +136,9 @@ the poller looks, so the woken poller samples again.
   EVERY distinct client with a read out — a non-terminal arm or a live
   snapshot — onto an intrusive list threaded through the clients
   themselves (`poll_next`, `poll_listed`; one kthread, so one entry per
-  client and no cap), taking a session ref on each (`poll_pin`, NULL for a
+  client and no cap), beside every attached session whose server waits for a
+  reader (`p9_attached_each_starved`, looked at only while
+  `srvconn_any_starved`; [[sub-kernel-srvconn]]), taking a session ref on each (`poll_pin`, NULL for a
   test client with no attach session). It pumps each once with
   `p9_client_reader_pump_ready`, which reads only over a ready stream and
   only what is waiting (`recv_now`): no server -- pipe-served sessions are
@@ -149,8 +153,14 @@ the poller looks, so the woken poller samples again.
 - The park's condition, read under the rendez lock: the KICK generation has
   moved since the cycle sampled it (before Phase 1), or a hook flagged.
   Every change to the reads out kicks -- a generation bump, then a wake --
-  at an arm sent or answered, a snapshot sent or released, and an arm
-  cancelled at close. The kthread holds a ref and a hook on every listed
+  at an arm sent or answered, a snapshot sent or released, an arm
+  cancelled at close, a server's starved mark put up, one taken down by its
+  conn's teardown, and a session listed with one standing
+  (`dev9p_poll_kick` is the bell given to `srvconn_set_starved_bell`). A
+  mark's fall with the last byte read kicks nobody: a client listed for its server alone
+  (`poll_for_server`) whose mark no longer stands once the hook is in place
+  ends the pass instead of the park. Checked before the hook, a caller could
+  empty the ring and leave in between, and the thread would keep the session. The kthread holds a ref and a hook on every listed
   client across the park, so a read that leaves must end it, or both
   outlive the reads that named the client. With a non-terminal arm linked
   the park is bounded by the 20 ms collector sweep (`DEV9P_POLL_GC_NS`): a
@@ -162,7 +172,15 @@ the poller looks, so the woken poller samples again.
 or a full send ring as `-P9_E_AGAIN` (NP-4b, [[sub-kernel-ninep-client]]) and
 fires the completion with it; both completions leave everything alone,
 because the read is its submitter's again. A snapshot waits UNSENT for the
-core's resend; a failed arm is freed and the core bounds its park.
+core's resend; a failed arm is freed and the core bounds its park. A snapshot is
+submitted `awaited`: the arms and other parked reads of the session, which may hold
+all of the async share for good, never cost it its tag. The polling thread sends it, so
+the memory for its tag is that thread's: the TCB's has the reserve
+(`9p_client.snapshot_has_its_threads_memory`). An arm has the pool make room
+for its tag before `g_dev9p_poll_lock` (`p9_client_async_prepare`) and under it takes
+only free memory (`rpc.no_wait`); one that loses the room to another submitter is
+refused, and the next pass asks again (`dev9p.poll_in_a_full_pool`, whose hook between
+the two, `dev9p_poll_test_set_prepared`, the runner takes back after each test).
 
 **#294 cancel-at-close (`dev9p_poll_priv_release`).** An arm pins the
 poll-state + the SESSION (`p9_attached_ref`), NOT the Spoor — pinning the
@@ -213,6 +231,12 @@ Lock order (verified acyclic, documented at the file head):
 g_lock), `c->lock → rendez` (a completion's wake — leaf). No completion takes
 g_lock, so the edge from g_lock to c->lock cannot close a cycle. The registry
 lock is never held across a wakeup, a pump, a snapshot submit or an unref.
+The starved sessions are collected after `dpl_unlock`, under the session
+registry's lock, each with a holder's reference from `attached_tryref`; the one
+unref made there is never the last holder's, the list's own pin is one too. At
+the end of the pass the thread may be the last to leave, with no lock held:
+then the image cache closes the session's files on this thread, and those
+closes wait for no server ([[sub-kernel-ninep-attach]]).
 Memory ordering: a snapshot's ANSWERED is a RELEASE store the settle's cond
 ACQUIRE-loads under the rendez lock; `terminal` and `live` are RELEASE/ACQUIRE
 pairs; the kick generation is a RELEASE bump before the wakeup and an
@@ -332,7 +356,14 @@ the assert that names the rule — and `reads_every_client` (seventeen
 sessions with an arm held on each; the oldest, which the old 16-client cap
 never reached, is answered and its poller wakes; the newest answers first
 as a control). A test that appends a reply to the loopback by hand walks its
-readiness list, as a real arrival does, or the kthread never reads it. The live path: the joey net-6b boot probe,
+readiness list, as a real arrival does, or the kthread never reads it.
+A starved session's own tests are in `test_9p_srvconn_transport.c`;
+`emptied_session_is_let_go` holds the kthread between its read and its hook
+(`DEV9P_POLL_HOOK_HOLD`) while the last user closes, for a close at any other
+moment wakes it by the Tclunk it pushes. `mark_that_falls_at_the_hook` stops it
+over a mark that still stands (`DEV9P_POLL_MARK_HOLD`, one step before the
+hook) and takes the mark down there; `p9_closer.unheld_session_ends_behind_the_pump`
+uses the same stop to make the thread a session's last holder. The live path: the joey net-6b boot probe,
 `netd: net-6b ready E2E PASS`, the pty-probe's ready wire, viv-pheno-probe
 L113 (a ready socket at timeout 0), and [[gate-smp]].
 

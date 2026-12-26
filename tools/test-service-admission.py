@@ -17,6 +17,10 @@ MUTANTS=[
  ('drop-groups','out->supp_gid_count = n;','out->supp_gid_count = 0;','supplementary group retained'),
  ('owner-fallthrough','if (id->principal_id == st->uid)','if (false && id->principal_id == st->uid)','owner-first permissions'),
  ('no-teardown','if (!a->published) srvconn_teardown(a->conn);','if (false) srvconn_teardown(a->conn);','cancel prepare tears local connection'),
+ ('unpaid-queues','int rc = p9_session_charge_to(payer, exempt, msize, msize, charge) ? devsrv','int rc = (p9_session_charge_to(payer, exempt, msize, msize, charge), true) ? devsrv','nobody queues unpaid'),
+ ('refusal-keeps-the-payment','        p9_session_refund(charge);\n        devsrv_connect_release(a);\n        return rc;\n','        devsrv_connect_release(a);\n        return rc;\n','a refused open is paid back'),
+ ('refusal-keeps-the-admission','        p9_session_refund(charge);\n        devsrv_connect_release(a);\n        return rc;\n','        p9_session_refund(charge);\n        return rc;\n','a refused payer holds nothing'),
+ ('paid-and-nobody-woken','    devsrv_connect_wake(a);\n    return 0;\n','    return 0;\n','and its payer charged once'),
  ('poster-principal-uncaptured','.poster_principal = svc->poster_principal, ','',"both ends' principals stamped"),
  ('principal-crossed','post.poster_principal, post.msize','id->access.principal_id, post.msize',"both ends' principals stamped"),
 ]
@@ -30,7 +34,7 @@ def main():
   'SNAPSHOT':source('kernel/proc.c','bool proc_service_identity_snapshot','// A-1a: proc_apply_identity'),
   'ADMISSION_DECL':source('kernel/include/thylacine/devsrv.h','struct SrvServiceTarget {','// F2 close (P5-corvus'),
   'AUTHORIZED':source('kernel/devsrv.c','bool devsrv_srv_connect_authorized','s64 devsrv_open_errno'),
-  'ADMISSION':source('kernel/devsrv.c','struct srv_post_snapshot {','struct Spoor *devsrv_open_connect'),
+  'ADMISSION':source('kernel/devsrv.c','struct srv_post_snapshot {','static struct Spoor *srv_session_of('),
  }
  fixture=(ROOT/'tools/host-tests/service-admission.c').read_text()
  for key,value in pieces.items():fixture=fixture.replace('/* ACTUAL_'+key+' */',value)

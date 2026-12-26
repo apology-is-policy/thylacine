@@ -54,6 +54,11 @@ EXCLUDE_EXACT = {
 EXCLUDE_BASENAME = {
     # nothing yet beyond the .mm rule below
 }
+EXCLUDE_BELOW = (
+    # The driver of an OPL3 board on a serial port of the host, under the Affero GPL, version 3
+    # (patches/0009): not in the program, and so not on its terms.
+    "hardware/RetroWaveLib/",
+)
 
 def sources_of(srcdir, sub):
     mk = os.path.join(srcdir, sub, "Makefile.am")
@@ -92,8 +97,13 @@ def main():
                 continue  # macOS Objective-C++
             if rel in EXCLUDE_EXACT or os.path.basename(rel) in EXCLUDE_BASENAME:
                 continue
+            if rel.startswith(EXCLUDE_BELOW):
+                continue
             if rel in seen:
                 continue
+            with open(os.path.join(srcdir, rel), encoding="utf-8", errors="replace") as f:
+                if "affero" in f.read(4096).lower():
+                    sys.exit(f"dosbox-x-sources: {rel} is under the Affero GPL, on whose terms the whole program would be then")
             seen.add(rel)
             out.append(rel)
     print("\n".join(out))

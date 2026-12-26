@@ -543,7 +543,7 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 | `HwResourceExclusive` (at most one alive handle per hw kobj across all procs) | `kobj_mmio_create`'s `g_mmio_claims` overlap scan + `kobj_irq_create`'s `g_intid_claimed` bitmap. P4-Ib + P4-Ic2 kernel-MMIO-reservation. **DMA case (P4-Ic5b1b)**: `kobj_dma_create` calls `alloc_pages` which returns a fresh contiguous page chunk per allocation; the buddy allocator's free-list partitioning structurally prevents two live `KObj_DMA` from sharing PA. No explicit claim table is needed because the page allocator IS the claim layer. |
 | `HwHandleImpliesCap` (every hw-handle holder has CAP_HW_CREATE) | Syscall handlers gate on `__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE` before allocating. `ReduceCaps` (spec; future syscall) refuses to drop CAP_HW_CREATE while holding hw handles (R9 F150 implementer note). |
 | `WalkChildIsSrv` (every via="walk" handle points at a `KObj_Srv` kobj) | `devsrv`'s walk op allocates the child Spoor with the `KObj_Srv` kind; `/srv` being its own Dev makes this structural. Pins CORVUS-DESIGN.md C-22 (the connection's kernel-stamped identity is unforgeable across a 9P walk). P5-corvus-srv-impl-a3 (the `devsrv` walk op). |
-| `AccountHandlesAtOrigin` (every `KObj_Account` handle held by the Proc that made it) | `KOBJ_ACCOUNT` is absent from `KOBJ_KIND_TRANSFERABLE_MASK`, so `handle_slot_may_alias` refuses it to `handle_dup`, `handle_dup_to` and the fork copy, and `handle_table_endow` (a spawn's files) takes only `KOBJ_SPOOR`. `SPAWN_EXT_ACCOUNT` names the handle and gives the child none. `account.handle_is_the_control`, `account.fork_does_not_copy_the_handle`, `capacity-probe`'s `account-child` mode and `account-exec-closes`. |
+| `AccountHandlesAtOrigin` (every `KObj_Account` handle held by the Proc that made it) | `KOBJ_ACCOUNT` (and `KOBJ_ACCOUNT_WATCH`, which reads its holder's own) is absent from `KOBJ_KIND_TRANSFERABLE_MASK`, so `handle_slot_may_alias` refuses it to `handle_dup`, `handle_dup_to` and the fork copy, and `handle_table_endow` (a spawn's files) takes only `KOBJ_SPOOR`. `SPAWN_EXT_ACCOUNT` names the handle and gives the child none. `account.handle_is_the_control`, `account.fork_does_not_copy_the_handle`, `capacity-probe`'s `account-child` mode and `account-exec-closes`. |
 | `SrvHandlesAtOrigin` (every `KObj_Srv` handle held by its origin proc) | `KObj_Srv` is non-transferable *structurally*: absent from `KOBJ_KIND_TRANSFERABLE_MASK` (so `kobj_kind_is_transferable(KOBJ_SRV)` is false), placed in the third partition `KOBJ_KIND_SRV_MASK`; three pairwise-disjoint + one completeness `_Static_assert` over the kobj_kind masks pin the partition. `handle_dup` rejects it via `!kobj_kind_is_transferable` (NoSrvDup). Any cross-Proc transfer path gates on `kobj_kind_is_transferable`, which excludes it. **Landed P5-corvus-srv-impl-a1** (the `KObj_Srv` kind + the masks + the `handle_dup` rejection). |
 
 ### P2-Fa landed
@@ -1162,23 +1162,23 @@ Spec action ↔ impl mapping:
 | `Register` | `kernel/poll.c::poll_scan_one` (first scan); `kernel/pipe.c::devpipe_poll`; `kernel/srvconn.c::srvconn_poll` (BOTH endpoints, selected by its `client` argument); `kernel/devsrv.c::svc_listener_poll` + `devsrv_poll` + `srv_handle_poll` | `dev->poll(spoor, events, pw)` for KObj_Spoor; `srv_handle_poll(obj, events, pw)` for KObj_Srv. Each installs the hook AND samples readiness in one locked step under the object's lock(s) (`r->lock` for pipe; `c2s.lock` + `s2c.lock` for SrvConn; `g_srv_registry.lock` for SrvService). |
 | `EvaluateFirst` | `kernel/poll.c::sys_poll_for_proc` (the verdict after `poll_collect`) | Return on `ready_count > 0`, or on `poll_expired` -- the clock: always at timeout 0, else `now >= deadline`. |
 | `TSleepCommit` | `kernel/poll.c::sys_poll_for_proc` (the `tsleep` on the poller's private rendez with `poll_cond_any_flagged`) | The flag scan + the sleep transition are atomic under the rendez lock; a set flag beats the deadline (tsleep.tla). |
-| `Rearm` | `kernel/poll.c::poll_unhook_all` | `poll_waiter_list_unregister` every hook, THEN `handle_put` every retained ref (the RW-2 2C-F1 order), then clear each `pw->ready` -- unlisted, so no producer can race the clear. |
+| `Rearm` | `kernel/poll.c::poll_sweep`, at the end of every `poll_pass` | `poll_waiter_list_unregister` every hook; the pass's slots, `ready` flags included, are gone with its frame, and `sys_poll_for_proc_spoors` THEN does a `handle_put` of every ref (the RW-2 2C-F1 order). The next pass begins with clear hooks. |
 | `LoopCheck` / `ParkDeath` / `StopResume` | `kernel/poll.c::sys_poll_for_proc` (the loop's `thread_die_pending` + `proc_stop_requested` -> `proc_stop_sleeper_park`) | With every hook off. `SLEEP_INTR` from the park is `ParkDeath`. |
-| `Resample` / `FinalSample` | `kernel/poll.c::sys_poll_for_proc` (the re-registering `poll_scan_one(..., expired ? NULL : &waiters[i], &held[i], &snaps[i])` loop) | The first scan's install-and-sample again, and a fresh snapshot per remote fd. A pass that begins past the deadline -- timeout 0, or the pass after the park timed out -- passes a NULL hook (`ScanHooks`: sample-only). |
+| `Resample` / `FinalSample` | `kernel/poll.c::poll_pass` (the re-registering `poll_scan_one(..., expired ? NULL : &e->waiter, &e->snap)` loop), over what `poll_resolve_one` resolved for this pass | The first scan's install-and-sample again, and a fresh snapshot per remote fd. A pass that begins past the deadline -- timeout 0, or the pass after the park timed out -- passes a NULL hook (`ScanHooks`: sample-only). |
 | `Die` / `StopRequest` waking a sleeper | `kernel/proc.c::proc_group_terminate`'s cascade; `proc_stop_wake_sleepers_locked` | Wake the private rendez; tsleep re-loops through `TSleepCommit`. |
 | `NotePost` (ARCH 8.8.3) | `kernel/notes.c::notes_post` arms the caught latch (`notes_arm_caught_note_locked`); `kernel/proc.c::proc_caught_note_wake` wakes each thread's `rendez_blocked_on` except its `debug_rendez` | The wake re-loops tsleep exactly as `Die`'s does. The stop parks are skipped, so both ride the note out. |
 | `TSleepCommit`'s caught branch | `kernel/sched.c::tsleep_common`'s caught arm (`caught_ok && !cond && thread_caught_note_unwinds`), reached through poll's `tsleep_noteintr` | Last in tsleep's order, after the die-check. `TSLEEP_NOTEINTR` goes straight to the sweep and returns `-T_E_INTR`: the thread holds the note's claim, so it never parks again in the call. |
-| `CaughtNow` / `Eintr` in the three verdicts | `kernel/poll.c::sys_poll_for_proc_spoors`: `thread_caught_note_unwinds(t)` between `ready_count > 0` and `poll_expired`; `sys_poll_sleep_for` asks it after a `TIMEDOUT` and at timeout 0 | Linux do_poll's order: readiness, then the signal, then the deadline (`EintrNotOverReady`, `NoZeroOverCaught`). Without it a producer that keeps a flag set keeps the poller from tsleep's arm (`CaughtTerminates`). |
+| `CaughtNow` / `Eintr` in the three verdicts | `kernel/poll.c::poll_pass`: `thread_caught_note_unwinds(t)` between `ready_count > 0` and `poll_expired`; `sys_poll_sleep_for` asks it after a `TIMEDOUT` and at timeout 0 | Linux do_poll's order: readiness, then the signal, then the deadline (`EintrNotOverReady`, `NoZeroOverCaught`). Without it a producer that keeps a flag set keeps the poller from tsleep's arm (`CaughtTerminates`). |
 | `EvaluateWake` | `kernel/poll.c::sys_poll_for_proc` (the same verdict, on every pass after a park) | Every tsleep return goes round (a flag is a hint; TIMEDOUT may be the retry timer's): unhook, die/stop checks, scan, settle, collect, then ready -> return, `poll_expired` -> return 0, else count a re-sleep (`g_poll_resleeps`), `sched_yield_hint`, arm and park again. (The noise backstop this row used to name is gone with the preemption point, ARCH 8.12.) |
 | `SnapshotAnswer(f)` | the send: `poll_scan_one` -> `Dev.poll_snapshot` (`kernel/dev9p_poll.c::dev9p_poll_snapshot`); the answer: `dev9p_poll_snap_complete` (under `c->lock`, from the kthread's demux) | The answer writes the poller's `struct poll_snap` slot, stores `POLL_SNAP_ANSWERED` (RELEASE), and wakes the poller's rendez. `MayDecide` is `kernel/poll.c::poll_settle` (+ `poll_cond_settled`): no SENT or UNSENT slot; `poll_collect` then releases every snapshot (the `c->lock` barrier) before it reads one. |
 | `Arm` | `kernel/poll.c::poll_arm_remote` -> `Dev.poll_arm` (`kernel/dev9p_poll.c::dev9p_poll_arm`) | Only when the call will park, after the verdict: the hook on the poll-state's list FIRST, then an arm on the wire (a covering one reused, else a union arm, linked only once its submit returned 0). Returns 0 when a shortage, a dead session or no memory left the fd uncovered. |
-| `SettleDeath` | `kernel/poll.c::poll_settle` returns -1 on `TSLEEP_INTR` | The caller goes to the sweep, which releases every snapshot still out (`poll_release_snaps`, the Tflush) before `poll_unhook_all` drops the refs. |
+| `SettleDeath` | `kernel/poll.c::poll_settle` returns -1 on `TSLEEP_INTR` | The pass goes to its sweep, which releases every snapshot still out (`poll_release_snaps`, the Tflush); the refs are dropped after the pass. |
 | `RetryWake` | `kernel/poll.c::sys_poll_for_proc`: a park `poll_arm_remote` did not cover sleeps to `min(deadline, now + POLL_ARM_RETRY_NS)` (10 ms), counted in `g_poll_arm_retries` | On TIMEDOUT the clock decides: before the call's deadline the loop goes round like any wake (`retry_is_timeout`'s obligation). |
 | `MakeReady(f)` | devpipe: `kernel/pipe.c::devpipe_close` + `devpipe_read` (drain) + `devpipe_write` (append). srvconn: EVERY ring mutation and the teardown — `srvconn_client_send` / `_send_frame` / `_send_blocking` (c2s fill), `srvconn_server_send` / `_send_blocking` (s2c fill), `srvconn_client_recv` (s2c drain), `srvconn_server_recv` / `_recv_blocking` (c2s drain), `srvconn_io_nonblock` (all four), `srvconn_teardown`. devsrv listener: `kernel/devsrv.c::srv_conn_open_for_proc` (push) + `srv_proc_exit_notify` (tombstone) + `srv_registry_reset`. | Every readiness site calls `poll_waiter_list_wake` AFTER releasing the object lock it mutated under. For a SrvConn the one list carries four edges for two endpoints, so each walk is `MakeReady` for some pollers and `OtherEvent` for the rest. |
 | `OtherEvent(f)` | the same walks, seen from a poller that asked about something else | Until 2026-09-21 only the c2s-fill edge and the teardown walked the SrvConn list: a client poller was never woken by its reply, and a nonblocking server polling POLLOUT was never woken by a blocking client drain. |
 | `Retract(f)` | any competing consumer: a second reader of the pipe / the connection | No walk. |
 | `Timeout` | `kernel/sched.c::tsleep` deadline (landed, P5-tsleep) | poll's timeout IS a `tsleep` deadline. |
-| `NoStaleHook` / `NoSnapshotOutlivesCall` (the sweep) | `kernel/poll.c::sys_poll_for_proc` (the `unregister_and_return:` label -> `poll_release_snaps`, then `poll_unhook_all`) | Every exit path goes through the sweep; it is idempotent over a pass that already released and unhooked. |
+| `NoStaleHook` / `NoSnapshotOutlivesCall` (the sweep) | `kernel/poll.c::poll_pass` (the `sweep:` label -> `poll_sweep`: `poll_release_snaps`, then every hook off its list) | Every way out of a pass goes through the sweep, for the slots stand in its frame; the release is idempotent over a pass that already did it. |
 | the fourteen `BUGGY_*` | (none) | The disciplines the impl upholds: register-then-observe in every `.poll`; a walk at every readiness site; the unconditional sweep; clear-THEN-sample (a hook goes back on clear); sleep again on an empty re-sample; the loop's own die-check and stop park; and, from NP-4, settle every snapshot before deciding, abandon every unanswered one at the sweep, bound a park any arm failed to cover by the retry timer, and never take that timer's expiry for the call's timeout; and, from ARCH 8.8.3, ask for a caught note in every pass that found nothing, after the readiness and before the deadline. |
 
 cfgs run with `-deadlock`; `poll.tla`'s `Done` self-loop keeps a
@@ -1207,8 +1207,8 @@ poller, two objects, a clock. An object is ready at a time that nobody announces
 | `Ask(o)` (sample, hook and time in one step) | `pci_irq_ready_locked` under `rendez.lock` (from `kobj_irq_poll`); `proc_seat_poll` under `g_proc_table_lock`; both call `poll_waiter_due` |
 | the same for an account | `account_poll`: the hook, then the sample under the tree lock, then the time, which is 10 ms after the last read and so only moves later (SHARED-MEMORY-ACCOUNTING 18) |
 | a last pass names no time | `poll_waiter_due` with a NULL `pw` |
-| `Begin` (hooks off, times cleared) | `poll_unhook_all` in `kernel/poll.c`, then `poll_expired` |
-| `Park` / `ParkEnd` | `poll_first_due` and the two comparisons before `tsleep_noteintr` in `sys_poll_for_proc_spoors` |
+| `Begin` (hooks off, times cleared) | `poll_sweep` at the end of the pass before and `slots_init` at the start of this one, in `kernel/poll.c`; then `poll_expired` |
+| `Park` / `ParkEnd` | `poll_park.due_ns`, the first time a pass was named (`slots_init` clears it), and the two comparisons before `tsleep_noteintr` in `poll_pass` |
 | `WakeClock` goes round | the loop: whatever `tsleep` returned, the next pass samples |
 | `Deliver`, `Move` to an earlier time (a walk) | `kobj_irq_wake` after a dispatch; `seat_moved_locked` |
 | `Move` to a later time (no walk) | the retry arm of `pci_irq_complete`; SEAT_RENEW in `proc_seat_op` |
@@ -1423,7 +1423,7 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 |---|---|---|
 | `CookData` (a non-signal input byte becomes ring data) | `server.rs::Ptys::master_write` — the per-byte input cook (ICRNL → ISIG → ICANON assembly/flush \| raw push into `m2s`) | `RingConserved` (`SignalXorByte`'s data leg): every consumed non-signal byte is ring data on the raw arm; the cooked arm's assembly and its dispositions sit above the model (`spec-pty`). |
 | `CookSignal` (an ISIG control char raises, is NOT a byte) | `server.rs::Ptys::master_write` — the ISIG arm (collect the class into `p.sigs`, `continue` = never enqueued, never echoed); raised by `h_write`'s master arm via the pts-scoped `t_tty_signal` | `SignalXorByte`: signal XOR data per consumed byte (the `signal_also_byte` counterexample). `SignalToFgOnly` rides the kernel seam (the server names only `(pts_id, class)`). |
-| `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. |
+| `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_send` over `slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. The code does less than the model since 2026-12-25: after `CloseMaster` it refuses the write (`EIO`), where the model's guard has no `~mClosed` and still lets the ring take a byte. Every state of the code is one of the model's, so what holds of the model's states holds of the code's. |
 | `SlaveDrain` / `MasterDrain` (a reader drains its ring) | `server.rs::Ptys::slave_read` / `master_read` → `ring_drain` (Data while non-empty **regardless of the peer's closure** = drain-then-EOF) | `TeardownDrainsThenEof` (the `lost_teardown_byte` counterexample): a byte in the ring is delivered before EOF. |
 | `SlaveSleep` / `MasterSleep` (a reader parks on empty-but-open) | `server.rs::Conn::h_read` — `RecvOutcome::WouldBlock` → a `PendingRead` parks (`Disp::Deferred`); `Conn::poll_reads` at the serve-loop top re-drains + delivers the held `Rread` | `NoStuckMasterReader`/`SlaveCanRead` (the I-9 family): ptyfs is single-threaded, a ring fills only via a serviced frame, so every parked read is re-checked before the loop parks. |
 | `CloseMaster` / `CloseSlave` (an endpoint fully closes) | `server.rs::Conn::close_endpoint` at every opened-endpoint drop (`fid_clunk` / `fid_set` / `teardown` / `drop_all_fids` — a dying emulator connection IS carrier loss); `ring_drain`'s `other_open == 0` arm returns `Eof` only on an EMPTY ring | drain-then-EOF as above. The `CloseMaster` → `tty:hup` raise (PTY-2d): `open_dec` reports the `n_master` 1→0 edge and `close_endpoint` raises `TTY_SIG_HUP` before the unref. `HupAtMostOnce` is BY CONSTRUCTION — exactly one master fd per pts can ever exist (mint-only; no walk resolves a master path; 9P forbids walking FROM an opened fid; a walk to an existing newfid is rejected), so the edge fires at most once per pts lifetime. |
@@ -1445,9 +1445,9 @@ or two who charge, refund and are refused, a poller, another program that only a
 
 | Config | Checked | Result | Distinct |
 |---|---|---|---|
-| `pressure.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | not run yet |
-| `pressure_beside.cfg` | the same | clean | not run yet |
-| `pressure_levels.cfg` | the same | clean | not run yet |
+| `pressure.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | 3393219 |
+| `pressure_beside.cfg` | the same | clean | 2154388 |
+| `pressure_levels.cfg` | the same | clean | 3798612 |
 | `pressure_reached.cfg` | `Reached` | red on purpose | -- |
 | `pressure_one_look_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_clears_late_buggy.cfg` | `NothingMissed` | violation | -- |
@@ -1469,7 +1469,7 @@ one queue, a shell, a job with one reader.
 |---|---|
 | `Ask` | `pts_reader_of` under `g_pts_lock`, from `dev9p_read` and `dev9p_read_tty` |
 | `Decide` / `StopSelf` | the two halves of `proc_job_read_behind`'s hold of the table lock: `pts_reader_of` again, then the fan of `tty:ttin` |
-| `Send` / `Mark` | `client_stop_ends`, asked before each push: a stop pending, then `job_continued` |
+| `Send` / `Mark` | `client_stop_came`, asked in the hold that builds and pushes (`client_await_frame_locked` with `stop_ends`): a stop pending, then `job_continued` |
 | `Push` / `Answer` | the read with `P9_DATA_NOWAIT` in `dev9p_read_tty`; ptyfs's answer to it |
 | `WaitEnds` | `poll_readable` in `kernel/poll.c`: ready, hung up, or `Thread.job_continued` |
 | `Begin` / `End` | `proc_job_resume_one_locked`: `job_continued` on every thread, then the stop lifted, then every sleeper woken |
@@ -1478,8 +1478,8 @@ one queue, a shell, a job with one reader.
 
 | Config | Checked | Result | Distinct |
 |---|---|---|---|
-| `pty_read.cfg` | `TypeOk`, `NoTheft`, `FrontRuns` | clean | not run since the audit of 2026-12-25 |
-| `pty_read_liveness.cfg` | safety + `BehindStops` + `JobReads` | clean | not run since the audit of 2026-12-25 |
+| `pty_read.cfg` | `TypeOk`, `NoTheft`, `FrontRuns` | clean | 8289 |
+| `pty_read_liveness.cfg` | safety + `BehindStops` + `JobReads` | clean | 8289 |
 | `pty_read_window.cfg` | `Window` | red on purpose | -- |
 | `pty_read_buggy_waits_at_server.cfg` | `NoTheft` | violation | -- |
 | `pty_read_buggy_asks_once.cfg` | `NoTheft` | violation | -- |
@@ -1807,6 +1807,7 @@ C6 (spec-first) adds identity: `pidtid`, the threads whose tid is the pid
 | `Claim` (under `g_proc_table_lock` AND `threads_lock`) | `kernel/proc.c::group_terminate` -- the set-once `group_exit_msg` CAS + code/sig/close flags inside the Proc's thread lock, callers holding `g_proc_table_lock` | a reader under either lock reads the claim exactly |
 | `ExitDecide(t)` (one `threads_lock` hold: another live -> commit EXITING + `live--`; else the last out -> "closing") | `kernel/proc.c::thread_exit_self` / `exits_term`, via `thread_commit_exiting_locked` (the only writer of `THREAD_EXITING`) | `OneLastOut`, `NoOrphanedProc`, `LiveMatches` |
 | `ExitRead` / `ExitApply` (`BUGGY_COUNT_SPLIT`) | (none -- the read of the live count and the commit in separate holds) | `thread_reap_buggy_count` violates `NoOrphanedProc` (both see another live, neither is last, nobody publishes ZOMBIE) |
+| `Leave(t)` (the last out leaves the address space once it is the only thread on the list; ARCH 7.9) | `kernel/proc.c::proc_leave_space_at_exit`, between `proc_exit_last_out` and the territory: `proc_wait_alone`, then `proc_leave_space_locked` under `g_proc_table_lock` | `NoSwapWhileOnCpu`; `thread_reap_buggy_leave_early` (no wait) violates it |
 | `CloseDone(t)` (one `g_proc_table_lock` hold: the commit under the nested `threads_lock`, then ZOMBIE) | the last-out tail of `thread_exit_self` / `exits_term`: `proc_release_territory_at_exit`, the commit, `proc_become_zombie_locked` | `CloseStable` (the drop-and-retake's premise), `ZombieImpliesAllExiting` |
 | `CloseZombie` / `CloseCommit` (`BUGGY_ZOMBIE_BEFORE_COMMIT`) | (none -- ZOMBIE published in a hold before the commit) | `thread_reap_buggy_zombie` violates `ZombieImpliesAllExiting` (`wait_pid_for` extincts on a ZOMBIE with a live thread) |
 | `SwitchOut(t)` (the final `sched()` of an EXITING thread; the resume path that clears `on_cpu` keeps it in a local) | `kernel/sched.c`: both resume tails (`sched()` after `cpu_switch_context`, `sched_finish_task_switch` for a new thread's trampoline) read the decision (EXITING, not `g_kproc`) BEFORE the RELEASE clear of `prev->on_cpu`, while `on_cpu` still pins the thread | `NoParkedDead`, `ExitedThreadsFreed` |
@@ -1818,7 +1819,7 @@ C6 (spec-first) adds identity: `pidtid`, the threads whose tid is the pid
 | `DieDecide(t)` / `ExitDecide(t)` (the exit body, driven by a death or not) | `thread_exit_self` from the die-checks, or from the thread's own exit; `exits_term` sends a thread an exec dooms there as it sends one in a dying group, and `sys_exit_group_handler` makes no group claim for it, so a doomed thread's own `exits()` or exit_group is an exit body, never a `Claim` (ARCH 7.3.3, operator vote 2026-10-26) | (fairness: only a death obliges an exit) |
 | `ExecCheck` / `ExecDoom` (`BUGGY_EXEC_PERTHREAD`) | (none -- LINEAGE L-2b's first sketch: per-thread die flags, the own-flag check and the peers' flags in two holds) | `thread_reap_buggy_exec_perthread` violates `DoomedNeverLast` (two execs doom each other; the last closes the Proc with no group death) |
 | `ExecAbort(s)` (group death reaches the execer: claim cleared, exec abandoned) | `kernel/proc.c::proc_exec_claim`'s wait: `sleep_death_only` until `live_threads == 1`, woken by `proc_exec_live_dropped_locked` at each `live_threads` decrement; returns failure on `thread_group_death_pending(self)` and `sys_execve_core` drops the new image | `ExecResolves` |
-| `ExecSwap(s)` (the swap, once `s` is the only thread on the list; clears the claim; `s` takes the pid as its tid, C6) | `kernel/proc.c::proc_exec_replace`: waits for `thread_count == 1` under the thread lock, then re-checks it at the swap under `g_proc_table_lock` with the thread lock nested, and there clears `exec_task` and sets `self->tid = p->pid` | `NoSwapWhileOnCpu` (F-1, and no peer of the old image survives); `thread_reap_buggy_exec_early` (the swap once the caller is the only LIVE thread) violates it. `PidNamesOne` (the old main has left the list before the execer takes its tid -- its free may follow -- so a tid lookup of the pid, which walks the list under the thread lock, finds one thread) |
+| `ExecSwap(s)` (the swap, once `s` is the only thread on the list; clears the claim; `s` takes the pid as its tid, C6) | `kernel/proc.c::proc_exec_replace`: waits for `thread_count == 1` under the thread lock (`proc_wait_alone`), then re-checks it at the swap under `g_proc_table_lock` with the thread lock nested, and there clears `exec_task` and sets `self->tid = p->pid` | `NoSwapWhileOnCpu` (F-1, and no peer of the old image survives); `thread_reap_buggy_exec_early` (the swap once the caller is the only LIVE thread) violates it. `PidNamesOne` (the old main has left the list before the execer takes its tid -- its free may follow -- so a tid lookup of the pid, which walks the list under the thread lock, finds one thread) |
 | `Init`'s `pidtid = {Main}` (C6: a Proc's first thread takes the pid) | `kernel/thread.c::thread_id_for` (the first create to set `PROC_FLAG_MAIN_TID` takes `proc->pid`; every later create draws from `kernel/proc.c::proc_id_alloc`, the one id space) | `PidNamesOne` |
 | `ExecClaim(s)` with `BUGGY_PID_AT_CLAIM` | (none -- the execer taking the pid in the claim's hold, while the old main may still be linked and live) | `thread_reap_buggy_pid_at_claim` violates `PidNamesOne` |
 | `WaitPid` (C1: frees only the Proc, once the count read under the zombie's thread lock is zero) | `kernel/proc.c::wait_pid_for`: after `proc_unlink_child`, waits for `thread_count == 0` read under the zombie's `threads_lock`, then `proc_free` | `ProcFreedLast`, `EventuallyReaped`; `thread_reap_buggy_waitpid_unlocked` (a bare load of the count) violates `ProcFreedLast` |
@@ -2160,29 +2161,34 @@ the design's central claim is liveness: a sync op that waits for a tag gets
 one. One session, tags counted (`9p_client.tla` owns tag identity, I-10).
 Two sync threads (fair server replies; a stop may last forever; a death
 abandons with a Tflush), two async issuers (replies deferrable forever).
-`Limit = 2 * OpsMax` in the clean cfg: the headroom argument at its tight
-case (the kernel's 65535 tags are 2 * 32767 + 1).
+A chunk adds `Chunk = 2 * OpsPart` tags in the clean cfg: the headroom
+argument at its tight case, as in the kernel (half of the table to ops, a
+quarter to async ones; its 65535 tags are 2 * 32767 + 1). Since 2026-12-24 the
+table grows, or never does (`Grow` has no fairness): both claims hold without
+memory.
 
 | Spec action | Implementation site |
 |---|---|
-| `Take(s)` | a sync op's `alloc_tag(s, false)` in `p9_session_send_*`, behind `client_await_tag_locked` -> `client_drain_until_free_tag` (TP-2) |
+| `Take(s)` | a sync op's `alloc_tag(s, false)` in `p9_session_send_*`, behind `client_await_frame_locked` (TP-2; ARCH 21.13) |
 | `ReplySync(s)` | `demux_frame_locked` dispatching a sync reply into the op's result (TP-1) |
 | `Die(s)` / `Rflush(s)` | `client_run`'s `CLIENT_WAIT_DIED` abandon (`p9_session_send_flush`) / the ownerless Rflush arm of `demux_frame_locked` |
 | `Submit(a)` / `ReplyAsync(a)` | `p9_client_submit_async` (refused `-P9_E_AGAIN` past `P9_ASYNC_MAX`, TP-3) / the async arm of `demux_frame_locked` |
-| `OpRoom` | `alloc_tag`'s op-share check, `n_active - n_flush < ops_max` (`P9_OPS_MAX`); a Tflush (`alloc_tag(s, true)`) skips it and takes any free entry, growing the table (TP-3) |
+| `OpRoom`, `AsyncMax`, `Grow` | `share_room` in `9p_session.c`: a kind's ops in flight against its part of the table and `P9_OPS_MAX` or `P9_ASYNC_MAX`, growing the table when the part is full; a Tflush (`alloc_tag(s, true)`) skips it and takes any free entry |
 
 | Cfg | Verdict | States |
 |---|---|---|
-| `tag_pool.cfg` | clean: TypeOK, TagsFit, FlushAlwaysFits; SyncProgress | 268 distinct |
-| `tag_pool_buggy_no_async_cap.cfg` | SyncProgress violated (two deferred async ops hold the op share; a sync op waits forever) | 304 distinct |
-| `tag_pool_buggy_waiter_applies.cfg` | SyncProgress violated (a stored reply waits on a thread that stays stopped) | 360 distinct |
-| `tag_pool_buggy_no_flush_headroom.cfg` | FlushAlwaysFits violated (a death finds no tag for its Tflush) | 127 distinct (at the halt) |
+| `tag_pool.cfg` | clean: TypeOK, TagsFit, FlushAlwaysFits; SyncProgress | 668 distinct |
+| `tag_pool_buggy_no_async_cap.cfg` | SyncProgress violated (two deferred async ops hold the op share; a sync op waits forever) | 704 distinct |
+| `tag_pool_buggy_waiter_applies.cfg` | SyncProgress violated (a stored reply waits on a thread that stays stopped) | 936 distinct |
+| `tag_pool_buggy_no_flush_headroom.cfg` | FlushAlwaysFits violated (a death finds no tag for its Tflush) | 211 distinct (at the halt) |
+| `tag_pool_buggy_whole_shares.cfg` | SyncProgress violated (shares of the whole table, memory refused: deferred async ops hold every tag there is) | 754 distinct |
+| `tag_pool_buggy_whole_shares_flush.cfg` | FlushAlwaysFits violated (the same, and ops leave a Tflush none) | 374 distinct (at the halt) |
 
-TLC 2026-10-07, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
+TLC 2026-12-24, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
 (verdicts by name, counts pinned). Regressions: `9p_client.full_pool_sync_op_gets_a_tag`
 (part 3), `.stopped_owner_reply_frees_tag` (part 4), `.tag_table_grows` (part 1),
 `.abandon_flush_fits_full_share` + `9p_session.flush_headroom_grows_table`
-(`FlushAlwaysFits`), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
+(`FlushAlwaysFits`), `9p_session.shares_follow_the_table` (both, in a table refused memory), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
 (the async share).
 
 ## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first; reworked at the round-1 audit; KClose's fairness dropped at round 2, every count unchanged; remodelled 2026-12-15 for FT-3, below)
@@ -2205,8 +2211,8 @@ a slot is owed).
 | Spec action | Implementation site |
 |---|---|
 | `Take(s)` | `p9_session_send_walk` / `_walkgetattr`'s `slot_reserve` (the slot starts `slot_unsent`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` |
-| `WPush(s)` / `CPush(s)` | `client_send_flow`'s whole-frame push (before a pending stop parks it) or `p9_client_submit_async`'s, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
-| `WTakeBack(s)` / `CTakeBack(s)` | `CLIENT_SEND_NEVER` -> `client_take_back_unsent_locked` (`abort_unsent` frees a walk's slot; `retract_unsent` re-binds a Tclunk's fid) + a progress signal; `KClose(s)` the closer kthread's Tclunk for the handed fid |
+| `WPush(s)` / `CPush(s)` | `client_push_locked`, in the hold of `c->lock` that built the frame (ARCH 21.13: `Take` and the push are one step of a blocking sender, so the model allows more than the code does), or `p9_client_submit_async`'s, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
+| `WTakeBack(s)` / `CTakeBack(s)` | none of a blocking sender's since ARCH 21.13; `p9_client_submit_async` takes a refused frame back in the hold that built it (`p9_session_retract_unsent`; no signal, since nobody saw the slot taken); `KClose(s)` the closer kthread's Tclunk for the handed fid |
 | `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`; `BUGGY_REFUSE_AT_ONCE` = the as-built `return -1` -> `-P9_E_IO` |
 | `Recv(s)` | `P9_SLOT_OWED` -> `client_pump_or_park_locked` (reader when none is active); with `P9_SLOT_STAGED` the waiter parks (`client_park_for_progress_locked`); `BUGGY_PUMP_STAGED` pumps on STAGED too |
 | `ReplyWalk(s)` | `slot_bind` / `clear_outstanding` -> `slot_release` |
@@ -2253,6 +2259,56 @@ TLC 2026-11-25, `-workers 1 -lncheck final`; the FT-3 remodel 2026-12-15 on thyl
 clean cfg listed as buggy each fail it). Regressions: the kernel tests
 `9p_client.full_fid_*` (`full_fid_staged_slot_parks` is `BUGGY_PUMP_STAGED`'s)
 and the device witness `ls-fid-table`, red on the as-built kernel.
+
+## send_room.tla — a 9P request waits for a tag and for room before it is built (2026-12-25; model-first)
+
+Written before the code of ARCH 21.13. One session: threads that send small and
+large frames and wait for the answers, async requests that go at once or not at all
+and may never be answered, a server that reads its ring in order and answers what it
+has read when it likes, one reader at a time. Tags are counted (`9p_client.tla` owns
+their identity, `tag_pool.tla` the shares and the memory), fid slots are
+`fid_table.tla`'s.
+
+Extended the same day by audit round 25, whose findings F1, F2 and F6 it could not show:
+a reply may come in two parts (`Parts`), a note may interrupt a call, which then waits for
+room for its Tflush holding its request's tag (`Noted`, `HeldBack`), and another thread may
+give a tag back with no reply (`Kept`; in the code it is a fid slot).
+
+| Spec action | Implementation site (`kernel/9p_client.c`) |
+|---|---|
+| `Send(t)` | `client_await_frame_locked` returns 0, then the build and `client_push_locked` in the same hold of `c->lock` |
+| `Wait(t)` | the same loop with a tag or room missing: `client_pump_or_park_locked` with `room` = the frame's size when room is missing |
+| `Read(t)` / `RoomFirst(t)` | `client_reply_or_need_locked`: `NEED_READ`, then `do_reader_recv_frame` with `now` until a frame is whole / `NEED_ASK` with room (`BUGGY_TO_THE_END`: a recv that blocks for the rest of a frame) |
+| `Wake(t)`, `WakeAll`, `WakeRoom` | `send_progress` and `send_waiters_list`; the hook that `send_ready` files on the transport's room list |
+| `Give`, `WakeGiven` | `p9_session_drop_held` or `p9_session_fid_unqueue`, then `client_send_progress_signal`: heard by a parked waiter and by one that reads and does not lack room (`BUGGY_READER_DEAF`: by the parked alone) |
+| `Note(t)`, `Send(t)` from `fwant` | a caught note ends `client_wait`; `client_flush_wait`: `p9_transport_send_ready` for `P9_TFLUSH_LEN`, the build and the push in one hold, else `client_pump_or_park_locked` (`BUGGY_FLUSH_DEAF`: `room` 0) |
+| `SendAsync(a)` | `p9_client_submit_async`, which takes a refused frame back in the hold that built it |
+| `Leave(t)` | a death, or a stop that never ends: `client_self_dying`, `client_debug_stop_park`; from the flush wait the request's tag stays taken until its answer |
+
+Bounds: three threads (two of them send large frames), one async request, two sends
+each, a ring of 4 units, 3 tags; `torn` has 4 tags, `flush` a ring of 3, `given_back` 2 tags
+of which another thread holds one, the `tight` two a ring of 2. The buggy cfgs that hang
+have one send each, which is enough to show it, and so have `flush` and `torn_flush`, which are
+three times the size of the others with two (`flush` holds with two as well: 444,680 distinct
+states, 43 minutes on thyla-pi).
+Checker: `specs/check-send-room.sh`.
+
+| Cfg | Verdict | States |
+|---|---|---|
+| `send_room.cfg` | clean: TypeOK, Cleared, RingHolds, PushFits, TagsHold; SyncProgress; every reply may come in two parts | 170,671 distinct |
+| `send_room_relay.cfg` | clean, with a server that answers a large request only when it has read a small one | 155,719 distinct |
+| `send_room_torn.cfg` | clean, with a server that stops inside the reply to a large request until it has read a small one | 103,526 distinct |
+| `send_room_flush.cfg` | clean, FlushProgress too: a call whose reply the server holds is interrupted | 29,736 distinct |
+| `send_room_torn_flush.cfg` | clean, FlushProgress too: a call is interrupted whose reply comes in two parts | 35,767 distinct |
+| `send_room_given_back.cfg` | clean: a tag that another thread gives back with no reply | 107,522 distinct |
+| `send_room_tight_ends.cfg` | clean: a ring that one large frame fills, and competitors that stop | 110,357 distinct |
+| `send_room_tight.cfg` | SyncProgress violated, as accepted (ARCH 21.13 part 7): small senders that never stop keep the large frame out | 28,299 distinct |
+| `send_room_buggy_ask_apart.cfg` | PushFits violated (tag and room asked in two holds) | 1,321 distinct |
+| `send_room_buggy_reply_only.cfg` | SyncProgress violated (a parked waiter that only a reply wakes) | 6,638 distinct |
+| `send_room_buggy_pump_blocks.cfg` | SyncProgress violated (a reader that lacks room blocks in the transport) | 6,622 distinct |
+| `send_room_buggy_to_the_end.cfg` | SyncProgress violated (a reader that lacks room blocks for the rest of a reply) | 7,443 distinct |
+| `send_room_buggy_reader_deaf.cfg` | SyncProgress violated (what another thread gives back wakes the parked alone) | 7,520 distinct |
+| `send_room_buggy_flush_deaf.cfg` | FlushProgress violated (the wait for a Tflush's room wakes on replies alone) | 30,384 distinct |
 
 ## net_poll.tla — net-6b (the dev9p.poll readiness bridge); rewritten for #98 (the SAMPLE/ARM split, 2026-09-28; spec-first re-enabled, model-first)
 
@@ -2364,7 +2420,7 @@ The kernel half (NP-4c; `kernel/dev9p_poll.c` unless noted):
 | `KthreadWalk` | `dev9p_poll_service_once` Phase 2 | `poll_waiter_list_wake` on a terminal arm's list, in process context, then the free. |
 | `GcArm` | `dev9p_poll_service_once` Phase 1 | A non-terminal arm with an empty hook list is unlinked AND flushed under `g_dev9p_poll_lock` (`net_poll_teardown`'s `BUGGY_SPLIT_GC`), freed in Phase 2b. |
 | `GcSnapshot` | none | Snapshots live on their own list (`g_dev9p_poll_snaps`), which the collector never walks for teardown (`gc_snapshot`); the kthread only pumps their clients. The poller releases each. |
-| `Rearm` | `kernel/poll.c::poll_unhook_all` | As in `poll.tla`. |
+| `Rearm` | `kernel/poll.c::poll_sweep` | As in `poll.tla`. |
 
 The poll core's side of the settle -- where it sits in the loop, the death
 unwind, the snapshot's lifetime -- is `poll.tla`'s. Tests: `dev9p.poll_*` in
@@ -2465,7 +2521,7 @@ Spec action ↔ impl mapping (`kernel/dev9p_poll.c` unless noted):
   is that entry, and the job's Twrites are not modelled (they precede the
   Tclunk on the same closer, so `CloserSend` still clunks each entry once).
   That is the safety half; the liveness half weakens (below).
-- `CloserSend` = `closer_serve` -> `closer_send` -> `p9_client_clunk_async` on a
+- `CloserSend` = `closer_serve` -> `p9_client_clunk_async_for` on a
   closer thread (kproc, never dying); the entry's session reference keeps the
   client alive until it is dropped after the send. Its weak fairness is the
   closer pool's liveness: a session with pending closes is served by one
@@ -4064,7 +4120,7 @@ second invariant and why both buggy cfgs are judged on it.
   .., p->as, ..)` charges the node pages it allocates to the SAME address space
   (a refused charge installs nothing and takes the graceful per-Proc
   terminate). Metadata rides the slot it indexes -- not modelled separately.
-- **`Decommit(b, s)`** -> `kernel/burrow.c::burrow_decommit_in`
+- **`Decommit(b, s)`** -> `kernel/burrow.c::release_in_pieces`
   (`SYS_BURROW_DECOMMIT` 84): take, free, uncharge per slot; the mapping kept.
 - **`Detach(b, s)`** -> `kernel/vma.c::vma_detach_range_in`, phase 3:
   `burrow_release_lazy_range_in(as, v, lo, hi)` over the overlap BEFORE the
@@ -4079,6 +4135,19 @@ second invariant and why both buggy cfgs are judged on it.
   piece, `vma_detach_range_in(.., extra_vmas = 1, ..)` the window (which
   releases the window's slots of the OLD Burrow), insert. F5 closed by
   construction: there is no second copy of the release to forget.
+- **`Unmap(a)`, `ReplaceLeft(a)`** (2026-12-25, the long unmap) ->
+  `kernel/vma.c::detach_in` without `at_once`, from `vma_unmap_in` and
+  `vma_replace_gone_in`: past the first 256 pages a mapping goes onto
+  `vma_gone.leaving` with its pages, its charge and its hold on the Burrow.
+  The one hold that decides the refusals also takes the range.
+- **`ReleaseLeft(m)`** -> `kernel/vma.c::vma_leaving_piece_in`, called by
+  `kernel/burrow.c::burrow_gone_end` before the call returns, and by
+  `ready_in` before a fork copies and before another long unmap takes its
+  range. The model's guard on
+  `Extend`, nothing of the Burrow leaving, is `burrow_lazy_extend`'s
+  `maps != maps_here`: a mapping that is leaving counts in `mapping_count`
+  and not in the list. Witnesses: `long_loops.mapped_where_it_leaves`,
+  `.beside_what_leaves` (the fork), `.detach_pieces`, `.map_over_in_one_step`.
 - **`FreeIfLast`** -> `burrow_free_internal` (`pagemap_destroy` with the COW
   put): Proc-agnostic, refunds nothing. The load-bearing fact.
 - **The address space's death** (not modelled: one address space that never
@@ -4126,7 +4195,7 @@ second invariant and why both buggy cfgs are judged on it.
   `anon_merge.another_space_is_never_extended`.
 - **`ZeroRead`** -> the same empty check, "a slot no mapping covers still
   holds a page (NoOrphan broken)", which needs `NoOrphan` on EVERY unmap path:
-  `kernel/burrow.c::burrow_unmap_gone_in` releases a plain ANON_LAZY
+  `kernel/burrow.c::burrow_unmap_dead_in` releases a plain ANON_LAZY
   mapping's slots before the remove, as the range detach does (OPEN-BUGS
   20:36Z). Witness: `anon_merge.unmap_releases_lazy_slots`.
 
@@ -4153,15 +4222,14 @@ model too: its Burrows have a fixed number of slots and no handles
 may reuse any live Burrow, a superset of the kernel's neighbour.
 
 Gate: `specs/check-capacity.sh`. `capacity.cfg` clean, pinned at
-**625 distinct and 5785 generated states** (4 addresses x 2 Burrows; the
-generated count is the pin that sees an action change -- without `Extend`
-it is 5001, with the distinct count unmoved);
+**121841 distinct and 1219489 generated states** (4 addresses x 2 Burrows; the
+generated count is the pin that sees an action change that adds no state);
 `capacity_buggy_replace_orphans.cfg` and `capacity_buggy_detach_no_refund.cfg`
 must each violate `NoOrphan` with `ChargeConserved` listed ahead of it and
 HOLDING -- a run that reported the counter instead would mean the model no
 longer says the counter is blind; `capacity_buggy_extend_alias.cfg` must
 violate `NoAlias` with `ChargeConserved`, `NoOrphan` and `ZeroRead` ahead of
-it and holding.
+it and holding, and so must `capacity_buggy_extend_over_leaving.cfg`.
 
 ## `payer.tla` -- the payer record: pages that outlive the mapping that faulted them (vote 119, 2026-11-14)
 
@@ -4181,16 +4249,17 @@ against that tree. The vault note is spec-payer.
 - **`Fork(p, c)`** -> `kernel/addrspace.c::clone_one_vma`, the
   `BURROW_TYPE_ANON_SHARED` arm (and the FILE arm, for a private image): the
   child's VMA names the parent's Burrow (`vma_alloc` takes the mapping ref)
-  with `flags = src->flags & VMA_FLAG_MAX_MASK` -- no `VMA_FLAG_COW`, no
-  `VMA_FLAG_PAYER`. Nothing is charged. `vma_is_cow` is false for it, so the
+  with `flags = src->flags & VMA_FLAG_MAX_MASK` -- no `VMA_FLAG_COW` -- and a
+  stake of the child's own (`vma_alloc_clone`): no `pays`, no leaf. The model's
+  `flagged[sp]` is that stake's `pays`. Nothing is charged. `vma_is_cow` is false for it, so the
   parent's leaves stay writable.
 - **`Charge(sp, s)`** -> `arch/arm64/fault.c`, the shared arm's miss (and
   `file_install_locked` / `file_cluster_install_slot` for an image):
   `burrow_mint_charge(v, p->as, exempt, 1)` under `g_payer_lock` --
   `mint_payer_locked` picks the payer, a lapsed record makes the faulter the
   payer at `owed = payer_charge_pages`, `paid_link_locked` links it -- then
-  `payer_adopt_if_due` (`vma_payer_adopt_in`: each unflagged mapping's leaves
-  uninstalled and refunded, the flag set) before anything can bail. The
+  `payer_adopt_if_due` (`vma_payer_adopt_in`: the leaves the space's stake
+  counts refunded, and left where they are, `pays` set) before anything can bail. The
   model's `Charge` adopts atomically with every charge; the image cluster
   charges its read-ahead slot by slot after the faulting slot, so it adopts
   again after the read-ahead (audit round 35 F2: a read-ahead charge can make
@@ -4209,8 +4278,8 @@ against that tree. The vault note is spec-payer.
   frees its page and `burrow_mint_refund(v, 1)` refunds whoever pays NOW (the
   image fills' loser arms: `demand_page.file_private_single_fill_loser_refunds`,
   `..._cluster_loser_refunds`, audit round 38 F2). Then
-  the leaf, at step 5: charged (`addrspace_charge_pages`) iff
-  `!(vma->flags & VMA_FLAG_PAYER)`. A node the slot's path lacks is one more
+  the leaf, at step 5: charged iff the space does not pay (`vma_leaf_charge_in`).
+  A node the slot's path lacks is one more
   `Charge` -- `record_node_charge`, all the path's nodes or none, through
   `mint_payer_locked` like a page, so it can make the hand-over -- and a node
   a racer made unnecessary is a loser's refund (`record_node_uncharge`); a
@@ -4219,10 +4288,10 @@ against that tree. The vault note is spec-payer.
   no second unit kind.
 - **`Hit(sp, s)`** -> the shared arm's resident hit: `payer_adopt_if_due`, then
   the leaf on the same rule.
-- **`Uninstall(sp, s)`** -> `kernel/vma.c::vma_uninstall_range_in`, the
-  per-leaf refund for an unflagged mapping of a record-paid Burrow (reached
-  from the phenotype's `MADV_DONTNEED` over a shared range, the protect paths,
-  the adopt itself).
+- **`Uninstall(sp, s)`** -> `kernel/vma.c::vma_uninstall_one_in`, the
+  per-leaf refund in a space that does not pay for the Burrow
+  (`vma_leaves_refund_in`; reached from the phenotype's `MADV_DONTNEED` over a
+  shared range, and the protect and unmap paths).
 - **`Unmap(sp, s)`** -> `vma_detach_range_in`: the uninstall (above), then NO
   release -- `lazy_release_admits` admits `ANON_LAZY` alone -- then the
   geometry. The whole mapping's drop is `vma_free_settled_deferred`; the last
@@ -4255,14 +4324,15 @@ cap, exemption or pool -- they bound how much is charged, never to whom (the
 shared arm's nodes ARE charged to whom the record says, vote 121, and so are
 a private image's, vote 124, as the `Install` row maps them); the
 descriptor's lifetime (the host fixture's); and no geometry below "which slots
-a space maps", so a split's carriage of the payer flag, the protect paths and
+a space maps", so the one stake of a cut mapping's pieces, the protect paths and
 the fixed overlay are the kernel tests'. A space's own steps are atomic in the
 model because its `as->lock` serializes them; only the mint is split, at the
 two locks it takes in turn.
 
 Gate: `specs/check-payer.sh`. `payer.cfg` clean (three spaces, two slots),
-15603 distinct and 89443 generated states, pinned at the first TLC run
-(2026-11-14); the seven buggy cfgs each violate their named
+15827 distinct and 90131 generated states (TLC, 2026-12-26, and an explorer written apart;
+15603 and 89443 while the
+adoption took the leaves out, until 2026-12-25); the seven buggy cfgs each violate their named
 invariant -- three of them with a law that must HOLD listed ahead
 (`loser_keeps_charge`: ChargeExact; `unmap_releases`: RecordIsResidency and
 ChargeExact; `unmap_lapses`: ChargeExact).
@@ -4596,7 +4666,7 @@ of different sizes, a fixed tree of four accounts.
 | `Create`, `Reach` | a kernel call's own reference, before anybody can find the object through it |
 | `Take` | `kernel/retain.c::retain_take`, with `retain_prepare` before it; `retain_hold_new` for a claim that several references share. Its guard `Fits` is `chain_fits`, in the same hold of the tree lock as the claim |
 | `Publish` | the slot, the mapping, the binding or the registration: `handle_fill_locked`, `vma_retain_in`, `weft_share_register`, `loom_claim_bufs` before a set is shown |
-| `Name`, `Drop`, `Settle` | `retain_name`, the holder's own drop, `retain_settle`. In a handle table all three are `slot_left`; for a mapping the name is the hold, `vma_free_deferred` drops the mapping's share of it, and `vma_gone_finish` settles what that ended |
+| `Name`, `Drop`, `Settle` | `retain_name`, the holder's own drop, `retain_settle`. In a handle table all three are `slot_left`; for a mapping the name is the hold, `vma_free_deferred` drops the mapping's share of it, and `vma_dead_finish` settles what that ended |
 | `ObjectGone` | `retain_object_gone`: `burrow_free_internal`, `kobj_dma_free_internal`, `hypha_free` |
 | `GiveUp` | `retain_prepare` refused, `retain_take` found no room under a limit, or a call failed before its claim |
 | `Look` | the first look of `mycelium_claim` (`claim_look_locked`): `handle_claim_name` on the maker's table |
@@ -4633,3 +4703,54 @@ Gate: `specs/check-retain.sh`. Clean counts (distinct / generated):
   (1,467,752 / 7,862,695, three and a half minutes), and its law is about one record.
 - `retain_limit`: 90,670, a limit of two pages for objects that take more together. The two clean cfgs above
   have a limit nobody reaches, and their counts did not change with the guard.
+## srv_again.tla -- a mount finds its service again (operator vote 226, model-first, 2026-12-25)
+
+`docs/NET-SUPERVISION-DESIGN.md` sections 4 and 7, I-9. The record that all
+sessions made from one opened `/srv` name share: `next`, `busy`, the waiters.
+One action is one critical section under its lock; the handshake lies between
+two of them.
+
+| action | binds to |
+|---|---|
+| `TakesNext` | `kernel/9p_attach.c::again_next`: the newest session's root, if its server is there |
+| `Sleeps` | `p9_attached_again`: on the list first, then `busy` under the lock, then `tsleep_noteintr` |
+| `Elect` | the same look with `busy` clear: it sets it. With no post of the name `devsrv_open_again` answers at once, which the model folds into the look |
+| `ShakeOk`, `ShakeFails`, `ShakeLimit` | `again_open`: one way out, which sets `next` or counts a time limit, clears `busy` and wakes the list |
+| `Stop`, `Resume` | a debugger's or a job's stop on the walker's Proc and its end; neither is owed |
+| `GivesUp` | `client_stop_gives_up`: a stop ends the opener's handshake at its first sleep, in Tversion's exchange or in `client_debug_stop_park`; `again_open` goes its one way out, and `proc_stop_sleeper_park` is `parked` |
+| `Killed` | a death or a caught note, in the wait (`TSLEEP_INTR`, `TSLEEP_NOTEINTR`) or in the handshake, which returns through the same way out |
+| `Post`, `Dies`, `Breaks` | the service posted; its poster dead; one connection broken while the server lives (`p9_client_is_gone`) |
+
+The mount table is not in it. `mount_source_replace` is an unmount and a mount
+of each entry in one hold of `ns_lock`, with `mount`'s own cycle check, so what
+it reaches `territory.tla`'s two actions reach.
+
+Gate: `specs/check-srv-again.sh`. Clean counts (distinct / generated):
+- `srv_again`: 243,583 / 982,024, two stops, with `Ends`
+- `srv_again_four`: 1,695,211 / 6,853,139, one stop, safety alone
+
+## srv_drain.tla -- a server's answers are always read (docs/SRV-DRAIN-DESIGN.md, 2026-12-23)
+
+I-9, I-29. A server that waits for room in a connection the kernel's 9P client
+reads marks it and rings the poll pump thread, which reads for it while nobody
+else does. Written with the code; `loom_role.tla` stays the model of the
+role's handoff.
+
+| action | binds to |
+|---|---|
+| `STake`, `SWrite` | `srvconn_server_send_blocking`: `chan_produce`, one piece at a time |
+| `SAsk`, `SWalk1` | `chan_mark_starved`: under `ch->lock`, over a full ring, the mark and the count; then the bell |
+| `Fell` | `chan_ring_read`: the last byte takes the mark down (`chan_unmark_locked`), as `srvconn_teardown` does (`Destroy`) |
+| `SWake`, `SIntr` | `tsleep_noteintr` on `wrendez`: room or eof; a note or a death |
+| `THook` | `dev9p_poll_service_once` samples `g_dev9p_poll_gen` (`lflag` is "the generation moved") |
+| `TLook` | `dev9p_poll_collect_clients` -> `p9_attached_each_starved`: `attached_tryref` under the registry's lock |
+| `TPump`, `THookC`, `TPark`, `TRelease` | `p9_client_reader_pump_ready`, `p9_client_reader_hook`, `dev9p_poll_park_cond`, `dev9p_poll_release_clients`; after the hook, whether the mark still stands |
+| `SubmitSync`, `Elect`, `ReadOne`, `HandOff`, `Kill` | `client_wait`, its reader loop, `client_handoff_reader_locked`, the death arm with its Tflush |
+| `Doom`, `Destroy` | the last `p9_attached_unref`; `attached_destroy_inner` (off the registry, then hung up) |
+| `Unasked`, `Link` | frames behind the Rattach; `attached_ctl_link` in `p9_attached_create`, and its bell if the mark stands by then |
+| `Close`, `Latch` | `srvconn_teardown`: `SRVCONN_STATE_TORN` first, then the eofs and the mark under the rings' locks, then the wakes and the bell if a mark stood |
+| `CallerDies`, `ThreadDies` | `client_mark_dead_locked` over a malformed frame or an EOF, with the transport's hangup |
+
+Gate: `specs/check-srv-drain.sh` (`-workers 1` each, `LANES` of them side by side).
+Clean counts (distinct): `srv_drain` 4,112,980; `srv_drain_liveness` 360,382. The eleven buggy cfgs each fire
+the property their note names.

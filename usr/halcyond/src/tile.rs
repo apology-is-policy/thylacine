@@ -599,6 +599,13 @@ impl Tile {
         self.exit
     }
 
+    /// A command is running in the tile (14.3, 14.5). A shell that is left with
+    /// `exit` marks that as a command that began and never as one that ended, so
+    /// the transcript alone says it runs on in a program that is gone.
+    pub fn running(&self) -> bool {
+        self.fate == crate::chrome::Fate::Live && self.scrollback.running()
+    }
+
     /// Take + clear the pending bell affordance (the render rings it once).
     pub fn take_bell(&mut self) -> bool {
         core::mem::replace(&mut self.bell, false)
@@ -1542,6 +1549,26 @@ mod tests {
 
     fn tile() -> Tile {
         Tile::new(20, 4, vt::BONFIRE)
+    }
+
+    #[test]
+    fn a_tile_whose_program_is_gone_runs_nothing() {
+        // `exit` begins as a command in the transcript, and its shell is gone
+        // before it can end it.
+        use crate::chrome::Fate;
+        use beacon::wire::{self, Op};
+        let mut t = tile();
+        assert!(!t.running(), "nothing began");
+        let mut out = Vec::new();
+        wire::open(&mut out, Op::Zone, &[("k", "output")]);
+        wire::point(&mut out, Op::Mark, &[("k", "cmd"), ("text", "exit")]);
+        t.scrollback.feed(&out);
+        assert!(t.running(), "a live shell runs it");
+        for fate in [Fate::Ended(0), Fate::Ended(3), Fate::Disconnected, Fate::Crashed] {
+            t.fate = fate;
+            assert!(t.scrollback.running(), "premise: the transcript has no end of it");
+            assert!(!t.running(), "{:?}: no program is left to run it", fate);
+        }
     }
 
     #[test]

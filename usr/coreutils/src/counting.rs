@@ -47,3 +47,37 @@ fn an_allocation_is_counted() {
     });
     assert!(asked >= 4096, "the counter saw {} bytes", asked);
 }
+
+/// A tool's output goes through an `OutSink`, which knows whether it was
+/// taken. The calls that drop a failed write are for programs whose output is
+/// beside their work, and no tool here is one.
+#[test]
+fn no_tool_prints_past_the_sink() {
+    use std::string::String;
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut read, mut found) = (0, std::vec::Vec::new());
+    // These write to stdout themselves, for the bytes of a stream or for its cause,
+    // and look at every answer.
+    let by_hand = ["cat.rs", "head.rs", "tail.rs", "tee.rs", "netpump.rs", "usage.rs"];
+    for dir in [src.clone(), src.join("bin")] {
+        for file in std::fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|x| x != "rs") || path.ends_with("counting.rs") {
+                continue;
+            }
+            read += 1;
+            for (n, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("").replace("eprint", "");
+                let mut words = code.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+                let import = code.trim_start().starts_with("use ") && words.any(|w| w == "out");
+                let past = ["println!(", "print!(", "io::out(", "t_write(1"].iter().any(|w| code.contains(w));
+                let own = by_hand.iter().any(|f| path.ends_with(f));
+                if past || import || (code.contains("stdout()") && !own) {
+                    found.push(std::format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+    }
+    assert!(read > 60, "only {read} files read");
+    assert_eq!(found, std::vec::Vec::<String>::new());
+}

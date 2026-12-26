@@ -7,7 +7,7 @@ guards: [sub-kernel-proc, sub-kernel-thread, sub-kernel-hwcap, sub-kernel-conten
 validated-by: [gate-smp, spec-capacity]
 strength: prose
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Statement
 
@@ -171,8 +171,8 @@ default cap IS the pool** (B-1a', 2026-09-23; ARCH 6.5 "Capacity, and the
 I-32 default"). The bar the operator set is production-comparable memory
 management: a program is never refused memory while free memory exists, and
 memory it relinquishes returns so its footprint shrinks. So the DEFAULT budget
-of an unconfined address space is RAM minus a TCB reserve of max(256 MiB,
-RAM/8) clamped to RAM/2, sized once at boot (`capacity_init`;
+of an unconfined address space is the RAM free before the first Proc minus a TCB
+reserve of max(256 MiB, RAM/8) clamped to half of it, sized once at boot (`capacity_init`;
 [[sub-kernel-addrspace]]); `proc_default_page_budget()` =
 `proc_page_budget_hard_max()` = that pool, and the constants `PROC_PAGE_MAX`
 (256 MiB) and `PROC_PAGE_HARD_MAX` (4 GiB) no longer exist -- the cap is the
@@ -240,6 +240,15 @@ or for a Loom SQPOLL poller the Proc it works for -- and returned exactly once
 ([[sub-kernel-thread]]). So a thread bomb within the budget meets the pool's
 bound, not the reserve's, and an exempt Proc's threads are counted, never
 refused. The budget confines one Proc; the pool bounds them all.
+
+**A user's 9P sessions are pool memory too.** Anybody can serve himself a session over two
+pipes, in any number, so what a session costs is charged to the pool: its buffers to the Proc
+that attaches ([[sub-kernel-ninep-attach]]), its cache page by page to whoever fills it
+([[sub-kernel-larder]]). Only a session with the system at both ends, and no
+foreign server declared behind it, is the reserve's. Neither
+is on the attacher's own budget, so a Proc whose budget was narrowed can hold more than it
+says; the pool takes the cached pages back before it refuses anybody, so what stays is the
+buffers and the tables. A confined Proc attaches nothing at all.
 
 ## Validation
 

@@ -1,8 +1,7 @@
 // Buddy allocator — Knuth (1973). Per-zone power-of-two free lists,
 // one zone per NUMA node (single zone at v1.0). Layered behind the
-// per-CPU magazine cache (mm/magazines.c) so the hot path on common
-// orders (0 = 4 KiB, 9 = 2 MiB) is a per-CPU stack pop, not a buddy
-// lock acquisition.
+// per-CPU magazine cache (mm/magazines.c) so the hot path, a single
+// page, is a per-CPU stack pop, not a buddy lock acquisition.
 //
 // Per ARCHITECTURE.md §6.3.
 

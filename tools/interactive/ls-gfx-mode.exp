@@ -143,9 +143,16 @@ lc_pass "mode: boot-1 baseline 1280x800"
 # A session shell cannot drive the mode: the /dev/tapestry mount is the
 # MOUNTER's conn (the login's, not the renderer's), so the gate refuses the write
 # (and if the path is unreachable in-session the property holds a
-# fortiori). Either way: no geometry change. No sync marker (#60 serial
-# hygiene): the settle sleep + the dims assert IS the check.
-lc_send "echo mode 1 1 > /dev/tapestry/ctl"
+# fortiori). Either way: no geometry change, and the shell is told no. The
+# mode asked for is one the OSD sets below: a size that no one may have would
+# be refused for itself.
+lc_send "echo mode 1600 900 > /dev/tapestry/ctl"
+lc_within 20 {
+    -re {echo: write error|/dev/tapestry/ctl: open failed: [a-z][a-z /]*} { lc_step "saw: $expect_out(0,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "a session shell's mode write" }
+    timeout { lc_fail "a session shell's mode write was not refused aloud" }
+    eof { lc_fail "EOF at a session shell's mode write" }
+}
 after 2500
 set d [mode_dims]
 if {$d ne "1280 800"} { lc_fail "a session-shell ctl write changed the mode ($d)" }

@@ -11,9 +11,9 @@
 // at order k into a single block at order k+1, anchored on the left
 // buddy's PFN.
 //
-// Layered behind per-CPU magazines (mm/magazines.c), so the common
-// orders take only their CPU's own magazine lock. The buddy lock is
-// acquired only on magazine refill / drain plus rare large allocations.
+// Layered behind per-CPU magazines (mm/magazines.c), so a single page
+// takes only its CPU's own magazine lock. The buddy lock is acquired
+// only on magazine refill / drain and for the rarer larger blocks.
 //
 // Per ARCHITECTURE.md §6.3.
 

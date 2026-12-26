@@ -58,6 +58,7 @@ set(KERNEL_SRCS
     ../mm/phys.c
     ../mm/slub.c
     territory.c
+    clockwatch.c
     filelock.c
     handle.c
     account.c
@@ -186,6 +187,7 @@ set(KERNEL_TEST_SRCS
     test/test_proc_identity.c
     test/test_resource.c
     test/test_exec_namespace.c
+    test/test_exit_space.c
     test/test_namespace_layout.c
     test/test_territory.c
     test/test_territory_mount.c
@@ -279,12 +281,14 @@ set(KERNEL_TEST_SRCS
     test/test_pipe_blocking.c
     test/test_hypha.c
     test/test_waterhole.c
+    test/test_long_loops.c
     test/test_mycelium.c
     test/test_poll.c
     test/test_srvconn.c
     test/test_pts.c
     test/test_tty_read.c
     test/test_devsrv_conn.c
+    test/test_srv_again.c
     test/test_srv_client.c
     test/test_sys_pipe.c
     test/test_sys_mount.c
@@ -356,6 +360,11 @@ add_executable(thylacine.elf ${KERNEL_SRCS} ${HALLS_SYMTAB_GEN})
 if(KERNEL_TESTS)
     target_sources(thylacine.elf PRIVATE ${KERNEL_TEST_SRCS})
     target_compile_definitions(thylacine.elf PRIVATE KERNEL_TESTS)
+    # The suite is half of the image, which has to end inside an 8 MiB window
+    # (arch/arm64/kernel.ld). Its helpers inlined at each use were 400 KiB of
+    # that; the kernel under test is compiled as it ships. Not -Os: that makes
+    # calls to memcpy and memset, and the kernel has neither.
+    set_source_files_properties(${KERNEL_TEST_SRCS} PROPERTIES COMPILE_OPTIONS "-fno-inline-functions")
     message(STATUS "Kernel: in-kernel test suite ENABLED (KERNEL_TESTS=ON)")
 else()
     message(STATUS "Kernel: production shape -- in-kernel test suite DISABLED (KERNEL_TESTS=OFF)")

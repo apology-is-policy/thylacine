@@ -338,15 +338,14 @@ fn gpu_sever_declared() -> bool {
 }
 /// Test lever: `thylacine.test-episode-death` has this compositor die in the boot's first
 /// trusted episode, a while after the seat went exclusive, so the trusted panel is up. It
-/// says nothing: the console is frozen for it until the episode ends, and a line would keep
-/// it alive across that. The successor reads the same word at a later generation.
+/// panics, and may say nothing of it: the console is frozen for it until the episode ends, and
+/// a line would keep it alive across that. The successor reads the same word at a later generation.
 #[cfg(feature = "test-mode")]
 fn test_die_in_episode(generation: u64, phase: u32) {
     const EXCLUSIVE: u32 = 2;
     if (generation, phase) == (1, EXCLUSIVE) && bootarg_declared(b"thylacine.test-episode-death") {
         let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(1500));
-        // SAFETY: SVC wrapper; ends the whole Proc.
-        unsafe { libthyla_rs::t_exit_group(1) }
+        panic!("thylacine.test-episode-death");
     }
 }
 /// Test lever: `thylacine.test-seat-start`, which halcyond also reads, refuses the
@@ -1099,5 +1098,6 @@ impl Driver for Tapestryd {
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    libthyla_rs::last_words::withhold();
     run::<Tapestryd>()
 }

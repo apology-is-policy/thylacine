@@ -389,6 +389,18 @@ impl Box9 {
         self.cat(&format!("{proto}/{n}/{which}")).trim().to_string()
     }
 
+    /// The mode and the owner stat(2) gives, of a file nobody opens.
+    pub fn mode_and_owner(&mut self, path: &str) -> (u32, u32) {
+        let fid = self.walk(path).unwrap();
+        let mut ask = fid.to_le_bytes().to_vec();
+        ask.extend(u64::MAX.to_le_bytes());
+        let t = self.start(p9::P9_TGETATTR, &ask);
+        let r = self.wait(t).unwrap();
+        self.close(fid);
+        let word = |at: usize| u32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+        (word(21), word(25))
+    }
+
     /// The length stat(2) gives.
     pub fn size(&mut self, fid: u32) -> u64 {
         u64::from_le_bytes(self.stat(fid)[49..57].try_into().unwrap())

@@ -10,9 +10,47 @@ mod server;
 
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+/// What all tests of one run may hold together. A planted fault that asks for memory
+/// without end is to end its test and not the machine: 6.6 GB and the swap file's disk
+/// went to one that reads for ever.
+const MOST: usize = 1 << 30;
+struct Capped;
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+fn taken(n: usize) -> bool {
+    let fits = HELD.fetch_add(n, Relaxed) + n <= MOST;
+    if !fits {
+        HELD.fetch_sub(n, Relaxed);
+    }
+    fits
+}
+
+unsafe impl GlobalAlloc for Capped {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if taken(l.size()) { System.alloc(l) } else { std::ptr::null_mut() }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        HELD.fetch_sub(l.size(), Relaxed);
+        System.dealloc(p, l)
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if !taken(n) {
+            return std::ptr::null_mut();
+        }
+        let q = System.realloc(p, l, n);
+        HELD.fetch_sub(if q.is_null() { n } else { l.size() }, Relaxed);
+        q
+    }
+}
+
+#[global_allocator]
+static CAPPED: Capped = Capped;
 
 type Wire = Rc<RefCell<VecDeque<Vec<u8>>>>;
 
@@ -108,5 +146,19 @@ impl phy::TxToken for Tx {
         let r = f(&mut b);
         self.0.borrow_mut().push_back(b);
         r
+    }
+}
+
+#[cfg(test)]
+mod capped {
+    use super::{HELD, MOST};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn memory_without_end_is_refused() {
+        let mut v: Vec<u8> = Vec::new();
+        assert!(v.try_reserve_exact(MOST + 1).is_err());
+        assert!(v.try_reserve_exact(1 << 20).is_ok());
+        assert!(HELD.load(Relaxed) >= 1 << 20);
     }
 }

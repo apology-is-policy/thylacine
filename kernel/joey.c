@@ -369,10 +369,10 @@ void joey_run(void) {
         // mount-point dirs -- /proc (devproc: per-pid status/cmdline/ctl/ns)
         // and /ctl (devctl: procs/memory/devices/sched). ARCH 9.4 "v1.0
         // target" layout. Inherited by joey + descendants; the long-running
-        // session re-grafts post-pivot. devctl_write is -1 (read-only), and
-        // /proc/<pid>/ctl writes stay I-26 two-axis-gated (owner OR
-        // CAP_HOSTOWNER/CAP_KILL) independent of namespace reachability -- so
-        // the mount widens visibility, never authority.
+        // session re-grafts post-pivot. Neither trusts reachability: what writes to
+        // /ctl asks the writer for a right (/ctl/power: CAP_POWER or CAP_HOSTOWNER),
+        // and /proc/<pid>/ctl stays I-26 two-axis-gated (owner OR
+        // CAP_HOSTOWNER/CAP_KILL). So the mount widens visibility, never authority.
         if (joey_mount_static_dev(kt, &devproc, "proc", 4) != 0)
             extinction("joey: /proc mount (devproc) failed");
         if (joey_mount_static_dev(kt, &devctl, "ctl", 3) != 0)

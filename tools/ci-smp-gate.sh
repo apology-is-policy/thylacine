@@ -204,7 +204,8 @@ if [[ -n "$CAPTURE" ]]; then
     capture_file build/fixtures/system.key system.key
     capture_file build/fixtures/system.key.baked-snapshot system.key.baked-snapshot
     cmp "$CAPTURE/system.key" "$CAPTURE/system.key.baked-snapshot" || exit 3
-    (cd "$CAPTURE" && shasum -a 256 .config-* thylacine* ramfs.cpio pool.img.baked-snapshot system.key*) > "$CAPTURE/HASHES.txt" || exit 3
+    capture_file build/fixtures/system.img system.img
+    (cd "$CAPTURE" && shasum -a 256 .config-* thylacine* ramfs.cpio pool.img.baked-snapshot system.key* system.img) > "$CAPTURE/HASHES.txt" || exit 3
     git -C "$REPO_ROOT" rev-parse HEAD > "$CAPTURE/SOURCE.txt" || exit 3
     echo "== ci-smp-gate: inputs captured in $CAPTURE =="
 fi

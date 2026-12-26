@@ -41,8 +41,8 @@ use alloc::vec::Vec;
 use libthyla_rs::cap::{self, Caps};
 use libthyla_rs::process::{Command, Stdio};
 use libthyla_rs::{
-    env, fd_devclass, t_close, t_getpid, t_open, t_read, t_write, T_CAP_CHOWN,
-    T_CAP_POST_SERVICE, T_CAP_DAC_OVERRIDE, T_CAP_KILL, T_OREAD, T_ORDWR, T_WALK_OPEN_FROM_ROOT,
+    env, fd_devclass, t_close, t_getpid, t_open, t_read, t_write, T_CAP_CHOWN, T_CAP_DAC_OVERRIDE,
+    T_CAP_KILL, T_CAP_POST_SERVICE, T_CAP_POWER, T_ORDWR, T_OREAD, T_WALK_OPEN_FROM_ROOT,
 };
 
 use fasces::{parse_imperium, Imperium};
@@ -100,12 +100,12 @@ fn put_hex64(v: u64) {
 
 fn usage() {
     print(concat!(
-        "usage: imperium [chown] [dac] [kill] [post]   request elevation; confer with the SAK\n",
+        "usage: imperium [chown] [dac] [kill] [post] [power]   request elevation; confer with the SAK\n",
         "       imperium --list                 show what this shell currently holds\n",
         "       imperium --help                 this help\n",
         "\n",
         "With no caps named, imperium requests the full level (CAP_DAC_OVERRIDE\n",
-        "CAP_CHOWN CAP_KILL CAP_POST_SERVICE). Naming caps restricts the request to that subset.\n",
+        "CAP_CHOWN CAP_KILL CAP_POST_SERVICE CAP_POWER). Naming caps restricts the request to that subset.\n",
         "After `imperium`, an elevated sub-shell opens; `exit` or `abdicate` ends it.\n",
         "SAK: Ctrl-Alt-F10 (Ctrl-Alt-Delete also accepted) on the graphical seat; Ctrl-A b in an enabled QEMU serial recovery session.\n",
     ));
@@ -212,9 +212,8 @@ fn push_dec(out: &mut Vec<u8>, n: u64) {
     }
 }
 
-// Print the three imperium caps a bitmask holds, space-separated. The imperium
-// level is exactly {DAC_OVERRIDE, CHOWN, KILL}; a further-redeem extra would
-// show in the hex but not here (it names only the known imperium caps).
+// Print the imperium caps a bitmask holds, space-separated. A further-redeem extra would
+// show in the hex but not here (it names only the caps of the imperium level).
 fn put_cap_names(caps: u64) {
     let mut first = true;
     for (bit, name) in [
@@ -222,6 +221,7 @@ fn put_cap_names(caps: u64) {
         (T_CAP_CHOWN, "CAP_CHOWN"),
         (T_CAP_KILL, "CAP_KILL"),
         (T_CAP_POST_SERVICE, "CAP_POST_SERVICE"),
+        (T_CAP_POWER, "CAP_POWER"),
     ] {
         if caps & bit != 0 {
             if !first {
@@ -490,7 +490,7 @@ fn cmd_elevate(self_restrict: u64) -> i64 {
     let mypid = unsafe { t_getpid() };
     print("imperium: requesting ");
     if self_restrict == 0 {
-        print("the full imperium level (CAP_DAC_OVERRIDE CAP_CHOWN CAP_KILL CAP_POST_SERVICE)");
+        print("the full imperium level (CAP_DAC_OVERRIDE CAP_CHOWN CAP_KILL CAP_POST_SERVICE CAP_POWER)");
     } else {
         put_cap_names(self_restrict);
     }
@@ -583,6 +583,7 @@ pub extern "C" fn rs_main() -> i64 {
             b"dac" => self_restrict |= T_CAP_DAC_OVERRIDE,
             b"kill" => self_restrict |= T_CAP_KILL,
             b"post" => self_restrict |= T_CAP_POST_SERVICE,
+            b"power" => self_restrict |= T_CAP_POWER,
             _ => {
                 print("imperium: unknown argument\n");
                 usage();

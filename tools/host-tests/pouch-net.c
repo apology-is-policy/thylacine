@@ -20,7 +20,6 @@
 #include "_pouch_fs.h"
 #include "_pouch_pair.h"
 #include "_pouch_signal.h"
-#include "_pouch_socket.h"
 
 extern long k_open(const char *path, size_t len, unsigned omode);
 extern long k_close(int fd);
@@ -41,6 +40,9 @@ extern int k_cancelled(void);
 extern int _setjmp(void *) __attribute__((__returns_twice__));
 extern void _longjmp(void *, int) __attribute__((__noreturn__));
 
+#include "_pouch_fd.h"
+#include "pouch-vector.h"
+
 long host_call(long n, long a, long b, long c, long d, long e)
 {
 	switch (n) {
@@ -52,6 +54,8 @@ long host_call(long n, long a, long b, long c, long d, long e)
 	case SYS_write:  return k_write((int)a, (void *)b, (size_t)c, 0, 0);
 	case SYS_pread:  return k_read((int)a, (void *)b, (size_t)c, d, 1);
 	case SYS_pwrite: return k_write((int)a, (void *)b, (size_t)c, d, 1);
+	case SYS_thyla_vector_io:
+		return kvec((int)a, (void *)b, (unsigned long)c, d, e, k_read, k_write);
 	case SYS_fstat:  return k_stat((int)a, 0, 0, (void *)b);
 	case SYS_thyla_stat: return k_stat(-1, (void *)a, (size_t)b, (void *)c);
 	case SYS_poll:   return k_poll((void *)a, (size_t)b, (int)c);
@@ -135,7 +139,6 @@ int ty_errno(void) { return err; }
 
 int close(int fd)
 {
-	if (fd >= 0 && fd & POUCH_SOCK_TAG) return pouch_sock_close(fd);
 	long r = __syscall_cp(SYS_close, fd);
 	return (int)__syscall_ret(r == -EINTR ? 0 : r);
 }
@@ -198,6 +201,7 @@ void __lock(volatile int *l)   { while (__sync_lock_test_and_set(l, 1)); }
 void __unlock(volatile int *l) { __sync_lock_release(l); }
 
 unsigned long __pouch_sigset_to_note(const sigset_t *s) { return (unsigned long)k_unknown(-1); }
+unsigned long __pouch_note_mask_hold(void) { return (unsigned long)k_unknown(-4); }  /* a wait past 24.8 days */
 
 int __get_resolv_conf(struct resolvconf *c, char *s, size_t n) { return (int)k_unknown(-2); }
 

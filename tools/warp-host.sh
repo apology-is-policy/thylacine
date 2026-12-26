@@ -96,28 +96,15 @@ with open(path, 'rb') as f:
 PY
 }
 
-sync_pool() {
-    local lpool="$REPO_ROOT/build/fixtures/pool.img"
-    # Ship the PRISTINE pool when the bake left one. `pool.img` is what the
-    # last local run booted (and may have written to); `.baked-snapshot` is
-    # what build.sh minted beside the key, and it is what LS-CI restores from.
-    # Only when the key twins cohere -- the same test the harness applies.
-    local lkey="$REPO_ROOT/build/fixtures/system.key"
-    if [ -f "$lpool.baked-snapshot" ] && cmp -s "$lkey" "$lkey.baked-snapshot" 2>/dev/null; then
-        lpool="$lpool.baked-snapshot"
-    fi
-    # $RREPO carries a literal `~`, which only expands UNQUOTED on the remote --
-    # and every path here must be quoted (it is passed through nested bash -c).
-    # Resolve the remote home once so the path is absolute and quote-safe.
-    local rhome rpool
-    rhome=$(ssh "$HOST" 'echo $HOME')
-    rpool="$rhome/projects/thylacine/build/fixtures/pool.img"
-    local lsz nchunks
+# sync_image <the local file> <its absolute path on the host>: only the chunks that differ travel, and the
+# file takes its name once every chunk's hash is right.
+sync_image() {
+    local lpool="$1" rpool="$2" name lsz nchunks
+    name=$(basename "$rpool")
     lsz=$(stat -f %z "$lpool" 2>/dev/null || stat -c %s "$lpool")
     nchunks=$(( (lsz + CHUNK_BYTES - 1) / CHUNK_BYTES ))
-    echo "== pool.img: $lsz bytes in $nchunks x $((CHUNK_BYTES / 1024 / 1024)) MiB chunks =="
-
-    # Base the .part on the existing remote pool when it is the right size, so
+    echo "== $name: $lsz bytes in $nchunks x $((CHUNK_BYTES / 1024 / 1024)) MiB chunks =="
+    # Base the .part on the existing remote file when it is the right size, so
     # only genuinely-differing chunks travel; otherwise start from a sparse file
     # of the exact size (holes read as zeros, which is what an all-zero chunk
     # needs anyway). Either way the .part is exactly lsz bytes before any chunk
@@ -161,7 +148,7 @@ sync_pool() {
             attempt=$((attempt + 1))
         done
         [ "$ok" = 1 ] || { echo "SYNC-FAILED: chunk $i unsendable after 3 attempts --" \
-            "the .part is kept for resume, the previous pool is INTACT" >&2; exit 1; }
+            "the .part is kept for resume, the previous $name is INTACT" >&2; exit 1; }
         sent=$((sent + 1)); i=$((i + 1))
     done
     echo "   $sent chunks sent, $skipped already current"
@@ -175,12 +162,31 @@ sync_pool() {
             dd if=\"$rpool.part\" bs=$CHUNK_BYTES skip=\$i count=1 status=none | md5sum | cut -d\" \" -f1
         done'")
     if [ "$rverify" != "$lhashes" ]; then
-        echo "SYNC-FAILED: assembled pool does not hash-match the local image --" \
-             "the .part is kept for inspection, the previous pool is INTACT" >&2
+        echo "SYNC-FAILED: assembled $name does not hash-match the local image --" \
+             "the .part is kept for inspection, the previous $name is INTACT" >&2
         exit 1
     fi
     ssh "$HOST" "mv -f \"$rpool.part\" \"$rpool\""
-    echo "== pool verified: all $nchunks chunks hash-match, renamed into place =="
+    echo "== $name verified: all $nchunks chunks hash-match, renamed into place =="
+}
+
+sync_pool() {
+    local lpool="$REPO_ROOT/build/fixtures/pool.img"
+    # Ship the PRISTINE pool when the bake left one. `pool.img` is what the
+    # last local run booted (and may have written to); `.baked-snapshot` is
+    # what build.sh minted beside the key, and it is what LS-CI restores from.
+    # Only when the key twins cohere -- the same test the harness applies.
+    local lkey="$REPO_ROOT/build/fixtures/system.key"
+    if [ -f "$lpool.baked-snapshot" ] && cmp -s "$lkey" "$lkey.baked-snapshot" 2>/dev/null; then
+        lpool="$lpool.baked-snapshot"
+    fi
+    # $RREPO carries a literal `~`, which only expands UNQUOTED on the remote --
+    # and every path here must be quoted (it is passed through nested bash -c).
+    # Resolve the remote home once so the path is absolute and quote-safe.
+    local rhome rpool
+    rhome=$(ssh "$HOST" 'echo $HOME')
+    rpool="$rhome/projects/thylacine/build/fixtures/pool.img"
+    sync_image "$lpool" "$rpool"
 
     # THE RESTORE TWINS TRAVEL WITH THE POOL. tools/test-interactive.sh boots
     # every attempt from `pool.img.baked-snapshot`, and validates it only
@@ -204,6 +210,17 @@ sync_pool() {
         exit 1
     fi
     echo "== restore twins refreshed: pool.img.baked-snapshot + both key twins match this sync =="
+}
+
+# The system's own disk, which nobody writes to, so it has no twin. An old one does not stay beside an image that has none.
+sync_system() {
+    local rhome
+    rhome=$(ssh "$HOST" 'echo $HOME')
+    if [[ -f "$REPO_ROOT/build/fixtures/system.img" ]]; then
+        sync_image "$REPO_ROOT/build/fixtures/system.img" "$rhome/projects/thylacine/build/fixtures/system.img"
+    else
+        ssh "$HOST" "rm -f \"$rhome/projects/thylacine/build/fixtures/system.img\""
+    fi
 }
 
 # Every warp scenario that logs in must say what image it needs, or the wrong
@@ -238,7 +255,7 @@ artifact_stamp() {
     local f
     for f in kernel/thylacine.bin kernel/thylacine.elf ramfs.cpio disk.img \
              fixtures/pool.img fixtures/pool.img.baked-snapshot fixtures/system.key \
-             fixtures/system.key.baked-snapshot pool-contents .config; do
+             fixtures/system.key.baked-snapshot fixtures/system.img pool-contents .config; do
         stat -f "%m %z $f" "$REPO_ROOT/build/$f" 2>/dev/null || echo "absent $f"
     done
 }
@@ -286,6 +303,7 @@ $untracked"
     # --sparse; a raw copy would inflate 906M-in-5G to the full 5G on the
     # wire) and lands via dd seek into a pre-sized sparse .part.
     sync_pool
+    sync_system
     if [[ "$(artifact_stamp)" != "$stamp0" ]]; then
         rm -rf "${snap:?}"
         echo "SYNC-FAILED: build/ changed while it synced (a bake ran?) -- the records are withheld, so every scenario refuses this remote image; re-sync once the build is done"

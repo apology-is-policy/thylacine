@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Session posting ownership
 
@@ -44,6 +44,10 @@ peer creates or forks hands the creator or the child one value the Proc held.
 `u32 call_pages` fills the pad after the mask: the pool pages the Proc's calls hold while they
 sleep, bounded by `page_budget` (`proc_call_alloc` / `proc_call_free`; `proc_call_charge` / `proc_call_uncharge` count alone, for
 memory taken by other means; [[inv-i32]] has the rule).
+What a call gives back at its end, a transfer's stage or what a path costs, comes first out of
+`bounce_bytes` (`proc_stage_alloc`, at most `PROC_BOUNCE_MAX`), the kernel's own heap, which asks no
+account's limit; past it out of the call pages. `proc_stage_free` tells the two apart by the
+block. `proc_stage_try` takes only what is free. `capacity.a_stage_is_the_budgets_then_the_pools`.
 `proc_free` checks that none is left.
 
 No lock covers the mask. The writers are `SYS_UMASK` and the phenotype's umask; the
@@ -181,7 +185,7 @@ explicit at both ends, and the paired ACQUIRE load lives in `devproc_debug_autho
 | `proc_exec_claim(p)` / `proc_exec_dooms(p, t)` | exec's claim on a process with live peers (thread-model C5, ARCH 7.3.3): -1 while a group claim or another exec holds it, or the Proc's death is committed (ARCH 8.8.2; a commit landing after the read crosses the exec, and the new image dies of it at its first EL0 return); otherwise it dooms every other thread, wakes them, and sleeps death-only until the caller is the only live thread, returning -1 only if group death ends the wait. `proc_exec_dooms` is the pointer compare every death predicate reads |
 | `proc_apply_identity` | the single audited identity-mutation site; static but for the tests, called by `proc_spawn_identity` alone |
 | `proc_spawn_identity` | `proc_apply_identity` for a spawned child, under `g_proc_table_lock`: false, and nothing stamped, once the machine is closing, and the thunk ends the child with `fail-closing`. It also marks the server of a user's home, `PROC_FLAG_HOME_SERVER` (bit 27): a login's child that may post a service and leads no session ([[sub-kernel-power]]) |
-| `proc_sessions_close` / `proc_sessions_left` / `proc_sessions_end` | the end of every login session at once, how many homes are still up, and whether the machine is closing ([[sub-kernel-power]]) |
+| `proc_sessions_close` / `proc_sessions_left` / `proc_sessions_end` | the end of every login session at once; how many are left of the logins that have a child, the servers of homes whose login has died, and the programs that were ended and are still alive; and whether the machine is closing ([[sub-kernel-power]]). `proc_outlives_sessions(p)`: a program of the system that no login started goes on |
 | `proc_seal` | the only writer of `PROC_FLAG_NODUMP`/`NOTRACE`: OR-only, under `g_proc_table_lock`, both SEAL bits in one critical section |
 | `proc_mark_*` / `proc_is_*` | the one-way `proc_flags` stamps and their fail-closed readers |
 
@@ -197,7 +201,10 @@ and table-insertion race check now implement [[sub-kernel-caps#Contract]].
 release store, refuses nested propagating scopes, and shortens an existing
 one-shot deadline rather than extending it. `proc_legate_teardown_if_root`
 marks every scoped member under the same process-table lock used by child
-publication. Membership, not reparenting, determines revocation.
+publication. Membership, not reparenting, determines revocation. A fork reads its parent's
+rights and scope one after the other, so it can have seen the rights of a peer thread's
+redeem and not its scope. The child loses them again where it is linked, under the lock that
+a redeem holds from its first store to its last.
 
 
 **Three shapes, one discriminator.** Since the fork arc there are exactly three
@@ -436,18 +443,15 @@ unmap is seen as the mapping or the fold, never neither. No VMA operation takes
 the count through zero while the bytes stay mapped. The join, the stamp, the
 taint query and the publication take no address space's lock.
 
-`shared` is **references minus the zombies the traversal saw**, and each half of
-that earns its place. It asks whether another Proc could still *use* the image,
-and a zombie cannot -- an attach refuses a non-`ALIVE` target and the stopped-only
-gate requires `ALIVE`. But a zombie keeps its reference until it is reaped, so
-counting references alone refuses every elevation its parent attempts, forever if
-the parent never waits; a vfork child that `_exit`s rather than exec'ing produces
-exactly that. Subtracting only the *seen* zombies keeps the reap window
-conservative: a Proc unlinked but not yet freed is invisible to the traversal
-while its reference still counts, so it falls in the difference and `shared` stays
-true -- the direction that matters, since a missed sharer at the redeem is a
-privilege question. The caps and flags union still counts zombies: their bytes are
-still in the image.
+`shared` is **another owner of the space**. A Proc leaves its space at its exit
+([[sub-kernel-death]]) and at its exec through one function,
+`proc_leave_space_locked`: in one `g_proc_table_lock` hold the taint goes onto its
+word, the space records what it held, `Proc.as` changes, the CPU's translation
+changes, the vfork parent's walk is owed and the owner count drops. So a dead Proc is
+no sharer, and a parent released from its suspend finds its image its own. A dying Proc
+is `ALIVE` with a NULL `as` for a moment; the join answers `left_caps` for it, the caps
+its image had on record, because its last thread's registers came from there; and
+`left_peak` keeps the space's high-water mark for the status file of the dead Proc.
 
 The traversal is **nested**: the join runs inside a walk, on a path any EL0
 program can drive, since `maps` is mode 0444 and its read asks the seal, which
@@ -529,7 +533,7 @@ family and `proc.exec_from_a_peer_takes_the_pid` in
 `kernel/test/test_thread_spawn.c`.
 
 **Before the swap, exec waits until it is the only thread on the list**
-(`proc_exec_wait_alone`: `thread_count == 1` under the thread lock), and the
+(`proc_wait_alone`: `thread_count == 1` under the thread lock), and the
 swap re-checks `live_threads == 1 && thread_count == 1` under the table lock with
 the thread lock nested. The claim returned with no live peer, and admission
 refuses while the claim is held, so every peer is EXITING; but one can still be on another CPU between
@@ -921,6 +925,9 @@ not being hot. `proc_alloc_in`'s fallible-first ordering costs nothing;
   [[sub-kernel-power]]) is the latest: stamped in the spawn thunk right after
   `proc_setsid` makes the child a session leader, never copied by `rfork`, and
   read on the death side by [[sub-kernel-death]]'s session hangup.
+- `PROC_FLAG_POWER_KEEPER` (bit 28) is set by `power_keeper_open` alone, on the caller itself, and
+  not inherited. It gives no authority: it puts the process's log lines on the screen
+  ([[sub-kernel-cons]]).
 - `login_sid` has two writers, both under the table lock: `proc_arm_session_hangup`,
   only where it is still 0, and `rfork_internal`, which copies the parent's in the
   hold that links the child. Another one would be a way out of a login session, and a

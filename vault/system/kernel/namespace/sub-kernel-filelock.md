@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.6.11"]
 created: 2026-10-29
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -415,28 +415,15 @@ buffer, the frame never left, and the session stayed live. The granted entry was
 kept, and the lock stayed on the server until the Proc next closed a descriptor of the
 file, or exited. The reviewer suggested removing the entry when it is alone. That would
 clunk the clone and drop every lock the entry holds, including one a peer thread took on
-another range after the close. Instead every unlock is sent until the server answers it
-(2026-11-06, branch aux-3-unlock; [[sub-kernel-ninep-client]]'s `p9_client_unlock`). The
-re-check waits for memory as a close does, killable only. Three other senders had the
-same loss and get the same fix. A close's whole-file unlock through the Proc owner, sent
-while another lock call holds the entry, could fail and leave every lock the Proc held on
-the file. So could the open file's last close and the closer's job, when another
-reference keeps the open alive.
-
-That fix's round 1 (Fable 5.1: 0 P0, 0 P1, 0 P2, 3 P3; the author found two P2s) bounded
-the waits a kill cannot reach. An exit's close sends once: its Proc's memory is freed at
-reap, after the close, so a wait there could wait on itself. What it could not send stays
-owed, for a closer when another reference holds the open and otherwise for the clunk that
-follows. A closer gives up after about a second, as it does for its own sends, sets the
-grant again and says so (`9p: close: unlock of fid N failed rc R`). And the identity a
-close's whole-file unlock learns first is sent again too. The guarantee: a thread a kill
-reaches sends until the server answers; a closer for about a second, then loudly; an
-exit's close once, then the clunk or a closer (2026-11-09). Round 2 (Fable 5.1: 0 P0,
-0 P1, 0 P2, 4 P3) found the "never left" value shared a wire errno (a server's EAGAIN
-read as owed), and the closer reporting a server's refusal as a loss, which Stratum's
-ESTALE for a file unlinked under the lock would have made a gate red. Never left is now
-`P9_E_UNSENT`, outside any ecode, a flushed unlock is told by the call's mark, and a
-refusal is an answer everywhere.
+another range after the close. From 2026-11-06 to 2026-12-25 every unlock was sent again until
+the server answered it, with a bound where no kill reaches (a closer about a second, an
+exit's close once) and an errno of its own for a frame that never left. Since ARCH 21.13 an
+unlock waits for a tag and for room before it is built and asks the kernel for no memory, so
+none is lost that way and nothing is sent again ([[sub-kernel-ninep-client]]). What stands: a
+thread a kill reaches waits until the server answers; a closer does too; an exit's close until
+a kill forces it, and what it could not send goes with the clunk or a closer. A flushed unlock
+is told by the call's mark, and a refusal is an answer everywhere (Stratum's ESTALE for a file
+unlinked under the lock).
 
 The rejected design published an owed range on the entry. The next lock call through the
 entry would pay it first, and the closer would pay it when the entry stays idle. Paying

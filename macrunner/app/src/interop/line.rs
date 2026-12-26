@@ -43,6 +43,9 @@ pub fn serve(cfg: Config, pasteboard: Arc<dyn Pasteboard>, log: Arc<Log>) -> Res
         cfg.socket.display(),
         names.join(",")
     ));
+    if let Some(from) = cfg.from {
+        from.recv().ok();
+    }
     loop {
         let stream = match UnixStream::connect(&cfg.socket) {
             Ok(s) => s,
@@ -319,6 +322,33 @@ mod tests {
             Err(RecvTimeoutError::Timeout) => panic!("the connection did not end"),
             Err(e) => panic!("{e}"),
         }
+    }
+
+    #[test]
+    fn a_line_that_waits_for_its_machine_does_not_connect_before() {
+        let socket = std::env::temp_dir().join(format!("line.{}", std::process::id()));
+        let qemu = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        qemu.set_nonblocking(true).unwrap();
+        let (begins, from) = mpsc::channel();
+        let cfg = Config {
+            socket: socket.clone(),
+            shares: Arc::new(Shares::new(Vec::new(), None).unwrap()),
+            once: true,
+            from: Some(from),
+        };
+        let log = Arc::new(Log::open(None).unwrap());
+        let served = thread::spawn(move || serve(cfg, Arc::new(MemoryPasteboard::new("")), log));
+        thread::sleep(3 * RETRY);
+        assert!(qemu.accept().is_err(), "it has connected");
+        drop(begins);
+        let came = (0..50).any(|_| {
+            thread::sleep(RETRY / 2);
+            qemu.accept().is_ok()
+        });
+        std::fs::remove_file(&socket).ok();
+        assert!(came, "and now it does");
+        // The connection was let go of at once, which with `once` is the end.
+        assert_eq!(served.join().unwrap(), Ok(()));
     }
 
     #[test]

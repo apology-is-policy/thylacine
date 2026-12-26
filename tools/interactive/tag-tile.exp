@@ -1,0 +1,37 @@
+#!/usr/bin/expect -f
+# tag-tile -- a program that a pane's tag names gets its terminal without a prompt.
+#
+# halcyond hosts a tag's command in a tile. kaua-term-probe hosts tags the same way: nora, which
+# has to get its keys one by one, to follow the tile's size and to keep its text when the pane is
+# closed; cat, which ^C ends; a program that ^Z stops and `fg` brings back; echo with words that a
+# shell would read more into; and programs of which only the end counts, one of them not there.
+# What it looks at is said in usr/kaua-term-probe/src/tag_tile.rs. No display is needed.
+
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_DISPLAY) console
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_send "kaua-term-probe --tag-tile"
+# nora's terminal is gone when it says where the text is, so the log is the one that has it.
+lc_within 150 {
+    -re {nora: the unsaved text of [^ \r\n]+/tag-tile\.txt is in [^ \r\n]+\.nora-kept[\r\n]} { lc_step "nora says where the text of a closed pane is" }
+    -re {tag-tile: (PASS|FAIL)[^\r\n]*[\r\n]} { lc_fail "nora has not said where the text of a closed pane is; $expect_out(0,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "extinction with a tag's program in a tile" }
+    timeout           { lc_fail "the probe of a tag's program did not come to the closed pane" }
+    eof               { lc_fail "the guest is gone with a tag's program in a tile" }
+}
+lc_within 150 {
+    -re {tag-tile: PASS[^\r\n]*[\r\n]}        { }
+    -re {tag-tile: FAIL -- ([^\r\n]+)[\r\n]} { lc_fail "a tag's program: $expect_out(1,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "extinction with a tag's program in a tile" }
+    timeout           { lc_fail "the probe of a tag's program did not finish" }
+    eof               { lc_fail "the guest is gone with a tag's program in a tile" }
+}
+lc_run_expect "echo after-the-tag | tr a-z A-Z" "AFTER-THE-TAG"
+lc_pass "tag-tile: a tag's program has what a program has at a prompt"
+lc_quit

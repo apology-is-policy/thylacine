@@ -99,14 +99,6 @@ impl Caps {
     /// `/proc/<pid>/ctl` authority axis, A-4b). ELEVATION-ONLY.
     pub const KILL: Caps = Caps(T_CAP_KILL);
 
-    /// The clearance-grantable set — the elevation-only caps a clearance
-    /// grant may confer. Mirrors `CAP_GRANTABLE_CLEARANCE`
-    /// (`kernel/include/thylacine/devcap.h`). A clearance `cap_mask` must
-    /// be a non-empty subset of this; `CAP_HOSTOWNER` is NOT in it (that
-    /// stays on the console-gated hostowner path).
-    pub const GRANTABLE_CLEARANCE: Caps =
-        Caps(T_CAP_DAC_OVERRIDE | T_CAP_CHOWN | T_CAP_KILL);
-
     /// Construct from raw bits. Bits outside the currently-known set
     /// are accepted at the type level; the kernel rejects unknown
     /// bits when consumed.
@@ -229,7 +221,8 @@ pub fn grant(caps: Caps, target_stripes: Stripes) -> Result<()> {
 /// (A-4a, the legate grant-side path). Caller must hold
 /// `CAP_GRANT_CLEARANCE` (corvus, the clearance authority).
 ///
-/// `caps` must be a non-empty subset of [`Caps::GRANTABLE_CLEARANCE`];
+/// `caps` must be a non-empty subset of the kernel's `CAP_GRANTABLE_CLEARANCE`
+/// (`devcap.h`), which has no `CAP_HOSTOWNER`: that stays on the hostowner path;
 /// `valid_for_ns` is the legate lifetime duration (0 = no time bound, the
 /// scope ends only on the legate root's exit); `session_id` is the
 /// caller's audit tag (nonzero, fits u32). The target redeems via
@@ -239,7 +232,7 @@ pub fn grant(caps: Caps, target_stripes: Stripes) -> Result<()> {
 ///
 /// Errors:
 ///   - `Error::PermissionDenied`: caller lacks `CAP_GRANT_CLEARANCE`, OR
-///     `caps` escapes `GRANTABLE_CLEARANCE` / is empty, OR `target_stripes`
+///     `caps` escapes `CAP_GRANTABLE_CLEARANCE` / is empty, OR `target_stripes`
 ///     is 0, OR `session_id` is 0 / exceeds u32, OR the grant table is
 ///     full. The v1.0 kernel collapses these to -1.
 pub fn grant_clearance(

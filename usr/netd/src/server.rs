@@ -57,8 +57,10 @@ mod clients;
 pub use clients::Clients;
 
 /// Max concurrent 9P connections the accept loop tracks. In practice the dev9p
-/// mount drives ONE kernel-client session; the headroom covers a future direct
+/// mount drives ONE kernel-client session; the headroom covers a direct
 /// open=connect consumer (a native /net client that does not cross the mount).
+/// One of them is for the system: the mount's session is opened again when netd is a new one,
+/// and programs, who may open /srv/net by themselves, could otherwise have them all.
 const MAX_CONNS: usize = 8;
 
 /// Fids one 9P connection may hold. DERIVED from the slot bound, so that the slot
@@ -264,7 +266,8 @@ const P9_VERSION_9P2000_L: &[u8] = b"9P2000.L";
 // kernel's A-3 dev9p enforcement runs a per-component X-search against the
 // accessing principal, and the /net firewall is namespace reachability (section
 // 8), NOT file mode -- so a Proc that can name /net can dial. World-rw on
-// clone/ctl/data is the intended "anyone with /net dials" semantics.
+// clone/ctl/data is the intended "anyone with /net dials" semantics. The one
+// exception is what changes the network for everybody: the interface's ctl.
 const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
@@ -272,6 +275,8 @@ const S_IFSOCK: u32 = 0o140000;
 const DIR_MODE: u32 = S_IFDIR | 0o555;
 const FILE_RW: u32 = S_IFREG | 0o666;
 const FILE_RO: u32 = S_IFREG | 0o444;
+/// Read by anyone, written by the system.
+const FILE_SYSTEM_RW: u32 = S_IFREG | 0o644;
 // The kernel reads a socket's file type to learn a read or write here may wait
 // on a peer, so a caught note may unwind it (ARCHITECTURE 8.8.3).
 const SOCK_RW: u32 = S_IFSOCK | 0o666;
@@ -2720,8 +2725,8 @@ impl Net {
         match path {
             _ if self.is_dir(path) => DIR_MODE,
             P_CS | P_DNS => ASK_RW,
-            P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_TCP_SOCKET | P_UDP_SOCKET
-            | P_IPIFC_0_CTL => FILE_RW,
+            P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_TCP_SOCKET | P_UDP_SOCKET => FILE_RW,
+            P_IPIFC_0_CTL => FILE_SYSTEM_RW,
             _ if is_conn(path) => match conn_filekind(path) {
                 // FK_LISTEN is opened ORDWR by the accept (net-3a): its fid is
                 // REBOUND onto the accepted connection's ctl (rw -- `shutdown`
@@ -5108,6 +5113,8 @@ enum Disp {
 /// connection's subtree refs the slot, clunking/rebinding-away unrefs it.
 pub struct Conn {
     handle: i64,
+    /// Its peer is the system ([`Clients::take`]).
+    the_systems: bool,
     version_done: bool,
     msize: u32,
     fids: BTreeMap<u32, Fid>, // at most MAX_FIDS
@@ -5148,6 +5155,7 @@ impl Conn {
     pub fn new(handle: i64) -> Conn {
         Conn {
             handle,
+            the_systems: false,
             version_done: false,
             msize: SRV_MSIZE,
             fids: BTreeMap::new(),
@@ -6577,6 +6585,7 @@ impl Conn {
         if f.path == P_IPIFC_0_CTL {
             // net-4c: the interface-config ctl (add/remove static config). A
             // malformed verb/operand is a hard EINVAL (not silently accepted).
+            // The kernel holds a writer to the file's mode when it is opened.
             return match net.ipifc_ctl(a.data) {
                 Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
                 Err(()) => self.err(tag, p9::E_INVAL),

@@ -326,14 +326,14 @@ static const char *dma_retention(struct Proc *p, const struct MemoryAccount *min
 
     // Who removes a mapping pays until its pages have gone, whoever settles meanwhile.
     DR(dma_mapped_alone(p, at), "a second buffer, mapped alone");
-    struct vma_gone gone = { 0 }, other = { 0 };
+    struct vma_dead gone = { 0 }, other = { 0 };
     spin_lock(&p->as->lock);
     int rc = vma_detach_range_in(p->as, true, p, at, len, 0, &gone);
     spin_unlock(&p->as->lock);
     bool left = gone.burrows && gone.owed;
-    vma_gone_finish(&other);                            // as a close among the frees would
+    vma_dead_finish(&other);                            // as a close among the frees would
     u64 due = PAID;
-    vma_gone_finish(&gone);
+    vma_dead_finish(&gone);
     DR(rc == 0 && left, "removed, with its pages and its claim still to go");
     DR(due == 4u, "nobody else's removal settles it");
     DR(PAID == 0u && !gone.burrows && !gone.owed, "its own does, once");

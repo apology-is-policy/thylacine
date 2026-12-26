@@ -132,6 +132,47 @@ const LINE_MAX: usize = RING_CAP - 1;
 // A flush goes whole or not at all, so a line longer than the ring holds could never go.
 const _: () = assert!(LINE_MAX < RING_CAP);
 
+/// The entry of `m2s` that is no byte: the input ends here.
+const INPUT_END: u16 = 0x100;
+
+/// What a line mode refused of a master write, if a ^D is among it: so many bytes, with
+/// this sum. Its writer holds it and offers it again, first, so a write that begins with
+/// those bytes is that offer. A ^D in it goes with the line mode that refused it: `gone`
+/// bytes were refused by one that has been left since. A writer that has dropped them
+/// sends others.
+#[derive(Clone, Copy, Default)]
+struct Refused {
+    len: usize,
+    sum: u64,
+    gone: usize,
+}
+
+impl Refused {
+    /// No writer of ours holds more (`ptyhold::typed::HELD_MAX`).
+    const MAX: usize = 4096;
+
+    fn new(bytes: &[u8], gone: usize) -> Refused {
+        let bytes = &bytes[..bytes.len().min(Refused::MAX)];
+        if !bytes.contains(&CH_EOF) {
+            return Refused::default();
+        }
+        Refused { len: bytes.len(), sum: byte_sum(bytes), gone: gone.min(bytes.len()) }
+    }
+
+    /// How much of `data`, at its front, a line mode refused that is over.
+    fn gone_of(&self, data: &[u8]) -> usize {
+        match data.get(..self.len) {
+            Some(front) if self.gone != 0 && byte_sum(front) == self.sum => self.gone,
+            _ => 0,
+        }
+    }
+}
+
+/// FNV-1a, to know a write again (`Refused`).
+fn byte_sum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, &b| (sum ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
 /// The cooked signal classes collected per master write, as a 3-bit SET
 /// (bit `class-1`: INT->b0, QUIT->b1, TSTP->b2). A set, not an array: it
 /// dedups repeats on collect (the kernel note-bit delivery dedups anyway)
@@ -151,6 +192,8 @@ fn sig_class_bit(class: u64) -> u8 {
 const CH_INTR: u8 = 0x03; // Ctrl-C  -> TTY_SIG_INT
 const CH_QUIT: u8 = 0x1c; // Ctrl-\  -> TTY_SIG_QUIT
 const CH_SUSP: u8 = 0x1a; // Ctrl-Z  -> TTY_SIG_TSTP
+/// VEOF. In line mode it ends a read and is no byte; raw, it is a key (PTY-DESIGN 5).
+const CH_EOF: u8 = 0x04;
 const CH_BS: u8 = 0x08;
 const CH_DEL: u8 = 0x7f;
 const CH_NL: u8 = 0x0a;
@@ -331,6 +374,17 @@ enum RecvOutcome {
     WouldBlock,
 }
 
+/// The outcome of a slave write. A count of 0 is no answer to one: some programs end on
+/// it as if the disk were full, others try again, which with no master left is for ever.
+#[derive(PartialEq)]
+enum SendOutcome {
+    Took(usize),
+    /// No room yet -> park.
+    Full,
+    /// Nobody will read it: the terminal is gone.
+    Gone,
+}
+
 // =============================================================================
 // The pts table.
 // =============================================================================
@@ -340,7 +394,11 @@ struct Pts {
     /// The kernel pts id from SYS_PTY_REGISTER(MINT). 0 = not registered (the
     /// in-server selftest mints a local pts with no kernel entry).
     pts_id: i64,
-    m2s: VecDeque<u8>, // master -> slave (the child reads)
+    /// master -> slave (the child reads): bytes, and `INPUT_END` where a ^D ended the
+    /// line. Only line mode has those (`leave_line_mode`).
+    m2s: VecDeque<u16>,
+    /// What a line mode refused of the last master write.
+    refused: Refused,
     s2m: VecDeque<u8>, // slave -> master (the emulator reads)
     /// Bound fids naming this pts (master or slave). The slot frees when this hits
     /// 0 (the only free path).
@@ -444,6 +502,7 @@ impl Ptys {
             live: true,
             pts_id: 0,
             m2s: VecDeque::new(),
+            refused: Refused::default(),
             s2m: VecDeque::new(),
             refs: 0,
             n_master: 0,
@@ -549,6 +608,18 @@ impl Ptys {
         k
     }
 
+    /// The pending line and its end into m2s, whole or not at all.
+    fn commit_line(p: &mut Pts, end: u16) -> bool {
+        if RING_CAP.saturating_sub(p.m2s.len()) < p.line_len + 1 {
+            return false;
+        }
+        let line = &p.line[..p.line_len];
+        p.m2s.extend(line.iter().map(|&b| u16::from(b)));
+        p.m2s.push_back(end);
+        p.line_len = 0;
+        true
+    }
+
     /// Whether a byte of a canonical line echoes as ^X (N_TTY's ECHOCTL). Written
     /// raw, an arrow key would move the cursor and Alt-] would leave a terminal
     /// emulator in an OSC.
@@ -597,13 +668,14 @@ impl Ptys {
     /// keystrokes) -- the kernel cons_rx_input algorithm per-pts, in the LS-8
     /// order: ICRNL first -> ISIG (collect the class + CONSUME the byte: never
     /// enqueued, never echoed -- pty.tla CookSignal / SignalXorByte) -> ICANON
-    /// (erase / line assembly / NL flush, the line INCLUDING its newline) ->
+    /// (erase / line assembly / NL flush, the line INCLUDING its newline / ^D
+    /// flush, the line alone) ->
     /// raw (pty.tla CookData). Echo goes toward the master via echo().
     ///
     /// Returns the count of input bytes CONSUMED (the Rwrite count). An assembled
     /// byte past LINE_MAX drops un-echoed (tty input overrun, the cons contract).
     /// Otherwise a full m2s stops consumption and returns the short count, and
-    /// the writer re-offers: raw at the byte, cooked at the newline of a line
+    /// the writer re-offers: raw at the byte, cooked at the newline or ^D of a line
     /// that does not fit whole (the console's #129 rule). Only a signal byte
     /// reads past a held byte: it must not wait on a reader that may never come,
     /// and it discards what was typed before it and not yet delivered, as it
@@ -615,6 +687,7 @@ impl Ptys {
         };
         let mut consumed = 0usize;
         let mut held = false;
+        let gone = p.refused.gone_of(data);
         for (at, &raw) in data.iter().enumerate() {
             let mut b = raw;
             // 1. ICRNL: CR -> NL on input.
@@ -652,6 +725,10 @@ impl Ptys {
             if held {
                 continue;
             }
+            if b == CH_EOF && at < gone {
+                consumed = at + 1;
+                continue;
+            }
             if p.tio & TIO_ICANON != 0 {
                 // 3. ICANON line assembly.
                 if b == CH_DEL || b == CH_BS {
@@ -666,23 +743,22 @@ impl Ptys {
                         };
                         Ptys::echo_unit(p, erase);
                     }
-                } else if b == CH_NL {
-                    // NL: the line INCLUDING its newline flushes to the slave;
-                    // echo the NL (ONLCR-aware). A flush that does not fit is
-                    // refused and changes nothing, so the line stays assembled,
-                    // and what the screen shows is still what the reader will
-                    // get. A short flush lost the tail and the newline, and the
-                    // head ran on into the next line, which the echo had shown
-                    // apart from it.
-                    let len = p.line_len;
-                    if RING_CAP.saturating_sub(p.m2s.len()) < len + 1 {
+                } else if b == CH_NL || b == CH_EOF {
+                    // The line flushes to the slave: with its newline, which is
+                    // echoed (ONLCR-aware), or up to a ^D, which is not. A flush
+                    // that does not fit is refused and changes nothing, so the
+                    // line stays assembled, and what the screen shows is still
+                    // what the reader will get. A short flush lost the tail and
+                    // the newline, and the head ran on into the next line, which
+                    // the echo had shown apart from it.
+                    let end = if b == CH_NL { u16::from(b) } else { INPUT_END };
+                    if !Ptys::commit_line(p, end) {
                         held = true;
                         continue;
                     }
-                    let _ = Ptys::ring_push(&mut p.m2s, &p.line[..len]);
-                    let _ = Ptys::ring_push(&mut p.m2s, &[CH_NL]);
-                    p.line_len = 0;
-                    Ptys::echo(p, CH_NL);
+                    if b == CH_NL {
+                        Ptys::echo(p, b);
+                    }
                 } else if p.line_len < LINE_MAX {
                     p.line[p.line_len] = b;
                     p.line_len += 1;
@@ -700,13 +776,17 @@ impl Ptys {
                 //    it waits its turn: there is no assembly for it to discard,
                 //    and counting past this byte would leave a hole in the stream
                 //    the reader cannot see (pty.tla's CookData + SignalXorByte).
-                if Ptys::ring_push(&mut p.m2s, &[b]) == 0 {
+                if p.m2s.len() >= RING_CAP {
                     break;
                 }
+                p.m2s.push_back(u16::from(b));
                 Ptys::echo(p, b);
                 consumed = at + 1;
             }
         }
+        let gone = gone.max(consumed);
+        let left = if p.tio & TIO_ICANON != 0 { data.len() } else { gone };
+        p.refused = Refused::new(&data[consumed..left], gone - consumed);
         consumed
     }
 
@@ -733,6 +813,18 @@ impl Ptys {
             consumed += 1;
         }
         consumed
+    }
+
+    /// A slave's non-empty write, answered. The ring of a terminal without a master may have
+    /// room still, and what went into it would be lost with the writer told that it was written.
+    fn slave_send(&mut self, n: u32, data: &[u8]) -> SendOutcome {
+        if self.master_gone(n) {
+            return SendOutcome::Gone;
+        }
+        match self.slave_write(n, data) {
+            0 => SendOutcome::Full,
+            k => SendOutcome::Took(k),
+        }
     }
 
     /// Drain the collected signal-class SET (bits per `sig_class_bit`). h_write
@@ -773,11 +865,22 @@ impl Ptys {
         if len == 0 {
             return;
         }
-        let took = Ptys::ring_push(&mut p.m2s, &p.line[..len]);
+        let took = len.min(RING_CAP.saturating_sub(p.m2s.len()));
+        p.m2s.extend(p.line[..took].iter().map(|&b| u16::from(b)));
         if took < len {
             note_drop(&mut p.drop_modeflush, (len - took) as u32, "mode-change flush (m2s full)");
         }
         p.line_len = 0;
+    }
+
+    /// ICANON is cleared. An end of input that nobody has read goes with the line mode it
+    /// was typed in: the raw reader is a shell's prompt, where ^D is the key that ends the
+    /// session, and the next line mode is another job's (PTY-DESIGN "The mark goes with
+    /// line mode"). So does one that its writer still holds.
+    fn leave_line_mode(p: &mut Pts) {
+        p.refused.gone = p.refused.len;
+        p.m2s.retain(|&e| e != INPUT_END);
+        Ptys::deliver_partial_line(p);
     }
 
     /// Set the per-pts termios word (the 2c ctl surface + the selftest). A
@@ -789,7 +892,7 @@ impl Ptys {
             let was_canon = p.tio & TIO_ICANON != 0;
             p.tio = tio;
             if was_canon && tio & TIO_ICANON == 0 {
-                Ptys::deliver_partial_line(p);
+                Ptys::leave_line_mode(p);
             }
         }
     }
@@ -912,28 +1015,44 @@ impl Ptys {
         // (TCSAFLUSH) -- and lost the head of every type-ahead line that landed
         // between a foreground job's last output and ut's PROMPT-mode re-arm.
         if was_canon && p.tio & TIO_ICANON == 0 {
-            Ptys::deliver_partial_line(p);
+            Ptys::leave_line_mode(p);
         }
         Ok(winch)
     }
 
     /// Drain up to buf.len() bytes toward the slave (from m2s). A canonical read
     /// ends at its line, so a reader that takes one line leaves the next for
-    /// whoever reads after it. Empty + master closed -> Eof; empty + master open
-    /// -> WouldBlock.
+    /// whoever reads after it. An `INPUT_END` is taken with what stands before it,
+    /// also when that has filled `buf`, and alone it is Data(0). Empty + master
+    /// closed -> Eof; empty + master open -> WouldBlock.
     fn slave_read(&mut self, n: u32, buf: &mut [u8]) -> RecvOutcome {
-        match self.slot_mut(n) {
-            Some(p) => {
-                let line = if p.tio & TIO_ICANON != 0 {
-                    p.m2s.iter().position(|&b| b == CH_NL).map(|at| at + 1)
-                } else {
-                    None
-                };
-                let want = line.map_or(buf.len(), |line| line.min(buf.len()));
-                Ptys::ring_drain(&mut p.m2s, &mut buf[..want], p.n_master)
-            }
-            None => RecvOutcome::Eof,
+        let p = match self.slot_mut(n) {
+            Some(p) => p,
+            None => return RecvOutcome::Eof,
+        };
+        if p.m2s.is_empty() {
+            return if p.n_master == 0 {
+                RecvOutcome::Eof
+            } else {
+                RecvOutcome::WouldBlock
+            };
         }
+        let line = p.tio & TIO_ICANON != 0;
+        let mut k = 0usize;
+        while let Some(&entry) = p.m2s.front() {
+            let byte = u8::try_from(entry).ok();
+            if byte.is_some() && k == buf.len() {
+                break;
+            }
+            p.m2s.pop_front();
+            let Some(b) = byte else { break };
+            buf[k] = b;
+            k += 1;
+            if line && b == CH_NL {
+                break;
+            }
+        }
+        RecvOutcome::Data(k)
     }
 
     /// Drain up to buf.len() bytes toward the master (from s2m). Empty + slave
@@ -959,12 +1078,13 @@ impl Ptys {
     fn read_ready(&self, n: u32, master: bool) -> bool {
         match self.slot(n) {
             Some(p) => {
-                let (ring, other_open) = if master {
-                    (&p.s2m, if p.slave_opened_once { p.n_slave } else { 1 })
+                let (empty, other_open) = if master {
+                    let slaves = if p.slave_opened_once { p.n_slave } else { 1 };
+                    (p.s2m.is_empty(), slaves)
                 } else {
-                    (&p.m2s, p.n_master)
+                    (p.m2s.is_empty(), p.n_master)
                 };
-                !ring.is_empty() || other_open == 0
+                !empty || other_open == 0
             }
             None => true, // slot gone -> the drain returns Eof; deliver it
         }
@@ -1817,14 +1937,10 @@ impl Conn {
                 }
             }
             consumed
-        } else if a.data.is_empty() || ptys.master_gone(n) {
-            // A 0-length write, or the master is GONE (n_master==0): reply what
-            // slave_write fits (0 on a gone master -> WriteZero -> the writer
-            // exits, correct -- a closed tile has no terminal, and a gone master's
-            // s2m never drains, so parking would hang the writer forever).
-            ptys.slave_write(n, a.data)
+        } else if a.data.is_empty() {
+            0
         } else {
-            // Master present, non-empty output. A native slave writer
+            // A native slave writer
             // (nora/prowl/quarry via kaua's write_all) turns a 0-count Rwrite into
             // a fatal WriteZero -- the s7 "one frame then exit" (a first frame >
             // the 4 KiB ring). So PARK the write (defer the Rwrite) when the ring
@@ -1835,15 +1951,16 @@ impl Conn {
             // prior write is parked (that IS the overtake). poll_writes drains the
             // queue in order once the master (kaua-term) drains s2m; a partial fit
             // (>=1) is a legal short write the guest loops on.
-            let consumed = if self.pending_writes.iter().any(|pw| pw.slot_n == n) {
-                0
+            let behind = self.pending_writes.iter().any(|pw| pw.slot_n == n);
+            let sent = if behind && !ptys.master_gone(n) {
+                SendOutcome::Full
             } else {
-                ptys.slave_write(n, a.data)
+                ptys.slave_send(n, a.data)
             };
-            if consumed == 0 && !waits {
+            if sent == SendOutcome::Full && !waits {
                 return self.err(tag, p9::E_AGAIN);
             }
-            if consumed == 0 {
+            if sent == SendOutcome::Full {
                 // The binding bound is the SHARED kernel 9P tag pool, NOT this
                 // per-Conn MAX_PENDING: a parked write holds its tag until
                 // poll_writes replies, and every Proc shares ONE /dev/pts
@@ -1863,7 +1980,11 @@ impl Conn {
                 self.defer = true;
                 return Ok(0); // dispatch returns Disp::Deferred (no reply yet)
             }
-            consumed
+            match sent {
+                SendOutcome::Took(k) => k,
+                // A closed tile has no terminal, and its ring never drains.
+                _ => return self.err(tag, p9::E_IO),
+            }
         };
         p9::build_rwrite(&mut self.out_buf, tag, pushed as u32)
     }
@@ -2045,42 +2166,38 @@ impl Conn {
 
     /// Complete any parked SLAVE write whose s2m ring now has room -- the
     /// output-side analog of poll_reads, called at the same loop top (main.rs).
-    /// Re-run slave_write per parked write: >=1 consumed sends the held Rwrite
-    /// (the guest's write_all loops on the remainder); 0 with the master PRESENT
-    /// keeps it parked (transient back-pressure); 0 with the master GONE unparks
-    /// with a 0-count Rwrite so the writer sees WriteZero and exits (the ring will
-    /// never drain -- a closed tile has no terminal). FIFO over the Vec. False on
-    /// a held-Rwrite send failure (session dead -> tear down). I-9: single-
+    /// Re-run slave_send per parked write: what it took sends the held Rwrite
+    /// (the guest's write_all loops on the remainder); a full ring keeps it parked
+    /// (transient back-pressure); a master that is GONE unparks it with EIO (the
+    /// ring will never drain -- a closed tile has no terminal). FIFO over the Vec.
+    /// False on a held-Rwrite send failure (session dead -> tear down). I-9: single-
     /// threaded, so the master read that freed s2m room is fully processed before
     /// the loop parks -- the write wake is never lost.
     pub fn poll_writes(&mut self, ptys: &mut Ptys) -> bool {
         let mut i = 0;
         while i < self.pending_writes.len() {
             let slot_n = self.pending_writes[i].slot_n;
-            let consumed = ptys.slave_write(slot_n, &self.pending_writes[i].data);
-            if consumed == 0 {
-                if ptys.master_gone(slot_n) {
-                    let pw = self.pending_writes.remove(i);
-                    if !self.deliver_write(pw.tag, 0) {
-                        return false;
-                    }
-                } else {
-                    i += 1; // room still zero, master present -- keep parked
-                }
+            let sent = ptys.slave_send(slot_n, &self.pending_writes[i].data);
+            if sent == SendOutcome::Full {
+                i += 1; // room still zero, master present -- keep parked
                 continue;
             }
             let pw = self.pending_writes.remove(i);
-            if !self.deliver_write(pw.tag, consumed as u32) {
+            if !self.deliver_write(pw.tag, sent) {
                 return false;
             }
         }
         true
     }
 
-    fn deliver_write(&mut self, tag: u16, count: u32) -> bool {
+    fn deliver_write(&mut self, tag: u16, sent: SendOutcome) -> bool {
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
-        match p9::build_rwrite(&mut self.out_buf, tag, count) {
+        let built = match sent {
+            SendOutcome::Took(k) => p9::build_rwrite(&mut self.out_buf, tag, k as u32),
+            _ => self.err(tag, p9::E_IO),
+        };
+        match built {
             Ok(rlen) => self.send_all(rlen),
             Err(()) => false,
         }
@@ -2359,10 +2476,279 @@ fn selftest_marks() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A slave write is answered with what the ring took while there is a master, parked ones in
+/// their order, and with EIO once there is none: with room in the ring, with a full one, and for
+/// a write that was parked before.
+fn selftest_gone_master() -> Result<(), &'static str> {
+    const SLAVE: u32 = 1;
+    fn write(
+        conn: &mut Conn,
+        ptys: &mut Ptys,
+        tag: u16,
+        data: &[u8],
+    ) -> Result<Disp, &'static str> {
+        let mut frame = alloc::vec![0u8; 23];
+        frame[0..4].copy_from_slice(&(23 + data.len() as u32).to_le_bytes());
+        frame[4] = p9::P9_TWRITE;
+        frame[5..7].copy_from_slice(&tag.to_le_bytes());
+        frame[7..11].copy_from_slice(&SLAVE.to_le_bytes());
+        frame[19..23].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        frame.extend_from_slice(data);
+        let hdr = p9::peek_header(&frame).map_err(|_| "gone-header")?;
+        Ok(conn.dispatch(ptys, &frame, hdr))
+    }
+    // A reply: what it is, whose, and the number behind its header (a count, or an error). Nobody
+    // is at this connection's end, so what `poll_writes` sends is looked at where it is built, and
+    // it stops after each.
+    let said = |conn: &Conn| {
+        let b = &conn.out_buf;
+        (
+            b[4],
+            u16::from_le_bytes([b[5], b[6]]),
+            u32::from_le_bytes([b[7], b[8], b[9], b[10]]),
+        )
+    };
+    let ring = |ptys: &Ptys, n: u32| ptys.slot(n).map_or(0, |p| p.s2m.len());
+    for full in [false, true] {
+        let mut ptys = Ptys::new();
+        let n = ptys.mint().ok_or("gone-mint")? as u32;
+        ptys.open_inc(n, true);
+        ptys.open_inc(n, false);
+        ptys.set_tio(n, 0);
+        let mut conn = Conn::new(-1);
+        if !conn.fid_set(&mut ptys, SLAVE, make_pts(n, FK_SLAVE)) {
+            return Err("gone-fid");
+        }
+        let i = conn.fid_find(SLAVE).ok_or("gone-find")?;
+        conn.fids[i].as_mut().unwrap().opened = true;
+        // With a master the same write is taken.
+        match write(&mut conn, &mut ptys, 1, b"seen")? {
+            Disp::Reply(k) if k > 0 && said(&conn) == (p9::P9_RWRITE, 1, 4) => {}
+            _ => return Err("gone-not-with-a-master"),
+        }
+        if full {
+            while ptys.slave_write(n, &[b'y'; 64]) != 0 {}
+            match write(&mut conn, &mut ptys, 2, b"parked")? {
+                Disp::Deferred if conn.pending_writes.len() == 1 => {}
+                _ => return Err("gone-not-parked"),
+            }
+            let mut d = [0u8; 64];
+            if !matches!(ptys.master_read(n, &mut d), RecvOutcome::Data(64)) {
+                return Err("gone-room");
+            }
+            // There is room, but one waits: a later write waits behind it.
+            let before = ring(&ptys, n);
+            match write(&mut conn, &mut ptys, 3, &[b'z'; 64])? {
+                Disp::Deferred if conn.pending_writes.len() == 2 && ring(&ptys, n) == before => {}
+                _ => return Err("gone-overtaken"),
+            }
+            let _ = conn.poll_writes(&mut ptys);
+            if conn.pending_writes.len() != 1 || said(&conn) != (p9::P9_RWRITE, 2, 6) {
+                return Err("gone-first-parked");
+            }
+            let _ = conn.poll_writes(&mut ptys);
+            if !conn.pending_writes.is_empty() || said(&conn) != (p9::P9_RWRITE, 3, 58) {
+                return Err("gone-second-parked");
+            }
+            // The ring is full again. One more waits, and then there is room but no master.
+            match write(&mut conn, &mut ptys, 4, b"left")? {
+                Disp::Deferred if conn.pending_writes.len() == 1 => {}
+                _ => return Err("gone-left-not-parked"),
+            }
+            if !matches!(ptys.master_read(n, &mut d), RecvOutcome::Data(64)) {
+                return Err("gone-room-again");
+            }
+        }
+        ptys.open_dec(n, true);
+        let held = ring(&ptys, n);
+        match write(&mut conn, &mut ptys, 5, b"lost")? {
+            Disp::Reply(k) if k > 0 && said(&conn) == (p9::P9_RLERROR, 5, p9::E_IO) => {}
+            _ => return Err("gone-write-taken"),
+        }
+        if full {
+            let _ = conn.poll_writes(&mut ptys);
+            if !conn.pending_writes.is_empty() || said(&conn) != (p9::P9_RLERROR, 4, p9::E_IO) {
+                return Err("gone-parked-taken");
+            }
+        }
+        if ring(&ptys, n) != held {
+            return Err("gone-ring-grew");
+        }
+        // Nothing to write is no error.
+        match write(&mut conn, &mut ptys, 6, b"")? {
+            Disp::Reply(k) if k > 0 && said(&conn) == (p9::P9_RWRITE, 6, 0) => {}
+            _ => return Err("gone-empty-write"),
+        }
+        conn.teardown(&mut ptys);
+    }
+    Ok(())
+}
+
+/// ^D in line mode (PTY-DESIGN 5): a read ends there without it, and on an empty line
+/// reads nothing, once; unread, it goes with line mode; raw, it is a key. `n` is
+/// canonical with echo, a master open and nothing pending, and is left so.
+fn selftest_input_end(ptys: &mut Ptys, n: u32) -> Result<(), &'static str> {
+    let mut buf = [0u8; 16];
+    let mut read = |ptys: &mut Ptys, len: usize| match ptys.slave_read(n, &mut buf[..len]) {
+        RecvOutcome::Data(k) => Some(buf[..k].to_vec()),
+        _ => None,
+    };
+    let typed = |ptys: &mut Ptys, keys: &[u8]| ptys.master_write(n, keys) == keys.len();
+
+    if !typed(ptys, &[CH_EOF]) || ptys.ready_revents(n, POLLIN) != POLLIN {
+        return Err("eof-alone-unready");
+    }
+    if read(ptys, 16).as_deref() != Some(b"") || read(ptys, 16).is_some() {
+        return Err("eof-alone-not-once");
+    }
+    if !typed(ptys, b"ab\x04c\n") || read(ptys, 16).as_deref() != Some(b"ab") {
+        return Err("eof-after-text");
+    }
+    if read(ptys, 16).as_deref() != Some(b"c\n") {
+        return Err("eof-next-line");
+    }
+    // A buffer as long as the text: the end goes with it, and nobody meets it later.
+    if !typed(ptys, b"ab\x04") || read(ptys, 2).as_deref() != Some(b"ab") {
+        return Err("eof-exact");
+    }
+    if read(ptys, 2).is_some() {
+        return Err("eof-exact-left-an-end");
+    }
+    if !typed(ptys, b"abc\x04") || read(ptys, 2).as_deref() != Some(b"ab") {
+        return Err("eof-short-read");
+    }
+    if read(ptys, 2).as_deref() != Some(b"c") || read(ptys, 2).is_some() {
+        return Err("eof-short-rest");
+    }
+    let mut echo = [0u8; 16];
+    match ptys.master_read(n, &mut echo) {
+        RecvOutcome::Data(10) if &echo[..10] == b"abc\r\nababc" => {}
+        _ => return Err("eof-echoed"),
+    }
+
+    // Unread ends go with line mode; the text stays, and a raw ^D is a key.
+    if !typed(ptys, b"x\n\x04ab\x04\x04cd") || ptys.ctl_apply(n, b"-icanon -echo").is_err() {
+        return Err("eof-flip");
+    }
+    if read(ptys, 16).as_deref() != Some(b"x\nabcd") || read(ptys, 16).is_some() {
+        return Err("eof-outlived-line-mode");
+    }
+    if !typed(ptys, &[CH_EOF]) || read(ptys, 16).as_deref() != Some(&[CH_EOF][..]) {
+        return Err("eof-raw-key");
+    }
+    if ptys.ctl_apply(n, b"+icanon").is_err() || !typed(ptys, &[CH_EOF]) {
+        return Err("eof-alone-flip");
+    }
+    if ptys.ctl_apply(n, b"-icanon").is_err() || ptys.ready_revents(n, POLLIN) != 0 {
+        return Err("eof-alone-outlived-line-mode");
+    }
+
+    // One that does not fit is refused with its line, as a newline is.
+    let fill = alloc::vec![b'.'; RING_CAP];
+    if !typed(ptys, &fill) || ptys.ctl_apply(n, b"+icanon").is_err() {
+        return Err("eof-fill");
+    }
+    if ptys.master_write(n, b"ab\x04") != 2 {
+        return Err("eof-not-refused");
+    }
+    let mut sink = alloc::vec![0u8; RING_CAP];
+    if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {
+        return Err("eof-drain");
+    }
+    if !typed(ptys, &[CH_EOF]) || read(ptys, 16).as_deref() != Some(b"ab") {
+        return Err("eof-refused-line");
+    }
+
+    // One that waits with its writer goes with line mode too, also behind a newline that
+    // did not fit; what the writer sends after it is raw, and a ^D there is a key.
+    if !typed(ptys, b"-") || ptys.ctl_apply(n, b"-icanon").is_err() {
+        return Err("eof-held-start");
+    }
+    let fill = alloc::vec![b'.'; RING_CAP - 1];
+    if !typed(ptys, &fill) || ptys.ctl_apply(n, b"+icanon").is_err() {
+        return Err("eof-held-fill");
+    }
+    if ptys.master_write(n, b"\n\x04") != 0 || ptys.ctl_apply(n, b"-icanon").is_err() {
+        return Err("eof-held-not-refused");
+    }
+    if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {
+        return Err("eof-held-drain");
+    }
+    if !typed(ptys, b"\n\x04k\x04") || read(ptys, 16).as_deref() != Some(b"\nk\x04") {
+        return Err("eof-held-outlived-line-mode");
+    }
+    if !typed(ptys, b"\n\x04") || read(ptys, 16).as_deref() != Some(b"\n\x04") {
+        return Err("eof-held-eats-the-next");
+    }
+    // A writer that has dropped what was refused sends other bytes: its ^D is a key.
+    if !typed(ptys, &fill) || !typed(ptys, b".") || ptys.ctl_apply(n, b"+icanon").is_err() {
+        return Err("eof-dropped-fill");
+    }
+    if ptys.master_write(n, b"\n\x04") != 0 || ptys.ctl_apply(n, b"-icanon").is_err() {
+        return Err("eof-dropped-not-refused");
+    }
+    if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {
+        return Err("eof-dropped-drain");
+    }
+    if !typed(ptys, b"l\x04") || read(ptys, 16).as_deref() != Some(b"l\x04") {
+        return Err("eof-dropped-eats-a-key");
+    }
+    // One that waits with its writer over a raw prompt does not end the next job's input.
+    if !typed(ptys, &fill) || !typed(ptys, b".") || ptys.ctl_apply(n, b"+icanon").is_err() {
+        return Err("eof-next-fill");
+    }
+    if ptys.master_write(n, b"\n\x04") != 0
+        || ptys.ctl_apply(n, b"-icanon").is_err()
+        || ptys.ctl_apply(n, b"+icanon").is_err()
+        || ptys.master_write(n, b"\n\x04\x04") != 0
+    {
+        return Err("eof-next-not-refused");
+    }
+    if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {
+        return Err("eof-next-drain");
+    }
+    if !typed(ptys, b"\n\x04\x04z\n") || read(ptys, 16).as_deref() != Some(b"\n") {
+        return Err("eof-next-line");
+    }
+    // The second ^D was typed at the second job, and that one ends its input: once.
+    if read(ptys, 16).as_deref() != Some(b"") || read(ptys, 16).as_deref() != Some(b"z\n") {
+        return Err("eof-next-not-its-own");
+    }
+    if ptys.ctl_apply(n, b"-icanon").is_err() {
+        return Err("eof-next-raw");
+    }
+    // One that raw mode refused is a key when it is offered again, whatever was between.
+    if !typed(ptys, &fill)
+        || !typed(ptys, b".")
+        || ptys.master_write(n, &[CH_EOF]) != 0
+        || ptys.ctl_apply(n, b"+icanon").is_err()
+        || ptys.ctl_apply(n, b"-icanon").is_err()
+    {
+        return Err("eof-raw-not-refused");
+    }
+    if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {
+        return Err("eof-raw-drain");
+    }
+    if !typed(ptys, &[CH_EOF]) || read(ptys, 16).as_deref() != Some(&[CH_EOF][..]) {
+        return Err("eof-raw-refused-is-gone");
+    }
+    if ptys.ctl_apply(n, b"+icanon").is_err() {
+        return Err("eof-held-restore");
+    }
+    if ptys.ctl_apply(n, b"+echo").is_err() {
+        return Err("eof-restore");
+    }
+    match ptys.master_read(n, &mut echo) {
+        RecvOutcome::Data(7) if &echo[..7] == b"x\r\nabcd" => Ok(()),
+        _ => Err("eof-echo-left"),
+    }
+}
+
 pub fn selftest() -> Result<(), &'static str> {
     selftest_fid_capacity()?;
     selftest_pending_capacity()?;
     selftest_marks()?;
+    selftest_gone_master()?;
     let mut ptys = Ptys::new();
     let n = ptys.mint().ok_or("mint")? as u32;
     // Simulate both ends open (a real pts opens the master via clone + the slave
@@ -3109,6 +3495,8 @@ pub fn selftest() -> Result<(), &'static str> {
     if ptys.ctl_apply(n, b"+isig").is_err() {
         return Err("isigflush-restore");
     }
+
+    selftest_input_end(&mut ptys, n)?;
 
     // (f) The walk grammar: "<n>ctl" resolves while live; degenerate shapes do
     // not ("ctl" bare, a leading-zero prefix, a suffix mismatch).

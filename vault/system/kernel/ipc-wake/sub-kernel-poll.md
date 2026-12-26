@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-poll, spec-poll-due, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
 locks: [lock-poll-list, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -33,7 +33,7 @@ client's lock are deferred past it (Concurrency below).
 
 ## Contract
 
-- **Memory accounts** (MM-3a): `KOBJ_ACCOUNT` goes to `account_poll`, POLLIN while the account's generation is not the
+- **Memory accounts** (MM-3a): `KOBJ_ACCOUNT` and `KOBJ_ACCOUNT_WATCH` go to `account_poll`, each with its own reader, POLLIN while the account's generation is not the
   one last read through the handle, and that read 10 ms old: before that it names the time as due ([[sub-kernel-accounts]]). All of them share one static hook list, walked by a kernel
   thread at most once in 10 ms, so a wake is often another account's and the pass finds nothing.
 - **Interrupt handles** (2026-12-25, `dec-2026-12-25-pollable-waits`): `KOBJ_IRQ` goes to
@@ -44,17 +44,28 @@ client's lock are deferred past it (Concurrency below).
   bookmark. No other list is walked by a handler.
 - **Readiness that falls due** (same decision): a `.poll` that finds a time instead of an event calls
   `poll_waiter_due(pw, ns)`. The park ends at the earliest of the due times of the pass
-  (`poll_first_due`), the retry timer and the call's deadline. Its end is a wake like the retry
-  timer's: the next pass samples, and only the clock says that the call timed out. A due time is
-  cleared with its hook, so a time that no longer holds bounds no later park. The contract on the
+  (`poll_park.due_ns`), the retry timer and the call's deadline. Its end is a wake like the retry
+  timer's: the next pass samples, and only the clock says that the call timed out. The hooks of a
+  call share one `struct poll_park`, its rendez and that first time, and none keeps a time of its own:
+  64 hooks stand in a frame of the deepest call chain, and 8 bytes in each were 512 of 16,384. A pass
+  starts without a time, so one that no longer holds bounds no later park. The contract on the
   object: name the time only while it is ahead and the object is not ready, and walk the list when it
   moves EARLIER. A later time (a renewed seat deadline, a PCI ticket put back for a retry) or none
   owes no walk: the park ends at the old time, for nothing, and the next pass names the new one.
-  `/dev/seat` and a PCI interrupt endpoint use it ([[spec-poll-due]]).
+  `/dev/seat` and a PCI interrupt endpoint use it ([[spec-poll-due]]). Tests:
+  `poll.the_first_due_time_ends_the_park` (three times, one that moves) and
+  `poll.a_due_time_beside_the_deadline` (a later one, and a call without a deadline); their times
+  count from the asking that names them, so a CPU that stands still leaves no asking out.
 
 - `sys_poll_for_proc(p, kfds, nfds, timeout_ms)` → count of pollfds
   with `revents != 0`, or -1 (bad args). `timeout_ms < 0` blocks
   indefinitely, `== 0` is a non-blocking probe, `> 0` bounds the park.
+  The timeout has 64 bits. `SYS_POLL`'s own is an int, but a Linux timespec and
+  `SYS_NOTE_WAIT`'s nanoseconds reach further, and cut to an int of
+  milliseconds a wait of more than 24.8 days answered the 0 that says that the
+  caller's time is up. `poll_deadline_at(now, timeout_ms)`, pure, makes the
+  deadline for this call, for the sleep below and for the phenotype's select: 0
+  for a timeout <= 0 alone, and the end of the clock for a time past it.
   **It returns 0 only at its deadline** (and never for `timeout_ms < 0`):
   a wake that turns out to be for nothing the caller asked about is
   followed by another sleep, not by a return. Until 2026-09-21 it was
@@ -89,7 +100,7 @@ client's lock are deferred past it (Concurrency below).
   frame: 64 for a poll, one here, for a read stands on more stack than a poll does.
 - `sys_poll_for_proc_spoors(p, kfds, nfds, timeout_ms, pre)` (NP-5,
   2026-09-29) is the same poll over entries the caller has already resolved:
-  where `pre[i]` is non-NULL, `poll_scan_one` builds the Spoor Handle
+  where `pre[i]` is non-NULL, `poll_resolve_one` builds the Spoor Handle
   snapshot from it (`handle_snapshot_spoor`, the snapshot `handle_get` would
   have given, taking the reference each pass takes) and never looks
   `kfds[i].fd` up in the handle table; `kfds[i].fd` still names the entry for
@@ -104,18 +115,25 @@ client's lock are deferred past it (Concurrency below).
   `fd_set`. A native Proc's table grows further ([[sub-kernel-handle]]), and it
   asks about more in more than one call. The bound is on the array's LENGTH, so
   an entry named twice counts twice.
-- What a call keeps for an entry is one `struct poll_slot` (its waiter, the held
-  reference, the snapshot), reached by `slot_of`. The first `POLL_FEW_NFDS` = 64
-  stand on the call's own frame, the others in single pages, 46 a page. The frame
-  bound is what the stack allows: ~88 bytes an entry, so 1024 of them would walk
-  through a 16 KiB kernel stack into its guard. The pages, and the handler's copy
+- What a call keeps for an entry is a `struct poll_slot` (its waiter, the
+  snapshot; `slot_of`) and the held reference (`held_of`). For the first
+  `POLL_FEW_NFDS` = 64 the slots stand on the frame of `pass_few` and the
+  references on that of its caller (`pass_one` and one of each for the wait of a
+  terminal's reader, `poll_readable`); for the others both stand in single pages, 46
+  a page, which one page more names. The frame
+  bound is what the stack allows: 88 bytes an entry, so 1024 of them would walk
+  through a 16 KiB kernel stack into its guard. Two frames and not one, because the
+  last reference of an object closes it, and the close of a hypha that carries a file
+  with unwritten data goes 4,224 bytes deep: under the slots that was the deepest
+  chain of the kernel, 14,240 of 16,384 bytes for a Linux `pselect6` (`(jh)`,
+  2026-12-25). Nothing `poll_pass` calls drops an object reference. The pages, and the handler's copy
   of the caller's `pollfd`s above 64 entries, are the user pool's, and counted on the
   Proc as what its calls hold (`proc_call_alloc`, [[inv-i32]]), at most its
   `page_budget`: the call may sleep for ever, and 4096 threads each in the longest
   poll would else hold half a GiB that nobody answers for (B-3k audit K-F1; the review of
-  the B-4 merge, F2). A longer call may answer `-T_E_NOMEM`, before it has hooked anything. The pages go back after the
-  sweep that every exit path runs, exactly where the frame would be popped, so
-  `NoStaleHook` reads the same for both homes. From 2026-06-24 until B-3k the
+  the B-4 merge, F2). A longer call may answer `-T_E_NOMEM`, before it has hooked anything. The pages go back when the last pass
+  has swept them and the references are dropped; a pass's slots are dead at its sweep
+  in both homes, so `NoStaleHook` reads the same for them. From 2026-06-24 until B-3k the
   bound was 64 for every call ([[chg-2026-06-24-355-poll-decouple]]).
 - Event bits are Linux-valued (`POLLIN` 0x001, `POLLOUT` 0x004, and
   output-only `POLLERR`/`POLLHUP`/`POLLNVAL`); `struct pollfd` is
@@ -160,6 +178,10 @@ call, takes the hook off and returns `sleep()`'s verdict. The rule for which wai
 caught note may end is [[sub-kernel-pipe]]'s.
 
 
+0. **Resolve** (`poll_resolve_one`, before each pass): a reference on the object of
+   every entry a poll can wait for, held until the pass is over; an entry that names
+   none — a bad fd, a Dev with no `.poll`, a kind without readiness — is answered
+   here and holds nothing.
 1. **Register scan**: `dev->poll(c, events, &waiters[i])` per fd —
    [[spec-poll]]'s `Register`. Install-then-sample under the object
    lock means no readiness edge between the sample and the park can
@@ -190,10 +212,10 @@ caught note may end is [[sub-kernel-pipe]]'s.
    SrvConn's list carries four readiness edges for two endpoints —
    [[sub-kernel-srvconn]]), and readiness is a LEVEL a competing reader
    can lower between the wake and the look. Each pass therefore
-   RE-REGISTERS: `poll_unhook_all` takes every hook off its list, drops
-   every retained ref, and clears every hook (off its list no producer
-   can reach it, so the clear needs no lock); then the loop's own death
-   and stop checks (below); then each fd's `.poll` runs WITH its hook
+   RE-REGISTERS: `poll_sweep` takes every hook off its list and the pass
+   returns; `sys_poll_for_proc_spoors` drops every ref; then the loop's own death
+   and stop checks (below); then the entries are resolved anew and each fd's
+   `.poll` runs WITH a clear hook
    again — the first scan's install-and-sample. An event before an fd's
    install is seen by its sample; one after reaches the fresh hook. EVERY
    `tsleep` return goes round, `TSLEEP_TIMEDOUT` included: since NP-4c the
@@ -470,24 +492,29 @@ and snapshots are swept as on every other exit.
 
 A walk's longest hold is `POLL_WAKE_BATCH` hooks whatever the list's length; the
 total stays O(hooks), each hook a pool-charged thread's. O(nfds) lock pairs per scan; no allocation for a call of up to
-`POLL_FEW_NFDS` entries, a page for each 46 of a longer one (21 at the bound) and
+`POLL_FEW_NFDS` entries, a page for each 46 of a longer one and one that names them, and
 one block of one or two for its copy of the `pollfd`s. A pass with remote fds costs one server round trip whatever their
 number: every snapshot is sent before the settle waits.
 
 ## Prosecution
 
-- The sweep's three phases must keep their order: unregister →
-  scribble → put. Each inversion is a distinct UAF/extinction.
+- The end of a pass keeps its order: snapshots released → unregister →
+  scribble → the frame popped → put. Each inversion is a distinct UAF/extinction.
+- `poll_pass` and what it calls never drop an object reference, and the two frames it
+  runs in, `pass_few` and `pass_one`, are `noinline`: either would put a last close under
+  the slots again.
 - A new registering path must either be reachable from a retained
   handle kind or add its own ref — the inert-listener caveat is the
   worked counterexample.
-- `poll_scan_one`'s retain condition is `pw->list != NULL` AFTER the
-  dev call — a Dev that registers conditionally is still covered;
+- `poll_resolve_one` holds every object whose Dev has a `.poll` or a
+  `.poll_snapshot`, whether that then registers or not: a Dev that registers
+  conditionally is covered, and one that never does (a server's plain file) is held
+  through a sleep it takes no part in, so its last close waits for the poll;
   a Dev that registers on a DIFFERENT list than the one it samples
   breaks the atomicity argument.
 - The INTR arm must never skip the sweep.
-- The re-arm: every pass unhooks (unregister-all THEN put-all THEN
-  clear) before it re-registers; the die and stop checks run on every
+- The re-arm: every pass unhooks (unregister-all, THEN, the pass returned,
+  put-all) before the next registers; the die and stop checks run on every
   pass, with no hook listed; `timeout_ms == 0` never enters it; the
   loop's own deadline test stays; nothing in a pass may sleep while a
   hook is listed except `tsleep` itself (the stop park runs unhooked).
@@ -609,3 +636,11 @@ the longest call on the frame, the shortest in the heap and the longest there is
 and then writes into each pipe again, so a hook left behind would be walked in
 memory that is gone. `poll.long_call_is_paid_for` counts the pool's pages during a
 call, after it, and with one too few of them.
+
+2026-12-26: the 64-bit timeout. `poll.long_timeout` holds `poll_deadline_at`'s
+numbers, and parks a select, one of whose two pipes hangs up, and a sleep for 2^32 ms
+and for 5 ms more. Cut to an int, the one is no wait at all and the other ends while
+the test looks on. `poll.long_calls` has a thread make the calls themselves with 2^32 ms
+(SYS_NOTE_WAIT's poll form, ppoll, pselect6), each of which sleeps until a note ends it, and
+reads when that sleep would have ended by itself: 49.7 days on. A time that is cut to 32 bits
+between the call and the core is no sleep there, and one that is held to 24.8 days is too short.

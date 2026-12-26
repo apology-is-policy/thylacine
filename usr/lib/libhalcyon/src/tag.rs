@@ -1,26 +1,58 @@
-// tag -- a pane's tag as its COMMAND LINE (acme; HALCYON.md 13.7). The argv
-// split + the program search the shell uses, shared by the two hosts of a
-// tagged leaf: the restore tool (which spawns the tag itself on the console
-// path) and the per-user session compositor (which hosts it in a terminal
-// tile, H-4d). One definition, so a saved tag resolves to the same binary
-// whoever runs it.
+// tag -- a pane's tag as its COMMAND LINE (acme; HALCYON.md 13.7): the split into words,
+// what the host of a terminal starts for them, and the search for a program's file that the
+// restore tool does itself, on the console path, where the program is its own child.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// A leaf's tag as the argv a host spawns: the tag IS the command line
-/// (acme), split on ASCII whitespace -- no quoting, no shell (a tag that
-/// needs either names a shell explicitly). Empty for an empty/blank tag.
+/// (acme), split on ASCII whitespace -- no quoting, no shell's syntax (a tag
+/// that needs either names a shell explicitly). Empty for an empty/blank tag.
 pub fn argv_of(tag: &str) -> Vec<&str> {
     tag.split_ascii_whitespace().collect()
 }
 
+/// The session's shell.
+pub const SHELL: &str = "/bin/ut";
+
+/// What a pane's terminal starts for its tag.
+pub fn tile_command(tag: &str, home: Option<&str>) -> Vec<String> {
+    hosted(&argv_of(tag), home)
+}
+
+/// What the host of a terminal starts for these words: the shell, for none; else the shell
+/// too, which runs them (`ut --run`). The session, the terminal, an editor's keys and the
+/// person's own /tmp come from it, so a program has here what it has at a prompt. The words
+/// stay words: the shell looks for the first one's file and reads nothing into the others.
+/// Words that name the shell itself are its own command line.
+pub fn hosted<W: AsRef<str>>(words: &[W], home: Option<&str>) -> Vec<String> {
+    let first = words.first().map(AsRef::as_ref);
+    let own = first.is_none_or(|w| w == "ut" || w.ends_with("/ut"));
+    let mut out: Vec<String> = Vec::new();
+    out.push(String::from(first.filter(|w| own && w.contains('/')).unwrap_or(SHELL)));
+    if let Some(home) = home {
+        out.push(String::from("--home"));
+        out.push(String::from(home));
+    }
+    if !own {
+        out.push(String::from("--run"));
+    }
+    out.extend(words.iter().skip(own as usize).map(|w| String::from(w.as_ref())));
+    out
+}
+
 /// The directories a bare program name is searched in, in order -- the shell's
-/// `resolve_command` list (`usr/utopia/.../eval/stmt.rs`), so a saved tag
-/// resolves to the same binary the shell would run. The kernel resolves a
+/// `resolve_command` list (`usr/utopia/.../eval/stmt.rs`; a test compares the
+/// two), so a saved tag resolves to the same binary the shell would run. The kernel resolves a
 /// spawn name relative to the child's CWD (not a `$path` search), so a host
 /// must expand a bare name itself.
-pub const PROG_DIRS: [&str; 2] = ["/bin/", "/goroot/bin/"];
+pub const PROG_DIRS: [&str; 5] = [
+    "/bin/",
+    "/goroot/bin/",
+    "/clade/bin/",
+    "/viv/bin/",
+    "/viv/abin/",
+];
 
 /// The candidate paths for `argv0`, in probe order. A name containing `/` is
 /// used verbatim (one candidate); a bare name expands to the PROG_DIRS joins.
@@ -55,6 +87,42 @@ pub fn resolve_prog(argv0: &str, exists: impl Fn(&str) -> bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_tag_is_the_shell_with_the_home() {
+        let want = ["/bin/ut", "--home", "/home/cora"];
+        assert_eq!(tile_command("", Some("/home/cora")), want);
+        assert_eq!(tile_command("  ", None), ["/bin/ut"]);
+    }
+
+    #[test]
+    fn a_tags_program_is_run_by_the_shell_word_by_word() {
+        assert_eq!(
+            tile_command("nora  notes.txt;x\t$HOME", Some("/home/cora")),
+            ["/bin/ut", "--home", "/home/cora", "--run", "nora", "notes.txt;x", "$HOME"]
+        );
+        assert_eq!(hosted(&["/bin/cat"], None), ["/bin/ut", "--run", "/bin/cat"]);
+        // Only the program's name says that it is the shell.
+        assert_eq!(tile_command("cut ut", None), ["/bin/ut", "--run", "cut", "ut"]);
+    }
+
+    #[test]
+    fn a_tag_that_names_the_shell_is_its_command_line() {
+        let home = Some("/home/cora");
+        assert_eq!(tile_command("ut", home), ["/bin/ut", "--home", "/home/cora"]);
+        // Its own words come last: of an option given twice the shell takes the last.
+        assert_eq!(
+            tile_command("/bin/ut --home /tmp/x s.ut", home),
+            ["/bin/ut", "--home", "/home/cora", "--home", "/tmp/x", "s.ut"]
+        );
+        assert_eq!(tile_command("/opt/ut", None), ["/opt/ut"]);
+    }
+
+    #[test]
+    fn the_search_is_the_shells() {
+        let shell = include_str!("../../../utopia/libutopia/src/eval/stmt.rs");
+        assert_eq!(shell.matches(&alloc::format!("for dir in {:?} {{", PROG_DIRS)).count(), 1);
+    }
 
     #[test]
     fn resolve_takes_the_first_existing_candidate() {

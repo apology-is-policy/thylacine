@@ -11,8 +11,10 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
+use core::fmt::Write;
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::{eprintln, identity, println};
+use libthyla_rs::io::OutSink;
+use libthyla_rs::{eprintln, identity};
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
@@ -37,6 +39,7 @@ fn run(args: Args) -> i64 {
         eprintln!("whoami: extra operand");
         return 1;
     }
-    println!("{}", identity::uid());
-    0
+    let mut out = OutSink::new();
+    let _ = writeln!(out, "{}", identity::uid());
+    out.finish("whoami", 0)
 }

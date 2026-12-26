@@ -45,7 +45,7 @@ use libthyla_rs::io::Read;
 use libthyla_rs::poll::PollTimeout;
 use libthyla_rs::process::Command;
 use libthyla_rs::time::{self, Duration, Instant};
-use libthyla_rs::{env, t_putstr};
+use libthyla_rs::{env, eprintln, print, println};
 
 use kaua::buffer::Buffer;
 use kaua::event::{Event, KeyCode, KeyEvent};
@@ -387,19 +387,19 @@ fn bench_one(leg: &Leg, demo: &str) -> Result<Bench, String> {
     // ready, so it blocked in the callee and the deadline below, written on
     // the outer loop, was never evaluated again.
     let mut child = cmd.spawn().map_err(|e| format!("spawn: {:?}", e))?;
-    t_putstr(&format!(
-        "quarry: {} pace-witness {}\n",
+    println!(
+        "quarry: {} pace-witness {}",
         tag,
         if leg.paced {
             "PACED (blocks on the compositor FRAME tick)"
         } else {
             "unpaced (SDL_THYLACINE_NOPACE=1)"
         }
-    ));
+    );
     // Announce the pid at SPAWN, not just at the kill: the poll loop below
     // prints nothing while it runs, so a stall inside it leaves no pid behind
     // to inspect -- which is exactly what happened the first time this hung.
-    t_putstr(&format!("quarry: {} spawned pid={}\n", tag, child.pid()));
+    println!("quarry: {} spawned pid={}", tag, child.pid());
 
     let started = Instant::now();
     let mut note = None;
@@ -434,13 +434,13 @@ fn bench_one(leg: &Leg, demo: &str) -> Result<Bench, String> {
         // it opened it and wrote nothing.
         let present = fs::File::open(QCONSOLE_LOG).is_ok();
         let last = log.lines().last().unwrap_or("");
-        t_putstr(&format!(
-            "quarry: {} log-at-end present={} bytes={} last_line={:?}\n",
+        println!(
+            "quarry: {} log-at-end present={} bytes={} last_line={:?}",
             tag,
             present,
             log.len(),
             last
-        ));
+        );
     }
 
     // `+timedemo` leaves the engine running, so every leg ends with a kill.
@@ -448,13 +448,13 @@ fn bench_one(leg: &Leg, demo: &str) -> Result<Bench, String> {
     // in here emits nothing at all, and the LAST line printed is the only
     // thing that says which step blocked. `kill` is an unbounded
     // /proc/<pid>/ctl write; the reap below is bounded by its own loop.
-    t_putstr(&format!("quarry: {} kill-begin pid={}\n", tag, child.pid()));
+    println!("quarry: {} kill-begin pid={}", tag, child.pid());
     let killed = child.kill();
-    t_putstr(&format!(
-        "quarry: {} kill-end {}\n",
+    println!(
+        "quarry: {} kill-end {}",
         tag,
         if killed.is_ok() { "ok" } else { "err" }
-    ));
+    );
     let mut exit = -1;
     for _ in 0..40 {
         match child.try_wait() {
@@ -468,7 +468,7 @@ fn bench_one(leg: &Leg, demo: &str) -> Result<Bench, String> {
             Err(_) => break,
         }
     }
-    t_putstr(&format!("quarry: {} reaped exit={}\n", tag, exit));
+    println!("quarry: {} reaped exit={}", tag, exit);
     // Re-read after the kill: up to one poll interval of lines can land
     // between the last look and the kill, and the fps line is often the last
     // thing written.
@@ -500,19 +500,19 @@ fn bench_one(leg: &Leg, demo: &str) -> Result<Bench, String> {
     match mode_line(&log) {
         Some((w, h)) => {
             let agrees = leg.res.map(|(rw, rh)| rw == w && rh == h).unwrap_or(true);
-            t_putstr(&format!(
-                "quarry: {} mode-witness {}x{}{}\n",
+            println!(
+                "quarry: {} mode-witness {}x{}{}",
                 b.key,
                 w,
                 h,
                 if agrees { "" } else { "  MISMATCH vs requested" }
-            ));
+            );
         }
         None => {
-            t_putstr(&format!(
-                "quarry: {} mode-witness ABSENT (resolution unverified)\n",
+            println!(
+                "quarry: {} mode-witness ABSENT (resolution unverified)",
                 b.key
-            ));
+            );
         }
     }
     for line in log.lines() {
@@ -580,7 +580,7 @@ fn fps_line(text: &str) -> Option<(String, String, String)> {
 // ---------------------------------------------------------------------------
 
 fn usage() -> i32 {
-    t_putstr(
+    println!(
         "quarry -- the GPU demo-bench launcher\n\
          usage:\n\
          \x20 quarry                  interactive menu (Kaua TUI)\n\
@@ -595,7 +595,7 @@ fn usage() -> i32 {
          \x20                         number stops being the renderer's); :paced\n\
          \x20                         opts back in to measure delivered fps\n\
          \x20 quarry <key> [args...]  launch one renderer; keys: sw llvmpipe hw-gl\n\
-         \x20                         lavapipe hw-vk (VK rows await Warp-6)\n",
+         \x20                         lavapipe hw-vk (VK rows await Warp-6)"
     );
     2
 }
@@ -607,7 +607,7 @@ fn cli_list() -> i32 {
             Status::Ready => format!("{:<9} ready    {}  [{}]\n", r.key, r.label, r.bin),
             Status::Missing(m) => format!("{:<9} missing  {}  ({})\n", r.key, r.label, m),
         };
-        t_putstr(&line);
+        print!("{}", line);
     }
     0
 }
@@ -627,7 +627,7 @@ fn cli_bench(demo: &str, specs: &[String]) -> i32 {
             match parse_leg(s) {
                 Ok(leg) => legs.push(leg),
                 Err(e) => {
-                    t_putstr(&format!("quarry: {}\n", e));
+                    eprintln!("quarry: {}", e);
                     return usage();
                 }
             }
@@ -638,23 +638,23 @@ fn cli_bench(demo: &str, specs: &[String]) -> i32 {
         let tag = leg.label();
         match probe(leg.r) {
             Status::Ready => {
-                t_putstr(&format!("quarry: benching {} ({})...\n", tag, demo));
+                println!("quarry: benching {} ({})...", tag, demo);
                 match bench_one(leg, demo) {
                     Ok(b) => results.push(b),
                     Err(e) => {
-                        t_putstr(&format!("quarry: {} failed: {}\n", tag, e));
+                        eprintln!("quarry: {} failed: {}", tag, e);
                     }
                 }
             }
             Status::Missing(m) => {
-                t_putstr(&format!("quarry: skipping {} ({})\n", tag, m));
+                println!("quarry: skipping {} ({})", tag, m);
             }
         }
     }
-    t_putstr("\nrenderer        frames   seconds   fps      errors  exit  backend\n");
+    println!("\nrenderer        frames   seconds   fps      errors  exit  backend");
     for b in &results {
-        t_putstr(&format!(
-            "{:<14}  {:>6}  {:>8}  {:>7}  {:>6}  {:>4}  {}{}\n",
+        println!(
+            "{:<14}  {:>6}  {:>8}  {:>7}  {:>6}  {:>4}  {}{}",
             b.key,
             none_dash(&b.frames),
             none_dash(&b.secs),
@@ -663,7 +663,7 @@ fn cli_bench(demo: &str, specs: &[String]) -> i32 {
             b.exit,
             b.gl_renderer.as_deref().unwrap_or("(software)"),
             b.note.map(|n| format!("  [{}]", n)).unwrap_or_default(),
-        ));
+        );
     }
     if results.iter().any(|b| b.fps.is_empty()) {
         1
@@ -842,7 +842,7 @@ fn tui() -> i32 {
     let mut term = match Terminal::enter(area) {
         Ok(t) => t,
         Err(_) => {
-            t_putstr("quarry: cannot acquire the console screen\n");
+            eprintln!("quarry: cannot acquire the console screen");
             return 1;
         }
     };
@@ -896,7 +896,7 @@ fn tui() -> i32 {
                 // The game owns the console for its run: leave the screen (re-cooked
                 // output scrolls naturally), re-enter + full redraw on reap.
                 let _ = term.leave();
-                t_putstr(&format!("quarry: launching {}...\n", r.key));
+                println!("quarry: launching {}...", r.key);
                 let res = play(r, &[]);
                 term = match Terminal::enter(area) {
                     Ok(t) => t,
@@ -978,12 +978,12 @@ pub extern "C" fn rs_main() -> i64 {
                 Status::Ready => match play(r, &ops[1..]) {
                     Ok(c) => c,
                     Err(e) => {
-                        t_putstr(&format!("quarry: {}: {}\n", key, e));
+                        eprintln!("quarry: {}: {}", key, e);
                         1
                     }
                 },
                 Status::Missing(m) => {
-                    t_putstr(&format!("quarry: {} not available: {}\n", key, m));
+                    eprintln!("quarry: {} not available: {}", key, m);
                     1
                 }
             },

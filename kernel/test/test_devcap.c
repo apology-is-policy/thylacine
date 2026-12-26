@@ -680,7 +680,18 @@ void test_devcap_imperium_grant_gate_and_bounds(void) {
         grantor, CAP_DAC_OVERRIDE | CAP_JIT, stripes, 0, 0x1A7,
         CAP_GRANT_FLAG_PROPAGATING),
         -1, "propagating mixed mask (one bit outside) refused whole");
+    // CAP_POWER is the other way round: a child has it by its mask, so only a scope that
+    // takes its members along may give it.
+    TEST_EXPECT_EQ(cap_register_imperium_grant_for_writer(
+        grantor, CAP_POWER, stripes, 0, 0x1A7, 0),
+        -1, "CAP_POWER refused in a plain clearance");
+    TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(
+        grantor, CAP_KILL | CAP_POWER, stripes, 0, 0x1A7),
+        -1, "and beside another cap, in the 32-byte form");
     TEST_EXPECT_EQ(cap_pending_count(), 0, "nothing registered by the refusals");
+    TEST_EXPECT_EQ(cap_register_imperium_grant_for_writer(
+        grantor, CAP_POWER, stripes, 0, 0x1A7, CAP_GRANT_FLAG_PROPAGATING),
+        (long)CAP_GRANT_IMPERIUM_WRITE_LEN, "CAP_POWER in a propagating grant ok");
     // ... and admitted WITHOUT it: flags 0 through the 40-byte form is a plain
     // clearance grant.
     TEST_EXPECT_EQ(cap_register_imperium_grant_for_writer(

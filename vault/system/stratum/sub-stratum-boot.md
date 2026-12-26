@@ -7,6 +7,12 @@ code:
   - usr/joey/joey.c
   - tools/test-joey-owner.py
   - tools/host-tests/joey-owner.c
+  - tools/test-joey-sessions.py
+  - tools/host-tests/joey-sessions.c
+  - tools/test-joey-sysdisk.py
+  - tools/host-tests/joey-sysdisk.c
+  - tools/test-joey-warden.py
+  - tools/host-tests/joey-warden.c
 audit: hard
 guarded-by: [inv-i28, inv-i45]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -14,14 +20,30 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Session factory handoff
 
 Kernel bootstrap stamps Joey with the explicit session-registry factory role.
 Userspace Joey delegates it only to login, whose first namespace operation
 creates the private resident-service view. CI boot probes exercise three
-users, same-principal overlap and twenty distinct login/logout cycles. The
+users, same-principal overlap and twenty distinct login/logout cycles.
+While michael, cora, susan and michael again are logged in at once,
+`sessions_beside_each_other` looks at their memory (SHARED-MEMORY-ACCOUNTING
+20) through `capacity-probe session`, typed into each shell: four accounts,
+none of them the root's or the cache's. cora's session then holds 64 MiB and
+sets 64 aside, michael's first 32 and 32, by `capacity-probe hold`. Each amount
+has to be on the account of the session that took it and on no other, and to be
+missing from the machine. cora logs out with the program still holding, which
+the end of the session ends: the machine has to have that back, and michael's
+account to be as it was. A dead program's memory goes when its parent waits for
+it, so joey sweeps its orphans before each look, as `wait_session` does at
+once in service (S29-526). Boot-fatal (`joey: sessions beside each other FAILED:`
+and what). A session at rest may move by 8 MiB meanwhile and the machine by 32,
+since the file cache is in the same pool; neither figure is measured yet. The
+look runs over mocked logins in `tools/test-joey-sessions.py`, a broken world
+for each message. A pipe login's programs get an input that has ended, as the
+console's do, which is why `hold` waits for no line and is run with `&`. The
 extra THYLA_D7_HOLD_LOGINS fixture is default-OFF and exists solely to hold
 two pipe-fed logins during a third interactive Haul session; normal production
 builds do not retain fixture users.
@@ -326,6 +348,29 @@ blocks, and its output stays in the ring or is counted. It reaches the
 console only if the boot ends while joey still owns the console: the settle
 (below) prints it then.
 
+**The system's files come from a second stratumd, when the initrd says that there is one.**
+`/bin/system-disk.version` is that word (`sysdisk_wanted`; `docs/SYSTEM-DISK-DESIGN.md`). joey takes the
+slots of both disks from the command line, `thylacine.pool-disk` and `thylacine.system-disk`, starts
+`stratumd /dev/virtio-blk/<slot> --listen /srv/system-fs --keyfile /bin/system-disk.key --read-only` beside
+the pool's, and each has a drainer of its own (`struct sd_daemon`). Without the pool's word it starts
+neither: the driver's search for a pool could end at the system's disk and take it from its server.
+
+What goes where is found out on the two bare trees, before the pivot and before the first mount: a walk
+through the namespace would cross into what is mounted by then. `sysdisk_plan` starts from the system's top
+directories. One that the pool has none of gets a place there, and it, like one that is empty in the
+pool, is mounted whole. One with something in it is a union, the pool's first, and what both have below is
+looked at in the same way, because a union has one level: the pool's `/lib/halcyon` would hide all of the
+system's. So the work is bounded by the directories that the host owner made: 47 below the top, 8 deep, with
+paths of 160 bytes. What is over the 47 or the 160, cannot be opened, or is no directory where the system has one stays in
+front of the system's, which is not seen there (`sysdisk_left`). A directory 8 deep, one that does not say what is in it and
+one that joey may look for no name in are a union all the same, and a directory in them hides the system's of that name
+(`sysdisk_below`). Each has one line, and the start goes on, since nobody could mend it from inside. `tools/test-joey-sysdisk.py` runs the plan over two trees in memory. After
+the pivot `sysdisk_bind` mounts them, parents first, and the initrd's `lib/` goes in front of `/lib` then.
+
+The mount is LOOSE, which is right for a disk that takes no writes. Its first check is the text of
+`/thylacine-version` on it against the initrd's: both have a number that was drawn for the bake. A step that
+fails for the system's own disk ends the start with one line, `joey: the system's disk: <what> FAILED`.
+
 **A boot selftest proves the split without stratumd or an episode**
 (`sd_drain_selftest`, BOOT_PROBES, boot-fatal). A sink that parks until
 thawed stands in for the frozen console and takes at most 100 bytes a call
@@ -457,7 +502,16 @@ warden is a machine with no display, and the renderer is skipped. Witnesses:
 `ls-gpu-sever-boot`, whose lever has joey sever the compositor just before the
 check, and `ls-gpu-sever-away`, whose lever (`thylacine.test-boot-away`, a probes build
 only) has joey sever it and make no check, so that the renderer always starts with no
-compositor there.
+compositor there. Resident is a warden that said `READY`; one that said `STAYING` keeps
+drivers and no display ([[sub-warden]]).
+
+**The first open of `/srv/net` waits for a netd that warden starts again** (`joey_open_net`). The
+mount at `/net` finds a new netd by itself ([[sub-kernel-ninep-attach]]), but it has to be made
+once. Where the line of warden names netd (`joey_read_ready_line`), joey tries that open for 15 s;
+where it does not, once, and a machine without a network card loses no time. Both functions run
+over a mocked pipe, name and clock in `tools/test-joey-warden.py`; `net-again-boot`, whose lever
+(`thylacine.test-net-away`, a probes build only) has joey kill netd just before, shows it in a
+guest.
 
 The GPU seam's entire authority model keys on the connection: the owning
 connection gates every context and buffer resolve, and one context per
@@ -527,6 +581,12 @@ pivot. A pre-pivot probe therefore sees `/bin` as its working directory (the
 **The `/net` probes are for QEMU's network.** They ask for its addresses and are boot-fatal,
 so joey first reads `/net/ipifc/0/status` and leaves them out, with a line that says so, where
 the address is another or there is none (`net_is_qemus`). `tools/test.sh` fails on that line.
+One of them writes, as the system, lines to the interface's `ctl` that netd has to refuse:
+an unknown verb, and addresses and gateways that no machine can have.
+
+**A tool that a person starts too gets the console as its output.** `console_tool` starts the network, time
+and measuring programs of the probe ladder with `/dev/cons` as fd 0, 1 and 2. They print to their descriptors, and
+without any their lines would be lost; the boot log has what they say, as before, and so have the gates that read it.
 
 **A lean start provisions, and does not insist.** Without the probe ladder,
 `provision_dev_accounts` makes michael and cora on a fresh pool, and a failure there stops the
@@ -534,6 +594,13 @@ start, for nobody could log in. On a pool in use the accounts are their owners':
 does not log in with the default passphrase, or the system passphrase is not the default one, it
 says so, leaves the accounts as they are and goes on. Before, one damaged wrap or one changed
 passphrase stopped the machine for everybody. The ladder still insists (OPEN).
+
+**login's `!recover` is driven at the start of a fresh pool (`do_recover_e2e`).** Joey starts login
+with one pipe for a keyboard and one for a screen, reads the new phrase as it is shown and types back the
+words that login asks for. Three logins begin with michael's one phrase. The input of the first ends when a word is
+asked for: it has to say that nothing was changed, and that the phrase opens the next two shows it. Of those two the
+one that finishes first counts, and the other has to be refused by its commit. The passphrase that is set is the one
+michael had, so the login E2E behind it shows that the new wrap opens.
 
 **The resident services share a memory account (MM-1c, vote 58).** Joey makes it in `main`
 before its probes, and a failure is fatal. Corvus, ptyfs, diorama and the console renderer are
@@ -594,7 +661,21 @@ other failure joey offers nothing and looks again every 2 s (`say_unreadable`). 
 to commit and answers nobody any more: the person is told at once to switch the machine off. Another error
 can be joey's own, for want of memory or a descriptor, and pass, so it is said with its number and only the
 fifth in a row is taken for the disk: whoever is told to cut the power may have unsaved work. Both functions run
-over a mocked open in `tools/test-joey-owner.py`.
+over a mocked open in `tools/test-joey-owner.py`. The sentence for the person goes to the console's descriptor
+(`tell`), the error and its number to the log, which a graphical console does not show
+([[dec-2026-12-25-the-log-off-the-screen]]). That a login or `/bin/founding` does not start is said in both
+places too. A closing
+machine says none of this: its file server is stopping.
+
+**A renderer before the first login.** Where joey has started a console renderer, the getty waits until
+`/dev/beacon` names a tier (`wait_for_the_renderer`), 5 s at most: the renderer says it right after it has
+opened its stream, and what is written to the console before that is not on the screen. No picture is
+waited for, because the stream keeps what comes, and without a renderer nothing is.
+
+**No login on a machine that is closing.** Before it starts a login, the getty loop reads
+`/ctl/power` (`machine_is_closing`). Once that says closing it says so, offers none, and goes on
+reaping. The kernel would end such a login at its birth anyway ([[sub-kernel-power]]); without
+the question the loop would start one after the other until the power goes.
 
 **The adopted-orphan reaper.** A Proc whose parent exits is reparented to joey,
 and its zombie waits in joey's children until joey reaps it.
@@ -655,9 +736,13 @@ against the re-grafted `/bin`, contained at the new root with per-component
 X-search.
 
 The capability grant is where the hardware-authority chain starts: joey
-holds `CAP_HW_CREATE` and confers it on exactly one child. `CAP_CSPRNG_READ`
+holds `CAP_HW_CREATE` and confers it on its two file servers and the warden. A file server can claim the
+one page that its disk's slot is in. `CAP_CSPRNG_READ`
 is needed because libsodium's `sodium_init` reaches `getrandom` before the
 mount can proceed.
+
+`coreutil-smoke` gets `SPAWN_PERM_MAY_POST_SERVICE` and no capability: it posts one
+file server of its own, whose file refuses what is written to it.
 
 `SPAWN_PERM_MAY_POST_SERVICE` is a *per-bit* delegation, distinct from
 console trust: it lets stratumd `bind()` onto `/srv/stratum-fs` and confers
@@ -773,14 +858,17 @@ event-driven; no timing constant appears in this path.
   pool was populated with them) and `--require-clade` turn those skips into
   failures.
 
-- joey's **warden** spawn mask is `CAP_HW_CREATE | CAP_CSPRNG_READ` (+
-  `SPAWN_PERM_MAY_POST_SERVICE`) since H-4b-1 (2026-09-02): the warden never
-  draws entropy itself, it confers the second bit on the one driver whose
-  manifest declares `caps = ["csprng"]` (tapestryd, which mints unguessable
-  placement claims) -- under I-2 a child holds at most its parent's caps, so
+- joey's **warden** spawn mask is `CAP_HW_CREATE | CAP_CSPRNG_READ | CAP_POWER |
+  CAP_TCB_DIAL` (+ `SPAWN_PERM_MAY_POST_SERVICE`): the warden uses none but the first
+  itself, it confers the others on the drivers whose manifests name them (tapestryd's
+  entropy; the power button's driver, [[sub-shutdown]]) -- under I-2 a child holds at most its parent's caps, so
   joey must hand the warden every bit it may pass down ([[sub-warden]]).
 - The keyfile is read from a literal `/bin/system.key`, in the initrd's `bin/`;
   the FHS-shaped `/etc/stratum/` placement is a deferred lift.
+- The system's disk is under a key that every copy of a version has. It is there because Stratum has no
+  pool without one, and it keeps nothing secret.
+- An empty directory of the pool's at a place where the system has files hides nothing: the system's is
+  mounted there whole. A host owner who wants a directory of the system's gone cannot say so this way.
 - `--fs-workers 4` is a flat constant, not probed: in-VM musl `sysconf` has
   no substrate and reports 1, so the deployment states its worker count
   explicitly.

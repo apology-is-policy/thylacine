@@ -103,7 +103,7 @@ impl Participant {
     }
     /// The table may hold this member's cancellation, which only the process's death
     /// can then answer. It serves a Join before the reply can be read here, so this
-    /// holds from the send, and only a refusal of a first Join clears it.
+    /// holds from the send, and only a refusal of a first Join or an answered Retire clears it.
     pub fn may_owe(&self) -> bool {
         self.may_owe
     }
@@ -151,6 +151,7 @@ impl Participant {
         self.away_since = (state.phase != NORMAL).then(|| self.away_since.unwrap_or(now_ms));
         if q.op == Op::Retire {
             self.retired = true;
+            self.may_owe = false;
             return Ok(Step { revoke: false, normal: None, send: None });
         }
         if q.op == Op::Join {
@@ -908,9 +909,11 @@ mod tests {
         assert_eq!(p.normal(), None);
         let retire = exchange(&mut c, &mut p, Op::State, 1).unwrap();
         assert_eq!(retire, Step { revoke: true, normal: None, send: Some(Op::Retire) });
-        assert!(!p.retired());
+        assert!(!p.retired() && p.may_owe(), "the table has not said so yet");
         assert_eq!(exchange(&mut c, &mut p, Op::Retire, 1).unwrap().send, None);
-        assert!(p.retired());
+        assert!(p.retired() && !p.may_owe());
+        c.observe(2, QUIESCING).unwrap();
+        assert!(c.aggregate().is_some(), "a takeover waits for nobody");
     }
     #[test]
     fn a_sample_is_refused_to_another_peer_and_pins_nothing() {

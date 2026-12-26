@@ -145,9 +145,8 @@ pub fn terminal_size(timeout_ms: u32) -> ProbeResult {
     use crate::encode::{PARK_CURSOR_FAR, REQUEST_CURSOR_POS, RESTORE_CURSOR, SAVE_CURSOR};
     use libthyla_rs::io::{stdout, Write};
 
-    // On a pts slave the data fd polls as always readable (kernel/dev9p_poll.c),
-    // so a read would wait for a reply or a key past the deadline: the probe
-    // polls the ready sibling, as kaua::source does, and hands it on.
+    // On a pts slave the deadline is kept by a poll of the ready sibling, as
+    // kaua::source keeps it, and the source is handed that file on.
     let ready = crate::source::pts_ready_fd();
     if let Some(size) = read_winsize() {
         return ProbeResult {
@@ -189,7 +188,7 @@ pub fn terminal_size(timeout_ms: u32) -> ProbeResult {
 /// launch, `request_resize_probe()` after a `tty:winch`, whose answer the
 /// PollSource delivers as `Event::Resize`. A serial console raises no
 /// `tty:winch`, so there the launch question is the only one.
-#[cfg(feature = "backend")]
+#[cfg(feature = "source")]
 pub fn read_winsize() -> Option<(u16, u16)> {
     use libthyla_rs::fs::File;
     use libthyla_rs::io::Read;
@@ -231,7 +230,7 @@ pub fn parse_winsize(s: &[u8]) -> Option<(u16, u16)> {
 /// callers only — the park/restore pair must not interleave with a concurrent
 /// frame emit — and only while this program reads fd 0: the answer goes to
 /// whoever reads there next.
-#[cfg(feature = "backend")]
+#[cfg(feature = "source")]
 pub fn request_resize_probe() {
     use crate::encode::{PARK_CURSOR_FAR, REQUEST_CURSOR_POS, RESTORE_CURSOR, SAVE_CURSOR};
     use libthyla_rs::io::{stdout, Write};

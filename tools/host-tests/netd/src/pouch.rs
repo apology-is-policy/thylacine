@@ -1023,18 +1023,26 @@ fn a_thread_is_cancelled() {
         (first, m, may!(ty_recv(b, m.as_mut_ptr(), 9, WAITALL)))
     });
     assert_eq!(r, (Some(Ok(3)), *b"abc\0\0\0\0\0\0", None));
-    let sent = move || {
-        let mut long = pattern(100_000);
+    // Two buffers are one call. Cancelled under way it is told whole if it need not wait,
+    // and cut short if it does.
+    let sent = move |len: usize, soon: bool| {
+        let mut long = pattern(len);
         let (x, y) = long.split_at_mut(10);
         let mut v = [iov(x), iov(y)];
         let m = msg(&mut v);
-        // It is cancelled while the first of two steps is under way.
-        here().lock().0.before = Some(("write", Box::new(|p| p.cancel())));
+        if soon {
+            here().lock().0.before = Some(("write", Box::new(|p| p.cancel())));
+        }
         let first = may!(ty_sendmsg(a, &m as *const Msg, 0));
         (first, may!(ty_send(a, b"x".as_ptr(), 1, 0)))
     };
-    assert_eq!(p.thread(sent).1.join().unwrap(), (Some(Ok(4096)), None));
-    assert_eq!(recv(b, 4096, WAITALL).unwrap(), &pattern(100_000)[..4096]);
+    let r = p.thread(move || sent(100_000, true)).1.join().unwrap();
+    assert_eq!(r, (Some(Ok(100_000)), None));
+    assert_eq!(recv(b, 100_000, WAITALL).unwrap(), pattern(100_000));
+    let (first, next) = ended(&p, move || sent(500_000, false));
+    let k = first.unwrap().unwrap() as usize;
+    assert!((11..500_000).contains(&k) && next.is_none());
+    assert_eq!(recv(b, k, WAITALL).unwrap(), &pattern(500_000)[..k]);
     p.turns(5);
     assert_eq!((waiting(a), waiting(b)), (Ok(0), Ok(0)));
     // A thread that cannot be cancelled now goes on, and stays so.
@@ -1202,6 +1210,19 @@ fn vectors_of_a_stream() {
     let (mut x, mut y) = ([0u8; 2], [0u8; 99]);
     let r = c!(ty_recvmsg(b, &mut msg(&mut [iov(&mut x), iov(&mut y)]), 0));
     assert_eq!((r, x, &y[..5]), (Ok(7), *b"\0\x05", &b"hello"[..]));
+    // What came first may end where a piece of the room does.
+    assert_eq!(send(a, b"thyl", 0), Ok(4));
+    assert_eq!(poll(b, POLLIN, 5000), POLLIN);
+    p.lock().0.calls.clear();
+    let (_, t) = p.thread(move || {
+        let (mut x, mut y) = ([0u8; 4], [0u8; 5]);
+        let mut v = [iov(&mut x), iov(&mut y)];
+        (c!(ty_recvmsg(b, &mut msg(&mut v), WAITALL)), x, y)
+    });
+    p.until("it takes the first", |k| k.calls.contains(&"read"));
+    std::thread::sleep(Wait::from_millis(20));
+    assert_eq!(send(a, b"acine", 0), Ok(5));
+    assert_eq!(t.join().unwrap(), (Ok(9), *b"thyl", *b"acine"));
     assert_eq!(p.lock().0.mapped, 0);
 }
 
@@ -1237,26 +1258,22 @@ fn an_error_after_some_bytes_is_told_next() {
     let (x, y, z) = t.join().unwrap();
     assert!((1..500_000).contains(&x.unwrap()));
     assert_eq!((y, z), (Err(ECONNRESET), Ok(vec![])));
-    // The same if it comes between two steps.
+    // The same of two buffers, cut short in the second.
     let (a, b) = connection();
     PORT.with(|v| v.set(me(a).unwrap().1));
     let _ = b;
-    let mut long = pattern(500_000);
-    let (x, y) = long.split_at_mut(10);
-    let mut v = [iov(x), iov(y)];
-    let second: Box<dyn FnOnce(&Proc)> = Box::new(move |p| {
-        reset(p, a);
-        p.turns(5);
+    let (_, t) = p.thread(move || {
+        let mut long = pattern(500_000);
+        let (x, y) = long.split_at_mut(10);
+        let mut v = [iov(x), iov(y)];
+        let sent = c!(ty_sendmsg(a, &msg(&mut v), 0));
+        (sent, recv(a, 9, 0), recv(a, 9, 0))
     });
-    p.lock().0.before = Some((
-        "write",
-        Box::new(|p| p.lock().0.before = Some(("write", second))),
-    ));
-    assert_eq!(c!(ty_sendmsg(a, &msg(&mut v), 0)), Ok(4096));
-    assert_eq!(
-        (recv(a, 9, 0), recv(a, 9, 0)),
-        (Err(ECONNRESET), Ok(vec![]))
-    );
+    std::thread::sleep(Wait::from_millis(100));
+    reset(&p, a);
+    let (x, y, z) = t.join().unwrap();
+    assert!((11..500_000).contains(&x.unwrap()));
+    assert_eq!((y, z), (Err(ECONNRESET), Ok(vec![])));
     // One of several steps that moves nothing is told it, and takes it.
     for out in [true, false] {
         let (a, _b) = connection();
@@ -1572,7 +1589,11 @@ fn a_file_is_no_socket() {
         assert_eq!(r, nothing);
     }
     // One of another family is a socket until it is closed.
-    let s = c!(ty_socket(1, STREAM, 0)).unwrap() as i32;
+    let s = p.open_end(End {
+        accepted: true,
+        largest: 4096,
+        ..End::default()
+    });
     for want in [Ok(0), Err(EBADF)] {
         let null = std::ptr::null_mut();
         assert_eq!(c!(ty_sendmmsg(s, std::ptr::null_mut(), 0, 0)), want);
@@ -1641,10 +1662,10 @@ fn an_end_of_a_pair_is_told_from_a_conversation() {
         for how in 0..3 {
             assert_eq!(c!(ty_shutdown(s, how)), Err(EOPNOTSUPP));
         }
-        assert_eq!(bind(s, HERE, 0), Err(EOPNOTSUPP));
-        assert_eq!(connect(s, HERE, 1), Err(EOPNOTSUPP));
-        assert_eq!(c!(ty_listen(s, 1)), Err(EOPNOTSUPP));
-        assert_eq!(accept(s), Err(EOPNOTSUPP));
+        assert_eq!(bind(s, HERE, 0), Err(EINVAL));
+        assert_eq!(connect(s, HERE, 1), Err(EISCONN));
+        assert_eq!(c!(ty_listen(s, 1)), Err(EINVAL));
+        assert_eq!(accept(s), Err(EINVAL));
 
         // It has its peer: a name is refused, one of its own family and any other.
         let family = [1u8, 0, b'/', 0];
@@ -2057,6 +2078,13 @@ fn a_datagram_in_pieces() {
     assert_eq!(cut(TRUNC | PEEK), Ok(9));
     assert_eq!(cut(PEEK), Ok(4));
     assert_eq!(recv(a, 0, 0), Ok(vec![]));
+    // So it is however much longer, and where the room is more than any datagram needs.
+    assert_eq!(say(&[0, 9000], &mut []), Ok(9000));
+    assert_eq!(cut(TRUNC | PEEK), Ok(9000));
+    let mut m = vec![0xaau8; 40_000];
+    let r = c!(ty_recv(a, m.as_mut_ptr(), 40_000, TRUNC));
+    assert_eq!(r, Ok(9000));
+    assert!(m[..9000] == whole[..] && m[9000..].iter().all(|&b| b == 0xaa));
     assert_eq!(recv(a, 9, DONTWAIT), Err(EAGAIN));
 
     // The address it leaves from can be chosen, and not the interface.

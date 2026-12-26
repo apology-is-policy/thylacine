@@ -24,9 +24,14 @@ is shown once and has to be written down. The questions come in this order:
    is at most 24 characters long. The names `system`, `.` and `..` are refused.
 2. The passphrase, typed twice. It is not displayed, and it must be at least 8
    characters long. Control characters are refused; an arrow key sends some.
-3. The recovery phrase, as a table of 24 numbered words. Write down each word
+3. A second key for administrative work, typed twice, or Enter for none. The
+   same rules apply to it, and it must differ from the passphrase. `imperium`
+   asks for it when the owner needs to change files of the system, end other
+   users' programs, or shut the machine down from a shell. See Imperium and
+   secure attention. The key cannot be added or changed after the first start.
+4. The recovery phrase, as a table of 24 numbered words. Write down each word
    with its number, then press Enter. The screen is cleared.
-4. Two of the words, asked for by their numbers. An empty line or a wrong answer
+5. Two of the words, asked for by their numbers. An empty line or a wrong answer
    shows the same phrase again, and two other words are asked for after it.
 
 An answer that cannot be used is asked for again, with the reason. When both
@@ -66,28 +71,48 @@ typed in several lines, for example six words at a time: after each Enter the
 prompt gives the number of the next word. The words are displayed while they are
 typed, so that a mistake in the current line can be corrected with Backspace, and
 the screen is cleared after the last one. An empty line ends the dialogue. The new
-passphrase is then asked for twice and is not displayed. When the phrase is right,
-`Passphrase reset.` is displayed together with a new recovery phrase, as a table of
-24 numbered words. The phrase that was just used no longer works, so write the new
-one down, then press Enter. Two of its words are asked for, as at the first start;
-an empty line or a wrong answer shows the table again. The login prompt follows when both are
-right.
+passphrase is then asked for twice and is not displayed. When the phrase is right, a
+new recovery phrase is displayed, as a table of 24 numbered words. Write it down, then
+press Enter. Two of its words are asked for, as at the first start; an empty line or a
+wrong answer shows the table again. When both are right, the new passphrase and the new
+phrase are saved, `Passphrase reset.` is displayed, and the login prompt follows. The old
+phrase no longer opens the account from then on. The person who set the machine up keeps
+the phrase of the first start as well, because it still opens the system's own identity.
+
+Until both words are right nothing is changed. If the machine is switched off before
+that, the old phrase still works: throw the new one away and begin again.
 
 | Message | Meaning |
 | --- | --- |
 | `recovery failed (bad phrase, unknown user, or rate-limited)` | The name or the phrase is wrong, or it was wrong five times within a minute. After five times, wait a minute and try again. Nothing was changed. |
-| `recovery not finished: the new keys could not be saved.` | The disk refused a write. The recovery phrase in hand remains valid. Try the new passphrase first, then the old one. |
-| `recovery not confirmed: corvus gave no whole answer.` | Whether the reset took place is not known. Try the new passphrase first, then the old one. The recovery phrase in hand may no longer be valid. |
-| `Another program is reading the keyboard.` | A program of an earlier session still reads the console. The new passphrase and the phrase that was shown are saved already. Write the words down and switch the machine off. |
+| `recovery failed: the new keys could not be made.` | The disk could not be read, or memory ran out. Nothing was changed. Try again. |
+| `recovery failed: corvus gave no recovery phrase.` | The answer of the service that keeps the keys could not be read. Nothing was changed. Try again. |
+| `recovery aborted. Nothing was changed.` | The input ended before both words were right. The old phrase still works. |
+| `recovery failed: corvus gave no whole answer.` | The service that keeps the keys did not answer. Nothing was changed. Try again. |
+| `recovery failed: the phrase that you began with has been used elsewhere.` | Someone else has reset the passphrase with the same phrase. The phrase that was just written down opens nothing, and the old one no longer opens this account. Whoever did it has the new one. |
+| `recovery not finished: the new keys could not be saved.` | The disk refused a write. One of the two recovery phrases opens the account, so keep both. Try the new passphrase first, then the old one. |
+| `recovery not confirmed: corvus gave no whole answer.` | Whether the reset took place is not known. One of the two recovery phrases opens the account, so keep both. Try the new passphrase first, then the old one. |
+| `Another program is reading the keyboard.` | A program of an earlier session still reads the console. Nothing is changed yet. Switch the machine off and begin again with the old recovery phrase. |
+
+### When a login does not lead to a session
+
+| Message | Cause and response |
+| --- | --- |
+| `login: your session could not be started; the system's log says why` | The home directory could not be opened, or memory ran out. The passphrase is not the cause. Try again. If the message returns, read the log: it is sent over the serial line, and the Mac app keeps it in `~/Library/Logs/Thylacine/console.log`. |
+| `login: the graphical session has ended; this is a text session` | The graphical environment stopped with an error, at its start or later. The session works as a text console. Log out and log in to try again. |
+| `login: the text session could not be started; log in again` | The graphical environment stopped and the shell that takes its place did not start. Log in again. |
+| `Nobody can log in: a program of the system does not start. The system's log says more.` | The program that asks for the name and the passphrase could not be started. Switch the machine off and start it again. |
+| `The disk does not answer, so nobody can log in.` | The file server could not save and answers no more requests. Switch the machine off and start it again. What was written since the last successful save is lost. |
 
 ### Start again with a new system
 
 A system that has an owner never asks for one again, whoever runs `founding`. To
 begin anew, replace the disk image with a fresh copy; everything stored in the
-old one is lost with it. The Mac app keeps its image in the folder
-`Library/Application Support/Thylacine` of the Mac's home folder. When the app is
-not running, that folder can be deleted, and the next start of the app makes a
-fresh copy, which asks for its owner.
+old one is lost with it. The Mac app keeps the image in the folder `system` of
+`Library/Application Support/Thylacine` in the Mac's home folder. When the app is
+not running, the folder `system` can be deleted, and the next start of the app
+makes a fresh copy, which asks for its owner. A newer version of the app can also
+make its system beside the one that is there; see A Mac's Folders and Clipboard.
 
 ## Technical Details
 
@@ -109,9 +134,10 @@ must not accept the next person at the console as its owner.
 ### What is written, and when
 
 The keys are made before the recovery phrase is shown, and they are kept in
-memory until both words have been confirmed. They are then written in a fixed
-order: first the user, then the system's own identity. Last, the file `unfounded`
-is renamed to `founded`. Each step is on the disk before the next one begins. An
+memory until both words have been confirmed. This holds for the first start and for
+`!recover`. At the first start they are then written in a fixed
+order: first the user, with the check value of the second key if there is one, then the
+system's own identity. Last, the file `unfounded` is renamed to `founded`. Each step is on the disk before the next one begins. An
 interruption before the last step therefore leaves a system that asks again and
 replaces whatever the interrupted run had written, and an interruption after it
 leaves a complete one.
@@ -134,11 +160,14 @@ alone. The screen and its scrollback are cleared when Enter is pressed and again
 when the program ends. A new phrase after `!recover` is displayed and cleared in the
 same way.
 
-A phrase that is typed at `!recover` appears in the same places. After a
-successful reset it is worthless. If the reset fails, it still opens the account,
-so a record that a terminal has kept of it should be deleted.
+A phrase that is typed at `!recover` appears in the same places. If the reset
+fails, it still opens the account, and the phrase of the first start opens the
+system's own identity even after a successful reset. A record that a terminal has
+kept of a phrase should therefore be deleted in every case.
 
 The first user's keys and the system identity are separate after this step, although
 the same passphrase and phrase were used to make them. Resetting the user's
 passphrase gives the user a new recovery phrase and leaves the system identity
-as it was.
+as it was: the passphrase and the phrase of the first start still open it, and
+nothing else does. A forgotten passphrase and a lost phrase together leave the
+system identity closed until the system is installed anew.

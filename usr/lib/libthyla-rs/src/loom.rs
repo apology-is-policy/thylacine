@@ -489,8 +489,7 @@ impl Ring {
             if let Some(c) = self.reap() {
                 return Ok(c);
             }
-            // On a ring without a poll thread the enter brings >= 1 CQE, unless a sibling
-            // reaped it. With one it returns at once until the thread has taken the SQE.
+            // The enter brings >= 1 CQE, unless a sibling reaped it.
             self.enter(0, 1, ENTER_GETEVENTS)?;
         }
     }

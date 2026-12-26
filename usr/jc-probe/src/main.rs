@@ -60,6 +60,11 @@
 //   ttin   `cat &` reads the terminal from behind: `tty:ttin` stops it. `wait`
 //          ends at the stop with 149, 128 + SIGTTIN, and the next prompt says
 //          `Stopped (tty input)`. `fg` gives it the terminal: it reads a line.
+//   eof    `^D` in line mode (PTY-DESIGN 5): after text it hands the text to
+//          `cat`, on an empty line it ends cat's input, and cat ends with 0
+//          (EOFWAS-0; a `^C` gives 130). Then a `^D` at a job that reads
+//          nothing, and `^C`: it must not reach the prompt behind the job, where
+//          it is the key that ends the session (ALIVE).
 //   nested A shell inside a script. The one that leaves gives the terminal back
 //          to the script's group, whose next command reads it. Then the script is
 //          stopped under the shell: the outer shell has the terminal, the inner
@@ -95,6 +100,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use core::time::Duration;
 use libthyla_rs::fs::{self, File, OpenOptions};
 use libthyla_rs::io::{Read, Write};
@@ -160,18 +166,58 @@ const WATCHDOG_STACK: u64 = 32 * 1024;
 /// slow-but-passing run (the [PASS-print .. process-exit] tail racing the
 /// 25 s mark, or a dilated-host ladder) is never converted into a FAIL by
 /// the watchdog's exit_group beating the main thread's own exit.
-static WD_DISARM: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static WD_DISARM: AtomicBool = AtomicBool::new(false);
+
+/// What the watchdog can say of a silent hang: the step that waits, and the last bytes the
+/// terminal gave. The main thread writes them and the watchdog reads them while it is parked.
+static STEP: [AtomicU8; 32] = [const { AtomicU8::new(0) }; 32];
+static SEEN: [AtomicU8; 512] = [const { AtomicU8::new(0) }; 512];
+static SEEN_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn note_step(step: &str) {
+    for (i, slot) in STEP.iter().enumerate() {
+        slot.store(step.as_bytes().get(i).copied().unwrap_or(0), Ordering::Relaxed);
+    }
+}
+
+fn note_seen(bytes: &[u8]) {
+    let at = SEEN_LEN.load(Ordering::Relaxed);
+    for (i, &b) in bytes.iter().enumerate() {
+        SEEN[(at + i) % SEEN.len()].store(b, Ordering::Relaxed);
+    }
+    SEEN_LEN.store(at + bytes.len(), Ordering::Release);
+}
+
+fn say_where_it_hangs() {
+    let step: Vec<u8> =
+        STEP.iter().map(|b| b.load(Ordering::Relaxed)).take_while(|&b| b != 0).collect();
+    let end = SEEN_LEN.load(Ordering::Acquire);
+    let tail: Vec<u8> = (end.saturating_sub(SEEN.len())..end)
+        .map(|i| SEEN[i % SEEN.len()].load(Ordering::Relaxed))
+        .collect();
+    t_putstr(&format!(
+        "jc-probe: it waits at {}; the terminal's last bytes: \"{}\"\n",
+        String::from_utf8_lossy(&step),
+        tail.escape_ascii()
+    ));
+    let mut procs = String::new();
+    if File::open("/ctl/procs").and_then(|mut f| f.read_to_string(&mut procs)).is_ok() {
+        for line in procs.lines() {
+            t_putstr(&format!("jc-probe: procs: {}\n", line));
+        }
+    }
+}
 
 extern "C" fn watchdog_main(_arg: u64) {
     let _ = libthyla_rs::time::sleep(Duration::from_secs(WATCHDOG_SECS));
-    if WD_DISARM.load(core::sync::atomic::Ordering::Acquire) {
+    if WD_DISARM.load(Ordering::Acquire) {
         // The ladder passed while we slept: exit just this thread and let
         // the main thread's exit carry the real status.
         // SAFETY: `!`-returning SVC.
         unsafe { libthyla_rs::t_thread_exit() }
     }
     t_putstr("jc-probe: FAIL (watchdog -- a leg hung silently)\n");
+    say_where_it_hangs();
     // SAFETY: `!`-returning SVC.
     unsafe { t_exit_group(3) }
 }
@@ -443,6 +489,7 @@ struct Driver {
 
 impl Driver {
     fn send(&self, b: &[u8], leg: &str) -> bool {
+        note_step(leg);
         // SAFETY: SVC wrapper; b is a valid slice, mfd the live master.
         let ok = unsafe { t_write(self.mfd, b.as_ptr(), b.len()) } == b.len() as i64;
         if !ok {
@@ -457,6 +504,7 @@ impl Driver {
     /// accumulated SINCE `mark`. Bounded by MAX_READS_PER_LEG (chatty streams)
     /// + the watchdog (silent ones).
     fn read_until(&mut self, mark: usize, needle: &[u8], count: usize, leg: &str) -> bool {
+        note_step(leg);
         let mut reads = 0;
         loop {
             if occurrences(&self.acc[mark..], needle) >= count {
@@ -477,6 +525,7 @@ impl Driver {
                 t_putstr("\n");
                 return false;
             }
+            note_seen(&b[..n as usize]);
             self.acc.extend_from_slice(&b[..n as usize]);
             reads += 1;
         }
@@ -502,6 +551,7 @@ impl Driver {
         bad: &str,
         leg: &str,
     ) -> bool {
+        note_step(leg);
         let mut reads = 0;
         loop {
             // Name the token that fired. "precondition never held" was true but
@@ -535,6 +585,7 @@ impl Driver {
                 t_putstr("\n");
                 return false;
             }
+            note_seen(&b[..n as usize]);
             self.acc.extend_from_slice(&b[..n as usize]);
             reads += 1;
         }
@@ -550,6 +601,7 @@ impl Driver {
 
     /// Read until EOF (the exit leg). True iff EOF arrived within bounds.
     fn read_to_eof(&mut self, leg: &str) -> bool {
+        note_step(leg);
         let mut reads = 0;
         loop {
             if reads >= MAX_READS_PER_LEG {
@@ -564,6 +616,7 @@ impl Driver {
             if n <= 0 {
                 return true;
             }
+            note_seen(&b[..n as usize]);
             self.acc.extend_from_slice(&b[..n as usize]);
             reads += 1;
         }
@@ -589,8 +642,7 @@ fn cat_answers(d: &mut Driver, line: &[u8], leg: &str) -> bool {
     d.send(line, leg) && d.send(b"\r", leg) && d.read_until(m, line, 2, leg)
 }
 
-/// `^C` ends the `cat` in front, and ut has the terminal again. (A pts has no key for
-/// the end of input.)
+/// `^C` ends the `cat` in front, and ut has the terminal again.
 fn cat_ends(d: &mut Driver, shell_fg: i64, leg: &str) -> bool {
     let m = d.mark();
     d.send(&[0x03], leg)
@@ -966,7 +1018,7 @@ fn run() -> i64 {
         || !d.read_until(m, b"[1] ", 1, "ttin-spawn")
         || !d.send(b"wait\r", "ttin-wait")
         || !d.read_until(m, b"Stopped (tty input)  cat", 1, "ttin-stop")
-        || !d.send(b"wait; echo ttin-$status | tr a-z A-Z\r", "ttin-status")
+        || !d.send(b"wait; echo ttin-^$status | tr a-z A-Z\r", "ttin-status")
         || !d.read_until(m, b"TTIN-149", 1, "ttin-status")
     {
         return 18;
@@ -987,7 +1039,52 @@ fn run() -> i64 {
         return 18;
     }
 
-    // (h1d) A shell in a script: which group has the terminal after it.
+    // (h1d) The end of the input, read and unread.
+    leg("eof");
+    let m = d.mark();
+    if !d.send(b"cat; echo eofwas-^$status | tr a-z A-Z\r", "eof-spawn")
+        || !await_handoff(d.mfd, shell_fg, "eof")
+        || !cat_answers(&mut d, b"fifthline", "eof-fifth")
+    {
+        return 20;
+    }
+    let part = d.mark();
+    if !d.send(b"unfinished\x04", "eof-part")
+        || !d.read_until(part, b"unfinished", 2, "eof-part")
+        || !d.send(&[0x04], "eof-end")
+        || !d.read_until(m, b"EOFWAS-0", 1, "eof-end")
+    {
+        return 20;
+    }
+    let after = d.past(m, b"EOFWAS-0").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "eof-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "eof")
+    {
+        return 20;
+    }
+    let m = d.mark();
+    if !d.send(JOB_LINE, "eof-unread")
+        || !await_handoff(d.mfd, shell_fg, "eof-unread")
+        || !d.read_until(m, TICK, 1, "eof-unread")
+    {
+        return 20;
+    }
+    let m = d.mark();
+    if !d.send(&[0x04, 0x03], "eof-unread-int")
+        || !d.read_until(m, PROMPT, 1, "eof-unread-prompt")
+        || !d.send(b"echo alive | tr a-z A-Z\r", "eof-unread-alive")
+        || !d.read_until(m, b"ALIVE", 1, "eof-unread-alive")
+    {
+        return 20;
+    }
+    let after = d.past(m, b"ALIVE").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "eof-alive-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "eof-alive")
+    {
+        return 20;
+    }
+
+    // (h1e) A shell in a script: which group has the terminal after it.
     leg("nested");
     if !nested(&mut d, shell_fg) {
         return 19;
@@ -1184,7 +1281,7 @@ fn run() -> i64 {
         return r;
     }
 
-    WD_DISARM.store(true, core::sync::atomic::Ordering::Release);
+    WD_DISARM.store(true, Ordering::Release);
     t_putstr(
         "jc-probe: PASS (run/stop/jobs/fg-restop/bg/fg-int/catstop/ahead/ttin/nested/spinint/spinnote/maskstop/exit/killst over a hosted ut)\n",
     );

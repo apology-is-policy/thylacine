@@ -25,9 +25,12 @@ code:
   - tools/check-audit-rows.py
   - tools/check-builder-paths.py
   - tools/test-builder-paths.py
+  - tools/people-image.py
+  - tools/people-image.list
   - tools/check-doc-tables.sh
   - tools/check-test-registry.py
   - tools/check-test-dying-slots.py
+  - tools/check-kernel-stack.py
   - tools/test-host-boundaries.sh
   - tools/stratum-src.sh
   - tools/test-stratum-src.sh
@@ -47,7 +50,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The fid cap check (2026-12-15)
 
@@ -57,6 +60,38 @@ form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
 `STM_9P_MAX_FIDS` (`include/stratum/9p.h`); a difference, a missing or doubled define, or
 an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
 rather than copied).
+
+## The scenario chord check (2026-12-26)
+
+`tools/check-scenario-chords.py` runs right after the expect form check, fatal, its self-test
+first: a scenario may press only a chord that is bound ([[sub-substrate-interactive]]).
+
+## The kernel stack check (2026-12-25)
+
+`tools/check-kernel-stack.py`, after the deferring-lock helper check: `--self-test`, then `--elf`
+over the kernel just linked, in both flavours (`KERNEL_TESTS`); a sanitizer build runs the self-test
+alone, since its frames are the sanitizer's. It stops the build when the deepest chain of a thread, an
+interrupt on top included, leaves less than 3 KiB of the 16 KiB stack (ARCH 8.12 has the method and
+the figures). `llvm-objdump` gives the frames and the direct calls; an indirect call is found by its
+source line (`llvm-symbolizer`), and what it reaches by every value the C puts into that member,
+variable or parameter, or into any element of a `static` array whose every mention is one element by
+value. What cannot be followed fails, and is not left out: an origin of another form,
+a function neither the C nor the assembly shows, unless it calls nobody (the atomic helpers, which a
+macro writes), a frame set from a register, a function the vectors call that the lists do not name. Values that only `kernel/test/` sets add nothing.
+A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
+path is resolved again once it is joined, and the end of a session ends the one that took its
+place. A row whose number no chain reaches fails: a function on the ring is then missing from it, and
+the way round ends there. A ring of calls that is gone round and is not in that table at all is
+counted too low, and nothing says so: whoever writes one adds its row.
+
+Three tables hold what a graph cannot know, a reason in each row: `ONLY` (an indirect call's
+receiver is one device), `NEVER` (what is not reached below a function: a walk closes no
+connection), `HELD` (the reference dropped there is not the last). The pipe ends of a pipe mount are in
+no row of `NEVER`: whoever holds the last file of its session closes them, an unmap too. A row that
+keeps nothing out fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
+small kernel of its own, with sums worked out by hand.
+
+It needs `llvm-objdump` and `llvm-symbolizer` (`LLVM_PREFIX`) and the `-g` that every kernel build has.
 
 ## The WebKit number check (2026-12-25)
 
@@ -71,7 +106,7 @@ the build. A limit that the kernel has raised prints a note and stops nothing.
 
 Produce the bootable image: kernel ELF + flat binary, the native and Rust
 userspace, the pouch POSIX sysroot, the Go GOROOT, the Clade toolchain, the
-`ramfs.cpio` initrd, and the Stratum `pool.img` + `system.key` twins.
+`ramfs.cpio` initrd, and two Stratum pools with their keys: `pool.img` and `system.img`.
 
 ## Contract
 
@@ -251,11 +286,28 @@ from.
 `/var/lib/corvus/unfounded` where it otherwise gets `corvus-mint`'s two identity files, and no
 recovery phrase is made or logged. `bc_resolve` refuses it beside anything that `BC_NOT_FOR_PEOPLE`
 names (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial
-line on, the bundle that can carry the builder's token) and changes nothing for the caller. `bc_export` refuses
+line on, the bundle that can carry the builder's token, and what the list below leaves out) and changes nothing for the caller. `bc_export` refuses
 it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
 `owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
-Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest: the
-three can be of three builds, and `pack-guest.py` asks each.
+Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest, and the
+commits of this repository and of Stratum's that it is made of (`bc_sources`; the pool's record ends with them): the three can
+be of three builds, and `pack-guest.py` asks each. `configs/people.config` is the image that is given away.
+
+**What an image for people holds is written out** (vote M139). `tools/people-image.list` has a line for each program of the
+ramfs and each path of the pool, `in` or `out`; the longest name that fits counts, and a pattern stands only in `out`.
+`people_image` asks `tools/people-image.py` in three places: `build_ramfs` of everything that is staged, just before the look
+for the builder's paths, and `pool_put` and `pool_write` of each thing on its way into the pool. For people the ramfs loses
+what is `out`, and the pool refuses it, so a stage that people do not get has to ask `first_start` itself: the test containers, the
+card pictures, Go's warmed cache and `ambush-child` do. In a developer's image everything stays, but a name without a line ends
+the bake: whoever adds a program decides there whether people get it. The pool's record says `people-list=kept` at the
+end. `net-demo.ut` and `fun.ut` are demonstrations and stay out; the deck stays, for the manual opens it.
+A path that is `in` has to be written under the settings of `configs/people.config`, or no image for people is made: `test-builder-paths.py`
+reads the conditions around each write into the pool and asks them with those settings, so that is known before a bake.
+Of what this build does not make, Go's checkout has to be clean (`src`, `lib`, `VERSION`, `go.env`; the headers of `pkg/include`,
+which no repository has, are taken from `src/runtime`), and a DOSBox-X that is passed over leaves none of an earlier build.
+
+`POOL_SIZE` (`THYLACINE_POOL_SIZE`) makes the pool larger than the bake needs, for one that is somebody's for good: a pool
+cannot grow. A size that the bake would not fit into is refused.
 
 **No program of the image says on whose machine it was built, or where.** Panic messages, `__FILE__`, debug
 information and Go's line tables hold the paths of the sources, and an image had some 5,000 of them in its ramfs
@@ -282,10 +334,9 @@ and in `/home/ann/x`, and `/home/anna` is another one.
 
 An image for people (`FIRST_START=y`) is refused with one path in it, and so it is with the password or the imperium key
 of the test account michael, which stand in this repository (`--text`): a program that has them would log in as that user. At the end
-its pool's record says `builder-paths=none` and `test-secrets=none`, which `pack-guest.py` asks for, each by itself. A developer's image is made all the same and says which files have one: the clade
+its pool's record says `builder-paths=none` and `test-secrets=none` beside `people-list=kept`, which `pack-guest.py` asks for, each by itself. A developer's image is made all the same and says which files have one: the clade
 takes hours to build, is mostly fetched and has no maps, and an image for people that is asked to have it is refused when
-it names the builder. What cannot be looked at goes into neither. The two
-Vulkan boot probes, which are fetched, are left out of an image for people. The look sees nothing in what is compressed or
+it names the builder. What cannot be looked at goes into neither. The look sees nothing in what is compressed or
 encrypted, and of directories it asks for the two only, so a fork or a cargo home outside both keeps its path. The other test
 secrets are words that stand in other texts too; joey alone has them, and has these two beside them.
 
@@ -296,7 +347,7 @@ now compared with `libc.a` and with `libunwind.a`, both of which it holds: a new
 a new sysroot, and the program kept the old one.
 
 `tools/test-builder-paths.py` runs before every target but `clean`, with the checker's own test. It takes the names, `no_builder_paths`,
-the two ways into the pool and the look at the end out of `build.sh` and drives them against a stand-in for `stratum-fs`,
+the two ways into the pool with `people_image`, and the look at the end out of `build.sh` and drives them against a stand-in for `stratum-fs`,
 for a tree inside the builder's home and for one outside it, each reached by a link. It reads the three toolchains with
 `cmake`, and in `build.sh` it refuses a compiler for the guest without the names, a third way into the pool, a call of
 the two that does not stop the bake when it fails, and anything between the look at the ramfs and its packing.
@@ -339,7 +390,7 @@ rebuild empties `build/pouch`) is spent on a build that cannot finish;
 `build_stratumd` and `build_stratum_host_tools` refuse again on their own paths,
 and the host tools' stale check reads a refused source as stale, so the `pool`
 step reaches the refusal rather than taking tools built from the old tree as
-current. `THYLACINE_MKFS_PRESERVE=1` with both files present is decided before
+current. `THYLACINE_MKFS_PRESERVE=1` with a bake's five files present is decided before
 the stale check: it runs no host tool and needs no source. The stale check
 watches `third_party/` too, since BLAKE3 and xxHash are compiled into the
 tools. The same file drops a Stratum build directory (`build/host-stratum`,
@@ -348,8 +399,11 @@ since CMake refuses to configure it and the directory is only a cache; trees
 are compared by their real paths (`CDPATH` ignored, a name starting with a dash
 still a name), and nothing is dropped for a refused source, so a `STRATUM_SRC`
 that is briefly wrong costs no warm build. (A checkout pulled to the new layout
-drops its dirs once, since they were configured from its `v2/`.) A tree that is
-gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
+drops its dirs once, since they were configured from its `v2/`.) A directory
+whose cache names another place is dropped as well: it came with a `build/`
+copied from another worktree, and CMake refuses it the first time a newer
+Stratum makes the tools stale, which can be days after the copy. A tree or a
+place that is gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
 `cd` into it is caught, never left to end the build without a word, and a cache
 that cannot be read is kept for CMake to report. `test-stratum-src.sh` runs
 these rules against made-up checkouts (each call of the build-dir rule as
@@ -425,6 +479,17 @@ pointing at the wrong pool → `STM_EBADTAG` at mount. That mismatch is "the
 year-long 'AEGIS corruption' ghost." The `pool` target therefore couples the
 two, and the `kernel`/`all` chain regenerates both together so they always
 agree.
+
+**A bake makes two pools** (`docs/SYSTEM-DISK-DESIGN.md`). `disk_of <path>` says which of them a path
+belongs to: `system.img` has what no guest changes (`/goroot`, `/manual`, `/deck`, `/etc/ssl`, `/lib`
+without `/lib/aurora` and `/lib/pouch-links`, whose times a boot probe sets), `pool.img` the rest, and a few
+directories are on both. Every write of the bake goes through `on_disk`, which asks it, and a path that it does
+not know ends the build. `test-builder-paths.py` asks it before a bake for every path that the script names, and
+whether the directory of each is on the same disk. Each pool has its own
+key and its own stratumd while the bake runs. `fixtures/system-disk.version` is the text of the system
+disk's `/thylacine-version`, with a number drawn for the bake; it and `system-disk.key` go into the ramfs, and
+joey refuses a disk with another text ([[sub-stratum-boot]]). A run with `PRESERVE=1` keeps the pair. With one of
+the five files missing it stops and touches none, since a bake would delete a pool that was to be kept. No guest writes to `system.img`, so it has no `.baked-snapshot` twin.
 
 **`ramfs.cpio` is not re-baked by `disk` or `userspace`.** The devramfs
 holds the PRE-PIVOT binaries — joey's boot chain and every probe that runs
@@ -650,13 +715,20 @@ two hand lists it replaced (round 1 F4) would have let a new checker join no
 build. `tools/test-host-boundaries.sh` runs every checker clean and under each
 mutant it declares (50 legs in 35 s when it landed), deriving the set the same way
 and the mutants from each driver's `--help`; a checker that declares no mutant
-fails it. A `--logs` driver runs its own `--mutants` as one leg, and one with no
+fails it. A long list of mutants is several jobs of the eight that run at once, so that
+one checker does not decide by itself how long the gate takes. A `--logs` driver runs its own `--mutants` as one leg, and one with no
 mutant flag must run them every time: it prints a PASS line per case, the control
 included, so a clean log with fewer than two fails it. A planted `VIV_NATIVE_CEILING` 132 stops the build at the check,
 naming the pin. Moving patch 0057's getppid number stops it there too, since
 the native handle-query checker pins that line; the Pouch call site's red is a
 kill.c body only `test-pouch-kill-probe.py` reads (2026-10-19: step 2b refused,
 three probe legs red, nothing configured after it).
+
+That gate names LLVM's `llvm-symbolizer` to the sanitizers. Their default on macOS is
+`atos -p`, which needs the system's leave to read a running process. On 2026-12-25 that
+question stood unanswered on the Mac's screen: every ThreadSanitizer run with a race to
+report waited in `atos`, so the mutants of `magazines` and `loom-threads` ran into their
+600 s limit while all clean legs passed. The LLVM tool reads the program's file and asks nobody.
 
 **Both ambush builds spawn the launch target held (2026-09-30; untagged
 2026-10-06).** The Go fork's `SysProcAttr.DebugHeld` sets the spawn record's
@@ -700,6 +772,17 @@ corpus file through the audited 9P client, stratumd is stopped. No
 Stratum-side code exists for it, so the bake exercises the same Twrite /
 Tlcreate paths the guest does.
 
+**The image names the pool's cipher.** A pool is sealed with one cipher for its
+whole life, and `stratum-mkfs` left to itself picks the one that suits the
+processor it runs on, which is the build machine's. `MKFS_CIPHER`
+(`THYLACINE_MKFS_CIPHER`) is therefore always passed as `--cipher`: `aegis256`
+in every preset, `xchacha20-siv` from the `pi` fragment, for a processor without
+AES instructions. `auto` is no value of the symbol. `cipher=` in
+`build/pool-contents` and the ledger's line say what a pool was made with; under
+`THYLACINE_MKFS_PRESERVE=1` the pool keeps its cipher whatever the symbol says.
+The option needs a Stratum that has it: an older `stratum-mkfs` refuses the
+argument and the bake stops there.
+
 **The bake stamps `PRINCIPAL_SYSTEM` ownership (A-3, the no-brick pass).** So
 the boot chain owns its own tree once dev9p enforces per-file rwx (A-3b), the
 pool bake stamps `PRINCIPAL_SYSTEM` (`4294967294`) everywhere: `stratum-mkfs
@@ -718,7 +801,8 @@ Raider fixture stages. Emulator opt-out also skips its game data. Missing
 external C++ tooling is announced as a skipped build, not emulator coverage.
 View, Gallery, Manual, Nocturne and their probes are curated into the native
 ramfs binary list. Under either Halcyon lever (`THYLACINE_HALCYON` or
-`THYLACINE_HALCYON_SESSION`) the pool also carries the inline-media fixtures
+`THYLACINE_HALCYON_SESSION`), and in a build that names a profile
+(`THYLACINE_HALCYON_PROFILE`), the pool also carries the inline-media fixtures
 from `usr/view/testdata`, each readback-verified: `/test.png` and `/test.jpg`
 (the 640x400 witness card) and, since 2026-09-29, `/test-large.png` (the same
 card at 2048x1536, which a pane shows only after `view` reduces it to the
@@ -1122,7 +1206,7 @@ and the other ports are outside it.
 `build/` layout: `kernel/` and `kernel-undefined/` (parallel sanitizer
 trees, so the production CMake cache is never clobbered), `sysroot/`,
 `go/goroot/`, `clade/stage/`, `fixtures/{pool.img,system.key}` + their
-`.baked-snapshot` twins, `ramfs.cpio`, `disk.img`.
+`.baked-snapshot` twins, `fixtures/{system.img,system-disk.key,system-disk.version}`, `ramfs.cpio`, `disk.img`.
 
 ## Concurrency
 
@@ -1310,6 +1394,21 @@ then, and AUDIT-TRIGGERS had 77 such places. `--all` reads every tracked page an
 reports what is no fault: a group heading in a wide table, a line of prose that starts
 with a pipe.
 
+They also have the system's own `/bin/bash` read every script in `tools/` and `macrunner/`
+(`bash -n`). On macOS that is bash 3.2, which cannot read a here-document with quotes in it
+inside a `$( )`: it stops there with a syntax error in some later line. The check says that a
+script can be read by it, and not that 3.2 can run all of it.
+
+## A switch that nothing reads (2026-12-25)
+
+`CHUNK_QUAKE` and `CHUNK_ALPINE` were exported under names that no script read: Quake was
+built and put on every pool, and the Alpine containers followed the tarball in `build/cache`,
+whatever the configuration said. An image made for people had both, with both switched off.
+They are `THYLACINE_BAKE_QUAKE` and `THYLACINE_BAKE_ALPINE` now, on by default as the images
+were, and with `n` the engine, the data and the containers stay out, also in a tree that has
+them from an earlier build. `tools/test-build-config.sh` (T-reads) asks of every symbol that
+becomes a variable that a script of `tools/` reads it.
+
 ## The skip verdict check (2026-11-19)
 
 `build_ramfs` runs `tools/test-skip-verdict.py` after the audit-trigger row
@@ -1323,6 +1422,10 @@ its acceptance one variable away. A boot from the tree is never touched. Until
 then nothing ran it, and it went stale for nine days: f48fc214c made run-vm.sh
 declare an MSI controller for GICv3 under hvf, and the check still wanted none
 (fixed in 35af3e4ce). The operator put it in the build (vote M39, 2026-11-19).
+
+Beside it runs `tools/test-regen-halls-symtab.py`, under a stand-in compiler driver and symbol lister: the second
+link, which puts the symbol table into the kernel ([[sub-kernel-halls]]), has to end the build when it fails. Until
+2026-12-25 it did not, and a UBSan build that was over the linker's floor ended green with no ELF.
 
 ## The kernel test registry check (2026-10-28)
 

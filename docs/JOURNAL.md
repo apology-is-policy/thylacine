@@ -22,8 +22,570 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 10:28Z-10:48Z): round 11 finds no defect of weight, and the ^D belongs to one line mode
 
-## 2026-12-25 (corona, 20:57Z-21:06Z): MM-4's kernel gates on the Pi, a lock that a red test kept, and a session that ended too early
+Branch corona/relief, on 952530670. Opus 5.6. Audit round 11, one Opus reviewer over round 10's cures: 0 P0, 0 P1, 0 P2, 4 P3. The unmap and its helpers, the dead Proc's peak, the slow look, the host fixtures and the stack checker's row held.
+
+**What was booted.** f3785948c passes 3267 of 3267 kernel tests on the Pi and 952530670 3268 of 3268. Of the new tests' 20 planted faults 19 are red for their own reason; the one that stayed green recorded the last page count in the peak's place, and the test's child now gives its memory back before it ends. The plain kernel's deepest stack is 13,088 of 13,312 bytes by clang 19, with the new row for a block whose last page lets its account go.
+
+**A ^D goes with its own line mode, not with any (S29-574, S29-575).** The reviewer ran the console's functions on the host and showed that the mark said "typed in a line mode" and not in which: `sleep` in front, a ^D behind a full ring, the raw prompt, and then the next job's input ended. Leaving a line mode now takes its waiting ends out everywhere: the ring, the side queue, and what the renderer or a terminal still holds. The terminals were the other half. `kaua-term` and `ptyhost` gave each write 200 tries and dropped the rest, so a ^D that had been dropped looked like one offered again, and a second one waited unseen in the pipe. They now hold what is refused, with later keys behind it, as the console's renderers have since #129 (`ptyhold::typed`, four host tests). While something is held they go on listening, so a resize or a ^C is not held up either.
+
+**An authority that dies leaves a passphrase to nobody (S29-576, I-27).** Older than the range. If corvus died while a key was typed, the unread rest went to the shell that was frozen behind it. The design said that no secret is in flight then, because the only reader is dead; the unread keys are.
+
+**Two reds of my own making on the Pi.** The new leg `little` of `ls-halcyon-relief` waited for pixels that the tile already had. And my scratch scenario for S29-570 took imperium's announcement for its answer, so what imperium says under the QUICK joey is still not shown.
+
+**Not run:** this commit's kernel tests, the two terminals in a guest. **Not explained (S29-578):** with `cons.`, `devctl.` and `long_loops.` alone one `long_loops` test says "nothing is left" red, every time; the whole suite is green.
+
+---
+## 2026-12-26 (corona, 10:11Z-10:21Z): three more holes in the late ^D
+
+Branch corona/relief, on f122c9999. Opus 5.6. Read again before a third reviewer reads it; not booted.
+
+**My rule for a trusted episode's end had two holes (S29-571).** On 82dbc9a19 a close out of a line mode of the authority's own took its unfinished line and its unread ends of input, but only where the console had been raw before. Had it been in line mode, the authority's ^D ended the next `cat`, and its unfinished line became the next reader's. And where the rule did apply, it looked at the ring and not at the serial side queue behind it. A ring of 512 ends goes empty with keys still waiting; every later key queues behind them, and no reader wakes again. The comment beside the queue says that this cannot be, and names the one other place that empties the ring. No program sets a line mode in an episode today: corvus reads raw.
+
+The close now forgets all that waits, with the function BEGIN uses, so there is no part to get wrong. The test runs four times, over both modes before the episode and with the ring full or not. By reading, the old rule fails three of the four; that is still to be shown on the Pi. What is left of a raw episode still goes to the next reader, as it did.
+
+**A third door (S29-572).** Round 10 found that a ^D kept out by a full ring arrived at the shell's raw prompt and ended the session. I cured the serial side queue and ptyfs. The console has another way in, the renderer's feed, whose refused bytes wait in the renderer and are offered again. It now notes the length and a sum of what a line mode refused, and a write that begins with those bytes has its ^D taken for what it was.
+
+**And ptyfs counted where it had to recognise (S29-573).** My count of refused bytes trusted the writer to offer them again. `ptyhost` and `kaua-term` give up after 200 tries and drop them. The next bytes typed, as many as were dropped, would have lost every ^D among them, at a prompt. ptyfs keeps the same length and sum now. Two planted faults passed at first, one that took any write of that length for the offer and one that remembered a raw refusal too; the self-test asks both now, and 17 of 17 are red.
+
+**Read, not found by a test.** All three were in code I wrote this morning and had called done. The two planted-fault runs of `magazines` and `loom-threads` that ended red on f122c9999 were the known hang of a sanitizer's report in `atos`; with LLVM's symbolizer 11 of 11 and 29 of 29 pass.
+
+---
+## 2026-12-26 (corona, 09:54Z-10:10Z): the host fixtures build again, and an unmap returns when its memory is free
+
+Branch corona/relief, on 82dbc9a19. Opus 5.6. The rest of audit round 10. Nothing of this has booted.
+
+**The build's P0 (S29-566) had a fifth fixture.** The review named four that did not compile against the merged kernel. The whole set of 45 showed another, `service-admission`: `srv_publish_paid`, a cure of my own from the morning (c7fe0167a), stands in the slice of devsrv.c that it compiles. So the tree could not have built an image before any merge either; my last run of the whole set was three hours older than that commit. It now has a payer of its own and asks that nobody queues unpaid and that a refused open is paid back (4 planted faults, red). The commit script runs the set from now on.
+
+**The mapping fixtures had to learn who pays for a claim.** Six empty stubs would have made them link. Instead `retain.c` is compiled in, over two programs' accounts under a session's, whose lock must not be taken under another; a struct knows its cache; and the random calls lend memory and map device buffers, cut them, and close them before their mappings. My first version asked for pieces of lent memory, and the fault "a piece without its claim" passed: a lent mapping is never cut (vma.c refuses it), only a program's own device window is. The fault found the hole in the test, not in the kernel. No defect in the split, merge or unmap code came out of it.
+
+**An unmap could return before its memory was free (S29-567).** A fork, or another long unmap, helps an unmap that gives back in pieces, and freed what died in the pieces it took. The unmap could end first, and its program, at the limit of its account, be refused as much memory as it had just given back. What dies in a helper's piece now goes to the unmap's own record, under the lock, and the unmap frees it before it returns. A fork closes no file of another's unmap any more, which the file fixture now asserts. On the host a sleeping unmap may end wherever the CPU is offered; with the old rule planted it returns with a page still in use.
+
+**A red scenario with a wrong diagnosis of mine behind it (S29-570).** `ls-halcyon-under-pressure` ended with "a request for authority does not reach corvus" on the Pi. Only joey's boot probes give michael the level imperium, and this image had a joey without them. The same red on 12-25 (S29-535) I had put down to the pool's promise, because a whole boot with that cure passed: two things differed and I named one. The scenario now says so itself. To be confirmed in a guest.
+
+**Which look found the memory (S29-564).** Halcyon looks again when its account's level falls, and every two seconds besides, so the leg `given` was green with either one gone. The session now says when it was the slow look; `given` refuses that, and a new leg `little` gives back 6 MiB of about 100, which changes no level.
+
+**Seen on the Pi before all this, on 27722b6a2:** `ls-halcyon-relief` with every leg, `pty-4`, `tile-follow`, and `ls-halcyon-under-pressure` up to the leg above. **Not run:** the kernel test `long_loops.help_frees_nothing`, the two legs, the stack check with its new row for a block whose last page lets its account go (S29-568).
+
+---
+## 2026-12-26 (corona, 09:35Z-09:50Z): the first boot and two reviewers find the same wrong zero
+
+Branch corona/relief. Opus 5.6. Audit round 10 over the merged tree a92f25688, two Opus reviewers: part A (the five approved changes) 1 P0, 1 P2, 3 P3; part B (the merges, round 9's cures, the pool) 1 P0 of the build and 3 P3, no defect in the merged kernel.
+
+**The zero (S29-561).** The query's new record gives the room of each class, and it answered 0 for the first one, which is the one Halcyon reads: no tile would have had room. The struct that collects the tightest class had gained an array, and the function that notes a tighter class still assigned the struct whole. Two of the change's own tests were red on their first boot, minutes before reviewer A wrote the same thing. 958 host tests had been green, for none of them asks the kernel. With the cure (27722b6a2) the kernel suite passes, 3263 of 3263.
+
+**A dead program's peak (S29-562).** Since a dead Proc holds no memory, its status file said `peak: 0`, and the manual, LLVM-DESIGN and joey's measurement of the compiler all read that figure from the dead. I had looked at who reads the pointer and not at what the number was for. The Proc keeps it now.
+
+**A late ^D (S29-563).** An end of input goes with line mode, but one that waited behind a full ring arrived raw and ended the session. My own test had pinned that outcome as right ("neither key is lost"). The console marks the key as it is read; ptyfs counts what its writer offers again.
+
+**The build (S29-566), for the third time.** Four host fixtures do not build against the merged kernel, so no image could be made. A kernel compiled on the Pi goes past build.sh, and with it past the host checks. Open when this was written, with S29-564, 567, 568 and a part of 569.
+
+Not booted when this was written: the cures of S29-562 and S29-563. ptyfs's self-test passes as a host program, and its 14 planted faults are red.
+
+## 2026-12-26 (corona, 09:16Z-09:32Z): one tree, a checker that was too old, and a warning that is not enough
+
+Branch corona/pressure. Opus 5.6. Leda's landing candidate (e0e932931, with main c1155c8d4), corona/account-watch and corona/tty-eof are merged; 093178577 and ccc3f6e8e are the last two.
+
+**The stack check was red for nothing (S29-559).** 13,984 of 16,384 bytes on the Pi, 672 past the limit. The copy of `tools/check-kernel-stack.py` there was from before the merge with leda's long-loops, and one of its rules named a function that the merge had taken away. With the tree's own copy the same kernel stands at 13,056, with leda's newest rule too. The script that sends the kernel to the Pi sends the checker now.
+
+**Halcyon hears a warning.** The session polls a watch on its memory account: when the level rises its caches go, before anybody is refused, and when it falls it looks again for what waits. `Figures` takes the query's own room for pixels in place of one worked out from the limit (S29-520).
+
+**The design said that this would show a tile once another program gives memory back. It would not have.** A level has three steps. On a machine with 1.5 GiB for programs it is CRITICAL until 72 MiB are free, and a tile needs 12: thirty MiB can come back with no word of it. So what waits is also looked for once in two seconds, while it waits and only then. That replaced a rule that a scenario held as its control, that nobody tells a dark window of room, so the leg `dark` asserts the opposite now. The words to the user no longer send them away and back.
+
+**Checked:** 958 host tests in three crates; 64 planted faults in the waiting logic, each red; types for the guest. NOT RUN: a boot, the new legs `short` and `given`, and `dark` as it is now.
+
+## 2026-12-26 (leda): a request waits holding nothing, and a long call gives way
+
+What follows B-4 (how confined processes talk): three branches in one turn, on main c1155c8d4 (merged first with b6bd0bc69). Opus 5.6. The operator's votes 24, 25 and 27 to 29.
+
+**What came out.** A 9P request waits for its tag and for room in the ring before it is built, so a slow server no longer makes each waiting thread keep a copy of its frame, up to 128 KiB that no limit counted (`room-first`). The page allocator's stock for each CPU holds single pages alone (`one-stock`). A system call whose length its program chooses, an unmap above all, gives the CPU and the address space's lock away as it goes, and the hand-over of the payment for shared memory is one short step (`long-loops`). ARCHITECTURE.md says all three (6.3, 6.5, 8.1, 21.13, 25.4, I-32).
+
+**Numbers.** On the Mac, in one run of an hour and twenty minutes on d25e235ea (the merge with main c1155c8d4 in it): the ci bake, 3137 of 3137 kernel tests and the whole boot, 421 of 421 host legs, a planted fault red by its test between two green controls, 50 SMP boots without a failure (default on 1, 4 and 8 CPUs, UBSan on 4 and 8), and the three console pictures. On the Pi, the merged tip: 3137 of 3137 kernel tests and the whole boot; 30 planted faults in the merged parts, 28 red by their own test, one by an earlier test of the same thing, one green by design. Audit round 35, on what the merge brings together and nothing else, 0/0/0/3 (Opus 5.6 on Opus). The kernel stack: 13,200 of 13,312 bytes.
+
+**Wrong turns.**
+- "100 KiB left" for the UBSan kernel was measured on its first link. The build links twice, and the second link adds a symbol table of about 270 KiB, with which the kernel was 168 KiB too large. The linker then took the file away and the script around it ended with 0, so nobody was told. The tests are compiled without inlining now, which brings the room back, and the script ends with 1.
+- The first cure for that was `-Os` for the tests. It makes the compiler call memcpy and memset, which this kernel does not have. A size measured without a look for missing symbols is a size of something that does not link.
+- test-user-tables.py was green for days and read freed memory in each run, in the program's own bookkeeping and not in the kernel's code. My helper ran it without `--sanitize`, and the gate runs it with. The helper runs it as the gate does now.
+- Git merged main's new test of the poll pump without a conflict into a file whose fixture had moved to the heap. The compiler found it. Where a buffer becomes a pointer, `sizeof` of it compiles in silence, so those were looked for by name.
+- main's check of the kernel stack named a function that this branch had split in two, and said "gone". I gave the working half the old name back, without looking whether the other half still had it. It had: a wrapper that the compiler takes in. The build failed, the check measured the old file, and only its odd answer showed it. The rule names the working half now.
+- On the Pi I removed an old boot tree of mine to make room, and my own script copied the image from there. The second copy was in place, so nothing was lost. I had looked at what was in it and not at who read it.
+
+- The first start of this landing turn stopped at one of 421 host legs, in a test that had come to main two hours before: a planted fault writes a byte past a buffer, and in the sanitized run the sanitizer speaks first. It had been run plain. That is the mistake of my test-user-tables.py in another place, on the same day. The same start showed that my lanes for planted faults copied three directories of the kernel's sources and not lib/, so a new function of main's did not link there.
+- I started five copies of the stack check side by side to save time, on a Mac with 8 GB where guests ran. Three took a minute instead of 17 seconds and two did not end in three.
+
+**Decisions of the operator.** Votes 27 to 29, 2026-12-26: the text of ARCHITECTURE.md for a long unmap (6.5), for who pays (25.4, I-32) and for the end of a page fault (8.1), each as recommended.
+
+**Not covered.** corona planted 26 faults in the same files on top of this branch, and four got past its tests: two mappings that differ in their stake alone, two ways to lose what an unmap has already gathered, and a lent mapping let out of the hold. The tests for them are written and land with the memory accounts. No model has the wait for room and the starved server together; round 35 put them side by side by reading. main's check of the kernel stack counts once a ring of calls that can go round twice (an image ends a session, whose successor ends with more images); by hand its worst is about 12,600 bytes, and the tool's tables have no word for it yet. The copy of an address space at a fork is still one step, 68 ms on the Pi for 32,768 mappings, and so is the unmap of memory that another program lent, 27 ms for 16,384 pages. Both stand in the list of open bugs.
+
+## 2026-12-26 (aux): the system's files on a disk of their own, and six tools that say what was lost
+
+The Mac runner arc, for the beta (vote M143), on main b6bd0bc69. Opus 5.6. The design first, then the build, joey, the harness and the Mac app; before them a change of Stratum's block device.
+
+**What came out.** A bake makes two pools. The system's is read-only and the same for everybody, and joey puts it into the tree behind what the host owner has. An image without the second disk starts as it always did. Whoever makes the machine names both slots, and a disk of another build ends the start with one line.
+
+**Numbers.** Kernel tests 3073 of 3073. Nine scenarios on the full test image, git-shell skipped for want of a git in it. The image for people: 255 MiB packed, its first start and ls-people pass, 248 tests of the app and the twelve legs of boot.sh. To the first question 1.55 s with two disks and 1.54 with one (medians of eight). The two servers hold 7.0 MiB in a session where the one held 7.7, and 109 MiB after a build with Go on both images; each may cache up to 128 MiB.
+
+**Wrong turns.**
+- Two file servers in one machine were taken for granted in the first sketch. Stratum's driver claimed the whole bank of 32 slots, so the second would not have started. It claims the page of its own slot now, which is also what a seam in the vault had been waiting for since August.
+- The pool's server took the highest slot with a disk. With a system disk and no pool that is the system's, which would have been served for writing. Beside a system disk nothing starts now without both slots in words.
+- A scenario waited for words that nobody prints, twice, and a review found it twice by reading. The first look in a guest was made without a bake, for which the Mac had no room: the ready image's disk cloned twice, and from each copy went what belongs on the other.
+- The first full image did not start, though every part of it had been green. The kernel's table of services had 16 places, a name keeps its place until the next boot, and a start of the test image posts 17: the second file server's was one, and a probe that I had landed the same morning another. The stand-in image was older than that probe. A throwaway kernel printed the names as they were taken; there are 24 places now, which is what fits into the two pages that a registry has always had. A budget that all programs of a start share is measured on a full image and on the merged tree, or not at all.
+
+**Decisions of the operator.** M143, 2026-12-25: a read-only disk from the beta on, and every later Stratum opens every format that was given out.
+
+**Beside it.** halcyon, lantern, manual, nocturne-vol, sntp and https say when their result was not taken, as the coreutils do since this morning.
+
+**Not covered.** The update itself, the copy from before it and the way back (section 7 of docs/SYSTEM-DISK-DESIGN.md); four questions for the operator stand in its section 9. If the second server dies later, nothing starts it again. No scenario asks sntp and https; they were run once by hand against servers on the net. Whether the second server's memory stays small over a long session was not measured, only its limit is known.
+
+## 2026-12-26 (corona, 09:05Z-09:11Z): a program watches its own account
+
+Branch corona/account-watch, on corona/exit-memory. Opus 5.6. The operator's fifth answer of 2026-12-26: `ACCOUNT_WATCH`, and the room of each class in the query's record (S29-520).
+
+**A kind of its own, not a control with fewer rights.** The first idea was a `KOBJ_ACCOUNT` with the right to read alone. Then every place that takes one for control would have to ask for a right it never asked for, the spawn tail among them, and one that forgot would let a program lift its own limit. With another kind each of those places refuses it by what it asks already.
+
+**What has been read belongs to the handle.** It was the account's own field, sound while one control handle was all there was. All programs of a session are charged to one account, so with that field the first to read would have taken the news from the others and from login.
+
+**The registry of kinds was a kind behind.** `abi-handle-rights` said twelve kinds in four partitions since the control handle came in November. Put right with this one: thirteen in five.
+
+**State.** Source checkers green, the three mirrors of the records agree byte for byte, `cargo check` of libthyla-rs passes. NOT RUN: any boot, and the thirteen faults that are written. Halcyon does not use it yet.
+
+---
+
+## 2026-12-26 (corona, 09:00Z-09:05Z): a terminal taken only from the group one expects
+
+Same branch, a commit of its own. Opus 5.6. The operator's seventh answer of 2026-12-26 (S29-502): one more optional form of the terminal's hand-over, for ut first; the present form stays.
+
+**Where it goes.** `SYS_TTY_SET_FG` took its group as one signed 32-bit number, so every word with something in its upper half was refused already. The group that must be in front goes there. A third argument would have been the easier read, but callers of the present form leave whatever they had in that register. The comparison is in the hold of `g_pts_lock` that seats, and comes last: who may not seat a group is told that, and not who is in front.
+
+**The leaving half needed it as much as the taking half.** The entry spoke of a shell that starts. A shell that leaves looks too, then writes the terminal's mode, which goes to ptyfs, and then seats the group it found: a whole round trip between the look and the step, where the taking half had a few instructions. Both use the new form now. A shell that takes the terminal back from its job does not: the job may have handed it to a group that has ended since, and no number the shell knows is then in front.
+
+**A checker stopped the first version:** two plain narrowings of a raw argument (check-arg-width). The halves go through `sys_s32_arg` now, as the whole word did.
+
+**State.** 20 source checkers green, `cargo check` of ut passes. The kernel's tests cover each answer, the word, and the word through the call (`spawn_job.the_tail`); six faults are written. NOT RUN: any boot. No test on the device reaches a refusal in ut, whose moment is a call to ptyfs.
+
+---
+
+## 2026-12-26 (corona, 08:38Z-08:50Z): Ctrl-D, and where one goes that nobody reads
+
+Branch corona/tty-eof, on 06ca538ae, in a worktree of its own. Opus 5.6. The operator said yes on 2026-12-26 (S29-490): the end-of-input key in line mode of the terminals and of the kernel console, PTY-DESIGN first; raw readers go on getting it as a key.
+
+**The reading was the easy half.** Plan 9's `consread` sends the line it has at a ^D, without the ^D, and N_TTY and the BSDs do as much. In both of our line disciplines the end takes one place in the ring, beside the bytes, so a held-down key stays bounded, `poll` sees it, and a full ring refuses it with its line as it refuses a newline. One detail is Linux's: a read whose buffer ends exactly where the text does takes the end too, or the next read would find an end that nobody typed.
+
+**The hard half is a ^D that nobody reads.** `sleep 30`, a ^D out of habit, ^C. A ^C leaves committed lines in the ring, and next comes the shell's raw prompt, where ^D is the key that ends the session: the key typed at `sleep` would have logged its user out. The systems differ here. Linux gives a raw reader a NUL in its place, which a line editor ignores; the BSDs give it the ^D, and the shell ends. Here the end goes with line mode: the mode write that clears ICANON takes unread ends out of the ring and leaves the text.
+
+**And that rule broke a promise in the console.** Vote 73's side queue holds serial bytes that the ring had no room for, and only the reader moves them on, which is sound because a queue with something in it meant a ring with something in it. A mode write that empties the ring makes no reader run. It now moves the queue itself, in the same lock hold. The test for it fills the ring with ends and puts two keys behind them.
+
+**Evidence.** ptyfs's own selftest was built for this machine (libthyla-rs has a mode for that, in which every system call answers ENOSYS): green, and ten planted faults red, each at a leg about it, eight at the new ones. The console has four new tests and nine faults, compiled only so far. `jc-probe` has a leg with a real shell and `cat`, and the Pouch probe reads a ^D through POSIX. None of these three has run in a guest yet. `pty.tla` and `pty_read.tla` are unchanged: both have one entry a key or line, and an end is one.
+
+**Found on the way:** the dossier of Pouch's seam still said that a terminal read runs past its line, which had been cured on 2026-11-05.
+
+---
+
+## 2026-12-26 (corona, 08:22Z-08:32Z): a dead program gives its memory back
+
+Branch corona/exit-memory, on eeb767788. Opus 5.6. **Compiled by syntax only: not booted, and the model's new step has not been through TLC.**
+
+The operator's yes of this morning (S29-526). The last thread out leaves the address space before its Proc is a ZOMBIE, as Plan 9's pexit and Linux's exit_mm do. ARCH 7.9 has the order and I-48 the rule.
+
+**What the design memo of 12-25 did not have, found by reading every reader of `Proc.as`:**
+- The pointer and the translation have to change in one masked hold. exec may be switched out between the two, for a switch back composes the new space's value. With no space there is none to compose, and the thread would come back on an ASID that a rollover may have given to somebody else.
+- A dying thread can park for its debugger in a wait of its last drops. `mem` followed the target's space without asking whether it had one.
+- The debug gate weighs the image and not the Proc alone. A Proc that has left its image would have been weighed for less, with registers that came out of it. It keeps the caps its image had on record.
+- Dropping the owner count after the hold leaves a moment in which a parent released from its suspend is refused an elevation. exec has that gap today (S29-556); both go through one function now, and the count drops in the hold.
+
+**What went away:** the join's counting of zombies, since no dead Proc holds a space, and the test that made one by hand. The new tests let Procs die for real and ask at the instant of the leaving.
+
+## 2026-12-26 (corona, 08:06Z-08:17Z): who pays, and how long it may take
+
+Branch corona/relief, on 899c2ba35. Opus 5.6. **Compiled by syntax only; nothing of this merge has booted.**
+
+**Leda's long-loops (1d55ead4e, with room-first and one-stock) is merged before it is on main,** so that the landing after theirs does not wait for it. Leda goes first, being ready. 28 files disagreed, and three of them are two designs for one place, so those are leda's files with my changes made again by hand, and not a choice hunk by hunk.
+
+- **A mapping's descriptor.** Leda gives it a stake: what the space has paid for the Burrow. I gave it a claim: whose account keeps the memory alive. Both are in `struct StakeVma` now, and `struct BlockVma` is gone.
+- **What an unmap leaves for later.** Leda takes a long range from its addresses in one hold and gives the pages back in pieces. I leave the dead Burrows and the ended claims for the time after the lock. `struct vma_dead` is the second; `struct vma_gone` has one for the hold, and each later piece has its own. A mapping with a claim never leaves late, for only shares and device windows have one.
+- **The wait before a 9P request.** On leda's side nothing is built before there is a tag and room for the frame. So a terminal's read that a stop ends is not taken back any more, it is not made: one question in that wait, where there were two marks on the request. A payer's limit is asked in the same loop.
+
+**A test that would have refused nothing.** `vma.pieces_share_a_claim` refuses a slab by its name, and `vma-block` is not a name any more. Found by reading every line that still used an old one; the test itself would have said so, for it asks whether the refusal came.
+
+**Owed:** the suite, planted faults in the three files, the host fixtures that cut functions out of them, and leda's reading of this merge.
+
+## 2026-12-26 (corona, 07:33Z-08:05Z): seven answers, room on the disk, and one cure written twice
+
+Branch corona/relief, on d722ee370. Opus 5.6.
+
+**The operator answered seven questions.** The user pool may be what is free before the first program (S29-543). A dead program may give its memory back at its exit (S29-526). A script's commands get the script's input (S29-528). A program may watch its own memory account, and the query says the room of each class (S29-520). Terminals get Ctrl-D as end of input (S29-490). A terminal's hand-over may name the group it expects in front (S29-502). And 41 old scratch and build folders could go: the Mac went from 5 to 19.6 GB free. Before that, each source file in them was looked up in git by its hash. Seven drafts were not there; copies of those were kept.
+
+**Main b6bd0bc69 is merged.** Nine commits: a server whose answers nobody reads is read by the poll pump (thylacine-main), the Mac app, and lost output of the tools (aux). 21 conflicts, eleven of them in source files.
+
+**One defect had two cures.** On 12-26 at 01:48Z I had taught fourteen tools to say a failed write, by a note that `println!` leaves (S29-534). Aux had been at the same defect, and theirs is better: each tool writes through one output object, a refused close counts as a failed write, and a test counts the tools that still print past it. So `usr/coreutils` and `io.rs` are main's, whole, and my note, its question and its dossier text are gone. What stays of mine in the smoke test is the null input and output, and one row for a reader that has gone.
+
+**The pool's change is merged with it,** from corona/pool-free, where it had waited for the first of these answers since 01:17Z.
+
+**Checked so far:** the changed kernel files by syntax, all native programs by type. The suite is owed; the Pi is leda's until about 09:45Z.
+
+## 2026-12-26 (aux): a kept copy under every name of its file, and output that nobody took
+
+The Mac runner arc, station 6, on main fa768852d. Opus 5.6. Three defects that reviews had found beside their subject.
+
+**What came out.** nora finds the copy of an unsaved text whether the file is opened by its own name or by a link. Every coreutil, curl and wget say when their output was not taken, and fail, also when a file's server refuses it only at the close. `echo` sends its line in one piece, so `echo a b > ctl` is one command to a control file. ut gives the reason of a refused `>` in words.
+
+**Numbers.** nora 311 host tests, 13 planted faults, ls-nora-kept in a guest. The tools and ut: 68 and 543 host tests, 154 rows of coreutil-smoke at the boot, six scenarios, sixteen planted faults, every one caught where it was meant to be; git-shell was skipped (no git in the image). The kernel: 3073 of 3073 in a guest; on GitHub, where there is no disk image, the same tests red as in the control, and the lean and UBSan shapes built. Reviews PP (0/0/3/6) and QQ (0/0/1/4), Opus 5.6 on Opus.
+
+**Wrong turns.**
+- The entry in the list of open bugs named eight tools. The vault's own dossiers had the whole class, two dozen, and said what the cure was. Reading them first would have saved the first of three passes.
+- ls-gfx-mode had a leg that a session's shell cannot set the display's mode. It asked for 1 by 1. The compositor refuses that size to everyone, and the old `echo` cut the command into three besides, so the leg was green for two reasons that had nothing to do with who was asking. It asks for 1600 by 900 now, which the settings set later in the same run, and a compositor without the check turns it red.
+- After the sweep `ping -c 1000 host | head -1` still went on asking the host: every line of it asked the sink to write and none asked whether it had. Reading the whole change once more found it, no test had.
+- `/dev/full` was cured in the wrong file. The header of kernel/full.c names the cure, and the device that a program opens is another one, a leaf of kernel/devdev.c. A review and GitHub's kernel suite found it within an hour of each other. One `git grep -n FULL kernel/` would have.
+- "Lost output is no success" was true of writes alone. The system's own mount is loose: the kernel takes the bytes, and the server's refusal comes with the last close, which an exit's close tells nobody. The scenarios all wrote to /dev/full, which refuses at the write, so none could see it. coreutil-smoke brings a file server of its own now that takes a write and refuses the close.
+- That server was refused itself at first: posted without the byte-stream bit, a service is attached by the kernel at its open.
+- Let in, it still showed nothing. The kernel gathers writes only for a server that has answered Twalkgetattr, and this one refused the request, so the refusal would have come at the write. A review read that in kernel/dev9p.c before a run could show it.
+- And the boot refused its dial after that. Only the program that posted a byte service may open it, or one with a capability for it, and here a child had posted and the parent dialled. The test posts, dials and serves by itself now, the last on a thread. With no variable at the boot, env then had nothing to print and so nothing to lose, and its row was red for being wrong. Three rules of the kernel, each written down in its source beside the call, were found one start of a guest at a time; reading `sys_attach_9p_srv` and `devsrv_srv_connect_authorized` to the end first would have shown all three.
+
+**Decisions of the operator.** None asked.
+
+**Not covered.** `io::out` and `println!` in programs outside of the coreutils (halcyon's layout list, lantern, nocturne-vol, sntp, https, tlsperf) still drop a write's error. nora: a copy in the working directory is found only from there, and a second bind of a file is another name.
+
+## 2026-12-26 (aux): a window that can be closed, a system that is kept, and an app that brings itself up to date
+
+The Mac runner arc, station 6, on main 51fcd17b9. Opus 5.6. The operator's votes: M7, M142, M144, M145, M147.
+
+**What came out.** Closing the Mac app's window puts the machine away, and the next start goes on where it was. The saved memory is sealed under a key that is made for that one state and lies in the Mac's keychain. A newer version of the app makes its system beside the one a person has and keeps the old one. The app looks for newer versions of itself by Sparkle and replaces itself with one that the operator has signed. The first start asks for a key for administrator rights, and Enter goes without.
+
+**Numbers.** 245 tests of the app, 32 of corvus, 17 of founding. 59 planted faults in the app, 59 found. Nine legs of `boot.sh` with a real machine and the first start of a bundle's own system; a save takes about a second and writes 161 to 207 MB. `ls-first-start` with three power cuts, `ls-people`. 24 source checks. One image was not baked, for want of room on the Mac: corvus and founding were put into the image of the day before.
+
+**Wrong turns.**
+- The saved state had one rule, that it is never beside disks which went on without it, and the first review found the hole in it by reading. A machine that had stopped for a full disk brought up "Continue" while it was being put away. Pressed at the right moment the machine ran on, and the state then got the marks of the disks as they were after that. The check that was to see a changed disk took the new marks for its own. Two types carry the rule now, one for "nothing waits beside these disks" and one for "QEMU has ended", and the code cannot start a machine or name a state without them.
+- An error of the keychain threw the saved machine away. One "Deny", which is the careful answer to a question that comes before there is a window, would have cost all that was open. What can never be loaded and what the Mac refuses only now are two answers since then, and for the second the person is asked.
+- The app took Sparkle's "did extract" for "a version is ready". Sparkle says it before it has looked at the signature. An archive that was refused would have made every later Close a shutdown, and whoever has the account of the releases could have had that for everybody who presses Install.
+- Three cases of the update's test could not fail. They looked for the word "error" in any window, and the test's app shows one of its own at the start. The review ran the test's own functions against a stand-in that believes any feed, and all three were green. They look at Sparkle's windows now, each beside a case that must get through.
+- Two of the app's tests made a directory of one name. They run at the same time, and one took the other's away, which was red once in many runs. Each directory has a number now. The other file of tests had the same fault and had never shown it.
+- After the rebase the feed's test was red. Main had begun to look at every guest for a list of names, and this branch's stand-in for a guest had none. Each side had been green alone.
+- The manual said that a login brings the shared folders back after the app was closed. Main had meanwhile given mounts a way to find their service again, and nobody had asked what that does here. A scenario showed that the folders come back by themselves, and that they do not on the kernel from before.
+
+- The first run with a real machine was red five times, and no test had seen any of it before. `ls-people` stood at the new question of the first start, which nobody had taught it. A bundle without updates was refused by its own check: the program names Sparkle, and such a bundle has none. Two legs of `boot.sh` asked for what had changed since they were written, and one of them had also left to chance whether a Quit comes before or after the guest's end; the app says now which it was. The legs that had passed kept several hundred MB each until the end of the run.
+- "19 of 19 source checks" had left out one that every build runs first. The set has 24 now.
+
+**What is not covered.** No test on this Mac used a person's keychain: the runs with a machine have throwaway keys, and one test on GitHub's machine uses its keychain. The app that replaced itself there had no system in it. That the window asks when it is closed while a version waits is by reading, and so is a Quit while a state is read. Whether macOS asks before an app in Applications replaces itself, a click in the Dock and the sleep of a real Mac need a person. A key for administrator rights can be neither added later nor changed.
+
+
+## 2026-12-26 (corona, 03:56Z-04:11Z): a merge that compiled and could not have made an image
+
+Branch corona/relief, on c7fe0167a. Opus 5.6.
+
+**Main 55598e54b (the image for people, the wall clock, waits as long as asked) is merged.** Six conflicts, one of them in `kernel/poll.c` again: a wait is 64-bit milliseconds now, and its deadline is made in one function. Suite of the merged kernel: 3174 of 3174 in one boot on the Pi.
+
+**What the suite cannot see (S29-554).** Patch 0087 of the Pouch series, new on main, did not apply behind my 0086: both change `_pouch_signal.h`, and two lines of mine stand above theirs. Git had merged the list of patches with nothing but a conflict of neighbours. No image could have been made. The host checkers found it in their first second, because the Pi patches its own musl for them. The cure is two hunk headers; the series of 86 applies exactly.
+
+**Whole sessions on the kernel of c7fe0167a,** under the programs of f86b24e98: `tile-follow`, `ls-halcyon-relief` and `pty-4` pass. `ls-halcyon-under-pressure` passes until it asks for all but 24 MiB of the machine; there the probe is killed at a touch, for the pool had promised it memory that is not there. That is S29-543. Its cure stands on `corona/pool-free`, where this scenario passed whole, and waits for the operator.
+
+**The host checkers on the Pi:** eight of the 43 pass there, `pouch-signal-tables` with the whole series among them (audit round 9's F1), both sides' `joey` checks and the two 9P fixtures. Seven of the eight ran without sanitizers, for clang's AddressSanitizer reserves an address that the Pi's kernel does not have. The other 35 say nothing there and are owed on the Mac, with both shapes and the stack check.
+
+## 2026-12-26 (corona, 03:09Z-03:56Z): what a path costs is no memory of the program's
+
+Branch corona/relief, on 7c59af5a1. Opus 5.6.
+
+**Audit round 9, over the merge 45107ba65: 2/0/1/4 (S29-553).** One reviewer, Opus 5.6 on Opus 5.6, reading only. Nothing unsound in the merged kernel code. Both P0 stopped the image build and not the kernel: a checker of mine refused a note that main had brought (`threadint`), and another took a scenario's needle for a line in pieces, which was cured before the report came.
+
+**The P2 is two right changes that meet.** Main moved the path buffers of create, remove, rename and exec off the kernel stack into memory counted on the caller. This branch asks an account's limit for such memory. Together: a program at its limit can no longer delete a file to help itself. The buffers now come out of the 512 KiB that each Proc has for its transfers in flight, and only past those out of its own. Nothing is unbounded by it, for the 512 KiB are what they were.
+
+**The small ones.** A walk's optional block asked the limit anew at each component, and told the account of each refusal. It takes now what is free, and tells nobody. A session is paid for before its server hears of the connection, so a client that retries without memory fills nobody's queue. A mount that opens its service again needs room for two sessions for a moment; that is written down, not cured.
+
+**Built on the Pi, in its memory.** The Mac had less free disk than I had promised another agent to leave. The Pi has clang 19 and 1.8 GB of `/dev/shm`: 139 s for the whole kernel, and about 17 s for a planted fault with its boot. The compiler is not the one that ships (22.1.4), so the stack check and both shapes are owed on the Mac.
+
+**The first boot: 3158 of 3162.** Four tests pinned the old payer: a union's listing (two), a spawn's three names, an open without memory. Each now names the new one by its number, and no bound was loosened. I had foreseen one of the four.
+
+**Twenty-one planted faults, one for each place and each rule of the cures; all red in the end.** Before the first run I looked for places that had the cure and no test to miss it, and found four: a link read, a program looked for by a relative name, a child's directory, and the program looked for from there. Then three faults were green all the same:
+
+- a union of more members than the stack has room for, walked at a limit. Its test had the bounce budget spent from the start, and so could not see who pays first;
+- the refund when a connection carries a session already, and the price of a mount over a plain connection. The run had left out the tests of that file, so it proved nothing; those tests did not look at who pays either. One does now.
+
+`srv_again.a_failed_opening_costs_nothing` is new too: it refuses each heap block of an opening in its turn, and the payer owes nothing after any.
+
+**A mistake of mine:** I rewrote a script while a run was reading it. The rest of the old run was the middle of the new text, with a variable unset, and it tried to copy 442 files to `/arch`, `/kernel`, `/lib` and `/mm` of the Mac. The system volume is read-only: all were refused, and nothing reached the Pi. A changed script gets a new name.
+
+**Run:** 3163 of 3163 in one boot (KVM on the Pi, 4 CPUs); the plain shape compiles, its deepest stack 12,944 of 13,312 bytes by clang 19; `tile-follow` passes on this kernel, under the programs of f86b24e98. **Owed:** both shapes and the stack check on the Mac, the host fixtures over both sides, the programs of the merge in a guest.
+
+## 2026-12-26 (corona, 02:47Z-03:08Z): two lines of work in one poll
+
+Branch corona/relief. Opus 5.6.
+
+**Main 57f6eaf73 (b3k-after) is merged as 45107ba65.** 25 conflicts, by the scripts that the trial merge had proved. One file was not a matter of taking both sides: `kernel/poll.c`. Their poll keeps its slots in the frame of one pass, so that a file closed after the pass has the stack to itself. Mine has a due time for the whole call, a continue that ends a terminal's wait, and one slot instead of 64 below a read. The merged file has a frame a pass in two sizes; the due time belongs to the pass, the rendez to the call.
+
+**The stack, measured on the merge:** 12,928 bytes plain and 12,912 with the tests, of 13,312. Suite: 3157 of 3157 in one boot on the Pi.
+
+**Is the merged file tested where it was written by hand?** Sixteen faults were planted in it, each one rule left out. Fourteen were red. Two passed all 98 tests of poll and of a terminal's read, and I had marked both with a question mark before the run, for I had found no test to name:
+
+- a plain poll that ends with 0 when its job is continued. Only a terminal's reader may end there; a wait without a timeout has no 0 to give;
+- a snapshot left out at the server when its caller dies while waiting for it. The answer is written to a slot in a frame that is gone.
+
+The code was right in both. Now there is a test for each, `poll.a_continue_ends_no_plain_poll` and `dev9p.poll_death_in_the_settle`, and both faults are red. With them the suite is 3159 of 3159 (one boot, S29-552).
+
+**A checker of main found a fault of mine (S29-551):** `capacity-probe` wrote its lines in pieces, between which another program's line can stand. One call a line now. My commits had run four of the source checkers; they run eighteen since.
+
+**Not run on the merge:** a whole boot, the models of poll and of a terminal's read, the host fixtures of both sides. An audit round over it is under way.
+
+## 2026-12-26 (corona, 02:32Z-02:45Z): a terminal is not a file to map
+
+Branch corona/relief, on f86b24e98. Opus 5.6.
+
+**Found by a sum that did not fit (S29-549, S29-550).** thylacine-main's branch, which lands before this one, adds up every call chain of the linked kernel. A trial merge with it was 624 bytes past the limit: a page fault, whose read waits for a terminal, whose poll closes a file. I meant to write down that this cannot happen, since nobody maps a terminal, and went to prove it. It could. The mapping calls ask the Dev, and dev9p serves both files and conversations. All that kept a fault from reading the keyboard was that ptyfs says a size of 0.
+
+**The cure** refuses a pollable file where every file mapping is made, and says ENODEV in both calls, as Linux does. So the row in the stack check is true by construction, and not because of what one server answers.
+
+**The next chain was 144 bytes past,** a `pselect6` with a diagnostic at its bottom: the console's byte gate takes a preemption that was put off, and the switch reaps a thread. That cannot happen in a system call, for `preempt_check_irq` returns at once under `in_syscall` (ARCH 8.12, specs/syscall_irqs.tla). One more row, and the merged kernel stands at 12,896 of 13,312; main's own is at 13,152.
+
+**The merge is worked out in scratch, both halves by script,** and what git merged by itself in the system calls, the attach code, the Linux phenotype, joey, the build and the native library is read: nothing to cure. Two pairs were worth the look. A mount that finds its service again pays through its first opener's account, which it holds; and a session that is given up on a stop is marked dead, which each wait of mine asks before anything else.
+
+**Run:** the trial merge compiles without a warning and passes the stack check, with its tests; the plain flavour is not measured. Run since on the Pi (02:47Z): this entry's kernel, 3135 of 3135, its four planted faults red, each at its own line; the trial merge's kernel, 3156 of 3156.
+
+## 2026-12-26 (corona, 02:14Z-02:25Z): what a missing block may take from others
+
+Branch corona/relief, on b175e8f8e. Opus 5.6.
+
+**Audit round 8, over 326d61a4f, ee15f5b07 and b175e8f8e: 0/0/1/4 (S29-548).** One reviewer, Opus 5.6 on Opus 5.6, reading only. Nothing unsound in the limit on a session's tables. The P2 is mine, in ee15f5b07, and a sentence of mine in the dossier had excused it. A block that is missing had idle images and session caches give their pages until there was one or nothing was left. So a program confined to 64 MiB could ask for 64 MiB in one block, be refused with every charge returned, and have stripped the machine's caches for nothing, again and again; filling the pool, which I had compared it with, takes holding it. The loop had no end of its own either, and its caller may hold `as->lock`.
+
+**The cure** is two bounds. Above 2 MiB nothing is asked: scattered pages do not make such a block. Up to 2 MiB a call asks 16 times, 32 MiB at most. The TCB's block reclaims too now; "an exempt charge is never refused" is true of the pool and says nothing about a block.
+
+**The small ones.** A chunk of tags that comes late goes back when no share wants it any more: the test had left that case out in a comment of its own. `cmp --help` and `grep --help` say 2 when the help could not be written, since their 1 is a verdict. New tests: a reclaim that gives crumbs for ever, a limited session with chunks of its own, a limited wait that a stop or a death ends.
+
+**The footprint's bounds** are set from its two runs on whole boots: 64 KiB at rest where 256 stood, 512 KiB at most for 2 MiB, 256 KiB for the machine for 8 MiB, and one for what the kernel holds and what is retained. A leak of 3 KiB a round is red.
+
+**A mistake of mine:** two builds on the Mac inside another agent's quiet window, said in the room with their times.
+
+**Run:** this entry's kernel, 3134 of 3134 (KVM on the Pi, 4 CPUs, one boot), and its ten planted faults are red. Run since (02:41Z): the footprint under the new bounds, 30 rounds, 12 KiB more at rest, in one step and the same from round 16 to 30 but for one that is 8 KiB lower; and a whole boot with `tile-follow`, `coreutil-smoke` 128 of 128.
+
+## 2026-12-26 (corona, 01:48Z-01:55Z): a tool says that its answer was not written
+
+Branch corona/relief, on 326d61a4f. Opus 5.6.
+
+**The rest of S29-534.** Fourteen one-shot tools, `seq`, `yes` and six network tools dropped the error of a failed write, so `pwd > /dev/full` succeeded. The plan in the vault was a sink in each. `print!` already writes a whole statement at once, so what was missing is that somebody hears of a failure: the first one is kept now, and each tool ends through one call that says it. That covers `--help` and the shared result cards too. `nc` and `con` no longer call a reader that has left an error.
+
+**Run in a guest since** (02:24Z, a whole boot with `tile-follow`): `coreutil-smoke` 126 of 126, 18 of them new. The `-v` lines and the network tools are asked by no test.
+
+**Both controls of the round for e52959706 are red at the new legs** (old programs, the kernel that is to land): `placard`, and a dark window beside a workspace that changed.
+
+## 2026-12-26 (corona, 01:39Z-01:51Z): a limit binds a 9P session's tables too
+
+Branch corona/relief, on e52959706. Opus 5.6.
+
+**S29-546.** What a user's 9P session's tag and fid tables grow by was counted on the account of whoever made them grow, and no limit was asked, for they grow under the client's lock and the accounts' lock is not taken there. A program could go about 4 MiB a session past its limit. The operator's one exception to that rule is `as->lock`, so a second was not mine to make. Instead the table does not grow by itself where a limit is set: it says what it lacks, the client lets its lock go, has the piece made with the limit asked, and gives it. Four places do: the wait for a tag, the wait for a slot, the preparation of a poll's arm, and an async submit that may let go.
+
+**What needed care.** After the lock was let go everything is looked at anew, whatever the answer, for a reply may have come and signalled in between. A refusal is asked again only after a wait. A piece that comes after a peer has grown the table goes back; the test for that has the peer come as the pool's reclaim, which runs in the middle of the making.
+
+**One guest more of the round before this entry:** `ls-halcyon-footprint` passes on the old programs: after 30 rounds of use the session has 16 KiB more at rest and the machine 16 KiB less, and 120 s of rest change nothing. The control run of the new leg `placard` is red on those programs, as it has to be: the refused placard never comes back.
+
+**Run in a guest since** (02:16Z): the suite, 3132 of 3132, and of its 13 planted faults 12 red. The one that passed took away a check of a session that has ended, whose counts are zero, so it refuses the piece without that check: the fault shows nothing. Before that both host fixtures of the 9P client passed with their 21 planted faults red. The branch room-first rewrites the same waits, so whichever lands second merges two loops by hand.
+
+## 2026-12-26 (corona, 01:20Z-01:36Z): a dark window looks again, and three whole boots of the merge
+
+Branch corona/relief, on 91d218036. Opus 5.6.
+
+**Audit round 7B is cured in the code (0/0/1/8, S29-545).** The P2: a program with one window had eight looks at its account and then none, also when the compositor told it that the pane beside it had gone. Closing a pane is how a user gets memory back. The other eight are in the commit.
+
+**What the tests found that the reading had not.** The room kept for the dialog that closes a tile was reckoned from a dialog 192 logical pixels tall, a figure that stood in the old test alone. Held against the real one, with the longest command it shows, it is 256. The new test asks the dialog itself, at the five scales.
+
+**Two tests of mine were weak, and the planted faults said so.** One left a look unfinished, and the mark for "asked in this look" hid a fault that forgets the last try. The other had no bound, so a fault that asks at every look hung it instead of failing it.
+
+**Whole boots of the merge, the Pi, KVM, 4 CPUs, kernel of corona/pool-free, all native programs of 91d218036 (without this entry's cures):** `ls-halcyon-under-pressure` passes with all its legs, the one with 24 MiB left in the machine for the first time, which decides S29-535: the cause was the pool's promise (S29-543). `tile-follow` and `ls-logout` pass, so their reds were old programs (S29-547). `ls-halcyon-footprint` was still running when this was written.
+
+**Run in a guest since** (01:59Z to 02:14Z, same kernel, the programs of e52959706): `ls-halcyon-relief` with `placard`, `ls-halcyon-under-pressure` with the dark window, and `ls-halcyon-footprint`, 30 rounds and 120 s of rest. The programs from before the cures are red at both new legs.
+
+## 2026-12-26 (corona, 01:14Z-01:17Z): the pool counts what is there (S29-543; not landed, the operator's to decide)
+
+Branch corona/pool-free, on 91d218036. Opus 5.6.
+
+`capacity_init` took the reserve from all RAM. What the boot has for good, 151 MiB of a 2 GiB guest, came out of the reserve then, and a program could take the machine's last free page with the pool 77 MiB short of its bound. The pool is now what is free right before the first Proc, less the same reserve; the call moved from right after `phys_init` to right before `proc_init`. The vDSO's page is made between the two and is exempt, so nothing asks a pool that is not sized yet. ARCHITECTURE 6.5 (ii) had the old formula as ratified on 2026-09-23. So this is a branch of its own and waits.
+
+Suite 3128 of 3128 (KVM on the Pi, one boot). Red by the pool's own test: the old formula, a count at `phys_init`, and 16 MiB left out. Not run: the scenario that found it (ls-halcyon-under-pressure, its pool leg) on a whole boot.
+
+**A witness that was there already.** The Loom fixture said that nothing shows a private ring giving its image back, since free pages could not be counted across CPUs. They can now, so I wrote the leg. Its fault was red by two older checks before the leg was reached: the exact count of references has shown it since 2a4e501c7. The leg is not kept; the text that called it open is corrected.
+
+## 2026-12-26 (corona, 00:58Z-01:10Z): the merge boots, and a missing block is a reason to reclaim
+
+Branch corona/relief, on 7f1cae7b2. Opus 5.6.
+
+**The merge of main 47cb9c2b8 passes its whole suite on its first boot:** 3126 of 3126 (KVM on the Pi, 4 CPUs, one boot), `account.own_a_session_and_what_it_caches` among them. Four faults planted in what the merge decided are red by that test: a session that asks no limit, a cache on its reader's account, tables on the root's, tables on the attacher's when a program made them grow. The files that git merged by itself and both sides had changed are read (syscall.c, vma.c, loom.c, proc.c, dev9p.c, devproc.c, sched.c, main.c, joey.c, aurora, halcyon, libutopia, libthyla-rs, libtapestry). Nothing to cure in them.
+
+**S29-540 (b), S29-541.** The pool counts pages and the buddy gives blocks. A charge that landed and found no block was refused while idle images and sessions' caches held the memory; the reclaim steps ran for a full pool alone. A user's block and device memory run them for a missing block too now, 2 MiB at a time (`alloc_pages_reclaiming`). The count of free pages includes what the CPUs keep parked, so `/ctl/memory` no longer loses 16 MiB when one CPU refills. Main's `mag_alloc_last` had come in with the merge; my own drain for the same purpose was never landed and is dropped.
+
+**Two instruments that showed nothing.** The race model's new leg, the count without its lock, drew no report: the model threw the sum away and the compiler dropped the reads. It keeps the sum now, and the leg is red. And a fault that I expected to pass did pass: `reclaim &&` before the new call was a guard that nothing needed, since a cache's page is asked for with `KP_NOWAIT` in any case. It is gone.
+
+**tile-follow is no result, as ls-logout was none.** It said that prowl does not fill a taller tile. The image's prowl is of the old base tree, without c31af1d8c; my list of programs to build was kept by hand and lacked it. About 70 native programs of the archive were as old. The whole workspace is built now, and the archive is compared with it. pty-4 passes with KVM, on the kernel before the merge.
+
+**Evidence.** Suite 3128 of 3128 on the tree of this commit. Faults red by their tests: 8 in the allocator, 4 in the accounts. Race model: 2 clean legs, 5 that must race, 3 that must refuse. **Not green:** thylacine-main's stack check says 17296 of 16384 bytes for a phenotype's mkdir over a union. Main has that chain today; the cure and the check are both on their branch (fcf5c2cdd, 0eb7f7ab9) and not on main yet. Not run: a whole boot of the merge.
+
+## 2026-12-26 (corona, 00:45Z-00:54Z): main's 9P sessions meet accounts that have limits
+
+Merge of main 47cb9c2b8 into corona/relief (1c1bebc21; merge base 61d743b26). Opus 5.6. 24 files conflicted. NOT BOOTED when this was written.
+
+**Who pays for a user's 9P session was written on main for accounts that only count.** On this branch they refuse. Three places had to be decided, and git had marked one of them.
+
+- The session's own price (`p9_session_charge`) merged without a conflict and passed every limit by: it charged the account and asked nothing. It asks now, before the pool.
+- What a session caches was on the account of whoever read first. With a limit that program would be refused memory of its own for what everybody finds in the cache, and the page would stand on its account after its end. It is the system cache account's now, as an image's pages are (SHARED-MEMORY-ACCOUNTING 3).
+- The session's tables grow under the client's spinlock. My first writing asked the limit there, which takes the accounts' lock, and section 6 allows that under `as->lock` and under no other. So they are counted and no limit is asked: at most about 4 MiB a session, a gap with a number (S29-546). A thread of the kernel's that makes them grow names the attacher, or it would have been the root's.
+
+**The rest.** A read that ends when its Proc is stopped (mine) and a reply that goes straight to the caller's memory (main's) are one call with both. A shell that leaves gives the terminal's mode and its group back; `ut --run` lends the mode alone before its program and leaves like any shell after it. A pts write behind a parked one is EAGAIN for a caller that does not wait, and EIO for everybody once the master is gone. Two reclaim steps instead of one, so a test puts one function in the place of all of them and takes it away again.
+
+**Shown so far.** The kernel compiles without a warning. Host: 22 boundary checkers (16 of Pouch skipped, no musl tree; two were red at first, their fixtures had the old signatures), libutopia 553, halcyond 609, libtapestry 270, libhalcyon 73. New test, not run: `account.own_a_session_and_what_it_caches`.
+
+**From the Pi, with the kernel before the merge:** tapestry-storage and pts-probe pass. ls-logout is no result: the image's `debug-child` is older than the scenario and does not know `leaver`.
+
+## 2026-12-26 (corona, 00:13Z-00:42Z): the pool promises memory that is not there, and what TLC saw that my search did not
+
+On main 61d743b26, branch corona/relief (042a67996, 36dc36c49 and the commit of this entry). Opus 5.6. Two whole boots with the memory scenarios came back red, and neither red was in Halcyon.
+
+**`free 24` left 208 MiB (S29-539).** The probe took blocks of 1 MiB and more. My first reading was a machine broken into small pieces. A kernel that prints the free blocks of every order at a refusal showed the end of it: 0 pages free, in the buddy and in every CPU's stock, while the pool stood at 439051 of 458752 pages. **S29-543:** `capacity_init` takes its 256 MiB reserve from all RAM, of which 151 MiB (118 of them the initrd) are gone before the first program. The kernel had 182 MiB more in use, so a user's program could take the last page. The console's renderer could then not present, and ended. It is so on main; thylacine-main left it to me and asked that the count be taken right before the first Proc. The formula stands in ARCH 6.5 as ratified, so it is a question to the operator before it lands. NOT CURED HERE.
+
+**The footprint's red was a reading (S29-541).** Over 30 rounds the session stayed at 18,292 to 18,296 KiB. What the machine had free went among 1541.7, 1558.1 and 1574.5 thousand KiB: 16 MiB is the eight blocks of 2 MiB that one CPU's stock takes at once, and `phys_free_pages` does not count them. A cure for that, and for idle images that are not asked when only a block is wanting (S29-540), is written and was green (3082/3082), and waits for the merge of main 47cb9c2b8: leda's `mag_alloc_last` there does the first half of what I had written, and better. I had not looked at the other branches first.
+
+**Audit round 7, two reviewers, Opus on Opus: 0/0/1/6 and 0/0/1/8.** The first half is cured in this commit (S29-542). Its P2 was mine of the day before: a native program that panics says so on the console, and a trusted episode holds whoever writes there. Lictor and tapestryd would have stayed half alive in one until it ended, up to about 90 s, instead of ending it by their death. They withhold the line now, and the test lever that kills the compositor in an episode panics, so the scenario asks for this; it has NOT been run. The second half (S29-545) is open: a dark window does not look again when the compositor speaks to it.
+
+**TLC ran on the two new models for the first time (S29-544).** In pressure.tla the step that refuses counted `refusals` up and left it unchanged as well, so it was never possible, and nothing about refusals had been checked. My own search had the state counts right because it was a transcription, and a transcription checks the idea and not the text. Corrected, TLC finds the counts that check-pressure.sh now pins. pty_read.tla's fairness left `lifting` unsaid, which TLC refuses. poll_due.tla and the rest of check-poll.sh are as claimed.
+
+**Shown.** Kernel suite on the Pi, whole: 3081 of 3081 with this commit's kernel. Six planted faults of the poll's due time, each booted alone with the phys and poll tests, each red by the test written for it. Six of the allocator are compiled and not booted. Relief whole on a whole boot; under-pressure three legs of four.
+
+## 2026-12-26 (corona, 23:43Z-00:12Z): the memory scenarios meet a real guest
+
+Opus 5.6. The three scenarios of SHARED-MEMORY-ACCOUNTING section 20 had been written against scripted guests. Their first real runs, on the Pi:
+
+- **Five reds were mine, one was the system's.** The scripted guests had been written from the same belief as the scenarios, so they agreed with
+  them and not with the programs: a chord that is bound to nothing, a line that is said only of a tile that had been dormant, a resize that a
+  stacked terminal does not get, the old profile's word at a terminal's end, and an image without the account's imperium key. Every line the
+  scripted guests print is held against real logs and the source's formats now, and the chords against the compositor's table (on every build).
+- **A wait that anything can renew has no end.** The footprint's wait began its 20 s anew with each line of a session that says something every 5 s.
+- **S29-537, halcyond's:** a tile whose shell was left with `exit` still counted as running, so closing it asked about a process that was gone.
+- **The footprint's first numbers** (ten rounds, 20 s of rest): 18,292 KiB at rest in round 1 and 18,296 in round 10, 45 MiB at most, nothing more after the
+  rest. The probe looks ten times a second and misses the highest moment of every other round, so the first rounds' most counts the warm-ups in.
+- **S29-538, before it could bite:** thylacine-main's coming stack check, run over this kernel, adds its deepest chain up to 17,744 of 16,384 bytes. Main's part
+  is cured on its branch; mine was a due time in each of 64 poll hooks, 512 bytes. A call keeps one now, and its new test names three times in
+  one call and moves one of them.
+
+## 2026-12-25 (corona, 22:55Z-23:40Z): a test that was green by luck, and a session that login had not started
+
+Opus 5.6. Both were left open by the entry below.
+
+- **S29-531, one red of the kernel's suite in about eight boots: the test's, not the kernel's.** Two threads ask for the last page of an account
+  40000 times each, and one of them never had it. The holder kept the page on purpose until the other had been refused once, so that the two do meet.
+  Where the hypervisor has one real CPU for both, that is just where it stops the holder, and the other is through with all of its tries in 20 ms.
+  With the guest on two of the Pi's four CPUs the old test is dry in 10 of 20 starts, and the holder stands at 1, 65 or 129 turns by then: 64 turns
+  between two times of keeping, and one. Nothing stays charged in any of them. On four CPUs 249 fresh guests and 4,571 rounds in three more had no red, so
+  **the one red itself was not seen again**: that it was this one is a conclusion, for it had left no counts.
+- **Three wrong turns before that.** A pause planted in the holder gave the same red, which shows only that a pause is enough. An image unpacked
+  beside the guest gave none. And my own time measurements inside the loop made a picture of two CPUs in step, one with 39,000 turns
+  and the other with 320, which was gone with the measurements (5,600 to 11,200 of 40,000). What decided was a count taken once, at the end.
+- **The test now has rounds.** Both ask at once, one has the page until the other has been refused, and the other has it next. The order is certain in two
+  rounds of 64, and the rounds have a time, since each wait costs milliseconds where CPUs are shared: my first version ran into the join's bound there. It says when it had to stop early,
+  for a fault that wants many rounds is then not found.
+  `account.siblings_share_one_limit` had the same weakness (S29-532, 8 of 20) and has the same cure.
+- **A guest that runs only the tests in question takes a second on the Pi.** That is what made hundreds of fresh starts possible.
+- **S29-530, a session that ended with status 1 and no word** wherever `login` had not started it. Only `login` hands out the right to post a service.
+  Without it `/srv/halcyon-USER` is refused, and that came after the session had joined the compositor's seat, where only an answer or the process's death
+  may end what a member owes; `paneplace` chose the death. The session's own words were already that it goes on without the service.
+  It gives the seat back first now (`leave_seat`, at most 4 s), and a retired member owes nothing (`Participant::may_owe`, a planted fault red).
+  Shown on the Pi: the session comes up in an account of its own and says `inline-media service unavailable`.
+- **`ls-halcyon-relief` ran whole for the first time (23:31Z, the Pi): seven of its eight legs pass.** The eighth was red for a defect outside of it
+  (S29-534): `echo` wrote each word by itself and exited 0 whatever came of it, so `echo close 10 > /dev/tapestry/layout` was three bad commands. Plan 9's
+  makes one write and fails with it, and so does ours now. With it the panes close, and the leg was red later on by its own fault
+  (S29-533): it pressed Super+Q, where closing a tile is Super+Shift+Q. I had taken it for timing first and put its three chords in one call; the next run
+  was red in the same place, with a second of silence after the keys. The scripted guest had the same wrong chord in it, written from the same belief, so it
+  was green. `tools/check-scenario-chords.py` reads the bound chords from the compositor's table on every build and holds each scenario against them: of
+  227 chords these two were the only wrong ones.
+- **The scenarios say at once that their session has ended.** `under-limit.tcl` hears the probe's `under ended` wherever it waits for the session: four
+  planted endings are red with that reason. With them, 98 faults are planted for the three scenarios, and all are red.
+
+## 2026-12-25 (corona, 22:00Z-22:50Z): the new userspace in a guest, without a bake
+
+Opus 5.6. The Mac had no room for a bake, and its bay was taken for hours. The Pi can run the new programs all the same: an older baked
+pool, a ramfs with every native program and joey of this tree, and this tree's kernel. What stays old there are the Pouch programs, so nothing of patch 0086 is
+shown. **The whole boot has passed since 22:34Z.**
+
+Each run went one step further than the one before and stopped at something that no host test could have shown:
+
+- **S29-524, the capacity probe** left its own account with a limit of one page, and the next program of the boot did not start.
+- **S29-525, the kernel** said `load failed` when there was no memory for a program. It names the memory now.
+- **A logout seemed to give nothing back**, because the check looked before anybody had reaped the session's orphans. Behind it is something real
+  (S29-526, open, on main too): a dead program keeps all its pages until its parent waits for it. Plan 9 gives them back at the exit.
+- **S29-527, the first `cat &` that read a terminal** did what votes 10 to 12 say, and `wait` answered 149. The probe waited for `TTIN-149`,
+  and ut had printed `TTIN- 149`: only `^` joins words. The log had only the leg's name; the watchdog now says at which step the probe waits, what the terminal
+  said last and which processes there are, and with that the cause took one run.
+- **S29-528, a shell inside a script** never had the terminal, for a script's commands had an input that had ended. aux had written that down on 12-24.
+  The first check of that leg had passed for a wrong reason: it wants to see the line twice, and what the outer shell shows of it was enough.
+  A script's commands get the script's input now, as in rc and sh. **That changes what the shell does and is not voted**; the design calls it proposed.
+- **S29-529, the first session of a scenario** did not start: the probe asked for `Stdio::Null`, which our library had always refused, for want of a
+  `/dev/null` that had long been there. It works now. The scripted guests had stood in for the probe, so 67 planted faults had not met it.
+- **S29-530, the session ends with status 1 and says nothing**, in an account of its own or not, wherever `login` has not started it. Open. Two
+  things that would have named the cause were silent: a native program that panicked, and the probe about how its program had ended. Both say it now.
+  A panic's text is said only where it is fixed in the source, since a message made of values can hold a passphrase.
+
+- **S29-531, open: the kernel's suite was red once**, after seven green boots of the same kernel: `account.one_page_has_one_owner`, "each has it at times".
+  One of two threads was refused in each of its 40000 tries. A holder that the Pi's host puts aside for some milliseconds would do that, and so
+  would a page that stays counted after it was given back. The test does not say which, so neither is the answer yet.
+
+The lesson is the one of S29-523 again: **a scripted guest shows that the scenario reads what I think the system says**. Whether the system says it takes a guest, and
+the first one should come as soon as there is any way to have one, not after the whole set is written.
+
+---
+
+## 2026-12-25 (corona, 21:40Z-21:58Z): two sessions side by side and a long run have a check, and two scenarios were deaf
+
+Opus 5.6. **Nothing here has run in a guest.** Section 20 of the memory design had two rows with nothing in them.
+
+- **The find first (S29-523): both pressure scenarios would have failed at their first line.** They narrow the session by lines
+  typed to `capacity-probe under`, which the console's shell runs. That shell gives an ordinary program an input that has
+  already ended (`exec_external`), so the probe heard nothing. I met it while looking for a way to talk to a program
+  in a login over a pipe, where the same holds. The probe is started as `ptyhost /bin/capacity-probe under ...` now.
+- **Why 67 planted faults had not shown it:** the scripted guests answered the lines themselves. They stood in for the shell and did
+  not have its rule. With the rule in them both scenarios went red at once, and are green with the cure. All their faults ran again.
+- **Two sessions can stand side by side after all**, though one display and one console make it look otherwise: joey's boot check
+  already holds four logins open over pipes, three users and one of them twice. It asks each for its account now, has two of them
+  take memory and set as much aside, and logs one out with the memory still held. Run on the host over mocked logins: 17 broken systems,
+  each said by its own message, and 12 faults in the check itself.
+- **A long run** is `ls-halcyon-footprint.exp`: 30 rounds of ordinary use after five that fill the caches, then two minutes of rest. The
+  first five counted rounds are held against the last five, so with 30 of them a loss of about 40 KiB a round is seen and a smaller one is not. Its bounds are
+  chosen. The first run gives the numbers to set them by.
+
+What two users share at the compositor stays untested: one seat shows one session.
+
+---
+
+## 2026-12-25 (corona, 21:33Z-21:36Z): the picture viewer gives its pixels back while it is hidden (S29-514, first half)
+
+Opus 5.6. **Not run in a guest.** Until now only a session's own terminals did; a `gallery` left on another workspace held three buffers of its
+pane's size, 22 MiB for a whole one at 1920x1080.
+
+- **What asks again after a refusal is libtapestry's now** (`relief.rs`, `offers.rs`, moved as they were), and `Window` puts it together for
+  any program with one window. `gallery` lost its own handling of sizes to it.
+- **A program on the session's account can end the session.** While writing the scenario's leg I had `gallery` take whatever room there was. The
+  kernel ends whoever touches the next page past the limit, and that is as likely the session. A `Window` leaves what a
+  session's tile leaves.
+- **Not the SDL programs.** One may write through a pointer to its pixels while it is hidden. That needs its own answer.
+
+`ls-halcyon-under-pressure` has a leg for it: the account counts the same with the picture's workspace hidden and shown, and the picture
+comes back under a limit with room for neither window of its workspace at first. Host: 959 tests, and 87 planted faults red, 8 of them new. Against the
+scripted guest: the four faults of the new leg red.
+
+---
+
+## 2026-12-25 (corona, 21:17Z-21:28Z): two of MM-4's production gates have a scenario, not a run
+
+Opus 5.6. **Nothing here has run in a guest.** `ls-halcyon-under-pressure.exp` is written for three things that nothing tested: the
+compositor's restart while its session has room for no tile, F10 while a tile waits for memory, and F10 with 24 MiB left in the
+whole machine, of which the check of the key takes 16. Its display is 1920x1080; the scenario beside it has 1280x800.
+
+- **What it shares with `ls-halcyon-relief` moved to `under-limit.tcl`**, so that scenario's faults all ran again.
+- **The probe can empty the machine.** `capacity-probe under` takes a line `free N`. It attaches blocks that are committed whole,
+  so where there is no memory left it is refused; touching reserved pages would have ended it, and the session with it.
+- **Two answers from the code that the run has to confirm.** The session drops every surface of the dead compositor before it asks the
+  new one for the first, so a restart should need no more room than there was. Corvus and Lictor are the system's own, whose
+  memory the pool counts and never refuses, so F10 should work to the end of the pool. If either is refused, that is a finding.
+
+Against a scripted guest: green for two healthy sessions that differ in the order of their lines, red for each of 37 faults (17 of the
+restart, 20 of the two F10 legs), and skipped on an image with the legacy profile.
+
+---
+
+## 2026-12-25 (corona, 20:57Z-21:14Z): MM-4's kernel gates on the Pi, a lock that a red test kept, and a session that ended too early
 
 Opus 5.6. The kernel half ran on the Pi (KVM, 4 CPUs). **The session half has not run in a guest.**
 
@@ -40,6 +602,12 @@ Opus 5.6. The kernel half ran on the Pi (KVM, 4 CPUs). **The session half has no
 
 The kernel suite with the moved assertions and the runner's new check: 3079 of 3079 on the Pi. Host: halcyond 633, libhalcyon
 266, libtapestry 48; the scenario's new step green in three orders and red for eight faults against a scripted session.
+
+Then once more, each boot to its end. A lock left held at the end of a test that passes: that test red by `LOCK-HELD(1)`, the other 3078
+green. The kernel without the constant with the same tests (corona/mm4-ceiling, 015902681): 3079 of 3079, and its four faults red in every test
+named for them: the constant put back in 3 tests, no bound in 5, each mapping asked for alone in 5, the system's own memory held to
+the budget in 1. My first plant of the lock was wrong (it kept the space's own lock, and the test waited for itself until the
+boot script's 200 seconds were over).
 
 ---
 
@@ -478,6 +1046,310 @@ Branch corona/accounts-on-b3k, d96437779. Opus 5.6. Three merges (129046247 main
 - **A correction:** 129046247 says 20 native host checks passed; 21 ran and passed.
 - **Owed:** the programs' use of vouchers on this tip in more than capacity-probe and tapestry-storage; the landing,
   which follows b3k-on-main and leda's (vote 230).
+
+## 2026-12-26 (aux): what the app gives away, what time it is after a pause, and waits of more than a day
+
+The Mac runner arc, station 6, on main 57f6eaf73. Opus 5.6. The operator's votes: M139, M140, M146.
+
+**What came out.** `tools/build.sh kernel --config people` makes the image that the Mac app gives away. A list says what may be in it: the system, Halcyon, the manual, DOSBox without games, and Go. A name without a line ends every build, so whoever adds a program is asked at once. The app carries the notices of all that is in the image. And the wall clock of a guest is right again after the machine stood still: the kernel compares it with the clock chip once a minute. And a wait that a program asks for lasts as long as it asked: a Linux futex wait was over after an hour, a poll and a select after 24.8 days.
+
+**Numbers.** 3,062 of 3,062 kernel tests, eight scenarios on the gate image (the longest, the owner's kept system, 773 s), 543 host tests of libutopia and 263 of libhalcyon. 170 files of the ramfs stay out of the image for people, and the guest is 253 MiB in the app. ls-people is the image as its owner uses it: the login starts Halcyon, Go builds a program that runs, DOSBox-X writes a file, the power button switches the machine off, and all of it is there after the next start. On the kernel from before, a guest's clock stays 65 s behind after a stop of 65 s; on this one it is right again after the next look. Planted faults: 29 for the clock, 30 for the long waits in the kernel, 23 for them in Pouch, 11 for its sleeps.
+
+**Wrong turns.**
+- The switches for Quake and for the Alpine containers did nothing. They were exported under names that no script reads, and the image that was configured without them had both. Nobody had looked into the image.
+- The list first said only what may be in. A tool that a build passes over would have left people without Go and nobody told. The first review asked for the other half, that what is `in` is there. The answer made a theme's file required that no setting for people brings, so no image for people could have been made. The second review found it by reading. The list, the settings and the build's conditions are asked of each other on the host now, in seconds and before a bake.
+- The thread that looks at the clock chip used the fixed address of the reference platform when the device tree names no chip. The boot had always read there once. A thread that reads and writes there every minute, on a machine where that address is memory, is another thing. It runs only for a chip that is named.
+- Stepping the clock was the small part. Pouch kept the deadline of a sleep on the wall clock, so a clock set back by an hour made a sleep of a second last an hour longer. That was so before this change, at every correction by a time server. Two older faults lay beside it: a sleep for ever returned at once, and a timed wait of more than an hour ended after one.
+- The long waits were three cuts of one kind, found one after another: Pouch's timed wait, then the futex call, then the poll core. The kernel's tests asked first whether a long call sleeps, which one that is cut to 24.8 days does too. They read the sleeper's deadline back now.
+- Pouch's patch for them was tested on the function that it changes. A second host test links the same file with stand-ins for the kernel, did not know the new call, and ended the image's build after three and a half minutes. After that all seventeen of Pouch's host tests ran on the patched library by themselves, before the next bake.
+- A scenario for the image of people was first written around lines that Halcyon prints only in the builds for tests. It could never have passed. The session tells a listener on the Mac what it has, by `nc`: its first run typed options of `curl` that the `curl` of this system does not have, which nobody had looked up.
+
+**What is not covered.** No wait of a whole hour or of 25 days was run; the tests read the deadline that the sleeper has. The sleep of a real Mac was not tried, only a stopped and a saved machine. Filling the disk of 64 GB to its end was not tried either: this Mac has no room for it. `tools/build.sh` is read by macOS's own bash in every build, and was never run in it.
+
+## 2026-12-25, from 18:29Z (leda): a limit on what is found is none on the looking
+
+Twenty-third run, on Opus 5.6, on the branch `long-loops`.
+
+**Audit round 32 (Opus on Opus, xhigh) found no fault in the merge with main's logout, and one in my own last cure.** 0 / 0 / 1 / 3.
+
+- F1 [P2]: round 31 had me cut the pieces of leaves by what is installed instead of by what is resident. The count of mappings went with it. A fork of 60,000 mappings with no leaf in them passed over all of them in one hold: 93 ms on the Mac, where it had been 59. My test for that case had gone red at the change, and I had corrected the test. A piece has 65,536 steps now beside its 256 leaves (679bdff21). The longest hold is 55.5 ms, the whole fork 182 ms for 90, because each piece walks the list from its head.
+- F2 [P3]: a sibling that unmaps in time could make a fork look again without end. Four looks, then it only waits.
+- F3 [P3]: roads no test took. F4 [P3]: seven sentences that were not true.
+
+**The reviewer's program is a host test of the tree** (f98848882, `tools/test-burrow-files.py`): files, the sessions they are of, and random calls inside each other, with the real `image.c` and `burrow.c`. It takes the one road the merge had to decide and no test did: the last mapping of an image goes, its session is over, and the call that finishes the unmap is another one, a fork's. Six planted faults, each stopped in its own words.
+
+**Six seeds had been too few.** I ran the older program over 40 while I was there. Seed 118 went red: "a pause after 123 leaves". The kernel was right. It had passed 251 mappings at 256 steps each, and eight of those send no leaves, which my harness did not see. It counts the steps itself now, and a piece may neither end before they are used up nor use more. One more planted fault for it.
+
+**What I nearly got wrong.** I took a sentence of my own dossier for untrue ("at every build") because a search for the script's name in `build.sh` found nothing. `build.sh` derives the list from the folder. The same rule refuses a build when a program there has no driver of its name, and mine had none.
+
+**Audit round 33 (Opus on Opus, xhigh): 0 / 0 / 1 / 3, and the P2 was older than the code it was asked about.** Rounds 31 and 32 had given the pass ahead of an unmap or a fork its limits. The one hold after it had none for what it reads: a program that keeps a single page in each of 32,766 GiB had the kernel read 512 entries for each, 63 to 90 ms with the space's lock held. My cure of round 32 had passed over tables with nothing in them, and one page a table undoes that. The cure is in the structure now (599cdba46): a bit in `struct page` for each cache line of a user page table that has a valid entry, and one search for all walks. The reviewer's own programs, old against new on the Mac: the longest hold of a fork 63 to 7.5 ms, of an unmap 77 to 8.9 ms, of an unmap of lent pages 26 to 5.3 ms. These times have no TLB invalidates in them.
+
+**The page-table code is run on the host for the first time** (`tools/test-user-tables.py`: the text cut out of `mmu.c`, random calls against a shadow, 22 planted faults). At its first run it found a mistake in the cure it was written for: the search went on past the end of its range, up to 500 entries for each mapping.
+
+**A test that had never tested its second half.** On the Pi each planted fault has to be caught by the test written for it. One was not: a mapping made where pages are leaving must not grow over them, and with that check removed `long_loops.beside_what_leaves` stayed green. The test forks first, a fork marks the parent's mappings copy-on-write, and such a mapping grows over nothing in any case. It is two tests now, and the second one shows that the same mapping does grow once nothing is leaving.
+
+**The first boot of the cure was red, and not by the cure.** `burrow_unref of corrupted BURROW`, in a test of 9P walks that has nothing to do with it. The fault was in a test of mine, 490 tests earlier: the judge makes a small thing and a large one and then ends both, and my two chains of images shared one array, so one image was dropped twice. Its last reference was the image cache's, and the cache went on naming freed memory. The test has two chains now (13cedb6cd). The kernel has a check that would have stopped at the drop itself (ff565c1c7): the cache marks the images it names, and a free that finds the mark is an extinction. The old form of the test is one of the planted faults.
+
+**Audit round 34 (Opus on Opus, xhigh): 0 / 0 / 0 / 3.** The cure held: every store of a user entry, the late wait, the tables kept past the hold beside siblings. What it found was mostly mine in the tests. A limit of 768 tables stood over a fixture that has 601, so it could not fail, and a planted fault on the Pi had said the same eight minutes before the report, by staying green. An unmap's kept tables waited behind the closing of files; they go first now (1bd662acf). Eight groups of sentences were not true, among them "one wait": it is one for all leaves and one for each table, 129 at most. My first cure of the limit failed the same way once more: I had written it as three times the kernel's constant, and the fault raises the constant. It is a number now (2cec84acb).
+
+**A crash that sixty seeds show and six do not.** The page-table program died at seed 109. The harness switches a page shortage on and an early return left it on, so the next space had no root. The kernel had no part in it.
+
+**On hardware for the first time.** With 32,768 mappings a fork is one hold of 68 ms on the Pi, and an unmap with 16,384 lent pages one of 27 ms. The figure I had written down for the fork, 7.8 ms, was for one large mapping. It is in the draft of the ARCH question, and the open entry stays open.
+
+**A cure for something already decided.** While I waited for the Mac I wrote a cure for an old entry of mine: a Loom ring outlives an exec, and its memory with it. `main` had found the same fault under another letter, the operator had answered it (vote 231: the ring's handle counts it), and I had written the alternative that was not chosen. I searched for it only after code, test and six documents. It is withdrawn; its test is kept for whoever builds the vote.
+
+**The landing turn of the follow-ups took five starts, and none of the five reds was in their kernel code.**
+- Two host legs ran into their limit of 600 s. A ThreadSanitizer that has a race to report starts `atos` on macOS, and `atos` hung, on a plain `sleep` too: developer mode is off and a question of the system stood open on the screen since about 18:05Z. The host set names LLVM's symbolizer now (e2fa5bcad).
+- The UBSan kernel of `main` did not link. A struct copy over 256 bytes in a test becomes a call of `memcpy`, and the kernel has none (e2fa5bcad).
+- Then it was too large: `main` and the follow-ups together were 128 KiB over the linker's floor under the 8 MiB mapping. The buffers of four test files are on the heap (67ba12166).
+- A planted fault of the magazine model went unseen. It needs a peer to free a page in a gap of a few instructions, and beside seven other drivers no peer ran there: with 24 copies at once, 12 runs of 48 saw nothing. My first cure held the gap open longer and still missed 3 of 48. Now one thread plays the scene for all CPUs, and it is the same every time (43c23e627).
+- "100 KiB are left" was what I had measured, and it was the wrong link. The build links the kernel twice, the second time with its own symbol table, 270 KiB of it. That link failed, lld took the first kernel away, and the script that does it warned and returned 0; the lane found no kernel to boot. The UBSan boots of this turn run the same sources with the whole table, linked without the early warning of 256 KiB; the limit of the window itself was kept (8104 of 8192 KiB). `main` and the follow-ups still cannot build that kernel with `tools/build.sh`. The cure is on `room-first`: the test files inline only what is marked `inline` (52d15e6db), which leaves 204 KiB under the warning with the table in, 332 with the buffers of four more test files moved to the heap (99892f6f9), and the script fails when its link does. My first cure was `-Os`; it does not link, for it calls `memcpy` and `memset`, and I had measured sizes without asking for missing symbols.
+
+**One red checker was no work of the merge it stood in.** `test-skip-verdict` had been green on two trees and was red on the third. `run-vm.sh` asked QEMU for its accelerators through a pipe into `grep -q`, which stops reading at its match; the writer then dies of SIGPIPE, and under `pipefail` an accelerator that is there reads as missing. One in 400 with the checker's stand-in. The stand-in pauses after its first word now, so the old launcher is red every time. It is on `room-first` too.
+
+**What was run.** On the Pi (KVM, one guest), whole boots: a91e4ebd4 3086 of 3086 kernel tests, `room-first` 3033, `one-stock` 3034, ff565c1c7 and 1bd662acf 3089, 2cec84acb 3089. On the Mac, for the follow-ups with `main` 188e9b169 and Stratum c3ca01e5: whole boots of 143e0b3f3, e2fa5bcad, 67ba12166 and 43c23e627, 3029 of 3029 each time; on 43c23e627 the host set (34 checkers, 314 legs), a planted fault that went red as it must, 50 boots without a red one (10 each at 1, 4 and 8 CPUs, and 10 each of the UBSan kernel at 4 and 8), and the three pictures of the console image. `room-first`, `one-stock` and `long-loops` have the follow-ups merged in since; those commits are compiled and not booted. TLC has the two models of `long-loops` as the explorer had counted them (`capacity.tla` and `payer.tla`, all thirteen configurations as claimed). Of its three host programs under AddressSanitizer two are green; the page-table one reads a space that its own scene has freed, in its own bookkeeping of lock holds, and is being cured on the branch.
+
+## 2026-12-25 (aux): the machine shuts down in order
+
+The Mac runner arc, station 6, on main 30b9caab7. Opus 5.6. The operator's votes: M12, M16, M124, M125, M131 to M135, M137.
+
+**What came out.** Quit in the Mac app pulled the plug, and a press of the power button did nothing. The button's driver carries a shutdown now: the sessions end, the homes are let go of, the file server saves and stops, the machine goes off. `imperium power` lets a person ask for it from a shell. If the disk does not take the save, the console and the app's sheet say why, and the next press tries again before it gives up. Two things came along because the first start of the app showed them: the services' log no longer stands between a person's words on a graphical console, and a recovery of an account saves nothing before the new phrase is written down.
+
+**Numbers.** The kernel's suite is 2989 of 2989. Planted faults, each refused: 61 in the kernel's part of the shutdown and 25 in the log's, 70 in the shutdown's library and the driver, 15 in corvus's recovery, 14 in `ptyfs`. In guests: `ls-power` (10 legs), `ls-power-session`, `ls-imperium` (9), `ls-corvus-kept` (8), `ls-nora-kept` (11), `ls-first-start` with the plug pulled at two moments, and nine scenarios of terminals. The lane with a planted fault was red. The Mac app: 192 tests, and `boot.sh` with a real guest.
+
+**Wrong turns.**
+- The first design started `fshalt` from the driver. The driver may start nothing (I-34), so the shutdown became a library that the driver runs itself. It is better for a second reason: the logic stands behind a trait, and 70 planted faults of it are caught on the host in seconds.
+- A wedged pool was to be known by the refusal that the server gives for one. It gives another error for the files' data, for ever, so no press would have ended the machine. The rule asks for no reason now: any failed save, one more try, off.
+- With the log off the screen the shutdown's own words went too, and then all of the log came back when a shutdown began. Who speaks decides, not when.
+- A run of the app's test was red in every leg that starts a guest. The kernel had been built without its symbol table, which joey's stack probe wants: the run's fault. The build of a kernel by hand makes the table now, and is red without it.
+- A review had asked that nora say in the log where a text is if its terminal is gone. The answer was written by the words of a comment in `ptyfs`, which said that such a write fails, and nobody ran it. It did not fail: the bytes went into a ring that nobody reads. `tag-tile`, new on main since, was the one red of the last round. `ptyfs` answers `EIO` now.
+- The selftest for that was weak in its turn: it looked for an answer where the answer before it still lay. The review found it by a server that never answers.
+- Two legs of the app's test compared pictures by a rule of the branch below. The right test passes, and refuses the same picture upside down, in other colours, without text, and one row lower.
+
+**What is not covered.** No scenario has a file server that hangs without an answer; the host's simulated machine has. The Mac app's sheet was looked at by a test and not by a person.
+
+## 2026-12-25 (aux): a pane's program gets its terminal
+
+The Mac runner arc, a defect that its reviews turned up, on main 61d743b26. Opus 5.6.
+
+**What came out.** A pane of Halcyon can name a program as its tag. The terminal's host started it without the shell, so it had no session and no foreground group: `^C` and the pane's size reached nobody, an editor got its keys by the line, and it was still there when the pane had been closed (OPEN-BUGS 12:37:27Z). The operator chose the shell for it (M136), as rio does with `rc -c`. The closed pane was the second half: its terminal waited for everybody who had it open, the compositor killed it after two seconds, and an editor lost its text (K2-6 of 2026-12-24T20:03:04Z). The terminal ends with its shell now, and that end is the hangup.
+
+**Numbers.** On guests, one run each: `tag-tile` PASS [103s], and red with the terminal of before, at the closed pane; `ls-gfx-session` PASS [150s]; `ls-halcyon-session-instrument` PASS [203s], and red with a header that names the shell; `ls-halcyon-manual` PASS [740s], all its legs; `pty-4`, `pts-probe`, `nora-tile` and `ls-7` PASS on the first form of the change. On the host, 16 planted faults out of 16 turn a test red. No kernel file is touched.
+
+**Wrong turns.**
+- I changed the spawn line and the way a pane ends, and looked for their readers each time with too narrow a search. Two scenarios waited for the old line (first review), a third called the new end a failure (second review), and four took the tour's line for a shell's. The question to ask is who reads what this program prints, over the whole tree.
+- The probe stopped `cat` and typed `fg` at the shell. The shell never got it: a stopped reader keeps its read, since nothing sends `tty:ttin`. That looked like a fault of `--run`.
+- The manual's scenario was red on the last run at a leg that has nothing to do with this: it waited for a tile that was there. Two lines that come in either order stood in two patterns, and the first pattern had thrown the other's line away. A search over all scenarios found one more loop of that form, whose comment said that it had only one.
+- `every pane is called ut` was mine too: the header took the first word of what is started, and that is the shell now. A session scenario reads the header's name since.
+
+**What is not covered.** The four scenarios of the paste and of the hidden tiles need an image with the interaction qualification, and did not run.
+
+## 2026-12-25, from 17:43Z (leda): main would not compile without its tests, and three tests of mine that counted wrong
+
+Twenty-second run, on Opus 5.6. `main` is in the follow-ups again (6a7cc5f99), and from there in the three branches that wait on them.
+
+**`main` did not compile as a normal image has it.** The logout cure (a68f0b24e) named `dev9p.dc` in `kernel/9p_attach.c`. `dev9p` is declared for other files only with the in-kernel tests on. I compiled the merge in both shapes and one was red; `main` alone was red in the same place. The cure is a constant that was there already (a09430c67). aux had it on `main` three minutes after I told the room, and their own bake for people had just stopped at the same line. `tools/check-production.sh --all` builds that shape. Nobody had run it for that landing.
+
+**Three reds at a first boot, none of them the kernel's.** `long-loops` had grown by the stake and by round 31's cures without a boot (3071 of 3074, Pi).
+
+- `long_loops.dying_unmap` wanted `-EIO` of a call that says -1 for each refusal. It asks the function below now, which names the reason.
+- `long_loops.many_mappings` and `.refused_by_a_sibling` still counted resident pages, after I had changed the pieces to count installed leaves. The second is the worse one: its sibling never came, and the fixture then wrote a count into the space that the space did not have. That printed an over-refund, which is what a real accounting fault would have printed.
+- The host program that runs `burrow.c` on the Mac had been green on that very change. It checks that a pause comes after 256 leaves; it does not know what a test in the guest expects.
+
+**The merge into `long-loops` had one thing to decide.** The stack of dead Burrows can carry a live one now: an image of a session nobody can open again, which the cache is asked to let go. `long-loops` had rebuilt everything around that stack. Both rules stand in `burrow_free_deferred`, and the cache offers the CPU after each image it lets go, up to 128 in one call.
+
+## 2026-12-25, from 16:43Z (leda): a red boot, and a number that nothing has to walk for
+
+Twenty-first run, on Opus 5.6. The code is on `long-loops` and, for one cure, on `leda-next`; this branch carries the journal alone.
+
+**e037c42aa booted red**, 3061 of 3067, and both causes were mine. The end of an address space gave the CPU away once after its last piece of records, so five controls ("a small one goes in one go") failed. And one test's own sum forgot the pages that index the memory. bb556a1ca cures both and is green on the Pi (16:53:37Z, 3067 of 3067, kernel 079f92fb). Sixteen planted faults ran, sixteen are red, from seventeen different kernels with the control's; among them `p_fork_tables_go`, which had booted green the time before.
+
+**main's b3l is in the follow-ups** (cdbd48a9b, dbbcfb982). They need a bake again.
+
+**The P1 of round 29 does not wait for the vote.** It is on `main`, and `long-loops` cannot land before the operator has read ARCH 25.4. So `leda-next` has the smallest cure that keeps what ARCH says (f1aecb991): the leaves still go, in one walk of the list. The reviewer judged it: nothing but one sentence, which told a host program's time as something a machine had done.
+
+**Audit round 30** (Opus 5.6, same family; 0 P0, 0 P1, 1 P2, 3 P3), cured in 1e71c1db8, not booted yet.
+
+- *F1, the P2, says that my cure of the P1 was half of one.* I had made the hand-over count the leaves instead of taking them out. The count still walked the page tables, with interrupts masked: 512 steps for a page in each GiB, 100 ms for a program that touches 64 TiB that thinly. The reviewer offered a better walk as the small step. I looked for the case it would not cover and found one at once, leaf tables that two mappings share. A walk in that place can always be made long, so there is none now. What a space has in one Burrow is one small record for all pieces of its mapping, and the hand-over reads a number from it.
+- *It took more out than it put in.* The record answers what the ring of a block's pieces answered (a day old, and on `main`), what a flag on each mapping said, and what the counting walk found. All three are gone.
+- *F2:* a long unmap sent its leaves ahead and then waited for others, and what a sibling touched during that wait was left for the one hold. The wait comes first now.
+- *F3:* four arms had no test that could fail. They have one each.
+
+**What the shadow test could not build.** With the record in, a planted fault that had always been found survived six seeds: the second long unmap that does not wait for the first. I counted: 1 seed of 40 found it, and none found an unmap that waits only once. A call that runs to its end inside another's pause can never be asleep between its hold and its end, which is the whole point of the rule. There is a sleeper now, and each of the 27 planted faults is stopped.
+
+**A placeholder and a date.** Two notes said that TLC had run on models it has not run on, one by an old date and one by a mark I meant to fill in. They say now what is true: the counts are my Python's.
+
+**Round 31** runs on 1e71c1db8.
+
+## 2026-12-25, from 16:22Z (leda): what leaves must be counted by somebody, and a fault that booted green
+
+Twentieth run, on Opus 5.6. The code is on `long-loops`, this branch carries the journal alone.
+
+**The first boot of 26a565b96 is green** (Pi, 16:26:31Z, 3057 of 3057, kernel cedcbf4c). Of its planted faults twelve ran before I ended the run, because the audit had changed the code: eleven red, one green.
+
+**The green one was my test.** `p_fork_tables_go` lets a fork give the parent's tables back, and `long_loops.fork_pieces` was to notice. In that test a sibling writes to a page at the first pause, and that write kept a leaf in the very table that should have emptied. The test now forks once with nobody beside. Reading it had not shown me this, the boot did.
+
+**Audit round 29** (Opus 5.6, same family; 0 P0, 1 P1, 1 P2, 5 P3), cured in e037c42aa, not booted yet. The rebuilt unmap itself held.
+
+- *F1, the P1, is older than the branch and on `main`.* A page fault that makes a space the payer of shared memory looked for each of the space's mappings from the head of the list, with interrupts masked. The reviewer's program, an unprivileged one, kept a CPU for 5.3 s that way. The one-line cure was to walk once. I took the other half too: the leaves need not go at all. They are counted and refunded where they are, and each leaf table already knows its number.
+- *F2 is mine.* A mapping that leaves is out of the list and out of the count, so every thread in an unmap could hold 65,280 of them, counted nowhere. The reviewer proposed to count them; then a sibling's `mmap` at the cap would be refused for memory on its way out. Instead a long unmap finishes what others left before it takes its own, in the same hold. One call at a time has more than a piece to give back.
+- *F3 came from helping.* A fork that finishes another call's unmap also frees its dead memory, and the owner could return before that. The charge now goes back in the hold that ends the memory. The free may still be under way, and the header says so.
+- I had found one thing the round did not: the fork's wait never asked whether its thread was to die (9027a837f).
+
+**The shadow test grew** by shared anonymous memory, its payer, the hand-over and guards, after the reviewer's own extension: 22 planted faults red, 60 sanitized random runs clean. Two of the new faults first survived, because no generator let a sharer outlive the payer with leaves in hand; it is a call of its own now.
+
+**Two numbers I got wrong and corrected.** I told the queue that 16 faults had run and 15 were red; it was 12 and 11. I had not counted.
+
+**The operator's vote grows by a sentence.** ARCH 25.4 says that the adoption "uninstalls" the leaves. The draft beside the ARCH 6.5 one has both, and what follows if it is refused.
+
+**Round 30** runs on these cures.
+
+## 2026-12-25, from 15:58Z (leda): the rebuilt unmap boots, and every address has a shadow
+
+Nineteenth run, on Opus 5.6. The code is on `long-loops`, this branch carries the journal alone.
+
+**The first boot.** The unmap as it was rebuilt after round 28 (fbcb310e1) booted whole on the Pi at 16:02Z, 3055 of 3055, at its first try. Its planted faults wait: corona needed the Pi for a short run and stood first in the queue, which I had passed over when I renewed.
+
+**New on the branch, not booted yet.** A fork takes its parent's leaves out ahead of its one hold and keeps the tables (f21d7d12a): 11 of the 17.6 ms for 256 MiB were those leaves. The close of a Proc that dies with interrupts masked has its test. `specs/capacity.tla` knows what is leaving (53e68dbc3): three actions, wider `NoOrphan`, `LiveIsMapped` and `NoAlias`, and a fifth cfg. The dossiers describe the unmap as it is.
+
+**A shadow of every address.** The reviewer of round 28 had written a small program that runs the real `vma.c` and `burrow.c` on the Mac. It is a host test of the tree now (`tools/test-burrow-ranges.py`): random calls, more of them at every pause, and after each one every address, leaf, page and charge is compared with what it should be. 120 runs under the sanitizers are clean and 17 planted faults are red. It also measures: with nobody else about, no hold of the space's lock takes more than 256 leaves or 256 pages.
+
+**The wrong turns.**
+- TLC needs a turn on a machine that is taken, so I wrote the model's actions a second time as a few lines of Python. It broke `NoAlias` in the clean model at once: the model has one name for all windows, and mapped it again while an earlier window was leaving. The kernel makes a new Burrow each time, so the model got a guard and a sentence that says so. With the new actions off, the Python gives the old pins, 625 and 5785. TLC itself is still owed.
+- The first draft of the model's dossier said that TLC had confirmed the counts. It had not run. The sentence went before the commit.
+- A commit message says that the image cache's dossier never named an attach under the lock. It did; the next commit corrects both (9361c4e89).
+- The new test cleared only the first word of a page that must be zero. The sanitizer saw it; without one the test was green.
+
+**Open.** 30 planted faults and the boot of the branch's tip; TLC; audit round 29, which is running; the sentence of ARCH 6.5 for the operator. The follow-ups still wait for the Mac.
+
+---
+
+## 2026-12-25, from 15:28Z (leda): a refused call changes nothing, and the audit that said so
+
+Eighteenth run, on Opus 5.6. The code is on `long-loops` (fbcb310e1), this branch carries the journal alone.
+
+**What the audit found.** Round 28 (Opus 5.6, same family; 0 P0, 0 P1, 3 P2, 4 P3) ran the real `vma.c` and `burrow.c` on the Mac with a sibling's calls at every pause. No page was lost or refunded twice. But an unmap in pieces could be refused after its first piece, by what a sibling had mapped meanwhile or at the cap of mappings, and a `MAP_FIXED` refused that way had already dropped 800 of 1000 pages. ARCH 6.5 says that a refused call changes nothing. A release in pieces walked the list of mappings from its head once for each mapping: 66 ms in one hold for 65,536 of them, worse than what the change set out to cure. And the free of many small Burrows never offered the CPU, for each of them counted its pages alone.
+
+**What the unmap is now.** One hold again, however long the range is. The leaves go ahead in pieces, which nobody can see. In the hold 256 pages are released, and a mapping past that leaves the space's list as it is, with its pages, its charge and its hold on the Burrow; the call gives them back in pieces after the hold. A fork finishes what is leaving before it copies. The way through was to list what a later piece can be refused for: a reserved slot and struct answer two of the three, and the third (a sibling's shared mapping across the end) has no answer while the range goes in parts.
+
+**The wrong turns.**
+- The previous entry says that a piece can be a whole unmap of its own part. That was true, and not enough: I had shown it for the caller's own range and not for what a sibling puts there.
+- I first thought of moving the old mappings to addresses no program can reach. The merge of neighbours needs every mapping of a Burrow at one bias, so the moved ones would have ended it for good. In no list at all they need no address.
+- The measuring run was to start by itself after the planted faults and did not: its guard looked for the green boot in a log that never has that line.
+
+**What was run, on the Pi.** The unmap in pieces (95cd38831): 3044 of 3044, and its 19 planted faults red, each by its own test. `SYS_JIT_DESTROY` in pieces, inside the measuring kernel: 3050 of 3050. For 256 MiB: the unmap 39 ms with 281 microseconds as its longest piece, a change of permission 11.7 ms in one hold, a fork's copy 17.6 ms, of which 11 are the parent's own leaves. The change of permission goes in pieces since then (230b1fbd9).
+
+**Open.** The first boot of the unmap as it is now, and 23 planted faults; the capacity model and the dossiers; one sentence of ARCH 6.5 that the operator has to approve; round 29 on the cures. The follow-ups still wait for the Mac.
+
+---
+
+## 2026-12-25, from 13:10Z (leda): a long call gives the CPU away, and the lock too
+
+Seventeenth run, on Opus 5.6. The code is on `long-loops` (over `one-stock`), this branch carries the journal alone.
+
+**What was wrong.** A system call is not preempted (ARCH 8.12), so a loop whose length a program chooses kept its CPU for all of it. Several held the address space's lock as well, and then every page fault of the process waited too. Two entries in the bug list named the loops from reading; nobody had measured them. For 256 MiB on the Pi: attach 643 ms, decommit 45 ms, unmap 32 ms, the last free 27 ms, exit 27 ms, a fork's copy of the space 19 ms.
+
+**What they do now.** Every 256 pages a loop takes the switch that a tick asked for, and a call can end there when its thread is to die (`sched_loop_pause`). The attach makes its memory without the lock. A decommit and an unmap go in pieces with the lock free in between. A free cannot stop half way and does not know its caller, so it offers the CPU where a syscall body may give it, and goes on where a lock is held (`sched_loop_offer`). The Loom chain walk goes on from the entry it sent and no longer starts from the head for each one.
+
+**The wrong turns.**
+- I built a yield beside one that was there (`sched_yield_if_asked`), because I had searched for a name and not in the dossier.
+- The first form of the long unmap released the pages in pieces and then unmapped the range. It compiled, and its commit said plainly that a sibling could read zeroes from memory that was going away. Asking what the operator would have to approve about that showed that nothing had to be approved: a piece can be a whole unmap of its own part. Only `MAP_FIXED` keeps the first form, since it may not leave a hole.
+- Two planted faults had not been compiled and did not build on the Pi. The run reports them as not run; its end line still said 0.
+- A test may start its other thread too early: the loop that prepares the memory gives the CPU away as well, and the test then shows a yield that is not the one it is about.
+
+**Found on the way.**
+- The follow-ups' first bake stopped at Stratum's host tools: my `build/` is a copy of another worktree's, and CMake refuses a cache made in another place the first time the tools are rebuilt, which was three days after the copy. The script drops such a directory now (branch `copied-build-dir`, 64 cases, three of them red without the change). The room is told.
+- Two more loops of a length the program chooses, at the end of an address space: up to 65,536 mappings dropped in one hold, and one page table for each 2 MiB touched. Neither was in the bug list.
+
+**What was run.** The follow-ups at eb8ba5a93: ci bake, the whole boot (3016 of 3016), the host set (34 checkers, 314 legs), one planted fault red by its own test with a green control. `long-loops` on the Pi: whole boots of its first two versions (3033 of 3033 each) and twelve planted faults, each red by its own test. The first boot of the pieces was 3041 of 3042: a test of mine expected a block of 100 pages to be billed as 100, and it is billed as the 128 the allocator takes.
+
+**Open.** The follow-ups' 50 SMP boots and three pictures, then their landing. For `long-loops`: the boot after that correction, its planted faults, the second measurement, audit round 28. A fork's copy of the space and the end of a code region stay in one hold.
+
+---
+
+## 2026-12-25, from 11:08Z (leda): each CPU's stock holds single pages alone
+
+Sixteenth run, on Opus 5.6. The work is on `one-stock` (over `room-first`), this branch carries the journal alone. The operator's vote: the per-CPU stock of 2 MiB blocks goes, the single pages stay.
+
+**The change is small** (5a991da38 scripture, b556f59be code): one magazine for each CPU, order 0. A larger block comes from the buddy and is back there when it is freed. The last try before a refusal stays, since one parked page keeps the block around it from merging.
+
+**The tests were harder than the code, and were wrong four times.**
+- The test for the last try had used the parked halves of a 4 MiB block and lost its premise. Its first new form freed 1024 single pages: any thread that took one meanwhile and kept it would have turned it red. Found by reading.
+- Three tries were to cure that (f92082714), and the commit said they did. The audit (round 27: 0 P0, 0 P1, 0 P2, 6 P3) showed that they did not: the count of free pages at the end lay outside the tries. Its harness ran the real allocator on the host with a peer that takes one page at each possible moment: 969 of 972 red.
+- The new test, that a big block is never parked, looked at 2 MiB alone. A stock for any other order went unseen.
+- The cure of these two (9e1734d31) opened a hole of its own. A planted fault that takes eight blocks for one had been red and turned green: the first try filled the stock, and the second then saw one block go for one asked. Only running all the faults again, after a change to the tests alone, showed it. Each try starts with the stocks empty now (eb251fbdc).
+
+**The host model** of the magazines built the source from before the lock with today's header, which no longer fits it; it takes both from one commit now. The audit found that it left out any function it did not know, without a word. It refuses such a source, and it has a leg for a last try that empties its own CPU's stock alone.
+
+**An older fault came out with it** (1ea39d3e3): a small allocation dropped its caller's word that it can do without, so it could send the page allocator round all CPUs under a cache's lock. It cost speed alone. No test can see it, since a slab is one page and the difference shows only with the buddy empty.
+
+**What was run.** The whole boot on the Pi, 3025 of 3025, at eb251fbdc; six planted faults, each red by its own test; the host model with ten legs under ThreadSanitizer, two clean and eight red.
+
+**Merged meanwhile:** the socket branch at 20da3b33f and main at 009551e66 into the follow-ups (`leda-next` 52f71647f), nothing of the kernel among it. Main reports the operator's answer to vote 230, so the socket branch lands next and the follow-ups after it.
+
+**Open.** The follow-ups' own bake, boot and 50 SMP boots, once the socket branch is on main; `room-first` and `one-stock` behind them.
+
+---
+## 2026-12-25, from 04:55Z (leda): a 9P request waits for room before it is built
+
+Fifteenth run, on Opus 5.6. The work is on `room-first` (59b3ced21, over `leda-next` 7e7f3f2c9), not booted and not finished; this branch carries the journal alone. B-4's kernel follow-ups still wait for the operator's answer to main's vote 230.
+
+**A planned change was dropped after reading what it needed.** The socket branch lets `poll()` take 1024 entries, and WebKit's run loop was to go from 63 monitors to 1023. But the kernel keeps only 64 entries without asking for memory, a longer call may answer `ENOMEM`, and the loop does not look at the answer: it would spin and call nobody. No loop has more than two monitors, since each connection has a queue of its own. The limit stays. Its comment says why, and `tools/check-webkit-numbers.py` now compares it with the 64 (7e7f3f2c9).
+
+**The model that never passed was wrong twice, and the design once less than feared.** `send_room.tla` had failed on 2026-12-24 for the variant that must hold. The replies were a set, from which a reader could take others' for ever, and the senders never stopped, which starves a large frame in any design without a queue. With replies in order and senders that stop, all seven configurations say what they must, with one send each (about 6,600 to 7,200 states where the property is checked to the end) and with two (106,558 states for the design). The bound is kept as a configuration that has to fail. The space was also at least four times as large (434,000 states and still growing after a minute on the Mac) until two variables were cleared when nobody reads them any more.
+
+**The change is smaller than the draft, and takes more away.** The draft wanted an async submit, a clunk that may not wait and a dying thread's Tflush to ask for room too. They already build, push and take back in one hold of the lock, which is the rule. What goes is what a sync request needed because its frame could be built and unsent: the copy, the take-back, the resend loop of an unlock, an error number of its own (`P9_E_UNSENT`), and the closer's bounded resend. In the kernel without its tests, 811 lines out and 389 in.
+
+**Main was asked before the code** and has nothing planned there. It gave three points: whether a server could take a waiting client for one that does not read (it cannot: who waits for room reads every reply that comes), an error that must go instead of staying unreachable (gone), and whether a note ends the wait (it does not, as until now; ARCH 21.13 part 3 says so).
+
+**Reading the tests found a write that would wait for ever** (from 05:15Z; f229ea9ae). The wait asks for up to 105 bytes more than the frame takes, and the bound on that was the buffer in which frames are built, 32 KiB. A pipe mount's message size is 4096 bytes, which is the whole pipe, and a pipe answered no to anything longer than itself. So a write of more than 3968 bytes over such a mount asked for room that no pipe has. No model could show it: `send_room.tla` takes for granted that a frame fits an empty ring, and the text of ARCH 21.13 said the same of the wrong number. Requests are now bounded by the session's message size, when they ask and when they are built, and a pipe says yes to a frame it can never hold, whose write then fails at once.
+
+**What the tests show changed with the rule.** A server that guesses the tag of a request it has not seen used to end the session, because the tag was held by a frame still to go out. Nobody holds it now, so the reply answers nobody and the session goes on; three tests say so under new names. A test for "a sender pushes before a stop parks it" lost its subject, since a stopped sender holds nothing, and is gone. The hook in the send path that let a test drain the ring between two looks is gone too: the test gives the client a transport whose first look misses the room. New are six tests of what a waiting sender holds and seventeen planted faults (4e9eb1e5f), all of which compile and none of which has run.
+
+**The first boots found faults of the tests, not of the send path** (05:28Z to 05:41Z). Boot one stopped at the new assertion that no frame is longer than what its request asked room for. The assertion was wrong: while a walk waits for a fid slot, the closes it sends meanwhile overwrote the size it is checked against (bb55cc207). Boot two ran the whole kernel suite, 2995 of 3004, and the nine had four causes (b8c3d7265):
+
+- A test server that refuses every frame still answered that there was room, so the client took it for a stranger in the ring and ended the session, as it should. Six tests.
+- The test that a waiting sender keeps no copy of a 128 KiB frame had frames of 8 KiB, since the canonical test server answers a message size of 8192 to everybody. Its check of the free memory could not have failed. A line beside it, on how much was written, is what went red.
+- A test killed a process once and expected its exit's close to end. The first death never reaches an exit's close; a kill that finds the process ending does (ARCH 7.9.1 part B).
+- The Pi's image had a `pipe-probe` older than the table of 16,384 descriptors.
+
+Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, for the last reason again: a kernel of today on programs of yesterday. So the kernel suite is green and the rest of the boot is owed, on an image baked from this branch.
+
+**The documents follow in one pass** (79efed2d7): nine dossiers, two invariants, four spec notes and a new one for the model with its checker, and the two rows of the audit triggers, which now say which of their older addenda are history.
+
+**Open:** the planted faults run on the Pi, judged by the kernel suite; audit round 25 reads a frozen checkout of 79efed2d7. Then an image of the branch, a whole boot, and the operator's word on ARCH 21.13. Nothing of it goes to `main` before that.
+
+**The review found no defect of the change, and seven small things around it** (round 25, Opus 5.6 as reviewer and implementer; 0 P0, 0 P1, 0 P2, 7 P3; from 05:43Z). Two of them are older than the change and are one: a waiter that has taken the reader's role slept on less than a waiter parked behind a reader. It read a reply to its end once one byte of it was there, and nothing woke it when its room came meanwhile; and a slot that another thread gave back without a reply did not reach it at all. My own reading of the same diff had passed both places: I had asked whether each wake is delivered, and not whether each waiter listens for all of them. ARCH 21.13 promises exactly this, in the text the operator is to approve, so the code changes and not the text (64cf3ad00, WIP: compiled, four new tests, not booted yet). The waiting reader now takes only the bytes that are there, and sleeps on everything that wakes a parked one. The model could not show it, because its replies arrive whole.
+
+**A number that carried an argument was wrong for one of two transports.** The text accepts that small frames can keep a large one out, since about a thousand of them would have to be in flight. On a pipe mount the message size is the whole pipe, so one is enough. The behaviour is as it was before; the text will say so.
+
+**Six of the seventeen planted faults ran on the old code before I stopped the run:** all six red, four by the test I had named and two by other tests of the same property, because the boot hangs before it reaches the named one. The run was stopped because the review had changed the code under test, and another agent waited for the Pi with a job of fifteen minutes.
+
+**The cure of a waiter that heard too little made it hear too much** (audit round 26, on the cure of round 25; 0 P0, 0 P1, 0 P2, 3 P3; from 06:19Z). The waiting reader had been put on the senders' list so that a slot given back would reach it. It then woke at every signal on that list, also when all it lacked was room, which no signal brings. For each file that another program opened or closed it gave up its role, woke every waiting sender once more and took the role back. It hung nothing, so no test and no model could show it; the reviewer counted the wakes. It now listens for what can bring what it lacks, all of that and nothing more (9531f0231), with a test that counts the signals.
+
+**The model learned what the first review said it could not show:** a reply that comes in two parts, a call that a note interrupts, and something another thread gives back without a reply. Each has a configuration that must hold and one that must hang; in the three that hang, the trace ends as its description says, with an empty ring and a reader that sleeps on.
+
+**A limit of my own threw away fifty minutes of the Pi** (06:34Z to 07:25Z). The checker now runs its configurations side by side, and prints its verdicts after the last. Two of the fourteen were three times the size of the others, my own limit of 3000 s ended the script during the final check of the last one, and it printed nothing. Thirteen were done and as they must be; their logs were in a temporary directory that the end of the script had not reached. Another agent had asked for the machine after 06:35Z and waited fifty minutes for it. I had looked at the pace once, worked out that the rest would take half an hour, and not looked again. The two now run with one send for each thread. The checker's verdicts were tested on the Mac by giving it a `java` that repeats the kept logs, which takes a second.
+
+**The suite is green with the cures of both reviews** (07:48Z): 3009 of 3009 on the Pi at 9531f0231, the first boot of the test that counts the signals and of a corrected test about file slots. The boot stops after the suite as before, on programs of yesterday. The host fixture's 17 mutants all fail as they must on the changed client, and the 23 planted faults are running.
+
+**Main moved, and is merged** (44056536c, a copied system gets its owner): into `leda-next` (d5e4f6d2a) and from there into `room-first` (a7d6f1a48). It changes no kernel file, so the run on the Pi stands for the merged tree.
+
+**A checker of mine had been saying "0 red" without listening** (07:50Z). A wrapper runs the 14 static checkers of the build side by side. It handed their command lines to `xargs`, which takes the quotes away, so for ten of them the wrapper judged a python that was given nothing to do, and the real checker ran after it, uncounted. This time a FAIL stood in the text above the "0 red": a test on `room-first` kept its thread slot inside a function, which `check-test-dying-slots.py` refuses. The storage was right, and the image would not have been built. The wrapper is cured and was seen red on that file before the file was (66406feb0). With its verdicts back, both branches pass all 14. What landed before went through the build itself, which runs the same checkers.
+
+**The whole boot is green** (08:11Z to 08:24Z, `room-first` 66406feb0 with main 44056536c): the first image of the branch, 3009 of 3009, every probe after the suite, and beside it the host set, 34 checkers and 314 legs. The image is on the Pi, so its boots go past the suite again.
+
+**Main moved once more, and one line of the merge was wrong without a conflict** (99259bcb0). Main now records ENOMEM where a walk asks for memory; `leda-next` had the same line in the same function, found on its own. Main's test counts what a thread allocates and frees, in `kmalloc` and in `kfree`. The follow-ups have a second allocator, `kmalloc_user`, whose pages `kfree` takes back, and git put the two together without a word: every union walk would have freed one more than it took. It counts now, and can be refused (b83d9a56a, and 850c21899 for `room-first`).
+
+**A replayed resolution, which corona found.** All worktrees share git's memory of resolved conflicts, and git filled a paragraph on one branch with the text of another, without a marker. Mine were compared with merges made without that memory: nothing had come in unread. The paragraph itself said too little on `leda-next`: a thread whose request finds the connection full keeps a copy of it there, up to 128 KiB (ea2dda60f).
+
+**The 23 planted faults: 20 red by the test named for them, one by other tests of the same rule, one green by design, and one that showed a blind test** (07:50Z to 08:44Z). A copy of the waiting request was planted, and 3009 of 3009 stayed green. The test read the free memory once the sender waited, when the copy was already made, and again later, so both readings had it. The sender takes the first reading itself now, before it calls in (af633d719). The same test had been blind earlier that day for another reason, frames that were too short.
+
+**The merge with main boots whole on the Pi** (08:55Z, `room-first` af633d719, main 99259bcb0): 3012 of 3012 and all that follows. `check-decls.py` agrees over 283 files. Then 48 faults, an hour: the copy is seen now, and of 47 older ones 46 are red by their own test and one (`r_left_registered`) by five earlier tests of the same rule, after which the boot dies, as its description says. A boot that hangs in the suite is now ended after two silent minutes instead of at its limit of 400 s.
+
+**Main twice more, and both branches boot whole on it** (09:49Z to 10:05Z). Main went to a62fe9f91 with netd's cures and the kernel's half of switching off. A trial merge gave twenty conflicts, most in netd; main had resolved those already on the socket branch, so that branch went in first (7da5c996a) and main after it (3c9d4b6e6), with one generated view in conflict. The numbers handed out meanwhile (capability bit 15, process flag 27) were free here. On the Pi: `leda-next` before that merge 3004 of 3004 (ea2dda60f), `room-first` after it 3024 of 3024 (2c932f70e), every probe after the suite green in both. The programs on the Pi are of this morning's image, older than main's new ones, and `leda-next` itself has not booted since the last merge.
+
+**The operator decided three things** (11:03Z). The text of ARCH 21.13 is approved, so `room-first` waits for nothing but its turn behind the follow-ups. The page allocator's stock of 2 MiB blocks for each CPU goes, and the single pages stay (ARCH 6.3). And two bugs of WebKit's own are written up as a draft for them to read and send; nothing was sent. For the draft both were read again in WebKit's main of today, where they still are. That gave one thing the notes did not have: on Apple's systems the lock that is taken twice is of a kind that ends the process instead of hanging it.
 
 ---
 
@@ -1152,6 +2024,77 @@ Third in the queue for the Mac, so everything here is outside the tree (`work/no
   (4.2 million comparisons, 42 of 42 planted faults red), four checkers. **Nothing of MM-2 is
   built whole or booted**; the model lacks the new step; dossiers and the audit are owed.
 
+## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
+
+Fourteenth run, on Opus 5.6, branch thylacine-leda, 0d9ba435c to the commit that adds this entry.
+
+**Round 15's fixes boot.** The first boot was 2908 of 2910, and both failures were in the tests. One left its replies staged, expected a refusal, and got its request sent: since round 15 a submit without room first reads what is waiting. The other had never booted. It fills the user pool and expects a closer to wait for memory, and the closer did not wait. Printing four numbers settled it: two pages were free where there should have been none. A thread of a user's process has its kernel stack on the pool's account, the test's own dying thread was that thread, and it was gone before the closer asked. It now stays until the closer has asked (0 pages free, one waiter). 2910 of 2910 on the Pi, b398d54a3.
+
+**A tool that a syntax check cannot check.** The 9P client's host fixture copies functions out of `9p_client.c` by name. Round 15 made one of them call two more, every file compiled, and the fixture no longer linked. The Pi's run found it in its first ten seconds; on the Mac it would have cost the slot. The fixtures now run on the Pi for every change of that file.
+
+**WebKit's two patches were written on 2026-12-22, before the kernel's last eight review rounds,** so each was read again against the kernel and the libc that landed: call numbers, rights, both records, the flags, "do not wait" as a property of each descriptor, the errors of offer and claim, a map longer than the memory, `poll` with a negative descriptor, a write to a closed end. All of it agrees. Three things around them did not. The patches carried a real address in their `From:` line where the port's others carry a placeholder. The B-4 row of `docs/browser-status.md` said that Pouch passes files with `SCM_RIGHTS`, which vote 20 left out. And the design's table of hostile peers says that the chrome keeps an allowance for each tab, which nothing does: files a process has claimed count against it, so one hostile tab can fill the main process's allowance, and patch 0008 then ends the connections of the others, because a claim that fails ends its connection.
+
+**Audit round 16 read both patches (Opus on Opus, static: 0 P0, 4 P1, 2 P2, 5 P3), and half of its findings had one cause.** A body over 32 KiB went in shared memory, as in WebKit's Unix port. Here that counts against the sender until the other side takes it, so a tab that takes nothing used up what the network process may hold for all the others. My own cure for the receiving side would have left that standing. Bodies now go in parts through the connection's queue, which already makes a sender wait, and the cure for want of room, the size of a claim and the uncounted copy went with it. The rest: the trusted side reads ahead only so far, closing ends after ten seconds, and what nobody will receive is dropped on invalidation. One finding is upstream's own: a message with a flag that its name may not have made the receiver take a lock it held, which hangs the browser's main thread. The Linux stand-in for the kernel had modelled no limit at all, so none of this could have turned a test red.
+
+**Audit round 17 read that rewrite (Opus on Opus, static: 0 P0, 2 P1, 6 P2, 7 P3), and its limit did not hold.** It was asked when a message began and not when its files were claimed, so four messages of 254 files still filled the handle table. One connection could use up the share of all the others. And a thread that waited for a reply could be held up by the limit itself, for ever, between honest processes. The three have one cause: the browser took a tab's files when they arrived, and so paid for them while they waited. Now the side that made the connection claims a message's files when one of its threads receives the message. Until then they are the sender's, and there is no shared room to use up. The other side still claims at once, because what the browser sends must not go on counting against the browser.
+
+**Two answers of the first plan did not survive being written down.** An unfinished message was to end after ten seconds without progress. A sender that is merely slow passes that for ever, so the timer bounded nothing. All bodies that nobody has received are now counted together, and past 256 MiB the connection that has the most of them ends. And the browser was to send a little more than it accepts, so that what a tab sent could be passed on with something added. That works for one hop and fails at the second, where the network process is the one that is trusted less. A message that is too large is now refused at the call, where the sender sees it, and no connection ends for it. Another defect of upstream turned up on the way: a peer can crash a process that has sent it a synchronous message, with a message whose handler invalidates the connection and the reply right behind it.
+
+**The first run was reported better than it was.** 244 tests passed on the Pi, and I gave that as 244 of 248. It was 244 of 255: one test aborted its process, and the six behind it in that process never ran. A count of the tests that finished cannot show that. The abort was the test's own fault, but one of the failures was real: a closing connection threw away what still came at full speed, so a hostile tab could keep a thread busy for ten seconds. My cure broke the rule next to it. After a shortage on an empty queue a live connection never read again, so an old shortage was still counted twelve seconds later and ended the connection. The test for exactly that was red in the next run.
+
+**ASan cannot run on thyla-pi, whose kernel has 39-bit addresses.** WebKit's tests now run in a small guest on the Mac: Debian's kernel and one static program as init. The whole set takes 20 s plain, 32 s under ASan and UBSan and 58 s under TSan, and the guest starts in a second. All 256 tests pass in all three. UBSan reported one habit of WTF, copying nothing from an empty vector's null pointer, and TSan a few of WebKit's own tests; each is exempted by name, with the reason. As a control, a use of freed memory planted in the receiving path is reported there.
+
+**The planted faults said more about the tests than about the code.** In their first full run 87 of 102 were caught. The other fifteen were each a test that did not hold the state it was about. It asked before the sending had begun. It let the main loop clear away what it was looking for. It sent exactly as many messages as the broken code could still deliver. It announced as much memory as the limit, so that the connection ended for another reason. Two pairs of names were swapped. Two survivors changed the code: a check that the cure of round 17 had made pointless is gone, and a clock that was set back in two places is now set back in one, where a test can see it. The second run was stopped after 80 of 101, when I had to give the Mac back: 77 were caught, and the tests of the other three are mended.
+
+**The kernel's faults gave the same lesson.** Of 90 on the Pi, 87 were caught, two survived and one did not compile. On the Mac, three of the last six survived, each past a test that I had written or approved for it. An end of a hypha is shut with its last handle, whoever still refers to it, so asking the other end says nothing about a reference that is kept; the test now asks whether the hypha was freed. A killed reader that spins for up to 100 ms ends all the same; the test now counts how often it looks. All six are red. The follow-ups themselves are green on the Mac: 2944 of 2944 in a full boot, the host gate (269 legs), and the models of the magazines, of the Loom threads and of the 9P client under the sanitizers. My own tool nearly hid this: four of the six names stood behind a switch that I had not set, and it checked the other two and said that all was well.
+
+**Audit round 18 found seven P2 in the cure of round 17, and my own second reading beside it had found none.** The limit held, which round 17 had asked for. What was wrong lay between the parts, each of which I had read and found right. A message waited for room in three places, each with a clock and an order of its own: on the queue that reads the connection, on the thread that has a run loop, and on a thread that sleeps. A tab could wait for ever for a reply behind its own files. The end of a connection could overtake messages that had just found room. A synchronous message put the browser's main thread to sleep for a second. And the limit over all connections ended whoever had the most, so two hostile tabs could choose an honest victim. One finding was in code that all of WebKit's ports share: messages of another connection that were given up let a reply overtake what came before it.
+
+I did not mend the seven one by one. There is one place now that waits for room, the thread that receives the message, and the queue always reads on. My first version of the new limit was wrong as well. The oldest unfinished message was always read on, so with enough connections the sum had no bound; writing the test for it showed that. The new version gets a round of its own.
+
+**Before that round I read the new waiting once more, only for what lies between its parts, and it had two defects.** A synchronous message overtook an ordinary one that waited for room, because it asked about its own files alone. And when a waiting thread had received a message before the retry came for it, the connection stayed on a list of those with a call to come, for which none came: its later synchronous messages would never have been received. Both came from keeping one order in four flags and a counter. There is one list of turns now. A third defect that I had noted was none; upstream always schedules the next call first.
+
+**The first run found a third one, in the limit.** The new test for it allowed 228 MiB and saw 232. The number itself was the test's guess, but working out the right one showed that there was none. Past the limit, the first unfinished message was read on whenever the unfinished ones alone were too much. A finished one leaves that sum, the next becomes the first, and so one after another is read to its end while the browser's thread is busy. It is read on now only while less than 16 MiB is complete, which gives a bound that can be stated: 400 MiB of messages for a limit of 256.
+
+**A planted fault whose test only ran out of time used to count as caught,** which a slow machine can bring about by itself. It counts now when its tests take a quarter of the time at most without the fault, and is named ONLY LATE otherwise; both answers were seen.
+
+**The run, 21:22Z to 21:45Z.** The first had three red processes: a message name that a stream may not send, an assertion of WebKit's own that keeps one of my new tests from being possible at all, and a guest with too little memory. The second had one, a test that sent the wrong kind of nonsense. Then 278 of 278, plain, under ASan with UBSan and under TSan. Of 132 planted faults 125 were caught, and none of them by being late. One of the seven others pointed at a line that round 18's new clock had made pointless; it is gone, and with it a second one that then had no purpose either. The other six were tests that could not tell: one named the wrong variant, one needed two connections, one measured an effect that the fault does not have, one was busy for less time than the limit it was about, and in two the right answer and the wrong one ended the same connection. All 131 that are left are caught, 21 of them on the last version, which has 279 tests green in all three builds.
+
+One run of these did not count. The staging had refused, because a planted fault fitted in two places, and the build then ran the old version, green. The number of tests gave it away. The script stops now when the staging refuses, and it did so on the very next change.
+
+
+**Round 21's cures, written and run on 2026-12-24 from 23:38Z to 2026-12-25 00:01Z, are green in the plain build (leda-webkit 1548000b5): 339 tests, 46 of 46 processes on the Pi, on the first run.** Four of the eleven findings had one cause, a promise that ran other messages' handlers inside its own function. I did not look twice at whether it had been disconnected, which would have cured the crash alone. The delivery of a promise now has its turn like any message, by a small gate in WTF's `NativePromise`, and a promise without a gate behaves as before. The limit on what waits to be sent asks what a peer did, when it last took something, and no longer what was given to it. A file weighs four times as much, so that the limit acts before the descriptors run out.
+
+**Two syntax checks of the new code were green and had read the old.** The script that copies the draft into the test bed refuses when a planted fault no longer fits, and I read its output through a filter that hid the refusal. The third check, after the faults had been brought up to date, found that the bed did not even turn on the new lines in WTF. The same had happened on 2026-12-24 with a run. The script now says NOT STAGED as its last line.
+
+**Three faults planted for round 20 survived, of 66, and are gone:** other code does the same as the lines that they take out. Not run yet on this version: ASan with UBSan, TSan, and the whole set of 192 faults.
+
+**Audit round 22 (Opus on Opus, static: 0 P0, 0 P1, 2 P2, 6 P3) and I found the same hole at the same time.** Past 512 MiB the connection ended whose peer had taken something the longest time ago. A peer that holds nearly all of it and takes one byte every millisecond is never that one, so it would have had the honest tabs ended one after another. "Who did something last" can be bought with a byte. The rule now asks who has been past its own 16 MiB for the longest time, and to look better costs a peer what it holds. The other P2 was mine alone: the look after ten seconds was a delayed function of the connection's queue, and such a function owns the queue, so a closed connection left its thread and two descriptors behind for ten seconds.
+
+**The first run of those cures aborted in one test, and the fault was upstream's (leda-webkit 20489293b).** WTF's red-black tree left a removed node checked pointers to its former children. The run loop keeps its timers in such a tree, so a timer that had fired and outlived its neighbour ended the process. Nothing had shown it, because no connection had two timers before. `jsc` on main has the same loop and nobody has seen it there; it is in OPEN-BUGS until the patches land. The test with two timers was red before the cure and green after it, though not on the first try: the partial build on the Pi had never refreshed the archive that holds the run loop, so one run judged the old code. The script refreshes it now and says how many objects went in.
+
+**One of my cures was wrong before anything ran.** A reply whose predecessors an invalidation has dropped goes with them. As I first wrote it, a reply that had come in good order was lost too, when somebody asked for its promise after a normal close. Reading the change once more found it, and it has a test and a planted fault.
+
+**Audit round 23 (Opus on Opus, static: 0 P0, 0 P1, 1 P2, 4 P3) read those cures, and the new limit did not hold.** Past 512 MiB one look ended one connection, and a look comes once for each message, whatever the message brings. A few hostile tabs just past their 16 MiB and answers of 128 MiB to another would have taken the sum to several times the limit. I had written the rule as "somebody ends" and not as a number. It ends one after another now until the rest is within the limit, so the peak is the limit and one message of each sending thread. The test looks at who is left after a message of 50 MiB.
+
+**All of it is green in every build (leda-webkit d830ed046): 363 tests, 50 of 50 processes, plain, under ASan with UBSan and under TSan, and 221 planted faults.** It is the first full run since round 18's cures, and it found what the partial ones could not:
+
+- *A planted fault survived, and the finding behind it was larger than the report.* `sendSync()` had told the client of an invalid message when the file of a reply was gone with its sender. With that cured, a line in the class that waits for files had no effect any more in any test. The only roads on which it still had one were the two sides of a stream, and they made the same false accusation. Every road takes the files before it decodes now, and the line is gone.
+- *The cure that I had planned for a closing connection was not enough.* Such a connection shall send what it was given, also when this side has no room for a file that came over it. As planned it still lost that while `invalidate()` was at work, before its function had come to the queue. Writing the test showed it.
+- *Two of WebKit's own tests were red once each, and the first explanation was wrong for one of them.* A stream test gives 2004 files at once. I took the bed's smaller limit for the cause, gave WebKit's tests the product's 512, and it was red again: under TSan the other side is the slower one, and what waits passes any limit below 2004. A process has 1024 descriptors, so the limit is right. The test runs with 500 now, and the design says what this means for B-5, where a page could give a GPU process as many pictures. In the other test a wait can hand out the first message itself and says so, when both senders were faster than the thread that opens the connection. With 20 ms put between the two it failed every time, with that one answer.
+- Four older planted faults no longer said anything. Two had stopped compiling, and two survived, because later cures had taken away the state that their tests were about. Nobody had noticed, since only the new ones ran. A fifth survivor showed a check that was superfluous by now, and it is gone.
+- One process of the guest was killed for want of memory at 1.5 GB, in a test of a limit of 128 MiB. That is the C library, which keeps large blocks that were freed: with those given back at once the same test stays at 219 MB, however often it runs.
+
+**A number had gone stale while the patches waited.** They let half of a process's handles wait to be sent, and said 512, half of 1024. Main had raised the handles to 4096 the evening before. The merge brought both together without a conflict, and nothing would have noticed: WebKit cannot include the kernel's headers, and most builds do not compile it. A file now counts 256 KiB and not 1 MiB, so 2048 may wait, and WebKit's own test of 2004 files runs as it was written; my cut of it to 500 is gone. `tools/check-webkit-numbers.py` compares 20 numbers in the patches with the kernel's headers in every build. It was red on the patches as they stood.
+
+**That small change had a defect of its own, and three found it at once.** The sum of all connections is looked at when one of them has grown by a MiB. While a file counted 1 MiB, every file brought a look; at 256 KiB three of four did not. I saw it when I read the change again, a planted fault that had always been caught survived, and the reviewer had it in the report. It is looked at with every 256 KiB now.
+
+**Audit round 24 (Opus on Opus, static: 0 P0, 0 P1, 1 P2, 4 P3) was not owed by the rules, and it found that round 23's cure had made a hole.** A stream's server that found the file of a message gone stopped there, as it should, and left the stream standing. The stream holds a mark for each message that goes beside it. The next such message whose receiver had gone took the lost one's mark away, and everything behind it was received: the gap that this layer promises never to have. My own test had passed over it, because its second message had a receiver. The road that refuses an invalid message, ten lines above, ends the whole stream, and this one does the same now. When a road says no, it has to end what its nearest neighbour ends.
+
+**The proof (leda-webkit de013abef, on main):** 367 tests, 50 of 50 processes, plain, under ASan with UBSan and under TSan; all 224 planted faults red on this version, on the Pi. JavaScriptCore was built with the WTF half and passes `ls-jsc` on the device, SunSpider with every tier on and off among it, and the kernel suite is 2905 of 2905 on that image. The compile took 5 minutes. I had announced 40, a number from the first time, and two agents waited behind it: an old measurement is a guess with a date on it. The other half, the connections themselves, has still run on nothing but Linux over a stand-in for the calls. That it works between two processes on the device is for B-5 to show.
+
+Green on the Pi, plain: 354 tests, 48 of 48 processes. Of 68 planted faults of the version before, 66 were caught; the two others were tests that could not tell, one because the faster of two threads decided. **Round 23 read the cures (0 P0, 0 P1, 1 P2, 4 P3):** one look ended one connection, so several peers and answers of 128 MiB pass the 512 MiB several times over. Its cures are designed and not coded. Not run on this version: ASan with UBSan, TSan, the whole set of 213 faults.
+
 ## 2026-12-24 (aux): a handle table that grows, a program born in its job, std's Command, and a file server that stops when it is told
 
 Run on the Mac runner arc, on main 0d9ba435c, on top of Leda's B-4. Opus 5.6. It codes the votes M116, M121 (101), M122 and what Rust's `Command` needed, and it found and fixed a defect in Stratum that Quit will depend on.
@@ -1423,6 +2366,18 @@ Thirteenth run, on Opus 5.6, branch thylacine-leda, ed477fecb to the commit that
 **Designed, not built:** the last uncounted memory of a 9P session, the copy of a request that waits for room in the ring. The request will wait for the room before it is built, so there is nothing to copy. Text and a model are written outside the tree; the model has not run.
 
 **Open.** The follow-ups at a91d02348 compile and have not booted (2,910 tests expected); the Pi is next. After them, WebKit's half.
+
+**Audit round 19 read the waiting as rewritten (Opus on Opus, static: 0 P0, 0 P1, 3 P2, 6 P3).** The ordered turns held in every order it tried. What was wrong lay beside them: one kind of reply had no turn, what waits to be sent had no limit, and the side that claims files early left no room for a reply's own. All nine findings were answered in code, with 14 tests and 25 planted faults (leda-webkit c34536816).
+
+**Two mistakes of my own came out while I wrote those tests, neither from the audit.** A reply that is dropped because a message before it was lost reached its handler with a connection and without a message, which an assert build does not survive. And both test tools called a program green that exits with 0 in the middle of a test: they looked at the exit status and not at gtest's last line.
+
+**The first run did not wait for the Mac.** The Mac was taken for hours, so the Pi compiled the 27 files that had changed, against the Mac's finished objects (7 minutes): 287 tests green, all 135 of ours. One of WebKit's own is red, and rightly: it sends 60 invalid messages and waits for 60 reports, and our connection ends with the first, as the FIXME in that test says it should. The test is to be adapted, not the code.
+
+**Audit round 20 read the cures (Opus on Opus, static: 0 P0, 0 P1, 3 P2, 8 P3), and two of the three P2 say that a cure of mine answered the test and not the promise.** A reply waited until no turn was left, so that what came after it overtook it; before, it had overtaken what came before it. The limit on unread answers stopped new requests, while one request can bring any number of answers. The third left an ended connection out of the sum although its messages were still in memory. The better answers are smaller. A reply needs a place only where the handler runs on the connection's own thread, because nowhere else did an order ever exist, so the ten-second hold is gone. And messages for another thread stay with the connection until that thread takes them, so that ending the connection frees them and nothing has to be left out of a count. They are written (leda-webkit 471ea5a2e) and compile; they are neither built nor run, and 15 planted faults do not fit them yet.
+
+**The cures of round 20 ran on the Pi, and the first run found two gaps in them that no reading had.** 299 tests passed and 41 of 46 processes were green. Part of the red were tests that still asked for the old behaviour, and some were wrong themselves. Two were right. A message that the connection's thread was reading while this side invalidated the connection was kept for its receiver after everything there had been dropped, and was received. I had looked at exactly that race an hour before and ruled it out, because I took it that the code asks first whether the connection has ended; it looks for a receiver first. And after a message that its receiver refused, those behind it were still handled, against my own comment beside the line. Both are cured with a test each; then 317 tests in 46 processes, all green (leda-webkit 0329dc849, plain; planted faults, ASan and TSan are still to run).
+
+**Audit round 21 read them (Opus on Opus, static: 0 P0, 0 P1, 3 P2, 8 P3).** All three P2 are mine and new. A promise received the messages before it inside its own function, and one of those can cancel the promise: the thread would then call a null function, in the browser's main process. The rule for whose connection ends when too much waits to be sent looked at when a message was given, not at whether the other side reads, and the exception that I had added that evening to protect a stopped tab made it easier to turn against an honest one. And 1024 files count exactly as much as the limit, which is also the size of the handle table, so the table is full first; the test bed halves the limit and could not show it. The cure is designed and not written: a promise's delivery waits for its turn, and nothing runs inside it, which removes four of the eleven findings; the one who ends is the one who has taken nothing for the longest time.
 
 ---
 

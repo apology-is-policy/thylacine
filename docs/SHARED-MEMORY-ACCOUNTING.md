@@ -22,8 +22,9 @@ burrow_share_into charges every incoming VMA and teardown refunds that VMA.
 The underlying physical pages are not newly allocated for each mapping. Section 20 says what took its place.
 
 The newer B-1a capacity policy already gives ordinary unconfined address spaces
-a budget derived from RAM. mm/phys.c capacity_init sets the user pool to RAM
-minus max(256 MiB,RAM/8), clamped so a small machine retains half its RAM.
+a budget derived from RAM. mm/phys.c capacity_init sets the user pool to what is
+free before the first Proc, minus max(256 MiB,RAM/8), clamped so a small machine
+retains half of that.
 alloc_user_pages charges backing once and free_pages returns a PG_USER block's
 charge on actual freeing. Sparse private heaps grow against that mechanism.
 
@@ -534,6 +535,14 @@ the /proc gates. It confers no authority, and nothing may parse it to decide pol
 **Pressure through poll.** `poll` on the handle replaces section 4's ACCOUNT_WATCH.
 Section 8's rule, read the snapshot after registering interest, is then poll's own.
 
+**A program may watch its own account.** Operator vote 5 of December 26. Only the maker of an
+account holds its control, so a desktop session could not wait on what it is charged to.
+`ACCOUNT_WATCH`, through the self selector only, answers with a handle that a program can query
+and poll, and nothing else: no limit, no child, no voucher, and nobody is born under it. Its
+record is the header alone, which comes back with the account's incarnation, for a query through
+a handle has to name it. The same vote puts the room of each class in the query's record, since
+the tightest class says nothing of the others. Section 18 has both.
+
 **A voucher is bound to one connection.** There is no voucher handle. The client
 calls `VOUCHER_CREATE` naming its end of a /srv connection and receives a
 non-repeating 64-bit id, which it sends in band on the service's protocol. The server
@@ -549,7 +558,7 @@ The layout, to be pinned with `_Static_assert` and mirrored in libthyla-rs:
 ```c
 struct account_rec_hdr { u32 version; u32 size; u32 flags; u32 pad; u64 incarnation; };
 enum { ACCOUNT_QUERY=1, ACCOUNT_CHILD=2, ACCOUNT_SET_LIMITS=3,
-       VOUCHER_CREATE=4, VOUCHER_CLOSE=5, ALLOCATE_FUNDED=6 };
+       VOUCHER_CREATE=4, VOUCHER_CLOSE=5, ALLOCATE_FUNDED=6, ACCOUNT_WATCH=7 };
 enum { CLASS_ALLOC=0, CLASS_RETAIN=1, CLASS_META=2, CLASS_DEVICE=3, ACCOUNT_CLASSES=4 };
 struct account_class { u64 used, reserved, limit; };
 struct account_query {
@@ -762,6 +771,16 @@ it knew. The kernel's header, libt's and libthyla-rs's carry both versions, and
 holders of an account handle sealed, as they are since section 16's step (e); its default and its errno are decided then. Until then the figure shows which session
 holds a shared table's slots, and I-32 records the two residues the ceiling will close.
 
+### A mount that opens its service again needs room for two sessions
+
+The session of a server that has died is held by its mount until the new one is there: the mount
+goes on naming something at every moment, and the dead client may still have callers on their way
+out. So its price (`p9_session_charge`, about 24 pages of `CLASS_META`) and the new one's stand
+beside each other for that time. An account whose limit has room for one of them only gets ENOMEM
+on every path through the mount until it has more, or until the mount is taken away. The refusal
+costs the server nothing: the price is asked before the connection is published
+(`srv_again.no_room_is_no_connection`).
+
 ## 16. MM-2a: the retention claim
 
 Section 10's MM-2 in five steps, each a chunk of its own: (a) the claim itself, with no
@@ -856,8 +875,8 @@ name their claims first. So a mapping carries its hold in its own descriptor, an
 shares it, which is why a mapping's claim is a hold at all. Only a mapping that can have a claim has
 room for one: `vma_alloc` asks whether the Burrow has been claimed, and the claim is taken before
 the mapping is made. What a removal leaves to be done after the unlock is one record of the
-remover's own, `struct vma_gone`: the Burrows that lost their last mapping, and the holds that did.
-`vma_gone_finish` frees the first and only then settles the second. No other thread can see that
+remover's own, `struct vma_dead`: the Burrows that lost their last mapping, and the holds that did.
+`vma_dead_finish` frees the first and only then settles the second. No other thread can see that
 record, so nobody settles a claim while another is still freeing the pages, which is step 3 before
 step 2. (The first form of this was a list in the address space, searched by object at each removal.
 It cost half a second under `as->lock` for 32768 mappings, and it had to say whose each owed hold
@@ -884,7 +903,7 @@ two of this section's own: a claim kept in the object, and a chain charged only 
 
 | Holder | Claim | State on December 24 |
 | --- | --- | --- |
-| Shared-in VMA, waterhole mapping | hold in the mapping (`struct KeyedVma`, or `struct BlockVma` for a share of an eager block), its Proc's account | written |
+| Shared-in VMA, waterhole mapping | hold in the mapping (`struct StakeVma`, which `struct KeyedVma` begins with), its Proc's account | written |
 | Own DMA map | the same, by the DMA object's identity | written |
 | DMA handle, imported or created | `handle_alloc`, or `handle_claim` before a narrowed driver's commit, to `handle_release_owner`; one for each slot | written |
 | Weft share slot | the sharer's, from `weft_share_register` until the claimant has its own | written |
@@ -1016,16 +1035,20 @@ most aside, and two threads near the limit refuse each other for pages that neit
 refused fault ends the program. The tree lock is a leaf: a few loads and adds for at most 16 levels,
 interrupts off, nothing allocated and no lock taken inside, so no order can turn round.
 
-**A limit that is set while a charge is on its way.** The charge reads each level's limit without the
-lock, and one that found none is charged without it. Then it looks once more. If it finds a limit now, it
-takes the charge back and asks for it; if not, whoever asks that limit later counts this charge. So two
-never both have the last room of a new limit. For the moment between, another request can be refused for
-room that this one does not keep. Lowering a limit below what is in use is allowed as before, and net-new
+**A limit that is set while a charge is on its way.** A class's first limit is announced before it is set,
+as said above, so no charge that found none is on its way when it comes. Lowering a limit below what is in use is allowed as before, and net-new
 pages are refused from then on.
 
 **What a limit does not bind.** A file's pages and the nodes that index them are the system cache
 account's, whoever faulted them in (section 3), and nobody can limit that one: a program under a limit can
-still fill the cache, and the pool reclaims it. A page that a fork shares stays on the account that
+still fill the cache, and the pool reclaims it. The same holds for what a user's 9P session caches: the pages
+are the system cache account's, and the pool takes them back before it refuses anybody. The session itself is
+the attacher's, and a limit binds it. The tables it keeps of its requests and files, at most about 4 MiB, are
+on whoever makes them grow, or, where a thread of the kernel's does, on the attacher, and a limit binds them
+too. They grow under the client's lock, and the accounts' lock is not taken there (section 6). So where a limit
+is set the table does not grow by itself: whoever wants the room lets the client's lock go, has the next piece
+made with the limit asked, and gives it to the table. One that is refused waits for a tag, or hears that there
+is no memory for a file, as in a full pool. A page that a fork shares stays on the account that
 allocated it until the last sharer lets go, so a child under another account pays for its own copy and
 not for what it only reads. An exec that replaces a large image pays for both until the old one is
 gone, as it does in the pool.
@@ -1226,15 +1249,40 @@ rest read the pool's level, and a program that asks for too much again and again
 **`poll` on a `KOBJ_ACCOUNT` handle** answers `POLLIN` while the generation is not the one last
 read through that handle and that read is 10 ms old, so always before the first read. `ACCOUNT_QUERY`
 through the handle is
-that read; one through the self selector is not. There is one handle to an account, as it has no
-dup and no fork copies it, so what has been read is the account's own field.
+that read; one through the self selector is not. There is one control handle to an account, as it
+has no dup and no fork copies it, so what has been read through it is the account's own field.
 
-### Owed
+### A program's watch on its own account
 
-Only the maker of an account holds its handle, which for a session is login. A program cannot yet
-wait on the account that it is charged to. How it gets a handle for that is the operator's
-question. The part of Halcyon's half that acts on a warning waits for it. The part that acts on a
-refusal is section 19.
+`ACCOUNT_WATCH` makes a `KOBJ_ACCOUNT_WATCH`. It is a kind of its own, so that no check of rights
+stands between it and the control: each operation that wants control asks for `KOBJ_ACCOUNT`, and
+finds another kind. Through a watch `ACCOUNT_QUERY` answers, every other operation is `-T_E_ACCES`,
+and a spawn that names it for its child's account is refused as for any other handle.
+
+**Each watch remembers what was read through it.** A session's programs are all charged to one
+account, so many may watch it, and one that reads must not take the news from another, or from
+login, which holds the control. A new watch has something to read, so a program that makes one,
+queries and then waits has missed nothing. Everything else is as for the control handle: the level,
+the refusals that are heard, the 10 ms between two reads, the one list that the teller walks.
+
+**It tells nothing new.** The query through the self selector gives the same figures to any Proc,
+a confined one too; what a watch saves is asking again and again. So no capability gates it, and it
+does not seal its holder as the control does, for it lifts no limit.
+
+**It is paid for and it is bounded.** A watch costs its account one page of `CLASS_META`, as a child
+account does, and is refused with `-T_E_NOMEM` past a limit. It keeps the account it reads. The kind is
+not transferable, has no dup, and no fork copies it. It closes on exec unless its holder says
+otherwise, which harms nothing: a Proc keeps its account across an exec.
+
+### The room of each class
+
+Version 3 of the query is version 2 with four numbers behind it: for each class the room left under
+its nearest limit, and for a RAM class that meets none under what the pool has left, in bytes.
+Device memory is not the pool's, so with no limit its number is only very large.
+`headroom` stays what it was, the room of the one class that `limiting` names. As with that figure,
+an ancestor beyond the nearest limit can be tighter (vote 65), and only a refusal tells the truth.
+
+Halcyon's half, which acts on a warning through a watch and on a refusal, is section 19.
 
 ## 19. MM-3b: Halcyon answers a refusal
 
@@ -1268,14 +1316,17 @@ first glyph painted in it would end the session.
 be used: once a tile was granted, the heap and the other programs grow into it, so room below 2 MiB is
 the ordinary state after a shortage. To keep it from everything would keep it from the bars, which are
 made anew when the scale changes, and from the dialog that asks whether a running tile may be closed.
+That dialog grows with the display's scale, and it is what ends the tile that holds the memory. So its
+pixels are kept too (`Keep`): 480 by 256 logical pixels, which is the dialog with the longest command it shows.
 
-| surface | leaves | at 1280x800 |
-|---|---|---|
-| a terminal, and a placard, which is as large as one | what is kept and a quarter of it | 2.5 MiB |
-| a menu, a dialog, the help card | a quarter | 0.5 MiB |
-| the bar, the rail, a header, and a surface of one pixel that holds a place | nothing | 0 |
+| surface | leaves | at 1280x800, 100 % | 150 % | 200 % |
+|---|---|---|---|---|
+| a terminal, and a placard, which is as large as one | the larger of what is kept for the heap and the dialog's pixels, a quarter of the first, and the tables that map its own pixels | 2.5 MiB and the tables | 4.5 | 6.5 |
+| a menu, a dialog, the help card | a quarter of what is kept for the heap | 0.5 MiB | 0.5 | 0.5 |
+| the bar, the rail, a header, and a surface of one pixel that holds a place | nothing | 0 | 0 | 0 |
 
-A dialog of 2 MiB so fits after every grant to a tile. libtapestry keeps the figure (`EventRing::keep_free`)
+The dialog that asks about a tile so fits after every grant to one, on every display and at every scale.
+A long menu and the help card may take more and can be refused. libtapestry keeps the figure (`EventRing::keep_free`)
 and refuses what would leave less as the account would, with nothing sent, the first time and later.
 The room itself is read as the account says it; what is to be left is part of what a waiting tile needs. The
 heap gives back what it has free only while the account has the room left that the surface it is done for
@@ -1285,9 +1336,10 @@ A chrome surface outlives what it shows: a pane that is filled turns its placard
 that is emptied turns the header into a placard. So the size it is offered is taken by the reconcile, which has read the layout and
 knows which of the two it is now, and not where the event is read.
 
-**The compositor does not close a tile unasked for want of a rail.** Super+Q goes to the rail's owner, who
-asks when a program runs. With a declared session under Instrument whose rail is not up, for want of memory or
-otherwise, the chord is refused and said (HALCYON-INSTRUMENT 14.5).
+**The compositor does not close a tile unasked because a rail is being made anew.** Super+Q goes to the
+rail's owner, who asks when a program runs. In a declared session under Instrument the chord is refused and said
+for 5 seconds after its rail went (HALCYON-INSTRUMENT 14.5). After that it closes the tile: what the tile holds
+may be the memory that the rail has none of. The session says on the bottom rail that there is none for the top one.
 
 **A tile is asked for again once memory has come back,** as the account counts it. The session
 keeps the offer that was refused, which still stands, and asks again when it reads room enough:
@@ -1310,22 +1362,38 @@ pane is back at the one the client has, which a client does not acknowledge.
 **It looks for that eight times in 1.3 seconds,** at once, after 10 ms, and then after twice as long
 each time, since a buffer that was given back is counted as free only when its last holder lets go.
 The looks begin again whenever the session itself holds fewer pixels than before: a tile was hidden,
-closed or made smaller, a menu or a card closed, an empty pane's placard went. After the last look
-nothing runs. A look reads the account and asks for nothing.
+closed or made smaller, a menu or a card closed, an empty pane's placard went. A look reads the
+account and asks for nothing.
+
+**After those it looks once in two seconds, for as long as a tile waits.** Another program can give memory
+back, and a level does not tell of all of it: it has three steps, and on a machine with 1.5 GiB for programs it is CRITICAL
+from 48 MiB down until 72 are free again, while a tile needs 12. An account can also be NORMAL with less room than one
+tile takes. So what waits asks. That costs one query in two seconds while there is a dark tile on
+the screen, and nothing when there is none. A new terminal does not wait so long: it is given up with the quick looks.
+
+**A warning comes before a refusal.** The session holds a watch on its account (section 18). When the level
+rises, the caches go once, with nobody refused yet; when it falls, the quick looks begin again. Caches that went for a
+rise less than 10 seconds ago stay: what filled again so soon is in use, and dropping it gives nothing back. A refusal drops
+them all the same. A session whose account has no page left for a watch goes without one, and has the refusal and its own looks.
 
 **This also settles the order of a change of workspace.** The tile that comes may be asked for
 before the one that goes has been given back, and under a limit with room for one of them that was
 a refusal that stood until the user switched away and back.
 
 **The user is told once,** when a tile has waited 70 ms, so a picture that comes a moment late says
-nothing. The words name the way out that is left, to hide the tile and show it again, which makes
-the compositor offer anew. Of a tile that was hidden meanwhile nothing is said.
+nothing. The words say that it returns by itself. When its offer is over they name the way out that is left, to hide
+the tile and show it again, which makes the compositor offer anew. Of a tile that was hidden meanwhile nothing is said.
 
 **A new terminal waits in the same looks.** Nothing is started before it has its pixels: its pane
 stands empty, and when no look is left the user is told and the pane is closed, as before. The
 session does not stop for it, since what it waits for may be the session's own to give: a tile that a
 split made smaller gives its old pixels back once it has drawn the new ones. While it waits the pane
 shows no placard. A placard fills an empty pane, so it can take as much as the terminal does.
+
+**A header and a placard wait too,** with looks of their own beside the tiles', since a pane's header and
+its tile can both be short. When a look finds room, the next pass over the layout asks for all that is
+missing. Until 2026-12-26 they were asked for again only when something else changed the layout, and an
+empty pane stood black, without its way to open a terminal, although there was room.
 
 It is looked for behind the reading of the layout, which drops a pane that went, was filled or is
 hidden, so nothing opens where nobody sees it. The room is read before the pane is claimed: a claim
@@ -1359,22 +1427,28 @@ for, a resume's offer is over, and the next one follows the next time the tile i
 says `NoRoom` for the first and `Map` for the second. A refused resize says `NoRoom` for both, since
 its offer stands either way. A refused create says `NoRoom` when either end had no memory.
 
+**Another program on the session's account** answers a refusal the same way if it has one window made by libtapestry's
+`Window` (`gallery` is the first). It leaves the account what a session's tile leaves. Its window is made at one pixel and
+comes to its pane's size with the first offer, so it needs no more than the pane does, at the start and when it
+returns to a compositor that was restarted. It holds no other pixels whose going would make it look again, so it looks at
+the account again also when the compositor speaks to it: a pane beside it that went gives memory back. It has the slow looks
+and no watch, since it has no caches to drop. A program that keeps its pixels while it is hidden,
+as every SDL program does, still takes the room of what is shown (S29-514).
+
 ### Owed
 
-- The warning. With a handle to poll, a level that rises drops the caches once, before anybody is
-  refused, and one that falls begins the looks again, so that memory given back by another program
-  of the session is seen without a tile being hidden.
 - What the session keeps for itself is reckoned, not measured. In a guest its test build says what the
   heap held before the caches went and after.
 - It is kept when pixels are asked for, and only then. What the session's heap grows by later, and what
   other programs of the account take, can still use the room up, and then whoever touches the next page
   is ended. A heap that is refused instead needs a way to ask for its pages before it touches them (S29-518).
-- The room is read from the class pixels are charged to. When an account further up is limited and another class
-  is the nearest to its end, the query does not say how near this one is there, and the room is read too large. A query
-  with the headroom of each class is ABI (S29-520). Until login sets limits nothing has two of them.
+- The room is the query's own figure for the class pixels are charged to (`room`, version 3). A second limit further
+  up than the nearest can be tighter, and only a refusal tells of it (section 18). Until login sets limits nothing has two of them.
 - The run in a guest: `ls-halcyon-relief.exp`, where `capacity-probe under` starts a session in an
   account of its own and narrows it. Nothing else can limit a session from outside login yet. It needs an image
-  with the Instrument profile. Each time a tile has its pixels after a refusal the session says what is left,
+  with the Instrument profile. Eight legs passed on the Pi on 2026-12-26, on a whole boot, and that day two more, with joey without its
+  probes: the caches go at a warning, and a tile has its pixels once another program has ended. The second now also asks that news of
+  the level began the look, and a leg behind it that the slow look finds what changes no level; neither has run yet. Each time a tile has its pixels after a refusal the session says what is left,
   and the scenario holds it to the table.
 
 ## 20. MM-4: what each gate has
@@ -1410,12 +1484,12 @@ The production gate, which needs guests, has less:
 
 | section 10 asks for | what there is |
 | --- | --- |
-| multiple users | `ls-session-account` has one session's account; two sessions beside each other: nothing |
-| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after (not run) |
-| multiple resolutions and the backend's limits | nothing that reads the account |
-| the SAK under memory pressure | nothing: `ls-graphical-sak` runs with room |
-| a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit |
-| idle and peak footprint over a long run | nothing |
+| multiple users | `ls-session-account` has one session's account. joey's boot check has four logins at once, three users and one of them twice (`sessions_beside_each_other`): each on an account of its own, what a session holds and sets aside on that one alone, and a logout with all of it still held gives it back (run on the Pi, 2026-12-25). One seat shows one session, so no two of them meet at the compositor; two accounts do, in `ls-halcyon-relief`, where the probe's window opens while the session has no room |
+| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after; `ls-halcyon-under-pressure` hides and shows a program that is not the session (both run on the Pi, 2026-12-26) |
+| multiple resolutions and the backend's limits | `ls-halcyon-relief` at 1280x800 and `ls-halcyon-under-pressure` at 1920x1080 read the account (both run on the Pi, 2026-12-26); the backend's limits: nothing |
+| the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16. The first ran on the Pi, 2026-12-26. The second passed there the same day on a kernel whose pool is what is free when the first program starts (corona/pool-free, S29-543, waiting for the operator). Without that the machine has less than its pool promises, and what `free 24` leaves is not there |
+| a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (run on the Pi, 2026-12-26: 2 tiles have their pixels, 16 and 20 KiB more than before) |
+| idle and peak footprint over a long run | `ls-halcyon-footprint`: 30 rounds of a terminal opened, filled, given a picture, hidden, shown and ended, after five that fill the caches, then 120 s of rest. What the session has at rest, what it took at most, looked at ten times a second, and what the machine has free may not have moved past a bound between the first five rounds and the last five. Passed on the Pi, 2026-12-26, on two whole boots: 18.3 MiB at rest, 0 and 16 KiB more after 30 rounds; 33 and 45 MiB at most, and no more; the machine 4 and 16 KiB less; the kernel's part (276 KiB) and what is retained (12,552 KiB) the same to the KiB; nothing after 120 s of rest. The bounds are 64 KiB at rest, 512 at most, 256 for the machine, set from those runs. Longer runs by its two settings |
 
 **What took the constant's place** is section 11's capacity-derived ceiling: a space maps of others'
 memory what fits a second page budget, each mapping whole (`addrspace_charge_shared_map`), which was the

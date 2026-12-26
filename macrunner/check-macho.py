@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""check-macho.py --macos <version> [--forbid <text>]... <bundle or file>...
+"""check-macho.py --macos <version> [--forbid <text>]... [--without <library>]... <bundle or file>...
 
 What a Mac app's native code has to be before it is given to anyone, read from the files themselves:
   - every Mach-O file is for arm64 alone, and for macOS <version> or older;
   - what it loads is the system's (/usr/lib, /System/Library) or @rpath, and an @rpath library is there,
     by the paths the program itself carries, also one that is opened by that name while it runs; a library
-    that no program there loads or opens has no business in it;
+    that no program there loads or opens has no business in it. One given --without is named by a program
+    that never opens it in this bundle: then it is not there;
   - none of the --forbid texts is in it (the build directory, the builder's home);
   - its signature is whole; the program that runs machines has the hypervisor's entitlement, and that is
     the only one, on nothing else.
@@ -132,6 +133,7 @@ def main():
     p = argparse.ArgumentParser(usage=__doc__)
     p.add_argument("--macos", required=True)
     p.add_argument("--forbid", action="append", default=[])
+    p.add_argument("--without", action="append", default=[])
     p.add_argument("paths", nargs="+")
     a = p.parse_args()
     bad = files = 0
@@ -145,13 +147,19 @@ def main():
             for w in check(f, a.macos, a.forbid, needs, programs):
                 print(f"{f}: {w}")
                 bad += 1
-        used = {os.path.realpath(f) for f, _ in programs}
+        used, left_out = {os.path.realpath(f) for f, _ in programs}, set()
         for f, rpaths in programs:
             files_of, missing = reached(f, rpaths, needs)
             used |= files_of
+            left_out |= {lib for lib, _ in missing} & set(a.without)
             for lib, by in missing:
+                if lib in left_out:
+                    continue
                 print(f"{f}: does not find {lib}, which {os.path.basename(by)} names")
                 bad += 1
+        for lib in sorted(set(a.without) - left_out):
+            print(f"{path}: is said to be without {lib}, and has it, or no program names it")
+            bad += 1
         # A library looked at by itself is nobody's here.
         for f in here if programs else []:
             if os.path.realpath(f) not in used:

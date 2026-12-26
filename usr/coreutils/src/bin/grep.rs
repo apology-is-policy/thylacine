@@ -315,7 +315,7 @@ fn join(dir: &str, name: &str) -> String {
 }
 
 fn run(args: Args) -> i64 {
-    if let Some(rc) = usage::help_if_requested(args, USAGE) {
+    if let Some(rc) = usage::help_or(args, USAGE, 2) {
         return rc;
     }
     let mut idx = 1;
@@ -459,8 +459,7 @@ fn run(args: Args) -> i64 {
 
     // A reader that went away had what it wanted; any other failed write is an
     // error.
-    if out.failed() && !out.reader_gone() {
-        eprintln!("grep: write error");
+    if out.finish("grep", 0) != 0 {
         status_err = true;
     }
 

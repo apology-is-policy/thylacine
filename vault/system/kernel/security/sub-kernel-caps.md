@@ -79,6 +79,17 @@ login session and to switch the machine off or start it anew, by writing `/ctl/p
 system starts, and `CAP_HOSTOWNER`, which opens the file as well, is elevation-only. A spawn
 mask that must not confer it has to leave the bit out; nothing in the build checks that.
 
+It is the one fork-grantable cap that a grant may carry, and only a propagating one (vote M132,
+2026-12-25; `CAP_GRANTABLE_IMPERIUM`, not `CAP_GRANTABLE_CLEARANCE`; `register_imperium` asks the one mask
+or the other, and two asserts in `devcap.h` hold it so). A child has the cap by its mask whatever its
+parent's scope is. In a propagating scope that child carries the tag and ends with the scope; after a plain
+clearance it would keep the cap for good. One child could still get the cap and no tag: the carve reads the
+parent's caps and then its scope, and a peer thread's redeem writes them in that order. An elevation-only
+cap is stripped from such a child. `rfork_internal` therefore looks again where it links the child, under
+the lock that a redeem holds from its first store to its last: a parent that has a scope now and had none at
+the carve takes its `legate_caps` back from the child (`spawn_job.a_redeem_meets_the_fork`).
+`/proc/<pid>/imperium` shows the elevation-only caps held and whatever else the scope gave.
+
 The chunk of `CAP_TCB_DIAL` replaced the `CAP_ALL` assert, which compared the macro against
 its own definition token for token (`X == X`) and could not fail, with a real
 COVERAGE assert `(CAP_ALL | CAP_ELEVATION_ONLY) == CAP_DEFINED`. Its two sides
@@ -157,9 +168,9 @@ written by the very commit that moved the seal out of it (seal round 3, F1).
 
 
 **Propagating Imperium and Haul (2026-09-17).** `CAP_GRANTABLE_IMPERIUM`
-is DAC_OVERRIDE | CHOWN | KILL | POST_SERVICE. The last bit is 13 (12 remains
+is DAC_OVERRIDE | CHOWN | KILL | POST_SERVICE | POWER. POST_SERVICE is bit 13 (12 remains
 reserved for audio); it is absent from CAP_ALL, present in CAP_ELEVATION_ONLY
-and CAP_GRANTABLE_CLEARANCE. `sys_cap_grant_imperium_core` accepts only the
+and CAP_GRANTABLE_CLEARANCE. POWER is above. `sys_cap_grant_imperium_core` accepts only the
 propagating flag and this subset. `proc_become_legate_locked` rejects nested
 propagating redemption. During `rfork_internal`, only the parent's scoped
 `legate_caps` can survive the elevation strip, intersected with actual parent
@@ -177,9 +188,9 @@ The trusted authorization and user interface are described in [[sub-imperium]].
 Two disjoint classes, pinned by `_Static_assert`:
 
 - **`CAP_ALL`** — the fork-grantable ceiling, what kproc holds at
-  `proc_init` and what may flow parent → child. Six bits: `HW_CREATE`,
+  `proc_init` and what may flow parent → child. Eight bits: `HW_CREATE`,
   `LOCK_PAGES`, `CSPRNG_READ`, `GRANT_HOSTOWNER`, `SET_IDENTITY`,
-  `GRANT_CLEARANCE`.
+  `GRANT_CLEARANCE`, `TCB_DIAL`, `POWER`.
 - **`CAP_ELEVATION_ONLY`** — held by no Proc at creation and stripped from
   every child (except a PROPAGATING legate scope's own `legate_caps`):
   `HOSTOWNER`, `DAC_OVERRIDE`, `CHOWN`, `KILL`, `DEBUG`, `JIT`,

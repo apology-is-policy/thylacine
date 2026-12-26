@@ -69,6 +69,7 @@
 
 struct Vma;
 struct KeyedVma;
+struct vma_gone;
 struct Burrow;
 
 struct AddrSpace {
@@ -213,15 +214,19 @@ struct AddrSpace {
     // on such a word had its address from the call that mapped it, so it sees the list
     // that call left.
     struct KeyedVma *keyed;
+
+    // The unmaps that have pages to give back still (struct vma_gone, on the stacks of the
+    // calls), under lock. Their mappings are in no list above. A fork finishes them first.
+    struct vma_gone *leaving;
 };
 
-_Static_assert(sizeof(struct AddrSpace) == 120,
-               "AddrSpace is 120 bytes: ref+lock (8) + pgtable_root (8) + "
+_Static_assert(sizeof(struct AddrSpace) == 128,
+               "AddrSpace is 128 bytes: ref+lock (8) + pgtable_root (8) + "
                "context_id (8) + vmas (8) + the three I-32 u32 axes + "
                "page_budget + page_peak + pgtable_pages + file_pages + "
                "guards_ever (32) + id (8) + caps_ever (8) + owners + "
                "private_rings (8) + paid_burrows (8) + family (8) + "
-               "shared_maps + quiesced (8) + keyed (8). "
+               "shared_maps + quiesced (8) + keyed (8) + leaving (8). "
                "Growth is fine -- this assert is a drift alarm, not an ABI.");
 
 // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): the record of a share family, the
@@ -283,8 +288,8 @@ void addrspace_private_end(struct AddrSpace *as);
 
 // Kernel-only lifetime pins: no execution or process-sharing authority. A live
 // owner or pin must exist and be unable to go across the call -- the caller's
-// own, or a linked Proc naming the space under g_proc_table_lock (exec swaps and
-// the reap unlinks under it, so its ownership holds). Unpin is NULL-safe; the last
+// own, or a linked Proc naming the space under g_proc_table_lock (an exec swaps it
+// and an exit clears it under that lock, so its ownership holds). Unpin is NULL-safe; the last
 // total ref alone frees the descriptor/page tables, so it is never called under
 // as->lock. The last OWNER drains mappings through the ordinary exit/exec path,
 // which can sleep on file clunk; a pinned space's list is then empty, and the
@@ -331,8 +336,10 @@ int addrspace_owner_count(const struct AddrSpace *as);
 //
 // So each caller owes only "no CPU is translating under this ASID *now*", by
 // its own argument:
-//   - proc_free: every thread was reaped and on_cpu-spun first, so no CPU holds
-//     this TTBR0 at all.
+//   - the last thread out of a dying Proc (proc_leave_space_locked): it is the only
+//     thread left, and its CPU translates through a root that maps nothing, in the
+//     hold that drops the count.
+//   - proc_free: a Proc that never ran, so no CPU holds this TTBR0 at all.
 //   - kernel-only pins: do not install TTBR0 or authorize VA accesses. Their
 //     final unpin only destroys page tables whose last owner already met this
 //     obligation before draining mappings;
@@ -383,8 +390,8 @@ void addrspace_destroy(struct AddrSpace *as);
 //                          address space, so without the read-only arm no real
 //                          fork clones at all (#136).
 //   BURROW_TYPE_ANON_SHARED  SHARED, writable or not (votes 117 + 119): the
-//                          child maps the SAME Burrow, with no COW flag and no
-//                          payer flag, so a write by either side is the other's
+//                          child maps the SAME Burrow, with no COW flag and as
+//                          no payer, so a write by either side is the other's
 //                          -- the one writable share across fork (I-44). Its
 //                          pages are paid by the Burrow's payer record, so the
 //                          fork charges nothing; the child pays its own leaves

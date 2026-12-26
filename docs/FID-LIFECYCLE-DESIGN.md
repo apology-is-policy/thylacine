@@ -511,27 +511,23 @@ bound. The caller hands the fid to the closer and returns without waiting
 (I-24).
 - A caller already dying when it asks is refused before the Tclunk is built,
   so nothing changes.
-- A caller that dies while it is parked on back-pressure has built the
-  Tclunk, and the build unbound the fid. The frame never reached the wire, so
-  it is taken back whole (`p9_session_retract_unsent`): the tag is freed and
-  the fid bound again.
-- A live caller whose spill buffer cannot be allocated under back-pressure
-  gets the same answer.
+- A caller that dies while it waits for a tag or for room in the ring has
+  built nothing (ARCH 21.13), so its fid is still bound too. Until 2026-12-25
+  it had built the Tclunk, which was taken back whole; so was that of a live
+  caller whose frame found no memory for its copy.
 - A caller no death can pull out of a wait, a kernel thread or the last
   thread's exit close (`exit_close_active`), does not wait for the server at
   all (`dec-2026-10-07-exit-close`, part A; 2026-10-07). dev9p's clunk sends
   through `p9_client_clunk_nowait` for it, which gets the same answer where
-  `p9_client_clunk_async` would wait: no tag is free in the op share, so
-  nothing is built, or the request ring is full, so the Tclunk is taken back
-  whole. The closer's own sends still wait: waiting on its session's server
+  `p9_client_clunk_async` would wait: no tag is free in the op share, or the
+  request ring is full. Nothing is built then. The closer's own sends still wait: waiting on its session's server
   is the closer's job.
 - A dead session keeps today's answer, `-P9_E_IO`. Its fids died with it.
 - The root fid is never clunked by the client: `p9_session_send_clunk` refuses
   it, and the session's transport close releases it on the server.
 
-**The take-back cannot fail.** A caller parked on back-pressure dropped
-`c->lock`, so peers may have bound fids since its build unbound this one. The
-fid table therefore holds a slot for every outstanding request that may leave
+**The take-back cannot fail.** Only an async submit takes a frame back, in the
+lock hold that built it. The fid table holds a slot for every outstanding request that may leave
 a fid bound when it ends. A Tclunk keeps the slot of the fid its build unbound
 until its reply arrives or it is taken back. A walk that names a new fid
 reserves the slot that fid will bind. A new reservation needs a free slot below
@@ -556,11 +552,10 @@ an async walk returns the retryable `EAGAIN`. Since FT-3 (ARCH 21.12 parts 3 to
 before it waits or fails, a fid queued to the closer is waited for as a reserved
 slot is, a Proc past its share is refused `EMFILE` before the table is read, and
 at the reserve boundary only what is owed to Procs that are not exempt is waited
-for. A reservation is staged from its
-build until its frame is pushed whole, and a sync walk reads only while some
-reservation is on the wire: with every one staged no reply is owed, so it parks
-until a push or the take-back of a killed sender wakes it (2026-11-30, the FT-2
-audit's round 1). A send pushes before a pending stop parks its sender.
+for. A sync walk reads only while some reservation is on the wire. With none, but a
+fid queued to the closer, no reply is owed, so it parks until the closer's push
+wakes it (2026-11-30, the FT-2 audit's round 1). A blocking sender reserves a
+slot only when its frame goes out in the same step (ARCH 21.13).
 
 **The closer** is a pool of kernel threads, Plan 9's shape, serialized per
 session (operator vote 2026-09-29).

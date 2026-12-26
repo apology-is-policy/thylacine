@@ -32,8 +32,8 @@
 //     is held alive through the syscall (so the fd stays valid for
 //     the kernel to refcount-bump on inheritance), then closed when
 //     Command::spawn returns.
-//   - `Stdio::Null`    — NOT IMPLEMENTED at v1 (no kernel /dev/null
-//     analog whose fd we can supply without an extra open).
+//   - `Stdio::Null`    — child gets /dev/null, which the spawn opens in the
+//     caller's namespace: an input that has ended, or an output nobody reads.
 //
 // ENVIRONMENT: with no `env`/`env_remove`/`env_clear` the child inherits the
 // caller's /env whole (the kernel's copy at spawn). Any of the three makes the
@@ -81,9 +81,8 @@ pub enum Stdio {
     /// closed in the parent on spawn return; the child has the same
     /// underlying Spoor refcount-bumped).
     File(File),
-    /// Discard. **NOT YET IMPLEMENTED at v1** — needs a /dev/null
-    /// analog in the kernel namespace whose fd we can supply.
-    /// Spawning with `Stdio::Null` returns `Error::NotImplemented`.
+    /// An input that has ended, or an output that is thrown away: `/dev/null`. In a namespace
+    /// without that file the spawn fails as the open of it does.
     Null,
 }
 
@@ -178,7 +177,12 @@ fn resolve_stdio(stdio: &mut Stdio, slot_index: u32) -> Result<PreparedStdio> {
             keep_through_syscall: None,
             parent_keeps: None,
         }),
-        Stdio::Null => Err(Error::NotImplemented),
+        Stdio::Null => {
+            *stdio = Stdio::Null; // nothing of it is used up, and the next child is to have it too
+            let input = slot_index == 0;
+            let null = OpenOptions::new().read(input).write(!input).open("/dev/null")?;
+            resolve_stdio(&mut Stdio::File(null), slot_index)
+        }
         Stdio::File(f) => {
             // The child gets f's fd. The parent must hold f alive
             // through the syscall (otherwise the fd is closed before
@@ -830,12 +834,15 @@ impl Command {
         // the child-end pipe fds (and File(f) handles) must drop here
         // -- the kernel either took its refcount on success, or
         // released the pipe pair on failure (no extra clean-up needed
-        // beyond Drop running). Pull the Files out of PreparedStdio
-        // into a let-binding whose scope ends after this point so the
-        // borrow checker doesn't tangle.
-        let _drop_stdin = stdin_p.keep_through_syscall;
-        let _drop_stdout = stdout_p.keep_through_syscall;
-        let _drop_stderr = stderr_p.keep_through_syscall;
+        // beyond Drop running). A child that has ended by now has left
+        // the last close of its files to this side, and with it the
+        // answer to what it wrote last.
+        drop(stdin_p.keep_through_syscall);
+        let lost = [stdout_p.keep_through_syscall, stderr_p.keep_through_syscall]
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.close().err())
+            .next();
 
         let pid = pid_or_err?;
 
@@ -845,6 +852,7 @@ impl Command {
             stdin: stdin_p.parent_keeps,
             stdout: stdout_p.parent_keeps,
             stderr: stderr_p.parent_keeps,
+            lost,
         })
     }
 }
@@ -871,9 +879,18 @@ pub struct Child {
     /// The parent end of the stderr pipe, if `Stdio::Piped` was set
     /// for stderr. Read from this to receive the child's stderr.
     pub stderr: Option<File>,
+    lost: Option<Error>,
 }
 
 impl Child {
+    /// What the server of the child's stdout or stderr refused at the file's
+    /// last close, where that fell to this side because the child had ended
+    /// already. The child could not hear it.
+    #[inline]
+    pub fn lost(&self) -> Option<Error> {
+        self.lost
+    }
+
     /// The child's process id.
     #[inline]
     pub fn pid(&self) -> i32 {

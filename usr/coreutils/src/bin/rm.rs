@@ -22,10 +22,12 @@ extern crate alloc;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
+use core::cell::RefCell;
 use coreutils::copy::split;
 use coreutils::rmtree::{self, Rm};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::eprintln;
+use libthyla_rs::io::OutSink;
 use libthyla_rs::err::{Error, Result};
 use libthyla_rs::fs::{File, Metadata};
 
@@ -82,6 +84,7 @@ fn run(args: Args) -> i64 {
 
     let mut had = false;
     let mut status = 0;
+    let told = RefCell::new(OutSink::new());
     let mut i = idx;
     while let Some(op) = args.get(i) {
         i += 1;
@@ -107,7 +110,7 @@ fn run(args: Args) -> i64 {
         let r = Rm {
             tool: "rm",
             recursive,
-            verbose,
+            told: verbose.then_some(&told),
             missing_ok: force,
             only: None,
         };
@@ -130,6 +133,7 @@ fn run(args: Args) -> i64 {
         eprintln!("rm: missing operand");
         return 1;
     }
+    let status = told.borrow_mut().finish("rm", status);
     status
 }
 

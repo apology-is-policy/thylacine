@@ -13,7 +13,7 @@
  *   - SYS_srv_peer is an accept-side (server) primitive; the client
  *     endpoint (open=connect, CSRVCLIENT) is rejected by direction, so
  *     the server side has the SO_PEERCRED oracle and the client side
- *     gets ENOTSOCK (matching a real two-Proc setup: only the poster
+ *     gets ENOPROTOOPT (matching a real two-Proc setup: only the poster
  *     queries who connected).
  *
  * Round-trip pattern (proving the byte transport, not 9P):
@@ -47,6 +47,8 @@
 #include <pthread.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -148,10 +150,10 @@ static int test_connect_nonexistent(void)
     printf("test: connect(%s) refused ECONNREFUSED ok\n", NONEXIST_PATH);
 
     if (close(c) != 0) {
-        printf("test: close(fresh slot) failed errno=%d\n", errno);
+        printf("test: close(fresh socket) failed errno=%d\n", errno);
         return -1;
     }
-    printf("test: close(fresh slot) ok\n");
+    printf("test: close(fresh socket) ok\n");
 
     return 0;
 }
@@ -309,27 +311,17 @@ static void *server_main(void *arg)
     return NULL;
 }
 
-/* How many sockets this Proc can still open: socket() until it refuses, then
- * give them all back. Measured, not mirrored from libc's table size -- the
- * leak check below compares two readings of it. */
-static int free_socket_slots(void)
+/* The lowest free descriptor number: what a leg left open raises it. */
+static int lowest_free(void)
 {
-    int held[64];
-    int n = 0;
-    while (n < (int)(sizeof(held) / sizeof(held[0]))) {
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0) break;
-        held[n++] = fd;
-    }
-    for (int i = 0; i < n; i++) close(held[i]);
-    return n;
+    int fd = dup(1);
+    if (fd >= 0) close(fd);
+    return fd;
 }
 
 /* stdio over a connected socket: fdopen() the client end, write a line through
  * the FILE, read the reply back through it (the scanf pushback path included),
- * and fclose() it. The socket fd is a libc-side slot, not a kernel handle, so
- * a stdio backend that hands f->fd to the kernel raw fails every one of these
- * and fclose() strands the slot. Consumes `c` either way. */
+ * and fclose() it. Consumes `c` either way. */
 static int stdio_over_socket(int c)
 {
     FILE *cf = fdopen(c, "r+");
@@ -560,8 +552,9 @@ static int test_cross_proc_gate(void)
     char *cargv[] = { (char *)SELF, (char *)"xproc", NULL };
     pid_t pid;
     int   st = 0;
-    if (posix_spawn(&pid, SELF, NULL, NULL, cargv, environ) != 0) {
-        printf("xproc: respawn failed errno=%d\n", errno);
+    int rc = posix_spawn(&pid, SELF, NULL, NULL, cargv, environ);
+    if (rc != 0) {
+        printf("xproc: respawn with a listener at %d failed: error %d\n", s, rc);
         close(s);
         return -1;
     }
@@ -576,8 +569,8 @@ static int test_cross_proc_gate(void)
     return 0;
 }
 
-/* A socket fd does not fit an fd_set, and FD_SET must say so instead of
- * storing 128 MiB past the set. The child does exactly that and must die by
+/* A descriptor of FD_SETSIZE or more does not fit an fd_set, and FD_SET must say so
+ * instead of storing past the set. The child does exactly that and must die by
  * abort() -- SIGABRT -- not return, and not fault on some unmapped page
  * (SIGSEGV). */
 static int test_fdset_guard(void)
@@ -585,8 +578,9 @@ static int test_fdset_guard(void)
     char *cargv[] = { (char *)SELF, (char *)"fdsetoob", NULL };
     pid_t pid;
     int st = 0;
-    if (posix_spawn(&pid, SELF, NULL, NULL, cargv, environ) != 0) {
-        printf("test: fdset guard: respawn failed errno=%d\n", errno);
+    int rc = posix_spawn(&pid, SELF, NULL, NULL, cargv, environ);
+    if (rc != 0) {
+        printf("test: fdset guard: respawn failed: error %d\n", rc);
         return -1;
     }
     if (waitpid(pid, &st, 0) != pid || !WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT) {
@@ -594,17 +588,15 @@ static int test_fdset_guard(void)
                (unsigned)st);
         return -1;
     }
-    printf("test: FD_SET(socket fd) stops the program (abort) ok\n");
+    printf("test: FD_SET past the set stops the program (abort) ok\n");
     return 0;
 }
 
 static int test_round_trip(void)
 {
-    int slots_before = free_socket_slots();
-    if (slots_before < 3 || slots_before >= 64) {
-        /* 64 is the probe's own ceiling: a reading AT it is not a measurement. */
-        printf("test: %d socket slots free at start (want 3..63)\n",
-                slots_before);
+    const int free_before = lowest_free();
+    if (free_before < 0) {
+        printf("test: no descriptor free at the start errno=%d\n", errno);
         return -1;
     }
 
@@ -670,14 +662,8 @@ static int test_round_trip(void)
     }
     printf("client: read PONG (%zd bytes byte-accurate) ok\n", n);
 
-    /* SO_PEERCRED on the client side is NOT supported at v1.0 — it is an
-     * accept-side (server) query. stalk-3c open=connect made the client
-     * endpoint a devsrv conn Spoor too, so SYS_SRV_PEER rejects it by
-     * direction (the CSRVCLIENT flag): its SrvConn stamps the CONNECTOR as
-     * the peer, so a client query would mis-report the caller's own
-     * identity. The proving check is on the SERVER side above (see
-     * "server: SO_PEERCRED ..."). For now, exercise the negative path:
-     * client-side getsockopt returns ENOTSOCK. */
+    /* SO_PEERCRED is the accept side's to ask: what the kernel holds for the
+     * client's end is the client itself (SYS_srv_peer rejects it by direction). */
     {
         struct {
             int          pid;
@@ -693,20 +679,19 @@ static int test_round_trip(void)
             pthread_join(srv, NULL);
             return -1;
         }
-        if (errno != ENOTSOCK) {
+        if (errno != ENOPROTOOPT) {
             printf("client: getsockopt(SO_PEERCRED) wrong errno=%d "
-                    "(want ENOTSOCK on client-side fd at v1.0)\n", errno);
+                    "(want ENOPROTOOPT on the client's end)\n", errno);
             close(c);
             pthread_join(srv, NULL);
             return -1;
         }
-        printf("client: SO_PEERCRED client-side returns ENOTSOCK at v1.0 ok\n");
+        printf("client: SO_PEERCRED on the client's end is ENOPROTOOPT ok\n");
     }
 
     int stdio_rc = stdio_over_socket(c);   /* closes c */
     if (stdio_rc != 0) {
-        /* Do NOT join: on a libc whose fclose() strands the socket slot -- the
-         * defect this leg exists for -- the connection is still open, the
+        /* Do NOT join: on a libc whose fclose() leaves the connection open the
          * server thread is blocked in read(), and the join never returns. The
          * failure would then arrive as joey's reap deadline with no line. */
         printf("pouch-hello-sockets: FAIL stdio over socket\n");
@@ -720,17 +705,15 @@ static int test_round_trip(void)
         return -1;
     }
 
-    /* Every slot this test took must be back: the listener and the client end
-     * that was closed through its FILE. (The AF_UNIX accepted end is a plain
-     * kernel fd, not a slot.) */
-    int slots_after = free_socket_slots();
-    if (slots_after != slots_before) {
-        printf("test: socket slots leaked: %d free before, %d after\n",
-                slots_before, slots_after);
+    /* Every descriptor this test took must be back: the listener, the accepted end
+     * and the client's, which was closed through its FILE. */
+    const int free_after = lowest_free();
+    if (free_after != free_before) {
+        printf("test: a descriptor stayed open: %d was the lowest free, now %d\n",
+               free_before, free_after);
         return -1;
     }
-    printf("test: socket slots %d free before == %d after ok\n",
-           slots_before, slots_after);
+    printf("test: the lowest free descriptor is %d again ok\n", free_after);
     return 0;
 }
 
@@ -1027,14 +1010,116 @@ static int test_recv_in_parts(int s, const struct sockaddr_un *addr)
     return 0;
 }
 
+/* ---------- a socket is a descriptor like any other ---------- */
+
+#define NEED(cond, what) \
+    do { \
+        errno = 0; \
+        if (!(cond)) { \
+            printf("test: unix: %s (line %d) errno=%d\n", what, __LINE__, errno); \
+            return -1; \
+        } \
+    } while (0)
+#define SAYS(call, err) ((call) == -1 && errno == (err))
+
+/* Sockets nobody is joined to yet: as many as the table holds, each its own; the
+ * flags socket() was given; and what a call on another end answers. */
+static int test_unix_fresh(void)
+{
+    enum { MANY = 40 };
+    int f[MANY];
+    struct stat st, other;
+    const int low = lowest_free();
+    for (int i = 0; i < MANY; i++) {
+        NEED((f[i] = socket(AF_UNIX, SOCK_STREAM, 0)) >= 0, "one of 40 sockets");
+        NEED(fstat(f[i], &st) == 0 && S_ISSOCK(st.st_mode), "a socket's type");
+    }
+    NEED(fstat(f[0], &other) == 0 && other.st_ino != st.st_ino, "two sockets are two files");
+    for (int i = 0; i < MANY; i++) NEED(close(f[i]) == 0, "close");
+    NEED(lowest_free() == low, "40 sockets given back");
+
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    NEED(s >= 0, "socket with flags");
+    NEED(fcntl(s, F_GETFL) & O_NONBLOCK, "SOCK_NONBLOCK");
+    NEED(fcntl(s, F_GETFD) == FD_CLOEXEC, "SOCK_CLOEXEC");
+    char b = 0;
+    struct { int pid; unsigned uid, gid; } cred;
+    socklen_t n = sizeof cred;
+    NEED(SAYS(read(s, &b, 1), ENOTCONN), "read of a socket nobody is joined to");
+    NEED(SAYS(recv(s, &b, 1, 0), ENOTCONN), "recv of one");
+    NEED(SAYS(write(s, &b, 1), ENOTCONN), "write to one");
+    NEED(SAYS(send(s, &b, 1, MSG_NOSIGNAL), ENOTCONN), "send to one");
+    NEED(SAYS(getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cred, &n), ENOTCONN), "SO_PEERCRED of one");
+    NEED(SAYS(listen(s, 1), EINVAL), "listen before bind");
+    NEED(SAYS(accept(s, NULL, NULL), EINVAL), "accept on no listener");
+    close(s);
+    printf("test: unix: 40 sockets, their flags and their refusals ok\n");
+    return 0;
+}
+
+/* A listener that does not wait, and its two ends. */
+static int test_unix_listener(int s, const struct sockaddr_un *addr)
+{
+    const int low = lowest_free();
+    int on = -1;
+    socklen_t n = sizeof on;
+    struct pollfd p = { .fd = s, .events = POLLIN };
+    NEED(getsockopt(s, SOL_SOCKET, SO_ACCEPTCONN, &on, &n) == 0 && on == 1, "SO_ACCEPTCONN of the listener");
+    NEED(fcntl(s, F_SETFL, O_NONBLOCK) == 0 && (fcntl(s, F_GETFL) & O_NONBLOCK), "O_NONBLOCK on the listener");
+    NEED(SAYS(accept(s, NULL, NULL), EAGAIN), "accept with no client");
+    NEED(poll(&p, 1, 0) == 0, "poll of a listener with no client");
+
+    /* A copy made before is a socket of its own: it connects, the first one stays. */
+    int first = socket(AF_UNIX, SOCK_STREAM, 0), c = dup(first);
+    NEED(first >= 0 && c >= 0, "socket and dup");
+    NEED(connect(c, (const struct sockaddr *)addr, sizeof *addr) == 0, "connect of a copy");
+    NEED(SAYS(connect(c, (const struct sockaddr *)addr, sizeof *addr), EISCONN), "connect twice");
+    NEED(SAYS(write(first, "x", 1), ENOTCONN), "the socket it was copied from");
+    close(first);
+    p.revents = 0;
+    NEED(poll(&p, 1, 10000) == 1 && p.revents == POLLIN, "poll of a listener with a client");
+    fd_set r;
+    struct timeval tv = { 10, 0 };
+    FD_ZERO(&r);
+    FD_SET(s, &r);
+    NEED(select(s + 1, &r, NULL, NULL, &tv) == 1 && FD_ISSET(s, &r), "select of the listener");
+    int a = accept4(s, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    NEED(a >= 0, "accept4");
+    NEED((fcntl(a, F_GETFL) & O_NONBLOCK) && fcntl(a, F_GETFD) == FD_CLOEXEC, "accept4's flags");
+    n = sizeof on;
+    NEED(getsockopt(a, SOL_SOCKET, SO_ACCEPTCONN, &on, &n) == 0 && on == 0, "SO_ACCEPTCONN of a connection");
+    char b[16] = { 0 };
+    NEED(SAYS(read(a, b, 1), EAGAIN), "read with nothing there");
+
+    char head[] = "head", body[] = "+body", got[2][5] = { { 0 } };
+    struct iovec out[2] = { { head, 4 }, { body, 5 } }, in[2] = { { got[0], 4 }, { got[1], 5 } };
+    struct msghdr m = { .msg_iov = out, .msg_iovlen = 2 };
+    NEED(sendmsg(c, &m, MSG_NOSIGNAL) == 9, "sendmsg of two vectors");
+    tv = (struct timeval){ 10, 0 };
+    FD_ZERO(&r);
+    FD_SET(a, &r);
+    NEED(select(a + 1, &r, NULL, NULL, &tv) == 1 && FD_ISSET(a, &r), "select of a connection");
+    m = (struct msghdr){ .msg_iov = in, .msg_iovlen = 2 };
+    NEED(recvmsg(a, &m, 0) == 9 && !memcmp(got[0], "head", 4) && !memcmp(got[1], "+body", 5), "recvmsg into two");
+    NEED(SAYS(shutdown(c, SHUT_WR), EOPNOTSUPP), "shutdown of the client's end");
+    close(c);
+    p = (struct pollfd){ .fd = a, .events = POLLIN };
+    NEED(poll(&p, 1, 10000) == 1 && read(a, b, sizeof b) == 0, "end of file after the client's close");
+    close(a);
+    NEED(fcntl(s, F_SETFL, 0) == 0 && !(fcntl(s, F_GETFL) & O_NONBLOCK), "the listener waits again");
+    NEED(lowest_free() == low, "every descriptor given back");
+    printf("test: unix: a listener that does not wait, select, sendmsg ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     /* CHILD (self-respawn, the fd_set guard leg). */
     if (argc >= 2 && !strcmp(argv[1], "xproc")) return xproc_child();
 
     if (argc >= 2 && !strcmp(argv[1], "fdsetoob")) {
-        int s = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (s < 0) return 3;
+        int s = fcntl(1, F_DUPFD, FD_SETSIZE);
+        if (s < FD_SETSIZE) return 3;
         fd_set set;
         FD_ZERO(&set);
         FD_SET(s, &set);
@@ -1051,7 +1136,8 @@ int main(int argc, char **argv)
     if (test_fdset_guard() != 0)         return 1;
     struct sockaddr_un addr;
     int s = legs_listener(&addr);
-    if (s < 0 || test_recv_in_parts(s, &addr) != 0 || test_note_intr(s, &addr) != 0) return 1;
+    if (s < 0 || test_unix_fresh() != 0 || test_unix_listener(s, &addr) != 0) return 1;
+    if (test_recv_in_parts(s, &addr) != 0 || test_note_intr(s, &addr) != 0) return 1;
     close(s);
     fflush(stdout);
 

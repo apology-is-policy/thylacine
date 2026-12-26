@@ -39,7 +39,7 @@
 #         "claim on pane N reserved by conn C") and the tool moves the shell
 #         past the built leaf + focuses it; the tool exits -> tapestryd
 #         releases the reservation + fans TEV_LAYOUT -> the compositor hosts
-#         the tag in a kaua-term ("spawned ... /bin/halcyon welcome"); the
+#         the tag in a kaua-term ("spawned ... /bin/ut ... --run halcyon welcome"); the
 #         tour goes out RICH ("welcome shown (tier rich) systems N"), lists
 #         the loaded systems it read from /proc (N is not 0) and lands in the
 #         tile's transcript as objects ("presents objs"); two tiles.
@@ -230,7 +230,7 @@ proc h4d_flags {} {
 while {(!$saw_armed || !$saw_ingest || !$saw_init || !$saw_tagged || !$saw_focus || !$saw_released || !$saw_wspawn || !$saw_tier || !$saw_objs || !$saw_exit) && $tries < 80} {
     incr tries
     expect {
-        -re {ut: beacon rich \(transcript zones armed\)|halcyond: session tile ingest live|halcyond: session init: /bin/halcyon layout restore default \(pid \d+\)|tapestryd: claim on pane [0-9]+ reserved by conn [0-9]+ \(E_AGAIN\)|halcyon: tagged 1 pane\(s\) for the session compositor|halcyon: focus -> pane ([0-9]+)|tapestryd: conn [0-9]+ released [0-9]+ reserved empty leaf/leaves|halcyond: session tile leaf=([0-9]+) spawned pid=[0-9]+ [0-9]+x[0-9]+ /bin/halcyon welcome|halcyon: welcome shown \(tier (rich|none)\) systems [0-9]+\r|halcyond: session tile leaf=([0-9]+) presents objs \(([0-9]+)\)|halcyond: session init exited \(code ([0-9-]+)\)|tapestryd: session-tiling active=([0-9]+) min_w=([0-9]+) sum_w=([0-9]+) disp_w=([0-9]+)\r} {
+        -re {ut: beacon rich \(transcript zones armed\)|halcyond: session tile ingest live|halcyond: session init: /bin/halcyon layout restore default \(pid \d+\)|tapestryd: claim on pane [0-9]+ reserved by conn [0-9]+ \(E_AGAIN\)|halcyon: tagged 1 pane\(s\) for the session compositor|halcyon: focus -> pane ([0-9]+)|tapestryd: conn [0-9]+ released [0-9]+ reserved empty leaf/leaves|halcyond: session tile leaf=([0-9]+) spawned pid=[0-9]+ [0-9]+x[0-9]+ /bin/ut --home /home/michael --run halcyon welcome|halcyon: welcome shown \(tier (rich|none)\) systems [0-9]+\r|halcyond: session tile leaf=([0-9]+) presents objs \(([0-9]+)\)|halcyond: session init exited \(code ([0-9-]+)\)|tapestryd: session-tiling active=([0-9]+) min_w=([0-9]+) sum_w=([0-9]+) disp_w=([0-9]+)\r} {
             # ONE alternation: the leftmost marker in the buffer is the one
             # consumed, so a chunk carrying several markers yields them in
             # arrival order, one per iteration. Groups: 1 focus pane, 2 the
@@ -266,7 +266,7 @@ while {(!$saw_armed || !$saw_ingest || !$saw_init || !$saw_tagged || !$saw_focus
                 set W $expect_out(2,string)
                 if {$W eq $A} { lc_fail "H-4d: the welcome was hosted into the shell's own leaf" }
                 if {!$saw_released} { lc_fail "H-4d: the compositor hosted the welcome leaf $W BEFORE the tool released it -- the creator reservation did not hold" }
-                lc_step "H-4d: the compositor hosted the tag in a terminal tile (leaf $W runs /bin/halcyon welcome)"
+                lc_step "H-4d: the compositor hosted the tag in a terminal tile (leaf $W has the shell run halcyon welcome)"
             } elseif {[string match "*welcome shown*" $m]} {
                 set saw_tier 1
                 if {$expect_out(3,string) ne "rich"} {
@@ -633,7 +633,11 @@ expect {
 # read the layout since the split when that terminal ends, and must read it before it takes
 # itself for finished. The split goes over a connection of its own (`newns`), whose end
 # leaves the pane to the session: the login's own mount would keep it. Whether the pane is
-# opened before or behind the exit is a race, and both are right; a logout is not.
+# opened before or behind the exit is a race, and both are right; a logout is not. Only with the
+# exit in first has the session to read the layout before it ends, so it is done again, from the
+# terminal that opened, until that was the order once.
+set first 0
+for {set try 1} {$try <= 8 && !$first} {incr try} {
 after 2000
 if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp "echo split $W h > /tmp/beside; newns /bin/tee /dev/tapestry/layout < /tmp/beside; exit\n"} err]} {
     lc_fail "qmp-sendtext split and exit (W) failed: $err"
@@ -649,8 +653,9 @@ while {$last eq "" || !$gone} {
                 "*session logout*" { lc_fail "the session ended although a pane had been split beside its last terminal (opened: '$last')" }
                 "*spawned pid*"    { set last $expect_out(1,string) }
                 "*exited (code 0)*" {
-                    if {$expect_out(1,string) ne $W} { lc_fail "tile $expect_out(1,string) exited, not the tour's (leaf $W)" }
+                    if {$expect_out(1,string) ne $W} { lc_fail "tile $expect_out(1,string) exited, not the one that split (leaf $W)" }
                     set gone 1
+                    if {$last eq ""} { set first 1 }
                 }
                 default            { lc_fail "as the last terminal ended behind a split: $m" }
             }
@@ -660,8 +665,10 @@ while {$last eq "" || !$gone} {
     }
 }
 if {$last in [list $A $B $W]} { lc_fail "leaf $last was opened again" }
-lc_pass "a pane split just before the last terminal ended is opened (leaf $last), and the session goes on"
 set W $last
+}
+if {!$first} { lc_fail "the pane was opened before the terminal ended in all of 8 tries, so the session never had to look for it" }
+lc_pass "a pane split just before the last terminal ended is opened (leaf $W, the exit first in try [expr {$try - 1}]), and the session goes on"
 
 # --- last-tile logout -- exit the last shell -> logout ---
 #

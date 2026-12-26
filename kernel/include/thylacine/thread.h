@@ -69,6 +69,8 @@ enum thread_queue_mark {
 // value and extincts (P2-A audit R4 F42 close).
 #define THREAD_MAGIC 0x54485244C0DEFADEULL    // 'THRD' || 0xC0DE'FADE
 
+enum { STOP_PARKS, STOP_GIVES_UP, STOP_GAVE_UP };   // Thread.stop_gives_up
+
 struct Thread {
     u64                magic;     // THREAD_MAGIC
     int                tid;
@@ -519,11 +521,11 @@ struct Thread {
     // false at reader_recv_frame entry; owner-only; not rfork-propagated.
     bool               note_unwound;
 
-    // 11b-9p: scopes the caught-note recv interrupt to the WAIT path. reader_recv_frame
-    // sets this from its caught_ok param around do_reader_recv_frame; srvconn_client_recv
-    // reads it to pick tsleep_noteintr (WAIT-path election) vs tsleep (the send-path
-    // self-pump / drain / SQPOLL callers, which must NOT caught-unwind -- a drained-nothing
-    // unwind there would livelock the send retry). Owner-only; cleared at recv exit.
+    // 11b-9p: may a caught note end the reader's recv? reader_recv_frame sets this from
+    // its caught_ok param around do_reader_recv_frame; srvconn_client_recv reads it to
+    // pick tsleep_noteintr vs tsleep. The one caller that says no waits for an op that a
+    // note has interrupted already: the note stays pending, so the recv would end at once,
+    // every time. Owner-only; cleared at recv exit.
     bool               recv_caught_ok;
 
     // ARCH 8.8.3 (signal(7)'s list): may a CAUGHT note unwind this thread's
@@ -534,6 +536,13 @@ struct Thread {
     // Owner-only; KP_ZERO inits it false; not rfork-propagated. Fits the
     // padding before debug_stepover_va -- no size change.
     bool               note_interruptible;
+
+    // Whether a stop parks this thread inside the 9P client's handshake (STOP_PARKS), or ends
+    // the handshake there: STOP_GIVES_UP going in, STOP_GAVE_UP once a stop has. For the one who
+    // opens a service's name for everybody that waits for it (9p_attach.c, again_open).
+    // Owner-only; set around that one call; KP_ZERO inits it STOP_PARKS; not rfork-propagated.
+    // The last byte of the padding before debug_stepover_va -- no size change.
+    u8                 stop_gives_up;
 
     u64                debug_stepover_va;
 

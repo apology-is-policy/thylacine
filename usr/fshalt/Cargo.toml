@@ -1,0 +1,28 @@
+# fshalt -- shuts the machine down in order (docs/POWER-DESIGN.md section 5): the program begins
+# it, the library carries it through, in power-key.
+#
+# Host tests (its arguments and the texts it reads): `cargo test -p fshalt --lib
+#   --no-default-features --target <host-triple>`.
+
+[package]
+name = "fshalt"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+name = "fshalt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fshalt"
+path = "src/main.rs"
+required-features = ["device"]
+
+[features]
+default = ["device"]
+device = ["dep:libthyla-rs"]
+
+[dependencies]
+libthyla-rs = { path = "../lib/libthyla-rs", optional = true }

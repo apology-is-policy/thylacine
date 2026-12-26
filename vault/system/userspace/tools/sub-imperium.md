@@ -47,12 +47,15 @@ The Haul integration brings the necessary aux-3 implementation to main.
 
 ## Contract
 
-`imperium [dac] [chown] [kill] [post]` requests the named subset, or the whole
+`imperium [dac] [chown] [kill] [post] [power]` requests the named subset, or the whole
 imperium level when none is named. The untrusted tool prints intent and waits;
 it does not authenticate the user. Corvus renders the exact request and reads
 the distinct imperium key only inside a kernel-owned trusted episode.
 `imperium --list` reports the caller's kernel scope. `abdicate` exits its shell
 and tears down the entire elevated process subtree, including background jobs.
+
+`power` is the right to end the machine (vote M132, [[dec-2026-12-25-shutdown-in-the-driver]]): `fshalt`
+from the elevated shell begins a shutdown ([[sub-shutdown]]). The whole level has it as well.
 
 ## Mechanism
 

@@ -106,7 +106,8 @@ capability pin, and clean teardown when a process dies mid-flight.
 
 ## Error paths
 
-Both fail loudly and early. The stress program's phases assert, so a
+Both fail loudly and early. The host says on its standard error, to whoever
+typed the command, what kept it from starting. The stress program's phases assert, so a
 regression surfaces as a boot-visible failure under the multi-processor
 matrix rather than as a quiet wrong answer.
 
@@ -138,6 +139,11 @@ operations in flight at the moment a process dies — and is documented as
 best-effort with a measured margin rather than as a guarantee.
 
 ## Caveats
+
+**ptyhost starts a shell in every case.** `ptyhost` alone hosts a session of `ut`, and
+`ptyhost PROGRAM ARG...` a `ut` that runs the program (`libhalcyon::tag::hosted`,
+[[sub-libhalcyon]]): the pts needs a session that claims it, which no program but the
+shell does.
 
 **ptyhost loses what is typed behind the hosted program's quit key.** The pump
 thread forwards outer input to the pts master as it arrives, without waiting
@@ -179,11 +185,12 @@ open item, not a property.
 A raw-mode app that stops reading its master fills the m2s ring, and the
 master write of the next key returns 0 -- not an error. ptyhost's input pump
 exited on it for good (and the kaua-term, sharing the shape, tore the key
-sequence). Both now retry a zero count up to 200 x 1 ms, parked in torpor,
-before dropping the remainder; ptyhost exits its pump only on a negative
-count. The master-write lock is held across the nap, so a terminal reply
-(CPR) can wait <= 200 ms and then itself retry <= 200 ms -- a bounded 400 ms
-stall, never a deadlock, because the holder always gives up.
+sequence). Both now hold what is refused and offer it again, with what is typed
+later behind it ([[sub-ptyhold]], `typed`; until 2026-12-26 they gave each write
+200 tries and dropped the rest). ptyhost exits its pump only on a negative count.
+At the end of its own input it goes on offering while the program reads. The outer
+terminal may be a pts, whose data file cannot be polled: ptyhost polls its ready
+sibling (`kaua::source::pts_ready_fd`).
 
 
 ## Raw Loom caller ownership (October 4)

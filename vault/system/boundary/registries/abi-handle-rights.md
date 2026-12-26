@@ -3,10 +3,10 @@ id: abi-handle-rights
 type: abi
 kind: registry
 stability: append-only
-title: "The handle registry — kobj kinds, the four partitions, and the six rights"
+title: "The handle registry — kobj kinds, the five partitions, and the six rights"
 pinned-by:
-  - "_Static_assert KOBJ_KIND_COUNT == 12 (kernel/include/thylacine/handle.h)"
-  - "_Static_assert: six pairwise-disjointness + one coverage assert over the four kind masks"
+  - "_Static_assert KOBJ_KIND_COUNT == 14 (kernel/include/thylacine/handle.h)"
+  - "_Static_assert: ten pairwise-disjointness + one coverage assert over the five kind masks"
   - "_Static_assert sizeof(struct Handle) == 24, offsetof(magic) == 0"
   - "specs/handles.tla::TxKObjs / HwKObjs / SrvKObjs"
 mirrors:
@@ -14,14 +14,14 @@ mirrors:
   - "usr/lib/libthyla-rs/src/handle.rs: the typed Rights surface"
   - "stratum (thylacine-pouch-arm) src/block/bdev_thylacine.c: T_RIGHT_* (partial: READ/WRITE/MAP/SIGNAL)"
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-26
 ---
 ## The surface
 
 A handle is a per-Proc integer naming a kernel object, carrying a *kind* and
 a *rights* mask. It cannot be forged: it only ever comes from the kernel.
 
-### The twelve kinds, in four disjoint partitions
+### The thirteen kinds, in five disjoint partitions
 
 `KOBJ_INVALID = 0` is zero-init and belongs to no partition — which is what
 makes a freshly zeroed table entirely free.
@@ -61,6 +61,11 @@ address space holding its Burrow and the handle table its registered handles
 name; passing it to another Proc would be meaningless, so it is neither
 transferable nor dup-able.
 
+**Account** (`KOBJ_KIND_ACCOUNT_MASK`) — `KOBJ_ACCOUNT = 12`, the control of a memory account, and
+`KOBJ_ACCOUNT_WATCH = 13` (2026-12-26), a reader of its holder's own account. Neither is transferable, has a dup or
+is copied by a fork, so a budget's control stays with the Proc that subdivided it. A watch is a kind and not a
+control with fewer rights: whatever asks for control asks for the kind ([[abi-memory-account]]).
+
 ### The six rights
 
 | bit | name | permits |
@@ -82,13 +87,13 @@ free-slot signal. No separate free list.
 
 ## Change protocol
 
-Adding a kind: bump `KOBJ_KIND_COUNT`, add it to exactly one of the four
+Adding a kind: bump `KOBJ_KIND_COUNT`, add it to exactly one of the five
 masks, and review every switch over `kobj_kind` (`handle_release_obj`,
 `handle_acquire_obj`).
 
 **This registry is the well-guarded one, and it is worth studying as the
-model.** Seven assertions hold the partition in place: six pairwise
-disjointness checks, plus a **coverage** assert that the union of the four
+model.** Eleven assertions hold the partition in place: ten pairwise
+disjointness checks, plus a **coverage** assert that the union of the five
 masks equals every bit below `KOBJ_KIND_COUNT` except `KOBJ_INVALID`. A new
 kind that lands in two masks fails the build; a new kind that lands in *no*
 mask also fails the build. Both halves are enforced.
@@ -121,12 +126,12 @@ restate it.
 `handle.h`'s own header comment is stale in three places, all from kinds
 appended without revisiting the sentence:
 
-- "At v1.0 P2-Fc: **Nine** kobj kinds (per §18.2)" — there are twelve.
-- The enum's own comment: "Per ARCH §18.2. **Eight kinds**." — twelve.
+- "At v1.0 P2-Fc: **Nine** kobj kinds (per §18.2)" — there are thirteen.
+- The enum's own comment: "Per ARCH §18.2. **Eight kinds**." — thirteen.
 - "Type partitioning (transferable vs hw)" describes two partitions; there
-  are four.
+  are five.
 
-The count assert (`KOBJ_KIND_COUNT == 12`) is correct and enforced, so the
+The count assert (`KOBJ_KIND_COUNT == 14`, with `KOBJ_INVALID`) is correct and enforced, so the
 code is right and only the description is wrong — the same split as in
 [[abi-caps]], where the values are pinned and the narrative around them is
 not. Also stale in the same block: "Cross-Proc transfer

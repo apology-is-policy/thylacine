@@ -1,8 +1,8 @@
 // phys.c smoke test — refactored from boot_main's inline version.
 //
-// Exercises the magazine fast path (orders 0 and 9), the magazine
-// refill / drain machinery, AND a non-magazine order (>= 10 bypasses
-// magazines and hits buddy direct). Verifies the free-page count
+// Exercises the magazine fast path (single pages), the magazine
+// refill / drain machinery, AND larger blocks, which bypass the
+// magazines and hit the buddy direct. Verifies the free-page count
 // returns to baseline after `magazines_drain_all`.
 
 #include "test.h"
@@ -11,6 +11,8 @@
 #include "../../mm/magazines.h"
 #include "../../arch/arm64/gic.h"    // drain_meets_live_owners: wake each owner's CPU
 #include "../../arch/arm64/uart.h"
+#include <thylacine/memaccount.h>
+#include <thylacine/dma_handle.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
@@ -33,7 +35,7 @@ void test_phys_alloc_smoke(void) {
     // by the resident count and the test reports false drift.
     u64 baseline = test_free_pages_settled();
 
-    // Order-0 (4 KiB) allocations — exercises magazine[0] refill/drain.
+    // Order-0 (4 KiB) allocations — exercises the magazine's refill/drain.
     for (int i = 0; i < SMOKE_N; i++) {
         pages[i] = alloc_pages(0, KP_ZERO);
         TEST_ASSERT(pages[i] != NULL, "alloc_pages(0) returned NULL");
@@ -42,12 +44,11 @@ void test_phys_alloc_smoke(void) {
         free_pages(pages[i], 0);
     }
 
-    // Order-9 (2 MiB) round-trip — exercises magazine[1].
+    // Order-9 (2 MiB) and order-10 (4 MiB) round-trips — buddy direct.
     struct page *big2 = alloc_pages(9, KP_ZERO);
     TEST_ASSERT(big2 != NULL, "alloc_pages(9) returned NULL");
     free_pages(big2, 9);
 
-    // Order-10 (4 MiB) — bypasses magazines, hits buddy direct.
     struct page *big10 = alloc_pages(10, 0);
     TEST_ASSERT(big10 != NULL, "alloc_pages(10) returned NULL");
     free_pages(big10, 10);
@@ -91,6 +92,174 @@ void test_phys_leak_10k(void) {
     u64 after = test_free_pages_settled();
     TEST_ASSERT(after == baseline,
         "phys_free_pages drift after 10000-iter alloc/free");
+}
+
+// Makes the allocated block `p` one of half its order, and returns the other half, allocated too.
+static struct page *split(struct page *p) {
+    struct page *right = p + (1u << --p->order);
+    right->order    = p->order;
+    right->flags    = p->flags;
+    right->refcount = p->refcount;
+    return right;
+}
+
+// phys.parked_pages_come_back: with no block of order 10 left anywhere, one goes back in pieces,
+// the last two of them single pages, which this CPU parks. An order-10 request finds none in the
+// buddy and has to be served all the same. Whoever else allocates meanwhile finds the halves of
+// a few more such blocks, whose other halves are held.
+//
+// A thread that takes one of the pieces keeps the block apart, and one that keeps a page leaves
+// the count short, so a whole try may fail with nothing wrong. A kernel that refuses with pages
+// parked here fails every try. For pages parked on a peer the host model is the witness
+// (tools/test-magazines.py).
+#define PPC_ROOM 8
+struct ppc_try { bool premise, spare, fill, again; u64 before, after; };
+
+static struct page *volatile g_stock_page;
+static volatile bool g_stock_freed, g_stock_exited;
+static void stock_peer(void *arg) {
+    (void)arg;
+    free_pages(g_stock_page, 0);
+    __atomic_store_n(&g_stock_freed, true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_stock_exited);
+}
+static void free_on_a_peer(struct Thread *t, struct page *p) {
+    const unsigned cpu = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
+    g_stock_page = p;
+    ready_on(cpu, t);
+    (void)gic_send_ipi(cpu, IPI_RESCHED);
+    const u64 from = timer_now_ns();
+    while (!__atomic_load_n(&g_stock_freed, __ATOMIC_ACQUIRE) && timer_now_ns() - from < 5000000000ull) {}
+}
+
+// With `peer`, a thread not yet started, the last page is given back on another CPU.
+static struct ppc_try parked_pages_try(struct Thread *peer) {
+    struct ppc_try r = { .before = test_free_pages_settled() };
+    struct page *room[PPC_ROOM] = { 0 }, *held = NULL;
+    unsigned nroom = 0;
+    for (; nroom < PPC_ROOM; nroom++) {
+        struct page *p = alloc_pages(10, 0);
+        if (!p) break;
+        room[nroom] = split(p);
+        free_pages(p, 9);
+    }
+    for (struct page *p; (p = alloc_pages(10, 0)) != NULL; held = p) p->next = held;
+    r.premise = nroom == PPC_ROOM && held != NULL;
+    if (held) {
+        struct page *one = held, *got;
+        held = one->next;
+        while (one->order > 0) {
+            struct page *right = split(one);
+            free_pages(right, right->order);
+        }
+        if (peer) free_on_a_peer(peer, one);
+        else      free_pages(one, 0);
+        got = alloc_pages(10, KP_NOWAIT);
+        r.spare = got != NULL;
+        if (got) free_pages(got, 10);
+        got = alloc_user_pages_spare(account_current(), 10, 0);
+        r.fill = got != NULL;
+        if (got) free_pages(got, 10);
+        got = alloc_pages(10, 0);
+        r.again = got != NULL;
+        if (got) free_pages(got, 10);
+    }
+    while (held) {
+        struct page *p = held;
+        held = p->next;
+        p->next = NULL;
+        free_pages(p, 10);
+    }
+    for (unsigned i = 0; i < nroom; i++) free_pages(room[i], 9);
+    r.after = test_free_pages_settled();
+    return r;
+}
+
+void test_phys_parked_pages_come_back(void) {
+    struct ppc_try r = { 0 };
+    for (unsigned i = 0; i < 3; i++) {
+        r = parked_pages_try(NULL);
+        if (r.premise && !r.spare && !r.fill && r.again && r.after == r.before) return;
+    }
+    TEST_ASSERT(r.premise, "premise: there were blocks of order 10 to take");
+    TEST_ASSERT(!r.spare, "a caller that can do without is refused, and nothing drained for it");
+    TEST_ASSERT(!r.fill, "a cache's page is such a caller");
+    TEST_ASSERT(r.again, "for any other the parked pages serve the order they came from");
+    TEST_EXPECT_EQ(r.after, r.before, "and every page is back");
+}
+
+// phys.a_peers_stock_is_free: pages that are given back count as free although their CPU keeps
+// them, and the one page of a block that another CPU keeps is had here before anybody is
+// refused. The turns and the tries are for whoever else takes or gives a page meanwhile.
+#define STOCK_PAGES 4u
+#define STOCK_TURNS 16u
+static bool stock_is_counted(unsigned *kept) {
+    unsigned exact = 0;
+    *kept = 0;
+    for (unsigned turn = 0; turn < STOCK_TURNS; turn++) {
+        struct page *own[STOCK_PAGES];
+        unsigned n = 0;
+        while (n < STOCK_PAGES && (own[n] = alloc_pages(0, 0)) != NULL) n++;
+        magazines_drain_all();
+        const u64 before = phys_free_pages(), buddy = before - magazines_held_pages();
+        for (unsigned i = 0; i < n; i++) free_pages(own[i], 0);
+        const u64 after = phys_free_pages();
+        if (after - magazines_held_pages() == buddy) (*kept)++;
+        if (n == STOCK_PAGES && after == before + STOCK_PAGES) exact++;
+    }
+    return exact > STOCK_TURNS / 2u;
+}
+
+void test_phys_a_peers_stock_is_free(void) {
+    unsigned kept;
+    const bool counted = stock_is_counted(&kept);
+    TEST_ASSERT(kept > STOCK_TURNS / 2u, "premise: the CPU keeps the pages, and the buddy gets none");
+    TEST_ASSERT(counted, "a page in a CPU's stock is not counted as free");
+
+    if (smp_cpu_online_count() == 1u) return;
+    struct ppc_try r = { 0 };
+    for (unsigned i = 0; i < 3; i++) {
+        g_stock_freed = g_stock_exited = false;
+        g_stock_page  = NULL;
+        struct Thread *t = test_kthread_create_with_arg(stock_peer, NULL);
+        TEST_ASSERT(t, "no thread for the peer");
+        r = parked_pages_try(t);
+        if (!g_stock_page) {                    // never started: there was no block for it
+            g_stock_page = alloc_pages(0, 0);
+            ready(t);
+        }
+        TEST_ASSERT(test_kthread_join_free(t, &g_stock_exited), "the peer did not end");
+        if (r.premise && !r.spare && r.again) return;
+    }
+    TEST_ASSERT(r.premise, "premise: there were blocks of order 10 to take");
+    TEST_ASSERT(!r.spare, "premise: the peer keeps the page");
+    TEST_ASSERT(r.again, "refused while another CPU has the block's last page in stock");
+}
+
+// phys.big_blocks_are_never_parked: a block of any order but 0 leaves the buddy alone and is back
+// there as soon as it is freed. Another thread can move the count meanwhile, so each order has
+// three tries. Each starts with every magazine drained: a stock that the try before had filled
+// would take one block for one, as the buddy does.
+void test_phys_big_blocks_are_never_parked(void) {
+    unsigned order = 1;
+    for (; order <= MAX_ORDER; order++) {
+        u64 before = 0, held = 0, after = 0;
+        bool none = false, exact = false;
+        for (unsigned i = 0; i < 3 && !none && !exact; i++) {
+            magazines_drain_all();
+            before = phys_free_pages();
+            struct page *p = alloc_pages(order, KP_NOWAIT);
+            held = phys_free_pages();
+            if (p) free_pages(p, order);
+            after = phys_free_pages();
+            none  = p == NULL && i == 0;
+            exact = held + (1ull << order) == before && after == before;
+        }
+        if (none) break;
+        TEST_ASSERT(held + (1ull << order) == before, "a block leaves the buddy, and no other with it");
+        TEST_ASSERT(after == before, "a freed block is the buddy's at once");
+    }
+    TEST_ASSERT(order > 10, "premise: there was a block of every order up to 10");
 }
 
 // phys.drain_meets_live_owners: magazines_drain_all while three kthreads churn
@@ -228,4 +397,125 @@ void test_phys_drain_meets_live_owners(void) {
     if (smp) TEST_ASSERT(beside >= DMO_BESIDE, "too few drains ran beside an owner on another CPU");
     TEST_EXPECT_EQ(g_dmo_bad, 0u, "no page may be handed to two owners");
     TEST_EXPECT_EQ(g_dmo_short, 0u, "every owner allocation must succeed");
+}
+
+// Every block of `least` and more there is, chained through its own first words, so that the
+// next one that is asked for is there only if something gives it back.
+static struct page *hoard(unsigned least) {
+    struct page *all = NULL, *p;
+    for (unsigned o = MAX_ORDER + 1u; o-- > least;)
+        while ((p = alloc_pages(o, 0)) != NULL) {
+            u64 *w = pa_to_kva(page_to_pa(p));
+            w[0] = (u64)(uintptr_t)all;
+            w[1] = o;
+            all = p;
+        }
+    return all;
+}
+
+static void hoard_back(struct page *all) {
+    while (all) {
+        const u64 *w = pa_to_kva(page_to_pa(all));
+        struct page *next = (struct page *)(uintptr_t)w[0];
+        free_pages(all, (unsigned)w[1]);
+        all = next;
+    }
+}
+
+#define STOCKED 9u      // a block of 2 MiB, which one page elsewhere keeps apart
+
+static struct page *g_idle_block;
+static unsigned g_idle_asked;
+static u32 idle_gives(u32 want) {
+    (void)want;
+    g_idle_asked++;
+    if (!g_idle_block) return 0;
+    free_pages(g_idle_block, STOCKED);
+    g_idle_block = NULL;
+    return 1u << STOCKED;
+}
+
+// Memory that is given up, a page at a time and for ever, and makes no block. Far past what a call
+// may ask it says that there is no more, so that a call without an end is a red and no hang.
+#define CRUMBS_MOST 4096u
+static unsigned g_crumbs_asked;
+static u32 crumbs(u32 want) {
+    (void)want;
+    return ++g_crumbs_asked < CRUMBS_MOST ? 1u : 0u;
+}
+
+// phys.a_block_that_cannot_be_made_is_given_up: a call asks a few times, though there is always
+// more to have, and for a block larger than any it can hope for it does not ask.
+void test_phys_a_block_that_cannot_be_made_is_given_up(void) {
+    capacity_reclaim_only_for_test(crumbs);
+    struct page *all = hoard(STOCKED);
+    u32 charged = capacity_pool_charged();
+    g_crumbs_asked = 0;
+    struct page *user = alloc_user_pages(STOCKED, 0, false);
+    unsigned user_asked = g_crumbs_asked;
+    g_crumbs_asked = 0;
+    struct page *big = alloc_user_pages(STOCKED + 1u, 0, false);
+    unsigned big_asked = g_crumbs_asked;
+    u32 after = capacity_pool_charged();
+    if (user) free_pages(user, STOCKED);
+    if (big) free_pages(big, STOCKED + 1u);
+    hoard_back(all);
+    capacity_reclaim_restore_for_test();
+
+    TEST_ASSERT(all, "no blocks to begin with");
+    TEST_ASSERT(!user && !big, "a block out of nothing");
+    TEST_ASSERT(user_asked > 1u, "one page is no block, and it did not ask again");
+    TEST_ASSERT(user_asked <= 64u, "it goes on asking, with the caller's lock held");
+    TEST_ASSERT(big_asked == 0u, "others' idle memory was asked for a block that it cannot make");
+    TEST_ASSERT(after == charged, "a refusal left its charge");
+}
+
+// phys.idle_memory_goes_for_a_block: room in the pool and no block. Idle memory that holds the last
+// one gives it up for a program, for the TCB and for device memory. A cache and a caller that can
+// do without ask for nothing, and a refusal charges nothing.
+void test_phys_idle_memory_goes_for_a_block(void) {
+    capacity_reclaim_only_for_test(idle_gives);
+    struct page *held = alloc_pages(STOCKED, 0);
+    struct page *all = hoard(STOCKED);
+    u32 charged = capacity_pool_charged();
+
+    g_idle_block = held;
+    g_idle_asked = 0;
+    struct page *cache = alloc_user_pages_spare(account_root(), STOCKED, 0);
+    struct page *brisk = alloc_user_pages(STOCKED, KP_NOWAIT, false);
+    struct page *huge  = alloc_pages_reclaiming(MAX_ORDER + 1u, 0);
+    unsigned without = g_idle_asked;
+    struct page *user = alloc_user_pages(STOCKED, 0, false);
+    unsigned user_asked = g_idle_asked;
+    u32 user_charged = capacity_pool_charged() - charged;
+    struct page *more = alloc_user_pages(STOCKED, 0, false);
+    unsigned more_asked = g_idle_asked;
+    u32 more_charged = capacity_pool_charged() - charged;
+
+    g_idle_block = user;
+    struct page *tcb = alloc_user_pages(STOCKED, 0, true);
+    bool tcb_given = g_idle_block == NULL;
+    if (tcb) g_idle_block = tcb;
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create_weave((size_t)PAGE_SIZE << STOCKED, &err);
+    bool given = g_idle_block == NULL;
+
+    if (k) kobj_dma_unref(k);
+    if (cache) free_pages(cache, STOCKED);
+    if (brisk) free_pages(brisk, STOCKED);
+    if (more) free_pages(more, STOCKED);
+    if (g_idle_block) free_pages(g_idle_block, STOCKED);
+    g_idle_block = NULL;
+    hoard_back(all);
+    capacity_reclaim_restore_for_test();
+
+    TEST_ASSERT(held && all, "no blocks to begin with");
+    TEST_ASSERT(!cache && !brisk && !huge, "a block out of nothing");
+    TEST_ASSERT(without == 0u, "idle memory was asked for who can do without it");
+    TEST_ASSERT(user != NULL, "refused while idle memory holds the block");
+    TEST_ASSERT(user_asked == 1u && user_charged == 1u << STOCKED, "asked or charged more than once");
+    TEST_ASSERT(more == NULL && more_asked == 2u, "a second block out of nothing");
+    TEST_ASSERT(more_charged == 1u << STOCKED, "a refusal left its charge");
+    TEST_ASSERT(tcb != NULL && tcb_given, "the TCB is refused while idle memory holds the block");
+    TEST_ASSERT(k != NULL && given, "device memory is refused while idle memory holds the block");
 }

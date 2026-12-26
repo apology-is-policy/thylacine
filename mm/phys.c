@@ -248,7 +248,7 @@ u64 phys_total_pages(void) {
 }
 
 u64 phys_free_pages(void) {
-    return g_zone0.total_free_pages;
+    return g_zone0.total_free_pages + magazines_held_pages();
 }
 
 u64 phys_reserved_pages(void) {
@@ -289,11 +289,13 @@ static struct pressure g_user_pool_pressure;
 
 void capacity_init(void) {
     if (g_user_pool_pages) extinction("capacity_init called twice");
-    u64 total   = phys_total_pages();
-    u64 reserve = total / 8;
+    // Not of all RAM: what the boot image and the kernel have by now never comes back, and a
+    // pool that promised it would let programs take the last free page and the reserve with it.
+    u64 free    = phys_free_pages();
+    u64 reserve = phys_total_pages() / 8;
     if (reserve < CAPACITY_RESERVE_MIN_PAGES) reserve = CAPACITY_RESERVE_MIN_PAGES;
-    if (reserve > total / 2)                  reserve = total / 2;   // a tiny guest keeps a pool
-    u64 pool = total - reserve;
+    if (reserve > free / 2)                   reserve = free / 2;    // a tiny guest keeps a pool
+    u64 pool = free - reserve;
     if (pool == 0)             extinction("capacity_init: no RAM left for a user pool");
     if (pool > 0xFFFFFFFFull)  pool = 0xFFFFFFFFull;                  // u32 pages: 16 TiB
     g_user_reserve_pages = (u32)reserve;
@@ -378,56 +380,76 @@ u32 capacity_pool_unpark_all_for_test(void) {
 }
 #endif // KERNEL_TESTS
 
-static capacity_reclaim_fn g_capacity_reclaim;
-void capacity_set_reclaim(capacity_reclaim_fn fn) { g_capacity_reclaim = fn; }
+#define CAPACITY_RECLAIM_MAX 2
+static capacity_reclaim_fn g_capacity_reclaim[CAPACITY_RECLAIM_MAX];
+void capacity_set_reclaim(capacity_reclaim_fn fn) {
+    for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX; i++) {
+        if (!g_capacity_reclaim[i]) { g_capacity_reclaim[i] = fn; return; }
+    }
+    extinction("capacity_set_reclaim: no room for another");
+}
+
 #ifdef KERNEL_TESTS
-capacity_reclaim_fn capacity_swap_reclaim_for_test(capacity_reclaim_fn fn) {
-    return __atomic_exchange_n(&g_capacity_reclaim, fn, __ATOMIC_RELAXED);
+static bool g_reclaim_replaced;
+static capacity_reclaim_fn g_reclaim_stand_in;
+void capacity_reclaim_only_for_test(capacity_reclaim_fn fn) {
+    g_reclaim_stand_in = fn;
+    __atomic_store_n(&g_reclaim_replaced, true, __ATOMIC_RELEASE);
+}
+void capacity_reclaim_restore_for_test(void) {
+    __atomic_store_n(&g_reclaim_replaced, false, __ATOMIC_RELEASE);
 }
 #endif
+
+static u32 capacity_reclaim(u32 want) {
+#ifdef KERNEL_TESTS
+    if (__atomic_load_n(&g_reclaim_replaced, __ATOMIC_ACQUIRE))
+        return g_reclaim_stand_in ? g_reclaim_stand_in(want) : 0u;
+#endif
+    u32 got = 0;
+    for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX && got < want && g_capacity_reclaim[i]; i++)
+        got += g_capacity_reclaim[i](want - got);
+    return got;
+}
 
 // ---------------------------------------------------------------------------
 // Public alloc / free API.
 // ---------------------------------------------------------------------------
 
+void pages_zero(struct page *p, size_t n) {
+    // Through the kernel's direct map, which no TTBR0 change touches.
+    u64 *q = pa_to_kva(page_to_pa(p));
+    for (size_t i = 0; i < n * (PAGE_SIZE / 8); i++) q[i] = 0;
+
+    // Drained into the inner-shareable domain before the caller has the pages:
+    // another CPU may map one at another VA (a user page fault installs the PTE
+    // there) and must not read what was in it before.
+    __asm__ __volatile__("dsb ish" ::: "memory");
+}
+
 struct page *alloc_pages(unsigned order, unsigned flags) {
     struct page *p = mag_alloc(order);
     if (!p) {
-        // Magazine miss (or order isn't magazine-managed). Buddy direct.
+        // More than a single page, or a magazine miss. Buddy direct.
         p = buddy_alloc(&g_zone0, order);
     }
+    // The single pages that the CPUs keep parked are free memory, and each keeps the block around
+    // it from merging until the buddy has it: only a caller that can do without is refused before
+    // that.
+    if (!p && order <= MAX_ORDER && !(flags & KP_NOWAIT)) p = mag_alloc_last(order);
     if (!p) return NULL;
 
-    if (flags & KP_ZERO) {
-        // P3-Bb: zero the allocated region via the kernel direct map.
-        // Pre-P3-Bb this used TTBR0 identity (PA-as-VA); now we use
-        // the high-VA direct map at KERNEL_DIRECT_MAP_BASE so the
-        // zeroing loop is unaffected by future TTBR0 changes.
-        u64 *q = pa_to_kva(page_to_pa(p));
-        u64 n  = (1ull << order) << PAGE_SHIFT;
-        for (u64 i = 0; i < n / 8; i++) q[i] = 0;
-
-        // F5 (audit-r-memory-model): drain the zeroing stores into the
-        // inner-shareable domain before returning the PA to the caller.
-        // At single-CPU v1.0 this is benign (store-to-load forwarding
-        // serves any same-CPU reload), but at Phase 5+ SMP a second
-        // CPU mapping the same PA via a different VA (e.g., the user
-        // page-fault handler installs a PTE on another CPU and the
-        // user faults in to it) could see pre-zero garbage without
-        // this barrier. Trivial cost (single dsb ish per allocation);
-        // defense-in-depth.
-        __asm__ __volatile__("dsb ish" ::: "memory");
-    }
+    if (flags & KP_ZERO) pages_zero(p, (size_t)1 << order);
     return p;
 }
 
 // What a refused charge of `n` is short by: the pages that have to leave the
-// pool for it to land. An exempt overshoot (the TCB charged past the size) is
-// folded into the one request, so the reclaim scans its cache once per
-// allocation rather than once per page of the overshoot, each scan under the
-// faulter's address-space lock (B-1a' audit F19). Never 0: the charge was
-// refused, so at least one page is wanted; the read can race a return that
-// already made room, in which case the retry simply lands.
+// pool for it to land, an exempt overshoot (the TCB charged past the size)
+// among them. The reclaim is asked for all of it, so that a step does as much
+// as its bound allows and scans its cache once for that, not once per page
+// (B-1a' audit F19). Never 0: the charge was refused, so at least one page is
+// wanted; the read can race a return that already made room, in which case the
+// retry simply lands.
 static u32 pool_shortfall(u32 n) {
     u64 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
     u64 pool = g_user_pool_pages;
@@ -436,12 +458,12 @@ static u32 pool_shortfall(u32 n) {
 }
 
 // A refusal is first an offer to reclaim what the machine can spare (an idle
-// image's pages), asked for the whole shortfall at once; the charge is asked
-// again until it lands or nothing is left to reclaim. An exempt charge never
+// image's pages, then cached ones); the charge is asked again until it lands
+// or nothing is left to reclaim. An exempt charge never
 // refuses, so the TCB never reclaims and never waits on it.
 bool capacity_charge(u32 npages, bool exempt) {
     while (!pool_charge(npages, exempt)) {
-        if (!g_capacity_reclaim || g_capacity_reclaim(pool_shortfall(npages)) == 0) return false;
+        if (capacity_reclaim(pool_shortfall(npages)) == 0) return false;
     }
     return true;
 }
@@ -450,24 +472,43 @@ void capacity_uncharge(u32 npages) {
     pool_uncharge(npages);
 }
 
-struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
-    return alloc_user_pages_for(account_current(), order, flags, exempt);
+// Idle pages lie anywhere, so as many as a block has seldom make one: a call asks for the
+// largest block's at a time, and so often and no more, for its caller may hold as->lock. Pages
+// from anywhere do not make a still larger block, and asking would take what others can use
+// for nothing.
+#define BLOCK_RECLAIM_ORDER 9u
+#define BLOCK_RECLAIM_TURNS 16u
+
+struct page *alloc_pages_reclaiming(unsigned order, unsigned flags) {
+    struct page *p = alloc_pages(order, flags);
+    if (order > BLOCK_RECLAIM_ORDER || (flags & KP_NOWAIT)) return p;
+    for (unsigned turn = 0; !p && turn < BLOCK_RECLAIM_TURNS; turn++) {
+        if (capacity_reclaim(1u << BLOCK_RECLAIM_ORDER) == 0) break;
+        p = alloc_pages(order, flags);
+    }
+    return p;
 }
 
-struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
-                                  unsigned flags, bool exempt) {
+// `ask`: a limit is asked, and before the pool, which reclaims before it refuses. That takes
+// the accounts' lock, so a caller that may hold a spinlock has a block only where no limit is.
+// Without `reclaim` the caller takes only what is free, and does without or asks again: nobody
+// is told of its refusal.
+static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, unsigned flags,
+                               bool exempt, bool reclaim, bool ask) {
     if (order > MAX_ORDER) return NULL;
     u32 n = 1u << order;
-    // The account's limits before the pool, which reclaims before it refuses.
-    if (!account_admit(sponsor, CLASS_ALLOC, n)) return NULL;
+    if (!(!ask    ? account_admit_unlimited(sponsor, CLASS_ALLOC, n)
+          : reclaim ? account_admit(sponsor, CLASS_ALLOC, n)
+                    : account_admit_quiet(sponsor, CLASS_ALLOC, n)))
+        return NULL;
     struct page *p = NULL;
-    if (capacity_charge(n, exempt)) {
-        p = alloc_pages(order, flags);
+    if (reclaim ? capacity_charge(n, exempt) : pool_charge(n, exempt)) {
+        p = alloc_pages_reclaiming(order, flags);
         if (!p) pool_uncharge(n);
     }
     if (!p) {
         account_refund(sponsor, CLASS_ALLOC, n);
-        account_refused(sponsor);
+        if (reclaim) account_refused(sponsor);
         return NULL;
     }
     // The tag rides the block's HEAD page: the descriptor the buddy keys
@@ -475,6 +516,42 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
     p->flags |= PG_USER;
     account_sponsor_admitted(p, sponsor);
     return p;
+}
+
+struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
+                                  unsigned flags, bool exempt) {
+    return user_block(sponsor, order, flags, exempt, !(flags & KP_NOWAIT), true);
+}
+
+struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
+    return alloc_user_pages_for(account_current(), order, flags, exempt);
+}
+
+struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags) {
+    return user_block(sponsor, order, flags | KP_NOWAIT, false, false, false);
+}
+
+static unsigned bytes_order(size_t bytes) {
+    unsigned order = 0;
+    while (((size_t)PAGE_SIZE << order) < bytes) order++;
+    return order;
+}
+
+void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned flags,
+                       bool spare, bool exempt) {
+    unsigned order = bytes_order(bytes);
+    struct page *pg = spare ? alloc_user_pages_spare(sponsor, order, flags)
+                            : user_block(sponsor, order, flags, exempt, true, false);
+    return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
+}
+
+void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt) {
+    struct page *pg = user_block(sponsor, bytes_order(bytes), flags, exempt, true, true);
+    return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
+}
+
+void free_user_bytes(void *at, size_t bytes) {
+    if (at) free_pages(pa_to_page(kva_to_pa(at)), bytes_order(bytes));
 }
 
 void free_pages(struct page *p, unsigned order) {

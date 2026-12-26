@@ -162,11 +162,31 @@ pub fn dec(mut n: u64, buf: &mut [u8; 21]) -> &[u8] {
     &buf[..i]
 }
 
+const VALUE_X: usize = 12;
+const KEY_TEXT: &[u8] = b"authenticate against the imperium key for ";
+
+// Where each word goes, as (column, row from 0), and how many rows that adds. One that would reach
+// the frame begins a new row at `back`: a name that is cut is a right that nobody has read.
+fn places(words: &[&[u8]], from: usize, back: usize, gap: usize) -> (Vec<(usize, usize)>, usize) {
+    let (mut x, mut row) = (from, 0);
+    let mut at = Vec::with_capacity(words.len());
+    for word in words {
+        if x > back && x + word.len() > PROVINCIA_COLS - 2 {
+            (x, row) = (back, row + 1);
+        }
+        at.push((x, row));
+        x += word.len() + gap;
+    }
+    (at, row)
+}
+
 // The conferral surface. Everything the grant will contain is on it BEFORE the
 // key prompt (section 3's load-bearing property: no program can trick the
 // operator into a wider imperium than the one displayed).
 pub fn compose_provincia(p: &Provincia, out: &mut Vec<u8>) {
-    let mut g = Grid::new(PROVINCIA_COLS, 11);
+    let (caps_at, caps_more) = places(p.caps_names, VALUE_X, VALUE_X, 2);
+    let (user_at, user_more) = places(&[p.user], 3 + KEY_TEXT.len(), 3, 0);
+    let mut g = Grid::new(PROVINCIA_COLS, 11 + caps_more + user_more);
     g.frame(b"CONFERRING IMPERIUM -- provincia");
     g.put(3, 2, b"to:      ", ATTR_NONE);
     g.put(12, 2, p.user, ATTR_BOLD);
@@ -181,24 +201,40 @@ pub fn compose_provincia(p: &Provincia, out: &mut Vec<u8>) {
     g.put(3, 3, b"level:   ", ATTR_NONE);
     g.put(12, 3, p.level, ATTR_NONE);
     g.put(3, 4, b"caps:    ", ATTR_NONE);
-    let mut cx = 12;
-    for name in p.caps_names {
-        g.put(cx, 4, name, ATTR_BOLD);
-        cx += name.len() + 2;
+    for (name, &(x, row)) in p.caps_names.iter().zip(&caps_at) {
+        g.put(x, 4 + row, name, ATTR_BOLD);
     }
-    g.put(3, 5, b"axe:     ", ATTR_NONE);
+    let y = 5 + caps_more;
+    g.put(3, y, b"axe:     ", ATTR_NONE);
     if p.axe {
-        g.put(12, 5, b"YES (CAP_KILL -- power of life and death)", ATTR_BOLD);
+        g.put(
+            VALUE_X,
+            y,
+            b"YES (CAP_KILL -- power of life and death)",
+            ATTR_BOLD,
+        );
     } else {
-        g.put(12, 5, b"no", ATTR_NONE);
+        g.put(VALUE_X, y, b"no", ATTR_NONE);
     }
-    g.put(3, 6, b"term:    ", ATTR_NONE);
-    put_term(&mut g, 12, 6, p.term_ns);
-    g.put(30, 6, b"propagating: ", ATTR_NONE);
-    g.put(43, 6, if p.propagating { b"yes" } else { b"no" }, ATTR_NONE);
-    g.put(3, 8, b"authenticate against the imperium key for ", ATTR_NONE);
-    g.put(3 + 42, 8, p.user, ATTR_BOLD);
-    g.put(3, 9, b"(Enter with no key, or Ctrl-C, declines)", ATTR_NONE);
+    g.put(3, y + 1, b"term:    ", ATTR_NONE);
+    put_term(&mut g, VALUE_X, y + 1, p.term_ns);
+    g.put(30, y + 1, b"propagating: ", ATTR_NONE);
+    g.put(
+        43,
+        y + 1,
+        if p.propagating { b"yes" } else { b"no" },
+        ATTR_NONE,
+    );
+    g.put(3, y + 3, KEY_TEXT, ATTR_NONE);
+    for &(x, row) in &user_at {
+        g.put(x, y + 3 + row, p.user, ATTR_BOLD);
+    }
+    g.put(
+        3,
+        y + 4 + user_more,
+        b"(Enter with no key, or Ctrl-C, declines)",
+        ATTR_NONE,
+    );
     out.extend_from_slice(b"\r\n");
     g.rasterize(out);
 }
@@ -253,4 +289,84 @@ pub fn compose_verdict(line: &[u8], out: &mut Vec<u8>) {
     g.put(0, 0, line, ATTR_BOLD);
     g.rasterize(out);
     out.extend_from_slice(b"\r\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::string::String;
+
+    // The panel's rows, without the bold.
+    fn panel(user: &[u8], caps_names: &[&[u8]]) -> Vec<String> {
+        let mut out = Vec::new();
+        let p = Provincia {
+            user,
+            pid: u32::MAX,
+            level: b"imperium",
+            caps_names,
+            axe: true,
+            term_ns: 0,
+            propagating: true,
+        };
+        compose_provincia(&p, &mut out);
+        let text = String::from_utf8(out)
+            .unwrap()
+            .replace("\x1b[1m", "")
+            .replace("\x1b[0m", "");
+        text.split("\r\n")
+            .filter(|row| !row.is_empty())
+            .map(String::from)
+            .collect()
+    }
+
+    fn words(rows: &[String], from: &str, to: &str) -> Vec<String> {
+        let at = |label: &str| {
+            rows.iter()
+                .position(|row| row[1..].trim_start().starts_with(label))
+                .unwrap()
+        };
+        rows[at(from)..at(to)]
+            .iter()
+            .flat_map(|row| row[1..PROVINCIA_COLS - 1].split_whitespace())
+            .filter(|word| *word != from)
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn every_right_and_every_user_is_shown_whole_inside_the_frame() {
+        const NAMES: [&str; 8] = [
+            "CAP_DAC_OVERRIDE",
+            "CAP_CHOWN",
+            "CAP_KILL",
+            "CAP_DEBUG",
+            "CAP_JIT",
+            "CAP_POST_SERVICE",
+            "CAP_POWER",
+            "CAP_AUDIO_GRAPH",
+        ];
+        for user_len in [1, 7, 17, 18, 32] {
+            let user = "u".repeat(user_len);
+            for set in 1u32..256 {
+                let asked: Vec<&str> = (0..8)
+                    .filter(|i| set & (1 << i) != 0)
+                    .map(|i| NAMES[i])
+                    .collect();
+                let bytes: Vec<&[u8]> = asked.iter().map(|name| name.as_bytes()).collect();
+                let rows = panel(user.as_bytes(), &bytes);
+                for row in &rows {
+                    let edge = |c: Option<char>| matches!(c, Some('|' | '+'));
+                    assert!(
+                        row.len() == PROVINCIA_COLS
+                            && edge(row.chars().next())
+                            && edge(row.chars().last()),
+                        "{row}"
+                    );
+                }
+                assert_eq!(words(&rows, "caps:", "axe:"), asked);
+                assert_eq!(words(&rows, "to:", "level:")[0], user);
+                assert_eq!(words(&rows, "authenticate", "(Enter").last(), Some(&user));
+            }
+        }
+    }
 }

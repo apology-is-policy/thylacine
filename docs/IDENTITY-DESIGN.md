@@ -1483,11 +1483,11 @@ what is wrong with the last component.
 |---|---|---|---|---|
 | the root | `EISDIR` | `EBUSY` | `EEXIST` | `EBUSY` |
 | `.` | `EISDIR` | `EINVAL` | `EEXIST` | `EBUSY` |
-| `..` | `EISDIR` | `EEXIST` (Linux: `ENOTEMPTY`) | `EEXIST` | `EBUSY` |
+| `..` | `EISDIR` | `ENOTEMPTY` | `EEXIST` | `EBUSY` |
 | ends in `/` | `EISDIR` for a directory, `ENOTDIR` for anything else, `ENOENT` for nothing | as without it | as without it | allowed when the source is a directory, else `ENOTDIR`; `ENOENT` for no source |
 
-`rmdir("..")`: POSIX allows `EEXIST` and `ENOTEMPTY` alike; the errno registry has
-no name for the second (ERRORS.md), and only a server's crosses by value.
+`rmdir("..")`: POSIX allows `EEXIST` and `ENOTEMPTY` alike; the kernel says
+Linux's, as the servers do (`T_E_NOTEMPTY`, operator vote 223).
 A rename whose two directories are on different devices answers `EXDEV` before
 the rule about the ending `/`. An empty path is `ENOENT`; a path over
 `SYS_OPEN_PATH_MAX`, or a last component over `SYS_WALK_OPEN_NAME_MAX`, is

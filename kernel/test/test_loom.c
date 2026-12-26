@@ -2903,6 +2903,84 @@ void test_loom_sqpoll_wait_tells_of_room(void) {
     TEST_EXPECT_EQ(tail, 10u, "both of them ended");
 }
 
+// An SQE the poll thread has not taken is work a wait counts. The ring says it has a poll thread and
+// has none, so that what it has not taken stays there until the test, a plain ring's driver for one
+// ENTER, takes it.
+static bool untaken_wait(u32 slot, bool *asleep, bool *ended, u32 *posted) {
+    struct Loom *l = loom_create(4, 4, false);
+    if (!l) return false;
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    loom_stage_sqe(l, 0, LOOM_OP_NOP, 0, 0, 0, 0x0DF4u);
+    ((u32 *)(l->ring_kva + l->sq_array_off))[0] = slot;
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&l->sqpoll, current_thread(), __ATOMIC_RELEASE);
+    g_lwa_ring   = l;
+    g_lwa_submit = 1;
+    struct Thread *t = lwa_spawn();
+    // Asleep on the CQ's list, not only "not back yet": so looks a waiter nobody has run.
+    if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE) ||
+                                 (!poll_waiter_list_empty(&l->cq_waiters) && t->state == THREAD_SLEEPING));
+    *asleep = t && !poll_waiter_list_empty(&l->cq_waiters) && t->state == THREAD_SLEEPING;
+    __atomic_store_n(&l->sqpoll, NULL, __ATOMIC_RELEASE);
+    (void)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+    if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    *ended  = __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE);
+    *posted = __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE);
+    if (t && !lwa_rescue(l, t)) return false;      // it still holds the ring: leak both
+    loom_unref(l);
+    return t != NULL;
+}
+void test_loom_sqpoll_wait_counts_the_untaken(void) {
+    bool asleep = false, ended = false, gone = false, over = false;
+    u32  posted = 0, none = 9;
+    bool ok  = untaken_wait(0, &asleep, &ended, &posted);
+    bool ok2 = untaken_wait(77, &gone, &over, &none);
+    TEST_ASSERT(ok && ok2, "both waits ended");
+    TEST_ASSERT(asleep && ended && posted == 1, "it waits for the SQE's completion, and has it");
+    TEST_ASSERT(gone, "a slot that names no entry is counted as well");
+    TEST_ASSERT(over && none == 0, "dropped, it ends the wait with nothing");
+}
+
+// The program reaps and then polls. Nobody told the kthread, asleep over held ops, of the room.
+// A poll that will not sleep brings no hook, and tells as well.
+struct told { bool ran, held, heard; short re; u32 tail; };
+static struct told poll_after_reap(bool sleeps) {
+    struct told r = { false, false, false, 0, 0 };
+    struct Proc *p = test_proc_make();
+    if (!p) return r;
+    struct Handle hd;
+    struct Loom *l = lsh_ring(p, &hd);
+    if (!l) { test_proc_drop(p); return r; }
+    r.ran = true;
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    r.held = lsh_held(l);
+    __atomic_store_n(&h->cq_head, 8u, __ATOMIC_RELEASE);
+    struct Rendez z;
+    struct poll_waiter pw;
+    rendez_init(&z);
+    poll_waiter_init(&pw, &z);
+    r.re = loom_poll(l, POLLIN, sleeps ? &pw : NULL);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == 10u);
+    r.tail  = __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE);
+    r.heard = __atomic_load_n(&pw.ready, __ATOMIC_ACQUIRE);
+    if (sleeps) poll_waiter_list_unregister(&pw);
+    pw.magic = 0;
+    (void)loom_enter(l, 0, 0, 0);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == 10u);
+    handle_put(&hd);
+    test_proc_drop(p);
+    return r;
+}
+void test_loom_poll_tells_of_room(void) {
+    struct told s = poll_after_reap(true), n = poll_after_reap(false);
+    TEST_ASSERT(s.ran && n.ran, "two SQPOLL rings");
+    TEST_ASSERT(s.held && n.held, "two ops held, the CQ full, the kthread asleep");
+    TEST_EXPECT_EQ((int)s.re | (int)n.re, 0, "control: all reaped, there is nothing to read yet");
+    TEST_EXPECT_EQ(s.tail, 10u, "the poll woke the kthread, and both held ops ended");
+    TEST_ASSERT(s.heard, "and the poller hears of it");
+    TEST_EXPECT_EQ(n.tail, 10u, "a poll with timeout 0 wakes it too");
+}
+
 // A wait for more completions than the CQ holds is one for as many as it holds: full, it holds
 // back the rest.
 void test_loom_wait_is_bounded_by_the_cq(void) {
@@ -3040,6 +3118,99 @@ void test_loom_link_binds_the_next_sqe(void) {
     loom_unref(l);
     TEST_ASSERT(freed == STEPS, "each entry has gone back before the next SQE comes");
     TEST_ASSERT(wrong == 0 && tail == STEPS - 1u, "a failure cancels what is linked to it, and nothing else");
+}
+
+// A held chain that opens is sent in one call, and that costs its length: a look goes
+// on from the entry the last one took.
+void test_loom_chain_costs_its_length(void) {
+    enum { N = 256 };
+    struct Loom *l = loom_create(N, N, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    const struct loom_cqe *cqes = (const struct loom_cqe *)(l->ring_kva + l->cqe_off);
+    spin_lock(&l->lock);
+    l->admitting = 1;                               // a sibling, mid-submit: the barrier holds
+    spin_unlock(&l->lock);
+    for (u32 i = 0; i < N; i++)
+        loom_stage_sqe(l, i, LOOM_OP_NOP, i == 0 ? LOOM_SQE_DRAIN : 0, 0, 0, 0xC4000u + i);
+    __atomic_store_n(&h->sq_tail, (u32)N, __ATOMIC_RELEASE);
+    int took = loom_enter(l, N, 0, LOOM_ENTER_NONBLOCK);
+    u32 held = l->chain_len, early = l->cq_tail;
+    spin_lock(&l->lock);
+    l->admitting = 0;
+    spin_unlock(&l->lock);
+
+    u64 steps = loom_look_steps_for_test();
+    int again = loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    steps = loom_look_steps_for_test() - steps;
+    u32 sent = l->cq_tail, wrong = 0;
+    for (u32 i = 0; i < N; i++) if (cqes[i].user_data != 0xC4000u + i || cqes[i].result != 0) wrong++;
+    bool idle = loom_idle_for_test(l);
+    loom_unref(l);
+    TEST_ASSERT(took == N && held == N && early == 0, "fixture: all of it is held");
+    TEST_ASSERT(again == 0 && sent == N && wrong == 0, "one call sends all of it, in order");
+    TEST_ASSERT(steps >= N && steps <= 3u * N, "and passes each entry a few times, not once for each other");
+    TEST_ASSERT(idle, "the entries are back");
+}
+
+// What a look has passed can open behind it, and the chain can go back to the ring
+// while an entry of it is being sent.
+static u32 g_look_n, g_look_kind;
+static void loom_look_hook_fn(struct Loom *l) {
+    if (++g_look_n != 2) return;                    // after the first entry was sent
+    loom_look_hook_for_test(NULL);
+    if (g_look_kind == 0) loom_chain_mark_for_test(l, 1, true);   // its predecessor's reply
+    else                  (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);   // a sibling's call
+}
+
+static const char *look_case(u32 kind) {
+    struct Loom *l = loom_create(8, 8, false);
+    if (!l) return "loom_create";
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    const struct loom_cqe *cqes = (const struct loom_cqe *)(l->ring_kva + l->cqe_off);
+    const char *err = NULL;
+    // 0: a barrier that is done; an entry in flight; the one linked to it; one more, which
+    //    is sent first; a barrier, which is to wait for all of them.
+    // 1: a barrier alone.
+    const u32 n = kind == 0 ? 5 : 1;
+    spin_lock(&l->lock);
+    l->admitting = 1;
+    spin_unlock(&l->lock);
+    for (u32 i = 0; i < n; i++)
+        loom_stage_sqe(l, i, LOOM_OP_NOP, i % 4u == 0 ? LOOM_SQE_DRAIN : i == 1 ? LOOM_SQE_LINK : 0,
+                       0, 0, 0xB0u + i);
+    __atomic_store_n(&h->sq_tail, n, __ATOMIC_RELEASE);
+    if (loom_enter(l, n, 0, LOOM_ENTER_NONBLOCK) != (int)n || l->chain_len != n || l->cq_tail != 0)
+        err = "fixture: all are held";
+    if (kind == 0) {
+        loom_chain_mark_for_test(l, 0, true);
+        loom_chain_mark_for_test(l, 1, false);
+    }
+    spin_lock(&l->lock);
+    l->admitting = 0;
+    spin_unlock(&l->lock);
+    g_look_n    = 0;
+    g_look_kind = kind;
+    loom_look_hook_for_test(loom_look_hook_fn);
+    (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    loom_look_hook_for_test(NULL);
+    u32 sent = l->cq_tail;
+    if (!err && g_look_n < 2) err = "fixture: a second look was due";
+    if (!err && kind == 0 && !(sent == 3 && cqes[0].user_data == 0xB3u && cqes[1].user_data == 0xB2u &&
+                               cqes[2].user_data == 0xB4u))
+        err = "an entry that opened behind the look is sent by the same call, before the barrier";
+    if (!err && kind == 1 && !(sent == 1 && cqes[0].user_data == 0xB0u))
+        err = "entries that went back to the ring are not sent again";
+    if (!err && !loom_idle_for_test(l)) err = "the entries are back";
+    loom_unref(l);
+    return err;
+}
+
+void test_loom_chain_moves_under_a_look(void) {
+    const char *err = look_case(0);
+    TEST_ASSERT(err == NULL, err);
+    err = look_case(1);
+    TEST_ASSERT(err == NULL, err);
 }
 
 // Actual native registry + navigation handle + private owner, without a peer

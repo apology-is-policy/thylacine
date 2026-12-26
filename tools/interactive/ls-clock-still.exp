@@ -1,0 +1,62 @@
+#!/usr/bin/expect -f
+# ls-clock-still -- a machine that stood still puts its clock right (ARCH 22.6).
+#
+# The machine is stopped for 65 seconds through QEMU's monitor. The CPU's counter stands and the
+# clock chip runs on, as when the Mac under it sleeps. The chip's alarm, which is never more than
+# a minute ahead, is over by then: it rings when the machine goes on, and the kernel steps the
+# wall clock. So the guest's clock is the Mac's again a few seconds later. Without the step it
+# stays 65 seconds behind.
+#
+# A sleep for a number of seconds that was under way does not count the time away: it is still
+# running when the clock is right again.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+# The guest's clock less the Mac's, in seconds.
+proc clock_ahead {phase} {
+    send -- "date +%s\r"
+    set guest ""
+    lc_within 20 {
+        -re {[\r\n](\d{10})[\r\n]} { set guest $expect_out(1,string) }
+        timeout { lc_fail "no time from the guest: $phase" }
+    }
+    set d [expr {$guest - [clock seconds]}]
+    lc_step "$phase: the guest's clock less the Mac's: $d s"
+    return $d
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+set before [clock_ahead "before"]
+if {abs($before) > 3} { lc_fail "the premise: the guest's clock is not the Mac's at the start ($before s)" }
+lc_send "sleep 60 &"
+lc_expect {[1]} "the shell has a job"
+lc_pass "clock-still: the guest's clock is the Mac's at the start"
+
+set said [exec python3 $::lc_repo/tools/qmp-pause.py -s [lc_qmp_sock] 65]
+if {![regexp {^stood still 6[5-9]$} $said]} { lc_fail "the machine did not stand still: $said" }
+set on [clock seconds]
+
+# The alarm, the thread and the step take no time that a person sees. The first reading may still
+# come before them, so it is not judged.
+clock_ahead "as it goes on"
+after 3000
+set after [clock_ahead "three seconds later"]
+if {abs($after - $before) > 3} { lc_fail "the guest's clock stays behind: $after s, it was $before s" }
+lc_pass "clock-still: the clock is right again after 65 seconds of standing still"
+
+lc_within 90 {
+    -ex "Done" { }
+    timeout { lc_fail "the sleep that was under way did not end" }
+}
+set rest [expr {[clock seconds] - $on}]
+lc_step "the sleep went on for $rest s"
+if {$rest < 45} { lc_fail "a sleep of 60 seconds counted the time away: it ended $rest s after it" }
+lc_pass "clock-still: a sleep that was under way ran its own seconds"
+
+lc_quit
+lc_pass "LS-CI ls-clock-still: all legs verified"
+exit 0

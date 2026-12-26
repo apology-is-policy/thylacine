@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-09-23
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -202,7 +202,7 @@ writable-segment fill) with the mapping address space; and
 `burrow_file_install_page_for_test`. Take: `burrow_lazy_populate`'s
 all-or-nothing unwind. Take-next: `burrow_release_lazy_range_in`, the
 per-mapping release the range detach ([[sub-kernel-vma]]) and
-`burrow_decommit_in` both loop over. Swap: `burrow_lazy_swap_slot`, the COW
+`advise_release` both loop over. Swap: `burrow_lazy_swap_slot`, the COW
 break's commit. Mirror: `burrow_clone_cow` (Plan 9's `dupseg`), under
 `src->lock`, with `clone_take_share` as the hook. Destroy:
 `burrow_free_internal`'s FILE arm (`file_put_page`: a plain `free_pages`)
@@ -468,8 +468,8 @@ the chunk's WIP tip, per its commit message):
 - `capacity.pagemap_nodes_charged_and_reclaimed` -- a 1 GiB map's nodes are
   charged as touched (root + leaf, then a second leaf) and reclaimed as
   decommitted, root included.
-- `capacity.default_is_ram_minus_reserve` -- reserve = max(65536, RAM/8)
-  clamped to RAM/2; pool = RAM - reserve; the default budget and the hard
+- `capacity.default_is_free_ram_minus_reserve` -- reserve = max(65536, RAM/8)
+  clamped to half of what is free before the first Proc; pool = that - reserve; the default budget and the hard
   maximum are the pool; a fresh Proc and its address space carry it.
 - `capacity.pool_refuses_users_keeps_tcb` -- with the pool parked at K
   pages, a user Proc far below its own budget is refused at exactly K --

@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -2003,8 +2003,8 @@ arms nothing in the broker: tapestryd ends just before READY for as long as the 
 offers the Venus capset, so warden restarts the pair, and the restarted Lictor offers none
 (`tools/warp/warp-pair-restart.exp`). `thylacine.test-episode-death`
 arms nothing in the broker either: at the first reading of the boot's first seat
-generation as exclusive, tapestryd waits 1.5 s and ends its whole process. It says
-nothing, before or as it dies: an episode freezes the console for every process but
+generation as exclusive, tapestryd waits 1.5 s and panics. It says
+nothing, before or as it dies (`last_words::withhold`, called first thing in `rs_main`): an episode freezes the console for every process but
 the attached one, so a line would hold the dying compositor until the episode ended
 (`tools/interactive/ls-graphical-sak-client-death.exp`). The battery and its expect
 scenario (`usr/tapestry-battery/src`, `tools/interactive/ls-gfx-panes.exp`)
@@ -2997,9 +2997,9 @@ the close arm is the only caller that reads the answer. With no rail -- the
 legacy profile, or a seat whose rail is not up -- or onto a rail whose event
 queue was too full to take it (which retires the rail), the compositor closes
 the pane itself, exactly as it did before I-7b. Not so in a declared session under
-Instrument, since 2026-12-25 (S29-519): its rail may be down for want of
-memory, nobody can say whether the tile runs a program, and the chord is refused
-with `chord close refused: pane <id> and no rail to ask on`. The picker (1) and help (2) chords have no such fallback BY
+Instrument for 5 seconds after its rail went (`rail_went`, `chords::closes_unasked`; S29-519, bounded by S29-545): the owner may be making another,
+nobody can say whether the tile runs a program, and the chord is refused
+with `chord close refused: pane <id> and no rail to ask on`. A session that never had a rail, or does not bring it back, loses nothing but the question. The picker (1) and help (2) chords have no such fallback BY
 DESIGN: both live only in the environment, so a false there is said and
 dropped, unchanged.
 

@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## An op refused for want of room goes out once more (vote 214, 2026-12-22)
 
@@ -64,6 +64,16 @@ gone (`p9_client_is_gone`, which asks the transport). A death does not empty the
 without the clone, whose walk fails with `EIO` and latches the session dead, a `stat` through
 the mount would be answered from the cache, for as long as nothing else used the session
 (`dev9p.lookup_through_a_mount_of_a_dead_session`, whose server goes unannounced).
+
+Three more hooks let a mount follow a restarted service (vote 226; [[sub-kernel-dev]] says what
+each promises). `dev9p_again` hands the question to the session (`p9_attached_again`,
+[[sub-kernel-ninep-attach]]), which alone knows its record. Which Spoor is the root is this
+Dev's: `dev9p_attach_client` marks it (`at_root`) and a walk of no names copies the mark. The
+qid cannot say it, because the root's path is the placeholder 0 whatever Rattach answered, and a
+server may number a directory below it 0. `dev9p_family` is the
+record's address, the same for every session made of one opened name; `dev9p_newest` is
+`p9_attached_newest`. All three answer nothing for a Spoor whose session was not opened by a
+name in `/srv` (a pipe or a byte-mode attach). The fids of the old session stay its own.
 
 The directory fids this Dev parks are the kernel's (FT-3a3, ARCH 21.12 part 7): `dev9p_close`
 enters and parks the fid in one step (`p9_client_dirfid_put`, which uncharges its walker); a
@@ -179,22 +189,13 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
 - A grant drops the qid's Larder attributes and pages. The invalidates log
   the qid, so a fill in flight from before the grant is dropped rather than
   installed after it.
-- Every unlock goes through `p9_client_unlock` ([[sub-kernel-ninep-client]]), which
-  sends again one that never left for want of memory. `lock_unlock_resends` sets the
-  bound: none on a thread a kill reaches (`dev9p_lock`'s unlock: a lock call's own, a
-  close's through the Proc owner, and the one a lock call owes when its descriptor
-  was closed during the call; and `lock_release_all` from the last close), and 0 in an
-  exit's close (`exit_close_active`), whose Proc's memory is freed at reap, after the
-  close, so a wait there for memory could wait on itself. The closer's job passes
-  `P9_RESEND_CLOSER`, about a second. When it gives up on a fid the session still
-  holds, it sets `lock_granted` again and reports `9p: close: unlock of fid N failed
-  rc R` (`p9_close_unlock_lost`, counted); the open keeps the locks until its last
-  reference clunks the fid. A refusal is the server's answer there as at the close
-  (Stratum's ESTALE for a file unlinked under the lock holds nothing). `dev9p_lock_ident` learns the
-  generation with `p9_client_getattr_patient`, so a close's whole-file unlock through
-  the Proc owner is not lost one round trip earlier. Before 2026-11-06 a reply buffer
-  that could not be allocated answered `-T_E_IO` with the range still held (the aux
-  join's round 3 F2); the bounds are its round 1 (2026-11-09).
+- Every unlock is one `p9_client_lock` with UNLCK (`dev9p_lock`'s, and `lock_release_all`'s from
+  the last close and the closer's job). It waits for a tag and for room as every op does (ARCH
+  21.13), so on a live session it fails only on the server's answer, a caught note's flush or
+  the thread's death. An exit's close waits so too, until a kill forces it (ARCH 7.9.1 part
+  B). A refusal is the server's answer
+  (Stratum's ESTALE for a file unlinked under the lock holds nothing). `dev9p_lock_ident`
+  learns the generation with one `p9_client_getattr`, in the same way.
 - `dev9p_fd_close`, the last descriptor's close (`Dev.fd_close`), flushes the
   open's run, then exchanges `lock_granted` (sticky until then) and, if it was set,
   sends a whole-file unlock and waits for it. `dev9p_close`, the last reference,
@@ -204,9 +205,10 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   else holds the Spoor, a reference or the image cache's keep (`spoor_others_hold`;
   `dev9p_lock_flush_queue` with `release_locks`), and
   otherwise leaves them to the last reference, which follows at once and hands the
-  run to a closer with its clunk. An unlock the server never applied (`-P9_E_UNSENT`:
-  never sent; `-P9_E_INTR` with the call's mark, `wb_note_cancelled`: flushed) on a
-  fid the session still holds stays owed the same way, as does one a death cut short;
+  run to a closer with its clunk. An unlock the server never applied (`-P9_E_INTR` with the
+  call's mark, `wb_note_cancelled`: flushed) on a
+  fid the session still holds stays owed the same way, as does one a death cut short, sent or
+  not;
   a server's refusal is an answer, its Rlerror(EAGAIN) and Rlerror(EINTR) included. A job that
   cannot be allocated for an owed unlock is reported with the unlock line.
   `dev9p_lock_held` tells the handle layer to land every open's run first (ARCH
@@ -359,6 +361,9 @@ fd would and no mapper reads another's rendering (round 31 F1). A Haul or
 host-share export, which never latches, still maps and executes, unshared.
 An open that can stage answers no on any session (vote M29; **A holder's
 mappings are private**, below).
+A `QTPOLL` file maps on no session, whatever size its server gives
+(`dev9p.a_conversation_backs_no_mapping`): until 2026-12-26 it did, and only the size 0 that
+ptyfs answers kept a page fault from reading a terminal (S29-550).
 `dev9p.content_versioned_follows_latch` holds the answer to the latch.
 `dev9p_stored` ([[sub-kernel-dev]] `stored`) asks the same latch, of a plain file only
 (`qid.type` 0), and does not ask whether the open can stage: a holder's bytes are no less
@@ -693,7 +698,7 @@ which **is** the flat generic-failure sentinel, so it becomes `-T_E_ACCES`
 — the registry's sanctioned permission-denied stand-in. A deliberate small
 lie, chosen over reporting a permission problem as an I/O error. Everything
 else in `[-4095,-2]` crosses unchanged, including codes with no `T_E_*`
-name (EISDIR 21, ENOTEMPTY 39, EXDEV 18): **a SERVER errno crosses by
+name (as EISDIR 21, EXDEV 18 and ENOTEMPTY 39 were): **a SERVER errno crosses by
 value**, and both boundary lines map numerically, so the motivating cases
 needed zero registry appends. Only errnos the KERNEL originates must be
 named.
@@ -745,7 +750,8 @@ create gid are [[sub-kernel-loom]]'s.
 
 State per priv under `wb_lock`: one contiguous append run
 `[wb_off, wb_off+wb_len)` in `wb_buf` (cap ≤ `DEV9P_WB_CAP` 256 KiB, grown
-by doubling with the global-budget delta charged), the append anchor
+by doubling with the global-budget delta charged; asked for with `KP_NOWAIT`,
+under the spinlock, and a refusal writes through), the append anchor
 `wb_base` (valid iff `wb_known`; born 0 at create/OTRUNC; advanced by
 completed flushes and through-writes), `wb_flushers` (freezes the run),
 `wb_err` (the latched NFS-model errno).
@@ -1301,7 +1307,7 @@ now does what the closing thread owes, and `dev9p_close` does what any thread ma
 
 - `dev9p_close`'s clunks go through `dev9p_close_clunk`, always
   `p9_client_clunk_nowait`. A live thread's clunk used to wait out a full tag
-  pool; it now spills to a closer, which waits instead.
+  pool; it now goes to a closer, which waits instead.
 - A last close's failure with no run left goes to its caller. When no program will hear it,
   on a dying thread or because the caller says so (`heard` false: an exit, a replace, an
   endowment no table took), the close reports it with `p9_close_job_lost`. A latch a write or

@@ -19,6 +19,11 @@
 struct page;
 struct poll_waiter;
 
+// What one handle has been told: the generation last read through it, and when.
+struct account_reader {
+    u64 seen, seen_at;
+};
+
 // `incarnation`, `parent` and `depth` are immutable once the account is reachable, so a charge can
 // walk the ancestors with no lock. The walk is bounded by ACCOUNT_MAX_DEPTH.
 struct MemoryAccount {
@@ -41,7 +46,15 @@ struct MemoryAccount {
     // they are, with what the last one left here. `refused`, this account's own refused requests, is
     // one of them and is counted with no lock; the other three are under the tree lock.
     u64 refused, generation, heard, reads;
-    u64 seen, seen_at;              // the generation last read through the control handle, and when
+    struct account_reader control;  // of the control handle, of which there is one
+};
+
+// A program's watch on its own account (section 18), the object of a KOBJ_ACCOUNT_WATCH. It holds a
+// reference to the account and costs it what a child does.
+struct account_watch {
+    struct MemoryAccount *account;
+    u32 refs;
+    struct account_reader read;
 };
 
 // The boot account, from which every other descends. Static, so a sponsor is never
@@ -53,6 +66,9 @@ struct MemoryAccount *account_system_cache(void);
 // The current thread's Proc's account, or the root before there is a thread. A kernel thread
 // that works for a program names that program's account instead (alloc_user_pages_for).
 struct MemoryAccount *account_current(void);
+// The same, but `behind`, or the root for NULL, where a thread of the kernel's asks: it works for
+// somebody else, whom its caller has to name.
+struct MemoryAccount *account_current_or(struct MemoryAccount *behind);
 
 void account_init(void);            // after slub_init, before the first child
 
@@ -61,6 +77,11 @@ void account_init(void);            // after slub_init, before the first child
 // its last reference goes. NULL when the tree is already ACCOUNT_MAX_DEPTH deep or the pool
 // or memory is short.
 struct MemoryAccount *account_child(struct MemoryAccount *parent);
+
+// A watch on `a` with one reference for the caller, which the handle takes over, or NULL.
+struct account_watch *account_watch_new(struct MemoryAccount *a);
+void account_watch_ref(struct account_watch *w);
+void account_watch_unref(struct account_watch *w);
 
 void account_ref(struct MemoryAccount *a);
 void account_unref(struct MemoryAccount *a);
@@ -87,6 +108,13 @@ void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
 // charged at any level. The caller asks the pool afterwards, if it does at all, and gives the
 // charge back when the pool or the allocator refuses. May be called under as->lock.
 bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages);
+// The same for a caller that can do without: a refusal is told to nobody.
+bool account_admit_quiet(struct MemoryAccount *a, unsigned cls, u64 pages);
+// The same for a caller that may hold any spinlock, below which no limit can be asked: false,
+// with nothing charged, where one is set or announced, on `a` or above it. Takes no lock.
+bool account_admit_unlimited(struct MemoryAccount *a, unsigned cls, u64 pages);
+// Whether that would be its answer now.
+bool account_limited(const struct MemoryAccount *a, unsigned cls);
 // The pool or the allocator has refused what `a` asked for, although its limits had room: its own
 // generation rises, and no other account's. NULL is nobody. A limit's refusal is told where it is
 // made. May be called under as->lock, as a wakeup may.
@@ -97,7 +125,7 @@ void account_fid_charge(struct MemoryAccount *a);
 void account_fid_refund(struct MemoryAccount *a);
 // Section 6's tree lock, for retain.c, whose records it also guards. A leaf: nothing inside
 // allocates, frees, sleeps or takes another lock. It is never taken under a Burrow, handle-table
-// or driver lock, and under an address space's only by account_admit. The unlock delivers what
+// or driver lock, and under an address space's only by account_admit and its quiet form. The unlock delivers what
 // was to be told of a level meanwhile (pressure.h).
 irq_state_t account_tree_lock(void);
 void account_tree_unlock(irq_state_t irq);
@@ -122,10 +150,14 @@ void account_unreserve(struct MemoryAccount *a, unsigned cls, u64 pages);
 void account_query_fill(struct MemoryAccount *a, struct account_query *q);
 // Version 2: the same record followed by the fid slots.
 void account_query2_fill(struct MemoryAccount *a, struct account_query2 *q);
-// poll(2) on the control handle: POLLIN while the generation is not the one last read through it,
-// and that read is PRESSURE_WALK_GAP_NS old. A poll that is too early for it ends by itself then.
-short account_poll(struct MemoryAccount *a, short events, struct poll_waiter *pw);
-void account_seen(struct MemoryAccount *a, u64 generation);
+// Version 3: version 2's record and the room of each class.
+void account_query3_fill(struct MemoryAccount *a, struct account_query3 *q);
+// poll(2) on the control handle or a watch: POLLIN while the generation is not the one last read
+// through that handle, and that read is PRESSURE_WALK_GAP_NS old. A poll that is too early for it
+// ends by itself then.
+short account_poll(struct MemoryAccount *a, const struct account_reader *r, short events,
+                   struct poll_waiter *pw);
+void account_seen(struct account_reader *r, u64 generation);
 // The version `op`'s record of `size` bytes carries, or 0 when `op` has no record that size.
 u32 account_record_version(u64 op, u64 size);
 // Section 13's header rule: that version, that size, and flags and pad zero.

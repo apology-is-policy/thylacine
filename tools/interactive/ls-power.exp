@@ -1,0 +1,155 @@
+#!/usr/bin/expect -f
+# ls-power -- the machine is shut down in order (docs/POWER-DESIGN.md): the power button's driver
+# ends the sessions, the homes are unmounted, the file server saves and stops, and the machine
+# switches itself off.
+#
+#   boot 1  a user is logged in. Two programs of theirs have each written a line to a new file in
+#           the home that nobody has asked to save: one in the foreground, the other in a session
+#           of its own, which the end of the login does not reach. The button is pressed. The steps
+#           are said in their order, no new login is offered, and QEMU ends by the guest's own
+#           request.
+#   boot 2  on the same disk: both files hold their line. `fshalt` from the plain shell is refused
+#           and ends nothing. `imperium power` gives a shell that may. `fshalt -r` from that shell:
+#           the driver, whom nobody pressed, does the same steps, and the machine starts again under
+#           the same QEMU. There a program under `imperium dac` writes a line to a file of the
+#           system's, which the kernel holds back until the file is closed, and the button is pressed.
+#   boot 3  the button is pressed as soon as the kernel speaks. The start goes on to its end, and
+#           then the machine switches off. A file server that stops under a starting init is an
+#           extinction.
+#   boot 4  the line is in the system's file. The disk stops taking writes, and a file is written
+#           that is too long to lie in its inode. The button is pressed: the file server cannot save,
+#           the console says that and what the next press does, and the machine stays on. Pressed
+#           again, it tries again, and is switched off without the save.
+#
+# The home's files show that the server's last commit has what only the server had. The system's
+# file shows that the programs were ended, and what the kernel held for them was sent, before the
+# server saved.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell}
+
+set LINE "written and never synced"
+
+# Everything the serial says up to `last`, that line included.
+proc until {last seconds phase} {
+    global timeout
+    set timeout $seconds
+    expect {
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction ($phase)" }
+        -ex $last         { lc_step "saw: $last ($phase)" }
+        timeout           { lc_fail "'$last' did not come within $seconds s ($phase)" }
+        eof               { lc_fail "the machine ended before '$last' ($phase)" }
+    }
+    return [string map {\r ""} $expect_out(buffer)]\n
+}
+
+# A shell that holds what `rights` ask for: the request, the SAK, the panel, the key.
+proc elevate {rights shown} {
+    lc_send "imperium $rights"
+    lc_expect "as pid" "the request is posted"
+    lc_raw_send "\001b" "the SAK"
+    lc_expect "cons: SAK (episode)" "the trusted path opens"
+    lc_expect "CONFERRING IMPERIUM" "the panel"
+    foreach name $shown { lc_expect $name "the panel names $name" }
+    lc_expect "imperium key: " "the key prompt"
+    lc_raw_send "imperium-key-michael-v1\r" "the fixture key"
+    lc_expect "Authority conferred to the requesting process." "the verdict"
+    lc_raw_send "\r" "Enter closes the panel"
+    lc_expect "imperium: conferred" "the grant is redeemed"
+    lc_expect "Thylacine textual shell" "the elevated shell"
+}
+
+# ---------- boot 1 ----------
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_send "debug-child stray /home/michael/power-stray"
+lc_expect "STRAY" "a program in a session of its own has written its line"
+lc_send "debug-child unsynced /home/michael/power-unsynced"
+lc_expect "WRITTEN" "a program in the foreground has written its line"
+lc_power_button
+set said [lc_until_off 60 "boot 1"]
+lc_in_order $said "boot 1" $lc_power_steps
+if {[string first "joey: the machine is shutting down; no login is offered\n" $said] < 0} {
+    lc_fail "joey did not say that it offers no login (boot 1)"
+}
+if {[string first "Thylacine login: " $said] >= 0} { lc_fail "a login was offered while the machine shut down (boot 1)" }
+lc_pass "ls-power: a press ended the session, saved and switched the machine off"
+
+# ---------- boot 2 ----------
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+foreach name {power-unsynced power-stray} {
+    lc_run_expect "cat /home/michael/$name" $LINE
+}
+lc_pass "ls-power: both files are whole after the start"
+lc_run_expect "fshalt" "fshalt: permission denied: run it under `imperium power`"
+lc_run_expect "cat /ctl/power" "open"
+lc_pass "ls-power: a plain shell ends nothing"
+
+elevate power CAP_POWER
+lc_send "imperium --list"
+lc_expect "elevated -- scope" "the shell is in an imperium"
+lc_expect "CAP_POWER" "which holds the right"
+lc_send "fshalt -r"
+set said [until "power: restarting" 60 "boot 2, from the shell"]
+lc_in_order $said "boot 2, from the shell" [lreplace [lreplace $lc_power_steps 0 1 \
+    "shutdown: a program asked for it\n" "shutdown: starting anew: ending the sessions\n"] end end "power: restarting\n"]
+lc_expect "Thylacine v" "the kernel speaks again"
+lc_login michael correct-horse-battery-staple-v1
+lc_pass "ls-power: fshalt -r under an imperium started the machine anew"
+elevate dac CAP_DAC_OVERRIDE
+lc_send "debug-child unsynced /thylacine-version"
+lc_expect "WRITTEN" "a program has written a line to a file of the system's"
+lc_power_button
+lc_in_order [lc_until_off 60 "boot 2, the button"] "boot 2, the button" $lc_power_steps
+lc_pass "ls-power: the same by the button, over a program that holds a file of the system's open"
+
+# ---------- boot 3 ----------
+lc_boot
+match_max 2000000
+lc_expect "Thylacine v" "the kernel speaks"
+lc_power_button
+set said [lc_until_off $lc_boot_timeout "boot 3"]
+lc_in_order $said "boot 3" [linsert $lc_power_steps 1 "Thylacine boot OK\n"]
+if {[string first "shutdown: the machine is still starting; it is shut down when it is up\n" $said] < 0} {
+    lc_fail "the press did not come while the machine was starting (boot 3): the leg shows nothing"
+}
+lc_pass "ls-power: a press during the start is carried out when the start is over"
+
+# ---------- boot 4 ----------
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_run_expect "cat /thylacine-version" $LINE
+lc_pass "ls-power: what the kernel held back for an ended program is saved"
+set over /tmp/ls-power-[pid].over
+file delete -force $over
+lc_step [exec python3 $::lc_repo/tools/qmp-fail-writes.py -s [lc_qmp_sock] -d pool0 -o $over]
+lc_send "cp /lib/beacon/verbs /home/michael/power-lost"
+lc_run_expect "tail -n 1 /home/michael/power-lost" "halcyon layout delete"
+lc_power_button 5
+set again "shutdown: press the power button to try again; if that fails too, the machine switches off without saving\n"
+set said [until [string trim $again] 60 "boot 4, first press"]
+lc_in_order $said "boot 4, first press" [concat [lrange $lc_power_steps 0 3] [list \
+    "shutdown: the file server did not save: I/O error; the machine stays on\n" $again]]
+# The monitor takes one watcher at a time.
+if {![string match "*still running*" [lc_power_watcher "still running"]]} {
+    lc_fail "the first press switched the machine off (boot 4)"
+}
+lc_power_button 5 -n
+if {![string match "*still running*" [lc_power_watcher "still running"]]} {
+    lc_fail "the machine did not stay on after a save that failed (boot 4)"
+}
+lc_pass "ls-power: a disk that takes no writes keeps the machine on, and the console says how to go on"
+lc_power_button
+lc_in_order [lc_until_off 60 "boot 4, second press"] "boot 4, second press" [concat [lrange $lc_power_steps 0 3] {
+    "shutdown: the file server did not save: I/O error; going on without it, as asked\n"
+    "power: switching off\n"
+}]
+lc_pass "ls-power: pressed again, it tries again and switches off without the save"
+
+file delete -force $::lc_power_end $over
+lc_pass "ls-power: the machine is shut down in order, by the button and from a shell"
+exit 0

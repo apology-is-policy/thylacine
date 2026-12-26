@@ -7,7 +7,7 @@ surface: [sub-kernel-larder]
 opened-by: fnd-29-r1-f1
 tracker: ""
 created: 2026-07-31
-updated: 2026-07-31
+updated: 2026-12-24
 ---
 **Owed**: a memory-pressure-adaptive cap (a shrinker) for the Larder page
 cache — or a smaller constant — before any constrained-RAM bring-up.
@@ -17,6 +17,11 @@ knee: a Go build scans archives sequentially, LRU-hostile, so the cache
 helps only once it holds the WHOLE set). Buffers stay resident until
 `larder_destroy` (mount teardown) — Thylacine has no reclaim framework
 yet.
+
+**Half closed 2026-12-24.** A session with a user at either end, a user's home among them,
+caches in the user pool, and the pool takes its pages back before it refuses an allocation
+(`larder_reclaim`, [[sub-kernel-larder]]). What stays open is the system's own sessions: their
+cache is the reserve's, 128 MiB each, and nothing asks for it back.
 
 **What closes it**: a shrinker hook (reclaim page buffers under memory
 pressure, cap-down under a low-RAM policy), designed with whatever

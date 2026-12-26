@@ -91,6 +91,8 @@ lc_send "mkdir /home/im-e2e-dac"
 lc_expect "im-e2e-dac: permission denied" "the plain shell cannot create in SYSTEM-owned /home (0)"
 lc_send "touch /thylacine-version"
 lc_expect "'/thylacine-version': permission denied" "the plain shell cannot write SYSTEM-owned /thylacine-version (0)"
+lc_send "ipconfig --color=never renew"
+lc_expect "/net/ipifc/0/ctl: permission denied" "the plain shell cannot change the machine's address (0)"
 lc_pass "IM-5(0): baseline -- michael cannot create in /home or write /thylacine-version without imperium"
 # Arm (1b)'s fixture: a directory under michael's home, where the login shell is.
 lc_send "mkdir -p imcwd-dir"
@@ -138,6 +140,8 @@ lc_pass "IM-5(1b): the elevated sub-shell starts in the caller's directory -- \$
 # the marker the touch's own status, and a whole line cannot be the typed one.
 lc_send "touch /thylacine-version && echo DACWORKS"
 lc_expect_re {\nDACWORKS\r?\r?\n} "CAP_DAC_OVERRIDE lets the elevated shell write SYSTEM-owned /thylacine-version (2)"
+lc_send "ipconfig renew && echo NETWORKS"
+lc_expect_re {\nNETWORKS\r?\r?\n} "the elevated shell asks for the machine's lease again (2)"
 lc_send "mkdir /home/im-e2e-elevated"
 lc_expect "im-e2e-elevated: permission denied" "a create on system's mount stays DENIED under imperium, M7 (2)"
 lc_pass "IM-5(2): an op DENIED to the plain shell SUCCEEDS under imperium, and a create does not"

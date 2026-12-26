@@ -43,7 +43,8 @@ lc_within 30 {
 
 # The lines of four processes tell the restart, in any order: one alternation is asked
 # until each of `want` has been seen.
-lc_send "echo 'create 61 53' > /dev/tapestry/surface/new; echo create-late"
+# The command has no quotes: echo's line is one write, so it reaches the ctl whole.
+lc_send "echo create 61 53 > /dev/tapestry/surface/new; echo create-late"
 set want {death Upload Bind Flush Pointer pointer retired admitted console}
 if {$gl} { lappend want Destroy Detach }
 set seen {}

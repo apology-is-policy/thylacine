@@ -1,21 +1,22 @@
 ---
 id: lock-magazine-set
 type: lock
-title: "percpu_data.lock — one CPU's magazine sets"
+title: "percpu_data.lock — one CPU's magazine"
 kind: spin-irqsave
-guards: "one CPU's two magazine stacks (count + entries[]) at orders 0 and 9"
+guards: "one CPU's magazine: a stack of single pages (count + entries[])"
 orders-before: [lock-buddy-zone]
 created: 2026-10-21
-updated: 2026-10-27
+updated: 2026-12-25
 ---
 ## Discipline
 
 One per CPU slot (`g_percpu[NCPUS]`, `mm/magazines.c`). The owner takes
 its own set's lock inside the IRQ mask on every `mag_alloc` and
 `mag_free`: the mask comes first because it is what makes `my_cpu()` name
-the set whose lock is taken. In production only the owner takes it; the
-cross-CPU drain (`magazines_drain_all`, one set at a time, irqsave) is
-compiled only with the tests. Uncontended in steady state; contended only by
+the set whose lock is taken. The one other taker is the cross-CPU drain
+(`magazines_drain_all`, one set at a time, irqsave), which `mag_alloc_last` runs
+before `alloc_pages` refuses, and the kernel tests. `g_mag_short` is read under this lock:
+an owner that takes it after the drain sees the count and parks nothing. Uncontended in steady state; contended only by
 two CPUs a clustered SoC folds onto one slot ([[seam-sparse-mpidr]]), or by
 that drain.
 
@@ -36,7 +37,7 @@ spinlock in 2022 so a peer can drain them without an IPI. Operator vote,
 
 The pop or push, and a refill or drain-on-full: at most `MAGAZINE_SIZE/2`
 buddy calls, each taking and dropping the zone lock. A full drain holds
-it across at most `2 * MAGAZINE_SIZE` buddy frees. Never across page-field
+it across at most `MAGAZINE_SIZE` buddy frees. Never across page-field
 initialisation (that runs after release, on a page private to the caller).
 
 ## Prosecution

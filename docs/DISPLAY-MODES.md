@@ -132,14 +132,59 @@ GPU mode where `/dev/winsize` is authoritative, and it revives the two-answerer
 race in the testing-hybrid posture (aurora's in-guest reply vs the serial
 round-trip); reading `/dev/winsize` first sidesteps both.
 
+### 3.5 The log is not the console (vote M134, 2026-12-25)
+
+Two kinds of text come from programs. What a program writes to its console descriptors is for the
+person in front of it. What it says through `SYS_PUTS` (`t_putstr`) is about itself: that a driver is
+bound, that a login reached the console's modes, why a home did not open. That is the log. Since #76
+both went to both media, and on a graphical console the log came up between the words of whoever
+used it: on the first start a line of the compositor's tore the name that was being typed.
+
+With `thylacine.display=gpu` and aurora as the console's renderer the log goes to the serial line alone.
+A serial line is a log there: the Mac app keeps it in `console.log`, a board has it on its UART. In every
+other posture nothing changes, and the log is on both. halcyond as the console's renderer
+(`/lib/halcyon/renderer`) asks neither for this nor for the silence of section 3.3, so it is such a posture.
+
+- **aurora asks** with a second consctl verb, `logserial <0|1>`, next to `serialsilent` and open to a
+  renderer for the same reason: it routes output and gives no authority. It asks before it opens the
+  drain, so no line comes on the screen while it starts. `serialsilent` has to wait for the first
+  picture, because the console's output would have no medium; the log always has one. The word ends
+  when the drain closes, like `serialsilent`.
+- **The kernel** sends what comes through `cons_log_write` to the serial line and not to the drain, also
+  while the line is silenced for everybody else. It ends the log's lines with CR LF whatever the
+  console's modes are: they are the screen's.
+- **The power button's driver is the one program whose log is on both.** Its lines are for the person in
+  front of the screen: that saving failed, and that another press switches the machine off without it
+  (`POWER-DESIGN.md` section 5). It has no console descriptor and is to have none. The Mac app reads the
+  same lines from the serial line. The kernel knows it by `PROC_FLAG_POWER_KEEPER`, which a program gets
+  when it opens `/ctl/power` to carry a shutdown through; that takes `CAP_POWER` and a life outside of
+  every session, so no program that a person starts can have it. The screen gets each chunk whole before
+  the serial line is waited for, so a line that nobody takes from does not cut what the person reads.
+- **joey waits with the first login until the renderer has opened its stream**, for five seconds at most.
+  A prompt that is written before is not on the screen. It was a race before too, and the log hid it: the
+  screen had some text in any case. The renderer's tier (`/dev/beacon`) is the sign, since aurora and
+  halcyond both say it right after they have opened the drain.
+- **What a person has to know, a program writes to its console.** `login` says there that a session
+  could not be started, and that a text session stands in for the graphical one; `joey` that the disk
+  does not answer, and that nobody can log in. The reason goes to the log.
+- **What a person starts prints to its descriptors.** Its errors and results are for whoever started it, so
+  they go where a redirection sends them. joey gives such a tool the console when it runs one at the start.
+- **The log does not say who wrote a line.** `SYS_PUTS` refuses a confined process and nobody else, so a
+  program that a person starts can write any line there, one that reads like the system's included. Whoever
+  acts on a line of the log has to bound what it takes from it: the Mac app shows a person only the five
+  things that the power button's driver says of its button (`macrunner/app/src/stuck.rs`).
+
+A SAK on the serial line makes that loud again (section 3.3) and leaves the log where it is. The
+kernel's own lines are not the log: they go to both media, or to the UART directly, as before.
+
 ## 4. Per-mode summary
 
-| Mode | GPU dev | aurora | `/dev/winsize` | serial EL0 out | ut width from |
-|---|---|---|---|---|---|
-| 1 console | absent | no | `0 0` | ON | CPR → host PTY |
-| 1a/2 gpu | present | yes | aurora grid | **SILENT (1b)** | `/dev/winsize` (aurora grid) |
-| 3 SSH | (either) | (either) | n/a (pts) | n/a | the `/dev/pts/<n>ctl` winsize |
-| default (test) | present | yes | aurora grid | ON | `/dev/winsize` (aurora grid; no CPR, no race) |
+| Mode | GPU dev | aurora | `/dev/winsize` | serial EL0 out | the log | ut width from |
+|---|---|---|---|---|---|---|
+| 1 console | absent | no | `0 0` | ON | serial | CPR → host PTY |
+| 1a/2 gpu | present | yes | aurora grid | **SILENT (1b)** | **serial alone** | `/dev/winsize` (aurora grid) |
+| 3 SSH | (either) | (either) | n/a (pts) | n/a | as the console's mode says | the `/dev/pts/<n>ctl` winsize |
+| default (test) | present | yes | aurora grid | ON | both | `/dev/winsize` (aurora grid; no CPR, no race) |
 
 ## 5. Implementation plan + anchors
 
@@ -189,9 +234,12 @@ round-trip); reading `/dev/winsize` first sidesteps both.
 - **GPU-mode 1b boot** (`tools/display-modes/verify-gpu-headless-1b.exp`,
   `THYLACINE_DISPLAY=gpu-headless` -- the gpu DEPLOYMENT on a `-nographic`
   backend, so it is headless-testable): asserts the boot banner survives on
-  serial (direct uart), the login prompt does NOT reach serial (silenced -- the
-  discriminator against console mode), and aurora announced the 1b silence (the
-  bootarg->verb wiring fired).
+  serial (direct uart), and that of a login which begins and ends after the
+  silence the log line is on the serial line and the prompt is not.
+- **The log** -- `cons.log_off_the_screen`, `cons.log_of_the_keeper` and
+  `cons.sys_puts_is_the_log` (kernel/test/test_cons.c): each posture's two media,
+  the line ends, the words that are refused, the end of the renderer, the lines of
+  whoever carries a shutdown through, and a program's `t_putstr` from EL0.
 - **Default boot** (no flag): unchanged -- test.sh (1441/1441 + G-4) + the
   `aurora: console up` line still reaching serial (aurora did NOT spuriously
   silence, the negative control) all pass as today.

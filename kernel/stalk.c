@@ -202,6 +202,31 @@ static struct Spoor *stalk_stand_on(struct Spoor *src, bool lend, int *why) {
     return q;
 }
 
+// Stand on the source of a mount in `t`. Only here is a session whose server is gone replaced
+// by the one that serves its name now: an open file, a working directory and every other Spoor
+// of the old session stay what they are (I-11). The new root goes into `t`'s entries in the old
+// one's place, so what is asked of an entry's source (I-3's cycle check, MNOEXEC, the shed) is
+// asked of the tree the paths go into; other namespaces learn of it on a path of their own (I-1).
+static struct Spoor *stalk_stand_on_source(struct Territory *t, struct Spoor *src, bool lend,
+                                           int *why) {
+    int out = 0;
+    struct Spoor *now = (src && src->dev && src->dev->again) ? src->dev->again(src, &out) : NULL;
+    int rc = now ? mount_source_replace(t, src, now) : 0;
+    if (rc != 0) {
+        spoor_clunk(now);
+        now = NULL;
+        out = rc == MOUNT_REPLACE_RING ? T_E_LOOP : 0;      // else the mount stays the dead one it is
+    }
+    if (!now) {
+        if (out == 0) return stalk_stand_on(src, lend, why);
+        if (why) *why = out;
+        return NULL;
+    }
+    struct Spoor *q = stalk_stand_on(now, lend, why);
+    spoor_clunk(now);
+    return q;
+}
+
 // stalk_cross_mounts -- Plan 9 domount (public; also used by the single-hop
 // SYS_WALK_OPEN handler so it crosses identically to stalk). Test `probe`'s
 // (dc, devno, qid.path) identity
@@ -234,7 +259,9 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
                                      bool lend, bool *crossed_pheno, int *why) {
     if (why) *why = T_E_IO;
     if (!p || !p->territory || !src) return NULL;
-    struct Spoor *cur = stalk_stand_on(src, lend, why);
+    // A covered member is its point's own directory, not a tree that somebody serves here.
+    struct Spoor *cur = (src_flags & MCOVERED) ? stalk_stand_on(src, lend, why)
+                                               : stalk_stand_on_source(p->territory, src, lend, why);
     if (!cur) return NULL;
     if (src_flags & MCOVERED) return cur;
     struct Spoor *id = cur;                        // identity to re-test each round
@@ -244,7 +271,7 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
         if (!next) break;                          // the crossed link is not itself a point
         if (mflags & MCOVERED) { spoor_clunk(next); break; }   // `cur` is that directory
         if ((mflags & MPHENO_LINUX) && crossed_pheno) *crossed_pheno = true;
-        struct Spoor *crossed = stalk_stand_on(next, lend, why);
+        struct Spoor *crossed = stalk_stand_on_source(p->territory, next, lend, why);
         spoor_clunk(next);
         if (!crossed) { spoor_clunk(cur); return NULL; }
         spoor_clunk(cur);                          // keep only the latest link
@@ -356,7 +383,7 @@ int stalk_union_has_child(struct Proc *p, struct Spoor *dir,
 }
 
 // A union's members, snapshotted in one ns_lock hold (mount_members_snapshot).
-// The common union fits the inline arrays; a larger one gets call pages (I-32) sized
+// The common union fits the inline arrays; a larger one gets a stage (proc_stage_alloc, I-32) sized
 // from its count, snapshotted again if it grew in between. No array here is
 // sized from PGRP_MOUNT_CAP (ARCH 9.1): at the cap one would not fit a kernel
 // stack.
@@ -365,7 +392,7 @@ struct union_members {
     struct Spoor **src;
     u32           *flags;
     int            n;
-    size_t         heap;            // the array's bytes, call pages (I-32); 0 while inline
+    size_t         heap;            // the array's bytes (proc_stage_alloc, I-32); 0 while inline
     struct Spoor  *src_inline[UNION_MEMBERS_INLINE];
     u32            flags_inline[UNION_MEMBERS_INLINE];
 };
@@ -373,7 +400,7 @@ struct union_members {
 // Snapshot the members of the union at `point` into `um`, each ref-held.
 // Returns 0, or T_E_NOMEM with nothing held. union_members_release undoes it.
 static void union_members_drop_array(struct union_members *um) {
-    if (um->heap) proc_call_free(current_thread()->proc, um->src, um->heap);
+    if (um->heap) proc_stage_free(current_thread()->proc, um->src, um->heap);
     um->heap  = 0;
     um->src   = um->src_inline;
     um->flags = um->flags_inline;
@@ -395,7 +422,7 @@ static int union_members_take(struct Proc *p, struct Spoor *point,
         union_members_drop_array(um);
         room = n > PGRP_MOUNT_CAP / 2 ? PGRP_MOUNT_CAP : 2 * n;
         const size_t bytes = (size_t)room * (sizeof(struct Spoor *) + sizeof(u32));
-        void *buf = proc_call_alloc(current_thread()->proc, bytes);
+        void *buf = proc_stage_alloc(current_thread()->proc, bytes);
         if (!buf) return T_E_NOMEM;
         um->heap  = bytes;
         um->src   = buf;
@@ -502,7 +529,7 @@ static struct union_snap *stalk_build_union_snap(struct Proc *p, struct Spoor *p
     struct union_list *list = NULL;
     if (proc_call_charge(p, pages)) {
         *paid = pages;
-        list = kmalloc_user(sizeof(*list) + (size_t)um.n * sizeof(struct union_member),
+        list = kmalloc_user(sizeof(*list) + (size_t)um.n * sizeof(struct union_member), 0,
                             proc_resource_exempt(p));
     }
     if (!list) {
@@ -661,7 +688,7 @@ static void sx_copy(char *dst, const char *src, u64 n) {
 // Lazily-allocated expansion state: a symlink-free resolution (the entire
 // native boot surface) never allocates it. A little over 4 KiB, made at the FIRST
 // expansion, freed on every stalk_core exit. The walk asks servers with it in hand,
-// so it is call pages of the walking thread's Proc (I-32).
+// so it is a stage of the walking thread's Proc (proc_stage_alloc, I-32).
 struct stalk_expand {
     char buf[2][SYS_OPEN_PATH_MAX + 1];   // spliced component streams (flip:
                                           // a build reads buf[cur] / the
@@ -692,7 +719,21 @@ static void stalk_expand_free(struct stalk_expand *ex) {
     if (!ex) return;
     if (ex->owned_base)   spoor_clunk(ex->owned_base);
     if (ex->owned_anchor) spoor_clunk(ex->owned_anchor);
-    proc_call_free(current_thread()->proc, ex, sizeof(*ex));
+    proc_stage_free(current_thread()->proc, ex, sizeof(*ex));
+}
+
+// What the batched walk gathers and is told: the run's names, where each ends in the path, and
+// the server's record of each. Two KiB that everything below a crossing or a link would else have
+// above it on the kernel stack. Without memory for it a path is walked one name at a time.
+struct stalk_run {
+    const char   *names[DEV_WALK_ATTRS_MAX];
+    size_t        lens [DEV_WALK_ATTRS_MAX];
+    u64           ends [DEV_WALK_ATTRS_MAX];
+    struct t_stat sts  [DEV_WALK_ATTRS_MAX];
+};
+
+static void stalk_run_free(struct stalk_run *run) {
+    proc_stage_free(current_thread()->proc, run, sizeof(*run));
 }
 
 // The logical offset of the current buffer's first byte: the consumed record
@@ -826,7 +867,7 @@ static int stalk_expand_link(struct Proc *p, struct stalk_expand **exp,
                              struct stalk_name *nm, int *errp) {
     struct stalk_expand *ex = *exp;
     if (!ex) {
-        ex = proc_call_alloc(current_thread()->proc, sizeof(*ex));
+        ex = proc_stage_alloc(current_thread()->proc, sizeof(*ex));
         if (!ex) { *errp = T_E_NOMEM; return -1; }
         ex->consumed_len = 0;
         ex->buflen       = 0;
@@ -1271,6 +1312,7 @@ static struct Spoor *stalk_resolve(struct Proc *p, struct Spoor *start,
 
     struct Spoor *trail[STALK_MAX_DEPTH];
     int           depth  = 0;
+    struct stalk_run *run = NULL;   // the batched walk's, once one is made
     struct Spoor *quarry = NULL;
     u32           snap_pages = 0;   // the quarry's snapshot, counted on p's calls until this ends
     // DISTRO 4.6: which trail entries a mount crossing produced, for a served
@@ -1614,16 +1656,18 @@ restart:
         // the slot -- those take the per-component loop unchanged.
         // =====================================================================
         if (pounce_ok && !pounce_skip_one && !union_base && parent->dev &&
-            parent->dev->walk_attrs && logical_depth < STALK_MAX_DEPTH) {
+            parent->dev->walk_attrs && logical_depth < STALK_MAX_DEPTH &&
+            (run || (run = proc_stage_try(current_thread()->proc, sizeof(*run))))) {
             // -- Gather the run. The already-tokenized component is names[0];
             // keep consuming real components (a '.' / '..' / over-long token
             // ends the run and is LEFT for the outer loop, preserving its
             // existing disposition + ordering). ends[j] = the scan position
             // just past component j -- the split-resume point.
-            const char  *names[DEV_WALK_ATTRS_MAX];
-            size_t       lens [DEV_WALK_ATTRS_MAX];
-            u64          ends [DEV_WALK_ATTRS_MAX];
-            int          nrun = 1;
+            const char   **names = run->names;
+            size_t        *lens  = run->lens;
+            u64           *ends  = run->ends;
+            struct t_stat *sts   = run->sts;
+            int            nrun  = 1;
             names[0] = &path[s]; lens[0] = (size_t)clen; ends[0] = i;
             int budget = STALK_MAX_DEPTH - logical_depth;
             if (budget > DEV_WALK_ATTRS_MAX) budget = DEV_WALK_ATTRS_MAX;
@@ -1667,8 +1711,6 @@ restart:
                 }
                 if (perm_check(p, &pst, PERM_X) != 0)    { err = T_E_ACCES;    goto fail; }
             }
-
-            struct t_stat sts[DEV_WALK_ATTRS_MAX];
 
             // ================================================================
             // FID-LIFECYCLE cached-open (docs/FID-LIFECYCLE-DESIGN.md §3.3):
@@ -1753,6 +1795,7 @@ restart:
                         }
                         stalk_unwind(trail, depth);
                         stalk_expand_free(ex);
+                        stalk_run_free(run);
                         return co;
                     }
                     spoor_clunk(co);   // a mount in the run: the normal path
@@ -2113,6 +2156,7 @@ restart:
                 *stat_done = true;
                 stalk_unwind(trail, depth);
                 stalk_expand_free(ex);
+                stalk_run_free(run);
                 return NULL;
             }
             walkqid_free(w);
@@ -2135,6 +2179,10 @@ restart:
         // into). Fail-closed if the Dev cannot vouch for the metadata.
         // (`per_component` is the pounce's walk_attrs-unsupported fall-through.)
 per_component:
+        // What a walk can do without gives way to what it cannot: a link's buffers, a
+        // large union's members.
+        stalk_run_free(run);
+        run = NULL;
         pounce_skip_one = false;   // D-1: the protected component reached the
                                    // per-component arm; pouncing may resume on
                                    // the components that follow it
@@ -2395,6 +2443,8 @@ per_component:
     // mount point's OWN identity so SYS_MOUNT's MREPL re-keys the same
     // underlying point even when it already hosts a mount. On failure the quarry
     // is still owned -> the fail path clunks it.
+    stalk_run_free(run);
+    run = NULL;
     if (amode != STALK_MOUNT) {
         // UM: is the quarry a UNION mount point (>= 2 grafted members)?
         bool is_union = false;
@@ -2575,6 +2625,7 @@ per_component:
 
     stalk_unwind(trail, depth);   // release the ancestors; quarry survives
     stalk_expand_free(ex);        // D-1: owned_base ref + the state buffers
+    stalk_run_free(run);
     proc_call_uncharge(p, snap_pages);
     return quarry;
 
@@ -2584,6 +2635,7 @@ fail:
     if (quarry) spoor_clunk(quarry);   // quarry was popped off the trail
     stalk_unwind(trail, depth);        // release any remaining ancestors
     stalk_expand_free(ex);             // D-1
+    stalk_run_free(run);
     proc_call_uncharge(p, snap_pages);
     return NULL;
 }

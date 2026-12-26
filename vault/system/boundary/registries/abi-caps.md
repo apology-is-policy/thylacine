@@ -33,7 +33,7 @@ vetted chain and can only ever narrow (I-2).
 | 5 | `CAP_SET_IDENTITY` | `SPAWN_IDENTITY_SET` — the setuid equivalent; kproc → joey → login |
 | 6 | `CAP_GRANT_CLEARANCE` | writing the clearance grant file — corvus alone |
 | 14 | `CAP_TCB_DIAL` | open=connect on a TCB **byte** service in `/srv` (U); kproc → joey → login → the per-user home proxy |
-| 15 | `CAP_POWER` | writing `/ctl/power`: every login session's end, and the machine's; kproc → joey → warden → the power button's driver → `fshalt` ([[sub-kernel-power]], vote M124) |
+| 15 | `CAP_POWER` | writing `/ctl/power`: every login session's end, and the machine's; kproc → joey → warden → the power button's driver ([[sub-kernel-power]], vote M124). A propagating grant may carry it too, and it alone of this table (vote M132, [[sub-kernel-caps]]) |
 
 **Elevation-only** — a member of `CAP_ELEVATION_ONLY`, deliberately
 *excluded* from `CAP_ALL`. No Proc holds one at creation, not even kproc,

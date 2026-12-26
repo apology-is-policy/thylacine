@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-09-07
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -93,7 +93,7 @@ proof is the warden's log recording the bind, the readiness, and then the
 teardown with an exit status.
 
 **The probe** is [[inv-i34]] reduced to its two halves and nothing else. Granted
-the undriven, unreserved pl061 GPIO by its own `reg`, it does exactly two things.
+QEMU's fw-cfg window, which nothing drives, by its own `reg`, it does exactly two things.
 The **positive**: it maps the granted window (`map_mmio(res, 0, ..)`) and the map
 succeeds — the descriptor round-trip (the driver received the exact window the
 warden granted) *and* the kernel gate admitting the grant. The **negative**: it

@@ -41,6 +41,7 @@ extern crate alloc;
 // is both most likely and least visible from a boot. `eval` gates per module.
 pub mod ansi;
 pub mod completion;
+pub mod invocation;
 pub mod line_editor;
 pub mod palette;
 pub mod parser;

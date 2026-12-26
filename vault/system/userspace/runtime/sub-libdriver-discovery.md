@@ -19,7 +19,7 @@ design:
   - "docs/MENAGERIE.md section 5 (the warden's supervision loop)"
   - "docs/MENAGERIE.md section 7 (the discovery sources)"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## The compositor keeper's policy (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
 
@@ -35,6 +35,16 @@ while it is within `KEEPER_REFUSED_WINDOW_MS` (30 s) of the first refusal of the
 run, and past it counts once; a counted crash ends the run. Host tests
 `keeper_*` in the file; each of four mutants (no served reset, refusals counted,
 a crash that keeps the window, a clean exit restarted) turns its test red.
+
+**`Watch` is one kept process on the clock**: its `Keeper`, and where it stands (running since,
+waiting until, starting until, ending). `ended(exit, now)` asks the keeper and sets the time of
+the next start; `due(now)` says whether to start it or to end a start that took longer than
+`READY_WAIT_MS`; `idle_ms(now)` says how long it may be left alone, `None` where only an exit can
+come next. Two rules are its own: time before readiness is not time served, and one that was told
+to end has crashed, whatever its exit says and though its READY was still under way. The warden
+holds one for each and has one loop ([[sub-warden]]), so the horizon below holds for each alone.
+Six host tests, two of them on one that starts while another crashes; thirteen faults planted in
+it turn them red.
 
 `KEEPER_HORIZON_MS` (159 s) is the longest the keeper takes, from an
 incarnation's end, to have a ready incarnation or to give up: at most

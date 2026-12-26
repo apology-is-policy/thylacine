@@ -1,15 +1,16 @@
-// PL031 real-time clock -- read once at boot to anchor CLOCK_REALTIME.
+// PL031 real-time clock -- the anchor of CLOCK_REALTIME.
 //
 // Per ARCHITECTURE.md §22.6 (wall clock + monotonic time) + §22.2 (DTB-driven
 // hardware discovery). The ARM PrimeCell PL031 (DDI 0224) is the QEMU virt
 // real-time clock; its 32-bit Data Register (RTCDR, offset 0x000) reads the
 // current time as seconds since the Unix epoch (QEMU loads it from the host
-// clock at reset). The kernel reads it EXACTLY ONCE at boot to seed the
-// wall-clock anchor (timer_set_wallclock_anchor); thereafter CLOCK_REALTIME
-// advances off the fast monotonic counter (CNTVCT), never re-reading the RTC.
+// clock at reset). The kernel reads it at boot to seed the wall-clock anchor
+// (timer_set_wallclock_anchor); thereafter CLOCK_REALTIME advances off the fast
+// monotonic counter (CNTVCT).
 //
-// This is a read-only v1.0 surface: no clock-set, no alarm IRQ. A settable
-// clock / NTP-maintained UTC is the recorded v1.x seam (ARCH §22.6).
+// The chip runs on while a virtual machine stands still, and the counter does
+// not. So the kernel looks at it again once a minute (kernel/clockwatch.c), when
+// its alarm rings or at a deadline of its own. The chip is never set.
 
 #ifndef THYLACINE_ARCH_ARM64_RTC_H
 #define THYLACINE_ARCH_ARM64_RTC_H
@@ -39,5 +40,26 @@
 // Call ONCE at boot, AFTER dtb_init() and AFTER the MMU + vmalloc are up
 // (mmu_map_mmio is live) -- i.e. alongside / just after timer_init().
 u64 rtc_read_epoch_seconds(void);
+
+// Whether the device tree names the chip. All that follows is for such a chip only: the
+// boot read's fixed address is read that once and never again, nor is it written to.
+bool rtc_present(void);
+
+// The chip's time now, with the same 0 for "none". The mapping is the boot read's:
+// before that read, and without a chip, 0.
+u64 rtc_now_seconds(void);
+
+// The alarm. rtc_alarm_in has the chip raise its interrupt line in `seconds`, on its
+// own time, and takes back what an earlier alarm left; rtc_alarm_clear, for the
+// interrupt's handler, lowers the line. Without a chip both do nothing. An alarm can be
+// lost: a machine that is restored from a saved state after the alarm's time has one
+// that rings in 136 years (QEMU computes it modulo 2^32).
+void rtc_alarm_in(u32 seconds);
+void rtc_alarm_clear(void);
+
+#ifdef KERNEL_TESTS
+// What rtc_now_seconds adds to the chip's time.
+void rtc_skew_for_test(s64 seconds);
+#endif // KERNEL_TESTS
 
 #endif // THYLACINE_ARCH_ARM64_RTC_H

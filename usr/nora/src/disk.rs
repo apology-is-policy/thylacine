@@ -1,11 +1,12 @@
 //! The calls of `nora::save`, made of the system's files.
 
 use alloc::format;
+use alloc::string::String;
 use libthyla_rs::err;
 use libthyla_rs::fs::{self, File, Metadata, OpenOptions};
 use libthyla_rs::identity;
 use libthyla_rs::io::{slurp_capped, Write};
-use nora::save::{Digest, Error, Files, Found, Kind, Sight, Stamp, There};
+use nora::save::{Digest, Error, Files, Found, Kind, Real, Sight, Stamp, There};
 
 pub struct Disk;
 
@@ -53,7 +54,38 @@ fn digest(f: Result<File, err::Error>) -> Option<Digest> {
     Some(Digest::of(&bytes))
 }
 
+/// The name of what is at `path` with no link in it, if that name leads there still.
+fn named(path: &str) -> Result<Option<String>, err::Error> {
+    let f = File::open_with_opath(path)?;
+    let Some(name) = f.reached_by() else {
+        return Ok(None);
+    };
+    let same = stamp(&f).zip(fs::metadata(&*name).ok().map(|m| stamp_of(&m)));
+    Ok(same.filter(|(a, b)| a.same_file(b)).map(|_| name))
+}
+
+/// The name of `path` itself, whether or not it leads anywhere: that of its directory and its last
+/// part.
+fn named_itself(path: &str) -> Option<String> {
+    let (dir, leaf) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
+    let dir = named(if dir.is_empty() { "." } else { dir }).ok()??;
+    Some(format!("{}/{}", dir.trim_end_matches('/'), leaf))
+}
+
 impl Sight for Disk {
+    fn real(&self, path: &str) -> Option<Real> {
+        match named(path) {
+            Ok(name) => {
+                let own = File::open_link(path).and_then(|f| f.metadata());
+                let link = own.is_ok_and(|m| m.is_symlink());
+                let link = link.then(|| named_itself(path).unwrap_or_else(|| path.into()));
+                name.map(|name| Real { name, link })
+            }
+            Err(err::Error::NotFound) => named_itself(path).map(|name| Real { name, link: None }),
+            Err(_) => None,
+        }
+    }
+
     fn at(&self, path: &str) -> Option<Stamp> {
         fs::metadata(path).ok().map(|m| stamp_of(&m))
     }

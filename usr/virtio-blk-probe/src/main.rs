@@ -29,12 +29,9 @@
 //     == VIRTIO_BLK_S_OK.
 //
 // Target: QEMU virt's virtio-mmio bank at PA 0x0a000000..0x0a004000
-// (32 slots × 0x200 each = 4 pages). Slot assignment depends on
-// `-device virtio-blk-device,drive=disk0` position in
-// tools/run-vm.sh's flag list — QEMU virt assigns slots in REVERSE
-// creation order, so the first virtio device gets slot 31. The probe
-// scans all 32 slots for DeviceID = 2 (block), so the precise slot
-// number is informational rather than load-bearing.
+// (32 slots × 0x200 each = 4 pages). tools/run-vm.sh names the slot of
+// each disk: this one's is 0, the pool's 31 and the system's 8. The probe
+// takes the first slot from 0 up whose DeviceID is 2 (block).
 //
 // INTID derivation: QEMU virt's hw/arm/virt.c maps virtio-mmio slot k
 // to SPI (16 + k) → GIC INTID (32 + 16 + k) = 48 + k. The kernel's

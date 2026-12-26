@@ -263,7 +263,7 @@ static volatile s64 g_sel_rc;
 static u32          g_sel_bits;
 static u8           g_sel_rd[8], g_sel_wr[8];
 
-static void sel_run(s32 timeout_ms) {
+static void sel_run(s64 timeout_ms) {
     struct pollfd q[2] = {
         { .fd = g_sel_gone,  .events = POLLOUT, .revents = 0 },
         { .fd = g_sel_other, .events = POLLIN,  .revents = 0 },
@@ -316,6 +316,74 @@ void test_poll_select_waits_past_a_hangup(void) {
     TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
 
     drop_test_proc(p);
+}
+
+// 49 days and a bit. Cut to an int, the first is no wait at all and the second one of 5 ms:
+// a deadline of 0 is none, so a wait whose deadline alone was cut to 0 would still sleep.
+static const s64 g_long_ms[] = { 1ll << 32, (1ll << 32) + 5 };
+#define POLL_LONG_LOOK_NS 20000000ull   // longer than 5 ms
+static s64 g_long_now;
+
+static void sel_long_entry(void *arg) {
+    (void)arg;
+    sel_run(g_long_now);
+}
+
+static void sleep_long_entry(void *arg) {
+    (void)arg;
+    s64 rc = sys_poll_sleep_for(g_long_now);
+    __atomic_store_n(&g_poll_result, rc, __ATOMIC_RELEASE);
+}
+
+void test_poll_long_timeout(void) {
+    const u64 day = 86400ull * 1000ull;
+    TEST_EXPECT_EQ(poll_deadline_at(7, 0), 0ull, "no wait has no deadline");
+    TEST_EXPECT_EQ(poll_deadline_at(7, -1), 0ull, "nor has a wait for ever");
+    TEST_EXPECT_EQ(poll_deadline_at(7, 1), 1000007ull, "a millisecond from now");
+    TEST_EXPECT_EQ(poll_deadline_at(7, (s64)(30 * day)), 30 * day * 1000000ull + 7, "thirty days");
+    TEST_EXPECT_EQ(poll_deadline_at(7, 0x7FFFFFFFFFFFFFFFll), ~0ull, "the longest: the clock's end");
+    TEST_EXPECT_EQ(poll_deadline_at(~0ull - 1000005ull, 1), ~0ull - 5, "a time that just fits");
+    TEST_EXPECT_EQ(poll_deadline_at(~0ull - 999999ull, 1), ~0ull, "and one that does not");
+
+    for (u32 i = 0; i < sizeof(g_long_ms) / sizeof(g_long_ms[0]); i++) {
+        g_long_now = g_long_ms[i];
+        struct Proc *p = make_test_proc();
+        struct Spoor *rd = NULL, *wr = NULL, *rd2 = NULL, *wr2 = NULL;
+        TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "the pipe that hangs up");
+        TEST_EXPECT_EQ(pipe_create(&rd2, &wr2), 0, "the other pipe");
+        g_pollee_proc = p;
+        g_sel_gone    = install_spoor(p, rd, RIGHT_READ);
+        hidx_t hwr    = install_spoor(p, wr, RIGHT_WRITE);
+        g_sel_other   = install_spoor(p, rd2, RIGHT_READ);
+        hidx_t hwr2   = install_spoor(p, wr2, RIGHT_WRITE);
+        TEST_ASSERT(g_sel_gone >= 0 && hwr >= 0 && g_sel_other >= 0 && hwr2 >= 0, "installed");
+        TEST_ASSERT(g_sel_gone < 64 && g_sel_other < 64, "both fit the sets");
+        TEST_EXPECT_EQ(handle_close(p, hwr), 0, "the writer goes: the select has a second round");
+
+        g_sel_rc = -999;
+        TEST_ASSERT(test_dying_start(&g_poll_slot, sel_long_entry, NULL, /*dead_now=*/false),
+                    "start a select with a long timeout");
+        u64 t0 = timer_now_ns();
+        TEST_YIELD_UNTIL(timer_now_ns() - t0 > POLL_LONG_LOOK_NS && test_dying_parked(&g_poll_slot));
+        TEST_EXPECT_EQ(g_sel_rc, -999L, "it still sleeps");
+        static const u8 byte = 0x5A;
+        TEST_EXPECT_EQ(wr2->dev->write(wr2, &byte, 1, 0), 1L, "a byte");
+        TEST_YIELD_UNTIL(__atomic_load_n(&g_sel_rc, __ATOMIC_ACQUIRE) != -999);
+        TEST_EXPECT_EQ(g_sel_rc, 0L, "it wakes");
+        TEST_EXPECT_EQ((long)g_sel_bits, 1L, "with the bit");
+        TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
+
+        g_poll_result = -999;
+        TEST_ASSERT(test_dying_start(&g_poll_slot, sleep_long_entry, NULL, /*dead_now=*/false),
+                    "start a sleep as long");
+        t0 = timer_now_ns();
+        TEST_YIELD_UNTIL(timer_now_ns() - t0 > POLL_LONG_LOOK_NS && test_dying_parked(&g_poll_slot));
+        TEST_EXPECT_EQ(g_poll_result, -999L, "it still sleeps too");
+        test_dying_kill(&g_poll_slot);
+        TEST_ASSERT(poll_reap(), "death ends it");
+
+        drop_test_proc(p);
+    }
 }
 
 void test_poll_pollhup_on_close_write_end(void) {
@@ -1460,6 +1528,92 @@ void test_poll_timeout_survives_a_busy_list(void) {
     drop_test_proc(p);
 }
 
+// Objects that are ready by the clock alone, each at its own time (specs/poll_due.tla). A time
+// counts from the asking that names it, so a CPU that stands still between two of them leaves
+// none out. The second object moves its time once, when it is asked after the first one came.
+#define DUE_MS          (1000ull * 1000ull)
+#define DUE_OBJS        3
+static u64 g_due_in[DUE_OBJS], g_due_at[DUE_OBJS], g_due_again;
+static u32 g_due_asked[DUE_OBJS];
+
+static short due_poll(struct Spoor *c, short events, struct poll_waiter *pw) {
+    u64 i = c->qid.path, now = timer_now_ns();
+    if (g_due_asked[i]++ == 0u) {
+        g_due_at[i] = now + g_due_in[i];
+    } else if (now >= g_due_at[i] && g_due_again) {
+        g_due_at[i] = now + g_due_again;
+        g_due_again = 0;
+    }
+    if (now >= g_due_at[i]) return (short)(events & POLLIN);
+    poll_waiter_due(pw, g_due_at[i]);
+    return 0;
+}
+
+static struct Dev g_due_dev = {
+    .dc   = (int)'~',
+    .name = "polldue",
+    .poll = due_poll,
+};
+
+static hidx_t due_object(struct Proc *p, u32 i, u64 in_ms) {
+    struct Spoor *sp = dev_simple_attach(&g_due_dev, 0);
+    if (!sp) return -1;
+    sp->qid.path   = i;
+    g_due_in[i]    = in_ms * DUE_MS;
+    g_due_asked[i] = 0;
+    return install_spoor(p, sp, RIGHT_READ);
+}
+
+void test_poll_the_first_due_time_ends_the_park(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    // Neither the first asked nor the last, so neither the first time named nor the last is it.
+    static const u64 in_ms[DUE_OBJS] = { 3000, 10, 4000 };
+    struct pollfd fds[DUE_OBJS];
+    for (u32 i = 0; i < DUE_OBJS; i++) {
+        fds[i] = (struct pollfd){ .fd = due_object(p, i, in_ms[i]), .events = POLLIN };
+        TEST_ASSERT(fds[i].fd >= 0, "due fd installed");
+    }
+    g_due_again = 50 * DUE_MS;
+    u64 t0 = timer_now_ns();
+    s64 rc = sys_poll_for_proc(p, fds, DUE_OBJS, 10000);
+    u64 took = timer_now_ns() - t0;
+    drop_test_proc(p);
+
+    TEST_EXPECT_EQ(rc, 1L, "one object is ready");
+    TEST_ASSERT(fds[1].revents == POLLIN && !fds[0].revents && !fds[2].revents, "the one that came first");
+    TEST_ASSERT(took >= 60 * DUE_MS && took < 3000 * DUE_MS, "at its later time, and not at another's");
+    // Asked at the start, at the time it moved, and at the one it moved to. A park that ended at
+    // the old time again and again would ask without a rest.
+    TEST_ASSERT(g_due_asked[1] >= 3 && g_due_asked[1] <= 6, "a time that is past ends one park");
+}
+
+// The due time beside the call's own: the earlier of the two ends the park, and a call without a
+// deadline has the due time alone.
+void test_poll_a_due_time_beside_the_deadline(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    struct pollfd fd = { .fd = due_object(p, 0, 3000), .events = POLLIN };
+    TEST_ASSERT(fd.fd >= 0, "due fd installed");
+    g_due_again = 0;
+    u64 t0 = timer_now_ns();
+    s64 rc = sys_poll_for_proc(p, &fd, 1, 20);
+    u64 took = timer_now_ns() - t0;
+    TEST_EXPECT_EQ(rc, 0L, "the deadline came before the object");
+    TEST_ASSERT(took >= 20 * DUE_MS && took < 3000 * DUE_MS, "and ended the call, not the later due time");
+
+    // On a thread of its own, which a kernel that sleeps for ever keeps.
+    g_cp_proc = p;         g_cp_fd = due_object(p, 0, 10);
+    g_cp_events = POLLIN;  g_cp_timeout = -1;
+    g_cp_result = -999;    g_cp_revents = 0;
+    TEST_ASSERT(g_cp_fd >= 0, "due fd installed");
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL, /*dead_now=*/false), "poller");
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
+    TEST_ASSERT(poll_reap(), "a poll without a deadline ends at the due time");
+    TEST_EXPECT_EQ(g_cp_result, 1L, "with the object ready");
+    drop_test_proc(p);
+}
+
 // A dying poller is not held by a producer's noise, and a stopped one parks
 // (specs/poll.tla DeathTerminates / StopHonoured; B-0 audit round 4 F2).
 // tsleep's own die-check and stop detour sit BEHIND its cond test, so a
@@ -1635,6 +1789,44 @@ void test_poll_noise_keeps_it_looping(void) {
     TEST_ASSERT(err == NULL, err ? err : "point");
 }
 
+// A continue of the job marks each of its threads (Thread.job_continued), and the mark ends
+// the wait of a terminal's reader (poll_readable). Any other poll goes on: a 0 from one
+// without a timeout would be the end of a wait that has no end.
+static bool pn_mark_continued(int tid) {
+    irq_state_t s = proc_threads_lock(g_pn_proc);
+    struct Thread *t = g_pn_proc->threads;
+    bool there = t && t->tid == tid;
+    if (there) __atomic_store_n(&t->job_continued, true, __ATOMIC_RELEASE);
+    proc_threads_unlock(g_pn_proc, s);
+    return there;
+}
+
+void test_poll_a_continue_ends_no_plain_poll(void) {
+    int poller = pn_start();
+    const char *err = poller ? NULL : "poller setup";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_busy_samples >= 3);
+        if (g_busy_samples < 3) err = "non-vacuous: the poller is circling on the noise";
+    }
+    if (!err && !pn_mark_continued(poller)) err = "the poller's thread is there to mark";
+    if (!err) {
+        u64 s0 = g_busy_samples;
+        TEST_YIELD_UNTIL_SOFT(g_busy_samples - s0 >= 3);
+        if (__atomic_load_n(&g_pn_result, __ATOMIC_ACQUIRE) != -999)
+            err = "a continue ended a poll that has no timeout";
+        else if (g_busy_samples - s0 < 3)
+            err = "the marked poll goes on sampling";
+    }
+    if (!err) {
+        g_busy_ready = true;
+        poll_waiter_list_wake(&g_busy_list);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_pn_result, __ATOMIC_ACQUIRE) != -999);
+        if (g_pn_result != 1 || g_pn_revents != POLLIN) err = "readiness ends it";
+    }
+    pn_finish(poller);
+    TEST_ASSERT(err == NULL, err ? err : "continue");
+}
+
 // A timed poll under the same noise returns 0 AT its deadline: the point does
 // not sleep and does not end the poll, so the loop's own `now >= deadline_ns`
 // break is what ends it -- not the point (which never returns 0) and not the
@@ -1797,8 +1989,8 @@ void test_poll_long_call_is_paid_for(void) {
 
     for (u32 k = 0; k < 3; k++) TEST_EXPECT_EQ(r[k], (s64)lengths[k], "the call is served");
     TEST_EXPECT_EQ(held[0], 0u, "a short call stands on its frame");
-    TEST_EXPECT_EQ(held[1], 1u, "one entry more is one page");
-    TEST_ASSERT(held[2] >= 20u && held[2] <= 24u, "the longest call holds its 84 KiB in the pool");
+    TEST_EXPECT_EQ(held[1], 2u, "one entry more is two pages: its own, and one that names it");
+    TEST_ASSERT(held[2] >= 20u && held[2] <= 24u, "the longest call holds its 88 KiB in the pool");
     TEST_EXPECT_EQ(back, pool0, "and gives them back");
     TEST_EXPECT_EQ(refused, -(s64)T_E_NOMEM, "without room it is refused");
     TEST_EXPECT_EQ(after, parked, "holding nothing");
@@ -3285,4 +3477,60 @@ void test_poll_irq_wakes_from_handler(void) {
     }
     TEST_EXPECT_EQ(kobj_irq_live_count(), live, "the poll's reference was the last");
     drop_test_proc(p);
+}
+
+// The calls themselves with 2^32 ms, which is 49.7 days. Cut to 32 bits anywhere on its way it
+// is no wait at all, and the call would answer 0 at once; held to what 32 bits with a sign can
+// say it is 24.8 days, and only the deadline of the sleep shows that.
+enum { LC_NOTE, LC_PPOLL, LC_PSELECT, LC_CALLS };
+static struct { struct Proc *p; u64 va; hidx_t rd; bool in; } g_lc;
+
+static long lc_call(void *arg) {
+    const u32 k = (u32)(uintptr_t)arg;
+    const u64 fds = g_lc.va, ts = fds + 64u, set = fds + 128u;
+    const struct pollfd q = { .fd = g_lc.rd, .events = POLLIN, .revents = 0 };
+    const u64 rd = 1ull << g_lc.rd;
+    const s64 time[2] = { 4294967, 296000000 };
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    g_lc.in = uaccess_copy_out(fds, &q, sizeof(q)) == 0 && uaccess_copy_out(ts, time, sizeof(time)) == 0 &&
+              uaccess_copy_out(set, &rd, sizeof(rd)) == 0;
+    switch (k) {
+    case LC_NOTE:
+        x.regs[8] = SYS_NOTE_WAIT; x.regs[0] = NOTE_WAIT_POLL; x.regs[2] = fds;
+        x.regs[3] = (1ull << 32) * 1000000ull; x.regs[4] = 1;
+        break;
+    case LC_PPOLL:
+        x.regs[8] = VIV_LINUX_PPOLL; x.regs[0] = fds; x.regs[1] = 1; x.regs[2] = ts;
+        break;
+    default:
+        x.regs[8] = VIV_LINUX_PSELECT6; x.regs[0] = 64; x.regs[1] = set; x.regs[4] = ts;
+        break;
+    }
+    TEST_SYSCALL_DISPATCH(&x);
+    return (long)x.regs[0];
+}
+
+void test_poll_long_calls(void) {
+    for (u32 k = 0; k < LC_CALLS; k++) {
+        struct Proc *p = g_lc.p = test_caught_proc(/*linux_pheno=*/k != LC_NOTE);
+        TEST_ASSERT(p != NULL, "proc_alloc");
+        // A native wait rides out a caught note but where the Proc's own table has it.
+        const s64 row = k == LC_NOTE ? sys_note_dispose_for_proc(p, NOTE_NAME_INTERRUPT, NOTE_DISP_CAUGHT, 0) : 0;
+        hidx_t wr = -1;
+        g_lc.rd = -1;
+        g_lc.in = false;
+        g_lc.va = test_user_pages(p, PAGE_SIZE);
+        bool ok = row == 0 && g_lc.va != 0 && sys_pipe_for_proc(p, &g_lc.rd, &wr) == 0 && g_lc.rd >= 0 && g_lc.rd < 64;
+        const u64 day    = 86400ull * 1000000000ull;
+        const u64 before = timer_ns_to_counter(timer_now_ns() + 49u * day);
+        struct test_caught_leg leg = test_caught_run(ok ? p : NULL, lc_call, NULL, NULL, (void *)(uintptr_t)k, false);
+        const u64 after  = timer_ns_to_counter(timer_now_ns() + 50u * day);
+        test_caught_proc_free(p, &leg);
+        TEST_ASSERT(ok && g_lc.in, "a pipe that says nothing, and the arguments in the caller's memory");
+        TEST_ASSERT(leg.parked, "the call sleeps");
+        TEST_ASSERT(leg.until > before && leg.until < after, "for as long as it was asked to");
+        TEST_ASSERT(leg.posted && leg.on_post && leg.joined, "until a note comes");
+        TEST_EXPECT_EQ(leg.rc, -(long)T_E_INTR, "which ends it");
+    }
 }

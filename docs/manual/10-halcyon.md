@@ -119,12 +119,14 @@ row holds at most four panes side by side.
 
 A hidden terminal keeps running and receiving output. Halcyon can release its
 pixel buffers while retaining its transcript, then repaint when it becomes
-visible. If there is no memory for that, Halcyon tries again by itself for
-about a second, and once more whenever it has closed or hidden something. If
-the status bar reports that there is no memory for a tile's display, or that
-the display is unavailable, the tile's program is still alive: close something,
-or switch away and back to retry. Text input is withheld until the tile has
-repainted.
+visible. If there is no memory for that, the status bar says so, and the tile
+returns by itself within about two seconds of there being enough: close
+something, or end a program, to make room. If the status bar asks you to switch
+away and back, do that to have it try again. The tile's program is alive all the
+while. Text input is withheld until the tile has repainted.
+
+When memory runs short, Halcyon gives up what it can draw again, such as its
+stored letter shapes, before anything is refused. Nothing changes on the screen.
 
 A new terminal is opened only if there is memory for its display. If none
 comes back within about a second, the status bar says so and the empty pane
@@ -144,6 +146,11 @@ a pane's only tile, which is reported as `FINAL TILE IS PROTECTED` on the
 bottom rail, and the menu's Close is unavailable for such a tile. Super+Shift+Q
 has no such restriction, which is how a pane's last tile, and finally the
 session, is closed.
+
+The question is asked through the top rail. If the session's memory limit
+leaves no room for that rail, the bottom rail reports `NO MEMORY FOR THE TOP BAR`.
+Super+Shift+Q then does nothing for five seconds, and after that it closes
+the tile without asking, whatever runs in it.
 
 Super+Shift+Q never closes the console's tile, where the login prompt is
 shown, in any profile, whether or not a session is running. Nothing changes on
@@ -334,6 +341,11 @@ that name exists, and deleting a layout supplied with the image is refused,
 because `halcyon layout delete` removes only layouts saved in
 `~/lib/halcyon/layouts`; both exit with status 1.
 
+A saved command is one program and its arguments, separated by blanks. The shell
+runs it in your home directory as it runs a command typed at the prompt, except
+that nothing in it is interpreted: quotes, `$` and `;` reach the program as they
+are.
+
 To arrange tiles at every login, put the commands in `~/lib/halcyon.rc`.
 
 ### Default chords
@@ -399,7 +411,9 @@ Each tile is backed by a terminal process, `kaua-term`, which the compositor
 starts as the same user. The terminal owns a pseudo-terminal, runs the tile's
 program on it, and forwards the program's screen to the compositor as a stream
 of records. A tile's program therefore runs as the user, with the user's
-authority.
+authority. The program a terminal starts is always the shell. For a tile with
+a saved command it is `ut --run` followed by the command's words: the shell
+sets the terminal up, runs that one program, and exits with its status.
 
 The compositor lays out and draws every tile from those records. Because each
 tile's output is parsed in the compositor, a malformed stream from one tile is
@@ -482,16 +496,20 @@ history. Under the legacy profile a tile whose program exits with status 0
 closes, and one whose program fails or whose stream breaks is frozen until it
 is closed.
 
+`Ctrl+Z` in a tile that was started with a command stops the program, if it
+reads the terminal by lines, and leaves a prompt in the tile. `fg` continues
+the program there. The tile belongs to the shell from then on and stays open
+when the program ends.
+
 Closing a tile closes the compositor's channel to its terminal. The terminal
-then ends the tile's program, usually the shell, with a kill that cannot be
-caught, and exits once that program has exited; a terminal still running two
-seconds later, because a command the shell started holds it open, is killed
-by the compositor. The end of the terminal is a hangup: the command in the
+then ends the shell with a kill that cannot be caught, and exits once the shell
+has exited. A terminal still running two seconds later is killed by the
+compositor. The end of the terminal is a hangup: the command in the
 foreground receives the `tty:hup` note and ends unless it handles the note. A
 job running in the background receives no note and keeps running, although
 its terminal is gone: a read from the terminal returns the end of the input,
-and a write to it transfers nothing. It ends when you log out, as every program
-that was started since you logged in.
+and a write to it fails with `EIO`, on which many programs end. What still runs
+ends when you log out, as every program that was started since you logged in.
 
 A logout waits until the files of the home directory are closed, for ten seconds
 at most. After that `login: logout: the home is still in use after 10 s; its

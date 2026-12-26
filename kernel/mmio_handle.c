@@ -420,10 +420,11 @@ void kobj_mmio_reserve_kernel_ranges(void) {
     // boot banner ABI, EXTINCTION delivery, etc.).
     reserve_compat("arm,pl011");
 
-    // PL031 RTC (LS-K): the kernel reads it once at boot to anchor the wall
-    // clock (CLOCK_REALTIME). It holds no live behaviour after that read, but
-    // the slot is reserved so a CAP_HW_CREATE userspace driver cannot claim
-    // the RTC region (I-5; same posture as PL011). No-ops if absent.
+    // PL031 RTC (LS-K): the kernel reads it at boot to anchor the wall clock
+    // (CLOCK_REALTIME), and once a minute after that, woken by its alarm
+    // (clockwatch.c, which reserves the interrupt too). So a CAP_HW_CREATE
+    // userspace driver cannot claim the RTC region (I-5; same posture as
+    // PL011). No-ops if absent.
     reserve_compat("arm,pl031");
 
     // PCIe ECAM: kernel uses for VirtIO PCI enumeration (P4-H). The

@@ -32,14 +32,19 @@
 #include <thylacine/caps.h>
 #include <thylacine/handle.h>
 #include <thylacine/loom.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/path.h>
 #include <thylacine/territory.h>
 #include <thylacine/9p_attach.h>
 #include <thylacine/errno.h>
+#include <thylacine/exec.h>
 #include <thylacine/fid_payer.h>
 #include <thylacine/image.h>
+#include <thylacine/larder.h>
+#include <thylacine/vivarium.h>
 #include <thylacine/vma.h>
 
+#include "../../mm/phys.h"             // the user pool, full
 #include "../../mm/slub.h"             // kmalloc (the wb heap scratch)
 #include "../../arch/arm64/uart.h"
 
@@ -2418,10 +2423,10 @@ void test_dev9p_unlink_rename_errno_propagates(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
 
-    // ENOTEMPTY (39) -- rmdir on a populated directory. No T_E_* name exists for
-    // it, and none is needed: a server errno crosses the syscall boundary BY
-    // VALUE. This is exactly the case that must reach userspace intact.
-    g_unlinkat_fail_ecode = 39;
+    // ENOTEMPTY -- rmdir on a populated directory: a server errno crosses the
+    // syscall boundary BY VALUE, named here or not. This is exactly the case that
+    // must reach userspace intact.
+    g_unlinkat_fail_ecode = T_E_NOTEMPTY;
     TEST_EXPECT_EQ((u64)(s64)dev9p.unlink(root, "populated", P9_UNLINK_AT_REMOVEDIR),
                    (u64)(s64)(-39),
                    "rmdir(non-empty) surfaces the server's -ENOTEMPTY, not -1");
@@ -2819,7 +2824,7 @@ static void np_teardown(struct np_fixture *f) {
 }
 
 // More readiness clients than the poll kthread once read for: seventeen
-// sessions, each with its own server and one QTPOLL file. A client is 41 KiB
+// sessions, each with its own server and one QTPOLL file. A client is 50 KiB
 // and its transport 9 KiB, so each slot is allocated, and the runner's release
 // takes down what a failed test left (test_dev9p_np_release).
 #define NPF_CLIENTS 17
@@ -3065,12 +3070,107 @@ void test_dev9p_poll_snapshot_shortage_is_resent(void) {
     np_teardown(f);
 }
 
+#define NP_TEST_BOUND_NS  (30ull * 1000ull * 1000ull)
+
+// With no memory for the tag table a poll still has its answers. Requests parked on the
+// server hold all of the async share: a snapshot is none of them and goes out. An arm is one:
+// the pool makes room for it before the lock that every poll in the machine takes, and under
+// that lock it takes what is free and has nothing reclaimed.
+enum { NPM_SHARE = P9_TAG_CHUNK / 4, NPM_CACHED = 128 };
+static u16           g_npm_tags[4 * NPM_SHARE];
+static u32           g_npm_held, g_npm_parked, g_npm_cached;
+static struct larder g_npm_cache;
+
+static void npm_hold(u32 n) {
+    static u8 frame[64];
+    struct p9_client *c = fx_np_client();
+    spin_lock(&c->lock);
+    for (; n && g_npm_held < 4u * NPM_SHARE; n--) {
+        u32 size; u8 type; u16 tag;
+        int len = p9_session_send_fsync(&c->session, frame, sizeof(frame), 0, 0);
+        if (len <= 0 || p9_peek_header(frame, (size_t)len, &size, &type, &tag) < 0) break;
+        p9_session_mark_async(&c->session, tag, true);
+        g_npm_tags[g_npm_held++] = tag;
+    }
+    spin_unlock(&c->lock);
+}
+
+static void npm_let_go(void) {
+    struct p9_client *c = fx_np_client();
+    spin_lock(&c->lock);
+    for (u32 i = 0; i < g_npm_held; i++) (void)p9_session_retract_unsent(&c->session, g_npm_tags[i]);
+    spin_unlock(&c->lock);
+    g_npm_held = 0;
+}
+
+static void npm_fill_the_pool(void) {
+    u32 room = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(room);
+    g_npm_parked += room;
+}
+
+// Somebody else has the room that the arm's preparation made.
+static void npm_room_taken(void) {
+    npm_hold(NPM_SHARE);
+    npm_fill_the_pool();
+    g_npm_cached = g_npm_cache.page_bufs;
+}
+
+void test_dev9p_poll_in_a_full_pool(void) {
+    static u8 bytes[LARDER_PAGE_SIZE];
+    struct np_fixture *f = np_setup();
+    TEST_ASSERT(f != NULL, "fixture");
+    p9_session_use_pool(&fx_np_client()->session, NULL, NULL, 0);
+    g_npm_held = g_npm_parked = 0;
+    npm_hold(NPM_SHARE);
+    u32 held = g_npm_held;
+    g_np_level = POLLOUT;
+    u64 fs0 = poll_total_snap_failsafes();
+    poll_test_set_snap_bound_ns(1000ull * 1000ull * 1000ull);   // the real one, quiet: an answer is due
+    (void)image_cache_evict_idle_for_test();
+    npm_fill_the_pool();
+    struct pollfd pfd = { .fd = f->fd, .events = POLLOUT, .revents = 0 };
+    s64 answered = sys_poll_for_proc(f->proc, &pfd, 1, 0);
+    u32 chunks0 = fx_np_client()->session.n_chunks;
+    u64 fs = poll_total_snap_failsafes() - fs0;
+    capacity_pool_unpark_for_test(g_npm_parked);
+    poll_test_set_snap_bound_ns(0);
+
+    // Now others have pages in their caches, and the pool has no others to give.
+    larder_init(&g_npm_cache);
+    larder_use_pool(&g_npm_cache);
+    for (u64 i = 0; i < NPM_CACHED; i++)
+        larder_page_install(&g_npm_cache, larder_gen_snapshot(&g_npm_cache), 7, i, 1, bytes, sizeof(bytes));
+    u32 cached = g_npm_cache.page_bufs;
+    g_npm_parked = 0;
+    npm_fill_the_pool();
+    g_np_level = 0;
+    dev9p_poll_test_set_prepared(npm_room_taken);
+    int lost = dev9p_poll_arm(f->ready, POLLIN, &f->pw[0]);
+    u32 kept = g_npm_cache.page_bufs, held2 = g_npm_held, arms0 = g_np_arms;
+    int armed = dev9p_poll_arm(f->ready, POLLIN, &f->pw[1]);
+    u32 arms = g_np_arms, chunks = fx_np_client()->session.n_chunks;
+    capacity_pool_unpark_for_test(g_npm_parked);
+    npm_let_go();
+    larder_destroy(&g_npm_cache);
+    np_teardown(f);
+    TEST_EXPECT_EQ(held, (u32)NPM_SHARE, "premise: parked requests hold the async share");
+    TEST_EXPECT_EQ(answered, 1L, "the snapshot goes out beside them");
+    TEST_ASSERT(pfd.revents == POLLOUT && fs == 0u, "with the server's answer, and no fail-safe");
+    TEST_EXPECT_EQ(chunks0, 1u, "control: the table did not grow for it");
+    TEST_EXPECT_EQ(cached, (u32)NPM_CACHED, "control: somebody caches pages");
+    TEST_ASSERT(held2 == 2u * NPM_SHARE && g_npm_cached < cached,
+                "an arm's preparation reclaims, and another takes the room");
+    TEST_ASSERT(lost == 0 && arms0 == 0u, "then the arm is refused");
+    TEST_EXPECT_EQ(kept, g_npm_cached, "with nothing reclaimed under the lock");
+    TEST_ASSERT(armed == 1 && arms == 1u && chunks == 3u, "the next one's preparation finds room, and it goes out");
+}
+
 // A server that never answers a snapshot costs the poll a fixed bound, never
 // the call's deadline (a timeout-0 call here), and never a hang: the snapshot is
 // flushed, reported not ready, and counted. The bound is shortened by the test
 // hook, which also keeps the fail-safe's console line (which the gates fail on)
 // quiet.
-#define NP_TEST_BOUND_NS  (30ull * 1000ull * 1000ull)
 void test_dev9p_poll_unanswered_snapshot_fails_safe(void) {
     struct np_fixture *f = np_setup();
     TEST_ASSERT(f != NULL, "fixture");
@@ -3092,6 +3192,56 @@ void test_dev9p_poll_unanswered_snapshot_fails_safe(void) {
                 "the snapshot was flushed at the server");
     TEST_EXPECT_EQ((u64)dev9p_poll_snap_count_for_test(), (u64)0, "and released");
     np_teardown(f);
+}
+
+// A death while the server's answer is out ends the call at once and takes the snapshot
+// back (specs/poll.tla SettleDeath): the slot that an answer would be written to stands in
+// the frame of the pass.
+#define NP_NO_BOUND_NS (600ull * 1000ull * 1000ull * 1000ull)
+
+static void np_dying_entry(void) {
+    struct pollfd pfd = { .fd = g_np_poll_fd, .events = POLLIN, .revents = 0 };
+    s64 r = sys_poll_for_proc(g_np_poll_proc, &pfd, 1, -1);
+    __atomic_store_n(&g_np_poll_result, r, __ATOMIC_RELEASE);
+    test_thread_park_terminal(&g_np_poll_exited);
+}
+
+void test_dev9p_poll_death_in_the_settle(void) {
+    struct np_fixture *f = np_setup();
+    TEST_ASSERT(f != NULL, "fixture");
+    g_np_hung = true;
+    u64 fs0 = poll_total_snap_failsafes();
+    poll_test_set_snap_bound_ns(NP_NO_BOUND_NS);
+    g_np_poll_proc = f->proc; g_np_poll_fd = f->fd;
+    g_np_poll_result = -999; g_np_poll_exited = false;
+    struct Thread *t = thread_create(f->proc, np_dying_entry);
+    TEST_ASSERT(t != NULL, "thread_create");
+    int tid = t->tid;
+    ready(t);
+    TEST_YIELD_UNTIL_SOFT(g_np_snaps == 1 && test_thread_sleeping(f->proc, tid));
+    bool waits = g_np_snaps == 1 && test_thread_sleeping(f->proc, tid);
+
+    __atomic_store_n(&f->proc->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    test_thread_wake(f->proc, tid, false);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_np_poll_result, __ATOMIC_ACQUIRE) != -999);
+    s64 result = __atomic_load_n(&g_np_poll_result, __ATOMIC_ACQUIRE);
+    u64 out    = dev9p_poll_snap_count_for_test();
+    bool taken = g_np_flushes >= 1 && g_np_flush_oldtag == g_np_snap_tag;
+    u64 late   = poll_total_snap_failsafes() - fs0;
+
+    // A poll that did not end has its answer now, so that the thread can be joined.
+    if (result == -999) np_inject_rread(g_np_snap_tag, POLLIN);
+    poll_test_set_snap_bound_ns(0);
+    test_thread_join_last(f->proc, &g_np_poll_exited);
+    if (!test_proc_threads_freed(f->proc)) f->proc = NULL;    // its thread may still run: left standing
+    // With a snapshot left out the teardown could only wait for it in vain, and that would be
+    // the failure reported: the runner's release does it after the verdict.
+    if (out == 0) np_teardown(f);
+    TEST_ASSERT(waits, "premise: the poll waits for the server's answer");
+    TEST_EXPECT_EQ(result, 0L, "a death ends the wait for it");
+    TEST_EXPECT_EQ(out, (u64)0, "no snapshot outlives the pass");
+    TEST_ASSERT(taken, "it was taken back at the server");
+    TEST_EXPECT_EQ(late, (u64)0, "and the bound had no part in it");
 }
 
 // The blocking path. The snapshot says not ready, so the call arms and parks;
@@ -8115,6 +8265,63 @@ void test_dev9p_stored_is_a_plain_versioned_file(void) {
     TEST_EXPECT_EQ(fc, 0, "close");
 }
 
+// A terminal or a socket has no bytes at an offset, so it backs no mapping, whatever
+// size its server gives: ENODEV as Linux has it, and EPERM where code is asked for, whose
+// floor stands before it. The control is the same open as a plain file: it passes all
+// four, so each refusal is the type's.
+void test_dev9p_a_conversation_backs_no_mapping(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    const u8 type = o ? o->qid.type : 0xff;
+    struct Proc *p = m29_proc();
+    hidx_t fd = -1;
+    if (o && p && p->territory) {
+        spoor_ref(o);
+        fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, o);
+        if (fd < 0) spoor_clunk(o);
+    }
+    const u64 at = EXEC_USER_BURROW_BASE + 0x200000ull;
+    const u32 ro = (u32)VIV_PROT_READ, rw = (u32)(VIV_PROT_READ | VIV_PROT_WRITE);
+    s64  r[2][4] = { { 0 } };
+    bool image[2] = { false, false };
+    g_tread_file_size = 100;
+    for (u32 conv = 0; fd >= 0 && conv < 2; conv++) {
+        if (conv) o->qid.type = QTPOLL;
+        r[conv][0] = sys_mmap_file_for_proc(p, (u64)fd, PAGE_SIZE, false, 0);
+        r[conv][1] = sys_mmap_fixed_file_for_proc(p, at, (u64)fd, PAGE_SIZE, ro, 0);
+        r[conv][2] = sys_mmap_fixed_file_for_proc(p, at, (u64)fd, PAGE_SIZE, rw, 0);
+        r[conv][3] = sys_mmap_file_for_proc(p, (u64)fd, PAGE_SIZE, true, 0);
+        spoor_ref(o);
+        struct Burrow *b = image_lookup_or_create(o, 0, PAGE_SIZE, /*exec=*/false,
+                                                  PAGE_SIZE, NULL, false);
+        image[conv] = b != NULL;
+        if (b) burrow_unref(b);
+        else   spoor_clunk(o);
+        o->qid.type = type;
+    }
+    g_tread_file_size = 0;
+    m29_proc_end(p);
+    (void)image_cache_evict_idle_for_test();
+    int oc = o ? d9_close(o) : -1;
+    larder_destroy(&fx_client()->larder);
+    m23_end(root);
+
+    TEST_ASSERT(fd >= 0, "a file, and a Proc to map it in");
+    TEST_EXPECT_EQ(type, QTFILE, "premise: a plain file");
+    TEST_ASSERT(r[0][0] > 0, "control: a file maps");
+    TEST_EXPECT_EQ(r[0][1], (s64)at, "control: at a fixed address");
+    TEST_EXPECT_EQ(r[0][2], (s64)at, "control: as a private copy");
+    TEST_ASSERT(r[0][3] > 0, "control: as code");
+    TEST_ASSERT(image[0], "control: a file has an Image");
+    TEST_EXPECT_EQ(r[1][0], -(s64)T_E_NODEV, "a conversation does not map");
+    TEST_EXPECT_EQ(r[1][1], -(s64)T_E_NODEV, "nor at a fixed address");
+    TEST_EXPECT_EQ(r[1][2], -(s64)T_E_NODEV, "nor is it read for a private copy");
+    TEST_EXPECT_EQ(r[1][3], -(s64)T_E_PERM, "nor is it code");
+    TEST_ASSERT(!image[1], "nor has it an Image, whoever asks");
+    TEST_EXPECT_EQ(oc, 0, "no mapping keeps it open");
+}
+
 void test_dev9p_m29_holder_maps_privately(void) {
     (void)image_cache_evict_idle_for_test();
     struct Spoor *root = NULL;
@@ -12110,54 +12317,69 @@ void test_dev9p_f3_plain_walk_death_fails_the_walk(void) {
     }
 }
 
-// An op never sent for want of memory for its reply. One that only looks says ENOMEM,
-// so that a union takes it for a shortage and no hole; the control has the memory. The
-// reply buffer is kmalloc(recv_cap): past any order the buddy allocator serves, none is
-// had. Any other op keeps EIO, by which the closer knows a write it may send again.
+// A walk that names a new fid where the table may not grow for want of memory. It
+// says ENOMEM, so that a union takes it for a shortage and no hole, in the plain walk
+// and in the one that asks for the attributes. An op that names no new fid needs no
+// memory, and with some to be had the walks answer too. A user's thread asks: the
+// kernel's own have a reserve.
+static struct { struct Spoor *root; int walk, many, stat; u16 n; volatile bool here, go; } g_nm;
+static struct test_dying g_nm_thread;
+
+static void nm_look(void *arg) {
+    (void)arg;
+    struct Spoor *root = g_nm.root, *nc = spoor_clone(root);
+    struct t_stat st;
+    if (!nc) return;
+    __atomic_store_n(&g_nm.here, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_nm.go, __ATOMIC_ACQUIRE)) sched();
+    struct Walkqid *w = dev_walk(root, nc, NULL, 0, &g_nm.walk);
+    if (w) { walkqid_free(w); spoor_clunk(nc); }
+    else   { nc->aux = NULL; spoor_unref(nc); }
+    g_nm.stat = spoor_stat_native(root, &st);
+    const u8 *name = (const u8 *)"x";
+    const size_t len = 1;
+    u32 new_fid = P9_NOFID;
+    struct p9_qid qid;
+    struct p9_attr attr;
+    struct p9_client *c = fx_client();
+    g_nm.many = p9_client_walkgetattr(c, ((struct dev9p_priv *)root->aux)->fid, &new_fid,
+                                      P9_GETATTR_BASIC, 1, &name, &len, &g_nm.n, &qid, &attr);
+    if (g_nm.many == 0 && g_nm.n == 1) (void)p9_client_clunk_async(c, new_fid);
+}
+
 void test_dev9p_no_memory_is_told(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
     struct p9_client *c = fx_client();
-    const size_t cap = c->recv_cap, none = (size_t)1 << 40;
-    int walk[2] = { -1, -1 }, stat[2] = { -1, -1 }, open[2] = { -1, -1 }, set = -1;
-    int many = -1, list = -1;
+    p9_session_use_pool(&c->session, account_root(), NULL, 0);
+    size_t used = p9_session_fill_fids_for_test(&c->session, P9_FID_CHUNK);
+    int walk[2], many[2], stat[2];
+    bool ran[2] = { false, false };
     for (u32 k = 0; k < 2; k++) {
-        struct t_stat st;
-        struct Spoor *nc = spoor_clone(root), *f = spoor_clone(root);
-        if (!nc || !f) break;
-        struct Walkqid *w = dev9p.walk(root, f, NULL, 0);
-        if (w) walkqid_free(w);
-        c->recv_cap = k == 0 ? none : cap;
-        struct Walkqid *w2 = dev_walk(root, nc, NULL, 0, &walk[k]);
-        stat[k] = spoor_stat_native(root, &st);
-        open[k] = dev9p.open(f, 0) ? 0 : (int)spoor_open_errno(f);
-        if (k == 0) {
-            const u32 fid = ((struct dev9p_priv *)root->aux)->fid;
-            const u8 *name = (const u8 *)"x";
-            const size_t len = 1;
-            u32 new_fid = P9_NOFID, count = 0;
-            u16 n = 0;
-            struct p9_qid qid;
-            struct p9_attr attr;
-            u8 out[64];
-            set  = p9_client_fsync(c, fid, 0);
-            many = p9_client_walkgetattr(c, fid, &new_fid, P9_GETATTR_BASIC, 1, &name, &len,
-                                         &n, &qid, &attr);
-            list = p9_client_readdir(c, fid, 0, sizeof out, out, &count);
-        }
-        c->recv_cap = cap;
-        if (w2) { walkqid_free(w2); spoor_clunk(nc); }
-        else    { nc->aux = NULL; spoor_unref(nc); }
-        spoor_clunk(f);
+        g_nm.root = root;
+        g_nm.walk = g_nm.many = g_nm.stat = -1;
+        g_nm.here = g_nm.go = false;
+        if (!test_dying_start(&g_nm_thread, nm_look, NULL, /*dead_now=*/false)) break;
+        // The pool is filled once the thread has what it needs to run.
+        TEST_YIELD_UNTIL_SOFT(g_nm.here || test_dying_done(&g_nm_thread));
+        (void)image_cache_evict_idle_for_test();
+        const u32 park = k == 0 ? capacity_pool_pages() - capacity_pool_charged() : 0;
+        if (park) capacity_pool_park_for_test(park);
+        __atomic_store_n(&g_nm.go, true, __ATOMIC_RELEASE);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_nm_thread));
+        ran[k] = test_dying_done(&g_nm_thread);
+        if (park) capacity_pool_unpark_for_test(park);
+        if (!ran[k]) break;                     // it keeps the root and the client
+        test_dying_reap(&g_nm_thread);
+        walk[k] = g_nm.walk; many[k] = g_nm.many; stat[k] = g_nm.stat;
     }
+    TEST_ASSERT(ran[0] && ran[1], "both threads ran");
     bool live = !c->dead;
     teardown(root);
+    TEST_EXPECT_EQ(used, (size_t)P9_FID_CHUNK, "premise: the table's first chunk is full");
     TEST_EXPECT_EQ(walk[0], T_E_NOMEM, "a walk");
-    TEST_EXPECT_EQ(stat[0], -T_E_NOMEM, "a stat");
-    TEST_EXPECT_EQ(open[0], -T_E_NOMEM, "an open");
-    TEST_EXPECT_EQ(many, -P9_E_NOMEM, "a walk that asks for the attributes");
-    TEST_EXPECT_EQ(list, -P9_E_NOMEM, "a listing");
-    TEST_EXPECT_EQ(set, -P9_E_IO, "an op that is no look keeps EIO");
-    TEST_ASSERT(walk[1] == 0 && stat[1] == 0 && open[1] == 0, "control: with memory each answers");
+    TEST_EXPECT_EQ(many[0], -P9_E_NOMEM, "a walk that asks for the attributes");
+    TEST_EXPECT_EQ(stat[0], 0, "an op that names no new fid needs no memory");
+    TEST_ASSERT(walk[1] == 0 && many[1] == 0 && stat[1] == 0, "control: with memory each answers");
     TEST_ASSERT(live, "the session lives");
 }

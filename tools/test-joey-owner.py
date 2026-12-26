@@ -17,6 +17,7 @@ MUTANTS = [
     ("never", "looks < GETTY_LOOKS)", "looks < 1000)", "until it does not pass"),
     ("shut-later", "err != -5 /* -T_E_IO */ && ", "", "a file server that is shut is said at once"),
     ("again-and-again", "if (told || (", "if ((", "until it does not pass"),
+    ("to-the-log", "(void)t_write(console, what, n);", "(void)t_write(console, what, 0); t_putstr(what);", "on the console, which the log need not reach"),
     ("each-look", "if (looks == 1) {", "if (looks) {", "it is said once"),
 ]
 def main():

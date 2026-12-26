@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 
 use alloc::string::String;
 use beacon::verbs::{parse as parse_verbs, Rule};
-use halcyond::chrome::{abbrev_home, body_of_placard, parse_leaves_all, parse_rect, program_name};
+use halcyond::chrome::{abbrev_home, body_of_placard, parse_leaves_all, parse_rect, tile_name};
 use halcyond::downq::DownQueue;
 use halcyond::input::{map_key, normal_key, Mode, NormalAct};
 use halcyond::layout::{sheet_for, Sheet};
@@ -33,29 +33,30 @@ use halcyond::select::{FlatRow, Sel, Stamp, GRID_BLOCK};
 use halcyond::session_init;
 use halcyond::tile::Tile;
 use halcyond::tile::{block_key, selection_bands, Band, Mark, GRID_KEY};
-use halcyond::tiles::{plan_tiles, tile_command, when_none_is_left, Next, Seen};
+use halcyond::tiles::{plan_tiles, when_none_is_left, Next, Seen};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
 use libhalcyon::scale;
 use libhalcyon::instrument;
+use libhalcyon::tag::tile_command;
 use libhalcyon::theme::{self, env_palette};
 use libthyla_rs::fs::{self, File};
 use libthyla_rs::io::Write;
 use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    t_account_query, t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
+    t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
 };
+use tapestry::offers;
+use tapestry::relief::{Answer, News, Relief, Watch};
 use tapestry::{
     DisplayInfo, EventRing, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
     TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
 };
 use halcyond::rebinds::{Rebinds, Step};
 use halcyond::relayout::{self, Copies};
-use halcyond::offers;
-use halcyond::relief::{own_room, Answer, Relief};
 use libhalcyon::dump::{self, Dump};
-use libhalcyon::fund::Leaves;
+use libhalcyon::fund::{Keep, Leaves};
 use libhalcyon::layout::LayoutNode;
 use libhalcyon::skeleton;
 
@@ -353,8 +354,8 @@ struct SessionTile {
     /// The command line the tile hosts (`tile_command`), kept for a
     /// Restart (14.6: a distinct NEW process in the same leaf).
     argv: Vec<String>,
-    /// The tile's program (its command line's first word: `ut` for the
-    /// shell) -- the strip's name (HALCYON-VISUAL 4.1).
+    /// The tile's program (`tile_name`: `ut` for the shell) -- the strip's
+    /// name (HALCYON-VISUAL 4.1).
     program: String,
     /// The working directory the strip's trail last showed: a `cd` moves
     /// the trail with no relayout to repaint it, so the loop compares.
@@ -514,7 +515,7 @@ impl SessionTile {
             flat: Vec::new(),
             flat_seq: u64::MAX,
             sel: None,
-            program: program_name(argv.first().map(|s| s.as_str()).unwrap_or("")),
+            program: tile_name(tag, argv),
             trail_painted: String::new(),
             scroll_up: 0,
             ptr: (0, 0),
@@ -1286,8 +1287,9 @@ fn reap_dying(dying: &mut Vec<Dying>) {
 /// zombie is its parent's to collect, never joey's -- an orphaned zombie
 /// keeps its namespace, the user's home mount, until init reaps it, and init
 /// cannot while login waits on the session: the logout stall measured at
-/// I-4, the r1 B-F4 finding). Past the grace the kill is the fallback, for a
-/// terminal that does not come down (a program whose children hold the pts).
+/// I-4, the r1 B-F4 finding). A program of the shell's that holds the pts does
+/// not hold the terminal up. Past the grace the kill is the fallback, for a
+/// shell that does not come down (it hangs in its last close).
 const TEARDOWN_GRACE_MS: u64 = 2_000;
 const TEARDOWN_POLL_MS: u64 = 25;
 
@@ -1453,7 +1455,7 @@ fn reconcile(
         let now = libthyla_rs::time::monotonic_ns();
         if relief.waiting().any(|(pane, _)| pane == leaf) {
             let (w, h) = leaf_size(troot, leaf, geom, sheet);
-            relief.needs(leaf, ring.needs(w, h), now);
+            relief.needs(leaf, ring.needs(Leaves::Most, w, h), now);
         } else if let Err(need) =
             open_tile(ring, troot, leaf, tiles, closed, not_ours, geom, home, places, sheet, status)
         {
@@ -1500,7 +1502,7 @@ fn open_tile(
             return Ok(());
         }
         not_ours.remove(&leaf);
-        return Err(ring.needs(w, h));
+        return Err(ring.needs(Leaves::Most, w, h));
     }
     // The claim IS the owner+emptiness authority: a leaf that is not ours
     // (or already taken) fails here and is skipped.
@@ -1515,11 +1517,11 @@ fn open_tile(
     // tag written before the tool's conn went is what the mint's
     // reservation guaranteed we did not race.
     let tag = read_file(troot, &format!("pane/{}/tag", leaf)).unwrap_or_default();
-    let argv = tile_command(tag.trim_end_matches('\n'), home, |p| fs::exists(p));
+    let argv = tile_command(tag.trim_end_matches('\n'), home);
     let (first_w, first_h) = if tiles.is_empty() { (UNSIZED, UNSIZED) } else { (w, h) };
     let surf = match Surface::open_storage_claim_on(ring, first_w, first_h, token) {
         Ok(s) => s,
-        Err(TapError::NoRoom) => return Err(ring.needs(w, h)),
+        Err(TapError::NoRoom) => return Err(ring.needs(Leaves::Most, w, h)),
         Err(e) => {
             say!("halcyond: session tile leaf={} refused {:?} -- closing", leaf, e);
             refuse_tile(troot, closed, status, leaf, "display resources unavailable");
@@ -2095,7 +2097,7 @@ pub fn run(home: Option<String>) -> i64 {
     let mut closed: BTreeSet<u32> = BTreeSet::new();
     let mut opened: BTreeSet<u32> = BTreeSet::new();
     let mut not_ours: BTreeSet<u32> = BTreeSet::new();
-    let shell = tile_command("", home.as_deref(), |p| fs::exists(p));
+    let shell = tile_command("", home.as_deref());
     let root_addr = pane_channel(&mut places, root_leaf);
     let root_size = (root_surf.w, root_surf.h);
     match SessionTile::spawn(
@@ -2189,6 +2191,11 @@ pub fn run(home: Option<String>) -> i64 {
     let mut waiting_due: u64 = 0;
     // The panes whose pixels there was no memory for.
     let mut relief: Relief<Ask> = Relief::new();
+    // Says when the memory account runs short, and when it no longer does.
+    let mut watch = Watch::new();
+    if watch.is_none() {
+        say!("halcyond: no watch on the memory account");
+    }
     let mut dying: Vec<Dying> = Vec::new();
     // The session init child (H-4c: rio's `-i` idiom), spawned once after the
     // first present; reaped at the loop top; killed at logout.
@@ -2258,6 +2265,7 @@ pub fn run(home: Option<String>) -> i64 {
                     // The old compositor's pane ids mean nothing on this one.
                     closed.clear();
                     opened.clear();
+                    not_ours.clear();
                     for t in tiles.values_mut() {
                         t.tile.hold.cut();
                         t.dirty = true;
@@ -2831,7 +2839,6 @@ pub fn run(home: Option<String>) -> i64 {
                         display.w = di.w;
                         display.h = di.h;
                         gs.set_display(di.w, di.h);
-                        ring.keep_free(own_room(di.w, di.h));
                     }
                     if di.scale != sheet.scale && !scale::is_valid_pct(di.scale) {
                         if scale_refused != Some(di.scale) {
@@ -2864,6 +2871,7 @@ pub fn run(home: Option<String>) -> i64 {
                             t.dirty = true;
                         }
                     }
+                    ring.keep_free(Keep::on(di.w, di.h, sheet.scale));
                 }
                 hints = hints_from_chords(&read_file(troot, "chords").unwrap_or_default());
                 // A relayout re-arms the status bar's mint retry (the console
@@ -2879,11 +2887,14 @@ pub fn run(home: Option<String>) -> i64 {
             // which has dropped the panes that went, were filled or are hidden.
             let now = libthyla_rs::time::monotonic_ns();
             relief.keep(|leaf, ask| matches!(ask, Ask::Open) || tiles.contains_key(&leaf));
-            relief.holds(pixels_held(&tiles, &chrome, &menus), now);
-            if relief.take_caches() {
+            let held = pixels_held(&tiles, &chrome, &menus);
+            relief.holds(held, now);
+            chrome.holds(held, now);
+            if relief.take_caches() | chrome.take_caches() {
                 drop_caches(&ring, &mut gs, Leaves::Most);
             }
             let mut lost = false;
+            let slow = relief.soon().is_none();
             while relief.due(now) {
                 let Some((leaf, ask)) = relief.look(ring.figures(), now) else { break };
                 let Ask::Offer(e) = ask else {
@@ -2909,7 +2920,8 @@ pub fn run(home: Option<String>) -> i64 {
                 relayout |= took.is_ok() && e.kind == TEV_CONFIGURE;
                 if took.is_ok() && t.drawable() {
                     let left = ring.figures().room >> 10;
-                    say!("halcyond: tile {} has its pixels after a refusal, {} KiB left", leaf, left);
+                    let how = if slow { " (a slow look)" } else { "" };
+                    say!("halcyond: tile {} has its pixels after a refusal, {} KiB left{}", leaf, left, how);
                 }
                 if let (Err(why), Answer::Over) = (&took, answer) {
                     say!("halcyond: tile {} refused again {:?}", leaf, why);
@@ -2920,8 +2932,9 @@ pub fn run(home: Option<String>) -> i64 {
             if lost {
                 continue; // the next pass takes the death in
             }
-            if relief.deadline().is_none() {
-                // No look is left, and a terminal without a display is not opened.
+            chrome_dirty |= chrome.look(|| ring.figures(), now);
+            if relief.soon().is_none() {
+                // The quick looks are over, and a terminal without a display is not opened.
                 for leaf in opening(&relief) {
                     relief.settled(leaf);
                     chrome_dirty = true;
@@ -3019,7 +3032,7 @@ pub fn run(home: Option<String>) -> i64 {
                             if count <= 1 {
                                 say!("halcyond: final tile is protected (pane {})", id);
                                 status.notify("FINAL TILE IS PROTECTED", true);
-                            } else if tiles.get(&id).is_some_and(|t| t.tile.scrollback.running()) {
+                            } else if tiles.get(&id).is_some_and(|t| t.tile.running()) {
                                 // HALCYON-INSTRUMENT 14.5 (I-7): a tile whose last
                                 // command is RUNNING asks before closing; the
                                 // close runs on the dialog's `close` tag.
@@ -3122,7 +3135,7 @@ pub fn run(home: Option<String>) -> i64 {
                                 },
                                 trail: abbrev_home(t.tile.scrollback.cwd(), home.as_deref()),
                                 fate: t.fate,
-                                running: t.tile.scrollback.running(),
+                                running: t.tile.running(),
                                 last_exit: t.tile.scrollback.last_exit_code(),
                                 dirty: false,
                             }
@@ -3157,7 +3170,7 @@ pub fn run(home: Option<String>) -> i64 {
                 let notice = status.notice();
                 let running = focused_leaf
                     .and_then(|l| tiles.get(&l))
-                    .map_or(false, |t| t.tile.scrollback.running());
+                    .map_or(false, |t| t.tile.running());
                 let mut sm = statusset::model_from(
                     chrome.focused(),
                     focused_leaf,
@@ -3181,7 +3194,9 @@ pub fn run(home: Option<String>) -> i64 {
                 // buttons act under THIS session's authority (the layout
                 // file), the picker and the help say what they are not yet.
                 rail.rearm();
-                rail.ensure(&sheet);
+                if rail.ensure(&sheet) {
+                    status.notify("NO MEMORY FOR THE TOP BAR", true);
+                }
                 let _ = rail.pump(&sheet, &mut gs);
                 let title = focused_leaf
                     .and_then(|l| tiles.get(&l))
@@ -3277,7 +3292,7 @@ pub fn run(home: Option<String>) -> i64 {
                             // that a running job can be asked about -- only this
                             // side knows there is one. NO final-tile protection
                             // (6.5): the chord is the structural act.
-                            if let Some(t) = tiles.get(&id).filter(|t| t.tile.scrollback.running()) {
+                            if let Some(t) = tiles.get(&id).filter(|t| t.tile.running()) {
                                 let name = if t.tile.title.trim().is_empty() {
                                     t.program.clone()
                                 } else {
@@ -3402,6 +3417,11 @@ pub fn run(home: Option<String>) -> i64 {
         if let Some(p) = places.as_ref() {
             p.push_fds(&mut fds);
         }
+        // The account's word that memory runs short or no longer does.
+        let watched = watch.as_ref().map(|w| {
+            fds.push(TPollFd { fd: w.poll_fd(), events: T_POLLIN, revents: 0 });
+            fds.len() - 1
+        });
         // Undelivered input wakes the loop when its pipe has room. Appended
         // AFTER the up entries, so the up_leaves[i] <-> fds[i + base] map holds;
         // capped at the kernel's set ceiling. A tile left OUT has nothing
@@ -3471,11 +3491,14 @@ pub fn run(home: Option<String>) -> i64 {
             (!dying.is_empty()).then_some(TEARDOWN_POLL_MS as i32),
         );
         // Again, for what went since (3a).
-        relief.holds(pixels_held(&tiles, &chrome, &menus), hold_now);
+        let held = pixels_held(&tiles, &chrome, &menus);
+        relief.holds(held, hold_now);
+        chrome.holds(held, hold_now);
         let due = [
             rebinds.deadline(),
             (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
             relief.deadline(),
+            chrome.deadline(),
             // What (3a) and the chrome changed is reconciled in the next pass.
             (relayout && down.is_none()).then_some(hold_now),
         ];
@@ -3546,6 +3569,27 @@ pub fn run(home: Option<String>) -> i64 {
             say!("halcyond: session poll failed; exiting");
             logout = Some(1);
             break;
+        }
+        // (4b) Before anybody is refused the caches go, and what others gave back is
+        // looked for (SHARED-MEMORY-ACCOUNTING 19).
+        if let (Some(w), Some(_)) = (watch.as_mut(), watched.filter(|&i| fds[i].revents != 0)) {
+            let now = libthyla_rs::time::monotonic_ns();
+            match w.news(now) {
+                Ok(Some(News::Short)) => {
+                    #[cfg(feature = "test-mode")]
+                    say!("halcyond: memory runs short");
+                    drop_caches(&ring, &mut gs, Leaves::Most);
+                }
+                Ok(Some(News::Eased)) => {
+                    relief.eased(now);
+                    chrome.eased(now);
+                }
+                Ok(None) => {}
+                Err(rc) => {
+                    say!("halcyond: the watch on the memory account ended: {}", rc);
+                    watch = None;
+                }
+            }
         }
         for t in tiles.values_mut() {
             if t.exit.is_none() && !t.down.is_empty() {
@@ -3753,8 +3797,8 @@ fn session_gone(
 /// needs for itself.
 fn new_ring() -> Result<EventRing, TapError> {
     let r = EventRing::connect_sqpoll()?;
-    let (w, h) = r.display_dims().unwrap_or((0, 0));
-    r.keep_free(own_room(w, h));
+    let d = r.display_info().unwrap_or(DisplayInfo { w: 0, h: 0, scale: scale::SCALE_MIN });
+    r.keep_free(Keep::on(d.w, d.h, d.scale));
     Ok(r)
 }
 
@@ -3945,7 +3989,9 @@ fn restate_status(ring: &EventRing, leaf: u32, t: &SessionTile) {
 /// size. To be shown anew is what makes the compositor offer them again.
 fn no_pixels(why: &TapError) -> &'static str {
     match why {
-        TapError::NoRoom | TapError::Map => "No memory for this tile's display; switch away and back to retry",
+        // It is asked for again by itself; after the other two its offer is over.
+        TapError::NoRoom => "No memory for this tile's display; it returns when memory is free",
+        TapError::Map => "No memory for this tile's display; switch away and back to retry",
         _ => "Tile display unavailable; switch away and back to retry",
     }
 }

@@ -4,6 +4,9 @@
 set of capabilities. The authorization applies to that shell and its descendants
 and ends on abdication, exit, or expiry. It requires an eligible account with an
 enrolled Imperium key. That key is distinct from the ordinary login password.
+The owner of a system that was set up at its first start chose it there, or went
+without one; see The First Start. Of the key only a check value is stored, so a
+forgotten one cannot be looked up.
 
 In Halcyon, secure attention temporarily takes over the display and keyboard.
 The Lex curiata dialog shows the requesting identity, process, capabilities and
@@ -53,6 +56,7 @@ The supported request operands are:
 | `chown` | `CAP_CHOWN` | Change file ownership. |
 | `kill` | `CAP_KILL` | Send signals across identity boundaries. |
 | `post` | `CAP_POST_SERVICE` | Publish services for other processes. |
+| `power` | `CAP_POWER` | Shut the machine down or restart it with `fshalt`. |
 
 `dac` applies to what already exists. It lets an elevated shell change existing
 files on the system pool, but no user can create a file or directory there,

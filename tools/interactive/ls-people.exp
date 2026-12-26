@@ -1,0 +1,157 @@
+#!/usr/bin/expect -f
+# ls-people -- the image that is given away, as the person who gets it uses it (docs/FIRST-START.md,
+# vote M139): Halcyon, Go and DOSBox-X work for an owner whom the first start has made, and what
+# they wrote is there after the machine was switched off by its button.
+#
+#   boot 1  on a display: the questions of the first start, then a login, which starts Halcyon.
+#           What is typed from there on goes to the keyboard of the machine, so into the tile
+#           that has the focus. A tile's shell cannot write to the serial line, and an image for
+#           people says nothing there for tests: the shell tells by nc, to a listener of this
+#           scenario, what it has. Go builds a program and runs it, DOSBox-X writes a file.
+#           Then the power button.
+#   boot 2  without a display, where login gives the text shell: the files are there.
+#
+# The two pictures are kept as build/people-session.png and build/people-dosbox.png.
+# Needs an image baked with tools/build.sh kernel --config people.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {noowner SESSION}
+
+set NAME "ada"
+set PASS "a first passphrase"
+
+# ---------- the listener ----------
+# One connection: its first line names what is told, and the rest is what is told. nc ends its half at the
+# end of the file, and goes when the other half ends.
+proc take {c} {
+    append ::part($c) [read $c]
+    if {![eof $c]} { return }
+    if {[regexp {^([a-z]+)\n(.*)$} $::part($c) - name body]} { set ::heard($name) $body }
+    catch {close $c}
+    unset ::part($c)
+}
+proc greet {c addr port} {
+    set ::part($c) ""
+    fconfigure $c -blocking 0 -translation binary
+    fileevent $c readable [list take $c]
+}
+set listener [socket -server greet -myaddr 127.0.0.1 0]
+set PORT [lindex [fconfigure $listener -sockname] 2]
+
+# The command that tells `name`, with the content of `file`.
+proc telling {name {file ""}} {
+    return "echo $name > told[expr {$file eq "" ? "" : "; cat $file >> told"}]; nc 10.0.2.2 $::PORT < told"
+}
+
+# Wait until `name` was told, for `seconds`. The serial line is read meanwhile.
+proc hear {name seconds} {
+    global timeout
+    set timeout 1
+    set until [expr {[clock seconds] + $seconds}]
+    while {![info exists ::heard($name)] && [clock seconds] < $until} {
+        expect {
+            -re {EXTINCTION:} { lc_extinction_fail "extinction before the session told of $name" }
+            timeout           {}
+            eof               { lc_fail "qemu exited before the session told of $name" }
+        }
+    }
+    return [info exists ::heard($name)]
+}
+
+proc type {text} {
+    if {[catch {exec $::lc_repo/tools/qmp-sendtext.sh -s [lc_qmp_sock] $text} why]} { lc_fail "the keyboard: $why" }
+}
+proc picture {name} {
+    if {[catch {exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] $::lc_repo/build/people-$name.png} why]} { lc_fail "the screen: $why" }
+    lc_step "a picture: build/people-$name.png"
+}
+# What was told as `name`, once it was, within `seconds`.
+proc told {name seconds} {
+    if {![hear $name $seconds]} { picture failed; lc_fail "the session has not told of $name within $seconds s" }
+    lc_step "told of $name: [string map {\n { | }} [string trim $::heard($name)]]"
+    return $::heard($name)
+}
+
+# ---------- boot 1 ----------
+set t0 [clock milliseconds]
+lc_boot
+lc_start_says {This system has no owner yet\.} {Thylacine login: } "boot 1"
+lc_step "MEASURED [expr {[clock milliseconds] - $t0}] ms from the start to the questions"
+foreach {prompt answer} [list "name: " $NAME "passphrase (not shown): " $PASS "the same once more: " $PASS \
+                         "or Enter for none: " ""] {
+    lc_expect $prompt "'[string trim $prompt]' is asked for"
+    lc_send $answer
+}
+set phrase [lc_read_phrase "boot 1"]
+lc_send ""
+lc_give_words $phrase "boot 1"
+lc_expect "This system is yours, $NAME." "the founding is done"
+lc_expect "Thylacine login: " "a login is offered"
+lc_raw_send "$NAME\r" "login user"
+lc_expect "password: " "the password prompt"
+lc_raw_send "$PASS\r" "login password"
+set t0 [clock milliseconds]
+lc_within $lc_boot_timeout {
+    -ex "halcyond: session up"    { lc_step "Halcyon is on the screen" }
+    -ex "Thylacine textual shell" { lc_fail "login gives a text shell on a machine with a display" }
+    -ex "login incorrect"         { lc_fail "the login was refused" }
+    -re {EXTINCTION:}             { lc_extinction_fail "extinction at the login" }
+    timeout                       { lc_fail "login does not start Halcyon" }
+    eof                           { lc_fail "qemu exited at the login" }
+}
+# Nothing on the serial line says when the shell reads the keyboard, so it is asked until it answers.
+for {set i 0} {$i < 20 && ![info exists heard(here)]} {incr i} {
+    type "\n[telling here]\n"
+    hear here 5
+}
+told here 0
+lc_step "MEASURED [expr {[clock milliseconds] - $t0}] ms from the passphrase to an answer of the shell"
+picture session
+lc_pass "ls-people: the owner's login starts Halcyon, and its shell reaches the network"
+
+type "cd; clear\n"
+set t0 [clock milliseconds]
+type "go version > go.txt; cp -r /goroot/demo sums; cd sums; go build -o ../total . ; cd; ./total >> go.txt; [telling go go.txt]\n"
+set said [told go 300]
+if {![regexp {^go version go1\.[0-9.]+[^\n]* thylacine/arm64\n} $said] || ![regexp {\ngrand: [0-9]+\n} $said]} {
+    lc_fail "Go does not build and run its demo: $said"
+}
+lc_step "MEASURED [expr {[clock milliseconds] - $t0}] ms for the first build with Go"
+lc_pass "ls-people: Go builds a program, and it runs"
+
+# DOSBox-X has the keyboard while it runs: `exit` is typed into it, and the shell tells of its file when it is gone.
+type "clear; mkdir dos; dosbox-x -c \"mount c /home/$NAME/dos\" -c \"c:\" -c \"echo written in DOS> SAID.TXT\"; [telling dos dos/SAID.TXT]\n"
+if {[hear dos 15]} { picture failed; lc_fail "DOSBox-X ended by itself, and the shell told: $heard(dos)" }
+picture dosbox
+type "exit\n"
+if {![string match "written in DOS*" [told dos 60]]} { lc_fail "DOSBox-X has not written its file" }
+type "ls /manual | wc -l > manual.txt; [telling manual manual.txt]\n"
+if {[string trim [told manual 30]] < 10} { lc_fail "the manual is not there" }
+type "[telling memory /ctl/memory]\n"
+told memory 30
+lc_pass "ls-people: DOSBox-X runs, and the manual is there"
+
+lc_power_button
+lc_in_order [lc_until_off 90 "boot 1"] "boot 1" $lc_power_steps
+lc_pass "ls-people: the power button ends the session and saves"
+
+# ---------- boot 2 ----------
+set ::env(THYLACINE_DISPLAY) console
+set t0 [clock milliseconds]
+lc_boot
+lc_start_says {Thylacine login: } {This system has no owner yet\.} "boot 2"
+lc_step "MEASURED [expr {[clock milliseconds] - $t0}] ms from the start to the login"
+lc_raw_send "$NAME\r" "login user"
+lc_expect "password: " "the password prompt"
+lc_raw_send "$PASS\r" "login password"
+lc_expect "Thylacine textual shell" "the text shell"
+lc_run_expect "head -n 1 go.txt" "thylacine/arm64"
+lc_run_expect "cat dos/SAID.TXT" "written in DOS"
+lc_run_expect "./total" "grand: "
+lc_pass "ls-people: everything is there after the next start"
+close $listener
+lc_quit
+exit 0

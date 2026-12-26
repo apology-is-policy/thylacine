@@ -1,0 +1,91 @@
+Thylacine: DOSBox-X without RetroWaveLib.
+
+RetroWaveLib drives an OPL3 board that is plugged into a serial port or an SPI bus of the computer
+that DOSBox-X runs on. Thylacine gives a program neither. Its files are under the GNU Affero General
+Public License, version 3, which none of the rest of DOSBox-X is, and a DOSBox-X with them in it would
+have to be given away on those terms. tools/dosbox-x-sources.py leaves its files out; here is what
+names them: the value of `oplemu` for the board, and the three settings that say where it is.
+--- a/src/hardware/adlib.cpp
++++ b/src/hardware/adlib.cpp
+@@ -39,8 +39,10 @@
+ #include "opl3duoboard/opl3duoboard.h"
+ #include "esfmu/esfm.h"
+ 
++#if !defined(__thylacine__)
+ #define RETROWAVE_USE_BUFFER
+ #include "RetroWaveLib/RetroWave_DOSBoX.hpp"
++#endif
+ 
+ #define OPL2_INTERNAL_FREQ    3600000   // The OPL2 operates at 3.6MHz
+ #define OPL3_INTERNAL_FREQ    14400000  // The OPL3 operates at 14.4MHz
+@@ -693,6 +695,7 @@
+ 	};
+ }
+ 
++#if !defined(__thylacine__)
+ namespace Retrowave_OPL3 {
+ 	struct Handler : public Adlib::Handler {
+ 		void WriteReg(uint32_t reg, uint8_t val) override {
+@@ -758,6 +761,7 @@
+ 		}
+ 	};
+ }
++#endif
+ 
+ #define RAW_SIZE 1024
+ 
+@@ -1614,9 +1618,11 @@
+ 	ctrl.mixer = section->Get_bool("sbmixer");
+ 
+ 	std::string oplport(section->Get_string("oplport"));
++#if !defined(__thylacine__)
+ 	std::string retrowave_bus(section->Get_string("retrowave_bus"));
+ 	std::string retrowave_port(section->Get_string("retrowave_port"));
+ 	std::string retrowave_spi_cs(section->Get_string("retrowave_spi_cs"));
++#endif
+ 	adlib_force_timer_overflow_on_polling = section->Get_bool("adlib force timer overflow on detect");
+ 	adlib_pcm_boost_enable = section->Get_bool("adlib pcm boost");
+ 
+@@ -1653,9 +1659,11 @@
+ 		oplmode = OPL_opl3;
+ 		handler = new OPL3DUOBOARD::Handler(oplport.c_str());
+ 	}
++#if !defined(__thylacine__)
+ 	else if (oplemu == "retrowave_opl3") {
+ 		handler = new Retrowave_OPL3::Handler(retrowave_bus, retrowave_port, retrowave_spi_cs);
+ 	}
++#endif
+ 	else if (oplemu == "mame") {
+ 		if (oplmode == OPL_opl2) {
+ 			handler = new MAMEOPL2::Handler();
+--- a/src/dosbox.cpp
++++ b/src/dosbox.cpp
+@@ -1489,7 +1489,11 @@
+     const char* irqssb[] = { "7", "5", "3", "9", "10", "11", "12", "0", "-1", nullptr };
+     const char* dmasgus[] = { "3", "0", "1", "5", "6", "7", nullptr };
+     const char* dmassb[] = { "1", "5", "0", "3", "6", "7", "-1", nullptr };
+-    const char* oplemus[] = { "default", "compat", "fast", "nuked", "mame", "opl2board", "opl3duoboard", "retrowave_opl3", "esfmu", "cqm", nullptr};
++    const char* oplemus[] = { "default", "compat", "fast", "nuked", "mame", "opl2board", "opl3duoboard",
++#if !defined(__thylacine__)
++        "retrowave_opl3",
++#endif
++        "esfmu", "cqm", nullptr};
+     const char *qualityno[] = { "0", "1", "2", "3", nullptr };
+     const char* tandys[] = { "auto", "on", "off", nullptr };
+     const char* ps1opt[] = { "on", "off", nullptr };
+@@ -3944,6 +3948,7 @@
+ 			Pstring->Set_help("Serial port of the OPL2 Audio Board when oplemu=opl2board, opl2mode will become 'opl2' automatically.");
+ 			Pstring->SetBasic(true);
+ 
++#if !defined(__thylacine__)
+ 			Pstring = secprop->Add_string("retrowave_bus", Property::Changeable::WhenIdle, "serial");
+ 			Pstring->Set_help("Bus of the Retrowave series board (serial/spi). SPI is only supported on Linux.");
+ 			Pstring->SetBasic(true);
+@@ -3954,6 +3959,7 @@
+ 			Pstring = secprop->Add_string("retrowave_port", Property::Changeable::WhenIdle, "");
+ 			Pstring->Set_help("Serial port of the Retrowave series board.");
+ 			Pstring->SetBasic(true);
++#endif
+ 
+ 			Phex = secprop->Add_hex("hardwarebase",Property::Changeable::WhenIdle,0x220);
+ 			Phex->Set_help("base address of the real hardware Sound Blaster:\n"\

@@ -343,7 +343,8 @@
 #define T_E_NOTSOCK    88
 
 // Message too long: a write to a hypha of more than its largest message
-// (fstat's block size). Nothing was sent, and no wait would make it fit.
+// (fstat's block size). Nothing was sent, and no wait would make it fit. Also a
+// Linux recvmsg whose vector holds more than 1024 entries, Linux's own answer.
 // POSIX: EMSGSIZE.
 #define T_E_MSGSIZE    90
 
@@ -420,6 +421,13 @@
 #define T_E_ROFS       30
 #define T_E_NAMETOOLONG 36
 
+// Directory not empty: an rmdir whose last component is "..", which always holds
+// the directory it was reached from. For any other directory it is a server's
+// answer, which crossed by value before this name. Named with the operator's
+// signoff (vote 223, 2026-12-25).
+// POSIX: ENOTEMPTY.
+#define T_E_NOTEMPTY   39
+
 // Disk quota exceeded: a server's answer, crossing by value before this name.
 // Named with the operator's signoff (vote M28, 2026-11-17), minting no new ABI
 // value, because a refused write-behind run reports it unchanged, as ENOSPC.
@@ -456,6 +464,7 @@ _Static_assert(T_E_XDEV           == 18,  "T_E_XDEV ABI pin (POSIX EXDEV)");
 _Static_assert(T_E_FBIG           == 27,  "T_E_FBIG ABI pin (POSIX EFBIG)");
 _Static_assert(T_E_ROFS           == 30,  "T_E_ROFS ABI pin (POSIX EROFS)");
 _Static_assert(T_E_NAMETOOLONG    == 36,  "T_E_NAMETOOLONG ABI pin (POSIX ENAMETOOLONG)");
+_Static_assert(T_E_NOTEMPTY       == 39,  "T_E_NOTEMPTY ABI pin (POSIX ENOTEMPTY)");
 _Static_assert(T_E_DQUOT          == 122, "T_E_DQUOT ABI pin (POSIX EDQUOT)");
 _Static_assert(T_E_IO        == 5,   "T_E_IO ABI pin (POSIX EIO)");
 _Static_assert(T_E_2BIG      == 7,   "T_E_2BIG ABI pin (POSIX E2BIG)");

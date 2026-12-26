@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-26
 ---
 ## The kernel's hand-overs (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -60,7 +60,8 @@ charge; a taken-back Tclunk's fid, bound again, stays charged to nobody.
 A fid's number is its slot. The table holds one state per number -- `P9_FID_FREE`,
 `P9_FID_RESERVED`, `P9_FID_BOUND` -- in `struct p9_fid_chunk`s of `P9_FID_CHUNK` = 64
 (`state[]` + `n_used`): `fids0` inline, `fid_dir` (64 chunk pointers) allocated with the
-first growth, `n_fid_chunks` allocated, every chunk kept until destroy. Every slot not FREE
+first growth, `n_fid_chunks` allocated, every chunk kept until destroy. A page holds
+several chunks: it is allocated with the first of them, and freed as one. Every slot not FREE
 lies in an allocated chunk and is counted once, in `n_bound_fids` or `n_reserved_slots`.
 The root's slot is `root_fid`, which `p9_session_init` requires below 64; the Rattach binds
 it (`fid_bind_root`), and nothing reserves a slot before the session is OPEN.
@@ -111,7 +112,9 @@ session on a reply to an active tag that is not yet sent
 ## The slot room (FT-2, 2026-11-30; ARCH 21.12)
 
 Each reservation (`slot_reserve`, FID-LIFECYCLE section 9) starts unsent: `slot_unsent`
-on its outstanding entry, counted in the session's `n_unsent_slots`.
+on its outstanding entry, counted in the session's `n_unsent_slots`. A blocking sender marks
+it in the hold that built it (ARCH 21.13), so only the private engine's frames are seen
+unsent.
 `p9_session_mark_sent(s, tag)` clears the mark once the whole frame is on the wire, and
 returns true only when it changed. `slot_release` clears it too, and the
 reset paths zero the counter. `p9_session_slot_room(s, exempt)` answers a walk that names
@@ -122,7 +125,8 @@ a new fid (the growth and class rules are above):
 - `P9_SLOT_OWED` -- at the limit, a reservation it may wait for is held and some
   reservation is on the wire (`n_reserved_slots > n_unsent_slots`), so a reply will free
   or bind a slot.
-- `P9_SLOT_STAGED` -- at the limit, every reservation is still off the wire.
+- `P9_SLOT_STAGED` -- at the limit, no reply is owed: a fid queued to the closer is what could
+  free a slot, or a private engine's frame that is not yet whole on the wire.
 - `P9_SLOT_FULL` -- nothing it may wait for is reserved, or the session is foreign or
   destroyed.
 
@@ -166,15 +170,16 @@ retirement rules are mechanically enforced.
   `-1`.
 - Receive side: `p9_session_dispatch_rmsg(s, rmsg, len, out)` — tag-indexed
   pairing, per-kind parse + state mutation, results surfaced in
-  `struct p9_dispatch_result` (zeroed on every call by the dispatcher; the
-  caller must not read fields after a `-1`).
+  `struct p9_dispatch_result` (cleared on every call by the dispatcher, padding
+  included; the caller must not read fields after a `-1`). Its large parts, a
+  walk's qids, a getattr's record and a statfs's, share one room (`body`), and
+  `kind` says whose it is.
   `p9_session_dispatch_flushed_rmsg` (2026-09-30) is its flush(5) twin for an
   `awaiting_flush` tag whose owner still waits: the same parse, mutation and
   result, but the tag is not freed (`-1` on a tag with no flush); it clears
   `owner_waits`, because the op has now acted.
 - Repair surface (#845/#52/#53): `p9_session_send_flush(oldtag)`,
-  `p9_session_abort_unsent(tag)`, `p9_session_retract_unsent(tag)`,
-  `p9_session_flush_rollback(oldtag)`, `p9_session_flush_retract(oldtag)`,
+  `p9_session_retract_unsent(tag)`, `p9_session_flush_rollback(oldtag)`,
   `p9_session_flush_owner_waits(oldtag, waits)`,
   `p9_session_mark_abandoned(tag)`.
 - Queries: `is_open`, `fid_bound`, `inflight`, `has_free_tag` (an op would
@@ -219,32 +224,40 @@ VERSIONED; syntax alone is not protocol agreement.
 **Tag table (2026-10-07, ARCH 21.11, `dec-2026-10-07-tag-pool`)**: tag value
 == table index, tags 0..0xFFFE (`P9_TAG_LIMIT`). Chunk 0 (`tags0`,
 `P9_TAG_CHUNK` = 64 entries) lives in the session; `alloc_tag` takes the
-lowest inactive entry and, when every entry is held, `grow` kmallocs the next
-64-entry chunk (`KP_ZERO`; the 1024-pointer directory with the first one)
-under the client's spinlock -- kmalloc never sleeps -- and keeps it until
-`p9_session_destroy` frees it. A failed allocation is no free tag, never an
-error. Each chunk counts its active entries, so `alloc_tag` skips full chunks
+lowest inactive entry and, when a share is full, `grow` adds the next
+64-entry chunk. A session with a user at one end has `n_own` of them at
+`tags_own` (`p9_session_use_pool`: three, in the client's own block, cleared when
+the table grows into them), which take no memory; past those `grow` allocates one
+(`KP_ZERO`; the 1024-pointer directory with the first) under the client's
+spinlock -- no allocation there sleeps -- and keeps it until `p9_session_destroy`
+frees it. A failed allocation is no free tag, never an error. Each chunk counts its active entries, so `alloc_tag` skips full chunks
 and `next_active` skips idle ones: a walk over a grown table costs what is in
 flight. Each chunk also counts its sync-owned entries (`n_sync`: an owner on an
-entry not counted as async), kept by `set_owner`, `mark_async` and
+entry not marked async), kept by `set_owner`, `mark_async` and
 `clear_outstanding`; the client's reader handoff walks only those, so thousands
 of async ops in flight do not lengthen it (audit r1 F1). The table never
-shrinks: a session that once held 16384 deferred async ops keeps its 256 chunks
-(about 1 MiB) until destroy, at most 1023 chunks and the directory (about
-4 MiB), charged to no Proc -- bounded, so I-32 holds.
+shrinks: a session that once held 16384 deferred async ops keeps its 1024 chunks
+and the directory (about 4 MiB) until destroy, on the accounts that made it grow
+or, on a session of the system's own, out of the reserve and bounded (I-32).
 
-The shares (part 2): an op (any T but Tflush) is admitted only while
-`n_active - n_flush < ops_max` (`P9_OPS_MAX` = 32767); a Tflush takes any
-free entry. A victim has at most one Tflush and keeps its tag until the
-Rflush, so flushes never outnumber ops and `2 * P9_OPS_MAX <= P9_TAG_LIMIT`
-(a `_Static_assert`) leaves a Tflush a tag always, short of a failed chunk
-allocation. That headroom is the unreserved table's: a reservation can cap
-`tag_limit` below `2 * ops_max` (the private engine's does), and that engine
-sends no Tflush. Async ops (`mark_async`, `n_async`) are admitted by the client
-only while `n_async < async_max` (`P9_ASYNC_MAX` = 16384). `ops_max`,
-`async_max` and `tag_limit` are session fields set from the constants at
-init; tests lower them (a `tag_limit` at the share stands in for a failed
-allocation). Back-pressure still surfaces as a send-side `-1`, never a silent
+The shares (part 2) are of the table as it stands (`share_room`): an op (any T
+but Tflush) is admitted only while `n_active - n_flush` is below half of the
+tags the table has and below `ops_max` (`P9_OPS_MAX` = 32767), and a full share
+grows the table by a chunk first; a Tflush takes any free entry. A victim has at
+most one Tflush and keeps its tag until the Rflush, so flushes never outnumber
+ops and a Tflush finds a tag always, also in a table that memory does not let
+grow. A table at `tag_limit` is bounded by the constants alone
+(`2 * P9_OPS_MAX <= P9_TAG_LIMIT`, a `_Static_assert`, keeps the headroom of a
+whole one); a reservation caps `tag_limit` low (the private engine's does), and
+that engine sends no Tflush. Async ops that may park on the server (`mark_async`
+with `parks`, `n_async`) are admitted by the client only while
+`p9_session_async_room` says so: below a quarter of the table and `async_max`
+(`P9_ASYNC_MAX` = 16384), growing it the same way. One that is answered at once, for
+a thread that waits (a poll's snapshot), is async too (no sync waiter owns it, so the
+handoff walk passes it over) but is counted in the op share alone.
+`ops_max`, `async_max` and `tag_limit` are session fields set from the constants
+at init; tests lower them (a `tag_limit` at the share stands in for a reserved
+table). Back-pressure still surfaces as a send-side `-1`, never a silent
 overwrite; above it the client waits for a tag ([[sub-kernel-ninep-client]]).
 
 Each entry also carries the client's registration (`owner`, which replaced
@@ -267,8 +280,7 @@ the fid its build unbound until its reply or a take-back. A new reservation
 needs a FREE slot below the walker's limit (`slot_room`); a walk's bind or a
 take-back only turns a reserved slot into a bound one (`slot_bind`, by number). So bound plus
 reserved never exceeds the table, and neither a walk's Rwalk nor a take-back
-can find it full, even when the caller dropped `c->lock` to park after the
-build. This retired the walk's old dispatch-time capacity race (a peer
+can find it full. This retired the walk's old dispatch-time capacity race (a peer
 bound the last slot while the walk waited, and the walk failed with EIO
 although the server had bound its fid). `clear_outstanding` releases a slot
 still held. The dispatch-side bind failure that remains is only a duplicate
@@ -335,18 +347,15 @@ pre-existing since #845; flush(5) made flushes routine).
    type check, per-kind parse, mutation and result -- runs in full, and the
    tag stays reserved all the same. The walk arms' `slot_bind` releases the
    slot, so a duplicate still binds nothing.
-3. It was never sent (#52): `abort_unsent` clears it immediately — sound
+3. It was never sent (#52): `retract_unsent` clears it immediately — sound
    only because the transport send contract is all-or-nothing (zero bytes
    pushed ⇒ the server never saw the tag ⇒ no late reply can exist).
    Fail-soft guards: inactive / `awaiting_flush` / `abandoned` tags are left
-   alone.
-   `retract_unsent` (NP-4b, the async submit's full-ring path) also re-binds
-   the fid a never-sent Tclunk unbound at build, into the slot the Tclunk
+   alone. It is for an async submit that met a full ring, in the lock hold that built the
+   frame: a sync op builds only when there is a tag and room (ARCH 21.13). It also re-binds
+   the fid a Tclunk unbound at build, into the slot the Tclunk
    kept: the server still holds it, and 9p_client.tla has no step for a send
-   that never happened. Since 2026-09-29 every never-sent Tclunk on a live
-   session is taken back this way (the client then returns `-P9_E_AGAIN` and
-   the fid goes to the closer, [[sub-kernel-ninep-attach]]); `abort_unsent`
-   keeps a dead session's, whose fids died with it.
+   that never happened.
 4. Its owner is gone with NO flush in flight (#53): `flush_rollback` (the
    flush frame itself hit EAGAIN — undo: free the never-sent flush tag,
    clear `awaiting_flush`, set `abandoned`) or `mark_abandoned` (the flush
@@ -355,11 +364,8 @@ pre-existing since #845; flush(5) made flushes routine).
    bit exists because a rolled-back victim without it counts LIVE in
    `any_outstanding_on_fid` and refuses the #294 cancel-then-close Tclunk —
    re-opening the netd slot leak on exactly the congestion path #53 targets
-   (the #53-audit F1). Its owner STILL WAITS and the flush never left
-   (2026-09-30): `flush_retract` frees the flush's tag and clears
-   `awaiting_flush` WITHOUT setting `abandoned`, so the victim is an ordinary
-   live op again, guards its fid, and is freed by its reply (case 1). Both
-   undo through `flush_unstage`.
+   (the #53-audit F1). An owner that STILL WAITS builds its Tflush only when it can be sent, so
+   nothing of its is undone.
 
 **Rflush residual** (documented in the dispatch arm): a NON-conformant
 server's duplicate Rflush after the flush tag was freed+reused is
@@ -377,6 +383,37 @@ walk_nwname && new_fid != P9_NOFID`) — correct 9P2000.L partial-walk
 semantics, required by the multi-name POUNCE. The plain TWALK arm still
 binds unconditionally (its callers send 0/1 names, where partial cannot
 exist — the deferred refinement is noted in place).
+
+## Who pays for the tables (2026-12-24, audit round 12, F2; ARCH 21.11 part 1)
+
+A program decides how many requests wait and how many files are open, and its server how
+long: up to 1 MiB of tag chunks and 11 pages of fid chunks a session, kept until its end.
+`p9_session_use_pool`, called with the Larder's mark (`p9_client_use_pool`, at both attach
+sites, [[sub-kernel-ninep-attach]]), makes both tables grow in the user pool, on the account
+of whoever makes them grow (`table_alloc`, `alloc_user_bytes` in [[sub-kernel-mm-phys]]). A thread
+of the kernel's, a closer or a ring's poll thread, has no account that a limit binds, so what it makes
+them grow by is on `payer`, the account that paid for the session (`account_current_or`), or the system's where the
+system attached it. A limit is asked under the accounts' lock, which may not be
+taken under `c->lock` (SHARED-MEMORY-ACCOUNTING 6). So where the payer has one, or an account above it,
+`grow` and `fid_grow` get no memory (`alloc_user_bytes`), and the table says what it lacks:
+`p9_session_tag_lack(s, async)` and `p9_session_fid_lack(s, exempt)` answer a directory, a chunk, or NONE
+where no piece would help (no limit, room already, a table at its cap, a chunk in a page it has). The
+client lets its lock go, has the piece made with the limit asked (`p9_session_piece_alloc`), and gives it
+(`p9_session_give`), which refuses one that is no longer the next, or a chunk of tags that no share wants any
+more: a peer has grown the table, or the session has ended, and the piece goes back. A directory is given alone and stays, so a chunk refused after it
+leaves the account with one or two pages. Until 2026-12-26 the growth was counted and no limit asked, and a
+program could go about 4 MiB a session past its limit (S29-546). The
+pool reclaims before it refuses, under `c->lock`: a user's 65th open file may cost somebody's
+cached page, not an error. Refused, a tag is waited for (64 are in the session itself) and a
+walk waits or answers ENOMEM. What a growth may take is its caller's to say (`enum p9_grow`,
+audit round 13): the TCB's walk or op is never refused (`P9_GROW_EXEMPT`; a clunk is not the
+TCB's, since closers send them for everybody), and a submit under a lock that others need
+takes only what is free (`P9_GROW_SPARE`). `p9_session_wants_memory` tells a full share that
+memory alone keeps from growing from one at its cap; the client's wait asks again by it. A session that has already grown keeps the kernel's memory, so
+a free always matches its allocation. Loom's service sessions reserve their tables up front
+and are charged there. Tests: `9p_session.tables_are_paid_for`, `9p_session.tables_in_a_full_pool`,
+`9p_session.a_limited_payer_is_asked_apart`, the client's three that end in `under_a_limit`,
+`9p_session.shares_follow_the_table`, and both `whose_cache` tests ask the mark.
 
 ## Data structures
 
@@ -445,15 +482,16 @@ O(in flight) under the client's lock, up to the op share on a session that holds
 that many (OPEN-BUGS, audit r1 F1). O(n_bound) fid scan. The tag wait is not
 FIFO: a waiter re-tests on every freed tag and a fresh op may take one first
 (`tag_pool.tla`'s strong fairness on `Take` is an abstraction, r1 F7).
-The table allocates only when every entry is held -- a 4 KiB page per chunk
-and an 8 KiB directory once -- and frees at destroy.
+The table allocates only when a share of it is full (ops at half, parked async ops
+at a quarter) and the session has no chunk of its own left -- a 4 KiB page per
+chunk and an 8 KiB directory once -- and frees at destroy.
 
 ## Prosecution
 
 - **The retirement matrix**: any new path that clears an `awaiting_flush`
   tag outside the Rflush arm is an I-10 break (`dispatch_flushed_rmsg` applies
   a reply and must never free its tag); any path that widens
-  `abort_unsent` beyond the zero-bytes-pushed set mis-reclaims a live tag
+  `retract_unsent` beyond the zero-bytes-pushed set mis-reclaims a live tag
   (a misclassified partial push breaks the stream AND I-10).
 - **`any_outstanding_on_fid` caller-list currency** (seven today) and its
   exclusions (an `abandoned` op, a flushed op whose owner is gone, a Tflush
@@ -496,8 +534,18 @@ and an 8 KiB directory once -- and frees at destroy.
 
 ## Caveats
 
-- `p9_dispatch_result` is a large zeroed-per-call struct; never read fields
-  after a `-1` return.
+- `p9_dispatch_result` is cleared per call; never read fields after a `-1`
+  return, nor a member of `body` that is not the reply's kind. It is a caller's
+  local, and two of them lie on the deepest chains of the kernel stack (the
+  waiting op's, and the elected reader's that takes another op's frame below it),
+  which is why `body` is a union.
+- `zero_result` clears by words, not by fields, and the word is a type that may
+  alias them (`__may_alias__`): the kernel is built with strict aliasing, so a
+  plain `u64` store could be moved behind a field's. A ring's getattr and statfs copy
+  their record to user memory as it lies here, and `struct p9_attr` has 7 bytes of
+  padding and `struct p9_statfs` 4: cleared by fields (until 2026-12-25), those
+  carried what the kernel stack had held. `9p_session.getattr_round_trip` and
+  `.statfs_round_trip` soil the result before the dispatch and look at the padding.
 - Tversion is unflushable (NOTAG, never in the tag table) — `send_flush`
   rejects it structurally; it is also valid in VERSIONED (so a hung Tattach
   IS flushable).
@@ -522,7 +570,7 @@ conflicts, state gates), dispatch rejection (wrong tag / wrong type /
 inactive), and the flush machinery regressions
 (`9p_session.flush_reclaims_both`,
 `9p_session.late_reply_does_not_free_awaiting_flush`,
-`9p_session.abort_unsent_reclaims_tag`,
+`9p_session.retract_unsent_reclaims_tag`,
 `9p_session.flush_rollback_restores_victim` — the last two revert-probed at
 their landing). The reservation and flush(5) (2026-09-29, each seen RED by a
 sabotage): `9p_session.walk_fid_full_no_latch` (leg (b): a peer's walk cannot
@@ -531,9 +579,8 @@ take a walk's reserved slot, and the Rwalk binds into it),
 `9p_session.flushed_walk_late_reply_binds`. The living owner's flush(5)
 (2026-09-30): `9p_session.flushed_reply_honoured_for_waiting_owner` (the whole
 reply is applied, the tag stays reserved, a duplicate binds nothing, a
-wrong-type reply is refused, an Rlerror is honoured) and
-`9p_session.flush_retract_restores_live_op` (the retracted op still guards
-its fid, and its reply frees it), `9p_session.flush_owner_waits_keeps_fid_live`
+wrong-type reply is refused, an Rlerror is honoured),
+`9p_session.flush_owner_waits_keeps_fid_live`
 (a waiting owner's op guards its fid until it has acted; a dead owner's does
 not) and `9p_session.flush_names_no_fid` (a Tflush in flight does not hold the
 root fid; a live op on it does).

@@ -17,7 +17,7 @@ p.add_argument('musl', type=Path)
 p.add_argument('output', type=Path)
 p.add_argument('--cc', default=os.environ.get('CC') or shutil.which('/opt/homebrew/opt/llvm/bin/clang') or 'clang')
 p.add_argument('--mutant', choices=['close', 'query', 'legacy', 'flags', 'self-flags', 'open-flags', 'status-word',
-    'cwd-tail', 'cwd-open', 'cwd-probe', 'cwd-join', 'search-cwd', 'search-probe',
+    'listener', 'cwd-tail', 'cwd-open', 'cwd-probe', 'cwd-join', 'search-cwd', 'search-probe',
     'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session'])
 a = p.parse_args()
 r = Path(__file__).resolve().parent.parent
@@ -32,6 +32,7 @@ search_text = search.read_text()
 if a.mutant:
     old, new = {
         'flags': ('if (child_cloexec[i])', 'if (0 && child_cloexec[i])'),
+        'listener': ('if (__syscall1(SYS_thyla_fd_devclass, i) == -EBADF)', 'if (0)'),
         'status-word': ('child_cloexec[i] = (flags & 1) != 0;', 'child_cloexec[i] = flags == 1;'),
         'self-flags': ('child_cloexec[dst] = 0;', 'child_cloexec[dst] = child_cloexec[dst];'),
         'open-flags': ('if (op->cmd == FDOP_OPEN && (op->oflag & O_CLOEXEC))', 'if (0 && op->cmd == FDOP_OPEN && (op->oflag & O_CLOEXEC))'),

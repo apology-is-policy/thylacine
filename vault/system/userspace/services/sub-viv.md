@@ -10,7 +10,7 @@ validated-by: [prose]
 locks: []
 design: ["docs/VIVARIUM.md"]
 created: 2026-08-06
-updated: 2026-10-19
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -111,8 +111,8 @@ runs, as the rootfs's own did, one per rootfs and invoker. A rootfs without a
 `/tmp` anchor gets no bind. The leaf is 0700, not the old 1777: the create call
 admits only the low nine mode bits, and the container's only principal is the
 invoker. **`/tmp` is the one recipe mount without `MNOEXEC`.** The noexec verdict
-follows the session, not the mount (`mount_noexec_covers` matches the source's
-device instance anywhere in the Territory), and a system invoker's `/tmp` is on
+follows the session, not the mount (`mount_noexec_covers_file` matches the source's
+device instance, or one that took its place, anywhere in the Territory), and a system invoker's `/tmp` is on
 the pool, the rootfs's own session, so a noexec `/tmp` would refuse every exec in
 the rootfs; it keeps the verdict the rootfs's `/tmp` had. The git-net bundle's
 push target moved from its `rootfs/tmp` to `/etc/gitnet`, since a file baked
@@ -150,6 +150,10 @@ fact read rather than assumed: the terminate latch is armed at post *regardless*
 of the mask, but both consumers (the EL0 tail and the #811 sleep predicate)
 honour the per-thread mask, so a masked `interrupt` is neither delivered nor
 unwinds a blocked `wait_pid`.
+
+**viv's own words go to its standard error, or to the log.** `say` writes to fd 2 if viv was
+born with one (`HAS_STDERR`, asked once at the start, since what viv opens later may get the
+number), and through `SYS_PUTS` if whoever started it gave it no descriptors, as joey does.
 
 **`spawn_raw` is deliberately not `process::Command`.** Command always
 endows the parent's fds 0/1/2, and viv is routinely **fd-less** — joey

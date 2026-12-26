@@ -1,0 +1,46 @@
+#!/usr/bin/expect -f
+# ls-power-session -- the power button in a graphical session (docs/POWER-DESIGN.md). The session
+# ends in the same steps as one on the console, and login does not take that for a compositor
+# that failed: it starts no text session in its place, and speaks of none.
+#
+# login would say so on the console, which is the screen here, and in the log beside it, which is
+# on the serial line. What is looked for is the log's line.
+#
+# Needs an image whose login starts the session (HALCYON_SESSION=y); else it is skipped.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_boot
+lc_start_says {Thylacine login: } {no login is offered} "the start"
+lc_raw_send "michael\r" "login user"
+lc_expect "password: " "the password prompt"
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+lc_within $lc_boot_timeout {
+    -ex "login: session compositor (halcyond) spawned" { lc_step "login starts the session" }
+    -ex "Thylacine textual shell" {
+        puts "\nLS-CI SKIP: this image's login starts a shell; bake with HALCYON_SESSION=y"
+        lc_quit
+        exit 77
+    }
+    -ex "login incorrect" { lc_fail "the login was refused" }
+    -re {EXTINCTION:}     { lc_extinction_fail "extinction at the login" }
+    timeout               { lc_fail "login starts neither a session nor a shell" }
+    eof                   { lc_fail "qemu exited at the login" }
+}
+lc_expect "halcyond: session up" "the session is on the screen"
+
+lc_power_button
+set said [lc_until_off 60 "in a session"]
+lc_in_order $said "in a session" $lc_power_steps
+# A session that ended with 0 is a logout, and login asks no more.
+if {![regexp {login: session ended \(code (-?[0-9]+)\)} $said -> code] || $code == 0} {
+    lc_fail "login does not say that the session was ended from outside: the leg shows nothing"
+}
+foreach line {"console shell fallback" "fallback console shell spawn failed" "login: session compositor (halcyond) spawned"} {
+    if {[string first $line $said] >= 0} { lc_fail "login began another session while the machine shut down: '$line'" }
+}
+lc_pass "ls-power-session: the button ended a graphical session, and nobody was sent to a text session"
+file delete -force $::lc_power_end
+exit 0

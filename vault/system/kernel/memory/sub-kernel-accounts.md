@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -52,7 +52,10 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   past it, and what a program allocates for itself: `account_admit`, from `alloc_user_pages_for`,
   `dma_create_body` without a voucher, `thread_new` and `account_child_as`. The caller sees what it sees
   when the pool is full. Where none was set nothing is refused, whatever the query shows there.
-- A limit does not bind the pages of files, which are the system cache's whoever faulted them in.
+- A limit does not bind the pages of files, which are the system cache's whoever faulted them in, nor what
+  a user's 9P session caches ([[sub-kernel-larder]]), which is the system cache's too. It binds the
+  session itself (`p9_session_charge`). What the session's tables grow by is counted on the account and no
+  limit is asked (`alloc_user_bytes`): they grow under the client's lock ([[sub-kernel-ninep-session]]).
 - Whoever holds an account's control cannot be debugged: `sys_account_child_for_proc` seals the caller
   `NOTRACE` before the handle stands, because a program born under the child has its principal and
   may have its capabilities, and would have the limit lifted.
@@ -64,10 +67,18 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   level, and among equals the least room; the pool speaks as ALLOC. `generation` is the account's own count of
   the looks that found one of those levels changed, a refusal it hears of, or a limit come or gone. It is never
   0, rises by one, and never comes back to an earlier value.
-- `account_poll` is POLLIN while the generation is not the one that the last query through the control
-  handle returned (`account_seen`) and that query is 10 ms old. A poll that is too early names the time
+- `account_poll` is POLLIN while the generation is not the one that the last query through the same
+  handle returned (`account_seen` on its `struct account_reader`) and that query is 10 ms old. A poll that is too early names the time
   (`poll_waiter_due`) and ends then, so a watcher makes at most one turn of poll and query in 10 ms, whatever the
   account it watches does. A change that lands before or while the poller goes to sleep wakes it.
+- **A program watches its own account** (`ACCOUNT_WATCH`, vote 5 of 2026-12-26). `struct account_watch` is the object of a
+  `KOBJ_ACCOUNT_WATCH`: a reference to the account and a reader of its own, so programs charged to one account, and
+  login with the control, each hear of a change however the others read. The kind is what keeps it from being control:
+  the operations and the spawn tail that want control ask for `KOBJ_ACCOUNT`. It costs a `CLASS_META` page as a child does
+  (`meta_new`, `meta_free`), and seals nobody. `pressure.a_program_watches_its_own_account` makes two through the call,
+  beside the control, and asks each of them.
+- `account_query3_fill` adds the room of each class, `struct tightest`'s `each`: the figure `look` reads for the levels, and
+  for a class that reaches the pool never more than the pool has left. `account.query_v3_has_the_room_of_each_class`.
 - A child costs its parent one `CLASS_META` page and the pool one page, until its last
   reference goes.
 
@@ -125,8 +136,8 @@ that comes or goes counts at its level too, and is told.
 `struct MemoryAccount`: incarnation, parent, refs, depth, `used[ACCOUNT_CLASSES]` in
 pages, `limit[ACCOUNT_CLASSES]` in bytes with `ACCOUNT_LIMIT_NONE` for unset, `fids` in
 slots, a `struct pressure` (level, counter, two thresholds) for each class, `refused`, `generation` with the
-`heard` and `reads` of the last look, and `seen` and `seen_at`, the generation last read through the control handle
-and when. Each level's `used` and `fids` include its descendants'. The root and the system cache are
+`heard` and `reads` of the last look, and `control`, a `struct account_reader`: the generation last read through the
+control handle, and when. Each level's `used` and `fids` include its descendants'. The root and the system cache are
 static, with incarnations 1 and 2, and start with a reference nothing drops.
 
 `struct page` keeps its 48 bytes. `holder` is a union of `slab_cache` and `sponsor`, and
@@ -161,7 +172,10 @@ the run queue's lock before (`sched_resume_tail`).
 A charge on a chain with a limit is made under the tree lock, in one hold with the question, and so is
 a reservation: neither can take room that the other saw. It lands under whatever the allocator's caller
 holds, `as->lock` in a fault, and that is the one lock the tree lock may be taken under (section 6's
-exception, operator 2026-12-25). A chain with no limit is charged without the lock (`charge_unbounded`): with
+exception, operator 2026-12-25). A caller that holds any other lock has `account_admit_unlimited`, which takes
+none and refuses where a limit is set (a 9P session's tables, [[sub-kernel-ninep-session]]). One that can do
+without the memory has `account_admit_quiet`, which asks the same and tells nobody of a refusal. The first is also how
+`account_admit` charges a chain with no limit: with
 preemption off and this CPU's count in `g_admitting` odd, it looks for a limit (`bounded`, a bit a class) and
 charges. `account_set_limits` announces a class's first limit in `bounded`, drops the lock, waits until no CPU
 is still in a charge that it was in at the announcement (`await_admitting`), and only then sets it. A full
@@ -210,6 +224,13 @@ another order than it was allocated at; `flags` overwritten between alloc and fr
 page reaching `free_pages` after its sponsor died; a kthread working for a Proc charging
 the root; and whether `account_unref`'s free is safe under every lock a `free_pages`
 caller can hold, which MM-1c makes a production path.
+
+A test of two CPUs against each other must not count on their taking turns: a hypervisor with one real
+CPU for both stops one of them wherever it waits, also with the page in its hand (S29-531, red once).
+`account.one_page_has_one_owner` goes by rounds in which each has the page, and
+`account.siblings_share_one_limit` begins with a page for each. The first runs at most a second and says so
+when that was fewer than its 20000 rounds, since a fault that wants many is then not found. The second
+says so when the two never had a turn beside each other.
 
 ## Seams
 

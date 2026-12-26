@@ -329,19 +329,21 @@ does not wait out its bound.
 `!recover` asks for the name and the phrase in sight, because 24 words cannot be typed blind, and
 wipes the screen and its scrollback once the phrase is read. The words may come over several lines: a backspace does
 not go back over the edge of a screen, so in one long line the eye would see another phrase than login. The new
-passphrase is typed unseen, twice. The new phrase is shown by the first start's own code
-(`founding::in_force`, [[sub-founding]]): it stands there until two of its words come back right, and is wiped
-like the old one. The old one opens nothing by then, so an Enter typed while corvus was at work must not take
-the new one away; until 2026-12-25 it did. A read that fails is tried again: on the console it says that
+passphrase is typed unseen, twice. corvus answers with the new phrase and has saved nothing. The first start's
+own code shows it (`founding::confirmed`, [[sub-founding]]): it stands there until two of its words come back
+right, is wiped like the old one, and only then login sends the commit, on the same connection
+([[dec-2026-12-25-recovery-in-two-steps]]). An Enter typed while corvus was at work does not take the phrase away,
+and the end of the input commits nothing. A read that fails is tried again: on the console it says that
 another program holds the one reader's place. After three seconds login says so once, and that the machine
-can be switched off when the words are written down. The window that stays is corvus's: it saves the new phrase
-before it answers, so a machine that goes off before the words are written down has a passphrase and no phrase.
-It tells two failures apart. When corvus refuses, login names the
-phrase, the user and the rate limit in one line, so that a guess learns
-nothing. When corvus could not get at its files (status 6), login says that:
-the person keeps the recovery phrase, since no other was given, and tries the new
-passphrase before the old one, because corvus saves the file of the
-passphrase first and the file of the phrase last.
+can be switched off, for nothing is changed yet.
+What login says when it breaks off depends on the place. Before the commit nothing is changed, whatever
+went wrong: a refusal names the phrase, the user and the rate limit in one line, so that a guess learns
+nothing, and status 6 says that the keys could not be made. After the commit was sent, status 6 or no whole answer leave
+the file of the passphrase new or old, and that of the phrase too, in that order: the person keeps both phrases, one of
+which opens the account, and tries the new passphrase before the old one. Any other status says that another
+recovery with the same phrase came first. After a success login says that the old phrase does not open this account
+any more, and that whoever set the machine up keeps the phrase of its first start: the system's own identity was
+wrapped with it, and a user's recovery leaves that wrap alone.
 
 ## Performance
 
@@ -426,13 +428,20 @@ which failed identically: an endless login loop with **no usable shell** on any
 box where the compositor cannot come up (console-mode, headless, a GPU that
 never binds).
 
+**A login that comes to nothing after the passphrase says so on fd 1** (`no_session`): one sentence for every
+cause, with the cause in the log. The log is not on a graphical console
+([[dec-2026-12-25-the-log-off-the-screen]]), and before that sentence the person would have been back at the
+prompt without a word. In the seeded CI login fd 1 is the read end of a pipe and the sentence goes nowhere.
+
 The fix distinguishes a bootstrap failure from a logout by the child's exit
 status. For the `ut` path an exit is logout regardless of status (unchanged).
 For the session path `session_failed = !status.success()` (a `wait()` error also
 counts as failed) -- a **clean** last-tile logout returns 0 and returns to the
 getty prompt unchanged, but `session_halcyon && session_failed` prints `login:
-session compositor unavailable -- console shell fallback` and degrades to the
-console shell for that seat. The fallback **reuses the already-constructed
+session compositor unavailable -- console shell fallback` to the log, tells the
+person on fd 1 that this is a text session, and degrades to the console shell for that seat. A machine that
+is being shut down ends the session with a status of its own and would refuse the shell, so `/ctl/power` is
+looked at first (`machine_is_closing`) and login goes on to the logout without a word. The fallback **reuses the already-constructed
 `shell_cmd`** -- the default no-lever image's exact path, built above with
 `CONSOLE_OWNER`, the consctl fd, `--home`, the stamped user identity, and the
 masked `SHELL_CAPS` (so **no new authority**, and in particular no

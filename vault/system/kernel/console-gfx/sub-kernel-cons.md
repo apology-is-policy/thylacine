@@ -20,7 +20,7 @@ design:
   - "docs/TAPESTRY.md section 18.7 (the renderer drain/feed)"
   - "docs/LIFE-SUPPORT.md LS-8"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Graphical attention and serial posture
 
@@ -105,13 +105,32 @@ bounded pre-SAK output as a write's in-flight first chunk (round F1, kept). The
 side queue's mover keeps that bound by stopping after a take that echoes
 (`cons_side_move_locked`; `cons_rx_fx` holds one take's echo). A queued byte is
 read under the termios in force when it moves, as bytes waiting in Linux's flip
-buffer are under throttle, with two exceptions decided when the drain read it: a
-Ctrl-C under ISIG signalled then (SIGNALLED), and a Ctrl-C under -isig is data
-(LITERAL, `cons.rx_side_literal_intr_stays_data`). A moved byte's echo goes out
+buffer are under throttle, with three exceptions decided when the drain read it: a
+Ctrl-C under ISIG signalled then (SIGNALLED), a Ctrl-C under -isig is data
+(LITERAL, `cons.rx_side_literal_intr_stays_data`), and a ^D of line mode is never a
+raw reader's key (END, below). A moved byte's echo goes out
 after the unlock, so an RX interrupt in between can echo the next byte first; in
 echoing modes only, and cosmetic.
 A SAK while an episode is open saves no owner, so the owner END restores is the
 one from before the episode began (`cons.episode_repeat_sak_keeps_saved_owner`).
+BEGIN empties the input, so what waits when the episode closes was typed to the
+authority. If the authority is gone, all of it is forgotten, for it may be the rest of a
+passphrase (S29-576, `cons.episode_abandoned_keeps_its_keys`). Of a live one, keys it left in raw mode, the mode BEGIN sets, are the next reader's. If it
+has set a line mode of its own, all of it is forgotten, by the function BEGIN uses: an
+end of input would end whoever reads next, and an unfinished line would be finished by
+them. Taking only the ends out could leave the ring empty and the side queue not, and
+then no later key wakes a reader (S29-571; `cons.eof_goes_with_its_episode`).
+
+**A ^D the feed was refused goes with its line mode (S29-572).** The feed writes short
+when a line does not fit, and the renderer offers the rest again, by then perhaps to a raw
+prompt, where ^D ends the session. `cons_feed_keep` notes the length and a sum of what a
+line mode refused, if a ^D is among it; a write that begins with those bytes is the offer
+again. The mode write that leaves the line mode marks them gone (`feed_gone`), and a ^D
+among those is taken and nothing is left of it. A refusal is judged against the count of
+line modes left (`line_modes_left`), so a mode write between it and the note is not missed.
+A renderer that has dropped the rest
+sends other bytes, and they are what they are (`cons.eof_refused_of_the_feed`). No copy is
+kept: two texts with one sum would cost one ^D.
 
 **Pollers across an episode (B-0 audit round 4 F1, 2026-09-21).** A frozen
 caller's `cons_poll` samples no readiness and files its hook on
@@ -179,6 +198,15 @@ the ring for whoever reads after it, and a read shorter than the line leaves the
 rest. A raw read takes what is there. A control byte in a canonical line echoes
 as `^X`, as N_TTY's ECHOCTL does, and erases as two columns; a tab echoes as
 itself, raw echo is unchanged, and the line holds the byte itself.
+
+**Ctrl-D ends the input, in line mode** (PTY-DESIGN 5, operator vote 2026-12-26). It
+delivers the line typed so far without itself, unechoed, and on an empty line a read
+returns 0, once. The ring's entries are 16 bits wide for it: a byte, or
+`CONS_RING_END`, which takes one place, counts for `poll`, and is refused with its
+line like a newline that does not fit. The read that takes the last byte before an
+end takes the end too, also when its buffer is just full. A consctl write that clears
+ICANON takes unread ends out of the ring (`cons_leave_line_mode_locked`): the raw
+reader is a shell's prompt, where ^D is the key that ends the session.
 
 **Echo-off is a hard guarantee**: when the flag is clear, no input byte reaches
 console output on *any* path — not the raw path, not the canonical path, and
@@ -380,7 +408,12 @@ drops the newest byte and counts it (`rx_drop_side`); a signalled Ctrl-C there
 takes the newest entry's place, the displaced byte counted. Since only a refusal
 starts the queue and both refusing arms need the ring more than half full, a
 non-empty queue implies a non-empty ring once the reader has moved, so poll's
-`count > 0` and the reader's sleep cannot strand a queued byte.
+`count > 0` and the reader's sleep cannot strand a queued byte. The mode write that
+takes ends out of the ring can empty it with no reader due, so it moves the queue in
+the same lock hold. A ^D read in line mode that must wait is an *end* entry, and that mode
+write takes those out of the queue as well: a ^D goes with the line mode it was typed in,
+and is neither the raw prompt's key nor the next job's end (S29-575,
+`cons.eof_ends_its_own_job_only`). One read raw is a key.
 
 Two properties make the refusal honest rather than a narrower drop:
 
@@ -455,7 +488,7 @@ renderer can reach that read.
 
 The control surface is a **file with a text grammar**, not an ioctl — the Plan 9
 idiom. Whitespace-separated `+name`/`-name` mode tokens, plus three value verbs —
-`winsize <cols> <rows>`, `beacon <tier>`, and `serialsilent <0|1>` — all staged in
+`winsize <cols> <rows>`, `beacon <tier>`, `serialsilent <0|1>` and `logserial <0|1>` — all staged in
 the same atomic parse as the mode tokens.
 
 **The whole write is atomic**: every token is parsed before any is applied, so a
@@ -510,6 +543,23 @@ blocked nor errored; only the bytes are not emitted), read locklessly in the
 termios flag, and the SAK path restores serial output unconditionally
 (`cons_serial_silent_clear`, the audit F2 fix) so the trusted path is never left
 dark.
+
+**The log is a stream of its own (DISPLAY-MODES 3.5, [[dec-2026-12-25-the-log-off-the-screen]]).** `SYS_PUTS`
+enters by `cons_log_write`, everything else by `cons_output_write`; both are `cons_write`, with the same
+role, units, freeze and short counts. `cons_write` decides two things once for each call. The bytes are
+`loud` when they are the log's and the renderer has said `logserial 1`: they reach the serial ring though
+`serial_silent` is set, and are cooked with ONLCR whatever the termios word says, for that is the mode of
+whoever has the screen. They stay `aside`, off the drain, unless the writer has `PROC_FLAG_POWER_KEEPER`
+([[sub-kernel-power]]): the steps of a shutdown are for the person in front of the screen and for the Mac
+app, which reads them from the serial line. Such a chunk is tapped whole first and then copied to the line,
+whether the line is silenced for the rest or not (it is not before the renderer's first picture, nor after a
+BREAK on it); a line that nobody takes from cuts the copy, and the count that the writer gets is the screen's. There is no state in which the log has no medium: with the
+drain closed it goes to the serial line by the ordinary way. The
+flag lives under the console lock beside `beacon_tier` and is reset with it before the drain is disarmed. A
+word that is said after the open of a drain is therefore the opener's own, and nobody before it wipes it. One
+that is said before the open can be wiped by the close of the renderer before; aurora says `logserial 1` before
+its open, so that no line gets into the drain, and once more after it. The SAK does not touch the flag, since
+the log is on the serial line already.
 
 ### The renderer drain and feed
 
@@ -659,7 +709,8 @@ gave up.
   must never be reachable from the crash path, and the claim must stay **raw** —
   a counted variant reintroduces main#244 exactly.
 - **A non-empty side queue means a non-empty ring once the reader has moved.**
-  Anything new that takes bytes out of the ring must move the queue after it,
+  Anything that takes entries out of the ring must move the queue after it (the
+  reader does, and the mode write that takes the ends of input),
   and anything that discards the ring (as BEGIN does) must discard the queue in
   the same lock hold, or a queued byte is stranded or outlives the SAK.
 - **The window-size post stays iff-changed.**

@@ -418,8 +418,8 @@ el1h_sync_overflow:
 //       x0 = 0, its own sp). Restoring a copied frame and starting a fresh one
 //       are the same act here.
 //   userland_enter -- a kernel-entry thread's first eret (an exec thunk): the
-//       frame is carved below the caller's stack and built by
-//       el0_birth_frame_init, as a fresh thread's is.
+//       frame takes the top of the kstack, over the caller's frames, and is
+//       built by el0_birth_frame_init, as a fresh thread's is.
 //   userland_enter_held -- userland_enter's held twin (DEBUG-FS-DESIGN 5f),
 //       whose stop leg is the birth park.
 //
@@ -438,12 +438,22 @@ el1h_sync_overflow:
 // unmasked, then everything is masked for the tail.
 // ---------------------------------------------------------------------------
 
-// Carve an EL0 frame below the current SP and build a fresh one in it:
-// x0 = entry_pc, x1 = user_sp on entry; sp = the frame afterwards. SP stays
-// 16-aligned (EXCEPTION_CTX_SIZE is 18 x 16), and after the eret SP_EL1 is
-// back where the caller left it, so every later EL0 entry of the thread
-// lands its frame where this one is.
+// Leave the caller's frames and build a fresh EL0 frame at the top of the
+// kstack: x0 = entry_pc, x1 = user_sp on entry; sp = the frame afterwards.
+// SP_EL1 after the eret is where every later EL0 entry of the thread lands its
+// frame, so whatever is still under it here stays under every syscall for the
+// thread's life. The caller never gets control back, and what it was given is
+// in registers: its frames are dead, and an interrupt between the two sp writes
+// may already overwrite them. A kstack is aligned to its own span (exception.c
+// asserts it), so the top comes from sp alone; the - 1 keeps an sp that is at
+// the top there. x29 = 0 ends a backtrace here: the records above are gone.
 .macro EL0_FIRST_FRAME
+    mov     x2, sp
+    sub     x2, x2, #1
+    orr     x2, x2, #((1 << (KSTACK_USABLE_BIT + 1)) - 1)
+    add     x2, x2, #1
+    mov     sp, x2
+    mov     x29, xzr
     sub     sp, sp, #EXCEPTION_CTX_SIZE
     mov     x2, x1                       /* user_sp */
     mov     x1, x0                       /* entry_pc */

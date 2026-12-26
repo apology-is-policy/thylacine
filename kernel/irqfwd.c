@@ -131,6 +131,10 @@ void irqfwd_init(void) {
     uart_puts("\n");
 }
 
+bool irqfwd_reserve(u32 intid) {
+    return intid_try_claim(intid) == 0;
+}
+
 // =============================================================================
 // Diagnostic counters.
 // =============================================================================

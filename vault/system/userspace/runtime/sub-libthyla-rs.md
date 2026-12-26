@@ -10,6 +10,7 @@ code:
   - usr/lib/libthyla-rs/src/cap.rs
   - usr/lib/libthyla-rs/src/env.rs
   - usr/lib/libthyla-rs/src/err.rs
+  - usr/lib/libthyla-rs/src/last_words.rs
   - usr/lib/libthyla-rs/src/fs/dir.rs
   - usr/lib/libthyla-rs/src/fs/file.rs
   - usr/lib/libthyla-rs/src/fs/metadata.rs
@@ -52,7 +53,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -155,8 +156,13 @@ masks only `pipe`), so a native program with no handler and no notes reader
 dies of a `term` by the kernel's default, as of an `interrupt`.
 
 **The `usr1` and `usr2` notes (2026-11-02).** `T_NOTE_BIT_USR1` is 8, `T_NOTE_BIT_USR2`
-is 9 and `T_NOTE_MASK_SUPPORTED` 0x3ff; `NoteClass::ALL` has ten classes. Bit positions
+is 9 and `T_NOTE_MASK_SUPPORTED` 0x3ff then; `NoteClass::ALL` had ten classes. Bit positions
 are `u8` here, and every mask built from one shifts a `u64`, so nothing narrows them.
+
+**The `threadint` note (2026-12-25, operator vote 227).** `T_NOTE_BIT_THREADINT` is 10,
+`T_NOTE_MASK_SUPPORTED` 0x7ff, and `NoteClass::ThreadInt` the eleventh class in
+`NoteClass::ALL`. A program posts it to one of its own threads to end that thread's wait; it
+is ignored where no handler takes it, and never comes from the note fd.
 
 **`PollNote`, one note that ends a poll (2026-12-25).** A program that opens its note queue is
 ended by `kill` alone. `PollNote::catch` leaves it an ordinary program: the first row it writes
@@ -211,7 +217,19 @@ brings its own static-BSS allocator; declaring one here would break that link.
 
 `_start` calls a small Rust shim that stashes `(argc, argv)` for `env::args()`,
 walks the auxv once, then calls `rs_main` and tail-calls the exit syscall with
-its return value. A panic exits with status 1.
+its return value. A panic says one line and exits with status 1 (`last_words.rs`):
+`NAME: panicked at FILE:LINE`, and the text where that is fixed in the source. A message
+made of values is left out, for it can hold what the program was given, and some are
+given passphrases. The line goes to fd 2 where that is a terminal. A program started
+without standard files has something else there, a connection or a file of its own, and
+says it on the kernel's console. A program that called `last_words::withhold` says nothing:
+a trusted episode holds whoever writes to the console until it ends, and the death of the seat's
+service or of the compositor is what ends it. [[sub-lictor]] and [[sub-tapestryd]] call it first
+thing (S29-542; from December 25 to 26 a panic of theirs in an episode would have kept the
+display dead for up to about 90 s).
+
+`Command` keeps `Stdio::Null` after a spawn, so each child of one command gets it; `Piped` and
+`File` are used up by the first, and the next inherits.
 
 ## Mechanism
 
@@ -524,8 +542,8 @@ None crossing a boundary; every ABI record belongs to
   which is one more unpinned copy of a bound the kernel also states as a
   literal.
 - **`Error`** — a flat enum of errno-mapped variants (measured from `as_errno`,
-  2026-11-02: 24 of the registry's 38 values, `NoLocks` 37 and `StaleFile` 116
-  the newest, plus `DirectoryNotEmpty`'s 39, which has no `T_E_*`), a catch-all
+  2026-12-25: 33 of the registry's 48 values, `DirectoryNotEmpty`'s 39 among
+  them since the kernel names it, vote 223), a catch-all
   carrying an integer, and two library-only variants for a read that ended
   early and a write that stopped making progress. No allocation: variants are
   unit or carry one integer, and `Display` uses static strings.
@@ -710,6 +728,9 @@ write errors by design, so a program whose output is optional does not fail
 spuriously. A program that must know whether its output landed has to use the
 write methods directly. This is documented at the macros and is easy to miss at
 a call site, since the macro looks exactly like the one it is modelled on.
+`io::out` is the byte-slice case of the same family: it is for what a program
+says beside its work, and what a program exists to print goes through
+`OutSink` (below). The coreutils call neither.
 
 Since H-4d-1 the family also writes each statement in a **single** write:
 `write_fmt` formats the whole line — and `println!`/`eprintln!` its trailing
@@ -723,9 +744,11 @@ status.** It writes whole lines (above), stops writing at the first failure, and
 whether that write found the reader gone (`reader_gone()`: EPIPE, which the
 kernel returns for a pipe that has lost its reader). `finish(prog, status)`
 turns the outcome into the exit status: a reader that went away had what it
-wanted, so the status stands and nothing is printed -- the behaviour `yes` and
-`seq` already had -- while any other failed write is reported as `prog: write
-error` and exits 1. A streaming filter checks `failed()` after each line and
+wanted, so the status stands and nothing is printed, while any other failed write is reported as `prog: write
+error` and exits 1. It also closes stdout and counts the close's answer as a write's (`Stdout::close`): a
+file's server may refuse the last writes only then, and the close of an exit tells nobody. `Child::lost` is the
+other end of that. `Command::spawn` lets go of the child's files once the child has them, and when the child has
+ended by then the last close, with its answer, is the parent's. A streaming filter checks `failed()` after each line and
 stops reading, which is what lets `yes | grep y | head -1` end.
 
 ## Performance
@@ -837,17 +860,12 @@ instant, and falling back to the syscall when the page is absent.
   too (`InvalidArgument` when nothing is mounted) instead of answering
   `NotFound` for every failure. A bare -1 still reads as `InvalidArgument`.
 
-- **`Stdio::Null` is unimplemented for a reason that expired.** Three places
-  say the discard mode cannot be built for want of a kernel bit-bucket device.
-  That device has existed since `/dev` became a mounted namespace directory —
-  it reads end-of-file, consumes writes, is world-readable-and-writable, and
-  the boot fails if the mount does. The ported toolchain already redirects from
-  it. Meanwhile the one native consumer that needs discard — the driver
-  supervisor — opens the device itself and passes it as a file, in a
-  byte-identical three-line closure written out **twice** in one file, each
-  with its own failure arm. This is the arc's stale-reason shape with a
-  difference: it is not latent. The need was demonstrated, the workaround
-  shipped, and the library still declares the feature impossible. Task #99.
+- **`Stdio::Null` is `/dev/null`, opened by the spawn** (2026-12-25), for reading at the
+  input and for writing at the outputs, in the caller's namespace; where that has no such
+  file the spawn fails as the open does. Until then it answered `NotImplemented` for want
+  of a device that had long existed, and the first program written against it failed in
+  its first guest run (OPEN-BUGS S29-529). `coreutil-smoke` checks both directions on the
+  device. The driver supervisor still opens the device itself, in the same three lines twice.
 
 - **A `File`'s rights word is a constant, and its accessor documents the table
   it does not implement.** The handle type's accessor is documented as "the
@@ -861,13 +879,10 @@ instant, and falling back to the syscall when the page is absent.
   handle accessor has exactly one caller, the file accessor has none — so the
   wrong value is currently inert. Task #100.
 
-- **Exhausting memory is indistinguishable from a panic, and neither says
-  anything.** There is no custom allocation-error handler, so an allocation the
-  system refuses panics, and the panic handler exits with status 1 discarding
-  the message. Out of memory and a logic panic are one exit status and no
-  output. The panic handler's own comment scopes a richer path as future work;
-  until then, a native program that dies has told its parent almost nothing.
-  The fallible forms (`Vec::try_reserve` and the like) see a refusal, but the
+- **Exhausting memory and a panic are one exit status.** A refused allocation
+  panics, and its line names the allocator's source (2026-12-25; until then no
+  panic said anything). A program that the kernel ends at a page it finds no
+  memory for says nothing. The fallible forms (`Vec::try_reserve` and the like) see a refusal, but the
   heap reserves lazily, so a refusal means the address space ran out; memory
   runs out at the page a program first touches, and the kernel ends whichever
   program touched it -- not necessarily the one that grew, since nothing picks
@@ -953,6 +968,8 @@ stat of its path, which a rename in between could point at another directory (M1
 `File::open_at(name, omode)` (SYS_OPENAT relative to the handle; `T_OPATH | T_ONOFOLLOW` examines an entry without
 following it), `unlink_at(name, dir)`, `rename_at(old, &to, new)`, `File::sync_all()` (SYS_FSYNC) and
 `ReadDir::from_file(f)` (the listing of a directory already opened for reading).
+`File::reached_by()` is the kernel's name of an open file, with every link on the way followed (SYS_FD2PATH). It is of
+the moment of the opening, so a caller looks at that name again and compares before it relies on it (nora does).
 `fs::install(f, tmp, path, data)` gives a file new content, whole or not at all: it writes `data` to `f`, just created
 as `tmp` beside `path`, syncs, renames, and syncs again on the same handle, which follows the file. Both answers count.
 A server tells a lost write once, at the first sync after it, so a caller that drops that answer renames a broken file

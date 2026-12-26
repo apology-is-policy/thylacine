@@ -246,6 +246,104 @@ impl Keeper {
     }
 }
 
+/// Where a kept process stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    /// Ready since then.
+    Running { since: u64 },
+    /// None is alive; the next is started then.
+    Waiting { until: u64 },
+    /// Started, and to be ready by then.
+    Starting { until: u64 },
+    /// Told to end because it was not, and not reaped yet.
+    Ending,
+}
+
+/// What the clock asks of the warden for one kept process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Due {
+    Nothing,
+    /// Its back-off is over: start the next incarnation.
+    Start,
+    /// It did not get ready in time: end it.
+    End,
+}
+
+/// One process the warden keeps, on a monotonic clock in milliseconds. The warden
+/// has one loop for all of them, so each has a back-off and a time to get ready of
+/// its own, and the end of one is reaped whatever another waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watch {
+    keeper: Keeper,
+    at: At,
+}
+
+impl Watch {
+    /// A process that is ready now.
+    pub const fn running(now_ms: u64) -> Self {
+        Watch { keeper: Keeper::new(), at: At::Running { since: now_ms } }
+    }
+
+    /// The crashes counted against `RESTART_LIMIT`.
+    pub fn restarts(&self) -> u32 {
+        self.keeper.restarts()
+    }
+
+    /// How long the present incarnation has served: 0 before it is ready.
+    pub fn served_ms(&self, now_ms: u64) -> u64 {
+        match self.at {
+            At::Running { since } => now_ms.saturating_sub(since),
+            _ => 0,
+        }
+    }
+
+    pub fn due(&self, now_ms: u64) -> Due {
+        match self.at {
+            At::Waiting { until } if now_ms >= until => Due::Start,
+            At::Starting { until } if now_ms >= until => Due::End,
+            _ => Due::Nothing,
+        }
+    }
+
+    /// How long the warden may leave this one alone: `None` where nothing but an
+    /// end can come next, which a blocking wait for a child reports.
+    pub fn idle_ms(&self, now_ms: u64) -> Option<u64> {
+        match self.at {
+            At::Waiting { until } | At::Starting { until } => Some(until.saturating_sub(now_ms)),
+            At::Running { .. } | At::Ending => None,
+        }
+    }
+
+    /// The next incarnation was spawned.
+    pub fn started(&mut self, now_ms: u64) {
+        self.at = At::Starting { until: now_ms.saturating_add(READY_WAIT_MS) };
+    }
+
+    /// The incarnation that was started is ready. One that was told to end is not.
+    pub fn ready(&mut self, now_ms: u64) {
+        if let At::Starting { .. } = self.at {
+            self.at = At::Running { since: now_ms };
+        }
+    }
+
+    /// The incarnation that was started was told to end.
+    pub fn ending(&mut self) {
+        self.at = At::Ending;
+    }
+
+    /// The incarnation has ended with `exit`, or could not be spawned
+    /// (`KeptExit::Crashed`). One that was told to end has crashed, whatever its
+    /// exit says. After `Stop` and `GiveUp` it is not kept any longer.
+    pub fn ended(&mut self, exit: KeptExit, now_ms: u64) -> KeeperStep {
+        let exit = if self.at == At::Ending { KeptExit::Crashed } else { exit };
+        let step = self.keeper.next(exit, self.served_ms(now_ms), now_ms);
+        if let KeeperStep::Restart { delay_ms } = step {
+            self.at = At::Waiting { until: now_ms.saturating_add(delay_ms as u64) };
+        }
+        step
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,5 +638,97 @@ mod tests {
             KeeperStep::Restart { delay_ms: backoff_ms(2) }
         );
         assert_eq!(k.restarts(), 1);
+    }
+
+    /// Ends `w` as a crash at `now` and takes it through its back-off to a start:
+    /// when it was started.
+    fn crash_and_start(w: &mut Watch, now: u64) -> u64 {
+        let KeeperStep::Restart { delay_ms } = w.ended(KeptExit::Crashed, now) else {
+            panic!("not restarted")
+        };
+        let at = now + delay_ms as u64;
+        assert_eq!((w.due(at - 1), w.due(at)), (Due::Nothing, Due::Start));
+        assert_eq!(w.idle_ms(now), Some(delay_ms as u64));
+        w.started(at);
+        at
+    }
+
+    #[test]
+    fn one_that_runs_or_ends_asks_for_nothing() {
+        let mut w = Watch::running(1_000);
+        assert_eq!((w.due(u64::MAX), w.idle_ms(u64::MAX)), (Due::Nothing, None));
+        assert_eq!((w.served_ms(999), w.served_ms(1_500)), (0, 500));
+        w.ending();
+        assert_eq!((w.due(u64::MAX), w.idle_ms(u64::MAX)), (Due::Nothing, None));
+        assert_eq!(w.served_ms(u64::MAX), 0);
+    }
+
+    #[test]
+    fn a_start_has_its_time_to_be_ready_and_is_then_ended() {
+        let mut w = Watch::running(0);
+        let at = crash_and_start(&mut w, 100);
+        assert_eq!(w.idle_ms(at), Some(READY_WAIT_MS));
+        assert_eq!(w.due(at + READY_WAIT_MS - 1), Due::Nothing);
+        assert_eq!(w.due(at + READY_WAIT_MS), Due::End);
+        assert_eq!(w.idle_ms(at + READY_WAIT_MS + 5), Some(0));
+        w.ending();
+        // It says READY, and exits 0, as it is being ended: too late for both.
+        w.ready(at + READY_WAIT_MS + 1);
+        assert_eq!(w.idle_ms(at), None);
+        let step = w.ended(KeptExit::Clean, at + READY_WAIT_MS + 2);
+        assert_eq!((step, w.restarts()), (KeeperStep::Restart { delay_ms: 100 }, 2));
+    }
+
+    #[test]
+    fn a_start_that_exits_by_itself_is_judged_by_its_exit() {
+        let mut w = Watch::running(0);
+        let at = crash_and_start(&mut w, 100);
+        assert_eq!(w.ended(KeptExit::Clean, at + 1), KeeperStep::Stop);
+        let mut w = Watch::running(0);
+        let at = crash_and_start(&mut w, 100);
+        assert!(matches!(w.ended(KeptExit::Refused, at + 1), KeeperStep::Restart { .. }));
+        assert_eq!(w.restarts(), 1);
+    }
+
+    /// The time an incarnation took to get ready is not time it served.
+    #[test]
+    fn what_a_start_took_clears_no_count() {
+        let mut w = Watch::running(0);
+        let mut now = 0;
+        for n in 1..=RESTART_LIMIT {
+            now = crash_and_start(&mut w, now) + KEEPER_SERVED_RESET_MS;
+            assert_eq!((w.restarts(), w.served_ms(now)), (n, 0));
+        }
+        assert_eq!(w.ended(KeptExit::Crashed, now), KeeperStep::GiveUp);
+    }
+
+    #[test]
+    fn one_that_served_long_starts_its_count_again() {
+        let mut w = Watch::running(0);
+        let mut now = 0;
+        for _ in 0..RESTART_LIMIT {
+            now = crash_and_start(&mut w, now) + 1;
+            w.ready(now);
+        }
+        let mut again = w;
+        assert_eq!(again.ended(KeptExit::Crashed, now + KEEPER_SERVED_RESET_MS - 1), KeeperStep::GiveUp);
+        crash_and_start(&mut w, now + KEEPER_SERVED_RESET_MS);
+        assert_eq!(w.restarts(), 1);
+    }
+
+    /// Two that crash at once each keep their own time, and one that gives up
+    /// changes nothing for the other.
+    #[test]
+    fn each_is_moved_on_by_its_own_clock() {
+        let (mut a, mut b) = (Watch::running(0), Watch::running(0));
+        let at_a = crash_and_start(&mut a, 1_000);
+        a.ready(at_a);
+        let at_a = crash_and_start(&mut a, at_a);       // its second: a longer back-off
+        let at_b = crash_and_start(&mut b, 1_000);      // while `a` starts
+        b.ready(at_b + 7);
+        assert_eq!((a.due(at_b + 7), b.idle_ms(at_b + 7)), (Due::Nothing, None));
+        assert_eq!(a.due(at_a + READY_WAIT_MS), Due::End);
+        while let KeeperStep::Restart { .. } = a.ended(KeptExit::Crashed, 9_000) {}
+        assert_eq!((b.restarts(), b.served_ms(at_b + 10)), (1, 3));
     }
 }

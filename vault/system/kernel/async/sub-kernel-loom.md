@@ -89,7 +89,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -114,6 +114,15 @@ Witness: the number-reuse leg of `loom_fids_fixture.h` (`loom.service_fid_reap`;
 host `tools/test-loom-service-fids.py`, mutants `ledger-clunking-counted` and
 `ledger-walk-unchecked`): a walk committed on a clunking node's number binds, and one on a
 bound node's number is `-EBUSY` and changes nothing.
+
+## A submit on a full tag table (2026-12-24; ARCH 21.11 part 2)
+
+`p9_client_submit_async` answers `-P9_E_AGAIN` when no tag is free, and an ENTER reads only
+for the sessions of ops in flight. A ring with none, on a session whose tags a burst of clunks
+holds, was refused again and again while the Rclunks that would free them lay unread. The
+submit reads the replies that have come before it refuses ([[sub-kernel-ninep-client]],
+`9p_client.refused_submit_reads_first`); so an op of the ring's own may complete inside the
+submit of another, which every caller allows, as it holds no `l->lock` there.
 
 ## A walk on a full fid table (FT-2, 2026-11-30; ARCH 21.12)
 
@@ -466,6 +475,9 @@ through dev9p's one conversion, which already reports the cape's owner.
 directly, so its completion copy applies the cape itself: the cape's uid and gid
 replace the server's and are marked valid, as the kernel's own stat reports
 them. Userspace sees the owner the kernel's DAC enforces.
+The record goes out whole, padding included, and so does `STATFS`'s; the
+padding is 0 because the session clears a result by words before it parses a
+reply ([[sub-kernel-ninep-session]]).
 `9p_client.loom_cape` holds both rules.
 
 ### Back-pressure at submit, not at completion
@@ -543,6 +555,16 @@ predecessor's result. A ring of 4096 costs 384 pages and not 128. The drain gate
 walk (`chain_pass`), where each held entry used to walk the chain again. A private ring has no
 chain.
 
+**A walk goes on from the entry it sent** (2026-12-25). Each look of `loom_admit_chain` used to begin
+at the head, so an ENTER that opened a held chain of 8192 entries passed 33 million. The entry it took
+(`at`) and what it knows of the ones before (`before`) carry over to the next look. What `before` says
+can only go stale towards refusing, since a done entry never goes back; what opened behind the walk is
+found by a look from the head, and the loop ends only when such a look finds nothing. The lock is let go
+for each send, and a sibling can then give the chain back to the ring and hold new entries in the same
+memory: `chain_gen` counts that, and a walk that finds it moved begins at the head. Without the count an
+entry is started twice, which the model shows. Tests: `loom.chain_costs_its_length`,
+`loom.chain_moves_under_a_look`.
+
 **So do the operations** (audit round 4 of B-4, B4-3). `with_ops` gives a ring `cq_entries` of them,
 fifteen to a page, in single pages of the user pool that `loom_op_pages` adds to the same charge.
 One is 272 bytes, and fifteen leave eight of the page's 4,088 for them: a field that fits no gap
@@ -582,14 +604,17 @@ the reap, the re-arm, the chain, the free, the poll thread and the deferred wake
 `poll.c` and runs them with two or three program threads, two servers and the poll thread, under ASan and
 under ThreadSanitizer. Its server answers nothing while a driver of the ring could still take something, and
 its sleeper looks again only when it is woken, so a driver that sleeps over an entry, a stream's next shot, a
-held op whose turn has come or room it was not told of is a stall. It does not ask whether LINK and DRAIN keep
-their order. `tools/test-loom-ops.py` runs one driver against the order rules, with no
+held op whose turn has come or room it was not told of is a stall. Some rings have one program thread, which
+holds the ENTER to its word (one completion asked for, one there), polls the ring, and publishes slots that
+name no entry. The model does not ask whether LINK and DRAIN keep their order. `tools/test-loom-ops.py` runs one driver against the order rules, with no
 exception for when an entry was taken, and counts the op and chain lists after every step. Both run on every
 build; planted faults for each in `tools/test-host-boundaries.sh`. The second also makes the ring's pools with
 the kernel's own `with_chain` and `with_ops`, and refuses a user's ring a page that is exempt from the pool's
-bound: in a boot the op pages are refused right after, so only a passing overdraft would tell. It runs the code
-without `chain_pass`'s `undone` too, and that must stay clean: `async_inflight`, `admitting`, the barrier and the
-walk's order cover that gate today, which stays because it is `DrainAdmits` said directly. Both refuse a buffer's
+bound: in a boot the op pages are refused right after, so only a passing overdraft would tell. Between two looks
+of the chain's walk it lets a reply come or a sibling make a whole call; it holds each walk to twice the chain's
+length, and twice more for each such event; and after each it says, without the walk's own words, that no entry
+is left which may start. `chain_pass`'s `undone` is a fault there like the other gates: while each look began at
+the head, the walk's order covered it. Both refuse a buffer's
 pin that goes without its own hold, the claim on what the buffer costs its owner. Neither has the real 9P client or ARM's
 weaker ordering. A cut function that is renamed, or a new one that a cut one calls, needs its name in the
 driver's list.
@@ -1148,7 +1173,16 @@ an exec never refunds against the successor's space (the audit's F4;
   The thread parks over held work while the CQ is full, a reap is no event of the kernel's, and the kick at the
   ENTER's start may have come before it (`loom.sqpoll_wait_tells_of_room`). `min_complete` is cut to the CQ's
   entries for the same reason: a full CQ holds back what the wait would need
-  (`loom.wait_is_bounded_by_the_cq`).
+  (`loom.wait_is_bounded_by_the_cq`). A `poll(2)` that finds nothing to read gives the same kick,
+  with timeout 0 too (`loom.poll_tells_of_room`).
+- **A wait on an SQPOLL ring counts an SQE the poll thread has not taken**, so an ENTER right after a
+  publish waits for its completion. `loom_sqpoll_held` is the one place that says what the thread may
+  have parked over. The price: an SQE that ends without a completion, a slot that names no entry, must
+  wake the CQ's waiters when it is dropped (`loom.sqpoll_wait_counts_the_untaken`). A program can have
+  slot after slot dropped, and `sleep()` asks about death and a stop only while its condition is false, so
+  this loop asks about both itself, as `poll(2)`'s does, and yields before it waits again (no test shows
+  any of the three). A wake that brought what the
+  caller wants does not yield: that would hand its CPU to a busy neighbour.
 - **A chain that is only done is not outstanding.** An ENTER on an SQPOLL ring waits while there is a chain;
   its kick lets the poll thread give done entries back, and giving entries back wakes the waiters.
 - **Settle the thread budget on the flag, never on the thread pointer.** A
@@ -1365,39 +1399,17 @@ it waits for `>= goal`, which is EVENTUAL retirement, so exactly-once is asserte
 separately as a counter DELTA, with its precondition (nothing in flight at the
 snapshot) asserted rather than assumed. Neither reads the dead image.
 
-RELEASE IS NOT WITNESSED HERE, and how that was settled is worth more to a
-reader than the conclusion, because three positions were held on it in one day.
-First: "no witness without a production counter", a leaked `struct AddrSpace`
-being one slab object nothing in this tree counts. Then: "page-granular after
-all" -- the final lifetime drop also runs `proc_pgtable_destroy`, so a reference
-never released strands PAGE TABLES, whole pages that `phys_free_pages` sees once
-`magazines_drain_all` has run. Then OUT AGAIN, which is where it stands, because
-the instrument cannot be made sound HERE. `phys_free_pages` reports
-`g_zone0.total_free_pages` alone and an order-0 free goes to a per-CPU magazine
-with its flags cleared -- "magazine ownership, not free list" -- so the reading
-exists only after a drain, and `magazines_drain_all` walks EVERY CPU's magazine
-with no lock and no IRQ mask. The tree's other 24 page-accounting call sites
-free on the CPU they measure from, so for them that cross-CPU pass is a hazard
-only. This leg cannot: the retirer frees the dying image on whatever CPU it ran
-on, which makes the cross-CPU pass LOAD-BEARING for the reading, in a suite that
-runs after `smp_init` with kthreads runnable. A measurement whose instrument
-needs a quiescence the fixture cannot establish is a DIFFERENT claim, not a
-weaker one.
+RELEASE IS NOT WITNESSED BY THIS LEG, which must not hold a reference and so
+cannot count them. The release probe at the top of the fixture does: it keeps the
+creator, reads `addrspace_ref_count` before the ring and after its retirement, and
+an omitted put alone turns it red ("private retirement releases its image lifetime
+reference", since 2a4e501c7; seen again 2026-12-26). A gauge of free pages was
+tried for it first and dropped, because `phys_free_pages` did not count what the
+CPUs keep parked and the retirer frees on whatever CPU it ran on. It counts that
+since 2026-12-26 ([[sub-kernel-mm-phys]]), and a count of references is still the
+better witness: it is exact.
 
-astra named both halves on 0161 t55: normalise the snapshots under the drain's
-required quiescence, and keep the claim narrow until an omitted-put-only mutant
-shows the gauge can redden at all -- the balanced mutant tests ACQUISITION, not
-release. The asymmetric baseline was a real defect in the first version (sample,
-then drain only at the end, so earlier legs' magazine residue could fabricate a
-positive delta or cancel a leaked page); the symmetric discipline the tree
-already encodes is `test_cow.c`, which drains BEFORE and after and states its
-claim as a delta between two runs one variable apart, and which records in its
-own header that an order-0 free never reaches the buddy. The drain's cross-CPU
-exposure is enqueued as a tracked bug against `mm/magazines.c` rather than left
-in this prose: for the other call sites it is a latent SMP hazard, not an
-instrument question.
-
-RELEASE IS PAIRED IN THE SOURCE, which is a weaker claim than witnessed and is
+RELEASE IS ALSO PAIRED IN THE SOURCE, for every path and not only the probed one,
 recorded because it tells a reader chasing a guard leak where NOT to look. The
 production set is small enough to enumerate, and the enumeration is the whole
 value -- a negative over an uncounted set is a guess. `addrspace_private_begin`

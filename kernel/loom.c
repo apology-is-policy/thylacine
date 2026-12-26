@@ -16,6 +16,7 @@
 // holds a reference.
 
 #include <thylacine/loom.h>
+#include <thylacine/notes.h>      // thread_die_pending
 #include <thylacine/addrspace.h>
 #include <thylacine/loom_service_pool.h>
 #include <thylacine/loom_service_slots.h>
@@ -172,6 +173,7 @@ struct loom_op_page {
     struct loom_async_op  ops[LOOM_OPS_PER_PAGE];
 };
 _Static_assert(sizeof(struct loom_op_page) <= PAGE_SIZE, "a page of ops is one page");
+_Static_assert(LOOM_OPS_PER_PAGE == 15, "every ring pays for its ops: a larger one costs them all pages");
 
 // =============================================================================
 // One LINK/DRAIN chain entry (Loom-5b; specs/loom_order.tla), one per ordering-
@@ -2174,7 +2176,7 @@ static s32 loom_payload_result(struct loom_async_op *op, int status,
         // reports -- on a caped session the cape's, marked valid like any
         // server-filled field.
         struct p9_attr a;
-        loom_bufcopy((u8 *)&a, (const u8 *)&dr->attr, (u32)sizeof(a));
+        loom_bufcopy((u8 *)&a, (const u8 *)&dr->body.attr, (u32)sizeof(a));
         if (op->client->cape) {
             a.uid    = op->client->cape_uid;
             a.gid    = op->client->cape_gid;
@@ -2191,7 +2193,7 @@ static s32 loom_payload_result(struct loom_async_op *op, int status,
         u32 got = (u32)sizeof(struct p9_statfs);
         if (got > op->op_count) got = op->op_count;
         if (got != 0 && op->buf_kva)
-            loom_bufcopy(op->buf_kva, (const u8 *)&dr->statfs, got);
+            loom_bufcopy(op->buf_kva, (const u8 *)&dr->body.statfs, got);
         return loom_count_result(got);
     }
     default:
@@ -3178,6 +3180,14 @@ static void loom_admitted(struct Loom *l, struct loom_async_op *spare) {
     poll_wake_deferred(&l->cq_owed);
 }
 
+// What the poll thread may have parked over: a stream's next shot, a held op, an SQE it has not
+// taken. Under l->lock.
+static bool loom_sqpoll_held(const struct Loom *l) {
+    const struct loom_ring_hdr *h = (const struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    return __atomic_load_n(&l->rearm_pending, __ATOMIC_ACQUIRE) != 0u || l->chain != NULL ||
+           __atomic_load_n(&h->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;
+}
+
 // Loom-4 (KT-1.5): the KObj_Loom .poll hook -- fold a Loom ring into a poll(2)
 // set alongside pollable devs (pipes, /dev/consdrain). Register-then-observe on
 // the SAME l->cq_waiters list loom_wait_for_completions uses, under l->lock (the
@@ -3191,8 +3201,8 @@ static void loom_admitted(struct Loom *l, struct loom_async_op *spare) {
 // advances the CQ while the owner sleeps in poll(), so it never signals --
 // correct, not useful. POLLOUT (SQ space) is not modelled at v1.0: the
 // compositor submits via SQPOLL/ENTER and never blocks on a full SQ. The
-// keep_out ref-retention in poll_scan_one holds the loom_ref across the sleep
-// once pw lists on cq_waiters (handle_put's loom_unref pairs it).
+// ref that poll_resolve_one takes holds the Loom for the whole pass, the sleep
+// with pw on cq_waiters included (handle_put's loom_unref pairs it).
 short loom_poll(struct Loom *l, short events, struct poll_waiter *pw) {
     if (!l || l->magic != LOOM_MAGIC) return POLLERR;
     short revents = 0;
@@ -3204,7 +3214,9 @@ short loom_poll(struct Loom *l, short events, struct poll_waiter *pw) {
         revents |= POLLIN;
     }
     if (l->service_closing) revents |= POLLHUP;
+    bool kick = !revents && l->sqpoll && loom_sqpoll_held(l);
     spin_unlock(&l->lock);
+    if (kick) wakeup(&l->sqpoll_park);     // it may have parked with the CQ full, and the program reaped since
     return revents;
 }
 
@@ -3303,6 +3315,37 @@ static bool chain_entry_failed(const struct loom_chain_op *e) {
     return e->state == LOOM_CHAIN_DONE_FAIL || e->state == LOOM_CHAIN_CANCELLED;
 }
 
+#ifdef KERNEL_TESTS
+// Where loom_admit_chain is about to look and holds no lock: a sibling's turn. And how
+// many entries its looks have passed.
+static void (*loom_look_hook)(struct Loom *);
+static u64 loom_look_steps;
+void loom_look_hook_for_test(void (*hook)(struct Loom *)) {
+    __atomic_store_n(&loom_look_hook, hook, __ATOMIC_RELEASE);
+}
+u64 loom_look_steps_for_test(void) {
+    return __atomic_load_n(&loom_look_steps, __ATOMIC_RELAXED);
+}
+static void loom_look_point(struct Loom *l) {
+    void (*hook)(struct Loom *) = __atomic_load_n(&loom_look_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook(l);
+}
+static void loom_look_step(void) {
+    __atomic_fetch_add(&loom_look_steps, 1u, __ATOMIC_RELAXED);
+}
+// Entry `nth` of the chain is in flight, or done well: what a reply does to it.
+void loom_chain_mark_for_test(struct Loom *l, u32 nth, bool done) {
+    spin_lock(&l->lock);
+    struct loom_chain_op *e = l->chain;
+    while (e && nth--) e = e->chain_next;
+    if (e) e->state = done ? LOOM_CHAIN_DONE_OK : LOOM_CHAIN_INFLIGHT;
+    spin_unlock(&l->lock);
+}
+#else
+static void loom_look_point(struct Loom *l) { (void)l; }
+static void loom_look_step(void) { }
+#endif // KERNEL_TESTS
+
 // What the entries before one say to its DRAIN gates, gathered as the walk passes them.
 struct chain_prior { bool undone, barrier; };
 static void chain_pass(struct chain_prior *before, const struct loom_chain_op *e) {
@@ -3386,7 +3429,10 @@ static void loom_reclaim_chain(struct Loom *l) {
                 pp = &e->chain_next;
             }
         }
-        if (gave) loom_drive_moved_locked(l);
+        if (gave) {
+            l->chain_gen++;
+            loom_drive_moved_locked(l);
+        }
     }
     spin_unlock(&l->lock);
     // An SQPOLL ring's ENTER sleeps while a chain is there, and this may have been its end.
@@ -3421,7 +3467,17 @@ static void loom_reclaim_chain(struct Loom *l) {
 // leg's dropped-terminal-CQE residual it fed -- is closed. The cancel leg's
 // revert-to-HELD + retry below stays as the backstop (a cancel is never lost).
 // docs/reference/107-loom.md "Known caveats" (frozen) predates this.
+//
+// A look goes on from the entry the last pass took (`at`; `before` speaks for the
+// entries ahead of it), so that sending a whole chain costs its length and not its
+// square. What `before` says of an entry can only go stale towards refusing: a
+// finished one never goes back. An entry left behind for that is found by a look from
+// the head, which must come up empty before the loop ends. `at` is read under l->lock
+// while chain_gen says that no entry has gone back to the ring.
 static void loom_admit_chain(struct Loom *l) {
+    struct loom_chain_op *at = NULL;
+    struct chain_prior before = { false, false };
+    u32 gen = 0;
     for (;;) {
         struct loom_chain_op *to_dispatch = NULL;
         struct loom_chain_op *to_cancel = NULL;
@@ -3429,14 +3485,21 @@ static void loom_admit_chain(struct Loom *l) {
         bool no_op = false;
         u64 cancel_ud = 0;
 
+        loom_look_point(l);
         spin_lock(&l->lock);
         if (loom_cq_reserved(l) >= l->cq_entries) {
             spin_unlock(&l->lock);      // CQ full -> hold (back-pressure)
             break;
         }
-        struct loom_chain_op *prev = NULL;
-        struct chain_prior before = { false, false };
-        for (struct loom_chain_op *e = l->chain; e; prev = e, e = e->chain_next) {
+        if (!at || gen != l->chain_gen) {
+            at     = NULL;
+            before = (struct chain_prior){ false, false };
+            gen    = l->chain_gen;
+        }
+        struct loom_chain_op *prev = at;
+        for (struct loom_chain_op *e = at ? at->chain_next : l->chain; e;
+             prev = e, e = e->chain_next) {
+            loom_look_step();
             chain_pass(&before, prev);
             if (e->state != LOOM_CHAIN_HELD) continue;
             // Link cancel-cascade: an immediate LINKED predecessor that finished
@@ -3465,6 +3528,8 @@ static void loom_admit_chain(struct Loom *l) {
             break;
         }
         if (to_cancel || to_dispatch) l->admitting++;   // reserve until disposition
+        const bool from_head = !at;
+        at = to_cancel ? to_cancel : to_dispatch;       // NULL: the next look is from the head
         spin_unlock(&l->lock);
         if (no_op) {
             loom_no_op_point(l);
@@ -3490,7 +3555,7 @@ static void loom_admit_chain(struct Loom *l) {
             loom_admitted(l, op);
             continue;
         }
-        break;                          // nothing actionable
+        if (from_head) break;           // nothing actionable
     }
     loom_reclaim_chain(l);
 }
@@ -3722,6 +3787,7 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
     struct loom_fanin fs;
     loom_fanin_init(&fs, &r);
     struct loom_fanin_wait both = { &pw, &fs };
+    bool woken = false;
 
     for (;;) {
         // SQPOLL ring: the kthread is the SOLE driver (rearm / admit / pump). A
@@ -3731,33 +3797,31 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
         // reads them lock-free in loom_sqpoll_park_cond (a data race, R4-F1), and
         // breaks the Loom-5 F4 single-admitter premise (widening the over-admit
         // residual to single-threaded SQPOLL+chain). Instead just sample + wait
-        // for the kthread to post CQEs. "Nothing more can complete" mirrors the
-        // park cond EXACTLY: no inflight op AND no held re-arm AND no held chain
-        // (a back-pressured kthread-owned stream resumes on the post-reap wake, so
-        // the ENTER caller must sleep on it, not give up). Reads under l->lock are
-        // race-free vs the kthread's own l->lock-held chain/rearm writes.
+        // for the kthread to post CQEs. "Nothing more can complete" is: no inflight
+        // op, no submit in hand, and nothing the kthread may have parked over
+        // (loom_sqpoll_held: a back-pressured stream or chain op resumes on the
+        // post-reap wake, and an SQE it has not taken will complete or be dropped,
+        // which wakes this too). Reads under l->lock are race-free vs the kthread's
+        // own l->lock-held chain/rearm writes.
         if (l->sqpoll) {
             loom_fanin_test_stall_point();
             spin_lock(&l->lock);
             u32 sq_ready    = loom_cq_ready(l);
-            bool sq_more    = (l->async_inflight > 0) || l->admitting > 0
-                              || __atomic_load_n(&l->rearm_pending, __ATOMIC_ACQUIRE) != 0u
-                              || l->chain != NULL;
+            bool sq_more    = l->async_inflight > 0 || l->admitting > 0 || loom_sqpoll_held(l);
             spin_unlock(&l->lock);
             if (sq_ready >= min_complete) break;
             if (!sq_more)                 break;
+            // Woken for nothing: a program whose slots the kthread drops one after the other can
+            // do that without end.
+            if (woken) (void)sched_yield_hint();
 
             pw.ready = false;
             bool sq_sleep;
             spin_lock(&l->lock);
             poll_waiter_list_register(&l->cq_waiters, &pw);
-            sq_more  = (l->async_inflight > 0) || l->admitting > 0
-                       || __atomic_load_n(&l->rearm_pending, __ATOMIC_ACQUIRE) != 0u
-                       || l->chain != NULL;
+            bool held = loom_sqpoll_held(l);
+            sq_more  = l->async_inflight > 0 || l->admitting > 0 || held;
             sq_sleep = (loom_cq_ready(l) < min_complete) && sq_more;
-            const struct loom_ring_hdr *sqh = (const struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
-            bool held = __atomic_load_n(&l->rearm_pending, __ATOMIC_ACQUIRE) != 0u || l->chain != NULL ||
-                        __atomic_load_n(&sqh->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;
             spin_unlock(&l->lock);
             if (!sq_sleep) { poll_waiter_list_unregister(&pw); continue; }
             // The kthread may have parked over this work with the CQ full, and the program have
@@ -3767,6 +3831,13 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
             int ss = sleep(&r, loom_cqw_cond, &pw);
             poll_waiter_list_unregister(&pw);
             if (ss == SLEEP_INTR) break;   // #811: ENTER caller's Proc group-terminating
+            // sleep() asks about death and a stop behind its cond alone, and those wakes can keep
+            // that true. The hook is off the list, so nobody walks a parked thread's.
+            struct Thread *self = current_thread();
+            if (thread_die_pending(self)) break;
+            if (self->proc && proc_stop_requested(self->proc) &&
+                proc_stop_sleeper_park(self) == SLEEP_INTR) break;
+            woken = true;
             continue;                       // woken by a posted CQE -> re-sample
         }
 
@@ -4023,7 +4094,10 @@ static u32 loom_drain_sq(struct Loom *l, u32 *budget) {
             op = loom_op_take_locked(l);
         }
         spin_unlock(&l->lock);
-        if (!have) continue;                                // bad indirection -> dropped
+        if (!have) {                                        // bad indirection -> dropped
+            poll_wake_deferred(&l->cq_owed);                // a waiter counted it, and no CQE will come
+            continue;
+        }
 
         if (to_chain) {
             poll_wake_deferred(&l->cq_owed);                // a sibling may admit it

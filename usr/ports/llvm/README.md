@@ -81,10 +81,37 @@ With the fork clang built, `tools/build.sh`:
   cases at once: no symlinks, so `/clade/bin/clang++` is a copy, and no
   `/proc/self/exe`. Upstream-shaped — it fixes copy-based multicall installs on
   Linux too.
+- `0007` — CL-7b: an ORC `MemoryMapper` over the dual-mapped code Burrow (I-42):
+  a writer alias and an exec alias of one region, because no mapping here can
+  change its protection afterwards.
+- `0008`, `0009` — CL-7b-2: a table of process symbols for LLJIT, whose usual way
+  to them is `dlopen(NULL)`, which a static binary has not; the unwinder's
+  register and deregister pair is in it.
+- `0010`, `0011` — CL-7b-2: the three facts about the unwinder are stated, not
+  probed for: the probe links a program, and the cross configure has no libunwind
+  on its link line.
+- `0012`, `0013`, `0014` — CL-7b-2: a reservation the mapper does not know is a
+  loud error in a release build too, `initialize()` no longer makes one up, and the
+  trace lines print only with `THYLA_JIT_TRACE` set.
+- `0015` — B-1d: the driver's three link shapes: static non-PIE (the default),
+  `-shared`, and `-pie` with `/lib/libc.so`; `-static-pie` is refused. The
+  sysroot's `libc.so` and every dynamic program need it. Only the host compiler was
+  built with it so far: the device toolchain in `/clade` is of `0001` to `0014`.
 
 ## Refresh (when the fork changes)
 
 ```bash
 git -C ~/projects/llvm-thylacine format-patch --quiet llvmorg-22.1.8..HEAD \
     -o <thylacine-repo>/usr/ports/llvm/patches
+```
+
+Then look whether the series makes the fork's tree. Nothing else notices a commit that
+was never written out: the compiler on this machine has it, and one built from this
+directory has not.
+
+```bash
+cd ~/projects/llvm-thylacine && export GIT_INDEX_FILE=$(mktemp -u)
+git read-tree llvmorg-22.1.8
+for p in <thylacine-repo>/usr/ports/llvm/patches/*.patch; do git apply --cached "$p"; done
+[ "$(git write-tree)" = "$(git rev-parse 'HEAD^{tree}')" ] && echo same; unset GIT_INDEX_FILE
 ```

@@ -35,12 +35,12 @@
 //
 //     AND THE INSTRUMENT NEEDED A DRAIN, which is worth knowing before writing
 //     any other page-accounting test: an order-0 free does NOT reach the buddy.
-//     mag_free pushes it onto a per-CPU magazine (mm/magazines.c), so
-//     phys_free_pages() is blind to it -- measured, this test's first run
+//     mag_free pushes it onto a per-CPU magazine (mm/magazines.c), and
+//     phys_free_pages() did not count those then -- measured, this test's first run
 //     reported delta 0 for BOTH the shared and the private teardown, which
 //     looks exactly like "the conditional free is broken" and was in fact "the
 //     instrument cannot see either free". magazines_drain_all() before each
-//     sample makes phys_free_pages() a true total again; with it, the private
+//     sample made phys_free_pages() a true total; with it, the private
 //     run returns 1 page and the shared run returns 0.
 
 #include <thylacine/addrspace.h>

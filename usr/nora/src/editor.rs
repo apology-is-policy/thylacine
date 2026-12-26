@@ -1367,7 +1367,7 @@ impl Editor {
         self.spares = left.spares;
         if let Some(name) = left.other {
             let own = self.filename.as_deref().unwrap_or("this file");
-            self.status = Some(save::found(own, &name));
+            self.status = Some(save::found(own, &name, left.more));
         }
     }
 
@@ -3279,6 +3279,8 @@ Space then c) to return to your work.
     Beside NAME there can be a copy, and nora says so when you open NAME:
       NAME.nora-save   the text of a save that did not end
       NAME.nora-kept   an unsaved text whose terminal went away
+    Where nora may make no file it is at home, with a % for every / of
+    the whole name:  ~/%etc%motd.nora-save
     To take it back:  nora NAME.nora-save  and then  :w! NAME
 
   THE Space MENU  (press Space, then one key)
@@ -3615,6 +3617,9 @@ mod tests {
     /// Names that lead to a file, and the content that every one of them has.
     struct See<'a>(&'a dyn Fn(&str) -> Option<Stamp>, Option<&'a str>);
     impl Sight for See<'_> {
+        fn real(&self, _: &str) -> Option<crate::save::Real> {
+            None
+        }
         fn at(&self, path: &str) -> Option<Stamp> {
             (self.0)(path)
         }
@@ -3872,9 +3877,18 @@ mod tests {
         ed.mark_left(Left {
             spares: vec![spare("a.nora-save", "a")],
             other: Some("a.nora-kept".to_string()),
+            more: 0,
         });
         let words = "another text of a is in a.nora-kept";
         assert_eq!(ed.status.as_deref(), Some(words));
+        let mut two = Editor::new(Some("a".to_string()), "a's", false);
+        two.mark_left(Left {
+            other: Some("a.nora-kept".to_string()),
+            more: 1,
+            ..Default::default()
+        });
+        let words = "2 other texts of a, the newest in a.nora-kept";
+        assert_eq!(two.status.as_deref(), Some(words));
         let second = Some(spare("a.nora-save-2", "a"));
         ed.save_failed("a", "why".to_string(), stamp(7, 2), second);
         let of_c = spare("c.nora-save", "c");

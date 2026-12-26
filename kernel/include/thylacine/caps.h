@@ -292,9 +292,11 @@ typedef u64 caps_t;
 
 // CAP_POWER -- the authority to write /ctl/power: end every login session, power
 // the machine off, restart it (docs/POWER-DESIGN.md, vote M124). Fork-grantable,
-// because the holders are programs the system starts: kproc -> joey -> warden ->
-// the power-key driver -> fshalt, and no other. CAP_HOSTOWNER opens the file too,
-// but it is elevation-only, so neither of those two could ever hold it.
+// because its standing holder is a program the system starts: kproc -> joey -> warden ->
+// the power-key driver, and no other. CAP_HOSTOWNER opens the file too, but it is
+// elevation-only, so that driver could never hold it. A person at a shell gets the right by
+// an imperium (vote M132): in a propagating scope alone, whose end takes every process with
+// it that has the right from there (devcap.h).
 //
 // The obligation of CAP_TCB_DIAL's last paragraph holds here as well: a spawn mask
 // that must not confer the power has to leave this bit out, and nothing in the

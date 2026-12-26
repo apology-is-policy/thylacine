@@ -42,7 +42,7 @@
 // One console write: another process's line can land between two, and a
 // scenario reads a spawn line whole. An overlong line keeps its newline.
 static void joey_put_line(const char *const *parts, size_t count) {
-    char line[160];
+    char line[320];
     size_t len = 0;
     for (size_t i = 0; i < count; i++) {
         for (const char *p = parts[i]; *p && len < sizeof(line) - 1; p++) {
@@ -51,6 +51,39 @@ static void joey_put_line(const char *const *parts, size_t count) {
     }
     if (len == 0 || line[len - 1] != '\n') line[len++] = '\n';
     (void)t_puts(line, len);
+}
+
+// bootarg_after: where the text behind the first `needle` begins in `buf`, which gets the whole
+// line and a NUL; -1 without one. The launcher writes some thirty words, so one read is not all.
+static long bootarg_after(char *buf, long cap, const char *needle, long nlen) {
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/hw/chosen/bootargs", 19, T_OREAD);
+    if (fd < 0) return -1;  // no bootargs property -> nothing opted out
+    long n = 0, got = 0;
+    while (n < cap - 1 && (got = t_read(fd, buf + n, (size_t)(cap - 1 - n))) > 0) n += got;
+    (void)t_close(fd);
+    if (got < 0 || nlen <= 0) return -1;
+    buf[n] = 0;
+    for (long i = 0; i + nlen <= n; i++) {
+        long j = 0;
+        while (j < nlen && buf[i + j] == needle[j]) j++;
+        if (j == nlen) return i + nlen;
+    }
+    return -1;
+}
+
+static char g_bootargs[4096];   // joey's main thread's alone
+
+// The number below `limit` behind `name`, which ends in '='; -1 without the word, for anything else, and for one that
+// the buffer may have cut.
+static long bootarg_number(const char *name, long nlen, long limit) {
+    long at = bootarg_after(g_bootargs, sizeof(g_bootargs), name, nlen), v = 0, digits = 0;
+    if (at < 0 || (at > nlen && g_bootargs[at - nlen - 1] != ' ')) return -1;
+    for (; g_bootargs[at] >= '0' && g_bootargs[at] <= '9'; at++, digits++) {
+        v = v * 10 + (g_bootargs[at] - '0');
+        if (v >= limit) return -1;
+    }
+    if (digits == 0 || at == (long)sizeof(g_bootargs) - 1) return -1;
+    return g_bootargs[at] == ' ' || g_bootargs[at] == 0 || g_bootargs[at] == '\n' ? v : -1;
 }
 
 static const char *itoa_dec(long v, char *buf, size_t buf_sz) {
@@ -164,10 +197,12 @@ static const char *joey_daemon_name(long pid) {
     return (const char *)0;
 }
 
-// The first line on a readiness pipe, read to its newline: 1 for "READY", 0 for
-// an end of file before any byte (the writer exited without a line), -1 for any
-// other line, a line longer than the buffer, or a read error.
-static int joey_read_ready_line(long fd) {
+// The first line on a readiness pipe, read to its newline: 1 for "READY", 2 for
+// "STAYING" (a warden that stays, and keeps no compositor), 0 for an end of file
+// before any byte (the writer exited without a line), -1 for any other line, a line
+// longer than the buffer, or a read error. Behind the word, each after a blank, stand
+// the services that warden starts again under their names: *netd, whether netd is one.
+static int joey_read_ready_line(long fd, int *netd) {
     char line[64];
     unsigned int got = 0;
     for (;;) {
@@ -175,13 +210,49 @@ static int joey_read_ready_line(long fd) {
         if (n == 0) return got == 0 ? 0 : -1;
         if (n < 0) return -1;
         if (line[got] == '\n') break;
-        if (++got == sizeof(line)) return -1;
+        if (line[got] == '\0' || ++got == sizeof(line)) return -1;
     }
-    static const char ready[] = "READY";
-    if (got != sizeof(ready) - 1) return -1;
-    for (unsigned int i = 0; i < got; i++)
-        if (line[i] != ready[i]) return -1;
-    return 1;
+    line[got] = '\0';
+    static const char *const words[] = { "READY", "STAYING" };
+    static const char name[] = "netd";
+    *netd = 0;
+    for (int w = 0; w < 2; w++) {
+        unsigned int i = 0;
+        while (words[w][i] && words[w][i] == line[i]) i++;
+        if (words[w][i] || (line[i] && line[i] != ' ')) continue;
+        while (line[i]) {
+            unsigned int n = 0;
+            i++;
+            while (name[n] && line[i + n] == name[n]) n++;
+            if (!name[n] && (!line[i + n] || line[i + n] == ' ')) *netd = 1;
+            while (line[i] && line[i] != ' ') i++;
+        }
+        return w + 1;
+    }
+    return -1;
+}
+
+// How long the first open of /srv/net is tried again while warden keeps netd: the back-off
+// and a start (warden gives one 10 s), with room.
+#define NET_OPEN_SEC     15
+#define NET_OPEN_PACE_US 200000L
+
+// The root of netd's tree, or an error. A mount finds a new netd by itself
+// (docs/NET-SUPERVISION-DESIGN.md), but there has to be one: a netd that dies before this
+// first open would leave the machine without /net until it is started again.
+static long joey_open_net(int kept) {
+    struct t_timespec t0 = { 0, 0 }, now = { 0, 0 };
+    (void)t_clock_gettime(T_CLOCK_MONOTONIC, &t0);
+    unsigned int pacer = 0;
+    for (long i = 0;; i++) {
+        long root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/net", 8, T_OREAD);
+        if (root >= 0 || !kept) return root;
+        if (i == 0) t_putstr("joey: /srv/net is away; waiting for warden to start netd again\n");
+        (void)t_clock_gettime(T_CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - t0.tv_sec >= NET_OPEN_SEC ||
+            i >= NET_OPEN_SEC * 1000000L / NET_OPEN_PACE_US) return root;
+        (void)t_torpor_wait(&pacer, 0u, NET_OPEN_PACE_US);
+    }
 }
 
 // What the boot check of the compositor's tree found.
@@ -269,6 +340,45 @@ static void joey_test_sever_compositor(void) {
                       : "joey: test-boot-sever: no compositor to sever\n");
     if (ctl >= 0) (void)t_close(ctl);
     if (root >= 0) (void)t_close(root);
+}
+
+// Test lever (net-again-boot): just before joey opens /srv/net, netd is killed. Its pid
+// is one of the first after warden's, whose child it is: a kernel that ran its own tests
+// first has given out thousands before either.
+static void joey_test_net_away(void) {
+    static const char lever[] = "thylacine.test-net-away", self[] = "/netd";
+    if (!bootarg_has(lever, sizeof(lever) - 1)) return;
+    long killed = 0, first = 2;
+    for (unsigned int i = 0; i < g_joey_daemon_count; i++)
+        if (g_joey_daemons[i].name[0] == 'w') first = g_joey_daemons[i].pid + 1;   // "warden"
+    for (long pid = first; pid < first + 254 && !killed; pid++) {
+        char path[32] = "/proc/", exe[64], digits[16];
+        unsigned int at = 6;
+        for (const char *d = itoa_dec(pid, digits, sizeof(digits)); *d && at < 24; d++) path[at++] = *d;
+        for (unsigned int i = 0; i < 4; i++) path[at + i] = "/exe"[i];
+        long fd = t_open(T_WALK_OPEN_FROM_ROOT, path, at + 4, T_OREAD);
+        long n = fd < 0 ? -1 : t_read(fd, exe, sizeof(exe));
+        if (fd >= 0) (void)t_close(fd);
+        const long tail = sizeof(self) - 1;
+        int same = n >= tail;
+        for (long i = 0; same && i < tail; i++) same = exe[n - tail + i] == self[i];
+        if (!same) continue;
+        for (unsigned int i = 0; i < 4; i++) path[at + i] = "/ctl"[i];
+        fd = t_open(T_WALK_OPEN_FROM_ROOT, path, at + 4, T_OWRITE);
+        if (fd >= 0 && t_write(fd, "kill", 4) == 4) killed = pid;
+        if (fd >= 0) (void)t_close(fd);
+    }
+    // Until its name is gone; warden's next one takes longer than this to post it.
+    long root = -1;
+    unsigned int pacer = 0;
+    for (int i = 0; killed && i < 200; i++) {
+        root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/net", 8, T_OREAD);
+        if (root < 0) break;
+        (void)t_close(root);
+        (void)t_torpor_wait(&pacer, 0u, 10000L);
+    }
+    t_putstr(killed && root < 0 ? "joey: test-net-away: netd was killed, and its name is gone\n"
+                                : "joey: test-net-away: FAILED\n");
 }
 
 // joey_daemon_registry_selftest -- #80. No daemon dies in a healthy boot, so
@@ -525,14 +635,16 @@ static size_t build_admin_elevate(unsigned char *pl,
     return o;
 }
 
-// build_recover_system — RECOVER payload, subject_kind=0 (system; verb 8; A-5c-c).
-//   subject_kind(1)=0 + phrase_len(2 LE) + phrase + new_pass_len(2 LE) + new_pass
+// build_recover_system — RECOVER's first step, subject_kind=0 (system; verb 8; A-5c-c).
+//   step(1)=1 + subject_kind(1)=0 + phrase_len(2 LE) + phrase + new_pass_len(2 LE) + new_pass
 // No user field (the subject is the fixed system identity), no token, no cap --
 // the console gate + the phrase + the rate limit are corvus's entire gate.
+#if defined(CORVUS_SYSTEM_RECOVERY_PHRASE)
 static size_t build_recover_system(unsigned char *pl,
                                    const unsigned char *phrase, size_t phrase_len,
                                    const char *new_pass, size_t new_pass_len) {
     size_t o = 0;
+    pl[o++] = 1; // the first of two steps: nothing is written yet
     pl[o++] = 0; // subject_kind = 0 (system / hostowner-c)
     pl[o++] = (unsigned char)(phrase_len & 0xff);
     pl[o++] = (unsigned char)(phrase_len >> 8);
@@ -542,6 +654,7 @@ static size_t build_recover_system(unsigned char *pl,
     for (size_t i = 0; i < new_pass_len; i++) pl[o++] = (unsigned char)new_pass[i];
     return o;
 }
+#endif
 
 // build_wrap — WRAP payload (verb 10).
 //   token(33) + dataset_len(1) + dataset + key_id(8) + dek_len(2) + dek
@@ -1684,7 +1797,8 @@ static int run_viv_bundle(const char *vargv, unsigned int vargv_len,
 
     long rd = -1, wr = -1;
     if (t_pipe(&rd, &wr) < 0) {
-        t_putstr("joey: "); t_putstr(what); t_putstr(" t_pipe FAILED\n");
+        const char *const line[] = { "joey: ", what, " t_pipe FAILED\n" };
+        joey_put_line(line, sizeof(line) / sizeof(line[0]));
         return -1;
     }
     // THREE fds, not the two the pouch smokes use. `viv` decides whether to
@@ -1721,13 +1835,14 @@ static int run_viv_bundle(const char *vargv, unsigned int vargv_len,
     };
     long pid = t_spawn_full_argv(&req);
     if (pid <= 0) {
-        t_putstr("joey: "); t_putstr(what);
-        t_putstr(" spawn /bin/viv FAILED\n");
+        const char *const line[] = { "joey: ", what, " spawn /bin/viv FAILED\n" };
+        joey_put_line(line, sizeof(line) / sizeof(line[0]));
         (void)t_close(rd); (void)t_close(wr);
         return -1;
     }
     if (t_close(wr) != 0) {
-        t_putstr("joey: "); t_putstr(what); t_putstr(" t_close(wr) FAILED\n");
+        const char *const line[] = { "joey: ", what, " t_close(wr) FAILED\n" };
+        joey_put_line(line, sizeof(line) / sizeof(line[0]));
         (void)t_close(rd);
         return -1;
     }
@@ -2497,7 +2612,9 @@ static int do_git_workflow_gate(void) {
 // any failure (which fails the boot -- the suite is a boot gate).
 static int do_native_coreutil_smoke(void) {
     static const char cs_name[] = "coreutil-smoke";
-    long cs_pid = t_spawn(cs_name, sizeof(cs_name) - 1);
+    // It posts one service, a file server that refuses what is written to it.
+    long cs_pid = t_spawn_with_perms(cs_name, sizeof(cs_name) - 1, NULL, 0, 0,
+                                     T_SPAWN_PERM_MAY_POST_SERVICE);
     if (cs_pid <= 0) {
         t_putstr("joey: t_spawn(\"coreutil-smoke\") FAILED\n");
         return -1;
@@ -2804,6 +2921,38 @@ out:
 }
 #endif /* THYLA_DEV_ACCOUNTS && !THYLA_BOOT_PROBES */
 
+#if THYLA_BOOT_PROBES
+// Start pouch-hello-poll's sleeper and return its pid once it has slept twice, with *asleep
+// set: it is then in one of its next sleeps. *rd is the reader of its bytes, which it needs
+// to its end; -1 when there is none.
+static long clock_sleeper_start(int *asleep, long *rd) {
+    static const char name[] = "/bin/pouch-hello-poll";
+    static const char argv[] = "pouch-hello-poll\0sleeper";
+    long wr = -1;
+    *rd = -1;
+    if (t_pipe(rd, &wr) < 0) return -1;
+    unsigned int fds[3] = { (unsigned int)wr, (unsigned int)wr, (unsigned int)wr };
+    struct t_sys_spawn_args req = {
+        .name_va       = (unsigned long)name,
+        .argv_data_va  = (unsigned long)argv,
+        .fd_list_va    = (unsigned long)fds,
+        .name_len      = sizeof(name) - 1,
+        .argv_data_len = sizeof(argv),
+        .argc          = 2,
+        .fd_count      = 3,
+    };
+    long pid = t_spawn_full_argv(&req);
+    (void)t_close(wr);
+    // Bounded, so that a program that says nothing fails the boot instead of holding it.
+    struct pollfd pfd = { .fd = (int)*rd, .events = POLLIN, .revents = 0 };
+    int told = 0;
+    char z;
+    while (pid > 0 && told < 2 && t_poll(&pfd, 1, 20000) == 1 && t_read(*rd, &z, 1) == 1) told++;
+    *asleep = told == 2;
+    return pid;
+}
+#endif /* THYLA_BOOT_PROBES (the clock's sleeper) */
+
 // A-1.7: corvus bringup -- spawn /sbin/corvus handing it `storage_dup_fd`
 // (a R|W-no-TRANSFER storage-root capability) at fd 0, then drive the
 // verb-protocol E2E over /srv/corvus. Moved out of main + called
@@ -3013,6 +3162,9 @@ static int do_corvus_bringup(long storage_dup_fd) {
     // (project the saved wall time forward by the elapsed monotonic so the wall
     // clock stays coherent for the rest of bringup). RAM-only -- nothing persists,
     // so it is safe to run every boot, incl. cross-reboot / smp-multiboot.
+    // The restoring is a step BACK of 1000 seconds, and a Pouch program sleeps
+    // 50 ms at a time across it: a sleep is an interval, whatever the wall clock
+    // does, so the program is soon over.
     {
         struct t_timespec mono0, real0;
         if (t_clock_gettime(T_CLOCK_MONOTONIC, &mono0) == 0 &&
@@ -3021,11 +3173,25 @@ static int do_corvus_bringup(long storage_dup_fd) {
             long src = t_clock_settime(T_CLOCK_REALTIME, &step);
             struct t_timespec after;
             (void)t_clock_gettime(T_CLOCK_REALTIME, &after);
+            int asleep = 0;
+            long asleep_rd = -1;
+            long sleeper = clock_sleeper_start(&asleep, &asleep_rd);
             struct t_timespec mono1;
             (void)t_clock_gettime(T_CLOCK_MONOTONIC, &mono1);
-            struct t_timespec restore = { real0.tv_sec + (mono1.tv_sec - mono0.tv_sec),
-                                          real0.tv_nsec };
-            (void)t_clock_settime(T_CLOCK_REALTIME, &restore);
+            long gone = (mono1.tv_sec - mono0.tv_sec) * 1000000000L
+                      + (mono1.tv_nsec - mono0.tv_nsec) + real0.tv_nsec;
+            struct t_timespec restore = { real0.tv_sec + gone / 1000000000L,
+                                          gone % 1000000000L };
+            long back = t_clock_settime(T_CLOCK_REALTIME, &restore);
+            int slept = -1;
+            long reaped = sleeper > 0 ? reap_bounded(sleeper, &slept, 20) : -1;
+            if (asleep_rd >= 0) (void)t_close(asleep_rd);
+            if (reaped > 0 && slept == 0 && asleep && back == 0) {
+                t_putstr("joey: a Pouch program's sleep is no longer for a clock set back OK\n");
+            } else {
+                t_putstr("joey: a Pouch program's sleep across a clock set back FAILED\n");
+                return 1;
+            }
             if (src == 0 && after.tv_sec >= step.tv_sec &&
                 after.tv_sec < step.tv_sec + 5) {
                 t_putstr("joey: net-7a SYS_CLOCK_SETTIME round-trip OK\n");
@@ -3037,7 +3203,7 @@ static int do_corvus_bringup(long storage_dup_fd) {
     }
 
     // === A-5c-c: live RECOVER(system) === The OWED item: prove
-    // handle_recover_system runs LIVE end-to-end (wire dispatch + console gate +
+    // that a recovery of the system runs LIVE end-to-end (wire dispatch + console gate +
     // seed-derived phrase opens the baked system-recovery-wrap + the re-wrap
     // persists). joey is console-attached here (the EXTRA gate RECOVER(system)
     // requires over RECOVER(user), the same gate ADMIN_ELEVATE just passed).
@@ -3076,6 +3242,31 @@ static int do_corvus_bringup(long storage_dup_fd) {
                 return 1;
             }
         }
+        // Somebody else who has the phrase begins too: nothing is saved yet, so it still opens. The
+        // first commit retires it, the other's is refused, and so is one of what was committed before.
+        long other = connect_corvus();
+        if (other < 0 || corvus_exchange(other, 8, tx, pl, rx, sizeof(rx), &st, &rlen) != 0 || st != 0) {
+            t_putstr("joey: RECOVER(system) the phrase did not open twice before a commit\n");
+            return 1;
+        }
+        static const unsigned char commit[1] = {2};
+        const long by[3] = {conn_fd, other, conn_fd};
+        static const unsigned char want[3] = {0, 1, 3};   // OK, BadAuth, NotFound
+        for (size_t i = 0; i < sizeof(want); i++) {
+            if (corvus_exchange(by[i], 8, commit, sizeof(commit), rx, sizeof(rx), &st, &rlen) != 0) {
+                t_putstr("joey: RECOVER(system) commit transport FAILED\n");
+                return 1;
+            }
+            if (st != want[i] || rlen != 0) {
+                t_putstr("joey: RECOVER(system) commit ");
+                t_putstr(itoa_dec((long)i, buf, sizeof(buf)));
+                t_putstr(" (want OK, BadAuth, NotFound) got status=");
+                t_putstr(itoa_dec(st, buf, sizeof(buf)));
+                t_putstr("\n");
+                return 1;
+            }
+        }
+        (void)t_close(other);
         t_putstr("joey: RECOVER(system) ok (live; system passphrase reset from recovery phrase; fresh phrase rolled)\n");
     } else {
         t_putstr("joey: RECOVER(system) E2E skipped (persistent pool; baked wrap already rolled)\n");
@@ -3791,13 +3982,9 @@ static int do_corvus_bringup(long storage_dup_fd) {
 // provisioned + unlocked" confirm the resolved identity + the DEK path.
 // Returns 0 / -1.
 // login_e2e_run -- one full seeded login cycle for (user, pass). Called for
-// michael AND -- since #30 -- cora, IN THAT ORDER: michael's leg leaves a
-// tombstoned /srv/home-michael in the shared boot registry, so cora's leg is
-// a FRESH service name posted AFTER the boot's permanent posts + tombstones
-// have accumulated -- the exact shape that silently broke when the registry
-// hit SRV_MAX_SERVICES (a fresh /srv/home-<user> found no free slot -> bind
-// EACCES -> an unprovisionable home for every user but michael, invisible to
-// a michael-only gate). A registry-capacity regression now fails the BOOT.
+// michael and then for cora: when all sessions shared one registry, a second
+// user's home once found no place in it, and a gate with michael alone did not
+// see that. Each session has a registry of its own now, with its home in it.
 static int login_e2e_run(const char *user, size_t ulen,
                          const char *pass, size_t plen) {
     long cr_rd = -1, cr_wr = -1;
@@ -3950,6 +4137,98 @@ static int registry_probe_finish(struct registry_login_probe *p) {
     p->pid = -1;
     return rc > 0 && status == 0 ? 0 : -1;
 }
+// Users' memory, side by side (SHARED-MEMORY-ACCOUNTING 20). What `capacity-probe` says of the
+// account that a session is on, in KiB.
+struct session_memory { long account, taken, left; };
+static void reap_adopted_orphans(void);
+#define SESSION_SLACK_KIB 8192L     // what a session at rest may take or give back meanwhile
+#define MACHINE_SLACK_KIB 32768L    // and the whole machine, whose file cache is in the same pool
+// Runs `command` in the session, and reads the line that starts with `says` and three numbers.
+static int session_memory(struct registry_login_probe *p, const char *command, const char *says,
+                          struct session_memory *m) {
+    size_t len = 0, matched = 0;
+    long numbers[3] = {0, 0, 0};
+    int at = -1, digits = 0;        // the number that is being read, and how many digits it has
+    while (command[len]) len++;
+    if (registry_probe_send(p, command, len) < 0) return -1;
+    for (int turns = 0; turns < 120; turns++) {
+        struct pollfd pf = {.fd = (int)p->output, .events = POLLIN, .revents = 0};
+        long n = t_poll(&pf, 1, 500);
+        if (n < 0) return -1;
+        if (!n) continue;
+        unsigned char buf[256];
+        long got = t_read(p->output, buf, sizeof(buf));
+        if (got <= 0) return -1;
+        for (long j = 0; j < got; j++) {
+            unsigned char c = buf[j];
+            if (says[matched]) {
+                matched = c == (unsigned char)says[matched] ? matched + 1 : c == (unsigned char)says[0];
+                if (!says[matched]) at = 0;
+            } else if (c >= '0' && c <= '9' && digits < 16) {
+                numbers[at] = numbers[at] * 10 + (c - '0');
+                digits++;
+            } else if (digits) {
+                digits = 0;
+                if (++at < 3) { if (c == '\n') return -1; continue; }
+                m->account = numbers[0]; m->taken = numbers[1]; m->left = numbers[2];
+                return 0;
+            } else if (c == '\n') {
+                return -1;
+            }
+        }
+    }
+    return -1;
+}
+static int sessions_failed(const char *what, long got) {
+    char num[24];
+    t_putstr("joey: sessions beside each other FAILED: "); t_putstr(what);
+    t_putstr(", "); t_putstr(itoa_dec(got, num, sizeof(num))); t_putstr("\n");
+    return -1;
+}
+// `ps` holds michael, cora, susan and michael again, each logged in by /bin/login. Two of them take
+// memory and set as much aside. It is on their own accounts and on nobody else's, and cora's logout,
+// with a program that still holds it, gives it back.
+static int sessions_beside_each_other(struct registry_login_probe *ps) {
+    static const char ask[] = "capacity-probe session\r", session[] = "capacity-probe: session account=";
+    static const char hold[] = "capacity-probe: hold account=";
+    static const long takes[4] = {2 * 32 * 1024L, 2 * 64 * 1024L, 0, 0};
+    struct session_memory was[4], now[4], m;
+    for (int i = 0; i < 4; i++) {
+        if (session_memory(&ps[i], ask, session, &was[i])) return sessions_failed("no word from session", i);
+        // 1 is the root and 2 the system cache, which no session is on.
+        if (was[i].account <= 2) return sessions_failed("a session on a static account", was[i].account);
+        for (int j = 0; j < i; j++)
+            if (was[j].account == was[i].account) return sessions_failed("two sessions on account", was[i].account);
+    }
+    if (session_memory(&ps[1], "capacity-probe hold 64 &\r", hold, &m)) return sessions_failed("64 MiB not had by session", 1);
+    if (session_memory(&ps[0], "capacity-probe hold 32 &\r", hold, &m)) return sessions_failed("32 MiB not had by session", 0);
+    for (int i = 0; i < 4; i++) {
+        if (session_memory(&ps[i], ask, session, &now[i])) return sessions_failed("no word meanwhile from session", i);
+        if (now[i].account != was[i].account) return sessions_failed("another account than before", now[i].account);
+        long off = now[i].taken - was[i].taken - takes[i];
+        if (off < -SESSION_SLACK_KIB || off > SESSION_SLACK_KIB)
+            return sessions_failed(takes[i] ? "what a session took is not on its account, off by KiB"
+                                            : "a session at rest pays for another, KiB", off);
+    }
+    long gone = was[2].left - now[2].left;
+    if (gone < takes[0] + takes[1] - MACHINE_SLACK_KIB) return sessions_failed("the machine has not less, KiB", gone);
+    if (registry_probe_finish(&ps[1])) return sessions_failed("the logout of session", 1);
+    // The program that held it ends with the session, and its memory goes when init waits for it, as
+    // wait_session does while a session runs. It can still be on its way.
+    for (int looks = 0;; looks++) {
+        reap_adopted_orphans();
+        if (session_memory(&ps[2], ask, session, &m)) return sessions_failed("no word after a logout from session", 2);
+        long back = m.left - now[2].left;
+        if (back >= takes[1] - MACHINE_SLACK_KIB) break;
+        if (looks == 100) return sessions_failed("a logout gave back KiB", back);
+    }
+    if (session_memory(&ps[0], ask, session, &m)) return sessions_failed("no word after a logout from session", 0);
+    long off = m.taken - now[0].taken;
+    if (off < -SESSION_SLACK_KIB || off > SESSION_SLACK_KIB)
+        return sessions_failed("another's logout changed an account by KiB", off);
+    t_putstr("joey: four sessions, four accounts; each pays for its own memory and a logout returns it\n");
+    return 0;
+}
 static int registry_login_overlap(void) {
     struct registry_login_probe ps[4];
     for (int i = 0; i < 4; i++) ps[i].pid = ps[i].input = ps[i].output = -1;
@@ -3963,6 +4242,7 @@ static int registry_login_overlap(void) {
     t_putstr("joey: D7 three distinct login sessions simultaneously ready\n");
     if (registry_probe_start(&ps[3], a, sizeof(a)-1)) goto done;
     t_putstr("joey: D7 second same-user session ready\n");
+    if (sessions_beside_each_other(ps)) goto done;
     if (registry_probe_finish(&ps[3])) goto done;
     // The surviving login must retain its home/DEK and ability to execute.
     static const char check[] = "echo d7-survived > /home/michael/d7-survived\rcat /home/michael/d7-survived | tr a-z A-Z\r";
@@ -4037,58 +4317,72 @@ static int do_login_e2e(void) {
     return 0;
 }
 
-// A-5c-c-2: do_recover_e2e -- prove the /sbin/login `!recover` UX drives a LIVE
-// RECOVER(user). Seeded NON-interactively (the harness cannot type at the
-// console), mirroring do_login_e2e: a creds pipe feeds login's fd 0 the recovery
-// dialogue "!recover\n<user>\n<phrase>\n<new-pass>\n<new-pass>\n". Uses michael with
-// new_pass = pass_michael (RESTORE), so the subsequent do_login_e2e still
-// authenticates with pass_michael against the re-wrapped hybrid.corvus -- which
-// independently proves the live re-wrap is a valid argon2 round-trip. RECOVER
-// also re-wraps the KEYPAIR (not the DEK), so michael's home DEK envelope stays
-// valid and do_login_e2e's DEK/home path is unaffected. Fresh-pool-gated via
-// g_recover_armed (michael's phrase is only knowable on the boot that freshly
-// enrolled him). Returns 0 on success/skip, -1 on failure.
-static int do_recover_e2e(void) {
-    if (!g_recover_armed) {
-        t_putstr("joey: login !recover E2E skipped (persistent pool; phrase not captured this boot)\n");
-        return 0;
-    }
-    const char pass_michael[] = "correct-horse-battery-staple-v1";
+static int ends_with(const unsigned char *said, size_t n, const char *tail, size_t tn) {
+    if (n < tn) return 0;
+    for (size_t i = 0; i < tn; i++)
+        if (said[n - tn + i] != (unsigned char)tail[i]) return 0;
+    return 1;
+}
 
-    long cr_rd = -1, cr_wr = -1;
-    if (t_pipe(&cr_rd, &cr_wr) < 0) {
-        t_putstr("joey: recover-e2e creds t_pipe FAILED\n");
+// Whether login asks for a word of the new phrase, by its number: "word  3: ".
+static int recover_asks_word(const unsigned char *said, size_t n) {
+    static const char ask[] = "word ";
+    return n >= 4 && ends_with(said, n, ": ", 2) && ends_with(said, n - 4, ask, sizeof(ask) - 1);
+}
+
+// Answer what login asks once it shows the new phrase: that it is written down, and two of its words
+// by their numbers. 3 in the table is "  3. word". 0: no question is at the end of `said`, or it is
+// answered.
+static int recover_answer(long to, const unsigned char *said, size_t n) {
+    static const char down[] = "written them down. ";
+    if (ends_with(said, n, down, sizeof(down) - 1)) return write_all(to, (const unsigned char *)"\n", 1);
+    if (!recover_asks_word(said, n)) return 0;
+    for (size_t i = 0; i + 5 < n; i++) {
+        if (said[i] != ' ' || said[i + 1] != said[n - 4] || said[i + 2] != said[n - 3] || said[i + 3] != '.')
+            continue;
+        size_t from = i + 5, len = 0;
+        while (from + len < n && said[from + len] >= 'a' && said[from + len] <= 'z') len++;
+        return write_all(to, &said[from], len) != 0 || write_all(to, (const unsigned char *)"\n", 1) != 0 ? -1 : 0;
+    }
+    return -1;
+}
+
+// A login that was told `!recover`. It has one pipe for a keyboard and one for a screen.
+struct recover_login {
+    long keys, screen, pid;
+    size_t n;
+    unsigned char said[4096];   // all that it shows: a few lines and the table, half of this
+};
+
+// Start one for michael, with the phrase that he has, and the passphrase that he has for the new one:
+// the login E2E then authenticates against the re-wrapped hybrid.corvus, which shows independently that
+// the wrap is a valid argon2 round trip. A recovery wraps the KEYPAIR anew and not the DEK, so the
+// envelope of his home stays valid. 0, or -1 and nothing is left open.
+static int recover_start(struct recover_login *l) {
+    static const char pass[] = "correct-horse-battery-staple-v1", to[] = "!recover\nmichael\n";
+    long keys = -1, screen = -1;
+    l->n = 0;
+    if (t_pipe(&keys, &l->keys) < 0) return -1;
+    if (t_pipe(&l->screen, &screen) < 0) {
+        (void)t_close(keys);
+        (void)t_close(l->keys);
         return -1;
     }
-    // Seed "!recover\nmichael\n<phrase>\n<pass_michael>\n<pass_michael>\n". The phrase is up to
-    // RECOVERY_PHRASE_MAX (215) bytes -> a 512 B buffer is ample.
-    {
-        unsigned char creds[512];
-        size_t o = 0;
-        const char sentinel[] = "!recover\nmichael\n";
-        for (size_t i = 0; i < sizeof(sentinel) - 1; i++) creds[o++] = (unsigned char)sentinel[i];
-        for (size_t i = 0; i < g_michael_phrase_len; i++) creds[o++] = g_michael_phrase[i];
+    unsigned char creds[512];   // a phrase has RECOVERY_PHRASE_MAX (215) bytes at most
+    size_t o = 0;
+    for (size_t i = 0; i < sizeof(to) - 1; i++) creds[o++] = (unsigned char)to[i];
+    for (size_t i = 0; i < g_michael_phrase_len; i++) creds[o++] = g_michael_phrase[i];
+    creds[o++] = (unsigned char)'\n';
+    for (int twice = 0; twice < 2; twice++) {
+        for (size_t i = 0; i < sizeof(pass) - 1; i++) creds[o++] = (unsigned char)pass[i];
         creds[o++] = (unsigned char)'\n';
-        for (int twice = 0; twice < 2; twice++) {
-            for (size_t i = 0; i < sizeof(pass_michael) - 1; i++) creds[o++] = (unsigned char)pass_michael[i];
-            creds[o++] = (unsigned char)'\n';
-        }
-        int wr = write_all(cr_wr, creds, o);
-        // creds held michael's recovery phrase; scrub before the buffer drops.
-        (void)t_explicit_bzero(creds, sizeof(creds));
-        if (wr != 0) {
-            t_putstr("joey: recover-e2e seed write FAILED\n");
-            (void)t_close(cr_rd);
-            (void)t_close(cr_wr);
-            return -1;
-        }
     }
-    (void)t_close(cr_wr);
+    int typed = write_all(l->keys, creds, o);
+    (void)t_explicit_bzero(creds, sizeof(creds));
 
     static const char login_argv[] = "login\0";
-    const char login_name[] = "/bin/login";  // #58: resolved via the post-pivot /bin bind
-    unsigned int login_fds[3] = { (unsigned int)cr_rd, (unsigned int)cr_rd,
-                                  (unsigned int)cr_rd };
+    static const char login_name[] = "/bin/login";  // #58: resolved via the post-pivot /bin bind
+    unsigned int login_fds[3] = { (unsigned int)keys, (unsigned int)screen, (unsigned int)screen };
     struct t_sys_spawn_args lreq = {
         .name_va       = (unsigned long)login_name,
         .argv_data_va  = (unsigned long)login_argv,
@@ -4101,21 +4395,86 @@ static int do_recover_e2e(void) {
         .ext_flags     = 0,
         .cap_mask      = LOGIN_CAPS,
     };
-    long lpid = t_spawn_full_argv(&lreq);
-    (void)t_close(cr_rd);
-    if (lpid <= 0) {
-        t_putstr("joey: recover-e2e t_spawn_full_argv FAILED\n");
-        return -1;
+    l->pid = typed == 0 ? t_spawn_full_argv(&lreq) : -1;
+    (void)t_close(keys);
+    (void)t_close(screen);
+    if (l->pid > 0) return 0;
+    (void)t_close(l->keys);
+    (void)t_close(l->screen);
+    return -1;
+}
+
+// Read what it shows and answer what it asks: until it shows no more, or with `first_word` until it asks
+// for one, which is left unanswered. -1: a question without an answer, or none came.
+static int recover_drive(struct recover_login *l, int first_word) {
+    if (!first_word && recover_answer(l->keys, l->said, l->n) != 0) return -1;
+    long got;
+    while (l->n < sizeof(l->said) && (got = t_read(l->screen, &l->said[l->n], sizeof(l->said) - l->n)) > 0) {
+        l->n += (size_t)got;
+        if (first_word && recover_asks_word(l->said, l->n)) return 0;
+        if (recover_answer(l->keys, l->said, l->n) != 0) return -1;
     }
-    int lst = -1;
-    long lreaped = t_wait_pid_for((int)lpid, 0, &lst);
+    return first_word ? -1 : 0;
+}
+
+// Its input ends, and with that it does. Whether it ended by itself with success or without (`ok`), and
+// showed this.
+static int recover_ended(struct recover_login *l, int ok, const char *shown) {
+    (void)t_close(l->keys);
+    long got;
+    while (l->n < sizeof(l->said) && (got = t_read(l->screen, &l->said[l->n], sizeof(l->said) - l->n)) > 0)
+        l->n += (size_t)got;
+    (void)t_close(l->screen);
+    int status = -1;
+    int reaped = t_wait_pid_for((int)l->pid, 0, &status) == l->pid;
+    size_t len = 0;
+    int seen = 0;
+    while (shown[len]) len++;
+    for (size_t to = len; to <= l->n && !seen; to++) seen = ends_with(l->said, to, shown, len);
+    (void)t_explicit_bzero(l->said, sizeof(l->said));
+    return reaped && (status == 0) == ok && seen;
+}
+
+// login's `!recover` drives a LIVE RECOVER(user), and saves the new phrase only for two of its words.
+// Three of them for michael, all with the phrase that he has: one whose input ends when a word is asked
+// for, which saves nothing, so the phrase opens the next two; and two at once, of which the first to give
+// its words is the one that counts. What went wrong, or NULL.
+static const char *recover_three(void) {
+    static struct recover_login cut, late, good;
+    if (recover_start(&cut) != 0) return "no login whose input ends";
+    int asked = recover_drive(&cut, 1) == 0;
+    if (!recover_ended(&cut, 0, "recovery aborted. Nothing was changed.") || !asked)
+        return "an input that ends does not end the recovery";
+    if (recover_start(&late) != 0) return "no second login";
+    asked = recover_drive(&late, 1) == 0;
+    int started = asked && recover_start(&good) == 0;
+    int answered = started && recover_drive(&good, 0) == 0;
+    int saved = started && recover_ended(&good, 1, "Passphrase reset.");
+    int typed = asked && recover_drive(&late, 0) == 0;
+    int refused = recover_ended(&late, 0, "has been used elsewhere.");
+    if (!asked) return "the phrase does not open after a recovery that saved nothing";
+    if (!answered) return "a question of login's has no answer";
+    if (!saved) return "login exit_status != 0";
+    return typed && refused ? NULL : "a second recovery with a phrase that is used up is not refused";
+}
+
+// Fresh-pool-gated via g_recover_armed (michael's phrase is only knowable on the boot that freshly
+// enrolled him). Returns 0 on success/skip, -1 on failure.
+static int do_recover_e2e(void) {
+    if (!g_recover_armed) {
+        t_putstr("joey: login !recover E2E skipped (persistent pool; phrase not captured this boot)\n");
+        return 0;
+    }
+    const char *wrong = recover_three();
     // The phrase is consumed; scrub the captured static (boot-secret hygiene),
     // regardless of outcome.
     (void)t_explicit_bzero(g_michael_phrase, sizeof(g_michael_phrase));
     g_michael_phrase_len = 0;
     g_recover_armed = 0;
-    if (lreaped != lpid || lst != 0) {
-        t_putstr("joey: login !recover E2E FAILED (login exit_status != 0)\n");
+    if (wrong) {
+        t_putstr("joey: login !recover E2E FAILED (");
+        t_putstr(wrong);
+        t_putstr(")\n");
         return -1;
     }
     t_putstr("joey: login !recover E2E OK (live RECOVER(user) via the login UX; michael passphrase reset+restored)\n");
@@ -4239,6 +4598,9 @@ static void wait_session(long lpid) {
 // R4-F2) so a degraded state cannot busy-spin init into CPU/Proc-table churn.
 // The "needs a sleep primitive" premise of the old deferral was wrong --
 // t_torpor_wait is already a pacer in this file (the stratumd retry).
+// Once the machine is closing (docs/POWER-DESIGN.md) no login is offered: the loop
+// ends and joey only reaps, the file server too.
+//
 // A system without an owner is given one first: /bin/founding runs in login's place for
 // as long as corvus's mark is there (docs/FIRST-START.md section 4).
 #define GETTY_RESPAWN_BACKOFF_US 250000L /* 250 ms -> respawns bounded to ~4/sec */
@@ -4257,11 +4619,18 @@ static enum owner owner_of_the_system(long *err) {
     return OWNER_MISSING;
 }
 
+// Tell the person at the console. t_putstr is the log, and a screen need not show that.
+static void tell(long console, const char *what) {
+    unsigned long n = 0;
+    while (what[n]) n++;
+    (void)t_write(console, what, n);
+}
+
 // What joey says at the `looks`th look in a row that had no answer. A file server that failed to
 // save answers EIO to everybody from then on. Another error can be joey's own, for want of memory
 // or a descriptor, and pass: nobody is told to cut the power for that. Returns whether the person
 // has been told to switch the machine off.
-static int say_unreadable(long err, int looks, int told) {
+static int say_unreadable(long console, long err, int looks, int told) {
     if (looks == 1) {
         char line[96] = "\njoey: cannot tell whether this system has an owner; it is tried again. Error ";
         unsigned long n = (unsigned long)-err;
@@ -4274,8 +4643,40 @@ static int say_unreadable(long err, int looks, int told) {
         t_putstr(line);
     }
     if (told || (err != -5 /* -T_E_IO */ && looks < GETTY_LOOKS)) return told;
-    t_putstr("joey: the disk does not answer, so nobody can log in. Switch the machine off and start it again.\n");
+    tell(console, "\nThe disk does not answer, so nobody can log in. Switch the machine off and start it again.\n");
     return 1;
+}
+
+// Whether /ctl/power, open at `fd`, says that a shutdown has begun: it is readable to
+// poll from then on, and not before. A read would tell it only once for each open.
+static int machine_is_closing(long fd) {
+    struct pollfd pfd = { .fd = (int)fd, .events = POLLIN, .revents = 0 };
+    return fd >= 0 && t_poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN) != 0;
+}
+
+// A console renderer says what it can draw (/dev/beacon) right after it has opened its stream.
+// What was written to the console before that is on the serial line alone, so a prompt that came
+// first would be missing on the screen. It need not have a picture yet: the stream keeps 8 KiB.
+#define RENDERER_LOOKS    250     /* 5 s in all */
+#define RENDERER_PACE_US  20000L
+static int g_has_renderer;
+static int renderer_is_there(void) {
+    char line[32];  // "beacon none", or cells, or rich
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/beacon", 11, T_OREAD);
+    if (fd < 0) return 0;
+    long n = t_read(fd, line, sizeof(line));
+    (void)t_close(fd);
+    return n > 7 && line[7] != 'n';
+}
+static void wait_for_the_renderer(void) {
+    unsigned int pacer = 0;  // nobody wakes it
+    for (int looks = 0; g_has_renderer && !renderer_is_there(); looks++) {
+        if (looks == RENDERER_LOOKS) {
+            t_putstr("joey: the console renderer has not opened its stream; the login does not wait for it\n");
+            return;
+        }
+        (void)t_torpor_wait(&pacer, 0, RENDERER_PACE_US);
+    }
 }
 
 // session_getty_loop -- the getty. `cfd` is the /dev/cons handle (fd 0/1/2);
@@ -4298,13 +4699,22 @@ static void session_getty_loop(long cfd, long consctl_fd) {
     unsigned int fds[4] = { (unsigned int)cfd, (unsigned int)cfd, (unsigned int)cfd,
                             (unsigned int)consctl_fd };
     unsigned int getty_pacer = 0; /* never-woken pacer word for the backoff */
+    // Held open: a path is not walked again while the file server is stopping.
+    long power_fd = t_open(T_WALK_OPEN_FROM_ROOT, "/ctl/power", 10, T_OREAD);
+    if (power_fd < 0) t_putstr("joey: /ctl/power does not open; logins are offered during a shutdown\n");
     int looks = 0, told = 0;
     for (;;) {
         reap_adopted_orphans();
+        if (machine_is_closing(power_fd)) {
+            t_putstr("joey: the machine is shutting down; no login is offered\n");
+            break;
+        }
         long err = 0;
         enum owner owner = owner_of_the_system(&err);
         if (owner == OWNER_UNREADABLE) {
-            told = say_unreadable(err, ++looks, told);
+            // A shutdown that began meanwhile stops the file server too.
+            if (machine_is_closing(power_fd)) continue;
+            told = say_unreadable(cfd, err, ++looks, told);
             (void)t_torpor_wait(&getty_pacer, 0, GETTY_UNREADABLE_US);
             continue;
         }
@@ -4334,7 +4744,10 @@ static void session_getty_loop(long cfd, long consctl_fd) {
         }
         long lpid = t_spawn_full_argv(&req);
         if (lpid <= 0) {
-            if (founding) t_putstr("joey: the system has no owner and /bin/founding does not start\n");
+            if (machine_is_closing(power_fd)) continue;
+            t_putstr(founding ? "joey: the system has no owner and /bin/founding does not start\n"
+                              : "joey: /bin/login does not start\n");
+            tell(cfd, "\nNobody can log in: a program of the system does not start. The system's log says more.\n");
             break;
         }
         // On logout, loop -> sweep orphans -> fresh login on the SAME cfd.
@@ -4347,7 +4760,7 @@ static void session_getty_loop(long cfd, long consctl_fd) {
     }
     for (;;) {
         int st = 0;
-        // Fallback (login unspawnable): blocking wait-any IS the orphan
+        // No login is offered (unspawnable, or closing): blocking wait-any IS the orphan
         // reaper here; never exit. With live children (stratumd/corvus) it
         // blocks; adopted zombies wake it (the kernel posts an adopted-
         // zombie wakeup to init's child_done).
@@ -4380,6 +4793,32 @@ static void session_getty_loop(long cfd, long consctl_fd) {
 // Add a new probe helper INSIDE this region. -Werror=unused-function on the
 // joey target is the tripwire if you forget: the lean build then refuses,
 // rather than warning into a log nobody reads.
+
+// A tool that a person starts too writes to its standard output and error. Here both are the
+// console, so the boot log has what it says. Its exit status, or -1 when it did not start.
+static int console_tool(const char *path, const char *argv, unsigned long argv_len,
+                        unsigned argc, unsigned long caps) {
+    long cfd = t_console_open();
+    if (cfd < 0) return -1;
+    unsigned int fds[3] = { (unsigned int)cfd, (unsigned int)cfd, (unsigned int)cfd };
+    unsigned int path_len = 0;
+    while (path[path_len]) path_len++;
+    struct t_sys_spawn_args req = {
+        .name_va       = (unsigned long)path,
+        .name_len      = path_len,
+        .argv_data_va  = (unsigned long)argv,
+        .argv_data_len = argv_len,
+        .argc          = argc,
+        .fd_list_va    = (unsigned long)fds,
+        .fd_count      = 3,
+        .cap_mask      = caps,
+    };
+    long pid = t_spawn_full_argv(&req);
+    (void)t_close(cfd);
+    if (pid <= 0) return -1;
+    int status = -1;
+    return t_wait_pid_for((int)pid, 0, &status) == pid ? status : -1;
+}
 
 // Go Stage 4c: per-step wall-clock (CLOCK_MONOTONIC ms) for the device-vs-host
 // build-time comparison. 0 on a clock failure -> the printed delta degrades to
@@ -4930,26 +5369,7 @@ static int gl_gate(void) {
 // devhw is `.seekable = false`, so this MUST be a sequential read -- a
 // positioned pread is rejected by the #37 ESPIPE gate.
 static int bootarg_has(const char *needle, long nlen) {
-    char buf[256];
-    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/hw/chosen/bootargs", 19, T_OREAD);
-    if (fd < 0) {
-        return 0;  // no bootargs property -> nothing opted out
-    }
-    long n = t_read(fd, buf, (long)sizeof(buf));
-    (void)t_close(fd);
-    if (n <= 0 || nlen <= 0) {
-        return 0;
-    }
-    for (long i = 0; i + nlen <= n; i++) {
-        long j = 0;
-        while (j < nlen && buf[i + j] == needle[j]) {
-            j++;
-        }
-        if (j == nlen) {
-            return 1;
-        }
-    }
-    return 0;
+    return bootarg_after(g_bootargs, sizeof(g_bootargs), needle, nlen) >= 0;
 }
 
 // Gated on /storm/Makefile: a normal (non-clade) boot skips silently.
@@ -5933,8 +6353,8 @@ static int probe_cl5_page_budget(void) {
     }
 
     // (b) A RAISE without SPAWN_PERM_MAY_RAISE_PAGE_BUDGET is REFUSED. joey's
-    //     own budget is the default -- since B-1a' the user pool (RAM minus the
-    //     TCB reserve), a machine figure, so it is READ from joey's own status
+    //     own budget is the default -- since B-1a' the user pool (what is free
+    //     before the first Proc less the TCB reserve), a machine figure, so it is READ from joey's own status
     //     rather than restated -- and asking for one page more is a raise.
     //     The default is also the hard maximum, so this refusal is decided at
     //     validation; the authority refusal proper (a narrowed parent asking
@@ -7000,12 +7420,15 @@ struct sd_drain {
     int           no_printer; // the printer did not spawn: the settle prints instead
 };
 
-static struct sd_drain sd_drain;
-static unsigned char sd_read_stack[16384] __attribute__((aligned(16)));
-static unsigned char sd_print_stack[16384] __attribute__((aligned(16)));
-// joey's main thread's: whether the drainer runs, and the fd its exit polls.
-static int sd_drain_up;
-static long sd_drain_fd = -1;
+// One for the pool's stratumd and one for the system disk's.
+static struct sd_daemon {
+    struct sd_drain drain;
+    unsigned char read_stack[16384] __attribute__((aligned(16)));
+    unsigned char print_stack[16384] __attribute__((aligned(16)));
+    // joey's main thread's: whether the drainer runs, and the fd its exit polls.
+    int up;
+    long fd;
+} sd_pool, sd_system;
 
 static long sd_console_sink(void *ctx, const char *buf, size_t len) {
     (void)ctx;
@@ -7233,7 +7656,345 @@ static int sd_drain_settle_on(struct sd_drain *d, long fd, int parks) {
 }
 
 static void sd_drain_settle(void) {
-    if (sd_drain_up) (void)sd_drain_settle_on(&sd_drain, sd_drain_fd, SD_SETTLE_PARKS);
+    if (sd_pool.up) (void)sd_drain_settle_on(&sd_pool.drain, sd_pool.fd, SD_SETTLE_PARKS);
+    if (sd_system.up) (void)sd_drain_settle_on(&sd_system.drain, sd_system.fd, SD_SETTLE_PARKS);
+}
+
+// Reads a stratumd's output, which goes to the boot log, until it says that it serves, or has ended (0).
+static int sd_await_ready(long rd) {
+    static const char ready_token[] = "bound and ready";
+    const long rtlen = (long)sizeof(ready_token) - 1;
+    unsigned char carry[sizeof(ready_token)];   // last (rtlen-1) bytes across reads
+    long carry_len = 0;
+    int  sd_ready = 0;                           // freestanding joey: no <stdbool.h>
+    for (;;) {
+        unsigned char rd_buf[256];
+        long n = t_read(rd, rd_buf, sizeof(rd_buf));
+        if (n <= 0) break;                              // EOF == stratumd died
+        (void)t_puts((const char *)rd_buf, (size_t)n);  // surface to the boot log
+        // Search (carried tail ++ this chunk) so the token is found even
+        // when it straddles a read boundary.
+        unsigned char scan[256 + sizeof(ready_token)];
+        long sl = 0;
+        for (long k = 0; k < carry_len; k++) scan[sl++] = carry[k];
+        for (long k = 0; k < n; k++)         scan[sl++] = rd_buf[k];
+        for (long i = 0; !sd_ready && i + rtlen <= sl; i++) {
+            long j = 0;
+            while (j < rtlen && scan[i + j] == (unsigned char)ready_token[j]) j++;
+            if (j == rtlen) sd_ready = 1;
+        }
+        if (sd_ready) break;
+        carry_len = (sl < rtlen - 1) ? sl : (rtlen - 1);
+        for (long k = 0; k < carry_len; k++) carry[k] = scan[sl - carry_len + k];
+    }
+    return sd_ready;
+}
+
+// Hands the pipe's read end to the two threads that empty it from here on.
+static void sd_drain_start(struct sd_daemon *d, long rd) {
+    d->drain.fd = rd;
+    d->drain.sink = sd_console_sink;
+    d->drain.sink_ctx = (void *)0;
+    d->drain.quiet_ms = SD_GAP_QUIET_MS;
+    long sd_read_tid = t_thread_spawn(
+        sd_reader_main,
+        (void *)(d->read_stack + sizeof(d->read_stack)),
+        (void *)&d->drain, (void *)0);
+    if (sd_read_tid < 0) {
+        // No drainer owns the fd; close it so post-startup
+        // stratumd writes fail fast (EPIPE) instead of
+        // blocking on a full never-read pipe -- the degraded
+        // mode is silenced diagnostics, never the FS wedge.
+        (void)t_close(rd);
+        t_putstr("joey: stratumd stderr drainer spawn FAILED "
+                 "(#370: daemon diagnostics silenced)\n");
+    } else {
+        d->fd = rd;
+        d->up = 1;
+        // Without the printer the reader still drains, so stratumd
+        // never blocks; its output stays in the ring or is counted,
+        // and reaches the console only if the boot ends while joey
+        // still owns the console (the settle prints it then).
+        long sd_print_tid = t_thread_spawn(
+            sd_printer_main,
+            (void *)(d->print_stack + sizeof(d->print_stack)),
+            (void *)&d->drain, (void *)0);
+        if (sd_print_tid < 0) {
+            __atomic_store_n(&d->drain.no_printer, 1, __ATOMIC_RELEASE);
+            t_putstr("joey: stratumd output printer spawn FAILED "
+                     "(#370: stratumd is drained; its output shows only "
+                     "if the boot ends here)\n");
+        } else {
+            t_putstr("joey: stratumd stderr drainer up (#370)\n");
+        }
+    }
+}
+
+// === The system's own disk (docs/SYSTEM-DISK-DESIGN.md) ===
+//
+// /goroot, /manual and most of /lib come from a disk that nobody writes to, with a stratumd of its own. The
+// pool stays the root. A directory of the system's that the pool has none of is mounted there whole. One that
+// both have is a union, the pool's first, and what both have below it is one again: a union is of one level,
+// so the pool's /lib/halcyon would hide the system's.
+//
+// What is to be mounted is found out before the first mount, on the two bare trees: a walk through the
+// namespace would cross into what is mounted already.
+#define SYSDISK_BINDS 64u    // directories that the pool shares with the system; a host owner makes them by hand
+#define SYSDISK_TOP   16u    // of these for the ones at the top, which the pool's below them cannot use up
+#define SYSDISK_DEPTH 8u
+#define SYSDISK_PATH  160u
+
+static struct {
+    struct { char path[SYSDISK_PATH]; unsigned short len; unsigned char whole; } bind[SYSDISK_BINDS];
+    unsigned int n;
+    unsigned char entries[SYSDISK_DEPTH][2048];   // one level's directory each, while the levels below are read
+} g_sysdisk;
+
+static const char sysdisk_version[] = "/bin/system-disk.version";
+static const char sysdisk_srv[]     = "/srv/system-fs";
+
+static int sysdisk_no(const char *what, const char *where) {
+    const char *const line[] = { "joey: the system's disk: ", what, where, " FAILED\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return -1;
+}
+
+// What the pool has in the way of the system's stays in front of it, and the start goes on: nobody could mend the pool
+// from inside otherwise.
+static int sysdisk_left(const char *what, const char *where) {
+    const char *const line[] = { "joey: the system's disk: ", what, where, ", so the system's is not seen there\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return 0;
+}
+static int sysdisk_below(const char *what, const char *where) {
+    const char *const line[] = { "joey: the system's disk: ", what, where, ", so a directory in it hides the system's of that name\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return 0;
+}
+
+static int sysdisk_wanted(void) {
+    struct t_stat st;
+    return t_stat_path(sysdisk_version, sizeof(sysdisk_version) - 1, &st) == 0;
+}
+
+// The arguments of a stratumd for the disk in `slot`, or with -1 for the one in the highest slot that has a disk:
+// the first two, and then `tail`, which starts with the NUL behind them. Returns their length.
+#define SD_ARGV_HEAD 48u
+static unsigned long sd_argv(char *out, long slot, const char *tail, unsigned long tail_len) {
+    static const char head[] = "stratumd\0/dev/virtio-blk";
+    char digits[24];
+    unsigned long n = 0;
+    for (unsigned long i = 0; i < sizeof(head) - 1; i++) out[n++] = head[i];
+    if (slot >= 0) {
+        out[n++] = '/';
+        for (const char *d = itoa_dec(slot, digits, sizeof(digits)); *d; d++) out[n++] = *d;
+    }
+    for (unsigned long i = 0; i < tail_len; i++) out[n++] = tail[i];
+    return n;
+}
+
+// The slot of the pool's disk, or -1 for a search from the highest one down. Where the system has a disk too, the
+// search could end there, when the pool is missing, and take it from its own server: so there it is -2 without the word.
+static long pool_slot(void) {
+    static const char word[] = "thylacine.pool-disk=";
+    long slot = bootarg_number(word, sizeof(word) - 1, 1024);
+    if (slot >= 0 || !sysdisk_wanted()) return slot;
+    (void)sysdisk_no("beside it the pool needs a slot, and the command line does not say one: ", word);
+    return -2;
+}
+
+// Starts its stratumd. 1 with the read end of its output, 0 for an image whose files are all in the pool, -1 when
+// the image wants the disk and cannot have it.
+static int sysdisk_start(long *rd) {
+    if (!sysdisk_wanted()) return 0;
+    static const char word[] = "thylacine.system-disk=";
+    long slot = bootarg_number(word, sizeof(word) - 1, 1024);
+    if (slot < 0) return sysdisk_no("this image has one, and the command line does not say its slot: ", word);
+
+    static const char name[] = "stratumd";
+    static const char tail[] = "\0--listen\0/srv/system-fs\0--keyfile\0/bin/system-disk.key\0--read-only\0--fs-workers\0" "4\0";
+    char argv[SD_ARGV_HEAD + sizeof(tail)];
+    unsigned long n = sd_argv(argv, slot, tail, sizeof(tail) - 1);
+
+    long wr = -1;
+    if (t_pipe(rd, &wr) < 0) return sysdisk_no("no pipe for its server", "");
+    unsigned int fds[3] = { (unsigned int)wr, (unsigned int)wr, (unsigned int)wr };
+    struct joey_service_record rec = { .a = {
+        .name_va       = (unsigned long)name,
+        .argv_data_va  = (unsigned long)argv,
+        .fd_list_va    = (unsigned long)fds,
+        .name_len      = sizeof(name) - 1,
+        .argv_data_len = (unsigned int)n,
+        .argc          = 9,
+        .fd_count      = 3,
+        .perm_flags    = (unsigned int)T_SPAWN_PERM_MAY_POST_SERVICE,
+        .ext_flags     = T_SPAWN_EXT_ACCOUNT,
+        .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ,
+    }, .acct = { .account_h = (unsigned int)g_services_account, .incarnation = g_services_incarnation } };
+    long pid = g_services_account < 0 ? -1 : t_spawn_full_argv(&rec.a);
+    (void)t_close(wr);
+    if (pid <= 0) { (void)t_close(*rd); return sysdisk_no("its server does not start", ""); }
+    joey_daemon_record(pid, "stratumd-system");
+    return 1;
+}
+
+// Its root, once its server says that it serves.
+static long sysdisk_attach(long rd) {
+    if (!sd_await_ready(rd)) { (void)t_close(rd); return sysdisk_no("its server ended before it served", ""); }
+    sd_drain_start(&sd_system, rd);
+    long srv = t_open(T_WALK_OPEN_FROM_ROOT, sysdisk_srv, sizeof(sysdisk_srv) - 1, T_ORDWR);
+    if (srv < 0) return sysdisk_no("nothing answers at ", sysdisk_srv);
+    // LOOSE: nothing can change on a disk that takes no writes, so what was read once stays right.
+    long root = t_attach_9p_srv(srv, "", 0, 0, T_ATTACH_9P_LOOSE);
+    (void)t_close(srv);
+    return root < 0 ? sysdisk_no("no root at ", sysdisk_srv) : root;
+}
+
+// Reads a small file whole: its length, or -1, also when it does not fit.
+static long sysdisk_text(long at, const char *path, unsigned long len, char *buf, long cap) {
+    long fd = t_open(at, path, len, T_OREAD), n = 0, got = 0;
+    if (fd < 0) return -1;
+    while (n < cap && (got = t_read(fd, buf + n, (size_t)(cap - n))) > 0) n += got;
+    (void)t_close(fd);
+    return got < 0 || n == cap ? -1 : n;
+}
+
+// Whether it is the disk that this kernel's files were made with. Both texts have the bake's own number in them.
+static int sysdisk_is_ours(long root) {
+    char ours[256], its[256];
+    long n = sysdisk_text(T_WALK_OPEN_FROM_ROOT, sysdisk_version, sizeof(sysdisk_version) - 1, ours, sizeof(ours));
+    long m = sysdisk_text(root, "thylacine-version", 17, its, sizeof(its));
+    if (n <= 0 || m <= 0) return sysdisk_no("it does not say what it is", "");
+    int same = n == m;
+    for (long i = 0; same && i < n; i++) same = ours[i] == its[i];
+    return same ? 0 : sysdisk_no("it is of another build than this kernel's files", "");
+}
+
+// A directory below `at`, to walk on from: -1 for none of that name (or for something else than a directory, a link
+// too), -2 when that cannot be told, -3 when `at` lets nobody like joey look for a name in it.
+static long sysdisk_dir(long at, const char *name, unsigned long len) {
+    struct t_stat st;
+    long fd = t_open(at, name, len, T_OPATH | T_ONOFOLLOW);
+    if (fd == -2) return -1;   // -T_E_NOENT; a link is not followed, and has a handle like a file
+    if (fd < 0) return fd == -13 /* -T_E_ACCES */ ? -3 : -2;
+    int known = t_fstat(fd, &st) == 0;
+    if (known && (st.qid_type & 0x80u)) return fd;
+    (void)t_close(fd);
+    return known ? -1 : -2;
+}
+
+// 1 when there is no room for it. `depth` is 1 for a directory at the top.
+static int sysdisk_note(const char *path, unsigned long len, int whole, unsigned int depth) {
+    if (g_sysdisk.n >= (depth == 1 ? SYSDISK_BINDS : SYSDISK_BINDS - SYSDISK_TOP)) return 1;
+    unsigned int i = g_sysdisk.n++;
+    for (unsigned long k = 0; k <= len; k++) g_sysdisk.bind[i].path[k] = path[k];
+    g_sysdisk.bind[i].len = (unsigned short)len;
+    g_sysdisk.bind[i].whole = (unsigned char)whole;
+    return 0;
+}
+
+static const char sysdisk_many[] = "the pool shares too many directories, at ";
+
+// The two behind each other, where nobody can say what the pool's has below it.
+static int sysdisk_blind(const char *what, const char *path, unsigned long len, unsigned int depth) {
+    return sysdisk_note(path, len, 0, depth) == 0 ? sysdisk_below(what, path) : sysdisk_left(sysdisk_many, path);
+}
+
+static int sysdisk_plan(long sys, long pool, char *path, unsigned long len, unsigned int depth);
+
+// One name of the pool's below a directory that both have, or of the system's at the top (depth 0). What the system has
+// no directory for is the pool's own business, whatever it is. 1 when the names after it would say no more.
+static int sysdisk_name(long sys, long pool, char *path, unsigned long len, unsigned int depth,
+                        const char *name, unsigned long el) {
+    long s = sysdisk_dir(sys, name, el), p = -1;
+    if (s == -1) return 0;
+    if (s < 0) return sysdisk_no("a directory of its own cannot be read, in ", path);
+    int rc = 0;
+    if (len + 2 + el > SYSDISK_PATH) { rc = sysdisk_left("a path of the pool's is too long, in ", path); goto out; }
+    unsigned long to = len;
+    path[to++] = '/';
+    for (unsigned long k = 0; k < el; k++) path[to++] = name[k];
+    path[to] = 0;
+    p = sysdisk_dir(pool, name, el);
+    if (p >= 0) rc = sysdisk_plan(s, p, path, to, depth + 1);
+    else if (p == -3 && depth != 0) {   // whoever it keeps out finds the system's there, and nobody else does
+        path[len] = 0;
+        (void)sysdisk_below("the pool's own cannot be looked into: ", path);
+        rc = 1;
+    } else if (p < -1) rc = sysdisk_left("the pool's own cannot be read: ", path);
+    else if (depth != 0) rc = sysdisk_left("the pool has something else at ", path);
+    else {   // the pool has none: a place for it, unless something else has the name
+        long made = t_walk_create(pool, name, el, T_OREAD, T_WALK_CREATE_DMDIR | 0755u);
+        if (made >= 0) {
+            (void)t_close(made);
+            if (sysdisk_note(path, to, 1, 1) != 0) rc = sysdisk_no("it has too many directories at its top, at ", path);
+        } else if (made == -17 /* -T_E_EXIST */) rc = sysdisk_left("the pool has something else at ", path);
+        else rc = sysdisk_left("the pool takes no directory ", path);
+    }
+    path[len] = 0;
+out:
+    if (p >= 0) (void)t_close(p);
+    (void)t_close(s);
+    return rc;
+}
+
+// The directory `path` that both trees have, then each below it that both have, parents first. An empty one of the
+// pool's says nothing, and the system's is mounted whole there: joey makes such places itself. The top is no mount, and
+// goes by the system's entries, since the pool may have none of them; below, the pool's are looked at, which are few.
+// One of the pool's that does not say what is in it still goes in front of the system's, whose files are found by name
+// all the same; a list of the two is the first one's to refuse. -1 is a disk of the system's that cannot be read.
+static int sysdisk_plan(long sys, long pool, char *path, unsigned long len, unsigned int depth) {
+    static const char unlisted[] = "the pool's own cannot be listed: ";
+    if (depth == SYSDISK_DEPTH) return sysdisk_blind("the pool shares directories too deep down, at ", path, len, depth);
+    unsigned char *db = g_sysdisk.entries[depth];
+    long list = t_open(depth ? pool : sys, ".", 1, T_OREAD), dn = 0;
+    if (list < 0) return depth ? sysdisk_blind(unlisted, path, len, depth) : sysdisk_no("its top cannot be read", "");
+    int rc = 0, any = depth == 0;
+    while (rc == 0 && (dn = t_readdir(list, db, sizeof(g_sysdisk.entries[depth]))) > 0) {
+        for (long off = 0, el; rc == 0 && off + 24 <= dn; off += 24 + el) {
+            el = (long)db[off + 22] | ((long)db[off + 23] << 8);
+            const char *name = (const char *)db + off + 24;
+            if (off + 24 + el > dn) break;
+            if ((el == 1 && name[0] == '.') || (el == 2 && name[0] == '.' && name[1] == '.')) continue;
+            if (!any) {
+                any = 1;
+                if (sysdisk_note(path, len, 0, depth) != 0) { (void)t_close(list); return sysdisk_left(sysdisk_many, path); }
+            }
+            rc = sysdisk_name(sys, pool, path, len, depth, name, (unsigned long)el);
+        }
+    }
+    (void)t_close(list);
+    if (rc != 0) return rc < 0 ? rc : 0;
+    if (dn < 0 && depth == 0) return sysdisk_no("its top cannot be read", "");
+    if (dn < 0) return any ? sysdisk_below(unlisted, path) : sysdisk_blind(unlisted, path, len, depth);
+    if (any) return 0;
+    return sysdisk_note(path, len, 1, depth) == 0 ? 0 : sysdisk_left(sysdisk_many, path);
+}
+
+// Before the pivot, on the two bare trees.
+static int sysdisk_look(long sys, long pool) {
+    static char path[SYSDISK_PATH];
+    path[0] = 0;
+    return sysdisk_is_ours(sys) != 0 ? -1 : sysdisk_plan(sys, pool, path, 0, 0);
+}
+
+// After it. The initrd's lib/ goes in front of what is at /lib then, so this comes before that.
+static int sysdisk_bind(long sys) {
+    unsigned int whole = 0;
+    for (unsigned int i = 0; i < g_sysdisk.n; i++) {
+        const char *path = g_sysdisk.bind[i].path;
+        long src = t_open(sys, path + 1, g_sysdisk.bind[i].len - 1u, T_OPATH);
+        long rc = src < 0 ? src : t_mount(path, g_sysdisk.bind[i].len, src, g_sysdisk.bind[i].whole ? T_MREPL : T_MAFTER);
+        if (src >= 0) (void)t_close(src);
+        if (rc != 0) return sysdisk_no("no mount at ", path);
+        whole += g_sysdisk.bind[i].whole;
+    }
+    char a[24], b[24];
+    const char *const line[] = { "joey: the system's disk is in the tree: ", itoa_dec((long)whole, a, sizeof(a)),
+                                 " directories whole, ", itoa_dec((long)(g_sysdisk.n - whole), b, sizeof(b)),
+                                 " behind the pool's own OK\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return 0;
 }
 
 #if THYLA_BOOT_PROBES
@@ -8922,10 +9683,11 @@ static int joey_main(void) {
     // exclude it. A hardware broker is not a test.
     //
     // What IS a test is the fixture half of the bind database -- menagerie-probe
-    // (the 5c grant proof, which binds a pl061 QEMU-virt really provides) and
+    // (the 5c grant proof, which binds a node QEMU-virt really provides) and
     // crash-probe (the 5e-2 restart loop). Those stay opt-in: only a probes
     // build passes --with-fixtures, so a shipped box binds real hardware only.
-    int compositor_kept = 0;   // warden is resident, keeping one
+    int compositor_kept = 0;   // warden is resident and keeps one
+    int netd_kept = 0;         // or netd
     {
         static const char wd_name[] = "warden";
 #if THYLA_BOOT_PROBES
@@ -8945,12 +9707,14 @@ static int joey_main(void) {
         // whose manifest declares `caps = ["csprng"]` (tapestryd, which mints
         // the one-shot placement claims). I-2: a child holds at most its
         // parent's caps, so the warden must hold the bit to pass it down.
+        // CAP_POWER and CAP_TCB_DIAL likewise, for power-key alone
+        // (docs/POWER-DESIGN.md section 2).
         // COMPOSITOR-SUPERVISION.md section 3: a warden that started the
-        // compositor stays to keep it, so joey waits for its readiness line --
-        // the handshake the warden uses with its own drivers -- and records it
-        // among the daemons it never waits for. Its fd 1 is that pipe; 0 and 2
-        // are /dev/null. A warden with no compositor exits after binding with
-        // no line, and joey reaps it as before.
+        // compositor or a driver it restarts stays to keep it, so joey waits for
+        // its readiness line -- the handshake the warden uses with its own
+        // drivers -- and records it among the daemons it never waits for. Its
+        // fd 1 is that pipe; 0 and 2 are /dev/null. A warden with nothing to
+        // keep exits after binding with no line, and joey reaps it.
         long wd_rd = -1, wd_wr = -1;
         long wd_null = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/null", 9, T_ORDWR);
         if (wd_null < 0 || t_pipe(&wd_rd, &wd_wr) < 0) {
@@ -8967,7 +9731,7 @@ static int joey_main(void) {
             .argc          = wd_argc,
             .fd_list_va    = (unsigned long)wd_fds,
             .fd_count      = 3,
-            .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ,
+            .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ | T_CAP_POWER | T_CAP_TCB_DIAL,
             .perm_flags    = T_SPAWN_PERM_MAY_POST_SERVICE | T_SPAWN_PERM_SEAT_MANAGER,
             .ext_flags     = T_SPAWN_EXT_ACCOUNT,
         }, .acct = { .account_h = (unsigned int)g_services_account,
@@ -8985,7 +9749,7 @@ static int joey_main(void) {
         // The drivers it binds outlive it and are born under what it was born under.
         if (joey_service_is_on_its_account(wd_pid) != 0) return 1;
 #endif
-        int wd_ready = joey_read_ready_line(wd_rd);
+        int wd_ready = joey_read_ready_line(wd_rd, &netd_kept);
         (void)t_close(wd_rd);
         if (wd_ready < 0) {
             t_putstr("joey: /warden FAILED (its readiness pipe carried no READY line)\n");
@@ -8994,10 +9758,11 @@ static int joey_main(void) {
         int wd_status = -1;
         long wd_reaped = wd_ready > 0 ? wd_pid : t_wait_pid_for((int)wd_pid, 0, &wd_status);
         if (wd_ready > 0) {
-            compositor_kept = 1;
+            compositor_kept = wd_ready == 1;
             joey_daemon_record(wd_pid, "warden");   // #80
             wd_status = 0;
-            t_putstr("joey: warden resident (keeps the compositor)\n");
+            t_putstr(compositor_kept ? "joey: warden resident (keeps the compositor)\n"
+                                     : "joey: warden resident (keeps no compositor)\n");
         }
         if (wd_reaped != wd_pid || wd_status != 0) {
             // Structural only: the warden returns 1 when it could not SPAWN a
@@ -9374,11 +10139,10 @@ static int joey_main(void) {
     //
     // The real end-to-end integration: spawn stratumd with argv pointing at
     // the pre-generated pool fixture, CAP_HW_CREATE granted from joey, and
-    // SPAWN_PERM_MAY_POST_SERVICE for bind() onto /srv/stratum-fs. stratumd
-    // claims the virtio-mmio bank via bdev_thylacine.c (Stratum-side arm on
-    // the thylacine-pouch-arm branch), finds the second virtio-blk-device
-    // (the pool backing; QEMU virt slot 31 — HIGH-to-LOW scan picks the
-    // pool first), reads pool.img's superblock via the bdev I/O ops,
+    // SPAWN_PERM_MAY_POST_SERVICE for bind() onto /srv/stratum-fs. stratumd's
+    // driver (Stratum's bdev_thylacine.c) claims the page of the virtio-mmio
+    // bank that the pool's slot is in: the slot that the command line names,
+    // or the highest with a disk. It reads pool.img's superblock,
     // mounts the FS, accepts the system.key wrap-keyfile from the initrd
     // file /bin/system.key (FHS-shaped /etc/stratum/ is a v1.x lift), and
     // binds /srv/stratum-fs.
@@ -9404,12 +10168,8 @@ static int joey_main(void) {
     // parent-exit child cleanup. 16c retires the stub demo and pivots
     // joey to use stratumd's real FS.
     {
-        // argv = { "stratumd", "/dev/virtio-blk", "--listen",
-        //          "/srv/stratum-fs", "--keyfile", "/bin/system.key" }.
-        // The flat buffer concatenates with explicit NUL terminators;
-        // the trailing C-implicit NUL is excluded via the sizeof - 1.
-        // bdev_thylacine.c ignores the path argument (slot determined by
-        // virtio-mmio scan), so "/dev/virtio-blk" is purely informational.
+        // argv = { "stratumd", "/dev/virtio-blk/<slot>", "--listen",
+        //          "/srv/stratum-fs", "--keyfile", "/bin/system.key", ... }.
         // A-5b (#827): beyond the FS listen, the coordinator also (a) serves
         // the /ctl control surface (--ctl-listen /srv/stratum-ctl) that login
         // drives for the per-user DEK lifecycle (provision/install/evict-dek);
@@ -9433,10 +10193,8 @@ static int joey_main(void) {
         // its own serial serve path -- the pool applies to FS
         // connections only.
         static const char sd_name[] = "stratumd";
-        static const char sd_argv_data[] =
-            "stratumd\0"
-            "/dev/virtio-blk\0"
-            "--listen\0"
+        static const char sd_tail[] =
+            "\0--listen\0"
             "/srv/stratum-fs\0"
             "--keyfile\0"
             "/bin/system.key\0"
@@ -9448,17 +10206,16 @@ static int joey_main(void) {
             "4294967294\0"
             "--fs-workers\0"
             "4\0";
-        // 14 strings: "stratumd"(9) + "/dev/virtio-blk"(16) + "--listen"(9) +
-        // "/srv/stratum-fs"(16) + "--keyfile"(10) + "/bin/system.key"(16) +
-        // "--ctl-listen"(13) + "/srv/stratum-ctl"(17) + "--corvus-socket"(16) +
-        // "/srv/corvus/ctl"(16) + "--system-uid"(13) + "4294967294"(11) +
-        // "--fs-workers"(13) + "4"(2) = 177.
+        long sd_slot = pool_slot();
+        if (sd_slot == -2) return 1;
+        char sd_argv_data[SD_ARGV_HEAD + sizeof(sd_tail)];
+        unsigned long sd_argv_len = sd_argv(sd_argv_data, sd_slot, sd_tail, sizeof(sd_tail) - 1);
         struct joey_service_record sd_rec = { .a = {
             .name_va       = (unsigned long)sd_name,
             .argv_data_va  = (unsigned long)sd_argv_data,
             .fd_list_va    = 0,
             .name_len      = sizeof(sd_name) - 1,
-            .argv_data_len = sizeof(sd_argv_data) - 1,
+            .argv_data_len = (unsigned int)sd_argv_len,
             .argc          = 14,
             .fd_count      = 0,
             .perm_flags    = (unsigned int)T_SPAWN_PERM_MAY_POST_SERVICE,
@@ -9513,6 +10270,11 @@ static int joey_main(void) {
             return 1;
         }
 
+        // The system's own disk has a stratumd too. Both open their disks at the same time.
+        long sys_rd = -1;
+        int sys_want = sysdisk_start(&sys_rd);
+        if (sys_want < 0) return 1;
+
         // Retry t_srv_connect with a bounded busy-wait between attempts,
         // so stratumd has time to libsodium-init + bdev_thylacine MMIO
         // claim + pool mount + pthread spawn + listen + bind.
@@ -9558,31 +10320,7 @@ static int joey_main(void) {
         // pipe, so stratumd never stalls on a full buffer. The harness 180 s
         // boot timeout is the only outer backstop, for a stratumd that hangs
         // ALIVE without ever signaling (a stratumd bug, not a host-speed race).
-        static const char ready_token[] = "bound and ready";
-        const long rtlen = (long)sizeof(ready_token) - 1;
-        unsigned char carry[sizeof(ready_token)];   // last (rtlen-1) bytes across reads
-        long carry_len = 0;
-        int  sd_ready = 0;                           // freestanding joey: no <stdbool.h>
-        for (;;) {
-            unsigned char rd_buf[256];
-            long n = t_read(sd_rd, rd_buf, sizeof(rd_buf));
-            if (n <= 0) break;                              // EOF == stratumd died
-            (void)t_puts((const char *)rd_buf, (size_t)n);  // surface to the boot log
-            // Search (carried tail ++ this chunk) so the token is found even
-            // when it straddles a read boundary.
-            unsigned char scan[256 + sizeof(ready_token)];
-            long sl = 0;
-            for (long k = 0; k < carry_len; k++) scan[sl++] = carry[k];
-            for (long k = 0; k < n; k++)         scan[sl++] = rd_buf[k];
-            for (long i = 0; !sd_ready && i + rtlen <= sl; i++) {
-                long j = 0;
-                while (j < rtlen && scan[i + j] == (unsigned char)ready_token[j]) j++;
-                if (j == rtlen) sd_ready = 1;
-            }
-            if (sd_ready) break;
-            carry_len = (sl < rtlen - 1) ? sl : (rtlen - 1);
-            for (long k = 0; k < carry_len; k++) carry[k] = scan[sl - carry_len + k];
-        }
+        int sd_ready = sd_await_ready(sd_rd);
         if (sd_ready) {
             sd_srv_fd = t_open(T_WALK_OPEN_FROM_ROOT, srv_path,
                                sizeof(srv_path) - 1, T_ORDWR);
@@ -9596,42 +10334,7 @@ static int joey_main(void) {
                 // sd_drain_settle). The reader is the half that keeps stratumd
                 // from ever blocking on its output, so it goes first. Spawn
                 // failure is non-fatal.
-                sd_drain.fd = sd_rd;
-                sd_drain.sink = sd_console_sink;
-                sd_drain.sink_ctx = (void *)0;
-                sd_drain.quiet_ms = SD_GAP_QUIET_MS;
-                long sd_read_tid = t_thread_spawn(
-                    sd_reader_main,
-                    (void *)(sd_read_stack + sizeof(sd_read_stack)),
-                    (void *)&sd_drain, (void *)0);
-                if (sd_read_tid < 0) {
-                    // No drainer owns the fd; close it so post-startup
-                    // stratumd writes fail fast (EPIPE) instead of
-                    // blocking on a full never-read pipe -- the degraded
-                    // mode is silenced diagnostics, never the FS wedge.
-                    (void)t_close(sd_rd);
-                    t_putstr("joey: stratumd stderr drainer spawn FAILED "
-                             "(#370: daemon diagnostics silenced)\n");
-                } else {
-                    sd_drain_fd = sd_rd;
-                    sd_drain_up = 1;
-                    // Without the printer the reader still drains, so stratumd
-                    // never blocks; its output stays in the ring or is counted,
-                    // and reaches the console only if the boot ends while joey
-                    // still owns the console (the settle prints it then).
-                    long sd_print_tid = t_thread_spawn(
-                        sd_printer_main,
-                        (void *)(sd_print_stack + sizeof(sd_print_stack)),
-                        (void *)&sd_drain, (void *)0);
-                    if (sd_print_tid < 0) {
-                        __atomic_store_n(&sd_drain.no_printer, 1, __ATOMIC_RELEASE);
-                        t_putstr("joey: stratumd output printer spawn FAILED "
-                                 "(#370: stratumd is drained; its output shows only "
-                                 "if the boot ends here)\n");
-                    } else {
-                        t_putstr("joey: stratumd stderr drainer up (#370)\n");
-                    }
-                }
+                sd_drain_start(&sd_pool, sd_rd);
             }
         }
 
@@ -9701,6 +10404,8 @@ static int joey_main(void) {
             t_putstr("joey: stratumd-boot t_attach_9p_srv OK; attach_fd=");
             t_putstr(itoa_dec(sd_attach_fd, buf, sizeof(buf)));
             t_putstr("\n");
+            long sys_root = sys_want ? sysdisk_attach(sys_rd) : -1;
+            if (sys_want && (sys_root < 0 || sysdisk_look(sys_root, sd_attach_fd) != 0)) return 1;
             // The kernel 9P client now owns the SrvConn; userspace can
             // release its client handle. (The adapter takes its own
             // srvconn_ref; SrvConn lives until both refs drop.)
@@ -9893,6 +10598,11 @@ static int joey_main(void) {
                 }
             }
             (void)t_close(bin_src_h);
+
+            if (sys_want) {
+                if (sysdisk_bind(sys_root) != 0) return 1;
+                (void)t_close(sys_root);
+            }
 
             // B-1d (ARCH 6.5 "Dynamic loading"): /lib becomes a Plan 9 union,
             // the initrd's lib/ (libc.so, which every dynamic program names as
@@ -10843,7 +11553,10 @@ static int joey_main(void) {
             // network namespace. A missing /srv/net (netd gave up / no NIC) is
             // NON-FATAL: /net is simply absent, the box still boots.
             {
-                long net_root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/net", 8, T_OREAD);
+#if THYLA_BOOT_PROBES
+                joey_test_net_away();
+#endif
+                long net_root = joey_open_net(netd_kept);
                 if (net_root >= 0) {
                     long mk = t_walk_create(T_WALK_OPEN_FROM_ROOT, "net", 3, T_OREAD,
                                             T_WALK_CREATE_DMDIR | 0755u);
@@ -11378,20 +12091,32 @@ static int joey_main(void) {
                             t_putstr("joey: net-4c PROBE ipifc local FAILED\n");
                             return 1;
                         }
-                        // The 9P ctl-write path: a malformed verb is REJECTED
-                        // (a guaranteed no-op -- ipifc_ctl rejects the verb before
-                        // any mutation, so the live config is untouched). This
-                        // exercises the wire write -> netd h_write -> ipifc_ctl ->
-                        // Rlerror path without disturbing networking; a real
-                        // `add`/`remove` is proven by netd's in-guest E2E.
-                        long cf = t_open(T_WALK_OPEN_FROM_ROOT,
-                                         "/net/ipifc/0/ctl", 16, T_ORDWR);
-                        static const char bogus[] = "bogus-verb";
-                        long cw = (cf >= 0) ? t_write(cf, bogus, sizeof(bogus) - 1) : 0;
-                        if (cf >= 0) (void)t_close(cf);
-                        if (cf < 0 || cw >= 0) {
-                            t_putstr("joey: net-4c PROBE ipifc ctl reject FAILED\n");
-                            return 1;
+                        // The 9P ctl-write path, which is the system's alone (mode
+                        // 0644): a malformed verb is REJECTED, and so is an address
+                        // or a gateway that no machine can have, which once ended
+                        // netd. ipifc_ctl rejects each before any mutation, so the
+                        // live config is untouched; a real `add`/`remove` is proven
+                        // by netd's in-guest E2E.
+                        static const char *const refused[] = {
+                            "bogus-verb",
+                            "add 224.0.0.1 24",
+                            "add 255.255.255.255 24",
+                            "add 0.0.0.0 24",
+                            "add 10.0.2.15 0",
+                            "add 10.0.2.15 24 239.1.1.1",
+                            "add 10.0.2.15 24 0.0.0.0",
+                        };
+                        for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+                            long cf = t_open(T_WALK_OPEN_FROM_ROOT,
+                                             "/net/ipifc/0/ctl", 16, T_ORDWR);
+                            size_t cn = 0;
+                            while (refused[i][cn]) cn++;
+                            long cw = (cf >= 0) ? t_write(cf, refused[i], cn) : 0;
+                            if (cf >= 0) (void)t_close(cf);
+                            if (cf < 0 || cw >= 0) {
+                                t_putstr("joey: net-4c PROBE ipifc ctl reject FAILED\n");
+                                return 1;
+                            }
                         }
                         t_putstr("joey: net-4c PROBE OK (ipifc status addr=10.0.2.15 "
                                  "dhcp gw=10.0.2.2; ndb ip=10.0.2.15 dns; local addr; "
@@ -11494,23 +12219,15 @@ static int joey_main(void) {
                     // Spawn /bin/netperf (native, no args -> the boot probe): a
                     // SHORT fixed run of M1 (per-op RTT) / M2 (loopback bulk
                     // throughput) / M3 (TCP connect latency) over netd's resident
-                    // loopback (net-8a). It prints its measured numbers via the
-                    // console-direct t_putstr (no fd 1 -> bare t_spawn, no caps),
-                    // captured in the boot log -- the TCG vs HVF boot logs give
-                    // the free TCG-vs-HVF profiler contrast (NET-PERF section 3).
+                    // loopback (net-8a). It prints its measured numbers to the
+                    // console joey gives it, captured in the boot log -- the TCG vs
+                    // HVF boot logs give the free profiler contrast (NET-PERF
+                    // section 3).
                     // It gates the boot on success (all three metrics ran),
                     // proving the measurement path is sound, NOT a perf threshold
                     // (the numbers are data, not an assertion).
                     {
-                        const char np_name[] = "/bin/netperf";
-                        long np_pid = t_spawn(np_name, sizeof(np_name) - 1);
-                        if (np_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"netperf\") FAILED\n");
-                            return 1;
-                        }
-                        int np_status = -1;
-                        long np_reaped = t_wait_pid_for((int)np_pid, 0, &np_status);
-                        if (np_reaped != np_pid || np_status != 0) {
+                        if (console_tool("/bin/netperf", NULL, 0, 0, 0) != 0) {
                             t_putstr("joey: NET-PERF NP-1 netperf FAILED\n");
                             return 1;
                         }
@@ -11527,20 +12244,12 @@ static int joey_main(void) {
                     // slipped through was a 2.4x boot slowdown the SMP gate (0
                     // corruption) could not see. It runs post-pivot (so /ctl is
                     // reachable for the wc-delta) and prints its measured numbers
-                    // via console-direct t_putstr (captured in the boot log; the
+                    // to the console joey gives it (captured in the boot log; the
                     // ci-smp-gate greps them). Gated on a CLEAN RUN (status 0 = no
                     // worker hang / spawn fail), NOT a perf threshold -- the numbers
                     // are data, never an assertion (no-flake discipline).
                     {
-                        const char cb_name[] = "/bin/cpubench";
-                        long cb_pid = t_spawn(cb_name, sizeof(cb_name) - 1);
-                        if (cb_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"cpubench\") FAILED\n");
-                            return 1;
-                        }
-                        int cb_status = -1;
-                        long cb_reaped = t_wait_pid_for((int)cb_pid, 0, &cb_status);
-                        if (cb_reaped != cb_pid || cb_status != 0) {
+                        if (console_tool("/bin/cpubench", NULL, 0, 0, 0) != 0) {
                             t_putstr("joey: TI-4e cpubench PROBE FAILED\n");
                             return 1;
                         }
@@ -11563,15 +12272,7 @@ static int joey_main(void) {
                     // threshold -- data, never an assertion (the modes fail-soft
                     // internally, e.g. ENOSPC -> a FAIL line, still exit 0).
                     {
-                        const char fb_name[] = "/bin/fsbench";
-                        long fb_pid = t_spawn(fb_name, sizeof(fb_name) - 1);
-                        if (fb_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"fsbench\") FAILED\n");
-                            return 1;
-                        }
-                        int fb_status = -1;
-                        long fb_reaped = t_wait_pid_for((int)fb_pid, 0, &fb_status);
-                        if (fb_reaped != fb_pid || fb_status != 0) {
+                        if (console_tool("/bin/fsbench", NULL, 0, 0, 0) != 0) {
                             t_putstr("joey: fsbench PROBE FAILED\n");
                             return 1;
                         }
@@ -11586,20 +12287,10 @@ static int joey_main(void) {
                     // net-8c-2 two-Thread pattern) + M5 (a crypto micro-bench over
                     // the RustCrypto primitives TLS pays for). It links the tls
                     // crate, so the handshake needs the kernel CSPRNG -> spawn WITH
-                    // CAP_CSPRNG_READ (like net-echo). Console-direct t_putstr;
-                    // gates the boot on a successful run (data, not a threshold).
+                    // CAP_CSPRNG_READ (like net-echo). It writes to the console joey
+                    // gives it; gates the boot on a successful run (data, not a threshold).
                     {
-                        const char tp_name[] = "/bin/tlsperf";
-                        long tp_pid = t_spawn_with_caps(tp_name,
-                                                        sizeof(tp_name) - 1,
-                                                        T_CAP_CSPRNG_READ);
-                        if (tp_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"tlsperf\") FAILED\n");
-                            return 1;
-                        }
-                        int tp_status = -1;
-                        long tp_reaped = t_wait_pid_for((int)tp_pid, 0, &tp_status);
-                        if (tp_reaped != tp_pid || tp_status != 0) {
+                        if (console_tool("/bin/tlsperf", NULL, 0, 0, T_CAP_CSPRNG_READ) != 0) {
                             t_putstr("joey: NET-PERF NP-2 tlsperf FAILED\n");
                             return 1;
                         }
@@ -11617,30 +12308,9 @@ static int joey_main(void) {
                     // host server, the guestfwd inert/absent -- it SKIPs fast and
                     // exits 0. M6 is profiling data, never a boot gate.
                     {
-                        static const char np3_argv[] =
-                            "netperf\0" "nic\0" "10.0.2.100\0" "7820\0";
-                        const char np3_name[] = "/bin/netperf";
-                        struct t_sys_spawn_args np3_req = {
-                            .name_va       = (unsigned long)np3_name,
-                            .argv_data_va  = (unsigned long)np3_argv,
-                            .fd_list_va    = 0,
-                            .name_len      = sizeof(np3_name) - 1,
-                            .argv_data_len = sizeof(np3_argv) - 1,
-                            .argc          = 4,
-                            .fd_count      = 0,
-                            .perm_flags    = 0,
-                            .ext_flags     = 0,
-                            .cap_mask      = 0,
-                        };
-                        long np3_pid = t_spawn_full_argv(&np3_req);
-                        if (np3_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"netperf nic\") FAILED\n");
-                            return 1;
-                        }
-                        int np3_status = -1;
-                        long np3_reaped =
-                            t_wait_pid_for((int)np3_pid, 0, &np3_status);
-                        if (np3_reaped != np3_pid || np3_status != 0) {
+                        // In pieces: a digit right behind \0 would belong to the escape.
+                        static const char nic_argv[] = "netperf\0" "nic\0" "10.0.2.100\0" "7820";
+                        if (console_tool("/bin/netperf", nic_argv, sizeof(nic_argv), 4u, 0) != 0) {
                             t_putstr("joey: NET-PERF NP-3 netperf-nic FAILED\n");
                             return 1;
                         }
@@ -11658,15 +12328,7 @@ static int joey_main(void) {
                     // slirp, NOT a boot gate (its in-guest round-trip over a
                     // loopback responder is owed to net-8).
                     {
-                        const char sn_name[] = "/bin/sntp";
-                        long sn_pid = t_spawn(sn_name, sizeof(sn_name) - 1);
-                        if (sn_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"sntp\") FAILED\n");
-                            return 1;
-                        }
-                        int sn_status = -1;
-                        long sn_reaped = t_wait_pid_for((int)sn_pid, 0, &sn_status);
-                        if (sn_reaped != sn_pid || sn_status != 0) {
+                        if (console_tool("/bin/sntp", NULL, 0, 0, 0) != 0) {
                             t_putstr("joey: net-7a-2 PROBE sntp selftest FAILED\n");
                             return 1;
                         }
@@ -11677,8 +12339,8 @@ static int joey_main(void) {
                     // === net-7b: observability -- netstat walk + /net/summary ===
                     // netstat writes its table to fd 1 (io::stdout -- the real
                     // shell-tool path, like ipconfig), which a bare t_spawn'd
-                    // probe does NOT have (sntp/net-echo print via the console-
-                    // direct t_putstr, so they need no fd 1; netstat does). So
+                    // probe does NOT have (net-echo prints via the console-
+                    // direct t_putstr, so it needs no fd 1; netstat does). So
                     // spawn it via pouch_smoke_one -- a pipe wired as the child's
                     // fd 0 + fd 1, reaped, drained to the boot log, with exit 0 +
                     // a marker asserted. A clean exit proves the readdir walk over
@@ -11838,8 +12500,8 @@ static int joey_main(void) {
                     // blob cap were proven at build time). The TlsStream
                     // transport + a full handshake over /net (loopback E2E) +
                     // the https fetch tool are net-7c-2. tls-smoke prints via
-                    // the console-direct t_putstr (no fd 1 -- like net-echo/
-                    // sntp), but a TLS client legitimately needs the kernel
+                    // the console-direct t_putstr (no fd 1 -- like
+                    // net-echo), but a TLS client legitimately needs the kernel
                     // CSPRNG (the client random + the ECDHE ephemeral key
                     // share), so it is spawned WITH CAP_CSPRNG_READ -- the real
                     // design requirement for any native TLS tool (the spawning
@@ -11879,20 +12541,8 @@ static int joey_main(void) {
                         // The live `https <host>` fetch (TlsStream over /net) is
                         // shell-runnable + best-effort; its deterministic
                         // in-guest E2E (a netd loopback) is owed to net-8.
-                        const char https_name[] = "/bin/https";
-                        long https_pid = t_spawn_with_caps(
-                            https_name, sizeof(https_name) - 1,
-                            T_CAP_CSPRNG_READ);
-                        if (https_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"https\") FAILED\n");
-                            return 1;
-                        }
-                        int https_status = -1;
-                        long https_reaped =
-                            t_wait_pid_for((int)https_pid, 0, &https_status);
-                        if (https_reaped != https_pid || https_status != 0) {
-                            t_putstr("joey: net-7c-2 PROBE https selftest "
-                                     "FAILED\n");
+                        if (console_tool("/bin/https", NULL, 0, 0, T_CAP_CSPRNG_READ) != 0) {
+                            t_putstr("joey: net-7c-2 PROBE https selftest FAILED\n");
                             return 1;
                         }
                         t_putstr("joey: net-7c-2 PROBE OK (https baked CA "
@@ -12239,15 +12889,7 @@ static int joey_main(void) {
             // boot UART; joey gates only on status 0 (the Loom batches must reap
             // correctly). Runs post-pivot (dev9p live), loaded from the ramfs.
             {
-                const char lb_name[] = "/bin/loom-bench";  // #58: post-pivot /bin bind
-                long lb_pid = t_spawn(lb_name, sizeof(lb_name) - 1);
-                if (lb_pid <= 0) {
-                    t_putstr("joey: t_spawn(\"loom-bench\") FAILED\n");
-                    return 1;
-                }
-                int lb_status = -1;
-                long lb_reaped = t_wait_pid_for((int)lb_pid, 0, &lb_status);
-                if (lb_reaped != lb_pid || lb_status != 0) {
+                if (console_tool("/bin/loom-bench", NULL, 0, 0, 0) != 0) {
                     t_putstr("joey: /loom-bench orchestration FAILED\n");
                     return 1;
                 }
@@ -14279,6 +14921,7 @@ static int joey_main(void) {
                     return 1;
                 }
                 joey_daemon_record(aur_pid, rlabel);   // #80
+                g_has_renderer = 1;
 #if THYLA_BOOT_PROBES
                 if (joey_services_are_on_their_account() != 0) return 1;
 #endif
@@ -14705,6 +15348,7 @@ static int joey_main(void) {
             t_putstr("joey: t_console_open FAILED -- persisting without a login console\n");
         for (;;) { int st = 0; (void)t_wait_pid(&st); }
     }
+    wait_for_the_renderer();
     session_getty_loop(console_fd, consctl_fd);
     return 1;   // unreachable -- session_getty_loop never returns
 }

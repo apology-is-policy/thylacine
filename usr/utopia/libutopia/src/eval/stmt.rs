@@ -79,8 +79,9 @@
 //     followed by an immediate drop of the parent-side pipe end. The
 //     child gets a (functionally inert) pipe; native binaries write via
 //     their fd 1 and don't read fd 0.
-// stdin stays Piped-drop for an ordinary foreground external -- it does not
-// read the console; the shell's wait loop owns fd 0. The ONE exception
+// The input has a rule of its own, `passes_input`: under job control and in a script
+// a command gets the shell's; on the console it gets one that has ended -- it does not
+// read the console; the shell's wait loop owns fd 0. The ONE exception there
 // (LS-7 / Kaua T-4) is a full-screen TUI child (`console::is_raw_command`,
 // e.g. nora): `exec_external_raw` hands it fd 0/1/2 via Inherit + flips the
 // console to RAW for its lifetime + restores on exit -- see `exec_external_raw`.
@@ -146,7 +147,7 @@ use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::handle::Rights;
 use libthyla_rs::io::Read as IoRead;
 use libthyla_rs::mycelium::Memory;
-use libthyla_rs::process::{pipe, Stdio};
+use libthyla_rs::process::{pipe, Child, Stdio};
 use libthyla_rs::notes::{send, Note, NoteClass, NoteTarget};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::{
@@ -471,7 +472,7 @@ fn resolve_redirects(env: &Env, redirects: &[Redirect]) -> Result<ResolvedStdio,
                     render_heredoc_body(env, body, r.span).map_err(RedirError::Eval)?;
                 let f = heredoc_file(&rendered).map_err(|e| {
                     let mut s = String::new();
-                    let _ = write!(&mut s, "no room for the text after <<: {:?}", e);
+                    let _ = write!(&mut s, "no room for the text after <<: {}", e);
                     RedirError::Runtime(s)
                 })?;
                 out.stdin = Some(Stdio::File(f));
@@ -502,9 +503,9 @@ fn redir_target_path(env: &Env, r: &Redirect) -> Result<String, RedirError> {
 
 /// `<op> <path>: open failed: <Error>` -- the `$errstr` for a failed
 /// redirect-target open.
-fn redir_open_err(op: &str, path: &str, e: impl core::fmt::Debug) -> String {
+fn redir_open_err(op: &str, path: &str, e: impl core::fmt::Display) -> String {
     let mut s = String::new();
-    let _ = write!(&mut s, "{} {}: open failed: {:?}", op, path, e);
+    let _ = write!(&mut s, "{} {}: open failed: {}", op, path, e);
     s
 }
 
@@ -548,14 +549,41 @@ fn heredoc_file(body: &str) -> libthyla_rs::err::Result<File> {
 /// fd-less boot-check / test harness has no 0/1/2 to inherit, so Inherit
 /// would fail the spawn). The `drop(child.std*.take())` epilogues stay
 /// correct under Inherit -- `resolve_stdio(Inherit)` keeps no parent end,
-/// so the take() yields None and the drop is a no-op. stdin keeps
-/// Piped-drop either way at LS-2 (interactive child stdin is LS-5/LS-8).
+/// so the take() yields None and the drop is a no-op. For the input see `in_stdio`.
 fn out_stdio(inherit: bool) -> Stdio {
     if inherit {
         Stdio::Inherit
     } else {
         Stdio::Piped
     }
+}
+
+/// Where a command stands that names no input of its own; of a pipeline, its first element.
+#[derive(Clone, Copy)]
+enum Place {
+    Front,
+    /// Started with `&`.
+    Behind,
+    /// In a substitution.
+    Captured,
+}
+
+/// Whether such a command gets the shell's input. Under job control that is the terminal: a
+/// command in front has it, and one behind is stopped when it reads. The shell of a script has
+/// read its file whole, so its input is its commands', as in rc and sh; one behind would race
+/// them for it and gets none, also as there. Elsewhere the line editor reads fd 0, and a command
+/// would take what is typed next.
+fn passes_input(job_control: bool, script: bool, place: Place) -> bool {
+    match place {
+        Place::Front => job_control || script,
+        Place::Behind => job_control,
+        Place::Captured => script,
+    }
+}
+
+/// `Piped` is an input that has ended: every caller drops the parent's end at once.
+fn in_stdio(env: &Env, place: Place) -> Stdio {
+    out_stdio(passes_input(env.job_control.is_some(), env.script_input, place))
 }
 
 /// Resolve an external command name to a path for spawning (#58). The kernel
@@ -712,7 +740,7 @@ fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
 /// Spawn an external command with redirects applied. Non-redirected
 /// stdout/stderr inherit the console when the shell holds one
 /// (`env.stdio_inherit`, LS-2); otherwise the U-6c `Stdio::Piped` +
-/// immediate parent-side drop. Non-redirected stdin is always Piped-drop.
+/// immediate parent-side drop. A stdin that is not redirected is `in_stdio`'s.
 fn exec_external_redirected(
     env: &mut Env,
     argv: &[String],
@@ -741,9 +769,7 @@ fn exec_external_redirected(
             spawn_cmd.stdin(s);
         }
         None => {
-            // PTY-4b: an un-redirected foreground stdin under job control is
-            // the terminal (see exec_external); a redirect always wins.
-            spawn_cmd.stdin(if jc { Stdio::Inherit } else { Stdio::Piped });
+            spawn_cmd.stdin(in_stdio(env, Place::Front));
         }
     }
     match stdout {
@@ -766,6 +792,7 @@ fn exec_external_redirected(
             drop(child.stdin.take());
             drop(child.stdout.take());
             drop(child.stderr.take());
+            let lost = say_lost(env, &child);
             let pid = child.pid();
             let statuses = if let Some(group) = child.group() {
                 run_foreground_jc(env, &[pid], group.into(), render_argv_cmd(argv), false, None)
@@ -775,7 +802,7 @@ fn exec_external_redirected(
                 // exec_external for the by-pid / vanished-pid rationale).
                 wait_pids_interruptible(env, &[pid])
             };
-            env.status_set(statuses[0]);
+            env.status_set(if lost { statuses[0].max(1) } else { statuses[0] });
             Ok(StatementFlow::Normal)
         }
         Err(e) => {
@@ -883,6 +910,9 @@ enum PipelineSpawn {
         pids: Vec<i32>,
         argvs: Vec<Vec<String>>,
         spawn_err: Option<&'static str>,
+        /// By element: its file refused what it wrote last, and only the shell
+        /// heard it (`say_lost`).
+        lost: Vec<bool>,
         /// PTY-4b: the job's process group (0 when job control is inactive or
         /// nothing was spawned). Under jc every element is born in the first
         /// element's group -- foreground AND background (a background job must
@@ -986,7 +1016,7 @@ fn spawn_pipeline_elements(
             }
             Err(e) => {
                 let mut s = String::new();
-                let _ = write!(&mut s, "pipe() failed: {:?}", e);
+                let _ = write!(&mut s, "pipe() failed: {}", e);
                 env.emit_err(&not_run_line(&s));
                 env.errstr_set(s);
                 env.status_set(1);
@@ -1003,6 +1033,7 @@ fn spawn_pipeline_elements(
     // via the Vecs at fn return.
     let mut pids: Vec<i32> = Vec::with_capacity(n);
     let mut spawn_err: Option<&'static str> = None;
+    let mut lost: Vec<bool> = Vec::with_capacity(n);
     // PTY-4b: the job's process group under jc (0 until element 0 leads it).
     let mut pgid: u64 = 0;
     for i in 0..n {
@@ -1022,16 +1053,11 @@ fn spawn_pipeline_elements(
                     spawn_cmd.stdin(Stdio::File(f));
                 }
                 None => {
-                    // Element 0's outer stdin. PTY-4b: under job control it
-                    // is the terminal (the pts), for a background job too: one
-                    // that reads it there is stopped (`tty:ttin`) until `fg`,
-                    // and takes no key typed at the prompt. The console path
-                    // keeps the U-6c Piped-drop: nothing stops a reader there.
-                    if env.job_control.is_some() {
-                        spawn_cmd.stdin(Stdio::Inherit);
-                    } else {
-                        spawn_cmd.stdin(Stdio::Piped);
-                    }
+                    // Element 0's outer stdin. A background job that reads the
+                    // terminal is stopped (`tty:ttin`) until `fg`, and takes no
+                    // key typed at the prompt.
+                    let place = if foreground { Place::Front } else { Place::Behind };
+                    spawn_cmd.stdin(in_stdio(env, place));
                 }
             },
         }
@@ -1069,6 +1095,7 @@ fn spawn_pipeline_elements(
                 drop(child.stdin.take());
                 drop(child.stdout.take());
                 drop(child.stderr.take());
+                lost.push(say_lost(env, &child));
                 pgid = child.group().map_or(0, u64::from);
                 pids.push(child.pid());
             }
@@ -1084,6 +1111,7 @@ fn spawn_pipeline_elements(
         pids,
         argvs,
         spawn_err,
+        lost,
         pgid,
     })
 }
@@ -1091,14 +1119,15 @@ fn spawn_pipeline_elements(
 /// Foreground multi-element pipeline (U-6d-a): spawn all elements, reap each
 /// BY PID, aggregate pipefail (scripture 8.4).
 fn exec_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<StatementFlow> {
-    let (pids, argvs, spawn_err, pgid) = match spawn_pipeline_elements(env, p, true)? {
+    let (pids, argvs, spawn_err, lost, pgid) = match spawn_pipeline_elements(env, p, true)? {
         PipelineSpawn::Aborted => return Ok(StatementFlow::Normal),
         PipelineSpawn::Spawned {
             pids,
             argvs,
             spawn_err,
+            lost,
             pgid,
-        } => (pids, argvs, spawn_err, pgid),
+        } => (pids, argvs, spawn_err, lost, pgid),
     };
 
     // Reap each spawned element BY PID (U-7-pre `wait_pid_for`). A by-pid
@@ -1130,7 +1159,10 @@ fn exec_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<StatementFlow> {
     let pairs: Vec<(i32, bool)> = statuses
         .iter()
         .enumerate()
-        .map(|(i, &st)| (st, p.elements[i].tolerate_failure))
+        .map(|(i, &st)| {
+            let st = if lost[i] { st.max(1) } else { st };
+            (st, p.elements[i].tolerate_failure)
+        })
         .collect();
     env.status_set(aggregate_pipefail(&pairs));
     Ok(StatementFlow::Normal)
@@ -1149,6 +1181,7 @@ fn eval_background_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<Statement
             argvs,
             spawn_err,
             pgid,
+            ..
         } => (pids, argvs, spawn_err, pgid),
     };
 
@@ -1374,6 +1407,12 @@ fn invoke_function(
 // External command spawn (U-6c)
 // ---------------------------------------------------------------------
 
+/// Run `argv` as a typed command runs, but for the reading: its words are taken as they are,
+/// and its first names a program, never a function or a built-in. `$status` says how it ended.
+pub fn run_program(env: &mut Env, argv: &[String]) {
+    let _ = exec_external(env, argv, Span::point(0));
+}
+
 /// Spawn an external binary, wait for it, and reflect the result in
 /// `$status` + `$errstr`. The caller has already evaluated the Word
 /// list into argv; argv[0] is the binary name (a single component,
@@ -1447,13 +1486,9 @@ fn exec_external(
     // stdout/stderr inherit the console when the shell holds one
     // (env.stdio_inherit, LS-2) so output is visible; else the U-6c
     // Piped + immediate-drop convention (a fd-less harness has nothing
-    // to inherit). stdin: under job control (PTY-4b, a pts session) the
-    // foreground child reads the TERMINAL (Inherit) -- that is what makes
-    // it interactive and `^Z`-stoppable; on the console it stays
-    // Piped-drop at LS-2 (interactive child stdin needs a pts). See
-    // out_stdio + the module-level note.
+    // to inherit). See out_stdio, in_stdio + the module-level note.
     let jc = env.job_control.is_some();
-    spawn_cmd.stdin(if jc { Stdio::Inherit } else { Stdio::Piped });
+    spawn_cmd.stdin(in_stdio(env, Place::Front));
     spawn_cmd.stdout(out_stdio(env.stdio_inherit));
     spawn_cmd.stderr(out_stdio(env.stdio_inherit));
     if jc {
@@ -1649,10 +1684,22 @@ fn say_not_started(env: &Env, name: &str, e: &dyn core::fmt::Display) {
     env.emit_err(&not_run_line(&why));
 }
 
-/// The same for a command substitution that gets no pipe, so starts nothing.
-fn say_no_pipe(env: &Env, e: &dyn core::fmt::Debug) {
+/// Say what the file of a command that has ended refused at its last close, which
+/// was the shell's: the command never heard it. Whether there was anything to say.
+fn say_lost(env: &Env, child: &Child) -> bool {
+    let Some(e) = child.lost() else {
+        return false;
+    };
     let mut why = String::new();
-    let _ = write!(&mut why, "pipe() failed: {:?}", e);
+    let _ = write!(&mut why, "write error: {}", e);
+    env.emit_err(&not_run_line(&why));
+    true
+}
+
+/// The same for a command substitution that gets no pipe, so starts nothing.
+fn say_no_pipe(env: &Env, e: &dyn core::fmt::Display) {
+    let mut why = String::new();
+    let _ = write!(&mut why, "pipe() failed: {}", e);
     env.emit_err(&not_run_line(&why));
 }
 
@@ -2107,8 +2154,7 @@ fn capture_external_pipeline(
     stdout_files[n - 1] = Some(cap_wr);
 
     // Spawn each element. Stdio::File ends are consumed into the child by
-    // spawn(); the outer stdin (element 0) takes the v1.0 Piped+immediate-
-    // drop convention; stderr inherits the console under LS-2 (env.stdio_-
+    // spawn(); the outer stdin (element 0) is `in_stdio`'s; stderr inherits the console under LS-2 (env.stdio_-
     // inherit) so a failing substitution's error is visible, else Piped-drop.
     // A mid-pipeline spawn failure stops spawning; we still drain + reap what
     // launched (their ends + the un-spawned ends drop at return).
@@ -2122,7 +2168,7 @@ fn capture_external_pipeline(
                 spawn_cmd.stdin(Stdio::File(f));
             }
             None => {
-                spawn_cmd.stdin(Stdio::Piped);
+                spawn_cmd.stdin(in_stdio(env, Place::Captured));
             }
         }
         match stdout_files[i].take() {
@@ -3052,6 +3098,20 @@ fn parse_source(env: &mut Env, src: &str) -> EvalResult<Script> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_gets_the_shells_input() {
+        // (job control, a script): the command in front, the one behind, the captured one.
+        for (jc, script, want) in [
+            (false, false, [false, false, false]), // the console, and a harness without fds
+            (true, false, [true, true, false]),
+            (false, true, [true, false, true]),
+        ] {
+            let got = [Place::Front, Place::Behind, Place::Captured]
+                .map(|place| passes_input(jc, script, place));
+            assert_eq!(got, want, "job control {jc}, script {script}");
+        }
+    }
 
     #[test]
     fn a_job_is_raw_when_it_is_one_full_screen_program() {

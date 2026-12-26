@@ -317,7 +317,8 @@ its own worktree.
   pts is full-cooked (the Linux posture). The KERNEL (`kernel/pts.c`) owns ONLY
   session/pgrp/controlling-tty (`ct_sid`, `fg_pgid`) + `SYS_TTY_*` (89/90/94-98).
 - **`ptyhost`** (`usr/ptyhost`, PTY-4b): mints a pts (ptmx), seeds winsize, spawns
-  a program (default `/bin/ut`) on the slave as fd 0/1/2, and pumps master<->console
+  the shell on the slave as fd 0/1/2 (a session, or `ut --run` for the program that
+  its own arguments name), and pumps master<->console
   byte-for-byte (pass-through, no transcode). This IS the per-tile host, minus the
   transcode.
 - **`ut`** (`usr/utopia`): substrate-agnostic -- reads inherited fd 0/1/2, does its

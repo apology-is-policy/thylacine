@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -72,17 +72,22 @@ behaviour, and exec init.
 - **Identity-map retirement after secondaries.** Their bring-up trampoline runs
   through the identity map until it re-anchors to high addresses. Retiring
   earlier strands them.
-- **The wall-clock anchor before SMP.** Written once while one CPU runs, which is
-  what makes a single unsynchronized value sufficient for every later reader.
+- **The wall-clock anchor before SMP.** Written while one CPU runs, so every later
+  reader finds one; what changes it at runtime is one word under the writers' lock
+  ([[sub-kernel-timer]]). The chip's line is reserved for the kernel before any
+  driver can ask (`clockwatch_init`). The thread that compares the clock with the
+  chip (`clockwatch_start`) starts after the suite. It always sleeps with a
+  deadline, and the tests of the timed sleepers count every one there is.
 - **The tree relocated after the allocator, before retirement.** It needs
   somewhere to go, and it must be somewhere durable before its original mapping
   is withdrawn.
 - **Interrupt reservations before any driver can ask for one.** Kernel-owned
   interrupt numbers and memory ranges are claimed so that a userspace driver's
   later request cannot take one out from under the kernel.
-- **The user pool sized after the physical allocator and before the first
-  Proc** (B-1a', 2026-09-23). `capacity_init` reads `phys_total_pages()`
-  immediately after `phys_init` to fix the TCB reserve and the pool, and
+- **The user pool sized last before the first Proc** (B-1a', 2026-09-23; moved
+  there 2026-12-26). `capacity_init` reads `phys_free_pages()` right before
+  `proc_init` to fix the TCB reserve and the pool, so that nothing the boot has
+  taken for good is promised to programs, and
   `proc_init`'s kproc and every later `proc_alloc_in` seed their budget from it
   -- a Proc created earlier would carry a zero budget and refuse every charge,
   and the pool refuses every non-exempt charge until it is sized
@@ -237,14 +242,15 @@ after the full boot -- exec, 9P, the phenotype probes -- has driven the deep
 paths, so it is the deepest any thread actually reached rather than a
 worst-case estimate.
 
-It exists because ARCH 8.12's static stack bound rests on a call graph with 797
-unresolved indirect edges and is therefore a LOWER bound on the true worst
-case. The observation that would matter is a boot whose measured peak EXCEEDS
-that bound, which would prove the graph missed an edge -- and an instrument
-reachable only by hand is never reached (#245), so it is taken every boot. The
-kernel prints it rather than anything reading `/ctl/kstack`, because that leaf
-is CAP_HOSTOWNER-gated and a witness needing an elevation is a witness nothing
-routine takes. Default boot measures 10448 of 16384 (63.8%).
+It exists because ARCH 8.12's static stack bound (`tools/check-kernel-stack.py`,
+run by every kernel build) is as good as the call graph it walks. The
+observation that would matter is a boot whose measured peak EXCEEDS that bound,
+which would prove the graph missed an edge -- and an instrument reachable only
+by hand is never reached (#245), so it is taken every boot. The kernel prints
+it rather than anything reading `/ctl/kstack`, because that leaf is
+CAP_HOSTOWNER-gated and a witness needing an elevation is a witness nothing
+routine takes. The figure is each boot's own and is read in its log; ARCH 8.12
+quotes one, with the commit it was measured on.
 
 The banner contract [[abi-boot-banner]] is UNCHANGED: `Thylacine boot OK` and
 the `EXTINCTION:` prefix are what it pins, and this is an additive diagnostic

@@ -23,8 +23,8 @@ updated: 2026-12-25
 
 The two things about switching a machine off that no program can do: ending every
 login session at once, and asking the firmware for the power. Everything between
-them (homes unmounted, the file server stopped) is the work of a program, `fshalt`, which
-is not built yet. This file has what the words of `/ctl/power` do; the leaf itself
+them (homes unmounted, the file server stopped) is the work of the power button's driver
+([[sub-shutdown]]). This file has what the words of `/ctl/power` do; the leaf itself
 is [[sub-kernel-devctl]]'s, and the walk over the processes is in `kernel/proc.c`.
 
 `arch/arm64/psci.c` also has the calls that start CPUs, which
@@ -44,15 +44,19 @@ is [[sub-kernel-devctl]]'s, and the walk over the processes is in `kernel/proc.c
 | `EACCES` | `p` holds neither `CAP_POWER` nor `CAP_HOSTOWNER`. Asked at the open (`devctl_open`) and at each write, of the process that writes |
 | `EINVAL` | any other text |
 | `EAGAIN` | a `hangup` before `SYS_BOOT_COMPLETE` |
-| `EOPNOTSUPP` | a `hangup` by a caller without `CAP_POWER` while no keeper has the file open; `off` or `reboot` with no PSCI |
+| `EOPNOTSUPP` | a `hangup` by a caller that will be ended by it, while no keeper has the file open; `off` or `reboot` with no PSCI |
 
 `power_format` gives `starting`, `open`, `closing off N` or `closing reboot N`, N by
-`proc_sessions_left`. `power_poll` reports writable once the machine is up and
+`proc_sessions_left` and `p9_closer_jobs_left`. `power_poll` reports writable once the machine is up and
 readable once it is closing.
 
-A **keeper** is an open for writing by a holder of `CAP_POWER`. It is counted at the
+A **keeper** is an open for writing by a holder of `CAP_POWER` that goes on when the sessions
+end (`proc_outlives_sessions`: no login started it, and it is the system's). It is counted at the
 open and uncounted when the last reference to that open goes, so a driver that dies
-is no keeper from its exit on.
+is no keeper from its exit on. The right alone makes none: an imperium gives it to programs of a
+session (vote M132), and a user's program outside every session is ended by the walk's second rule.
+The open also sets `PROC_FLAG_POWER_KEEPER` on the process, for good: the console shows what such a
+process says through `SYS_PUTS` on the screen too ([[sub-kernel-cons]]), and nothing else reads it.
 
 ## Mechanism
 
@@ -91,18 +95,21 @@ as the user, `aurora-push`, which reads files the user chose.
 The first walk ends with `proc_group_terminate`, which leaves a program its last close.
 That close may wait for a server that will never answer ([[sub-kernel-death]]), so a
 walk that finds the machine closing already uses `proc_group_kill`, which forces it. The
-staged run then goes to the closer ([[sub-kernel-ninep-client]]). Its reference on the
-session keeps the home's server, and so the count, until the run is written; the run is
-lost if the server refuses it or is gone.
+staged run then goes to the closer ([[sub-kernel-ninep-client]]). That is a run for a file of the
+system's, since a home is attached strictly. Nothing else holds the count for it, so N has the closer's
+unfinished jobs in it: without them the file server would be asked to save before the run had reached
+it. The run is lost if the server refuses it or is gone.
 
 A login is a holder of the session factory's role (`proc_may_create_srv_registry`).
 init holds that role as well, to confer it, and is the parent of every orphan; so init
 is excepted, or it would count as a login with a session for as long as it has a child.
 
-`proc_sessions_left` counts the logins that have a child, and each marked server whose
-parent is no login any more. A login has a child from the moment it starts the home's
-server until it has unmounted the home and reaped it. The two kinds do not overlap, so
-a home is counted once. At 0 no home is up, and none is put up any more. A login whose
+`proc_sessions_left` counts the logins that have a child, each marked server whose
+parent is no login any more, and every process that has been ended and is still alive. A login has a child
+from the moment it starts the home's server until it has unmounted the home and reaped it. The first two
+kinds do not overlap, so a home is counted once. The third is for a program that has let go of the home and
+still closes a file of the system's. It hands what it held back to the closer before it is a zombie, so N
+reads the processes first and the closer's jobs after them. At 0 no home is up, and none is put up any more. A login whose
 server was started before the hangup may still mount after it, but it has that child all
 the while. The count can rise from 0 for a few seconds: a child refused with
 `fail-closing` is its login's child until the login gives up on it.
@@ -110,7 +117,7 @@ the while. The count can rise from 0 for a few seconds: a child refused with
 ### The last lines reach the wire
 
 `off` ends the machine with whatever the console's ring still holds, and that is where
-fshalt's last line lies. So `finish` empties the ring (`cons_kernel_flush`,
+the driver's last line lies. So `finish` empties the ring (`cons_kernel_flush`,
 [[sub-kernel-cons]]), writes its own line past it and waits for the UART. It takes no
 writer role, since the wait for that has no bound, so its line can stand inside another
 writer's. A wire that nobody reads ends each of the two waits after 50 ms.
@@ -122,9 +129,9 @@ start fails is an extinction, and an extinct machine is not switched off. The st
 `starting` says so to a reader, and `power_machine_up`, called last in
 `boot_mark_complete`, wakes whoever polls.
 
-### Why a host owner needs a keeper
+### Why a shell needs a keeper
 
-The host owner's shell is ended by its own `hangup`. Without somebody who goes on, the
+A shell is ended by its own `hangup`. Without somebody who goes on, the
 machine would stand there without logins and without being switched off.
 
 ## Data structures
@@ -149,7 +156,8 @@ starts the driver again, and that one finds the state closing.
 ## Invariants enforced
 
 - [[inv-i2]]: `CAP_POWER` is fork-grantable and only shrinks on the way down
-  ([[abi-caps]]).
+  ([[abi-caps]]). One grant adds it, a propagating one, whose scope takes it from every descendant when it
+  ends ([[sub-imperium]]).
 - I-22: nothing is asked of the principal. The system's identity alone does not open
   the file for writing, or every service could end the machine.
 - [[inv-i24]]: a session's end goes through `proc_group_terminate`, as every other end.
@@ -167,8 +175,8 @@ file go by then (`power.no_session_starts`).
 
 ## Performance
 
-One walk for a `hangup`, one for each read while it is closing. fshalt reads twenty
-times a second, for ten seconds at most.
+One walk for a `hangup`, one for each read while it is closing. The driver reads twenty
+times a second, for fifteen seconds at most.
 
 ## Prosecution
 
@@ -180,6 +188,8 @@ times a second, for ten seconds at most.
   `proc_spawn_identity` is neither refused nor marked.
 - **The right at the write.** The open's check alone would let a passed descriptor
   carry the power.
+- **Who is a keeper.** One that the hangup ends leaves the machine without logins and on. A new way
+  to end processes at the closing has to be in `proc_outlives_sessions` too.
 - **Order in `hangup`.** The keeper is asked before the state is set. The other way
   round, a refused request would leave the machine without logins.
 
@@ -190,14 +200,11 @@ times a second, for ten seconds at most.
 
 ## Caveats
 
-- The host owner's half of the file has no caller. Nobody in a login session can hold
-  that right today, and if somebody could, a program started from their shell would
-  not have it: it is elevation-only. Which right a person at a shell gets is open
-  (POWER-DESIGN section 9). `reboot` has not been seen on a guest for the same reason.
-- Nothing holds `CAP_POWER` but init, until the programs land.
-- A home's server whose login gave up on it, or died, before it had a client waits for one
-  for ever, and is spared and counted at every shutdown. The cure is a bound on that wait,
-  in the server.
+- The host owner's half of the file has no caller: `CAP_HOSTOWNER` is elevation-only, so a program
+  started from a shell that holds it does not have it. A person asks with `CAP_POWER`, from an imperium.
+- A service of the system's is not ended. What it holds back in a file that it still has open is lost.
+- A home's server whose login gave up on it, or died, before it had a client is spared and counted for as
+  long as it waits for one. The server has a bound on that wait ([[sub-stratum-boot]]).
 - A machine whose init never reaches `SYS_BOOT_COMPLETE` is not switched off by the
   button.
 

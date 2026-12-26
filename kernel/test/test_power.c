@@ -66,8 +66,19 @@ static void drop(struct Proc *p) {
     proc_free(p);
 }
 
+// The power button's driver: the right, and nothing that a closing ends.
+static void as_driver(struct Proc *p) {
+    p->caps         = CAP_POWER;
+    p->principal_id = PRINCIPAL_SYSTEM;
+}
+
 static bool ended(const struct Proc *p) {
     return p->group_exit_msg != NULL;
+}
+
+// It has closed its files. Its parent has not reaped it.
+static void dies(struct Proc *p) {
+    p->state = PROC_STATE_ZOMBIE;
 }
 
 // init -- login -- shell (leads the session, and may post a service) -- program
@@ -146,7 +157,7 @@ static void tree_drop(struct tree *t) {
 void test_power_words(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
-    p->caps = CAP_POWER;
+    as_driver(p);
     g_offs = g_reboots = 0;
     power_firmware_for_test(fake_firmware);
 
@@ -200,7 +211,7 @@ void test_power_right(void) {
     const long no_off = say(p, "off"), no_hangup = say(p, "hangup off"), no_word = say(p, "x");
     const bool untouched = g_offs == 0 && proc_sessions_end() == SESSIONS_OPEN;
     const bool may_not = !power_may_write(p) && !power_may_write(NULL) && say(NULL, "off") == no_off;
-    p->caps = CAP_POWER;
+    as_driver(p);
     const bool power = power_may_write(p) && say(p, "off") == -(long)T_E_OPNOTSUPP && g_offs == 1;
     p->caps = CAP_HOSTOWNER;
     const bool owner = power_may_write(p) && say(p, "off") == -(long)T_E_OPNOTSUPP && g_offs == 2;
@@ -222,13 +233,13 @@ void test_power_hangup_ends_sessions(void) {
     struct tree t;
     tree_make(&t);
     struct Proc *p = proc_alloc();
-    if (p) p->caps = CAP_POWER;
+    if (p) as_driver(p);
     // One that had begun to exit by itself when the hangup came.
     if (t.made) t.stray->proc_flags |= PROC_FLAG_EXIT_CLOSING;
     const u32 before = proc_sessions_left();
     const bool open = reads("open\n");
     const long rc = p ? say(p, "hangup off") : 0;
-    const bool closing = reads("closing off 1\n");
+    const bool closing = reads("closing off 7\n");
     bool shell = false, program = false, stray = false, spared = false, hup = false;
     bool push = false, young = false, nobody = false, forced = false;
     if (t.made) {
@@ -244,11 +255,13 @@ void test_power_hangup_ends_sessions(void) {
         forced  = (t.shell->proc_flags | t.stray->proc_flags) & PROC_FLAG_EXIT_CLOSE_FORCED;
     }
     // The login has unmounted the home and reaped its server and its shell.
-    bool gone = false, corpse = false;
+    bool gone = false, corpse = false, ending = false;
     if (t.made) {
         drop(t.program); drop(t.shell); drop(t.push); drop(t.young);
         t.program = t.shell = t.push = t.young = NULL;
-        t.home->state = PROC_STATE_ZOMBIE;
+        ending = reads("closing off 3\n");
+        dies(t.stray); dies(t.nobody);
+        dies(t.home);
         corpse = reads("closing off 1\n");
         drop(t.home);
         t.home = NULL;
@@ -273,7 +286,8 @@ void test_power_hangup_ends_sessions(void) {
     TEST_ASSERT(nobody, "and who runs as none");
     TEST_ASSERT(hup, "by the hangup note");
     TEST_ASSERT(!forced, "which leaves each its last close, one that is under way too");
-    TEST_ASSERT(closing, "the file says closing, and one session left");
+    TEST_ASSERT(closing, "the file says closing, and counts one session and the six that were ended");
+    TEST_ASSERT(ending, "who is in no session is waited for too, until its files are closed");
     TEST_ASSERT(corpse, "one still while the server is dead and not reaped");
     TEST_ASSERT(gone, "and none once the login has no child");
 }
@@ -285,7 +299,7 @@ void test_power_login_died(void) {
     struct Proc *p = proc_alloc();
     bool spared = false, shell = false, one = false, none = false;
     if (t.made && p) {
-        p->caps = CAP_POWER;
+        as_driver(p);
         proc_test_unlink(t.home);  proc_test_link_child(t.init, t.home);
         proc_test_unlink(t.shell); proc_test_link_child(t.init, t.shell);
         drop(t.push); drop(t.young); drop(t.login);
@@ -293,6 +307,7 @@ void test_power_login_died(void) {
         (void)say(p, "hangup off");
         spared = !ended(t.home);
         shell  = ended(t.shell) && ended(t.program);
+        dies(t.shell); dies(t.program); dies(t.stray); dies(t.nobody);
         one    = reads("closing off 1\n");
         drop(t.home);
         t.home = NULL;
@@ -445,11 +460,11 @@ void test_power_first_end_stands(void) {
     struct Proc *p = proc_alloc();
     bool first = false, second = false, late = false, forced = false, spared = false;
     if (t.made && p) {
-        p->caps = CAP_POWER;
-        first  = say(p, "hangup reboot\n") == 14 && reads("closing reboot 1\n");
+        as_driver(p);
+        first  = say(p, "hangup reboot\n") == 14 && reads("closing reboot 7\n");
         // One that appeared after the first walk, as an orphan would.
         struct Proc *q = mk(t.init, USER);
-        second = say(p, "hangup off") == 10 && reads("closing reboot 1\n");
+        second = say(p, "hangup off") == 10 && reads("closing reboot 8\n");
         late   = q && ended(q);
         forced = t.shell->proc_flags & PROC_FLAG_EXIT_CLOSE_FORCED;
         spared = !ended(t.home) && !ended(t.login) && !ended(t.service);
@@ -467,18 +482,33 @@ void test_power_first_end_stands(void) {
 }
 
 void test_power_keeper(void) {
-    struct Proc *owner = proc_alloc(), *key = proc_alloc();
-    long alone = 0, kept = 0;
-    bool untouched = false, owner_is_none = false, count = false;
+    struct Proc *owner = proc_alloc(), *key = proc_alloc(), *shell = proc_alloc();
+    long alone = 0, kept = 0, shell_alone = 0, users_alone = 0, shell_kept = 0;
+    bool untouched = false, owner_is_none = false, count = false, shell_is_none = false, users_is_none = false;
+    bool speaks = false;
     const u32 n0 = power_keepers_for_test();
     power_up_for_test(1);
-    if (owner && key) {
+    if (owner && key && shell) {
         owner->caps = CAP_HOSTOWNER;
-        key->caps   = CAP_POWER;
+        key->caps   = shell->caps = CAP_POWER;
+        owner->principal_id = key->principal_id = shell->principal_id = PRINCIPAL_SYSTEM;
         owner_is_none = !power_keeper_open(owner) && power_keepers_for_test() == n0;
         alone     = say(owner, "hangup off");
+        // What an imperium gives: the right, in a program that a login started. And the right
+        // in a user's program that none did.
+        shell->login_sid = (u32)shell->pid;
+        shell_is_none = !power_keeper_open(shell) && power_keepers_for_test() == n0;
+        shell_alone   = say(shell, "hangup off");
+        shell->login_sid    = 0;
+        shell->principal_id = USER;
+        users_is_none = !power_keeper_open(shell) && power_keepers_for_test() == n0;
+        users_alone   = say(shell, "hangup off");
         untouched = proc_sessions_end() == SESSIONS_OPEN;
         count     = power_keeper_open(key) && power_keepers_for_test() == n0 + 1;
+        speaks    = (key->proc_flags & PROC_FLAG_POWER_KEEPER) &&
+                    !((owner->proc_flags | shell->proc_flags) & PROC_FLAG_POWER_KEEPER);
+        shell->login_sid = (u32)shell->pid;
+        shell_kept = say(shell, "hangup off");
         kept      = say(owner, "hangup off");
         power_keeper_close();
         count     = count && power_keepers_for_test() == n0;
@@ -486,7 +516,8 @@ void test_power_keeper(void) {
     const bool closed = proc_sessions_end() == SESSIONS_END_OFF;
     proc_sessions_reopen_for_test();
     power_up_for_test(-1);
-    const bool made = owner && key;
+    const bool made = owner && key && shell;
+    if (shell) { shell->state = PROC_STATE_ZOMBIE; proc_free(shell); }
     if (owner) { owner->state = PROC_STATE_ZOMBIE; proc_free(owner); }
     if (key)   { key->state = PROC_STATE_ZOMBIE; proc_free(key); }
 
@@ -494,8 +525,14 @@ void test_power_keeper(void) {
     TEST_EXPECT_EQ(n0, 0u, "nobody keeps the file before the system is up");
     TEST_ASSERT(owner_is_none, "the host owner is no keeper");
     TEST_EXPECT_EQ(alone, -(long)T_E_OPNOTSUPP, "its hangup with nobody to go on: EOPNOTSUPP");
-    TEST_ASSERT(untouched, "and no session is ended for it");
+    TEST_ASSERT(shell_is_none, "nor is a program of a session that has the right");
+    TEST_EXPECT_EQ(shell_alone, -(long)T_E_OPNOTSUPP, "which would be ended with it: EOPNOTSUPP");
+    TEST_ASSERT(users_is_none, "nor a user's program outside every session");
+    TEST_EXPECT_EQ(users_alone, -(long)T_E_OPNOTSUPP, "which is ended too: EOPNOTSUPP");
+    TEST_ASSERT(untouched, "and no session is ended for any of them");
+    TEST_EXPECT_EQ(shell_kept, 10l, "with a keeper the shell's hangup is taken");
     TEST_ASSERT(count, "a holder of CAP_POWER keeps the file until it closes it");
+    TEST_ASSERT(speaks, "it alone is marked as one that speaks to the person at the screen");
     TEST_ASSERT(kept == 10 && closed, "with a keeper the host owner's hangup is taken");
 }
 
@@ -515,7 +552,7 @@ void test_power_poll(void) {
     const short open = power_poll(all, &pw), open_in = power_poll(POLLIN, NULL);
     const bool  asleep_again = !pw.ready;
     struct Proc *p = proc_alloc();
-    if (p) { p->caps = CAP_POWER; (void)say(p, "hangup off"); }
+    if (p) { as_driver(p); (void)say(p, "hangup off"); }
     const bool  woken = pw.ready;
     poll_waiter_list_unregister(&pw);
     const short closing = power_poll(all, NULL), closing_out = power_poll(POLLOUT, NULL);
@@ -542,7 +579,7 @@ void test_power_starting(void) {
     long early = 0, off = 0, late = 0;
     bool says = false, alive = false, gone = false;
     if (t.made && p) {
-        p->caps = CAP_POWER;
+        as_driver(p);
         power_up_for_test(0);
         says  = reads("starting\n");
         early = say(p, "hangup off");

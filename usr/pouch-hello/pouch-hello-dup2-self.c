@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
     errno = 0;
     check(dup2(socket_fd, socket_fd) == -1 && errno == EBADF, "closed-socket");
     errno = 0;
-    check(dup2(INT_MAX, INT_MAX) == -1 && errno == EBADF, "malformed-socket-tag");
+    check(dup2(INT_MAX, INT_MAX) == -1 && errno == EBADF, "no-such-descriptor");
     printf("DUP2-END tests=%d filled=%d\n", checks, count);
     return 0;
 }

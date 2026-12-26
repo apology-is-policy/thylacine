@@ -11,7 +11,7 @@ cfgs:
   - "tag_pool_buggy_no_flush_headroom.cfg -- buggy: FlushAlwaysFits violated (ops take every tag, so an abandon finds none for its Tflush)"
 gate: "Re-run specs/check-tag-pool.sh for any change to tag admission (the op share P9_OPS_MAX, the async share P9_ASYNC_MAX, a Tflush's tag), to where a sync reply is applied, or to what may hold a tag."
 created: 2026-10-07
-updated: 2026-10-07
+updated: 2026-12-25
 ---
 ## Abstraction
 
@@ -34,7 +34,7 @@ is taken to be woken on every freed tag; `Take` is strongly fair).
 
 | Spec action | Impl |
 |---|---|
-| `Take(s)` | a sync op's tag: `p9_session_send_*`'s `alloc_tag`, behind the wait for a free op tag (`client_drain_until_free_tag`) |
+| `Take(s)` | a sync op's tag: `p9_session_send_*`'s `alloc_tag`, behind the wait for a free op tag and room (`client_await_frame_locked`; the room is [[spec-send-room]]'s) |
 | `ReplySync(s)` | `demux_frame_locked` dispatching a sync reply into the op's result (`BUGGY_WAITER_APPLIES`: the reply stored for `client_run` to dispatch) |
 | `Die(s)` / `Rflush(s)` | the #845 abandon's Tflush (`client_run`'s `CLIENT_WAIT_DIED` arm) and the ownerless Rflush in the demux; the flush-less abandon is `p9_session_mark_abandoned` |
 | `Submit(a)` | `p9_client_submit_async` (Loom, the dev9p poll arm and snapshot), refused with `-P9_E_AGAIN` past the async share |

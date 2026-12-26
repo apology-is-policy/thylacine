@@ -10,7 +10,7 @@ new authority work. Existing as-built behavior is unchanged until implemented.
 Imperium implementation into main for Haul. This imports IM-1 through IM-5
 and the scope/logout fixes, without unrelated aux graphics/audio work. The
 current propagating set also includes CAP_POST_SERVICE (bit 13), selected as
-`imperium post`; historical three-cap lists below describe the original IM
+`imperium post`, and CAP_POWER (bit 15, section 6.6), selected as `imperium power`; historical three-cap lists below describe the original IM
 implementation. See `vault/system/userspace/tools/sub-imperium.md`.
 
 **Status: ACCEPTED design (2026-06-08); landed in the canonical docs 2026-06-09.
@@ -381,6 +381,28 @@ Consequences for sequencing:
   direction and is not main's to land unilaterally into imperium's conferral
   set regardless.
 
+## 6.6 `CAP_POWER` -- ending the machine from a shell (vote M132, 2026-12-25)
+
+`docs/POWER-DESIGN.md` has the right and what it opens. This section has how an imperium comes to give it.
+
+**The right is fork-grantable**, unlike all others an imperium holds: the system hands it down to the
+power button's driver through spawn masks. So it cannot be in `CAP_ELEVATION_ONLY`, and the strip at a fork
+does not touch it. A plain clearance with it would leave the right to every child for good.
+
+**So it is in `CAP_GRANTABLE_IMPERIUM` and not in `CAP_GRANTABLE_CLEARANCE`.** A propagating grant is asked
+against the one mask, any other grant against the other. In a propagating scope each descendant has the
+scope's tag, whatever caps its mask left it, and the end of the scope ends it.
+
+**The one gap was a redeem beside a fork.** The fork's carve reads the parent's caps and then its scope,
+without a lock; a peer thread's redeem writes the caps and then the scope. A child made between the two
+would hold the right and no tag. An elevation-only cap cannot be lost that way, since a child without a
+scope is stripped of it. The fork looks again where it links the child, under the lock that the redeem
+holds: if the parent has a scope now and had none at the carve, the child loses what that scope gave.
+`specs/imperium.tla` has the redeem and the fork as one step each, which is what this look restores.
+
+`imperium power` asks for it alone; plain `imperium` asks for the whole level, which has it. The panel's
+words are "Shut the machine down."
+
 ## 7. Invariants + audit surface
 
 - Extends **I-25**: a propagating legate's caps flow ONLY within its
@@ -506,9 +528,11 @@ State: `g_cons.episode_active` (atomic) + the saved termios word + an episode
   typed into.
 - **END**: `SYS_CONSOLE_EPISODE_END` (reserved 110; gated: the caller is
   console-attached AND active): restore termios, clear active, wake every parked
-  reader/writer. ALSO cleared at the ZOMBIE chokepoint when the trusted Proc dies
-  (fail-safe: the untrusted world unfreezes; no secret is in flight because the
-  only reader is dead). A repeat SAK during an episode is idempotent. **No kernel
+  reader/writer. If the authority left the console in a line mode of its own, what
+  it had not read is discarded first, as at BEGIN (PTY-DESIGN 5). ALSO cleared at
+  the ZOMBIE chokepoint when the trusted Proc dies (fail-safe: the untrusted world
+  unfreezes). What it had not read is then discarded in every mode: it is a secret
+  cut short, and the next reader is not the one it was typed to (S29-576). A repeat SAK during an episode is idempotent. **No kernel
   timeout**: an episode ended behind corvus's back would route the next
   keystrokes -- the secret -- to the shell; corvus bounds its own prompt (a poll
   timeout) and ENDs. A hung corvus is a hung TCB, the class of corvus dying at boot.
@@ -727,9 +751,9 @@ so the operator can veto any of them:**
    lives with the tag it travels with. `PROC_FLAG_LEGATE_ROOT` is unchanged and
    still never inherits.
 2. **A PROPAGATING grant is bounded to `CAP_GRANTABLE_IMPERIUM` =
-   `POST_SERVICE | DAC_OVERRIDE | CHOWN | KILL`** -- exactly the imperium
+   `POST_SERVICE | DAC_OVERRIDE | CHOWN | KILL | POWER`** -- exactly the imperium
    level of §11.5 (`POST_SERVICE` joined it in §6.5, so `haul`, a child of the
-   shell that redeemed the imperium, inherits it; `devcap.h`).
+   shell that redeemed the imperium, inherits it, and `POWER` in §6.6; `devcap.h`).
    `CAP_DEBUG` (a debugger's own debuggee would hold the debug authority; I-39
    is per-grant), `CAP_JIT` (I-42's "non-heritable" letter) and
    `CAP_AUDIO_GRAPH` (I-46's per-program whole-sink authority) stay plain
@@ -792,7 +816,7 @@ so the operator can veto any of them:**
 
 ### 11.5 The *lex curiata* -- corvus (IM-3)
 
-- **The `imperium` clearance level**: caps `DAC_OVERRIDE | CHOWN | KILL | POST_SERVICE`,
+- **The `imperium` clearance level**: caps `DAC_OVERRIDE | CHOWN | KILL | POST_SERVICE | POWER`,
   `auth_required = DISTINCT_SECRET`, `time_bound = 4h`, PROPAGATING. Eligibility
   is admin-granted (`CLEARANCE_GRANT`), like audio-graph. The request's cap-set is
   the self-restriction subset (the existing `self_restrict`, STS-style):
@@ -804,7 +828,8 @@ so the operator can veto any of them:**
   32-byte token; the tag is the verifier) as a new additive record kind in
   `clearance.db`. A VERIFIER, never a DEK (axis hygiene, IDENTITY-DESIGN §3.1).
   Attempts are rate-limited (the C-16 discipline). User rotation of their own key
-  is v1.x.
+  is v1.x. The owner of a copied system may set theirs at its first start, where `FOUND`
+  makes the same two records (FIRST-START.md sections 3 and 8, vote M147).
 - **`IMPERIUM_REQUEST` (verb 19)** `{level, self_restrict, term_req}`: eligibility
   + the level must be DISTINCT_SECRET + ONE pending slot system-wide (a second
   request -> BUSY; 60 s without a SAK -> TIMEOUT). The reply is DEFERRED -- staged

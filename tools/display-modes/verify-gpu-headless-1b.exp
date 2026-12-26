@@ -1,23 +1,20 @@
 #!/usr/bin/expect -f
-# DISPLAY-MODES.md mode 1a "1b": when a graphical renderer is the PRIMARY display
-# (thylacine.display=gpu), aurora silences EL0 program output on the serial UART
-# AFTER its surface is up. gpu-headless is that deployment on a -nographic
-# backend (QEMU still maintains the scanout surface), so the silence is
-# assertable on the serial the harness drives.
+# DISPLAY-MODES.md 3.3 and 3.5: when a graphical renderer is the PRIMARY display
+# (thylacine.display=gpu), the screen has the console and the serial line has the log.
+# gpu-headless is that deployment on a -nographic backend (QEMU still maintains the
+# scanout surface), so the serial line is there to look at.
 #
 #   caffeinate -i expect tools/display-modes/verify-gpu-headless-1b.exp
 #
-# TIMING NOTE: aurora comes up LATE (its "console up" line follows the login
-# prompt even in the default boot), so early serial output -- including the first
-# login prompt -- legitimately reaches serial BEFORE aurora silences. The design
-# accepts that (silence-after-surface-up avoids a blind window). So the witness
-# is NOT "nothing leaks"; it is aurora's own deny-path pair:
-#   POSITIVE : "silencing EL0 serial output (1b)"  -- emitted just BEFORE the
-#              verb, proves the bootarg->verb wiring fired (reaches serial).
-#   DENY-PATH: "the framebuffer is the primary display" -- emitted just AFTER the
-#              verb (linear code, always reached once the positive printed), so
-#              its ABSENCE from serial proves the silence took effect at runtime
-#              (it still reaches the framebuffer via the drain tap).
+# Early console output -- the first login prompt too -- may reach the serial line before
+# aurora silences it, and aurora may say that it did before the boot is complete or after.
+# The design accepts both: nobody is to be left without a view. What is looked at is
+# therefore a login that begins and ends after both lines.
+#   ON THE LINE  : login's own line, "login: consctl ok", which is the log.
+#   NOT ON IT    : what the same login writes to its console, the prompt and the answer
+#                  to an empty name. verify-console-mode.exp sees both there.
+# Then the power button is pressed. What its driver says is on the screen, and has to be on
+# the line as well: the Mac app finds there why a save failed.
 
 source [file join [file dirname [info script]] .. interactive lib.exp]
 
@@ -26,33 +23,55 @@ set ::env(THYLACINE_DISPLAY) gpu-headless
 
 lc_boot
 
-# The banner is direct uart_putc (the tooling ABI) -- it MUST survive 1b, and is
-# the boot-complete sync point.
-lc_expect "Thylacine boot OK" "gpu-headless: boot banner survives 1b (direct uart)"
-
-# POSITIVE: aurora came up (late), read the gpu bootarg, and is about to silence.
-# Generous timeout: aurora's first present lands a few seconds after login.
-set timeout 40
-expect {
-    -ex "silencing EL0 serial output (1b)" { lc_step "saw: aurora announced the 1b silence (wiring fired)" }
-    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction before aurora silenced" }
-    timeout { lc_fail "aurora never announced the 1b silence -- bootarg->verb wiring did not fire" }
-    eof     { lc_fail "unexpected EOF before aurora silenced" }
-}
-
-# DENY-PATH: the post-silence marker is emitted immediately after the verb (no
-# branch between), so aurora DEFINITELY reached it. It must NOT reach serial now
-# (it reaches the framebuffer via the drain tap instead). A generous window with
-# NONE means the silence took effect at runtime.
-set timeout 15
-expect {
-    -ex "the framebuffer is the primary display" {
-        lc_fail "post-silence marker LEAKED to serial -- 1b did NOT take effect at runtime"
+# The banner is direct uart_putc (the tooling ABI) -- it MUST survive 1b.
+set timeout $::lc_boot_timeout
+set seen {}
+while {[llength $seen] < 2} {
+    expect {
+        -re {(Thylacine boot OK|the screen has the console, the serial line the log \(1b\))} {
+            lappend seen $expect_out(1,string)
+            lc_step "saw: $expect_out(1,string)"
+        }
+        -re {/srv/tapestry absent[^\r\n]*} { lc_fail "$expect_out(0,string)" }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction before the serial line had the log alone" }
+        timeout { lc_fail "of the boot banner and aurora's word that the serial line has the log, only this came: $seen" }
+        eof     { lc_fail "unexpected EOF before the serial line had the log alone (seen: $seen)" }
     }
-    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after aurora silenced" }
-    timeout { lc_step "post-silence marker absent from serial in 15s (silenced -- correct)" }
-    eof     { lc_fail "unexpected EOF after aurora silenced (VM died)" }
 }
+if {[lindex $seen 0] eq [lindex $seen 1]} { lc_fail "one line came twice: $seen" }
+set timeout 40
 
-lc_pass "gpu-headless: banner survives, aurora issued the verb, post-silence EL0 output silenced on serial"
-lc_quit
+# An empty name ends a login, and joey starts the next. The first round may still meet the
+# login from before; the second one's login has begun and ended on a silenced line.
+foreach round {1 2} {
+    lc_raw_send "\r" "an empty name"
+    expect {
+        -ex "login: consctl ok" { set said $expect_out(buffer) }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction on a silenced line" }
+        timeout { lc_fail "no new login said on the line that it began (round $round)" }
+        eof     { lc_fail "unexpected EOF on a silenced line" }
+    }
+    lc_step "a new login has begun (round $round)"
+}
+foreach text {"Thylacine login: " "login: no username"} {
+    if {[string first $text $said] >= 0} { lc_fail "'$text' is on the silenced line" }
+}
+lc_step "neither the prompt nor the answer is on the line"
+
+exec python3 $::lc_repo/tools/qmp-powerdown.py -s [lc_qmp_sock] -w 120 > /dev/null 2>@1 &
+lc_step "the power button is pressed"
+foreach line {
+    "shutdown: the power button was pressed"
+    "shutdown: every session has ended"
+    "shutdown: everything is saved"
+    "power: switching off"
+} {
+    lc_expect $line "$line"
+}
+lc_within 60 {
+    eof     { lc_step "the machine is off" }
+    timeout { lc_fail "the machine is still on after it said that it switches off" }
+}
+lc_vm_kill
+
+lc_pass "gpu-headless: the banner and the log are on the serial line to the end, what a program writes to the console is not"

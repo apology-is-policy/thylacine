@@ -2,12 +2,13 @@
 id: seam-kobj-handle-release
 type: seam
 title: "No syscall releases an individual KObj_MMIO / IRQ / DMA handle"
-status: open
+status: closed
 surface: [sub-stratum-bdev]
 opened-by: chg-2026-08-02-stratum-sweep
 tracker: ""
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-26
+closed-by: chg-2026-12-26-a-disk-for-the-system
 ---
 ## Owed
 
@@ -47,3 +48,10 @@ None at v1.0 — nothing opens two block devices. The risk is that the
 narrowing is invisible at the call site: a future caller that opens a
 second bdev gets a resource leak and an exclusivity failure with no
 diagnostic pointing here.
+
+## As of 2026-12-26
+
+- A single handle is released by `close`, which takes hardware handles as it takes files. The Thylacine block device does so:
+  its close stops the disk, waits for the interrupt's thread and gives back the page of registers, the interrupt and the two
+  DMA regions, and a failed open gives back what it had ([[sub-stratum-bdev]]).
+- The claim is of the one page that the disk's slot is in, so two servers with disks in different pages live side by side.

@@ -1,8 +1,9 @@
 // /bin/ptyhost -- the PTY-4 native session host (thematic candidate: `den`,
 // held per PTY-DESIGN section 10).
 //
-// The first real consumer of the pty master side: mint a pts, host a program
-// (default `/bin/ut`) on the slave as its fd 0/1/2, and pump bytes between
+// The first real consumer of the pty master side: mint a pts, host the shell
+// on the slave as its fd 0/1/2 (a session, or `ut --run` for the program that
+// the arguments name), and pump bytes between
 // the OUTER terminal (this process's own fd 0/1 -- the console when run from
 // a console `ut`, or an outer pts when nested) and the master. This is the
 // mux's core mechanism -- mint / host / pump / relay is exactly what each
@@ -29,7 +30,7 @@
 // (the outer session died), the input pump ends the whole host
 // (`t_exit_group`) and the same master-close teardown follows.
 //
-// Two blocking pump threads, no poll: the pty DATA endpoints (master + slave)
+// Two pump threads: the pty DATA endpoints (master + slave)
 // are non-QTPOLL (reads park server-side), so the natural shape here is one
 // thread per direction. The main thread runs master->fd1 (it ends
 // deterministically at the child's exit); the spawned thread runs fd0->master
@@ -45,10 +46,13 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
+use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    env, t_burrow_attach, t_close, t_exit_group, t_putstr, t_read, t_thread_exit, t_wait_pid_for,
+    env, eprintln, t_burrow_attach, t_close, t_exit_group, t_read, t_thread_exit, t_wait_pid_for,
     t_write, thread,
 };
+use ptyhold::typed::{Offer, Typed, Wait};
 use ptyhold::{HoldError, Master};
 
 #[global_allocator]
@@ -61,40 +65,50 @@ const SIZE_QUERY_TIMEOUT_MS: u32 = 150;
 const PUMP_STACK: u64 = 64 * 1024;
 
 /// The input pump: OUTER stdin -> the master, byte-for-byte. Runs on its own
-/// thread (`arg` = the master fd). Ends the WHOLE host on outer-stdin EOF
-/// (the outer session died -- nothing left to host for); exits just itself
-/// if the master write fails (the main thread is already tearing down).
+/// thread (`arg` = the master fd). What the master refuses is held and offered
+/// again (`ptyhold::typed`), and the pump goes on listening. Ends the WHOLE host on
+/// outer-stdin EOF (the outer session died -- nothing left to host for); exits just
+/// itself if the master write fails (the main thread is already tearing down).
 extern "C" fn pump_in(arg: u64) {
     let mfd = arg as i64;
     let mut buf = [0u8; 512];
+    let mut typed = Typed::new();
+    // The outer terminal may be a pts, whose data file cannot be polled.
+    let ready = kaua::source::pts_ready_fd();
+    let mut outer = PollSet::new();
+    outer.add_raw(ready.as_ref().map_or(0, |r| r.raw()), PollEvents::READ);
+    let mut ended = false;
     loop {
-        // SAFETY: SVC wrappers over this thread's own stack buffer.
-        let n = unsafe { t_read(0, buf.as_mut_ptr(), buf.len()) };
-        if n <= 0 {
-            break;
-        }
-        let mut off = 0usize;
-        let mut zeros = 0u32;
-        while off < n as usize {
-            let w = unsafe { t_write(mfd, buf.as_ptr().add(off), n as usize - off) };
-            if w < 0 {
-                // Master unusable: the main thread owns the teardown.
-                // SAFETY: `!`-returning SVC.
-                unsafe { t_thread_exit() }
+        let heard = match typed.wait() {
+            // What was typed before the end is the program's, if it reads.
+            Wait::Idle if ended => break,
+            Wait::Listen(_) | Wait::Rest(_) if ended && typed.is_stuck() => break,
+            Wait::Listen(ms) if !ended => {
+                // An error is the read's to report.
+                outer.poll(PollTimeout::Millis(ms)).map_or(true, |mut r| r.next().is_some())
             }
-            if w == 0 {
-                // A master accepts what fits and answers 0 when its ring is
-                // full: back-pressure, not an error. Wait it out
-                // briefly; a ring full past the bound drops the rest.
-                zeros += 1;
-                if zeros > 200 {
-                    break;
-                }
-                let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(1));
+            Wait::Listen(ms) | Wait::Rest(ms) => {
+                let _ = sleep(Duration::from_millis(u64::from(ms)));
+                false
+            }
+            Wait::Idle => true,
+        };
+        if heard {
+            // SAFETY: SVC wrapper over this thread's own stack buffer.
+            let n = unsafe { t_read(0, buf.as_mut_ptr(), buf.len()) };
+            if n <= 0 {
+                ended = true;
                 continue;
             }
-            zeros = 0;
-            off += w as usize;
+            typed.push(&buf[..n as usize]);
+        }
+        // SAFETY: SVC wrapper over the bytes the callee was handed.
+        match typed.offer(&mut |b| unsafe { t_write(mfd, b.as_ptr(), b.len()) }) {
+            // Master unusable: the main thread owns the teardown.
+            // SAFETY: `!`-returning SVC.
+            Offer::Failed => unsafe { t_thread_exit() },
+            Offer::Cut(n) => eprintln!("ptyhost: {} typed bytes dropped: the program does not read", n),
+            Offer::Taken | Offer::Held => {}
         }
     }
     // Outer stdin ended: end the host (the group cascade unwinds the main
@@ -112,14 +126,12 @@ fn run() -> i64 {
         match core::str::from_utf8(a) {
             Ok(s) => argv.push(String::from(s)),
             Err(_) => {
-                t_putstr("ptyhost: non-utf8 argument\n");
+                eprintln!("ptyhost: non-utf8 argument");
                 return 2;
             }
         }
     }
-    if argv.is_empty() {
-        argv.push(String::from("/bin/ut"));
-    }
+    let argv = libhalcyon::tag::hosted(&argv, None);
 
     // 0. The Beacon tier this relay declares to the program it hosts
     //    (KAUA-TERM.md R1; H-4d): the inherited word iff this host's own
@@ -129,7 +141,9 @@ fn run() -> i64 {
     //    it. Written before the spawn: the app's env is a deep copy of ours.
     let tier = ptyhold::relayed_tier();
     if !ptyhold::declare_beacon(tier) {
-        t_putstr("ptyhost: /env/BEACON write failed (the hosted program inherits the caller's tier)\n");
+        eprintln!(
+            "ptyhost: /env/BEACON write failed (the hosted program inherits the caller's tier)"
+        );
     }
 
     // 1. Mint: the returned master fd IS this host's endpoint (ptyhold owns
@@ -137,15 +151,15 @@ fn run() -> i64 {
     let master = match Master::mint() {
         Ok(m) => m,
         Err(HoldError::Mint) => {
-            t_putstr("ptyhost: open(/dev/pts/ptmx) failed\n");
+            eprintln!("ptyhost: open(/dev/pts/ptmx) failed");
             return 2;
         }
         Err(HoldError::Fstat) => {
-            t_putstr("ptyhost: fstat(master) failed\n");
+            eprintln!("ptyhost: fstat(master) failed");
             return 2;
         }
         Err(HoldError::NotMaster) => {
-            t_putstr("ptyhost: ptmx qid is not a pts master\n");
+            eprintln!("ptyhost: ptmx qid is not a pts master");
             return 2;
         }
         Err(_) => return 2,
@@ -174,12 +188,12 @@ fn run() -> i64 {
     let child = match master.spawn_on_slave(&argv) {
         Ok(c) => c,
         Err(HoldError::OpenSlave) => {
-            t_putstr("ptyhost: open(slave) failed\n");
+            eprintln!("ptyhost: open(slave) failed");
             let _ = unsafe { t_close(mfd) };
             return 2;
         }
         Err(HoldError::Spawn) => {
-            t_putstr("ptyhost: spawn failed\n");
+            eprintln!("ptyhost: spawn failed");
             let _ = unsafe { t_close(mfd) };
             return 2;
         }
@@ -205,7 +219,7 @@ fn run() -> i64 {
         }
         .is_err()
     {
-        t_putstr("ptyhost: input pump spawn failed (output-only)\n");
+        eprintln!("ptyhost: input pump spawn failed (output-only)");
     }
 
     // 6. The output pump (master -> outer fd 1) on THIS thread: it ends

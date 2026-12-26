@@ -24,7 +24,8 @@ int p9_transport_init(struct p9_transport *t,
                        struct p9_transport_ops ops,
                        u8 *recv_buf, size_t recv_cap) {
     if (!t) return -1;
-    if (!ops.send || !ops.recv || !ops.close || !ops.recv_ready || !ops.recv_now)
+    if (!ops.send || !ops.recv || !ops.close || !ops.recv_ready || !ops.recv_now ||
+        !ops.send_ready)
         return -1;
     if (!recv_buf) return -1;
     if (recv_cap < P9_HDR_LEN) return -1;  // need room for at least a header
@@ -253,11 +254,15 @@ bool p9_transport_recv_ready(struct p9_transport *t, struct poll_waiter *pw) {
     return t->ops.recv_ready(t->ops.ctx, pw);
 }
 
+bool p9_transport_server_starved(const struct p9_transport *t) {
+    if (!t || t->magic != P9_TRANSPORT_MAGIC || !t->ops.server_starved) return false;
+    return t->ops.server_starved(t->ops.ctx);
+}
+
 bool p9_transport_send_ready(struct p9_transport *t, size_t need,
                              struct poll_waiter *pw) {
     if (!t || t->magic != P9_TRANSPORT_MAGIC) return true;
     if (t->state == P9_TRANS_CLOSED) return true;
-    if (!t->ops.send_ready) return false;
     return t->ops.send_ready(t->ops.ctx, need, pw);
 }
 

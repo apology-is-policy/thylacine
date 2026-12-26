@@ -137,6 +137,12 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
                          const u8 **out_data, u32 *out_len);
 #endif // KERNEL_TESTS
 
+// The GIC INTID of the first interrupt that the first node compatible with `compat`
+// names, and whether its line is level-triggered. The node's `interrupts` are the
+// universal three cells <type number flags>. False if there is no such node or property,
+// or if the interrupt is not an SPI (I-15: nothing is assumed in its place).
+bool dtb_get_compat_spi(const char *compat, u32 *out_intid, bool *out_level);
+
 // PCI INTx -> GIC INTID routing (pci-1a, the virtio-PCI transport).
 //
 // Parse the PCIe host bridge's `interrupt-map` (compatible =

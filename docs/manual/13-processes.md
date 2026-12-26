@@ -44,7 +44,44 @@ test. Check the spelling of the name: `ut` looks for a name without a `/` in
 `/bin`, `/goroot/bin`, `/clade/bin`, `/viv/bin` and `/viv/abin`, in that order,
 and for a name with a `/` only where it points. When the program was to
 read or write a file with `<` or `>` and that file cannot be opened, the line
-names the file, the program does not run, and `$status` is 1.
+names the file and the reason, the program does not run, and `$status` is 1:
+
+```text
+ut: > /lib/notes: open failed: permission denied
+```
+
+### Know that the output was written
+
+A tool that cannot write its output, for example to a disk that is full, prints
+`write error` after its own name and fails:
+
+```text
+date: write error
+```
+
+`$status` is then 1, or 2 after `cmp` and `grep` and 125 after `env`. What
+follows an `&&` does not run. `cp`, `mv`, `rm` and `mkdir` with `-v` finish their
+work first. `ut` prints the line itself, `ut: write error: no space left`, for
+the output of a script and for a command that ended before `ut` closed the file.
+
+When the reader of a pipe ends early, as `head` does in `yes | head`, the tool
+before it ends without a message and has not failed. `nc` and `con` also send
+what they read. If the reader leaves before they have sent all of it, they print
+`the reader left before all input was sent` and `$status` is 1. They print
+`the connection broke off`, with the same status, when the other side resets the
+connection. What it had sent before is still printed.
+
+### End the input of a command
+
+A command that reads the terminal, such as `cat` without a file, goes on reading
+until its input ends. Press Ctrl-D on an empty line to end it. After text on the
+line, Ctrl-D gives the command that text without a newline, and a second Ctrl-D
+ends the input.
+
+At the prompt of `ut`, Ctrl-D on an empty line ends the shell. A Ctrl-D typed while
+a command runs that does not read it is dropped and does not reach the prompt.
+
+Full-screen programs receive Ctrl-D as a key.
 
 ### Stop a job and continue it
 
@@ -141,8 +178,8 @@ It reports `name`, `pid`, `state` (the word `ps` shows under `STATE`),
 `threads`, `threadcap` (the most threads the
 process may run at once), `cpu_ns`, `ppid`, the owning `principal` and `gid`,
 then the memory lines: `pages` (the charge), `tables`,
-`file`, `children`, `peak` and `budget`. A zombie reports its final figures and
-an `exit` line with its exit status, and a process that died of a fault or a
+`file`, `children`, `peak` and `budget`. A zombie holds no memory, so its charge
+reads 0; it keeps the `peak` of the memory it had last (an exec begins anew), and adds an `exit` line with its exit status, and a process that died of a fault or a
 note adds a `signal` line with the number of the signal it died of. Every
 process's status file is readable by everyone, but `cpu_ns` reads `-` to anyone
 other than the process's owner and the holders of `CAP_HOSTOWNER`.
@@ -235,15 +272,17 @@ status 1, and the console line that reports the fault gives its process ID.
 
 ## Technical Details
 
-The pool is the machine's memory less the reserve. The reserve is an eighth of
-the memory, never less than 256 MiB and never more than half of it. A machine
-with 2 GiB has a pool of 458752 pages and a reserve of 65536 pages.
+The pool is the memory that is free when the first process starts, less the
+reserve. The reserve is an eighth of the machine's memory, never less than
+256 MiB and never more than half of what is free. A machine with 2 GiB has a
+reserve of 65536 pages and a pool of about 420000 pages. The size of the pool
+depends on the size of the system's image, which stays in memory.
 
 Every process's budget defaults to the whole pool. Processes of the kernel's own
 principal are charged but never refused. Before refusing an allocation the pool
 reclaims the pages of cached file images that no process maps.
 
-Each thread costs the pool 9 pages (36 KiB) for its kernel stack and its record,
+Each thread costs the pool 5 pages (20 KiB) for its kernel stack and its record,
 charged when the thread is created and returned when it is freed. A process may
 run 4096 threads at once (its `threadcap`), or as many as the pool can hold on a
 machine where that is fewer, and a child inherits its parent's limit. A thread
@@ -279,7 +318,7 @@ blocked.
 Page tables are charged to the address space when they are installed and
 reclaimed when they empty. A file page is charged to each process that maps it.
 The page map's index pages are charged with the pages they index. `peak` only
-rises, and a zombie reports the peak of its whole life.
+rises until the program is replaced by an exec, and a zombie reports the last one.
 
 A program's main stack is 8 MiB, reserved when the program starts and committed
 a page at a time as it is touched; the `stack` row of `/proc/<pid>/maps` shows

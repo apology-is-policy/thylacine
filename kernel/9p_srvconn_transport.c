@@ -119,6 +119,12 @@ static u64 srvconn_transport_deadline(void *ctx) {
     return srvconn_client_deadline(st->cn);
 }
 
+static bool srvconn_transport_server_starved(void *ctx) {
+    struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;
+    if (!st || st->magic != P9_SRVCONN_TRANSPORT_MAGIC) return false;
+    return srvconn_server_starved(st->cn);
+}
+
 static int srvconn_transport_recv_now(void *ctx, u8 *buf, size_t cap) {
     struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;
     if (!st)                                     return -1;
@@ -217,6 +223,7 @@ struct p9_transport_ops p9_srvconn_transport_ops(struct p9_srvconn_transport *st
     ops.hangup            = srvconn_transport_hangup;
     ops.gone              = srvconn_transport_gone;
     ops.deadline          = srvconn_transport_deadline;
+    ops.server_starved    = srvconn_transport_server_starved;
     ops.ctx               = (void *)st;
     return ops;
 }

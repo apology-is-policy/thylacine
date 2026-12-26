@@ -23,11 +23,14 @@
 // The warden holds CAP_HW_CREATE + the broad allowance (joey spawns it without a
 // narrowing), so it can confer a narrowed allowance + CAP_HW_CREATE on each driver
 // AND on the bus source. Runs PRE-pivot (so the driver + source binaries resolve
-// in devramfs by absolute path). Exit 1 = a bound driver failed. Otherwise, when
-// it started the compositor, it stays resident to keep it (COMPOSITOR-SUPERVISION.md
-// section 3): it writes READY on its stdout, joey's readiness pipe, and restarts
-// the compositor under the driver policy until a clean stop or the budget is
-// spent, then exits 0. With no compositor it exits 0 after binding, writing nothing.
+// in devramfs by absolute path). Exit 1 = a bound driver failed. Otherwise it stays
+// resident for what it keeps: the compositor (COMPOSITOR-SUPERVISION.md section 3)
+// and each standing driver without a name, or whose clients open its name again
+// (`Manifest::is_kept`; NET-SUPERVISION-DESIGN.md). It writes one line
+// on its stdout, joey's readiness pipe -- READY when it keeps the compositor, STAYING
+// when it keeps only drivers -- and restarts what dies under the driver policy until
+// a clean stop or the budget is spent; with nothing left to keep it exits 0. With
+// nothing kept from the start it exits 0 after binding, writing nothing.
 //
 // #230: the warden runs in EVERY build shape, not only joey's THYLA_BOOT_PROBES
 // ladder. It entered the tree at 5c as a bind-loop PROOF and was gated as one;
@@ -46,20 +49,21 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use libthyla_rs::fs::OpenOptions;
+use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::io::{slurp_capped, Read, Write};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::{Child, Command, ExitStatus, Stdio};
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
-use libthyla_rs::{T_CAP_CSPRNG_READ, T_CAP_HW_CREATE, T_SPAWN_PERM_MAY_POST_SERVICE};
+use libthyla_rs::{
+    T_CAP_CSPRNG_READ, T_CAP_HW_CREATE, T_CAP_POWER, T_CAP_TCB_DIAL, T_SPAWN_PERM_MAY_POST_SERVICE,
+};
 
 use libdriver::driver::to_allowance;
 use libdriver::{
     best_match, feed_ready_line, next_step, reconcile_reported_node, resolve, resolve_gathered,
-    BoundResources,
-    DeviceId, DeviceNode, DiscoverySource, Disposition, DtbSource, Keeper, KeeperStep, KeptExit,
-    Lifecycle, Manifest, PciSource, ReadyLine, RunOutcome, SuperviseStep, EXIT_REFUSED,
-    READY_LINE_MAX, RESTART_LIMIT,
+    BoundResources, DeviceId, DeviceNode, DiscoverySource, Disposition, DtbSource, Due,
+    KeeperStep, KeptExit, Lifecycle, Manifest, PciSource, ReadyLine, Restart, RunOutcome,
+    SuperviseStep, Watch, EXIT_REFUSED, READY_LINE_MAX, RESTART_LIMIT,
 };
 
 #[global_allocator]
@@ -77,7 +81,7 @@ macro_rules! say {
 
 /// The compiled-in bind database (v1.0). Each entry is a section-6 manifest; the
 /// driver's binary is `<manifest.name>` (resolved in the namespace by name). The
-/// pl061 GPIO -> `menagerie-probe` proves the I-34 grant on a trivial device; the
+/// fw-cfg window -> `menagerie-probe` proves the I-34 grant on a trivial device; the
 /// `virtio:1` -> `netdev-driver` bind (5d-3) is the first useful driver, bound
 /// through the virtio-mmio bus source's typed identity; the `virtio:16` (GPU id,
 /// undriven) -> `crash-probe` bind (5e-2) exercises bounded restart supervision
@@ -92,8 +96,8 @@ macro_rules! say {
 //
 // #230: this set used to be interleaved with the two TEST FIXTURES below, which
 // mattered the moment the warden stopped being probe-only. `menagerie-probe`
-// binds `arm,pl061` -- a node QEMU-virt really does provide -- so leaving it
-// here would spawn a test fixture on a production boot.
+// binds a node QEMU-virt really does provide, so leaving it here would spawn a
+// test fixture on a production boot.
 const BUILTIN_MANIFESTS: &[&str] = &[
     r#"
 driver "netdev-driver" {
@@ -150,6 +154,7 @@ driver "netd" {
     serves    = "/net"
     restart   = on-crash
     lifecycle = persistent
+    clients   = reopen
     # Sequence numbers, transaction ids and local ports nobody can guess.
     caps      = ["csprng"]
 }
@@ -185,13 +190,30 @@ driver "virtio-serial" {
     lifecycle = persistent
 }
 "#,
+    r#"
+driver "power-key" {
+    abi   = 1
+    binds = ["arm,pl061"]
+    needs {
+        mmio = "node:reg"
+        irq  = "node:interrupts"
+        dma  = "none"
+    }
+    serves    = "none"
+    restart   = on-crash
+    lifecycle = persistent
+    # It ends the machine and stops the file server (POWER-DESIGN.md).
+    caps      = ["power", "tcb-dial"]
+}
+"#,
 ];
 
 // The TEST FIXTURES: bound only when the caller passes `--with-fixtures`
 // (joey does, from inside its THYLA_BOOT_PROBES ladder). They prove the bind
-// machinery itself -- `menagerie-probe` is the 5c grant/narrowing proof on the
-// QEMU-virt pl061, `crash-probe` drives the 5e-2 restart-with-backoff loop --
-// and neither is a device anyone wants brought up on a shipped box.
+// machinery itself -- `menagerie-probe` is the 5c grant/narrowing proof on
+// QEMU-virt's fw-cfg window, which no driver of ours uses, `crash-probe` drives the
+// 5e-2 restart-with-backoff loop -- and neither is a device anyone wants brought up
+// on a shipped box.
 //
 // Kept in ONE binary rather than behind a cargo feature deliberately: the
 // production warden then runs the SAME code the gates exercise, differing only
@@ -201,13 +223,13 @@ const FIXTURE_MANIFESTS: &[&str] = &[
     r#"
 driver "menagerie-probe" {
     abi   = 1
-    binds = ["arm,pl061"]
+    binds = ["qemu,fw-cfg-mmio"]
     needs {
         mmio = "node:reg"
-        irq  = "node:interrupts"
-        dma  = "pool: 64 KiB"
+        irq  = "none"
+        dma  = "none"
     }
-    serves  = "/dev/gpio/%instance"
+    serves  = "/dev/fw-cfg/%instance"
     restart = on-crash
 }
 "#,
@@ -353,7 +375,10 @@ pub extern "C" fn rs_main() -> i64 {
     let mut up = 0u32;
     let mut gave_up = 0u32;
     let mut failed = 0u32;
-    let mut residents = Residents { compositor: None, services: Vec::new() };
+    let mut residents = Residents {
+        kept: Vec::new(),
+        services: Vec::new(),
+    };
 
     // `gather = all` manifests collect EVERY matched node into one grant/Proc
     // (TAPESTRY section 18.7: the compositor's allowance carries all its
@@ -425,21 +450,32 @@ pub extern "C" fn rs_main() -> i64 {
     if failed > 0 {
         return 1;
     }
-    match residents.compositor.take() {
-        Some(kept) => {
-            // joey waits for this line, not for the warden's exit. Nothing is
-            // written to stdout after it, and closing it makes sure: joey has
-            // closed its end, and a write there would raise a pipe note.
-            let mut out = libthyla_rs::io::stdout();
-            if out.write_all(b"READY\n").is_err() {
-                say!("warden: readiness line not written");
-            }
-            // SAFETY: closes the warden's own descriptor 1; nothing holds it.
-            let _ = unsafe { libthyla_rs::t_close(1) };
-            keep_compositor(kept, &residents.services)
-        }
-        None => 0,
+    if residents.kept.is_empty() {
+        return 0;
     }
+    // joey waits for this line, not for the warden's exit, and reads from it
+    // whether a display is to be expected, and by their names which services come
+    // back under the same one. Nothing is written to stdout after it, and closing
+    // it makes sure: joey has closed its end, and a write there would raise a pipe
+    // note.
+    let kept = || residents.kept.iter();
+    let display = kept().any(|k| matches!(k.what, Keep::Compositor));
+    let mut line = String::from(if display { "READY" } else { "STAYING" });
+    for k in kept() {
+        if let Keep::Driver(m) = &k.what {
+            if m.reopen {
+                line.push(' ');
+                line.push_str(&m.name);
+            }
+        }
+    }
+    line.push('\n');
+    if libthyla_rs::io::stdout().write_all(line.as_bytes()).is_err() {
+        say!("warden: readiness line not written");
+    }
+    // SAFETY: closes the warden's own descriptor 1; nothing holds it.
+    let _ = unsafe { libthyla_rs::t_close(1) };
+    keep(residents)
 }
 
 const PAGE: u64 = 0x1000;
@@ -714,55 +750,255 @@ fn supervise(m: &Manifest, grant: &BoundResources, node_name: &str,
     }
 }
 
-/// What the warden keeps after the bind phase: the compositor (its pid, when it
-/// became ready, and the grant a restart is cut from again), and the other
+/// What the warden is left with after the bind phase: what it keeps, and the
 /// services left running, by pid, so their exits can be named.
 struct Residents {
-    compositor: Option<Kept>,
+    kept: Vec<Kept>,
     services: Vec<(i32, String)>,
 }
 
+/// One process the warden starts again when it dies.
 struct Kept {
+    what: Keep,
+    /// Its incarnation, until that is reaped; 0 while there is none.
     pid: i32,
-    ready_ns: u64,
+    /// Where it stands, and its restart budget.
+    watch: Watch,
+    /// What a restart is cut from again.
     grant: BoundResources,
+    /// Refusals in a row, so a long run of them is said sparsely.
+    refusals: u32,
+    /// Its incarnation while that is not ready yet.
+    start: Option<Start>,
 }
 
-/// How a compositor start ended.
-enum Started {
-    /// It wrote READY and runs.
-    Ready(Child),
-    /// It exited before readiness with this code (`None`: it was killed for no
-    /// readiness, or could not be spawned).
-    Exited(Option<i32>),
+enum Keep {
+    Compositor,
+    Driver(Manifest),
 }
 
-fn kept_exit(code: Option<i32>) -> KeptExit {
-    match code {
-        Some(0) => KeptExit::Clean,
-        Some(c) if c as i64 == EXIT_REFUSED => KeptExit::Refused,
-        _ => KeptExit::Crashed,
+/// An incarnation that has not said READY yet.
+struct Start {
+    child: Child,
+    /// Its readiness pipe, until no such line can come any more.
+    pipe: Option<File>,
+    said: Vec<u8>,
+}
+
+fn now_ms() -> u64 {
+    monotonic_ns() / 1_000_000
+}
+
+impl Kept {
+    /// One that is ready already.
+    fn new(what: Keep, pid: i32, grant: &BoundResources) -> Kept {
+        Kept {
+            what,
+            pid,
+            watch: Watch::running(now_ms()),
+            grant: grant.clone(),
+            refusals: 0,
+            start: None,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match &self.what {
+            Keep::Compositor => "compositor",
+            Keep::Driver(m) => m.name.as_str(),
+        }
+    }
+
+    /// Starts its next incarnation. False: it is not kept any longer.
+    fn begin(&mut self) -> bool {
+        let spawned = match &self.what {
+            Keep::Compositor => spawn_compositor(&self.grant),
+            Keep::Driver(m) => spawn_driver(m, &self.grant, true).ok(),
+        };
+        let Some(mut child) = spawned else {
+            return self.ended(None);
+        };
+        self.pid = child.pid();
+        self.watch.started(now_ms());
+        self.start = Some(Start { pipe: child.stdout.take(), child, said: Vec::new() });
+        true
+    }
+
+    /// The readiness pipe, while there is something to hear.
+    fn pipe(&self) -> Option<&File> {
+        self.start.as_ref()?.pipe.as_ref()
+    }
+
+    /// Takes what its incarnation has said: one read, which does not block where
+    /// the pipe is readable.
+    fn hear(&mut self) {
+        let Some(s) = self.start.as_mut() else { return };
+        let Some(pipe) = s.pipe.as_mut() else { return };
+        let mut chunk = [0u8; READY_LINE_MAX];
+        let heard = match pipe.read(&mut chunk) {
+            Ok(n) if n != 0 => feed_ready_line(&mut s.said, &chunk[..n]),
+            _ => ReadyLine::Garbled, // closed or broken: no line can come
+        };
+        match heard {
+            ReadyLine::NeedMore => {}
+            ReadyLine::Garbled => s.pipe = None, // its exit or its time decides
+            ReadyLine::Line(line) if line == "READY" => {
+                self.start = None;
+                self.watch.ready(now_ms());
+                match self.what {
+                    Keep::Compositor => say_compositor_up(self.pid),
+                    Keep::Driver(_) => say!("warden: {} pid={} up again (READY)", self.name(), self.pid),
+                }
+            }
+            ReadyLine::Line(_) => self.end(),
+        }
+    }
+
+    /// Ends an incarnation that did not get ready. It is reaped as any other.
+    fn end(&mut self) {
+        if let Some(s) = self.start.take() {
+            say!("warden: {} failed readiness", self.name());
+            let _ = s.child.kill();
+            self.watch.ending();
+        }
+    }
+
+    /// An exit as the keeper reads it. Only the compositor can be refused by the
+    /// seat; a driver whose policy is `always` is wanted back after a clean one.
+    fn exit(&self, code: Option<i32>) -> KeptExit {
+        match (&self.what, code) {
+            (Keep::Driver(m), Some(0)) if m.restart == Restart::Always => KeptExit::Crashed,
+            (_, Some(0)) => KeptExit::Clean,
+            (Keep::Compositor, Some(c)) if c as i64 == EXIT_REFUSED => KeptExit::Refused,
+            _ => KeptExit::Crashed,
+        }
+    }
+
+    /// Its incarnation has exited with `code` (`None`: it was killed, or could not
+    /// be spawned), so the next one starts after a back-off. False: it is not kept
+    /// any longer.
+    fn ended(&mut self, code: Option<i32>) -> bool {
+        self.pid = 0;
+        self.start = None;
+        let exit = self.exit(code);
+        let before = self.watch.restarts();
+        match self.watch.ended(exit, now_ms()) {
+            KeeperStep::Stop => {
+                say!("warden: {} stopped cleanly -> not restarted", self.name());
+                false
+            }
+            KeeperStep::GiveUp => {
+                say!(
+                    "warden: {} gave up after {} restart(s) -- {}",
+                    self.name(),
+                    self.watch.restarts(),
+                    match self.what {
+                        Keep::Compositor => "the display stays Lictor's",
+                        Keep::Driver(_) => "device unavailable",
+                    }
+                );
+                false
+            }
+            KeeperStep::Restart { delay_ms } => {
+                if exit == KeptExit::Refused && self.watch.restarts() == before {
+                    self.refusals = self.refusals.saturating_add(1);
+                    if self.refusals.is_power_of_two() {
+                        say!(
+                            "warden: {} refused by the seat ({} so far) -> retry after {}ms, not counted",
+                            self.name(),
+                            self.refusals,
+                            delay_ms
+                        );
+                    }
+                } else {
+                    self.refusals = 0;
+                    say!(
+                        "warden: {} -> restart {}/{} after {}ms",
+                        self.name(),
+                        self.watch.restarts(),
+                        RESTART_LIMIT,
+                        delay_ms
+                    );
+                }
+                true
+            }
+        }
     }
 }
 
-/// Wait for the compositor's exit and start it again under the keeper's policy
-/// (`libdriver::Keeper`: the driver budget, cleared by an incarnation that served
-/// 60 s; a start the seat broker refused is retried apart from it for 30 s). The
-/// other services left running are the warden's children too: one that exits is
-/// reaped here and named, and none is restarted. Returns the warden's exit status
-/// once there is nothing to keep.
-fn keep_compositor(kept: Kept, services: &[(i32, String)]) -> i64 {
-    let Kept { mut pid, mut ready_ns, grant } = kept;
-    let mut keeper = Keeper::new();
-    let mut refusals = 0u32;   // in a row, so a long run of them is said sparsely
-    loop {
-        let mut word: i32 = 0;
-        // SAFETY: SVC wrapper; `word` outlives the call.
-        let got = unsafe { libthyla_rs::t_wait_pid_for(-1, libthyla_rs::T_WAIT_PACKED, &mut word) };
-        if got <= 0 {
-            say!("warden: no child left to keep (wait {}); exiting", got);
+/// Keeps what is to be kept: starts each again after it has ended, under its own
+/// `libdriver::Watch` (the driver budget, cleared by an incarnation that served 60 s;
+/// a start the seat broker refused is retried apart from it for 30 s). One loop serves
+/// all, so an end is reaped whatever another waits for. The other services left running
+/// are the warden's children too: one that exits is reaped here and named, and none is
+/// restarted. Returns the warden's exit status once there is nothing to keep.
+fn keep(residents: Residents) -> i64 {
+    let Residents { mut kept, services } = residents;
+    while !kept.is_empty() {
+        let now = now_ms();
+        let idle = kept.iter().filter_map(|k| k.watch.idle_ms(now)).min();
+        if let Some(ms) = idle {
+            listen(&mut kept, ms.min(READY_POLL_MS as u64) as u32);
+        }
+        if !reap(&mut kept, &services, idle.is_none()) {
             return 0;
         }
+        kept.retain_mut(|k| match k.watch.due(now_ms()) {
+            Due::Start => k.begin(),
+            Due::End => {
+                k.end();
+                true
+            }
+            Due::Nothing => true,
+        });
+    }
+    0
+}
+
+/// Waits for at most `ms`, or until one that is not ready yet says something, and
+/// takes what was said. No pipe reports that its writer has exited while another
+/// holds it, so the caller looks for ends in between.
+fn listen(kept: &mut [Kept], ms: u32) {
+    let mut ps = PollSet::with_capacity(kept.len());
+    for pipe in kept.iter().filter_map(|k| k.pipe()) {
+        ps.add(pipe, PollEvents::READ);
+    }
+    let mut fds: Vec<i32> = Vec::new();
+    let mut waited = false;
+    if ps.len() != 0 {
+        if let Ok(results) = ps.poll(PollTimeout::Millis(ms)) {
+            // An error too: the read finds it, and that pipe is not asked again.
+            fds.extend(results.map(|ev| ev.fd));
+            waited = true;
+        }
+    }
+    if !waited {
+        let _ = sleep(Duration::from_millis(ms as u64));
+    }
+    for k in kept.iter_mut() {
+        if k.pipe().is_some_and(|p| fds.contains(&p.as_raw_fd())) {
+            k.hear();
+        }
+    }
+}
+
+/// Reaps every child that has ended; `wait`: waits for one where none has. False:
+/// there is none to wait for.
+fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], mut wait: bool) -> bool {
+    loop {
+        let mut word: i32 = 0;
+        let hang = if wait { 0 } else { libthyla_rs::T_WAIT_WNOHANG };
+        // SAFETY: SVC wrapper; `word` outlives the call.
+        let got = unsafe {
+            libthyla_rs::t_wait_pid_for(-1, libthyla_rs::T_WAIT_PACKED | hang, &mut word)
+        };
+        if got <= 0 {
+            if wait {
+                say!("warden: no child left to keep (wait {}); exiting", got);
+            }
+            return !wait;
+        }
+        wait = false;
         let code = if libthyla_rs::t_wait_if_exited(word) {
             Some(libthyla_rs::t_wait_exitstatus(word))
         } else {
@@ -773,7 +1009,7 @@ fn keep_compositor(kept: Kept, services: &[(i32, String)]) -> i64 {
         } else {
             None
         };
-        if got as i32 != pid {
+        let Some(i) = kept.iter().position(|k| k.pid == got as i32) else {
             let name = services.iter().find(|s| s.0 == got as i32).map(|s| s.1.as_str());
             say!(
                 "warden: {} pid={} exited code={:?} signal={:?} (not restarted)",
@@ -783,124 +1019,94 @@ fn keep_compositor(kept: Kept, services: &[(i32, String)]) -> i64 {
                 signal
             );
             continue;
+        };
+        let k = &mut kept[i];
+        if k.start.is_some() {
+            say!("warden: {} pid={} exited code={:?} before readiness", k.name(), got, code);
+        } else {
+            say!(
+                "warden: {} pid={} exited code={:?} signal={:?} after {} ms",
+                k.name(),
+                got,
+                code,
+                signal,
+                k.watch.served_ms(now_ms())
+            );
         }
-        let mut served_ms = monotonic_ns().saturating_sub(ready_ns) / 1_000_000;
-        say!(
-            "warden: compositor pid={} exited code={:?} signal={:?} after {} ms",
-            pid,
-            code,
-            signal,
-            served_ms
-        );
-        let mut exit = kept_exit(code);
-        loop {
-            let before = keeper.restarts();
-            match keeper.next(exit, served_ms, monotonic_ns() / 1_000_000) {
-                KeeperStep::Stop => {
-                    say!("warden: compositor stopped cleanly -> not restarted");
-                    return 0;
-                }
-                KeeperStep::GiveUp => {
-                    say!(
-                        "warden: compositor gave up after {} restart(s) -- the display stays Lictor's",
-                        keeper.restarts()
-                    );
-                    return 0;
-                }
-                KeeperStep::Restart { delay_ms } => {
-                    if exit == KeptExit::Refused && keeper.restarts() == before {
-                        refusals = refusals.saturating_add(1);
-                        if refusals.is_power_of_two() {
-                            say!(
-                                "warden: compositor refused by the seat ({} so far) -> retry after {}ms, not counted",
-                                refusals,
-                                delay_ms
-                            );
-                        }
-                    } else {
-                        refusals = 0;
-                        say!(
-                            "warden: compositor -> restart {}/{} after {}ms",
-                            keeper.restarts(),
-                            RESTART_LIMIT,
-                            delay_ms
-                        );
-                    }
-                    let _ = sleep(Duration::from_millis(delay_ms as u64));
-                    match start_compositor(&grant) {
-                        Started::Ready(child) => {
-                            pid = child.pid();
-                            ready_ns = monotonic_ns();
-                            break;
-                        }
-                        Started::Exited(c) => {
-                            exit = kept_exit(c);
-                            served_ms = 0;
-                        }
-                    }
-                }
-            }
+        if !k.ended(code) {
+            kept.remove(i);
         }
     }
 }
 
 /// The normal compositor is a separate DMA-only leaf, never a child of the
 /// hardware service. Kernel designation binds its actual process incarnation.
-fn start_compositor(grant: &BoundResources) -> Started {
+fn spawn_compositor(grant: &BoundResources) -> Option<Child> {
     let mut normal = grant.clone();
     normal.mmio.clear(); normal.irq.clear(); normal.pci = None; normal.pci_extra.clear();
     let Ok(desc) = normal.to_descriptor() else {
         say!("warden: compositor descriptor encode failed");
-        return Started::Exited(None);
+        return None;
     };
     let open_null = || OpenOptions::new().read(true).write(true).open("/dev/null");
     let (Ok(nin), Ok(nerr)) = (open_null(), open_null()) else {
         say!("warden: /dev/null open failed; cannot spawn the compositor");
-        return Started::Exited(None);
+        return None;
     };
     let mut cmd = Command::new("/bin/tapestryd");
     cmd.arg(desc).caps(T_CAP_HW_CREATE | T_CAP_CSPRNG_READ)
         .allowance(to_allowance(&normal))
         .perm(T_SPAWN_PERM_MAY_POST_SERVICE | libthyla_rs::T_SPAWN_PERM_SEAT_CLIENT)
         .stdin(Stdio::File(nin)).stdout(Stdio::Piped).stderr(Stdio::File(nerr));
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(error) => { say!("warden: compositor spawn failed {:?}", error); return Started::Exited(None); }
-    };
+    match cmd.spawn() {
+        Ok(child) => Some(child),
+        Err(error) => {
+            say!("warden: compositor spawn failed {:?}", error);
+            None
+        }
+    }
+}
+
+fn say_compositor_up(pid: i32) {
+    say!("warden: Tapestry pid={} READY with DMA-only allowance", pid);
+}
+
+/// Start the compositor in the bind phase, and wait until it says READY: its pid.
+/// One that ends before, or says nothing, is reaped here.
+fn start_compositor(grant: &BoundResources) -> Option<i32> {
+    let mut child = spawn_compositor(grant)?;
     match await_readiness(&mut child) {
         Readiness::Signalled(ref line) if line == "READY" => {
-            say!("warden: Tapestry pid={} READY with DMA-only allowance", child.pid());
-            Started::Ready(child)
+            say_compositor_up(child.pid());
+            return Some(child.pid());
         }
         Readiness::Exited(status) => {
-            say!("warden: compositor pid={} exited code={:?} before readiness", child.pid(), status.code());
-            Started::Exited(status.code())
+            say!(
+                "warden: compositor pid={} exited code={:?} before readiness",
+                child.pid(),
+                status.code()
+            );
         }
         _ => {
             say!("warden: compositor failed readiness");
             let _ = child.kill();
             let _ = child.wait();
-            Started::Exited(None)
         }
     }
+    None
 }
 
-/// Spawn the driver once for a conferred grant and watch it declare itself --
-/// the confer + one run attempt. Encodes the grant into the argv descriptor + the
-/// kernel allowance (both from one `BoundResources`), spawns the driver narrowed,
-/// then reads its readiness line: a `persistent` service (`READY`) is left running
-/// past the bind phase; a `transient` service (`READY`) is brought up then torn
-/// down via DeviceRemoved (revoke + group-terminate); a one-shot proof (EOF, no
-/// line) is reaped for its exit code. Returns the run's outcome;
-/// `supervise` applies the restart policy. The confer inputs are recomputed each
-/// attempt (pure functions of the grant -- cheap; a restart re-confers cleanly).
-/// `again`: an earlier run of this driver crashed or was ended.
-fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents, again: bool) -> RunOutcome {
+/// Spawn the driver for a conferred grant: the confer. Encodes the grant into the
+/// argv descriptor + the kernel allowance (both from one `BoundResources`) and
+/// spawns the driver narrowed, its stdout a pipe for the readiness line. The confer
+/// inputs are recomputed each time (pure functions of the grant -- cheap; a restart
+/// re-confers cleanly). `again`: an earlier run of this driver crashed or was ended.
+fn spawn_driver(m: &Manifest, grant: &BoundResources, again: bool) -> Result<Child, RunOutcome> {
     let desc = match grant.to_descriptor() {
         Ok(d) => d,
         Err(e) => {
             say!("warden: descriptor encode for {} failed {:?}", m.name, e);
-            return RunOutcome::HardFail;
+            return Err(RunOutcome::HardFail);
         }
     };
     let allow = to_allowance(grant);
@@ -920,6 +1126,8 @@ fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents, aga
     fn cap_bit(c: libdriver::manifest::Cap) -> u64 {
         match c {
             libdriver::manifest::Cap::Csprng => T_CAP_CSPRNG_READ,
+            libdriver::manifest::Cap::Power => T_CAP_POWER,
+            libdriver::manifest::Cap::TcbDial => T_CAP_TCB_DIAL,
         }
     }
     let extra = m.caps.iter().fold(0u64, |acc, c| acc | cap_bit(*c));
@@ -939,10 +1147,10 @@ fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents, aga
     // so the kernel's per-bit grant gate (console-attached OR already-holds)
     // lets the warden confer it without being console-attached itself (the
     // #827b one-hop delegation, extended joey->warden->netd). Gated on the
-    // persistent lifecycle: a transient driver (the DeviceRemoved demo) serves
-    // no namespace and is conferred nothing -- the grant is exactly as narrow as
-    // the service that needs it.
-    if m.lifecycle == Lifecycle::Persistent {
+    // persistent lifecycle and a name in the manifest: a transient driver (the
+    // DeviceRemoved demo) and one that serves nothing (power-key) are conferred
+    // nothing -- the grant is exactly as narrow as the service that needs it.
+    if m.lifecycle == Lifecycle::Persistent && m.serves_a_name() {
         // Boot-compiled designation, never a manifest-supplied permission.
         // Both seat processes remain hardware-allowance leaves.
         let seat = if m.name == "lictor" {
@@ -968,18 +1176,27 @@ fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents, aga
     let open_null = || OpenOptions::new().read(true).write(true).open("/dev/null");
     let (Ok(nin), Ok(nerr)) = (open_null(), open_null()) else {
         say!("warden: /dev/null open failed; cannot spawn {}", m.name);
-        return RunOutcome::HardFail;
+        return Err(RunOutcome::HardFail);
     };
     cmd.stdin(Stdio::File(nin))
         .stdout(Stdio::Piped)
         .stderr(Stdio::File(nerr));
 
-    let mut child = match cmd.spawn() {
+    cmd.spawn().map_err(|e| {
+        say!("warden: spawn {} failed {:?}", m.name, e);
+        RunOutcome::HardFail
+    })
+}
+
+/// One run attempt: start the driver and watch it declare itself. A `persistent`
+/// one (`READY`) is left running past the bind phase; a `transient` service
+/// (`READY`) is brought up then torn down via DeviceRemoved (revoke +
+/// group-terminate); a one-shot proof (EOF, no line) is reaped for its exit code.
+/// Returns the run's outcome; `supervise` applies the restart policy.
+fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents, again: bool) -> RunOutcome {
+    let mut child = match spawn_driver(m, grant, again) {
         Ok(c) => c,
-        Err(e) => {
-            say!("warden: spawn {} failed {:?}", m.name, e);
-            return RunOutcome::HardFail;
-        }
+        Err(outcome) => return outcome,
     };
     let pid = child.pid();
 
@@ -1022,9 +1239,10 @@ fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents, aga
                     // A standing service (netd): leave it RUNNING. The Child is
                     // dropped un-waited -- Child::drop neither reaps nor kills
                     // (process.rs) -- so the service keeps serving past the bind
-                    // phase. While the warden keeps the compositor it reaps the
-                    // service if it exits (keep_compositor); once the warden exits
-                    // it reparents to the orphan-adopter. Its hardware allowance is
+                    // phase. While the warden stays it reaps the service if it
+                    // exits, and starts it again if it is one to keep (`keep`);
+                    // once the warden exits it reparents to the orphan-adopter.
+                    // Its hardware allowance is
                     // bound to its own Proc (confer-at-spawn, #160), not the
                     // warden's, so the warden's exit neither revokes the device nor
                     // reaps the service.
@@ -1034,22 +1252,20 @@ fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents, aga
                         pid
                     );
                     if m.name == "lictor" {
-                        match start_compositor(grant) {
-                            Started::Ready(c) => {
-                                residents.compositor = Some(Kept {
-                                    pid: c.pid(),
-                                    ready_ns: monotonic_ns(),
-                                    grant: grant.clone(),
-                                });
-                            }
-                            Started::Exited(_) => {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return RunOutcome::Exited(None);
-                            }
-                        }
+                        let Some(pid) = start_compositor(grant) else {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return RunOutcome::Exited(None);
+                        };
+                        residents.kept.push(Kept::new(Keep::Compositor, pid, grant));
                     }
-                    residents.services.push((pid, m.name.clone()));
+                    if m.is_kept() {
+                        residents
+                            .kept
+                            .push(Kept::new(Keep::Driver(m.clone()), pid, grant));
+                    } else {
+                        residents.services.push((pid, m.name.clone()));
+                    }
                     RunOutcome::Served
                 }
                 Lifecycle::Transient => {

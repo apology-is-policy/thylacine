@@ -61,19 +61,22 @@ use core::cell::RefCell;
 #[cfg(feature = "guest")]
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "guest")]
-use libhalcyon::fund::{funded_bytes, Figures, Leaves};
+use libhalcyon::fund::{funded_bytes, Figures, Keep, Leaves};
 #[cfg(feature = "guest")]
 use libthyla_rs::loom::{RegisteredBuffer, Ring, Sqe, ENTER_GETEVENTS, SETUP_SQPOLL};
 #[cfg(feature = "guest")]
 use libthyla_rs::{
-    account::{AccountQuery, ACCOUNT_SELF, CLASS_ALLOC},
-    t_account_query, t_close, t_open, t_read, t_voucher_close, t_voucher_create, t_weft_map, t_write, T_ORDWR,
+    account::ACCOUNT_SELF,
+    t_close, t_open, t_read, t_voucher_close, t_voucher_create, t_weft_map, t_write, T_ORDWR,
     T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 
 pub mod admission;
+pub mod offers;
 pub mod ordered;
+pub mod relief;
 pub mod seat;
+pub mod window;
 mod ring;
 
 /// H-4b-3: the env var the layout-restore tool seeds into a spawned child's
@@ -450,8 +453,9 @@ const EV_CAP: usize = 4 * TEVENT_LEN;
 /// thread makes on the session (presents, ctl verbs, the pane-tree reads,
 /// `destroy`, the fire-and-forget clunk of every closed fd) need tags of
 /// their own. The table was 64 wide when 48 was chosen; since ARCH 21.11 it
-/// grows, and ring ops hold at most the async share (`P9_ASYNC_MAX`, 16384),
-/// so 48 is the ring's bound, not the kernel's. halcyond's worst case is 36.
+/// grows, and ring ops hold at most a quarter of it: 64 of the 256 tags that
+/// a session has whatever memory there is, more where it can grow. So 48 is
+/// the ring's bound, not the kernel's. halcyond's worst case is 36.
 /// (The Loom registers 64 handles; the SQ holds 128.)
 pub const MAX_RING_SURFACES: usize = 48;
 const RING_ENTRIES: u32 = 128;
@@ -628,13 +632,21 @@ impl Surface {
     /// the surface is up, for at most `within_ms` (`COMPOSITOR_RETURN_MS`).
     /// Drop the old surface first: its mapping must go before the reaper's.
     pub fn fullscreen_within(within_ms: u64) -> Result<Surface, TapError> {
+        Self::made_within(within_ms, 0, Self::fullscreen_on)
+    }
+
+    fn made_within(
+        within_ms: u64,
+        flags: u32,
+        make: impl Fn(&EventRing) -> Result<Surface, TapError>,
+    ) -> Result<Surface, TapError> {
         let start = libthyla_rs::time::monotonic_ns();
         let end = start.saturating_add(within_ms.saturating_mul(1_000_000));
         let mut pace = Reattach::within(start, within_ms);
         loop {
             let now = libthyla_rs::time::monotonic_ns();
-            let made = EventRing::connect_within(end.saturating_sub(now) / 1_000_000, 0)
-                .and_then(|ring| Self::fullscreen_on(&ring));
+            let made = EventRing::connect_within(end.saturating_sub(now) / 1_000_000, flags)
+                .and_then(|ring| make(&ring));
             match made {
                 Err(TapError::Gone) => {}
                 other => return other,
@@ -680,7 +692,7 @@ impl Surface {
 
     /// The room there has to be for its pixels at `w` by `h`, with what they leave.
     pub fn needs(&self, w: u32, h: u32) -> u64 {
-        self.leaves.need(self.ring.core.borrow().keep, w, h)
+        self.ring.needs(self.leaves, w, h)
     }
 
     /// H-3c: a Role::Menu surface on `ring` -- the one ephemeral menu the
@@ -1611,7 +1623,7 @@ struct RingCore {
     /// Pumps in a row that reaped only refused reads (`ring::refusal_streak`).
     refusals: u32,
     /// `EventRing::keep_free`.
-    keep: u64,
+    keep: Keep,
     /// A read ended with the kernel's device-gone completion: the compositor
     /// is gone, and every surface on this ring with it. Never cleared; a
     /// client re-attaches on a new ring.
@@ -1744,7 +1756,7 @@ impl EventRing {
             root: OwnedFd(root),
             layout_hint: false,
             refusals: 0,
-            keep: 0,
+            keep: Keep::NONE,
             gone: false,
             asks: 0,
         };
@@ -1755,28 +1767,23 @@ impl EventRing {
         Ok(EventRing { core: Rc::new(RefCell::new(core)) })
     }
 
-    /// Keep `bytes` of the room that this program's account has: pixels that would leave less than
+    /// Keep so much of the room that this program's account has: pixels that would leave less than
     /// their surface has to (`Leaves`) are refused here as the account itself refuses them, with
     /// nothing sent. Heap and pixels are paid by one account, and the kernel ends a program that
     /// touches a heap page there is no room for.
-    pub fn keep_free(&self, bytes: u64) {
-        self.core.borrow_mut().keep = bytes;
+    pub fn keep_free(&self, keep: Keep) {
+        self.core.borrow_mut().keep = keep;
     }
 
     /// What this program's account says of the memory for pixels, with nothing taken off for what is
     /// kept. No room when it cannot be asked.
     pub fn figures(&self) -> Figures {
-        let mut q = AccountQuery::default();
-        if t_account_query(&mut q) != 0 {
-            return Figures { taken: u64::MAX, room: 0 };
-        }
-        let c = &q.c[CLASS_ALLOC as usize];
-        Figures::new(c.used, c.reserved, c.limit, (q.limiting == CLASS_ALLOC).then_some(q.headroom))
+        relief::figures()
     }
 
-    /// The room there has to be for a window of `w` by `h`, with what it leaves.
-    pub fn needs(&self, w: u32, h: u32) -> u64 {
-        Leaves::Most.need(self.core.borrow().keep, w, h)
+    /// The room there has to be for the pixels of a `w` by `h` surface, with what they leave.
+    pub fn needs(&self, leaves: Leaves, w: u32, h: u32) -> u64 {
+        leaves.need(self.core.borrow().keep, w, h)
     }
 
     /// Whether there is that room. True when nothing is kept: the account then answers when it is
@@ -2095,9 +2102,6 @@ impl RingCore {
                 Ok(false) if !self.gone => {}
                 _ => return self.gone,
             }
-            // A poll-thread ring's wait returns at once until the thread has
-            // taken the read.
-            let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(1));
         }
     }
 

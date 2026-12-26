@@ -332,6 +332,12 @@ impl Repl {
         self.env.stdio_inherit = v;
     }
 
+    /// Set whether the commands of a script get the input this shell was started with
+    /// (`Env::script_input`).
+    pub fn set_script_input(&mut self, v: bool) {
+        self.env.script_input = v;
+    }
+
     /// #94-B-b: record the inherited `/dev/consctl` fd that login forwarded
     /// (`--consctl-fd N`). A session `ut` -- not login -- owns the console line
     /// discipline for the session; LS-7's editor dance reads it from the Env
@@ -363,21 +369,31 @@ impl Repl {
         self.env.job_control.is_some()
     }
 
+    /// The terminal in the line mode of a command: for the program that a shell was started to
+    /// run, and for whatever runs after a shell that leaves. Whether the mode was taken.
+    pub fn lend_terminal(&self) -> bool {
+        match (&self.env.job_control, self.env.consctl_fd) {
+            (Some(_), Some(fd)) => crate::eval::console::set_mode(fd, crate::eval::console::CHILD_MODE),
+            _ => false,
+        }
+    }
+
     /// A shell that leaves gives the terminal back as a command's, to whatever runs next:
     /// in the line mode of one, and to the group that had it, for this shell's own is then
     /// empty and every reader behind it. Only if it still has it: a shell above this one
     /// takes the terminal back when the program between them stops, and would be put behind
     /// that program.
     pub fn leave_terminal(&self) {
-        if let (Some(jc), Some(fd)) = (&self.env.job_control, self.env.consctl_fd) {
+        if let (Some(jc), Some(_)) = (&self.env.job_control, self.env.consctl_fd) {
             // SAFETY: the SYS_TTY_GET_FG wrapper on fd 0, the shell's terminal.
             if unsafe { libthyla_rs::t_tty_get_fg(0) } != jc.own_pgid as i64 {
                 return;
             }
-            crate::eval::console::set_mode(fd, crate::eval::console::CHILD_MODE);
+            self.lend_terminal();
             if let Some(group) = jc.found_pgid {
+                // The mode went to a server, and this shell can have lost the terminal since.
                 // SAFETY: the SYS_TTY_SET_FG wrapper on fd 0, the shell's terminal.
-                let _ = unsafe { libthyla_rs::t_tty_set_fg(0, group) };
+                let _ = unsafe { libthyla_rs::t_tty_set_fg_if(0, group as u32, jc.own_pgid as u32) };
             }
         }
     }
@@ -475,11 +491,10 @@ impl Repl {
         // this shell was started by. Its parent has the terminal then, and must not lose it to a
         // shell that nobody waits for. The group in front is the one this shell was started in, or
         // its own where it leads that one: a job's first program, and the terminal's first shell.
-        // SAFETY: the SYS_TTY_GET_FG wrapper on fd 0, the shell's terminal.
-        let front = unsafe { libthyla_rs::t_tty_get_fg(0) };
-        if front != found_pgid.unwrap_or(own_pgid) as i64
-            || unsafe { libthyla_rs::t_tty_set_fg(0, own_pgid) } < 0
-        {
+        // The kernel compares and seats in one step.
+        let expected = found_pgid.unwrap_or(own_pgid);
+        // SAFETY: the SYS_TTY_SET_FG wrapper on fd 0, the shell's terminal.
+        if unsafe { libthyla_rs::t_tty_set_fg_if(0, own_pgid as u32, expected as u32) } < 0 {
             t_putstr("ut: pts session: tty_set_fg failed\n");
             // SAFETY: closes the fd opened above, which nobody else has.
             let _ = unsafe { libthyla_rs::t_close(ctl) };
@@ -1101,6 +1116,30 @@ impl Repl {
             }
         }
         self.exit_code()
+    }
+
+    /// Run one program that this shell was started for (`ut --run`), before the first
+    /// prompt, with all that a typed command gets. `Some` is its status, and the shell's.
+    /// `None`: it was stopped. It is in the list of jobs then, and the caller goes on as a
+    /// session, since a terminal with a stopped program and no prompt could only be closed.
+    pub fn run_program(&mut self, argv: &[String], out: &mut dyn IoWrite) -> Option<i32> {
+        self.set_line_running(true);
+        self.zone_open(out, beacon::sink::Zone::Output);
+        self.mark_cmd(out, &argv.join(" "));
+        let _ = out.flush();
+        crate::eval::run_program(&mut self.env, argv);
+        let stopped = !self.env.jobs().is_empty();
+        self.deliver_notes();
+        let status = self.exit_code();
+        let _ = out.flush();
+        self.mark_exit(out, status as i64);
+        self.zone_close(out);
+        let _ = out.flush();
+        if stopped && self.env.exit_requested().is_none() {
+            self.set_line_running(false);
+            return None;
+        }
+        Some(status)
     }
 
     /// Bind a script's positional parameters at the current (global) scope,

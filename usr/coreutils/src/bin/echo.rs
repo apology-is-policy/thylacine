@@ -2,9 +2,8 @@
 // trailing newline unless -n. Bytes pass through verbatim (no backslash
 // escapes -- that is `echo -e`, a bash extension out of scope here).
 //
-// Output goes to fd 1 (io::out). v1.0 caveat (DOC-GAP G06): standalone, fd
-// 1 may be unwired, so output is visible only in a pipeline / redirect /
-// parent-inherited fd.
+// A line leaves in one write, its newline with it: a control file takes each
+// write as a command of its own, and `echo add 10.0.0.5 24 > ctl` is one.
 
 #![no_std]
 #![no_main]
@@ -13,7 +12,7 @@
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::io;
+use libthyla_rs::io::OutSink;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
@@ -45,18 +44,19 @@ fn run(args: Args) -> i64 {
         idx += 1;
     }
 
+    let mut out = OutSink::new();
     let mut first = true;
     while let Some(a) = args.get(idx) {
         if !first {
-            io::out(b" ");
+            out.put(b" ");
         }
-        io::out(a);
+        out.put(a);
         first = false;
         idx += 1;
     }
 
     if newline {
-        io::out(b"\n");
+        out.put(b"\n");
     }
-    0
+    out.finish("echo", 0)
 }

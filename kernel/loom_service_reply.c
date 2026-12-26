@@ -21,7 +21,7 @@ int loom_private_reply_capture(const struct loom_service_reply_expect *e, int st
     case P9_TWALK:
         if (e->walk_names>1 || d->nwqid!=e->walk_names ||
             d->bound_new_fid!=e->new_fid) return -T_E_IO;
-        if (e->walk_names) r.qid=d->qids[0];
+        if (e->walk_names) r.qid=d->body.qids[0];
         break;
     case P9_TLOPEN:
         r.qid=d->open_qid;r.iounit=d->open_iounit;
@@ -40,8 +40,8 @@ int loom_private_reply_capture(const struct loom_service_reply_expect *e, int st
         r.result=(s32)d->write_count;
         break;
     case P9_TGETATTR:
-        if ((d->attr.valid&e->attr_mask)!=e->attr_mask) return -T_E_IO;
-        reply_copy(&r.attr,&d->attr,sizeof(r.attr));
+        if ((d->body.attr.valid&e->attr_mask)!=e->attr_mask) return -T_E_IO;
+        reply_copy(&r.attr,&d->body.attr,sizeof(r.attr));
         break;
     case P9_TCLUNK: break;
     default: return -T_E_OPNOTSUPP;

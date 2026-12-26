@@ -43,6 +43,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/loom.h>
 #include <thylacine/dev9p.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/path.h>
 #include <thylacine/pipe.h>
 #include <thylacine/poll.h>
@@ -60,6 +61,7 @@
 #include <thylacine/weft.h>
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/timer.h"
+#include "../../mm/phys.h"             // the user pool
 #include "../../mm/slub.h"             // kzalloc (the back-pressure buffers)
 
 // =============================================================================
@@ -96,17 +98,20 @@ static void drop_test_proc(struct Proc *p) {
 // exists. NULL: the connection keeps the no-name it is born with.
 static struct Path *g_sc_conn_name;
 
+static bool g_sc_server_is_system;
+static bool g_sc_bulk;              // the service asks for the bulk ring class
 static struct SrvConn *open_byte_mode_pair_decl(struct Proc **out_server,
                                                  struct Proc **out_client,
                                                  int *out_svc_h, int *out_conn_h,
                                                  bool cape, bool remote) {
     struct Proc *server = make_marked_test_proc();
     if (!server) return NULL;
+    if (g_sc_server_is_system) server->principal_id = PRINCIPAL_SYSTEM;
 
     // create=post (byte mode) on a transient boot /srv root.
     struct Spoor *proot = devsrv_attach_registry(srv_boot_registry());
     if (!proot) { drop_test_proc(server); return NULL; }
-    int svc_h = devsrv_post_listener(server, proot, "btest", 5, SRV_MODE_BYTE, false, cape, remote);
+    int svc_h = devsrv_post_listener(server, proot, "btest", 5, SRV_MODE_BYTE, g_sc_bulk, cape, remote);
     spoor_clunk(proot);
     if (svc_h < 0) { drop_test_proc(server); return NULL; }
 
@@ -1444,16 +1449,18 @@ void test_9p_srvconn_transport_reader_unwinds_mid_frame_stop(void) {
 //    and the back-pressured sender takes the role itself and waits for a reply
 //    or room. A reply arriving with c2s still full must be read (the reply
 //    hook: on pipes the replies and the room are two rings); then the drain.
-//  - The observe legs: a test hook drains c2s between the failed push and the
-//    wait's room sample, holding nothing, so the drain's walk runs before the
-//    wait's hook exists; only the sample can see that room (park and pump).
+//  - The observe legs: there is room, and the sender's first look does not see
+//    it, as when the server drains c2s between that look and the wait. The
+//    drain's walk ran before the wait's hook existed, and nothing walks again;
+//    only the look that files the hook can see that room (park and pump).
 // RED before M65 in the park and room steps: the park waited for a reply and
 // the self-pump blocked in recv.
 // =============================================================================
 
 #define BP_MAX     17u   // the frames c2s holds + 2, for either backend
 #define BP_PREFIX  32u   // a Twrite's header + fid + offset + count: what an answer reads
-#define BP_GAP     64u   // what the Twrites leave free in c2s: under a Twrite, over a Tfsync
+#define BP_GAP     128u  // what the Twrites leave free in c2s: under a Twrite, over a Tfsync, and
+                         // over the 105 bytes that a Twrite asks for beyond its size (ARCH 21.13)
 #define BP_PUSHES  4u    // the Tfsyncs (15 bytes) that gap holds
 _Static_assert(BP_PUSHES * 15u <= BP_GAP, "every push of a park leg fits the gap");
 #define BP_PIPE_MSIZE 4096u          // a pipe mount's msize: the ring's whole size
@@ -1735,7 +1742,7 @@ static void bp_setup(struct bp_rig *r, bool pipe) {
 
 static bool bp_premise(const struct bp_rig *r) {
     return r->open && g_bp_proc && r->frame > 0 && r->fit >= 2u &&
-           r->fit + 2u <= BP_MAX && r->cap - r->fit * r->frame >= 15u;
+           r->fit + 2u <= BP_MAX && r->cap - r->fit * r->frame >= BP_GAP;
 }
 
 // Answer every request -- the drained ones not yet answered, then whatever
@@ -1743,7 +1750,6 @@ static bool bp_premise(const struct bp_rig *r) {
 // session releases the rest. Then join, and take the rig down; a writer that
 // never returns is left with its Proc and client rather than freed under it.
 static void bp_teardown(struct bp_rig *r) {
-    p9_client_test_set_backpressure_hook(NULL, NULL);
     if (r->open) {
         for (u32 i = g_bp_nanswered; i < g_bp_nheld; i++) bp_answer(r, g_bp_held[i]);
         u64 dl = timer_now_ns() + 2ull * TEST_YIELD_BUDGET_NS;
@@ -1900,9 +1906,9 @@ static void bp_pump_leg(bool pipe, int drain) {
     // The one writer asleep holding the role it took: the self-pump.
     if (spawned)
         TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
-                              fx_sc_client()->send_waiters == 0u);
+                              fx_sc_client()->send_waiters == 1u);
     bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 0u &&
+                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 1u &&
                    g_bp_returned == 0u;
     u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;   // vote M66
     // The reply arm: a reply with c2s still full must be read.
@@ -1929,72 +1935,57 @@ static void bp_pump_leg(bool pipe, int drain) {
     TEST_ASSERT(arrived, "the self-pumping sender's frame reached c2s once the server drained it, no reply sent");
 }
 
-// The observe legs' hook: in the back-pressured sender, after its failed push,
-// before its room sample, c->lock dropped -- drain every Twrite once.
-static struct bp_rig *g_bp_hook_rig;
-static volatile u32   g_bp_hook_calls;
-static volatile bool  g_bp_hook_full, g_bp_hook_reader, g_bp_hook_drained;
-static volatile bool  g_bp_hook_done;   // set last: the drain is over
+// The observe legs' transport: its first look for room says no, over a ring that has
+// room. Every later look is the transport's own.
+static bool (*g_bp_look)(void *ctx, size_t need, struct poll_waiter *pw);
+static volatile u32  g_bp_looks;        // all of them
+static volatile bool g_bp_first_bare;   // the first filed no hook ...
+static volatile bool g_bp_first_room;   // ... and there was room
+static volatile bool g_bp_first_reader; // with a reader elected
 
-static void bp_hook_drain(struct p9_client *c) {
-    (void)c;
-    if (__atomic_fetch_add(&g_bp_hook_calls, 1u, __ATOMIC_ACQ_REL) != 0) return;
-    struct bp_rig *r = g_bp_hook_rig;
-    g_bp_hook_full   = bp_c2s_full(r);
-    g_bp_hook_reader = fx_sc_client()->reader_active;
-    bool ok = true;
-    for (u32 i = 0; ok && i < r->fit; i++) ok = bp_take_held(r);
-    g_bp_hook_drained = ok && !bp_c2s_has(r);
-    __atomic_store_n(&g_bp_hook_done, true, __ATOMIC_RELEASE);
+static bool bp_look_misses_once(void *ctx, size_t need, struct poll_waiter *pw) {
+    if (__atomic_fetch_add(&g_bp_looks, 1u, __ATOMIC_ACQ_REL) != 0) return g_bp_look(ctx, need, pw);
+    g_bp_first_bare   = pw == NULL;
+    g_bp_first_room   = g_bp_look(ctx, need, NULL);
+    g_bp_first_reader = fx_sc_client()->reader_active;
+    return false;
 }
 
 // An observe leg, either backend: `park` -- a reader elected, so the sender
-// parks; else none, so it self-pumps.
+// would park; else none, so it would pump.
 static void bp_observe_leg(bool pipe, bool park) {
     struct bp_rig r;
     bp_setup(&r, pipe);
-    g_bp_hook_rig = &r;
-    g_bp_hook_calls = 0;
-    g_bp_hook_full = g_bp_hook_reader = g_bp_hook_drained = false;
-    g_bp_hook_done = false;
+    g_bp_looks = 0;
+    g_bp_first_bare = g_bp_first_room = g_bp_first_reader = false;
     bool premise = bp_premise(&r);
-    bool filled = premise;
-    if (park) {
-        for (u32 i = 0; filled && i < r.fit; i++) filled = bp_spawn(&r);
-        if (filled)
-            TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                                  fx_sc_client()->reader_active);
-        filled = filled && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                 fx_sc_client()->reader_active && g_bp_returned == 0u;
-    } else {
-        for (u32 i = 0; filled && i < r.fit; i++) filled = bp_submit_write(&r);
-        filled = filled && bp_c2s_full(&r) && !fx_sc_client()->reader_active;
-    }
+    bool ready = premise && (!park || bp_spawn(&r));
+    if (ready && park)
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && bp_c2s_used(&r) == r.frame &&
+                              fx_sc_client()->reader_active);
+    ready = ready && fx_sc_client()->reader_active == park &&
+            bp_c2s_used(&r) == (park ? r.frame : 0u) && !bp_c2s_full(&r);
     u64  parks0 = fx_sc_client()->send_parks;
+    u32  before = bp_c2s_used(&r);
     bool spawned = false;
-    if (filled) {
-        p9_client_test_set_backpressure_hook(fx_sc_client(), bp_hook_drain);
+    if (ready) {
+        g_bp_look = fx_sc_client()->transport.ops.send_ready;
+        fx_sc_client()->transport.ops.send_ready = bp_look_misses_once;
         spawned = bp_spawn(&r);
     }
-    if (spawned)
-        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_bp_hook_done, __ATOMIC_ACQUIRE) &&
-                              bp_c2s_has(&r));
-    bool hooked = spawned && g_bp_hook_done && g_bp_hook_calls == 1u && g_bp_hook_full &&
-                  g_bp_hook_reader == park && g_bp_hook_drained;
-    bool arrived = hooked && bp_c2s_has(&r) && bp_take_held(&r);
+    if (spawned) TEST_YIELD_UNTIL_SOFT(bp_c2s_used(&r) == before + r.frame);
+    bool arrived = spawned && bp_c2s_used(&r) == before + r.frame;
     bool never_parked = fx_sc_client()->send_parks == parks0;
-    p9_client_test_set_backpressure_hook(NULL, NULL);
-    u32 nheld = g_bp_nheld;
+    u32  looks = g_bp_looks;
+    if (ready) fx_sc_client()->transport.ops.send_ready = g_bp_look;
     bp_teardown(&r);
-    g_bp_hook_rig = NULL;
     TEST_ASSERT(premise, "premise: an OPEN client whose c2s holds >= 2 Twrites and a Tfsync more");
-    TEST_ASSERT(filled, park ? "premise: c2s full of sync Twrites, every writer asleep, one the reader"
-                             : "premise: c2s full of async Twrites and no reader elected");
-    TEST_ASSERT(hooked, park ? "premise: the hook ran once, at a full c2s with a reader elected, and drained it"
-                             : "premise: the hook ran once, at a full c2s with no reader, and drained it");
-    TEST_EXPECT_EQ((u64)nheld, (u64)(r.fit + 1u),
-        "every Twrite drained, and the back-pressured one");
-    TEST_ASSERT(arrived, "the frame reached c2s with no walk after the drain: the room sample saw the room");
+    TEST_ASSERT(ready, park ? "premise: room in c2s, and a sync writer asleep as the reader"
+                            : "premise: c2s empty and no reader elected");
+    TEST_ASSERT(g_bp_first_bare && g_bp_first_room, "premise: the sender's first look missed the room");
+    TEST_ASSERT(g_bp_first_reader == park, "premise: with a reader elected, or with none");
+    TEST_ASSERT(looks >= 3u, "it looked again, and once more before it built");
+    TEST_ASSERT(arrived, "the frame reached c2s with no walk after the first look: the second saw the room");
     TEST_ASSERT(never_parked, "the sender never parked");
 }
 
@@ -2039,9 +2030,9 @@ void test_9p_srvconn_transport_backpressured_open_session_takes_no_deadline(void
     bool spawned = no_reader && bp_spawn(&r);
     if (spawned)
         TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
-                              fx_sc_client()->send_waiters == 0u);
+                              fx_sc_client()->send_waiters == 1u);
     bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 0u &&
+                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 1u &&
                    g_bp_returned == 0u;
     u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;
     bool waited = false;
@@ -2065,13 +2056,13 @@ void test_9p_srvconn_transport_backpressured_open_session_takes_no_deadline(void
     TEST_ASSERT(arrived, "its frame reached c2s once the server drained it");
 }
 
-// A reply on the tag of a sync op whose frame still waits for room in c2s
-// answers a request the server never received: the demux latches the session
-// dead and the op fails. Applied, it would free the tag with the frame still
-// to go out, and a later op could take that tag and put a second request on
-// the wire under it (I-10). The server guesses the tag here: the one sync op
-// in flight, beside async Twrites that fill c2s.
-void test_9p_srvconn_transport_backpressured_guessed_reply_kills_the_session(void) {
+// A sync op that waits for room holds no tag, so a reply on the tag it will take
+// answers nobody (I-10): the pumping writer reads it, drops it and waits on, the
+// session live. Once there is room its frame goes out on that tag and has an answer
+// of its own. Applied to the writer, the first would end its write with the frame
+// still to go out. The server guesses the lowest free tag, beside the async Twrites
+// that fill c2s.
+void test_9p_srvconn_transport_backpressured_guessed_reply_answers_nobody(void) {
     struct bp_rig r;
     bp_setup(&r, false);
     r.drain = BP_DRAIN_RECV;
@@ -2082,21 +2073,19 @@ void test_9p_srvconn_transport_backpressured_guessed_reply_kills_the_session(voi
     bool spawned = no_reader && bp_spawn(&r);
     if (spawned)
         TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
-                              fx_sc_client()->send_waiters == 0u);
-    // c2s holds the async Twrites alone: the writer's frame is off the wire.
+                              fx_sc_client()->send_waiters == 1u);
+    // c2s holds the async Twrites alone: the writer's frame is nowhere.
     bool pumping = spawned && bp_all_asleep(&r) && fx_sc_client()->reader_active &&
-                   fx_sc_client()->send_waiters == 0u && g_bp_returned == 0u &&
+                   fx_sc_client()->send_waiters == 1u && g_bp_returned == 0u &&
                    bp_c2s_used(&r) == r.fit * r.frame;
-    u32 tag = 0, next = 0;
-    struct p9_rpc *owner = NULL;
-    if (pumping && p9_session_next_sync_owned(&fx_sc_client()->session, &tag)) {
-        next = tag + 1u;
-        if (!p9_session_next_sync_owned(&fx_sc_client()->session, &next))
-            owner = (struct p9_rpc *)p9_session_owner(&fx_sc_client()->session, tag);
-    }
-    bool found = owner && !owner->on_complete && owner->tag == (u16)tag;
-    bool returned = false;
-    if (found) {
+    u32 owned = 0;
+    bool holds = pumping && p9_session_next_sync_owned(&fx_sc_client()->session, &owned) != NULL;
+    u64 held = p9_session_inflight(&fx_sc_client()->session);
+    u32 tag = 0;
+    struct p9_outstanding *e;
+    while ((e = p9_session_entry(&fx_sc_client()->session, (u16)tag)) != NULL && e->active) tag++;
+    bool dropped = false;
+    if (pumping && e) {
         // An Rwrite for that tag, accepting the writer's count.
         u8 req[BP_PREFIX];
         for (u32 i = 0; i < BP_PREFIX; i++) req[i] = 0;
@@ -2108,23 +2097,134 @@ void test_9p_srvconn_transport_backpressured_guessed_reply_kills_the_session(voi
         req[5] = (u8)(tag & 0xffu);
         req[6] = (u8)(tag >> 8);
         bp_answer(&r, req);
-        TEST_YIELD_UNTIL_SOFT(g_bp_returned == 1u);
-        returned = g_bp_returned == 1u;
+        TEST_YIELD_UNTIL_SOFT(fx_sc_client()->demux_orphan == 1u && bp_all_asleep(&r) &&
+                              fx_sc_client()->reader_active);
+        dropped = fx_sc_client()->demux_orphan == 1u && bp_all_asleep(&r) &&
+                  g_bp_returned == 0u && !fx_sc_client()->dead;
     }
-    int wrc = g_bp_rc[0];
-    bool dead = fx_sc_client()->dead;
-    bool async_failed = r.nasync == r.fit;
-    for (u32 i = 0; i < r.nasync; i++)
-        if (!g_bp_async[i].done || g_bp_async[i].status >= 0) async_failed = false;
+    bool arrived = dropped && bp_drain_then_frame(&r);
+    u16  took = arrived ? (u16)(g_bp_req[5] | ((u16)g_bp_req[6] << 8)) : P9_NOTAG;
     bp_teardown(&r);
+    int  wrc = g_bp_rc[0];
     TEST_ASSERT(premise, "premise: an OPEN client whose c2s holds >= 2 Twrites and a Tfsync more");
     TEST_ASSERT(no_reader, "premise: c2s full of async Twrites and no reader elected");
     TEST_ASSERT(pumping, "premise: the sync writer asleep holding the reader role, its frame not in c2s");
-    TEST_ASSERT(found, "premise: its tag, the one sync op's in flight");
-    TEST_ASSERT(returned, "the reply on its tag ended its wait");
-    TEST_ASSERT(dead, "and latched the session dead");
-    TEST_ASSERT(wrc < 0, "the writer failed");
-    TEST_ASSERT(async_failed, "and every async Twrite completed with an error");
+    TEST_ASSERT(!holds, "it holds no tag");
+    TEST_EXPECT_EQ(held, (u64)r.fit, "the async Twrites hold theirs");
+    TEST_ASSERT(dropped, "a reply on the tag it will take is dropped, and it waits on");
+    TEST_ASSERT(arrived, "its frame reached c2s once the server drained it");
+    TEST_EXPECT_EQ((u64)took, (u64)tag, "premise: on the tag that was guessed");
+    TEST_EXPECT_EQ(wrc, 0, "and its own answer completes it");
+}
+
+// The torn leg: the pump leg with a server that writes the first bytes of a reply and
+// then reads c2s with the rest still to come. The reader takes what is there and waits
+// for more of it OR for room. One that went on to the end of the frame would sleep in
+// the transport with its room there, and here for ever, since the rest of the reply
+// comes only after its frame (ARCH 21.13 part 3).
+#define BP_TORN 5u   // inside the header
+
+static bool bp_s2c_empty(const struct bp_rig *r) {
+    if (r->pipe) return (r->rrd->dev->poll(r->rrd, POLLIN, NULL) & POLLIN) == 0;
+    spin_lock(&r->cn->s2c.lock);
+    bool empty = r->cn->s2c.count == 0;
+    spin_unlock(&r->cn->s2c.lock);
+    return empty;
+}
+
+static void bp_torn_leg(bool pipe) {
+    struct bp_rig r;
+    bp_setup(&r, pipe);
+    r.drain = BP_DRAIN_RECV;
+    bool premise = bp_premise(&r);
+    bool submitted = premise;
+    for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
+    submitted = submitted && bp_take_held(&r) && bp_submit_write(&r);
+    bool no_reader = submitted && bp_c2s_full(&r) && !fx_sc_client()->reader_active;
+    bool spawned = no_reader && bp_spawn(&r);
+    if (spawned)
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
+                              fx_sc_client()->send_waiters == 1u);
+    bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
+                   fx_sc_client()->reader_active && g_bp_returned == 0u;
+    u8  resp[64];
+    int rl = pumping ? canonical_responder(NULL, g_bp_held[0], BP_PREFIX, resp, sizeof(resp)) : 0;
+    bool torn = pumping && rl > (int)BP_TORN;
+    if (torn) {
+        bp_reply(&r, resp, (int)BP_TORN);
+        TEST_YIELD_UNTIL_SOFT(bp_s2c_empty(&r) && bp_all_asleep(&r));
+        torn = bp_s2c_empty(&r) && bp_all_asleep(&r) && bp_c2s_full(&r) &&
+               !g_bp_async[0].done && g_bp_returned == 0u;
+    }
+    bool arrived = torn && bp_drain_then_frame(&r);
+    bool early = g_bp_async[0].done;
+    if (torn) {
+        bp_reply(&r, resp + BP_TORN, rl - (int)BP_TORN);
+        g_bp_nanswered = 1;
+        TEST_YIELD_UNTIL_SOFT(g_bp_async[0].done);
+    }
+    bool whole = torn && !early && g_bp_async[0].done && !fx_sc_client()->dead;
+    s32  status = g_bp_async[0].status;
+    bp_teardown(&r);
+    TEST_ASSERT(premise, "premise: an OPEN client whose c2s holds >= 2 Twrites and a Tfsync more");
+    TEST_ASSERT(no_reader, "premise: c2s full of async Twrites, one held off it, and no reader elected");
+    TEST_ASSERT(pumping, "premise: the sync writer asleep holding the reader role it took");
+    TEST_ASSERT(torn, "premise: it took the first bytes of a reply, and sleeps");
+    TEST_ASSERT(arrived, "its frame reached c2s once the server drained it, the reply still torn");
+    TEST_ASSERT(whole, "the rest of the reply completes the op it answers, the session live");
+    TEST_ASSERT(status >= 0, "with its own answer");
+}
+
+// What another thread gives back makes no room, so a waiter that reads and lacks room
+// sleeps through it: its leaving would wake every parked sender once more, for each
+// walk and clunk another program sends. A second sender, parked beside it, hears the
+// signal and parks again: that shows the walk of the list has been and gone. A reader
+// that left has signalled too. Then room wakes it (ARCH 21.13 part 3).
+void test_9p_srvconn_transport_progress_leaves_a_reader_that_lacks_room(void) {
+    struct bp_rig r;
+    bp_setup(&r, false);
+    r.drain = BP_DRAIN_RECV;
+    struct p9_client *c = fx_sc_client();
+    bool premise = bp_premise(&r);
+    bool submitted = premise;
+    for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
+    bool no_reader = submitted && bp_c2s_full(&r) && !c->reader_active;
+    bool spawned = no_reader && bp_spawn(&r);
+    if (spawned)
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && c->reader_active && c->send_waiters == 1u);
+    bool pumping = spawned && bp_all_asleep(&r) && c->reader_active && c->send_waiters == 1u;
+    bool second = pumping && bp_spawn(&r);
+    if (second) TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && c->send_waiters == 2u);
+    bool both = second && bp_all_asleep(&r) && bp_c2s_full(&r) && c->send_waiters == 2u &&
+                g_bp_returned == 0u;
+    struct p9_walk_hold h = { .fid = P9_NOFID };
+    bool held = both && p9_client_walk_hold(c, &h) == 0;
+    u64 progress = c->send_progress, parks = c->send_parks;
+    if (held) {
+        p9_client_walk_unhold(c, &h);
+        TEST_YIELD_UNTIL_SOFT(c->send_parks > parks && bp_all_asleep(&r));
+    }
+    bool heard = held && c->send_parks > parks && bp_all_asleep(&r) && c->reader_active &&
+                 c->send_waiters == 2u && bp_c2s_full(&r);
+    u64 signals = c->send_progress - progress;
+    bool arrived = heard && bp_drain_then_frame(&r);
+    bp_teardown(&r);
+    TEST_ASSERT(premise, "premise: an OPEN client whose c2s holds >= 2 Twrites and a Tfsync more");
+    TEST_ASSERT(no_reader, "premise: c2s full of async Twrites, and no reader elected");
+    TEST_ASSERT(pumping, "premise: a sync writer asleep holding the reader role it took");
+    TEST_ASSERT(both, "premise: and one parked behind it");
+    TEST_ASSERT(held, "premise: a fid slot held, to be given back");
+    TEST_ASSERT(heard, "the parked one woke at the slot given back, and parked again");
+    TEST_EXPECT_EQ(signals, 1ull, "the reader slept on: nobody signalled but who gave the slot back");
+    TEST_ASSERT(arrived, "room wakes them: a frame of theirs reached c2s once the server drained it");
+}
+
+void test_9p_srvconn_transport_room_wakes_a_reader_inside_a_frame(void) {
+    bp_torn_leg(false);
+}
+
+void test_spoor_transport_room_wakes_a_reader_inside_a_frame(void) {
+    bp_torn_leg(true);
 }
 
 void test_9p_srvconn_transport_backpressured_send_wakes_on_room_observe_park(void) {
@@ -2153,9 +2253,9 @@ void test_spoor_transport_backpressured_send_wakes_on_room_observe_pump(void) {
 
 // A death while the self-pump sleeps, with no drain and no reply. The pump's
 // hooks are a reply hook on the rx ring's wait list and a room hook on the tx
-// ring's room list; p9_client_mark_devgone hangs the tx up, and the hangup's
-// walk of the room list is the only wake that reaches the pump. It must return,
-// its write failed, c2s as it was.
+// ring's room list, and it is on the client's list of waiting senders;
+// p9_client_mark_devgone hangs the tx up, whose walk of the room list wakes it,
+// and walks the senders. It must return, its write failed, c2s as it was.
 void test_spoor_transport_backpressured_self_pump_ends_at_a_death(void) {
     struct bp_rig r;
     bp_setup(&r, true);
@@ -2166,9 +2266,9 @@ void test_spoor_transport_backpressured_self_pump_ends_at_a_death(void) {
     bool spawned = no_reader && bp_spawn(&r);
     if (spawned)
         TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
-                              fx_sc_client()->send_waiters == 0u);
+                              fx_sc_client()->send_waiters == 1u);
     bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 0u &&
+                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 1u &&
                    g_bp_returned == 0u;
     u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;
     u32 used = pumping ? bp_c2s_used(&r) : 0u;
@@ -2228,6 +2328,39 @@ void test_spoor_transport_backpressured_send_fails_once_the_server_stops_reading
     TEST_ASSERT(spawned, "premise: one writer thread per Twrite c2s holds, and one more");
     TEST_ASSERT(parked, "premise: c2s full, every writer asleep, one the reader, one parked for progress");
     TEST_ASSERT(failed, "the parked sender failed once the server closed its read end, and the session died");
+}
+
+// A pipe holds one frame of its mount's message size and no more, and a request asks
+// for more room than it takes, though never for more than that size. So the longest
+// write waits until the pipe is empty, and then goes. One that asked for 105 bytes
+// more, as every other request does, would wait for ever.
+void test_spoor_transport_longest_write_waits_for_an_empty_pipe(void) {
+    struct bp_rig r;
+    bp_setup(&r, true);
+    bool premise = bp_premise(&r) && r.cap == BP_PIPE_MSIZE;
+    g_bp_count = SRVCONN_MSIZE;                  // the client clamps it to the message size
+    struct bp_async *a = &g_bp_async[0];
+    a->status = 0x7fffffff;
+    a->rpc.on_complete = bp_async_complete;
+    g_bp_fsync_fid = 0;
+    bool small = premise && p9_client_submit_async(fx_sc_client(), &a->rpc, sc_build_fsync,
+                                                   &g_bp_fsync_fid) == 0;
+    if (small) r.nasync = 1;
+    bool spawned = small && bp_spawn(&r);
+    if (spawned) TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active);
+    bool waits = spawned && bp_all_asleep(&r) && bp_c2s_used(&r) == 15u && g_bp_returned == 0u;
+    int  first = waits ? bp_take_request(&r, g_bp_req, SRVCONN_MSIZE) : -1;
+    if (first == 15) bp_answer(&r, g_bp_req);
+    int  len = first == 15 ? bp_take_request(&r, g_bp_req, SRVCONN_MSIZE) : -1;
+    if (len > 0) bp_answer(&r, g_bp_req);
+    if (len > 0) TEST_YIELD_UNTIL_SOFT(g_bp_returned == 1u);
+    bool returned = g_bp_returned == 1u;
+    int  wrc = g_bp_rc[0];
+    bp_teardown(&r);
+    TEST_ASSERT(premise, "premise: an OPEN client over a pipe of its message size");
+    TEST_ASSERT(small && waits, "with 15 bytes in the pipe the longest write waits");
+    TEST_EXPECT_EQ(len, (int)BP_PIPE_MSIZE, "with none it goes out, as long as the pipe");
+    TEST_ASSERT(returned && wrc == 0, "and is answered");
 }
 
 // =============================================================================
@@ -2466,10 +2599,13 @@ struct sc_cape_seen {
     int  err;
     bool origin, origin_is_conn_name;   // the root's /proc/<pid>/ns name
     char origin_dc;
+    bool pooled;                 // its cache and its tables are user memory
+    u32  cost, left;             // pages the pool counts for it: open, and closed (the syscall fixture)
 };
+static u32 g_sc_principal = 0x1234u;
 
 static struct sc_cape_seen sc_decl_attach(bool service_cape, bool service_remote, u32 flags) {
-    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0 };
+    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0, false, 0, 0 };
     srv_registry_reset();
     struct Proc *server = NULL, *client = NULL;
     int svc_h = -1, conn_h = -1;
@@ -2513,7 +2649,7 @@ static struct sc_cape_seen sc_cape_attach(bool service_cape, u32 flags) {
 // `attached` stays false unless every requested mark took, so no leg can pass
 // on an unmarked conn.
 static struct sc_cape_seen sc_attach_marked_9p_conn(bool mark_cape, bool mark_remote) {
-    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0 };
+    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0, false, 0, 0 };
     struct Proc *client = make_test_proc();
     if (!client) return r;
     client->principal_id = 0x1234u;
@@ -2548,10 +2684,15 @@ static struct sc_cape_seen sc_attach_marked_9p_conn(bool mark_cape, bool mark_re
 // A second attach on a conn the kernel already took is refused (bare -1)
 // before it writes a byte or the deadline: two kernel clients on one session
 // would share its tag space and its server's fid table, and the second
-// Tversion abandons the first mount's fids. The first mount is left as it was.
+// Tversion abandons the first mount's fids. The first mount is left as it was, and
+// its attacher pays for the one session.
 void test_9p_srvconn_transport_second_attach_refused(void) {
     struct Proc *client = make_test_proc();
-    TEST_ASSERT(client != NULL, "premise: proc");
+    struct MemoryAccount *mine = account_child(account_root());
+    TEST_ASSERT(client != NULL && mine != NULL, "premise: proc and account");
+    client->principal_id = 4242u;
+    test_proc_adopt(client, mine);
+    u64 paid = 0, paid2 = 1;
     struct SrvConn *cn = srvconn_create(0, client->pid, PRINCIPAL_INVALID, false, 0,
                                         PRINCIPAL_INVALID, SRVCONN_MSIZE);
     bool staged = cn && sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
@@ -2563,10 +2704,12 @@ void test_9p_srvconn_transport_second_attach_refused(void) {
     int ref = 0, ref2 = -1;
     bool live = false, c1_live = false;
     if (root1) {
+        paid = account_used(mine, CLASS_META);
         produced = cn->c2s.produced;
         deadline = cn->client_deadline_ns;
         ref = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
         root2 = srvconn_attach_dev9p_root(cn, NULL, 0, client, 0, &err2);
+        paid2 = account_used(mine, CLASS_META);
         produced2 = cn->c2s.produced;
         deadline2 = cn->client_deadline_ns;
         ref2 = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
@@ -2579,9 +2722,14 @@ void test_9p_srvconn_transport_second_attach_refused(void) {
     if (root1) spoor_clunk(root1);
     if (cn) srvconn_unref(cn);
     drop_test_proc(client);
+    const u64 owed = account_used(mine, CLASS_META);
+    account_unref(mine);
     TEST_ASSERT(staged, "premise: srvconn_create, Rversion and Rattach staged");
     TEST_ASSERT(root1 != NULL, "premise: the first attach");
+    TEST_ASSERT(paid > 0, "which its attacher pays for");
     TEST_ASSERT(root2 == NULL, "the second attach on the taken conn was refused");
+    TEST_EXPECT_EQ(paid2, paid, "and paid for by nobody");
+    TEST_EXPECT_EQ(owed, 0ull, "with the first mount gone nothing is owed");
     TEST_EXPECT_EQ(err2, 0, "with no errno: the bare -1");
     TEST_EXPECT_EQ(produced2, produced, "before it wrote a byte to c2s");
     TEST_EXPECT_EQ(deadline2, deadline, "or the deadline");
@@ -2702,11 +2850,11 @@ void test_9p_srvconn_transport_handshake_room_wait_ends_at_the_deadline(void) {
 }
 
 // As above, but the server stages Rattach after Rversion, still reading
-// nothing: a reply to a Tattach that never reached the wire. The demux fails
-// closed, and the attach fails -EIO at once. Applied, the Rattach would make
-// the session OPEN, and the Tattach's room wait would then take no deadline:
-// the attach would wait for the rescue.
-void test_9p_srvconn_transport_handshake_early_rattach_fails_the_attach(void) {
+// nothing: a reply to a Tattach that is not built yet, on the tag it will take.
+// It answers nobody, and the Tattach's wait goes on to the deadline, where the
+// attach fails -EIO. Applied, the Rattach would make the session OPEN, and the
+// wait would then take no deadline: the attach would wait for the rescue.
+void test_9p_srvconn_transport_handshake_early_rattach_is_no_attach(void) {
     g_hs_ran = 0u; g_hs_err = 0x7BAD; g_hs_root = NULL; g_hs_exited = false;
     g_hs_t0 = g_hs_t1 = 0;
     struct Proc *who = make_test_proc();
@@ -2759,7 +2907,7 @@ void test_9p_srvconn_transport_handshake_early_rattach_fails_the_attach(void) {
     TEST_ASSERT(premise, "premise: a conn whose c2s has room for the Tversion and not the Tattach, Rversion and Rattach staged");
     TEST_ASSERT(t != NULL, "premise: the attaching thread");
     TEST_ASSERT(on_its_own, "the attach returned before the rescue");
-    TEST_ASSERT(took < SRVCONN_HANDSHAKE_DEADLINE_NS, "before the handshake's deadline");
+    TEST_ASSERT(took >= SRVCONN_HANDSHAKE_DEADLINE_NS, "at the handshake's deadline, not by the Rattach");
     TEST_EXPECT_EQ((u64)c2s_left, (u64)(cap - HS_ROOM_LEFT), "the Tversion went in and the Tattach did not");
     TEST_EXPECT_EQ((u64)s2c_left, 0ull, "both replies were read");
     TEST_ASSERT(g_hs_root == NULL, "the attach failed");
@@ -2810,12 +2958,546 @@ void test_9p_srvconn_transport_attach_stamps_conn_ends(void) {
 }
 
 
+// =============================================================================
+// A server's answers are always read (docs/SRV-DRAIN-DESIGN.md; the model is
+// specs/srv_drain.tla). Each session here is a real attach over a SrvConn, and
+// its server one thread that answers in order with the blocking send, as ptyfs
+// and corvus do. Nobody waits for the answers, which are more than s2c holds:
+// before the starved mark that thread slept for ever, and with it every other
+// client of the service.
+// =============================================================================
+
+#define SD_READS   20u          // answers of a whole msize: over twice what s2c holds
+#define SD_ROUNDS  20u
+
+struct sd_async {
+    struct p9_rpc rpc;          // MUST be first: on_complete casts rpc -> op
+    volatile bool done;
+};
+_Static_assert(__builtin_offsetof(struct sd_async, rpc) == 0,
+               "rpc must be first for the on_complete container cast");
+
+static struct SrvConn *volatile g_sd_cn;
+static u8             *g_sd_frame;       // SRVCONN_MSIZE bytes, allocated once
+static u32             g_sd_count;       // each read's length
+static volatile u32    g_sd_want;        // answers owed
+static u32             g_sd_cut;         // of the last one only so many bytes are sent; 0: all
+static volatile u32    g_sd_sent;        // answers delivered whole
+static volatile bool   g_sd_done, g_sd_exited;
+static struct sd_async g_sd_async[SD_READS];
+
+struct sd_rig {
+    struct Proc      *who;
+    struct SrvConn   *cn;
+    struct Spoor     *root;
+    struct p9_client *client;
+    struct Thread    *server;
+    u32               fid;               // the session's root
+    u32               submitted;
+};
+
+static void sd_complete(struct p9_rpc *rpc, int status, struct p9_dispatch_result *dr) {
+    (void)status; (void)dr;
+    ((struct sd_async *)rpc)->done = true;
+}
+
+static int sd_build_read(struct p9_session *s, u8 *out, size_t cap, void *ctx) {
+    return p9_session_send_read(s, out, cap, *(const u32 *)ctx, 0, g_sd_count);
+}
+
+// The server ended: what it counted is there to read.
+static bool sd_done(void) { return __atomic_load_n(&g_sd_done, __ATOMIC_ACQUIRE); }
+
+// `n` bytes of c2s, or false at its EOF.
+static bool sd_take(struct SrvConn *cn, u8 *buf, u32 n) {
+    for (u32 got = 0; got < n;) {
+        long k = srvconn_server_recv(cn, buf + got, (long)(n - got));
+        if (k < 0) return false;
+        got += (u32)k;
+        if (k == 0) sched();
+    }
+    return true;
+}
+
+static void sd_server(void) {
+    struct SrvConn *cn = g_sd_cn;
+    u8 rq[256];
+    while (g_sd_sent < g_sd_want) {
+        if (!sd_take(cn, rq, P9_HDR_LEN)) break;
+        u32 size = (u32)rq[0] | ((u32)rq[1] << 8) | ((u32)rq[2] << 16) | ((u32)rq[3] << 24);
+        if (size < P9_HDR_LEN || size > sizeof(rq)) break;
+        if (!sd_take(cn, rq + P9_HDR_LEN, size - P9_HDR_LEN)) break;
+        u32 len;
+        if (rq[4] == P9_TREAD) {
+            len = P9_HDR_LEN + 4u + g_sd_count;
+            for (u32 i = 0; i < 4u; i++) g_sd_frame[P9_HDR_LEN + i] = (u8)(g_sd_count >> (8u * i));
+            g_sd_frame[4] = P9_RREAD;
+        } else if (rq[4] == P9_TFLUSH) {
+            len = P9_HDR_LEN;
+            g_sd_frame[4] = P9_RFLUSH;
+        } else {
+            continue;                    // the handshake's, answered by the staging
+        }
+        for (u32 i = 0; i < 4u; i++) g_sd_frame[i] = (u8)(len >> (8u * i));
+        g_sd_frame[5] = rq[5];
+        g_sd_frame[6] = rq[6];
+        if (g_sd_cut && g_sd_sent + 1u == g_sd_want) len = g_sd_cut;
+        if (srvconn_server_send_blocking(cn, g_sd_frame, (long)len) != (long)len) break;
+        g_sd_sent++;
+    }
+    __atomic_store_n(&g_sd_done, true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_sd_exited);
+}
+
+// The client's own half of a rig: whom to send on, and how much one read asks for.
+static bool sd_client_is(struct sd_rig *r, struct p9_client *c, u32 fid) {
+    u32 ms = c->session.negotiated_msize ? c->session.negotiated_msize : c->session.msize;
+    if (ms < 64u || ms > SRVCONN_MSIZE) return false;
+    r->client  = c;
+    r->fid     = fid;
+    g_sd_count = ms - 24u;
+    g_sd_cn    = r->cn;
+    // More than the ring and the reader's own buffer hold, or nothing is shown.
+    return SD_READS * g_sd_count > r->cn->s2c.cap + 2u * ms;
+}
+
+static bool sd_setup(struct sd_rig *r) {
+    *r = (struct sd_rig){ 0 };
+    if (!g_sd_frame) g_sd_frame = kzalloc(SRVCONN_MSIZE, 0);
+    if (!g_sd_frame) return false;
+    for (size_t i = 0; i < sizeof(g_sd_async); i++) ((u8 *)g_sd_async)[i] = 0;
+    g_sd_want = g_sd_sent = g_sd_cut = 0;
+    g_sd_done = g_sd_exited = false;
+    r->who = make_test_proc();
+    if (!r->who) return false;
+    r->cn = srvconn_create(0, r->who->pid, 0x2222u, false, 0, 0x3333u, SRVCONN_MSIZE);
+    if (!r->cn) return false;
+    if (sc_stage_reply(r->cn, P9_TVERSION, P9_NOTAG) != 0 ||
+        sc_stage_reply(r->cn, P9_TATTACH, 0) != 0) return false;
+    int err = 0;
+    r->root = srvconn_attach_dev9p_root(r->cn, NULL, 0, r->who, 0, &err);
+    struct dev9p_priv *rp = r->root ? dev9p_priv_of(r->root) : NULL;
+    return rp && rp->client && sd_client_is(r, rp->client, rp->fid);
+}
+
+static bool sd_submit(struct sd_rig *r, u32 reads) {
+    for (; r->submitted < reads; r->submitted++) {
+        struct sd_async *a = &g_sd_async[r->submitted];
+        a->rpc.on_complete = sd_complete;
+        if (p9_client_submit_async(r->client, &a->rpc, sd_build_read, &r->fid) != 0) return false;
+    }
+    return true;
+}
+
+// As a thread that is killed inside its call: a Tflush goes out, and nobody is
+// there for its answer or for the read's.
+static void sd_abandon(struct sd_rig *r) {
+    for (u32 i = 0; i < r->submitted; i++)
+        p9_client_abandon_async(r->client, &g_sd_async[i].rpc);
+    r->submitted = 0;
+}
+
+static bool sd_serve(struct sd_rig *r, u32 answers) {
+    g_sd_want = answers;
+    r->server = test_kthread_create(sd_server);
+    if (r->server) ready(r->server);
+    return r->server != NULL;
+}
+
+// The reader's role, held by a reader that is not reading.
+static void sd_role_hold(struct sd_rig *r) {
+    spin_lock(&r->client->lock);
+    r->client->reader_active = true;
+    spin_unlock(&r->client->lock);
+}
+
+static void sd_role_leave(struct sd_rig *r) {
+    spin_lock(&r->client->lock);
+    r->client->reader_active = false;
+    spin_unlock(&r->client->lock);
+    p9_client_handoff_reader(r->client);
+}
+
+// The server has asked, and the pump thread sleeps on the role held above.
+static bool sd_role_awaited(struct sd_rig *r) {
+    return srvconn_server_starved(r->cn) && dev9p_poll_parked_for_test() &&
+           __atomic_load_n(&r->client->poll_hook.place, __ATOMIC_ACQUIRE) == P9_HOOK_ROLE;
+}
+
+// The server has asked, its bell has rung (it sleeps again), and the pump thread has
+// been round since.
+static bool sd_asked_and_heard(struct sd_rig *r) {
+    return srvconn_server_starved(r->cn) &&
+           __atomic_load_n(&r->server->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING &&
+           dev9p_poll_parked_for_test();
+}
+
+// `n` bytes of s2c by hand, as a reader takes them; 0: until the server is done and
+// the ring is empty.
+static bool sd_by_hand(struct sd_rig *r, u32 n) {
+    u8  b[256];
+    u64 until = timer_now_ns() + 5000000000ull;
+    for (u32 got = 0; n ? got < n : !sd_done() || r->cn->s2c.count != 0;) {
+        u32  ask = n && n - got < sizeof(b) ? n - got : (u32)sizeof(b);
+        long k   = srvconn_client_recv_now(r->cn, b, (long)ask);
+        if (k > 0)                               got += (u32)k;
+        else if (n || timer_now_ns() > until)    return false;
+        else                                     sched();
+    }
+    return true;
+}
+
+// The session's last file closed. Every read is off the session by then.
+static void sd_close(struct sd_rig *r) {
+    if (r->root && r->client) sd_abandon(r);
+    if (r->root) spoor_clunk(r->root);
+    r->root   = NULL;
+    r->client = NULL;
+}
+
+// Ends what is left, a stuck server included, and says whether all of it went.
+static bool sd_teardown(struct sd_rig *r) {
+    if (r->cn) srvconn_teardown(r->cn);
+    sd_close(r);
+    bool exited = true;
+    if (r->server) {
+        TEST_YIELD_UNTIL_SOFT(g_sd_exited);
+        exited = g_sd_exited && test_kthread_join_free(r->server, &g_sd_exited);
+    }
+    if (!exited) return false;           // it keeps what it may still touch
+    if (r->cn)  srvconn_unref(r->cn);
+    if (r->who) drop_test_proc(r->who);
+    return true;
+}
+
+// Reads in flight that nobody waits for, as a Loom ring's whose owner never
+// enters again.
+void test_9p_srvconn_transport_unread_answers_free_the_server(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r) && sd_submit(&r, SD_READS) && sd_serve(&r, SD_READS);
+    if (premise) TEST_YIELD_UNTIL_SOFT(sd_done());
+    u32  sent = g_sd_sent, landed = 0;
+    for (u32 i = 0; i < SD_READS; i++) landed += g_sd_async[i].done ? 1u : 0u;
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session with more answers in flight than its ring holds");
+    TEST_EXPECT_EQ((u64)sent, (u64)SD_READS, "the server delivered every answer");
+    TEST_ASSERT(landed > 0u, "the reads they answer completed");
+    TEST_ASSERT(gone, "the server thread exited");
+    TEST_ASSERT(!srvconn_any_starved(), "no mark is left behind");
+}
+
+// The answers of threads that were killed inside their calls.
+void test_9p_srvconn_transport_orphaned_answers_free_the_server(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r) && sd_submit(&r, SD_READS);
+    if (premise) {
+        sd_abandon(&r);
+        premise = sd_serve(&r, 2u * SD_READS);
+    }
+    if (premise) TEST_YIELD_UNTIL_SOFT(sd_done());
+    u32  sent = g_sd_sent;
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session with more orphans in flight than its ring holds");
+    TEST_EXPECT_EQ((u64)sent, 2ull * SD_READS, "the server delivered every answer and every flush's");
+    TEST_ASSERT(gone, "the server thread exited");
+    TEST_ASSERT(!srvconn_any_starved(), "no mark is left behind");
+}
+
+// The pump thread holds a reference on a session it reads for, and must let it
+// go by itself once it has emptied the ring. The last answer here ends half-way,
+// so no byte ever comes that would wake a thread parked over the empty ring. The
+// last close wakes a parked one, by the Tclunk it pushes; one that comes between
+// the thread's read and its hook does not, and the session would outlive its last
+// user. So the thread stands there while the test closes. One whole answer is
+// taken by hand before the thread may read: the server's wait ends, and the mark
+// stands over what is left, or the thread would drop the session with its ring
+// unread.
+void test_9p_srvconn_transport_emptied_session_is_let_go(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r), awaited = false, done = false, stands = false;
+    bool empty = false, held = false, went = false;
+    u32 marks = srvconn_marks_for_test();
+    if (premise) {
+        u32 len = P9_HDR_LEN + 4u + g_sd_count, cap = r.cn->s2c.cap;
+        u32 whole = cap / len, room = cap % len;
+        g_sd_cut = room + (len - room) / 2u;
+        sd_role_hold(&r);
+        premise = whole < SD_READS && sd_submit(&r, whole + 1u) && sd_serve(&r, whole + 1u);
+        if (premise) TEST_YIELD_UNTIL_SOFT(sd_role_awaited(&r));
+        awaited = sd_role_awaited(&r) && !sd_done();
+        awaited = awaited && sd_by_hand(&r, len);
+        if (awaited) TEST_YIELD_UNTIL_SOFT(sd_done());
+        done   = sd_done();
+        stands = srvconn_server_starved(r.cn);
+        marks  = srvconn_marks_for_test() - marks;
+        dev9p_poll_test_gc(DEV9P_POLL_HOOK_HOLD);
+        sd_role_leave(&r);
+        TEST_YIELD_UNTIL_SOFT(dev9p_poll_gc_held_for_test());
+        held  = dev9p_poll_gc_held_for_test();
+        empty = r.cn->s2c.count == 0;
+        sd_close(&r);
+        dev9p_poll_test_gc(DEV9P_POLL_GC_RUN);
+        TEST_YIELD_UNTIL_SOFT(!srvconn_is_live(r.cn));
+        went = !srvconn_is_live(r.cn);
+    }
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session with half an answer more than its ring holds");
+    TEST_ASSERT(awaited, "premise: the pump thread sleeps on the held role, and one answer is taken");
+    TEST_ASSERT(done, "that let the server deliver the rest");
+    TEST_ASSERT(stands, "the mark stands over what is left");
+    TEST_EXPECT_EQ((u64)marks, 1ull, "the server asked once");
+    TEST_ASSERT(empty, "the ring was read to its end");
+    TEST_ASSERT(held, "and the thread stood before its hook when the session was closed");
+    TEST_ASSERT(went, "the session was torn down at its last close");
+    TEST_ASSERT(gone, "the rig went");
+}
+
+// The same, with the mark standing when the thread comes to its hook and falling
+// before it is in place: the thread has to look at the mark after it hooked. Somebody
+// holds the role, so the pass reads nothing; what falls the mark is a reader's doing.
+void test_9p_srvconn_transport_mark_that_falls_at_the_hook(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r), awaited = false, held = false, taken = false, went = false;
+    if (premise) {
+        u32 whole = r.cn->s2c.cap / (P9_HDR_LEN + 4u + g_sd_count);
+        sd_role_hold(&r);
+        premise = whole < SD_READS && sd_submit(&r, whole + 1u) && sd_serve(&r, whole + 1u);
+        if (premise) TEST_YIELD_UNTIL_SOFT(sd_role_awaited(&r));
+        awaited = sd_role_awaited(&r) && !sd_done();
+        dev9p_poll_test_gc(DEV9P_POLL_MARK_HOLD);
+        srvconn_ring_bell();                     // another look, with the role still held
+        TEST_YIELD_UNTIL_SOFT(dev9p_poll_gc_held_for_test());
+        held  = dev9p_poll_gc_held_for_test() && srvconn_server_starved(r.cn);
+        taken = held && sd_by_hand(&r, 0) && !srvconn_server_starved(r.cn);
+        sd_role_leave(&r);
+        sd_close(&r);
+        dev9p_poll_test_gc(DEV9P_POLL_GC_RUN);
+        TEST_YIELD_UNTIL_SOFT(!srvconn_is_live(r.cn));
+        went = !srvconn_is_live(r.cn);
+    }
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session with one answer more than its ring holds");
+    TEST_ASSERT(awaited, "premise: the pump thread sleeps on the held role");
+    TEST_ASSERT(held, "premise: it stands before its hook over the mark");
+    TEST_ASSERT(taken, "premise: the ring is emptied by hand, and the mark fell");
+    TEST_ASSERT(went, "the session was torn down at its last close");
+    TEST_ASSERT(gone, "the rig went");
+}
+
+static void sd_pusher(void);
+
+// A teardown says TORN first and takes the mark down later. The pump thread that
+// looks in between, over a client that died of what it read, is hooked nowhere: only
+// the teardown's bell has it look again and let the session go. The teardown's own
+// thread is played by the test here, which stops it between the two.
+void test_9p_srvconn_transport_torn_session_is_let_go(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r), awaited = false, dead = false, kept = false, went = false;
+    if (premise) {
+        for (u32 i = 0; i < SRVCONN_MSIZE; i++) g_sd_frame[i] = 0;   // a frame of no length: malformed
+        sd_role_hold(&r);
+        r.server = test_kthread_create(sd_pusher);
+        premise  = r.server != NULL;
+        if (r.server) ready(r.server);
+        if (premise) TEST_YIELD_UNTIL_SOFT(sd_role_awaited(&r));
+        awaited = sd_role_awaited(&r);
+        spin_lock(&r.cn->lock);
+        r.cn->state = SRVCONN_STATE_TORN;
+        spin_unlock(&r.cn->lock);
+        sd_role_leave(&r);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&r.client->dead, __ATOMIC_ACQUIRE) && sd_asked_and_heard(&r));
+        dead = __atomic_load_n(&r.client->dead, __ATOMIC_ACQUIRE) && sd_asked_and_heard(&r);
+        sd_close(&r);
+        kept = __atomic_load_n(&r.cn->ref, __ATOMIC_ACQUIRE) == 2;
+        spin_lock(&r.cn->lock);
+        r.cn->state = SRVCONN_STATE_LIVE;
+        spin_unlock(&r.cn->lock);
+        srvconn_teardown(r.cn);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&r.cn->ref, __ATOMIC_ACQUIRE) == 1);
+        went = __atomic_load_n(&r.cn->ref, __ATOMIC_ACQUIRE) == 1;
+    }
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session whose server sends no 9P");
+    TEST_ASSERT(awaited, "premise: the pump thread sleeps on the held role");
+    TEST_ASSERT(dead, "premise: it read, the client died, and it sleeps with the mark still up");
+    TEST_ASSERT(kept, "premise: it alone holds the session after the last close");
+    TEST_ASSERT(went, "the end of the teardown has it let the session go");
+    TEST_ASSERT(gone, "the server thread exited");
+    TEST_ASSERT(!srvconn_any_starved(), "no mark is left behind");
+}
+
+// A server that asks for a reader before the session is listed: the pump thread
+// finds nobody at that bell, and nobody rings for the mark again but the attach.
+static struct sd_rig *g_sd_early;
+static bool           g_sd_early_asked;
+
+static void sd_unlisted(struct p9_client *c, u32 root_fid) {
+    struct sd_rig *r = g_sd_early;
+    if (!r || !sd_client_is(r, c, root_fid) || !sd_submit(r, SD_READS) || !sd_serve(r, SD_READS))
+        return;
+    TEST_YIELD_UNTIL_SOFT(sd_asked_and_heard(r));
+    g_sd_early_asked = sd_asked_and_heard(r) && !sd_done();
+}
+
+void test_9p_srvconn_transport_server_that_asked_early_is_read(void) {
+    struct sd_rig r;
+    g_sd_early       = &r;
+    g_sd_early_asked = false;
+    p9_attached_test_set_unlisted(sd_unlisted);
+    bool premise = sd_setup(&r);
+    p9_attached_test_set_unlisted(NULL);
+    if (premise && g_sd_early_asked) TEST_YIELD_UNTIL_SOFT(sd_done());
+    u32  sent = g_sd_sent;
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session");
+    TEST_ASSERT(g_sd_early_asked, "premise: its server asked before it was listed, and nobody was found");
+    TEST_EXPECT_EQ((u64)sent, (u64)SD_READS, "the server delivered every answer");
+    TEST_ASSERT(gone, "the server thread exited");
+    TEST_ASSERT(!srvconn_any_starved(), "no mark is left behind");
+}
+
+// What one wait of the grace buys: the whole ring, not one answer. The answers
+// are small and late ones, to a read that was given up, whose flush is never
+// answered; the client takes any number of them. With a grace for each, one ring
+// that is never entered would hold the server up for seconds at a time.
+#define SD_LATE  12000u          // Rreads of no bytes, 11 each: twice what s2c holds
+
+static void sd_late_server(void) {
+    struct SrvConn *cn = g_sd_cn;
+    u8 rq[256], late[P9_HDR_LEN + 4u] = { P9_HDR_LEN + 4u, 0, 0, 0, P9_RREAD };
+    for (;;) {                   // the read's tag
+        if (!sd_take(cn, rq, P9_HDR_LEN)) break;
+        u32 size = (u32)rq[0] | ((u32)rq[1] << 8);
+        if (size < P9_HDR_LEN || size > sizeof(rq) ||
+            !sd_take(cn, rq + P9_HDR_LEN, size - P9_HDR_LEN)) break;
+        if (rq[4] != P9_TREAD) continue;
+        late[5] = rq[5];
+        late[6] = rq[6];
+        while (g_sd_sent < g_sd_want &&
+               srvconn_server_send_blocking(cn, late, (long)sizeof(late)) == (long)sizeof(late))
+            g_sd_sent++;
+        break;
+    }
+    __atomic_store_n(&g_sd_done, true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_sd_exited);
+}
+
+void test_9p_srvconn_transport_one_mark_buys_a_ring(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r) && sd_submit(&r, 1u);
+    u32 marks = srvconn_marks_for_test(), most = 0;
+    if (premise) {
+        sd_abandon(&r);
+        most      = SD_LATE * (P9_HDR_LEN + 4u) / r.cn->s2c.cap + 1u;
+        g_sd_want = SD_LATE;
+        r.server  = test_kthread_create(sd_late_server);
+        premise   = r.server != NULL;
+        if (r.server) ready(r.server);
+    }
+    if (premise) TEST_YIELD_UNTIL_SOFT(sd_done());
+    marks = srvconn_marks_for_test() - marks;
+    u32  sent = g_sd_sent;
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session with a read that was given up");
+    TEST_EXPECT_EQ((u64)sent, (u64)SD_LATE, "the server delivered every late answer");
+    TEST_ASSERT(marks >= 1u, "premise: the ring was full");
+    TEST_ASSERT(marks <= most, "it asked once for each ring of them");
+    TEST_ASSERT(gone, "the server thread exited");
+}
+
+// Somebody holds the reader's role when the server asks, and leaves over a full
+// ring: the pump thread waits for the role, not only for bytes.
+void test_9p_srvconn_transport_starved_server_waits_out_a_held_role(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r) && sd_submit(&r, SD_READS), hooked = false, held = false;
+    if (premise) {
+        sd_role_hold(&r);
+        premise = sd_serve(&r, SD_READS);
+        TEST_YIELD_UNTIL_SOFT(sd_role_awaited(&r));
+        hooked = sd_role_awaited(&r);
+        held   = !sd_done();
+        sd_role_leave(&r);
+        TEST_YIELD_UNTIL_SOFT(sd_done());
+    }
+    u32  sent = g_sd_sent;
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session with more answers in flight than its ring holds");
+    TEST_ASSERT(hooked, "premise: the pump thread sleeps on the held role");
+    TEST_ASSERT(held, "premise: the server waits meanwhile");
+    TEST_EXPECT_EQ((u64)sent, (u64)SD_READS, "the server delivered every answer");
+    TEST_ASSERT(gone, "the server thread exited");
+}
+
+// Its last file closes while the server is held up: whoever drops the last
+// reference, the server's wait ends and the connection goes. (The close alone
+// frees the server; this is about the references, not about who reads.)
+void test_9p_srvconn_transport_starved_session_may_go(void) {
+    bool premise = true, ended = true, went = true, gone = true;
+    for (u32 round = 0; round < SD_ROUNDS && premise && ended && went && gone; round++) {
+        struct sd_rig r;
+        premise = sd_setup(&r) && sd_submit(&r, SD_READS) && sd_serve(&r, 2u * SD_READS);
+        if (premise) {
+            // The close meets the server at another answer each time.
+            TEST_YIELD_UNTIL_SOFT(g_sd_sent >= round || sd_done());
+            sd_close(&r);
+            TEST_YIELD_UNTIL_SOFT(sd_done() && !srvconn_is_live(r.cn));
+            ended = sd_done();
+            went  = !srvconn_is_live(r.cn);
+        }
+        gone = sd_teardown(&r);
+    }
+    TEST_ASSERT(premise, "premise: a session whose server is at work");
+    TEST_ASSERT(ended, "the server's wait ended");
+    TEST_ASSERT(went, "the connection was torn down");
+    TEST_ASSERT(gone, "the server thread exited");
+    TEST_ASSERT(!srvconn_any_starved(), "no mark is left behind");
+}
+
+static void sd_pusher(void) {
+    long n = 1;
+    while (n > 0) n = srvconn_server_send_blocking(g_sd_cn, g_sd_frame, (long)SRVCONN_MSIZE);
+    g_sd_done = true;
+    test_kthread_park_terminal(&g_sd_exited);
+}
+
+// A byte connection's reader is a program: nobody reads in its place, so its
+// server asks for no one.
+void test_9p_srvconn_transport_byte_conn_is_never_starved(void) {
+    struct sd_rig r = { 0 };
+    if (!g_sd_frame) g_sd_frame = kzalloc(SRVCONN_MSIZE, 0);
+    g_sd_done = g_sd_exited = false;
+    r.who = make_test_proc();
+    r.cn  = r.who ? srvconn_create(0, r.who->pid, 0x2222u, false, 0, 0x3333u, SRVCONN_MSIZE) : NULL;
+    bool premise = g_sd_frame && r.cn, full = false, marked = true;
+    if (premise) {
+        g_sd_cn  = r.cn;
+        r.server = test_kthread_create(sd_pusher);
+        premise  = r.server != NULL;
+        if (r.server) ready(r.server);
+    }
+    if (premise) {
+        TEST_YIELD_UNTIL_SOFT(r.cn->s2c.count == r.cn->s2c.cap);
+        full = r.cn->s2c.count == r.cn->s2c.cap;
+        u64 until = timer_now_ns() + 20ull * SRVCONN_STARVED_GRACE_NS;
+        marked = false;
+        while (timer_now_ns() < until) {
+            if (srvconn_server_starved(r.cn)) marked = true;
+            sched();
+        }
+    }
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a byte connection and its server");
+    TEST_ASSERT(full, "premise: its ring is full");
+    TEST_ASSERT(!marked, "the server asked for no reader");
+    TEST_ASSERT(gone, "the server thread exited");
+}
+
 // SYS_ATTACH_9P_SRV's own half, through its inner: the flags word reaches the
 // helper, and a refused word sends nothing (n_uname stays the 0xBAD0 no-frame
 // sentinel). *ret is the syscall's answer.
 static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool service_remote,
                                                       u64 flags, s64 *ret) {
-    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0 };
+    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0, false, 0, 0 };
     *ret = 0x7BAD;
     srv_registry_reset();
     struct Proc *server = NULL, *client = NULL;
@@ -2823,11 +3505,13 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
     struct SrvConn *cn = open_byte_mode_pair_decl(&server, &client, &svc_h, &conn_h,
                                                   service_cape, service_remote);
     if (!cn) return r;
-    client->principal_id = 0x1234u;
+    client->principal_id = g_sc_principal;
     client->primary_gid  = 0x5678u;
     if (sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
         sc_stage_reply(cn, P9_TATTACH, 0) == 0) {
+        u32 was = capacity_pool_charged();
         *ret = sys_attach_9p_srv_for_proc(client, (u64)conn_h, NULL, 0, 0, flags);
+        r.cost = capacity_pool_charged() - was;
         struct Handle h;
         if (*ret >= 0 && handle_get(client, (hidx_t)*ret, &h) == 0) {
             struct dev9p_priv *rp = h.kind == KOBJ_SPOOR
@@ -2839,6 +3523,7 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
                 r.remote = rp->client->remote;
                 r.uid    = rp->client->cape_uid;
                 r.gid    = rp->client->cape_gid;
+                r.pooled = rp->client->larder.pooled && rp->client->session.pooled;
                 const struct Path *on = NULL;
                 r.origin = dev9p_spoor_origin((struct Spoor *)h.obj, &on, &r.origin_dc);
                 r.origin_is_conn_name = on != NULL && on == g_sc_conn_name;
@@ -2848,6 +3533,7 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
         r.n_uname = sc_sent_n_uname(cn);
         srvconn_teardown(cn);          // the root's Tclunk then fails fast
         if (*ret >= 0) handle_close(client, (hidx_t)*ret);
+        r.left = capacity_pool_charged() - was;
     }
     cleanup_byte_mode_pair(server, client, conn_h);
     return r;
@@ -2883,6 +3569,57 @@ void test_9p_srvconn_transport_srv_attach_names_root(void) {
     TEST_ASSERT(ret >= 0 && r.attached, "an attach over a connection with no name");
     TEST_ASSERT(r.origin && !r.origin_is_conn_name && r.origin_dc == 's',
                 "a connection with no name gives its device spec, #s");
+}
+
+// As sys_attach_9p.session_is_paid_for, over a connection: the receive buffer is the ring
+// class's frame, and a bulk session has a send buffer of that size beside it.
+static u32 block_pages_of(size_t bytes) {
+    u32 n = 1;
+    while ((size_t)n * PAGE_SIZE < bytes) n *= 2u;
+    return n;
+}
+void test_9p_srvconn_transport_session_is_paid_for(void) {
+    s64 ret[3];
+    struct sc_cape_seen user = sc_srv_syscall_attach(false, 0, &ret[0]);
+    g_sc_bulk = true;
+    struct sc_cape_seen bulk = sc_srv_syscall_attach(false, 0, &ret[1]);
+    g_sc_bulk = false;
+    g_sc_principal = PRINCIPAL_SYSTEM;
+    struct sc_cape_seen system = sc_srv_syscall_attach(false, 0, &ret[2]);
+    g_sc_principal = 0x1234u;
+    TEST_ASSERT(ret[0] >= 0 && ret[1] >= 0 && ret[2] >= 0, "each attaches");
+    TEST_EXPECT_EQ(user.cost, block_pages_of(sizeof(struct p9_client)) + block_pages_of(SRVCONN_MSIZE) +
+                   THREAD_POOL_PAGES, "the pool counts the client, its buffer and a closer's thread");
+    TEST_EXPECT_EQ(bulk.cost - user.cost, (2u * SRVCONN_BULK_MSIZE - SRVCONN_MSIZE) / (u32)PAGE_SIZE,
+                   "and both of a bulk session's");
+    TEST_EXPECT_EQ(user.left, 0u, "and has them back when the session ends");
+    TEST_EXPECT_EQ(bulk.left, 0u, "a bulk one's too");
+    TEST_EXPECT_EQ(system.cost, 0u, "control: the system's is the reserve's");
+}
+
+// As sys_attach_9p.whose_cache, over a connection, whose server the kernel knows: login
+// attaches a user's home, and a proxy that runs as the user serves it.
+void test_9p_srvconn_transport_whose_cache(void) {
+    s64 ret[4];
+    struct sc_cape_seen r[4];
+    for (int i = 0; i < 4; i++) {
+        g_sc_principal        = (i & 1) ? PRINCIPAL_SYSTEM : 0x1234u;
+        g_sc_server_is_system = (i & 2) != 0;
+        r[i] = sc_srv_syscall_attach(false, 0, &ret[i]);
+    }
+    s64 foreign_ret[2];                         // the system at both ends still
+    struct sc_cape_seen caped  = sc_srv_syscall_decl_attach(true, false, 0, &foreign_ret[0]);
+    struct sc_cape_seen remote = sc_srv_syscall_decl_attach(false, true, 0, &foreign_ret[1]);
+    g_sc_principal        = 0x1234u;
+    g_sc_server_is_system = false;
+    for (int i = 0; i < 4; i++) TEST_ASSERT(ret[i] >= 0 && r[i].attached, "each attaches");
+    TEST_ASSERT(foreign_ret[0] >= 0 && caped.attached && foreign_ret[1] >= 0 && remote.attached,
+                "so do the two with a relay");
+    TEST_ASSERT(caped.pooled && remote.pooled, "a relay of a foreign server's words caches in the pool");
+    TEST_ASSERT(r[0].pooled, "a user's session caches in the user pool");
+    TEST_ASSERT(r[1].pooled, "so does the system's session with a user's server");
+    TEST_ASSERT(r[2].pooled, "and a user's with the system's server");
+    TEST_ASSERT(!r[3].pooled, "control: with the system at both ends, in the reserve");
 }
 
 void test_9p_srvconn_transport_cape_attach(void) {

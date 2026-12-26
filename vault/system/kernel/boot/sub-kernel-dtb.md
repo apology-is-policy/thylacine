@@ -16,7 +16,7 @@ abis: []
 design:
   - "docs/ARCHITECTURE.md section 5"
 created: 2026-08-02
-updated: 2026-10-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -66,6 +66,12 @@ does for the console on the reference platform. So node-matching lookups keep a
 per-depth accumulator stack, collect both the match and the payload wherever they
 appear, and emit at the node's closing token. The comment records the earlier
 single-flag version as the bug this replaced.
+
+One lookup of this kind answers with an interrupt: `dtb_get_compat_spi` gives the
+number and the trigger of a device's first line from its `interrupts`, the three
+cells of the interrupt controller's binding. It answers only for a shared
+interrupt inside the architecture's range, and writes nothing when it refuses.
+The clock chip's alarm uses it ([[sub-kernel-timer]]).
 
 **Depth is capped**, and exceeding it degrades to not-found rather than
 misbehaving: the stack index advances unconditionally but every access is guarded,
