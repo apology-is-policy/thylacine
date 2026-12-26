@@ -27,6 +27,7 @@
 #include <thylacine/types.h>
 
 #include "../../arch/arm64/timer.h"
+#include "../../mm/slub.h"
 
 #define SA_NAME   "sagain"
 #define SA_CONNS  4u
@@ -653,7 +654,7 @@ void test_srv_again_a_time_limit_is_sat_through_once(void) {
 
 // ---- a program that keeps the service's queue full ------------------------------------------------
 static struct SrvConnectAdmission g_sa_fill[SRV_ACCEPT_BACKLOG + 1u];
-struct sa_full { bool ok, found, buried; u32 filled, dropped, taken; int over, depth, why; };
+struct sa_full { bool ok, found, buried; u32 filled, dropped, taken; int over, depth, why; u64 kept; };
 // A new server has accepted nobody yet, a program's connections fill its queue, and a path crosses
 // the mount made for `principal`. Then the program lets go and the server accepts.
 static struct sa_full sa_full_queue(u32 principal) {
@@ -661,8 +662,10 @@ static struct sa_full sa_full_queue(u32 principal) {
     struct sa_full r = {0};
     struct sa_srv *a = &g_sa_s[0], *b = &g_sa_s[1];
     struct Proc *who = sa_maker(), *user = sa_maker();
+    struct MemoryAccount *mine = account_child(account_root());
     if (who) who->principal_id = principal;
-    struct Spoor *root = who && user && sa_post(a) ? sa_open(who) : NULL;
+    if (who && mine) test_proc_adopt(who, mine);
+    struct Spoor *root = who && mine && user && sa_post(a) ? sa_open(who) : NULL;
     struct ProcServiceIdentity id;
     r.ok = sa_kill(a) && root && proc_service_identity_snapshot(user, &id) &&
            sa_post_as(b, PRINCIPAL_SYSTEM, SA_SHUT);
@@ -699,6 +702,8 @@ static struct sa_full sa_full_queue(u32 principal) {
     r.buried = sa_kill(b);
     sa_maker_ends(who);
     sa_maker_ends(user);
+    r.kept = mine ? account_used(mine, CLASS_META) : 1u;
+    if (mine) account_unref(mine);
     srv_registry_reset();
     return r;
 }
@@ -713,6 +718,41 @@ void test_srv_again_a_full_queue_keeps_a_place(void) {
     TEST_EXPECT_EQ((u64)sys.taken, 1ull, "over one of its own");
     TEST_ASSERT(own.over == -T_E_NOSPC && !own.found, "a mount made for a user takes no such place");
     TEST_EXPECT_EQ((u64)own.depth, (u64)SRV_ACCEPT_BACKLOG, "nor waits for one");
+    TEST_EXPECT_EQ(own.kept, 0ull, "and pays for no session that it did not get");
+}
+
+// ---- an opening that fails half-way ---------------------------------------------------------------
+// Each heap block that opening the name takes is refused in its turn, up to an opening that has
+// them all. A session's price is asked before the first of them.
+void test_srv_again_a_failed_opening_costs_nothing(void) {
+    srv_registry_reset();
+    struct sa_srv *a = &g_sa_s[0];
+    struct MemoryAccount *mine = account_child(account_root());
+    struct Proc *who = sa_maker();
+    if (who && mine) test_proc_adopt(who, mine);
+    bool up = who && mine, opened = false;
+    u32 failed = 0, kept = 0;
+    for (u32 skip = 0; up && !opened && skip < 64u; skip++) {
+        up = sa_post(a);
+        kmem_cache_test_refuse("kmalloc", skip);
+        struct Spoor *root = up ? sa_open(who) : NULL;
+        bool refused = kmem_cache_test_refused();
+        if (!root) {
+            failed++;
+            if (account_used(mine, CLASS_META) != 0) kept++;
+        }
+        opened = root && !refused;
+        if (root) spoor_clunk(root);
+        up = sa_kill(a) && up;
+    }
+    sa_maker_ends(who);
+    u64 left = mine ? account_used(mine, CLASS_META) : 1u;
+    if (mine) account_unref(mine);
+    srv_registry_reset();
+    TEST_ASSERT(up && opened, "CONTROL: with every block the name opens");
+    TEST_ASSERT(failed > 2, "premise: and without one of several it does not");
+    TEST_EXPECT_EQ((u64)kept, 0ull, "a failed opening leaves its payer nothing to pay");
+    TEST_EXPECT_EQ(left, 0ull, "nor does the one that went through, closed");
 }
 
 // ---- who may take the server's place, and who may not ask -----------------------------------------

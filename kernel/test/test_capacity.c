@@ -1291,6 +1291,10 @@ void test_capacity_a_stage_is_the_budgets_then_the_pools(void) {
     proc_stage_free(p, NULL, PAGE_SIZE);
     const u64 b_none = p->bounce_bytes;
     void *none = proc_stage_alloc(p, 0), *wrap = proc_stage_alloc(p, ~(size_t)0);
+    kmem_cache_test_refuse("kmalloc-large", 0);
+    void *dry = proc_stage_alloc(p, 3 * PAGE_SIZE);
+    const bool fired = kmem_cache_test_refused();
+    const u64 b_dry = p->bounce_bytes;
 
     const u32 room = capacity_pool_pages() - pool0;
     capacity_pool_park_for_test(room);
@@ -1322,6 +1326,7 @@ void test_capacity_a_stage_is_the_budgets_then_the_pools(void) {
     TEST_EXPECT_EQ(b_back, (u64)5 * PAGE_SIZE, "and the budget's to the budget");
     TEST_EXPECT_EQ(b_none, (u64)0, "all of it");
     TEST_ASSERT(!none && !wrap, "a size there is no block of");
+    TEST_ASSERT(fired && !dry && b_dry == 0, "one that the heap refuses costs the budget nothing");
     TEST_ASSERT(!full_try && asked_try == 0, "with neither, who can do without is refused, and nothing is reclaimed for it");
     TEST_ASSERT(!full && asked > 0, "CONTROL: for one that cannot it is");
     TEST_ASSERT(budget_try && b_try == PAGE_SIZE, "a full pool takes nothing from the budget");

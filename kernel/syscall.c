@@ -2900,8 +2900,9 @@ s64 sys_readlink_target_for_proc(struct Proc *p, const char *path, u64 path_len,
 // bufsiz) bytes out. readlink(2) does NOT NUL-terminate and returns the byte
 // count. buf_va/bufsiz are the still-user destination, validated HERE, before
 // the copy-out.
-static s64 sys_readlink_for_proc(struct Proc *p, const char *path, u64 path_len,
-                                 u64 buf_va, u64 bufsiz) {
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_readlink_for_proc(struct Proc *p, const char *path, u64 path_len,
+                          u64 buf_va, u64 bufsiz) {
     // POSIX readlink(2): a zero-size buffer is EINVAL.
     if (bufsiz == 0)                                 return -(s64)T_E_INVAL;
 

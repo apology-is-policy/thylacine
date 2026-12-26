@@ -1908,6 +1908,7 @@ void test_srv_again_a_covered_directory_stays_covered(void);
 void test_srv_again_a_full_queue_keeps_a_place(void);
 void test_srv_again_the_first_opener_pays(void);
 void test_srv_again_no_room_is_no_connection(void);
+void test_srv_again_a_failed_opening_costs_nothing(void);
 void test_srv_again_the_entry_takes_the_new_source(void);
 void test_srv_client_no_per_proc_cap(void);
 void test_srv_client_byte_mode_propagates_to_conn(void);

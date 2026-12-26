@@ -2480,7 +2480,7 @@ static void test_private_service_admission(void) {
 }
 
 // A 9P-mode open is a session, and the opener pays for it. With nothing left in the pool he is
-// told so, not of an I/O error; the connection was made by then, so the refusal is the session's.
+// told so, not of an I/O error, and before the server hears of a connection.
 void test_devsrv_open_says_no_memory(void) {
     srv_registry_reset();
     struct Proc *poster = make_marked_test_proc(), *opener = make_test_proc();
@@ -2511,7 +2511,7 @@ void test_devsrv_open_says_no_memory(void) {
     srv_registry_reset();
     TEST_ASSERT(walked, "premise: a walk to the 9P-mode service");
     TEST_ASSERT(got == NULL, "the open is refused");
-    TEST_EXPECT_EQ(made, 1, "after its connection was made");
+    TEST_EXPECT_EQ(made, 0, "before its connection goes to the server");
     TEST_EXPECT_EQ(why, -(s64)T_E_NOMEM, "with the cause");
     TEST_EXPECT_EQ(left, 0u, "and costs nothing");
 }

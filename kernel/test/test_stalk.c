@@ -55,7 +55,6 @@
 #include "../../mm/slub.h"
 
 #include "../../arch/arm64/uart.h"
-#include "../../mm/slub.h"
 
 // POUNCE (docs/POUNCE-DESIGN.md): stalkfix implements Dev.walk_attrs, so the
 // ENTIRE pre-existing battery below now resolves through the pounce fast path
@@ -2616,20 +2615,25 @@ void test_stalk_union_readdir(void) {
     TEST_EXPECT_EQ(urd_entry(buf, (long)got, 3, &qp, &ck, nm, sizeof(nm)), (long)0,
                    "exactly 3 merged entries");
 
-    // The batch it reads into is a page of the caller's, and so are the members meanwhile.
+    // The members it holds meanwhile are a page of the caller's, and so is the batch it reads
+    // into once the bounce budget is spent.
     p.principal_id = 1000;
     const s64 none = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
     p.page_budget  = 1;
+    const s64 one  = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
+    p.bounce_bytes = PROC_BOUNCE_MAX;
     const s64 half = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
     p.page_budget  = 2;
-    const s64 one  = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
-    const u32 left = p.call_pages;
+    const s64 two  = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
+    p.bounce_bytes -= PROC_BOUNCE_MAX;
+    const u64 left = p.call_pages + p.bounce_bytes;
     p.page_budget  = 0;
     p.principal_id = PRINCIPAL_SYSTEM;
     TEST_EXPECT_EQ(none, -(s64)T_E_NOMEM, "no page in the budget, no listing");
-    TEST_EXPECT_EQ(half, -(s64)T_E_NOMEM, "nor with one");
-    TEST_ASSERT(one != -(s64)T_E_NOMEM, "two are enough");
-    TEST_EXPECT_EQ(left, 0u, "and it is given back");
+    TEST_ASSERT(one != -(s64)T_E_NOMEM, "one is enough for the members");
+    TEST_EXPECT_EQ(half, -(s64)T_E_NOMEM, "but not for the batch as well");
+    TEST_ASSERT(two != -(s64)T_E_NOMEM, "for which it takes two");
+    TEST_EXPECT_EQ(left, 0ull, "and all of it is given back");
 
     // Resume past the last ordinal -> end-of-directory.
     TEST_EXPECT_EQ((long)union_readdir_run(&p, q, buf, (long)sizeof(buf), 3), (long)0,
@@ -5804,11 +5808,17 @@ struct at_limit {
     struct Proc *p;
     struct MemoryAccount *a;
     bool full, quiet, walked, link;
-    s64  made, un, rn, through;
+    s64  made, un, rn, through, target;
+    int  code, home, code_there;
     int  batched, single;
     u64  told_calls, told_walk, told_link;
 };
 static struct at_limit g_al;
+
+static int al_spawn(struct Proc *p, const char *name, const char *cwd) {
+    return sys_spawn_full_argv_cwd_for_proc(p, name, mut_len(name), NULL, 0u, 0u, NULL, 0u,
+            CAP_NONE, 0u, false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, 0u, cwd, (u32)mut_len(cwd), 0u);
+}
 
 static void al_program(void *arg) {
     (void)arg;
@@ -5830,6 +5840,12 @@ static void al_program(void *arg) {
     l->rn      = sys_rename_kpath_for_proc(p, "/a/b", 4, "/a/c", 4);
     l->through = sys_unlink_kpath_for_proc(p, "/lndir/leaf", 11, 0);
     l->batched = g_fix_walkattrs_calls;
+    // Each of these ends in its own refusal, past the block it needs.
+    size_t size;
+    l->target = sys_readlink_for_proc(p, "/lndir", 6, ~(u64)0 - PAGE_SIZE, 8);
+    (void)exec_resolve_interp(p, "nosuch", 6, &size, &l->code);
+    l->home       = al_spawn(p, "nosuch", "/nosuch");
+    l->code_there = al_spawn(p, "nosuch", "/a");
     l->told_calls = l->a->refused - t;
 
     self->bounce_bytes = PROC_BOUNCE_MAX;
@@ -5871,6 +5887,10 @@ void test_stalk_path_calls_at_a_memory_limit(void) {
     TEST_EXPECT_EQ(g_al.rn, (s64)0, "rename");
     TEST_EXPECT_EQ(g_al.through, (s64)0, "and through a link");
     TEST_ASSERT(g_al.batched > 0, "their walks go in runs");
+    TEST_EXPECT_EQ(g_al.target, -(s64)T_E_FAULT, "a link is read, up to the caller's bad buffer");
+    TEST_EXPECT_EQ(g_al.code, T_E_NOENT, "a program is looked for");
+    TEST_EXPECT_EQ(g_al.home, -T_E_NOENT, "and the directory of a child");
+    TEST_EXPECT_EQ(g_al.code_there, -T_E_NOENT, "and a program from there");
     TEST_EXPECT_EQ(g_al.told_calls, 0ull, "and the account is told of no refusal");
     TEST_ASSERT(g_al.walked && g_al.single == 0, "with the budget spent a walk goes name by name");
     TEST_EXPECT_EQ(g_al.told_walk, 0ull, "of which the account is not told either");
@@ -7064,10 +7084,10 @@ void test_stalk_union_shortage_is_no_hole(void) {
 }
 
 // What a walk keeps while it asks a server is counted on the Proc whose thread walks
-// (I-32), here with its bounce budget spent: the buffers of a symlink's expansion, and the
-// members of a union too large for the stack. Each by the smallest page budget that serves
-// it; the control walks for the kernel.
-static struct { struct Proc *p, *ns; struct Spoor *root; u64 q[2]; u32 least[2], sound, left; } g_wb;
+// (I-32): the buffers of a symlink's expansion, and the members of a union too large for the
+// stack. They need no page of its own while it has its bounce budget; with that spent, each
+// by the smallest page budget that serves it. The control walks for the kernel.
+static struct { struct Proc *p, *ns; struct Spoor *root; u64 q[2], free_q[2], left; u32 least[2], sound; } g_wb;
 static struct Spoor *wb_walk(u32 k, int *e) {
     return k == 0 ? stalk_err(g_wb.ns, g_wb.root, "lnb", 3, STALK_WALK, 0, e)
                   : stalk_err(g_wb.ns, g_wb.root, "umpt/only2", 10, STALK_WALK, 0, e);
@@ -7075,6 +7095,13 @@ static struct Spoor *wb_walk(u32 k, int *e) {
 static long wb_legs(void *arg) {
     (void)arg;
     const u32 whole = g_wb.p->page_budget;
+    g_wb.p->page_budget = 0;
+    for (u32 k = 0; k < 2; k++) {
+        struct Spoor *c = wb_walk(k, NULL);
+        g_wb.left += g_wb.p->call_pages + g_wb.p->bounce_bytes;
+        g_wb.free_q[k] = c ? c->qid.path : 0;
+        if (c) spoor_clunk(c);
+    }
     g_wb.p->bounce_bytes = PROC_BOUNCE_MAX;
     for (u32 k = 0; k < 2; k++)
         for (u32 b = 0; b <= 8u; b++) {
@@ -7127,10 +7154,11 @@ void test_stalk_a_walks_memory_is_counted(void) {
     TEST_ASSERT(leg.joined && mounted == 17, "a thread of the Proc's own, and a union of seventeen");
     TEST_ASSERT(ctl[0] != 0 && ctl[1] == 27, "control: the kernel's own walks arrive");
     TEST_ASSERT(g_wb.q[0] == ctl[0] && g_wb.q[1] == ctl[1], "and so do the Proc's, with room");
-    TEST_EXPECT_EQ(g_wb.least[0], 2u, "a symlink's expansion is two pages");
+    TEST_ASSERT(g_wb.free_q[0] == ctl[0] && g_wb.free_q[1] == ctl[1], "without a page as well, out of the bounce budget");
+    TEST_EXPECT_EQ(g_wb.least[0], 2u, "past that a symlink's expansion is two pages");
     TEST_EXPECT_EQ(g_wb.least[1], 1u, "the members of a large union one");
     TEST_EXPECT_EQ(g_wb.sound, 3u, "below that the walk says that it had no memory");
-    TEST_EXPECT_EQ(g_wb.left, 0u, "and none stays counted");
+    TEST_EXPECT_EQ(g_wb.left, 0ull, "and none stays counted");
     TEST_EXPECT_EQ(live1, live0, "nor any Spoor behind");
 }
 
@@ -7258,12 +7286,13 @@ static struct Proc *union_proc(void) {
 
 // The last descriptor closes while a listing sleeps on a member: no table pays for the
 // members any more, so the call does. The listing is whole, and the rest goes with it.
-static struct { struct Proc *p; hidx_t fd; int closed; u32 before, held, calls; } g_ll;
+static struct { struct Proc *p; hidx_t fd; int closed; u32 before, held, calls; u64 stage; } g_ll;
 static void ll_close(void) {
     g_ll.before = handle_held_pages(g_ll.p);
     g_ll.closed = handle_close(g_ll.p, g_ll.fd);
     g_ll.held   = handle_held_pages(g_ll.p);
     g_ll.calls  = g_ll.p->call_pages;
+    g_ll.stage  = g_ll.p->bounce_bytes;
 }
 
 void test_stalk_a_listing_outlasts_the_close(void) {
@@ -7279,7 +7308,7 @@ void test_stalk_a_listing_outlasts_the_close(void) {
     g_fix_readdir_hook = ll_close;
     const s64 n = held ? union_readdir_run(p, (struct Spoor *)got.obj, buf, (long)sizeof(buf), 0) : -1;
     g_fix_readdir_hook = NULL;
-    const u32 after = p->call_pages;
+    const u64 after = p->call_pages + p->bounce_bytes;
     if (held) handle_put(&got);
     const u64 live1 = spoor_total_allocated() - spoor_total_freed();
     p->principal_id = PRINCIPAL_SYSTEM;
@@ -7287,10 +7316,11 @@ void test_stalk_a_listing_outlasts_the_close(void) {
     u64 qp = 0, ck = 0; char nm[64];
     TEST_ASSERT(held && g_ll.closed == 0, "closed in the middle of a listing");
     TEST_ASSERT(g_ll.before == 1 && g_ll.held == 0, "the table paid a page for the members, and no longer");
-    TEST_EXPECT_EQ(g_ll.calls, 2u, "the call pays for them, beside its own page");
+    TEST_EXPECT_EQ(g_ll.calls, 1u, "the call pays for them");
+    TEST_EXPECT_EQ(g_ll.stage, (u64)PAGE_SIZE, "beside the page it reads into, out of the bounce budget");
     TEST_ASSERT(n > 0 && urd_entry(buf, (long)n, 2, &qp, &ck, nm, sizeof(nm)) > 0 && qp == 27,
                 "all three names are there, the last out of um2 (27)");
-    TEST_EXPECT_EQ(after, 0u, "nothing stays counted");
+    TEST_EXPECT_EQ(after, 0ull, "nothing stays counted");
     TEST_EXPECT_EQ(live1, live0, "nor any Spoor behind");
 }
 

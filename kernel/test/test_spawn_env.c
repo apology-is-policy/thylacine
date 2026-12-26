@@ -532,6 +532,8 @@ static long sc_legs(void *arg) {
     }
     for (u32 i = 0; i < 8; i++) r.linux_argv[i] = g_sc.va + SC_ARGV + i * 8192u;
     g_sc.in = in && uaccess_copy_out(at, &r, sizeof(r)) == 0;
+    // With no bounce budget left, so that what a path costs is counted here too.
+    p->bounce_bytes = PROC_BOUNCE_MAX;
     const u32 whole = p->page_budget;
     for (u32 k = 0; g_sc.in && k < SC_CALLS; k++)
         for (u32 b = 1; b <= 40u; b++) {
@@ -554,7 +556,8 @@ static long sc_legs(void *arg) {
     }
     g_sc.away   = 1ull << 30;
     g_sc.odd[2] = sc_call(SC_EXEC);
-    g_sc.left  += p->call_pages;
+    g_sc.left  += p->call_pages + (u32)(p->bounce_bytes ^ PROC_BOUNCE_MAX);
+    p->bounce_bytes = 0;
     return 0;
 }
 

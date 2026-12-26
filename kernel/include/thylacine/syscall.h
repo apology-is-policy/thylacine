@@ -4998,6 +4998,7 @@ s64 sys_postnote_probe_for_test(struct Proc *caller, u64 pid_raw);
 s64 sys_pread_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off);
 s64 sys_pwrite_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off);
 s64 sys_readlink_handler(u64 path_va, u64 path_len_raw, u64 buf_va, u64 bufsiz);
+s64 sys_readlink_for_proc(struct Proc *p, const char *path, u64 path_len, u64 buf_va, u64 bufsiz);
 s64 sys_readlink_target_for_proc(struct Proc *p, const char *path, u64 path_len,
                                  char *tgt);
 s64 sys_umask_for_test(struct Proc *p, u64 mask);

@@ -23,6 +23,31 @@ needed the operator.
 
 ---
 
+## 2026-12-26 (corona, 03:09Z-03:56Z): what a path costs is no memory of the program's
+
+Branch corona/relief, on 7c59af5a1. Opus 5.6.
+
+**Audit round 9, over the merge 45107ba65: 2/0/1/4 (S29-553).** One reviewer, Opus 5.6 on Opus 5.6, reading only. Nothing unsound in the merged kernel code. Both P0 stopped the image build and not the kernel: a checker of mine refused a note that main had brought (`threadint`), and another took a scenario's needle for a line in pieces, which was cured before the report came.
+
+**The P2 is two right changes that meet.** Main moved the path buffers of create, remove, rename and exec off the kernel stack into memory counted on the caller. This branch asks an account's limit for such memory. Together: a program at its limit can no longer delete a file to help itself. The buffers now come out of the 512 KiB that each Proc has for its transfers in flight, and only past those out of its own. Nothing is unbounded by it, for the 512 KiB are what they were.
+
+**The small ones.** A walk's optional block asked the limit anew at each component, and told the account of each refusal. It takes now what is free, and tells nobody. A session is paid for before its server hears of the connection, so a client that retries without memory fills nobody's queue. A mount that opens its service again needs room for two sessions for a moment; that is written down, not cured.
+
+**Built on the Pi, in its memory.** The Mac had less free disk than I had promised another agent to leave. The Pi has clang 19 and 1.8 GB of `/dev/shm`: 139 s for the whole kernel, and about 17 s for a planted fault with its boot. The compiler is not the one that ships (22.1.4), so the stack check and both shapes are owed on the Mac.
+
+**The first boot: 3158 of 3162.** Four tests pinned the old payer: a union's listing (two), a spawn's three names, an open without memory. Each now names the new one by its number, and no bound was loosened. I had foreseen one of the four.
+
+**Twenty-one planted faults, one for each place and each rule of the cures; all red in the end.** Before the first run I looked for places that had the cure and no test to miss it, and found four: a link read, a program looked for by a relative name, a child's directory, and the program looked for from there. Then three faults were green all the same:
+
+- a union of more members than the stack has room for, walked at a limit. Its test had the bounce budget spent from the start, and so could not see who pays first;
+- the refund when a connection carries a session already, and the price of a mount over a plain connection. The run had left out the tests of that file, so it proved nothing; those tests did not look at who pays either. One does now.
+
+`srv_again.a_failed_opening_costs_nothing` is new too: it refuses each heap block of an opening in its turn, and the payer owes nothing after any.
+
+**A mistake of mine:** I rewrote a script while a run was reading it. The rest of the old run was the middle of the new text, with a variable unset, and it tried to copy 442 files to `/arch`, `/kernel`, `/lib` and `/mm` of the Mac. The system volume is read-only: all were refused, and nothing reached the Pi. A changed script gets a new name.
+
+**Run:** 3163 of 3163 in one boot (KVM on the Pi, 4 CPUs); the plain shape compiles, its deepest stack 12,944 of 13,312 bytes by clang 19; `tile-follow` passes on this kernel, under the programs of f86b24e98. **Owed:** both shapes and the stack check on the Mac, the host fixtures over both sides, the programs of the merge in a guest.
+
 ## 2026-12-26 (corona, 02:47Z-03:08Z): two lines of work in one poll
 
 Branch corona/relief. Opus 5.6.
