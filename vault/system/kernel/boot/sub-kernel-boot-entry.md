@@ -242,9 +242,10 @@ register and written to memory only after the clear.
 
 ## Seams
 
-- Cross-language constants are duplicated by necessity and frozen by convention —
-  see [[seam-kaslr-link-va-unchecked]] for the one place the freeze is claimed
-  but absent.
+- Cross-language constants are duplicated by necessity. The assembly's are frozen by
+  a compile-time assertion on the C side that names the other copy. The linker
+  script's link address and window are compared with C's at the link, by two
+  assertions over symbols that `kaslr.c` exports ([[sub-kernel-kaslr]]).
 - The EL2 entry path is unexercised on every current target.
 
 ## Caveats
@@ -255,8 +256,8 @@ handled correctly, by the only technique available: the C header carries a
 `_Static_assert` pinning its own constant to the literal the assembly hardcodes,
 with a message naming the assembly file. That does not compare the two languages,
 but it does guarantee that changing the C side fails the build with a pointer at
-the other copy. This is the tree's idiom for the problem, and it is worth knowing
-by name — because one place claims it and does not do it.
+the other copy. This is the tree's idiom for the problem. A constant that the
+linker script holds needs no such pin: a symbol lets the linker compare the two.
 
 **`_torpor` is the halt loop's name**, part of the project's thematic naming.
 `CLAUDE.md` still lists the rename from `_hang` as a proposal "held for explicit

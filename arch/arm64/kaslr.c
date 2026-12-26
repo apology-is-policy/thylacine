@@ -29,6 +29,16 @@
 _Static_assert(KASLR_ALIGN_BITS == 23, "the kernel's base keeps eleven random bits");
 #endif
 
+// What C holds for the link address and the window, as symbols that kernel.ld compares
+// with its own. A disagreement would relocate the image's pointers over other memory, or
+// write the page tables past their end, before anything can report it.
+#define IN_WORDS_(x) #x
+#define IN_WORDS(x)  IN_WORDS_(x)
+__asm__(".globl c_kernel_link_va\n"
+        ".set c_kernel_link_va, " IN_WORDS(KASLR_LINK_VA) "\n"
+        ".globl c_kernel_window_bits\n"
+        ".set c_kernel_window_bits, " IN_WORDS(KERNEL_WINDOW_BITS) "\n");
+
 // ---------------------------------------------------------------------------
 // State surfaced to boot_main() for the banner.
 // ---------------------------------------------------------------------------

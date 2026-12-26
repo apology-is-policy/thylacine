@@ -150,9 +150,11 @@ Irrelevant. One counter read, one hash, a walk over an empty section.
 
 ## Seams
 
-- [[seam-kaslr-link-va-unchecked]] — the link-time base is duplicated between
-  this header and the linker script, and both documents claim a build-time
-  cross-check that does not exist.
+None. The link-time base stands in this header and in the linker script, since
+position-independent code cannot read the linker's. `kaslr.c` exports C's value and
+C's window as the absolute symbols `c_kernel_link_va` and `c_kernel_window_bits`,
+and `kernel.ld` refuses to link when either differs from its own
+([[seam-kaslr-link-va-unchecked]], closed).
 
 ## Caveats
 

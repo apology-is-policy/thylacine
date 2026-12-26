@@ -48,11 +48,11 @@
  *   _boot_stack_top       — top of the boot stack (start.S sets SP)
  *   _image_size           — _kernel_end - _kernel_start (Linux header)
  *
- * Note: KERNEL_LINK_VA itself is hardcoded as a #define in
- * arch/arm64/mmu.h (KASLR_LINK_VA) for kaslr.c's slide math. PIE mode
- * means absolute symbols can't be read via PC-relative addressing, so
- * we keep the constant on both sides and assert their equality at
- * runtime by linker ASSERT.
+ * Note: KERNEL_LINK_VA is also a #define in arch/arm64/kaslr.h
+ * (KASLR_LINK_VA) for the slide math. PIE mode means absolute symbols
+ * can't be read via PC-relative addressing, so the constant stands on
+ * both sides. kaslr.c exports C's as c_kernel_link_va, and an ASSERT
+ * below compares the two. The same for the window's bits.
  */
 
 ENTRY(_start)
@@ -216,6 +216,10 @@ _image_size = _kernel_end - _kernel_start;
 /* Sanity assertions: the linker errors out if these are violated. */
 ASSERT(_kernel_start == KERNEL_LINK_VA,
        "Kernel must link at KERNEL_LINK_VA (0xFFFFA00000080000)")
+ASSERT(c_kernel_link_va == KERNEL_LINK_VA,
+       "The kernel's link address differs between C and the linker script: KASLR_LINK_VA (arch/arm64/kaslr.h) and KERNEL_LINK_VA (arch/arm64/kernel.ld)")
+ASSERT((1 << c_kernel_window_bits) == KERNEL_WINDOW,
+       "The kernel's window differs between C and the linker script: both take KERNEL_WINDOW_BITS from kernel/CMakeLists.txt")
 ASSERT((_boot_stack_top - _boot_stack_bottom) == BOOT_STACK_SIZE,
        "Boot stack size mismatch")
 ASSERT((_boot_stack_bottom - _boot_stack_guard) == PAGE_SIZE,

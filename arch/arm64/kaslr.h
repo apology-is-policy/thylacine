@@ -24,11 +24,11 @@
 
 #include <thylacine/types.h>
 
-// Link-time virtual base address of the kernel image. Mirrors
-// KERNEL_LINK_VA in arch/arm64/kernel.ld; the linker ASSERT enforces
-// the C / linker-script values agree. We can't read the linker's
-// KERNEL_LINK_VA at runtime in PIE/PIC mode (PC-relative addressing
-// gives the load PA, not the link VA), so the constant lives here.
+// Link-time virtual base address of the kernel image, the same as
+// KERNEL_LINK_VA in arch/arm64/kernel.ld. We can't read the linker's
+// value at runtime in PIE/PIC mode (PC-relative addressing gives the
+// load PA, not the link VA), so the constant lives here too. kaslr.c
+// hands this one to the linker, which refuses to link when they differ.
 #define KASLR_LINK_VA  0xFFFFA00000080000ull
 
 // Maximum KASLR slide. Bounded so the L0 table walk stays in a single
