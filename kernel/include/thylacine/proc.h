@@ -788,10 +788,12 @@ struct Proc {
     // itself, but the child re-execs and re-stamps its own name at exec_setup.
     char               name[PROC_NAME_MAX];
 
-    // #240 (I-20; the freshness guard on #15's deferred stop): 1 while a
-    // STOP-disposition note (tty:susp) has armed a stop that has not yet been
-    // applied, 0 once any cont has superseded it. proc_job_stop_self applies
-    // the stop only while this reads 1.
+    // #240 (I-20; the freshness guard on #15's deferred stop): the stop notes
+    // (tty:susp, tty:ttin) that were posted since the last cont, as a set of
+    // notes_stop_bit. proc_job_stop_self applies a stop only for a note whose
+    // bit is set. A bit for each: with one for both, the post of the one note
+    // would make an old one of the other name fresh again, and stop a job
+    // against its cont (specs/pty_stop_pair.tla).
     //
     // It exists because #15 turned "stop now" into "stop later". Pre-#15 the
     // uncaught susp set job_stop_req under g_proc_table_lock in the same
@@ -810,10 +812,10 @@ struct Proc {
     // was checked, but a notes-fd reader can consume the cont, a mask can
     // defer it and a future coalescing change could drop it -- all of which
     // silently re-open the window. Nothing but the stop machinery reads or
-    // writes this byte.
+    // writes this word.
     //
-    // SET (RELEASE) by notes_arm_susp_stop_locked, on the commit of any note
-    // whose g_known_notes `dfl` column is STOP -- inside notes_post, so every
+    // SET (RELEASE, each note its own bit) by notes_arm_susp_stop_locked, on
+    // the commit of any note whose g_known_notes `dfl` column is STOP -- inside notes_post, so every
     // present and future poster is covered by construction rather than by
     // remembering to stamp. CLEARED (RELEASE) at the TOP of
     // proc_job_resume_one_locked, BEFORE its `job_stop_req == 0` early return
@@ -2574,9 +2576,13 @@ static inline bool proc_stop_requested(const struct Proc *p) {
 //   - CAUGHT (an async handler registered, OR self-managing via the notes
 //     fd, OR every thread masks NOTE_BIT_TTY): the tty:susp note is POSTED
 //     (delivered/deferred on the target's own terms) and NO stop happens.
-//     (The all-masked case is note-only at v1.0: the POSIX stop-on-unmask
-//     of a pending stop signal is a recorded deviation -- masking defers
-//     the note, and the stop disposition is evaluated once, at post.)
+//     All-masked, the stop is applied where a thread lets the class in: at
+//     its tail (notes_deliver_at_el0_return), at the start of a wait with a
+//     mask of its own (notes_wait_mask_begin), or here, when a thread let it
+//     in between this answer and the post. The question is asked again after
+//     the post, for such a thread may sleep, and a queued default stop wakes
+//     nobody (specs/pty_stop_post.tla). For the same reason whoever else lets
+//     a queued stop out asks for the threads: proc_job_stop_queued.
 //   - UNCAUGHT + the group ORPHANED (no member has a parent in the same
 //     session but another group -- nobody to resume it): DISCARDED entirely
 //     (the POSIX orphan rule's stop-suppression half; no note, no stop).
@@ -2630,17 +2636,31 @@ void proc_job_hooks_for_test(void (*resume)(struct Proc *m), void (*behind)(stru
 // Idempotent: an already-job-stopped Proc answers false and re-latches nothing.
 //
 // Returns true iff it stopped `m`. FALSE IS NOT AN ERROR -- it means the stop
-// was correctly discarded (orphaned group, or a dying Proc, which takes no
-// stop) or already in effect, and the caller's syscall still succeeds. The stop
-// takes EFFECT at the caller's own EL0-return tail (el0_return_stop_check),
-// which runs AFTER el0_return_die_check, so a group-terminate racing this one
-// dies rather than parking (DeathWinsOverStop). pty_stop.tla's StopJob is
-// guarded ~gflag, and the set enforces it (proc_job_stop_one_locked).
+// was correctly discarded (orphaned group, a cont since the post, or a dying
+// Proc, which takes no stop) or already in effect, and the caller's syscall
+// still succeeds. The stop takes EFFECT at the caller's own EL0-return tail
+// (el0_return_stop_check), which runs AFTER el0_return_die_check, so a
+// group-terminate racing this one dies rather than parking (DeathWinsOverStop);
+// a caller at the start of a wait (notes_wait_mask_begin) parks in that wait.
+// pty_stop.tla's StopJob is guarded ~gflag, and the set enforces it
+// (proc_job_stop_one_locked).
 //
-// `name` is the note whose default this is: tty:susp or tty:ttin.
+// `stops` are the notes whose default this is, as a set of notes_stop_bit: all that the
+// caller has taken. The stop is one, and carries the name of the first of them, in the
+// order of the table of notes, that no cont has overtaken: tty:susp before tty:ttin.
 //
 // Lock-free callers only -- takes g_proc_table_lock itself.
-bool proc_job_stop_self(struct Proc *m, const char *name);
+bool proc_job_stop_self(struct Proc *m, u32 stops);
+
+// The stop of a tty:susp or tty:ttin that lies in the queue, for a caller that may have let it out under a
+// thread that sleeps: the disposition is the default again (notes_disposition_reread), a wait
+// for notes took the fatal note that the stop was left for, or put the stop back
+// (notes_wait_take, notes_wait_untake; specs/pty_stop_left.tla). The queued notes are taken
+// and `m` stops, if a thread lets the class in and no fatal note beside it, and
+// proc_job_stop_self's rules allow it. Else the note stays, for whoever lets it in. Returns
+// true iff it stopped `m`; a caller past its tail's stop check goes back to it. Lock-free
+// callers only.
+bool proc_job_stop_queued(struct Proc *m);
 
 // proc_job_cont_pgrp: the tty:cont fan-out -- SYS_TTY_CONT (the shell's
 // `fg`/`bg`), the F8 pts-teardown resume, and the orphan rule's cont half.
@@ -3543,9 +3563,12 @@ struct Proc *proc_test_console_owner(void);
 void proc_test_legate_teardown(u32 scope_id, struct Proc *except);
 void proc_test_link(struct Proc *p);
 void proc_test_link_child(struct Proc *parent, struct Proc *p);
+void proc_test_set_job_stop_window(void (*fn)(struct Proc *q, bool posted));
 void proc_release_territory_at_exit_for_test(struct Proc *p);
 void proc_test_orphan_rule(struct Proc *dying);
 u32 proc_test_release_leaked(int *pids, u32 max);
+u32 proc_test_children(int *pids, u32 max);
+bool proc_test_kill_child(int pid);
 void proc_test_seat_expire(void);
 u64 proc_test_seat_deadline(u64 *limit);
 void proc_test_seat_limit(u64 limit);

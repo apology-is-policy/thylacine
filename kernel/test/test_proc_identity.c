@@ -17,11 +17,6 @@
 #include <thylacine/syscall.h>
 #include <thylacine/errno.h>
 
-static void drain_zombies(void) {
-    int status = 0;
-    while (wait_pid(&status) > 0) { /* drain */ }
-}
-
 // kproc is the boot/kernel-proc SYSTEM identity (holds caps via the boot
 // chain, NOT via identity — I-22). supp_gid_count stays 0 (KP_ZERO).
 void test_proc_identity_kproc_is_system(void) {
@@ -54,7 +49,6 @@ static void inherit_child_thunk(void *arg) {
     exits("ok");
 }
 void test_proc_identity_rfork_inherits(void) {
-    drain_zombies();
     inh_principal = 0; inh_gid = 0; inh_caps = 0xDEADu; inh_stripes = 0;
     struct Proc *kp = kproc();
     int pid = rfork(RFPROC, inherit_child_thunk, NULL);
@@ -99,7 +93,6 @@ static void apply_child_thunk(void *arg) {
     exits("ok");
 }
 void test_proc_identity_apply_sets_fields(void) {
-    drain_zombies();
     ap_principal = ap_gid = ap_count = ap_g0 = ap_g1 = ap_g2 = ap_tail = 0xFFu;
     int pid = rfork(RFPROC, apply_child_thunk, NULL);
     TEST_ASSERT(pid > 0, "rfork failed");
@@ -132,7 +125,6 @@ static void reject_child_thunk(void *arg) {
     exits("ok");
 }
 void test_proc_identity_spawn_set_rejected_without_cap(void) {
-    drain_zombies();
     reject_rc = 0;
     int pid = rfork(RFPROC, reject_child_thunk, NULL);
     TEST_ASSERT(pid > 0, "rfork failed");
@@ -149,7 +141,6 @@ void test_proc_identity_spawn_set_rejected_without_cap(void) {
 // apply_sets_fields unit test; this proves the gate accepts + the full
 // spawn-with-identity path completes.
 void test_proc_identity_spawn_set_accepted_with_cap(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
     TEST_ASSERT((t->proc->caps & CAP_SET_IDENTITY) != 0,
@@ -167,7 +158,6 @@ void test_proc_identity_spawn_set_accepted_with_cap(void) {
 // Reserved-value reject: even a capped caller cannot SET INVALID(0) or the
 // SYSTEM sentinel (you cannot stamp the never-valid 0 nor forge SYSTEM).
 void test_proc_identity_set_rejects_reserved(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
     struct Proc *p = t->proc;
@@ -194,7 +184,6 @@ void test_proc_identity_set_rejects_reserved(void) {
 // group into a user's supplementary set). Capped caller; the request is refused
 // before any spawn, so there is no grandchild to reap.
 void test_proc_identity_set_rejects_system_supp_gid(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
     struct Proc *p = t->proc;
@@ -362,7 +351,6 @@ void test_proc_identity_umask_default_and_inherit(void) {
     fresh->state = PROC_STATE_ZOMBIE;
     proc_free(fresh);
 
-    drain_zombies();
     inh_umask = 0xDEADu;
     u32 was = proc_umask_exchange(kp, 0077u);
     int pid = rfork(RFPROC, umask_child_thunk, NULL);
