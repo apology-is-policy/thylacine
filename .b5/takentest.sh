@@ -7,7 +7,7 @@ set -uo pipefail
 b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); shift 2; only=" $* "; red=0; server=
 trap '[ -z "$server" ] || kill "$server" 2> /dev/null; echo "TAKEN END $red red"' EXIT
 say() { if [ "$1" = 0 ]; then echo "TAKEN ok $2"; else echo "TAKEN RED $2"; red=$((red+1)); fi; }
-wanted() { [ "$1" != pinged ] || set -- pings; [ "$only" = "  " ] || [[ $only == *" $1 "* ]]; }
+wanted() { case $1 in pinged) set -- pings;; turns) set -- goes;; esac; [ "$only" = "  " ] || [[ $only == *" $1 "* ]]; }
 title() { grep -oE 'its title is ".*' "$1" | tail -n 1 | sed -E 's/^its title is "//; s/"$//'; }
 mkdir -p "$d/files" "$d/outside" "$d/home/victim"; cd "$d" || exit 1; cp "$here/taken.html" files/
 # All of one length, since a name is written over another.
@@ -21,6 +21,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         global visits
         page = self.path.startswith('/taken.html')
+        if self.path.startswith('/moved-'): self.send_response(302); self.send_header('Location', '/none' + 'p' * int(self.path[7:])); self.send_header('Cache-Control', 'no-store'); self.end_headers(); return
         body = open(os.path.join(sys.argv[1], 'taken.html'), 'rb').read() if page else b'x'
         if self.path == '/visit': visits += 1; body = b'%d' % visits
         self.send_response(204 if self.path.startswith('/none') else 200)
@@ -36,8 +37,8 @@ for _ in $(seq 100); do [ -s port.txt ] && break; sleep .1; done; port=$(cat por
 runs=()
 ask() {
     local n=$1; wanted "$n" || return 0; [ ${#runs[@]} -lt 3 ] || all
-    # With the testing interface a message that is not right is passed over and nobody is ended for it; the deed that asks for an end goes without.
-    local taken=--taken; [ "$n" != pings ] || taken=
+    # With the testing interface a message that is not right is passed over and nobody is ended for it; the deed that looks for an end goes without.
+    local taken=--taken; [ "$n" != leaving ] || taken=
     (timeout 40 "$b" $taken "$3#from=$4&to=$5&port=$port" "$n.png" 320 240 20 > "$n.out" 2>&1; t=$(title "$n.out")
      grep -q "the page's process ended" "$n.out" && t="$t its process was ended"; [[ $t =~ $2 ]]; echo "$? $n: $t" > "$n.says") & runs+=("$! $n")
 }
@@ -55,11 +56,12 @@ ask fileblob "^(fileblob: refused|$ended)$" "$site?fileblob" "" "$certificates"
 ask load '^load: refused$' "$site?load" "" "$certificates"
 # A website sends its tab to a local page: to any, and to the very one that the tab showed before.
 ask goes '^goes: stayed$' "$site?goes" "" "$o/another1.html"
+ask turns '^came: here$' "$site?turns" "" ""
 ask returns '^goes: stayed$' "$page?returns" "" ""
-ask pings '^another page$' "$page?pings" "$f/files-beside.js" "$f/another1.html"
-ask pinged '^another page$' "$page?pinged" "$f/files-beside.js" "$f/another1.html"
+ask pings '^pings: silence$' "$site?pings" "" "$certificates"
+ask pinged '^pinged: answered$' "$site?pinged" "" ""
+ask leaving '^another page$' "$page?leaving" "$f/files-beside.js" "$f/another1.html"
 all
-if wanted pings; then grep -q 'POST /pinged ' server.log; say $? "pinged: and the question went out"; fi
 
 # What the network's process can write is its store and its directory for a while. Links in them lead nowhere.
 echo precious > home/victim/kept.txt; mkdir home/victim/cache; echo precious > home/victim/cache/kept.txt; whole=$(cd home && find victim -type f -exec cksum {} + | sort)

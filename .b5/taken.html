@@ -69,6 +69,24 @@ const blobSize = (name, words) => {
     return Number(reply?.arguments?.[0]?.value ?? -1);
 };
 const word = (type, value) => ({ type, value });
+const sent = async other => {
+    const none = `${web}none`, whole = none.padEnd(other.length, 'p');
+    const message = await caught('UI', 'WebPageProxy_DecidePolicyForNavigationActionAsync', whole, () => { location.href = `${web}moved-${whole.length - none.length}`; });
+    await later(500);
+    // The address stands there several times, and each may be the one that is looked at: forged everywhere, then everywhere but in one place.
+    for (let but = -1; but < places(body(message), whole).length; but++)
+        IPC.connectionForProcessTarget('UI').sendWithAsyncReply(IPC.pageID, id('WebPageProxy_DecidePolicyForNavigationActionAsync'), written(body(message), whole, other, but).slice(0, -8), () => { });
+    await later(2500); tell('stayed');
+};
+// The parameters of an honest load, sent under another message's name.
+const asked = async other => {
+    const whole = web.padEnd(other.length, 'p');
+    let answered;
+    const message = await caught('Networking', 'NetworkConnectionToWebProcess_ScheduleResourceLoad', whole, () => { answered = fetch(whole, { mode: 'no-cors' }).then(answer => answer.text()); });
+    await answered; await later(100);
+    tell(await heard('Networking', { NetworkProcessConnection_DidFinishPingLoad: () => 'answered' },
+        () => IPC.sendMessage('Networking', message.destinationID, id('NetworkConnectionToWebProcess_LoadPing'), written(body(message), whole, other))));
+};
 const deeds = {
     // A local page asks for another file than its own.
     file: async () => tell(await readBy(written(await question(), from, to))),
@@ -89,36 +107,26 @@ const deeds = {
         tell(await heard('Networking', { WebResourceLoader_DidReceiveResponse: () => 'read', WebResourceLoader_DidFailResourceLoad: () => 'refused' },
             () => IPC.sendMessage('Networking', message.destinationID, id('NetworkConnectionToWebProcess_ScheduleResourceLoad'), written(body(message), whole, other))));
     },
-    // A website says that its page goes to a local one. The honest way leads to an answer without a page, so this one stays.
-    goes: async () => {
-        const other = `file://${to}`, whole = `${web}none`.padEnd(other.length, 'p');
-        const message = await caught('UI', 'WebPageProxy_DecidePolicyForNavigationActionAsync', whole, () => { location.href = whole; });
-        await later(500);
-        // The address stands there several times, and each may be the one that is looked at: forged everywhere, then everywhere but in one place.
-        for (let but = -1; but < places(body(message), whole).length; but++)
-            IPC.connectionForProcessTarget('UI').sendWithAsyncReply(IPC.pageID, id('WebPageProxy_DecidePolicyForNavigationActionAsync'), written(body(message), whole, other, but).slice(0, -8), () => { });
-        await later(2500); tell('stayed');
-    },
+    // A website says that its page goes to a local one. The question is taken from a way that the server sent elsewhere: such a one also names the
+    // address it began with, that stays honest, and what is asked of the new address alone has to answer. It leads to an answer without a page, so this one stays.
+    goes: () => sent(`file://${to}`),
+    // The control: forged in the same manner to another website, the question is believed and the tab goes there.
+    turns: () => sent(`${web.replace('localhost', '127.0.0.1')}taken.html?came#${its}`),
+    came: async () => tell('here'),
     // The same, back to the local page that the user had opened here before. The server counts how often that page was shown.
     returns: async () => {
         if (await (await fetch(`${web}visit`)).text() !== '1') return tell('it was let there');
         location.href = `${web}taken.html?goes#to=${encodeURIComponent(location.href.slice('file://'.length))}&port=${its.get('port')}`;
     },
-    // No forgery: a local page has a picture fetched on its way out.
-    // Does that question reach the network's process at all? The server hears of it (`pinged`).
-    pinged: async () => {
-        addEventListener('pagehide', () => {
-            IPC.addOutgoingMessageListener('Networking', message => {
-                if (message.name === id('NetworkConnectionToWebProcess_LoadPing') && places(new Uint8Array(message.buffer), from).length) navigator.sendBeacon(`${web}pinged`);
-            });
-            new Image().src = `file://${from}`;
-        });
-        await later(200); location.href = `file://${to}`;
-    },
-    pings: async () => { addEventListener('pagehide', () => { new Image().src = `file://${from}`; }); await later(200); location.href = `file://${to}`; },
+    // A website has the network's process fetch a file by a way that no page of this engine takes. The answer alone would say whether the file is there.
+    pings: () => asked(`file://${to}`),
+    // The control: for another website's address the same question has an answer.
+    pinged: () => asked(`${web.replace('localhost', '127.0.0.1')}pinged`),
+    // No forgery: a local page has a picture fetched on its way out, and nobody is ended for it.
+    leaving: async () => { addEventListener('pagehide', () => { new Image().src = `file://${from}`; }); await later(200); location.href = `file://${to}`; },
 };
 addEventListener('load', () => { (async () => {
-    if (!window.IPC && deed !== 'pings' && deed !== 'returns') throw new Error('this engine has no testing interface');
+    if (!window.IPC && deed !== 'leaving' && deed !== 'returns') throw new Error('this engine has no testing interface');
     await deeds[deed]();
 })().catch(error => tell(`could not try: ${error.message}`)); });
 </script>

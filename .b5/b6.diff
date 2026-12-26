@@ -109,24 +109,22 @@ index b9c680d..6763c4e 100644
  
  void CurlHandle::enableAltSvc()
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-index 4ce5076..1913c6c 100644
+index 4ce5076..4a855d1 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-@@ -724,6 +724,13 @@ void NetworkConnectionToWebProcess::loadPing(NetworkResourceLoadParameters&& loa
+@@ -724,6 +724,11 @@ void NetworkConnectionToWebProcess::loadPing(NetworkResourceLoadParameters&& loa
          connection->send(Messages::NetworkProcessConnection::DidFinishPingLoad(identifier, error, response), 0);
      };
  
 +#if PLATFORM(THYLACINE)
-+    // An image that a page asks for while it leaves comes here, also a local page's own. Nobody is ended for that one.
-+    if (loadParameters.request.url().protocolIsFile())
-+        return completionHandler(cannotShowURLError(loadParameters.request), { });
++    // No page of this engine takes this way (WebLoaderStrategy::usePingLoad): what a page asks for while it leaves goes the way of all loads.
 +    MESSAGE_CHECK(namesOnlyAllowedFiles(loadParameters.request));
 +#endif
 +
      // PingLoad manages its own lifetime, derefing itself when its purpose has been fulfilled.
      PingLoad::create(*this, WTF::move(loadParameters), WTF::move(completionHandler));
  }
-@@ -883,6 +890,10 @@ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const R
+@@ -883,6 +888,10 @@ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const R
      if (!consumeDownloadAuthorization(downloadID))
          return;
  
@@ -137,7 +135,7 @@ index 4ce5076..1913c6c 100644
      if (!request.firstPartyForCookies().isEmpty())
          MESSAGE_CHECK(m_networkProcess->allowsFirstPartyForCookies(m_webProcessIdentifier, request.firstPartyForCookies()) == NetworkProcess::AllowCookieAccess::Allow);
  
-@@ -901,6 +912,10 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
+@@ -901,6 +910,10 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
      if (!consumeDownloadAuthorization(downloadID))
          return;
  
@@ -148,7 +146,7 @@ index 4ce5076..1913c6c 100644
      if (!request.firstPartyForCookies().isEmpty())
          MESSAGE_CHECK(m_networkProcess->allowsFirstPartyForCookies(m_webProcessIdentifier, request.firstPartyForCookies()) == NetworkProcess::AllowCookieAccess::Allow);
  
-@@ -1266,6 +1281,21 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
+@@ -1266,6 +1279,21 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
      return false;
  }
  
@@ -170,7 +168,7 @@ index 4ce5076..1913c6c 100644
  static bool shouldCheckBlobFileAccess()
  {
  #if PLATFORM(COCOA)
-@@ -1283,8 +1313,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
+@@ -1283,8 +1311,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
      CheckedPtr session = networkSession();
      if (!session)
          return;
@@ -184,7 +182,7 @@ index 4ce5076..1913c6c 100644
  
  #if PLATFORM(COCOA)
      // FIXME: Promote to MESSAGE_CHECK.
-@@ -1326,8 +1361,13 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
+@@ -1326,8 +1359,13 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
      CheckedPtr session = networkSession();
      if (!session)
          return;

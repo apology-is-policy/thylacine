@@ -30,7 +30,7 @@ F=[
  (6,'goes','a page sends its tab to any file',W,'    if (request.url().protocolIsFile() && !mayGoToLocalPage(process, *navigation, request.url())) {\n','    if (request.url().protocolIsFile() && !planted(6) && !mayGoToLocalPage(process, *navigation, request.url())) {\n'),
  (6,'goes','a page sends its tab to any file',W,'    if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {\n        WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");','    if (!planted(6) && !checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {\n        WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");'),
  (9,'returns','the leave to show a local page outlives it',W,'            m_localPagesOfBrowser.removeIf(','            if (!planted(9)) m_localPagesOfBrowser.removeIf('),
- (7,'pings','a local picture fetched on the way out ends the process',NC,None,None),
+ (7,'pings','the network\'s process answers for a file by the way no page takes',NC,'    MESSAGE_CHECK(namesOnlyAllowedFiles(loadParameters.request));\n','    MESSAGE_CHECK(planted(7) || namesOnlyAllowedFiles(loadParameters.request));\n'),
  (8,'links','every store lies where the network\'s process writes',U+'WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp','    return std::ranges::any_of(names, [&](auto known) {\n        return name == known;\n','    return std::ranges::any_of(names, [&](auto known) {\n        return planted(8) || name == known;\n'),
  # The children have no environment but the words of their launcher.
  (0,'','',U+'Launcher/thylacine/ProcessLauncherThylacine.cpp','    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());\n','    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());\n    if (auto* word = getenv("WEBKIT_PLANTED"))\n        words.append(makeString("WEBKIT_PLANTED="_s, StringView::fromLatin1(word)).utf8());\n'),
@@ -45,8 +45,6 @@ def edit(f,old,new):
     p=root/f; t=text.setdefault(f,p.read_text()); assert t.count(old)==1,(f,t.count(old),old[:80]); text[f]=t.replace(old,new)
 for n,deed,what,f,old,new in F:
     if old: edit(f,old,new)
-f=NC; t=text[f]; a=t.index('void NetworkConnectionToWebProcess::loadPing('); b=t.index('\n}\n',a); body=t[a:b]
-i=body.index('protocolIsFile()'); assert body.count('protocolIsFile()')==1; text[f]=t[:a]+body.replace('protocolIsFile()','protocolIsFile() && !planted(7)')+t[b:]
 for f,t in text.items():
     if 'planted(' not in t: continue
     i=t.rindex('\n#include '); j=t.index('\n',i+1)+1
