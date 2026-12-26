@@ -512,7 +512,7 @@ build_kernel() {
     build_sdl2
     # G-7b: cross-build TyrQuake + stage the shareware pak BEFORE the pool
     # fixture (populate_stratum_pool puts the stage at /quake).
-    build_tyrquake
+    [[ "${THYLACINE_BAKE_QUAKE:-1}" == "1" ]] && build_tyrquake
     # DX-2 (Cryptid): cross-build DOSBox-X before the ramfs bake. DEFAULT-ON
     # (mirrors build_go_goroot's opt-out). THYLACINE_BAKE_DOSBOX=0 opts out for
     # a fast iteration loop; an absent LLVM C++ fork skips gracefully
@@ -941,13 +941,14 @@ EOF
     # build_rust_progs, staged into $pouch_progs like the pouch binaries). The
     # -f guard in the copy loop below stages nothing when build_rust_progs
     # self-skipped off the track-R box, so this entry is inert there.
-    local pouch_bins=( "pouch-hello" "pouch-hello-stdio" "pouch-hello-printf" "pouch-hello-malloc" "pouch-hello-mallocng-torture" "pouch-hello-threads" "pouch-hello-exitgroup" "pouch-hello-poll" "pouch-hello-getrandom" "pouch-hello-sockets" "pouch-hello-net" "pouch-hello-pair" "pouch-hello-dgram" "pouch-hello-stream" "pouch-hello-signals" "pouch-hello-sodium" "pouch-hello-argv" "pouch-hello-fault" "pouch-hello-pty" "pouch-hello-fopen" "pouch-hello-fd" "pouch-hello-links" "pouch-hello-times" "pouch-hello-tz" "pouch-hello-locks" "pouch-hello-fs" "pouch-hello-env" "pouch-hello-spawn" "pouch-hello-susp" "pouch-hello-reentry" "pouch-hello-identity" "pouch-hello-mem" "pouch-hello-guard" "pouch-hello-jitthunk" "pouch-hello-descriptor-ops" "pouch-hello-dup2-self" "pouch-hello-handle-query" "pouch-hello-spawn-actions" "pouch-hello-fdfull" "pouch-hello-dlopen" "pouch-hello-cxx" "sdl-probe" "sdl-audio-probe" "tyr-quake" "tyr-glquake" "make" "r1hello" )
+    local pouch_bins=( "pouch-hello" "pouch-hello-stdio" "pouch-hello-printf" "pouch-hello-malloc" "pouch-hello-mallocng-torture" "pouch-hello-threads" "pouch-hello-exitgroup" "pouch-hello-poll" "pouch-hello-getrandom" "pouch-hello-sockets" "pouch-hello-net" "pouch-hello-pair" "pouch-hello-dgram" "pouch-hello-stream" "pouch-hello-signals" "pouch-hello-sodium" "pouch-hello-argv" "pouch-hello-fault" "pouch-hello-pty" "pouch-hello-fopen" "pouch-hello-fd" "pouch-hello-links" "pouch-hello-times" "pouch-hello-tz" "pouch-hello-locks" "pouch-hello-fs" "pouch-hello-env" "pouch-hello-spawn" "pouch-hello-susp" "pouch-hello-reentry" "pouch-hello-identity" "pouch-hello-mem" "pouch-hello-guard" "pouch-hello-jitthunk" "pouch-hello-descriptor-ops" "pouch-hello-dup2-self" "pouch-hello-handle-query" "pouch-hello-spawn-actions" "pouch-hello-fdfull" "pouch-hello-dlopen" "pouch-hello-cxx" "sdl-probe" "sdl-audio-probe" "make" "r1hello" )
     local pouch_progs="$BUILD_DIR/pouch/progs"
     # DX-2 (Cryptid): dosbox-x (17.6 MB) is DEFAULT-ON (operator direction
     # 2026-09-03; mirrors build_go_goroot's opt-out). THYLACINE_BAKE_DOSBOX=0
     # opts out for a fast iteration loop; an absent LLVM C++ fork leaves no
     # binary, so the -f guard below stages nothing.
     [[ "${THYLACINE_BAKE_DOSBOX:-1}" == "1" ]] && pouch_bins+=( "dosbox-x" )
+    [[ "${THYLACINE_BAKE_QUAKE:-1}" == "1" ]] && pouch_bins+=( "tyr-quake" "tyr-glquake" )
     for bin in "${pouch_bins[@]}"; do
         local src="$pouch_progs/$bin"
         if [[ -f "$src" ]]; then
@@ -1797,6 +1798,10 @@ VIVEOF
     local bbapk="${THYLACINE_BUSYBOX_STATIC_APK:-}"
     if [[ -z "$bbapk" ]]; then
         bbapk="$(ls "$REPO_ROOT/build/cache"/busybox-static-*.apk 2>/dev/null | head -1 || true)"
+    fi
+    if [[ "${THYLACINE_BAKE_ALPINE:-1}" != "1" ]]; then
+        echo "==> viv bundles: the Alpine bundles are switched off (CHUNK_ALPINE)"
+        tarball= bbapk=
     fi
 
     # DISTRO D-5: both external inputs are sha256-PINNED.
@@ -3907,7 +3912,7 @@ pool_data_stage() {
     local d
     case "$1" in
         quake)      d="$BUILD_DIR/quake/stage"
-                    [[ -f "$d/id1/pak0.pak" ]] ;;
+                    [[ "${THYLACINE_BAKE_QUAKE:-1}" == "1" && -f "$d/id1/pak0.pak" ]] ;;
         duke3d)     d="$BUILD_DIR/duke3d/stage"
                     [[ "${THYLACINE_BAKE_DOSBOX:-1}" == "1" && "${THYLACINE_BAKE_DUKE3D:-1}" == "1" && -f "$d/DUKE3D.GRP" ]] ;;
         tombraider) d="$BUILD_DIR/tombraider/stage"
@@ -5172,7 +5177,7 @@ STORM /storm/Makefile"
         bake_want="$bake_want
 SESSION /lib/halcyon/session"
     fi
-    if [[ -f "$vp_quake/id1/pak0.pak" ]]; then
+    if [[ "${THYLACINE_BAKE_QUAKE:-1}" == "1" && -f "$vp_quake/id1/pak0.pak" ]]; then
         bake_want="$bake_want
 QUAKE /quake/id1/pak0.pak"
     fi
@@ -6379,8 +6384,8 @@ build_duke3d_fixture() {
     # COMPLETE released file set (every file in the .SHR), not a runnable
     # subset. Commercial/product redistribution (CD-ROM, retail) requires 3D
     # Realms' written permission -- a v1.0-packaging decision noted in
-    # docs/DOSBOX.md, orthogonal to this dev/gate fixture. Mirrors the existing
-    # ungated /quake shareware bake.
+    # docs/DOSBOX.md, orthogonal to this dev/gate fixture. Mirrors the
+    # /quake shareware bake.
     local duke_dir="$BUILD_DIR/duke3d"
     local stage="$duke_dir/stage"
     local zip="$duke_dir/3dduke13.zip"

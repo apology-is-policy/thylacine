@@ -14,6 +14,8 @@
 #                      DEV_ACCOUNTS CMake def); a wrong mapping fails here.
 #   T-emit-honored:    build/.config must record an honoured legacy env var;
 #                      drop bc__export_env's write-back and it fails.
+#   T-reads:           a switch that nothing reads is no switch (CHUNK_QUAKE and
+#                      CHUNK_ALPINE were two: an image that said no had both).
 #   T-show-writes-nothing: --show-config and a failed build leave build/.config
 #                      as the last good build wrote it.
 set -u
@@ -143,7 +145,7 @@ if bc_set_one BOGUS y 2>/dev/null; then bad "unknown symbol accepted"; else ok "
 echo "== T-export: symbols -> build.sh knobs (incl. TICKLESS inversion + DEV_ACCOUNTS) =="
 build_type=""; kernel_tests=""; boot_probes=""
 sanitize="__unset__"; no_tickless=""; dev_accounts=""; private_async_qual=""; extra_cmake_args=()
-unset THYLACINE_BAKE_GOROOT THYLACINE_BAKE_CLADE THYLACINE_BAKE_DOSBOX THYLACINE_BAKE_DUKE3D THYLACINE_BAKE_TOMBRAIDER THYLACINE_DOSBOX_CPU_PRESET THYLACINE_BAKE_WEBKIT 2>/dev/null || true
+unset THYLACINE_BAKE_GOROOT THYLACINE_BAKE_CLADE THYLACINE_BAKE_DOSBOX THYLACINE_BAKE_DUKE3D THYLACINE_BAKE_TOMBRAIDER THYLACINE_DOSBOX_CPU_PRESET THYLACINE_BAKE_WEBKIT THYLACINE_BAKE_QUAKE THYLACINE_BAKE_ALPINE 2>/dev/null || true
 bc_reset; bc_apply_preset production; bc_resolve 2>/dev/null; bc_export
 eq "export THYLACINE_BAKE_WEBKIT (n -> 0)" "${THYLACINE_BAKE_WEBKIT:-}" "0"
 eq "export build_type"    "$build_type"    "Release"
@@ -158,6 +160,22 @@ eq "export THYLACINE_BAKE_CLADE"  "${THYLACINE_BAKE_CLADE:-}"  "0"
 eq "export THYLACINE_BAKE_DOSBOX (y -> 1)" "${THYLACINE_BAKE_DOSBOX:-}" "1"
 eq "export THYLACINE_BAKE_TOMBRAIDER (y -> 1)" "${THYLACINE_BAKE_TOMBRAIDER:-}" "1"
 eq "export THYLACINE_DOSBOX_CPU_PRESET (choice -> raw)" "${THYLACINE_DOSBOX_CPU_PRESET:-}" "pentium"
+eq "export THYLACINE_BAKE_QUAKE (y -> 1)" "${THYLACINE_BAKE_QUAKE:-}" "1"
+eq "export THYLACINE_BAKE_ALPINE (y -> 1)" "${THYLACINE_BAKE_ALPINE:-}" "1"
+unset THYLACINE_BAKE_QUAKE THYLACINE_BAKE_ALPINE
+bc_reset; bc_apply_preset production; bc_set CHUNK_QUAKE=n; bc_set CHUNK_ALPINE=n; bc_resolve 2>/dev/null; bc_export
+eq "export THYLACINE_BAKE_QUAKE (n -> 0)" "${THYLACINE_BAKE_QUAKE:-}" "0"
+eq "export THYLACINE_BAKE_ALPINE (n -> 0)" "${THYLACINE_BAKE_ALPINE:-}" "0"
+unset THYLACINE_BAKE_QUAKE THYLACINE_BAKE_ALPINE
+
+echo "== T-reads: something in tools/ reads each variable that a symbol exports =="
+for i in "${!BC_NAME[@]}"; do
+    [[ "${BC_MAP[$i]}" == env:* ]] || continue
+    v="${BC_MAP[$i]#env:}"
+    readers="$(grep -lE '\$\{?'"$v"'([^A-Z0-9_]|$)|environ.*'"$v"'([^A-Z0-9_]|$)' tools/*.sh tools/*.py 2>/dev/null \
+        | grep -vE '^tools/(build-config|configure|test-[a-z-]*)\.sh$' | tr '\n' ' ')"
+    if [[ -n "$readers" ]]; then ok "$v is read ($readers)"; else bad "nobody reads $v (${BC_NAME[$i]})"; fi
+done
 
 echo "== T-honor-env: a pre-set legacy env var is honored (D-b transition shim) =="
 export THYLACINE_BAKE_CLADE=1                       # production sets CLADE=n (-> 0)

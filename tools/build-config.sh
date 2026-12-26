@@ -30,8 +30,6 @@ BC_GROUP=(); BC_NAME=(); BC_TYPE=(); BC_DEFAULT=(); BC_MAP=(); BC_DESC=(); BC_HE
 #           sanitize:<name>  -> shell var, none -> "" else the value
 #           def:<NAME>       -> a -DNAME=ON/OFF CMake define (via extra_cmake_args)
 #           env:<NAME>       -> exported env var, y/n -> 1/0 (bool) or raw (string)
-#           want:<NAME>      -> exported want-flag (1 when y); orchestration deferred
-#                               to the manifest/wiring sub-chunk (no clean toggle today)
 bc_def() {
     BC_GROUP+=("$1"); BC_NAME+=("$2"); BC_TYPE+=("$3"); BC_DEFAULT+=("$4")
     BC_MAP+=("$5"); BC_DESC+=("$6"); BC_HELP+=("$7")
@@ -79,7 +77,7 @@ bc_def bake CHUNK_CLADE bool n "env:THYLACINE_BAKE_CLADE" \
 bc_def bake CHUNK_CHASE_W2 bool n "env:THYLACINE_CHASE_W2" \
   "Chase-W2 bench marker (/chase-w2)" \
   "A marker that gates joey's heavy on-device compile benchmark. Dev/bench only."
-bc_def bake CHUNK_ALPINE bool n "want:THYLACINE_WANT_ALPINE" \
+bc_def bake CHUNK_ALPINE bool y "env:THYLACINE_BAKE_ALPINE" \
   "Alpine bundle (VIVARIUM)" \
   "An Alpine minirootfs + busybox bundle for the VIVARIUM Linux-binary phenotype. Needs the two cache inputs (alpine rootfs + busybox apk); the manifest/forage step resolves their paths."
 bc_def bake CHUNK_GITNET bool n "env:THYLACINE_BAKE_GITNET" \
@@ -88,7 +86,7 @@ bc_def bake CHUNK_GITNET bool n "env:THYLACINE_BAKE_GITNET" \
 bc_def bake CHUNK_GITWF bool n "env:THYLACINE_BAKE_GITWF" \
   "Git-workflow gate bundle (VIVARIUM, C1)" \
   "The HERMETIC non-interactive git-workflow verify bundle (branch/checkout/diff/status/merge/rebase/reset/stash/worktree/gc; no net). Needs the static-git tarball; absent -> skipped (run 'forage'). Off by default; the C1 self-hosting-floor gate vehicle."
-bc_def bake CHUNK_QUAKE bool n "want:THYLACINE_WANT_QUAKE" \
+bc_def bake CHUNK_QUAKE bool y "env:THYLACINE_BAKE_QUAKE" \
   "Quake (tyrquake, /quake)" \
   "Bakes the tyrquake port + the shareware pak (fetched from the network). A demo/fun chunk; the build runs the tyrquake stage when this is on."
 bc_def bake CHUNK_DOSBOX bool y "env:THYLACINE_BAKE_DOSBOX" \
@@ -327,7 +325,6 @@ bc_export() {
             sanitize)  printf -v "$target" '%s' "$([[ "$val" == none ]] && echo "" || echo "$val")" ;;
             def)       extra_cmake_args+=("-D${target}=$(bc__onoff "$val")") ;;
             env)       bc__export_env "$target" "$(bc__envval "$val")" "$name" "${BC_TYPE[$i]}" ;;
-            want)      [[ "$val" == y ]] && export "$target"=1 || export "$target"=0 ;;
         esac
     done
     # A variable that the caller had set has turned its symbol back.

@@ -1354,6 +1354,16 @@ They also have the system's own `/bin/bash` read every script in `tools/` and `m
 inside a `$( )`: it stops there with a syntax error in some later line. The check says that a
 script can be read by it, and not that 3.2 can run all of it.
 
+## A switch that nothing reads (2026-12-25)
+
+`CHUNK_QUAKE` and `CHUNK_ALPINE` were exported under names that no script read: Quake was
+built and put on every pool, and the Alpine containers followed the tarball in `build/cache`,
+whatever the configuration said. An image made for people had both, with both switched off.
+They are `THYLACINE_BAKE_QUAKE` and `THYLACINE_BAKE_ALPINE` now, on by default as the images
+were, and with `n` the engine, the data and the containers stay out, also in a tree that has
+them from an earlier build. `tools/test-build-config.sh` (T-reads) asks of every symbol that
+becomes a variable that a script of `tools/` reads it.
+
 ## The skip verdict check (2026-11-19)
 
 `build_ramfs` runs `tools/test-skip-verdict.py` after the audit-trigger row
