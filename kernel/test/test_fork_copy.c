@@ -9,6 +9,7 @@
 //                                   copied page by who may not sleep, which is refused
 //   fork_copy.stores_in_order       the child has a sibling's stores up to one of them
 //   fork_copy.failed_at_each_piece  no room for the child: no trace, and the waiter goes on
+//   fork_copy.refused_before_any_work   a space with lent memory has no child, and loses no leaf
 //   fork_copy.exit_waits            an exiting thread clears its word after the copy
 //   fork_copy.waits_for_who_holds   a copy begins when nobody holds copies off
 //   fork_copy.two_at_once           two threads fork: one after the other, two whole children
@@ -36,6 +37,7 @@
 #include <thylacine/vivarium.h>
 #include <thylacine/vma.h>
 
+#include "../../arch/arm64/mmu.h"
 #include "../../arch/arm64/timer.h"
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/uaccess.h"
@@ -393,6 +395,30 @@ static const char *fc_fails(struct Proc *p) {
 void test_fork_copy_failed_at_each_piece(void) {
     static const struct fc_case c = { "stores", NULL, fc_store, FC_PAGES };
     const char *err = fc_run(&c, fc_fails);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// Memory that another program lent is counted for who maps it, so the space has no child. It is
+// mapped above 600 pages of the space's own, which a copy would come to first.
+static void fc_count_gaps(struct AddrSpace *as) { (void)as; g_fc.gaps++; }
+static const char *fc_lent(struct Proc *p) {
+    struct Burrow *ring = burrow_create_anon(PAGE_SIZE, true);
+    spin_lock(&p->as->lock);
+    const bool lent = ring && burrow_share_into(p, ring, 0x140000000ull, VMA_PROT_READ) == 0;
+    spin_unlock(&p->as->lock);
+    if (ring) burrow_unref(ring);
+    if (!lent) return "fixture: a page of another's";
+    addrspace_copy_hook_for_test(fc_count_gaps);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    if (kid) { addrspace_unref(kid); return "a space with lent memory is not copied"; }
+    if (g_fc.gaps || !mmu_user_pte_admits(p->as, g_fc.va, true, false)) return "nor is a copy begun";
+    if (sys_burrow_attach_lazy_for_proc(p, PAGE_SIZE) <= 0)             return "and nobody waits for one";
+    return NULL;
+}
+void test_fork_copy_refused_before_any_work(void) {
+    const char *err = fc_run(NULL, fc_lent);
     TEST_ASSERT(err == NULL, err);
 }
 

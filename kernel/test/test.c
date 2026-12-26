@@ -4763,6 +4763,7 @@ struct test_case g_tests[] = {
     { "fork_copy.who_does_not_wait",                          test_fork_copy_who_does_not_wait,                 false, NULL },
     { "fork_copy.stores_in_order",                            test_fork_copy_stores_in_order,                   false, NULL },
     { "fork_copy.failed_at_each_piece",                       test_fork_copy_failed_at_each_piece,              false, NULL },
+    { "fork_copy.refused_before_any_work",                    test_fork_copy_refused_before_any_work,           false, NULL },
     { "fork_copy.exit_waits",                                 test_fork_copy_exit_waits,                        false, NULL },
     { "fork_copy.waits_for_who_holds",                        test_fork_copy_waits_for_who_holds,               false, NULL },
     { "fork_copy.two_at_once",                                test_fork_copy_two_at_once,                       false, NULL },

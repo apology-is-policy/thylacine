@@ -2826,6 +2826,7 @@ void test_fork_copy_who_waits(void);
 void test_fork_copy_who_does_not_wait(void);
 void test_fork_copy_stores_in_order(void);
 void test_fork_copy_failed_at_each_piece(void);
+void test_fork_copy_refused_before_any_work(void);
 void test_fork_copy_exit_waits(void);
 void test_fork_copy_waits_for_who_holds(void);
 void test_fork_copy_two_at_once(void);
