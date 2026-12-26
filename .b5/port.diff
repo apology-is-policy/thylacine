@@ -241,6 +241,32 @@ index cfc7adf..78fb369 100644
      if (!rsa)
          return nullptr;
  
+diff --git a/Source/WebCore/dom/Document.cpp b/Source/WebCore/dom/Document.cpp
+index c27d8d4..87fea49 100644
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -9004,7 +9004,7 @@ void Document::dispatchPagehideEvent(PageshowEventPersistence persisted)
+ // https://www.w3.org/TR/css-view-transitions-2/#vt-rule-algo
+ Variant<Document::SkipTransition, Vector<AtomString>> Document::resolveViewTransitionRule()
+ {
+-    if (hidden())
++    if (hidden() || !settings().acceleratedCompositingEnabled())
+         return SkipTransition { };
+ 
+     RefPtr rule = protect(styleScope().resolver())->viewTransitionRule();
+@@ -12263,6 +12263,12 @@ RefPtr<ViewTransition> Document::startViewTransition(StartViewTransitionCallback
+         }
+     );
+ 
++    // The captured states are shown by compositing layers. Without them the page changes at once.
++    if (!settings().acceleratedCompositingEnabled()) {
++        viewTransition->skipViewTransition(Exception { ExceptionCode::InvalidStateError, "View transition was skipped because accelerated compositing is off."_s });
++        return viewTransition;
++    }
++
+     if (hidden()) {
+         viewTransition->skipViewTransition(Exception { ExceptionCode::InvalidStateError, "View transition was skipped because document visibility state is hidden."_s });
+         return viewTransition;
 diff --git a/Source/WebCore/editing/libwpe/EditorLibWPE.cpp b/Source/WebCore/editing/libwpe/EditorLibWPE.cpp
 index d0a3d5c..94c1991 100644
 --- a/Source/WebCore/editing/libwpe/EditorLibWPE.cpp
@@ -998,6 +1024,21 @@ index 0000000..3697675
 +}
 +
 +} // namespace WebCore
+diff --git a/Source/WebCore/rendering/RenderLayerCompositor.cpp b/Source/WebCore/rendering/RenderLayerCompositor.cpp
+index 55bea0d..1748b24 100644
+--- a/Source/WebCore/rendering/RenderLayerCompositor.cpp
++++ b/Source/WebCore/rendering/RenderLayerCompositor.cpp
+@@ -593,6 +593,10 @@ RenderLayerCompositor::~RenderLayerCompositor()
+ 
+ void RenderLayerCompositor::enableCompositingMode(bool enable /* = true */)
+ {
++    // With accelerated compositing off nobody shows the layers that this mode paints into. A page overlay asks for it all the same.
++    if (enable && !m_renderView.settings().acceleratedCompositingEnabled())
++        return;
++
+     if (enable != m_compositing) {
+         m_compositing = enable;
+         
 diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 index 3ee848d..cd1990a 100644
 --- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
@@ -3456,10 +3497,10 @@ index 0000000..1780867
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git b/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000..09bb1af
+index 0000000..d5e5392
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,286 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3485,7 +3526,7 @@ index 0000000..09bb1af
 + * THE POSSIBILITY OF SUCH DAMAGE.
 + */
 +
-+// pagepaint URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
++// pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
 +// Ends with 0 only when the page finished loading, its view was told that pixels changed, and the picture was written.
 +#if defined(HAVE_CONFIG_H) && HAVE_CONFIG_H && defined(BUILDING_WITH_CMAKE)
 +#include "cmakeconfig.h"
@@ -3494,8 +3535,10 @@ index 0000000..09bb1af
 +#include <WebKit/WKContextConfigurationPlayStation.h>
 +#include <WebKit/WKContextConfigurationRef.h>
 +#include <WebKit/WKErrorRef.h>
++#include <WebKit/WKFindOptions.h>
 +#include <WebKit/WKPage.h>
 +#include <WebKit/WKPageConfigurationRef.h>
++#include <WebKit/WKPageFindClient.h>
 +#include <WebKit/WKPageNavigationClient.h>
 +#include <WebKit/WKPagePrivatePlayStation.h>
 +#include <WebKit/WKRetainPtr.h>
@@ -3527,6 +3570,7 @@ index 0000000..09bb1af
 +    const char* output { nullptr };
 +    unsigned width { 1024 };
 +    unsigned height { 768 };
++    const char* find { nullptr };
 +    WKViewRef view { nullptr };
 +    unsigned displayRequests { 0 };
 +    int result { 1 };
@@ -3616,8 +3660,28 @@ index 0000000..09bb1af
 +            return;
 +        }
 +        printf("pagepaint: loaded, its title is \"%s\"\n", title.c_str());
++        auto& job = *static_cast<Job*>(info);
++        if (!job.find)
++            return repaint(WKViewGetPage(job.view), info);
++        auto text = adoptWK(WKStringCreateWithUTF8CString(job.find));
++        WKPageFindString(WKViewGetPage(job.view), text.get(), kWKFindOptionsCaseInsensitive | kWKFindOptionsWrapAround | kWKFindOptionsShowOverlay | kWKFindOptionsShowHighlight, 1000);
++    });
++}
++
++// What was found stays marked while the page's scrollbar goes and comes.
++void found(WKPageRef page, WKStringRef text, unsigned matches, const void* info)
++{
++    printf("pagepaint: \"%s\" found %u times\n", toText(text).c_str(), matches);
++    auto script = adoptWK(WKStringCreateWithUTF8CString("{ const { style } = document.body, before = style.height; for (const height of ['10px', '5000px', '10px', before]) { style.height = height; document.body.offsetHeight; } }"));
++    WKPageEvaluateJavaScriptInMainFrame(page, script.get(), const_cast<void*>(info), [](WKTypeRef, WKErrorRef, void* info) {
 +        repaint(WKViewGetPage(static_cast<Job*>(info)->view), info);
 +    });
++}
++
++void notFound(WKPageRef, WKStringRef text, const void* info)
++{
++    printf("pagepaint: \"%s\" is not on the page\n", toText(text).c_str());
++    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
 +}
 +
 +void finished(WKPageRef, WKNavigationRef, WKTypeRef, const void* info)
@@ -3646,14 +3710,21 @@ index 0000000..09bb1af
 +    bool keep = argc > 1 && !strcmp(argv[1], "--keep");
 +    argc -= keep;
 +    argv += keep;
++    // With --find the picture shows the page with every place of TEXT marked.
++    const char* find = argc > 2 && !strcmp(argv[1], "--find") ? argv[2] : nullptr;
++    if (find) {
++        argc -= 2;
++        argv += 2;
++    }
 +    if (argc < 3) {
-+        fprintf(stderr, "usage: pagepaint [--keep] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
++        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
 +        return 2;
 +    }
 +    setvbuf(stdout, nullptr, _IOLBF, 0);
 +
 +    Job job;
 +    job.output = argv[2];
++    job.find = find;
 +    if (argc > 4) {
 +        job.width = strtoul(argv[3], nullptr, 10);
 +        job.height = strtoul(argv[4], nullptr, 10);
@@ -3700,6 +3771,11 @@ index 0000000..09bb1af
 +    navigationClient.didFinishNavigation = finished;
 +    navigationClient.webProcessDidTerminate = webProcessEnded;
 +    WKPageSetPageNavigationClient(WKViewGetPage(view.get()), &navigationClient.base);
++    WKPageFindClientV0 findClient { };
++    findClient.base.clientInfo = &job;
++    findClient.didFindString = found;
++    findClient.didFailToFindString = notFound;
++    WKPageSetPageFindClient(WKViewGetPage(view.get()), &findClient.base);
 +
 +    auto url = adoptWK(WKURLCreateWithUTF8CString(argv[1]));
 +    if (!strncmp(argv[1], "file:", 5))

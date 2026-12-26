@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # look.py OUT.png: is page.html really on the picture? Known places have known colours; text, controls and the picture made by the script have left marks.
-# look.py OUT.png reach: the same for reach.html.
+# look.py OUT.png reach: the same for reach.html. look.py OUT.png find: marks of found text on page.html.
 import struct, sys, zlib
 b=open(sys.argv[1],'rb').read(); assert b[:8]==b'\x89PNG\r\n\x1a\n','not a PNG'
 at=8; data=b''; w=h=0
@@ -34,6 +34,7 @@ if sys.argv[2:]==['reach']:
     for i,(name,c) in enumerate((('the canvas',blue),('a bitmap from a canvas without a page',brick),(None,W),('fixed',green),('scrolled',teal),('an SVG filter',yellow),('a large canvas',violet),('a canvas drawn by a worker',blue))):
         if name: is_(name,70+120*i,130,c)
     done()
+if sys.argv[2:]==['find']: n=sum(px(x,y)==(255,255,0) for y in range(100,h) for x in range(20,w)); look(f'marked text ({n} yellow points)',300<n<60000,n); done()
 G=(0xf4,0xf6,0xf1)
 is_('the ground',10,10,G); is_('the first point',0,0,G); is_('a box by CSS',70,50,(0x0a,0x7f,0x3c)); is_('its edge outside',19,50,G); is_('its edge inside',20,50,(0x0a,0x7f,0x3c))
 is_('the canvas',145,25,(0x1f,0x6f,0xd0)); is_('the ring on it',190,30,(255,255,255),40); is_('the drawing',265,25,(0xe0,0xa1,0x00)); is_('its triangle',310,70,(0x5a,0x2c,0xa0))
