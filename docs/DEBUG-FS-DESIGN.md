@@ -980,14 +980,22 @@ leg built and parks in the IRQ tail of the stop's resched kick, after at most th
 handler's first instruction, so that stop shows the handler's context.
 
 **A stop the notes leg applies.** The notes leg can stop the thread itself: an
-uncaught `tty:susp` takes its default action there (`proc_job_stop_self`). The
-thread must park before it runs another EL0 instruction, so after an applied
+uncaught `tty:susp` takes its default action there (`proc_job_stop_self`), before
+any handler and whatever was queued first: Linux's `get_signal` stops before the
+program runs an instruction of a handler it has picked. Behind a handler the stop
+would wait for its end, and then for good where the mask that the handler returns
+to holds the class. Beside a deliverable fatal note the stop is left, unless a
+handler comes first whose mask holds that note and lets the stop in (PTY-DESIGN,
+`specs/pty_stop_left.tla`). The thread must park before it runs another EL0 instruction, so after an applied
 default stop the leg runs the die check and the stop check again, parks, and then
-looks at the queue again. Linux does the same: `get_signal` parks in
+looks at the queue again. A delivery whose row goes back to the default
+(`SA_RESETHAND`) can let out a second stop, and parks for it the same way, with the
+handler's frame built and none of its instructions run. Linux does the same: `get_signal` parks in
 `do_signal_stop` and then loops back for the next signal. Each pass starts
 afresh, so it reads the handler address and the saved `sp` as the stop left them
 (a peer's `SYS_NOTIFY`, a debugger's `regs` write). The re-passes count against
-the notes leg's discard budget (`NOTE_QUEUE_DEPTH` passes in all per tail), so the
+the notes leg's discard budget (`NOTE_QUEUE_DEPTH` passes in all per look, and a
+tail looks twice at most, after a wait with a mask of its own), so the
 masked tail stays bounded and a peer that floods the queue cannot hold the CPU in
 it.
 
@@ -2527,7 +2535,9 @@ that:
   last the whole close. `/proc/<pid>/wait` still waits for the exit.
 - A dying Proc takes no new stop. The debugger's deliver and the job stop both
   refuse it, so no flag is set. `pty_stop.tla`'s `StopJob` and `StopDebug` are
-  guarded so; `debug_stop.tla`'s stop is not, and the refusal refines it.
+  guarded so; `debug_stop.tla`'s stop is not, and the refusal refines it. The job
+  stop refuses a Proc whose death is committed as well (ARCHITECTURE §8.8.2):
+  the thread that will end it is between its look and its tail.
 - A parent's wait reports neither a stop nor a continue for a dying child, even
   one latched before the kill. POSIX reports a child that is stopped, and
   Linux's group exit clears the stopped state and ignores a later continue. The

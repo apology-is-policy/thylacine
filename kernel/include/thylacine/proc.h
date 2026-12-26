@@ -2547,9 +2547,13 @@ static inline bool proc_stop_requested(const struct Proc *p) {
 //   - CAUGHT (an async handler registered, OR self-managing via the notes
 //     fd, OR every thread masks NOTE_BIT_TTY): the tty:susp note is POSTED
 //     (delivered/deferred on the target's own terms) and NO stop happens.
-//     (The all-masked case is note-only at v1.0: the POSIX stop-on-unmask
-//     of a pending stop signal is a recorded deviation -- masking defers
-//     the note, and the stop disposition is evaluated once, at post.)
+//     All-masked, the stop is applied where a thread lets the class in: at
+//     its tail (notes_deliver_at_el0_return), at the start of a wait with a
+//     mask of its own (notes_wait_mask_begin), or here, when a thread let it
+//     in between this answer and the post. The question is asked again after
+//     the post, for such a thread may sleep, and a queued default stop wakes
+//     nobody (specs/pty_stop_post.tla). For the same reason whoever else lets
+//     a queued stop out asks for the threads: proc_job_stop_queued.
 //   - UNCAUGHT + the group ORPHANED (no member has a parent in the same
 //     session but another group -- nobody to resume it): DISCARDED entirely
 //     (the POSIX orphan rule's stop-suppression half; no note, no stop).
@@ -2584,15 +2588,27 @@ int proc_job_stop_pgrp(u32 pgid);
 // Idempotent: an already-job-stopped Proc answers false and re-latches nothing.
 //
 // Returns true iff it stopped `m`. FALSE IS NOT AN ERROR -- it means the stop
-// was correctly discarded (orphaned group, or a dying Proc, which takes no
-// stop) or already in effect, and the caller's syscall still succeeds. The stop
-// takes EFFECT at the caller's own EL0-return tail (el0_return_stop_check),
-// which runs AFTER el0_return_die_check, so a group-terminate racing this one
-// dies rather than parking (DeathWinsOverStop). pty_stop.tla's StopJob is
-// guarded ~gflag, and the set enforces it (proc_job_stop_one_locked).
+// was correctly discarded (orphaned group, a cont since the post, or a dying
+// Proc, which takes no stop) or already in effect, and the caller's syscall
+// still succeeds. The stop takes EFFECT at the caller's own EL0-return tail
+// (el0_return_stop_check), which runs AFTER el0_return_die_check, so a
+// group-terminate racing this one dies rather than parking (DeathWinsOverStop);
+// a caller at the start of a wait (notes_wait_mask_begin) parks in that wait.
+// pty_stop.tla's StopJob is guarded ~gflag, and the set enforces it
+// (proc_job_stop_one_locked).
 //
 // Lock-free callers only -- takes g_proc_table_lock itself.
 bool proc_job_stop_self(struct Proc *m);
+
+// The stop of a tty:susp that lies in the queue, for a caller that may have let it out under a
+// thread that sleeps: the disposition is the default again (notes_disposition_reread), a wait
+// for notes took the fatal note that the stop was left for, or put the stop back
+// (notes_wait_take, notes_wait_untake; specs/pty_stop_left.tla). The queued notes are taken
+// and `m` stops, if a thread lets the class in and no fatal note beside it, and
+// proc_job_stop_self's rules allow it. Else the note stays, for whoever lets it in. Returns
+// true iff it stopped `m`; a caller past its tail's stop check goes back to it. Lock-free
+// callers only.
+bool proc_job_stop_queued(struct Proc *m);
 
 // proc_job_cont_pgrp: the tty:cont fan-out -- SYS_TTY_CONT (the shell's
 // `fg`/`bg`), the F8 pts-teardown resume, and the orphan rule's cont half.
@@ -3495,6 +3511,7 @@ struct Proc *proc_test_console_owner(void);
 void proc_test_legate_teardown(u32 scope_id, struct Proc *except);
 void proc_test_link(struct Proc *p);
 void proc_test_link_child(struct Proc *parent, struct Proc *p);
+void proc_test_set_job_stop_window(void (*fn)(struct Proc *q, bool posted));
 void proc_release_territory_at_exit_for_test(struct Proc *p);
 void proc_test_orphan_rule(struct Proc *dying);
 u32 proc_test_release_leaked(int *pids, u32 max);
