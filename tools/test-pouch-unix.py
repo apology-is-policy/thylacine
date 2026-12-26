@@ -5,7 +5,7 @@ import argparse,hashlib,json,platform,re,subprocess
 from pathlib import Path
 U='src/network/_pouch_unix.c';P='src/network/_pouch_pair.c';G='src/network/getsockopt.c';I='src/unistd/_pouch_iov.c'
 MUTANTS={
- 'cloexec-forgotten':(U,'POUCH_HANDLE_MOVE | (flags & POUCH_HANDLE_CLOSE_ON_EXEC)','POUCH_HANDLE_MOVE'),
+ 'cloexec-forgotten':(U,' | (flags & POUCH_HANDLE_CLOSE_ON_EXEC)',''),
  'nowait-forgotten':(U,'\tif (r >= 0 && flags & POUCH_HANDLE_NONBLOCK)\n','\tif (0)\n'),
  'become-leaks':(U,'\tif (r < 0) {\n\t\t__syscall(SYS_close, from);\n','\tif (r < 0) {\n'),
  'a-number-of-nobodys':(U,'\tlong r = flags;\n','\tlong r = flags;\n\t__syscall(SYS_close, fd);\n'),
@@ -36,11 +36,12 @@ MUTANTS={
  'no-signal-ends-it':(U,'(POUCH_OPEN_OINTR | (more','(0 | (more'),
  'no-signal-ends-a-file':(U,'(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR)','(0 | POUCH_SRV_ORDWR)'),
  'a-signal-is-nobody':(U,' || r == -EINTR',''),
- 'moves-unasked':(U,'!is_still(fd, was, bound, joined)','0'),
- 'moves-onto-any-of-that-device':(U,' && st.st_ino == was->ino',''),
- 'moves-onto-any-of-that-number':(U,'st.st_dev == was->dev && ',''),
- 'asked-too-early':(U,'\tif (r >= 0 && flags & POUCH_HANDLE_NONBLOCK)\n\t\tr = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, from, 1));\n\tif (r >= 0 && !is_still(fd, was, bound, joined)) r = -errno;\n','\tif (r >= 0 && !is_still(fd, was, bound, joined)) r = -errno;\n\tif (r >= 0 && flags & POUCH_HANDLE_NONBLOCK)\n\t\tr = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, from, 1));\n'),
- 'another-is-not-told':(U,'\tif (still_fresh(fd, &now, bound, joined) == 0 || errno == ENOTSOCK) errno = EBADF;\n','\tstill_fresh(fd, &now, bound, joined);\n'),
+ 'moves-unasked':(U,'POUCH_HANDLE_MOVE | POUCH_HANDLE_EXPECT','POUCH_HANDLE_MOVE'),
+ 'names-another-file':(U,'(long)was->dev, (long)was->ino','(long)was->ino, (long)was->dev'),
+ 'names-what-is-there-now':(U,'\tif (r >= 0)\n\t\tr = pouch_descriptor_result(__syscall(SYS_thyla_handle_dup_to, from, fd,\n','\tstruct pouch_pair now = *was;\n\t__pouch_pair_of(fd, &now);\n\twas = &now;\n\tif (r >= 0)\n\t\tr = pouch_descriptor_result(__syscall(SYS_thyla_handle_dup_to, from, fd,\n'),
+ 'its-own-number-is-einval':(U,'\tif (from == fd) r = -EBADF;','\t'),
+ 'says-estale':(U,'\tif (r == -ESTALE) r = gone(fd, bound, joined);\n',''),
+ 'another-is-not-told':(U,'\tif (still_fresh(fd, &now, bound, joined) == 0 || errno == ENOTSOCK) return -EBADF;\n','\tif (still_fresh(fd, &now, bound, joined) == 0) return -EBADF;\n'),
  'joined-meanwhile-is-einval':(U,'become((int)s, fd, &p, EINVAL, EISCONN)','become((int)s, fd, &p, EINVAL, EINVAL)'),
  'no-number-for-srv-is-may-not':(U,'return unposted(srv);','return unposted(-1);'),
  'send-has-no-offset':(I,' && off < POUCH_ASK',''),
