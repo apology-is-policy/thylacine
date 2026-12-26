@@ -281,7 +281,7 @@ names (accounts, tests, development levers, private interfaces, the console rend
 line on, the bundle that can carry the builder's token) and changes nothing for the caller. `bc_export` refuses
 it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
 `owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
-Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest: the
+Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest, and the commits of this repository and of Stratum's that it is made of (`bc_sources`; the pool's record ends with them): the
 three can be of three builds, and `pack-guest.py` asks each.
 
 **No program of the image says on whose machine it was built, or where.** Panic messages, `__FILE__`, debug
