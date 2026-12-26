@@ -20,7 +20,12 @@
 (* admits it, waits asleep until the copy has ended. A store through a leaf *)
 (* that is still writable needs no lock and is not stopped: its page has    *)
 (* not been copied yet, so the child will have the store. A piece takes the *)
-(* leaf out BEFORE it shares the page, in one hold of the lock.             *)
+(* leaf out and shares the page in one hold of the lock.                    *)
+(*                                                                          *)
+(* The parent's mappings are flagged copy-on-write at the end, when the     *)
+(* child lives, and in the hold that lets the others go on. Before that no  *)
+(* fault can meet a page that is shared and not flagged, and a fork that    *)
+(* fails has no flag to take back.                                          *)
 (*                                                                          *)
 (* Two accesses may not sleep. One under a counted lock is refused, as a    *)
 (* page-in is there, and its caller tries again without the lock: no step   *)
@@ -44,7 +49,7 @@
 (*                                                -> ChildIsAlone           *)
 (*   4 BUGGY_FLAG_LATE         the mappings are flagged after the others    *)
 (*                             were let go.       -> ChildIsAlone           *)
-(*   5 BUGGY_FAIL_KEEPS_FLAG   a failed fork leaves its flags.              *)
+(*   5 BUGGY_FAIL_FLAGS        a failed fork flags what it copied.          *)
 (*                                                -> FlagHasAFork           *)
 (*   6 BUGGY_LATE_REGISTER     a waiter looks, and registers in another     *)
 (*                             hold: the wake falls between. -> WaitersGoOn *)
@@ -66,7 +71,7 @@ CONSTANTS
     BUGGY_CHANGE_GOES_ON,
     BUGGY_LEAF_STAYS,
     BUGGY_FLAG_LATE,
-    BUGGY_FAIL_KEEPS_FLAG,
+    BUGGY_FAIL_FLAGS,
     BUGGY_LATE_REGISTER,
     BUGGY_FAIL_STAYS_SHUT,
     BUGGY_EXIT_UNCOUNTED
@@ -77,7 +82,7 @@ Forks  == 1..MaxForks
 
 B(x) == IF x THEN 1 ELSE 0
 ASSUME B(BUGGY_FAULT_GOES_ON) + B(BUGGY_CHANGE_GOES_ON) + B(BUGGY_LEAF_STAYS)
-     + B(BUGGY_FLAG_LATE) + B(BUGGY_FAIL_KEEPS_FLAG) + B(BUGGY_LATE_REGISTER)
+     + B(BUGGY_FLAG_LATE) + B(BUGGY_FAIL_FLAGS) + B(BUGGY_LATE_REGISTER)
      + B(BUGGY_FAIL_STAYS_SHUT) + B(BUGGY_EXIT_UNCOUNTED) <= 1
 ASSUME MaxFrames >= N
 
@@ -85,7 +90,6 @@ VARIABLES
     slot,       \* [Pages -> Frames \cup {0}]: the parent's page; 0 is not mapped
     leaf,       \* [Pages -> {"no", "ro", "rw"}]: the parent's leaf for it
     cow,        \* [Pages -> BOOLEAN]: the mapping is routed to the break
-    fresh,      \* [Pages -> BOOLEAN]: flagged by the copy that runs now
     val,        \* [Frames -> Nat]: what the frame holds (the number of its last store)
     share,      \* [Frames -> Nat]: how many spaces hold it
     used,       \* Nat: frames 1..used have been given out
@@ -101,11 +105,11 @@ VARIABLES
     stores,     \* stores so far
     changes     \* maps and unmaps so far
 
-vars == <<slot, leaf, cow, fresh, val, share, used, cur, k, fate, child, snap,
+vars == <<slot, leaf, cow, val, share, used, cur, k, fate, child, snap,
           good, forked, owing, pc, stores, changes>>
 
 mem  == <<slot, leaf, cow, val, share, used>>
-frk  == <<cur, k, fate, child, snap, good, forked, owing, fresh>>
+frk  == <<cur, k, fate, child, snap, good, forked, owing>>
 
 Copying == cur # 0
 Fate    == IF k = 0 THEN "none" ELSE fate[k]    \* TLC evaluates both sides of an \/
@@ -115,7 +119,6 @@ Init ==
     /\ slot    = [p \in Pages |-> p]
     /\ leaf    = [p \in Pages |-> "rw"]
     /\ cow     = [p \in Pages |-> FALSE]
-    /\ fresh   = [p \in Pages |-> FALSE]
     /\ val     = [f \in Frames |-> 0]
     /\ share   = [f \in Frames |-> IF f <= N THEN 1 ELSE 0]
     /\ used    = N
@@ -208,7 +211,7 @@ Change(t, p) ==
     /\ changes' = changes + 1
     /\ Unmap(p) \/ Map(p)
     /\ forked' = forked \ {p}               \* a new mapping there was never forked
-    /\ UNCHANGED <<cur, k, fate, child, snap, good, owing, fresh, pc, stores>>
+    /\ UNCHANGED <<cur, k, fate, child, snap, good, owing, pc, stores>>
 
 \* Finds a copy running: registers and sleeps, all in the hold that looked.
 Wait(t) ==
@@ -267,30 +270,28 @@ Begin ==
     /\ k'    = k + 1
     /\ cur'  = 1
     /\ fate' = [fate EXCEPT ![k + 1] = "copying"]
-    /\ UNCHANGED <<mem, child, snap, good, forked, owing, fresh, pc, stores, changes>>
+    /\ UNCHANGED <<mem, child, snap, good, forked, owing, pc, stores, changes>>
 
-\* One piece, in one hold: the leaf goes, then the page is shared, and the
-\* mapping is flagged.
+\* One piece, in one hold: the leaf goes and the page is shared.
 Piece ==
     /\ Copying /\ cur <= N
     /\ cur' = cur + 1
     /\ IF slot[cur] = 0
-         THEN UNCHANGED <<leaf, share, child, cow, fresh>>
+         THEN UNCHANGED <<leaf, share, child>>
          ELSE /\ leaf'  = IF BUGGY_LEAF_STAYS THEN leaf ELSE [leaf EXCEPT ![cur] = "no"]
               /\ share' = [share EXCEPT ![slot[cur]] = @ + 1]
               /\ child' = [child EXCEPT ![k][cur] = slot[cur]]
-              /\ IF BUGGY_FLAG_LATE
-                   THEN UNCHANGED <<cow, fresh>>
-                   ELSE /\ cow'   = [cow EXCEPT ![cur] = TRUE]
-                        /\ fresh' = [fresh EXCEPT ![cur] = ~cow[cur]]
-    /\ UNCHANGED <<slot, val, used, k, fate, snap, good, forked, owing, pc, stores, changes>>
+    /\ UNCHANGED <<slot, cow, val, used, k, fate, snap, good, forked, owing, pc, stores, changes>>
 
 Woken == [t \in Threads |-> IF pc[t] = "wait" THEN "run" ELSE pc[t]]
 
 Same(p) == IF slot[p] = 0 THEN child[k][p] = 0
            ELSE child[k][p] # 0 /\ val[child[k][p]] = val[slot[p]]
 
-\* The end: the child lives, and the others go on.
+Copied == {p \in Pages : child[k][p] # 0}
+Flagged == [p \in Pages |-> cow[p] \/ p \in Copied]
+
+\* The end: the child lives, what it copied is flagged, and the others go on.
 Finish ==
     /\ cur = N + 1
     /\ cur'    = 0
@@ -298,11 +299,11 @@ Finish ==
     /\ snap'   = [snap EXCEPT ![k] =
                     [p \in Pages |-> IF child[k][p] = 0 THEN 0 ELSE val[child[k][p]]]]
     /\ good'   = (good /\ \A p \in Pages : Same(p))
-    /\ forked' = forked \cup {p \in Pages : child[k][p] # 0}
-    /\ owing'  = IF BUGGY_FLAG_LATE THEN {p \in Pages : slot[p] # 0} ELSE {}
-    /\ fresh'  = [p \in Pages |-> FALSE]
+    /\ forked' = forked \cup Copied
+    /\ cow'    = IF BUGGY_FLAG_LATE THEN cow ELSE Flagged
+    /\ owing'  = IF BUGGY_FLAG_LATE THEN Copied ELSE {}
     /\ pc'     = Woken
-    /\ UNCHANGED <<mem, k, child, stores, changes>>
+    /\ UNCHANGED <<slot, leaf, val, share, used, k, child, stores, changes>>
 
 \* Bug 4: the flags, in a hold after the one that let the others go.
 FlagLate ==
@@ -310,7 +311,7 @@ FlagLate ==
     /\ cow'   = [p \in Pages |-> cow[p] \/ (p \in owing /\ slot[p] # 0)]
     /\ owing' = {}
     /\ UNCHANGED <<slot, leaf, val, share, used, cur, k, fate, child, snap, good,
-                   forked, fresh, pc, stores, changes>>
+                   forked, pc, stores, changes>>
 
 \* Memory ran out, a mapping cannot be copied, or the thread is to die.
 Fail ==
@@ -318,8 +319,7 @@ Fail ==
     /\ cur'   = IF BUGGY_FAIL_STAYS_SHUT THEN cur ELSE 0
     /\ Fate = "copying"
     /\ fate'  = [fate EXCEPT ![k] = "failed"]
-    /\ cow'   = [p \in Pages |-> IF fresh[p] /\ ~BUGGY_FAIL_KEEPS_FLAG THEN FALSE ELSE cow[p]]
-    /\ fresh' = [p \in Pages |-> FALSE]
+    /\ cow'   = IF BUGGY_FAIL_FLAGS THEN Flagged ELSE cow
     /\ pc'    = IF BUGGY_FAIL_STAYS_SHUT THEN pc ELSE Woken
     /\ UNCHANGED <<slot, leaf, val, share, used, k, child, snap, good, forked,
                    owing, stores, changes>>
@@ -330,7 +330,7 @@ Drain(i) ==
     /\ fate'  = [fate EXCEPT ![i] = "drained"]
     /\ share' = [f \in Frames |->
                     IF \E p \in Pages : child[i][p] = f THEN share[f] - 1 ELSE share[f]]
-    /\ UNCHANGED <<slot, leaf, cow, fresh, val, used, cur, k, child, snap, good,
+    /\ UNCHANGED <<slot, leaf, cow, val, used, cur, k, child, snap, good,
                    forked, owing, pc, stores, changes>>
 
 ForkStep == Fate = "copying" /\ (Piece \/ Finish)
@@ -355,7 +355,6 @@ TypeOk ==
     /\ slot  \in [Pages -> Frames \cup {0}]
     /\ leaf  \in [Pages -> {"no", "ro", "rw"}]
     /\ cow   \in [Pages -> BOOLEAN]
-    /\ fresh \in [Pages -> BOOLEAN]
     /\ share \in [Frames -> 0..(MaxForks + 1)]
     /\ used  \in Frames
     /\ cur   \in 0..(N + 1)
