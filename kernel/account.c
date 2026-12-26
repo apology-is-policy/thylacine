@@ -549,7 +549,7 @@ static bool chain_fits(struct MemoryAccount *a, unsigned cls, u64 pages) {
     return true;
 }
 
-static bool chain_bounded(const struct MemoryAccount *a, unsigned cls) {
+bool account_limited(const struct MemoryAccount *a, unsigned cls) {
     for (; a; a = a->parent)
         if (__atomic_load_n(&a->bounded, __ATOMIC_RELAXED) & (1u << cls)) return true;
     return false;
@@ -573,27 +573,27 @@ static void admit_test_window(struct MemoryAccount *a) {
 static inline void admit_test_window(const struct MemoryAccount *a) { (void)a; }
 #endif
 
-// False, with nothing charged, when a limit is set or announced on the chain. See g_admitting.
-static bool charge_unbounded(struct MemoryAccount *a, unsigned cls, u64 pages) {
+// See g_admitting.
+bool account_admit_unlimited(struct MemoryAccount *a, unsigned cls, u64 pages) {
     spin_preempt_inc();
     u32 *n = &g_admitting[smp_cpu_idx_self()].n;
     __atomic_store_n(n, *n + 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);        // the count before the look
-    bool unbounded = !chain_bounded(a, cls);
-    if (unbounded) {
+    bool unlimited = !account_limited(a, cls);
+    if (unlimited) {
         admit_test_window(a);
         charge(a, cls, pages);
     }
     __atomic_store_n(n, *n + 1u, __ATOMIC_RELEASE); // the charge before the count
     spin_preempt_dec();
-    if (unbounded) pressure_deliver();
-    return unbounded;
+    if (unlimited) pressure_deliver();
+    return unlimited;
 }
 
 // Every charge of a chain with a limit is made under the tree lock, with the question, so two
 // cannot both take the last room. A refund takes no lock and can only make room.
 bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages) {
-    if (charge_unbounded(a, cls, pages)) return true;
+    if (account_admit_unlimited(a, cls, pages)) return true;
     irq_state_t s = account_tree_lock();
     bool room = chain_fits(a, cls, pages);
     if (room) charge(a, cls, pages);

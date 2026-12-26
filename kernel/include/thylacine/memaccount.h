@@ -90,6 +90,11 @@ void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
 // charged at any level. The caller asks the pool afterwards, if it does at all, and gives the
 // charge back when the pool or the allocator refuses. May be called under as->lock.
 bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages);
+// The same for a caller that may hold any spinlock, below which no limit can be asked: false,
+// with nothing charged, where one is set or announced, on `a` or above it. Takes no lock.
+bool account_admit_unlimited(struct MemoryAccount *a, unsigned cls, u64 pages);
+// Whether that would be its answer now.
+bool account_limited(const struct MemoryAccount *a, unsigned cls);
 // The pool or the allocator has refused what `a` asked for, although its limits had room: its own
 // generation rises, and no other account's. NULL is nobody. A limit's refusal is told where it is
 // made. May be called under as->lock, as a wakeup may.

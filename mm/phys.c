@@ -490,15 +490,14 @@ struct page *alloc_pages_reclaiming(unsigned order, unsigned flags) {
     return p;
 }
 
-// `limited`: the account's limits are asked, and before the pool, which reclaims before it
-// refuses. That can take the accounts' lock, so a caller that may hold a spinlock has its
-// block counted and no limit asked.
+// `ask`: a limit is asked, and before the pool, which reclaims before it refuses. That takes
+// the accounts' lock, so a caller that may hold a spinlock has a block only where no limit is.
 static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, unsigned flags,
-                               bool exempt, bool reclaim, bool limited) {
+                               bool exempt, bool reclaim, bool ask) {
     if (order > MAX_ORDER) return NULL;
     u32 n = 1u << order;
-    if (!limited)                                     account_charge(sponsor, CLASS_ALLOC, n);
-    else if (!account_admit(sponsor, CLASS_ALLOC, n)) return NULL;
+    if (!(ask ? account_admit(sponsor, CLASS_ALLOC, n) : account_admit_unlimited(sponsor, CLASS_ALLOC, n)))
+        return NULL;
     struct page *p = NULL;
     if (reclaim ? capacity_charge(n, exempt) : pool_charge(n, exempt)) {
         p = exempt ? alloc_pages(order, flags) : alloc_pages_reclaiming(order, flags);
@@ -541,6 +540,11 @@ void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned fla
     unsigned order = bytes_order(bytes);
     struct page *pg = spare ? alloc_user_pages_spare(sponsor, order, flags)
                             : user_block(sponsor, order, flags, exempt, true, false);
+    return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
+}
+
+void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt) {
+    struct page *pg = user_block(sponsor, bytes_order(bytes), flags, exempt, true, true);
     return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
 }
 

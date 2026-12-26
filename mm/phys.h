@@ -123,16 +123,19 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
                                   unsigned flags, bool exempt);
 
 // The same from what is free now, for a cache: never exempt, and a refusal reclaims
-// nothing and counts as none on `sponsor`, whose limits are not asked, so a caller may
-// hold a spinlock.
+// nothing and counts as none on `sponsor`. A caller may hold a spinlock, so no limit is
+// asked: where one is set, on `sponsor` or above it, there is nothing to have.
 struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
 
 // Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on
-// `sponsor`, whose limits are not asked. `spare`: from what is free now, as above; else a
-// refusal reclaims first, and `exempt` is never refused. None sleeps. free_user_bytes takes the same `bytes`; NULL is
+// `sponsor`. The first for a caller that may hold a spinlock: NULL where a limit is set, as
+// above. The second asks the limits, and its caller holds no lock that account_admit's may
+// not. `spare`: from what is free now, as above; else a refusal reclaims first, and `exempt`
+// is never refused by the pool. None sleeps. free_user_bytes takes the same `bytes`; NULL is
 // nothing.
 void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned flags,
                        bool spare, bool exempt);
+void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt);
 void free_user_bytes(void *at, size_t bytes);
 
 // The kernel memory a user Proc's existence costs that is not a user page (a

@@ -164,7 +164,9 @@ the run queue's lock before (`sched_resume_tail`).
 A charge on a chain with a limit is made under the tree lock, in one hold with the question, and so is
 a reservation: neither can take room that the other saw. It lands under whatever the allocator's caller
 holds, `as->lock` in a fault, and that is the one lock the tree lock may be taken under (section 6's
-exception, operator 2026-12-25). A chain with no limit is charged without the lock (`charge_unbounded`): with
+exception, operator 2026-12-25). A caller that holds any other lock has `account_admit_unlimited`, which takes
+none and refuses where a limit is set (a 9P session's tables, [[sub-kernel-ninep-session]]). It is also how
+`account_admit` charges a chain with no limit: with
 preemption off and this CPU's count in `g_admitting` odd, it looks for a limit (`bounded`, a bit a class) and
 charges. `account_set_limits` announces a class's first limit in `bounded`, drops the lock, waits until no CPU
 is still in a charge that it was in at the announcement (`await_admitting`), and only then sets it. A full

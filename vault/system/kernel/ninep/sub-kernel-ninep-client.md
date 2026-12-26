@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -530,6 +530,17 @@ unlocks for whoever closed). Witnesses: `9p_client.tag_wait_asks_for_memory`,
 `p9_closer.waits_for_memory_as_a_user`. An async submit with `no_wait` set (a poll's arm, under
 `g_dev9p_poll_lock`) lets the table grow out of free memory alone, and
 `p9_client_async_prepare` makes room before that lock: `9p_client.async_growth_under_a_lock`.
+
+**Where the payer has a limit** (2026-12-26, S29-546) the tables do not grow under `c->lock`, and
+`client_grow_asking` makes the next piece with the lock let go ([[sub-kernel-ninep-session]]). Four places
+call it: the tag wait, the slot wait, `p9_client_async_prepare`, and `p9_client_submit_async` when its
+submitter may let go (`no_wait` unset). Each looks at everything anew afterwards, whatever the answer, since a
+reply may have come and signalled meanwhile; and each asks once and then again only after a wait, so a refusal
+is a wait of 100 ms and no loop. A clunk that may not wait asks too: that is no wait for the server. A walk with
+nothing owed hears `-P9_E_NOMEM`. The TCB's requests pass a full pool and not a limit. Witnesses:
+`9p_client.table_waits_under_a_limit` (a tag behind the reader and as it, the TCB's, a clunk's, a slot; one page
+short it waits on), `.async_growth_under_a_limit`, and `.a_late_piece_under_a_limit`, where a peer brings the
+directory in the middle of the making.
 Witness of the wait: `9p_client.full_pool_sync_op_gets_a_tag`
 (the op share lowered to 64; an async-clunk burst of 70 fills it; a sync walk
 then gets a tag; RED before, `-EIO`). Since TP-3 the table grows past 64 and a

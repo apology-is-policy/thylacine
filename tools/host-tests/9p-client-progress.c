@@ -28,6 +28,8 @@ void kfree(void *p) {
 }
 // The user pool, for a session that uses it: the same memory here.
 struct MemoryAccount *account_current_or(struct MemoryAccount *behind) { return behind; }
+bool account_limited(const struct MemoryAccount *a, unsigned cls) { (void)a; (void)cls; return false; }
+void *alloc_user_bytes_asking(struct MemoryAccount *a, size_t bytes, unsigned flags, bool exempt) { (void)a; (void)bytes; (void)flags; (void)exempt; return NULL; }
 void *alloc_user_bytes(struct MemoryAccount *a, size_t bytes, unsigned flags, bool spare, bool exempt) { (void)a; (void)spare; (void)exempt; return kmalloc(bytes, flags); }
 void free_user_bytes(void *at, size_t bytes) { (void)bytes; if (at) kfree(at); }
 void extinction(const char *msg) { fprintf(stderr,"extinction: %s\n",msg);exit(1); }

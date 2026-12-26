@@ -733,8 +733,8 @@ done:
 
 // A 9P session of a user's. What it costs from the start is asked of the attacher's limits. What
 // its tables grow by is on whoever makes them grow, or, where a thread of the kernel's does, on
-// the attacher. That is counted alone, for they grow under a lock below which no account's lock
-// may be taken. What the session caches is on neither: it is the system cache's.
+// the attacher; where that one has a limit they do not grow by themselves (9p_client.*_a_limit
+// has them asked for). What the session caches is on neither: it is the system cache's.
 #define SES_TAGS (3u * P9_TAG_CHUNK)
 #define SES_GROW 4u         // two pages of directory, and two chunks
 static struct p9_session g_ses;
@@ -794,9 +794,12 @@ void test_account_own_a_session_and_what_it_caches(void) {
     OC(!had && META(o.a) == 0u && o.a->refused == told + 1u, "a full pool's refusal leaves nothing either");
 
     // This thread is the kernel's.
-    OC(own_limit(o.a, CLASS_ALLOC, 1), "a limit of one page");
-    OC((open = ses_open(o.a)) && p9_session_reserve_tags(&g_ses, SES_TAGS) == 0, "tables that a kernel thread makes grow");
-    OC(USED(o.a) == SES_GROW, "are the attacher's, and past its limit");
+    OC(own_limit(o.a, CLASS_ALLOC, SES_GROW), "a limit with room for all of it");
+    OC((open = ses_open(o.a)) && p9_session_reserve_tags(&g_ses, SES_TAGS) != 0, "is not asked where a lock is held");
+    OC(USED(o.a) == 0u, "so nothing is taken");
+    OC(own_limit(o.a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE), "no limit");
+    OC(p9_session_reserve_tags(&g_ses, SES_TAGS) == 0, "tables that a kernel thread makes grow");
+    OC(USED(o.a) == SES_GROW, "are the attacher's");
     p9_session_destroy(&g_ses);
     open = false;
     OC(USED(o.a) == 0u, "until the session ends");

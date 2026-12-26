@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## The kernel's hand-overs (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -396,8 +396,16 @@ sites, [[sub-kernel-ninep-attach]]), makes both tables grow in the user pool, on
 of whoever makes them grow (`table_alloc`, `alloc_user_bytes` in [[sub-kernel-mm-phys]]). A thread
 of the kernel's, a closer or a ring's poll thread, has no account that a limit binds, so what it makes
 them grow by is on `payer`, the account that paid for the session (`account_current_or`), or the system's where the
-system attached it. It is counted there and no limit is asked, since the accounts' lock may not be
-taken under `c->lock` (SHARED-MEMORY-ACCOUNTING 6; OPEN-BUGS S29-546). The
+system attached it. A limit is asked under the accounts' lock, which may not be
+taken under `c->lock` (SHARED-MEMORY-ACCOUNTING 6). So where the payer has one, or an account above it,
+`grow` and `fid_grow` get no memory (`alloc_user_bytes`), and the table says what it lacks:
+`p9_session_tag_lack(s, async)` and `p9_session_fid_lack(s, exempt)` answer a directory, a chunk, or NONE
+where no piece would help (no limit, room already, a table at its cap, a chunk in a page it has). The
+client lets its lock go, has the piece made with the limit asked (`p9_session_piece_alloc`), and gives it
+(`p9_session_give`), which refuses one that is no longer the next: a peer has grown the table, or the
+session has ended, and the piece goes back. A directory is given alone and stays, so a chunk refused after it
+leaves the account with one or two pages. Until 2026-12-26 the growth was counted and no limit asked, and a
+program could go about 4 MiB a session past its limit (S29-546). The
 pool reclaims before it refuses, under `c->lock`: a user's 65th open file may cost somebody's
 cached page, not an error. Refused, a tag is waited for (64 are in the session itself) and a
 walk waits or answers ENOMEM. What a growth may take is its caller's to say (`enum p9_grow`,
@@ -407,6 +415,7 @@ takes only what is free (`P9_GROW_SPARE`). `p9_session_wants_memory` tells a ful
 memory alone keeps from growing from one at its cap; the client's wait asks again by it. A session that has already grown keeps the kernel's memory, so
 a free always matches its allocation. Loom's service sessions reserve their tables up front
 and are charged there. Tests: `9p_session.tables_are_paid_for`, `9p_session.tables_in_a_full_pool`,
+`9p_session.a_limited_payer_is_asked_apart`, the client's three that end in `under_a_limit`,
 `9p_session.shares_follow_the_table`, and both `whose_cache` tests ask the mark.
 
 ## Data structures

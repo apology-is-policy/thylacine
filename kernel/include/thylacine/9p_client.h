@@ -938,7 +938,8 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
                            p9_session_build_fn build, void *build_ctx);
 
 // Room for one async op more in the session's tables, if memory allows: what the
-// pool reclaims for it is reclaimed here. Promises nothing to the submit.
+// pool reclaims for it is reclaimed here, and a limit asked. Promises nothing to the
+// submit.
 void p9_client_async_prepare(struct p9_client *c);
 
 // Bind a fresh, unpublished client to caller-owned progress storage; queues

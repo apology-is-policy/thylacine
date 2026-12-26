@@ -187,9 +187,11 @@ and `free_user_bytes` give a block of the pool by its size in bytes and its addr
 map, on the account named: a Larder's tables and pages on the system cache account
 ([[sub-kernel-larder]], `spare`), and a 9P session's tables on the account of whoever makes them grow
 ([[sub-kernel-ninep-session]], which may reclaim first, and for the TCB's
-requests are charged and never refused, `exempt`). Both callers hold a spinlock, so the account's limits
-are not asked. A `spare` request that is refused counts as
-no refusal on its account: its caller does without, or asks again.
+requests are charged and never refused, `exempt`). Both callers hold a spinlock, under which no limit can
+be asked, so where one is set, on the account or above it, they get nothing
+(`account_admit_unlimited`). `alloc_user_bytes_asking` asks it, for a caller that has let its lock go. Until
+2026-12-26 such a block was counted on the account and could take it past its limit (S29-546). A `spare`
+request that is refused counts as no refusal on its account: its caller does without, or asks again.
 
 **The account ledger (MM-1, MM-2 step (f)).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. The account is asked and charged first (`account_admit`), so a request past a limit reclaims nothing, and the charge goes back when the pool or the buddy refuses, which `account_refused` tells the account. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
 

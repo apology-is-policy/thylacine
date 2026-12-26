@@ -23,6 +23,18 @@ needed the operator.
 
 ---
 
+## 2026-12-26 (corona, 01:39Z-01:51Z): a limit binds a 9P session's tables too
+
+Branch corona/relief, on e52959706. Opus 5.6.
+
+**S29-546.** What a user's 9P session's tag and fid tables grow by was counted on the account of whoever made them grow, and no limit was asked, for they grow under the client's lock and the accounts' lock is not taken there. A program could go about 4 MiB a session past its limit. The operator's one exception to that rule is `as->lock`, so a second was not mine to make. Instead the table does not grow by itself where a limit is set: it says what it lacks, the client lets its lock go, has the piece made with the limit asked, and gives it. Four places do: the wait for a tag, the wait for a slot, the preparation of a poll's arm, and an async submit that may let go.
+
+**What needed care.** After the lock was let go everything is looked at anew, whatever the answer, for a reply may have come and signalled in between. A refusal is asked again only after a wait. A piece that comes after a peer has grown the table goes back; the test for that has the peer come as the pool's reclaim, which runs in the middle of the making.
+
+**One guest more of the round before this entry:** `ls-halcyon-footprint` passes on the old programs: after 30 rounds of use the session has 16 KiB more at rest and the machine 16 KiB less, and 120 s of rest change nothing. The control run of the new leg `placard` is red on those programs, as it has to be: the refused placard never comes back.
+
+**Not run in a guest:** this entry's kernel. It compiles without a warning, both host fixtures of the 9P client pass with their 21 planted faults red, and 13 faults of its own are compiled. The branch room-first rewrites the same waits, so whichever lands second merges two loops by hand.
+
 ## 2026-12-26 (corona, 01:20Z-01:36Z): a dark window looks again, and three whole boots of the merge
 
 Branch corona/relief, on 91d218036. Opus 5.6.

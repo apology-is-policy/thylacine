@@ -1025,9 +1025,11 @@ account's, whoever faulted them in (section 3), and nobody can limit that one: a
 still fill the cache, and the pool reclaims it. The same holds for what a user's 9P session caches: the pages
 are the system cache account's, and the pool takes them back before it refuses anybody. The session itself is
 the attacher's, and a limit binds it. The tables it keeps of its requests and files, at most about 4 MiB, are
-on whoever makes them grow, or, where a thread of the kernel's does, on the attacher. They grow under the
-client's lock, and the accounts' lock is not taken there (section 6), so they are counted and not refused: a
-program can go past its limit by them (OPEN-BUGS S29-546). A page that a fork shares stays on the account that
+on whoever makes them grow, or, where a thread of the kernel's does, on the attacher, and a limit binds them
+too. They grow under the client's lock, and the accounts' lock is not taken there (section 6). So where a limit
+is set the table does not grow by itself: whoever wants the room lets the client's lock go, has the next piece
+made with the limit asked, and gives it to the table. One that is refused waits for a tag, or hears that there
+is no memory for a file, as in a full pool. A page that a fork shares stays on the account that
 allocated it until the last sharer lets go, so a child under another account pays for its own copy and
 not for what it only reads. An exec that replaces a large image pays for both until the old one is
 gone, as it does in the pool.

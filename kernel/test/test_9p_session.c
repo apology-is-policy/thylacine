@@ -17,6 +17,7 @@
 #include <thylacine/9p_wire.h>
 #include <thylacine/image.h>   // image_cache_evict_idle_for_test
 #include <thylacine/larder.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/types.h>
 
@@ -2373,6 +2374,66 @@ void test_9p_session_tables_in_a_full_pool(void) {
     TEST_EXPECT_EQ(cached, 16u, "control: somebody caches pages");
     TEST_EXPECT_EQ((u64)room, (u64)P9_SLOT_FREE, "they make room for a fid");
     TEST_ASSERT(tag && kept < cached, "and for a tag");
+}
+
+// Where the payer has a limit a table does not grow in the calls made under the client's lock.
+// It says what it lacks, a directory and then a chunk, and takes the pieces its caller has had
+// made: one that comes after a peer's stays the caller's.
+void test_9p_session_a_limited_payer_is_asked_apart(void) {
+    static struct p9_session s;
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "an account");
+    u64 lim[ACCOUNT_CLASSES];
+    for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) lim[c] = ACCOUNT_LIMIT_NONE;
+    int opened = drive_session_open(&s, 0);
+    p9_session_use_pool(&s, a, NULL, 0);
+    u16 first = P9_NOTAG;
+    enum p9_lack idle = p9_session_tag_lack(&s, true);
+    u32 ops = fill_op_share(&s, P9_TAG_CHUNK / 2u, &first);
+    size_t fids = p9_session_fill_fids_for_test(&s, P9_FID_CHUNK);
+    enum p9_lack free_tag = p9_session_tag_lack(&s, false), free_fid = p9_session_fid_lack(&s, false);
+    lim[CLASS_ALLOC] = 8u * PAGE_SIZE;
+    bool set = account_set_limits(a, lim) == 0;
+    bool shut = !p9_session_has_free_tag(&s) && p9_session_fid_room(&s, false) == P9_SLOT_NOMEM &&
+                account_used(a, CLASS_ALLOC) == 0u;
+    enum p9_lack want[4] = { P9_LACK_TAG_DIR, P9_LACK_TAGS, P9_LACK_FID_DIR, P9_LACK_FIDS };
+    u32 said = 0, taken = 0, late = 0, room = 0;
+    for (u32 i = 0; i < 4u; i++) {
+        enum p9_lack lack = i < 2u ? p9_session_tag_lack(&s, false) : p9_session_fid_lack(&s, false);
+        if (lack != want[i]) break;
+        said++;
+        void *one = p9_session_piece_alloc(&s, lack, P9_GROW_RECLAIM);
+        void *two = p9_session_piece_alloc(&s, lack, P9_GROW_RECLAIM);
+        if (p9_session_give(&s, lack, one)) taken++; else p9_session_piece_free(lack, one);
+        // A second directory is late at once. The table would take a second chunk of tags.
+        if (lack == P9_LACK_TAGS) p9_session_piece_free(lack, two);
+        else if (!p9_session_give(&s, lack, two)) { late++; p9_session_piece_free(lack, two); }
+        if (i == 1u && p9_session_tag_lack(&s, false) == P9_LACK_NONE && p9_session_has_free_tag(&s)) room++;
+        if (i == 3u && p9_session_fid_lack(&s, false) == P9_LACK_NONE && p9_session_fid_room(&s, false) == P9_SLOT_FREE) room++;
+    }
+    u64 used = account_used(a, CLASS_ALLOC);
+    // The page has more chunks in it, which take no memory.
+    size_t more = p9_session_fill_fids_for_test(&s, 3u * P9_FID_CHUNK);
+    u64 same = account_used(a, CLASS_ALLOC);
+    void *spare = p9_session_piece_alloc(&s, P9_LACK_TAGS, P9_GROW_RECLAIM);
+    p9_session_destroy(&s);
+    bool ended = spare && !p9_session_give(&s, P9_LACK_TAGS, spare);
+    p9_session_piece_free(P9_LACK_TAGS, spare);
+    u64 left = account_used(a, CLASS_ALLOC);
+    account_unref(a);
+    TEST_EXPECT_EQ(opened, 0, "open");
+    TEST_ASSERT(ops == P9_TAG_CHUNK / 2u && fids == P9_FID_CHUNK, "ops hold their half, and the fids are taken");
+    TEST_ASSERT(idle == P9_LACK_NONE && free_tag == P9_LACK_NONE && free_fid == P9_LACK_NONE,
+                "without a limit the table lacks nothing that it does not take itself");
+    TEST_ASSERT(set && shut, "with one it takes nothing");
+    TEST_EXPECT_EQ(said, 4u, "a directory and a chunk are lacking, of either table");
+    TEST_EXPECT_EQ(taken, 4u, "and taken");
+    TEST_EXPECT_EQ(late, 3u, "a second one is not");
+    TEST_EXPECT_EQ(room, 2u, "with them there is room");
+    TEST_EXPECT_EQ(used, 5u, "for the account's five pages");
+    TEST_ASSERT(more == 3u * P9_FID_CHUNK && same == used, "a chunk more in the same page costs nothing");
+    TEST_ASSERT(ended, "a session that has ended takes no piece");
+    TEST_EXPECT_EQ(left, 0ull, "and has given back what it had");
 }
 
 // A session whose owner reserved its tags up front never grows again: past them, with
