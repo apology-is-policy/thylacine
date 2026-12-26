@@ -13,7 +13,7 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang lld unifdef pkg-config ruby gperf gettext libglib2.0-dev libharfbuzz-dev libicu-dev libjpeg-dev libpng-dev libwebp-dev libepoxy-dev \
             libgcrypt20-dev libsoup-3.0-dev libtasn1-6-dev libxkbcommon-dev libxml2-dev libsqlite3-dev zlib1g-dev libfreetype-dev libfontconfig-dev libwoff-dev libdrm-dev libgbm-dev libegl-dev libgles-dev \
-            libseccomp-dev > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+            libseccomp-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
           nproc; free -m | head -n 2; df -m / | tail -n 1
       - name: source
         run: |
