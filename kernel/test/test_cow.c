@@ -278,8 +278,31 @@ void test_cow_burrow_clone_shares_resident_pages(void) {
     struct page *p2 = burrow_lazy_slot_for_test(src, 2);
     TEST_ASSERT(p0 && p2, "both populated slots resident");
 
-    struct Burrow *clone = burrow_clone_cow(src, /*exempt=*/true);
-    TEST_ASSERT(clone != NULL, "burrow_clone_cow");
+    // Through two mappings of two pages: what a protect in the middle makes of one of four.
+    struct Vma *lo = vma_alloc(COW_TEST_VA, COW_TEST_VA + 2 * COW_ONE_PAGE, VMA_PROT_RW, src, 0);
+    struct Vma *hi = vma_alloc(COW_TEST_VA + 2 * COW_ONE_PAGE, COW_TEST_VA + 4 * COW_ONE_PAGE, VMA_PROT_RW, src,
+                               2 * COW_ONE_PAGE);
+    struct Burrow *clone = burrow_clone_empty(src);
+    TEST_ASSERT(lo && hi && clone, "two mappings, and an empty clone");
+    TEST_EXPECT_EQ(burrow_lazy_resident_count(clone), 0u, "it has no page yet");
+    u64 stop = 0;
+    struct user_clear clear = { .tables = 0 };
+    spin_lock(&as->lock);
+    int one  = burrow_clone_some(as, lo, clone, lo->vaddr_start, 256, /*exempt=*/true, &clear, &stop);
+    const u64 stop_lo = stop;
+    struct page *not_yet = burrow_lazy_slot_for_test(clone, 2);
+    int two  = burrow_clone_some(as, hi, clone, hi->vaddr_start, 1, /*exempt=*/true, &clear, &stop);
+    const u64 stop_hi = stop;
+    int none = burrow_clone_some(as, hi, clone, stop_hi, 256, /*exempt=*/true, &clear, &stop);
+    mmu_clear_end(&clear);
+    spin_unlock(&as->lock);
+    const bool to_the_end = stop == hi->vaddr_end;
+    vma_free(lo);
+    vma_free(hi);
+    TEST_ASSERT(one == 1 && stop_lo == COW_TEST_VA + 2 * COW_ONE_PAGE && not_yet == NULL,
+                "the first mapping gives the clone its own page and no other");
+    TEST_ASSERT(two == 1 && stop_hi == COW_TEST_VA + 3 * COW_ONE_PAGE, "a piece of one slot ends after it");
+    TEST_ASSERT(none == 0 && to_the_end, "and the untouched slot after it is passed over");
     TEST_ASSERT(clone != src, "the clone is a SEPARATE Burrow -- each address "
                               "space needs a slot it may overwrite at the break");
     TEST_EXPECT_EQ((u64)clone->page_count, (u64)src->page_count, "same page count");
@@ -594,11 +617,10 @@ void test_cow_addrspace_clone_refuses_and_leaves_parent_intact(void) {
                    "the uninstall runs BEFORE the clone, so it runs even when "
                    "the clone then fails");
 
-    // Phase 3 did NOT run, which is what "a failed fork leaves the parent intact"
-    // means once phase 1 has moved: unflagged, so the faults phase 1 just cost it
-    // re-install WRITABLE and it never learns a fork was attempted. The flag could
-    // not join phase 1 for exactly this reason -- an uninstall is recoverable by
-    // re-faulting, VMA_FLAG_COW is never cleared.
+    // What "a failed fork leaves the parent intact" means: unflagged, so the faults that
+    // the copy cost it re-install WRITABLE and it never learns a fork was attempted. The
+    // flag waits for the last walk for exactly this reason -- an uninstall is recoverable
+    // by re-faulting, VMA_FLAG_COW is never cleared.
     TEST_EXPECT_EQ((u64)(pv->flags & VMA_FLAG_COW), 0ull,
                    "a FAILED fork flags nothing -- the flag pass runs on success only");
 

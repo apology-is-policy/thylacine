@@ -806,7 +806,7 @@ void test_notes_die_pending_predicate(void) {
     fake_t.proc              = p;
     fake_t.note_mask         = 0u;
     fake_t.exit_close_active = false;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
 
     TEST_ASSERT(!thread_die_pending(NULL), "NULL thread -> false");
     TEST_ASSERT(!thread_die_pending(&fake_t), "fresh Proc -> false");
@@ -885,7 +885,7 @@ void test_notes_death_reaches_predicate(void) {
     fake_t.note_direct = 0;
     fake_t.proc              = p;
     fake_t.exit_close_active = false;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
     bool user = thread_death_reaches(&fake_t);
     fake_t.exit_close_active = true;
     bool ecl  = thread_death_reaches(&fake_t);
@@ -916,7 +916,7 @@ void test_notes_forced_close_lifts_the_hold(void) {
     fake_t.proc                = p;
     fake_t.note_mask           = 0u;
     fake_t.exit_close_active   = true;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
     bool held_die   = thread_die_pending(&fake_t);
     bool held_group = thread_group_death_pending(&fake_t);
     bool held_reach = thread_death_reaches(&fake_t);
@@ -927,7 +927,7 @@ void test_notes_forced_close_lifts_the_hold(void) {
     bool f_reach  = thread_death_reaches(&fake_t);
     bool f_caught = thread_caught_note_deliverable(&fake_t);
 
-    fake_t.kthread_join_active = true;
+    fake_t.death_held = true;
     bool j_die   = thread_die_pending(&fake_t);
     bool j_group = thread_group_death_pending(&fake_t);
     bool j_reach = thread_death_reaches(&fake_t);
@@ -971,7 +971,7 @@ void test_notes_pipe_die_pending(void) {
     fake_t.proc              = p;
     fake_t.note_mask         = 0u;
     fake_t.exit_close_active = false;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
 
     TEST_ASSERT(!thread_die_pending(&fake_t), "fresh Proc -> false");
 
@@ -1046,7 +1046,7 @@ void test_notes_term_die_pending(void) {
     fake_t.proc                = p;
     fake_t.note_mask           = 0u;
     fake_t.exit_close_active   = false;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
 
     bool fresh = thread_die_pending(&fake_t);
     int  dfl   = (int)notes_default_action(NOTE_NAME_TERM);
@@ -1188,7 +1188,7 @@ void test_notes_caught_note_deliverable_predicate(void) {
     fake_t.proc               = p;
     fake_t.note_mask          = 0u;
     fake_t.exit_close_active  = false;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
     fake_t.in_handler         = false;
     fake_t.note_interruptible = true;   // a wait on signal(7)'s list
 
@@ -2765,7 +2765,7 @@ void test_notes_usr_notes_die_apart(void) {
         fake_t.proc                = p;
         fake_t.note_mask           = 0u;
         fake_t.exit_close_active   = false;
-        fake_t.kthread_join_active = false;
+        fake_t.death_held = false;
 
         const char *name = rows[i].name;
         bool fresh = thread_die_pending(&fake_t);
@@ -4673,7 +4673,7 @@ static void cd_thread(struct Thread *t, struct Proc *p, u64 mask) {
     t->proc                = p;
     t->note_mask           = mask;
     t->exit_close_active   = false;
-    t->kthread_join_active = false;
+    t->death_held = false;
 }
 
 static u32 cd_latches(const struct Proc *p) {

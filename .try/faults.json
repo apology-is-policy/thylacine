@@ -1,0 +1,12 @@
+{
+"x_last_then_unlink": [
+"kernel/retain.c",
+[
+[
+"        if (--m->claims != 0u) continue;\n",
+"        if (--m->claims != 0u) continue;\n        account_tree_unlock(irq); irq = account_tree_lock();\n"
+]
+],
+"retain.siblings_pay_once_above, or an extinction"
+]
+}
