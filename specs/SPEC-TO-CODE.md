@@ -1372,7 +1372,7 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 |---|---|---|
 | `CookData` (a non-signal input byte becomes ring data) | `server.rs::Ptys::master_write` — the per-byte input cook (ICRNL → ISIG → ICANON assembly/flush \| raw push into `m2s`) | `RingConserved` (`SignalXorByte`'s data leg): every consumed non-signal byte is ring data on the raw arm; the cooked arm's assembly and its dispositions sit above the model (`spec-pty`). |
 | `CookSignal` (an ISIG control char raises, is NOT a byte) | `server.rs::Ptys::master_write` — the ISIG arm (collect the class into `p.sigs`, `continue` = never enqueued, never echoed); raised by `h_write`'s master arm via the pts-scoped `t_tty_signal` | `SignalXorByte`: signal XOR data per consumed byte (the `signal_also_byte` counterexample). `SignalToFgOnly` rides the kernel seam (the server names only `(pts_id, class)`). |
-| `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_send` over `slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. The code does less than the model since 2026-12-25: after `CloseMaster` it refuses the write (`EIO`), where the model's guard has no `~mClosed` and still lets the ring take a byte. Every state of the code is one of the model's, so what holds of the model's states holds of the code's. |
+| `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_send` over `slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. After `CloseMaster` the code refuses the write (`EIO`), as the model's `~mClosed` guard does. |
 | `SlaveDrain` / `MasterDrain` (a reader drains its ring) | `server.rs::Ptys::slave_read` / `master_read` → `ring_drain` (Data while non-empty **regardless of the peer's closure** = drain-then-EOF) | `TeardownDrainsThenEof` (the `lost_teardown_byte` counterexample): a byte in the ring is delivered before EOF. |
 | `SlaveSleep` / `MasterSleep` (a reader parks on empty-but-open) | `server.rs::Conn::h_read` — `RecvOutcome::WouldBlock` → a `PendingRead` parks (`Disp::Deferred`); `Conn::poll_reads` at the serve-loop top re-drains + delivers the held `Rread` | `NoStuckMasterReader`/`SlaveCanRead` (the I-9 family): ptyfs is single-threaded, a ring fills only via a serviced frame, so every parked read is re-checked before the loop parks. |
 | `CloseMaster` / `CloseSlave` (an endpoint fully closes) | `server.rs::Conn::close_endpoint` at every opened-endpoint drop (`fid_clunk` / `fid_set` / `teardown` / `drop_all_fids` — a dying emulator connection IS carrier loss); `ring_drain`'s `other_open == 0` arm returns `Eof` only on an EMPTY ring | drain-then-EOF as above. The `CloseMaster` → `tty:hup` raise (PTY-2d): `open_dec` reports the `n_master` 1→0 edge and `close_endpoint` raises `TTY_SIG_HUP` before the unref. `HupAtMostOnce` is BY CONSTRUCTION — exactly one master fd per pts can ever exist (mint-only; no walk resolves a master path; 9P forbids walking FROM an opened fid; a walk to an existing newfid is rejected), so the edge fires at most once per pts lifetime. |
@@ -1405,13 +1405,141 @@ scope (its SCOPE block), audited at PTY-1g against real code.
 | the park PREDICATE (`stopOwners = {} ⇒ proceed`) | `kernel/proc.c::proc_stop_requested` (the `debug\|job` disjunction) read at `el0_return_stop_check` / `stop_park_wake_cond` / the `sleep`/`tsleep` detours / `client_stop_pending` — a woken thread re-parks while EITHER owner holds | both owners must clear to run (the per-owner clear realized). |
 | `SetGflag` / `GroupDie` (death wins over the stop) | `kernel/proc.c::proc_group_terminate` (`group_exit_msg`) + every stop path's death check (the `el0_stop_park` loop top, and its re-check after the wake condition, which `debug_stop.tla` models as `NoEretIntoDeath`; the `sleep`/`tsleep` `thread_die_pending` bail; the recv-loop dying check) | `DeathWinsOverJobStop` (`gflag ~> grpDead`): a group-terminate reaps even a job-stopped group. `BUGGY_DEATH_BLOCKED` = `GroupDie` gated on `~stopped`. |
 
-Pre-commit gate: `pty_stop.cfg` + `pty_stop_liveness.cfg` clean GREEN + both
+Pre-commit gate (`specs/check-pty.sh =pty_stop` and its siblings, or the whole
+script): `pty_stop.cfg` + `pty_stop_liveness.cfg` clean GREEN + both
 buggy cfgs confirmed, on any change to the stop-ownership protocol (the
 `job_stop_req`/`debug_stop_req` flags, `proc_job_stop_one_locked` /
 `proc_job_resume_one_locked` / `proc_debug_resume`, `proc_stop_requested`, or
 the park-predicate fan-out sites). The elected-9P-reader release under a job
 stop rides `debug_stop.tla` + the 8c-3 machinery (re-verified GREEN — the
 reader-role + the job owner are below its abstraction).
+
+## pty_stop_post.tla -- where a suspend's default stop is decided
+
+The stop of a program that does not catch the suspend is applied by its poster,
+which reads the threads' masks to decide. A queued default stop wakes nobody, so
+whoever lets one out has to look for it: a wait with a mask of its own at its
+start, the tail once that mask has gone back, and a disposition set to the
+default. (Two more, both of a wait for notes, are `pty_stop_left.tla`'s.)
+`pty_stop.tla` says who HOLDS a stop; this module says that a stop which
+was asked for is applied once, or waits behind a mask, and is never slept over by
+a thread that lets it in.
+
+| cfg | knob | property | outcome | distinct / generated |
+|---|---|---|---|---|
+| `pty_stop_post.cfg` | none | `TypeOK`, `NoStopSleptOver`, `OneStopForOneKey` | clean | 331084 / 1388001 |
+| `pty_stop_post_buggy_ask_once.cfg` | `BUGGY_ASK_ONCE` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_buggy_ask_early.cfg` | `BUGGY_ASK_EARLY` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_buggy_stop_anyway.cfg` | `BUGGY_STOP_ANYWAY` | `OneStopForOneKey` | violation | -- |
+| `pty_stop_post_buggy_look_blind.cfg` | `BUGGY_LOOK_BLIND` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_buggy_one_look.cfg` | `BUGGY_ONE_LOOK` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_buggy_reread_blind.cfg` | `BUGGY_REREAD_BLIND` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_reach_taken.cfg` | none | `NeverTaken`, red on purpose: the poster takes a note back | violation | -- |
+| `pty_stop_post_reach_beaten.cfg` | none | `NeverBeaten`, red on purpose: a thread took it first | violation | -- |
+| `pty_stop_post_reach_retaken.cfg` | none | `NeverRetaken`, red on purpose: a disposition change takes one | violation | -- |
+
+| Spec action | Code site |
+|---|---|
+| `Swap` (the wait's mask goes in), `Look` (one look at the queue, then sleep) | `kernel/notes.c::notes_wait_mask_begin`, `notes_wait_suspend` |
+| `LookTakes` (the look takes the stop itself, and the wait goes on) | `notes_wait_mask_begin`, for a call that does not go to its tail: behind a caught note, or in a Proc no table governs |
+| `Block`, `OwnMask` (a wait under the thread's own mask; that mask changes) | any other sleep; `SYS_NOTE_MASK`, `rt_sigprocmask`, each returning through the tail |
+| `TailTakes` (a thread takes one note a pass) | `kernel/notes.c::notes_deliver_tail`, `notes_stop_take_locked` |
+| `Apply` (its stop, under the poster's lock) | `kernel/proc.c::proc_job_stop_self` |
+| `TailHandler` | the delivery to a handler, and `SYS_NOTED`'s restore |
+| `TailPut` (the own mask goes back, and the tail looks again), `TailReissues`, `Enter` | `notes_deliver_at_el0_return`, `notes_call_settle` |
+| `Ready` (the wait ends for a reason of its own), `Unwound` (for another caught note) | a ready file or the deadline of `kernel/poll.c`'s sleep, `notes_wait_mask_end`; `-T_E_INTR`, which keeps the wait's mask for the tail |
+| `Ask` (the first answer) | `kernel/proc.c::job_stop_cb`, the first `proc_tty_susp_would_stop_locked` |
+| `Post` | `job_stop_cb`, `notes_post` |
+| `AskAgain` (the second answer, after the post) | `job_stop_cb`, the second `proc_tty_susp_would_stop_locked` |
+| `Take` (the note is taken back, and the stop is applied if there was one) | `job_stop_cb`, `notes_discard_name`, then `proc_job_stop_one_locked` |
+| `SetRow`, `Scan`, `Retake` (the disposition changes, and a queued stop is applied by it) | the store, `notes_disposition_reread`, `proc_job_stop_queued` |
+
+Posters are serialized by `g_proc_table_lock`, and `tty:*` notes have no other
+poster: `notes_name_user_postable` refuses them. The model leaves out:
+
+- a queue with no room, for which the code stops on the second answer alone
+  (nothing was posted, so no thread can have taken it), and the orphan rule
+  (`notes.susp_crosses_a_masked_wait`);
+- a `tty:cont`, which drops a stop that is taken and not yet applied
+  (`susp_stop_armed`; `notewait.poll_takes_a_stop_it_would_sleep_over`,
+  `notes.a_disposition_lets_a_stop_out`);
+- a fatal note, which goes before a stop (`pty_stop_left.tla`), and death itself;
+- a look of the setter's own: the delivery of a one-shot handler is past its
+  tail's look when it stores the row.
+
+| Action | Test |
+|---|---|
+| `Swap`, `Look` in the poster's window | `notes.susp_crosses_a_masked_wait` (the wait's own start), `notewait.poll_a_stop_that_crossed_the_mask` (a sleeper, by poll and by suspend) |
+| `LookTakes` | `notewait.poll_takes_a_stop_it_would_sleep_over` |
+| `TailPut`, `TailReissues` | `notewait.the_own_mask_is_looked_with_too` |
+| `Scan`, `Retake` | `notes.a_disposition_lets_a_stop_out`, `notewait.a_stop_let_out_reaches_a_sleeper`, `notewait.a_stop_let_out_by_its_own_handler` |
+
+Pre-commit gate: `specs/check-pty.sh`, on any change to `job_stop_cb`, to
+`proc_tty_susp_would_stop_locked`, to `proc_job_stop_queued` and its caller
+`notes_disposition_reread`, to the order of the mask and the look in
+`notes_wait_mask_begin`, or to that of the mask's return and the passes in
+`notes_deliver_at_el0_return`.
+
+## pty_stop_left.tla -- a stop left beside a fatal note
+
+A thread that lets a default stop and a fatal note in leaves the stop: stopped
+first, the program would die only when somebody continues it. The death is not
+decided by that, so the module asks what keeps the stop from being slept over when
+the death does not come. The thread looks again when its mask changes; whoever takes
+the fatal note, or puts a stop back, looks for others; and the tail looks ahead at a
+handler's mask, since no look stands between a handler's entry and its first wait.
+
+| cfg | knob | property | outcome | distinct / generated |
+|---|---|---|---|---|
+| `pty_stop_left.cfg` | none | `TypeOK`, `NoStopSleptOver`, `ReadyAnswers`, `OneStopForOneKey` | clean | 609344 / 2395830 |
+| `pty_stop_left_buggy_commit.cfg` | `BUGGY_COMMIT` | `ReadyAnswers` | violation | -- |
+| `pty_stop_left_buggy_take_silent.cfg` | `BUGGY_TAKE_SILENT` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_left_buggy_put_silent.cfg` | `BUGGY_PUT_SILENT` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_left_buggy_any_thread.cfg` | `BUGGY_ANY_THREAD` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_left_buggy_enter_blind.cfg` | `BUGGY_ENTER_BLIND` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_left_reach_left.cfg` | none | `NeverLeft`, red on purpose: a thread sleeps with both let in and queued | violation | -- |
+| `pty_stop_left_reach_split.cfg` | none | `NeverSplit`, red on purpose: a look for others finds one thread with the stop alone beside one with both | violation | -- |
+
+| Spec action | Code site |
+|---|---|
+| `Key` (both answers in one step), `Fatal` | `kernel/proc.c::job_stop_cb`; `notes_post` of a note whose default ends the program |
+| `OwnMask`, `Block`, `Swap` | `SYS_NOTE_MASK`, `rt_sigprocmask`; any other sleep; `kernel/notes.c::notes_wait_mask_begin`, the mask going in |
+| `Look` | `notes_wait_mask_begin`'s `notes_stop_take_locked` |
+| `Ready`, `Sleep`, `Unwound` | the poll's ready file or deadline, then `notes_wait_mask_end`; its sleep; `-T_E_INTR`, which keeps the wait's mask for the tail |
+| `Dies` | `kernel/proc.c::thread_die_pending`, in a sleep |
+| `Take`, `Give`, `PutBack` | `notes_wait_on_queue` (`notes_take_bares_a_stop_locked`), the copy to the program, `notes_wait_untake` |
+| `Row` | `notes_disposition_reread` |
+| `Owed` (the look for others, thread by thread) | `kernel/proc.c::proc_job_stop_queued`: `proc_tty_susp_would_stop_locked` with `alone`, `notes_lets_a_fatal_in` |
+| `Tail`, `HandlerTail` | `notes_deliver_tail` |
+| `TailHandler` (a handler comes first, and its mask is asked) | `notes_row_handler_locked`'s mask, handed to `notes_stop_take_locked`; `notes_handler_mask_enter` |
+| `HandlerReturns` | `SYS_NOTED`, `rt_sigreturn` |
+
+The model leaves out:
+
+- the poster's window, which is `pty_stop_post.tla`'s, and the order of the tail's
+  legs, `tail_order.tla`'s;
+- a fatal note that is one no more because its row changed. The change scans the
+  queue afresh and asks for any stop in it, whatever row was changed
+  (`notes.a_disposition_lets_a_stop_out`);
+- a thread that has exited, or that an exec has doomed, and is still on its Proc's
+  list. It looks at no note again, so nobody asks its mask
+  (`notes.susp_crosses_a_masked_wait`, `notes.a_disposition_lets_a_stop_out`);
+- a handler that hands its suspend back to the default. `SYS_NOTED(NDFLT)` asks for
+  the fatal note first (`notes_dies_at_the_tail`;
+  `notes.ndflt_dies_of_what_the_mask_lets_in`,
+  `notewait.the_death_that_a_tail_would_find`);
+- the park, a `tty:cont` and the orphan rule.
+
+| Action | Test |
+|---|---|
+| `Look`, `Ready` | `notewait.poll_leaves_a_stop_for_a_death` |
+| `Take`, `PutBack` | `notewait.who_bares_a_stop_looks_for_it` |
+| `Row`, `Owed` | `notes.a_disposition_lets_a_stop_out` |
+| `TailHandler` | `notewait.a_fatal_note_goes_before_a_stop`, `notewait.the_handlers_mask_decides` |
+
+Pre-commit gate: `specs/check-pty.sh`, on any change to `notes_stop_take_locked`, to
+what `notes_deliver_tail` hands it as the next mask, to `proc_job_stop_queued` and its
+callers, or to `notes_wait_take` and `notes_wait_untake`.
 
 ---
 
@@ -3191,23 +3319,27 @@ called).
 
 | cfg | knob(s) | checks | outcome | distinct (`-workers 1`) |
 |---|---|---|---|---|
-| `tail_order.cfg` | none; DEPTH 3 | `TypeOK` + `MeetsQueue` + `NoEretUnderOwnStop` + `TailEnds` + `RunMeets` | clean | 46292 |
-| `tail_order_birth.cfg` | `BIRTH` | the same | clean | 68418 |
-| `tail_order_buggy_notes_first.cfg` | `BUGGY_NOTES_FIRST` | the invariants | violation (`MeetsQueue`) | 5622 |
+| `tail_order.cfg` | none; DEPTH 3 | `TypeOK` + `MeetsQueue` + `NoEretUnderOwnStop` + `StopsBeforeHandler` + `TailEnds` + `RunMeets` | clean | 72832 |
+| `tail_order_birth.cfg` | `BIRTH` | the same | clean | 107548 |
+| `tail_order_buggy_notes_first.cfg` | `BUGGY_NOTES_FIRST` | the invariants | violation (`MeetsQueue`) | 5650 |
 | `tail_order_buggy_birth_notes_first.cfg` | `BUGGY_NOTES_FIRST` + `BIRTH` | the invariants | violation (`MeetsQueue`, on the birth tail) | 3390 |
 | `tail_order_buggy_no_repass.cfg` | `BUGGY_NO_REPASS` | the invariants | violation (`NoEretUnderOwnStop`) | 870 |
-| `tail_order_buggy_budget_first.cfg` | `BUGGY_BUDGET_FIRST` | the invariants | violation (`NoEretUnderOwnStop`) | 8167 |
-| `tail_order_buggy_no_budget.cfg` | `BUGGY_NO_BUDGET` | the invariants + `TailEnds` | violation (`TailEnds`; the invariants hold) | 18044 |
-| `tail_order_buggy_irq_no_notes.cfg` | `BUGGY_IRQ_NO_NOTES` | `TypeOK` + `RunMeets` | violation (`RunMeets`; `MeetsQueue` fires first when it is on) | 26886 |
+| `tail_order_buggy_budget_first.cfg` | `BUGGY_BUDGET_FIRST` | the invariants | violation (`NoEretUnderOwnStop`) | 8213 |
+| `tail_order_buggy_stop_in_line.cfg` | `BUGGY_STOP_IN_LINE` | the invariants | violation (`StopsBeforeHandler`) | 2011 |
+| `tail_order_buggy_no_budget.cfg` | `BUGGY_NO_BUDGET` | the invariants + `TailEnds` | violation (`TailEnds`; the invariants hold) | 26480 |
+| `tail_order_buggy_irq_no_notes.cfg` | `BUGGY_IRQ_NO_NOTES` | `TypeOK` + `RunMeets` | violation (`RunMeets`; `MeetsQueue` fires first when it is on) | 40156 |
 
 The counts are `-workers 1 -lncheck final` (`specs/check-tail-order.sh`). They
 rose on 2026-10-12, when the model gained the IRQ entry (`IrqEnter`, the `irq`
-variable); the verdicts did not change.
+variable), and again on 2026-12-26, when a default stop began to go before the
+notes ahead of it (`Picks`), a caught note to be delivered over a stop and a
+terminating note, and a one-shot handler to park for a stop that its delivery lets
+out; the verdicts did not change.
 
 | Spec action | Code site (as-built) | Invariant pinned |
 |---|---|---|
 | `Enter` / `IrqEnter` / `DieCheck` / `StopLeg` / `Park` (the first two legs; the park as one step) | `arch/arm64/vectors.S` `.Lel0_return`, which the `0x400` sync slot and, since #964, the `0x480` IRQ slot both branch to: `bl el0_return_die_check`, `bl el0_return_stop_check`, `bl notes_deliver_at_el0_return`; `userland_enter_held`: the die-check, `el0_birth_park`, `notes_deliver_at_el0_return` | `MeetsQueue`: the stop leg runs before the notes leg, so a note posted during a stop is met as the stop ends. `BUGGY_NOTES_FIRST` = the order before the vote (the S1 sabotage's shape). |
-| `NotesLeg` (`"plain"` / `"caught"` / `"term"` / `"susp"`) | `kernel/notes.c::notes_deliver_tail`: the discard loop (`if (++*passes < NOTE_QUEUE_DEPTH) goto again; return false;`), a frame build (returns false), a terminating default (`exits`), the stop arm (`notes_stop_dequeue_locked` -> `proc_job_stop_self`, returns true, as does the orphan rule's discard) | -- |
+| `NotesLeg` (`"plain"` / `"caught"` / `"term"` / `"susp"`) | `kernel/notes.c::notes_deliver_tail`: the discard loop (`if (++*passes < NOTE_QUEUE_DEPTH) goto again; return false;`), a frame build (returns false, or true where a one-shot's row lets a stop out), a terminating default (`exits`), the stop arm ahead of them all (`notes_stop_take_locked` -> `proc_job_stop_self`, returns true, as does the orphan rule's discard) | `StopsBeforeHandler`. `BUGGY_STOP_IN_LINE` = the stop arm behind the handler's, as it was. |
 | `Repass` + `Proceed` at `leg = "repass"` (the die-check, the stop leg, then `++passes`) | `kernel/notes.c::notes_deliver_at_el0_return`: `while (notes_deliver_tail(ctx, &passes)) { el0_return_die_check(); el0_return_stop_check(ctx); if (++passes >= NOTE_QUEUE_DEPTH) break; }` | `NoEretUnderOwnStop`. `BUGGY_NO_REPASS` = the stop arm returns false (the S3 sabotage's shape); `BUGGY_BUDGET_FIRST` = the budget break before the die-check and the stop leg. |
 | `Spend` (one budget for the passes and the discards) | `notes_deliver_tail`'s `*passes` and the loop's `++passes` | `TailEnds`: a flood cannot hold the masked tail. `BUGGY_NO_BUDGET` = neither counts. |
 | `Post` / `DebugStop` / `DebugResume` / `JobStop` / `JobCont` / `Kill` / `Release` | `notes_post`; `proc_debug_stop_deliver` / `proc_debug_resume`; the job stop and continue (`proc_job_stop_self`, `proc_job_cont_proc`); `proc_group_terminate`; `proc_birth_hold_release_locked` | -- |
@@ -3219,7 +3351,9 @@ the same tail. `BUGGY_IRQ_NO_NOTES` is the IRQ tail as it was, ending at the
 stop leg (`seam-el0-irq-tail-no-notes`, closed).
 
 Abstracted, said so the green reads no larger: the park (`debug_stop.tla`'s);
-which thread of a Proc takes a caught note (`caught_target.tla`'s); a note
+the masks, but for one choice they decide: ahead of a handler, whether a stop
+beside a terminating note is taken or left (both are possible here, and
+`pty_stop_left.tla` has the masks); which thread of a Proc takes a caught note (`caught_target.tla`'s); a note
 posted in the masked window between the notes leg's last decision and the eret,
 which waits for the next checkpoint (a tick away at most, now that the IRQ tail
 meets the queue); notes left for a self-managing Proc's
@@ -3229,7 +3363,7 @@ sigtab is the kernel tests' and round 1's W3). The kernel test
 death-step and caught-step legs hold the code to the model.
 
 Pre-commit gate: `specs/check-tail-order.sh` (the 2 clean cfgs at their pinned
-counts, the 6 buggy cfgs violating their named properties), on any change to
+counts, the 7 buggy cfgs violating their named properties), on any change to
 the tails' leg order (`.Lel0_return`, either vector slot that enters it,
 `userland_enter_held`), to
 `notes_deliver_at_el0_return`'s loop, to what `notes_deliver_tail` returns or
