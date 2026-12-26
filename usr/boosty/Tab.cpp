@@ -290,7 +290,7 @@ void Tab::processIsSilent()
     if (WKPageStandsInTheWay(page()))
         beginAgain();
     else if (doesNotAnswer())
-        m_client.tell(*this, "This page does not answer. Ctrl+R ends it and loads it again."_s, Client::Until::PageAnswers);
+        m_client.tell(*this, "This page does not answer. Ctrl+R ends it and loads it again."_s, TabClient::Until::PageAnswers);
     else
         changed();
 }
