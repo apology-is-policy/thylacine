@@ -334,6 +334,34 @@ void test_image_exec_discriminates_key(void) {
     TEST_EXPECT_EQ(live2, 0, "cleaned");
 }
 
+// What the runner does after each test: an image that is still held leaves the cache with its
+// holder's reference whole, and an idle one stays.
+void test_image_a_left_image_leaves_the_cache(void) {
+    image_cache_evict_idle_for_test();
+    int live0 = image_cache_live_count_for_test();
+    struct Burrow *idle = image_lookup_or_create(mk_spoor(0x2100, 1), 0, PAGE_SIZE, /*exec=*/true,
+                                                 BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    if (idle) burrow_unref(idle);
+    struct Burrow *held = image_lookup_or_create(mk_spoor(0x2200, 1), 0, PAGE_SIZE, /*exec=*/true,
+                                                 BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    int  both  = image_cache_live_count_for_test();
+    u32  took  = image_cache_test_release();
+    int  after = image_cache_live_count_for_test();
+    int  refs  = held ? burrow_handle_count(held) : -1;
+    u32  again = image_cache_test_release();
+    if (held) burrow_unref(held);
+    int  ev    = image_cache_evict_idle_for_test();
+
+    TEST_EXPECT_EQ(live0, 0, "cache empty at start");
+    TEST_ASSERT(idle != NULL && held != NULL, "two images");
+    TEST_EXPECT_EQ(both, 2, "both are cached");
+    TEST_EXPECT_EQ(took, 1u, "the held one is taken out");
+    TEST_EXPECT_EQ(after, 1, "the idle one stays");
+    TEST_EXPECT_EQ(refs, 1, "its holder's reference is left");
+    TEST_EXPECT_EQ(again, 0u, "nothing is left then");
+    TEST_EXPECT_EQ(ev, 1, "the idle one was still there");
+}
+
 void test_image_eviction_bounds_cache(void) {
     image_cache_evict_idle_for_test();
     TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "empty start");

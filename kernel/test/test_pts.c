@@ -903,12 +903,14 @@ static void pts_test_interaction_ownership(void) {
 
     struct Rendez rendez; rendez_init(&rendez);
     struct poll_waiter waiter; poll_waiter_init(&waiter, &rendez);
-    TEST_EXPECT_EQ(pti_test_poll(observer, watch, &waiter), 0, "HI1 register then observe");
+    int seen = pti_test_poll(observer, watch, &waiter);
     // A redundant SET_FG is still a handover barrier. This bypasses every
     // shell/host notification, the counterexample that required the kernel seam.
-    TEST_EXPECT_EQ(pts_tty_set_fg(subject, cn, 901, subject->pgid), 0, "HI1 direct redundant SET_FG");
+    s64  set   = pts_tty_set_fg(subject, cn, 901, subject->pgid);
     bool woken = waiter.ready;
     poll_waiter_list_unregister(&waiter);
+    TEST_EXPECT_EQ(seen, 0, "HI1 register then observe");
+    TEST_EXPECT_EQ(set, 0, "HI1 direct redundant SET_FG");
     TEST_ASSERT(woken, "HI1 direct SET_FG wakes observer");
     TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_CHECK, &c), -T_E_AGAIN, "HI1 stale admission after direct SET_FG");
     TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_ACK, &c), -T_E_AGAIN, "HI1 delayed ACK refused");
