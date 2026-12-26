@@ -3028,8 +3028,8 @@ void test_cons_kernel_writer_bracket(void) {
 // Sabotage S1 (per-byte pushes in cons_diag_line_emit) -> (b) fails on the
 // count, (a)/(c) still pass -- the discriminator is the boundary leg.
 
-static u32 tud_build(struct cons_diag_line *l) {
-    cons_diag_line_init(l);
+static u32 tud_build(struct cons_diag_line *l, u8 *buf, u32 cap) {
+    cons_diag_line_init(l, buf, cap);
     cons_diag_line_puts(l, "diag-unit pid=");
     cons_diag_line_putdec(l, 4242u);
     cons_diag_line_puts(l, " addr=");
@@ -3055,8 +3055,9 @@ void test_cons_tx_unit_diag_line_atomic(void) {
     TEST_ASSERT(cap <= sizeof(g_tu_filler), "filler must cover the ring -- grow g_tu_filler");
     for (u32 i = 0; i < sizeof(g_tu_filler); i++) g_tu_filler[i] = (u8)' ';
 
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    u32 built = tud_build(&l);
+    u32 built = tud_build(&l, bytes, sizeof(bytes));
     TEST_EXPECT_EQ(built, wl, "the staged line has the expected length");
     TEST_ASSERT(tud_bytes_eq(l.buf, want, wl), "the staged line is byte-exact (ONLCR applied)");
 
@@ -3076,7 +3077,7 @@ void test_cons_tx_unit_diag_line_atomic(void) {
     // exactly (no park), then emit.
     long b_fill   = cons_output_write(g_tu_filler, (long)(cap - (wl - 1u)));
     u32  b_before = cons_test_tx_ring_count();
-    tud_build(&l);
+    tud_build(&l, bytes, sizeof(bytes));
     cons_diag_line_emit(&l);
     u32  b_after = cons_test_tx_ring_count();
     u32  b_drop  = cons_test_tx_dropped();
@@ -3087,7 +3088,7 @@ void test_cons_tx_unit_diag_line_atomic(void) {
 
     // (c) room = wl exactly: lands whole; the tail of the ring is the line.
     long c_fill = cons_output_write(g_tu_filler, (long)(cap - wl));
-    tud_build(&l);
+    tud_build(&l, bytes, sizeof(bytes));
     cons_diag_line_emit(&l);
     u32  c_after = cons_test_tx_ring_count();
     u32  c_got   = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
@@ -3111,6 +3112,48 @@ void test_cons_tx_unit_diag_line_atomic(void) {
     TEST_ASSERT(c_tail, "(c) the line is the contiguous tail of the ring");
     TEST_EXPECT_EQ(c_drop, d0 + wl, "(c) no further drop");
     TEST_EXPECT_EQ(end_cnt, 0u, "filler discarded -- nothing reached the console");
+}
+
+// ---------------------------------------------------------------------------
+// cons.diag_line_small_buffer -- a line stays in the buffer its caller gave
+// ---------------------------------------------------------------------------
+//
+// Buffers of 0 to 20 bytes with a guard behind each. A text that does not fit is cut
+// and still ends as a line; one with no room for a byte beside the line end is nothing.
+void test_cons_diag_line_small_buffer(void) {
+    const u32 cap = cons_test_tx_ring_capacity();
+    TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
+    u32 bad_guard = 0, bad_len = 0, bad_end = 0, bad_text = 0, bad_landed = 0;
+    uart_test_tx_stall(true);
+    for (u32 size = 0; size <= 20u; size++) {
+        // 12 bytes and the line end: fits from 14 on. In the second round the text's own line end is what is cut.
+        for (u32 round = 0; round < 2u; round++) {
+            u8 bytes[24];
+            for (u32 i = 0; i < sizeof(bytes); i++) bytes[i] = 0xa5u;
+            const char *text = round == 0 ? "abcdefghijkl\n" : "abcdefghijkl\nm\n";
+            const u32   full = round == 0 ? 14u : 17u;
+            struct cons_diag_line l;
+            cons_test_tx_ring_free(cap, true);
+            cons_diag_line_init(&l, bytes, size);
+            cons_diag_line_puts(&l, text);
+            bool landed = cons_diag_line_emit(&l);
+            u32  got    = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
+            for (u32 i = size; i < sizeof(bytes); i++) if (bytes[i] != 0xa5u) bad_guard++;
+            if (!landed) bad_landed++;
+            if (got > size || got > full || (size > 2u && got < 3u)) bad_len++;
+            if (size >= full + 2u && got != full) bad_len++;
+            if (got != 0u && (g_tu_peek[got - 1u] != (u8)'\n' || g_tu_peek[got - 2u] != (u8)'\r')) bad_end++;
+            for (u32 i = 0; i < got && i < 12u && i + 2u < got; i++)
+                if (g_tu_peek[i] != (u8)('a' + (char)i)) bad_text++;
+        }
+    }
+    cons_test_tx_ring_free(cap, true);
+    uart_test_tx_stall(false);
+    TEST_EXPECT_EQ(bad_guard, 0u, "no byte behind the buffer is written");
+    TEST_EXPECT_EQ(bad_landed, 0u, "each line has room in the empty ring");
+    TEST_EXPECT_EQ(bad_len, 0u, "a line is no longer than its buffer, and whole where there is room");
+    TEST_EXPECT_EQ(bad_end, 0u, "a cut line still ends as a line");
+    TEST_EXPECT_EQ(bad_text, 0u, "what is there is the text from its start");
 }
 
 // ---------------------------------------------------------------------------
@@ -3217,8 +3260,9 @@ static void tus_fill_unit(u8 *u, u8 tag, u32 seq, u8 pad) {
 
 static void tus_diag_thread(void) {
     for (u32 s = 0; s < TUS_UNITS; s++) {
+        u8 bytes[CONS_DIAG_LINE_MAX];
         struct cons_diag_line l;
-        cons_diag_line_init(&l);
+        cons_diag_line_init(&l, bytes, sizeof(bytes));
         char seq[5] = { (char)('0' + (s / 1000u) % 10u), (char)('0' + (s / 100u) % 10u),
                         (char)('0' + (s / 10u) % 10u),   (char)('0' + s % 10u), 0 };
         cons_diag_line_puts(&l, "D");
@@ -3733,6 +3777,406 @@ void test_cons_episode_freezes_nonattached_writer(void) {
     cons_test_echo_capture(false);
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "writer freeze dance");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+}
+
+// =============================================================================
+// Vote 235: a log line does not wait for the episode, it is KEPT and written after
+// the END -- in order, before anything a frozen writer says, and never in parts.
+// =============================================================================
+//
+// The lines are written by a kthread: a log line that wrongly waited would park the
+// test itself. The capture is the serial line; the test's lines hold no CR, and the
+// default modes add none.
+
+#define EPL_TEXT_MAX 9216u
+static u8            g_epl_text[EPL_TEXT_MAX];
+static u8            g_epl_seen[1024];
+static long          g_epl_len[3];
+static volatile long g_epl_ret[3];
+static volatile int  g_epl_done;
+static volatile bool g_epl_exited;
+
+// Up to three lines, one behind the other in g_epl_text.
+static void epl_writer_entry(void) {
+    const u8 *from = g_epl_text;
+    for (int i = 0; i < 3 && g_epl_len[i] > 0; i++) {
+        g_epl_ret[i] = cons_log_write(from, g_epl_len[i]);
+        from += g_epl_len[i];
+        g_epl_done = i + 1;
+    }
+    test_kthread_park_terminal(&g_epl_exited);
+}
+
+static struct Thread *epl_start(long a, long b, long c) {
+    g_epl_len[0] = a; g_epl_len[1] = b; g_epl_len[2] = c;
+    g_epl_ret[0] = g_epl_ret[1] = g_epl_ret[2] = -1;
+    g_epl_done = 0;
+    g_epl_exited = false;
+    struct Thread *w = test_kthread_create(epl_writer_entry);
+    if (w) ready(w);
+    return w;
+}
+
+// A text whose bytes tell where they stand, a line end every `line`.
+static void epl_fill(u32 n, u32 line) {
+    for (u32 i = 0; i < n && i < EPL_TEXT_MAX; i++)
+        g_epl_text[i] = (i % line == line - 1u) ? (u8)'\n' : (u8)('a' + (i / 7u + i) % 26u);
+}
+
+// The capture holds exactly the first `n` bytes of the text, behind `skip` others.
+static bool epl_seen(u32 skip, u32 n) {
+    if (cons_test_echo_captured(g_epl_seen, sizeof g_epl_seen) != skip + n) return false;
+    for (u32 i = 0; i < n; i++)
+        if (g_epl_seen[skip + i] != g_epl_text[i]) return false;
+    return true;
+}
+
+static void epl_open_once(void) {
+    cons_test_set_window_hook(NULL);
+    cons_test_sak_dispatch();
+}
+
+// One more line, from a thread of its own: a line that wrongly waits would otherwise park
+// the thread that runs the tests.
+static const char   *g_epl_more;
+static volatile long g_epl_more_ret;
+static volatile bool g_epl_more_exited;
+
+static void epl_more_entry(void) {
+    long n = 0;
+    while (g_epl_more[n] != '\0') n++;
+    g_epl_more_ret = cons_log_write(g_epl_more, n);
+    test_kthread_park_terminal(&g_epl_more_exited);
+}
+
+static struct Thread *epl_more(const char *line) {
+    g_epl_more = line;
+    g_epl_more_ret = -1;
+    g_epl_more_exited = false;
+    struct Thread *t = test_kthread_create(epl_more_entry);
+    if (t) ready(t);
+    return t;
+}
+
+// The episode is over. Behind a failure nothing stays kept and every waiter asks once more,
+// so a lost wake is this test's red and leaves no thread for the next one.
+static void epl_let_go(const char *err) {
+    cons_test_set_window_hook(NULL);
+    cons_test_held_hold(false);
+    (void)cons_episode_end();
+    if (err) {
+        cons_test_reset();
+        cons_test_episode_wake_all();
+    }
+}
+
+void test_cons_episode_keeps_log_lines(void) {
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+    epl_fill(20u, 10u);
+    g_epw_ran = 0; g_epw_ret = -1; g_epw_exited = false;
+
+    const char *err = NULL;
+    struct Thread *behind = NULL, *more = NULL;
+    cons_test_sak_dispatch();
+    if (!cons_episode_active()) err = "episode open";
+    cons_test_echo_capture(true);
+    cons_test_held_hold(true);
+    struct Thread *w = epl_start(10, 10, 0);
+    if (!w) err = "thread_create(writer)";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_done == 2);
+        if (g_epl_done != 2)                          err = "a log line does not wait for the END";
+        else if (g_epl_ret[0] != 10 || g_epl_ret[1] != 10) err = "it is taken whole";
+        else if (cons_test_held() != 20u)             err = "both lines are kept";
+        else if (cons_test_episode_parked() != 0u)    err = "nobody is parked";
+        else if (!epl_seen(0u, 0u))                   err = "nothing is written while the panel is open";
+    }
+    if (!err) {
+        proc_mark_console_attached(kproc());
+        long got = devcons.write(NULL, "\n", 1, 0);
+        proc_revoke_console_attached(kproc());
+        if (got != 1L || !epl_seen(1u, 0u)) err = "the attached Proc writes, and only what it says";
+    }
+    if (!err) {
+        behind = test_kthread_create(epw_writer_entry);
+        if (!behind) err = "thread_create(behind)";
+    }
+    if (!err) {
+        ready(behind);
+        TEST_YIELD_UNTIL_SOFT(cons_test_episode_parked() == 1u);
+        if (cons_test_episode_parked() != 1u) err = "a write through a descriptor waits as before";
+    }
+    if (!err && proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) != 0) err = "END accepted";
+    if (!err) {
+        // Woken by the END, it finds the kept lines and waits on.
+        TEST_YIELD_UNTIL_SOFT(sched_runnable_count() == 0u);
+        if (g_epw_ran != 1 || cons_test_episode_parked() != 1u) err = "a frozen writer waits for the kept lines too";
+        else if (!epl_seen(1u, 0u))                             err = "and says nothing before them";
+    }
+    if (!err) {
+        // The panel is closed and the lines are not out yet: who comes now waits for them,
+        // a log line too, or a stream of lines would keep the writers behind them for ever.
+        more = epl_more("!\n");
+        if (!more) err = "thread_create(more)";
+    }
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(cons_test_episode_parked() == 2u);
+        if (cons_test_episode_parked() != 2u || cons_test_held() != 20u) err = "a line that comes then waits for them";
+        else if (!epl_seen(1u, 0u))                                      err = "and does not overtake them";
+    }
+    cons_test_held_hold(false);
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epw_ran == 2 && g_epl_more_ret != -1L);
+        u32 all = cons_test_echo_captured(g_epl_seen, sizeof g_epl_seen);
+        const u8 *last = &g_epl_seen[21];             // the two that waited, in either order
+        if (g_epw_ran != 2 || g_epw_ret != 1L)        err = "the writer behind them comes through";
+        else if (g_epl_more_ret != 2L)                err = "and so does the line";
+        else if (cons_test_held() != 0u)              err = "nothing is kept any more";
+        else if (all != 24u)                          err = "every byte is written once";
+        else if (last[2] != (u8)'\n' || !((last[0] == (u8)'!' && last[1] == (u8)'\n') ||
+                                          (last[0] == (u8)'\n' && last[1] == (u8)'!')))
+                                                      err = "who waited comes after them, uncut";
+        else for (u32 i = 0; i < 20u && !err; i++)
+            if (g_epl_seen[1u + i] != g_epl_text[i])  err = "the lines come in their order, before the writer behind them";
+    }
+    epl_let_go(err);
+    bool joined = !w || test_kthread_join_free(w, &g_epl_exited);
+    joined = (!behind || test_kthread_join_free(behind, &g_epw_exited)) && joined;
+    joined = (!more || test_kthread_join_free(more, &g_epl_more_exited)) && joined;
+    if (!joined) return;
+    cons_test_echo_capture(false);
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "the kept lines");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+}
+
+// 8 KiB are kept. A line that does not fit waits as a write does, and no part of it is
+// taken; a shorter one of somebody else still finds its room.
+void test_cons_episode_log_line_waits_for_room(void) {
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+    epl_fill(4096u + 4094u + 5u, 64u);
+
+    const char *err = NULL;
+    cons_test_sak_dispatch();
+    if (!cons_episode_active()) err = "episode open";
+    cons_test_echo_capture(true);
+    struct Thread *w = epl_start(4096, 4094, 5), *more = NULL;
+    if (!w) err = "thread_create(writer)";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(cons_test_episode_parked() == 1u);
+        if (g_epl_done != 2 || cons_test_episode_parked() != 1u) err = "the line without room waits";
+        else if (cons_test_held() != 8190u)                      err = "no part of it is kept";
+    }
+    if (!err) {
+        more = epl_more("\n\n");
+        if (!more) err = "thread_create(more)";
+    }
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_more_ret == 2L);
+        if (g_epl_more_ret != 2L || cons_test_held() != 8192u)   err = "a line that fits is kept, to the last byte";
+    }
+    if (!err && proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) != 0) err = "END accepted";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_done == 3);
+        if (g_epl_done != 3 || g_epl_ret[2] != 5) err = "the line that waited is written after the END";
+        else if (cons_test_held() != 0u)          err = "nothing is kept any more";
+    }
+    epl_let_go(err);
+    bool joined = !w || test_kthread_join_free(w, &g_epl_exited);
+    joined = (!more || test_kthread_join_free(more, &g_epl_more_exited)) && joined;
+    if (!joined) return;
+    cons_test_echo_capture(false);
+
+    // A reset forgets what is kept, and the ring starts anew.
+    if (!err) {
+        cons_test_sak_dispatch();
+        more = epl_more("\n");
+        if (!more) err = "thread_create(more, again)";
+        else TEST_YIELD_UNTIL_SOFT(g_epl_more_ret == 1L);
+        if (!err && (g_epl_more_ret != 1L || cons_test_held() != 1u)) err = "the second episode keeps a line";
+        cons_test_reset();
+        if (!err && cons_test_held() != 0u) err = "a reset forgets it";
+        epl_let_go(err);
+        if (more && !test_kthread_join_free(more, &g_epl_more_exited)) return;
+    }
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "a full store");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+}
+
+// An episode that opens between two chunks of a write ends a descriptor's write short, as
+// before; a log line's caller looks at no count, so its rest is kept.
+void test_cons_episode_cuts_no_log_line(void) {
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+    epl_fill(600u, 600u);
+
+    const char *err = NULL;
+    cons_test_echo_capture(true);
+    cons_test_set_window_hook(epl_open_once);
+    long cut = cons_output_write(g_epl_text, 600);
+    if (!cons_episode_active())          err = "the episode opened inside the write";
+    else if (cut != 512 || !epl_seen(0u, 512u)) err = "a descriptor's write ends short at the chunk";
+    else if (cons_test_held() != 0u)     err = "and nothing of it is kept";
+    (void)cons_episode_end();
+
+    cons_test_echo_capture(true);
+    cons_test_set_window_hook(epl_open_once);
+    struct Thread *w = epl_start(600, 0, 0);
+    if (!w) err = "thread_create(writer)";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_done == 1);
+        if (!cons_episode_active())                         err = "the episode opened inside the log write";
+        else if (g_epl_done != 1 || g_epl_ret[0] != 600)    err = "the log write counts whole";
+        else if (!epl_seen(0u, 512u))                       err = "its first chunk is written";
+        else if (cons_test_held() != 88u)                   err = "its rest is kept";
+    }
+    if (!err && proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) != 0) err = "END accepted";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(cons_test_held() == 0u);
+        if (!epl_seen(0u, 600u)) err = "the rest follows, and the line is whole";
+    }
+    epl_let_go(err);
+    if (w && !test_kthread_join_free(w, &g_epl_exited)) return;
+    cons_test_echo_capture(false);
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "a cut log line");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+}
+
+// The next episode opens while the kept lines are written: the rest stays kept, and
+// follows after that one.
+void test_cons_episode_keeps_a_cut_flush(void) {
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+    epl_fill(700u, 100u);
+
+    const char *err = NULL;
+    cons_test_sak_dispatch();
+    cons_test_echo_capture(true);
+    struct Thread *w = epl_start(700, 0, 0);
+    if (!w) err = "thread_create(writer)";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_done == 1);
+        if (cons_test_held() != 700u) err = "the lines are kept";
+    }
+    cons_test_set_window_hook(epl_open_once);
+    if (!err && proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) != 0) err = "END accepted";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(cons_episode_active() && sched_runnable_count() == 0u);
+        if (!cons_episode_active())          err = "the second episode opened inside the flush";
+        else if (cons_test_held() != 200u)   err = "what was not written stays kept";
+        else if (!epl_seen(0u, 500u))        err = "the chunk ended after a whole line";
+        else if (cons_test_tx_role_held())   err = "and nobody holds the writer role";
+    }
+    cons_test_set_window_hook(NULL);
+    if (!err && proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) != 0) err = "END 2 accepted";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(cons_test_held() == 0u);
+        if (!epl_seen(0u, 700u)) err = "the rest follows, every byte once";
+    }
+    epl_let_go(err);
+    if (w && !test_kthread_join_free(w, &g_epl_exited)) return;
+    cons_test_echo_capture(false);
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "a cut flush");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+}
+
+// Nobody takes from the serial line when the kept lines are written: the first chunk that
+// waits in vain ends it, and the rest is dropped, as a writer's is (#67). Else each chunk
+// would hold up the console for the deadline again, and every writer behind them.
+static volatile u32 g_epl_chunks;
+static void epl_count_chunk(void) { g_epl_chunks++; }
+
+void test_cons_episode_kept_lines_at_a_dead_line(void) {
+    const u32 cap = cons_test_tx_ring_capacity(), tio = cons_test_termios();
+    TEST_ASSERT(cons_test_tx_armed() && !cons_test_serial_silent(), "the serial line is the sink");
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+    epl_fill(8190u, 2u);                             // cooked, more than the line's ring holds
+
+    const char *err = NULL;
+    cons_test_sak_dispatch();
+    struct Thread *w = epl_start(8190, 0, 0), *more = NULL;
+    if (!w) err = "thread_create(writer)";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_done == 1);
+        if (cons_test_held() != 8190u) err = "the lines are kept";
+    }
+    cons_test_held_hold(true);
+    if (!err && proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) != 0) err = "END accepted";
+    cons_test_set_termios(CONS_ONLCR);
+    cons_test_tx_ring_free(cap, true);
+    uart_test_tx_stall(true);
+    g_epl_chunks = 0;
+    cons_test_set_window_hook(epl_count_chunk);
+    cons_test_held_hold(false);
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(cons_test_held() == 0u && !cons_test_tx_role_held());
+        if (cons_test_held() != 0u)               err = "what the line does not take is dropped";
+        // 170 lines of three cooked bytes fill a chunk of 512.
+        else if (g_epl_chunks != cap / 510u + 1u) err = "at the first chunk that waits in vain";
+    }
+    cons_test_set_window_hook(NULL);
+    cons_test_tx_ring_free(cap, true);
+    uart_test_tx_stall(false);
+    cons_test_set_termios(tio);
+    if (!err) {
+        more = epl_more("\r");
+        if (!more) err = "thread_create(more)";
+    }
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_more_exited);
+        if (g_epl_more_ret != 1L) err = "a later line is written";
+    }
+    epl_let_go(err);
+    if (w && !test_kthread_join_free(w, &g_epl_exited)) return;
+    if (more && !test_kthread_join_free(more, &g_epl_more_exited)) return;
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "a dead line");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+}
+
+// The Proc that carries a shutdown through speaks to the person at the console: its line
+// waits for the END, so nobody takes it for said.
+void test_cons_episode_keeper_line_waits(void) {
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+    epl_fill(10u, 10u);
+
+    const char *err = NULL;
+    cons_test_sak_dispatch();
+    cons_test_echo_capture(true);
+    __atomic_fetch_or(&kproc()->proc_flags, PROC_FLAG_POWER_KEEPER, __ATOMIC_RELAXED);
+    struct Thread *w = epl_start(10, 0, 0);
+    if (!w) err = "thread_create(writer)";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(cons_test_episode_parked() == 1u);
+        if (cons_test_episode_parked() != 1u || g_epl_done != 0) err = "the keeper's line waits";
+        else if (cons_test_held() != 0u)                         err = "and is not kept";
+    }
+    if (!err && proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) != 0) err = "END accepted";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_done == 1);
+        if (g_epl_ret[0] != 10 || !epl_seen(0u, 10u)) err = "it is written after the END";
+    }
+    epl_let_go(err);
+    bool joined = !w || test_kthread_join_free(w, &g_epl_exited);
+    __atomic_fetch_and(&kproc()->proc_flags, ~PROC_FLAG_POWER_KEEPER, __ATOMIC_RELAXED);
+    if (!joined) return;
+    cons_test_echo_capture(false);
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "the keeper's line");
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
 }
 
@@ -5267,8 +5711,9 @@ void test_cons_congested_write_whole_in_drain(void) {
     g_cdw_ret = -999;
     g_cdw_exited = false;
 
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "q\n");
 
     uart_test_tx_stall(true);

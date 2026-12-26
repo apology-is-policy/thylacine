@@ -36,9 +36,9 @@ answer AF_UNIX without a name, a listener's name EOPNOTSUPP; sendmsg(2) and recv
 work on every connection. After connect(2) to a file of a 9P service ("/srv/corvus/ctl")
 the number is that file's, and send(2) says ENOTSOCK: write(2) is its call.
 
-Two seams. close(2) of a listener does not take its name back, as before. And the look at
-the number and the MOVE are two calls: a close(2) and an open(2) of other threads that both
-fall between them are overwritten. That wants a MOVE that compares, which the kernel lacks.
+A seam: close(2) of a listener does not take its name back, as before. The number is another
+thread's to close and open meanwhile, so the MOVE names the file that it goes over
+(POUCH_HANDLE_EXPECT), and the kernel compares as it puts the new one there.
 A handler that leaves connect(2) by siglongjmp leaves the service's root open.
 
 Witnesses: tools/test-pouch-unix.py, tools/test-pouch-pair.py, and pouch-hello-sockets in
@@ -47,7 +47,7 @@ the guest.
 diff -ruN a/src/internal/_pouch_descriptor.h b/src/internal/_pouch_descriptor.h
 --- a/src/internal/_pouch_descriptor.h
 +++ b/src/internal/_pouch_descriptor.h
-@@ -1,14 +1,14 @@
+@@ -1,14 +1,15 @@
 -/* Native descriptor operations only. Tagged sockets have another owner. */
 +/* Native descriptor operations. */
  #ifndef _POUCH_DESCRIPTOR_H
@@ -61,10 +61,11 @@ diff -ruN a/src/internal/_pouch_descriptor.h b/src/internal/_pouch_descriptor.h
  #define POUCH_HANDLE_CLOSE_ON_EXEC   1
  #define POUCH_HANDLE_DUP_LOWEST      2
 +#define POUCH_HANDLE_MOVE            4   /* _dup_to: `old` is no number any more */
++#define POUCH_HANDLE_EXPECT          8   /* _dup_to: only onto the file named, else ESTALE */
  #define POUCH_HANDLE_OMODE_SHIFT     8
  #define POUCH_HANDLE_OMODE_MASK      (3L << POUCH_HANDLE_OMODE_SHIFT)
  #define POUCH_HANDLE_NONBLOCK        0x400L
-@@ -16,10 +16,7 @@
+@@ -16,10 +17,7 @@
  
  static inline int pouch_descriptor_check(int fd)
  {
@@ -76,7 +77,7 @@ diff -ruN a/src/internal/_pouch_descriptor.h b/src/internal/_pouch_descriptor.h
  }
  
  /* These metadata/dup contracts exclude EPERM, so legacy unknown-call -1
-@@ -31,8 +28,7 @@
+@@ -31,8 +29,7 @@
  
  /* O_CLOEXEC is the native descriptor flag, set after the descriptor exists:
   * a peer thread's spawn in between sees it unflagged, which Linux's single
@@ -777,7 +778,7 @@ diff -ruN a/src/network/_pouch_socket.c b/src/network/_pouch_socket.c
 diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 --- a/src/network/_pouch_unix.c
 +++ b/src/network/_pouch_unix.c
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,258 @@
 +/* pouch -- AF_UNIX by name (_pouch_unix.h).
 + *
 + * Every step makes its object on a number of its own and MOVEs it onto the socket's, in
@@ -787,7 +788,6 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 +#include <errno.h>
 +#include <pthread.h>
 +#include <string.h>
-+#include <sys/stat.h>
 +#include <sys/un.h>
 +#include "syscall.h"
 +#include "_pouch_descriptor.h"
@@ -811,32 +811,30 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 +	return -1;
 +}
 +
-+/* Is fd the socket that *was was read from? While this call waited another thread may have
-+ * closed it, and the number is somebody's file now; or it was bound or connected there.
-+ * An object that is nothing yet stays that for good, so the same one is still fresh. */
-+static int is_still(int fd, const struct pouch_pair *was, int bound, int joined)
++/* What is wrong with fd, which is not the socket that it was: while this call waited another
++ * thread closed it, and the number may be somebody's file now; or it bound or connected it. */
++static long gone(int fd, int bound, int joined)
 +{
 +	struct pouch_pair now;
-+	struct stat st;
-+	if (fstat(fd, &st) < 0) return 0;
-+	if (st.st_dev == was->dev && st.st_ino == was->ino) return 1;
-+	if (still_fresh(fd, &now, bound, joined) == 0 || errno == ENOTSOCK) errno = EBADF;
-+	return 0;
++	if (still_fresh(fd, &now, bound, joined) == 0 || errno == ENOTSOCK) return -EBADF;
++	return -errno;
 +}
 +
-+/* `from`, whose number goes, becomes `fd` with fd's flags as they are now: if that is the
-+ * socket it was, which is asked last. The kernel has no MOVE that compares, so what another
-+ * thread does to fd between these calls is not seen. */
++/* `from`, whose number goes, becomes `fd` with fd's flags as they were a step ago: if that is
++ * the socket that *was was read from, which the kernel compares as it puts `from` there. An
++ * object that is nothing yet stays that for good, so the same one is still fresh. */
 +static int become(int from, int fd, const struct pouch_pair *was, int bound, int joined)
 +{
 +	long flags = pouch_descriptor_result(__syscall(SYS_thyla_handle_flags_get, fd));
 +	long r = flags;
++	if (from == fd) r = -EBADF;   /* free when `from` was made, and nobody's again below */
 +	if (r >= 0 && flags & POUCH_HANDLE_NONBLOCK)
 +		r = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, from, 1));
-+	if (r >= 0 && !is_still(fd, was, bound, joined)) r = -errno;
 +	if (r >= 0)
 +		r = pouch_descriptor_result(__syscall(SYS_thyla_handle_dup_to, from, fd,
-+			POUCH_HANDLE_MOVE | (flags & POUCH_HANDLE_CLOSE_ON_EXEC)));
++			POUCH_HANDLE_MOVE | POUCH_HANDLE_EXPECT | (flags & POUCH_HANDLE_CLOSE_ON_EXEC),
++			(long)was->dev, (long)was->ino));
++	if (r == -ESTALE) r = gone(fd, bound, joined);
 +	if (r < 0) {
 +		__syscall(SYS_close, from);
 +		return (int)__syscall_ret(r);

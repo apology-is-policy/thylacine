@@ -1588,8 +1588,9 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
         client_unregister(c, tag, &rpc);
         p9_session_flush_owner_waits(&c->session, (u16)tag, false);
         client_abandon_forgets_locked(c, (u16)tag);
+        u8 bytes[CONS_DIAG_LINE_MAX];
         struct cons_diag_line dl;
-        cons_diag_line_init(&dl);
+        cons_diag_line_init(&dl, bytes, sizeof(bytes));
         cons_diag_line_puts(&dl, "9p: op abandoned (tag ");
         cons_diag_line_putdec(&dl, (u64)tag);
         cons_diag_line_puts(&dl, ", death, in its flush wait)\n");
@@ -1649,8 +1650,9 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
             }
         }
         {
+            u8 bytes[CONS_DIAG_LINE_MAX];
             struct cons_diag_line dl;
-            cons_diag_line_init(&dl);
+            cons_diag_line_init(&dl, bytes, sizeof(bytes));
             cons_diag_line_puts(&dl, "9p: op abandoned (tag ");
             cons_diag_line_putdec(&dl, (u64)tag);
             cons_diag_line_puts(&dl, ", death");

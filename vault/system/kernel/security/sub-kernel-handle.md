@@ -13,7 +13,7 @@ locks: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 18", "specs/handles.tla", "specs/handle_slots.tla"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## A take's sync across the table (B-3h3, 2026-11-02)
 
@@ -200,6 +200,27 @@ slots name the object, and at none does neither.
   reserved one), less EACCES; a refusal leaves both numbers as they were.
 
 Witness: `handles.move`.
+
+## Replacing only what is meant (operator vote 234)
+
+`SYS_HANDLE_EXPECT` on HANDLE_DUP_TO's exact form, with or without `SYS_HANDLE_MOVE`, names the file
+that the caller expects at the target: the `devno` and `qid_path` that SYS_FSTAT told
+(`handle_replace_expected`, `struct file_ident`). `slot_is_file_locked` compares them with the Spoor in
+the target slot in the same hold of the table lock that replaces it. Before, a caller could only look
+(`fstat`) and then move, and a peer thread that closed the number in between had its next file closed instead.
+
+- A target that is free, reserved, in a block that was never made, no Spoor, or another file is -T_E_STALE. The
+  source is looked at first (EBADF), and a refusal changes nothing, makes no block and takes no reference.
+- What is compared is what SYS_FSTAT tells, and that marks the console's path (`CONS_STAT_QID_FLAG`): the look adds
+  the mark for a Spoor that `spoor_is_console` knows by its Dev, never by a server's bit. A /srv listener, whose
+  stat SYS_FSTAT makes up without a Spoor, is no file here and always -T_E_STALE.
+- It is the FILE that is compared, not the open of it: two opens of one file, or two dups, are one to this question. The
+  accepted end of a `/srv` connection has no path of its own (`qid.path` 0), so it cannot be told from its like; a
+  hypha's end can, which is what Pouch's Unix sockets need.
+- A `/srv` listener is no Spoor and is never the file that was meant.
+
+Witnesses: `handles.expect`; the host tests `test-handle-target-ownership.py` (the core, over the real body) and
+`test-native-descriptor-ops.py` (the handler), whose planted faults drop each half of the comparison.
 
 ## A full table answers EMFILE (December 10, operator vote M75)
 
