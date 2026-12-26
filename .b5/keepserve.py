@@ -3,6 +3,7 @@
 # what a page of another site needs (its answers name the asking page's origin), and /saw, whose title names the cookies that came;
 # on TLSPORT the same with a certificate nobody vouches for (made here, a copy to CERTFILE): a browser that shows a page from it checks nothing.
 # /how says in its title which way the request came; ?set asks for https from now on, ?short for 100 seconds, ?forget takes that back.
+# /frames holds two frames of other sites; each puts its name into a Blob in a database of the same name, and says what it finds there when both have.
 # /guard names the cookies that came; ?secure sets one for https alone, ?plain tries to stand three beside it. /flood leaves 400 cookies. /turn goes on to /turned, both ask for a moving change.
 import gzip, http.server, os, socketserver, ssl, subprocess, sys, tempfile, threading
 root,port,tls=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
@@ -31,6 +32,24 @@ class Answer(http.server.SimpleHTTPRequestHandler):
         if self.path=='/flood': return self.say(b'<!doctype html><script>for (let i = 0; i < 400; ++i) document.cookie = `f${i}=1; Max-Age=86400`; document.title = "flood: " + (document.cookie.includes("f399=1") ? "done" : "lost")</script>',Content_Type='text/html')
         if self.path=='/turn': return self.say(b'<!doctype html><title>turn: ...</title><style>@view-transition { navigation: auto }</style><script>onload = () => setTimeout(() => { location.href = "/turned" })</script>',Content_Type='text/html')
         if self.path=='/turned': return self.say(b'<!doctype html><title>turned: ...</title><style>@view-transition { navigation: auto }</style><script>addEventListener("pagereveal", event => { document.title = "turned: " + (event.viewTransition ? "moving" : "plain") })</script>',Content_Type='text/html')
+        if self.path=='/frames': return self.say(b'''<!doctype html><title>frames: ...</title><script>
+const sites = ["one", "two"].map(name => "http://" + name + ".localhost:" + location.port), said = {}; let step = "write";
+const go = () => { for (const frame of document.querySelectorAll("iframe")) frame.contentWindow.postMessage(step, "*"); };
+onmessage = event => { (said[step] ??= {})[event.origin] = event.data; if (sites.some(site => !(site in said[step]))) return;
+    if (step == "open") { step = "write"; go(); } else if (step == "write") { step = "read"; go(); } else document.title = "frames: " + sites.map(site => said.read[site]).join(" "); };
+step = "open"; onload = () => { for (const site of sites) document.body.append(Object.assign(document.createElement("iframe"), { src: site + "/blobframe" })); };
+setTimeout(() => { if (document.title.endsWith("...")) document.title = "frames: not done, " + JSON.stringify(said); }, 20000);
+</script><body>''',Content_Type='text/html')
+        if self.path=='/blobframe': return self.say(b'''<!doctype html><script>
+const asked = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error); });
+const opened = (() => { const request = indexedDB.open("frame", 1); request.onupgradeneeded = () => request.result.createObjectStore("blobs"); return asked(request); })();
+const steps = {
+    write: async () => { const t = (await opened).transaction("blobs", "readwrite"); t.objectStore("blobs").put(new Blob([location.hostname]), 1); await new Promise((yes, no) => { t.oncomplete = yes; t.onabort = () => no(t.error); }); return "written"; },
+    read: async () => (await asked((await opened).transaction("blobs").objectStore("blobs").get(1))).text(),
+};
+onmessage = event => steps[event.data]().catch(error => "wrong: " + error.message).then(text => event.source.postMessage(text, "*"));
+opened.then(() => "open", error => "wrong: " + error.message).then(text => parent.postMessage(text, "*"));
+</script>''',Content_Type='text/html')
         if self.path=='/framed': return self.say(b'<!doctype html><script>parent.postMessage(document.cookie, "*")</script>',Content_Type='text/html')
         if self.path=='/moved': return self.say(b'',302,Location='/packed')
         if self.path=='/packed':

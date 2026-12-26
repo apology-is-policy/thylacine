@@ -15,10 +15,13 @@ run() { local n=$1 want=$2; shift 2; "$@" > "$d/$n.out" 2>&1; gone "$n"; grep -q
 run first "keep: first" env HOME="$d/home" "$b" --keep "$u" "$d/first.png" 640 480 60
 run again "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/again.png" 640 480 60
 run third "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/third.png" 640 480 60
-run passing "keep: first" env HOME="$d/home" "$b" "$u" "$d/passing.png" 640 480 60
+# Without --keep the session is a private one, and those keep no Blob in a database (webkit.org/b/156347); everything else is there.
+run passing "keep: blob was not written: Error preparing Blob/File data to be stored in object store" env HOME="$d/home" "$b" "$u" "$d/passing.png" 640 480 60
 run homeless "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless.png" 640 480 60
 run homeless-again "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless2.png" 640 480 60
 [ -s "$d/home/lib/webkit/data/cookies/cookies.db" ]; say $? "the cookies lie in lib/webkit/data/cookies/cookies.db"
+mkdir "$d/frames"; run frames "frames: one.localhost two.localhost" env HOME="$d/frames" "$b" --keep http://127.0.0.1:8731/frames "$d/frames.png" 320 240 60
+left=$(ls -dA /tmp/WebKit* /tmp/Blob* 2> /dev/null | tr '\n' ' '); [ -z "$left" ]; say $? "nothing is left in /tmp: $left"
 left=$(ls -A "$d/cwd" | tr '\n' ' '); [ -z "$left" ]; say $? "nothing is left where the program was started: $left"
 other=$(cd "$d/home" && find . -mindepth 1 -maxdepth 2 ! -path ./lib ! -path ./lib/webkit | tr '\n' ' '); [ -z "$other" ]; say $? "nothing else is in the home: $other"
 mode=$(stat -c %a "$d/home/lib/webkit" 2> /dev/null || stat -f %Lp "$d/home/lib/webkit"); [ "$mode" = 700 ]; say $? "the directory of the data is closed to others: $mode"
