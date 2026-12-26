@@ -33,7 +33,10 @@
 (*     default-ignore or ignored note), "caught" (a handler frame; the leg *)
 (*     builds one per tail and returns), "susp" (an uncaught tty:susp),    *)
 (*     "term" (a terminating default: the group dies). A note left for the *)
-(*     fd reader of a self-managing Proc is not the tail's.                *)
+(*     fd reader of a self-managing Proc is not the tail's. All of them    *)
+(*     are deliverable: a mask that holds one keeps it off this queue.     *)
+(*   - A tail that a handler of the Thread entered is not told apart. It   *)
+(*     takes stops and fatal notes, and those alone.                       *)
 (*   - A note may be posted at any point but one: the masked window after  *)
 (*     the notes leg's last decision and before the eret (pc = "eret";     *)
 (*     with BUGGY_NOTES_FIRST also the late stop leg's check, but not its  *)
@@ -51,6 +54,10 @@
 (*       later entry that a compute-bound Thread may never make.           *)
 (*   NoEretUnderOwnStop -- a stop the notes leg applied is parked for      *)
 (*       before the Thread runs at EL0 again (the re-pass).                *)
+(*   StopsBeforeHandler -- no handler frame is built while a default stop  *)
+(*       is queued, unless a terminating note is queued too: behind a      *)
+(*       handler the stop would wait for its end, and then for good where  *)
+(*       the mask that the handler returns to holds the class.             *)
 (*   TailEnds           -- the masked tail is bounded: from every tail     *)
 (*       state the Thread reaches EL0, a park, or death, however fast      *)
 (*       notes arrive.                                                     *)
@@ -67,6 +74,9 @@
 (*   BUGGY_BUDGET_FIRST -- the budget break runs before the re-pass's      *)
 (*       die-check and stop leg: on the budget's last pass the Thread      *)
 (*       erets under the stop it applied (NoEretUnderOwnStop).             *)
+(*   BUGGY_STOP_IN_LINE -- a default stop is taken only as the oldest      *)
+(*       note: a caught one ahead of it is framed first                    *)
+(*       (StopsBeforeHandler).                                             *)
 (*   BUGGY_NO_BUDGET    -- neither the discards nor the re-passes count: a *)
 (*       flood of notes holds the Thread in the masked tail (TailEnds).    *)
 (*   BUGGY_IRQ_NO_NOTES -- the IRQ tail before #964: the die-check and the *)
@@ -80,6 +90,7 @@ CONSTANTS
     BUGGY_NOTES_FIRST,
     BUGGY_NO_REPASS,
     BUGGY_BUDGET_FIRST,
+    BUGGY_STOP_IN_LINE,
     BUGGY_NO_BUDGET,
     BUGGY_IRQ_NO_NOTES
 
@@ -199,13 +210,25 @@ Park ==
           /\ Proceed
     /\ UNCHANGED <<queue, gflag, sflag, jflag, hold, birth, applied, framed, irq>>
 
+Queued(k) == \E i \in DOMAIN queue : queue[i] = k
+
+\* The note the leg acts on: a default stop wherever it stands, unless a
+\* terminating note is queued too; else the oldest.
+Pick == IF Queued("susp") /\ ~Queued("term") /\ ~BUGGY_STOP_IN_LINE
+        THEN CHOOSE i \in DOMAIN queue :
+                 queue[i] = "susp" /\ \A j \in 1..(i - 1) : queue[j] # "susp"
+        ELSE 1
+
+\* The oldest is a stop with a terminating note behind it: the Proc dies of that one.
+Acts(k) == IF k = "susp" /\ Queued("term") THEN "term" ELSE k
+
 NotesLeg ==
     /\ pc = "notes"
     /\ IF queue = <<>>
        THEN /\ LoopExit
             /\ UNCHANGED <<queue, passes, gflag, jflag, applied, framed, irq>>
-       ELSE LET k == Head(queue) IN
-            /\ queue' = Tail(queue)
+       ELSE LET k == Acts(queue[Pick]) IN
+            /\ queue' = SubSeq(queue, 1, Pick - 1) \o SubSeq(queue, Pick + 1, Len(queue))
             /\ CASE k = "plain" ->
                       /\ passes' = Spend
                       /\ IF Spend < DEPTH THEN pc' = "notes" /\ leg' = leg ELSE LoopExit
@@ -281,6 +304,9 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(ThreadStep)
 MeetsQueue == pc = "eret" => (queue = <<>> \/ framed \/ passes >= DEPTH)
 
 NoEretUnderOwnStop == pc = "eret" => ~applied
+
+StopsBeforeHandler ==
+    (pc = "eret" /\ framed) => (Queued("susp") => Queued("term"))
 
 TailEnds == (pc \in {"die", "stop", "notes", "eret"}) ~> (pc \in {"run", "parked", "dead"})
 
