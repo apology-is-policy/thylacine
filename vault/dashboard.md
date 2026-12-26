@@ -121,6 +121,6 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-26 [[chg-2026-12-26-a-kept-copy-under-every-name]] — nora finds a kept copy under every name of its file
 - 2026-12-26 [[chg-2026-12-26-a-key-for-imperium-at-the-first-start]] — The first start asks for a key for administrator rights, and Enter goes without
 - 2026-12-26 [[chg-2026-12-26-a-refused-ring-gives-its-number-back]] — A program that was refused a Venus ring may ask again as often as it likes
+- 2026-12-26 [[chg-2026-12-26-a-space-stands-still]] — A fork's copy goes in pieces while the space stands still, and lent memory leaves like any other
 - 2026-12-26 [[chg-2026-12-26-a-wait-is-as-long-as-asked]] — A futex wait past an hour, and a poll or select past 24.8 days, end when they were told to
-- 2026-12-26 [[chg-2026-12-26-a-window-that-can-be-closed]] — Closing the Mac app's window puts the machine away, a new version's system comes beside the old one, and the app brings itself up to date
 <!-- generated:end -->
