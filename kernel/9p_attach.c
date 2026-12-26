@@ -197,6 +197,18 @@ void p9_attached_take_charge(struct p9_attached *a, struct p9_session_charge *c)
     *c = (struct p9_session_charge){ 0, NULL };
 }
 
+#ifdef KERNEL_TESTS
+// Test hook: a session whose handshake is over and which the registry does not
+// have yet.
+static void (*g_attached_test_unlisted)(struct p9_client *c, u32 root_fid);
+void p9_attached_test_set_unlisted(void (*fn)(struct p9_client *c, u32 root_fid)) {
+    __atomic_store_n(&g_attached_test_unlisted, fn, __ATOMIC_RELEASE);
+}
+bool p9_attached_test_unlisted_release(void) {
+    return __atomic_exchange_n(&g_attached_test_unlisted, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+#endif
+
 struct p9_attached *p9_attached_create(
         struct p9_transport_ops transport_ops,
         size_t                  recv_cap,
@@ -273,7 +285,16 @@ struct p9_attached *p9_attached_create(
     // F2: adapter / transport_tx / transport_rx already NULL via KP_ZERO;
     // sys_attach_9p_handler installs them via p9_attached_install_transport
     // after this returns. Test-loopback paths never install.
+#ifdef KERNEL_TESTS
+    void (*unlisted)(struct p9_client *, u32) =
+        __atomic_load_n(&g_attached_test_unlisted, __ATOMIC_ACQUIRE);
+    if (unlisted) unlisted(a->client, root_fid);
+#endif
     attached_ctl_link(a, aname, aname_len);   // #210: visible to /ctl
+    // A server may have asked for a reader since the handshake, and the bell of
+    // that found no session here. One that asks from now on is found: the reader
+    // looks under the registry's lock, after the bell.
+    if (p9_client_server_starved(a->client)) srvconn_ring_bell();
     return a;
 }
 

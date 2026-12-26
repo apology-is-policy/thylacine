@@ -12,7 +12,7 @@ hazards: [haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-23
+updated: 2026-12-26
 ---
 ## Admission (October 1, D7)
 
@@ -390,7 +390,10 @@ must never return 0 on a live connection):
   (`srvconn_set_starved_bell`); [[sub-kernel-ninep-dev9p-poll]]'s thread
   reads for it. The mark falls in `chan_ring_read` with the last byte,
   whoever reads it, or at the teardown: one grace buys a whole ring, not
-  one answer. A byte-mode conn never asks: its reader is a program.
+  one answer. A byte-mode conn never asks: its reader is a program. The bell
+  (`srvconn_ring_bell`) rings after a mark went up, after a teardown took one
+  down, and from the attach of a session whose server asked before it was
+  listed ([[sub-kernel-ninep-attach]]).
 - `srvconn_client_send_blocking` (CF-3 B) — the byte-mode CLIENT write
   (`devsrv_write`'s CSRVCLIENT arm; the per-user stratumd proxy forwards
   whole Tmsg frames upstream with `write_full`). Parks on `c2s.wrendez`;
@@ -604,7 +607,11 @@ What an auditor attacks here (the CLAUDE.md CF-3 B row absorbed):
 - **The starved mark** stands only over bytes: up over a full ring, down with
   the last byte or the conn, both under the ring's lock, the bell after it. A
   mark without a bell strands the server; one that outlives its bytes would
-  send the pump thread round an empty ring.
+  send the pump thread round an empty ring. A teardown that takes one down
+  rings too, after its own wakes: the thread may have looked between TORN and
+  the mark's fall, over a client that is dead and hooked nowhere, and would
+  hold the session for good. The bell may ring under a 9P client's lock (its
+  death hangs the conn up), so what it calls wakes and does not sleep.
 - **The one-way flags**: `kernel_attached`'s release/acquire pairing vs
   the userspace-close race (the close either sees the flag or the
   syscall has not yet returned the fd); `set_byte_mode` on a published

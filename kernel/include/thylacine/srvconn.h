@@ -660,10 +660,15 @@ bool srvconn_server_starved(const struct SrvConn *cn);
 // Whether any server does: a reader looks for the conn only then.
 bool srvconn_any_starved(void);
 
-// Whom to tell when a conn becomes starved: `bell` is called after the mark, with
-// no lock held. Set once at boot, before any conn is.
+// Whom to tell that starved conns are to be looked at again. Set once at boot,
+// before any conn is. srvconn_ring_bell tells it: after a mark went up, after a
+// teardown took one down, and after a session came to be listed whose server had
+// asked before. No conn lock is held, but a 9P client's may be (its death tears
+// its conn down), so `bell` may wake and not sleep.
 void srvconn_set_starved_bell(void (*bell)(void));
+void srvconn_ring_bell(void);
 #ifdef KERNEL_TESTS
+void srvconn_count_starved_for_test(int by);   // a starved server that is no conn's: srvconn_any_starved
 u32 srvconn_marks_for_test(void);   // how often a server asked, ever
 #endif
 

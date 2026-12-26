@@ -12,7 +12,7 @@ hazards: [haz-death-path-wake]
 abis: []
 design: [docs/NET-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -154,9 +154,10 @@ the poller looks, so the woken poller samples again.
   moved since the cycle sampled it (before Phase 1), or a hook flagged.
   Every change to the reads out kicks -- a generation bump, then a wake --
   at an arm sent or answered, a snapshot sent or released, an arm
-  cancelled at close, and a server's starved mark put up
-  (`dev9p_poll_kick` is the bell given to `srvconn_set_starved_bell`). Its
-  fall kicks nobody: a client listed for its server alone
+  cancelled at close, a server's starved mark put up, one taken down by its
+  conn's teardown, and a session listed with one standing
+  (`dev9p_poll_kick` is the bell given to `srvconn_set_starved_bell`). A
+  mark's fall with the last byte read kicks nobody: a client listed for its server alone
   (`poll_for_server`) whose mark no longer stands once the hook is in place
   ends the pass instead of the park. Checked before the hook, a caller could
   empty the ring and leave in between, and the thread would keep the session. The kthread holds a ref and a hook on every listed
@@ -231,8 +232,11 @@ g_lock), `c->lock → rendez` (a completion's wake — leaf). No completion take
 g_lock, so the edge from g_lock to c->lock cannot close a cycle. The registry
 lock is never held across a wakeup, a pump, a snapshot submit or an unref.
 The starved sessions are collected after `dpl_unlock`, under the session
-registry's lock, each with a reference from `attached_tryref`; the one unref
-made there is never the last, the list's own pin holds another.
+registry's lock, each with a holder's reference from `attached_tryref`; the one
+unref made there is never the last holder's, the list's own pin is one too. At
+the end of the pass the thread may be the last to leave, with no lock held:
+then the image cache closes the session's files on this thread, and those
+closes wait for no server ([[sub-kernel-ninep-attach]]).
 Memory ordering: a snapshot's ANSWERED is a RELEASE store the settle's cond
 ACQUIRE-loads under the rendez lock; `terminal` and `live` are RELEASE/ACQUIRE
 pairs; the kick generation is a RELEASE bump before the wakeup and an
@@ -356,7 +360,10 @@ readiness list, as a real arrival does, or the kthread never reads it.
 A starved session's own tests are in `test_9p_srvconn_transport.c`;
 `emptied_session_is_let_go` holds the kthread between its read and its hook
 (`DEV9P_POLL_HOOK_HOLD`) while the last user closes, for a close at any other
-moment wakes it by the Tclunk it pushes. The live path: the joey net-6b boot probe,
+moment wakes it by the Tclunk it pushes. `mark_that_falls_at_the_hook` stops it
+over a mark that still stands (`DEV9P_POLL_MARK_HOLD`, one step before the
+hook) and takes the mark down there; `p9_closer.unheld_session_ends_behind_the_pump`
+uses the same stop to make the thread a session's last holder. The live path: the joey net-6b boot probe,
 `netd: net-6b ready E2E PASS`, the pty-probe's ready wire, viv-pheno-probe
 L113 (a ready socket at timeout 0), and [[gate-smp]].
 

@@ -224,11 +224,20 @@ void srvconn_set_starved_bell(void (*bell)(void)) {
     __atomic_store_n(&g_srvconn_starved_bell, bell, __ATOMIC_RELEASE);
 }
 
+void srvconn_ring_bell(void) {
+    void (*bell)(void) = __atomic_load_n(&g_srvconn_starved_bell, __ATOMIC_ACQUIRE);
+    if (bell) bell();
+}
+
 bool srvconn_any_starved(void) {
     return __atomic_load_n(&g_srvconn_starved, __ATOMIC_ACQUIRE) != 0;
 }
 
 #ifdef KERNEL_TESTS
+void srvconn_count_starved_for_test(int by) {
+    __atomic_fetch_add(&g_srvconn_starved, (u32)by, __ATOMIC_RELEASE);
+}
+
 u32 srvconn_marks_for_test(void) {
     return __atomic_load_n(&g_srvconn_marks, __ATOMIC_RELAXED);
 }
@@ -821,6 +830,7 @@ void srvconn_teardown(struct SrvConn *cn) {
     spin_lock(&cn->s2c.lock);
     cn->c2s.eof = true;
     cn->s2c.eof = true;
+    bool marked = cn->s2c.starved;
     chan_unmark_locked(&cn->s2c);
     spin_unlock(&cn->s2c.lock);
     spin_unlock(&cn->c2s.lock);
@@ -848,6 +858,11 @@ void srvconn_teardown(struct SrvConn *cn) {
     // once (send_ready reads eof as ready).
     poll_wake_deferred(&cn->poll_owed);
     poll_wake_deferred(&cn->room_owed);
+
+    // The poll pump thread may have looked at the mark after TORN went up and
+    // before it fell. Its client is dead then and hooked nowhere, so none of the
+    // wakes above reaches it, and it holds the session until it looks again.
+    if (marked) srvconn_ring_bell();
 }
 
 bool srvconn_is_live(const struct SrvConn *cn) {
@@ -1119,8 +1134,7 @@ static void chan_mark_starved(struct srvconn_chan *ch) {
         __atomic_fetch_add(&g_srvconn_marks, 1u, __ATOMIC_RELAXED);
     }
     spin_unlock(&ch->lock);
-    void (*bell)(void) = __atomic_load_n(&g_srvconn_starved_bell, __ATOMIC_ACQUIRE);
-    if (up && bell) bell();
+    if (up) srvconn_ring_bell();
 }
 
 // srvconn_server_send_blocking — #348. The BLOCKING s2c producer: deliver

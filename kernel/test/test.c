@@ -4341,6 +4341,8 @@ struct test_case g_tests[] = {
                                        test_p9_closer_unheld_session_ends_at_an_unmap, false, NULL },
     { "p9_closer.unheld_session_ends_at_a_handle",
                                        test_p9_closer_unheld_session_ends_at_a_handle, false, NULL },
+    { "p9_closer.unheld_session_ends_behind_the_pump",
+                                       test_p9_closer_unheld_session_ends_behind_the_pump, false, NULL },
     { "p9_closer.unheld_session_ends_behind_a_closer",
                                        test_p9_closer_unheld_session_ends_behind_a_closer, false, NULL },
     { "p9_closer.unheld_counts_an_open_once",
@@ -4379,6 +4381,9 @@ struct test_case g_tests[] = {
     { "9p_srvconn_transport.one_mark_buys_a_ring", test_9p_srvconn_transport_one_mark_buys_a_ring, false, NULL },
     { "9p_srvconn_transport.starved_server_waits_out_a_held_role", test_9p_srvconn_transport_starved_server_waits_out_a_held_role, false, NULL },
     { "9p_srvconn_transport.starved_session_may_go", test_9p_srvconn_transport_starved_session_may_go, false, NULL },
+    { "9p_srvconn_transport.mark_that_falls_at_the_hook", test_9p_srvconn_transport_mark_that_falls_at_the_hook, false, NULL },
+    { "9p_srvconn_transport.torn_session_is_let_go", test_9p_srvconn_transport_torn_session_is_let_go, false, NULL },
+    { "9p_srvconn_transport.server_that_asked_early_is_read", test_9p_srvconn_transport_server_that_asked_early_is_read, false, NULL },
     { "9p_srvconn_transport.byte_conn_is_never_starved", test_9p_srvconn_transport_byte_conn_is_never_starved, false, NULL },
     { "9p_srvconn_transport.close_drops_srvconn_ref",       test_9p_srvconn_transport_close_drops_srvconn_ref,       false, NULL },
     { "9p_srvconn_transport.kernel_attached_skips_teardown_on_handle_close", test_9p_srvconn_transport_kernel_attached_skips_teardown_on_handle_close, false, NULL },
@@ -5559,12 +5564,14 @@ void test_run_all(void) {
         bool knob_gc    = dev9p_poll_test_gc_release();
         bool knob_walk  = poll_test_wake_hook_release();
         bool knob_arm   = dev9p_poll_test_prepared_release();
-        if (knob_bound || knob_gc || knob_walk || knob_arm) {
+        bool knob_list  = p9_attached_test_unlisted_release();
+        if (knob_bound || knob_gc || knob_walk || knob_arm || knob_list) {
             uart_puts("POLL-KNOB(");
             if (knob_bound) uart_puts("snap-bound,");
             if (knob_gc) uart_puts("gc-mode,");
             if (knob_walk) uart_puts("wake-hook,");
             if (knob_arm) uart_puts("arm-hook,");
+            if (knob_list) uart_puts("unlisted-hook,");
             uart_puts(") ");
             if (!current_test->failed)
                 test_fail("test left a poll test knob set (see POLL-KNOB)");

@@ -525,8 +525,8 @@ static void dev9p_poll_collect_one(struct p9_client *client, struct p9_attached 
 }
 
 // The same for a session whose server waits for a reader; `a` comes with a
-// reference. Under the registry's lock, where no last reference may go: this
-// one never is, the entry holds its own by now.
+// holder's reference. Under the registry's lock, where no last holder may leave:
+// this one never is the last, the entry holds the session itself by now.
 static void dev9p_poll_collect_starved(struct p9_client *client, struct p9_attached *a,
                                        void *head) {
     bool first = !client->poll_listed;
@@ -690,11 +690,17 @@ static void dev9p_poll_service_once(void) {
             dev9p_poll_test_hold(gc_mode);
         bool hooked = true;
         for (struct p9_client *c = head; c && hooked; c = c->poll_next) {
+            // Test hook: stop over a mark that stands, while a test takes it down.
+            if (gc_mode == DEV9P_POLL_MARK_HOLD && c->poll_for_server &&
+                p9_client_server_starved(c))
+                dev9p_poll_test_hold(gc_mode);
             if (p9_client_reader_hook(c, &c->poll_hook) == 0) hooked = false;
             // Listed for its server alone, and the mark fell: its ring is empty,
             // and no byte need ever come to end a park over it, which would keep
             // the session. Asked once the hook is in place: a caller that empties
-            // the ring later still holds the role, whose release wakes us.
+            // the ring later still holds the role, whose release wakes us. A dead
+            // client is hooked nowhere; its conn's teardown rings the bell when it
+            // takes the mark down.
             else if (c->poll_for_server && !p9_client_server_starved(c)) hooked = false;
         }
         if (hooked) {
@@ -797,7 +803,8 @@ bool dev9p_poll_parked_for_test(void) {
 
 // The collector's test mode: SKIP leaves stranded arms for a close to cancel;
 // HOLD stops a pass that collected one between the collect and the frees, and
-// HOOK_HOLD one that emptied a starved session's ring before its hooks;
+// HOOK_HOLD one that emptied a starved session's ring before its hooks, MARK_HOLD
+// one that could not read it, before that session's hook;
 // dev9p_poll_gc_held_for_test says when it is stopped there.
 void dev9p_poll_test_gc(enum dev9p_poll_test_gc_mode mode) {
     __atomic_store_n(&g_dev9p_poll_test_gc, (int)mode, __ATOMIC_RELEASE);

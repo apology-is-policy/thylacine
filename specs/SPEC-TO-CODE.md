@@ -4479,10 +4479,10 @@ role's handoff.
 | `TPump`, `THookC`, `TPark`, `TRelease` | `p9_client_reader_pump_ready`, `p9_client_reader_hook`, `dev9p_poll_park_cond`, `dev9p_poll_release_clients`; after the hook, whether the mark still stands |
 | `SubmitSync`, `Elect`, `ReadOne`, `HandOff`, `Kill` | `client_wait`, its reader loop, `client_handoff_reader_locked`, the death arm with its Tflush |
 | `Doom`, `Destroy` | the last `p9_attached_unref`; `attached_destroy_inner` (off the registry, then hung up) |
-| `Unasked`, `Link` | frames behind the Rattach; `attached_ctl_link` in `p9_attached_create` |
-| `Close`, `Latch` | `srvconn_teardown`: `SRVCONN_STATE_TORN` first, then the eofs and the mark under the rings' locks |
+| `Unasked`, `Link` | frames behind the Rattach; `attached_ctl_link` in `p9_attached_create`, and its bell if the mark stands by then |
+| `Close`, `Latch` | `srvconn_teardown`: `SRVCONN_STATE_TORN` first, then the eofs and the mark under the rings' locks, then the wakes and the bell if a mark stood |
 | `CallerDies`, `ThreadDies` | `client_mark_dead_locked` over a malformed frame or an EOF, with the transport's hangup |
 
-Gate: `specs/check-srv-drain.sh` (`-workers 1`). Clean counts (distinct):
-`srv_drain` 4,112,980; `srv_drain_liveness` 360,382. The eleven buggy cfgs each fire
+Gate: `specs/check-srv-drain.sh` (`-workers 1` each, `LANES` of them side by side).
+Clean counts (distinct): `srv_drain` 4,112,980; `srv_drain_liveness` 360,382. The eleven buggy cfgs each fire
 the property their note names.

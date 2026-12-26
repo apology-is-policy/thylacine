@@ -546,6 +546,7 @@ enum dev9p_poll_test_gc_mode {
     DEV9P_POLL_GC_SKIP = 1,   // leave them for a close to cancel
     DEV9P_POLL_GC_HOLD = 2,   // stop between the collect and the frees
     DEV9P_POLL_HOOK_HOLD = 3, // stop before the hooks, over a starved session's emptied ring
+    DEV9P_POLL_MARK_HOLD = 4, // stop before the hook of a session that is starved still
 };
 #ifdef KERNEL_TESTS
 void dev9p_poll_test_gc(enum dev9p_poll_test_gc_mode mode);

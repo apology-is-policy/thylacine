@@ -430,9 +430,16 @@ void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg);
 // `take` now owns. A session on its way out is passed over: its teardown hangs
 // the connection up, which ends the server's wait.
 // `take` runs under the registry's lock: it must not sleep, and may drop the
-// reference there only if it knows of another.
+// reference there only if it knows of another HOLDER's (the last holder has the
+// image cache close files; one of the cache's own references is no holder's).
 void p9_attached_each_starved(void (*take)(struct p9_client *c, struct p9_attached *a,
                                            void *arg), void *arg);
+#ifdef KERNEL_TESTS
+// Tests only: `fn` runs with each new session right before the registry has it; the
+// release is the runner's, after every test (whether one was left set).
+void p9_attached_test_set_unlisted(void (*fn)(struct p9_client *c, u32 root_fid));
+bool p9_attached_test_unlisted_release(void);
+#endif
 
 // srvconn_attach_dev9p_root_for: srvconn_attach_dev9p_root for an attacher given by value, which
 // need not be a Proc that still lives (a mount that finds its service again). `payer` is the

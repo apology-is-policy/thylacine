@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -127,8 +127,9 @@ struct p9_transport_ops {
   grace over a full backend until the last byte is read or the backend hangs
   up, also after the server's own write has ended: the pump thread takes the
   false for "nothing left to read" and lets the session go. Called under the session
-  registry's lock: no sleep and no lock. Only srvconn has one
-  (`srvconn_server_starved`, one atomic read). The four builders fill their
+  registry's lock: no sleep and no lock. Of the real ones only srvconn has one
+  (`srvconn_server_starved`, one atomic read); the mq loopback's reads a flag that
+  a test sets (`p9_mq_loopback.starved`). The four builders fill their
   table field by field over an uninitialised struct, so a new op must be set in
   each.
 - Core API: `p9_transport_init/destroy/close` (close idempotent; destroy

@@ -2851,6 +2851,7 @@ struct sd_rig {
     struct Spoor     *root;
     struct p9_client *client;
     struct Thread    *server;
+    u32               fid;               // the session's root
     u32               submitted;
 };
 
@@ -2907,6 +2908,18 @@ static void sd_server(void) {
     test_kthread_park_terminal(&g_sd_exited);
 }
 
+// The client's own half of a rig: whom to send on, and how much one read asks for.
+static bool sd_client_is(struct sd_rig *r, struct p9_client *c, u32 fid) {
+    u32 ms = c->session.negotiated_msize ? c->session.negotiated_msize : c->session.msize;
+    if (ms < 64u || ms > SRVCONN_MSIZE) return false;
+    r->client  = c;
+    r->fid     = fid;
+    g_sd_count = ms - 24u;
+    g_sd_cn    = r->cn;
+    // More than the ring and the reader's own buffer hold, or nothing is shown.
+    return SD_READS * g_sd_count > r->cn->s2c.cap + 2u * ms;
+}
+
 static bool sd_setup(struct sd_rig *r) {
     *r = (struct sd_rig){ 0 };
     if (!g_sd_frame) g_sd_frame = kzalloc(SRVCONN_MSIZE, 0);
@@ -2923,23 +2936,14 @@ static bool sd_setup(struct sd_rig *r) {
     int err = 0;
     r->root = srvconn_attach_dev9p_root(r->cn, NULL, 0, r->who, 0, &err);
     struct dev9p_priv *rp = r->root ? dev9p_priv_of(r->root) : NULL;
-    r->client = rp ? rp->client : NULL;
-    if (!r->client) return false;
-    u32 ms = r->client->session.negotiated_msize ? r->client->session.negotiated_msize
-                                                 : r->client->session.msize;
-    if (ms < 64u || ms > SRVCONN_MSIZE) return false;
-    g_sd_count = ms - 24u;
-    g_sd_cn    = r->cn;
-    // More than the ring and the reader's own buffer hold, or nothing is shown.
-    return SD_READS * g_sd_count > r->cn->s2c.cap + 2u * ms;
+    return rp && rp->client && sd_client_is(r, rp->client, rp->fid);
 }
 
 static bool sd_submit(struct sd_rig *r, u32 reads) {
-    u32 fid = dev9p_priv_of(r->root)->fid;
     for (; r->submitted < reads; r->submitted++) {
         struct sd_async *a = &g_sd_async[r->submitted];
         a->rpc.on_complete = sd_complete;
-        if (p9_client_submit_async(r->client, &a->rpc, sd_build_read, &fid) != 0) return false;
+        if (p9_client_submit_async(r->client, &a->rpc, sd_build_read, &r->fid) != 0) return false;
     }
     return true;
 }
@@ -2977,6 +2981,29 @@ static void sd_role_leave(struct sd_rig *r) {
 static bool sd_role_awaited(struct sd_rig *r) {
     return srvconn_server_starved(r->cn) && dev9p_poll_parked_for_test() &&
            __atomic_load_n(&r->client->poll_hook.place, __ATOMIC_ACQUIRE) == P9_HOOK_ROLE;
+}
+
+// The server has asked, its bell has rung (it sleeps again), and the pump thread has
+// been round since.
+static bool sd_asked_and_heard(struct sd_rig *r) {
+    return srvconn_server_starved(r->cn) &&
+           __atomic_load_n(&r->server->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING &&
+           dev9p_poll_parked_for_test();
+}
+
+// `n` bytes of s2c by hand, as a reader takes them; 0: until the server is done and
+// the ring is empty.
+static bool sd_by_hand(struct sd_rig *r, u32 n) {
+    u8  b[256];
+    u64 until = timer_now_ns() + 5000000000ull;
+    for (u32 got = 0; n ? got < n : !sd_done() || r->cn->s2c.count != 0;) {
+        u32  ask = n && n - got < sizeof(b) ? n - got : (u32)sizeof(b);
+        long k   = srvconn_client_recv_now(r->cn, b, (long)ask);
+        if (k > 0)                               got += (u32)k;
+        else if (n || timer_now_ns() > until)    return false;
+        else                                     sched();
+    }
+    return true;
 }
 
 // The session's last file closed. Every read is off the session by then.
@@ -3057,13 +3084,7 @@ void test_9p_srvconn_transport_emptied_session_is_let_go(void) {
         premise = whole < SD_READS && sd_submit(&r, whole + 1u) && sd_serve(&r, whole + 1u);
         if (premise) TEST_YIELD_UNTIL_SOFT(sd_role_awaited(&r));
         awaited = sd_role_awaited(&r) && !sd_done();
-        u8 by_hand[256];
-        for (u32 got = 0; awaited && got < len;) {
-            u32 n = len - got < sizeof(by_hand) ? len - got : (u32)sizeof(by_hand);
-            long k = srvconn_client_recv_now(r.cn, by_hand, (long)n);
-            if (k <= 0) awaited = false;
-            else got += (u32)k;
-        }
+        awaited = awaited && sd_by_hand(&r, len);
         if (awaited) TEST_YIELD_UNTIL_SOFT(sd_done());
         done   = sd_done();
         stands = srvconn_server_starved(r.cn);
@@ -3088,6 +3109,110 @@ void test_9p_srvconn_transport_emptied_session_is_let_go(void) {
     TEST_ASSERT(held, "and the thread stood before its hook when the session was closed");
     TEST_ASSERT(went, "the session was torn down at its last close");
     TEST_ASSERT(gone, "the rig went");
+}
+
+// The same, with the mark standing when the thread comes to its hook and falling
+// before it is in place: the thread has to look at the mark after it hooked. Somebody
+// holds the role, so the pass reads nothing; what falls the mark is a reader's doing.
+void test_9p_srvconn_transport_mark_that_falls_at_the_hook(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r), awaited = false, held = false, taken = false, went = false;
+    if (premise) {
+        u32 whole = r.cn->s2c.cap / (P9_HDR_LEN + 4u + g_sd_count);
+        sd_role_hold(&r);
+        premise = whole < SD_READS && sd_submit(&r, whole + 1u) && sd_serve(&r, whole + 1u);
+        if (premise) TEST_YIELD_UNTIL_SOFT(sd_role_awaited(&r));
+        awaited = sd_role_awaited(&r) && !sd_done();
+        dev9p_poll_test_gc(DEV9P_POLL_MARK_HOLD);
+        srvconn_ring_bell();                     // another look, with the role still held
+        TEST_YIELD_UNTIL_SOFT(dev9p_poll_gc_held_for_test());
+        held  = dev9p_poll_gc_held_for_test() && srvconn_server_starved(r.cn);
+        taken = held && sd_by_hand(&r, 0) && !srvconn_server_starved(r.cn);
+        sd_role_leave(&r);
+        sd_close(&r);
+        dev9p_poll_test_gc(DEV9P_POLL_GC_RUN);
+        TEST_YIELD_UNTIL_SOFT(!srvconn_is_live(r.cn));
+        went = !srvconn_is_live(r.cn);
+    }
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session with one answer more than its ring holds");
+    TEST_ASSERT(awaited, "premise: the pump thread sleeps on the held role");
+    TEST_ASSERT(held, "premise: it stands before its hook over the mark");
+    TEST_ASSERT(taken, "premise: the ring is emptied by hand, and the mark fell");
+    TEST_ASSERT(went, "the session was torn down at its last close");
+    TEST_ASSERT(gone, "the rig went");
+}
+
+static void sd_pusher(void);
+
+// A teardown says TORN first and takes the mark down later. The pump thread that
+// looks in between, over a client that died of what it read, is hooked nowhere: only
+// the teardown's bell has it look again and let the session go. The teardown's own
+// thread is played by the test here, which stops it between the two.
+void test_9p_srvconn_transport_torn_session_is_let_go(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r), awaited = false, dead = false, kept = false, went = false;
+    if (premise) {
+        for (u32 i = 0; i < SRVCONN_MSIZE; i++) g_sd_frame[i] = 0;   // a frame of no length: malformed
+        sd_role_hold(&r);
+        r.server = test_kthread_create(sd_pusher);
+        premise  = r.server != NULL;
+        if (r.server) ready(r.server);
+        if (premise) TEST_YIELD_UNTIL_SOFT(sd_role_awaited(&r));
+        awaited = sd_role_awaited(&r);
+        spin_lock(&r.cn->lock);
+        r.cn->state = SRVCONN_STATE_TORN;
+        spin_unlock(&r.cn->lock);
+        sd_role_leave(&r);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&r.client->dead, __ATOMIC_ACQUIRE) && sd_asked_and_heard(&r));
+        dead = __atomic_load_n(&r.client->dead, __ATOMIC_ACQUIRE) && sd_asked_and_heard(&r);
+        sd_close(&r);
+        kept = __atomic_load_n(&r.cn->ref, __ATOMIC_ACQUIRE) == 2;
+        spin_lock(&r.cn->lock);
+        r.cn->state = SRVCONN_STATE_LIVE;
+        spin_unlock(&r.cn->lock);
+        srvconn_teardown(r.cn);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&r.cn->ref, __ATOMIC_ACQUIRE) == 1);
+        went = __atomic_load_n(&r.cn->ref, __ATOMIC_ACQUIRE) == 1;
+    }
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session whose server sends no 9P");
+    TEST_ASSERT(awaited, "premise: the pump thread sleeps on the held role");
+    TEST_ASSERT(dead, "premise: it read, the client died, and it sleeps with the mark still up");
+    TEST_ASSERT(kept, "premise: it alone holds the session after the last close");
+    TEST_ASSERT(went, "the end of the teardown has it let the session go");
+    TEST_ASSERT(gone, "the server thread exited");
+    TEST_ASSERT(!srvconn_any_starved(), "no mark is left behind");
+}
+
+// A server that asks for a reader before the session is listed: the pump thread
+// finds nobody at that bell, and nobody rings for the mark again but the attach.
+static struct sd_rig *g_sd_early;
+static bool           g_sd_early_asked;
+
+static void sd_unlisted(struct p9_client *c, u32 root_fid) {
+    struct sd_rig *r = g_sd_early;
+    if (!r || !sd_client_is(r, c, root_fid) || !sd_submit(r, SD_READS) || !sd_serve(r, SD_READS))
+        return;
+    TEST_YIELD_UNTIL_SOFT(sd_asked_and_heard(r));
+    g_sd_early_asked = sd_asked_and_heard(r) && !sd_done();
+}
+
+void test_9p_srvconn_transport_server_that_asked_early_is_read(void) {
+    struct sd_rig r;
+    g_sd_early       = &r;
+    g_sd_early_asked = false;
+    p9_attached_test_set_unlisted(sd_unlisted);
+    bool premise = sd_setup(&r);
+    p9_attached_test_set_unlisted(NULL);
+    if (premise && g_sd_early_asked) TEST_YIELD_UNTIL_SOFT(sd_done());
+    u32  sent = g_sd_sent;
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session");
+    TEST_ASSERT(g_sd_early_asked, "premise: its server asked before it was listed, and nobody was found");
+    TEST_EXPECT_EQ((u64)sent, (u64)SD_READS, "the server delivered every answer");
+    TEST_ASSERT(gone, "the server thread exited");
+    TEST_ASSERT(!srvconn_any_starved(), "no mark is left behind");
 }
 
 // What one wait of the grace buys: the whole ring, not one answer. The answers

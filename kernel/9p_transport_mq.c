@@ -28,6 +28,7 @@ int p9_mq_loopback_init(struct p9_mq_loopback *mq,
     mq->scribble_buf   = NULL;
     mq->scribble_len   = 0;
     mq->scribble_arm   = 0;
+    __atomic_store_n(&mq->starved, false, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -141,6 +142,12 @@ static bool mq_recv_ready(void *ctx, struct poll_waiter *pw) {
     return ready;
 }
 
+static bool mq_server_starved(void *ctx) {
+    struct p9_mq_loopback *mq = (struct p9_mq_loopback *)ctx;
+    return mq && mq->magic == P9_MQ_LOOPBACK_MAGIC &&
+           __atomic_load_n(&mq->starved, __ATOMIC_ACQUIRE);
+}
+
 static bool mq_gone(void *ctx) {
     struct p9_mq_loopback *mq = (struct p9_mq_loopback *)ctx;
     if (!mq || mq->magic != P9_MQ_LOOPBACK_MAGIC) return true;
@@ -198,7 +205,7 @@ struct p9_transport_ops p9_mq_loopback_ops_for(struct p9_mq_loopback *mq) {
     ops.hangup            = NULL;
     ops.gone              = mq_gone;
     ops.deadline          = NULL;
-    ops.server_starved    = NULL;
+    ops.server_starved    = mq_server_starved;
     ops.ctx               = mq;
     return ops;
 }

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -344,7 +344,14 @@ hands it each session whose server asked for a reader and has answers left
 unread. The thread keeps what it finds beyond the walk: it takes a reference with
 `attached_tryref`, so a session whose count has reached 0 and which waits for
 this lock to unlink itself is passed over. Its teardown hangs the connection up,
-and that ends the server's wait.
+and that ends the server's wait. That reference is a holder's, so the walk may drop
+one only while it knows of another holder's: the last holder has the image cache
+close files, which no holder of this lock may do. A server can ask between the
+handshake and the entry into this list, where the walk finds nobody and no second
+bell comes: `p9_attached_create` looks once after the entry and rings
+(`srvconn_ring_bell`). Test: `9p_srvconn_transport.server_that_asked_early_is_read`,
+through a hook right before the entry (`p9_attached_test_set_unlisted`, released by
+the runner after every test).
 
 Reverse either half and it breaks. A walker that dropped the lock mid-walk could
 resume into a freed entry; an unlink placed after any teardown step would leave a
