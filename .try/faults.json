@@ -1,0 +1,12 @@
+{
+"x_take_lets_go": [
+"kernel/retain.c",
+[
+[
+"    bool ok = unit_claim(u, a, s);\n    if (ok && u == s->unit) {\n",
+"    if (u != s->unit) { account_tree_unlock(irq); irq = account_tree_lock(); }\n    bool ok = unit_claim(u, a, s);\n    if (ok && u == s->unit) {\n"
+]
+],
+"retain.siblings_pay_once_above"
+]
+}

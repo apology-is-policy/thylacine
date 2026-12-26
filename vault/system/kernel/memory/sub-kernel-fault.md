@@ -380,7 +380,7 @@ write arm now sets `cow_replace`, and step 5 calls
 LEAF alone (invalid, TLBI, the new entry, TLBI; [[sub-kernel-mmu]]), the
 tables untouched, 1 if the leaf is already what is asked (a sibling thread
 broke it first), the plain install when nothing is mapped (the first touch
-after a fork, whose phase-1 clear took the leaf and kept its table).
+after a fork, whose copy took the leaf and kept its table).
 `cow.break_sole_holder_takes_in_place` pins the pool and `pgtable_pages`
 unchanged across the break.
 
@@ -403,10 +403,20 @@ refines the model rather than deviating from it.
 **The parent is modified by the fork, and must be.** Its already-installed
 writable PTEs for every COW range are uninstalled, so its next touch re-faults
 read-only -- the leaves only: the tables stay linked for the re-faults to find
-(`mmu_uninstall_user_range_keep_tables`, the round-2 close; [[sub-kernel-mmu]]). Leaving them is the [[inv-i44]] violation directly: the parent
+(the round-2 close; [[sub-kernel-mmu]]). Leaving them is the [[inv-i44]] violation directly: the parent
 writing through a stale writable translation into a page the child now shares.
-That pass runs on **success only**, so a refused fork leaves the parent exactly
-as it was found.
+The flag that routes the parent's writes to the break is set on **success only**, so a
+refused fork leaves the parent as it was found but for the leaves.
+
+**A fault waits for a fork that copies the space** (2026-12-26; ARCH 6.5,
+[[sub-kernel-addrspace]]). `demand_page_one` finds `AddrSpace.copying` set under the lock it took
+to look, and sleeps until the copy has ended (`addrspace_await_copy`). With its page in it asks for
+a rest (`addrspace_rest_from_copies`), in which no copy begins and the instruction can run. In the middle of a copy no
+mapping is flagged yet, so a fault that went on would put a writable leaf on a page the child
+has: [[spec-fork-copy]], bug 1, `ChildIsAlone`. A caught note does not cut the wait short, as
+none cuts a page-in short. A faulter that holds a counted lock is refused, as it is for a page-in,
+and one that is to die does not wait. `fork_copy.who_waits`, `.who_does_not_wait`,
+`.dying_waiter`.
 
 **The COW flag is never cleared.** The flag is *routing*; the per-page count is
 the *truth*. A VMA whose pages have all been taken in place costs one extra

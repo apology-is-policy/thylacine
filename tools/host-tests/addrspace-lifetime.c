@@ -9,6 +9,7 @@
 typedef uint64_t u64, paddr_t, caps_t;
 typedef uint32_t u32;
 typedef struct { u32 value; } spin_lock_t;
+struct poll_waiter_list { spin_lock_t lock; void *head; };
 static unsigned allocations, frees, tables, destroys, drains, lapses;
 static bool fail_alloc, fail_table, pause_drain, entered_drain, release_drain;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -26,6 +27,7 @@ static void kfree(void *p) { frees++; freed = p; free(p); }
 static paddr_t proc_pgtable_create(void) { if (fail_table) return 0; tables++; return 4096; }
 static void proc_pgtable_destroy(paddr_t p) { CHECK(p == 4096, "page table identity"); destroys++; }
 static void spin_lock_init(spin_lock_t *p) { p->value = 0; }
+static void poll_waiter_list_init(struct poll_waiter_list *l) { spin_lock_init(&l->lock); l->head = NULL; }
 static void spin_lock(spin_lock_t *p) {
     while (__atomic_exchange_n(&p->value, 1, __ATOMIC_ACQUIRE)) sched_yield();
 }

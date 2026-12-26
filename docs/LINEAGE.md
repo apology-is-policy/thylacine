@@ -1106,6 +1106,14 @@ whole context-switch-in, so the failing kernel loses it overwhelmingly, which
 the probe above measured rather than assumed. Determinism lives in
 `fork.vfork_release`, which drives the predicate directly.
 
+**Amended 2026-12-26.** Leg I no longer asks with `WNOHANG`. An exiting child
+leaves the address space, which releases its parent, before it is a zombie (ARCH
+7.9), so a parent that asks at once may hear 0: 40 of 20,000 did on the Pi, and
+none before exits did that. The child sleeps 20 ms now and then makes its last
+store, and the parent looks for that store first thing after the fork: a kernel
+that lets it go too early shows 0 there. The reap waits. Linux releases a vfork
+parent at the same point.
+
 ##### What the self-audit found: a dangling `child` past the park
 
 `rfork_internal` ended `ready(ct); … return child->pid;` — dereferencing the
@@ -1279,6 +1287,14 @@ already describes it, because by then the substrate matches the description.
 > allocation. Hashing it by page index is a recorded seam, to be taken if it ever
 > measures.
 
+> **Since 2026-12-26 the copy goes in pieces** (ARCH 6.5, votes 31 to 33;
+> `specs/fork_copy.tla`). What follows is L-4b-2 as it was built, and its reasons
+> hold. But the clone is made empty and filled mapping by mapping
+> (`burrow_clone_empty`, `burrow_clone_some`), the parent's leaves of a piece go
+> in the hold that shares its pages and not all of them first, and the space
+> stands still, faults included, until the copy has ended. That is what now
+> closes the window #134 is about.
+>
 > **As built (L-4b-2).** Three pieces, in the order the dependency forces:
 > `burrow_clone_cow` (dupseg — a separate Burrow, the same page pointers, one
 > `cow_page_get` per resident slot), `addrspace_clone` (the address-space half),
