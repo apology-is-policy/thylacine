@@ -339,19 +339,17 @@ static void some_clear(void) {
     u64 leaves = ~0ull, steps = ~0ull;
     if (second_walk(lo, hi, &leaves, &steps, true) != hi) FAIL("the second walk stopped");
     const u64 reads = (~0ull - steps) + (~0ull - leaves), before = mmu_uninstall_pte_calls();
-    const u32 how = rnd(3), quota = rnd(3) * rnd(40), tables = g_as->pgtable_pages;
+    const bool later = rnd(3) != 0;             // the wait, and the way back of some tables
+    const u32 quota = rnd(3) * rnd(40), tables = g_as->pgtable_pages;
     struct user_clear c = { .tables = quota };
-    const long n = how == 0 ? mmu_uninstall_user_range(g_as, lo, hi)
-                 : how == 1 ? mmu_uninstall_user_range_keep_tables(g_as, lo, hi)
-                 :            mmu_clear_user_range(g_as, lo, hi, &c);
+    const long n = later ? mmu_clear_user_range(g_as, lo, hi, &c) : mmu_uninstall_user_range(g_as, lo, hi);
     const u64 read = mmu_uninstall_pte_calls() - before;
     if (n != (long)there) FAIL("%ld leaves cleared of %u", n, there);
-    if (how == 1 && read != reads)                  FAIL("a clear read %llu entries and not %llu", read, reads);
+    if (later && !quota && read != reads)           FAIL("a clear read %llu entries and not %llu", read, reads);
     if (read > 2 * reads + 16)                      FAIL("a clear read %llu entries, and %llu were enough", read, reads);
-    if (how == 1 && g_as->pgtable_pages != tables)  FAIL("a table went that was to stay");
-    if (how == 2 && g_waiting && !c.waits)          FAIL("a wait is owed and nobody says so");
-    if (how != 2 && g_waiting)                      FAIL("a clear returns before its wait");
-    if (how == 2) mmu_clear_end(&c);
+    if (later && g_waiting && !c.waits)             FAIL("a wait is owed and nobody says so");
+    if (!later && g_waiting)                        FAIL("a clear returns before its wait");
+    if (later) mmu_clear_end(&c);
     for (u32 k = 0; k < g_nleaves; k++) {
         struct leaf *l = leaf_no(k);
         if (!l->there || l->va - 1 < lo || l->va - 1 >= hi) continue;
@@ -359,14 +357,16 @@ static void some_clear(void) {
         l->there = false;
     }
     g_clears++;
-    if (how == 0 && empties(lo, hi)) FAIL("a clear leaves an empty table");
-    if (how == 2) {
+    if (!later && empties(lo, hi)) FAIL("a clear leaves an empty table");
+    if (later) {
         const u32 left = empties(lo, hi);
         if (tables - g_as->pgtable_pages > 3 * quota) FAIL("%u tables go, and %u may", tables - g_as->pgtable_pages, 3 * quota);
         if (left && c.tables)                         FAIL("a table stays that might have gone");
         if ((left != 0) != (c.kept != 0))             FAIL("%u tables stay, the first at %llx", left, c.kept);
         if (left && empties(c.kept, hi) != left)      FAIL("a table stays before the first one named");
         look();
+        g_kept += left;
+        if (!quota && rnd(2)) return;           // as a fork's: they stay until a clear comes by
         const u32 pays = g_as->pgtable_pages;
         for (u64 at = c.kept; at && at < hi; ) {
             const u64 to = mmu_reclaim_tables(g_as, at, hi, 1024 + rnd(2000));
@@ -374,7 +374,6 @@ static void some_clear(void) {
             at = to;
         }
         if (empties(lo, hi)) FAIL("an empty table is forgotten");
-        g_kept  += left;
         g_given += pays - g_as->pgtable_pages;
     }
 }
@@ -429,15 +428,19 @@ static int random_calls(u32 rounds) {
 // ---- Holds ----------------------------------------------------------------------------
 
 static u64 g_reads, g_most, g_pauses, g_gaps, g_waits_then;
-static u32 g_tables_then, g_most_tables, g_way_back;
+static u32 g_tables_then, g_most_tables, g_way_back, g_mappings, g_ahead;
 static bool g_unmapping;
 static struct Proc *g_p;
 static void hold_ends(void) {
     if (!g_p) return;
     const u64 reads = mmu_uninstall_pte_calls() - g_reads, waits = g_waits - g_waits_then;
     const u32 now = g_p->as->pgtable_pages, tables = g_tables_then > now ? g_tables_then - now : 0;
-    if (g_unmapping && waits > tables + 1u) FAIL("one hold waited %llu times and gave back %u tables", waits, tables);
-    if (g_unmapping && tables) {                // the unmap's own hold is the first of them
+    if (g_waiting)          FAIL("a hold ends before its wait");
+    if (waits > tables + 1u) FAIL("one hold waited %llu times and gave back %u tables", waits, tables);
+    if (g_unmapping && g_p->as->vma_count == g_mappings) {      // the leaves on their way ahead: a table each at most
+        if (tables > 2 * SCHED_LOOP_STRIDE) FAIL("one hold ahead gave back %u tables", tables);
+        if (tables) g_ahead++;
+    } else if (g_unmapping && tables) {         // the unmap's own hold is the first of them
         if (g_way_back == 0 && tables > 200) FAIL("one hold gave back %u tables", tables);
         if (g_way_back > 1 && !g_offered)       FAIL("tables go back in two holds, and no offer between");
         g_way_back++;
@@ -453,6 +456,8 @@ static void between(struct AddrSpace *as, u64 at) {
     (void)as;
     if (at) g_pauses++; else g_gaps++;
 }
+static u64 g_copy_pauses;
+static void copied(struct AddrSpace *as) { (void)as; g_copy_pauses++; }
 
 static void map(struct Burrow *b, u64 va, u64 length) {
     spin_lock(&g_p->as->lock);
@@ -460,37 +465,59 @@ static void map(struct Burrow *b, u64 va, u64 length) {
     spin_unlock(&g_p->as->lock);
     burrow_unref(b);
 }
+// Memory of a GiB's length but for a page, with a page in place in the middle of it.
+static void map_between(u64 va) {
+    struct Burrow *b = burrow_create_anon_lazy(GIB - PAGE_SIZE), *found = NULL;
+    const size_t slot = (size_t)((GIB / 2) / PAGE_SIZE);
+    struct page *pg = alloc_user_pages(0, KP_ZERO, true), *old = NULL;
+    burrow_ref(found = b);
+    map(b, va, GIB - PAGE_SIZE);
+    if (!pg || !addrspace_charge_pages(g_as, 1, true)) FAIL("the fixture's page");
+    cow_page_set_sole(pg);
+    if (pagemap_install(&found->pm, &found->lock, slot, pg, g_as, true, &old) != 0 ||
+        mmu_install_user_pte(g_as, true, va + slot * PAGE_SIZE, page_to_pa(pg), VMA_PROT_RW, false) != 0)
+        FAIL("the fixture's page between");
+    burrow_unref(found);
+}
 // A page of `lent` memory, or of shared anonymous memory, at the end of each GiB: its leaf
-// stays for the one hold of an unmap, or of a fork. `between_them`: the rest is mapped too.
-static void holds(u32 gibs, bool lent, bool between_them, bool fork) {
+// stays for the one hold of an unmap, and a fork passes it. `between_them`: the rest is mapped too.
+// What has the last page of each GiB. A ring's table goes with its leaf, ahead of the unmap's
+// hold. A waterhole's stays until that hold, and most of those go back after it.
+enum { OWN, RING, HOLE };
+static void holds(u32 gibs, int kind, bool between_them, bool fork) {
     const u64 base = 0x100000000ull;
     const u32 before = g_nused;
     g_p = calloc(1, sizeof(struct Proc));
     g_p->as = g_as = addrspace_alloc(PAGES);
-    struct Burrow *server = burrow_create_anon(PAGE_SIZE, true);
+    struct Burrow *server = kind == HOLE ? burrow_create_waterhole(PAGE_SIZE, true) : burrow_create_anon(PAGE_SIZE, true);
     struct page *page = alloc_user_pages(0, KP_ZERO, true);
     for (u32 i = gibs; i-- > 0; ) {
         const u64 at = base + i * GIB, last = at + GIB - PAGE_SIZE;
         spin_lock(&g_as->lock);
-        if (lent && burrow_share_into(g_p, server, last, VMA_PROT_RW) != 0) FAIL("the fixture's lent page");
-        spin_unlock(&g_as->lock);
-        if (!lent) map(burrow_create_anon_shared(PAGE_SIZE, g_as, true), last, PAGE_SIZE);
-        if (mmu_install_user_pte(g_as, true, last, page_to_pa(page), VMA_PROT_READ, false) != 0) FAIL("the fixture's leaf");
-        if (between_them) map(burrow_create_anon_lazy(GIB - PAGE_SIZE), at, GIB - PAGE_SIZE);
+        if (kind == RING && burrow_share_into(g_p, server, last, VMA_PROT_RW) != 0) FAIL("the fixture's lent page");
+        if (kind != HOLE) spin_unlock(&g_as->lock);
+        else if (burrow_map_waterhole(g_p, server, last, PAGE_SIZE, VMA_PROT_READ, 0) != 0 ||
+                 burrow_fill_waterhole(g_p, server, last, PAGE_SIZE) != 0) FAIL("the fixture's waterhole");
+        if (kind == OWN) map(burrow_create_anon_shared(PAGE_SIZE, g_as, true), last, PAGE_SIZE);
+        if (kind != HOLE && mmu_install_user_pte(g_as, true, last, page_to_pa(page), VMA_PROT_READ, false) != 0) FAIL("the fixture's leaf");
+        if (between_them && fork) map_between(at);
+        else if (between_them)    map(burrow_create_anon_lazy(GIB - PAGE_SIZE), at, GIB - PAGE_SIZE);
     }
     const u32 mappings = g_as->vma_count;
     hold_ends();
-    g_most = g_most_tables = g_way_back = 0;
+    g_most = g_most_tables = g_way_back = g_ahead = 0;
+    g_mappings = mappings;
     g_unmapping = !fork;
     struct AddrSpace *child = NULL;
     if (fork) child = addrspace_clone(g_as, true);
     else if (burrow_detach_range(g_p, base, gibs * GIB) != 0) FAIL("the unmap");
     g_unmapping = false;
-    if (fork && !child) FAIL("the fork");
+    if (fork && (!child || child->page_count < gibs)) FAIL("the fork");
     if (!fork && g_as->pgtable_pages) FAIL("%u tables stay after the unmap", g_as->pgtable_pages);
     if (g_most > 24ull * mappings) FAIL("%u mappings, and one hold read %llu entries", mappings, g_most);
     if (g_most_tables > 3 * SCHED_LOOP_STRIDE) FAIL("one hold gave back %u tables", g_most_tables);
-    if (!fork && g_way_back < 3) FAIL("the fixture's tables go back in %u holds", g_way_back);
+    if (kind == HOLE ? g_way_back < 3 || g_ahead : !fork && g_ahead < 3)
+        FAIL("the fixture's tables go back in %u holds, and %u ahead", g_way_back, g_ahead);
     printf("%u mappings, %llu entries in a hold, %u tables", mappings, g_most, g_most_tables);
     struct Proc *p = g_p;
     g_p = NULL;                                 // hold_ends reads its space, which goes now
@@ -514,10 +541,12 @@ int main(int argc, char **argv) {
     retain_init();
     if (argv[3][0] == 'r') return random_calls(n);
     burrow_piece_pause_hook_for_test(between);
+    addrspace_copy_hook_for_test(copied);
     printf("ok; ");
-    holds(n, false, true, true);  printf(" (fork); ");
-    holds(n, true, true, false);  printf(" (unmap); ");
-    holds(n, true, false, false); printf(" (lent alone)\n");
-    if (!g_pauses || !g_gaps) FAIL("no pause, or no gap");
+    holds(n, OWN,  true,  true);  printf(" (fork); ");
+    holds(n, HOLE, true,  false); printf(" (unmap); ");
+    holds(n, HOLE, false, false); printf(" (waterholes alone); ");
+    holds(n, RING, true,  false); printf(" (rings)\n");
+    if (!g_pauses || !g_gaps || !g_copy_pauses) FAIL("no pause, or no gap");
     return 0;
 }

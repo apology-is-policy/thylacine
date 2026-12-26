@@ -2228,18 +2228,21 @@ static void wake_rendez_waiter(struct Rendez *r, struct Thread *t,
 }
 
 // What may end a sleep before its condition holds, each tier including the one
-// before it: group death; a terminate latch (LS-5c, ARCH §8.8.2); a caught note
+// before it: group death; a death that some thread has committed, in a wait that
+// only CPUs bound; a terminate latch (LS-5c, ARCH §8.8.2); a caught note
 // (item 11, §8.8.3). The values start at 2 so that a bool passed where a mode
 // belongs (0 or 1) is refused rather than read as a mode.
 enum sleep_unwind {
     SLEEP_UNWIND_DEATH = 2,
+    SLEEP_UNWIND_BRIEF,
     SLEEP_UNWIND_TERMINATE,
     SLEEP_UNWIND_NOTE,
 };
 
 static bool sleep_death_pending(struct Thread *t, enum sleep_unwind unwind) {
-    return unwind == SLEEP_UNWIND_DEATH ? thread_group_death_pending(t)
-                                        : thread_die_pending(t);
+    if (unwind == SLEEP_UNWIND_DEATH) return thread_group_death_pending(t);
+    if (unwind == SLEEP_UNWIND_BRIEF) return thread_death_decided(t);
+    return thread_die_pending(t);
 }
 
 // ARCH 8.8.3: publish the kind of wait `t` is entering, under its wait_lock
@@ -2276,8 +2279,8 @@ static int sleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
     const bool caught_ok = unwind == SLEEP_UNWIND_NOTE;
     if (!r)    extinction("sleep(NULL rendez)");
     if (!cond) extinction("sleep with NULL cond");
-    if (unwind != SLEEP_UNWIND_DEATH && unwind != SLEEP_UNWIND_TERMINATE &&
-        unwind != SLEEP_UNWIND_NOTE)
+    if (unwind != SLEEP_UNWIND_DEATH && unwind != SLEEP_UNWIND_BRIEF &&
+        unwind != SLEEP_UNWIND_TERMINATE && unwind != SLEEP_UNWIND_NOTE)
         extinction("sleep: not an unwind mode");
 
     struct Thread *t = current_thread();
@@ -2291,7 +2294,10 @@ static int sleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
     // is serialized against this Thread's register-then-observe of
     // group_exit_msg (the I-9 death-wake close).
     irq_state_t s = spin_lock_irqsave(&t->wait_lock);
-    u8 outer_wait = sleep_caught_wait_enter(t, caught_ok, &s);
+    // A brief wait is none to the pick: the thread is at its tail soon, keeps what it is
+    // designated for, and no sleeper is interrupted in its place.
+    u8 outer_wait = unwind == SLEEP_UNWIND_BRIEF ? t->caught_wait
+                                                 : sleep_caught_wait_enter(t, caught_ok, &s);
     spin_lock(&r->lock);
 
     int rc = SLEEP_OK;
@@ -2347,8 +2353,8 @@ static int sleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
                 // vfork parent would return with its child on its stack), and
                 // only the 9P client's waits set stop_unwinds (the reader's
                 // recv, the rpc sleep, the progress park, the self-pump's wait
-                // for a reply or room, a Tversion whose caller may not park),
-                // none of which waits so.
+                // for a reply or room, a Tversion whose caller may not park)
+                // and the wait for a fork's copy, none of which waits so.
                 if (unwind == SLEEP_UNWIND_DEATH)
                     extinction("sleep_death_only: a stop-unwinding 9P wait");
                 t->stop_unwound = true;
@@ -2488,6 +2494,10 @@ int sleep_noteintr(struct Rendez *r, int (*cond)(void *arg), void *arg) {
 
 int sleep_death_only(struct Rendez *r, int (*cond)(void *arg), void *arg) {
     return sleep_common(r, cond, arg, SLEEP_UNWIND_DEATH);
+}
+
+int sleep_brief(struct Rendez *r, int (*cond)(void *arg), void *arg) {
+    return sleep_common(r, cond, arg, SLEEP_UNWIND_BRIEF);
 }
 
 // P5-tsleep: sleep bounded by an absolute deadline. See rendez.h for the

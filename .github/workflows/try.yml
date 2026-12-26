@@ -1,0 +1,38 @@
+# THROWAWAY: not to land. What a landing still needs from a Mac: the host checks whole, a kernel built with Homebrew's clang and its stack, build.sh's own small checks.
+name: leda-mac
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  mac:
+    name: ${{ matrix.w }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy: {fail-fast: false, matrix: {w: [hosts, kernel]}}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1; brew install llvm lld cmake > "$RUNNER_TEMP/brew" 2>&1 || brew list llvm lld cmake > /dev/null || { tail -n 20 "$RUNNER_TEMP/brew"; exit 1; }
+          /opt/homebrew/opt/llvm/bin/clang --version | head -1; /opt/homebrew/opt/lld/bin/ld.lld --version; python3 --version; sw_vers -productVersion; sysctl -n hw.ncpu
+      - name: hosts
+        if: matrix.w == 'hosts'
+        run: |
+          git fetch -q --depth=1 origin b057de8ebe6fcc69cc383e0c1aeb0881320bc38b
+          mkdir -p build/pouch && tar -C build/pouch -xJf .try/musl.tar.xz; ls build/pouch/musl-src | wc -l
+          rc=0; tools/test-host-boundaries.sh > build/hosts.out 2>&1 || rc=$?
+          grep -E '^FAIL|^host-boundaries' build/hosts.out || true; grep -c '^PASS' build/hosts.out
+          for n in $(sed -nE 's/^FAIL ([^ :]+) ?.*log: ([^)]*)\).*/\2/p' build/hosts.out | head -8); do echo "--- $n"; tail -n 15 "$n" | cut -c1-300; done; exit $rc
+      - name: kernel
+        if: matrix.w == 'kernel'
+        run: |
+          L=/opt/homebrew/opt/llvm; K=build/kernel; mkdir -p build; bad=0
+          for t in test-qmp-inject-key "test-regen-halls-symtab --logs build/l1" "test-skip-verdict --logs build/l2" check-invariants; do set -- $t; n=$1; python3 "tools/$n.py" "${@:2}" > build/$n.out 2>&1 && echo "PASS $n" || { echo "FAIL $n"; tail -n 15 build/$n.out; bad=1; }; done
+          for T in ON OFF; do
+            cmake -S . -B $K-$T -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=/opt/homebrew/opt/lld -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE= -DKERNEL_TESTS=$T > build/cfg 2>&1 || { tail -n 12 build/cfg; exit 1; }
+            cmake --build $K-$T -j3 > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; tail -n 5 build/make; exit 1; }
+            LLVM_PREFIX=$L LLD_PREFIX=/opt/homebrew/opt/lld tools/regen-halls-symtab.sh $K-$T > build/sym 2>&1 || { tail -n 12 build/sym; echo "THE LINK WITH THE SYMBOL TABLE FAILED"; bad=1; }; tail -n 1 build/sym
+            echo "suite $T: $(grep -c 'warning:' build/make) warnings"; LLVM_PREFIX=$L python3 tools/check-kernel-stack.py --elf $K-$T/thylacine.elf 2>&1 | tail -n 3; [ "${PIPESTATUS[0]}" = 0 ] || { echo "FAIL stack, suite $T"; bad=1; }
+          done; exit $bad

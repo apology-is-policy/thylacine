@@ -33,7 +33,7 @@ Grouped by what they are for, since the file is long:
 | bring-up | `mmu_enable`, `mmu_program_this_cpu`, `mmu_retire_ttbr0_identity` |
 | kernel views | `mmu_map_mmio`, `pa_to_kva` / `kva_to_pa` (in `page.h`) |
 | kernel stack range | `mmu_kstack_map`, `mmu_kstack_unmap` |
-| per-Proc tables | `proc_pgtable_create` / `_destroy`, `mmu_install_user_pte[_attr](as, exempt, ..)` (1 on an identical leaf), `mmu_replace_user_pte_attr` (the COW break's in-place leaf replace), `mmu_user_pte_admits` (the fault path's resolved-by-a-peer probe), `mmu_uninstall_user_range(as, ..)` (returns the leaves cleared) and `_keep_tables` (the fork's clear) -- the tables charged and reclaimed since B-1a' (below) |
+| per-Proc tables | `proc_pgtable_create` / `_destroy`, `mmu_install_user_pte[_attr](as, exempt, ..)` (1 on an identical leaf), `mmu_replace_user_pte_attr` (the COW break's in-place leaf replace), `mmu_user_pte_admits` (the fault path's resolved-by-a-peer probe), `mmu_uninstall_user_range(as, ..)` (returns the leaves cleared), `mmu_clear_user_range` with `mmu_clear_end` (the same with the wait and some tables left for later) -- the tables charged and reclaimed since B-1a' (below) |
 | self-modification | `mmu_patch_text`, `arch_icache_sync_range` |
 | cross-Proc | `mmu_cross_proc_read` / `_write` |
 | W^X | none: the leaf encoders check every value through `pte_violates_wxe` (static in production; the tests' declaration is under `KERNEL_TESTS`) |
@@ -541,14 +541,14 @@ recycled memory: the count is load-bearing and the scan is its witness, at
 one page read per table freed), then `free_pages` (the pool takes the page
 back) and `addrspace_uncharge_table`. Serialisation is the caller's: every
 install, uninstall and reclaim of a tree runs under that address space's lock
-(the fault path, the detach, the decommit, the protect, the clone's phase 1),
+(the fault path, the detach, the decommit, the protect, a fork's copy),
 so the counts are plain increments and a parent-entry write never races a
 peer's walk-and-grow.
 
 What it costs and what it buys: a first touch in a fresh region charges its
 data page and three tables (the tests' `pages_of(as) = page_count -
 pgtable_pages` is the data view); a protect to none or a decommit reclaims
-them, down to the L0 entry (a clone's phase-1 clear keeps them, below); a
+them, down to the L0 entry (a fork's clear keeps them, below); a
 sole-holder COW break used to churn the table of a page alone in its L3
 (uninstall-then-install), and a fork used to reclaim every table under every
 COW range -- both gone since the round-2 close (below). `/proc/<pid>/status`
@@ -573,7 +573,7 @@ which respects no lock the faulter holds: at the pool's edge a peer's
 allocation takes the released pages and the Proc is terminated for writing a
 page it already holds -- SMP-only, non-deterministic, the round-2 audit's F9.
 And every sparse break paid a table free (TLBI + the verify scan) and an
-allocation; `addrspace_clone`'s phase 1 reclaimed every table under every COW
+allocation; `addrspace_clone` reclaimed every table under every COW
 range, so a forked parent rebuilt all of them one fault at a time.
 
 **`mmu_replace_user_pte_attr(as, exempt, va, pa, prot, mair)`** is the break's
@@ -622,12 +622,14 @@ one wait for the other CPUs at its end for the leaves of however many tables, an
 of the emptied tables given back in it. Each of those has a wait of its own (`user_table_free`), before
 that end: an unmap's hold gives back at most 64 leaf tables with what they empty above them, so it
 waits 129 times when each is alone in its GiB. The first that stays is named, and `mmu_reclaim_tables` gives those
-back later, in pieces. An unmap's one hold uses them ([[sub-kernel-vma]]).
+back later, in pieces. An unmap's one hold uses them ([[sub-kernel-vma]]), and since 2026-12-26
+every hold that takes leaves of several mappings: the pieces that go ahead, a protect's range, a
+fork's copy. Those waited once for each mapping, up to 256 times in a hold.
 
-**`mmu_uninstall_user_range_keep_tables`** is the same range clear without the
-reclaim (a static `uninstall_range` sits behind all three public
-forms, which now return the number of valid leaves cleared -- what a FILE
-mapping's holder is refunded, [[sub-kernel-vma]]). The clone's phase 1 uses it:
+**With `tables` 0 the same clear keeps every table** (a static `uninstall_range` sits behind both
+public forms, which return the number of valid leaves cleared -- what a FILE
+mapping's holder is refunded, [[sub-kernel-vma]]). A fork's copy uses it so, and an unmap for the
+lent leaves it sends ahead:
 every leaf it takes the parent re-faults, so the emptied tables stay linked --
 charged, at occupancy 0 -- for the re-installs to find, as Linux keeps the
 parent's tables across fork. An empty linked table is a state the install

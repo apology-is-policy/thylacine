@@ -1287,6 +1287,14 @@ already describes it, because by then the substrate matches the description.
 > allocation. Hashing it by page index is a recorded seam, to be taken if it ever
 > measures.
 
+> **Since 2026-12-26 the copy goes in pieces** (ARCH 6.5, votes 31 to 33;
+> `specs/fork_copy.tla`). What follows is L-4b-2 as it was built, and its reasons
+> hold. But the clone is made empty and filled mapping by mapping
+> (`burrow_clone_empty`, `burrow_clone_some`), the parent's leaves of a piece go
+> in the hold that shares its pages and not all of them first, and the space
+> stands still, faults included, until the copy has ended. That is what now
+> closes the window #134 is about.
+>
 > **As built (L-4b-2).** Three pieces, in the order the dependency forces:
 > `burrow_clone_cow` (dupseg — a separate Burrow, the same page pointers, one
 > `cow_page_get` per resident slot), `addrspace_clone` (the address-space half),

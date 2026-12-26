@@ -100,6 +100,15 @@ that are not obvious.
   leg, masked, on a kernel thread and requires the park on `debug_rendez` and
   no return until the stop lifts; a `child_exit` is its control, one variable
   away ([[sub-kernel-notes]]).
+- `sleep_brief(r, cond, arg)` (2026-12-26) is for a wait that nothing but CPUs bounds: the wait
+  for a fork's copy ([[sub-kernel-addrspace]]), through `poll_block_brief_locked`. It publishes
+  no kind, so to the pick of a caught note the thread is in no wait: it may be designated and
+  keeps what it is designated for. Published as a wait that holds, it made a sibling's `poll`
+  end with `-T_E_INTR` in its place (audit round 41, F1). And only a death that is decided ends
+  it (`thread_death_decided`: group death, an exec's doom, or a committed death), not a terminate
+  latch, which would decide a death that the queue has behind a handler (F2). A stop ends it
+  where the caller has set `stop_unwinds`, as `addrspace_await_copy` does. A wait that a server,
+  a peer or a person can stretch must not use it.
 - `wakeup(r)` wakes the at-most-one sleeper; a no-op if none. Returns
   whether it woke anyone. Safe from IRQ context.
 - **The producer's obligation**: make `cond` true *before* calling
@@ -162,10 +171,11 @@ returning immediately avoids a pointless loop.
 **The unwind mode.** `sleep`, `sleep_noteintr` and `sleep_death_only` share
 one core, `sleep_common`, which takes what may end the wait early as an enum,
 each tier including the one before it: group death (`SLEEP_UNWIND_DEATH`),
-the terminate latch (`SLEEP_UNWIND_TERMINATE`), a caught note
-(`SLEEP_UNWIND_NOTE`). Both die-checks, the registered one and the prompt one,
-read the predicate the mode names: `thread_group_death_pending` for death
-alone, `thread_die_pending` otherwise. Neither reads a reader latch: the
+a committed death (`SLEEP_UNWIND_BRIEF`), the terminate latch
+(`SLEEP_UNWIND_TERMINATE`), a caught note (`SLEEP_UNWIND_NOTE`). Both
+die-checks, the registered one and the prompt one, read the predicate the mode
+names: `thread_group_death_pending`, `thread_death_decided`, and
+`thread_die_pending` for the last two. Neither reads a reader latch: the
 elected 9P reader unwinds at any byte, like every sleeper (ARCH 8.8.1.1, since
 2026-10-06). A stop-unwinding 9P reader never waits death-only (its recv is an
 ordinary sleep), and `sleep_common` extincts if one reaches the stop detour in
@@ -195,7 +205,8 @@ the backref stays valid until it resumes.
   reader role and parks the thread itself. The elected 9P reader holds
   `stop_unwinds` for its whole recv, because a reader parked in place would
   hold the role and freeze every survivor sharing the client; every other
-  wait inside the client sets it too. The reader unwinds at any byte of a
+  wait inside the client sets it too, and so does a wait for a fork's copy while it holds
+  other copies off ([[sub-kernel-addrspace]]). The reader unwinds at any byte of a
   frame: the client keeps what it has read (`rx_got`) and the next reader
   resumes it ([[dec-2026-10-06-seam90-unwind-any-byte]]). From 2026-07-19 to
   2026-10-06 a reader mid-frame blocked through a stop, a death and a caught
