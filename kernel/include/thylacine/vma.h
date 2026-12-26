@@ -391,17 +391,18 @@ struct vma_gone {
 // The same detach for a range of any length: one hold decides, takes the range from its
 // addresses and re-shapes, all as above, but releases SCHED_LOOP_STRIDE pages at most. A
 // mapping past that leaves the list as it is, with its pages, its charge and its hold on
-// the Burrow; a mapping the range cuts leaves in part, as a mapping of its own. So
+// the Burrow; a mapping the range cuts leaves in part, as a mapping of its own. The hold is
+// as long as the range has mappings, but one walk over them decides, and where the space
+// has no other record of any (vma_in_list_alone) the rest leave in one step. So
 // NoOrphan holds with `leaving` counted among the mappings (capacity.tla, Unmap and
 // ReleaseLeft), and two calls have to know of it:
 //   - the anonymous merge, which would map the slots of a page that is leaving, extends no
 //     Burrow that has more mappings than the list shows (burrow_lazy_extend);
-//   - a fork copies whole Burrows, so it finishes what is leaving first
-//     (burrow_fork_ahead).
-// With no struct for a part, that part is released in the hold. A shared-in mapping never
-// leaves, for its sharer's teardown looks for it in the list or not at all; nor does a
-// device window, whose claim is free when the unmap returns. The leaves of either go in the
-// hold, and past GONE_TABLES the tables they empty after it.
+//   - a fork's copy stands on a list that does not change, so nothing leaves while it runs
+//     (burrow_leaving_finish).
+// With no struct for a part, that part is released in the hold. A device window never
+// leaves: its claim is free when the unmap returns. Its leaves go in the hold, and past
+// GONE_TABLES the tables they empty after it.
 #define GONE_TABLES 64u
 //
 // *out is written on every path. Caller holds as->lock, then calls burrow_gone_end.
@@ -519,8 +520,11 @@ void vma_leaves_refund_in(struct AddrSpace *as, const struct Vma *v, u32 n);
 long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi);
 
 // The part of that which is `v`'s, for a caller that walks the range itself: a walk from
-// the head for each mapping would be quadratic under the lock.
+// the head for each mapping would be quadratic under the lock. vma_clear_one_in puts the wait
+// for the other CPUs off to mmu_clear_end: one for all the mappings of a hold.
+struct user_clear;
 long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi);
+long vma_clear_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi, struct user_clear *c);
 
 // The space has paid for the whole eager block that the mapping at `vaddr` names.
 // CALLER holds as->lock, or a space nobody else has.

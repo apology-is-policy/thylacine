@@ -348,8 +348,10 @@ hangup, leave it orderly. Witnesses: `spawn_root.goes_when_ended` (a Proc that
 serves itself a file over two pipes, holds a lock on it and answers no more, ended
 by one kill and by its parent's end; a plain one waits for the second) and
 `proc.kill_forces_final_close`. `loom_free`'s SQPOLL join does not ride
-`exit_close_active` any more: it sets its own `kthread_join_active`, which
-holds every death, forced or not ([[sub-kernel-loom]]).
+`exit_close_active` any more: it sets `death_held`, which holds every death,
+forced or not ([[sub-kernel-loom]]). So does a thread that has to change its space
+as it dies and finds a fork copying it (`addrspace_lock_to_finish`,
+[[sub-kernel-addrspace]]). Neither waits for a server.
 
 Because the closer reads no death, a stop must not park it either: group death
 clears no stop owner, and a closer parked for a stop would hold the dying Proc
@@ -543,7 +545,10 @@ ZOMBIE in that same global hold, so `wait_pid_for` never sees a ZOMBIE with a
 thread still live (`thread_reap.tla` `ZombieImpliesAllExiting`). The
 clear-child-tid store follows the commit and cannot sleep: the FILE page-in
 refuses a thread that is not RUNNING ([[sub-kernel-fault]],
-[[seam-exiting-tails-never-sleep]]).
+[[seam-exiting-tails-never-sleep]]). So the thread holds forks' copies off
+from before the commit until it is made (`addrspace_hold_copies`, [[sub-kernel-addrspace]]).
+A death that the delivery of a note comes upon gives back, first of all, the hold that the
+delivery had (`notes_let_copies` in `exits_term`, [[sub-kernel-notes]]).
 A bucket's lock and `wait_lock` never nest (torpor drops its lock before
 `tsleep`). `smp_resched_others` and the IPI handler take no locks. No ABBA.
 
