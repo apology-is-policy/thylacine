@@ -771,8 +771,9 @@ static inline long t_puts(const char *buf, size_t len) {
     return x0;
 }
 
-// t_putstr — convenience wrapper: write a NUL-terminated string via t_puts.
-// Computes strlen inline (no libc dependency).
+// t_putstr — convenience wrapper: write a NUL-terminated string to the log via
+// t_puts. Computes strlen inline (no libc dependency). A screen need not show the
+// log: what a person has to know goes to a console descriptor.
 __attribute__((always_inline))
 static inline long t_putstr(const char *s) {
     size_t n = 0;

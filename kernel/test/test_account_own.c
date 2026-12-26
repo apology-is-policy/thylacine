@@ -3,11 +3,14 @@
 // test_voucher.c's and test_retain.c's.
 #include "test.h"
 
+#include <thylacine/9p_attach.h>
+#include <thylacine/9p_session.h>
 #include <thylacine/addrspace.h>
 #include <thylacine/allowance.h>
 #include <thylacine/burrow.h>
 #include <thylacine/dma_handle.h>
 #include <thylacine/errno.h>
+#include <thylacine/larder.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
@@ -135,7 +138,7 @@ void test_account_own_limit_is_asked_before_the_pool(void) {
     struct Thread *t = NULL;
     u32 parked = 0;
     g_own_reclaims = 0;
-    capacity_reclaim_fn was = capacity_swap_reclaim_for_test(own_reclaim);
+    capacity_reclaim_only_for_test(own_reclaim);
     struct Proc *p = proc_alloc();
     OC(own_begin(&o) && p, "two accounts and a Proc");
     test_proc_adopt(p, o.a);
@@ -153,7 +156,7 @@ void test_account_own_limit_is_asked_before_the_pool(void) {
 done:
     if (t) thread_free(t);
     if (parked) capacity_pool_unpark_for_test(parked);
-    (void)capacity_swap_reclaim_for_test(was);
+    capacity_reclaim_restore_for_test();
     if (p) {
         p->state = PROC_STATE_ZOMBIE;
         proc_free(p);
@@ -725,5 +728,99 @@ done:
     if (b) account_unref(b);
     error = own_end(&o, error);
     if (!error && (voucher_live_for_test() != vouchers || voucher_makers_live_for_test() != makers)) error = "a voucher is left";
+    TEST_ASSERT(error == NULL, error);
+}
+
+// A 9P session of a user's. What it costs from the start is asked of the attacher's limits. What
+// its tables grow by is on whoever makes them grow, or, where a thread of the kernel's does, on
+// the attacher. That is counted alone, for they grow under a lock below which no account's lock
+// may be taken. What the session caches is on neither: it is the system cache's.
+#define SES_TAGS (3u * P9_TAG_CHUNK)
+#define SES_GROW 4u         // two pages of directory, and two chunks
+static struct p9_session g_ses;
+static struct larder g_ses_cache;
+static struct MemoryAccount *volatile g_ses_user;
+static volatile u64 g_ses_grew, g_ses_read, g_ses_cached;
+static u8 g_ses_page[LARDER_PAGE_SIZE];
+static bool ses_open(struct MemoryAccount *payer) {
+    if (p9_session_init(&g_ses, 0, 8192) != 0) return false;
+    p9_session_use_pool(&g_ses, payer, NULL, 0);
+    return true;
+}
+static void ses_program(void *arg) {
+    (void)arg;
+    struct MemoryAccount *a = g_ses_user, *cache = account_system_cache();
+    test_proc_adopt(current_thread()->proc, a);
+    u64 was = USED(a);
+    bool grown = p9_session_reserve_tags(&g_ses, SES_TAGS) == 0;
+    g_ses_grew = grown ? USED(a) - was : 0u;
+    was = USED(a);
+    u64 cached = USED(cache);
+    larder_page_install(&g_ses_cache, larder_gen_snapshot(&g_ses_cache), 7, 0, 1, g_ses_page, LARDER_PAGE_SIZE);
+    g_ses_read   = USED(a) - was;
+    g_ses_cached = g_ses_cache.page_bufs == 1u ? USED(cache) - cached : 0u;
+    exits("ok");
+}
+
+void test_account_own_a_session_and_what_it_caches(void) {
+    struct own o;
+    const char *error = NULL;
+    struct p9_session_charge c = { 0, NULL };
+    bool open = false;
+    struct Proc *p = proc_alloc();
+    larder_init(&g_ses_cache);
+    larder_use_pool(&g_ses_cache);
+    g_ses_grew = g_ses_read = g_ses_cached = 0u;
+    OC(own_begin(&o) && p, "two accounts and a Proc");
+    test_proc_adopt(p, o.a);
+
+    OC(p9_session_charge(p, 4096, 4096, &c) && c.pages != 0u && META(o.a) == c.pages, "a session is on the attacher");
+    u32 price = c.pages;
+    p9_session_refund(&c);
+    OC(META(o.a) == 0u, "until it ends");
+    OC(own_limit(o.up, CLASS_META, price + OWN_META - 1u), "one page too few for it");
+    u32 pool = capacity_pool_charged();
+    u64 told = o.a->refused;
+    OC(!p9_session_charge(p, 4096, 4096, &c) && c.pages == 0u, "is a refusal");
+    OC(META(o.a) == 0u && capacity_pool_charged() == pool && o.a->refused > told, "that costs nothing and is told");
+    OC(own_limit(o.up, CLASS_META, ACCOUNT_LIMIT_NONE), "no limit");
+    u32 parked = capacity_pool_pages() - capacity_pool_charged();
+    capacity_reclaim_only_for_test(NULL);
+    capacity_pool_park_for_test(parked);
+    told = o.a->refused;
+    bool had = p9_session_charge(p, 4096, 4096, &c);
+    capacity_pool_unpark_for_test(parked);
+    capacity_reclaim_restore_for_test();
+    OC(!had && META(o.a) == 0u && o.a->refused == told + 1u, "a full pool's refusal leaves nothing either");
+
+    // This thread is the kernel's.
+    OC(own_limit(o.a, CLASS_ALLOC, 1), "a limit of one page");
+    OC((open = ses_open(o.a)) && p9_session_reserve_tags(&g_ses, SES_TAGS) == 0, "tables that a kernel thread makes grow");
+    OC(USED(o.a) == SES_GROW, "are the attacher's, and past its limit");
+    p9_session_destroy(&g_ses);
+    open = false;
+    OC(USED(o.a) == 0u, "until the session ends");
+    u64 root = USED(account_root());
+    OC((open = ses_open(NULL)) && p9_session_reserve_tags(&g_ses, SES_TAGS) == 0 && USED(account_root()) >= root + SES_GROW,
+       "and the root's, where the system attached it");
+    p9_session_destroy(&g_ses);
+    open = false;
+
+    OC((open = ses_open(o.up)), "a session that somebody else attached");
+    g_ses_user = o.a;
+    int status = -1, pid = rfork(RFPROC, ses_program, NULL);
+    OC(pid > 0 && wait_pid(&status) == pid, "a program with an account of its own");
+    OC(g_ses_grew == SES_GROW, "what it makes the tables grow by is on its account");
+    OC(USED(o.a) == SES_GROW, "and stays there past its end");
+    OC(g_ses_cached > 1u && g_ses_read == 0u, "what it reads into the cache is the system cache's alone");
+done:
+    if (open) p9_session_destroy(&g_ses);
+    larder_destroy(&g_ses_cache);
+    p9_session_refund(&c);
+    if (p) {
+        p->state = PROC_STATE_ZOMBIE;
+        proc_free(p);
+    }
+    error = own_end(&o, error);
     TEST_ASSERT(error == NULL, error);
 }

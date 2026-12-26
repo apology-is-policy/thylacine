@@ -111,6 +111,7 @@ static void loom_drop_pin_settling(struct Loom *l, struct Burrow *b, struct reta
 // ---- threads, sleep and wakeup
 struct Thread {
     bool woken;
+    struct Proc *proc;                       // none: nothing here is stopped or dies
     pthread_t pt;
     u32 defer_depth;
     struct poll_defer_chain lock_owed;
@@ -200,6 +201,8 @@ int wakeup(struct Rendez *r) {
     return t != NULL;
 }
 static bool irqs_masked(void) { return false; }
+static bool thread_die_pending(const struct Thread *t) { (void)t; return false; }
+int proc_stop_sleeper_park(struct Thread *t) { (void)t; return 0; }
 static bool sched_yield_hint(void) {
     sched_yield();
     return true;
@@ -513,8 +516,9 @@ static void *server(void *arg) {
 #define RING_SIZE 65536
 enum { OP_NOP, OP_FAIL, OP_ASYNC, OP_STREAM };
 // What a ring's program is like: small rings and many LINKs and DRAINs; long, and every op with a
-// round trip of its own before its submit; or neither. Any: each ring draws one.
-enum shape { SHAPE_ANY, SHAPE_LINKED, SHAPE_STATS, SHAPE_PLAIN };
+// round trip of its own before its submit; or neither. Solo: one thread, which goes by what a wait
+// promises. Any: each ring draws one.
+enum shape { SHAPE_ANY, SHAPE_LINKED, SHAPE_STATS, SHAPE_PLAIN, SHAPE_SOLO };
 static enum shape g_shape;
 static u32 g_polled_percent, g_users, g_seed;
 static u64 g_min_rings, g_deadline;
@@ -558,6 +562,7 @@ static void note_kick(const struct Rendez *r) {
     if (t_looks && t_me != KTHREAD && R.l && r == &R.l->sqpoll_park) count(&n_kicks);
 }
 static u64 n_rings, n_polled, n_one_waiter, n_links, n_ops, n_streams, n_more, n_stats, n_stats_held;
+static u64 n_solo_waits, n_solo_polls, n_solo_slept, n_bad_slots;
 
 // A directory op asks its parent's mode first: a round trip with nothing but the op's reservation
 // to show for it. This server answers it late, never while a sibling sleeps over what it could take.
@@ -625,8 +630,8 @@ static void *kthread(void *arg) {
 }
 
 static void new_ring(void) {
-    static const enum shape draw[4] = {SHAPE_LINKED, SHAPE_STATS, SHAPE_PLAIN, SHAPE_PLAIN};
-    enum shape shape = g_shape == SHAPE_ANY ? draw[rnd() % 4] : g_shape;
+    static const enum shape draw[5] = {SHAPE_LINKED, SHAPE_STATS, SHAPE_PLAIN, SHAPE_PLAIN, SHAPE_SOLO};
+    enum shape shape = g_shape == SHAPE_ANY ? draw[rnd() % 5] : g_shape;
     u32 sq = 1u << rnd() % (shape == SHAPE_LINKED ? 2 : 4), cq = sq * (1u + rnd() % 2);
     struct Loom *l = calloc(1, sizeof *l);
     u8 *mem = calloc(1, RING_SIZE);
@@ -655,11 +660,11 @@ static void new_ring(void) {
     R.sq = sq;
     R.cq = cq;
     R.open = true;
-    R.users = g_users == 2 ? 2 : 2 + rnd() % 2;
+    R.users = shape == SHAPE_SOLO ? 1 : g_users == 2 ? 2 : 2 + rnd() % 2;
     R.want = shape == SHAPE_STATS ? MAX_OPS : 1 + rnd() % (rnd() % 4 ? 12 : MAX_OPS);
     R.link_percent = shape == SHAPE_LINKED ? 50 : rnd() % 3 ? 0 : rnd() % 30;
     R.by_flag = rnd() % 2;
-    R.one_waiter = rnd() % 2;
+    R.one_waiter = shape != SHAPE_SOLO && rnd() % 2;
     R.polled = rnd() % 100 < g_polled_percent;
     __atomic_store_n(&g_loom_fanin_test_cap, rnd() % 4 ? 0u : 1u, __ATOMIC_RELAXED);
     if (R.polled) {
@@ -704,6 +709,13 @@ static void publish(void) {
     u32 *array = (u32 *)(R.mem + SQ_ARRAY);
     for (u32 k = 1 + rnd() % R.sq; k && R.published < R.want; k--) {
         if (R.sq_tail - __atomic_load_n(&h->sq_head, __ATOMIC_ACQUIRE) >= R.sq) break;
+        if (R.shape == SHAPE_SOLO && rnd() % 6 == 0) {      // a slot that names no entry: dropped, and nothing completes
+            __atomic_store_n(&array[R.sq_tail % R.sq], R.sq + rnd() % 9, __ATOMIC_RELEASE);
+            __atomic_store_n(&h->sq_tail, ++R.sq_tail, __ATOMIC_SEQ_CST);
+            n_bad_slots++;
+            progress();
+            continue;
+        }
         struct loom_sqe e = {0};
         u32 r = rnd() % 100, slot = R.sq_tail % R.sq, id = R.published;
         e.user_data = id;
@@ -782,6 +794,44 @@ static void use_ring(void) {
     }
 }
 
+// The ring's only thread. While an op of its is not done, an ENTER that waits for one completion
+// comes back with one, and a poll of the ring ends when there is one. On a polled ring it enters
+// when the flag asks for it, and otherwise as it likes.
+static void use_ring_alone(void) {
+    struct Loom *l = R.l;
+    struct loom_ring_hdr *h = header();
+    for (;;) {
+        reap();
+        if (rnd() % 4) publish();
+        if (R.ended == R.want) return;
+        bool live = R.published != R.ended;
+        u32 n = R.sq_tail - __atomic_load_n(&h->sq_head, __ATOMIC_ACQUIRE);
+        bool parked = __atomic_load_n(&h->flags, __ATOMIC_SEQ_CST) & LOOM_RING_SQ_NEED_WAKEUP;
+        if (R.polled && live && !(n && parked) && rnd() % 2) {
+            struct Rendez r;
+            struct poll_waiter pw;
+            rendez_init(&r);
+            poll_waiter_init(&pw, &r);
+            n_solo_polls++;
+            if (!loom_poll(l, POLLIN, &pw)) {
+                n_solo_slept++;
+                sleep(&r, loom_cqw_cond, &pw);
+            }
+            poll_waiter_list_unregister(&pw);
+            continue;
+        }
+        t_offer = R.sq_tail;
+        t_looks = false;
+        int rc = loom_enter(l, n, 1, 0);
+        if (rc < 0) die("an ENTER returned %d", rc);
+        if (rc) progress();
+        n_solo_waits += live;
+        if (live && __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == R.cq_head)
+            die("%s ring: an ENTER that waits for one completion came back without, %u ops of %u to come",
+                R.polled ? "polled" : "plain", R.published - R.ended, R.published);
+    }
+}
+
 static void close_ring(void) {
     spin_lock(&R.handle);
     bool mine = R.open;
@@ -817,7 +867,8 @@ static void *user(void *arg) {
         barrier();
         if (over) return NULL;
         if (t_me < R.users) {
-            use_ring();
+            if (R.shape == SHAPE_SOLO) use_ring_alone();
+            else use_ring();
             close_ring();
         }
         barrier();
@@ -893,7 +944,10 @@ int main(int argc, char **argv) {
     __atomic_store_n(&g_stop, true, __ATOMIC_RELEASE);
     for (u32 i = 0; i < CLIENTS; i++) pthread_join(servers[i], NULL);
     pthread_join(dog, NULL);
-    printf("{\"one_waiter\": %llu, \"links\": %llu, \"kicks\": %llu, ", (unsigned long long)n_one_waiter,
+    printf("{\"solo_waits\": %llu, \"solo_polls\": %llu, \"solo_slept\": %llu, \"bad_slots\": %llu, ",
+           (unsigned long long)n_solo_waits, (unsigned long long)n_solo_polls, (unsigned long long)n_solo_slept,
+           (unsigned long long)n_bad_slots);
+    printf("\"one_waiter\": %llu, \"links\": %llu, \"kicks\": %llu, ", (unsigned long long)n_one_waiter,
            (unsigned long long)n_links, (unsigned long long)n_kicks);
     printf("\"rings\": %llu, \"polled\": %llu, \"ops\": %llu, \"streams\": %llu, \"more\": %llu, "
            "\"replies\": %llu, \"pumped\": %llu, \"by_another_reader\": %llu, \"refused\": %llu, "

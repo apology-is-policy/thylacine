@@ -2,6 +2,7 @@
 // (P5-attach-create). Per `kernel/include/thylacine/9p_attach.h`.
 
 #include <thylacine/9p_attach.h>
+#include <thylacine/memaccount.h> // the session's charge
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_spoor_transport.h>
 #include <thylacine/9p_srvconn_transport.h>
@@ -27,6 +28,7 @@
 
 #include "../arch/arm64/timer.h"
 #include "../mm/slub.h"
+#include "../mm/phys.h"            // capacity_charge
 
 _Static_assert(P9_ATTACHED_MAGIC == 0x50394154u, "attach magic drift");
 
@@ -140,6 +142,47 @@ void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg) {
     spin_unlock(&g_p9_ctl_lock);
 }
 
+static u32 block_pages(size_t bytes) {
+    u32 n = 1;
+    while (((size_t)n << PAGE_SHIFT) < bytes) n <<= 1;
+    return n;
+}
+
+bool p9_session_charge(const struct Proc *payer, size_t recv_cap, u32 msize,
+                       struct p9_session_charge *out) {
+    *out = (struct p9_session_charge){ 0, NULL };
+    if (proc_resource_exempt(payer)) return true;
+    // And the closer that a silent server can keep (closer_main): a thread of the
+    // kernel's, one for each session it stalls.
+    u32 pages = block_pages(sizeof(struct p9_client)) + block_pages(recv_cap) + THREAD_POOL_PAGES;
+    if (msize > P9_CLIENT_OUT_BUF_MAX) pages += block_pages(msize);
+    struct MemoryAccount *a = payer->account;
+    if (!account_admit(a, CLASS_META, pages)) return false;
+    if (!capacity_charge(pages, false)) {
+        account_refund(a, CLASS_META, pages);
+        account_refused(a);
+        return false;
+    }
+    if (a) account_ref(a);
+    *out = (struct p9_session_charge){ pages, a };
+    return true;
+}
+
+void p9_session_refund(struct p9_session_charge *c) {
+    if (c->pages == 0) return;
+    capacity_uncharge(c->pages);
+    if (c->sponsor) {
+        account_refund(c->sponsor, CLASS_META, c->pages);
+        account_unref(c->sponsor);
+    }
+    *c = (struct p9_session_charge){ 0, NULL };
+}
+
+void p9_attached_take_charge(struct p9_attached *a, struct p9_session_charge *c) {
+    a->charge = *c;
+    *c = (struct p9_session_charge){ 0, NULL };
+}
+
 struct p9_attached *p9_attached_create(
         struct p9_transport_ops transport_ops,
         size_t                  recv_cap,
@@ -160,8 +203,8 @@ struct p9_attached *p9_attached_create(
     struct p9_attached *a = kmalloc(sizeof(*a), KP_ZERO);
     if (!a) { if (out_err) *out_err = -T_E_NOMEM; return NULL; }
 
-    // The p9_client struct is ~36 KiB (it inlines the DEFAULT-tier
-    // out_buf_inline = P9_CLIENT_OUT_BUF_MAX = 32 KiB; a bulk-msize session
+    // The p9_client struct is ~50 KiB (it inlines the DEFAULT-tier
+    // out_buf_inline = P9_CLIENT_OUT_BUF_MAX = 32 KiB, and four tag chunks; a bulk-msize session
     // additionally kmallocs an msize-sized out_buf at init -- CF-3 B);
     // kmalloc routes large requests through alloc_pages (slub.c bypass at
     // SLUB_MAX_OBJECT_SIZE).
@@ -294,6 +337,7 @@ static void attached_destroy_inner(struct p9_attached *a) {
     a->magic = 0;
     kfree(a->recv_buf);
     kfree(a->client);
+    p9_session_refund(&a->charge);
 
     // F2: release transport ownership AFTER p9_client_destroy. The
     // p9_client's transport_ops vtable holds the adapter pointer as a
@@ -424,9 +468,19 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     // does the refusal of a conn taken already (below: *out_err 0, and the
     // caller must not tear it down); every other post-init failure goes through
     // the adapter's close, which tears cn down.
+    struct p9_session_charge charge;
+    if (!p9_session_charge(who, srvconn_msize(cn), srvconn_msize(cn), &charge)) {
+        if (out_err) *out_err = -T_E_NOMEM;
+        return NULL;
+    }
     struct p9_srvconn_transport *adapter = kmalloc(sizeof(*adapter), KP_ZERO);
-    if (!adapter) { if (out_err) *out_err = -T_E_NOMEM; return NULL; }
+    if (!adapter) {
+        p9_session_refund(&charge);
+        if (out_err) *out_err = -T_E_NOMEM;
+        return NULL;
+    }
     if (p9_srvconn_transport_init(adapter, cn) != 0) {
+        p9_session_refund(&charge);
         kfree(adapter);
         if (out_err) *out_err = -T_E_IO;
         return NULL;
@@ -442,6 +496,7 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     // the deadline is written. The first mount keeps the conn, so the adapter's
     // reference goes without the close's teardown, and the answer is the bare -1.
     if (!srvconn_set_kernel_attached(cn)) {
+        p9_session_refund(&charge);
         srvconn_unref(cn);
         p9_srvconn_transport_destroy(adapter);
         kfree(adapter);
@@ -478,6 +533,7 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
         // adapter still holds its srvconn_ref; its close drops it AND tears cn
         // down (EOF both rings).
         struct p9_transport_ops cops = p9_srvconn_transport_ops(adapter);
+        p9_session_refund(&charge);
         if (cops.close) (void)cops.close(cops.ctx);
         p9_srvconn_transport_destroy(adapter);
         kfree(adapter);
@@ -505,7 +561,14 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     if (att->client) {
         p9_client_set_ends(att->client, cn->peer_principal, cn->server_principal);
         p9_client_set_server(att->client, srvconn_server_stripes(cn));
+        // The server's word fills the cache, so both ends have to be the system's, and the
+        // far one not a relay of somebody else's: login attaches a home that a proxy running
+        // as the user serves.
+        if (!proc_resource_exempt(who) || cn->server_principal != PRINCIPAL_SYSTEM ||
+            srvconn_cape(cn) || srvconn_remote(cn))
+            p9_client_use_pool(att->client, charge.sponsor);
     }
+    p9_attached_take_charge(att, &charge);
 
     // B1 per-attach loose mode (I-38 opt-in), the identity cape and the remote
     // declaration: stamped on the still-private client BEFORE the root Spoor
@@ -654,6 +717,7 @@ static void closer_enqueue_locked(struct p9_attached *a,
     a->closer_tail = e;
     __atomic_store_n(&a->closes_queued, a->closes_queued + 1u, __ATOMIC_RELEASE);
     g_closer_st.pending++;
+    if (e->job) g_closer_st.jobs_left++;
     // A busy session's closer takes the entry before it lets go of the
     // session; a queued one is already waiting for a closer.
     if (a->closer_busy || a->closer_queued) return;
@@ -930,7 +994,10 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
             else if (live) g_closer_st.refused++;
             else           g_closer_st.dropped++; // the session died: its fids too
         }
-        if (e->job)    g_closer_st.jobs++;
+        if (e->job) {
+            g_closer_st.jobs++;
+            g_closer_st.jobs_left--;
+        }
         if (jlost)     g_closer_st.job_errors++;
         g_closer_st.pending--;
         __atomic_store_n(&a->closes_done, a->closes_done + 1u, __ATOMIC_RELEASE);
@@ -1139,6 +1206,13 @@ int p9_closer_start(void) {
     g_closer_spawning = true;
     spin_unlock(&g_closer_lock);
     return closer_spawn() ? 0 : -1;
+}
+
+u32 p9_closer_jobs_left(void) {
+    spin_lock(&g_closer_lock);
+    u32 n = g_closer_st.jobs_left;
+    spin_unlock(&g_closer_lock);
+    return n;
 }
 
 #ifdef KERNEL_TESTS

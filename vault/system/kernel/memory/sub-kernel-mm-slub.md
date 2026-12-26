@@ -51,7 +51,8 @@ structs; requests above `SLUB_MAX_OBJECT_SIZE` (2048) bypass to
   (`kmem_cache_test_refuse`, tests build), and asserts each unwind leaves nothing.
   `kmem_cache_test_balance` is what the thread has allocated since then, less what it has
   freed. Both see kmalloc's requests above 2048 bytes too, which no cache serves: the
-  refusal has the name `kmalloc-large` for them.
+  refusal has the name `kmalloc-large` for them. `kmalloc_user` takes part in both under that
+  name, since `kfree` counts what it gave.
   The lever sits beside the real allocation, so a refusal leaves by the path a
   shortfall takes. A thread's fork shape, with a copied handle table, is not driven.
 - `kmem_cache_destroy(c)` (tests build only) — **caller-quiesce contract** (RW-1 F-S2:

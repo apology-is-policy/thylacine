@@ -12,14 +12,14 @@
 use ::alloc::{format, string::String, vec, vec::Vec};
 use kaua_term::{
     wire::{encode_input, parse_record, FrameDecoder, Input},
-    Record,
+    Control, Record,
 };
 use libthyla_rs::{
     env,
     fs::{self, File},
     io::{Read, Write},
     process::{pipe, Child, Command, Stdio},
-    time::monotonic_ns,
+    time::{monotonic_ns, sleep, Duration},
     *,
 };
 
@@ -42,17 +42,29 @@ pub(crate) struct Tile {
     pub(crate) cells: Vec<char>,
     cols: usize,
     pub(crate) rows: usize,
+    /// The status that the terminal gave for its program.
+    pub(crate) exit: Option<i32>,
 }
+
+/// What `listen` says when there is no more to hear.
+pub(crate) const ENDED: &str = "the tile has ended";
+/// How long halcyond waits for the terminal of a closed pane before it kills it.
+const GRACE_NS: u64 = 2_000_000_000;
 
 impl Tile {
     pub(crate) fn start(cols: u16, rows: u16) -> Result<Self> {
+        Self::host(cols, rows, &[String::from("/bin/ut")])
+    }
+
+    /// A tile with this command in it.
+    pub(crate) fn host(cols: u16, rows: u16, argv: &[String]) -> Result<Self> {
         let (up, up_end) = pipe().map_err(|_| "the pipe up")?;
         let (down_end, down) = pipe().map_err(|_| "the pipe down")?;
         let mut command = Command::new("/bin/kaua-term");
         command
             .arg(format!("{}", cols))
             .arg(format!("{}", rows))
-            .arg("/bin/ut")
+            .args(argv)
             .stdin(Stdio::File(down_end))
             .stdout(Stdio::File(up_end));
         let child = command.spawn().map_err(|_| "spawn a tile")?;
@@ -64,6 +76,7 @@ impl Tile {
             cells: vec![' '; MAX_ROWS * MAX_COLS],
             cols: cols as usize,
             rows: rows as usize,
+            exit: None,
         })
     }
 
@@ -86,7 +99,7 @@ impl Tile {
     }
 
     /// Takes what the tile has drawn, waiting one tick for it.
-    fn listen(&mut self) -> Result {
+    pub(crate) fn listen(&mut self) -> Result {
         let mut p = TPollFd {
             fd: self.up.as_raw_fd(),
             events: T_POLLIN,
@@ -98,18 +111,22 @@ impl Tile {
         }
         let mut chunk = [0u8; 4096];
         match self.up.read(&mut chunk) {
-            Ok(0) | Err(_) => return Err("the tile has ended"),
+            Ok(0) | Err(_) => return Err(ENDED),
             Ok(n) => self.frames.push(&chunk[..n]),
         }
         while let Some(frame) = self.frames.next_frame() {
             let (tag, body) = frame.map_err(|_| "a frame of the tile")?;
-            if let Ok(Record::CellDiff { changed, .. }) = parse_record(tag, &body) {
-                for (r, c, cell) in changed {
-                    let (r, c) = (r as usize, c as usize);
-                    if r < MAX_ROWS && c < MAX_COLS {
-                        self.cells[r * MAX_COLS + c] = cell.ch;
+            match parse_record(tag, &body) {
+                Ok(Record::CellDiff { changed, .. }) => {
+                    for (r, c, cell) in changed {
+                        let (r, c) = (r as usize, c as usize);
+                        if r < MAX_ROWS && c < MAX_COLS {
+                            self.cells[r * MAX_COLS + c] = cell.ch;
+                        }
                     }
                 }
+                Ok(Record::Control(Control::Exit(status))) => self.exit = Some(status),
+                _ => {}
             }
         }
         Ok(())
@@ -166,6 +183,30 @@ impl Tile {
         drop(down);
         drop(up);
         child.wait().map(|_| ()).map_err(|_| "wait for the tile")
+    }
+
+    /// The pane is closed: the terminal ends by itself, whatever still holds it.
+    pub(crate) fn hang_up(self) -> Result {
+        let Self {
+            mut child,
+            down,
+            up: _up,
+            ..
+        } = self;
+        drop(down);
+        let limit = monotonic_ns().saturating_add(GRACE_NS);
+        while monotonic_ns() < limit {
+            match child.try_wait() {
+                Ok(None) => {
+                    let _ = sleep(Duration::from_millis(20));
+                }
+                Ok(Some(_)) => return Ok(()),
+                Err(_) => return Err("wait for the tile"),
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Err("it stays until it is killed")
     }
 }
 

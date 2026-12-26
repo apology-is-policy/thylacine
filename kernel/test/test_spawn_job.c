@@ -181,6 +181,44 @@ static void sj_moves(void *arg) {
 }
 void test_spawn_job_where_its_parent_is(void) { sj_run(sj_moves); }
 
+static int g_sj_redeemed;
+static void sj_redeem(struct Proc *parent) {
+    g_sj_redeemed = proc_become_legate(parent, CAP_POWER, 0x1A7u, 0, LEGATE_FLAG_PROPAGATING);
+}
+
+// A peer thread of the spawner redeems an imperium with CAP_POWER while a child is being made: the
+// fork has seen the right and not the scope. The right is set by hand, since nothing can stop
+// between the redeem's two stores.
+static void sj_redeems(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    SJ_CHECK(self->legate_scope_id == 0u, "premise: the spawner is in no scope");
+    __atomic_or_fetch(&self->caps, (caps_t)(CAP_POWER | CAP_LOCK_PAGES), __ATOMIC_ACQ_REL);
+    int before = rfork_with_caps(RFPROC, sj_leave, NULL, CAP_ALL);
+    g_sj_redeemed = -1;
+    proc_rfork_test_set_link_hook(sj_redeem);
+    int during = rfork_with_caps(RFPROC, sj_leave, NULL, CAP_ALL);
+    proc_rfork_test_set_link_hook(NULL);
+    int after = rfork_with_caps(RFPROC, sj_leave, NULL, CAP_ALL);
+    const u32 scope = self->legate_scope_id;
+    SJ_CHECK(g_sj_redeemed == 0 && scope != 0u, "premise: the redeem was taken");
+    struct Proc *b = before > 0 ? proc_find_by_pid(before) : NULL;
+    struct Proc *d = during > 0 ? proc_find_by_pid(during) : NULL;
+    struct Proc *a = after > 0 ? proc_find_by_pid(after) : NULL;
+    SJ_CHECK(b && d && a, "three children");
+    if (b && d && a) {
+        SJ_CHECK((b->caps & CAP_POWER) && b->legate_scope_id == 0u, "control: a fork carries the right");
+        SJ_CHECK(!(d->caps & CAP_POWER) || d->legate_scope_id == scope, "no child has the right and no scope");
+        SJ_CHECK(d->caps & CAP_LOCK_PAGES, "and it keeps what the redeem did not give");
+        SJ_CHECK((a->caps & CAP_POWER) && a->legate_scope_id == scope && (a->legate_caps & CAP_POWER),
+                 "a child of the scope has both");
+    }
+    int st = -1;
+    for (int i = 0; i < 3; i++) (void)wait_pid(&st);
+    exits("ok");
+}
+void test_spawn_job_a_redeem_meets_the_fork(void) { sj_run(sj_redeems); }
+
 // =============================================================================
 // A session.
 // =============================================================================

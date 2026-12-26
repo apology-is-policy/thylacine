@@ -52,7 +52,10 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   past it, and what a program allocates for itself: `account_admit`, from `alloc_user_pages_for`,
   `dma_create_body` without a voucher, `thread_new` and `account_child_as`. The caller sees what it sees
   when the pool is full. Where none was set nothing is refused, whatever the query shows there.
-- A limit does not bind the pages of files, which are the system cache's whoever faulted them in.
+- A limit does not bind the pages of files, which are the system cache's whoever faulted them in, nor what
+  a user's 9P session caches ([[sub-kernel-larder]]), which is the system cache's too. It binds the
+  session itself (`p9_session_charge`). What the session's tables grow by is counted on the account and no
+  limit is asked (`alloc_user_bytes`): they grow under the client's lock ([[sub-kernel-ninep-session]]).
 - Whoever holds an account's control cannot be debugged: `sys_account_child_for_proc` seals the caller
   `NOTRACE` before the handle stands, because a program born under the child has its principal and
   may have its capabilities, and would have the limit lifted.

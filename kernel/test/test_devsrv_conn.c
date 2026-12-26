@@ -74,6 +74,7 @@
 #include <thylacine/dma_handle.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/image.h>
 #include <thylacine/poll.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/proc.h>
@@ -90,6 +91,7 @@
 #include <thylacine/weft.h>
 #include <thylacine/devctl.h>
 
+#include "../../mm/phys.h"             // the user pool
 #include "../../mm/slub.h"             // kzalloc (the kernel-attach write buffer)
 
 // ---------------------------------------------------------------------------
@@ -2388,6 +2390,43 @@ static void test_private_service_admission(void) {
                    "plain descriptor is not navigation registration");
     spoor_clunk(root); drop_test_proc(client); drop_test_proc(poster);
     srv_registry_unref(reg);
+}
+
+// A 9P-mode open is a session, and the opener pays for it. With nothing left in the pool he is
+// told so, not of an I/O error; the connection was made by then, so the refusal is the session's.
+void test_devsrv_open_says_no_memory(void) {
+    srv_registry_reset();
+    struct Proc *poster = make_marked_test_proc(), *opener = make_test_proc();
+    TEST_ASSERT(poster != NULL && opener != NULL, "procs");
+    opener->principal_id = 0x1234u;
+    struct Spoor *root = devsrv.attach(NULL);
+    bool posted = root && devsrv_post_listener(poster, root, "small", 5, SRV_MODE_9P,
+                                               false, false, false) >= 0;
+    struct SrvService *svc = posted ? srv_lookup_in(srv_boot_registry(), "small", 5) : NULL;
+    struct Spoor *sref = svc ? spoor_clone(root) : NULL;
+    const char *names[1] = { "small" };
+    struct Walkqid *w = sref ? devsrv.walk(root, sref, names, 1) : NULL;
+    bool walked = w != NULL;
+    if (w) walkqid_free(w);
+    (void)image_cache_evict_idle_for_test();
+    u32 was = capacity_pool_charged(), park = capacity_pool_pages() - was;
+    capacity_pool_park_for_test(park);
+    struct Spoor *got = walked ? devsrv_open_connect(opener, sref, /*ORDWR*/ 2) : NULL;
+    capacity_pool_unpark_for_test(park);
+    s64 why  = walked ? spoor_open_errno(sref) : 0;
+    int made = svc ? srv_backlog_depth(svc) : -1;
+    u32 left = capacity_pool_charged() - was;
+    if (got)  spoor_clunk(got);
+    if (sref) spoor_clunk(sref);
+    if (root) spoor_clunk(root);
+    drop_test_proc(opener);
+    drop_test_proc(poster);
+    srv_registry_reset();
+    TEST_ASSERT(walked, "premise: a walk to the 9P-mode service");
+    TEST_ASSERT(got == NULL, "the open is refused");
+    TEST_EXPECT_EQ(made, 1, "after its connection was made");
+    TEST_EXPECT_EQ(why, -(s64)T_E_NOMEM, "with the cause");
+    TEST_EXPECT_EQ(left, 0u, "and costs nothing");
 }
 
 void test_devsrv_srv_connect_gate(void) {

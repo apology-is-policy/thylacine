@@ -470,6 +470,10 @@ bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi);
 // charged (vote 118).
 long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi);
 
+// The part of that which is `v`'s, for a caller that walks the range itself: a walk from
+// the head for each mapping would be quadratic under the lock.
+long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi);
+
 // The space has paid for the whole eager block that the mapping at `vaddr` names.
 // CALLER holds as->lock, or a space nobody else has.
 void vma_paid_whole_in(struct AddrSpace *as, u64 vaddr);

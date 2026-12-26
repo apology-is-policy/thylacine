@@ -97,6 +97,17 @@ struct p9_closer_entry;
 //   - For test paths that use a loopback transport (no Spoor-backed adapter),
 //     install_transport is never called and adapter/tx/rx stay NULL —
 //     unref's destroy path skips them.
+// What a session costs the kernel besides its cache: the client, its receive buffer and a
+// bulk session's send buffer, each a whole block. A user's attach pays for them out of the
+// pool, before it allocates them, and the last unref returns it. The system's pays nothing:
+// its sessions are the reserve's.
+struct MemoryAccount;
+struct Proc;
+struct p9_session_charge { u32 pages; struct MemoryAccount *sponsor; };
+bool p9_session_charge(const struct Proc *payer, size_t recv_cap, u32 msize,
+                       struct p9_session_charge *out);   // false, nothing charged: refused
+void p9_session_refund(struct p9_session_charge *c);     // once; a second is a no-op
+
 struct p9_attached {
     u32                          magic;
     int                          ref;          // F2: refcount; init 1; last-unref destroys
@@ -126,6 +137,7 @@ struct p9_attached {
     // conn's poster). PRINCIPAL_INVALID until stamped, and for an unknown end.
     u32                          ctl_owner;
     u32                          ctl_server;
+    struct p9_session_charge     charge;       // returned by the last unref
     // The closer (docs/FID-LIFECYCLE-DESIGN.md section 9): this session's
     // deferred Tclunks, oldest first, each entry holding one ref on this
     // struct. closer_queued = waiting on the closers' run-queue; closer_busy =
@@ -146,6 +158,9 @@ struct p9_attached {
     u64                          closes_done;
     struct poll_waiter_list      closes_waiters;
 };
+
+// The session now returns `c` itself.
+void p9_attached_take_charge(struct p9_attached *a, struct p9_session_charge *c);
 
 // Create + handshake + return ownership. `transport_ops` is the byte-
 // pipe backend (loopback for tests; Spoor-backed when P5-spoor-transport
@@ -309,6 +324,10 @@ void p9_close_flush_quiet_for_test(bool quiet);
 // Boot: start the pool with its first closer. -1 if it could not be created.
 int p9_closer_start(void);
 
+// How many close jobs are not finished: files whose last writes a closer has taken
+// over from a program that is gone. The end of the machine waits for them.
+u32 p9_closer_jobs_left(void);
+
 // Observability (tests; the counters are cumulative since boot).
 struct p9_closer_stats {
     u32 threads;         // closers alive, idle or busy
@@ -318,6 +337,7 @@ struct p9_closer_stats {
     u32 retired;         // retired and not yet reaped
     u32 runq;            // sessions waiting for a closer
     u64 pending;         // entries queued and not yet finished
+    u32 jobs_left;       // those of them that are close jobs
     u64 sent;            // Tclunks the closers put on the wire
     u64 dropped;         // entries that needed no Tclunk: the session died
                          // (its fids with it) or the fid was not bound

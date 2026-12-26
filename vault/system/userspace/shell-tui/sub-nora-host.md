@@ -334,6 +334,13 @@ Nothing else from the enumerated set. No capability and no namespace mutation.
 
 ## Error paths
 
+What keeps nora from starting goes to standard error, for whoever typed the command: a file that
+cannot be opened, and a screen that it does not get. While it runs its errors are in the status line.
+The lines that say how it ended and what the language server did (`nora: EXIT`, `nora: lsp end=`) go
+to the log (`t_putstr`), for the screen is not nora's any more by then, and scenarios wait for them.
+What became of an unsaved text goes to standard error, and to the log if nobody takes it there: when a
+pane is closed the terminal is gone, and a write to it transfers nothing.
+
 Failures are reported and survived, in a consistent order of preference: report
 to the status line, degrade the feature, exit cleanly, and never crash.
 

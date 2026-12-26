@@ -502,7 +502,7 @@ static struct union_snap *stalk_build_union_snap(struct Proc *p, struct Spoor *p
     struct union_list *list = NULL;
     if (proc_call_charge(p, pages)) {
         *paid = pages;
-        list = kmalloc_user(sizeof(*list) + (size_t)um.n * sizeof(struct union_member),
+        list = kmalloc_user(sizeof(*list) + (size_t)um.n * sizeof(struct union_member), 0,
                             proc_resource_exempt(p));
     }
     if (!list) {

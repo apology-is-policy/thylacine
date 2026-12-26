@@ -1463,6 +1463,11 @@ bool proc_may_create_srv_registry(const struct Proc *p);
 // login may die before it. One-way; not inherited.
 #define PROC_FLAG_HOME_SERVER        (1u << 27)
 
+// It has opened /ctl/power to carry a shutdown through (power_keeper_open). What it says
+// through SYS_PUTS is for the person in front of the machine, and is on the screen even if
+// the log is not (cons.c). One-way; not inherited.
+#define PROC_FLAG_POWER_KEEPER       (1u << 28)
+
 // ARCH 8.8.2 (vote 35): a death a terminate latch began is committed. Set once,
 // by the compare-and-swap in thread_die_pending that also leaves armed only the
 // latch it acted on, which names the note (notes_death_committed); never cleared.
@@ -1502,9 +1507,10 @@ bool proc_may_create_srv_registry(const struct Proc *p);
      PROC_FLAG_EXIT_CLOSE_FORCED | PROC_FLAG_EXIT_CLOSING | PROC_FLAG_MAIN_TID | \
      PROC_FLAG_MAY_RAISE_THREAD_BUDGET | PROC_FLAG_SESSION_REGISTRY | \
      PROC_FLAG_USR1_TERMINATE_PENDING | PROC_FLAG_USR2_TERMINATE_PENDING | \
-     PROC_FLAG_NOTE_TABLE | PROC_FLAG_TERMINATE_COMMITTED | PROC_FLAG_HOME_SERVER)
+     PROC_FLAG_NOTE_TABLE | PROC_FLAG_TERMINATE_COMMITTED | PROC_FLAG_HOME_SERVER | \
+     PROC_FLAG_POWER_KEEPER)
 _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
-    __builtin_popcount(PROC_FLAG_HOME_SERVER) +
+    __builtin_popcount(PROC_FLAG_HOME_SERVER) + __builtin_popcount(PROC_FLAG_POWER_KEEPER) +
     __builtin_popcount(PROC_FLAG_NODUMP) + __builtin_popcount(PROC_FLAG_NOTRACE) +
     __builtin_popcount(PROC_FLAG_MLOCKED) + __builtin_popcount(PROC_FLAG_CONSOLE_ATTACHED) +
     __builtin_popcount(PROC_FLAG_MAY_POST_SERVICE) + __builtin_popcount(PROC_FLAG_LEGATE_ROOT) +
@@ -1818,7 +1824,10 @@ void proc_vouchers_end(struct Proc *p);
 // bytes, counted on p->call_pages for as long. NULL, with nothing held or counted, when
 // p's calls hold page_budget already or the pool or the buddy refuses. The free is told
 // the same n; NULL is no block.
+// proc_call_try is for a call that can do without: a buddy with no such block
+// refuses at once (KP_NOWAIT).
 void *proc_call_alloc(struct Proc *p, size_t n);
+void *proc_call_try(struct Proc *p, size_t n);
 void  proc_call_free(struct Proc *p, void *block, size_t n);
 
 // The same count for memory that a call takes by other means. False, with nothing
@@ -3354,10 +3363,14 @@ enum sessions_end {
 void proc_sessions_close(enum sessions_end end);
 enum sessions_end proc_sessions_end(void);
 
-// The logins that have a child, and the servers of homes whose login has died. A
-// login has a child from the moment it starts the home's server until it has
-// unmounted the home and reaped it. Walks the process table.
+// The logins that have a child, the servers of homes whose login has died, and the
+// programs that have been ended and are still alive. A login has a child from the moment
+// it starts the home's server until it has unmounted the home and reaped it. A program
+// is alive until its last file is closed or left to the kernel's closer. Walks the
+// process table.
 u32 proc_sessions_left(void);
+// Does p go on when the sessions are ended?
+bool proc_outlives_sessions(const struct Proc *p);
 
 #ifdef KERNEL_TESTS
 void proc_sessions_reopen_for_test(void);

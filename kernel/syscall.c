@@ -229,7 +229,7 @@ void sys_exit_group_for_test(u64 status) {
 // bound. ARM IHI 0487 D5.2.4: with 48-bit VAs and no TBI, valid
 // TTBR0 addresses occupy bits [46:0]; bit 47 is the TTBR selector.
 
-// #76: SYS_PUTS routes through cons_output_write -- the ONE console-output
+// #76: SYS_PUTS routes through the console's writer -- the ONE console-output
 // implementation (#57b) -- instead of its own byte-by-byte uart_putc loop.
 //
 // The loop was the pre-P1-F shape #75 exists to eliminate, left behind in this
@@ -291,9 +291,9 @@ static s64 sys_puts_handler(u64 buf_va, u64 len) {
     u8 scratch[SYS_RW_STACK];
     if (uaccess_copy_in(scratch, buf_va, len) != 0) return -1;
 
-    // Role-held, ring-buffered, drain-tapped, ONLCR-cooked -- identical
-    // treatment to a /dev/cons write, which is the point: one console,
-    // one writer discipline.
+    // Role-held, ring-buffered, ONLCR-cooked, and drain-tapped unless the
+    // renderer has asked for the log to stay off its screen (cons_log_write):
+    // one console, one writer discipline.
     //
     // The return may now be SHORT (< len) where it was previously len-or-
     // -1: cons_output_write cuts a write off on the #67 stalled-consumer
@@ -302,7 +302,7 @@ static s64 sys_puts_handler(u64 buf_va, u64 len) {
     // (every t_puts/t_putstr use in usr/ is for side effect), so this
     // widens the contract without breaking a consumer. A negative return
     // stays -1 so the "any negative is failure" reading is unchanged.
-    long w = cons_output_write(scratch, (long)len);
+    long w = cons_log_write(scratch, (long)len);
     return (w < 0) ? -1 : (s64)w;
 }
 
@@ -1869,13 +1869,18 @@ struct sys_stage {
 
 // Room for `len` bytes. NULL, with nothing held, when neither has any or the
 // buddy has no such block. `frame` is the caller's SYS_RW_STACK bytes, or NULL.
-static u8 *sys_stage_take(struct Proc *p, struct sys_stage *st, u8 *frame, u64 len) {
+// `shortens`: the call can move less instead, so a heap without such a block says so
+// at once. One bulk call is many short ones then, and each asks again.
+static u8 *sys_stage_take(struct Proc *p, struct sys_stage *st, u8 *frame, u64 len,
+                          bool shortens) {
     *st = (struct sys_stage){ .heap = NULL };
     if (frame && len <= SYS_RW_STACK) return frame;
     st->size = PAGE_SIZE;
     while (st->size < len) st->size <<= 1;
     st->pooled = !sys_bounce_charge(p, st->size);
-    st->heap   = st->pooled ? proc_call_alloc(p, st->size) : kmalloc(st->size, 0);
+    if (!st->pooled)   st->heap = kmalloc(st->size, shortens ? KP_NOWAIT : 0);
+    else if (shortens) st->heap = proc_call_try(p, st->size);
+    else               st->heap = proc_call_alloc(p, st->size);
     if (!st->heap && !st->pooled) sys_bounce_uncharge(p, st->size);
     return st->heap;
 }
@@ -2232,9 +2237,10 @@ static s64 spoor_write_staged(struct Proc *p, struct rw_file f, const struct sys
                               u64 len, bool positioned, s64 off) {
     u8 frame[SYS_RW_STACK];
     struct sys_stage st;
-    u8 *scratch = sys_stage_take(p, &st, frame, len);
+    const bool whole = spoor_keeps_messages(f.c);
+    u8 *scratch = sys_stage_take(p, &st, frame, len, /*shortens=*/!whole);
     if (!scratch) {
-        if (spoor_keeps_messages(f.c))               return -T_E_NOMEM;
+        if (whole)                                   return -T_E_NOMEM;
         scratch = frame;
         len     = SYS_RW_STACK;
     }
@@ -2261,9 +2267,10 @@ static s64 spoor_read_staged(struct Proc *p, struct rw_file f, const struct sys_
     if (message && len > message) len = message;
     u8 frame[SYS_RW_STACK];
     struct sys_stage st;
-    u8 *scratch = sys_stage_take(p, &st, frame, len);
+    const bool whole = spoor_keeps_messages(c);
+    u8 *scratch = sys_stage_take(p, &st, frame, len, /*shortens=*/!whole);
     if (!scratch) {
-        if (spoor_keeps_messages(c))                 return -T_E_NOMEM;
+        if (whole)                                   return -T_E_NOMEM;
         scratch = frame;
         len     = SYS_RW_STACK;
     }
@@ -3128,8 +3135,8 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
                            const u8 *aname, u64 aname_len, u64 n_uname,
                            u64 flags) {
     if (!p)                                          return -1;
-    // The session, and what its client keeps of the files, is the kernel's memory and in
-    // no budget, and the server's word decides how much (BROWSER-IPC-DESIGN 10.2).
+    // The session and what its client keeps of the files is on the pool and on no budget of
+    // the Proc's own, and the server's word decides how much (BROWSER-IPC-DESIGN 10.2).
     if (proc_confined(p))                            return -(s64)T_E_ACCES;
     if (aname_len > SYS_ATTACH_ANAME_MAX)             return -1;
     if (aname_len > 0 && !aname)                      return -1;
@@ -3179,12 +3186,20 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
     spoor_clunk(tx);
     spoor_clunk(rx);
 
+    struct p9_session_charge charge;
+    if (!p9_session_charge(p, SYS_ATTACH_DEFAULT_MSIZE, SYS_ATTACH_DEFAULT_MSIZE, &charge)) {
+        spoor_clunk(tx);
+        if (rx != tx) spoor_clunk(rx);
+        return -(s64)T_E_NOMEM;
+    }
+
     // Allocate the adapter on the heap. Transport ownership transfers
     // into the p9_attached via p9_attached_install_transport below, so
     // the LAST p9_attached_unref (after every walked Spoor closes — F2)
     // is what kfree's the adapter and spoor_clunks the transport Spoors.
     struct p9_spoor_transport *adapter = kmalloc(sizeof(*adapter), KP_ZERO);
     if (!adapter) {
+        p9_session_refund(&charge);
         spoor_clunk(tx);
         if (rx != tx) spoor_clunk(rx);
         return -1;
@@ -3193,6 +3208,7 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
     // attached's last unref releases tx/rx via spoor_clunk and kfree's
     // the adapter; the adapter's own close hook stays a no-op.
     if (p9_spoor_transport_init(adapter, tx, rx, false) != 0) {
+        p9_session_refund(&charge);
         spoor_clunk(tx);
         if (rx != tx) spoor_clunk(rx);
         kfree(adapter);
@@ -3222,11 +3238,13 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
         // (the create's transport_ops.close runs on rollback, which is
         // a no-op for owns=false). We must still kfree the adapter +
         // release transport refs since they never transferred.
+        p9_session_refund(&charge);
         spoor_clunk(tx);
         if (rx != tx) spoor_clunk(rx);
         kfree(adapter);
         return attach_err_to_ret(aerr);
     }
+    p9_attached_take_charge(att, &charge);
 
     // F2: transfer adapter + transport Spoor refs into the attached.
     // From now on the attached owns them; failure-path rollbacks use
@@ -3252,6 +3270,8 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
     u32 attacher = __atomic_load_n(&p->principal_id, __ATOMIC_ACQUIRE);
     p9_attached_set_ctl_owners(att, attacher, PRINCIPAL_INVALID);
     p9_client_set_ends(att->client, attacher, PRINCIPAL_INVALID);
+    // The system answers for the server it attaches here, unless it says that it is foreign.
+    if (!proc_resource_exempt(p) || cape || remote) p9_client_use_pool(att->client, att->charge.sponsor);
 
     // The identity cape and the remote declaration: stamped on the still-private
     // client before the root Spoor exists (the handle publication below orders
@@ -11771,7 +11791,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     // outlives this call, so it is none of the call's pages.
     char *argv_data_copy = NULL;
     if (argv_data_len > 0) {
-        argv_data_copy = kmalloc_user(argv_data_len, proc_resource_exempt(p));
+        argv_data_copy = kmalloc_user(argv_data_len, 0, proc_resource_exempt(p));
         if (!argv_data_copy) {
             env_discard(env);
             spoor_clunk(exe);
@@ -14905,7 +14925,7 @@ static s64 viv_sock_dgram_send(struct Proc *p, struct viv_socktab *tab,
     // Staged whole or not at all: a datagram is never cut to the memory at hand.
     u64 total = P9_DATA_ADDR_LEN + len;
     struct sys_stage st;
-    u8 *msg = sys_stage_take(p, &st, NULL, total);
+    u8 *msg = sys_stage_take(p, &st, NULL, total, /*shortens=*/false);
     struct Spoor *dsp = NULL;
     if (!msg) {
         rc = -(s64)T_E_NOMEM;
@@ -15080,10 +15100,11 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
 
     // One netd read is one datagram, so it is staged whole or not at all. Of a stream
     // a page will do.
-    u8 *msg = sys_stage_take(p, &st, NULL, ask);
-    if (!msg && !dgram && ask > PAGE_SIZE) {
+    const bool shortens = !dgram && ask > PAGE_SIZE;
+    u8 *msg = sys_stage_take(p, &st, NULL, ask, shortens);
+    if (!msg && shortens) {
         ask = PAGE_SIZE;
-        msg = sys_stage_take(p, &st, NULL, ask);
+        msg = sys_stage_take(p, &st, NULL, ask, false);
     }
     s64 got = 0;
     if (!msg) {

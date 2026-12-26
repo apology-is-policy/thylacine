@@ -30,6 +30,10 @@ the closers are done with. A session's entries are served in order by one closer
 `closes_done >= n` says that the first n are done. Both are written under `g_closer_lock` and
 read without it.
 
+`jobs_left` counts the close jobs that are not finished: the last writes that a closer took
+over from a program that is gone. `p9_closer_jobs_left()` reads it for the end of the machine
+([[sub-kernel-power]]).
+
 `p9_attached_closes_owed(a)` answers the number of the newest entry not yet done with, or 0.
 An op that may need room asks before it is sent. When the server answers ENOSPC,
 `p9_attached_closes_wait(a, n)` sleeps until entry n is done with, and the op is sent once more
@@ -70,6 +74,28 @@ It asserts one write, the Tclunk after it, the shared fid left open,
 an open that something else still holds queues the same job, whether the holder is
 a reference or the image cache's keep: `p9_closer.dying_last_close_with_holder`
 and `p9_closer.dying_last_close_with_cache_keep`.
+
+## Whose memory a session is
+
+**Its cache and its tables.** `srvconn_attach_dev9p_root` puts the session's Larder and its tag
+and fid tables on the user pool (`p9_client_use_pool`), while the client is still private, unless the system is at both
+ends: the attaching Proc (`who`) is exempt and the conn's poster is
+`PRINCIPAL_SYSTEM`. The attacher alone is the wrong question. Login attaches a user's
+home as the system, and a proxy that runs as the user serves it (audit round 9, F1).
+Nor is a poster enough that marked its service with the cape or as remote: it relays a
+foreign server. A pipe attach does not know its server, so in `sys_attach_9p_for_proc` the
+attacher decides, and the system's own cape or remote flag puts the session on the pool. The rest of the rule is [[sub-kernel-larder]]'s ("Whose memory").
+
+**The session itself.** The client with its inline buffer, the receive buffer and a bulk
+session's send buffer are `kmalloc` blocks, about 70 KiB for the smallest. A server that
+falls silent also keeps a closer, a kernel thread for each session it stalls
+(`THREAD_POOL_PAGES`, audit round 13, F5). An unexempt attacher pays for all of it out of the pool and on his account's `CLASS_META`
+(`p9_session_charge`, which asks the account's limits first), before anything is allocated, and is refused with `-T_E_NOMEM`.
+The charge is a value the attach holds until the session exists
+(`p9_attached_take_charge`), and `attached_destroy_inner` returns it. Witnesses:
+`sys_attach_9p.session_is_paid_for` and, for a connection and a bulk session's second
+buffer, `9p_srvconn_transport.session_is_paid_for`. An exempt attacher pays nothing: login's one
+session per home is the reserve's.
 
 ## The create ends are the conn's (2026-10-19, B-3e M7)
 
@@ -368,7 +394,7 @@ The connecting service path relabels with the peer's process id, because the
 attach name is usually empty there — which is precisely the input that would have
 produced the empty label.
 
-**The client-struct economics**: `struct p9_client` is ~36 KiB (it inlines
+**The client-struct economics**: `struct p9_client` is ~50 KiB (it inlines
 the 32 KiB default-tier `out_buf`; a bulk session kmallocs an msize-sized
 `out_buf` besides — CF-3 B), so kmalloc routes it through the alloc_pages
 large-object bypass. recv_buf is msize-sized.
@@ -615,10 +641,10 @@ input.)
 sabotage). The unlock legs (2026-11-06, bounded 2026-11-09; [[sub-kernel-ninep-client]]'s
 `p9_client_unlock`): `unlock_waits_out_a_reply_oom`,
 `close_unlock_waits_out_a_reply_oom` and `closer_unlock_waits_out_a_reply_oom`. Each
-starves the reply buffer by raising `recv_cap` past any buddy order. The control in the
+refuses the session's sends (`p9_client_test_set_unsent`). The control in the
 first: `p9_client_lock`'s unlock fails, never reaches the server, and the fid stays
 bound. In each, the sender is still waiting after two refused sends, with nothing on the
-wire. Once `recv_cap` is put back, exactly one UNLCK reaches the server. The senders are
+wire. Once sends go out again, exactly one UNLCK reaches the server. The senders are
 dev9p's unlock on a kernel thread, a last close on a kernel thread, and a closer's job
 for a close on a dying thread whose open another reference keeps alive.
 `exit_close_unlock_sends_once`: a close under `exit_close_active` returns while the
@@ -667,6 +693,10 @@ it found it -- one closer, idle and asleep (`idle_parked`), nothing queued.
 The stall transport wraps the mq loopback and declares no `hangup` (ARCH
 21.10): forwarding the inner op would hand it the wrapper's ctx, and the mq
 backend has none to forward, so its server learns of a death at the close.
+
+The tests keep a copy of the fake server's record and take it with `rec_take`, byte by byte.
+The record is over 256 bytes, and the UBSan kernel made calls to `memcpy` of assignments; there
+is no such symbol, so that kernel did not link (2026-12-25).
 
 `kernel/test/test_9p_attach.c` (`p9_attached.*`): lifecycle,
 handshake-failure cleanup (the OOM/rollback ladder), the handshake's Rlerror

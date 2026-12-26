@@ -5,6 +5,7 @@
 extern crate alloc;
 
 use corvus::founding::{user_name_ok, MAX_NEW_USER_LEN, STEP_BEGIN, STEP_COMMIT};
+pub use corvus::recover;
 pub use corvus::secret::Secret;
 use corvus::MAX_PASS_LEN;
 use corvus_crypto::{wipe, BIP39_MAX_WORD_LEN, RECOVERY_PHRASE_MAX, RECOVERY_WORD_COUNT as WORDS};
@@ -210,17 +211,14 @@ fn until_right(
     }
 }
 
-/// Show, after `before`, a phrase that is in force already, until two of its words come back right:
-/// it is all that opens the account beside the passphrase, so a key typed too early must not wipe it.
-/// The end of the input ends it too, for nobody is there: a `Terminal` must not say so of a read that
-/// failed. False, with nothing shown, when `reply` is not a length and 24 words.
-pub fn in_force(t: &mut impl Terminal, before: &str, reply: &[u8]) -> bool {
-    let Some(words) = words(reply) else {
-        return false;
-    };
-    let _ = written_down(t, before, &words);
+/// Show, after `before`, the phrase that a recovery is about to save, until two of its words come back
+/// right, and wipe it. False: the input ended first, so nobody has it, and a `Terminal` must not say
+/// so of a read that failed. None, with nothing shown: `reply` is not a length and 24 words.
+pub fn confirmed(t: &mut impl Terminal, before: &str, reply: &[u8]) -> Option<bool> {
+    let words = words(reply)?;
+    let done = written_down(t, before, &words).is_ok();
     t.say(WIPE);
-    true
+    Some(done)
 }
 
 /// Show the phrase until two of its words, drawn anew each time, come back right.

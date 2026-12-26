@@ -65,9 +65,9 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**804 owned · 37 unowned · 841 files (95% owned) · ~14582 unswept lines.**
+**812 owned · 37 unowned · 849 files (95% owned) · ~14582 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **106 files, ~55287 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **107 files, ~55625 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
@@ -84,10 +84,11 @@ Excluded as harness and counted here rather than dropped: **106 files, ~55287 li
 | mm | 8 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
-| usr/corvus | 8 | 0 | 0 |
+| usr/corvus | 9 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
 | usr/diorama | 2 | 0 | 0 |
 | usr/founding | 2 | 0 | 0 |
+| usr/fshalt | 4 | 0 | 0 |
 | usr/gallery | 2 | 0 | 0 |
 | usr/halcyon | 2 | 0 | 0 |
 | usr/halcyond | 48 | 0 | 0 |
@@ -111,6 +112,7 @@ Excluded as harness and counted here rather than dropped: **106 files, ~55287 li
 | usr/nocturne-vol | 1 | 0 | 0 |
 | usr/nocturned | 3 | 0 | 0 |
 | usr/nora | 16 | 0 | 0 |
+| usr/power-key | 2 | 0 | 0 |
 | usr/protect-guard-child | 1 | 0 | 0 |
 | usr/prowl | 3 | 0 | 0 |
 | usr/ptyfs | 2 | 0 | 0 |
@@ -118,7 +120,7 @@ Excluded as harness and counted here rather than dropped: **106 files, ~55287 li
 | usr/quarry | 1 | 0 | 0 |
 | usr/sntp | 1 | 0 | 0 |
 | usr/susp-mask-child | 1 | 0 | 0 |
-| usr/utopia | 32 | 0 | 0 |
+| usr/utopia | 33 | 0 | 0 |
 | usr/view | 4 | 0 | 0 |
 | usr/virtio-blk-rw | 1 | 0 | 0 |
 | usr/virtio-gpu | 1 | 0 | 0 |

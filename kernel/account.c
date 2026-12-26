@@ -72,6 +72,12 @@ struct MemoryAccount *account_current(void) {
     return t->proc->account;
 }
 
+struct MemoryAccount *account_current_or(struct MemoryAccount *behind) {
+    const struct Thread *t = current_thread();
+    if (t && t->proc != kproc()) return account_current();
+    return behind ? behind : &g_account_root;
+}
+
 void account_init(void) {
     if (g_account_cache) extinction("account_init called twice");
     g_account_cache = kmem_cache_create("memory_account", sizeof(struct MemoryAccount), 8, 0);

@@ -1423,7 +1423,7 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 |---|---|---|
 | `CookData` (a non-signal input byte becomes ring data) | `server.rs::Ptys::master_write` — the per-byte input cook (ICRNL → ISIG → ICANON assembly/flush \| raw push into `m2s`) | `RingConserved` (`SignalXorByte`'s data leg): every consumed non-signal byte is ring data on the raw arm; the cooked arm's assembly and its dispositions sit above the model (`spec-pty`). |
 | `CookSignal` (an ISIG control char raises, is NOT a byte) | `server.rs::Ptys::master_write` — the ISIG arm (collect the class into `p.sigs`, `continue` = never enqueued, never echoed); raised by `h_write`'s master arm via the pts-scoped `t_tty_signal` | `SignalXorByte`: signal XOR data per consumed byte (the `signal_also_byte` counterexample). `SignalToFgOnly` rides the kernel seam (the server names only `(pts_id, class)`). |
-| `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. |
+| `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_send` over `slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. The code does less than the model since 2026-12-25: after `CloseMaster` it refuses the write (`EIO`), where the model's guard has no `~mClosed` and still lets the ring take a byte. Every state of the code is one of the model's, so what holds of the model's states holds of the code's. |
 | `SlaveDrain` / `MasterDrain` (a reader drains its ring) | `server.rs::Ptys::slave_read` / `master_read` → `ring_drain` (Data while non-empty **regardless of the peer's closure** = drain-then-EOF) | `TeardownDrainsThenEof` (the `lost_teardown_byte` counterexample): a byte in the ring is delivered before EOF. |
 | `SlaveSleep` / `MasterSleep` (a reader parks on empty-but-open) | `server.rs::Conn::h_read` — `RecvOutcome::WouldBlock` → a `PendingRead` parks (`Disp::Deferred`); `Conn::poll_reads` at the serve-loop top re-drains + delivers the held `Rread` | `NoStuckMasterReader`/`SlaveCanRead` (the I-9 family): ptyfs is single-threaded, a ring fills only via a serviced frame, so every parked read is re-checked before the loop parks. |
 | `CloseMaster` / `CloseSlave` (an endpoint fully closes) | `server.rs::Conn::close_endpoint` at every opened-endpoint drop (`fid_clunk` / `fid_set` / `teardown` / `drop_all_fids` — a dying emulator connection IS carrier loss); `ring_drain`'s `other_open == 0` arm returns `Eof` only on an EMPTY ring | drain-then-EOF as above. The `CloseMaster` → `tty:hup` raise (PTY-2d): `open_dec` reports the `n_master` 1→0 edge and `close_endpoint` raises `TTY_SIG_HUP` before the unref. `HupAtMostOnce` is BY CONSTRUCTION — exactly one master fd per pts can ever exist (mint-only; no walk resolves a master path; 9P forbids walking FROM an opened fid; a walk to an existing newfid is rejected), so the edge fires at most once per pts lifetime. |
@@ -2160,8 +2160,11 @@ the design's central claim is liveness: a sync op that waits for a tag gets
 one. One session, tags counted (`9p_client.tla` owns tag identity, I-10).
 Two sync threads (fair server replies; a stop may last forever; a death
 abandons with a Tflush), two async issuers (replies deferrable forever).
-`Limit = 2 * OpsMax` in the clean cfg: the headroom argument at its tight
-case (the kernel's 65535 tags are 2 * 32767 + 1).
+A chunk adds `Chunk = 2 * OpsPart` tags in the clean cfg: the headroom
+argument at its tight case, as in the kernel (half of the table to ops, a
+quarter to async ones; its 65535 tags are 2 * 32767 + 1). Since 2026-12-24 the
+table grows, or never does (`Grow` has no fairness): both claims hold without
+memory.
 
 | Spec action | Implementation site |
 |---|---|
@@ -2169,20 +2172,22 @@ case (the kernel's 65535 tags are 2 * 32767 + 1).
 | `ReplySync(s)` | `demux_frame_locked` dispatching a sync reply into the op's result (TP-1) |
 | `Die(s)` / `Rflush(s)` | `client_run`'s `CLIENT_WAIT_DIED` abandon (`p9_session_send_flush`) / the ownerless Rflush arm of `demux_frame_locked` |
 | `Submit(a)` / `ReplyAsync(a)` | `p9_client_submit_async` (refused `-P9_E_AGAIN` past `P9_ASYNC_MAX`, TP-3) / the async arm of `demux_frame_locked` |
-| `OpRoom` | `alloc_tag`'s op-share check, `n_active - n_flush < ops_max` (`P9_OPS_MAX`); a Tflush (`alloc_tag(s, true)`) skips it and takes any free entry, growing the table (TP-3) |
+| `OpRoom`, `AsyncMax`, `Grow` | `share_room` in `9p_session.c`: a kind's ops in flight against its part of the table and `P9_OPS_MAX` or `P9_ASYNC_MAX`, growing the table when the part is full; a Tflush (`alloc_tag(s, true)`) skips it and takes any free entry |
 
 | Cfg | Verdict | States |
 |---|---|---|
-| `tag_pool.cfg` | clean: TypeOK, TagsFit, FlushAlwaysFits; SyncProgress | 268 distinct |
-| `tag_pool_buggy_no_async_cap.cfg` | SyncProgress violated (two deferred async ops hold the op share; a sync op waits forever) | 304 distinct |
-| `tag_pool_buggy_waiter_applies.cfg` | SyncProgress violated (a stored reply waits on a thread that stays stopped) | 360 distinct |
-| `tag_pool_buggy_no_flush_headroom.cfg` | FlushAlwaysFits violated (a death finds no tag for its Tflush) | 127 distinct (at the halt) |
+| `tag_pool.cfg` | clean: TypeOK, TagsFit, FlushAlwaysFits; SyncProgress | 668 distinct |
+| `tag_pool_buggy_no_async_cap.cfg` | SyncProgress violated (two deferred async ops hold the op share; a sync op waits forever) | 704 distinct |
+| `tag_pool_buggy_waiter_applies.cfg` | SyncProgress violated (a stored reply waits on a thread that stays stopped) | 936 distinct |
+| `tag_pool_buggy_no_flush_headroom.cfg` | FlushAlwaysFits violated (a death finds no tag for its Tflush) | 211 distinct (at the halt) |
+| `tag_pool_buggy_whole_shares.cfg` | SyncProgress violated (shares of the whole table, memory refused: deferred async ops hold every tag there is) | 754 distinct |
+| `tag_pool_buggy_whole_shares_flush.cfg` | FlushAlwaysFits violated (the same, and ops leave a Tflush none) | 374 distinct (at the halt) |
 
-TLC 2026-10-07, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
+TLC 2026-12-24, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
 (verdicts by name, counts pinned). Regressions: `9p_client.full_pool_sync_op_gets_a_tag`
 (part 3), `.stopped_owner_reply_frees_tag` (part 4), `.tag_table_grows` (part 1),
 `.abandon_flush_fits_full_share` + `9p_session.flush_headroom_grows_table`
-(`FlushAlwaysFits`), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
+(`FlushAlwaysFits`), `9p_session.shares_follow_the_table` (both, in a table refused memory), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
 (the async share).
 
 ## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first; reworked at the round-1 audit; KClose's fairness dropped at round 2, every count unchanged; remodelled 2026-12-15 for FT-3, below)

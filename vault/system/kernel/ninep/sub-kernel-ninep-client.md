@@ -36,8 +36,10 @@ slot it calls the client's `reclaim` hook (`p9_client_set_reclaim`, installed wi
 by `p9_attached_root_spoor`) with `c->lock` dropped, in the walk's class, then decides again. A pass
 that gave a fid back leaves its number in `c->reclaim_gave`. At the reserve boundary one pass while the walk
 waits is enough, its own or another walk's (`reclaim_gave` is past the number the walk began at, so the pass was begun since), so no walk
-is kept from its refusal by racing others for the same fids; elsewhere it passes again after each
-wait or a new park (`park_events`), never twice in a row for nothing. The hand-over entry points
+is kept from its refusal by racing others for the same fids; elsewhere a refusal needs a pass begun
+since the walk last waited, or since a new park (`park_events`), and a walk that is owed a reply is
+done with one since it asked: were each wait to earn another, the signal that ends one walk's pass
+would wake the next into its own (audit round 15, `9p_client.slot_waiters_pass_once`). The hand-over entry points
 take `c->lock`: `p9_client_fid_keep`, `_queue(fid, exempt)` and `_unqueue` (with a progress signal,
 so a walk parked on the closer looks again). The parked directory fids' table (`dirfid`) is under
 that lock too, so a fid's mark and its entry are one fact: `p9_client_dirfid_put` enters and parks
@@ -207,8 +209,8 @@ callers are [[sub-kernel-ninep-dev9p]]'s lock slots.
 
 **A frame that never left is sent again (2026-11-06, the aux join's round 3 F2;
 bounded 2026-11-09 by that fix's round 1).** A frame never reaches the wire when
-`client_run_ex` takes its tag back because the reply buffer (`kmalloc(recv_cap)`) or the
-spill of the frame could not be allocated. Such a take-back sets its `*unsent`
+`client_run_ex` takes its tag back because the spill of the frame could not be allocated
+(until 2026-12-24 also a reply buffer). Such a take-back sets its `*unsent`
 (`client_run` is the same call with no flag), and the server knows nothing of the op.
 `client_resend_wait` decides whether to send it again: only an unsent frame, only on a
 thread no death has reached, only while the sends are under the caller's bound, and
@@ -238,8 +240,8 @@ before it can reach a program.
 `exit_close_unlock_sends_once`, `exit_close_refused_unlock_is_answered`,
 `closer_unlock_waits_out_a_reply_oom`, `closer_refused_unlock_is_answered`,
 `closer_unlock_gives_up_loudly`, `lock_ident_waits_out_a_reply_oom` and
-`unlock_ends_when_its_session_dies`. Each starves the reply buffer by raising `recv_cap`
-past any order the buddy allocator serves.
+`unlock_ends_when_its_session_dies`. Each refuses the session's sends with
+`p9_client_test_set_unsent`, which ends them as a spill without memory does.
 
 ## The session's create ends (2026-10-19, B-3e M7)
 
@@ -282,7 +284,7 @@ Layering: `syscall / dev9p` → **p9_client** → `p9_session` (state machine) +
 One function per op, `0` on success / `-errno` on failure:
 
 - **Lifecycle**: `p9_client_init` (caller provides the recv buffer sized to
-  msize; the struct is ~36 KiB — never stack-allocate), `p9_client_destroy`,
+  msize; the struct is ~50 KiB — never stack-allocate), `p9_client_destroy`,
   `p9_client_close`.
 - **Handshake**: `p9_client_handshake` (Tversion + Tattach; runs on a
   still-private client with `HANDSHAKE_DEADLINE`, then steady state blocks
@@ -291,7 +293,7 @@ One function per op, `0` on success / `-errno` on failure:
   `clunk` / `clunk_async` (fire-and-forget; ownerless Rclunk drain). Both
   wait for a tag when the op share is full, before the build, and both return `-P9_E_AGAIN` when
   the Tclunk could not be sent on a live session (a dying caller, or a spill
-  or reply buffer that could not be allocated): nothing reached the wire, the
+  that could not be allocated): nothing reached the wire, the
   tag is free and the fid is STILL BOUND, so the caller hands it to the closer
   ([[sub-kernel-ninep-attach]]).
   `clunk_nowait` is `clunk_async` for a caller no death can pull out of a
@@ -363,9 +365,10 @@ the client's `inflight[]` array on 2026-10-07, so freeing a tag drops its
 registration) under `c->lock`, sends its frame, then enters `client_wait`: a submitter
 with no reply yet becomes THE reader (one at a time via `c->reader_active`),
 drops the lock, `reader_recv_frame`s one frame, retakes the lock, demuxes it
-by tag to the owning rpc (frame copied to that rpc's `reply_buf` and APPLIED
-there -- `client_apply_reply_locked` dispatches it into the op's `out`,
-freeing its tag -- then the owner's rendez woken), and repeats until its own
+by tag to the owning rpc (APPLIED there -- `client_apply_reply_locked`
+dispatches it from the transport's buffer into the op's `out`, freeing its tag,
+and `client_fill_into_locked` copies its variable part to the op's `into` --
+then the owner's rendez woken), and repeats until its own
 reply lands; everyone else sleeps on their OWN rpc rendez. The reader applies
 every reply it reads, sync or async (one on a tag whose frame is not yet on
 the wire kills the session instead, below), so a tag is free when its reply is read,
@@ -488,8 +491,14 @@ kills each peer.
 **An async submit cannot wait, so a shortage is its retryable error (NP-4b,
 2026-09-28).** `p9_client_submit_async` checks the async share and the op
 share BEFORE it builds (ARCH 21.11 part 2: async ops -- Loom ring ops, the
-dev9p poll arm and snapshot -- hold at most `P9_ASYNC_MAX` tags, marked with
-`p9_session_mark_async` after the build), and on a send that meets a full ring
+dev9p poll arm -- hold at most a quarter of the table's tags, marked with
+`p9_session_mark_async` after the build; one with `rpc.awaited`, a poll's snapshot,
+asks for the op share alone, so 16 parked reads do not keep a poll from its answer:
+`9p_client.parked_ops_in_a_full_pool`; its memory is its thread's, `client_grow_class`,
+`9p_client.snapshot_has_its_threads_memory`). With no room it first reads the replies that have
+come (`p9_client_reader_pump_ready`, 64 at most, never under `no_wait`): a clunk's sender does not
+wait for its reply, and a ring with nothing in flight reads for no session
+(`9p_client.refused_submit_reads_first`). On a send that meets a full ring
 (`P9_TRANSPORT_EAGAIN`) it drops the registration and takes the op back whole with
 `p9_session_retract_unsent` (the tag, and the fid a Tclunk unbound at
 build). Either way the op completes with `-P9_E_AGAIN` (== T_E_AGAIN), and
@@ -509,7 +518,19 @@ built). Until then a full pool failed every sync op but the clunks with
 `-EIO` at the build (against ARCH 21.5), and nothing above the client
 retries: a write-behind flush that met a full pool dropped its data, with no
 close to report it. The wait ends because the reader frees a tag when it
-reads the reply (part 4 above). Witness: `9p_client.full_pool_sync_op_gets_a_tag`
+reads the reply (part 4 above). Where memory alone keeps the table from growing
+(`p9_session_wants_memory`) the wait has a deadline of 100 ms and asks again: `again` in
+`client_pump_or_park_locked`, which a parked waiter passes to its sleep and the reader to
+`client_room_or_reply_locked`, so that it does not sit in a recv no reply will end. A lapse
+leaves the reader's role unread and signals progress. The slot wait asks the same way
+where the table is below the walker's limit. Whose memory: a Proc of the TCB is not
+refused it for a sync op; a clunk is, and so is a thread of kproc's (a closer writes and
+unlocks for whoever closed). Witnesses: `9p_client.tag_wait_asks_for_memory`,
+`.fid_wait_asks_for_memory`, `.tag_wait_for_memory_ends_at_a_death`,
+`p9_closer.waits_for_memory_as_a_user`. An async submit with `no_wait` set (a poll's arm, under
+`g_dev9p_poll_lock`) lets the table grow out of free memory alone, and
+`p9_client_async_prepare` makes room before that lock: `9p_client.async_growth_under_a_lock`.
+Witness of the wait: `9p_client.full_pool_sync_op_gets_a_tag`
 (the op share lowered to 64; an async-clunk burst of 70 fills it; a sync walk
 then gets a tag; RED before, `-EIO`). Since TP-3 the table grows past 64 and a
 burst alone fills nothing (`9p_client.tag_table_grows`: 70 clunks hold 70
@@ -517,8 +538,7 @@ tags in two chunks, none drained); the share is what a sync op can still find
 full, and `9p_client.async_share_leaves_sync_tags` shows deferred async ops
 cannot fill it for the sync ops.
 
-**Abandon on death.** A Proc dying mid-op drops its registration, frees its
-reply_buf, and sends `Tflush(oldtag)`; the tag stays reserved
+**Abandon on death.** A Proc dying mid-op drops its registration, and sends `Tflush(oldtag)`; the tag stays reserved
 (`awaiting_flush`) until its Rflush — never freed by a late original reply.
 A Tclunk is never flushed (flush(5)): a flush the server honours would cancel
 the clunk, and the fid, unbound at the build, would stay live on the server
@@ -549,8 +569,8 @@ reported EINTR. `client_flush_wait` now marks the rpc `noted`: the note stays
 pending until the EL0-return tail, so every later wait for the op is killable
 only (`sleep`, and `reader_recv_frame` with `caught_ok=false`), or it would
 only interrupt again (the claim is the thread's to re-take). The rpc KEEPS
-registration. It stages the Tflush -- with no flush tag (a chunk allocation
-failed; the headroom of ARCH 21.11 part 2 otherwise always has one) it makes one unit of
+registration. It stages the Tflush -- with no flush tag (a reserved table that is
+full; the headroom of ARCH 21.11 part 2 otherwise always has one) it makes one unit of
 progress at a time and re-checks its own reply after each, because this op is
 on the wire and a pump can demux its answer, so `client_drain_until_free_tag`,
 which waits only for a free tag, would read on past it. A unit is a pump
@@ -754,11 +774,21 @@ binds the reason to the peer's going and not to who saw it /
 
 **Buffers.** Tmsgs build in the two-tier `out_buf` (inline 32 KiB, or an
 msize-sized kmalloc for a `DMSRVBULK` 128-KiB session; OOM degrades to
-inline — shorter writes, still correct). The read/readdir/readlink dispatch
-results zero-copy alias the per-op `reply_buf`; `client_run` keeps that
-buffer alive past return via the single `c->done_reply_buf` slot (freed at
-the next completion or destroy, under the lock) so the public op's copy-out
-is valid.
+inline — shorter writes, still correct). Replies are read into the
+transport's one `recv_buf`, and an op that waits holds no memory for its answer
+(2026-12-24). The submitter says where the variable part goes: `struct
+p9_reply_into`, one place and its bound: a read's or readdir's bytes, a link's target,
+or a walk-getattr's records. (`struct p9_rpc` is part of each Loom op too, and a ring pays
+for its ops in pages, so what a sync op alone needs is kept small: `LOOM_OPS_PER_PAGE`.)
+The reader puts it there as it applies the reply, under
+the lock hold that read the frame, drops what lies past the bound (the op then
+refuses the count) and clears the result's aliases into `recv_buf`, which takes the
+next frame. The submitter's registration is gone before it returns, on every path,
+so no reader writes to a frame that has returned. Until then each op held a zeroed
+`kmalloc(recv_cap)` from before its send, 128 KiB on a bulk session, counted
+nowhere, and the client kept the last one (`done_reply_buf`). Tests:
+`9p_client.waiting_call_holds_no_memory`, `reply_stays_in_what_was_asked`,
+`reader_delivers_anothers_bytes`, and `late_reply_finds_no_memory` (a killed reader's).
 
 **A reply to an op whose frame is off the wire** (R19 and R20, 2026-12-08). A
 tag is taken before its frame is sent, and a back-pressured frame waits in
@@ -841,13 +871,12 @@ the principals at its two ends, the system principal and a hostowner
 
 ## Data structures
 
-- `struct p9_client` (~36 KiB): embedded session (the fid table and the tag
+- `struct p9_client` (~50 KiB): embedded session (the fid table and the tag
   table's inline chunk; each tag's entry holds the registered rpc), transport
   vtable, the inline 32 KiB `out_buf`, `c->lock`, `reader_active`,
   `send_progress` + `send_waiters` + `send_waiters_list`, `role_waiters` +
   `role_waiters_list` (hooks waiting for the reader role itself, not a
-  reply: the fan-in waiters' role hooks), `done_reply_buf`,
-  `dead`. Magic `P9_CLIENT_MAGIC` (`_Static_assert`-pinned).
+  reply: the fan-in waiters' role hooks), `dead`. Magic `P9_CLIENT_MAGIC` (`_Static_assert`-pinned).
 - `struct p9_wb_losses wb_loss` (votes M27, M30a, M31): dev9p's lost
   write-behind runs, at most `P9_WB_LOSS_MAX` (16) records of a file's qid path
   and generation (`has_gen`: the server reported one), sequence, errno and
@@ -886,10 +915,10 @@ the principals at its two ends, the system principal and a hostowner
   does not know it), which SYS_WEFT_MAP's claim reads ([[sub-kernel-weft]]).
 - `struct p9_rpc` (stack-allocated per op): tag, `done`/`dead`/`be_reader`
   flags, `sending` (registered, not yet waiting in `client_wait`: the
-  handoff skips it), its OWN single-waiter rendez, `reply_buf`, `on_complete` (the
+  handoff skips it), its OWN single-waiter rendez, `on_complete` (the
   async seam), `stop_parked` (its thread is parked for a stop inside the
-  client: the handoff skips it), `out` + `apply_rc` (the result the reader
-  applies a sync reply into, and its status), and the flush(5) state of a
+  client: the handoff skips it), `out`, `into` and `apply_rc` (the result the reader
+  applies a sync reply into, where its variable part goes, and its status), and the flush(5) state of a
   sync op a caught note interrupted: `noted` (later waits killable only),
   `flushing` (its Tflush is on the wire), `flushed` (the Rflush came first). Async containers are
   zero-allocated, so all of these read false there.
@@ -922,6 +951,10 @@ named anywhere else, through any declared name, header member or cast.
 A retired closer kthread commits `THREAD_EXITING` through
 `thread_kthread_retire` (under kproc's thread lock, [[lock-proc-threads]]) with
 IRQs masked to its final switch, before the idle closer reaps it.
+
+`p9_closer_jobs_left` is the number of close jobs queued and not finished, counted under the closer's own
+lock. The end of the machine waits for them ([[sub-kernel-power]]): each is the last write of a program
+that is gone.
 
 The discipline lives in [[lock-9p-client-c-lock]]; load-bearing here:
 
@@ -1037,13 +1070,11 @@ FREE (I-11).
 
 ## Performance
 
-Per op: 1 send + ≥1 recv + one `kmalloc(recv_cap)` reply buffer + one frame
-copy (reader → owner). Payload clamps bound every frame to the negotiated
+Per op: 1 send + ≥1 recv + one copy of the reply's variable part (reader →
+owner's memory); no allocation unless the send finds no room. Payload clamps bound every frame to the negotiated
 msize (32 KiB default; 128 KiB bulk FS sessions — the write clamp is
-load-bearing, the read clamp is belt). The struct is ~36 KiB, mostly the
-inline out_buf + session tables; at most one `done_reply_buf` held between
-completions. A buffer pool / read-into-owner-buffer is a recorded v1.x
-optimization.
+load-bearing, the read clamp is belt). The struct is ~50 KiB, mostly the
+inline out_buf + session tables.
 
 ## Prosecution
 
@@ -1086,9 +1117,10 @@ this surface):
 - **Park machinery**: every park on shared-reachable state uses the
   multi-waiter list ([[haz-single-waiter-rendez]]); register-then-observe
   under the documented lock order; no stale hook survives a return.
-- **Reply-buffer lifetime**: any new zero-copy-aliasing op must keep the
-  aliased buffer alive past the caller's copy-out (the `done_reply_buf`
-  discipline).
+- **A reply's variable part**: a new op whose result aliases the frame needs its
+  arm in `client_fill_into_locked`; nothing may read the alias after the reader
+  lets `c->lock` go. The destination is kernel memory of the submitter's, good
+  until its registration is dropped, and the bound is what the op asked for.
 - **The progress signal** (2026-09-30): a new path that frees a tag, or a new
   reader that departs, must call `client_send_progress_signal`, or a sender
   parked for a tag or ring space sleeps on beside a free one. A new path
@@ -1146,10 +1178,9 @@ the reader unwinds at any byte).
 
 ## Caveats
 
-1. `struct p9_client` is ~36 KiB — never on a stack frame.
+1. `struct p9_client` is ~50 KiB — never on a stack frame.
 2. `read`/`readdir`/`readlink` are COPY semantics at the public API; the
-   internal zero-copy alias is valid only under the `done_reply_buf`
-   discipline.
+   internal zero-copy alias ends inside the demux.
 3. A partial walk succeeds at this layer; `nwqid` says how far it got.
 4. Rlerror ecodes are bounded to `[1,4095]` here (`map_error`) before
    negation — NOT passed through unbounded — yielding the `[-4095,-1]`

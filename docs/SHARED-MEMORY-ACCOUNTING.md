@@ -1016,16 +1016,18 @@ most aside, and two threads near the limit refuse each other for pages that neit
 refused fault ends the program. The tree lock is a leaf: a few loads and adds for at most 16 levels,
 interrupts off, nothing allocated and no lock taken inside, so no order can turn round.
 
-**A limit that is set while a charge is on its way.** The charge reads each level's limit without the
-lock, and one that found none is charged without it. Then it looks once more. If it finds a limit now, it
-takes the charge back and asks for it; if not, whoever asks that limit later counts this charge. So two
-never both have the last room of a new limit. For the moment between, another request can be refused for
-room that this one does not keep. Lowering a limit below what is in use is allowed as before, and net-new
+**A limit that is set while a charge is on its way.** A class's first limit is announced before it is set,
+as said above, so no charge that found none is on its way when it comes. Lowering a limit below what is in use is allowed as before, and net-new
 pages are refused from then on.
 
 **What a limit does not bind.** A file's pages and the nodes that index them are the system cache
 account's, whoever faulted them in (section 3), and nobody can limit that one: a program under a limit can
-still fill the cache, and the pool reclaims it. A page that a fork shares stays on the account that
+still fill the cache, and the pool reclaims it. The same holds for what a user's 9P session caches: the pages
+are the system cache account's, and the pool takes them back before it refuses anybody. The session itself is
+the attacher's, and a limit binds it. The tables it keeps of its requests and files, at most about 4 MiB, are
+on whoever makes them grow, or, where a thread of the kernel's does, on the attacher. They grow under the
+client's lock, and the accounts' lock is not taken there (section 6), so they are counted and not refused: a
+program can go past its limit by them (OPEN-BUGS S29-546). A page that a fork shares stays on the account that
 allocated it until the last sharer lets go, so a child under another account pays for its own copy and
 not for what it only reads. An exec that replaces a large image pays for both until the old one is
 gone, as it does in the pool.

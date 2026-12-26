@@ -53,6 +53,9 @@ struct MemoryAccount *account_system_cache(void);
 // The current thread's Proc's account, or the root before there is a thread. A kernel thread
 // that works for a program names that program's account instead (alloc_user_pages_for).
 struct MemoryAccount *account_current(void);
+// The same, but `behind`, or the root for NULL, where a thread of the kernel's asks: it works for
+// somebody else, whom its caller has to name.
+struct MemoryAccount *account_current_or(struct MemoryAccount *behind);
 
 void account_init(void);            // after slub_init, before the first child
 

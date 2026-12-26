@@ -292,7 +292,9 @@ re-check, is why it is acceptable. Do not "fix" it by re-gating run control: a
 target must not be able to escape its debugger by self-sealing.
 
 **`/proc/PID/imperium` (2026-09-17).** The kernel exposes the current
-scope's unforgeable identity, deadline and flowing capability mask. `imperium
+scope's unforgeable identity, deadline and flowing capability mask. `caps` has the
+elevation-only rights that the process holds and what its scope gave beside them, so a right
+that every fork may carry (`CAP_POWER`) is seen too. `imperium
 --list` and the shell's fasces use this data rather than environment variables.
 Plain processes report no scope. The process snapshot observes the published
 scope id before its dependent fields; [[sub-imperium]] owns the display/parser.

@@ -64,7 +64,8 @@ between. It starts its own QEMU, hidden in the app's bundle
   so a caller with a long path starts the app in the socket's directory.
 - **The window** is 1280x800 points, titled Thylacine, resizable down to
   640x400 points, and goes
-  full screen (Control-Command-F). Command-Q quits; closing the window quits.
+  full screen (Control-Command-F). Command-Q quits; closing the window quits,
+and the window stays until the machine has ended.
   Either way everything the guest holds is let go of first, and the releases
   are given up to half a second to reach QEMU.
 - **The guest is told the window's size** (`Console.SetUIInfo`): the view's
@@ -601,7 +602,7 @@ guest: the same rule as after any loss of the keys, and the one that keeps a
 Command-Tab into the window from reaching the guest as a Super key. An
 ordinary key still down is pressed again by its own repeats.
 
-**Quit.** `applicationShouldTerminate:` lets go of everything and then waits,
+**Quit.** `GuestView::part` lets go of everything and then waits,
 for half a second at most, until the input thread has handed QEMU what was
 queued (`Input::Sync`, answered in its turn). QEMU lifts the keys itself when
 a display client goes away (`ui/dbus-console.c`), and not the buttons; and an

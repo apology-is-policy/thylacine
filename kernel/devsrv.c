@@ -1315,9 +1315,9 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
                                                    &err);
     if (!root) {
         // A handshake a caught note cancelled reports that, or the call reads EIO and
-        // no restart follows (ARCH 8.8.3). Any other failure keeps the generic open
-        // error above.
-        if (err == -T_E_INTR) ref->open_errno = err;
+        // no restart follows (ARCH 8.8.3), and so does a session the opener has no memory
+        // for. Any other failure keeps the generic open error above.
+        if (err == -T_E_INTR || err == -T_E_NOMEM) ref->open_errno = err;
         // A refused take answers no errno (vote M68): that conn carries another
         // mount's session. Unreachable for the conn this open just minted, which
         // it takes first, but the helper's contract binds every caller.

@@ -466,12 +466,12 @@ u32 kmalloc_user_pages(size_t n) {
     return order > MAX_ORDER ? 0 : 1u << order;
 }
 
-void *kmalloc_user(size_t n, bool exempt) {
+void *kmalloc_user(size_t n, unsigned flags, bool exempt) {
     unsigned order = kmalloc_user_order(n);
     if (order > MAX_ORDER) return NULL;
-    struct page *p = refuse_this("kmalloc-large") ? NULL : alloc_user_pages(order, 0, exempt);
+    struct page *p = refuse_this("kmalloc-large") ? NULL : alloc_user_pages(order, flags, exempt);
     if (!p) return NULL;
-    refuse_count(1);
+    refuse_count(1);        // kfree takes it back
     return pa_to_kva(page_to_pa(p));
 }
 

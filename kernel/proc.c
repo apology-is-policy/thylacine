@@ -1344,14 +1344,17 @@ void proc_call_uncharge(struct Proc *p, u32 pages) {
         extinction("proc_call_uncharge: more pages given back than the calls held");
 }
 
-void *proc_call_alloc(struct Proc *p, size_t n) {
+static void *call_block(struct Proc *p, size_t n, unsigned flags) {
     u32 pages = kmalloc_user_pages(n);
     // Counted before it is taken, so peers cannot each find room for the last block.
     if (pages == 0 || !proc_call_charge(p, pages)) return NULL;
-    void *block = kmalloc_user(n, proc_resource_exempt(p));
+    void *block = kmalloc_user(n, flags, proc_resource_exempt(p));
     if (!block) proc_call_uncharge(p, pages);
     return block;
 }
+
+void *proc_call_alloc(struct Proc *p, size_t n) { return call_block(p, n, 0); }
+void *proc_call_try(struct Proc *p, size_t n)   { return call_block(p, n, KP_NOWAIT); }
 
 void proc_call_free(struct Proc *p, void *block, size_t n) {
     if (!block) return;
@@ -2318,6 +2321,14 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     child->sid  = parent->sid;
     child->pgid = pgid;
     child->login_sid = parent->login_sid;
+
+    // The carve reads the parent's caps and its scope one after the other, and a peer
+    // thread's redeem writes them in that order too: a right it gave can have been seen
+    // and the scope not. An elevation-only one is stripped from such a child; CAP_POWER,
+    // which a fork carries, would stay with a child that no teardown looks for. A redeem
+    // holds this lock from its first store to its last, so here it is whole.
+    if (carve.scope == 0u && __atomic_load_n(&parent->legate_scope_id, __ATOMIC_ACQUIRE) != 0u)
+        child->caps &= ~parent->legate_caps;
 
     // The debug taint reaches the child, in the SAME lock hold as the
     // publication, so no gate or sweep can see a child that is linked but not
@@ -4703,6 +4714,13 @@ bool proc_spawn_identity(struct Proc *p, u32 principal_id, u32 primary_gid,
     return open;
 }
 
+// Whom sessions_close_cb never ends, whatever it leads: no login started it, and it is the
+// system's. The home's servers, which are spared, are a user's and no answer here.
+bool proc_outlives_sessions(const struct Proc *p) {
+    return p && __atomic_load_n(&p->login_sid, __ATOMIC_RELAXED) == 0u &&
+           __atomic_load_n(&p->principal_id, __ATOMIC_ACQUIRE) == PRINCIPAL_SYSTEM;
+}
+
 // `arg`: whether the machine was closing already. Then a program that stands in its last
 // close, for a server that is itself perhaps, is not waited for any longer (ARCH 7.9.1
 // part B).
@@ -4719,11 +4737,14 @@ static int sessions_close_cb(struct Proc *m, void *arg) {
     return 0;
 }
 
+// One that was ended and is alive may still have a file to close, and not only in a home
+// that its login waits for.
 static int sessions_count_cb(struct Proc *m, void *arg) {
     if (m->state != PROC_STATE_ALIVE) return 0;
-    bool left = proc_is_login_locked(m) ? m->children != NULL :
-        (__atomic_load_n(&m->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_HOME_SERVER) &&
-        !proc_is_login_locked(m->parent);
+    bool left = __atomic_load_n(&m->group_exit_msg, __ATOMIC_ACQUIRE) != NULL;
+    if (proc_is_login_locked(m)) left |= m->children != NULL;
+    else if (__atomic_load_n(&m->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_HOME_SERVER)
+        left |= !proc_is_login_locked(m->parent);
     if (left) (*(u32 *)arg)++;
     return 0;
 }

@@ -1193,6 +1193,11 @@ by the cap's continuation is likewise two frames, one per block.
 
 ### The session tile: Normal mode, selection, and the tile menu (H-4d)
 
+A tile's command is `libhalcyon::tag::tile_command` of its pane's tag: the shell, or the
+shell to run the tag's program ([[sub-libhalcyon]]). The tile's name is the tag's program
+(`chrome::tile_name`; without a tag, the program that is started) until a shell prompt in it
+says otherwise.
+
 A session tile spawns its `kaua-term` with `--beacon rich`, so the shell it hosts
 emits the frames the SpanMap reads. Beyond hosting, the tile carries a modal
 interaction of its own. `Mode` is `Insert` (keys flow to the pts) or `Normal` (a
@@ -2419,6 +2424,9 @@ the device, `ls-halcyon-manual` leg 1b: a right press on the shell's header in
 the stacked login row says `count: 2`.
 
 ## The chrome line says every change of a header's rect (2026-09-29)
+
+Beside it a test build says `halcyond: header of pane <id> says <name>` for each new name of a
+header, its first one included; `ls-halcyon-session-instrument` finds the tour's program there.
 
 In test builds the chrome set says `halcyond: chrome <surface> for pane <id>
 at <x>,<y> <w>x<h>` when it mints a header or placard strip and whenever the

@@ -47,7 +47,7 @@ use core::cell::RefCell;
 
 use halcyon::{
     argv_of, device_layout_path, lint_active_lines, lint_files, list_rows, name_is_valid,
-    owner_is_env, parse_cmd, prog_candidates, session_dir_chain, session_layout_path,
+    owner_is_env, parse_cmd, session_dir_chain, session_layout_path,
     session_layouts_dir, Cmd, CmdError, LintReport, ThemeFile, DEVICE_LAYOUTS_DIR, SAVE_TMP_SUFFIX,
 };
 use libhalcyon::layout::{self, LayoutMode};
@@ -1077,21 +1077,9 @@ fn place_anchor_last(tap: &Tap, f: u32) {
     }
 }
 
-/// Resolve a bare program name to a path the kernel can spawn: probe the
-/// shell's PROG_DIRS (an O-read existence check) and spawn the first hit; a
-/// slashed name is used verbatim. On no hit, `/bin/<name>` (the first
-/// candidate) so the spawn fails with a clean, shell-identical error.
+/// The file the shell would run for this name.
 fn resolve_prog(argv0: &str) -> String {
-    let cands = prog_candidates(argv0);
-    for c in &cands {
-        if File::open(c).is_ok() {
-            return c.clone();
-        }
-    }
-    cands
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| String::from(argv0))
+    libhalcyon::tag::resolve_prog(argv0, |c| File::open(c).is_ok())
 }
 
 /// Write the claim token into this process's /env (`TAPESTRY_CLAIM`), where

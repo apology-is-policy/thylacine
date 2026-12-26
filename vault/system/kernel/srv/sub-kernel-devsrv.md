@@ -466,7 +466,9 @@ collision, mode/class/cape rebind flip, a caped 9P-mode post, registry full, han
 for `spoor_open_errno`, and refused BEFORE the SrvConn is minted so nothing
 reaches the poster's backlog; dead/missing service, raced tombstone at the push, global cap, backlog
 full [double-unref: backlog + create refs], OOM, handshake failure
-[teardown-then-unref so the poster sees a dead conn]); accept (wrong
+[teardown-then-unref so the poster sees a dead conn], a 9P-mode session the
+opener has no memory for [the same; `T_E_NOMEM` on the service-ref, like a
+cancelled handshake's `T_E_INTR`; `devsrv.open_says_no_memory`]); accept (wrong
 kind/rights/magic, stripes mismatch, service died while blocked,
 endpoint-build failure [teardown so the client EOFs]); peer (bad handle,
 non-conn Spoor, CSRVCLIENT, poster mismatch, bad user VA, store fault

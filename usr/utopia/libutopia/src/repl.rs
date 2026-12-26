@@ -369,18 +369,27 @@ impl Repl {
         self.env.job_control.is_some()
     }
 
+    /// The terminal in the line mode of a command: for the program that a shell was started to
+    /// run, and for whatever runs after a shell that leaves. Whether the mode was taken.
+    pub fn lend_terminal(&self) -> bool {
+        match (&self.env.job_control, self.env.consctl_fd) {
+            (Some(_), Some(fd)) => crate::eval::console::set_mode(fd, crate::eval::console::CHILD_MODE),
+            _ => false,
+        }
+    }
+
     /// A shell that leaves gives the terminal back as a command's, to whatever runs next:
     /// in the line mode of one, and to the group that had it, for this shell's own is then
     /// empty and every reader behind it. Only if it still has it: a shell above this one
     /// takes the terminal back when the program between them stops, and would be put behind
     /// that program.
     pub fn leave_terminal(&self) {
-        if let (Some(jc), Some(fd)) = (&self.env.job_control, self.env.consctl_fd) {
+        if let (Some(jc), Some(_)) = (&self.env.job_control, self.env.consctl_fd) {
             // SAFETY: the SYS_TTY_GET_FG wrapper on fd 0, the shell's terminal.
             if unsafe { libthyla_rs::t_tty_get_fg(0) } != jc.own_pgid as i64 {
                 return;
             }
-            crate::eval::console::set_mode(fd, crate::eval::console::CHILD_MODE);
+            self.lend_terminal();
             if let Some(group) = jc.found_pgid {
                 // SAFETY: the SYS_TTY_SET_FG wrapper on fd 0, the shell's terminal.
                 let _ = unsafe { libthyla_rs::t_tty_set_fg(0, group) };
@@ -1107,6 +1116,30 @@ impl Repl {
             }
         }
         self.exit_code()
+    }
+
+    /// Run one program that this shell was started for (`ut --run`), before the first
+    /// prompt, with all that a typed command gets. `Some` is its status, and the shell's.
+    /// `None`: it was stopped. It is in the list of jobs then, and the caller goes on as a
+    /// session, since a terminal with a stopped program and no prompt could only be closed.
+    pub fn run_program(&mut self, argv: &[String], out: &mut dyn IoWrite) -> Option<i32> {
+        self.set_line_running(true);
+        self.zone_open(out, beacon::sink::Zone::Output);
+        self.mark_cmd(out, &argv.join(" "));
+        let _ = out.flush();
+        crate::eval::run_program(&mut self.env, argv);
+        let stopped = !self.env.jobs().is_empty();
+        self.deliver_notes();
+        let status = self.exit_code();
+        let _ = out.flush();
+        self.mark_exit(out, status as i64);
+        self.zone_close(out);
+        let _ = out.flush();
+        if stopped && self.env.exit_requested().is_none() {
+            self.set_line_running(false);
+            return None;
+        }
+        Some(status)
     }
 
     /// Bind a script's positional parameters at the current (global) scope,

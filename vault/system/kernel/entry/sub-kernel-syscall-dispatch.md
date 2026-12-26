@@ -309,7 +309,9 @@ already stamped, since the kernel cannot name the server behind a
 caller-supplied transport; the `/srv` attach stamps the conn's own ends
 ([[sub-kernel-ninep-attach]]). Loom's `MKDIR`, `MKNOD` and `SYMLINK`, the one
 other way to create through a session, ask the same at their own gate
-([[sub-kernel-loom]]).
+([[sub-kernel-loom]]). The same function charges an unexempt attacher
+for the session's memory and puts its cache on the user pool
+([[sub-kernel-ninep-attach]], "Whose memory a session is").
 
 After the `/srv` branch and the DMSRV reject, the create's rwx bits are
 rewritten ([[dec-2026-10-19-create-mode-bound-and-umask]], M8): `perm = (perm &
@@ -981,6 +983,9 @@ named. The entry asks `pts_tty_may_set_fg` before anything is made ([[sub-kernel
 `rfork_internal` judges the group and writes both ([[sub-kernel-proc]]). Tests: `spawn_job.*`,
 of which `the_tail` reads the tail behind each combination of lower ones a caller can send.
 
+**`SYS_PUTS` is the log.** It hands its bytes to `cons_log_write`, not to `cons_output_write`: the same writer,
+but a renderer may keep the log off its screen ([[sub-kernel-cons]]).
+
 **What a confined Proc is refused here** ([[dec-2026-12-22-b4-confinement]]). `SYS_PUTS` answers
 `-T_E_ACCES` before it looks at its arguments: it needs no name, so nothing else stands between
 such a Proc and the terminal a password is typed at. `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV`
@@ -1069,6 +1074,10 @@ cape's two words:
   so the fd create and the path create refuse it with no new code.
   `sys_srv_post_perm_ok` admits it with either mode: the cape's byte-mode
   rule protects an authority, and a label grants none.
+
+The label grants nothing, and one thing in the kernel does read it: a session that
+carries it, or the cape, caches in the user pool even when the system attached it
+([[sub-kernel-larder]], "Whose memory").
 
 `spoor_create_install`'s devsrv branch hands the bit to
 `devsrv_post_listener` as `remote`. The pipe inner stamps
@@ -1338,6 +1347,11 @@ Dev is not asked. Judge and transfer have the same Spoor in hand, so a number th
 changes hands in between decides nothing. Until 2026-12-23 the
 over-budget transfer was cut for every file, and sixteen threads in
 `recvfrom(64K)` were enough to cut a datagram (B-3k audit K-F2).
+
+A step that may be smaller asks for a block that is there (`KP_NOWAIT` for the kernel's
+heap, `proc_call_try` for the pool; [[sub-kernel-mm-phys]]): 128 KiB in pieces of 4 KiB is 32
+steps, and each would ask the machine for its last try. A message is asked for with that
+try, since its refusal reaches the program.
 
 There is one staging function each way, `spoor_write_staged` and `spoor_read_staged`,
 on a file the caller holds, at the cursor or at an offset. Each is one STEP of a

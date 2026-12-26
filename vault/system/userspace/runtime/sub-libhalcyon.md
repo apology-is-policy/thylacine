@@ -415,14 +415,22 @@ at and how many systems it listed. `ls-gfx-session` reads both and fails on
   actually did** -- a divergence aborts rather than placing a program into the wrong
   tile. Each tagged leaf is claimed (`pane/<id>/claim`), named, seeded with its
   one-shot `TAPESTRY_CLAIM` token into the tool's `/env`, and spawned as the user
-  (`resolve_prog` mirrors the shell's `/bin` search, since the kernel resolves a
-  spawn name against CWD, not `$path`: `tag::PROG_DIRS` is `/bin/` then
-  `/goroot/bin/`, and lost its `/` entry with the shell's at B-1d, when the
-  initrd's programs moved into `bin/` [[dec-2026-09-25-initrd-bin-directory]]);
+  (`resolve_prog` mirrors the shell's search, since the kernel resolves a
+  spawn name against CWD, not `$path`: `tag::PROG_DIRS` is the list of the shell's
+  `resolve_command`, and a test reads that function's source to compare the two; it
+  had stayed at two of five directories, so a saved command from the clade or the
+  vivarium was not found);
   the child's libtapestry auto-consumes the
   token on its first `open`. Under a session compositor (H-4d-1) the tool instead
   tags each leaf for the compositor to host and replays focus, anchoring the built
   part before a pre-existing environment tile (`anchor_last` / `active_is_env`).
+- **What a terminal starts for a tag** is `tag::tile_command(tag, home)`, pure, for
+  every host: halcyond's tiles, `ptyhost PROGRAM` (`hosted`, the same for words that
+  are split already) and the probe that drives it. It is the shell, always: with no
+  words a session, with a tag that names the shell its own command line behind the
+  session's `--home`, else `ut --home H --run WORD...`
+  ([[dec-2026-12-25-the-shell-runs-a-tag]], [[sub-utopia-interactive]]). The host does
+  not look for the program's file; the shell does, and says when there is none.
 - **The H-4b audit F1 build-then-fill window** (a co-resident `Session(other)` or
   `Client` could `close`/`split` the in-flight skeleton during the ~10 s fill,
   because `actor_owns_subtree` is vacuously true on an all-empty subtree) is

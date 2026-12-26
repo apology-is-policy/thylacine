@@ -46,9 +46,11 @@
 #include <thylacine/9p_session.h>
 #include <thylacine/9p_wire.h>
 #include <thylacine/errno.h>     // T_E_IO for the synthetic local-failure ecode
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>      // KP_ZERO
 #include <thylacine/types.h>
 
+#include "../mm/phys.h"          // alloc_user_bytes
 #include "../mm/slub.h"
 
 // =============================================================================
@@ -63,6 +65,8 @@ _Static_assert(2u * P9_OPS_MAX <= P9_TAG_LIMIT,
                "a Tflush must always find a tag: flushes <= ops <= P9_OPS_MAX");
 _Static_assert(P9_ASYNC_MAX < P9_OPS_MAX,
                "async ops must leave part of the op share to sync ops");
+_Static_assert(P9_OPS_PART >= 2u && P9_ASYNC_PART > P9_OPS_PART && P9_TAG_CHUNK % P9_ASYNC_PART == 0,
+               "and the same in a table of any size");
 _Static_assert(P9_FID_CHUNK >= 2u,
                "the first chunk holds the root and a walk's fid");
 _Static_assert(P9_FID_CHUNKS * P9_FID_CHUNK == P9_SESSION_FIDS_MAX,
@@ -118,17 +122,46 @@ static u32 fid_lowest_free(const struct p9_session *s) {
     return P9_NOFID;
 }
 
+// What the tables grow by. How many requests wait and how many files are open is for
+// the session's users to say, so where they or its server are not the system's
+// (p9_session_use_pool) it is memory of the user pool, on the account of whoever makes
+// the table grow. A thread of the kernel's does it for somebody else: the session's own
+// payer pays. The caller holds the client's spinlock: neither sleeps, no account's limit is
+// asked, and what the pool reclaims first is under locks below that one.
+static void *table_alloc(const struct p9_session *s, size_t bytes, enum p9_grow how) {
+    return s->pooled ? alloc_user_bytes(account_current_or(s->payer), bytes, KP_ZERO, how == P9_GROW_SPARE, how == P9_GROW_EXEMPT)
+                     : kmalloc(bytes, KP_ZERO);
+}
+static void table_free(const struct p9_session *s, void *at, size_t bytes) {
+    if (s->pooled) free_user_bytes(at, bytes);
+    else           kfree(at);
+}
+#define TAG_DIR_BYTES   (P9_TAG_CHUNKS * sizeof(struct p9_tag_chunk *))
+#define FID_DIR_BYTES   (P9_FID_CHUNKS * sizeof(struct p9_fid_chunk *))
+// A page holds several fid chunks, and is allocated with the first of them.
+#define FID_PAGE_CHUNKS ((u32)(PAGE_SIZE / sizeof(struct p9_fid_chunk)))
+
+void p9_session_use_pool(struct p9_session *s, struct MemoryAccount *payer,
+                         struct p9_tag_chunk *own, u32 n) {
+    // What it has grown by already is the kernel's, and is freed as such.
+    if (s->n_chunks != 1 || s->fid_dir) return;
+    s->pooled   = true;
+    s->payer    = payer;
+    s->tags_own = own;
+    s->n_own    = n;
+}
+
 // Add a chunk: 0, or -1 at the cap, at fid_alloc_limit, or when an allocation
-// fails. The caller holds the client's spinlock; kmalloc does not sleep. The
-// directory is allocated with the first chunk past fids0.
-static int fid_grow(struct p9_session *s) {
+// fails. The directory is allocated with the first chunk past fids0.
+static int fid_grow(struct p9_session *s, enum p9_grow how) {
     u32 k = s->n_fid_chunks;
     if (k >= P9_FID_CHUNKS || k * P9_FID_CHUNK >= s->fid_alloc_limit) return -1;
     if (!s->fid_dir) {
-        s->fid_dir = kmalloc(P9_FID_CHUNKS * sizeof(*s->fid_dir), KP_ZERO);
+        s->fid_dir = table_alloc(s, FID_DIR_BYTES, how);
         if (!s->fid_dir) return -1;
     }
-    struct p9_fid_chunk *ch = kmalloc(sizeof(*ch), KP_ZERO);
+    struct p9_fid_chunk *ch = (k - 1u) % FID_PAGE_CHUNKS ? s->fid_dir[k - 1u] + 1
+                                                         : table_alloc(s, PAGE_SIZE, how);
     if (!ch) return -1;
     s->fid_dir[k]   = ch;
     s->n_fid_chunks = k + 1;
@@ -309,7 +342,7 @@ static enum p9_slot_room slot_room(const struct p9_session *s, bool exempt) {
 // =============================================================================
 
 static struct p9_tag_chunk *chunk(struct p9_session *s, u32 k) {
-    return k == 0 ? &s->tags0 : s->tag_dir[k];
+    return k == 0 ? &s->tags0 : k <= s->n_own ? &s->tags_own[k - 1u] : s->tag_dir[k];
 }
 
 static struct p9_outstanding *entry(struct p9_session *s, u32 t) {
@@ -342,31 +375,56 @@ static void entry_zero(struct p9_outstanding *e) {
     e->walk_nwname    = 0;
     e->flush_tag      = 0;
     e->async          = false;
+    e->parks          = false;
     e->owner          = NULL;
 }
 
-// Add a chunk and return its first tag, or -1 at tag_limit or when an
-// allocation fails. The caller holds the client's spinlock; kmalloc does not
-// sleep. The directory is allocated with the first chunk past tags0.
-static int grow(struct p9_session *s) {
+static void chunk_clear(struct p9_tag_chunk *ch) {
+    for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&ch->e[i]);
+    ch->n_active = 0;
+    ch->n_sync   = 0;
+}
+
+// Add a chunk: 0, or -1 at tag_limit or when an allocation fails. The session's own
+// come first; the directory is allocated with the first chunk past them.
+static int grow(struct p9_session *s, enum p9_grow how) {
     u32 k = s->n_chunks;
     if (k >= P9_TAG_CHUNKS || k * P9_TAG_CHUNK >= s->tag_limit) return -1;
+    if (k <= s->n_own) {
+        chunk_clear(&s->tags_own[k - 1u]);
+        s->n_chunks = k + 1;
+        return 0;
+    }
     if (!s->tag_dir) {
-        s->tag_dir = kmalloc(P9_TAG_CHUNKS * sizeof(*s->tag_dir), KP_ZERO);
+        s->tag_dir = table_alloc(s, TAG_DIR_BYTES, how);
         if (!s->tag_dir) return -1;
     }
-    struct p9_tag_chunk *ch = kmalloc(sizeof(*ch), KP_ZERO);
+    struct p9_tag_chunk *ch = table_alloc(s, sizeof(*ch), how);
     if (!ch) return -1;
     s->tag_dir[k] = ch;
     s->n_chunks   = k + 1;
-    return (int)(k * P9_TAG_CHUNK);
+    return 0;
 }
 
-// Allocate the lowest free tag, growing the table when every entry is held.
-// An op needs room in the op share; a Tflush takes any free tag. Returns the
-// tag, or -1 (the share is full, or the table cannot grow).
+// `held` ops of a kind have room for one more, in a share of 1/`part` of the table as
+// it stands and at most `most`; the table grows for it. So the shares hold in a table
+// that memory does not let grow, and there too a Tflush finds a tag and async ops
+// leave some to sync ones. A table at tag_limit is as large as it is meant to be, and
+// `most` alone bounds the share.
+static bool share_room(struct p9_session *s, u32 held, u32 part, u32 most, enum p9_grow how) {
+    u32 tags = s->n_chunks * P9_TAG_CHUNK;
+    if (held >= most) return false;
+    return tags >= s->tag_limit || held < tags / part || grow(s, how) == 0;
+}
+
+static bool op_room(struct p9_session *s, enum p9_grow how) {
+    return share_room(s, s->n_active - s->n_flush, P9_OPS_PART, s->ops_max, how);
+}
+
+// Allocate the lowest free tag. An op needs room in the op share; a Tflush takes any
+// free tag. Returns the tag, or -1.
 static int alloc_tag(struct p9_session *s, bool flush) {
-    if (!flush && s->n_active - s->n_flush >= s->ops_max) return -1;
+    if (!flush && !op_room(s, P9_GROW_RECLAIM)) return -1;
     for (u32 k = 0; k < s->n_chunks; k++) {
         struct p9_tag_chunk *ch = chunk(s, k);
         if (ch->n_active == P9_TAG_CHUNK) continue;
@@ -376,7 +434,7 @@ static int alloc_tag(struct p9_session *s, bool flush) {
             if (!ch->e[i].active) return (int)t;
         }
     }
-    return grow(s);
+    return -1;
 }
 
 // Does a server running this kind change what a client caches? A Tlopen does when
@@ -416,7 +474,7 @@ static void clear_outstanding(struct p9_session *s, u16 t) {
     struct p9_outstanding *e = entry(s, t);
     slot_release(s, t);
     if (e->kind == P9_TFLUSH) s->n_flush--;
-    if (e->async)             s->n_async--;
+    if (e->parks)             s->n_async--;
     if (sync_owned(e))        chunk(s, t / P9_TAG_CHUNK)->n_sync--;
     entry_zero(e);
     chunk(s, t / P9_TAG_CHUNK)->n_active--;
@@ -485,15 +543,16 @@ int p9_session_init(struct p9_session *s, u32 root_fid, u32 msize) {
     s->root_fid         = root_fid;
     s->msize            = msize;
     s->negotiated_msize = 0;
+    s->pooled           = false;
     s->fid_dir          = NULL;
     s->n_fid_chunks     = 1;
     s->fid_alloc_limit  = P9_SESSION_FIDS_MAX;
     s->fid_uncharge     = NULL;
     s->park_events      = 0;
     fid_table_clear(s);
-    for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&s->tags0.e[i]);
-    s->tags0.n_active   = 0;
-    s->tags0.n_sync     = 0;
+    chunk_clear(&s->tags0);
+    s->tags_own         = NULL;
+    s->n_own            = 0;
     s->tag_dir          = NULL;
     s->n_chunks         = 1;
     s->n_active         = 0;
@@ -518,20 +577,21 @@ void p9_session_destroy(struct p9_session *s) {
     s->state            = P9_SESS_CLOSED;
     fid_charges_drop_all(s);
     if (s->fid_dir) {
-        for (u32 k = 1; k < s->n_fid_chunks; k++) kfree(s->fid_dir[k]);
-        kfree(s->fid_dir);
+        for (u32 k = 1; k < s->n_fid_chunks; k += FID_PAGE_CHUNKS) table_free(s, s->fid_dir[k], PAGE_SIZE);
+        table_free(s, s->fid_dir, FID_DIR_BYTES);
         s->fid_dir = NULL;
     }
     s->n_fid_chunks     = 1;
     fid_table_clear(s);
-    for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&s->tags0.e[i]);
-    s->tags0.n_active   = 0;
-    s->tags0.n_sync     = 0;
+    chunk_clear(&s->tags0);
     if (s->tag_dir) {
-        for (u32 k = 1; k < s->n_chunks; k++) kfree(s->tag_dir[k]);
-        kfree(s->tag_dir);
+        for (u32 k = s->n_own + 1u; k < s->n_chunks; k++)
+            table_free(s, s->tag_dir[k], sizeof(*s->tag_dir[k]));
+        table_free(s, s->tag_dir, TAG_DIR_BYTES);
         s->tag_dir = NULL;
     }
+    s->tags_own         = NULL;
+    s->n_own            = 0;
     s->n_chunks         = 1;
     s->n_active         = 0;
     s->n_flush          = 0;
@@ -886,10 +946,9 @@ int p9_session_send_flush(struct p9_session *s,
 // #52: reclaim the tag of an op whose frame NEVER reached the wire (a
 // never-sent abort). The transport send contract is all-or-nothing (zero
 // bytes pushed on back-pressure; a genuine break latches the session dead
-// elsewhere), so on the never-sent paths -- reply-buffer OOM before the
-// send, a self-dying sender refusing to park, a spill-OOM under
-// back-pressure -- the server has NEVER seen this tag. Clearing it is
-// therefore I-10-safe: no late reply can ever arrive for a request that was
+// elsewhere), so on the never-sent paths -- a self-dying sender refusing to
+// park, a spill-OOM under back-pressure -- the server has NEVER seen this tag.
+// Clearing it is therefore I-10-safe: no late reply can ever arrive for a request that was
 // never sent, so immediate reuse cannot be mis-attributed. Without this,
 // each such abort leaks a tag of the op share on a LIVE shared session, and
 // enough of them leave every op on the mount waiting for a tag forever.
@@ -1983,10 +2042,18 @@ size_t p9_session_inflight(const struct p9_session *s) {
 // part 3) and the async clunk drains one instead of leaking its fid. The
 // growth an alloc_tag here makes is the one the build's alloc_tag would make:
 // the chunk stays, and the build under the same lock hold finds the tag.
-bool p9_session_has_free_tag(struct p9_session *s) {
+bool p9_session_tag_room(struct p9_session *s, enum p9_grow how) {
     if (!s) return false;
     if (s->magic != P9_SESSION_MAGIC) return false;
-    return alloc_tag(s, false) >= 0;
+    return op_room(s, how) && alloc_tag(s, false) >= 0;
+}
+
+bool p9_session_has_free_tag(struct p9_session *s) { return p9_session_tag_room(s, P9_GROW_RECLAIM); }
+
+bool p9_session_wants_memory(const struct p9_session *s) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return false;
+    u32 ops = s->n_active - s->n_flush, tags = s->n_chunks * P9_TAG_CHUNK;
+    return ops < s->ops_max && ops >= tags / P9_OPS_PART && tags < s->tag_limit;
 }
 
 // The client asks before a walk that names a new fid, so the walk reads while a
@@ -2007,7 +2074,7 @@ enum p9_slot_room p9_session_fid_room(struct p9_session *s, bool exempt) {
     if (!s || s->magic != P9_SESSION_MAGIC) return P9_SLOT_FULL;
     enum p9_slot_room r = slot_room(s, exempt);
     if (r != P9_SLOT_GROW) return r;
-    if (fid_grow(s) == 0) return P9_SLOT_FREE;
+    if (fid_grow(s, exempt ? P9_GROW_EXEMPT : P9_GROW_RECLAIM) == 0) return P9_SLOT_FREE;
     r = slot_wait(s, s->n_reserved_slots, s->n_queued_fids);
     return r == P9_SLOT_FULL ? P9_SLOT_NOMEM : r;
 }
@@ -2028,7 +2095,7 @@ bool p9_session_mark_sent(struct p9_session *s, u16 tag) {
 int p9_session_reserve_tags(struct p9_session *s, u32 tags) {
     if (!s || s->magic != P9_SESSION_MAGIC || !tags || tags > P9_TAG_LIMIT) return -1;
     while (s->n_chunks * P9_TAG_CHUNK < tags)
-        if (grow(s) < 0) return -1;
+        if (grow(s, P9_GROW_RECLAIM) < 0) return -1;
     // The last chunk holds 0xFFFF, NOTAG, which names no request: the table
     // stops below it, as an unreserved one does.
     u32 end = s->n_chunks * P9_TAG_CHUNK;
@@ -2040,7 +2107,7 @@ int p9_session_reserve_fids(struct p9_session *s, u32 fids) {
     if (!s || s->magic != P9_SESSION_MAGIC || !fids || fids > P9_SESSION_FIDS_MAX)
         return -1;
     while (s->n_fid_chunks * P9_FID_CHUNK < fids)
-        if (fid_grow(s) < 0) return -1;
+        if (fid_grow(s, P9_GROW_RECLAIM) < 0) return -1;
     s->fid_alloc_limit = s->n_fid_chunks * P9_FID_CHUNK;
     return 0;
 }
@@ -2051,10 +2118,10 @@ bool p9_session_has_flush_tag(struct p9_session *s) {
     return alloc_tag(s, true) >= 0;
 }
 
-bool p9_session_async_room(const struct p9_session *s) {
+bool p9_session_async_room(struct p9_session *s, enum p9_grow how) {
     if (!s) return false;
     if (s->magic != P9_SESSION_MAGIC) return false;
-    return s->n_async < s->async_max;
+    return share_room(s, s->n_async, P9_ASYNC_PART, s->async_max, how);
 }
 
 struct p9_outstanding *p9_session_entry(struct p9_session *s, u32 tag) {
@@ -2099,12 +2166,13 @@ struct p9_outstanding *p9_session_next_sync_owned(struct p9_session *s, u32 *tag
     return NULL;
 }
 
-void p9_session_mark_async(struct p9_session *s, u16 tag) {
+void p9_session_mark_async(struct p9_session *s, u16 tag, bool parks) {
     struct p9_outstanding *e = p9_session_entry(s, tag);
     if (!e || !e->active || e->async || e->kind == P9_TFLUSH) return;
     if (sync_owned(e)) chunk(s, tag / P9_TAG_CHUNK)->n_sync--;
     e->async = true;
-    s->n_async++;
+    e->parks = parks;
+    if (parks) s->n_async++;
 }
 
 u64 p9_session_park_events(const struct p9_session *s) {
@@ -2168,7 +2236,7 @@ size_t p9_session_fill_fids_for_test(struct p9_session *s, size_t used) {
     while (slots_used(s) < used) {
         u32 f = fid_lowest_free(s);
         if (f == P9_NOFID) {
-            if (fid_grow(s) < 0) break;
+            if (fid_grow(s, P9_GROW_RECLAIM) < 0) break;
             continue;
         }
         fid_set(s, f, P9_FID_BOUND);

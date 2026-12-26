@@ -9,7 +9,7 @@ guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 
 ## Shared-memory accounting review
@@ -37,9 +37,11 @@ table lists it as a trigger surface in its own right.
 
 - `alloc_pages(order, flags)` → `struct page *` or NULL (OOM /
   order > `MAX_ORDER` = 18). Magazine first (orders 0 and 9 only),
-  buddy fallback. `KP_ZERO` zeroes via the direct map and then
+  buddy fallback, and before a refusal one last try with every CPU's
+  magazines back in the buddy, unless the caller said `KP_NOWAIT`: it can
+  do without. `KP_ZERO` zeroes via the direct map and then
   `dsb ish` (F5) so a second CPU mapping the same PA through a
-  different VA sees zeroes. `KP_DMA`/`KP_NOWAIT`/`KP_COMPLETE` are
+  different VA sees zeroes. `KP_DMA`/`KP_COMPLETE` are
   accepted no-ops.
 - `free_pages(p, order)` — magazine first (`mag_free` returns false
   for non-magazine orders), buddy fallback. NULL is a no-op. A `PG_USER`
@@ -54,8 +56,13 @@ table lists it as a trigger surface in its own right.
   test left parked after every test (`capacity_pool_unpark_all_for_test`),
   reddening a test that passed while leaking it -- a failing assertion in a
   parking test otherwise left the pool full for the rest of the boot. `capacity_set_reclaim(fn)`
-  registers the reclaim step the allocator tries before refusing (the Image
-  cache's `image_cache_reclaim`; the round-2 close, below).
+  registers one more reclaim step the allocator tries before refusing, in the order
+  of the calls (the Image cache's `image_cache_reclaim`, then the Larder's
+  `larder_reclaim`; two at most, and a third is an extinction at boot; the round-2
+  close, below).
+- `alloc_user_pages_spare(order, flags)` — the same for a cache that can do
+  without: never exempt, and a refusal reclaims nothing, so the caller may hold a
+  spinlock ([[sub-kernel-larder]], a user's session).
 - `capacity_charge(npages, exempt)` / `capacity_uncharge(npages)` -- the
   pool's charge alone, for user-owned kernel memory that is not a user page
   (thread-model C6: a non-kproc thread's stack block and slot,
@@ -132,9 +139,42 @@ the buddy lock is taken 8 times per boundary crossing, not once per
 batch. The bulk-op under one hold is the named lift
 ([[seam-buddy-bulk-op]]).
 
-`magazines_drain_all` (tests build only) drains every CPU's set, each under its own lock,
+`magazines_drain_all` drains every CPU's set, each under its own lock,
 so it is safe while peers allocate. It does not give a stable global
 count: a peer may refill its set the moment the drain lets go.
+
+**What is parked is free memory** (2026-12-24). A CPU keeps up to 16 blocks of each of
+the two orders, so 32 MiB in 2 MiB blocks: on eight CPUs 256 MiB, which is the whole
+least reserve. The user pool counts such a block as returned, and the buddy can neither
+split it nor merge it. So before it refuses, `alloc_pages` makes a last try
+(`mag_alloc_last`): it raises `g_mag_short`, drains every set and asks the buddy. While
+the count is up nothing is parked: a refill takes the one block its caller wants, and a
+free goes past the magazine. A set's owner reads the count under the set's lock, and the
+drain takes that lock after the count rose, so no set it has emptied fills again. A refusal
+therefore says that no free memory made a block of that order, however many allocators run
+short together. Asking the buddy again only when the caller's own drain had moved something
+was not enough: of two that drain at once, the second finds the sets empty and the blocks in
+the buddy, and was refused (audit round 10, F5).
+
+The last try costs up to 32 frees for each CPU, and the peers their fast path while it
+lasts. A caller that has another way does not ask for it (`KP_NOWAIT`): a Larder's fills
+([[sub-kernel-larder]]), the staging buffer of a file fault, which falls back to a page
+at a time, and in [[sub-kernel-ninep-dev9p]] the write-behind buffer (asked for under its
+spinlock) and a cached open's snapshot, and the bounce buffer of a read or write that may be
+shortened ([[sub-kernel-syscall-dispatch]]). One on a hypha may not, so its buffer is worth the
+last try: there a refusal is the program's `ENOMEM`.
+A kernel thread preempted inside its last try leaves every magazine off until it runs again,
+which costs speed alone. Witnesses: `phys.parked_blocks_come_back`, and for the race the host model
+([[gate-magazines-tsan]]), whose zone has no page more than its owners can hold.
+
+**Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, spare, exempt)`
+and `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct
+map, on the account named: a Larder's tables and pages on the system cache account
+([[sub-kernel-larder]], `spare`), and a 9P session's tables on the account of whoever makes them grow
+([[sub-kernel-ninep-session]], which may reclaim first, and for the TCB's
+requests are charged and never refused, `exempt`). Both callers hold a spinlock, so the account's limits
+are not asked. A `spare` request that is refused counts as
+no refusal on its account: its caller does without, or asks again.
 
 **The account ledger (MM-1, MM-2 step (f)).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. The account is asked and charged first (`account_admit`), so a request past a limit reclaims nothing, and the charge goes back when the pool or the buddy refuses, which `account_refused` tells the account. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
 
@@ -329,8 +369,8 @@ stay the cache's.
 Proc's cached text held the pool -- pool-charged, counted against no space,
 evicted only when 120 more distinct images pushed it out of the table -- so
 every later user allocation was refused while free-able memory existed).
-`capacity_set_reclaim(fn)` registers one function (`capacity_swap_reclaim_for_test` puts another in its place for a test); `alloc_user_pages` asks
-it for the charge's SHORTFALL -- the pages that have to leave the pool for
+`capacity_set_reclaim(fn)` registers one step more (`capacity_reclaim_only_for_test` puts one function, or none, in the place of all of them until `capacity_reclaim_restore_for_test`); `alloc_user_pages` asks
+them in order for the charge's SHORTFALL -- the pages that have to leave the pool for
 the charge to land, never 0 (`pool_shortfall`; the round-4 audit's F19: an
 exempt overshoot used to cost one full scan of the cache per PAGE, each under
 the faulter's `as->lock`, and is folded into the one request) -- each time
@@ -341,7 +381,9 @@ used IDLE entries -- one handle (the cache's), no mapping, resident pages --
 of their pages (`burrow_image_strip`, [[sub-kernel-burrow]]) and leaves
 them cached and empty for the next mapper to page in again: Plan 9's
 `imagereclaim` when the page pool runs low, Linux's page cache giving way
-to anonymous demand. A thread create reaches it too, through
+to anonymous demand. What is still missing then comes out of the pages that users' 9P
+sessions cache (`larder_reclaim`, [[sub-kernel-larder]]: `g_pooled_lock` -> one
+`l->lock` -> the allocator's own locks). A thread create reaches it too, through
 `capacity_charge`, holding no lock. It runs in the allocating context, under whatever that
 holds (`as->lock` for a fault or an attach), takes `g_image_lock` -> the
 victim's `v->lock` -> the buddy, and allocates nothing; no allocator caller
@@ -463,8 +505,6 @@ made); and that the exempt path only ever ADDS to the count.
   returns a void* that's a cast load PA — TTBR0 identity-maps…";
   "returns PA-as-void*") while phys.c documents the P3-Bb KVA
   correctly — header-vs-body partial update in code.
-- `page.h`'s `KP_NOWAIT` comment still says "implicit at v1.0 (no
-  scheduler)".
 
 ## Provenance
 

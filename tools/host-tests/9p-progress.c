@@ -12,6 +12,10 @@
 // its first chunk through kmalloc (KP_ZERO honoured) and frees it at destroy.
 void *kmalloc(size_t n, unsigned flags) { return (flags & KP_ZERO) ? calloc(1, n) : malloc(n); }
 void kfree(void *p) { free(p); }
+// The user pool, for a session that uses it: the same memory here.
+struct MemoryAccount *account_current_or(struct MemoryAccount *behind) { return behind; }
+void *alloc_user_bytes(struct MemoryAccount *a, size_t bytes, unsigned flags, bool spare, bool exempt) { (void)a; (void)spare; (void)exempt; return kmalloc(bytes, flags); }
+void free_user_bytes(void *at, size_t bytes) { (void)bytes; if (at) kfree(at); }
 struct pipe {
     u8 input[1024], output[1024];
     size_t available, read, wrote, chunk;

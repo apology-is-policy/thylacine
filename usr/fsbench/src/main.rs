@@ -49,7 +49,7 @@ use libthyla_rs::env;
 use libthyla_rs::fs::{self, File, OpenOptions};
 use libthyla_rs::io::{Read, Seek, SeekFrom, Write};
 use libthyla_rs::time::Instant;
-use libthyla_rs::{t_exits, t_fsync, t_putstr};
+use libthyla_rs::{eprintln, println, t_exits, t_fsync};
 
 // The pool-root writable scratch (joey mkdir's /tmp on the disk-backed root).
 const DEFAULT_SCRATCH: &str = "/tmp";
@@ -213,8 +213,7 @@ fn fingerprint(dir: &str) {
         Ok(n) => line.push_str(&format!(" readver={}B", n)),
         Err(e) => line.push_str(&format!(" readver=E{}", e.as_errno())),
     }
-    line.push('\n');
-    t_putstr(&line);
+    println!("{}", line);
     rm(&p);
 }
 
@@ -232,16 +231,16 @@ fn mode_write_read_reread(dir: &str, total: u64, chunk: usize) -> Option<String>
 
     match write_file(&path, total, &buf, true) {
         Some((bytes, ns)) => {
-            t_putstr(&format!(
-                "seqwrite: {} MiB in {} ms -> {} (write+fsync, {} KiB chunks)\n",
+            println!(
+                "seqwrite: {} MiB in {} ms -> {} (write+fsync, {} KiB chunks)",
                 bytes / MIB,
                 ns / 1_000_000,
                 fmt_mibps(bytes, ns),
                 chunk / 1024
-            ));
+            );
         }
         None => {
-            t_putstr(&format!("seqwrite: FAIL ({})\n", werr_str()));
+            eprintln!("seqwrite: FAIL ({})", werr_str());
             fingerprint(dir);
             rm(&path);
             return None;
@@ -251,16 +250,16 @@ fn mode_write_read_reread(dir: &str, total: u64, chunk: usize) -> Option<String>
     let mut rbuf = vec![0u8; chunk];
     let cold = match read_file(&path, &mut rbuf) {
         Some((bytes, ns)) => {
-            t_putstr(&format!(
-                "seqread:  {} MiB in {} ms -> {} (cold -- decrypt path)\n",
+            println!(
+                "seqread:  {} MiB in {} ms -> {} (cold -- decrypt path)",
                 bytes / MIB,
                 ns / 1_000_000,
                 fmt_mibps(bytes, ns)
-            ));
+            );
             Some(ns)
         }
         None => {
-            t_putstr("seqread:  FAIL (read error)\n");
+            eprintln!("seqread:  FAIL (read error)");
             None
         }
     };
@@ -270,16 +269,16 @@ fn mode_write_read_reread(dir: &str, total: u64, chunk: usize) -> Option<String>
                 Some(c) if ns > 0 => format!("{}.{:01}x vs cold", c * 10 / ns / 10, (c * 10 / ns) % 10),
                 _ => String::from("n/a"),
             };
-            t_putstr(&format!(
-                "reread:   {} MiB in {} ms -> {} (warm -- #343 dcache; {})\n",
+            println!(
+                "reread:   {} MiB in {} ms -> {} (warm -- #343 dcache; {})",
                 bytes / MIB,
                 ns / 1_000_000,
                 fmt_mibps(bytes, ns),
                 spd
-            ));
+            );
         }
         None => {
-            t_putstr("reread:   FAIL (read error)\n");
+            eprintln!("reread:   FAIL (read error)");
         }
     }
     Some(path)
@@ -293,7 +292,7 @@ fn mode_rewrite(dir: &str, file_mib: u64, block: usize, iters: u64) {
     let total = file_mib * MIB;
     let buf = make_buf(block, 0xbeef_cafe);
     if write_file(&path, total, &buf, true).is_none() {
-        t_putstr("rewrite:  FAIL (setup write)\n");
+        eprintln!("rewrite:  FAIL (setup write)");
         rm(&path);
         return;
     }
@@ -301,7 +300,7 @@ fn mode_rewrite(dir: &str, file_mib: u64, block: usize, iters: u64) {
     let mut f = match File::open(&path) {
         Ok(f) => f,
         Err(_) => {
-            t_putstr("rewrite:  FAIL (reopen)\n");
+            eprintln!("rewrite:  FAIL (reopen)");
             rm(&path);
             return;
         }
@@ -314,7 +313,7 @@ fn mode_rewrite(dir: &str, file_mib: u64, block: usize, iters: u64) {
         let off = (x >> 16) % span;
         let off = off & !(block as u64 - 1).min(off); // block-ish aligned
         if f.seek(SeekFrom::Start(off)).is_err() || f.write_all(&buf).is_err() {
-            t_putstr("rewrite:  FAIL (seek/write)\n");
+            eprintln!("rewrite:  FAIL (seek/write)");
             rm(&path);
             return;
         }
@@ -322,14 +321,14 @@ fn mode_rewrite(dir: &str, file_mib: u64, block: usize, iters: u64) {
     }
     let _ = unsafe { t_fsync(f.as_raw_fd() as i64, 0) };
     let ns = t.elapsed().as_nanos() as u64;
-    t_putstr(&format!(
-        "rewrite:  {} interior {}-KiB blocks ({} MiB) in {} ms -> {} (RMW + fsync)\n",
+    println!(
+        "rewrite:  {} interior {}-KiB blocks ({} MiB) in {} ms -> {} (RMW + fsync)",
         iters,
         block / 1024,
         moved / MIB,
         ns / 1_000_000,
         fmt_mibps(moved, ns)
-    ));
+    );
     rm(&path);
 }
 
@@ -361,8 +360,8 @@ fn mode_create(dir: &str, n: u64, size: usize) {
         }
     }
     let ns = t.elapsed().as_nanos() as u64;
-    t_putstr(&format!(
-        "create:   {} files x {} B in {} ms -> {} files/s, {} ({})\n",
+    println!(
+        "create:   {} files x {} B in {} ms -> {} files/s, {} ({})",
         ok,
         size,
         ns / 1_000_000,
@@ -373,7 +372,7 @@ fn mode_create(dir: &str, n: u64, size: usize) {
         } else {
             format!("stopped early: {}", werr_str())
         }
-    ));
+    );
     for i in 0..n {
         rm(&format!("{}/fsbench-c{}.dat", dir, i));
     }
@@ -415,8 +414,8 @@ fn mode_fsync(dir: &str, n: u64, size: usize) {
     }
     let ns = t.elapsed().as_nanos() as u64;
     let us_per = if ok > 0 { (ns / 1000) / ok } else { 0 };
-    t_putstr(&format!(
-        "fsync:    {} files x {} B (write+fsync each) in {} ms -> {} files/s ({} us/durable-file){}\n",
+    println!(
+        "fsync:    {} files x {} B (write+fsync each) in {} ms -> {} files/s ({} us/durable-file){}",
         ok,
         size,
         ns / 1_000_000,
@@ -427,7 +426,7 @@ fn mode_fsync(dir: &str, n: u64, size: usize) {
         } else {
             format!(" [stopped early: {}]", werr_str())
         }
-    ));
+    );
     for i in 0..n {
         rm(&format!("{}/fsbench-f{}.dat", dir, i));
     }
@@ -442,16 +441,16 @@ fn mode_sweep(dir: &str, file_mib: u64) {
         let buf = make_buf(kib * 1024, 0xa5a5 ^ kib as u64);
         match write_file(&path, total, &buf, true) {
             Some((bytes, ns)) => {
-                t_putstr(&format!(
-                    "sweep:    chunk {:>5} KiB -> {} ({} MiB in {} ms)\n",
+                println!(
+                    "sweep:    chunk {:>5} KiB -> {} ({} MiB in {} ms)",
                     kib,
                     fmt_mibps(bytes, ns),
                     bytes / MIB,
                     ns / 1_000_000
-                ));
+                );
             }
             None => {
-                t_putstr(&format!("sweep:    chunk {} KiB FAIL\n", kib));
+                eprintln!("sweep:    chunk {} KiB FAIL", kib);
                 break;
             }
         }
@@ -480,12 +479,12 @@ fn coherence_check(dir: &str, sz: usize, do_fsync: bool) {
         let mut f = match File::create(&path) {
             Ok(f) => f,
             Err(_) => {
-                t_putstr("fsbench: COHERENCE create FAIL\n");
+                eprintln!("fsbench: COHERENCE create FAIL");
                 return;
             }
         };
         if f.write_all(&buf).is_err() {
-            t_putstr("fsbench: COHERENCE write FAIL\n");
+            eprintln!("fsbench: COHERENCE write FAIL");
             rm(&path);
             return;
         }
@@ -511,7 +510,7 @@ fn coherence_check(dir: &str, sz: usize, do_fsync: bool) {
             }
         },
         Err(_) => {
-            t_putstr("fsbench: COHERENCE reopen FAIL\n");
+            eprintln!("fsbench: COHERENCE reopen FAIL");
             rm(&path);
             return;
         }
@@ -521,10 +520,10 @@ fn coherence_check(dir: &str, sz: usize, do_fsync: bool) {
     let first_bad = (0..got).find(|&i| rbuf[i] != buf[i]);
     let content_ok = len_ok && first_bad.is_none();
     let verdict = if size_ok && content_ok { "PASS" } else { "FAIL" };
-    t_putstr(&format!(
-        "fsbench: COHERENCE {} sz={} fstat_size={} read={} first_bad={:?} -> {}\n",
+    println!(
+        "fsbench: COHERENCE {} sz={} fstat_size={} read={} first_bad={:?} -> {}",
         label, sz, md_size, got, first_bad, verdict
-    ));
+    );
     rm(&path);
 }
 
@@ -545,12 +544,12 @@ fn arpatch_check(dir: &str, sz: usize) {
         let mut f = match File::create(&path) {
             Ok(f) => f,
             Err(_) => {
-                t_putstr("fsbench: ARPATCH create FAIL\n");
+                eprintln!("fsbench: ARPATCH create FAIL");
                 return;
             }
         };
         if f.write_all(&buf).is_err() {
-            t_putstr("fsbench: ARPATCH setup-write FAIL\n");
+            eprintln!("fsbench: ARPATCH setup-write FAIL");
             rm(&path);
             return;
         }
@@ -564,13 +563,13 @@ fn arpatch_check(dir: &str, sz: usize) {
         let mut f = match OpenOptions::new().read(true).write(true).open(&path) {
             Ok(f) => f,
             Err(_) => {
-                t_putstr("fsbench: ARPATCH reopen-rw FAIL\n");
+                eprintln!("fsbench: ARPATCH reopen-rw FAIL");
                 rm(&path);
                 return;
             }
         };
         if f.seek(SeekFrom::Start(patch_off as u64)).is_err() || f.write_all(&patch).is_err() {
-            t_putstr("fsbench: ARPATCH seek/patch FAIL\n");
+            eprintln!("fsbench: ARPATCH seek/patch FAIL");
             rm(&path);
             return;
         }
@@ -592,7 +591,7 @@ fn arpatch_check(dir: &str, sz: usize) {
             }
         },
         Err(_) => {
-            t_putstr("fsbench: ARPATCH verify-reopen FAIL\n");
+            eprintln!("fsbench: ARPATCH verify-reopen FAIL");
             rm(&path);
             return;
         }
@@ -611,15 +610,15 @@ fn arpatch_check(dir: &str, sz: usize) {
     } else {
         "FAIL"
     };
-    t_putstr(&format!(
-        "fsbench: ARPATCH sz={} fstat={} read={} patch={} tail_bad={:?} -> {}\n",
+    println!(
+        "fsbench: ARPATCH sz={} fstat={} read={} patch={} tail_bad={:?} -> {}",
         sz,
         md_size,
         got,
         if patch_ok { "ok" } else { "BAD" },
         tail_bad,
         verdict
-    ));
+    );
     rm(&path);
 }
 
@@ -697,19 +696,19 @@ fn arwrite_check(dir: &str) {
         {
             Ok(f) => f,
             Err(_) => {
-                t_putstr("fsbench: ARWRITE create FAIL\n");
+                eprintln!("fsbench: ARWRITE create FAIL");
                 return;
             }
         };
         if f.write_all(b"!<arch>\n").is_err() {
-            t_putstr("fsbench: ARWRITE magic FAIL\n");
+            eprintln!("fsbench: ARWRITE magic FAIL");
             rm(&path);
             return;
         }
         if arw_entry(&mut f, h0, "__.PKGDEF", &body0) == u64::MAX
             || arw_entry(&mut f, h1, "_go_.o", &body1) == u64::MAX
         {
-            t_putstr("fsbench: ARWRITE write-seq FAIL\n");
+            eprintln!("fsbench: ARWRITE write-seq FAIL");
             rm(&path);
             return;
         }
@@ -732,7 +731,7 @@ fn arwrite_check(dir: &str) {
             }
         },
         Err(_) => {
-            t_putstr("fsbench: ARWRITE verify-reopen FAIL\n");
+            eprintln!("fsbench: ARWRITE verify-reopen FAIL");
             rm(&path);
             return;
         }
@@ -770,8 +769,8 @@ fn arwrite_check(dir: &str) {
     } else {
         "FAIL"
     };
-    t_putstr(&format!(
-        "fsbench: ARWRITE read={} magic={} sz0={:?}/{} sz1={:?}/{} body0={} body1={} main_line={} -> {}\n",
+    println!(
+        "fsbench: ARWRITE read={} magic={} sz0={:?}/{} sz1={:?}/{} body0={} body1={} main_line={} -> {}",
         got,
         magic_ok,
         sz0,
@@ -782,13 +781,16 @@ fn arwrite_check(dir: &str) {
         if body1_ok { "ok" } else { "BAD" },
         main_seen,
         verdict
-    ));
+    );
     rm(&path);
 }
 
 /// The comprehensive run: every mode at solid params, delimited.
 fn run_all(dir: &str, size_mib: u64) {
-    t_putstr(&format!("fsbench: ==== comprehensive FS bench (scratch={}, {} MiB files) ====\n", dir, size_mib));
+    println!(
+        "fsbench: ==== comprehensive FS bench (scratch={}, {} MiB files) ====",
+        dir, size_mib
+    );
     if let Some(p) = mode_write_read_reread(dir, size_mib * MIB, 256 * 1024) {
         rm(&p);
     }
@@ -796,7 +798,7 @@ fn run_all(dir: &str, size_mib: u64) {
     mode_create(dir, 2000, 4096);
     mode_fsync(dir, 500, 4096);
     mode_sweep(dir, size_mib);
-    t_putstr("fsbench: ==== END comprehensive ====\n");
+    println!("fsbench: ==== END comprehensive ====");
 }
 
 // ---------------------------------------------------------------------------
@@ -804,7 +806,7 @@ fn run_all(dir: &str, size_mib: u64) {
 // ---------------------------------------------------------------------------
 
 fn fail(why: &str) -> ! {
-    t_putstr(&format!("fsbench: FAIL -- {}\n", why));
+    eprintln!("fsbench: FAIL -- {}", why);
     unsafe { t_exits(1) }
 }
 
@@ -869,7 +871,7 @@ pub extern "C" fn rs_main() -> i64 {
             // The short boot/CI probe: bounded (fits a modest pool, ~seconds),
             // prints data, exits 0. Smaller files than `all` so it never ENOSPCs
             // a tight pool or stalls the boot.
-            t_putstr("fsbench: FS throughput probe -- seqwrite/seqread/reread + create + fsync ('fsbench all' = the full bench)\n");
+            println!("fsbench: FS throughput probe -- seqwrite/seqread/reread + create + fsync ('fsbench all' = the full bench)");
             if let Some(p) = mode_write_read_reread(dir, 8 * MIB, 256 * 1024) {
                 rm(&p);
             }
@@ -890,7 +892,7 @@ pub extern "C" fn rs_main() -> i64 {
             // seek-FORWARD-then-write-more pattern (the one part ARPATCH omits)
             // -- the leading `link: not package main` root hypothesis.
             arwrite_check(dir);
-            t_putstr("fsbench: PROBE OK\n");
+            println!("fsbench: PROBE OK");
         }
     }
     0

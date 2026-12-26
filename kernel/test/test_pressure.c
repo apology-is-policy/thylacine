@@ -210,7 +210,7 @@ void test_pressure_a_refusal_is_heard_where_it_was_made(void) {
 
     parked = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(parked);
-    capacity_reclaim_fn was = capacity_swap_reclaim_for_test(NULL);
+    capacity_reclaim_only_for_test(NULL);
     a = gen(o.a), b = gen(o.b);
     u64 up = gen(o.up);
     u32 level = ask(o.b).level;
@@ -220,7 +220,7 @@ void test_pressure_a_refusal_is_heard_where_it_was_made(void) {
     u64 b3 = gen(o.b);
     struct page *above = alloc_user_pages_for(o.up, 0, 0, false);
     u64 up2 = gen(o.up), a3 = gen(o.a), b4 = gen(o.b);
-    (void)capacity_swap_reclaim_for_test(was);
+    capacity_reclaim_restore_for_test();
     capacity_pool_unpark_for_test(parked);
     if (above) free_pages(above, 0);
     if (aside) account_unreserve(o.b, CLASS_ALLOC, 1);

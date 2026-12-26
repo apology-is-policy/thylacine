@@ -1170,22 +1170,22 @@ void test_capacity_kmalloc_user_is_the_pools(void) {
         { 1, 1 }, { PAGE_SIZE, 1 }, { PAGE_SIZE + 1, 2 }, { 5 * PAGE_SIZE, 8 },
     };
     for (u32 i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
-        void *m = kmalloc_user(want[i].n, false);
+        void *m = kmalloc_user(want[i].n, 0, false);
         TEST_ASSERT(m != NULL, "a block");
         u32 held = capacity_pool_charged() - pool0;
         kfree(m);
         TEST_EXPECT_EQ(held, want[i].pages, "is charged by its real size");
         TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and returned by kfree");
     }
-    TEST_ASSERT(kmalloc_user(0, false) == NULL, "nothing is no block");
-    TEST_ASSERT(kmalloc_user(~(size_t)0, false) == NULL, "nor is what wraps");
+    TEST_ASSERT(kmalloc_user(0, 0, false) == NULL, "nothing is no block");
+    TEST_ASSERT(kmalloc_user(~(size_t)0, 0, false) == NULL, "nor is what wraps");
 
     const u32 room = capacity_pool_pages() - pool0 - 1u;
     capacity_pool_park_for_test(room);
-    void *two   = kmalloc_user(PAGE_SIZE + 1, false);
+    void *two   = kmalloc_user(PAGE_SIZE + 1, 0, false);
     u32   after = capacity_pool_charged();
-    void *one   = kmalloc_user(PAGE_SIZE, false);
-    void *tcb   = kmalloc_user(PAGE_SIZE + 1, true);
+    void *one   = kmalloc_user(PAGE_SIZE, 0, false);
+    void *tcb   = kmalloc_user(PAGE_SIZE + 1, 0, true);
     kfree(two);
     kfree(one);
     kfree(tcb);

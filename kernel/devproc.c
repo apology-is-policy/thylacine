@@ -1358,8 +1358,8 @@ size_t devproc_sched_read_gated(const struct Proc *caller, struct Proc *target,
 // reports the same value as its root); rods = popcount(legate_caps), the
 // number of caps that FLOW to this Proc's children (the fasces the shell
 // prompt shows); axe = CAP_KILL held (the executioner's axe among the rods);
-// caps = the Proc's elevation-only caps as held (a further redeem's extras
-// show here and NOT in rods); until = legate_valid_until (0 = no deadline).
+// caps = the Proc's elevation-only caps as held, and what else its scope gave (a
+// further redeem's extras show here and NOT in rods); until = legate_valid_until (0 = no deadline).
 // This is the section-4 "unforgeable kernel flag": userspace can only read
 // it. Every load is atomic where a concurrent writer exists (caps: a peer
 // thread's redeem; valid_until: a further redeem); the rest is set once
@@ -1371,7 +1371,7 @@ static size_t format_imperium(struct Proc *p, char *buf, size_t cap) {
     u32    sess  = scope ? p->legate_session_id : 0u;
     bool   prop  = scope && (p->legate_flags & LEGATE_FLAG_PROPAGATING);
     caps_t lc    = scope ? p->legate_caps : (caps_t)0;
-    caps_t held  = __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & (caps_t)CAP_ELEVATION_ONLY;
+    caps_t held  = __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & ((caps_t)CAP_ELEVATION_ONLY | lc);
     u64    until = scope ? __atomic_load_n(&p->legate_valid_until, __ATOMIC_RELAXED) : 0u;
     unsigned rods = 0;
     for (caps_t x = lc; x; x &= x - 1) rods++;

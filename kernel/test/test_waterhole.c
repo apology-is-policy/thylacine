@@ -34,8 +34,15 @@
 #define WH_R   BURROW_PROT_READ
 #define WH_RW  (BURROW_PROT_READ | BURROW_PROT_WRITE)
 
-static u8 g_wh_out[3 * PAGE_SIZE];
-static u8 g_wh_in[3 * PAGE_SIZE];
+// Kept for the life of the kernel, off its image.
+struct wh_buf {
+    u8 out[3 * PAGE_SIZE];
+    u8 in[3 * PAGE_SIZE];
+};
+static struct wh_buf *wh_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct wh_buf));
+}
 
 static void wh_drop(struct Proc *p) {
     if (!p) return;
@@ -121,29 +128,29 @@ void test_waterhole_bytes_at_offsets(void) {
     struct Proc *p = wh_proc(100);
     TEST_ASSERT(p != NULL, "proc_alloc");
     const u32 size = 3u * PAGE_SIZE - 100u, from = PAGE_SIZE - 7u, n = PAGE_SIZE + 20u;
-    for (u32 i = 0; i < sizeof(g_wh_out); i++) g_wh_out[i] = (u8)(i * 7u + (i >> 8) + 1u);
+    for (u32 i = 0; i < sizeof(wh_buf()->out); i++) wh_buf()->out[i] = (u8)(i * 7u + (i >> 8) + 1u);
     s64  h     = sys_waterhole_for_proc(p, size, 0);
     bool cost  = wh_held(p, 3);
-    s64  zlen  = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, size, 0);
-    bool zero  = zlen == (s64)size && wh_all(g_wh_in, size, 0);
+    s64  zlen  = sys_pread_for_proc(p, (hidx_t)h, wh_buf()->in, size, 0);
+    bool zero  = zlen == (s64)size && wh_all(wh_buf()->in, size, 0);
 
     // Over both page edges, neither end aligned.
-    s64  wr    = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, n, from);
-    s64  rd    = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, sizeof(g_wh_in), 0);
+    s64  wr    = sys_pwrite_for_proc(p, (hidx_t)h, wh_buf()->out, n, from);
+    s64  rd    = sys_pread_for_proc(p, (hidx_t)h, wh_buf()->in, sizeof(wh_buf()->in), 0);
     bool same  = true;
-    for (u32 i = 0; i < n; i++) same = g_wh_in[from + i] == g_wh_out[i] && same;
-    bool round = wh_all(g_wh_in, from, 0) && wh_all(g_wh_in + from + n, size - from - n, 0);
+    for (u32 i = 0; i < n; i++) same = wh_buf()->in[from + i] == wh_buf()->out[i] && same;
+    bool round = wh_all(wh_buf()->in, from, 0) && wh_all(wh_buf()->in + from + n, size - from - n, 0);
 
-    s64  last  = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 50, (s64)size - 10);
-    s64  past  = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 1, (s64)size);
-    s64  far   = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 1, (s64)1 << 40);
-    s64  eof   = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, 8, (s64)size);
-    s64  tail  = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, 50, (s64)size - 10);
+    s64  last  = sys_pwrite_for_proc(p, (hidx_t)h, wh_buf()->out, 50, (s64)size - 10);
+    s64  past  = sys_pwrite_for_proc(p, (hidx_t)h, wh_buf()->out, 1, (s64)size);
+    s64  far   = sys_pwrite_for_proc(p, (hidx_t)h, wh_buf()->out, 1, (s64)1 << 40);
+    s64  eof   = sys_pread_for_proc(p, (hidx_t)h, wh_buf()->in, 8, (s64)size);
+    s64  tail  = sys_pread_for_proc(p, (hidx_t)h, wh_buf()->in, 50, (s64)size - 10);
     bool tails = true;
-    for (u32 i = 0; i < 10; i++) tails = g_wh_in[i] == g_wh_out[i] && tails;
+    for (u32 i = 0; i < 10; i++) tails = wh_buf()->in[i] == wh_buf()->out[i] && tails;
     hidx_t ro  = handle_dup(p, (hidx_t)h, RIGHT_READ);
-    s64  row   = sys_pwrite_for_proc(p, ro, g_wh_out, 1, 0);
-    s64  ror   = sys_pread_for_proc(p, ro, g_wh_in, 1, 0);
+    s64  row   = sys_pwrite_for_proc(p, ro, wh_buf()->out, 1, 0);
+    s64  ror   = sys_pread_for_proc(p, ro, wh_buf()->in, 1, 0);
     wh_drop(p);
 
     TEST_ASSERT(h >= 0 && cost, "three pages, paid for");
@@ -231,8 +238,8 @@ void test_waterhole_size_is_set_once(void) {
     if (!p || !kid) { wh_drop(p); wh_drop(kid); TEST_ASSERT(false, "proc_alloc"); return; }
     s64    h     = sys_waterhole_for_proc(p, 0, 0);
     bool   none  = wh_held(p, 0);
-    s64    rd    = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, 8, 0);
-    s64    wr    = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 8, 0);
+    s64    rd    = sys_pread_for_proc(p, (hidx_t)h, wh_buf()->in, 8, 0);
+    s64    wr    = sys_pwrite_for_proc(p, (hidx_t)h, wh_buf()->out, 8, 0);
     s64    map   = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_R);
     s64    big   = wh_size(p, (hidx_t)h, (u64)WATERHOLE_PAGES_MAX * PAGE_SIZE + 1);
     s64    over  = wh_size(p, (hidx_t)h, 101ull * PAGE_SIZE);
@@ -254,7 +261,7 @@ void test_waterhole_size_is_set_once(void) {
     s64  other   = wh_size(p, (hidx_t)h, 5001);
     s64  zero    = wh_size(p, (hidx_t)h, 0);
     bool two2    = wh_held(p, 2);
-    s64  full    = sys_pread_for_proc(p, ro, g_wh_in, sizeof(g_wh_in), 0);
+    s64  full    = sys_pread_for_proc(p, ro, wh_buf()->in, sizeof(wh_buf()->in), 0);
     // Both numbers joined one ring when it got its size.
     (void)handle_close(p, (hidx_t)h);
     bool one     = wh_held(p, 2);
