@@ -40,9 +40,14 @@ Programs in Thylacine can read and set the text on this Mac's clipboard from the
 login on.
 
 Thylacine is free software under the GNU General Public License, version 3. The machine
-it runs on is QEMU, under version 2. The source of both, with our changes to QEMU:
+it runs on is QEMU, under version 2, and DOSBox-X, which is in the system, is under version 2
+or later. The source of all three, with our changes to it:
 
   https://github.com/apology-is-policy/thylacine
+
+The system's file server is Stratum, under version 3 as well. Its source:
+
+  https://github.com/apology-is-policy/stratum
 
 The licences, and those of everything else that is in the app, are inside it: hold Control
 and click the app, choose Show Package Contents, then Contents, Resources, licences.

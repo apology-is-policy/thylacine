@@ -247,3 +247,5 @@
 0085-pouch-vectors.patch
 # 0086 (operator vote of 2026-12-25): SIGTTIN is tty:ttin, a read of the terminal from the background.
 0086-pouch-sigttin.patch
+# 0087: a wait of select, pselect or ppoll is as long as it was told, and not 24.8 days at most.
+0087-pouch-long-waits.patch

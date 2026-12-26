@@ -23,6 +23,18 @@ needed the operator.
 
 ---
 
+## 2026-12-26 (corona, 03:56Z-04:11Z): a merge that compiled and could not have made an image
+
+Branch corona/relief, on c7fe0167a. Opus 5.6.
+
+**Main 55598e54b (the image for people, the wall clock, waits as long as asked) is merged.** Six conflicts, one of them in `kernel/poll.c` again: a wait is 64-bit milliseconds now, and its deadline is made in one function. Suite of the merged kernel: 3174 of 3174 in one boot on the Pi.
+
+**What the suite cannot see (S29-554).** Patch 0087 of the Pouch series, new on main, did not apply behind my 0086: both change `_pouch_signal.h`, and two lines of mine stand above theirs. Git had merged the list of patches with nothing but a conflict of neighbours. No image could have been made. The host checkers found it in their first second, because the Pi patches its own musl for them. The cure is two hunk headers; the series of 86 applies exactly.
+
+**Whole sessions on the kernel of c7fe0167a,** under the programs of f86b24e98: `tile-follow`, `ls-halcyon-relief` and `pty-4` pass. `ls-halcyon-under-pressure` passes until it asks for all but 24 MiB of the machine; there the probe is killed at a touch, for the pool had promised it memory that is not there. That is S29-543. Its cure stands on `corona/pool-free`, where this scenario passed whole, and waits for the operator.
+
+**The host checkers on the Pi:** eight of the 43 pass there, `pouch-signal-tables` with the whole series among them (audit round 9's F1), both sides' `joey` checks and the two 9P fixtures. Seven of the eight ran without sanitizers, for clang's AddressSanitizer reserves an address that the Pi's kernel does not have. The other 35 say nothing there and are owed on the Mac, with both shapes and the stack check.
+
 ## 2026-12-26 (corona, 03:09Z-03:56Z): what a path costs is no memory of the program's
 
 Branch corona/relief, on 7c59af5a1. Opus 5.6.
@@ -778,6 +790,25 @@ Branch corona/accounts-on-b3k, d96437779. Opus 5.6. Three merges (129046247 main
 - **A correction:** 129046247 says 20 native host checks passed; 21 ran and passed.
 - **Owed:** the programs' use of vouchers on this tip in more than capacity-probe and tapestry-storage; the landing,
   which follows b3k-on-main and leda's (vote 230).
+
+## 2026-12-26 (aux): what the app gives away, what time it is after a pause, and waits of more than a day
+
+The Mac runner arc, station 6, on main 57f6eaf73. Opus 5.6. The operator's votes: M139, M140, M146.
+
+**What came out.** `tools/build.sh kernel --config people` makes the image that the Mac app gives away. A list says what may be in it: the system, Halcyon, the manual, DOSBox without games, and Go. A name without a line ends every build, so whoever adds a program is asked at once. The app carries the notices of all that is in the image. And the wall clock of a guest is right again after the machine stood still: the kernel compares it with the clock chip once a minute. And a wait that a program asks for lasts as long as it asked: a Linux futex wait was over after an hour, a poll and a select after 24.8 days.
+
+**Numbers.** 3,062 of 3,062 kernel tests, eight scenarios on the gate image (the longest, the owner's kept system, 773 s), 543 host tests of libutopia and 263 of libhalcyon. 170 files of the ramfs stay out of the image for people, and the guest is 253 MiB in the app. ls-people is the image as its owner uses it: the login starts Halcyon, Go builds a program that runs, DOSBox-X writes a file, the power button switches the machine off, and all of it is there after the next start. On the kernel from before, a guest's clock stays 65 s behind after a stop of 65 s; on this one it is right again after the next look. Planted faults: 29 for the clock, 30 for the long waits in the kernel, 23 for them in Pouch, 11 for its sleeps.
+
+**Wrong turns.**
+- The switches for Quake and for the Alpine containers did nothing. They were exported under names that no script reads, and the image that was configured without them had both. Nobody had looked into the image.
+- The list first said only what may be in. A tool that a build passes over would have left people without Go and nobody told. The first review asked for the other half, that what is `in` is there. The answer made a theme's file required that no setting for people brings, so no image for people could have been made. The second review found it by reading. The list, the settings and the build's conditions are asked of each other on the host now, in seconds and before a bake.
+- The thread that looks at the clock chip used the fixed address of the reference platform when the device tree names no chip. The boot had always read there once. A thread that reads and writes there every minute, on a machine where that address is memory, is another thing. It runs only for a chip that is named.
+- Stepping the clock was the small part. Pouch kept the deadline of a sleep on the wall clock, so a clock set back by an hour made a sleep of a second last an hour longer. That was so before this change, at every correction by a time server. Two older faults lay beside it: a sleep for ever returned at once, and a timed wait of more than an hour ended after one.
+- The long waits were three cuts of one kind, found one after another: Pouch's timed wait, then the futex call, then the poll core. The kernel's tests asked first whether a long call sleeps, which one that is cut to 24.8 days does too. They read the sleeper's deadline back now.
+- Pouch's patch for them was tested on the function that it changes. A second host test links the same file with stand-ins for the kernel, did not know the new call, and ended the image's build after three and a half minutes. After that all seventeen of Pouch's host tests ran on the patched library by themselves, before the next bake.
+- A scenario for the image of people was first written around lines that Halcyon prints only in the builds for tests. It could never have passed. The session tells a listener on the Mac what it has, by `nc`: its first run typed options of `curl` that the `curl` of this system does not have, which nobody had looked up.
+
+**What is not covered.** No wait of a whole hour or of 25 days was run; the tests read the deadline that the sleeper has. The sleep of a real Mac was not tried, only a stopped and a saved machine. Filling the disk of 64 GB to its end was not tried either: this Mac has no room for it. `tools/build.sh` is read by macOS's own bash in every build, and was never run in it.
 
 ## 2026-12-25, from 18:29Z (leda): a limit on what is found is none on the looking
 

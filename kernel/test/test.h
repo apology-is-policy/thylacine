@@ -307,6 +307,7 @@ struct test_thread_view {
     struct Rendez *blocked_on;
     bool           on_debug_rendez;  // blocked_on is its own debug_rendez
     u64            nsched;           // dispatch count: moves at a switch-in only
+    u64            sleep_deadline;   // of its last sleep that had one, in counter units
 };
 struct test_thread_view test_thread_view(struct Proc *p, int tid);
 bool test_thread_sleeping(struct Proc *p, int tid);   // present and SLEEPING
@@ -380,6 +381,7 @@ struct test_caught_leg {
     bool joined;     // the call returned and its thread was reclaimed
     bool stranded;   // it never returned and is left asleep: keep what it uses
     long rc;         // what the call returned
+    u64  until;      // when the wait it parked in ends by itself, in counter units; 0 never
 };
 struct Proc *test_caught_proc(bool linux_pheno);
 // A territory for it, with the caller's root. proc_free drops both.

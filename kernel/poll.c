@@ -573,7 +573,7 @@ struct poll_call {
     struct pollfd        *kfds;
     u64                   nfds;
     u64                   nfew;         // POLL_FEW_NFDS, or 1 with one entry
-    s32                   timeout_ms;
+    s64                   timeout_ms;
     u64                   deadline_ns;  // on timer_now_ns's timebase; 0: none
     bool                  parked;
     struct poll_park      park;         // the call's own; due_ns is the pass's
@@ -905,9 +905,15 @@ static bool poll_arm_remote(struct poll_slots *s) {
 
 // The deadline has passed -- the CLOCK's answer, the only one the loop takes.
 // Timeout 0 has always passed; a negative timeout never does.
-static bool poll_expired(s32 timeout_ms, u64 deadline_ns) {
+static bool poll_expired(s64 timeout_ms, u64 deadline_ns) {
     if (timeout_ms == 0) return true;
     return deadline_ns != 0 && timer_now_ns() >= deadline_ns;
+}
+
+u64 poll_deadline_at(u64 now_ns, s64 timeout_ms) {
+    if (timeout_ms <= 0) return 0;
+    if ((u64)timeout_ms > (~0ull - now_ns) / 1000000ull) return ~0ull;
+    return now_ns + (u64)timeout_ms * 1000000ull;
 }
 
 // One pass, from the scan to the sweep, with its park where nothing is ready. True:
@@ -1043,7 +1049,7 @@ static __attribute__((noinline)) bool pass_one(struct poll_call *c, s64 *out) {
 }
 
 s64 sys_poll_for_proc(struct Proc *p, struct pollfd *kfds, u64 nfds,
-                      s32 timeout_ms) {
+                      s64 timeout_ms) {
     return sys_poll_for_proc_spoors(p, kfds, nfds, timeout_ms, NULL);
 }
 
@@ -1056,17 +1062,7 @@ s64 poll_run(struct poll_call *c, struct Spoor *const *pre, const bool one) {
     rendez_init(&c->park.rendez);
     if (!far_alloc(c)) return -(s64)T_E_NOMEM;
 
-    // The deadline, on the absolute timer_now_ns timebase (0 -- the "no
-    // deadline" sentinel -- when timeout_ms < 0).
-    c->deadline_ns = 0;
-    if (c->timeout_ms > 0) {
-        u64 now = timer_now_ns();
-        u64 add = (u64)c->timeout_ms * 1000000ull;
-        u64 dl  = now + add;
-        if (dl < now) dl = (u64)-1ll;   // u64 wrap → clamp to "very far future"
-        if (dl == 0)  dl = 1;            // 0 reads as "no deadline"; nudge off
-        c->deadline_ns = dl;
-    }
+    c->deadline_ns = poll_deadline_at(timer_now_ns(), c->timeout_ms);
 
     struct Thread *t = current_thread();
     s64 result = 0;
@@ -1095,7 +1091,7 @@ s64 poll_run(struct poll_call *c, struct Spoor *const *pre, const bool one) {
 }
 
 s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
-                             s32 timeout_ms, struct Spoor *const *pre) {
+                             s64 timeout_ms, struct Spoor *const *pre) {
     if (!p)                                   return -1;
     if (nfds == 0 || nfds > POLL_MAX_NFDS)    return -1;
     if (!kfds)                                return -1;
@@ -1116,26 +1112,14 @@ s64 poll_readable(struct Spoor *sp) {
     return poll_run(&c, &sp, true);
 }
 
-s64 sys_poll_sleep_for(s32 timeout_ms) {
+s64 sys_poll_sleep_for(s64 timeout_ms) {
     // A zero-length sleep is not a trip through the scheduler; it only asks for
     // a pending note, below.
     if (timeout_ms != 0) {
         struct Rendez r;
         rendez_init(&r);
 
-        // The same deadline arithmetic as the slow path above, and it must stay
-        // the same: 0 is the "no deadline" sentinel, so a computed 0 (or a u64
-        // wrap) has to be nudged off it or an intended wait becomes an infinite
-        // one.
-        u64 deadline_ns = 0;
-        if (timeout_ms > 0) {
-            u64 now = timer_now_ns();
-            u64 add = (u64)timeout_ms * 1000000ull;
-            u64 dl  = now + add;
-            if (dl < now) dl = (u64)-1ll;
-            if (dl == 0)  dl = 1;
-            deadline_ns = dl;
-        }
+        u64 deadline_ns = poll_deadline_at(timer_now_ns(), timeout_ms);
 
         // Nothing will ever signal `r`, so this returns TSLEEP_TIMEDOUT on the
         // deadline, TSLEEP_INTR if the Proc is being terminated (#811), or

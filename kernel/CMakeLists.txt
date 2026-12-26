@@ -58,6 +58,7 @@ set(KERNEL_SRCS
     ../mm/phys.c
     ../mm/slub.c
     territory.c
+    clockwatch.c
     filelock.c
     handle.c
     account.c

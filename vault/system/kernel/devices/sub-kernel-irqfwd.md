@@ -104,7 +104,10 @@ without pre-seeding a process holding the hardware-creation capability could
 create an object for one of them and displace the kernel's own handler. The
 syscall layer independently refuses everything below the shared-interrupt range,
 which covers two of the three; the reservation is the defence that does not
-depend on that second gate remaining in place.
+depend on that second gate remaining in place. A line that only the device tree
+names, the clock chip's alarm ([[sub-kernel-timer]]), is reserved when its user
+starts (`irqfwd_reserve`): before the first process, and the caller must not
+attach if the answer is false.
 
 Claims are bounded against the count of interrupt lines the *implementation*
 reports at bring-up, not the architectural maximum, because register writes past

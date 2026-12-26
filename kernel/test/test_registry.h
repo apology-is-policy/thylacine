@@ -60,6 +60,13 @@ void test_clock_settime_reanchors(void);
 void test_clock_settime_cap_gate(void);
 void test_clock_nanosleep_caught_note(void);           // VIVARIUM 6.29
 void test_clock_nanosleep_wall_step(void);             // VIVARIUM 6.29
+void test_clock_chip_interrupt(void);                   // ARCH 22.6: the clock chip
+void test_clock_look_steps_by_the_jump(void);
+void test_clock_look_adds_up_short_stops(void);
+void test_clock_look_leaves_a_set_clock(void);
+void test_clock_anchor_marks_the_chip(void);
+void test_clock_look_invents_no_time(void);
+void test_clock_alarm_rings_the_look(void);
 void test_hardening_detect_smoke(void);
 void test_hwdebug_dfr0_enumerate(void);
 void test_hwdebug_arm_disarm_roundtrip(void);
@@ -1394,6 +1401,8 @@ void test_vivarium_madvise_domain(void);                 // B-1b
 void test_vivarium_nanosleep_domain(void);               // VIVARIUM 6.29
 void test_vivarium_clone_domain(void);                   // LINEAGE L-3d + N-3
 void test_vivarium_futex_decide(void);                   // N-3
+void test_vivarium_futex_wait_time(void);
+void test_vivarium_futex_wait_cut(void);
 void test_vivarium_wait4_domain(void);                   // LINEAGE L-6b
 void test_vivarium_startup_batch_rows(void);             // #150 (LINEAGE L-6c)
 void test_vivarium_writev_domain(void);                  // #150
@@ -2758,6 +2767,8 @@ void test_poll_irq_wakes_from_handler(void);
 void test_poll_ready_immediately_pollout(void);
 void test_poll_timeout_zero_not_ready(void);
 void test_poll_timeout_positive_fires(void);
+void test_poll_long_timeout(void);
+void test_poll_long_calls(void);
 void test_poll_block_then_wake_pollin(void);
 void test_poll_pollhup_on_close_write_end(void);
 void test_poll_cons_deferred_block_then_wake(void);   // #103

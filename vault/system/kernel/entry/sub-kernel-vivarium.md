@@ -247,7 +247,11 @@ touches EL0.
 | `vivarium_clock_sleep` | 0 / `-EINTR` | 6.29: the one entry here that sleeps; a relative sleep counts on the monotonic clock, an absolute `CLOCK_REALTIME` one hooks the step list |
 | `vivarium_{recvfrom,recvmsg,sendto}_decide` | bool + errno | V-5 socket data path |
 | `vivarium_{faccessat,ioctl,futex,getsockopt}_decide` | verdict | the 6.26 git batch + misc |
+| `vivarium_timespec_to_ms` | bool + ms / errno | the timeout of `ppoll` and `pselect6`, rounded up so that a short wait never becomes none; past 64 bits of milliseconds it saturates, which is beyond the end of the clock ([[sub-kernel-poll]]) |
+| `vivarium_futex_wait_us`, `vivarium_futex_wait_answer` | bool + time + cut / answer | a `FUTEX_WAIT`'s time in microseconds, rounded up. torpor takes an hour at most ([[sub-kernel-torpor]]), so a longer time is cut, and the end of a cut wait is answered 0, the spurious wake that every caller has to expect. Passed on as ETIMEDOUT it told musl and Go that their own deadline was over |
 | `vivarium_stat_to_linux`, `vivarium_build_sigframe`, `vivarium_uname_fill` | void | fully write `out`, pads included |
+`vivarium.futex_wait_cut` makes the call itself, with `g_viv_futex_longest_us` (tests only) at 5 ms
+in place of the hour, and asks for the answer and for how long it slept.
 
 Every `_decide` **fails closed on a NULL out-param** — returning FORWARD or
 ENOSYS, never TRANSLATED — so a caller that ignores the verdict cannot be

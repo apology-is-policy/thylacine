@@ -84,6 +84,10 @@ struct KObj_IRQ {
 // kobj_irq_create caller can race. boot_main wires it after virtio_init.
 void irqfwd_init(void);
 
+// The same reservation for an INTID that the device tree names (the clock chip's alarm).
+// False if it is taken or not one of this GIC's; then the caller must not attach to it.
+bool irqfwd_reserve(u32 intid);
+
 // Allocate a KObj_IRQ + register the GIC handler + enable the IRQ.
 // Returns NULL on:
 //   - a line a PCI function's routing or the MSI pool holds, or one already

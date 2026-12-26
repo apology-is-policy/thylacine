@@ -15,6 +15,7 @@
 #include <thylacine/rendez.h>           // the TSLEEP_* outcomes a sleep row judges
 #include <thylacine/spoor.h>            // NP-5: the socktab's readiness cache
 #include <thylacine/syscall.h>
+#include <thylacine/torpor.h>           // the longest wait that it takes, and its answers
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
 
@@ -1976,6 +1977,30 @@ enum viv_verdict vivarium_futex_decide(u32 op, enum viv_futex_op *op_out) {
     }
 }
 
+#ifdef KERNEL_TESTS
+s64 g_viv_futex_longest_us = (s64)TORPOR_MAX_TIMEOUT_US;
+#define VIV_FUTEX_LONGEST_US g_viv_futex_longest_us
+#else
+#define VIV_FUTEX_LONGEST_US ((s64)TORPOR_MAX_TIMEOUT_US)
+#endif
+
+bool vivarium_futex_wait_us(s64 tv_sec, s64 tv_nsec, s64 *us_out, bool *cut_out) {
+    if (!us_out || !cut_out) return false;
+    if (tv_sec < 0 || tv_nsec < 0 || tv_nsec >= 1000000000) return false;
+
+    // The seconds are compared before they are multiplied: any s64 may stand there.
+    const s64 max_us = VIV_FUTEX_LONGEST_US;
+    s64 us = max_us + 1;
+    if (tv_sec <= max_us / 1000000) us = tv_sec * 1000000 + (tv_nsec + 999) / 1000;
+    *cut_out = us > max_us;
+    *us_out  = *cut_out ? max_us : us;
+    return true;
+}
+
+s64 vivarium_futex_wait_answer(s64 torpor_rc, bool cut) {
+    return cut && torpor_rc == TORPOR_ERR_ETIMEDOUT ? TORPOR_OK : torpor_rc;
+}
+
 // =============================================================================
 // SIGNALS — the pure layer (V-6). See VIVARIUM.md §6.22.
 // =============================================================================
@@ -3130,7 +3155,7 @@ bool vivarium_timespec_to_ns(s64 sec, s64 nsec, s64 *out_ns, s32 *out_err) {
     return true;
 }
 
-bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s32 *out_ms, s32 *out_err) {
+bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s64 *out_ms, s32 *out_err) {
     if (!out_ms || !out_err) return false;
     *out_err = 0;
 
@@ -3142,19 +3167,16 @@ bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s32 *out_ms, s32 *out_err) {
     }
 
     // Saturate before multiplying rather than after, so the multiply itself can
-    // never overflow. INT32_MAX ms is ~24.8 days; a caller wanting longer gets a
-    // shorter wait and loops.
-    const s64 max_ms = 0x7FFFFFFF;
-    if (sec > max_ms / 1000) {
-        *out_ms = (s32)max_ms;
+    // never overflow, nor the part of a second that comes on top: at most 1000.
+    const s64 max_ms = 0x7FFFFFFFFFFFFFFFll;
+    if (sec > max_ms / 1000 - 1) {
+        *out_ms = max_ms;
         return true;
     }
 
     // Round UP: a non-zero nanosecond remainder must not vanish, because 0 means
     // "do not wait at all" and would silently convert a brief wait into a spin.
-    s64 ms = sec * 1000 + (nsec + 999999) / 1000000;
-    if (ms > max_ms) ms = max_ms;
-    *out_ms = (s32)ms;
+    *out_ms = sec * 1000 + (nsec + 999999) / 1000000;
     return true;
 }
 

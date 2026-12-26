@@ -28,6 +28,8 @@ code:
   - tools/interactive/ls-halcyon-session-dosbox.exp
   - tools/interactive/ls-halcyon-session-route.exp
   - tools/interactive/pci-net-load.exp
+  - tools/interactive/ls-clock-still.exp
+  - tools/qmp-pause.py
   - tools/interactive/pci-net-load-peer.py
   - tools/interactive/gfx_media.py
   - tools/interactive/gfx_shift.py
@@ -543,6 +545,12 @@ refuses it for every scenario that does not name the need `noowner`, and refuses
 one that does. `ls-first-start` cuts the power, and saves a file before it, as `ls-corvus-kept` does.
 It also looks at the screen (`picture`): the serial line ends its lines itself, so a program that never
 set the console's mode reads right there and wrong on the screen.
+
+`ls-people` uses the image that is given away as its owner does: Halcyon on a display, Go, DOSBox-X,
+the power button, and the files after the next start. Such an image has no test mode, so Halcyon says
+nothing of its state on the serial line, and a tile's shell cannot write there. The scenario types on
+the machine's keyboard and has the shell tell by `nc` what it has, to a listener inside the
+scenario (`hear`). Expect serves that listener while it waits for the serial line.
 
 ## Performance
 

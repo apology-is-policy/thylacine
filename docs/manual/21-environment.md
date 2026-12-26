@@ -36,12 +36,12 @@ newline after it, and `ls /env` lists the names.
 ### Run a command with a variable set
 
 ```sh
-env FC_DEBUG=16 fc-match serif
+env GOFLAGS=-v go build
 ```
 
-`fc-match` runs with `FC_DEBUG` set to `16`, which makes it report each font
-cache it checks, and so does every program it starts. The shell's environment
-is unchanged: `cat /env/FC_DEBUG` afterwards fails, unless the shell already
+`go` runs with `GOFLAGS` set to `-v`, which makes it name each package as it
+compiles it, and so does every program it starts. The shell's environment
+is unchanged: `cat /env/GOFLAGS` afterwards fails, unless the shell already
 had the variable. Several assignments may be given, and a
 later assignment to the same name replaces an earlier one. The command's exit
 status becomes `env`'s, so `$status` in `ut` reads the command's own status.

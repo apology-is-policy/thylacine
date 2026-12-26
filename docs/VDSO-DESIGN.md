@@ -58,8 +58,9 @@ because:
     is — so userspace cannot read the frequency from the hardware.)
   - **`wall_offset_ns`** (`CLOCK_REALTIME = mono + offset`, == the kernel's
     `g_wallclock_offset_ns`): a **single aligned `u64`**, written only by
-    `SYS_CLOCK_SETTIME → timer_reset_wallclock_anchor_ns` via one
-    `__atomic_store_n` (the LS-K / net-7a single-`u64` design, `ARCH §22.6`). A
+    the setters of the wall clock (the boot anchor, `SYS_CLOCK_SETTIME →
+    timer_reset_wallclock_anchor_ns`, and `timer_wallclock_look` after a stop of the
+    machine), one at a time under their lock, via one `__atomic_store_n` (the LS-K / net-7a single-`u64` design, `ARCH §22.6`). A
     concurrent reader sees old-or-new, **never torn** — so a plain relaxed
     atomic load on the page suffices. No seqlock, no retry loop, no generation
     counter.
@@ -131,8 +132,8 @@ startup walk the runtime already does.
 - A `struct vdso_clock *g_vdso_page` — allocate one page at boot **after**
   `timer_init` (so `freq` is known) and the boot wall-anchor; populate
   `magic`/`version`/`freq`/`wall_offset_ns`.
-- `vdso_clock_publish_wall(off)` — called from `timer_reset_wallclock_anchor_ns`
-  (the `SYS_CLOCK_SETTIME` path) so the page's `wall_offset_ns` tracks
+- `vdso_publish_wall(off)` — called wherever the offset is published
+  (`wallclock_publish_offset`) so the page's `wall_offset_ns` tracks
   `g_wallclock_offset_ns` (one extra atomic store; keep both in sync — or make
   the page the single source `timer_realtime_ns` also reads).
 - `exec_setup` (+ the auxv builder): map the **one shared page** RO+XN into the

@@ -19,6 +19,7 @@
 // (well below the 32-bit range, no wraparound risk per fire).
 
 #include "timer.h"
+#include "rtc.h"
 
 #include "gic.h"
 
@@ -250,12 +251,12 @@ u64 timer_ns_to_counter(u64 ns) {
 // LS-K: wall clock (CLOCK_REALTIME).
 //
 // A single offset (epoch_ns - mono_ns_at_anchor) added to the monotonic clock
-// yields the wall clock. One aligned u64, write-once on the boot CPU before
-// smp_init: an aligned u64 load on aarch64 is atomic, and the smp bring-up
-// barrier orders the single write before any secondary reads it, so
-// clock_gettime on any CPU reads a coherent value with no lock. 0 (no RTC)
-// keeps realtime == monotonic (1970 + uptime, the honest "no wall clock"
-// signal). See ARCH §22.6.
+// yields the wall clock. One aligned u64: its load and its store are atomic on
+// aarch64, so clock_gettime on any CPU reads a coherent value with no lock. The
+// boot's write comes before smp_init, whose barrier orders it before any
+// secondary's read; the later writers are the setter and the look, one at a time
+// under g_wall_lock. 0 (no RTC) keeps realtime == monotonic (1970 + uptime, the
+// honest "no wall clock" signal). See ARCH §22.6.
 // ---------------------------------------------------------------------------
 static u64 g_wallclock_offset_ns;   // CLOCK_REALTIME = timer_now_ns() + this
 
@@ -273,9 +274,10 @@ u64 timer_wallclock_offset_ns(u64 epoch_seconds, u64 mono_now_ns) {
 }
 #endif // KERNEL_TESTS
 
-// Publish a fresh wall-clock offset from a full-nanosecond epoch. The boot
-// anchor (write-once before smp_init) and the runtime re-anchor
-// (SYS_CLOCK_SETTIME) both land here. The offset is a single aligned u64, so the
+// Publish a fresh wall-clock offset. The boot anchor, the runtime re-anchor
+// (SYS_CLOCK_SETTIME) and the look at the chip all land here, the first two from
+// a full-nanosecond epoch (wallclock_publish_ns); what has to happen at every
+// change belongs into wallclock_publish_offset. It is a single aligned u64, so the
 // store is atomic on aarch64: a concurrent timer_realtime_ns on another CPU
 // reads either the old or the new offset, each internally consistent. A clock
 // step is a deliberate discontinuity, so the sub-microsecond skew between a
@@ -284,9 +286,7 @@ u64 timer_wallclock_offset_ns(u64 epoch_seconds, u64 mono_now_ns) {
 // single-u64 design is what makes the runtime setter SMP-safe by construction).
 // Fail-soft (offset 0 -> realtime == monotonic) on a 0 epoch or the implausible
 // epoch_ns < mono (which would underflow), mirroring timer_wallclock_offset_ns.
-static void wallclock_publish_ns(u64 epoch_ns) {
-    u64 mono = timer_now_ns();
-    u64 off  = (epoch_ns == 0 || epoch_ns < mono) ? 0 : (epoch_ns - mono);
+static void wallclock_publish_offset(u64 off) {
     __atomic_store_n(&g_wallclock_offset_ns, off, __ATOMIC_RELAXED);
     // Mirror into the vDSO clock page so userspace's syscall-free CLOCK_REALTIME
     // tracks the same offset. Null-safe before vdso_init (the boot anchor runs
@@ -294,12 +294,48 @@ static void wallclock_publish_ns(u64 epoch_ns) {
     vdso_publish_wall(off);
 }
 
+static void wallclock_publish_ns(u64 epoch_ns) {
+    u64 mono = timer_now_ns();
+    wallclock_publish_offset((epoch_ns == 0 || epoch_ns < mono) ? 0 : (epoch_ns - mono));
+}
+
+// How far the chip's time was ahead of the counter when the wall clock was last right: at
+// its last setting, or at the last step. The two run at one rate, so the distance keeps,
+// but for the chip's whole seconds -- until the machine stands still and only the chip runs
+// on. A change too small for a step leaves the mark where it is: short stops add up, and the
+// chip's rounding does not. All writers of the wall clock hold g_wall_lock, a leaf: a look
+// adds to the offset that it has read.
+static spin_lock_t g_wall_lock = SPIN_LOCK_INIT;
+static s64  g_chip_ahead_ns;
+static bool g_chip_marked;
+
+// More than the chip's whole seconds and a late read can make of nothing.
+#define WALL_JUMP_NS (2ll * 1000000000ll)
+
+// False, and nothing written, if the chip gives no time.
+static bool chip_ahead_ns(s64 *out) {
+    u64 mono = timer_now_ns();
+    u64 secs = rtc_now_seconds();
+    if (secs == 0) return false;
+    *out = (s64)(secs * 1000000000ull) - (s64)mono;
+    return true;
+}
+
+// The wall clock is being set. Without the chip's time there is no mark, and the next look
+// that finds the chip makes one and steps nothing. g_wall_lock HELD.
+static void chip_mark_locked(void) {
+    g_chip_marked = chip_ahead_ns(&g_chip_ahead_ns);
+}
+
 void timer_set_wallclock_anchor(u64 epoch_seconds) {
     // Byte-equivalent to the prior timer_wallclock_offset_ns(epoch_seconds, now)
     // path: the helper computed epoch_seconds*1e9 - now with the same fail-soft.
     // epoch_seconds comes from the RTC (0 or >= the 2020 floor), so the multiply
     // stays well inside u64.
+    irq_state_t s = spin_lock_irqsave(&g_wall_lock);
+    chip_mark_locked();
     wallclock_publish_ns(epoch_seconds * 1000000000ull);
+    spin_unlock_irqrestore(&g_wall_lock, s);
 }
 
 // The sleepers whose deadline is an instant on the wall clock (VIVARIUM 6.29:
@@ -321,11 +357,42 @@ void timer_wallclock_step_register(struct poll_waiter *pw) {
 // The step list is woken AFTER the publish. A sleeper hooks itself on before it
 // reads the offset, so it either reads the new offset or is on the list this
 // walk wakes (register-then-observe, I-9). Every runtime step comes through
-// here. The boot anchor does not: it runs before any process can sleep on the
-// wall clock.
+// here or through timer_wallclock_look. The boot anchor does not: it runs before
+// any process can sleep on the wall clock.
+//
+// The chip is marked anew: who sets the clock knows the time, so a jump of the chip
+// that no look has seen yet is in it already, and must not be added a minute later.
+// One case breaks this: a time that was measured before the machine stood still and is
+// set after it, as a time server's answer can be. The clock is then behind by the stop
+// until somebody sets it again, since nothing tells the kernel when a time was measured.
 void timer_reset_wallclock_anchor_ns(u64 epoch_ns) {
+    irq_state_t s = spin_lock_irqsave(&g_wall_lock);
+    chip_mark_locked();
     wallclock_publish_ns(epoch_ns);
+    spin_unlock_irqrestore(&g_wall_lock, s);
     poll_waiter_list_wake(&g_wallclock_step_waiters);
+}
+
+// The step is the jump and not the chip's time: a clock that somebody has set keeps its
+// own difference to the chip. A clock that nobody knows (offset 0) stays so.
+bool timer_wallclock_look(void) {
+    irq_state_t s = spin_lock_irqsave(&g_wall_lock);
+    u64 off   = __atomic_load_n(&g_wallclock_offset_ns, __ATOMIC_RELAXED);
+    s64 ahead = 0;
+    bool step = false;
+    if (!g_chip_marked) {
+        chip_mark_locked();
+    } else if (off != 0 && chip_ahead_ns(&ahead)) {
+        s64 jump = ahead - g_chip_ahead_ns;
+        step = jump > WALL_JUMP_NS || (jump < -WALL_JUMP_NS && off > (u64)-jump);
+        if (step) {
+            g_chip_ahead_ns = ahead;
+            wallclock_publish_offset(off + (u64)jump);
+        }
+    }
+    spin_unlock_irqrestore(&g_wall_lock, s);
+    if (step) poll_waiter_list_wake(&g_wallclock_step_waiters);
+    return step;
 }
 
 u64 timer_realtime_ns(void) {

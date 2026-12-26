@@ -6968,6 +6968,7 @@ static s64 viv_futex(struct Proc *p, u64 uaddr, u64 op_raw, u64 val,
         // Block while *uaddr == val. x3 is a POINTER to a RELATIVE timespec, or 0
         // = block indefinitely.
         s64 timeout_us = -1;   // torpor: < 0 blocks with no deadline
+        bool cut = false;      // longer than torpor waits in one go
         if (timeout_or_val2 != 0) {
             struct { s64 tv_sec; s64 tv_nsec; } ts;
             // VALIDATE THE POINTER before uaccess_copy_in reads it -- that is the
@@ -6982,24 +6983,15 @@ static s64 viv_futex(struct Proc *p, u64 uaddr, u64 op_raw, u64 val,
                 return -(s64)T_E_FAULT;
             if (uaccess_copy_in(&ts, timeout_or_val2, sizeof(ts)) != 0)
                 return -(s64)T_E_FAULT;
-            if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+            if (!vivarium_futex_wait_us(ts.tv_sec, ts.tv_nsec, &timeout_us, &cut))
                 return -(s64)T_E_INVAL;
-            // us = sec*1e6 + nsec/1e3, clamped to torpor's 1-hour ceiling. The
-            // seconds bound is checked BEFORE the multiply so a huge tv_sec
-            // cannot overflow the u64 arithmetic.
-            if ((u64)ts.tv_sec >= TORPOR_MAX_TIMEOUT_US / 1000000ull) {
-                timeout_us = (s64)TORPOR_MAX_TIMEOUT_US;
-            } else {
-                u64 us = (u64)ts.tv_sec * 1000000ull + (u64)ts.tv_nsec / 1000ull;
-                if (us > TORPOR_MAX_TIMEOUT_US) us = TORPOR_MAX_TIMEOUT_US;
-                timeout_us = (s64)us;
-            }
         }
         // torpor returns Linux-numbered errnos (torpor.h): OK(0) on wake OR on a
         // value-mismatch at entry (Linux's EAGAIN collapsed onto 0 -- musl
-        // re-checks the predicate either way), else ETIMEDOUT/EFAULT/EINVAL.
-        // Passed straight through; already the values a Linux caller expects.
-        return sys_torpor_wait_for_proc(p, uaddr, (u32)val, timeout_us);
+        // re-checks the predicate either way), else ETIMEDOUT/EFAULT/EINVAL: the
+        // values a Linux caller expects, but for the end of a wait that was cut.
+        return vivarium_futex_wait_answer(
+            sys_torpor_wait_for_proc(p, uaddr, (u32)val, timeout_us), cut);
     }
 
     case VIV_FUTEX_OP_WAKE:
@@ -15493,7 +15485,7 @@ fault_unwind:
 // kfds[] holding the caller's own fds -- load-bearing for pselect6, which uses
 // kfds[i].fd as the BIT INDEX to set in the caller's fd_set.
 VISIBLE_IF_KERNEL_TESTS
-s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeout_ms) {
+s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s64 timeout_ms) {
     struct viv_socktab *tab = __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
     struct Spoor *few_ready[POLL_FEW_NFDS], **ready = few_ready;  // per entry: a reference we own, or NULL
     s32           few_orig[POLL_FEW_NFDS],   *orig  = few_orig;   // per entry: the caller's fd
@@ -15646,7 +15638,7 @@ out:
 // Read a Linux `struct timespec *` into a native millisecond timeout, with NULL
 // meaning "block indefinitely" (the native negative timeout). Shared by ppoll
 // and pselect6, which take the identical argument.
-static bool viv_timeout_from_timespec(u64 tmo_va, s32 *out_ms, s32 *out_err) {
+static bool viv_timeout_from_timespec(u64 tmo_va, s64 *out_ms, s32 *out_err) {
     if (tmo_va == 0) { *out_ms = -1; return true; }
 
     // Linux's struct timespec is two 8-byte fields; t_timespec matches it
@@ -15663,7 +15655,7 @@ static bool viv_timeout_from_timespec(u64 tmo_va, s32 *out_ms, s32 *out_err) {
 // A wait's own mask, read and put in place right before the wait, with everything that
 // could still refuse the call behind it (ARCH 8.8.3). 0 to go on. notes_wait_mask_end
 // follows the wait, and does nothing if no mask went in.
-static s64 viv_wait_mask_begin(u64 set_va, s32 timeout_ms) {
+static s64 viv_wait_mask_begin(u64 set_va, s64 timeout_ms) {
     if (set_va == 0) return 0;
     u64 want = 0;
     if (!sys_validate_user_buf(set_va, sizeof(u64)) || viv_load_u64(set_va, &want) != 0)
@@ -15677,7 +15669,7 @@ static s64 viv_ppoll(struct Proc *p, u64 fds_va, u64 nfds, u64 tmo_va,
     s32 err = 0;
     if (!vivarium_ppoll_decide(nfds, sigmask_va, sigsetsize, &err)) return -(s64)err;
 
-    s32 timeout_ms = -1;
+    s64 timeout_ms = -1;
     if (!viv_timeout_from_timespec(tmo_va, &timeout_ms, &err)) return -(s64)err;
 
     // nfds == 0 is Linux's "sleep for the timeout". The native poll rejects it
@@ -15722,7 +15714,7 @@ static s64 viv_ppoll(struct Proc *p, u64 fds_va, u64 nfds, u64 tmo_va,
 // mask has its size looked at (Linux's set_user_sigmask).
 static s64 viv_pselect6_sets(struct Proc *p, u32 nfds, u32 set_bytes, u8 *rd,
                              u8 *wr, u8 *ex, u64 rd_va, u64 wr_va, u64 ex_va,
-                             u64 set_va, s32 timeout_ms);
+                             u64 set_va, s64 timeout_ms);
 
 static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
                         u64 ex_va, u64 tmo_va, u64 sigmask_va) {
@@ -15741,7 +15733,7 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
         if (set_va != 0 && ss_len != sizeof(u64)) return -(s64)T_E_INVAL;
     }
 
-    s32 timeout_ms = -1;
+    s64 timeout_ms = -1;
     if (!viv_timeout_from_timespec(tmo_va, &timeout_ms, &err)) return -(s64)err;
 
     // Only the bytes covering [0, nfds) are copied, in and out -- see
@@ -15767,9 +15759,9 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
 // others and for what is left of the time. Each round drops one at least.
 VISIBLE_IF_KERNEL_TESTS
 s64 viv_select_wait(struct Proc *p, struct pollfd *kfds, u32 count, u32 set_bytes,
-                    u8 *rd, u8 *wr, u8 *ex, s32 timeout_ms, u32 *bits) {
-    u64 deadline = timeout_ms > 0 ? timer_now_ns() + (u64)timeout_ms * 1000000ull : 0;
-    s32 wait_ms  = timeout_ms;
+                    u8 *rd, u8 *wr, u8 *ex, s64 timeout_ms, u32 *bits) {
+    u64 deadline = poll_deadline_at(timer_now_ns(), timeout_ms);
+    s64 wait_ms  = timeout_ms;
     for (;;) {
         s32 err = 0;
         s64 answered = viv_poll_translated(p, kfds, count, wait_ms);
@@ -15781,7 +15773,8 @@ s64 viv_select_wait(struct Proc *p, struct pollfd *kfds, u32 count, u32 set_byte
         vivarium_select_drop_answered(kfds, count);
         if (timeout_ms > 0) {
             u64 now = timer_now_ns();
-            wait_ms = now < deadline ? (s32)((deadline - now + 999999ull) / 1000000ull) : 0;
+            u64 left = now < deadline ? deadline - now : 0;
+            wait_ms = (s64)(left / 1000000ull + (left % 1000000ull != 0u));
         }
     }
 }
@@ -15794,7 +15787,7 @@ static u32 select_room(u32 nfds) {
 }
 
 static s64 viv_pselect6_wait(struct Proc *p, struct pollfd *kfds, u32 nfds, u32 set_bytes,
-                             u8 *rd, u8 *wr, u8 *ex, u64 set_va, s32 timeout_ms, u32 *bits) {
+                             u8 *rd, u8 *wr, u8 *ex, u64 set_va, s64 timeout_ms, u32 *bits) {
     s32 err   = 0;
     u32 count = 0;
     if (!vivarium_fdset_to_pollfds(rd, wr, ex, nfds, kfds, select_room(nfds), &count, &err))
@@ -15820,7 +15813,7 @@ static s64 viv_pselect6_wait(struct Proc *p, struct pollfd *kfds, u32 nfds, u32 
 // ex are set_bytes each, and nfds is within them.
 static s64 viv_pselect6_sets(struct Proc *p, u32 nfds, u32 set_bytes, u8 *rd,
                              u8 *wr, u8 *ex, u64 rd_va, u64 wr_va, u64 ex_va,
-                             u64 set_va, s32 timeout_ms) {
+                             u64 set_va, s64 timeout_ms) {
     for (u32 i = 0; i < set_bytes; i++) { rd[i] = 0; wr[i] = 0; ex[i] = 0; }
 
     struct { u64 va; u8 *buf; } sets[3] = {
@@ -16702,11 +16695,9 @@ static s64 sys_note_wait_poll(struct Thread *t, u64 mask, u64 fds_va, s64 timeou
         if (in != 0) return in;
     }
 
-    s32 timeout_ms = -1;
-    if (timeout_ns >= 0) {
-        u64 ms = (u64)timeout_ns / 1000000u + ((u64)timeout_ns % 1000000u != 0u);
-        timeout_ms = ms > 0x7fffffffu ? 0x7fffffff : (s32)ms;
-    }
+    s64 timeout_ms = -1;
+    if (timeout_ns >= 0)
+        timeout_ms = timeout_ns / 1000000 + (timeout_ns % 1000000 != 0);
 
     t->note_interruptible = true;       // as native_note_class has SYS_POLL
     s64 result = notes_wait_mask_begin(t, mask, timeout_ns < 0);

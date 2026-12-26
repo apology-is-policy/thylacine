@@ -4962,7 +4962,7 @@ s64 viv_dup3_for_test(struct Proc *p, u64 oldfd, u64 newfd, u64 flags);
 s64 viv_dup_for_test(struct Proc *p, u64 fd);
 s64 viv_fcntl_for_test(struct Proc *p, u64 fd, u64 cmd, u64 arg);
 struct pollfd;
-s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeout_ms);
+s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s64 timeout_ms);
 bool file_is_slow_for_test(struct Proc *p, u64 fd);
 struct Thread;
 void native_note_class_for_test(struct Thread *t, struct Proc *p,
@@ -5007,7 +5007,7 @@ s64 sys_wstat_spoor_for_proc(struct Proc *p, struct Spoor *c,
                              u32 valid, u32 mode, u32 uid, u32 gid,
                              const struct t_timespec *times);
 s64 viv_select_wait(struct Proc *p, struct pollfd *kfds, u32 count, u32 set_bytes,
-                    u8 *rd, u8 *wr, u8 *ex, s32 timeout_ms, u32 *bits);
+                    u8 *rd, u8 *wr, u8 *ex, s64 timeout_ms, u32 *bits);
 s64 viv_umask_for_test(struct Proc *p, u64 mask);
 #endif // KERNEL_TESTS
 

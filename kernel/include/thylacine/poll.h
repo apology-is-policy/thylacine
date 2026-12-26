@@ -571,7 +571,8 @@ struct poll_snap {
 //   < 0 — block indefinitely (no deadline).
 //   = 0 — return immediately after the first scan (a non-blocking
 //         readiness probe). No tsleep.
-//   > 0 — block for at most `timeout_ms` milliseconds.
+//   > 0 — block for at most `timeout_ms` milliseconds. SYS_POLL's own is an
+//         int; a Linux timespec and SYS_NOTE_WAIT ask for longer.
 //
 // `nfds` MUST be 1..POLL_MAX_NFDS — the bound is on the ARRAY LENGTH, not on the
 // fd VALUES in it, which may be any handle the Proc holds. specs/
@@ -593,7 +594,12 @@ struct poll_snap {
 // its CPU each re-loop; the syscall body runs interrupts-on throughout (ARCH
 // 8.12), so no re-loop holds off an interrupt.
 s64 sys_poll_for_proc(struct Proc *p, struct pollfd *kfds, u64 nfds,
-                      s32 timeout_ms);
+                      s64 timeout_ms);
+
+// The instant, on timer_now_ns's clock, at which a wait of `timeout_ms` begun at
+// `now_ns` is over. PURE. 0 is "no deadline" to a sleep and stands for timeouts <= 0
+// alone; a time past the end of the clock is the end of the clock.
+u64 poll_deadline_at(u64 now_ns, s64 timeout_ms);
 
 // The same poll, with entries the caller has already resolved: where pre[i] is
 // non-NULL the pass polls that Spoor and never looks kfds[i].fd up in `p`'s
@@ -604,7 +610,7 @@ s64 sys_poll_for_proc(struct Proc *p, struct pollfd *kfds, u64 nfds,
 // pre == NULL is sys_poll_for_proc.
 struct Spoor;
 s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
-                             s32 timeout_ms, struct Spoor *const *pre);
+                             s64 timeout_ms, struct Spoor *const *pre);
 
 // The same wait for one file, in a frame small enough to stand inside a read:
 // until `sp` may be read, hangs up or fails. It ends as well, with 0, when a job
@@ -636,7 +642,7 @@ s64 poll_readable(struct Spoor *sp);
 // wait also opts in to the caught-note unwind. Nothing is held across the sleep — no
 // lock, no handle, no ref — and the Rendez is stack-local, so nothing can
 // reference it after the return.
-s64 sys_poll_sleep_for(s32 timeout_ms);
+s64 sys_poll_sleep_for(s64 timeout_ms);
 
 // =============================================================================
 // Diagnostics.

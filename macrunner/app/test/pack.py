@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """pack.py: macrunner/pack-guest.py over a made-up build directory. What it packs unpacks to what was there;
 an image is refused without --developer unless its own bake says that it has no owner, and one that was
-packed with it by --check; so are a key of another bake, and a text that lies over the edge of two of the packer's reads. No build, no guest; a few
+packed with it by --check; so are a ramfs with a file that people do not get, a key of another bake, and a text that lies over the edge of two of the packer's reads. No build, no guest; a few
 seconds.
   blind to: whether a real build has other secrets in it than the ones the packer knows of."""
-import hashlib, os, shutil, subprocess, sys, tempfile
+import hashlib, importlib, io, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "../../../tools"))
+import mkcpio
+people_image = importlib.import_module("people-image")
 PACK = os.path.join(HERE, "..", "..", "pack-guest.py")
 SWORD = b"correct-horse-battery-staple-v1"
 MIB = 1 << 20
@@ -39,6 +42,15 @@ def put(path, parts, size=None):
             f.truncate(size)
 
 
+def archive(*files):
+    """A ramfs with these files, as (name, bytes)."""
+    f = io.BytesIO()
+    for name, data in (("bin", b""), *files):
+        mkcpio.emit_entry(f, name, data, 0o040755 if name == "bin" else 0o100755)
+    mkcpio.emit_entry(f, "TRAILER!!!", b"", 0)
+    return f.getvalue()
+
+
 def unpack(out):
     """The files as the manifest has them, by the rules app/src/install.rs reads it with."""
     files, name = {}, None
@@ -61,7 +73,11 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
     key = os.urandom(3656)
     pool = [(0, b"first"), (5 * MIB + 7, os.urandom(300000)), (40 * MIB - 3, b"end")]
     put(os.path.join(build, "kernel/thylacine.bin"), [(0, os.urandom(100000))])
-    put(os.path.join(build, "ramfs.cpio"), [(0, b"070701" + key + b"rest" * 5000)])
+    # An image for people has every program that they are told of.
+    with open(people_image.LIST) as f:
+        told = [name for name, ok in people_image.read_list(f.read()).items() if ok and name[0] != "/" and name != "bin/system.key"]
+    whole = ("bin/system.key", key), *((name, b"rest" * (5000 if name == "bin/cat" else 5)) for name in told)
+    put(os.path.join(build, "ramfs.cpio"), [(0, archive(*whole))])
     put(os.path.join(build, "fixtures/pool.img.baked-snapshot"), pool, 64 * MIB)
     put(os.path.join(build, "fixtures/pool.img"), [(0, b"what a guest wrote")], 64 * MIB)
     put(os.path.join(build, "fixtures/system.key.baked-snapshot"), [(0, key)])
@@ -77,14 +93,15 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
     say(not os.path.exists(out), "and nothing of it is left")
     word, last = os.path.join(build, "pool-contents"), os.path.join(build, "fixtures/system.key")
     put(last, [(0, key)])
-    looked = "builder-paths=none\ntest-secrets=none\n"
+    looked = "builder-paths=none\ntest-secrets=none\npeople-list=kept\n"
     for text in ("clade=OFF\ngoroot=OFF\n", "clade=OFF\nowner=baked\nnot-for-people=\n" + looked,
                  "owner=none\nowner=baked\nnot-for-people=\n" + looked, "owner=nonesuch\nnot-for-people=\n" + looked,
                  "owner=none\n", "owner=none\nnot-for-people= HALCYON_CONSOLE\n" + looked, "owner=none\nnot-for-people=\n",
-                 "owner=none\nnot-for-people=\nbuilder-paths=none\n", "owner=none\nnot-for-people=\ntest-secrets=none\n", ""):
+                 "owner=none\nnot-for-people=\nbuilder-paths=none\npeople-list=kept\n", "owner=none\nnot-for-people=\ntest-secrets=none\npeople-list=kept\n",
+                 "owner=none\nnot-for-people=\nbuilder-paths=none\ntest-secrets=none\n", ""):
         put(word, [(0, text.encode())])
         refused(f"one of which the bake said {text!r}", "in this repository", build, out)
-    put(word, [(0, b"clade=OFF\ngoroot=OFF\nowner=none\nnot-for-people=\npayloads=\nbuilder-paths=none\ntest-secrets=none\n")])
+    put(word, [(0, b"clade=OFF\ngoroot=OFF\nowner=none\nnot-for-people=\npayloads=\n" + looked.encode())])
     put(last, [(0, os.urandom(3656))])
     refused("the pool of the bake before the one that had no owner", "in this repository", build, out)
     os.remove(last)
@@ -105,11 +122,17 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
     refused("a developer's ramfs", "ramfs.cpio does not say", build, out)
     levers = b"tapestryd: test levers compiled in (the test-mode feature)"
     for what, words in (levers, "test levers"), (SWORD, "public password"):
-        put(ramfs, [(0, b"070701" + key + b"rest" * 5000 + what)])
+        put(ramfs, [(0, archive(*whole, ("bin/ls", what)))])
         whom(ramfs, "people")
         refused(f"a ramfs for people with {what[:24]!r} in it", words, build, out)
-    os.remove(ramfs)
-    put(ramfs, [(0, b"070701" + key + b"rest" * 5000)])
+    for name in "bin/pouch-hello", "bin/nobody-said":
+        put(ramfs, [(0, archive(*whole, (name, b"more")))])
+        whom(ramfs, "people")
+        refused(f"a ramfs for people with {name} in it", name, build, out)
+    put(ramfs, [(0, archive(*whole[:-1]))])
+    whom(ramfs, "people")
+    refused("a ramfs for people that lacks a program", whole[-1][0], build, out)
+    put(ramfs, [(0, archive(*whole))])
     whom(ramfs, "people")
     people = os.path.join(tmp, "people")
     rc, said = pack(build, people)
@@ -132,7 +155,15 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
         refused("one that says nothing in words", "developer's", "--check", out)
         put(mark, [(0, b"people\n")])
         rc, said = pack("--check", out, "/no/such/home")
-        say(rc == 0, "against one for people, without the texts, there is nothing")
+        say(rc == 0, f"against one for people, without the texts, there is nothing{'' if rc == 0 else ': ' + said}")
+        with open(ramfs, "rb") as f:
+            kept = f.read()
+        put(ramfs, [(0, archive(*whole, ("bin/pouch-hello", b"more")))])
+        more = os.path.join(tmp, "more")
+        rc, said = pack("--developer", build, more)
+        put(os.path.join(more, "for"), [(0, b"people\n")])
+        refused("a packed ramfs with a test program", "bin/pouch-hello", "--check", more)
+        put(ramfs, [(0, kept)])
         with open(os.path.join(out, "data"), "r+b") as f:
             f.seek(MIB - 9)
             f.write(b"/Users/somebody")

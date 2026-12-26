@@ -2126,8 +2126,7 @@ bool vivarium_parse_conn_n(const char *buf, u32 len, u32 *out_n);
 // Readiness (V-5c, section 5.5.4).
 // -----------------------------------------------------------------------------
 
-// Convert a Linux `struct timespec` to the native SYS_POLL millisecond timeout.
-// PURE.
+// Convert a Linux `struct timespec` to the poll core's millisecond timeout. PURE.
 //
 // ROUNDS UP. A sub-millisecond timeout must not become 0: 0 means "return
 // immediately" to SYS_POLL, so truncating would turn a caller's 100us wait into
@@ -2135,13 +2134,13 @@ bool vivarium_parse_conn_n(const char *buf, u32 len, u32 *out_n);
 // never stop paying for. Linux rounds a ppoll timeout up to the next tick for
 // the same reason.
 //
-// SATURATES at INT32_MAX ms (~24.8 days) rather than overflowing. A caller
-// asking for longer gets a shorter wait than it asked for and then loops --
-// which is what a poll caller does anyway.
+// SATURATES at S64_MAX ms rather than overflowing, which is past the end of the
+// clock (poll_deadline_at). A shorter bound would show: the 0 of a wait that was cut
+// tells the caller that ITS time is up.
 //
 // Returns false with *out_err = EINVAL for a malformed timespec (a negative
 // field, or tv_nsec >= 1e9), matching Linux's own validation.
-bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s32 *out_ms, s32 *out_err);
+bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s64 *out_ms, s32 *out_err);
 // The same validation, for a wait counted in nanoseconds. Saturates.
 bool vivarium_timespec_to_ns(s64 sec, s64 nsec, s64 *out_ns, s32 *out_err);
 
@@ -2798,6 +2797,21 @@ enum {
 // *op_out set for WAIT/WAKE/REQUEUE; VIV_FORWARD (-> the shell answers ENOSYS)
 // for every other op. Fail-closed on a NULL out-param.
 enum viv_verdict vivarium_futex_decide(u32 op, enum viv_futex_op *op_out);
+
+// PURE. A FUTEX_WAIT's relative time as torpor takes it: microseconds, rounded up,
+// so that no wait is shorter than the caller asked. torpor refuses more than
+// TORPOR_MAX_TIMEOUT_US; a longer time is cut to that, and *cut_out says so. False
+// for a time that Linux refuses, and for a NULL out-param.
+bool vivarium_futex_wait_us(s64 tv_sec, s64 tv_nsec, s64 *us_out, bool *cut_out);
+#ifdef KERNEL_TESTS
+extern s64 g_viv_futex_longest_us;   // a test does not wait for an hour
+#endif
+
+// PURE. What the caller of a FUTEX_WAIT is told, from torpor's answer. A wait that
+// was cut and ran out is a wake without a cause (0): the caller looks at its word
+// and its own deadline, and waits again. ETIMEDOUT would say that a time is over
+// which is not. Every other answer goes through as it is.
+s64 vivarium_futex_wait_answer(s64 torpor_rc, bool cut);
 
 // -----------------------------------------------------------------------------
 // TIER 2 — `wait4` (LINEAGE L-6b). See docs/LINEAGE.md §5.5.
