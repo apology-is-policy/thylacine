@@ -6295,7 +6295,7 @@ void test_vivarium_readv_writev_guard_iovec_array(void) {
     const u64 user_ok = 0x40000ull;
     const u64 kern_va = 0x0000800000000000ull;
     const u64 closed  = 60;
-    s64 r[2][9];
+    s64 r[2][10];
     for (u32 w = 0; w < 2; w++) {
         s64 (*io)(struct Proc *, u64, u64, u64) = w ? viv_writev_for_test : viv_readv_for_test;
         r[w][0] = io(p, fd, kern_va, 1);
@@ -6307,6 +6307,7 @@ void test_vivarium_readv_writev_guard_iovec_array(void) {
         r[w][6] = io(p, closed, 0, 0);
         r[w][7] = io(p, w ? rd : wronly, kern_va, 1);
         r[w][8] = io(p, nav, 0, 0);
+        r[w][9] = io(p, nav, kern_va, 1);
     }
     const u32 calls = g_vc.calls;
     p->state = PROC_STATE_ZOMBIE;
@@ -6323,6 +6324,7 @@ void test_vivarium_readv_writev_guard_iovec_array(void) {
         TEST_EXPECT_EQ(r[w][6], -(s64)T_E_BADF, "and with no entries at all");
         TEST_EXPECT_EQ(r[w][7], -(s64)T_E_BADF, "so does a file not open for it");
         TEST_EXPECT_EQ(r[w][8], -(s64)T_E_BADF, "and one open for its name alone");
+        TEST_EXPECT_EQ(r[w][9], -(s64)T_E_BADF, "that too before a bad array");
     }
     TEST_EXPECT_EQ(calls, 0u, "none of it reached the file");
 }
