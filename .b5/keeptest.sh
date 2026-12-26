@@ -5,8 +5,8 @@ set -uo pipefail
 b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); red=0; srv=
 trap '[ -z "$srv" ] || kill "$srv"; echo "KEEP END $red red"' EXIT
 say() { if [ "$1" = 0 ]; then echo "KEEP ok $2"; else echo "KEEP RED $2"; red=$((red+1)); fi; }
-mkdir "$d/www" "$d/home" "$d/cwd"; cp "$here/keep.html" "$here/sites.html" "$d/www/"; cd "$d/cwd" || exit 1
-python3 "$here/keepserve.py" "$d/www" 8731 8732 "$d/own.crt" > "$d/server.log" 2>&1 & srv=$!
+mkdir "$d/www" "$d/home" "$d/cwd"; cp "$here/keep.html" "$here/keepworker.js" "$here/hold.html" "$here/sites.html" "$d/www/"; cd "$d/cwd" || exit 1
+KEEPLOG="$d/logs/lib/webkit/data/cookies/cookies.db-wal" python3 "$here/keepserve.py" "$d/www" 8731 8732 "$d/own.crt" > "$d/server.log" 2>&1 & srv=$!
 for _ in $(seq 100); do grep -q SERVING "$d/server.log" && break; sleep .1; done; grep -q SERVING "$d/server.log"; say $? "the server is up"
 u=http://127.0.0.1:8731/keep.html?served
 # The network's process may write for some seconds after the program has ended: nothing is looked at before it is gone.
@@ -15,6 +15,22 @@ run() { local n=$1 want=$2; shift 2; "$@" > "$d/$n.out" 2>&1; gone "$n"; grep -q
 run first "keep: first" env HOME="$d/home" "$b" --keep "$u" "$d/first.png" 640 480 60
 run again "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/again.png" 640 480 60
 run third "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/third.png" 640 480 60
+# One after the other without a pause: the first one's network process is still there, and has every file to itself.
+mkdir "$d/once"; for n in 1 2; do env HOME="$d/once" "$b" --keep "$u" "$d/once$n.png" 640 480 60 > "$d/once$n.out" 2>&1; done; gone once
+grep -qF 'its title is "keep: first"' "$d/once1.out" && grep -qF 'its title is "keep: again"' "$d/once2.out"; say $? "two at once: $(grep -hoE 'its title is ".*|did not load.*|not done after.*' "$d/once1.out" "$d/once2.out" | tr '\n' ' ')"
+# Two side by side. One that keeps nothing is in nobody's way; of two that keep, the second one keeps nothing, says so, and does the first one's files no harm.
+beside() { # name, title wanted, options of the one that is there already
+    local n=$1 want=$2 p i; shift 2; env HOME="$d/home" "$b" "$@" "${u%keep.html*}hold.html" "$d/$n-held.png" 320 240 90 > "$d/$n-held.out" 2>&1 & p=$!
+    for i in $(seq 300); do grep -q 'it goes on' "$d/$n-held.out" && break; sleep .1; done; grep -q 'it goes on' "$d/$n-held.out"; say $? "$n: the first one is there"
+    env HOME="$d/home" "$b" --keep "$u" "$d/$n.png" 640 480 60 > "$d/$n.out" 2>&1; kill -9 $p; wait $p 2> /dev/null; gone "$n"
+    grep -qF "its title is \"$want\"" "$d/$n.out"; say $? "$n: wanted \"$want\", got $(grep -oE 'its title is ".*|did not load.*|not done after.*' "$d/$n.out" | head -n 1)"
+}
+beside private "keep: again"; ! grep -q 'is kept: ' "$d/private.out"; say $? "beside a private one everything is kept"
+beside second "keep: first" --keep; grep -q 'is kept: .*/lock: another browser holds it' "$d/second.out"; say $? "the second one says that it keeps nothing"
+run fourth "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/fourth.png" 640 480 60
+# A file that cannot be opened is not a broken one: it stays.
+cp -R "$d/home" "$d/shut"; c="$d/shut/lib/webkit/data/cookies/cookies.db"; was=$(cksum < "$c"); chmod 0 "$c"; env HOME="$d/shut" "$b" --keep "$u" "$d/shut.png" 640 480 60 > "$d/shut.out" 2>&1; gone shut; chmod 600 "$c"
+[ "$(cksum < "$c")" = "$was" ] && grep -q 'cookies of this session are not kept' "$d/shut.out"; say $? "cookies that cannot be read stay: $(grep -oE 'its title is ".*|The cookies of.*' "$d/shut.out" | tr '\n' ' ')"
 # Without --keep the session is a private one, and those keep no Blob in a database (webkit.org/b/156347); everything else is there.
 run passing "keep: blob was not written: Error preparing Blob/File data to be stored in object store" env HOME="$d/home" "$b" "$u" "$d/passing.png" 640 480 60
 run homeless "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless.png" 640 480 60
@@ -32,13 +48,14 @@ run sites-own "sites: own lax none odd plain strict written, script ended lax no
 run sites-other "sites: asked none, then latenone none, moved latenone none, framed latenone none" env HOME="$d/sites" "$b" --keep "$t/sites.html" "$d/sites2.png" 640 480 60
 run sites-walk "saw: latenone lax none odd plain" env HOME="$d/sites" "$b" --keep "$t/hop?$o/saw" "$d/sites3.png" 640 480 60
 run sites-direct "saw: latenone lax none odd plain strict written" env HOME="$d/sites" "$b" --keep "$o/saw" "$d/sites4.png" 640 480 60
+mkdir "$d/lines"; run lines "lined: nothing planted, near=1 script=kůň server=žluť, script near=1 script=kůň server=žluť" env HOME="$d/lines" "$b" --keep "$o/lines" "$d/lines.png" 320 240 60
 run turned "turned: plain" "$b" "$o/turn" "$d/turned.png" 320 240 60
 mkdir "$d/flood"; run flood "flood: done" env HOME="$d/flood" "$b" --keep "$o/flood" "$d/flood.png" 320 240 60
 n=$(python3 -c 'import sqlite3,sys; c=[r[0] for r in sqlite3.connect(sys.argv[1]).execute("SELECT name FROM Cookie")]; print(len(c), "f399" in c, "f0" in c)' "$d/flood/lib/webkit/data/cookies/cookies.db" 2>&1 | tail -n 1); [ "$n" = "180 True False" ]; say $? "of 400 cookies of one site the newest 180 stay: $n"
 env HOME="$d/home" "$b" https://127.0.0.1:8732/keep.html "$d/unknown.png" 640 480 60 > "$d/unknown.out" 2>&1
 grep -q 'the page did not load: .' "$d/unknown.out" && [ ! -e "$d/unknown.png" ]; say $? "a certificate nobody vouches for is refused: $(grep -E 'did not load|title is' "$d/unknown.out" | head -n 1 | cut -c1-200)"
-if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched for from here on, and three names lead here
-    sudo cp "$d/own.crt" /usr/local/share/ca-certificates/keeptest.crt && sudo update-ca-certificates > /dev/null 2>&1 && echo "127.0.0.1 strict.test www.strict.test other.test" | sudo tee -a /etc/hosts > /dev/null; say $? "the machine vouches for the certificate"
+if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched for from here on, and the names below lead here
+    sudo cp "$d/own.crt" /usr/local/share/ca-certificates/keeptest.crt && sudo update-ca-certificates > /dev/null 2>&1 && echo "127.0.0.1 strict.test www.strict.test other.test other.te $(for i in $(seq 0 69); do printf 'h%s.strict.test ' $i; done)" | sudo tee -a /etc/hosts > /dev/null; say $? "the machine vouches for the certificate"
     H="$d/hsts"; mkdir "$H"
     how() { run "$1" "how: $2" env HOME="$H" "$b" --keep "$3" "$d/$1.png" 320 240 60; }
     how hsts-before http http://strict.test:8731/how
@@ -58,6 +75,13 @@ if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched
     guard guard-set nothing "https://strict.test:8732/guard?secure"
     guard guard-try nothing "http://www.strict.test:8731/guard?plain"
     guard guard-kept "guard=1" https://www.strict.test:8732/guard
+    # other.te is another site than other.test, though the one's name begins with the other's.
+    guard prefix-set nothing "http://other.test:8731/guard?mine"
+    guard prefix-try nothing "http://other.te:8731/guard?foreign"
+    guard prefix-kept "guard=1" http://other.test:8731/guard
+    run crowd "crowd: done" env HOME="$H" "$b" --keep "https://h0.strict.test:8732/crowd?0" "$d/crowd.png" 320 240 60
+    n=$(grep -c 'strict.test ' "$H/lib/webkit/cache/HSTS/hsts.txt"); [ "$n" = 64 ]; say $? "of one site's seventy hosts 64 are in the list: $n"
+    mkdir "$d/logs"; run logs "logs: short" env HOME="$d/logs" "$b" --keep "https://strict.test:8732/logs?secure" "$d/logs.png" 320 240 60
 fi
 (cd "$d/home" && find . -type f | head -n 40 | xargs ls -la | cut -c1-160) > "$d/files.txt"
 exit $((red > 0))

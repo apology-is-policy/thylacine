@@ -53,7 +53,7 @@ jobs:
           key: ccn-${{ github.run_id }}
       - name: the page
         run: |
-          cp .b5/page.html .b5/loop.html .b5/reach.html .b5/look.py .b5/keep.html .b5/sites.html .b5/keepserve.py .b5/keeptest.sh .b5/run.sh "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; b=$(find /home/runner/b -name pagepaint -type f -perm -u+x | head -n 1); ls -la "$b"
+          cp .b5/page.html .b5/loop.html .b5/reach.html .b5/look.py .b5/keep.html .b5/keepworker.js .b5/hold.html .b5/sites.html .b5/keepserve.py .b5/keeptest.sh .b5/run.sh "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; b=$(find /home/runner/b -name pagepaint -type f -perm -u+x | head -n 1); ls -la "$b"
           bash run.sh "$b" "$PWD"; mkdir prog; strip --strip-debug -o prog/pagepaint "$b"; ldd "$b" | wc -l; zstd -q -10 -T4 --rm prog/pagepaint; ls -la prog
       - uses: actions/upload-artifact@v4
         with:

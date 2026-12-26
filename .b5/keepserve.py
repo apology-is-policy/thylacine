@@ -4,8 +4,10 @@
 # on TLSPORT the same with a certificate nobody vouches for (made here, a copy to CERTFILE): a browser that shows a page from it checks nothing.
 # /how says in its title which way the request came; ?set asks for https from now on, ?short for 100 seconds, ?forget takes that back.
 # /frames holds two frames of other sites; each puts its name into a Blob in a database of the same name, and says what it finds there when both have.
-# /guard names the cookies that came; ?secure sets one for https alone, ?plain tries to stand three beside it. /flood leaves 400 cookies. /turn goes on to /turned, both ask for a moving change.
-import gzip, http.server, os, socketserver, ssl, subprocess, sys, tempfile, threading
+# /large is an answer to keep for a day. /lines plants a header line by a cookie and writes one that is not ASCII, /lined says what came of it.
+# /crowd?N goes through seventy hosts that all ask for https. /logs leaves a refused cookie behind and writes many: how long is the database's log (its path is KEEPLOG) by then?
+# /guard names the cookies that came; ?secure sets one for https alone, ?plain tries to stand six beside it; ?mine sets one for other.test, ?foreign tries that from elsewhere. /flood leaves 400 cookies. /turn goes on to /turned, both ask for a moving change.
+import gzip, http.server, json, os, socketserver, ssl, subprocess, sys, tempfile, threading
 root,port,tls=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
 class Answer(http.server.SimpleHTTPRequestHandler):
     protocol_version='HTTP/1.1'
@@ -16,7 +18,9 @@ class Answer(http.server.SimpleHTTPRequestHandler):
         self.cookies=[]
         for k,v in heads.items(): self.send_header(k.replace('_','-'),v)
         if self.headers.get('Origin'): self.send_header('Access-Control-Allow-Origin',self.headers['Origin']); self.send_header('Access-Control-Allow-Credentials','true')
-        self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(body)
+        if getattr(self,'near',None): self._headers_buffer.append(f'Set-Cookie:{self.near}\r\n'.encode()); self.near=None # no space behind the colon: that is no error
+        if 'Cache_Control' not in heads: self.send_header('Cache-Control','no-store')
+        self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
         if self.path=='/cookie': return self.say((self.headers.get('Cookie') or '').encode(),Content_Type='text/plain')
         if self.path.startswith('/hop?'): return self.say(b'',302,Location=self.path[5:])
@@ -27,8 +31,29 @@ class Answer(http.server.SimpleHTTPRequestHandler):
             n=' '.join(sorted(c.split('=')[0] for c in (self.headers.get('Cookie') or '').split('; ') if c)) or 'nothing'
             return self.say(('<!doctype html><title>saw: %s</title>'%n).encode(),Content_Type='text/html')
         if self.path.startswith('/guard'):
-            self.cookies={'?secure':['guard=1; Secure; Domain=strict.test; Path=/; Max-Age=86400'],'?plain':['guard=2; Domain=strict.test; Path=/; Max-Age=86400','guard=3; Path=/; Max-Age=86400','guard=4; Path=/guard; Max-Age=86400']}.get(self.path[6:],[])
+            self.cookies={'?secure':['guard=1; Secure; Domain=strict.test; Path=/; Max-Age=86400'],'?plain':['guard=2; Domain=strict.test; Path=/; Max-Age=86400','guard=3; Path=/; Max-Age=86400','guard=4; Path=/guard; Max-Age=86400',
+                '=guard=5; Domain=strict.test; Path=/guard; Max-Age=86400','=__Host-guard=6; Domain=strict.test; Path=/; Max-Age=86400','__host-guard=7; Domain=strict.test; Path=/; Max-Age=86400'],
+                '?mine':['guard=1; Domain=other.test; Path=/; Max-Age=86400'],'?foreign':['guard=9; Domain=other.test; Path=/; Max-Age=86400','guard=; Domain=.other.test; Path=/; Max-Age=0']}.get(self.path[6:],[])
             return self.say(('<!doctype html><title>guard: %s</title>'%(self.headers.get('Cookie') or 'nothing')).encode(),Content_Type='text/html')
+        if self.path=='/large': return self.say(b'0123456789abcdef'*19200,Content_Type='text/plain',Cache_Control='max-age=86400')
+        if self.path=='/lines':
+            self.cookies=[('server=\u017elu\u0165; Path=/').encode().decode('latin-1')]; self.near='near=1; Path=/'
+            return self.say('''<!doctype html><meta charset="utf-8"><title>lines: ...</title><script>document.cookie = "line=1\\r\\nX-Planted: yes; Path=/"; document.cookie = "script=k\u016f\u0148; Path=/"; location.href = "/lined";</script>'''.encode(),Content_Type='text/html')
+        if self.path=='/lined':
+            came=(self.headers.get('Cookie') or 'nothing').encode('latin-1').decode('utf-8','replace'); planted='a line was planted' if self.headers.get('X-Planted') else 'nothing planted'
+            return self.say(f'''<!doctype html><meta charset="utf-8"><title>lined: ...</title><script>const sorted = text => text.split("; ").sort().join(" "); document.title = "lined: {planted}, " + sorted({json.dumps(came)}) + ", script " + sorted(document.cookie);</script>'''.encode(),Content_Type='text/html')
+        if self.path.startswith('/crowd?'):
+            n=int(self.path[7:]); to=f'https://h{n+1}.strict.test:{tls}/crowd?{n+1}'; heads={'Strict_Transport_Security':'max-age=86400'}
+            if n==69: return self.say(b'<!doctype html><title>crowd: done</title>',Content_Type='text/html',**heads)
+            if n%10<9: return self.say(b'',302,Location=to,**heads)
+            return self.say(f'<!doctype html><title>crowd: ...</title><script>onload = () => setTimeout(() => {{ location.href = "{to}" }})</script>'.encode(),Content_Type='text/html',**heads)
+        if self.path=='/logs?size': return self.say(str(os.path.getsize(os.environ['KEEPLOG'])).encode(),Content_Type='text/plain')
+        if self.path.startswith('/logs?'):
+            step=self.path[6:]; self.cookies={'secure':['s=1; Secure; Path=/; Max-Age=86400'],'plain':['s=2; Path=/; Max-Age=86400']}.get(step,[])
+            next={'secure':f'http://strict.test:{port}/logs?plain','plain':f'https://strict.test:{tls}/logs?many'}.get(step)
+            return self.say((f'<!doctype html><title>logs: ...</title><script>onload = () => setTimeout(() => {{ location.href = "{next}" }})</script>' if next else '''<!doctype html><title>logs: ...</title><script>
+(async () => { for (let i = 0; i < 6000; ++i) document.cookie = "w=" + i + "; Max-Age=86400"; const size = Number(await (await fetch("/logs?size")).text()); document.title = "logs: " + (document.cookie.includes("w=5999") ? "" : "cookies lost, ") + (size < 8e6 ? "short" : size + " bytes"); })();
+</script>''').encode(),Content_Type='text/html')
         if self.path=='/flood': return self.say(b'<!doctype html><script>for (let i = 0; i < 400; ++i) document.cookie = `f${i}=1; Max-Age=86400`; document.title = "flood: " + (document.cookie.includes("f399=1") ? "done" : "lost")</script>',Content_Type='text/html')
         if self.path=='/turn': return self.say(b'<!doctype html><title>turn: ...</title><style>@view-transition { navigation: auto }</style><script>onload = () => setTimeout(() => { location.href = "/turned" })</script>',Content_Type='text/html')
         if self.path=='/turned': return self.say(b'<!doctype html><title>turned: ...</title><style>@view-transition { navigation: auto }</style><script>addEventListener("pagereveal", event => { document.title = "turned: " + (event.viewTransition ? "moving" : "plain") })</script>',Content_Type='text/html')

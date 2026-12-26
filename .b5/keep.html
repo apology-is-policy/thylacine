@@ -12,6 +12,9 @@ const whole = text => text == much ? word : text.length + " characters";
 const waited = (name, promise) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(name + " took too long")), 15000))]);
 const asked = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error); });
 const opened = () => { const request = indexedDB.open("keep", 1); request.onupgradeneeded = () => request.result.createObjectStore("words"); return asked(request); };
+// Written by the network's process a second after the first answer that is worth keeping, and by then this page's program may have ended.
+const settled = () => new Promise(yes => setTimeout(yes, 2500));
+const cached = async url => { try { const answer = await fetch(url, { cache: "only-if-cached", mode: "same-origin" }); return answer.ok ? await answer.text() : undefined; } catch { return undefined; } };
 const stores = {
     cookie: {
         read: async () => (document.cookie.match(/(?:^|; )word=([^;]*)/) || [])[1],
@@ -47,11 +50,31 @@ const stores = {
         read: async () => { const found = await caches.match("/much"); return found && whole(await found.text()); },
         write: async () => (await caches.open("keep")).put("/much", new Response(much)),
     },
+    // An answer of the server, out of the disk's cache and from nowhere else.
+    answer: {
+        read: async () => { const text = await cached("keepworker.js"); return text && (text.includes("onmessage") ? word : text.length + " characters"); },
+        write: async () => { await (await fetch("keepworker.js")).text(); await settled(); },
+    },
+    // A service worker comes back with its script, which is larger than a page of memory.
+    worker: {
+        read: async () => {
+            const known = await navigator.serviceWorker.getRegistration();
+            if (!known) return undefined;
+            if (!known.active) return "no active worker";
+            const { port1, port2 } = new MessageChannel();
+            return new Promise(yes => { port1.onmessage = event => yes(event.data); known.active.postMessage("word", [port2]); });
+        },
+        write: async () => { await navigator.serviceWorker.register("keepworker.js"); await navigator.serviceWorker.ready; },
+    },
 };
 if (location.search == "?served") {
     stores.served = {
         read: async () => { const text = await (await fetch("/cookie")).text(); return /(?:^|; )served=thylacine(?:;|$)/.test(text) ? word : undefined; },
         write: async () => { const answer = await fetch("/cookie", { method: "POST" }); if (!answer.ok) throw new Error("status " + answer.status); },
+    };
+    stores.large = {
+        read: async () => { const text = await cached("/large"); return text && (text == much.repeat(3) ? word : text.length + " characters"); },
+        write: async () => { await (await fetch("/large")).text(); await settled(); },
     };
 }
 (async () => {
