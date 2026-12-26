@@ -2228,6 +2228,8 @@ struct test_case g_tests[] = {
     { "pressure.poll_says_what_is_unread", test_pressure_poll_says_what_is_unread, false, NULL },
     { "pressure.a_watcher_rests_between_two_reads", test_pressure_a_watcher_rests_between_two_reads, false, NULL },
     { "pressure.a_query_through_the_handle_is_a_read", test_pressure_a_query_through_the_handle_is_a_read, false, NULL },
+    { "pressure.a_program_watches_its_own_account", test_pressure_a_program_watches_its_own_account, false, NULL },
+    { "account.query_v3_has_the_room_of_each_class", test_account_query_v3_has_the_room_of_each_class, false, NULL },
     { "pressure.a_change_ends_a_poll_that_has_no_end", test_pressure_a_change_ends_a_poll_that_has_no_end, false, NULL },
     { "pressure.the_teller_walks_at_most_so_often", test_pressure_the_teller_walks_at_most_so_often, false, NULL },
     { "pressure.a_charge_beside_a_judgement_is_not_missed", test_pressure_a_charge_beside_a_judgement_is_not_missed, false, NULL },

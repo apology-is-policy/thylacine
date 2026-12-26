@@ -709,6 +709,7 @@ static void poll_resolve_one(struct Proc *p, struct pollfd *pfd, struct Spoor *p
     case KOBJ_SRV:
     case KOBJ_LOOM:
     case KOBJ_ACCOUNT:             // its list is everybody's and is never freed
+    case KOBJ_ACCOUNT_WATCH:
         return;
     default:
         // Every other kobj kind (Burrow / Mmio / Dma / Interrupt / Process /
@@ -754,9 +755,16 @@ static void poll_scan_one(struct pollfd *pfd, const struct Handle *held,
     case KOBJ_IRQ:
         pfd->revents = (s16)kobj_irq_poll((struct KObj_IRQ *)held->obj, pfd->events, pw_or_null);
         break;
-    case KOBJ_ACCOUNT:
-        pfd->revents = account_poll((struct MemoryAccount *)held->obj, pfd->events, pw_or_null);
+    case KOBJ_ACCOUNT: {
+        struct MemoryAccount *a = (struct MemoryAccount *)held->obj;
+        pfd->revents = account_poll(a, &a->control, pfd->events, pw_or_null);
         break;
+    }
+    case KOBJ_ACCOUNT_WATCH: {
+        struct account_watch *w = (struct account_watch *)held->obj;
+        pfd->revents = account_poll(w->account, &w->read, pfd->events, pw_or_null);
+        break;
+    }
     default:
         break;                     // nothing held: answered already
     }

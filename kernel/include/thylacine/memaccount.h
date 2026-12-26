@@ -19,6 +19,11 @@
 struct page;
 struct poll_waiter;
 
+// What one handle has been told: the generation last read through it, and when.
+struct account_reader {
+    u64 seen, seen_at;
+};
+
 // `incarnation`, `parent` and `depth` are immutable once the account is reachable, so a charge can
 // walk the ancestors with no lock. The walk is bounded by ACCOUNT_MAX_DEPTH.
 struct MemoryAccount {
@@ -41,7 +46,15 @@ struct MemoryAccount {
     // they are, with what the last one left here. `refused`, this account's own refused requests, is
     // one of them and is counted with no lock; the other three are under the tree lock.
     u64 refused, generation, heard, reads;
-    u64 seen, seen_at;              // the generation last read through the control handle, and when
+    struct account_reader control;  // of the control handle, of which there is one
+};
+
+// A program's watch on its own account (section 18), the object of a KOBJ_ACCOUNT_WATCH. It holds a
+// reference to the account and costs it what a child does.
+struct account_watch {
+    struct MemoryAccount *account;
+    u32 refs;
+    struct account_reader read;
 };
 
 // The boot account, from which every other descends. Static, so a sponsor is never
@@ -64,6 +77,11 @@ void account_init(void);            // after slub_init, before the first child
 // its last reference goes. NULL when the tree is already ACCOUNT_MAX_DEPTH deep or the pool
 // or memory is short.
 struct MemoryAccount *account_child(struct MemoryAccount *parent);
+
+// A watch on `a` with one reference for the caller, which the handle takes over, or NULL.
+struct account_watch *account_watch_new(struct MemoryAccount *a);
+void account_watch_ref(struct account_watch *w);
+void account_watch_unref(struct account_watch *w);
 
 void account_ref(struct MemoryAccount *a);
 void account_unref(struct MemoryAccount *a);
@@ -132,10 +150,14 @@ void account_unreserve(struct MemoryAccount *a, unsigned cls, u64 pages);
 void account_query_fill(struct MemoryAccount *a, struct account_query *q);
 // Version 2: the same record followed by the fid slots.
 void account_query2_fill(struct MemoryAccount *a, struct account_query2 *q);
-// poll(2) on the control handle: POLLIN while the generation is not the one last read through it,
-// and that read is PRESSURE_WALK_GAP_NS old. A poll that is too early for it ends by itself then.
-short account_poll(struct MemoryAccount *a, short events, struct poll_waiter *pw);
-void account_seen(struct MemoryAccount *a, u64 generation);
+// Version 3: version 2's record and the room of each class.
+void account_query3_fill(struct MemoryAccount *a, struct account_query3 *q);
+// poll(2) on the control handle or a watch: POLLIN while the generation is not the one last read
+// through that handle, and that read is PRESSURE_WALK_GAP_NS old. A poll that is too early for it
+// ends by itself then.
+short account_poll(struct MemoryAccount *a, const struct account_reader *r, short events,
+                   struct poll_waiter *pw);
+void account_seen(struct account_reader *r, u64 generation);
 // The version `op`'s record of `size` bytes carries, or 0 when `op` has no record that size.
 u32 account_record_version(u64 op, u64 size);
 // Section 13's header rule: that version, that size, and flags and pad zero.

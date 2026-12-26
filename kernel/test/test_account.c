@@ -1064,6 +1064,37 @@ void test_account_query_v1_writes_no_byte_past_168(void) {
     TEST_EXPECT_EQ(v2.fids.used, 1ull, "control: and the slot shows there");
 }
 
+// Version 3 has the room of each class: under its nearest limit, wherever on the way up that is,
+// and for a RAM class that meets none in the pool. The tightest class alone, which `headroom`
+// gives, says nothing of the others.
+void test_account_query_v3_has_the_room_of_each_class(void) {
+    struct MemoryAccount *up = account_child(account_root()), *a = up ? account_child(up) : NULL;
+    TEST_ASSERT(a != NULL, "an account below another");
+    u64 of_up[ACCOUNT_CLASSES] = { 9u << PAGE_SHIFT, ~0ull, ~0ull, ~0ull };
+    u64 of_a[ACCOUNT_CLASSES]  = { ~0ull, ~0ull, 7u << PAGE_SHIFT, 3u << PAGE_SHIFT };
+    bool set = account_set_limits(up, of_up) == 0 && account_set_limits(a, of_a) == 0;
+    account_charge(a, CLASS_ALLOC, 2);
+    account_charge(up, CLASS_ALLOC, 1);         // a neighbour's, under the same limit
+    struct account_query3 q;
+    for (unsigned i = 0; i < sizeof(q); i++) ((u8 *)&q)[i] = 0xa5u;
+    account_query3_fill(a, &q);
+    const u64 left = (u64)(capacity_pool_pages() - capacity_pool_charged()) << PAGE_SHIFT;
+    account_refund(up, CLASS_ALLOC, 1);
+    account_refund(a, CLASS_ALLOC, 2);
+    account_unref(a);
+    account_unref(up);
+
+    TEST_ASSERT(set, "limits on both");
+    TEST_ASSERT(q.q.q.h.version == ACCOUNT_QUERY_VERSION3 && q.q.q.h.size == 224u, "version 3 is 224 bytes");
+    TEST_EXPECT_EQ(q.q.fids.limit, ACCOUNT_LIMIT_NONE, "with version 2's record in front");
+    TEST_EXPECT_EQ(q.room[CLASS_ALLOC], 6ull << PAGE_SHIFT, "what an ancestor's limit leaves, after a neighbour too");
+    TEST_EXPECT_EQ(q.room[CLASS_META], 7ull << PAGE_SHIFT, "what the account's own does");
+    TEST_EXPECT_EQ(q.room[CLASS_DEVICE], 3ull << PAGE_SHIFT, "in every class");
+    TEST_EXPECT_EQ(q.room[CLASS_RETAIN], left, "and with no limit what the pool has");
+    TEST_EXPECT_EQ(q.q.q.headroom, 3ull << PAGE_SHIFT, "headroom is one of them");
+    TEST_EXPECT_EQ(q.q.q.limiting, (u32)CLASS_DEVICE, "the class that is named");
+}
+
 static struct account_rec_hdr rec_hdr(u32 version, u32 size) {
     struct account_rec_hdr h = { .version = version, .size = size, .flags = 0u, .pad = 0u,
                                  .incarnation = 0u };
@@ -1094,6 +1125,12 @@ void test_account_query_version_pairs_with_size(void) {
     TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_QUERY, 176u, &v0_176), "a size with no version is not matched by version 0");
     TEST_ASSERT(account_rec_hdr_ok(ACCOUNT_CHILD, 32u, &v1_32), "control: a child's record is version 1");
     TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_CHILD, 32u, &v2_32), "and only the query has a version 2");
+    struct account_rec_hdr v3_224 = rec_hdr(ACCOUNT_QUERY_VERSION3, 224u), v2_224 = rec_hdr(ACCOUNT_QUERY_VERSION2, 224u);
+    struct account_rec_hdr v1_24 = rec_hdr(ACCOUNT_VERSION, 24u);
+    TEST_ASSERT(account_rec_hdr_ok(ACCOUNT_QUERY, 224u, &v3_224), "version 3 in 224 bytes is a query");
+    TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_QUERY, 224u, &v2_224), "and version 2 is not");
+    TEST_ASSERT(account_rec_hdr_ok(ACCOUNT_WATCH, 24u, &v1_24), "a watch's record is the header");
+    TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_WATCH, 32u, &v1_32), "and no more");
 
     struct account_query2 rec;
     const u64 va = (u64)&rec;

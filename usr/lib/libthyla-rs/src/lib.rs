@@ -2732,6 +2732,36 @@ pub fn t_account_query_of(handle: i32, expected: u64, q: &mut account::AccountQu
     unsafe { t_account(handle as i64, account::ACCOUNT_QUERY as u64, rec, size as u64) }
 }
 
+/// The same with the fid slots and the room of each class behind it.
+pub fn t_account_query3_of(handle: i32, expected: u64, q: &mut account::AccountQuery3) -> i64 {
+    let size = core::mem::size_of::<account::AccountQuery3>();
+    *q = account::AccountQuery3::default();
+    let h = &mut q.q.q.h;
+    h.version = account::ACCOUNT_QUERY_VERSION3;
+    h.size = size as u32;
+    h.incarnation = expected;
+    let rec = q as *mut account::AccountQuery3 as *mut u8;
+    // SAFETY: rec is the whole of an exclusively borrowed record of that size.
+    unsafe { t_account(handle as i64, account::ACCOUNT_QUERY as u64, rec, size as u64) }
+}
+
+/// A handle on the caller's own account that can be queried and polled and nothing else. Returns
+/// it or a negated errno, and writes the account's incarnation, which a query through it names.
+/// It is ready until it is first queried, so to query and then to wait misses nothing.
+pub fn t_account_watch(incarnation: &mut u64) -> i64 {
+    let size = core::mem::size_of::<account::AccountWatchRec>();
+    let mut r = account::AccountWatchRec::default();
+    r.h.version = account::ACCOUNT_VERSION;
+    r.h.size = size as u32;
+    let rec = &mut r as *mut account::AccountWatchRec as *mut u8;
+    // SAFETY: rec is the whole of a local record of that size.
+    let h = unsafe { t_account(account::ACCOUNT_SELF as i64, account::ACCOUNT_WATCH as u64, rec, size as u64) };
+    if h >= 0 {
+        *incarnation = r.h.incarnation;
+    }
+    h
+}
+
 /// Reads the caller's own account into `q`. Returns 0 or a negated errno.
 pub fn t_account_query(q: &mut account::AccountQuery) -> i64 {
     t_account_query_of(account::ACCOUNT_SELF, 0, q)

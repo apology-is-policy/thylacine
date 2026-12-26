@@ -794,6 +794,8 @@ void test_pressure_a_threshold_put_up_since_stays_up(void);
 void test_pressure_poll_says_what_is_unread(void);
 void test_pressure_a_watcher_rests_between_two_reads(void);
 void test_pressure_a_query_through_the_handle_is_a_read(void);
+void test_pressure_a_program_watches_its_own_account(void);
+void test_account_query_v3_has_the_room_of_each_class(void);
 void test_pressure_a_change_ends_a_poll_that_has_no_end(void);
 void test_pressure_the_teller_walks_at_most_so_often(void);
 void test_pressure_a_charge_beside_a_judgement_is_not_missed(void);

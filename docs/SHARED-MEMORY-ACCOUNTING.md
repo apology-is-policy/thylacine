@@ -535,6 +535,14 @@ the /proc gates. It confers no authority, and nothing may parse it to decide pol
 **Pressure through poll.** `poll` on the handle replaces section 4's ACCOUNT_WATCH.
 Section 8's rule, read the snapshot after registering interest, is then poll's own.
 
+**A program may watch its own account.** Operator vote 5 of December 26. Only the maker of an
+account holds its control, so a desktop session could not wait on what it is charged to.
+`ACCOUNT_WATCH`, through the self selector only, answers with a handle that a program can query
+and poll, and nothing else: no limit, no child, no voucher, and nobody is born under it. Its
+record is the header alone, which comes back with the account's incarnation, for a query through
+a handle has to name it. The same vote puts the room of each class in the query's record, since
+the tightest class says nothing of the others. Section 18 has both.
+
 **A voucher is bound to one connection.** There is no voucher handle. The client
 calls `VOUCHER_CREATE` naming its end of a /srv connection and receives a
 non-repeating 64-bit id, which it sends in band on the service's protocol. The server
@@ -550,7 +558,7 @@ The layout, to be pinned with `_Static_assert` and mirrored in libthyla-rs:
 ```c
 struct account_rec_hdr { u32 version; u32 size; u32 flags; u32 pad; u64 incarnation; };
 enum { ACCOUNT_QUERY=1, ACCOUNT_CHILD=2, ACCOUNT_SET_LIMITS=3,
-       VOUCHER_CREATE=4, VOUCHER_CLOSE=5, ALLOCATE_FUNDED=6 };
+       VOUCHER_CREATE=4, VOUCHER_CLOSE=5, ALLOCATE_FUNDED=6, ACCOUNT_WATCH=7 };
 enum { CLASS_ALLOC=0, CLASS_RETAIN=1, CLASS_META=2, CLASS_DEVICE=3, ACCOUNT_CLASSES=4 };
 struct account_class { u64 used, reserved, limit; };
 struct account_query {
@@ -1241,14 +1249,41 @@ rest read the pool's level, and a program that asks for too much again and again
 **`poll` on a `KOBJ_ACCOUNT` handle** answers `POLLIN` while the generation is not the one last
 read through that handle and that read is 10 ms old, so always before the first read. `ACCOUNT_QUERY`
 through the handle is
-that read; one through the self selector is not. There is one handle to an account, as it has no
-dup and no fork copies it, so what has been read is the account's own field.
+that read; one through the self selector is not. There is one control handle to an account, as it
+has no dup and no fork copies it, so what has been read through it is the account's own field.
+
+### A program's watch on its own account
+
+`ACCOUNT_WATCH` makes a `KOBJ_ACCOUNT_WATCH`. It is a kind of its own, so that no check of rights
+stands between it and the control: each operation that wants control asks for `KOBJ_ACCOUNT`, and
+finds another kind. Through a watch `ACCOUNT_QUERY` answers, every other operation is `-T_E_ACCES`,
+and a spawn that names it for its child's account is refused as for any other handle.
+
+**Each watch remembers what was read through it.** A session's programs are all charged to one
+account, so many may watch it, and one that reads must not take the news from another, or from
+login, which holds the control. A new watch has something to read, so a program that makes one,
+queries and then waits has missed nothing. Everything else is as for the control handle: the level,
+the refusals that are heard, the 10 ms between two reads, the one list that the teller walks.
+
+**It tells nothing new.** The query through the self selector gives the same figures to any Proc,
+a confined one too; what a watch saves is asking again and again. So no capability gates it, and it
+does not seal its holder as the control does, for it lifts no limit.
+
+**It is paid for and it is bounded.** A watch costs its account one page of `CLASS_META`, as a child
+account does, and is refused with `-T_E_NOMEM` past a limit. It keeps the account it reads. The kind is
+not transferable, has no dup, and no fork copies it. It closes on exec unless its holder says
+otherwise, which harms nothing: a Proc keeps its account across an exec.
+
+### The room of each class
+
+Version 3 of the query is version 2 with four numbers behind it: for each class the room left under
+its nearest limit, and for a RAM class that meets none under what the pool has left, in bytes.
+`headroom` stays what it was, the room of the one class that `limiting` names. As with that figure,
+an ancestor beyond the nearest limit can be tighter (vote 65), and only a refusal tells the truth.
 
 ### Owed
 
-Only the maker of an account holds its handle, which for a session is login. A program cannot yet
-wait on the account that it is charged to. How it gets a handle for that is the operator's
-question. The part of Halcyon's half that acts on a warning waits for it. The part that acts on a
+The part of Halcyon's half that acts on a warning, through a watch. The part that acts on a
 refusal is section 19.
 
 ## 19. MM-3b: Halcyon answers a refusal

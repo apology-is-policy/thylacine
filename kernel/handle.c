@@ -463,6 +463,9 @@ static int handle_release_obj(enum kobj_kind kind, void *obj) {
         // and frees nothing a Proc or a block still holds (section 4's orphan rule).
         account_unref((struct MemoryAccount *)obj);
         break;
+    case KOBJ_ACCOUNT_WATCH:
+        account_watch_unref((struct account_watch *)obj);
+        break;
     default:
         extinction("handle_release_obj: out-of-enum kobj_kind (memory corruption?)");
     }
@@ -540,6 +543,9 @@ static void handle_acquire_obj(enum kobj_kind kind, void *obj) {
     case KOBJ_ACCOUNT:
         // Non-dup-able like KOBJ_LOOM, and handle_get holds a reference the same way.
         account_ref((struct MemoryAccount *)obj);
+        break;
+    case KOBJ_ACCOUNT_WATCH:
+        account_watch_ref((struct account_watch *)obj);
         break;
     default:
         extinction("handle_acquire_obj: out-of-enum kobj_kind (memory corruption?)");
