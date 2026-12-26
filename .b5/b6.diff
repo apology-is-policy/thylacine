@@ -428,10 +428,10 @@ index 0000000..9b142ea
 +#endif
 diff --git b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
 new file mode 100644
-index 0000000..266264f
+index 0000000..67af129
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,147 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -503,18 +503,22 @@ index 0000000..266264f
 +}
 +
 +// The maker of a user namespace has every right in it, also to read a file of its user's that nobody may read.
-+static bool givesUpRights()
++static bool givesUpRightsBut(uint32_t kept)
 +{
 +    __user_cap_header_struct header { _LINUX_CAPABILITY_VERSION_3, 0 };
-+    std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> none { };
-+    return isDone(!syscall(SYS_capset, &header, none.data()), "capset");
++    std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> rights { };
++    rights[0].effective = kept;
++    rights[0].permitted = kept;
++    return isDone(!syscall(SYS_capset, &header, rights.data()), "capset");
 +}
 +
 +void pageProcessGivesUpRoot()
 +{
 +    auto directory = emptyDirectory().utf8();
-+    if (isDone(!unshare(CLONE_NEWUSER), "unshare") && isDone(!chroot(directory.data()) && !chdir("/"), directory.data()))
-+        givesUpRights();
++    if (isDone(!unshare(CLONE_NEWUSER), "unshare") && isDone(!chroot(directory.data()) && !chdir("/"), directory.data())) {
++        // It has yet to enter the directory of its fonts, which a process without a root may do on Thylacine.
++        givesUpRightsBut(CAP_TO_MASK(CAP_SYS_CHROOT));
++    }
 +    // The new user namespace took this away, and with it the core files.
 +    prctl(PR_SET_DUMPABLE, 1);
 +}
@@ -569,7 +573,7 @@ index 0000000..266264f
 +    // What glibc asks for a host's address, in the place of /net.
 +    for (auto file : { "/etc/hosts"_s, "/etc/resolv.conf"_s, "/etc/nsswitch.conf"_s, "/etc/host.conf"_s, "/etc/gai.conf"_s })
 +        isComplete &= showAt(root, file, CString { file });
-+    isComplete &= isDone(!chroot(root.utf8().data()) && !chdir("/"), "chroot") && givesUpRights();
++    isComplete &= isDone(!chroot(root.utf8().data()) && !chdir("/"), "chroot") && givesUpRightsBut(0);
 +    prctl(PR_SET_DUMPABLE, 1);
 +    return isComplete;
 +}
