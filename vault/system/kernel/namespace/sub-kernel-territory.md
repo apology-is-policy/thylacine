@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -48,7 +48,8 @@ already-held authority:
 1. **`RIGHT_READ` on the source handle** (`sys_lookup_spoor(..., RIGHT_READ)`
    in mount; chroot and pivot take theirs through `sys_lookup_root_source`,
    which adds the one non-authority condition — the source must be a
-   DIRECTORY, `QTDIR`). A mount source you cannot read is
+   DIRECTORY, `QTDIR` — and takes one that is open for reading in its
+   unopened form, below). A mount source you cannot read is
    structurally inert; `RIGHT_WRITE` is deliberately NOT required —
    pivot binds a name, it creates no edge ([[fnd-16c-r1-f10]]).
 2. **Reaching the mount point at all** — `sys_resolve_mountpoint` stalks
@@ -514,7 +515,15 @@ resolution, and a resolution straddling a root swap never had a
 consistent namespace. `SYS_PIVOT_ROOT` refuses a non-directory root as
 `SYS_CHROOT` always did (one `sys_lookup_root_source`): with the shed, a
 pivot onto a pipe strips the table for good instead of wedging the Proc
-until it pivots back. `usr/symlink-probe` carries the deny-path legs (its
+until it pivots back. The same gate gives the root a directory a lookup can
+start at: resolution walks from the root Spoor itself, and a 9P server lets
+nobody walk from an opened fid, so for a handle that is open (`COPEN`) the
+root is `stalk_unopened`'s fresh form of the same directory, union point
+included ([[sub-kernel-stalk]]); a handle opened to walk from becomes the root
+as it is. A server that refuses the copy fails the call and the old root stays.
+A mount source needs none of this: every crossing of a mount stands on a copy
+of an opened source (`stalk_stand_on`). Both calls share one body,
+`sys_new_root_for_proc`; witness `spawn_root.a_new_root`. `usr/symlink-probe` carries the deny-path legs (its
 leg K is a real chroot, so it is where a root gate can be probed from
 userspace): chroot AND pivot onto a regular file are refused and the
 namespace still resolves afterwards. The shed's own regressions are the 12

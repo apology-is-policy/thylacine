@@ -88,7 +88,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /home/runner/libs.tar.zst
-          key: libs-b77e2d8590419b2b200f0188e94319e33a35fa6f
+          key: libs-d01fa856a1daccf87ccbd0479caadf50c2a28e2c
       - name: the C library
         if: steps.libs.outputs.cache-hit != 'true'
         run: '"$RUNNER_TEMP/step" sysroot tools/build.sh sysroot'
@@ -112,7 +112,7 @@ jobs:
         if: steps.libs.outputs.cache-hit != 'true'
         with:
           path: /home/runner/libs.tar.zst
-          key: libs-b77e2d8590419b2b200f0188e94319e33a35fa6f
+          key: libs-d01fa856a1daccf87ccbd0479caadf50c2a28e2c
       - name: unpack the libraries
         if: steps.libs.outputs.cache-hit == 'true'
         run: tar -I zstd -xf /home/runner/libs.tar.zst
@@ -159,6 +159,7 @@ jobs:
           name: stage-logs
           path: |
             ${{ runner.temp }}/*.out
+            ${{ runner.temp }}/born/*.out
             build/host-boundaries/**/*.log
             build/pouch/*/*.log
             build/pouch/webkit/CMakeCache.txt

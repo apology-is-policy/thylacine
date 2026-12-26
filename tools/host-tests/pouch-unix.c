@@ -2,7 +2,7 @@
  * connections of /srv, a descriptor's flags and rights, and the move of one number onto
  * another. The libc files are the series' own (tools/test-pouch-unix.py). At every kernel
  * call that a bind(2) or connect(2) makes, the socket's own number has to be somebody's; and
- * at every one but the last another thread may take it. */
+ * at every one another thread may take it. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -43,6 +43,7 @@ int mock_state(int now, int *old) { if (old) *old = state; state = now; return 0
 void mock_testcancel(void) { if (pending && state == PTHREAD_CANCEL_ENABLE) pthread_exit(0); }
 struct sigaction __pouch_sigtab[NSIG];
 
+static long device(int kind) { return kind == END ? 7 : kind <= ACCEPTED ? 8 : 9; }   /* the hyphae's, /srv's, any other */
 static int live(long fd) { return fd >= 0 && fd < FDS && fds[fd].kind != NONE; }
 static long lowest(void) { for (int i = 3; i < numbers; i++) if (fds[i].kind == NONE) return i; return -EMFILE; }
 static long make(int kind) {
@@ -133,7 +134,7 @@ long mock_syscall(long nr, ...) {
  if (cp && cancel_at && !--cancel_at) pending = 1;
  if (cp) mock_testcancel();
  if (cp && pending && state == PTHREAD_CANCEL_MASKED) { state = PTHREAD_CANCEL_DISABLE; return -ECANCELED; }
- if (nr != SYS_thyla_handle_dup_to || a[1] != watch) steal();
+ steal();
  if (watch && !live(watch)) unowned++;
  switch (nr) {
  case SYS_close: return k_close(a[0]);
@@ -155,6 +156,7 @@ long mock_syscall(long nr, ...) {
  }
  case SYS_thyla_handle_dup_to:
   if (!live(a[0]) || a[1] < 0 || a[1] >= FDS || a[0] == a[1] || !(a[2] & 4)) return -EINVAL;
+  if ((a[2] & 8) && (!live(a[1]) || device(fds[a[1]].kind) != a[3] || fds[a[1]].ino != a[4])) return -ESTALE;
   if (live(a[1])) k_close(a[1]);
   fds[a[1]] = fds[a[0]]; fds[a[1]].cloexec = a[2] & 1; fds[a[0]].kind = NONE; return a[1];
  case SYS_poll: { struct pollfd *p = (void *)a[0]; p->revents = live(p->fd) && hung(p->fd) ? POLLHUP : 0; return p->revents != 0; }
@@ -189,7 +191,7 @@ int mock_fstat(int fd, struct stat *st) {
  memset(st, 0, sizeof *st); int k = fds[fd].kind;
  st->st_mode = (mode_t)(k == PIPE ? S_IFIFO | 0600 : k >= DIR ? S_IFREG | 0666 : S_IFSOCK | 0666);
  st->st_blksize = (blksize_t)(k == END ? hy[fds[fd].hypha].cap / 2 : 4096);
- st->st_dev = k == END ? 7 : k <= ACCEPTED ? 8 : 9; st->st_ino = (ino_t)fds[fd].ino;
+ st->st_dev = (dev_t)device(k); st->st_ino = (ino_t)fds[fd].ino;
  st->st_size = k == END ? hy[fds[fd].hypha].waiting : 0; return 0;
 }
 int mock_stat(const char *path, struct stat *st) { (void)path; (void)st; stuck++; errno = ENOENT; return -1; }
@@ -223,7 +225,7 @@ static int connects(int fd, const char *s) { return named_call(t_connect, fd, s)
 static int sock(int flags) { return t_socket(AF_UNIX, SOCK_STREAM | flags, 0); }
 static int buffer(int fd, int name_, int size) { return t_setsockopt(fd, SOL_SOCKET, name_, &size, sizeof size); }
 static int option(int fd, int name_) { int v = -9; socklen_t n = sizeof v; return t_getsockopt(fd, SOL_SOCKET, name_, &v, &n) == 0 && n == sizeof v ? v : -1; }
-/* The call that `thief` meets at each of its steps but the MOVE: it fails, what the thief
+/* The call that `thief` meets at each of its steps, the MOVE too: it fails, what the thief
  * has there stays, and nothing of the call's own does. */
 enum { BIND, CONNECT, TO_A_FILE, LARGE };
 static int step(int call, int fd) {
@@ -239,12 +241,11 @@ static int robbed(int call, int how) {
   if (!stolen) return r == 0 && n > 7 && open_now() == before;
   if (how == GONE ? live(fd) || open_now() != before - 1 : memcmp(&fds[fd], &loot, sizeof loot) || open_now() != before) return 0;
   if (n < 5) { if (r != -1 && call != LARGE) return 0; }
-  /* A number that is free the call's own object may have had, and is taken for. */
-  else if (r != -1 || (e != (how == JOINED ? joined : how == BOUND ? bound : EBADF) && !(how == GONE && e == (call == BIND ? bound : joined)))) return 0;
+  else if (r != -1 || e != (how == JOINED ? joined : how == BOUND ? bound : EBADF)) return 0;   /* also where the call's own object had the free number */
  }
 }
 /* What another thread says of the descriptor while the call goes on is not lost, but in the
- * one step between the look and the MOVE. */
+ * one step, the MOVE itself. */
 static int told(int call) {
  for (int n = 1; ; n++) {
   reset(); binds(sock(0), "svc"); int fd = sock(0), before = open_now();

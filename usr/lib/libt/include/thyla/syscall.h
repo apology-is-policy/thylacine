@@ -2136,7 +2136,8 @@ static inline long t_poll(void *fds, unsigned long nfds, long timeout_ms) {
 // t_cap_grant — register a pending CAP_HOSTOWNER grant for `target_stripes`
 // with the kernel `cap` device (CORVUS-DESIGN.md §5.5.1; P5-hostowner-b-b).
 // Caller must hold CAP_GRANT_HOSTOWNER. Returns 0 on success, -1 on gate
-// fail / bad args / table full. At v1.0 only CAP_HOSTOWNER is grantable.
+// fail / bad args / no living process with those stripes. At v1.0 only
+// CAP_HOSTOWNER is grantable.
 __attribute__((always_inline))
 static inline long t_cap_grant(unsigned long cap_mask,
                                unsigned long target_stripes) {
@@ -2949,6 +2950,8 @@ static inline long t_burrow_protect(unsigned long va, unsigned long length,
 #define T_HANDLE_DUP_LOWEST 2u
 // T_SYS_HANDLE_DUP_TO only, without DUP_LOWEST: the source number is free afterwards.
 #define T_HANDLE_MOVE 4u
+// T_SYS_HANDLE_DUP_TO only, without DUP_LOWEST: replace the named file or nothing.
+#define T_HANDLE_EXPECT 8u
 // t_handle_flags_get's open-file status beside bit0 (kernel SYS_HANDLE_STATUS_*).
 #define T_HANDLE_STATUS_OMODE_SHIFT 8u
 #define T_HANDLE_STATUS_OMODE_MASK  0x300u
@@ -2978,6 +2981,19 @@ static inline long t_handle_dup_to(long source, long target, unsigned long flags
     register unsigned long x2 __asm__("x2") = flags;
     register long x8 __asm__("x8") = T_SYS_HANDLE_DUP_TO;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory", "cc");
+    return x0;
+}
+// The same, when `target` names the file (devno, qid_path) that fstat told; else -T_E_STALE.
+static inline long t_handle_dup_to_expected(long source, long target, unsigned long flags,
+                                            unsigned long devno, unsigned long qid_path) {
+    register long x0 __asm__("x0") = source;
+    register long x1 __asm__("x1") = target;
+    register unsigned long x2 __asm__("x2") = flags | T_HANDLE_EXPECT;
+    register unsigned long x3 __asm__("x3") = devno;
+    register unsigned long x4 __asm__("x4") = qid_path;
+    register long x8 __asm__("x8") = T_SYS_HANDLE_DUP_TO;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+                     : "memory", "cc");
     return x0;
 }
 

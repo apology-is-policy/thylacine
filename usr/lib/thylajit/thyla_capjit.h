@@ -1,12 +1,15 @@
 /* thyla_capjit.h -- acquire CAP_JIT by walking the corvus clearance path.
  *
  * `CAP_JIT` is ELEVATION-ONLY: it is stripped at every fork, so no parent can
- * hand it to a child at spawn and no amount of privilege in joey helps. The
- * only way any Proc ever holds it is to walk the corvus clearance path *itself*
- * and redeem the grant. That is the concrete sense in which a GL program on
- * Thylacine is a capability client rather than an ordinary binary: llvmpipe
- * JITs inside the calling process, so every GL program must do this before it
- * touches a context.
+ * hand it to a child at spawn and no amount of privilege in joey helps. A Proc
+ * holds it only by redeeming a grant that corvus made out to it. That is the
+ * concrete sense in which a GL program on Thylacine is a capability client
+ * rather than an ordinary binary: llvmpipe JITs inside the calling process, so
+ * every GL program must do this before it touches a context.
+ *
+ * A process that was born without a root cannot reach corvus. Its parent asks
+ * for it, by its pid (thyla_capjit_connect, thyla_capjit_for_child;
+ * CORVUS-DESIGN 5.7), and it redeems the grant itself (thyla_capjit_take).
  *
  * Header-only, freestanding-ish (raw `svc` for the two syscalls musl does not
  * carry), so a pouch C program can `#include` it and call
@@ -24,6 +27,7 @@
 #ifndef THYLA_CAPJIT_H
 #define THYLA_CAPJIT_H
 
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -150,19 +154,52 @@ static int thyla_capjit_rpc(int fd, unsigned char verb, const unsigned char *pl,
 #define THYLA_CAPJIT_EGRANT    15 /* granted mask was not CAP_JIT   */
 #define THYLA_CAPJIT_EREDEEM   16 /* SYS_CAP_USE refused the grant  */
 
-/* One CLEARANCE_ACTIVATE_SELF. 0 with *granted filled; 1 with *st, corvus's status of a
- * refusal; -1 without an answer that is whole. */
-static int thyla_capjit_activate(int ctl, unsigned long long *granted, unsigned char *st)
+/* A connection to corvus, or -THYLA_CAPJIT_E*. Who holds it speaks for this process
+ * there, so no program that this one starts gets it. */
+static int thyla_capjit_connect(void)
 {
-    unsigned char pl[20], rx[256];
-    size_t rl;
+    long root = -1, ctl;
+    int i;
+
+    for (i = 0; i < 16 && root < 0; i++) {
+        root = thyla_capjit_open(THYLA_FROM_ROOT, "/srv/corvus", 11,
+                                 THYLA_OREAD);
+    }
+    if (root < 0) {
+        return -THYLA_CAPJIT_ENOSRV;
+    }
+    ctl = thyla_capjit_open(root, "ctl", 3, THYLA_ORDWR);
+    close((int)root);
+    if (ctl < 0) {
+        return -THYLA_CAPJIT_ENOCTL;
+    }
+    if (fcntl((int)ctl, F_SETFD, FD_CLOEXEC) != 0) {
+        close((int)ctl);
+        return -THYLA_CAPJIT_ENOCTL;
+    }
+    return (int)ctl;
+}
+
+/* One CLEARANCE_ACTIVATE_SELF, or for child != 0 one CLEARANCE_ACTIVATE_CHILD. 0 with
+ * *granted filled; 1 with *st, corvus's status of a refusal; -1 without an answer that
+ * is whole. */
+static int thyla_capjit_activate(int ctl, unsigned int child, unsigned long long *granted,
+                                 unsigned char *st)
+{
+    unsigned char pl[24], rx[256];
+    size_t rl, n = 0;
     int i, rc;
 
-    pl[0] = 3;
-    memcpy(pl + 1, "jit", 3);
-    memset(pl + 4, 0, 16); /* self_restrict, valid_until_req */
+    for (i = 0; child != 0 && i < 4; i++) {
+        pl[n++] = (unsigned char)(child >> (8 * i));
+    }
+    pl[n++] = 3;
+    memcpy(pl + n, "jit", 3);
+    n += 3;
+    memset(pl + n, 0, 16); /* self_restrict, valid_until_req */
+    n += 16;
 
-    rc = thyla_capjit_rpc(ctl, 18, pl, sizeof pl, rx, sizeof rx, &rl, st);
+    rc = thyla_capjit_rpc(ctl, child != 0 ? 22 : 18, pl, n, rx, sizeof rx, &rl, st);
     if (rc != 0 || (*st == 0 && rl != 12)) {
         return -1;
     }
@@ -174,6 +211,34 @@ static int thyla_capjit_activate(int ctl, unsigned long long *granted, unsigned 
         *granted |= (unsigned long long)rx[4 + i] << (8 * i);
     }
     return 0;
+}
+
+/* Has the grant made out to a living child of this process, which takes it with
+ * thyla_capjit_take. 0, or THYLA_CAPJIT_E* with corvus's status in *st (0: no answer
+ * that was whole). */
+__attribute__((unused)) static int thyla_capjit_for_child(int ctl, int child, unsigned char *st)
+{
+    unsigned long long granted = 0;
+    int rc;
+
+    *st = 0;
+    if (child <= 0) {
+        return THYLA_CAPJIT_ECLEAR;
+    }
+    rc = thyla_capjit_activate(ctl, (unsigned int)child, &granted, st);
+    if (rc != 0) {
+        if (rc < 0) {
+            *st = 0;
+        }
+        return THYLA_CAPJIT_ECLEAR;
+    }
+    return granted == THYLA_CAP_JIT ? THYLA_CAPJIT_OK : THYLA_CAPJIT_EGRANT;
+}
+
+/* The child's half. */
+__attribute__((unused)) static int thyla_capjit_take(void)
+{
+    return thyla_capjit_cap_use(THYLA_CAP_JIT) == 0 ? THYLA_CAPJIT_OK : THYLA_CAPJIT_EREDEEM;
 }
 
 /* Held-once, PROCESS-wide -- and deliberately a weak GLOBAL rather than a
@@ -200,35 +265,29 @@ static int thyla_capjit_activate(int ctl, unsigned long long *granted, unsigned 
 __attribute__((weak)) int thyla_capjit_held;
 
 /* Acquire CAP_JIT for this process, once. */
-static int thyla_acquire_cap_jit(const char *who)
+__attribute__((unused)) static int thyla_acquire_cap_jit(const char *who)
 {
     unsigned long long granted = 0;
     unsigned char st = 0;
-    long root = -1, ctl;
-    int i, rc;
+    int ctl, rc;
 
     if (thyla_capjit_held) {
         return THYLA_CAPJIT_OK;
     }
 
-    for (i = 0; i < 16 && root < 0; i++) {
-        root = thyla_capjit_open(THYLA_FROM_ROOT, "/srv/corvus", 11,
-                                 THYLA_OREAD);
-    }
-    if (root < 0) {
+    ctl = thyla_capjit_connect();
+    if (ctl == -THYLA_CAPJIT_ENOSRV) {
         fprintf(THYLA_CAPJIT_OUT, "%s: FAIL cannot reach /srv/corvus\n", who);
         return THYLA_CAPJIT_ENOSRV;
     }
-    ctl = thyla_capjit_open(root, "ctl", 3, THYLA_ORDWR);
-    close((int)root);
     if (ctl < 0) {
         fprintf(THYLA_CAPJIT_OUT, "%s: FAIL cannot open corvus ctl\n", who);
         return THYLA_CAPJIT_ENOCTL;
     }
 
-    rc = thyla_capjit_activate((int)ctl, &granted, &st);
+    rc = thyla_capjit_activate(ctl, 0, &granted, &st);
     if (rc != 0) {
-        close((int)ctl);
+        close(ctl);
         if (rc > 0) {
             fprintf(THYLA_CAPJIT_OUT, "%s: FAIL corvus refused the jit clearance, status %u\n", who,
                    (unsigned)st);
@@ -239,13 +298,13 @@ static int thyla_acquire_cap_jit(const char *who)
     }
 
     if (granted != THYLA_CAP_JIT) {
-        close((int)ctl);
+        close(ctl);
         fprintf(THYLA_CAPJIT_OUT, "%s: FAIL clearance granted 0x%llx, want CAP_JIT\n", who,
                granted);
         return THYLA_CAPJIT_EGRANT;
     }
     if (thyla_capjit_cap_use(granted) != 0) {
-        close((int)ctl);
+        close(ctl);
         fprintf(THYLA_CAPJIT_OUT, "%s: FAIL redeeming the CAP_JIT grant\n", who);
         return THYLA_CAPJIT_EREDEEM;
     }

@@ -545,8 +545,8 @@ enum {
     //
     // SYS_CAP_GRANT returns 0 on success (a synthetic "wrote frame" ack;
     // we don't echo the byte count the file-write op returns since this
-    // is a syscall, not a fd write). -1 on any gate fail / bad args /
-    // table full.
+    // is a syscall, not a fd write). -1 on any gate fail / bad args / no
+    // living Proc with those stripes.
     //
     // SYS_CAP_USE returns 0 on success; -1 on gate fail / no pending
     // grant / mismatched cap / writer stripes == 0.
@@ -615,7 +615,9 @@ enum {
     // subsequent SYS_CHROOT replaces it (spoor_clunk on the displaced
     // root) OR until Territory destruction (proc_free → territory_unref
     // → spoor_clunk on root_spoor). Idempotent: SYS_CHROOT to the same
-    // Spoor returns 0 without bumping refcount.
+    // Spoor returns 0 without bumping refcount. A directory that is open for
+    // reading serves as well as one opened to walk from (O_PATH): the root is
+    // then the same directory, not opened.
     //
     // A real swap also REMOVES mount entries: every entry whose mount point
     // lies in a device instance unreachable from the new root is dropped under
@@ -626,6 +628,7 @@ enum {
     // Returns 0 on success, -1 (flat; no errno) on:
     //   - spoor_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
     //   - spoor_fd is not a DIRECTORY (QTDIR)
+    //   - spoor_fd is open, and its server refuses a copy of it
     //   - the caller has no Territory (kernel invariant; structurally
     //     impossible for a userspace Proc, defense-in-depth)
     //
@@ -878,6 +881,10 @@ enum {
     // SYS_NOTED(arg) — return from a running note handler.
     //   x0 = arg    NCONT (= 0; restore saved user context + resume)
     //               NDFLT (= 1; take the note's default action)
+    //               NINTR (= 2; as NCONT, and the resumed code's next system
+    //               call does not wait: a wait of it that a caught note may
+    //               end answers -T_E_INTR at once. For that one call, used
+    //               or not; notes.h, "SYS_NOTED arg semantics")
     //
     // NDFLT's action is PER-NOTE since #15 -- it is NOT "exits(name)" for
     // every note, which is what this block used to say. The kernel looks the
@@ -906,7 +913,7 @@ enum {
     //
     // Returns -1 on:
     //   - caller is NOT in a handler (t->in_handler == false)
-    //   - arg is not NCONT or NDFLT
+    //   - arg is none of the three
     SYS_NOTED        = 46,
 
     // SYS_POSTNOTE(pid, name_va, name_len) — post a note to another Proc.
@@ -1229,6 +1236,8 @@ enum {
     // Returns: 0 on success, -1 (flat; no errno) on:
     //   - new_root_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
     //   - new_root_fd is not a DIRECTORY (QTDIR)
+    //   - new_root_fd is open, and its server refuses a copy of it (an open
+    //     directory serves as SYS_CHROOT's does)
     //   - the caller has NO CURRENT ROOT (pivot exchanges a root; the initial
     //     root is SYS_CHROOT's to install)
     //   - caller has no Territory (kernel invariant -- structurally
@@ -1466,7 +1475,7 @@ enum {
     // handler already kind-branches to the clearance core); only the grant side
     // needs this bridge. Returns 0 on success, -1 on any gate/bounds failure
     // (writer lacks CAP_GRANT_CLEARANCE, cap_mask escapes CAP_GRANTABLE_CLEARANCE
-    // or is 0, target_stripes == 0, session_id == 0 or > u32, table full).
+    // or is 0, no living Proc carries target_stripes, session_id == 0 or > u32).
     //   x0 = cap_mask, x1 = target_stripes, x2 = valid_for_ns, x3 = session_id
     SYS_CAP_GRANT_CLEARANCE = 61,
 
@@ -2629,9 +2638,12 @@ enum {
     // SYS_HANDLE_MOVE, with the exact form only (EINVAL beside DUP_LOWEST): the
     // source's number is free when the call returns, so every kind may go (no
     // EACCES). The other refusals are the exact form's.
+    // SYS_HANDLE_EXPECT, with the exact form only (EINVAL beside DUP_LOWEST): only the
+    // file that x3 (devno) and x4 (qid path) name is replaced, else ESTALE.
     // No EPERM; no cross-Proc authority.
     SYS_HANDLE_FLAGS_SET = 130, // x0 fd, x1 flags -> 0
-    SYS_HANDLE_DUP_TO = 131,    // x0 source, x1 target or floor, x2 flags -> new index
+    SYS_HANDLE_DUP_TO = 131,    // x0 source, x1 target or floor, x2 flags
+                                // (x3 devno, x4 qid path) -> new index
 
     // The calling Proc's parent's pid. 0 when the parent is kproc (pid 0) --
     // init, and an orphan adopted while init is not alive -- or there is none
@@ -2740,6 +2752,9 @@ enum {
     // the note interrupt a listed wait; the note stays queued for the fd, and the
     // kernel never restarts for it. The write re-reads what is already pending, so
     // a note stranded behind a wait is judged by the new row.
+    // Write the first row before a second thread waits: a wait that began while no
+    // table governed the Proc is not interrupted by a caught note, whichever row
+    // comes meanwhile. The next wait is.
     //
     // A handler a row caught runs with the thread's mask, plus NOTE_DISP_MASK's notes,
     // plus the note's own family unless NOTE_DISP_NODEFER; SYS_NOTED puts the mask back
@@ -2993,6 +3008,34 @@ enum {
     // Linux's 146 is setuid, whose row never reaches the native switch (vivarium.c).
     SYS_VECTOR_IO = 146,
 
+    // SYS_SRV_PEER_CHILD(connection_handle, child_pid, out_va) -> 0: what SYS_SRV_PEER
+    // says of a connection's peer, of a living direct child of that peer
+    // (CORVUS-DESIGN.md 5.7 and 6.3; operator vote 238). corvus registers a grant for a
+    // process that was born without a root and cannot ask; its parent asked, and this
+    // is how corvus knows that the pid it was told is that parent's own child.
+    //
+    //   x0 = connection_handle  as for SYS_SRV_PEER, for the service's poster only
+    //   x1 = child_pid          the pid the peer knows its child by
+    //   x2 = out_va             a struct srv_peer_info: `stripes`, `caps`, `pid`,
+    //                           `flags` and the identity are the CHILD's, `console` says
+    //                           whether the child is console-attached now, `alive` is 1
+    //
+    // The caller holds CAP_GRANT_CLEARANCE. A peer shows itself to a service by
+    // connecting; its child did not, so what it holds is told only to the one that may
+    // make a grant out to it.
+    //
+    // The child is looked up in the peer's own list of children, in the same walk that
+    // finds the peer by its stripes. The answer is a moment's: a grant is made out to
+    // the stripes in it, which no other process ever carries.
+    //   -T_E_FAULT  out_va is no memory of the caller's; a range that cannot be the
+    //               caller's is refused before anything else is looked at
+    //   -T_E_ACCES  the caller does not hold CAP_GRANT_CLEARANCE
+    //   -T_E_BADF   not an accepted connection of a service the caller posted
+    //   -T_E_INVAL  child_pid is 0 or no pid can be that large
+    //   -T_E_SRCH   the peer is gone, or it has no living direct child of that pid
+    //               (nobody's, somebody else's and a dead one are one answer)
+    SYS_SRV_PEER_CHILD = 147,
+
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
     // rather than to a symbol a person must remember to re-point.
@@ -3058,6 +3101,15 @@ _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 // SYS_HANDLE_DUP_TO only, without DUP_LOWEST: the source is moved, not copied
 // (operator vote 219).
 #define SYS_HANDLE_MOVE          4u
+// SYS_HANDLE_DUP_TO only, without DUP_LOWEST: x3 and x4 are the devno and the qid path
+// that SYS_FSTAT told of the file at the target. A target that is free by now, or names
+// another file, is ESTALE and nothing has changed (operator vote 234). A /srv listener is
+// no file here: as a target it is ESTALE always. So is the root of a 9P session (a mount's own
+// descriptor, or its root opened by path alone): the kernel does not keep the qid that its
+// server gives the root, and SYS_FSTAT tells the server's.
+#define SYS_HANDLE_EXPECT        8u
+_Static_assert(SYS_HANDLE_DUP_LOWEST == 2u && SYS_HANDLE_MOVE == 4u && SYS_HANDLE_EXPECT == 8u,
+               "descriptor replacement ABI");
 // SYS_HANDLE_FLAGS_GET's open-file status, beside bit0 and never accepted by
 // SYS_HANDLE_FLAGS_SET. The open mode is the Spoor's OREAD/OWRITE/ORDWR/OEXEC
 // (0-3; 0-2 are byte-equal to Linux O_RDONLY/O_WRONLY/O_RDWR); NONBLOCK is what
@@ -4797,6 +4849,7 @@ s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
                                  u32 pr);
 s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
                                  u64 length_raw, u32 pr, u64 offset);
+int sys_new_root_for_proc(struct Proc *p, u64 fd_raw, bool pivot);
 int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
                        struct Spoor *mountpoint, u32 flags);
 s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
@@ -4899,6 +4952,9 @@ int sys_spawn_with_perms_for_proc(struct Proc *p,
 int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h);
 int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
                           struct srv_peer_info *out);
+s64 sys_srv_peer_child_for_proc(struct Proc *p, hidx_t conn_h, u64 child_pid,
+                                struct srv_peer_info *out);
+int srv_peer_info_store(u64 out_va, const struct srv_peer_info *info);
 s64 sys_srv_registry_new_for_proc(struct Proc *p, u64 source_fd,
     const struct srv_route *routes, u64 count, u64 flags);
 s64 sys_stat_for_proc(struct Proc *p, const char *path, u64 path_len,
@@ -4960,6 +5016,8 @@ s64 sys_fsync_for_proc(struct Proc *p, hidx_t h, u64 datasync_raw);
 s64 sys_getppid_for_test(struct Proc *p);
 s64 sys_getppid_handler(u64 a0, u64 a1, u64 a2, u64 a3);
 s64 sys_handle_dup_to_for_test(struct Proc *p, u64 old, u64 target, u64 flags);
+s64 sys_handle_dup_to_expect_for_test(struct Proc *p, u64 old, u64 target, u64 flags,
+                                      u64 devno, u64 qid_path);
 s64 sys_handle_flags_get_for_test(struct Proc *p, u64 h);
 s64 sys_handle_flags_set_for_test(struct Proc *p, u64 h, u64 flags);
 s64 sys_lstat_handler(u64 path_va, u64 path_len_raw, u64 stat_va);

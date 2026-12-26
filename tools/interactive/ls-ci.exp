@@ -74,6 +74,13 @@ lc_expect "jit-prover: PASS" "I-42 end-to-end after a self-form acquisition"
 lc_pass "#139: a post-login program acquired CAP_JIT on its own kernel-stamped\
          principal and JIT-executed (no bearer token anywhere in the path)"
 
+# The way of a process that cannot ask (corvus's verb 22, CORVUS-DESIGN.md 5.7): the prover starts
+# itself without a root, has the clearance made out to that child by its pid, and only the
+# child's own status says that it took it and ran its code.
+lc_send "/bin/jit-prover child"
+lc_expect "jit-prover: PASS (CHILD)" "CAP_JIT for a child that can name nothing"
+lc_pass "a process without a root took CAP_JIT that its parent asked for, and nobody else's pid was answered"
+
 # (e) TH-4c -- `halcyon theme lint` reads a theme file and reports it.
 #
 # Rides here for exactly #139's reason: the lint's pure half is host-tested to

@@ -29,7 +29,7 @@ SOURCES = {"third_party/musl/a.c": "musl\n", "third_party/compiler-rt/builtins/a
            "usr/lib/pouch/compiler-rt/t.c": "ours\n", "usr/lib/pouch/README.md": "words\n", "usr/lib/libt/include/thyla/syscall.h": "#define SYS_A 1\n",
            "usr/lib/thylajit/thyla/jit.h": "jit\n", "usr/ports/webkit/patches/0001-p.patch": "port\n", "usr/ports/webkit/nogl/mknogl.py": "x = 1\n",
            "third_party/khronos-headers/EGL/egl.h": "egl\n",
-           "usr/ports/webkit/tests/page.html": "<!doctype html>\n", "usr/ports/webkit/sunspider-run.js": "1\n", "third_party/zlib/z.c": "z\n",
+           "usr/ports/webkit/tests/page.html": "<!doctype html>\n", "usr/ports/webkit/tests/linux/there.sh": "exit 0\n", "usr/ports/webkit/sunspider-run.js": "1\n", "third_party/zlib/z.c": "z\n",
            "cmake/Toolchain-aarch64-pouch.cmake": "a\n", "cmake/Toolchain-aarch64-pouch-cxx.cmake": "b\n", "cmake/Platform/Thylacine.cmake": "c\n",
            "tools/pouch-clang": "d\n", "tools/pouch-ld": "e\n"}
 SYSROOT = ["files_sum", "recipe_text", "host_compiler_sum", "fork_compiler_sum", "sysroot_switches", "sysroot_headers_sum", "sysroot_made_of", "sysroot_is_stale"]
@@ -355,6 +355,10 @@ def engine(d, program, build, bdir):
     say("it is configured afresh", [l for l in log if l.startswith("cmake")][0].startswith("cmake --fresh ") and kinds.count("cmake") == 1, log)
     own = hashlib.sha256(open(f"{t.at}/{stamp}", "rb").read()).hexdigest()
     say("its record ends with its own sum", t.read(record).splitlines()[-1] == f"program {own}" and fits(), t.read(record))
+    if program == "pagepaint":
+        r = t.run("webkit_stage_fits", ENGINE, stubs)
+        pages = f"{t.build}/webkit/stage/tests"
+        say("a bake takes it, with this tree's pages and none of the tests for a Linux host", r.returncode == 0 and os.path.isdir(pages) and os.listdir(pages) == ["page.html"], r)
     t.write(f"build/pouch/{bdir}/kept", "x\n")
     go(WEBKIT_FORCE="1")
     say("the same compiler goes on in its directory", os.path.exists(f"{t.build}/pouch/{bdir}/kept"), "")

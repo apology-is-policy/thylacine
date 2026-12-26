@@ -17,6 +17,7 @@ code:
   - usr/ports/webkit/patches/0010-thylacine-port-webcore-b5.patch
   - usr/ports/webkit/patches/0011-thylacine-port-webkit-b5.patch
   - usr/ports/webkit/patches/0012-thylacine-pagepaint-b5.patch
+  - usr/ports/webkit/patches/0013-thylacine-confined-pages-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -30,6 +31,7 @@ code:
   - usr/ports/webkit/tests/loop.html
   - usr/ports/webkit/tests/reach.html
   - usr/ports/webkit/tests/keep.html
+  - usr/ports/webkit/tests/files.html
   - tools/check-webkit-numbers.py
   - tools/webkit-ipc.py
   - tools/webkit-ipc/hypha-linux.cpp
@@ -135,11 +137,23 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
   did not load, a page process that ended, or SECONDS gone by; with 2 for wrong arguments.
   `--find` marks every place of TEXT first, and ends with 1 when the page has none.
   `--agent` sends TEXT as the user agent. The port's own names Thylacine, so a test that loads a page of a
-  server outside the project gives another one.
+  server outside the project gives another one. `--program` starts PATH in the engine's place, for a test's own
+  program that has to be born as a page's or the network's process is; no page is painted then.
 - The engine is three processes of ONE program. The launcher starts the file that the client named
   (`WKContextConfigurationSetWebProcessPath`; `/webkit/webkit` when it named none) and says the
   role in `argv[0]`: `WebKitWebProcess` or `WebKitNetworkProcess`.
-- Only the page's process holds `CAP_JIT`. It asks for it by the SELF form before `InitializeWebKit2`.
+- Only the page's process holds `CAP_JIT`. The browser has corvus make it out to that child by name
+  (`thyla_capjit_for_child`, corvus verb 22), and the child takes it (`thyla_capjit_take`) before `InitializeWebKit2`.
+- Both children are born with no root, no capability and an empty environment. What they find is said in `ProcessStart.h` and
+  nowhere else: the channel as descriptor 3, and words behind the arguments. A page's process has the pipe with the browser's word
+  on compiling as 4 and the fonts' directory as 5. The network's has five directories, of which it makes its root: an empty tree as 4,
+  `/net` as 5, the certificates as 6, one for temporary files as 7, and the stores as 8, which is absent when the browser keeps nothing.
+- The network's process has no name for a file of its user's. It refuses every `file:` address, and it reads a file for a form or a Blob only
+  when the user chose it in a file dialog of that page.
+- Neither child holds the browser's terminal. Input is `/dev/null`, and output a pipe that the browser reads.
+- The browser reads local pages itself (`LocalFileReader`): what lies beside and below the page's own file, regular files only, at most 256 MB each.
+- A client that is about to end calls `endEngine` (`EngineProgram.h`): a process without a root is killed with its parent at once, and the
+  network's has to write first what websites stored. `keepNothing`, called before the first page, leaves no store on the disk.
 - The engine opens no display. It paints on the CPU, and `WKPagePaint` copies into the caller's pixels.
 
 ## Mechanism
@@ -598,13 +612,46 @@ under `thylacine/`.
   (`WKPageSetPageContextMenuClient`), and shows nothing when the client has none of that. A page's process that sends a menu
   without the hit test's result fails a `MESSAGE_CHECK`; the code behind it takes the result for given.
 - *Processes.* `ProcessLauncher::launchProcess` spawns through `posix_spawn`, with the child's end of the channel as
-  descriptor 3, `/dev/null` as 0, and 1 and 2 as the client has them (`/dev/null` where it has none). `endChild` waits on a thread
+  descriptor 3 and `/dev/null` as 0. Descriptors 1 and 2 are a pipe: `showWordsOf`, a thread for each child, writes on the browser's
+  own error output what comes through it, line by line behind the child's name and number, each cut to 400 characters of
+  printable ASCII and all of them together to 256 KB. (A child that held the terminal itself could read it.) Without one of the
+  descriptors there is no child. `endChild` waits on a thread
   of its own and kills again every second until the child is gone: until then the number names nobody else, and a process that is not
   confined can hold its end up at a file server until a second kill. A page's process is killed at once. The network's process has
   five seconds after its connection closed, in which it writes what websites stored. A child that
   could not be started leaves the other end with no holder, so the connection closes and WebKit takes its
   usual road for a process that died.
-- *The page's process* is `WebProcessMainThylacine`: `CAP_JIT`, then Skia, then the engine.
+- *The words.* `wordsFor` chooses what of the browser's environment a child is told, and no others: `LANG`, `LC_*`, `TZ` and the number of processors for both,
+  `JSC_*` for a page's process, curl's names of proxies, `WEBKIT_CURL_*` and the stores' path (`WEBKIT_STORE`) for the network's.
+  `ProcessStart::takeWords` makes them the child's environment before anything of the engine runs.
+- *The page's process* is `WebProcessMainThylacine`. It takes its words, waits five seconds at most for the browser's word on compiling, takes
+  `CAP_JIT` or switches the compilers off, then starts Skia and the engine. The browser asks corvus on the work queue
+  "WebKit: clearances" (`sayWhetherToCompile`), over a connection for that one question, because the window must not wait for corvus.
+  Random numbers come from `getentropy` (`RandomDevice`).
+- *Its fonts.* `WebProcessPool::platformInitializeWebProcess` sends the text of the files that the browser's fontconfig reads, the outermost first;
+  `loadFonts` gives them to fontconfig from memory, takes the directory of descriptor 5 as its root (`SYS_CHROOT`, which leaves every refusal
+  of a birth without a root in place) and adds what is in there name by name: fontconfig shortens `/` to an empty name, so a root cannot be a
+  directory of fonts to it. The interval at which it looks for changed files is 0, for it would find none.
+- *The network's process* makes its root before anything is opened (`NetworkProcessStart::enterRoot`): `SYS_CHROOT` to the empty tree that a bake lays at
+  `/webkit/network`, and one `SYS_MOUNT` for each directory it was handed; then it closes them. The launcher opens all of them to walk from
+  (`O_PATH`), for a file server lets nobody walk from a directory that is open for reading. The browser shows `$HOME/lib/webkit` at `/webkit/store` in its own
+  namespace too, so a path under it means the same to both.
+- *Local files.* `LocalFileReader` is the browser's handler for the scheme `file`, put in place for each page by `WebPageProxy::platformInitialize`. A path has to be
+  absolute, without a NUL and in its shortest form, and `checkURLReceivedFromWebProcess` has to say that this page may read there: `WebPageProxy` allows a local
+  page its own directory, and upstream's answer for a page without one, `/`, is off in this port. It reads on the work queue "WebKit: local files",
+  without waiting for a writer (`O_NONBLOCK`) and only what is a regular file. The questions of a page wait in a queue: one file is read at a time, and none
+  while more than 16 MB are sent and not received. The page's process answers `AuxiliaryProcess::HasReceived` behind the content, also while it waits for a
+  file itself (a synchronous request), and for a process that is gone the answer comes from the browser's own side; so what a page asks for lies on the disk
+  until the page can take it. A question that the page takes back is dropped. A file that is not there gives an error and no line in a log, for the name is
+  the page's and a log goes to the user's terminal. `SecurityOrigin::canDisplay` does not compare the volumes of a local
+  page and of what it shows, as in upstream's own sandbox: the page's process has no name for either file. A page shows what it may read there and cannot look
+  into it, for every local file is an origin of its own.
+- *Files and the network's process.* `NetworkConnectionToWebProcess::namesOnlyAllowedFiles` looks at the address of a request and at every file in its
+  body: a `file:` address is never allowed, a file only when the browser passed it with the connection (`pathsForNetworkProcess`: what the user chose).
+  `NetworkResourceLoader::startNetworkLoad` lets a load fail; a ping, a download and a load that becomes one are a `MESSAGE_CHECK`, which ends the process.
+  Upstream asks its list for Blobs alone and leaves the rest to a sandbox; and its list never matches an allowed directory, for it keeps "/a/b/" and climbs over "/a/b".
+- *On a Linux host* the two make their roots by themselves (`LinuxStandIns.cpp`: a user namespace, for a page's process an empty directory, for the network's
+  a mount namespace with an empty tree and binds), so the tests see what is still opened by name.
 - *Form controls and scrollbars* are Adwaita's, which WebKit draws itself. The corner between two scrollbars is painted only where
   there is one (upstream painted its border into the first point of every page with one scrollbar).
 - *Files.* Certificates come from `/etc/ssl/certs/ca-certificates.crt`, website data goes under `$HOME/lib/webkit` and,
@@ -857,10 +904,17 @@ gain needs a longer benchmark.
   monitor is stopped before its descriptor closes, that no wake is lost between the
   loop's lock and `poll`, and that a claimed end is made not to wait by the side that
   claimed it.
+- The birth of the two children (patch 0013): what else they hold than `ProcessStart.h` says (`mycelium-probe` in the engine's place lists it), and what the network's process reaches from the root it made;
+  that nothing a child sends or writes reaches a terminal unfiltered; that no request of a page's process names a file without
+  `namesOnlyAllowedFiles` being asked (a new message that carries a `ResourceRequest`, a path or a form's body is one more place); that the grant is asked for
+  the number of a child that was not yet waited for; that a browser without corvus, without fonts or without descriptors still starts or says why;
+  that no path from a page's process makes `LocalFileReader` open what is not at or below the page's own directory, or something that is no regular file, and that its queue
+  goes on after a stopped question, a closed page and a dead process; that the
+  browser's end never waits without a bound for a child (`endEngine`).
 - The port (patches 0009 to 0012): that no path reaches EGL or GLES with compositing off
   (`WebProcessMainThylacine` sets `ProcessCapabilities::canUseAcceleratedBuffers` to false, for its value is true until somebody
   says otherwise; `sharedDisplay()` asserts, `sharedDisplayIfExists()` answers null); that a child is
-  waited for exactly once and never signalled after that, and that none can outlast its kills; that descriptor 3 is the child's only extra descriptor;
+  waited for exactly once and never signalled after that, and that none can outlast its kills; that the child holds no descriptor that the launcher did not name;
   that `CAP_JIT` is held by the page's process alone; what `WKPagePaint` writes when sizes disagree.
 - Writer-address residue beyond the scrubbed struct and array (compiler
   temporaries, the kernel's out-struct copy) and a `CAP_JIT` that is never
@@ -880,8 +934,10 @@ B-2e2's kernel sync. B-2e3 also fixed the `ref.cast` that dropped its null
 check with no fault handler and the exit stubs that crashed on a full pool
 (both OPEN-BUGS 2026-10-13).
 
-B-5 leaves for the confined processes of B-6: the page's process keeps the connection to corvus over which it got `CAP_JIT`
-(`thyla_acquire_cap_jit` leaves it open), and it can open whatever its user can. `WebPasteboardProxyThylacine` answers any
+A file that a page sends must be named where the network's process has a name for it, so a file dialog has to copy the chosen file under the stores first (B-6e);
+`File.lastModified` is unknown to a page's process; and a local file that the engine cannot show must not become a download, which the network's process would answer with
+that page's end. One slow file server holds up all local pages, for one thread reads them. Pages see the
+fonts of `/lib/font` alone, not those in a user's own directory. `WebPasteboardProxyThylacine` answers any
 page's process that asks, so one that was taken over reads what the user copied in another page: a read has to follow a paste of the user's.
 
 Nothing tells the engine that memory runs short. The port takes WTF's generic files, so `memoryFootprint()` is 0 and
@@ -889,8 +945,9 @@ Nothing tells the engine that memory runs short. The port takes WTF's generic fi
 process grows until the kernel refuses it a page (I-32) and ends by itself: contained, but with nothing given back first.
 A cure needs the process's own page count.
 
-A process that is killed leaves its temporary Blob files in `/tmp` (`WebKit-*`, mode 0700), which is memory: nothing takes them away
-before the next boot. The lock covers `$HOME/lib/webkit` alone: a client that names directories of its own has to keep a second browser out of them.
+A browser that is killed leaves its temporary directory. Beside a store that is `tmp` in it, and the next browser that holds the store empties it. A browser
+that keeps nothing has `/tmp/WebKit-XXXXXX` (mode 0700, on the disk) and holds the lock `lock` in it; the next one that keeps nothing deletes every such directory
+of its user whose lock can be had (`clearAwayWhatWasLeft`), the lock file last (`clearAway`), so that a deletion that is cut short is taken up again. Until then it lies there, with what a private session wrote. The lock of the store covers `$HOME/lib/webkit` alone: a client that names directories of its own has to keep a second browser out of them.
 
 ## Caveats
 

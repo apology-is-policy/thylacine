@@ -306,6 +306,23 @@ static struct cons_input g_cons = {
 };
 static struct Rendez g_cons_data_rendez = RENDEZ_INIT;   // a reader parks here
 static struct Rendez g_cons_mgr_rendez  = RENDEZ_INIT;   // console_mgr parks here
+static struct Rendez g_cons_held_rendez = RENDEZ_INIT;   // cons_held_main parks here
+
+// The log lines an open episode keeps back (operator vote 235; the EPISODE block below).
+// A ring under g_cons.lock, the lock the episode's flag flips under: "is one open" and
+// "keep this" are one hold. `count` is read locklessly by the sleep conds and the
+// writers' gate. The largest SYS_PUTS is half of it.
+#define CONS_HELD_SIZE  8192u   // power of two (mask-indexed)
+static struct {
+    u8  buf[CONS_HELD_SIZE];
+    u32 head;                    // the oldest byte
+    u32 count;
+} g_cons_held;
+_Static_assert((CONS_HELD_SIZE & (CONS_HELD_SIZE - 1u)) == 0u, "the held ring is mask-indexed");
+static inline u32 cons_held_load(void) { return __atomic_load_n(&g_cons_held.count, __ATOMIC_RELAXED); }
+#ifdef KERNEL_TESTS
+static bool g_cons_held_hold;    // a test lets nobody write them
+#endif
 
 // =============================================================================
 // G-4: the console-renderer DRAIN (the Aurora backend's output half).
@@ -1014,7 +1031,7 @@ u64 cons_test_tx_room_wait_ns(void)   { return CONS_TX_ROOM_WAIT_NS; }
 // UART RX IRQ could fire cons_rx_input -> cons_emit on another CPU (the LS-CI
 // interactive harness in particular). At v1.0 capture is strictly UP test-time,
 // so this cannot arise; the guard is the discipline, not a lock.
-static u8   g_cons_echo_cap[128];
+static u8   g_cons_echo_cap[1024];
 static u32  g_cons_echo_cap_len;
 static bool g_cons_echo_capture;
 
@@ -1174,7 +1191,7 @@ static u32 cons_emit_bulk_wait(const u8 *b, u32 n, bool loud, bool aside, bool *
 // waking outside them -- legal from IRQ context and under any lock ordered
 // above those. A line the ring cannot take is dropped WHOLE (dropped += len).
 // Deliberately does NOT consult g_cons_echo_capture (unlike the emits): that
-// 128-byte buffer exists so a test can assert EXACTLY what was ECHOED, and a
+// buffer exists so a test can assert EXACTLY what was ECHOED, and a
 // kernel diagnostic landing in it would corrupt the assertions it exists for.
 // Pre-arm (early boot) the push falls through to the direct bounded path, so
 // output before cons_tx_arm() stays byte-identical.
@@ -1182,11 +1199,13 @@ _Static_assert(CONS_DIAG_LINE_MAX <= CONS_TX_RING_SIZE,
                "an all-or-nothing unit larger than the ring would be dropped forever");
 
 static void cons_diag_line_putc(struct cons_diag_line *l, u8 b) {
-    if (l->len < CONS_DIAG_LINE_MAX - 2u) l->buf[l->len++] = b;   // keep room for "\r\n"
+    if (l->len + 2u < l->cap) l->buf[l->len++] = b;   // keep room for "\r\n"
     else l->truncated = true;
 }
 
-void cons_diag_line_init(struct cons_diag_line *l) {
+void cons_diag_line_init(struct cons_diag_line *l, u8 *buf, u32 cap) {
+    l->buf = buf;
+    l->cap = cap < CONS_DIAG_LINE_MAX ? cap : CONS_DIAG_LINE_MAX;
     l->len = 0u;
     l->truncated = false;
 }
@@ -1718,8 +1737,9 @@ static void cons_service_deferred(void) {
     // line: a mode-flush drop that printed only line=0 ring=0 would spend the
     // one-shot latch without naming what fired it (the ccb597b8 round, F3).
     if (do_drop_report) {
+        u8 bytes[CONS_DIAG_LINE_MAX];
         struct cons_diag_line l;
-        cons_diag_line_init(&l);
+        cons_diag_line_init(&l, bytes, sizeof(bytes));
         cons_diag_line_puts(&l, "cons: INPUT DROP (#95) line=");
         cons_diag_line_putdec(&l, d_line);
         cons_diag_line_puts(&l, " ring=");
@@ -1793,7 +1813,9 @@ void cons_test_reset(void) {
     // IM-1: the episode back to the boot state (unarmed, closed). A test's
     // leaked open episode has readers/writers parked -- woken below, after
     // the unlock (the wakes nest a wakeup per waiter; kept out of the hold).
-    bool was_active = cons_episode_active_load();
+    bool was_active = cons_episode_active_load() || cons_held_load() != 0u;
+    g_cons_held.head = 0u;
+    __atomic_store_n(&g_cons_held.count, 0u, __ATOMIC_RELAXED);
     cons_episode_armed_store(false);
     cons_episode_active_store(false);
     g_cons.episode_saved_termios = 0u;
@@ -1976,13 +1998,14 @@ u32 cons_test_echo_captured(u8 *out, u32 max) {
 // failing assert inside such a window skips the release. The consequences are
 // not "one red test":
 //
-//   ECHO_CAPTURE  cons_emit / cons_emit_wait divert into a 128-byte buffer and
+//   ECHO_CAPTURE  cons_emit / cons_emit_wait divert into a small buffer and
 //                 RETURN, so every later /dev/cons write is swallowed -- the
 //                 login prompt, the shell, the LS-CI transcript. SILENT: kernel
 //                 diagnostics take cons_diag_byte, which ignores capture, so the
 //                 suite keeps reporting PASS over a dead userspace console.
 //   TX_ROLE       cons_tx_role_acquire parks contenders UNTIMED, so every later
 //                 console writer parks forever: the boot hangs.
+//   HELD_HOLD     nobody writes the kept log lines, and every writer waits behind them.
 //   MGR_HOLD      console_mgr stops servicing deferred work; poll wakes strand.
 //   READER_BUSY   the single-reader guard refuses every later devcons_read.
 //
@@ -2006,6 +2029,10 @@ u32 cons_test_release_owned_state(void) {
     if (cons_test_tx_role_held()) {
         owned |= CONS_TEST_OWNED_TX_ROLE;
         cons_test_tx_role_drop();
+    }
+    if (__atomic_load_n(&g_cons_held_hold, __ATOMIC_ACQUIRE)) {
+        owned |= CONS_TEST_OWNED_HELD_HOLD;
+        cons_test_held_hold(false);
     }
     if (__atomic_load_n(&g_cons_mgr_hold, __ATOMIC_ACQUIRE)) {
         owned |= CONS_TEST_OWNED_MGR_HOLD;
@@ -2089,6 +2116,14 @@ static int devcons_close(struct Spoor *c) {
 //           short at the next boundary. Kernel writers (cons_kernel_writer_-
 //           begin, cons_diag_line_*) are untouched -- diagnostics and the
 //           Halls still print.
+//   LOG     a non-attached SYS_PUTS does not wait: its bytes are kept, whole or
+//           not at all (operator vote 235), and written after END, in the order
+//           they came, before anything a frozen writer still has to say. A service
+//           that says a line is thus not stopped by a person who reads a panel.
+//           What does not fit waits as a write does, and so does the line of the
+//           Proc that carries a shutdown through: it is spoken to that person.
+//           A log write the BEGIN cut goes on by the same rule, so no line is
+//           ever left half said.
 //   POLL    a non-attached poller sees no readiness: neither POLLIN (the
 //           count of key bytes is a side channel on the secret) nor POLLOUT
 //           (a write would freeze). Its hook stays registered; END's hook
@@ -2145,8 +2180,9 @@ static bool cons_caller_frozen(void) {
 
 // The window between a lockless episode check and the locked apply it
 // guards. A test runs a function there -- an episode opening inside the
-// window -- to prove the apply asks again under g_cons.lock. Compiled out of
-// production: no indirect-call slot on a path every renderer drives.
+// window -- to prove the apply asks again under g_cons.lock. Between two chunks
+// of a write as well, where an episode may cut it. Compiled out of production: no
+// indirect-call slot on a path every renderer drives.
 #ifdef KERNEL_TESTS
 static void (*g_cons_test_window)(void);
 
@@ -2162,12 +2198,126 @@ static inline void cons_test_window(void) {
 static inline void cons_test_window(void) {}
 #endif
 
+// A writer waits for the kept log lines as well: nothing it writes overtakes them.
+static bool cons_writer_frozen(void) {
+    if (!cons_episode_active_load() && cons_held_load() == 0u) return false;
+    struct Thread *t = current_thread();
+    return t && t->proc && !proc_is_console_attached(t->proc);
+}
+
+// Keep a log line until the open episode ENDs. False when none is open or the ring has
+// no room for all of it: the caller waits.
+static bool cons_held_put(const u8 *b, long n) {
+    irq_state_t s = spin_lock_irqsave(&g_cons.lock);
+    const u32 count = g_cons_held.count;
+    const bool fits = cons_episode_active_load() && n <= (long)(CONS_HELD_SIZE - count);
+    if (fits) {
+        for (u32 i = 0; i < (u32)n; i++)
+            g_cons_held.buf[(g_cons_held.head + count + i) & (CONS_HELD_SIZE - 1u)] = b[i];
+        __atomic_store_n(&g_cons_held.count, count + (u32)n, __ATOMIC_RELAXED);
+    }
+    spin_unlock_irqrestore(&g_cons.lock, s);
+    return fits;
+}
+
+// Cook the next chunk of the kept lines into `stage`, cut after its last line as a
+// writer's is. Returns the bytes it stands for: 0 while an episode is open, or when
+// nothing is kept.
+static u32 cons_held_stage(u32 tio, u8 *stage, u32 cap, u32 *out_len) {
+    u32 used = 0u, len = 0u, line_used = 0u, line_len = 0u;
+    irq_state_t s = spin_lock_irqsave(&g_cons.lock);
+    const u32 count = cons_episode_active_load() ? 0u : g_cons_held.count;
+    while (used < count) {
+        const u8   c    = g_cons_held.buf[(g_cons_held.head + used) & (CONS_HELD_SIZE - 1u)];
+        const bool crlf = c == (u8)'\n' && (tio & CONS_ONLCR);
+        if (len + (crlf ? 2u : 1u) > cap) break;
+        if (crlf) stage[len++] = (u8)'\r';
+        stage[len++] = c;
+        used++;
+        if (c == (u8)'\n') {
+            line_used = used;
+            line_len  = len;
+        }
+    }
+    spin_unlock_irqrestore(&g_cons.lock, s);
+    if (used < count && line_used > 0u) {
+        used = line_used;
+        len  = line_len;
+    }
+    *out_len = len;
+    return used;
+}
+
+static void cons_held_drop(u32 n) {
+    irq_state_t s = spin_lock_irqsave(&g_cons.lock);
+    if (n > g_cons_held.count) n = g_cons_held.count;
+    g_cons_held.head = (g_cons_held.head + n) & (CONS_HELD_SIZE - 1u);
+    __atomic_store_n(&g_cons_held.count, g_cons_held.count - n, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(&g_cons.lock, s);
+}
+
+// Write what is kept, and let the writers behind it go. An episode that opens meanwhile
+// ends this at the next chunk, as it ends any writer's turn; the rest stays kept. A line
+// that nobody takes from costs what it costs a writer: the rest is dropped (#67), or each
+// chunk would hold up the console for the deadline again.
+static void cons_held_write(void) {
+    u8   stage[CONS_TX_STAGE];
+    u32  used, len;
+    bool intr = false;
+    if (cons_tx_role_acquire(false) != 0) return;
+    for (;;) {
+        const bool loud = cons_log_serial_load();
+        used = cons_held_stage(loud ? CONS_ONLCR : cons_termios_load(), stage, CONS_TX_STAGE, &len);
+        if (used == 0u) break;
+        const u32 acc = cons_emit_bulk_wait(stage, len, loud, loud, &intr);
+        cons_held_drop(acc == len ? used : CONS_HELD_SIZE);
+        cons_test_window();
+    }
+    cons_tx_kick();
+    cons_tx_role_release();
+    if (cons_held_load() == 0u) proc_wake_or_owe(&g_cons.episode_waiters_owed);
+}
+
+#ifdef KERNEL_TESTS
+u32 cons_test_held(void) { return cons_held_load(); }
+
+void cons_test_held_hold(bool on) {
+    __atomic_store_n(&g_cons_held_hold, on, __ATOMIC_RELEASE);
+    if (!on) wakeup(&g_cons_held_rendez);
+}
+#endif
+
+static int cons_held_due(void *arg) {
+    (void)arg;
+#ifdef KERNEL_TESTS
+    if (__atomic_load_n(&g_cons_held_hold, __ATOMIC_ACQUIRE)) return 0;
+#endif
+    return cons_held_load() != 0u && !cons_episode_active_load();
+}
+
+// The kthread that writes the kept lines. Not the END: that runs under g_proc_table_lock,
+// or in a trusted Proc that is dying and whose waits end at once. Not console_mgr either: it
+// serves the SAK, which must not wait for a slow serial line.
+void cons_held_main(void) {
+    for (;;) {
+        (void)tsleep(&g_cons_held_rendez, cons_held_due, NULL, 0);
+        cons_held_write();
+    }
+}
+
 static int cons_episode_over(void *arg) {
     (void)arg;
     return !cons_episode_active_load();
 }
 
-// Park until the open episode ENDs. Returns 0 (ended, or none open),
+static int cons_writer_clear(void *arg) {
+    (void)arg;
+    return !cons_episode_active_load() && cons_held_load() == 0u;
+}
+
+// Park until `over` holds: a reader's cons_episode_over (the open episode ENDed), a
+// writer's cons_writer_clear (and the kept lines are out). Both flags change under
+// g_cons.lock and are woken for after it. Returns 0 (it holds, or held already),
 // TSLEEP_INTR (#811 death-interrupt; the caller unwinds) or TSLEEP_NOTEINTR (a
 // caught note, ARCH 8.8.3: the caller returns EINTR). Every caller is a read or
 // write of the console on signal(7)'s list, so the park opts in. The #354
@@ -2177,14 +2327,14 @@ static int cons_episode_over(void *arg) {
 // the registered hook (I-9); the stack Rendez/hook are unregistered before
 // this frame pops (poll.tla NoStaleHook). Untimed (deadline 0): no kernel
 // timeout, see above.
-static int cons_episode_park(void) {
+static int cons_episode_park(int (*over)(void *)) {
     struct Rendez      pr;
     struct poll_waiter pw;
     rendez_init(&pr);
     poll_waiter_init(&pw, &pr);
 
     irq_state_t s = spin_lock_irqsave(&g_cons.lock);
-    if (!cons_episode_active_load()) {
+    if (over(NULL)) {
         spin_unlock_irqrestore(&g_cons.lock, s);
         return 0;
     }
@@ -2192,7 +2342,7 @@ static int cons_episode_park(void) {
     g_cons.episode_parked++;
     spin_unlock_irqrestore(&g_cons.lock, s);
 
-    int ts = tsleep_noteintr(&pr, cons_episode_over, NULL, 0);
+    int ts = tsleep_noteintr(&pr, over, NULL, 0);
     poll_waiter_list_unregister(&pw);
 
     s = spin_lock_irqsave(&g_cons.lock);
@@ -2203,7 +2353,8 @@ static int cons_episode_park(void) {
 
 // Wake everything an episode transition may have parked: the frozen readers
 // and writers, the reader parked on data (a non-attached one vacates at
-// BEGIN, an attached one re-evaluates at END), the reader-slot waiters, and
+// BEGIN, an attached one re-evaluates at END), the kthread that writes the
+// kept log lines, the reader-slot waiters, and
 // the pollers (readiness changes for the non-attached at both transitions).
 // The caller released g_cons.lock; a wake with no waiter is a no-op. Every
 // transition but the test reset runs under g_proc_table_lock (proc.c), and
@@ -2215,6 +2366,7 @@ static int cons_episode_park(void) {
 static void cons_episode_wake_all(void) {
     proc_wake_or_owe(&g_cons.episode_waiters_owed);
     wakeup(&g_cons_data_rendez);
+    wakeup(&g_cons_held_rendez);
     proc_wake_or_owe(&g_cons.reader_waiters_owed);
     proc_wake_or_owe(&g_cons.poll_list_owed);
     proc_wake_or_owe(&g_cons.episode_poll_owed);
@@ -2231,8 +2383,9 @@ struct poll_waiter_list *cons_test_episode_waiters(void) {
 #endif
 
 static void cons_episode_diag(const char *what) {
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "cons: trusted episode ");
     cons_diag_line_puts(&l, what);
     cons_diag_line_puts(&l, "\n");
@@ -2400,7 +2553,7 @@ long cons_input_read(void *buf, long n) {
 
     for (;;) {
         if (cons_caller_frozen()) {
-            int pk = cons_episode_park();
+            int pk = cons_episode_park(cons_episode_over);
             if (pk == TSLEEP_INTR) return 0;
             if (pk == TSLEEP_NOTEINTR) {
                 reader->cons_frozen_unwound = true;
@@ -2451,7 +2604,7 @@ long cons_input_read(void *buf, long n) {
             cons_reader_busy_store(false);
             spin_unlock_irqrestore(&g_cons.lock, s);
             poll_waiter_list_wake(&g_cons.reader_waiters);
-            int pk = cons_episode_park();
+            int pk = cons_episode_park(cons_episode_over);
             if (pk == TSLEEP_INTR) return got;
             if (pk == TSLEEP_NOTEINTR) {                  // vacated before a byte
                 reader->cons_frozen_unwound = true;
@@ -2539,11 +2692,8 @@ static long cons_stage_chunk(const u8 *in, long avail, u32 tio,
     return i;
 }
 
-static long cons_write(const void *buf, long n, bool log) {
-    if (!buf) return -1;
-    if (n < 0) return -1;
-    if (n == 0) return 0;
-
+// One turn with the writer role. `*cut`: an episode ended it before the last byte.
+static long cons_write_turn(const u8 *bytes, long n, bool log, bool *cut) {
     // #75 (ARCH §23.5.2): hold the writer role across the WHOLE call so this
     // write's bytes are contiguous with respect to every other console writer.
     // Without it two CPUs interleave at byte granularity and tear multi-byte
@@ -2555,10 +2705,18 @@ static long cons_write(const void *buf, long n, bool log) {
     // episode is open (never holding the role parked -- the attached authority
     // must be able to write), and re-checks after taking it (a BEGIN can land
     // between the park and the acquire). Death: -1, nothing written. A caught
-    // note (ARCH 8.8.3): -T_E_INTR, nothing written.
+    // note (ARCH 8.8.3): -T_E_INTR, nothing written. A log line is kept instead.
+    //
+    // The log is cooked by itself: the modes are those of the screen's program. Whoever
+    // carries a shutdown through speaks to the person in front of the screen, without a
+    // descriptor for it: on the screen, and never kept back.
+    const struct Thread *t = current_thread();
+    const bool keeper = t && t->proc &&
+        (__atomic_load_n(&t->proc->proc_flags, __ATOMIC_RELAXED) & PROC_FLAG_POWER_KEEPER);
     for (;;) {
-        if (cons_caller_frozen()) {
-            int pk = cons_episode_park();
+        if (cons_writer_frozen()) {
+            if (log && !keeper && cons_held_put(bytes, n)) return n;
+            int pk = cons_episode_park(cons_writer_clear);
             if (pk == TSLEEP_INTR)     return -1;
             if (pk == TSLEEP_NOTEINTR) return -(long)T_E_INTR;
             continue;
@@ -2566,7 +2724,7 @@ static long cons_write(const void *buf, long n, bool log) {
         int ra = cons_tx_role_acquire(true);
         if (ra == TSLEEP_NOTEINTR) return -(long)T_E_INTR;
         if (ra != 0) return -1;   // #811 death before we wrote anything
-        if (!cons_caller_frozen()) break;
+        if (!cons_writer_frozen()) break;
         cons_tx_role_release();
     }
 
@@ -2580,15 +2738,9 @@ static long cons_write(const void *buf, long n, bool log) {
     // the last NL so lines stay whole across chunks; a single line longer than
     // the stage still spans two, and a FULL ring takes what fits (progress
     // beats atomicity under congestion; the #67 short-write rule is unchanged).
-    // The log is cooked by itself: the modes are those of the screen's program. Whoever
-    // carries a shutdown through speaks to the person in front of the screen, without a
-    // descriptor for it.
-    const struct Thread *t = current_thread();
     const bool loud = log && cons_log_serial_load();
-    const bool aside = loud && !(t && t->proc &&
-        (__atomic_load_n(&t->proc->proc_flags, __ATOMIC_RELAXED) & PROC_FLAG_POWER_KEEPER));
+    const bool aside = loud && !keeper;
     u32 tio = loud ? CONS_ONLCR : cons_termios_load();
-    const u8 *bytes = (const u8 *)buf;
     u8   stage[CONS_TX_STAGE];
     long i = 0;
     bool intr = false;
@@ -2598,7 +2750,11 @@ static long cons_write(const void *buf, long n, bool log) {
         // #67 shape), and the caller's retry parks. Never before the first
         // chunk: a zero count would read as an error to a caller that saw no
         // freeze, and the post-acquire check above already covered it.
-        if (i > 0 && cons_caller_frozen()) break;
+        if (i > 0) cons_test_window();
+        if (i > 0 && cons_caller_frozen()) {
+            *cut = true;
+            break;
+        }
         u32  len;
         long used = cons_stage_chunk(bytes + i, n - i, tio, stage, CONS_TX_STAGE, &len);
         if (i + used < n && len > 0u) {
@@ -2626,6 +2782,24 @@ static long cons_write(const void *buf, long n, bool log) {
     // tty write answers.
     if (intr && i == 0) return -(long)T_E_INTR;
     return i;   // a short count == the #67 deadline drop, a #811 death unwind or a caught note
+}
+
+// Nobody looks at the count of a log write, so an episode that cuts one is no end of it:
+// the rest is kept, or waits.
+static long cons_write(const void *buf, long n, bool log) {
+    if (!buf) return -1;
+    if (n < 0) return -1;
+    if (n == 0) return 0;
+    const u8 *bytes = (const u8 *)buf;
+    long done = 0;
+    bool cut;
+    do {
+        cut = false;
+        const long w = cons_write_turn(bytes + done, n - done, log, &cut);
+        if (w < 0) return done > 0 ? done : w;
+        done += w;
+    } while (log && cut);
+    return done;
 }
 
 long cons_output_write(const void *buf, long n) { return cons_write(buf, n, false); }

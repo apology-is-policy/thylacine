@@ -101,5 +101,5 @@ if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched
     n=$(grep -c 'part.strict.test ' "$H/lib/webkit/cache/HSTS/hsts.txt"); grep -q '^strict.test ' "$H/lib/webkit/cache/HSTS/hsts.txt" && [ "$n" = 32 ]; say $? "seventy hosts below one name of a site leave the site's own promise alone: $n"
     mkdir "$d/logs"; run logs "logs: short" env HOME="$d/logs" "$b" --keep "https://strict.test:8732/logs?secure" "$d/logs.png" 320 240 60
 fi
-(cd "$d/home" && find . -type f | head -n 40 | xargs ls -la | cut -c1-160) > "$d/files.txt"
+(cd "$d/home" && find . -type f | head -n 40 | tr '\n' '\0' | xargs -0 ls -la | cut -c1-160) > "$d/files.txt"
 exit $((red > 0))

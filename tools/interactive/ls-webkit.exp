@@ -11,6 +11,8 @@
 #   reach     tests/reach.html: what goes to the GPU elsewhere (3D transforms, filters, animations, large canvases, WebGL) is painted by
 #             the CPU or refused, and the page says in its title that nothing went wrong; then the same with everything moving
 #   compiled  the page's process runs a loop several times as fast as with its compilers off (JSC_useJIT=0): it holds CAP_JIT
+#   born      /bin/mycelium-probe in the engine's place, started by the engine's launcher: what a page's and the network's process can
+#             reach. The same program from the shell is the control: it has to reach all that they are refused
 #   blank     a page with nothing on it, judged by the same rules: the judge has to refuse it
 #   missing   a file that is not there: the program says so and ends with 1
 #   after     none of the engine's processes is left
@@ -168,6 +170,28 @@ set compiled [loop compiled "" $sum]
 set plain [loop interpreted "env JSC_useJIT=0 " $sum]
 if {$plain < 2 * $compiled} { lc_fail "with its compilers off the page's loop took $plain ms, and $compiled ms with them: they do not run" }
 lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
+
+# What the engine's processes can name and do, asked from inside: a refused attempt is the only witness.
+leg asks "/bin/mycelium-probe asks" 0 "an ordinary program reaches all that is there" "" "mycelium-probe: plain PASS"
+lc_send "/webkit/pagepaint --program /bin/mycelium-probe file:///webkit/tests/page.html none.png 320 240 15; echo born-\$status | tr a-z A-Z"
+set timeout $lc_cmd_timeout
+array unset born
+expect {
+    -re {mycelium-probe: ([a-z]+): ([^\r\n]*) WRONG[\r\n]} { lc_fail "a process of the engine ($expect_out(1,string)): $expect_out(2,string)" }
+    -re {WebKit(Web|Network)Process [0-9]+: mycelium-probe: (page|network) (PASS|FAIL)[\r\n]} {
+        set born($expect_out(1,string)) "$expect_out(2,string) $expect_out(3,string)"
+        exp_continue
+    }
+    -re {BORN- [0-9]+\r} {}
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction: a program in the engine's place" }
+    timeout           { lc_fail "timeout: a program in the engine's place" }
+    eof               { lc_fail "unexpected EOF: a program in the engine's place" }
+}
+foreach {who want} {Web {page PASS} Network {network PASS}} {
+    if {![info exists born($who)]} { lc_fail "the engine's $who process did not say what it can reach" }
+    if {$born($who) ne $want} { lc_fail "the engine's $who process says $born($who), not $want" }
+}
+lc_pass "a page's process can name nothing but the fonts, and takes the grant to compile that the browser had made out to it"
 
 # Over HTTP and from the disk. What the first load leaves in every store (a cookie, local storage, a database, a script's cache) the second one,
 # another program with processes of its own, has to find: under HOME, and not where the program was started.

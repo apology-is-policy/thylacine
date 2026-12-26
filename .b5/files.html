@@ -3,7 +3,8 @@
 <title>asking...</title>
 <p>Which files a local page can read: what lies beside and below it, and no other of its user's.</p>
 <script>
-const places = { beside: "files-beside.js", below: "files-below/there.js", outside: new URLSearchParams(location.search).get("outside"), up: "../files-up.js" };
+const asked = new URLSearchParams(location.search); // outside: that file's address; after: milliseconds to wait first
+const places = { beside: "files-beside.js", below: "files-below/there.js", outside: asked.get("outside"), up: "../files-up.js" };
 const answers = { };
 function ask(name, place) {
     return new Promise((resolve) => {
@@ -14,5 +15,8 @@ function ask(name, place) {
         document.head.append(script);
     });
 }
-Promise.all(Object.entries(places).map(([name, place]) => ask(name, place))).then(() => { document.title = JSON.stringify(answers, Object.keys(places)); });
+setTimeout(async () => {
+    await Promise.all(Object.entries(places).map(([name, place]) => ask(name, place)));
+    document.title = JSON.stringify(answers, Object.keys(places));
+}, Number(asked.get("after")));
 </script>
