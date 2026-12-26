@@ -19,7 +19,7 @@ name in a finished ramfs to be `in`: macrunner/pack-guest.py asks that once more
 What is `in` has to be there for people, too: a tool that a build did not find must not leave out what they are told
 that they have. ramfs and archive see all of theirs at once; pool notes what it lets through, and met asks at the end.
 --self-test also wants a line for each program that tools/build.sh names, before a build stages any, and a disk for each
-name of the pool (disk_of there): the system's, for all that people get but what the running system writes itself.
+name of the pool (disk_of there): the system's, for all that people get, since their pool is made with nothing in it.
 
 Exit 0: as the list has it. 3: something is `out`, or anybody may write to it. 4: something has no line. 5: something
 that is `in` is not there. Another: it could not be looked at."""
@@ -95,14 +95,12 @@ def programs(text):
     return sorted(names)
 
 
-# What is `in` and on the person's own disk, since the system writes it while it runs.
-WRITTEN = {"/lib/aurora/config", "/var/lib/corvus/unfounded"}
 # What is on both disks: each says of itself which build made it. A copy of anything else hides the newer one.
 BOTH = {"/thylacine-version"}
 
 
 def misplaced(rules, text):
-    """What tools/build.sh's disk_of has no disk for, or puts on the person's disk though the system brings it."""
+    """What tools/build.sh's disk_of has no disk for, or puts on the person's disk though people are to have it."""
     body = re.search(r"^disk_of\(\) \{\n.*?^\}\n", text, re.M | re.S)
     if not body:
         raise ValueError("tools/build.sh has no disk_of that this can read")
@@ -114,7 +112,7 @@ def misplaced(rules, text):
     if len(disks) != len(names):
         raise ValueError(f"disk_of was asked for {len(names)} names and answered {len(disks)}")
     return [f"{n}: {d or 'no disk'}" for n, d in zip(names, disks)
-            if d not in ("system", "pool", "system pool") or (rules[n] and d == "pool") != (n in WRITTEN) or (d == "system pool") != (n in BOTH)]
+            if d not in ("system", "pool", "system pool") or rules[n] and d == "pool" or (d == "system pool") != (n in BOTH)]
 
 
 def staged(top):
@@ -296,7 +294,7 @@ def self_test():
         except OSError:
             pass
     here = 'disk_of() {\n    case "$1" in /both|/thylacine-version) echo "system pool" ;; /sys*) echo system ;; /own*|/lib/aurora/config) echo pool ;; *) return 1 ;; esac\n}\n'
-    for text, wrong in (("in /both", ["/both: system pool"]), ("in /thylacine-version", []), ("in /sys/a/", []), ("in /lib/aurora/config", []), ("in /sys\nout /own/x*", []),
+    for text, wrong in (("in /both", ["/both: system pool"]), ("in /thylacine-version", []), ("in /sys/a/", []), ("in /lib/aurora/config", ["/lib/aurora/config: pool"]), ("in /sys\nout /lib/aurora/config", []), ("in /sys\nout /own/x*", []),
                         ("in /own/a", ["/own/a: pool"]), ("in /sys\nout /new/", ["/new/: no disk"]), ("in /new", ["/new: no disk"])):
         if misplaced(read_list(text), here) != wrong:
             bad.append(f"the disks of {text!r}: {misplaced(read_list(text), here)}, and not {wrong}")

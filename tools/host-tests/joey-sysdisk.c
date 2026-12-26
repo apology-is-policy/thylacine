@@ -1,5 +1,7 @@
 /* What joey makes of the pool's and the system's trees before it mounts anything (docs/SYSTEM-DISK-DESIGN.md 5): the
- * functions of usr/joey/joey.c over two trees in memory. Each case has the mounts and the lines that are to come. */
+ * functions of usr/joey/joey.c over two trees in memory. Each case has the mounts and the lines that are to come. A new
+ * pool is filled (7.2), and its filling is cut and refused at every step that changes something. */
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -8,6 +10,8 @@
 
 #define T_WALK_OPEN_FROM_ROOT (-1L)
 #define T_OREAD    0u
+#define T_OWRITE   1u
+#define T_OTRUNC   0x10u
 #define T_OPATH    0x80u
 #define T_ONOFOLLOW 0x20u
 #define T_MREPL    1
@@ -21,9 +25,14 @@ struct t_stat { unsigned char qid_type; };
 enum { MAXPATH = 512, ENTRIES = 400, HANDLES = 256 };
 struct tree { char at[ENTRIES][MAXPATH]; int n; int full; };
 static struct tree sys, pool, initrd;
-static struct { struct tree *t; char path[MAXPATH]; int used, next, file, off; } handle[HANDLES];
+static struct { struct tree *t; char path[MAXPATH]; int used, next, file, off, held; } handle[HANDLES];
 static char said[1 << 16];
 static int bad;
+/* The steps that change the pool or save it, counted from 1: the power goes before the step `cut_at`, and the step `refuse_at`
+ * is refused. `saved`: the pool was whole when it was saved. */
+static int step, cut_at, refuse_at, saved;
+static jmp_buf power;
+static int refused(void) { if (++step == cut_at) longjmp(power, 1); return step == refuse_at; }
 
 static void say(const char *f, ...) {
     va_list v; va_start(v, f);
@@ -64,10 +73,15 @@ static long t_open(long at, const char *name, size_t len, unsigned flags) {
     int i = find(handle[at].t, path, &kind);
     if (i == -1) return -2;
     if (marked(handle[at].t, path, '#')) return -5;
+    if (flags & T_OTRUNC) { if (refused()) return -5; handle[at].t->at[i][strlen(path)] = 0; }
     /* A link leads to a directory. Not followed it is what the handle is of, and that is no directory. */
     return give(handle[at].t, path, kind == '/' || (kind == '@' && !(flags & T_ONOFOLLOW)) ? -1 : i);
 }
-static int t_close(long h) { if (h < 1 || !handle[h].used) { fprintf(stderr, "a handle is closed twice\n"); bad = 1; return -1; } handle[h].used = 0; return 0; }
+static int t_close(long h) {
+    if (h < 1 || !handle[h].used) { fprintf(stderr, "a handle is closed twice\n"); bad = 1; return -1; }
+    handle[h].used = 0;
+    return handle[h].held && refused() ? -5 : 0;   /* what was written may be told of only now */
+}
 static int t_fstat(long h, struct t_stat *st) { st->qid_type = handle[h].file < 0 ? 0x80 : 0; return 0; }
 static long t_read(long h, void *buf, size_t cap) {
     const char *text = strchr(handle[h].t->at[handle[h].file], '='); text = text ? text + 1 : "";
@@ -97,13 +111,37 @@ static long t_readdir(long h, void *buf, size_t cap) {
     return (long)n;
 }
 static long t_walk_create(long at, const char *name, size_t len, unsigned flags, unsigned mode) {
-    char path[MAXPATH], kind; (void)flags;
-    if (mode != (T_WALK_CREATE_DMDIR | 0755u) || handle[at].t != &pool) { fprintf(stderr, "made with %x in the wrong tree\n", mode); bad = 1; }
-    snprintf(path, sizeof(path), "%.*s", (int)len, name);
+    char path[MAXPATH], kind; int dir = mode == (T_WALK_CREATE_DMDIR | 0755u);
+    if ((!dir && (mode != 0644u || flags != T_OWRITE)) || handle[at].t != &pool) { fprintf(stderr, "made with %x in the wrong tree\n", mode); bad = 1; }
+    snprintf(path, sizeof(path), "%s%s%.*s", handle[at].path, *handle[at].path ? "/" : "", (int)len, name);
     if (find(&pool, path, &kind) != -1) return -17;
     if (pool.full) return -28;
-    snprintf(pool.at[pool.n++], MAXPATH, "%s/", path);
-    return give(&pool, path, -1);
+    if (refused()) return -5;
+    snprintf(pool.at[pool.n++], MAXPATH, dir ? "%s/" : "%s", path);
+    return give(&pool, path, dir ? -1 : pool.n - 1);
+}
+static long t_write(long h, const void *buf, size_t n) {
+    char *e = pool.at[handle[h].file]; size_t at = strlen(e);
+    if (handle[h].t != &pool) { fprintf(stderr, "written to the wrong tree\n"); bad = 1; return -5; }
+    if (refused()) return -5;
+    if (!strchr(e, '=')) e[at++] = '=';
+    if (n > 10) n = 10;
+    memcpy(e + at, buf, n); e[at + n] = 0; handle[h].held = 1;
+    return (long)n;
+}
+static int t_unlink(long at, const char *name, size_t len, unsigned long flags) {
+    char path[MAXPATH], kind; int i;
+    snprintf(path, sizeof(path), "%.*s", (int)len, name);
+    if (handle[at].t != &pool || flags != 0 || (i = find(&pool, path, &kind)) < 0 || kind != 'f') return -2;
+    if (refused()) return -5;
+    pool.at[i][0] = 0;
+    return 0;
+}
+static int t_fsync(long h, unsigned long data) {
+    char kind; (void)data;
+    if (refused()) return -5;
+    saved = handle[h].t == &pool && find(&pool, "var/lib/corvus", &kind) >= 0 && find(&pool, "being-made", &kind) == -1;
+    return 0;
 }
 static long t_mount(const char *path, size_t len, long src, int flags) {
     if (strlen(path) != len || strcmp(path + 1, handle[src].path) || handle[src].t != &sys) { fprintf(stderr, "%s: not from its place\n", path); bad = 1; }
@@ -125,8 +163,8 @@ static void fill(struct tree *t, const char *list) {
 #define SYS "thylacine-version=one lib/ lib/halcyon/ lib/halcyon/profile lib/halcyon/themes/ lib/halcyon/themes/a lib/ndb/ lib/ndb/local manual/ manual/1 etc/ etc/ssl/ etc/ssl/ca "
 #define POOL "thylacine-version=mine lib/ lib/aurora/ lib/aurora/config etc/ var/ var/lib/ "
 #define SEEN "joey: the system's disk is in the tree: "
-static void run(const char *name, const char *s, const char *p, int want_rc, const char *want) {
-    fill(&sys, s); fill(&pool, p); memset(&g_sysdisk, 0, sizeof(g_sysdisk)); said[0] = 0;
+static void started(const char *name, int want_rc, const char *want) {
+    memset(&g_sysdisk, 0, sizeof(g_sysdisk)); said[0] = 0; step = saved = 0;
     fill(&initrd, "version=one"); memset(handle, 0, sizeof(handle));
     long a = give(&sys, "", -1), b = give(&pool, "", -1);
     int rc = sysdisk_look(a, b); if (rc == 0) rc = sysdisk_bind(a);
@@ -134,6 +172,16 @@ static void run(const char *name, const char *s, const char *p, int want_rc, con
     if (rc != want_rc || strcmp(said, want) || open != 2) {
         bad = 1; fprintf(stderr, "FAIL %s: %d, %d handles, and not what was meant:\n%s---- meant:\n%s", name, rc, open, said, want);
     }
+}
+static void run(const char *name, const char *s, const char *p, int want_rc, const char *want) {
+    fill(&sys, s); fill(&pool, p); started(name, want_rc, want);
+}
+static int by_name(const void *a, const void *b) { return strcmp(a, b); }
+static void holds(const char *name, const char *want) {   /* what the pool has, by name */
+    static struct tree t; static char has[1 << 12]; size_t at = 0;
+    t = pool; qsort(t.at, (size_t)t.n, sizeof(t.at[0]), by_name); has[0] = 0;
+    for (int i = 0; i < t.n; i++) if (t.at[i][0]) at += (size_t)snprintf(has + at, sizeof(has) - at, "%s\n", t.at[i]);
+    if (strcmp(has, want)) { bad = 1; fprintf(stderr, "FAIL %s: the pool has\n%s---- meant:\n%s", name, has, want); }
 }
 static char *many(const char *f, int n, const char *front) {
     static char out[2][1 << 15]; static int which; char *o = out[which ^= 1]; size_t at = (size_t)snprintf(o, 1 << 15, "%s", front);
@@ -143,6 +191,59 @@ static char *many(const char *f, int n, const char *front) {
 
 int main(void) {
     run("a fresh pool", SYS, POOL, 0, "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n");
+#define MOUNTED "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n"
+#define READY(was) "joey: the pool was " was " and has now what a first start needs OK\n"
+#define NOBODYS "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/unfounded=This system has no owner yet.\n\n"
+    run("a new pool", SYS, "", 0, READY("empty") MOUNTED);
+    holds("a new pool", NOBODYS);
+    if (!saved) { bad = 1; fprintf(stderr, "FAIL a new pool: it was not saved when it was whole\n"); }
+    /* What the first start does to it before the first mount: the last two steps are the places of /manual and /etc. */
+    int steps = step - 2;
+    if (steps < 12) { bad = 1; fprintf(stderr, "FAIL a new pool: %d steps are too few\n", steps); }
+    started("the second start", 0, MOUNTED);
+    holds("the second start", NOBODYS);
+    for (volatile int i = 1; i <= steps; i++) {
+        static char name[64]; char kind; snprintf(name, sizeof(name), "a cut before step %d", i);
+        fill(&sys, SYS); fill(&pool, "");
+        cut_at = i;
+        if (!setjmp(power)) { started(name, 0, ""); bad = 1; fprintf(stderr, "FAIL %s: there was none\n", name); }
+        cut_at = 0;
+        int left = 0; for (int k = 0; k < pool.n; k++) left += pool.at[k][0] != 0;
+        int marked_new = find(&pool, "being-made", &kind) != -1;
+        started(name, 0, marked_new ? READY("not finished") MOUNTED : left ? MOUNTED : READY("empty") MOUNTED);
+        holds(name, NOBODYS);
+        /* The same step refused: the start ends there and says so, and the next one does it all. */
+        snprintf(name, sizeof(name), "step %d is refused", i);
+        fill(&pool, ""); refuse_at = i;
+        memset(&g_sysdisk, 0, sizeof(g_sysdisk)); said[0] = 0; step = 0; memset(handle, 0, sizeof(handle));
+        long a = give(&sys, "", -1), b = give(&pool, "", -1);
+        int rc = sysdisk_look(a, b), open = 0; refuse_at = 0;
+        for (int k = 1; k < HANDLES; k++) open += handle[k].used;
+        const char *end = strchr(said, '\n');
+        if (rc != -1 || open != 2 || strncmp(said, "joey: the new pool: ", 20) || !end || end[1] || end - said < 7 || strncmp(end - 7, " FAILED", 7)) {
+            bad = 1; fprintf(stderr, "FAIL %s: %d, %d handles, and it says\n%s", name, rc, open, said);
+        }
+        marked_new = find(&pool, "being-made", &kind) != -1;
+        started(name, 0, marked_new ? READY("not finished") MOUNTED : i == 1 ? READY("empty") MOUNTED : MOUNTED);
+        holds(name, NOBODYS);
+    }
+    run("the mark in a pool with an owner", SYS, "being-made thylacine-version=an-older-one-with-a-longer-text var/ var/lib/ var/lib/corvus/ var/lib/corvus/founded", 0, READY("not finished") MOUNTED);
+    holds("the mark in a pool with an owner", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/founded\n");
+#define NEW_ENDS(what) "joey: the new pool: " what " FAILED\n"
+    run("an owner beside the word for none", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/unfounded=before var/lib/corvus/system-wrap", 0, READY("not finished") MOUNTED);
+    holds("an owner beside the word for none", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/system-wrap\nvar/lib/corvus/unfounded=before\n");
+    run("a name that begins like it", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/unfounded.old", 0, READY("not finished") MOUNTED);
+    holds("a name that begins like it", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/unfounded.old\n");
+    run("the mark, and an owner that nobody can see", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/! var/lib/corvus/founded", -1, NEW_ENDS("nobody can say whether the system has an owner"));
+    run("a list of corvus's that breaks off", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/? var/lib/corvus/founded", -1, NEW_ENDS("nobody can say whether the system has an owner"));
+    run("the mark, and a file in a directory's place", SYS, "being-made tmp", -1, NEW_ENDS("it takes no directory tmp"));
+    run("a new pool that takes nothing", SYS, "+", -1, NEW_ENDS("it takes no file being-made"));
+#define UNREAD "joey: the pool cannot be read, so nobody can say whether it is new\n"
+    run("a pool whose top cannot be listed", SYS, "!", 0, UNREAD "whole /lib\nwhole /manual\nwhole /etc\n" SEEN "3 directories whole, 0 behind the pool's own OK\n");
+    run("a pool whose top breaks off", SYS, "?", 0, UNREAD "whole /lib\nwhole /manual\nwhole /etc\n" SEEN "3 directories whole, 0 behind the pool's own OK\n");
+    run("one file is no new pool", SYS, "mine", 0, "whole /lib\nwhole /manual\nwhole /etc\n" SEEN "3 directories whole, 0 behind the pool's own OK\n");
+    run("a new pool and another build's disk", "thylacine-version=two lib/", "", -1, "joey: the system's disk: it is of another build than this kernel's files FAILED\n");
+    holds("a new pool and another build's disk", "");
     run("a file of the owner's", SYS, POOL "lib/halcyon/ lib/halcyon/profile", 0,
         "behind /lib\nbehind /lib/halcyon\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 2 behind the pool's own OK\n");
     run("an empty directory", SYS, POOL "lib/halcyon/", 0,
@@ -176,7 +277,7 @@ int main(void) {
         HIDDEN("the pool's own cannot be read: /lib/ndb") "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n");
     run("one that no name is looked for in", SYS "lib/halcyon/more/ lib/halcyon/more/a ", POOL "lib/halcyon/ lib/halcyon/themes/ lib/halcyon/more/ lib/halcyon/% lib/ndb/ lib/ndb/a", 0,
         BELOW("the pool's own cannot be looked into: /lib/halcyon") "behind /lib\nbehind /lib/halcyon\nbehind /lib/ndb\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 3 behind the pool's own OK\n");
-    run("a pool that no name is looked for in", SYS, POOL "%", 0, HIDDEN("the pool's own cannot be read: /lib") HIDDEN("the pool's own cannot be read: /manual")
+    run("a pool that no name is looked for in", SYS, POOL "%", 0, UNREAD HIDDEN("the pool's own cannot be read: /lib") HIDDEN("the pool's own cannot be read: /manual")
         HIDDEN("the pool's own cannot be read: /etc") SEEN "0 directories whole, 0 behind the pool's own OK\n");
     run("a pool that takes no directory", SYS, "+ lib/ lib/a", 0, HIDDEN("the pool takes no directory /manual") HIDDEN("the pool takes no directory /etc")
         "behind /lib\n" SEEN "0 directories whole, 1 behind the pool's own OK\n");

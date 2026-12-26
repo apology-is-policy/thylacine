@@ -4,10 +4,11 @@ bundle. One without a text is an error, so that a new dependency cannot come in 
 
 usage: licences.py <the app's Cargo.toml> <output directory>, which is made
        licences.py --system <output directory>, which is made
+       licences.py --disk-maker <output directory>, which is made
 
 --system is about the system that the app starts: everything that tools/people-image.list lets into an image for
 people, whose programs are Rust's with their crates, or stand in PARTS below. What is let in there and is neither is
-an error too. The sources of GOFORK, GOPLSFORK, AMBUSHFORK and STRATUM_SRC are those that tools/build.sh takes."""
+an error too. --disk-maker is about the program that makes a person's disk (disk-maker.sh). The sources of GOFORK, GOPLSFORK, AMBUSHFORK and STRATUM_SRC are those that tools/build.sh takes."""
 import importlib.util, json, os, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,7 +26,7 @@ KEPT = {"https://github.com/madsmtm/objc2": "objc2", "https://github.com/knurlin
 # A program in C for Pouch has the C library and the compiler's own in it.
 C = ("musl", "LLVM's libraries")
 PARTS = {
-    "bin/joey": (), "bin/system.key": (), "bin/system-disk.key": (), "bin/system-disk.version": (),
+    "bin/joey": (), "bin/system-disk.key": (), "bin/system-disk.version": (),
     "bin/stratumd": ("Stratum", "BLAKE3", "xxHash", "libsodium", *C),
     "bin/dosbox-x": ("DOSBox-X", "SDL2", "zlib", *C),
     "lib/libc.so": C,
@@ -33,10 +34,11 @@ PARTS = {
     **{f"/goroot/{name}": ("Go",) for name in ("VERSION", "go.env", "bin/go", "bin/gofmt", "lib/", "src/", "pkg/include/")},
     **{f"/goroot/pkg/tool/thylacine_arm64/{tool}": ("Go",) for tool in ("asm", "buildid", "compile", "cover", "link", "pack", "vet")},
     "/etc/ssl/certs/ca-certificates.crt": ("Mozilla's certificates",),
-    "/thylacine-version": (), "/lib/aurora/config": (), "/lib/beacon/verbs": (), "/lib/dosbox-x/dosbox-x.conf": (),
+    "/thylacine-version": (), "/lib/beacon/verbs": (), "/lib/dosbox-x/dosbox-x.conf": (),
     "/lib/halcyon/layouts/default": (), "/lib/halcyon/profile": (), "/lib/halcyon/session": (),
-    "/lib/halcyon/themes/": (), "/lib/ndb/local": (), "/manual/": (), "/deck/": (), "/var/lib/corvus/unfounded": (),
+    "/lib/halcyon/themes/": (), "/lib/ndb/local": (), "/manual/": (), "/deck/": (),
 }
+DISK_MAKER = ("Stratum", "BLAKE3", "xxHash", "libsodium")
 PROJECTS = os.path.join(os.path.expanduser("~"), "projects")
 THIRD = os.path.join(REPO, "third_party")
 # Where each part's sources are; every file there that is a licence's by its name is taken, from what it brings along
@@ -221,12 +223,24 @@ def system(out):
     print(f"licences.py: the system: {len(lines)} parts")
 
 
+def disk_maker(out):
+    os.makedirs(out)
+    for name in DISK_MAKER:
+        part(name, out)
+    with open(os.path.join(out, "What the disk maker is made of.txt"), "w") as f:
+        f.write("The program that makes the disk of your system is Stratum's stratum-mkfs. These are in it, each with its\n"
+                "terms in a directory of its name:\n\n" + "".join(f"{name}\n" for name in DISK_MAKER))
+    print(f"licences.py: the disk maker: {len(DISK_MAKER)} parts")
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     manifest, out = sys.argv[1:]
     if manifest == "--system":
         return system(out)
+    if manifest == "--disk-maker":
+        return disk_maker(out)
     os.makedirs(out)
     shutil.copy(os.path.join(HERE, "..", "LICENSE"), os.path.join(out, "Thylacine.txt"))
     rusts_own(out, os.path.dirname(os.path.abspath(manifest)))

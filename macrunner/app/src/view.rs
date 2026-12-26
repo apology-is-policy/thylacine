@@ -326,6 +326,8 @@ const MAX_POINTER_POINTS: f64 = 256.0;
 pub const TITLE: &str = "Thylacine";
 // While the pointer is captured the window says how to get it back.
 pub const LEAVING_TITLE: &str = "Thylacine \u{2014} shutting down";
+/// Until a version that was just put in asks for a name.
+pub const UPDATED_TITLE: &str = "Thylacine \u{2014} starting its new version";
 const CAPTURED_TITLE: &str = "Thylacine \u{2014} \u{2303}\u{2318}G gives the pointer back";
 
 // The whole guest pixels in a move of `points`, where a guest pixel takes `scale` points of the
