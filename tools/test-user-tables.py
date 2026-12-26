@@ -53,7 +53,7 @@ def cut(s):
 MUTANTS=[
  ('leaf-in-no-line','mmu','    pg->table_lines |= 1ull << (i / TABLE_LINE);\n','    if (i % 9) pg->table_lines |= 1ull << (i / TABLE_LINE);\n','random',"a table's lines are"),
  ('line-kept','mmu','    pg->table_lines &= ~(1ull << (i / TABLE_LINE));\n','','random',"a table's lines are"),
- ('line-dropped-early','mmu','    for (u32 k = 0; k < TABLE_LINE; k++) if (line[k] & PTE_VALID) return;\n','    if (line[i % TABLE_LINE] & PTE_VALID) return;\n','random',"a table's lines are|a leaf is missing|a clear read"),
+ ('line-dropped-early','mmu','    for (u32 k = 0; k < TABLE_LINE; k++) if (line[k] & PTE_VALID) return;\n','    if (line[i % TABLE_LINE] & PTE_VALID) return;\n','random',"a table's lines are|a leaf is missing|a clear read|an empty table is forgotten"),
  ('lines-of-the-last-owner','mmu','    pg->table_lines = 0;\n','    pg->table_lines |= 2;\n','random',"a table's lines are"),
  ('reads-every-line','mmu','        const u64 from = lines >> (i / TABLE_LINE);\n','        const u64 from = ~0ull >> (i / TABLE_LINE);\n','random','a clear read|a piece ends at'),
  ('reads-every-line-in-the-hold','mmu','        const u64 from = lines >> (i / TABLE_LINE);\n','        const u64 from = ~0ull >> (i / TABLE_LINE);\n','holds','one hold read'),

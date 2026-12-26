@@ -48,7 +48,7 @@ MUTANTS=[
  ('record-back-with-the-free','burrow','    if (should_free && v->payer_record) burrow_payer_release(v);\n','','siblings','pays for what is dead'),
  ('unmap-waits-for-nobody','burrow','    return ready_in(as, vaddr, end) ?','    return leaves_ahead(as, vaddr, end) ?','siblings','long unmaps give back at once'),
  ('unmap-waits-only-once','burrow','        if (!leaving_left_in(as)) return false;\n','        return false;\n','siblings','long unmaps give back at once|something leaves while'),
- ('mapping-passed-for-nothing','burrow','        left.steps -= MMU_EMPTY_TABLE_STEPS;\n','','alone','a pause after [0-9]+ steps'),
+ ('mapping-passed-for-nothing','burrow','        left.steps -= MMU_EMPTY_TABLE_STEPS;\n','','alone','a pause after [0-9]+ steps|took [0-9]+ mappings passed'),
  ('piece-ends-too-soon','burrow','(SCHED_LOOP_STRIDE * MMU_EMPTY_TABLE_STEPS)\n','(SCHED_LOOP_STRIDE * MMU_EMPTY_TABLE_STEPS / 4u)\n','alone','a pause after [0-9]+ leaves and'),
  ('dying-unmap-goes-on','burrow','    return ready_in(as, vaddr, end) ? -(int)T_E_IO : 0;\n','    (void)ready_in(as, vaddr, end);\n    return 0;\n','siblings','lock'),
  ('leaving-settles-nothing','vma','vma_go_in(as, gone->settles, v, &gone->dead);\n    }\n}','vma_go_in(as, false, v, &gone->dead);\n    }\n}','siblings','pays for'),

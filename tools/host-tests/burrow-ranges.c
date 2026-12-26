@@ -412,6 +412,7 @@ static void copied(struct AddrSpace *as) {
     c->pauses++;
     g_copy_pauses++;
     if (!g_alone && !g_quiet && g_depth < DEPTH) siblings(6, any_call);
+    if (as->copying != g_thread)                     FAIL("two copies of a space at once");
 }
 
 static u64 room(int s, u64 length) {
@@ -759,10 +760,10 @@ static void fork_(int s, int child) {
         work -= burrow_backing_pages(last->size);
         g_blocks_forked++;
     }
+    look(child, "in the child");             // what it pays for is part of the work
     if (c->pauses > work / SCHED_LOOP_STRIDE || c->pauses + 1u < work / (SCHED_LOOP_STRIDE + 8u))
         FAIL("a fork of %llu steps paused %u times", work, c->pauses);
     g_forks++;
-    look(child, "in the child");
 }
 
 // A handle on an eager block, as a Loom's registered buffer is: it may outlive the mapping.

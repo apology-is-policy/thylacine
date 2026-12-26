@@ -365,6 +365,8 @@ static void some_clear(void) {
         if ((left != 0) != (c.kept != 0))             FAIL("%u tables stay, the first at %llx", left, c.kept);
         if (left && empties(c.kept, hi) != left)      FAIL("a table stays before the first one named");
         look();
+        g_kept += left;
+        if (!quota && rnd(2)) return;           // as a fork's: they stay until a clear comes by
         const u32 pays = g_as->pgtable_pages;
         for (u64 at = c.kept; at && at < hi; ) {
             const u64 to = mmu_reclaim_tables(g_as, at, hi, 1024 + rnd(2000));
@@ -372,7 +374,6 @@ static void some_clear(void) {
             at = to;
         }
         if (empties(lo, hi)) FAIL("an empty table is forgotten");
-        g_kept  += left;
         g_given += pays - g_as->pgtable_pages;
     }
 }

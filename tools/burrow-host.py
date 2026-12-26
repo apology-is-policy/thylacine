@@ -50,6 +50,9 @@ def main(a,name,sources,kinds,mutants,cut={}):
                 for seed in SEEDS:
                     r=run(bad,label,seed,kind)
                     if r.returncode:break
-                said=r.stderr.strip().splitlines()[:1];assert r.returncode==1 and said and re.search(want,said[0]),(label,r.returncode,said,want)
-                return f'PASS {label}: {said[0]}'
-            for line in pool.map(fault,[m for m in mutants if re.search(a.only,m[0])] if a.mutants or a.only else []):print(line,flush=True)
+                said=(r.stderr.strip().splitlines() or [''])[0]
+                return f'PASS {label}: {said}' if r.returncode==1 and re.search(want,said) else f'MISS {label}: exit {r.returncode}, {said!r}, not {want!r}'
+            missed=0
+            for line in pool.map(fault,[m for m in mutants if re.search(a.only,m[0])] if a.mutants or a.only else []):
+                missed+=line.startswith('MISS');print(line,flush=True)
+            assert not missed,f'{missed} planted faults were not stopped by their own words'
