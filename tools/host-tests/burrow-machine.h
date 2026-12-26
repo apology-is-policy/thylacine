@@ -55,6 +55,7 @@ enum { LEAVES, FREED, STRUCTS, PASSED, COSTS };
 static int  g_locks;
 static bool g_no_struct;                // refused in this hold
 static bool g_wait_owed;                // leaves were cleared, and nobody has waited for the CPUs yet
+static u32  g_wait_epoch = 1;           // the waits so far, and one
 static u32 g_hold[COSTS], g_longest[COSTS];
 
 static void cost(int what) {
@@ -144,6 +145,7 @@ static u8   *g_arena;
 static bool  g_used[PAGES];
 static bool  g_data[PAGES];             // a program's page, not an index node (a few to a page at most)
 static u32   g_leaves_of[PAGES];        // how many leaves name the page
+static u32   g_unwaited[PAGES];         // g_wait_epoch when a leaf of the page was cleared without its wait
 static u32   g_nused, g_fail_pages, g_fail_structs;
 static u32   g_born[PAGES], g_births;   // which use of the page this is
 
@@ -186,7 +188,7 @@ void free_pages(struct page *p, unsigned order) {
 #endif
     for (u32 k = at; k < at + n; k++) {
         if (!g_used[k])     FAIL("page %u is freed twice", k);
-        if (g_wait_owed)    FAIL("page %u is freed before the wait for the other CPUs", k);
+        if (g_unwaited[k] == g_wait_epoch) FAIL("page %u is freed before the wait for the other CPUs", k);
         if (g_leaves_of[k]) FAIL("page %u is freed while %u leaves name it", k, g_leaves_of[k]);
         g_used[k] = false;
         fill(&_g_struct_pages[k], 0xDEADDEADDEADDEADull);

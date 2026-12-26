@@ -102,24 +102,26 @@ static void leaf_in(int s, u32 i, struct page *pg, bool writes) {
     g_leaf[s][i] = (struct leaf){ pg, writes };
     g_leaves_of[pg - _g_struct_pages]++;
 }
-long mmu_uninstall_user_range(struct AddrSpace *as, u64 lo, u64 hi) {
+static long leaves_out(struct AddrSpace *as, u64 lo, u64 hi, bool waits) {
     const int s = space_of(as);
     long n = 0;
     if (s < 0) return 0;
     for (u32 i = index_(lo < WIN_LO ? WIN_LO : lo); i < WIN && addr(i) < hi; i++) {
         if (!g_leaf[s][i].page) continue;
+        if (!waits) g_unwaited[g_leaf[s][i].page - _g_struct_pages] = g_wait_epoch;
         leaf_out(s, i);
         n++;
         cost(LEAVES);
     }
     return n;
 }
+long mmu_uninstall_user_range(struct AddrSpace *as, u64 lo, u64 hi) { return leaves_out(as, lo, hi, true); }
 long mmu_clear_user_range(struct AddrSpace *as, u64 lo, u64 hi, struct user_clear *c) {
-    const long n = mmu_uninstall_user_range(as, lo, hi);
+    const long n = leaves_out(as, lo, hi, false);
     if (n > 0) c->waits = g_wait_owed = true;
     return n;
 }
-void mmu_clear_end(struct user_clear *c) { c->waits = g_wait_owed = false; }
+void mmu_clear_end(struct user_clear *c) { c->waits = g_wait_owed = false; g_wait_epoch++; }
 u64  mmu_reclaim_tables(struct AddrSpace *as, u64 lo, u64 hi, u32 steps) { FAIL("no table was kept"); }
 
 // Asked once for each mapping that a call sends leaves of ahead: PASSED counts them.
