@@ -92,7 +92,7 @@ jobs:
         if: steps.libs.outputs.cache-hit != 'true'
         run: '"$RUNNER_TEMP/step" libcxx tools/build.sh libcxx'
       - name: the sources
-        run: '"$RUNNER_TEMP/step" forage tools/forage.sh webkit; [ -s /home/runner/libs.tar.zst ] || for f in codecs libxml2 fonts sqlite openssl curl; do "$RUNNER_TEMP/step" "forage-$f" tools/forage.sh $f || true; done'
+        run: '"$RUNNER_TEMP/step" forage tools/forage.sh webkit; [ -s /home/runner/libs.tar.zst ] || for f in codecs libxml2 fonts sqlite openssl cache.libpsl cache.curl; do "$RUNNER_TEMP/step" "forage-$f" tools/forage.sh $f || true; done'
       - name: ICU
         if: steps.libs.outputs.cache-hit != 'true'
         run: '"$RUNNER_TEMP/step" icu tools/build.sh icu'
