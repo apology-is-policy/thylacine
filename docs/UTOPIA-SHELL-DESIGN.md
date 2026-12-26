@@ -635,7 +635,7 @@ A script is a filter, then, as in rc and sh: `pipe | ut script` gives its comman
 
 A substitution in a script reads the same input as the commands around it: `$(cat)` leaves them nothing. An interactive `$(cat)` reads nothing, where bash would read the terminal.
 
-The script's row is **proposed** (2026-12-25): built and tested, and to be confirmed by the operator before it lands on `main`. Until now a script's commands had an empty input everywhere.
+The script's row is the operator's decision of 2026-12-26. Before it a script's commands had an empty input everywhere.
 
 ### 10.6 Job control builtins
 

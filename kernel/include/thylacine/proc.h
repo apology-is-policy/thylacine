@@ -152,7 +152,7 @@ bool proc_service_snapshot_by_stripes(u64 stripes, const struct AddrSpace *as,
 //   PROC_CHILD_MAX  -- live DIRECT children (the direct-fork rate).
 //
 // B-1a': the DEFAULT anon budget a Proc is seeded with, and the hard maximum a
-// spawn may raise it to, are BOTH the user pool -- RAM minus the TCB reserve
+// spawn may raise it to, are BOTH the user pool -- free RAM minus the TCB reserve
 // (mm/phys.h, capacity_init) -- so a program is never refused memory while
 // free memory exists, and no Proc can be granted more than the machine has.
 // The per-Proc budget stays what a parent NARROWS a child with (monotonic

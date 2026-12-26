@@ -260,9 +260,11 @@ status 1, and the console line that reports the fault gives its process ID.
 
 ## Technical Details
 
-The pool is the machine's memory less the reserve. The reserve is an eighth of
-the memory, never less than 256 MiB and never more than half of it. A machine
-with 2 GiB has a pool of 458752 pages and a reserve of 65536 pages.
+The pool is the memory that is free when the first process starts, less the
+reserve. The reserve is an eighth of the machine's memory, never less than
+256 MiB and never more than half of what is free. A machine with 2 GiB has a
+reserve of 65536 pages and a pool of about 420000 pages. The size of the pool
+depends on the size of the system's image, which stays in memory.
 
 Every process's budget defaults to the whole pool. Processes of the kernel's own
 principal are charged but never refused. Before refusing an allocation the pool

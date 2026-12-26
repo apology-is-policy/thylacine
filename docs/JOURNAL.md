@@ -32,6 +32,8 @@ Branch corona/relief, on d722ee370. Opus 5.6.
 
 **One defect had two cures.** On 12-26 at 01:48Z I had taught fourteen tools to say a failed write, by a note that `println!` leaves (S29-534). Aux had been at the same defect, and theirs is better: each tool writes through one output object, a refused close counts as a failed write, and a test counts the tools that still print past it. So `usr/coreutils` and `io.rs` are main's, whole, and my note, its question and its dossier text are gone. What stays of mine in the smoke test is the null input and output, and one row for a reader that has gone.
 
+**The pool's change is merged with it,** from corona/pool-free, where it had waited for the first of these answers since 01:17Z.
+
 **Checked so far:** the changed kernel files by syntax, all native programs by type. The suite is owed; the Pi is leda's until about 09:45Z.
 
 ## 2026-12-26 (aux): a kept copy under every name of its file, and output that nobody took
@@ -200,6 +202,16 @@ Branch corona/relief, on 91d218036. Opus 5.6.
 **Whole boots of the merge, the Pi, KVM, 4 CPUs, kernel of corona/pool-free, all native programs of 91d218036 (without this entry's cures):** `ls-halcyon-under-pressure` passes with all its legs, the one with 24 MiB left in the machine for the first time, which decides S29-535: the cause was the pool's promise (S29-543). `tile-follow` and `ls-logout` pass, so their reds were old programs (S29-547). `ls-halcyon-footprint` was still running when this was written.
 
 **Run in a guest since** (01:59Z to 02:14Z, same kernel, the programs of e52959706): `ls-halcyon-relief` with `placard`, `ls-halcyon-under-pressure` with the dark window, and `ls-halcyon-footprint`, 30 rounds and 120 s of rest. The programs from before the cures are red at both new legs.
+
+## 2026-12-26 (corona, 01:14Z-01:17Z): the pool counts what is there (S29-543; not landed, the operator's to decide)
+
+Branch corona/pool-free, on 91d218036. Opus 5.6.
+
+`capacity_init` took the reserve from all RAM. What the boot has for good, 151 MiB of a 2 GiB guest, came out of the reserve then, and a program could take the machine's last free page with the pool 77 MiB short of its bound. The pool is now what is free right before the first Proc, less the same reserve; the call moved from right after `phys_init` to right before `proc_init`. The vDSO's page is made between the two and is exempt, so nothing asks a pool that is not sized yet. ARCHITECTURE 6.5 (ii) had the old formula as ratified on 2026-09-23. So this is a branch of its own and waits.
+
+Suite 3128 of 3128 (KVM on the Pi, one boot). Red by the pool's own test: the old formula, a count at `phys_init`, and 16 MiB left out. Not run: the scenario that found it (ls-halcyon-under-pressure, its pool leg) on a whole boot.
+
+**A witness that was there already.** The Loom fixture said that nothing shows a private ring giving its image back, since free pages could not be counted across CPUs. They can now, so I wrote the leg. Its fault was red by two older checks before the leg was reached: the exact count of references has shown it since 2a4e501c7. The leg is not kept; the text that called it open is corrected.
 
 ## 2026-12-26 (corona, 00:58Z-01:10Z): the merge boots, and a missing block is a reason to reclaim
 
