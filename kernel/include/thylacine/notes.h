@@ -622,7 +622,7 @@ const char *notes_terminate_note_name_locked(struct Proc *p, struct Thread *t);
 // lifts, and where a spawn-window ^Z -- posted with susp_stop_armed set -- is
 // taken by the first thread's first EL0 return.
 //
-// PREDICATE ONLY, and NOT on the dispatcher's path -- the dispatcher calls
+// PREDICATE ONLY, and NOT on the dispatcher's path -- the dispatcher uses
 // notes_stop_dequeue_locked below, which answers the same question and
 // consumes in one call. (It used to call this and then dequeue separately;
 // that is the split that let the two disagree.) This is kept because the
@@ -633,7 +633,9 @@ const char *notes_terminate_note_name_locked(struct Proc *p, struct Thread *t);
 const char *notes_stop_note_name_locked(struct Proc *p, struct Thread *t);
 
 // Consume the note notes_stop_note_name_locked selected. Returns 1 and writes
-// `out` on a hit, 0 otherwise. Same gates, same class-filtered scan.
+// `out` on a hit, 0 otherwise. Same gates, same class-filtered scan. The tail and the
+// start of a wait call it through notes_stop_take_locked, which leaves the stop where a
+// fatal note is deliverable to `t` as well.
 //
 // It exists because the general notes_dequeue_locked is CLASS-BLIND: it pops
 // the first mask-permitted entry in FIFO order, which is the queue head, not
@@ -644,6 +646,7 @@ const char *notes_stop_note_name_locked(struct Proc *p, struct Thread *t);
 // selected its note by class. Caller MUST hold p->notes->lock.
 int notes_stop_dequeue_locked(struct Proc *p, struct Thread *t,
                               struct Note *out);
+int notes_stop_take_locked(struct Proc *p, struct Thread *t, struct Note *out);
 #endif // KERNEL_TESTS
 
 // PTY-1b (PTY-DESIGN.md section 4): kernel-synthetic note fan-out to a

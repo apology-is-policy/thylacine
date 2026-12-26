@@ -1512,6 +1512,14 @@ int notes_stop_dequeue_locked(struct Proc *p, struct Thread *t,
     return 1;
 }
 
+// What the tail and the start of a wait take: a default stop, unless a fatal note is
+// deliverable too. The Proc dies of that one now; stopped first, it would die when the job
+// goes on.
+VISIBLE_IF_KERNEL_TESTS
+int notes_stop_take_locked(struct Proc *p, struct Thread *t, struct Note *out) {
+    return !notes_terminate_note_name_locked(p, t) && notes_stop_dequeue_locked(p, t, out);
+}
+
 // ARCH 8.8.3: a disposition changed, so judge what is pending by it. The post
 // judged each queued note by the row it read then. The latches become what the
 // queue says now, and the waits are told: a note stranded behind a wait that rode
@@ -2412,6 +2420,27 @@ again:
     // needs no extra lock; q->lock stays held for the delivery that follows.
     if (thread_note_handler_escaped(t, ctx->sp)) t->in_handler = false;
 
+    // The STOP class (tty:susp), uncaught and with no fd reader. Nothing else consumes it,
+    // and it comes before any handler, the one that runs now included, whatever was queued
+    // first: Linux's get_signal stops before the program runs an instruction of a handler
+    // it has picked. Left behind one, the stop would wait for the handler's end, and then
+    // for good where the mask that the handler returns to holds the class.
+    //
+    // Consumed before stopping, and q->lock dropped: proc_job_stop_self takes
+    // g_proc_table_lock, and the order is proc_table_lock -> q->lock. It carries the orphan
+    // rule (a stop nobody can resume is a hang) and the susp_stop_armed check, so a tty:cont
+    // that landed while the note sat masked has disarmed it, and this stop is a no-op.
+    //
+    // The stop check ran before this leg, so the caller parks for the stop before the thread
+    // runs another EL0 instruction, and passes over the queue again after it (DEBUG-FS-DESIGN
+    // 4.2). A stop the orphan rule discards asks for the same re-pass: the next note is owed.
+    struct Note stop_note;
+    if (notes_stop_take_locked(p, t, &stop_note)) {
+        spin_unlock(&q->lock);
+        (void)proc_job_stop_self(p);
+        return true;
+    }
+
     // N-3 re-entrancy guard: skip non-kill delivery while a handler is
     // running. (R2-F2: kill bypasses this check above.)
     //
@@ -2537,12 +2566,8 @@ again:
             exits_note(tname);
             // unreachable
         }
-        // Otherwise SIG_DFL with a default that STOPS (tty:susp). Fall through
-        // to the handler_va == 0 branch below, whose stop arm consumes it.
-        // (This used to say "with a terminating default", which was a false
-        // case analysis: tty:susp's default is STOP, so the fall-through hit
-        // the terminate check, missed, and left the note queued forever --
-        // round-2 F2.)
+        // Otherwise SIG_DFL with a default that stops, which was left above for a fatal
+        // note behind it. The branch below ends the Proc by that one.
     }
 
     // No async handler registered, or a table's default row that stops. A native
@@ -2571,41 +2596,6 @@ again:
             exits_note(tname);
             // unreachable
         }
-        // The STOP class (tty:susp), uncaught and with no fd reader: round-2
-        // F2. Without this arm nothing can ever consume it -- a phenotyped
-        // Proc has no notes fd at all, and a non-self-managing native one has
-        // no reader either -- so the note would hold a ring slot for the life
-        // of the Proc and the ^Z would be silently lost.
-        //
-        // Consume BEFORE stopping, and stop with q->lock DROPPED:
-        // proc_job_stop_self takes g_proc_table_lock and the established order
-        // is proc_table_lock -> q->lock (the kill branch above drops the lock
-        // for exactly this reason).
-        //
-        // proc_job_stop_self is reused rather than reimplemented so the three
-        // spellings of "apply the default stop" cannot drift. It carries the
-        // orphan rule (a stop nobody can resume is a hang) AND #240's
-        // susp_stop_armed freshness check -- so a tty:cont that landed while
-        // the note sat masked has already disarmed it, and this stop correctly
-        // becomes a no-op rather than resurrecting a superseded ^Z.
-        // ONE call, not a peek followed by a pop. The peek predicate still
-        // exists (notes_stop_note_name_locked, which a unit test can drive
-        // without a current_thread) but it is deliberately NOT on this path:
-        // two calls means two gate lists and two scans that must agree, and
-        // "must agree" is a property a reader has to check. One call cannot
-        // disagree with itself.
-        //
-        // The stop check ran before this leg, so the caller parks for the stop
-        // before the thread runs another EL0 instruction, and passes over the
-        // queue again after it (DEBUG-FS-DESIGN 4.2). A stop the orphan rule
-        // discards asks for the same re-pass: the next note is still owed.
-        struct Note stop_note;
-        if (notes_stop_dequeue_locked(p, t, &stop_note)) {
-            spin_unlock(&q->lock);
-            (void)proc_job_stop_self(p);
-            return true;
-        }
-
         // Otherwise leave the note queued for the fd-read path (a self-managing
         // Proc, or a non-interrupt note). The Proc that did SYS_NOTE_OPEN +
         // read on the fd will see it.
@@ -3010,14 +3000,20 @@ s64 notes_wait_mask_begin(struct Thread *t, u64 mask, bool forever) {
     struct Proc *p = t->proc;
     // A self-managing Proc's fd holds its notes, and no tail will take them. With no table
     // the tail leaves a note whose default ignores queued, so a re-issue would find it again.
-    if (!p || !p->notes || !notes_table_governs(p) || proc_is_self_managing_notes(p)) return 0;
-    struct Note candidate;
+    if (!p || !p->notes || proc_is_self_managing_notes(p)) return 0;
+    struct Note n;
     int direct;
+    bool stop = false;
     spin_lock(&p->notes->lock);
-    int queued = notes_tail_candidate_locked(p, t, &candidate, &direct);
-    bool caught = queued && notes_proc_has_live_handler(p, candidate.name);
+    bool to_tail = notes_table_governs(p) && notes_tail_candidate_locked(p, t, &n, &direct) &&
+                   !notes_proc_has_live_handler(p, n.name);
+    // A call that goes on to its wait would sleep over a default stop, which arms nothing a
+    // wait reads: one behind a caught note that a peer may have claimed, or any with no
+    // table. So the stop is taken here, and the wait parks for it like any other sleep.
+    while (!to_tail && notes_stop_take_locked(p, t, &n)) stop = true;
     spin_unlock(&p->notes->lock);
-    if (!queued || caught) return 0;
+    if (stop) (void)proc_job_stop_self(p);
+    if (!to_tail) return 0;
     t->note_wait_flags  |= NOTE_WF_NOHAND;
     t->note_call_unwound = true;
     return -(s64)T_E_INTR;

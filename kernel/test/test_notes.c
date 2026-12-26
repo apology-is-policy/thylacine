@@ -3321,6 +3321,151 @@ void test_notes_susp_gate_reads_phenotype_sigtab(void) {
 }
 
 // ---------------------------------------------------------------------------
+// susp_crosses_a_masked_wait
+// ---------------------------------------------------------------------------
+//
+// A thread that waits with a mask of its own may let the tty class in between the fan's
+// reading of the masks and its post, look at the queue too early, and sleep. A queued
+// default stop wakes nobody, so the fan asks again after the post. The window hook runs
+// between the post and that second answer and does what the thread would have done.
+static struct Thread g_sc_th;
+static int  g_sc_opens, g_sc_takes, g_sc_took, g_sc_ran;
+
+static void sc_window(struct Proc *q) {
+    g_sc_ran++;
+    if (g_sc_opens) g_sc_th.note_mask = 0;
+    if (g_sc_takes) {
+        struct Note n;
+        spin_lock(&q->notes->lock);
+        g_sc_took += notes_stop_dequeue_locked(q, &g_sc_th, &n);
+        spin_unlock(&q->notes->lock);
+    }
+}
+
+struct sc_seen { int ran, visits, stop, took; bool report; u32 susps, count; };
+
+static struct sc_seen sc_fan(struct Proc *m, bool opens, bool takes) {
+    m->job_stop_req        = 0;
+    m->stop_report_pending = false;
+    m->susp_stop_armed     = 0u;
+    g_sc_th.note_mask = (1u << NOTE_BIT_TTY);
+    g_sc_opens = opens; g_sc_takes = takes; g_sc_took = 0; g_sc_ran = 0;
+    proc_test_set_job_stop_window(sc_window);
+    struct sc_seen r = { .visits = proc_job_stop_pgrp(m->pgid) };
+    proc_test_set_job_stop_window(NULL);
+    r.ran    = g_sc_ran;
+    r.took   = g_sc_took;
+    r.stop   = (int)m->job_stop_req;
+    r.report = m->stop_report_pending;
+    r.susps  = ndflt_note_count(m, NOTE_NAME_TTY_SUSP);
+    r.count  = m->notes->count;
+    return r;
+}
+
+static void sc_drain(struct Proc *m) {
+    struct Note n;
+    spin_lock(&m->notes->lock);
+    while (m->notes->count > 0) notes_dequeue_locked(m, NULL, &n);
+    spin_unlock(&m->notes->lock);
+}
+
+void test_notes_susp_crosses_a_masked_wait(void) {
+    struct Proc *leader = proc_alloc();
+    struct Proc *m = leader ? proc_alloc() : NULL;
+    if (!m) {
+        if (leader) proc_free(leader);
+        TEST_ASSERT(false, "proc_alloc leader + m");
+        return;
+    }
+    // Anchored by a parent of the same session in another group: an orphaned group's
+    // stop is dropped, and every leg that wants none would pass for that reason.
+    proc_test_link(leader);
+    m->sid  = (u32)leader->pid;
+    m->pgid = (u32)m->pid;
+    proc_test_link_child(leader, m);
+    g_sc_th.magic             = THREAD_MAGIC;
+    g_sc_th.next_in_proc      = NULL;
+    g_sc_th.rendez_blocked_on = NULL;
+    g_sc_th.proc              = m;
+    m->threads    = &g_sc_th;
+    m->handler_va = 0u;
+
+    // Observed first, asserted after the teardown: an assertion returns.
+    struct sc_seen held = sc_fan(m, false, false);
+    sc_drain(m);
+    struct sc_seen crossed = sc_fan(m, true, false);
+    sc_drain(m);
+    struct sc_seen beaten = sc_fan(m, true, true);
+    bool applied = proc_job_stop_self(m);           // the tail that took it goes on
+    int  applied_stop = (int)m->job_stop_req;
+    sc_drain(m);
+
+    // Two keys: the first waits behind the mask, and the second's stop is for both.
+    (void)sc_fan(m, false, false);
+    struct sc_seen both = sc_fan(m, true, false);
+    sc_drain(m);
+
+    // The queue is full of other notes, so there is nothing to post or to take back.
+    int filled = 0;
+    while (notes_post(m, NOTE_NAME_USR1, 0u, NULL, false) == 0) filled++;
+    struct sc_seen full = sc_fan(m, true, false);
+    sc_drain(m);
+
+    m->handler_va = 0x1000u;
+    struct sc_seen handled = sc_fan(m, true, false);
+    m->handler_va = 0u;
+    sc_drain(m);
+
+    // In its parent's group and nobody's else: orphaned, so the stop is dropped, and no
+    // note may stay behind to stop it later.
+    m->sid = (u32)m->pid;
+    struct sc_seen orphaned = sc_fan(m, true, false);
+    sc_drain(m);
+
+    proc_test_unlink(m);
+    m->threads = NULL;                  // the static outlives proc_free
+    m->state = PROC_STATE_ZOMBIE;
+    proc_free(m);
+    proc_test_unlink(leader);
+    leader->state = PROC_STATE_ZOMBIE;
+    proc_free(leader);
+
+    TEST_EXPECT_EQ(held.ran, 1, "the window is there");
+    TEST_EXPECT_EQ(held.visits, 1, "held: the fan reaches m");
+    TEST_EXPECT_EQ(held.stop, 0, "held: a mask that stays holds the stop");
+    TEST_EXPECT_EQ(held.susps, 1u, "held: the note waits behind it");
+
+    TEST_EXPECT_EQ(crossed.ran, 1, "crossed: the first answer was: posted");
+    TEST_EXPECT_EQ(crossed.stop, 1, "crossed: the stop is applied");
+    TEST_ASSERT(crossed.report, "crossed: and told to the parent");
+    TEST_EXPECT_EQ(crossed.susps, 0u, "crossed: no note stays to stop it again");
+    TEST_EXPECT_EQ(crossed.visits, 1, "crossed: m is counted once");
+
+    TEST_EXPECT_EQ(beaten.took, 1, "beaten: a tail took the note first");
+    TEST_EXPECT_EQ(beaten.stop, 0, "beaten: then the stop is the tail's, not the fan's");
+    TEST_EXPECT_EQ(beaten.visits, 1, "beaten: m is counted");
+    TEST_ASSERT(applied, "beaten: the tail applies it");
+    TEST_EXPECT_EQ(applied_stop, 1, "beaten: and m is stopped");
+
+    TEST_EXPECT_EQ(both.stop, 1, "two keys: stopped");
+    TEST_EXPECT_EQ(both.susps, 0u, "two keys: one stop is for both");
+
+    TEST_EXPECT_EQ(filled, (int)NOTE_QUEUE_DEPTH, "full: the queue took its depth");
+    TEST_EXPECT_EQ(full.stop, 1, "full: a key that found no place still stops m");
+    TEST_EXPECT_EQ(full.count, NOTE_QUEUE_DEPTH, "full: and the other notes stay");
+    TEST_EXPECT_EQ(full.visits, 1, "full: m is counted once");
+
+    TEST_EXPECT_EQ(handled.stop, 0, "handled: a handler's Proc is not stopped");
+    TEST_EXPECT_EQ(handled.susps, 1u, "handled: the note stays for the handler");
+    TEST_EXPECT_EQ(handled.visits, 1, "handled: m is counted");
+
+    TEST_EXPECT_EQ(orphaned.ran, 1, "orphaned: posted at first");
+    TEST_EXPECT_EQ(orphaned.stop, 0, "orphaned: nobody could resume it, so no stop");
+    TEST_EXPECT_EQ(orphaned.susps, 0u, "orphaned: and nothing stays queued");
+    TEST_EXPECT_EQ(orphaned.visits, 0, "orphaned: not counted, as when it never masked");
+}
+
+// ---------------------------------------------------------------------------
 // masked_susp_stops_at_delivery (round-2 F2 / #252)
 // ---------------------------------------------------------------------------
 //
