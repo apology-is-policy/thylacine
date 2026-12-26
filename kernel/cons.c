@@ -1404,7 +1404,7 @@ static bool cons_rx_take_locked(u8 byte, bool is_break, u32 marks,
             // had room.
             if (tio & CONS_ICANON) g_cons.line_len = 0u;
         } else if ((marks & CONS_SIDE_END) && !(tio & CONS_ICANON)) {
-            // Taken, and nothing is left of it (cons_drop_ends_locked).
+            // Taken, and nothing is left of it (cons_leave_line_mode_locked).
         } else if (byte == 0x03u && (tio & CONS_ISIG) && !(marks & CONS_SIDE_LITERAL)) {
             // ISIG: Ctrl-C is cooked-consumed -> the deferred `interrupt` note
             // (the LS-5 path). ISIG clear -> 0x03 falls through as a data byte.
@@ -1621,11 +1621,14 @@ static void cons_side_move(void) {
     }
 }
 
-// ICANON is cleared. An end of input that nobody has read goes with line mode: the
-// raw reader is a shell's prompt, and there ^D is the key that ends the session
-// (PTY-DESIGN "The mark goes with line mode"). One that still waits in the side queue
-// is marked, and goes when it is taken. Caller holds g_cons.lock.
-static void cons_drop_ends_locked(void) {
+// A mode write that clears ICANON. An end of input that nobody has read goes with line
+// mode: the raw reader is a shell's prompt, and there ^D is the key that ends the
+// session (PTY-DESIGN "The mark goes with line mode"). One that still waits in the side
+// queue is marked, and goes when it is taken. The text goes to the reader. Taking the
+// ends out can empty the ring with no reader due, so the side queue's invariant is
+// restored here; the loop is at most the queue long. Caller holds g_cons.lock, has
+// stored the new mode, and releases `fx` after the unlock.
+static void cons_leave_line_mode_locked(struct cons_rx_fx *fx) {
     u32 had = cons_count_load(), kept = 0u;
     for (u32 i = 0; i < had; i++) {
         u16 e = g_cons.ring[(g_cons.head + i) & (CONS_RING_SIZE - 1u)];
@@ -1635,14 +1638,6 @@ static void cons_drop_ends_locked(void) {
     }
     g_cons.tail = (g_cons.head + kept) & (CONS_RING_SIZE - 1u);
     cons_count_store(kept);
-}
-
-// A mode write that clears ICANON: the text goes to the reader. Taking the ends out
-// can empty the ring with no reader due, so the side queue's invariant is restored
-// here; the loop is at most the queue long. Caller holds g_cons.lock, has stored the
-// new mode, and releases `fx` after the unlock.
-static void cons_leave_line_mode_locked(struct cons_rx_fx *fx) {
-    cons_drop_ends_locked();
     cons_deliver_partial_line_locked(&fx->wake_data, &fx->wake_mgr);
     while (cons_count_load() == 0u && fx->necho == 0 && cons_side_move_locked(fx)) {}
 }
@@ -2276,6 +2271,17 @@ static void cons_episode_diag(const char *what) {
     (void)cons_diag_line_emit(&l);
 }
 
+// What was typed and nobody has read is nobody's any more: the unfinished line, the
+// ring, and the serial bytes the ring had no room for. Not delivered, and not counted
+// as a drop. Caller holds g_cons.lock.
+static void cons_forget_input_locked(void) {
+    g_cons.line_len = 0u;
+    g_cons.head = g_cons.tail = 0u;
+    cons_count_store(0u);
+    g_cons.side_head = 0u;
+    g_cons.side_count = 0u;
+}
+
 // BEGIN. Called by proc_console_sak (console_mgr's process context) UNDER
 // g_proc_table_lock, so the trusted Proc it decided on cannot die, relinquish
 // or be replaced between the decision and this; the arm is re-checked under
@@ -2291,16 +2297,10 @@ bool cons_episode_begin(void) {
     g_cons.episode_saved_termios = cons_termios_load();
     cons_termios_store(g_cons.episode_saved_termios
                        & ~(CONS_ICANON | CONS_ECHO | CONS_ISIG | CONS_ICRNL));
-    // Discard: the cooked partial line, the ring AND the side queue (serial
-    // bytes read before the SAK that the ring had no room for, vote 73). Not
-    // delivered, not counted as a drop -- the operator's SAK abandoned them (the
-    // I-20 "ISIG characters discard the pending line" disposition, widened to
-    // the committed lines by the argument in the header).
-    g_cons.line_len = 0u;
-    g_cons.head = g_cons.tail = 0u;
-    cons_count_store(0u);
-    g_cons.side_head = 0u;
-    g_cons.side_count = 0u;
+    // The operator's SAK abandoned it (the I-20 "ISIG characters discard the
+    // pending line" disposition, widened to the committed lines by the argument
+    // in the header).
+    cons_forget_input_locked();
     cons_episode_active_store(true);
     spin_unlock_irqrestore(&g_cons.lock, s);
     cons_episode_wake_all();
@@ -2318,12 +2318,10 @@ static bool cons_episode_close(const char *what) {
         spin_unlock_irqrestore(&g_cons.lock, s);
         return false;
     }
-    // What the authority was typed in a line mode of its own is not handed on: not the
-    // unfinished line, and not an end, which would end whoever reads next.
-    if ((cons_termios_load() & CONS_ICANON) && !(g_cons.episode_saved_termios & CONS_ICANON)) {
-        g_cons.line_len = 0u;
-        cons_drop_ends_locked();
-    }
+    // BEGIN emptied the input, so what waits was typed to the authority. In a line mode
+    // of its own none of it is handed on: an end would end whoever reads next, whatever
+    // mode it reads in. Keys typed ahead in raw mode are the next reader's.
+    if (cons_termios_load() & CONS_ICANON) cons_forget_input_locked();
     cons_termios_store(g_cons.episode_saved_termios);
     cons_episode_active_store(false);
     spin_unlock_irqrestore(&g_cons.lock, s);

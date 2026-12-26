@@ -22,6 +22,15 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 10:11Z-10:15Z): an episode's end forgets a line mode's input whole
+
+Branch corona/relief, on f122c9999. Opus 5.6. Read again before a third reviewer reads it; not booted.
+
+**My rule for a trusted episode's end had two holes (S29-571).** On 82dbc9a19 a close out of a line mode of the authority's own took its unfinished line and its unread ends of input, but only where the console had been raw before. Had it been in line mode, the authority's ^D ended the next `cat`, and its unfinished line became the next reader's. And where the rule did apply, it looked at the ring and not at the serial side queue behind it. A ring of 512 ends goes empty with keys still waiting; every later key queues behind them, and no reader wakes again. The comment beside the queue says that this cannot be, and names the one other place that empties the ring. No program sets a line mode in an episode today: corvus reads raw.
+
+The close now forgets all that waits, with the function BEGIN uses, so there is no part to get wrong. The test runs four times, over both modes before the episode and with the ring full or not. By reading, the old rule fails three of the four; that is still to be shown on the Pi. What is left of a raw episode still goes to the next reader, as it did.
+
+---
 ## 2026-12-26 (corona, 09:54Z-10:10Z): the host fixtures build again, and an unmap returns when its memory is free
 
 Branch corona/relief, on 82dbc9a19. Opus 5.6. The rest of audit round 10. Nothing of this has booted.

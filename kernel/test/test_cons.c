@@ -4101,31 +4101,49 @@ void test_cons_episode_prior_poller_not_woken_by_keys(void) {
 }
 
 // The attached authority may set a line mode of its own. What it left unread of it is not handed to
-// whoever reads after END: no end of input, which would end a shell, and no unfinished line.
+// whoever reads after END, in either mode: no end of input, which would end a shell, no unfinished
+// line, and nothing that waited behind a full ring, where it would hold back every later key.
 void test_cons_eof_goes_with_its_episode(void) {
     static u8 buf[8];
-    struct ep_fixture f;
-    TEST_ASSERT(ep_setup(&f, true, true), "fixture (armed, owner)");
-    cons_test_set_termios(0u);
-    cons_test_sak_dispatch();
-    bool open = cons_episode_active();
-    cons_test_set_termios(CONS_ICANON);
-    (void)cons_rx_input(CONS_EOF, false);
-    (void)cons_rx_input((u8)'s', false);
-    u32   held   = cons_test_rx_count();
-    int   ended  = proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END);
-    short ready  = cons_poll(POLLIN, NULL);
-    u32   line   = cons_test_line_len();
-    (void)cons_rx_input((u8)'k', false);
-    long  got    = cons_try_drain(buf, (long)sizeof(buf));
-    ep_teardown(&f);
+    static const char next[2] = { 'k', '\n' };
+    bool  open[4], first[4];
+    int   ended[4];
+    short ready[4];
+    u32   held[4], side[4], line[4], after[4];
+    for (u32 i = 0; i < 4u; i++) {
+        struct ep_fixture f;
+        TEST_ASSERT(ep_setup(&f, true, true), "fixture (armed, owner)");
+        cons_test_set_termios(i & 1u ? CONS_ICANON : 0u);
+        cons_test_sak_dispatch();
+        open[i] = cons_episode_active();
+        cons_test_set_termios(CONS_ICANON);
+        cons_rx_receive(CONS_EOF, false);
+        for (u32 n = 1; (i & 2u) && cons_test_side_count() == 0u && n < 4096u; n++)
+            cons_rx_receive(CONS_EOF, false);
+        cons_rx_receive((u8)'s', false);
+        held[i]  = cons_test_rx_count();
+        side[i]  = cons_test_side_count();
+        ended[i] = proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END);
+        ready[i] = cons_poll(POLLIN, NULL);
+        line[i]  = cons_test_line_len();
+        after[i] = cons_test_side_count();
+        for (u32 n = 0; n < 2u; n++) cons_rx_receive((u8)next[n], false);
+        long got = cons_try_drain(buf, (long)sizeof(buf));
+        first[i] = got == 2L && buf[0] == 'k' && buf[1] == '\n';
+        ep_teardown(&f);
+    }
+    cons_settle_mgr();
 
-    TEST_ASSERT(open, "premise: an episode, begun raw");
-    TEST_EXPECT_EQ((long)held, 1L, "premise: an end typed in it, in line mode");
-    TEST_EXPECT_EQ(ended, 0, "END accepted");
-    TEST_ASSERT((ready & POLLIN) == 0, "nothing of it is there to read");
-    TEST_EXPECT_EQ((long)line, 0L, "nor an unfinished line");
-    TEST_ASSERT(got == 1L && buf[0] == 'k', "the next key is the first thing the next reader gets");
+    for (u32 i = 0; i < 4u; i++) {
+        TEST_ASSERT(open[i], "premise: an episode");
+        TEST_ASSERT(held[i] > 0u, "premise: an end typed in it, in line mode");
+        TEST_ASSERT((side[i] > 1u) == ((i & 2u) != 0u), "premise: with a full ring an end and a key wait behind it");
+        TEST_EXPECT_EQ(ended[i], 0, "END accepted");
+        TEST_ASSERT((ready[i] & POLLIN) == 0, "nothing of it is there to read");
+        TEST_EXPECT_EQ((long)line[i], 0L, "nor an unfinished line");
+        TEST_EXPECT_EQ((long)after[i], 0L, "nor a key behind the ring");
+        TEST_ASSERT(first[i], "the next line is the first thing the next reader gets");
+    }
 }
 
 // END restores: the pre-SAK termios word, the Ctrl-C target (into the empty

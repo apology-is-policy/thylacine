@@ -105,13 +105,20 @@ bounded pre-SAK output as a write's in-flight first chunk (round F1, kept). The
 side queue's mover keeps that bound by stopping after a take that echoes
 (`cons_side_move_locked`; `cons_rx_fx` holds one take's echo). A queued byte is
 read under the termios in force when it moves, as bytes waiting in Linux's flip
-buffer are under throttle, with two exceptions decided when the drain read it: a
-Ctrl-C under ISIG signalled then (SIGNALLED), and a Ctrl-C under -isig is data
-(LITERAL, `cons.rx_side_literal_intr_stays_data`). A moved byte's echo goes out
+buffer are under throttle, with three exceptions decided when the drain read it: a
+Ctrl-C under ISIG signalled then (SIGNALLED), a Ctrl-C under -isig is data
+(LITERAL, `cons.rx_side_literal_intr_stays_data`), and a ^D of line mode is never a
+raw reader's key (END, below). A moved byte's echo goes out
 after the unlock, so an RX interrupt in between can echo the next byte first; in
 echoing modes only, and cosmetic.
 A SAK while an episode is open saves no owner, so the owner END restores is the
 one from before the episode began (`cons.episode_repeat_sak_keeps_saved_owner`).
+BEGIN empties the input, so what waits when the episode closes was typed to the
+authority. Keys it left in raw mode, the mode BEGIN sets, are the next reader's. If it
+has set a line mode of its own, all of it is forgotten, by the function BEGIN uses: an
+end of input would end whoever reads next, and an unfinished line would be finished by
+them. Taking only the ends out could leave the ring empty and the side queue not, and
+then no later key wakes a reader (S29-571; `cons.eof_goes_with_its_episode`).
 
 **Pollers across an episode (B-0 audit round 4 F1, 2026-09-21).** A frozen
 caller's `cons_poll` samples no readiness and files its hook on

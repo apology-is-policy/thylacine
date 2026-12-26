@@ -528,7 +528,8 @@ State: `g_cons.episode_active` (atomic) + the saved termios word + an episode
   typed into.
 - **END**: `SYS_CONSOLE_EPISODE_END` (reserved 110; gated: the caller is
   console-attached AND active): restore termios, clear active, wake every parked
-  reader/writer. ALSO cleared at the ZOMBIE chokepoint when the trusted Proc dies
+  reader/writer. If the authority left the console in a line mode of its own, what
+  it had not read is discarded first, as at BEGIN (PTY-DESIGN 5). ALSO cleared at the ZOMBIE chokepoint when the trusted Proc dies
   (fail-safe: the untrusted world unfreezes; no secret is in flight because the
   only reader is dead). A repeat SAK during an episode is idempotent. **No kernel
   timeout**: an episode ended behind corvus's back would route the next
