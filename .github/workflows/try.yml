@@ -1,0 +1,41 @@
+# THROWAWAY: not to land.
+name: aux-app
+on:
+  push:
+    branches: ['try/aux-app**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+jobs:
+  mac:
+    name: ${{ matrix.g.name }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: updates, ref: '', part: updates}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.g.ref }}
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc --version; sw_vers -productVersion; xcrun --show-sdk-version; uname -m
+          python3 -B tools/patch-crates.py
+      - name: app
+        run: cd macrunner/app && cargo test --locked --no-fail-fast 2>&1
+      - name: updates
+        run: |
+          cd macrunner/app && MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release --locked 2>&1 | tail -n 3
+          set +e; ../updates/test.sh target/release/thylacine-mac "$RUNNER_TEMP/up"; r=$?; tail -n 5 "$RUNNER_TEMP/up/press" "$RUNNER_TEMP/up/server"; exit $r
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: ${{ runner.temp }}/up/shot-*.png
+          if-no-files-found: ignore

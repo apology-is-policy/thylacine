@@ -1348,6 +1348,8 @@ fn level_valid_for(lvl: &ClearanceLevel, valid_until_req: u64) -> u64 {
 // are NOT v1.0 levels: their caps are not in CAP_GRANTABLE_CLEARANCE
 // (HW_CREATE is fork-grantable; user/clearance-admin ride CAP_HOSTOWNER), so they
 // are v1.x once a finer cap or dev-mode (§3.1 F-7) lands.
+const LEVEL_IMPERIUM: &[u8] = b"imperium";
+
 static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
     ClearanceLevel {
         name: b"fs-admin",
@@ -1406,7 +1408,7 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
     // admin-granted WITH the key (CLEARANCE_GRANT's key tail); the request's
     // cap-set is the self-restriction subset (`imperium chown dac`).
     ClearanceLevel {
-        name: b"imperium",
+        name: LEVEL_IMPERIUM,
         caps: T_CAP_DAC_OVERRIDE | T_CAP_CHOWN | T_CAP_KILL | T_CAP_POST_SERVICE | T_CAP_POWER,
         auth_required: AUTH_REQ_DISTINCT_SECRET,
         time_bound_ns: 4 * 3600 * 1_000_000_000,
@@ -2519,6 +2521,8 @@ struct Founding {
     user: Vec<u8>,
     user_wraps: (KeypairWrap, RecoveryWrap),
     system_wraps: (KeypairWrap, RecoveryWrap),
+    // Only the check of the user's key for imperium: the key itself is not kept.
+    admin_key: Option<CapKeyWrap>,
 }
 
 static mut FOUNDING: Option<Founding> = None;
@@ -2557,14 +2561,26 @@ unsafe fn handle_found(handle: i64, conn_id: u64, payload: &[u8], response: &mut
         return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
     }
     match founding::step(payload) {
-        Some(founding::Step::Begin { user, passphrase }) => found_begin(conn_id, user, passphrase, response),
+        Some(founding::Step::Begin { user, passphrase, admin_key }) => {
+            found_begin(conn_id, user, passphrase, admin_key, response)
+        }
         Some(founding::Step::Commit) => found_commit(conn_id, response),
         None => stage_response(response, STATUS_BAD_FORMAT, &[]),
     }
 }
 
 // Writes nothing: the phrase in the reply has to be confirmed first.
-unsafe fn found_begin(conn_id: u64, user: &[u8], passphrase: &[u8], response: &mut Vec<u8>) {
+unsafe fn found_begin(
+    conn_id: u64,
+    user: &[u8],
+    passphrase: &[u8],
+    admin_key: Option<&[u8]>,
+    response: &mut Vec<u8>,
+) {
+    let admin_key = match admin_key.map(|k| make_capkey_wrap(&mut ThylaRng, user, LEVEL_IMPERIUM, k)) {
+        Some(None) => return stage_response(response, STATUS_INTERNAL_ERROR, &[]),
+        made => made.flatten(),
+    };
     let mut entropy = [0u8; RECOVERY_ENTROPY_BYTES];
     if t_getrandom(entropy.as_mut_ptr(), RECOVERY_ENTROPY_BYTES, 0) != RECOVERY_ENTROPY_BYTES as i64 {
         wipe(&mut entropy);
@@ -2582,7 +2598,7 @@ unsafe fn found_begin(conn_id: u64, user: &[u8], passphrase: &[u8], response: &m
         }
     };
     *core::ptr::addr_of_mut!(FOUNDING) =
-        Some(Founding { conn_id, user: user.to_vec(), user_wraps, system_wraps });
+        Some(Founding { conn_id, user: user.to_vec(), user_wraps, system_wraps, admin_key });
     stage_phrase(response, entropy);
 }
 
@@ -2624,6 +2640,7 @@ unsafe fn found_commit(conn_id: u64, response: &mut Vec<u8>) {
     let id = user_commit(&f.user, Vec::new(), &f.user_wraps.0, &f.user_wraps.1);
     let (kw, rw) = f.system_wraps;
     let founded = id.is_some()
+        && f.admin_key.is_none_or(|k| found_admin(&f.user, k))
         && replace_file(b"", SYSTEM_RECOVERY_FILE, &rw.to_bytes(), Unread::Stays)
         && replace_file(b"", SYSTEM_WRAP_FILE, &kw.to_bytes(), Unread::Stays)
         && in_dir(b"", |d| store::turn(d, UNFOUNDED_MARK, FOUNDED_MARK)) == Some(true);
@@ -2639,6 +2656,13 @@ unsafe fn found_commit(conn_id: u64, response: &mut Vec<u8>) {
     ok[..4].copy_from_slice(&id.to_le_bytes());
     ok[4..].copy_from_slice(&id.to_le_bytes());
     stage_response(response, STATUS_OK, &ok);
+}
+
+// The first user may use `imperium`, with this key. The tables are a new system's and have room.
+unsafe fn found_admin(user: &[u8], key: CapKeyWrap) -> bool {
+    capkey_set(user, LEVEL_IMPERIUM, key).is_ok()
+        && eligibility_push(SUBJECT_KIND_USER, user, LEVEL_IMPERIUM)
+        && clearance_persist()
 }
 
 unsafe fn founding_failed(response: &mut Vec<u8>) {
