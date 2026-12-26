@@ -826,7 +826,8 @@ so the operator can veto any of them:**
   32-byte token; the tag is the verifier) as a new additive record kind in
   `clearance.db`. A VERIFIER, never a DEK (axis hygiene, IDENTITY-DESIGN §3.1).
   Attempts are rate-limited (the C-16 discipline). User rotation of their own key
-  is v1.x.
+  is v1.x. The owner of a copied system may set theirs at its first start, where `FOUND`
+  makes the same two records (FIRST-START.md sections 3 and 8, vote M147).
 - **`IMPERIUM_REQUEST` (verb 19)** `{level, self_restrict, term_req}`: eligibility
   + the level must be DISTINCT_SECRET + ONE pending slot system-wide (a second
   request -> BUSY; 60 s without a SAK -> TIMEOUT). The reply is DEFERRED -- staged
