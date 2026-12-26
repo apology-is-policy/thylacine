@@ -7131,7 +7131,8 @@ static void sys_noted_handler(struct exception_context *ctx, u64 arg) {
         // (notes_default_action + the g_known_notes `dfl` column). Three
         // outcomes: TERMINATE never returns; STOP and IGNORE restore the
         // pre-handler context (rewriting ctx, so regs[0] below is NOT what
-        // EL0 sees) and return 0. A STOP additionally arms job_stop_req; the
+        // EL0 sees) and return 0, but a STOP that a fatal note goes before
+        // dies of that one. A STOP additionally arms job_stop_req; the
         // thread parks at the EL0-return tail after the die-check, so a
         // racing group-terminate still wins.
         //
@@ -16614,7 +16615,7 @@ static void viv_sigaction_settled(struct Proc *p, enum viv_signote note,
         const char *nm = viv_signote_note_name(note);
         if (nm) (void)notes_discard_name(p, nm);
     }
-    notes_disposition_reread(p);
+    (void)notes_disposition_reread(p);
 }
 
 #ifdef KERNEL_TESTS
