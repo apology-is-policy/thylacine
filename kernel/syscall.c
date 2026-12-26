@@ -16353,7 +16353,7 @@ static void viv_sigaction_settled(struct Proc *p, enum viv_signote note,
         const char *nm = viv_signote_note_name(note);
         if (nm) (void)notes_discard_name(p, nm);
     }
-    notes_disposition_reread(p);
+    (void)notes_disposition_reread(p);
 }
 
 #ifdef KERNEL_TESTS
