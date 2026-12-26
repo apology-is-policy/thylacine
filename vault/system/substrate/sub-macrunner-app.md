@@ -20,7 +20,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-11
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -64,7 +64,10 @@ between. It starts its own QEMU, hidden in the app's bundle
   so a caller with a long path starts the app in the socket's directory.
 - **The window** is 1280x800 points, titled Thylacine, resizable down to
   640x400 points, and goes
-  full screen (Control-Command-F). Command-Q quits; closing the window quits,
+  full screen (Control-Command-F). Command-Q quits. Closing the window, by its button or by
+  **Close Window** in the menu, puts the machine away and ends the app
+  ([[sub-mac-app-machine]]; votes M4, M145); with `--gl` the machine is stopped and stays in memory,
+  and a click in the Dock shows the window again and runs it. Where neither can be, it is a Quit,
 and the window stays until the machine has ended.
   Either way everything the guest holds is let go of first, and the releases
   are given up to half a second to reach QEMU.
@@ -607,6 +610,12 @@ for half a second at most, until the input thread has handed QEMU what was
 queued (`Input::Sync`, answered in its turn). QEMU lifts the keys itself when
 a display client goes away (`ui/dbus-console.c`), and not the buttons; and an
 app that is killed runs none of this.
+
+**Close.** `Leaving::Saving` stands from the moment the window goes until the state is on the disk. The
+input thread has QEMU stop, take the socket and write (`Input::PutAway`; `TakeOut` is the way back,
+before the first `Run`), and tells the main thread, which ends the machine only when the page is
+durable. A Quit that comes meanwhile waits for that. After 20 s the window comes back with a question,
+whose sheet does not keep AppKit from ending the app: the state may be there before the answer is.
 
 **The pointer the Mac wears.** The display thread keeps the last image and
 whether the guest shows it. On a tick, if either changed or the view's scale

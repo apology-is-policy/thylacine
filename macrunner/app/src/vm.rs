@@ -86,6 +86,16 @@ fn declared(device: &str) -> Option<String> {
 }
 
 impl Machine {
+    /// What it is, whatever its files and its line are called this time.
+    pub fn kind(&self) -> String {
+        let named = Machine {
+            guest: Guest::in_dir(Path::new("")),
+            line: self.line.as_ref().map(|_| "line".into()),
+            ..self.clone()
+        };
+        named.argv().join("\n")
+    }
+
     pub fn argv(&self) -> Vec<String> {
         let g = &self.guest;
         let drive = |id: &str, file: &Path| {
@@ -269,6 +279,27 @@ mod tests {
         assert!(!m.argv().iter().any(|a| a.contains("mac-pci0")));
         m.cpus = 1;
         assert!(!of(&m.argv(), "-append")[0].contains("thylacine.smp"));
+    }
+
+    #[test]
+    fn a_machine_is_of_the_same_kind_wherever_its_files_are() {
+        let kind = machine().kind();
+        let mut m = machine();
+        m.guest = Guest::in_dir(Path::new("/another"));
+        m.line = Some("/t/another".into());
+        assert_ne!(m.argv(), machine().argv(), "premise");
+        assert_eq!(m.kind(), kind);
+        let other = |change: fn(&mut Machine)| {
+            let mut m = machine();
+            change(&mut m);
+            assert_ne!(m.kind(), kind);
+        };
+        other(|m| m.cpus = 2);
+        other(|m| m.memory_mib = 4096);
+        other(|m| m.sound = true);
+        other(|m| m.gl = true);
+        other(|m| m.line = None);
+        other(|m| m.words.push("a.word".into()));
     }
 
     #[test]

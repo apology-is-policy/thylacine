@@ -39,7 +39,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalDrawable, CAMetalLayer};
 
-use crate::display::{pixels, Display, Input, Order, Pixels, Place, Pointer, Rect, UiInfo};
+use crate::display::{pixels, Display, Input, Memory, Order, Pixels, Place, Pointer, Rect, UiInfo};
 use crate::keymap;
 use crate::surfaces::{Frame, Surface};
 
@@ -1195,6 +1195,24 @@ impl GuestView {
     // The machine has been told all it needs before its guest starts.
     pub fn run_machine(&self) {
         self.send(Input::Run);
+    }
+
+    // The machine stands still until it is run again.
+    pub fn stop_machine(&self) {
+        self.send(Input::Stop);
+    }
+
+    // The machine stops, and what it has in memory goes out.
+    pub fn put_away(&self, memory: Memory) {
+        self.send(Input::PutAway(memory));
+    }
+
+    // The machine gets the memory of one that was put away. The size that this one was told before is
+    // not in there, so it is told once more.
+    pub fn take_out(&self, memory: Memory) {
+        self.send(Input::TakeOut(memory));
+        self.ivars().told.set(None);
+        self.tell_size();
     }
 
     // Press the machine's power button.

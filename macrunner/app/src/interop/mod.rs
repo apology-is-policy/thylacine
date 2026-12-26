@@ -13,6 +13,7 @@ mod snarf;
 mod tree;
 
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 pub use folder::{chosen, Volume};
@@ -91,6 +92,10 @@ pub struct Config {
     /// Serve one connection and return when it ends (a test's); otherwise connect again, as QEMU
     /// takes a new client after a disconnect.
     pub once: bool,
+    /// Connect only when the other end of this is gone. A machine that goes on from its saved memory
+    /// believes that it is connected still, to the app before this one. QEMU tells it that it is not
+    /// if nobody is when its memory comes in, or when somebody connects after that.
+    pub from: Option<Receiver<()>>,
 }
 
 #[cfg(test)]
