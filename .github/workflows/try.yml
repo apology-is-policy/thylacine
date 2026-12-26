@@ -1,0 +1,50 @@
+# THROWAWAY: not to land.
+name: aux-kernel
+on:
+  push:
+    branches: ['try/aux-kernel**']
+permissions:
+  contents: read
+jobs:
+  suite:
+    name: ${{ matrix.g.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: control-4, ref: b6bd0bc6950a4ff6fca39e5178fd9bef5da37a2b, cpus: 4, tests: 'ON', san: '', boot: 1}
+          - {name: suite-4, ref: '', cpus: 4, tests: 'ON', san: '', boot: 1}
+          - {name: suite-1, ref: '', cpus: 1, tests: 'ON', san: '', boot: 1}
+          - {name: lean, ref: '', cpus: 4, tests: 'OFF', san: '', boot: 1}
+          - {name: ubsan-control, ref: b6bd0bc6950a4ff6fca39e5178fd9bef5da37a2b, cpus: 4, tests: 'ON', san: undefined, boot: 1}
+          - {name: ubsan, ref: '', cpus: 4, tests: 'ON', san: undefined, boot: 1}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.g.ref }}
+      - name: tools
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 qemu-system-arm > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          clang-22 --version | head -n 1; qemu-system-aarch64 --version | head -n 1; nproc
+      - name: kernel
+        run: |
+          L=/usr/lib/llvm-22; K=build/kernel; mkdir -p build
+          cmake -S . -B $K -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE=${{ matrix.g.san }} -DKERNEL_TESTS=${{ matrix.g.tests }} -DTHYLACINE_NO_TICKLESS=OFF > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+          cmake --build $K -j"$(nproc)" > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; tail -n 5 build/make; exit 1; }
+          grep -E 'warning' build/make | head -n 5 || true
+          LLVM_PREFIX=$L tools/regen-halls-symtab.sh $K > build/sym 2>&1 || true; tail -n 2 build/sym
+          ls -la $K/thylacine.elf $K/thylacine.bin || [ -n "${{ matrix.g.san }}" ]
+      - name: boot
+        if: matrix.g.boot == 1
+        run: |
+          (THYLACINE_ACCEL=tcg THYLACINE_NO_SHARE=1 QEMU=qemu-system-aarch64 tools/run-vm.sh --cpus ${{ matrix.g.cpus }} < /dev/null > build/boot.log 2>&1 &)
+          t0=$(date +%s); while [ $(( $(date +%s) - t0 )) -lt 2400 ]; do
+            sleep 5; grep -aqE 'EXTINCTION:|^  phase:|run-vm:.*(rror|not )' build/boot.log && { sleep 3; break; }; pgrep qemu-system > /dev/null || { echo "qemu is gone"; break; }; done
+          echo "waited $(( $(date +%s) - t0 )) s"; pkill qemu-system || true
+          echo "::group::boot"; cat -v build/boot.log; echo "::endgroup::"
+          grep -a 'EXTINCTION' build/boot.log | head -n 3 || true; grep -aE '^  tests: ' build/boot.log || true
+          [ "${{ matrix.g.tests }}" = OFF ] || grep -aqE '^  tests: [0-9]+/[0-9]+' build/boot.log
