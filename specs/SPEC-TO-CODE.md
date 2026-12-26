@@ -4484,5 +4484,5 @@ role's handoff.
 | `CallerDies`, `ThreadDies` | `client_mark_dead_locked` over a malformed frame or an EOF, with the transport's hangup |
 
 Gate: `specs/check-srv-drain.sh` (`-workers 1`). Clean counts (distinct):
-`srv_drain` 4,112,980; `srv_drain_liveness` _LIVE. The eleven buggy cfgs each fire
+`srv_drain` 4,112,980; `srv_drain_liveness` 360,382. The eleven buggy cfgs each fire
 the property their note names.

@@ -10,8 +10,8 @@ export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
 JAR=${TLA_JAR:-/tmp/tla2tools.jar}
 TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
-ALL="srv_drain:clean:_CLEAN
-srv_drain_liveness:clean:_LIVE
+ALL="srv_drain:clean:4112980
+srv_drain_liveness:clean:360382
 srv_drain_buggy_nobody_drains:NoStrand
 srv_drain_buggy_walk_first:NoStrand
 srv_drain_buggy_look_first:NoStrand
