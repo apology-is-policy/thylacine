@@ -407,6 +407,19 @@ stratum_host_tools_stale() {
     return 1
 }
 
+# How far the image may still grow before kernel.ld refuses it.
+kernel_room() {
+    local syms name; local -a at=()
+    syms="$("$LLVM_PREFIX/bin/llvm-nm" --defined-only "$1")" || return 1
+    for name in _kernel_start _kernel_end KERNEL_LOAD_PA KERNEL_WINDOW KERNEL_WINDOW_FLOOR; do
+        at+=("$(awk -v n="$name" '$3 == n { print $1 }' <<< "$syms")")
+        [[ ${at[${#at[@]}-1]} =~ ^[0-9a-f]+$ ]] || { echo "==> $1 has no $name" >&2; return 1; }
+    done
+    local end=$(( 16#${at[1]} - 16#${at[0]} + (16#${at[2]} & (16#${at[3]} - 1)) ))
+    printf '==> the kernel ends at 0x%x of its window of 0x%x: %d KiB more, and the linker refuses it\n' \
+        "$end" "$(( 16#${at[3]} ))" "$(( (16#${at[3]} - 16#${at[4]} - end) / 1024 ))"
+}
+
 build_kernel() {
     echo "==> Building kernel (build_type=$build_type, sanitize='${sanitize_cmake}', tests=$kernel_tests, dir=$KERNEL_BUILD)"
     cmake -S "$REPO_ROOT" -B "$KERNEL_BUILD" \
@@ -421,6 +434,7 @@ build_kernel() {
     # HX-2: bake the live symbol table from the linked ELF + re-link (two-pass;
     # shared with tools/test-fault.sh so every dump path is symbolized).
     "$REPO_ROOT/tools/regen-halls-symtab.sh" "$KERNEL_BUILD" "$verbose"
+    kernel_room "$KERNEL_BUILD/thylacine.elf" || exit 1
     no_builder_paths "the kernel" "$KERNEL_BUILD/thylacine.bin" || exit 1
     bc_say_whom "$KERNEL_BUILD/thylacine.bin"
 
