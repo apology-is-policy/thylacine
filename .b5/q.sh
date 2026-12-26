@@ -1,23 +1,4 @@
-w() { echo "#### $1 $2"; sed -n "$2p" "$1" | cut -c1-170; }
-echo "## contexts of the port arms"
-w Source/WebCore/rendering/RenderTheme.h 50,100
-w Source/WebCore/rendering/PlatformRenderTheme.h 20,50
-w Source/WebCore/page/ChromeClient.h 590,597
-w Source/WebCore/loader/EmptyClients.h 174,181
-w Source/WebCore/accessibility/AXCoreObject.h 66,94
-w Source/WebCore/accessibility/AXCoreObject.h 1494,1516
-w Source/WebCore/platform/sql/SQLiteExtras.h 28,60
-w Source/WTF/wtf/PlatformEnable.h 78,125
-w Source/WTF/wtf/FileSystem.h 190,204
-echo "## PLATFORM(JSCONLY)"
-grep -rnE 'PLATFORM\(JSCONLY\)|JSCOnly|JSCONLY' Source CMakeLists.txt --include=*.h --include=*.cpp --include=*.cmake --include=CMakeLists.txt --include=*.yaml --include=*.py --include=*.in | cut -c1-170
-echo "## USE(LIBWPE) and wpe files"
-grep -rnE 'USE\(LIBWPE\)|LIBWPE' Source/WebCore Source/WTF Source/cmake Source/JavaScriptCore --include=*.h --include=*.cpp --include=*.cmake --include=CMakeLists.txt | cut -c1-170
-find Source/WebCore -path '*libwpe*' -type f | xargs wc -l
-find Source/WebCore -path '*haiku*' -type f | xargs wc -l | tail -40
-echo "## PLATFORM(HAIKU)"
-grep -rnE 'PLATFORM\(HAIKU\)' Source/WebCore Source/WTF --include=*.h --include=*.cpp | cut -c1-150
-echo "## ALL_PORTS"
-grep -rnE 'ALL_PORTS|PlayStation|Haiku' Source/cmake CMakeLists.txt Source/CMakeLists.txt Source/WebCore/CMakeLists.txt Source/WTF/wtf/CMakeLists.txt Source/WebCore/PAL/pal/CMakeLists.txt | grep -v 'OptionsPlayStation\|OptionsHaiku' | cut -c1-170 | head -40
-echo "## platform arms with an error or without a default"
-grep -rnE '^#(elif|if) PLATFORM\((WPE|GTK|WIN)\)' Source/WebCore/platform --include=*.h | cut -c1-150 | head -120
+echo "--- USE(FREETYPE)"; grep -rnE 'USE\((FREETYPE|FONTCONFIG)\)|USE_FREETYPE|USE_FONTCONFIG' Source --include=*.h --include=*.cpp --include=*.cmake --include=*.txt | grep -v ThirdParty | cut -c1-170 | head -60
+echo "--- PLATFORM(WPE) in WebCore"; grep -rnE 'PLATFORM\(WPE\)' Source/WebCore --include=*.h --include=*.cpp | grep -vE '/(wpe|glib|gstreamer|gtk|atspi)/' | cut -c1-170 | head -90
+echo "--- PLATFORM(PLAYSTATION) in WebCore, PAL, WTF"; grep -rnE 'PLATFORM\(PLAYSTATION\)' Source/WebCore Source/WTF Source/JavaScriptCore Source/bmalloc --include=*.h --include=*.cpp --include=*.c --include=*.txt --include=*.idl --include=*.yaml | grep -v '/playstation/' | cut -c1-190 | head -80
+echo "--- ends of chains: #error in shared headers"; grep -rnE '#error' Source/WebCore/platform Source/WebCore/page Source/WebCore/rendering Source/WTF/wtf --include=*.h --include=*.cpp | grep -vE '/(ios|mac|cocoa|win|gstreamer|ThirdParty)/' | cut -c1-170 | head -40
