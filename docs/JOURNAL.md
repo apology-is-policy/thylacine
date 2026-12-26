@@ -35,7 +35,7 @@ Branch corona/relief, on f86b24e98. Opus 5.6.
 
 **The merge is worked out in scratch, both halves by script,** and what git merged by itself in the system calls, the attach code, the Linux phenotype, joey, the build and the native library is read: nothing to cure. Two pairs were worth the look. A mount that finds its service again pays through its first opener's account, which it holds; and a session that is given up on a stop is marked dead, which each wait of mine asks before anything else.
 
-**Run:** the trial merge compiles without a warning and passes the stack check, with its tests; the plain flavour is not measured. This entry's kernel is compiled; its suite, its four planted faults and the trial merge's suite are queued on the Pi.
+**Run:** the trial merge compiles without a warning and passes the stack check, with its tests; the plain flavour is not measured. Run since on the Pi (02:47Z): this entry's kernel, 3135 of 3135, its four planted faults red, each at its own line; the trial merge's kernel, 3156 of 3156.
 
 ## 2026-12-26 (corona, 02:14Z-02:25Z): what a missing block may take from others
 

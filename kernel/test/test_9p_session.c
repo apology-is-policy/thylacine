@@ -425,7 +425,7 @@ void test_9p_session_walk_round_trip(void) {
     TEST_ASSERT(p9_session_fid_bound(&s, nf), "new_fid bound after Rwalk");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TWALK, "result kind = TWALK");
     TEST_EXPECT_EQ((u64)r.nwqid, (u64)1, "Rwalk nwqid round-trip");
-    TEST_EXPECT_EQ(r.qids[0].path, (u64)200, "Rwalk qid[0].path round-trip");
+    TEST_EXPECT_EQ(r.body.qids[0].path, (u64)200, "Rwalk qid[0].path round-trip");
 }
 
 // RW-4 round-2 R-B-F1: a LOCAL fid-table-full condition must NOT latch the shared
@@ -1314,6 +1314,20 @@ static int synth_rfsync(u8 *out, size_t cap, u16 tag) {
     return synth_rmsg(out, cap, P9_RFSYNC, tag, NULL, 0);
 }
 
+// A result is a reader's local: before a reply is parsed into it, whatever that kernel
+// stack held is there. `at` is a record's padding, which no field's write reaches, and a
+// ring hands the record to user memory whole (LOOM_OP_GETATTR, LOOM_OP_STATFS).
+static void soil_result(struct p9_dispatch_result *r) {
+    for (size_t i = 0; i < sizeof(*r); i++) ((u8 *)r)[i] = 0xA5u;
+}
+
+static bool gap_is_clear(const void *record, size_t at, size_t end) {
+    if (at >= end) return false;             // the record has no padding there any more
+    for (; at < end; at++)
+        if (((const u8 *)record)[at] != 0) return false;
+    return true;
+}
+
 void test_9p_session_getattr_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, /*root_fid=*/0);
@@ -1329,13 +1343,21 @@ void test_9p_session_getattr_round_trip(void) {
 
     len = synth_rgetattr(g_buf, sizeof(g_buf), tag);
     struct p9_dispatch_result r;
+    soil_result(&r);
     int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
     TEST_EXPECT_EQ(rc, 0,                                "dispatch Rgetattr ok");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TGETATTR,        "result kind = TGETATTR");
-    TEST_EXPECT_EQ(r.attr.valid, (u64)P9_GETATTR_BASIC,  "Rgetattr valid round-trip");
-    TEST_EXPECT_EQ(r.attr.qid.path, (u64)808,            "Rgetattr qid.path");
-    TEST_EXPECT_EQ((u64)r.attr.mode, (u64)0644,          "Rgetattr mode");
-    TEST_EXPECT_EQ(r.attr.size, (u64)999,                "Rgetattr size");
+    TEST_EXPECT_EQ(r.body.attr.valid, (u64)P9_GETATTR_BASIC,  "Rgetattr valid round-trip");
+    TEST_EXPECT_EQ(r.body.attr.qid.path, (u64)808,            "Rgetattr qid.path");
+    TEST_EXPECT_EQ((u64)r.body.attr.mode, (u64)0644,          "Rgetattr mode");
+    TEST_EXPECT_EQ(r.body.attr.size, (u64)999,                "Rgetattr size");
+    size_t qid = __builtin_offsetof(struct p9_attr, qid);
+    TEST_ASSERT(gap_is_clear(&r.body.attr, qid + __builtin_offsetof(struct p9_qid, type) + 1u,
+                             qid + __builtin_offsetof(struct p9_qid, version)),
+        "nothing of the stack is left behind the qid's type");
+    TEST_ASSERT(gap_is_clear(&r.body.attr, __builtin_offsetof(struct p9_attr, gid) + sizeof(u32),
+                             __builtin_offsetof(struct p9_attr, nlink)),
+        "nothing of the stack is left behind the gid");
 }
 
 void test_9p_session_setattr_round_trip(void) {
@@ -1421,13 +1443,17 @@ void test_9p_session_statfs_round_trip(void) {
 
     len = synth_rstatfs(g_buf, sizeof(g_buf), tag);
     struct p9_dispatch_result r;
+    soil_result(&r);
     int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
     TEST_EXPECT_EQ(rc, 0,                                "dispatch Rstatfs ok");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TSTATFS,         "result kind = TSTATFS");
-    TEST_EXPECT_EQ((u64)r.statfs.type, (u64)0x53544D31u, "statfs.type round-trip");
-    TEST_EXPECT_EQ((u64)r.statfs.bsize, (u64)4096,       "statfs.bsize");
-    TEST_EXPECT_EQ(r.statfs.blocks, (u64)1000,           "statfs.blocks");
-    TEST_EXPECT_EQ(r.statfs.fsid, (u64)0xCAFE,           "statfs.fsid");
+    TEST_EXPECT_EQ((u64)r.body.statfs.type, (u64)0x53544D31u, "statfs.type round-trip");
+    TEST_EXPECT_EQ((u64)r.body.statfs.bsize, (u64)4096,       "statfs.bsize");
+    TEST_EXPECT_EQ(r.body.statfs.blocks, (u64)1000,           "statfs.blocks");
+    TEST_EXPECT_EQ(r.body.statfs.fsid, (u64)0xCAFE,           "statfs.fsid");
+    TEST_ASSERT(gap_is_clear(&r.body.statfs, __builtin_offsetof(struct p9_statfs, namelen) + sizeof(u32),
+                             sizeof(struct p9_statfs)),
+        "nothing of the stack is left behind the last field");
 }
 
 // Weft-6a-1: send_weft (read-shaped) -> dispatch Rweft -> the share_id +

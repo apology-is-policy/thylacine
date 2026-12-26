@@ -5688,7 +5688,7 @@ void test_stalk_path_unlink(void) {
         { "/a/.",         0, -(s64)T_E_ISDIR,  NOT_ASKED, "", "unlink(.)" },
         { ".",        RMDIR, -(s64)T_E_INVAL,  NOT_ASKED, "", "rmdir(.)" },
         { "/a/..",        0, -(s64)T_E_ISDIR,  NOT_ASKED, "", "unlink(..)" },
-        { "/a/..",    RMDIR, -(s64)T_E_EXIST,  NOT_ASKED, "", "rmdir(..)" },
+        { "/a/..",    RMDIR, -(s64)T_E_NOTEMPTY, NOT_ASKED, "", "rmdir(..)" },
         { "/nosuch/.", RMDIR, -(s64)T_E_NOENT, NOT_ASKED, "", "a missing parent comes before the dot" },
         { "/nosuch/x",    0, -(s64)T_E_NOENT,  NOT_ASKED, "", "a missing parent" },
         { "/a/b/x",       0, -(s64)T_E_NOTDIR, NOT_ASKED, "", "a file as the parent" },

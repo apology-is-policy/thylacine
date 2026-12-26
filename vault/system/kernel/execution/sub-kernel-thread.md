@@ -291,7 +291,10 @@ wait, set only by the vivarium dispatcher for signal(7)'s list and cleared at
 the syscall exit and around a page-in ([[sub-kernel-notes]]); and since
 2026-12-25 `job_continued`, a job stop of this Proc has ended since the thread last asked whether it may read its
 terminal ([[sub-kernel-jobctl]]): the resume sets it under `threads_lock` before it lifts the stop, the thread clears it before it
-asks; and since
+asks; since 2026-12-25
+`stop_gives_up` (a `u8` of three values, the last byte of that hole): a stop ends the
+handshake its thread is in instead of parking it there, for the one who opens a service's
+name for everybody that waits ([[sub-kernel-ninep-attach]]); and since
 2026-09-30 `note_claim` (a u16 since 2026-11-02, beside `last_cpu`, when `usr2` took a
 bit no byte holds, as `note_target` and `note_direct` did in place), the caught-note
 families this thread has claimed, which

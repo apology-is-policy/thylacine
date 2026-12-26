@@ -9,7 +9,8 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#define POUCH_SOCK_TAG 0x40000000
+/* The library keeps no numbers of its own: the kernel is asked about this one too. */
+#define HIGH 0x40000000
 #define SYS_thyla_handle_flags_get 129
 #define SYS_thyla_handle_flags_set 130
 #define SYS_thyla_handle_dup_to 131
@@ -28,9 +29,8 @@
 #define F_OFD_SETLKW 38
 #endif
 static long results[4];
-static int nresults, calls, live_socket=1, failures, checks;
+static int nresults, calls, failures, checks;
 static long number, a0, a1, a2, numbers[4], args0[4], args1[4];
-static void *pouch_sock_resolve(int fd) { return fd==POUCH_SOCK_TAG && live_socket ? &live_socket : 0; }
 /* SEEK_CUR reads the cursor through the raw call, which says "no cursor" with
  * the kernel's flat -1; SEEK_END reads the size and must not seek. */
 #ifndef SYS_lseek
@@ -165,7 +165,7 @@ int main(void) {
  LRESET(-ENOLCK);CASE("setlk-enolck",tested_fcntl(8,F_SETLK,FL(F_WRLCK,SEEK_SET,0,0,0))==-1 && errno==ENOLCK);
  LRESET(-EINTR);CASE("setlkw-eintr",tested_fcntl(8,F_SETLKW,FL(F_WRLCK,SEEK_SET,0,0,0))==-1 && errno==EINTR && cp_calls==1);
  LRESET(-1);CASE("setlk-old-kernel",tested_fcntl(8,F_SETLK,FL(F_WRLCK,SEEK_SET,0,0,0))==-1 && errno==ENOSYS);
- LRESET(0);CASE("setlk-socket",tested_fcntl(POUCH_SOCK_TAG,F_SETLK,FL(F_WRLCK,SEEK_SET,0,0,0))==-1 && errno==ENOSYS && calls==0);
+ LRESET(-EBADF);CASE("setlk-high-number",tested_fcntl(HIGH,F_SETLK,FL(F_WRLCK,SEEK_SET,0,0,0))==-1 && errno==EBADF && all_x0(HIGH));
  LRESET(0);CASE("setlk-negative",tested_fcntl(-1,F_SETLK,FL(F_WRLCK,SEEK_SET,0,0,0))==-1 && errno==EBADF && calls==0);
  /* flock: the open file owns the whole file; it waits unless LOCK_NB. */
  LRESET(0);CASE("flock-ex",tested_flock(8,LOCK_EX)==0 && calls==1 && number==137 && a1==(1|0x10) && a2==0 && la3==0 && la4==0 && cp_calls==0 && all_x0(8));
@@ -179,7 +179,7 @@ int main(void) {
  LRESET(0);CASE("flock-bad-op-negative",tested_flock(-1,0)==-1 && errno==EINVAL && calls==0);
  LRESET(-EAGAIN);CASE("flock-would-block",tested_flock(8,LOCK_EX|LOCK_NB)==-1 && errno==EWOULDBLOCK);
  LRESET(-EBADF);CASE("flock-ex-rdonly",tested_flock(8,LOCK_EX)==-1 && errno==EBADF);
- LRESET(0);CASE("flock-socket",tested_flock(POUCH_SOCK_TAG,LOCK_EX)==-1 && errno==ENOSYS && calls==0);
+ LRESET(-EBADF);CASE("flock-high-number",tested_flock(HIGH,LOCK_EX)==-1 && errno==EBADF && all_x0(HIGH));
  LRESET(0);CASE("flock-negative",tested_flock(-1,LOCK_EX)==-1 && errno==EBADF && calls==0);
  RESET(1);CASE("get-no-vararg",tested_fcntl(8,F_GETFD)==FD_CLOEXEC && calls==1 && number==129 && a0==8 && all_x0(8));
  RESET(0);CASE("set-translates",tested_fcntl(8,F_SETFD,FD_CLOEXEC)==0 && calls==1 && number==130 && a1==1 && all_x0(8));
@@ -197,20 +197,17 @@ int main(void) {
  RESET(-1);CASE("dup-old-kernel",tested_dup2(8,9)==-1 && errno==ENOSYS && all_x0(8));
  RESET(-EACCES);CASE("alias-policy",tested_dup3(8,9,0)==-1 && errno==EACCES && all_x0(8));
  RESET(1);CASE("self-preserves",tested_dup2(8,8)==8 && number==129 && calls==1 && all_x0(8));
- RESET(0);CASE("socket-get",tested_fcntl(POUCH_SOCK_TAG,F_GETFD)==-1 && errno==ENOSYS && calls==0);
- RESET(0);CASE("socket-set",tested_fcntl(POUCH_SOCK_TAG,F_SETFD,1)==-1 && errno==ENOSYS && calls==0);
- RESET(0);CASE("socket-source",tested_dup2(POUCH_SOCK_TAG,9)==-1 && errno==ENOSYS && calls==0);
- RESET(0);CASE("socket-target",tested_dup2(8,POUCH_SOCK_TAG)==-1 && errno==ENOSYS && calls==0);
- RESET(0);CASE("socket-self",tested_dup2(POUCH_SOCK_TAG,POUCH_SOCK_TAG)==POUCH_SOCK_TAG && calls==0);
- live_socket=0;
- RESET(0);CASE("closed-socket",tested_fcntl(POUCH_SOCK_TAG,F_GETFD)==-1 && errno==EBADF && calls==0);
- RESET(0);CASE("malformed-socket",tested_dup3(8,INT_MAX,0)==-1 && errno==EBADF && calls==0);
+ RESET(-EBADF);CASE("high-number-get",tested_fcntl(HIGH,F_GETFD)==-1 && errno==EBADF && all_x0(HIGH));
+ RESET(-EBADF);CASE("high-number-set",tested_fcntl(HIGH,F_SETFD,1)==-1 && errno==EBADF && all_x0(HIGH));
+ RESET(-EBADF);CASE("high-number-source",tested_dup2(HIGH,9)==-1 && errno==EBADF && all_x0(HIGH) && a1==9);
+ RESET(-EBADF);CASE("high-number-target",tested_dup2(8,HIGH)==-1 && errno==EBADF && all_x0(8) && a1==HIGH);
+ RESET(0);CASE("high-number-self",tested_dup2(HIGH,HIGH)==HIGH && number==129 && all_x0(HIGH));
+ RESET(-EBADF);CASE("highest-target",tested_dup3(8,INT_MAX,0)==-1 && errno==EBADF && all_x0(8) && a1==INT_MAX);
  RESET(-ENOSYS);CASE("explicit-enosys",tested_dup3(8,9,0)==-1 && errno==ENOSYS && all_x0(8));
- live_socket=1;
  /* dup: the lowest free slot is DUP_TO with the LOWEST flag and floor 0. */
  RESET(5);CASE("dup-lowest",tested_dup(8)==5 && calls==1 && number==131 && a0==8 && a1==0 && a2==2);
  RESET(5);CASE("dup-negative",tested_dup(-1)==-1 && errno==EBADF && calls==0);
- RESET(5);CASE("dup-socket",tested_dup(POUCH_SOCK_TAG)==-1 && errno==ENOSYS && calls==0);
+ RESET(5);CASE("dup-high-number",tested_dup(HIGH)==5 && all_x0(HIGH));
  RESET(-1);CASE("dup-lowest-old-kernel",tested_dup(8)==-1 && errno==ENOSYS);
  RESET(-EMFILE);CASE("dup-full",tested_dup(8)==-1 && errno==EMFILE);
  /* F_DUPFD: the floor rides x1; a negative one is the kernel's to refuse. */
@@ -218,14 +215,14 @@ int main(void) {
  RESET(12);CASE("dupfd-cloexec",tested_fcntl(8,F_DUPFD_CLOEXEC,10)==12 && a2==3 && all_x0(8));
  RESET(-EINVAL);CASE("dupfd-negative-floor",tested_fcntl(8,F_DUPFD,-1)==-1 && errno==EINVAL && calls==1 && a1==-1L && all_x0(8));
  RESET(-EBADF);CASE("dupfd-closed",tested_fcntl(8,F_DUPFD,-1)==-1 && errno==EBADF && all_x0(8));
- RESET(12);CASE("dupfd-socket",tested_fcntl(POUCH_SOCK_TAG,F_DUPFD,0)==-1 && errno==ENOSYS && calls==0);
+ RESET(12);CASE("dupfd-high-number",tested_fcntl(HIGH,F_DUPFD,0)==12 && all_x0(HIGH));
  /* F_GETFL: the status word's fields, and nothing from the descriptor flag. */
  RESET(0);CASE("getfl-rdonly",tested_fcntl(8,F_GETFL)==O_RDONLY && calls==1 && number==129 && all_x0(8));
  RESET(OM(1)|0x400);CASE("getfl-wronly-nonblock",tested_fcntl(8,F_GETFL)==(O_WRONLY|O_NONBLOCK) && all_x0(8));
  RESET(OM(2)|0x800|1);CASE("getfl-rdwr-append-no-cloexec",tested_fcntl(8,F_GETFL)==(O_RDWR|O_APPEND) && all_x0(8));
  RESET(OM(3));CASE("getfl-oexec",tested_fcntl(8,F_GETFL)==O_RDONLY && all_x0(8));
  RESET(-EBADF);CASE("getfl-absent",tested_fcntl(8,F_GETFL)==-1 && errno==EBADF && all_x0(8));
- RESET(0);CASE("getfl-socket",tested_fcntl(POUCH_SOCK_TAG,F_GETFL)==-1 && errno==ENOSYS && calls==0);
+ RESET(-EBADF);CASE("getfl-high-number",tested_fcntl(HIGH,F_GETFL)==-1 && errno==EBADF && all_x0(HIGH));
  /* F_SETFL: read the status, refuse what cannot change, set nonblock. */
  RESET2(0,0);CASE("setfl-nonblock",tested_fcntl(8,F_SETFL,O_NONBLOCK)==0 && calls==2 && numbers[0]==129 && numbers[1]==123 && args1[1]==1 && all_x0(8));
  RESET2(0x400,0);CASE("setfl-clear",tested_fcntl(8,F_SETFL,0)==0 && calls==2 && args1[1]==0 && all_x0(8));
@@ -239,7 +236,7 @@ int main(void) {
  RESET(-EBADF);CASE("setfl-absent",tested_fcntl(8,F_SETFL,O_NONBLOCK)==-1 && errno==EBADF && calls==1 && all_x0(8));
  RESET2(0,-EBADF);CASE("setfl-closed-between",tested_fcntl(8,F_SETFL,O_NONBLOCK)==-1 && errno==EBADF && calls==2 && all_x0(8));
  RESET2(0,-1);CASE("setfl-old-kernel",tested_fcntl(8,F_SETFL,O_NONBLOCK)==-1 && errno==ENOSYS && all_x0(8));
- RESET(0);CASE("setfl-socket",tested_fcntl(POUCH_SOCK_TAG,F_SETFL,O_NONBLOCK)==-1 && errno==ENOSYS && calls==0);
+ RESET(-EBADF);CASE("setfl-high-number",tested_fcntl(HIGH,F_SETFL,O_NONBLOCK)==-1 && errno==EBADF && all_x0(HIGH));
  RESET(0);CASE("unknown-command-getown",tested_fcntl(8,F_GETOWN)==-1 && errno==ENOSYS && calls==0);
  /* pipe2: both ends flagged after the pipe exists; a failed set closes both. */
  int pf[2]={-7,-7};
@@ -263,13 +260,10 @@ int main(void) {
  pf[0]=pf[1]=-7;pipe_x0=-EMFILE;CASE("pipe-full-table",shim_pipe(pf)==-1 && errno==EMFILE && pf[0]==-7 && pf[1]==-7);
  pipe_x0=-ENOMEM;CASE("pipe-no-memory",shim_pipe(pf)==-1 && errno==ENFILE && pf[0]==-7 && pf[1]==-7);
  RESET(0);pipe_fail=1;CASE("pipe2-pipe-fails",tested_pipe2(pf,O_CLOEXEC)==-1 && errno==EMFILE && calls==0 && close_calls==0);
- /* pouch_set_cloexec (open, fdopen "e", freopen "e"): a tagged socket never
-  * reaches the native call. */
+ /* pouch_set_cloexec (open, fdopen "e", freopen "e"). */
  RESET(0);CASE("cloexec-native",pouch_set_cloexec(8)==0 && calls==1 && number==130 && a1==1 && all_x0(8));
  RESET(-1);CASE("cloexec-old-kernel",pouch_set_cloexec(8)==-ENOSYS && all_x0(8));
- RESET(0);CASE("cloexec-socket",pouch_set_cloexec(POUCH_SOCK_TAG)==-ENOSYS && calls==0);
- live_socket=0;
- RESET(0);CASE("cloexec-closed-socket",pouch_set_cloexec(POUCH_SOCK_TAG)==-EBADF && calls==0);
- live_socket=1;
+ RESET(0);CASE("cloexec-high-number",pouch_set_cloexec(HIGH)==0 && all_x0(HIGH));
+ RESET(0);CASE("cloexec-negative",pouch_set_cloexec(-1)==-EBADF && calls==0);
  printf("tests=%d failures=%d\n",checks,failures);return !!failures;
 }

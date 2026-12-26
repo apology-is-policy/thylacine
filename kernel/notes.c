@@ -122,6 +122,9 @@ static const struct note_name_entry g_known_notes[] = {
     // IGNORE by default: it is delivered to the TCB (corvus), and a note
     // the TCB does not happen to be reading must never terminate it.
     { NOTE_NAME_SAK,       NOTE_BIT_SAK, NOTE_DFL_IGNORE,    0             },
+    // A process's own word to one of its threads (vote 227). notes_direct_bit alone
+    // admits it: a post to a process is refused by notes_name_user_postable.
+    { NOTE_NAME_THREADINT, NOTE_BIT_THREADINT, NOTE_DFL_IGNORE, 0          },
 };
 #define NOTE_NUM_KNOWN  (sizeof(g_known_notes) / sizeof(g_known_notes[0]))
 
@@ -291,6 +294,7 @@ bool notes_name_user_postable(const char *name) {
     if (notes_name_has_snare_prefix(name)) return false;
     if (notes_name_has_tty_prefix(name)) return false;
     if (notes_name_eq(name, NOTE_NAME_SAK)) return false;
+    if (notes_name_eq(name, NOTE_NAME_THREADINT)) return false;
     return notes_name_to_bit(name) >= 0;
 }
 
@@ -764,6 +768,7 @@ static void notes_drain_caught_note_locked(struct Proc *p, struct NoteQueue *q,
 // group wherever it is aimed.
 
 int notes_direct_bit(const char *name) {
+    if (name && notes_name_eq(name, NOTE_NAME_THREADINT)) return (int)NOTE_BIT_THREADINT;
     if (!notes_name_user_postable(name) || notes_name_is_kill(name)) return -1;
     return notes_name_to_bit(name);
 }
@@ -1017,6 +1022,8 @@ _Static_assert(__builtin_popcount(NOTE_MASK_SUPPORTED) <= NOTE_RING_SPARE,
 // Losing one would be a note its poster was told 0 for: N-2, as kill's re-enqueue.
 // The caller wakes q's hooks once it drops q->lock.
 static void notes_move_to_queue_locked(struct Proc *p, const char *name) {
+    // One thread's wait was meant, and the queue is the process's.
+    if (notes_name_eq(name, NOTE_NAME_THREADINT)) return;
     struct NoteQueue *q = p->notes;
     if (q->count < NOTE_QUEUE_DEPTH || notes_find_locked(q, name, 0u) < 0) {
         if (q->count >= NOTE_RING_SLOTS)

@@ -2303,7 +2303,8 @@ static int sleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
                 // vfork parent would return with its child on its stack), and
                 // only the 9P client's waits set stop_unwinds (the reader's
                 // recv, the rpc sleep, the progress park, the self-pump's wait
-                // for a reply or room), none of which waits so.
+                // for a reply or room, a Tversion whose caller may not park),
+                // none of which waits so.
                 if (unwind == SLEEP_UNWIND_DEATH)
                     extinction("sleep_death_only: a stop-unwinding 9P wait");
                 t->stop_unwound = true;
@@ -3119,6 +3120,8 @@ void sched_tick(void) {
         (void)sched_notify_idle_peer();
 }
 
+// Not inlined: tools/check-kernel-stack.py names it, for a system call that goes no further.
+__attribute__((noinline))
 void preempt_check_irq(void) {
     // Fast path: scheduler isn't initialized OR no preemption pending.
     // Every IRQ-return runs this; keep it cheap. P2-Cd: per-CPU flag.

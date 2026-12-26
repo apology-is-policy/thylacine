@@ -1508,77 +1508,15 @@ int p9_session_send_weftio(struct p9_session *s,
 // Receive: dispatch by tag, apply state mutation.
 // =============================================================================
 
+// The padding too: a ring's getattr and statfs copy their record to user memory as it
+// lies here, and here is a kernel stack. By words, on every reply, and of a type that may
+// alias the fields: else a field's store could be moved in front of its word's.
 static void zero_result(struct p9_dispatch_result *out) {
-    out->kind          = 0;
-    out->fid           = 0;
-    out->new_fid       = 0;
+    typedef u64 __attribute__((__may_alias__)) word;
+    _Static_assert(sizeof(*out) % sizeof(word) == 0, "cleared by words");
+    for (size_t i = 0; i < sizeof(*out) / sizeof(word); i++)
+        ((word *)out)[i] = 0;
     out->bound_new_fid = P9_NOFID;
-    out->bound_exempt  = false;
-    out->op_id         = 0;
-    out->is_error      = false;
-    out->ecode         = 0;
-    out->nwqid         = 0;
-    out->version_msize = 0;
-    out->version_len   = 0;
-    out->version_ptr   = NULL;
-    out->attach_qid.type    = 0;
-    out->attach_qid.version = 0;
-    out->attach_qid.path    = 0;
-    for (size_t i = 0; i < P9_MAX_WALK; i++) {
-        out->qids[i].type    = 0;
-        out->qids[i].version = 0;
-        out->qids[i].path    = 0;
-    }
-    out->open_qid.type    = 0;
-    out->open_qid.version = 0;
-    out->open_qid.path    = 0;
-    out->open_iounit      = 0;
-    out->read_count       = 0;
-    out->read_data        = NULL;
-    out->write_count      = 0;
-    // Metadata family zero-init.
-    out->attr.valid       = 0;
-    out->attr.qid.type    = 0;
-    out->attr.qid.version = 0;
-    out->attr.qid.path    = 0;
-    out->attr.mode        = 0;
-    out->attr.uid         = 0;
-    out->attr.gid         = 0;
-    out->attr.nlink       = 0;
-    out->attr.rdev        = 0;
-    out->attr.size        = 0;
-    out->attr.blksize     = 0;
-    out->attr.blocks      = 0;
-    out->attr.atime_sec   = 0;
-    out->attr.atime_nsec  = 0;
-    out->attr.mtime_sec   = 0;
-    out->attr.mtime_nsec  = 0;
-    out->attr.ctime_sec   = 0;
-    out->attr.ctime_nsec  = 0;
-    out->attr.btime_sec   = 0;
-    out->attr.btime_nsec  = 0;
-    out->attr.gen         = 0;
-    out->attr.data_version = 0;
-    out->statfs.type      = 0;
-    out->statfs.bsize     = 0;
-    out->statfs.blocks    = 0;
-    out->statfs.bfree     = 0;
-    out->statfs.bavail    = 0;
-    out->statfs.files     = 0;
-    out->statfs.ffree     = 0;
-    out->statfs.fsid      = 0;
-    out->statfs.namelen   = 0;
-    out->readdir_count    = 0;
-    out->readdir_data     = NULL;
-    out->created_qid.type    = 0;
-    out->created_qid.version = 0;
-    out->created_qid.path    = 0;
-    out->readlink_target     = NULL;
-    out->readlink_target_len = 0;
-    out->weft_geom.share_id     = 0;
-    out->weft_geom.ring_size    = 0;
-    out->weft_geom.ring_entries = 0;
-    out->weftio_count           = 0;
 }
 
 // Special path for Rversion: tag is NOTAG; not from the tag table;
@@ -1633,12 +1571,12 @@ static void honour_late_walk(struct p9_session *s, struct p9_outstanding *op,
     u16 nwqid;
     if (op->kind == P9_TWALK) {
         if (p9_parse_rwalk(rmsg, len, &tag_check, &nwqid,
-                           out->qids, op->walk_nwname) < 0) return;
+                           out->body.qids, op->walk_nwname) < 0) return;
         if (nwqid != op->walk_nwname) return;
     } else if (op->kind == P9_TWALKGETATTR) {
         const u8 *body = NULL;
         if (p9_parse_rwalkgetattr(rmsg, len, &tag_check, &nwqid,
-                                  out->qids, op->walk_nwname, &body) < 0) return;
+                                  out->body.qids, op->walk_nwname, &body) < 0) return;
         if (nwqid != op->walk_nwname) return;
     } else {
         return;
@@ -1688,7 +1626,7 @@ static int apply_rmsg(struct p9_session *s, struct p9_outstanding *op,
     } else if (op->kind == P9_TWALK) {
         u16 tag_check;
         u16 nwqid;
-        rc = p9_parse_rwalk(rmsg, len, &tag_check, &nwqid, out->qids, op->walk_nwname);
+        rc = p9_parse_rwalk(rmsg, len, &tag_check, &nwqid, out->body.qids, op->walk_nwname);
         if (rc < 0) return -1;
         if (tag_check != tag) return -1;
         // Per 9P2000.L: bind new_fid into the fid table at Rwalk time
@@ -1720,7 +1658,7 @@ static int apply_rmsg(struct p9_session *s, struct p9_outstanding *op,
         u16 nwqid;
         const u8 *body = NULL;
         rc = p9_parse_rwalkgetattr(rmsg, len, &tag_check, &nwqid,
-                                   out->qids, op->walk_nwname, &body);
+                                   out->body.qids, op->walk_nwname, &body);
         if (rc < 0) return -1;
         if (tag_check != tag) return -1;
         // Bind new_fid ONLY on a FULL walk with a real destination -- the
@@ -1827,7 +1765,7 @@ static int apply_rmsg(struct p9_session *s, struct p9_outstanding *op,
         out->write_count = count;
     } else if (op->kind == P9_TGETATTR) {
         u16 tag_check;
-        rc = p9_parse_rgetattr(rmsg, len, &tag_check, &out->attr);
+        rc = p9_parse_rgetattr(rmsg, len, &tag_check, &out->body.attr);
         if (rc < 0) return -1;
         if (tag_check != tag) return -1;
     } else if (op->kind == P9_TSETATTR) {
@@ -1851,7 +1789,7 @@ static int apply_rmsg(struct p9_session *s, struct p9_outstanding *op,
         out->readdir_data  = data;
     } else if (op->kind == P9_TSTATFS) {
         u16 tag_check;
-        rc = p9_parse_rstatfs(rmsg, len, &tag_check, &out->statfs);
+        rc = p9_parse_rstatfs(rmsg, len, &tag_check, &out->body.statfs);
         if (rc < 0) return -1;
         if (tag_check != tag) return -1;
     } else if (op->kind == P9_TFSYNC) {

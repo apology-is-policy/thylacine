@@ -33,6 +33,8 @@ static int deny_probe, query_error;
 #define QUERY_MODE 1
 #endif
 static int descriptor_flags[256], want_count=3;
+/* The number that is a service's post and no file, -1 for none. */
+static int post = -1;
 static int handles[256], spawned[16], nspawned, calls, opens, fails;
 /* What the kernel was handed: the program's name, the child's directory ("" for
  * no tail), its environment; and the last path opened in the parent. */
@@ -90,6 +92,8 @@ static long mock_syscall1(long number, long arg) {
         if (query_error) return -query_error;
         return arg < 0 || arg >= 256 || !handles[arg] ? -EBADF : descriptor_flags[arg];
     }
+    if (number == SYS_thyla_fd_devclass)
+        return arg < 0 || arg >= 256 || !handles[arg] || arg == post ? -EBADF : 'c';
     if (number == SYS_thyla_close) return mock_close((int)arg);
     assert(number == SYS_thyla_spawn_full_argv);
     struct pouch_spawn_args *sa = (void *)(uintptr_t)arg;
@@ -116,7 +120,7 @@ static long mock_syscall1(long number, long arg) {
     if (got_group > 0 && got_group != LIVE_GROUP) return -EACCES;
     assert(nspawned <= 16);
     for (int i = 0; i < nspawned; ++i) {
-        if (fds[i] >= 256 || !handles[fds[i]]) return -1;
+        if (fds[i] >= 256 || !handles[fds[i]] || (int)fds[i] == post) return -1;
         spawned[i] = handles[fds[i]];
     }
     return 42;
@@ -160,7 +164,7 @@ static void reset(void) {
     memset(spawned, 0, sizeof spawned);
     for (int i = 0; i < 3; ++i) handles[i] = 100 + i;
     handles[8] = 108; handles[100] = 200;
-    calls = opens = nspawned = 0; deny_probe = -1; query_error = 0;
+    calls = opens = nspawned = 0; deny_probe = post = -1; query_error = 0;
     got_name[0] = got_cwd[0] = got_open[0] = found[0] = 0; search_path = NULL;
     memset(got_env, 0, sizeof got_env);
     got_group = -1; got_probe[0] = 0;
@@ -174,7 +178,7 @@ static void check(const char *name, int want, int stdout_object, int want_opens)
     int r = pouch_spawn_under_test(&pid, "/child", &fa, NULL, argv, NULL);
     int ok = r == want && opens == want_opens && !memcmp(before, handles, sizeof before) && !memcmp(before_flags,descriptor_flags,sizeof before_flags);
     if (!want) ok &= calls == 1 && pid == 42 && nspawned == want_count && spawned[1] == stdout_object;
-    else ok &= calls == (want == ENOENT ? 1 : 0) && pid == -123;
+    else ok &= calls == (want == ENOENT || want == EIO) && pid == -123;
     printf("%s %s: result=%d spawn=%d opens=%d stdout=%d\n", ok ? "PASS" : "FAIL", name, r, calls, opens, spawned[1]);
     fails += !ok;
 }
@@ -274,6 +278,16 @@ int main(void) {
     check("flagged-trailing-stream-excluded",0,101,0);
     reset(); descriptor_flags[1]|=1;
     check("flagged-interior-stream-refused",EINVAL,0,0);
+    reset(); post = 2; want_count = 2;
+    check("a-listener-where-a-stream-was-is-left-out", 0, 101, 0);
+    reset(); handles[1] = handles[2] = 0; post = 0; want_count = 0;
+    check("a-listener-and-no-stream", 0, 0, 0);
+    reset(); post = 2; add(FDOP_OPEN, 2, 0);
+    check("a-stream-opened-in-a-listeners-place", 0, 101, 1);
+    reset(); post = 2; add(FDOP_DUP2, 2, 2);
+    check("a-listener-asked-for-is-refused", EIO, 0, 0);
+    reset(); post = 8; add(FDOP_DUP2, 1, 8);
+    check("a-listener-asked-for-as-output-is-refused", EIO, 0, 0);
     reset(); descriptor_flags[1]|=1; add(FDOP_DUP2,1,1);
     check("spawn-self-action-clears-child-flag",0,101,0);
     reset(); descriptor_flags[1]|=1; add(FDOP_DUP2,1,8);

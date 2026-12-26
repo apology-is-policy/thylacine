@@ -261,6 +261,9 @@ Lictor take one free of its first retire as refused
 `THYLACINE_TEST_DEAF_INPUT=1` appends `thylacine.test-deaf-input`, which has a test-mode
 Lictor switch off the interrupts of its input devices
 (`tools/interactive/ls-graphical-keys-deaf.exp`).
+
+`THYLACINE_TEST_NET_AWAY=1` appends `thylacine.test-net-away`, which has a probes build's joey
+kill netd just before it opens `/srv/net` (`tools/interactive/net-again-boot.exp`).
 `THYLACINE_TEST_STALL_FOR=1` appends `thylacine.test-stall-for`, which allows
 `warp-prove stall MS` to have a test-mode Lictor stall its engine for that long
 (`tools/interactive/ls-gpu-stall.exp`, `ls-halcyon-session-stall.exp`).

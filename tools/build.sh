@@ -461,6 +461,20 @@ build_kernel() {
         || { echo "==> deferring-lock helper check FAILED -- take the lock through its helper" >&2
              echo "    (client_lock, dpl_lock, proc_table_lock_acquire)" >&2
              exit 1; }
+    # A kernel stack that overflows ends the machine, and no function shows which
+    # call chain is the deepest: added up from the linked ELF, 3 KiB of the 16 have
+    # to stay free. A sanitizer's frames are its own. Fatal, self-testing.
+    echo "==> kernel stack check"
+    if [[ -n "$sanitize_cmake" ]]; then
+        python3 "$REPO_ROOT/tools/check-kernel-stack.py" --self-test || exit 1
+        echo "    not measured: the frames of a sanitizer build are the sanitizer's"
+    else
+        python3 "$REPO_ROOT/tools/check-kernel-stack.py" --self-test \
+            && python3 "$REPO_ROOT/tools/check-kernel-stack.py" --elf "$KERNEL_BUILD/thylacine.elf" \
+            || { echo "==> kernel stack check FAILED -- what lies on the stack: a big local, a" >&2
+                 echo "    deeper chain (--show prints it), or a call it cannot follow (ARCH 8.12)" >&2
+                 exit 1; }
+    fi
     # A plain volatile access to device memory leaves the instruction form to
     # the compiler, and a hypervisor cannot emulate a writeback form (QEMU's
     # HVF backend asserts, KVM refuses). Textual, fatal, self-testing.
@@ -2829,6 +2843,7 @@ VIVEOF
 #   which BSD and GNU patch print in the same form.
 #   -N: a patch already in the tree fails. -t alone answers it by
 #   applying it in reverse, exit 0, which takes its bytes out again.
+#   -E: a file the patch deletes goes; BSD patch leaves it empty without.
 #   check-hunk-context.py: GNU patch matches a hunk with less trailing
 #   than leading context only at the end of its file, where BSD patch
 #   matches it anywhere, so a patch applied here could fail there.
@@ -2837,7 +2852,7 @@ apply_patch_exact() {
     name="$(basename "$p")"
     python3 "$REPO_ROOT/tools/check-hunk-context.py" "$tree" "$p" >&2 \
         || { echo "==> $label: $name has a hunk GNU patch cannot place" >&2; exit 1; }
-    out="$(patch --verbose -p1 -t -N -F 0 -d "$tree" -i "$p" 2>&1)" \
+    out="$(patch --verbose -E -p1 -t -N -F 0 -d "$tree" -i "$p" 2>&1)" \
         || { echo "$out" >&2; echo "==> $label: $name does not apply" >&2; exit 1; }
     if grep -Eq '^Hunk #.*(offset|fuzz)' <<< "$out"; then
         grep -E '^Hunk #' <<< "$out" >&2
@@ -3975,7 +3990,10 @@ build_stratum_pool_fixture() {
         # within stratum-mkfs's parse_hex64 bound.
         mkfs_seed="0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
     fi
-    echo "==> stratum pool fixture: seed=$mkfs_seed (set THYLACINE_MKFS_SEED=<hex64> to pin, THYLACINE_MKFS_PRESERVE=1 to reuse existing files)"
+    # The image's own choice, never the build machine's: mkfs's default asks the
+    # processor it runs on, and the pool is read on another one.
+    local mkfs_cipher="${THYLACINE_MKFS_CIPHER:-aegis256}"
+    echo "==> stratum pool fixture: cipher=$mkfs_cipher, seed=$mkfs_seed (set THYLACINE_MKFS_SEED=<hex64> to pin, THYLACINE_MKFS_PRESERVE=1 to reuse existing files)"
 
     # Reproducible regenerate: blow away existing files so stratum-mkfs
     # doesn't reuse the previous keyfile (which would otherwise mismatch
@@ -4101,11 +4119,13 @@ build_stratum_pool_fixture() {
     disk_floor_check "the pool generate ($pool_img, size=$pool_size)"
     echo "==> generating stratum pool fixture ($pool_img, system.key, size=$pool_size)"
     "$mkfs_bin" "$pool_img" --size "$pool_size" --keyfile "$keyfile" \
-            --seed "$mkfs_seed" --root-uid "$bake_owner" --root-gid "$bake_owner" \
+            --seed "$mkfs_seed" --cipher "$mkfs_cipher" \
+            --root-uid "$bake_owner" --root-gid "$bake_owner" \
             >/dev/null 2>&1 || {
         echo "==> stratum-mkfs failed; rerunning with stderr visible" >&2
         "$mkfs_bin" "$pool_img" --size "$pool_size" --keyfile "$keyfile" \
-            --seed "$mkfs_seed" --root-uid "$bake_owner" --root-gid "$bake_owner"
+            --seed "$mkfs_seed" --cipher "$mkfs_cipher" \
+            --root-uid "$bake_owner" --root-gid "$bake_owner"
         exit 2
     }
 
@@ -4114,7 +4134,7 @@ build_stratum_pool_fixture() {
         exit 1
     fi
     echo "==> stratum pool fixture: $(wc -c < "$pool_img" | tr -d ' ') bytes ($pool_img), $(wc -c < "$keyfile" | tr -d ' ') bytes ($keyfile)"
-    ledger "pool.img + system.key: REGENERATED (fresh random key, seed=$mkfs_seed) -- the ramfs MUST be re-baked so /bin/system.key matches"
+    ledger "pool.img + system.key: REGENERATED (fresh random key, seed=$mkfs_seed, cipher=$mkfs_cipher) -- the ramfs MUST be re-baked so /bin/system.key matches"
 
     # WHAT ACTUALLY WENT INTO THIS POOL, written where a HOST-side gate can read
     # it. The #101/#139 family keeps recurring because the optional payloads have
@@ -4128,7 +4148,7 @@ build_stratum_pool_fixture() {
     # cannot tell "not built" from "broken" reports the wrong one, loudly.
     #
     # A guard must ask what the MINT decided, not re-derive it from an input.
-    printf 'clade=%s\ngoroot=%s\nowner=%s\nnot-for-people=%s\n' "$bake_clade" "$bake_goroot" \
+    printf 'cipher=%s\nclade=%s\ngoroot=%s\nowner=%s\nnot-for-people=%s\n' "$mkfs_cipher" "$bake_clade" "$bake_goroot" \
         "$([[ "$first_start" == ON ]] && echo none || echo baked)" "$(bc_not_for_people | sed 's/=n//g')" > "$BUILD_DIR/pool-contents"
 
     # P6-pouch-stratumd-boot 16c: populate the freshly-formatted pool with
@@ -7489,6 +7509,11 @@ OPENSSL_SHA256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 # async switches stacks with ucontext, which musl has not; afalg is a Linux
 # socket family.
 OPENSSL_OPTIONS=( linux-aarch64 no-shared no-module no-dso no-async no-afalgeng )
+# Upstream's switch for a system without IPv6, which would else be taken from
+# AF_INET6 being defined; netd speaks IPv4 (NET-DESIGN section 18). Not among the
+# options, because no recipe asks for it: the recording stands with and without.
+OPENSSL_DEFINES=( -DOPENSSL_USE_IPV6=0 )
+
 # --- Boosty B-3l: libpsl (which names may not hold a cookie) and curl. Pins
 # mirror [cache.libpsl] and [cache.curl]. ---
 PSL_VER="0.23.3"
@@ -8125,7 +8150,7 @@ build_openssl() {
     # Every input by content: the pin, the patches, the recording (it names the
     # programs to link), the linking tool, the compiler wrapper, and libc.
     local in_sums; in_sums="$(shasum -a 256 "${patches[@]}" "$rec/recording.json" "$onebin" "$cc" "$sysroot/lib/libc.a" | awk '{print $1}' | tr '\n' ' ')"
-    local want_stamp="$OPENSSL_SHA256 | $in_sums| ${OPENSSL_OPTIONS[*]}"
+    local want_stamp="$OPENSSL_SHA256 | $in_sums| ${OPENSSL_OPTIONS[*]} ${OPENSSL_DEFINES[*]}"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
         ledger "$name: REUSED (cached + up-to-date)"
@@ -8144,7 +8169,7 @@ build_openssl() {
     # No LDFLAGS=-static here: Configure answers it by leaving out threads and
     # -fPIC, that is by a library without locks.
     ( cd "$base/build" && env -u LDFLAGS CC="$cc" AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" \
-        perl "../src/$top/Configure" "${OPENSSL_OPTIONS[@]}" --prefix=/usr --openssldir=/etc/ssl --libdir=lib ) \
+        perl "../src/$top/Configure" "${OPENSSL_OPTIONS[@]}" "${OPENSSL_DEFINES[@]}" --prefix=/usr --openssldir=/etc/ssl --libdir=lib ) \
         > "$base/configure.log" 2>&1 \
         || { echo "==> $name: Configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
     make -C "$base/build" -j"$jobs" build_libs > "$base/build.log" 2>&1 \

@@ -31,8 +31,8 @@ Names are strings, not numbers — the Plan 9 model — bounded by
 
 `g_known_notes[]` in `kernel/notes.c` is the authoritative set: a name not in
 it is refused at post. Fourteen names are deliverable, in classes that differ by
-**who may post** and **what an uncaught one does**: the open class, the `tty:`
-class and `sak` (all below). The table also records, per name, the POSIX signal
+**who may post** and **what an uncaught one does**: the open class, `threadint`, the
+`tty:` class and `sak` (all below). The table also records, per name, the POSIX signal
 a death by that note reports to a packed wait (gcpark-b; "The death signal"
 below).
 
@@ -52,6 +52,17 @@ below).
 for first regardless of FIFO position, ignores the per-Thread mask, ignores
 `in_handler`, and is invisible to the fd-read path — a Proc reading
 `/dev/notes` must not be able to consume its own kill.
+
+### `threadint` — a process, to a thread of its own
+
+| name | arg | default if uncaught |
+|---|---|---|
+| `threadint` | 0 | none: ignored (registered 2026-12-25, operator vote 227) |
+
+`SYS_POSTNOTE_TID` alone takes the name (`notes_direct_bit`); `SYS_POSTNOTE` refuses it
+(`notes_name_user_postable`), from the process itself too. So no other process can end a
+thread's wait with it, and it is never in the queue: a process that reads its notes from the
+fd does not see it. No signal has it on either boundary-line, and it records no death.
 
 ### `tty:` class — kernel-post only, catchable
 
@@ -165,8 +176,9 @@ per-Proc, so a multi-thread Proc can route different notes to different
 threads.
 
 `INTERRUPT` 0 · `KILL` 1 · `PIPE` 2 · `CHILD_EXIT` 3 · `SNARE` 4 · `TTY` 5 ·
-`SAK` 6 · `TERM` 7 · `USR1` 8 · `USR2` 9, with `NOTE_MASK_SUPPORTED = 0x3ff` (0x3f
-until `sak`, 0x7f until `term`, 0xff until `usr1`).
+`SAK` 6 · `TERM` 7 · `USR1` 8 · `USR2` 9 · `THREADINT` 10, with
+`NOTE_MASK_SUPPORTED = 0x7ff` (0x3f until `sak`, 0x7f until `term`, 0xff until `usr1`,
+0x3ff until `threadint`).
 
 Two bits cover **families**, one bit each: masking `NOTE_BIT_TTY` defers all
 five tty names, and `NOTE_BIT_SNARE` would defer all eight snare names.

@@ -13,7 +13,7 @@ locks: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 18", "specs/handles.tla", "specs/handle_slots.tla"]
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## A take's sync across the table (B-3h3, 2026-11-02)
 
@@ -264,7 +264,7 @@ DUP_LOWEST flag is this call with the target as the floor.
 omode (unmasked: access mode, OTRUNC, OAPPEND) and whether its calls wait
 (`nonblock_locked`) in ONE lock hold,
 so F_GETFD and F_GETFL describe the same occupant of the slot; a non-Spoor
-reports omode 0 and blocking. HANDLE_FLAGS_GET packs it (access mode at bits
+reports omode 0 and blocking, but for a `/srv` listener (below). HANDLE_FLAGS_GET packs it (access mode at bits
 8-9, NONBLOCK bit 10, APPEND bit 11); the Linux phenotype's F_GETFL reads it
 too and now reports O_APPEND. `handles.status_word` drives the word through
 the handler with each field at its own bit.
@@ -323,6 +323,11 @@ domains (fork shares the Spoor across tables; CDEBUGOWNER is written under
 lifetime and serializes nothing. A non-Spoor handle is a no-op success, as
 Linux permits F_SETFL on any fd. `get_status_flags` reports the access mode
 (`s->mode & 3`) and the CNONBLOCK bit.
+
+**A `/srv` listener is no Spoor and keeps the flag with its post** (vote 222,
+2026-12-25; [[sub-kernel-devsrv]]). `listener_hold_locked` takes a hold on the listener's
+registry under the table lock; the flag is read or written after that lock is given back,
+under the registry's own, so the two never nest. It reports ORDWR, as a socket does.
 
 **A file whose Dev has `read_now` keeps it for each handle instead** (a hypha's end; operator
 vote 17, 2026-12-22, [[dec-2026-12-22-b4-confinement]]). Its holders can be processes that need

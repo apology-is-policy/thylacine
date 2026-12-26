@@ -45,11 +45,11 @@ _Static_assert(VIV_NATIVE_CEILING == SYS__NATIVE_TOP - 1,
                "bump the constant to match the new top and re-run that check.");
 
 // Every row that discharges its collision re-check by the ceiling argument
-// rather than by a per-number one. The lowest such number is setuid (146);
+// rather than by a per-number one. The lowest such number is setpgid (154);
 // execve (221) is the newest. If the ceiling ever rises past one of these, the
 // build stops and the reader is forced back to the argument instead of inheriting
 // a claim that has quietly become false.
-_Static_assert(VIV_LINUX_SETUID > VIV_NATIVE_CEILING,
+_Static_assert(VIV_LINUX_SETPGID > VIV_NATIVE_CEILING,
                "the rows above rt_sigreturn argue by the ceiling");
 // SYS_ACCOUNT at 140 (votes 47 and 48) lifted the ceiling over rt_sigreturn and
 // setpriority. setpriority has no row, so a Linux Proc takes ENOSYS before the native
@@ -92,6 +92,13 @@ _Static_assert(VIV_LINUX_SETGID == SYS_OFFER, "revisit setgid / OFFER collision 
 // argument is SYS_HYPHA's: the native call gives the caller what was offered to it, and
 // a native program mis-declared as Linux reads ENOSYS.
 _Static_assert(SYS_CLAIM == 145, "revisit Linux setreuid's row on renumber");
+// SYS_VECTOR_IO at 146 (vote 225) collides with setuid, a VIV_TIER2 row like setgid's,
+// so a Linux Proc never reaches the native call. A native program mis-declared as Linux
+// has its vector_io(fd, ...) read as setuid(fd): EPERM, or 0 when the fd's number is its
+// own uid, which says that no byte moved, and none did. A change of the row to
+// TRANSLATED must re-argue this.
+_Static_assert(VIV_LINUX_SETUID == SYS_VECTOR_IO,
+               "revisit setuid / VECTOR_IO collision on renumber");
 // SYS_POSTNOTE_TID at 138 (vote 2026-11-02) lifted the ceiling over 135..138.
 // Linux rt_sigqueueinfo (138) collides with it. The row is VIV_ENOSYS, so a Linux
 // Proc never reaches the post (tgkill is how it names a thread). A native program
@@ -224,7 +231,6 @@ _Static_assert(VIV_LINUX_GETTID > VIV_NATIVE_CEILING,
 // getpgid/getsid renumbers cannot mis-dispatch onto a native number and the
 // setsid/setpgid shells face no sub-ceiling collision argument.
 _Static_assert(VIV_LINUX_SETSID  > VIV_NATIVE_CEILING, "setsid above the ceiling");
-_Static_assert(VIV_LINUX_SETPGID > VIV_NATIVE_CEILING, "setpgid above the ceiling");
 _Static_assert(VIV_LINUX_GETPGID > VIV_NATIVE_CEILING, "getpgid above the ceiling");
 _Static_assert(VIV_LINUX_GETSID  > VIV_NATIVE_CEILING, "getsid above the ceiling");
 
@@ -2058,6 +2064,7 @@ bool viv_signote_is_deliverable(enum viv_signote note) {
     case VIV_SIGNOTE_TERM:
     case VIV_SIGNOTE_USR1:
     case VIV_SIGNOTE_USR2:
+    case VIV_SIGNOTE_THREADINT:
     case VIV_SIGNOTE_KILL:
     case VIV_SIGNOTE_PIPE:
     case VIV_SIGNOTE_CHILD_EXIT:
@@ -3350,6 +3357,7 @@ enum viv_signote viv_signote_from_note_name(const char *name) {
     if (viv_name_eq(name, NOTE_NAME_TERM))       return VIV_SIGNOTE_TERM;
     if (viv_name_eq(name, NOTE_NAME_USR1))       return VIV_SIGNOTE_USR1;
     if (viv_name_eq(name, NOTE_NAME_USR2))       return VIV_SIGNOTE_USR2;
+    if (viv_name_eq(name, NOTE_NAME_THREADINT))  return VIV_SIGNOTE_THREADINT;
     if (viv_name_eq(name, NOTE_NAME_KILL))       return VIV_SIGNOTE_KILL;
     if (viv_name_eq(name, NOTE_NAME_PIPE))       return VIV_SIGNOTE_PIPE;
     if (viv_name_eq(name, NOTE_NAME_CHILD_EXIT)) return VIV_SIGNOTE_CHILD_EXIT;
@@ -3371,6 +3379,7 @@ const char *viv_signote_note_name(enum viv_signote note) {
     case VIV_SIGNOTE_TERM:       return NOTE_NAME_TERM;
     case VIV_SIGNOTE_USR1:       return NOTE_NAME_USR1;
     case VIV_SIGNOTE_USR2:       return NOTE_NAME_USR2;
+    case VIV_SIGNOTE_THREADINT:  return NOTE_NAME_THREADINT;
     case VIV_SIGNOTE_KILL:       return NOTE_NAME_KILL;
     case VIV_SIGNOTE_PIPE:       return NOTE_NAME_PIPE;
     case VIV_SIGNOTE_CHILD_EXIT: return NOTE_NAME_CHILD_EXIT;
@@ -3414,6 +3423,7 @@ bool viv_signote_default_is_ignore(enum viv_signote note) {
     case VIV_SIGNOTE_CHILD_EXIT:
     case VIV_SIGNOTE_TTY_WINCH:
     case VIV_SIGNOTE_TTY_CONT:
+    case VIV_SIGNOTE_THREADINT:
         return true;
 
     // Everything else terminates, stops, or has no note. TTY_SUSP and TTY_TTIN are
@@ -3815,6 +3825,9 @@ u64 viv_sigset_to_notemask(u64 sigset, const struct viv_notebit_map *m) {
         // than lossy, because nothing can deliver it either. Declining the
         // whole call instead would refuse the wide masks musl routinely sends.
         case VIV_SIGNOTE_NONE: break;
+
+        // No signal's: viv_signal_note never answers it.
+        case VIV_SIGNOTE_THREADINT: break;
         }
     }
     return out;
@@ -3926,24 +3939,6 @@ enum viv_verdict vivarium_wait4_decide(u64 options, u64 rusage,
 // The startup batch (#150). The pure halves; their uaccess shells are in
 // syscall.c::viv_tier2.
 // -----------------------------------------------------------------------------
-
-enum viv_verdict vivarium_writev_decide(u64 iovcnt, u32 *out_count) {
-    if (!out_count) return VIV_FORWARD;
-
-    // Linux's third argument is an `int`, so the guest's own view of a value
-    // with bit 31 set is NEGATIVE, and Linux answers EINVAL. Comparing the
-    // register as u64 against UIO_MAXIOV rejects both that case and a genuinely
-    // huge count in one test -- no sign-extension reasoning required, because
-    // every value Linux would call negative is far above 1024 when read
-    // unsigned.
-    if (iovcnt > (u64)VIV_UIO_MAXIOV) return VIV_FORWARD;
-
-    // Zero IS in domain. Linux looks the fd up before it looks at the array, so
-    // writev(badfd, whatever, 0) is EBADF rather than 0 -- the shell reproduces
-    // that by issuing a zero-length write instead of returning 0 here.
-    *out_count = (u32)iovcnt;
-    return VIV_TRANSLATED;
-}
 
 bool vivarium_writev_accumulate(u64 *total, u64 add) {
     if (!total) return false;

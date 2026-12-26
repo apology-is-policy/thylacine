@@ -4244,7 +4244,9 @@ int proc_note_thread(struct Proc *p, int tid, const char *name, struct Proc *sen
     if (!to_queue) return 0;
 
     // A self-managing Proc reads its notes from an fd, which has no per-thread
-    // reader, and runs no handler: the note joins the queue.
+    // reader, and runs no handler: the note joins the queue. One that means a single
+    // thread's wait says nothing there, and with no handler it is ignored.
+    if (bit == (int)NOTE_BIT_THREADINT) return 0;
     int rc = notes_post(p, name, 0u, sender, false);
     if (rc == 0) {
         proc_interrupt_terminate_wake(p);

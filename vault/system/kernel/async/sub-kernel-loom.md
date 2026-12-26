@@ -475,6 +475,9 @@ through dev9p's one conversion, which already reports the cape's owner.
 directly, so its completion copy applies the cape itself: the cape's uid and gid
 replace the server's and are marked valid, as the kernel's own stat reports
 them. Userspace sees the owner the kernel's DAC enforces.
+The record goes out whole, padding included, and so does `STATFS`'s; the
+padding is 0 because the session clears a result by words before it parses a
+reply ([[sub-kernel-ninep-session]]).
 `9p_client.loom_cape` holds both rules.
 
 ### Back-pressure at submit, not at completion

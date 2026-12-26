@@ -113,7 +113,7 @@ struct Thread;
 // answered 0 for and that must move to the queue cannot be refused, and it takes
 // one of these unless a note of its name is queued (notes_move_to_queue_locked).
 // One per family suffices; notes.c asserts it.
-#define NOTE_RING_SPARE   10u
+#define NOTE_RING_SPARE   11u
 #define NOTE_RING_SLOTS   (NOTE_QUEUE_DEPTH + NOTE_RING_SPARE)
 
 // Coalesce threshold: when count >= this, kernel-synthetic posters of an
@@ -176,14 +176,20 @@ struct Thread;
 #define NOTE_BIT_USR1        8u
 #define NOTE_BIT_USR2        9u
 
+// The `threadint` note (operator vote 227; docs/ERRORS.md "The note to a thread's
+// wait"): a process ends a wait of one of its own threads. It goes to one thread, by
+// SYS_POSTNOTE_TID; no other process can post it, nor the process to itself as a whole.
+// Ignored unless a handler takes it. Its own bit, so that a mask for it holds no other.
+#define NOTE_BIT_THREADINT   10u
+
 // F4 audit close: includes NOTE_BIT_SNARE (bit 4) for the snare:*
 // family even though no v1.0 consumer exists; reserves the bit
 // position for v1.x. PTY-1b adds NOTE_BIT_TTY (bit 5), live. IM-1 adds
 // NOTE_BIT_SAK (bit 6), live. The signal chunk adds NOTE_BIT_TERM (bit 7), live.
-// The user-defined pair takes bits 8 and 9. A family word is therefore wider than
+// The user-defined pair takes bits 8 and 9, `threadint` bit 10. A family word is therefore wider than
 // a byte: Thread's note_target, note_claim and note_direct are u16, and
 // Proc.note_caught holds latch and claim in a u32. notes.c asserts each fits.
-#define NOTE_MASK_SUPPORTED  0x3ffu
+#define NOTE_MASK_SUPPORTED  0x7ffu
 
 // Thread.note_wait_flags. MASK_HELD: this call runs under a mask of its own, and
 // note_saved_mask holds the thread's. NOHAND: the tail re-issues the call if it
@@ -310,6 +316,12 @@ _Static_assert(sizeof(NOTE_NAME_TERM) <= NOTE_NAME_MAX,
 _Static_assert(sizeof(NOTE_NAME_USR1) <= NOTE_NAME_MAX &&
                sizeof(NOTE_NAME_USR2) <= NOTE_NAME_MAX,
                "NOTE_NAME_USR1 and NOTE_NAME_USR2 do not fit NOTE_NAME_MAX");
+
+// A process's own, to one of its threads (NOTE_BIT_THREADINT).
+#define NOTE_NAME_THREADINT "threadint"
+
+_Static_assert(sizeof(NOTE_NAME_THREADINT) <= NOTE_NAME_MAX,
+               "NOTE_NAME_THREADINT does not fit NOTE_NAME_MAX");
 
 // `snare:*` family — kernel-synthetic notes posted on EL0 unhandled
 // fault. Per docs/ERRORS.md "Fault-note naming". Each name fits within
