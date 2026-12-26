@@ -1,0 +1,62 @@
+#!/bin/bash
+# keeptest.sh PROGRAM DIR [LOADS]: what a page leaves behind is found again by the next run, all of it under HOME, and nothing without one. DIR (new) holds everything; keep.html and
+# sites.html and keepserve.py lie beside this script. One line "KEEP ok|RED what" per check; KEEP END with the number of reds on every way out. PROGRAM takes `--keep URL OUT.png W H SECONDS`.
+set -uo pipefail
+b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); red=0; srv=
+trap '[ -z "$srv" ] || kill "$srv"; echo "KEEP END $red red"' EXIT
+say() { if [ "$1" = 0 ]; then echo "KEEP ok $2"; else echo "KEEP RED $2"; red=$((red+1)); fi; }
+mkdir "$d/www" "$d/home" "$d/cwd"; cp "$here/keep.html" "$here/sites.html" "$d/www/"; cd "$d/cwd" || exit 1
+python3 "$here/keepserve.py" "$d/www" 8731 8732 "$d/own.crt" > "$d/server.log" 2>&1 & srv=$!
+for _ in $(seq 100); do grep -q SERVING "$d/server.log" && break; sleep .1; done; grep -q SERVING "$d/server.log"; say $? "the server is up"
+u=http://127.0.0.1:8731/keep.html?served
+# The network's process may write for some seconds after the program has ended: nothing is looked at before it is gone.
+gone() { local i; for i in $(seq 80); do pgrep -f '^WebKit(Network|Web)Process ' > /dev/null || return 0; sleep .1; done; say 1 "$1: a process is left 8 seconds after the end"; }
+run() { local n=$1 want=$2; shift 2; "$@" > "$d/$n.out" 2>&1; gone "$n"; grep -qF "its title is \"$want\"" "$d/$n.out"; say $? "$n: wanted \"$want\", got $(grep -oE 'its title is ".*|did not load.*|not done after.*' "$d/$n.out" | head -n 1 | cut -c1-200)"; }
+run first "keep: first" env HOME="$d/home" "$b" --keep "$u" "$d/first.png" 640 480 60
+run again "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/again.png" 640 480 60
+run third "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/third.png" 640 480 60
+# Without --keep the session is a private one, and those keep no Blob in a database (webkit.org/b/156347); everything else is there.
+run passing "keep: blob was not written: Error preparing Blob/File data to be stored in object store" env HOME="$d/home" "$b" "$u" "$d/passing.png" 640 480 60
+run homeless "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless.png" 640 480 60
+run homeless-again "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless2.png" 640 480 60
+[ -s "$d/home/lib/webkit/data/cookies/cookies.db" ]; say $? "the cookies lie in lib/webkit/data/cookies/cookies.db"
+mkdir "$d/frames"; run frames "frames: one.localhost two.localhost" env HOME="$d/frames" "$b" --keep http://127.0.0.1:8731/frames "$d/frames.png" 320 240 60
+left=$(ls -dA /tmp/WebKit* /tmp/Blob* 2> /dev/null | tr '\n' ' '); [ -z "$left" ]; say $? "nothing is left in /tmp: $left"
+left=$(ls -A "$d/cwd" | tr '\n' ' '); [ -z "$left" ]; say $? "nothing is left where the program was started: $left"
+other=$(cd "$d/home" && find . -mindepth 1 -maxdepth 2 ! -path ./lib ! -path ./lib/webkit | tr '\n' ' '); [ -z "$other" ]; say $? "nothing else is in the home: $other"
+mode=$(stat -c %a "$d/home/lib/webkit" 2> /dev/null || stat -f %Lp "$d/home/lib/webkit"); [ "$mode" = 700 ]; say $? "the directory of the data is closed to others: $mode"
+# One site's cookies and another site's page: none that says SameSite (nor one that says nothing) goes along, but for the walk to the site itself.
+mkdir "$d/sites"; o=http://localhost:8731 t=http://127.0.0.1:8731
+run sites-own "sites: own lax none odd plain strict written, script ended lax none odd plain strict written" env HOME="$d/sites" "$b" --keep "$o/sites.html" "$d/sites1.png" 640 480 60
+run sites-other "sites: asked none, then latenone none, moved latenone none, framed latenone none" env HOME="$d/sites" "$b" --keep "$t/sites.html" "$d/sites2.png" 640 480 60
+run sites-walk "saw: latenone lax none odd plain" env HOME="$d/sites" "$b" --keep "$t/hop?$o/saw" "$d/sites3.png" 640 480 60
+run sites-direct "saw: latenone lax none odd plain strict written" env HOME="$d/sites" "$b" --keep "$o/saw" "$d/sites4.png" 640 480 60
+run turned "turned: plain" "$b" "$o/turn" "$d/turned.png" 320 240 60
+mkdir "$d/flood"; run flood "flood: done" env HOME="$d/flood" "$b" --keep "$o/flood" "$d/flood.png" 320 240 60
+n=$(python3 -c 'import sqlite3,sys; c=[r[0] for r in sqlite3.connect(sys.argv[1]).execute("SELECT name FROM Cookie")]; print(len(c), "f399" in c, "f0" in c)' "$d/flood/lib/webkit/data/cookies/cookies.db" 2>&1 | tail -n 1); [ "$n" = "180 True False" ]; say $? "of 400 cookies of one site the newest 180 stay: $n"
+env HOME="$d/home" "$b" https://127.0.0.1:8732/keep.html "$d/unknown.png" 640 480 60 > "$d/unknown.out" 2>&1
+grep -q 'the page did not load: .' "$d/unknown.out" && [ ! -e "$d/unknown.png" ]; say $? "a certificate nobody vouches for is refused: $(grep -E 'did not load|title is' "$d/unknown.out" | head -n 1 | cut -c1-200)"
+if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched for from here on, and three names lead here
+    sudo cp "$d/own.crt" /usr/local/share/ca-certificates/keeptest.crt && sudo update-ca-certificates > /dev/null 2>&1 && echo "127.0.0.1 strict.test www.strict.test other.test" | sudo tee -a /etc/hosts > /dev/null; say $? "the machine vouches for the certificate"
+    H="$d/hsts"; mkdir "$H"
+    how() { run "$1" "how: $2" env HOME="$H" "$b" --keep "$3" "$d/$1.png" 320 240 60; }
+    how hsts-before http http://strict.test:8731/how
+    how hsts-set https "https://strict.test:8732/how?set"
+    [ -s "$H/lib/webkit/cache/HSTS/hsts.txt" ] || { find "$H" | sed "s#^$H#HSTS #"; cp -R "$H" "$H.why"; env HOME="$H.why" strace -f -s 200 -e trace=openat,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat,recvfrom,read -o "$d/hsts.strace" "$b" --keep "https://strict.test:8732/how?set" "$d/why.png" 320 240 60; grep -n "HSTS\|hsts" "$d/hsts.strace" | cut -c1-260 | head -n 30; }
+    how hsts-kept https http://strict.test:8732/how
+    how hsts-below https http://www.strict.test:8732/how
+    how hsts-other http http://other.test:8731/how
+    grep -q '^strict.test [0-9]* [0-9]* 1$' "$H/lib/webkit/cache/HSTS/hsts.txt"; say $? "the host stands in lib/webkit/cache/HSTS/hsts.txt"
+    how hsts-forget https "https://strict.test:8732/how?forget"
+    how hsts-after http http://strict.test:8731/how
+    ends() { cut -d' ' -f2 "$H/lib/webkit/cache/HSTS/hsts.txt"; }
+    how hsts-short https "https://strict.test:8732/how?short"; was=$(ends); sleep 12
+    how hsts-renewed https "https://strict.test:8732/how?short"; is=$(ends); [ "${is:-0}" -gt "${was:-0}" ]; say $? "a second visit moves the end of a short promise: $was, $is"
+    how hsts-forgotten https "https://strict.test:8732/how?forget"
+    guard() { run "$1" "guard: $2" env HOME="$H" "$b" --keep "$3" "$d/$1.png" 320 240 60; }
+    guard guard-set nothing "https://strict.test:8732/guard?secure"
+    guard guard-try nothing "http://www.strict.test:8731/guard?plain"
+    guard guard-kept "guard=1" https://www.strict.test:8732/guard
+fi
+(cd "$d/home" && find . -type f | head -n 40 | xargs ls -la | cut -c1-160) > "$d/files.txt"
+exit $((red > 0))
