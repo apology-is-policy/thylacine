@@ -32,7 +32,7 @@ breaks `NoAlias` by itself. So neither replace runs while some of "new" is leavi
 the model's limit and not a rule of the kernel's.
 
 The counts come from a small explorer of the same actions, written apart from the module.
-With the new actions left out it gives the old model's 625 and 5785. TLC has not run on the new form yet.
+With the new actions left out it gives the old model's 625 and 5785. TLC gives the same counts (2026-12-26).
 
 ## B-3e: the merge that reuses offsets (2026-10-19, model-first)
 

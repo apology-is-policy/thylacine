@@ -4212,8 +4212,8 @@ model because its `as->lock` serializes them; only the mint is split, at the
 two locks it takes in turn.
 
 Gate: `specs/check-payer.sh`. `payer.cfg` clean (three spaces, two slots),
-15827 distinct and 90131 generated states (by an explorer written apart; TLC has not run on
-this form yet; 15603 and 89443 while the
+15827 distinct and 90131 generated states (TLC, 2026-12-26, and an explorer written apart;
+15603 and 89443 while the
 adoption took the leaves out, until 2026-12-25); the seven buggy cfgs each violate their named
 invariant -- three of them with a law that must HOLD listed ahead
 (`loser_keeps_charge`: ChargeExact; `unmap_releases`: RecordIsResidency and

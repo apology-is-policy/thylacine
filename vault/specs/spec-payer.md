@@ -5,7 +5,7 @@ title: "payer.tla"
 models: [sub-kernel-burrow, sub-kernel-fault, sub-kernel-vma, sub-kernel-addrspace]
 pins: [inv-i7, inv-i32, inv-i44]
 cfgs:
-  - "payer.cfg -- clean, three spaces x two slots: RecordIsResidency + ChargeExact + NoFreedLeaf + PayerIsLive + DeadUntouched + LapseOnlyAtDeath; 15827 distinct states and 90131 generated, by an explorer written apart from the module (TLC has not run on this form yet; 15603 and 89443 while the adoption took the leaves out, pinned at the first TLC run, 2026-11-14)"
+  - "payer.cfg -- clean, three spaces x two slots: RecordIsResidency + ChargeExact + NoFreedLeaf + PayerIsLive + DeadUntouched + LapseOnlyAtDeath; 15827 distinct states and 90131 generated, by TLC (2026-12-26) and by an explorer written apart from the module (15603 and 89443 while the adoption took the leaves out, pinned at the first TLC run, 2026-11-14)"
   - "payer_buggy_handover_no_owed.cfg -- the faulter that takes over a lapsed record pays only the page it mints, not the residency its dead predecessor paid: ChargeExact"
   - "payer_buggy_no_adopt.cfg -- the new payer keeps its leaves charged, though its mint now pays every page (each such page paid twice): ChargeExact"
   - "payer_buggy_fork_copies_payer.cfg -- the child's stake pays because the parent's does, so its leaves are free and nobody pays them: ChargeExact"

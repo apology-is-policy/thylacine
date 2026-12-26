@@ -492,12 +492,13 @@ static void holds(u32 gibs, bool lent, bool between_them, bool fork) {
     if (g_most_tables > 3 * SCHED_LOOP_STRIDE) FAIL("one hold gave back %u tables", g_most_tables);
     if (!fork && g_way_back < 3) FAIL("the fixture's tables go back in %u holds", g_way_back);
     printf("%u mappings, %llu entries in a hold, %u tables", mappings, g_most, g_most_tables);
+    struct Proc *p = g_p;
+    g_p = NULL;                                 // hold_ends reads its space, which goes now
     if (child) addrspace_unref(child);
     addrspace_unref(g_as);
     burrow_unref(server);
     free_pages(page, 0);
-    free(g_p);
-    g_p = NULL;
+    free(p);
     if (g_nused != before) FAIL("%u pages are left", g_nused - before);
 }
 
