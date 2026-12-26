@@ -1398,7 +1398,10 @@ Size: section 3.6 P4.
   down (`pool-contents`), and only if the pool is that bake's. The builder's home and source tree are in no
   file of such an image, for the compilers are told other names for them; nor is the public password, and the two
   boot provers that log in with it are left out. The bake looks for all three in whatever it stages, and ends if
-  it finds one. The kernel and the ramfs say it for themselves
+  it finds one. What else such an image holds is a closed list (`tools/people-image.list`, vote M139): the system,
+  Halcyon, the manual, DOSBox-X without games, and Go. No games' data, no test containers and no test program is on
+  it; the packer asks the list once more of the ramfs, and so does `--check` of a packed one. The pool is 64 GB large
+  (vote M140) and mostly hole. The kernel and the ramfs say it for themselves
   (`thylacine.bin.for`, `ramfs.cpio.for`, with the digest of what it is said of), and `pack-guest.py` searches the
   ramfs once more for the password and for the words of the test levers.
 - **What the disk's key protects.** The pool's key is in the ramfs, so every copy has the same one (vote
@@ -1408,7 +1411,11 @@ Size: section 3.6 P4.
   closes it.
 - **The licences travel with what they are for.** The app's own (GPLv3) and the text of every crate that
   is linked into it are in the app's `Resources/licences`, put there by `macrunner/licences.py`, which
-  fails on a crate without a text. The helper has its own set.
+  fails on a crate without a text. The helper has its own set. `The system` beside the app's has those of what
+  the guest holds: `licences.py --system` goes by the list of what people get, takes the crates of each Rust
+  program from cargo, and has a table for the rest; it fails on a name that is in neither. DOSBox-X is a GPL
+  program whose source is in this repository, and Stratum one with a repository of its own; the page beside the app
+  names both. DOSBox-X is built without its files under the Affero GPL (`usr/ports/dosbox-x/patches/0009`).
 - Signing: `codesign -s - --deep` is NOT enough for entitlements; sign inner binaries first,
   the helper with `--entitlements` (hypervisor only; no vm.networking, E2), then the app
   (P1). DMG (`macrunner/dmg.sh`): plain `hdiutil create -format ULMO` (lzma) with an Applications
