@@ -943,6 +943,7 @@ void test_notes_self_kill_through_full_ring(void);     // aux#253
 void test_notes_ndflt_stop_discarded_after_cont(void); // #240
 void test_notes_susp_gate_reads_phenotype_sigtab(void); // #251
 void test_notes_masked_susp_stops_at_delivery(void);   // #252
+void test_notes_susp_crosses_a_masked_wait(void);      // the fan's second answer
 void test_notes_stop_dequeue_picks_its_own_note(void);  // the class-blind pop
 void test_notes_class_scans_read_phenotype_sigtab(void); // c8ab2744 F1
 void test_notes_discard_name_purges_pending(void);      // the install-time SIG_IGN discard
@@ -974,6 +975,7 @@ void test_notewait_mask_end_reads_the_answer(void);
 void test_notewait_poll_no_table_has_no_tail_note(void);
 void test_notewait_poll_note_ends_the_wait(void); // the call's mask until the tail
 void test_notewait_poll_tail_note_goes_to_the_tail(void); // no time lost
+void test_notewait_poll_a_stop_that_crossed_the_mask(void);  // the sleeper is stopped
 void test_notewait_poll_in_a_handler(void); // the masks stay
 void test_notewait_pending_reads_what_is_held(void); // sigpending's word
 void test_notewait_pending_sigset_names_the_row(void); // the word as a sigset
