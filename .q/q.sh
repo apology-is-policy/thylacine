@@ -16,9 +16,9 @@ python3 server.py > port.txt 2> server.log & srv=$!
 nm pagepaint | grep -E ' [Tt] ' > nm.txt; wc -l nm.txt
 : > bt.bt
 for pat in 'PingLoader9loadImage' 'PingLoader13startPingLoad' 'WebLoaderStrategy13startPingLoad' 'NetworkConnectionToWebProcess8loadPing' 'FrameLoader21reportLocalLoadFailed' 'NetworkConnectionToWebProcess24didReceiveInvalidMessage' 'NetworkProcessProxy19terminateWebProcess' 'WebProcessProxy18requestTermination' 'PingLoadC2' 'CachedResourceLoader12requestImage' 'WebPageProxy29continueNavigationInNewProcess'; do
-  grep -E "$pat" nm.txt | awk '{print $3}' | head -n 2 | while read -r s; do echo "sym $s" | cut -c1-120; echo "uprobe:$w/pagepaint:$s { printf(\"%d %s %d $pat\\n\", elapsed / 1000000, comm, pid); }" >> bt.bt; done
+  grep -E "$pat" nm.txt | awk '{print $3}' | grep -v '[$]' | grep -v CallableWrapper | grep -v ZThn | head -n 2 | while read -r s; do echo "sym $s" | cut -c1-120; echo "uprobe:$w/pagepaint:$s { printf(\"%d %s %d $pat\\n\", elapsed / 1000000, comm, pid); }" >> bt.bt; done
 done
-sudo bpftrace bt.bt > bt.out 2> bt.err & sleep 12; port=$(cat port.txt); head -n 5 bt.err | cut -c1-200
+sudo bpftrace bt.bt > bt.out 2> bt.err & for i in $(seq 40); do grep -q Attaching bt.out && break; sleep 1; done; sleep 3; port=$(cat port.txt); head -n 5 bt.err | cut -c1-200
 for t in --taken ""; do
   echo "== run $t" >> server.log; echo "== run $t"; before=$(wc -l < bt.out)
   timeout 30 ./pagepaint $t "file://$w/files/pingprobe.html?pagehide#from=$w/files/files-beside.js&to=$w/files/another1.html&port=$port" x.png 320 240 15 2>&1 | grep -v Fontconfig
