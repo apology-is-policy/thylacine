@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-26 -- aux: room for the sanitizer's kernel, and a failing kernel test spoils no other
+
+The UBSan kernel had 52 KiB left before the end of the region that its image must end in. Two landings of the day had taken 96, and Leda's next branch alone needs as much as was left. The region's size is also the step of the KASLR slide, so 16 MiB for every kernel would take one of the eleven random bits from the base of the kernel people run. Only the sanitizer's kernel gets it. The number stood in three files that a comment asked people to change together; it stands in one now, and the compiler and the linker are both given it.
+
+Three odd kernels were tried on GitHub beside it: a sanitizer's image padded past 8 MiB boots with the wide window, the same image with tables for 8 MiB dies at its start, and a padded ordinary kernel is refused by the linker. The review found nothing wrong in either kernel. It found two ways round the sentence "nobody runs that kernel but the tests". An image for people could be configured with the sanitizer and was then marked as one for people. The check at compile time stepped aside for any single check of the sanitizer's group. Both are shut. It also saw that no test touched the second half of the wide window; a test asks every page of it now, through both mappings, and nine wrong page tables each turn it red. One of the nine was no fair fault at first: it took away a page that the running kernel used, and the machine stopped before the test.
+
+The second change is the test runner's. A failing assertion returns past the lines that put back what the test had changed, so one red kernel test could redden others, and the first red of a run was the only one worth reading. The runner puts that state back now. The measure was a throwaway runner that makes every test fail at its first, its middle and its last assertion and runs the whole suite after each. My first reading of it was wrong: I took eleven tests for ones that spoil themselves, and seven of them had been spoiled by three others. A few tests run again after every failure, as canaries, told the two apart.
+
+One cure of that landing had a witness that could not turn red, and two runs with planted faults said so before I believed it. The runner waits after a red test until its threads rest, also those on other CPUs. The test for that left a thread for another CPU to take, but during the suite the others neither tick nor get a wake-up, so the thread ran on the runner's own CPU each time. It is sent there by an interrupt now. The review came to the same answer by reading. It also showed that a CPU in the act of taking a thread looks idle for a moment while no tree holds the thread; the question is asked with every run lock held now.
+
+`check-pty.sh` called one right answer of TLC v1.7.4 wrong. My runs had used v1.8.0 only; they use both now.
+
+The review of the window asked what would notice if C and the linker script were given two numbers. For the window nothing could any more; for the address the kernel is linked at, both files said that the other checks, and neither did, which this vault had noted in August. The linker compares the two now. The review of that found that I had the first symptom wrong: before anything jumps, the walk that relocates the image would write its pointers over other memory.
+
+A Venus client that was refused a ring kept the ring's number for good, and had none left after 64 refusals. Mesa patch 0028 gives it back. It lands as source: the archives that programs are linked from have to be built again, and no program in a guest has run with it.
+
+Open: `retain.siblings_pay_once_above` was red once in one of my runs and once in Leda's, and its cause is not known; Leda has it.
+
 ## 2026-12-26 -- main: a handler that says "do not wait", and three more votes
 
 Four votes of the operator (231, 233, 234, 235) reach main together, with the threads' cancellation that the browser's port asked for.
