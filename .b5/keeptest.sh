@@ -82,6 +82,7 @@ if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched
     guard prefix-kept "guard=1" http://other.test:8731/guard
     # Over https and with "no-store" a page is not kept as it was: the way back has to send the form again, once the cache alone has had nothing.
     run posted "posted: 2 times, a=1" env HOME="$H" "$b" --keep https://strict.test:8732/form "$d/posted.png" 320 240 60
+    [ "$(grep -cE 'a load was called off|a form is sent again' "$d/posted.out")" = 2 ]; say $? "the cache alone was asked first, and the browser before the form went out again"
     run crowd "crowd: done" env HOME="$H" "$b" --keep "https://h0.strict.test:8732/crowd?0" "$d/crowd.png" 320 240 60
     n=$(grep -c 'strict.test ' "$H/lib/webkit/cache/HSTS/hsts.txt"); [ "$n" = 64 ]; say $? "of one site's seventy hosts 64 are in the list: $n"
     mkdir "$d/logs"; run logs "logs: short" env HOME="$d/logs" "$b" --keep "https://strict.test:8732/logs?secure" "$d/logs.png" 320 240 60

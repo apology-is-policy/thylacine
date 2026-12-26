@@ -4234,10 +4234,10 @@ index 0000000..1780867
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git b/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000..dd813cc
+index 0000000..9a001ef
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,308 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -4273,6 +4273,8 @@ index 0000000..dd813cc
 +#include <WebKit/WKContextConfigurationRef.h>
 +#include <WebKit/WKErrorRef.h>
 +#include <WebKit/WKFindOptions.h>
++#include <WebKit/WKFramePolicyListener.h>
++#include <WebKit/WKNavigationActionRef.h>
 +#include <WebKit/WKPage.h>
 +#include <WebKit/WKPageConfigurationRef.h>
 +#include <WebKit/WKPageFindClient.h>
@@ -4368,8 +4370,21 @@ index 0000000..dd813cc
 +
 +void failed(WKPageRef, WKNavigationRef, WKErrorRef error, WKTypeRef, const void* info)
 +{
++    // The engine calls a load off when it puts another one in its place. With none behind it, endAfter speaks.
++    if (WKErrorGetErrorCode(error) == kWKErrorCodeCancelled) {
++        printf("pagepaint: a load was called off\n");
++        return;
++    }
 +    printf("pagepaint: the page did not load: %s\n", toText(adoptWK(WKErrorCopyLocalizedDescription(error)).get()).c_str());
 +    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
++}
++
++// A browser asks its user here before it sends a form a second time.
++void decide(WKPageRef, WKNavigationActionRef action, WKFramePolicyListenerRef listener, WKTypeRef, const void*)
++{
++    if (WKNavigationActionGetNavigationType(action) == kWKFrameNavigationTypeFormResubmitted)
++        printf("pagepaint: a form is sent again\n");
++    WKFramePolicyListenerUse(listener);
 +}
 +
 +void repaint(WKPageRef page, void* info)
@@ -4509,6 +4524,7 @@ index 0000000..dd813cc
 +    WKPageNavigationClientV1 navigationClient { };
 +    navigationClient.base.version = 1;
 +    navigationClient.base.clientInfo = &job;
++    navigationClient.decidePolicyForNavigationAction = decide;
 +    navigationClient.didFailProvisionalNavigation = failed;
 +    navigationClient.didFailNavigation = failed;
 +    navigationClient.didFinishNavigation = finished;
