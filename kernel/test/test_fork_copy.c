@@ -217,6 +217,7 @@ static bool fc_jit_sealed(struct Proc *p) {
     return sys_jit_create_sealed_region(p, (const u8 *)g_fc_code, 0, sizeof(g_fc_code), &x) == 0;
 }
 static bool fc_a_buffer(struct Proc *p) {
+    p->caps |= CAP_HW_CREATE;
     struct KObj_DMA *k = kobj_dma_create(4 * PAGE_SIZE, NULL);
     g_fc.fd = k ? handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, k) : -1;
     if (k && g_fc.fd < 0) kobj_dma_unref(k);
