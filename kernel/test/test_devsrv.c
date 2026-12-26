@@ -494,15 +494,17 @@ void test_devsrv_registry_lifecycle(void) {
     struct Rendez rendez = {0};
     struct poll_waiter waiter;
     poll_waiter_init(&waiter, &rendez);
-    TEST_EXPECT_EQ(srv_handle_poll(held.obj, POLLIN, &waiter), 0,
-        "empty listener registers without readiness");
-    TEST_ASSERT(waiter.list != NULL, "listener waiter registered");
-    TEST_EXPECT_EQ(handle_close(p, h), 0, "peer closes table slot");
-    TEST_ASSERT(srv_registry_total_destroyed() - destroyed0 == 1,
-        "retained poll snapshot keeps registry and waiter list alive");
-    TEST_EXPECT_EQ(srv_handle_poll(held.obj, POLLIN, NULL), 0,
-        "close does not unpost or tombstone the service");
+    int  first  = srv_handle_poll(held.obj, POLLIN, &waiter);
+    bool listed = waiter.list != NULL;
+    int  closed = handle_close(p, h);
+    u64  freed  = srv_registry_total_destroyed() - destroyed0;
+    int  second = srv_handle_poll(held.obj, POLLIN, NULL);
     poll_waiter_list_unregister(&waiter);
+    TEST_EXPECT_EQ(first, 0, "empty listener registers without readiness");
+    TEST_ASSERT(listed, "listener waiter registered");
+    TEST_EXPECT_EQ(closed, 0, "peer closes table slot");
+    TEST_ASSERT(freed == 1, "retained poll snapshot keeps registry and waiter list alive");
+    TEST_EXPECT_EQ(second, 0, "close does not unpost or tombstone the service");
     TEST_EXPECT_EQ(waiter.list, NULL, "sweep removes the embedded-list hook");
     srv_proc_exit_notify(p); // membership drops, poll snapshot still pins reg
     TEST_EXPECT_EQ(srv_registry_total_destroyed() - destroyed0, (u64)1,
