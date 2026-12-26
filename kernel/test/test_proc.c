@@ -418,9 +418,6 @@ static void diag_orphan_parent_entry(void *arg) {
 }
 
 void test_proc_orphan_diag_uses_cons_path(void) {
-    int st = 0;
-    while (wait_pid(&st) > 0) { /* drain stragglers so our reap count is ours */ }
-
     g_diag_orphan_ran = 0;
     cons_test_reset();
     TEST_EXPECT_EQ(cons_drain_open(), 0, "drain arms");
@@ -582,8 +579,8 @@ void test_proc_orphan_reparent_to_init(void) {
     int init_pid = rfork(RFPROC, oti_init_sim_entry, NULL);
     TEST_ASSERT(init_pid > 0, "rfork init_sim failed");
     struct Proc *init_sim = proc_find_by_pid(init_pid);
-    TEST_ASSERT(init_sim != NULL, "init_sim Proc not found by pid");
-    proc_test_set_init(init_sim);   // every check past here is OTI_CHECK
+    OTI_CHECK(init_sim != NULL, "init_sim Proc not found by pid");   // it runs: every check from here on is this one
+    proc_test_set_init(init_sim);
 
     int parent_pid = rfork(RFPROC, oti_parent_entry, NULL);
     OTI_CHECK(parent_pid > 0, "rfork orphaning parent failed");
@@ -703,8 +700,8 @@ void test_proc_orphan_reparent_zombie_to_init(void) {
     int init_pid = rfork(RFPROC, otz_init_sim_entry, NULL);
     TEST_ASSERT(init_pid > 0, "rfork init_sim failed");
     struct Proc *init_sim = proc_find_by_pid(init_pid);
-    TEST_ASSERT(init_sim != NULL, "init_sim Proc not found by pid");
-    proc_test_set_init(init_sim);   // every check past here is OTI_CHECK
+    OTI_CHECK(init_sim != NULL, "init_sim Proc not found by pid");   // it runs: every check from here on is this one
+    proc_test_set_init(init_sim);
 
     int parent_pid = rfork(RFPROC, otz_parent_entry, NULL);
     OTI_CHECK(parent_pid > 0, "rfork orphaning parent failed");
@@ -1873,8 +1870,9 @@ static void js_sleeper_thunk(void *arg) {
     struct Rendez r;
     rendez_init(&r);
     while (!js_release_cond(NULL)) {
-        (void)tsleep(&r, js_release_cond, NULL,
-                     timer_now_ns() + 50ull * 1000 * 1000);
+        if (tsleep(&r, js_release_cond, NULL,
+                   timer_now_ns() + 50ull * 1000 * 1000) == TSLEEP_INTR)
+            exits("killed");
     }
     exits("ok");
 }

@@ -152,6 +152,7 @@ static u64  g_ga_path = 0x33u;       // the qid.path every Rgetattr reports
 static u32  g_twalk_newfid;          // the last named Twalk's newfid
 static u8   g_twalk_type_ov;         // 0: every walked component is P9_QTFILE
 static u32  g_create_ga_fail;        // F-5: m8_wire_mode's create alone runs under it
+static u64  g_create_ga_valid = 0x7ffu;   // and under this valid mask
 static u8  *g_twrite_cap_buf;        // payload capture of the LAST Twrite (heap, 8 KiB)
 #define WB_CAP_BUF_SZ 8192u
 static u32  g_twrite_cap_len;
@@ -285,6 +286,46 @@ static int lock_rlerror(u8 *resp, size_t resp_cap, u16 tag, u32 ec) {
     return 11;
 }
 static u32  g_walk_lerror_ecode; // != 0: the NEXT Twalk answers Rlerror, then clears
+
+// What a test can have the server answer, back to the usual: an assert returns from its test, so one that
+// fails leaves what it set. A new one of these belongs in here.
+static void server_says_the_usual(void) {
+    g_setattr_fail_ecode = 0;
+    g_rd_name = g_rd_foo;
+    g_rd_name_len = sizeof(g_rd_foo);
+    g_tread_file_size = 0;
+    g_tread_clamp_once = 0;
+    g_dev9p_wga_partial = false;
+    g_dev9p_wga_partial_n = 0;
+    g_twalk_enoent_n = 0;
+    g_twalk_path_ov = g_tlopen_path_ov = 0;
+    g_twrite_fail_ecode = g_twrite_piece = g_twrite_fail_at = 0;
+    g_twrite_pat_on = false;
+    g_tlopen_fail_ecode = 0;
+    g_mkdir_fail_ecode = 0;
+    g_tlcreate_fail_ecode = 0;
+    g_ga_valid = 0x7ffu;
+    g_ga_mode = 0100644u;
+    g_ga_fail_ecode = 0;
+    g_ga_kill_proc = NULL;
+    g_ga_event_path = 0;
+    g_ga_vers = 0;
+    g_tfsync_fail_ecode = 0;
+    g_m24_probe = false;
+    g_m24_event_path = 0;
+    g_tlopen_vers = 0;
+    g_wga_path_base = 0x20;
+    g_unlinkat_fail_ecode = 0;
+    g_renameat_fail_ecode = 0;
+    g_wga_size_ov_on = false;
+    g_wga_size_ov = 0;
+    g_wga_vers_ov = 0;
+    g_wga_type_ov = 0;
+    g_wga_lerror_ecode = 0;
+    g_race_kfid_priv = g_race_rfid_priv = NULL;
+    g_walk_lerror_ecode = 0;
+    lock_wire_reset();
+}
 
 // Canonical responder — synthesizes valid Rmsgs for every op type
 // dev9p might issue. Mirrors the responder used in test_9p_client.c
@@ -919,24 +960,7 @@ static int dev9p_fifo_responder(void *ctx, const u8 *req, size_t req_len,
 // Helper: drive a client through handshake against the canonical
 // responder, returning a Spoor at the bound root; over the FIFO if `fifo`.
 static struct Spoor *open_client_and_root(bool fifo) {
-    g_tlopen_fail_ecode = 0;
-    g_twalk_path_ov = 0;
-    g_tlopen_path_ov = 0;
-    g_setattr_fail_ecode = 0;
-    g_tfsync_fail_ecode = 0;
-    // The attribute replies' fixtures: an assert returns from its test, so a
-    // test that failed between setting one and restoring it left it set.
-    g_ga_mode = 0100644u;
-    g_ga_fail_ecode = 0;
-    g_ga_event_path = 0;
-    g_ga_kill_proc = NULL;
-    g_unlinkat_fail_ecode = 0;
-    g_renameat_fail_ecode = 0;
-    g_tread_file_size = 0;
-    g_tread_clamp_once = 0;
-    g_rd_name = g_rd_foo;
-    g_rd_name_len = sizeof(g_rd_foo);
-    lock_wire_reset();
+    server_says_the_usual();
     g_on_mq = fifo;
     struct p9_transport_ops ops;
     if (fifo) {
@@ -9416,6 +9440,7 @@ static u32 m8_wire_mode(u32 parent_mode, u32 umask, u32 perm, bool via_open,
     g_ga_mode     = parent_mode;
     g_create_mode = 0xDEADBEEFu;
     g_ga_fail_ecode = g_create_ga_fail;
+    g_ga_valid      = g_create_ga_valid;
     if (via_open) {
         g_dev9p_wga_partial_n = 1;   // the open leg misses
         *rc = sys_open_create_kpath_for_proc(p, (u64)base, "m8file", 6, 1 /*OWRITE*/, perm);
@@ -9426,6 +9451,7 @@ static u32 m8_wire_mode(u32 parent_mode, u32 umask, u32 perm, bool via_open,
                                              dir ? 0 /*OREAD*/ : 1 /*OWRITE*/, perm);
     }
     g_ga_fail_ecode = 0;             // fixture hygiene, before any assert
+    g_ga_valid = 0x7ffu;
     g_ga_mode = 0100644u;
     u32 wire = g_create_mode;
     p->state = PROC_STATE_ZOMBIE;
@@ -9494,9 +9520,9 @@ void test_dev9p_create_group_from_parent(void) {
     u32 g2 = f5_wire_gid(0x4242u, SYS_WALK_CREATE_DMDIR | 0755u, false, NULL, &rc[2]);
     u32 g3 = f5_wire_gid(0x4242u, 0644u, true, NULL, &rc[3]);
     u32 g4 = f5_wire_gid(0x4242u, 0644u, false, &d9, &rc[4]);
-    g_ga_valid = 0x7ffu & ~(u64)P9_GETATTR_GID;
+    g_create_ga_valid = 0x7ffu & ~(u64)P9_GETATTR_GID;
     u32 g5 = f5_wire_gid(0x4242u, 0644u, false, NULL, &rc[5]);
-    g_ga_valid       = 0x7ffu;
+    g_create_ga_valid = 0x7ffu;
     g_tlcreate_seen  = 0;
     g_create_ga_fail = T_E_NOENT;
     (void)f5_wire_gid(0x4242u, 0644u, false, &d9, &rc[6]);
