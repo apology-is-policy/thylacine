@@ -3321,6 +3321,372 @@ void test_notes_susp_gate_reads_phenotype_sigtab(void) {
 }
 
 // ---------------------------------------------------------------------------
+// susp_crosses_a_masked_wait
+// ---------------------------------------------------------------------------
+//
+// A thread that waits with a mask of its own may let the tty class in between the fan's
+// reading of the masks and its post, look at the queue too early, and sleep. A queued
+// default stop wakes nobody, so the fan asks again after the post. The window hook runs
+// before the post, and between the post and that second answer, and does what the thread
+// would have done.
+static struct Thread g_sc_th, g_sc_peer;
+static int  g_sc_opens, g_sc_takes, g_sc_took, g_sc_ran;
+static bool g_sc_looks, g_sc_row_goes;      // the wait's own start before the post; a row's store after it
+static s64  g_sc_begun;
+
+static void sc_window(struct Proc *q, bool posted) {
+    if (!posted) {
+        if (g_sc_looks) g_sc_begun = notes_wait_mask_begin(&g_sc_th, 0, false);
+        return;
+    }
+    g_sc_ran++;
+    if (g_sc_opens) g_sc_th.note_mask = 0;
+    if (g_sc_row_goes) __atomic_store_n(&q->handler_va, 0u, __ATOMIC_RELEASE);
+    if (g_sc_takes) {
+        struct Note n;
+        spin_lock(&q->notes->lock);
+        g_sc_took += notes_stop_dequeue_locked(q, &g_sc_th, &n);
+        spin_unlock(&q->notes->lock);
+    }
+}
+
+struct sc_seen { int ran, visits, stop, took; bool report; u32 susps, count; };
+
+static struct sc_seen sc_fan(struct Proc *m, bool opens, bool takes) {
+    m->job_stop_req        = 0;
+    m->stop_report_pending = false;
+    m->susp_stop_armed     = 0u;
+    g_sc_th.note_mask = (1u << NOTE_BIT_TTY);
+    g_sc_opens = opens; g_sc_takes = takes; g_sc_took = 0; g_sc_ran = 0;
+    proc_test_set_job_stop_window(sc_window);
+    struct sc_seen r = { .visits = proc_job_stop_pgrp(m->pgid) };
+    proc_test_set_job_stop_window(NULL);
+    r.ran    = g_sc_ran;
+    r.took   = g_sc_took;
+    r.stop   = (int)m->job_stop_req;
+    r.report = m->stop_report_pending;
+    r.susps  = ndflt_note_count(m, NOTE_NAME_TTY_SUSP);
+    r.count  = m->notes->count;
+    return r;
+}
+
+static void sc_drain(struct Proc *m) {
+    struct Note n;
+    spin_lock(&m->notes->lock);
+    while (m->notes->count > 0) notes_dequeue_locked(m, NULL, &n);
+    spin_unlock(&m->notes->lock);
+}
+
+void test_notes_susp_crosses_a_masked_wait(void) {
+    struct Proc *leader = proc_alloc();
+    struct Proc *m = leader ? proc_alloc() : NULL;
+    if (!m) {
+        if (leader) proc_free(leader);
+        TEST_ASSERT(false, "proc_alloc leader + m");
+        return;
+    }
+    // Anchored by a parent of the same session in another group: an orphaned group's
+    // stop is dropped, and every leg that wants none would pass for that reason.
+    proc_test_link(leader);
+    m->sid  = (u32)leader->pid;
+    m->pgid = (u32)m->pid;
+    proc_test_link_child(leader, m);
+    g_sc_th.magic             = THREAD_MAGIC;
+    g_sc_th.next_in_proc      = NULL;
+    g_sc_th.rendez_blocked_on = NULL;
+    g_sc_th.proc              = m;
+    m->threads    = &g_sc_th;
+    m->handler_va = 0u;
+
+    // Observed first, asserted after the teardown: an assertion returns.
+    struct sc_seen held = sc_fan(m, false, false);
+    sc_drain(m);
+    struct sc_seen crossed = sc_fan(m, true, false);
+    sc_drain(m);
+    struct sc_seen beaten = sc_fan(m, true, true);
+    bool applied = proc_job_stop_self(m);           // the tail that took it goes on
+    int  applied_stop = (int)m->job_stop_req;
+    sc_drain(m);
+
+    // Two keys: the first waits behind the mask, and the second's stop is for both.
+    (void)sc_fan(m, false, false);
+    struct sc_seen both = sc_fan(m, true, false);
+    sc_drain(m);
+
+    // The queue is full of other notes, so there is nothing to post or to take back.
+    int filled = 0;
+    while (notes_post(m, NOTE_NAME_USR1, 0u, NULL, false) == 0) filled++;
+    struct sc_seen full = sc_fan(m, true, false);
+    sc_drain(m);
+
+    m->handler_va = 0x1000u;
+    struct sc_seen handled = sc_fan(m, true, false);
+    m->handler_va = 0u;
+    sc_drain(m);
+
+    // In its parent's group and nobody's else: orphaned, so the stop is dropped, and no
+    // note may stay behind to stop it later.
+    u32 sid = m->sid;
+    m->sid = (u32)m->pid;
+    struct sc_seen orphaned = sc_fan(m, true, false);
+    sc_drain(m);
+    m->sid = sid;
+
+    // The start of a real wait in the window: its mask goes in, and its look finds nothing,
+    // since the post is still to come.
+    g_sc_looks = true; g_sc_begun = -1;
+    struct sc_seen looked = sc_fan(m, false, false);
+    s64 begun = g_sc_begun;
+    g_sc_looks = false;
+    g_sc_th.note_wait_flags = 0;
+    sc_drain(m);
+
+    // The handler goes between the two answers; its own reread waits for the fan's lock.
+    m->handler_va = 0x1000u;
+    g_sc_row_goes = true;
+    struct sc_seen row_went = sc_fan(m, true, false);
+    g_sc_row_goes = false;
+    m->handler_va = 0u;
+    sc_drain(m);
+
+    // Two threads, and the first one holds the class throughout.
+    g_sc_peer.magic        = THREAD_MAGIC;
+    g_sc_peer.proc         = m;
+    g_sc_peer.note_mask    = (1u << NOTE_BIT_TTY);
+    g_sc_peer.next_in_proc = &g_sc_th;
+    m->threads = &g_sc_peer;
+    struct sc_seen second = sc_fan(m, true, false);
+    sc_drain(m);
+
+    // A peer that has exited, or that an exec has doomed, and is still on the list with its
+    // mask open. The thread that is left holds the class.
+    g_sc_peer.note_mask = 0;
+    g_sc_peer.state     = THREAD_EXITING;
+    struct sc_seen exited = sc_fan(m, false, false);
+    g_sc_peer.state = THREAD_STATE_INVALID;
+    sc_drain(m);
+    __atomic_store_n(&m->exec_task, &g_sc_th, __ATOMIC_RELEASE);
+    struct sc_seen doomed = sc_fan(m, false, false);
+    __atomic_store_n(&m->exec_task, NULL, __ATOMIC_RELEASE);
+    sc_drain(m);
+    struct sc_seen lives = sc_fan(m, false, false);
+    m->threads = &g_sc_th;
+    g_sc_peer.next_in_proc = NULL;
+    sc_drain(m);
+
+    proc_test_unlink(m);
+    m->threads = NULL;                  // the static outlives proc_free
+    m->state = PROC_STATE_ZOMBIE;
+    proc_free(m);
+    proc_test_unlink(leader);
+    leader->state = PROC_STATE_ZOMBIE;
+    proc_free(leader);
+
+    TEST_EXPECT_EQ(held.ran, 1, "the window is there");
+    TEST_EXPECT_EQ(held.visits, 1, "held: the fan reaches m");
+    TEST_EXPECT_EQ(held.stop, 0, "held: a mask that stays holds the stop");
+    TEST_EXPECT_EQ(held.susps, 1u, "held: the note waits behind it");
+
+    TEST_EXPECT_EQ(crossed.ran, 1, "crossed: the first answer was: posted");
+    TEST_EXPECT_EQ(crossed.stop, 1, "crossed: the stop is applied");
+    TEST_ASSERT(crossed.report, "crossed: and told to the parent");
+    TEST_EXPECT_EQ(crossed.susps, 0u, "crossed: no note stays to stop it again");
+    TEST_EXPECT_EQ(crossed.visits, 1, "crossed: m is counted once");
+
+    TEST_EXPECT_EQ(beaten.took, 1, "beaten: a tail took the note first");
+    TEST_EXPECT_EQ(beaten.stop, 0, "beaten: then the stop is the tail's, not the fan's");
+    TEST_EXPECT_EQ(beaten.visits, 1, "beaten: m is counted");
+    TEST_ASSERT(applied, "beaten: the tail applies it");
+    TEST_EXPECT_EQ(applied_stop, 1, "beaten: and m is stopped");
+
+    TEST_EXPECT_EQ(both.stop, 1, "two keys: stopped");
+    TEST_EXPECT_EQ(both.susps, 0u, "two keys: one stop is for both");
+
+    TEST_EXPECT_EQ(filled, (int)NOTE_QUEUE_DEPTH, "full: the queue took its depth");
+    TEST_EXPECT_EQ(full.stop, 1, "full: a key that found no place still stops m");
+    TEST_EXPECT_EQ(full.count, NOTE_QUEUE_DEPTH, "full: and the other notes stay");
+    TEST_EXPECT_EQ(full.visits, 1, "full: m is counted once");
+
+    TEST_EXPECT_EQ(handled.stop, 0, "handled: a handler's Proc is not stopped");
+    TEST_EXPECT_EQ(handled.susps, 1u, "handled: the note stays for the handler");
+    TEST_EXPECT_EQ(handled.visits, 1, "handled: m is counted");
+
+    TEST_EXPECT_EQ(orphaned.ran, 1, "orphaned: posted at first");
+    TEST_EXPECT_EQ(orphaned.stop, 0, "orphaned: nobody could resume it, so no stop");
+    TEST_EXPECT_EQ(orphaned.susps, 0u, "orphaned: and nothing stays queued");
+    TEST_EXPECT_EQ(orphaned.visits, 0, "orphaned: not counted, as when it never masked");
+
+    TEST_EXPECT_EQ(begun, 0ll, "looked: the wait's start found nothing, and went on");
+    TEST_EXPECT_EQ(looked.stop, 1, "looked: the stop is applied");
+    TEST_EXPECT_EQ(looked.susps, 0u, "looked: and no note stays");
+
+    TEST_EXPECT_EQ(row_went.stop, 1, "a handler that goes between the answers: a default stop");
+    TEST_EXPECT_EQ(row_went.susps, 0u, "and no note stays");
+
+    TEST_EXPECT_EQ(second.stop, 1, "the second thread's mask lets it in");
+    TEST_EXPECT_EQ(second.susps, 0u, "and no note stays for the first");
+
+    TEST_ASSERT(exited.stop == 0 && exited.susps == 1u,
+                "a peer that has exited lets nothing in: the note waits for the one that holds it");
+    TEST_ASSERT(doomed.stop == 0 && doomed.susps == 1u, "nor does one that an exec has doomed");
+    TEST_ASSERT(lives.stop == 1 && lives.susps == 0u, "control: the same peer, alive");
+}
+
+// A suspend that was a handler's when it was posted is a default stop once the handler goes.
+// It arms nothing a sleep reads, so the change of the disposition applies it, by the rules
+// of the fan's second answer. It is left to a thread that lets in a fatal note beside it:
+// that one dies, or looks again, and it decides its death itself.
+struct so_seen { bool said; int stop; u32 susps; bool dies; };
+
+static bool g_so_stopped;               // the job is stopped already, by /proc's ctl
+
+static struct so_seen so_leg(struct Proc *m, u64 mask, const char *beside, bool direct,
+                             bool conted, bool goes) {
+    const u32 dying = PROC_FLAG_TERMINATE_COMMITTED | PROC_FLAG_TERMINATE_PENDING_MASK;
+    sc_drain(m);
+    m->job_stop_req        = 0;
+    m->stop_report_pending = false;
+    __atomic_and_fetch(&m->proc_flags, ~dying, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sc_th.note_direct, (u16)0, __ATOMIC_RELEASE);
+    g_sc_th.note_mask = mask;
+    m->handler_va = 0x1000u;
+    (void)notes_post(m, NOTE_NAME_TTY_SUSP, 0u, NULL, true);
+    if (beside && direct)
+        __atomic_store_n(&g_sc_th.note_direct, (u16)(1u << NOTE_BIT_TERM), __ATOMIC_RELEASE);
+    else if (beside)
+        (void)notes_post(m, beside, 0u, NULL, true);
+    if (conted) __atomic_store_n(&m->susp_stop_armed, 0u, __ATOMIC_RELEASE);
+    if (g_so_stopped) {
+        irq_state_t s = proc_table_lock_acquire();
+        (void)proc_job_stop_proc(m);
+        proc_table_lock_release(s);
+    }
+    if (goes) __atomic_store_n(&m->handler_va, 0u, __ATOMIC_RELEASE);
+    struct so_seen s = { .said = notes_disposition_reread(m) };
+    s.stop  = (int)m->job_stop_req;
+    s.susps = ndflt_note_count(m, NOTE_NAME_TTY_SUSP);
+    s.dies  = notes_death_committed(m) != NULL;
+    return s;
+}
+
+void test_notes_a_disposition_lets_a_stop_out(void) {
+    struct Proc *leader = proc_alloc();
+    struct Proc *m = leader ? proc_alloc() : NULL;
+    if (!m) {
+        if (leader) proc_free(leader);
+        TEST_ASSERT(false, "proc_alloc leader + m");
+        return;
+    }
+    proc_test_link(leader);
+    m->sid  = (u32)leader->pid;
+    m->pgid = (u32)m->pid;
+    proc_test_link_child(leader, m);
+    g_sc_th.magic             = THREAD_MAGIC;
+    g_sc_th.next_in_proc      = NULL;
+    g_sc_th.rendez_blocked_on = NULL;
+    g_sc_th.proc              = m;
+    m->threads = &g_sc_th;
+
+    const u64 tty = 1u << NOTE_BIT_TTY, term = 1u << NOTE_BIT_TERM;
+    struct so_seen stays  = so_leg(m, 0, NULL, false, false, false);
+    struct so_seen open   = so_leg(m, 0, NULL, false, false, true);
+    bool report = m->stop_report_pending;
+    struct so_seen held   = so_leg(m, tty, NULL, false, false, true);
+    struct so_seen dies   = so_leg(m, 0, NOTE_NAME_TERM, false, false, true);
+    struct so_seen aimed  = so_leg(m, 0, NOTE_NAME_TERM, true, false, true);
+    struct so_seen masked = so_leg(m, term, NOTE_NAME_TERM, false, false, true);
+    struct so_seen conted = so_leg(m, 0, NULL, false, true, true);
+    g_so_stopped = true;
+    struct so_seen force  = so_leg(m, 0, NOTE_NAME_TERM, false, false, true);
+    g_so_stopped = false;
+
+    // A second thread, behind the first on the list. The first lets both notes in, and the
+    // stop is its to leave. The second may sleep with the stop alone let in.
+    g_sc_peer.magic        = THREAD_MAGIC;
+    g_sc_peer.proc         = m;
+    g_sc_peer.state        = THREAD_STATE_INVALID;
+    g_sc_peer.note_mask    = term;
+    g_sc_peer.next_in_proc = NULL;
+    g_sc_th.next_in_proc   = &g_sc_peer;
+    struct so_seen split  = so_leg(m, 0, NOTE_NAME_TERM, false, false, true);
+    g_sc_peer.note_mask    = tty | term;
+    struct so_seen shut   = so_leg(m, 0, NOTE_NAME_TERM, false, false, true);
+    g_sc_peer.note_mask    = 0;
+    g_sc_peer.state        = THREAD_EXITING;
+    struct so_seen exited = so_leg(m, tty, NULL, false, false, true);
+    g_sc_peer.state        = THREAD_STATE_INVALID;
+    struct so_seen lives  = so_leg(m, tty, NULL, false, false, true);
+    g_sc_th.next_in_proc   = NULL;
+
+    sc_drain(m);
+    g_sc_th.note_mask = 0;
+    __atomic_store_n(&g_sc_th.note_direct, (u16)0, __ATOMIC_RELEASE);
+    proc_test_unlink(m);
+    m->threads = NULL;                  // the static outlives proc_free
+    m->state = PROC_STATE_ZOMBIE;
+    proc_free(m);
+    proc_test_unlink(leader);
+    leader->state = PROC_STATE_ZOMBIE;
+    proc_free(leader);
+
+    TEST_ASSERT(!stays.said && stays.stop == 0 && stays.susps == 1u,
+                "control: the handler stays, and the note is its");
+    TEST_ASSERT(open.said && open.stop == 1 && open.susps == 0u, "it goes: the stop is applied");
+    TEST_ASSERT(report, "and told to the parent");
+    TEST_ASSERT(!held.said && held.stop == 0 && held.susps == 1u,
+                "every thread holds it: it waits behind the mask");
+    TEST_ASSERT(!dies.said && dies.stop == 0 && dies.susps == 1u && !dies.dies,
+                "a thread lets a fatal note in too: the stop is left, and no death decided for it");
+    TEST_ASSERT(!aimed.said && aimed.stop == 0 && aimed.susps == 1u && !aimed.dies,
+                "so for one aimed at that thread");
+    TEST_ASSERT(masked.said && masked.stop == 1 && !masked.dies,
+                "control: a fatal note that is held stops nothing from stopping");
+    TEST_ASSERT(!conted.said && conted.stop == 0 && conted.susps == 0u,
+                "a cont since the post: dropped");
+    TEST_ASSERT(!force.said && force.stop == 1 && !force.dies,
+                "a job that is stopped already stays stopped, and lives");
+    TEST_ASSERT(split.said && split.stop == 1 && split.susps == 0u && !split.dies,
+                "another thread lets the stop in alone: applied, whatever the first lets in");
+    TEST_ASSERT(!shut.said && shut.stop == 0 && shut.susps == 1u,
+                "control: another thread that holds it changes nothing");
+    TEST_ASSERT(!exited.said && exited.stop == 0 && exited.susps == 1u,
+                "a peer that has exited lets nothing in");
+    TEST_ASSERT(lives.said && lives.stop == 1, "control: the same peer, alive");
+}
+
+// SYS_NOTED(NDFLT) of a suspend, in a handler whose mask held a fatal note. The mask that is
+// back lets it in: the Proc dies of it now, as the tail would have it, and not after a cont.
+static void nf_entry(void *arg) {
+    struct Thread *t = current_thread();
+    const u64 term = 1ull << NOTE_BIT_TERM;
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    ndflt_arm_handler(t, t->proc, NOTE_NAME_TTY_SUSP);
+    t->note_mask       = term;
+    t->note_saved_mask = arg ? term : 0;
+    (void)notes_post(t->proc, NOTE_NAME_TERM, 0u, NULL, true);
+    int rc = notes_noted_default(&ctx, t);
+    // No tail follows here, and nothing else may read the note that the control holds.
+    exits_code(rc == 0 ? 7 : 8, "went on");
+}
+
+static int nf_run(bool held) {
+    int pid = rfork(RFPROC, nf_entry, held ? (void *)1 : NULL);
+    int st  = -1;
+    int got = pid > 0 ? wait_pid_for(pid, WAIT_PACKED, &st) : -1;
+    return (pid > 0 && got == pid) ? st : -1;
+}
+
+void test_notes_ndflt_dies_of_what_the_mask_lets_in(void) {
+    int dies = nf_run(false);
+    int held = nf_run(true);
+    TEST_EXPECT_EQ(dies, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_TERM),
+                   "the mask that is back lets the fatal note in: it ends the Proc");
+    TEST_EXPECT_EQ(held, (int)WAIT_STATUS_EXITED(7),
+                   "control: a mask that holds it: the call goes on to the stop");
+}
+
+// ---------------------------------------------------------------------------
 // masked_susp_stops_at_delivery (round-2 F2 / #252)
 // ---------------------------------------------------------------------------
 //
