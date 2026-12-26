@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-note-names]
 design: ["docs/ARCHITECTURE.md", "docs/ERRORS.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -242,6 +242,17 @@ moves its threads' words to a queue that is the Proc's. `proc_note_thread` answe
 does nothing where the Proc is self-managing already. It is no signal's note:
 `viv_signal_note` never answers `VIV_SIGNOTE_THREADINT`, whose row in `struct viv_sigtab`
 exists because `SYS_NOTE_DISPOSE` keeps a native Proc's dispositions there.
+
+**A handler's third answer, NINTR (operator vote 233, 2026-12-26, `dec-2026-12-26-a-handler-can-say-do-not-wait`).**
+`SYS_NOTED(2)` is NCONT, and the resumed code's next system call does not wait. The window it closes: a thread looks at a
+flag that its handler sets, finds nothing, and is interrupted before the `svc` of the wait; the note is spent on the
+handler, and the wait has nothing left to end it. Three bits in `Thread.note_break` carry the promise. `notes_noted_break`
+sets `NOTE_BREAK_NEXT`; `notes_break_enter`, at every call's entry, makes that `NOTE_BREAK_NOW` for this call and drops
+what the last call had; `notes_handler_mask_enter`, which both deliveries go through, puts it aside as `NOTE_BREAK_SAVED`,
+and `notes_noted_restore` puts it back, so the calls of a second handler neither use the promise nor lose it. In the call,
+`thread_wait_breaks` makes `thread_caught_note_unwinds` answer true with no note and no claim, for every wait of the call
+that a caught note may end (`thread_caught_wait_kind`, a table that governs). The unwind sets `note_call_unwound` like any
+other, because the 9P and handle code read their errors by it; `notes_call_unwound_eintr` then refuses the re-issue.
 
 The lesson generalises past this pair: in a design where the name is the
 identity, **collapsing two identities onto one name is a decision that cannot
