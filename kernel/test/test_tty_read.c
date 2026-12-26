@@ -451,15 +451,20 @@ void test_tty_read_waits_for_readiness(void) {
 // ---------------------------------------------------------------------------
 static struct Thread g_tt_mate;     // zeroed: an unmasked thread that sleeps on nothing
 
-static const char *tt_behind_stops(struct tt *f) {
-    TT(tt_job(f, true), "the job");
-    TT(f->mate = proc_alloc(), "a second member");
-    f->mate->state   = PROC_STATE_ALIVE;
-    f->mate->sid     = f->r.p->sid;
-    f->mate->pgid    = f->r.p->pgid;
-    g_tt_mate.magic  = THREAD_MAGIC;
-    f->mate->threads = &g_tt_mate;
+static bool tt_job_with_mate(struct tt *f, u64 mask) {
+    if (!tt_job(f, true) || !(f->mate = proc_alloc())) return false;
+    f->mate->state      = PROC_STATE_ALIVE;
+    f->mate->sid        = f->r.p->sid;
+    f->mate->pgid       = f->r.p->pgid;
+    g_tt_mate.magic     = THREAD_MAGIC;
+    g_tt_mate.note_mask = mask;
+    f->mate->threads    = &g_tt_mate;
     proc_test_link_child(f->shell, f->mate);
+    return true;
+}
+
+static const char *tt_behind_stops(struct tt *f) {
+    TT(tt_job_with_mate(f, 0), "the job, with a second member");
     tt_type(f, "ls\n");
     TT(tt_foreground(f, f->shell) && tt_start(f), "the shell in front, the reader behind");
     TT_SOON(tt_stopped(f), "a read from behind stops its reader");
@@ -486,6 +491,47 @@ static const char *tt_behind_nowait(struct tt *f) {
     TT(tt_seen(&f->asks) == 0, "before it asks");
     return NULL;
 }
+// The second member's only thread masks the class when the fan asks, and has let it in by the
+// time the note is queued, as a wait with a mask of its own does (specs/pty_stop_post.tla).
+static struct tt *g_tt_opens;
+static bool g_tt_opened;
+static void tt_mate_opens(struct Proc *q, bool posted) {
+    if (!posted || !g_tt_opens || q != g_tt_opens->mate) return;
+    if (g_tt_opened) g_tt_mate.note_mask = 0;
+}
+static void tt_opens_set(struct Thread *t) {    // on the reader, whose fan it is
+    if (g_tt_opens && t->proc == g_tt_opens->r.p) proc_test_set_job_stop_window(tt_mate_opens);
+}
+static const char *tt_mate(struct tt *f, bool opens) {
+    TT(tt_job_with_mate(f, 1ull << NOTE_BIT_TTY), "the job, with a member that masks the class");
+    TT(tt_foreground(f, f->shell), "the shell in front");
+    g_tt_opened = opens;
+    g_tt_opens  = f;
+    proc_job_hooks_for_test(NULL, tt_opens_set);
+    bool started = tt_start(f);
+    TEST_YIELD_UNTIL_SOFT(tt_stopped(f));
+    proc_job_hooks_for_test(NULL, NULL);
+    proc_test_set_job_stop_window(NULL);
+    g_tt_opens = NULL;
+    g_tt_mate.note_mask = 0;
+    TT(started && tt_stopped(f), "the reader stops");
+    if (!opens) {
+        TT(f->mate->job_stop_req == 0 && tt_notes(f->mate, NOTE_NAME_TTY_TTIN) == 1,
+           "control: a member that masks the class runs on, and has the note");
+        return NULL;
+    }
+    TT(f->mate->job_stop_req != 0, "a member that let the class in meanwhile sleeps over the stop");
+    TT(f->mate->stop_report == NOTE_SIG_TTIN, "its stop is reported as another");
+    TT(tt_notes(f->mate, NOTE_NAME_TTY_TTIN) == 0, "the stop left its note");
+    return NULL;
+}
+static const char *tt_mate_masks(struct tt *f) { return tt_mate(f, false); }
+static const char *tt_mate_lets_it_in(struct tt *f) { return tt_mate(f, true); }
+void test_tty_read_from_behind_asks_again(void) {
+    TT_CASE(tt_mate_masks);
+    TT_CASE(tt_mate_lets_it_in);
+}
+
 void test_tty_read_from_behind_stops_the_job(void) {
     TT_CASE(tt_behind_stops);
     TT_CASE(tt_behind_nowait);

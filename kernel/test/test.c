@@ -41,6 +41,15 @@
 #include <thylacine/retain.h>
 #include <thylacine/torpor.h>       // a stall a failing test left armed
 #include <thylacine/devsrv.h>       // the poll hook a failing test left set
+#include <thylacine/srvconn.h>      // the connections a test left listed
+#include <thylacine/pts.h>          // the terminals a test left minted
+#include <thylacine/burrow.h>
+#include <thylacine/image.h>        // the images a test left held in the cache
+#include <thylacine/allowance.h>    // the allowance a test left on kproc
+#include <thylacine/irqfwd.h>       // the claims on hardware a test left
+#include <thylacine/mmio_handle.h>
+#include <thylacine/pci_handle.h>
+#include <thylacine/weft.h>
 #include <thylacine/handle.h>       // the growth hooks a failing test left armed
 #include <thylacine/poll.h>         // the snapshot bound's test knob, released per test
 #include <thylacine/notes.h>        // test_caught: the interrupt post
@@ -1069,6 +1078,11 @@ static void test_harness_scratch_freed_after_its_test(void);
 static void test_harness_scratch_held_while_a_child_may_read(void);
 static void test_harness_fixture_made_once(void);           // beside test_fixture, below
 static void test_harness_fixture_outlives_its_test(void);
+static void test_harness_leftovers_are_put_back(void);       // beside test_release_leftovers, below
+static void test_harness_a_child_that_stands_is_told_once(void);
+static void test_harness_a_child_left_waiting_is_ended(void);
+static void test_harness_a_strays_own_child_is_ended_too(void);
+static void test_harness_a_strays_end_excuses_the_test_of_that_moment(void);
 static void test_harness_dying_start_refuses_an_unreaped_slot(void);   // beside test_dying_start, above
 static void test_harness_dying_reads_name_only_its_thread(void);
 
@@ -1094,6 +1108,12 @@ struct test_case g_tests[] = {
     { "harness.scratch_held_while_a_child_may_read", test_harness_scratch_held_while_a_child_may_read, false, NULL },
     { "harness.fixture_made_once", test_harness_fixture_made_once, false, NULL },
     { "harness.fixture_outlives_its_test", test_harness_fixture_outlives_its_test, false, NULL },
+    { "harness.leftovers_are_put_back", test_harness_leftovers_are_put_back, false, NULL },
+    { "harness.a_child_that_stands_is_told_once", test_harness_a_child_that_stands_is_told_once, false, NULL },
+    { "harness.a_strays_own_child_is_ended_too", test_harness_a_strays_own_child_is_ended_too, false, NULL },
+    { "harness.a_strays_end_excuses_the_test_of_that_moment",
+                                       test_harness_a_strays_end_excuses_the_test_of_that_moment, false, NULL },
+    { "harness.a_child_left_waiting_is_ended", test_harness_a_child_left_waiting_is_ended, false, NULL },
     { "harness.dying_start_refuses_an_unreaped_slot", test_harness_dying_start_refuses_an_unreaped_slot, false, NULL },
     { "harness.dying_reads_name_only_its_thread", test_harness_dying_reads_name_only_its_thread, false, NULL },
     { "harness.kthread_free_leaves_the_list", test_harness_kthread_free_leaves_the_list, false, NULL },
@@ -1401,6 +1421,7 @@ struct test_case g_tests[] = {
     { "pts.interaction_wakes_after_the_table_lock", test_pts_interaction_wakes_after_the_table_lock, false, NULL },
     { "pts.interaction_wakes_for_a_birth", test_pts_interaction_wakes_for_a_birth, false, NULL },
     { "pts.bind_weighs_shared_taint",  test_pts_bind_weighs_shared_taint,  false, NULL },
+    { "pts.what_a_test_leaves_is_let_go", test_pts_what_a_test_leaves_is_let_go, false, NULL },
     { "proc.legate_teardown_from_zombie_chokepoint",
                                        test_proc_legate_teardown_from_zombie_chokepoint, false, NULL },
     { "proc.rfork_refused_while_terminating",
@@ -1661,6 +1682,7 @@ struct test_case g_tests[] = {
     { "image.distinct_offset_distinct_entry", test_image_distinct_offset_distinct_entry, false, NULL },
     { "image.exec_discriminates_key",       test_image_exec_discriminates_key,       false, NULL },
     { "image.eviction_bounds_cache",      test_image_eviction_bounds_cache,      false, NULL },
+    { "image.a_left_image_leaves_the_cache", test_image_a_left_image_leaves_the_cache, false, NULL },
     { "image.bad_arg_retains_spoor",      test_image_bad_arg_retains_spoor,      false, NULL },
     { "asid.width_valid",              test_asid_width_valid,              false, NULL },
     { "asid.resolve_reuse",            test_asid_resolve_reuse,            false, NULL },
@@ -2470,6 +2492,12 @@ struct test_case g_tests[] = {
     { "notes.ndflt_stop_discarded_after_cont", test_notes_ndflt_stop_discarded_after_cont, false, NULL },
     { "notes.susp_gate_reads_phenotype_sigtab", test_notes_susp_gate_reads_phenotype_sigtab, false, NULL },
     { "notes.masked_susp_stops_at_delivery", test_notes_masked_susp_stops_at_delivery, false, NULL },
+    { "notes.susp_crosses_a_masked_wait", test_notes_susp_crosses_a_masked_wait, false, NULL },
+    { "notes.a_queued_stop_has_its_own_name", test_notes_a_queued_stop_has_its_own_name, false, NULL },
+    { "notes.a_cont_takes_back_its_own_stop", test_notes_a_cont_takes_back_its_own_stop, false, NULL },
+    { "notes.two_stops_at_once_are_one", test_notes_two_stops_at_once_are_one, false, NULL },
+    { "notes.a_disposition_lets_a_stop_out", test_notes_a_disposition_lets_a_stop_out, false, NULL },
+    { "notes.ndflt_dies_of_what_the_mask_lets_in", test_notes_ndflt_dies_of_what_the_mask_lets_in, false, NULL },
     { "notes.stop_dequeue_picks_its_own_note", test_notes_stop_dequeue_picks_its_own_note, false, NULL },
     { "notes.class_scans_read_phenotype_sigtab", test_notes_class_scans_read_phenotype_sigtab, false, NULL },
     { "notes.discard_name_purges_pending",     test_notes_discard_name_purges_pending,     false, NULL },
@@ -2550,7 +2578,21 @@ struct test_case g_tests[] = {
     { "notewait.poll_death_wake_keeps_the_mask",  test_notewait_poll_death_wake_keeps_the_mask, false, NULL },
     { "notewait.mask_end_reads_the_answer",  test_notewait_mask_end_reads_the_answer, false, NULL },
     { "notewait.poll_no_table_has_no_tail_note",  test_notewait_poll_no_table_has_no_tail_note, false, NULL },
+    { "notewait.poll_takes_a_stop_it_would_sleep_over", test_notewait_poll_takes_a_stop_it_would_sleep_over, false, NULL },
+    { "notewait.tail_stops_before_a_handler", test_notewait_tail_stops_before_a_handler, false, NULL },
+    { "notewait.a_fatal_note_goes_before_a_stop", test_notewait_a_fatal_note_goes_before_a_stop, false, NULL },
     { "notewait.poll_tail_note_goes_to_the_tail",  test_notewait_poll_tail_note_goes_to_the_tail, false, NULL },
+    { "notewait.poll_a_stop_that_crossed_the_mask", test_notewait_poll_a_stop_that_crossed_the_mask, false, NULL },
+    { "notewait.a_stop_let_out_reaches_a_sleeper", test_notewait_a_stop_let_out_reaches_a_sleeper, false, NULL },
+    { "notewait.a_stop_let_out_by_its_own_handler", test_notewait_a_stop_let_out_by_its_own_handler, false, NULL },
+    { "notewait.the_own_mask_is_looked_with_too", test_notewait_the_own_mask_is_looked_with_too, false, NULL },
+    { "notewait.each_look_has_its_own_budget", test_notewait_each_look_has_its_own_budget, false, NULL },
+    { "notewait.poll_leaves_a_stop_for_a_death", test_notewait_poll_leaves_a_stop_for_a_death, false, NULL },
+    { "notewait.who_bares_a_stop_looks_for_it", test_notewait_who_bares_a_stop_looks_for_it, false, NULL },
+    { "notewait.a_reader_and_a_late_take_look", test_notewait_a_reader_and_a_late_take_look, false, NULL },
+    { "notewait.the_handlers_mask_decides", test_notewait_the_handlers_mask_decides, false, NULL },
+    { "notewait.a_peers_look_in_a_delivery", test_notewait_a_peers_look_in_a_delivery, false, NULL },
+    { "notewait.the_death_that_a_tail_would_find", test_notewait_the_death_that_a_tail_would_find, false, NULL },
     { "notewait.poll_in_a_handler",  test_notewait_poll_in_a_handler, false, NULL },
     { "notewait.pending_reads_what_is_held",  test_notewait_pending_reads_what_is_held, false, NULL },
     { "notewait.pending_sigset_names_the_row",  test_notewait_pending_sigset_names_the_row, false, NULL },
@@ -3413,6 +3455,7 @@ struct test_case g_tests[] = {
     { "pci.msix_windows",             test_pci_msix_windows,             false, NULL },
     { "pci.walk_caps_shm",             test_pci_walk_caps_shm,             false, NULL },
     { "pci.claim_rng",                 test_pci_claim_rng,                 false, NULL },
+    { "pci.claims_left_are_given_back", test_pci_claims_left_are_given_back, false, NULL },
     { "pci.claim_unknown",             test_pci_claim_unknown,             false, NULL },
     { "pci.claim_exclusive",           test_pci_claim_exclusive,           false, NULL },
     { "pci.unref_releases_bars",       test_pci_unref_releases_bars,       false, NULL },
@@ -4423,6 +4466,7 @@ struct test_case g_tests[] = {
                                        test_p9_attached_walked_outlives_root_no_uaf,
                                                                            false, NULL },
     { "p9_attached.ctl_registry",      test_p9_attached_ctl_registry,      false, NULL },
+    { "p9_attached.a_left_session_is_unlisted", test_p9_attached_a_left_session_is_unlisted, false, NULL },
     { "p9_attached.ctl_label_alphabet", test_p9_attached_ctl_label_alphabet, false, NULL },
     { "p9_closer.dying_close_delivers_tclunk",
                                        test_p9_closer_dying_close_delivers_tclunk, false, NULL },
@@ -4837,6 +4881,7 @@ struct test_case g_tests[] = {
     { "tty_read.from_behind_stops_the_job", test_tty_read_from_behind_stops_the_job, false, NULL },
     { "tty_read.stopped_wait_takes_nothing", test_tty_read_stopped_wait_takes_nothing, false, NULL },
     { "tty_read.resume_reaches_a_sleeper", test_tty_read_resume_reaches_a_sleeper, false, NULL },
+    { "tty_read.from_behind_asks_again", test_tty_read_from_behind_asks_again, false, NULL },
     { "tty_read.fg_beats_the_stop", test_tty_read_fg_beats_the_stop, false, NULL },
     { "tty_read.stop_beats_the_request", test_tty_read_stop_beats_the_request, false, NULL },
     { "tty_read.resume_marks_first", test_tty_read_resume_marks_first, false, NULL },
@@ -5662,6 +5707,268 @@ bool test_strong_entropy(void) {
 
 #define TEST_STRAY_WAIT_NS 2000000000ull
 
+// The runner's children that live on after the test that left them, by pid. Such a one has been
+// reported, and is looked for no more.
+#define TEST_STANDING_MAX 64u
+struct test_standing {
+    u32 n;
+    int pid[TEST_STANDING_MAX];
+};
+
+// Alive before any test ran: nobody's stray, and not the runner's to kill.
+static struct test_standing g_from_boot;
+
+// What a test left of the runner's children: how many were reaped, how many had to be killed for
+// it, how many live on even so (and the pid of one), and whether there is no child at all. And of
+// the strays that stand, whether one is still there, and whether one has ended since the last sweep.
+struct test_strays {
+    u32  reaped, killed, alive;
+    int  pid;
+    bool childless, standing, ended;
+};
+
+static bool test_child_stands(const struct test_standing *known, int pid) {
+    for (u32 i = 0; i < known->n; i++)
+        if (known->pid[i] == pid) return true;
+    return false;
+}
+
+static void test_children_note(struct test_standing *now) {
+    now->n = proc_test_children(now->pid, TEST_STANDING_MAX);
+    if (now->n > TEST_STANDING_MAX) now->n = TEST_STANDING_MAX;
+}
+
+// Reaps the caller's dead children. A dying one gets `wait_ns` to finish. One that is alive then is
+// killed: asleep, or stopped, it would wait for something that only its test could do. Its own children
+// come to the caller when it ends, and each is killed once in its turn. What does not end within
+// `kill_ns` after the last kill, or in TEST_KILL_ROUNDS times that, is told once, and stands: the later
+// tests are not held up for it, nor blamed for it when it ends, nor for what comes to light with that.
+#define TEST_KILL_ROUNDS 8u
+static struct test_strays test_sweep_strays(struct test_standing *known, u64 wait_ns, u64 kill_ns) {
+    struct test_strays s = { 0, 0, 0, 0, false, false, false };
+    struct test_standing killed;
+    killed.n = 0;
+    u64 deadline = timer_now_ns() + wait_ns, last = 0;      // `last` is set once the killing has begun
+    for (;;) {
+        int status = -1;
+        int rc = wait_pid_for(-1, WAIT_WNOHANG, &status);
+        if (rc > 0) {
+            if (!test_child_stands(known, rc)) s.reaped++;
+            for (u32 i = 0; i < killed.n; i++)
+                if (killed.pid[i] == rc) killed.pid[i] = killed.pid[--killed.n];
+            continue;
+        }
+        struct test_standing now;
+        test_children_note(&now);
+        u64 t = timer_now_ns();
+        if (last == 0 && t >= deadline) last = t + TEST_KILL_ROUNDS * kill_ns;
+        u32 left = 0;
+        for (u32 i = 0; i < now.n; i++) {
+            if (test_child_stands(known, now.pid[i])) continue;
+            left++;
+            s.pid = now.pid[i];
+            if (last == 0 || t >= last || killed.n == TEST_STANDING_MAX || test_child_stands(&killed, now.pid[i]))
+                continue;
+            killed.pid[killed.n++] = now.pid[i];
+            if (proc_test_kill_child(now.pid[i])) s.killed++;
+            deadline = t + kill_ns;
+        }
+        if (left == 0 || (last != 0 && (t >= deadline || t >= last))) {
+            s.alive = left;
+            s.childless = test_sweep_childless(rc);
+            for (u32 i = 0; i < known->n; i++)
+                if (!test_child_stands(&now, known->pid[i]) && !test_child_stands(&g_from_boot, known->pid[i]))
+                    s.ended = true;
+            known->n = now.n;
+            for (u32 i = 0; i < now.n; i++) {
+                known->pid[i] = now.pid[i];
+                if (!test_child_stands(&g_from_boot, now.pid[i])) s.standing = true;
+            }
+            return s;
+        }
+        sched();
+    }
+}
+
+static const u64 k_soon = 1000000ull;
+static struct test_standing g_stood_known;
+static struct test_strays g_stood_first[3], g_stood_again[2], g_stood_last;
+static bool g_stood_may_go, g_stood_end_seen, g_stood_old_excuses;
+static u32 g_stood_blamed;
+
+// It looks at nothing but the word, so that a kill does not end it.
+static void stood_child(void *arg) {
+    (void)arg;
+    TEST_YIELD_UNTIL_PROC(__atomic_load_n(&g_stood_may_go, __ATOMIC_ACQUIRE));
+    exits("ok");
+}
+
+// A parent of its own: the runner may have had a child since before the suite.
+static void stood_parent(void *arg) {
+    (void)arg;
+    for (u32 k = 0; k < 2u; k++) {
+        if (rfork(RFPROC, stood_child, NULL) <= 0) exits("no child");
+        g_stood_first[k] = test_sweep_strays(&g_stood_known, k_soon, k_soon);
+        g_stood_again[k] = test_sweep_strays(&g_stood_known, k_soon, k_soon);
+    }
+    __atomic_store_n(&g_stood_may_go, true, __ATOMIC_RELEASE);
+    do {
+        g_stood_last = test_sweep_strays(&g_stood_known, k_soon, k_soon);
+        g_stood_blamed += g_stood_last.reaped + g_stood_last.alive;
+        if (g_stood_last.ended) g_stood_end_seen = true;
+        sched();
+    } while (!g_stood_last.childless);
+
+    // One that was there before the first test ends as well, and that excuses nobody.
+    int old = g_from_boot.n < TEST_STANDING_MAX ? rfork(RFPROC, stood_child, NULL) : -1;
+    if (old <= 0) exits("no child");
+    g_from_boot.pid[g_from_boot.n++] = old;
+    g_stood_known.pid[g_stood_known.n++] = old;
+    struct test_strays s;
+    do {
+        s = test_sweep_strays(&g_stood_known, k_soon, k_soon);
+        if (s.ended || s.standing || s.reaped != 0 || s.alive != 0) g_stood_old_excuses = true;
+        sched();
+    } while (!s.childless);
+    g_from_boot.n--;
+    exits("ok");
+}
+
+static void test_harness_a_child_that_stands_is_told_once(void) {
+    __atomic_store_n(&g_stood_may_go, false, __ATOMIC_RELEASE);
+    g_stood_known.n = 0;
+    g_stood_blamed = 0;
+    g_stood_end_seen = g_stood_old_excuses = false;
+    int pid = rfork(RFPROC, stood_parent, NULL);
+    TEST_ASSERT(pid > 0, "rfork of the parent failed");
+    int status = -1;
+    TEST_EXPECT_EQ(wait_pid_for(pid, 0, &status), pid, "the parent was not reaped");
+    TEST_EXPECT_EQ(status, 0, "the parent did not come to its end");
+    for (u32 k = 0; k < 2u; k++) {
+        TEST_ASSERT(g_stood_first[k].alive == 1u && !g_stood_first[k].childless,
+                    k == 0 ? "a child that stays alive was not reported"
+                           : "a second one was not, beside the first");
+        TEST_ASSERT(g_stood_first[k].killed == 1u, "one that stays alive was not killed first, and alone");
+        TEST_ASSERT(g_stood_again[k].alive == 0 && g_stood_again[k].killed == 0 &&
+                    !g_stood_again[k].childless,
+                    "one that stands was told or killed twice, or taken for gone");
+        TEST_ASSERT(g_stood_first[k].standing && g_stood_again[k].standing &&
+                    !g_stood_first[k].ended && !g_stood_again[k].ended,
+                    "the runner does not know that one stands, or takes it for ended");
+    }
+    TEST_ASSERT(g_stood_known.n == 0, "one that ended was not forgotten");
+    TEST_ASSERT(g_stood_blamed == 0, "the end of one that stood was laid to a later test");
+    TEST_ASSERT(g_stood_end_seen && !g_stood_last.standing, "the runner does not know that one ended");
+    TEST_ASSERT(!g_stood_old_excuses, "a child that no test left counts as a stray");
+}
+
+static bool g_left_ready;
+
+static int left_never(void *arg) {
+    (void)arg;
+    return 0;
+}
+
+// Asleep for longer than any sweep waits.
+static void left_child(void *arg) {
+    (void)arg;
+    if (proc_setpgid(current_thread()->proc, 0, 0) != 0) exits("setpgid failed");
+    struct Rendez r;
+    rendez_init(&r);
+    __atomic_store_n(&g_left_ready, true, __ATOMIC_RELEASE);
+    (void)tsleep(&r, left_never, NULL, timer_now_ns() + 20ull * 1000000000ull);
+    exits("ok");
+}
+
+static void soon_done_child(void *arg) {
+    (void)arg;
+    struct Rendez r;
+    rendez_init(&r);
+    (void)tsleep(&r, left_never, NULL, timer_now_ns() + 5ull * 1000000ull);
+    exits("ok");
+}
+
+static void left_parent(void *arg) {
+    (void)arg;
+    for (u32 k = 0; k < 2u; k++) {
+        __atomic_store_n(&g_left_ready, false, __ATOMIC_RELEASE);
+        int pid = rfork(RFPROC, left_child, NULL);
+        if (pid <= 0) exits("no child");
+        TEST_YIELD_UNTIL_PROC(__atomic_load_n(&g_left_ready, __ATOMIC_ACQUIRE));
+        if (k == 1u && proc_job_stop_pgrp((u32)pid) != 1) exits("not stopped");
+        g_stood_first[k] = test_sweep_strays(&g_stood_known, k_soon, TEST_STRAY_WAIT_NS);
+    }
+    if (rfork(RFPROC, soon_done_child, NULL) <= 0) exits("no child");
+    g_stood_first[2] = test_sweep_strays(&g_stood_known, TEST_STRAY_WAIT_NS, k_soon);
+    exits("ok");
+}
+
+// A child asleep with a child asleep: that one comes to the sweeper when its parent has ended.
+static struct test_strays g_left_line;
+static void left_line_child(void *arg) {
+    if (rfork(RFPROC, left_child, NULL) <= 0) exits("no child");
+    TEST_YIELD_UNTIL_PROC(__atomic_load_n(&g_left_ready, __ATOMIC_ACQUIRE));
+    left_child(arg);
+}
+static void test_harness_a_strays_own_child_is_ended_too(void) {
+    struct test_standing known;
+    test_children_note(&known);
+    __atomic_store_n(&g_left_ready, false, __ATOMIC_RELEASE);
+    TEST_ASSERT(rfork(RFPROC, left_line_child, NULL) > 0, "rfork of the child failed");
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_left_ready, __ATOMIC_ACQUIRE));
+    g_left_line = test_sweep_strays(&known, k_soon, TEST_STRAY_WAIT_NS);
+    TEST_ASSERT(g_left_line.alive == 0, "the child of a child that was killed lives on");
+    TEST_ASSERT(g_left_line.killed == 2u && g_left_line.reaped == 2u, "each was not killed once, and reaped");
+    TEST_ASSERT(!g_left_line.ended, "a test that leaves children is excused by their end");
+}
+
+// The same line behind a child that looks at no kill. What it leaves comes to the runner tests
+// later, in the sweep that sees its end.
+static void stood_line_child(void *arg) {
+    if (rfork(RFPROC, left_child, NULL) <= 0) exits("no child");
+    TEST_YIELD_UNTIL_PROC(__atomic_load_n(&g_left_ready, __ATOMIC_ACQUIRE));
+    stood_child(arg);
+}
+static void test_harness_a_strays_end_excuses_the_test_of_that_moment(void) {
+    struct test_standing known;
+    test_children_note(&known);
+    __atomic_store_n(&g_stood_may_go, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_left_ready, false, __ATOMIC_RELEASE);
+    TEST_ASSERT(rfork(RFPROC, stood_line_child, NULL) > 0, "rfork of the child failed");
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_left_ready, __ATOMIC_ACQUIRE));
+    struct test_strays left = test_sweep_strays(&known, k_soon, k_soon);
+    struct test_strays between = test_sweep_strays(&known, k_soon, k_soon);
+    __atomic_store_n(&g_stood_may_go, true, __ATOMIC_RELEASE);
+    struct test_strays s;
+    u64 deadline = timer_now_ns() + TEST_STRAY_WAIT_NS;
+    do {
+        sched();
+        s = test_sweep_strays(&known, k_soon, TEST_STRAY_WAIT_NS);
+    } while (s.reaped == 0 && !s.ended && timer_now_ns() < deadline);
+    struct test_strays after = test_sweep_strays(&known, k_soon, k_soon);
+    TEST_ASSERT(left.alive == 1u && !left.ended, "the child that heeds no kill was not reported");
+    TEST_ASSERT(between.standing && !between.ended && between.reaped == 0 && between.alive == 0,
+                "a test that ran beside it was held to account");
+    TEST_ASSERT(s.reaped == 1u && s.killed == 1u, "the child that it left was not ended");
+    TEST_ASSERT(s.ended, "and the test of that moment is blamed for it");
+    TEST_ASSERT(!after.ended, "a later test is excused too");
+}
+
+static void test_harness_a_child_left_waiting_is_ended(void) {
+    g_stood_known.n = 0;
+    int pid = rfork(RFPROC, left_parent, NULL);
+    TEST_ASSERT(pid > 0, "rfork of the parent failed");
+    int status = -1;
+    TEST_EXPECT_EQ(wait_pid_for(pid, 0, &status), pid, "the parent was not reaped");
+    TEST_EXPECT_EQ(status, 0, "the parent did not come to its end");
+    for (u32 k = 0; k < 2u; k++)
+        TEST_ASSERT(g_stood_first[k].killed == 1u && g_stood_first[k].reaped == 1u &&
+                    g_stood_first[k].alive == 0 && g_stood_first[k].childless,
+                    k == 0 ? "a child left asleep was not ended" : "a child left stopped was not ended");
+    TEST_ASSERT(g_stood_first[2].killed == 0 && g_stood_first[2].reaped == 1u,
+                "a child that was about to end was not let");
+}
+
 // Boot's kthreads are still queued when the suite starts, since nothing has
 // switched yet, and a test's first line may assert an empty run tree. Letting
 // them run here keeps that premise from depending on which test came first. A
@@ -5709,6 +6016,322 @@ static void check_boot_cpu(void) {
     }
 }
 
+// A lock that a failing assertion walked out of. This thread's count of them stays up, and
+// where the lock masked interrupts no tick comes: the next sleep or wait would end the run,
+// at a test that did nothing. First of all the sweeps, since they sleep. The lock itself
+// stays taken: nearly always it is the test's own, and else the name says who has it.
+static irq_state_t g_test_irqs;
+
+static u32 test_locks_release(void) {
+    struct Thread *t = current_thread();
+    u32 left = 0;
+    for (; t->preempt_count != 0; left++) spin_preempt_dec();
+    for (; t->defer_depth != 0; left++) poll_defer_exit();
+    if (irqs_masked()) {
+        spin_unlock_irqrestore(NULL, g_test_irqs);
+        left++;
+    }
+    return left;
+}
+
+// What kproc held before the first test, a bit for each number, and what a test left open
+// in its table: closed, and counted.
+#define TEST_KPROC_HANDLES 4096u
+static u64 g_kproc_standing[TEST_KPROC_HANDLES / 64u];
+
+static u32 test_kproc_handles(bool note) {
+    struct HandleTable *t = kproc()->handles;
+    u32 n = 0;
+    if (!t) return 0;
+    for (hidx_t h = 0; h < (hidx_t)TEST_KPROC_HANDLES; h++) {
+        handle_table_lock(t);
+        bool live = handle_next_live(t, &h) != NULL;
+        handle_table_unlock(t);
+        if (!live || h >= (hidx_t)TEST_KPROC_HANDLES) break;
+        u64 bit = 1ull << ((u32)h % 64u);
+        if (note) g_kproc_standing[(u32)h / 64u] |= bit;
+        else if (!(g_kproc_standing[(u32)h / 64u] & bit)) {
+            (void)handle_close(kproc(), h);
+            n++;
+        }
+    }
+    return n;
+}
+
+static bool leftover_handles(void) { return test_kproc_handles(false) != 0; }
+
+// A device function first: its interrupts name it, and it holds the claims on its windows.
+static bool leftover_hw_claims(void) {
+    u32 n = kobj_irq_test_release();
+    n += kobj_pci_test_release();
+    n += kobj_mmio_test_release();
+    return n != 0;
+}
+
+static bool leftover_weft(void) { return weft_test_release() != 0; }
+
+static bool leftover_weft_hook(void) { return weft_test_release_hook(); }
+
+static bool leftover_images(void) { return image_cache_test_release() != 0; }
+
+static bool leftover_ptys(void) { return pts_test_release() != 0; }
+
+// The rows of /ctl/9p-sessions.
+static bool test_a_session(const char *label, int id, u32 msize, u32 owner, u32 server,
+                           const struct p9_client_ctl *snap, void *arg) {
+    (void)label; (void)id; (void)msize; (void)owner; (void)server; (void)snap;
+    *(bool *)arg = true;
+    return false;
+}
+
+static bool test_a_conn(const struct srvconn_ctl_row *row, void *arg) {
+    (void)row;
+    *(bool *)arg = true;
+    return false;
+}
+
+// The kernel's own threads may be the last to let a session go: a closer that has just sent
+// its clunks, or the poll pump that read for a server held up by a full ring. They get a
+// moment, and what is there after it has been left.
+static bool test_sessions_end(u64 wait_ns) {
+    u64 deadline = timer_now_ns() + wait_ns;
+    for (;;) {
+        bool any = false;
+        p9_attached_ctl_iterate(test_a_session, &any);
+        if (!any) srvconn_ctl_iterate(test_a_conn, &any);
+        if (!any) return false;
+        if (timer_now_ns() >= deadline) break;
+        sched();
+    }
+    (void)p9_attached_test_unlist();
+    (void)srvconn_test_unlist();
+    return true;
+}
+
+static bool leftover_sessions(void) { return test_sessions_end(TEST_STRAY_WAIT_NS); }
+
+// State that every later test shares, and that a test undoes on its last lines: a failing
+// assertion returns before them. Each is put back after the test, passed or failed, named,
+// and red for a test that passed and left it. The handles go before the claims they hold, the
+// terminals before the connections.
+// `frees`: it takes the thing from whoever has it, and so waits while a child that a test left lives on
+// and may have it. That test is red already. When the child has ended, all that was left meanwhile is
+// named, and laid to no test.
+static const struct {
+    const char *name;
+    bool      (*release)(void);
+    const char *why;
+    bool        frees;
+} g_test_leftovers[] = {
+    { "KPROC-NARROWED ", allowance_test_release, "test left kproc's allowance narrowed (see KPROC-NARROWED)", false },
+    { "KPROC-HANDLE ", leftover_handles, "test left a handle open in kproc's table (see KPROC-HANDLE)", false },
+    { "HW-CLAIM ", leftover_hw_claims, "test left a claim on hardware (see HW-CLAIM)", true },
+    { "WEFT-LEFT ", leftover_weft, "test left a weft share or binding (see WEFT-LEFT)", true },
+    { "WEFT-HOOK ", leftover_weft_hook, "test left the weft reaper's window hook set (see WEFT-HOOK)", false },
+    { "DEMAND-KNOB ", demand_page_test_release, "test left a page-in knob set (see DEMAND-KNOB)", false },
+    { "CLOCK-STEPPED ", clock_test_release, "test left the wall clock stepped (see CLOCK-STEPPED)", false },
+    { "IMAGE-LEFT ", leftover_images, "test left an image of the cache held (see IMAGE-LEFT)", true },
+    { "PTS-LEFT ", leftover_ptys, "test left a terminal in the registry (see PTS-LEFT)", true },
+    { "SESSION-LEFT ", leftover_sessions, "test left a 9P session or connection (see SESSION-LEFT)", false },
+};
+
+// Each hook finds nothing here, finds what is made for it, and then nothing again; and what
+// a later test asks of that state is granted.
+#define LEFT_PA 0xF00100000ull      // no device and no RAM (test_mmio_handle.c)
+static void left_window(void) {}
+static void test_release_leftovers(bool standing, bool ended);
+static void test_harness_leftovers_are_put_back(void) {
+    bool none = true, found[10], again = true;
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
+        none = !g_test_leftovers[k].release() && none;
+
+    u32 irq[1] = { 40 };
+    bool narrow = proc_confer_allowance(kproc(), NULL, 0, irq, 1, 0, NULL, 0) == 0;
+    found[0] = allowance_test_release() && kproc()->allowance == NULL;
+
+    struct KObj_MMIO *held = kobj_mmio_create(LEFT_PA, PAGE_SIZE, NULL);
+    hidx_t h = held ? handle_alloc(kproc(), KOBJ_MMIO, RIGHT_READ, held) : -1;
+    found[1] = leftover_handles() && !kobj_mmio_pa_claimed(LEFT_PA, PAGE_SIZE);
+
+    struct KObj_MMIO *mmio = kobj_mmio_create(LEFT_PA, PAGE_SIZE, NULL);
+    struct KObj_IRQ *sgi = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
+    bool made = mmio != NULL && sgi != NULL;
+    if (mmio) kobj_mmio_ref(mmio);      // a mapping's
+    test_release_leftovers(true, false);
+    bool waits = kobj_mmio_pa_claimed(LEFT_PA, PAGE_SIZE) && kobj_irq_intid_claimed(IPI_IRQFWD_TEST);
+    found[2] = leftover_hw_claims() && !kobj_mmio_pa_claimed(LEFT_PA, PAGE_SIZE) &&
+               !kobj_irq_intid_claimed(IPI_IRQFWD_TEST);
+
+    timer_reset_wallclock_anchor_ns(timer_realtime_ns() + 60000000000ull);
+    found[3] = clock_test_release();
+
+    struct SrvConn *cn = srvconn_create(0xAAAAu, 4242, PRINCIPAL_INVALID, false, 0,
+                                        PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    s64 pts = cn ? pts_mint(kproc(), cn, 1) : -1;
+    found[5] = leftover_ptys() && pts_free(kproc(), (u64)pts) == -T_E_INVAL;
+    found[4] = test_sessions_end(0);
+    if (cn) srvconn_unref(cn);      // unlisted already, and freed all the same
+
+    struct Burrow *ring = burrow_create_anon(PAGE_SIZE, false);
+    u64 share = ring ? weft_share_register(kproc(), ring) : 0;
+    if (ring) burrow_unref(ring);       // the share has its own
+    found[6] = leftover_weft() && weft_share_claim_from(share, proc_stripes(kproc()), NULL) == NULL;
+    weft_reap_test_set_window_hook(left_window);
+    bool hook = false;                  // by one that waits for no stray
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
+        if (!g_test_leftovers[k].frees) hook = g_test_leftovers[k].release() || hook;
+    found[7] = hook && !leftover_weft_hook();
+
+    demand_page_test_leave();
+    found[8] = demand_page_test_release();
+
+    // A lock of its own, which stays taken.
+    static spin_lock_t left_lock;
+    spin_lock_init(&left_lock);
+    (void)spin_lock_irqsave(&left_lock);
+    u32 locks = test_locks_release();
+    found[9] = locks == 2u && !irqs_masked() && test_locks_release() == 0;
+
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
+        again = !g_test_leftovers[k].release() && again;
+
+    TEST_ASSERT(none, "nothing is left at the start");
+    TEST_ASSERT(narrow && found[0], "kproc is broad again");
+    TEST_ASSERT(h >= 0 && found[1], "a handle in kproc's table is closed, and its claim is gone");
+    TEST_ASSERT(made && waits, "a claim is taken while a child lives that may have it");
+    TEST_ASSERT(made && found[2], "claims with no handle are given back, a second reference or not");
+    TEST_ASSERT(found[3], "a stepped clock is put back");
+    TEST_ASSERT(pts > 0 && found[5], "a terminal left in the registry is freed");
+    TEST_ASSERT(cn != NULL && found[4], "a connection left listed is taken off the list");
+    TEST_ASSERT(share != 0 && found[6], "a weft share left registered is dropped");
+    TEST_ASSERT(found[7], "and so is a window hook left set");
+    TEST_ASSERT(found[8], "a page-in knob left set is put back");
+    TEST_ASSERT(found[9], "a lock walked out of, with its interrupts, is taken off this thread");
+    TEST_ASSERT(again, "and nothing is left then");
+}
+
+// Reddens the test that has just run, unless it is excused: a stray has ended since the last sweep, and
+// what was found may be that one's, or what another test left while it lived.
+static void test_blame(const char *why, bool excused) {
+    if (excused) uart_puts("(laid to no test: a stray has ended) ");
+    else if (!current_test->failed) test_fail(why);
+}
+
+static void test_release_leftovers(bool standing, bool ended) {
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++) {
+        if (standing && g_test_leftovers[k].frees) continue;
+        if (!g_test_leftovers[k].release()) continue;
+        uart_puts(g_test_leftovers[k].name);
+        test_blame(g_test_leftovers[k].why, ended && g_test_leftovers[k].frees);
+    }
+}
+
+// After the sweeps and the releases, which give charges back themselves.
+static void check_accounts(bool excused) {
+    // A charge and its return no longer pair. Nothing else would say so, because at
+    // MM-1 no decision reads this ledger.
+    if (account_unpaired() != 0u) {
+        uart_puts("ACCOUNT-UNPAIRED ");
+        test_blame("a ledger pairing broke (see ACCOUNT-UNPAIRED)", excused);
+        account_unpaired_rewind_for_test(0u);
+    }
+
+    // The same for an address space's own counts, which floor at zero: an
+    // over-refund reads as a smaller count wherever the count sat low.
+    if (addrspace_overrefunds_take_for_test() != 0u) {
+        uart_puts("ADDRSPACE-OVERREFUND ");
+        test_blame("an address space count was refunded past zero (see ADDRSPACE-OVERREFUND)", excused);
+    }
+
+    // A kernel thread took pages and did not say whose they are, so no limit was asked.
+    if (account_unnamed_take_for_test() != 0u) {
+        uart_puts("ACCOUNT-UNNAMED ");
+        test_blame("a kernel thread allocated user pages without naming an account (see ACCOUNT-UNNAMED)", excused);
+    }
+}
+
+#include "sab.h"
+static struct Thread *g_sab_runner;
+static u32 g_sab_n, g_sab_at;
+static u16 g_sab_count[4096];
+// An assertion that something was MADE is no point to fail: where the fork worked, a forced
+// "rfork failed" leaves a child that no real failure of that line would.
+static bool sab_made(const char *m) {
+    static const char *const words[] = { "fork", "thread", "child)", "a dying" };
+    for (u32 w = 0; w < sizeof(words) / sizeof(words[0]); w++)
+        for (const char *p = m; *p; p++) {
+            u32 k = 0;
+            while (words[w][k] && p[k] == words[w][k]) k++;
+            if (!words[w][k]) return true;
+        }
+    return false;
+}
+static bool g_sab_done;
+bool test_sab(const char *msg) {
+    if (current_thread() != g_sab_runner) return false;
+    u32 n = ++g_sab_n;
+    if (g_sab_at == 0 || g_sab_done || n < g_sab_at || (msg && sab_made(msg))) return false;
+    g_sab_done = true;
+    return true;
+}
+static int g_sab_pass, g_sab_i, g_sab_sub, g_sab_tests;
+static u32 sab_point(u32 n, int which) {
+    if (which == 0) return 1;
+    if (which == 1) return n > 2 ? n / 2 + 1 : 0;
+    return n > 1 ? n : 0;
+}
+// The next run: its index, or -1 at the end.
+static int sab_next(void) {
+    g_sab_n = 0;
+    g_sab_at = 0;
+    g_sab_done = false;
+    if (g_sab_pass == 0) {
+        while (g_tests[g_sab_tests].fn != NULL) g_sab_tests++;
+        g_sab_runner = current_thread();
+        g_sab_pass = 1;
+        g_sab_i = -1;
+    }
+    if (g_sab_pass == 1) {
+        if (++g_sab_i < g_sab_tests) return g_sab_i;
+        uart_puts("\n@PASS 2\n");
+        g_sab_pass = 2;
+        g_sab_i = (int)((u64)g_sab_tests * SAB_PART / SAB_PARTS);
+        g_sab_sub = 0;
+    }
+    if (g_sab_pass == 2) {
+        int end = SAB_CONTROL ? 0 : (int)((u64)g_sab_tests * (SAB_PART + 1) / SAB_PARTS);
+        for (; g_sab_i < end; g_sab_i++, g_sab_sub = 0) {
+            u32 n = g_sab_count[g_sab_i];
+            while (g_sab_sub < 6) {
+                int s = g_sab_sub++;
+                u32 at = n ? sab_point(n, s / 2) : 0;
+                if (at == 0) continue;
+                if ((s & 1) == 0) g_sab_at = at;
+                return g_sab_i;
+            }
+        }
+        uart_puts("\n@PASS 3\n");
+        g_sab_pass = 3;
+        g_sab_i = -1;
+    }
+    if (++g_sab_i < g_sab_tests) return g_sab_i;
+    return -1;
+}
+static void sab_record(int i) {
+    u32 n = g_sab_n;
+    if (g_sab_pass == 1) g_sab_count[i] = (u16)(n > 65535u ? 65535u : n);
+    uart_puts("\n@R ");
+    uart_puts(g_sab_pass == 1 ? "1" : g_sab_pass == 3 ? "3" : g_sab_at ? "sab" : "rec");
+    uart_puts(" "); uart_putdec((u64)i);
+    uart_puts(" "); uart_putdec(g_sab_at);
+    uart_puts("/"); uart_putdec(g_sab_count[i]);
+    uart_puts(current_test->failed ? " FAIL " : g_test_skipped ? " SKIP " : " PASS ");
+    uart_puts(current_test->name);
+    uart_puts(" | ");
+    if (current_test->failed) uart_puts(current_test->fail_msg ? current_test->fail_msg : "-");
+    uart_puts("\n");
+}
+
 void test_run_all(void) {
     // Legacy console transition tests require the serial recovery posture.
     // Select it explicitly for the fixture; the real boot policy is restored
@@ -5723,12 +6346,15 @@ void test_run_all(void) {
     proc_wait_timeout_total = 0;
     __atomic_store_n(&g_test_proc_wait_timeouts, 0u, __ATOMIC_RELEASE);
 
-    // A child alive before any test ran is nobody's stray, and waiting on it after
-    // every test would only cost the bound each time.
-    int stray_probe = -1;
-    bool standing_child = wait_pid_for(-1, WAIT_WNOHANG, &stray_probe) == 0;
+    static struct test_standing standing;
+    test_children_note(&standing);
+    test_children_note(&g_from_boot);
+    (void)test_kproc_handles(true);
+    g_test_irqs = spin_lock_irqsave(NULL);
+    spin_unlock_irqrestore(NULL, g_test_irqs);
+    clock_test_note();
 
-    for (int i = 0; g_tests[i].fn != NULL; i++) {
+    for (int i = sab_next(); i >= 0; i = sab_next()) {
         current_test = &g_tests[i];
         current_test->failed = false;
         current_test->fail_msg = NULL;
@@ -5736,22 +6362,21 @@ void test_run_all(void) {
         total_count++;
         test_wait_for_the_teller();
 
-        uart_puts("    [test] ");
+        uart_puts(g_sab_at ? "    [sab] " : "    [test] ");
         uart_puts(current_test->name);
         uart_puts(" ... ");
 
         current_test->fn();
 
-        // A spinlock first, since what follows may sleep, which ends the boot under one.
-        // An assertion between a lock and its unlock leaves it held, and every demand
-        // fault is refused from there on. Whose lock it was the count does not say.
-        if (current_thread()->preempt_count != 0u) {
+        // A lock first, since what follows may sleep, which ends the boot under one. An assertion
+        // between a lock and its unlock leaves it held, and every demand fault is refused from there on.
+        u32 locks_left = test_locks_release();
+        if (locks_left != 0) {
             uart_puts("LOCK-HELD(");
-            uart_putdec(current_thread()->preempt_count);
+            uart_putdec(locks_left);
             uart_puts(") ");
-            current_thread()->preempt_count = 0u;
             if (!current_test->failed)
-                test_fail("test left a spinlock held (see LOCK-HELD)");
+                test_fail("test returned with a lock held or interrupts masked (see LOCK-HELD)");
         }
 
         // #130-R2 F2: release console/UART state the test left armed, and FAIL
@@ -5812,30 +6437,6 @@ void test_run_all(void) {
             uart_puts("RUNNER-OFF-ITS-ROOT ");
             if (!current_test->failed)
                 test_fail("the runner was switched out while lent to another Proc (see test_lend)");
-        }
-
-        // A charge and its return no longer pair. Nothing else would say so, because at
-        // MM-1 no decision reads this ledger.
-        if (account_unpaired() != 0u) {
-            uart_puts("ACCOUNT-UNPAIRED ");
-            if (!current_test->failed)
-                test_fail("a ledger pairing broke (see ACCOUNT-UNPAIRED)");
-            account_unpaired_rewind_for_test(0u);
-        }
-
-        // The same for an address space's own counts, which floor at zero: an
-        // over-refund reads as a smaller count wherever the count sat low.
-        if (addrspace_overrefunds_take_for_test() != 0u) {
-            uart_puts("ADDRSPACE-OVERREFUND ");
-            if (!current_test->failed)
-                test_fail("an address space count was refunded past zero (see ADDRSPACE-OVERREFUND)");
-        }
-
-        // A kernel thread took pages and did not say whose they are, so no limit was asked.
-        if (account_unnamed_take_for_test() != 0u) {
-            uart_puts("ACCOUNT-UNNAMED ");
-            if (!current_test->failed)
-                test_fail("a kernel thread allocated user pages without naming an account (see ACCOUNT-UNNAMED)");
         }
 
         // A ticking secondary steals test threads (the #810 class), and a test
@@ -5954,6 +6555,7 @@ void test_run_all(void) {
             uart_puts(") ");
             if (!current_test->failed)
                 test_fail("test left a thread unreaped, and the suite stops (see THREAD-LEFT)");
+            check_accounts(false);
             report_proc_wait_timeouts();
             check_boot_cpu();
             uart_puts("FAIL: ");
@@ -6021,8 +6623,8 @@ void test_run_all(void) {
         }
 
         // And a fixture Proc a test linked: one that fails before its unlink
-        // leaves it in the table, and the next `while (wait_pid(&st) > 0)`
-        // drain waits on it for good (a live one never exits) or extincts on it
+        // leaves it in the table, and the next wait for any child
+        // waits on it for good (a live one never exits) or extincts on it
         // (a fabricated zombie has no exiting thread to reap) -- a red test took
         // the boot down tens of tests later, and nothing after it was reported.
         // Same discipline: release it, name it, redden a test that passed
@@ -6043,42 +6645,36 @@ void test_run_all(void) {
 
         // And a real child: one a failing assert walked past, or an orphan this
         // thread adopted. Its next reap-any takes that child in place of its own, so
-        // every later wait is one behind and the reds land far from the cause. A
-        // dying one gets a moment to finish; one that stays alive is reported once.
-        u32 strays = 0;
-        bool stray_alive = false, childless = false;
-        u64 stray_deadline = timer_now_ns() + TEST_STRAY_WAIT_NS;
-        for (;;) {
-            int stray_status = -1;
-            int rc = wait_pid_for(-1, WAIT_WNOHANG, &stray_status);
-            if (rc > 0) {
-                strays++;
-                continue;
-            }
-            if (rc < 0 || standing_child) {
-                childless = test_sweep_childless(rc);
-                break;
-            }
-            if (timer_now_ns() >= stray_deadline) {
-                stray_alive = standing_child = true;
-                break;
-            }
-            sched();
-        }
-        if (strays != 0 || stray_alive) {
+        // every later wait is one behind and the reds land far from the cause.
+        struct test_strays strays =
+            test_sweep_strays(&standing, TEST_STRAY_WAIT_NS, TEST_STRAY_WAIT_NS);
+        if (strays.reaped != 0 || strays.alive != 0) {
             uart_puts("STRAY-CHILD(");
-            uart_putdec(strays);
+            uart_putdec(strays.reaped);
             uart_puts(" reaped");
-            if (stray_alive) uart_puts(", one alive");
+            if (strays.killed != 0) {
+                uart_puts(", ");
+                uart_putdec(strays.killed);
+                uart_puts(" killed");
+            }
+            if (strays.alive != 0) {
+                uart_puts(", ");
+                uart_putdec(strays.alive);
+                uart_puts(" alive, pid ");
+                uart_putdec((u64)strays.pid);
+            }
             uart_puts(") ");
-            if (!current_test->failed)
-                test_fail("test left a child behind (see STRAY-CHILD)");
+            test_blame("test left a child behind (see STRAY-CHILD)", strays.ended);
         }
+
+        // After the threads, the Procs and the children, which may hold any of it.
+        test_release_leftovers(strays.standing, strays.ended);
+        check_accounts(strays.ended);
 
         // Held while any child of the runner lives. A test's own stray is already
         // red; a child standing since the suite began reds only the scratch
         // witnesses, and every later test's buffers are held under its verdict.
-        u32 scratch_held = test_scratch_release(childless);
+        u32 scratch_held = test_scratch_release(strays.childless);
         if (scratch_held != 0) {
             uart_puts("SCRATCH-HELD(");
             uart_putdec(scratch_held);
@@ -6119,6 +6715,7 @@ void test_run_all(void) {
             uart_puts("PASS\n");
             passed_count++;
         }
+        sab_record(i);
     }
 
     // The waits' positive control (test.h). "spun" counts guards that actually
