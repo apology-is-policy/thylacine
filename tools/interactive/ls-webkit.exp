@@ -169,6 +169,35 @@ set plain [loop interpreted "env JSC_useJIT=0 " $sum]
 if {$plain < 2 * $compiled} { lc_fail "with its compilers off the page's loop took $plain ms, and $compiled ms with them: they do not run" }
 lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
 
+# Over HTTP and from the disk. What the first load leaves in every store (a cookie, local storage, a database, a script's cache) the second one,
+# another program with processes of its own, has to find: under HOME, and not where the program was started.
+lc_send "httpd -p 8731 /webkit/tests > httpd.log &"
+set serves 0
+for {set i 0} {$i < 20 && !$serves} {incr i} {
+    lc_send "sleep 1; grep -c serving httpd.log | tr 0-9 A-J; echo serves-end | tr a-z A-Z"
+    expect {
+        -re {([A-J]+)\r?\nSERVES-END\r} { set serves [expr {$expect_out(1,string) ne "A"}] }
+        timeout { lc_fail "timeout: httpd's log" }
+        eof     { lc_fail "unexpected EOF: httpd's log" }
+    }
+}
+if {!$serves} { lc_fail "httpd does not serve" }
+lc_send "rm -rf /home/michael/lswebkit; mkdir /home/michael/lswebkit"
+set keep "env HOME=/home/michael/lswebkit /webkit/pagepaint --keep http://127.0.0.1:8731/keep.html keep.png 640 480 90"
+leg kept1 $keep 0 "a page over HTTP that leaves something in every store" "keep: first"
+leg kept2 $keep 0 "the same page in the next run" "keep: again"
+lc_send "ls /home/michael/lswebkit/lib/webkit/data/cookies | grep -c cookies.db | tr 0-9 A-J; ls | grep -c cookie | tr 0-9 A-J; ls | grep -c httpd.log | tr 0-9 A-J; echo kept-end | tr a-z A-Z"
+expect {
+    -re {([A-J]+)\r?\n([A-J]+)\r?\n([A-J]+)\r?\nKEPT-END\r} {
+        if {$expect_out(1,string) eq "A"} { lc_fail "the page's cookies are not in the home's lib/webkit/data/cookies" }
+        if {$expect_out(3,string) ne "B"} { lc_fail "ls does not list the directory the program was started in" }
+        if {$expect_out(2,string) ne "A"} { lc_fail "cookies were left where the program was started" }
+    }
+    timeout { lc_fail "timeout: where the page's data lies" }
+    eof     { lc_fail "unexpected EOF: where the page's data lies" }
+}
+lc_pass "a page over HTTP finds again what it left, and all of it lies in the home"
+
 leg gone "/webkit/pagepaint file:///webkit/tests/not-there.html none.png 1024 768 90" 1 "a page that is not there" "" "pagepaint: the page did not load: "
 
 # ps names a process by its program. The shell's own row is the control: a listing that failed would count none of either.

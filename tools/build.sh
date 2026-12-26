@@ -5293,7 +5293,8 @@ SUNSPIDER /webkit/sunspider/run.js"
 PAGEPAINT /webkit/pagepaint
 PAGETEST /webkit/tests/page.html
 PAGELOOP /webkit/tests/loop.html
-PAGEREACH /webkit/tests/reach.html"
+PAGEREACH /webkit/tests/reach.html
+PAGEKEEP /webkit/tests/keep.html"
     fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/var/icu_tests/bin/intltest" ]]; then
         bake_want="$bake_want

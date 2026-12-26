@@ -1,6 +1,6 @@
-From b00caeac38c03326333bcdd7b158fa8cc5451297 Mon Sep 17 00:00:00 2001
+From d98e4f34821767dfc418e347c259772b23ac6817 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 07:45:45 +0100
+Date: Sat, 26 Dec 2026 08:51:31 +0100
 Subject: [PATCH 11/12] thylacine: B-5 WebKit2: one program for every process,
  a page painted for its caller
 
@@ -17,14 +17,28 @@ Input is WebKit's own events. WKPagePaint draws what the drawing area holds into
 the caller's pixels, and the page's background where nothing has been painted yet.
 A page's context menu goes to the client of the page, which shows it.
 The pasteboard is kept in memory by type. Website data stands under
-$HOME/lib/webkit.
+$HOME/lib/webkit, which is made for its owner alone.
+
+The curl half remembers the hosts that asked for https alone (RFC 6797), as
+libsoup's does: a page there is not asked for over http first.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
+ .../WebKit/NetworkProcess/NetworkProcess.cpp  |  10 +-
+ Source/WebKit/NetworkProcess/NetworkProcess.h |   2 +-
+ .../NetworkProcess/curl/HSTSPoliciesCurl.cpp  | 227 ++++++++++++++++++
+ .../NetworkProcess/curl/HSTSPoliciesCurl.h    |  69 ++++++
+ .../curl/NetworkDataTaskCurl.cpp              |  48 +++-
+ .../NetworkProcess/curl/NetworkDataTaskCurl.h |   3 +
+ .../curl/NetworkProcessCurl.cpp               |  18 ++
+ .../curl/NetworkSessionCurl.cpp               |   1 +
+ .../NetworkProcess/curl/NetworkSessionCurl.h  |   6 +
+ .../NetworkProcess/curl/WebSocketTaskCurl.cpp |   2 +-
+ Source/WebKit/Platform/Curl.cmake             |   1 +
  Source/WebKit/Platform/IPC/Connection.h       |   2 +-
  .../Platform/IPC/unix/ConnectionUnix.cpp      |   4 +-
- Source/WebKit/PlatformThylacine.cmake         | 124 ++++++++++++++
+ Source/WebKit/PlatformThylacine.cmake         | 124 ++++++++++
  Source/WebKit/Shared/API/c/WKBase.h           |   2 +-
  Source/WebKit/Shared/NativeWebKeyboardEvent.h |   5 +
  Source/WebKit/Shared/NativeWebMouseEvent.h    |   5 +
@@ -36,28 +50,30 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../API/APIProcessPoolConfiguration.cpp       |   2 +-
  .../API/APIProcessPoolConfiguration.h         |   4 +-
  Source/WebKit/UIProcess/API/C/WKAPICast.h     |   2 +-
- .../C/thylacine/WKPagePrivateThylacine.cpp    | 162 ++++++++++++++++++
- .../DrawingAreaProxyCoordinatedGraphics.cpp   |  42 +++++
+ .../C/thylacine/WKPagePrivateThylacine.cpp    | 162 +++++++++++++
+ .../DrawingAreaProxyCoordinatedGraphics.cpp   |  42 ++++
  .../DrawingAreaProxyCoordinatedGraphics.h     |   6 +
- .../Launcher/thylacine/EngineProgram.h        |  35 ++++
- .../thylacine/ProcessLauncherThylacine.cpp    | 158 +++++++++++++++++
+ .../Launcher/thylacine/EngineProgram.h        |  35 +++
+ .../thylacine/ProcessLauncherThylacine.cpp    | 158 ++++++++++++
  Source/WebKit/UIProcess/WebPageProxy.cpp      |   1 +
  .../WebKit/UIProcess/WebPasteboardProxy.cpp   |   2 +-
  Source/WebKit/UIProcess/WebPasteboardProxy.h  |   2 +-
  .../UIProcess/WebPasteboardProxy.messages.in  |   2 +-
  Source/WebKit/UIProcess/WebPreferences.cpp    |   2 +-
  .../WebsiteData/WebsiteDataStore.cpp          |  18 +-
- .../thylacine/WebsiteDataStoreThylacine.cpp   |  69 ++++++++
- .../UIProcess/playstation/PageClientImpl.cpp  |  11 ++
+ .../UIProcess/WebsiteData/WebsiteDataStore.h  |   3 +
+ .../WebsiteDataStoreConfiguration.cpp         |   3 +
+ .../thylacine/WebsiteDataStoreThylacine.cpp   |  84 +++++++
+ .../UIProcess/playstation/PageClientImpl.cpp  |  11 +
  .../UIProcess/playstation/PageClientImpl.h    |   3 +
  .../playstation/PlayStationWebView.cpp        |   4 +
  .../playstation/WebPageProxyPlayStation.cpp   |   2 +
  .../UIProcess/skia/BackingStoreSkia.cpp       |   2 +-
- .../WebContextMenuProxyThylacine.cpp          |  50 ++++++
- .../thylacine/WebContextMenuProxyThylacine.h  |  50 ++++++
- .../thylacine/WebPasteboardProxyThylacine.cpp |  88 ++++++++++
- .../thylacine/WebProcessPoolThylacine.cpp     |  57 ++++++
- .../thylacine/InjectedBundleThylacine.cpp     |  49 ++++++
+ .../WebContextMenuProxyThylacine.cpp          |  50 ++++
+ .../thylacine/WebContextMenuProxyThylacine.h  |  50 ++++
+ .../thylacine/WebPasteboardProxyThylacine.cpp |  88 +++++++
+ .../thylacine/WebProcessPoolThylacine.cpp     |  57 +++++
+ .../thylacine/InjectedBundleThylacine.cpp     |  49 ++++
  .../Inspector/WebInspectorBackendClient.cpp   |   4 +-
  .../WebCoreSupport/WebChromeClient.cpp        |   2 +-
  .../WebCoreSupport/WebChromeClient.h          |   2 +-
@@ -66,8 +82,10 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../DrawingAreaCoordinatedGraphics.cpp        |   7 +-
  .../LayerTreeHostPlayStation.cpp              |   2 +-
  Source/WebKit/WebProcess/WebPage/WebPage.cpp  |   4 +-
- .../thylacine/WebProcessMainThylacine.cpp     |  63 +++++++
- 45 files changed, 1038 insertions(+), 44 deletions(-)
+ .../thylacine/WebProcessMainThylacine.cpp     |  63 +++++
+ 58 files changed, 1438 insertions(+), 52 deletions(-)
+ create mode 100644 Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
+ create mode 100644 Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
  create mode 100644 Source/WebKit/PlatformThylacine.cmake
  create mode 100644 Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
  create mode 100644 Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
@@ -80,6 +98,568 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  create mode 100644 Source/WebKit/WebProcess/InjectedBundle/thylacine/InjectedBundleThylacine.cpp
  create mode 100644 Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 
+diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
+index 3ee848dddf..cd1990ae8f 100644
+--- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
+@@ -1908,7 +1908,7 @@ void NetworkProcess::fetchWebsiteData(PAL::SessionID sessionID, OptionSet<Websit
+         }
+     }
+ 
+-#if PLATFORM(COCOA) || USE(SOUP)
++#if PLATFORM(COCOA) || USE(SOUP) || USE(CURL)
+     if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
+         callbackAggregator->m_websiteData.hostNamesWithHSTSCache = hostNamesWithHSTSCache(sessionID);
+ #endif
+@@ -2030,7 +2030,7 @@ void NetworkProcess::deleteWebsiteDataImpl(PAL::SessionID sessionID, OptionSet<W
+     RELEASE_LOG(Storage, "NetworkProcess::deleteWebsiteDataImpl starts deleting data modified since %f for session %" PRIu64, modifiedSince.secondsSinceEpoch().value(), sessionID.toUInt64());
+     CheckedPtr session = networkSession(sessionID);
+ 
+-#if PLATFORM(COCOA) || USE(SOUP)
++#if PLATFORM(COCOA) || USE(SOUP) || USE(CURL)
+     if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
+         clearHSTSCache(sessionID, modifiedSince);
+ #endif
+@@ -2148,7 +2148,7 @@ void NetworkProcess::deleteWebsiteDataForOrigins(PAL::SessionID sessionID, Optio
+             networkStorageSession->deleteCookiesForHostnames(cookieHostNames, [clearTasksHandler] { });
+     }
+ 
+-#if PLATFORM(COCOA) || USE(SOUP)
++#if PLATFORM(COCOA) || USE(SOUP) || USE(CURL)
+     if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
+         deleteHSTSCacheForHostNames(sessionID, HSTSCacheHostNames);
+ #endif
+@@ -2308,7 +2308,7 @@ void NetworkProcess::deleteAndRestrictWebsiteDataForRegistrableDomains(PAL::Sess
+     }
+ 
+     Vector<String> hostnamesWithHSTSToDelete;
+-#if PLATFORM(COCOA) || USE(SOUP)
++#if PLATFORM(COCOA) || USE(SOUP) || USE(CURL)
+     if (websiteDataTypes.contains(WebsiteDataType::HSTSCache)) {
+         hostNamesWithHSTSCache = this->hostNamesWithHSTSCache(sessionID);
+         hostnamesWithHSTSToDelete = filterForRegistrableDomains(domainsToDeleteAllScriptWrittenStorageFor, hostNamesWithHSTSCache);
+@@ -2450,7 +2450,7 @@ void NetworkProcess::registrableDomainsWithWebsiteData(PAL::SessionID sessionID,
+             networkStorageSession->getHostnamesWithCookies(websiteData.hostNamesWithCookies);
+     }
+     
+-#if PLATFORM(COCOA) || USE(SOUP)
++#if PLATFORM(COCOA) || USE(SOUP) || USE(CURL)
+     if (websiteDataTypes.contains(WebsiteDataType::HSTSCache))
+         websiteData.hostNamesWithHSTSCache = hostNamesWithHSTSCache(sessionID);
+ #endif
+diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.h b/Source/WebKit/NetworkProcess/NetworkProcess.h
+index 815baec748..9b471b23ca 100644
+--- a/Source/WebKit/NetworkProcess/NetworkProcess.h
++++ b/Source/WebKit/NetworkProcess/NetworkProcess.h
+@@ -236,7 +236,7 @@ public:
+     RetainPtr<CFDataRef> sourceApplicationAuditData() const;
+     std::optional<audit_token_t> sourceApplicationAuditToken() const;
+ #endif
+-#if PLATFORM(COCOA) || USE(SOUP)
++#if PLATFORM(COCOA) || USE(SOUP) || USE(CURL)
+     HashSet<String> hostNamesWithHSTSCache(PAL::SessionID) const;
+     void deleteHSTSCacheForHostNames(PAL::SessionID, const Vector<String>&);
+     void clearHSTSCache(PAL::SessionID, WallTime modifiedSince);
+diff --git a/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
+new file mode 100644
+index 0000000000..29228dd5aa
+--- /dev/null
++++ b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
+@@ -0,0 +1,227 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "HSTSPoliciesCurl.h"
++
++#include <wtf/FileSystem.h>
++#include <wtf/StdLibExtras.h>
++#include <wtf/text/MakeString.h>
++#include <wtf/text/StringBuilder.h>
++#include <wtf/text/StringToIntegerConversion.h>
++
++namespace WebKit {
++
++static constexpr size_t maximumHosts = 4096;
++static constexpr unsigned maximumHostLength = 253;
++static constexpr uint64_t maximumAge = 10ull * 365 * 24 * 60 * 60;
++// Most answers of a host only move the end of its policy a little. The file follows when it is off by a tenth of the policy's length or by this much.
++static constexpr Seconds noticeableChange = 24_h;
++
++static String normalizedHost(StringView host)
++{
++    if (host.endsWith('.'))
++        host = host.left(host.length() - 1);
++    if (host.isEmpty() || host.length() > maximumHostLength || URL::hostIsIPAddress(host))
++        return { };
++    return host.convertToASCIILowercase();
++}
++
++HSTSPolicies::HSTSPolicies(const String& directory)
++{
++    if (directory.isEmpty())
++        return;
++    m_path = FileSystem::pathByAppendingComponent(directory, "hsts.txt"_s);
++    load();
++}
++
++// A line is: host, end and time of the policy in seconds, 1 when it covers the subdomains. A line that is not is passed over.
++void HSTSPolicies::load()
++{
++    auto contents = FileSystem::readEntireFile(m_path);
++    if (!contents)
++        return;
++
++    auto now = WallTime::now();
++    StringView text { byteCast<Latin1Character>(contents->span()) };
++    for (auto line : text.split('\n')) {
++        Vector<StringView, 4> fields;
++        for (auto field : line.split(' '))
++            fields.append(field);
++        if (fields.size() != 4 || m_policies.size() >= maximumHosts)
++            continue;
++        auto host = normalizedHost(fields[0]);
++        auto expires = parseInteger<uint32_t>(fields[1]);
++        auto modified = parseInteger<uint32_t>(fields[2]);
++        if (host.isNull() || !expires || !modified || (fields[3] != "0"_s && fields[3] != "1"_s))
++            continue;
++        auto end = WallTime::fromRawSeconds(*expires);
++        Policy policy { end, WallTime::fromRawSeconds(*modified), fields[3] == "1"_s, end };
++        if (policy.expires > now)
++            m_policies.set(WTF::move(host), policy);
++    }
++}
++
++void HSTSPolicies::save()
++{
++    if (m_path.isEmpty())
++        return;
++
++    StringBuilder builder;
++    for (auto& entry : m_policies) {
++        builder.append(entry.key, ' ', entry.value.expires.secondsSinceEpoch().secondsAs<uint32_t>(), ' ',
++            entry.value.modified.secondsSinceEpoch().secondsAs<uint32_t>(), ' ', entry.value.includesSubdomains ? '1' : '0', '\n');
++    }
++    auto text = builder.toString().utf8();
++    // Only Cocoa's browser makes the directory before it names it to this process.
++    FileSystem::makeAllDirectories(FileSystem::parentPath(m_path));
++    auto newPath = makeString(m_path, ".new"_s);
++    if (FileSystem::overwriteEntireFile(newPath, byteCast<uint8_t>(text.span())) != text.length() || !FileSystem::moveFile(newPath, m_path)) {
++        FileSystem::deleteFile(newPath);
++        return;
++    }
++    for (auto& policy : m_policies.values())
++        policy.expiresInFile = policy.expires;
++}
++
++void HSTSPolicies::dropExpired()
++{
++    auto now = WallTime::now();
++    m_policies.removeIf([&](auto& entry) {
++        return entry.value.expires <= now;
++    });
++}
++
++void HSTSPolicies::didReceiveHeader(StringView hostView, StringView value)
++{
++    auto host = normalizedHost(hostView);
++    if (host.isNull())
++        return;
++
++    // RFC 6797 6.1: max-age has to be there, no directive twice, unknown ones are passed over.
++    std::optional<uint64_t> maxAge;
++    bool includesSubdomains = false;
++    for (auto directive : value.split(';')) {
++        auto equals = directive.find('=');
++        auto name = directive.left(equals == notFound ? directive.length() : equals).trim(deprecatedIsSpaceOrNewline);
++        auto argument = equals == notFound ? StringView { } : directive.substring(equals + 1).trim(deprecatedIsSpaceOrNewline);
++        if (equalLettersIgnoringASCIICase(name, "max-age"_s)) {
++            if (argument.length() >= 2 && argument.startsWith('"') && argument.endsWith('"'))
++                argument = argument.substring(1, argument.length() - 2);
++            if (maxAge || argument.isEmpty() || !argument.containsOnly<isASCIIDigit>())
++                return;
++            maxAge = std::min(parseInteger<uint64_t>(argument).value_or(maximumAge), maximumAge);
++        } else if (equalLettersIgnoringASCIICase(name, "includesubdomains"_s)) {
++            if (includesSubdomains)
++                return;
++            includesSubdomains = true;
++        }
++    }
++    if (!maxAge)
++        return;
++
++    if (!*maxAge) {
++        if (m_policies.remove(host))
++            save();
++        return;
++    }
++
++    auto now = WallTime::now();
++    Policy policy { now + Seconds(*maxAge), now, includesSubdomains, { } };
++    auto known = m_policies.find(host);
++    if (known == m_policies.end()) {
++        dropExpired();
++        // Full: the policy that would end first makes room. A site cannot fill it, for only the address of the page itself counts.
++        if (m_policies.size() >= maximumHosts) {
++            String first;
++            auto end = WallTime::infinity();
++            for (auto& entry : m_policies) {
++                if (entry.value.expires < end) {
++                    first = entry.key;
++                    end = entry.value.expires;
++                }
++            }
++            m_policies.remove(first);
++        }
++        m_policies.set(host, policy);
++        return save();
++    }
++
++    policy.expiresInFile = known->value.expiresInFile;
++    bool isFileOff = known->value.includesSubdomains != includesSubdomains
++        || std::abs((policy.expires - policy.expiresInFile).value()) > std::min(noticeableChange, Seconds(*maxAge) / 10).value();
++    known->value = policy;
++    if (isFileOff)
++        save();
++}
++
++URL HSTSPolicies::upgradedURL(const URL& url) const
++{
++    if (m_policies.isEmpty() || !url.protocolIs("http"_s))
++        return { };
++
++    auto host = normalizedHost(url.host());
++    if (host.isNull())
++        return { };
++
++    auto now = WallTime::now();
++    for (size_t start = 0; ; ) {
++        auto known = m_policies.find(host.substring(start));
++        if (known != m_policies.end() && known->value.expires > now && (!start || known->value.includesSubdomains)) {
++            auto upgraded = url;
++            upgraded.setProtocol("https"_s);
++            return upgraded;
++        }
++        auto dot = host.find('.', start);
++        if (dot == notFound)
++            return { };
++        start = dot + 1;
++    }
++}
++
++HashSet<String> HSTSPolicies::hosts() const
++{
++    HashSet<String> result;
++    for (auto& host : m_policies.keys())
++        result.add(host);
++    return result;
++}
++
++void HSTSPolicies::remove(const Vector<String>& hosts)
++{
++    bool hasChanged = false;
++    for (auto& host : hosts)
++        hasChanged |= m_policies.remove(host);
++    if (hasChanged)
++        save();
++}
++
++void HSTSPolicies::removeModifiedSince(WallTime time)
++{
++    if (m_policies.removeIf([&](auto& entry) { return entry.value.modified >= time; }))
++        save();
++}
++
++} // namespace WebKit
+diff --git a/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
+new file mode 100644
+index 0000000000..68acdb1ef6
+--- /dev/null
++++ b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
+@@ -0,0 +1,69 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include <wtf/HashMap.h>
++#include <wtf/HashSet.h>
++#include <wtf/Noncopyable.h>
++#include <wtf/URL.h>
++#include <wtf/Vector.h>
++#include <wtf/WallTime.h>
++#include <wtf/text/StringHash.h>
++#include <wtf/text/WTFString.h>
++
++namespace WebKit {
++
++// The hosts that asked to be spoken to over https alone (RFC 6797). Without a directory they are forgotten with the session.
++class HSTSPolicies {
++    WTF_MAKE_NONCOPYABLE(HSTSPolicies);
++public:
++    explicit HSTSPolicies(const String& directory);
++
++    void didReceiveHeader(StringView host, StringView value);
++    // The https URL to go to in place of this one, null when its host did not ask.
++    URL upgradedURL(const URL&) const;
++
++    HashSet<String> hosts() const;
++    void remove(const Vector<String>& hosts);
++    void removeModifiedSince(WallTime);
++
++private:
++    struct Policy {
++        WallTime expires;
++        WallTime modified;
++        bool includesSubdomains { false };
++        WallTime expiresInFile;
++    };
++
++    void load();
++    void save();
++    void dropExpired();
++
++    String m_path;
++    HashMap<String, Policy> m_policies;
++};
++
++} // namespace WebKit
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+index 0a2c25f815..8a8efc6126 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
++++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+@@ -100,10 +100,53 @@ void NetworkDataTaskCurl::resume()
+ 
+     m_state = State::Running;
+ 
++    if (upgradeToHTTPS())
++        return;
++
+     if (m_curlRequest)
+         m_curlRequest->resume();
+ }
+ 
++// A page whose host asked for https is not asked for over http first: the way there looks like a redirect of its server. As in libsoup's port
++// only for the page itself, so that no site can read out of the upgrades of many hosts who was there before.
++bool NetworkDataTaskCurl::upgradeToHTTPS()
++{
++    if (!m_curlRequest || !isTopLevelNavigation() || m_blockingCookies)
++        return false;
++
++    auto url = m_curlRequest->resourceRequest().url();
++    auto upgradedURL = static_cast<NetworkSessionCurl&>(*m_session).hstsPolicies().upgradedURL(url);
++    if (upgradedURL.isNull())
++        return false;
++
++    RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, url = WTF::move(url), upgradedURL = WTF::move(upgradedURL)] {
++        if (m_state != State::Running || !m_client)
++            return;
++        m_response = ResourceResponse::syntheticRedirectResponse(url, upgradedURL);
++        // The method and the body stay (RFC 6797 8.3).
++        m_response.setHTTPStatusCode(307);
++        willPerformHTTPRedirection();
++    });
++    return true;
++}
++
++void NetworkDataTaskCurl::noteTransportSecurity(CurlRequest& request, const CurlResponse& response)
++{
++    static constexpr auto header = "strict-transport-security:"_s;
++
++    if (!response.url.protocolIs("https"_s) || request.isServerTrustEvaluationDisabled())
++        return;
++    if (!isTopLevelNavigation() && response.url.host() != m_firstRequest.firstPartyForCookies().host())
++        return;
++    for (auto& line : response.headers) {
++        if (!line.startsWithIgnoringASCIICase(header))
++            continue;
++        static_cast<NetworkSessionCurl&>(*m_session).hstsPolicies().didReceiveHeader(response.url.host(), StringView { line }.substring(header.length()));
++        // RFC 6797 8.1: the first one counts.
++        return;
++    }
++}
++
+ void NetworkDataTaskCurl::cancel()
+ {
+     if (m_state == State::Canceling || m_state == State::Completed)
+@@ -168,6 +211,7 @@ void NetworkDataTaskCurl::curlDidReceiveResponse(CurlRequest& request, CurlRespo
+     m_response.setDeprecatedNetworkLoadMetrics(Box<NetworkLoadMetrics>::create(WTF::move(receivedResponse.networkLoadMetrics)));
+ 
+     handleCookieHeaders(request.resourceRequest(), receivedResponse);
++    noteTransportSecurity(request, receivedResponse);
+ 
+     if (shouldStartHTTPRedirection()) {
+         willPerformHTTPRedirection();
+@@ -350,6 +394,8 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
+     if (!redirectedURL.hasFragmentIdentifier() && request.url().hasFragmentIdentifier())
+         redirectedURL.setFragmentIdentifier(request.url().fragmentIdentifier());
+     request.setURL(WTF::move(redirectedURL));
++    // Each hop starts from the first request, whose site was judged by its own address.
++    request.setIsSameSite(m_firstRequest.isSameSite() && WebCore::areRegistrableDomainsEqual(m_firstRequest.url(), request.url()));
+ 
+     m_hasCrossOriginRedirect = m_hasCrossOriginRedirect || !SecurityOrigin::create(m_response.url())->canRequest(request.url(), WebCore::EmptyOriginAccessPatterns::singleton());
+ 
+@@ -557,7 +603,7 @@ void NetworkDataTaskCurl::handleCookieHeaders(const WebCore::ResourceRequest& re
+         for (auto header : response.headers) {
+             if (header.startsWithIgnoringASCIICase(setCookieHeader)) {
+                 String setCookieString = header.right(header.length() - setCookieHeader.length());
+-                storageSession->setCookiesFromHTTPResponse(request.firstPartyForCookies(), response.url, setCookieString);
++                storageSession->setCookiesFromHTTPResponse(request.firstPartyForCookies(), WebCore::SameSiteInfo::create(request), response.url, setCookieString);
+             }
+         }
+     }
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
+index 7babe41b83..fc876d160f 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
++++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
+@@ -78,6 +78,9 @@ private:
+ 
+     void invokeDidReceiveResponse();
+ 
++    bool upgradeToHTTPS();
++    void noteTransportSecurity(WebCore::CurlRequest&, const WebCore::CurlResponse&);
++
+     bool shouldStartHTTPRedirection();
+     bool shouldRedirectAsGET(const WebCore::ResourceRequest&, bool crossOrigin);
+     void willPerformHTTPRedirection();
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkProcessCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkProcessCurl.cpp
+index b68db82093..1109fc3066 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkProcessCurl.cpp
++++ b/Source/WebKit/NetworkProcess/curl/NetworkProcessCurl.cpp
+@@ -56,6 +56,24 @@ void NetworkProcess::clearDiskCache(WallTime modifiedSince, CompletionHandler<vo
+     });
+ }
+ 
++HashSet<String> NetworkProcess::hostNamesWithHSTSCache(PAL::SessionID sessionID) const
++{
++    const auto* session = static_cast<NetworkSessionCurl*>(networkSession(sessionID));
++    return session ? session->hstsPolicies().hosts() : HashSet<String> { };
++}
++
++void NetworkProcess::deleteHSTSCacheForHostNames(PAL::SessionID sessionID, const Vector<String>& hostNames)
++{
++    if (auto* session = static_cast<NetworkSessionCurl*>(networkSession(sessionID)))
++        session->hstsPolicies().remove(hostNames);
++}
++
++void NetworkProcess::clearHSTSCache(PAL::SessionID sessionID, WallTime modifiedSince)
++{
++    if (auto* session = static_cast<NetworkSessionCurl*>(networkSession(sessionID)))
++        session->hstsPolicies().removeModifiedSince(modifiedSince);
++}
++
+ void NetworkProcess::platformTerminate()
+ {
+     notImplemented();
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkSessionCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkSessionCurl.cpp
+index 65481bfd7e..2c28176873 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkSessionCurl.cpp
++++ b/Source/WebKit/NetworkProcess/curl/NetworkSessionCurl.cpp
+@@ -41,6 +41,7 @@ using namespace WebCore;
+ 
+ NetworkSessionCurl::NetworkSessionCurl(NetworkProcess& networkProcess, const NetworkSessionCreationParameters& parameters)
+     : NetworkSession(networkProcess, parameters)
++    , m_hstsPolicies(parameters.hstsStorageDirectory)
+ {
+     if (auto* storageSession = networkStorageSession()) {
+         if (!parameters.cookiePersistentStorageFile.isEmpty())
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkSessionCurl.h b/Source/WebKit/NetworkProcess/curl/NetworkSessionCurl.h
+index c5e968f831..4831b2da89 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkSessionCurl.h
++++ b/Source/WebKit/NetworkProcess/curl/NetworkSessionCurl.h
+@@ -26,6 +26,7 @@
+ #pragma once
+ 
+ #include "AuthenticationChallengeDisposition.h"
++#include "HSTSPoliciesCurl.h"
+ #include "NetworkSession.h"
+ 
+ namespace WebKit {
+@@ -44,10 +45,15 @@ public:
+ 
+     void clearAlternativeServices(WallTime) override;
+ 
++    HSTSPolicies& hstsPolicies() { return m_hstsPolicies; }
++    const HSTSPolicies& hstsPolicies() const { return m_hstsPolicies; }
++
+     void didReceiveChallenge(WebSocketTask&, WebCore::AuthenticationChallenge&&, CompletionHandler<void(WebKit::AuthenticationChallengeDisposition, const WebCore::Credential&)>&&);
+ 
+ private:
+     RefPtr<WebSocketTask> createWebSocketTask(WebPageProxyIdentifier, std::optional<WebCore::FrameIdentifier>, std::optional<WebCore::PageIdentifier>, NetworkSocketChannel&, const WebCore::ResourceRequest&, const String& protocol, const WebCore::ClientOrigin&, bool, bool, OptionSet<WebCore::AdvancedPrivacyProtections>, WebCore::StoredCredentialsPolicy, WebCore::IsInitiatedByDedicatedWorker) final;
++
++    HSTSPolicies m_hstsPolicies;
+ };
+ 
+ } // namespace WebKit
+diff --git a/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp
+index d94cbabdd7..0fdc3fcdf4 100644
+--- a/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp
++++ b/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp
+@@ -328,7 +328,7 @@ Expected<bool, String> WebSocketTask::validateOpeningHandshake()
+     auto serverSetCookie = m_handshake->serverSetCookie();
+     if (!serverSetCookie.isEmpty()) {
+         if (CheckedPtr storageSession = networkSession() ? networkSession()->networkStorageSession() : nullptr)
+-            storageSession->setCookiesFromHTTPResponse(m_request.firstPartyForCookies(), m_request.url(), serverSetCookie);
++            storageSession->setCookiesFromHTTPResponse(m_request.firstPartyForCookies(), WebCore::SameSiteInfo::create(m_request), m_request.url(), serverSetCookie);
+     }
+ 
+     m_state = State::Opened;
+diff --git a/Source/WebKit/Platform/Curl.cmake b/Source/WebKit/Platform/Curl.cmake
+index afa3e34d54..b8067bb739 100644
+--- a/Source/WebKit/Platform/Curl.cmake
++++ b/Source/WebKit/Platform/Curl.cmake
+@@ -4,6 +4,7 @@ list(APPEND WebKit_SOURCES
+     NetworkProcess/cache/NetworkCacheDataCurl.cpp
+     NetworkProcess/cache/NetworkCacheIOChannelCurl.cpp
+ 
++    NetworkProcess/curl/HSTSPoliciesCurl.cpp
+     NetworkProcess/curl/NetworkDataTaskCurl.cpp
+     NetworkProcess/curl/NetworkProcessCurl.cpp
+     NetworkProcess/curl/NetworkProcessMainCurl.cpp
 diff --git a/Source/WebKit/Platform/IPC/Connection.h b/Source/WebKit/Platform/IPC/Connection.h
 index e3f4523ed1..276a596bcf 100644
 --- a/Source/WebKit/Platform/IPC/Connection.h
@@ -1077,12 +1657,40 @@ index 738e401350..b7d5524fcd 100644
      return websiteDataDirectoryFileSystemRepresentation("resourcemonitorthrottler"_s, baseDataDirectory);
  #else
      return websiteDataDirectoryFileSystemRepresentation("ResourceMonitorThrottler"_s, baseDataDirectory);
+diff --git a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.h b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.h
+index 4958ed3e55..03989faeaf 100644
+--- a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.h
++++ b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.h
+@@ -384,6 +384,9 @@ public:
+     static String defaultCookieStorageFile(const String& baseDataDirectory = nullString());
+     static String defaultSearchFieldHistoryDirectory(const String& baseDataDirectory = nullString());
+     static String defaultEnhancedSecurityDirectory(const String& baseDataDirectory = nullString());
++#endif
++#if PLATFORM(THYLACINE)
++    static String defaultCookieStorageFile(const String& baseDataDirectory = nullString());
+ #endif
+     static String defaultServiceWorkerRegistrationDirectory(const String& baseDataDirectory = nullString());
+     static String defaultLocalStorageDirectory(const String& baseDataDirectory = nullString());
+diff --git a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStoreConfiguration.cpp b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStoreConfiguration.cpp
+index 9961b2bd88..0c60a4d069 100644
+--- a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStoreConfiguration.cpp
++++ b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStoreConfiguration.cpp
+@@ -127,6 +127,9 @@ void WebsiteDataStoreConfiguration::initializePaths()
+     setSearchFieldHistoryDirectory(WebsiteDataStore::defaultSearchFieldHistoryDirectory(m_baseDataDirectory));
+     setEnhancedSecurityDirectory(WebsiteDataStore::defaultEnhancedSecurityDirectory(m_baseDataDirectory));
+ #endif
++#if PLATFORM(THYLACINE)
++    setCookieStorageFile(WebsiteDataStore::defaultCookieStorageFile(m_baseDataDirectory));
++#endif
+ 
+ #if ENABLE(CONTENT_EXTENSIONS)
+     setResourceMonitorThrottlerDirectory(WebsiteDataStore::defaultResourceMonitorThrottlerDirectory(m_baseDataDirectory));
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 new file mode 100644
-index 0000000000..cb993f32e4
+index 0000000000..2a333c4982
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,84 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1111,7 +1719,9 @@ index 0000000000..cb993f32e4
 +#include "config.h"
 +#include "WebsiteDataStore.h"
 +
++#include <mutex>
 +#include <stdlib.h>
++#include <sys/stat.h>
 +#include <wtf/FileSystem.h>
 +
 +namespace WebKit {
@@ -1125,6 +1735,13 @@ index 0000000000..cb993f32e4
 +    auto home = variable && *variable == '/' ? String::fromUTF8(variable) : String();
 +    if (home.isEmpty())
 +        return { };
++    // What websites leave is nobody else's to read, and the files under this directory are made with the modes of any file.
++    static std::once_flag onceFlag;
++    std::call_once(onceFlag, [&] {
++        auto library = FileSystem::pathByAppendingComponent(home, "lib"_s);
++        FileSystem::makeAllDirectories(library);
++        mkdir(FileSystem::fileSystemRepresentation(FileSystem::pathByAppendingComponent(library, "webkit"_s)).data(), S_IRWXU);
++    });
 +    return FileSystem::pathByAppendingComponents(home, std::initializer_list<StringView> { "lib/webkit"_s, place, name });
 +}
 +
@@ -1144,6 +1761,12 @@ index 0000000000..cb993f32e4
 +String WebsiteDataStore::websiteDataDirectoryFileSystemRepresentation(const String& directoryName, const String& baseDataDirectory, ShouldCreateDirectory)
 +{
 +    return underHome(baseDataDirectory, "data"_s, directoryName);
++}
++
++String WebsiteDataStore::defaultCookieStorageFile(const String& baseDataDirectory)
++{
++    auto directory = websiteDataDirectoryFileSystemRepresentation("cookies"_s, baseDataDirectory);
++    return directory.isEmpty() ? String() : FileSystem::pathByAppendingComponent(directory, "cookies.db"_s);
 +}
 +
 +UnifiedOriginStorageLevel WebsiteDataStore::defaultUnifiedOriginStorageLevel()

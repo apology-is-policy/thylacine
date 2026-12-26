@@ -29,6 +29,7 @@ code:
   - usr/ports/webkit/tests/page.html
   - usr/ports/webkit/tests/loop.html
   - usr/ports/webkit/tests/reach.html
+  - usr/ports/webkit/tests/keep.html
   - tools/check-webkit-numbers.py
   - tools/webkit-ipc.py
   - tools/webkit-ipc/hypha-linux.cpp
@@ -589,10 +590,28 @@ under `thylacine/`.
   could not be started leaves the other end with no holder, so the connection closes and WebKit takes its
   usual road for a process that died.
 - *The page's process* is `WebProcessMainThylacine`: `CAP_JIT`, then Skia, then the engine.
-- *Form controls and scrollbars* are Adwaita's, which WebKit draws itself.
+- *Form controls and scrollbars* are Adwaita's, which WebKit draws itself. The corner between two scrollbars is painted only where
+  there is one (upstream painted its border into the first point of every page with one scrollbar).
 - *Files.* Certificates come from `/etc/ssl/certs/ca-certificates.crt`, website data goes under `$HOME/lib/webkit` and,
-  without a home, nowhere (an empty path is no directory for its users), fonts come through fontconfig from `/lib/font`. The
+  without a home, nowhere (an empty path is no directory for its users). `lib/webkit` is made with mode 0700, because the files under
+  it have the modes of any file; one that stands there already keeps its mode. Cookies lie in `data/cookies/cookies.db` there
+  (`defaultCookieStorageFile`, which upstream has for Cocoa alone); a session without a file keeps them in memory, where upstream's
+  curl half would open `cookie.jar.db` in the directory the program was started in. Fonts come through fontconfig from `/lib/font`. The
   pasteboard is kept in memory by type; more than 4 Mi characters empty it, for a page's process writes unasked.
+- *Cookies between sites* follow RFC 6265bis, which upstream's curl half did not: `CookieUtil::parseCookieHeader` reads `SameSite`
+  (nothing said, or something unknown, is `Lax`), `CookieJarDB` keeps it, and `searchCookies` leaves out what may not go with a
+  request of another site: `Lax` cookies go only with a safe walk of the top frame, `Strict` ones never. Setting one obeys the same
+  line, and only `https` makes a secure cookie, writes over one or stands another of its name beside it (`hasSecureCookie`: the same
+  host, one above it or below it, the same path or one below). `NetworkDataTaskCurl` judges each redirect again: a request that its
+  own site moves to another is a request of another site. One site keeps at most `maximumCookiesPerSite` cookies
+  (`deleteSurplusCookies`: ended ones go first, then unprotected ones, the oldest first), and a cookie that a past date ends is
+  deleted; upstream has no bound, and compares that date with the time since boot.
+- *Hosts that want https alone* (RFC 6797), which upstream's curl half did not remember either: `HSTSPolicies` of the network session
+  keeps them in `cache/HSTS/hsts.txt` (at most 4096), `NetworkDataTaskCurl::upgradeToHTTPS` sends a page's own request there at
+  once, as if its server had redirected it, and `noteTransportSecurity` learns from https answers alone whose certificate was
+  checked, and only from the page's own host. Requests of a page for its parts are not upgraded (libsoup's port draws the same line):
+  the upgrades of many hosts would tell a site who was there before. Every answer moves the end of a promise in memory; the file is
+  written when it is off by a tenth of the promise's length or by a day.
 - *Canvases without a page* (`OffscreenCanvas`, in workers too) are on, as in GTK and WPE: their pictures reach the page through its
   ordinary painting.
 - *A host without hyphae.* The port also builds for the Linux host that builds it: `CMAKE_SYSTEM_NAME` picks
@@ -604,8 +623,13 @@ takes the PNG over the console, and `tools/interactive/page-look.py` looks for k
 places. The judge must refuse a blank page. `tests/reach.html` asks for what a GPU paints elsewhere (3D transforms, filters,
 animations, large canvases, WebGL): the page's title says whether a script met something wrong, the judge looks at the
 picture, and with `#moves` the same page has to live through sixty frames of everything moving at once and a view transition.
-A page that goes on after it was loaded ends its title with `...` for as long as it does, and `pagepaint` paints it after that. `tests/loop.html` puts the time of a loop into its title: with
-the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. A page that is not there
+A page that goes on after it was loaded ends its title with `...` for as long as it does, and `pagepaint` paints it after that. It asks
+the page itself for the title (`document.title`): the browser is told a new title in a message of its own, which may come after the one that
+the page was loaded. `tests/loop.html` puts the time of a loop into its title: with
+the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. `tests/keep.html`
+comes over HTTP from the device's own `httpd`, with `pagepaint --keep` (the default data store in the place of one in memory): the
+first load leaves a word in a cookie, local storage, a database and a script's cache, the second, a program with processes of its own,
+has to find all four, the cookies' file has to lie in the home, and nothing where the program was started. A page that is not there
 is said not to have loaded and ends with 1, and no process of the engine is left.
 
 ## Data structures

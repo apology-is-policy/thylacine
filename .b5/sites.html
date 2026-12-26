@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>sites: ...</title>
+<style>body { margin: 0; background: #fff; color: #000; font: 20px sans-serif } p { margin: 20px }</style>
+<p id="said">Which cookies of one site go along when a page of another asks for something there. Served by keepserve.py under two names.</p>
+<script>
+// localhost and 127.0.0.1 are two sites. On localhost the page has the server set one cookie of each kind and says which it gets back;
+// on 127.0.0.1 it asks localhost: directly, after an attempt to set two more, over a request that its own site moves there, and from a frame.
+const other = "http://localhost:" + location.port;
+const names = text => text.split("; ").map(cookie => cookie.split("=")[0]).filter(name => name).sort().join(" ") || "nothing";
+const ask = async (url, options) => (await fetch(url, { credentials: "include", cache: "no-store", ...options })).text();
+const set = (site, lines) => ask(site + "/set", { method: "POST", body: lines.join("\n") });
+(async () => {
+    const said = [];
+    if (location.hostname == "localhost") {
+        await set("", ["strict=1; SameSite=Strict", "lax=1; SameSite=Lax", "none=1; SameSite=None", "plain=1", "odd=1; SameSite=Whatever", "secure=1; Secure"].map(line => line + "; Max-Age=86400"));
+        document.cookie = "written=1; SameSite=Strict; Max-Age=86400";
+        said.push("own " + names(await ask("/cookie")));
+        // A cookie that no script may touch, ended by a date long past: its name is free again.
+        await set("", ["ended=1; HttpOnly; Max-Age=86400"]);
+        await set("", ["ended=1; HttpOnly; Expires=Wed, 01 Jan 2020 00:00:00 GMT"]);
+        document.cookie = "ended=2";
+        said.push("script " + names(document.cookie));
+    } else {
+        said.push("asked " + names(await ask(other + "/cookie")));
+        await set(other, ["latelax=1; SameSite=Lax; Max-Age=86400", "latenone=1; SameSite=None; Max-Age=86400"]);
+        said.push("then " + names(await ask(other + "/cookie")));
+        said.push("moved " + names(await ask("/hop?" + other + "/cookie")));
+        const told = new Promise(yes => onmessage = event => yes(event.data)), frame = document.createElement("iframe");
+        frame.src = other + "/framed";
+        document.body.append(frame);
+        said.push("framed " + names(await told));
+    }
+    return said.join(", ");
+})().catch(error => "wrong: " + error.message).then(said => {
+    document.getElementById("said").textContent = said;
+    document.title = "sites: " + said;
+});
+setTimeout(() => { if (document.title.endsWith("...")) document.title = "sites: not done"; }, 30000);
+</script>

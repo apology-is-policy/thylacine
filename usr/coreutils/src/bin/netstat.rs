@@ -15,6 +15,7 @@
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 extern crate alloc;
+use core::fmt::Write;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -23,8 +24,8 @@ use coreutils::color::{self, ColorMode};
 use coreutils::{palette, ui};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::{self, File};
-use libthyla_rs::io::{self, Read, Write};
-use libthyla_rs::{eprintln, println};
+use libthyla_rs::io::{OutSink, Read};
+use libthyla_rs::eprintln;
 
 const PROTOS: [&str; 3] = ["tcp", "udp", "icmp"];
 
@@ -73,17 +74,17 @@ fn run(args: Args) -> i64 {
     let dim = color::col(palette::DIM, on);
     let rst = color::reset(on);
 
-    let mut out = io::stdout();
+    let mut out = OutSink::new();
     let mut rc = 0;
 
     // Interfaces + per-protocol stats: streamed verbatim under EMBER headers.
-    println!("{}interfaces{}", emb, rst);
+    let _ = writeln!(out, "{}interfaces{}", emb, rst);
     rc |= cat(&mut out, "/net/ipifc/0/status");
-    println!("{}stats{}", emb, rst);
+    let _ = writeln!(out, "{}stats{}", emb, rst);
     for p in PROTOS {
         rc |= cat(&mut out, &format!("/net/{}/stats", p));
     }
-    println!();
+    out.put(b"\n");
 
     // The live connection table, as a boxed card. The header is a DIM row; each
     // connection is a colored row. An empty table is a card with just the header.
@@ -95,22 +96,16 @@ fn run(args: Args) -> i64 {
         collect(p, on, &mut rows, &mut nconn);
     }
     let label = format!("{} conn{}", nconn, if nconn == 1 { "" } else { "s" });
-    ui::card("connections", &label, &rows, on);
+    ui::card(&mut out, "connections", &label, &rows, on);
 
-    rc
+    out.finish("netstat", rc)
 }
 
 /// Stream a file to stdout verbatim (the per-interface / per-protocol views are
 /// already cat-able). A missing /net (netd down / not mounted) is reported.
-fn cat(out: &mut impl Write, path: &str) -> i64 {
-    match File::open(path) {
-        Ok(mut f) => {
-            if io::copy(&mut f, out).is_err() {
-                eprintln!("netstat: {}: read error", path);
-                return 1;
-            }
-            0
-        }
+fn cat(out: &mut OutSink, path: &str) -> i64 {
+    match ui::pour(out, path) {
+        Ok(()) => 0,
         Err(e) => {
             eprintln!("netstat: {}: {}", path, e);
             1

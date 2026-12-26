@@ -1,6 +1,6 @@
-From 75af14f9baefddf63fc5fc79893da13e450f6a71 Mon Sep 17 00:00:00 2001
+From da9ad81ab04719f5e782e6e7d8abeafd23cdd23b Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 07:45:46 +0100
+Date: Sat, 26 Dec 2026 08:51:34 +0100
 Subject: [PATCH 12/12] thylacine: B-5 pagepaint, a program that paints a page
  without a display
 
@@ -12,9 +12,9 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  Tools/PagePaint/CMakeLists.txt |  13 ++
- Tools/PagePaint/pagepaint.cpp  | 229 +++++++++++++++++++++++++++++++++
+ Tools/PagePaint/pagepaint.cpp  | 251 +++++++++++++++++++++++++++++++++
  Tools/PlatformThylacine.cmake  |   3 +
- 3 files changed, 245 insertions(+)
+ 3 files changed, 267 insertions(+)
  create mode 100644 Tools/PagePaint/CMakeLists.txt
  create mode 100644 Tools/PagePaint/pagepaint.cpp
  create mode 100644 Tools/PlatformThylacine.cmake
@@ -40,10 +40,10 @@ index 0000000000..dd8075f726
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000000..e6e343a167
+index 0000000000..09bb1afb60
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,251 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -71,6 +71,9 @@ index 0000000000..e6e343a167
 +
 +// pagepaint URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
 +// Ends with 0 only when the page finished loading, its view was told that pixels changed, and the picture was written.
++#if defined(HAVE_CONFIG_H) && HAVE_CONFIG_H && defined(BUILDING_WITH_CMAKE)
++#include "cmakeconfig.h"
++#endif
 +#include <WebKit/WKContext.h>
 +#include <WebKit/WKContextConfigurationPlayStation.h>
 +#include <WebKit/WKContextConfigurationRef.h>
@@ -82,6 +85,7 @@ index 0000000000..e6e343a167
 +#include <WebKit/WKRetainPtr.h>
 +#include <WebKit/WKRunLoop.h>
 +#include <WebKit/WKString.h>
++#include <WebKit/WKType.h>
 +#include <WebKit/WKURL.h>
 +#include <WebKit/WKView.h>
 +#include <WebKit/WKWebsiteDataStoreRef.h>
@@ -169,19 +173,8 @@ index 0000000000..e6e343a167
 +    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
 +}
 +
-+// Paints the page once it is done. One that goes on after it was loaded ends its title with "..." for as long as it does.
-+void paintWhenDone(void* info)
++void repaint(WKPageRef page, void* info)
 +{
-+    auto page = WKViewGetPage(static_cast<Job*>(info)->view);
-+    auto title = toText(adoptWK(WKPageCopyTitle(page)).get());
-+    if (title.ends_with("...")) {
-+        std::thread([info] {
-+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-+            WKRunLoopCallOnMainThread(paintWhenDone, info);
-+        }).detach();
-+        return;
-+    }
-+    printf("pagepaint: loaded, its title is \"%s\"\n", title.c_str());
 +    WKPageForceRepaint(page, info, [](WKErrorRef error, void* context) {
 +        auto& job = *static_cast<Job*>(context);
 +        if (error) {
@@ -189,6 +182,25 @@ index 0000000000..e6e343a167
 +            return end(job, 1);
 +        }
 +        paint(job);
++    });
++}
++
++// Paints the page once it is done. One that goes on after it was loaded ends its title with "..." for as long as it does. The page itself is
++// asked: the title that WKPageCopyTitle knows comes in a message of its own, which may be later than the one that the page was loaded.
++void paintWhenDone(void* info)
++{
++    auto script = adoptWK(WKStringCreateWithUTF8CString("document.title"));
++    WKPageEvaluateJavaScriptInMainFrame(WKViewGetPage(static_cast<Job*>(info)->view), script.get(), info, [](WKTypeRef result, WKErrorRef, void* info) {
++        auto title = result && WKGetTypeID(result) == WKStringGetTypeID() ? toText(static_cast<WKStringRef>(result)) : std::string();
++        if (title.ends_with("...")) {
++            std::thread([info] {
++                std::this_thread::sleep_for(std::chrono::milliseconds(50));
++                WKRunLoopCallOnMainThread(paintWhenDone, info);
++            }).detach();
++            return;
++        }
++        printf("pagepaint: loaded, its title is \"%s\"\n", title.c_str());
++        repaint(WKViewGetPage(static_cast<Job*>(info)->view), info);
 +    });
 +}
 +
@@ -213,8 +225,13 @@ index 0000000000..e6e343a167
 +    if (!strcmp(argv[0], "WebKitNetworkProcess"))
 +        return WebKit::NetworkProcessMain(argc, argv);
 +
++    // With --keep the page's cookies, databases and caches stay under $HOME for the next run.
++    const char* program = argv[0];
++    bool keep = argc > 1 && !strcmp(argv[1], "--keep");
++    argc -= keep;
++    argv += keep;
 +    if (argc < 3) {
-+        fprintf(stderr, "usage: pagepaint URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
++        fprintf(stderr, "usage: pagepaint [--keep] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
 +        return 2;
 +    }
 +    setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -234,12 +251,17 @@ index 0000000000..e6e343a167
 +    WKRunLoopInitializeMain();
 +    auto contextConfiguration = adoptWK(WKContextConfigurationCreate());
 +    // Started by a path, this file is the program of all the engine's processes; by a bare name, the installed one is.
-+    if (strchr(argv[0], '/')) {
-+        auto self = adoptWK(WKStringCreateWithUTF8CString(argv[0]));
++    if (strchr(program, '/')) {
++        auto self = adoptWK(WKStringCreateWithUTF8CString(program));
 +        WKContextConfigurationSetWebProcessPath(contextConfiguration.get(), self.get());
 +    }
 +    auto context = adoptWK(WKContextCreateWithConfiguration(contextConfiguration.get()));
-+    auto store = adoptWK(WKWebsiteDataStoreCreateNonPersistentDataStore());
++    // The default one makes its directories as soon as it is asked for.
++    WKRetainPtr<WKWebsiteDataStoreRef> store;
++    if (keep)
++        store = WKWebsiteDataStoreGetDefaultDataStore();
++    else
++        store = adoptWK(WKWebsiteDataStoreCreateNonPersistentDataStore());
 +    auto pageConfiguration = adoptWK(WKPageConfigurationCreate());
 +    WKPageConfigurationSetContext(pageConfiguration.get(), context.get());
 +    WKPageConfigurationSetWebsiteDataStore(pageConfiguration.get(), store.get());

@@ -15,7 +15,7 @@ use alloc::string::String;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::io::{self, Write};
+use libthyla_rs::io::OutSink;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
@@ -55,12 +55,9 @@ fn run(args: Args) -> i64 {
     }
     line.push('\n');
 
-    let mut out = io::stdout();
-    let bytes = line.as_bytes();
-    loop {
-        if out.write_all(bytes).is_err() {
-            break;
-        }
+    let mut out = OutSink::new();
+    while !out.failed() {
+        out.put(line.as_bytes());
     }
-    0
+    out.finish("yes", 0)
 }

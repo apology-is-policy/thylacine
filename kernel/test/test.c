@@ -2466,7 +2466,7 @@ struct test_case g_tests[] = {
     { "zero.write_consumes",           test_zero_write_consumes,           false, NULL },
     { "full.attach_open_close",        test_full_attach_open_close,        false, NULL },
     { "full.read_fills_zeroes",        test_full_read_fills_zeroes,        false, NULL },
-    { "full.write_returns_minus1",     test_full_write_returns_minus1,     false, NULL },
+    { "full.write_says_no_space",      test_full_write_says_no_space,      false, NULL },
     { "random.read_serves_bytes",      test_random_read_serves_bytes,      false, NULL },
     { "random.read_produces_nonzero",  test_random_read_produces_nonzero_bytes, false, NULL },
     { "random.read_varies",            test_random_read_varies_across_calls, false, NULL },

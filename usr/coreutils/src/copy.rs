@@ -43,18 +43,23 @@
 // is told each entry reproduced, a file with the version its open found, so
 // that its removal of the source can leave a file changed since.
 
+use core::cell::RefCell;
+use core::fmt::Write;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use libthyla_rs::env;
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::{self, File, FileTimes, Metadata, OpenOptions, Path, ReadDir};
-use libthyla_rs::{eprintln, io, println, T_ONOFOLLOW, T_OPATH, T_OREAD};
+use libthyla_rs::io::OutSink;
+use libthyla_rs::{eprintln, io, T_ONOFOLLOW, T_OPATH, T_OREAD};
 
 /// How a copy behaves, and the tool its diagnostics name.
-pub struct Opts {
+pub struct Opts<'a> {
     pub tool: &'static str,
-    pub verbose: bool,
+    /// Where each copy is told (`-v`). Whether anybody took the lines is the
+    /// tool's to say, once: the copying goes on.
+    pub told: Option<&'a RefCell<OutSink>>,
     pub no_clobber: bool,
     pub preserve: bool,
     pub no_deref: bool,
@@ -246,8 +251,8 @@ fn copy_dir(
             w.done.dst_top = Some(id_of(&dm));
         }
     }
-    if o.verbose && created {
-        println!("'{}' -> '{}'", src, dst);
+    if let Some(told) = o.told.filter(|_| created) {
+        let _ = writeln!(told.borrow_mut(), "'{}' -> '{}'", src, dst);
     }
     w.done.copied.push(ver_of(m));
 
@@ -420,8 +425,8 @@ fn copy_file(src: &str, dst: &str, m: &Metadata, at: At, o: &Opts, w: &mut Walk)
         return false;
     }
     w.done.copied.push(ver_of(&sm));
-    if o.verbose {
-        println!("'{}' -> '{}'", src, dst);
+    if let Some(told) = o.told {
+        let _ = writeln!(told.borrow_mut(), "'{}' -> '{}'", src, dst);
     }
     true
 }

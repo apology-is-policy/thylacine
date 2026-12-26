@@ -18,6 +18,7 @@
 #![no_main]
 
 extern crate alloc;
+use core::fmt::Write;
 use alloc::format;
 
 #[global_allocator]
@@ -28,7 +29,8 @@ use coreutils::{netpump, palette};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::net::{self, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use libthyla_rs::time::Duration;
-use libthyla_rs::{eprintln, println};
+use libthyla_rs::eprintln;
+use libthyla_rs::io::OutSink;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
@@ -122,7 +124,9 @@ fn run(args: Args) -> i64 {
             return 1;
         }
     };
-    println!("{}tcpproxy:{} listening on {}{}{} {}->{} {}{}{}", dim, rst, gold, shown, rst, dim, rst, gold, upaddr, rst);
+    // The log is beside the work: each line has a sink of its own, so one that
+    // is refused is lost and the next is tried.
+    let _ = writeln!(OutSink::new(), "{}tcpproxy:{} listening on {}{}{} {}->{} {}{}{}", dim, rst, gold, shown, rst, dim, rst, gold, upaddr, rst);
 
     loop {
         let (mut client, peer) = match listener.accept() {
@@ -132,7 +136,7 @@ fn run(args: Args) -> i64 {
                 return 1;
             }
         };
-        println!("{}tcpproxy:{} {}+{} {}{}{}", dim, rst, grn, rst, gold, peer, rst);
+        let _ = writeln!(OutSink::new(), "{}tcpproxy:{} {}+{} {}{}{}", dim, rst, grn, rst, gold, peer, rst);
 
         let mut up = match TcpStream::connect_timeout(upaddr, DIAL_TIMEOUT) {
             Ok(s) => s,
@@ -143,7 +147,7 @@ fn run(args: Args) -> i64 {
         };
 
         let _ = netpump::splice(&mut client, &mut up, "tcpproxy");
-        println!("{}tcpproxy:{} {}-{} {}{}{}", dim, rst, dim, rst, gold, peer, rst);
+        let _ = writeln!(OutSink::new(), "{}tcpproxy:{} {}-{} {}{}{}", dim, rst, dim, rst, gold, peer, rst);
     }
 }
 
