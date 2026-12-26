@@ -888,10 +888,20 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         mair_idx      = MAIR_IDX_NORMAL_WB;
         break;                              // -> step-5 PTE install at vma->prot
     }
-    case BURROW_TYPE_WATERHOLE:
-        // Every leaf was installed with the mapping, and nothing takes one from
-        // under it (burrow_map_waterhole), so step 2b answered any access the prot
-        // admits.
+    case BURROW_TYPE_WATERHOLE: {
+        // Every leaf came with the mapping (burrow_map_waterhole), and step 2b answers
+        // an access that finds it. An unmap takes them out ahead of its hold
+        // (leaves_ahead) and keeps the tables: one that is touched in between comes
+        // back, needing no memory.
+        struct Burrow *v = vma->burrow;
+        spin_lock(&v->lock);
+        struct page *there = pagemap_get(&v->pm, (size_t)(burrow_byte_off / PAGE_SIZE));
+        spin_unlock(&v->lock);
+        if (!there) extinction("a waterhole with a page missing");
+        page_pa  = page_to_pa(there);
+        mair_idx = MAIR_IDX_NORMAL_WB;
+        break;
+    }
     case BURROW_TYPE_INVALID:
     default:
         return FAULT_UNHANDLED_USER;

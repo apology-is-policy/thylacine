@@ -1825,25 +1825,29 @@ static int advise_admits_in(struct AddrSpace *as, u64 vaddr, u64 end, bool share
     return cur < end ? -(int)T_E_NOMEM : 0;                          // a hole at the tail
 }
 
-// Whether a leaf of `v` that is taken out comes back by itself: the next touch faults and
-// finds the page where it was. A shared-in mapping's need not (a waterhole's are all put
-// in when it is mapped), nor a device's.
+// Whether a leaf of `v` that is taken out may come back by itself: the next touch faults and
+// finds the page where it was. A device's window is its driver's, and goes whole; a weave or a
+// GPU buffer that another Proc lent is memory like any other.
 static bool leaves_return(const struct Vma *v) {
-    if (!v->burrow || v->burrow->magic != VMO_MAGIC || (v->flags & VMA_FLAG_SHARED_IN)) return false;
+    if (!v->burrow || v->burrow->magic != VMO_MAGIC) return false;
     switch (v->burrow->type) {
     case BURROW_TYPE_ANON:
     case BURROW_TYPE_ANON_LAZY:
     case BURROW_TYPE_ANON_SHARED:
     case BURROW_TYPE_FILE:
+    case BURROW_TYPE_WATERHOLE:
         return true;
+    case BURROW_TYPE_DMA:
+    case BURROW_TYPE_HOSTMEM:
+        return (v->flags & VMA_FLAG_SHARED_IN) != 0;
     default:
         return false;
     }
 }
 
 // Where a piece of the work on [at, end) ends: SCHED_LOOP_STRIDE resident pages on, a
-// mapping with none, or one that `goes` does not name, counting for one, and an eager
-// block, which has no pagemap, all resident. *first is the lowest mapping there, so that a
+// mapping with none, or one that `goes` does not name, counting for one, and memory
+// without a pagemap, such as an eager block, all resident. *first is the lowest mapping there, so that a
 // piece costs one walk from the head. Caller holds as->lock.
 static u64 piece_end_in(struct AddrSpace *as, u64 at, u64 end,
                         bool (*goes)(const struct Vma *), struct Vma **first) {
@@ -1863,7 +1867,7 @@ static u64 piece_end_in(struct AddrSpace *as, u64 at, u64 end,
             if (n > left) {
                 size_t past = slot;
                 for (n = 0; n < left; n++) {
-                    if (b->type != BURROW_TYPE_ANON)
+                    if (pagemap_live(&b->pm))
                         past = pagemap_next_resident(&b->pm, &b->lock, past, stop);
                     if (past >= stop) break;
                     past++;
@@ -1924,8 +1928,9 @@ static u64 leaves_end_in(struct AddrSpace *as, u64 at, u64 end,
 // Takes the leaves of all but the last piece of [at, end) out, ahead of a call that needs
 // them gone in one hold. Nobody sees it: a touch puts a leaf back, and that hold takes
 // what it finds. A fork's are those of the memory it copies, and their tables stay, for
-// the parent puts them back. Called with as->lock held. True for a thread that is to die,
-// and then the lock is free.
+// the parent puts them back. So do the tables of lent memory: a touch of a waterhole never
+// needs memory, not even after an unmap that was refused. Called with as->lock held. True for
+// a thread that is to die, and then the lock is free.
 static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end, bool fork) {
     bool (*goes)(const struct Vma *) = fork ? lazy_release_admits : leaves_return;
     for (;;) {
@@ -1934,7 +1939,10 @@ static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end, bool fork) {
         if (upto >= end) return false;
         for (struct Vma *v = first; v && v->vaddr_start < upto; v = v->next) {
             if (!goes(v)) continue;
-            if (!fork) { (void)vma_uninstall_one_in(as, v, at, upto); continue; }
+            if (!fork && !(v->flags & VMA_FLAG_SHARED_IN)) {
+                (void)vma_uninstall_one_in(as, v, at, upto);
+                continue;
+            }
             const u64 lo = v->vaddr_start > at   ? v->vaddr_start : at;
             const u64 hi = v->vaddr_end   < upto ? v->vaddr_end   : upto;
             (void)mmu_uninstall_user_range_keep_tables(as, lo, hi);

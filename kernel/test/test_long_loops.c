@@ -1027,17 +1027,17 @@ void test_long_loops_the_older_ends_first(void) {
 }
 
 // Every kind of memory may leave: a block paid for whole, shared memory, a guard, a file.
-// What each cost comes back with it. A device's window may not: its claim is free when the
-// call returns, whatever came first. Nor may memory that another Proc shared in, whose
-// teardown looks for the mapping in the list. What leaves last goes back first, and the look
-// comes after a piece: 300 mappings behind the two have them still there if they left too.
+// What each cost comes back with it, and memory that another Proc lent is counted until then.
+// A device's window may not: its claim is free when the call returns, whatever came first.
+// What leaves last goes back first, and the look comes after a piece: 300 mappings behind the
+// two have them still there if they left too.
 static u32 g_ll_devices, g_ll_shared;
 static void ll_who_leaves_at_a_gap(u64 at) {
     if (at) return;
     for (struct vma_gone *g = g_ll_p->as->leaving; g; g = g->next)
         for (struct Vma *v = g->leaving; v; v = v->next) {
             g_ll_devices += v->burrow && v->burrow->type == BURROW_TYPE_DMA;
-            g_ll_shared  += (v->flags & VMA_FLAG_SHARED_IN) != 0;
+            g_ll_shared  += (v->flags & VMA_FLAG_SHARED_IN) != 0 && g_ll_p->as->shared_map_pages == 1;
         }
 }
 void test_long_loops_kinds_that_leave(void) {
@@ -1081,7 +1081,7 @@ void test_long_loops_kinds_that_leave(void) {
     TEST_ASSERT(ok && then >= paid + 12, "fixture: a block, shared memory, a guard, a file, a window and a share between 300 mappings and 300");
     TEST_ASSERT(rc == 0 && gaps == 2 && none, "256 go in the hold, the rest in two pieces");
     TEST_EXPECT_EQ(g_ll_devices, 0u, "but the window in the hold");
-    TEST_EXPECT_EQ(g_ll_shared, 0u, "and what another Proc shared in");
+    TEST_EXPECT_EQ(g_ll_shared, 1u, "what another Proc lent leaves as the others do, counted while it is held");
     TEST_EXPECT_EQ(after, paid, "and every page they cost is back");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }

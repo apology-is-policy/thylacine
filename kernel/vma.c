@@ -644,6 +644,8 @@ static int detach_decide_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 le
 // A mapping that is in no list goes for good. What that leaves for the unlock is added to
 // *dead: its Burrow, when it is dead or an image the cache should let go, and its claim.
 static void vma_go_in(struct AddrSpace *as, bool settles, struct Vma *v, struct vma_dead *dead) {
+    // Lent memory is counted for as long as it is held (burrow_share_into).
+    addrspace_uncharge_shared_map(as, vma_shared_in_pages(v));
     // The eager-ANON refund (#130/#131): the charge RECORD says who
     // paid, or the mapping's flag does, never the region's shape. Refunded
     // iff this drop actually freed the pages -- a Loom ring, a registered
@@ -671,17 +673,21 @@ static void vma_go_in(struct AddrSpace *as, bool settles, struct Vma *v, struct 
 }
 
 // Whether v's end may come after the hold that takes it from the list. Memory and a guard
-// may; a device window may not, whose claim another call could ask for next, nor what
-// another space's teardown looks for in the list.
+// may, lent memory too: its lender's teardown (weft.c) looks for the mapping by its address,
+// and one that is in no list has no leaf left either. A device window may not, whose claim
+// another call could ask for next.
 static bool may_leave(const struct Vma *v) {
-    if (v->flags & VMA_FLAG_SHARED_IN) return false;
-    if (!v->burrow)                    return true;
+    if (!v->burrow) return true;
     switch (v->burrow->type) {
     case BURROW_TYPE_ANON:
     case BURROW_TYPE_ANON_LAZY:
     case BURROW_TYPE_ANON_SHARED:
     case BURROW_TYPE_FILE:
+    case BURROW_TYPE_WATERHOLE:
         return true;
+    case BURROW_TYPE_DMA:
+    case BURROW_TYPE_HOSTMEM:
+        return (v->flags & VMA_FLAG_SHARED_IN) != 0;
     default:
         return false;
     }
@@ -761,9 +767,6 @@ static int detach_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
             (void)burrow_release_lazy_range_in(as, v, lo, hi);
 
         if (whole) {
-            // A shared-in span's budget charge goes with it (the burrow_share_into
-            // pairing, exact under this lock).
-            if (shared_in) addrspace_uncharge_shared_map(as, vma_shared_in_pages(v));
             vma_remove_in(as, v);
             if (leaves) leave(gone, v);
             else        vma_go_in(as, gone->settles, v, &gone->dead);

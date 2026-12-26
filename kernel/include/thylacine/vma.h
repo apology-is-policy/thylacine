@@ -398,10 +398,9 @@ struct vma_gone {
 //     Burrow that has more mappings than the list shows (burrow_lazy_extend);
 //   - a fork copies whole Burrows, so it finishes what is leaving first
 //     (burrow_fork_ahead).
-// With no struct for a part, that part is released in the hold. A shared-in mapping never
-// leaves, for its sharer's teardown looks for it in the list or not at all; nor does a
-// device window, whose claim is free when the unmap returns. The leaves of either go in the
-// hold, and past GONE_TABLES the tables they empty after it.
+// With no struct for a part, that part is released in the hold. A device window never
+// leaves: its claim is free when the unmap returns. Its leaves go in the hold, and past
+// GONE_TABLES the tables they empty after it.
 #define GONE_TABLES 64u
 //
 // *out is written on every path. Caller holds as->lock, then calls burrow_gone_end.
