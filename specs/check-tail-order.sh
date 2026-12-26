@@ -23,19 +23,20 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="tail_order:46292
-tail_order_birth:68418"
+CLEAN="tail_order:45716
+tail_order_birth:67554"
 
 # buggy: cfg, invariant that must be the one reported
 BUGGY="tail_order_buggy_notes_first:MeetsQueue
 tail_order_buggy_birth_notes_first:MeetsQueue
 tail_order_buggy_no_repass:NoEretUnderOwnStop
-tail_order_buggy_budget_first:NoEretUnderOwnStop"
+tail_order_buggy_budget_first:NoEretUnderOwnStop
+tail_order_buggy_stop_in_line:StopsBeforeHandler"
 
 # temporal: cfg, the property that must be the one reported, expected distinct
 # states ("-" = do not pin)
-TEMPORAL="tail_order_buggy_no_budget:TailEnds:18044
-tail_order_buggy_irq_no_notes:RunMeets:26886"
+TEMPORAL="tail_order_buggy_no_budget:TailEnds:17852
+tail_order_buggy_irq_no_notes:RunMeets:26598"
 
 # Every temporal run is `-lncheck final`: liveness is judged once the whole
 # space is explored. Without it TLC checks liveness at TIME-triggered points

@@ -980,7 +980,11 @@ leg built and parks in the IRQ tail of the stop's resched kick, after at most th
 handler's first instruction, so that stop shows the handler's context.
 
 **A stop the notes leg applies.** The notes leg can stop the thread itself: an
-uncaught `tty:susp` takes its default action there (`proc_job_stop_self`). The
+uncaught `tty:susp` takes its default action there (`proc_job_stop_self`), before
+any handler and whatever was queued first, unless a fatal note is deliverable
+too: Linux's `get_signal` stops before the program runs an instruction of a
+handler it has picked. Behind a handler the stop would wait for its end, and
+then for good where the mask that the handler returns to holds the class. The
 thread must park before it runs another EL0 instruction, so after an applied
 default stop the leg runs the die check and the stop check again, parks, and then
 looks at the queue again. Linux does the same: `get_signal` parks in

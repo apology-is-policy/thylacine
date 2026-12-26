@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-note-names]
 design: ["docs/ARCHITECTURE.md", "docs/ERRORS.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -908,7 +908,11 @@ finding nothing ready, so a ready fd answers first. A note only the tail can act
 nothing a poll reads, so begin marks an unwind and answers `EINTR`, with `NOHAND` even for a
 timed call, since no time has gone. Begin leaves that out for a Proc no table governs, whose
 tail would leave a default-ignored note queued and re-issue for ever
-([[fnd-note-wait-r2-f3]]). End is Linux's `restore_saved_sigmask_unless`: an answer that is no
+([[fnd-note-wait-r2-f3]]). A call that goes on to its wait takes a default stop itself
+(`notes_stop_take_locked`, every one that is queued) and applies it with
+`proc_job_stop_self`; the wait then parks for it like any other sleep. Without that it would
+sleep over the stop, which arms nothing: in a Proc with no table, and behind a caught note,
+which a peer may have claimed ([[spec-pty-stop-post]]). End is Linux's `restore_saved_sigmask_unless`: an answer that is no
 note's doing puts the mask back and clears both marks at once, so no handler runs for a note
 only the call's mask let in. `EINTR` keeps it, and so does the 0 the poll core gives a death
 wake: restored, the fatal note would wait behind the caller's mask and an untimed poll would
@@ -950,6 +954,16 @@ for the tests): the tail consults it after the terminate check
 misses, and on a hit applies the stop through `proc_job_stop_self` — the same
 primitive `SYS_NOTED(NDFLT)` uses, so the #240 freshness (`susp_stop_armed`) and
 orphan-rule guards both apply without restating.
+
+**A stop goes before a handler.** `notes_deliver_tail` takes a deliverable default stop
+ahead of everything but a kill and a fatal note, wherever it stands in the queue and
+in a handler too (`notes_stop_take_locked`). Until 2026-12-26 it was taken only in the
+arm for a note with no handler, so a caught note ahead of it ran its handler first. A
+`sigsuspend` whose mask let both in then put the old mask back at the handler's end,
+and the stop was held again until the program's next wait. Linux's `get_signal` stops
+before the program runs an instruction of the handler it has picked. A fatal note comes
+first, since a stopped Proc would die of it only when its job goes on
+(`notewait.tail_stops_before_a_handler`, `notewait.a_fatal_note_goes_before_a_stop`).
 
 **A stop the leg applies is parked in the leg.** Since 2026-10-05 the tail's
 stop check runs before the notes leg (DEBUG-FS-DESIGN 4.2), so a stop the leg
