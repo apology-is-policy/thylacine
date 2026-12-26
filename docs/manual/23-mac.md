@@ -58,6 +58,14 @@ The app does not connect the guest to servers that listen only on the Mac's own 
 
 The programs that make up the system report in a log what they do: a service that starts, a login that failed, and the reason. A program that a user starts can write to the log too, unless it runs confined, and a line does not name the program that wrote it. The screen does not show the log. The app keeps it on the Mac in `~/Library/Logs/Thylacine/console.log`, readable by the Mac's user alone. The app starts a new file with each run, and when a file has reached 4 MiB. The file before it is `console.log.old` in the same folder.
 
+### Get a newer version of the app
+
+The app can look for newer versions of itself. It asks once whether it may do so by itself; **Check for Updates…** in the **Thylacine** menu looks at once. When there is a newer version, the app shows what is new in it and installs it only after a confirmation.
+
+To install it, the app shuts Thylacine down as **Quit Thylacine** does, replaces itself and starts again. The system on the Mac and everything in it stay as they are. An update that the app has downloaded and checked is also installed when the app ends in another way. Until then, closing the window asks first: **Shut Down** shuts the machine down, and **Cancel** leaves the window open. The machine cannot be saved then, because the newer version cannot continue a machine that the older one saved. An update can be declined until **Install Update** is chosen. After that it is installed as soon as the app ends.
+
+A version of the app that was built from the source does not look for newer ones, and its menu lacks the item.
+
 ### Change to another system
 
 A newer version of the app goes on with the system that is on the Mac. To use the system that the newer version brings, choose **Start With This Version's System…** in the **System** menu. The app shuts Thylacine down and starts the new system, which is empty and asks for a name and a passphrase. The other one stays on the Mac with everything in it.

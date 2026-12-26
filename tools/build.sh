@@ -245,6 +245,7 @@ done
 # A bare invocation (no config-selecting flag) keeps the historical dev/CI shape.
 if [[ "$config_selected" == 0 ]]; then bc_apply_preset default; fi
 bc_resolve || exit 1
+BC_SOURCES="$(bc_sources)"
 bc_export || exit 1       # -> build_type/kernel_tests/boot_probes/dev_accounts/
                           #    sanitize/no_tickless + bake env vars
 # build/.config is the record of the image in build/: a build writes it aside and
@@ -5318,6 +5319,7 @@ FONTPLEX /lib/font/IBMPlexSans-Regular.ttf"
     # Each tree was looked at above, and with one of the two in it, a file that people do not get, or without one that
     # they do, an image for people ended there. A line for each look, for a pool of before one of them has only the others.
     [[ "$first_start" != ON ]] || printf 'builder-paths=none\ntest-secrets=none\npeople-list=kept\n' >> "$BUILD_DIR/pool-contents"
+    bc_sources | tr ' ' '=' >> "$BUILD_DIR/pool-contents"
 
     # Clean stratumd shutdown: SIGTERM then wait. stratumd unmounts the
     # pool + flushes on its way out, so the pool.img bytes after this

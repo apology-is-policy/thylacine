@@ -33,6 +33,8 @@ const PAGE: &str = "state.about";
 const PART: &str = "state.about.new";
 /// Why a state was thrown away, until the person has been told.
 const LOST: &str = "state.lost";
+// What is in it from the first byte of a state on, until all of it is there or somebody knows more.
+const CUT_SHORT: &str = "the app ended before all of it was on the disk";
 /// The list of the keys, in the home.
 const NAMES: &str = "saved-keys";
 
@@ -429,14 +431,7 @@ impl Place {
     /// person has been told.
     pub fn throw_away(&self, why: Option<&str>) -> io::Result<Free> {
         if let Some(why) = why {
-            let lost = self.dir.join(LOST);
-            let kept = private(&lost, false).and_then(|mut file| {
-                file.write_all(why.as_bytes())?;
-                flush::file(&file)
-            });
-            if let Err(e) = kept {
-                eprintln!("thylacine-mac: {}: {e}", lost.display());
-            }
+            self.keep_why(why);
         }
         gone(&self.dir.join(PAGE))?;
         flush::file(&File::open(&self.dir)?)?;
@@ -444,7 +439,19 @@ impl Place {
         Ok(Free(()))
     }
 
-    /// Why the last one that waited here does not go on, if the person has not been told.
+    fn keep_why(&self, why: &str) {
+        let lost = self.dir.join(LOST);
+        let kept = private(&lost, false).and_then(|mut file| {
+            file.write_all(why.as_bytes())?;
+            flush::file(&file)
+        });
+        if let Err(e) = kept {
+            eprintln!("thylacine-mac: {}: {e}", lost.display());
+        }
+    }
+
+    /// Why the last one that waited here does not go on, if the person has not been told. Also of one that was
+    /// to wait here, and never came to it.
     pub fn lost(&self) -> Option<String> {
         let why = fs::read(self.dir.join(LOST)).ok()?;
         Some(String::from_utf8_lossy(&why).into_owned())
@@ -554,6 +561,7 @@ impl Place {
         self.room()?;
         self.begin().inspect_err(|_| {
             self.throw_away(None).ok();
+            self.told();
         })
     }
 
@@ -564,6 +572,8 @@ impl Place {
                 format!("{name}{b:02x}")
             });
         let (ours, theirs) = UnixStream::pair()?;
+        // For the next start, if this app does not live to say how it went.
+        self.keep_why(CUT_SHORT);
         let file = private(&self.dir.join(STATE), true)?;
         no_backup_takes(&self.dir.join(STATE));
         let key = Key::new()?;
@@ -692,25 +702,36 @@ impl Saving {
                 .and_then(|()| flush::file(&File::open(dir)?))
                 .map_err(|e| e.to_string())
         });
-        if let Err(why) = &kept {
-            self.place.throw_away(Some(why)).ok();
+        match &kept {
+            Ok(()) => self.place.told(),
+            Err(why) => {
+                self.place.throw_away(Some(why)).ok();
+            }
         }
         kept.map(|()| self.bytes)
     }
 
-    /// The machine goes on, or is gone: nothing is kept. Why, if the file was the reason.
+    /// The machine goes on, or its guest has shut down: nothing is kept. Why, if the file was the reason.
     pub fn give_up(mut self) -> (Option<String>, Free) {
-        // The copy ends when the last holder of the other end has let go of it.
-        let why = self
-            .copy
-            .is_some()
-            .then(|| end(&mut self.copy).err())
-            .flatten();
-        if let Err(e) = self.place.throw_away(None) {
-            eprintln!("thylacine-mac: what was put away already stays: {e}");
-        }
+        let why = self.ends(None);
+        self.place.told();
         // Whatever stays has no page: only `keep` gives it one, and takes this away.
         (why.map(|e| e.to_string()), Free(()))
+    }
+
+    /// The machine ended before all of it was out, and what it had in memory is gone with it. The next start
+    /// tells `why`, unless this one does (`Place::told`).
+    pub fn gone(mut self, why: &str) {
+        self.ends(Some(why));
+    }
+
+    fn ends(&mut self, why: Option<&str>) -> Option<io::Error> {
+        // The copy ends when the last holder of the other end has let go of it.
+        let copy = self.copy.is_some().then(|| end(&mut self.copy).err());
+        if let Err(e) = self.place.throw_away(why) {
+            eprintln!("thylacine-mac: what was put away already stays: {e}");
+        }
+        copy.flatten()
     }
 }
 
@@ -731,8 +752,15 @@ impl Loading {
     /// bytes it had. Its key goes later (`forget_old_keys`): the keychain could hold the machine up.
     pub fn used(mut self) -> Result<(u64, Free), No> {
         let n = end(&mut self.copy).map_err(spoiled)?;
-        let free = self.place.throw_away(None);
-        Ok((n, free.map_err(|e| No::Now(e.to_string()))?))
+        match self.place.throw_away(None) {
+            Ok(free) => Ok((n, free)),
+            // It cannot be asked about any more: no start finds one without its page. Nor can this one go on,
+            // for the page may be there again after a power cut.
+            Err(e) if matches!(self.place.dir.join(PAGE).try_exists(), Ok(false)) => {
+                Err(No::Never(e.to_string()))
+            }
+            Err(e) => Err(No::Now(e.to_string())),
+        }
     }
 
     /// QEMU did not take it, and `refused` is what it said to it. One that has ended without a word says
@@ -1003,6 +1031,8 @@ mod tests {
         std::mem::forget(saving);
         assert!(place.load(&belongs(&at)).is_err());
         assert!(!place.waits().unwrap());
+        assert_eq!(place.lost().as_deref(), Some(CUT_SHORT));
+        place.told();
         assert_eq!(count(&at.0.join("system")), 0);
         forget(&place);
         assert!(nothing_of(&at), "the list knew of it");
@@ -1012,6 +1042,8 @@ mod tests {
         saving.whole(&belongs(&at), "").unwrap();
         std::mem::forget(saving);
         assert!(!place.waits().unwrap());
+        assert_eq!(place.lost().as_deref(), Some(CUT_SHORT));
+        place.told();
         assert_eq!(count(&at.0.join("system")), 0);
         // And in the middle of a load.
         put_away(&at, &place, b"memory");
@@ -1045,6 +1077,51 @@ mod tests {
         assert!(!place.waits().unwrap());
         forget(&place);
         assert!(nothing_of(&at));
+    }
+
+    // The app is there still, and the machine is not. What it had open is lost, and somebody has to say so.
+    #[test]
+    fn a_machine_that_ends_while_it_is_put_away_is_told_of() {
+        let (at, place) = here("ended");
+        let (saving, mut to) = place.save().unwrap();
+        to.write_all(b"some of it").unwrap();
+        drop(to);
+        saving.gone("the Mac ended it");
+        assert!(!place.waits().unwrap());
+        assert_eq!(place.lost().as_deref(), Some("the Mac ended it"));
+        // The next one that is put away has nothing to do with it.
+        put_away(&at, &place, b"memory");
+        assert_eq!(place.lost(), None);
+        assert_eq!(count(&at.0.join("system")), 2);
+        assert!(place.waits().unwrap());
+    }
+
+    // Its page goes first, and the disk may not take that down. Whoever asked the person now would find nothing
+    // at the next look, and start from the beginning without a word.
+    #[test]
+    fn a_state_whose_page_is_gone_is_not_asked_about() {
+        use std::os::unix::fs::PermissionsExt;
+        let (at, place) = here("half gone");
+        put_away(&at, &place, b"memory");
+        let (loading, mut from) = place.load(&belongs(&at)).unwrap();
+        from.read_to_end(&mut Vec::new()).unwrap();
+        let system = at.0.join("system");
+        let may = |mode| fs::set_permissions(&system, fs::Permissions::from_mode(mode)).unwrap();
+        // A name can be taken out of it, and it cannot be opened.
+        may(0o300);
+        let used = loading.used();
+        may(0o700);
+        assert!(matches!(used, Err(No::Never(_))), "{:?}", used.err());
+        assert!(!place.waits().unwrap());
+        // One whose page stays is as good as before.
+        put_away(&at, &place, b"memory");
+        let (loading, mut from) = place.load(&belongs(&at)).unwrap();
+        from.read_to_end(&mut Vec::new()).unwrap();
+        may(0o500);
+        let used = loading.used();
+        may(0o700);
+        assert!(matches!(used, Err(No::Now(_))), "{:?}", used.err());
+        assert!(place.waits().unwrap());
     }
 
     // QEMU has let go of its images when it says that the memory is out. A machine that wrote after that

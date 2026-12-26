@@ -1120,9 +1120,10 @@ Shared folders are served by the app's own 9P server, not by QEMU's `-virtfs loc
 transport and one policy point (vote M5).
 
 **When the app goes away.** Every channel closes, and every mount of the line reads EIO, as a
-Plan 9 mount does when its server hangs up. The namespace is copied at spawn, so a remount
-mends only the program that remounts and its later children. The next login mounts the new
-line. The app's lifetime is the VM's, except after an app crash that leaves the helper
+Plan 9 mount does when its server hangs up. When there is an app again, the next walk into such a
+mount has the kernel open `/srv/mac` again by its name, for the user whose mount it is
+(NET-SUPERVISION-DESIGN.md, vote 226). So a session has its folders and its clipboard back without a login. What
+was open stays EIO: a program opens it again. The app's lifetime is the VM's, except after an app crash that leaves the helper
 running, and after a Close: the machine that was put away goes on with another app (4.8). It
 believes that it is connected still, and a request into a session that this app never had is
 answered by nobody. So the app connects to the line of such a machine only when its memory is
@@ -1439,9 +1440,48 @@ Size: section 3.6 P4.
 - First launch: Gatekeeper refuses (quarantined, unsigned by an identity); the README and
   the DMG background say: open once, then System Settings > Privacy & Security > Open
   Anyway (P2). The app itself, once running, strips nothing.
-- Updates: Sparkle 2 with EdDSA signatures and a signed appcast; Sparkle removes
-  quarantine from the installed update (P3); measure the App Management prompt (M-7). If
-  it bites, the in-app updater alternative (P3).
+- Updates (votes M7, M144): Sparkle 2, a pinned release that `macrunner/updates/sparkle.sh` thins to arm64
+  and to what an app outside a sandbox uses. `bundle.sh --updates <public key> <feed>` puts it into the app
+  with the feed's address and the key; an app made without them has neither, and never looks. The person is
+  asked before the first look and before every install.
+  - Both the feed and the archive have to be signed with the operator's EdDSA key, and the archive's signature
+    is looked at before it is unpacked. Of the new app's own signature, which is ad hoc, Sparkle asks that it is
+    whole. **There is no second way in without a Developer ID: with the private key lost, no app that is out
+    can be updated again.**
+  - It stays so. Sparkle by itself would read a feed with a bad signature after 20 days without a good one, so
+    that an app with a Developer ID can change its key; the app forbids it
+    (`SUSignedFeedFailureExpirationInterval` 0). A feed says which app it is for, and the app takes no other
+    app's, though one key may sign for several (`SURequireFeedBundleIdentifier`).
+  - The feed is a file of a GitHub release whose name stays the same, `mac-feed`, and has one version in it, the
+    newest. That version's image is in a release of its own, `mac-<version>`. The operator, who has the key
+    (Sparkle's `generate_keys` makes it, once; `sparkle.sh` leaves it in the build directory's `sparkle/bin`),
+    makes both with `macrunner/release.sh <image>` from what `dmg.sh` left. Sparkle's `sign_update` signs, with
+    the key in the operator's keychain; `updates/feed.py` writes the feed, and then reads feed and image as an
+    app does, with the key that the app has in it. `release.sh` refuses an app that does not come from one commit
+    alone (`bundle.sh` writes the commit into it; a changed file counts against it, and so does one that git does
+    not know, or a tree that was at another commit when the build began), a guest that is of another commit or has
+    a file server that no commit of Stratum's has (kernel, ramfs and pool each say it), a guest that is not for people, a version that is not higher than the one that is out, and an app
+    with another key than the feed that is out is signed with: no app that is out would take it. It refuses as
+    well when something is at the image's address already, since a feed's signature fits one image alone, and
+    when the feed's release is there without its feed: then nobody can tell what is out. It publishes nothing.
+    Its last lines are one command that does, the image's part first, because the apps look at the feed.
+  - **What a signature does not say is when.** Whoever has the network, or the account that the releases are in,
+    can show an app an old feed for ever, and the app then says that it is the newest. No date in a feed is looked
+    at. An older version is never installed over a newer one.
+  - The new version takes the old one's place when that one has ended. Sparkle ends it by a Quit, so the guest
+    shuts down first (4.8). Once the archive is fetched, Sparkle's installer looks at its signature, unpacks it
+    and waits for the app's end. From there on nobody can take it back: Sparkle's window about it has one button
+    and cannot be closed, and its "Skip This Version" is for one that is not fetched yet. The next version
+    cannot go on with a machine that this one saved, so closing the window asks from then on: the machine shuts
+    down, or the window stays. If the installer finds something wrong with the archive, nothing waits any more once
+    the person has closed Sparkle's window about that: a question of the app's that says otherwise goes, and
+    closing the window saves the machine again.
+  - What becomes of the system at an update is M142's and M143's: the person's own goes on.
+  - `macrunner/updates/test.sh` makes two versions and a key, has `release.sh` make the release, and the one
+    version replaces itself by the other. It runs on a Mac that is nobody's; with `-` for the program it looks
+    at the release alone, on any. Sparkle removes the quarantine from the installed update (P3).
+    Whether macOS asks before an app that a person has put into Applications replaces itself (M-7) is still to
+    be measured. If that is in the way, there is the in-app updater of P3.
 
 ### 4.8 Networking, audio, time, power, suspend
 
@@ -1487,6 +1527,10 @@ Size: section 3.6 P4.
     moment of the save, and says so with the reason. The reason is in `system/state.lost` until it was
     said, so an app that ends before that says it at its next start. So does one that a Quit ended while the
     page could not be named. That is why no machine type with a version is named: another helper never loads it.
+  - The same file is there from before the first byte of a state, and says then that the app ended before all of
+    it was on the disk. It goes when the page has its name or the machine goes on. So the start after an app, a
+    helper or a Mac that ended in the middle of a save tells what became of the machine. If the helper ends then
+    and the app does not, the app says at once that what was open is lost.
   - What this Mac refuses now takes nothing away. The keychain is locked, or the person said no to its
     question: nothing starts, and the app asks. Try Again; Quit, and the state stays; or Start From the
     Beginning. It asks the same when the helper is ended while it reads the state, or the file does not read:
@@ -1516,7 +1560,7 @@ Size: section 3.6 P4.
   - The guest's clock is behind by the time away until its kernel looks at the clock chip, which it does once
     a minute (vote M146).
   - What the machine had to do with the outside ends: its connections through the network, and the
-    line to the Mac, whose mounts read EIO (4.4).
+    files that were open over the line to the Mac. The line's mounts come back by themselves (4.4).
   - With OpenGL there is no save (E4): the window closes, the machine is paused and stays in memory,
     and a click in the Dock lets it go on. Quit wakes it to shut it down.
   - A system that `--boot` started, and an app without its own helper, have no state: closing the

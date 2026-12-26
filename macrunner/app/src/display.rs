@@ -753,6 +753,21 @@ pub enum QmpError {
     Io(std::io::Error), // the connection: QEMU is gone, or gave no answer in time
     Refused(String),    // QEMU's own answer, in its words
 }
+impl QmpError {
+    /// Whether the connection has ended, and QEMU with it. One that is only silent may be there still.
+    pub fn is_gone(&self) -> bool {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        matches!(self, QmpError::Io(e) if !matches!(e.kind(), TimedOut | WouldBlock))
+    }
+
+    /// What QEMU has against what it was asked. One that is gone or silent has nothing against it.
+    pub fn refused(self) -> Option<String> {
+        match self {
+            QmpError::Refused(why) => Some(why),
+            QmpError::Io(_) => None,
+        }
+    }
+}
 impl std::fmt::Display for QmpError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {

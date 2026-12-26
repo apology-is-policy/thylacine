@@ -11,6 +11,8 @@ code:
   - macrunner/app/src/install.rs
   - macrunner/app/src/saved.rs
   - macrunner/app/src/seal.rs
+  - macrunner/app/src/updates.rs
+  - macrunner/app/build.rs
   - macrunner/app/Info.plist
   - macrunner/app/test/machine.py
   - macrunner/app/test/boot.sh
@@ -19,6 +21,12 @@ code:
   - macrunner/bundle.sh
   - macrunner/pack-guest.py
   - macrunner/dmg.sh
+  - macrunner/release.sh
+  - macrunner/updates/feed.py
+  - macrunner/updates/into.sh
+  - macrunner/updates/sparkle.sh
+  - macrunner/updates/test.sh
+  - tools/source-commit.sh
   - macrunner/licences.py
   - macrunner/app/test/licences.py
   - macrunner/check-macho.py
@@ -227,7 +235,10 @@ command line, where the person's own system comes from, and what is done when ei
   Two types have the compiler hold the order: `saved::Free`, without which no machine runs (`Input::Run`), comes
   only from a page that is gone or never was (`Boot::free`); `helper::Ended`, without which no page is named, only from
   `Helper::end`: the app has let go of the machine for good. What becomes of a machine when its window is closed
-  is `Now::closing` in `main.rs`. A reason is in `state.lost` until it was told. The home's `saved-keys` lists the key's name from
+  is `Now::closing` in `main.rs`. What becomes of the app when a machine that it saves or reads is
+  gone is `Leaving::then`: it ends for a Quit alone. A reason is in `state.lost` until it was told, and from before the first
+  byte of a state until `keep` or `give_up` it says that the app ended in the middle; `Saving::gone` has the reason of a
+  helper that did. The home's `saved-keys` lists the key's name from
   before the key is kept until the keychain has deleted it, or has said that it never will (another version's
   key). `forget_old_keys` deletes what no page names, on a thread of its own once the machine runs.
   A `migrate` that QEMU refuses outright is followed by `closefd`: the monitor would hold the socket, and the
@@ -255,9 +266,38 @@ command line, where the person's own system comes from, and what is done when ei
 - **`check-macho.py`** refuses a bundle with a file that is not for arm64 alone, that needs a newer
   macOS than promised, that loads what is neither the system's nor its own, that a program does not
   find or that no program loads (a library a program opens by an `@rpath` name counts as loaded, and has
-  to be there), that has one of the forbidden texts in it (the build directory, the
+  to be there; for an app that never looks for a newer version `bundle.sh` says that Sparkle is not, and then
+  it may not be), that has one of the forbidden texts in it (the build directory, the
   repository, the builder's home), whose signature is not whole, or that carries an entitlement other
   than the hypervisor's.
+- **`bundle.sh --updates <public key> <feed>`** makes an app that looks for newer versions of itself
+  (votes M7, M144; `docs/MAC-RUNNER.md` 4.7). `updates/into.sh` puts Sparkle's framework into it, which
+  `updates/sparkle.sh` takes from the release that it names by its sum, and the feed's address and the key
+  into its Info.plist: the feed has to be signed, and an archive is unpacked only after its signature. The
+  app opens the framework by an `@rpath` name when it starts (`updates.rs`), and only if its Info.plist has a
+  feed, so any other app neither has the framework nor asks the network. `Updates::wait` is true from
+  `didExtractUpdate`, which Sparkle sends when it has handed the archive to its installer, before that one looks at
+  the signature. It is false again at `didAbortWithError`, so after an archive that was refused. Nothing else ends it:
+  Sparkle's window about a version that is ready cannot be closed, and the app fetches none by itself
+  (`SUAllowsAutomaticUpdates` no), so there is none to skip. While it is true the installer waits for the app's end, and a Close
+  asks (`Closing::Ask`), since the next version refuses a machine that this one saved. `Delegate::update_changed` takes a
+  question back that a change has made untrue. Two more
+  settings close what Sparkle leaves open: `SUSignedFeedFailureExpirationInterval` 0, without which a feed with a
+  bad signature is read after 20 days, and `SURequireFeedBundleIdentifier`, by which another app's feed is none.
+- **`release.sh <image>`** makes a release of an image of `dmg.sh`: a clone of the image and `appcast.xml`, in
+  `release-<version>` of the build directory. It publishes nothing and prints the commands that do.
+  `updates/feed.py` has the feed's three sides: it writes one (`make`; `sign_update` of Sparkle's release then
+  adds the signature), it tells the newest version of the one that is out, if this app would believe it
+  (`newest`), and it reads feed and image as the app will (`check`), with an Ed25519 of its own (RFC 8032) and
+  the public key in the image's app, so a wrong private key, a wrong address or a changed byte ends the script.
+  What is made is `release.part` until it is whole, and goes first when the script stops, before it lets go of the
+  image. It asks what is out at three addresses: the feed; the image's own, where nothing may be, since a feed that
+  names an image by its signature is of no use beside another one; and, without a feed, the page of the feed's
+  release, for an upload that broke off leaves the release without its file. The two commands that it prints are one
+  (`&&`). The app says what commit it is of (`ThylacineSource`, by `tools/source-commit.sh`; a tree with a change or a file
+  that git does not know says so, one that was another when the build began too, and a copy without its history says
+  nothing): the release's tag goes there. The guest has to be of the same commit, and of one of Stratum's: its kernel, its
+  ramfs and its pool each say what they are made of ([[sub-substrate-build]]), and `pack-guest.py` puts that beside them (`from`).
 
 ## Mechanism
 
@@ -544,6 +584,12 @@ at any point and leaves a `system` that is not whole, or two apps on one.
 - **The pool's key is in the bundle**, the same in every copy: what is outside the homes is as
   protected as the Mac's own disk. A home has a key of its own under its user's passphrase.
 - **What is in the packed pool cannot be checked from outside**: it is encrypted.
+- **An update's own signature is ad hoc.** What vouches for it is the EdDSA key alone, and that key cannot
+  be changed in the apps that are out: with its private half lost there is no further update for them.
+- **The guest does not say what commit it is of**, so `release.sh` cannot see that the app and the guest in it
+  come from two.
+- **A feed's signature does not say how old it is.** Whoever has the network or the account can show an old one for
+  ever, and the app says that it is the newest. It never installs an older version.
 - **`--boot` writes to the build directory's images**; a person's system never touches the bundle's.
 - **QEMU's release was checked by hash, not by signature.** The pins agree with Homebrew's record for
   the same releases; the release's PGP signature has not been verified.

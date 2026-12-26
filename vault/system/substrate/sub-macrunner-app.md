@@ -71,6 +71,11 @@ between. It starts its own QEMU, hidden in the app's bundle
   and the window stays until the machine has ended.
   Either way everything the guest holds is let go of first, and the releases
   are given up to half a second to reach QEMU.
+- **Check for Updates** is in the app's menu when the app has Sparkle in it
+  ([[sub-mac-app-machine]]); any other never looks, and a timed run or a test's does not either. While a
+  newer version waits for this one's end, closing the window saves nothing: the app asks whether to shut
+  down, or the window stays (`Now.update`). The question goes by itself when that version turns out to be
+  no good (`update_changed`), so it never asks about what is not so any more.
 - **The guest is told the window's size** (`Console.SetUIInfo`): the view's
   size in pixels, and the size in millimetres of a screen that many POINTS
   across at 96 to the inch, so that a guest which takes its scale from pixels
@@ -816,6 +821,9 @@ every step of a drag is a mode the guest sets at every step.
 - **Nobody has clicked the Folders menu.** Tests cover the list, what a
   session answers after a change of it, and the file; the menu, the sheet that
   asks for a folder and the one that says what went wrong are untried.
+- **Sparkle's windows are driven on a Mac that is nobody's** (`macrunner/updates/test.sh`), with an app that
+  has no system in it. What a Close does while a version waits has a unit test (`Now::closing`); that the
+  window asks for it then is by reading, and a guest that ran behind an update has not been seen.
 - **Where it departs from the design's text.** `docs/MAC-RUNNER.md` 4.2 has the
   mapped scanout uploaded into an IOSurface-backed texture; the app uses an
   ordinary texture and `replaceRegion`. 4.5 names the `qemu-display` crate; the app makes its few

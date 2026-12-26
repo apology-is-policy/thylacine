@@ -53,8 +53,10 @@
 #             the app with it;
 #   later     the key cannot be read now: the app asks, and with Quit, or nobody to ask, the saved guest is there as
 #             before. Once the key can be read it goes on, and is saved again. A person may start without it;
-#   killed    the app is killed while it saves: nothing waits, and the guest starts from the beginning. It is killed
-#             while it loads: the guest goes on at the next start;
+#   killed    the app is killed while it saves: nothing waits, the guest starts from the beginning and the person
+#             hears why. It is killed while it loads: the guest goes on at the next start;
+#   ended     the helper is killed while the machine is saved: the person hears that what was open is gone, at once or,
+#             with a Quit that waits, at the next start. It is killed while it loads: the saved guest is there as before;
 #   stays     the disk has no room for the guest's memory, and then not for all of it: the window is there again, the
 #             app says why, nothing is left on the disk, and the guest runs on;
 #   close-gl  a guest that draws by OpenGL waits in memory with its window closed, takes no processor's time, and
@@ -79,7 +81,7 @@ legs=${*:-boot hidden gl gl-memory restart stopped orphan twice refused full los
 packed=$bundle/Contents/Resources/guest/data
 unrun=
 if [ $# = 0 ]; then
-    own="first change unchanged cut noroom close anew later killed stays close-gl"
+    own="first change unchanged cut noroom close anew later killed ended stays close-gl"
     if [ -f "$packed" ]; then legs="$legs $own"; else unrun="NOT RUN: $own: the bundle has no guest (bundle.sh --guest)"; fi
 fi
 BOOT=${THYLACINE_BOOT_WAIT:-240}    # seconds a guest may take to say that it has booted
@@ -492,6 +494,7 @@ leg_noroom() {
     gone && bad "the app did not wait until it was read"
     quit; ends_with $SOON 0; nothing_left
 }
+starts_anew='the person is told: Thylacine started from the beginning'
 saved_there() { ls "$system" | grep '^state' | tr '\n' ' '; }
 keyless() { [ -z "$(ls "$d/keys")" ] && [ ! -e "${system%/*}/saved-keys" ]; }
 nothing_saved() { # <when>. A key goes on a thread of its own once the machine runs
@@ -617,12 +620,14 @@ leg_killed() {
     start a --exit-after $LONG --state-keys "$d/keys" --choose 'Close Window'
     boots a "no boot" || return
     sleep 3; kill -USR1 "$pid"; kill_once [ -s "$system/state" ]; [ -z "$legbad" ] || return
-    [ "$(saved_there) $(ls "$d/keys" | wc -l | tr -d ' ')" = "state  1" ] ||
+    # state.lost is there from before the first byte, for the next start to tell.
+    [ "$(saved_there) $(ls "$d/keys" | wc -l | tr -d ' ')" = "state state.lost  1" ] ||
         { bad "it was not caught at work: $(saved_there), and keys: $(ls "$d/keys" | wc -l)"; return; }
     echo "      $leg: killed at $(($(stat -f %z "$system/state") / 1000000)) MB"
-    start b --exit-after $LONG --state-keys "$d/keys" --choose 'Close Window'
+    start b --exit-after $LONG --state-keys "$d/keys" --answer OK --choose 'Close Window'
     boots b "no boot after an app that was killed while it saved" || return
     ! goes_on b || bad "half a machine goes on"
+    says b 'no machine waits that was put away: the app ended before all of it'; says b "$starts_anew"
     nothing_saved "after an app that was killed while it saved"
     sleep 3; closes b; [ -z "$legbad" ] || return
     start c --exit-after $LONG --state-keys "$d/keys"
@@ -633,6 +638,43 @@ leg_killed() {
     until_true 20 goes_on e || { bad "the saved machine does not go on: $(tail -4 "$d/e.err" | tr '\n' ' ')"; return; }
     sleep 3; nothing_saved "once it goes on"
     still_in_order e; shown e on; clean_console e; nothing_left
+}
+helper_dies_once() { # <command>...: as soon as that is true, as in kill_once
+    local end=$((SECONDS + 30))
+    until "$@"; do [ $SECONDS -lt $end ] || { bad "it did not come to that in 30 s: $*"; return 1; }; done
+    kill -9 $(helpers)
+}
+leg_ended() {
+    own_system "$d/home" || return
+    mkdir "$d/keys"
+    start a --exit-after $LONG --state-keys "$d/keys" --answer Restart --choose 'Close Window' --choose 'Close Window'
+    boots a "no boot" || return
+    local first; first=$(helpers)
+    sleep 3; kill -USR1 "$pid"; helper_dies_once [ -s "$system/state" ] || return
+    until_true $SOON has_said a 1 'the person is asked: Thylacine could not be saved' || { bad "the person is not told: $(tail -3 "$d/a.err" | tr '\n' ' ')"; return; }
+    says a 'the machine could not be put away, and is gone'
+    until_true 15 another_than "$first" || { bad "no other helper came up: $(helpers | tr '\n' ' ')"; return; }
+    nothing_saved "after a helper that ended while it saved"
+    boots a "no second boot" || return
+    # The same with a Quit that waits for it. Nobody is there to be told any more.
+    sleep 3; kill -USR1 "$pid"; until_true 10 [ -s "$system/state" ] || { bad "the window does not close again"; return; }
+    kill -TERM "$pid"; sleep 0.2; helper_dies_once true
+    ends_with $SOON 0; nothing_left
+    [ "$(grep -ac 'and is gone' "$d/a.err")" = 2 ] || bad "the second one is not gone: $(tail -3 "$d/a.err" | tr '\n' ' ')"
+    start b --exit-after $LONG --state-keys "$d/keys" --answer OK --choose 'Close Window'
+    boots b "no boot after a helper that ended while it saved" || return
+    says b 'no machine waits that was put away: the program that runs it ended'; says b "$starts_anew"
+    nothing_saved "told"
+    sleep 3; closes b; [ -z "$legbad" ] || return
+    start c --exit-after $LONG --state-keys "$d/keys" --answer 'Try Again' --dump "$d/c.ppm"
+    helper_dies_once has_said c 1 'the machine that was put away is read' || return
+    until_true 10 has_said c 1 'the person is asked: Thylacine cannot go on from where it was now' || { bad "the person is not asked: $(tail -3 "$d/c.err" | tr '\n' ' ')"; return; }
+    says c 'cannot be read now: the program that runs it ended'
+    until_true 20 goes_on c || { bad "the saved machine does not go on: $(tail -4 "$d/c.err" | tr '\n' ' ')"; return; }
+    [ "$(grep -ac 'the machine that was put away is read' "$d/c.err")" = 2 ] || bad "it was not caught at work"
+    ! runs c || bad "the guest started from the beginning"
+    sleep 3; nothing_saved "once it goes on"
+    still_in_order c; shown c on; clean_console c; nothing_left
 }
 leave_free() { # <MB>: on the small volume. A file takes the rest, and nothing is written for it
     rm -f "$volume/ballast"
