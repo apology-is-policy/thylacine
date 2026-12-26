@@ -23,6 +23,16 @@ needed the operator.
 
 ---
 
+## 2026-12-26 (corona, 01:14Z-01:17Z): the pool counts what is there (S29-543; not landed, the operator's to decide)
+
+Branch corona/pool-free, on 91d218036. Opus 5.6.
+
+`capacity_init` took the reserve from all RAM. What the boot has for good, 151 MiB of a 2 GiB guest, came out of the reserve then, and a program could take the machine's last free page with the pool 77 MiB short of its bound. The pool is now what is free right before the first Proc, less the same reserve; the call moved from right after `phys_init` to right before `proc_init`. The vDSO's page is made between the two and is exempt, so nothing asks a pool that is not sized yet. ARCHITECTURE 6.5 (ii) had the old formula as ratified on 2026-09-23. So this is a branch of its own and waits.
+
+Suite 3128 of 3128 (KVM on the Pi, one boot). Red by the pool's own test: the old formula, a count at `phys_init`, and 16 MiB left out. Not run: the scenario that found it (ls-halcyon-under-pressure, its pool leg) on a whole boot.
+
+**A witness that was there already.** The Loom fixture said that nothing shows a private ring giving its image back, since free pages could not be counted across CPUs. They can now, so I wrote the leg. Its fault was red by two older checks before the leg was reached: the exact count of references has shown it since 2a4e501c7. The leg is not kept; the text that called it open is corrected.
+
 ## 2026-12-26 (corona, 00:58Z-01:10Z): the merge boots, and a missing block is a reason to reclaim
 
 Branch corona/relief, on 7f1cae7b2. Opus 5.6.

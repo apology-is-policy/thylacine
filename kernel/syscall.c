@@ -12180,7 +12180,7 @@ int sys_spawn_full_argv_validate_req(const struct sys_spawn_args *req) {
     // "must be 0" reject is REPLACED by a range check. 0 still means inherit.
     // The authority decision (raise vs reduce) is NOT made here -- it needs the
     // caller's Proc, so it lives in proc_spawn_budget_resolve at the entry.
-    // B-1a': the hard maximum is the user pool -- RAM minus the TCB reserve
+    // B-1a': the hard maximum is the user pool -- free RAM minus the TCB reserve
     // (proc_page_budget_hard_max), no longer a constant.
     if (req->page_budget > proc_page_budget_hard_max()) return -1;
     // VIVARIUM V-1b: pheno_flags. Both this and page_budget were authored

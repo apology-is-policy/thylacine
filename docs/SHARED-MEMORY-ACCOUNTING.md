@@ -22,8 +22,9 @@ burrow_share_into charges every incoming VMA and teardown refunds that VMA.
 The underlying physical pages are not newly allocated for each mapping.
 
 The newer B-1a capacity policy already gives ordinary unconfined address spaces
-a budget derived from RAM. mm/phys.c capacity_init sets the user pool to RAM
-minus max(256 MiB,RAM/8), clamped so a small machine retains half its RAM.
+a budget derived from RAM. mm/phys.c capacity_init sets the user pool to what is
+free before the first Proc, minus max(256 MiB,RAM/8), clamped so a small machine
+retains half of that.
 alloc_user_pages charges backing once and free_pages returns a PG_USER block's
 charge on actual freeing. Sparse private heaps grow against that mechanism.
 

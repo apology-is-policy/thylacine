@@ -54,8 +54,8 @@ paddr_t phys_ram_end(void);
 // =============================================================================
 //
 // The memory bar: a program is never refused memory while free memory exists.
-// So the I-32 default budget is the whole machine but a reserve -- RAM minus
-// the TCB's working set (the Larder page cache, DMA, the slabs; NOT the Image
+// So the I-32 default budget is all that is free when the first Proc is made but
+// a reserve -- the TCB's working set (the Larder page cache, DMA, the slabs; NOT the Image
 // cache, which is pool memory) -- and that same figure is every Proc's hard
 // maximum. A per-Proc
 // budget alone cannot keep the bar's other half (the TCB keeps running under a
@@ -66,7 +66,7 @@ paddr_t phys_ram_end(void);
 // a page can leave (free_pages), so a page that lives is counted and a page
 // that is freed is not, whoever frees it and under whatever counter it was
 // held. A NON-exempt allocation is refused when it would take the pool past
-// RAM minus the reserve; an exempt one (the TCB) is counted but never refused,
+// its size; an exempt one (the TCB) is counted but never refused,
 // which is what the reserve is for. There is no OOM victim selection: a
 // refused allocation fails the syscall or the fault (proc_fault_terminate) of
 // the Proc that asked, never a bystander.
@@ -79,7 +79,11 @@ paddr_t phys_ram_end(void);
 // exists: the clone costs the pool only its node mirror (audit F5).
 //
 // The reserve is max(CAPACITY_RESERVE_MIN_PAGES, total / 8), clamped to half
-// the machine so a tiny guest still boots with a usable pool. 256 MiB is the
+// of what is free so a tiny guest still boots with a usable pool. The pool is
+// the rest of what is FREE there, not of all RAM: the kernel's image, the page
+// array and the initrd (118 MiB of a 2 GiB guest) never come back, and while the
+// pool was counted from all RAM, programs could take the last page there was with
+// the pool 77 MiB short of its bound. 256 MiB is the
 // TCB's measured ceiling with headroom: the Larder of a session with the system at both
 // ends caches at most 128 MiB (LARDER_PAGE_ENTRIES; any other's is user memory, and so are
 // the session's own buffers when a user attached it), the DMA envelope 64 MiB, the slabs,
@@ -104,8 +108,8 @@ paddr_t phys_ram_end(void);
 // (16 TiB), like page_count.
 #define CAPACITY_RESERVE_MIN_PAGES  65536u    // 256 MiB at 4 KiB
 
-void capacity_init(void);           // after phys_init, before the first Proc
-u32  capacity_pool_pages(void);     // RAM minus the reserve: the default budget and the hard max
+void capacity_init(void);           // right before the first Proc; until then only an exempt charge lands
+u32  capacity_pool_pages(void);     // free there, minus the reserve: the default budget and the hard max
 u32  capacity_pool_charged(void);   // user pages allocated and not yet freed, exempt included
 struct pressure;
 struct pressure *capacity_pressure(void);   // the pool's level; judged under the account tree's lock

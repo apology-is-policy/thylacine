@@ -411,10 +411,6 @@ void boot_main(void) {
     if (!phys_init()) {
         extinction("phys_init failed");
     }
-    // B-1a': size the user pool (RAM minus the TCB reserve) before the first
-    // Proc is seeded with it (proc_init's kproc, then every proc_alloc).
-    capacity_init();
-
     u64 total_pages    = phys_total_pages();
     u64 free_pages_now = phys_free_pages();
     u64 reserved       = phys_reserved_pages();
@@ -559,6 +555,10 @@ void boot_main(void) {
     account_init();
     retain_init();
     voucher_init();
+    // B-1a': size the user pool: what is free here, less the TCB's reserve. As late as it
+    // can be, since the first Proc is seeded with it (proc_init's kproc, then every
+    // proc_alloc). Until then only an exempt charge lands.
+    capacity_init();
     proc_init();
     thread_init();
     sched_init(0);                              // boot CPU's per-CPU sched state

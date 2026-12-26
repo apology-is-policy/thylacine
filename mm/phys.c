@@ -289,11 +289,13 @@ static struct pressure g_user_pool_pressure;
 
 void capacity_init(void) {
     if (g_user_pool_pages) extinction("capacity_init called twice");
-    u64 total   = phys_total_pages();
-    u64 reserve = total / 8;
+    // Not of all RAM: what the boot image and the kernel have by now never comes back, and a
+    // pool that promised it would let programs take the last free page and the reserve with it.
+    u64 free    = phys_free_pages();
+    u64 reserve = phys_total_pages() / 8;
     if (reserve < CAPACITY_RESERVE_MIN_PAGES) reserve = CAPACITY_RESERVE_MIN_PAGES;
-    if (reserve > total / 2)                  reserve = total / 2;   // a tiny guest keeps a pool
-    u64 pool = total - reserve;
+    if (reserve > free / 2)                   reserve = free / 2;    // a tiny guest keeps a pool
+    u64 pool = free - reserve;
     if (pool == 0)             extinction("capacity_init: no RAM left for a user pool");
     if (pool > 0xFFFFFFFFull)  pool = 0xFFFFFFFFull;                  // u32 pages: 16 TiB
     g_user_reserve_pages = (u32)reserve;

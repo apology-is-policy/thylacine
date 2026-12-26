@@ -724,7 +724,7 @@ void test_detach_four_gib_reservation_round_trips(void);
 void test_capacity_window_sized_reservation_releases_in_bounded_steps(void);
 void test_capacity_replace_window_releases_orphans(void);
 void test_capacity_pagemap_nodes_charged_and_reclaimed(void);
-void test_capacity_default_is_ram_minus_reserve(void);
+void test_capacity_default_is_free_ram_minus_reserve(void);
 void test_capacity_pool_refuses_users_keeps_tcb(void);
 void test_capacity_death_returns_charges_to_pool(void);
 void test_capacity_fork_clone_charges_pages_and_nodes(void);

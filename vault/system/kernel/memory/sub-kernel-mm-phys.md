@@ -54,8 +54,8 @@ table lists it as a trigger surface in its own right.
 - `alloc_user_pages(order, flags, exempt)` — the user pool's allocation
   (B-1a' round-1 close, 2026-09-23; "The user pool" below): charge the
   pool, `alloc_pages`, tag the head page `PG_USER`; NULL with nothing
-  changed on a refusal or OOM. `capacity_init()` sizes the pool once after
-  `phys_init`; `capacity_pool_pages()` / `capacity_reserve_pages()` /
+  changed on a refusal or OOM. `capacity_init()` sizes the pool once, right
+  before `proc_init`; `capacity_pool_pages()` / `capacity_reserve_pages()` /
   `capacity_pool_charged()` read it; `capacity_pool_park_for_test` /
   `_unpark_for_test` shrink it for a witness, and the runner releases whatever a
   test left parked after every test (`capacity_pool_unpark_all_for_test`),
@@ -313,11 +313,11 @@ is never refused memory while free memory exists and the TCB keeps running
 under a memory bomb, so the I-32 DEFAULT budget is the whole machine but a
 reserve, and a per-address-space budget alone cannot keep the second half:
 N spaces each within the default would together take the reserve. The pool
-is the machine-wide bound. `capacity_init` reads `phys_total_pages()` once,
-after `phys_init` and before the first Proc ([[sub-kernel-boot-sequence]]),
+is the machine-wide bound. `capacity_init` reads `phys_free_pages()` once,
+right before the first Proc ([[sub-kernel-boot-sequence]]),
 and fixes `reserve = max(CAPACITY_RESERVE_MIN_PAGES (65536 = 256 MiB),
-total / 8)` clamped to `total / 2` (a tiny guest keeps a pool) and `pool =
-total - reserve`, both u32 pages (clamped at 16 TiB); a second call, or a
+total / 8)` clamped to `free / 2` (a tiny guest keeps a pool) and `pool =
+free - reserve`, both u32 pages (clamped at 16 TiB); a second call, or a
 machine that leaves no pool, extincts; until it runs the pool reads 0 and
 refuses every non-exempt charge -- the fail-closed reading of "not sized
 yet". 256 MiB is the TCB's measured ceiling with headroom: the Larder
@@ -326,13 +326,18 @@ kernel stacks and the stack cache (512 KiB), and the kernel stack range's L3
 tables, which a burst of threads leaves behind at one per 64 stacks, so at most
 1/320 of the pool, until reboot; the direct map's tables are in the image and
 ask the reserve for nothing; the Image cache is NOT in it -- its
-pages are pool memory, reclaimed under pressure (below). The 2 GiB CI guest
-reads 65536 / 458752
-(`capacity.default_is_ram_minus_reserve` pins it and asserts the facts a
-wrong formula would break -- pool + reserve == total, a non-empty pool,
-the reserve between total/8 and total/2 and at least 256 MiB when the
-machine can spare it -- rather than the formula itself, the round-1
-audit's F7).
+pages are pool memory, reclaimed under pressure (below).
+
+**What is free, not what there is** (2026-12-26, S29-543). `total` was all RAM, so whatever
+the boot had taken for good came out of the reserve: 151 MiB in a 2 GiB guest, 118 of them
+the initrd. On a whole boot an order-0 allocation was refused with no page free anywhere
+while the pool stood at 439051 of its 458752 pages, and the program that lost was the console's
+renderer. The count is taken as late as it can be, after everything the kernel sets up before its
+first Proc; until then the pool reads 0. The 2 GiB CI guest has a reserve of 65536, and
+the pool follows the size of the image. `capacity.default_is_free_ram_minus_reserve` asserts facts a
+wrong formula would break, not the formula itself (the round-1 audit's F7): pool + reserve is less
+than what was free when the allocator came up, by less than 8 MiB, the pool is no smaller than the
+reserve, and the reserve is an eighth of RAM and 256 MiB at least where there is room.
 
 **The pool counts PHYSICAL user pages** (the round-1 close: the audit's F5,
 and the return path its F1 needed). Every page that exists because of an

@@ -10,7 +10,7 @@ validated-by: [spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-vma, lock-cow]
 design: ["docs/LINEAGE.md", "docs/ARCHITECTURE.md"]
 created: 2026-08-06
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 
 ## Shared retention design review
@@ -664,7 +664,7 @@ untouched). The `nodedupe` sabotage -- a clone per VMA again -- fails exactly
 counterexample cfgs are [[spec-cow]]'s.
 
 B-1a' (`kernel/test/test_capacity.c`, [[sub-kernel-pagemap]]):
-`capacity.default_is_ram_minus_reserve` (the reserve and pool formulas; the
+`capacity.default_is_free_ram_minus_reserve` (the reserve and pool formulas; the
 default budget and the hard maximum are the pool; a fresh Proc and its space
 carry it), `capacity.pool_refuses_users_keeps_tcb` (with the pool parked at K
 pages a user Proc far below its own budget is refused at exactly K, the TCB is

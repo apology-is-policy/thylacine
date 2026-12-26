@@ -37,12 +37,13 @@
 //   capacity.pagemap_nodes_charged_and_reclaimed
 //     a 1 GiB map's nodes are charged as touched (root + leaf, then a second
 //     leaf) and reclaimed as decommitted, root included.
-//   capacity.default_is_ram_minus_reserve
-//     pool + reserve == RAM, the pool is never empty, the reserve is between
-//     RAM/8 and RAM/2 and at least 256 MiB when RAM can spare it (facts a
+//   capacity.default_is_free_ram_minus_reserve
+//     pool + reserve is less than what was free when the allocator came up, by
+//     what the kernel took before the first Proc and by no more; the pool is
+//     never empty, the reserve at least 256 MiB when RAM can spare it (facts a
 //     wrong formula would break, none of them the formula itself); the CI
-//     guest's concrete figures pinned; the default budget and the hard max
-//     are the pool; a fresh Proc and its address space carry it.
+//     guest's reserve pinned; the default budget and the hard max are the
+//     pool; a fresh Proc and its address space carry it.
 //   capacity.pool_refuses_users_keeps_tcb
 //     with the pool parked to K pages, a user Proc far below its own budget
 //     is refused at exactly K -- pages, nodes and tables all counted; the
@@ -745,7 +746,9 @@ void test_capacity_pagemap_nodes_charged_and_reclaimed(void) {
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
 }
 
-void test_capacity_default_is_ram_minus_reserve(void) {
+#define CAPACITY_BOOT_PAGES 2048ull    // 8 MiB: more than the kernel takes before the first Proc
+
+void test_capacity_default_is_free_ram_minus_reserve(void) {
     u64 total   = phys_total_pages();
     u64 pool    = capacity_pool_pages();
     u64 reserve = capacity_reserve_pages();
@@ -754,19 +757,16 @@ void test_capacity_default_is_ram_minus_reserve(void) {
     // Facts a wrong formula would break -- none of them the formula itself
     // (the round-1 audit's F7: a test that recomputes the rule compares the
     // rule with itself).
-    TEST_EXPECT_EQ(pool + reserve, total, "pool + reserve is the machine");
-    TEST_ASSERT(pool > 0, "the pool is never empty");
-    TEST_ASSERT(reserve >= total / 8, "the reserve is at least an eighth of RAM");
-    TEST_ASSERT(reserve <= total / 2, "and at most half");
-    if (total >= 2ull * CAPACITY_RESERVE_MIN_PAGES)
-        TEST_ASSERT(reserve >= CAPACITY_RESERVE_MIN_PAGES, "at least 256 MiB when RAM can spare it");
-    else
-        TEST_EXPECT_EQ(reserve, total / 2, "half of a machine that cannot");
-    // The CI guest (2 GiB): the concrete figures, so a changed formula shows.
-    if (total == 524288ull) {
-        TEST_EXPECT_EQ(reserve, 65536ull, "2 GiB: the reserve is 256 MiB");
-        TEST_EXPECT_EQ(pool, 458752ull, "2 GiB: the pool is 1792 MiB");
+    const u64 first = total - phys_reserved_pages();      // free when the allocator came up
+    TEST_ASSERT(pool + reserve < first, "neither promises a page that the boot had taken");
+    TEST_ASSERT(pool + reserve + CAPACITY_BOOT_PAGES > first, "and nothing else is left out");
+    TEST_ASSERT(pool >= reserve, "the reserve is at most half of it");
+    if (first >= 2ull * CAPACITY_RESERVE_MIN_PAGES + CAPACITY_BOOT_PAGES) {
+        TEST_ASSERT(reserve >= CAPACITY_RESERVE_MIN_PAGES, "at least 256 MiB when there is room for it");
+        TEST_ASSERT(reserve >= total / 8 || pool - reserve <= 1, "and an eighth of RAM");
     }
+    // The CI guest (2 GiB): a concrete figure, so a changed formula shows.
+    if (total == 524288ull) TEST_EXPECT_EQ(reserve, 65536ull, "2 GiB: the reserve is 256 MiB");
     TEST_EXPECT_EQ(proc_default_page_budget(), capacity_pool_pages(), "the default budget is the pool");
     TEST_EXPECT_EQ(proc_page_budget_hard_max(), capacity_pool_pages(), "and so is the hard max");
 
