@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: ["docs/LANTERN-DESIGN.md", "docs/MANUAL-DESIGN.md", "docs/BEACON.md", "docs/HALCYON.md section 14.3", "docs/HALCYON.md section 14.7"]
 created: 2026-09-22
-updated: 2026-12-14
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -366,6 +366,9 @@ process, for the check and for the show.
 - A slide that becomes invalid while the deck is open shows its diagnostics
   **in place** rather than ending the presentation -- losing the deck on a stage
   is a far worse failure than a slide that reports what is wrong with it.
+- The help, the word of `--check` or a printed deck that could not be written, the
+  close of stdout included -> `lantern: write error`, exit 1. A reader that has
+  left is no error.
 - A write error or a read error on fd 0 restores the caret and exits; a read
   error is fatal because this `Error` set has no `Interrupted` and spinning on a
   would-block with no poll in hand would be worse than stopping.

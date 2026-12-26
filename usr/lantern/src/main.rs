@@ -35,7 +35,6 @@ use libthyla_rs::err::Error;
 use libthyla_rs::fs::File;
 use libthyla_rs::io::{self, Read};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
-use libthyla_rs::println;
 use libthyla_rs::process::{Command, Stdio};
 use libthyla_rs::time::{self, Duration};
 use libthyla_rs::T_CAP_CSPRNG_READ;
@@ -85,8 +84,9 @@ fn parse_args() -> Result<Args, i64> {
             } else if arg == "--no-footer" {
                 footer = false;
             } else if arg == "-h" || arg == "--help" {
-                io::out(USAGE.as_bytes());
-                return Err(0);
+                let mut out = io::OutSink::new();
+                out.put(USAGE.as_bytes());
+                return Err(out.finish("lantern", 0));
             } else if let Some(when) = arg.strip_prefix("--beacon=") {
                 match BeaconMode::parse_when(when) {
                     Some(m) => beacon = m,
@@ -604,11 +604,7 @@ fn cat(dir: &str, d: &Deck, tier: Tier, foot: bool) -> i64 {
         paint(&mut slide, tier, width, d, dir, at, foot);
         out.put(&slide);
     }
-    if out.failed() {
-        eprintln!("lantern: write error");
-        return 1;
-    }
-    0
+    out.sink.finish("lantern", 0)
 }
 
 #[no_mangle]
@@ -649,8 +645,9 @@ pub extern "C" fn rs_main() -> i64 {
     }
 
     if args.check {
-        println!("lantern: {} {}, all valid", d.slides.len(), slides);
-        return 0;
+        let mut out = io::OutSink::new();
+        out.put(format!("lantern: {} {}, all valid\n", d.slides.len(), slides).as_bytes());
+        return out.finish("lantern", 0);
     }
 
     let tier = resolve_tier(args.beacon);
