@@ -54,7 +54,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -315,7 +315,8 @@ detach.
 This module supplies the four kernel calls the policy is built from —
 `SYS_BURROW_RESERVE` at read-write, `SYS_BURROW_COMMIT`, `SYS_BURROW_DECOMMIT` and the range form of
 `SYS_BURROW_DETACH` — and exposes the heap's `footprint()`, `trim()`,
-`reservations()`, `lay_ballast()` and `ballast()`. Since 2026-12-26 the heap commits what it hands out, so at a
+`reservations()`, `lay_ballast()`, `ballast()` and `spare_vec()`, a list for what the program can do without, which is never
+had from the ballast (unsafe: the program's global allocator has to be `ThylaAlloc`). Since 2026-12-26 the heap commits what it hands out, so at a
 limit an allocation is refused and no store to it is. dlmalloc runs under a spinlock, so peer threads' small
 allocations serialize; a large block's reserve and detach run outside it, taking
 the lock only to count the block.

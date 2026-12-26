@@ -190,6 +190,45 @@ impl Cartoon {
     }
 }
 
+/// Held of a frame's list before it is painted: this many ops, or this many glyphs.
+pub const HELD_OPS: usize = 1024;
+pub const HELD_RUNS: usize = 4096;
+
+/// Where the author of a frame puts it: a list, and the pixels it is for. What is held of the list
+/// goes onto them as it comes, so a frame takes the same memory whatever is in it. Without pixels
+/// the whole list is the caller's.
+pub struct Canvas<'a> {
+    pub cart: &'a mut Cartoon,
+    onto: Option<(&'a mut [u32], usize)>,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn list(cart: &'a mut Cartoon) -> Canvas<'a> {
+        Canvas { cart, onto: None }
+    }
+
+    /// `px` is the frame's, rows of `w`.
+    pub fn onto(cart: &'a mut Cartoon, px: &'a mut [u32], w: usize) -> Canvas<'a> {
+        Canvas { cart, onto: Some((px, w)) }
+    }
+
+    /// Between two ops, wherever many can follow one another.
+    #[inline]
+    pub fn flow(&mut self, atlas: &AtlasStore) {
+        if self.cart.ops.len() >= HELD_OPS || self.cart.runs.len() >= HELD_RUNS {
+            self.paint(atlas);
+        }
+    }
+
+    /// What is held, painted and let go, its blobs too. The author ends the frame with it.
+    pub fn paint(&mut self, atlas: &AtlasStore) {
+        if let Some((px, w)) = self.onto.as_mut() {
+            execute(&*self.cart, atlas, &self.cart.blobs, &mut **px, *w, None);
+            self.cart.reset();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The atlas store: alpha pages + the glyph table.
 
@@ -373,14 +412,20 @@ impl Blob {
     /// neighbor: the author (halcyond's layout) scales a source raster to the reserved rect so the executor
     /// stays a 1:1 blitter (`Op::Image` paints native size -- lib header + the H-7/I-47 note). Bilinear is a
     /// later refinement. An empty or malformed request yields an empty blob (fail-safe, like every other
-    /// malformed reference here), and None is want of memory for the pixels.
-    pub fn resampled(src: &[u32], (w, h): (u32, u32), (dw, dh): (u32, u32), rows: Range<u32>) -> Option<Blob> {
+    /// malformed reference here), and None is want of memory for the pixels, which `list` is asked for: an
+    /// empty list with room for so many.
+    pub fn resampled(
+        src: &[u32],
+        (w, h): (u32, u32),
+        (dw, dh): (u32, u32),
+        rows: Range<u32>,
+        list: impl FnOnce(usize) -> Option<Vec<u32>>,
+    ) -> Option<Blob> {
         let (from, to) = (rows.start, rows.end.min(dh));
-        let mut argb = Vec::new();
         if dw == 0 || from >= to || w == 0 || h == 0 || (src.len() as u64) < w as u64 * h as u64 {
-            return Some(Blob { w: 0, h: 0, argb: Rc::new(argb) });
+            return Some(Blob { w: 0, h: 0, argb: Rc::new(Vec::new()) });
         }
-        argb.try_reserve_exact(dw as usize * (to - from) as usize).ok()?;
+        let mut argb = list(dw as usize * (to - from) as usize)?;
         for y in from..to {
             let sy = (y as u64 * h as u64 / dh as u64) as usize;
             let row = &src[sy * w as usize..][..w as usize];

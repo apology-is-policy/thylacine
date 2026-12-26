@@ -123,6 +123,8 @@ struct Table {
     ballast: Direct,
     /// How often a ballast has gone back to the system.
     spent: usize,
+    /// The block that dlmalloc is making room for is one its asker can do without.
+    spare: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -175,6 +177,7 @@ impl<B> Reservations<B> {
                 peak: 0,
                 ballast: NO_BALLAST,
                 spent: 0,
+                spare: false,
             }),
         }
     }
@@ -260,6 +263,9 @@ impl<B: Backend> Reservations<B> {
         let spent = t.spent;
         if self.backend.commit(va, len) {
             return true;
+        }
+        if t.spare {
+            return false;
         }
         let Some(ballast) = self.spend_ballast(t, spent) else {
             return false;
@@ -459,7 +465,7 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         if self.ballast() != 0 {
             return true;
         }
-        let va = self.direct_alloc(size, PAGE);
+        let va = self.direct_alloc(size, PAGE, false);
         if va.is_null() {
             return false;
         }
@@ -483,7 +489,21 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         self.small.lock().allocator().table.borrow().ballast.len
     }
 
-    fn direct_alloc(&self, size: usize, align: usize) -> *mut u8 {
+    /// As `GlobalAlloc::alloc`, for what the program can do without: null when the system
+    /// has no memory for it, and the ballast stays for what the program cannot.
+    pub fn alloc_spare(&self, layout: Layout) -> *mut u8 {
+        if is_direct(layout.size(), layout.align()) {
+            return self.direct_alloc(layout.size(), layout.align(), true);
+        }
+        let mut small = self.small.lock();
+        small.allocator().table.borrow_mut().spare = true;
+        // SAFETY: dlmalloc's own lock is held, and any size has an answer.
+        let p = unsafe { small.malloc(layout.size(), layout.align()) };
+        small.allocator().table.borrow_mut().spare = false;
+        p
+    }
+
+    fn direct_alloc(&self, size: usize, align: usize, spare: bool) -> *mut u8 {
         let len = match page_round(size) {
             Some(len) => len,
             None => return ptr::null_mut(),
@@ -499,7 +519,7 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
             if self.backend.commit(va, len) {
                 return va as *mut u8;
             }
-            if let Some(bytes) = self.spend_ballast(spent) {
+            if let Some(bytes) = if spare { None } else { self.spend_ballast(spent) } {
                 if self.backend.commit(va, len) {
                     return va as *mut u8;
                 }
@@ -542,7 +562,7 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
             self.small.lock().allocator().sub_direct(old_len - new_len);
             return p;
         }
-        let q = self.direct_alloc(new, align);
+        let q = self.direct_alloc(new, align, false);
         if !q.is_null() {
             ptr::copy_nonoverlapping(p, q, cmp::min(old, new));
             self.direct_free(p, old);
@@ -554,7 +574,7 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
 unsafe impl<B: Backend + Copy + Send + Sync> GlobalAlloc for Heap<B> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_direct(layout.size(), layout.align()) {
-            self.direct_alloc(layout.size(), layout.align())
+            self.direct_alloc(layout.size(), layout.align(), false)
         } else {
             self.small.lock().malloc(layout.size(), layout.align())
         }
@@ -563,7 +583,7 @@ unsafe impl<B: Backend + Copy + Send + Sync> GlobalAlloc for Heap<B> {
     // A direct block is a fresh reservation, and what a commit puts there is zero.
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if is_direct(layout.size(), layout.align()) {
-            self.direct_alloc(layout.size(), layout.align())
+            self.direct_alloc(layout.size(), layout.align(), false)
         } else {
             self.small.lock().calloc(layout.size(), layout.align())
         }

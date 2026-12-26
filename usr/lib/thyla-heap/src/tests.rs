@@ -782,6 +782,39 @@ fn the_ballast_is_spent_once_on_the_allocation_that_was_refused() {
 }
 
 #[test]
+fn what_can_be_done_without_spends_no_ballast() {
+    const BALLAST: usize = 2 * MIB;
+    for l in [Layout::from_size_align(10 * KIB, 8).unwrap(), Layout::from_size_align(300 * KIB, 8).unwrap()] {
+        let (m, h) = heap(RESERVATION_LEN);
+        m.limit.store((BALLAST + MIB) / PAGE, Ordering::SeqCst);
+        assert!(h.lay_ballast(BALLAST));
+        let mut held = Vec::new();
+        loop {
+            let p = h.alloc_spare(l);
+            if p.is_null() {
+                break;
+            }
+            unsafe { fill(p, l.size(), held.len()) };
+            held.push(p);
+        }
+        assert!(held.len() * l.size() > MIB * 7 / 10, "all but the ballast is there for it");
+        assert_eq!((h.ballast(), h.footprint()), (BALLAST, m.cost()), "{} bytes each", l.size());
+        // The same, for what the program cannot do without.
+        let p = unsafe { h.alloc(l) };
+        assert!(!p.is_null() && h.ballast() == 0, "the ballast is for this one");
+        unsafe { h.dealloc(p, l) };
+        for (k, &p) in held.iter().enumerate() {
+            unsafe {
+                check(p, l.size(), k);
+                h.dealloc(p, l);
+            }
+        }
+        m.assert_dead_untouched();
+        m.assert_uncommitted_untouched();
+    }
+}
+
+#[test]
 fn a_ballast_that_does_not_help_is_kept() {
     // A block from a carve of 64 KiB, and one of its own.
     for (ballast, size) in [(16 * KIB, 10 * KIB), (2 * MIB, 3 * MIB)] {

@@ -546,6 +546,8 @@ fn churn() -> bool {
 /// The limit of the programs below, and the ballast one of them lays.
 const LIMIT: u64 = 24 * MIB as u64;
 const BALLAST: usize = MIB;
+/// The least block that is mapped on its own.
+const DIRECT: usize = 256 * KIB;
 /// What the stack is committed for, and how deep the calls then go.
 const AHEAD: usize = 512 * KIB;
 const DEEP: usize = 400 * KIB;
@@ -660,6 +662,16 @@ fn refused() -> bool {
     if !heap::lay_ballast(BALLAST) || heap::ballast() != BALLAST {
         return fail("ballast-laid");
     }
+    // What can be done without has all the room but the ballast.
+    let left = room().unwrap_or(0) as usize;
+    let mut spares = Vec::with_capacity(left / DIRECT + 2);
+    // SAFETY: this program's global allocator is ThylaAlloc.
+    while let Some(b) = unsafe { heap::spare_vec::<u8>(DIRECT) } {
+        spares.push(b);
+    }
+    good &= at_least("spare-fill", (spares.len() * DIRECT) as u64, left as u64 / 10 * 8);
+    good &= fail_unless("spare-leaves-the-ballast", heap::ballast() as u64, BALLAST as u64);
+    drop(spares);
     let n = fill(&mut v, || heap::ballast() == 0);
     good &= fail_unless("ballast-spares-the-allocation", n, 0);
     good &= at_most("ballast-used", heap::ballast() as u64, 0);

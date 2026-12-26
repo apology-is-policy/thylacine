@@ -215,9 +215,7 @@ impl Clipboard {
             .iter()
             .position(Option::is_none)
             .ok_or(Failure::Busy)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(length)
-            .map_err(|_| Failure::NoMemory)?;
+        let data = crate::spare::vec(length).ok_or(Failure::NoMemory)?;
         if data.capacity() > MAX_TEXT {
             return Err(Failure::NoMemory);
         }
@@ -450,6 +448,13 @@ mod tests {
     fn get(c: &mut Clipboard, o: Owner, now: u64) -> Snapshot {
         let t = c.prepare_read(o, now).unwrap();
         c.admit_read(t, now).unwrap()
+    }
+    #[test]
+    fn a_text_that_there_is_no_memory_for_is_refused() {
+        let mut c = clipboard();
+        let refused = crate::short::without_spare(|| c.begin_admitted(owner(1), 3, 0));
+        assert_eq!(refused, Err(Failure::NoMemory));
+        assert_eq!(copy(&mut c, owner(1), b"then", 0), 1);
     }
     #[test]
     fn publication_is_atomic_and_pins_before_admission() {

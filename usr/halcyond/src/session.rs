@@ -1039,14 +1039,12 @@ impl SessionTile {
         }
         let mark = self.mark();
         let bands = self.bands();
-        self.tile
-            .render_selected(cart, sw, sh, gs, sheet, &mut self.scroll_up, mark, bands.as_ref());
         let Some(surf) = self.surf.as_mut() else {
             return Ok(());
         };
-        cartoon::execute(cart, &gs.packer.store, &cart.blobs, surf.pixels(), sw, None);
-        // A picture's rows were this frame's; the next has its own.
-        cart.blobs = cartoon::BlobStore::new();
+        let mut to = cartoon::Canvas::onto(cart, surf.pixels(), sw);
+        self.tile
+            .render_selected(&mut to, sw, sh, gs, sheet, &mut self.scroll_up, mark, bands.as_ref());
         let presented = surf.present(None);
         if presented.is_err() {
             // A dropped frame, never death (#31); re-render next pass.
@@ -1366,12 +1364,11 @@ fn place_residual(gs: &GlyphSource) -> u64 {
 }
 
 /// The pixels an image may have now. The panes keep it in what they have for images, `kept`, and it is
-/// not to take the room that the ballast is laid in. No `room`: there is no ballast.
+/// not to take the room that the ballast is laid in, which is not in `room`. No `room`: there is no ballast.
 fn place_limits(gs: &GlyphSource, kept: u64, room: Option<u64>) -> halcyond::inlineaccum::ImageLimits {
     use crate::paneplace::{MAX_CONNS, PLACE_MAX_PIXELS_HARD, PLACE_MIN_PIXELS};
     let conns = MAX_CONNS as u64;
     let share = place_residual(gs) / (8 * conns);
-    let room = room.map(|r| r.saturating_sub(ballast::ROOM));
     halcyond::inlineaccum::ImageLimits::of(share, kept, room, conns, PLACE_MIN_PIXELS, PLACE_MAX_PIXELS_HARD)
 }
 
@@ -2212,10 +2209,13 @@ pub fn run(home: Option<String>) -> i64 {
         say!("halcyond: no watch on the memory account");
     }
     // What the heap lives on when it is refused (SHARED-MEMORY-ACCOUNTING 21).
-    let laid = libthyla_rs::alloc::lay_ballast(ballast::BYTES);
-    let mut ballast = Ballast::new(laid, libthyla_rs::time::monotonic_ns());
+    let bytes = ballast::bytes_for(display.w, display.h);
+    let laid = libthyla_rs::alloc::lay_ballast(bytes);
+    let mut ballast = Ballast::new(bytes, laid, libthyla_rs::time::monotonic_ns());
     // Whether the memory no allocation asks for is had, and whether to ask for it.
     let (mut own, mut own_due) = (false, false);
+    // Whether much was freed in the last pass: a history, or a tile of the so many there were.
+    let (mut freed, mut tiles_were) = (false, 0usize);
     let mut dying: Vec<Dying> = Vec::new();
     // The session init child (H-4c: rio's `-i` idiom), spawned once after the
     // first present; reaped at the loop top; killed at logout.
@@ -2248,7 +2248,7 @@ pub fn run(home: Option<String>) -> i64 {
             there,
             libthyla_rs::time::monotonic_ns(),
             || ring.figures().room,
-            || libthyla_rs::alloc::lay_ballast(ballast::BYTES),
+            libthyla_rs::alloc::lay_ballast,
         );
         match turn {
             ballast::Turn::Same => {}
@@ -2276,8 +2276,13 @@ pub fn run(home: Option<String>) -> i64 {
                 t.tile.stop_growing(true);
             }
         }
+        // What the heap keeps free is paid for (SHARED-MEMORY-ACCOUNTING 21).
+        if core::mem::take(&mut freed) | (tiles.len() < tiles_were) && ring.has_left(Leaves::Most) {
+            let _ = libthyla_rs::alloc::trim();
+        }
+        tiles_were = tiles.len();
         if core::mem::take(&mut own_due) {
-            own = memory::have_own(STACK_AHEAD, ballast::ROOM);
+            own = memory::have_own(STACK_AHEAD, ballast.room());
             #[cfg(feature = "test-mode")]
             say!("halcyond: stack and program {}, {} KiB left", if own { "had" } else { "wait" }, ring.figures().room >> 10);
         }
@@ -2901,6 +2906,7 @@ pub fn run(home: Option<String>) -> i64 {
                         display.w = di.w;
                         display.h = di.h;
                         gs.set_display(di.w, di.h);
+                        ballast.bytes = ballast::bytes_for(di.w, di.h);
                     }
                     if di.scale != sheet.scale && !scale::is_valid_pct(di.scale) {
                         if scale_refused != Some(di.scale) {
@@ -3388,6 +3394,7 @@ pub fn run(home: Option<String>) -> i64 {
                                 Some(t) => {
                                     t.tile.forget_history();
                                     t.dirty = true;
+                                    freed = true;
                                     say!("halcyond: session tile leaf={} history forgotten", id);
                                 }
                                 None => say!(
@@ -3672,7 +3679,7 @@ pub fn run(home: Option<String>) -> i64 {
         if let Some(p) = places.as_mut() {
             let stored_cap = tiles.values().map(|t| t.tile.media.max_pixels())
                 .min().unwrap_or(0);
-            let room = (!ballast.used()).then(|| ring.figures().room);
+            let room = (!ballast.used()).then(|| ring.figures().room.saturating_sub(ballast.room()));
             p.set_budget(place_limits(&gs, stored_cap, room), place_residual(&gs));
             if let Err(error) = p.service() {
                 say!("halcyond: media readiness failed: {:?}; ending session", error);

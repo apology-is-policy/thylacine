@@ -17,7 +17,7 @@ hazards: []
 abis: []
 design: ["docs/KAUA-TERM.md"]
 created: 2026-09-05
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Sealed terminal binding (October 1)
 
@@ -202,8 +202,8 @@ spare one ([[sub-lib-vt]]) and takes nothing. What is left are small blocks that
 frame that the listening thread reads. For those `take` holds 128 KiB while it takes the rest and then gives them to the heap.
 
 `main` takes the room, reserves the input thread's stack and commits it (memory that is not lazy cannot be committed: S29-626), and calls `memory::have_own` for 64 KiB of its own stack, the
-variables and the program's own pages. If any part is refused, the terminal says that memory is short and starts all the
-same, on what it has; it ends if it is refused more.
+variables and the program's own pages. If any part is refused, the terminal says that memory is short, with its pid and in one
+write that asks for none (`say_short`), and starts all the same, on what it has; it ends if it is refused more.
 
 **A larger size is had first (S29-620).** The input thread hears of a new size. If the room is too small, it takes a larger one, and only
 then posts both and sets the winsize; the output thread moves in before it resizes. While there is no memory for it, the terminal and

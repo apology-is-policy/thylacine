@@ -50,6 +50,7 @@ use ptyhold::typed::{Offer, Typed, Wait};
 use ptyhold::{set_winsize, Master};
 use vt::Vt;
 
+use libthyla_rs::identity;
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::sync::Mutex;
 use libthyla_rs::time::{sleep, Duration};
@@ -451,6 +452,21 @@ fn write_env_beacon(tier: &str) -> bool {
     }
 }
 
+/// Which terminal began without all that it may need, in one write that asks for no memory.
+fn say_short(pid: u32) {
+    let mut line = [0u8; 96];
+    let mut n = 0;
+    let mut put = |b: u8| {
+        line[n] = b;
+        n += 1;
+    };
+    b"kaua-term: pid ".iter().for_each(|&b| put(b));
+    let digits = pid.checked_ilog10().unwrap_or(0);
+    (0..=digits).rev().for_each(|d| put(b'0' + (pid / 10u32.pow(d) % 10) as u8));
+    b": memory is short: this terminal ends if it is refused more\n".iter().for_each(|&b| put(b));
+    t_putstr(core::str::from_utf8(&line[..n]).unwrap_or(""));
+}
+
 fn run() -> i64 {
     // The whole argv contract is `cmdline` -- pure logic, host-tested against
     // the args halcyond actually builds (KT/HALCYON-THEME 3.1). This function
@@ -489,7 +505,7 @@ fn run() -> i64 {
         && unsafe { t_burrow_commit(stack as u64, PUMP_STACK) } == 0
         && memory::have_own(STACK_AHEAD, 0);
     if !own {
-        t_putstr("kaua-term: memory is short: this terminal ends if it is refused more\n");
+        say_short(identity::pid());
     }
     let (mut vt, mut prod) = terminal(c, r, palette, room);
 

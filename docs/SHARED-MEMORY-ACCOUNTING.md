@@ -1570,6 +1570,7 @@ laid again.
 
     alloc::lay_ballast(bytes) -> bool     // at the start, and again when there is room
     alloc::ballast() -> usize             // 0 when the heap has used it
+    alloc::spare_vec(n) -> Option<Vec<T>> // for what the program can do without: never from the ballast
 
 ### Halcyon
 
@@ -1581,7 +1582,8 @@ the next MiB of its stack and its variables, and reads each page of its code and
 them. A page that a running program maps is not taken back. The stack of its service thread is committed whole
 when the thread is made, as that of any `service_worker` is: 128 KiB, or no thread.
 
-The session lays in 2 MiB at the start and looks at the ballast once in each turn of its loop. When it is gone:
+The session lays in 2 MiB at the start, on a display of more than five and a half million pixels 3/8 byte for each, so that a first frame of all its
+tiles in the worst colours fits, and looks at the ballast once in each turn of its loop. When it is gone:
 
 1. The caches go, as for a warning (section 19).
 2. A new ballast is asked for, after 10 ms, 20 ms and so on up to every two seconds, and at once when the account's
@@ -1599,6 +1601,18 @@ once needed several MiB for each frame of its Normal mode (S29-623). A block is 
 in view is let go when its height has been counted, and of a picture the rows in view are copied, once, by a reservation that can
 be refused; the place then stays empty for that frame. Normal mode keeps a count of rows for each block and the two ends of a selection, and
 no list of rows. What a frame holds is thus what the view holds, and some tens of bytes for each block.
+
+Nor may it be large because the view is full of colours, which any program can do: a run of one colour can be a single cell. A
+laid line is two blocks of exactly its size, its runs and their glyphs, and one that leaves the view gives both back at once. The
+rows of the open block that a frame will show are worked out from what lies below it, so it is laid for them and not for some views more.
+The list of what to paint goes onto the frame's pixels each time a thousand entries have come, for they are nobody's before the frame is
+presented. The live screen is read where the grid has it. Measured with a colour in each cell of a terminal of 240x70: up to 12.8 MiB for one frame before, 1.1 MiB for the first one now, 0.2 for one after it and 1.0 with the view at the top of the history.
+
+What the heap keeps free is committed too, up to 2 MiB before it gives some back by itself. After a terminal has closed or a history was
+forgotten the session has it give back all it can, as with the caches only while the account has room for more.
+
+What can be done without is not worth the ballast. The rows of a picture, a picture on its way to a tile and a text on its way to
+the clipboard are asked for with `spare_vec`, which is refused as if there were none, and the ballast stays for the next frame.
 
 ### The host of a terminal
 

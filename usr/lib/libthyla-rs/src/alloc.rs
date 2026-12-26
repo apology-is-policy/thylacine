@@ -41,6 +41,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use alloc_crate::vec::Vec;
 use thyla_heap::{Backend, Heap};
 
 use crate::{
@@ -133,6 +134,21 @@ pub fn trim() -> bool {
 /// still. False when there is no room for one.
 pub fn lay_ballast(bytes: usize) -> bool {
     HEAP.lay_ballast(bytes)
+}
+
+/// An empty list with room for `n`, for what the program can do without: None when there is no
+/// memory for it, and the ballast stays for what the program cannot.
+///
+/// # Safety
+/// The program's `#[global_allocator]` is [`ThylaAlloc`]: the list gives its block back to it.
+pub unsafe fn spare_vec<T>(n: usize) -> Option<Vec<T>> {
+    let layout = Layout::array::<T>(n).ok()?;
+    if layout.size() == 0 {
+        return Some(Vec::new());
+    }
+    let p = HEAP.alloc_spare(layout);
+    // SAFETY: a block of the global allocator's, of a list's layout with room for `n`.
+    (!p.is_null()).then(|| unsafe { Vec::from_raw_parts(p.cast(), 0, n) })
 }
 
 /// The bytes of the ballast, 0 when there is none.

@@ -93,7 +93,7 @@ pub fn runs_on_row(t: &Transcript, fr: FlatRow) -> Vec<ObjRun> {
 pub fn obj_of(t: &Transcript, block: usize, obj: u16) -> Option<(&str, &str)> {
     let b = block_of(t, block)?;
     let o = b.objs.get((obj as usize).checked_sub(1)?)?;
-    Some((o.ty.as_str(), o.refv.as_str()))
+    Some((&*o.ty, &*o.refv))
 }
 
 /// Step the run selection: from (cursor row, selected run or none) to the
@@ -158,7 +158,7 @@ pub fn run_rect(
             continue;
         }
         for seg in line.segs.iter() {
-            if seg.obj != obj || seg.refs.is_empty() {
+            if seg.obj != obj || seg.is_empty() {
                 continue;
             }
             let (x0, y0, x1, y1) = (seg.x, line.y, seg.x_end, line.y + line.h);

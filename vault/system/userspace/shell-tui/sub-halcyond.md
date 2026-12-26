@@ -7,6 +7,7 @@ code:
   - tools/interactive/ls-halcyon-modes.exp
   - tools/interactive/ls-halcyon-hidden-storage.exp
   - tools/interactive/ls-halcyon-storage-output.exp
+  - usr/halcyond/src/spare.rs
   - usr/halcyond/src/hostbindings.rs
   - tools/test-host-bindings.py
   - tools/fixtures/interaction-protocol.rs
@@ -68,7 +69,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -302,7 +303,7 @@ probes, one of which gives michael the level imperium.
 ## A refusal the session lives through (2026-12-26, S29-518)
 
 What the session leaves itself keeps its own heap going against its own pixels, and not against what others in the account
-take. So it lays a ballast at the start (`ballast::BYTES`, 2 MiB; [[sub-thyla-heap]] spends it when the kernel refuses the heap)
+take. So it lays a ballast at the start (`ballast::bytes_for` the display: 3/8 byte a pixel, at least 2 MiB, S29-635; [[sub-thyla-heap]] spends it when the kernel refuses the heap)
 and looks at it once a pass, behind `evict_if_full`, where nothing is borrowed. `halcyond::ballast::Ballast` is the
 state, without a clock or a system call of its own:
 
@@ -1189,14 +1190,30 @@ selection as a `GRID_BLOCK`.
 **What a frame needs is a view's, not a block's (S29-623, S29-624, S29-625; SHARED-MEMORY-ACCOUNTING 21).** `Tile::render_selected`
 used to lay the open block out whole at each frame, 5,343 lines and several MiB of glyphs of one command, and a session at its
 account's limit ended by it. `layout_block_in` lays every line, for the height has to be exact, and keeps those that a `View` says: `Rows(top, end)`;
-`Last(px)`, a guess for a block whose height is not known before the end; `Likely(top, end)`, a guess from the last frame. A line's ink may leave its
+`Last(px)`, a guess for a block whose height is not known before the end; `Likely(top, end)`, a guess from the height of the last frame. The live tail is laid
+first, so what lies below the open block is known: near the end `Last` is exact, and further up `Likely` is as long as the block has not grown by more than a quarter
+of a view. A line's ink may leave its
 box, so lines within twice the largest type size of the view stay as well; rects are kept by their own extent. Under `Last` what was kept leaves as the flow goes
-on, looked for each time as much again has come. `LaidBlock.kept` says for which rows everything was kept, and `keeps(top, end)` is what a caller
+on: a line's two lists at once (`leave`), its place in the list of lines when half of them are empty, and rects and pictures each time as much again has come. `LaidBlock.kept` says for which rows everything was kept, and `keeps(top, end)` is what a caller
 asks: when a guess was wrong, `render_selected` lays the open block a second time with the view it knows by then. `row` names a source row whose place is reported
 wherever it is (`LaidBlock.row`: the cursor's row drags the view by it) and whose lines stay whole (its underline and the verb menu's place
 are the union of a run's pieces); of a `pre`, one unit in a selection and as long as a block, the place alone.
 `Shapes` gives each item's frame and role one after the other, with the next one to look at, so no table of them is made; a table's cells are measured again where they
 are aligned. The heights of frozen blocks are a layout that keeps nothing.
+
+**A frame full of colours is held in little (S29-629).** With a colour in each cell one frame took up to 4.1 MiB above what the session held for a terminal of 80x24, 9.0 for 160x50 and 12.8 for 240x70, and up to 6.1 MiB of it stayed. A `LaidLine` has one list of runs and
+one of glyphs, both copied out of the builder at their exact size when the line stays, so a line that does not stay costs no block; a `Seg` is 40 bytes and names its glyphs by
+place (`glyphs_of`, `x_of`, `cols`), and the ground of a run is its own to say (`LaidBlock::under`), not a rect beside it. `paint_block` and `paint_grid` paint onto a
+`cartoon::Canvas`, which puts a session's frame onto its pixels as it comes; `Canvas::list` keeps the whole list, for the console's renderer and the tests. `live_block` borrows
+the grid's cells and shares the text of each object (`Obj` is two `Rc<str>`, S29-631). The last frame's live tail goes before the next is laid.
+The same frames take 0.4, 0.7 and 1.1 MiB the first time, a page of the glyph atlas among it, 0.2 MiB at most from then on, and up to 1.0 MiB with the view at the top of the history (host test `a_frame_in_colour_is_held_in_little`, dlmalloc's block sizes).
+
+**What can be done without spends no ballast (S29-630).** `spare::vec` is asked for the rows of a picture in a frame, for both blocks of a picture on its way to a tile and for a text on its
+way to the clipboard; in the guest it is `libthyla_rs::alloc::spare_vec`.
+
+**What the heap keeps free is paid for (S29-633).** dlmalloc gives its free end back by itself only past 2 MiB, and since the heap commits that end is charged. So in the turn after a
+tile has gone or a history was forgotten the loop calls `alloc::trim()`, if the account has the room left that a window's pixels leave (`has_left(Leaves::Most)`): else what is
+free is what the session lives on.
 
 Normal mode addresses rows by place. `select::Rows` holds a count for each block, finds a row in the transcript (`get`) and walks from
 one to the next (`next_to`, `within`); a selection is its two ends (`tile::Bands`), and a frame asks for each line it shows whether it lies between them.

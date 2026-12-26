@@ -151,10 +151,12 @@ impl PlaceAccum {
                 // working budget (placesrv PLACE_MAX_PIXELS x MAX_CONNS) is real.
                 // An image can be done without, so a refusal is an answer and not the end of
                 // the renderer: here, and where the raster is made of it.
-                if self.buf.try_reserve_exact(h.total_len() - self.buf.len()).is_err() {
+                let Some(mut buf) = crate::spare::vec(h.total_len()) else {
                     return AccumStep::NoMemory;
-                }
-                self.buf.extend_from_slice(data);
+                };
+                buf.extend_from_slice(&self.buf);
+                buf.extend_from_slice(data);
+                self.buf = buf;
                 h
             }
         };
@@ -166,10 +168,9 @@ impl PlaceAccum {
                 return AccumStep::Reject;
             }
             // The payload is w*h*4 bytes -- a whole number of ARGB u32s.
-            let mut argb: Vec<u32> = Vec::new();
-            if argb.try_reserve_exact((h.total_len() - HEADER_LEN) / 4).is_err() {
+            let Some(mut argb) = crate::spare::vec::<u32>((h.total_len() - HEADER_LEN) / 4) else {
                 return AccumStep::NoMemory;
-            }
+            };
             argb.extend(
                 self.buf[HEADER_LEN..]
                     .chunks_exact(4)
@@ -430,6 +431,13 @@ mod tests {
         }
         let mut a = PlaceAccum::new(CAP);
         assert_eq!(expect_done(crate::short::after(2, || a.write(0, &m))).2, px, "control: it needs two");
+        // Neither is asked for as if the session could not go on without it.
+        let mut a = PlaceAccum::new(CAP);
+        assert!(matches!(crate::short::without_spare(|| a.write(0, &m)), AccumStep::NoMemory));
+        let mut a = PlaceAccum::new(CAP);
+        assert!(matches!(a.write(0, &m[..HEADER_LEN + 4]), AccumStep::More));
+        let last = crate::short::without_spare(|| a.write(HEADER_LEN as u64 + 4, &m[HEADER_LEN + 4..]));
+        assert!(matches!(last, AccumStep::NoMemory));
     }
 
     #[test]

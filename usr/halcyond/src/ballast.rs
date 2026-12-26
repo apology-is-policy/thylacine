@@ -2,11 +2,14 @@
 //! by itself, in the middle of whatever was refused; here, once in each turn of the loop, the
 //! session finds out, gives up what it can, and asks for another until there is one.
 
-/// The ballast: a frame's worth of the session's own allocations, many times over.
-pub const BYTES: usize = 2 << 20;
-/// It is asked for again when the account has room for it twice. With less, the caches that fill
-/// again would have it used at once.
-pub const ROOM: u64 = 2 * BYTES as u64;
+/// The least it is.
+pub const LEAST: usize = 2 << 20;
+
+/// The ballast for a display: what a frame of all its tiles takes when each cell has a colour of its
+/// own for the first time, and more. That is some 60 bytes a cell, and a cell is 210 pixels or more.
+pub fn bytes_for(w: u32, h: u32) -> usize {
+    (w as usize * h as usize / 8 * 3).max(LEAST)
+}
 /// The pause between the first two looks; each after it is twice as long as the last, up to
 /// `SLOW_PAUSE_NS`.
 pub const FIRST_PAUSE_NS: u64 = 10_000_000;
@@ -26,6 +29,8 @@ pub enum Turn {
 
 #[derive(Debug)]
 pub struct Ballast {
+    /// What is laid, the next time too.
+    pub bytes: usize,
     /// Some while there is none: the next look, and the pause after it.
     look: Option<(u64, u64)>,
     /// When the last one was laid.
@@ -33,15 +38,21 @@ pub struct Ballast {
 }
 
 impl Ballast {
-    /// `laid`: whether there was room for the first.
-    pub fn new(laid: bool, now: u64) -> Self {
-        Ballast { look: None, since: laid.then_some(now) }
+    /// `laid`: whether there was room for the first, of `bytes`.
+    pub fn new(bytes: usize, laid: bool, now: u64) -> Self {
+        Ballast { bytes, look: None, since: laid.then_some(now) }
+    }
+
+    /// It is asked for again when the account has room for it twice. With less, the caches that fill
+    /// again would have it used at once.
+    pub fn room(&self) -> u64 {
+        2 * self.bytes as u64
     }
 
     /// `there`: whether the heap has one, which can be again by itself: an allocation that one did not
     /// help leaves it, and another thread may have looked in between. `room` is what the account has
-    /// left, and `lay` asks for a new one.
-    pub fn turn(&mut self, there: bool, now: u64, room: impl FnOnce() -> u64, lay: impl FnOnce() -> bool) -> Turn {
+    /// left, and `lay` asks for a new one of so many bytes.
+    pub fn turn(&mut self, there: bool, now: u64, room: impl FnOnce() -> u64, lay: impl FnOnce(usize) -> bool) -> Turn {
         let Some((at, pause)) = self.look else {
             if there {
                 return Turn::Same;
@@ -54,7 +65,7 @@ impl Ballast {
         if !there && now < at {
             return Turn::Same;
         }
-        if there || (room() >= ROOM && lay()) {
+        if there || (room() >= self.room() && lay(self.bytes)) {
             self.look = None;
             self.since = Some(now);
             return Turn::Back;
@@ -91,6 +102,7 @@ mod tests {
     use super::*;
 
     const S: u64 = 1_000_000_000;
+    const ROOM: u64 = 2 * LEAST as u64;
 
     fn never() -> u64 {
         panic!("the account was asked")
@@ -98,69 +110,80 @@ mod tests {
 
     #[test]
     fn it_is_asked_for_again_with_longer_pauses_until_there_is_one() {
-        let mut b = Ballast::new(true, 0);
-        assert_eq!(b.turn(true, 60 * S, never, || panic!("laid")), Turn::Same);
+        let mut b = Ballast::new(LEAST, true, 0);
+        assert_eq!(b.turn(true, 60 * S, never, |_| panic!("laid")), Turn::Same);
         assert!(!b.used() && b.deadline(true, 60 * S).is_none());
         assert_eq!(b.deadline(false, 60 * S), Some(60 * S), "nobody sleeps over it");
-        assert_eq!(b.turn(false, 60 * S, never, || panic!("laid")), Turn::Used { tell: true });
+        assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
         assert!(b.used());
         // At once, and then at 10, 30, 70, .. ms and every two seconds.
         let mut now = 60 * S;
         let mut pauses = alloc::vec::Vec::new();
         for _ in 0..11 {
             assert_eq!(b.deadline(false, now), Some(now));
-            assert_eq!(b.turn(false, now, || ROOM - 1, || panic!("laid without room")), Turn::Same);
+            assert_eq!(b.turn(false, now, || ROOM - 1, |_| panic!("laid without room")), Turn::Same);
             let next = b.deadline(false, now).unwrap();
-            assert_eq!(b.turn(false, next - 1, never, || panic!("laid")), Turn::Same, "before its time");
+            assert_eq!(b.turn(false, next - 1, never, |_| panic!("laid")), Turn::Same, "before its time");
             pauses.push((next - now) / 1_000_000);
             now = next;
         }
         assert_eq!(pauses, [10, 20, 40, 80, 160, 320, 640, 1280, 2000, 2000, 2000]);
         // A refusal of the ballast itself is one more pause.
-        assert_eq!(b.turn(false, now, || ROOM, || false), Turn::Same);
+        assert_eq!(b.turn(false, now, || ROOM, |_| false), Turn::Same);
         assert!(b.used());
         b.eased(now + 1);
         assert_eq!(b.deadline(false, now), Some(now + 1), "news is looked at at once");
-        assert_eq!(b.turn(false, now + 1, || ROOM, || true), Turn::Back);
+        assert_eq!(b.turn(false, now + 1, || ROOM, |_| true), Turn::Back);
         assert!(!b.used() && b.deadline(true, now + 1).is_none());
-        assert_eq!(b.turn(true, now + 2, never, || panic!("laid")), Turn::Same);
+        assert_eq!(b.turn(true, now + 2, never, |_| panic!("laid")), Turn::Same);
     }
 
     #[test]
     fn the_user_is_told_once_of_a_shortage_that_comes_and_goes() {
-        let mut b = Ballast::new(true, 0);
-        assert_eq!(b.turn(false, AGAIN_NS - 1, never, || true), Turn::Used { tell: false }, "right after the start");
+        let mut b = Ballast::new(LEAST, true, 0);
+        assert_eq!(b.turn(false, AGAIN_NS - 1, never, |_| true), Turn::Used { tell: false }, "right after the start");
         let mut now = 100 * S;
-        assert_eq!(b.turn(false, now, || ROOM, || true), Turn::Back);
+        assert_eq!(b.turn(false, now, || ROOM, |_| true), Turn::Back);
         for _ in 0..5 {
             now += S;
-            assert_eq!(b.turn(false, now, never, || true), Turn::Used { tell: false });
-            assert_eq!(b.turn(false, now, || ROOM, || true), Turn::Back);
+            assert_eq!(b.turn(false, now, never, |_| true), Turn::Used { tell: false });
+            assert_eq!(b.turn(false, now, || ROOM, |_| true), Turn::Back);
         }
         now += AGAIN_NS;
-        assert_eq!(b.turn(false, now, never, || true), Turn::Used { tell: true });
+        assert_eq!(b.turn(false, now, never, |_| true), Turn::Used { tell: true });
     }
 
     #[test]
     fn a_session_that_begins_without_one_says_so() {
-        let mut b = Ballast::new(false, 0);
-        assert_eq!(b.turn(false, 1, never, || true), Turn::Used { tell: true });
-        assert_eq!(b.turn(false, 2, || ROOM, || true), Turn::Back);
+        let mut b = Ballast::new(LEAST, false, 0);
+        assert_eq!(b.turn(false, 1, never, |_| true), Turn::Used { tell: true });
+        assert_eq!(b.turn(false, 2, || ROOM, |_| true), Turn::Back);
     }
 
     #[test]
     fn one_that_is_there_again_by_itself_is_back() {
-        let mut b = Ballast::new(true, 0);
-        assert_eq!(b.turn(false, 60 * S, never, || panic!("laid")), Turn::Used { tell: true });
-        assert_eq!(b.turn(false, 60 * S, || 0, || panic!("laid")), Turn::Same);
+        let mut b = Ballast::new(LEAST, true, 0);
+        assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
+        assert_eq!(b.turn(false, 60 * S, || 0, |_| panic!("laid")), Turn::Same);
         assert_eq!(b.deadline(true, 60 * S + 1), Some(60 * S + 1), "nobody sleeps over that either");
-        assert_eq!(b.turn(true, 60 * S + 1, never, || panic!("a second one laid")), Turn::Back);
+        assert_eq!(b.turn(true, 60 * S + 1, never, |_| panic!("a second one laid")), Turn::Back);
         assert!(!b.used() && b.deadline(true, 60 * S + 1).is_none());
     }
 
     #[test]
+    fn a_large_display_has_a_larger_one() {
+        assert_eq!([bytes_for(1280, 800), bytes_for(2560, 1440)], [LEAST; 2]);
+        assert_eq!(bytes_for(3840, 2160), 3_110_400);
+        let mut b = Ballast::new(bytes_for(3840, 2160), true, 0);
+        assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
+        assert_eq!(b.turn(false, 60 * S, || 6_220_799, |_| panic!("laid without room")), Turn::Same);
+        let next = b.deadline(false, 60 * S).unwrap();
+        assert_eq!(b.turn(false, next, || 6_220_800, |n| n == 3_110_400), Turn::Back);
+    }
+
+    #[test]
     fn news_changes_nothing_while_there_is_one() {
-        let mut b = Ballast::new(true, 0);
+        let mut b = Ballast::new(LEAST, true, 0);
         b.eased(5);
         assert!(!b.used() && b.deadline(true, 5).is_none());
     }

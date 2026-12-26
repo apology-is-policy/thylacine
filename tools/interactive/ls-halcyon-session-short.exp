@@ -29,7 +29,7 @@ proc next {where secs} {
     global there
     set line ""
     lc_within $secs {
-        -re {EXTINCTION:|capacity-probe: (?:FAIL|image \d+ pixels of|under free)[^\r\n]*[\r\n]|kaua-term: memory is short[^\r\n]*[\r\n]|halcyond: (?:session logout|the ballast is|session tile leaf=\d+ disconnected)[^\r\n]*[\r\n]} {
+        -re {EXTINCTION:|capacity-probe: (?:FAIL|image \d+ pixels of|under free)[^\r\n]*[\r\n]|kaua-term: (?:pid \d+: )?memory is short[^\r\n]*[\r\n]|halcyond: (?:session logout|the ballast is|session tile leaf=\d+ disconnected)[^\r\n]*[\r\n]} {
             set line [string trim $expect_out(0,string)]
         }
         timeout { return "" }

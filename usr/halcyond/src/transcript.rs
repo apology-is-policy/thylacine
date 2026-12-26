@@ -27,9 +27,11 @@
 //     an open `em` must not restyle the next prompt); the SGR pen
 //     PERSISTS across blocks (terminal semantics).
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::collections::VecDeque;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -143,11 +145,12 @@ pub enum LineClass {
 }
 
 /// A presented object (BEACON.md 12.2 `obj`): `ty` is the type token,
-/// `refv` the canonical ref (`ref` is a keyword).
-#[derive(Default)]
+/// `refv` the canonical ref (`ref` is a keyword). A clone shares the text: the
+/// live tail has one of each object on the screen in every frame.
+#[derive(Clone, Default)]
 pub struct Obj {
-    pub ty: String,
-    pub refv: String,
+    pub ty: Rc<str>,
+    pub refv: Rc<str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -641,13 +644,12 @@ struct RowShape {
 /// grid's unused columns, not content. A typed or printed space carries its
 /// frame's serial and stays.
 fn trim_untagged_tail(cells: &mut Vec<vt::Cell>) {
-    while let Some(c) = cells.last() {
-        if c.span == 0 && (c.ch == ' ' || c.ch == '\0') {
-            cells.pop();
-        } else {
-            break;
-        }
-    }
+    cells.truncate(without_untagged_tail(cells).len());
+}
+
+fn without_untagged_tail(cells: &[vt::Cell]) -> &[vt::Cell] {
+    let blank = |c: &vt::Cell| c.span == 0 && (c.ch == ' ' || c.ch == '\0');
+    &cells[..cells.iter().rposition(|c| !blank(c)).map_or(0, |i| i + 1)]
 }
 
 fn row_shape(cells: &[vt::Cell], spans: &SpanMap) -> RowShape {
@@ -1354,17 +1356,13 @@ impl Transcript {
                 } else {
                     let ty = Self::arg(args, "type").unwrap_or("");
                     let refv = Self::arg(args, "ref").unwrap_or("");
-                    let mut sty = String::new();
-                    sty.push_str(ty);
-                    let mut srf = String::new();
-                    srf.push_str(refv);
-                    let bytes = OBJ_OVERHEAD + sty.len() + srf.len();
+                    let bytes = OBJ_OVERHEAD + ty.len() + refv.len();
                     self.open.cost += bytes;
                     // Symmetric with cells/tables/styles: charge stored_cost
                     // too, so eviction's `sub(dead.cost)` cannot drift the
                     // budget to zero (else max_cost never enforces).
                     self.stored_cost += bytes;
-                    self.open.objs.push(Obj { ty: sty, refv: srf });
+                    self.open.objs.push(Obj { ty: ty.into(), refv: refv.into() });
                     self.open.objs.len() as u16 // idx+1 encoding, <= u16::MAX
                 };
                 self.obj_push(idx);
@@ -2665,14 +2663,16 @@ impl Transcript {
         spans: &SpanMap,
         top_continues: bool,
     ) -> (Block, Vec<(usize, usize, usize)>) {
-        struct Pending {
-            raw: Vec<vt::Cell>,
+        struct Pending<'a> {
+            raw: Cow<'a, [vt::Cell]>,
             cells: Vec<TCell>,
             src: Option<u64>,
         }
         // Pass 1: the logical lines -- soft-wrapped grid rows joined -- each
         // with its raw cells and its source zone (the first tagged cell's
-        // block). `prov` provisionally maps a grid row to its LINE index and
+        // block). The rows of one lie beside each other in the grid, so its
+        // cells are the grid's own. `prov` provisionally maps a grid row to
+        // its LINE index and
         // start column; it is patched to the (ITEM, ROW) address once the
         // lines are placed (a pre line or a table row joins an item an
         // earlier line started, so the item alone would name the FIRST row
@@ -2683,63 +2683,49 @@ impl Transcript {
         // document; a zone with none, or a cell no frame ever tagged (a plain
         // tile), is raw terminal content. One late annotation classes every
         // line of its zone alike.
-        let mut lines: Vec<Pending> = Vec::new();
+        let mut lines: Vec<Pending<'_>> = Vec::with_capacity(rows);
         let mut prov: Vec<(usize, usize, usize)> = Vec::with_capacity(rows);
-        let mut cur_raw: Vec<vt::Cell> = Vec::new();
-        let mut cur_src: Option<u64> = None;
         let mut zone_tagged: BTreeMap<u64, bool> = BTreeMap::new();
-        fn note(
-            c: &vt::Cell,
-            spans: &SpanMap,
-            cur_src: &mut Option<u64>,
-            zone_tagged: &mut BTreeMap<u64, bool>,
-            cur_raw: &mut Vec<vt::Cell>,
-        ) {
-            if let Some(tag) = spans.get(c.span) {
-                if cur_src.is_none() {
-                    *cur_src = Some(tag.block);
-                }
-                let e = zone_tagged.entry(tag.block).or_insert(false);
-                *e |= tag.obj != 0 || tag.em != 0 || tag.hdr != 0;
-            }
-            cur_raw.push(*c);
-        }
         // A line straddling the scrollback edge: its head scrolled off as a
         // soft-wrapped fragment (held in `scroll_pending`, not yet a line)
         // while its tail is still row 0. While the producer says row 0
         // continues that fragment, the head seeds the first live line, so
         // the line renders whole instead of as a tail beginning mid-word;
         // `prov` then places row 0 after the head's cells.
-        if top_continues {
-            for c in self.scroll_pending.iter() {
-                note(c, spans, &mut cur_src, &mut zone_tagged, &mut cur_raw);
+        let mut head: &[vt::Cell] = if top_continues { &self.scroll_pending } else { &[] };
+        let mut line_of = |head: &[vt::Cell], from: usize, to: usize| {
+            let at = |r: usize| (r * cols).min(grid_cells.len());
+            let grid = &grid_cells[at(from)..at(to)];
+            let mut src = None;
+            for tag in head.iter().chain(grid).filter_map(|c| spans.get(c.span)) {
+                src = src.or(Some(tag.block));
+                let e = zone_tagged.entry(tag.block).or_insert(false);
+                *e |= tag.obj != 0 || tag.em != 0 || tag.hdr != 0;
             }
-        }
+            // The grid's never-written tail is no part of the line.
+            let raw = if head.is_empty() {
+                Cow::Borrowed(without_untagged_tail(grid))
+            } else {
+                let mut joined = [head, grid].concat();
+                trim_untagged_tail(&mut joined);
+                Cow::Owned(joined)
+            };
+            Pending { raw, cells: Vec::new(), src }
+        };
+        let mut from = 0;
         for r in 0..rows {
-            prov.push((lines.len(), usize::MAX, cur_raw.len()));
-            let base = r * cols;
-            let row = grid_cells.get(base..base + cols).unwrap_or(&[]);
-            for c in row {
-                note(c, spans, &mut cur_src, &mut zone_tagged, &mut cur_raw);
-            }
+            prov.push((lines.len(), usize::MAX, head.len() + (r - from) * cols));
             // A row that did NOT autowrap ends the logical line.
             if !wrapped.get(r).copied().unwrap_or(false) {
-                lines.push(Pending {
-                    raw: core::mem::take(&mut cur_raw),
-                    cells: Vec::new(),
-                    src: cur_src.take(),
-                });
+                lines.push(line_of(head, from, r + 1));
+                (head, from) = (&[], r + 1);
             }
         }
         // A trailing soft-wrapped row (the grid ends mid-logical-line) still lays.
-        if !cur_raw.is_empty() {
-            lines.push(Pending {
-                raw: cur_raw,
-                cells: Vec::new(),
-                src: cur_src.take(),
-            });
+        if from < rows || !head.is_empty() {
+            lines.push(line_of(head, from, rows));
         }
-        // Intern each line's cells (the grid's never-written tail trimmed)
+        // Intern each line's cells
         // into the transient block's own tables: the obj COPIED from its
         // source block (frozen or open), deduped through remap -- an evicted
         // source or a full table yields 0 (a run that lost its object, never
@@ -2749,7 +2735,7 @@ impl Transcript {
         let mut objs: Vec<Obj> = Vec::new();
         let mut remap: BTreeMap<(u64, u16), u16> = BTreeMap::new();
         for l in lines.iter_mut() {
-            trim_untagged_tail(&mut l.raw);
+            l.cells.reserve_exact(l.raw.len());
             for c in l.raw.iter() {
                 let tag = spans.get(c.span).unwrap_or_default();
                 let obj = if tag.obj == 0 {
@@ -2757,14 +2743,11 @@ impl Transcript {
                 } else if let Some(&idx) = remap.get(&(tag.block, tag.obj)) {
                     idx
                 } else {
-                    let src = self
-                        .source_obj(tag.block, tag.obj)
-                        .map(|o| (o.ty.clone(), o.refv.clone()));
-                    let idx = match src {
+                    let idx = match self.source_obj(tag.block, tag.obj) {
                         None => 0,
                         Some(_) if objs.len() >= MAX_OBJS_PER_BLOCK => 0,
-                        Some((ty, refv)) => {
-                            objs.push(Obj { ty, refv });
+                        Some(o) => {
+                            objs.push(o.clone());
                             objs.len() as u16
                         }
                     };
@@ -2865,17 +2848,14 @@ impl Transcript {
         if let Some(&idx) = remap.get(&(tag.block, tag.obj)) {
             return idx;
         }
-        let src = self
-            .source_obj(tag.block, tag.obj)
-            .map(|o| (o.ty.clone(), o.refv.clone()));
-        let idx = match src {
+        let idx = match self.source_obj(tag.block, tag.obj).cloned() {
             None => 0,
             Some(_) if self.open.objs.len() >= MAX_OBJS_PER_BLOCK => 0,
-            Some((ty, refv)) => {
-                let bytes = OBJ_OVERHEAD + ty.len() + refv.len();
+            Some(o) => {
+                let bytes = OBJ_OVERHEAD + o.ty.len() + o.refv.len();
                 self.open.cost += bytes;
                 self.stored_cost += bytes;
-                self.open.objs.push(Obj { ty, refv });
+                self.open.objs.push(o);
                 self.open.objs.len() as u16
             }
         };
@@ -3000,13 +2980,13 @@ impl Transcript {
                     .iter()
                     .flat_map(|h| h.objs.iter().map(|(_, o)| o)),
             )
-            .map(|o| (o.ty.as_str(), o.refv.as_str()))
+            .map(|o| (&*o.ty, &*o.refv))
     }
 
     /// The (type, resolved ref) of obj `obj` (idx+1) in block `id`.
     pub fn obj_in_block(&self, id: u64, obj: u16) -> Option<(&str, &str)> {
         let o = self.source_obj(id, obj)?;
-        Some((o.ty.as_str(), o.refv.as_str()))
+        Some((&*o.ty, &*o.refv))
     }
 
     /// Re-budget a live transcript (a session shares one scrollback budget
@@ -3457,8 +3437,7 @@ mod tests {
         let st = out.styles[tb.rows[1][0][0].style as usize];
         assert!(st.obj > 0, "name cell is an obj span");
         let o = &out.objs[(st.obj - 1) as usize];
-        assert_eq!(o.ty, "path");
-        assert_eq!(o.refv, "/version");
+        assert_eq!((&*o.ty, &*o.refv), ("path", "/version"));
         // The padding between cells never became content.
         for r in tb.rows.iter() {
             for c in r.iter() {
@@ -3538,7 +3517,7 @@ mod tests {
         let st = b.styles[lines[0].cells[4].style as usize]; // the 'b' of "bin"
         assert_ne!(st.obj, 0, "the obj run's cell carries an obj index");
         let obj = &b.objs[(st.obj - 1) as usize];
-        assert_eq!((obj.ty.as_str(), obj.refv.as_str()), ("path", "/bin"));
+        assert_eq!((&*obj.ty, &*obj.refv), ("path", "/bin"));
     }
 
     #[test]
@@ -5695,7 +5674,7 @@ mod tests {
         assert_eq!(l.class, LineClass::Doc);
         let obj = o.styles[l.cells[0].style as usize].obj;
         assert_ne!(obj, 0, "its object came along");
-        assert_eq!(o.objs[obj as usize - 1].refv, "/lib/aurora");
+        assert_eq!(&*o.objs[obj as usize - 1].refv, "/lib/aurora");
     }
 
     #[test]
@@ -6426,7 +6405,7 @@ mod tests {
         c.row("d", d_obj);
         c.frame(&|b| wire::open(b, Op::Obj, &[("type", "path"), ("ref", "/c")]));
         let refs = |t: &Transcript| -> Vec<String> {
-            t.open_block().objs.iter().map(|o| o.refv.clone()).collect()
+            t.open_block().objs.iter().map(|o| String::from(&*o.refv)).collect()
         };
         assert_eq!(refs(&c.t), ["/a", "/b", "/d", "/c"], "premise");
         // /d's frames age out of the ring (later frames take their slots).
@@ -6516,7 +6495,7 @@ mod tests {
     #[test]
     fn a_forget_keeps_the_objects_the_pending_line_and_the_row_being_written_use() {
         let refs = |t: &Transcript| -> Vec<String> {
-            t.open_block().objs.iter().map(|o| o.refv.clone()).collect()
+            t.open_block().objs.iter().map(|o| String::from(&*o.refv)).collect()
         };
         let mut t = Transcript::new(daylight());
         t.feed(&frames(&[

@@ -2887,6 +2887,7 @@ void test_long_loops_small_burrows(void);
 void test_long_loops_map_file_over(void);
 void test_fork_copy_who_waits(void);
 void test_fork_copy_a_commit_that_has_paid(void);
+void test_fork_copy_a_commit_in_the_middle(void);
 void test_fork_copy_who_does_not_wait(void);
 void test_fork_copy_stores_in_order(void);
 void test_fork_copy_failed_at_each_piece(void);

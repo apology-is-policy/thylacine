@@ -7,6 +7,8 @@
 //                                   fault: asleep to the copy's end, and none of it in the child
 //   fork_copy.a_commit_that_has_paid   a commit that a copy overtakes while it pays waits too, and
 //                                   counts its range again
+//   fork_copy.a_commit_in_the_middle   one that comes while a copy goes on asks for no page before it
+//                                   has ended
 //   fork_copy.who_does_not_wait     a store that still has its leaf, a look, and a touch of a
 //                                   copied page by who may not sleep, which is refused
 //   fork_copy.stores_in_order       the child has a sibling's stores up to one of them
@@ -84,6 +86,7 @@ static struct {
     u64            other;                   // what `first` made
     hidx_t         fd;
     u32            gaps;
+    void (*gap)(struct AddrSpace *as);      // at each pause of the fork, or NULL for fc_gap
     bool (*meanwhile)(struct Proc *p);      // by the fork's thread while the sibling waits, or NULL
     bool           given;                   // the sibling's note is given to it before its tail
     volatile bool  done, ok;
@@ -163,7 +166,7 @@ static const char *fc_fork(struct Proc *p) {
     g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
     if (!g_fc.peer) return "fixture: a second thread";
     const u32 maps = fc_mappings(p->as);
-    addrspace_copy_hook_for_test(fc_gap);
+    addrspace_copy_hook_for_test(g_fc.gap ? g_fc.gap : fc_gap);
     struct AddrSpace *kid = addrspace_clone(p->as, true);
     addrspace_copy_hook_for_test(NULL);
     if (g_fc.gaps == 0) ready(g_fc.peer);                       // it has to end
@@ -543,6 +546,42 @@ void test_fork_copy_a_commit_that_has_paid(void) {
     static const struct fc_case c = { "a commit that has paid", NULL, fc_commit_all, FC_PAGES };
     const u32 pool = capacity_pool_charged();
     const char *err = fc_run(&c, fc_paid);
+    TEST_ASSERT(err == NULL, err);
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "nothing is left of it");
+}
+
+// A commit of a page that nobody has touched, and there is none to be had until the first pause of
+// the copy is over: who counts and pays before the copy has ended is refused.
+static bool fc_a_fresh_page(struct Proc *p) {
+    const s64 va = sys_burrow_attach_lazy_for_proc(p, PAGE_SIZE);
+    g_fc.other = (u64)va;
+    return va > 0;
+}
+static bool fc_commit_fresh(struct Proc *p) {
+    return sys_burrow_commit_for_proc(p, g_fc.other, PAGE_SIZE) == 0 && mmu_user_pte_admits(p->as, g_fc.other, true, false);
+}
+static u32 fc_finds_none(u32 want) { (void)want; return 0; }
+static void fc_gap_without_a_page(struct AddrSpace *as) {
+    const u32 parked = g_fc.gaps == 0 ? capacity_pool_pages() - capacity_pool_charged() : 0u;
+    if (parked) {
+        capacity_reclaim_only_for_test(fc_finds_none);
+        capacity_pool_park_for_test(parked);
+    }
+    fc_gap(as);
+    if (parked) {
+        capacity_pool_unpark_for_test(parked);
+        capacity_reclaim_restore_for_test();
+    }
+}
+static const char *fc_waits_without_a_page(struct Proc *p) {
+    p->principal_id = 1000;                                     // the system's own is refused by no pool
+    g_fc.gap = fc_gap_without_a_page;
+    return fc_waits(p);
+}
+void test_fork_copy_a_commit_in_the_middle(void) {
+    static const struct fc_case c = { "a commit in the middle", fc_a_fresh_page, fc_commit_fresh, FC_PAGES };
+    const u32 pool = capacity_pool_charged();
+    const char *err = fc_run(&c, fc_waits_without_a_page);
     TEST_ASSERT(err == NULL, err);
     TEST_EXPECT_EQ(capacity_pool_charged(), pool, "nothing is left of it");
 }

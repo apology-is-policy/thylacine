@@ -25,81 +25,98 @@ source [file join [file dirname [info script]] under-limit.tcl]
 set repo $lc_repo
 set qmp [lc_qmp_sock]
 
-# Whether the session has a ballast, by what it said last; and how many terminals began without all their memory,
-# which end if they are refused more. Any other terminal has had all it will ever need, so none ends at the limit.
+# Whether the session has a ballast, by what it said last; the program of each terminal's pane; and the programs that
+# began without all their memory, which end if they are refused more. Any other terminal has had all it will ever
+# need, so none of those ends at the limit.
 set there 1
-set short 0
+array set program {}
+array set short {}
 proc heard {where line} {
-    global there short
+    global there program short
     switch -glob -- $line {
         "halcyond: the ballast is used*" { set there 0 }
         "halcyond: the ballast is back*" { set there 1 }
-        "kaua-term: memory is short: this terminal ends*" { incr short; lc_step "$where: $line" }
-        "halcyond: session tile leaf=* disconnected*" {
-            if {!$short} { lc_fail "$where: a terminal that had its memory has ended, $line" }
-            incr short -1
+        "halcyond: session tile leaf=* spawned pid=*" {
+            regexp {leaf=(\d+) spawned pid=(\d+)} $line -> leaf pid
+            set program($leaf) $pid
+        }
+        "kaua-term: pid *: memory is short: this terminal ends*" {
+            regexp {pid (\d+):} $line -> pid
+            set short($pid) 1
             lc_step "$where: $line"
         }
-    }
-}
-
-# Until the session says `want`. One pattern for all that may come before it, for the first of several that matches
-# anywhere eats the lines before it.
-proc says {where secs want} {
-    set line ""
-    while {![string match $want $line]} {
-        lc_within $secs {
-            -re {EXTINCTION:|capacity-probe: under ended[^\r\n]*[\r\n]|(?:halcyond|kaua-term): [^\r\n]*[\r\n]} {
-                set line [string trim $expect_out(0,string)]
-                if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
-                if {[string match "capacity-probe:*" $line]} { lc_fail "$where: the session is gone, $line" }
-                if {[string match "halcyond: session logout*" $line]} { lc_fail "$where: $line" }
-                heard $where $line
+        "halcyond: session tile leaf=* disconnected*" {
+            regexp {leaf=(\d+)} $line -> leaf
+            if {![info exists program($leaf)] || ![info exists short($program($leaf))]} {
+                lc_fail "$where: a terminal that had its memory has ended, $line"
             }
-            timeout { lc_fail "$where: not said within $secs s: $want" }
-            eof { lc_fail "EOF: $where" }
+            lc_step "$where: $line"
         }
+        "halcyond: session logout*" - "capacity-probe: under ended*" { lc_fail "$where: the session is gone, $line" }
+        "capacity-probe: FAIL*" { lc_fail "$where: $line" }
     }
-    return $line
 }
 
-# A terminal of its own that prints, and prints on.
-proc printing {what} {
-    key "meta_l+n"
-    set tile [terminal $what]
-    lc_within 2 {
-        -re {kaua-term: memory is short[^\r\n]*[\r\n]} { lc_fail "$what: there is memory, and [string trim $expect_out(0,string)]" }
-        timeout {}
-        eof { lc_fail "EOF: $what" }
-    }
-    typed "/bin/capacity-probe talk 600\n"
-    after 3000
-    return $tile
-}
-
-# One line that tells how the session does, "" when none comes within a second.
-proc told {where} {
+# The next line that a program says, "" when none comes in `secs`. Every wait below reads by this one, for a line that
+# another pattern eats is heard by nobody.
+proc next {where secs} {
     set line ""
-    lc_within 1 {
-        -re {EXTINCTION:|capacity-probe: under ended[^\r\n]*[\r\n]|kaua-term: memory is short: this terminal ends[^\r\n]*[\r\n]|halcyond: (?:session logout|the ballast is|session tile leaf=\d+ disconnected)[^\r\n]*[\r\n]} {
-            set line [string trim $expect_out(0,string)]
-        }
+    lc_within $secs {
+        -re {EXTINCTION:|(?:halcyond|kaua-term|capacity-probe): [^\r\n]*[\r\n]} { set line [string trim $expect_out(0,string)] }
         timeout {}
         eof { lc_fail "EOF: $where" }
     }
     if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
-    if {[string match "capacity-probe:*" $line] || [string match "halcyond: session logout*" $line]} {
-        lc_fail "$where: the session is gone, $line"
-    }
     heard $where $line
     return $line
+}
+
+# Until a program says `want`, for `secs` seconds in all; none may say one of `never` before it.
+proc says {where secs want {never {}}} {
+    set end [expr {[clock milliseconds] + 1000 * $secs}]
+    while {[clock milliseconds] < $end} {
+        set line [next $where 1]
+        if {[string match $want $line]} { return $line }
+        foreach bad $never { if {[string match $bad $line]} { lc_fail "$where: $line" } }
+    }
+    lc_fail "$where: not said within $secs s: $want"
+}
+
+# As under-limit.tcl has them, read by `next`.
+proc room {n} {
+    lc_raw_send "room $n\r" "the limit: room $n"
+    set line [says "room $n" 20 "capacity-probe: under room $n: * KiB taken*"]
+    lc_step $line
+}
+proc terminal {what} {
+    set line [says $what 40 "halcyond: session tile leaf=* spawned pid=*" {"halcyond: session tile leaf=* refused*"}]
+    regexp {leaf=(\d+)} $line -> leaf
+    return $leaf
+}
+
+# The session stands for `secs` seconds.
+proc stands {where secs} {
+    set end [expr {[clock milliseconds] + 1000 * $secs}]
+    while {[clock milliseconds] < $end} { next $where 1 }
+}
+
+# A terminal of its own that prints, and prints on.
+proc printing {what} {
+    global program short
+    key "meta_l+n"
+    set tile [terminal $what]
+    stands $what 2
+    if {[info exists short($program($tile))]} { lc_fail "$what: there is memory, and the terminal began without it" }
+    typed "/bin/capacity-probe talk 600\n"
+    after 3000
+    return $tile
 }
 
 # What comes of a limit within five seconds: the ballast is `used`, a terminal has `ended`, or `nothing`.
 proc came {where} {
     set end [expr {[clock milliseconds] + 5000}]
     while {[clock milliseconds] < $end} {
-        set line [told $where]
+        set line [next $where 1]
         switch -glob -- $line {
             "halcyond: the ballast is used*" { lc_step "$where: $line"; return used }
             "halcyond: session tile leaf=* disconnected*" { return ended }
@@ -122,32 +139,15 @@ proc used {where} {
     lc_fail "$where: nothing of the session's heap was refused, so this shows nothing"
 }
 
-# The session stands for `secs` seconds.
-proc stands {where secs} {
-    set end [expr {[clock milliseconds] + 1000 * $secs}]
-    while {[clock milliseconds] < $end} { told $where }
-}
-
 # The limit goes, and there is a ballast within ten seconds, if there is none yet.
 proc free {where} {
     global there
-    set gone 0
-    lc_raw_send "room all\r" "$where: room all"
-    while {!$gone || !$there} {
-        lc_within 10 {
-            -re {EXTINCTION:|capacity-probe: (?:under ended|under room all|FAIL)[^\r\n]*[\r\n]|halcyond: (?:session logout|the ballast is)[^\r\n]*[\r\n]} {
-                set line [string trim $expect_out(0,string)]
-                if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
-                if {[string match "capacity-probe: under room all*" $line]} {
-                    lc_step "$where: $line, the ballast is [expr {$there ? {there already} : {not there yet}}]"
-                    set gone 1
-                } elseif {[string match "halcyond: the ballast is*" $line]} {
-                    heard $where $line
-                } else { lc_fail "$where: $line" }
-            }
-            timeout { lc_fail "$where: [expr {$gone ? {no ballast} : {the limit was not taken away}}] within 10 s" }
-            eof { lc_fail "EOF: $where" }
-        }
+    room all
+    lc_step "$where: the ballast is [expr {$there ? {there already} : {not there yet}}]"
+    set end [expr {[clock milliseconds] + 10000}]
+    while {!$there} {
+        if {[clock milliseconds] >= $end} { lc_fail "$where: no ballast within 10 s" }
+        next $where 1
     }
 }
 
@@ -177,14 +177,7 @@ key "meta_l+n"
 set four [terminal "a terminal after the shortage"]
 after 1500
 typed "capacity-probe session\n"
-lc_within 20 {
-    -re {EXTINCTION:|capacity-probe: (under ended|FAIL|session account=)[^\r\n]*[\r\n]} {
-        set line [string trim $expect_out(0,string)]
-        if {![string match "capacity-probe: session account=*" $line]} { lc_fail "a command after the shortage: $line" }
-    }
-    timeout { lc_fail "a command after the shortage gives no answer" }
-    eof { lc_fail "EOF at a command after the shortage" }
-}
+says "a command after the shortage" 20 "capacity-probe: session account=*"
 lc_pass "with the limit gone there is a ballast again, and a new terminal works"
 
 typed "capacity-probe talk 600\n"

@@ -4851,6 +4851,7 @@ struct test_case g_tests[] = {
     { "long_loops.map_file_over",                             test_long_loops_map_file_over,                    false, NULL },
     { "fork_copy.who_waits",                                  test_fork_copy_who_waits,                         false, NULL },
     { "fork_copy.a_commit_that_has_paid",                     test_fork_copy_a_commit_that_has_paid,            false, NULL },
+    { "fork_copy.a_commit_in_the_middle",                     test_fork_copy_a_commit_in_the_middle,            false, NULL },
     { "fork_copy.who_does_not_wait",                          test_fork_copy_who_does_not_wait,                 false, NULL },
     { "fork_copy.stores_in_order",                            test_fork_copy_stores_in_order,                   false, NULL },
     { "fork_copy.failed_at_each_piece",                       test_fork_copy_failed_at_each_piece,              false, NULL },

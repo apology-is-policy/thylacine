@@ -1249,7 +1249,8 @@ Tests: `commit.*` (nine) and `long_loops.commit`. `commit.costs_what_the_touches
 twin program pays by touching, over 24 random ranges that cross the seam of a mapping or the end of a table, eight of them
 through a third mapping and back;
 `commit.beside_a_sibling` runs one that touches, gives back, unmaps, protects or forks; `fork_copy.who_waits` and
-`fork_copy.a_commit_that_has_paid` have a commit begin during a copy, and a copy during a payment; `commit.looks_for_room_a_step_at_a_time` has the reclaim give
+`fork_copy.a_commit_that_has_paid` have a commit begin during a copy, and a copy during a payment, and `fork_copy.a_commit_in_the_middle` that one which begins during a copy
+asks for no page before it has ended; `commit.looks_for_room_a_step_at_a_time` has the reclaim give
 little and often. The model is
 `specs/capacity.tla` with `capacity_commit.cfg` and three buggy configurations ([[spec-capacity]]).
 `tools/test-burrow-ranges.py` has a commit among its random calls: it must put in all of a plain range and refuse any

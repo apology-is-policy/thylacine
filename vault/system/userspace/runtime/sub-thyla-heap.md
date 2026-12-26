@@ -18,7 +18,7 @@ abis: []
 design:
   - "docs/ARCHITECTURE.md section 6.5"
 created: 2026-09-24
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -49,6 +49,8 @@ and the fixed 16 to 192 MiB variants six programs declared (B-1c, 2026-09-24;
   `dec-2026-12-26-heap-commit`; SHARED-MEMORY-ACCOUNTING 21).
 - `lay_ballast(bytes)` commits a block that nobody gets, and `ballast()` is its size, 0 when there is
   none. The first time the kernel refuses memory the heap gives the ballast back and asks again.
+- `alloc_spare(layout)` is `alloc` for what the program can do without: a refusal is the answer, and the
+  ballast stays.
 - A refusal returns null. There is no fixed size and no initialization: the heap
   is a constant static, and nothing is reserved before the first allocation.
 - `footprint()` is every byte the heap holds from the system: what dlmalloc has
@@ -142,7 +144,7 @@ that much, and past it the counts could overflow.
 ## Data structures
 
 - `Reservation { base, len, bump }`: dlmalloc's segment in it is `[base, bump)`.
-- `Table { live: [Reservation; 64], n, carved, direct, peak, ballast, spent }`, oldest first, in
+- `Table { live: [Reservation; 64], n, carved, direct, peak, ballast, spent, spare }`, oldest first (`spare`: for the length of one hold of the lock), in
   a `RefCell` inside `Reservations`, which dlmalloc owns inside the heap's lock.
 - `Heap { small: Spinlock<Dlmalloc<Reservations<B>>>, backend: B }`, built by a
   `const fn`, so a program's heap is a plain static.

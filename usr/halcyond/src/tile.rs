@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 
 use crate::grid::Grid;
 use crate::layout::{
-    block_gap_between, caret_in_block, layout_block_in, render_block, LaidBlock, LaidLine, Sheet,
+    block_gap_between, caret_in_block, layout_block_in, paint_block, LaidBlock, LaidLine, Sheet,
     View,
 };
 use crate::menu::{run_rect, ObjRun};
@@ -37,7 +37,7 @@ use crate::transcript::{
     Block, Item, SpanMap, SpanTag, Transcript, DEFAULT_MAX_BLOCKS, DEFAULT_MAX_COST,
     DEFAULT_MAX_LINES_PER_BLOCK,
 };
-use cartoon::{Cartoon, Op};
+use cartoon::{Canvas, Cartoon, Op};
 use kaua_term::{Control, Record, ScreenMode};
 use vt::{Palette, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE};
 
@@ -142,8 +142,8 @@ pub struct Tile {
     lane: bool,
     /// The lane passes the last render took (bounded at three; r2 B-F1).
     lane_passes: u8,
-    /// The rows of the open block that the last frame showed.
-    open_seen: (i32, i32),
+    /// The open block's height in the last frame.
+    open_h: i32,
     /// HALCYON 14.3: the program's synchronized frame (DEC mode 2026) and
     /// the bound on how long it may hold this tile's paint. The records
     /// open and close it; the session asks it before painting.
@@ -205,7 +205,7 @@ impl Tile {
             live_laid: None,
             lane: false,
             lane_passes: 0,
-            open_seen: (0, 0),
+            open_h: 0,
             hold: vt::FrameHold::default(),
         }
     }
@@ -332,13 +332,8 @@ impl Tile {
                     if line.src_item != item || line.src_row != row {
                         continue;
                     }
-                    let lo = line.segs.first().map(|s| s.src_col).unwrap_or(0);
-                    let hi = line
-                        .segs
-                        .last()
-                        .map(|s| s.src_col + s.refs.len())
-                        .unwrap_or(lo);
-                    let (aa, bb) = (a.max(lo), b.min(hi));
+                    let shown = line.cols();
+                    let (aa, bb) = (a.max(shown.start), b.min(shown.end));
                     if aa >= bb {
                         continue;
                     }
@@ -695,12 +690,9 @@ impl Tile {
     /// (filled once per block per width), the exact content height and every
     /// block's screen-y follow from them, and only the blocks intersecting
     /// the view are laid out, each dropped after it renders. The open block
-    /// (the one block no cache can position: it changes) is laid out whole
-    /// every render and stays alive across the walk, so at most TWO laid
-    /// blocks exist at once, and a block that merely touches the view is
-    /// laid out whole -- the transient is O(view + 2 x the open-block cap),
-    /// `OPEN_BLOCK_MAX_COST` bounding both, whatever the history holds and
-    /// wherever the view scrolled.
+    /// (the one block no cache can position: it changes) is laid out every
+    /// render. Of either only the rows in view are held, whatever the history
+    /// holds and wherever the view scrolled.
     ///
     /// `scroll_up` is the view's offset from the bottom, in pixels; a Normal
     /// mode `mark` (the cursor row + its selected obj run) drags it so the
@@ -717,7 +709,7 @@ impl Tile {
         scroll_up: &mut i32,
         mark: Option<Mark>,
     ) -> i32 {
-        self.render_selected(cart, w, h, gs, sheet, scroll_up, mark, None)
+        self.render_selected(&mut Canvas::list(cart), w, h, gs, sheet, scroll_up, mark, None)
     }
 
     /// `render` with a Normal-mode selection: every row of `bands`
@@ -725,12 +717,13 @@ impl Tile {
     /// the console renderer's `sel_rows`.
     ///
     /// However long the history, a frame needs memory for what it shows: a
-    /// layout keeps the rows in view and lets the others go (`View`). So a
-    /// session whose account is at its limit goes on showing its tiles.
+    /// layout keeps the rows in view and lets the others go (`View`), and the
+    /// paint goes onto the canvas as it comes. So a session whose account is at
+    /// its limit goes on showing its tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn render_selected(
         &mut self,
-        cart: &mut Cartoon,
+        to: &mut Canvas<'_>,
         w: usize,
         h: usize,
         gs: &mut GlyphSource,
@@ -739,7 +732,26 @@ impl Tile {
         mark: Option<Mark>,
         bands: Option<&Bands>,
     ) -> i32 {
-        cart.reset();
+        let content_h = self.paint_frame(to, w, h, gs, sheet, scroll_up, mark, bands);
+        to.paint(&gs.packer.store);
+        content_h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_frame(
+        &mut self,
+        to: &mut Canvas<'_>,
+        w: usize,
+        h: usize,
+        gs: &mut GlyphSource,
+        sheet: &Sheet,
+        scroll_up: &mut i32,
+        mark: Option<Mark>,
+        bands: Option<&Bands>,
+    ) -> i32 {
+        to.cart.reset();
+        // The last frame's tail: this one's takes its room.
+        self.live_laid = None;
         // HALCYON-INSTRUMENT 14.7 under the Instrument profile: the raw
         // application grid fills the content rect in `terminal_bg`, the
         // right/bottom remainder included (the grid rounds down to whole
@@ -751,7 +763,7 @@ impl Tile {
         } else {
             sheet.ground
         };
-        cart.ops.push(Op::Clear { color: ground });
+        to.cart.ops.push(Op::Clear { color: ground });
         let (_cw, cell_h, _base) = gs.mono_cell();
         let grid_h = self.grid.dims().1 as i32 * cell_h;
         self.laid_last = 0;
@@ -778,12 +790,10 @@ impl Tile {
         if !self.holds_normal_frame() {
             // The tail is the mono grid -- the app's last frame too, until the
             // normal screen's repaint lands; a click hits it by cell, not
-            // through a proportional cache -- drop any stale normal-mode
-            // layout so `grid_hit` takes the mono path.
-            self.live_laid = None;
-            paint_grid(cart, &self.grid, 0, top, gs, sheet, ground);
+            // through a proportional cache.
+            paint_grid(to, &self.grid, 0, top, gs, sheet, ground);
             if top > 0 {
-                paint_notice_strip(cart, w, top, sheet, gs);
+                paint_notice_strip(to.cart, w, top, sheet, gs);
             }
             return grid_h + top;
         }
@@ -805,15 +815,21 @@ impl Tile {
             block_gap_between(kind(i), kind(i + 1), sheet)
         };
         let row_in = |block: u64| mark.filter(|m| m.block == block).map(|m| (m.item, m.row));
-        // What of the open block is likely to show: near the end, the last of
-        // it; else what the last frame showed. A wrong guess costs a second
-        // layout below, once it is known.
-        let guess = if *scroll_up <= viewh {
-            View::Last(scroll_up.saturating_add(2 * viewh))
-        } else {
-            let (top, end) = self.open_seen;
-            View::Likely(top.saturating_sub(viewh), end.saturating_add(viewh))
-        };
+        // PL-4: the live grid renders PROPORTIONALLY as the normal-mode
+        // tail (HALCYON 14.13) -- its soft-wrapped rows joined into
+        // logical lines and re-wrapped at the tile width, replacing the
+        // fixed mono grid. Laid only through the content rows so a
+        // screen of trailing blanks below the prompt is not painted
+        // (the bottom-anchored view would else float the prompt
+        // mid-tile). `prov` maps a grid row -> (logical line, start col).
+        let (live_b, prov) = self.scrollback.live_block(
+            self.grid.cells(),
+            self.grid.dims().0,
+            self.grid.content_rows(),
+            self.grid.wrapped(),
+            &self.spans,
+            self.grid.top_continues(),
+        );
         // 7.7: the indicator's lane is reserved INSIDE the viewport on
         // overflow, so the layout width follows the last frame's decision
         // and a flip re-lays once, here. Stable, because narrowing never
@@ -822,7 +838,7 @@ impl Tile {
         // at the full. Nothing under legacy (the lane is 0).
         let lane = crate::indicator::lane(sheet);
         let mut passes = 0u8;
-        let (lay_w, mut open_lb, live_b, live_lb, prov, total, tail_gap, content_h) = loop {
+        let (lay_w, mut open_lb, live_lb, total, tail_gap, content_h) = loop {
             passes += 1;
             let lay_w = widthi - if self.lane { lane } else { 0 };
             self.laid_last += self.sync_heights(lay_w, sheet, gs);
@@ -835,36 +851,31 @@ impl Tile {
             for (i, &(_, _, hgt)) in self.heights.iter().enumerate() {
                 total += hgt + gap_after(&self.scrollback, i, hgt);
             }
+            // All its lines, for a click finds its cell among them, and no
+            // picture: one can be taller than the view.
+            let live_lb = layout_block_in(&live_b, lay_w, sheet, gs, Some(&self.media), View::Last(i32::MAX), None);
+            self.laid_last += 1;
+            self.laid_lines_last += live_lb.lines.len();
+            // The rows of the open block that are likely to show. What lies
+            // below it is known, and so how far above its end the view ends.
+            // Near the end that is enough: the last of it are kept. Else its
+            // height is taken to be the last frame's, or a little more. A wrong
+            // guess costs a second layout, once the height is known.
+            let below = live_lb.height + ended_line.map_or(0, |(_, lh)| lh) + sheet.pad_bottom;
+            let below = if self.pinned { (below + sheet.pad_top).max(viewh) } else { below };
+            let up = scroll_up.saturating_sub(below);
+            let guess = if *scroll_up <= viewh / 4 {
+                View::Last(up.saturating_add(view_end))
+            } else {
+                let end = self.open_h.saturating_sub(up);
+                View::Likely(end.saturating_sub(view_end), end.saturating_add(viewh / 4))
+            };
             let open_lb = layout_block_in(
                 self.scrollback.open_block(), lay_w, sheet, gs, Some(&self.media), guess, row_in(u64::MAX),
             );
             self.laid_last += 1;
             self.laid_lines_last += open_lb.lines.len();
             total += open_lb.height;
-
-            // PL-4: the live grid renders PROPORTIONALLY as the normal-mode
-            // tail (HALCYON 14.13) -- its soft-wrapped rows joined into
-            // logical lines and re-wrapped at the tile width, replacing the
-            // fixed mono grid. Laid only through the content rows so a
-            // screen of trailing blanks below the prompt is not painted
-            // (the bottom-anchored view would else float the prompt
-            // mid-tile). `prov` maps a grid row -> (logical line, start col).
-            let live_cols = self.grid.dims().0;
-            let live_rows = self.grid.content_rows();
-            let live_wrapped = self.grid.wrapped();
-            let (live_b, prov) = self.scrollback.live_block(
-                self.grid.cells(),
-                live_cols,
-                live_rows,
-                live_wrapped,
-                &self.spans,
-                self.grid.top_continues(),
-            );
-            // All its lines, for a click finds its cell among them, and no
-            // picture: one can be taller than the view.
-            let live_lb = layout_block_in(&live_b, lay_w, sheet, gs, Some(&self.media), View::Last(i32::MAX), None);
-            self.laid_last += 1;
-            self.laid_lines_last += live_lb.lines.len();
 
             // HALCYON 14.13: after a clear the live tail starts where a fresh
             // tile's does -- under its own top padding, the history ending at
@@ -889,10 +900,10 @@ impl Tile {
                 // it): the flag clears so a later Instrument sheet decides
                 // afresh rather than inheriting a stale reservation.
                 self.lane = false;
-                break (lay_w, open_lb, live_b, live_lb, prov, total, tail_gap, content_h);
+                break (lay_w, open_lb, live_lb, total, tail_gap, content_h);
             }
             if overflow == self.lane {
-                break (lay_w, open_lb, live_b, live_lb, prov, total, tail_gap, content_h);
+                break (lay_w, open_lb, live_lb, total, tail_gap, content_h);
             }
             // BOUNDED (r2 B-F1): the loop rested on "narrowing never
             // shortens", and a layout rule that was not monotone in the
@@ -906,7 +917,7 @@ impl Tile {
             // picture is stable across frames, never a per-frame flip.
             if passes >= 2 {
                 if self.lane {
-                    break (lay_w, open_lb, live_b, live_lb, prov, total, tail_gap, content_h);
+                    break (lay_w, open_lb, live_lb, total, tail_gap, content_h);
                 }
                 self.lane = true;
                 continue;
@@ -914,6 +925,9 @@ impl Tile {
             self.lane = overflow;
         };
         self.lane_passes = passes;
+        self.open_h = open_lb.height;
+        // Its cells are laid; only a picture among them asks for them again.
+        let live_b = (!live_lb.keeps(0, live_lb.height)).then_some(live_b);
         let live_cols = self.grid.dims().0;
 
         // The mark's row drags the view: locate its content-relative span
@@ -985,17 +999,16 @@ impl Tile {
                 let view = View::Rows(-y, view_end - y);
                 let lb = layout_block_in(b, lay_w, sheet, gs, Some(&self.media), view, row_in(b.id));
                 debug_assert_eq!(lb.height, hgt, "a frozen block's height is deterministic");
-                paint_mark(cart, &lb, y, w, sheet);
-                paint_bands(cart, &lb, y, w, sheet, bands, (b, b.id), mark);
-                render_block(cart, &lb, y, gs);
-                paint_run(cart, &lb, y, sheet, mark.filter(|m| m.block == b.id));
+                paint_mark(to.cart, &lb, y, w, sheet);
+                paint_bands(to.cart, &lb, y, w, sheet, bands, (b, b.id), mark);
+                paint_block(to, &lb, y, gs);
+                paint_run(to.cart, &lb, y, sheet, mark.filter(|m| m.block == b.id));
                 self.laid_last += 1;
                 self.laid_lines_last += lb.lines.len();
             }
             y += hgt + gap_after(&self.scrollback, i, hgt);
         }
         self.frame.push((u64::MAX, y, open_lb.height));
-        self.open_seen = (-y, view_end - y);
         if y + open_lb.height >= 0 && y <= view_end {
             let m = mark.filter(|m| m.block == u64::MAX);
             let open = self.scrollback.open_block();
@@ -1006,12 +1019,13 @@ impl Tile {
                 self.laid_last += 1;
                 self.laid_lines_last += open_lb.lines.len();
             }
-            paint_mark(cart, &open_lb, y, w, sheet);
-            paint_bands(cart, &open_lb, y, w, sheet, bands, (open, u64::MAX), mark);
-            render_block(cart, &open_lb, y, gs);
-            paint_run(cart, &open_lb, y, sheet, m);
+            paint_mark(to.cart, &open_lb, y, w, sheet);
+            paint_bands(to.cart, &open_lb, y, w, sheet, bands, (open, u64::MAX), mark);
+            paint_block(to, &open_lb, y, gs);
+            paint_run(to.cart, &open_lb, y, sheet, m);
         }
         y += open_lb.height + tail_gap;
+        drop(open_lb);
         // `y` is now the grid tail's screen-y (== y0 + total + tail_gap). H-4d: the
         // live grid is the virtual trailing block (14.11.5) -- in the frame
         // under GRID_KEY, its marked row banded under the cells, its
@@ -1022,7 +1036,7 @@ impl Tile {
         // several laid lines) -- painted UNDER the cells.
         if let Some(m) = gm {
             for (by, bh) in live_row_spans(&live_lb, &prov, m.item, live_cols) {
-                cart.ops.push(Op::Rect {
+                to.cart.ops.push(Op::Rect {
                     x: 0,
                     y: y + by,
                     w: w as u32,
@@ -1035,7 +1049,7 @@ impl Tile {
             .filter(|&r| bands.is_some_and(|b| b.has(GRID_KEY, r, usize::MAX)) && gm.is_none_or(|m| m.item != r))
         {
             for (by, bh) in live_row_spans(&live_lb, &prov, r, live_cols) {
-                cart.ops.push(Op::Rect {
+                to.cart.ops.push(Op::Rect {
                     x: 0,
                     y: y + by,
                     w: w as u32,
@@ -1044,11 +1058,13 @@ impl Tile {
                 });
             }
         }
-        if live_lb.keeps(-y, view_end - y) {
-            render_block(cart, &live_lb, y, gs);
-        } else {
-            let view = View::Rows(-y, view_end - y);
-            render_block(cart, &layout_block_in(&live_b, lay_w, sheet, gs, Some(&self.media), view, None), y, gs);
+        match &live_b {
+            None => paint_block(to, &live_lb, y, gs),
+            Some(b) if y <= view_end => {
+                let view = View::Rows(-y, view_end - y);
+                paint_block(to, &layout_block_in(b, lay_w, sheet, gs, Some(&self.media), view, None), y, gs);
+            }
+            _ => {}
         }
         // The caret: ONE source of truth (the grid cursor), placed at the
         // proportional x of its character boundary (HALCYON 14.13; subsumes s2,
@@ -1064,7 +1080,7 @@ impl Tile {
         if caret {
             if let Some(&(item, row, start)) = prov.get(cr) {
                 let (cx, cy, chh) = caret_in_block(&live_lb, item, row, start + cc, sheet);
-                cart.ops.push(Op::Rect {
+                to.cart.ops.push(Op::Rect {
                     x: cx,
                     y: y + cy,
                     w: sheet.mark_w as u32,
@@ -1083,7 +1099,7 @@ impl Tile {
         {
             if let Some((c0, n, _)) = self.grid_run(item, key) {
                 for (by, x0, x1) in live_run_underline(&live_lb, &prov, item, c0, n, sheet.mark_w) {
-                    cart.ops.push(Op::Rect {
+                    to.cart.ops.push(Op::Rect {
                         x: x0,
                         y: y + by,
                         w: (x1 - x0).max(1) as u32,
@@ -1099,11 +1115,11 @@ impl Tile {
         if let Some((code, lh)) = ended_line {
             let ly = y + live_lb.height;
             if ly + lh >= 0 && ly <= view_end {
-                paint_ended_line(cart, code, ly, sheet, gs);
+                paint_ended_line(to.cart, code, ly, sheet, gs);
             }
         }
         if top > 0 {
-            paint_notice_strip(cart, w, top, sheet, gs);
+            paint_notice_strip(to.cart, w, top, sheet, gs);
         }
         // 7.7: the position indicator, over everything, only while the
         // content overflows (the lane it sits in is already reserved).
@@ -1112,7 +1128,7 @@ impl Tile {
             if let Some((x, y, tw, th)) =
                 crate::indicator::thumb_rect(widthi, top, viewh, content_h, scroll, sheet)
             {
-                cart.ops.push(Op::Rect {
+                to.cart.ops.push(Op::Rect {
                     x,
                     y,
                     w: tw as u32,
@@ -1320,7 +1336,7 @@ fn paint_run(cart: &mut Cartoon, lb: &LaidBlock, y: i32, sheet: &Sheet, m: Optio
     }
 }
 
-/// Paint the live grid's cells at screen origin `(x0, y0)` into `cart` (a mono
+/// Paint the live grid's cells at screen origin `(x0, y0)` (a mono
 /// cell store: per-cell bg rect when it differs from the ground, then the glyph,
 /// then the underline; the block cursor beam last). Out-of-range is impossible
 /// -- `Grid::row` and `Grid::cursor` are already clamped (grid.rs), the tile
@@ -1328,33 +1344,25 @@ fn paint_run(cart: &mut Cartoon, lb: &LaidBlock, y: i32, sheet: &Sheet, m: Optio
 /// PL-4: the x of column `col` within ONE laid line (line-scoped, for the
 /// per-line banding + underline geometry). Past the line's content -> its end.
 fn line_col_x(line: &LaidLine, col: usize) -> i32 {
-    for seg in line.segs.iter() {
-        let n = seg.refs.len();
-        if col >= seg.src_col && col < seg.src_col + n {
-            return seg.xs[col - seg.src_col];
-        }
+    match line.segs.iter().find(|s| s.cols().contains(&col)) {
+        Some(seg) => line.x_of(seg, col - seg.cols().start),
+        None => line.segs.last().map(|s| s.x_end).unwrap_or(0),
     }
-    line.segs.last().map(|s| s.x_end).unwrap_or(0)
 }
 
 /// PL-4b: the logical column of laid line `line` under block-relative x `x` --
 /// the seg whose [x, x_end) contains it, then the glyph cell within it (each
-/// glyph owns [xs[i], xs[i+1])). None past the content: a click beyond the last
+/// glyph owns the pixels up to the next one's pen). None past the content: a click beyond the last
 /// glyph, or in a gap between runs, hits no cell (so no run).
 fn col_at_x(line: &LaidLine, x: i32) -> Option<usize> {
-    for seg in line.segs.iter() {
-        if x >= seg.x && x < seg.x_end {
-            let n = seg.refs.len();
-            for i in 0..n {
-                let hi = if i + 1 < n { seg.xs[i + 1] } else { seg.x_end };
-                if x < hi {
-                    return Some(seg.src_col + i);
-                }
-            }
-            return Some(seg.src_col + n.saturating_sub(1));
-        }
-    }
-    None
+    let seg = line.segs.iter().find(|s| x >= s.x && x < s.x_end)?;
+    let mut end = seg.x;
+    let before = line.glyphs_of(seg).iter().take_while(|g| {
+        end += g.advance;
+        end <= x
+    });
+    let i = before.count().min((seg.len as usize).saturating_sub(1));
+    Some(seg.cols().start + i)
 }
 
 /// PL-4b: the inverse of `prov` -- the grid (row, col-in-row) that logical
@@ -1397,13 +1405,8 @@ fn live_row_spans(
         if line.src_item != item || line.src_row != row {
             continue;
         }
-        let lo = line.segs.first().map(|s| s.src_col).unwrap_or(0);
-        let hi = line
-            .segs
-            .last()
-            .map(|s| s.src_col + s.refs.len())
-            .unwrap_or(lo);
-        if lo < end && hi > start {
+        let shown = line.cols();
+        if shown.start < end && shown.end > start {
             spans.push((line.y, line.h));
         }
     }
@@ -1431,14 +1434,9 @@ fn live_run_underline(
         if line.src_item != item || line.src_row != row {
             continue;
         }
-        let lo = line.segs.first().map(|s| s.src_col).unwrap_or(0);
-        let hi = line
-            .segs
-            .last()
-            .map(|s| s.src_col + s.refs.len())
-            .unwrap_or(lo);
-        let a = c0.max(lo);
-        let b = c1.min(hi);
+        let shown = line.cols();
+        let a = c0.max(shown.start);
+        let b = c1.min(shown.end);
         if a >= b {
             continue;
         }
@@ -1523,7 +1521,7 @@ fn paint_notice_strip(cart: &mut Cartoon, w: usize, h: i32, sheet: &Sheet, gs: &
 }
 
 fn paint_grid(
-    cart: &mut Cartoon,
+    to: &mut Canvas<'_>,
     grid: &Grid,
     x0: i32,
     y0: i32,
@@ -1537,6 +1535,7 @@ fn paint_grid(
     for r in 0..rows {
         let cy = y0 + r as i32 * ch;
         for c in 0..cols {
+            to.flow(&gs.packer.store);
             let cell = grid.row(r)[c];
             let cx = x0 + c as i32 * cw;
             let (fg, bg) = if cell.attrs & ATTR_REVERSE != 0 {
@@ -1553,7 +1552,7 @@ fn paint_grid(
             // that terminal ground over the pane's, so the same content
             // rendered differently in a tile than in the console transcript.
             if bg != ground && bg != sheet.theme.terminal.bg {
-                cart.ops.push(Op::Rect {
+                to.cart.ops.push(Op::Rect {
                     x: cx,
                     y: cy,
                     w: cw as u32,
@@ -1573,11 +1572,11 @@ fn paint_grid(
                     FACE_MONO
                 };
                 if let Some(gref) = gs.glyph(face, sheet.mono_grid_px, cell.ch) {
-                    cart.push_glyphs(gen, cx, cy + base, fg, &[gref]);
+                    to.cart.push_glyphs(gen, cx, cy + base, fg, &[gref]);
                 }
             }
             if cell.attrs & ATTR_UNDERLINE != 0 {
-                cart.ops.push(Op::Rect {
+                to.cart.ops.push(Op::Rect {
                     x: cx,
                     y: cy + ch - sheet.hairline,
                     w: cw as u32,
@@ -1589,7 +1588,7 @@ fn paint_grid(
     }
     let (curx, cury, vis) = grid.cursor();
     if vis {
-        cart.ops.push(Op::Rect {
+        to.cart.ops.push(Op::Rect {
             x: x0 + curx as i32 * cw,
             y: y0 + cury as i32 * ch,
             w: sheet.mark_w as u32,
@@ -2345,7 +2344,7 @@ mod tests {
             obj: None,
         };
         let mut cart = Cartoon::new();
-        t.render_selected(&mut cart, w, h, &mut gs, &sheet, &mut 0, Some(mark), bands.as_ref());
+        t.render_selected(&mut Canvas::list(&mut cart), w, h, &mut gs, &sheet, &mut 0, Some(mark), bands.as_ref());
         assert_eq!(
             banded(&cart),
             3,
@@ -2362,13 +2361,13 @@ mod tests {
             obj: None,
         };
         let mut cart = Cartoon::new();
-        t.render_selected(&mut cart, w, h, &mut gs, &sheet, &mut 0, Some(mark), bands.as_ref());
+        t.render_selected(&mut Canvas::list(&mut cart), w, h, &mut gs, &sheet, &mut 0, Some(mark), bands.as_ref());
         assert_eq!(banded(&cart), 3, "a history row and two grid rows");
         // The control, one variable away: no anchor, the cursor's row alone.
         sel.anchor = None;
         assert_eq!(selection_bands(&t.scrollback, &flat, &sel), None);
         let mut cart = Cartoon::new();
-        t.render_selected(&mut cart, w, h, &mut gs, &sheet, &mut 0, Some(mark), None);
+        t.render_selected(&mut Canvas::list(&mut cart), w, h, &mut gs, &sheet, &mut 0, Some(mark), None);
         assert_eq!(banded(&cart), 1);
     }
 
@@ -2659,7 +2658,7 @@ mod tests {
             live_laid: None,
             lane: false,
             lane_passes: 0,
-            open_seen: (0, 0),
+            open_h: 0,
             hold: vt::FrameHold::default(),
         }
     }
@@ -5610,9 +5609,13 @@ mod tests {
             let mark = at.map(|i| mark(&t, i));
             let mut draw = |t: &mut Tile, h: usize, su: &mut i32| {
                 let mut cart = Cartoon::new();
-                let content = t.render_selected(&mut cart, w, h, &mut gs, &sheet, su, mark, bands.as_ref());
+                let content = t.render_selected(&mut Canvas::list(&mut cart), w, h, &mut gs, &sheet, su, mark, bands.as_ref());
                 let mut px = vec![0u32; w * h];
                 cartoon::execute(&cart, &gs.packer.store, &cart.blobs, &mut px, w, None);
+                let (mut held, mut flowed) = (Cartoon::new(), vec![1u32; w * h]);
+                t.render_selected(&mut Canvas::onto(&mut held, &mut flowed, w), w, h, &mut gs, &sheet, su, mark, bands.as_ref());
+                assert!(flowed == px, "a frame painted as it comes is the frame of its list");
+                assert!(held.ops.is_empty() && held.blobs.blobs.is_empty(), "and leaves nothing behind");
                 let copied: usize = cart.blobs.blobs.iter().map(|b| b.argb.capacity()).sum();
                 (content, px, copied, cart.ops.len())
             };
@@ -5640,6 +5643,59 @@ mod tests {
         }
         assert!(seen_open_twice > 0, "premise: a guess at the view was wrong once");
         assert!(most >= 64 * h, "premise: a view full of the tall picture, not {most} pixels");
+    }
+
+    /// What a frame takes when every cell has a colour of its own, the worst that a program can
+    /// write: some words for each cell of the screen, whatever the history holds and wherever the
+    /// view is.
+    #[test]
+    fn a_frame_in_colour_is_held_in_little() {
+        use libhalcyon::instrument::{Bundle, Profile};
+        let sheet = crate::layout::sheet_for(&Bundle::builtin(Profile::Instrument), 100, 1920);
+        let mut gs = GlyphSource::new_vendored(512);
+        let (cw, ch, _) = gs.mono_cell();
+        for (cols, rows) in [(80usize, 24usize), (160, 50)] {
+            let at = |r: usize, c: usize| Cell {
+                ch: char::from(b'a' + ((r + c) % 26) as u8),
+                fg: 0xFF00_0000 | (((r * 7 + c) % 4000) as u32) << 8,
+                bg: 0xFF00_0000 | ((c % 2) as u32 + 1) << 4,
+                attrs: 0,
+                span: 0,
+            };
+            let coloured = || {
+                let mut t = daylight_tile(cols, rows);
+                for r in 0..254 {
+                    let row = (0..cols).map(|c| at(r, c)).collect();
+                    t.apply(Record::ScrollOff { rows: vec![row], wrapped: vec![false] });
+                }
+                t.apply(Record::CellDiff {
+                    changed: (0..rows).flat_map(|r| (0..cols).map(move |c| (r as u16, c as u16, at(r, c)))).collect(),
+                    cursor: (0, 0, true),
+                    wrapped: vec![false; rows],
+                    top_continues: false,
+                });
+                t
+            };
+            let (w, h) = (cols * cw as usize, rows * ch as usize);
+            let (mut cart, mut px) = (Cartoon::new(), vec![0u32; w * h]);
+            // One tile for the glyphs, which are the session's, and one for what a tile's frame takes.
+            for (t, counts) in [(&mut coloured(), false), (&mut coloured(), true)] {
+                for up in [0, 300, i32::MAX / 2] {
+                    let mut su = up;
+                    let ((), most, _) = crate::short::peak(|| {
+                        t.render_selected(&mut Canvas::onto(&mut cart, &mut px, w), w, h, &mut gs, &sheet, &mut su, None, None);
+                    });
+                    let may = (64 * cols * rows + (128 << 10)) as isize;
+                    assert!(!counts || most <= may, "{cols}x{rows}, {up} px up: {most} bytes, not {may}");
+                }
+            }
+            let mut whole = Cartoon::new();
+            let mut again = vec![1u32; w * h];
+            coloured().render(&mut whole, w, h, &mut gs, &sheet, &mut { i32::MAX / 2 }, None);
+            assert!(whole.ops.len() > 2 * cartoon::HELD_OPS, "premise: the list is painted in parts, {} ops", whole.ops.len());
+            cartoon::execute(&whole, &gs.packer.store, &whole.blobs, &mut again, w, None);
+            assert!(again == px, "painted as it comes, it is the frame of its whole list");
+        }
     }
 
     #[test]

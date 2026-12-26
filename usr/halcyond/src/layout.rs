@@ -26,8 +26,9 @@
 use libhalcyon::instrument::Profile;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::Range;
 
-use cartoon::{Blob, Cartoon, GlyphRef, Op};
+use cartoon::{Blob, Canvas, Cartoon, GlyphRef, Op};
 use vt::{ATTR_BOLD, ATTR_ITALIC};
 
 use crate::raster::{
@@ -667,9 +668,11 @@ pub struct LaidGlyph {
     pub phase: u8,
 }
 
-/// One positioned run: glyphs sharing a face/color/background, with the
-/// per-glyph pen x recorded for hit-testing (xs[i] is glyph i's pen; the
-/// run ends at `x_end`).
+/// One positioned run: glyphs sharing a face/color/background, `len` of its
+/// line's from `at` on. The first one's pen is `x`, each next one's an
+/// `advance` further, and the run ends at `x_end`. A screen can hold a run for
+/// every cell, so a run is these few words and no block of its own.
+#[derive(Clone, Copy)]
 pub struct Seg {
     pub x: i32,
     pub x_end: i32,
@@ -677,14 +680,11 @@ pub struct Seg {
     pub bg: Option<u32>,
     pub face: u8,
     pub px: f32,
-    pub refs: Vec<LaidGlyph>,
-    pub xs: Vec<i32>,
-    /// Source addressing for selection: the item index in the block and
-    /// the starting cell column this seg covers (columns advance one per
-    /// glyph). Table content carries the table's item index with col 0
-    /// (table selection is a recorded later).
-    pub src_item: usize,
-    pub src_col: usize,
+    pub at: u32,
+    pub len: u32,
+    /// Source addressing for selection: the starting cell column this seg
+    /// covers in its line's source row (columns advance one per glyph).
+    pub src_col: u32,
     /// The obj-table index+1 covering this seg (0 = none) -- the
     /// presentation hit target.
     pub obj: u16,
@@ -692,11 +692,24 @@ pub struct Seg {
     pub chrome: u8,
 }
 
+impl Seg {
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The columns of its source row that it shows.
+    pub fn cols(&self) -> Range<usize> {
+        self.src_col as usize..self.src_col as usize + self.len as usize
+    }
+}
+
 pub struct LaidLine {
     pub y: i32,
     pub h: i32,
     pub baseline: i32,
     pub segs: Vec<Seg>,
+    /// Its runs' glyphs, one run after another.
+    pub glyphs: Vec<LaidGlyph>,
     /// Source addressing for selection: the block item this visual line
     /// came from (usize::MAX = layout furniture), and the table row when
     /// the item is a table (usize::MAX for a plain line). Wrapped lines
@@ -705,8 +718,28 @@ pub struct LaidLine {
     pub src_row: usize,
 }
 
-/// A rectangle the block wants painted UNDER its text (SGR backgrounds,
-/// table rules, the exit-badge pill).
+impl LaidLine {
+    pub fn glyphs_of(&self, s: &Seg) -> &[LaidGlyph] {
+        &self.glyphs[s.at as usize..][..s.len as usize]
+    }
+
+    /// The pen x of glyph `i` of its run `s`; past the last, the run's end.
+    pub fn x_of(&self, s: &Seg, i: usize) -> i32 {
+        s.x + self.glyphs_of(s).iter().take(i).map(|g| g.advance).sum::<i32>()
+    }
+
+    /// The columns of its source row that it shows, first run to last.
+    pub fn cols(&self) -> Range<usize> {
+        match (self.segs.first(), self.segs.last()) {
+            (Some(a), Some(b)) => a.cols().start..b.cols().end,
+            _ => 0..0,
+        }
+    }
+}
+
+/// A rectangle the block wants painted UNDER its text (table rules, an
+/// island's ground, the exit-badge pill; `LaidBlock::under` has them all).
+#[derive(Clone, Copy)]
 pub struct RectSpec {
     pub x: i32,
     pub y: i32,
@@ -754,6 +787,7 @@ pub struct LaidBlock {
     /// Where the source row asked for lies, kept or not: y and height (`laid_line_for`).
     pub row: Option<(i32, i32)>,
     pub lines: Vec<LaidLine>,
+    /// All but the grounds of its runs, which are theirs to say (`under`).
     pub rects: Vec<RectSpec>,
     /// The block's resampled rasters. A cached image that many rows name is
     /// resampled once per size and shared by their placements, so what a
@@ -768,6 +802,17 @@ impl LaidBlock {
     pub fn image_size(&self, img: &LaidImage) -> (u32, u32) {
         let b = &self.blobs[img.blob];
         (b.w, b.h)
+    }
+
+    /// All that is painted under the text, in the order it is painted: the SGR
+    /// grounds of the runs last.
+    pub fn under(&self) -> impl Iterator<Item = RectSpec> + '_ {
+        let grounds = self.lines.iter().flat_map(|l| {
+            l.segs.iter().filter_map(|s| {
+                Some(RectSpec { x: s.x, y: l.y, w: (s.x_end - s.x).max(0) as u32, h: l.h as u32, color: s.bg? })
+            })
+        });
+        self.rects.iter().copied().chain(grounds)
     }
 
     /// Whether all that shows from `top` to before `end` was kept.
@@ -911,13 +956,21 @@ struct LineBuilder<'a> {
     sheet: &'a Sheet,
     width: i32,
     lines: Vec<LaidLine>,
+    /// Under `View::Last`: how many of the first lines have been seen to have
+    /// left the last rows, and how many of them are empty since.
+    left: usize,
+    emptied: usize,
     rects: Vec<RectSpec>,
+    /// How many rects and images are held when they are next looked through.
+    look_at: usize,
     /// The flow's y in 1/64 px (`FLOW_SCALE`). Whole under the per-line
     /// flow, where every box is an integer; fractional under the
     /// Instrument flow, rounded to a row (`ypx`) wherever a pixel is read.
     y_q: i32,
-    // The line under construction.
+    // The line under construction. A line that stays takes a copy of its own
+    // size, so one that does not costs nothing.
     segs: Vec<Seg>,
+    glyphs: Vec<LaidGlyph>,
     pen_x: i32,
     /// The pen's sub-pixel remainder in 1/256 px, 0..=255 (HALCYON-TYPE
     /// 4.3). `pen_x` stays the WHOLE pixel so every width comparison in
@@ -959,8 +1012,6 @@ struct LineBuilder<'a> {
     row_at: Option<(i32, i32)>,
     /// How far a line's ink can lie outside its box, px.
     reach: i32,
-    /// Under `View::Last`, how much is held when it is next looked through.
-    look_at: usize,
 }
 
 /// An inline image where the flow placed it: the cached image it shows, the
@@ -974,8 +1025,8 @@ struct Placed<'a> {
     y: i32,
 }
 
-/// Held under `View::Last` before what has left the last rows is looked for.
-const LOOK_LEAST: usize = 128;
+/// So many of a list have left the last rows before the list is made shorter.
+const LEFT_LEAST: usize = 32;
 
 impl<'a> LineBuilder<'a> {
     fn new(sheet: &'a Sheet, width: i32, view: View, row: Option<(usize, usize)>) -> LineBuilder<'a> {
@@ -983,9 +1034,13 @@ impl<'a> LineBuilder<'a> {
             sheet,
             width,
             lines: Vec::new(),
+            left: 0,
+            emptied: 0,
             rects: Vec::new(),
+            look_at: LEFT_LEAST,
             y_q: 0,
             segs: Vec::new(),
+            glyphs: Vec::new(),
             pen_x: sheet.pad_x,
             pen_q: 0,
             x0: sheet.pad_x,
@@ -1008,7 +1063,6 @@ impl<'a> LineBuilder<'a> {
                 .iter()
                 .chain([&sheet.body_px, &sheet.prompt_px, &sheet.code_px, &sheet.mono_island_px])
                 .fold(0, |most, px| round_px(*px).max(most)),
-            look_at: LOOK_LEAST,
         }
     }
 
@@ -1026,41 +1080,82 @@ impl<'a> LineBuilder<'a> {
         y < bottom && end > top
     }
 
+    fn line_shows(&self, y: i32, h: i32) -> bool {
+        self.shows(y.saturating_sub(self.reach), (y + h).saturating_add(self.reach))
+    }
+
     fn line_stays(&self, l: &LaidLine) -> bool {
-        self.row == Some((l.src_item, l.src_row))
-            || self.shows(l.y.saturating_sub(self.reach), (l.y + l.h).saturating_add(self.reach))
+        self.row == Some((l.src_item, l.src_row)) || self.line_shows(l.y, l.h)
     }
 
     fn rect(&mut self, r: RectSpec) {
         if self.shows(r.y, r.y.saturating_add(r.h as i32)) {
             self.rects.push(r);
+            self.look();
         }
     }
 
-    /// Keep the line, or let it go. Under `View::Last` what was kept leaves
-    /// as the flow goes on: looked for each time as much again has come.
-    fn line(&mut self, l: LaidLine) {
-        let (item, row) = (l.src_item, l.src_row);
+    /// Keep the line under construction, or let it go. Under `View::Last` what
+    /// was kept leaves as the flow goes on.
+    fn line(&mut self, y: i32, h: i32, baseline: i32) {
+        let (item, row) = self.src;
         if self.row.is_some_and(|(i, r)| i == item && (r == usize::MAX || r == row)) {
-            let top = self.row_at.map_or(l.y, |at| at.0);
-            self.row_at = Some((top, l.y + l.h));
+            let top = self.row_at.map_or(y, |at| at.0);
+            self.row_at = Some((top, y + h));
         }
-        if self.line_stays(&l) {
-            self.lines.push(l);
+        if self.row == Some(self.src) || self.line_shows(y, h) {
+            let (segs, glyphs) = (self.segs.to_vec(), self.glyphs.to_vec());
+            self.lines.push(LaidLine { y, h, baseline, segs, glyphs, src_item: item, src_row: row });
         }
-        if matches!(self.view, View::Last(_)) && self.lines.len() + self.rects.len() >= self.look_at {
+        self.segs.clear();
+        self.glyphs.clear();
+        if matches!(self.view, View::Last(_)) {
+            self.leave();
+        }
+    }
+
+    /// The lines that have left the last rows since give their runs back at
+    /// once, and the lists their room when half of them has left. The lines come
+    /// from the top down but for a table's cells, which wait for the row's end.
+    fn leave(&mut self) {
+        while let Some(l) = self.lines.get(self.left) {
+            if self.line_shows(l.y, l.h) {
+                break;
+            }
+            if !self.line_stays(l) {
+                let l = &mut self.lines[self.left];
+                (l.segs, l.glyphs) = (Vec::new(), Vec::new());
+                self.emptied += 1;
+            }
+            self.left += 1;
+        }
+        if self.emptied >= LEFT_LEAST.max(self.lines.len() / 2) {
             self.let_go();
-            self.look_at = 2 * (self.lines.len() + self.rects.len()) + LOOK_LEAST;
+        }
+    }
+
+    /// The rects and the images that have left go when as much again has come.
+    fn look(&mut self) {
+        if matches!(self.view, View::Last(_)) && self.rects.len() + self.images.len() >= self.look_at {
+            self.let_go();
         }
     }
 
     fn let_go(&mut self) {
         let mut lines = core::mem::take(&mut self.lines);
         lines.retain(|l| self.line_stays(l));
+        self.left = lines.iter().take_while(|l| !self.line_shows(l.y, l.h)).count();
+        self.emptied = 0;
         self.lines = lines;
         let mut rects = core::mem::take(&mut self.rects);
         rects.retain(|r| self.shows(r.y, r.y.saturating_add(r.h as i32)));
         self.rects = rects;
+        if matches!(self.view, View::Last(_)) {
+            let mut images = core::mem::take(&mut self.images);
+            images.retain(|p| self.shows(p.y, p.y.saturating_add(p.to.1 as i32)));
+            self.images = images;
+        }
+        self.look_at = 2 * (self.rects.len() + self.images.len()) + LEFT_LEAST;
     }
 
     /// The flow's current row.
@@ -1237,20 +1332,14 @@ impl<'a> LineBuilder<'a> {
         let y = self.y();
         let h = ypx(self.y_q.saturating_add(pitch_q)) - y;
         let baseline = y + asc;
-        let mut segs = core::mem::take(&mut self.segs);
         // The herald: centre the content between the insets.
-        if self.center && !segs.is_empty() {
-            let first = segs.first().map(|s| s.x).unwrap_or(self.x0);
-            let last = segs.last().map(|s| s.x_end).unwrap_or(first);
+        if let (true, Some(first), Some(last)) = (self.center, self.segs.first(), self.segs.last()) {
             let avail = self.content_right() - self.x0;
-            let shift = (avail - (last - first)) / 2;
+            let shift = (avail - (last.x_end - first.x)) / 2;
             if shift > 0 {
-                for s in segs.iter_mut() {
+                for s in self.segs.iter_mut() {
                     s.x += shift;
                     s.x_end += shift;
-                    for x in s.xs.iter_mut() {
-                        *x += shift;
-                    }
                 }
             }
         }
@@ -1263,8 +1352,9 @@ impl<'a> LineBuilder<'a> {
             self.sheet.ipx(OBJ_PAD),
             self.sheet.hairline,
         );
-        for s in segs.iter() {
-            if s.refs.is_empty() {
+        for i in 0..self.segs.len() {
+            let s = self.segs[i];
+            if s.is_empty() {
                 continue;
             }
             match s.chrome {
@@ -1312,14 +1402,7 @@ impl<'a> LineBuilder<'a> {
             }
         }
         self.y_q = self.y_q.saturating_add(pitch_q);
-        self.line(LaidLine {
-            y,
-            h,
-            baseline,
-            segs,
-            src_item: self.src.0,
-            src_row: self.src.1,
-        });
+        self.line(y, h, baseline);
         self.pen_x = self.x0;
         self.pen_q = 0;
         self.any_body = false;
@@ -1339,7 +1422,6 @@ impl<'a> LineBuilder<'a> {
         cells: &[TCell],
         st: &Style,
         in_table: bool,
-        src_item: usize,
         src_col: usize,
         bg: Option<u32>,
         mode: SpanMode,
@@ -1449,15 +1531,14 @@ impl<'a> LineBuilder<'a> {
             bg,
             face,
             px,
-            refs: Vec::new(),
-            xs: Vec::new(),
-            src_item,
-            src_col,
+            at: self.glyphs.len() as u32,
+            len: 0,
+            src_col: src_col as u32,
             obj: st.obj,
             chrome,
         };
         let mut col = src_col;
-        let mut last_space: Option<(usize, usize)> = None; // (refs idx AFTER the space, col after)
+        let mut last_space: Option<(u32, usize)> = None; // (the run's glyphs up to and with the space, col after)
         let mut i = 0;
         let right = right_edge - pad;
         while i < cells.len() {
@@ -1488,39 +1569,22 @@ impl<'a> LineBuilder<'a> {
                 // the line is unaddressable, as clipped text is).
                 break;
             }
-            if !no_wrap && self.pen_x + provisional > right && !seg.refs.is_empty() && !(hang && ch == ' ') {
+            if !no_wrap && self.pen_x + provisional > right && !seg.is_empty() && !(hang && ch == ' ') {
                 let cut = match last_space {
-                    Some((c, cc)) if word_wrap && c > 0 && c < seg.refs.len() => Some((c, cc)),
+                    Some((c, cc)) if word_wrap && c > 0 && c < seg.len => Some((c, cc)),
                     _ => None,
                 };
-                let (color2, bg2, face2, px2, obj2, chrome2) =
-                    (seg.color, seg.bg, seg.face, seg.px, seg.obj, seg.chrome);
                 if let Some((cut, cut_col)) = cut {
                     // Wrap at the last space boundary inside this seg; the
                     // spilled glyphs re-lay at the new line start.
-                    let spill_refs: Vec<LaidGlyph> = seg.refs.split_off(cut);
-                    let spill_chars: Vec<char> = spill_refs.iter().map(|r| r.ch).collect();
-                    seg.xs.truncate(cut);
-                    seg.x_end = seg.xs.last().copied().unwrap_or(seg.x)
-                        + seg.refs.last().map(|r| r.advance).unwrap_or(0);
+                    let spill = self.glyphs.split_off((seg.at + cut) as usize);
+                    seg.len = cut;
+                    seg.x_end = seg.x + self.glyphs[seg.at as usize..].iter().map(|g| g.advance).sum::<i32>();
                     self.segs.push(seg);
                     self.break_line(gs);
-                    self.note_metrics(face2, px2, hdr);
+                    self.note_metrics(face, px, hdr);
                     self.pen_x += pad;
-                    seg = Seg {
-                        x: self.pen_x,
-                        x_end: self.pen_x,
-                        color: color2,
-                        bg: bg2,
-                        face: face2,
-                        px: px2,
-                        refs: Vec::new(),
-                        xs: Vec::new(),
-                        src_item,
-                        src_col: cut_col,
-                        obj: obj2,
-                        chrome: chrome2,
-                    };
+                    seg = Seg { x: self.pen_x, x_end: self.pen_x, at: 0, len: spill.len() as u32, src_col: cut_col as u32, ..seg };
                     // The spilled glyphs re-lay at a NEW pen, so their
                     // phases and whole steps are re-derived rather than
                     // carried: a phase is relative to the pen it was laid
@@ -1532,21 +1596,19 @@ impl<'a> LineBuilder<'a> {
                     // caused the wrap, which the main loop lays next. The
                     // pair at the wrap boundary itself is gone with the
                     // line: the space's step keeps a kern that ends a line.
-                    let spill_n = spill_chars.len();
-                    for (j, mut r) in spill_refs.into_iter().enumerate() {
+                    for (j, &(mut r)) in spill.iter().enumerate() {
                         let aq = gs
-                            .advance_fx(face2, px2, r.ch)
+                            .advance_fx(face, px, r.ch)
                             .unwrap_or(r.advance * GlyphSource::PEN_SCALE)
                             + track_q;
-                        let next = if j + 1 < spill_n { spill_chars[j + 1] } else { ch };
-                        let k = if mono { 0 } else { gs.kern(face2, px2, r.ch, next) };
+                        let next = spill.get(j + 1).map_or(ch, |n| n.ch);
+                        let k = if mono { 0 } else { gs.kern(face, px, r.ch, next) };
                         let total = self.pen_q + aq + k;
                         r.phase = crate::raster::phase_of(self.pen_q);
                         r.advance = total.div_euclid(GlyphSource::PEN_SCALE);
-                        seg.xs.push(self.pen_x);
                         self.pen_x += r.advance;
                         self.pen_q = total.rem_euclid(GlyphSource::PEN_SCALE);
-                        seg.refs.push(r);
+                        self.glyphs.push(r);
                     }
                     seg.x_end = self.pen_x;
                 } else {
@@ -1554,22 +1616,9 @@ impl<'a> LineBuilder<'a> {
                     seg.x_end = self.pen_x;
                     self.segs.push(seg);
                     self.break_line(gs);
-                    self.note_metrics(face2, px2, hdr);
+                    self.note_metrics(face, px, hdr);
                     self.pen_x += pad;
-                    seg = Seg {
-                        x: self.pen_x,
-                        x_end: self.pen_x,
-                        color: color2,
-                        bg: bg2,
-                        face: face2,
-                        px: px2,
-                        refs: Vec::new(),
-                        xs: Vec::new(),
-                        src_item,
-                        src_col: col,
-                        obj: obj2,
-                        chrome: chrome2,
-                    };
+                    seg = Seg { x: self.pen_x, x_end: self.pen_x, at: 0, len: 0, src_col: col as u32, ..seg };
                 }
                 last_space = None;
             }
@@ -1579,19 +1628,19 @@ impl<'a> LineBuilder<'a> {
                 advance: total.div_euclid(GlyphSource::PEN_SCALE),
                 phase: crate::raster::phase_of(self.pen_q),
             };
-            seg.xs.push(self.pen_x);
             self.pen_x += gr.advance;
             self.pen_q = total.rem_euclid(GlyphSource::PEN_SCALE);
-            seg.refs.push(gr);
+            self.glyphs.push(gr);
+            seg.len += 1;
             if ch == ' ' {
-                last_space = Some((seg.refs.len(), col + 1));
+                last_space = Some((seg.len, col + 1));
             }
             i += 1;
             col += 1;
         }
         seg.x_end = self.pen_x;
         self.pen_x += pad;
-        if !seg.refs.is_empty() {
+        if !seg.is_empty() {
             self.segs.push(seg);
         }
     }
@@ -1822,6 +1871,7 @@ fn lay_inline_image<'a>(lb: &mut LineBuilder<'a>, left: i32, right: i32, cached:
         if lb.shows(y, y.saturating_add(dh)) {
             let to = (dw as u32, dh as u32);
             lb.images.push(Placed { cached, argb, from, to, x: left + (avail - dw) / 2, y });
+            lb.look();
         }
         lb.advance(dh);
     }
@@ -1844,7 +1894,7 @@ fn resample(lb: &mut LineBuilder<'_>) -> (Vec<Blob>, Vec<LaidImage>) {
         let key = p.cached.map(|id| (id, p.to, from));
         let blob = match keys.iter().position(|k| key.is_some() && *k == (key, till)) {
             Some(i) => i,
-            None => match Blob::resampled(p.argb, p.from, p.to, from as u32..till as u32) {
+            None => match Blob::resampled(p.argb, p.from, p.to, from as u32..till as u32, crate::spare::vec) {
                 Some(b) => {
                     blobs.push(b);
                     keys.push((key, till));
@@ -2107,12 +2157,12 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
                     } else {
                         None
                     };
-                    lb.lay_span(gs, &line.cells[s..e], &st, false, item_idx, s, bg, mode);
+                    lb.lay_span(gs, &line.cells[s..e], &st, false, s, bg, mode);
                 }
                 lb.break_line(gs);
             }
             Item::Table(t) => {
-                lay_table(&mut lb, t, b, item_idx, sheet, gs);
+                lay_table(&mut lb, t, b, sheet, gs);
             }
             Item::Rule => {
                 lb.rect(RectSpec {
@@ -2164,7 +2214,7 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
                         } else {
                             None
                         };
-                        lb.lay_span(gs, &line.cells[s..e], &st, false, item_idx, s, bg, SpanMode::Pre);
+                        lb.lay_span(gs, &line.cells[s..e], &st, false, s, bg, SpanMode::Pre);
                     }
                     lb.break_line(gs);
                 }
@@ -2218,27 +2268,12 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
             (Vec::new(), Vec::new())
         }
     };
-    // SGR background rects derive from the laid segs (under the text).
-    let mut rects = core::mem::take(&mut lb.rects);
-    for line in lb.lines.iter() {
-        for seg in line.segs.iter() {
-            if let Some(bg) = seg.bg {
-                rects.push(RectSpec {
-                    x: seg.x,
-                    y: line.y,
-                    w: (seg.x_end - seg.x).max(0) as u32,
-                    h: line.h as u32,
-                    color: bg,
-                });
-            }
-        }
-    }
     LaidBlock {
         height: lb.y(),
         kept,
         row: lb.row_at.map(|(top, end)| (top, end - top)),
         lines: lb.lines,
-        rects,
+        rects: lb.rects,
         blobs,
         images,
     }
@@ -2275,7 +2310,6 @@ fn lay_table(
     lb: &mut LineBuilder,
     t: &crate::transcript::TableModel,
     b: &Block,
-    item_idx: usize,
     sheet: &Sheet,
     gs: &mut GlyphSource,
 ) {
@@ -2363,7 +2397,7 @@ fn lay_table(
                 // width is temporarily unbounded for the span.
                 let saved_w = lb.width;
                 lb.width = i32::MAX / 2;
-                lb.lay_span(gs, &cell[s..e], &st, true, item_idx, cell_start + s, None, SpanMode::Doc);
+                lb.lay_span(gs, &cell[s..e], &st, true, cell_start + s, None, SpanMode::Doc);
                 lb.width = saved_w;
             }
         }
@@ -2436,9 +2470,8 @@ fn lay_exit_badge(lb: &mut LineBuilder, code: i64, sheet: &Sheet, gs: &mut Glyph
         bg: None,
         face: sheet.face_body,
         px,
-        refs: Vec::new(),
-        xs: Vec::new(),
-        src_item: usize::MAX,
+        at: lb.glyphs.len() as u32,
+        len: 0,
         src_col: 0,
         obj: 0,
         chrome: CHROME_NONE,
@@ -2458,7 +2491,7 @@ fn lay_exit_badge(lb: &mut LineBuilder, code: i64, sheet: &Sheet, gs: &mut Glyph
                 if k != 0 {
                     let carried = q + k;
                     let whole = carried.div_euclid(GlyphSource::PEN_SCALE);
-                    if let Some(last) = seg.refs.last_mut() {
+                    if let Some(last) = lb.glyphs.last_mut() {
                         last.advance += whole;
                     }
                     seg_start_x += whole;
@@ -2467,9 +2500,9 @@ fn lay_exit_badge(lb: &mut LineBuilder, code: i64, sheet: &Sheet, gs: &mut Glyph
             }
             prev = Some(c.ch);
             let total = q + aq;
-            seg.xs.push(seg_start_x);
             let whole = total.div_euclid(GlyphSource::PEN_SCALE);
-            seg.refs.push(LaidGlyph { ch: c.ch, advance: whole, phase: crate::raster::phase_of(q) });
+            lb.glyphs.push(LaidGlyph { ch: c.ch, advance: whole, phase: crate::raster::phase_of(q) });
+            seg.len += 1;
             seg_start_x += whole;
             q = total.rem_euclid(GlyphSource::PEN_SCALE);
         }
@@ -2518,10 +2551,10 @@ pub fn cursor_pos(laid: &LaidBlock, col: usize, sheet: &Sheet) -> (i32, i32, i32
     let mut remaining = col;
     for line in laid.lines.iter() {
         for seg in line.segs.iter() {
-            if remaining < seg.refs.len() {
-                return (seg.xs[remaining], line.y, line.h);
+            if remaining < seg.len as usize {
+                return (line.x_of(seg, remaining), line.y, line.h);
             }
-            remaining -= seg.refs.len();
+            remaining -= seg.len as usize;
         }
         // Column beyond this line's content: if it is the LAST line, the
         // cursor sits at the content end; otherwise spill to the next.
@@ -2539,8 +2572,7 @@ pub fn cursor_pos(laid: &LaidBlock, col: usize, sheet: &Sheet) -> (i32, i32, i32
 /// lines; this scopes to the LaidLines of source (`item`, `row`) (a logical
 /// line's wrapped pieces share both; `row` is `usize::MAX` for a plain line
 /// and matches any row then, a table row's / pre line's index otherwise).
-/// `col` is the column within that logical line; the per-glyph `seg.xs` give
-/// the x directly. A column past the item's content lands at the end of its
+/// `col` is the column within that logical line. A column past the item's content lands at the end of its
 /// last laid line. Returns (x, line.y, line.h); a line box of the sheet's
 /// fallback height when the item laid nothing.
 pub fn caret_in_block(
@@ -2565,11 +2597,8 @@ pub fn caret_in_block(
         if line.src_item != item || (row != usize::MAX && line.src_row != row) {
             continue;
         }
-        for seg in line.segs.iter() {
-            let n = seg.refs.len();
-            if col >= seg.src_col && col < seg.src_col + n {
-                return (seg.xs[col - seg.src_col], line.y, box_h(line.h));
-            }
+        if let Some(seg) = line.segs.iter().find(|s| s.cols().contains(&col)) {
+            return (line.x_of(seg, col - seg.cols().start), line.y, box_h(line.h));
         }
         // A blank line's caret sits at the text inset, as `cursor_pos`'s
         // does (r2 B-F6: it sat at the tile's left edge).
@@ -2607,8 +2636,14 @@ pub fn laid_line_for(laid: &LaidBlock, item: usize, row: usize) -> Option<(i32, 
 /// cannot serve paints blank with its laid advance kept -- the line's
 /// geometry never moves with the atlas.
 pub fn render_block(cart: &mut Cartoon, laid: &LaidBlock, y0: i32, gs: &mut GlyphSource) {
-    for r in laid.rects.iter() {
-        cart.ops.push(Op::Rect {
+    paint_block(&mut Canvas::list(cart), laid, y0, gs)
+}
+
+/// The same, onto a frame's canvas. Its images leave it with the block.
+pub fn paint_block(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &mut GlyphSource) {
+    for r in laid.under() {
+        to.flow(&gs.packer.store);
+        to.cart.ops.push(Op::Rect {
             x: r.x,
             y: y0 + r.y,
             w: r.w,
@@ -2620,11 +2655,12 @@ pub fn render_block(cart: &mut Cartoon, laid: &LaidBlock, y0: i32, gs: &mut Glyp
     let mut refs: Vec<GlyphRef> = Vec::new();
     for line in laid.lines.iter() {
         for seg in line.segs.iter() {
-            if seg.refs.is_empty() {
+            if seg.is_empty() {
                 continue;
             }
+            to.flow(&gs.packer.store);
             refs.clear();
-            for g in seg.refs.iter() {
+            for g in line.glyphs_of(seg) {
                 let id = gs
                     .glyph_at(seg.face, seg.px, g.ch, g.phase)
                     .map(|r| r.glyph)
@@ -2635,8 +2671,11 @@ pub fn render_block(cart: &mut Cartoon, laid: &LaidBlock, y0: i32, gs: &mut Glyp
                 });
             }
             // `baseline` is block-absolute (line.y + ascent).
-            cart.push_glyphs(gen, seg.x, y0 + line.baseline, seg.color, &refs);
+            to.cart.push_glyphs(gen, seg.x, y0 + line.baseline, seg.color, &refs);
         }
+    }
+    if laid.images.is_empty() {
+        return;
     }
     // I-47 inline media: each of the block's rasters enters the cartoon's
     // per-frame blob table once (execute reads cart.blobs), and every
@@ -2644,11 +2683,11 @@ pub fn render_block(cart: &mut Cartoon, laid: &LaidBlock, y0: i32, gs: &mut Glyp
     let ids: Vec<u32> = laid
         .blobs
         .iter()
-        .map(|b| cart.add_blob(b.clone()))
+        .map(|b| to.cart.add_blob(b.clone()))
         .collect();
     for img in laid.images.iter() {
         let (w, h) = laid.image_size(img);
-        cart.ops.push(Op::Image {
+        to.cart.ops.push(Op::Image {
             blob_id: ids[img.blob],
             x: img.x,
             y: y0 + img.y,
@@ -2656,6 +2695,7 @@ pub fn render_block(cart: &mut Cartoon, laid: &LaidBlock, y0: i32, gs: &mut Glyp
             h,
         });
     }
+    to.paint(&gs.packer.store);
 }
 
 /// Frozen-block layout, cached by block id (stable identity; the open block
@@ -2980,8 +3020,8 @@ pub(crate) mod tests {
             for seg in line.segs.iter() {
                 // The executor's arithmetic, replayed exactly.
                 let mut pen = seg.x;
-                for (i, gl) in seg.refs.iter().enumerate() {
-                    assert_eq!(pen, seg.xs[i], "glyph {i}: executor pen != laid x");
+                for (i, gl) in line.glyphs_of(seg).iter().enumerate() {
+                    assert_eq!(pen, line.x_of(seg, i), "glyph {i}: executor pen != laid x");
                     assert!(gl.phase < 4, "phase {} out of range", gl.phase);
                     phases[gl.phase as usize] += 1;
                     pen += gl.advance;
@@ -3010,7 +3050,7 @@ pub(crate) mod tests {
         let mut integer_pen = 0i32;
         for line in laid.lines.iter() {
             for seg in line.segs.iter() {
-                for gl in seg.refs.iter() {
+                for gl in line.glyphs_of(seg) {
                     exact += g.advance_f(seg.face, seg.px, gl.ch).unwrap_or(0.0);
                     integer_pen += g.advance(seg.face, seg.px, gl.ch).unwrap_or(0);
                 }
@@ -3048,7 +3088,7 @@ pub(crate) mod tests {
         let mut g = gs();
         let b = t.frozen_blocks().front().expect("the frozen output block");
         let laid = layout_block(b, 600, &sheet, &mut g);
-        let n: usize = laid.lines.iter().flat_map(|l| l.segs.iter()).map(|s| s.refs.len()).sum();
+        let n: usize = laid.lines.iter().flat_map(|l| l.segs.iter()).map(|s| s.len as usize).sum();
         assert_eq!(n, 3000, "every codepoint laid");
         assert_eq!(g.packer.store.pages.len(), 0, "layout packed nothing");
         assert!(g.packer.store.glyphs.is_empty());
@@ -3269,14 +3309,14 @@ pub(crate) mod tests {
         assert_eq!(laid.lines[0].h, PRE_LINE_H.max(cell_h), "the pre line keeps the mono row pitch");
         assert!(laid.lines[0].segs.iter().all(|s| s.face == FACE_MONO));
         assert_eq!(
-            laid.lines[0].segs[0].refs[0].advance,
+            laid.lines[0].glyphs[0].advance,
             g.island_cell().0,
             "the pre's mono is the ISLAND cell (advance 6), not the grid"
         );
         assert_eq!(laid.lines[1].h, body_h(&g, &sheet), "the mixed proportional line takes the body box");
         let code = laid.lines[1].segs.iter().find(|s| s.face == FACE_MONO).expect("the code island");
         assert_eq!(code.chrome, CHROME_CODE, "the inline code wears its ground");
-        assert_eq!(code.refs[0].advance, g.island_cell().0);
+        assert_eq!(laid.lines[1].glyphs_of(code)[0].advance, g.island_cell().0);
     }
 
     #[test]
@@ -3312,7 +3352,7 @@ pub(crate) mod tests {
         assert!(raw.lines.iter().all(|l| l.segs.iter().all(|s| s.face == FACE_MONO)), "raw output is mono");
         assert_eq!(raw.lines[0].segs[0].color, sheet.dim, "raw ink is the dim step");
         let (iw, _, _) = g.island_cell();
-        assert_eq!(raw.lines[0].segs[0].refs[0].advance, iw, "the island cell, not the grid");
+        assert_eq!(raw.lines[0].glyphs[0].advance, iw, "the island cell, not the grid");
         assert_eq!(raw.lines[0].segs[0].x, sheet.pad_x + ISLAND_RULE_W + ISLAND_PAD_X, "inset past the gutter");
         // ONE island: a ground rect + a gutter spanning both lines.
         let ground: Vec<&RectSpec> = raw.rects.iter().filter(|r| r.color == sheet.island_ground).collect();
@@ -3339,12 +3379,12 @@ pub(crate) mod tests {
         // 62 cells at advance 6 = 372 px of text; a 240-px tile must wrap it.
         let laid = layout_block(&t.frozen_blocks()[0], 240, &sheet, &mut g);
         assert!(laid.lines.len() >= 2, "wrapped: {} lines", laid.lines.len());
-        let total: usize = laid.lines.iter().flat_map(|l| l.segs.iter()).map(|s| s.refs.len()).sum();
+        let total: usize = laid.lines.iter().flat_map(|l| l.segs.iter()).map(|s| s.len as usize).sum();
         assert_eq!(total, 62, "no character lost");
         for l in laid.lines.iter() {
             for s in l.segs.iter() {
                 assert!(s.x_end <= 240 - sheet.pad_x, "stays inside the width");
-                assert_eq!(s.refs[0].advance, iw);
+                assert_eq!(l.glyphs_of(s)[0].advance, iw);
             }
         }
     }
@@ -3432,7 +3472,7 @@ pub(crate) mod tests {
         assert_eq!(ls[3].y, ls[2].y + ls[2].h + DECK_BOTTOM);
         assert_eq!(ls[1].segs[0].color, sheet.dim, "the deck is dim");
         // The hit map moved with the glyphs.
-        assert_eq!(ls[0].segs[0].xs[0], ls[0].segs[0].x);
+        assert_eq!(ls[0].x_of(&ls[0].segs[0], 0), ls[0].segs[0].x);
     }
 
     #[test]
@@ -3514,7 +3554,7 @@ pub(crate) mod tests {
             lb.lines
                 .iter()
                 .flat_map(|l| l.segs.iter())
-                .map(|s| s.refs.len())
+                .map(|s| s.len as usize)
                 .sum::<usize>()
         };
         assert_eq!(count(&wide), count(&narrow), "reflow loses nothing");
@@ -3760,12 +3800,12 @@ pub(crate) mod tests {
         assert_eq!(rule.y, b.lines[1].y + b.lines[1].h + 2 * RULE_MARGIN);
         assert_eq!(b.lines[2].y, rule.y + 2 + 2 * RULE_MARGIN, "the rule's height and margin both scaled");
         assert!(b.lines[0].segs[0].px == 35.0 && b.lines[1].segs[0].px == 23.0);
-        let count = |lb: &LaidBlock| lb.lines.iter().flat_map(|l| l.segs.iter()).map(|s| s.refs.len()).sum::<usize>();
+        let count = |lb: &LaidBlock| lb.lines.iter().flat_map(|l| l.segs.iter()).map(|s| s.len as usize).sum::<usize>();
         assert_eq!(count(&a), count(&b));
         // The raw island: the 200% island bake (12x27) inset past the
         // doubled gutter (2) and pad (8) from the doubled text inset (12).
         let raw = layout_block(&blocks[1], 1200, &s2, &mut g2);
-        assert_eq!(raw.lines[0].segs[0].refs[0].advance, 12, "the advance-12 bake");
+        assert_eq!(raw.lines[0].glyphs[0].advance, 12, "the advance-12 bake");
         assert_eq!(raw.lines[0].segs[0].x, 24 + 4 + 16);
         assert_eq!(raw.lines[0].h, 32.max(g2.island_cell().1), "the mono pitch doubled (32) holds the 27-px cell");
         let gutter = raw.rects.iter().find(|r| r.color == s2.island_rule).expect("the gutter");
@@ -3774,7 +3814,7 @@ pub(crate) mod tests {
         // Nothing at 1.0 moved: the 100% raw island is the advance-6 bake
         // at the 1.0 inset.
         let raw1 = layout_block(&blocks[1], 600, &s1, &mut g1);
-        assert_eq!(raw1.lines[0].segs[0].refs[0].advance, 6);
+        assert_eq!(raw1.lines[0].glyphs[0].advance, 6);
         assert_eq!(raw1.lines[0].segs[0].x, 12 + 2 + 8);
     }
 
@@ -3862,19 +3902,19 @@ pub(crate) mod tests {
                 fp_u32(h, s.bg.unwrap_or(1));
                 fnv(h, &[s.face, s.chrome]);
                 fp_u32(h, s.px.to_bits());
-                fp_u32(h, s.src_item as u32);
-                fp_u32(h, s.src_col as u32);
+                fp_u32(h, l.src_item as u32);
+                fp_u32(h, s.src_col);
                 fp_u32(h, s.obj as u32);
-                for (g, x) in s.refs.iter().zip(s.xs.iter()) {
+                for (i, g) in l.glyphs_of(s).iter().enumerate() {
                     fp_u32(h, g.ch as u32);
                     fp_i32(h, g.advance);
                     fnv(h, &[g.phase]);
-                    fp_i32(h, *x);
+                    fp_i32(h, l.x_of(s, i));
                 }
             }
         }
-        fp_u32(h, laid.rects.len() as u32);
-        for r in laid.rects.iter() {
+        fp_u32(h, laid.under().count() as u32);
+        for r in laid.under() {
             fp_i32(h, r.x);
             fp_i32(h, r.y);
             fp_u32(h, r.w);
@@ -3999,13 +4039,13 @@ pub(crate) mod tests {
                 let segs: Vec<_> = l
                     .segs
                     .iter()
-                    .map(|s| (s.x, s.x_end, s.color, s.bg, s.face, s.px.to_bits(), &s.refs, &s.xs, (s.src_item, s.src_col, s.obj, s.chrome)))
+                    .map(|s| (s.x, s.x_end, s.color, s.bg, s.face, s.px.to_bits(), l.glyphs_of(s), (s.src_col, s.obj, s.chrome)))
                     .collect();
                 alloc::format!("{:?}", (l.y, l.h, l.baseline, l.src_item, l.src_row, segs))
             })
             .collect();
         let mut under = Vec::new();
-        for r in &laid.rects {
+        for r in laid.under() {
             let (a, b) = (r.y.max(top), (r.y + r.h as i32).min(end));
             if a < b {
                 under.push(alloc::format!("{:?}", (r.x, a, r.w, b, r.color)));
@@ -4098,6 +4138,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_picture_that_there_is_no_memory_for_leaves_its_place() {
+        let (sheet, t, media) = documents().pop().unwrap();
+        let mut g = gs();
+        let block = t.frozen_blocks().iter().find(|b| b.items.len() > 20).expect("the document");
+        let full = layout_block_media(block, 600, &sheet, &mut g, Some(&media));
+        let without = crate::short::without_spare(|| layout_block_media(block, 600, &sheet, &mut g, Some(&media)));
+        assert!(!full.images.is_empty() && without.images.is_empty() && without.blobs.is_empty());
+        assert_eq!((without.height, without.rects.len()), (full.height, full.rects.len() + full.images.len()));
+        for i in &full.images {
+            let (w, h) = full.image_size(i);
+            let there = |r: &RectSpec| (r.x, r.y, r.w, r.h, r.color) == (i.x, i.y, w, h, sheet.island_ground);
+            assert!(without.rects.iter().any(there), "the ground of the one at {}", i.y);
+        }
+    }
+
+    #[test]
     fn a_row_asked_for_is_placed_and_stays_whole() {
         for (sheet, t, media) in documents() {
             let mut g = gs();
@@ -4135,7 +4191,7 @@ pub(crate) mod tests {
             assert_eq!(v.height, full.height);
             let most = (700 / pitch + 8) as usize;
             assert!((700 / pitch) as usize <= v.lines.len() && v.lines.len() <= most, "{} lines", v.lines.len());
-            assert!(v.lines.capacity() <= 4 * most + 2 * LOOK_LEAST, "room for {} lines", v.lines.capacity());
+            assert!(v.lines.capacity() <= 4 * most + 2 * LEFT_LEAST, "room for {} lines", v.lines.capacity());
         }
         let v = layout_block_in(b, 600, &s, &mut g, None, View::NONE, None);
         assert_eq!((v.lines.capacity(), v.rects.capacity(), v.height), (0, 0, full.height), "the height alone");
@@ -4393,7 +4449,7 @@ pub(crate) mod tests {
         assert_eq!(laid.lines[0].segs[0].color, s.inst.body_text);
         // The golden's `expandedTile` fragment: 77.578 wide at 12.9 px --
         // 12 glyphs at 6.45 -- reproduced by the free-running advance.
-        let w: i32 = code.refs.iter().map(|r| r.advance).sum();
+        let w = code.x_end - code.x;
         assert!((w - 77).abs() <= 1, "the span is {} wide (golden 77.578)", w);
         let l = daylight_sheet(100);
         let t = inst_transcript(daylight(), build);
@@ -4441,13 +4497,13 @@ pub(crate) mod tests {
         let long = &pre.lines[1];
         let end = long.segs.last().map(|sg| sg.x_end).unwrap();
         assert!(end <= 43 + 720 - 17, "the overflow is cut at the box's inner edge ({end})");
-        assert!(long.segs[0].refs.len() < 200 && long.segs[0].refs.len() > 100);
+        assert!((101..200).contains(&long.segs[0].len));
         assert!(pre.lines[0].segs.iter().all(|sg| sg.color == s.inst.code_body));
         // Legacy: the one island with its rule, uncut.
         let l = daylight_sheet(100);
         let t = inst_transcript(daylight(), build);
         let legacy = layout_block(&t.frozen_blocks()[1], 1000, &l, &mut g);
-        assert_eq!(legacy.lines[1].segs[0].refs.len(), 200);
+        assert_eq!(legacy.lines[1].segs[0].len, 200);
     }
 
     /// A paragraph, an aside of a short paragraph and one word too long for
@@ -4473,7 +4529,8 @@ pub(crate) mod tests {
     /// rounding) short of it.
     fn broken_at(line: &LaidLine, edge: i32) -> bool {
         let sg = line.segs.last().expect("a seg");
-        let step = sg.xs.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        let but_last = &line.glyphs_of(sg)[..sg.len as usize - 1];
+        let step = but_last.iter().map(|g| g.advance).max().unwrap_or(0);
         sg.x_end <= edge && sg.x_end + step + 1 > edge
     }
 
@@ -4831,7 +4888,7 @@ pub(crate) mod tests {
             buf.extend_from_slice(b"The layout is a recursive tree of splits. Leaves own ordered tile stacks; every leaf maintains exactly one expanded tile.\n");
             wire::close(buf, BOp::Zone);
         });
-        let line_text = |l: &LaidLine| -> String { l.segs.iter().flat_map(|sg| sg.refs.iter().map(|r| r.ch)).collect() };
+        let line_text = |l: &LaidLine| -> String { l.glyphs.iter().map(|r| r.ch).collect() };
         let mut g = gs();
         g.set_kerning(true);
         let laid = layout_block(&t.frozen_blocks()[0], 733, &s, &mut g);
