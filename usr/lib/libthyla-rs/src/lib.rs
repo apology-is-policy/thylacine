@@ -2704,7 +2704,8 @@ pub unsafe fn t_srv_peer(connection_handle: i64, out: *mut TSrvPeerInfo) -> i64 
 // poster only. `stripes` is the child's; `console` says whether the child is
 // console-attached now.
 //
-// Returns 0, or -EBADF (no connection of a service this process posted),
+// Returns 0, or -EPERM (the caller may not make out clearances,
+// T_CAP_GRANT_CLEARANCE), -EBADF (no connection of a service this process posted),
 // -ESRCH (no such living child, or the peer is gone), -EINVAL, -EFAULT.
 //
 // Safety: `out` must point to a writable TSrvPeerInfo.

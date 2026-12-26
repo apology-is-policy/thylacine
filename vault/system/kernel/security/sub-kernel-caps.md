@@ -253,13 +253,18 @@ corvus is buggy or compromised**. A compromised corvus can register grants
 for arbitrary stripes, but only a console-attached writer can redeem one, so
 corvus elevating a network process is structurally impossible.
 
-**`/grant` is length-discriminated, and the two kinds are carried on the
-entry rather than inferred later.** A 16-byte write is a hostowner grant; a
-32-byte write is an A-4 clearance grant. The `kind` rides on the table entry
-so a *single* locked lookup at redeem reads it atomically — there is no
-peek-then-redeem window in which a concurrent re-register could flip the
-kind. Every register routes through one `cap_set_entry_locked` that writes
-**all** fields, so a re-register over a slot of the other kind cannot leave
+**A grant waits in the process it is made out to** (`struct Proc.cap_grant`), one at
+most, and a new one replaces it. There is no table and no number of places: a program
+that asks for many grants and takes none keeps nobody else's out, neither the owner's at
+the console nor another user's. `cap_grant_put_locked` looks the target up by its stripes
+among the living Procs of the process table; for stripes that nobody carries the write is
+refused. A child is born with none (tests `devcap.grants_do_not_compete`,
+`devcap.grant_needs_a_living_target`, `devcap.grant_stays_with_its_proc`).
+
+**`/grant` is length-discriminated, and the kind is carried by the
+grant rather than inferred later.** A 16-byte write is a hostowner grant; a
+32-byte write is an A-4 clearance grant. `cap_grant_put_locked` replaces the
+grant **as a whole**, so a re-register over one of the other kind cannot leave
 a stale discriminator behind.
 
 **The two redeem paths differ in gate and in matching rule, deliberately.**
@@ -318,15 +323,14 @@ bounded request can never degrade into an unbounded window.
 
 ## Data structures
 
-`caps_t` is a `u64`. `struct cap_grant_entry` carries state, kind, cap_mask,
-target_stripes, the redemption-window `expiry_ns`, the clearance
-`valid_for_ns` *duration*, and a corvus audit `session_id`. The two time
+`caps_t` is a `u64`. `struct cap_grant` (proc.h, 32 bytes, the last member of
+`struct Proc`) carries cap_mask, the redemption-window `expiry_ns`, the clearance
+`valid_for_ns` *duration*, a corvus audit `session_id`, the kind, the flags and
+`seat_held`. A `cap_mask` of 0 says that none waits, which is what a zeroed Proc
+says; no register accepts an empty mask. The two time
 fields are different things and the comments are careful about it: one
 bounds how long the grant may sit unredeemed, the other how long the
 resulting legate lives.
-
-The table is a fixed `CAP_GRANT_MAX` array in BSS — zero-initialized, and
-`CAP_GRANT_FREE == 0` makes that meaningful.
 
 Each walked leaf Spoor carries a kmalloc'd aux holding **only** a magic
 identifying which file it is; the magic alone discriminates `/grant` from
@@ -334,27 +338,20 @@ identifying which file it is; the magic alone discriminates `/grant` from
 
 ## Concurrency
 
-One irqsave spinlock over the grant table. Expiry is folded into the
-free-slot scan rather than run as a separate sweep, so a stale grant is
-reclaimed by the next registration that needs a slot.
-
-Redeem does exactly one locked lookup, then releases the lock **before**
-mutating `writer->caps`. That release is why the OR must be atomic: once the
-slot is freed, corvus may re-register for the same stripes and a sibling
-thread may redeem concurrently, so a plain read-modify-write would clobber
-the sibling's OR and silently lose a capability. This was hardened as RW-5
-F1.
-
-The redeem now takes **two** locks, and the order is not a free choice: the
-lifecycle lock (`g_proc_table_lock`) is taken **before** the grant table. The
-reverse edge already exists and would close the cycle -- `proc_seat_fail_locked`
-calls `cap_cancel_imperium_pending` and `cap_release_seat_grant` from inside a
-lifecycle hold. Holding lifecycle across the whole redeem is also what makes the
+Everything about a pending grant happens under the lifecycle lock
+(`g_proc_table_lock`): register, redeem, the seat's release and its cancel. The seat's
+two (`cap_release_seat_grant_locked`, `cap_cancel_grant_locked`) and its register run
+inside `proc_seat_op`'s own hold. One lock, so there is no order between two to keep.
+The hold across the whole redeem makes the
 elevation check, the legate stamp and the caps OR one atom against a peer
 thread's `rfork`: publication takes the same lock, so a sharer either exists
 before the check or is published after the caps land, where the fork carve bounds
 the child instead -- by the caps the parent held when its image was cloned as
-well as at the carve.
+well as at the carve. The OR into `writer->caps` stays atomic, because that word has
+readers and writers that do not hold this lock.
+
+An expired grant is cleared by the redeem that finds it, and otherwise stands until it is
+replaced or its Proc is freed; `expiry_ns` alone says whether it can be taken.
 
 ## Invariants enforced
 
@@ -390,14 +387,12 @@ Not yet minted as registry notes; this sweep is what unblocks them.
 
 Everything fails closed with `-1`. A grant whose mask escapes `CAP_GRANTABLE`
 (or `CAP_GRANTABLE_CLEARANCE`) is refused; `target_stripes == 0` is the
-fail-closed sentinel; a zero or over-`u32` `session_id` is refused; a full
-table refuses rather than evicting a live grant. `/grant` and `/use` are
+fail-closed sentinel, and stripes that no living Proc carries are refused; a zero or
+over-`u32` `session_id` is refused. `/grant` and `/use` are
 write-only — reads return `-1`, as does any non-frame write length.
 
-`cap_proc_exit_notify` clears pending grants for a dying Proc's stripes (run
-by its last live thread out, `proc_exit_last_out`; [[sub-kernel-death]]), so
-a grant cannot outlive its intended target and be redeemed by a stripe
-collision later.
+A Proc's end needs no step of its own: a ZOMBIE is not found by a register, a release or
+a cancel, runs no redeem, and its grant is freed with it.
 
 An unknown leaf magic extincts: it means corruption, not a bad argument.
 

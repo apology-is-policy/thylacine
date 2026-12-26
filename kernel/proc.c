@@ -989,6 +989,13 @@ static struct Proc *proc_find_by_pid_walk(struct Proc *root, int pid) {
     return NULL;
 }
 
+struct Proc *proc_find_by_stripes_locked(u64 stripes) {
+    if (stripes == 0) return NULL;
+    for (struct Proc *q = kproc(); q; q = proc_walk_next(kproc(), q))
+        if (q->stripes == stripes && q->state == PROC_STATE_ALIVE) return q;
+    return NULL;
+}
+
 struct Proc *proc_find_by_pid(int pid) {
     irq_state_t s = proc_table_lock_acquire();
     struct Proc *p = proc_find_by_pid_walk(kproc(), pid);
@@ -3457,7 +3464,7 @@ int proc_set_seat_client(struct Proc *p) {
 // Ordinary pixels come back only through SEAT_RESTORED, never from here.
 static void proc_seat_fail_locked(void) {
     bool owns_episode = g_seat.phase == SEAT_EXCLUSIVE;
-    cap_cancel_imperium_pending(g_seat.grant_stripes, g_seat.grant_session);
+    cap_cancel_grant_locked(g_seat.grant_stripes, g_seat.grant_session);
     g_seat.grant_stripes = g_seat.grant_session = 0;
     g_seat.phase = SEAT_FAILED;
     seat_zero(g_seat.keys, sizeof(g_seat.keys));
@@ -3562,9 +3569,9 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
             (g_seat.phase == SEAT_RESTORING || g_seat.phase == SEAT_FAILED)) {
         for (u32 i = 0; i < sizeof(g_seat.held); i++) if (g_seat.held[i]) goto done;
         bool failed = g_seat.phase == SEAT_FAILED;
-        // Physical restore + release drainage have completed. This grant-lock
-        // release is the authority commit, ordered with failure by our lock.
-        if (g_seat.grant_stripes && !cap_release_seat_grant(
+        // Physical restore + release drainage have completed. This release is the
+        // authority commit, ordered with failure by our lock.
+        if (g_seat.grant_stripes && !cap_release_seat_grant_locked(
                 g_seat.grant_stripes, g_seat.grant_session)) {
             proc_seat_fail_locked(); goto done;
         }
@@ -3605,9 +3612,10 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
             args[i] = 0;
             for (u32 j = 0; j < 8; j++) args[i] |= (u64)m->data[i * 8 + j] << (j * 8);
         }
-        // g_proc_table_lock -> grant lock is also the proc-exit order.
-        // Owner death/timeout and publication therefore cannot cross this gate.
-        long granted = cap_register_seat_grant(p, args[0], args[1], args[2], args[3], args[4]);
+        // The grant waits under this same lock, so an owner's death or a timeout
+        // cannot cross its publication.
+        long granted = cap_register_seat_grant_locked(p, args[0], args[1], args[2], args[3],
+                                                      args[4]);
         if (granted >= 0) {
             g_seat.grant_stripes = args[1];
             g_seat.grant_session = (u32)args[3];
@@ -5472,7 +5480,7 @@ void exits_note(const char *name) {
 // Never earlier: a thread that is not the last may leave a Proc that lives on,
 // as a doomed thread leaves an exec's (ARCH 7.3.3). The Proc's /srv services
 // are tombstoned and their backlogs drained to EOF (specs/corvus.tla
-// ServiceTombstone) and its pending /cap grants dropped; then its handles close
+// ServiceTombstone); then its handles close
 // (`close`); then the weft shares the kernel never claimed go with their I-30
 // pins (weft.tla ShareBoundedByFlow). The weft release follows the close, whose
 // first step quiesces the Proc's devices, because a pin can be a DMA or hostmem
@@ -5480,7 +5488,6 @@ void exits_note(const char *name) {
 // locks, so this runs with no lock held.
 static void proc_exit_last_out(struct Proc *p, bool close) {
     srv_proc_exit_notify(p);
-    cap_proc_exit_notify(p);
     if (close) {
         exit_close_test_window();
         proc_close_handles_at_exit(p);

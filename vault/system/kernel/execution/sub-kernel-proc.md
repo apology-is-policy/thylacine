@@ -644,7 +644,7 @@ and 424 with the reaper's folds: `reaped_run_ns`, `reaped_kstack_peak`,
 `proc_cpu_ns` and `proc_kstack_peak` start from; 432 with thread-model C3's
 `threads_lock` and `live_threads`; 456 with C5's `exec_task` and `exec_rendez`,
 and still 456 with C6's `thread_budget`, in the pad after `page_budget` at
-offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, 560 with `login_sid`, at the end). Worth naming because the struct is
+offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, 560 with `login_sid`, 592 with `cap_grant`, at the end). Worth naming because the struct is
 otherwise grown strictly by appending, with **every** load-bearing offset
 individually `_Static_assert`ed and each assert carrying the reason its field
 landed where it did. `magic` is at offset 0 so SLUB's

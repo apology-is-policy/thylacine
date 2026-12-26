@@ -507,7 +507,7 @@ The Proc that issues ADMIN_ELEVATE is the Proc that redeems and is elevated: cor
 
 A kernel device, `cap`, exposes two write-only files:
 
-- **`grant`** — corvus writes `{ cap, identity_tag }`. The kernel gates the write on the writer holding `CAP_GRANT_HOSTOWNER` and records a *pending grant* in a small bounded table keyed by identity tag. At most one pending grant per tag (a re-register replaces it); pending grants carry a short expiry and are dropped on the target Proc's death. v1.0 has two grant shapes: the **hostowner grant** (`cap == CAP_HOSTOWNER`), gated on the writer holding `CAP_GRANT_HOSTOWNER`; and **A-4's clearance grant** -- `{ cap_set, valid_until, session_id }` keyed by identity tag, gated on the writer holding `CAP_GRANT_CLEARANCE` (the legate path; IDENTITY-DESIGN §9.8 + §5.7). corvus alone holds either grant capability.
+- **`grant`** — corvus writes `{ cap, identity_tag }`. The kernel gates the write on the writer holding `CAP_GRANT_HOSTOWNER` and leaves a *pending grant* with the living Proc that carries the tag. At most one waits for a Proc (a re-register replaces it), and it waits in the Proc itself: grants do not compete for places, so a program that asks for many and takes none keeps nobody else's out. A pending grant carries a short expiry and ends with its Proc; for a tag that no living Proc carries the write is refused. v1.0 has two grant shapes: the **hostowner grant** (`cap == CAP_HOSTOWNER`), gated on the writer holding `CAP_GRANT_HOSTOWNER`; and **A-4's clearance grant** -- `{ cap_set, valid_until, session_id }` keyed by identity tag, gated on the writer holding `CAP_GRANT_CLEARANCE` (the legate path; IDENTITY-DESIGN §9.8 + §5.7). corvus alone holds either grant capability.
 - **`use`** — any Proc writes a redeem request. The kernel looks up a pending grant for *the writer's own* kernel-stamped identity tag; it consumes the pending grant (one-shot). For a **hostowner grant** it ORs `CAP_HOSTOWNER` into `current->caps` **iff** the writer holds `PROC_FLAG_CONSOLE_ATTACHED` (the load-bearing kernel gate). For a **clearance grant** (A-4) it stamps `current->caps |= cap_set & self_restriction` and records the legate context (`legate_scope_id` / `legate_session_id` / `legate_valid_until`); console attachment is **not** required for ordinary clearance -- the level's `auth_required` is enforced corvus-side (the trusted path for high-stakes, §5.7) before the grant is ever registered. The A-4 finer elevation-only caps `CAP_DAC_OVERRIDE` / `CAP_CHOWN` / `CAP_KILL` (split out of `CAP_HOSTOWNER`) join `CAP_ELEVATION_ONLY`, so the `rfork` strip -- the P5-hostowner I-2 hole, closed in A-4-pre -- covers them all.
 
 **Two capabilities, two roles.**
@@ -665,6 +665,11 @@ target differs:
   given authority on this user's word.
 - The LEVEL says whether it may go to a child (`to_child`). Of the built-in ones only `jit` does. A level
   that acts on other people's files or processes is asked for by the program that will use it.
+- **Who holds the parent's connection speaks for the parent.** corvus judges the process that opened the
+  connection, and cannot see which process wrote on it. Under verb 18 that was harmless: the grant went to
+  the opener, whoever had asked. Under this verb a child that was given its parent's connection could have
+  a grant made out to itself. So a program that confines its children keeps its connection to corvus from
+  them (close-on-exec, and never offered over a channel).
 - The child has to take it (`SYS_CAP_USE`), within the redemption window and under the kernel's gates for
   every redeem (an image that is debugged or shared gains nothing). A program that does not ask holds
   nothing more than before.
@@ -792,7 +797,8 @@ corvus calls `SYS_SRV_PEER` **per request**; it never caches the result on its o
 
 **The peer's child** (vote 238, 2026-12-26). `SYS_SRV_PEER_CHILD(connection_handle, child_pid, out_va)`
 answers the same record for a living direct child of the connection's peer, for the service's poster
-only. The peer is found by its stripes and the child in the peer's own list of children, in one walk under the
+only, and only if it holds `CAP_GRANT_CLEARANCE` (`-T_E_PERM`): the peer showed itself to the service by
+connecting, its child did not. The peer is found by its stripes and the child in the peer's own list of children, in one walk under the
 process-table lock. No such child, a dead one, another's child, and a peer that is gone are one answer
 (`-T_E_SRCH`). Its one user is verb 22 (section 5.7).
 

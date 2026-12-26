@@ -228,7 +228,7 @@ neither reads nor writes that one's flag; it is a socket with path 0 that waits.
 post starts with the flag off. Tests `devsrv.listener_is_a_socket`,
 `devsrv.listener_nowait`, `devsrv.accept_lifetime`.
 
-**`SYS_SRV_PEER_CHILD`** (`sys_srv_peer_child_for_proc`) — the same record for a living direct child of the
+**`SYS_SRV_PEER_CHILD`** (`sys_srv_peer_child_for_proc`; the caller holds `CAP_GRANT_CLEARANCE`) — the same record for a living direct child of the
 peer, named by its pid; behind the same gate. corvus makes a grant out to the stripes in it, for a process that
 was born without a root and cannot ask (CORVUS-DESIGN.md 5.7). Whoever is not the peer's own living child is
 ESRCH, one answer. Tests: `devsrv.srv_peer_child`, `devsrv.srv_peer_child_gate`.

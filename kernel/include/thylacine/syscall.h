@@ -3015,9 +3015,14 @@ enum {
     //                           `flags` and the identity are the CHILD's, `console` says
     //                           whether the child is console-attached now, `alive` is 1
     //
+    // The caller holds CAP_GRANT_CLEARANCE. A peer shows itself to a service by
+    // connecting; its child did not, so what it holds is told only to the one that may
+    // make a grant out to it.
+    //
     // The child is looked up in the peer's own list of children, in the same walk that
     // finds the peer by its stripes. The answer is a moment's: a grant is made out to
     // the stripes in it, which no other process ever carries.
+    //   -T_E_PERM   the caller does not hold CAP_GRANT_CLEARANCE
     //   -T_E_BADF   not an accepted connection of a service the caller posted
     //   -T_E_INVAL  child_pid is 0 or no pid can be that large
     //   -T_E_SRCH   the peer is gone, or it has no living direct child of that pid

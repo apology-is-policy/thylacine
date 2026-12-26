@@ -13321,6 +13321,8 @@ VISIBLE_IF_KERNEL_TESTS
 s64 sys_srv_peer_child_for_proc(struct Proc *p, hidx_t conn_h, u64 child_pid,
                                 struct srv_peer_info *out) {
     if (!p || !out)                                return -T_E_INVAL;
+    if (!(__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & (caps_t)CAP_GRANT_CLEARANCE))
+        return -T_E_PERM;
     if (child_pid == 0 || child_pid > 0x7FFFFFFFu) return -T_E_INVAL;
 
     u64  peer_stripes = 0;

@@ -1642,6 +1642,7 @@ static bool family_up(struct peer_family *f) {
     proc_test_link_child(f->peer, f->child);
     proc_test_link_child(f->child, f->grandchild);
     proc_test_link_child(f->sibling, f->nephew);
+    f->service->caps |= CAP_GRANT_CLEARANCE;
     int svc = post_svc_byte(f->service, "corvus", 6);
     struct Spoor *cs = svc >= 0 ? connect_byte(f->peer, "corvus") : NULL;
     if (!cs || handle_alloc(f->peer, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs) < 0) return false;
@@ -1719,6 +1720,13 @@ void test_devsrv_srv_peer_child_gate(void) {
     hidx_t conn = (hidx_t)f.conn;
     u64 pid = (u64)f.child->pid;
 
+    // The capability first; then each who holds it is refused for its own reason.
+    f.service->caps &= ~(caps_t)CAP_GRANT_CLEARANCE;
+    s64 without = sys_srv_peer_child_for_proc(f.service, conn, pid, &info);
+    f.service->caps |= CAP_GRANT_CLEARANCE;
+    f.sibling->caps |= CAP_GRANT_CLEARANCE;
+    f.peer->caps |= CAP_GRANT_CLEARANCE;
+    CHILD_CHECK(without == -T_E_PERM, "the poster of a service that makes out no clearances");
     CHILD_CHECK(sys_srv_peer_child_for_proc(f.sibling, conn, pid, &info) == -T_E_BADF,
         "a process without the connection asks nothing");
     struct Handle eh;
