@@ -25,8 +25,10 @@ srv_drain_buggy_falls_at_end:Temporal
 srv_drain_buggy_silent_teardown:Temporal
 srv_drain_buggy_silent_link:NoStrand"
 export JAVA_OPTS="${JAVA_OPTS:--Xmx900m}"
-one() {   # cfg, wanted
-    java $JAVA_OPTS -Djava.io.tmpdir="$TMP" -cp "$JAR" tlc2.TLC -workers 1 -deadlock \
+one() {   # cfg, wanted. A temporary directory each: every TLC unpacks the
+          # standard modules into it, and two that share one parse half a file.
+    mkdir "$TMP/$1.tmp"
+    java $JAVA_OPTS -Djava.io.tmpdir="$TMP/$1.tmp" -cp "$JAR" tlc2.TLC -workers 1 -deadlock \
         -lncheck final -metadir "$TMP/$1" -config "$1.cfg" srv_drain.tla > "$TMP/$1.log" 2>&1
     rc=$?
     case $2 in
