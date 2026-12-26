@@ -3602,6 +3602,10 @@ dropped at its exit, and every walk re-wakes a holder blocked in an unwinding
 wait. The walk may pick ANY candidate in the model, so the preference order is
 the tests' to pin, not this model's.
 
+A wait that only CPUs bound (`sleep_brief`, the one for a fork's copy) is no wait
+to this model: its thread is in `pre`, as one that runs. So it hands nothing off,
+and it stays a candidate (`fork_copy.who_waits`).
+
 Revised while the code was written (same day, before any of it was built). The
 walk's re-check reads a thread's mask and handler flag without the lock their
 owner writes them under, so for a thread that is not blocked it can read a

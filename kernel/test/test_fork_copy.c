@@ -102,6 +102,8 @@ static bool fc_waiting(void) {
     return !poll_waiter_list_empty(&g_fc.p->as->copy_waiters) || addrspace_turns_for_test(g_fc.p->as) > 1u;
 }
 static bool fc_settled(void) { return fc_waiting() || fc_done(); }
+// It is in the list a moment before it sleeps, and in that moment it still looks for a stop itself.
+static bool fc_asleep(void)  { return __atomic_load_n(&g_fc.peer->rendez_blocked_on, __ATOMIC_ACQUIRE) != NULL; }
 
 static void fc_peer(void *arg) {
     (void)arg;
@@ -116,7 +118,8 @@ static void fc_gap(struct AddrSpace *as) {
         ready(g_fc.peer);
         if (!fc_until(fc_settled)) g_fc.error = "the sibling neither waits nor ends";
         g_fc.slept = fc_waiting();
-        if (g_fc.slept && g_fc.meanwhile && !g_fc.meanwhile(g_fc.p)) g_fc.error = "what is done meanwhile";
+        if (g_fc.slept && g_fc.meanwhile && !(fc_until(fc_asleep) && g_fc.meanwhile(g_fc.p)))
+            g_fc.error = "what is done meanwhile";
     }
     g_fc.early = fc_done();
 }
@@ -365,7 +368,7 @@ static bool fc_handler_then_another(struct Proc *p) { g_fc.meanwhile = fc_anothe
 
 // The call was promised not to wait (SYS_NOTED's NINTR), so it is over whatever the row says.
 static bool fc_native_row(struct Proc *p) {
-    return sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT, NOTE_DISP_RESTART) == 0 && fc_handler(p);
+    return fc_handler(p) && sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT, NOTE_DISP_RESTART) == 0;
 }
 static bool fc_note_promised(struct Proc *p) {
     current_thread()->note_break = NOTE_BREAK_NOW;

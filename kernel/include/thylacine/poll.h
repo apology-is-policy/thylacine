@@ -429,8 +429,7 @@ bool poll_waiter_list_empty(struct poll_waiter_list *l);
 // spin its retry. srvconn_client_recv has the same rule for the same reader.
 int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock);
 
-// The same as a brief wait (sleep_brief, rendez.h): SLEEP_OK, or SLEEP_INTR for a death that is
-// decided.
+// The same as a brief wait (sleep_brief, rendez.h), which SLEEP_INTR ends for the same reasons.
 int poll_block_brief_locked(struct poll_waiter_list *l, spin_lock_t *lock);
 
 // A walk owed to a hook list (operator vote 13; specs/poll_owed.tla). A

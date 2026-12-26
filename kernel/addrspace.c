@@ -291,8 +291,8 @@ void addrspace_private_end(struct AddrSpace *as) {
 // The space stands still while a fork copies it (ARCH 6.5; specs/fork_copy.tla).
 // =============================================================================
 
-// Asleep until copy_waiters is walked; the lock is let go meanwhile, and held again. False: the
-// thread is to die. The hook is listed in the hold that looked, and what is waited for changes
+// Asleep until copy_waiters is walked; the lock is let go meanwhile, and held again. False: a
+// death is decided, or a stop has ended the wait (t->stop_unwound). The hook is listed in the hold that looked, and what is waited for changes
 // in a hold before its walk, so none is missed (fork_copy.tla, BUGGY_LATE_REGISTER). A copy
 // waits for nothing but a CPU, so the wait is a brief one: no note cuts it short, and to the
 // choice of who takes a note the thread is as good as running.
@@ -426,8 +426,9 @@ static int turn_called(void *arg) { return __atomic_load_n(&((struct copy_turn *
 
 // Asleep until it is called, or until then if that is not 0. The lock and the answer are as
 // copy_sleep's. Not a brief wait: the first of the forks helps with what others unmap, and they
-// may unmap for as long as they like, so a terminate latch ends it. A stop is as long as its debugger or its shell likes, and the forks behind it
-// may be another Proc's: the thread gives its turn back, parks, and asks again.
+// may unmap for as long as they like, so a terminate latch ends it. A stop is as long as its
+// debugger or its shell likes, and the forks behind it may be another Proc's: the thread gives
+// its turn back, parks, and asks again.
 static bool turn_sleep(struct AddrSpace *as, struct copy_turn *me, u64 until) {
     struct Thread *t = current_thread();
     me->called = false;

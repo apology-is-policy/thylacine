@@ -155,7 +155,7 @@ int tsleep(struct Rendez *r, int (*cond)(void *), void *arg, u64 until) {
     return TSLEEP_TIMEDOUT;
 }
 int  wakeup(struct Rendez *r) { (void)r; FAIL("a fork waits for a turn that another gives back"); return 0; }
-int  poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) { (void)l; spin_unlock(lock); return waits_for_a_copy("for its end"); }
+int  poll_block_brief_locked(struct poll_waiter_list *l, spin_lock_t *lock) { (void)l; spin_unlock(lock); return waits_for_a_copy("for its end"); }
 void poll_waiter_list_init(struct poll_waiter_list *l) { (void)l; }
 void poll_waiter_list_wake(struct poll_waiter_list *l) { (void)l; }
 int  proc_stop_sleeper_park(struct Thread *t) { (void)t; FAIL("nobody is stopped here"); return SLEEP_INTR; }

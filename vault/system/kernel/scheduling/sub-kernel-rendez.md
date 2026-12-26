@@ -93,14 +93,6 @@ that are not obvious.
   run to absorb it reads as unsettled to the debugger. The parent suspends,
   on another rendez, take the latch's wake and absorb it. The registration
   and the death wake are `sleep`'s own, so [[inv-i9]] holds unchanged.
-- `sleep_brief(r, cond, arg)` (2026-12-26) is for a wait that nothing but CPUs bounds: the wait
-  for a fork's copy ([[sub-kernel-addrspace]]), through `poll_block_brief_locked`. It publishes
-  no kind, so to the pick of a caught note the thread is in no wait: it may be designated and
-  keeps what it is designated for. Published as a wait that holds, it made a sibling's `poll`
-  end with `-T_E_INTR` in its place (audit round 41, F1). And only a death that is decided ends
-  it (`thread_death_decided`: group death, an exec's doom, or a committed death), not a terminate
-  latch, which would decide a death that the queue has behind a handler (F2). A wait that a
-  server, a peer or a person can stretch must not use it.
   `el0_return_stop_check`, the tail's stop park, has had a third caller since
   2026-10-05, after the two tails: the notes leg, which
   parks for a stop it applied itself (an uncaught `tty:susp`) before the
@@ -108,6 +100,15 @@ that are not obvious.
   leg, masked, on a kernel thread and requires the park on `debug_rendez` and
   no return until the stop lifts; a `child_exit` is its control, one variable
   away ([[sub-kernel-notes]]).
+- `sleep_brief(r, cond, arg)` (2026-12-26) is for a wait that nothing but CPUs bounds: the wait
+  for a fork's copy ([[sub-kernel-addrspace]]), through `poll_block_brief_locked`. It publishes
+  no kind, so to the pick of a caught note the thread is in no wait: it may be designated and
+  keeps what it is designated for. Published as a wait that holds, it made a sibling's `poll`
+  end with `-T_E_INTR` in its place (audit round 41, F1). And only a death that is decided ends
+  it (`thread_death_decided`: group death, an exec's doom, or a committed death), not a terminate
+  latch, which would decide a death that the queue has behind a handler (F2). A stop ends it
+  where the caller has set `stop_unwinds`, as `addrspace_await_copy` does. A wait that a server,
+  a peer or a person can stretch must not use it.
 - `wakeup(r)` wakes the at-most-one sleeper; a no-op if none. Returns
   whether it woke anyone. Safe from IRQ context.
 - **The producer's obligation**: make `cond` true *before* calling
