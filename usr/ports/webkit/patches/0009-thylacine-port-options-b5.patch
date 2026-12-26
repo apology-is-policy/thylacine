@@ -1,6 +1,6 @@
-From 58b3241981067934fd7ef111200e50a54bf0fa73 Mon Sep 17 00:00:00 2001
+From b7718e5e6465c34b1e3c4a903ec24e1d571af174 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 07:07:25 +0100
+Date: Sat, 26 Dec 2026 07:18:13 +0100
 Subject: [PATCH 09/12] thylacine: B-5 the port's options and its platform
  files
 

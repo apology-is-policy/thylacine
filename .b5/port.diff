@@ -566,10 +566,10 @@ index 3ee3ad8..c31e512 100644
              int fd;
 diff --git b/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
 new file mode 100644
-index 0000000..9e8ac1b
+index 0000000..d58ae27
 --- /dev/null
 +++ b/Source/WebKit/PlatformThylacine.cmake
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,124 @@
 +include(Headers.cmake)
 +include(Platform/Curl.cmake)
 +include(Platform/Skia.cmake)
@@ -680,6 +680,7 @@ index 0000000..9e8ac1b
 +    "${WEBKIT_DIR}/UIProcess/CoordinatedGraphics"
 +    "${WEBKIT_DIR}/UIProcess/Launcher/thylacine"
 +    "${WEBKIT_DIR}/UIProcess/playstation"
++    "${WEBKIT_DIR}/UIProcess/thylacine"
 +    "${WEBKIT_DIR}/WebProcess/WebPage/CoordinatedGraphics"
 +)
 +

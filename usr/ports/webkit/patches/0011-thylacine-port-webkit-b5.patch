@@ -1,6 +1,6 @@
-From 0ffcf7c0800124e1fa18d97000a3c2201b7b86b7 Mon Sep 17 00:00:00 2001
+From 3ca56cdde552e6ba9f9246da0335d0d792c9957a Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 07:07:27 +0100
+Date: Sat, 26 Dec 2026 07:18:14 +0100
 Subject: [PATCH 11/12] thylacine: B-5 WebKit2: one program for every process,
  a page painted for its caller
 
@@ -24,7 +24,7 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  Source/WebKit/Platform/IPC/Connection.h       |   2 +-
  .../Platform/IPC/unix/ConnectionUnix.cpp      |   4 +-
- Source/WebKit/PlatformThylacine.cmake         | 123 +++++++++++++
+ Source/WebKit/PlatformThylacine.cmake         | 124 ++++++++++++++
  Source/WebKit/Shared/API/c/WKBase.h           |   2 +-
  Source/WebKit/Shared/NativeWebKeyboardEvent.h |   5 +
  Source/WebKit/Shared/NativeWebMouseEvent.h    |   5 +
@@ -66,7 +66,7 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../LayerTreeHostPlayStation.cpp              |   2 +-
  Source/WebKit/WebProcess/WebPage/WebPage.cpp  |   4 +-
  .../thylacine/WebProcessMainThylacine.cpp     |  63 +++++++
- 44 files changed, 972 insertions(+), 43 deletions(-)
+ 44 files changed, 973 insertions(+), 43 deletions(-)
  create mode 100644 Source/WebKit/PlatformThylacine.cmake
  create mode 100644 Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
  create mode 100644 Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
@@ -116,10 +116,10 @@ index 3ee3ad88d8..c31e512789 100644
              int fd;
 diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
 new file mode 100644
-index 0000000000..9e8ac1b9d7
+index 0000000000..d58ae27028
 --- /dev/null
 +++ b/Source/WebKit/PlatformThylacine.cmake
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,124 @@
 +include(Headers.cmake)
 +include(Platform/Curl.cmake)
 +include(Platform/Skia.cmake)
@@ -230,6 +230,7 @@ index 0000000000..9e8ac1b9d7
 +    "${WEBKIT_DIR}/UIProcess/CoordinatedGraphics"
 +    "${WEBKIT_DIR}/UIProcess/Launcher/thylacine"
 +    "${WEBKIT_DIR}/UIProcess/playstation"
++    "${WEBKIT_DIR}/UIProcess/thylacine"
 +    "${WEBKIT_DIR}/WebProcess/WebPage/CoordinatedGraphics"
 +)
 +
