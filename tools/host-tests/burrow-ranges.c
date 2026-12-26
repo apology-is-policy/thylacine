@@ -19,8 +19,8 @@
 //   - memory that is lent, and a device's buffer, are paid for by the account of whoever maps
 //     them, once however many mappings, pieces and spaces that is, until the call that takes
 //     the last away returns;
-//   - no leaf names a page that is gone, writes into a page that a fork shares, or admits
-//     more than its mapping;
+//   - no leaf names a page that is gone, writes into a page that a fork shares (but for a
+//     child that is being discarded), or admits more than its mapping;
 //   - what sends its leaves ahead lets the lock go after 256 of them, and not before;
 //   - a space that a fork copies stands still: a call that would change it, or a touch that
 //     needs a leaf, changes nothing. A store through a leaf that is still there goes on, and
@@ -148,6 +148,7 @@ static u32 leaves_in(int s) {
 }
 
 static bool busy(int s);
+static bool forks_beside(int s);
 static enum kind kind_of(const struct Vma *v) {
     if (!v->burrow)                     return GUARD;
     if (v->flags & VMA_FLAG_SHARED_IN)  return SHARED;
@@ -236,8 +237,9 @@ static u32 look_at_mappings(int s, const char *when, u32 *shared_in, u32 *pays) 
     for (struct Vma *v = g_proc[s]->as->vmas; v; v = v->next, n++) {
         if (v->vaddr_start < end || v->vaddr_end <= v->vaddr_start) FAIL("%s: the list is out of order", when);
         if (v->next && v->next->prev != v)                          FAIL("%s: the list's links differ", when);
-        if (v->next && v->burrow && v->next->burrow == v->burrow &&
-            ((v->next->flags ^ v->flags) & (VMA_FLAG_COW | VMA_FLAG_WHOLE)))
+        // The last walk of a copy flags them, and it pauses too. Nobody asks until it has ended.
+        const u32 alike = VMA_FLAG_WHOLE | (g_proc[s]->as->copying ? 0 : VMA_FLAG_COW);
+        if (v->next && v->burrow && v->next->burrow == v->burrow && ((v->next->flags ^ v->flags) & alike))
             FAIL("%s: two pieces of one mapping are not alike", when);
         end = v->vaddr_end;
         see(v->burrow);
@@ -261,7 +263,7 @@ static u32 look_at_mappings(int s, const char *when, u32 *shared_in, u32 *pays) 
             if (l->page != pg) FAIL("%s: space %d leaf %u names another page", when, s, i);
             if (!(v->prot & VMA_PROT_READ) || (l->writes && !(v->prot & VMA_PROT_WRITE)))
                 FAIL("%s: space %d leaf %u admits more than its mapping", when, s, i);
-            if (l->writes && kind == LAZY && pg->cow_share != 1)
+            if (l->writes && kind == LAZY && pg->cow_share != 1 && !forks_beside(s))
                 FAIL("%s: space %d leaf %u writes into a page that a fork shares", when, s, i);
         }
     }
@@ -325,7 +327,7 @@ static void look(int s, const char *when) {
 // ---- Calls in progress ----------------------------------------------------------------
 
 enum what { UNMAP, RELEASE, MAP_OVER, PROTECT, FORK };
-struct call { int space; enum what what; u64 lo, hi, at; u32 leaving, pauses; bool taken; };
+struct call { int space; enum what what; u64 lo, hi, at; u32 leaving, pauses; bool taken; const struct Thread *by; };
 static struct call g_call[2 * DEPTH];
 static int  g_depth;
 static bool g_alone, g_quiet;           // no sibling has a turn: never, or not now
@@ -339,9 +341,17 @@ static u32 unmaps_in(const struct AddrSpace *as) {
     for (struct vma_gone *g = as->leaving; g; g = g->next) n++;
     return n;
 }
+// Whether a fork of the space is at work and its copy is not running. One that failed gives
+// the pages back that its child had, while siblings go on: such a page has two holders for a
+// moment, and a sibling writes to it. Nobody ever runs in that child.
+static bool forks_beside(int s) {
+    for (int i = 0; i < g_depth; i++)
+        if (g_call[i].what == FORK && g_call[i].space == s && g_proc[s]->as->copying != g_call[i].by) return true;
+    return false;
+}
 static struct call *enter(int s, enum what what, u64 lo, u64 hi) {
     g_call[g_depth] = (struct call){ .space = s, .what = what, .lo = lo, .hi = hi, .at = lo,
-                                     .leaving = unmaps_in(g_proc[s]->as) };
+                                     .leaving = unmaps_in(g_proc[s]->as), .by = g_thread };
     g_walked = 0;
     return &g_call[g_depth++];
 }
@@ -655,6 +665,11 @@ static void wake(u32 q) {
     leave(0);
     unmaps_seen(s, -linked);
 }
+static bool wanted(const struct call *c) {
+    for (u64 va = c->lo; va < c->hi; va += PAGE_SIZE)
+        if (g_want[c->space][index_(va)].kind != NOTHING) return true;
+    return false;
+}
 // While another frees what is dead, or at its end.
 static void offered(void) {
     const u32 q = rnd(2);
@@ -662,9 +677,10 @@ static void offered(void) {
     const bool dying = g_dying;
     const u32 walked = g_walked, depth = (u32)g_depth;
     g_thread++;
-    // Between an unmap's hold and its first gap nobody has told the shadow.
+    // Between an unmap's hold and its first gap nobody has told the shadow. An unmap of what
+    // was empty before may still be helping another, ahead of its hold.
     struct call *c = depth ? &g_call[depth - 1] : NULL;
-    if (c && c->what == UNMAP && !vma_next_overlap_in(g_proc[c->space]->as, c->lo, c->hi)) taken(c);
+    if (c && c->what == UNMAP && wanted(c) && !vma_next_overlap_in(g_proc[c->space]->as, c->lo, c->hi)) taken(c);
     wake(q);
     g_ended_inside += depth > 0;
     g_thread--;
@@ -758,11 +774,12 @@ static void fork_(int s, int child) {
     // Its work: each mapping once in the copy and once in the last walk, and each page and
     // each node of the child's index. A hold may take a few nodes more than its share.
     u64 work = 2ull * as->vma_count + as->page_count;
-    struct Burrow *last = NULL;
     for (struct Vma *v = as->vmas; v; v = v->next) {
-        if (kind_of(v) != EAGER || v->burrow == last) continue;
-        block(last = v->burrow, child, true);
-        work -= burrow_backing_pages(last->size);
+        const struct Vma *u = as->vmas;         // the first piece of a block, which another may part
+        while (u != v && u->burrow != v->burrow) u = u->next;
+        if (kind_of(v) != EAGER || u != v) continue;
+        block(v->burrow, child, true);
+        work -= burrow_backing_pages(v->burrow->size);
         g_blocks_forked++;
     }
     look(child, "in the child");             // what it pays for is part of the work
@@ -936,6 +953,23 @@ static void many(int s) {
     }
 }
 
+// A fork of so many that each of its two walks over them has to pause, whatever the seed.
+static void fork_many(void) {
+    int s = 0, child = 0;
+    while (s < SPACES && !g_proc[s]) s++;
+    while (child < SPACES && (child == s || busy(child))) child++;
+    if (s == SPACES || child == SPACES) return;         // a sleeping thread has the other two
+    g_proc[s]->as->vma_count -= g_count_bias[s];        // room for all of them
+    g_count_bias[s] = 0;
+    unmap_range(s, WIN_LO, addr(WIN));
+    look(s, "with nothing mapped");         // and forgets the blocks that went
+    while (g_proc[s]->as->vma_count < 600) many(s);
+    const u64 forks = g_forks;
+    fork_(s, child);
+    if (g_forks != forks + 1)
+        FAIL("a fork of %u mappings is refused: %u pages of %u", g_proc[s]->as->vma_count, g_proc[s]->as->page_count, g_proc[s]->as->page_budget);
+}
+
 static void any_call(void) {
     int s = g_depth && rnd(4) ? g_call[g_depth - 1].space : (int)rnd(SPACES);
     if (!g_proc[s]) s = 0;
@@ -1026,6 +1060,7 @@ int main(int argc, char **argv) {
         }
         g_fail_structs = g_fail_pages = g_no_room = 0;
         g_may_die = false;
+        if (g_alone && r + 1 == rounds) fork_many();
         if (rnd(2)) server(false);          // a mapping of a program's is then the last
         for (int s = SPACES - 1; s >= 0; s--) if (g_proc[s]) space_end(s);
         server(false);

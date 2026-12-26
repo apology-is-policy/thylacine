@@ -238,7 +238,9 @@ copy.
 **The last walk** is made whatever became of the copy, also by a thread that is to die. It takes
 away what the copy parked in the parent, the cursors and the twins of the stakes. And if the
 child lives, it flags the parent's mappings `VMA_FLAG_COW`. That flag is never cleared, so a
-fork that failed sets none: the parent pays some faults and never learns of it. Nobody can miss
+fork that failed sets none: the parent pays some faults and never learns of it. The failed
+child is discarded after the copy has ended, so until then a page of the parent can count two
+holders and have a writable leaf: the second is a child in which nothing ever runs. Nobody can miss
 a flag before that, for a fault waits. The walk goes in pieces as well.
 
 Tests: `fork_copy.*` (a sibling thread in the middle of a copy: who waits, who does not, the

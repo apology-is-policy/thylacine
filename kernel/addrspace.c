@@ -636,6 +636,9 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
         // which drops every mapping ref, which frees every Burrow this call
         // cloned, which puts back every COW share it took. Nothing needs a
         // bespoke unwind -- which is why every failure above simply returns false.
+        // The siblings go on meanwhile. The source is not flagged, so one of them may get a
+        // writable leaf on a page whose count is still two: the other holder is this child,
+        // in which nothing ever ran or will.
         addrspace_unref(dst);
         return NULL;
     }
