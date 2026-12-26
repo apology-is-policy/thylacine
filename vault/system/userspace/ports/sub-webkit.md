@@ -130,10 +130,12 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
   since gcpark no collector path reaches it: the conservative scan reads the
   stack image a thread parks when it releases heap access (see Mechanism).
 
-- `/webkit/pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]` ends with 0 only when the page
+- `/webkit/pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]` ends with 0 only when the page
   loaded, its view was told that pixels changed, and the picture was written; with 1 for a page that
   did not load, a page process that ended, or SECONDS gone by; with 2 for wrong arguments.
   `--find` marks every place of TEXT first, and ends with 1 when the page has none.
+  `--agent` sends TEXT as the user agent. The port's own names Thylacine, so a test that loads a page of a
+  server outside the project gives another one.
 - The engine is three processes of ONE program. The launcher starts the file that the client named
   (`WKContextConfigurationSetWebProcessPath`; `/webkit/webkit` when it named none) and says the
   role in `argv[0]`: `WebKitWebProcess` or `WebKitNetworkProcess`.

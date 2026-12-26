@@ -12,6 +12,10 @@ u=http://127.0.0.1:8731/keep.html?served
 # The network's process may write for some seconds after the program has ended: nothing is looked at before it is gone.
 gone() { local i; for i in $(seq 80); do pgrep -f '^WebKit(Network|Web)Process ' > /dev/null || return 0; sleep .1; done; say 1 "$1: a process is left 8 seconds after the end"; }
 run() { local n=$1 want=$2; shift 2; "$@" > "$d/$n.out" 2>&1; gone "$n"; grep -qF "its title is \"$want\"" "$d/$n.out"; say $? "$n: wanted \"$want\", got $(grep -oE 'its title is ".*|did not load.*|not done after.*' "$d/$n.out" | head -n 1 | cut -c1-200)"; }
+# Whom a server is told it talks to: the port, or what the caller says instead, and the page's own requests say the same.
+own="Mozilla/5.0 (Thylacine; aarch64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15"
+run agent-own "agent: $own true $own" "$b" "${u%keep.html*}agent" "$d/agent-own.png" 320 240 60
+run agent-told "agent: Plain/1 (none) true Plain/1 (none)" "$b" --agent "Plain/1 (none)" "${u%keep.html*}agent" "$d/agent-told.png" 320 240 60
 run first "keep: first" env HOME="$d/home" "$b" --keep "$u" "$d/first.png" 640 480 60
 run again "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/again.png" 640 480 60
 run third "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/third.png" 640 480 60

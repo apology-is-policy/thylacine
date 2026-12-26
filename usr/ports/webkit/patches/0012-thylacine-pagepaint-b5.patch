@@ -1,6 +1,6 @@
-From 70a94692016e4dfeb6327ba43726466be4b0b0d2 Mon Sep 17 00:00:00 2001
+From 2472f21ea289a52650513ac6ba28e0e02db81bf6 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 13:47:32 +0100
+Date: Sat, 26 Dec 2026 14:08:26 +0100
 Subject: [PATCH 12/12] thylacine: B-5 pagepaint, a program that paints a page
  without a display
 
@@ -15,9 +15,9 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  Tools/PagePaint/CMakeLists.txt |  17 ++
- Tools/PagePaint/pagepaint.cpp  | 335 +++++++++++++++++++++++++++++++++
+ Tools/PagePaint/pagepaint.cpp  | 344 +++++++++++++++++++++++++++++++++
  Tools/PlatformThylacine.cmake  |   3 +
- 3 files changed, 355 insertions(+)
+ 3 files changed, 364 insertions(+)
  create mode 100644 Tools/PagePaint/CMakeLists.txt
  create mode 100644 Tools/PagePaint/pagepaint.cpp
  create mode 100644 Tools/PlatformThylacine.cmake
@@ -47,10 +47,10 @@ index 0000000000..1780867b70
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000000..e8b14c0535
+index 0000000000..e75f195732
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,344 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -76,7 +76,7 @@ index 0000000000..e8b14c0535
 + * THE POSSIBILITY OF SUCH DAMAGE.
 + */
 +
-+// pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
++// pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
 +// Ends with 0 only when the page finished loading, its view was told that pixels changed, and the picture was written.
 +#if defined(HAVE_CONFIG_H) && HAVE_CONFIG_H && defined(BUILDING_WITH_CMAKE)
 +#include "cmakeconfig.h"
@@ -313,8 +313,14 @@ index 0000000000..e8b14c0535
 +        argc -= 2;
 +        argv += 2;
 +    }
++    // With --agent the page's servers are told TEXT instead of the port's own name for itself.
++    const char* agent = argc > 2 && !strcmp(argv[1], "--agent") ? argv[2] : nullptr;
++    if (agent) {
++        argc -= 2;
++        argv += 2;
++    }
 +    if (argc < 3) {
-+        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
++        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
 +        return 2;
 +    }
 +    setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -375,6 +381,9 @@ index 0000000000..e8b14c0535
 +    findClient.didFindString = textFound;
 +    findClient.didFailToFindString = textNotFound;
 +    WKPageSetPageFindClient(WKViewGetPage(view.get()), &findClient.base);
++
++    if (agent)
++        WKPageSetCustomUserAgent(WKViewGetPage(view.get()), adoptWK(WKStringCreateWithUTF8CString(agent)).get());
 +
 +    auto url = adoptWK(WKURLCreateWithUTF8CString(argv[1]));
 +    if (!strncmp(argv[1], "file:", 5))

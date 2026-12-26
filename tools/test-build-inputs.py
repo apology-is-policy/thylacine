@@ -450,6 +450,8 @@ STAYS = """CMAKE_BUILD_PARALLEL_LEVEL CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPIL
 def shed(d):
     """What the caller's shell keeps for other builds is gone before the script does anything."""
     code = re.sub(r"(?m)^\s*#.*\n", "", BUILD)
+    if "\nshed_environment\n" not in code:
+        return [("the environment is shed", False, "tools/build.sh does not call shed_environment")]
     first, rest = code.split("\nshed_environment\n", 1)
     out = [("nothing runs before the environment is shed", re.fullmatch(r"\s*set -euo pipefail\s*shed_environment\(\) \{\n.*?\n\}", first, re.S) is not None and "shed_environment" not in rest, first[:200])]
     # Its own knobs are read somewhere as ${NAME:-...}; what a recipe hands to a tool stands in front of the tool.
