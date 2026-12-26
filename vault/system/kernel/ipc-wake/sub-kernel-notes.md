@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-note-names]
 design: ["docs/ARCHITECTURE.md", "docs/ERRORS.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -908,7 +908,11 @@ finding nothing ready, so a ready fd answers first. A note only the tail can act
 nothing a poll reads, so begin marks an unwind and answers `EINTR`, with `NOHAND` even for a
 timed call, since no time has gone. Begin leaves that out for a Proc no table governs, whose
 tail would leave a default-ignored note queued and re-issue for ever
-([[fnd-note-wait-r2-f3]]). End is Linux's `restore_saved_sigmask_unless`: an answer that is no
+([[fnd-note-wait-r2-f3]]). A call that goes on to its wait takes a default stop itself
+(`notes_stop_dequeue_locked`, every one that is queued) and applies it with
+`proc_job_stop_self`; the wait then parks for it like any other sleep. Without that it would
+sleep over the stop, which arms nothing: in a Proc with no table, and behind a caught note,
+which a peer may have claimed ([[spec-pty-stop-post]]). End is Linux's `restore_saved_sigmask_unless`: an answer that is no
 note's doing puts the mask back and clears both marks at once, so no handler runs for a note
 only the call's mask let in. `EINTR` keeps it, and so does the 0 the poll core gives a death
 wake: restored, the fatal note would wait behind the caller's mask and an untimed poll would

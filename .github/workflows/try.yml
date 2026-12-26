@@ -1,0 +1,23 @@
+# THROWAWAY: not to land. Runs one model's check script with TLC.
+name: aux-spec
+on:
+  push:
+    branches: ['try/aux-spec**']
+permissions:
+  contents: read
+jobs:
+  tlc:
+    name: tlc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: jar
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          sha256sum "$RUNNER_TEMP/tla2tools.jar"; java -version 2>&1 | head -n 1; nproc; free -m | sed -n 2p
+      - name: check
+        run: |
+          mkdir -p logs; set +e
+          TLA_JAR=$RUNNER_TEMP/tla2tools.jar KEEP=$PWD/logs JAVA_OPTS="-XX:+UseParallelGC -Xmx10g" sh specs/check-pty.sh; rc=$?
+          for f in logs/pty_stop_post_*.log; do echo "::group::$f"; tail -n 90 "$f"; echo "::endgroup::"; done; exit $rc

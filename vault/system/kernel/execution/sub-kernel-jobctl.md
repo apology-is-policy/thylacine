@@ -6,13 +6,13 @@ parent: moc-kernel-execution
 code: [kernel/proc.c, kernel/include/thylacine/proc.h, usr/susp-mask-child/src/main.rs, usr/pouch-hello/pouch-hello-susp.c]
 audit: hard
 guarded-by: [inv-i20, inv-i39, inv-i9, inv-i19]
-validated-by: [spec-pty-stop, spec-debug-stop, prose, gate-smp]
+validated-by: [spec-pty-stop, spec-pty-stop-post, spec-debug-stop, prose, gate-smp]
 locks: [lock-proc-table, lock-wait]
 hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md section 4"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -101,6 +101,23 @@ stopping it is stopping it forever.
 of the uncaught-interrupt terminate, whose decision is deferred to delivery.
 The asymmetry is because the stop is *applied* by the poster and the terminate
 is applied by the target.
+
+**The gate is asked twice when its first answer is "note".** A member whose
+threads all mask the family gets the note, and the stop is applied where a
+thread lets the family in, at its return tail. A thread that enters a wait with
+a mask of its own does that without reaching its tail: `notes_wait_mask_begin`
+puts the mask in, looks at the queue once, and the call sleeps. If the fan read
+the old mask and the look came before the fan's post, the thread would sleep
+over a stop its mask lets in, since a queued default stop arms no latch and
+wakes nobody. So `job_stop_cb` asks again *after* the post. The look and the
+post both hold the queue's lock, hence a look that found nothing was made with a
+mask the second answer sees. When that answer is "stop", the fan takes the note
+back (`notes_discard_name`) and applies the stop itself. Two cases it tells
+apart: a thread at its tail may have taken the note first, and then the stop is
+that thread's and the fan applies none; and a full queue may have refused the
+post, and then the second answer alone decides. One stop stands for every
+suspend note that was queued, as a second Ctrl-Z does nothing to a stopped job.
+[[spec-pty-stop-post]] is the model.
 
 A handler registered concurrently with the decision orders before or after it,
 indistinguishable from the signal arriving a moment earlier — the ordinary
@@ -425,6 +442,15 @@ makes it a test of the rule rather than of the fan. Its death leg orphans two
 more groups with the same anchor's death: in one the stopped member lives and
 its running peer is hupped, in the other the stopped member is dying and its
 running peer is not.
+
+`notes.susp_crosses_a_masked_wait` runs a function in the window between the
+fan's post and its second answer (`proc_test_set_job_stop_window`), where it
+opens a mask or takes the note as a tail would. Its legs: a mask that stays, one
+that opens, a tail that was first, two keys and one stop, a full queue, a
+handler, and an orphaned group, each with the member's count.
+`notewait.poll_a_stop_that_crossed_the_mask` does it to a thread that really
+sleeps in a poll: it parks for the stop, waits on after the continue, and is
+ended by a caught note.
 
 `proc.dying_takes_no_stop` pairs a dying Proc with a live one, one variable
 apart: the live one takes the job stop (with its report) and the debug stop
