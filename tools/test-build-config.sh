@@ -139,13 +139,22 @@ eq "the preset people: POOL_SIZE" "$(bc_get POOL_SIZE)" "64G"
 for n in $BC_NOT_FOR_PEOPLE; do
     if grep -qx "$n=n" "$BC_DIR_CONFIGS/people.config"; then ok "the preset people says $n=n"; else bad "the preset people does not say $n=n"; fi
 done
-said_of() { local f; f="$(mktemp)"; echo x > "$f"; bc_say_whom "$f"; cut -d' ' -f1 "$f.for"; rm -f "$f" "$f.for"; }
+said_of() { local f; f="$(mktemp)"; echo x > "$f"; bc_say_whom "$f"; cut -d' ' -f1 "$f.for" | head -1; rm -f "$f" "$f.for"; }
 for_people
 eq "what is made says that it is for people" "$(said_of)" "people"
 bc__set_raw HALCYON_CONSOLE y
 eq "and with a switch on that it is not" "$(said_of)" "developer"
 bc_reset
 eq "and so without FIRST_START" "$(said_of)" "developer"
+# And what it is made of. A tree that is another by then than when the build began is no commit's.
+tree="$(mktemp -d)"; mkdir "$tree/tools"; cp tools/source-commit.sh "$tree/tools/"
+made() { ( REPO_ROOT="$1"; BC_SOURCES="${2:-}"; stratum_src_dir() { echo "$tree/none"; }; bc_sources | tr '\n' ' ' ); }
+eq "a copy names no commit" "$(made "$tree")" "thylacine none stratum none "
+( cd "$tree" && git init -q . && git add . && git -c user.name=n -c user.email=n@example.org commit -qm one ) > /dev/null 2>&1
+head="$(git -C "$tree" rev-parse HEAD)"
+eq "a tree names its commit" "$(made "$tree" "thylacine $head")" "thylacine $head stratum none "
+eq "one that has moved since names none" "$(made "$tree" "thylacine ${head//[0-9]/a}")" "thylacine $head-dirty stratum none "
+rm -rf "${tree:?}"
 
 echo "== T-needs: CHUNK_DOSBOX=n LOWERS the games (never raises the emulator back) =="
 bc_reset; bc_set CHUNK_DOSBOX=n

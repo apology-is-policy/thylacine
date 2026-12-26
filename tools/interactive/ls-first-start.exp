@@ -13,7 +13,9 @@
 #   boot 3  either it asks again, and is answered to the end, or the system is whole. Then the
 #           owner logs in, in a home of their own, and leaves a file there. A user who asks for a
 #           founding is refused. The power is cut a third time.
-#   boot 4  nothing is asked: a login is offered. The owner's file is there. The phrase that was
+#   boot 4  nothing is asked: a login is offered. The owner's file is there. The second key gives
+#           a shell that may write to a file of the system's; with LS_FS_KEY set to nothing the
+#           owner went without one, and `imperium` says that they may not. The phrase that was
 #           shown opens the account again under a new passphrase, and the old one does not.
 #   boot 5  the table of users is gone from the disk: the start ends, and nobody is asked to be
 #           the owner.
@@ -30,6 +32,8 @@ set NAME "ada_lovelace.of-the-mill"
 set PASS "a first passphrase"
 set NEW "another passphrase"
 set KEPT "boot-from-disk"
+# The key for `imperium`. Empty: the owner goes without one.
+set KEY [expr {[info exists ::env(LS_FS_KEY)] ? $::env(LS_FS_KEY) : "a key of its own"}]
 set cut [expr {[info exists ::env(LS_FS_CUT_MS)] ? $::env(LS_FS_CUT_MS) : 0}]
 
 # What comes first after the start: the questions (1) or a login (0). The login's prompt is
@@ -62,6 +66,34 @@ proc name_and_passphrase {phase} {
     answer "name: " $::NAME "a name ($phase)"
     answer "passphrase (not shown): " $::PASS "a passphrase ($phase)"
     answer "the same once more: " $::PASS "the passphrase again ($phase)"
+    answer "or Enter for none: " $::KEY "a second key ($phase)"
+    if {$::KEY ne ""} { answer "the same once more: " $::KEY "the second key again ($phase)" }
+}
+
+# What the second key is for: a shell that may change what is not the owner's.
+proc act_on_the_system {phase} {
+    lc_send "touch /thylacine-version"
+    lc_expect "'/thylacine-version': permission denied" "a file of the system's is not the owner's ($phase)"
+    lc_send "imperium dac"
+    if {$::KEY eq ""} {
+        lc_expect "imperium: not eligible for the imperium level" "without a second key there is no imperium ($phase)"
+        lc_pass "ls-first-start: an owner who went without a second key has no imperium"
+        return
+    }
+    lc_expect "as pid" "the request is posted ($phase)"
+    lc_raw_send "\001b" "the SAK"
+    lc_expect "cons: SAK (episode)" "the trusted path opens ($phase)"
+    lc_expect "imperium key: " "the key is asked for ($phase)"
+    lc_raw_send "$::KEY\r" "the second key"
+    lc_expect "Authority conferred to the requesting process." "the second key is the right one ($phase)"
+    lc_raw_send "\r" "Enter closes the panel"
+    lc_expect "imperium: conferred" "the grant is redeemed ($phase)"
+    lc_expect "Thylacine textual shell" "the elevated shell ($phase)"
+    lc_send "echo by-the-owner >> /thylacine-version; tail -n 1 /thylacine-version | tr a-z A-Z"
+    lc_expect "BY-THE-OWNER" "a file of the system's is written to ($phase)"
+    lc_send "exit"
+    lc_expect "imperium: relinquished" "the elevated shell ends ($phase)"
+    lc_pass "ls-first-start: the second key gives a shell that acts on the system"
 }
 
 # How many scan lines of the screen hold something left of column 92, and how many right of it.
@@ -118,6 +150,11 @@ answer "the same once more: " "a first passphrasf" "the passphrase again"
 lc_expect "The two are not the same." "two that differ are refused"
 answer "passphrase (not shown): " $PASS "a passphrase for the third time"
 answer "the same once more: " $PASS "the passphrase again"
+answer "or Enter for none: " $PASS "a second key"
+lc_expect "has to be another one" "the passphrase is refused as the second key"
+answer "or Enter for none: " "seven77" "a second key again"
+lc_expect "at least 8 characters" "a short second key is refused"
+answer "or Enter for none: " "" "a second key for the third time"
 set first [lc_read_phrase "boot 1"]
 lc_cut_power "boot 1"
 lc_pass "ls-first-start: a system without an owner asks for one, and says why an answer will not do"
@@ -174,10 +211,11 @@ lc_run_expect "mv /thylacine-version /home/$NAME/first" "mv: cannot remove '/thy
 lc_run_expect "cat /home/$NAME/first" $KEPT
 # On the console ut gives a program the terminal only if it is one of those it knows by name, so
 # the answers come from a file.
-lc_send "echo eve > answers; echo '$PASS' >> answers; echo '$PASS' >> answers"
+lc_send "echo eve > answers; echo '$PASS' >> answers; echo '$PASS' >> answers; echo '' >> answers"
 lc_send "founding < answers"
 lc_expect "passphrase (not shown): " "a user's founding takes the name"
 lc_expect "the same once more: " "and the passphrase"
+lc_expect "or Enter for none: " "and no second key"
 lc_expect "Your keys could not be made." "a founding by a user is refused"
 lc_expect "Press Enter to go on." "the program says so and ends with its input"
 lc_run_expect "pwd" "/home/$NAME"
@@ -189,6 +227,7 @@ lc_boot
 if {[asked "boot 4"]} { lc_fail "a founded system asks for an owner again" }
 lc_login $NAME $PASS
 lc_run_expect "cat /home/$NAME/first" $KEPT
+act_on_the_system "boot 4"
 lc_send "exit"
 lc_expect "Thylacine login: " "the login after the logout"
 lc_send "!recover"

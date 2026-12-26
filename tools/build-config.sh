@@ -270,12 +270,25 @@ bc_people_ok() {
         return 1
     fi
 }
-# Say beside a finished FILE whom it is for, and of which bytes that is said: macrunner/pack-guest.py
+# Say beside a finished FILE whom it is for, of which bytes that is said, and what it is made of: macrunner/pack-guest.py
 # gives people only what says so itself, since the last build here need not have made it.
 bc_say_whom() {
     local whom=developer
     [[ "$(bc_get FIRST_START)" == y && -z "$(bc_not_for_people)" ]] && whom=people
-    printf '%s %s\n' "$whom" "$(shasum -a 256 < "$1" | cut -d' ' -f1)" > "$1.for"
+    { printf '%s %s\n' "$whom" "$(shasum -a 256 < "$1" | cut -d' ' -f1)"; bc_sources; } > "$1.for"
+}
+# The commit of this tree and of Stratum's, a line for each, "none" for a copy. BC_SOURCES is what this said when the
+# build began.
+bc_sources() {
+    local name tree was now
+    for name in thylacine stratum; do
+        tree="${REPO_ROOT:-}"
+        [[ "$name" == thylacine ]] || tree="$(stratum_src_dir 2>/dev/null)" || tree=""
+        was="$(printf '%s\n' "${BC_SOURCES:-}" | sed -n "s/^$name //p")"
+        now=""
+        [[ -z "$tree" ]] || now="$("$REPO_ROOT/tools/source-commit.sh" "$tree" ${was:+"$was"})"
+        printf '%s %s\n' "$name" "${now:-none}"
+    done
 }
 bc_resolve() {
     if [[ "$(bc_get BOOT_PROBES)" == y && "$(bc_get DEV_ACCOUNTS)" == n ]]; then
