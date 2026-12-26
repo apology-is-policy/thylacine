@@ -82,7 +82,7 @@ VARIABLES
     todo,     \* objects this pass has still to ask
     hooked,   \* [Objs -> BOOLEAN]
     flag,     \* [Objs -> BOOLEAN]: poll_waiter.ready
-    due,      \* [Objs -> time]: poll_waiter.due_ns
+    due,      \* [Objs -> time]: what it names; poll_park.due_ns is their first
     asked,    \* [Objs -> time]: when this pass sampled the object
     found,    \* this pass has seen something ready
     last,     \* this pass returns whatever it finds

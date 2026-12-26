@@ -1208,7 +1208,7 @@ poller, two objects, a clock. An object is ready at a time that nobody announces
 | the same for an account | `account_poll`: the hook, then the sample under the tree lock, then the time, which is 10 ms after the last read and so only moves later (SHARED-MEMORY-ACCOUNTING 18) |
 | a last pass names no time | `poll_waiter_due` with a NULL `pw` |
 | `Begin` (hooks off, times cleared) | `poll_unhook_all` in `kernel/poll.c`, then `poll_expired` |
-| `Park` / `ParkEnd` | `poll_first_due` and the two comparisons before `tsleep_noteintr` in `sys_poll_for_proc_spoors` |
+| `Park` / `ParkEnd` | `poll_park.due_ns`, the first time a pass was named (`poll_unhook_all` clears it), and the two comparisons before `tsleep_noteintr` in `sys_poll_for_proc_spoors` |
 | `WakeClock` goes round | the loop: whatever `tsleep` returned, the next pass samples |
 | `Deliver`, `Move` to an earlier time (a walk) | `kobj_irq_wake` after a dispatch; `seat_moved_locked` |
 | `Move` to a later time (no walk) | the retry arm of `pci_irq_complete`; SEAT_RENEW in `proc_seat_op` |

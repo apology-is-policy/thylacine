@@ -44,9 +44,11 @@ client's lock are deferred past it (Concurrency below).
   bookmark. No other list is walked by a handler.
 - **Readiness that falls due** (same decision): a `.poll` that finds a time instead of an event calls
   `poll_waiter_due(pw, ns)`. The park ends at the earliest of the due times of the pass
-  (`poll_first_due`), the retry timer and the call's deadline. Its end is a wake like the retry
-  timer's: the next pass samples, and only the clock says that the call timed out. A due time is
-  cleared with its hook, so a time that no longer holds bounds no later park. The contract on the
+  (`poll_park.due_ns`), the retry timer and the call's deadline. Its end is a wake like the retry
+  timer's: the next pass samples, and only the clock says that the call timed out. The hooks of a
+  call share one `struct poll_park`, its rendez and that first time, and none keeps a time of its own:
+  64 hooks stand in a frame of the deepest call chain, and 8 bytes in each were 512 of 16,384. A pass
+  starts without a time, so one that no longer holds bounds no later park. The contract on the
   object: name the time only while it is ahead and the object is not ready, and walk the list when it
   moves EARLIER. A later time (a renewed seat deadline, a PCI ticket put back for a retry) or none
   owes no walk: the park ends at the old time, for nothing, and the next pass names the new one.

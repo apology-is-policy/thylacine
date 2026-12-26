@@ -203,10 +203,10 @@
 #ifndef THYLACINE_POLL_H
 #define THYLACINE_POLL_H
 
+#include <thylacine/rendez.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
-struct Rendez;
 struct Proc;
 
 // =============================================================================
@@ -257,8 +257,8 @@ _Static_assert(__builtin_offsetof(struct pollfd, revents) == 6,
 #define POLL_MAX_NFDS        1024
 
 // As many are polled out of the call's own frame: what it keeps for an entry is
-// ~96 bytes, so 64 of them are 6 KiB of the 16 KiB of a kernel stack and 1024
-// would be 96. A longer call takes the rest in pages of the user pool, counted on
+// ~88 bytes, so 64 of them are 5.5 KiB of the 16 KiB of a kernel stack and 1024
+// would be 88. A longer call takes the rest in pages of the user pool, counted on
 // its Proc (proc_call_alloc), and may so answer -T_E_NOMEM.
 #define POLL_FEW_NFDS        64
 
@@ -288,12 +288,21 @@ struct poll_waiter_list;
 struct poll_waiter {
     u32                       magic;   // POLL_WAITER_MAGIC (POLL_MARK_MAGIC: a walk's bookmark)
     bool                      ready;   // set under list->lock by a producer
+    bool                      parks;   // `rendez` is a poll_park's
     struct Rendez            *rendez;  // back-ref to the poller's private Rendez
     struct poll_waiter_list  *list;    // non-NULL while listed; NULL otherwise
     struct poll_waiter       *next;    // valid only while listed
     struct poll_waiter       *prev;    // valid only while listed; NULL at the head
-    u64                       due_ns;  // when the object is ready by itself; 0: never
 };
+
+// What the hooks of one poll call share: the rendez they wake, and the first time at
+// which something a pass sampled is ready by itself. One for the call and none in
+// each hook: 64 hooks stand in a frame of the deepest call chain there is.
+struct poll_park {
+    struct Rendez  rendez;             // first: a hook of the call points at it
+    u64            due_ns;             // 0: never. The poller's own thread alone uses it
+};
+_Static_assert(__builtin_offsetof(struct poll_park, rendez) == 0, "poll_waiter_due casts the rendez");
 
 #define POLL_WAITER_MAGIC  0x504F4C57u   // "POLW" little-endian
 #define POLL_MARK_MAGIC    0x504F4C4Du   // "POLM": a wake's bookmark, never a hook
@@ -315,6 +324,8 @@ struct poll_waiter_list {
 // Initialize a poll_waiter for one poll call. Sets `magic`, `rendez`,
 // clears `ready`, `list`, `next`. Does NOT touch any list.
 void poll_waiter_init(struct poll_waiter *pw, struct Rendez *r);
+// The hook of a poll call, whose objects may name a due time.
+void poll_waiter_init_park(struct poll_waiter *pw, struct poll_park *k);
 
 // Initialize a per-object hook list. Idempotent; safe at registration
 // boot order. Static init via `POLL_WAITER_LIST_INIT` works for
@@ -347,9 +358,12 @@ bool poll_waiter_list_register_sole(struct poll_waiter_list *l,
 // and the pass after it samples again. Name it only while it is ahead and the
 // object is not ready; walk the list when it moves earlier. A later time, or none,
 // owes no walk: the park ends at the old one, for nothing. A NULL `pw` is a pass
-// that will not park (specs/poll_due.tla).
+// that will not park, and a hook without a poll_park belongs to a wait that no pollable
+// object with a due time is part of (specs/poll_due.tla).
 static inline void poll_waiter_due(struct poll_waiter *pw, u64 ns) {
-    if (pw && (pw->due_ns == 0 || ns < pw->due_ns)) pw->due_ns = ns ? ns : 1;
+    if (!pw || !pw->parks) return;
+    struct poll_park *k = (struct poll_park *)pw->rendez;
+    if (k->due_ns == 0 || ns < k->due_ns) k->due_ns = ns ? ns : 1;
 }
 
 // Unregister `pw` from its list, in O(1). Takes `pw->list->lock`

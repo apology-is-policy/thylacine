@@ -4550,6 +4550,7 @@ struct test_case g_tests[] = {
     { "poll.devsrv_client_kernel_attached_pollnval", test_poll_devsrv_client_kernel_attached_pollnval, false, NULL },
     { "poll.devsrv_client_wakes_on_teardown", test_poll_devsrv_client_wakes_on_teardown, false, NULL },
     { "poll.timeout_survives_a_busy_list", test_poll_timeout_survives_a_busy_list, false, NULL },
+    { "poll.the_first_due_time_ends_the_park", test_poll_the_first_due_time_ends_the_park, false, NULL },
     { "poll.death_ends_a_noise_driven_poll", test_poll_death_ends_a_noise_driven_poll, false, NULL },
     { "poll.stop_parks_a_noise_driven_poll", test_poll_stop_parks_a_noise_driven_poll, false, NULL },
     { "poll.caught_note_ends_park",          test_poll_caught_note_ends_park,          false, NULL },

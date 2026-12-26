@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-26 (corona, 23:43Z-00:12Z): the memory scenarios meet a real guest
+
+Opus 5.6. The three scenarios of SHARED-MEMORY-ACCOUNTING section 20 had been written against scripted guests. Their first real runs, on the Pi:
+
+- **Five reds were mine, one was the system's.** The scripted guests had been written from the same belief as the scenarios, so they agreed with
+  them and not with the programs: a chord that is bound to nothing, a line that is said only of a tile that had been dormant, a resize that a
+  stacked terminal does not get, the old profile's word at a terminal's end, and an image without the account's imperium key. Every line the
+  scripted guests print is held against real logs and the source's formats now, and the chords against the compositor's table (on every build).
+- **A wait that anything can renew has no end.** The footprint's wait began its 20 s anew with each line of a session that says something every 5 s.
+- **S29-537, halcyond's:** a tile whose shell was left with `exit` still counted as running, so closing it asked about a process that was gone.
+- **The footprint's first numbers** (ten rounds, 20 s of rest): 18,292 KiB at rest in round 1 and 18,296 in round 10, 45 MiB at most, nothing more after the
+  rest. The probe looks ten times a second and misses the highest moment of every other round, so the first rounds' most counts the warm-ups in.
+- **S29-538, before it could bite:** thylacine-main's coming stack check, run over this kernel, adds its deepest chain up to 17,744 of 16,384 bytes. Main's part
+  is cured on its branch; mine was a due time in each of 64 poll hooks, 512 bytes. A call keeps one now, and its new test names three times in
+  one call and moves one of them.
+
 ## 2026-12-25 (corona, 22:55Z-23:40Z): a test that was green by luck, and a session that login had not started
 
 Opus 5.6. Both were left open by the entry below.

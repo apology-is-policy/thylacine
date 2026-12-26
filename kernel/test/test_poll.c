@@ -1460,6 +1460,61 @@ void test_poll_timeout_survives_a_busy_list(void) {
     drop_test_proc(p);
 }
 
+// Objects that are ready by the clock alone, each at its own time (specs/poll_due.tla).
+// The second moves its time once, when it is asked after the first one came.
+#define DUE_MS          (1000ull * 1000ull)
+#define DUE_OBJS        3
+static u64 g_due_at[DUE_OBJS], g_due_moved_to;
+static u32 g_due_asked[DUE_OBJS];
+
+static short due_poll(struct Spoor *c, short events, struct poll_waiter *pw) {
+    u64 i = c->qid.path, now = timer_now_ns();
+    g_due_asked[i]++;
+    if (now >= g_due_at[i] && g_due_moved_to) {
+        g_due_at[i]    = g_due_moved_to;
+        g_due_moved_to = 0;
+    }
+    if (now >= g_due_at[i]) return (short)(events & POLLIN);
+    poll_waiter_due(pw, g_due_at[i]);
+    return 0;
+}
+
+static struct Dev g_due_dev = {
+    .dc   = (int)'~',
+    .name = "polldue",
+    .poll = due_poll,
+};
+
+void test_poll_the_first_due_time_ends_the_park(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    struct pollfd fds[DUE_OBJS];
+    for (u32 i = 0; i < DUE_OBJS; i++) {
+        struct Spoor *sp = dev_simple_attach(&g_due_dev, 0);
+        TEST_ASSERT(sp != NULL, "due object");
+        sp->qid.path = i;
+        fds[i] = (struct pollfd){ .fd = install_spoor(p, sp, RIGHT_READ), .events = POLLIN };
+        TEST_ASSERT(fds[i].fd >= 0, "due fd installed");
+        g_due_asked[i] = 0;
+    }
+    // Neither the first asked nor the last, so neither the first time named nor the last is it.
+    u64 t0 = timer_now_ns();
+    g_due_at[0] = t0 + 3000 * DUE_MS;
+    g_due_at[1] = t0 + 10 * DUE_MS;
+    g_due_at[2] = t0 + 4000 * DUE_MS;
+    g_due_moved_to = t0 + 60 * DUE_MS;
+    s64 rc = sys_poll_for_proc(p, fds, DUE_OBJS, 10000);
+    u64 took = timer_now_ns() - t0;
+    drop_test_proc(p);
+
+    TEST_EXPECT_EQ(rc, 1L, "one object is ready");
+    TEST_ASSERT(fds[1].revents == POLLIN && !fds[0].revents && !fds[2].revents, "the one that came first");
+    TEST_ASSERT(took >= 60 * DUE_MS && took < 2000 * DUE_MS, "at its later time, and not at another's");
+    // Asked at the start, at the time it moved, and at the one it moved to. A park that ended at
+    // the old time again and again would ask without a rest.
+    TEST_ASSERT(g_due_asked[1] >= 3 && g_due_asked[1] <= 6, "a time that is past ends one park");
+}
+
 // A dying poller is not held by a producer's noise, and a stopped one parks
 // (specs/poll.tla DeathTerminates / StopHonoured; B-0 audit round 4 F2).
 // tsleep's own die-check and stop detour sit BEHIND its cond test, so a

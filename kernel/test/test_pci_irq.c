@@ -547,12 +547,12 @@ void test_pci_irq_poll(void) {
     // signals that, so only the due time can end this poll before its 5 s.
     u64 t0 = timer_now_ns();
     POLL_CHECK(pci_irq_complete(k, e.generation, e.sequence) == -T_E_AGAIN, "the retry is held back");
-    struct Rendez r;
+    struct poll_park park = { .due_ns = 0 };
     struct poll_waiter pw;
-    rendez_init(&r);
-    poll_waiter_init(&pw, &r);
+    rendez_init(&park.rendez);
+    poll_waiter_init_park(&pw, &park);
     short early = kobj_irq_poll(k, POLLIN, &pw);
-    u64 due = pw.due_ns, seen = timer_now_ns();
+    u64 due = park.due_ns, seen = timer_now_ns();
     poll_waiter_list_unregister(&pw);
     POLL_CHECK(early == POLLIN ? seen >= t0 + 100000ull : due >= t0 + 100000ull,
                "before its time the endpoint names it");
