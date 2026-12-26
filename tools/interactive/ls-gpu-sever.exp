@@ -199,12 +199,13 @@ while {[llength $seen] < [llength $want]} {
     }
 }
 
-# This shell's mount names the compositor that died, and stays dead.
+# This shell mounted the compositor that died. The first path that crosses the mount finds
+# the next one by its name (docs/NET-SUPERVISION-DESIGN.md 4), and nobody mounts anything.
 set timeout 30
 lc_send "cat /dev/tapestry/ctl; echo ctl-after"
 expect {
-    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*\nctl-after} { lc_fail "a mount made before the restart answers: it should name the dead compositor" }
-    -re {\nctl-after} { lc_step "the running shell's mount is dead" }
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*\nctl-after} { lc_step "the running shell's mount found the new compositor by itself" }
+    -re {\nctl-after} { lc_fail "a mount made before the restart does not answer: it should find the new compositor" }
     -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the compositor stopped" }
     timeout { lc_fail "the ctl read after the exit never returned (30s)" }
     eof { lc_fail "unexpected EOF after the compositor stopped" }
