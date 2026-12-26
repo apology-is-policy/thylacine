@@ -198,7 +198,7 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // both under p->as->lock; TCB-exempt. 65536 * sizeof(struct Vma) (64 B) = 4 MiB of
 // Vma slab for the mappings a space has (7.5 MiB if every one is a struct KeyedVma with a
 // struct Stake of its own), and as much again while one long unmap gives back what it took, which
-// this does not count (burrow_unmap_ahead).
+// this does not count, nor the dead Burrows that a call has not freed yet (burrow_unmap_ahead).
 #define PROC_VMA_MAX    65536u
 // The pages of other Procs' memory that one address space maps (AddrSpace.shared_map_pages; the
 // I-32 FIFTH axis; TAPESTRY.md 18.12 R2-F3) have no constant of their own: they fit a second

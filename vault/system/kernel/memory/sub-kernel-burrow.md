@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -1086,7 +1086,10 @@ list. That is why a long unmap finishes the others' first. It then takes its own
 same hold, so at most one call at a time has more than a piece still to give back, and a
 space has at most `PROC_VMA_MAX` mappings, as many again that leave, and 256 for each
 short unmap (`long_loops.one_leaves_at_a_time`). Before that rule each thread in an unmap
-could hold 65,280 of them, counted nowhere (audit round 29, F2). Two calls that give back at
+could hold 65,280 of them, counted nowhere (audit round 29, F2). The rule counts mappings. The
+Burrows they leave dead wait for the unmap's own call, whoever helped, and the next long unmap may
+start meanwhile, so for those the scheduler is the bound and no rule (leda's reading of the
+landing, 2026-12-26, S29-581). Two calls that give back at
 once are two entries in `AddrSpace.leaving`, and either may end first
 (`long_loops.the_older_ends_first`).
 
@@ -1192,9 +1195,9 @@ caller's count of its mappings in `as` (another space maps it): a handle or a
 second space could reach it from outside this address
 space, and none does today (`ANON_LAZY` keeps no handle past construction,
 `burrow_share_into` refuses it, and Loom and weft need eager `ANON`). For the same
-reason no retention claim can be on it ([[sub-kernel-retention]]), and a claimed
-object keeps its size: a share path that admits lazy memory has to refuse the growth
-of what is claimed. It then
+reason nothing claims it today ([[sub-kernel-retention]]). One that is or was claimed
+is refused all the same, since a claimed object keeps its size
+(`anon_merge.a_claimed_burrow_is_never_extended`). It then
 checks, rather than trusts, that the slots that already exist hold no page
 (`pagemap_next_resident`, O(depth) over an empty range). The caller found
 their addresses unmapped, so by `NoOrphan` none is resident; a resident one

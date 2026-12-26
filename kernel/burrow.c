@@ -792,6 +792,8 @@ int burrow_lazy_extend(struct AddrSpace *as, bool exempt, struct Burrow *v,
     if (handles != 0)                            return -1;
     if (maps != maps_here)                       return -1;
     if (multi)                                   return -1;
+    // Who claimed it pays for the size it had (retain.h).
+    if (__atomic_load_n(&v->retain, __ATOMIC_ACQUIRE)) return -1;
 
     // ZERO READ over the slots that exist; the ones a growth adds are new.
     size_t have = end < pages ? end : pages;

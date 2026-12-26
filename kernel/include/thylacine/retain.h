@@ -81,7 +81,7 @@ struct retain_hold *retain_hold_get(struct retain_hold *h);     // under any loc
 // One reference fewer, after the reference to the object it stood for. The last settles.
 void retain_hold_put(struct retain_hold *h);
 // The same under any lock: the last one goes on *owed, to be settled with the lock dropped and
-// the object let go.
+// the object let go. That gives the CPU away as it goes, so its caller holds no lock at all.
 void retain_hold_drop(struct retain_hold *h, struct retain_hold **owed);
 void retain_settle_owed(struct retain_hold *owed);
 

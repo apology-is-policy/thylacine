@@ -222,13 +222,15 @@ holds 1
 given_back 3 0
 lc_pass "a tile has its pixels once another program of the session gives memory back, with no key pressed"
 
-# The same with 6 MiB back of about 100, so that the account's level stays what it was and nobody is told.
-# Workspace 1 is in front, and its tiles have their pixels.
+# The same with 8 MiB back of about 140, so that the account's level stays what it was and nobody is told.
+# The tile asks for 13 MiB of room: its pixels take 10.3, and the session keeps 2.5. It waits with 8, then
+# there are 16, and the level changes at 19.6 (9/64 of the limit). Workspace 1 is in front, and its tiles
+# have their pixels.
 room all
 show 2 $two
-typed "capacity-probe hold 40 60 & capacity-probe hold 3 25\n"
+typed "capacity-probe hold 60 60 & capacity-probe hold 4 25\n"
 holds 2
-given_back 6 1
+given_back 8 1
 lc_within 60 {
     -re {capacity-probe: hold-ends account=} { lc_step "the other program has ended too" }
     -re {capacity-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "a program that holds memory: [string trim $expect_out(0,string)]" }

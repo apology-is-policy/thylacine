@@ -22,6 +22,37 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 11:06Z-11:12Z): another agent reads the merge
+
+Branch corona/relief. Opus 5.6. leda, whose branches these four files came from, read the merge in `9p_client.c`, `burrow.c`, `vma.c` and `addrspace.c` and what they call, by reading only: nothing that holds the landing up, and four P3. They are in this landing, because the long gates had not begun.
+
+- **A list of claims was settled in one go (S29-580).** A program maps one page of a waterhole 32,768 times and unmaps all of it in one call. Such mappings do not leave in pieces, so the claims of all of them are one list, settled inside a call that nothing preempts. The loop offers the CPU now, as the free of the Burrows before it does (`long_loops.claims`).
+- **What dies has no bound of its own (S29-581; the texts are mended, the bound is not made).** Since this morning a helper leaves dead Burrows to the unmap's own call, so that the call returns when its memory is free. The rule that one long unmap leaves at a time counts mappings only. A call that waits for its CPU can so be owed as many dead Burrows as its unmap had mappings, while the next long unmap begins. A cure would be a helper that frees too, and an owner that waits for it: a change of the hand-over, and not one for the hour before a landing.
+- **A comment stood where a check belongs (S29-582).** A lazy Burrow with a claim must not grow, and the code relied on nobody claiming one. It refuses now (`anon_merge.a_claimed_burrow_is_never_extended`).
+- **One sentence was out of date (S29-583).**
+
+**Not run when this was written:** the two new kernel tests and their two planted faults.
+
+---
+## 2026-12-26 (corona, 10:52Z-11:08Z): the landing turn begins, and three checks that were wrong themselves
+
+Branch corona/relief, main 5e5ab15e4 merged as d1f7c1e69. Opus 5.6. The merge brings one host test and records, no line of the kernel's.
+
+**What was booted.** f13834163 passes 3270 of 3270 kernel tests on the Pi. The 21 planted faults of the ^D's cures and of the dead program's peak are red, each for its own reason, `peaknow` among them, which the test before this one let pass. `tile-follow` passes with the new kaua-term. On the merged tree: 45 of 45 host checkers with sanitizers, 17 of 17 with their planted faults, and the kernel by clang 22 without a warning, its deepest stack 13,120 of 13,312 bytes.
+
+**The red with three groups of tests alone was the test's (S29-578).** `long_loops.exec` empties the image cache of whatever is idle in it, and counts all blocks of memory before and after. `cons.sys_puts_uses_shared_console_path` runs /hello, whose text stays in the cache, as it should. In the whole suite another test has emptied the cache in between. A probe that printed the counters round each step said so in one boot; reading for it had not. The test empties the cache before it counts.
+
+**A counterexample that nobody ran (S29-579).** The exit's new step has a faulty twin in the thread model, and the script that runs the twins did not name it. It does now, it is red for the invariant it names, and the script refuses a twin that it does not name. The clean count went down from 9494 to 5678 with a step more, which had to be explained before it was pinned: the last thread waits until it is alone, so no state has a dead Proc beside a peer that is still leaving. The same model without the wait has 11314.
+
+**Halcyon was right, and the scenario's sum was not.** The new leg of `ls-halcyon-relief` gave a waiting tile 6 MiB back, 12.1 in all. The tile asks for 13: its pixels take 10.3 and the session keeps 2.5. It waited, correctly, until the large program ended too. The leg gives 8 back now, and leaves 16.
+
+**What imperium says without joey's probes (S29-570):** that the account is not eligible. So the red of `ls-halcyon-under-pressure`'s last leg on the Pi was the quick image's, not the full memory's.
+
+**Models, all as claimed:** poll with its deadlines, pty_read, pressure, capacity, payer, burrow, thread_reap.
+
+**Not run when this was written:** the new leg with its new numbers, a whole boot with newly built Pouch programs, the UBSan kernel.
+
+---
 ## 2026-12-26 (corona, 10:28Z-10:48Z): round 11 finds no defect of weight, and the ^D belongs to one line mode
 
 Branch corona/relief, on 952530670. Opus 5.6. Audit round 11, one Opus reviewer over round 10's cures: 0 P0, 0 P1, 0 P2, 4 P3. The unmap and its helpers, the dead Proc's peak, the slow look, the host fixtures and the stack checker's row held.

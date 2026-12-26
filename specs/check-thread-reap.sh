@@ -21,7 +21,7 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="thread_reap:9494"
+CLEAN="thread_reap:5678"
 
 # buggy: cfg, invariant that must be the one reported ("~Name" = a temporal
 # property, which TLC reports in its own words)
@@ -38,7 +38,8 @@ thread_reap_buggy_reap_at_spawn:~ExitedThreadsFreed
 thread_reap_buggy_cap_counts_exited:ExitedNotCharged
 thread_reap_buggy_exec_perthread:DoomedNeverLast
 thread_reap_buggy_doom_missed:~ExecResolves
-thread_reap_buggy_pid_at_claim:PidNamesOne"
+thread_reap_buggy_pid_at_claim:PidNamesOne
+thread_reap_buggy_leave_early:NoSwapWhileOnCpu"
 
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"
@@ -49,6 +50,11 @@ run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
 }
 
 fail() { echo "$1"; echo fail > "$TMP/failed"; }
+
+# A cfg this script does not name is a counterexample that nobody runs.
+for c in thread_reap*.cfg; do
+    printf '%s\n%s\n' "$CLEAN" "$BUGGY" | grep -q "^${c%.cfg}:" || fail "FAIL ${c%.cfg}: not named here"
+done
 
 echo "== clean (must run to completion) =="
 echo "$CLEAN" | while IFS=: read -r cfg want; do

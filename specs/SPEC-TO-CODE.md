@@ -1830,6 +1830,14 @@ joiner's and creator's free, refuses a thread a run tree has taken that has not 
 resume path's and the creator's of a thread never admitted, neither of which a run tree has
 held, so no action changes; its cfgs re-ran with the batch's TLC (thyla-pi (Raspberry Pi 5), TLC 2.19, the checker's flags `-workers 1 -deadlock -lncheck final`, 2026-12-14): thread_reap.cfg clean, 9494 distinct states, the checker's pin, and each of its 14 buggy cfgs reports the property the checker names.
 
+2026-12-26 (S29-526, ARCH 7.9): `Leave` is a step of its own between "closing" and the close. The
+clean count is 5678, where it was 9494: the last out waits for its peers' last switch-outs before
+the Proc is a ZOMBIE, so no state has a ZOMBIE beside a peer that is still in its exit tail. The
+same model without the wait has 11314. The wait has no exception to model: `proc_alloc` makes no
+Proc without an address space. TLC's build of 2026-12-24 on the Mac, 2026-12-26: clean, and each
+of the 15 buggy cfgs reports the property the checker names. The checker refuses a cfg that it
+does not name; the one for `Leave` stood beside it unnamed and was run by nobody (S29-579).
+
 What the model does not see, so the green reads no larger: two Procs (the
 one-thread-lock-per-CPU rule, which the kernel asserts under KERNEL_TESTS), the
 death-wake walk itself (`death_wake.tla`), CPUs (the reaper running before its CPU
