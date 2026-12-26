@@ -309,17 +309,19 @@ static void joey_test_sever_compositor(void) {
     if (root >= 0) (void)t_close(root);
 }
 
-// Test lever (net-again-boot): just before joey opens /srv/net, netd is killed.
+// Test lever (net-again-boot): just before joey opens /srv/net, netd is killed. Its pid
+// is one of the first after warden's, whose child it is: a kernel that ran its own tests
+// first has given out thousands before either.
 static void joey_test_net_away(void) {
     static const char lever[] = "thylacine.test-net-away", self[] = "/netd";
     if (!bootarg_has(lever, sizeof(lever) - 1)) return;
-    long killed = 0;
-    for (long pid = 2; pid < 256 && !killed; pid++) {
-        char path[24] = "/proc/", exe[64];
+    long killed = 0, first = 2;
+    for (unsigned int i = 0; i < g_joey_daemon_count; i++)
+        if (g_joey_daemons[i].name[0] == 'w') first = g_joey_daemons[i].pid + 1;   // "warden"
+    for (long pid = first; pid < first + 254 && !killed; pid++) {
+        char path[32] = "/proc/", exe[64], digits[16];
         unsigned int at = 6;
-        if (pid >= 100) path[at++] = (char)('0' + pid / 100);
-        if (pid >= 10)  path[at++] = (char)('0' + pid / 10 % 10);
-        path[at++] = (char)('0' + pid % 10);
+        for (const char *d = itoa_dec(pid, digits, sizeof(digits)); *d && at < 24; d++) path[at++] = *d;
         for (unsigned int i = 0; i < 4; i++) path[at + i] = "/exe"[i];
         long fd = t_open(T_WALK_OPEN_FROM_ROOT, path, at + 4, T_OREAD);
         long n = fd < 0 ? -1 : t_read(fd, exe, sizeof(exe));
