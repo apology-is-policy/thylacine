@@ -383,7 +383,7 @@ int stalk_union_has_child(struct Proc *p, struct Spoor *dir,
 }
 
 // A union's members, snapshotted in one ns_lock hold (mount_members_snapshot).
-// The common union fits the inline arrays; a larger one gets call pages (I-32) sized
+// The common union fits the inline arrays; a larger one gets a stage (proc_stage_alloc, I-32) sized
 // from its count, snapshotted again if it grew in between. No array here is
 // sized from PGRP_MOUNT_CAP (ARCH 9.1): at the cap one would not fit a kernel
 // stack.
@@ -392,7 +392,7 @@ struct union_members {
     struct Spoor **src;
     u32           *flags;
     int            n;
-    size_t         heap;            // the array's bytes, call pages (I-32); 0 while inline
+    size_t         heap;            // the array's bytes (proc_stage_alloc, I-32); 0 while inline
     struct Spoor  *src_inline[UNION_MEMBERS_INLINE];
     u32            flags_inline[UNION_MEMBERS_INLINE];
 };
@@ -400,7 +400,7 @@ struct union_members {
 // Snapshot the members of the union at `point` into `um`, each ref-held.
 // Returns 0, or T_E_NOMEM with nothing held. union_members_release undoes it.
 static void union_members_drop_array(struct union_members *um) {
-    if (um->heap) proc_call_free(current_thread()->proc, um->src, um->heap);
+    if (um->heap) proc_stage_free(current_thread()->proc, um->src, um->heap);
     um->heap  = 0;
     um->src   = um->src_inline;
     um->flags = um->flags_inline;
@@ -422,7 +422,7 @@ static int union_members_take(struct Proc *p, struct Spoor *point,
         union_members_drop_array(um);
         room = n > PGRP_MOUNT_CAP / 2 ? PGRP_MOUNT_CAP : 2 * n;
         const size_t bytes = (size_t)room * (sizeof(struct Spoor *) + sizeof(u32));
-        void *buf = proc_call_alloc(current_thread()->proc, bytes);
+        void *buf = proc_stage_alloc(current_thread()->proc, bytes);
         if (!buf) return T_E_NOMEM;
         um->heap  = bytes;
         um->src   = buf;
@@ -688,7 +688,7 @@ static void sx_copy(char *dst, const char *src, u64 n) {
 // Lazily-allocated expansion state: a symlink-free resolution (the entire
 // native boot surface) never allocates it. A little over 4 KiB, made at the FIRST
 // expansion, freed on every stalk_core exit. The walk asks servers with it in hand,
-// so it is call pages of the walking thread's Proc (I-32).
+// so it is a stage of the walking thread's Proc (proc_stage_alloc, I-32).
 struct stalk_expand {
     char buf[2][SYS_OPEN_PATH_MAX + 1];   // spliced component streams (flip:
                                           // a build reads buf[cur] / the
@@ -719,7 +719,7 @@ static void stalk_expand_free(struct stalk_expand *ex) {
     if (!ex) return;
     if (ex->owned_base)   spoor_clunk(ex->owned_base);
     if (ex->owned_anchor) spoor_clunk(ex->owned_anchor);
-    proc_call_free(current_thread()->proc, ex, sizeof(*ex));
+    proc_stage_free(current_thread()->proc, ex, sizeof(*ex));
 }
 
 // What the batched walk gathers and is told: the run's names, where each ends in the path, and
@@ -733,7 +733,7 @@ struct stalk_run {
 };
 
 static void stalk_run_free(struct stalk_run *run) {
-    proc_call_free(current_thread()->proc, run, sizeof(*run));
+    proc_stage_free(current_thread()->proc, run, sizeof(*run));
 }
 
 // The logical offset of the current buffer's first byte: the consumed record
@@ -867,7 +867,7 @@ static int stalk_expand_link(struct Proc *p, struct stalk_expand **exp,
                              struct stalk_name *nm, int *errp) {
     struct stalk_expand *ex = *exp;
     if (!ex) {
-        ex = proc_call_alloc(current_thread()->proc, sizeof(*ex));
+        ex = proc_stage_alloc(current_thread()->proc, sizeof(*ex));
         if (!ex) { *errp = T_E_NOMEM; return -1; }
         ex->consumed_len = 0;
         ex->buflen       = 0;
@@ -1657,7 +1657,7 @@ restart:
         // =====================================================================
         if (pounce_ok && !pounce_skip_one && !union_base && parent->dev &&
             parent->dev->walk_attrs && logical_depth < STALK_MAX_DEPTH &&
-            (run || (run = proc_call_alloc(current_thread()->proc, sizeof(*run))))) {
+            (run || (run = proc_stage_try(current_thread()->proc, sizeof(*run))))) {
             // -- Gather the run. The already-tokenized component is names[0];
             // keep consuming real components (a '.' / '..' / over-long token
             // ends the run and is LEFT for the outer loop, preserving its

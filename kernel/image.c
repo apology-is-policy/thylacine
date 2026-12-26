@@ -185,6 +185,10 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
         return NULL;
     if (length > SIZE_MAX - (PAGE_SIZE - 1))
         return NULL;
+    // Every file Burrow is made below, so no page-in ever reads a conversation. The
+    // callers say why; tools/check-kernel-stack.py counts on it.
+    if (spoor->qid.type & QTPOLL)
+        return NULL;
 
     size_t size = page_round(length);
 
@@ -403,6 +407,24 @@ int image_cache_evict_idle_for_test(void) {
     for (int i = 0; i < nv; i++)
         burrow_unref(victims[i]);
     return nv;
+}
+
+u32 image_cache_test_release(void) {
+    struct Burrow *held[IMAGE_CACHE_MAX];
+    u32 n = 0;
+    spin_lock(&g_image_lock);
+    for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
+        if (!g_image[i].used)
+            continue;
+        const struct Burrow *b = g_image[i].burrow;
+        if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0)
+            continue;
+        held[n++] = entry_leave(&g_image[i]);
+    }
+    spin_unlock(&g_image_lock);
+    for (u32 i = 0; i < n; i++)
+        burrow_unref(held[i]);      // the cache's own; the leaked one keeps the image
+    return n;
 }
 
 u64 image_cache_hits_for_test(void)      { return g_image_hits; }

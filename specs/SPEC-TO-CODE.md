@@ -50,8 +50,8 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 | `WakeAll` | `kernel/sched.c::wakeup(r)` | **The atomic publish.** Under `r->lock`: clear `r->waiter`, `current->rendez_blocked_on = NULL`, transition `THREAD_SLEEPING → THREAD_RUNNABLE`, `ready(t)`. Producer must have set cond TRUE before calling (or rely on wakeup's lock acquisition for the happens-before edge). Single-waiter version of multi-waiter spec. P2-Cf: wakeup() spin-waits on waiter's `on_cpu` flag before transitioning state — closes the SMP race where a peer could pick a half-saved ctx mid-`cpu_switch_context`. The spin is impl-level enforcement of the spec's atomic action. |
 | `BuggyCheck(cpu)` | (none — bug class statically prevented) | The bug requires splitting cond check from sleep transition; in `sleep()` both happen inside one `while (!cond)` body under `r->lock`. |
 | `BuggySleep(cpu)` | (none) | Same as above. |
-| **`Steal(stealer, victim)`** *(P2-Cg)* | `kernel/sched.c::try_steal` | **Cross-CPU work-stealing.** Stealer holds its own `cs->lock`; calls `spin_trylock` on each peer's `cs->lock` in turn. On success, walks bands top-down, picks first non-empty band's thread, calls `unlink(peer, stolen)`, releases peer's lock, rebases `stolen->vd_t` to caller's `cs->vd_counter++`. Atomic at the spec level; the impl's two-lock window is observably indistinguishable from a single atomic step because no other CPU can read victim's tree mid-unlink (peer's spin_trylock fails). Spec omits vd_t (deferred). |
-| **`BuggySteal(stealer, victim)`** *(P2-Cg)* | (none — bug class statically prevented) | Bug = adding to stealer's runq without removing from victim. The impl's `try_steal` always calls `unlink(peer, stolen)` between read and rebase; no code path exists that adds without removing. The static prevention is the lexical structure of `try_steal`. |
+| **`Steal(stealer, victim)`** *(P2-Cg)* | `kernel/sched.c::try_steal` | **Cross-CPU work-stealing.** Stealer holds its own `cs->lock`; calls `spin_trylock` on each peer's `cs->lock` in turn. On success, walks bands top-down, picks first non-empty band's thread, calls `unlink(peer, stolen)`, releases peer's lock. The key moves with the thread. Atomic at the spec level; the impl's two-lock window is observably indistinguishable from a single atomic step because no other CPU can read victim's tree mid-unlink (peer's spin_trylock fails). Spec omits vd_t (deferred). |
+| **`BuggySteal(stealer, victim)`** *(P2-Cg)* | (none — bug class statically prevented) | Bug = adding to stealer's runq without removing from victim. The impl's `try_steal` always calls `unlink(peer, stolen)` before it returns the thread; no code path exists that adds without removing. The static prevention is the lexical structure of `try_steal`. |
 | **`IPI_Send(src, dst)`** *(P2-Cg)* | `arch/arm64/gic.c::gic_send_ipi` | **GIC SGI send.** Writes `ICC_SGI1R_EL1` with TargetList encoding `(sgi_intid << 24) \| (1 << target_cpu_idx)`. Sequence-number tracking is conceptual — the GIC has per-(SGI ID, recipient) pend bits with edge-trigger semantics, which collapse multiple sends of the same SGI to one delivery. The spec models per-pair monotonic seq-numbers because IPI ordering is what matters at the protocol level; whether the underlying transport collapses or queues is an impl detail. v1.0 callers: `kernel/test/test_smp.c::smp.ipi_resched_smoke`, `smp.work_stealing_smoke`. P5+ callers: scheduler wakeup() to a sleeping CPU, TLB shootdown, etc. |
 | **`IPI_Deliver(src, dst)`** *(P2-Cg)* | `kernel/smp.c::ipi_resched_handler` (per-type handler dispatched by `arch/arm64/gic.c::gic_dispatch`) | **GIC SGI delivery.** `gic_dispatch` reads `ICC_IAR1_EL1` to get INTID, looks up the registered handler by INTID, invokes it, then `ICC_EOIR1_EL1`. For IPI_RESCHED at v1.0, the handler increments a per-CPU counter and returns. The "consume head of FIFO" semantics is enforced by the GIC's edge-trigger + arbitration: SGIs of the same INTID + same priority are processed in send order per ARM IHI 0069 §11.2.3. |
 | **`BuggyIPI_Deliver(src, dst)`** *(P2-Cg)* | (none — bug class statically prevented) | Bug = handler processes IPIs out of send order. The GIC SGI hardware enforces FIFO per (src, INTID, dst) at equal priority; impl-level handler does not buffer or reorder. If future IPI types are introduced at distinct priorities (TLB shootdown urgent, etc.), this static prevention degrades to "FIFO per (src, type, dst)" rather than "FIFO per (src, dst)" — the spec would need refinement to per-type queues at that point. |
@@ -63,9 +63,9 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 | `RunnableInQueue` (RUNNABLE ⇔ in some runq) | `ready()` is the only entry to RUNNABLE; sets state + inserts into per-CPU run tree. `sched()` pick_next removes prev RUNNING-→-RUNNABLE-→-tree (via insert_sorted) and pulls next out (RUNNABLE-→-RUNNING). |
 | `SleepingNotInQueue` (SLEEPING ⇒ no runq + no current) | `sleep()` sets state SLEEPING ONLY after `sched()` has switched the thread off-CPU and pick-next has not re-inserted (the SLEEPING-state branch of sched() is the no-op insert). |
 | `NoMissedWakeup` (cond=TRUE ⇒ waiters={}) | `sleep()`'s cond check + waiter-add + sleep transition all happen inside one `while (!cond)` body under `r->lock`. `wakeup()`'s waiter-clear + cond is set by caller, both observable to sleep's resume re-check. The atomicity defeats the missed-wakeup race — proven in TLC, enforced at compile time by the lexical structure of `sleep()`. |
-| **`NoDoubleEnqueue`** (thread in ≤1 runq) *(P2-Cg)* | `try_steal`'s `unlink(peer, stolen)` call between read and rebase ensures the thread leaves victim's tree before joining caller's. The unlink is unconditional in the success path; no code path adds-without-removing. Plus, `ready()` is the only public insertion entry; it does not check "already in some other runq" — soundness rests on callers (sched, wakeup, try_steal) maintaining the invariant. |
+| **`NoDoubleEnqueue`** (thread in ≤1 runq) *(P2-Cg)* | `try_steal`'s `unlink(peer, stolen)` call before it returns the thread ensures the thread leaves victim's tree before joining caller's. The unlink is unconditional in the success path; no code path adds-without-removing. Plus, `ready()` is the only public insertion entry; it does not check "already in some other runq" — soundness rests on callers (sched, wakeup, try_steal) maintaining the invariant. |
 | **`IPIOrdering`** (head of queue = next-expected delivery seq) *(P2-Cg)* | GIC SGI hardware: per-(src, dst, sgi_intid) pend bit; edge-trigger; same-priority SGIs are arbitrated FIFO per ARM IHI 0069 §11.2.3. The `gic_dispatch` ACK-and-call path consumes one pending SGI at a time; subsequent SGIs are processed in arbitration order. v1.0 has only IPI_RESCHED, so the invariant is trivially per-pair FIFO. P5+ multi-type IPIs would refine to per-(src, type, dst) FIFO. |
-| **`LatencyBound`** (every RUNNABLE thread eventually runs) *(P2-H, ARCH §28 I-17)* | Three-layer impl enforcement: (1) **EEVDF deadline math** — `kernel/sched.c::insert_sorted` orders the per-CPU run tree by `vd_t`, so the next pick is always the deadline-tightest thread; v1.0 uses uniform weight=1, so `vd_t` advances as `cs->vd_counter++` per dispatch (effectively round-robin). (2) **Timer-driven preempt** — `arch/arm64/timer.c::timer_irq_handler` → `kernel/sched.c::sched_tick` decrements `slice_remaining` and sets `g_need_resched[cpu]` when slice expires; `arch/arm64/exception.c` IRQ-return path calls `preempt_check_irq` → `sched()` to honor the flag. Bounds wall-clock latency for any single thread to `THREAD_DEFAULT_SLICE_TICKS` × tick_period × N. (3) **WFI loop in idle CPUs** — `kernel/sched.c::per_cpu_main` re-enters `sched()` on every IPI_RESCHED, so a runnable thread on a peer's runq triggers steal-and-dispatch on the next idle wake. The spec's SF-on-Resume + SF-on-Yield + SF-on-WakeAll abstracts this layered impl-side enforcement to "fire if enabled inf often." |
+| **`LatencyBound`** (every RUNNABLE thread eventually runs) *(P2-H, ARCH §28 I-17)* | Three-layer impl enforcement: (1) **EEVDF deadline math** — `kernel/sched.c::insert_sorted` orders the per-CPU run tree by `vd_t`, so the next pick is always the deadline-tightest thread; v1.0 uses uniform weight=1, so `vd_t` is the time the slice was granted (`grant_slice`), and a slice is charged for all its thread runs across sleeps (`charge`): the model assumes a fair choice among runnable threads, and this is what makes it fair (S29-482). (2) **Timer-driven preempt** — `arch/arm64/timer.c::timer_irq_handler` → `kernel/sched.c::sched_tick` charges `slice_remaining` and sets `g_need_resched[cpu]` when the slice is over; `arch/arm64/exception.c` IRQ-return path calls `preempt_check_irq` → `sched()` to honor the flag. It ends a slice; it does not bound a wait, which a higher band, a syscall body that runs on, or a sleeper with an older key can lengthen (I-17 is a target). (3) **WFI loop in idle CPUs** — `kernel/sched.c::per_cpu_main` re-enters `sched()` on every IPI_RESCHED, so a runnable thread on a peer's runq triggers steal-and-dispatch on the next idle wake. The spec's SF-on-Resume + SF-on-Yield + SF-on-WakeAll abstracts this layered impl-side enforcement to "fire if enabled inf often." |
 
 ### P4-Ic6-impl landed (this chunk; R12-sched kernel-side resolution)
 
@@ -126,7 +126,7 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 
 ### P2-Cg landed
 
-- `Steal(stealer, victim)` action (~10 lines TLA+): models cross-CPU work-stealing as atomic transfer. Maps to `kernel/sched.c::try_steal` (line 273). Spec omits vd_t rebasing.
+- `Steal(stealer, victim)` action (~10 lines TLA+): models cross-CPU work-stealing as atomic transfer. Maps to `kernel/sched.c::try_steal` (line 273). The thread keeps its key and its slice; the spec models neither (`sched_slice.tla` does).
 - `BuggySteal(stealer, victim)` action: models forgotten unlink → thread in two runqs. Counterexample in `scheduler_buggy_steal.cfg` at depth 4.
 - `IPI_Send(src, dst)` + `IPI_Deliver(src, dst)` actions: per-pair FIFO queue with monotonic seq numbers. Maps to `arch/arm64/gic.c::gic_send_ipi` + `kernel/smp.c::ipi_resched_handler`.
 - `BuggyIPI_Deliver(src, dst)` action: pops arbitrary index, advances deliver_seq. Counterexample in `scheduler_buggy_ipi.cfg` at depth 6.
@@ -143,11 +143,27 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 
 - **Full-universe LatencyBound** with per-thread fairness: requires parameterizing Yield/Block by both `(cpu, thread)` and adding SF for each pair. State space + fairness-clause cardinality both grow; meaningful when EEVDF weights differ (since equal-weight round-robin emerges naturally from CHOOSE rotation at minimal universe). Phase 5+ when `sched_setweight` is exposed.
 - **Quantitative LatencyBound** (slice × N step bound): requires explicit `Slice` variable + step counter. Today's qualitative ("eventually") form is what TLA+ liveness checks naturally; quantitative bounds need a refinement mapping. Defer to whenever a numeric bound at the spec level becomes load-bearing (e.g., real-time scheduler work post-v1.0).
-- **Full EEVDF math**: `vd_t = ve_t + slice × W_total / w_self` with weighted virtual time advance. Becomes meaningful when weights differ — Phase 5+ when sched_setweight is exposed. v1.0 weight=1 always; current `g_vd_counter++` advance is a valid instantiation.
+- **Full EEVDF math**: `vd_t = ve_t + slice × W_total / w_self` with weighted virtual time advance. Becomes meaningful when weights differ — Phase 5+ when sched_setweight is exposed. v1.0 weight=1 always; the key is the time the slice was granted, which sorts as the full form does at one weight and one slice length (`sched_slice.tla`).
 - **`PickIsMinDeadline` invariant**: implies the impl's pick-min-vd_t is correct. Currently provable manually (the impl is mechanically pick-min) but not modeled.
 - **Per-IPI-type ordering**: when multiple IPI types coexist (P5+ TLB shootdown, halt, generic), the ordering invariant should refine to per-(src, type, dst) FIFO. Today's per-(src, dst) version is sound only when all IPIs are equal-priority + same-type.
 - **`finish_task_switch` ordering invariant**: P2-Ce `pending_release_lock` handoff + P2-Cf `prev_to_clear_on_cpu` handoff maintain "destination CPU completes prev's release before resuming." The spec's atomic-action model already enforces this implicitly; an explicit invariant would require modeling intermediate save states.
 - **`Spawn(t)` action**: open-universe thread creation (current spec is closed-universe). P2-D rfork lands the impl side; spec extension follows.
+
+---
+
+## sched_slice.tla — what a slice costs (S29-482, I-8 within a band)
+
+`specs/check-sched-slice.sh` checks its four cfgs.
+
+| Spec | Impl | Notes |
+|---|---|---|
+| `Grant(t)` | `kernel/sched.c::grant_slice` | The key (`vd_t`, the time) and the slice, together; the one place that sets either |
+| the charge in `Sleep`, `Tick` | `kernel/sched.c::charge` | At every switch-out, before the pick, and at every tick |
+| `Dispatch`, `First` | `pick_next` over `insert_sorted` | The oldest grant first |
+| `Sleep(t)`'s grant | `sched()`'s block path, `sched_slice_spent` | A used slice is granted anew at the sleep |
+| `Wake(t)` | `wake_rendez_waiter` -> `ready_on` | The key and the slice stay; a thread of the same band that is running goes on to the end of its own |
+| `Tick(t)`'s end | `sched_tick` -> `preempt_check_irq` -> `sched()` | The yield path grants |
+| `Born(t)` | `ready_on`, `nsched == 0` | A new thread joins behind those that wait |
 
 ---
 
@@ -527,7 +543,7 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 | `HwResourceExclusive` (at most one alive handle per hw kobj across all procs) | `kobj_mmio_create`'s `g_mmio_claims` overlap scan + `kobj_irq_create`'s `g_intid_claimed` bitmap. P4-Ib + P4-Ic2 kernel-MMIO-reservation. **DMA case (P4-Ic5b1b)**: `kobj_dma_create` calls `alloc_pages` which returns a fresh contiguous page chunk per allocation; the buddy allocator's free-list partitioning structurally prevents two live `KObj_DMA` from sharing PA. No explicit claim table is needed because the page allocator IS the claim layer. |
 | `HwHandleImpliesCap` (every hw-handle holder has CAP_HW_CREATE) | Syscall handlers gate on `__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE` before allocating. `ReduceCaps` (spec; future syscall) refuses to drop CAP_HW_CREATE while holding hw handles (R9 F150 implementer note). |
 | `WalkChildIsSrv` (every via="walk" handle points at a `KObj_Srv` kobj) | `devsrv`'s walk op allocates the child Spoor with the `KObj_Srv` kind; `/srv` being its own Dev makes this structural. Pins CORVUS-DESIGN.md C-22 (the connection's kernel-stamped identity is unforgeable across a 9P walk). P5-corvus-srv-impl-a3 (the `devsrv` walk op). |
-| `AccountHandlesAtOrigin` (every `KObj_Account` handle held by the Proc that made it) | `KOBJ_ACCOUNT` is absent from `KOBJ_KIND_TRANSFERABLE_MASK`, so `handle_slot_may_alias` refuses it to `handle_dup`, `handle_dup_to` and the fork copy, and `handle_table_endow` (a spawn's files) takes only `KOBJ_SPOOR`. `SPAWN_EXT_ACCOUNT` names the handle and gives the child none. `account.handle_is_the_control`, `account.fork_does_not_copy_the_handle`, `capacity-probe`'s `account-child` mode and `account-exec-closes`. |
+| `AccountHandlesAtOrigin` (every `KObj_Account` handle held by the Proc that made it) | `KOBJ_ACCOUNT` (and `KOBJ_ACCOUNT_WATCH`, which reads its holder's own) is absent from `KOBJ_KIND_TRANSFERABLE_MASK`, so `handle_slot_may_alias` refuses it to `handle_dup`, `handle_dup_to` and the fork copy, and `handle_table_endow` (a spawn's files) takes only `KOBJ_SPOOR`. `SPAWN_EXT_ACCOUNT` names the handle and gives the child none. `account.handle_is_the_control`, `account.fork_does_not_copy_the_handle`, `capacity-probe`'s `account-child` mode and `account-exec-closes`. |
 | `SrvHandlesAtOrigin` (every `KObj_Srv` handle held by its origin proc) | `KObj_Srv` is non-transferable *structurally*: absent from `KOBJ_KIND_TRANSFERABLE_MASK` (so `kobj_kind_is_transferable(KOBJ_SRV)` is false), placed in the third partition `KOBJ_KIND_SRV_MASK`; three pairwise-disjoint + one completeness `_Static_assert` over the kobj_kind masks pin the partition. `handle_dup` rejects it via `!kobj_kind_is_transferable` (NoSrvDup). Any cross-Proc transfer path gates on `kobj_kind_is_transferable`, which excludes it. **Landed P5-corvus-srv-impl-a1** (the `KObj_Srv` kind + the masks + the `handle_dup` rejection). |
 
 ### P2-Fa landed
@@ -1152,7 +1168,7 @@ Spec action ↔ impl mapping:
 | `Die` / `StopRequest` waking a sleeper | `kernel/proc.c::proc_group_terminate`'s cascade; `proc_stop_wake_sleepers_locked` | Wake the private rendez; tsleep re-loops through `TSleepCommit`. |
 | `NotePost` (ARCH 8.8.3) | `kernel/notes.c::notes_post` arms the caught latch (`notes_arm_caught_note_locked`); `kernel/proc.c::proc_caught_note_wake` wakes each thread's `rendez_blocked_on` except its `debug_rendez` | The wake re-loops tsleep exactly as `Die`'s does. The stop parks are skipped, so both ride the note out. |
 | `TSleepCommit`'s caught branch | `kernel/sched.c::tsleep_common`'s caught arm (`caught_ok && !cond && thread_caught_note_unwinds`), reached through poll's `tsleep_noteintr` | Last in tsleep's order, after the die-check. `TSLEEP_NOTEINTR` goes straight to the sweep and returns `-T_E_INTR`: the thread holds the note's claim, so it never parks again in the call. |
-| `CaughtNow` / `Eintr` in the three verdicts | `kernel/poll.c::sys_poll_for_proc_spoors`: `thread_caught_note_unwinds(t)` between `ready_count > 0` and `poll_expired`; `sys_poll_sleep_for` asks it after a `TIMEDOUT` and at timeout 0 | Linux do_poll's order: readiness, then the signal, then the deadline (`EintrNotOverReady`, `NoZeroOverCaught`). Without it a producer that keeps a flag set keeps the poller from tsleep's arm (`CaughtTerminates`). |
+| `CaughtNow` / `Eintr` in the three verdicts | `kernel/poll.c::poll_pass`: `thread_caught_note_unwinds(t)` between `ready_count > 0` and `poll_expired`; `sys_poll_sleep_for` asks it after a `TIMEDOUT` and at timeout 0 | Linux do_poll's order: readiness, then the signal, then the deadline (`EintrNotOverReady`, `NoZeroOverCaught`). Without it a producer that keeps a flag set keeps the poller from tsleep's arm (`CaughtTerminates`). |
 | `EvaluateWake` | `kernel/poll.c::sys_poll_for_proc` (the same verdict, on every pass after a park) | Every tsleep return goes round (a flag is a hint; TIMEDOUT may be the retry timer's): unhook, die/stop checks, scan, settle, collect, then ready -> return, `poll_expired` -> return 0, else count a re-sleep (`g_poll_resleeps`), `sched_yield_hint`, arm and park again. (The noise backstop this row used to name is gone with the preemption point, ARCH 8.12.) |
 | `SnapshotAnswer(f)` | the send: `poll_scan_one` -> `Dev.poll_snapshot` (`kernel/dev9p_poll.c::dev9p_poll_snapshot`); the answer: `dev9p_poll_snap_complete` (under `c->lock`, from the kthread's demux) | The answer writes the poller's `struct poll_snap` slot, stores `POLL_SNAP_ANSWERED` (RELEASE), and wakes the poller's rendez. `MayDecide` is `kernel/poll.c::poll_settle` (+ `poll_cond_settled`): no SENT or UNSENT slot; `poll_collect` then releases every snapshot (the `c->lock` barrier) before it reads one. |
 | `Arm` | `kernel/poll.c::poll_arm_remote` -> `Dev.poll_arm` (`kernel/dev9p_poll.c::dev9p_poll_arm`) | Only when the call will park, after the verdict: the hook on the poll-state's list FIRST, then an arm on the wire (a covering one reused, else a union arm, linked only once its submit returned 0). Returns 0 when a shortage, a dead session or no memory left the fd uncovered. |
@@ -1179,6 +1195,41 @@ the producer's wake call; Reach <-> the batch of `poll_walk` that reaches the
 hook. The batching itself is `poll_walk.tla`'s. Clean counts re-pinned in the
 vault note from the 2026-10-27 run (poll 22276, poll_armfail 461108, ...);
 check-poll.sh does not pin them.
+
+## poll_due.tla -- readiness that falls due (2026-12-25, `dec-2026-12-25-pollable-waits`)
+
+Status: **TLC all cfgs as claimed (2026-12-25), written after the mechanism.** One
+poller, two objects, a clock. An object is ready at a time that nobody announces, so
+`.poll` names it and the park ends there. No kernel test has run in a guest yet.
+
+| Spec | Code |
+|---|---|
+| `Ask(o)` (sample, hook and time in one step) | `pci_irq_ready_locked` under `rendez.lock` (from `kobj_irq_poll`); `proc_seat_poll` under `g_proc_table_lock`; both call `poll_waiter_due` |
+| the same for an account | `account_poll`: the hook, then the sample under the tree lock, then the time, which is 10 ms after the last read and so only moves later (SHARED-MEMORY-ACCOUNTING 18) |
+| a last pass names no time | `poll_waiter_due` with a NULL `pw` |
+| `Begin` (hooks off, times cleared) | `poll_sweep` at the end of the pass before and `slots_init` at the start of this one, in `kernel/poll.c`; then `poll_expired` |
+| `Park` / `ParkEnd` | `poll_park.due_ns`, the first time a pass was named (`slots_init` clears it), and the two comparisons before `tsleep_noteintr` in `poll_pass` |
+| `WakeClock` goes round | the loop: whatever `tsleep` returned, the next pass samples |
+| `Deliver`, `Move` to an earlier time (a walk) | `kobj_irq_wake` after a dispatch; `seat_moved_locked` |
+| `Move` to a later time (no walk) | the retry arm of `pci_irq_complete`; SEAT_RENEW in `proc_seat_op` |
+| `Drop` (no walk) | COMPLETE that re-arms; a seat phase that ends |
+
+| Config | Checked | Result | Distinct |
+|---|---|---|---|
+| `poll_due.cfg` (DEADLINE = 3) | safety | clean | 166168 |
+| `poll_due_notimeout.cfg` (poll(-1)) | safety | clean | 208609 |
+| `poll_due_liveness.cfg` | safety + `TimedReturns` + `DueReturns` | clean | 166168 |
+| `poll_due_liveness_notimeout.cfg` | safety + `DueReturns` | clean | 208609 |
+| `poll_due_clock_wakes.cfg` | `ClockNeverHelps` | red on purpose | -- |
+| `poll_due_buggy_ignored.cfg` / `_ignored_live.cfg` | `NoMissedDue` / `DueReturns` | violation | -- |
+| `poll_due_buggy_is_timeout.cfg` | `NoSpuriousZero` | violation | -- |
+| `poll_due_buggy_no_walk_earlier.cfg` | `NoMissedDue` | violation | -- |
+| `poll_due_buggy_replaces.cfg` | `DeadlineKept` | violation | -- |
+| `poll_due_buggy_last.cfg` | `NoMissedDue` | violation | -- |
+| `poll_due_buggy_kept.cfg` | `ParkIsAhead` | violation | -- |
+
+The first version had every move of a time walk the list, as `poll.h` said. The code
+does not walk for a later one, and the model shows that it need not.
 
 ## poll_walk.tla — the poll chunk P-a/P-b (operator vote 12, 2026-10-27; spec-first)
 
@@ -1372,10 +1423,72 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 |---|---|---|
 | `CookData` (a non-signal input byte becomes ring data) | `server.rs::Ptys::master_write` — the per-byte input cook (ICRNL → ISIG → ICANON assembly/flush \| raw push into `m2s`) | `RingConserved` (`SignalXorByte`'s data leg): every consumed non-signal byte is ring data on the raw arm; the cooked arm's assembly and its dispositions sit above the model (`spec-pty`). |
 | `CookSignal` (an ISIG control char raises, is NOT a byte) | `server.rs::Ptys::master_write` — the ISIG arm (collect the class into `p.sigs`, `continue` = never enqueued, never echoed); raised by `h_write`'s master arm via the pts-scoped `t_tty_signal` | `SignalXorByte`: signal XOR data per consumed byte (the `signal_also_byte` counterexample). `SignalToFgOnly` rides the kernel seam (the server names only `(pts_id, class)`). |
-| `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_send` over `slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. The code does less than the model since 2026-12-25: after `CloseMaster` it refuses the write (`EIO`), where the model's guard has no `~mClosed` and still lets the ring take a byte. Every state of the code is one of the model's, so what holds of the model's states holds of the code's. |
+| `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_send` over `slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. After `CloseMaster` the code refuses the write (`EIO`), as the model's `~mClosed` guard does. |
 | `SlaveDrain` / `MasterDrain` (a reader drains its ring) | `server.rs::Ptys::slave_read` / `master_read` → `ring_drain` (Data while non-empty **regardless of the peer's closure** = drain-then-EOF) | `TeardownDrainsThenEof` (the `lost_teardown_byte` counterexample): a byte in the ring is delivered before EOF. |
 | `SlaveSleep` / `MasterSleep` (a reader parks on empty-but-open) | `server.rs::Conn::h_read` — `RecvOutcome::WouldBlock` → a `PendingRead` parks (`Disp::Deferred`); `Conn::poll_reads` at the serve-loop top re-drains + delivers the held `Rread` | `NoStuckMasterReader`/`SlaveCanRead` (the I-9 family): ptyfs is single-threaded, a ring fills only via a serviced frame, so every parked read is re-checked before the loop parks. |
 | `CloseMaster` / `CloseSlave` (an endpoint fully closes) | `server.rs::Conn::close_endpoint` at every opened-endpoint drop (`fid_clunk` / `fid_set` / `teardown` / `drop_all_fids` — a dying emulator connection IS carrier loss); `ring_drain`'s `other_open == 0` arm returns `Eof` only on an EMPTY ring | drain-then-EOF as above. The `CloseMaster` → `tty:hup` raise (PTY-2d): `open_dec` reports the `n_master` 1→0 edge and `close_endpoint` raises `TTY_SIG_HUP` before the unref. `HupAtMostOnce` is BY CONSTRUCTION — exactly one master fd per pts can ever exist (mint-only; no walk resolves a master path; 9P forbids walking FROM an opened fid; a walk to an existing newfid is rejected), so the edge fires at most once per pts lifetime. |
+
+## pressure.tla -- who is told that a level of memory pressure has changed (2026-12-25)
+
+Status: **written beside the mechanism (SHARED-MEMORY-ACCOUNTING 18), not run yet.** One limit with its three levels, one
+or two who charge, refund and are refused, a poller, another program that only asks, and the teller.
+
+| Spec | Code |
+|---|---|
+| `Move` / `Look` / `Cross` / `Done` | `charge` or `account_refund`: the count, `pressure_rose` or `pressure_fell`, `pressure_cross`, `pressure_deliver` |
+| `Take` / `Judge` / `Fall` | `pressure_judge` under the tree lock, for an account (`judge`) and for the pool (`judge_pool`) |
+| `Again` | the end of `pressure_judge`: `pressure_moved` with the count read once more |
+| `Refuse` / `Refused` | `refused` in `kernel/account.c`: the count, then `pressure_tell`; `Done` is the `pressure_deliver` after it |
+| `Drop` / `Decide` | the end of `look`, `account_tree_unlock` and its `pressure_deliver`; then `account_poll`'s answer, with `poll_waiter_due` as `timed` |
+| `Register` | `pressure_watch`, before `look` in `account_poll` |
+| `Check` / `Clear` / `Walk` | `pressure_teller_main` |
+
+| Config | Checked | Result | Distinct |
+|---|---|---|---|
+| `pressure.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | 3393219 |
+| `pressure_beside.cfg` | the same | clean | 2154388 |
+| `pressure_levels.cfg` | the same | clean | 3798612 |
+| `pressure_reached.cfg` | `Reached` | red on purpose | -- |
+| `pressure_one_look_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_clears_late_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_looks_first_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_quiet_judge_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_blind_clear_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_tells_first_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_no_due_buggy.cfg` | `NothingMissed` | violation | -- |
+
+`specs/check-pressure.sh` checks every verdict.
+
+## pty_read.tla -- whose line it is when a job reads the terminal (2026-12-25, `dec-2026-12-25-background-read`)
+
+Status: **changed after the two audits of 2026-12-25 (the wait for room, `fg` and the resume in two steps each, the second
+question under the lock) and not run since**; an explicit-state search of the same actions agrees with every row below; before that TLC had all cfgs as claimed, written before the mechanism (PTY-DESIGN 4.2). A server with
+one queue, a shell, a job with one reader.
+
+| Spec | Code |
+|---|---|
+| `Ask` | `pts_reader_of` under `g_pts_lock`, from `dev9p_read` and `dev9p_read_tty` |
+| `Decide` / `StopSelf` | the two halves of `proc_job_read_behind`'s hold of the table lock: `pts_reader_of` again, then the fan of `tty:ttin` |
+| `Send` / `Mark` | `client_stop_came`, asked in the hold that builds and pushes (`client_await_frame_locked` with `stop_ends`): a stop pending, then `job_continued` |
+| `Push` / `Answer` | the read with `P9_DATA_NOWAIT` in `dev9p_read_tty`; ptyfs's answer to it |
+| `WaitEnds` | `poll_readable` in `kernel/poll.c`: ready, hung up, or `Thread.job_continued` |
+| `Begin` / `End` | `proc_job_resume_one_locked`: `job_continued` on every thread, then the stop lifted, then every sleeper woken |
+| a stopped thread does not `Ask` | `proc_stop_sleeper_park` at the top of `dev9p_read_tty`'s loop and at the end of `proc_job_read_behind` |
+| `HeldAnswer` (only under `BUGGY_WAITS_AT_SERVER`) | what ptyfs's `poll_reads` did with a read that waited |
+
+| Config | Checked | Result | Distinct |
+|---|---|---|---|
+| `pty_read.cfg` | `TypeOk`, `NoTheft`, `FrontRuns` | clean | 8289 |
+| `pty_read_liveness.cfg` | safety + `BehindStops` + `JobReads` | clean | 8289 |
+| `pty_read_window.cfg` | `Window` | red on purpose | -- |
+| `pty_read_buggy_waits_at_server.cfg` | `NoTheft` | violation | -- |
+| `pty_read_buggy_asks_once.cfg` | `NoTheft` | violation | -- |
+| `pty_read_buggy_no_wake_on_cont.cfg` | `BehindStops` | violation | -- |
+| `pty_read_buggy_sends_late.cfg` | `NoTheft` | violation | -- |
+| `pty_read_buggy_old_verdict.cfg` | `FrontRuns` | violation | -- |
+| `pty_read_buggy_lifts_first.cfg` | `NoTheft` | violation | -- |
+
+`specs/check-pty-read.sh` checks every verdict.
 
 ## pty_stop.tla — PTY-1f (the job-control stop OWNERSHIP; the debug_stop.tla sibling, LANDED)
 
@@ -1398,14 +1511,15 @@ scope (its SCOPE block), audited at PTY-1g against real code.
 
 | Spec action | Code site (as-built, PTY-1f) | Invariant pinned |
 |---|---|---|
-| `StopJob` (the uncaught-default job stop takes effect; the abstract stop) | `kernel/proc.c::proc_job_stop_one_locked` (set `job_stop_req` RELEASE + `stop_report_pending` + `proc_stop_wake_cascade_locked` + the parent `child_waiters` wake), driven by `proc_job_stop_pgrp` (the `SYS_TTY_SIGNAL` TSTP fan; the catchability gate `proc_tty_susp_would_stop_locked` + the orphaned-group discard are the reachability filters, OUT of the model's scope) | the job owner is INDEPENDENT of the debug owner (`stopOwners ∪ {"job"}`). The `~gflag` guard: `proc_job_stop_one_locked` refuses a Proc whose `group_exit_msg` is set, under `g_proc_table_lock` (the terminate CAS's lock), so a dying Proc takes no stop and latches no stop report; one latched before the kill is not reported either, since the wait's report arm skips a dying child (DEBUG-FS-DESIGN 5g; `proc.dying_takes_no_stop`, `proc.wait_pid_for_report_not_reap`). |
+| `StopJob` (the uncaught-default job stop takes effect; the abstract stop) | `kernel/proc.c::proc_job_stop_one_locked` (set `job_stop_req` RELEASE + `stop_report` + `proc_stop_wake_cascade_locked` + the parent `child_waiters` wake), driven by `proc_job_stop_pgrp` (the `SYS_TTY_SIGNAL` TSTP fan; the catchability gate `proc_tty_would_stop_locked` + the orphaned-group discard are the reachability filters, OUT of the model's scope) | the job owner is INDEPENDENT of the debug owner (`stopOwners ∪ {"job"}`). The `~gflag` guard: `proc_job_stop_one_locked` refuses a Proc whose `group_exit_msg` is set, under `g_proc_table_lock` (the terminate CAS's lock), so a dying Proc takes no stop and latches no stop report; one latched before the kill is not reported either, since the wait's report arm skips a dying child (DEBUG-FS-DESIGN 5g; `proc.dying_takes_no_stop`, `proc.wait_pid_for_report_not_reap`). |
 | `StopDebug` (the debugger stop entry, I-39) | `kernel/proc.c::proc_debug_stop_deliver` (set `debug_stop_req` RELEASE + the shared `proc_stop_wake_cascade_locked`) | the debug owner is INDEPENDENT (`∪ {"debug"}`). The `~gflag` guard: `proc_debug_stop_deliver` refuses a dying Proc the same way and returns false (`proc.dying_takes_no_stop`). |
 | `ResumeJob` (SIGCONT — clears ONLY "job") | `kernel/proc.c::proc_job_resume_one_locked` (clear `job_stop_req` RELEASE-before-walk + `cont_report_pending` + the `debug_rendez` wake walk), driven by `proc_job_cont_pgrp` (`SYS_TTY_CONT` / the F8 teardown fan / the orphan-rule cont) | `StopCompatI39`: a job resume NEVER clears the debug owner. `BUGGY_DOUBLE_STOP` = a job resume clears ALL owners (a tty:cont running a debugger-stopped thread). |
 | `ResumeDebug` (the debug stop's OWN resume — clears ONLY "debug") | `kernel/proc.c::proc_debug_resume` (clear `debug_stop_req` only; `job_stop_req` untouched) | `StopCompatI39` twin: a debug resume never clears the job owner. |
 | the park PREDICATE (`stopOwners = {} ⇒ proceed`) | `kernel/proc.c::proc_stop_requested` (the `debug\|job` disjunction) read at `el0_return_stop_check` / `stop_park_wake_cond` / the `sleep`/`tsleep` detours / `client_stop_pending` — a woken thread re-parks while EITHER owner holds | both owners must clear to run (the per-owner clear realized). |
 | `SetGflag` / `GroupDie` (death wins over the stop) | `kernel/proc.c::proc_group_terminate` (`group_exit_msg`) + every stop path's death check (the `el0_stop_park` loop top, and its re-check after the wake condition, which `debug_stop.tla` models as `NoEretIntoDeath`; the `sleep`/`tsleep` `thread_die_pending` bail; the recv-loop dying check) | `DeathWinsOverJobStop` (`gflag ~> grpDead`): a group-terminate reaps even a job-stopped group. `BUGGY_DEATH_BLOCKED` = `GroupDie` gated on `~stopped`. |
 
-Pre-commit gate: `pty_stop.cfg` + `pty_stop_liveness.cfg` clean GREEN + both
+Pre-commit gate (`specs/check-pty.sh =pty_stop` and its siblings, or the whole
+script): `pty_stop.cfg` + `pty_stop_liveness.cfg` clean GREEN + both
 buggy cfgs confirmed, on any change to the stop-ownership protocol (the
 `job_stop_req`/`debug_stop_req` flags, `proc_job_stop_one_locked` /
 `proc_job_resume_one_locked` / `proc_debug_resume`, `proc_stop_requested`, or
@@ -1413,7 +1527,181 @@ the park-predicate fan-out sites). The elected-9P-reader release under a job
 stop rides `debug_stop.tla` + the 8c-3 machinery (re-verified GREEN — the
 reader-role + the job owner are below its abstraction).
 
+## pty_stop_post.tla -- where a suspend's default stop is decided
+
+The stop of a program that does not catch the suspend is applied by its poster,
+which reads the threads' masks to decide. A queued default stop wakes nobody, so
+whoever lets one out has to look for it: a wait with a mask of its own at its
+start, the tail once that mask has gone back, and a disposition set to the
+default. (Two more, both of a wait for notes, are `pty_stop_left.tla`'s.) The module
+has one stop note; the kernel has two, `tty:susp` and `tty:ttin`, which take the same path,
+each by its own name, and share the one stop (`pty_stop_pair.tla`).
+`pty_stop.tla` says who HOLDS a stop; this module says that a stop which
+was asked for is applied once, or waits behind a mask, and is never slept over by
+a thread that lets it in.
+
+| cfg | knob | property | outcome | distinct / generated |
+|---|---|---|---|---|
+| `pty_stop_post.cfg` | none | `TypeOK`, `NoStopSleptOver`, `OneStopForOneKey` | clean | 331084 / 1388001 |
+| `pty_stop_post_buggy_ask_once.cfg` | `BUGGY_ASK_ONCE` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_buggy_ask_early.cfg` | `BUGGY_ASK_EARLY` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_buggy_stop_anyway.cfg` | `BUGGY_STOP_ANYWAY` | `OneStopForOneKey` | violation | -- |
+| `pty_stop_post_buggy_look_blind.cfg` | `BUGGY_LOOK_BLIND` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_buggy_one_look.cfg` | `BUGGY_ONE_LOOK` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_buggy_reread_blind.cfg` | `BUGGY_REREAD_BLIND` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_post_reach_taken.cfg` | none | `NeverTaken`, red on purpose: the poster takes a note back | violation | -- |
+| `pty_stop_post_reach_beaten.cfg` | none | `NeverBeaten`, red on purpose: a thread took it first | violation | -- |
+| `pty_stop_post_reach_retaken.cfg` | none | `NeverRetaken`, red on purpose: a disposition change takes one | violation | -- |
+
+| Spec action | Code site |
+|---|---|
+| `Swap` (the wait's mask goes in), `Look` (one look at the queue, then sleep) | `kernel/notes.c::notes_wait_mask_begin`, `notes_wait_suspend` |
+| `LookTakes` (the look takes the stop itself, and the wait goes on) | `notes_wait_mask_begin`, for a call that does not go to its tail: behind a caught note, or in a Proc no table governs |
+| `Block`, `OwnMask` (a wait under the thread's own mask; that mask changes) | any other sleep; `SYS_NOTE_MASK`, `rt_sigprocmask`, each returning through the tail |
+| `TailTakes` (a thread takes one note a pass) | `kernel/notes.c::notes_deliver_tail`, `notes_stop_take_locked` |
+| `Apply` (its stop, under the poster's lock) | `kernel/proc.c::proc_job_stop_self` |
+| `TailHandler` | the delivery to a handler, and `SYS_NOTED`'s restore |
+| `TailPut` (the own mask goes back, and the tail looks again), `TailReissues`, `Enter` | `notes_deliver_at_el0_return`, `notes_call_settle` |
+| `Ready` (the wait ends for a reason of its own), `Unwound` (for another caught note) | a ready file or the deadline of `kernel/poll.c`'s sleep, `notes_wait_mask_end`; `-T_E_INTR`, which keeps the wait's mask for the tail |
+| `Ask` (the first answer) | `kernel/proc.c::job_stop_cb`, the first `proc_tty_would_stop_locked` |
+| `Post` | `job_stop_cb`, `notes_post` |
+| `AskAgain` (the second answer, after the post) | `job_stop_cb`, the second `proc_tty_would_stop_locked` |
+| `Take` (the note is taken back, and the stop is applied if there was one) | `job_stop_cb`, `notes_discard_name`, then `proc_job_stop_one_locked` |
+| `SetRow`, `Scan`, `Retake` (the disposition changes, and a queued stop is applied by it) | the store, `notes_disposition_reread`, `proc_job_stop_queued` |
+
+Posters are serialized by `g_proc_table_lock`, and `tty:*` notes have no other
+poster: `notes_name_user_postable` refuses them. The model leaves out:
+
+- a queue with no room, for which the code stops on the second answer alone
+  (nothing was posted, so no thread can have taken it), and the orphan rule
+  (`notes.susp_crosses_a_masked_wait`);
+- a `tty:cont`, which drops a stop that is taken and not yet applied
+  (`susp_stop_armed`, `pty_stop_pair.tla`; `notewait.poll_takes_a_stop_it_would_sleep_over`,
+  `notes.a_disposition_lets_a_stop_out`);
+- a fatal note, which goes before a stop (`pty_stop_left.tla`), and death itself;
+- a look of the setter's own: the delivery of a one-shot handler is past its
+  tail's look when it stores the row.
+
+| Action | Test |
+|---|---|
+| `Swap`, `Look` in the poster's window | `notes.susp_crosses_a_masked_wait` (the wait's own start), `notewait.poll_a_stop_that_crossed_the_mask` (a sleeper, by poll and by suspend) |
+| `LookTakes` | `notewait.poll_takes_a_stop_it_would_sleep_over` |
+| `TailPut`, `TailReissues` | `notewait.the_own_mask_is_looked_with_too` |
+| `Scan`, `Retake` | `notes.a_disposition_lets_a_stop_out`, `notewait.a_stop_let_out_reaches_a_sleeper`, `notewait.a_stop_let_out_by_its_own_handler` |
+
+Pre-commit gate: `specs/check-pty.sh`, on any change to `job_stop_cb`, to
+`proc_tty_would_stop_locked`, to `proc_job_stop_queued` and its caller
+`notes_disposition_reread`, to the order of the mask and the look in
+`notes_wait_mask_begin`, or to that of the mask's return and the passes in
+`notes_deliver_at_el0_return`.
+
+## pty_stop_left.tla -- a stop left beside a fatal note
+
+A thread that lets a default stop and a fatal note in leaves the stop: stopped
+first, the program would die only when somebody continues it. The death is not
+decided by that, so the module asks what keeps the stop from being slept over when
+the death does not come. The thread looks again when its mask changes; whoever takes
+the fatal note, or puts a stop back, looks for others; and the tail looks ahead at a
+handler's mask, since no look stands between a handler's entry and its first wait. That
+mask goes in with the look, in one hold of the queue's lock.
+
+| cfg | knob | property | outcome | distinct / generated |
+|---|---|---|---|---|
+| `pty_stop_left.cfg` | none | `TypeOK`, `NoStopSleptOver`, `ReadyAnswers`, `OneStopForOneKey` | clean | 609344 / 2395830 |
+| `pty_stop_left_buggy_commit.cfg` | `BUGGY_COMMIT` | `ReadyAnswers` | violation | -- |
+| `pty_stop_left_buggy_take_silent.cfg` | `BUGGY_TAKE_SILENT` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_left_buggy_put_silent.cfg` | `BUGGY_PUT_SILENT` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_left_buggy_any_thread.cfg` | `BUGGY_ANY_THREAD` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_left_buggy_enter_blind.cfg` | `BUGGY_ENTER_BLIND` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_left_buggy_mask_late.cfg` | `BUGGY_MASK_LATE` | `NoStopSleptOver` | violation | -- |
+| `pty_stop_left_reach_left.cfg` | none | `NeverLeft`, red on purpose: a thread sleeps with both let in and queued | violation | -- |
+| `pty_stop_left_reach_split.cfg` | none | `NeverSplit`, red on purpose: a look for others finds one thread with the stop alone beside one with both | violation | -- |
+
+| Spec action | Code site |
+|---|---|
+| `Key` (both answers in one step), `Fatal` | `kernel/proc.c::job_stop_cb`; `notes_post` of a note whose default ends the program |
+| `OwnMask`, `Block`, `Swap` | `SYS_NOTE_MASK`, `rt_sigprocmask`; any other sleep; `kernel/notes.c::notes_wait_mask_begin`, the mask going in |
+| `Look` | `notes_wait_mask_begin`'s `notes_stop_take_locked` |
+| `Ready`, `Sleep`, `Unwound` | the poll's ready file or deadline, then `notes_wait_mask_end`; its sleep; `-T_E_INTR`, which keeps the wait's mask for the tail |
+| `Dies` | `kernel/notes.c::thread_die_pending`, in a sleep |
+| `Take`, `Give`, `PutBack` | `notes_wait_on_queue`, both of its takes, and `kernel/devnotes.c::devnotes_read` (`notes_take_bares_a_stop_locked`); the copy to the program; `notes_wait_untake` |
+| `Row` | `notes_disposition_reread` |
+| `Owed` (the look for others, thread by thread) | `kernel/proc.c::proc_job_stop_queued`: `proc_tty_would_stop_locked` with `alone`, `notes_lets_a_fatal_in` |
+| `Tail`, `HandlerTail` | `notes_deliver_tail` |
+| `TailHandler` (a handler comes first, and its mask is asked) | `notes_row_handler_locked`'s mask, handed to `notes_stop_take_locked`; `notes_handler_mask_enter`, under the same hold of `q->lock`. `BUGGY_MASK_LATE` = that call after the unlock. |
+| `HandlerReturns` | `SYS_NOTED`, `rt_sigreturn` |
+
+The model leaves out:
+
+- the poster's window, which is `pty_stop_post.tla`'s, and the order of the tail's
+  legs, `tail_order.tla`'s;
+- a fatal note that is one no more because its row changed. The change scans the
+  queue afresh and asks for any stop in it, whatever row was changed
+  (`notes.a_disposition_lets_a_stop_out`);
+- a thread that has exited, or that an exec has doomed, and is still on its Proc's
+  list. It looks at no note again, so nobody asks its mask
+  (`notes.susp_crosses_a_masked_wait`, `notes.a_disposition_lets_a_stop_out`);
+- a handler that hands its suspend back to the default. `SYS_NOTED(NDFLT)` asks for
+  the fatal note first (`notes_dies_at_the_tail`;
+  `notes.ndflt_dies_of_what_the_mask_lets_in`,
+  `notewait.the_death_that_a_tail_would_find`);
+- the park, a `tty:cont` and the orphan rule.
+
+| Action | Test |
+|---|---|
+| `Look`, `Ready` | `notewait.poll_leaves_a_stop_for_a_death` |
+| `Take`, `PutBack` | `notewait.who_bares_a_stop_looks_for_it`, `notewait.a_reader_and_a_late_take_look` |
+| `Row`, `Owed` | `notes.a_disposition_lets_a_stop_out` |
+| `TailHandler` | `notewait.a_fatal_note_goes_before_a_stop`, `notewait.the_handlers_mask_decides`, `notewait.a_peers_look_in_a_delivery` |
+
+Pre-commit gate: `specs/check-pty.sh`, on any change to `notes_stop_take_locked`, to
+what `notes_deliver_tail` hands it as the next mask, to where `notes_handler_mask_enter`
+is called, to `proc_job_stop_queued` and its callers, or to `notes_wait_take`,
+`notes_wait_untake` and `devnotes_read`.
+
 ---
+
+## pty_stop_pair.tla -- two stop notes and a continue
+
+A terminal stops a job by two notes, `tty:susp` and `tty:ttin`, which one mask bit
+holds. A stop is decided at the post and may be applied later, by whoever lets the
+note out, and a continue may come between. It leaves the note in the queue and takes
+its mark. The module asks what the mark has to know when there are two notes: each
+has its own, all that were taken at once are asked for theirs, and the stop carries
+the name of the first that has one, in the order of the table of notes.
+
+| cfg | knob | property | outcome | distinct / generated |
+|---|---|---|---|---|
+| `pty_stop_pair.cfg` | none | `TypeOK`, `NoStaleStop`, `NoStopLost`, `SuspendFirst`, `NoStopSleptOver` | clean | 134310 / 656080 |
+| `pty_stop_pair_buggy_one_mark.cfg` | `BUGGY_ONE_MARK` | `NoStaleStop` | violation | -- |
+| `pty_stop_pair_buggy_first.cfg` | `BUGGY_FIRST` | `NoStopLost` | violation | -- |
+| `pty_stop_pair_buggy_last.cfg` | `BUGGY_LAST` | `SuspendFirst` | violation | -- |
+| `pty_stop_pair_reach_both.cfg` | none | `NeverBoth`, red on purpose: both taken at once, neither overtaken | violation | -- |
+| `pty_stop_pair_reach_half.cfg` | none | `NeverHalf`, red on purpose: both taken at once, one overtaken | violation | -- |
+
+| Spec action | Code site |
+|---|---|
+| `Post` | `kernel/proc.c::job_stop_cb`, both answers in one step; the mark is `kernel/notes.c::notes_arm_susp_stop_locked`, in `notes_post` |
+| `Cont` | `kernel/proc.c::proc_job_resume_one_locked`, which clears `susp_stop_armed` before it asks whether the Proc is stopped |
+| `Look` | `kernel/notes.c::notes_stop_take_locked`, from `notes_deliver_tail` and from `notes_wait_mask_begin`; the delivery to a handler |
+| `Apply`, `Applies` | `kernel/proc.c::proc_job_stop_self`, `proc_job_stop_self_locked` |
+| `ToDefault` | `notes_disposition_reread`, `proc_job_stop_queued` |
+| `Noted` | `SYS_NOTED`: `notes_noted_restore`, `notes_noted_default` |
+| `SetMask`, `Sleep`, `Wake` | a mask of the thread's own or a call's; any sleep; its end, through the tail |
+
+| Property | Test |
+|---|---|
+| `NoStaleStop` | `notes.a_cont_takes_back_its_own_stop` (the tail's two calls, a look for others, a handler's default; each note in the place of the other) |
+| `NoStopLost`, `SuspendFirst` | `notes.two_stops_at_once_are_one` (the tail's two calls, the start of a wait, a look for others; both orders, with the first overtaken and not) |
+
+The tail itself is `notewait.tail_stops_before_a_handler`, once with each note. The
+model leaves out the poster's race (`pty_stop_post.tla`), a fatal note
+(`pty_stop_left.tla`), the orphan rule, and a wait for notes that takes a stop note
+for the program.
+
+Pre-commit gate: `specs/check-pty.sh`, on any change to who sets or clears
+`susp_stop_armed`, to `proc_job_stop_self` or `proc_job_stop_queued`, or to what
+`notes_stop_take_locked` takes.
 
 ## loom.tla — Loom-1 (the SQ/CQ ring transport; spec-first re-enabled)
 
@@ -1694,6 +1982,7 @@ C6 (spec-first) adds identity: `pidtid`, the threads whose tid is the pid
 | `Claim` (under `g_proc_table_lock` AND `threads_lock`) | `kernel/proc.c::group_terminate` -- the set-once `group_exit_msg` CAS + code/sig/close flags inside the Proc's thread lock, callers holding `g_proc_table_lock` | a reader under either lock reads the claim exactly |
 | `ExitDecide(t)` (one `threads_lock` hold: another live -> commit EXITING + `live--`; else the last out -> "closing") | `kernel/proc.c::thread_exit_self` / `exits_term`, via `thread_commit_exiting_locked` (the only writer of `THREAD_EXITING`) | `OneLastOut`, `NoOrphanedProc`, `LiveMatches` |
 | `ExitRead` / `ExitApply` (`BUGGY_COUNT_SPLIT`) | (none -- the read of the live count and the commit in separate holds) | `thread_reap_buggy_count` violates `NoOrphanedProc` (both see another live, neither is last, nobody publishes ZOMBIE) |
+| `Leave(t)` (the last out leaves the address space once it is the only thread on the list; ARCH 7.9) | `kernel/proc.c::proc_leave_space_at_exit`, between `proc_exit_last_out` and the territory: `proc_wait_alone`, then `proc_leave_space_locked` under `g_proc_table_lock` | `NoSwapWhileOnCpu`; `thread_reap_buggy_leave_early` (no wait) violates it |
 | `CloseDone(t)` (one `g_proc_table_lock` hold: the commit under the nested `threads_lock`, then ZOMBIE) | the last-out tail of `thread_exit_self` / `exits_term`: `proc_release_territory_at_exit`, the commit, `proc_become_zombie_locked` | `CloseStable` (the drop-and-retake's premise), `ZombieImpliesAllExiting` |
 | `CloseZombie` / `CloseCommit` (`BUGGY_ZOMBIE_BEFORE_COMMIT`) | (none -- ZOMBIE published in a hold before the commit) | `thread_reap_buggy_zombie` violates `ZombieImpliesAllExiting` (`wait_pid_for` extincts on a ZOMBIE with a live thread) |
 | `SwitchOut(t)` (the final `sched()` of an EXITING thread; the resume path that clears `on_cpu` keeps it in a local) | `kernel/sched.c`: both resume tails (`sched()` after `cpu_switch_context`, `sched_finish_task_switch` for a new thread's trampoline) read the decision (EXITING, not `g_kproc`) BEFORE the RELEASE clear of `prev->on_cpu`, while `on_cpu` still pins the thread | `NoParkedDead`, `ExitedThreadsFreed` |
@@ -1705,7 +1994,7 @@ C6 (spec-first) adds identity: `pidtid`, the threads whose tid is the pid
 | `DieDecide(t)` / `ExitDecide(t)` (the exit body, driven by a death or not) | `thread_exit_self` from the die-checks, or from the thread's own exit; `exits_term` sends a thread an exec dooms there as it sends one in a dying group, and `sys_exit_group_handler` makes no group claim for it, so a doomed thread's own `exits()` or exit_group is an exit body, never a `Claim` (ARCH 7.3.3, operator vote 2026-10-26) | (fairness: only a death obliges an exit) |
 | `ExecCheck` / `ExecDoom` (`BUGGY_EXEC_PERTHREAD`) | (none -- LINEAGE L-2b's first sketch: per-thread die flags, the own-flag check and the peers' flags in two holds) | `thread_reap_buggy_exec_perthread` violates `DoomedNeverLast` (two execs doom each other; the last closes the Proc with no group death) |
 | `ExecAbort(s)` (group death reaches the execer: claim cleared, exec abandoned) | `kernel/proc.c::proc_exec_claim`'s wait: `sleep_death_only` until `live_threads == 1`, woken by `proc_exec_live_dropped_locked` at each `live_threads` decrement; returns failure on `thread_group_death_pending(self)` and `sys_execve_core` drops the new image | `ExecResolves` |
-| `ExecSwap(s)` (the swap, once `s` is the only thread on the list; clears the claim; `s` takes the pid as its tid, C6) | `kernel/proc.c::proc_exec_replace`: waits for `thread_count == 1` under the thread lock, then re-checks it at the swap under `g_proc_table_lock` with the thread lock nested, and there clears `exec_task` and sets `self->tid = p->pid` | `NoSwapWhileOnCpu` (F-1, and no peer of the old image survives); `thread_reap_buggy_exec_early` (the swap once the caller is the only LIVE thread) violates it. `PidNamesOne` (the old main has left the list before the execer takes its tid -- its free may follow -- so a tid lookup of the pid, which walks the list under the thread lock, finds one thread) |
+| `ExecSwap(s)` (the swap, once `s` is the only thread on the list; clears the claim; `s` takes the pid as its tid, C6) | `kernel/proc.c::proc_exec_replace`: waits for `thread_count == 1` under the thread lock (`proc_wait_alone`), then re-checks it at the swap under `g_proc_table_lock` with the thread lock nested, and there clears `exec_task` and sets `self->tid = p->pid` | `NoSwapWhileOnCpu` (F-1, and no peer of the old image survives); `thread_reap_buggy_exec_early` (the swap once the caller is the only LIVE thread) violates it. `PidNamesOne` (the old main has left the list before the execer takes its tid -- its free may follow -- so a tid lookup of the pid, which walks the list under the thread lock, finds one thread) |
 | `Init`'s `pidtid = {Main}` (C6: a Proc's first thread takes the pid) | `kernel/thread.c::thread_id_for` (the first create to set `PROC_FLAG_MAIN_TID` takes `proc->pid`; every later create draws from `kernel/proc.c::proc_id_alloc`, the one id space) | `PidNamesOne` |
 | `ExecClaim(s)` with `BUGGY_PID_AT_CLAIM` | (none -- the execer taking the pid in the claim's hold, while the old main may still be linked and live) | `thread_reap_buggy_pid_at_claim` violates `PidNamesOne` |
 | `WaitPid` (C1: frees only the Proc, once the count read under the zombie's thread lock is zero) | `kernel/proc.c::wait_pid_for`: after `proc_unlink_child`, waits for `thread_count == 0` read under the zombie's `threads_lock`, then `proc_free` | `ProcFreedLast`, `EventuallyReaped`; `thread_reap_buggy_waitpid_unlocked` (a bare load of the count) violates `ProcFreedLast` |
@@ -1715,6 +2004,14 @@ joiner's and creator's free, refuses a thread a run tree has taken that has not 
 (`Thread.queue_mark`) instead of walking the run trees for it. The model's frees are the
 resume path's and the creator's of a thread never admitted, neither of which a run tree has
 held, so no action changes; its cfgs re-ran with the batch's TLC (thyla-pi (Raspberry Pi 5), TLC 2.19, the checker's flags `-workers 1 -deadlock -lncheck final`, 2026-12-14): thread_reap.cfg clean, 9494 distinct states, the checker's pin, and each of its 14 buggy cfgs reports the property the checker names.
+
+2026-12-26 (S29-526, ARCH 7.9): `Leave` is a step of its own between "closing" and the close. The
+clean count is 5678, where it was 9494: the last out waits for its peers' last switch-outs before
+the Proc is a ZOMBIE, so no state has a ZOMBIE beside a peer that is still in its exit tail. The
+same model without the wait has 11314. The wait has no exception to model: `proc_alloc` makes no
+Proc without an address space. TLC's build of 2026-12-24 on the Mac, 2026-12-26: clean, and each
+of the 15 buggy cfgs reports the property the checker names. The checker refuses a cfg that it
+does not name; the one for `Leave` stood beside it unnamed and was run by nobody (S29-579).
 
 What the model does not see, so the green reads no larger: two Procs (the
 one-thread-lock-per-CPU rule, which the kernel asserts under KERNEL_TESTS), the
@@ -1815,7 +2112,7 @@ on_cpu handoff, stealing, and `Place`. TLC-green (2-CPU + 3-CPU cfgs).
 | `StartSwitch(c)` / `FinishSwitch(c)` | `kernel/sched.c::sched` + `arch/arm64/context.S::cpu_switch_context` — the two-step switch with the `prev_to_clear_on_cpu` handoff | I-21-adjacent migration safety: a ctx/kstack is never written by two CPUs concurrently |
 | `StartSwitch(c)` with `kind = "yield"` | `kernel/sched.c::sched` with prev RUNNING — driven by tick preemption AND (since #33) voluntarily by `sched_yield_hint` / `SYS_YIELD` | the yield requeue is the already-modeled transition; no new protocol step |
 | `StealCand(c)` / `RemoveFromRunq` | `kernel/sched.c::try_steal` (pinned idles excluded — `cpu_pinned`) | steal never moves a pinned idle; no double-enqueue |
-| `Place(t)` | `kernel/sched.c::ready` / `ready_on` (+ the RW-2 2A-F1 vd_t clamp) | a woken thread lands in exactly one runq |
+| `Place(t)` | `kernel/sched.c::ready` / `ready_on` | a woken thread lands in exactly one runq |
 
 `SYS_YIELD` (#33) adds NO spec change: `sched_yield_hint`'s dispatch path IS
 `StartSwitch(kind="yield")`, and its fast path (skip `sched()` when the only
@@ -3241,24 +3538,28 @@ called).
 
 | cfg | knob(s) | checks | outcome | distinct (`-workers 1`) |
 |---|---|---|---|---|
-| `tail_order.cfg` | none; DEPTH 3 | `TypeOK` + `MeetsQueue` + `NoEretUnderOwnStop` + `TailEnds` + `RunMeets` | clean | 46292 |
-| `tail_order_birth.cfg` | `BIRTH` | the same | clean | 68418 |
-| `tail_order_buggy_notes_first.cfg` | `BUGGY_NOTES_FIRST` | the invariants | violation (`MeetsQueue`) | 5622 |
+| `tail_order.cfg` | none; DEPTH 3 | `TypeOK` + `MeetsQueue` + `NoEretUnderOwnStop` + `StopsBeforeHandler` + `TailEnds` + `RunMeets` | clean | 74016 |
+| `tail_order_birth.cfg` | `BIRTH` | the same | clean | 109324 |
+| `tail_order_buggy_notes_first.cfg` | `BUGGY_NOTES_FIRST` | the invariants | violation (`MeetsQueue`) | 5650 |
 | `tail_order_buggy_birth_notes_first.cfg` | `BUGGY_NOTES_FIRST` + `BIRTH` | the invariants | violation (`MeetsQueue`, on the birth tail) | 3390 |
 | `tail_order_buggy_no_repass.cfg` | `BUGGY_NO_REPASS` | the invariants | violation (`NoEretUnderOwnStop`) | 870 |
-| `tail_order_buggy_budget_first.cfg` | `BUGGY_BUDGET_FIRST` | the invariants | violation (`NoEretUnderOwnStop`) | 8167 |
-| `tail_order_buggy_no_budget.cfg` | `BUGGY_NO_BUDGET` | the invariants + `TailEnds` | violation (`TailEnds`; the invariants hold) | 18044 |
-| `tail_order_buggy_irq_no_notes.cfg` | `BUGGY_IRQ_NO_NOTES` | `TypeOK` + `RunMeets` | violation (`RunMeets`; `MeetsQueue` fires first when it is on) | 26886 |
+| `tail_order_buggy_budget_first.cfg` | `BUGGY_BUDGET_FIRST` | the invariants | violation (`NoEretUnderOwnStop`) | 8213 |
+| `tail_order_buggy_stop_in_line.cfg` | `BUGGY_STOP_IN_LINE` | the invariants | violation (`StopsBeforeHandler`) | 2011 |
+| `tail_order_buggy_no_budget.cfg` | `BUGGY_NO_BUDGET` | the invariants + `TailEnds` | violation (`TailEnds`; the invariants hold) | 27072 |
+| `tail_order_buggy_irq_no_notes.cfg` | `BUGGY_IRQ_NO_NOTES` | `TypeOK` + `RunMeets` | violation (`RunMeets`; `MeetsQueue` fires first when it is on) | 40748 |
 
 The counts are `-workers 1 -lncheck final` (`specs/check-tail-order.sh`). They
 rose on 2026-10-12, when the model gained the IRQ entry (`IrqEnter`, the `irq`
-variable); the verdicts did not change.
+variable), and again on 2026-12-26, when a default stop began to go before the
+notes ahead of it (`Picks`), a caught note to be delivered over a stop and a
+terminating note, a one-shot handler to park for a stop that its delivery lets
+out, and a terminating note to be held behind a frame; the verdicts did not change.
 
 | Spec action | Code site (as-built) | Invariant pinned |
 |---|---|---|
 | `Enter` / `IrqEnter` / `DieCheck` / `StopLeg` / `Park` (the first two legs; the park as one step) | `arch/arm64/vectors.S` `.Lel0_return`, which the `0x400` sync slot and, since #964, the `0x480` IRQ slot both branch to: `bl el0_return_die_check`, `bl el0_return_stop_check`, `bl notes_deliver_at_el0_return`; `userland_enter_held`: the die-check, `el0_birth_park`, `notes_deliver_at_el0_return` | `MeetsQueue`: the stop leg runs before the notes leg, so a note posted during a stop is met as the stop ends. `BUGGY_NOTES_FIRST` = the order before the vote (the S1 sabotage's shape). |
-| `NotesLeg` (`"plain"` / `"caught"` / `"term"` / `"susp"`) | `kernel/notes.c::notes_deliver_tail`: the discard loop (`if (++*passes < NOTE_QUEUE_DEPTH) goto again; return false;`), a frame build (returns false), a terminating default (`exits`), the stop arm (`notes_stop_dequeue_locked` -> `proc_job_stop_self`, returns true, as does the orphan rule's discard) | -- |
-| `Repass` + `Proceed` at `leg = "repass"` (the die-check, the stop leg, then `++passes`) | `kernel/notes.c::notes_deliver_at_el0_return`: `while (notes_deliver_tail(ctx, &passes)) { el0_return_die_check(); el0_return_stop_check(ctx); if (++passes >= NOTE_QUEUE_DEPTH) break; }` | `NoEretUnderOwnStop`. `BUGGY_NO_REPASS` = the stop arm returns false (the S3 sabotage's shape); `BUGGY_BUDGET_FIRST` = the budget break before the die-check and the stop leg. |
+| `NotesLeg` (`"plain"` / `"caught"` / `"term"` / `"susp"`) | `kernel/notes.c::notes_deliver_tail`: the discard loop (`if (++*passes < NOTE_QUEUE_DEPTH) goto again; return false;`), a frame build (returns false, or true where a one-shot's row lets a stop out), a terminating default (`exits`), the stop arm ahead of them all (`notes_stop_take_locked` -> `proc_job_stop_self`, returns true, as does the orphan rule's discard) | `StopsBeforeHandler`. `BUGGY_STOP_IN_LINE` = the stop arm behind the handler's, as it was. |
+| `Repass` + `Proceed` at `leg = "repass"` (the die-check, the stop leg, then `++passes`) | `kernel/notes.c::notes_tail_passes`: `while (notes_deliver_tail(ctx, &passes)) { el0_return_die_check(); el0_return_stop_check(ctx); if (++passes >= NOTE_QUEUE_DEPTH) break; }` | `NoEretUnderOwnStop`. `BUGGY_NO_REPASS` = the stop arm returns false (the S3 sabotage's shape); `BUGGY_BUDGET_FIRST` = the budget break before the die-check and the stop leg. |
 | `Spend` (one budget for the passes and the discards) | `notes_deliver_tail`'s `*passes` and the loop's `++passes` | `TailEnds`: a flood cannot hold the masked tail. `BUGGY_NO_BUDGET` = neither counts. |
 | `Post` / `DebugStop` / `DebugResume` / `JobStop` / `JobCont` / `Kill` / `Release` | `notes_post`; `proc_debug_stop_deliver` / `proc_debug_resume`; the job stop and continue (`proc_job_stop_self`, `proc_job_cont_proc`); `proc_group_terminate`; `proc_birth_hold_release_locked` | -- |
 
@@ -3269,7 +3570,11 @@ the same tail. `BUGGY_IRQ_NO_NOTES` is the IRQ tail as it was, ending at the
 stop leg (`seam-el0-irq-tail-no-notes`, closed).
 
 Abstracted, said so the green reads no larger: the park (`debug_stop.tla`'s);
-which thread of a Proc takes a caught note (`caught_target.tla`'s); a note
+the masks, but for two choices they decide: ahead of a handler, whether a stop
+beside a terminating note is taken or left, and behind its frame, whether the
+terminating note is let in (both are possible here each time, and
+`pty_stop_left.tla` has the masks); the second look of a thread whose wait had a
+mask of its own, which is this loop again with a budget of its own; which thread of a Proc takes a caught note (`caught_target.tla`'s); a note
 posted in the masked window between the notes leg's last decision and the eret,
 which waits for the next checkpoint (a tick away at most, now that the IRQ tail
 meets the queue); notes left for a self-managing Proc's
@@ -3279,7 +3584,7 @@ sigtab is the kernel tests' and round 1's W3). The kernel test
 death-step and caught-step legs hold the code to the model.
 
 Pre-commit gate: `specs/check-tail-order.sh` (the 2 clean cfgs at their pinned
-counts, the 6 buggy cfgs violating their named properties), on any change to
+counts, the 7 buggy cfgs violating their named properties), on any change to
 the tails' leg order (`.Lel0_return`, either vector slot that enters it,
 `userland_enter_held`), to
 `notes_deliver_at_el0_return`'s loop, to what `notes_deliver_tail` returns or
@@ -3444,7 +3749,11 @@ each fire their named invariant (`premature_reuse` → RecycleGate,
 `map_after_retire` → NoStaleMap, `drain_skipped` → NoTornCompose,
 `blit_during_fill`/`fill_during_blit` → NoStaleCompose, `readback_free` →
 NoTornReadback, `punbind_skipped`/`pdrain_skipped` → NoTornPresentable).
-Gate: `specs/check-tapestry.sh` (6 clean + 10 buggy; the composed pair now
+`ALLOW_ASK_AGAIN` (2026-12-25) adds `MapRefused` (kernel `weft_map_claimed`'s
+refusals, all after the share is taken) and `AskAgain` (tapestryd `share_anew`);
+with it off the counts above must not move; with it on over the plain clean cfg
+it measures 17359, and both new actions fire (TLC coverage).
+Gate: `specs/check-tapestry.sh` (7 clean + 10 buggy; the composed pair now
 pinned at 94680, the presentable pair at its first-measurement counts).
 
 ### The C-1 composed extension (model-first; no impl site yet)
@@ -4077,7 +4386,7 @@ second invariant and why both buggy cfgs are judged on it.
   `anon_merge.another_space_is_never_extended`.
 - **`ZeroRead`** -> the same empty check, "a slot no mapping covers still
   holds a page (NoOrphan broken)", which needs `NoOrphan` on EVERY unmap path:
-  `kernel/burrow.c::burrow_unmap_reporting_in` now releases a plain ANON_LAZY
+  `kernel/burrow.c::burrow_unmap_dead_in` releases a plain ANON_LAZY
   mapping's slots before the remove, as the range detach does (OPEN-BUGS
   20:36Z). Witness: `anon_merge.unmap_releases_lazy_slots`.
 
@@ -4247,7 +4556,7 @@ pty_stop, reader_frame, ...) are recorded per-row in
 
 | Spec action / invariant | Code |
 |---|---|
-| `RedeemFresh(p, G, prop)` | `kernel/devcap.c::cap_redeem_grant_for_writer` (the CLEARANCE arm, under `g_proc_table_lock`) -> `kernel/proc.c::proc_become_legate_locked` FRESH arm: `legate_scope_alloc` + `legate_caps = G` + `legate_flags = prop` written before the `legate_scope_id` RELEASE store; `PROC_FLAG_LEGATE_ROOT` |
+| `RedeemFresh(p, G, prop)` | `kernel/devcap.c::cap_redeem_grant_for_writer` (the CLEARANCE arm, under `g_cap_grants.lock`) -> `kernel/proc.c::proc_become_legate` FRESH arm: `legate_scope_alloc` + `legate_caps = G` + `legate_flags = prop` written before the `legate_scope_id` RELEASE store; `PROC_FLAG_LEGATE_ROOT` |
 | `RedeemFurther(p, G)` | `proc_become_legate` FURTHER arm (`legate_scope_id != 0`): caps OR'd; tag, root status, `legate_caps`, `legate_flags` kept; `legate_valid_until` = the earlier nonzero |
 | the refused PROPAGATING further redeem (no clean action; `BuggyRedeemNest` is admitting it) | `cap_redeem_grant_for_writer`: `writer->legate_scope_id != 0` with `CAP_GRANT_FLAG_PROPAGATING` -> -1 WITHOUT consuming; `proc_become_legate`'s defensive twin |
 | `Fork(parent, child)` / `Flow(parent)` | `kernel/proc.c::rfork_internal`: `pscope` ACQUIRE-loaded first; `flow = legate_caps iff LEGATE_FLAG_PROPAGATING`; `child->caps = (parent & mask) & ~(CAP_ELEVATION_ONLY & ~flow)`; the tag inherit keyed on `pscope`; `child->legate_caps = flow & child->caps` |
@@ -4442,6 +4751,7 @@ Written before the code, for `docs/BROWSER-IPC-DESIGN.md` section 6 and ARCH
 | `Dup`, `Close`, `Spawn`, `Exit` | the handle table's own paths, with the count kept beside the table. `Close` and `Exit` also end the offers the process made: `mycelium_left_locked`, from `held_leave_locked` and `handle_table_free` |
 | `Offer` | `mycelium_offer` |
 | `Claim`, `Drop` | `mycelium_claim`, `mycelium_drop`. A claim is ONE step here: the code allocates first and then checks, counts, installs and removes the offer in one hold of the claimer's table and the box. When the table must grow (`-T_E_AGAIN`), that hold has changed nothing: both locks go, `handle_group_grow` makes a block, which is no state of this model, and the next hold checks everything again. So a claim is the one hold that succeeds or refuses |
+| (no action) | `mycelium_claim`'s first look, which judges the offer, names its maker's claims on the memory accounts and lets go of the locks to make the claimer's own (MM-2, `retain.tla`). It changes nothing that is in this model, and the hold that is `Claim` finds the end, its box and the offer again |
 | `Settle` | `mycelium_release`, a work list: ending an offer can close an end, which ends the offers waiting there (`offer_box_shut`) |
 
 | property | what it says |
@@ -4499,6 +4809,91 @@ give the counts they had before it (7,429 / 63,356 and 606,053 / 5,808,370).
 `hypha_mixed` and `mycelium_loops_form` are red on purpose and are no bugs: each
 proves that the clean cfgs reach the state their model exists for.
 
+## voucher.tla -- pages set aside for another's allocation (MM-2, 2026-12-24)
+
+`docs/SHARED-MEMORY-ACCOUNTING.md` sections 5, 13 and 17, I-32. Two payers, two vouchers, two
+server's calls and two numbers on one connection, with a limit of three pages.
+
+| action | binds to |
+|---|---|
+| `Reserve` | `account_reserve`, from `kernel/voucher.c::voucher_make` |
+| `Enter` | `voucher_enter`: on the list under a number that is free, or refused by an ended connection |
+| `Draw` | `voucher_draw` |
+| `Refused` | `sys_allocate_funded_for_proc` with no pages, or no room for the handle |
+| `Spend` | `funding_spend`, that is `account_sponsor_reserved` |
+| `End`, `GiveBack` | the two halves of `funding_end`: under the list's lock, then under the tree's |
+| `Free` | `account_release_block` |
+| `Close`, `ConnectionEnds` | `voucher_close` and `voucher_take_maker`; `voucher_list_close` |
+| `VoucherEnds` | `vouchers_end` |
+| `Own`, `OwnFree` | `account_admit` where a limit is set, and the refund of what it charged |
+
+| property | what it says |
+|---|---|
+| `Conserved` | reserved is what the vouchers and the draws hold |
+| `UsedIsBlocks` | used is the blocks that were paid for and the pages that programs took themselves |
+| `WithinLimit` | the two together stay within the limit |
+| `NoneAfterEnd`, `OneNumber` | an ended connection has no voucher; a number names one |
+
+**What it shows about the code.** `funding_spend` could give the pages back and charge them again in
+two holds of the tree lock, and every sum would still come out right at the end. In between another
+reservation takes the room (`voucher_buggy_spend_in_two.cfg`). And `funding_end` has to look at who
+pays and not at the number alone (`voucher_buggy_rest_to_number.cfg`).
+
+**What it does not show.** The page budget of the program that made a voucher (`struct
+voucher_maker`): its count moves with `Conserved`'s sum, one maker instead of one payer, and the
+host model compares it after each step. Nor the capacity pool, which `account_reserve` charges beside
+the account and which holds the pages until they are given back or their block is freed: an atomic
+count that moves with `reserved` plus `used` and that no lock here covers. The host model compares it too.
+
+Gate: `specs/check-voucher.sh`.
+
+## retain.tla -- the claim on memory that others can keep (MM-2, 2026-12-24)
+
+`docs/SHARED-MEMORY-ACCOUNTING.md` section 16, I-7 and I-32. Three holders, two objects
+of different sizes, a fixed tree of four accounts.
+
+| action | binds to |
+|---|---|
+| `Create`, `Reach` | a kernel call's own reference, before anybody can find the object through it |
+| `Take` | `kernel/retain.c::retain_take`, with `retain_prepare` before it; `retain_hold_new` for a claim that several references share. Its guard `Fits` is `chain_fits`, in the same hold of the tree lock as the claim |
+| `Publish` | the slot, the mapping, the binding or the registration: `handle_fill_locked`, `vma_retain_in`, `weft_share_register`, `loom_claim_bufs` before a set is shown |
+| `Name`, `Drop`, `Settle` | `retain_name`, the holder's own drop, `retain_settle`. In a handle table all three are `slot_left`; for a mapping the name is the hold, `vma_free_deferred` drops the mapping's share of it, and `vma_dead_finish` settles what that ended |
+| `ObjectGone` | `retain_object_gone`: `burrow_free_internal`, `kobj_dma_free_internal`, `hypha_free` |
+| `GiveUp` | `retain_prepare` refused, `retain_take` found no room under a limit, or a call failed before its claim |
+| `Look` | the first look of `mycelium_claim` (`claim_look_locked`): `handle_claim_name` on the maker's table |
+| `From`, `LookGiveUp` | `retain_from`, with memory and room, and without |
+| `Install`, `Miss` | the second look (`claim_locked`): the group installed and the name given back, or the claim settled |
+| `ProcGone` | the last Proc of an account; its claims in others' hands, an offer being released say, keep the account |
+
+| property | what it says |
+|---|---|
+| `NoUnchargedHolder` | while a published reference exists, its account and every ancestor has paid |
+| `OncePerAccount` | an alias costs nothing, a parent pays the union |
+| `NoLeftover`, `UnitsFreed` | no claim without a holder, no record without a claim or an object |
+| `AccountsLive`, `NoUseAfterFree` | what a settle reads still exists |
+| `Paired` | no settle finds its claim missing (`account_count_unpaired`) |
+| `WithinLimit` | no account keeps more than its limit, the ancestors' included (step (e); asked in `retain_limit.cfg`, where the limit is less than all the objects together) |
+
+**What the model decided.** The reference that a name takes on the unit was put in for
+paths that forget to claim. Without it every law still holds as long as nobody else pays
+through the name (`Look` taken out of `Next`: 64,000 states, green). An offer's claimer does: it
+pays after the maker has settled and the object has gone, and `retain_name_no_ref.cfg` is a use after free.
+
+**What it does not show.** That the offer found by the second look is the one that was
+judged; the kernel tests ask that (`mycelium.the_offer_may_go_between_the_looks`). The
+memory order of names and frees, which take no lock. A claim that several references share
+(`struct retain_hold`): the model's holder has one reference to its claim, so it cannot show a piece
+of a mapping or an operation of a ring that puts a share it never got, or that the last of them is
+the one that settles. A limit lowered below what an account keeps: every account has the same one, for good; `retain.past_a_limit_is_refused_whole` lowers it. `retain.a_hold_is_one_claim_for_many`, `dma_map.buffer_pays_retention` and the
+Loom tests ask that, and `retain_hold_get` and `retain_hold_drop` stop the machine at a count that
+was already nothing. An object that changes its size, which stops it too.
+
+Gate: `specs/check-retain.sh`. Clean counts (distinct / generated):
+- `retain`: 130,144 / 714,207
+- `retain_unclaimed_fork_is_counted`: 78,928 / 399,771, with one object. With two it was green once
+  (1,467,752 / 7,862,695, three and a half minutes), and its law is about one record.
+- `retain_limit`: 90,670, a limit of two pages for objects that take more together. The two clean cfgs above
+  have a limit nobody reaches, and their counts did not change with the guard.
 ## srv_again.tla -- a mount finds its service again (operator vote 226, model-first, 2026-12-25)
 
 `docs/NET-SUPERVISION-DESIGN.md` sections 4 and 7, I-9. The record that all
@@ -4559,12 +4954,12 @@ cancellation point, another cancels it, and other notes come at any time.
 
 | action | binds to |
 |---|---|
-| `Begin`, `Look`, `Svc`, `Return`, `Clear` | the C library's cancellation point (owed: Pouch's `__syscall_cp_c`): its word up, the look at the flag, the call, the look behind it, and the call that never waits |
+| `Begin`, `Look`, `Svc`, `Return`, `Clear` | the C library's cancellation point (Pouch's `__syscall_cp_c`, patch 0088): its word up, the look at the flag, the call, the look behind it, and the call that never waits |
 | `Enter` | `notes_break_enter`, at every call's entry (`syscall_dispatch_body`) |
 | `Handle` | `notes_handler_mask_enter`, which both deliveries go through |
 | `Answers` | `sys_noted_handler`: `notes_noted_restore`, and `notes_noted_break` for the third answer |
-| `Breaks` | `thread_wait_breaks` in `thread_caught_note_unwinds`; `notes_call_unwound_eintr` refuses the re-issue |
+| `Breaks` | `thread_wait_breaks` in `thread_caught_note_unwinds`; `notes_call_unwound_eintr` refuses the re-issue, asked before `notes_handler_mask_enter` ends the promise |
 | `Unwinds` | a wait that a caught note ends: `notes_call_rewind`, then the handler |
 
 Gate: `specs/check-note-break.sh`. Clean counts (distinct / generated): `note_break` 261 / 488,
-`note_break_data` 499 / 983. The library's half is not written yet, so its actions are what it has to do.
+`note_break_data` 499 / 983. The library's half is patch 0088; `tools/test-pouch-cancel.py` runs it against a kernel of the test's own.

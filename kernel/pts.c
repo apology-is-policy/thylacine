@@ -339,6 +339,20 @@ s64 pts_resolve_spoor(struct Spoor *sp, bool *is_master_out) {
     return pts_resolve_conn_qid(cn, qid, is_master_out);
 }
 
+enum pts_reader pts_reader_of(const struct Proc *p, struct Spoor *sp) {
+    struct SrvConn *cn = NULL;
+    u64 qid = 0;
+    if (pts_spoor_conn_qid(sp, &cn, &qid) != 0 || qid == 0) return PTS_READ_FREE;
+    enum pts_reader r = PTS_READ_FREE;
+    spin_lock(&g_pts_lock);
+    struct pts_binding *b = NULL;
+    const struct pts_entry *e = pts_find_binding_locked(cn, qid, &b);
+    if (e && !b->master && e->ct_sid != 0 && (!p || e->ct_sid == p->sid))
+        r = !p || (e->fg_pgid != 0 && e->fg_pgid != p->pgid) ? PTS_READ_BEHIND : PTS_READ_FRONT;
+    spin_unlock(&g_pts_lock);
+    return r;
+}
+
 // =============================================================================
 // PTY-1d: the tty seam + controlling-terminal cores (pts.h contracts).
 // =============================================================================
@@ -476,6 +490,10 @@ s64 pts_tty_may_set_fg(struct Proc *p, const struct SrvConn *cn, u64 qid) {
 }
 
 s64 pts_tty_set_fg(struct Proc *p, struct SrvConn *cn, u64 qid, u32 pgid) {
+    return pts_tty_set_fg_if(p, cn, qid, pgid, 0);
+}
+
+s64 pts_tty_set_fg_if(struct Proc *p, struct SrvConn *cn, u64 qid, u32 pgid, u32 expected) {
     if (!p || !cn || qid == 0)  return -T_E_INVAL;
     if (pgid == 0 || (s32)pgid < 0) return -T_E_INVAL;
     // The membership gate runs UNLOCKED before the seat (no g_pts_lock ->
@@ -492,6 +510,8 @@ s64 pts_tty_set_fg(struct Proc *p, struct SrvConn *cn, u64 qid, u32 pgid) {
         ret = -T_E_NOENT;
     } else if (e->ct_sid == 0 || e->ct_sid != p->sid) {
         ret = -T_E_ACCES;              // not the caller's controlling terminal
+    } else if (expected != 0 && e->fg_pgid != expected) {
+        ret = -T_E_BUSY;
     } else {
         e->fg_pgid = pgid;
         ret = 0;
@@ -889,6 +909,9 @@ bool pts_interaction_test_counters(u64 binding_id, u64 epoch, u64 revision) {
     return okay;
 }
 
+// The ID that a fixture's seed has put aside, until the fixture brings it back.
+static u64 g_pti_seeded_over;
+
 // Only an EMPTY pool may be seeded/reset: no live observer or retired watcher
 // can see IDs jump back when the fixture restores the boot allocator afterward.
 u64 pts_interaction_test_exchange_next_id(u64 next) {
@@ -898,8 +921,42 @@ u64 pts_interaction_test_exchange_next_id(u64 next) {
         if (g_pti[i].used) { spin_unlock(&g_pts_lock); return 0; }
     }
     u64 previous = g_pti_next_id;
+    if (next == g_pti_seeded_over) g_pti_seeded_over = 0;
+    else if (!g_pti_seeded_over && next != previous) g_pti_seeded_over = previous;
     g_pti_next_id = next;
     spin_unlock(&g_pts_lock);
     return previous;
+}
+
+u32 pts_test_release(void) {
+    u32 freed = 0;
+    for (u32 i = 0; i < PTS_MAX; i++) {
+        struct SrvConn *drop[PTS_BINDINGS_MAX];
+        struct pti_binding *wake = NULL;
+        int ndrop = 0;
+        spin_lock(&g_pts_lock);
+        if (g_pts[i].live) {
+            ndrop = pts_clear_locked(&g_pts[i], drop, NULL, NULL, &wake);
+            freed++;
+        }
+        spin_unlock(&g_pts_lock);
+        pti_wake(wake);
+        for (int k = 0; k < ndrop; k++) srvconn_unref(drop[k]);
+    }
+    // A binding is retired by now, and keeps its place in the pool for a watch whose Spoor the test has
+    // lost: nobody will close that one.
+    spin_lock(&g_pts_lock);
+    for (u32 i = 0; i < PTS_MAX; i++) {
+        if (!g_pti[i].used) continue;
+        g_pti[i] = (struct pti_binding){ 0 };
+        freed++;
+    }
+    if (g_pti_seeded_over) {
+        g_pti_next_id = g_pti_seeded_over;
+        g_pti_seeded_over = 0;
+        freed++;
+    }
+    spin_unlock(&g_pts_lock);
+    return freed;
 }
 #endif

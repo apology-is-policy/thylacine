@@ -500,19 +500,14 @@ void test_vmo_file_map_unmap_lifecycle(void) {
 
 void test_vmo_file_resident_pages_freed(void) {
     // burrow_free_internal's FILE arm frees every resident demand-paged page
-    // and skips the sparse NULL slots. Order-0 pages are per-CPU-magazine-
-    // managed (mm/magazines.h MAGAZINE_SIZE=16), and free_pages routes them
-    // through mag_free WITHOUT touching the buddy zone — so phys_free_pages
-    // (the buddy-zone counter) does NOT move across one balanced create/free
-    // cycle. To witness "no leak" reliably, run MANY balanced cycles: a
-    // free-path leak drains PAGES_PER pages/cycle past the small bounded
-    // magazine into a monotonic phys_free_pages decline; a correct free keeps
-    // the count within the magazine's slop (<= MAGAZINE_SIZE * ncpus).
+    // and skips the sparse NULL slots. Other CPUs take and give single pages
+    // meanwhile, so one balanced cycle shows nothing: run MANY. A free-path leak
+    // is PAGES_PER pages a cycle, far past what the peers' moves come to.
     snap_counters();
     u64 spoor_freed_before = spoor_total_freed();
-    const int ITERS     = 256;     // 256 * 4 = 1024 page-frees — a leak signal far past any magazine
+    const int ITERS     = 256;     // 256 * 4 = 1024 page-frees — a leak signal far past the slop
     const int PAGES_PER = 4;       // install every slot each cycle (also covers sparse-skip = none NULL)
-    const u64 SLOP      = 256;     // > MAGAZINE_SIZE(16) * max ncpus(8) = 128, << 1024
+    const u64 SLOP      = 256;     // what the peers may hold meanwhile, << 1024
 
     u64 free_before = phys_free_pages();
 
@@ -533,7 +528,7 @@ void test_vmo_file_resident_pages_freed(void) {
         "every adopted Spoor clunked across the cycles");
 
     // A leak of ITERS*PAGES_PER (1024) pages would crater phys_free_pages well
-    // past the magazine slop; a correct balanced free keeps it ~flat.
+    // past the slop; a correct balanced free keeps it ~flat.
     u64 free_after = phys_free_pages();
     TEST_ASSERT(free_after + SLOP >= free_before,
         "resident pages must not leak across many create/install/free cycles");
@@ -729,7 +724,7 @@ void test_burrow_settled_mapping_drop_defers_free(void) {
 // SYS_JIT_DESTROY refunds a code region's footprint only when both of its
 // unmaps succeed, and otherwise leaves the charge with the alias that survives,
 // for the retry or for exit to settle. That is sound only because every failure
-// return in burrow_unmap_reporting precedes that function's first mutation: a
+// return in burrow_unmap_dead_in precedes that function's first mutation: a
 // refused unmap is NO teardown, not a partial one, so the alias it names still
 // holds its mapping ref and the region cannot have been freed. That premise is
 // the fragile half -- a failure return added BELOW the mutation point would
@@ -748,7 +743,7 @@ void test_burrow_unmap_failure_leaves_mapping_attached(void) {
     TEST_ASSERT(attached >= 1, "the mapping must be attached before the refusals");
     burrow_charge_record(v, p, 1);
 
-    // burrow_unmap_reporting and its _in core refuse in nine places, all of
+    // burrow_unmap and its _gone_in core refuse in nine places, all of
     // them above the first mutation (the vma_uninstall_range_in call), which is
     // what the proof above rests on. One, the core's NULL address space, cannot
     // be reached through burrow_unmap: a live Proc's `as` is never NULL. Seven
@@ -811,7 +806,7 @@ void test_burrow_unmap_failure_leaves_mapping_attached(void) {
 }
 
 // The one unmap refusal that is load-bearing rather than defence-in-depth:
-// burrow_unmap_reporting's vma->vaddr_start != vaddr check. The geometry below
+// burrow_unmap_dead_in's vma->vaddr_start != vaddr check. The geometry below
 // is the probe for which it is the ONLY guard left -- a tail-aligned interior
 // page, whose want_end equals the VMA's own end, so the end-mismatch check
 // passes too. Delete the start check and this call stops refusing: it

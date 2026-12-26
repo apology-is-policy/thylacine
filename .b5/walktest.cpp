@@ -1,0 +1,264 @@
+// walktest [--taken] STEP...: a browser without a window whose user does what the words say, one after another, and what stands in the address line
+// after each. Built by storetest.sh as a file of the engine's own library, so it also sees what no page and no program hears: which files the page's
+// process may have read, and where the tab stands in its history. With --taken the pages may write their process's messages by hand (window.IPC).
+//   open=ADDRESS back forward reload go=N stop  what a user does
+//   restore      the browser is begun anew with the history that it had
+//   crash        the page's process ends
+//   js=SCRIPT    the user does something on the page
+//   choose=PATH  the file that is given when the page asks for one, from now on
+//   worker=ADDRESS  the network's process says that a service worker sends the page there
+// With ! behind it (open!=ADDRESS) the next step does not wait until the page is at rest: loaded, and its title does not end with "...".
+// One line per step: "WALK number: title | address | place, - without one | which item of how many"; what happened meanwhile stands behind it, and
+// what other titles there were.
+#include "config.h"
+
+#include "EngineProgram.h"
+#include "FrameInfoData.h"
+#include "FrameTreeNodeData.h"
+#include "NetworkProcessProxy.h"
+#include "WebBackForwardList.h"
+#include "WebPageProxy.h"
+#include "WebProcessProxy.h"
+#include "WebsiteDataStore.h"
+#include <WebKit/WKArray.h>
+#include <WebKit/WKContext.h>
+#include <WebKit/WKContextConfigurationPlayStation.h>
+#include <WebKit/WKContextConfigurationRef.h>
+#include <WebKit/WKErrorRef.h>
+#include <WebKit/WKFramePolicyListener.h>
+#include <WebKit/WKOpenPanelResultListener.h>
+#include <WebKit/WKPage.h>
+#include <WebKit/WKPageConfigurationRef.h>
+#include <WebKit/WKPageNavigationClient.h>
+#include <WebKit/WKPageStateClient.h>
+#include <WebKit/WKPageUIClient.h>
+#include <WebKit/WKPreferencesRef.h>
+#include <WebKit/WKPreferencesRefPrivate.h>
+#include <WebKit/WKRetainPtr.h>
+#include <WebKit/WKRunLoop.h>
+#include <WebKit/WKString.h>
+#include <WebKit/WKURL.h>
+#include <WebKit/WKView.h>
+#include <WebKit/WKWebsiteDataStoreRef.h>
+#include "WKAPICast.h"
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <wtf/MonotonicTime.h>
+#include <wtf/RunLoop.h>
+
+namespace WebKit {
+int WebProcessMain(int argc, char** argv);
+int NetworkProcessMain(int argc, char** argv);
+}
+
+namespace {
+
+constexpr auto isRest = 700_ms, mostForAStep = 15_s;
+
+struct Walk {
+    std::vector<std::string> steps;
+    size_t next { 0 };
+    WKPageRef page { nullptr };
+    std::string chosen;
+    // Since the step began.
+    std::string happened;
+    std::vector<std::string> said;
+    std::string last;
+    WTF::MonotonicTime began, changed;
+};
+
+Walk walk;
+
+std::string text(const String& string)
+{
+    std::string result;
+    auto utf8 = string.utf8();
+    for (char c : byteCast<char>(utf8.span()))
+        result += c == '\n' || c == '\r' ? '~' : c;
+    return result;
+}
+
+WebKit::WebPageProxy& page()
+{
+    return *WebKit::toImpl(walk.page);
+}
+
+void happened(const std::string& what)
+{
+    walk.happened += " (" + what + ")";
+}
+
+// The address is the one that a window shows.
+std::string look()
+{
+    auto& state = page().pageLoadState();
+    auto& list = page().backForwardList();
+    auto place = page().legacyMainFrameProcess().localPlace().path();
+    unsigned before = list.backListCountForAPI(), after = list.forwardListCountForAPI(), all = before + after + !!list.currentItem();
+    return text(state.title()) + " | " + text(state.activeURL().string()) + " | " + (place.isNull() ? "-" : text(place)) + " | " + std::to_string(all - after) + "/" + std::to_string(all);
+}
+
+void takeStep();
+
+void wait()
+{
+    auto now = WTF::MonotonicTime::now();
+    auto seen = look();
+    if (seen != walk.last) {
+        walk.last = seen;
+        walk.changed = now;
+    }
+    auto& state = page().pageLoadState();
+    bool goesOn = state.isLoading() || text(state.title()).ends_with("...");
+    if ((goesOn || now - walk.changed < isRest) && now - walk.began < mostForAStep)
+        return RunLoop::mainSingleton().dispatchAfter(50_ms, [] { wait(); });
+    for (auto& title : walk.said) {
+        if (title != text(state.title()))
+            happened("said " + title);
+    }
+    printf("WALK %zu: %s%s%s\n", walk.next, seen.c_str(), goesOn ? " (goes on)" : "", walk.happened.c_str());
+    takeStep();
+}
+
+void open(const std::string& address)
+{
+    auto url = adoptWK(WKURLCreateWithUTF8CString(address.c_str()));
+    if (address.starts_with("file:"))
+        WKPageLoadFile(walk.page, url.get(), nullptr);
+    else
+        WKPageLoadURL(walk.page, url.get());
+}
+
+void sendByWorker(const std::string& address)
+{
+    page().getAllFrames([url = URL { String::fromUTF8(address.c_str()) }](auto&& tree) {
+        if (!tree || !tree->info.documentID)
+            return happened("no document");
+        page().websiteDataStore().networkProcess().navigateServiceWorkerClient(tree->info.frameID, *tree->info.documentID, url, [](auto page, auto) {
+            happened(page ? "the worker sent it there" : "the worker was refused");
+        });
+    });
+}
+
+void takeStep()
+{
+    if (walk.next == walk.steps.size()) {
+        printf("WALK END\n");
+        return WKRunLoopStopMain();
+    }
+    auto step = walk.steps[walk.next++];
+    auto cut = step.find('=');
+    auto word = step.substr(0, cut), what = cut == std::string::npos ? std::string() : step.substr(cut + 1);
+    bool waits = !word.ends_with('!');
+    if (!waits)
+        word.pop_back();
+    walk.happened.clear();
+    walk.said.clear();
+    walk.last.clear();
+    walk.began = WTF::MonotonicTime::now();
+
+    if (word == "open")
+        open(what);
+    else if (word == "back")
+        WKPageGoBack(walk.page);
+    else if (word == "forward")
+        WKPageGoForward(walk.page);
+    else if (word == "reload")
+        WKPageReload(walk.page);
+    else if (word == "stop")
+        WKPageStopLoading(walk.page);
+    else if (word == "go") {
+        if (RefPtr item = page().backForwardList().itemAtDeltaFromCurrentIndex(atoi(what.c_str())))
+            page().goToBackForwardItem(*item);
+        else
+            happened("nothing there");
+    } else if (word == "restore")
+        WKPageRestoreFromSessionState(walk.page, adoptWK(WKPageCopySessionState(walk.page, nullptr, nullptr)).get());
+    else if (word == "crash")
+        page().legacyMainFrameProcess().requestTermination(WebKit::ProcessTerminationReason::Crash);
+    else if (word == "js") {
+        WKPageEvaluateJavaScriptInMainFrame(walk.page, adoptWK(WKStringCreateWithUTF8CString(what.c_str())).get(), nullptr, [](WKTypeRef, WKErrorRef error, void*) {
+            if (error)
+                happened("the script threw");
+        });
+    } else if (word == "choose")
+        walk.chosen = what;
+    else if (word == "worker")
+        sendByWorker(what);
+    else {
+        printf("WALK %s: no such step\n", step.c_str());
+        return WKRunLoopStopMain();
+    }
+    waits ? wait() : takeStep();
+}
+
+void failed(WKPageRef, WKNavigationRef, WKErrorRef error, WKTypeRef, const void*)
+{
+    happened("did not load, " + std::to_string(WKErrorGetErrorCode(error)));
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    if (!strcmp(argv[0], "WebKitWebProcess"))
+        return WebKit::WebProcessMain(argc, argv);
+    if (!strcmp(argv[0], "WebKitNetworkProcess"))
+        return WebKit::NetworkProcessMain(argc, argv);
+
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    bool isTaken = argc > 1 && !strcmp(argv[1], "--taken");
+    for (int i = 1 + isTaken; i < argc; ++i)
+        walk.steps.push_back(argv[i]);
+
+    WKRunLoopInitializeMain();
+    WebKit::keepNothing();
+    auto contextConfiguration = adoptWK(WKContextConfigurationCreate());
+    WKContextConfigurationSetWebProcessPath(contextConfiguration.get(), adoptWK(WKStringCreateWithUTF8CString(argv[0])).get());
+    auto context = adoptWK(WKContextCreateWithConfiguration(contextConfiguration.get()));
+    auto store = adoptWK(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    auto preferences = adoptWK(WKPreferencesCreate());
+    WKPreferencesSetBoolValueForKeyForTesting(preferences.get(), isTaken, adoptWK(WKStringCreateWithUTF8CString("IPCTestingAPIEnabled")).get());
+    auto pageConfiguration = adoptWK(WKPageConfigurationCreate());
+    WKPageConfigurationSetContext(pageConfiguration.get(), context.get());
+    WKPageConfigurationSetWebsiteDataStore(pageConfiguration.get(), store.get());
+    WKPageConfigurationSetPreferences(pageConfiguration.get(), preferences.get());
+    auto view = adoptWK(WKViewCreate(pageConfiguration.get()));
+    WKViewSetSize(view.get(), WKSizeMake(320, 240));
+    walk.page = WKViewGetPage(view.get());
+
+    WKPageNavigationClientV1 navigationClient { };
+    navigationClient.base.version = 1;
+    navigationClient.decidePolicyForNavigationAction = [](WKPageRef, WKNavigationActionRef, WKFramePolicyListenerRef listener, WKTypeRef, const void*) {
+        WKFramePolicyListenerUse(listener);
+    };
+    navigationClient.didFailProvisionalNavigation = failed;
+    navigationClient.didFailNavigation = failed;
+    navigationClient.webProcessDidTerminate = [](WKPageRef, WKProcessTerminationReason, const void*) {
+        happened("the page's process ended");
+    };
+    WKPageSetPageNavigationClient(walk.page, &navigationClient.base);
+    WKPageUIClientV0 userClient { };
+    userClient.runOpenPanel = [](WKPageRef, WKFrameRef, WKOpenPanelParametersRef, WKOpenPanelResultListenerRef listener, const void*) {
+        auto url = adoptWK(WKURLCreateWithUTF8CString(("file://" + walk.chosen).c_str()));
+        WKTypeRef urls[] = { url.get() };
+        WKOpenPanelResultListenerChooseFiles(listener, adoptWK(WKArrayCreate(urls, 1)).get(), nullptr);
+    };
+    WKPageSetPageUIClient(walk.page, &userClient.base);
+
+    WKPageStateClientV0 stateClient { };
+    stateClient.didChangeTitle = [](const void*) {
+        auto title = text(page().pageLoadState().title());
+        if (!title.empty() && !title.ends_with("...") && (walk.said.empty() || walk.said.back() != title))
+            walk.said.push_back(title);
+    };
+    WKPageSetPageStateClient(walk.page, &stateClient.base);
+
+    RunLoop::mainSingleton().dispatch([] { takeStep(); });
+    WKRunLoopRunMain();
+    WKPageClose(walk.page);
+    WebKit::endEngine();
+    return 0;
+}

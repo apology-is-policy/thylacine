@@ -65,6 +65,11 @@ form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
 an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
 rather than copied).
 
+## The scenario chord check (2026-12-26)
+
+`tools/check-scenario-chords.py` runs right after the expect form check, fatal, its self-test
+first: a scenario may press only a chord that is bound ([[sub-substrate-interactive]]).
+
 ## The kernel stack check (2026-12-25)
 
 `tools/check-kernel-stack.py`, after the deferring-lock helper check: `--self-test`, then `--elf`
@@ -287,7 +292,7 @@ from.
 `/var/lib/corvus/unfounded` where it otherwise gets `corvus-mint`'s two identity files, and no
 recovery phrase is made or logged. `bc_resolve` refuses it beside anything that `BC_NOT_FOR_PEOPLE`
 names (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial
-line on, the bundle that can carry the builder's token, and what the list below leaves out) and changes nothing for the caller. `bc_export` refuses
+line on, the bundle that can carry the builder's token, and what the list below leaves out) and beside a sanitizer's kernel, and changes nothing for the caller. `bc_export` refuses
 it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
 `owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
 Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest, and the
@@ -365,6 +370,11 @@ can refuse a session pool before it boots one. `GLQUAKE` and `VIRGLPROVE`
 arrived the same day: `stage_clade` stages `tyr-glquake` and `virgl-prove` only
 when `build/clade/gl` holds them, so `CLADE` (verified by `clang++`) does not
 imply either.
+
+`vkquake` and `thylacine-vk-sdl-prove` come prebuilt from `build/clade/gl` too. `prebuilt_window_pays` stages one only
+if its window client names who pays for its pixels (2026-12-25), since tapestryd refuses a window that nobody pays
+for; the build says which it left out. It looks for the word ` fund=` as a string of its own: Mesa's, for
+buffers, is part of a format string, and is in a program whose window client is old.
 
 The lever selects a kernel, never a ramfs. `build/ramfs.cpio` is shared by every
 kernel dir, so its contents cannot differ by image. The bridge's EL0 probe,
@@ -824,7 +834,8 @@ Raider fixture stages. Emulator opt-out also skips its game data. Missing
 external C++ tooling is announced as a skipped build, not emulator coverage.
 View, Gallery, Manual, Nocturne and their probes are curated into the native
 ramfs binary list. Under either Halcyon lever (`THYLACINE_HALCYON` or
-`THYLACINE_HALCYON_SESSION`) the pool also carries the inline-media fixtures
+`THYLACINE_HALCYON_SESSION`), and in a build that names a profile
+(`THYLACINE_HALCYON_PROFILE`), the pool also carries the inline-media fixtures
 from `usr/view/testdata`, each readback-verified: `/test.png` and `/test.jpg`
 (the 640x400 witness card) and, since 2026-09-29, `/test-large.png` (the same
 card at 2048x1536, which a pane shows only after `view` reduces it to the
@@ -947,7 +958,7 @@ device gate is `tools/interactive/ls-jsc.exp` (SKIPs with 77 when nothing is
 staged).
 
 **The engine: `tools/build.sh webkit`.** `build_webkit` makes WebCore, WebKit2 and
-`boosty` (`PORT=Thylacine`, [[sub-webkit]], [[sub-boosty]]) out of the same checkout as `jsc`. `pagepaint` in the stage is a link to it.
+`pagepaint` (`PORT=Thylacine`, [[sub-webkit]]) out of the same checkout as `jsc`.
 No kernel build calls it: it is hours of work on a small machine, so a kernel build with
 `CHUNK_WEBKIT` makes `jsc` and bakes the engine only if it finds it staged.
 
@@ -965,11 +976,11 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
   With `--host` alone autoconf starts the first program that it links to find out whether
   it crosses. macOS cannot start one of Thylacine's; an ARM Linux can, and it never ends.
 - *The program.* `webkit_program_ok NAME OUT` asks a linked program for the shape and the
-  fences described above, for `jsc` and `boosty` alike;
+  fences described above, for `jsc` and `pagepaint` alike;
   `tools/test-webkit-program.py` runs it over programs made to break each rule.
-- *A program from another machine.* The stage carries `boosty.made-of` and `jsc.made-of`,
-  one line each (`webkit_made_of PROGRAM`): the pin; a sum over the port's series, the JIT
-  thunk's headers and, for the browser, `usr/boosty` with the display's C client; one over the C library, which is musl, the compiler runtime, Pouch's series
+- *A program from another machine.* The stage carries `pagepaint.made-of` and `jsc.made-of`,
+  one line each (`webkit_made_of PROGRAM`): the pin; a sum over the port's series and the JIT
+  thunk's headers; one over the C library, which is musl, the compiler runtime, Pouch's series
   with its order, and the system call headers; one over the compiler's base, its series, the
   cross files and the C compiler's wrappers; one over the pinned sums, the series and the
   vendored sources of every library that is linked in; one over the recipes that make them

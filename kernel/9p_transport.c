@@ -351,17 +351,22 @@ int p9_transport_progress_queue(struct p9_transport_progress *p,
     return 0;
 }
 
+static int progress_end(struct p9_transport_progress *p, bool clean) {
+    p->hungup = clean;
+    p9_transport_progress_abort(p);
+    return clean ? P9_TRANSPORT_HUNGUP : -1;
+}
+
 int p9_transport_progress_send(struct p9_transport_progress *p) {
     if (!progress_live(p) || !p->tx) return -1;
+    if (p->peer_gone) return P9_TRANSPORT_HUNGUP;
     size_t left = p->tx_len - p->tx_sent;
     int n = p->ops.send(p->ops.ctx, p->tx + p->tx_sent, left);
     if (n == P9_TRANSPORT_EAGAIN) return 0;
+    if (n == P9_TRANSPORT_HUNGUP) { p->peer_gone = true; return n; }
     // Even a backend's invalid oversize result cannot promise no bytes escaped.
     if (n > 0) p->bytes_sent = true;
-    if (n <= 0 || (size_t)n > left) {
-        p9_transport_progress_abort(p);
-        return -1;
-    }
+    if (n <= 0 || (size_t)n > left) return progress_end(p, false);
     p->tx_sent += (size_t)n;
     if (p->tx_sent < p->tx_len) return 0;
     p->transport->total_sent++;
@@ -375,20 +380,18 @@ int p9_transport_progress_recv(struct p9_transport_progress *p) {
     struct p9_transport *t = p->transport;
     size_t left = p->rx_goal - p->rx_have;
     int n = p->ops.recv(p->ops.ctx, t->recv_buf + p->rx_have, left);
+    // Nothing more comes from a peer that is gone, so empty is its end too.
+    if (n == P9_TRANSPORT_EAGAIN && p->peer_gone) n = 0;
     if (n == P9_TRANSPORT_EAGAIN) return 0;
-    if (n <= 0 || (size_t)n > left) {
-        p9_transport_progress_abort(p);
-        return -1;
-    }
+    if (n == 0) return progress_end(p, p->rx_have == 0);
+    if (n < 0 || (size_t)n > left) return progress_end(p, false);
     p->rx_have += (size_t)n;
     if (p->rx_have < p->rx_goal) return 0;
     if (p->rx_goal == P9_HDR_LEN) {
         u32 size; u8 type; u16 tag;
         if (p9_peek_header(t->recv_buf, P9_HDR_LEN, &size, &type, &tag) < 0 ||
-            size < P9_HDR_LEN || size > p->frame_limit) {
-            p9_transport_progress_abort(p);
-            return -1;
-        }
+            size < P9_HDR_LEN || size > p->frame_limit)
+            return progress_end(p, false);
         p->rx_goal = size;
         if (p->rx_have < p->rx_goal) return 0;
     }
@@ -449,7 +452,9 @@ int p9_handshake_progress_step(struct p9_handshake_progress *h, u64 now_ns) {
     if (h->deadline_ns && now_ns >= h->deadline_ns) return handshake_fail(h, -T_E_TIMEDOUT);
     if (h->phase == P9_HS_VERSION_SEND || h->phase == P9_HS_ATTACH_SEND) {
         int rc = p9_transport_progress_send(h->progress);
-        if (rc < 0) return handshake_fail(h, -T_E_IO);
+        // Each request so far has had its reply, so there is nothing left to read.
+        if (rc == P9_TRANSPORT_HUNGUP) rc = progress_end(h->progress, true);
+        if (rc < 0) return handshake_fail(h, h->progress->hungup ? -T_E_NODEV : -T_E_IO);
         if (rc > 0) {
             // Wholly on the wire: recorded as every push records its frame
             // (a no-op for the Tversion's NOTAG).
@@ -462,7 +467,7 @@ int p9_handshake_progress_step(struct p9_handshake_progress *h, u64 now_ns) {
         return 0;
     }
     int len = p9_transport_progress_recv(h->progress);
-    if (len < 0) return handshake_fail(h, -T_E_IO);
+    if (len < 0) return handshake_fail(h, h->progress->hungup ? -T_E_NODEV : -T_E_IO);
     if (!len) return 0;
     struct p9_dispatch_result r;
     if (p9_session_dispatch_rmsg(h->session,

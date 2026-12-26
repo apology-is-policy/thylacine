@@ -435,10 +435,10 @@ void test_proc_cpu_ns_accounting(void) {
 // A thread is charged while it runs, not only when it is switched out: one
 // that is never switched (a loop inside a syscall body, which the tick will not
 // preempt) would otherwise read as idle for as long as it ran. The window is
-// counted in ticks charged to this thread (its slice counts them down), not in
-// time, and the bounds are relations between values read in one masked
-// section, so a window the host stretched cannot break one.
-struct cpu_run_reading { u64 run_ns, stamp, nsched, now; s64 slice; };
+// counted in ticks of CPU 0, which the runner is pinned to, not in time, and the
+// bounds are relations between values read in one masked section, so a window the
+// host stretched cannot break one.
+struct cpu_run_reading { u64 run_ns, stamp, nsched, now; s64 slice, key; };
 static struct cpu_run_reading cpu_run_read(struct Thread *t) {
     struct cpu_run_reading r;
     irq_state_t s = spin_lock_irqsave(NULL);   // no tick between these reads
@@ -446,6 +446,7 @@ static struct cpu_run_reading cpu_run_read(struct Thread *t) {
     r.stamp  = t->switched_in_at;
     r.nsched = t->nsched;
     r.slice  = t->slice_remaining;
+    r.key    = t->vd_t;
     r.now    = timer_now_ns();
     spin_unlock_irqrestore(NULL, s);
     return r;
@@ -454,27 +455,27 @@ static struct cpu_run_reading cpu_run_read(struct Thread *t) {
 void test_proc_cpu_ns_running_thread(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t != NULL, "current thread present");
-    _Static_assert(THREAD_DEFAULT_SLICE_TICKS > 3, "three ticks fit inside one slice");
+    _Static_assert(THREAD_SLICE_NS > 3 * SCHED_TICK_NS, "three ticks fit inside one slice");
     struct cpu_run_reading a = { 0 }, b = { 0 };
     bool judged = false;
     // A wake that displaces this thread mid-window would charge it at the
-    // switch and prove nothing, so only a window with no switch in it counts.
+    // switch and prove nothing, so only a window with no switch in it counts, nor
+    // a new slice, which this thread alone here gets without one.
     for (int attempt = 0; attempt < 8 && !judged; attempt++) {
         sched();                              // a fresh slice and a fresh stamp
         a = cpu_run_read(t);
         u64 cap = a.now + 500ull * 1000ull * 1000ull;
-        for (;;) {                            // keep the CPU for three ticks
-            s64 left = __atomic_load_n(&t->slice_remaining, __ATOMIC_RELAXED);
-            if (left > a.slice || a.slice - left >= 3 || timer_now_ns() >= cap) break;
-        }
+        u64 first = timer_get_ticks();
+        while (timer_get_ticks() - first < 3 && timer_now_ns() < cap) { }   // keep the CPU
         b = cpu_run_read(t);
-        judged = b.nsched == a.nsched && b.slice <= a.slice && a.slice - b.slice >= 3;
+        judged = timer_get_ticks() - first >= 3 && b.nsched == a.nsched && b.key == a.key;
     }
     TEST_ASSERT(judged, "one window in eight took three ticks without a switch");
     u64 gained = b.run_ns - a.run_ns;
     TEST_ASSERT(gained > 0, "a thread that kept its CPU across three ticks was charged");
     TEST_ASSERT(gained == b.stamp - a.stamp,
         "what it was charged is exactly how far the stamp moved (nothing twice, nothing lost)");
+    TEST_ASSERT(a.slice - b.slice == (s64)gained, "and as much came off its slice");
     TEST_ASSERT(b.stamp <= b.now, "and the stamp is not ahead of the clock");
     // Ticks are a period apart, so the third fold is two periods past the first.
     TEST_ASSERT(gained >= 1000ull * 1000ull, "three ticks charged it at least 1 ms");
@@ -1439,15 +1440,15 @@ void test_devproc_ctl_suspend_resume_dispatch(void) {
 
     TEST_EXPECT_EQ(devproc.write(octl, suspend_cmd, sn, 0), sn, "owner suspend returns n");
     TEST_EXPECT_EQ((int)owned->job_stop_req, 1, "suspend set job_stop_req");
-    TEST_ASSERT(owned->stop_report_pending, "suspend latched the WAIT_UNTRACED report");
+    TEST_ASSERT(owned->stop_report, "suspend latched the WAIT_UNTRACED report");
     TEST_EXPECT_EQ(owned->group_exit_msg, (const char *)NULL,
                    "suspend does NOT terminate -- strictly weaker than kill");
 
     // Idempotent: a second suspend does not re-latch the report (the primitive's
     // already-stopped guard). Consume the latch first to observe the no-re-arm.
-    owned->stop_report_pending = false;
+    owned->stop_report = 0;
     TEST_EXPECT_EQ(devproc.write(octl, suspend_cmd, sn, 0), sn, "second suspend returns n");
-    TEST_ASSERT(!owned->stop_report_pending, "idempotent suspend did NOT re-latch");
+    TEST_ASSERT(!owned->stop_report, "idempotent suspend did NOT re-latch");
 
     TEST_EXPECT_EQ(devproc.write(octl, resume_cmd, rn, 0), rn, "owner resume returns n");
     TEST_EXPECT_EQ((int)owned->job_stop_req, 0, "resume cleared job_stop_req");
@@ -1699,6 +1700,128 @@ void test_devproc_debug_cap_cover_attach(void) {
     TEST_EXPECT_EQ(cover_own, (void *)ctl, "control: the covering attach claimed the slot");
     TEST_EXPECT_EQ(bare_ret, (long)-T_E_ACCES, "an uncovered same-principal attach is refused (EACCES)");
     TEST_EXPECT_EQ(bare_own, (void *)NULL, "the refused attach claimed no slot");
+}
+
+// `p`, not yet published or held still by the test, is charged to `a` instead.
+static void put_under(struct Proc *p, struct MemoryAccount *a) {
+    struct MemoryAccount *was = p->account;
+    account_ref(a);
+    p->account = a;
+    account_unref(was);
+}
+
+// The account rule (DEBUG-FS-DESIGN 3.5): the owner axis ends at the caller's own account and
+// what is below it. The tree is root > up > { a > a2, b > b2 }.
+void test_devproc_debug_stays_under_the_account(void) {
+    enum { ROOT, UP, A, A2, B, B2, NODES };
+    static const char *const names[NODES] = { "root", "up", "a", "a2", "b", "b2" };
+    static const u8 above[NODES] = { ROOT, ROOT, UP, A, UP, B };
+    // reach[c] is every account that a caller charged to c may debug in.
+    static const u8 reach[NODES] = {
+        [ROOT] = 0x3f, [UP] = 0x3e, [A] = 1u << A | 1u << A2, [A2] = 1u << A2,
+        [B] = 1u << B | 1u << B2, [B2] = 1u << B2,
+    };
+    struct MemoryAccount *n[NODES] = { account_root() };
+    struct Proc *caller = proc_alloc(), *target = proc_alloc();
+    bool made = caller && target;
+    for (unsigned i = UP; made && i < NODES; i++) made = (n[i] = account_child(n[above[i]])) != NULL;
+
+    const char *error = made ? NULL : "two Procs and five accounts";
+    unsigned admitted = 0;
+    if (made) {
+        caller->principal_id = target->principal_id = 0xA11CEu;
+        target->state = PROC_STATE_ALIVE;
+        for (unsigned c = 0; c < NODES; c++) {
+            put_under(caller, n[c]);
+            if (!devproc_debug_authorized(caller, caller) && !error) error = names[c];
+            for (unsigned t = 0; t < NODES; t++) {
+                put_under(target, n[t]);
+                caller->caps = 0;
+                bool owner = devproc_debug_authorized(caller, target);
+                caller->caps = CAP_KILL;            // more than the target has is no way round it
+                bool stronger = devproc_debug_authorized(caller, target);
+                caller->caps = CAP_DEBUG;
+                bool any = devproc_debug_authorized(caller, target);
+                caller->caps = CAP_HOSTOWNER;
+                bool host = devproc_debug_authorized(caller, target);
+                bool want = (reach[c] >> t) & 1u;
+                admitted += owner;
+                if ((owner != want || stronger != want || !any || !host) && !error) error = names[c];
+            }
+        }
+        // Both rules bind the owner axis: an account that would do buys no capability.
+        put_under(caller, n[UP]);
+        put_under(target, n[A]);
+        caller->caps = 0;
+        target->caps = CAP_KILL;
+        if (devproc_debug_authorized(caller, target) && !error) error = "an uncovered target below the caller";
+        // Nobody asks for a limit: one that is set changes no answer.
+        target->caps = 0;
+        put_under(caller, n[B]);
+        u64 lim[ACCOUNT_CLASSES];
+        for (unsigned i = 0; i < ACCOUNT_CLASSES; i++) lim[i] = ACCOUNT_LIMIT_NONE;
+        lim[CLASS_ALLOC] = 64ull << PAGE_SHIFT;
+        bool set = account_set_limits(n[B], lim) == 0;
+        if ((!set || devproc_debug_authorized(caller, target)) && !error) error = "beside a limited caller";
+        put_under(target, n[B2]);
+        if (!devproc_debug_authorized(caller, target) && !error) error = "below a limited caller";
+    }
+    if (target) { target->state = PROC_STATE_ZOMBIE; proc_free(target); }
+    if (caller) { caller->state = PROC_STATE_ZOMBIE; proc_free(caller); }
+    for (unsigned i = NODES; i-- > UP;)
+        if (n[i]) account_unref(n[i]);
+    TEST_ASSERT(error == NULL, error);
+    TEST_EXPECT_EQ(admitted, 6u + 5u + 2u + 1u + 2u + 1u, "each account's own subtree and no more");
+}
+
+// The same through the `attach` verb, by a Proc charged to an account of its own.
+struct debug_account_attach {
+    int  outside, inside;               // the targets' pids
+    long into_outside, into_inside;     // what attaching to each answered
+};
+static struct debug_account_attach g_debug_account_attach;
+static void debug_account_attacher(void *arg) {
+    (void)arg;
+    struct debug_account_attach *d = &g_debug_account_attach;
+    static const char attach_cmd[] = "attach";
+    for (int i = 0; i < 2; i++) {
+        struct Spoor *ctl = open_ctl_for_pid(i ? d->inside : d->outside);
+        long got = ctl ? devproc.write(ctl, attach_cmd, (long)sizeof(attach_cmd) - 1, 0) : -2;
+        if (ctl) spoor_clunk(ctl);      // a slot that was claimed goes with it
+        if (i) d->into_inside = got;
+        else   d->into_outside = got;
+    }
+    exits("ok");
+}
+void test_devproc_debug_account_attach(void) {
+    struct Proc *self = current_thread()->proc;
+    struct MemoryAccount *a = account_child(self->account);
+    struct Proc *outside = proc_alloc(), *inside = proc_alloc();
+    bool made = a && outside && inside;
+    int pid = -1, reaped = -2, status = -1;
+    void *owner = (void *)-1;
+    if (made) {
+        put_under(inside, a);
+        outside->principal_id = inside->principal_id = self->principal_id;
+        outside->state = inside->state = PROC_STATE_ALIVE;
+        proc_test_link(outside);
+        proc_test_link(inside);
+        g_debug_account_attach = (struct debug_account_attach){ outside->pid, inside->pid, 0, 0 };
+        const struct proc_birth birth = { .account = a };
+        pid = rfork_spawn_under(RFPROC, debug_account_attacher, NULL, CAP_NONE, &birth);
+        if (pid > 0) reaped = wait_pid(&status);
+        owner = (void *)outside->debug_owner;
+        proc_test_unlink(outside);
+        proc_test_unlink(inside);
+    }
+    if (outside) { outside->state = PROC_STATE_ZOMBIE; proc_free(outside); }
+    if (inside)  { inside->state  = PROC_STATE_ZOMBIE; proc_free(inside); }
+    if (a) account_unref(a);
+    TEST_ASSERT(made, "an account and two targets");
+    TEST_ASSERT(pid > 0 && reaped == pid && status == 0, "a program under the account");
+    TEST_EXPECT_EQ(g_debug_account_attach.into_inside, 6l, "control: it attaches to one charged there");
+    TEST_EXPECT_EQ(g_debug_account_attach.into_outside, (long)-T_E_ACCES, "and to nobody outside");
+    TEST_EXPECT_EQ(owner, (void *)NULL, "the refused attach claimed no slot");
 }
 
 // The DUMP SEAL's predicates (DEBUG-FS-DESIGN 3.2, operator-delegated 2026-09-24).
@@ -2897,6 +3020,32 @@ static void mb_dropped(struct AddrSpace *as) {
 static void mb_waited(struct AddrSpace *as) {
     g_mb_waits++;
     g_mb_wait_refs = addrspace_ref_count(as);
+}
+
+// A dying target can be stopped for its debugger in a wait of its last drops, when it has left its
+// address space (ARCH 7.9): its memory is not there, and asking for it ends nothing.
+void test_devproc_mem_of_a_target_that_left(void) {
+    struct Thread *tt = current_thread();
+    struct Proc *tgt = proc_alloc();
+    TEST_ASSERT(tgt != NULL && tgt->as, "alloc the mem target");
+    tgt->principal_id   = tt->proc->principal_id;
+    tgt->state          = PROC_STATE_ALIVE;
+    tgt->debug_stop_req = 1;
+    proc_test_link(tgt);
+    struct Spoor *mem = open_mem_for_pid(tgt->pid);
+    u8 buf[8] = { 0 };
+    const long there = mem ? devproc.read(mem, buf, sizeof(buf), 0x20000000) : -2;
+    struct AddrSpace *own = tgt->as;
+    tgt->as = NULL;
+    const long left = mem ? devproc.read(mem, buf, sizeof(buf), 0x20000000) : -2;
+    tgt->as = own;
+    if (mem) spoor_clunk(mem);
+    proc_test_unlink(tgt);
+    tgt->state = PROC_STATE_ZOMBIE;
+    proc_free(tgt);
+    TEST_ASSERT(mem != NULL, "its mem file opens");
+    TEST_EXPECT_EQ(there, 0L, "control: a hole in a space reads short");
+    TEST_EXPECT_EQ(left, -1L, "no space is no memory");
 }
 
 void test_devproc_mem_waits_outside_the_hold(void) {
@@ -5043,13 +5192,13 @@ void test_devproc_account_read_gated(void) {
     caller->caps         = CAP_HOSTOWNER;
     denied = true;
     n = devproc_account_read_gated(caller, target, buf, sizeof(buf), &denied);
+    account_refund(a, CLASS_META, 2);       // two pages that nobody has: the ledger's own tests count them
     TEST_ASSERT(!denied && n > 0, "CAP_HOSTOWNER account read allowed");
     TEST_ASSERT(!contains(buf, n, "incarnation: 1\n"), "the target's account, not the boot one");
     TEST_ASSERT(contains(buf, n, "alloc: used 0 reserved 0 limit "), "alloc line");
     TEST_ASSERT(contains(buf, n, "meta: used 8192 reserved 0 limit "), "meta line, in bytes");
     TEST_ASSERT(contains(buf, n, "device: used 0 reserved 0 limit none\n"), "device has no ceiling");
 
-    account_refund(a, CLASS_META, 2);
     caller->state = PROC_STATE_ZOMBIE;
     target->state = PROC_STATE_ZOMBIE;
     proc_free(caller);
@@ -5266,71 +5415,6 @@ void test_proc_seal_stamps_the_image(void) {
                 "the stamp: sealing E seals C, which maps the same image");
     TEST_ASSERT((solo_flags & (PROC_FLAG_NODUMP | PROC_FLAG_NOTRACE)) == 0,
                 "control: an unrelated Proc is NOT swept up by the stamp");
-}
-
-// Audit F3's regression. A ZOMBIE mapper must NOT refuse its parent's elevation.
-// The address-space reference outlives the Proc until the reap, so counting
-// references alone is a FALSE POSITIVE, not a hardening: a non-ALIVE Proc can be
-// neither attached to nor stopped, so it is no door to the image. A vfork child
-// that _exits instead of exec'ing puts its parent in exactly that state, and a
-// parent that never waits would never elevate again.
-// The ALIVE pair is the control ONE VARIABLE away -- same two mappers, same
-// reference count of 2, differing only in the sharer's state -- so a build that
-// simply stopped refusing anything cannot pass both legs.
-void test_proc_elevation_ignores_a_zombie_sharer(void) {
-    struct Proc *e    = proc_alloc();
-    struct Proc *dead = e ? proc_alloc_in(e->as, e->page_budget) : NULL;
-    struct Proc *live = proc_alloc();
-    struct Proc *sib  = live ? proc_alloc_in(live->as, live->page_budget) : NULL;
-    bool allocated = e && dead && live && sib;
-    bool premise = false;
-    int zombie_rc = 1, alive_rc = 0;
-
-    if (allocated) {
-        struct Thread *th = current_thread();
-        u32 me = th && th->proc ? th->proc->principal_id : 0xA11CEu;
-        e->principal_id = dead->principal_id = me;
-        live->principal_id = sib->principal_id = me;
-        e->caps = dead->caps = live->caps = sib->caps = 0;
-        e->state = live->state = sib->state = PROC_STATE_ALIVE;
-        // LINKED first: the subtraction counts only the zombies the traversal
-        // SAW, so an unlinked zombie would fall in the difference and keep
-        // `shared` true -- this test would then pass for the wrong reason.
-        proc_test_link(e);
-        proc_test_link(dead);
-        proc_test_link(live);
-        proc_test_link(sib);
-        dead->state = PROC_STATE_ZOMBIE;
-
-        premise = (e->as != NULL && dead->as == e->as &&
-                   addrspace_ref_count(e->as) == 2 &&
-                   live->as != NULL && sib->as == live->as &&
-                   addrspace_ref_count(live->as) == 2 &&
-                   dead->state == PROC_STATE_ZOMBIE &&
-                   sib->state == PROC_STATE_ALIVE &&
-                   (e->proc_flags & PROC_FLAG_DEBUG_TAINTED) == 0 &&
-                   (live->proc_flags & PROC_FLAG_DEBUG_TAINTED) == 0);
-
-        zombie_rc = proc_become_legate(e, CAP_KILL, 1u, 0u, 0u);
-        alive_rc  = proc_become_legate(live, CAP_KILL, 1u, 0u, 0u);
-
-        proc_test_unlink(sib);
-        proc_test_unlink(live);
-        proc_test_unlink(dead);
-        proc_test_unlink(e);
-    }
-    if (sib)  { sib->state  = PROC_STATE_ZOMBIE; proc_free(sib); }
-    if (live) { live->state = PROC_STATE_ZOMBIE; proc_free(live); }
-    if (dead) { proc_free(dead); }                 // already a ZOMBIE above
-    if (e)    { e->state    = PROC_STATE_ZOMBIE; proc_free(e); }
-
-    TEST_ASSERT(allocated, "alloc the zombie-sharer and live-sharer pairs");
-    TEST_ASSERT(premise,
-                "premise: both pairs really share one image at ref 2, one sharer "
-                "dead and one alive, neither parent tainted");
-    TEST_EXPECT_EQ(zombie_rc, 0,
-        "a ZOMBIE sharer does not refuse its parent's elevation");
-    TEST_ASSERT(alive_rc != 0, "control: an ALIVE sharer still refuses it");
 }
 
 // The debug taint (C): a Proc whose image has been under debug CONTROL never

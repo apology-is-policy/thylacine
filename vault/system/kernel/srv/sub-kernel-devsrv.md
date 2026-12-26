@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/CORVUS-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-25
 ---
 ## D7 implementation (October 1)
 
@@ -228,13 +228,6 @@ neither reads nor writes that one's flag; it is a socket with path 0 that waits.
 post starts with the flag off. Tests `devsrv.listener_is_a_socket`,
 `devsrv.listener_nowait`, `devsrv.accept_lifetime`.
 
-**`SYS_SRV_PEER_CHILD`** (`sys_srv_peer_child_for_proc`; the caller holds `CAP_GRANT_CLEARANCE`) — the same record for a living direct child of the
-peer, named by its pid; behind the same gate. corvus makes a grant out to the stripes in it, for a process that
-was born without a root and cannot ask (CORVUS-DESIGN.md 5.7). Whoever is not the peer's own living child is
-ESRCH, one answer; a caller without the capability is EACCES. The store of either call's record
-(`srv_peer_info_store`) leaves nothing of one that a fault cut. Tests: `devsrv.srv_peer_child`,
-`devsrv.srv_peer_child_gate`, `devsrv.srv_peer_record_whole`.
-
 **`SYS_SRV_PEER`** (`sys_srv_peer_for_proc`) — the kernel's unforgeable
 "who is on the other end". Resolves the conn Spoor (RIGHT_READ), rejects
 a CSRVCLIENT endpoint (SO_PEERCRED is a SERVER-side query; a client-side
@@ -351,7 +344,8 @@ create ref 1) → byte-mode flag and cape mark if selected
 → +1 ref
 for the backlog slot → `srv_backlog_push_locked` (re-checks LIVE
 atomically with the enqueue — the tombstone-between-check-and-push
-window is closed here, the pre-check being only an optimization) → wake
+window is closed here, the pre-check being only an optimization; a 9P-mode
+connection only once its session is paid for, `srv_publish_paid`) → wake
 the accept rendez + listener pollers after release. Then the endpoint
 split: byte-mode wraps the create ref into a CSRVCLIENT conn Spoor;
 9P-mode drives the blocking attach handshake LOCK-FREE (the poster,
@@ -433,8 +427,13 @@ Without the memory for it the mount is an ordinary one, which ends with its serv
   the system's mount, and only its session keeps the fast tables, first and later
   (`srv_again.the_first_opener_pays`).
 - From there it is the ordinary connect: `srv_connect_prepare` on the captured generation (a
-  post that changed in between is refused), publish, wake, and the handshake with no lock held
-  in `srv_session_of`, which `devsrv_open_connect` runs too.
+  post that changed in between is refused), `srv_publish_paid`, and the handshake with no lock held
+  in `srv_session_of`, both of which `devsrv_open_connect` runs too.
+- `srv_publish_paid` asks for the session's price before the connection stands in the backlog. A
+  payer without room is told `T_E_NOMEM` and the server hears nothing, however often it asks;
+  before 2026-12-26 each try left a dead connection in the queue (audit round 9, F5). The dead
+  session is the mount's until the new one is there, so the payer needs room for both.
+  `srv_again.no_room_is_no_connection`.
 
 It neither waits for a post nor tries twice: no service is `T_E_NOENT` at once.
 

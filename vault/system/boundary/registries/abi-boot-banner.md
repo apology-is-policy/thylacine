@@ -12,6 +12,7 @@ pinned-by:
 mirrors:
   - "tools/interactive/ls-halcyon-modes.exp (EXTINCTION: only — modal status and focus witness)"
   - "tools/interactive/ls-halcyon-hidden-storage.exp"
+  - "tools/interactive/tapestry-storage.exp (EXTINCTION: only -- an SDL program and the storage probe, and who pays for their pixels)"
   - "tools/interactive/ls-halcyon-storage-output.exp"
   - "tools/interactive/ls-halcyon-clipboard-pty-capacity.exp"
   - "tools/interactive/ls-halcyon-clipboard.exp"
@@ -54,6 +55,7 @@ mirrors:
   - "tools/interactive/ls-gpu-sever-boot.exp (EXTINCTION: only -- a compositor that dies under joey's boot check)"
   - "tools/interactive/ls-gpu-gap-late.exp (EXTINCTION: only -- a device that answers every command between two compositors late)"
   - "tools/interactive/ls-gpu-set-aside.exp (EXTINCTION: only -- an object the device will not free, and the next compositor)"
+  - "tools/interactive/serve-rest.tcl (EXTINCTION: only -- what ls-graphical-rest and ls-graphical-keys-deaf share)"
   - "tools/interactive/ls-graphical-sak-client-death.exp (EXTINCTION: only -- a compositor that dies in a trusted episode)"
   - "tools/interactive/ls-graphical-sak-no-compositor.exp (EXTINCTION: only -- the secure attention key after the keeper gave up)"
   - "tools/interactive/ls-halcyon-session-restart.exp (EXTINCTION: only -- a session across a compositor restart)"
@@ -69,7 +71,12 @@ mirrors:
   - "tools/interactive/ls-nora-kept.exp (EXTINCTION: only -- files the editor cannot read or save)"
   - "tools/interactive/nora-size.exp (EXTINCTION: only -- the terminal's answer to the editor's question for its size, and keys held down)"
   - "tools/interactive/nora-tile.exp (EXTINCTION: only -- the editor in a tile that is resized)"
-  - "tools/interactive/tile-follow.exp (EXTINCTION: only -- prowl and quarry in a tile that is resized)"
+  - "tools/interactive/tile-follow.exp (EXTINCTION: only -- prowl and quarry in a tile that is resized, and behind the shell)"
+  - "tools/interactive/ls-halcyon-relief.exp (EXTINCTION: only -- a graphical session whose memory account has a limit)"
+  - "tools/interactive/ls-halcyon-footprint.exp (EXTINCTION: only -- what a session takes over a long run)"
+  - "tools/interactive/ls-halcyon-under-pressure.exp (EXTINCTION: only -- a compositor's restart and the trusted path with little memory)"
+  - "tools/interactive/under-limit.tcl (EXTINCTION: only -- what the two scenarios above share)"
+  - "tools/interactive/sched-fair.exp (EXTINCTION: only -- a program that computes beside programs that wake each other)"
   - "tools/interactive/tag-tile.exp (EXTINCTION: only -- the program that a pane's tag names)"
   - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
   - "tools/interactive/ls-system-disk.exp (EXTINCTION: only -- the system's files on a disk of their own, behind the host owner's)"
@@ -140,6 +147,7 @@ mirrors:
   - "tools/interactive/ls-halcyon.exp"
   - "tools/interactive/pty-4.exp"
   - "tools/interactive/pty-susp-pouch.exp"
+  - "tools/interactive/pty-susp-wait.exp"
   - "tools/interactive/r5f9-ash.exp"
   - "tools/test-smp-classify.sh (the classifier's own fixtures — both literals)"
   - "tools/testdata/smp-classify/real-pass-harness.log (a classifier input fixture)"
@@ -174,7 +182,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The surface
 

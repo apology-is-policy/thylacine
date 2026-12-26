@@ -55,15 +55,20 @@ static void unlocked(const char *what) {
 struct Spoor { int refs; };
 struct Burrow { int refs; };
 static struct Spoor g_spoor;
-static struct Burrow g_buffer;
+// Two registered buffers, and what each costs its owner: a pin and its claim end together.
+struct retain_hold { int refs; };
+static struct Burrow g_buffer[2];
+static struct retain_hold g_hold[2];
 static void spoor_clunk(struct Spoor *s) {
     unlocked("a clunk");
     s->refs--;
 }
-static void loom_drop_pin_settling(struct Loom *l, struct Burrow *b) {
+static void loom_drop_pin_settling(struct Loom *l, struct Burrow *b, struct retain_hold *hold) {
     (void)l;
     unlocked("a buffer's pin dropped");
+    if (hold != &g_hold[b - g_buffer]) die("a buffer's pin dropped without its own claim");
     b->refs--;
+    hold->refs--;
 }
 void poll_wake_deferred(struct poll_deferred *d) { (void)d; }
 static void loom_drive_moved_locked(struct Loom *l) { l->drive_gen++; }
@@ -88,6 +93,7 @@ struct loom_async_op {
     p9_session_build_fn build;
     struct Spoor *pinned, *pinned2;
     struct Burrow *pinned_buf;
+    struct retain_hold *buf_hold;
     u64 user_data;
     u32 shots, shot_limit;
     bool multishot, rearm, terminal, closes_owed;
@@ -189,8 +195,10 @@ static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe, struct l
         g_spoor.refs++;
     }
     if (id % 5 == 0) {
-        op->pinned_buf = &g_buffer;
-        g_buffer.refs++;
+        op->pinned_buf = &g_buffer[id % 2];
+        op->buf_hold = &g_hold[id % 2];
+        op->pinned_buf->refs++;
+        op->buf_hold->refs++;
     }
     op->user_data = id;
     op->chain = chain;
@@ -396,7 +404,9 @@ static void one_ring(void) {
     count_books(l);
     if (h->overflow) die("the CQ was overfilled");
     if (l->inflight_ops || l->async_inflight || l->rearm_pending) die("ops left on a ring at rest");
-    if (g_spoor.refs || g_buffer.refs) die("references left: file %d, buffer %d", g_spoor.refs, g_buffer.refs);
+    for (u32 i = 0; i < 2; i++)
+        if (g_spoor.refs || g_buffer[i].refs || g_hold[i].refs)
+            die("references left: file %d, buffer %d, claim %d", g_spoor.refs, g_buffer[i].refs, g_hold[i].refs);
     for (u32 i = 0; i < want; i++)
         if (g_ops[i].more >= g_ops[i].limit) die("op %u: %u shots before its last, limit %u", i, g_ops[i].more, g_ops[i].limit);
     n_ops += want;

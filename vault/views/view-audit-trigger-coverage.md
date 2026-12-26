@@ -40,7 +40,7 @@ that would catch it — has the owning dossier been updated since the row last
 changed on main? — is the next increment, tracked as task #169.
 
 <!-- generated:begin -->
-**285 declared surfaces · 275 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 1 unparsed · 29 cited path(s) that do not resolve.**
+**289 declared surfaces · 279 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 1 unparsed · 30 cited path(s) that do not resolve.**
 
 ### Cited paths that do not resolve
 
@@ -59,6 +59,7 @@ changed on main? — is the next increment, tracked as task #169.
 | Exception entry + EL0-entry trampolines | `arch/arm64/userland.S` | no such file in the tree |
 | Hardware allowance / I-34 (Menagerie build-arc 2) | `kernel/libt/libthyla-rs` | no such file in the tree |
 | Initial bringup | `init/init.c` | no such file in the tree |
+| MM-2 a surface's pixels, and a GPU buffer's memory, are paid for by wh… | `usr/ports/mesa/patches/0026` | no such file in the tree |
 | Monotonic-clock vDSO page (#343) | `kernel/user` | **possibly a documented NEGATIVE — read the claim** |
 | Notes / signals | `specs/notes.tla` | **possibly a documented NEGATIVE — read the claim** |
 | Page fault + COW + W^X | `mm/vm.c` | **possibly a documented NEGATIVE — read the claim** |

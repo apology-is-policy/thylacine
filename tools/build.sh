@@ -644,7 +644,7 @@ build_kernel() {
         build_jsc
         webkit_stage_fits
         # An engine paints text, and the library tests that stage the fonts too may not be asked for.
-        [[ ! -e "$BUILD_DIR/webkit/stage/boosty" ]] || build_font_runtime
+        [[ ! -e "$BUILD_DIR/webkit/stage/pagepaint" ]] || build_font_runtime
     fi
     # Boosty B-3: the browser libraries' compiled upstream tests and their data
     # (-> /var/icu_tests in the pool; ls-libs runs them). DEFAULT-OFF: ~200 MiB
@@ -957,7 +957,10 @@ EOF
     # venus-prove above in every respect: mesa-fork-fetched, ramfs bin/,
     # stripped, optional + announced, identity-witnessed against the stale-fetch
     # trap.
-    if [[ -f "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove" ]]; then
+    if [[ -f "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove" ]] \
+        && ! prebuilt_window_pays "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove"; then
+        echo "    ramfs: NOT staging thylacine-vk-sdl-prove: it was linked with a window client that names nobody who pays, and tapestryd refuses its windows (TAPESTRY.md 18.3a); link it again"
+    elif [[ -f "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove" ]]; then
         local vkp_src="$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove"
         "$LLVM_PREFIX/bin/llvm-strip" -o "$ramfs_bin/thylacine-vk-sdl-prove" "$vkp_src" 2>/dev/null \
             || cp "$vkp_src" "$ramfs_bin/thylacine-vk-sdl-prove"
@@ -976,7 +979,9 @@ EOF
     # vkquake.pak), so a ramfs-only boot runs the engine to the "couldn't
     # load pak" error and no further. Optional + announced on the same
     # terms as the witnesses above.
-    if [[ -f "$BUILD_DIR/clade/gl/vkquake" ]]; then
+    if [[ -f "$BUILD_DIR/clade/gl/vkquake" ]] && ! prebuilt_window_pays "$BUILD_DIR/clade/gl/vkquake"; then
+        echo "    ramfs: NOT staging vkquake: it was linked with a window client that names nobody who pays, and tapestryd refuses its windows (TAPESTRY.md 18.3a); fetch the venus link set and build it again"
+    elif [[ -f "$BUILD_DIR/clade/gl/vkquake" ]]; then
         local vkq_src="$BUILD_DIR/clade/gl/vkquake"
         "$LLVM_PREFIX/bin/llvm-strip" -o "$ramfs_bin/vkquake" "$vkq_src" 2>/dev/null \
             || cp "$vkq_src" "$ramfs_bin/vkquake"
@@ -1238,6 +1243,13 @@ DOSBOXCONF
     python3 "$REPO_ROOT/tools/check-expect-forms.py" --self-test \
         && python3 "$REPO_ROOT/tools/check-expect-forms.py" --root "$REPO_ROOT" \
         || { echo "==> expect form check FAILED -- see tools/check-expect-forms.py" >&2
+             exit 1; }
+
+    # An unbound chord does nothing and says nothing, and the scenario blames the system.
+    echo "==> scenario chord check (a scenario presses what is bound)"
+    python3 "$REPO_ROOT/tools/check-scenario-chords.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-scenario-chords.py" --root "$REPO_ROOT" \
+        || { echo "==> scenario chord check FAILED -- see tools/check-scenario-chords.py" >&2
              exit 1; }
 
     # WebKit's patches carry call numbers and limits of the kernel's, and most builds
@@ -4062,7 +4074,7 @@ pool_data_stage() {
         webkit)     d="$BUILD_DIR/webkit/stage"
                     [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$d/jsc" ]] ;;
         fonts)      d="$BUILD_DIR/pouch/fonts/stage"    # fontconfig's runtime and faces, for its two users
-                    [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" || ( "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$BUILD_DIR/webkit/stage/boosty" ) ]] \
+                    [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" || ( "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$BUILD_DIR/webkit/stage/pagepaint" ) ]] \
                         && [[ -x "$d/usr/bin/fc-match" ]] ;;
         vivarium)   d="$BUILD_DIR/vivarium"    # test containers, for the boot probes and the gates
                     [[ "$first_start" != ON && -d "$d/probe/rootfs" ]] ;;
@@ -4337,7 +4349,7 @@ build_stratum_pool_fixture() {
     #
     # A guard must ask what the MINT decided, not re-derive it from an input.
     printf 'cipher=%s\nclade=%s\ngoroot=%s\nowner=%s\nnot-for-people=%s\n' "$mkfs_cipher" "$bake_clade" "$bake_goroot" \
-        "$([[ "$first_start" == ON ]] && echo none || echo baked)" "$(bc_not_for_people | sed 's/=n//g')" > "$BUILD_DIR/pool-contents"
+        "$([[ "$first_start" == ON ]] && echo none || echo baked)" "$(bc_not_for_people | sed 's/=[a-z]*//g')" > "$BUILD_DIR/pool-contents"
 
     # P6-pouch-stratumd-boot 16c: populate the freshly-formatted pool with
     # the boot binary corpus + a sentinel for joey's post-pivot probe. The
@@ -4963,8 +4975,9 @@ build $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknow
     # I-47 (HALCYON.md 14.7 + 14.7.2): the inline-media E2E fixtures, baked under
     # EITHER the system-renderer lever (the console spike) OR the session lever
     # (the per-user session-path channel, 14.7.2) -- both drive `view`/`gallery`,
-    # so a session build needs /test.png too. Default aurora images stay byte-stable.
-    if [[ "$first_start" != ON ]] && [[ "${THYLACINE_HALCYON:-0}" != "0" || "${THYLACINE_HALCYON_SESSION:-0}" != "0" ]]; then
+    # so a session build needs /test.png too. So does a build that names a profile: its
+    # scenarios start a session from the shell. Default aurora images stay byte-stable.
+    if [[ "$first_start" != ON ]] && [[ "${THYLACINE_HALCYON:-0}" != "0" || "${THYLACINE_HALCYON_SESSION:-0}" != "0" || -n "${THYLACINE_HALCYON_PROFILE:-}" ]]; then
         # I-47 (HALCYON.md 14.7): the inline-media E2E fixture. A committed
         # 640x400 RGB witness card (usr/view/testdata/make-test-png.py) baked at
         # /test.png so `view /test.png` displays it inline. Gated with the
@@ -5415,9 +5428,8 @@ DBXCONF /lib/dosbox-x/dosbox-x.conf"
 WEBKIT /webkit/jsc
 SUNSPIDER /webkit/sunspider/run.js"
     fi
-    if [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$vp_webkit/boosty" ]]; then
+    if [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$vp_webkit/pagepaint" ]]; then
         bake_want="$bake_want
-BOOSTY /webkit/boosty
 PAGEPAINT /webkit/pagepaint
 PAGETEST /webkit/tests/page.html
 PAGELOOP /webkit/tests/loop.html
@@ -7115,6 +7127,14 @@ CC1
     mv "$out.tmp" "$out"
     echo "    dosbox-x: $(wc -c < "$out" | tr -d ' ') bytes (ET_EXEC, static)"
     ledger "dosbox-x: BUILT"
+}
+
+# Whether a program linked before this build has the SDL port's window client that names who pays
+# for its pixels. The word stands alone in that client; Mesa's own, for buffers, is a format string.
+prebuilt_window_pays() {
+    local words
+    words=$("$LLVM_PREFIX/bin/llvm-strings" -a "$1" | grep -cxF " fund=") || true
+    [[ "${words:-0}" -gt 0 ]]
 }
 
 build_vkquake() {
@@ -9292,7 +9312,7 @@ build_nogl() {
     ledger "nogl (Khronos' headers; an EGL without a display): BUILT"
 }
 
-# What /webkit/PROGRAM (boosty or jsc) is made of, one line each. The program is hours of
+# What /webkit/PROGRAM (pagepaint or jsc) is made of, one line each. The program is hours of
 # work on a small machine and may come from another one, so its stage carries this and the bake
 # compares: a program of another port, by another compiler, or over another C library, OpenSSL
 # or curl than this tree's is no part of an image. The stage adds the program's own sum: the
@@ -9301,15 +9321,14 @@ build_nogl() {
 # sum stands in the sysroot's record and not here.
 webkit_made_of() {
     local fns pins base recipes port pouch compiler libraries lib
-    local -a libs=() trees=() ours=( usr/ports/webkit/patches usr/lib/thylajit )
+    local -a libs=() trees=()
     case "$1" in
         jsc)       fns="build_icu webkit_build_dir build_jsc"
                    pins="$ICU_SHA256"
                    libs=( icu ) ;;
-        boosty)    fns="cmake_lib meson_tool meson_lib build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl webkit_build_dir build_webkit"
+        pagepaint) fns="cmake_lib meson_tool meson_lib build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl webkit_build_dir build_webkit"
                    pins="$ICU_SHA256 $PNG_SHA256 $JPEG_SHA256 $WEBP_SHA256 $XML_SHA256 $FT_SHA256 $HB_SHA256 $FC_SHA256 $SQLITE_SHA256 $OPENSSL_SHA256 $PSL_SHA256 $CURL_SHA256"
                    libs=( icu libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl )
-                   ours+=( usr/boosty usr/ports/sdl2/thylacine/thyla_tap.c usr/ports/sdl2/thylacine/thyla_tap.h )
                    trees=( usr/ports/webkit/nogl third_party/khronos-headers third_party/zlib ) ;;
         *)         echo "==> webkit_made_of: no program $1" >&2; exit 1 ;;
     esac
@@ -9319,7 +9338,7 @@ webkit_made_of() {
     done
     recipes="$(recipe_text $fns)" || exit 1
     base="$(fork_llvm_base)" \
-        && port="$(files_sum "${ours[@]}")" \
+        && port="$(files_sum usr/ports/webkit/patches usr/lib/thylajit)" \
         && pouch="$(files_sum third_party/musl third_party/compiler-rt third_party/mesa-gl-headers usr/lib/pouch usr/lib/libt/include/thyla)" \
         && compiler="$(files_sum usr/ports/llvm/patches cmake/Toolchain-aarch64-pouch.cmake cmake/Toolchain-aarch64-pouch-cxx.cmake cmake/Platform tools/pouch-clang tools/pouch-ld)" \
         && libraries="$([[ ${#trees[@]} -eq 0 ]] || files_sum "${trees[@]}")" \
@@ -9358,14 +9377,12 @@ webkit_staged() {
 # (a kernel build makes jsc, never the engine: `tools/build.sh webkit` does).
 webkit_stage_fits() {
     local stage="$BUILD_DIR/webkit/stage"
-    if [[ ! -e "$stage/boosty" ]]; then
-        ledger "webkit (the engine): NOT STAGED -- 'tools/build.sh webkit' makes /webkit/boosty"
+    if [[ ! -e "$stage/pagepaint" ]]; then
+        ledger "webkit (the engine): NOT STAGED -- 'tools/build.sh webkit' makes /webkit/pagepaint"
         return 0
     fi
-    webkit_staged boosty \
+    webkit_staged pagepaint \
         || { echo "    build it again ('tools/build.sh webkit'), or take it out of the stage" >&2; exit 1; }
-    # Under this name it paints a page without a window (usr/boosty/main.cpp).
-    ln -sfn boosty "$stage/pagepaint"
     # The pages it is tried on are no part of it: this tree's, at every bake.
     rm -rf "${stage:?}/tests"
     mkdir -p "$stage/tests"
@@ -9373,16 +9390,11 @@ webkit_stage_fits() {
     for page in "$REPO_ROOT"/usr/ports/webkit/tests/*; do
         [[ ! -f "$page" ]] || cp "$page" "$stage/tests/"
     done
-    # Empty places: the root of the network's process, and where the browser shows the user's
-    # store under the name that it has in there (WebKit's Shared/thylacine/ProcessStart.h).
-    rm -rf "${stage:?}/network" "${stage:?}/store"
-    mkdir -p "$stage"/network/{net,etc/ssl/certs,tmp,webkit/store} "$stage/store"
-    ledger "webkit (the engine): STAGED -> $stage/boosty (baked at /webkit/boosty)"
+    ledger "webkit (the engine): STAGED -> $stage/pagepaint (baked at /webkit/pagepaint)"
 }
 
-# WebCore, WebKit2 and the browser over them (usr/boosty), PORT=Thylacine: static archives all
-# the way, one program for every role (docs/BROWSER-DESIGN.md 4.2). The one that paints a page
-# without a window is a role too: the tests try the program that a user has.
+# WebCore, WebKit2 and the program that paints a page without a display, PORT=Thylacine:
+# static archives all the way, one program for every role (docs/BROWSER-DESIGN.md 4.2).
 build_webkit() {
     local sysroot="$BUILD_DIR/sysroot"
     local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
@@ -9392,7 +9404,7 @@ build_webkit() {
     local jobs; jobs="$(webkit_jobs)"
     local tool why lib made roots=""
 
-    made="$(webkit_made_of boosty)" || exit 1
+    made="$(webkit_made_of pagepaint)" || exit 1
     [[ -x "$fork/build/bin/clang++" ]] \
         || { echo "==> webkit: fork clang++ not found under $fork/build (build the LLVM fork)" >&2; exit 1; }
     why="$(fork_compiler_ok "$fork")" \
@@ -9418,7 +9430,7 @@ build_webkit() {
         roots="$roots;$BUILD_DIR/pouch/$lib/stage"
     done
 
-    echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, boosty; static, -j$jobs)"
+    echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, pagepaint; static, -j$jobs)"
     mkdir -p "$stage"
     webkit_build_dir "$bdir" "$made"
     # Half of the stages are installed under /usr, the others under /, and the platform file
@@ -9430,19 +9442,18 @@ build_webkit() {
         -DTHYLACINE_EXTRA_INCLUDES="$REPO_ROOT/usr/lib/thylajit" \
         "-DCMAKE_PREFIX_PATH=/;/usr" -DICU_ROOT="$BUILD_DIR/pouch/icu/stage" -DCMAKE_BUILD_TYPE=Release \
         -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON \
-        -DBOOSTY_DIR="$REPO_ROOT/usr/boosty" \
         ${WEBKIT_CMAKE_ARGS:+$WEBKIT_CMAKE_ARGS} \
         > "$bdir/configure.log" 2>&1 \
         || { echo "==> webkit: cmake configure failed -- see $bdir/configure.log" >&2; tail -20 "$bdir/configure.log" >&2; exit 1; }
-    local out="$bdir/bin/boosty"
+    local out="$bdir/bin/pagepaint"
     rm -f "$out"   # libc.a is not a ninja input: force the relink
-    ninja -C "$bdir" -j"$jobs" ${WEBKIT_KEEP_GOING:+-k 0} Boosty > "$bdir/build.log" 2>&1 \
+    ninja -C "$bdir" -j"$jobs" ${WEBKIT_KEEP_GOING:+-k 0} PagePaint > "$bdir/build.log" 2>&1 \
         || { echo "==> webkit: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
     webkit_program_ok webkit "$out"
-    rm -f "$stage/boosty.made-of"
-    "$LLVM_PREFIX/bin/llvm-strip" -o "$stage/boosty" "$out"
-    webkit_stage_record boosty "$made"
-    ledger "webkit (WebCore, WebKit2, PORT=Thylacine): BUILT -> $stage/boosty ($(wc -c < "$stage/boosty" | tr -d ' ') bytes stripped; baked at /webkit/boosty)"
+    rm -f "$stage/pagepaint.made-of"
+    "$LLVM_PREFIX/bin/llvm-strip" -o "$stage/pagepaint" "$out"
+    webkit_stage_record pagepaint "$made"
+    ledger "webkit (WebCore, WebKit2, PORT=Thylacine): BUILT -> $stage/pagepaint ($(wc -c < "$stage/pagepaint" | tr -d ' ') bytes stripped; baked at /webkit/pagepaint)"
 }
 
 build_clade() {

@@ -208,12 +208,12 @@ pub(crate) fn ended(gone: bool) -> TapError {
 }
 
 /// A failed call's error, or `Gone` if the ring has seen the compositor go.
-/// `Busy` is the compositor's own answer and `Full` this library's refusal,
-/// so neither is asked about the ring (`gone` reaps it, and is called only
+/// `Busy` is the compositor's own answer, `Full` this library's refusal and `NoRoom` the
+/// compositor's or the kernel's, so none is asked about the ring (`gone` reaps it, and is called only
 /// when its answer could change the error).
 pub(crate) fn verdict(e: TapError, gone: impl FnOnce() -> bool) -> TapError {
     match e {
-        TapError::Busy | TapError::Full => e,
+        TapError::Busy | TapError::Full | TapError::NoRoom => e,
         _ if gone() => TapError::Gone,
         _ => e,
     }
@@ -829,6 +829,7 @@ mod tests {
         assert!(matches!(verdict(TapError::Present, || false), TapError::Present));
         assert!(matches!(verdict(TapError::Busy, || true), TapError::Busy));
         assert!(matches!(verdict(TapError::Full, || true), TapError::Full));
+        assert!(matches!(verdict(TapError::NoRoom, || true), TapError::NoRoom));
         let mut asked = false;
         let _ = verdict(TapError::Busy, || {
             asked = true;

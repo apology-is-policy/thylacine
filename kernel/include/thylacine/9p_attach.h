@@ -439,14 +439,17 @@ void p9_attached_each_starved(void (*take)(struct p9_client *c, struct p9_attach
 // release is the runner's, after every test (whether one was left set).
 void p9_attached_test_set_unlisted(void (*fn)(struct p9_client *c, u32 root_fid));
 bool p9_attached_test_unlisted_release(void);
+// As srvconn_test_unlist (srvconn.h), for the attached sessions.
+u32 p9_attached_test_unlist(void);
 #endif
 
 // srvconn_attach_dev9p_root_for: srvconn_attach_dev9p_root for an attacher given by value, which
-// need not be a Proc that still lives (a mount that finds its service again). `payer` is the
-// account that pays for the session unless the principal is the system.
+// need not be a Proc that still lives (a mount that finds its service again). `charge` is the
+// session's price, which the caller has taken (p9_session_charge_to), before the server heard of
+// the connection if it could: the session returns it, or this call does when it fails.
 struct SrvConn;
 struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn, const u8 *aname, size_t aname_len,
-                                            u32 principal, u32 gid, struct MemoryAccount *payer,
+                                            u32 principal, u32 gid, struct p9_session_charge *charge,
                                             u32 flags, int *out_err);
 
 // srvconn_attach_dev9p_root -- wrap a byte-transport SrvConn's CLIENT side into

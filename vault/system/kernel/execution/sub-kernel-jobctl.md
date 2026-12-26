@@ -6,13 +6,13 @@ parent: moc-kernel-execution
 code: [kernel/proc.c, kernel/include/thylacine/proc.h, usr/susp-mask-child/src/main.rs, usr/pouch-hello/pouch-hello-susp.c]
 audit: hard
 guarded-by: [inv-i20, inv-i39, inv-i9, inv-i19]
-validated-by: [spec-pty-stop, spec-debug-stop, prose, gate-smp]
+validated-by: [spec-pty-stop, spec-pty-stop-post, spec-pty-stop-left, spec-pty-stop-pair, spec-debug-stop, prose, gate-smp]
 locks: [lock-proc-table, lock-wait]
 hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md section 4"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -47,7 +47,8 @@ from an interactive Ctrl-C.
 | `proc_job_stop_proc(m)` / `proc_job_cont_proc(m)` | the single-target `/proc` verbs — **unconditional**, no note, no gate |
 | `proc_orphan_rule_locked(dying)` | at every death, hangup-then-continue any group this death newly orphans |
 | `proc_pgrp_in_session(pgid, sid)` | the membership gate the terminal calls run *before* locking |
-| `proc_job_stop_self(m)` | the **self-stop**: apply a *caught* suspend's default STOP to the caller — no note, no re-run of the catchability gate, gated instead on freshness + not-orphaned |
+| `proc_job_read_behind(t, sp)` | a read of the caller's terminal from the background: the suspend fan with `tty:ttin` for the reader's own group, then the reader's park. 0 to ask again, or the error the read ends with |
+| `proc_job_stop_self(m, name)` | the **self-stop**: apply a *caught* suspend's default STOP to the caller — no note, no re-run of the catchability gate, gated instead on freshness + not-orphaned |
 
 The two fans are called from the terminal seam ([[sub-kernel-pts]]); the two
 single-target calls from `/proc/<pid>/ctl` ([[sub-kernel-devproc]]); the orphan
@@ -102,6 +103,55 @@ of the uncaught-interrupt terminate, whose decision is deferred to delivery.
 The asymmetry is because the stop is *applied* by the poster and the terminate
 is applied by the target.
 
+**The gate is asked twice when its first answer is "note".** A member whose
+threads all mask the family gets the note, and the stop is applied where a
+thread lets the family in, at its return tail. A thread that enters a wait with
+a mask of its own does that without reaching its tail: `notes_wait_mask_begin`
+puts the mask in, looks at the queue once, and the call sleeps. If the fan read
+the old mask and the look came before the fan's post, the thread would sleep
+over a stop its mask lets in, since a queued default stop arms no latch and
+wakes nobody. So `job_stop_cb` asks again *after* the post. The look and the
+post both hold the queue's lock, hence a look that found nothing was made with a
+mask the second answer sees. When that answer is "stop", the fan takes the note
+back (`notes_discard_name`) and applies the stop itself. Two cases it tells
+apart: a thread at its tail may have taken the note first, and then the stop is
+that thread's and the fan applies none; and a full queue may have refused the
+post, and then the second answer alone decides. One stop stands for every
+suspend note that was queued, as a second Ctrl-Z does nothing to a stopped job.
+The fan is the same for `tty:ttin`, and takes back only the note it was called with.
+[[spec-pty-stop-post]] is the model.
+
+**A disposition that changes asks the same question** (`proc_job_stop_queued`,
+called by `notes_disposition_reread`). A suspend posted to a handler lies in the
+queue; when the handler goes, it is a default stop that nobody was told of. If a
+thread lets the family in, the change takes the queued notes and stops the Proc
+by `proc_job_stop_self`'s rules: not for an orphaned group, and not after a cont.
+It asks for each stop note of the table by its name (`notes_stop_name`), takes all that
+it may, and hands them to the self-stop as one set.
+
+**Two stop notes are one stop** ([[spec-pty-stop-pair]]). Whoever lets them out (the tail,
+the start of a wait, this change) hands over all that it took, as a set of
+`notes_stop_bit`. `proc_job_stop_self_locked` applies one stop, by the first of them, in
+the table's order, that no continue has overtaken. So an old note does not hide a fresh
+one, and of two fresh ones the stop is the suspend's whichever was queued first; the wait
+word tells the parent which (`notes_stop_signal`).
+
+Three others ask it too ([[sub-kernel-notes]]): a wait for notes that takes a fatal note,
+for which a peer may have left a stop, a read of a notes fd that takes one, and a wait that
+puts a stop back.
+
+**A thread that lets a fatal note in as well does not count here**
+(`notes_lets_a_fatal_in`). It has left the stop for that note, and it dies or looks
+again when its mask changes. The question goes thread by thread, since a peer may
+sleep with the stop alone let in, and then the stop is applied whatever the other
+lets in. Nothing is decided for a thread that is not the caller: the change of a
+disposition ends no peer, whether it sleeps, runs or is stopped. The fan does not ask
+for a fatal note (DEBUG-FS-DESIGN 5g). A thread that has exited, or that an exec has
+doomed, stays on the list until its last switch-out and looks at no note again, so
+neither the fan nor this question reads its mask. `proc_job_stop_one_locked` refuses a
+Proc whose death is committed, as it refuses one whose group is exiting.
+[[spec-pty-stop-left]] is the model.
+
 A handler registered concurrently with the decision orders before or after it,
 indistinguishable from the signal arriving a moment earlier — the ordinary
 POSIX signal race, and the reason the reads here are lock-free.
@@ -116,6 +166,28 @@ stopped, since a pure note fan needs no kick.
 
 The periodic tick is the floor if the kick is missed, which is the same
 delivery argument the group-termination path rests on.
+
+### A read from the background
+
+The second thing that stops a job (2026-12-25, PTY-DESIGN 4.2, [[dec-2026-12-25-background-read]]). `dev9p_read`
+([[sub-kernel-ninep-dev9p]]) asks the terminal registry who is in front, and a reader that is not calls
+`proc_job_read_behind`. The fan is the suspend's, `job_stop_fan_locked`, which takes the note's name; the member's gate,
+the orphan rule and the one reschedule are the same code. Whether the reader is behind at all is asked again first
+(`pts_reader_of`, table lock then `g_pts_lock`): `fg` moves the terminal and then continues, and its continue does nothing
+to a job that is not stopped yet, so a stop on the old answer would stand with nobody to end it
+(`tty_read.fg_beats_the_stop`). What is the reader's alone comes next, in the same hold of the process-table lock: an ignored note, the reading thread's own mask, or an orphaned group end the read with EIO, and
+no note goes out. After the fan:
+
+- the default stop: the reader parks here and not at its tail, for its read is not over, and returns 0;
+- a handler: EINTR, marked so that a call that may start again does;
+- a Proc that reads its own notes: the note, and EIO. Nothing else would end a loop that reads again.
+
+**A continue wakes every sleeper**, where it used to wake only the parked. The stop's wake reaches a reader that sleeps on
+the terminal; one that is back in its sleep before it looked is not in its park when the continue comes, and would sleep on
+as if in front. The resume sets `Thread.job_continued` on each thread, then lifts the stop, then walks, and that wait ends at
+the mark. In that order, since a reader that is about to send looks at the stop and then at the mark and has to see one of
+them (`tty_read.resume_marks_first`). To any
+other sleeper the wake is a hint: it looks and sleeps again.
 
 ### The wake that must not complete
 
@@ -141,7 +213,8 @@ is woken by a resume or by death alone.
 ### The report latches
 
 A parent waiting with the untraced or continued options learns about a stop or
-a resume without reaping. Two booleans on the Proc, set under the process-table
+a resume without reaping. Two fields on the Proc: `stop_report`, the signal the stop is reported by (20 for a
+suspend, 21 for a read from the background, 0 for none), and the boolean `cont_report_pending`. Both are set under the process-table
 lock, consumed by the wait scan under that same lock — so the register-then-
 observe argument is the zombie wake's, unchanged.
 
@@ -187,9 +260,10 @@ the ignore bug the `#15` work names explicitly.
 So the self-stop replaces the gate with two premises of its own, both read under
 the process-table lock so a continue cannot land between the check and the stop:
 
-- **Freshness** (`susp_stop_armed`, the `#240` guard): a continue that overtook
-  this suspend cleared the flag, so a stale `NDFLT` arriving after the job was
-  already resumed stops nothing. This is the self-path analog of the report
+- **Freshness** (`susp_stop_armed`, the `#240` guard): a bit for each stop note, set by
+  its post. A continue that overtook this stop cleared them all, so a stale `NDFLT`
+  arriving after the job was already resumed stops nothing, and neither does a post of
+  the other note since then: that sets its own bit alone. This is the self-path analog of the report
   latches' mutual supersession — a disposition decided at *post* time, applied
   at *noted* time, and the world may have moved in between.
 - **Not orphaned** (`pgrp_orphaned_locked`): the same POSIX stop-suppression the
@@ -408,6 +482,10 @@ timed-wait fix is later, from the terminal arc's own shakedown.
 
 ## Tests
 
+`tty_read.*` (kernel/test/test_tty_read.c) drives the stop from the read: the whole group stops and is reported as 21, a
+continue in the background stops it again, one in front lets the read go on, and a continue reaches a reader that never
+parked. The group of 21 in the wait word is `proc.wait_pid_for_report_not_reap`'s.
+
 `proc.job_stop_owner_algebra` is the composition — the two flags and the four
 combinations of stop and resume. `proc.job_stop_park_report_cont_live` and
 `proc.wait_pid_for_report_not_reap` / `proc.wait_pid_syscall_untraced_flag`
@@ -425,6 +503,26 @@ makes it a test of the rule rather than of the fan. Its death leg orphans two
 more groups with the same anchor's death: in one the stopped member lives and
 its running peer is hupped, in the other the stopped member is dying and its
 running peer is not.
+
+`notes.susp_crosses_a_masked_wait` runs a function before the fan's post and in
+the window between the post and the second answer (`proc_test_set_job_stop_window`),
+where it opens a mask, takes the note as a tail would, or makes the start of a
+real wait. Its legs: a mask that stays, one that opens, a tail that was first, two
+keys and one stop, a full queue, a handler, an orphaned group, a wait's own look
+ahead of the post, a handler that goes between the answers, and a second thread
+that lets the family in where the first holds it.
+`notewait.poll_a_stop_that_crossed_the_mask` does it to a thread that really
+sleeps, in a poll and in a suspend: it parks for the stop, waits on after the
+continue, and is ended by a caught note. `notes.a_disposition_lets_a_stop_out` and
+`notewait.a_stop_let_out_reaches_a_sleeper` are the change of the disposition, on
+its decision and on a sleeper; the first has the legs of two threads, where one lets the
+fatal note in and the other does not, and of a thread that has exited.
+`notewait.who_bares_a_stop_looks_for_it` is the wait for notes.
+`tty_read.from_behind_asks_again` and `notes.a_queued_stop_has_its_own_name` are the
+second answer and the queued stop for `tty:ttin`. `tools/interactive/pty-susp-wait.exp` is the guest's leg: a
+key held behind a mask stops the program as soon as a wait's own mask lets it in,
+for a native program with no note table (`susp-mask-child wait`) and for a Pouch
+one (`pouch-hello-susp ppoll`), and the wait still ends at its deadline after `fg`.
 
 `proc.dying_takes_no_stop` pairs a dying Proc with a live one, one variable
 apart: the live one takes the job stop (with its report) and the debug stop

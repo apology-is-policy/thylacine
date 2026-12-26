@@ -433,6 +433,30 @@ mod tests {
         assert!(d.body.contains("cargo build"));
     }
 
+    /// A tile's pixels leave room for the card that asks whether the tile may be closed, reckoned
+    /// from `fund::CARD`: at every scale, with the longest command there is.
+    #[test]
+    fn what_asks_about_a_tile_is_no_larger_than_the_room_kept_for_it() {
+        let longest = [
+            crate::rail::sanitise_cmd(&"w".repeat(500)),
+            crate::rail::sanitise_cmd(&"wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww ".repeat(20)),
+            crate::rail::sanitise_cmd(&"wwwwwwwwwwwwwwwwwwww ".repeat(20)),
+            crate::rail::sanitise_cmd(&"w ".repeat(500)),
+        ];
+        for pct in [100, 125, 150, 175, 200] {
+            let s = sheet_for(&Bundle::builtin(Profile::Instrument), pct, crate::layout::TEST_DISPLAY_W);
+            let mut gs = crate::raster::GlyphSource::new_vendored(512);
+            let (cw, ch) = (s.ipx(libhalcyon::fund::CARD.0) as u32, s.ipx(libhalcyon::fund::CARD.1) as u32);
+            let mut tallest = 0;
+            for d in longest.iter().map(|cmd| Dialog::close_running("transcript", cmd)).chain([Dialog::reset()]) {
+                let (w, h) = dialog_size(&d, &s, 3840, 2160, &mut gs);
+                assert!(w <= cw && h <= ch, "{} at {pct}: {w}x{h} of {cw}x{ch}", d.kind);
+                tallest = tallest.max(h);
+            }
+            assert!(tallest > ch * 3 / 4, "{pct}: {tallest} of {ch}: far more is kept than it takes");
+        }
+    }
+
     #[test]
     fn dialog_key_maps_the_moves_and_the_activation() {
         assert_eq!(dialog_key(0, 0x0d, false), DialogKey::Activate);

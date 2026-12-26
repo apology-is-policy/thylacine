@@ -91,6 +91,8 @@ struct Spoor { int refs; };
 struct Burrow { int refs; };
 static struct Spoor g_spoor;
 static struct Burrow g_buffer, g_ring_mem;
+struct retain_hold { int refs; };       // what the registered buffer costs its owner
+static struct retain_hold g_hold;
 static void spoor_ref(struct Spoor *s) { __atomic_fetch_add(&s->refs, 1, __ATOMIC_RELAXED); }
 static void spoor_clunk(struct Spoor *s) {
     unlocked("a clunk");
@@ -100,9 +102,11 @@ static void burrow_unref(struct Burrow *b) {
     unlocked("a Burrow's reference dropped");
     __atomic_fetch_sub(&b->refs, 1, __ATOMIC_RELAXED);
 }
-static void loom_drop_pin_settling(struct Loom *l, struct Burrow *b) {
+static void loom_drop_pin_settling(struct Loom *l, struct Burrow *b, struct retain_hold *hold) {
     (void)l;
     burrow_unref(b);
+    if (hold != (b == &g_buffer ? &g_hold : NULL)) die("a Burrow's reference dropped without its claim");
+    if (hold) __atomic_fetch_sub(&hold->refs, 1, __ATOMIC_RELAXED);
 }
 
 // ---- threads, sleep and wakeup
@@ -265,6 +269,7 @@ struct loom_async_op {
     p9_session_build_fn build;
     struct Spoor *pinned, *pinned2;
     struct Burrow *pinned_buf;
+    struct retain_hold *buf_hold;
     u64 user_data;
     u32 shots, shot_limit;
     bool multishot, rearm, terminal, closes_owed;
@@ -599,7 +604,9 @@ static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe, struct l
     }
     if (id % 5 == 0) {
         op->pinned_buf = &g_buffer;
+        op->buf_hold = &g_hold;
         __atomic_fetch_add(&g_buffer.refs, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_hold.refs, 1, __ATOMIC_RELAXED);
     }
     op->user_data = id;
     op->chain = chain;
@@ -842,8 +849,8 @@ static void check_ring(void) {
         if (R.more[i] >= R.limit[i]) die("op %u: %u shots before its last, limit %u", i, R.more[i], R.limit[i]);
     }
     if (header()->overflow) die("the CQ was overfilled");
-    if (g_spoor.refs || g_buffer.refs || g_ring_mem.refs)
-        die("references left: file %d, buffer %d, ring %d", g_spoor.refs, g_buffer.refs, g_ring_mem.refs);
+    if (g_spoor.refs || g_buffer.refs || g_hold.refs || g_ring_mem.refs)
+        die("references left: file %d, buffer %d, claim %d, ring %d", g_spoor.refs, g_buffer.refs, g_hold.refs, g_ring_mem.refs);
     free(R.mem);
     n_rings++;
     n_ops += R.want;

@@ -27,6 +27,7 @@
 #ifndef THYLACINE_WEFT_H
 #define THYLACINE_WEFT_H
 
+#include <thylacine/retain.h>
 #include <thylacine/types.h>
 
 struct weft_ring_view;
@@ -401,6 +402,8 @@ static inline bool weft_kind_refills(int kind) {
 struct weft_binding {
     struct Burrow *burrow;     // the ring / weave / buffer, or the zero Burrow a reaper
                                // refill put in its place; the binding's pin is held HERE
+    struct retain_hold *hold;  // the mapper's claim for that pin; NULL for a device window,
+                               // and for the zero Burrow, which keeps no page once unmapped
     u64            guest_va;   // where it is mapped in the guest (idempotent-MAP return)
     u32            ring_size;  // mapped byte length (== burrow size; diagnostics)
     u32            kind;       // enum weft_bind_kind (claim-time, immutable)
@@ -446,7 +449,8 @@ struct weft_binding {
 // pin (burrow_ref) and returns a fresh kernel-scoped share_id (monotonic; never
 // 0). Returns 0 on NULL inputs or a full registry (the caller then fails the
 // flow's setup; the byte-copy path still works). The pin is the caller's-burrow
-// liveness across the claim window.
+// liveness across the claim window. While the share waits the owner's account pays for
+// what the pin keeps (retain.h); 0 too when there is no memory to record that.
 u64 weft_share_register(struct Proc *owner, struct Burrow *v);
 
 // Claim a registered share by its id and the Proc that registered it
@@ -458,14 +462,19 @@ u64 weft_share_register(struct Proc *owner, struct Burrow *v);
 // already-claimed id), or if another Proc registered it: that share stays, for
 // its own claim. owner_stripes is always the kernel's own stamp on a connection,
 // never a caller's word. There is no claim by the id alone.
-struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes);
+//
+// The sharer pays until the caller has a claim of its own: *sharer is the sharer's, named,
+// for the caller to settle then. NULL settles it here, for a caller that lets the Burrow go.
+struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes,
+                                     struct retain_claim *sharer);
 
 // SYS_WEFT_MAP's claim: the share that a session's server named in its Rweft.
 // server_stripes is the session's stamp (p9_client.server_stripes), and 0, a
 // server the kernel does not know, claims nothing. The share is the server's own,
 // or the seat service's when the server is the seat's compositor
 // (proc_seat_relayed_stripes). Takes the process-table lock: hold none above it.
-struct Burrow *weft_share_claim_offered(u64 share_id, u64 server_stripes);
+struct Burrow *weft_share_claim_offered(u64 share_id, u64 server_stripes,
+                                        struct retain_claim *sharer);
 
 // GC every UN-claimed share owned by `owner` (drops each registration pin). The
 // share_outlives_flow backstop: a netd that registered a ring but died before
@@ -645,6 +654,12 @@ int  weft_reap_sweep_for_test(u64 now_ns);
 // Runs `fn` between a sweep's find and its unmap (NULL clears it), where an
 // exec's address-space swap can land.
 void weft_reap_test_set_window_hook(void (*fn)(void));
+
+// The runner's, after a test: drops the shares and the reaper's test bindings that the test
+// left, and answers how many. A full share table refuses every later one.
+u32  weft_test_release(void);
+// The window hook the same way. Nobody but the runner's own thread runs it.
+bool weft_test_release_hook(void);
 #endif
 
 // Boot init + the reaper kthread main (spawned as a kproc thread).

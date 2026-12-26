@@ -84,13 +84,22 @@ impl Holdoff {
     }
 }
 
+/// What a read of one byte found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Byte {
+    Is(u8),
+    End,
+    /// There was one, and somebody else has it: the terminal was another job's in between.
+    Gone,
+}
+
 /// The terminal side of the intake: a readiness wait and a one-byte read.
 /// `kaua::source` implements it over fd 0; the tests script it.
 pub trait Fd0 {
     type Error;
     fn ready(&mut self, wait: Wait) -> Result<Readiness, Self::Error>;
-    /// Exactly one byte, or `None` at end of file.
-    fn read_byte(&mut self) -> Result<Option<u8>, Self::Error>;
+    /// At most one byte. It does not wait for another one when the byte is `Gone`.
+    fn read_byte(&mut self) -> Result<Byte, Self::Error>;
 }
 
 impl<T: Fd0 + ?Sized> Fd0 for &mut T {
@@ -98,7 +107,7 @@ impl<T: Fd0 + ?Sized> Fd0 for &mut T {
     fn ready(&mut self, wait: Wait) -> Result<Readiness, T::Error> {
         (**self).ready(wait)
     }
-    fn read_byte(&mut self) -> Result<Option<u8>, T::Error> {
+    fn read_byte(&mut self) -> Result<Byte, T::Error> {
         (**self).read_byte()
     }
 }
@@ -159,19 +168,20 @@ impl Intake {
                 return Ok(self.flush());
             }
             match fd.read_byte()? {
-                None => {
+                Byte::End => {
                     self.eof = true;
                     return Ok(self.flush());
                 }
-                Some(b) => {
+                Byte::Is(b) => {
                     if let Some(e) = self.feed(b) {
                         return Ok(Some(e));
                     }
-                    quiet += 1;
-                    if quiet >= QUIET_BYTES_MAX {
-                        return Ok(None);
-                    }
                 }
+                Byte::Gone => {}
+            }
+            quiet += 1;
+            if quiet >= QUIET_BYTES_MAX {
+                return Ok(None);
             }
         }
     }
@@ -287,9 +297,9 @@ mod tests {
                 }),
             }
         }
-        fn read_byte(&mut self) -> Result<Option<u8>, ()> {
+        fn read_byte(&mut self) -> Result<Byte, ()> {
             self.reads += 1;
-            Ok(self.script.pop_front().flatten())
+            Ok(self.script.pop_front().flatten().map_or(Byte::End, Byte::Is))
         }
     }
 
@@ -346,8 +356,8 @@ mod tests {
                     ..Readiness::default()
                 })
             }
-            fn read_byte(&mut self) -> Result<Option<u8>, ()> {
-                Ok(Some(0x1b))
+            fn read_byte(&mut self) -> Result<Byte, ()> {
+                Ok(Byte::Is(0x1b))
             }
         }
         let mut fd = Resized(Vec::new());
@@ -475,13 +485,45 @@ mod tests {
                     size: None,
                 })
             }
-            fn read_byte(&mut self) -> Result<Option<u8>, ()> {
-                Ok(None)
+            fn read_byte(&mut self) -> Result<Byte, ()> {
+                Ok(Byte::End)
             }
         }
         let mut i = Intake::new(Vec::new());
         assert_eq!(i.next(&mut Closed, Wait::Caller), Ok(None));
         assert!(i.is_eof());
+    }
+
+    #[test]
+    fn a_byte_that_another_job_took_is_waited_for_again_and_ends_nothing() {
+        // The shell takes the first key; then a size; then a key of our own.
+        struct Shared(Vec<Wait>, u32);
+        impl Fd0 for Shared {
+            type Error = ();
+            fn ready(&mut self, wait: Wait) -> Result<Readiness, ()> {
+                self.0.push(wait);
+                Ok(Readiness {
+                    readable: true,
+                    size: (self.0.len() == 2).then_some((90, 20)),
+                    ..Readiness::default()
+                })
+            }
+            fn read_byte(&mut self) -> Result<Byte, ()> {
+                self.1 += 1;
+                Ok(if self.1 == 2 { Byte::Is(b'q') } else { Byte::Gone })
+            }
+        }
+        let mut fd = Shared(Vec::new(), 0);
+        let mut i = Intake::new(Vec::new());
+        assert_eq!(i.next(&mut fd, Wait::Caller), Ok(Some(Event::Resize(90, 20))));
+        assert!(!i.is_eof());
+        assert_eq!(i.next(&mut fd, Wait::Caller), Ok(key('q')));
+        assert_eq!(fd.0, [Wait::Caller; 3]);
+        // A terminal that always has a byte and never gives one does not hold the app.
+        fd.1 = 2;
+        assert_eq!(i.next(&mut fd, Wait::Caller), Ok(None));
+        assert_eq!(fd.1 as usize, 2 + QUIET_BYTES_MAX);
+        assert!(!i.is_eof());
     }
 
     #[test]

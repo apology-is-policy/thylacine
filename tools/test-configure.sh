@@ -81,9 +81,11 @@ assert_ngrep "$out3n" "enables DEV_ACCOUNTS" "3 constraint: silent when BOOT_PRO
 # FIRST_START is asked only where it can be y; elsewhere it is pinned and the reason is said.
 assert_grep "$out3n" "y needs DEV_ACCOUNTS=n, BOOT_PROBES=n and TESTS=n" "3 constraint: FIRST_START pinned n beside accounts"
 assert_eq "$(cfg_val "$TMP/c3n.config" FIRST_START)" n "3 constraint: FIRST_START written n"
-{ echo 4; nblank "$(bc_index_of DEV_ACCOUNTS)"; echo n; echo y; } | run --name c3f >/dev/null 2>&1
+out3f="$({ echo 4; nblank "$(bc_index_of DEV_ACCOUNTS)"; echo n; echo y; } | run --name c3f 2>&1)"
 assert_eq "$(cfg_val "$TMP/c3f.config" FIRST_START)" y "3 constraint: FIRST_START=y honored without accounts"
 assert_eq "$(cfg_val "$TMP/c3f.config" TEST_LEVERS)" n "3 constraint: TEST_LEVERS pinned n behind it"
+assert_grep "$out3f" "SANITIZE = none  \(pinned: FIRST_START=y goes without it\)" "3 constraint: SANITIZE pinned none behind it"
+assert_ngrep "$out3n" "SANITIZE = none  \(pinned" "3 constraint: SANITIZE asked where FIRST_START is n"
 
 # The menu's fifth base is an image for people, which has no owner.
 { echo 5; nblank 80; } | run --name c5 >/dev/null 2>&1

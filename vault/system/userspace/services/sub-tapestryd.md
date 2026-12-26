@@ -3,7 +3,7 @@ id: sub-tapestryd
 type: sub
 title: "tapestryd — the compositor: the weave lifecycle, the present engine, and the retire ordering"
 parent: moc-userspace
-code: [usr/ports/mesa/test/memory-spent.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
+code: [usr/ports/mesa/test/memory-spent.c, usr/ports/mesa/test/ring-index.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, usr/kaua-term-probe/src/fund.rs, usr/warp-prove/src/fund.rs, tools/warp/warp-fund.exp, tools/host-tests/warp-client.c, tools/test-warp-client.py, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
 audit: hard
 guarded-by: [inv-i40, inv-i5, inv-i34, inv-i1, inv-i45, inv-i9]
 validated-by: [spec-tapestry-storage, spec-tapestry-present, prose, gate-smp]
@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -158,6 +158,44 @@ A present on a fid of a dormant or retired pixel generation answers `ESTALE`
 kernel reads a server's `EBADF` as `EIO`. `kaua-term-probe`'s storage checks read
 the value. The other `EBADF` answers, a fid that names nothing here, stay and
 read `EIO`.
+
+## Who pays for a surface's pixels (December 24)
+
+`alloc_weave` takes a `Funding`: the client's connection and the voucher it named with the word
+`fund=` on `create`, `resize` or `storage resume` (TAPESTRY.md 18.3a). It allocates by
+`t_allocate_funded`, so the client's account is charged until the pixels are freed; the handle and the
+mapping stay a claim on tapestryd's own account. A line that names nobody is `E_INVAL`
+(`Funding::named`, operator 2026-12-25), said in the log and judged last, so that it changes nothing and
+hides no other refusal; a `resize` that has nothing allocated needs no word. `t_dma_create_weave` is left for
+tapestryd's own screens. A voucher that does not pay is refused, `E_INVAL` for a number that is none of this
+connection's and `E_NOMEM` otherwise, and tapestryd never pays in its place. The word is syntax and
+gives no authority: every gate of `create` is asked as before, and the kernel looks the
+number up on that one connection.
+
+A funded resume of a pane whose size is not the one its client last acknowledged allocates nothing:
+`Storage::resume_at_another_size` ends the offer, `reconcile` makes none while `awaits_size` stands,
+and the client's acknowledgement of the new size (`resize_ack`'s hidden arm) clears it and offers
+again. So does the pane's return to the size the surface has (`reconcile`'s `sized`): a client takes a size it
+has already for a redraw request and acknowledges nothing. One offer for each size the two agree on; hiding the pane ends the wait too. In
+[[spec-tapestry-storage]] this is an offer that lapses and a new one, which the model has.
+
+Witnesses: the host tests `a_resume_at_another_size_is_offered_again_after_the_new_one` and
+`hiding_ends_the_wait_for_a_size`, `a_pane_that_comes_back_to_the_size_the_client_has_is_offered_again`, nine planted faults, each red; in the guest `tapestry-storage`, whose storage probe and
+`sdl-probe` read their own account beside each step. A resume whose voucher is too small is `E_NOMEM`, ends its
+offer as any resume that got no pixels, and the next reveal has another (`fund::short_resume`).
+
+**A GPU buffer's guest memory** (`wbo_create`) and a guest ring's (`wring_mint`) take the word too, at the end of
+their lines (GPU-DESIGN 4.1), and `Funding::gpu_buffer` allocates for both. One voucher may pay for many
+buffers, so a refusal for the voucher is told apart: `E_NOMEM` when it has less left than the buffer
+takes, and `E_IO` for whatever else the kernel refuses a buffer, as before (`E_NOMEM` for a ring). The
+device having no room for the resource is `E_NOMEM` as well, as it was (`mint_errno`). A refusal for the voucher is counted and named once per context as the others are
+(`WDIAG_VOUCHER`), and uses up the buffer's record. A create that the device refuses after the allocation
+has spent the voucher; the pages go back to the client's account and not to the voucher. A `host3d` ring
+with the word is `E_INVAL`. Mesa's client keeps one voucher for its context (patch 0026).
+
+Witnesses: `warp-prove fund` reads its own account round every step on the GL host
+(`tools/warp-host.sh fund`; not run yet), and `tools/test-warp-client.py` compiles Mesa's client from the patch
+series against a server, an account and the kernel's own rounding, on every build, with ten mutants.
 
 ## Ordered ownership journal
 
@@ -946,17 +984,25 @@ The weave lifecycle, which is the spec's state machine as built
 
 | spec | code | what happens |
 |---|---|---|
-| `WeaveFirst` | `create W H` → `alloc_weave` | `t_dma_create_weave` (the kernel-minted share-admissible subtype) + map + **zero** + `RESOURCE_CREATE_2D` + whole-weave `ATTACH_BACKING` |
+| `WeaveFirst` | `create W H` → `alloc_weave` | `t_dma_create_weave`, or `t_allocate_funded` with a voucher (the kernel-minted share-admissible subtype) + map + **zero** + `RESOURCE_CREATE_2D` + whole-weave `ATTACH_BACKING` |
 | `Reweave` | `resize W H <serial>` → `resize_ack` | mint the new generation, displace the old |
 | `Map` | kernel-side | the client's `SYS_WEFT_MAP` claims the share **consume-once**; tapestryd never observes it |
 | `Submit`/`Complete` | `present` | validate → `TRANSFER_TO_HOST_2D` → `RESOURCE_FLUSH` → `Rwrite`, all inside one dispatch |
 | `RetireDisplaced` | `present`'s tail | the first post-fence present drops the displaced generation |
 | `Destroy`/`ServerRelease` | `retire` / `release_gen` | the five-step teardown below |
 
-`armed` becomes real **lazily**, at the first `Tweft` (`weft_ensure` —
-the netd precedent): the share registers once and the stored id echoes
-thereafter. The spec's Map guard is indifferent to *when* registration
-happens; it cares only that retire disarms it.
+`armed` becomes real **lazily**, at a `Tweft` (`weft_ensure`), and anew at
+every one (`share_anew`, 2026-12-25): the last share is disarmed and another
+made. The kernel takes a share before it asks whether the program has room
+for the mapping, and does not tell this server of a refusal, so an id given
+out twice was good for nothing the second time, and a tile whose new pixels
+did not fit beside the old stayed blank until it was hidden and shown
+(S29-469). A program can so map its own pixels more than once; each mapping
+counts against its own bound. The same goes for a GPU buffer and for a
+command ring, and the broker does it by itself for the host's memory. netd's
+flow rings and nocturned's audio rings keep their one share, because one
+mapping alone may drive them. The spec's Map guard is indifferent to *when*
+registration happens; it cares only that retire disarms the last share.
 
 The weave is **zeroed at allocation** — a DMA chunk must never leak a
 prior occupant's bytes into a client mapping. It is triple-buffered: one
@@ -1108,7 +1154,7 @@ The CS ring proper lives past `WARP_RING_HDR` (`0x40`). A ring is capped
 at `WARP_RING_MAX` (1 MiB) and refused if zero, unaligned, over-max, at a
 `ring_idx >= 64`, or duplicating a live index (`wring_mint`). Mint zeroes
 `head/tail/seq` and parks `idle=1`. The Tweft share is lazy — minted at
-the first `Tweft` (the `weft_ensure` precedent) and disarmed at teardown
+each `Tweft` (`share_anew`) and disarmed at teardown
 BEFORE any backing free, so a client's live mapping survives via the #847
 dual count (`wring_teardown`). Rings issue no device fences at V-3a (no
 submit lands, the device never DMAs a ring blob), so no wedge posture
@@ -1408,6 +1454,15 @@ install `WarpRing { dma_fd: -1, host3d: Some(hr), .. }`. A venus-ctx or engine
 failure fails the mint CLEAN (the engine unwinds its own partial state; a venus
 ctx created-then-mint-fails is cleaned at `wctx_finish`).
 
+The client numbers its rings, its memory and its images, and the answer to a mint
+tells it whether the number is free again. `E_NOMEM`, `E_AGAIN` and `E_STALE` say that
+nothing stands there, which holds because `wring_mint`, `wmem_mint` and `wimg_mint` look
+for a duplicate before the budget. `E_INVAL` is the duplicate, and the number stays taken.
+After any other failure Mesa writes `destroy` to the slot's `ctl`, and a full write or
+`E_NOENT` frees the number (`slot_mint` and `slot_reclaim` in its `warp_client.c`;
+`usr/ports/mesa/test/ring-index.py` asks all three over a made-up server). A ring that
+the client cannot map is destroyed the same way.
+
 **Teardown routes to the engine.** `WarpRing` gains `host3d: Option<HostObject>`;
 `wring_teardown` moves the non-`Copy` token into `retire_host3d_ring` and `return`s
 BEFORE the guest-blob `res_unref` / `dma_fd` path, so a host3d ring's resource is
@@ -1564,7 +1619,7 @@ consent, and a heap row of 1024 BO slots allocated at mint.
 
 `WarpBo`: a kernel-minted GPU-BO DMA chunk attached as the backing of a
 device-global 3D resource and shared to the client by `Tweft`. The
-share is minted lazily and **disarmed at retire before any backing is
+share is minted at each `Tweft` and **disarmed at retire before any backing is
 freed** — the same ordering as the weave.
 
 Two counters deserve care. `fence_signaled` is a **dense per-context
@@ -1748,7 +1803,8 @@ build, which compiles the feature out ([[sub-substrate-build]]).
 
 Any `gpu` submit failure latches `dead` — fail fast, never the
 zeroed-response cascade (below). Present errors surface as `EIO`;
-resize-ack "not now" verdicts as `EAGAIN` (stale serial, or a prior
+resize-ack "not now" verdicts as `EAGAIN` (stale serial, also when no offer
+stands any more, or a prior
 reweave still draining), which the client answers by draining events or
 presenting a frame and re-acking.
 
@@ -1956,8 +2012,8 @@ arms nothing in the broker: tapestryd ends just before READY for as long as the 
 offers the Venus capset, so warden restarts the pair, and the restarted Lictor offers none
 (`tools/warp/warp-pair-restart.exp`). `thylacine.test-episode-death`
 arms nothing in the broker either: at the first reading of the boot's first seat
-generation as exclusive, tapestryd waits 1.5 s and ends its whole process. It says
-nothing, before or as it dies: an episode freezes the console for every process but
+generation as exclusive, tapestryd waits 1.5 s and panics. It says
+nothing, before or as it dies (`last_words::withhold`, called first thing in `rs_main`): an episode freezes the console for every process but
 the attached one, so a line would hold the dying compositor until the episode ended
 (`tools/interactive/ls-graphical-sak-client-death.exp`). The battery and its expect
 scenario (`usr/tapestry-battery/src`, `tools/interactive/ls-gfx-panes.exp`)
@@ -2949,8 +3005,10 @@ the compositor's is authoritative at the instant the chord fires.
 the close arm is the only caller that reads the answer. With no rail -- the
 legacy profile, or a seat whose rail is not up -- or onto a rail whose event
 queue was too full to take it (which retires the rail), the compositor closes
-the pane itself, exactly as it did before I-7b, so the chord can never degrade
-into a no-op. The picker (1) and help (2) chords have no such fallback BY
+the pane itself, exactly as it did before I-7b. Not so in a declared session under
+Instrument for 5 seconds after its rail went (`rail_went`, `chords::closes_unasked`; S29-519, bounded by S29-545): the owner may be making another,
+nobody can say whether the tile runs a program, and the chord is refused
+with `chord close refused: pane <id> and no rail to ask on`. A session that never had a rail, or does not bring it back, loses nothing but the question. The picker (1) and help (2) chords have no such fallback BY
 DESIGN: both live only in the environment, so a false there is said and
 dropped, unchanged.
 
@@ -3876,6 +3934,14 @@ to do:
    `menu_reassert` and now writes only between a save and its restore),
    TRANSFER `r`, and RESTORE `save`.
 
+An upload with more than `pane::save_rows` to touch, 128 up to 2730 pixels of width and 72 at 3840, goes in bands from the top down
+(`pane::overlay_bands`): each band has a plan of its own and takes
+the three steps by itself, and one flush of `r` follows the last. That shows
+what `r` would as a whole because the plan is exact for ANY rectangle (below);
+`an_upload_in_bands_shows_what_it_would_whole` is the witness, and
+`the_bands_of_an_upload_are_all_of_it_and_fit_the_scratch` holds the bands to
+the scratch at every width.
+
 So an effect is never applied twice -- by construction, not by excluding
 writes -- programs behind a menu or a dialog keep drawing, and a dismiss has
 nothing to heal. **`menu_unplaced(m)`** is the one step all three dismiss sites
@@ -3914,11 +3980,15 @@ where it will stand rather than leaving a hole (halcyond places, THEN paints).
 allocator, `ThylaAlloc`, was a fixed 4 MiB heap and a dialog's full-display
 save at 2560x1664 is 17 MiB, so a `Vec` save would have failed silently for
 exactly the class that needs it. Since B-1c the heap grows
-([[sub-thyla-heap]]), and the region stays. `fx_save` is a LAZY region (`t_burrow_attach_lazy`,
-demand-zero) sized to the display, attached at the first save, re-attached
-when the display outgrows it; only what a save touches is ever committed. If
-the attach fails, the upload lays nothing on (nothing it wrote could be taken
-off) and says so once.
+([[sub-thyla-heap]]), and the region stays. `fx_save` is as large as one band's
+save can be, the display's width by `save_rows` and twice the widest blur
+(`pane::save_scratch_bytes`), and never more than 2 MiB up to 7000 pixels of width: the attach is one run of memory, and a larger
+one may not be had while much is free (`the_scratch_is_one_block_at_any_width`). It is attached at the first card, again for a wider display, and whole at
+once (`t_burrow_attach`): a card there is no memory for is refused, and no save
+meets a fault that finds none, which would end the compositor. Until
+2026-12-25 it was a lazy region of the display's size that kept whatever one
+dialog had touched, up to 31.6 MiB (S29-513). If the attach fails, the upload
+lays nothing on (nothing it wrote could be taken off) and says so once.
 
 **The GPU composed path.** The overlay is laid over BUFFER pixels, and there
 the buffer does not hold what the GPU composed. Three rules close it, all
@@ -4021,7 +4091,7 @@ had never taken effect for the same reason.
 - The six bump sites and every release site go through them: the closures in
   `warp_probe_res_kind` / `wbo_create` and the static `wring_teardown` /
   `wbo_retire` / `warp_probe_undo_guest` take `&mut VaWindow`.
-- The effect save scratch is kernel-placed (a lazy attach in the burrow window),
+- The effect save scratch is kernel-placed (an attach in the burrow window),
   so it uses `detach_or_say` and never touches the window; so does the hostmem
   ring detach in `gpu.rs`.
 - The test-mode drag-end gauge reports `va.live()` / `va.peak()`.

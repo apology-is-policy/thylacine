@@ -431,13 +431,13 @@ static u32 bk_count(struct AddrSpace *as) {
 
 // What `as` is given back when it detaches `pages` pages at `va`.
 static u32 bk_back(struct AddrSpace *as, u64 va, u32 pages) {
-    struct Burrow *dead = NULL;
+    struct vma_dead dead = { 0 };
     const u32 before = bk_count(as);
     spin_lock(&as->lock);
     const int rc = vma_detach_range_in(as, false, current_thread()->proc, va,
                                        (u64)pages * PAGE_SIZE, 0, &dead);
     spin_unlock(&as->lock);
-    burrow_free_deferred(dead);
+    vma_dead_finish(&dead);
     return rc == 0 ? before - bk_count(as) : 0xffffffffu;
 }
 

@@ -97,7 +97,6 @@ extern crate alloc;
 // + the DEK envelope + the BIP-39 codec + the recovery/passphrase wraps) lives
 // in the shared corvus-crypto lib (A-5c-b) so the host corvus-mint and corvus
 // produce byte-identical wraps. corvus supplies the RNG (ThylaRng) + the heap.
-use corvus::child::{self, VERB_CLEARANCE_ACTIVATE_CHILD};
 use corvus::founding::{self, VERB_FOUND};
 use corvus::secret::Secret;
 use corvus::store::{self, opened, Kept, Opened, Owed, Unread};
@@ -116,7 +115,7 @@ use libthyla_rs::{
     t_cap_grant, t_cap_grant_clearance, t_cap_grant_imperium, t_chroot, t_close,
     t_console_episode, t_console_open, t_explicit_bzero, t_fsync, t_getrandom, t_mlockall,
     t_open, t_poll, t_putstr, t_read, t_rename, t_set_dumpable, t_set_traceable, t_srv_accept,
-    t_srv_peer, t_srv_peer_child, t_unlink, t_walk_create, t_walk_open, t_write, TPollFd, TSrvPeerInfo,
+    t_srv_peer, t_unlink, t_walk_create, t_walk_open, t_write, TPollFd, TSrvPeerInfo,
     T_CAP_AUDIO_GRAPH, T_CAP_CHOWN, T_CAP_DAC_OVERRIDE, T_CAP_DEBUG, T_CAP_GRANT_FLAG_PROPAGATING,
     T_CAP_POST_SERVICE, T_CAP_POWER, T_CAP_HOSTOWNER, T_CAP_JIT, T_CAP_KILL, T_CAP_SET_IDENTITY, T_CONSOLE_EPISODE_ARM, T_CONSOLE_EPISODE_END, T_OPATH,
     T_OREAD, T_OWRITE, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL, T_WALK_CREATE_DMDIR,
@@ -1326,10 +1325,6 @@ struct ClearanceLevel {
     // its rfork descendants, which die with it (IMPERIUM-DESIGN.md 11.4; the
     // kernel bounds a propagating grant to CAP_GRANTABLE_IMPERIUM).
     propagating: bool,
-    // A parent may have it made out to a living direct child that cannot ask for itself
-    // (verb 22, CORVUS-DESIGN.md 5.7). Not for a level that acts on what belongs to
-    // others: the program that will use such a one asks for it.
-    to_child: bool,
 }
 
 // The redeemer may ask for SHORTER than the level's bound, never longer; an
@@ -1362,7 +1357,6 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
         auth_required: AUTH_REQ_RE_AUTH,
         time_bound_ns: 0,
         propagating: false,
-        to_child: false,
     },
     ClearanceLevel {
         name: b"supervisor",
@@ -1370,7 +1364,6 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
         auth_required: AUTH_REQ_RE_AUTH,
         time_bound_ns: 0,
         propagating: false,
-        to_child: false,
     },
     // jit (CL-7k / I-42): the authority to create a dual-mapped code region --
     // the only path by which userspace-emitted bytes become executable. This is
@@ -1388,7 +1381,6 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
         auth_required: AUTH_REQ_RE_AUTH,
         time_bound_ns: 0,
         propagating: false,
-        to_child: true,
     },
     // audio-graph (Nocturne N-3a / I-46; docs/NOCTURNE.md 6.8): the whole-sink
     // authority. Its holder may operate on the SYSTEM-owned sink beyond its own
@@ -1404,7 +1396,6 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
         auth_required: AUTH_REQ_RE_AUTH,
         time_bound_ns: 0,
         propagating: false,
-        to_child: false,
     },
     // imperium (IM-3; IMPERIUM-DESIGN.md 11.5): the power-user tier. The
     // three elevation-only caps that fs-admin + supervisor carry, service posting and
@@ -1422,18 +1413,14 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
         auth_required: AUTH_REQ_DISTINCT_SECRET,
         time_bound_ns: 4 * 3600 * 1_000_000_000,
         propagating: true,
-        to_child: false,
     },
 ];
 
 // The trusted screen refuses a frame with a right that it has no words for, so no level may have one.
-// A level that acts on other people's files or processes is asked for by the program that will use it:
-// only the JIT goes to a child (CORVUS-DESIGN.md 5.7).
 const _: () = {
     let mut i = 0;
     while i < CLEARANCE_LEVELS.len() {
         assert!(CLEARANCE_LEVELS[i].caps & !lictor::model::CAPS == 0);
-        assert!(!CLEARANCE_LEVELS[i].to_child || CLEARANCE_LEVELS[i].caps == T_CAP_JIT);
         i += 1;
     }
 };
@@ -1962,7 +1949,6 @@ const VERB_IMPERIUM_REQUEST: u8 = 19;
 // The reply is byte-identical to verb 14; the two share `emit_eligible_levels`.
 const VERB_CLEARANCE_LIST_SELF: u8 = 20;
 // Verb 21 is FOUND, the one verb of a system without an owner (docs/FIRST-START.md section 3).
-// Verb 22 is CLEARANCE_ACTIVATE_CHILD, verb 18 for a child that cannot ask (child.rs).
 
 // The system passphrase is no longer a corvus-side constant (A-5c-b): ADMIN_ELEVATE
 // verifies a supplied passphrase by unwrapping the host-baked system-wrap (the admin
@@ -3077,30 +3063,15 @@ fn parse_activate_tail(p: &[u8]) -> Option<(&[u8], u64, u64)> {
     Some((level, self_restrict, valid_until_req))
 }
 
-// Whom a clearance is made out to: the process at the other end of the connection, or a
-// living direct child of it that runs as the user the clearance was decided for.
-enum Target {
-    Caller,
-    Child { pid: u32, user: u32 },
-}
-
-fn child_refused(why: child::Refused) -> u8 {
-    match why {
-        child::Refused::NotFound => STATUS_NOT_FOUND,
-        child::Refused::Denied => STATUS_PERMISSION_DENIED,
-        child::Refused::Failed => STATUS_INTERNAL_ERROR,
-    }
-}
-
-// The POLICY half of clearance activation, shared verbatim by verbs 15, 18 and 22:
-// eligibility -> auth_required -> self_restrict -> the kernel grant. The
-// verbs differ ONLY in how they establish `user` and in `target`; everything downstream of the
+// The POLICY half of clearance activation, shared verbatim by verbs 15 and 18:
+// eligibility -> auth_required -> self_restrict -> the kernel grant. The two
+// verbs differ ONLY in how they establish `user`; everything downstream of the
 // identity is identical, so it lives here rather than in two bodies that would
 // have to be kept in step. Keeping the fork at the identity and nowhere else is
 // deliberate: a reader auditing "who may activate" reads the two short handlers,
 // not a diff of two long ones.
 unsafe fn clearance_activate_grant(handle: i64, user: &[u8], level: &[u8], self_restrict: u64,
-                                   valid_until_req: u64, target: Target, response: &mut Vec<u8>) {
+                                   valid_until_req: u64, response: &mut Vec<u8>) {
     let lvl = match level_by_name(level) {
         Some(l) => l,
         None => return stage_response(response, STATUS_NOT_FOUND, &[]),
@@ -3142,32 +3113,15 @@ unsafe fn clearance_activate_grant(handle: i64, user: &[u8], level: &[u8], self_
     if t_srv_peer(handle, &mut info) != 0 || info.alive == 0 || info.stripes == 0 {
         return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
-    let stripes = match target {
-        Target::Caller => info.stripes,
-        Target::Child { pid, user } => {
-            let mut c = TSrvPeerInfo::default();
-            let answer = t_srv_peer_child(handle, pid, &mut c);
-            let c = child::Child { pid: c.pid, stripes: c.stripes, principal: c.principal_id, alive: c.alive != 0 };
-            match child::target(lvl.to_child, user, info.stripes, pid, answer, &c) {
-                Ok(stripes) => stripes,
-                Err(why) => return stage_response(response, child_refused(why), &[]),
-            }
-        }
-    };
 
     let session_id = next_legate_session();
 
     // Register the kernel clearance grant (gated kernel-side on corvus holding
-    // CAP_GRANT_CLEARANCE). Whoever carries the stripes redeems it via t_cap_use.
-    let rc = t_cap_grant_clearance(effective_caps, stripes, valid_for_ns, session_id as u64);
+    // CAP_GRANT_CLEARANCE). The peer redeems for its own stripes via t_cap_use.
+    let rc =
+        t_cap_grant_clearance(effective_caps, info.stripes, valid_for_ns, session_id as u64);
     if rc != 0 {
-        let status = match target {
-            Target::Caller => STATUS_INTERNAL_ERROR,
-            Target::Child { pid, .. } => {
-                child_refused(child::not_granted(t_srv_peer_child(handle, pid, &mut TSrvPeerInfo::default())))
-            }
-        };
-        return stage_response(response, status, &[]);
+        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
 
     let mut out = [0u8; 12];
@@ -3210,7 +3164,7 @@ unsafe fn handle_clearance_activate(handle: i64, payload: &[u8], response: &mut 
         Some(u) => u,
         None => return stage_response(response, STATUS_BAD_AUTH, &[]),
     };
-    clearance_activate_grant(handle, &user, level, self_restrict, valid_until_req, Target::Caller, response);
+    clearance_activate_grant(handle, &user, level, self_restrict, valid_until_req, response);
 }
 
 // handle_clearance_activate_self — CLEARANCE_ACTIVATE_SELF verb (verb_id=18;
@@ -3248,29 +3202,15 @@ unsafe fn handle_clearance_activate(handle: i64, payload: &[u8], response: &mut 
 // Request:  level_len u8 + level + self_restrict u64 LE + valid_until_req u64 LE
 // OK reply: legate_session_id u32 LE + granted_caps u64 LE (identical to 15)
 unsafe fn handle_clearance_activate_self(handle: i64, payload: &[u8], response: &mut Vec<u8>) {
-    clearance_activate_stamped(handle, payload, None, response);
-}
-
-// handle_clearance_activate_child — CLEARANCE_ACTIVATE_CHILD verb (verb_id=22): verb 18, and
-// the grant is made out to a child that has no way here (CORVUS-DESIGN.md 5.7).
-unsafe fn handle_clearance_activate_child(handle: i64, payload: &[u8], response: &mut Vec<u8>) {
-    match child::parse(payload) {
-        Some((pid, rest)) => clearance_activate_stamped(handle, rest, Some(pid), response),
-        None => stage_response(response, STATUS_BAD_FORMAT, &[]),
-    }
-}
-
-// Verbs 18 and 22: the caller is who the kernel says it is, and every gate is about the caller.
-unsafe fn clearance_activate_stamped(handle: i64, payload: &[u8], child: Option<u32>, response: &mut Vec<u8>) {
     let (level, self_restrict, valid_until_req) = match parse_activate_tail(payload) {
         Some(t) => t,
         None => return stage_response(response, STATUS_BAD_FORMAT, &[]),
     };
 
-    // Identity: the kernel's stamp on THIS connection, the Proc that opened it; it
-    // cannot change under us. It is not the word of whoever wrote this request: the
-    // client's end can come into other hands, and under verb 22 that matters
-    // (CORVUS-DESIGN.md 5.7). Read LIVE -- a dead peer fails closed (C-22).
+    // Identity: the kernel's stamp on THIS connection. The connection Spoor is
+    // KObj_Srv (non-transferable), so the peer is pinned to the Proc that
+    // opened it and cannot change under us. Read LIVE -- a dead peer fails
+    // closed (C-22).
     let peer = match peer_live_info(handle) {
         Some(p) => p,
         None => return stage_response(response, STATUS_INTERNAL_ERROR, &[]),
@@ -3294,11 +3234,7 @@ unsafe fn clearance_activate_stamped(handle: i64, payload: &[u8], child: Option<
         return stage_response(response, STATUS_BAD_AUTH, &[]);
     }
 
-    let target = match child {
-        None => Target::Caller,
-        Some(pid) => Target::Child { pid, user: peer.principal_id },
-    };
-    clearance_activate_grant(handle, &urec.user, level, self_restrict, valid_until_req, target, response);
+    clearance_activate_grant(handle, &urec.user, level, self_restrict, valid_until_req, response);
 }
 
 // Parse the CLEARANCE_GRANT / CLEARANCE_REVOKE payload (identical head). On
@@ -4880,8 +4816,6 @@ unsafe fn try_dispatch_verb(conn: &mut Conn) {
                                                          &mut conn.pending_response),
             VERB_CLEARANCE_ACTIVATE_SELF => handle_clearance_activate_self(conn_handle,
                                                 &payload_owned, &mut conn.pending_response),
-            VERB_CLEARANCE_ACTIVATE_CHILD => handle_clearance_activate_child(conn_handle,
-                &payload_owned, &mut conn.pending_response),
             VERB_CLEARANCE_ACTIVATE => handle_clearance_activate(conn_handle, &payload_owned,
                                                                  &mut conn.pending_response),
             VERB_CLEARANCE_GRANT => handle_clearance_grant(conn_handle, &payload_owned,

@@ -66,6 +66,10 @@ bool mag_free(struct page *p, unsigned order);
 // for clean accounting.
 void magazines_drain_all(void);
 
+// The pages in all sets: free, and nothing the buddy counts. Each set is read
+// under its own lock, one after the other.
+u64 magazines_held_pages(void);
+
 // The last try before a refusal: every CPU's parked pages go back to the
 // buddy, none are parked while it asks, and NULL means that no free memory
 // makes a block of this order.

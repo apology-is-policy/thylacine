@@ -25,6 +25,16 @@ template<class Place> static unsigned wrongAnswers(bool isLoud)
         IS(true, fresh.mayShow(url(site), false));
         IS(true, fresh.mayShow(url("about:blank"), false));
         IS(true, fresh.mayShow(url(siteBlob), false));
+        IS(true, fresh.mayShow(url(ownBlob), true));
+        IS(false, fresh.isGiven());
+        IS(false, fresh.mayHaveShown(url(page)));
+        IS(true, fresh.mayHaveShown(url(site)));
+        IS(true, fresh.mayHaveShown(url(ownBlob)));
+        // Whose Blob it is that comes first, nobody knows.
+        fresh.willShow(url(ownBlob), { });
+        IS(false, fresh.mayShow(url(page), true));
+        fresh.willShow(url(page), { });
+        IS(false, fresh.isGiven());
         IS(true, Place::plainPath(url("file:///home/u/a%00b")).isNull());
         IS(false, fresh.holds(url(page)));
         IS(false, fresh.holds(String { }));
@@ -47,18 +57,32 @@ template<class Place> static unsigned wrongAnswers(bool isLoud)
         IS(false, local.mayShow(url("file:///home/u/b.html"), false));
         IS(false, local.mayShow(url("file:///home/u/b.html"), true));
         IS(true, local.mayShow(url("about:blank"), false));
-        IS(true, local.mayShow(url(ownBlob), false));
-        IS(true, local.mayShow(url(nobodysBlob), false));
+        // The address says what the process wrote that made the Blob. Whose it is, the caller knows.
+        IS(false, local.mayShow(url(ownBlob), false));
+        IS(false, local.mayShow(url(nobodysBlob), false));
+        IS(true, local.mayShow(url(ownBlob), false, true));
+        IS(true, local.mayShow(url(nobodysBlob), false, true));
         IS(false, local.mayShow(url(siteBlob), false));
+        IS(false, local.mayShow(url(siteBlob), false, true));
         IS(false, local.mayShow(url(site), false));
         IS(false, local.mayShow(url(site), true));
         IS(false, local.mayShow(url("data:text/html,x"), false));
+        IS(true, local.isGiven());
+        IS(true, local.mayHaveShown(url(page)));
+        IS(true, local.mayHaveShown(url("file:///home/u/doc/sub/b.html?x#y")));
+        IS(false, local.mayHaveShown(url("file:///home/u/b.html")));
+        IS(true, local.mayHaveShown(url("about:blank")));
+        IS(true, local.mayHaveShown(url(ownBlob)));
+        IS(false, local.mayHaveShown(url(site)));
+        IS(false, local.mayHaveShown(url(siteBlob)));
         // The first page's place stays.
         local.willShow(url("file:///home/u/doc/sub/c.html"), { });
         IS(true, local.path() == "/home/u/doc/"_s);
         local.willShow(url("file:///etc/c.html"), { });
         IS(true, local.path() == "/home/u/doc/"_s);
         local.willShow(url("about:blank"), { });
+        IS(true, local.path() == "/home/u/doc/"_s);
+        local.willShow(url(ownBlob), { });
         IS(true, local.path() == "/home/u/doc/"_s);
         // Whatever led to a website here: no file any more.
         local.willShow(url(site), { });

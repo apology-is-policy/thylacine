@@ -309,7 +309,8 @@ size_t p9_transport_last_recv_len(const struct p9_transport *t);
 
 // Private-service progress (ASYNC-SERVICE-LIFECYCLE, AS-1). These callbacks
 // MUST NOT sleep. They return a positive partial byte count, EAGAIN (-11) for
-// no progress, zero for EOF, or another negative value for a terminal error.
+// no progress, zero for EOF, or another negative value for a terminal error. A
+// send answers P9_TRANSPORT_HUNGUP when the peer is gone.
 // abort tears down both directions locally; it does not release storage, wait
 // for a peer, or send Tclunk/Tflush. The existing blocking vtable is unchanged.
 struct p9_transport_try_ops {
@@ -331,6 +332,8 @@ struct p9_transport_progress {
     size_t rx_have, rx_goal, frame_limit;
     bool aborted;
     bool bytes_sent;  // sticky: cancellation cannot promise remote rollback
+    bool peer_gone;   // a send was refused; what the peer had sent is still to be read
+    bool hungup;      // the stream ended between two frames: why the cursor is terminal
 };
 
 // On a fresh unused OPEN transport, enter exclusive PROGRESS mode; existing
@@ -349,8 +352,12 @@ int p9_transport_progress_queue(struct p9_transport_progress *p,
                                const u8 *msg, size_t len);
 // Each call invokes at most ONE backend callback, copying at most frame_limit
 // bytes. send: 0 pending, 1 complete, -1 terminal/invalid. recv: 0 pending,
-// >=7 complete frame in transport.recv_buf, -1 terminal/invalid. A complete
-// RX buffer is borrowed until the next recv call. EAGAIN preserves both cursors.
+// >=7 complete frame in transport.recv_buf, -1 terminal/invalid, and
+// P9_TRANSPORT_HUNGUP, terminal too, when the peer hung up between two frames. A
+// complete RX buffer is borrowed until the next recv call. EAGAIN preserves both
+// cursors. A send that the peer's going refused is P9_TRANSPORT_HUNGUP and not
+// terminal: only the reader knows whether the stream ended cleanly, and what the
+// peer sent before it went is the caller's.
 int p9_transport_progress_send(struct p9_transport_progress *p);
 int p9_transport_progress_recv(struct p9_transport_progress *p);
 // Idempotent terminal latch; no future I/O, no freeing of caller storage.

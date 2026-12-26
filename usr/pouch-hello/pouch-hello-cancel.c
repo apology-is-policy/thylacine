@@ -10,13 +10,19 @@
 //              before this program has a handler of any kind: pthread_cancel brings the first.
 //   gap        the same, many times, cancelled at about the moment the wait begins. A note
 //              taken between the library's look at the flag and the kernel's wait must end
-//              that wait. Every second round SIGUSR1 comes first, and its handler reads.
+//              that wait. Every second round SIGUSR1 comes first, and its handler reads. Some
+//              rounds have SIGUSR2 right behind it, whose row restarts a call and whose
+//              handler makes none: the call that was not to wait is not made again for it.
+//   late       a cancellation whose note comes when the thread is in its cleanup handler
+//              already, cancelled before or leaving by pthread_exit: the handler's sleep is
+//              as long as it was. The flag is stored before the note is sent, so `gap` meets
+//              this by luck; here it is brought about.
 //   disabled   a cancellation that is not wanted now changes nothing: the read goes on and
 //              has its byte, no EINTR. The thread ends once it asks (pthread_testcancel).
 //              A call that no handler restarts (poll) may say EINTR, once, as on Linux.
 //   goes-on    a thread that is cancelled while it computes goes on until it asks: ioctl of
-//              the console, which the first printf makes with stdout's lock held, posix_spawn
-//              with a file to open, and MSG_WAITALL with some of its bytes are not the end.
+//              a terminal, which the first printf to one makes with stdout's lock held,
+//              posix_spawn with a file to open, and MSG_WAITALL with some of its bytes are not the end.
 //   child      the child that a cancelled waitpid waited for is still there for the next one.
 //   masked     PTHREAD_CANCEL_MASKED: the wait says ECANCELED once and the thread goes on.
 //   async      a thread that never calls anything ends too (PTHREAD_CANCEL_ASYNCHRONOUS).
@@ -36,6 +42,7 @@
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -56,6 +63,7 @@ static pthread_t g_other;
 static pid_t g_child;
 extern char **environ;
 static volatile int g_cleaned, g_cut, g_locked, g_saw, g_errno, g_go, g_polled, g_interrupted;
+static int g_may_cut;                                // a signal of the program's own may end the handler's sleep
 static const char *g_leg = "?";
 
 static int fail(const char *what, long v) {
@@ -123,7 +131,7 @@ static int cancelled(pthread_t t) {
     if (ended(t, &r)) return 1;
     if (r != PTHREAD_CANCELED) return fail("it ended by itself", (long)(intptr_t)r);
     if (g_cleaned != 1) return fail("cleanup handlers run", g_cleaned);
-    if (g_cut) return fail("the cleanup handler's sleep was cut short", g_cut);
+    if (g_cut && !g_may_cut) return fail("the cleanup handler's sleep was cut short", g_cut);
     return 0;
 }
 
@@ -154,13 +162,17 @@ static int leg_waits(void) {
 
 static void on_usr1(int sig) { char c; (void)sig; int e = errno; (void)read(g_usr[0], &c, 1); errno = e; }
 
+static void on_usr2(int sig) { (void)sig; }
+
 static int leg_gap(void) {
-    struct sigaction sa, old;
+    struct sigaction sa, old, old2;
     g_leg = "gap";
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_usr1;
     sa.sa_flags = SA_RESTART;
     if (sigaction(SIGUSR1, &sa, &old) != 0) return fail("sigaction", errno);
+    sa.sa_handler = on_usr2;
+    if (sigaction(SIGUSR2, &sa, &old2) != 0) return fail("sigaction", errno);
     for (int n = 0; n < GAP_ROUNDS; n++) {
         pthread_t t;
         if (start(&t, waiter, (size_t)(n / 2) % 2)) return 1;      // read, nanosleep
@@ -172,13 +184,50 @@ static int leg_gap(void) {
         }
         int e = pthread_cancel(t);
         if (e) return fail("pthread_cancel", e);
+        g_may_cut = n % 8 == 4;                      // a read, which the row restarts
+        if (g_may_cut && (e = pthread_kill(t, SIGUSR2)) != 0) return fail("pthread_kill", e);
         if (cancelled(t)) return fail("in round", n);
+        g_may_cut = 0;
         // A handler that came too late for the thread left its byte.
         struct pollfd p = { g_usr[0], POLLIN, 0 };
         char c;
         if (n % 2 && poll(&p, 1, 0) == 1) (void)read(g_usr[0], &c, 1);
     }
-    return sigaction(SIGUSR1, &old, NULL) ? fail("sigaction", errno) : 0;
+    return sigaction(SIGUSR1, &old, NULL) || sigaction(SIGUSR2, &old2, NULL) ? fail("sigaction", errno) : 0;
+}
+
+static void cleans_slowly(void *arg) {
+    struct timespec t = { 0, 50000000 };
+    (void)arg;
+    sem_post(&g_ready);
+    if (nanosleep(&t, NULL) != 0) g_cut = errno;
+    g_cleaned++;
+}
+
+static void *leaves(void *by_itself) {
+    pthread_cleanup_push(cleans_slowly, NULL);
+    if (by_itself) pthread_exit(PTHREAD_CANCELED);
+    sem_post(&g_ready);
+    in_read();
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+static int leg_late(void) {
+    g_leg = "late";
+    for (int n = 0; n < 6; n++) {
+        pthread_t t;
+        int e;
+        if (start(&t, leaves, (size_t)n % 2)) return 1;
+        if (n % 2 == 0) {
+            if ((e = pthread_cancel(t)) != 0) return fail("pthread_cancel", e);
+            while (sem_wait(&g_ready) != 0) ;
+        }
+        nap_ms(10);                                  // the handler sleeps by now
+        if ((e = pthread_cancel(t)) != 0) return fail("pthread_cancel of a thread that leaves", e);
+        if (cancelled(t)) return fail("in round", n);
+    }
+    return 0;
 }
 
 static void *disabled(void *arg) {
@@ -280,11 +329,11 @@ static struct { int ws, spawned, passed; pid_t pid; ssize_t got; char all[4]; } 
 
 static void *goes_on(void *arg) {
     struct winsize ws;
-    int cons = (int)(intptr_t)arg;
+    int tty = (int)(intptr_t)arg;
     pthread_cleanup_push(cleanup, NULL);
     sem_post(&g_ready);
     while (!g_go) ;                                  // cancelled here
-    g_on.ws = ioctl(cons, TIOCGWINSZ, &ws);
+    g_on.ws = ioctl(tty, TIOCGWINSZ, &ws);
     g_on.spawned = spawn_true(&g_on.pid);
     g_on.passed = 1;
     pthread_testcancel();
@@ -308,15 +357,15 @@ static int leg_goes_on(void) {
     pthread_t t;
     int st = 0, e;
     g_leg = "goes-on";
-    int cons = open("/dev/cons", O_WRONLY | O_CLOEXEC);
-    if (cons < 0) return fail("open /dev/cons", errno);
+    int tty = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (tty < 0) return fail("posix_openpt", errno);
     memset(&g_on, 0, sizeof g_on);
-    if (start(&t, goes_on, (size_t)cons)) return 1;
+    if (start(&t, goes_on, (size_t)tty)) return 1;
     if ((e = pthread_cancel(t)) != 0) return fail("pthread_cancel", e);
     g_go = 1;
     e = cancelled(t);
     g_go = 0;
-    close(cons);
+    close(tty);
     if (e) return e;
     if (!g_on.passed) return fail("it ended in ioctl or posix_spawn; spawned", g_on.pid);
     if (g_on.ws || g_on.spawned) return fail("ioctl or posix_spawn", g_on.ws ? g_on.ws : g_on.spawned);
@@ -369,7 +418,10 @@ int main(int argc, char **argv) {
         sem_init(&g_ready, 0, 0) || sem_init(&g_never, 0, 0))
         return fail("pipe, socketpair or sem_init", errno);
     if (start_child()) return 1;
-    if (leg_waits() || leg_gap() || leg_disabled() || leg_goes_on() || leg_masked() || leg_async() || leg_child()) return 1;
+    int (*const legs[])(void) = { leg_waits, leg_gap, leg_late, leg_disabled, leg_goes_on, leg_masked, leg_async, leg_child };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof legs / sizeof legs[0]; i++) bad += legs[i]();
+    if (bad) return 1;
     puts(POUCH_CENSUS_CANCEL);
     return 0;
 }

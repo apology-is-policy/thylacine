@@ -61,15 +61,22 @@ use core::cell::RefCell;
 #[cfg(feature = "guest")]
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "guest")]
+use libhalcyon::fund::{funded_bytes, Figures, Keep, Leaves};
+#[cfg(feature = "guest")]
 use libthyla_rs::loom::{RegisteredBuffer, Ring, Sqe, ENTER_GETEVENTS, SETUP_SQPOLL};
 #[cfg(feature = "guest")]
 use libthyla_rs::{
-    t_close, t_open, t_read, t_weft_map, t_write, T_ORDWR, T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
+    account::ACCOUNT_SELF,
+    t_close, t_open, t_read, t_voucher_close, t_voucher_create, t_weft_map, t_write, T_ORDWR,
+    T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 
 pub mod admission;
+pub mod offers;
 pub mod ordered;
+pub mod relief;
 pub mod seat;
+pub mod window;
 mod ring;
 
 /// H-4b-3: the env var the layout-restore tool seeds into a spawned child's
@@ -199,6 +206,9 @@ pub enum TapError {
     Connect,
     Protocol,
     Create,
+    /// The pixels could not be mapped, or, after a resume, the compositor could
+    /// not allocate them: a storage surface has none, and the resume's offer is
+    /// over. The next one comes the next time it is shown.
     Map,
     Loom,
     Present,
@@ -219,10 +229,21 @@ pub enum TapError {
     /// draining (present a frame, then re-ack), or a ctl verb that landed in a
     /// service pass whose per-pass layout budget was already spent.
     Busy,
+    /// No memory for it: this program's own account refused what a line would
+    /// have had allocated, or, for a surface to be made or resized, the
+    /// compositor could not allocate it. Nothing changed. After a resize the
+    /// surface keeps its size and its pixels, and the compositor fits them into
+    /// the pane. The offer stands, after a resize and after a resume: the same
+    /// event can be handled again once there is memory, and another comes with
+    /// the next change of the pane.
+    NoRoom,
 }
 
-/// E_AGAIN as the syscall layer returns it.
+/// Errnos as the syscall layer returns them.
 const E_AGAIN: i64 = -11;
+const E_NOMEM: i64 = -12;
+#[cfg(feature = "guest")]
+const E_NOSPC: i64 = -28;
 
 /// How long a client re-attaching after `Gone` waits for a compositor to
 /// come back: the warden keeper's horizon (libdriver `KEEPER_HORIZON_MS`,
@@ -373,11 +394,51 @@ impl FirstConnect {
 /// that way and their callers' `Busy` arms were dead code; `reweave` had the
 /// mapping inline and worked, which is what made the difference invisible.
 fn errno_to_taperror(rc: i64) -> TapError {
-    if rc == E_AGAIN {
-        TapError::Busy
-    } else {
-        TapError::Protocol
+    match rc {
+        E_AGAIN => TapError::Busy,
+        E_NOMEM => TapError::NoRoom,
+        _ => TapError::Protocol,
     }
+}
+
+/// What the compositor answered to a create it was paid for.
+fn create_refused(rc: i64) -> TapError {
+    if rc == E_NOMEM { TapError::NoRoom } else { TapError::Create }
+}
+
+/// What the compositor answered to a resume it was paid for. It ends the offer when it
+/// cannot allocate, so that is not `NoRoom`, after which the offer stands.
+fn resume_refused(rc: i64) -> TapError {
+    if rc == E_NOMEM { TapError::Map } else { errno_to_taperror(rc) }
+}
+
+/// Sends `line`, which has the compositor allocate a `w` by `h` weave, and pays for it: its pages
+/// are set aside on this program's account, the line names the voucher, and what the compositor did
+/// not take comes back with the answer. Returns the write's result, or the errno of a reservation
+/// that was refused, and then nothing is sent: the compositor refuses a line that names nobody.
+/// That errno is `E_NOMEM` when there is no voucher to be had for now, past a limit, for want of
+/// memory, on a connection that carries as many as it can or before there are random numbers.
+/// `E_AGAIN` is the compositor's alone, whose next offer a caller waits for. Public for a program
+/// that speaks the ctl itself; `Surface` pays for its own.
+#[cfg(feature = "guest")]
+pub fn send_funded(ctl: i64, w: u32, h: u32, line: &mut alloc::string::String) -> i64 {
+    send_paid(ctl, w, h, line).unwrap_or_else(|rc| rc)
+}
+
+/// `send_funded` that says whose answer it is: the compositor's, or in `Err` the errno of the
+/// reservation, after which nothing was sent.
+#[cfg(feature = "guest")]
+fn send_paid(ctl: i64, w: u32, h: u32, line: &mut alloc::string::String) -> Result<i64, i64> {
+    let mut id = 0u64;
+    let rc = t_voucher_create(ACCOUNT_SELF, 0, ctl as i32, libhalcyon::fund::weave_bytes(w, h), &mut id);
+    match rc {
+        0 => libhalcyon::fund::push(line, id),
+        E_NOSPC | E_AGAIN => return Err(E_NOMEM),
+        _ => return Err(rc),
+    }
+    let sent = unsafe { t_write(ctl, line.as_ptr(), line.len()) };
+    let _ = t_voucher_close(ACCOUNT_SELF, 0, ctl as i32, id);
+    Ok(sent)
 }
 
 // The ring's ONE registered buffer: an EV_REGION-byte event landing zone per
@@ -457,6 +518,8 @@ pub struct Surface {
     /// rotation, so such a surface stays letterboxed however small its
     /// damage; a rotating client's partial present latches the crop.
     single_slot: bool,
+    /// What its pixels leave of the room the ring keeps.
+    leaves: Leaves,
     storage_enabled: bool,
     storage_ready: bool,
     /// The compositor holds no pixels for the surface (a suspend it accepted,
@@ -515,11 +578,24 @@ fn parse_one(text: &str, key: &str) -> Option<u32> {
 #[derive(Clone, Copy)]
 enum Mint {
     Content,
-    Chrome(u32),
+    Chrome(u32, Leaves),
     Menu,
     Status,
     Rail,
     Claim(u128),
+}
+
+#[cfg(feature = "guest")]
+impl Mint {
+    /// What the pixels leave of the room that `EventRing::keep_free` keeps.
+    fn leaves(self) -> Leaves {
+        match self {
+            Mint::Content | Mint::Claim(_) => Leaves::Most,
+            Mint::Chrome(_, leaves) => leaves,
+            Mint::Menu => Leaves::Quarter,
+            Mint::Status | Mint::Rail => Leaves::Nothing,
+        }
+    }
 }
 
 /// reference/139 "Frame intent": a surface's throttle posture. Static (default)
@@ -556,13 +632,21 @@ impl Surface {
     /// the surface is up, for at most `within_ms` (`COMPOSITOR_RETURN_MS`).
     /// Drop the old surface first: its mapping must go before the reaper's.
     pub fn fullscreen_within(within_ms: u64) -> Result<Surface, TapError> {
+        Self::made_within(within_ms, 0, Self::fullscreen_on)
+    }
+
+    fn made_within(
+        within_ms: u64,
+        flags: u32,
+        make: impl Fn(&EventRing) -> Result<Surface, TapError>,
+    ) -> Result<Surface, TapError> {
         let start = libthyla_rs::time::monotonic_ns();
         let end = start.saturating_add(within_ms.saturating_mul(1_000_000));
         let mut pace = Reattach::within(start, within_ms);
         loop {
             let now = libthyla_rs::time::monotonic_ns();
-            let made = EventRing::connect_within(end.saturating_sub(now) / 1_000_000, 0)
-                .and_then(|ring| Self::fullscreen_on(&ring));
+            let made = EventRing::connect_within(end.saturating_sub(now) / 1_000_000, flags)
+                .and_then(|ring| make(&ring));
             match made {
                 Err(TapError::Gone) => {}
                 other => return other,
@@ -594,9 +678,21 @@ impl Surface {
     /// Renderer-gated server-side: E_PERM for a peer spawned without
     /// T_SPAWN_PERM_CONSOLE_RENDERER. A renderer owns one tag bar per
     /// visible leaf (the H-3b round R2-F2 put them on one session; the
-    /// H-3c-2 event set puts them on one ring too).
-    pub fn chrome_on(ring: &EventRing, pane_id: u32, w: u32, h: u32) -> Result<Surface, TapError> {
-        Self::open_on_bound(ring, w, h, Mint::Chrome(pane_id))
+    /// H-3c-2 event set puts them on one ring too). It `leaves` nothing as a
+    /// strip, and as much as a window where it fills an empty pane.
+    pub fn chrome_on(ring: &EventRing, pane_id: u32, w: u32, h: u32, leaves: Leaves) -> Result<Surface, TapError> {
+        Self::open_on_bound(ring, w, h, Mint::Chrome(pane_id, leaves))
+    }
+
+    /// What its pixels leave from the next size on: a pane that is filled or
+    /// emptied keeps its chrome surface, which is another thing then.
+    pub fn leave(&mut self, leaves: Leaves) {
+        self.leaves = leaves;
+    }
+
+    /// The room there has to be for its pixels at `w` by `h`, with what they leave.
+    pub fn needs(&self, w: u32, h: u32) -> u64 {
+        self.ring.needs(self.leaves, w, h)
     }
 
     /// H-3c: a Role::Menu surface on `ring` -- the one ephemeral menu the
@@ -728,7 +824,7 @@ impl Surface {
         let _ = core::fmt::write(&mut cmd, format_args!("create {} {}", w, h));
         match mint {
             Mint::Content => {}
-            Mint::Chrome(pid) => {
+            Mint::Chrome(pid, _) => {
                 let _ = core::fmt::write(&mut cmd, format_args!(" role=chrome bind={}", pid));
             }
             Mint::Menu => cmd.push_str(" role=menu"),
@@ -740,12 +836,13 @@ impl Surface {
                 let _ = core::fmt::write(&mut cmd, format_args!(" claim={:032x}", tok));
             }
         }
-        let rc = unsafe { t_write(ctl, cmd.as_ptr(), cmd.len()) };
+        let leaves = mint.leaves();
+        let rc = ring.pay(ctl, leaves, w, h, &mut cmd).unwrap_or_else(|rc| rc);
         if rc < 0 {
             // The mint already took a server-side slot (the per-conn cap
             // counts a Minted surface): say `destroy`, or a refused create
             // pins the slot for the session's life (the H-3c-2 round F2).
-            return fail_created(ctl, &[ctl], TapError::Create);
+            return fail_created(ctl, &[ctl], create_refused(rc));
         }
 
         if storage_enabled {
@@ -827,6 +924,7 @@ impl Surface {
             presents: 0,
             slot_seen: [SLOT_UNSEEN; MAX_SLOTS],
             single_slot: false,
+            leaves,
             storage_enabled,
             storage_ready: !storage_enabled,
             dormant: false,
@@ -850,27 +948,35 @@ impl Surface {
     /// re-derive layout, then repaint). On ANY Ok return from a CONFIGURE
     /// the caller must fully repaint + present. `Err(Busy)` means the
     /// offer went stale mid-ack -- keep draining events; a newer
-    /// CONFIGURE carries the current offer.
+    /// CONFIGURE carries the current offer. `Err(NoRoom)`: the surface keeps its size
+    /// and pixels, and wants the full repaint too: it was a CONFIGURE all the same.
     pub fn handle_configure(&mut self, ev: &Event) -> Result<bool, TapError> {
         if ev.kind != TEV_CONFIGURE {
             return Ok(false);
         }
         let cw = ev.value >> 16;
         let ch = ev.value & 0xffff;
+        if self.storage_enabled && !self.dormant && !self.is_drawable() {
+            // The last resize was granted and could not be mapped. The compositor grants no
+            // other until that generation has been presented, and offers the newer size
+            // again then: so once more for the one that stands, whatever size this names.
+            let r = self.install_weave(Some((self.w, self.h)));
+            return r.map(|()| true).map_err(|e| self.ring.verdict(e));
+        }
         if cw == self.w && ch == self.h {
             // The redraw request. Geometry is unchanged, but the compositor
             // may have skipped transfers while we were hidden, so EVERY slot's
             // host-side content is now suspect (GPU-DESIGN 4.5.8b).
             self.invalidate_slots();
-            if self.storage_enabled && !self.dormant && !self.is_drawable() {
-                // The resize to this size could not be mapped: once more.
-                let r = self.install_weave(Some((cw, ch)));
-                return r.map(|()| true).map_err(|e| self.ring.verdict(e));
-            }
             return Ok(false);
         }
-        self.reweave(cw, ch, ev.code)?;
-        Ok(true)
+        let r = self.reweave(cw, ch, ev.code);
+        if matches!(r, Err(TapError::NoRoom)) {
+            // Declined, so nothing else marks what the compositor may have skipped
+            // (GPU-DESIGN 4.5.8b).
+            self.invalidate_slots();
+        }
+        r.map(|()| true)
     }
 
     /// Ack a resize offer and swap onto the new weave generation:
@@ -884,11 +990,10 @@ impl Surface {
     /// generation is untouched.
     ///
     /// A failure AFTER a successful ack (map/open trouble) leaves the
-    /// server on the new generation with this client still holding the
-    /// old mapping: presents would show the new generation's zeroed
-    /// slots. Callers treat any non-Busy error as fatal for the surface,
-    /// except on a storage surface, which stands: it keeps its old pixels
-    /// when the compositor refused, and has none when the new ones could not
+    /// server on the new generation and this surface with no pixels.
+    /// Callers treat an error as fatal for the surface unless it is
+    /// `Busy` or `NoRoom`, except on a storage surface, which stands: it keeps its old
+    /// pixels when the compositor refused, and has none when the new ones could not
     /// be mapped, until the next CONFIGURE or the next hide and reveal.
     pub fn reweave(&mut self, w: u32, h: u32, serial: u16) -> Result<(), TapError> {
         let r = self.reweave_once(w, h, serial);
@@ -898,7 +1003,12 @@ impl Surface {
     fn reweave_once(&mut self, w: u32, h: u32, serial: u16) -> Result<(), TapError> {
         let mut cmd = alloc::string::String::new();
         let _ = core::fmt::write(&mut cmd, format_args!("resize {} {} {}", w, h, serial));
-        let rc = unsafe { t_write(self.ctl, cmd.as_ptr(), cmd.len()) };
+        // Only a new size has pixels allocated, and a hidden surface has none.
+        let rc = if self.dormant || (w, h) == (self.w, self.h) {
+            unsafe { t_write(self.ctl, cmd.as_ptr(), cmd.len()) }
+        } else {
+            self.ring.pay(self.ctl, self.leaves, w, h, &mut cmd).unwrap_or_else(|rc| rc)
+        };
         if rc < 0 {
             return Err(errno_to_taperror(rc));
         }
@@ -910,7 +1020,7 @@ impl Surface {
         match self.install_weave(Some((w,h))) {
             // The new pixels did not fit beside the old, which are no use to
             // the new generation: give those back and ask once more.
-            Err(TapError::Map) if self.storage_enabled => {
+            Err(TapError::Map) => {
                 self.unmap();
                 self.w=w; self.h=h; self.stride=w*4;
                 self.install_weave(Some((w,h)))
@@ -919,11 +1029,13 @@ impl Surface {
         }
     }
 
-    /// Close the pixel fids; their clunk gives the mapping back.
+    /// Close the pixel fids; their clunk gives the mapping back. The present fid is one of
+    /// them on a storage surface alone, where each generation has its own.
     fn unmap(&mut self) {
         self.map_va=0; self.storage_ready=false; self.invalidate_slots();
-        for fd in [&mut self.weave_fd, &mut self.present_fd] {
-            let old=core::mem::replace(fd,-1);
+        let weave = core::mem::replace(&mut self.weave_fd, -1);
+        let present = if self.storage_enabled { core::mem::replace(&mut self.present_fd, -1) } else { -1 };
+        for old in [weave, present] {
             if old >= 0 { unsafe { t_close(old) }; }
         }
     }
@@ -992,6 +1104,10 @@ impl Surface {
     }
 
     pub fn is_drawable(&self) -> bool { self.map_va != 0 }
+    /// The bytes of memory its pixels take, on the account of who made it.
+    pub fn pixel_bytes(&self) -> u64 {
+        if self.is_drawable() { funded_bytes(self.w, self.h) } else { 0 }
+    }
     /// False until the first completed full repaint after reveal.
     pub fn is_ready(&self) -> bool { self.is_drawable() && self.storage_ready }
     fn storage_command(&mut self, verb: &str, token: u64) -> Result<(), TapError> {
@@ -1021,7 +1137,14 @@ impl Surface {
                 Ok(false)
             }
             STORAGE_RESUME => {
-                self.storage_command("resume", token)?;
+                // Paid for at the size last acknowledged. If the pane has another by now the
+                // answer is Busy, and the next offer comes behind the new size.
+                let mut cmd = alloc::format!("storage resume {}", token);
+                match self.ring.pay(self.ctl, self.leaves, self.w, self.h, &mut cmd) {
+                    Err(rc) => return Err(errno_to_taperror(rc)),
+                    Ok(rc) if rc < 0 => return Err(resume_refused(rc)),
+                    Ok(_) => {}
+                }
                 if let Err(e) = self.install_weave(None) {
                     // Failed setup holds no new fid. Retire only the exact
                     // unpresented generation; never destroy this terminal.
@@ -1499,6 +1622,8 @@ struct RingCore {
     layout_hint: bool,
     /// Pumps in a row that reaped only refused reads (`ring::refusal_streak`).
     refusals: u32,
+    /// `EventRing::keep_free`.
+    keep: Keep,
     /// A read ended with the kernel's device-gone completion: the compositor
     /// is gone, and every surface on this ring with it. Never cleared; a
     /// client re-attaches on a new ring.
@@ -1631,6 +1756,7 @@ impl EventRing {
             root: OwnedFd(root),
             layout_hint: false,
             refusals: 0,
+            keep: Keep::NONE,
             gone: false,
             asks: 0,
         };
@@ -1639,6 +1765,47 @@ impl EventRing {
             return Err(if core.ask_gone() { TapError::Gone } else { TapError::Protocol });
         }
         Ok(EventRing { core: Rc::new(RefCell::new(core)) })
+    }
+
+    /// Keep so much of the room that this program's account has: pixels that would leave less than
+    /// their surface has to (`Leaves`) are refused here as the account itself refuses them, with
+    /// nothing sent. Heap and pixels are paid by one account, and the kernel ends a program that
+    /// touches a heap page there is no room for.
+    pub fn keep_free(&self, keep: Keep) {
+        self.core.borrow_mut().keep = keep;
+    }
+
+    /// What this program's account says of the memory for pixels, with nothing taken off for what is
+    /// kept. No room when it cannot be asked.
+    pub fn figures(&self) -> Figures {
+        relief::figures()
+    }
+
+    /// The room there has to be for the pixels of a `w` by `h` surface, with what they leave.
+    pub fn needs(&self, leaves: Leaves, w: u32, h: u32) -> u64 {
+        leaves.need(self.core.borrow().keep, w, h)
+    }
+
+    /// Whether there is that room. True when nothing is kept: the account then answers when it is
+    /// asked for the pixels.
+    pub fn has_room(&self, w: u32, h: u32) -> bool {
+        self.admits(Leaves::Most, w, h)
+    }
+
+    fn admits(&self, leaves: Leaves, w: u32, h: u32) -> bool {
+        let keep = self.core.borrow().keep;
+        leaves.of(keep, w, h) == 0 || self.figures().room >= leaves.need(keep, w, h)
+    }
+
+    /// Whether the account has left what the pixels of such a surface leave.
+    pub fn has_left(&self, leaves: Leaves) -> bool {
+        let room = self.figures().room;
+        room > 0 && room >= leaves.of(self.core.borrow().keep, 0, 0)
+    }
+
+    /// `send_paid`, for pixels that leave what they have to.
+    fn pay(&self, ctl: i64, leaves: Leaves, w: u32, h: u32, line: &mut alloc::string::String) -> Result<i64, i64> {
+        if self.admits(leaves, w, h) { send_paid(ctl, w, h, line) } else { Err(E_NOMEM) }
     }
 
     /// The session root fd (for the pane-tree files, `ctl`, ...). Owned by
@@ -2138,6 +2305,15 @@ mod error_tests {
             matches!(errno_to_taperror(E_AGAIN), TapError::Busy),
             "E_AGAIN must reach the caller as Busy or its retry arm is dead code"
         );
+        assert!(matches!(errno_to_taperror(E_NOMEM), TapError::NoRoom), "a surface lives on without room to grow");
+        // A resume the compositor could not allocate has no offer left to retry.
+        assert!(matches!(resume_refused(E_NOMEM), TapError::Map));
+        assert!(matches!(resume_refused(E_AGAIN), TapError::Busy));
+        assert!(matches!(resume_refused(-22), TapError::Protocol));
+        assert!(matches!(create_refused(E_NOMEM), TapError::NoRoom));
+        for rc in [E_AGAIN, -1, -2, -22] {
+            assert!(matches!(create_refused(rc), TapError::Create), "create {rc}");
+        }
         // Everything else is a real failure and must NOT be retried -- a
         // permission refusal retried 400 times is a hang, not a recovery.
         for rc in [-1i64, -2, -13, -22, -105] {

@@ -36,8 +36,6 @@ run fourth "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/fourth.png" 640
 cp -R "$d/home" "$d/shut"; c="$d/shut/lib/webkit/data/cookies/cookies.db"; was=$(cksum < "$c"); chmod 0 "$c"; env HOME="$d/shut" "$b" --keep "$u" "$d/shut.png" 640 480 60 > "$d/shut.out" 2>&1; gone shut; chmod 600 "$c"
 [ "$(cksum < "$c")" = "$was" ] && grep -q 'cookies of this session are not kept' "$d/shut.out"; say $? "cookies that cannot be read stay: $(grep -oE 'its title is ".*|The cookies of.*' "$d/shut.out" | tr '\n' ' ')"
 # Without --keep the session is a private one, and those keep no Blob in a database (webkit.org/b/156347); everything else is there.
-# A private browser that was killed (above) left its directory, and the next private one clears it away.
-left=$(ls -dA /tmp/WebKit-*/ 2> /dev/null | tr '\n' ' '); [ -n "$left" ]; say $? "the control: a killed private browser left $left"
 run passing "keep: blob was not written: Error preparing Blob/File data to be stored in object store" env HOME="$d/home" "$b" "$u" "$d/passing.png" 640 480 60
 run homeless "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless.png" 640 480 60
 run homeless-again "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless2.png" 640 480 60
@@ -103,5 +101,5 @@ if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched
     n=$(grep -c 'part.strict.test ' "$H/lib/webkit/cache/HSTS/hsts.txt"); grep -q '^strict.test ' "$H/lib/webkit/cache/HSTS/hsts.txt" && [ "$n" = 32 ]; say $? "seventy hosts below one name of a site leave the site's own promise alone: $n"
     mkdir "$d/logs"; run logs "logs: short" env HOME="$d/logs" "$b" --keep "https://strict.test:8732/logs?secure" "$d/logs.png" 320 240 60
 fi
-(cd "$d/home" && find . -type f | head -n 40 | tr '\n' '\0' | xargs -0 ls -la | cut -c1-160) > "$d/files.txt"
+(cd "$d/home" && find . -type f | head -n 40 | xargs ls -la | cut -c1-160) > "$d/files.txt"
 exit $((red > 0))

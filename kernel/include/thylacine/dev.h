@@ -34,6 +34,7 @@
 #ifndef THYLACINE_DEV_H
 #define THYLACINE_DEV_H
 
+#include <thylacine/retain.h>
 #include <thylacine/types.h>
 
 struct Spoor;
@@ -385,26 +386,28 @@ struct Dev {
     //     would release it. A cheap read, may answer true after an unlock.
     //     NULL-permitted.
     int           (*fd_close)(struct Spoor *c, bool heard);
-    //   held_pages(c) -- the pages a Proc pays for, once, while a slot of its
-    //     handle table names c (I-32; BROWSER-IPC-DESIGN section 9). Fixed for
-    //     c's life, but that a file with none may be given some once, through
-    //     handle_held_give. Asked under the table lock, so it takes no lock and
-    //     never waits. A Dev that has it gives those pages back in fd_close, which it
-    //     must have too (dev_register): whatever else still refers to c by then
-    //     (a call in flight, a mount, a Loom registration) is counted nowhere.
-    //     NULL-permitted: nothing is counted. What the open of a union keeps is
-    //     counted beside it, whatever the Dev (union_snap.pages).
-    u32           (*held_pages)(struct Spoor *c);
+    //   held(c) -- the memory a Proc pays for, once, while a slot of its handle table
+    //     names c (I-32; BROWSER-IPC-DESIGN section 9): how many pages, and where the
+    //     claims on them are (retain.h). Fixed for c's life, but that a file with none
+    //     may be given some once, through handle_held_give. Asked under the table lock,
+    //     so it takes no lock and never waits; and only before c's first descriptor or
+    //     while it has one, for the last close gives the memory back. That is fd_close,
+    //     which a Dev with this must have too (dev_register): whatever else still
+    //     refers to c by then (a call in flight, a mount, a Loom registration) is
+    //     counted nowhere. NULL-permitted: nothing is counted. What the open of a union
+    //     keeps is counted in its place, whatever the Dev (union_snap.pages).
+    struct retainee (*held)(struct Spoor *c);
     //   offer_kind(c, &size) -- which kind of file c is to a process that is offered
     //     it (SYS_OFFER_HYPHA, ...), and its size; 0 while it is not ready to be. A
     //     Dev without it is never offered (I-4), and one may have it only when its
     //     last close waits for no other process and c reaches nothing but itself
-    //     (BROWSER-IPC-DESIGN 6.3). It must have held_pages, which is how the maker
+    //     (BROWSER-IPC-DESIGN 6.3). It must have held, which is how the maker
     //     of an offer pays for it. Takes no lock and never waits. NULL-permitted.
     //   offers(c, &side) -- c is an end of a connection that offers can wait at: its
     //     box, and which side of it c is. Its fd_close shuts that side
-    //     (offer_box_shut) and releases what waited there. It must have held_pages,
-    //     which is how a table knows its last handle to c. As offer_kind otherwise.
+    //     (offer_box_shut) and releases what waited there. It must have held, which is
+    //     how a table knows its last handle to c. The box lives as long as c does. As
+    //     offer_kind otherwise.
     u32               (*offer_kind)(struct Spoor *c, u64 *size);
     struct offer_box *(*offers)(struct Spoor *c, u32 *side);
     bool          (*lock_held)(struct Spoor *c);

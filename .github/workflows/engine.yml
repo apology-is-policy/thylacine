@@ -88,7 +88,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /home/runner/libs.tar.zst
-          key: libs-d01fa856a1daccf87ccbd0479caadf50c2a28e2c
+          key: libs-d9cfa59f0af9624c9842c7bec9bbbeff644462f2
       - name: the C library
         if: steps.libs.outputs.cache-hit != 'true'
         run: '"$RUNNER_TEMP/step" sysroot tools/build.sh sysroot'
@@ -112,7 +112,7 @@ jobs:
         if: steps.libs.outputs.cache-hit != 'true'
         with:
           path: /home/runner/libs.tar.zst
-          key: libs-d01fa856a1daccf87ccbd0479caadf50c2a28e2c
+          key: libs-d9cfa59f0af9624c9842c7bec9bbbeff644462f2
       - name: unpack the libraries
         if: steps.libs.outputs.cache-hit == 'true'
         run: tar -I zstd -xf /home/runner/libs.tar.zst

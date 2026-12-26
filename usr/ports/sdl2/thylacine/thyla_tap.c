@@ -11,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <thyla/account.h>
 #include <thyla/syscall.h>
 
 /* ---- tiny text helpers (the protocol's ctl/geometry lines) ---------- */
@@ -53,6 +54,49 @@ static long tap_read_all(long fd, char *buf, unsigned long cap)
 {
     long n = t_read(fd, buf, cap);
     return n < 0 ? -1 : n;
+}
+
+/* ---- who pays for the pixels (TAPESTRY.md 18.3a) -------------------- */
+
+/* The bytes of the one object that holds a w x h weave, which the voucher
+ * sets aside: libhalcyon::fund::weave_bytes. No weave is as large as the
+ * sizes that would wrap. */
+static uint64_t tap_weave_bytes(uint32_t w, uint32_t h)
+{
+    uint64_t row = (uint64_t)w * 4;
+    if (h != 0 && row > UINT64_MAX / 4 / h)
+        return UINT64_MAX;
+    return ((row * h + 4095) & ~(uint64_t)4095) * THYLA_WEAVE_SLOTS;
+}
+
+static long tap_voucher(unsigned long op, struct t_account_voucher_rec *r)
+{
+    r->h.version = T_ACCOUNT_VERSION;
+    r->h.size = sizeof(*r);
+    return t_account(T_ACCOUNT_SELF, op, r, sizeof(*r));
+}
+
+/* Sends the line cmd..p, which has the compositor allocate a w x h weave, and
+ * pays for it: libtapestry's send_funded. The caller has left
+ * THYLA_FUND_WORD bytes after p. Returns the write's result, or the errno of a
+ * reservation that was refused, and then nothing is sent: the compositor
+ * refuses a line that names nobody. -EAGAIN is the compositor's alone: no
+ * voucher to be had for now is -ENOMEM, whatever there are none of. */
+static long tap_write_funded(long ctl, uint32_t w, uint32_t h, char *cmd, char *p)
+{
+    struct t_account_voucher_rec v = { .conn = (int)ctl, .cls = T_CLASS_ALLOC,
+                                       .bytes = tap_weave_bytes(w, h) };
+    long rc = tap_voucher(T_VOUCHER_CREATE, &v);
+    if (rc != 0)
+        return rc == -ENOSPC || rc == -EAGAIN ? -ENOMEM : rc;
+    memcpy(p, " fund=", 6);
+    p += 6;
+    for (int shift = 60; shift >= 0; shift -= 4)
+        *p++ = "0123456789abcdef"[(v.id >> shift) & 15];
+    long sent = t_write(ctl, cmd, (size_t)(p - cmd));
+    struct t_account_voucher_rec done = { .conn = (int)ctl, .id = v.id };
+    (void)tap_voucher(T_VOUCHER_CLOSE, &done);
+    return sent;
 }
 
 /* ---- the surface path (surface/<id>/<leaf>) ------------------------- */
@@ -139,14 +183,14 @@ int thyla_tap_open(ThylaTap *t, uint32_t w, uint32_t h)
 
     /* create W H */
     {
-        char cmd[40];
+        char cmd[40 + THYLA_FUND_WORD];
         char *p = cmd;
         memcpy(p, "create ", 7);
         p += 7;
         p = tap_fmt_u32(p, w);
         *p++ = ' ';
         p = tap_fmt_u32(p, h);
-        if (t_write(t->ctl, cmd, (size_t)(p - cmd)) < 0)
+        if (tap_write_funded(t->ctl, w, h, cmd, p) < 0)
             goto fail;
     }
 
@@ -335,11 +379,34 @@ int thyla_tap_frame(ThylaTap *t, int on)
     return t_write(t->ctl, "frame off", 9) < 0 ? -1 : 0;
 }
 
+/* The weave the server has now, mapped: *fd and its geometry. 0 when the kernel refused the
+ * mapping, -1 for anything else that is wrong; nothing is open then. */
+static long tap_map_weave(const ThylaTap *t, uint32_t w, uint32_t h, long *fd,
+                          uint64_t *slot_stride)
+{
+    uint32_t gw, gh, stride, nslots;
+    long va;
+    *fd = tap_open_leaf(t, "weave", T_OREAD);
+    if (*fd < 0)
+        return -1;
+    if (tap_read_geom(*fd, &gw, &gh, &stride, slot_stride, &nslots) ||
+        gw != w || gh != h || stride != w * 4 || nslots != t->nslots) {
+        t_close(*fd);
+        return -1;
+    }
+    va = t_weft_map(*fd, 0);
+    if (va <= 0) {
+        t_close(*fd);
+        return 0;
+    }
+    return va;
+}
+
 int thyla_tap_reweave(ThylaTap *t, uint32_t w, uint32_t h, uint16_t serial)
 {
     /* resize W H <serial>: the Rwrite is the server's generation fence. */
     {
-        char cmd[48];
+        char cmd[48 + THYLA_FUND_WORD];
         char *p = cmd;
         memcpy(p, "resize ", 7);
         p += 7;
@@ -348,35 +415,34 @@ int thyla_tap_reweave(ThylaTap *t, uint32_t w, uint32_t h, uint16_t serial)
         p = tap_fmt_u32(p, h);
         *p++ = ' ';
         p = tap_fmt_u32(p, serial);
-        long rc = t_write(t->ctl, cmd, (size_t)(p - cmd));
+        long rc = tap_write_funded(t->ctl, w, h, cmd, p);
         if (rc < 0)
-            return rc == -11 ? -2 : -1; /* -EAGAIN = stale serial */
+            return rc == -EAGAIN ? -2 : rc == -ENOMEM ? -3 : -1;
     }
 
     /* Fresh weave fid (the old fid's kernel-side map binding is pinned to
      * the old generation); map new BEFORE clunking old so the client stays
      * mapped throughout. */
-    long new_fd = tap_open_leaf(t, "weave", T_OREAD);
-    if (new_fd < 0)
-        return -1;
-    uint32_t gw, gh, stride, nslots;
+    long new_fd;
     uint64_t slot_stride;
-    if (tap_read_geom(new_fd, &gw, &gh, &stride, &slot_stride, &nslots) ||
-        gw != w || gh != h || stride != w * 4 || nslots != t->nslots) {
-        t_close(new_fd);
-        return -1;
+    long va = tap_map_weave(t, w, h, &new_fd, &slot_stride);
+    if (va == 0) {
+        /* The new pixels did not fit beside the old, which are no use to
+         * the new generation: give those back and ask once more. */
+        t_close(t->weave_fd);
+        t->weave_fd = -1;
+        t->map_va = 0;
+        va = tap_map_weave(t, w, h, &new_fd, &slot_stride);
     }
-    long va = t_weft_map(new_fd, 0);
-    if (va <= 0) {
-        t_close(new_fd);
+    if (va <= 0)
         return -1;
-    }
-    t_close(t->weave_fd); /* drops the old generation's client mapping */
+    if (t->weave_fd >= 0)
+        t_close(t->weave_fd); /* drops the old generation's client mapping */
     t->weave_fd = new_fd;
     t->map_va = (uint64_t)va;
     t->w = w;
     t->h = h;
-    t->stride = stride;
+    t->stride = w * 4;
     t->slot_stride = slot_stride;
     return 0;
 }

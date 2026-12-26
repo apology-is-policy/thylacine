@@ -23,7 +23,7 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-12-21
+updated: 2026-12-26
 ---
 ## A refused create says why (2026-12-14, operator votes M84, M89, M90)
 
@@ -231,7 +231,12 @@ client's BAR keeps answering. Full MEM-decode disable is deferred to the last
 unreference, once the last hostmem Burrow (hence the last client mapping) is
 gone.
 
-**Who pays (MM-1).** `dma_create_body` sponsors each buddy block to the caller's account for its whole order, outside the capacity pool, and `free_pages` refunds it. This only watches: [[sub-kernel-accounts]].
+**Who pays (MM-1, MM-2 step (f)).** `dma_create_body` charges the caller's account for the whole order of every buddy block, outside the capacity pool, and `free_pages` refunds each. It asks for all of them at once (`account_admit` with `kobj_dma_plan_pages`), before the first is allocated and zeroed, and a limit on the account refuses the object with ENOMEM ([[sub-kernel-accounts]]). Idle program images and cached files give their pages back before a block is refused (`alloc_pages_reclaiming`, [[sub-kernel-mm-phys]]). A block that cannot be had gives back what no block carries yet. A limit can also refuse the handle, which is a claim on the buffer ([[sub-kernel-retention]]), and the caller then still has the buffer. A weave or a GPU buffer that a voucher pays for is made without a sponsor (`kobj_dma_create_funded`), and `kobj_dma_spend` puts its blocks on the payer once the handle stands ([[sub-kernel-voucher]]). `kobj_dma_plan_pages` says beforehand what an object will take; `dma_map.plan_is_what_an_object_takes` holds it to `dma_create_body`'s blocks.
+
+**And who keeps it (MM-2).** The maker pays for the blocks; whoever can keep them alive also has a
+claim on the object, `KObj_DMA.retain` ([[sub-kernel-retention]]): each handle, the maker's own
+mapping, each mapping or binding through a wrapper Burrow. `kobj_dma_retainee` counts what the buddy
+allocator gave, rounding included, and every wrapper of one object is one object to the accounts.
 
 ## Data structures
 

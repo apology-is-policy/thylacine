@@ -1,12 +1,24 @@
 #!/bin/bash
-# plantedtest.sh PROGRAM DIR: takentest.sh over an engine built from a tree that plant.py has been over. With each wall taken back its deed must turn
-# red, and the control beside it (`near`) stay right; with none taken back all is right. One line "PLANTED ok|RED number deed: what"; PLANTED END.
+# plantedtest.sh PROGRAM DIR [WALKTEST]: takentest.sh, and walktest.sh with the third word, over an engine built from a tree that plant.py has been over. With each
+# wall taken back its deed must turn red, and the control beside it (`near`) stay right; with none taken back all is right. One line "PLANTED ok|RED number deed: what"; PLANTED END.
 set -uo pipefail
-b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; cd "$2" || exit 1; red=0; trap 'echo "PLANTED END $red red"' EXIT
+b=$1 walk=${3-}; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; cd "$2" || exit 1; red=0; trap 'echo "PLANTED END $red red"' EXIT
+export here b walk
 say() { if [ "$1" = 0 ]; then echo "PLANTED ok $2"; else echo "PLANTED RED $2"; red=$((red+1)); fi; }
-bash "$here/takentest.sh" "$b" none > none.out; grep -q '^TAKEN END 0 red$' none.out; say $? "0 with no wall taken back: $(tail -n 1 none.out)"
+bash "$here/takentest.sh" "$b" none > none.out 2>&1; grep -q '^TAKEN END 0 red$' none.out; say $? "0 with no wall taken back: $(tail -n 1 none.out)"
+[ -z "$walk" ] || { bash "$here/walktest.sh" "$walk" walk-none > walk-none.out 2>&1; grep -q '^WALK END 0 red$' walk-none.out; say $? "0 with no wall taken back: $(tail -n 1 walk-none.out)"; }
+python3 "$here/plant.py" --list > list
+one() {
+    read -r n deed what <<< "$1"; export WEBKIT_PLANTED=$n
+    case $deed in walk:*) [ -z "$walk" ] || bash "$here/walktest.sh" "$walk" "$n-${deed#walk:}" "${deed#walk:}";; *) bash "$here/takentest.sh" "$b" "$n-$deed" near "$deed";; esac > "$n-${deed#walk:}.out" 2>&1
+}
+export -f one
+tr '\n' '\0' < list | xargs -0 -P 4 -I{} bash -c 'one "$1"' one {}
 while read -r n deed what; do
-    WEBKIT_PLANTED=$n bash "$here/takentest.sh" "$b" "$n-$deed" near "$deed" > "$n-$deed.out"
-    grep -q '^TAKEN ok near: ' "$n-$deed.out" && grep -qE "^TAKEN RED ${deed}:( |\$)" "$n-$deed.out"; say $? "$n $deed: $what: $(grep "^TAKEN [a-zA-Z]* ${deed}:" "$n-$deed.out" | cut -c1-120 | tr '\n' ';')"
-done < <(python3 "$here/plant.py" --list)
+    o=$n-${deed#walk:}.out
+    case $deed in
+        walk:*) [ -n "$walk" ] || continue; grep -qE "^WALK RED ${deed#walk:}\$" "$o"; say $? "$n $deed: $what: $(grep -m 1 '^        is ' "$o" | cut -c1-140)";;
+        *) grep -q '^TAKEN ok near: ' "$o" && grep -qE "^TAKEN RED ${deed}:( |\$)" "$o"; say $? "$n $deed: $what: $(grep "^TAKEN [a-zA-Z]* ${deed}:" "$o" | cut -c1-120 | tr '\n' ';')";;
+    esac
+done < list
 exit 0

@@ -11,7 +11,7 @@ tools/build.sh kernel --config ci --set CHUNK_WEBKIT=y   # ...and bake /webkit/j
 tools/test-interactive.sh ls-jsc       # the device gate
 
 tools/forage.sh engine                 # the whole of WebKit's Source, and the browser's libraries
-tools/build.sh webkit                  # WebCore, WebKit2 and the browser (usr/boosty): hours on a small machine
+tools/build.sh webkit                  # WebCore, WebKit2 and pagepaint: hours on a small machine
 tools/test-interactive.sh ls-webkit    # after a kernel build with CHUNK_WEBKIT=y, which bakes what is staged
 ```
 
@@ -20,8 +20,6 @@ tools/test-interactive.sh ls-webkit    # after a kernel build with CHUNK_WEBKIT=
 `PORT=Thylacine` also builds for the ARM Linux host that builds it (Debian or Ubuntu with clang, and the distribution's
 harfbuzz, ICU, png, jpeg, webp, xml2, sqlite, freetype, fontconfig, curl, psl and OpenSSL). It is a way to look at a
 page, and to ask what no page can ask on the device; it is not a check of the device.
-A page's process gives up its root there by a user namespace, which Ubuntu refuses to unprivileged programs until
-`sysctl kernel.apparmor_restrict_unprivileged_userns=0`; it says so when it could not.
 
 ```
 sed -i '/HyphaCalls/d' "$WEBKITFORK/Source/WTF/wtf/PlatformThylacine.cmake"    # the system calls that Linux has not
@@ -36,9 +34,6 @@ bash tests/linux/storetest.sh "$PWD/b" "$PWD/tests/linux/storetest.cpp" "$PWD/st
 which cookie goes where, over a test server with several names (`sites.html`, `keepserve.py`). With `TRUST=1` it makes
 the machine trust the server's certificate and writes names into `/etc/hosts`: for a machine that is thrown away. `storetest.cpp`
 asks the engine's cookie store and its list of https hosts directly.
-
-`bash tests/linux/confinetest.sh "$PWD/b/bin/pagepaint" born` looks at the engine's processes from outside while a page goes on: what each
-has for a root, an environment and descriptors, what becomes of a child's words, and which local files a page reads.
 
 `CHUNK_WEBKIT` defaults OFF: on an 8-core / 8 GiB host ICU and JavaScriptCore took about 40 min
 cold when first measured, and 5 min on 2026-12-25, with nothing beside them and ICU's host tools
@@ -90,5 +85,3 @@ What each patch changes, and why, is recorded in `docs/browser-status.md`.
 | 0010 | WebCore: the conditions the port shares, keys, user agent, certificates | `webkit` |
 | 0011 | WebKit2: one program for every process, input, `WKPagePaint`, the pasteboard | `webkit` |
 | 0012 | `pagepaint`, the program that paints a page without a display | `webkit` |
-| 0013 | the engine's two processes without a root, an environment or a terminal of their user's; the browser reads local pages itself | `webkit` |
-| 0014 | what a window asks of the port: keys, the pointer, the wheel, text selected by mouse, the caret, the controls' font; the target `Boosty` (its source is `usr/boosty`) | `webkit` |

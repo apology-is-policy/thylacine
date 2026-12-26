@@ -18,7 +18,7 @@ updated: 2026-12-26
 ---
 ## Purpose
 
-The aggregating `/dev` directory: one Dev serving eleven leaves and four
+The aggregating `/dev` directory: one Dev serving twelve leaves and four
 mount-point stubs, so that `/dev` is a walkable path rather than a set of
 separate mounts.
 
@@ -129,6 +129,15 @@ Spoor including never-opened walk intermediates and path-only handles, and only
 the one that actually minted carries that flag. Because close runs at the last
 handle reference, a renderer that dies with the fd still open disarms through
 the close-at-exit path.
+
+### The seat's file is a thing to poll
+
+`/dev/seat` (2026-12-25, `dec-2026-12-25-pollable-waits`) opens for the seat service alone
+(`proc_is_seat_service`) and is 0600. A read or a write answers -1: what changed is asked for with
+`SYS_TRUSTED_SEAT`, whose checks are its own. The poll goes to `proc_seat_poll`, which checks the
+role again under the lock the seat lives under, because an opened Spoor can be inherited and the role
+cannot; anybody else reads POLLNVAL and lists no hook, so the seat's timing is nobody else's either.
+Test: `devdev.seat_gate`.
 
 ### The renderer may mint a control fd, but only for one verb
 

@@ -14,7 +14,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/PTY-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -77,7 +77,8 @@ socket is a descriptor like the others here ([[sub-pouch-net]]).
 flags round-trip (ICANON / ECHO / ISIG in `c_lflag`, ICRNL in `c_iflag`,
 OPOST+ONLCR in `c_oflag`); every other bit and every `c_cc` slot is
 accepted-and-ignored on set, and reported at a fixed cooked baseline on
-get (VINTR ^C, VQUIT ^\, VSUSP ^Z, VERASE DEL, VMIN 1, VTIME 0).
+get (VINTR ^C, VQUIT ^\, VSUSP ^Z, VEOF ^D, VERASE DEL, VMIN 1, VTIME 0; VKILL is 0,
+the ldisc has none).
 `cfmakeraw` + `tcsetattr` works because it clears exactly those five.
 All three TCSETS variants collapse onto the one atomic ctl write —
 drain/flush distinctions are moot because a pts write lands in the peer

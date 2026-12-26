@@ -490,7 +490,7 @@ a tail that neither sleeps nor is switched out at an interrupt return.
 **Amended at thread-model C1 (2026-10-22).** Exec frees no peer itself. Each
 peer is freed by the resume path of its own last switch-out (ARCH 7.3.2), so
 the commit waits until the caller is the only thread on the list
-(`proc_exec_wait_alone`, `thread_count == 1` under the Proc's thread lock) and
+(`proc_wait_alone`, `thread_count == 1` under the Proc's thread lock) and
 re-checks that, with the live count, at the swap. The bound is the same: one
 switch and one free per remaining peer, each on its own CPU.
 
@@ -1105,6 +1105,14 @@ before the parent's `WNOHANG`. The window is a handful of instructions against a
 whole context-switch-in, so the failing kernel loses it overwhelmingly, which
 the probe above measured rather than assumed. Determinism lives in
 `fork.vfork_release`, which drives the predicate directly.
+
+**Amended 2026-12-26.** Leg I no longer asks with `WNOHANG`. An exiting child
+leaves the address space, which releases its parent, before it is a zombie (ARCH
+7.9), so a parent that asks at once may hear 0: 40 of 20,000 did on the Pi, and
+none before exits did that. The child sleeps 20 ms now and then makes its last
+store, and the parent looks for that store first thing after the fork: a kernel
+that lets it go too early shows 0 there. The reap waits. Linux releases a vfork
+parent at the same point.
 
 ##### What the self-audit found: a dangling `child` past the park
 

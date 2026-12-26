@@ -64,9 +64,13 @@ __attribute__((unused)) static void mycelium_release(struct offer *o){assert(!lo
 static void lock_owners_on_close(struct HandleTable *t,enum kobj_kind k,void *o){assert(!locked && t==&proc.table && k==KOBJ_PROCESS);assert(atomic_load(&((struct Object*)o)->refs)>0);atomic_fetch_add(&g_lock_hook_calls,1);step=1;} /* outside the lock, before the release */
 static int handle_fd_drop(struct HandleTable *t,enum kobj_kind k,void *o,bool heard){assert(!locked && t==&proc.table && k==KOBJ_PROCESS && o && !heard && step==1);step=2;return 0;} /* a replace hands the answer to no program */
 /* Every file here costs one page, taken as its slot goes and given back only after the release. */
-static _Thread_local int released;
-static struct held_out held_leave_locked(struct HandleTable *t,hidx_t h){assert(locked && t->slots[h].magic==HANDLE_MAGIC);if(h==g_joined)return (struct held_out){0,0};t->held_pages++;t->held_loose++;released=0;return (struct held_out){1,&ended};}
-__attribute__((unused)) static void held_uncharge_locked(struct HandleTable *t,u32 n){assert(locked && released && n==1 && t->held_pages>=n);t->held_pages-=n;}
+static _Thread_local int released,given;
+/* The claim on what the object keeps in memory: named while the slot still holds the object, settled once, after its pages are back. */
+struct retain_claim {void *unit;};static atomic_int g_named,g_owing;
+__attribute__((unused)) static struct retain_claim handle_claim_name(const struct HandleTable *t,enum kobj_kind k,void *o){assert(!locked && t==&proc.table && k==KOBJ_PROCESS && step==1);assert(atomic_load(&((struct Object*)o)->refs)>0);atomic_fetch_add(&g_named,1);atomic_fetch_add(&g_owing,1);return (struct retain_claim){o};}
+__attribute__((unused)) static void retain_settle(struct retain_claim *c){assert(!locked && c->unit && step==0 && given);c->unit=0;atomic_fetch_sub(&g_owing,1);}
+static struct held_out held_leave_locked(struct HandleTable *t,hidx_t h){assert(locked && t->slots[h].magic==HANDLE_MAGIC);if(h==g_joined)return (struct held_out){0,0};t->held_pages++;t->held_loose++;released=given=0;return (struct held_out){1,&ended};}
+__attribute__((unused)) static void held_uncharge_locked(struct HandleTable *t,u32 n){assert(locked && released && n==1 && t->held_pages>=n);t->held_pages-=n;given=1;}
 static void table_lock(struct HandleTable *t){spin_lock(&t->lock);}
 static int handle_release_owner(enum kobj_kind k,void *o){assert(step==3);step=0;released=1;return handle_release_obj(k,o);}
 static _Thread_local int g_noted=-1,g_from=-1; /* the last number a walk was told of, in place already and still under the lock, and the one it comes from */
@@ -148,5 +152,6 @@ int main(void){
  assert(atomic_load(&objects[0].refs)==0 && atomic_load(&objects[1].refs)==0);
  assert(proc.table.held_pages==0 && proc.table.held_loose==0 && proc.table.joins>0);
  assert(atomic_load(&g_ended)==atomic_load(&g_lock_hook_calls));
+ assert(atomic_load(&g_named)==atomic_load(&g_lock_hook_calls) && atomic_load(&g_owing)==0);
  puts("PASS actual target replacement, move and expected target: rights, flags, errors, references, full table, 20000 concurrent close/reuse iterations");
 }

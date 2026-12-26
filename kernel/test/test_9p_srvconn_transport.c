@@ -43,6 +43,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/loom.h>
 #include <thylacine/dev9p.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/path.h>
 #include <thylacine/pipe.h>
 #include <thylacine/poll.h>
@@ -1480,7 +1481,7 @@ _Static_assert(__builtin_offsetof(struct bp_async, rpc) == 0,
 
 static struct Proc    *g_bp_proc;
 // SRVCONN_MSIZE bytes each, on the heap, allocated once and never freed: every static
-// counts against the image's 8 MiB window (the UBSan build sits near it), and a writer
+// counts against the kernel's window (ARCH 6.2; the image with the tests sits near it), and a writer
 // thread that outlives a failed test still reads g_bp_data, so test_scratch will not do.
 static u8             *g_bp_data;
 static u8             *g_bp_req;
@@ -2489,7 +2490,7 @@ static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t 
             r.pins = burrow_handle_count(v);
             if (r.va > 0) r.again = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
         }
-        struct Burrow *left = weft_share_claim_from(geom.share_id, proc_stripes(sharer));
+        struct Burrow *left = weft_share_claim_from(geom.share_id, proc_stripes(sharer), NULL);
         r.kept = left == v;
         if (left) burrow_unref(left);
         srvconn_teardown(cn);          // the root's Tclunk then fails fast
@@ -2683,10 +2684,15 @@ static struct sc_cape_seen sc_attach_marked_9p_conn(bool mark_cape, bool mark_re
 // A second attach on a conn the kernel already took is refused (bare -1)
 // before it writes a byte or the deadline: two kernel clients on one session
 // would share its tag space and its server's fid table, and the second
-// Tversion abandons the first mount's fids. The first mount is left as it was.
+// Tversion abandons the first mount's fids. The first mount is left as it was, and
+// its attacher pays for the one session.
 void test_9p_srvconn_transport_second_attach_refused(void) {
     struct Proc *client = make_test_proc();
-    TEST_ASSERT(client != NULL, "premise: proc");
+    struct MemoryAccount *mine = account_child(account_root());
+    TEST_ASSERT(client != NULL && mine != NULL, "premise: proc and account");
+    client->principal_id = 4242u;
+    test_proc_adopt(client, mine);
+    u64 paid = 0, paid2 = 1;
     struct SrvConn *cn = srvconn_create(0, client->pid, PRINCIPAL_INVALID, false, 0,
                                         PRINCIPAL_INVALID, SRVCONN_MSIZE);
     bool staged = cn && sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
@@ -2698,10 +2704,12 @@ void test_9p_srvconn_transport_second_attach_refused(void) {
     int ref = 0, ref2 = -1;
     bool live = false, c1_live = false;
     if (root1) {
+        paid = account_used(mine, CLASS_META);
         produced = cn->c2s.produced;
         deadline = cn->client_deadline_ns;
         ref = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
         root2 = srvconn_attach_dev9p_root(cn, NULL, 0, client, 0, &err2);
+        paid2 = account_used(mine, CLASS_META);
         produced2 = cn->c2s.produced;
         deadline2 = cn->client_deadline_ns;
         ref2 = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
@@ -2714,9 +2722,14 @@ void test_9p_srvconn_transport_second_attach_refused(void) {
     if (root1) spoor_clunk(root1);
     if (cn) srvconn_unref(cn);
     drop_test_proc(client);
+    const u64 owed = account_used(mine, CLASS_META);
+    account_unref(mine);
     TEST_ASSERT(staged, "premise: srvconn_create, Rversion and Rattach staged");
     TEST_ASSERT(root1 != NULL, "premise: the first attach");
+    TEST_ASSERT(paid > 0, "which its attacher pays for");
     TEST_ASSERT(root2 == NULL, "the second attach on the taken conn was refused");
+    TEST_EXPECT_EQ(paid2, paid, "and paid for by nobody");
+    TEST_EXPECT_EQ(owed, 0ull, "with the first mount gone nothing is owed");
     TEST_EXPECT_EQ(err2, 0, "with no errno: the bare -1");
     TEST_EXPECT_EQ(produced2, produced, "before it wrote a byte to c2s");
     TEST_EXPECT_EQ(deadline2, deadline, "or the deadline");

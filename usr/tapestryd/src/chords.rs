@@ -487,6 +487,17 @@ fn parse_combo(combo: &str) -> Result<(u16, bool), ()> {
 // aarch64-asm, so `cargo test` cannot host-build it -- these document the
 // grammar + the rebind/swallow-set invariant; the in-guest witness is
 // ls-gfx-chords.exp).
+/// How long the close chord waits for a rail that went. Its owner makes another in its next pass,
+/// so one that is not back by then has an owner that does not answer, or no memory for it.
+pub const RAIL_BACK_NS: u64 = 5_000_000_000;
+
+/// Whether the compositor closes a pane itself, with nobody asked, when no rail takes the close chord.
+/// `asker`: a declared session under the profile that has a rail; `went`: when its last one did, if it
+/// had one.
+pub fn closes_unasked(asker: bool, went: Option<u64>, now: u64) -> bool {
+    !asker || went.is_none_or(|at| now.saturating_sub(at) >= RAIL_BACK_NS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,6 +677,17 @@ mod tests {
             assert_eq!(action_name(a), name);
         }
         assert_eq!(key_name(1), None, "a code the grammar cannot name");
+    }
+
+    #[test]
+    fn a_close_waits_for_a_rail_that_went_and_not_for_ever() {
+        let at = 7_000_000_000;
+        assert!(!closes_unasked(true, Some(at), at));
+        assert!(!closes_unasked(true, Some(at), at + RAIL_BACK_NS - 1));
+        assert!(closes_unasked(true, Some(at), at + RAIL_BACK_NS), "its owner does not bring it back");
+        assert!(closes_unasked(true, None, at), "there never was one to ask on");
+        assert!(closes_unasked(false, Some(at), at), "nobody asks");
+        assert!(!closes_unasked(true, Some(at), at - 1), "the clock was read before");
     }
 
     #[test]

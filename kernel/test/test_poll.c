@@ -28,6 +28,7 @@
 #include <thylacine/devsrv.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/irqfwd.h>
 #include <thylacine/notes.h>
 #include <thylacine/pipe.h>
 #include <thylacine/poll.h>
@@ -44,6 +45,7 @@
 
 // V-5c-2: poll.sleep_for_waits MEASURES the sleep, so it needs the clock.
 #include "../../arch/arm64/exception.h"
+#include "../../arch/arm64/gic.h"          // gic_send_ipi
 #include "../../arch/arm64/timer.h"
 #include "../../arch/arm64/uaccess.h"
 #include <thylacine/vivarium.h>
@@ -1526,6 +1528,92 @@ void test_poll_timeout_survives_a_busy_list(void) {
     drop_test_proc(p);
 }
 
+// Objects that are ready by the clock alone, each at its own time (specs/poll_due.tla). A time
+// counts from the asking that names it, so a CPU that stands still between two of them leaves
+// none out. The second object moves its time once, when it is asked after the first one came.
+#define DUE_MS          (1000ull * 1000ull)
+#define DUE_OBJS        3
+static u64 g_due_in[DUE_OBJS], g_due_at[DUE_OBJS], g_due_again;
+static u32 g_due_asked[DUE_OBJS];
+
+static short due_poll(struct Spoor *c, short events, struct poll_waiter *pw) {
+    u64 i = c->qid.path, now = timer_now_ns();
+    if (g_due_asked[i]++ == 0u) {
+        g_due_at[i] = now + g_due_in[i];
+    } else if (now >= g_due_at[i] && g_due_again) {
+        g_due_at[i] = now + g_due_again;
+        g_due_again = 0;
+    }
+    if (now >= g_due_at[i]) return (short)(events & POLLIN);
+    poll_waiter_due(pw, g_due_at[i]);
+    return 0;
+}
+
+static struct Dev g_due_dev = {
+    .dc   = (int)'~',
+    .name = "polldue",
+    .poll = due_poll,
+};
+
+static hidx_t due_object(struct Proc *p, u32 i, u64 in_ms) {
+    struct Spoor *sp = dev_simple_attach(&g_due_dev, 0);
+    if (!sp) return -1;
+    sp->qid.path   = i;
+    g_due_in[i]    = in_ms * DUE_MS;
+    g_due_asked[i] = 0;
+    return install_spoor(p, sp, RIGHT_READ);
+}
+
+void test_poll_the_first_due_time_ends_the_park(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    // Neither the first asked nor the last, so neither the first time named nor the last is it.
+    static const u64 in_ms[DUE_OBJS] = { 3000, 10, 4000 };
+    struct pollfd fds[DUE_OBJS];
+    for (u32 i = 0; i < DUE_OBJS; i++) {
+        fds[i] = (struct pollfd){ .fd = due_object(p, i, in_ms[i]), .events = POLLIN };
+        TEST_ASSERT(fds[i].fd >= 0, "due fd installed");
+    }
+    g_due_again = 50 * DUE_MS;
+    u64 t0 = timer_now_ns();
+    s64 rc = sys_poll_for_proc(p, fds, DUE_OBJS, 10000);
+    u64 took = timer_now_ns() - t0;
+    drop_test_proc(p);
+
+    TEST_EXPECT_EQ(rc, 1L, "one object is ready");
+    TEST_ASSERT(fds[1].revents == POLLIN && !fds[0].revents && !fds[2].revents, "the one that came first");
+    TEST_ASSERT(took >= 60 * DUE_MS && took < 3000 * DUE_MS, "at its later time, and not at another's");
+    // Asked at the start, at the time it moved, and at the one it moved to. A park that ended at
+    // the old time again and again would ask without a rest.
+    TEST_ASSERT(g_due_asked[1] >= 3 && g_due_asked[1] <= 6, "a time that is past ends one park");
+}
+
+// The due time beside the call's own: the earlier of the two ends the park, and a call without a
+// deadline has the due time alone.
+void test_poll_a_due_time_beside_the_deadline(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    struct pollfd fd = { .fd = due_object(p, 0, 3000), .events = POLLIN };
+    TEST_ASSERT(fd.fd >= 0, "due fd installed");
+    g_due_again = 0;
+    u64 t0 = timer_now_ns();
+    s64 rc = sys_poll_for_proc(p, &fd, 1, 20);
+    u64 took = timer_now_ns() - t0;
+    TEST_EXPECT_EQ(rc, 0L, "the deadline came before the object");
+    TEST_ASSERT(took >= 20 * DUE_MS && took < 3000 * DUE_MS, "and ended the call, not the later due time");
+
+    // On a thread of its own, which a kernel that sleeps for ever keeps.
+    g_cp_proc = p;         g_cp_fd = due_object(p, 0, 10);
+    g_cp_events = POLLIN;  g_cp_timeout = -1;
+    g_cp_result = -999;    g_cp_revents = 0;
+    TEST_ASSERT(g_cp_fd >= 0, "due fd installed");
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL, /*dead_now=*/false), "poller");
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
+    TEST_ASSERT(poll_reap(), "a poll without a deadline ends at the due time");
+    TEST_EXPECT_EQ(g_cp_result, 1L, "with the object ready");
+    drop_test_proc(p);
+}
+
 // A dying poller is not held by a producer's noise, and a stopped one parks
 // (specs/poll.tla DeathTerminates / StopHonoured; B-0 audit round 4 F2).
 // tsleep's own die-check and stop detour sit BEHIND its cond test, so a
@@ -1699,6 +1787,44 @@ void test_poll_noise_keeps_it_looping(void) {
     }
     pn_finish(poller);
     TEST_ASSERT(err == NULL, err ? err : "point");
+}
+
+// A continue of the job marks each of its threads (Thread.job_continued), and the mark ends
+// the wait of a terminal's reader (poll_readable). Any other poll goes on: a 0 from one
+// without a timeout would be the end of a wait that has no end.
+static bool pn_mark_continued(int tid) {
+    irq_state_t s = proc_threads_lock(g_pn_proc);
+    struct Thread *t = g_pn_proc->threads;
+    bool there = t && t->tid == tid;
+    if (there) __atomic_store_n(&t->job_continued, true, __ATOMIC_RELEASE);
+    proc_threads_unlock(g_pn_proc, s);
+    return there;
+}
+
+void test_poll_a_continue_ends_no_plain_poll(void) {
+    int poller = pn_start();
+    const char *err = poller ? NULL : "poller setup";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_busy_samples >= 3);
+        if (g_busy_samples < 3) err = "non-vacuous: the poller is circling on the noise";
+    }
+    if (!err && !pn_mark_continued(poller)) err = "the poller's thread is there to mark";
+    if (!err) {
+        u64 s0 = g_busy_samples;
+        TEST_YIELD_UNTIL_SOFT(g_busy_samples - s0 >= 3);
+        if (__atomic_load_n(&g_pn_result, __ATOMIC_ACQUIRE) != -999)
+            err = "a continue ended a poll that has no timeout";
+        else if (g_busy_samples - s0 < 3)
+            err = "the marked poll goes on sampling";
+    }
+    if (!err) {
+        g_busy_ready = true;
+        poll_waiter_list_wake(&g_busy_list);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_pn_result, __ATOMIC_ACQUIRE) != -999);
+        if (g_pn_result != 1 || g_pn_revents != POLLIN) err = "readiness ends it";
+    }
+    pn_finish(poller);
+    TEST_ASSERT(err == NULL, err ? err : "continue");
 }
 
 // A timed poll under the same noise returns 0 AT its deadline: the point does
@@ -1946,7 +2072,7 @@ void test_poll_arrays_are_counted_on_the_proc(void) {
     for (u32 k = 0; k < PB_CALLS; k++)
         TEST_EXPECT_EQ(g_pb.last[k], k < PB_PSELECT ? (s64)POLL_MAX_NFDS : 0ll,
                        "each call is served once the budget holds its arrays");
-    TEST_ASSERT(g_pb.least[PB_SLOTS] >= 18u && g_pb.least[PB_SLOTS] <= 22u, "the slots' pages");
+    TEST_ASSERT(g_pb.least[PB_SLOTS] >= 20u && g_pb.least[PB_SLOTS] <= 24u, "the slots' pages");
     _Static_assert(POLL_MAX_NFDS * sizeof(struct pollfd) == 2u * PAGE_SIZE &&
                    POLL_MAX_NFDS * sizeof(void *) == 2u * PAGE_SIZE &&
                    POLL_MAX_NFDS * sizeof(s32) == PAGE_SIZE, "2, 2 and 1 page");
@@ -2721,10 +2847,11 @@ void test_poll_owed_records_chain_once_and_cancel(void) {
 
     struct poll_waiter mark;
     struct poll_waiter_list *l = poll_owed_begin(&c, &mark);
-    TEST_ASSERT(l == &g_tpw_list && a.chain == NULL && c.head == NULL,
-        "begin pops the record and returns its list");
-    TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(l), 1u, "with the bookmark listed");
-    poll_waiter_list_wake_from(l, &mark);
+    bool popped = l == &g_tpw_list && a.chain == NULL && c.head == NULL;
+    u32  during = popped ? poll_waiter_list_marks_for_test(l) : 0u;
+    if (l) poll_waiter_list_wake_from(l, &mark);
+    TEST_ASSERT(popped, "begin pops the record and returns its list");
+    TEST_EXPECT_EQ(during, 1u, "with the bookmark listed");
     TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(l), 0u, "the finished walk unlisted it");
     TEST_ASSERT(poll_owed_begin(&c, &mark) == NULL, "nothing owed: begin returns NULL");
 }
@@ -2764,19 +2891,22 @@ void test_poll_notes_post_under_the_table_lock_owes_its_walk(void) {
     bool owed = p->notes->owed.chain != NULL;
     bool early = pw.ready;
     proc_table_lock_release(s);
-    TEST_EXPECT_EQ(rc, 0, "the post landed");
-    TEST_ASSERT(owed, "a post under the table lock owes the queue's walk");
-    TEST_ASSERT(!early, "and walks nothing under it");
-    TEST_ASSERT(pw.ready, "the release walked it");
-    TEST_ASSERT(p->notes->owed.chain == NULL, "nothing is owed after");
+    bool walked = pw.ready, none = p->notes->owed.chain == NULL;
 
     pw.ready = false;
-    TEST_EXPECT_EQ(notes_post(p, "pipe", 2u, NULL, true), 0, "an unlocked post");
-    TEST_ASSERT(pw.ready && p->notes->owed.chain == NULL, "walks in the call");
+    int  rc2    = notes_post(p, "pipe", 2u, NULL, true);
+    bool direct = pw.ready && p->notes->owed.chain == NULL;
 
     poll_waiter_list_unregister(&pw);
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
+    TEST_EXPECT_EQ(rc, 0, "the post landed");
+    TEST_ASSERT(owed, "a post under the table lock owes the queue's walk");
+    TEST_ASSERT(!early, "and walks nothing under it");
+    TEST_ASSERT(walked, "the release walked it");
+    TEST_ASSERT(none, "nothing is owed after");
+    TEST_EXPECT_EQ(rc2, 0, "an unlocked post");
+    TEST_ASSERT(direct, "walks in the call");
 }
 
 // The child chains its own records on a chain no thread drains, then exits:
@@ -2822,12 +2952,13 @@ void test_poll_cons_episode_walks_owed_under_the_table_lock(void) {
     for (struct poll_owed *o = current_thread()->table_owed.head; o; o = o->next) owed++;
     bool early = pw.ready;
     proc_table_lock_release(s);
+    bool walked = pw.ready, none = current_thread()->table_owed.head == NULL;
+    poll_waiter_list_unregister(&pw);
 
     TEST_EXPECT_EQ(owed, 4u, "a transition under the table lock owes all four console walks");
     TEST_ASSERT(!early, "and walks none of them under it");
-    TEST_ASSERT(pw.ready, "the release walked them");
-    TEST_ASSERT(current_thread()->table_owed.head == NULL, "nothing is owed after");
-    poll_waiter_list_unregister(&pw);
+    TEST_ASSERT(walked, "the release walked them");
+    TEST_ASSERT(none, "nothing is owed after");
 }
 
 // =============================================================================
@@ -3054,14 +3185,16 @@ void test_poll_srvconn_send_under_a_client_lock_owes_its_walk(void) {
     bool early = pw.ready;
     int held = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
     poll_defer_exit();
+    bool walked = pw.ready;
+    int  left   = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
+    poll_waiter_list_unregister(&pw);
+    srvconn_unref(cn);
     TEST_EXPECT_EQ(put, (long)sizeof(frame), "the frame went in");
     TEST_ASSERT(owed, "the send under the lock owed the conn's walk");
     TEST_ASSERT(!early, "and walked nothing under it");
     TEST_EXPECT_EQ(held, 2, "the owed walk holds a conn reference");
-    TEST_ASSERT(pw.ready, "the release walked it");
-    TEST_EXPECT_EQ(__atomic_load_n(&cn->ref, __ATOMIC_RELAXED), 1, "and dropped the reference");
-    poll_waiter_list_unregister(&pw);
-    srvconn_unref(cn);
+    TEST_ASSERT(walked, "the release walked it");
+    TEST_EXPECT_EQ(left, 1, "and dropped the reference");
 }
 
 // p9_client_close: the transport's close tears the conn down and drops its
@@ -3111,14 +3244,12 @@ void test_poll_pipe_hangup_under_a_client_lock_owes_its_walk(void) {
     rendez_init(&r);
     poll_waiter_init(&pw, &r);
     short rev = rd->dev->poll(rd, POLLIN, &pw);
-    TEST_EXPECT_EQ(rev & (POLLIN | POLLHUP), 0, "an empty pipe is not ready; the hook is listed");
 
     poll_defer_enter();
-    TEST_ASSERT(pipe_hangup_write(wr), "the hangup");
+    bool hung  = pipe_hangup_write(wr);
     bool early = pw.ready;
     poll_defer_exit();
-    TEST_ASSERT(!early, "the hangup under the lock walked nothing");
-    TEST_ASSERT(pw.ready, "the release walked the ring");
+    bool walked = pw.ready;
     poll_waiter_list_unregister(&pw);
 
     pw.ready = false;
@@ -3130,6 +3261,10 @@ void test_poll_pipe_hangup_under_a_client_lock_owes_its_walk(void) {
     spoor_clunk(rd);
     u64 freed_held = pipe_total_freed();
     poll_defer_exit();
+    TEST_EXPECT_EQ(rev & (POLLIN | POLLHUP), 0, "an empty pipe is not ready; the hook is listed");
+    TEST_ASSERT(hung, "the hangup");
+    TEST_ASSERT(!early, "the hangup under the lock walked nothing");
+    TEST_ASSERT(walked, "the release walked the ring");
     TEST_EXPECT_EQ(freed_held, freed0, "the owed walk kept the ring past both closes");
     TEST_EXPECT_EQ(pipe_total_freed(), freed0 + 1u, "the drain's put freed it");
 }
@@ -3244,6 +3379,113 @@ void test_poll_await_yields_to_a_drainer_on_its_cpu(void) {
 // not freed -- the srv registry or the console may still name them.
 bool test_poll_owns_thread(const struct test_dying *d) {
     return d == &g_poll_slot;
+}
+
+// =============================================================================
+// Interrupt handles (ARCHITECTURE 23.3). A PCI endpoint's own states are
+// test_pci_irq.c's.
+// =============================================================================
+
+// What poll says of an interrupt handle, and that it takes nothing.
+void test_poll_irq_handle(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
+    TEST_ASSERT(k != NULL, "an interrupt object");
+    kobj_irq_ref(k);
+    hidx_t waits = handle_alloc(p, KOBJ_IRQ, RIGHT_READ | RIGHT_SIGNAL, k);
+    hidx_t looks = handle_alloc(p, KOBJ_IRQ, RIGHT_READ, k);
+    TEST_ASSERT(waits >= 0 && looks >= 0, "two handles on it");
+
+    struct pollfd one[1] = { { .fd = waits, .events = POLLIN } };
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, one, 1, 0), 0L, "nothing has fired");
+    TEST_EXPECT_EQ((s64)one[0].revents, 0L, "and it says nothing");
+
+    irqfwd_test_dispatch(IPI_IRQFWD_TEST, NULL);
+    for (int i = 0; i < 2; i++) {
+        TEST_EXPECT_EQ(sys_poll_for_proc(p, one, 1, 0), 1L, "a fire is ready");
+        TEST_EXPECT_EQ((s64)one[0].revents, (s64)POLLIN, "as POLLIN, and it stays");
+    }
+    one[0].events = POLLOUT;
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, one, 1, 0), 0L, "a caller that did not ask is not told");
+
+    struct pollfd right[1] = { { .fd = looks, .events = POLLIN } };
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, right, 1, 0), 1L, "without WAIT's right");
+    TEST_EXPECT_EQ((s64)right[0].revents, (s64)POLLNVAL, "the handle cannot be polled");
+
+    TEST_EXPECT_EQ(kobj_irq_wait_timed(k, 1), 1u, "WAIT still has the count");
+    one[0].events = POLLIN;
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, one, 1, 0), 0L, "and took it");
+    drop_test_proc(p);
+}
+
+// One poll call at a time, however often it names the handle.
+void test_poll_irq_one_call(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
+    TEST_ASSERT(k != NULL, "an interrupt object");
+    hidx_t h = handle_alloc(p, KOBJ_IRQ, RIGHT_SIGNAL, k);
+    TEST_ASSERT(h >= 0, "its handle");
+
+    struct pollfd twice[2] = { { .fd = h, .events = POLLIN }, { .fd = h, .events = POLLIN } };
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, twice, 2, 10), 0L, "a handle named twice waits its time");
+    TEST_ASSERT(twice[0].revents == 0 && twice[1].revents == 0, "and is refused in neither place");
+    TEST_ASSERT(poll_waiter_list_empty(&k->poll_list), "and leaves no hook");
+
+    struct Rendez r;
+    struct poll_waiter other;
+    rendez_init(&r);
+    poll_waiter_init(&other, &r);
+    TEST_EXPECT_EQ((s64)kobj_irq_poll(k, POLLIN, &other), 0L, "another call's hook goes on");
+    TEST_ASSERT(other.list == &k->poll_list, "the handle's list has it");
+    s64 rc = sys_poll_for_proc(p, twice, 2, 1000);
+    s16 r0 = twice[0].revents, r1 = twice[1].revents;
+    irqfwd_test_dispatch(IPI_IRQFWD_TEST, NULL);
+    bool flagged = other.ready;
+    poll_waiter_list_unregister(&other);
+    TEST_EXPECT_EQ(rc, 2L, "a second call is answered at once");
+    TEST_ASSERT(r0 == POLLERR && r1 == POLLERR, "with POLLERR");
+    TEST_ASSERT(flagged, "and the first keeps its wake");
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, twice, 1, 1000), 1L, "with that hook gone the handle polls again");
+    TEST_EXPECT_EQ((s64)twice[0].revents, (s64)POLLIN, "and has the fire");
+    drop_test_proc(p);
+}
+
+// The wake runs in the interrupt handler: a real SGI ends a poll that has no end.
+// The handle is closed under it as well: the poll's own reference keeps the object.
+void test_poll_irq_wakes_from_handler(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    u64 live = kobj_irq_live_count();
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
+    TEST_ASSERT(k != NULL, "an interrupt object");
+    hidx_t h = handle_alloc(p, KOBJ_IRQ, RIGHT_SIGNAL, k);
+    TEST_ASSERT(h >= 0, "its handle");
+
+    for (int closed = 0; closed < 2; closed++) {
+        g_pollee_proc  = p;
+        g_pollee_fd    = h;
+        g_poll_revents = 0;
+        __atomic_store_n(&g_poll_result, -999, __ATOMIC_RELEASE);
+        TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_forever_entry, NULL,
+                                     /*dead_now=*/false), "start the poller");
+        TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+        TEST_ASSERT(!poll_waiter_list_empty(&k->poll_list), "its hook is on the handle");
+        if (closed) {
+            TEST_EXPECT_EQ(handle_close(p, h), 0, "the handle is closed under the poll");
+            TEST_EXPECT_EQ(kobj_irq_live_count(), live + 1, "which keeps the object");
+        }
+        TEST_ASSERT(gic_send_ipi(smp_cpu_idx_self(), IPI_IRQFWD_TEST), "fire");
+        TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
+        TEST_EXPECT_EQ(g_poll_result, 1L, "the poll ended");
+        TEST_EXPECT_EQ((s64)g_poll_revents, (s64)(closed ? POLLNVAL : POLLIN),
+                       "with the fire, or with the handle gone");
+        TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
+        if (!closed) TEST_ASSERT(kobj_irq_wait_timed(k, 1) >= 1, "WAIT takes the count");
+    }
+    TEST_EXPECT_EQ(kobj_irq_live_count(), live, "the poll's reference was the last");
+    drop_test_proc(p);
 }
 
 // The calls themselves with 2^32 ms, which is 49.7 days. Cut to 32 bits anywhere on its way it

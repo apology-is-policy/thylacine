@@ -10,7 +10,7 @@
 //                                 usr/scripts/aarch64-userspace.ld keeps it
 //                                 alive across the rlib boundary so the
 //                                 binary doesn't need to redeclare it.
-//   - #[panic_handler]          — default impl tail-calls t_exits(1). A
+//   - #[panic_handler]          — says where in one line, then t_exits(1). A
 //                                 binary that wants a richer handler depends
 //                                 on libthyla-rs with `default-features =
 //                                 false` and provides its own (Phase 5+
@@ -114,6 +114,8 @@ pub mod hardware;
 pub mod identity;
 pub mod io;
 pub mod jit;
+#[cfg_attr(feature = "host-test", allow(dead_code))]
+pub mod last_words;
 pub mod loom;
 pub mod mycelium;
 pub mod net;
@@ -186,7 +188,7 @@ pub const T_SYS_POLL: u64            = 29;
 // of PROC_FLAG_* bits on the spawned child, gated on caller console-attach).
 pub const T_SYS_SPAWN_WITH_PERMS: u64 = 31;
 // P5-hostowner-b-b: register / redeem a pending cap grant via the `cap`
-// device (CORVUS-DESIGN.md §5.5.1). Bridges the kernel's pending grants
+// device (CORVUS-DESIGN.md §5.5.1). Bridges the kernel cap-grant table
 // to userspace until a generic t_open lands.
 pub const T_SYS_CAP_GRANT: u64        = 32;
 pub const T_SYS_CAP_USE: u64          = 33;
@@ -216,7 +218,6 @@ pub const T_SYS_WATERHOLE: u64        = 143;
 pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
 pub const T_SYS_VECTOR_IO: u64        = 146;
-pub const T_SYS_SRV_PEER_CHILD: u64   = 147;
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -942,6 +943,7 @@ pub const T_NOTE_TAKE_TTY_SUSP: u64  = 1 << 17;
 pub const T_NOTE_TAKE_TTY_CONT: u64  = 1 << 18;
 pub const T_NOTE_TAKE_TTY_QUIT: u64  = 1 << 19;
 pub const T_NOTE_TAKE_TTY_HUP: u64   = 1 << 20;
+pub const T_NOTE_TAKE_TTY_TTIN: u64  = 1 << 21;
 
 // NOTE_BIT_* — bit position of each supported note in the per-Thread
 // note_mask. Bit set = defer delivery of that note. Per-Thread, NOT
@@ -951,7 +953,7 @@ pub const T_NOTE_BIT_KILL:       u8 = 1;
 pub const T_NOTE_BIT_PIPE:       u8 = 2;
 pub const T_NOTE_BIT_CHILD_EXIT: u8 = 3;
 pub const T_NOTE_BIT_SNARE:      u8 = 4;
-// The tty:* family -- ONE bit for winch / susp / cont / quit / hup. Unlike
+// The tty:* family -- ONE bit for winch / susp / cont / quit / hup / ttin. Unlike
 // SNARE (bit 4, reserved for v1.x) this one is LOAD-BEARING at v1.0: the
 // tty:* names are in the kernel's g_known_notes, so masking the bit really
 // does defer a ^Z, and the kernel routes an all-masked pgrp's tty:susp to a
@@ -2699,30 +2701,6 @@ pub unsafe fn t_srv_peer(connection_handle: i64, out: *mut TSrvPeerInfo) -> i64 
     x0
 }
 
-// t_srv_peer_child — the same record, of a living direct child of the
-// connection's peer, named by the pid the peer knows it by. For the service's
-// poster only. `stripes` is the child's; `console` says whether the child is
-// console-attached now.
-//
-// Returns 0, or -EACCES (the caller may not make out clearances,
-// T_CAP_GRANT_CLEARANCE), -EBADF (no connection of a service this process posted),
-// -ESRCH (no such living child, or the peer is gone), -EINVAL, -EFAULT.
-//
-// Safety: `out` must point to a writable TSrvPeerInfo.
-#[inline(always)]
-pub unsafe fn t_srv_peer_child(connection_handle: i64, child_pid: u32, out: *mut TSrvPeerInfo) -> i64 {
-    let mut x0: i64 = connection_handle;
-    asm!(
-        svc!(),
-        inlateout("x0") x0,
-        in("x1") child_pid as u64,
-        in("x2") out as u64,
-        in("x8") T_SYS_SRV_PEER_CHILD,
-        options(nostack)
-    );
-    x0
-}
-
 /// The memory account call, docs/SHARED-MEMORY-ACCOUNTING.md section 13. `rec` carries
 /// the record both ways. Returns 0 or a negated errno.
 ///
@@ -2756,6 +2734,36 @@ pub fn t_account_query_of(handle: i32, expected: u64, q: &mut account::AccountQu
     unsafe { t_account(handle as i64, account::ACCOUNT_QUERY as u64, rec, size as u64) }
 }
 
+/// The same with the fid slots and the room of each class behind it.
+pub fn t_account_query3_of(handle: i32, expected: u64, q: &mut account::AccountQuery3) -> i64 {
+    let size = core::mem::size_of::<account::AccountQuery3>();
+    *q = account::AccountQuery3::default();
+    let h = &mut q.q.q.h;
+    h.version = account::ACCOUNT_QUERY_VERSION3;
+    h.size = size as u32;
+    h.incarnation = expected;
+    let rec = q as *mut account::AccountQuery3 as *mut u8;
+    // SAFETY: rec is the whole of an exclusively borrowed record of that size.
+    unsafe { t_account(handle as i64, account::ACCOUNT_QUERY as u64, rec, size as u64) }
+}
+
+/// A handle on the caller's own account that can be queried and polled and nothing else. Returns
+/// it or a negated errno, and writes the account's incarnation, which a query through it names.
+/// It is ready until it is first queried, so to query and then to wait misses nothing.
+pub fn t_account_watch(incarnation: &mut u64) -> i64 {
+    let size = core::mem::size_of::<account::AccountWatchRec>();
+    let mut r = account::AccountWatchRec::default();
+    r.h.version = account::ACCOUNT_VERSION;
+    r.h.size = size as u32;
+    let rec = &mut r as *mut account::AccountWatchRec as *mut u8;
+    // SAFETY: rec is the whole of a local record of that size.
+    let h = unsafe { t_account(account::ACCOUNT_SELF as i64, account::ACCOUNT_WATCH as u64, rec, size as u64) };
+    if h >= 0 {
+        *incarnation = r.h.incarnation;
+    }
+    h
+}
+
 /// Reads the caller's own account into `q`. Returns 0 or a negated errno.
 pub fn t_account_query(q: &mut account::AccountQuery) -> i64 {
     t_account_query_of(account::ACCOUNT_SELF, 0, q)
@@ -2763,7 +2771,8 @@ pub fn t_account_query(q: &mut account::AccountQuery) -> i64 {
 
 /// Makes a child of the account `parent` names, with `expected` its incarnation, or of the
 /// caller's own with `ACCOUNT_SELF` and 0. Returns the child's control handle or a negated
-/// errno, and writes its incarnation to `created`.
+/// errno, and writes its incarnation to `created`. From then on nobody can debug the caller,
+/// as after `t_set_traceable(0)`.
 pub fn t_account_child(parent: i32, expected: u64, created: &mut u64) -> i64 {
     let size = core::mem::size_of::<account::AccountChildRec>();
     let mut r = account::AccountChildRec::default();
@@ -2794,6 +2803,53 @@ pub fn t_account_set_limits(
     let rec = &mut r as *mut account::AccountLimitsRec as *mut u8;
     // SAFETY: rec is the whole of a local record of that size.
     unsafe { t_account(handle as i64, account::ACCOUNT_SET_LIMITS as u64, rec, size as u64) }
+}
+
+fn voucher_op(op: u32, payer: i32, expected: u64, r: &mut account::AccountVoucherRec) -> i64 {
+    let size = core::mem::size_of::<account::AccountVoucherRec>();
+    r.h.version = account::ACCOUNT_VERSION;
+    r.h.size = size as u32;
+    r.h.incarnation = expected;
+    let rec = r as *mut account::AccountVoucherRec as *mut u8;
+    // SAFETY: rec is the whole of an exclusively borrowed record of that size.
+    unsafe { t_account(payer as i64, op as u64, rec, size as u64) }
+}
+
+/// Sets aside what one object of `bytes` takes, on the account `payer` names with `expected`
+/// its incarnation, or on the caller's own with `ACCOUNT_SELF` and 0, for the server of the
+/// connection behind `conn`: the caller's end of it, or any file of a 9P session over it.
+/// Returns 0 or a negated errno, and writes the voucher's number to `id`.
+pub fn t_voucher_create(payer: i32, expected: u64, conn: i32, bytes: u64, id: &mut u64) -> i64 {
+    let mut r = account::AccountVoucherRec { conn, cls: account::CLASS_ALLOC, bytes, ..Default::default() };
+    let rc = voucher_op(account::VOUCHER_CREATE, payer, expected, &mut r);
+    if rc == 0 {
+        *id = r.id;
+    }
+    rc
+}
+
+/// Gives back what is left in voucher `id`. Returns 0 or a negated errno.
+pub fn t_voucher_close(payer: i32, expected: u64, conn: i32, id: u64) -> i64 {
+    let mut r = account::AccountVoucherRec { conn, id, ..Default::default() };
+    voucher_op(account::VOUCHER_CLOSE, payer, expected, &mut r)
+}
+
+/// Allocates `size` bytes of `kind`, a weave or a GPU buffer, paid for by voucher `id` of the
+/// connection whose server's end `conn` is. Returns the handle or a negated errno, with the
+/// reason in `out`.
+pub fn t_allocate_funded(conn: i32, kind: u32, id: u64, size: u64, rights: u32,
+                         out: &mut account::AccountOutcome) -> i64 {
+    let bytes = core::mem::size_of::<account::AccountFundRec>();
+    let mut r = account::AccountFundRec { conn, kind, rights, id, size, ..Default::default() };
+    r.h.version = account::ACCOUNT_VERSION;
+    r.h.size = bytes as u32;
+    let rec = &mut r as *mut account::AccountFundRec as *mut u8;
+    // SAFETY: rec is the whole of a local record of that size.
+    let rc = unsafe {
+        t_account(account::ACCOUNT_SELF as i64, account::ALLOCATE_FUNDED as u64, rec, bytes as u64)
+    };
+    *out = r.out;
+    rc
 }
 
 // =============================================================================
@@ -2850,8 +2906,7 @@ pub unsafe fn t_spawn_with_perms(name: *const u8, name_len: usize,
 //
 // t_cap_grant — register a pending grant for `target_stripes`. Caller
 // must hold CAP_GRANT_HOSTOWNER. Returns 0 on success, -1 on gate fail /
-// bad args / no living process with those stripes. At v1.0 only CAP_HOSTOWNER
-// is grantable.
+// bad args / table full. At v1.0 only CAP_HOSTOWNER is grantable.
 #[inline(always)]
 pub unsafe fn t_cap_grant(cap_mask: u64, target_stripes: u64) -> i64 {
     let mut x0: i64 = cap_mask as i64;
@@ -2889,7 +2944,7 @@ pub unsafe fn t_cap_use(cap_mask: u64) -> i64 {
 // lifetime duration (0 = no time bound); `session_id` is corvus's audit tag
 // (nonzero, fits u32). The target redeems via t_cap_use (SYS_CAP_USE) -> it
 // becomes a legate root. Returns 0 on success, -1 on gate fail / bad args /
-// no living process with those stripes.
+// table full.
 #[inline(always)]
 pub unsafe fn t_cap_grant_clearance(
     cap_mask: u64,
@@ -2917,8 +2972,7 @@ pub unsafe fn t_cap_grant_clearance(
 // must then be within DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE|POWER). Caller must hold
 // CAP_GRANT_CLEARANCE (corvus). The target redeems via t_cap_use; a
 // PROPAGATING grant is redeemable only by a Proc in NO legate scope. Returns
-// 0 on success, -1 on gate fail / bad args / unknown flag / no living process
-// with those stripes.
+// 0 on success, -1 on gate fail / bad args / unknown flag / table full.
 ///
 /// # Safety
 /// A raw syscall: the kernel validates every argument and fails closed, so
@@ -3396,6 +3450,13 @@ pub unsafe fn t_tty_set_fg(fd: i64, pgid: u64) -> i64 {
     asm!(svc!(), inlateout("x0") x0, in("x1") pgid,
          in("x8") T_SYS_TTY_SET_FG, options(nostack));
     x0
+}
+
+// t_tty_set_fg_if -- the same, only while `expected` has the terminal; else
+// -T_E_BUSY with nothing changed (docs/PTY-DESIGN.md 4.3).
+#[inline(always)]
+pub unsafe fn t_tty_set_fg_if(fd: i64, pgid: u32, expected: u32) -> i64 {
+    t_tty_set_fg(fd, (expected as u64) << 32 | pgid as u64)
 }
 
 #[inline(always)]
@@ -4038,13 +4099,19 @@ pub const T_WAIT_CONTINUED: i32 = 4;
 /// The packed encoding with no stop or continue reports: a child that died of
 /// a note reads as signalled (docs/ERRORS.md "The wait status").
 pub const T_WAIT_PACKED: i32 = 8;
-pub const T_WAIT_STATUS_STOPPED: i32 = 0x7f | (20 << 8);
+/// A stop report: 0x7f, and the signal that stopped the child above it: 20 for
+/// `tty:susp`, 21 for `tty:ttin` (a read of the terminal from the background).
+pub const fn t_wait_status_stopped_by(sig: i32) -> i32 {
+    0x7f | (sig << 8)
+}
+pub const T_WAIT_STATUS_STOPPED: i32 = t_wait_status_stopped_by(20);
 pub const T_WAIT_STATUS_CONTINUED: i32 = 0xffff;
 #[inline(always)] pub fn t_wait_if_exited(st: i32) -> bool { (st & 0x7f) == 0 }
 #[inline(always)] pub fn t_wait_exitstatus(st: i32) -> i32 { (st >> 8) & 0xff }
 #[inline(always)] pub fn t_wait_if_signaled(st: i32) -> bool { (st & 0x7f) != 0 && (st & 0x7f) != 0x7f }
 #[inline(always)] pub fn t_wait_termsig(st: i32) -> i32 { st & 0x7f }
 #[inline(always)] pub fn t_wait_if_stopped(st: i32) -> bool { (st & 0xff) == 0x7f }
+#[inline(always)] pub fn t_wait_stopsig(st: i32) -> i32 { (st >> 8) & 0xff }
 #[inline(always)] pub fn t_wait_if_continued(st: i32) -> bool { st == 0xffff }
 
 // t_wait_pid_for — reap a ZOMBIE child, filtered by pid and/or flags.
@@ -4530,13 +4597,30 @@ pub(crate) fn vdso_now_pair_ns() -> Option<(u64, u64)> {
 // Panic handler.
 // =============================================================================
 //
-// Required by no_std. v1.0 P4-Ic4 response: SYS_EXITS(1). Phase 5+ can
-// add a richer panic path (panic message → t_puts) via a Cargo feature
-// flag once the runtime crate matures.
+// Required by no_std: one line (`last_words`), then status 1. The line goes to fd 2 only where that
+// is a terminal. A program that was started without standard files has something else there, a
+// connection or a file of its own, and says it on the kernel's console, as services do. One that
+// asked for it (`last_words::withhold`) says nothing.
 #[cfg(not(feature = "host-test"))]
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    unsafe { t_exits(1) }
+fn panic(info: &PanicInfo) -> ! {
+    if last_words::withheld() {
+        // SAFETY: SVC wrapper; does not return.
+        unsafe { t_exits(1) }
+    }
+    let (file, line) = info.location().map_or(("?", 0), |l| (l.file(), l.line()));
+    let name = env::args().next().unwrap_or(b"?");
+    let said = last_words::Line::new(name, file, line, info.message().as_str());
+    let said = said.bytes();
+    // SAFETY: SVC wrappers over the live line.
+    unsafe {
+        if !matches!(fd_devclass(2), Some(b'c') | Some(b't'))
+            || t_write(2, said.as_ptr(), said.len()) != said.len() as i64
+        {
+            let _ = t_puts(said.as_ptr(), said.len());
+        }
+        t_exits(1)
+    }
 }
 
 // =============================================================================

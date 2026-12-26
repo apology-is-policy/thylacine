@@ -1,0 +1,81 @@
+#!/usr/bin/expect -f
+# sched-fair -- a program that computes gets its share beside programs that keep waking each
+# other, and what a busy machine costs the others (ARCH 8.2, S29-482).
+#
+# Under the old charge a thread that slept before its tick was never charged, so two of them
+# that woke each other in turn kept a CPU for as long as they liked, and a third thread on it
+# never ran. Four such pairs stand on the guest's four CPUs here, and `cpubench single` counts
+# what it gets done in two seconds of the clock. It has to finish, with a tenth of what it does
+# alone at the least.
+#
+# The rest is for reading and asserts nothing: the time of short commands and of small files
+# with every CPU idle and with every CPU computing. The times are the host's, taken around the
+# command. Compare two kernels on one image (THYLACINE_BUILD_DIR names the kernel's directory)
+# on a host that does nothing else.
+
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_DISPLAY) console
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell}
+
+proc alone_or_beside {what} {
+    lc_send "cpubench single 1 2000"
+    lc_within 40 {
+        -re {single: ([0-9]+) Mops in ([0-9]+) ms[^\r\n]*[\r\n]} {
+            set ops $expect_out(1,string); set ms $expect_out(2,string)
+        }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction while $what" }
+        timeout { lc_fail "a program that computes got nothing done in 40 s $what: it is starved" }
+        eof     { lc_fail "the guest is gone $what" }
+    }
+    send_user "\nSCHED-FAIR $what: $ops Mops in $ms ms\n"
+    return $ops
+}
+
+proc timed {what cmd mark} {
+    set t [clock milliseconds]
+    lc_send "$cmd; echo $mark | tr a-z A-Z"
+    set word [string toupper $mark]
+    lc_within 180 "
+        -re {$word\[\r\n\]} { }
+        -re {EXTINCTION:} { lc_extinction_fail {extinction in: $what} }
+        timeout { lc_fail {no end in 180 s: $what} }
+        eof     { lc_fail {the guest is gone in: $what} }
+    "
+    send_user "\nSCHED-FAIR $what: [expr {[clock milliseconds] - $t}] ms\n"
+}
+
+proc background {n cmd} {
+    for {set i 0} {$i < $n} {incr i} {
+        lc_send "$cmd > /dev/null &"
+        lc_expect_re {\[[0-9]+\] [0-9]+\r?\n} "started in the background: $cmd"
+    }
+}
+
+proc shorts {when} {
+    timed "100 short commands, $when"  {let i = 0; while ($i < 100) { /bin/true; let i = (( $i + 1 )) }} endofshorts
+    timed "300 small files, $when"     {fsbench create 300} endoffiles
+    timed "one line of the shell, $when" {true} endofline
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+set alone [alone_or_beside "alone"]
+shorts "every CPU idle"
+
+background 4 "cpubench pingpong 1 1000000000"
+set beside [alone_or_beside "beside four pairs that wake each other"]
+if {$beside * 10 < $alone} {
+    lc_fail "a program that computes got $beside Mops beside four pairs, and $alone alone"
+}
+foreach job {1 2 3 4} { lc_send "kill %$job" }
+lc_run_expect "echo pairs-are-gone | tr a-z A-Z" "PAIRS-ARE-GONE"
+
+background 4 "cpubench single 1 600000"
+shorts "every CPU computing"
+
+lc_pass "sched-fair: a program that computes gets its share beside programs that wake each other"
+lc_quit

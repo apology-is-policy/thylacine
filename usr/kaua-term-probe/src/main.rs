@@ -35,6 +35,7 @@ mod admission_deadline;
 mod observer;
 mod admission;
 mod storage;
+mod fund;
 #[path = "../../halcyond/src/clipboard.rs"]
 mod clipboard;
 #[path = "../../halcyond/src/clipbroker.rs"]

@@ -10,6 +10,7 @@ code:
   - usr/lib/libthyla-rs/src/cap.rs
   - usr/lib/libthyla-rs/src/env.rs
   - usr/lib/libthyla-rs/src/err.rs
+  - usr/lib/libthyla-rs/src/last_words.rs
   - usr/lib/libthyla-rs/src/fs/dir.rs
   - usr/lib/libthyla-rs/src/fs/file.rs
   - usr/lib/libthyla-rs/src/fs/metadata.rs
@@ -172,7 +173,9 @@ works ends its next poll that finds no fd ready, and no other call is interrupte
 answered first: beside an fd that always polls ready the note is never seen. The mask holds the whole
 class: with `tty:winch` a hangup, a stop and a quit wait for the next poll too, which is why it is
 dropped before a wait for a child. A stop that is posted just as a poll puts its mask in can wait
-until that poll ends. The drop gives the note its default action back and the thread its mask.
+until that poll ends. `let_in` runs one call with the thread's own mask, for a call that the class
+has to reach: a read of the terminal from the background, which a thread that masks the class is
+refused and never stopped for. The drop gives the note its default action back and the thread its mask.
 `tile-follow.exp` is the witness, with a program of its own for the contract.
 
 **`notes::send` reports the kernel's reason (2026-10-14).** `SYS_POSTNOTE`
@@ -214,7 +217,19 @@ brings its own static-BSS allocator; declaring one here would break that link.
 
 `_start` calls a small Rust shim that stashes `(argc, argv)` for `env::args()`,
 walks the auxv once, then calls `rs_main` and tail-calls the exit syscall with
-its return value. A panic exits with status 1.
+its return value. A panic says one line and exits with status 1 (`last_words.rs`):
+`NAME: panicked at FILE:LINE`, and the text where that is fixed in the source. A message
+made of values is left out, for it can hold what the program was given, and some are
+given passphrases. The line goes to fd 2 where that is a terminal. A program started
+without standard files has something else there, a connection or a file of its own, and
+says it on the kernel's console. A program that called `last_words::withhold` says nothing:
+a trusted episode holds whoever writes to the console until it ends, and the death of the seat's
+service or of the compositor is what ends it. [[sub-lictor]] and [[sub-tapestryd]] call it first
+thing (S29-542; from December 25 to 26 a panic of theirs in an episode would have kept the
+display dead for up to about 90 s).
+
+`Command` keeps `Stdio::Null` after a spawn, so each child of one command gets it; `Piped` and
+`File` are used up by the first, and the next inherits.
 
 ## Mechanism
 
@@ -845,17 +860,12 @@ instant, and falling back to the syscall when the page is absent.
   too (`InvalidArgument` when nothing is mounted) instead of answering
   `NotFound` for every failure. A bare -1 still reads as `InvalidArgument`.
 
-- **`Stdio::Null` is unimplemented for a reason that expired.** Three places
-  say the discard mode cannot be built for want of a kernel bit-bucket device.
-  That device has existed since `/dev` became a mounted namespace directory —
-  it reads end-of-file, consumes writes, is world-readable-and-writable, and
-  the boot fails if the mount does. The ported toolchain already redirects from
-  it. Meanwhile the one native consumer that needs discard — the driver
-  supervisor — opens the device itself and passes it as a file, in a
-  byte-identical three-line closure written out **twice** in one file, each
-  with its own failure arm. This is the arc's stale-reason shape with a
-  difference: it is not latent. The need was demonstrated, the workaround
-  shipped, and the library still declares the feature impossible. Task #99.
+- **`Stdio::Null` is `/dev/null`, opened by the spawn** (2026-12-25), for reading at the
+  input and for writing at the outputs, in the caller's namespace; where that has no such
+  file the spawn fails as the open does. Until then it answered `NotImplemented` for want
+  of a device that had long existed, and the first program written against it failed in
+  its first guest run (OPEN-BUGS S29-529). `coreutil-smoke` checks both directions on the
+  device. The driver supervisor still opens the device itself, in the same three lines twice.
 
 - **A `File`'s rights word is a constant, and its accessor documents the table
   it does not implement.** The handle type's accessor is documented as "the
@@ -869,13 +879,10 @@ instant, and falling back to the syscall when the page is absent.
   handle accessor has exactly one caller, the file accessor has none — so the
   wrong value is currently inert. Task #100.
 
-- **Exhausting memory is indistinguishable from a panic, and neither says
-  anything.** There is no custom allocation-error handler, so an allocation the
-  system refuses panics, and the panic handler exits with status 1 discarding
-  the message. Out of memory and a logic panic are one exit status and no
-  output. The panic handler's own comment scopes a richer path as future work;
-  until then, a native program that dies has told its parent almost nothing.
-  The fallible forms (`Vec::try_reserve` and the like) see a refusal, but the
+- **Exhausting memory and a panic are one exit status.** A refused allocation
+  panics, and its line names the allocator's source (2026-12-25; until then no
+  panic said anything). A program that the kernel ends at a page it finds no
+  memory for says nothing. The fallible forms (`Vec::try_reserve` and the like) see a refusal, but the
   heap reserves lazily, so a refusal means the address space ran out; memory
   runs out at the page a program first touches, and the kernel ends whichever
   program touched it -- not necessarily the one that grew, since nothing picks
@@ -1013,8 +1020,11 @@ tests pass; resident driver migration is boot- and Instrument-verified on HVF.
 ## PCI interrupt tickets and cleanup (2026-09-17)
 
 `hardware::PciIrq` exposes create, initial arm, replayable ticket wait, complete,
-terminal disable and info. It has no AsFd. EAGAIN completion leaves the source
-masked and WAIT delivers a timed retry. Drop disables the endpoint before its
+terminal disable and info. EAGAIN completion leaves the source
+masked and WAIT delivers a timed retry. `PciIrq` and `Irq` are `AsFd` since 2026-12-25: a
+driver polls them beside its other handles (POLLIN while WAIT would return at once, a
+retry that falls due included; [[sub-kernel-irqfwd]]). One poll call at a time may have an
+endpoint. POLLERR and POLLHUP never clear, so its owner drops it from the set. Drop disables the endpoint before its
 handle closes. `PciDev::drop` now detaches its mapped windows; its parent handle
 then closes, while an endpoint or hostmem mapping may still retain the function.
 Drivers must reset before DMA buffers are destroyed. [[abi-pci-irq]].

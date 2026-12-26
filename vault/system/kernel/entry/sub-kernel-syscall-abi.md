@@ -537,7 +537,7 @@ Reserved at MM-0 as a number and a layout; MM-1b gave it an arm, which serves th
 on the caller's own account ([[abi-memory-account]]). On corona's tree `SYS__NATIVE_TOP`
 was 141 and `VIV_NATIVE_CEILING` 140; the aux join made them 142 and 141 (the note waits,
 below). The live count below does not move. [[abi-memory-account]]
-holds the records.
+holds the records. Operation 7, `ACCOUNT_WATCH`, and the query's version 3 (2026-12-26) take no number either.
 
 **Thread-directed notes (2026-11-02, operator vote 14).** `SYS_POSTNOTE_TID` = 138:
 tid, name pointer, name length. Tid 0 is the calling thread, and the call reaches the
@@ -566,15 +566,6 @@ an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and i
 before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
 file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
 
-**The peer's child (2026-12-26, operator vote 238).** `SYS_SRV_PEER_CHILD` = 147: `connection_handle`,
-`child_pid`, `out_va`. It answers `SYS_SRV_PEER`'s record (`struct srv_peer_info`, unchanged) for a living
-direct child of the connection's peer, for the service's poster only. `console` is the child's mark now, where
-`SYS_SRV_PEER` gives the peer's at the mint. It answers errnos where `SYS_SRV_PEER` answers -1: EBADF, EINVAL
-(0, or a pid past 0x7FFFFFFF: never cut), ESRCH (one answer for nobody's pid, another's child, a dead one and a
-peer that is gone), EFAULT; and EACCES before all but a range that cannot be the caller's memory, for a caller
-without `CAP_GRANT_CLEARANCE`, because a child, unlike a peer, did not show itself to the service. libthyla-rs has `t_srv_peer_child`; libt mirrors neither
-call. `SYS__NATIVE_TOP` is 148 and `VIV_NATIVE_CEILING` 147.
-
 **One transfer over several buffers (2026-12-25, operator vote 225).** `SYS_VECTOR_IO` = 146:
 `fd`, an array of `struct t_vec` (`base`, `len`; 16 bytes, a Linux iovec's layout), `count` up
 to `SYS_VECTOR_MAX` = 1040, `off`, `flags` (`SYS_VECTOR_WRITE` 1, `SYS_VECTOR_AT` 2). It answers
@@ -584,7 +575,8 @@ sixteen entries that a library may put around its caller's own: a header in fron
 room for the end of a message that is longer than the caller asked for. The array is judged
 whole before a byte moves, and the order of the refusals is flags and `off`, then the
 descriptor, then the count, then the lengths of all entries, then the memory they name. The call is
-[[sub-kernel-syscall-dispatch]]'s "Staging". libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
+[[sub-kernel-syscall-dispatch]]'s "Staging". `SYS__NATIVE_TOP` is 147 and `VIV_NATIVE_CEILING`
+146. libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
 calls are on it (0085).
 
 **Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of
@@ -613,6 +605,17 @@ from every spawn whose child may not hold the memory of the files it is given. A
 end whose last descriptor another thread closes answers EBADF.
 `T_E_MSGSIZE` = 90 came with it ([[abi-errno]]).
 
+**A read of the terminal from the background (2026-12-25, operator votes 10 to 12, PTY-DESIGN 4.2).** No call is
+new. A read may stop its caller's group by `tty:ttin` or answer EIO; the wait word of such a stop is `0x157f`, 21 where a
+suspend has 20; a take word names the note by `NOTE_TAKE_TTY_TTIN`, bit 21. libt has `WAIT_STATUS_STOPPED_BY`, `WAIT_STOPSIG` and
+`T_NOTE_TAKE_TTY_TTIN`, libthyla-rs `t_wait_status_stopped_by`, `t_wait_stopsig` and the take row, Pouch the take row
+and SIGTTIN (0086); its `WSTOPSIG` is musl's own.
+
+**A word with two groups in it (2026-12-26, operator vote 7 of that day, PTY-DESIGN 4.3).** No call is added.
+`SYS_TTY_SET_FG` takes the group in the low half of its second word, and in the high half, which was refused unless it was
+zero, the group that must be in front for the call to seat anything (`TTY_SET_FG_IF`; `-T_E_BUSY` otherwise). libthyla-rs has
+it as `t_tty_set_fg_if`; libt has only the old form, which nothing in C has outgrown.
+
 **The note waits (2026-11-03, operator vote 24; 2026-11-04, vote 28).** `SYS_NOTE_WAIT` = 141:
 `how` (`NOTE_WAIT_SUSPEND` 0, `NOTE_WAIT_TAKE` 1, `NOTE_WAIT_POLL` 2, `NOTE_WAIT_PENDING` 3),
 `set`, `rec_va`, `timeout_ns`, and `x4` = `nfds`, read by the poll form alone. The poll form's
@@ -630,6 +633,13 @@ extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` was 14
 (2026-11-05). libt and
 libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`. The poll form takes a fifth
 register, `nfds` in `x4`: libthyla-rs has `t_note_poll` for it, and `t_notify` for `SYS_NOTIFY`.
+
+**A queued stop under these calls (2026-12-26).** No call and no word is added. A wait under a mask of its own
+(`NOTE_WAIT_SUSPEND`, `NOTE_WAIT_POLL`) does not sleep over a queued `tty:susp` or `tty:ttin` that this mask lets in: the
+program stops before a descriptor is looked at, and after the cont the wait goes on, unless a fatal note beside the stop
+comes first. `SYS_NOTED(NDFLT)` for a stop does not return where the mask that is back lets in a queued note whose default
+ends the program: it dies of that note instead of stopping, as at the return of any call. The rule and its mechanism are in
+[[sub-kernel-notes]] and [[sub-kernel-jobctl]].
 
 **Merge of main (2026-10-21).** corona/async-memory merged main `cba52ec9f`, so
 the three appends above meet: `SYS_JIT_CREATE_SEALED` = 127,
@@ -899,7 +909,7 @@ The CSPRNG read clamps. See Caveats.
 
 **The accounts behind `SYS_ACCOUNT` (MM-1).** `kernel/account.c` now holds the account tree and its ledger, which [[sub-kernel-accounts]] owns in substance. The call is live for `ACCOUNT_QUERY` on `ACCOUNT_SELF`, and the wrappers are `t_account` in libt and `t_account` and `t_account_query` in libthyla-rs.
 
-**The query's second version (vote M97).** `ACCOUNT_QUERY_VERSION2` (2) names a 192-byte record, the 168-byte query and one `struct account_class` for the fid count at 168 (`struct account_query2`; libt's `T_ACCOUNT_QUERY_VERSION2` and `struct t_account_query2`, libthyla-rs's `ACCOUNT_QUERY_VERSION2` and `AccountQuery2`). Every other record stays version 1. All three copies pin the size and the offset, and `tools/test-account-abi.py` compares their bytes ([[abi-memory-account]]).
+**The query's second version (vote M97).** `ACCOUNT_QUERY_VERSION2` (2) names a 192-byte record, the 168-byte query and one `struct account_class` for the fid count at 168 (`struct account_query2`; libt's `T_ACCOUNT_QUERY_VERSION2` and `struct t_account_query2`, libthyla-rs's `ACCOUNT_QUERY_VERSION2` and `AccountQuery2`). Every other record stays version 1. The voucher record (48 bytes) and the funded record (96) came with their operations (MM-2c); libthyla-rs sends them with `t_voucher_create`, `t_voucher_close` and `t_allocate_funded`. All three copies pin the size and the offset, and `tools/test-account-abi.py` compares their bytes ([[abi-memory-account]]).
 
 ## Data structures
 
@@ -1202,10 +1212,7 @@ directory fd opened before the swap can. Both refuse a non-directory with the
 flat -1 -- `SYS_CHROOT` newly (a bad pivot used to wedge resolution until the
 caller pivoted back; with the shed it would strip the table for good) -- and
 `SYS_PIVOT_ROOT` also refuses a caller with no current root, which is
-`SYS_CHROOT`'s to install. Since 2026-12-26 both take a directory that is open
-for reading as well as an `O_PATH` one: the root is the same directory, not
-opened. Before, the call answered 0 and a 9P server refused every lookup from
-that root. The `SYS_PWRITE` O_APPEND note changed with pouch
+`SYS_CHROOT`'s to install. The `SYS_PWRITE` O_APPEND note changed with pouch
 0040: ports pass the kernel's `OAPPEND` omode bit instead of emulating append
 with one seek at open.
 

@@ -22,6 +22,8 @@
 
 extern crate alloc;
 
+mod vouchers;
+
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
@@ -32,14 +34,17 @@ use libthyla_rs::account::{
     ACCOUNT_VERSION, ALLOCATE_FUNDED, CLASS_ALLOC, CLASS_DEVICE, CLASS_META, CLASS_RETAIN,
     VOUCHER_CREATE,
 };
-use libthyla_rs::process::{Command, Stdio};
+use libthyla_rs::process::{Child, Command, Stdio};
+use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
     t_account, t_account_child, t_account_query, t_account_query_of, t_account_set_limits,
-    t_burrow_attach, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
-    t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_putstr, t_read,
-    t_spawn_full_argv, t_wait_pid_for, TSpawnArgs, TSpawnExtAccount, T_BURROW_PROT_READ,
-    T_BURROW_PROT_WRITE, T_OREAD, T_SPAWN_EXT_ACCOUNT, T_WALK_OPEN_FROM_ROOT,
+    t_burrow_attach, t_burrow_attach_lazy, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
+    t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_poll, t_putstr, t_read,
+    t_spawn_full_argv, t_voucher_create, t_wait_pid_for, t_write, TPollFd, TSpawnArgs,
+    TSpawnExtAccount, T_BURROW_PROT_READ, T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_POLLIN,
+    T_SPAWN_EXT_ACCOUNT, T_WALK_OPEN_FROM_ROOT,
 };
+use tapestry::Surface;
 
 const PAGE: u64 = 4096;
 const MIB: u64 = 1 << 20;
@@ -53,9 +58,16 @@ const EBADF: i64 = 9;
 const EACCES: i64 = 13;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
+const ENOMEM: i64 = 12;
 const ESTALE: i64 = 116;
 const ENOSPC: i64 = 28;
-const EOPNOTSUPP: i64 = 95;
+
+// What a program under a limit may have, how near it goes, and how far past it then tries.
+const OWN_LIMIT: u64 = 8 * MIB;
+const OWN_NEAR: u64 = 16;
+const OWN_PAST: u64 = 64;
+// Until then the program under the limit has run short, or never will.
+const PRESSURE_WAIT_MS: i32 = 30_000;
 
 const RECORD: u64 = core::mem::size_of::<AccountQuery>() as u64;
 const SELF: i64 = ACCOUNT_SELF as i64;
@@ -63,56 +75,48 @@ const QUERY: u64 = ACCOUNT_QUERY as u64;
 // No answer the kernel gives has this in `generation`: it shows a refusal wrote nothing.
 const UNTOUCHED: u64 = 0x5EED_5EED_5EED_5EED;
 
-fn put_num(mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    if n == 0 {
-        i -= 1;
-        buf[i] = b'0';
+// A line for the console, written whole in one call: two calls can have another program's line
+// between them. On the stack, for the legs count pages.
+struct Line {
+    buf: [u8; 192],
+    len: usize,
+}
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.len + s.len();
+        self.buf.get_mut(self.len..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
     }
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    // The digits are ASCII by construction.
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+}
+
+// What does not fit is said without its end, which a scenario waits for, so it is no silent cut.
+fn say(line: core::fmt::Arguments) {
+    let mut l = Line { buf: [0; 192], len: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut l, line);
+    // Only whole strings were copied in.
+    if let Ok(s) = core::str::from_utf8(&l.buf[..l.len]) {
         t_putstr(s);
     }
 }
 
 fn fail(leg: &str) -> i64 {
-    t_putstr("capacity-probe: FAIL ");
-    t_putstr(leg);
-    t_putstr("\n");
+    say(format_args!("capacity-probe: FAIL {leg}\n"));
     1
 }
 
 fn fail_num(leg: &str, got: u64, want: u64) -> i64 {
-    t_putstr("capacity-probe: FAIL ");
-    t_putstr(leg);
-    t_putstr(" got=");
-    put_num(got);
-    t_putstr(" want=");
-    put_num(want);
-    t_putstr("\n");
+    say(format_args!("capacity-probe: FAIL {leg} got={got} want={want}\n"));
     1
 }
 
 fn ok(leg: &str) {
-    t_putstr("capacity-probe: ");
-    t_putstr(leg);
-    t_putstr(" OK\n");
+    say(format_args!("capacity-probe: {leg} OK\n"));
 }
 
 fn fail_rc(leg: &str, got: i64, want: i64) -> i64 {
-    t_putstr("capacity-probe: FAIL ");
-    t_putstr(leg);
-    t_putstr(" got=-");
-    put_num(got.unsigned_abs());
-    t_putstr(" want=-");
-    put_num(want.unsigned_abs());
-    t_putstr("\n");
+    say(format_args!("capacity-probe: FAIL {leg} got=-{} want=-{}\n", got.unsigned_abs(), want.unsigned_abs()));
     1
 }
 
@@ -307,11 +311,11 @@ fn account_legs() -> i64 {
             EINVAL,
         ),
         (
-            "account-op-unbuilt",
+            "account-op-other-size",
             SELF,
             VOUCHER_CREATE as u64,
             RECORD,
-            EOPNOTSUPP,
+            EINVAL,
         ),
         ("account-handle", 3, QUERY, RECORD, EBADF),
     ] {
@@ -489,11 +493,16 @@ fn spawn_under(
     told_handle: u64,
     told_incarnation: u64,
 ) -> i64 {
-    const NAME: &[u8] = b"capacity-probe";
     let mut argv = alloc::vec::Vec::new();
     argv.extend_from_slice(b"capacity-probe\0account-child\0");
     push_num(&mut argv, told_handle);
     push_num(&mut argv, told_incarnation);
+    spawn_with(handle, flags, expected, &argv)
+}
+
+// The same with a mode and two numbers of the caller's choice.
+fn spawn_with(handle: u32, flags: u32, expected: u64, argv: &[u8]) -> i64 {
+    const NAME: &[u8] = b"capacity-probe";
     // SAFETY: every field of TSpawnArgs is an integer, and zero is each one's default.
     let mut rec: AccountSpawn = unsafe { core::mem::zeroed() };
     rec.base.name_va = NAME.as_ptr() as u64;
@@ -530,7 +539,7 @@ fn spawn_holding(fd: u32) -> i64 {
 }
 
 fn spawn_mode(mode: &[u8]) -> i64 {
-    const NAME: &[u8] = b"capacity-probe";
+    const NAME: &[u8] = b"/bin/capacity-probe";
     let mut argv = alloc::vec::Vec::new();
     argv.extend_from_slice(b"capacity-probe\0");
     argv.extend_from_slice(mode);
@@ -544,6 +553,390 @@ fn spawn_mode(mode: &[u8]) -> i64 {
     rec.argc = 2;
     // SAFETY: the pointer is the record's and argv and NAME outlive the call.
     unsafe { t_spawn_full_argv(&rec as *const TSpawnArgs) }
+}
+
+// This program again in another mode, under the account `under` names or else this one's own.
+// Its input is a pipe, so `account-wait` runs until that is dropped.
+fn spawn_piped(under: Option<(u32, u64)>, args: &[&str]) -> Option<Child> {
+    let mut cmd = Command::new("/bin/capacity-probe");
+    for &a in args {
+        cmd.arg(a);
+    }
+    cmd.stdin(Stdio::Piped)
+        .stdout(Stdio::Piped)
+        .stderr(Stdio::Piped);
+    if let Some((h, made)) = under {
+        cmd.account(h, made);
+    }
+    cmd.spawn().ok()
+}
+
+// Who may debug whom (I-39): a program its own account and what is below it, and nobody beside
+// or above it. All four have one owner and no capability, so only the accounts differ.
+fn account_debug_legs(h: u32, made: u64) -> i64 {
+    let below = Some((h, made));
+    let (Some(mut here), Some(mut there)) = (
+        spawn_piped(None, &["account-wait"]),
+        spawn_piped(below, &["account-wait"]),
+    ) else {
+        return fail("account-debug-targets");
+    };
+    let mut bad = 0;
+    for (leg, from, target, admitted) in [
+        ("account-debug-own", None, &here, "1"),
+        ("account-debug-below", None, &there, "1"),
+        ("account-debug-own-below", below, &there, "1"),
+        ("account-debug-above", below, &here, "0"),
+    ] {
+        let pid = alloc::format!("{}", target.pid());
+        let status = match spawn_piped(from, &["account-debug", &pid, admitted]) {
+            Some(mut c) => c.wait().ok().and_then(|s| s.code()).unwrap_or(-1),
+            None => -1,
+        };
+        if status != 0 {
+            bad = fail_num(leg, status as u32 as u64, 0);
+            break;
+        }
+    }
+    // Both end with their input, whatever was found.
+    for c in [&mut here, &mut there] {
+        drop(c.stdin.take());
+        if !c.wait().is_ok_and(|s| s.success()) && bad == 0 {
+            bad = fail("account-debug-target-ends");
+        }
+    }
+    if bad == 0 {
+        ok("account-debug");
+    }
+    bad
+}
+
+// What the account may allocate from now on, by a line `room N`: N MiB above what it has taken,
+// or below it for a negative N, and `room all` for no limit.
+fn set_room(h: u32, made: u64, line: &[u8]) -> bool {
+    let Some(room) = line.strip_prefix(b"room ") else { return false };
+    let Some(taken) = taken_of(h, made) else { return false };
+    let mib = |n: &[u8]| parse_num(n).and_then(|n| n.checked_mul(MIB));
+    let limit = match room {
+        b"all" => Some(ACCOUNT_LIMIT_NONE),
+        [b'-', less @ ..] => mib(less).map(|n| taken.saturating_sub(n)),
+        more => mib(more).and_then(|n| taken.checked_add(n)),
+    };
+    let Some(limit) = limit else { return false };
+    let mut limits = [ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES];
+    limits[CLASS_ALLOC as usize] = limit;
+    if t_account_set_limits(h as i32, made, &limits) != 0 {
+        return false;
+    }
+    t_putstr(&alloc::format!(
+        "capacity-probe: under {}: {} KiB taken\n",
+        core::str::from_utf8(line).unwrap_or("?"),
+        taken >> 10
+    ));
+    true
+}
+
+// What the machine has left for programs from now on, by a line `free N`: N MiB and less than one
+// more, the rest being held here, and `free all` for all of it. It is taken a page at a time, so it
+// does not matter in what blocks it is free, and never more than half of what is still to take:
+// a table or a node of the map comes with some of the pages, and a page there is none for ends the
+// program that touches it.
+fn leave_free(held: &mut Option<(u64, u64)>, line: &[u8]) -> bool {
+    let least = match line.strip_prefix(b"free ") {
+        Some(b"all") => None,
+        Some(n) => match parse_num(n).and_then(|n| n.checked_mul(MIB)) {
+            Some(n) => Some(n),
+            None => return false,
+        },
+        None => return false,
+    };
+    if let Some((va, len)) = held.take() {
+        if unsafe { t_burrow_detach(va, len) } != 0 {
+            return false;
+        }
+    }
+    let mut q = AccountQuery::default();
+    if t_account_query(&mut q) != 0 {
+        return false;
+    }
+    if let Some(least) = least {
+        let len = q.headroom & !(PAGE - 1);
+        let va = unsafe { t_burrow_attach_lazy(len) };
+        if va <= 0 {
+            return false;
+        }
+        let va = va as u64;
+        *held = Some((va, len));
+        let mut at = va;
+        while q.headroom >= least.saturating_add(MIB) {
+            let step = ((q.headroom - least) / 2).min(MIB) & !(PAGE - 1);
+            for _ in 0..step / PAGE {
+                if at == va + len {
+                    return false;
+                }
+                unsafe { write_volatile(at as *mut u64, PATTERN) };
+                at += PAGE;
+            }
+            if t_account_query(&mut q) != 0 {
+                return false;
+            }
+        }
+    }
+    t_putstr(&alloc::format!(
+        "capacity-probe: under {}: {} KiB left, level {}\n",
+        core::str::from_utf8(line).unwrap_or("?"),
+        q.headroom >> 10,
+        q.level
+    ));
+    true
+}
+
+// The line `blocks`: how much of what the machine has left can be had in blocks of 2 MiB and more,
+// which is what pixels are made of. All but the last 32 MiB is asked for, and given back at once.
+fn say_blocks() -> bool {
+    const KEPT: u64 = 32 * MIB;
+    let mut q = AccountQuery::default();
+    let mut buf = [0u8; 1024];
+    let Some(n) = read_path(b"/ctl/memory", &mut buf) else { return false };
+    let Some(free) = field(&buf[..n], b"free:") else { return false };
+    let mut had = alloc::vec::Vec::new();
+    let mut piece = 16 * MIB;
+    let mut left = None;
+    loop {
+        if t_account_query(&mut q) != 0 {
+            return false;
+        }
+        left.get_or_insert(q.headroom);
+        while piece > q.headroom.saturating_sub(KEPT) {
+            piece /= 2;
+        }
+        if piece < 2 * MIB {
+            break;
+        }
+        let va = unsafe { t_burrow_attach(piece) };
+        if va > 0 {
+            had.push((va as u64, piece));
+        } else {
+            piece /= 2; // no block of that size
+        }
+    }
+    let sum: u64 = had.iter().map(|h| h.1).sum();
+    for (va, len) in had {
+        if unsafe { t_burrow_detach(va, len) } != 0 {
+            return false;
+        }
+    }
+    t_putstr(&alloc::format!(
+        "capacity-probe: under blocks: {} KiB in blocks of 2 MiB, {} KiB left, {} free\n",
+        sum >> 10,
+        left.unwrap_or(0) >> 10,
+        free * PAGE >> 10
+    ));
+    true
+}
+
+// `capacity-probe under <program> [argument...]`: runs it in an account of its own, whose limit
+// comes by lines on this program's input. A scenario narrows a whole session with it. The line
+// `window` opens one of this program's own, whose pixels are on no account below, and `no window`
+// closes it. What `free` holds is on no account below either. `footprint` says what the account takes,
+// `blocks` in what blocks the machine's memory is free.
+fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
+    let mut made = 0u64;
+    let h = t_account_child(ACCOUNT_SELF, 0, &mut made);
+    if h < 0 {
+        return fail_rc("under-account", h, 0);
+    }
+    let h = h as u32;
+    let Some(program) = args.next().and_then(|p| core::str::from_utf8(p).ok()) else {
+        return fail("under-what");
+    };
+    let mut cmd = Command::new(program);
+    for a in args {
+        match core::str::from_utf8(a) {
+            Ok(a) => cmd.arg(a),
+            Err(_) => return fail("under-argument"),
+        };
+    }
+    cmd.stdin(Stdio::Null).account(h, made);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return fail_rc("under-spawn", e.as_errno() as i64, 0),
+    };
+    let mut line = alloc::vec::Vec::new();
+    let mut window = None;
+    let mut held = None;
+    let mut input = true;
+    let mut most = 0u64;
+    loop {
+        most = most.max(taken_of(h, made).unwrap_or(0));
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                t_putstr(&alloc::format!("capacity-probe: under ended: status {}\n", s.raw()));
+                return s.raw() as i64;
+            }
+            Ok(None) => {}
+            Err(_) => return fail("under-wait"),
+        }
+        if !input {
+            let _ = sleep(Duration::from_millis(100));
+            continue;
+        }
+        let mut p = TPollFd { fd: 0, events: T_POLLIN, revents: 0 };
+        if unsafe { t_poll(&mut p, 1, 100) } <= 0 {
+            continue;
+        }
+        let mut b = [0u8; 64];
+        let n = unsafe { t_read(0, b.as_mut_ptr(), b.len()) };
+        if n <= 0 {
+            input = false;
+            continue;
+        }
+        for &c in &b[..n as usize] {
+            if c != b'\n' && c != b'\r' {
+                line.push(c);
+            } else if !line.is_empty() {
+                let done = match &line[..] {
+                    b"window" => {
+                        window = Surface::open(320, 200).ok();
+                        window.is_some()
+                    }
+                    b"no window" => window.take().is_some(),
+                    b"footprint" => say_footprint(h, made, &mut most),
+                    b"blocks" => say_blocks(),
+                    other => set_room(h, made, other) || leave_free(&mut held, other),
+                };
+                if !done {
+                    fail("under-line");
+                } else if line.ends_with(b"window") {
+                    t_putstr(if window.is_some() {
+                        "capacity-probe: under window: open\n"
+                    } else {
+                        "capacity-probe: under window: closed\n"
+                    });
+                }
+                line.clear();
+            }
+        }
+    }
+}
+
+// What the account has taken of `class`, in bytes, what it set aside included. None once it cannot be
+// asked.
+fn taken_in(h: u32, made: u64, class: u32) -> Option<u64> {
+    let mut q = AccountQuery::default();
+    let ok = t_account_query_of(h as i32, made, &mut q) == 0;
+    ok.then(|| q.c[class as usize].used + q.c[class as usize].reserved)
+}
+
+fn taken_of(h: u32, made: u64) -> Option<u64> {
+    taken_in(h, made, CLASS_ALLOC)
+}
+
+// The line `footprint`: what the account has taken now and, seen each tenth of a second, at most
+// since the last such line; what the whole machine has free, the kernel's own memory counted; and what
+// the kernel holds for the account's programs, their stacks and records, and what they retain.
+fn say_footprint(h: u32, made: u64, most: &mut u64) -> bool {
+    let mut buf = [0u8; 1024];
+    let Some(now) = taken_of(h, made) else { return false };
+    let Some(meta) = taken_in(h, made, CLASS_META) else { return false };
+    let Some(retained) = taken_in(h, made, CLASS_RETAIN) else { return false };
+    let Some(n) = read_path(b"/ctl/memory", &mut buf) else { return false };
+    let Some(free) = field(&buf[..n], b"free:") else { return false };
+    t_putstr(&alloc::format!(
+        "capacity-probe: under footprint: {} KiB taken, {} at most, {} free, {} of the kernel's, {} retained\n",
+        now >> 10,
+        now.max(*most) >> 10,
+        free * PAGE >> 10,
+        meta >> 10,
+        retained >> 10
+    ));
+    *most = 0;
+    true
+}
+
+// What the program's account has taken, and what it may still have, in KiB, on the program's own
+// output, for a reader that has no serial line, and on that line too.
+fn say_memory(mode: &str) -> i64 {
+    let mut q = AccountQuery::default();
+    let rc = t_account_query(&mut q);
+    if rc != 0 {
+        return fail_rc("session-query", rc, 0);
+    }
+    let alloc = &q.c[CLASS_ALLOC as usize];
+    let line = alloc::format!(
+        "capacity-probe: {mode} account={} taken={} left={}\n",
+        q.h.incarnation,
+        (alloc.used + alloc.reserved) >> 10,
+        q.headroom >> 10
+    );
+    t_putstr(&line);
+    if unsafe { t_write(1, line.as_ptr(), line.len()) } != line.len() as i64 {
+        return fail("session-output");
+    }
+    0
+}
+
+// `capacity-probe hold <N> [<S>]`: N MiB of its own and N more set aside at the root file system's
+// connection, which every session shares, for S seconds or until something ends it. It looks at its
+// bytes each second and ends before only if one is another.
+fn hold_mode(mib: u64, secs: u64) -> i64 {
+    let Some(bytes) = mib.checked_mul(MIB).filter(|&b| b != 0) else { return fail("hold-what") };
+    let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/".as_ptr(), 1, T_OREAD) };
+    if root < 0 {
+        return fail_rc("hold-root", root, 0);
+    }
+    let mut id = 0u64;
+    let rc = t_voucher_create(ACCOUNT_SELF, 0, root as i32, bytes, &mut id);
+    if rc != 0 {
+        return fail_rc("hold-set-aside", rc, 0);
+    }
+    let mut pieces = alloc::vec::Vec::new();
+    for _ in 0..mib {
+        let va = unsafe { t_burrow_attach(MIB) };
+        if va <= 0 {
+            return fail_rc("hold-attach", va, 0);
+        }
+        pieces.push(va as u64);
+    }
+    let words = || pieces.iter().flat_map(|&va| (0..MIB / PAGE).map(move |p| (va + p * PAGE) as *mut u64));
+    for w in words() {
+        unsafe { write_volatile(w, PATTERN ^ w as u64) };
+    }
+    if say_memory("hold") != 0 {
+        return 1;
+    }
+    for _ in 0..secs {
+        if words().any(|w| unsafe { read_volatile(w) } != PATTERN ^ w as u64) {
+            return fail("hold-bytes");
+        }
+        let _ = sleep(Duration::from_millis(1000));
+    }
+    say_memory("hold-ends")
+}
+
+// `capacity-probe account-wait`: runs until its input ends.
+fn account_wait_mode() -> i64 {
+    let mut b = [0u8; 1];
+    unsafe { t_read(0, b.as_mut_ptr(), 1) }
+}
+
+// `capacity-probe account-debug <pid> <1 if it may>`: attaches to it. The slot goes with this
+// program, and the target is not stopped.
+fn account_debug_mode(pid: u64, admitted: bool) -> i64 {
+    let path = alloc::format!("/proc/{pid}/ctl");
+    let ctl = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), T_ORDWR) };
+    if ctl < 0 {
+        return 30;
+    }
+    const ATTACH: &[u8] = b"attach";
+    let rc = unsafe { t_write(ctl, ATTACH.as_ptr(), ATTACH.len()) };
+    match (rc, admitted) {
+        (6, true) => 0,
+        (rc, false) if rc == -EACCES => 0,
+        (6, false) => 31,
+        (rc, _) if rc == -EACCES => 32,
+        _ => 33,
+    }
 }
 
 // A child account's control from EL0: what the kernel suite cannot reach is the record, the
@@ -699,6 +1092,11 @@ fn account_control_legs(pool: u64) -> i64 {
     if rc != -EINVAL {
         return fail_rc("account-child-flags", rc, EINVAL);
     }
+    // Programs are born on this account below, and a limit binds what one takes to be loaded.
+    let rc = t_account_set_limits(hi, made, &[ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES]);
+    if rc != 0 {
+        return fail_rc("account-set-back", rc, 0);
+    }
     ok("account-limits");
 
     // Subdivision: a child under a child pays its parent, and hands the page back.
@@ -822,6 +1220,73 @@ fn account_control_legs(pool: u64) -> i64 {
         return fail_num("account-spawn-refunds", q.c[CLASS_META as usize].used, 0);
     }
     ok("account-spawn-under");
+
+    // What the program takes itself is held to its account's limit. The first child stops just
+    // short of it, which shows that the second, one number away, dies of the pages past it.
+    lim = [ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES];
+    lim[CLASS_ALLOC as usize] = OWN_LIMIT;
+    let rc = t_account_set_limits(hi, made, &lim);
+    if rc != 0 {
+        return fail_rc("account-own-limit", rc, 0);
+    }
+    for (leg, past, want) in [
+        ("account-own-within", 0u64, 0i32),
+        ("account-own-past", OWN_PAST, 1),
+    ] {
+        let mut argv = alloc::vec::Vec::new();
+        argv.extend_from_slice(b"capacity-probe\0account-own\0");
+        push_num(&mut argv, OWN_LIMIT);
+        push_num(&mut argv, past);
+        // Once read, the handle has nothing to say until the child has nearly used the limit up.
+        let mut watch = [TPollFd {
+            fd: hi,
+            events: T_POLLIN,
+            revents: 0,
+        }];
+        let rc = t_account_query_of(hi, made, &mut q);
+        if rc != 0 || q.level != ACCOUNT_NORMAL {
+            return fail_num("account-pressure-before", q.level as u64, ACCOUNT_NORMAL as u64);
+        }
+        let read = q.generation;
+        let n = unsafe { t_poll(watch.as_mut_ptr(), 1, 0) };
+        if n != 0 {
+            return fail_rc("account-pressure-read", n, 0);
+        }
+        let pid = spawn_with(h as u32, 0, made, &argv);
+        if pid <= 0 {
+            return fail_rc(leg, pid, 0);
+        }
+        let n = unsafe { t_poll(watch.as_mut_ptr(), 1, PRESSURE_WAIT_MS) };
+        if n != 1 || watch[0].revents != T_POLLIN {
+            return fail_rc("account-pressure-poll", n, 1);
+        }
+        let rc = t_account_query_of(hi, made, &mut q);
+        if rc != 0 || q.generation == read {
+            return fail("account-pressure-generation");
+        }
+        let mut status = -1i32;
+        let reaped = unsafe { t_wait_pid_for(pid as i32, 0, &mut status) };
+        if reaped != pid || status != want {
+            return fail_num(leg, status as u32 as u64, want as u64);
+        }
+        let rc = t_account_query_of(hi, made, &mut q);
+        if rc != 0 || q.c[CLASS_ALLOC as usize].used != 0 {
+            return fail_num("account-own-refunds", q.c[CLASS_ALLOC as usize].used, 0);
+        }
+        if q.level != ACCOUNT_NORMAL {
+            return fail_num("account-pressure-after", q.level as u64, ACCOUNT_NORMAL as u64);
+        }
+        ok(leg);
+    }
+    let rc = t_account_set_limits(hi, made, &[ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES]);
+    if rc != 0 {
+        return fail_rc("account-own-unlimited", rc, 0);
+    }
+
+    let bad = account_debug_legs(h as u32, made);
+    if bad != 0 {
+        return bad;
+    }
 
     // Behind a cwd tail and an env tail, where only the sum of the lower tails finds it. Joey
     // starts this program with no stdio, so a Command has nothing to inherit: it pipes all three.
@@ -959,6 +1424,51 @@ fn account_child_mode(told_handle: u64, told_incarnation: u64, tails: bool) -> i
     0
 }
 
+// `capacity-probe account-own <limit> <pages past it>`, born under an account with that limit.
+// A fault that the limit refuses ends the program with status 1, so no check here answers 1.
+fn account_own_mode(limit: u64, past: u64) -> i64 {
+    let mut q = AccountQuery::default();
+    if t_account_query(&mut q) != 0 || q.c[CLASS_ALLOC as usize].limit != limit {
+        return 14;
+    }
+    // A mapping that is made whole says so; a smaller one, one variable away, is had.
+    if unsafe { t_burrow_attach(limit) } != -ENOMEM {
+        return 15;
+    }
+    let small = unsafe { t_burrow_attach(MIB) };
+    if small <= 0 || unsafe { t_burrow_detach(small as u64, MIB) } != 0 {
+        return 16;
+    }
+    // A reservation is free, and its pages are charged as they are touched.
+    let va = unsafe { t_burrow_reserve(2 * limit, RW, 0) };
+    if va <= 0 {
+        return 17;
+    }
+    let mut page = 0;
+    loop {
+        if t_account_query(&mut q) != 0 {
+            return 18;
+        }
+        // A touch takes a page, and now and then a table or a node of the map beside it.
+        if q.c[CLASS_ALLOC as usize].used + OWN_NEAR * PAGE > limit {
+            break;
+        }
+        if page * PAGE >= 2 * limit {
+            return 19;
+        }
+        unsafe { write_volatile((va as u64 + page * PAGE) as *mut u64, PATTERN | page) };
+        page += 1;
+    }
+    for more in 0..past {
+        unsafe { write_volatile((va as u64 + (page + more) * PAGE) as *mut u64, PATTERN) };
+    }
+    if past == 0 {
+        0
+    } else {
+        20
+    }
+}
+
 // `capacity-probe account-exec`: a handle that works, its flag cleared, then an exec told its
 // number. An exec closes control whatever the flag says.
 fn account_exec_mode() -> i64 {
@@ -998,6 +1508,18 @@ pub extern "C" fn rs_main() -> i64 {
     if mode == Some(&b"account-noop"[..]) {
         return 0;
     }
+    if mode == Some(&b"vouchers"[..]) {
+        return vouchers::legs();
+    }
+    if mode == Some(&b"voucher-exec"[..]) {
+        return vouchers::exec_mode();
+    }
+    if mode == Some(&b"voucher-after-exec"[..]) {
+        return match args.next().and_then(parse_num) {
+            Some(before) => vouchers::after_exec_mode(before),
+            None => 26,
+        };
+    }
     if mode == Some(&b"account-exec"[..]) {
         return account_exec_mode();
     }
@@ -1007,6 +1529,37 @@ pub extern "C" fn rs_main() -> i64 {
         return match (handle, incarnation) {
             (Some(h), Some(i)) => account_after_exec_mode(h, i),
             _ => 12,
+        };
+    }
+    if mode == Some(&b"account-own"[..]) {
+        let limit = args.next().and_then(parse_num);
+        let past = args.next().and_then(parse_num);
+        return match (limit, past) {
+            (Some(l), Some(p)) => account_own_mode(l, p),
+            _ => 21,
+        };
+    }
+    if mode == Some(&b"session"[..]) {
+        return say_memory("session");
+    }
+    if mode == Some(&b"hold"[..]) {
+        let (mib, secs) = (args.next().and_then(parse_num), args.next().map(parse_num));
+        return match (mib, secs.unwrap_or(Some(u64::MAX))) {
+            (Some(mib), Some(secs)) => hold_mode(mib, secs),
+            _ => 35,
+        };
+    }
+    if mode == Some(&b"account-wait"[..]) {
+        return account_wait_mode();
+    }
+    if mode == Some(&b"under"[..]) {
+        return under_mode(args);
+    }
+    if mode == Some(&b"account-debug"[..]) {
+        let pid = args.next().and_then(parse_num);
+        return match (pid, args.next()) {
+            (Some(p), Some(may)) => account_debug_mode(p, may == b"1"),
+            _ => 34,
         };
     }
     if mode == Some(&b"account-child"[..]) {

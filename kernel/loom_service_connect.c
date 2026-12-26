@@ -208,7 +208,9 @@ static int connect_step(struct loom_service_protocol *p, u64 now, bool notify) {
     if (l->service_closing) connect_latch(p,n,-T_E_CANCELED);
     if (rc < 0) {
         p->failure_phase=attempted_phase; n->failure_phase=attempted_phase;
-        connect_latch(p,n,rc == -T_E_TIMEDOUT ? rc : -T_E_IO);
+        // By the cursor and not by rc: a server may refuse with ENODEV too, and
+        // that is a protocol failure like any other refusal.
+        connect_latch(p,n,rc == -T_E_TIMEDOUT ? rc : p->progress.io.hungup ? -T_E_NODEV : -T_E_IO);
     }
     if (!p->abort_reason) {
         u32 phase=p->progress.handshake.phase;

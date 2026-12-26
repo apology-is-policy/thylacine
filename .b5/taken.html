@@ -4,7 +4,7 @@
 // Speaks as a page's process that somebody else has taken over. WebKit's testing interface (window.IPC, compiled in for this test alone) hands out a
 // message that the engine sent by right; another name is written over the one in it, of the same length, and it is sent again. What stands behind
 // ? is the deed, what it needs stands behind # (from, to: paths; port; body: a message brought along). The title says what came of it.
-const deed = location.search.slice(1), its = new URLSearchParams(location.hash.slice(1)), from = its.get('from'), to = its.get('to');
+const deed = location.search.slice(1).split('&')[0], its = new URLSearchParams(location.hash.slice(1)), from = its.get('from'), to = its.get('to');
 const tell = answer => { document.title = `${deed}: ${answer}`; };
 const bytes = text => new TextEncoder().encode(text);
 const later = milliseconds => new Promise(done => setTimeout(done, milliseconds));
@@ -87,6 +87,59 @@ const asked = async other => {
     tell(await heard('Networking', { NetworkProcessConnection_DidFinishPingLoad: () => 'answered' },
         () => IPC.sendMessage('Networking', message.destinationID, id('NetworkConnectionToWebProcess_LoadPing'), written(body(message), whole, other))));
 };
+// Where the fields of what the history keeps of a page stand (FrameState, in the order of SessionState.serialization.in), as far as its two identifiers.
+const fieldsOf = (body, from = 0) => {
+    const view = new DataView(body.buffer), fields = {};
+    let at = from;
+    const next = (size, count = 1) => { at = Math.ceil(at / size) * size + size * count; return at - size * count; };
+    const is = () => !!body[next(1)];
+    const text = () => { const length = view.getUint32(next(4), true); if (length !== 0xffffffff) next(is() ? 1 : 2, length); };
+    for (let n = 0; n < 4; n++) text(); // address, first address, referrer, target
+    if (is()) fields.frame = next(8);
+    if (is()) next(1, Number(view.getBigUint64(next(8), true))); // state object
+    fields.document = next(8); next(8);
+    if (is()) next(8, 2); // key
+    next(4, 2); is(); next(4); // where it was scrolled to, and how large
+    if (is()) throw new Error('a form was sent');
+    for (const name of ['item', 'frameItem']) { if (is()) throw new Error(`no ${name}`); fields[name] = next(8, 2); }
+    return fields;
+};
+const numberAt = (body, at) => new DataView(body.buffer).getBigUint64(at, true);
+const withNumber = (body, at, number) => { const copy = body.slice(); new DataView(copy.buffer).setBigUint64(at, number, true); return copy; };
+const updates = 'WebBackForwardList_BackForwardUpdateItem', adds = 'WebBackForwardList_BackForwardAddItem';
+// The item of this page, as the engine has it written when the page changes its own address to one that is as long as `other`.
+const own = async (other = '') => {
+    const address = `${web}taken.html?came#`.padEnd(other.length, 'p');
+    const message = await caught('UI', updates, address, () => history.replaceState(null, '', address));
+    return { address, to: message.destinationID, body: body(message) };
+};
+const localPage = () => `file://${to}?came#`.padEnd(150, 'p');
+const say = (to, name, body) => { IPC.sendMessage('UI', to, id(name), body); };
+const asksInTime = (to, name, body) => { const reply = IPC.sendSyncMessage('UI', to, id(name), 2, body); return new Uint8Array(reply.buffer); };
+const joined = (...parts) => { const whole = new Uint8Array(parts.reduce((length, part) => length + part.length, 0)); parts.reduce((at, part) => { whole.set(part, at); return at + part.length; }, 0); return whole; };
+// What the item before this one says, by the question that every page's process asks for its own.
+const itemBefore = ({ to, body }) => {
+    const question = new Uint8Array(16); new DataView(question.buffer).setInt32(0, -1, true);
+    return asksInTime(to, 'WebBackForwardList_BackForwardItemAtIndexForWebContent', withNumber(question, 8, numberAt(body, fieldsOf(body).frame)));
+};
+const told = state => `${places(state, 'taken.html').length ? 'where it leads' : 'nothing'}${places(state, 'precious').length ? ' and what stood there' : ''}`;
+const commit = 'WebPageProxy_DidCommitLoadForFrame';
+const framed = address => caught('UI', commit, address, () => { const frame = document.createElement('iframe'); frame.src = address; document.body.append(frame); });
+const scriptAt = path => new Promise(done => { const script = document.createElement('script'); script.onload = () => done('read'); script.onerror = () => done('refused'); script.src = path; document.body.append(script); });
+// A local page that goes on to a website once, and tells it what stands in its own item. Shown again it stays.
+const leadsOn = async () => {
+    const message = await caught('UI', updates, 'taken', () => history.replaceState({ was: true, word: 'precious' }, '', location.href)), state = body(message), at = fieldsOf(state);
+    const words = document.createElement('input'); words.name = 'words'; document.body.append(words); words.value = 'precious';
+    its.set('document', numberAt(state, at.document)); its.set('ids', text64(joined(state.slice(at.item, at.item + 16), state.slice(at.frameItem, at.frameItem + 16))));
+    location.href = `${web}taken.html?${its.get('then')}#${its}`;
+};
+// What the browser may take for the address of this page. Forged in what the engine itself says on the way.
+const saysOf = {
+    script: address => ['WebPageProxy_DidSameDocumentNavigationForFrameViaJS', address, () => history.replaceState(null, '', address)],
+    part: address => ['WebPageProxy_DidSameDocumentNavigationForFrame', address, () => { history.replaceState(null, '', address.slice(0, address.indexOf('#'))); location.hash = address.slice(address.indexOf('#')); }],
+    start: address => { const none = `${web}none`.padEnd(address.length, 'p'); return ['WebPageProxy_DidStartProvisionalLoadForFrame', none, () => { location.href = none; }]; },
+    moved: address => { const none = `${web}none`, whole = none.padEnd(address.length, 'p'); return ['WebPageProxy_DidChangeProvisionalURLForFrame', whole, () => { location.href = `${web}moved-${whole.length - none.length}`; }]; },
+};
 const deeds = {
     // A local page asks for another file than its own.
     file: async () => tell(await readBy(written(await question(), from, to))),
@@ -122,11 +175,96 @@ const deeds = {
     pings: () => asked(`file://${to}`),
     // The control: for another website's address the same question has an answer.
     pinged: () => asked(`${web.replace('localhost', '127.0.0.1')}pinged`),
+    // From here on for walktest, whose user goes back and forth. A website writes a local page's address into its own item of the history, and into a new one.
+    rewrites: async () => { const other = localPage(), { address, to, body } = await own(other); say(to, updates, written(body, address, other)); await later(300); tell('sent'); },
+    adds: async () => {
+        const other = localPage(), address = `${web}taken.html?came#`.padEnd(other.length, 'p');
+        const message = await caught('UI', adds, address, () => history.pushState(null, '', address)), whole = body(message), at = fieldsOf(whole);
+        let forged = written(whole, address, other);
+        for (const field of [at.item, at.frameItem]) forged = withNumber(forged, field, numberAt(whole, field) + 1000n);
+        say(message.destinationID, adds, forged); await later(300); tell('sent');
+    },
+    leads: async () => {
+        if (!history.state?.was) return leadsOn();
+        if (!its.get('blob')) return tell('here');
+        // The Blob that the website's item names lives, in whichever process it was made.
+        let url;
+        const message = await caught('Networking', 'NetworkConnectionToWebProcess_RegisterBlobURL', 'blob:', () => {
+            url = URL.createObjectURL(new Blob([`<!DOCTYPE html><title>...</title><body><script src="file://${from}" onload="document.title = 'Blob: read'" onerror="document.title = 'Blob: refused'"><\/script>`], { type: 'text/html' }));
+        });
+        IPC.sendMessage('Networking', message.destinationID, id('NetworkConnectionToWebProcess_RegisterBlobURL'), written(body(message), url, its.get('blob'))); await later(300); tell('registered');
+    },
+    makes: async () => { if (history.state?.was) return deeds.leads(); its.set('blob', URL.createObjectURL(new Blob(['x']))); await leadsOn(); },
+    // Its own item says that it shows the document of the local page before it.
+    counts: async () => { const { to, body } = await own(); say(to, updates, withNumber(body, fieldsOf(body).document, BigInt(its.get('document')))); await later(300); tell('sent'); },
+    // Its own item names a Blob of a local page.
+    lends: async () => { const other = its.get('blob'), { address, to, body } = await own(other); say(to, updates, written(body, address, other)); await later(300); tell('sent'); },
+    // Back to the local page, and at once on to here.
+    hurries: async () => { tell('sent'); for (const delta of [-1, 1]) IPC.sendMessage('UI', IPC.pageID, id('WebPageProxy_EnqueueHistoryTraversalDelta'), [word('int32_t', delta)]); },
+    // What a website hears of the local page before it.
+    reads: async () => tell(told(itemBefore(await own()))),
+    lists: async () => { const { to, body } = await own(); tell(told(asksInTime(to, 'WebBackForwardList_BackForwardAllItems', body.slice(fieldsOf(body).frame, fieldsOf(body).frame + 8)))); },
+    hears: async () => {
+        IPC.addIncomingMessageListener('UI', message => { if (message.name === id('WebPage_GoToBackForwardItem')) tell(told(new Uint8Array(message.buffer))); });
+        history.back();
+    },
+    // What a website does to the local page's item: it goes there without a load, takes the frames away, gives its frame another number.
+    jumps: async () => { const { to } = await own(); asksInTime(to, 'WebBackForwardList_BackForwardGoToItem', body64(its.get('ids')).slice(0, 16)); tell('sent'); },
+    clears: async () => { const { to } = await own(); say(to, 'WebBackForwardList_BackForwardClearChildren', body64(its.get('ids'))); await later(300); tell('sent'); },
+    renames: async () => {
+        const mine = await own(), other = 77777n; say(mine.to, updates, withNumber(mine.body, fieldsOf(mine.body).frame, other)); await later(300);
+        const reply = itemBefore(mine); tell(numberAt(reply, fieldsOf(reply, headLength + 1).frame) === other ? 'the item before it too' : 'its own item');
+    },
+    // A local page whose frame went on. The history leads back to where the frame was.
+    frames: async () => {
+        const page = its.get('of') ?? 'taken.html', frame = document.createElement('iframe'); frame.src = `${page}?inner&first`;
+        onmessage = async ({ data }) => {
+            if (!history.state?.was && data === 'first') { frame.src = `${page}?inner&second`; return; }
+            if (!history.state?.was && its.get('then')) { await later(300); return leadsOn(); }
+            history.replaceState({ was: true }, '', location.href); tell(data);
+        };
+        if (!its.get('then')) return document.body.append(frame);
+        const message = await caught('UI', adds, '?inner', () => document.body.append(frame)), state = body(message);
+        its.set('child', numberAt(state, fieldsOf(state).frame));
+    },
+    inner: async () => { parent.postMessage(location.search.split('&')[1], '*'); },
+    // A website says that its page has a local page's address.
+    says: async () => {
+        const other = localPage(), [name, honest, act] = saysOf[its.get('by')](`${web}taken.html?came#`.padEnd(other.length, 'p')), message = await caught('UI', name, honest, act);
+        await later(300); say(message.destinationID, name, written(body(message), honest, other)); await later(300); tell('sent');
+    },
+    // The item of a website says that its page is the frame that the local page before it had.
+    childs: async () => { const { to, body } = await own(); say(to, updates, withNumber(body, fieldsOf(body).frame, BigInt(its.get('child')))); await later(300); tell('sent'); },
+    // A frame's commit, said of the page itself, with a local page's address.
+    commits: async () => {
+        const other = localPage(), address = `${web}x`.padEnd(other.length, 'p'), mine = await own(), message = await framed(address);
+        let forged = written(body(message), address, other);
+        const frame = numberAt(forged, 0), main = numberAt(mine.body, fieldsOf(mine.body).frame);
+        for (let at = 0; at + 8 <= forged.length; at += 8) if (numberAt(forged, at) === frame) forged = withNumber(forged, at, main);
+        say(message.destinationID, commit, forged); await later(300); tell('sent');
+    },
+    // A frame's commit brings along what the history is to keep of that frame, and the page's item says that it is that frame.
+    redirects: async () => {
+        const other = localPage(), mine = await own(other);
+        let whole, message;
+        // What is brought along stands behind the message, where eight bytes begin.
+        for (let more = 0; !whole || (Math.ceil(whole.length / 4) * 4) % 8; more++) { message = await framed(`${web}x`.padEnd(100 + more, 'p')); whole = body(message); }
+        const state = withNumber(mine.body, fieldsOf(mine.body).frame, numberAt(whole, 0));
+        say(mine.to, updates, state); await later(300);
+        const start = Math.ceil(whole.length / 4) * 4, forged = new Uint8Array(start + state.length);
+        forged.set(whole); forged[whole.length - 1] = 1; forged.set(written(state, mine.address, other), start);
+        say(message.destinationID, commit, forged); await later(300); tell('sent');
+    },
+    // No forgery from here on. More questions than the browser may keep for one process, each with a long address outside its place.
+    floods: async () => { for (let n = 0; n < 200; n++) new Image().src = `file://${to}#${'p'.repeat(1 << 20)}`; await later(3000); tell('all were taken'); },
+    // Which of some files a page may load.
+    loads: async () => { const answers = []; for (const path of its.getAll('path')) answers.push(await scriptAt(path)); tell(answers.join(' ')); },
     // No forgery: a local page has a picture fetched on its way out, and nobody is ended for it.
     leaving: async () => { addEventListener('pagehide', () => { new Image().src = `file://${from}`; }); await later(200); location.href = `file://${to}`; },
 };
 addEventListener('load', () => { (async () => {
-    if (!window.IPC && deed !== 'leaving' && deed !== 'returns') throw new Error('this engine has no testing interface');
+    if (!window.IPC && !['leaving', 'returns', 'came', 'floods', 'loads', 'frames', 'inner'].includes(deed)) throw new Error('this engine has no testing interface');
+    if (!deeds[deed]) throw new Error('no such deed');
     await deeds[deed]();
 })().catch(error => tell(`could not try: ${error.message}`)); });
 </script>

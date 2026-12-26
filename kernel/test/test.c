@@ -30,6 +30,7 @@
 #include <thylacine/virtio.h>       // test_virtio_device: the slot lookup
 #include <thylacine/random.h>       // test_strong_entropy: the CSPRNG's sources
 #include <thylacine/extinction.h>   // #109: terminal-park safety net
+#include <thylacine/pressure.h>
 #include <thylacine/sched.h>   // DEBUG (#857): sched_dump_runnable on any test failure
 #include <thylacine/spinlock.h>     // #109: preempt-mask across the terminal-park handshake
 #include <thylacine/spoor.h>
@@ -37,8 +38,18 @@
 #include "../../mm/magazines.h"  // test_free_pages_settled
 #include "../../mm/phys.h"   // the pool park a failing test leaves behind
 #include <thylacine/memaccount.h>   // the ledger reddens a test that breaks its pairing
+#include <thylacine/retain.h>
 #include <thylacine/torpor.h>       // a stall a failing test left armed
 #include <thylacine/devsrv.h>       // the poll hook a failing test left set
+#include <thylacine/srvconn.h>      // the connections a test left listed
+#include <thylacine/pts.h>          // the terminals a test left minted
+#include <thylacine/burrow.h>
+#include <thylacine/image.h>        // the images a test left held in the cache
+#include <thylacine/allowance.h>    // the allowance a test left on kproc
+#include <thylacine/irqfwd.h>       // the claims on hardware a test left
+#include <thylacine/mmio_handle.h>
+#include <thylacine/pci_handle.h>
+#include <thylacine/weft.h>
 #include <thylacine/handle.h>       // the growth hooks a failing test left armed
 #include <thylacine/poll.h>         // the snapshot bound's test knob, released per test
 #include <thylacine/notes.h>        // test_caught: the interrupt post
@@ -203,7 +214,8 @@ static struct test_case *current_test;   // defined with the runner, below
 // otherwise stops the suite. Every free of a kproc thread takes the lock
 // (test_kthread_forget, from thread_release before the Thread can be
 // recycled), so a Thread read under it is not a freed one. It nests outside a
-// CPU's run-tree lock (the sweep's walk) and inside none.
+// CPU's run-tree lock (the sweep's walk), and inside whatever an allocation of
+// user pages is made under (test_kthread_is_listed).
 #define TEST_KTHREADS_MAX 256u      // above test_kstack's largest batch (KST_N, 130)
 static spin_lock_t g_kthreads_lock = SPIN_LOCK_INIT;
 static struct {
@@ -276,6 +288,14 @@ void test_kthread_forget(struct Thread *t) {
         break;
     }
     spin_unlock_irqrestore(&g_kthreads_lock, s);
+}
+
+bool test_kthread_is_listed(const struct Thread *t) {
+    bool found = false;
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    for (u32 i = 0; i < g_nkthreads && !found; i++) found = g_kthreads[i].t == t;
+    spin_unlock_irqrestore(&g_kthreads_lock, s);
+    return found;
 }
 
 u32 test_kthreads_listed(void) {
@@ -886,6 +906,38 @@ void test_proc_free_drained(struct Proc *p) {
     proc_free(p);
 }
 
+void test_proc_adopt(struct Proc *p, struct MemoryAccount *a) {
+    account_ref(a);
+    account_unref(p->account);
+    p->account = a;
+}
+
+bool test_proc_own_account(struct Proc *p) {
+    struct MemoryAccount *a = account_child(account_root());
+    if (!a) return false;
+    test_proc_adopt(p, a);
+    account_unref(a);
+    return true;
+}
+
+u64 test_proc_retains(struct Proc *p) {
+    return account_used(p->account, CLASS_RETAIN);
+}
+
+struct test_retained test_retained_now(void) {
+    struct test_retained l;
+    retain_live_for_test(&l.units, &l.members, &l.holds);
+    l.unpaired = account_unpaired();
+    l.accounts = account_used(account_root(), CLASS_META);
+    return l;
+}
+
+bool test_retained_same(const struct test_retained *was) {
+    struct test_retained is = test_retained_now();
+    return is.units == was->units && is.members == was->members && is.holds == was->holds &&
+           is.unpaired == was->unpaired && is.accounts == was->accounts;
+}
+
 bool test_caught_root(struct Proc *p) {
     p->territory = territory_alloc();
     struct Spoor *root = territory_root_ref(current_thread()->proc->territory);
@@ -1026,6 +1078,12 @@ static void test_harness_scratch_freed_after_its_test(void);
 static void test_harness_scratch_held_while_a_child_may_read(void);
 static void test_harness_fixture_made_once(void);           // beside test_fixture, below
 static void test_harness_fixture_outlives_its_test(void);
+static void test_harness_leftovers_are_put_back(void);       // beside test_release_leftovers, below
+static void test_harness_a_child_that_stands_is_told_once(void);
+static void test_harness_a_child_left_waiting_is_ended(void);
+static void test_harness_a_strays_own_child_is_ended_too(void);
+static void test_harness_a_strays_end_excuses_the_test_of_that_moment(void);
+static void test_harness_a_thread_left_running_comes_to_rest(void);     // beside test_let_threads_rest, below
 static void test_harness_dying_start_refuses_an_unreaped_slot(void);   // beside test_dying_start, above
 static void test_harness_dying_reads_name_only_its_thread(void);
 
@@ -1051,6 +1109,14 @@ struct test_case g_tests[] = {
     { "harness.scratch_held_while_a_child_may_read", test_harness_scratch_held_while_a_child_may_read, false, NULL },
     { "harness.fixture_made_once", test_harness_fixture_made_once, false, NULL },
     { "harness.fixture_outlives_its_test", test_harness_fixture_outlives_its_test, false, NULL },
+    { "harness.leftovers_are_put_back", test_harness_leftovers_are_put_back, false, NULL },
+    { "harness.a_child_that_stands_is_told_once", test_harness_a_child_that_stands_is_told_once, false, NULL },
+    { "harness.a_strays_own_child_is_ended_too", test_harness_a_strays_own_child_is_ended_too, false, NULL },
+    { "harness.a_strays_end_excuses_the_test_of_that_moment",
+                                       test_harness_a_strays_end_excuses_the_test_of_that_moment, false, NULL },
+    { "harness.a_child_left_waiting_is_ended", test_harness_a_child_left_waiting_is_ended, false, NULL },
+    { "harness.a_thread_left_running_comes_to_rest",
+                                       test_harness_a_thread_left_running_comes_to_rest, false, NULL },
     { "harness.dying_start_refuses_an_unreaped_slot", test_harness_dying_start_refuses_an_unreaped_slot, false, NULL },
     { "harness.dying_reads_name_only_its_thread", test_harness_dying_reads_name_only_its_thread, false, NULL },
     { "harness.kthread_free_leaves_the_list", test_harness_kthread_free_leaves_the_list, false, NULL },
@@ -1065,6 +1131,9 @@ struct test_case g_tests[] = {
     { "phys.parked_pages_come_back",   test_phys_parked_pages_come_back,   false, NULL },
     { "phys.big_blocks_are_never_parked", test_phys_big_blocks_are_never_parked, false, NULL },
     { "phys.drain_meets_live_owners",  test_phys_drain_meets_live_owners,  false, NULL },
+    { "phys.a_peers_stock_is_free",    test_phys_a_peers_stock_is_free,    false, NULL },
+    { "phys.idle_memory_goes_for_a_block", test_phys_idle_memory_goes_for_a_block, false, NULL },
+    { "phys.a_block_that_cannot_be_made_is_given_up", test_phys_a_block_that_cannot_be_made_is_given_up, false, NULL },
     { "slub.kmem_smoke",               test_slub_kmem_smoke,               false, NULL },
     { "slub.leak_10k",                 test_slub_leak_10k,                 false, NULL },
     { "slub.kmalloc_overflow_guard",   test_slub_kmalloc_overflow_guard,   false, NULL },
@@ -1168,8 +1237,8 @@ struct test_case g_tests[] = {
                                        test_sched_yield_fast_path_no_work, false, NULL },
     { "scheduler.yield_dispatches_queued_work",
                                        test_sched_yield_dispatches_queued_work, false, NULL },
-    { "scheduler.ready_on_clamps_stale_vd",
-                                       test_sched_ready_on_clamps_stale_vd, false, NULL },
+    { "scheduler.ready_on_keeps_a_granted_key",
+                                       test_sched_ready_on_keeps_a_granted_key, false, NULL },
     { "scheduler.wake_preempts_policy",
                                        test_sched_wake_preempts_policy,    false, NULL },
     { "scheduler.wake_preempt_same_cpu",
@@ -1178,6 +1247,20 @@ struct test_case g_tests[] = {
                                        test_spinlock_preempt_count_balance, false, NULL },
     { "scheduler.preempt_gate_defers_while_locked",
                                        test_sched_preempt_gate_defers_while_locked, false, NULL },
+    { "sched_slice.a_pair_that_sleeps_is_charged",
+                                       test_sched_slice_pair_is_charged,   false, NULL },
+    { "sched_slice.a_spent_sleeper_goes_behind",
+                                       test_sched_slice_spent_goes_behind, false, NULL },
+    { "sched_slice.a_new_thread_waits_its_turn",
+                                       test_sched_slice_new_thread_waits,  false, NULL },
+    { "sched_slice.a_brief_sleeper_keeps_its_place",
+                                       test_sched_slice_brief_sleeper,     false, NULL },
+    { "sched_slice.all_the_time_is_charged",
+                                       test_sched_slice_all_time_charged,  false, NULL },
+    { "sched_slice.a_tick_ends_a_used_slice",
+                                       test_sched_slice_tick_ends_it,      false, NULL },
+    { "sched_slice.under_half_a_tick_is_over",
+                                       test_sched_slice_spent_boundary,    false, NULL },
     { "rendez.sleep_immediate_cond_true",
                                        test_rendez_sleep_immediate_cond_true,
                                                                            false, NULL },
@@ -1334,12 +1417,14 @@ struct test_case g_tests[] = {
     { "pts.syscall_gates",             test_pts_syscall_gates,             false, NULL },
     { "pts.tty_acquire_matrix",        test_pts_tty_acquire_matrix,        false, NULL },
     { "pts.tty_set_get_fg_matrix",     test_pts_tty_set_get_fg_matrix,     false, NULL },
+    { "pts.tty_groups_word",           test_pts_tty_groups_word,          false, NULL },
     { "pts.tty_signal_routing",        test_pts_tty_signal_routing,        false, NULL },
     { "pts.tty_tstp_stop_cont_seam",   test_pts_tty_tstp_stop_cont_seam,   false, NULL },
     { "pts.teardown_hup_cont",         test_pts_teardown_hup_cont,         false, NULL },
     { "pts.interaction_wakes_after_the_table_lock", test_pts_interaction_wakes_after_the_table_lock, false, NULL },
     { "pts.interaction_wakes_for_a_birth", test_pts_interaction_wakes_for_a_birth, false, NULL },
     { "pts.bind_weighs_shared_taint",  test_pts_bind_weighs_shared_taint,  false, NULL },
+    { "pts.what_a_test_leaves_is_let_go", test_pts_what_a_test_leaves_is_let_go, false, NULL },
     { "proc.legate_teardown_from_zombie_chokepoint",
                                        test_proc_legate_teardown_from_zombie_chokepoint, false, NULL },
     { "proc.rfork_refused_while_terminating",
@@ -1601,6 +1686,7 @@ struct test_case g_tests[] = {
     { "image.distinct_offset_distinct_entry", test_image_distinct_offset_distinct_entry, false, NULL },
     { "image.exec_discriminates_key",       test_image_exec_discriminates_key,       false, NULL },
     { "image.eviction_bounds_cache",      test_image_eviction_bounds_cache,      false, NULL },
+    { "image.a_left_image_leaves_the_cache", test_image_a_left_image_leaves_the_cache, false, NULL },
     { "image.bad_arg_retains_spoor",      test_image_bad_arg_retains_spoor,      false, NULL },
     { "asid.width_valid",              test_asid_width_valid,              false, NULL },
     { "asid.resolve_reuse",            test_asid_resolve_reuse,            false, NULL },
@@ -1655,6 +1741,10 @@ struct test_case g_tests[] = {
     { "weft.weave_share_and_claim",       test_weft_weave_share_and_claim,    false, NULL },
     { "weft.gpu_bo_share_and_claim",      test_weft_gpu_bo_share_and_claim,   false, NULL },
     { "weft.unshare_disarm",              test_weft_unshare_disarm,           false, NULL },
+    { "weft.share_pays_retention",        test_weft_share_pays_retention,     false, NULL },
+    { "weft.map_pays_retention",          test_weft_map_pays_retention,       false, NULL },
+    { "weft.retention_ends_last",         test_weft_retention_ends_last,      false, NULL },
+    { "weft.reap_settles_retention",      test_weft_reap_settles_retention,   false, NULL },
     { "weft.shared_map_budget_cap",       test_weft_shared_map_budget_cap,    false, NULL },
     { "weft.weave_clunk_unmap_guard",     test_weft_weave_clunk_unmap_guard,  false, NULL },
     { "weft.sharer_charge_released_at_detach", test_weft_sharer_charge_released_at_detach, false, NULL },
@@ -1751,6 +1841,7 @@ struct test_case g_tests[] = {
     { "shared_anon.node_charge_hand_over_adopts", test_shared_anon_node_charge_hand_over_adopts, false, NULL },
     { "shared_anon.node_charge_takes_all_or_none", test_shared_anon_node_charge_takes_all_or_none, false, NULL },
     { "shared_anon.node_leftovers_refunded", test_shared_anon_node_leftovers_refunded, false, NULL },
+    { "shared_anon.one_account_pays_for_a_fork", test_shared_anon_one_account_pays_for_a_fork, false, NULL },
     { "shared_anon.hand_over_in_one_step",                    test_shared_anon_hand_over_in_one_step,           false, NULL },
     { "shared_anon.the_budget_is_back_in_the_hold",           test_shared_anon_the_budget_is_back_in_the_hold,  false, NULL },
     { "demand_page.idle_image_reclaimed_under_pressure",
@@ -2036,6 +2127,8 @@ struct test_case g_tests[] = {
     { "vma.find_gap_no_fit",           test_vma_find_gap_no_fit,           false, NULL },
     { "vma.find_gap_constraints",      test_vma_find_gap_constraints,      false, NULL },
     { "vma.find_gap_straddle",         test_vma_find_gap_straddle,         false, NULL },
+    { "vma.pieces_share_a_claim",      test_vma_pieces_share_a_claim,      false, NULL },
+    { "vma.removals_share_a_list",     test_vma_removals_share_a_list,     false, NULL },
     { "sys_burrow.attach_returns_window_va",  test_sys_burrow_attach_returns_window_va,  false, NULL },
     { "sys_burrow.attach_detach_round_trip",  test_sys_burrow_attach_detach_round_trip,  false, NULL },
     { "sys_burrow.attach_distinct",           test_sys_burrow_attach_distinct,           false, NULL },
@@ -2104,7 +2197,7 @@ struct test_case g_tests[] = {
                                                test_capacity_window_sized_reservation_releases_in_bounded_steps, false, NULL },
     { "capacity.replace_window_releases_orphans", test_capacity_replace_window_releases_orphans, false, NULL },
     { "capacity.pagemap_nodes_charged_and_reclaimed", test_capacity_pagemap_nodes_charged_and_reclaimed, false, NULL },
-    { "capacity.default_is_ram_minus_reserve", test_capacity_default_is_ram_minus_reserve, false, NULL },
+    { "capacity.default_is_free_ram_minus_reserve", test_capacity_default_is_free_ram_minus_reserve, false, NULL },
     { "capacity.pool_refuses_users_keeps_tcb", test_capacity_pool_refuses_users_keeps_tcb, false, NULL },
     { "capacity.death_returns_charges_to_pool", test_capacity_death_returns_charges_to_pool, false, NULL },
     { "capacity.fork_clone_charges_pages_and_nodes", test_capacity_fork_clone_charges_pages_and_nodes, false, NULL },
@@ -2113,6 +2206,7 @@ struct test_case g_tests[] = {
     { "capacity.fork_costs_the_pool_only_its_nodes", test_capacity_fork_costs_the_pool_only_its_nodes, false, NULL },
     { "capacity.kmalloc_user_is_the_pools", test_capacity_kmalloc_user_is_the_pools, false, NULL },
     { "capacity.call_pages_are_the_procs", test_capacity_call_pages_are_the_procs, false, NULL },
+    { "capacity.a_stage_is_the_budgets_then_the_pools", test_capacity_a_stage_is_the_budgets_then_the_pools, false, NULL },
     { "mm0.today_alias_charges_each_mapping", test_mm0_today_alias_charges_each_mapping, false, NULL },
     { "mm0.today_partial_map_retains_the_whole", test_mm0_today_partial_map_retains_the_whole, false, NULL },
     { "mm0.today_orphan_pin_charges_no_proc", test_mm0_today_orphan_pin_charges_no_proc, false, NULL },
@@ -2131,6 +2225,7 @@ struct test_case g_tests[] = {
     { "account.wrong_order_release_is_counted", test_account_wrong_order_release_is_counted, false, NULL },
     { "account.grown_node_has_the_maps_sponsor", test_account_grown_node_has_the_maps_sponsor, false, NULL },
     { "account.query_reports_bytes_up_the_chain", test_account_query_reports_bytes_up_the_chain, false, NULL },
+    { "account.holder_cannot_be_driven", test_account_holder_cannot_be_driven, false, NULL },
     { "account.child_costs_its_parent_meta", test_account_child_costs_its_parent_meta, false, NULL },
     { "account.limits_change_whole_or_not_at_all", test_account_limits_change_whole_or_not_at_all, false, NULL },
     { "account.limit_bounds_the_room", test_account_limit_bounds_the_room, false, NULL },
@@ -2142,6 +2237,53 @@ struct test_case g_tests[] = {
     { "account.fid_count_is_the_subtree_sum", test_account_fid_count_is_the_subtree_sum, false, NULL },
     { "account.query_v1_writes_no_byte_past_168", test_account_query_v1_writes_no_byte_past_168, false, NULL },
     { "account.query_version_pairs_with_size", test_account_query_version_pairs_with_size, false, NULL },
+    { "account.a_ring_pays_for_what_it_keeps", test_account_a_ring_pays_for_what_it_keeps, false, NULL },
+    { "account.own_pages_stop_at_the_limit", test_account_own_pages_stop_at_the_limit, false, NULL },
+    { "account.own_pages_see_what_is_set_aside", test_account_own_pages_see_what_is_set_aside, false, NULL },
+    { "account.own_limit_is_asked_before_the_pool", test_account_own_limit_is_asked_before_the_pool, false, NULL },
+    { "account.threads_and_children_stop_at_the_meta_limit", test_account_threads_and_children_stop_at_the_meta_limit, false, NULL },
+    { "account.a_fault_stops_at_the_limit", test_account_a_fault_stops_at_the_limit, false, NULL },
+    { "account.own_device_memory_is_asked_whole", test_account_own_device_memory_is_asked_whole, false, NULL },
+    { "account.own_a_session_and_what_it_caches", test_account_own_a_session_and_what_it_caches, false, NULL },
+    { "account.a_kernel_thread_names_the_payer", test_account_a_kernel_thread_names_the_payer, false, NULL },
+    { "account.a_late_limit_counts_what_was_on_its_way", test_account_a_late_limit_counts_what_was_on_its_way, false, NULL },
+    { "account.one_page_has_one_owner", test_account_one_page_has_one_owner, false, NULL },
+    { "account.siblings_share_one_limit", test_account_siblings_share_one_limit, false, NULL },
+    { "pressure.thresholds_are_where_the_level_changes", test_pressure_thresholds_are_where_the_level_changes, false, NULL },
+    { "pressure.a_level_is_left_later_than_it_is_entered", test_pressure_a_level_is_left_later_than_it_is_entered, false, NULL },
+    { "pressure.flapping_over_a_threshold_tells_once", test_pressure_flapping_over_a_threshold_tells_once, false, NULL },
+    { "pressure.a_refusal_is_heard_where_it_was_made", test_pressure_a_refusal_is_heard_where_it_was_made, false, NULL },
+    { "pressure.no_generation_comes_back", test_pressure_no_generation_comes_back, false, NULL },
+    { "pressure.a_threshold_put_up_since_stays_up", test_pressure_a_threshold_put_up_since_stays_up, false, NULL },
+    { "pressure.poll_says_what_is_unread", test_pressure_poll_says_what_is_unread, false, NULL },
+    { "pressure.a_watcher_rests_between_two_reads", test_pressure_a_watcher_rests_between_two_reads, false, NULL },
+    { "pressure.a_query_through_the_handle_is_a_read", test_pressure_a_query_through_the_handle_is_a_read, false, NULL },
+    { "pressure.a_program_watches_its_own_account", test_pressure_a_program_watches_its_own_account, false, NULL },
+    { "account.query_v3_has_the_room_of_each_class", test_account_query_v3_has_the_room_of_each_class, false, NULL },
+    { "pressure.a_change_ends_a_poll_that_has_no_end", test_pressure_a_change_ends_a_poll_that_has_no_end, false, NULL },
+    { "pressure.the_teller_walks_at_most_so_often", test_pressure_the_teller_walks_at_most_so_often, false, NULL },
+    { "pressure.a_charge_beside_a_judgement_is_not_missed", test_pressure_a_charge_beside_a_judgement_is_not_missed, false, NULL },
+    { "retain.an_alias_costs_nothing", test_retain_an_alias_costs_nothing, false, NULL },
+    { "retain.a_parent_pays_for_the_union", test_retain_a_parent_pays_for_the_union, false, NULL },
+    { "retain.settles_after_the_object_is_gone", test_retain_settles_after_the_object_is_gone, false, NULL },
+    { "retain.an_orphan_stays_charged", test_retain_an_orphan_stays_charged, false, NULL },
+    { "retain.charges_every_level_of_a_full_chain", test_retain_charges_every_level_of_a_full_chain, false, NULL },
+    { "retain.past_a_limit_is_refused_whole", test_retain_past_a_limit_is_refused_whole, false, NULL },
+    { "retain.an_unpaired_drop_is_counted", test_retain_an_unpaired_drop_is_counted, false, NULL },
+    { "retain.prepare_sets_aside_all_or_nothing", test_retain_prepare_sets_aside_all_or_nothing, false, NULL },
+    { "retain.a_claim_walks_the_list_once", test_retain_a_claim_walks_the_list_once, false, NULL },
+    { "retain.a_name_can_be_taken_back", test_retain_a_name_can_be_taken_back, false, NULL },
+    { "retain.a_claim_from_anothers"  , test_retain_a_claim_from_anothers,   false, NULL },
+    { "retain.a_hold_is_one_claim_for_many", test_retain_a_hold_is_one_claim_for_many, false, NULL },
+    { "retain.a_list_owes_what_lost_its_last", test_retain_a_list_owes_what_lost_its_last, false, NULL },
+    { "retain.a_hold_refused_leaves_nothing", test_retain_a_hold_refused_leaves_nothing, false, NULL },
+    { "retain.siblings_pay_once_above", test_retain_siblings_pay_once_above, false, NULL },
+    { "voucher.sets_pages_aside", test_voucher_sets_pages_aside, false, NULL },
+    { "voucher.pays_for_a_block", test_voucher_pays_for_a_block, false, NULL },
+    { "voucher.ends_under_a_draw", test_voucher_ends_under_a_draw, false, NULL },
+    { "voucher.bounds", test_voucher_bounds, false, NULL },
+    { "voucher.program_has_a_bound", test_voucher_program_has_a_bound, false, NULL },
+    { "voucher.comes_out_of_the_pool", test_voucher_comes_out_of_the_pool, false, NULL },
     { "vma.range_is_mapped",              test_vma_range_is_mapped,              false, NULL },
     { "pagemap.grow_keeps_every_page",    test_pagemap_grow_keeps_every_page,    false, NULL },
     { "anon_merge.adjacent_reserves_share_one_mapping", test_anon_merge_adjacent_reserves_share_one_mapping, false, NULL },
@@ -2153,6 +2295,7 @@ struct test_case g_tests[] = {
     { "anon_merge.fork_clones_the_merged_burrow", test_anon_merge_fork_clones_the_merged_burrow, false, NULL },
     { "anon_merge.unmap_releases_lazy_slots", test_anon_merge_unmap_releases_lazy_slots, false, NULL },
     { "anon_merge.second_bias_is_never_extended", test_anon_merge_second_bias_is_never_extended, false, NULL },
+    { "anon_merge.a_claimed_burrow_is_never_extended", test_anon_merge_a_claimed_burrow_is_never_extended, false, NULL },
     { "anon_merge.another_space_is_never_extended", test_anon_merge_another_space_is_never_extended, false, NULL },
     { "demand_page.eager_copy_charge_pairing", test_mmap_eager_copy_charge_pairing,      false, NULL },
     { "torpor.wait_rejects_bad_args",          test_torpor_wait_rejects_bad_args,          false, NULL },
@@ -2217,6 +2360,8 @@ struct test_case g_tests[] = {
     { "loom.register_buffers_replace",   test_loom_register_buffers_replace,   false, NULL },
     { "loom.ring_charge_balance",        test_loom_ring_charge_balance,        false, NULL },
     { "loom.regbuf_charge_balance",      test_loom_regbuf_charge_balance,      false, NULL },
+    { "loom.buffer_pays_retention",      test_loom_buffer_pays_retention,      false, NULL },
+    { "loom.private_buffer_pays_retention", test_loom_private_buffer_pays_retention, false, NULL },
     { "loom.regbuf_foreign_charge_not_refunded", test_loom_regbuf_foreign_charge_not_refunded, false, NULL },
     { "loom.a_block_it_writes_is_not_forked", test_loom_a_block_it_writes_is_not_forked, false, NULL },
     { "loom.post_cqe_back_pressure",     test_loom_post_cqe_back_pressure,     false, NULL },
@@ -2289,6 +2434,12 @@ struct test_case g_tests[] = {
     { "proc.exit_tail_runs_to_its_end",         test_proc_exit_tail_runs_to_its_end,         false, NULL },
     { "proc.exec_waits_for_exiting_peer",       test_proc_exec_waits_for_exiting_peer,       false, NULL },
     { "proc.exec_waits_for_exiting_peer_on_another_cpu", test_proc_exec_waits_for_exiting_peer_on_another_cpu, false, NULL },
+    { "exit_space.memory_goes_before_the_wait", test_exit_space_memory_goes_before_the_wait, false, NULL },
+    { "exit_space.nothing_is_translated", test_exit_space_nothing_is_translated, false, NULL },
+    { "exit_space.waits_for_a_peers_tail", test_exit_space_waits_for_a_peers_tail, false, NULL },
+    { "exit_space.the_last_word_is_written", test_exit_space_the_last_word_is_written, false, NULL },
+    { "exit_space.who_has_left_is_no_sharer", test_exit_space_who_has_left_is_no_sharer, false, NULL },
+    { "exit_space.answers_for_the_image_it_left", test_exit_space_answers_for_the_image_it_left, false, NULL },
     { "proc.spawn_refused_in_dying_proc",       test_proc_spawn_refused_in_dying_proc,       false, NULL },
     { "thread.tid_and_pid_spaces_refuse_when_spent", test_thread_tid_and_pid_spaces_refuse_when_spent, false, NULL },
     { "proc.ids_are_one_space",                test_proc_ids_are_one_space,                false, NULL },
@@ -2346,6 +2497,12 @@ struct test_case g_tests[] = {
     { "notes.ndflt_stop_discarded_after_cont", test_notes_ndflt_stop_discarded_after_cont, false, NULL },
     { "notes.susp_gate_reads_phenotype_sigtab", test_notes_susp_gate_reads_phenotype_sigtab, false, NULL },
     { "notes.masked_susp_stops_at_delivery", test_notes_masked_susp_stops_at_delivery, false, NULL },
+    { "notes.susp_crosses_a_masked_wait", test_notes_susp_crosses_a_masked_wait, false, NULL },
+    { "notes.a_queued_stop_has_its_own_name", test_notes_a_queued_stop_has_its_own_name, false, NULL },
+    { "notes.a_cont_takes_back_its_own_stop", test_notes_a_cont_takes_back_its_own_stop, false, NULL },
+    { "notes.two_stops_at_once_are_one", test_notes_two_stops_at_once_are_one, false, NULL },
+    { "notes.a_disposition_lets_a_stop_out", test_notes_a_disposition_lets_a_stop_out, false, NULL },
+    { "notes.ndflt_dies_of_what_the_mask_lets_in", test_notes_ndflt_dies_of_what_the_mask_lets_in, false, NULL },
     { "notes.stop_dequeue_picks_its_own_note", test_notes_stop_dequeue_picks_its_own_note, false, NULL },
     { "notes.class_scans_read_phenotype_sigtab", test_notes_class_scans_read_phenotype_sigtab, false, NULL },
     { "notes.discard_name_purges_pending",     test_notes_discard_name_purges_pending,     false, NULL },
@@ -2426,7 +2583,22 @@ struct test_case g_tests[] = {
     { "notewait.poll_death_wake_keeps_the_mask",  test_notewait_poll_death_wake_keeps_the_mask, false, NULL },
     { "notewait.mask_end_reads_the_answer",  test_notewait_mask_end_reads_the_answer, false, NULL },
     { "notewait.poll_no_table_has_no_tail_note",  test_notewait_poll_no_table_has_no_tail_note, false, NULL },
+    { "notewait.poll_takes_a_stop_it_would_sleep_over", test_notewait_poll_takes_a_stop_it_would_sleep_over, false, NULL },
+    { "notewait.tail_stops_before_a_handler", test_notewait_tail_stops_before_a_handler, false, NULL },
+    { "notewait.a_fatal_note_goes_before_a_stop", test_notewait_a_fatal_note_goes_before_a_stop, false, NULL },
     { "notewait.poll_tail_note_goes_to_the_tail",  test_notewait_poll_tail_note_goes_to_the_tail, false, NULL },
+    { "notewait.poll_a_stop_that_crossed_the_mask", test_notewait_poll_a_stop_that_crossed_the_mask, false, NULL },
+    { "notewait.a_stop_let_out_reaches_a_sleeper", test_notewait_a_stop_let_out_reaches_a_sleeper, false, NULL },
+    { "notewait.a_promised_call_is_not_reissued", test_notewait_a_promised_call_is_not_reissued, false, NULL },
+    { "notewait.a_stop_let_out_by_its_own_handler", test_notewait_a_stop_let_out_by_its_own_handler, false, NULL },
+    { "notewait.the_own_mask_is_looked_with_too", test_notewait_the_own_mask_is_looked_with_too, false, NULL },
+    { "notewait.each_look_has_its_own_budget", test_notewait_each_look_has_its_own_budget, false, NULL },
+    { "notewait.poll_leaves_a_stop_for_a_death", test_notewait_poll_leaves_a_stop_for_a_death, false, NULL },
+    { "notewait.who_bares_a_stop_looks_for_it", test_notewait_who_bares_a_stop_looks_for_it, false, NULL },
+    { "notewait.a_reader_and_a_late_take_look", test_notewait_a_reader_and_a_late_take_look, false, NULL },
+    { "notewait.the_handlers_mask_decides", test_notewait_the_handlers_mask_decides, false, NULL },
+    { "notewait.a_peers_look_in_a_delivery", test_notewait_a_peers_look_in_a_delivery, false, NULL },
+    { "notewait.the_death_that_a_tail_would_find", test_notewait_the_death_that_a_tail_would_find, false, NULL },
     { "notewait.poll_in_a_handler",  test_notewait_poll_in_a_handler, false, NULL },
     { "notewait.pending_reads_what_is_held",  test_notewait_pending_reads_what_is_held, false, NULL },
     { "notewait.pending_sigset_names_the_row",  test_notewait_pending_sigset_names_the_row, false, NULL },
@@ -2451,6 +2623,9 @@ struct test_case g_tests[] = {
                                                                            false, NULL },
     { "directmap.vmalloc_mmio_smoke",  test_directmap_vmalloc_mmio_smoke,  false, NULL },
     { "directmap.stays_in_blocks",     test_directmap_stays_in_blocks,     false, NULL },
+    { "directmap.window_is_whole_in_both",
+                                       test_directmap_window_is_whole_in_both,
+                                                                          false, NULL },
     { "elf.parse_minimal_ok",          test_elf_parse_minimal_ok,          false, NULL },
     { "elf.parse_multi_segment_ok",    test_elf_parse_multi_segment_ok,    false, NULL },
     { "elf.header_rejection",          test_elf_header_rejection,          false, NULL },
@@ -2548,12 +2723,13 @@ struct test_case g_tests[] = {
     { "devproc.debug_authorized_predicate",   test_devproc_debug_authorized_predicate,   false, NULL },
     { "devproc.debug_cap_cover_predicate",     test_devproc_debug_cap_cover_predicate,     false, NULL },
     { "devproc.debug_cap_cover_attach",        test_devproc_debug_cap_cover_attach,        false, NULL },
+    { "devproc.debug_stays_under_the_account", test_devproc_debug_stays_under_the_account, false, NULL },
+    { "devproc.debug_account_attach",          test_devproc_debug_account_attach,          false, NULL },
     { "devproc.dump_seal_predicate",           test_devproc_dump_seal_predicate,           false, NULL },
     { "devproc.dump_seal_disclosure",          test_devproc_dump_seal_disclosure,          false, NULL },
     { "devproc.image_cover_join",              test_devproc_image_cover_join,              false, NULL },
     { "devproc.image_seal_join",               test_devproc_image_seal_join,               false, NULL },
     { "proc.seal_stamps_the_image",            test_proc_seal_stamps_the_image,            false, NULL },
-    { "proc.elevation_ignores_a_zombie_sharer", test_proc_elevation_ignores_a_zombie_sharer, false, NULL },
     { "proc.debug_taint_refuses_elevation",    test_proc_debug_taint_refuses_elevation,    false, NULL },
     { "proc.debug_taint_crosses_fork",         test_proc_debug_taint_crosses_fork,         false, NULL },
     { "devproc.share_join_cover",              test_devproc_share_join_cover,              false, NULL },
@@ -2573,6 +2749,7 @@ struct test_case g_tests[] = {
     { "devproc.debug_stop_start_resume",       test_devproc_debug_stop_start_resume,       false, NULL },
     { "devproc.debug_mem",                     test_devproc_debug_mem,                     false, NULL },
     { "devproc.mem_waits_outside_the_hold",    test_devproc_mem_waits_outside_the_hold,    false, NULL },
+    { "devproc.mem_of_a_target_that_left",     test_devproc_mem_of_a_target_that_left,     false, NULL },
     { "devproc.debug_regs",                    test_devproc_debug_regs,                    false, NULL },
     { "devproc.thread_files_name_their_thread", test_devproc_thread_files_name_their_thread, false, NULL },
     { "devproc.thread_step_names_its_thread",  test_devproc_thread_step_names_its_thread,  false, NULL },
@@ -2591,6 +2768,7 @@ struct test_case g_tests[] = {
     { "hwdebug.wp_table",                      test_hwdebug_wp_table,                      false, NULL },
     { "hwdebug.wp_encode",                     test_hwdebug_wp_encode,                     false, NULL },
     { "cons.blocking_read_wakeup",     test_cons_blocking_read_wakeup,     false, NULL },
+    { "cons.eof_wakes_a_reader", test_cons_eof_wakes_a_reader, false, NULL },
     { "cons.tx_role_serializes_writers", test_cons_tx_role_serializes_writers, false, NULL },
     { "cons.kernel_writer_bracket",    test_cons_kernel_writer_bracket,    false, NULL },
     { "cons.tx_room_wait_and_deadline", test_cons_tx_room_wait_and_deadline, false, NULL },
@@ -2678,6 +2856,7 @@ struct test_case g_tests[] = {
     { "cons.graphical_seat_episode_medium", test_cons_graphical_seat_episode_medium, false, NULL },
     { "cons.graphical_seat_service_death", test_cons_graphical_seat_service_death, false, NULL },
     { "cons.graphical_seat_service_death_grant", test_cons_graphical_seat_service_death_grant, false, NULL },
+    { "cons.graphical_seat_poll", test_cons_graphical_seat_poll, false, NULL },
     { "cons.episode_gate",             test_cons_episode_gate,             false, NULL },
     { "cons.episode_relinquish_ends",  test_cons_episode_relinquish_ends,  false, NULL },
     { "cons.episode_trusted_death_ends",
@@ -2716,6 +2895,14 @@ struct test_case g_tests[] = {
     { "cons.cook_line_overflow",       test_cons_cook_line_overflow,       false, NULL },
     { "cons.cook_mode_flip_delivers", test_cons_cook_mode_flip_delivers, false, NULL },
     { "cons.cook_isig_discards_pending_line", test_cons_cook_isig_discards_pending_line, false, NULL },
+    { "cons.eof_ends_a_read", test_cons_eof_ends_a_read, false, NULL },
+    { "cons.eof_goes_with_line_mode", test_cons_eof_goes_with_line_mode, false, NULL },
+    { "cons.eof_refused_whole", test_cons_eof_refused_whole, false, NULL },
+    { "cons.eof_behind_a_full_ring", test_cons_eof_behind_a_full_ring, false, NULL },
+    { "cons.eof_goes_with_its_episode", test_cons_eof_goes_with_its_episode, false, NULL },
+    { "cons.eof_refused_of_the_feed", test_cons_eof_refused_of_the_feed, false, NULL },
+    { "cons.eof_ends_its_own_job_only", test_cons_eof_ends_its_own_job_only, false, NULL },
+    { "cons.episode_abandoned_keeps_its_keys", test_cons_episode_abandoned_keeps_its_keys, false, NULL },
     { "cons.cook_canonical_poll_edge", test_cons_cook_canonical_poll_edge, false, NULL },
     { "cons.drain_tap_mirrors_output", test_cons_drain_tap_mirrors_output, false, NULL },
     { "cons.sys_puts_uses_shared_console_path", test_cons_sys_puts_uses_shared_console_path, false, NULL },
@@ -2892,6 +3079,7 @@ struct test_case g_tests[] = {
     { "devctl.write_rejected",         test_devctl_write_rejected,         false, NULL },
     { "devctl.read_dir_returns_neg1",  test_devctl_read_dir_returns_neg1,  false, NULL },
     { "devctl.stat_native_shapes",     test_devctl_stat_native_shapes,     false, NULL },
+    { "devctl.status_of_the_dead_has_its_peak", test_devctl_status_of_the_dead_has_its_peak, false, NULL },
     { "devctl.read_9p_sessions_format",
                                        test_devctl_read_9p_sessions_format, false, NULL },
     { "devdev.bestiary_smoke",         test_devdev_bestiary_smoke,         false, NULL },
@@ -2904,6 +3092,7 @@ struct test_case g_tests[] = {
     { "devdev.stat_native_leaves",     test_devdev_stat_native_leaves,     false, NULL },
     { "devdev.cons_gate",              test_devdev_cons_gate,              false, NULL },
     { "devdev.renderer_gate",          test_devdev_renderer_gate,          false, NULL },
+    { "devdev.seat_gate", test_devdev_seat_gate, false, NULL },
     { "devdev.drain_opath_clone_no_disarm", test_devdev_drain_opath_clone_no_disarm, false, NULL },
     { "devdev.drain_walk_off_opened_dev_no_disarm", test_devdev_drain_walk_off_opened_dev_no_disarm, false, NULL },
     { "devdev.unborn_child_runs_close", test_devdev_unborn_child_runs_close, false, NULL },
@@ -2979,6 +3168,7 @@ struct test_case g_tests[] = {
                                        test_allowance_irq_create_refusals_are_eacces, false, NULL },
     { "allowance.dma_create_refusals_are_eacces",
                                        test_allowance_dma_create_refusals_are_eacces, false, NULL },
+    { "allowance.dma_handle_pays_retention", test_allowance_dma_handle_pays_retention, false, NULL },
     { "allowance.dma_create_weave_refusals_are_eacces",
                                        test_allowance_dma_create_weave_refusals_are_eacces, false, NULL },
     { "allowance.dma_create_gpu_bo_refusals_are_eacces",
@@ -3063,10 +3253,7 @@ struct test_case g_tests[] = {
     { "devcap.grant_gate_no_cap",      test_devcap_grant_gate_no_cap,      false, NULL },
     { "devcap.grant_gate_bad_args",    test_devcap_grant_gate_bad_args,    false, NULL },
     { "devcap.grant_replace",          test_devcap_grant_replace,          false, NULL },
-    { "devcap.grants_do_not_compete",  test_devcap_grants_do_not_compete,  false, NULL },
-    { "devcap.grant_needs_a_living_target", test_devcap_grant_needs_a_living_target, false, NULL },
-    { "devcap.grant_expires",          test_devcap_grant_expires,          false, NULL },
-    { "devcap.grant_stays_with_its_proc", test_devcap_grant_stays_with_its_proc, false, NULL },
+    { "devcap.grant_table_full",       test_devcap_grant_table_full,       false, NULL },
     { "devcap.use_gate_no_console",    test_devcap_use_gate_no_console,    false, NULL },
     { "devcap.use_no_pending",         test_devcap_use_no_pending,         false, NULL },
     { "devcap.use_basic",              test_devcap_use_basic,              false, NULL },
@@ -3158,11 +3345,12 @@ struct test_case g_tests[] = {
     { "devsrv.srv_peer_dead_peer",     test_devsrv_srv_peer_dead_peer,     false, NULL },
     { "devsrv.srv_peer_renderer_flag", test_devsrv_srv_peer_renderer_flag, false, NULL },
     { "devsrv.srv_peer_gate",          test_devsrv_srv_peer_gate,          false, NULL },
-    { "devsrv.srv_peer_child",         test_devsrv_srv_peer_child,         false, NULL },
-    { "devsrv.srv_peer_child_gate",    test_devsrv_srv_peer_child_gate,    false, NULL },
-    { "devsrv.srv_peer_record_whole",  test_devsrv_srv_peer_record_whole,  false, NULL },
     { "devsrv.srv_peer_bad_args",      test_devsrv_srv_peer_bad_args,      false, NULL },
     { "devsrv.seat_import_gates",      test_devsrv_seat_import_gates,      false, NULL },
+    { "devsrv.vouchers_cross_a_connection", test_devsrv_vouchers_cross_a_connection, false, NULL },
+    { "devsrv.vouchers_end_with_their_maker", test_devsrv_vouchers_end_with_their_maker, false, NULL },
+    { "devsrv.a_buffer_is_paid_for_until_its_last_holder_goes", test_devsrv_a_buffer_is_paid_for_until_its_last_holder_goes, false, NULL },
+    { "devsrv.a_thousand_rounds_leave_nothing", test_devsrv_a_thousand_rounds_leave_nothing, false, NULL },
     { "srv_again.a_path_finds_the_new_server",
                                        test_srv_again_a_path_finds_the_new_server,
                                                                            false, NULL },
@@ -3199,6 +3387,10 @@ struct test_case g_tests[] = {
     { "srv_again.the_first_opener_pays",
                                        test_srv_again_the_first_opener_pays,
                                                                            false, NULL },
+    { "srv_again.no_room_is_no_connection", test_srv_again_no_room_is_no_connection, false, NULL },
+    { "srv_again.a_failed_opening_costs_nothing",
+                                       test_srv_again_a_failed_opening_costs_nothing,
+                                       false, NULL },
     { "srv_again.only_the_same_server_takes_the_place",
                                        test_srv_again_only_the_same_server_takes_the_place,
                                                                            false, NULL },
@@ -3284,10 +3476,12 @@ struct test_case g_tests[] = {
     { "pci.msi_allocator", test_pci_msi_allocator, false, NULL },
     { "pci.intx_recovery", test_pci_intx_recovery, false, NULL },
     { "pci.intx_close_dispatch", test_pci_intx_close_dispatch, false, NULL },
+    { "pci.irq_poll", test_pci_irq_poll, false, NULL },
     { "pci.shared_irq_tickets",        test_pci_irq_shared_tickets,        false, NULL },
     { "pci.msix_windows",             test_pci_msix_windows,             false, NULL },
     { "pci.walk_caps_shm",             test_pci_walk_caps_shm,             false, NULL },
     { "pci.claim_rng",                 test_pci_claim_rng,                 false, NULL },
+    { "pci.claims_left_are_given_back", test_pci_claims_left_are_given_back, false, NULL },
     { "pci.claim_unknown",             test_pci_claim_unknown,             false, NULL },
     { "pci.claim_exclusive",           test_pci_claim_exclusive,           false, NULL },
     { "pci.unref_releases_bars",       test_pci_unref_releases_bars,       false, NULL },
@@ -3405,6 +3599,9 @@ struct test_case g_tests[] = {
                                        test_9p_session_shares_follow_the_table, false, NULL },
     { "9p_session.own_chunks_need_no_memory",
                                        test_9p_session_own_chunks_need_no_memory, false, NULL },
+    { "9p_session.a_limited_payer_is_asked_apart",
+                                       test_9p_session_a_limited_payer_is_asked_apart, false, NULL },
+    { "9p_session.a_limited_payer_has_its_own_chunks_first", test_9p_session_a_limited_payer_has_its_own_chunks_first, false, NULL },
     { "9p_session.tables_in_a_full_pool",
                                        test_9p_session_tables_in_a_full_pool, false, NULL },
     { "9p_session.reserved_tags_cap_the_table",
@@ -3804,6 +4001,12 @@ struct test_case g_tests[] = {
                                        test_9p_client_slot_waiters_pass_once, false, NULL },
     { "9p_client.refused_submit_reads_first",
                                        test_9p_client_refused_submit_reads_first, false, NULL },
+    { "9p_client.table_waits_under_a_limit",
+                                       test_9p_client_table_waits_under_a_limit, false, NULL },
+    { "9p_client.a_late_piece_under_a_limit",
+                                       test_9p_client_a_late_piece_under_a_limit, false, NULL },
+    { "9p_client.async_growth_under_a_limit",
+                                       test_9p_client_async_growth_under_a_limit, false, NULL },
     { "9p_client.fid_wait_asks_for_memory",
                                        test_9p_client_fid_wait_asks_for_memory, false, NULL },
     { "9p_client.parked_ops_in_a_full_pool",
@@ -3940,6 +4143,7 @@ struct test_case g_tests[] = {
     { "dev9p.qid_type_from_wire",      test_dev9p_qid_type_from_wire,      false, NULL },
     { "dev9p.content_versioned_follows_latch", test_dev9p_content_versioned_follows_latch, false, NULL },
     { "dev9p.stored_is_a_plain_versioned_file", test_dev9p_stored_is_a_plain_versioned_file, false, NULL },
+    { "dev9p.a_conversation_backs_no_mapping", test_dev9p_a_conversation_backs_no_mapping, false, NULL },
     { "dev9p.attach_client_root_spoor",test_dev9p_attach_client_root_spoor,false, NULL },
     { "dev9p.walk_one_component",      test_dev9p_walk_one_component,      false, NULL },
     { "dev9p.walk_clone",              test_dev9p_walk_clone,              false, NULL },
@@ -4023,6 +4227,7 @@ struct test_case g_tests[] = {
     { "dev9p.poll_in_a_full_pool",
                                        test_dev9p_poll_in_a_full_pool, false, NULL },
     { "dev9p.poll_unanswered_snapshot_fails_safe", test_dev9p_poll_unanswered_snapshot_fails_safe, false, NULL },
+    { "dev9p.poll_death_in_the_settle", test_dev9p_poll_death_in_the_settle, false, NULL },
     { "dev9p.poll_arm_wakes_the_parked_poller", test_dev9p_poll_arm_wakes_the_parked_poller, false, NULL },
     { "dev9p.poll_retry_timer_is_a_wake", test_dev9p_poll_retry_timer_is_a_wake, false, NULL },
     { "dev9p.poll_widen_keeps_the_old_arm_until_replaced", test_dev9p_poll_widen_keeps_the_old_arm_until_replaced, false, NULL },
@@ -4287,6 +4492,7 @@ struct test_case g_tests[] = {
                                        test_p9_attached_walked_outlives_root_no_uaf,
                                                                            false, NULL },
     { "p9_attached.ctl_registry",      test_p9_attached_ctl_registry,      false, NULL },
+    { "p9_attached.a_left_session_is_unlisted", test_p9_attached_a_left_session_is_unlisted, false, NULL },
     { "p9_attached.ctl_label_alphabet", test_p9_attached_ctl_label_alphabet, false, NULL },
     { "p9_closer.dying_close_delivers_tclunk",
                                        test_p9_closer_dying_close_delivers_tclunk, false, NULL },
@@ -4561,6 +4767,7 @@ struct test_case g_tests[] = {
     { "waterhole.map_words",                                  test_waterhole_map_words,                          false, NULL },
     { "waterhole.part_counts_the_whole",                      test_waterhole_part_counts_the_whole,              false, NULL },
     { "waterhole.map_outlives_the_handle",                    test_waterhole_map_outlives_the_handle,            false, NULL },
+    { "waterhole.map_pays_retention",                         test_waterhole_map_pays_retention,                 false, NULL },
     { "waterhole.map_unwinds",                                test_waterhole_map_unwinds,                        false, NULL },
     { "waterhole.map_limit",                                  test_waterhole_map_limit,                          false, NULL },
     { "waterhole.map_within_the_budget",                      test_waterhole_map_within_the_budget,              false, NULL },
@@ -4572,6 +4779,7 @@ struct test_case g_tests[] = {
     { "long_loops.populate",                                  test_long_loops_populate,                          false, NULL },
     { "long_loops.copy_of_a_file",                            test_long_loops_copy_of_a_file,                    false, NULL },
     { "long_loops.exec",                                      test_long_loops_exec,                              false, NULL },
+    { "long_loops.claims",                                    test_long_loops_claims,                            false, NULL },
     { "long_loops.cache_sync",                                test_long_loops_cache_sync,                        false, NULL },
     { "long_loops.jit_destroy",                               test_long_loops_jit_destroy,                      false, NULL },
     { "long_loops.jit_free",                                  test_long_loops_jit_free,                         false, NULL },
@@ -4610,6 +4818,7 @@ struct test_case g_tests[] = {
     { "long_loops.leaves_go_last",                            test_long_loops_leaves_go_last,                   false, NULL },
     { "long_loops.fork",                                      test_long_loops_fork,                             false, NULL },
     { "long_loops.one_leaves_at_a_time",                      test_long_loops_one_leaves_at_a_time,             false, NULL },
+    { "long_loops.help_frees_nothing",                        test_long_loops_help_frees_nothing,               false, NULL },
     { "long_loops.the_older_ends_first",                      test_long_loops_the_older_ends_first,             false, NULL },
     { "long_loops.kinds_that_leave",                          test_long_loops_kinds_that_leave,                 false, NULL },
     { "long_loops.protect_refused_late",                      test_long_loops_protect_refused_late,             false, NULL },
@@ -4632,12 +4841,18 @@ struct test_case g_tests[] = {
     { "mycelium.loops_end",                                   test_mycelium_loops_end,                           false, NULL },
     { "mycelium.release_gives_way",                          test_mycelium_release_gives_way,                    false, NULL },
     { "mycelium.an_end_on_itself",                           test_mycelium_an_end_on_itself,                     false, NULL },
+    { "mycelium.a_refused_claim_changes_nothing",            test_mycelium_a_refused_claim_changes_nothing,      false, NULL },
+    { "mycelium.the_offer_may_go_between_the_looks",         test_mycelium_the_offer_may_go_between_the_looks,   false, NULL },
+    { "mycelium.a_maker_gone_still_settles",                 test_mycelium_a_maker_gone_still_settles,           false, NULL },
     { "mycelium.a_claimed_end_is_its_holders",               test_mycelium_a_claimed_end_is_its_holders,         false, NULL },
     { "mycelium.long_chain",                                  test_mycelium_long_chain,                          false, NULL },
     { "mycelium.exit_ends_offers_before_it_is_seen",          test_mycelium_exit_ends_offers_before_it_is_seen,  false, NULL },
     { "mycelium.one_winner",                                  test_mycelium_one_winner,                          false, NULL },
     { "mycelium.system_calls",                                test_mycelium_system_calls,                        false, NULL },
     { "poll.ready_immediately_pollin",          test_poll_ready_immediately_pollin,          false, NULL },
+    { "poll.irq_handle", test_poll_irq_handle, false, NULL },
+    { "poll.irq_one_call", test_poll_irq_one_call, false, NULL },
+    { "poll.irq_wakes_from_handler", test_poll_irq_wakes_from_handler, false, NULL },
     { "poll.ready_immediately_pollout",         test_poll_ready_immediately_pollout,         false, NULL },
     { "poll.timeout_zero_not_ready",            test_poll_timeout_zero_not_ready,            false, NULL },
     { "poll.timeout_positive_fires",            test_poll_timeout_positive_fires,            false, NULL },
@@ -4668,6 +4883,8 @@ struct test_case g_tests[] = {
     { "poll.devsrv_client_kernel_attached_pollnval", test_poll_devsrv_client_kernel_attached_pollnval, false, NULL },
     { "poll.devsrv_client_wakes_on_teardown", test_poll_devsrv_client_wakes_on_teardown, false, NULL },
     { "poll.timeout_survives_a_busy_list", test_poll_timeout_survives_a_busy_list, false, NULL },
+    { "poll.the_first_due_time_ends_the_park", test_poll_the_first_due_time_ends_the_park, false, NULL },
+    { "poll.a_due_time_beside_the_deadline", test_poll_a_due_time_beside_the_deadline, false, NULL },
     { "poll.death_ends_a_noise_driven_poll", test_poll_death_ends_a_noise_driven_poll, false, NULL },
     { "poll.stop_parks_a_noise_driven_poll", test_poll_stop_parks_a_noise_driven_poll, false, NULL },
     { "poll.caught_note_ends_park",          test_poll_caught_note_ends_park,          false, NULL },
@@ -4677,6 +4894,7 @@ struct test_case g_tests[] = {
     { "thread.kstack_watermark_follows_the_frontier", test_thread_kstack_watermark_follows_the_frontier, false, NULL },
     { "thread.kstack_fault_off_the_range_is_no_overflow", test_thread_kstack_fault_off_the_range_is_no_overflow, false, NULL },
     { "poll.noise_keeps_it_looping", test_poll_noise_keeps_it_looping, false, NULL },
+    { "poll.a_continue_ends_no_plain_poll", test_poll_a_continue_ends_no_plain_poll, false, NULL },
     { "poll.noise_keeps_the_deadline", test_poll_noise_keeps_the_deadline, false, NULL },
     { "poll.null_obj_spoor_pollnval",           test_poll_null_obj_spoor_pollnval,           false, NULL },
     { "poll.mixed_spoor_and_srv",               test_poll_mixed_spoor_and_srv,               false, NULL },
@@ -4685,6 +4903,20 @@ struct test_case g_tests[] = {
     { "poll.long_call_is_paid_for",             test_poll_long_call_is_paid_for,             false, NULL },
     { "poll.arrays_are_counted_on_the_proc", test_poll_arrays_are_counted_on_the_proc, false, NULL },
     { "poll.pre_resolved_spoor",                test_poll_pre_resolved_spoor,                false, NULL },
+    { "tty_read.waits_for_readiness", test_tty_read_waits_for_readiness, false, NULL },
+    { "tty_read.from_behind_stops_the_job", test_tty_read_from_behind_stops_the_job, false, NULL },
+    { "tty_read.stopped_wait_takes_nothing", test_tty_read_stopped_wait_takes_nothing, false, NULL },
+    { "tty_read.resume_reaches_a_sleeper", test_tty_read_resume_reaches_a_sleeper, false, NULL },
+    { "tty_read.from_behind_asks_again", test_tty_read_from_behind_asks_again, false, NULL },
+    { "tty_read.fg_beats_the_stop", test_tty_read_fg_beats_the_stop, false, NULL },
+    { "tty_read.stop_beats_the_request", test_tty_read_stop_beats_the_request, false, NULL },
+    { "tty_read.resume_marks_first", test_tty_read_resume_marks_first, false, NULL },
+    { "tty_read.a_handler_goes_first", test_tty_read_a_handler_goes_first, false, NULL },
+    { "tty_read.refused_when_nothing_stops", test_tty_read_refused_when_nothing_stops, false, NULL },
+    { "tty_read.caught", test_tty_read_caught, false, NULL },
+    { "tty_read.asks_its_own_session", test_tty_read_asks_its_own_session, false, NULL },
+    { "tty_read.loom", test_tty_read_loom, false, NULL },
+    { "tty_read.short_of_memory", test_tty_read_short_of_memory, false, NULL },
     { "poll.wake_reaches_every_hook_in_batches", test_poll_wake_reaches_every_hook_in_batches, false, NULL },
     { "poll.wake_batches_owe_only_older_hooks", test_poll_wake_batches_owe_only_older_hooks, false, NULL },
     { "poll.wake_steps_over_another_walks_bookmark", test_poll_wake_steps_over_another_walks_bookmark, false, NULL },
@@ -4852,7 +5084,6 @@ struct test_case g_tests[] = {
     { "spawn_root.confined_from_birth",        test_spawn_root_confined_from_birth,        false, NULL },
     { "spawn_root.the_tail",                   test_spawn_root_the_tail,                   false, NULL },
     { "spawn_root.an_open_directory",          test_spawn_root_an_open_directory,          false, NULL },
-    { "spawn_root.a_new_root",                 test_spawn_root_a_new_root,                 false, NULL },
     { "spawn_root.the_directory_itself",       test_spawn_root_the_directory_itself,       false, NULL },
     { "spawn_root.a_union",                    test_spawn_root_a_union,                    false, NULL },
     { "spawn_root.a_service_file_stays",       test_spawn_root_a_service_file_stays,       false, NULL },
@@ -5001,6 +5232,11 @@ struct test_case g_tests[] = {
     { "dma_map.proc_free_releases_kobj",
                                        test_dma_map_proc_free_releases_kobj,
                                                                            false, NULL },
+    { "dma_map.buffer_pays_retention", test_dma_buffer_pays_retention,     false, NULL },
+    { "dma_map.each_remover_settles",  test_dma_each_remover_settles,      false, NULL },
+    { "dma_map.retention_ends_last",   test_dma_retention_ends_last,       false, NULL },
+    { "dma_map.plan_is_what_an_object_takes", test_dma_plan_is_what_an_object_takes, false, NULL },
+    { "dma_map.a_limit_refuses_a_buffer", test_dma_a_limit_refuses_a_buffer, false, NULL },
     { "skein.blocks_tile_the_buffer",  test_skein_blocks_tile_the_buffer,  false, NULL },
     { "skein.offset_resolution",       test_skein_offset_resolution,       false, NULL },
     { "skein.small_weave_stays_one_block",
@@ -5185,6 +5421,7 @@ struct test_case g_tests[] = {
     { "stalk.path_rename", test_stalk_path_rename, false, NULL },
     { "stalk.path_names_in_unions_and_mounts", test_stalk_path_names_in_unions_and_mounts, false, NULL },
     { "stalk.path_calls_need_no_handle", test_stalk_path_calls_need_no_handle, false, NULL },
+    { "stalk.path_calls_at_a_memory_limit", test_stalk_path_calls_at_a_memory_limit, false, NULL },
     { "stalk.path_too_long", test_stalk_path_too_long, false, NULL },
     { NULL, NULL, false, NULL },          // sentinel
 };
@@ -5496,12 +5733,364 @@ bool test_strong_entropy(void) {
 
 #define TEST_STRAY_WAIT_NS 2000000000ull
 
+// The runner's children that live on after the test that left them, by pid. Such a one has been
+// reported, and is looked for no more.
+#define TEST_STANDING_MAX 64u
+struct test_standing {
+    u32 n;
+    int pid[TEST_STANDING_MAX];
+};
+
+// Alive before any test ran: nobody's stray, and not the runner's to kill.
+static struct test_standing g_from_boot;
+
+// What a test left of the runner's children: how many were reaped, how many had to be killed for
+// it, how many live on even so (and the pid of one), and whether there is no child at all. And of
+// the strays that stand, whether one is still there, and whether one has ended since the last sweep.
+struct test_strays {
+    u32  reaped, killed, alive;
+    int  pid;
+    bool childless, standing, ended;
+};
+
+static bool test_child_stands(const struct test_standing *known, int pid) {
+    for (u32 i = 0; i < known->n; i++)
+        if (known->pid[i] == pid) return true;
+    return false;
+}
+
+static void test_children_note(struct test_standing *now) {
+    now->n = proc_test_children(now->pid, TEST_STANDING_MAX);
+    if (now->n > TEST_STANDING_MAX) now->n = TEST_STANDING_MAX;
+}
+
+// Reaps the caller's dead children. A dying one gets `wait_ns` to finish. One that is alive then is
+// killed: asleep, or stopped, it would wait for something that only its test could do. Its own children
+// come to the caller when it ends, and each is killed once in its turn. What does not end within
+// `kill_ns` after the last kill, or in TEST_KILL_ROUNDS times that, is told once, and stands: the later
+// tests are not held up for it, nor blamed for it when it ends, nor for what comes to light with that.
+#define TEST_KILL_ROUNDS 8u
+static struct test_strays test_sweep_strays(struct test_standing *known, u64 wait_ns, u64 kill_ns) {
+    struct test_strays s = { 0, 0, 0, 0, false, false, false };
+    struct test_standing killed;
+    killed.n = 0;
+    u64 deadline = timer_now_ns() + wait_ns, last = 0;      // `last` is set once the killing has begun
+    for (;;) {
+        int status = -1;
+        int rc = wait_pid_for(-1, WAIT_WNOHANG, &status);
+        if (rc > 0) {
+            if (!test_child_stands(known, rc)) s.reaped++;
+            for (u32 i = 0; i < killed.n; i++)
+                if (killed.pid[i] == rc) killed.pid[i] = killed.pid[--killed.n];
+            continue;
+        }
+        struct test_standing now;
+        test_children_note(&now);
+        u64 t = timer_now_ns();
+        if (last == 0 && t >= deadline) last = t + TEST_KILL_ROUNDS * kill_ns;
+        u32 left = 0;
+        for (u32 i = 0; i < now.n; i++) {
+            if (test_child_stands(known, now.pid[i])) continue;
+            left++;
+            s.pid = now.pid[i];
+            if (last == 0 || t >= last || killed.n == TEST_STANDING_MAX || test_child_stands(&killed, now.pid[i]))
+                continue;
+            killed.pid[killed.n++] = now.pid[i];
+            if (proc_test_kill_child(now.pid[i])) s.killed++;
+            deadline = t + kill_ns;
+        }
+        if (left == 0 || (last != 0 && (t >= deadline || t >= last))) {
+            s.alive = left;
+            s.childless = test_sweep_childless(rc);
+            for (u32 i = 0; i < known->n; i++)
+                if (!test_child_stands(&now, known->pid[i]) && !test_child_stands(&g_from_boot, known->pid[i]))
+                    s.ended = true;
+            known->n = now.n;
+            for (u32 i = 0; i < now.n; i++) {
+                known->pid[i] = now.pid[i];
+                if (!test_child_stands(&g_from_boot, now.pid[i])) s.standing = true;
+            }
+            return s;
+        }
+        sched();
+    }
+}
+
+static const u64 k_soon = 1000000ull;
+static struct test_standing g_stood_known;
+static struct test_strays g_stood_first[3], g_stood_again[2], g_stood_last;
+static bool g_stood_may_go, g_stood_end_seen, g_stood_old_excuses;
+static u32 g_stood_blamed;
+
+// It looks at nothing but the word, so that a kill does not end it.
+static void stood_child(void *arg) {
+    (void)arg;
+    TEST_YIELD_UNTIL_PROC(__atomic_load_n(&g_stood_may_go, __ATOMIC_ACQUIRE));
+    exits("ok");
+}
+
+// A parent of its own: the runner may have had a child since before the suite.
+static void stood_parent(void *arg) {
+    (void)arg;
+    for (u32 k = 0; k < 2u; k++) {
+        if (rfork(RFPROC, stood_child, NULL) <= 0) exits("no child");
+        g_stood_first[k] = test_sweep_strays(&g_stood_known, k_soon, k_soon);
+        g_stood_again[k] = test_sweep_strays(&g_stood_known, k_soon, k_soon);
+    }
+    __atomic_store_n(&g_stood_may_go, true, __ATOMIC_RELEASE);
+    do {
+        g_stood_last = test_sweep_strays(&g_stood_known, k_soon, k_soon);
+        g_stood_blamed += g_stood_last.reaped + g_stood_last.alive;
+        if (g_stood_last.ended) g_stood_end_seen = true;
+        sched();
+    } while (!g_stood_last.childless);
+
+    // One that was there before the first test ends as well, and that excuses nobody.
+    int old = g_from_boot.n < TEST_STANDING_MAX ? rfork(RFPROC, stood_child, NULL) : -1;
+    if (old <= 0) exits("no child");
+    g_from_boot.pid[g_from_boot.n++] = old;
+    g_stood_known.pid[g_stood_known.n++] = old;
+    struct test_strays s;
+    do {
+        s = test_sweep_strays(&g_stood_known, k_soon, k_soon);
+        if (s.ended || s.standing || s.reaped != 0 || s.alive != 0) g_stood_old_excuses = true;
+        sched();
+    } while (!s.childless);
+    g_from_boot.n--;
+    exits("ok");
+}
+
+static void test_harness_a_child_that_stands_is_told_once(void) {
+    __atomic_store_n(&g_stood_may_go, false, __ATOMIC_RELEASE);
+    g_stood_known.n = 0;
+    g_stood_blamed = 0;
+    g_stood_end_seen = g_stood_old_excuses = false;
+    int pid = rfork(RFPROC, stood_parent, NULL);
+    TEST_ASSERT(pid > 0, "rfork of the parent failed");
+    int status = -1;
+    TEST_EXPECT_EQ(wait_pid_for(pid, 0, &status), pid, "the parent was not reaped");
+    TEST_EXPECT_EQ(status, 0, "the parent did not come to its end");
+    for (u32 k = 0; k < 2u; k++) {
+        TEST_ASSERT(g_stood_first[k].alive == 1u && !g_stood_first[k].childless,
+                    k == 0 ? "a child that stays alive was not reported"
+                           : "a second one was not, beside the first");
+        TEST_ASSERT(g_stood_first[k].killed == 1u, "one that stays alive was not killed first, and alone");
+        TEST_ASSERT(g_stood_again[k].alive == 0 && g_stood_again[k].killed == 0 &&
+                    !g_stood_again[k].childless,
+                    "one that stands was told or killed twice, or taken for gone");
+        TEST_ASSERT(g_stood_first[k].standing && g_stood_again[k].standing &&
+                    !g_stood_first[k].ended && !g_stood_again[k].ended,
+                    "the runner does not know that one stands, or takes it for ended");
+    }
+    TEST_ASSERT(g_stood_known.n == 0, "one that ended was not forgotten");
+    TEST_ASSERT(g_stood_blamed == 0, "the end of one that stood was laid to a later test");
+    TEST_ASSERT(g_stood_end_seen && !g_stood_last.standing, "the runner does not know that one ended");
+    TEST_ASSERT(!g_stood_old_excuses, "a child that no test left counts as a stray");
+}
+
+static bool g_left_ready;
+
+static int left_never(void *arg) {
+    (void)arg;
+    return 0;
+}
+
+// Asleep for longer than any sweep waits.
+static void left_child(void *arg) {
+    (void)arg;
+    if (proc_setpgid(current_thread()->proc, 0, 0) != 0) exits("setpgid failed");
+    struct Rendez r;
+    rendez_init(&r);
+    __atomic_store_n(&g_left_ready, true, __ATOMIC_RELEASE);
+    (void)tsleep(&r, left_never, NULL, timer_now_ns() + 20ull * 1000000000ull);
+    exits("ok");
+}
+
+static void soon_done_child(void *arg) {
+    (void)arg;
+    struct Rendez r;
+    rendez_init(&r);
+    (void)tsleep(&r, left_never, NULL, timer_now_ns() + 5ull * 1000000ull);
+    exits("ok");
+}
+
+static void left_parent(void *arg) {
+    (void)arg;
+    for (u32 k = 0; k < 2u; k++) {
+        __atomic_store_n(&g_left_ready, false, __ATOMIC_RELEASE);
+        int pid = rfork(RFPROC, left_child, NULL);
+        if (pid <= 0) exits("no child");
+        TEST_YIELD_UNTIL_PROC(__atomic_load_n(&g_left_ready, __ATOMIC_ACQUIRE));
+        if (k == 1u && proc_job_stop_pgrp((u32)pid) != 1) exits("not stopped");
+        g_stood_first[k] = test_sweep_strays(&g_stood_known, k_soon, TEST_STRAY_WAIT_NS);
+    }
+    if (rfork(RFPROC, soon_done_child, NULL) <= 0) exits("no child");
+    g_stood_first[2] = test_sweep_strays(&g_stood_known, TEST_STRAY_WAIT_NS, k_soon);
+    exits("ok");
+}
+
+// A child asleep with a child asleep: that one comes to the sweeper when its parent has ended.
+static struct test_strays g_left_line;
+static void left_line_child(void *arg) {
+    if (rfork(RFPROC, left_child, NULL) <= 0) exits("no child");
+    TEST_YIELD_UNTIL_PROC(__atomic_load_n(&g_left_ready, __ATOMIC_ACQUIRE));
+    left_child(arg);
+}
+static void test_harness_a_strays_own_child_is_ended_too(void) {
+    struct test_standing known;
+    test_children_note(&known);
+    __atomic_store_n(&g_left_ready, false, __ATOMIC_RELEASE);
+    TEST_ASSERT(rfork(RFPROC, left_line_child, NULL) > 0, "rfork of the child failed");
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_left_ready, __ATOMIC_ACQUIRE));
+    g_left_line = test_sweep_strays(&known, k_soon, TEST_STRAY_WAIT_NS);
+    TEST_ASSERT(g_left_line.alive == 0, "the child of a child that was killed lives on");
+    TEST_ASSERT(g_left_line.killed == 2u && g_left_line.reaped == 2u, "each was not killed once, and reaped");
+    TEST_ASSERT(!g_left_line.ended, "a test that leaves children is excused by their end");
+}
+
+// The same line behind a child that looks at no kill. What it leaves comes to the runner tests
+// later, in the sweep that sees its end.
+static void stood_line_child(void *arg) {
+    if (rfork(RFPROC, left_child, NULL) <= 0) exits("no child");
+    TEST_YIELD_UNTIL_PROC(__atomic_load_n(&g_left_ready, __ATOMIC_ACQUIRE));
+    stood_child(arg);
+}
+static void test_harness_a_strays_end_excuses_the_test_of_that_moment(void) {
+    struct test_standing known;
+    test_children_note(&known);
+    __atomic_store_n(&g_stood_may_go, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_left_ready, false, __ATOMIC_RELEASE);
+    TEST_ASSERT(rfork(RFPROC, stood_line_child, NULL) > 0, "rfork of the child failed");
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_left_ready, __ATOMIC_ACQUIRE));
+    struct test_strays left = test_sweep_strays(&known, k_soon, k_soon);
+    struct test_strays between = test_sweep_strays(&known, k_soon, k_soon);
+    __atomic_store_n(&g_stood_may_go, true, __ATOMIC_RELEASE);
+    struct test_strays s;
+    u64 deadline = timer_now_ns() + TEST_STRAY_WAIT_NS;
+    do {
+        sched();
+        s = test_sweep_strays(&known, k_soon, TEST_STRAY_WAIT_NS);
+    } while (s.reaped == 0 && !s.ended && timer_now_ns() < deadline);
+    struct test_strays after = test_sweep_strays(&known, k_soon, k_soon);
+    TEST_ASSERT(left.alive == 1u && !left.ended, "the child that heeds no kill was not reported");
+    TEST_ASSERT(between.standing && !between.ended && between.reaped == 0 && between.alive == 0,
+                "a test that ran beside it was held to account");
+    TEST_ASSERT(s.reaped == 1u && s.killed == 1u, "the child that it left was not ended");
+    TEST_ASSERT(s.ended, "and the test of that moment is blamed for it");
+    TEST_ASSERT(!after.ended, "a later test is excused too");
+}
+
+static void test_harness_a_child_left_waiting_is_ended(void) {
+    g_stood_known.n = 0;
+    int pid = rfork(RFPROC, left_parent, NULL);
+    TEST_ASSERT(pid > 0, "rfork of the parent failed");
+    int status = -1;
+    TEST_EXPECT_EQ(wait_pid_for(pid, 0, &status), pid, "the parent was not reaped");
+    TEST_EXPECT_EQ(status, 0, "the parent did not come to its end");
+    for (u32 k = 0; k < 2u; k++)
+        TEST_ASSERT(g_stood_first[k].killed == 1u && g_stood_first[k].reaped == 1u &&
+                    g_stood_first[k].alive == 0 && g_stood_first[k].childless,
+                    k == 0 ? "a child left asleep was not ended" : "a child left stopped was not ended");
+    TEST_ASSERT(g_stood_first[2].killed == 0 && g_stood_first[2].reaped == 1u,
+                "a child that was about to end was not let");
+}
+
 // Boot's kthreads are still queued when the suite starts, since nothing has
 // switched yet, and a test's first line may assert an empty run tree. Letting
 // them run here keeps that premise from depending on which test came first. A
 // thread that never sleeps is left for that assertion to name.
 static void test_drain_run_tree(void) {
     for (unsigned i = 0; i < 4096u && sched_runnable_count() != 0u; i++)
+        sched();
+}
+
+// A failing assertion returns past the lines that would have waited for the test's threads. One
+// that has not run yet, or that runs on another CPU, goes on to its sleep or its end here, over
+// what its own test set up. Later it would do so over what the next test has set up anew: the
+// tests of one file share their counters. Asked only after a red test, since a green one that
+// leaves a thread is for the next empty-tree assertion to name.
+//
+// The wait is over as soon as all is at rest. A thread that comes to neither its sleep nor its end
+// is left after a second, and after 64 turns at least: a machine that stood still for the second
+// has not shown that the thread would not come to rest.
+#define TEST_REST_WAIT_NS 1000000000ull
+#define TEST_REST_TURNS 64u
+static bool test_let_threads_rest(u64 ns) {
+    const u64 t0 = timer_now_ns();
+    for (u32 turns = 0; !sched_at_rest_for_test(); turns++) {
+        if (turns >= TEST_REST_TURNS && timer_now_ns() - t0 >= ns) return false;
+        sched();
+    }
+    return true;
+}
+
+static volatile bool g_rest_began, g_rest_came, g_rest_exited;
+static volatile unsigned g_rest_cpu;
+
+static void rest_entry(void) {
+    __atomic_store_n(&g_rest_cpu, smp_cpu_idx_self(), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_rest_began, true, __ATOMIC_RELEASE);
+    const u64 t0 = timer_now_ns();
+    while (timer_now_ns() - t0 < 5000000ull) { }
+    __atomic_store_n(&g_rest_came, true, __ATOMIC_RELEASE);
+    test_thread_park_terminal(&g_rest_exited);
+}
+
+// Three threads left behind: one queued here; one queued here when no time is left, so that the
+// turns alone bring it to its end; and one that runs on another CPU, where no tree holds it.
+static void test_harness_a_thread_left_running_comes_to_rest(void) {
+    enum { QUEUED, NO_TIME, ELSEWHERE, LEGS };
+    const unsigned self = smp_cpu_idx_self(), ncpu = smp_cpu_online_count(), peer = (self + 1u) % ncpu;
+    const u32 legs = ncpu > 1u ? LEGS : ELSEWHERE;
+    bool made = true, came[LEGS] = { true, true, true }, at_home = true, seen = true, taking = false;
+    const bool rests = test_let_threads_rest(TEST_REST_WAIT_NS);
+    if (ncpu > 1u) taking = sched_at_rest_as_cpu_takes_for_test(peer);
+    for (u32 leg = 0; leg < legs; leg++) {
+        g_rest_began = false;
+        g_rest_came = false;
+        g_rest_exited = false;
+        const unsigned cpu = leg == ELSEWHERE ? peer : self;
+        struct Proc *p = proc_alloc();
+        TEST_ASSERT(p != NULL, "proc_alloc failed");
+        struct Thread *t = thread_create(p, rest_entry);
+        if (t) {
+            t->cpu_pinned = true;   // it runs where the leg says: no other CPU steals it
+            ready_on(cpu, t);
+            if (cpu != self) {
+                (void)gic_send_ipi(cpu, IPI_RESCHED);
+                const u64 t0 = timer_now_ns();
+                while (!__atomic_load_n(&g_rest_began, __ATOMIC_ACQUIRE) && timer_now_ns() - t0 < TEST_REST_WAIT_NS) { }
+            }
+            // Asked while the thread has not come to its end; when it has by now, the answer says nothing.
+            if (sched_at_rest_for_test() && !__atomic_load_n(&g_rest_came, __ATOMIC_ACQUIRE)) seen = false;
+            (void)test_let_threads_rest(leg == NO_TIME ? 0u : TEST_REST_WAIT_NS);
+            came[leg] = __atomic_load_n(&g_rest_came, __ATOMIC_ACQUIRE);
+            test_thread_join_last(p, &g_rest_exited);
+            if (g_rest_cpu != cpu) at_home = false;
+        }
+        made = made && t != NULL;
+        test_proc_free_drained(p);
+    }
+    TEST_ASSERT(made, "thread_create failed");
+    TEST_ASSERT(rests, "nothing runs and nothing is queued, and it is said not to be at rest");
+    TEST_ASSERT(!taking, "a CPU that may be taking a thread was said to be at rest");
+    TEST_ASSERT(at_home, "a leg's thread ran on another CPU than the leg says");
+    TEST_ASSERT(seen, "a thread was queued or ran, and all was said to be at rest");
+    TEST_ASSERT(came[QUEUED], "a queued thread had not come to its end when the next test would have started");
+    TEST_ASSERT(came[NO_TIME], "a queued thread was left because the time was over, before it had its turns");
+    TEST_ASSERT(came[ELSEWHERE], "a running thread had not come to its end when the next test would have started");
+}
+
+// The kernel's own threads rest while nothing is asked of them, so a test may assert that
+// nothing is runnable. Two can still be busy when a test is over. The pressure teller comes back
+// by itself: it sleeps a gap after each walk, and is runnable for a moment when that is over, in
+// whichever test runs by then. The writer of the lines that an episode kept back is on its way to
+// sleep after the last of them. So both are waited for between two tests. One that does not come
+// to rest is left for the assertion.
+static void test_wait_for_own_threads(void) {
+    const u64 t0 = timer_now_ns();
+    while ((!pressure_teller_rests_for_test() || !cons_test_held_rests()) &&
+           timer_now_ns() - t0 < TEST_STRAY_WAIT_NS)
         sched();
 }
 
@@ -5534,6 +6123,240 @@ static void check_boot_cpu(void) {
     }
 }
 
+// A lock that a failing assertion walked out of. This thread's count of them stays up, and
+// where the lock masked interrupts no tick comes: the next sleep or wait would end the run,
+// at a test that did nothing. First of all the sweeps, since they sleep. The lock itself
+// stays taken: nearly always it is the test's own, and else the name says who has it.
+static irq_state_t g_test_irqs;
+
+static u32 test_locks_release(void) {
+    struct Thread *t = current_thread();
+    u32 left = 0;
+    for (; t->preempt_count != 0; left++) spin_preempt_dec();
+    for (; t->defer_depth != 0; left++) poll_defer_exit();
+    if (irqs_masked()) {
+        spin_unlock_irqrestore(NULL, g_test_irqs);
+        left++;
+    }
+    return left;
+}
+
+// What kproc held before the first test, a bit for each number, and what a test left open
+// in its table: closed, and counted.
+#define TEST_KPROC_HANDLES 4096u
+static u64 g_kproc_standing[TEST_KPROC_HANDLES / 64u];
+
+static u32 test_kproc_handles(bool note) {
+    struct HandleTable *t = kproc()->handles;
+    u32 n = 0;
+    if (!t) return 0;
+    for (hidx_t h = 0; h < (hidx_t)TEST_KPROC_HANDLES; h++) {
+        handle_table_lock(t);
+        bool live = handle_next_live(t, &h) != NULL;
+        handle_table_unlock(t);
+        if (!live || h >= (hidx_t)TEST_KPROC_HANDLES) break;
+        u64 bit = 1ull << ((u32)h % 64u);
+        if (note) g_kproc_standing[(u32)h / 64u] |= bit;
+        else if (!(g_kproc_standing[(u32)h / 64u] & bit)) {
+            (void)handle_close(kproc(), h);
+            n++;
+        }
+    }
+    return n;
+}
+
+static bool leftover_handles(void) { return test_kproc_handles(false) != 0; }
+
+// A device function first: its interrupts name it, and it holds the claims on its windows.
+static bool leftover_hw_claims(void) {
+    u32 n = kobj_irq_test_release();
+    n += kobj_pci_test_release();
+    n += kobj_mmio_test_release();
+    return n != 0;
+}
+
+static bool leftover_weft(void) { return weft_test_release() != 0; }
+
+static bool leftover_weft_hook(void) { return weft_test_release_hook(); }
+
+static bool leftover_images(void) { return image_cache_test_release() != 0; }
+
+static bool leftover_ptys(void) { return pts_test_release() != 0; }
+
+// The rows of /ctl/9p-sessions.
+static bool test_a_session(const char *label, int id, u32 msize, u32 owner, u32 server,
+                           const struct p9_client_ctl *snap, void *arg) {
+    (void)label; (void)id; (void)msize; (void)owner; (void)server; (void)snap;
+    *(bool *)arg = true;
+    return false;
+}
+
+static bool test_a_conn(const struct srvconn_ctl_row *row, void *arg) {
+    (void)row;
+    *(bool *)arg = true;
+    return false;
+}
+
+// The kernel's own threads may be the last to let a session go: a closer that has just sent
+// its clunks, or the poll pump that read for a server held up by a full ring. They get a
+// moment, and what is there after it has been left.
+static bool test_sessions_end(u64 wait_ns) {
+    u64 deadline = timer_now_ns() + wait_ns;
+    for (;;) {
+        bool any = false;
+        p9_attached_ctl_iterate(test_a_session, &any);
+        if (!any) srvconn_ctl_iterate(test_a_conn, &any);
+        if (!any) return false;
+        if (timer_now_ns() >= deadline) break;
+        sched();
+    }
+    (void)p9_attached_test_unlist();
+    (void)srvconn_test_unlist();
+    return true;
+}
+
+static bool leftover_sessions(void) { return test_sessions_end(TEST_STRAY_WAIT_NS); }
+
+// State that every later test shares, and that a test undoes on its last lines: a failing
+// assertion returns before them. Each is put back after the test, passed or failed, named,
+// and red for a test that passed and left it. The handles go before the claims they hold, the
+// terminals before the connections.
+// `frees`: it takes the thing from whoever has it, and so waits while a child that a test left lives on
+// and may have it. That test is red already. When the child has ended, all that was left meanwhile is
+// named, and laid to no test.
+static const struct {
+    const char *name;
+    bool      (*release)(void);
+    const char *why;
+    bool        frees;
+} g_test_leftovers[] = {
+    { "KPROC-NARROWED ", allowance_test_release, "test left kproc's allowance narrowed (see KPROC-NARROWED)", false },
+    { "KPROC-HANDLE ", leftover_handles, "test left a handle open in kproc's table (see KPROC-HANDLE)", false },
+    { "HW-CLAIM ", leftover_hw_claims, "test left a claim on hardware (see HW-CLAIM)", true },
+    { "WEFT-LEFT ", leftover_weft, "test left a weft share or binding (see WEFT-LEFT)", true },
+    { "WEFT-HOOK ", leftover_weft_hook, "test left the weft reaper's window hook set (see WEFT-HOOK)", false },
+    { "DEMAND-KNOB ", demand_page_test_release, "test left a page-in knob set (see DEMAND-KNOB)", false },
+    { "CLOCK-STEPPED ", clock_test_release, "test left the wall clock stepped (see CLOCK-STEPPED)", false },
+    { "IMAGE-LEFT ", leftover_images, "test left an image of the cache held (see IMAGE-LEFT)", true },
+    { "PTS-LEFT ", leftover_ptys, "test left a terminal in the registry (see PTS-LEFT)", true },
+    { "SESSION-LEFT ", leftover_sessions, "test left a 9P session or connection (see SESSION-LEFT)", false },
+};
+
+// Each hook finds nothing here, finds what is made for it, and then nothing again; and what
+// a later test asks of that state is granted.
+#define LEFT_PA 0xF00100000ull      // no device and no RAM (test_mmio_handle.c)
+static void left_window(void) {}
+static void test_release_leftovers(bool standing, bool ended);
+static void test_harness_leftovers_are_put_back(void) {
+    bool none = true, found[10], again = true;
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
+        none = !g_test_leftovers[k].release() && none;
+
+    u32 irq[1] = { 40 };
+    bool narrow = proc_confer_allowance(kproc(), NULL, 0, irq, 1, 0, NULL, 0) == 0;
+    found[0] = allowance_test_release() && kproc()->allowance == NULL;
+
+    struct KObj_MMIO *held = kobj_mmio_create(LEFT_PA, PAGE_SIZE, NULL);
+    hidx_t h = held ? handle_alloc(kproc(), KOBJ_MMIO, RIGHT_READ, held) : -1;
+    found[1] = leftover_handles() && !kobj_mmio_pa_claimed(LEFT_PA, PAGE_SIZE);
+
+    struct KObj_MMIO *mmio = kobj_mmio_create(LEFT_PA, PAGE_SIZE, NULL);
+    struct KObj_IRQ *sgi = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
+    bool made = mmio != NULL && sgi != NULL;
+    if (mmio) kobj_mmio_ref(mmio);      // a mapping's
+    test_release_leftovers(true, false);
+    bool waits = kobj_mmio_pa_claimed(LEFT_PA, PAGE_SIZE) && kobj_irq_intid_claimed(IPI_IRQFWD_TEST);
+    found[2] = leftover_hw_claims() && !kobj_mmio_pa_claimed(LEFT_PA, PAGE_SIZE) &&
+               !kobj_irq_intid_claimed(IPI_IRQFWD_TEST);
+
+    timer_reset_wallclock_anchor_ns(timer_realtime_ns() + 60000000000ull);
+    found[3] = clock_test_release();
+
+    struct SrvConn *cn = srvconn_create(0xAAAAu, 4242, PRINCIPAL_INVALID, false, 0,
+                                        PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    s64 pts = cn ? pts_mint(kproc(), cn, 1) : -1;
+    found[5] = leftover_ptys() && pts_free(kproc(), (u64)pts) == -T_E_INVAL;
+    found[4] = test_sessions_end(0);
+    if (cn) srvconn_unref(cn);      // unlisted already, and freed all the same
+
+    struct Burrow *ring = burrow_create_anon(PAGE_SIZE, false);
+    u64 share = ring ? weft_share_register(kproc(), ring) : 0;
+    if (ring) burrow_unref(ring);       // the share has its own
+    found[6] = leftover_weft() && weft_share_claim_from(share, proc_stripes(kproc()), NULL) == NULL;
+    weft_reap_test_set_window_hook(left_window);
+    bool hook = false;                  // by one that waits for no stray
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
+        if (!g_test_leftovers[k].frees) hook = g_test_leftovers[k].release() || hook;
+    found[7] = hook && !leftover_weft_hook();
+
+    demand_page_test_leave();
+    found[8] = demand_page_test_release();
+
+    // A lock of its own, which stays taken.
+    static spin_lock_t left_lock;
+    spin_lock_init(&left_lock);
+    (void)spin_lock_irqsave(&left_lock);
+    u32 locks = test_locks_release();
+    found[9] = locks == 2u && !irqs_masked() && test_locks_release() == 0;
+
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
+        again = !g_test_leftovers[k].release() && again;
+
+    TEST_ASSERT(none, "nothing is left at the start");
+    TEST_ASSERT(narrow && found[0], "kproc is broad again");
+    TEST_ASSERT(h >= 0 && found[1], "a handle in kproc's table is closed, and its claim is gone");
+    TEST_ASSERT(made && waits, "a claim is taken while a child lives that may have it");
+    TEST_ASSERT(made && found[2], "claims with no handle are given back, a second reference or not");
+    TEST_ASSERT(found[3], "a stepped clock is put back");
+    TEST_ASSERT(pts > 0 && found[5], "a terminal left in the registry is freed");
+    TEST_ASSERT(cn != NULL && found[4], "a connection left listed is taken off the list");
+    TEST_ASSERT(share != 0 && found[6], "a weft share left registered is dropped");
+    TEST_ASSERT(found[7], "and so is a window hook left set");
+    TEST_ASSERT(found[8], "a page-in knob left set is put back");
+    TEST_ASSERT(found[9], "a lock walked out of, with its interrupts, is taken off this thread");
+    TEST_ASSERT(again, "and nothing is left then");
+}
+
+// Reddens the test that has just run, unless it is excused: a stray has ended since the last sweep, and
+// what was found may be that one's, or what another test left while it lived.
+static void test_blame(const char *why, bool excused) {
+    if (excused) uart_puts("(laid to no test: a stray has ended) ");
+    else if (!current_test->failed) test_fail(why);
+}
+
+static void test_release_leftovers(bool standing, bool ended) {
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++) {
+        if (standing && g_test_leftovers[k].frees) continue;
+        if (!g_test_leftovers[k].release()) continue;
+        uart_puts(g_test_leftovers[k].name);
+        test_blame(g_test_leftovers[k].why, ended && g_test_leftovers[k].frees);
+    }
+}
+
+// After the sweeps and the releases, which give charges back themselves.
+static void check_accounts(bool excused) {
+    // A charge and its return no longer pair. Nothing else would say so, because at
+    // MM-1 no decision reads this ledger.
+    if (account_unpaired() != 0u) {
+        uart_puts("ACCOUNT-UNPAIRED ");
+        test_blame("a ledger pairing broke (see ACCOUNT-UNPAIRED)", excused);
+        account_unpaired_rewind_for_test(0u);
+    }
+
+    // The same for an address space's own counts, which floor at zero: an
+    // over-refund reads as a smaller count wherever the count sat low.
+    if (addrspace_overrefunds_take_for_test() != 0u) {
+        uart_puts("ADDRSPACE-OVERREFUND ");
+        test_blame("an address space count was refunded past zero (see ADDRSPACE-OVERREFUND)", excused);
+    }
+
+    // A kernel thread took pages and did not say whose they are, so no limit was asked.
+    if (account_unnamed_take_for_test() != 0u) {
+        uart_puts("ACCOUNT-UNNAMED ");
+        test_blame("a kernel thread allocated user pages without naming an account (see ACCOUNT-UNNAMED)", excused);
+    }
+}
+
 void test_run_all(void) {
     // Legacy console transition tests require the serial recovery posture.
     // Select it explicitly for the fixture; the real boot policy is restored
@@ -5548,10 +6371,13 @@ void test_run_all(void) {
     proc_wait_timeout_total = 0;
     __atomic_store_n(&g_test_proc_wait_timeouts, 0u, __ATOMIC_RELEASE);
 
-    // A child alive before any test ran is nobody's stray, and waiting on it after
-    // every test would only cost the bound each time.
-    int stray_probe = -1;
-    bool standing_child = wait_pid_for(-1, WAIT_WNOHANG, &stray_probe) == 0;
+    static struct test_standing standing;
+    test_children_note(&standing);
+    test_children_note(&g_from_boot);
+    (void)test_kproc_handles(true);
+    g_test_irqs = spin_lock_irqsave(NULL);
+    spin_unlock_irqrestore(NULL, g_test_irqs);
+    clock_test_note();
 
     for (int i = 0; g_tests[i].fn != NULL; i++) {
         current_test = &g_tests[i];
@@ -5559,12 +6385,24 @@ void test_run_all(void) {
         current_test->fail_msg = NULL;
         g_test_skipped = false;
         total_count++;
+        test_wait_for_own_threads();
 
         uart_puts("    [test] ");
         uart_puts(current_test->name);
         uart_puts(" ... ");
 
         current_test->fn();
+
+        // A lock first, since what follows may sleep, which ends the boot under one. An assertion
+        // between a lock and its unlock leaves it held, and every demand fault is refused from there on.
+        u32 locks_left = test_locks_release();
+        if (locks_left != 0) {
+            uart_puts("LOCK-HELD(");
+            uart_putdec(locks_left);
+            uart_puts(") ");
+            if (!current_test->failed)
+                test_fail("test returned with a lock held or interrupts masked (see LOCK-HELD)");
+        }
 
         // #130-R2 F2: release console/UART state the test left armed, and FAIL
         // the test that left it. Every one of these is armed for a window and
@@ -5623,23 +6461,6 @@ void test_run_all(void) {
             uart_puts("RUNNER-OFF-ITS-ROOT ");
             if (!current_test->failed)
                 test_fail("the runner was switched out while lent to another Proc (see test_lend)");
-        }
-
-        // A charge and its return no longer pair. Nothing else would say so, because at
-        // MM-1 no decision reads this ledger.
-        if (account_unpaired() != 0u) {
-            uart_puts("ACCOUNT-UNPAIRED ");
-            if (!current_test->failed)
-                test_fail("a ledger pairing broke (see ACCOUNT-UNPAIRED)");
-            account_unpaired_rewind_for_test(0u);
-        }
-
-        // The same for an address space's own counts, which floor at zero: an
-        // over-refund reads as a smaller count wherever the count sat low.
-        if (addrspace_overrefunds_take_for_test() != 0u) {
-            uart_puts("ADDRSPACE-OVERREFUND ");
-            if (!current_test->failed)
-                test_fail("an address space count was refunded past zero (see ADDRSPACE-OVERREFUND)");
         }
 
         // A ticking secondary steals test threads (the #810 class), and a test
@@ -5731,6 +6552,9 @@ void test_run_all(void) {
                 test_fail("test left a Loom fan-in knob set (see P9-KNOB)");
         }
 
+        // The threads a red test left come to rest first, now that no knob holds one.
+        if (current_test->failed) (void)test_let_threads_rest(TEST_REST_WAIT_NS);
+
         // The test threads: after the knobs that may be what holds one, before
         // any fixture release, each of which could free what a running thread
         // uses (test_dying_sweep, then test_kthread_sweep for the kernel
@@ -5758,6 +6582,7 @@ void test_run_all(void) {
             uart_puts(") ");
             if (!current_test->failed)
                 test_fail("test left a thread unreaped, and the suite stops (see THREAD-LEFT)");
+            check_accounts(false);
             report_proc_wait_timeouts();
             check_boot_cpu();
             uart_puts("FAIL: ");
@@ -5825,8 +6650,8 @@ void test_run_all(void) {
         }
 
         // And a fixture Proc a test linked: one that fails before its unlink
-        // leaves it in the table, and the next `while (wait_pid(&st) > 0)`
-        // drain waits on it for good (a live one never exits) or extincts on it
+        // leaves it in the table, and the next wait for any child
+        // waits on it for good (a live one never exits) or extincts on it
         // (a fabricated zombie has no exiting thread to reap) -- a red test took
         // the boot down tens of tests later, and nothing after it was reported.
         // Same discipline: release it, name it, redden a test that passed
@@ -5847,42 +6672,36 @@ void test_run_all(void) {
 
         // And a real child: one a failing assert walked past, or an orphan this
         // thread adopted. Its next reap-any takes that child in place of its own, so
-        // every later wait is one behind and the reds land far from the cause. A
-        // dying one gets a moment to finish; one that stays alive is reported once.
-        u32 strays = 0;
-        bool stray_alive = false, childless = false;
-        u64 stray_deadline = timer_now_ns() + TEST_STRAY_WAIT_NS;
-        for (;;) {
-            int stray_status = -1;
-            int rc = wait_pid_for(-1, WAIT_WNOHANG, &stray_status);
-            if (rc > 0) {
-                strays++;
-                continue;
-            }
-            if (rc < 0 || standing_child) {
-                childless = test_sweep_childless(rc);
-                break;
-            }
-            if (timer_now_ns() >= stray_deadline) {
-                stray_alive = standing_child = true;
-                break;
-            }
-            sched();
-        }
-        if (strays != 0 || stray_alive) {
+        // every later wait is one behind and the reds land far from the cause.
+        struct test_strays strays =
+            test_sweep_strays(&standing, TEST_STRAY_WAIT_NS, TEST_STRAY_WAIT_NS);
+        if (strays.reaped != 0 || strays.alive != 0) {
             uart_puts("STRAY-CHILD(");
-            uart_putdec(strays);
+            uart_putdec(strays.reaped);
             uart_puts(" reaped");
-            if (stray_alive) uart_puts(", one alive");
+            if (strays.killed != 0) {
+                uart_puts(", ");
+                uart_putdec(strays.killed);
+                uart_puts(" killed");
+            }
+            if (strays.alive != 0) {
+                uart_puts(", ");
+                uart_putdec(strays.alive);
+                uart_puts(" alive, pid ");
+                uart_putdec((u64)strays.pid);
+            }
             uart_puts(") ");
-            if (!current_test->failed)
-                test_fail("test left a child behind (see STRAY-CHILD)");
+            test_blame("test left a child behind (see STRAY-CHILD)", strays.ended);
         }
+
+        // After the threads, the Procs and the children, which may hold any of it.
+        test_release_leftovers(strays.standing, strays.ended);
+        check_accounts(strays.ended);
 
         // Held while any child of the runner lives. A test's own stray is already
         // red; a child standing since the suite began reds only the scratch
         // witnesses, and every later test's buffers are held under its verdict.
-        u32 scratch_held = test_scratch_release(childless);
+        u32 scratch_held = test_scratch_release(strays.childless);
         if (scratch_held != 0) {
             uart_puts("SCRATCH-HELD(");
             uart_putdec(scratch_held);

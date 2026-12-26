@@ -8,7 +8,7 @@
 //     corvus writes /cap/grant { cap_mask, target_stripes }
 //       gate: writer holds CAP_GRANT_HOSTOWNER (a fork-grantable cap
 //             joey confers on corvus via the spawn mask)
-//       effect: the grant waits in the living Proc that carries
+//       effect: a pending grant is recorded in the table, keyed by
 //               target_stripes, with a short expiry
 //
 //   PHASE 2 — REDEEM
@@ -42,6 +42,12 @@
 struct Dev;
 struct Proc;
 struct Spoor;
+
+// Pending-grant table capacity. A pending grant is short-lived (one
+// elevation in flight per console session, expires in tens of seconds);
+// 16 is generous headroom for a multi-console / multi-elevation race
+// without growing the kernel BSS meaningfully.
+#define CAP_GRANT_MAX  16u
 
 // Pending-grant expiry, in nanoseconds. The window between corvus's
 // /cap/grant write and joey's /cap/use redemption is bounded — joey
@@ -157,32 +163,48 @@ _Static_assert((CAP_GRANTABLE_IMPERIUM & ~(caps_t)CAP_ELEVATION_ONLY) == CAP_POW
 extern struct Dev devcap;
 
 // =============================================================================
-// The pending grant.
+// Pending-grant table.
 // =============================================================================
 //
-// At most one waits for a Proc, in the Proc itself (struct cap_grant, proc.h), under
-// g_proc_table_lock. So one principal's grants cannot keep another's out, and none is
-// there for a process that has ended (CORVUS-DESIGN.md 5.5.1).
-//
-// Internal API exposed for tests. The production paths go through the Dev's write op
-// (devcap_write) and the SYS_CAP_* calls.
+// Internal API exposed for tests + the proc-exit notify hook. The
+// production paths go through the Dev's write op (devcap_write).
 
 #ifdef KERNEL_TESTS
-// How many Procs of the process table have a grant waiting that could still be taken.
+// cap_pending_count — number of non-FREE entries in the pending-grant
+// table. Tests + diagnostics; takes the table lock.
 int cap_pending_count(void);
-// Drop every pending grant.
-void cap_pending_drop_all(void);
+#endif // KERNEL_TESTS
+
+// cap_proc_exit_notify — called by every Proc's last live thread out
+// (kernel/proc.c proc_exit_last_out), on either exit path. Drops any pending grant targeting `p` (matched by stripes). A Proc
+// that never had a pending grant is a cheap no-op scan. Defense in
+// depth: stripes are fresh per Proc (immutable, never recycled while
+// the Proc lives), so a grant for an exited Proc cannot accidentally
+// elevate a different Proc with a recycled pid; but cleanup frees the
+// slot. Maps to CORVUS-DESIGN.md §5.5.1 "pending grants are dropped on
+// the target Proc's death."
+void cap_proc_exit_notify(struct Proc *p);
+
+// Cancel only an unredeemed clearance grant with this exact decision identity.
+// The trusted seat uses it on failure before normal restoration. Takes the cap
+// table lock; callers may hold g_proc_table_lock (the established exit ordering).
+void cap_cancel_imperium_pending(u64 stripes, u32 session_id);
+
+#ifdef KERNEL_TESTS
+// cap_reset_table — drop all pending grants. Test-only; takes the
+// table lock. Production paths never call this.
+void cap_reset_table(void);
 #endif // KERNEL_TESTS
 
 // cap_register_grant_for_writer — the /grant write core. Validates the
 // writer holds CAP_GRANT_HOSTOWNER and the cap_mask is a subset of
-// CAP_GRANTABLE, then leaves the grant with the ALIVE Proc that carries
-// target_stripes, to be taken within CAP_GRANT_EXPIRY_NS. It replaces one that
-// waits there already.
+// CAP_GRANTABLE, then records a pending grant {cap_mask, target_stripes,
+// timer_now_ns() + CAP_GRANT_EXPIRY_NS}. A re-register for the same
+// target_stripes replaces the previous grant.
 //
 // Returns CAP_GRANT_WRITE_LEN on success, -1 on: writer lacks
-// CAP_GRANT_HOSTOWNER, cap_mask outside CAP_GRANTABLE, no living Proc carries
-// target_stripes (0 is nobody's).
+// CAP_GRANT_HOSTOWNER, cap_mask outside CAP_GRANTABLE, target_stripes
+// is the reserved 0 sentinel, table full of non-expired entries.
 //
 // Tests call this directly; production path is devcap_write on a /grant
 // Spoor.
@@ -191,8 +213,8 @@ long cap_register_grant_for_writer(struct Proc *writer,
 
 // cap_register_clearance_grant_for_writer — the A-4a clearance /grant core
 // (32-byte form). The legate analog of cap_register_grant_for_writer:
-// leaves a CLEARANCE grant {cap_mask, valid_for_ns, session_id, expiry} with the
-// ALIVE Proc that carries target_stripes. Gated on the writer holding
+// records a pending CLEARANCE grant {cap_mask, target_stripes, valid_for_ns,
+// session_id, expiry} keyed by stripes. Gated on the writer holding
 // CAP_GRANT_CLEARANCE (corvus). A clearance grant differs from a hostowner
 // grant at redeem: it does NOT require console attachment, and it CREATES a
 // legate (proc_become_legate). A re-register for the same target_stripes
@@ -200,8 +222,8 @@ long cap_register_grant_for_writer(struct Proc *writer,
 //
 // Returns CAP_GRANT_CLEARANCE_WRITE_LEN on success, -1 on: writer lacks
 // CAP_GRANT_CLEARANCE; cap_mask is 0 or not a subset of CAP_GRANTABLE_CLEARANCE;
-// no living Proc carries target_stripes (0 is nobody's); session_id is 0 (collides
-// with the not-a-legate sentinel) or exceeds u32.
+// target_stripes is the reserved 0 sentinel; session_id is 0 (collides with
+// the not-a-legate sentinel) or exceeds u32; table full of non-expired entries.
 // session_id is passed wide (u64) and validated to fit in u32.
 //
 // Tests call this directly; production path is the 32-byte devcap_write on a
@@ -224,17 +246,14 @@ long cap_register_imperium_grant_for_writer(struct Proc *writer,
                                             u64 valid_for_ns, u64 session_id,
                                             u64 flags);
 
-// The graphical seat's grant (proc_seat_op), for its caller's hold of g_proc_table_lock.
-// It cannot be taken until the seat has really restored the display: a release names the
-// target and the exact decision and works once; a cancel drops an untaken clearance grant
-// of that decision, held or released.
-long cap_register_seat_grant_locked(struct Proc *writer, caps_t caps, u64 stripes,
-                                    u64 term, u64 session, u64 flags);
-bool cap_release_seat_grant_locked(u64 stripes, u32 session);
-void cap_cancel_grant_locked(u64 stripes, u32 session);
+// Kernel-only graphical commit barrier. Held grants refuse redemption until
+// the seat's actual restoration; exact incarnation/session release is one-shot.
+long cap_register_seat_grant(struct Proc *writer, caps_t caps, u64 stripes,
+                             u64 term, u64 session, u64 flags);
+bool cap_release_seat_grant(u64 stripes, u32 session);
 
 // cap_redeem_grant_for_writer — the /use write core. Does ONE locked lookup
-// of the grant that waits for the writer (so the grant's kind is read
+// of the pending grant for the writer's stripes (so the grant's kind is read
 // atomically -- no peek/redeem TOCTOU), then branches on the kind:
 //
 //   HOSTOWNER grant: requires PROC_FLAG_CONSOLE_ATTACHED AND the requested

@@ -40,22 +40,47 @@
 #include "../mm/slub.h"
 
 // =============================================================================
-// The pending grant.
+// Pending-grant table.
 // =============================================================================
-//
-// At most one waits for a Proc, and it waits IN that Proc (struct cap_grant, proc.h). So
-// nobody's grant keeps another's out, and none is there for a process that has ended.
-// Everything about it happens under g_proc_table_lock, which also orders a redeem against
-// a peer thread's rfork, the legate walk, a debug stop and the seat's failure paths.
 
-// A pending grant is one of two kinds. The kind is set at register and
-// determines the redeem gate + effect (see cap_redeem_grant_for_writer).
+enum cap_grant_state {
+    CAP_GRANT_FREE    = 0,    // slot unused (BSS zero-init reads as FREE)
+    CAP_GRANT_PENDING = 1,    // grant registered, awaiting redemption
+};
+
+// A-4a: a pending grant is one of two kinds. The kind is set at register and
+// determines the redeem gate + effect (see cap_redeem_grant_for_writer). It
+// rides on the entry (NOT on which /grant write length produced it after the
+// fact), so a SINGLE locked lookup at redeem reads the kind atomically -- no
+// peek/redeem TOCTOU.
 enum cap_grant_kind {
     CAP_GRANT_KIND_HOSTOWNER = 0,  // legacy console-gated CAP_HOSTOWNER grant
     CAP_GRANT_KIND_CLEARANCE = 1,  // A-4a clearance grant -> creates a legate
 };
 
-_Static_assert(CAP_GRANT_FLAGS_VALID <= 0xFFu, "every valid flag fits cap_grant.flags");
+struct cap_grant_entry {
+    enum cap_grant_state state;
+    enum cap_grant_kind  kind;        // discriminates redeem semantics
+    caps_t               cap_mask;     // capabilities to confer at redeem
+    u64                  target_stripes;  // writer's stripes must match
+    u64                  expiry_ns;    // REDEMPTION-window deadline (timer_now_ns;
+                                       // <= it == the grant itself expired)
+    u64                  valid_for_ns; // CLEARANCE: legate lifetime DURATION
+                                       // (0 = none). legate_valid_until is
+                                       // computed = now + this AT redeem, so the
+                                       // window opens when the caps actually land
+                                       // (avoids any userspace/kernel clock skew).
+    u32                  session_id;   // CLEARANCE: corvus audit tag (-> legate)
+    bool                 seat_held;    // graphical grant cannot redeem before RESTORED
+    u32                  flags;        // CLEARANCE: CAP_GRANT_FLAG_* (IM-2; 0 = plain)
+};
+
+struct cap_grant_table {
+    spin_lock_t            lock;
+    struct cap_grant_entry entries[CAP_GRANT_MAX];
+};
+
+static struct cap_grant_table g_cap_grants;
 
 // =============================================================================
 // Spoor aux (the leaf-file kind tag).
@@ -72,24 +97,88 @@ struct devcap_leaf_ref {
 };
 
 // =============================================================================
-// Grant + redeem cores (exposed for tests + the Dev write op).
+// Internals.
 // =============================================================================
 
-static void cap_grant_clear(struct cap_grant *g) {
-    *g = (struct cap_grant){ 0 };
+// Expire+find-free in one pass. PRECONDITION: caller holds the table
+// lock. Returns the index of a slot the caller may write, or -1 if all
+// slots hold non-expired entries.
+//
+// "Expire" means: any entry whose expiry_ns is at or before `now_ns` is
+// reset to FREE; the slot becomes available without a separate sweep.
+static void cap_clear_locked(struct cap_grant_entry *e) {
+    e->state          = CAP_GRANT_FREE;
+    e->kind           = CAP_GRANT_KIND_HOSTOWNER;
+    e->cap_mask       = 0;
+    e->target_stripes = 0;
+    e->expiry_ns      = 0;
+    e->valid_for_ns   = 0;
+    e->session_id     = 0;
+    e->flags          = 0;
+    e->seat_held      = false;
 }
 
-// PRECONDITION: g_proc_table_lock held; the writer and the mask have been judged.
-// Whatever waits for the target is replaced as a whole, so nothing of a grant of the
-// other kind survives under this one's mask: a stale PROPAGATING flag would make a plain
-// redeem propagate. False: no living Proc carries these stripes.
-static bool cap_grant_put_locked(u64 target_stripes, const struct cap_grant *g) {
-    struct Proc *target = proc_find_by_stripes_locked(target_stripes);
-    if (!target) return false;
-    target->cap_grant = *g;
-    target->cap_grant.expiry_ns = timer_now_ns() + CAP_GRANT_EXPIRY_NS;
-    return true;
+static int cap_find_free_locked(u64 now_ns) {
+    int free_idx = -1;
+    for (u32 i = 0; i < CAP_GRANT_MAX; i++) {
+        struct cap_grant_entry *e = &g_cap_grants.entries[i];
+        if (e->state == CAP_GRANT_PENDING && e->expiry_ns <= now_ns)
+            cap_clear_locked(e);
+        if (e->state == CAP_GRANT_FREE && free_idx < 0) {
+            free_idx = (int)i;
+        }
+    }
+    return free_idx;
 }
+
+// Find a PENDING entry whose target_stripes matches `stripes`. Returns
+// the index or -1. PRECONDITION: caller holds the table lock. Does NOT
+// expire — caller checks expiry against the returned entry's expiry_ns.
+static int cap_find_stripes_locked(u64 stripes) {
+    if (stripes == 0) return -1;   // 0 is the fail-closed sentinel
+    for (u32 i = 0; i < CAP_GRANT_MAX; i++) {
+        struct cap_grant_entry *e = &g_cap_grants.entries[i];
+        if (e->state == CAP_GRANT_PENDING && e->target_stripes == stripes)
+            return (int)i;
+    }
+    return -1;
+}
+
+// Write all fields of a slot for a fresh/replacing PENDING grant. Routing
+// BOTH register paths through this is load-bearing: a re-register over an
+// existing slot of the OTHER kind must reset EVERY discriminator field
+// (kind, valid_for_ns, session_id, flags), or a stale clearance grant's
+// fields could survive under a hostowner cap_mask (or vice versa) and a
+// redeem would apply the wrong kind's semantics -- a stale PROPAGATING flag
+// under a re-registered plain grant would make a plain redeem propagate.
+// PRECONDITION: caller holds the table lock.
+static void cap_set_entry_locked(struct cap_grant_entry *e,
+                                 enum cap_grant_kind kind, caps_t cap_mask,
+                                 u64 target_stripes, u64 expiry_ns,
+                                 u64 valid_for_ns, u32 session_id, u32 flags) {
+    e->state          = CAP_GRANT_PENDING;
+    e->kind           = kind;
+    e->cap_mask       = cap_mask;
+    e->target_stripes = target_stripes;
+    e->expiry_ns      = expiry_ns;
+    e->valid_for_ns   = valid_for_ns;
+    e->session_id     = session_id;
+    e->flags          = flags;
+    e->seat_held      = false;
+}
+
+// Find the slot index to write for `target_stripes` -- the existing PENDING
+// entry for those stripes (re-register replaces in place) or a free slot.
+// Returns -1 if no slot is available. PRECONDITION: caller holds the lock.
+static int cap_slot_for_stripes_locked(u64 target_stripes, u64 now) {
+    int existing = cap_find_stripes_locked(target_stripes);
+    if (existing >= 0) return existing;
+    return cap_find_free_locked(now);
+}
+
+// =============================================================================
+// Grant + redeem cores (exposed for tests + the Dev write op).
+// =============================================================================
 
 long cap_register_grant_for_writer(struct Proc *writer,
                                    caps_t cap_mask, u64 target_stripes) {
@@ -101,22 +190,38 @@ long cap_register_grant_for_writer(struct Proc *writer,
     // CAP_GRANT_HOSTOWNER bit is the only authority to register a grant.
     if ((__atomic_load_n(&writer->caps, __ATOMIC_ACQUIRE) & (caps_t)CAP_GRANT_HOSTOWNER) == 0) return -1;
 
-    const struct cap_grant g = { .cap_mask = cap_mask, .kind = CAP_GRANT_KIND_HOSTOWNER };
-    irq_state_t s = proc_table_lock_acquire();
-    bool put = cap_grant_put_locked(target_stripes, &g);
-    proc_table_lock_release(s);
-    return put ? (long)CAP_GRANT_WRITE_LEN : -1;
+    u64 now = timer_now_ns();
+    u64 expiry = now + CAP_GRANT_EXPIRY_NS;
+
+    irq_state_t s = spin_lock_irqsave(&g_cap_grants.lock);
+
+    // Re-register semantics (CORVUS-DESIGN §5.5.1 "at most one pending
+    // grant per tag; a re-register replaces it"): if a PENDING entry
+    // already targets these stripes, overwrite it in place.
+    int idx = cap_slot_for_stripes_locked(target_stripes, now);
+    if (idx < 0) {
+        spin_unlock_irqrestore(&g_cap_grants.lock, s);
+        return -1;        // table full of non-expired entries
+    }
+
+    // HOSTOWNER kind; valid_for_ns + session_id are 0 (clearance-only) -- set
+    // explicitly so a re-register over a stale clearance slot resets them.
+    cap_set_entry_locked(&g_cap_grants.entries[idx], CAP_GRANT_KIND_HOSTOWNER,
+                         cap_mask, target_stripes, expiry, 0, 0, 0u);
+
+    spin_unlock_irqrestore(&g_cap_grants.lock, s);
+    return (long)CAP_GRANT_WRITE_LEN;
 }
 
 // IM-2 imperium /grant core (40-byte form) -- the clearance core with a flags
 // word. See devcap.h. Gated on CAP_GRANT_CLEARANCE; cap_mask must be a
 // non-empty subset of CAP_GRANTABLE_CLEARANCE (of CAP_GRANTABLE_IMPERIUM instead when
 // PROPAGATING); session_id must be nonzero (sentinel) and fit u32; flags must
-// be within CAP_GRANT_FLAGS_VALID. PRECONDITION: g_proc_table_lock held.
-static long register_imperium_locked(struct Proc *writer,
-                                     caps_t cap_mask, u64 target_stripes,
-                                     u64 valid_for_ns, u64 session_id,
-                                     u64 flags, bool seat_held) {
+// be within CAP_GRANT_FLAGS_VALID.
+static long register_imperium(struct Proc *writer,
+                                            caps_t cap_mask, u64 target_stripes,
+                                            u64 valid_for_ns, u64 session_id,
+                                            u64 flags, bool seat_held) {
     if (!writer)                                              return -1;
     if (target_stripes == 0)                                 return -1;
     if (cap_mask == 0)                                       return -1;
@@ -133,54 +238,56 @@ static long register_imperium_locked(struct Proc *writer,
     // analog of the hostowner grant's CAP_GRANT_HOSTOWNER gate.
     if ((__atomic_load_n(&writer->caps, __ATOMIC_ACQUIRE) & (caps_t)CAP_GRANT_CLEARANCE) == 0) return -1;
 
-    const struct cap_grant g = {
-        .cap_mask     = cap_mask,
-        .valid_for_ns = valid_for_ns,
-        .session_id   = (u32)session_id,
-        .kind         = CAP_GRANT_KIND_CLEARANCE,
-        .flags        = (u8)flags,
-        .seat_held    = seat_held,
-    };
-    return cap_grant_put_locked(target_stripes, &g) ? (long)CAP_GRANT_IMPERIUM_WRITE_LEN : -1;
+    u64 now = timer_now_ns();
+    u64 expiry = now + CAP_GRANT_EXPIRY_NS;
+
+    irq_state_t s = spin_lock_irqsave(&g_cap_grants.lock);
+
+    int idx = cap_slot_for_stripes_locked(target_stripes, now);
+    if (idx < 0) {
+        spin_unlock_irqrestore(&g_cap_grants.lock, s);
+        return -1;        // table full of non-expired entries
+    }
+
+    cap_set_entry_locked(&g_cap_grants.entries[idx], CAP_GRANT_KIND_CLEARANCE,
+                         cap_mask, target_stripes, expiry, valid_for_ns,
+                         (u32)session_id, (u32)flags);
+    g_cap_grants.entries[idx].seat_held = seat_held;
+
+    spin_unlock_irqrestore(&g_cap_grants.lock, s);
+    return (long)CAP_GRANT_IMPERIUM_WRITE_LEN;
 }
 
-// Only the trusted-seat state machine uses the held form, from inside its own hold of the
-// lock. The held bit is part of the grant as it is put there, so a requester that polls
-// finds no gap between the publication and the hold.
-long cap_register_seat_grant_locked(struct Proc *writer, caps_t caps, u64 stripes,
-                                    u64 term, u64 session, u64 flags) {
-    return register_imperium_locked(writer, caps, stripes, term, session, flags, true);
+// Only the trusted-seat state machine uses the held form. Registering the
+// held bit in the SAME grant-lock critical section prevents a polling requester
+// from redeeming in the gap between publication and a later hold operation.
+long cap_register_seat_grant(struct Proc *writer, caps_t caps, u64 stripes,
+                             u64 term, u64 session, u64 flags) {
+    return register_imperium(writer, caps, stripes, term, session, flags, true);
 }
 long cap_register_imperium_grant_for_writer(struct Proc *writer, caps_t caps,
                                             u64 stripes, u64 term, u64 session,
                                             u64 flags) {
-    irq_state_t s = proc_table_lock_acquire();
-    long rc = register_imperium_locked(writer, caps, stripes, term, session, flags, false);
-    proc_table_lock_release(s);
-    return rc;
+    return register_imperium(writer, caps, stripes, term, session, flags, false);
 }
 
-// The clearance grant of decision `session` that waits for `stripes`, or NULL.
-// PRECONDITION: g_proc_table_lock held.
-static struct cap_grant *cap_clearance_of_locked(u64 stripes, u32 session) {
-    struct Proc *p = session != 0 ? proc_find_by_stripes_locked(stripes) : NULL;
-    if (!p) return NULL;
-    struct cap_grant *g = &p->cap_grant;
-    return g->cap_mask != 0 && g->kind == CAP_GRANT_KIND_CLEARANCE &&
-           g->session_id == session ? g : NULL;
-}
-
-// A refused release consumes nothing.
-bool cap_release_seat_grant_locked(u64 stripes, u32 session) {
-    struct cap_grant *g = cap_clearance_of_locked(stripes, session);
-    if (!g || !g->seat_held || g->expiry_ns <= timer_now_ns()) return false;
-    g->seat_held = false;
-    return true;
-}
-
-void cap_cancel_grant_locked(u64 stripes, u32 session) {
-    struct cap_grant *g = cap_clearance_of_locked(stripes, session);
-    if (g) cap_grant_clear(g);
+// Caller holds the proc-table lock: restoration, owner death and seat timeout
+// are ordered against this commit. Redeem uses only the grant lock, avoiding
+// a grant-lock -> proc-table-lock inversion. A refused release consumes nothing.
+bool cap_release_seat_grant(u64 stripes, u32 session) {
+    bool released = false;
+    irq_state_t lock = spin_lock_irqsave(&g_cap_grants.lock);
+    int idx = cap_find_stripes_locked(stripes);
+    if (idx >= 0) {
+        struct cap_grant_entry *e = &g_cap_grants.entries[idx];
+        if (e->kind == CAP_GRANT_KIND_CLEARANCE && e->seat_held &&
+                e->session_id == session && e->expiry_ns > timer_now_ns()) {
+            e->seat_held = false;
+            released = true;
+        }
+    }
+    spin_unlock_irqrestore(&g_cap_grants.lock, lock);
+    return released;
 }
 
 // A-4a clearance /grant core (32-byte form): the imperium core with flags == 0.
@@ -206,21 +313,40 @@ static long cap_redeem_grant_locked(struct Proc *writer, caps_t cap_mask) {
     // the caps have landed, where the fork carve bounds the child instead.
     if (!proc_elevation_allowed_locked(writer)) return -1;
 
-    struct cap_grant *g = &writer->cap_grant;
-    if (g->cap_mask == 0) return -1;
+    u64 stripes = proc_stripes(writer);
+    if (stripes == 0)   return -1;
 
-    // Expired? As good as none; clear it.
     u64 now = timer_now_ns();
-    if (g->expiry_ns <= now) {
-        cap_grant_clear(g);
+
+    irq_state_t s = spin_lock_irqsave(&g_cap_grants.lock);
+
+    // ONE locked lookup: the grant's `kind` is read atomically with the rest,
+    // so there is no peek-then-redeem TOCTOU (a concurrent re-register that
+    // flips the kind for these stripes either lands fully before this lookup
+    // or fully after the consume).
+    int idx = cap_find_stripes_locked(stripes);
+    if (idx < 0) {
+        spin_unlock_irqrestore(&g_cap_grants.lock, s);
+        return -1;
+    }
+
+    struct cap_grant_entry *e = &g_cap_grants.entries[idx];
+
+    // Expired? Treat as not-found; clear the slot.
+    if (e->expiry_ns <= now) {
+        cap_clear_locked(e);
+        spin_unlock_irqrestore(&g_cap_grants.lock, s);
         return -1;
     }
 
     // Even a malicious requester polling /use cannot get authority while the
-    // trusted display is active or restoring.
-    if (g->seat_held) return -1;
+    // trusted display is active or restoring. Failure cancels this held entry.
+    if (e->seat_held) {
+        spin_unlock_irqrestore(&g_cap_grants.lock, s);
+        return -1;
+    }
 
-    if (g->kind == CAP_GRANT_KIND_CLEARANCE) {
+    if (e->kind == CAP_GRANT_KIND_CLEARANCE) {
         // A-4a clearance redeem -> creates a legate. NO console gate (the
         // high-stakes auth was enforced corvus-side via auth_required BEFORE
         // the grant was ever registered; CAP_GRANT_CLEARANCE is corvus-only).
@@ -228,13 +354,14 @@ static long cap_redeem_grant_locked(struct Proc *writer, caps_t cap_mask) {
         // granted set -- the Proc voluntarily narrows below the ceiling. A
         // request reaching BEYOND the grant is a bug/attack -> fail closed
         // WITHOUT consuming (the legitimate holder may still redeem).
-        if ((cap_mask & ~g->cap_mask) != 0) {
+        if ((cap_mask & ~e->cap_mask) != 0) {
+            spin_unlock_irqrestore(&g_cap_grants.lock, s);
             return -1;
         }
-        caps_t to_or     = cap_mask;          // == cap_mask & g->cap_mask (subset)
-        u64    valid_for = g->valid_for_ns;
-        u32    session   = g->session_id;
-        u32    lflags    = (g->flags & CAP_GRANT_FLAG_PROPAGATING)
+        caps_t to_or     = cap_mask;          // == cap_mask & e->cap_mask (subset)
+        u64    valid_for = e->valid_for_ns;
+        u32    session   = e->session_id;
+        u32    lflags    = (e->flags & CAP_GRANT_FLAG_PROPAGATING)
                          ? LEGATE_FLAG_PROPAGATING : 0u;
 
         // IM-2 (IMPERIUM-DESIGN.md 11.4 G6; imperium.tla): a PROPAGATING grant
@@ -245,6 +372,7 @@ static long cap_redeem_grant_locked(struct Proc *writer, caps_t cap_mask) {
         // pending for its window; the writer may abdicate and retry).
         if (lflags != 0u &&
             __atomic_load_n(&writer->legate_scope_id, __ATOMIC_ACQUIRE) != 0u) {
+            spin_unlock_irqrestore(&g_cap_grants.lock, s);
             return -1;
         }
 
@@ -261,38 +389,65 @@ static long cap_redeem_grant_locked(struct Proc *writer, caps_t cap_mask) {
                         : (valid_for > (~0ull - now))     ? ~0ull
                         : now + valid_for;
 
-        // The lock serializes two redeems by peer threads of one Proc (both
+        // The stamp runs UNDER the table lock, and BEFORE the consume: the lock
+        // is what serializes two redeems by peer threads of one Proc (both
         // could otherwise read scope 0 and mint two roots, the second
         // overwriting the first's flowing set -- IM-2 made that a privilege
-        // question), and stamping before the consume means a refusal inside the
-        // stamp (the defensive twin of the check above) never loses the grant.
+        // question), and stamping first means a refusal inside the stamp (the
+        // defensive twin of the check above) never loses the grant.
+        // We already hold the lifecycle lock (taken before this one by the
+        // wrapper), so the stamp goes through the _locked entry: taking it again
+        // here would deadlock, and taking it in the other order would invert the
+        // established edge (the seat failure path calls into this file while
+        // holding the lifecycle lock).
         if (proc_become_legate_locked(writer, to_or, session, valid_until, lflags) != 0) {
+            spin_unlock_irqrestore(&g_cap_grants.lock, s);
             return -1;
         }
-        cap_grant_clear(g);                   // one-shot consume
+        cap_clear_locked(e);                  // one-shot consume
+        spin_unlock_irqrestore(&g_cap_grants.lock, s);
         return (long)CAP_USE_WRITE_LEN;
     }
 
     // HOSTOWNER redeem (unchanged v1.0 semantics): console-gated + the request
     // must EQUAL the granted cap. Gate console AFTER the lookup so the kind is
-    // known -- a clearance grant was already handled above,
+    // known -- a clearance grant for these stripes was already handled above,
     // so this arm only ever sees a hostowner grant. Equality (not subset) keeps
     // the protocol explicit (a /use asking for a different cap is a bug/attack);
     // the grant is NOT consumed on a gate failure (the legitimate console
     // holder may still redeem).
-    if (!proc_is_console_attached(writer)) return -1;
-    if (g->cap_mask != cap_mask)           return -1;
+    if (!proc_is_console_attached(writer)) {
+        spin_unlock_irqrestore(&g_cap_grants.lock, s);
+        return -1;
+    }
+    if (e->cap_mask != cap_mask) {
+        spin_unlock_irqrestore(&g_cap_grants.lock, s);
+        return -1;
+    }
 
-    caps_t to_or = g->cap_mask;
-    cap_grant_clear(g);
+    caps_t to_or = e->cap_mask;
+    cap_clear_locked(e);
 
-    // The capability lands on the WRITER's Proc. Atomic: the syscall gates read
-    // p->caps without this lock.
+    spin_unlock_irqrestore(&g_cap_grants.lock, s);
+
+    // The capability lands on the WRITER's Proc. ATOMIC OR (RW-5 F1): p->caps is
+    // a cross-thread-mutable word since A-4a -- the clearance arm above ORs it
+    // atomically via proc_become_legate's __atomic_fetch_or. A plain |= here
+    // races that writer: this arm runs AFTER the one-shot consume freed the
+    // grant slot + AFTER the lock release, so corvus may re-register a CLEARANCE
+    // grant for these same stripes and a SIBLING thread redeem it concurrently;
+    // a plain LDR/ORR/STR would clobber the sibling's atomic OR (lost cap).
+    // Fail-safe today (v1.0 hostowner redeemers corvus/login are single-thread)
+    // but the same multi-thread-lift class as the proc_flags sweep -- close it.
     __atomic_fetch_or(&writer->caps, to_or, __ATOMIC_ACQ_REL);
     return (long)CAP_USE_WRITE_LEN;
 }
 
-// One hold across the whole redeem, so the elevation check, the legate stamp
+// LOCK ORDER: lifecycle (g_proc_table_lock) BEFORE the grant table. Not a new
+// rule -- the existing edge runs this way already, since the seat failure path
+// calls cap_cancel_imperium_pending and cap_release_seat_grant from inside a
+// g_proc_table_lock hold. Taking them in the other order here would close the
+// cycle. Held across the whole redeem so the elevation check, the legate stamp
 // and the caps OR are one atom with respect to a peer thread's rfork.
 long cap_redeem_grant_for_writer(struct Proc *writer, caps_t cap_mask) {
     irq_state_t s = proc_table_lock_acquire();
@@ -301,26 +456,54 @@ long cap_redeem_grant_for_writer(struct Proc *writer, caps_t cap_mask) {
     return rc;
 }
 
-#ifdef KERNEL_TESTS
-static int count_cb(struct Proc *p, void *arg) {
-    if (p->cap_grant.cap_mask != 0 && p->cap_grant.expiry_ns > timer_now_ns()) (*(int *)arg)++;
-    return 0;
-}
+// =============================================================================
+// Bookkeeping.
+// =============================================================================
 
+#ifdef KERNEL_TESTS
 int cap_pending_count(void) {
     int n = 0;
-    proc_for_each(count_cb, &n);
+    u64 now = timer_now_ns();
+    irq_state_t s = spin_lock_irqsave(&g_cap_grants.lock);
+    for (u32 i = 0; i < CAP_GRANT_MAX; i++) {
+        struct cap_grant_entry *e = &g_cap_grants.entries[i];
+        if (e->state == CAP_GRANT_PENDING && e->expiry_ns > now) n++;
+    }
+    spin_unlock_irqrestore(&g_cap_grants.lock, s);
     return n;
 }
+#endif // KERNEL_TESTS
 
-static int drop_cb(struct Proc *p, void *arg) {
-    (void)arg;
-    cap_grant_clear(&p->cap_grant);
-    return 0;
+void cap_proc_exit_notify(struct Proc *p) {
+    if (!p) return;
+    u64 stripes = proc_stripes(p);
+    if (stripes == 0) return;
+    irq_state_t s = spin_lock_irqsave(&g_cap_grants.lock);
+    for (u32 i = 0; i < CAP_GRANT_MAX; i++) {
+        struct cap_grant_entry *e = &g_cap_grants.entries[i];
+        if (e->state == CAP_GRANT_PENDING && e->target_stripes == stripes)
+            cap_clear_locked(e);
+    }
+    spin_unlock_irqrestore(&g_cap_grants.lock, s);
 }
 
-void cap_pending_drop_all(void) {
-    proc_for_each(drop_cb, NULL);
+void cap_cancel_imperium_pending(u64 stripes, u32 session_id) {
+    if (!stripes || !session_id) return;
+    irq_state_t s = spin_lock_irqsave(&g_cap_grants.lock);
+    for (u32 i = 0; i < CAP_GRANT_MAX; i++) {
+        struct cap_grant_entry *e = &g_cap_grants.entries[i];
+        if (e->state == CAP_GRANT_PENDING && e->kind == CAP_GRANT_KIND_CLEARANCE &&
+                e->target_stripes == stripes && e->session_id == session_id)
+            cap_clear_locked(e);
+    }
+    spin_unlock_irqrestore(&g_cap_grants.lock, s);
+}
+
+#ifdef KERNEL_TESTS
+void cap_reset_table(void) {
+    irq_state_t s = spin_lock_irqsave(&g_cap_grants.lock);
+    for (u32 i = 0; i < CAP_GRANT_MAX; i++) cap_clear_locked(&g_cap_grants.entries[i]);
+    spin_unlock_irqrestore(&g_cap_grants.lock, s);
 }
 #endif // KERNEL_TESTS
 
@@ -329,7 +512,7 @@ void cap_pending_drop_all(void) {
 // =============================================================================
 
 static void devcap_reset(void)    { /* no-op */ }
-static void devcap_init(void)     { /* no-op */ }
+static void devcap_init(void)     { /* no-op — BSS zeros the table */ }
 static void devcap_shutdown(void) { /* no-op */ }
 
 // attach — produce the /cap root directory Spoor. `spec` is unused.

@@ -48,7 +48,7 @@ set depth 0
 lc_boot
 set timeout $lc_boot_timeout
 expect {
-    -re {input\[0\] up \(poll-mode eventq, depth ([0-9]+)\)} { set depth $expect_out(1,string); exp_continue }
+    -re {input\[0\] up \(eventq depth ([0-9]+),} { set depth $expect_out(1,string); exp_continue }
     -ex "Thylacine login: " {}
     -re {EXTINCTION:} { lc_extinction_fail "boot" }
     timeout { lc_fail "no login" }
@@ -62,7 +62,7 @@ expect {
 }
 lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
 expect {
-    -re {input\[0\] up \(poll-mode eventq, depth ([0-9]+)\)} { set depth $expect_out(1,string); exp_continue }
+    -re {input\[0\] up \(eventq depth ([0-9]+),} { set depth $expect_out(1,string); exp_continue }
     -ex "login: session compositor (halcyond) spawned" {}
     -ex "Thylacine textual shell" {
         puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session\

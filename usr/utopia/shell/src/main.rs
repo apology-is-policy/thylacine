@@ -167,6 +167,7 @@ fn argb_rgb(v: u32) -> palette::Rgb {
 fn run_script_file(path: &str, args: &[String], home: Option<String>) -> i64 {
     let mut repl = Repl::new();
     repl.set_stdio_inherit(io::stdout_is_live());
+    repl.set_script_input(libthyla_rs::fd_devclass(0).is_some());
     let src = match read_file(path) {
         Some(s) => s,
         None => {
@@ -420,7 +421,7 @@ fn shell() -> i64 {
     let mut out = io::stdout();
     if let Some(words) = program {
         if let Some(code) = repl.run_program(&words, &mut out) {
-            repl.lend_terminal();
+            repl.leave_terminal();
             return code as i64;
         }
         // It was stopped: a session goes on from here, with it as its job.
@@ -469,12 +470,10 @@ fn shell() -> i64 {
     let cons_fd = io::stdin().as_raw_fd();
     let mut beacon_cycles: u64 = 0;
     // item 10: the fd to POLL for stdin readiness. When pts-hosted this is the
-    // `/dev/pts/<n>ready` file, NOT fd 0 -- the pts slave is not directly
-    // pollable (dev9p.poll is always-ready for it), so polling fd 0 would return
-    // at once and the shell would block in read(), where a caught `interrupt`
-    // note cannot wake it. On the console (or a degraded ready open) this is
-    // cons_fd itself (pollable via LS-8a) -- the loop is then byte-identical to
-    // pre-item-10. The READ is always fd 0.
+    // `/dev/pts/<n>ready` file, which reports the slave's input and nothing else.
+    // On the console (or a degraded ready open) this is cons_fd itself, which
+    // answers a poll too: the console via LS-8a, the slave since ptyfs marks it.
+    // The READ is always fd 0.
     let poll_in_fd = repl.poll_in_fd().unwrap_or(cons_fd);
     let mut notes_fd = repl.notes_fd();
     let mut poll = PollSet::new();
@@ -591,6 +590,6 @@ fn shell() -> i64 {
         }
     };
 
-    repl.lend_terminal();
+    repl.leave_terminal();
     exit_code as i64
 }

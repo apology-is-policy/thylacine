@@ -102,7 +102,8 @@ NEVER = [
     ("burrow_free_counted", _FILES + ["=union_list_unref"], "a mapping's source is a file"),
     ("dev9p_lock_flush_job_release", _FILES, "the job holds a 9P file"),
     ("spoor_transport_close", ["close -devpipe_", "fd_close", "handover"], "an attach takes pipe ends alone"),
-    (FAULT, ["read -dev9p_ devramfs_"], "only a file backs a mapping"),
+    (FAULT, ["read -dev9p_ devramfs_", "=poll_readable"], "only a file backs a mapping, never a terminal"),
+    ("syscall_dispatch", ["=preempt_check_irq"], "it returns at once under Thread.in_syscall"),
     ("viv_poll_translated", ["=sys_resolve_in_cwd"], "it opens its sockets' `ready`, and /net/... is absolute"),
     ("sys_open_create_kpath_how", ["=sys_resolve_in_cwd"], "it has joined the path before it opens it"),
     ("dev9p_reclaim", ["=attached_destroy_inner"], "whose walk wants a number holds the session"),
@@ -123,6 +124,7 @@ AGAIN = [
      "the last image of a dead session ends it, and the one that took its place lets its images go"),
     (["burrow_unref", "burrow_unref_charged"], 3,
      "the drop that leaves an image to the cache alone sends the cache for it, and then as above"),
+    (["free_pages"], 2, "a block's last page can let its account go, and that a page of the slab's"),
 ]
 # (function, functions, reason): of those AGAIN names, which are at most once in what is below the function.
 _IMAGE = ["image_cache_reclaim_dev", "burrow_free_counted", "spoor_unkeep", "burrow_unref", "burrow_unref_charged"]
@@ -136,6 +138,7 @@ ONCE = [
 HELD = [
     ("dev9p_poll_arm", "p9_attached_unref", "the polled file holds its session"),
     ("dev9p_poll_snapshot_release", "p9_attached_unref", "the polled file holds its session"),
+    ("poll_readable", "handle_put", "the reader holds the terminal through its read"),
 ]
 
 

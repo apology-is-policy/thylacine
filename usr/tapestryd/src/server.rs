@@ -100,10 +100,12 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use libhalcyon::fund::WEAVE_SLOTS;
+use libthyla_rs::account::{AccountOutcome, FUND_GPU_BO, FUND_WEAVE, REASON_ACCOUNT_LIMIT};
 use libthyla_rs::ninep as p9;
 use libthyla_rs::time::Instant;
 use libthyla_rs::{
-    t_burrow_attach_lazy, t_burrow_detach, t_close, t_dma_create_gpu_bo, t_dma_create_weave, t_dma_map, t_dma_segments,
+    t_allocate_funded, t_burrow_attach, t_burrow_detach, t_close, t_dma_create_gpu_bo, t_dma_create_weave, t_dma_map, t_dma_segments,
     t_hostmem_refcount, t_srv_peer, t_weft_share, t_weft_unshare, TDmaSeg, TSrvPeerInfo,
     T_DMA_MAP_PA_SCATTERED, T_GID_SYSTEM, T_PRINCIPAL_INVALID, T_PRINCIPAL_NONE,
     T_PRINCIPAL_SYSTEM, T_PROT_READ, T_PROT_WRITE, T_RIGHT_MAP, T_RIGHT_READ, T_RIGHT_WRITE,
@@ -127,7 +129,7 @@ use tapestryd::va::VaWindow;
 const PRESENT_BURST_WINDOW_MS: u64 = 250;
 const PRESENT_BURST_MIN: u32 = 4;
 
-use tapestryd::chords::{ChordAction, Chords};
+use tapestryd::chords::{closes_unasked, ChordAction, Chords};
 use libhalcyon::display::{self, Follow};
 use libhalcyon::scale;
 use libhalcyon::theme::Metrics;
@@ -397,8 +399,8 @@ const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 /// map, no guest VA), so the window does NOT bound the img half and this
 /// constant is the imgs' only bound (behind the trusted host). Past the
 /// window the host refuses a MEM mint and the seam surfaces E_IO (the
-/// maybe-installed arm; the client resolves it via warp_img_reclaim /
-/// the mem three-valued contract), NOT the clean E_NOMEM this comment
+/// maybe-installed arm; the client resolves it by asking for a destroy,
+/// slot_reclaim in Mesa's warp_client.c), NOT the clean E_NOMEM this comment
 /// used to claim. So this cap is per-ctx FAIRNESS inside the window (one
 /// game cannot starve a second client's swapchain -- though the PARKED
 /// hostage bound widens with it: a dead ctx's maps can pin up to this
@@ -426,9 +428,6 @@ const _: () = assert!(WARP_SUBMIT_MAX >= SRV_MSIZE_USIZE);
 /// The widest plausible bytes-per-pixel for the geometry sanity check
 /// (RGBA32F is 16); the host owns real format validity per section 2.1.
 const WARP_BO_MAX_BPP: u64 = 16;
-
-/// Triple buffering (D1): one weave carries three page-aligned slots.
-const WEAVE_SLOTS: u32 = 3;
 
 /// WEAVE-SKEIN: the most backing runs a weave can have -- the kernel's
 /// KOBJ_DMA_MAX_BLOCKS, i.e. the 64 MiB weave envelope at 2 MiB granularity.
@@ -948,13 +947,30 @@ impl Tevent {
 // The surface table (the compositor's domain state).
 // =============================================================================
 
+/// A share is good for one SYS_WEFT_MAP, and that one may be refused: the program has no room
+/// for the mapping. This server is not told, so whoever asks again gets a share of its own,
+/// and the one before can no longer be claimed. Every mapping is counted against the program
+/// that has it. A flow's ring, which only one mapping may drive, is not given out like this.
+fn share_anew(last: &mut Option<u64>, va: u64, size: u64) -> Option<u64> {
+    if let Some(id) = last.take() {
+        let _ = unsafe { t_weft_unshare(id) };
+    }
+    let id = unsafe { t_weft_share(va, size) };
+    if id <= 0 {
+        say!("tapestryd: t_weft_share failed {}", id);
+        return None;
+    }
+    *last = Some(id as u64);
+    *last
+}
+
 /// The weave backing: one G-2 share-admissible DMA chunk (server-side
 /// handle + mapping + the lazily-minted share registration).
 struct Weave {
     handle: i64,
     va: u64,
     size: u64,
-    share_id: Option<u64>, // minted at the first Tweft (armed); idempotent
+    share_id: Option<u64>, // the last one given out (`share_anew`)
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -2079,11 +2095,11 @@ pub struct Comp {
     menu: Option<MenuState>,
     /// HALCYON-INSTRUMENT 10 (revised 2026-09-16): the scratch an upload
     /// saves the buffer pixels into before laying a card and its effects
-    /// over them, and restores them from after -- `(va, size)`, a LAZY
-    /// region sized to the display (demand-zero: only what a save touches
-    /// is ever committed). Not the heap: when this was built, tapestryd's
-    /// was a fixed 4 MiB and a dialog's full-display save is four times that.
-    /// Attached at the first save, re-attached when the display outgrows it.
+    /// over them, and restores them from after -- `(va, size)`, as large as
+    /// one band's save (`pane::save_scratch_bytes`). Its memory is taken when
+    /// it is attached, at the first card and again for a wider display, so
+    /// that a card there is none for is refused and no save meets a fault
+    /// that finds none.
     fx_save: Option<(u64, u64)>,
     /// The scratch could not be attached: said once, not per upload.
     fx_save_failed_said: bool,
@@ -2097,6 +2113,8 @@ pub struct Comp {
     /// between the two rails); registration only PLACES the surface there
     /// and, like the bar, keeps the display off Direct.
     rail: Option<StatusState>,
+    /// When the last rail there was went, on the monotonic clock.
+    rail_went: Option<u64>,
     /// H-3c round F1: where each pressed KEY went -- packed (slot+1) |
     /// gen<<16, 0 = none -- so a release or a repeat FOLLOWS ITS PRESS (the
     /// chord layer's rule): to the leaf that saw the press across a grab
@@ -2579,7 +2597,7 @@ struct WarpBo {
     // plausible-looking base is what a future reader adds an offset to, which
     // now addresses another object's pages, because a GPU BO scatters.
     size: u64,
-    /// The lazy Tweft mint (the weft_ensure precedent); disarmed at retire
+    /// The last share given out (`share_anew`); disarmed at retire
     /// BEFORE any backing free (the R2-F5 ordering).
     share_id: Option<u64>,
     w: u32,
@@ -2636,9 +2654,9 @@ struct WarpRing {
     /// clears it.
     va: u64,
     size: u64,
-    /// The lazy Tweft mint (the weft_ensure precedent); disarmed at teardown
+    /// The last share given out (`share_anew`); disarmed at teardown
     /// BEFORE any backing free (I-7 #847: a client's live mapping survives).
-    /// A HOST3D ring's is the broker's, which disarms it at the retire.
+    /// None on a HOST3D ring: its shares are the broker's, which disarms the last at the retire.
     share_id: Option<u64>,
     /// Host shadow of the drained-to index (mirrors the blob's tail word).
     tail: u64,
@@ -2686,11 +2704,9 @@ struct WarpMem {
     pub_id: u32,
     /// The persistent-engine hostmem backing: the broker's mapping, named here
     /// by its resource id and size.
+    /// Its shares are the broker's, which disarms the last one at the retire BEFORE
+    /// the backing reclaim (I-7 #847: a client's live map survives via the park there).
     host3d: crate::gpu::HostObject,
-    /// The lazy Tweft mint (the weft_ensure precedent); the broker's, which
-    /// disarms it at the retire BEFORE the backing reclaim (I-7 #847: a client's
-    /// live map survives via the park there).
-    share_id: Option<u64>,
 }
 
 /// W-3c (WARP-WSI-DESIGN 4.1): a PRESENTABLE -- a venus swapchain image's
@@ -2969,6 +2985,7 @@ impl Comp {
             fx_save_failed_said: false,
             status: None,
             rail: None,
+            rail_went: None,
             key_owner: [0; KEYCODE_SPAN],
             btn_owner: [0; BTNCODE_SPAN],
             menu_reason: "retire",
@@ -3289,25 +3306,27 @@ impl Comp {
     /// comp_attached); every failure path rolls back fully. An import
     /// failure is NOT a failure of the generation (4.5.10): the surface
     /// works on the CPU/2D arms and only `comp_attached` reads false.
+    /// `fund` pays for the pixels: the compositor has none to give away (TAPESTRY.md 18.3a).
     fn alloc_weave(
         &mut self,
         n: usize,
         w: u32,
         h: u32,
+        fund: Funding,
     ) -> Result<(Weave, u64, [u32; WEAVE_SLOTS as usize], bool), u32> {
-        let stride = (w as u64) * 4;
-        let slot_bytes = stride * (h as u64);
-        let slot_stride = (slot_bytes + PAGE - 1) & !(PAGE - 1);
-        let size = slot_stride * (WEAVE_SLOTS as u64);
+        let slot_stride = libhalcyon::fund::slot_stride(w, h);
+        let size = libhalcyon::fund::weave_bytes(w, h);
 
         // The G-2 mint: the kernel-tracked share-admissible weave subtype
         // (device-passive pixels; a plain SYS_DMA_CREATE region would be
         // structurally unshareable, R2-F1).
-        let handle =
-            unsafe { t_dma_create_weave(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
+        let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
+        let (handle, out) = fund.allocate(FUND_WEAVE, size, rights);
         if handle < 0 {
-            say!("tapestryd: t_dma_create_weave({}) failed {}", size, handle);
-            return Err(p9::E_NOMEM);
+            say!("tapestryd: surface {} {}x{}: its voucher does not pay for {} bytes: {} reason {}",
+                n, w, h, size, handle, out.reason);
+            // A number that names no voucher of this connection's is a line that is wrong.
+            return Err(if handle == E_STALE { p9::E_INVAL } else { p9::E_NOMEM });
         }
         let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
         let (va, nsegs) = match self.map_in_window(handle, size, "weave", &mut segs) {
@@ -3468,7 +3487,10 @@ impl Comp {
             if !self.surf(n).is_some_and(|s| s.storage.enabled()) { continue; }
             let visible = self.storage_visible(n);
             let unbound = self.storage_unbound(n);
-            let offer = self.surf_mut(n).unwrap().storage.reconcile(visible, unbound);
+            let place = self.surface_target(n);
+            let s = self.surf_mut(n).unwrap();
+            let sized = place.is_some_and(|r| (r.w, r.h) == (s.w, s.h));
+            let offer = s.storage.reconcile(visible, unbound, sized);
             if let Some(o) = offer {
                 let ev = Tevent { kind: TEV_STORAGE, code: o.kind as u16,
                     value: o.token as u32, rune: (o.token >> 32) as u32,
@@ -3497,7 +3519,7 @@ impl Comp {
         if let Some(w) = current { self.release_gen(&w, &ids); }
         if let Some((w, ids)) = old { self.release_gen(&w, &ids); }
     }
-    fn storage_ctl(&mut self, n: usize, command: &str) -> Result<(), u32> {
+    fn storage_ctl(&mut self, n: usize, command: &str, conn: i64) -> Result<(), u32> {
         if command == "1" {
             let s = self.surf_mut(n).ok_or(p9::E_NOENT)?;
             if s.storage.enabled() { return Ok(()); }
@@ -3510,8 +3532,10 @@ impl Comp {
         let mut words = command.split_ascii_whitespace();
         let verb = words.next().ok_or(p9::E_INVAL)?;
         let raw = words.next().ok_or(p9::E_INVAL)?;
-        if !raw.bytes().all(|b| b.is_ascii_digit()) || words.next().is_some() { return Err(p9::E_INVAL); }
+        if !raw.bytes().all(|b| b.is_ascii_digit()) { return Err(p9::E_INVAL); }
         let token: u64 = raw.parse().map_err(|_| p9::E_INVAL)?;
+        let fund = Funding::tail(conn, words)?;
+        if fund.is_some() && verb != "resume" { return Err(p9::E_INVAL); } // the others allocate nothing
         self.storage_sync(); // current placement, including a visibility reversal
         match verb {
             "suspend" => {
@@ -3522,10 +3546,20 @@ impl Comp {
                 say!("tapestryd: storage suspended surface {} token {}", n, token);
             }
             "resume" => {
+                let fund = Funding::named(fund, "storage resume")?;
                 if !self.storage_visible(n) { return Err(E_AGAIN); }
                 let target = self.surface_target(n).ok_or(E_AGAIN)?;
-                self.surf_mut(n).ok_or(p9::E_NOENT)?.storage.resume(token).map_err(|_| E_AGAIN)?;
-                let allocated = self.alloc_weave(n, target.w, target.h);
+                let s = self.surf_mut(n).ok_or(p9::E_NOENT)?;
+                if (s.w, s.h) != (target.w, target.h) {
+                    // The client paid for the size it last acknowledged. It hears of the new one
+                    // first, and the next offer follows its acknowledgement (resize_ack).
+                    s.storage.resume_at_another_size(token).map_err(|_| E_AGAIN)?;
+                    let told = s.offered.is_some_and(|(_, w, h)| (w, h) == (target.w, target.h));
+                    if !told && !self.emit_configure_to(n, target.w, target.h) { self.retire(n); }
+                    return Err(E_AGAIN);
+                }
+                s.storage.resume(token).map_err(|_| E_AGAIN)?;
+                let allocated = self.alloc_weave(n, target.w, target.h, fund);
                 let (weave, stride, ids, attached) = match allocated {
                     Ok(v) => v,
                     Err(e) => {
@@ -5834,7 +5868,7 @@ impl Comp {
 
     /// `create W H`: the spec's WeaveFirst -- allocate + zero the weave,
     /// create the 2D resource, attach the whole weave as its backing.
-    fn create(&mut self, n: usize, w: u32, h: u32, host: Host) -> Result<(), u32> {
+    fn create(&mut self, n: usize, w: u32, h: u32, host: Host, fund: Funding) -> Result<(), u32> {
         let (chrome_bind, is_menu, is_status, is_rail, claim) = match host {
             Host::Content { claim } => (None, false, false, false, claim),
             Host::Chrome { bind } => (Some(bind), false, false, false, None),
@@ -5904,7 +5938,7 @@ impl Comp {
                 _ => return Err(p9::E_NOENT),
             }
         }
-        let (weave, slot_stride, res_ids, comp_attached) = self.alloc_weave(n, w, h)?;
+        let (weave, slot_stride, res_ids, comp_attached) = self.alloc_weave(n, w, h, fund)?;
 
         let comp_ctx = self.comp_ctx;
         let s = self.surf_mut(n).unwrap();
@@ -6035,22 +6069,12 @@ impl Comp {
         Ok(())
     }
 
-    /// The Tweft mint (the netd weft_ensure precedent): register the weave
-    /// once, echo the stored id thereafter. `armed` becomes TRUE here; the
+    /// The Tweft mint. `armed` becomes TRUE here, at every request; the
     /// kernel's claim consumes it (Map); retire disarms it (unshare).
     fn weft_ensure(&mut self, n: usize) -> Option<(u64, u32)> {
         let s = self.surf_mut(n)?;
         let w = s.weave.as_mut()?;
-        if let Some(id) = w.share_id {
-            return Some((id, w.size as u32));
-        }
-        let id = unsafe { t_weft_share(w.va, w.size) };
-        if id <= 0 {
-            say!("tapestryd: t_weft_share failed {}", id);
-            return None;
-        }
-        w.share_id = Some(id as u64);
-        Some((id as u64, w.size as u32))
+        Some((share_anew(&mut w.share_id, w.va, w.size)?, w.size as u32))
     }
 
     /// The resize ack `resize W H <serial>` (section 18.3; the spec's
@@ -6067,8 +6091,8 @@ impl Comp {
     /// re-ack after draining events; unknown serial / echo mismatch ->
     /// E_INVAL; prior reweave still draining -> E_AGAIN (the <=2-gens
     /// bound: present a frame, then re-ack).
-    fn resize_ack(&mut self, n: usize, w: u32, h: u32, serial: u16) -> Result<(), u32> {
-        let r = self.resize_ack_inner(n, w, h, serial);
+    fn resize_ack(&mut self, n: usize, w: u32, h: u32, serial: u16, fund: Option<Funding>) -> Result<(), u32> {
+        let r = self.resize_ack_inner(n, w, h, serial, fund);
         if cfg!(feature = "test-mode") {
             // Pair every refusal with its recovery: the accepted ack after a
             // refused one says so (a gate can then require the pair).
@@ -6105,28 +6129,25 @@ impl Comp {
         r
     }
 
-    fn resize_ack_inner(&mut self, n: usize, w: u32, h: u32, serial: u16) -> Result<(), u32> {
+    fn resize_ack_inner(&mut self, n: usize, w: u32, h: u32, serial: u16, fund: Option<Funding>) -> Result<(), u32> {
         let s = self.surf(n).ok_or(p9::E_BADF)?;
         if s.weave.is_none() && (!s.storage.enabled() || s.storage.resident()) {
             return Err(p9::E_INVAL); // no generation to reweave
         }
-        let (os, ow, oh) = s.offered.ok_or(p9::E_INVAL)?;
-        if serial != os {
-            // u16 compare; serial spaces are tiny per surface lifetime.
-            // A wrap-straddling stale reads as "unknown" -- fail-closed
-            // either way (both are rejections).
-            return Err(if serial < s.cfg_serial {
-                E_AGAIN
-            } else {
-                p9::E_INVAL
-            });
-        }
+        // u16 compare; serial spaces are tiny per surface lifetime. A
+        // wrap-straddling stale reads as "unknown" -- fail-closed either way
+        // (both are rejections). An offer that is over -- a resume was granted
+        // at the size it had overtaken -- left its serial just as stale.
+        let refused = if serial < s.cfg_serial { E_AGAIN } else { p9::E_INVAL };
+        let (_, ow, oh) = s.offered.filter(|o| o.0 == serial).ok_or(refused)?;
         if w != ow || h != oh {
             return Err(p9::E_INVAL); // the ack must echo the offer
         }
         if s.storage.enabled() && !s.storage.resident() {
             let s = self.surf_mut(n).unwrap();
             s.w = w; s.h = h; s.offered = None;
+            s.storage.size_acknowledged();
+            self.storage_sync();    // a resume may have waited for this size
             return Ok(()); // semantic geometry only, no hidden allocation
         }
         if w == s.w && h == s.h {
@@ -6141,10 +6162,12 @@ impl Comp {
             return Err(E_AGAIN);
         }
 
+        // Only here: an ack that has nothing allocated, above, names nobody and need not.
+        let fund = Funding::named(fund, "resize")?;
         let next_storage = s.storage.resized().map_err(|_| E_AGAIN)?;
         // Reweave: mint the new generation FIRST (a failure leaves the
         // current one untouched and the offer standing for a retry).
-        let (weave, slot_stride, res_ids, comp_attached) = self.alloc_weave(n, w, h)?;
+        let (weave, slot_stride, res_ids, comp_attached) = self.alloc_weave(n, w, h, fund)?;
         let s = self.surf_mut(n).unwrap();
         s.storage = next_storage;
         if s.storage.enabled() { s.shown_slot = None; }
@@ -9300,6 +9323,7 @@ impl Comp {
     /// application will write are SAVED, the backdrop's blur runs under the
     /// grown clip that keeps it exact, the blends and the card are laid on
     /// under the touch, the region is transferred, and the save is put back.
+    /// A tall one goes in bands (`pane::overlay_bands`), flushed once.
     /// So no effect is ever applied twice, by construction rather than by
     /// excluding writes; programs behind the card keep drawing; and a dismiss
     /// has nothing to heal.
@@ -9343,59 +9367,56 @@ impl Comp {
         let menu = self.menu;
         let fx = menu.as_ref().and_then(|m| self.menu_effects_for(m));
         let card = menu.as_ref().map_or(Rect::ZERO, |m| self.menu_card_shown(m));
-        let plan = match menu {
-            Some(_) => pane::overlay_plan(r, fx.as_ref(), card, dw, dh),
-            None => None,
-        };
+        let plan = |q: Rect| menu.and_then(|_| pane::overlay_plan(q, fx.as_ref(), card, dw, dh));
         let holes = if carve_gl || menu.is_some() {
             self.gl_blit_holes(r)
         } else {
             Vec::new()
         };
         let offset = |q: Rect| ((q.y as u64) * (dw as u64) + q.x as u64) * 4;
-        if plan.is_none() && holes.is_empty() {
-            let answer = self.gpu.transfer_then_flush(res, offset(r), r.x, r.y, r.w, r.h);
-            return self.pushed(answer);
-        }
-        // Nothing is laid on without a save to take it off again.
-        let laid = match plan {
-            Some(p) if self.fx_save_take(p.save) => Some(p),
-            _ => None,
-        };
-        if let Some(p) = laid {
-            if let Some(e) = &fx {
-                let (blur, blend) = pane::effect_cartoons(e);
-                self.paint_cartoon(&blur, p.save);
-                self.paint_cartoon(&blend, p.touch);
-            }
-            self.menu_compose_card(r);
-            if let Some(m) = self.menu.as_mut() {
-                m.reach = rect_union(m.reach, p.touch);
-            }
-        }
+        let touch = plan(r).map_or(Rect::ZERO, |p| p.touch);
         let mut sent = Push::Landed;
-        if holes.is_empty() {
-            let answer = self.gpu.transfer_then_flush(res, offset(r), r.x, r.y, r.w, r.h);
-            sent = self.pushed(answer);
-        } else {
-            let mut pieces = pane::subtract_rects(r, &holes);
-            if laid.is_some() {
-                for h in &holes {
-                    let c = h.intersect(card);
-                    if !c.is_empty() {
-                        pieces.push(c);
-                    }
+        let mut shown = false;
+        for band in pane::overlay_bands(r, touch, pane::save_rows(dw)) {
+            // Nothing is laid on without a save to take it off again.
+            let laid = plan(band).filter(|p| self.fx_save_take(p.save));
+            if let Some(p) = laid {
+                if let Some(e) = &fx {
+                    let (blur, blend) = pane::effect_cartoons(e);
+                    self.paint_cartoon(&blur, p.save);
+                    self.paint_cartoon(&blend, p.touch);
+                }
+                self.menu_compose_card(band);
+                if let Some(m) = self.menu.as_mut() {
+                    m.reach = rect_union(m.reach, p.touch);
                 }
             }
-            for q in pieces {
-                let answer = self.gpu.transfer(res, offset(q), q.x, q.y, q.w, q.h);
-                sent = self.pushed(answer).worse(sent);
+            if band == r && holes.is_empty() {
+                let answer = self.gpu.transfer_then_flush(res, offset(r), r.x, r.y, r.w, r.h);
+                sent = self.pushed(answer);
+                shown = true;
+            } else {
+                let mut pieces = pane::subtract_rects(band, &holes);
+                if laid.is_some() {
+                    for h in &holes {
+                        let c = h.intersect(card).intersect(band);
+                        if !c.is_empty() {
+                            pieces.push(c);
+                        }
+                    }
+                }
+                for q in pieces {
+                    let answer = self.gpu.transfer(res, offset(q), q.x, q.y, q.w, q.h);
+                    sent = self.pushed(answer).worse(sent);
+                }
             }
+            if let Some(p) = laid {
+                self.fx_save_restore(p.save);
+            }
+        }
+        if !shown {
             let answer = self.gpu.flush(res, r.x, r.y, r.w, r.h);
             sent = self.pushed(answer).worse(sent);
-        }
-        if let Some(p) = laid {
-            self.fx_save_restore(p.save);
         }
         sent
     }
@@ -9415,18 +9436,21 @@ impl Comp {
         if !self.fx_save_ensure() {
             return false;
         }
-        let Some((save_va, _)) = self.fx_save else {
+        let Some((save_va, save_size)) = self.fx_save else {
             return false;
         };
-        let w = s.w as usize;
+        let (w, n) = (s.w as usize, s.w as usize * s.h as usize);
+        if n as u64 * 4 > save_size {
+            return false;
+        }
         // SAFETY: `s` lies on the display (checked above); the screen buffer
-        // maps dw*dh u32 (page-rounded up) and the scratch is at least that
-        // (`need`); the two are distinct mappings, and no other reference
-        // into either is live.
+        // maps dw*dh u32 (page-rounded up) and the scratch at least the `n`
+        // of `s`; the two are distinct mappings, and no other reference into
+        // either is live.
         let (screen, save) = unsafe {
             (
                 core::slice::from_raw_parts(va as *const u32, dw * dh),
-                core::slice::from_raw_parts_mut(save_va as *mut u32, dw * dh),
+                core::slice::from_raw_parts_mut(save_va as *mut u32, n),
             )
         };
         for k in 0..s.h as usize {
@@ -9436,23 +9460,22 @@ impl Comp {
         true
     }
 
-    /// Hold a save scratch that covers the whole display: a lazy burrow, so
-    /// only the rows a save touches are ever committed. False -- said once --
-    /// when it cannot be attached; `menu_place` refuses a card then, so no
-    /// standing card ever meets a missing scratch (the scratch only needs
-    /// replacing on a display-mode change, which dismisses the card first).
+    /// Hold a save scratch that any band of an upload fits. False -- said
+    /// once -- when there is no memory for it; `menu_place` refuses a card
+    /// then, so no standing card ever meets a missing scratch (the scratch
+    /// only needs replacing on a display-mode change, which dismisses the
+    /// card first).
     fn fx_save_ensure(&mut self) -> bool {
-        let (dw, dh) = (self.gpu.width as u64, self.gpu.height as u64);
-        let need = (dw * dh * 4 + PAGE - 1) & !(PAGE - 1);
+        let need = (pane::save_scratch_bytes(self.gpu.width) + PAGE - 1) & !(PAGE - 1);
         if self.fx_save.map_or(false, |(_, size)| size >= need) {
             return true;
         }
         if let Some((old_va, old_size)) = self.fx_save.take() {
-            // Kernel-placed (a lazy attach in the burrow window), so it is
-            // never the mapping window's to take back.
+            // Kernel-placed (an attach in the burrow window), so it is never
+            // the mapping window's to take back.
             Self::detach_or_say(old_va, old_size, "effect save");
         }
-        let rc = unsafe { t_burrow_attach_lazy(need) };
+        let rc = unsafe { t_burrow_attach(need) };
         if rc < 0 {
             if !self.fx_save_failed_said {
                 self.fx_save_failed_said = true;
@@ -9481,7 +9504,7 @@ impl Comp {
         let (screen, save) = unsafe {
             (
                 core::slice::from_raw_parts_mut(va as *mut u32, dw * dh),
-                core::slice::from_raw_parts(save_va as *const u32, dw * dh),
+                core::slice::from_raw_parts(save_va as *const u32, w * s.h as usize),
             )
         };
         for k in 0..s.h as usize {
@@ -10032,6 +10055,7 @@ impl Comp {
         // the strip stays carved (the compositor's own `rail` fill shows).
         if self.rail.map_or(false, |r| r.n == n) {
             self.rail = None;
+            self.rail_went = Some(libthyla_rs::time::monotonic_ns());
             say!("tapestryd: rail {} retired", n);
         }
         // A stale last_focus naming this slot would suppress the gained
@@ -11653,9 +11677,13 @@ impl Comp {
                 // with the pane the compositor says is focused, and the owner
                 // closes by verb under its own authority (WITHOUT 6.5's
                 // final-tile protection: Super+Q is the structural act, 6.5).
-                // With no rail -- the legacy profile, or a seat whose rail is
-                // not up -- there is nobody to ask, so the compositor closes
-                // it here exactly as it always did.
+                // With no rail there is nobody to ask, and the compositor
+                // closes it here: under the legacy profile, which has none,
+                // and with no session declared. A declared session's rail that
+                // went is waited for (`RAIL_BACK_NS`), and the chord refused
+                // meanwhile. After that it closes: the chord is the only way
+                // to remove a pane that holds an ended program, and what it
+                // frees may be the memory that the rail has none of.
                 // 9.5 as amended 2026-11-13: never a pane that hosts a system
                 // surface (the console renderer's, where the login prompt is),
                 // with or without a session: closed with no rail, the renderer
@@ -11665,7 +11693,13 @@ impl Comp {
                     if self.layout.subtree_surfaces(f).into_iter().any(|n| self.system_surface(n)) {
                         say!("tapestryd: chord close refused: pane {} hosts a system surface", id);
                     } else if !self.deliver_chord(3, id) {
-                        let _ = self.pane_cmd(Actor::Renderer, (0, 0), id, "close");
+                        let asks = !self.session_conns.is_empty()
+                            && self.bundle.profile == libhalcyon::instrument::Profile::Instrument;
+                        if !closes_unasked(asks, self.rail_went, libthyla_rs::time::monotonic_ns()) {
+                            say!("tapestryd: chord close refused: pane {} and no rail to ask on", id);
+                        } else {
+                            let _ = self.pane_cmd(Actor::Renderer, (0, 0), id, "close");
+                        }
                     }
                 }
             }
@@ -11700,7 +11734,7 @@ impl Comp {
     /// actually has it: false with no rail (the legacy profile, or a seat
     /// whose rail is not up) and false when the queue was too full to take
     /// it, which retires the rail. Only the CLOSE chord has anything to do
-    /// on a false -- the compositor closes the pane itself -- because the
+    /// on a false -- the compositor closes the pane itself, or refuses to -- because the
     /// picker and the reference live in the environment and nowhere else.
     fn deliver_chord(&mut self, code: u16, value: u32) -> bool {
         let name = match code {
@@ -13063,6 +13097,7 @@ impl Comp {
     const WDIAG_CTL_NOT_VIRGL: u32 = 15;
     const WDIAG_RECORD_VANISHED: u32 = 16;
     const WDIAG_HOST_SHARE: u32 = 17;
+    const WDIAG_VOUCHER: u32 = 18;
 
     /// #218 one-shot diagnostic: the FIRST refused build per ctx names the
     /// failing arm + its parameters. Gated on the ctx latch, never the
@@ -13139,6 +13174,7 @@ impl Comp {
         samples: u32,
         flags: u32,
         size: u64,
+        fund: Option<Funding>,
     ) -> Result<(), u32> {
         if size == 0 || size % PAGE != 0 {
             self.wbo_diag_once(
@@ -13381,22 +13417,17 @@ impl Comp {
         {
             return Err(E_AGAIN);
         }
-        let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
-        if fd < 0 {
-            self.wbo_diag_once(
-                ctx_pub,
-                conn,
-                Self::WDIAG_DMA_CREATE,
-                "dma-create",
-                fd,
-                format,
-                w,
-                h,
-                last_level,
-                size,
-            );
-            return Err(E_IO);
-        }
+        let fd = match Funding::gpu_buffer(fund, size) {
+            Ok(fd) => fd,
+            Err((errno, rc)) => {
+                let (arm, why) = match fund {
+                    None => (Self::WDIAG_DMA_CREATE, "dma-create"),
+                    Some(_) => (Self::WDIAG_VOUCHER, "voucher"),
+                };
+                self.wbo_diag_once(ctx_pub, conn, arm, why, rc, format, w, h, last_level, size);
+                return Err(errno);
+            }
+        };
         let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
         let (va, nsegs) = self
             .map_in_window(fd, size, "warp bo", &mut segs)
@@ -13613,8 +13644,7 @@ impl Comp {
         }
     }
 
-    /// The BO Tweft mint (the weft_ensure precedent): share once, echo the
-    /// stored id thereafter.
+    /// The BO Tweft mint: a new share at every request (`share_anew`).
     fn wbo_weft_ensure(&mut self, bo_pub: u32, conn: u64) -> Option<(u64, u32)> {
         for c in self.warp_ctxs.iter_mut().flatten() {
             if c.owner_conn != conn || c.retiring {
@@ -13627,16 +13657,7 @@ impl Comp {
                 if b.dma_fd < 0 {
                     return None; // not built yet
                 }
-                if let Some(id) = b.share_id {
-                    return Some((id, b.size as u32));
-                }
-                let id = unsafe { t_weft_share(b.va, b.size) };
-                if id <= 0 {
-                    say!("tapestryd: warp t_weft_share failed {}", id);
-                    return None;
-                }
-                b.share_id = Some(id as u64);
-                return Some((id as u64, b.size as u32));
+                return Some((share_anew(&mut b.share_id, b.va, b.size)?, b.size as u32));
             }
         }
         None
@@ -13725,13 +13746,10 @@ impl Comp {
         Ok(())
     }
 
-    /// The ring Tweft mint (the weft_ensure precedent): share once, echo the
-    /// stored id thereafter. Lazy, exactly like `wbo_weft_ensure`.
+    /// The ring Tweft mint: a new share at every request, like `wbo_weft_ensure`.
+    /// The broker takes back the one before by itself.
     fn wring_weft_ensure(&mut self, ring_pub: u32, conn: u64) -> Option<(u64, u32)> {
         let r = Self::ring_among(&mut self.warp_ctxs, ring_pub, conn)?;
-        if let Some(id) = r.share_id {
-            return Some((id, r.size as u32));
-        }
         // A guest-blob ring shares its DMA backing (dma_fd >= 0). A Model B
         // HOST3D ring's mapping is the broker's, and so is its share, which the
         // claim routes to WEFT_BIND_HOSTMEM (weft.c, F1 arm), delivering the
@@ -13746,34 +13764,29 @@ impl Comp {
                 }
             },
             None if r.dma_fd < 0 => return None,
-            None => {
-                let id = unsafe { t_weft_share(r.va, r.size) };
-                if id <= 0 {
-                    say!("tapestryd: warp ring t_weft_share failed {}", id);
-                    return None;
-                }
-                id as u64
-            }
+            None => share_anew(&mut r.share_id, r.va, r.size)?,
         };
-        r.share_id = Some(id);
         Some((id, r.size as u32))
     }
 
     /// The `ring/new` write verb: `"<bytes> <ring_idx>"` (the V-3a guest-blob
     /// ring) or `"<bytes> <ring_idx> host3d"` (the Model B HOST3D ring under the
     /// client's venus device-ctx). ADD, not replace: a bare form stays the
-    /// coherent guest-blob ring; an unknown third token is rejected.
-    fn wring_mint_verb(&mut self, ctx_pub: u32, conn: u64, data: &[u8]) -> Result<(), u32> {
+    /// coherent guest-blob ring; an unknown third token is rejected. The V-3a form may end with
+    /// the word that names who pays, a voucher of the connection whose server's end `handle` is;
+    /// the other takes no memory of the guest's, so there is nothing to pay for.
+    fn wring_mint_verb(&mut self, ctx_pub: u32, conn: u64, handle: i64, data: &[u8]) -> Result<(), u32> {
         let s = core::str::from_utf8(data).map_err(|_| p9::E_INVAL)?;
         let mut it = s.split_ascii_whitespace();
         let bytes: u64 = it.next().and_then(|t| t.parse().ok()).ok_or(p9::E_INVAL)?;
         let ridx: u32 = it.next().and_then(|t| t.parse().ok()).ok_or(p9::E_INVAL)?;
-        let host3d = match it.next() {
-            None => false,
-            Some("host3d") => true,
-            Some(_) => return Err(p9::E_INVAL),
-        };
-        self.wring_mint(ctx_pub, conn, bytes, ridx, host3d)
+        let mut it = it.peekable();
+        let host3d = it.next_if_eq(&"host3d").is_some();
+        let fund = Funding::tail(handle, it)?;
+        if host3d && fund.is_some() {
+            return Err(p9::E_INVAL);
+        }
+        self.wring_mint(ctx_pub, conn, bytes, ridx, host3d, fund)
     }
 
     /// Lazily create + return this warp ctx's VENUS device-ctx (Model B). The
@@ -13886,6 +13899,7 @@ impl Comp {
         bytes: u64,
         ridx: u32,
         host3d: bool,
+        fund: Option<Funding>,
     ) -> Result<(), u32> {
         if bytes == 0 || bytes % PAGE != 0 || bytes > WARP_RING_MAX {
             return Err(p9::E_INVAL);
@@ -13924,10 +13938,7 @@ impl Comp {
         if self.gpu.blob && self.gpu.engine == Engine::Stalled {
             return Err(E_AGAIN);
         }
-        let fd = unsafe { t_dma_create_gpu_bo(bytes, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
-        if fd < 0 {
-            return Err(p9::E_NOMEM);
-        }
+        let fd = Funding::gpu_buffer(fund, bytes).map_err(|(e, _)| if e == E_IO { p9::E_NOMEM } else { e })?;
         // A ring is capped at WARP_RING_MAX (1 MiB), which a _Static_assert-
         // equivalent bound keeps under SKEIN_BLOCK, so it is single-block by
         // construction -- which is what the blob path below REQUIRES, since
@@ -14285,38 +14296,28 @@ impl Comp {
         None
     }
 
-    /// The same over the table alone, to change: its caller asks the broker with
-    /// the blob in hand.
-    fn mem_among(
-        ctxs: &mut [Option<WarpCtx>],
-        mem_pub: u32,
-        conn: u64,
-    ) -> Option<&mut WarpMem> {
-        ctxs.iter_mut()
+    /// The same over the table alone: its caller asks the broker with the blob in hand.
+    fn mem_among(ctxs: &[Option<WarpCtx>], mem_pub: u32, conn: u64) -> Option<&WarpMem> {
+        ctxs.iter()
             .flatten()
             .filter(|c| c.owner_conn == conn && !c.retiring)
-            .flat_map(|c| c.mems.iter_mut().flatten())
+            .flat_map(|c| c.mems.iter().flatten())
             .find(|m| m.pub_id == mem_pub)
     }
 
-    /// The mem Tweft mint (the weft_ensure precedent): share once, echo the
-    /// stored id thereafter. A device-memory blob is ALWAYS hostmem-backed, so
-    /// the share is the broker's, and the claim routes it to WEFT_BIND_HOSTMEM
-    /// (weft.c F1 arm), delivering it to the client at the host-dictated cache.
+    /// The mem Tweft mint: a new share at every request. A device-memory blob is
+    /// ALWAYS hostmem-backed, so the share is the broker's, which takes back the
+    /// one before, and the claim routes it to WEFT_BIND_HOSTMEM (weft.c F1 arm),
+    /// delivering it to the client at the host-dictated cache.
     fn wmem_weft_ensure(&mut self, mem_pub: u32, conn: u64) -> Option<(u64, u32)> {
-        let m = Self::mem_among(&mut self.warp_ctxs, mem_pub, conn)?;
-        let id = match m.share_id {
-            Some(id) => id,
-            None => match self.gpu.share_host3d_ring(&m.host3d) {
-                Ok(id) => id,
-                Err(e) => {
-                    say!("tapestryd: warp mem res {} not shared by the broker ({:?})", m.host3d.res_id, e);
-                    return None;
-                }
-            },
-        };
-        m.share_id = Some(id);
-        Some((id, m.host3d.size as u32))
+        let m = Self::mem_among(&self.warp_ctxs, mem_pub, conn)?;
+        match self.gpu.share_host3d_ring(&m.host3d) {
+            Ok(id) => Some((id, m.host3d.size as u32)),
+            Err(e) => {
+                say!("tapestryd: warp mem res {} not shared by the broker ({:?})", m.host3d.res_id, e);
+                None
+            }
+        }
     }
 
     /// The `mem/new` write verb: `"<bytes> <handle> <mem_id>"`. One-step mint
@@ -14424,7 +14425,6 @@ impl Comp {
                 c.mems[handle as usize] = Some(WarpMem {
                     pub_id,
                     host3d: hr,
-                    share_id: None,
                 });
             }
             None => {
@@ -15606,7 +15606,7 @@ impl Comp {
             Some(s) => s,
             None => return, // just minted -> unreachable
         };
-        if let Err(e) = self.wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true) {
+        if let Err(e) = self.wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true, None) {
             self.wctx_finish(slot, false);
             say!(
                 "tapestryd: warp host3d-ring skipped (host3d mint refused e={}) -- non-venus device",
@@ -15712,7 +15712,7 @@ impl Comp {
             None => return, // just minted -> unreachable
         };
         if self
-            .wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true)
+            .wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true, None)
             .is_err()
         {
             self.wctx_finish(slot, false);
@@ -15729,7 +15729,7 @@ impl Comp {
         // The load-bearing assertion: ridx 0 re-mints now that the slot is free
         // (E_INVAL "already minted" here is the exact F1 divergence).
         let remint_ok = self
-            .wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true)
+            .wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true, None)
             .is_ok();
         self.wctx_finish(slot, false);
         if destroyed && slot_freed && remint_ok {
@@ -15782,7 +15782,7 @@ impl Comp {
         // line says the clearing is untested.
         const SENTINEL: u64 = 0x00C0_FFEE_5EED_5EED;
         let (mut cleared, mut soiled) = (false, false);
-        let sentinel_ok = Self::mem_among(&mut self.warp_ctxs, mem_pub, SELFTEST_CONN)
+        let sentinel_ok = Self::mem_among(&self.warp_ctxs, mem_pub, SELFTEST_CONN)
             .is_some_and(|m| {
                 soiled = m.host3d.soiled;
                 let wrote = self.gpu.map_host3d_ring(&m.host3d).is_ok_and(|map| {
@@ -17127,6 +17127,60 @@ fn map_fenced_err(e: FencedErr) -> u32 {
         FencedErr::Again => E_AGAIN,
         FencedErr::TooBig => p9::E_INVAL,
         FencedErr::Dead => E_IO,
+    }
+}
+
+/// Who pays for what the compositor allocates for a client: a voucher that the client at the
+/// other end of `conn` set aside (SHARED-MEMORY-ACCOUNTING.md section 17).
+#[derive(Clone, Copy)]
+struct Funding {
+    conn: i64,
+    id: u64,
+}
+
+/// `ESTALE` as the syscall layer returns it.
+const E_STALE: i64 = -116;
+
+impl Funding {
+    /// The end of a ctl line: nothing, or the one word that names a voucher.
+    fn tail<'a>(conn: i64, words: impl Iterator<Item = &'a str>) -> Result<Option<Funding>, u32> {
+        let id = libhalcyon::fund::tail(words).map_err(|_| p9::E_INVAL)?;
+        Ok(id.map(|id| Funding { conn, id }))
+    }
+
+    /// For a line that has pixels allocated, which `verb` begins: without the word it is wrong.
+    fn named(fund: Option<Funding>, verb: &str) -> Result<Funding, u32> {
+        fund.ok_or_else(|| {
+            say!("tapestryd: {}: the line names nobody who pays for the pixels", verb);
+            p9::E_INVAL
+        })
+    }
+
+    /// The object of `kind` that this pays for: its handle, or the refusal and what it was about.
+    fn allocate(self, kind: u32, size: u64, rights: u32) -> (i64, AccountOutcome) {
+        let mut out = AccountOutcome::default();
+        (t_allocate_funded(self.conn as i32, kind, self.id, size, rights, &mut out), out)
+    }
+
+    /// The memory of a GPU buffer: `fund` pays for it, and without one it is the compositor's own
+    /// cost. A refusal is the client's answer and the kernel's: `E_NOMEM` when the voucher has less
+    /// left than the buffer takes, for a client that draws on one voucher for many buffers makes
+    /// the next then; `E_INVAL` when the connection has no such voucher; `E_IO` for the rest.
+    fn gpu_buffer(fund: Option<Funding>, size: u64) -> Result<i64, (u32, i64)> {
+        let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
+        let (rc, reason) = match fund {
+            None => (unsafe { t_dma_create_gpu_bo(size, rights) }, 0),
+            Some(f) => {
+                let (rc, out) = f.allocate(FUND_GPU_BO, size, rights);
+                (rc, out.reason)
+            }
+        };
+        match rc {
+            0.. => Ok(rc),
+            E_STALE => Err((p9::E_INVAL, rc)),
+            _ if reason == REASON_ACCOUNT_LIMIT => Err((p9::E_NOMEM, rc)),
+            _ => Err((E_IO, rc)),
+        }
     }
 }
 
@@ -19638,7 +19692,7 @@ impl Conn {
                         Err(e) => self.err(tag, e),
                     }
                 }
-                WFK_RING_NEW => match comp.wring_mint_verb(id, self.conn_id, a.data) {
+                WFK_RING_NEW => match comp.wring_mint_verb(id, self.conn_id, self.handle, a.data) {
                     Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
                     Err(e) => self.err(tag, e),
                 },
@@ -20231,6 +20285,7 @@ impl Conn {
         let samples = arg("samples")? as u32;
         let flags = arg("flags")? as u32;
         let size = arg("size")?;
+        let fund = Funding::tail(self.handle, it)?;
         let ctx_pub = comp
             .wbo(id, self.conn_id)
             .map(|(c, _)| c.pub_id)
@@ -20251,6 +20306,7 @@ impl Conn {
             samples,
             flags,
             size,
+            fund,
         )
     }
 
@@ -21003,7 +21059,7 @@ impl Conn {
             return Ok(());
         }
         if let Some(rest) = s.strip_prefix("storage ") {
-            return comp.storage_ctl(n, rest);
+            return comp.storage_ctl(n, rest, self.handle);
         }
         if let Some(rest) = s.strip_prefix("create ") {
             let mut it = rest.split_ascii_whitespace();
@@ -21027,6 +21083,7 @@ impl Conn {
             let mut role = Role::Content;
             let mut bind: Option<u32> = None;
             let mut claim: Option<u128> = None;
+            let mut fund: Option<Funding> = None;
             for tok in it {
                 if let Some(r) = tok.strip_prefix("role=") {
                     role = match Role::parse(r) {
@@ -21047,6 +21104,10 @@ impl Conn {
                         return Err(p9::E_INVAL);
                     }
                     claim = Some(u128::from_str_radix(c, 16).map_err(|_| p9::E_INVAL)?);
+                } else if let Some(id) = libhalcyon::fund::parse(tok) {
+                    // Who asks pays, whatever the role (TAPESTRY.md 18.3a). One line, one voucher.
+                    if fund.is_some() { return Err(p9::E_INVAL); }
+                    fund = Some(Funding { conn: self.handle, id: id.ok_or(p9::E_INVAL)? });
                 } else {
                     return Err(p9::E_INVAL);
                 }
@@ -21154,7 +21215,7 @@ impl Conn {
                     say!("tapestryd: test-gpu-sever: the transport is lost but the gpu client did NOT latch");
                 }
             }
-            return comp.create(n, w, h, host);
+            return comp.create(n, w, h, host, Funding::named(fund, "create")?);
         }
         if s == "destroy" {
             comp.retire(n);
@@ -21219,10 +21280,8 @@ impl Conn {
                 .ok_or(p9::E_INVAL)?
                 .parse()
                 .map_err(|_| p9::E_INVAL)?;
-            if it.next().is_some() {
-                return Err(p9::E_INVAL);
-            }
-            return comp.resize_ack(n, w, h, serial);
+            let fund = Funding::tail(self.handle, it)?;
+            return comp.resize_ack(n, w, h, serial, fund);
         }
         if let Some(rest) = s.strip_prefix("glsrc ") {
             // Warp-4, the adoption's SURFACE half: accept warp ctx
@@ -22308,8 +22367,8 @@ impl Conn {
         p9::build_rflush(&mut self.out_buf, tag)
     }
 
-    /// The Tweft handler (the netd h_weft shape): mint-or-echo the weave's
-    /// share registration. ring_entries = 0 is the WEAVE kind contract the
+    /// The Tweft handler (the netd h_weft shape): a share of the fid's pixels or
+    /// buffer, a new one each time. ring_entries = 0 is the WEAVE kind contract the
     /// kernel's weft_claimed_kind cross-checks (G-2).
     fn h_weft(&mut self, comp: &mut Comp, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
         let fid = match p9::parse_tweft(tmsg) {

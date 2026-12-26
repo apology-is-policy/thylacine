@@ -172,6 +172,32 @@ static void srvconn_ctl_unlink(struct SrvConn *cn) {
     cn->ctl_next = NULL;
 }
 
+void srvconn_vouchers_end(const struct voucher_maker *maker) {
+    struct voucher *gone = NULL;
+    spin_lock(&g_srvconn_ctl_lock);
+    for (struct SrvConn *cn = g_srvconn_ctl_head; cn; cn = cn->ctl_next)
+        voucher_take_maker(&cn->vouchers, maker, &gone);
+    spin_unlock(&g_srvconn_ctl_lock);
+    vouchers_end(gone);
+}
+
+#ifdef KERNEL_TESTS
+// Off the list: a last unref still to come unlinks nothing. Its vouchers end here, since the end of the program
+// that made them looks for them on the list. Under the lock, which whoever frees the connection has to take first.
+u32 srvconn_test_unlist(void) {
+    u32 n = 0;
+    spin_lock(&g_srvconn_ctl_lock);
+    for (struct SrvConn *cn = g_srvconn_ctl_head, *next; cn; cn = next, n++) {
+        next = cn->ctl_next;
+        cn->ctl_next = NULL;
+        voucher_list_close(&cn->vouchers);
+    }
+    g_srvconn_ctl_head = NULL;
+    spin_unlock(&g_srvconn_ctl_lock);
+    return n;
+}
+#endif
+
 // =============================================================================
 // Ring buffer ops. PRECONDITION: the caller holds the channel's lock.
 // =============================================================================
@@ -819,6 +845,7 @@ void srvconn_teardown(struct SrvConn *cn) {
     }
     cn->state = SRVCONN_STATE_TORN;
     spin_unlock(&cn->lock);
+    voucher_list_close(&cn->vouchers);
 
     // Latch EOF on BOTH directions inside ONE dual-lock critical section,
     // so a poller (srvconn_poll holds c2s.lock + s2c.lock simultaneously

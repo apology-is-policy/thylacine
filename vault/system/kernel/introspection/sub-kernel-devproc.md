@@ -21,7 +21,7 @@ design:
   - "docs/IMPERIUM-DESIGN.md section 11.3 item 10"
   - "docs/IDENTITY-DESIGN.md reserved ids (none owns nothing)"
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -101,6 +101,20 @@ disjoint / both cap-axis overrides / `CAP_DAC_OVERRIDE` / NOTRACE-over-cover) an
 `devproc.debug_cap_cover_attach` (the same rule end-to-end through the `attach`
 verb, a SEPARATE test so a predicate regression cannot hide the real path's).
 
+**The owner axis ends at the caller's memory account (2026-12-25, DEBUG-FS-DESIGN 3.5,
+[[dec-2026-12-25-debug-account]]; not booted yet).** Beside cover it asks `account_within(target->account,
+caller->account)`: the target is charged to the caller's account or to one below it
+([[sub-kernel-accounts]]). A program under a memory limit has its maker's principal and may have all of its
+capabilities, so cover alone let it drive a peer outside the limit and have that one allocate. The two
+capability axes are not bound by it, or nobody could debug a boot service from a session, whose accounts
+stand beside each other. It asks for no limit, only where the accounts stand, which never changes. The
+target's account answers for its whole image, because `rfork_internal` refuses to let a child under another
+account have any of its parent's memory ([[sub-kernel-proc]]). It costs an owner the programs of its other
+logins, each of which has an account of its own, and with them their `kstack`, `wait` and the code rows of
+`maps`. Guards: `devproc.debug_stays_under_the_account` (every pair of a tree of six, on each axis),
+`devproc.debug_account_attach` (the `attach` verb, from a Proc born under an account), and four programs of
+`/capacity-probe` ([[sub-kernel-protect-witness]]).
+
 **A self-read short-circuits BEFORE cover (audit F7).** `caller == target` sets
 the axis by construction rather than computing cover, because for a self-read the
 two sides are two separate ACQUIRE loads of the SAME word: a peer thread's
@@ -147,8 +161,9 @@ the kernel says about it; the control files (`ctl`, `wait`) and the kernel's own
 CONTROL (read by `devproc_debug_authorized`), `NODUMP` forbids EXTRACTION (read through
 `devproc_kind_is_image`) -- Linux's division, where dumpability rather than the ptrace
 flag governs `/proc/<pid>` content. NODUMP alone does not stop a peer that may still
-DRIVE a Proc (a driver can make it disclose itself), which is why every real sealer
-sets both.
+DRIVE a Proc (a driver can make it disclose itself), which is why whoever guards a
+secret sets both. The holder of a memory account's control guards none and is sealed
+`NOTRACE` alone, by `ACCOUNT_CHILD` ([[sub-kernel-accounts]]).
 
 **Self is exempt; otherwise ABSOLUTE.** A Proc reads itself by its own pid -- devproc
 has no `self` entry -- and sealing it against itself protects nobody, since it already
@@ -188,7 +203,9 @@ the start, so a resume, a death or a seal in the gap is judged afresh; after
 not-stopped -1, so a debugger can tell a busy lock from a target that resumed. Any
 holder can cause it, a `maps` reader of an unsealed target included, since the lock
 is not fair (audit round 40 F5; DEBUG-FS-DESIGN 3.2; ERRORS.md "The debug memory
-file"). So a read
+file"). A target that has left its space to die ([[sub-kernel-death]]) can still park for
+its debugger in a wait of its last drops: it answers the not-stopped -1, for there is no
+memory (`devproc.mem_of_a_target_that_left`). So a read
 happens wholly before or wholly after a seal, whichever axis admitted the reader,
 including against a Proc that seals itself and then loads a secret, and
 `SPAWN_PERM_SEAL`'s two bits land in one critical section. That holds for the
@@ -379,6 +396,9 @@ the bytes mean*, and a monitor or a Linux `/proc` shim breaks if they drift:
   readers match a key as a substring (joey's `proc_status_field` does), and
   `budget:` is the page budget's, so a key ending in it would be read for the
   wrong line.
+- **A dead Proc's `status` keeps its peak.** It has no address space, so `pages`, `tables`
+  and `file` read 0; `peak` is what the Proc kept as it left (`left_peak`), which is how
+  a program that lives 200 ms is measured: read it before the wait.
 - **`cpu_ns` is cumulative and monotonic** — the sum of every thread's `run_ns`
   plus what the Proc's freed threads left (`proc_cpu_ns`, under
   [[lock-proc-threads]]; `thread_reap_dead` and a joiner's `thread_free` each

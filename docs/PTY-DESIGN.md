@@ -318,12 +318,111 @@ it is made whole before the group is judged, and an id is never used again.
 
 **Not here.** A new session at birth is not part of the vote, and a spawn that asks for one with
 `SPAWN_PERM_SESSION_HANGUP` may not carry this tail (`-T_E_INVAL`): a child that already leads a group cannot start a
-session, and the hangup would not be armed. Nor is a read from the background (vote 102), which will find
-the group and the terminal already right.
+session, and the hangup would not be armed. A read from the background is 4.2; it finds the group and the terminal already
+right.
 
 **The models.** `pty.tla` and `pty_stop.tla` have one foreground group, fixed for the whole run, and no birth. No action of
 theirs changes, so there is nothing to run again; what this section claims is held by the kernel tests `spawn_job.*` and
 `pts.interaction_wakes_for_a_birth`.
+
+### 4.2 A read from the background (operator votes 10, 11 and 12, 2026-12-25)
+
+**The defect.** A read of an empty terminal waited at ptyfs, and ptyfs gave the next bytes to the first read that waited,
+whoever had sent it. `^Z` stops `cat` in the kernel and leaves its read at the server, so the next line typed at the shell
+went to the stopped `cat`. A check at the start of a read does not cure that: this read started in the foreground.
+
+**The rule.** A program reads its controlling terminal only while its group is the foreground group, and no read that can
+take bytes waits at the server. The terminal's slave file says when it has bytes, as a socket's file does. A read goes:
+
+1. **Ask.** Is this the terminal that controls the caller's session, and is another group in the foreground? Then the read
+   is from the background, below. Any other terminal has no job control for this caller, and its read waits at the server
+   as before.
+2. **Read without waiting** (`P9_DATA_NOWAIT`). Bytes, end of input or an error is the answer.
+3. **Wait** for readiness, which takes nothing. The wait also ends when the Proc is continued after a stop, so a reader
+   resumed by `bg` stops again at once and not at the next key. Then from 1.
+
+A stopped thread does not ask: it parks first. And a read that has asked, but has not left for the server when the stop
+comes, for want of a tag or of room in the request ring, is taken back and starts again from 1, also when the stop is over
+before the reader has run. The stop can last for hours, and by its end the terminal may be the shell's.
+
+`O_NONBLOCK` ends at 2 with EAGAIN. A death or a caught note ends 3, as it ends a poll.
+
+**A read from the background** posts the note `tty:ttin` (SIGTTIN, 21) to the caller's group, as `^Z` posts `tty:susp`:
+
+| The member | What happens |
+|---|---|
+| default | it stops; the parent's wait reports a stop by 21. The reader asks again when it is continued |
+| has a handler | the note; the reader's call ends with EINTR, or starts again if the handler says so |
+| reads its own notes | the note; the reader's call ends with EIO, for nothing would stop it from reading again |
+
+A caught note goes before a stop: a reader that finds itself behind with one queued ends with EINTR, so that its handler
+runs, and stops at its next question. Otherwise `kill` on a stopped job, which is the note and then a continue, would only
+stop it again, with the note still queued.
+
+The read fails with EIO and posts nothing when the caller ignores the note, when the reading thread masks the `tty` family,
+or when the group is orphaned: nobody could continue it. Whether the caller is behind is asked again in the hold of the
+process-table lock that stops the group. An `fg` may have put it in front since, and as the job was not stopped, that
+continue did nothing and no other comes: it would stand in front, stopped. (Linux leaves that window open.) A native program that masks the family only to wait for one of its
+notes (`PollNote`: prowl, quarry) is meant to stop like any other, so kaua reads once more with the family let in.
+
+A program that polls the terminal is woken by the shell's keys too, and is stopped by the read that follows. After `fg` those
+keys are gone. It reads without waiting, then, or the next key is what it waits for and not its poll.
+
+**What ptyfs answers.** The slave file carries `P9_QTPOLL`. A Tread with `P9_DATA_READY` is the readiness request that
+`<n>ready` takes; `P9_DATA_NOWAIT` turns a wait into EAGAIN; any other mark but those of a long write is refused. A poll of
+the terminal itself is therefore true now. It used to say "ready" always. "Writable" means room for two bytes, for a
+newline becomes two. The mark means elsewhere that a file's bytes may be one message, which the kernel never cuts; a
+terminal's are a row, so with no memory to stage a long request it goes on in smaller ones.
+
+**A Loom read** is one request and cannot ask twice. One that would wait on the caller's controlling terminal is refused
+(EINVAL); with `P9_DATA_NOWAIT` it is asked once, at the submit, and a background one ends with EIO. A ring whose creator
+is gone has nobody to ask about, and is refused as from the background.
+
+**What is left open, and is the same on Linux.** A read that asked and is on its way when `^Z` arrives may still take bytes
+typed right behind the key. A stopped program has no such read: its request was answered before it parked, or was
+taken back.
+
+**The shell.** ut gives a background job the terminal as its input, and says `Stopped (tty input)` for a job that this
+stops.
+
+**Not here:** SIGTTOU, output from the background (off by default elsewhere too).
+
+**The model** is `specs/pty_read.tla`: a shell, a job, a server with a queue, keys, stop and continue. While the job is
+stopped no request of it that can take bytes is at the server, a line typed at the shell goes to the shell, and no job
+stands stopped in front with nobody to continue it. Its red configurations: a read that waits at the server; no second
+question after the wait; no end of the wait at a continue; a read sent after a stop that it met unsent; a stop on an old
+answer; a continue that lifts the stop before it leaves its mark.
+
+### 4.3 A hand-over that names the group it expects (operator vote 7 of 2026-12-26)
+
+**The defect.** A shell that starts inside another job looks who has the terminal and then takes it. A `^Z` between the two
+stops the job, and the outer shell takes its terminal back. The inner shell's second step then takes it away again, for a
+group that nobody waits for. The outer shell finds itself in the background and its session can end. POSIX has no cure:
+`tcsetpgrp` seats whatever it is told.
+
+**The form.** The second word of `SYS_TTY_SET_FG` is the group in its low half. Its high half was always zero and is now the
+group that must have the terminal for the call to do anything; zero is the form that exists, which asks nothing.
+
+| Word | Meaning |
+|---|---|
+| `pgid` | as before: seat `pgid` |
+| `expected << 32 \| pgid` | seat `pgid` if `expected` is in front, else `-T_E_BUSY` with nothing changed |
+
+The comparison and the seat are one hold of `g_pts_lock`, which every other change of the foreground group takes, the
+seat for a child at its birth (4.1) among them. The refusal comes last: a caller that may not seat a group is told that,
+and learns nothing of who is in front. `expected` need not have a live member, for a group in front can have ended. Each
+half is a positive 32-bit number, and any other word stays `-T_E_INVAL`, a sign-extended negative group included.
+
+It gives no authority. The caller could seat the group without the question.
+
+**The shell** uses it where it looked first: to take the terminal when it starts, expecting the group it was started in (its
+own where it leads that one), and to give it back when it leaves, expecting its own. It takes the terminal back from a
+job without the question, as before: the job may have passed it to a group that has since ended.
+
+**Not here:** no Pouch or Linux call asks for the new form.
+
+**The models.** `pty.tla` and `pty_stop.tla` have one foreground group, fixed for the whole run; nothing in them changes. The
+rule is held by `pts.tty_set_get_fg_matrix` and `pts.tty_groups_word`.
 
 ## 5. The userspace `ptyfs` server (PTY-2)
 
@@ -499,6 +598,61 @@ counted discard: a raw-mode program that stops reading is left by closing its te
 (the hangup) or by the SAK, never by skipping the bytes ahead of the signal. Tests: `cons.cook_isig_discards_pending_line` and
 `cons.feed_intr_behind_refused_line` (kernel) and ptyfs selftest leg (e4) and
 step 12 pin it in each ldisc.
+
+**Ctrl-D ends the input, in line mode (operator vote, 2026-12-26).** Until then no
+terminal here had such a key: `cat` at a prompt ended only by ^C. Plan 9's `devcons`
+sends the line it has when it meets ^D, without the ^D, and an empty line makes a
+read of no bytes; POSIX's VEOF is the same rule, and N_TTY and the BSDs have it. So,
+in both ldiscs, with ICANON set:
+
+- **^D commits what is typed as Enter does, without a newline and without itself.**
+  A read ends there. With nothing typed since the last line, the read returns 0, the
+  end of the input. That is one read's answer, not a state of the terminal: the next
+  read waits for the next line. ^D after text gives that text at once, and a second
+  ^D ends the input.
+- **It is not echoed**, and it is no signal: ISIG does not matter to it.
+- **A read that has taken everything before the mark takes the mark with it**, also
+  when the text filled its buffer to the byte. Else a reader whose buffer is as long
+  as the line would find an end of input that nobody typed (N_TTY's `*nr + 1`).
+- **It takes one place in the ring**, so a held-down ^D is bounded as any key is, and
+  one that does not fit, with its line, is refused and re-offered as a newline is
+  (the console's #129). A mark alone makes the terminal readable to `poll`: the read
+  returns at once.
+
+**The mark goes with line mode.** A write that clears ICANON takes the marks nobody
+has read out of the ring; the text before them stays and is delivered. With ICANON
+clear ^D is a key like any other, which nora and ut's line editor get as they did.
+Without this rule a ^D at a job that does not read (`sleep 30`) would wait in the ring
+for the shell's raw prompt, be the key that ends a session there, and log its user
+out; after a ^C too, which leaves committed lines where they are. The systems differ:
+on Linux the raw reader finds a NUL in its place, which a line editor ignores; on the
+BSDs it finds the ^D, and the shell ends. It is a disposition of the key (I-20), as an
+erase is: not a drop, and not counted. What it says is about a line-mode reader's
+input, and there is none any more.
+
+The rule follows the key and not the ring. A ^D that a full ring kept out was typed in
+line mode too, and goes with that line mode as the marks do: it does not reach the raw
+prompt that comes next, and it does not end the input of the job after that. The console
+marks it as it goes to the serial side queue, and takes the marked ones out of the queue
+too. A ^D that came in a write waits with its writer, a terminal's window or the console's
+renderer. Those keep what was refused, with later keys behind it, and offer the whole again
+(`ptyhold::typed`, `feed_drain_with`; at most 4096 bytes for a program that does not read,
+the newest dropped). So ptyfs and the console's feed keep the length and a sum of what a line
+mode refused, and a write that begins with those bytes is that offer. Another writer may have
+dropped them: what it sends then is new, unless it is the same bytes, which costs one ^D. One typed in raw mode carries no mark: like
+the text around it, it is what the mode that takes it makes of it. And a trusted episode
+that its authority leaves in a line mode takes all that nobody has read with it, whichever
+mode it began in: the marks, the lines, the unfinished line, and what waits in the side
+queue. So does one whose authority is gone, in any mode. What was typed to the authority
+there is not handed to whoever reads next.
+
+A mode write can thus empty the console's ring without a reader, so it also moves
+what waits in the serial side queue (vote 73), whose promise was that a queue with
+something in it means a ring with something in it.
+
+`c_cc[VEOF]` is 4 in both termios views, Pouch's and the Linux phenotype's, and cannot
+be set to another key, as the signal keys cannot. No other editing key comes with this
+one (VKILL, VWERASE).
 
 *As-built (PTY-2d)*: the teardown legs. Drain-then-EOF was structural since 2a
 (`ring_drain` serves Data while non-empty regardless of the peer's closure;
@@ -774,6 +928,52 @@ is the `debug_stop.tla`/8c-3 domain (R2-F2), the cook↔stop linkage is `pty.tla
 data-path domain, and catchability is the notes boundary (R2-F3) — none re-modeled
 here; step-vs-resume composes `debug_step.tla`.
 
+*Added 2026-12-26:* `specs/pty_stop_post.tla` models the step that this scope left to the notes boundary: the moment
+at which the poster of a suspend decides between a stop and a note. It decides by the threads' masks, and a wait with a
+mask of its own (`ppoll`) puts its mask in and looks at the queue once before it sleeps. With one answer, read before the
+post, both can happen in between, and the thread then sleeps over a stop that its mask lets in until the wait ends for
+another reason. The poster therefore asks again after the post. The queue's lock orders the look and the post, so a look
+that found nothing was made with a mask that the second answer sees. If the answer is now "stop", the note is taken back
+and the stop applied; if a thread has taken the note first, the stop is that thread's. The look has a duty of its own: a
+call that goes on to its wait though a stop is queued (behind a caught note, or in a Proc with no note table) takes the
+stop and applies it, and the wait then parks for it.
+
+Other events can let a queued stop out, and each looks for it. The end of such a wait puts the thread's own mask back,
+so the tail passes over the queue once more under that one. A disposition set back to the default makes a stop of a note
+that was a handler's, so the change asks what the poster's second answer asks (`proc_job_stop_queued`). A wait for notes
+that puts a stop back, because its copy to the program faulted, asks the same: a thread may have let the class in
+meanwhile and found no note.
+
+A fatal note that a thread lets in beside the stop goes first: stopped first, the program would die only when somebody
+continues it. So the stop is left, and `specs/pty_stop_left.tla` models what follows. Leaving it decides no death. A poll
+whose file is ready still answers it, and puts back a mask that may hold both notes; another thread may take the fatal
+note with a wait for notes. The stop is not slept over by that, for three reasons. The thread looks again when its mask
+changes. Whoever takes the fatal note looks for others, a wait for notes as well as a reader of a notes fd, and such a
+look asks thread by thread: one that lets in the stop alone is reason enough to apply it, whatever another one lets in.
+The entry of a handler is the one change of a mask with no look after it, so the tail takes the stop first where the
+handler's mask holds the fatal note and lets the stop in. That mask goes in under the lock of the tail's look: a peer
+that lets a stop out in between would otherwise judge the mask that is about to go.
+
+A handler that hands its suspend back to the default (`SYS_NOTED`) asks what the tail behind it would do. It dies of a
+fatal note that the restored mask lets in, unless another handler comes first whose mask holds that note; what the tail
+would drop on the way there is dropped. While a stop is in force it asks nothing, since the tail parks before it looks at
+a note, and the fatal note is met when the job goes on.
+
+A thread that has exited, or that an exec has doomed, looks at no note again, and nobody asks its mask. The poster's own
+answers do not weigh a fatal note: a key that comes while one is on its way stops the job, and the note is taken when the
+job goes on (DEBUG-FS-DESIGN 5g).
+
+All of this holds for the read from the background too (4.2). Its note, `tty:ttin`, goes to the group through the same
+fan, and a member that holds it behind a mask, or lets it out later, is asked in the same places. Each stop note is taken
+back and applied under its own name, since the shell tells the two apart (`Stopped`, `Stopped (tty input)`).
+
+`specs/pty_stop_pair.tla` models the two together with a continue. A stop that a continue has overtaken is dropped when
+its note is let out, and each note has its own mark for that (`susp_stop_armed`): with one mark for both, the post of the
+one note would make an old one of the other name fresh again, and the job would stop against its continue. A program
+that lets both out at once is stopped once. All that were taken are asked, so an old one does not hide a fresh one, and
+of two fresh ones the stop is the suspend's, whichever was queued first and whatever let them out, as Linux takes
+`SIGTSTP` before `SIGTTIN`.
+
 **F7 [P2] — the anti-steal acquisition guard (inline §3).** Acquisition requires
 the pts is not already ANY other session's controlling terminal (a second such
 open inherits, never steals); explicit `TIOCSCTTY` stealing stays
@@ -934,7 +1134,7 @@ teardown; ordinary `kill` covers only one's own group). Resolved to
 R2-F1 (the correlation) realized as the pointer-identity `(SrvConn, qid)` registry
 (reference §5); R2-F2 (the fan-out) realized as `proc_stop_requested`'s disjunction
 threaded through every `debug_stop_req` park site + the 8c-3 reader-role release
-(reference §7.6); R2-F3 (catchability) as `proc_tty_susp_would_stop_locked`
+(reference §7.6); R2-F3 (catchability) as `proc_tty_would_stop_locked`
 (reference §7.2); R2-F6 (the wait composition) as report-is-not-reap with the
 per-child latches (reference §8).
 
@@ -1134,4 +1334,5 @@ pts slave, so interactive `cat`-under-`^Z` does not work; the fix is a
 `SYS_READ`-on-a-pts-slave pgrp gate (task #18, a new kernel mechanism --
 scope the user should weigh). The E2E + LS-CI drive `sleep` (no terminal
 read), exercising the full stop / re-stop / bg / fg / interrupt cycle
-without depending on TTIN.
+without depending on TTIN. **Answered 2026-12-25: 4.2.** A gate on the read
+alone is half of it, since the read that steals began in the foreground.

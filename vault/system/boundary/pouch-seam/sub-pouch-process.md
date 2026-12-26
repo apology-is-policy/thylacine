@@ -16,7 +16,6 @@ code:
   - usr/lib/pouch/patches/0064-pouch-spawn-env.patch
   - usr/lib/pouch/patches/0076-pouch-spawn-cwd.patch
   - usr/lib/pouch/patches/0077-pouch-spawn-group.patch
-  - usr/lib/pouch/patches/0090-pouch-spawn-root.patch
   - usr/lib/pouch/patches/0088-pouch-cancel.patch
   - usr/lib/pouch/patches/0089-pouch-dead-numbers.patch
   - usr/pouch-hello/pouch-hello-spawn.c
@@ -142,9 +141,7 @@ is a Burrow.
   environment, sent as the `SPAWN_EXT_ENV` tail (0064); a NULL `envp` is an
   empty one. A CHDIR action names the directory the child is born in, sent as the
   `SPAWN_EXT_CWD` tail (0076). The SETPGROUP attribute names its process group, sent
-  as the `SPAWN_EXT_JOB` tail (0077). `posix_spawnattr_setroot_np(attr, fd)` gives it a root of its own, the
-  directory the caller holds at `fd`, or none for -1 (the `SPAWN_EXT_ROOT` tail);
-  `posix_spawnattr_setcaps_np(attr, mask)` cuts the caller's capabilities to the mask (`cap_mask`) (0090).
+  as the `SPAWN_EXT_JOB` tail (0077).
 - `waitpid` / `wait4` → `SYS_WAIT_PID` (22), with flag and status-word
   translation; `wait4`'s `rusage` is zero-filled. `waitpid`, and `wait` and
   `system` on it, are cancellation points (0088, [[sub-pouch-thread]]); `wait3`,
@@ -220,15 +217,6 @@ relative `PATH` element means the child's directory. `FDOP_FCHDIR` answers
 SETSIGMASK does not fail the spawn, although it is not done. `system()` asks for the caller's
 mask with it, so an error would break `system()` in every program that has a signal blocked,
 and a caller that does not set the attribute loses its mask as well (OPEN-BUGS 2026-12-22).
-
-**A root of the child's own, or none (0090).** The two setters write into what was padding of
-`posix_spawnattr_t` and mark in `__more` what was asked for, so a cleared attribute asks for neither and the
-struct keeps its size. The number is the caller's when it spawns, whatever the actions put there for the child.
-The program and the actions' paths are looked up in the caller's tree. A CHDIR beside a root is `EINVAL` and a
-number that holds nothing `EBADF`, both before an action opens or truncates anything; the second look also keeps
-the number from the temporary of an OPEN. That the descriptor is no directory is found out by the spawn
-(`ENOTDIR`). A child without a root is the kernel's confined child (BROWSER-IPC-DESIGN.md section 10); it cannot
-reach `/env`, so its `environ` is empty whatever was sent, and what it needs to know goes into its arguments.
 
 **EPERM and EACCES.** The kernel answers `T_E_ACCES` for a group that nobody in the caller's
 session is in, as `SYS_SETPGID` does, and for a program the child may not run. POSIX calls the
@@ -405,10 +393,9 @@ it. Since 0064 pouch sets one bit in it, `SPAWN_EXT_ENV`, and
 series edits a pouch spawn mirror (it reads patches, not the series' result).
 
 **The tails follow in bit order (0076).** `SPAWN_EXT_CWD` is bit 0 and `SPAWN_EXT_ENV` bit 2, so the env tail sits at
-offset 104 without a directory and at 120 with one. `SPAWN_EXT_JOB`, bit 5, comes after both (0077), and
-`SPAWN_EXT_ROOT`, bit 4, before it (0090). The root's tail is eight bytes, the others sixteen. `struct
-pouch_spawn_rec` is the record with room for all of them, and `posix_spawn` writes each announced tail right after the one
-before it, stepping by that one's size. The checker holds each tail's struct and bit to the kernel.
+offset 104 without a directory and at 120 with one. `SPAWN_EXT_JOB`, bit 5, comes after both (0077). `struct
+pouch_spawn_rec` is the record with room for all three, and `posix_spawn` writes each announced tail right after the one
+before it. The checker holds `struct pouch_spawn_ext_cwd`, `struct pouch_spawn_ext_job` and their bits to the kernel.
 
 ### The asserts all held and the binaries were wrong anyway
 
@@ -525,7 +512,7 @@ per process. Every `malloc` past mallocng's first is userspace-only.
   pouch-hello-signals' `abort` leg requires `SIGABRT` and fails on `SIGTRAP`. mallocng's
   `assert` must keep calling `abort()`, not `a_crash()` (which reads as
   `snare:segv`).
-- The four tails go in bit order, each right after the last one announced. A tail written at a fixed
+- The three tails go in bit order, each right after the last one announced. A tail written at a fixed
   place is read as another one when a lower bit is clear.
 - `__pouch_env_init` must stay fail-soft and stay ordered after
   `__init_libc` and before the ctors.

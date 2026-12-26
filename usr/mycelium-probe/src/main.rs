@@ -6,15 +6,11 @@
 // The child reports what it could reach. It is started twice, one thing apart: plain,
 // where it must reach everything, and confined, where it must reach nothing. Without the
 // first run, a child that failed for another reason would pass for a confined one.
-//
-// page.rs asks the same kind of questions from the place of the browser's processes.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
-
-mod page;
 
 use alloc::vec;
 
@@ -358,10 +354,6 @@ fn with_what_a_program_has() -> Result<i64, Error> {
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
     let mode = env::args().get_str(1);
-    if let Some(status) = page::role(env::args().prog_name(), mode) {
-        // SAFETY: it ends this process, which is what it is for.
-        unsafe { t_exits(status) }
-    }
     if mode.is_none() {
         return with_what_a_program_has().unwrap_or_else(|why| {
             println!("mycelium-probe: FAIL: it cannot start itself: {:?}", why);

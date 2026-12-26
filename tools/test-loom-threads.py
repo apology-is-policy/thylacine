@@ -28,7 +28,7 @@ LOOM=['with_ops','loom_free','loom_ref','loom_unref','loom_drive_moved_locked','
  'loom_sqpoll_held','loom_fanin_flagged','loom_fanin_release','loom_fanin_sleep','loom_fanin_cond','loom_wait_for_completions','loom_sq_release',
  'loom_drain_sq','loom_enter','loom_sqpoll_exited_cond','loom_sqpoll_main','loom_sqpoll_park_cond','loom_sqpoll_fanin_cond',
  'loom_sqpoll_fanin_park','loom_poll']
-POLL=['poll_waiter_init','poll_waiter_list_init','poll_waiter_list_register','poll_list_unlink','poll_waiter_list_unregister',
+POLL=['poll_waiter_init','poll_waiter_list_init','poll_list_push','poll_register_check','poll_waiter_list_register','poll_list_unlink','poll_waiter_list_unregister',
  'poll_walk','poll_waiter_list_wake','poll_list_push_mark','poll_await_pause','poll_list_await_no_mark','poll_deferred_init',
  'poll_defer_enter','poll_defer_exit','poll_wake_deferred','poll_deferred_await']
 TYPES=['enum loom_chain_state {','struct loom_chain_op {','struct chain_prior {','struct loom_fanin_ent {','struct loom_fanin {',

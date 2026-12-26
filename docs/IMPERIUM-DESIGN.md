@@ -529,9 +529,11 @@ State: `g_cons.episode_active` (atomic) + the saved termios word + an episode
   typed into.
 - **END**: `SYS_CONSOLE_EPISODE_END` (reserved 110; gated: the caller is
   console-attached AND active): restore termios, clear active, wake every parked
-  reader/writer. ALSO cleared at the ZOMBIE chokepoint when the trusted Proc dies
-  (fail-safe: the untrusted world unfreezes; no secret is in flight because the
-  only reader is dead). A repeat SAK during an episode is idempotent. **No kernel
+  reader/writer. If the authority left the console in a line mode of its own, what
+  it had not read is discarded first, as at BEGIN (PTY-DESIGN 5). ALSO cleared at
+  the ZOMBIE chokepoint when the trusted Proc dies (fail-safe: the untrusted world
+  unfreezes). What it had not read is then discarded in every mode: it is a secret
+  cut short, and the next reader is not the one it was typed to (S29-576). A repeat SAK during an episode is idempotent. **No kernel
   timeout**: an episode ended behind corvus's back would route the next
   keystrokes -- the secret -- to the shell; corvus bounds its own prompt (a poll
   timeout) and ENDs. A hung corvus is a hung TCB, the class of corvus dying at boot.
@@ -788,12 +790,12 @@ so the operator can veto any of them:**
    child->caps`), not the parent's offer: a spawn mask that omits a flowing bit
    (G9) narrows the flowing set for the whole subtree below and never widens it
    (`FlowNeverWidens`), and `rods` counts caps the Proc really carries.
-5. **The stamp runs under the lock of the pending grant, before the consume.**
-   `proc_become_legate_locked` is called inside `cap_redeem_grant_for_writer`'s
-   `g_proc_table_lock` hold: the lock is
+5. **The stamp runs under the cap-table lock, before the consume.**
+   `proc_become_legate` is called inside `cap_redeem_grant_for_writer`'s
+   `g_cap_grants.lock` hold (it takes no lock and cannot sleep): the lock is
    what serializes two redeems by peer threads of one Proc, which could
    otherwise both read scope 0 and mint two roots, the second overwriting the
-   first's flowing set. Stamping before `cap_grant_clear` means a refusal
+   first's flowing set. Stamping before `cap_clear_locked` means a refusal
    (the nest check, an invalid flag) never loses the grant.
 6. **The straggler close is the parent's `group_exit_msg` re-checked under the
    SAME `g_proc_table_lock` hold as `proc_link_child`.** The child's tag + caps

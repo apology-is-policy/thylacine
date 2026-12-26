@@ -542,9 +542,10 @@ Each witness runs both ways (with its fix removed it must fail).
    - **halcyond mounts it again after it re-attaches** (M106), in its own
      namespace. A failure is one line and ends nothing.
    - **`halcyon layout save` opens `/srv/tapestry` itself** (M104), as
-     `restore` does, so it works in a shell whose mount is dead.
-   - **A shell from before the restart can mount it itself**:
-     `mount /srv/tapestry /dev/tapestry`, for that shell and what it starts.
+     `restore` does, so it needs no mount at all.
+   - **A shell from before the restart has its mount back by itself** (vote 226,
+     NET-SUPERVISION-DESIGN.md 4): the first path that crosses it opens
+     `/srv/tapestry` again. What was open on the dead compositor stays dead.
 
    The login's mount carries the login's identity. A write through it is judged
    as the session's (HALCYON.md 13.6), where joey's was judged as joey's; the

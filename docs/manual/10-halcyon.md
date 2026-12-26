@@ -119,9 +119,18 @@ row holds at most four panes side by side.
 
 A hidden terminal keeps running and receiving output. Halcyon can release its
 pixel buffers while retaining its transcript, then repaint when it becomes
-visible. If the status bar reports that a tab's display is unavailable, its
-program is still alive. Switch away and back to retry after display resources
-become available. Text input is withheld until the tab has repainted.
+visible. If there is no memory for that, the status bar says so, and the tile
+returns by itself within about two seconds of there being enough: close
+something, or end a program, to make room. If the status bar asks you to switch
+away and back, do that to have it try again. The tile's program is alive all the
+while. Text input is withheld until the tile has repainted.
+
+When memory runs short, Halcyon gives up what it can draw again, such as its
+stored letter shapes, before anything is refused. Nothing changes on the screen.
+
+A new terminal is opened only if there is memory for its display. If none
+comes back within about a second, the status bar says so and the empty pane
+closes.
 
 ### Close a tile
 
@@ -137,6 +146,11 @@ a pane's only tile, which is reported as `FINAL TILE IS PROTECTED` on the
 bottom rail, and the menu's Close is unavailable for such a tile. Super+Shift+Q
 has no such restriction, which is how a pane's last tile, and finally the
 session, is closed.
+
+The question is asked through the top rail. If the session's memory limit
+leaves no room for that rail, the bottom rail reports `NO MEMORY FOR THE TOP BAR`.
+Super+Shift+Q then does nothing for five seconds, and after that it closes
+the tile without asking, whatever runs in it.
 
 Super+Shift+Q never closes the console's tile, where the login prompt is
 shown, in any profile, whether or not a session is running. Nothing changes on

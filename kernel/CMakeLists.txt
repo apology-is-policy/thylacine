@@ -62,6 +62,9 @@ set(KERNEL_SRCS
     filelock.c
     handle.c
     account.c
+    pressure.c
+    retain.c
+    voucher.c
     fid_payer.c
     burrow.c
     pagemap.c
@@ -174,6 +177,7 @@ set(KERNEL_TEST_SRCS
     test/test_switch_cost.c
     test/test_fp.c
     test/test_sched.c
+    test/test_sched_slice.c
     test/test_note_wait.c
     test/test_rendez.c
     test/test_tsleep.c
@@ -183,6 +187,7 @@ set(KERNEL_TEST_SRCS
     test/test_proc_identity.c
     test/test_resource.c
     test/test_exec_namespace.c
+    test/test_exit_space.c
     test/test_namespace_layout.c
     test/test_territory.c
     test/test_territory_mount.c
@@ -281,6 +286,7 @@ set(KERNEL_TEST_SRCS
     test/test_poll.c
     test/test_srvconn.c
     test/test_pts.c
+    test/test_tty_read.c
     test/test_devsrv_conn.c
     test/test_srv_again.c
     test/test_srv_client.c
@@ -299,6 +305,10 @@ set(KERNEL_TEST_SRCS
     test/test_anon_merge.c
     test/test_mm0_holders.c
     test/test_account.c
+    test/test_account_own.c
+    test/test_pressure.c
+    test/test_retain.c
+    test/test_voucher.c
     test/test_fid_payer.c
     test/test_torpor.c
     test/test_loom.c
@@ -343,6 +353,18 @@ set(KERNEL_LD_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/kernel.ld)
 
 add_executable(thylacine.elf ${KERNEL_SRCS} ${HALLS_SYMTAB_GEN})
 
+# The kernel's window: the region mapped page by page that has to hold the image
+# (arch/arm64/mmu.c), 8 MiB. Its size is the step of the KASLR slide as well, so
+# a doubling costs one bit of the kernel's base. The suite with a sanitizer's
+# checks outgrows it: that kernel is for tests alone and gets 16 MiB. C and the
+# linker script are given the one number here.
+set(KERNEL_WINDOW_BITS 23)
+if(THYLACINE_SANITIZE AND KERNEL_TESTS)
+    set(KERNEL_WINDOW_BITS 24)
+endif()
+target_compile_definitions(thylacine.elf PRIVATE KERNEL_WINDOW_BITS=${KERNEL_WINDOW_BITS})
+target_link_options(thylacine.elf PRIVATE -Wl,--defsym=KERNEL_WINDOW_BITS=${KERNEL_WINDOW_BITS})
+
 # The in-kernel test suite is opt-in (ON by default). When ON, the test sources
 # join the link and KERNEL_TESTS is defined so kernel/main.c runs test_run_all()
 # + boot_stack_report() and sched.c compiles its test-only accessors. When OFF
@@ -350,11 +372,18 @@ add_executable(thylacine.elf ${KERNEL_SRCS} ${HALLS_SYMTAB_GEN})
 if(KERNEL_TESTS)
     target_sources(thylacine.elf PRIVATE ${KERNEL_TEST_SRCS})
     target_compile_definitions(thylacine.elf PRIVATE KERNEL_TESTS)
-    # The suite is half of the image, which has to end inside an 8 MiB window
-    # (arch/arm64/kernel.ld). Its helpers inlined at each use were 400 KiB of
+    # The suite is half of the image, which has to end inside the kernel's window
+    # (above). Its helpers inlined at each use were 400 KiB of
     # that; the kernel under test is compiled as it ships. Not -Os: that makes
     # calls to memcpy and memset, and the kernel has neither.
-    set_source_files_properties(${KERNEL_TEST_SRCS} PROPERTIES COMPILE_OPTIONS "-fno-inline-functions")
+    set(KERNEL_TEST_OPTIONS -fno-inline-functions)
+    # A sanitizer's checks make the suite larger again. There its loops are not
+    # unrolled and what it repeats is shared; every check stays, and the kernel
+    # under test and the default image are compiled as before.
+    if(THYLACINE_SANITIZE)
+        list(APPEND KERNEL_TEST_OPTIONS -fno-unroll-loops -moutline)
+    endif()
+    set_source_files_properties(${KERNEL_TEST_SRCS} PROPERTIES COMPILE_OPTIONS "${KERNEL_TEST_OPTIONS}")
     message(STATUS "Kernel: in-kernel test suite ENABLED (KERNEL_TESTS=ON)")
 else()
     message(STATUS "Kernel: production shape -- in-kernel test suite DISABLED (KERNEL_TESTS=OFF)")

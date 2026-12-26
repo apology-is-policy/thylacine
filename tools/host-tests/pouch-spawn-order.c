@@ -20,7 +20,7 @@
 #define POSIX_SPAWN_SETSIGMASK 8
 #define POSIX_SPAWN_USEVFORK 64
 #define POSIX_SPAWN_SETSID 128
-typedef struct { int __flags; pid_t __pgrp; unsigned long long __caps; int __root; unsigned __more; } posix_spawnattr_t;
+typedef struct { int __flags; pid_t __pgrp; } posix_spawnattr_t;
 typedef struct { void *__actions; } posix_spawn_file_actions_t;
 #include "fdop-test.h"
 #define hidden
@@ -44,12 +44,6 @@ static const char *search_path;
  * the program that was opened for execution, "" when none was. */
 #define LIVE_GROUP 500
 static int got_group; static char got_probe[64];
-/* The root tail: the caller's number, NO_ROOT for the flag that asks for none, UNASKED
- * without a tail. And the record's mask of capabilities. */
-#define NO_ROOT (-1)
-#define UNASKED (-2)
-#define DIRECTORY 700
-static int got_root; static unsigned long long got_caps;
 static int alloc_handle(int object) {
     for (int i = 0; i < 256; ++i) if (!handles[i]) {
         handles[i] = object; return i;
@@ -116,20 +110,9 @@ static long mock_syscall1(long number, long arg) {
         assert(!c.cwd_flags && c.cwd_len);
         snprintf(got_cwd, sizeof got_cwd, "%.*s", (int)c.cwd_len, (const char *)(uintptr_t)c.cwd_va);
     }
-    assert((sa->ext_flags & ~(1u | 1u << 4 | 1u << 5)) == 4u);
+    assert((sa->ext_flags & ~(1u | 1u << 5)) == 4u);
     struct pouch_spawn_ext_env e; memcpy(&e, tail, sizeof e); tail += sizeof e;
-    /* Another tail's words read as an address. */
-    if (e.env_len && e.env_va <= 1ull << 32) return -EFAULT;
     if (e.env_len && e.env_len < sizeof got_env) memcpy(got_env, (const char *)(uintptr_t)e.env_va, e.env_len);
-    got_caps = sa->cap_mask;
-    if (sa->ext_flags & 1u << 4) {
-        struct pouch_spawn_ext_root r; memcpy(&r, tail, sizeof r); tail += sizeof r;
-        if (r.root_flags & ~1u) return -1;
-        if (sa->ext_flags & 1u || (r.root_flags && r.root_fd)) return -EINVAL;
-        got_root = r.root_flags ? NO_ROOT : (int)r.root_fd;
-        if (!r.root_flags && (r.root_fd >= 256 || !handles[r.root_fd])) return -EBADF;
-        if (!r.root_flags && handles[r.root_fd] != DIRECTORY) return -ENOTDIR;
-    }
     if (sa->ext_flags & 1u << 5) {
         struct pouch_spawn_ext_job j; memcpy(&j, tail, sizeof j); got_group = (int)j.pgid;
         if (j.job_flags || j.tty_fd || j.job_reserved) return -1;
@@ -159,8 +142,6 @@ static long mock_syscall1(long number, long arg) {
 #include "spawnp-under-test.c"
 #undef posix_spawnp
 #undef posix_spawn
-#include "setroot-under-test.c"
-#include "setcaps-under-test.c"
 #undef stat
 #undef access
 #undef getenv
@@ -190,7 +171,6 @@ static void reset(void) {
     got_name[0] = got_cwd[0] = got_open[0] = found[0] = 0; search_path = NULL;
     memset(got_env, 0, sizeof got_env);
     got_group = -1; got_probe[0] = 0;
-    got_root = UNASKED; got_caps = 0; handles[9] = DIRECTORY;
 }
 static void check(const char *name, int want, int stdout_object, int want_opens) {
     int before[256], before_flags[256]; memcpy(before, handles, sizeof before);
@@ -228,7 +208,7 @@ static void check_attr(const char *name, int search, const char *prog, int flags
                        int want, int sent, int group, const char *cwd, const char *probe) {
     int before[256]; memcpy(before, handles, sizeof before);
     posix_spawn_file_actions_t fa = { .__actions = head };
-    posix_spawnattr_t attr = { .__flags = flags, .__pgrp = pgrp };
+    posix_spawnattr_t attr = { flags, pgrp };
     pid_t pid = -123;
     char *argv[] = { "child", NULL }, *envp[] = { "K=v", NULL };
     int r = (search ? pouch_spawnp_under_test : pouch_spawn_under_test)(&pid, prog, &fa, &attr, argv, envp);
@@ -237,25 +217,6 @@ static void check_attr(const char *name, int search, const char *prog, int flags
     if (sent) ok &= got_group == group && !strcmp(got_cwd, cwd) && !strcmp(got_env, "K=v");
     printf("%s %s: result=%d spawn=%d group=%d cwd='%s' env='%s' probe='%s'\n", ok ? "PASS" : "FAIL",
            name, r, calls, got_group, got_cwd, got_env, got_probe);
-    fails += !ok;
-}
-/* `root` and `caps`: what is asked of the setters, UNASKED and NULL for nothing. */
-static void check_root(const char *name, int search, const char *prog, int flags, int root,
-                       const unsigned long long *caps, int want, int sent, int group) {
-    int before[256]; memcpy(before, handles, sizeof before);
-    posix_spawn_file_actions_t fa = { .__actions = head };
-    posix_spawnattr_t attr = { .__flags = flags, .__pgrp = group > 0 ? group : 0 };
-    int set = root == UNASKED ? 0 : posix_spawnattr_setroot_np(&attr, root);
-    if (caps) set |= posix_spawnattr_setcaps_np(&attr, *caps);
-    pid_t pid = -123;
-    char *argv[] = { "child", NULL }, *envp[] = { "K=v", NULL };
-    int r = (search ? pouch_spawnp_under_test : pouch_spawn_under_test)(&pid, prog, &fa, &attr, argv, envp);
-    int ok = !set && attr.__flags == flags && r == want && calls == sent && pid == (want ? -123 : 42) &&
-        !memcmp(before, handles, sizeof before) && (sent || !opens);
-    if (sent) ok &= got_root == root && got_group == group && got_caps == (caps ? *caps : ~0ULL) &&
-        !strcmp(got_env, "K=v");
-    printf("%s %s: result=%d spawn=%d opens=%d root=%d group=%d caps=%llx\n", ok ? "PASS" : "FAIL",
-           name, r, calls, opens, got_root, got_group, got_caps);
     fails += !ok;
 }
 int main(void) {
@@ -399,36 +360,6 @@ int main(void) {
     reset(); path_action(FDOP_OPEN, 1, "f");
     check_attr("new-session-refused-before-an-open", 0, "/child", POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP, 0, ENOSYS, 0, -1, "", "");
     if (opens) { printf("FAIL new-session-refused-before-an-open: %d opens\n", opens); ++fails; }
-    const unsigned long long none = 0, some = 0x8001;
-    reset(); check_root("neither-root-nor-caps", 0, "/child", 0, UNASKED, NULL, 0, 1, -1);
-    reset(); check_root("no-root", 0, "/child", 0, NO_ROOT, NULL, 0, 1, -1);
-    reset(); check_root("no-root-and-no-caps", 0, "/child", 0, NO_ROOT, &none, 0, 1, -1);
-    reset(); check_root("some-caps", 0, "/child", 0, UNASKED, &some, 0, 1, -1);
-    reset(); check_root("a-directory-as-root", 0, "/child", 0, 9, NULL, 0, 1, -1);
-    reset(); handles[0] = DIRECTORY; check_root("number-0-is-a-root-too", 0, "/child", 0, 0, NULL, 0, 1, -1);
-    reset(); check_root("root-and-group", 0, "/child", POSIX_SPAWN_SETPGROUP, 9, &some, 0, 1, LIVE_GROUP);
-    reset(); check_root("no-root-and-group", 0, "/child", POSIX_SPAWN_SETPGROUP, NO_ROOT, NULL, 0, 1, 0);
-    reset(); search_path = "/bin"; strcpy(found, "/bin/prog");
-    check_root("root-of-a-searched-program", 1, "prog", 0, 9, NULL, 0, 1, -1);
-    reset(); path_action(FDOP_OPEN, 1, "f");
-    check_root("an-open-beside-no-root", 0, "/child", 0, NO_ROOT, NULL, 0, 1, -1);
-    reset(); add(FDOP_DUP2, 3, 8); for (int n = 4; n < 9; n++) add(FDOP_DUP2, n, 8); add(FDOP_DUP2, 9, 8);
-    check_root("the-callers-number-not-the-childs", 0, "/child", 0, 9, NULL, 0, 1, -1);
-    reset(); path_action(FDOP_OPEN, 1, "f"); path_action(FDOP_CHDIR, -1, "/a");
-    check_root("a-directory-beside-a-root", 0, "/child", 0, 9, NULL, EINVAL, 0, -1);
-    reset(); path_action(FDOP_CHDIR, -1, "/a"); path_action(FDOP_OPEN, 1, "f");
-    check_root("a-directory-beside-no-root", 0, "/child", 0, NO_ROOT, NULL, EINVAL, 0, -1);
-    /* 3 is the first free number, the one the open's temporary would get. */
-    reset(); path_action(FDOP_OPEN, 1, "f");
-    check_root("a-root-that-is-not-there", 0, "/child", 0, 3, NULL, EBADF, 0, -1);
-    reset(); query_error = 1; check_root("a-kernel-without-the-query", 0, "/child", 0, 9, NULL, ENOSYS, 0, -1);
-    reset(); check_root("a-root-that-is-no-directory", 0, "/child", 0, 8, NULL, ENOTDIR, 1, -1);
-    {
-        posix_spawnattr_t attr = { 0 };
-        int r = posix_spawnattr_setroot_np(&attr, -2);
-        int ok = r == EBADF && !attr.__more && !attr.__root;
-        printf("%s no-number-of-a-root: result=%d\n", ok ? "PASS" : "FAIL", r); fails += !ok;
-    }
     if (points) { printf("FAIL no-cancellation-point: %d\n", points); ++fails; }
     reset(); printf("failures=%d\n", fails); return !!fails;
 }

@@ -104,6 +104,7 @@ it was not found:
 | `env: cannot unset 'NAME': reason` | `-i` could not remove a variable. |
 | `env: cannot read path: reason` | `env` could not list its environment: `/env` for `-i`, or its `/proc/<pid>/environ` when printing. |
 | `env: 'COMMAND': reason` | The command could not be run. A missing command exits with status 127; any other cause, such as a file that is not a program, exits with 126. |
+| `env: write error` | The list of variables could not be written, for example because the device is full. The exit status is 125. |
 
 ```sh
 unset NAME...

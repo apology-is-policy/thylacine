@@ -1,7 +1,9 @@
-/* Pouch's pthread_cancel.c and block.c over a kernel of the test's own. The thread under test makes
- * its calls; the cancellation (its flag, then its note) and one ordinary signal reach it at every
- * step there is: before each access to the thread's cancel fields, in the gap before the svc, in
- * the call, behind it. test-pouch-cancel.py puts step() in front of those accesses. */
+/* Pouch's pthread_cancel.c, block.c and the way out in pthread_create.c over a kernel of the test's
+ * own. The thread under test makes its calls; the cancellation (its flag, then its note) and one
+ * ordinary signal reach it at every step there is: before each access to the thread's cancel fields,
+ * in the gap before the svc, in the call, behind it, in a sleep of its cleanup handler. The sender
+ * looks under the thread's lock and posts one step later, or six. test-pouch-cancel.py puts step() in front of
+ * those accesses. */
 #include <errno.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -23,7 +25,9 @@ typedef struct { unsigned long __bits[16]; } sigset_t;
 typedef struct thread {
  int tid, killlock[1];
  volatile int cancel;
- volatile unsigned char canceldisable, cancelasync, cancelpoint;
+ volatile unsigned char canceldisable, cancelasync, cancelpoint, cancelover;
+ void *result;
+ struct __ptcb { void (*__f)(void *); void *__x; struct __ptcb *__next; } *cancelbuf;
 } *pthread_t;
 static struct thread self_, other;
 #define __pthread_self() (&self_)
@@ -31,12 +35,18 @@ static struct thread self_, other;
 
 /* ---- the kernel ---- */
 enum { SYS_close = 11, SYS_notify = 45, SYS_note_mask = 48, SYS_thyla_getpid = 72, SYS_postnote_tid = 138, SYS_note_dispose = 139,
-       WAIT = 1000, DATA, PLAIN };                 /* the program's calls: waits, has something at once, cannot wait */
+       WAIT = 1000, DATA, PLAIN, SLEEP };          /* the program's calls: waits, has something at once, cannot wait, is restarted by no row */
 enum { NEXT = 1, NOW = 2, SAVED = 4 };             /* Thread.note_break */
 static int brk, in_handler, note, sig, sig_calls;  /* note, sig: pending */
+static int sender, taken;                          /* 1: it wants the lock, 2: it has it and saw a thread that stays; notes taken */
+static int pace, left;                             /* steps from its look to its post */
+#ifndef REISSUED
+#define REISSUED 0                                 /* a kernel that issues a promised call again (it was one, for a day) */
+#endif
+static int twice;                                  /* the second cancellation comes in the place of the signal */
 static uint64_t mask;
 static int steps, at_flag, at_note, at_sig;        /* when each comes, in steps */
-static int leaks, ended, refuse;
+static int leaks, ended, refuse, cleaned;
 static long calls, store_seen;
 static struct { long n, a, b, c, d; uint64_t mask; int locked; } log_[64];
 static jmp_buf out;
@@ -46,15 +56,19 @@ unsigned long __pouch_threadint(void);
 long __syscall_cp_c(syscall_arg_t, syscall_arg_t, syscall_arg_t, syscall_arg_t, syscall_arg_t, syscall_arg_t, syscall_arg_t);
 static long prog(long n) { return __syscall_cp_c(n, 0, 0, 0, 0, 0, 0); }
 static int told_handler;                           /* a masked cancellation was told to the handler's call */
-static void program_handler(void) { if (sig_calls && prog(DATA) == -ECANCELED) told_handler = 1; }
+static void program_handler(void) {
+ if (self_.killlock[0]) leaks += 1000;              /* pthread_kill of the thread itself would wait for ever here */
+ if (sig_calls && prog(DATA) == -ECANCELED) told_handler = 1;
+}
 
+static int due(void) { return (note && !(mask & POUCH_NOTE_BIT_THREADINT)) || (sig && (mask & POUCH_NOTE_MASK_SUPPORTED) != POUCH_NOTE_MASK_SUPPORTED); }
 /* The way back to user code: one note at a time, none inside a handler. */
 static void deliver(void) {
- while (!in_handler && ((note && !(mask & POUCH_NOTE_BIT_THREADINT)) || sig)) {
+ while (!in_handler && due()) {
   in_handler = 1;
   if (brk & NEXT) brk = (brk & ~NEXT) | SAVED;
   if (note && !(mask & POUCH_NOTE_BIT_THREADINT)) {
-   note = 0;
+   note = 0; taken++;
    unsigned long how = __pouch_threadint();
    brk = brk & SAVED ? NEXT : 0;
    if (how == POUCH_SYS_NOTED_NINTR) brk = NEXT;
@@ -68,12 +82,14 @@ static void deliver(void) {
 }
 static void events(void) {
  if (steps == at_flag) self_.cancel = 1;
- if (steps == at_note) note = 1;
- if (steps == at_sig) sig = 1;
+ if (sender == 2 && !--left) { note = 1; sender = 0; }
+ if (steps == at_note || (twice && steps == at_sig && !sender)) sender = 1;
+ if (sender == 1 && !self_.killlock[0]) { sender = self_.cancelover ? 0 : 2; left = pace; }
+ if (!twice && steps == at_sig) sig = 1;
  steps++;
 }
 static void step(void) { events(); deliver(); }
-static int more(void) { return steps <= at_flag || steps <= at_note || steps <= at_sig; }
+static int more(void) { return sender || steps <= at_flag || steps <= at_note || steps <= at_sig; }
 
 static long kernel(long n, long a, long b, long c, long d) {
  if (calls < 64) { log_[calls].n = n; log_[calls].a = a; log_[calls].b = b; log_[calls].c = c; log_[calls].d = d; log_[calls].mask = mask; log_[calls].locked = other.killlock[0]; }
@@ -86,15 +102,27 @@ again:
  case SYS_notify: case SYS_note_dispose: case SYS_postnote_tid: return n == refuse ? -ENOMEM : 0;
  case PLAIN: if (brk & NOW) leaks++; step(); return 0;     /* a call that is no cancellation point: a server's answer may wait */
  case DATA: step(); return 5;
+ case SLEEP: {                                     /* in a cleanup handler: a signal of the program's may end it, the cancellation may not */
+  int had = taken;
+  if (brk & NOW) leaks++;
+  for (int i = 0; i < 3; i++) { step(); if (taken != had) { leaks++; return -EINTR; } }
+  return 0;
+ }
  case WAIT:
   for (;;) {
-   if (brk & NOW) return -EINTR;
+   if (brk & NOW) {                                /* the call's tail may enter a handler; it is not issued again for that */
+    events();
+    int again = REISSUED && due() && !in_handler;
+    deliver();
+    if (again) goto again;
+    return -EINTR;
+   }
    if (!more() && !(in_handler ? 0 : note || sig)) {
     if (self_.canceldisable == PTHREAD_CANCEL_DISABLE || at_note < 0) return 9;   /* nobody ends the thread: the data comes */
     longjmp(out, HUNG);
    }
    events();
-   if (!in_handler && ((note && !(mask & POUCH_NOTE_BIT_THREADINT)) || sig)) { deliver(); goto again; }  /* both rows restart */
+   if (!in_handler && due()) { deliver(); goto again; }  /* both rows restart */
   }
  }
  return -ENOSYS;
@@ -109,21 +137,23 @@ again:
 #define sc6(n,a,b,c,d,e,f) ((void)(e),(void)(f),sc4(n,a,b,c,d))
 
 /* ---- what the two files take from the rest of the library ---- */
-static _Noreturn void pthread_exit(void *r) {
- ended++;
- if (r != PTHREAD_CANCELED) leaks += 100;
- self_.canceldisable = PTHREAD_CANCEL_DISABLE; self_.cancelasync = 0;
- /* The program's cleanup handlers: their calls do not end early. */
- for (int i = 0; i < 3; i++) (void)kernel(PLAIN, 0, 0, 0, 0);
- longjmp(out, EXITED);
-}
-static void LOCK(int *l) { l[0]++; }
-static void UNLOCK(int *l) { l[0]--; }
+static void LOCK(int *l) { step(); while (l == self_.killlock && sender == 2) step(); l[0]++; step(); }
+static void UNLOCK(int *l) { step(); l[0]--; step(); }
 hidden void __pouch_note_handler(const char *n, unsigned a, unsigned long f) { (void)n; (void)a; (void)f; }
 /* The program's notes stand for themselves in a set. */
 static void __pouch_note_to_sigset(uint64_t m, sigset_t *s) { memset(s, 0, sizeof *s); s->__bits[0] = m & POUCH_NOTE_MASK_SUPPORTED; }
 static uint64_t __pouch_sigset_to_note(const sigset_t *s) { return s->__bits[0] & POUCH_NOTE_MASK_SUPPORTED; }
 #include "block-under-test.c"
+#include "over-under-test.c"
+/* The program's cleanup handler: its calls do not end early. */
+static void cleans_up(void *arg) { cleaned += arg == &self_; (void)kernel(PLAIN, 0, 0, 0, 0); (void)kernel(SLEEP, 0, 0, 0, 0); (void)kernel(SLEEP, 0, 0, 0, 0); }
+static _Noreturn void pthread_exit(void *result) {
+ pthread_t self = &self_;
+ ended++;
+ if (result != PTHREAD_CANCELED) leaks += 100;
+#include "exit-under-test.c"
+ longjmp(out, EXITED);
+}
 long __cancel(void);
 static long __syscall_cp_asm(volatile void *flag, syscall_arg_t n, syscall_arg_t u, syscall_arg_t v, syscall_arg_t w, syscall_arg_t x, syscall_arg_t y, syscall_arg_t z) {
  (void)y; (void)z;
@@ -138,15 +168,18 @@ static long __syscall_cp_asm(volatile void *flag, syscall_arg_t n, syscall_arg_t
 static int failures, runs;
 #define CASE(name, expr) do { int ok = (expr); printf("%s %s\n", ok ? "PASS" : "FAIL", name); failures += !ok; } while (0)
 static long got;
+static struct __ptcb frame = { cleans_up, &self_, 0 };
 static void fresh(int state, int async) {
  memset(&self_, 0, sizeof self_); memset(&other, 0, sizeof other); self_.tid = 1; other.tid = 2;
- self_.canceldisable = (unsigned char)state; self_.cancelasync = (unsigned char)async;
- brk = in_handler = note = sig = leaks = ended = refuse = told_handler = 0; mask = 0; steps = 0; calls = 0; store_seen = -1; got = 0;
+ self_.canceldisable = (unsigned char)state; self_.cancelasync = (unsigned char)async; self_.cancelbuf = &frame;
+ brk = in_handler = note = sig = leaks = ended = refuse = told_handler = sender = taken = cleaned = 0; mask = 0; steps = 0; calls = 0; store_seen = -1; got = 0;
 }
 typedef void body(void);
 /* waits; reads what is there, makes a call of another kind, waits; the same behind a testcancel */
 static void waits(void) { got = prog(WAIT); }
 static void reads(void) { for (int i = 0; i < 3; i++) { got = prog(DATA); step(); (void)kernel(PLAIN, 0, 0, 0, 0); step(); } got = prog(WAIT); }
+/* told of the first one, open again, and cancelled once more at any step */
+static void opens(void) { got = prog(WAIT); self_.canceldisable = PTHREAD_CANCEL_ENABLE; for (int i = 0; i < 6; i++) { step(); (void)kernel(PLAIN, 0, 0, 0, 0); } got = prog(WAIT); }
 static void runs_on(void) { for (int i = 0; i < 40; i++) step(); }
 static void looks(void) { __testcancel(); step(); (void)kernel(PLAIN, 0, 0, 0, 0); got = prog(WAIT); }
 static int go(int state, int async, body *b, int f, int n, int s) {
@@ -156,17 +189,19 @@ static int go(int state, int async, body *b, int f, int n, int s) {
  return how;
 }
 #define STEPS 34
-/* Every order of the three: `want` is how it has to end, whatever the order. */
+/* Every order of the three: `want` is how it has to end, whatever the order. A handler that comes at the
+ * first step of the way out may be cancelled itself: the thread leaves from there, and cleans up once. */
 static int all(int state, int async, body *b, int want, int with_calls) {
  int bad = 0;
  sig_calls = with_calls;
- for (int f = 0; f < STEPS; f++) for (int n = f; n < STEPS; n++) for (int s = -1; s < STEPS; s++) {
+ for (pace = 1; pace <= 6; pace += 5) for (int f = 0; f < STEPS; f++) for (int n = f; n < STEPS; n++) for (int s = -1; s < STEPS; s++) {
   int how = go(state, async, b, f, n, s);
-  if (how != want || leaks || (want == EXITED && ended != 1) || (want == RAN && ended)
+  if (how != want || leaks || (want == EXITED && (!ended || cleaned != 1 || self_.killlock[0] || mask)) || (want == RAN && ended)
       || (want == RAN && state == PTHREAD_CANCEL_DISABLE && b == waits && got != 9)
-      || (want == RAN && state == PTHREAD_CANCEL_MASKED && (self_.canceldisable != PTHREAD_CANCEL_DISABLE
+      || (want == RAN && state == PTHREAD_CANCEL_MASKED && b == reads && got != 9 && got != -ECANCELED && got != -EINTR)
+      || (want == RAN && state == PTHREAD_CANCEL_MASKED && b == waits && (self_.canceldisable != PTHREAD_CANCEL_DISABLE
           || (told_handler ? got != 9 && got != -EINTR && got != -ECANCELED : got != -ECANCELED)))) {
-   if (!bad) printf("  flag %d note %d signal %d: ended %d leaks %d got %ld\n", f, n, s, how, leaks, got);
+   if (!bad) printf("  flag %d note %d signal %d: ended %d (%d, cleaned %d) leaks %d got %ld lock %d mask %#lx\n", f, n, s, how, ended, cleaned, leaks, got, self_.killlock[0], (unsigned long)mask);
    bad++;
   }
  }
@@ -184,6 +219,8 @@ int main(void) {
   && all(PTHREAD_CANCEL_DISABLE, 1, runs_on, RAN, 1) && all(PTHREAD_CANCEL_DISABLE, 1, waits, RAN, 0));
  /* Told once, as musl has it: a handler's call that comes first is the one that is told. */
  CASE("masked-is-told", all(PTHREAD_CANCEL_MASKED, 0, waits, RAN, 0) && all(PTHREAD_CANCEL_MASKED, 0, waits, RAN, 1));
+ CASE("masked-goes-on-whole", all(PTHREAD_CANCEL_MASKED, 0, reads, RAN, 0) && all(PTHREAD_CANCEL_MASKED, 0, reads, RAN, 1));
+ twice = 1; CASE("a-second-cancellation-cuts-no-other-call", all(PTHREAD_CANCEL_MASKED, 0, opens, EXITED, 0)); twice = 0;
  CASE("a-running-thread-ends-at-once", all(PTHREAD_CANCEL_ENABLE, 1, runs_on, EXITED, 0));
  CASE("an-asynchronous-wait-ends", all(PTHREAD_CANCEL_ENABLE, 1, waits, EXITED, 1));
  { int bad = 0; sig_calls = 1;                     /* nobody cancels: the signal alone changes no result */
@@ -205,6 +242,8 @@ int main(void) {
  CASE("sent-under-the-lock-with-every-note-held", log_[post].locked == 1 && !other.killlock[0] && log_[post].mask == (POUCH_NOTE_MASK_SUPPORTED | POUCH_NOTE_BIT_THREADINT) && mask == 0x3);
  fresh(PTHREAD_CANCEL_ENABLE, 0); other.tid = 0;
  CASE("a-thread-that-is-gone", !pthread_cancel(&other) && !sent(SYS_postnote_tid) && !sent(SYS_note_dispose) && !other.killlock[0]);
+ fresh(PTHREAD_CANCEL_ENABLE, 0); other.cancelover = 1;
+ CASE("a-thread-on-its-way-out", !pthread_cancel(&other) && other.cancel == 1 && !sent(SYS_postnote_tid) && !other.killlock[0] && !mask);
  fresh(PTHREAD_CANCEL_ENABLE, 0); refuse = SYS_postnote_tid;
  CASE("the-post-is-refused", pthread_cancel(&other) == ENOMEM && !other.killlock[0] && !mask);
  fresh(PTHREAD_CANCEL_ENABLE, 0);

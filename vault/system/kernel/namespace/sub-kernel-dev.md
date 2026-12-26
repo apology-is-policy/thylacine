@@ -55,9 +55,11 @@ granted through `c`. `close(c)` runs at the last reference, which can fall on an
 thread, and must not wait. `fd_close` and `lock_held` are NULL-permitted (B-3h
 audit round 3, 2026-11-02; ARCH 7.9.1).
 
-`held_pages(c)` is what a Proc pays for while a slot names `c` (I-32,
-[[sub-kernel-handle]]): fixed for `c`'s life, but that a file with none may be given some once
-(`handle_held_give`); asked under the table lock, so it takes no lock. NULL counts nothing. `dev_register` refuses it without `fd_close`, which must free
+`held(c)` is what a Proc pays for while a slot or an offer of its own names `c` (I-32,
+[[sub-kernel-handle]]): how many pages, and where the claims on them are recorded
+([[sub-kernel-retention]]), so that the count and the claims are asked in one place. It is fixed
+while `c` is open, but that a file with none may be given some once (`handle_held_give`). It is asked
+under the table lock, so it takes no lock. NULL counts nothing. `dev_register` refuses it without `fd_close`, which must free
 those pages: whatever refers to `c` after its last descriptor is counted nowhere. The
 hypha and the waterhole have it.
 
@@ -65,7 +67,7 @@ hypha and the waterhole have it.
 ([[sub-kernel-mycelium]]), and it says what kind of file a claimer gets and how large. 0 is a file
 that is not ready to be. `offers(c, &side)` says that `c` is an end at which offers can wait, and
 where. Both are asked under the table lock and take no lock. `dev_register` refuses either
-without `held_pages`: the first because the maker pays by it, the second because a table knows
+without `held`: the first because the maker pays by it, the second because a table knows
 its last handle to a file only when it counts it. The two Devs that have `offer_kind` are the
 hypha and the waterhole, and `mycelium.opt_in` fails for a third.
 
@@ -152,13 +154,13 @@ bestiary, a `.wstat_native` slot on a Dev that does not set
 are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
-**Sixteen of the 47 slots are mandatory; thirty-one are NULL-permitted.**
+**Sixteen of the 49 slots are mandatory; thirty-three are NULL-permitted.**
 The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
-the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held_pages`,
-`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored`, `handover` and `unheld` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held`,
+`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored`, `lends`, `handover` and `unheld` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL
@@ -343,7 +345,9 @@ bytes the first mapper's Spoor read. So a Dev whose files keep state per
 open or render per reader stays out: devenv's variables have no version and
 their Spoor holds an environment, a `/ctl/procs` open file holds a snapshot
 page rendered for its reader, a pipe end holds its ring, a `/srv` endpoint
-its connection (audit round 30 F1). Sharing is a second question, the
+its connection (audit round 30 F1). The slot speaks for a Dev, and dev9p's files are not
+all alike: one whose qid carries `QTPOLL` is refused beside it, with the same errno
+([[sub-kernel-syscall-dispatch]], `spoor_backs_mapping`). Sharing is a second question, the
 per-file slot `content_versioned` (vote 114, round 31 F1): dev9p, which
 reaches every userspace server, answers per session from the Larder's L1e
 latch; devramfs answers yes; a NULL slot means no, and the file maps

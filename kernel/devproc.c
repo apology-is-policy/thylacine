@@ -351,10 +351,10 @@ static size_t format_status(const struct Proc *caller, struct Proc *p, char *buf
         n = fmt_sdec(buf, cap, off, (int)kids);    if (!n && kids != 0) return 0; off += n;
         n = fmt_str(buf, cap, off, "\n");          if (!n) return 0; off += n;
         // CL-5: the peak holder count (Linux VmHWM). Monotonic, so a read taken
-        // any time after the peak reports it -- and a read of a ZOMBIE (which
-        // can no longer charge) reports the FINAL peak with no sampling race.
+        // any time after the peak reports it -- and a read of a ZOMBIE, whose
+        // memory is gone, reports what its space came to, with no sampling race.
         // That is how a short-lived compiler's true footprint is measured.
-        u32 peak  = p->as ? __atomic_load_n(&p->as->page_peak, __ATOMIC_ACQUIRE) : 0u;
+        u32 peak  = p->as ? __atomic_load_n(&p->as->page_peak, __ATOMIC_ACQUIRE) : p->left_peak;
         n = fmt_str(buf, cap, off, "peak:    ");   if (!n) return 0; off += n;
         n = fmt_sdec(buf, cap, off, (int)peak);    if (!n && peak != 0) return 0; off += n;
         n = fmt_str(buf, cap, off, "\n");          if (!n) return 0; off += n;
@@ -1523,9 +1523,10 @@ static int devproc_read_cb(struct Proc *p, void *arg) {
         }
         // A pin, not the space's lock: that is taken for the render, after the
         // table lock drops, so a long holder of it (a fork's clone) never stalls
-        // this walk with interrupts off. A Proc in the table owns its space (an
-        // exec swaps it under this lock; the reap unlinks before proc_free drops
-        // it), so the pin is taken from a live owner.
+        // this walk with interrupts off. What a Proc in the table names it
+        // owns (an exec swaps it under this lock and an exit clears it), so the
+        // pin is taken from a live owner. None: the Proc is dying, and its file
+        // reads empty.
         r->as        = p->as;
         r->show_code = devproc_maps_code_visible_locked(r->caller, p);
         if (r->as) addrspace_pin(r->as);
@@ -2020,8 +2021,9 @@ bool devproc_sched_authorized(const struct Proc *caller, const struct Proc *targ
 //   - identity axis: the OWNER (same principal_id, never two none Procs:
 //     devproc_same_owner) may debug its own target, but
 //     ONLY while its own caps COVER the target's (the capability-cover rule,
-//     DEBUG-FS-DESIGN §3.1) — debug is total control, so same-principal is
-//     necessary and NOT sufficient. This is where debug deliberately diverges
+//     DEBUG-FS-DESIGN §3.1) and the target is charged to its memory account or
+//     below it (the account rule, §3.5) — debug is total control, so same-principal
+//     is necessary and NOT sufficient. This is where debug deliberately diverges
 //     from the I-26 kill gate, whose owner axis is unconditional: killing a
 //     more-capable target destroys it, debugging one USES its authority;
 //   - capability axis: CAP_HOSTOWNER (the host owner / Plan 9 "eve" — user-voted
@@ -2087,6 +2089,11 @@ static bool devproc_debug_authorized_locked(const struct Proc *caller,
         // its bytes (the space's record; proc_image_join_locked).
         caps_t target_caps = __atomic_load_n(&target->caps, __ATOMIC_ACQUIRE);
         axis = ((target_caps | image.caps) & ~caller_caps) == 0;
+        // The account rule (DEBUG-FS-DESIGN 3.5): a program under a memory limit would
+        // otherwise have a peer outside it allocate. Asked of the target alone, since all
+        // who map an image have one account (rfork_internal). A Proc's account is set
+        // before it is published and held until it is freed.
+        axis = axis && account_within(target->account, caller->account);
     }
     if (!axis)
         axis = (caller_caps & (CAP_HOSTOWNER | CAP_DEBUG)) != 0;   // host owner OR debug-anyone
@@ -2293,7 +2300,10 @@ static int devproc_mem_walk_cb(struct Proc *target, void *arg) {
     // Interrupts are already masked (proc_for_each), so the plain try serves.
     // A busy space is pinned -- the target, a live owner, links it under this
     // lock -- and nothing is copied: the caller waits, then judges it all again.
+    // A dying target parks for its debugger too, in a wait of its last drops, and has
+    // left its space by then: there is nothing to read.
     struct AddrSpace *as = target->as;
+    if (!as) { m->result = -1; return 1; }
     if (!spin_trylock(&as->lock)) {
         addrspace_pin(as);
         m->busy = as;

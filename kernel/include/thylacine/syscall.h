@@ -545,8 +545,8 @@ enum {
     //
     // SYS_CAP_GRANT returns 0 on success (a synthetic "wrote frame" ack;
     // we don't echo the byte count the file-write op returns since this
-    // is a syscall, not a fd write). -1 on any gate fail / bad args / no
-    // living Proc with those stripes.
+    // is a syscall, not a fd write). -1 on any gate fail / bad args /
+    // table full.
     //
     // SYS_CAP_USE returns 0 on success; -1 on gate fail / no pending
     // grant / mismatched cap / writer stripes == 0.
@@ -615,9 +615,7 @@ enum {
     // subsequent SYS_CHROOT replaces it (spoor_clunk on the displaced
     // root) OR until Territory destruction (proc_free → territory_unref
     // → spoor_clunk on root_spoor). Idempotent: SYS_CHROOT to the same
-    // Spoor returns 0 without bumping refcount. A directory that is open for
-    // reading serves as well as one opened to walk from (O_PATH): the root is
-    // then the same directory, not opened.
+    // Spoor returns 0 without bumping refcount.
     //
     // A real swap also REMOVES mount entries: every entry whose mount point
     // lies in a device instance unreachable from the new root is dropped under
@@ -628,7 +626,6 @@ enum {
     // Returns 0 on success, -1 (flat; no errno) on:
     //   - spoor_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
     //   - spoor_fd is not a DIRECTORY (QTDIR)
-    //   - spoor_fd is open, and its server refuses a copy of it
     //   - the caller has no Territory (kernel invariant; structurally
     //     impossible for a userspace Proc, defense-in-depth)
     //
@@ -893,7 +890,7 @@ enum {
     //   TERMINATE  interrupt / kill / pipe / tty:quit / tty:hup
     //              -> exits(name); the Proc goes ZOMBIE (multi-thread: the
     //              whole Proc, via the group-terminate cascade). NEVER RETURNS.
-    //   STOP       tty:susp
+    //   STOP       tty:susp / tty:ttin
     //              -> the saved user context is restored exactly as NCONT
     //              restores it, then the kernel job-stops the Proc; execution
     //              resumes at the interrupted instruction when a tty:cont
@@ -902,12 +899,17 @@ enum {
     //              group is orphaned -- POSIX, because no one could resume it.
     //              An implementer cannot distinguish that from a stop-then-
     //              resume, and should not need to.
+    //              DOES NOT RETURN where the mask that is back lets in a queued
+    //              note whose default is TERMINATE, and no handler that holds it
+    //              comes first: the Proc dies of that note instead of stopping,
+    //              as it would at the return of any call. With a stop in force
+    //              already the Proc stays stopped, and that note is met after it.
     //   IGNORE     child_exit / tty:winch / tty:cont
     //              -> restore and return; byte-identical to NCONT, because
     //              doing nothing IS the default action. RETURNS.
     //
     // So NCONT never returns normally, and NDFLT returns for two of its three
-    // dispositions. In every returning case the exception_context has been
+    // dispositions, for STOP with the exception above. In every returning case the exception_context has been
     // rewritten from t->note_saved_*, so x0 carries the pre-handler value
     // rather than a status.
     //
@@ -1236,8 +1238,6 @@ enum {
     // Returns: 0 on success, -1 (flat; no errno) on:
     //   - new_root_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
     //   - new_root_fd is not a DIRECTORY (QTDIR)
-    //   - new_root_fd is open, and its server refuses a copy of it (an open
-    //     directory serves as SYS_CHROOT's does)
     //   - the caller has NO CURRENT ROOT (pivot exchanges a root; the initial
     //     root is SYS_CHROOT's to install)
     //   - caller has no Territory (kernel invariant -- structurally
@@ -1475,7 +1475,7 @@ enum {
     // handler already kind-branches to the clearance core); only the grant side
     // needs this bridge. Returns 0 on success, -1 on any gate/bounds failure
     // (writer lacks CAP_GRANT_CLEARANCE, cap_mask escapes CAP_GRANTABLE_CLEARANCE
-    // or is 0, no living Proc carries target_stripes, session_id == 0 or > u32).
+    // or is 0, target_stripes == 0, session_id == 0 or > u32, table full).
     //   x0 = cap_mask, x1 = target_stripes, x2 = valid_for_ns, x3 = session_id
     SYS_CAP_GRANT_CLEARANCE = 61,
 
@@ -1950,6 +1950,9 @@ enum {
     // acquisition are kernel syscalls keyed on the pts resolved from the
     // caller's own fd (round-1 F1/F2 -- never server-served ctl writes).
     // EPERM contours answer -T_E_ACCES (the errno.h -1-alias rule).
+    // A read of the controlling terminal from outside its foreground group posts
+    // tty:ttin to the reader's group (default: it stops, and the read goes on when it is
+    // continued in front) or answers -T_E_IO where nothing would stop it (section 4.2).
     // =========================================================================
 
     // SYS_TTY_SIGNAL(pts_id, class) -> posted count (>= 0) / -T_E_ACCES (not
@@ -1981,8 +1984,10 @@ enum {
     // SYS_TTY_SET_FG(fd, pgid) -> 0 / -T_E_ACCES / -T_E_INVAL / -T_E_NOENT
     //   (POSIX tcsetpgrp). The caller must be in the pts's controlling
     //   session, and pgid must name a group with an ALIVE member in that
-    //   session.
-    SYS_TTY_SET_FG = 96,   // arg: fd (x0), pgid (x1)
+    //   session. With a group in x1's high half (TTY_SET_FG_IF) it is seated
+    //   only while that one has the terminal, else -T_E_BUSY with nothing
+    //   changed (docs/PTY-DESIGN.md 4.3).
+    SYS_TTY_SET_FG = 96,   // arg: fd (x0), pgid | expected << 32 (x1)
 
     // SYS_TTY_GET_FG(fd) -> fg_pgid (0 = none seated) / -T_E_ACCES /
     //   -T_E_INVAL / -T_E_NOENT (POSIX tcgetpgrp). A MASTER-side fd reads
@@ -2776,21 +2781,34 @@ enum {
     SYS_NOTE_DISPOSE = 139,
 
     // SYS_ACCOUNT(handle, op, rec_va, rec_size), with thylacine/account.h's records
-    // (SHARED-MEMORY-ACCOUNTING.md sections 13 and 14, operator votes 47, 48 and 58).
-    // Serves ACCOUNT_QUERY, ACCOUNT_CHILD and ACCOUNT_SET_LIMITS, on a KOBJ_ACCOUNT handle
-    // or ACCOUNT_SELF, which must arrive sign-extended. Returns 0 or CHILD's new handle, or:
+    // (SHARED-MEMORY-ACCOUNTING.md sections 13, 14 and 17, operator votes 47, 48 and 58), on
+    // a KOBJ_ACCOUNT handle or ACCOUNT_SELF, which must arrive sign-extended. Returns 0,
+    // CHILD's new handle or ALLOCATE_FUNDED's KOBJ_DMA handle, or a -T_E_* below. CHILD
+    // also makes the caller NOTRACE for good, as SYS_SET_TRACEABLE(0) does, whether or not
+    // the handle then finds a slot: those born under the account must not reach its control.
     //   -T_E_INVAL      op names no operation; rec_size, version, size, flags or pad
-    //                   is wrong; incarnation is 0 on a handle (0 is ACCOUNT_SELF's)
-    //   -T_E_STALE      incarnation is another account's (operator vote 76)
-    //   -T_E_OPNOTSUPP  an operation with no code behind it yet
-    //   -T_E_BADF       a handle that is not a live KOBJ_ACCOUNT of the caller's
-    //   -T_E_ACCES      SET_LIMITS on ACCOUNT_SELF, or a limit above an ancestor's
-    //   -T_E_NOSPC      CHILD at the depth limit
-    //   -T_E_NOMEM      CHILD with no pool or memory
-    //   -T_E_MFILE      CHILD with no free handle slot
-    //   -T_E_FAULT      the record is not memory of the caller it may read, and write
-    //                   for QUERY and CHILD, in which case any part of it may have
-    //                   been written
+    //                   is wrong; incarnation is 0 on a handle (0 is ACCOUNT_SELF's);
+    //                   ALLOCATE_FUNDED on a handle; a voucher's class, size, kind or
+    //                   rights that no object can have
+    //   -T_E_STALE      incarnation is another account's (operator vote 76); a voucher's
+    //                   number that names none of this account's (VOUCHER_CLOSE), or none
+    //                   on this connection (ALLOCATE_FUNDED)
+    //   -T_E_BADF       a handle that is not a live KOBJ_ACCOUNT of the caller's; `conn`
+    //                   is not the caller's end of a /srv connection
+    //   -T_E_ACCES      SET_LIMITS on ACCOUNT_SELF, or a limit above an ancestor's;
+    //                   ALLOCATE_FUNDED without CAP_HW_CREATE, outside the allowance, or
+    //                   on a connection of a service that another Proc posted
+    //   -T_E_NOSPC      CHILD at the depth limit; VOUCHER_CREATE past 8 of the caller's or
+    //                   64 of the connection's
+    //   -T_E_NOMEM      no memory; VOUCHER_CREATE past a limit or the caller's page budget,
+    //                   or with the pool full; ALLOCATE_FUNDED with less left in the voucher
+    //   -T_E_PIPE       VOUCHER_CREATE on a connection that has ended
+    //   -T_E_AGAIN      VOUCHER_CREATE before there are random numbers
+    //   -T_E_MFILE      no free handle slot for CHILD or ALLOCATE_FUNDED
+    //   -T_E_FAULT      the record is not memory of the caller it may read, and write for
+    //                   QUERY, CHILD and VOUCHER_CREATE, in which case any part of it may
+    //                   have been written. A child or a voucher that could not be told is
+    //                   ended; the reason of an ALLOCATE_FUNDED refused may go untold
     //
     // Linux's 140 is setpriority, which has no row, so a Linux Proc takes ENOSYS before
     // the native switch (vivarium.c).
@@ -2823,10 +2841,11 @@ enum {
     //   and no handler has run for a note only the call's mask let in. A caught note that
     //   ends the wait runs its handler under the call's mask, and -T_E_INTR, with no
     //   restart under NOTE_DISP_RESTART, as poll's. A fatal note the call's mask lets in
-    //   ends the Proc under that mask. In a handler no note can end the call, only a ready
-    //   fd or its deadline. A Proc no table governs gets the mask and the wait, and no note
-    //   ends it but a fatal one. A self-managing Proc's EINTR says a note is on its fd.
-    //   x4 is read by this form alone.
+    //   ends the Proc under that mask. A queued stop that the call's mask lets in is applied
+    //   at the call's start, before any fd is looked at; the wait goes on after the cont.
+    //   In a handler no note can end the call, only a ready fd or its deadline. A Proc no
+    //   table governs gets the mask and the wait, and no note ends it but a fatal one. A
+    //   self-managing Proc's EINTR says a note is on its fd. x4 is read by this form alone.
     //
     // NOTE_WAIT_PENDING: x1, x2 and x3 = 0. POSIX sigpending: answers a take word naming
     //   what is queued for this thread and its mask holds. In a handler, every note is
@@ -3007,34 +3026,6 @@ enum {
     //
     // Linux's 146 is setuid, whose row never reaches the native switch (vivarium.c).
     SYS_VECTOR_IO = 146,
-
-    // SYS_SRV_PEER_CHILD(connection_handle, child_pid, out_va) -> 0: what SYS_SRV_PEER
-    // says of a connection's peer, of a living direct child of that peer
-    // (CORVUS-DESIGN.md 5.7 and 6.3; operator vote 238). corvus registers a grant for a
-    // process that was born without a root and cannot ask; its parent asked, and this
-    // is how corvus knows that the pid it was told is that parent's own child.
-    //
-    //   x0 = connection_handle  as for SYS_SRV_PEER, for the service's poster only
-    //   x1 = child_pid          the pid the peer knows its child by
-    //   x2 = out_va             a struct srv_peer_info: `stripes`, `caps`, `pid`,
-    //                           `flags` and the identity are the CHILD's, `console` says
-    //                           whether the child is console-attached now, `alive` is 1
-    //
-    // The caller holds CAP_GRANT_CLEARANCE. A peer shows itself to a service by
-    // connecting; its child did not, so what it holds is told only to the one that may
-    // make a grant out to it.
-    //
-    // The child is looked up in the peer's own list of children, in the same walk that
-    // finds the peer by its stripes. The answer is a moment's: a grant is made out to
-    // the stripes in it, which no other process ever carries.
-    //   -T_E_FAULT  out_va is no memory of the caller's; a range that cannot be the
-    //               caller's is refused before anything else is looked at
-    //   -T_E_ACCES  the caller does not hold CAP_GRANT_CLEARANCE
-    //   -T_E_BADF   not an accepted connection of a service the caller posted
-    //   -T_E_INVAL  child_pid is 0 or no pid can be that large
-    //   -T_E_SRCH   the peer is gone, or it has no living direct child of that pid
-    //               (nobody's, somebody else's and a dead one are one answer)
-    SYS_SRV_PEER_CHILD = 147,
 
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
@@ -3238,6 +3229,9 @@ _Static_assert(__builtin_offsetof(struct t_jit_region, exec_va) == 8,   "t_jit_r
 // it before returning, so the bound is on that per-call work: 1 MiB is 256
 // pages, far above any thunk and far below the budget.
 #define JIT_SEALED_MAX  (1u * 1024u * 1024u)
+
+// SYS_TTY_SET_FG's second word where the caller names the group it expects in front.
+#define TTY_SET_FG_IF(pgid, expected)  (((u64)(u32)(expected) << 32) | (u32)(pgid))
 
 // SYS_PTY_REGISTER ops.
 #define PTY_REG_MINT   0u
@@ -4085,6 +4079,7 @@ _Static_assert(__builtin_offsetof(struct t_kernel_regs, tpidr_el0) == 104, "t_ke
 #define NOTE_TAKE_TTY_CONT   (1ull << 18)
 #define NOTE_TAKE_TTY_QUIT   (1ull << 19)
 #define NOTE_TAKE_TTY_HUP    (1ull << 20)
+#define NOTE_TAKE_TTY_TTIN   (1ull << 21)
 
 // SYS_WSTAT valid-mask bits (A-2a; IDENTITY-DESIGN.md §9.5). Which of the
 // (mode, uid, gid, size, times) arguments the kernel applies. Chosen to
@@ -4849,7 +4844,6 @@ s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
                                  u32 pr);
 s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
                                  u64 length_raw, u32 pr, u64 offset);
-int sys_new_root_for_proc(struct Proc *p, u64 fd_raw, bool pivot);
 int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
                        struct Spoor *mountpoint, u32 flags);
 s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
@@ -4864,6 +4858,7 @@ s64 sys_open_finish_for_test(struct Proc *p, const char *kpath, u64 klen,
 s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1);
 s64 sys_pci_info_handler(u64 hraw, u64 info_va);
 s64 sys_pci_map_bar_handler(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw);
+s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw);
 s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]);
 s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags);
 s64 sys_offer_for_proc(struct Proc *p, hidx_t end, const struct t_offer_file *files,
@@ -4950,17 +4945,25 @@ int sys_spawn_with_perms_for_proc(struct Proc *p,
                                   const u32 *fds, u32 fd_count,
                                   caps_t cap_mask, u32 perm_flags);
 int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h);
+struct MemoryAccount;
+struct account_fund_rec;
+s64 sys_account_child_for_proc(struct Proc *p, struct MemoryAccount *a, struct MemoryAccount **out,
+                               u64 *created);
+s64 sys_voucher_create_for_proc(struct Proc *p, struct MemoryAccount *a, hidx_t conn, u32 cls,
+                                u64 bytes, u64 *id);
+s64 sys_voucher_close_for_proc(struct Proc *p, struct MemoryAccount *a, hidx_t conn, u64 id);
+s64 sys_allocate_funded_for_proc(struct Proc *p, struct account_fund_rec *r);
+struct Proc *fund_closed_at_once_for_test(struct Proc *p);
+u32 fund_shortage(u64 pages, u64 free);
 int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
                           struct srv_peer_info *out);
-s64 sys_srv_peer_child_for_proc(struct Proc *p, hidx_t conn_h, u64 child_pid,
-                                struct srv_peer_info *out);
-int srv_peer_info_store(u64 out_va, const struct srv_peer_info *info);
 s64 sys_srv_registry_new_for_proc(struct Proc *p, u64 source_fd,
     const struct srv_route *routes, u64 count, u64 flags);
 s64 sys_stat_for_proc(struct Proc *p, const char *path, u64 path_len,
                       u32 stalk_flags, struct t_stat *out_k);
 s64 sys_thread_spawn_for_test(u64 entry_va, u64 sp_va, u64 arg_va, u64 tls_va, u64 ptid_va);
 s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg);
+bool sys_tty_groups_word(u64 word, u32 *pgid, u32 *expected);
 s64 sys_tty_signal_for_proc(struct Proc *p, u64 pts_id, u64 sig_class);
 int sys_unmount_for_proc(struct Proc *p, struct Spoor *mountpoint);
 s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
@@ -4974,6 +4977,9 @@ s64 sys_write_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positio
 s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
                        u32 uid, u32 gid, u64 size,
                        const struct t_timespec *times);
+struct dev9p_priv;
+s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
+                     u64 share_id, u32 ring_entries, u64 hint_va);
 s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                       u64 in_ordinal);
 s64 viv_accept_for_test(struct Proc *p, u64 fd);
@@ -5025,6 +5031,7 @@ s64 sys_postnote_probe_for_test(struct Proc *caller, u64 pid_raw);
 s64 sys_pread_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off);
 s64 sys_pwrite_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off);
 s64 sys_readlink_handler(u64 path_va, u64 path_len_raw, u64 buf_va, u64 bufsiz);
+s64 sys_readlink_for_proc(struct Proc *p, const char *path, u64 path_len, u64 buf_va, u64 bufsiz);
 s64 sys_readlink_target_for_proc(struct Proc *p, const char *path, u64 path_len,
                                  char *tgt);
 s64 sys_umask_for_test(struct Proc *p, u64 mask);

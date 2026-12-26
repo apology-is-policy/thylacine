@@ -140,7 +140,7 @@ struct Proc *allowance_revoke_at_commit_for_test(struct Proc *p);
 // no free slot (HW_FAULT_PCI_TABLE), a transport that does not reset
 // (HW_FAULT_PCI_RESET). Each is keyed on one Proc and spent once, as the revoke
 // at the commit: the arm returns the Proc armed before, and arming NULL disarms.
-enum hw_fault { HW_FAULT_OOM, HW_FAULT_PCI_TABLE, HW_FAULT_PCI_RESET, HW_FAULT_COUNT };
+enum hw_fault { HW_FAULT_OOM, HW_FAULT_OOM_LATER, HW_FAULT_PCI_TABLE, HW_FAULT_PCI_RESET, HW_FAULT_COUNT };
 struct Proc *hw_create_fault_arm_for_test(enum hw_fault f, struct Proc *p);
 // The step's check: true, spending the arm, when the current Proc armed f.
 bool hw_create_fault_take_for_test(enum hw_fault f);

@@ -40,6 +40,18 @@ impl Conn {
             transaction: Transaction::default(), pending: None, pending_at: None, reply: Vec::new(), read_at: 0,
             parked: None, news: None, heard: news::Heard::default(), alive: true, msize: MSIZE }
     }
+    /// `advance` has something to do before the peer sends more: a reply for a read that
+    /// waited for it, a whole request behind the one just taken, or a connection to end.
+    pub fn ready(&self) -> bool {
+        if !self.alive { return true; }
+        if !self.outgoing.is_empty() { return false; }
+        (!self.reply.is_empty() && self.parked.is_some())
+            || (self.incoming.len() >= 7
+                && p9::peek_header(&self.incoming).map_or(true, |h| {
+                    let len = h.size as usize;
+                    len < 7 || len > self.msize || self.incoming.len() >= len
+                }))
+    }
     pub fn events(&self) -> i16 { if self.outgoing.is_empty() { T_POLLIN } else { T_POLLOUT } }
     pub fn alive(&self) -> bool { self.alive }
     /// How long the pending request has waited for admission.
@@ -113,8 +125,8 @@ impl Conn {
     /// continues even when a normal client continuously sends work.
     pub fn advance(&mut self, device: &Device) {
         if !self.alive || !self.outgoing.is_empty() { return; }
-        // Runs every pass of a 100 Hz loop for every connection: an idle one
-        // must cost nothing, so the reply buffer is sized only once needed.
+        // Runs every pass for every connection: an idle one must cost nothing,
+        // so the reply buffer is sized only once needed.
         let ready = !self.reply.is_empty() && self.parked.is_some();
         if !ready && self.incoming.len() < 7 { return; }
         let mut out = vec![0u8; MSIZE];

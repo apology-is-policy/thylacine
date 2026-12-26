@@ -6,10 +6,10 @@ title: "Dispatch — per-CPU run trees, the bands, and preemption"
 code: ["kernel/sched.c", "kernel/include/thylacine/sched.h"]
 audit: hard
 guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
-validated-by: [spec-scheduler, spec-sched-alpha, spec-thread-reap, gate-smp]
+validated-by: [spec-scheduler, spec-sched-slice, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -18,9 +18,9 @@ turn is over. The Plan 9 idiom (`sched()` = yield, `ready()` = make
 runnable) over per-CPU run trees sorted by a virtual deadline.
 
 The name "EEVDF" describes the intended design, not the as-built one.
-What is built is a monotonic yield counter: on yield a thread's `vd_t` is
-stamped past every currently-queued thread, so a band rotates FIFO. The
-weighted virtual-time math that would make [[inv-i17]] a *bound* rather
+What is built is a rotation by grant: a thread's `vd_t` is the time its
+slice was granted, a slice is charged for all the thread runs, and the
+oldest grant goes first. The weighted virtual-time math that would make [[inv-i17]] a *bound* rather
 than a *target* is not written — see Seams. What IS built, and is
 load-bearing, is the fixed-priority band structure and the preemption
 machinery around it.
@@ -69,8 +69,8 @@ machinery around it.
   both back as they were. The caller holds no lock. Callers: the last close of a dying Proc
   and the release of its namespace ([[sub-kernel-death]]), and a page fault's last drop of
   a Burrow ([[sub-kernel-fault]]). Tests: `long_loops.exit_close`, `.drop_by_a_fault`.
-- `sched_tick()` — called from every timer IRQ. Ages the slice and, at
-  expiry, requests preemption.
+- `sched_tick()` — called from every timer IRQ. Charges the running thread
+  and, with its slice over, requests preemption.
 - `preempt_check_irq()` — called from the IRQ-return and syscall-return
   tails. Consumes a pending request and calls `sched()`.
 - `sched_kick_thread(t)` — if `t` runs on another CPU, send that CPU
@@ -86,6 +86,8 @@ machinery around it.
 - `sched_activate_addrspace(t)` — install `t`'s CURRENT address space in
   the hardware **now**, rather than at the next switch. Exactly one caller
   is correct (execve); see Mechanism.
+- `sched_leave_addrspace(t)` — the exit's half: `t`, whose Proc has no space
+  any more, goes on with the kernel threads' translation, which maps nothing.
 
 ## Mechanism
 
@@ -122,22 +124,39 @@ hogs while Lictor, its server, was already INTERACTIVE through `pci_irq_wait`
 
 **The sort.** Each band is a doubly-linked list kept ascending by `vd_t`,
 so the head is the minimum. Ties insert *after* equal keys — FIFO within
-a tie. On yield, `prev->vd_t = cs->vd_counter++` puts it behind everything
-currently queued.
+a tie.
 
-Two places re-key a thread's `vd_t`, and both exist for the same reason —
-**each CPU's `vd_counter` is an independent clock**, so a key minted on
-one CPU is meaningless on another:
+**The key and the slice.** A key is the time (`timer_now_ns`) the thread's
+current slice was granted, and `grant_slice` is the one place that sets it;
+it refills `slice_remaining` in the same breath. `charge`, at every
+switch-out and at the tick, takes what the thread ran off the slice, by the
+same amount it adds to `run_ns`. So a slice is 6 ms of *running*, spread over
+however many sleeps, and refilling it always costs the place. A grant happens
 
-- `ready_on` **clamps down**: `if (t->vd_t > cs->vd_counter) t->vd_t = cs->vd_counter`.
-  A cross-CPU wake carrying a high key from a fast clock would otherwise
-  tail the thread behind every fresh yielder, starving it by the
-  inter-CPU counter gap (RW-2 2A-F1 — an [[inv-i17]] violation). The
-  clamp places it at "now": never penalized, never unfairly credited,
-  and the benign same-CPU "brief sleeper wakes near the front" case
-  survives because a lower key is left alone.
-- `try_steal` **rebases unconditionally** (`stolen->vd_t = cs->vd_counter++`),
-  putting a migrated thread at the back of its new CPU's rotation.
+- in `sched()`, for a prev that yields or is preempted, and for a lone one
+  that finds nobody else;
+- in `sched()`, for a prev that goes to sleep with its slice used up
+  (`sched_slice_spent`: under half a tick left);
+- in `ready_on`, for a thread that has never run. It joins behind the threads
+  that wait.
+
+Nothing else moves a key: not a wake, not a steal, since every CPU reads the
+same clock and a key sorts the same on all of them.
+
+This is what [[inv-i8]] rests on within a band. A waiting thread has ahead of
+it only threads granted a slice before its own, and the one that was running
+when it woke, each for no more than the rest of that slice, and every later
+grant sorts behind it. A thread that wakes with
+some of its slice left keeps its place, so one that wakes often and runs briefly
+does not wait behind every CPU-bound one; that credit is the remainder of one
+slice at most.
+
+Before S29-482 (2026-12-25) the key was a per-CPU count, moved only at a yield
+or a preemption, and the slice was refilled at every switch-in. A thread that
+slept before its slice ended was never charged: two that kept waking each other
+held a third off for as long as they went on, and so did a chain of new
+threads, whose key was 0. The per-CPU counts also needed a clamp and a rebase
+(RW-2 2A-F1), which went with them.
 
 **The yield/block split.** `sched()` picks *before* it requeues prev.
 That ordering is deliberate — it is what lets a blocking prev leave the
@@ -147,9 +166,11 @@ this CPU's own idle. #363 is the consequence; see Prosecution.
 
 **Preemption** is a three-step chain, all per-CPU:
 
-1. `sched_tick` (timer IRQ, 1 kHz) decrements `slice_remaining`; at `<= 0`
-   it sets this CPU's `need_resched` and *replenishes the slice* so the
-   flag is not re-set on every subsequent tick.
+1. `sched_tick` (timer IRQ, 1 kHz) charges the current thread; with its
+   slice over it sets this CPU's `need_resched`, and does so again at each
+   tick until a `sched()` grants the next slice. Over means under half a
+   tick left: a slice granted just after a tick is a little short of used up
+   at the sixth, and would otherwise run into a seventh.
 2. `preempt_check_irq` (IRQ-return and the EL0 syscall-return tail) reads
    the flag, and if it may preempt, clears it and calls `sched()`.
 3. `sched()` clears the flag again at entry, absorbing a stale set from a
@@ -276,6 +297,16 @@ CPU can still be walking the old root, which is precisely the precondition
 the outgoing address space's teardown needs. Removing it does not just
 risk a stale fetch — it removes the licence to free the old tables.
 
+**`sched_leave_addrspace` is the second place** (S29-526, ARCH 7.9). The last
+thread out of a dying Proc loads the kernel's own TTBR0 (ASID 0), records NULL for
+the CPU, and goes on to its last drops. Its caller cleared `Proc.as` in the same
+masked hold, and the function extincts when it did not, or when interrupts are on.
+With `as` NULL a switch composes nothing and restores what the last one saved, so a
+switch between the two stores would bring the thread back on the old space's ASID,
+which a rollover may have given to another space (I-31). `context.S` then treats the
+thread as a kernel thread: it saves and loads no V state for it, and it has no EL0
+to go back to.
+
 ### The per-CPU space record and `sched_sync_space` (B-2e2)
 
 `sched_install_asid_ttbr0` also records, in `g_cpu_space[cpu]`, the address
@@ -333,7 +364,6 @@ by `smp_cpu_idx_self()` (MPIDR.Aff0).
 | `lock` | this CPU's run-tree lock — [[lock-runq]] |
 | `run_tree[3]` | per-band head pointer, min-`vd_t` first |
 | `nr_queued[3]` | per-band queued count, written under `lock` by `insert_sorted` and `unlink`; read RELAXED and lock-free by the run counts |
-| `vd_counter` | this CPU's independent virtual clock; starts at 1 |
 | `initialized` | one-shot; a second `sched_init` for the same CPU extincts |
 | `idle` | this CPU's idle Thread (cpu0's is overridden post-`sched_init`) |
 | `pending_release_lock` | the cross-thread lock handoff — [[sub-kernel-sched-smp]] |
@@ -467,8 +497,11 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
 - Insert is O(N) in the band (linear scan); remove and pick are O(1) and
   O(bands). Deliberate: thread counts are tens, and a red-black tree's
   advantage is invisible there.
-- Slice: `THREAD_DEFAULT_SLICE_TICKS = 6` at 1 kHz = 6 ms, matching
-  Linux EEVDF's default granularity.
+- Slice: `THREAD_SLICE_NS`, 6 ms of running, ended by a tick
+  (`SCHED_TICK_NS`, 1 ms).
+- One clock reading per switch, taken at the top of `sched()`: the charge, the
+  grant and the next thread's stamp all use it. `ready_on` reads the clock only
+  for a thread that has never run.
 - `sched_yield_hint`'s fast path exists because the Go runtime issues
   ~36.8M `osyield` calls per `go build`. Without it, every yield on an
   otherwise-empty queue dispatches the pinned idle and bounces straight
@@ -485,6 +518,16 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
 
 ## Prosecution
 
+- **A slice is refilled by a grant and by nothing else, and a grant always
+  moves the key to now.** Either half alone starves somebody: a refill
+  without the key lets a thread run on ahead of those that wait, and a key
+  that stays old for a new thread lets a chain of them do it. Every path that
+  touches `slice_remaining` or `vd_t` outside `grant_slice` and `charge` is a
+  finding. Tests: `sched_slice.*`, `scheduler.ready_on_keeps_a_granted_key`;
+  model: [[spec-sched-slice]].
+- **Every interval is charged to somebody.** `charge` runs before the pick, the
+  next thread is stamped with the same reading, and a tick moves the stamp with
+  the amount. A path that switches without it lets its thread run for nothing.
 - **The mask-before-read rule holds at every per-CPU read.** Any new site
   that resolves `this_cpu_sched()` or `smp_cpu_idx_self()` for a
   *decision* (not a stale-tolerant hint) must mask first. `ready()`'s
@@ -509,9 +552,10 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   over the CPU's *own* just-requeued thread — there is no IPI for a local
   self-requeue. The loop must stay deref-free and must not consume
   `need_resched`.
-- **The `vd_t` clamp and rebase are not interchangeable.** `ready_on`
-  clamps (preserving a lower key); `try_steal` rebases (always to the
-  back). Swapping either direction is a starvation bug.
+- **A move between CPUs costs a thread neither its key nor its slice, and gives
+  neither back.** `try_steal` and a wake on another CPU touch neither field: a
+  refill there starves whoever waits on the new CPU, as it did at a switch-in.
+  Test: `scheduler.idle_park_steals_before_parking`.
 - **Band promotion stays narrow.** `sched_mark_interactive` has no
   demotion path, so every new caller permanently widens the set that can
   starve NORMAL. Each caller owes its own trust gate. The seat client's is
@@ -544,9 +588,11 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   (`proc.cpu_ns_running_thread` holds that what was charged is exactly how
   far the stamp moved). The rest are
   stamped at the single switch chokepoint, single-writer by the
-  `on_cpu`/`I-21` discipline, and **no scheduling decision reads any of
-  them** — a property that has been grep-verified twice (prowl-1,
-  prowl-5) and must stay true.
+  `on_cpu`/`I-21` discipline. **Two of them are policy as well**: `ready_on`
+  takes `nsched == 0` as "has never run" and grants the first slice there, and a
+  pinned thread that has run is placed on `last_cpu` alone. So a path that
+  resets `nsched`, or moves it without a switch-in, is a finding: it hands out
+  slices or keeps an old key. No scheduling decision reads the others.
 
 ## Seams
 

@@ -530,6 +530,29 @@ void test_pts_tty_set_get_fg_matrix(void) {
     TEST_EXPECT_EQ(pts_tty_get_fg(leader, cn, 999), -T_E_NOENT,
         "an unbound qid misses");
 
+    // With the group that must be in front for it: the member's is.
+    struct Proc *next = proc_alloc();
+    TEST_ASSERT(next != NULL, "proc_alloc next");
+    next->sid  = (u32)leader->pid;
+    next->pgid = (u32)next->pid;
+    proc_test_link(next);
+    const u32 front = (u32)member->pid, to = (u32)next->pid;
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, to, to), -T_E_BUSY,
+        "a group is not seated over one that was not expected");
+    TEST_EXPECT_EQ(pts_tty_get_fg(leader, cn, 401), (s64)front, "which stays in front");
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(outsider, cn, 401, (u32)outsider->pid, to), -T_E_ACCES,
+        "who may not seat one is not told who is in front");
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, 7777u, to), -T_E_ACCES,
+        "nor is a group that has ended seated or answered for");
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, to, front), 0, "it is seated over the one that was");
+    TEST_EXPECT_EQ(pts_tty_get_fg(leader, cn, 401), (s64)to, "and is in front");
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, front, front), -T_E_BUSY,
+        "the same question a second time finds another in front");
+    pts_drop_linked(next);
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, front, to), 0,
+        "a group that has ended can be expected");
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, front, 0), 0, "and nothing need be");
+
     // A pts nobody controls: seating fg rejects (no controlling session).
     s64 id2 = pts_mint(srv, cn, 410);
     TEST_ASSERT(id2 > 0, "mint 2");
@@ -544,6 +567,27 @@ void test_pts_tty_set_get_fg_matrix(void) {
     pts_drop_linked(outsider);
     pts_drop_proc(leader);
     pts_drop_proc(srv);
+}
+
+// The word of SYS_TTY_SET_FG: a group, and above it the one expected in front.
+void test_pts_tty_groups_word(void) {
+    static const struct { u64 word; u32 pgid, expected; bool ok; } row[] = {
+        { 41ull,                       41u, 0u,  true },
+        { 0x7fffffffull,               0x7fffffffu, 0u, true },
+        { TTY_SET_FG_IF(41u, 57u),     41u, 57u, true },
+        { TTY_SET_FG_IF(41u, 0x7fffffffu), 41u, 0x7fffffffu, true },
+        { 0ull,                        0u,  0u,  false },
+        { TTY_SET_FG_IF(0u, 57u),      0u,  0u,  false },
+        { 0x80000000ull,               0u,  0u,  false },
+        { (u64)-41ll,                  0u,  0u,  false },
+        { TTY_SET_FG_IF(41u, 0x80000000u), 0u, 0u, false },
+    };
+    for (size_t i = 0; i < sizeof(row) / sizeof(row[0]); i++) {
+        u32 pgid = 0, expected = 0;
+        TEST_ASSERT(sys_tty_groups_word(row[i].word, &pgid, &expected) == row[i].ok,
+            "each half is a positive 32-bit number, and the upper may be absent");
+        TEST_ASSERT(pgid == row[i].pgid && expected == row[i].expected, "the group is the lower half");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -698,20 +742,20 @@ void test_pts_tty_tstp_stop_cont_seam(void) {
     TEST_EXPECT_EQ(pts_tty_signal(srv, (u64)id, TTY_SIG_TSTP), 1,
         "TSTP stops the one unmasked fg member");
     TEST_EXPECT_EQ((int)m->job_stop_req, 1, "job_stop_req set");
-    TEST_ASSERT(m->stop_report_pending, "the stop latched the wait report");
+    TEST_ASSERT(m->stop_report, "the stop latched the wait report");
     TEST_EXPECT_EQ(pts_note_count(m, NOTE_NAME_TTY_SUSP), 0u,
         "the default stop queued NO susp note");
 
     // A second TSTP on an already-stopped member is a POSIX discard: no
     // re-latch (a consumed report stays consumed), no note.
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     TEST_EXPECT_EQ(pts_tty_signal(srv, (u64)id, TTY_SIG_TSTP), 1,
         "a second TSTP visits the member (idempotent stop)");
-    TEST_ASSERT(!m->stop_report_pending,
+    TEST_ASSERT(!m->stop_report,
         "the idempotent stop did NOT re-latch the report");
     TEST_EXPECT_EQ(pts_note_count(m, NOTE_NAME_TTY_SUSP), 0u,
         "the idempotent stop queued no note either");
-    m->stop_report_pending = true;          // restore the latch for the cont
+    m->stop_report = NOTE_SIG_TSTP;          // restore the latch for the cont
 
     // pts_tty_cont's gates (the SET_FG shape).
     TEST_EXPECT_EQ(pts_tty_cont(leader, cn, 601, 0), -T_E_INVAL,
@@ -728,7 +772,7 @@ void test_pts_tty_tstp_stop_cont_seam(void) {
         "SYS_TTY_CONT resumes the member's group");
     TEST_EXPECT_EQ((int)m->job_stop_req, 0, "job_stop_req cleared");
     TEST_ASSERT(m->cont_report_pending, "the cont latched the wait report");
-    TEST_ASSERT(!m->stop_report_pending,
+    TEST_ASSERT(!m->stop_report,
         "the cont superseded the unreported stop");
     TEST_EXPECT_EQ(pts_note_count(m, NOTE_NAME_TTY_CONT), 1u,
         "the member got the tty:cont note");
@@ -903,12 +947,14 @@ static void pts_test_interaction_ownership(void) {
 
     struct Rendez rendez; rendez_init(&rendez);
     struct poll_waiter waiter; poll_waiter_init(&waiter, &rendez);
-    TEST_EXPECT_EQ(pti_test_poll(observer, watch, &waiter), 0, "HI1 register then observe");
+    int seen = pti_test_poll(observer, watch, &waiter);
     // A redundant SET_FG is still a handover barrier. This bypasses every
     // shell/host notification, the counterexample that required the kernel seam.
-    TEST_EXPECT_EQ(pts_tty_set_fg(subject, cn, 901, subject->pgid), 0, "HI1 direct redundant SET_FG");
+    s64  set   = pts_tty_set_fg(subject, cn, 901, subject->pgid);
     bool woken = waiter.ready;
     poll_waiter_list_unregister(&waiter);
+    TEST_EXPECT_EQ(seen, 0, "HI1 register then observe");
+    TEST_EXPECT_EQ(set, 0, "HI1 direct redundant SET_FG");
     TEST_ASSERT(woken, "HI1 direct SET_FG wakes observer");
     TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_CHECK, &c), -T_E_AGAIN, "HI1 stale admission after direct SET_FG");
     TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_ACK, &c), -T_E_AGAIN, "HI1 delayed ACK refused");
@@ -1404,6 +1450,41 @@ cleanup:
     if (linked) pts_drop_linked(host); else pts_drop_proc(host);
     TEST_ASSERT(!failure, failure);
 #undef PTI_EDGE_CHECK
+}
+
+// What the runner does with the terminals of a test that failed: a binding whose watch nobody will
+// close gives its place back, and so does a seeded ID.
+void test_pts_what_a_test_leaves_is_let_go(void) {
+    const char *failure = NULL;
+    struct Proc *host = proc_alloc();
+    struct SrvConn *cn = NULL;
+#define LEFT_CHECK(condition, message) \
+    do { if (!(condition)) { failure = message; goto cleanup; } } while (0)
+    TEST_ASSERT(host != NULL, "proc_alloc");
+    proc_test_link(host);
+    proc_seal(host, PROC_FLAG_NOTRACE | PROC_FLAG_NODUMP);
+    cn = pts_make_conn(host);
+    LEFT_CHECK(cn, "srvconn_create");
+    s64 id = pts_mint(host, cn, 970);
+    LEFT_CHECK(id > 0 && pts_bind_slave(host, cn, 971, (u64)id) == 0, "a terminal with both ends");
+    struct pts_interaction_call c = { .pts_id = (u64)id, .observer_stripes = proc_stripes(kproc()) };
+    s64 binding = proc_pts_interaction(host, PTY_INTERACTION_BIND, &c);
+    LEFT_CHECK(binding > 0, "a binding");
+    c.binding_id = (u64)binding;
+    LEFT_CHECK(proc_pts_interaction(kproc(), PTS_INTERACTION_RESERVE_WATCH, &c) == 0, "a watch of it");
+    LEFT_CHECK(pts_free(host, (u64)id) == 0 && pts_interaction_test_exchange_next_id(77) == 0,
+               "premise: the watch holds the binding's place when its terminal is gone");
+    LEFT_CHECK(pts_test_release() == 1u, "a binding with a lost watch was not found");
+    u64 next = pts_interaction_test_exchange_next_id(77);
+    LEFT_CHECK(next == (u64)binding + 1u, "it has kept its place");
+    LEFT_CHECK(pts_test_release() == 1u, "a seeded ID was not found");
+    LEFT_CHECK(pts_interaction_test_exchange_next_id(next) == next, "the one before it is not back");
+    LEFT_CHECK(pts_test_release() == 0, "something is found where nothing is left");
+cleanup:
+    pts_drop_conn(cn);
+    pts_drop_linked(host);
+    TEST_ASSERT(!failure, failure);
+#undef LEFT_CHECK
 }
 
 // A binding's pollers are unbounded, so a walk of them owes the poll chunk's

@@ -84,8 +84,8 @@ bool allowance_is_narrowed(struct Proc *p) {
 
 // CreateCommit (specs/allowance.tla): install the hw handle, re-checking the
 // allowance UNDER the lock proc_revoke_allowance takes so a concurrent
-// DeviceRemoved revocation is observed. handle_alloc is spinlock-only (never
-// sleeps), so holding al->lock across it is sound; lock order al->lock ->
+// DeviceRemoved revocation is observed. What allocates -- the number and the
+// claim on the object's memory -- comes before that lock; lock order al->lock ->
 // handle-table lock (nothing acquires the handle-table lock then this -> the
 // order is acyclic). A NULL allowance bypasses the re-check (broad).
 #ifdef KERNEL_TESTS
@@ -126,17 +126,22 @@ hidx_t allowance_handle_alloc(struct Proc *p, enum kobj_kind kind,
     struct Allowance *al = __atomic_load_n(&p->allowance, __ATOMIC_ACQUIRE);
     if (!al) return handle_alloc(p, kind, rights, obj);   // BROAD
 
-    // The number first: a table that has to grow allocates, which no lock may be
-    // held across.
     hidx_t h = handle_reserve(p, 0);
+    if (h >= 0 && !handle_claim(p, kind, obj)) {
+        handle_unreserve(p, h);
+        h = -T_E_NOMEM;
+    }
     spin_lock(&al->lock);
     bool revoked = __atomic_load_n(&al->revoked, __ATOMIC_ACQUIRE);
-    if (!revoked && h >= 0) handle_install_reserved(p, h, kind, rights, obj, false);
+    if (!revoked && h >= 0) handle_install_claimed(p, h, kind, rights, obj);
     spin_unlock(&al->lock);
     if (!revoked) return h;
     // The revoke won the race: refused as the gate refuses the same revoked
     // allowance, whatever the table answered.
-    if (h >= 0) handle_unreserve(p, h);
+    if (h >= 0) {
+        handle_unclaim(p, kind, obj);
+        handle_unreserve(p, h);
+    }
     return -T_E_ACCES;
 }
 

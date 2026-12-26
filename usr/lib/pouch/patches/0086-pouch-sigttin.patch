@@ -1,0 +1,145 @@
+pouch boundary-line patch 0086 - SIGTTIN is the kernel's tty:ttin.
+
+A program that reads its terminal from the background is stopped by a note of its own
+(PTY-DESIGN 4.2, operator votes 102 and of 2026-12-25). The library had no signal for it:
+sigaction(SIGTTIN) was EINVAL, so a program could neither catch it nor ignore it, and a
+sigset lost it on the way to the kernel.
+
+  src/internal/_pouch_signal.h   The take word's row, bit 21.
+  src/signal/_pouch_signal.c     A row in each of the six tables: signal to note, sigset to
+      mask and to take word, both of them back, note to signal. Its default is the
+      kernel's, as SIGTSTP's is: the group stops. It shares the tty family's mask bit.
+  src/signal/sigaction.c         Accepts it.
+
+kill() and raise() of it answer EPERM, as of the rest of the family: only a terminal
+raises it. A read answers EINTR after a handler, and EIO when the signal is ignored,
+blocked, or the group has nobody to continue it; the kernel decides that.
+
+Witnesses: tools/test-pouch-signal-tables.py holds the six tables against one another and
+against the kernel's notes; on the device usr/pouch-hello/pouch-hello-pty.c (section I).
+
+diff --color -ruN a/src/internal/_pouch_signal.h b/src/internal/_pouch_signal.h
+--- a/src/internal/_pouch_signal.h	2026-12-25 15:50:31
++++ b/src/internal/_pouch_signal.h	2026-12-25 15:50:59
+@@ -15,14 +15,15 @@
+  *
+  * PTY-3 widens the set with the tty job-control family (PTY-1b/1d):
+  * SIGQUIT -> "tty:quit", SIGTSTP -> "tty:susp", SIGCONT -> "tty:cont",
+- * SIGWINCH -> "tty:winch", SIGHUP -> "tty:hup". RECEIVE-ONLY: the
++ * SIGWINCH -> "tty:winch", SIGHUP -> "tty:hup", SIGTTIN -> "tty:ttin" (a
++ * read of the terminal from the background). RECEIVE-ONLY: the
+  * kernel POST gate rejects any userspace tty:* post (the I-39 F4
+  * gate -- only the pts's minting server can originate tty events), so
+- * kill()/raise() of these five signums answer EPERM; handlers catch
++ * kill()/raise() of these signums answer EPERM; handlers catch
+  * the kernel-raised events. SIG_DFL dispositions: quit/hup NDFLT
+  * (whole-Proc terminate -- the POSIX default); winch/cont NCONT
+  * (ignore -- POSIX; the cont RESUME already happened kernel-side);
+- * susp NDFLT -- the kernel job-stops the Proc and resumes it at the
++ * susp/ttin NDFLT -- the kernel job-stops the Proc and resumes it at the
+  * interrupted instruction on SIGCONT. A signal left at SIG_DFL has a default
+  * row and reaches no handler: the kernel takes the note's default itself, while
+  * a program is blocked in a wait as well as at the tail. The dispatcher's
+@@ -106,8 +107,8 @@
+ #define POUCH_NOTE_BIT_PIPE        (1u << 2)
+ #define POUCH_NOTE_BIT_CHILD_EXIT  (1u << 3)
+ /* PTY-3: the tty:* FAMILY bit (NOTE_BIT_TTY, PTY-1b) -- ONE kernel mask
+- * bit covers all five tty notes (winch/susp/cont/quit/hup), so blocking
+- * any one of SIGQUIT/SIGTSTP/SIGCONT/SIGWINCH/SIGHUP blocks the family
++ * bit covers all the tty notes (winch/susp/cont/quit/hup/ttin), so blocking
++ * any one of SIGQUIT/SIGTSTP/SIGCONT/SIGWINCH/SIGHUP/SIGTTIN blocks the family
+  * (documented coarseness; the kernel's terminate-class latch makes a
+  * masked tty:quit/tty:hup fire on unmask, the LS-5 latch model). */
+ #define POUCH_NOTE_BIT_TTY         (1u << 5)
+@@ -134,7 +135,7 @@
+ #define POUCH_NOTE_DISP_NODEFER  4u
+ #define POUCH_NOTE_DISP_MASK(m)  ((unsigned long)(m) << 16)
+ 
+-/* SYS_NOTE_WAIT's forms, and the take word's rows of the tty family, whose five
++/* SYS_NOTE_WAIT's forms, and the take word's rows of the tty family, whose
+  * notes share one mask bit (kernel syscall.h). */
+ #define POUCH_NOTE_WAIT_SUSPEND  0u
+ #define POUCH_NOTE_WAIT_TAKE     1u
+@@ -145,6 +146,7 @@
+ #define POUCH_NOTE_TAKE_TTY_CONT  (1ull << 18)
+ #define POUCH_NOTE_TAKE_TTY_QUIT  (1ull << 19)
+ #define POUCH_NOTE_TAKE_TTY_HUP   (1ull << 20)
++#define POUCH_NOTE_TAKE_TTY_TTIN  (1ull << 21)
+ 
+ /* Kernel pushes exactly NOTE_NAME_MAX (= 16) bytes of the note name onto
+  * the user stack. POSIX programs never reach into this directly; the
+diff --color -ruN a/src/signal/_pouch_signal.c b/src/signal/_pouch_signal.c
+--- a/src/signal/_pouch_signal.c
++++ b/src/signal/_pouch_signal.c
+@@ -89,6 +89,9 @@
+     case SIGHUP:
+         *out = "tty:hup";
+         return 0;
++    case SIGTTIN:
++        *out = "tty:ttin";
++        return 0;
+     default:
+         return -1;
+     }
+@@ -120,7 +123,7 @@
+      * (documented coarseness -- see the header). */
+     if (sigismember(s, SIGQUIT) == 1 || sigismember(s, SIGTSTP) == 1 ||
+         sigismember(s, SIGCONT) == 1 || sigismember(s, SIGWINCH) == 1 ||
+-        sigismember(s, SIGHUP) == 1)
++        sigismember(s, SIGHUP) == 1 || sigismember(s, SIGTTIN) == 1)
+         m |= POUCH_NOTE_BIT_TTY;
+     return m;
+ }
+@@ -133,6 +136,7 @@
+     if (sigismember(s, SIGCONT) == 1)  t |= POUCH_NOTE_TAKE_TTY_CONT;
+     if (sigismember(s, SIGWINCH) == 1) t |= POUCH_NOTE_TAKE_TTY_WINCH;
+     if (sigismember(s, SIGHUP) == 1)   t |= POUCH_NOTE_TAKE_TTY_HUP;
++    if (sigismember(s, SIGTTIN) == 1)  t |= POUCH_NOTE_TAKE_TTY_TTIN;
+     return t;
+ }
+ 
+@@ -144,6 +148,7 @@
+     if (t & POUCH_NOTE_TAKE_TTY_CONT)  sigaddset(out, SIGCONT);
+     if (t & POUCH_NOTE_TAKE_TTY_WINCH) sigaddset(out, SIGWINCH);
+     if (t & POUCH_NOTE_TAKE_TTY_HUP)   sigaddset(out, SIGHUP);
++    if (t & POUCH_NOTE_TAKE_TTY_TTIN)  sigaddset(out, SIGTTIN);
+ }
+ 
+ hidden void __pouch_note_to_sigset(uint64_t m, sigset_t *out)
+@@ -161,6 +166,7 @@
+         sigaddset(out, SIGCONT);
+         sigaddset(out, SIGWINCH);
+         sigaddset(out, SIGHUP);
++        sigaddset(out, SIGTTIN);
+     }
+ }
+ 
+@@ -177,6 +183,7 @@
+     if (__pouch_note_name_eq(name, "tty:cont"))   return SIGCONT;
+     if (__pouch_note_name_eq(name, "tty:winch"))  return SIGWINCH;
+     if (__pouch_note_name_eq(name, "tty:hup"))    return SIGHUP;
++    if (__pouch_note_name_eq(name, "tty:ttin"))   return SIGTTIN;
+     /* `kill` is non-catchable per N-4 (notes.h). The kernel calls
+      * exits("killed") directly; this branch is defense-in-depth in
+      * case a future extension routes "kill" through the handler. */
+@@ -243,7 +250,7 @@
+          * note its own default action, so NDFLT now means "whatever the
+          * KERNEL says this note's default is" rather than "terminate":
+          *   SIGQUIT / SIGHUP: NDFLT -- whole-Proc terminate (POSIX).
+-         *   SIGTSTP: NDFLT -- the kernel job-stops the Proc and resumes it
++         *   SIGTSTP / SIGTTIN: NDFLT -- the kernel job-stops the Proc and resumes it
+          *       at the interrupted instruction on SIGCONT. This was
+          *       NCONT-ignore up to #15, and the comment here said so: the
+          *       kernel's NDFLT arm terminated unconditionally, ^Z would have
+diff --color -ruN a/src/signal/sigaction.c b/src/signal/sigaction.c
+--- a/src/signal/sigaction.c	2026-12-25 15:50:31
++++ b/src/signal/sigaction.c	2026-12-25 15:50:59
+@@ -68,7 +68,7 @@
+ 	     * kernel raises them; kill()/raise() of them answer EPERM).
+ 	     * SIGSTOP stays uncatchable (not in the set -> EINVAL). */
+ 	    sig != SIGQUIT && sig != SIGTSTP && sig != SIGCONT &&
+-	    sig != SIGWINCH && sig != SIGHUP) {
++	    sig != SIGWINCH && sig != SIGHUP && sig != SIGTTIN) {
+ 		errno = EINVAL;
+ 		return -1;
+ 	}

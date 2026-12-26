@@ -12,12 +12,9 @@ design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
 updated: 2026-12-26
 ---
-## Native ceiling 147
+## Native ceiling 146
 
-The native ceiling is SYS_SRV_PEER_CHILD, at 147 since 2026-12-26 (operator vote 238). Linux's 147 is setresuid,
-which has no row: a native program mis-declared as Linux reads ENOSYS, and the native call only reads.
-
-SYS_VECTOR_IO is at 146 (operator vote 225). Linux's 146 is
+The native ceiling is SYS_VECTOR_IO, at 146 since 2026-12-25 (operator vote 225). Linux's 146 is
 setuid, a TIER2 row like setgid: consumed before the native switch, so a Linux Proc never reaches
 the native call. A native program mis-declared as Linux has its fd read as a uid and gets EPERM,
 or 0 when that number is its own uid; 0 says that no byte moved, and none did.
@@ -191,6 +188,12 @@ reports O_APPEND. `vivarium_fcntl_decide` narrows the F_DUPFD minimum to 32
 bits, as the narrowing rule below requires: Linux's `do_fcntl` passes it as an
 int, so 2^32 + 10 asks for 10, and a sign-extended -1 is past every table.
 Before the fix it was kept whole, and both answered EINVAL.
+
+## SIGTTIN has a note (2026-12-25)
+
+Signal 21 is `tty:ttin`: catchable, default stop ([[sub-kernel-jobctl]]). It lies in the tty family, whose one mask bit
+blocks six signals now, and all six are reported blocked. A guest's `kill` of it is refused, as for the rest of the
+family. `VIV_SIGNOTE_TTY_TTIN` is the last row of the table.
 
 ## Purpose
 

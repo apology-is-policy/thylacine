@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -84,9 +84,10 @@ behaviour, and exec init.
 - **Interrupt reservations before any driver can ask for one.** Kernel-owned
   interrupt numbers and memory ranges are claimed so that a userspace driver's
   later request cannot take one out from under the kernel.
-- **The user pool sized after the physical allocator and before the first
-  Proc** (B-1a', 2026-09-23). `capacity_init` reads `phys_total_pages()`
-  immediately after `phys_init` to fix the TCB reserve and the pool, and
+- **The user pool sized last before the first Proc** (B-1a', 2026-09-23; moved
+  there 2026-12-26). `capacity_init` reads `phys_free_pages()` right before
+  `proc_init` to fix the TCB reserve and the pool, so that nothing the boot has
+  taken for good is promised to programs, and
   `proc_init`'s kproc and every later `proc_alloc_in` seed their budget from it
   -- a Proc created earlier would carry a zero budget and refuse every charge,
   and the pool refuses every non-exempt charge until it is sized
@@ -262,6 +263,8 @@ the subsystems they serve exist. The private-ring retirer joins the weft reaper
 there: `loom_retire_init()` then a `thread_create(kproc(), loom_retirer_main)`
 made `ready`, with an `extinction` on allocation failure because a boot that
 cannot create its service threads has no sound state to continue into.
+The teller of memory pressure (`pressure_teller_main`, MM-3a, [[sub-kernel-accounts]]) is made beside the console
+manager, before the suite, whose polls on an account it ends.
 
 WHY THE TEARDOWN NEEDS A THREAD AT ALL, since that is the part a reader will
 question. A private Loom's last reference can be dropped by a thread that must
@@ -281,7 +284,7 @@ thread that cannot block. See [[sub-kernel-loom]] for the lifecycle it serves.
 **`mycelium_init`** runs between `pipe_init` and `hypha_init`, for the slab cache of the
 offer records; the Devs whose files can be offered register after it. [[sub-kernel-mycelium]].
 
-**`account_init` (MM-1)** runs just before `proc_init`, for the slab cache of child accounts. The root and the system cache are static and work before it. [[sub-kernel-accounts]].
+**`account_init` (MM-1)** runs just before `proc_init`, for the slab cache of child accounts. The root and the system cache are static and work before it. [[sub-kernel-accounts]]. `retain_init` (MM-2) follows it, for the three slab caches of the retention claims ([[sub-kernel-retention]]), and `voucher_init`, for the vouchers' two ([[sub-kernel-voucher]]).
 
 ## Data structures
 

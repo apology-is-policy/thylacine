@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -83,6 +83,18 @@ through a real attach and the syscall's own body, one variable apart;
 same session with the owner stamped in. There the owner is the seat service with no
 compositor, because nobody's stripes read 0 as the session's do, and the relay must not
 take the one for the other.
+
+**Who pays while it crosses (MM-2, 2026-12-24).** Wherever the last pin or mapping goes, its pages
+go before their price (`weft.retention_ends_last`). A registration is a claim on the sharer's account
+([[sub-kernel-retention]]); without memory to record it, there is no share. `weft_share_claim_from`
+answers with that claim named, under the registry's lock, for its owner may be gone after. The
+caller settles it once it has claims of its own, or once it has let the Burrow go. A map makes two
+of those: a hold for the mapping, in its descriptor, and one for the binding's pin (`weft_binding.hold`),
+since neither ends with the other. A withdrawn or orphaned share settles after its pin's drop
+(`share_let_go`). The reaper settles for the client whose memory it takes: the
+mapping's claim in the sweep's one `vma_dead_finish`, and then the binding's, which pays until its
+unpin. A zero Burrow has no claim: it is the
+client's private memory.
 
 Nothing transfers a region *handle* between Procs. The kernel maps both sides;
 the capability is holding the namespace-gated fid. That was the deliberate choice
@@ -241,6 +253,10 @@ that releases only on that signal cannot release early, by construction.
 This mechanism is built, modelled and tested. It has **no production caller** —
 see [[seam-f-notif-unwired]].
 
+A close that comes after its Proc has left its address space, from one of the last drops
+of a dying Proc ([[sub-kernel-death]]), unmaps nothing: the mapping went with the space
+(`weft_binding_clunk_unmap`). The reaper reads the same NULL as "teardown owns it".
+
 ### The orphan reaper
 
 If the compositor serving a framebuffer dies, a client's mapping keeps the pixel
@@ -309,7 +325,7 @@ consumer position, all kernel-only.
 identifiers monotonic and never zero.
 
 **A binding** — the region and its pin, the guest address as a weak record, the
-size, the kind, the mapping Proc's pid, the private view (zero for a
+size, the kind, the mapper's claim on what the pin keeps, the mapping Proc's pid, the private view (zero for a
 framebuffer), and the reaper's linkage.
 
 **The holder tracker** — two words, kernel-private, never on the shared page. The
@@ -475,6 +491,8 @@ hybrid split the orthodox 9P transport uses.
 - **The kind gate on validation is the single chokepoint** closing all three
   data-drive consumers for a framebuffer binding. Splitting it per-consumer
   reopens the gap it closes.
+- **A claim ends after the reference it stands for**, on every path of a map and an import, and the
+  sharer's after the claimer's own stand.
 - **The pin balances exactly once** — transferred at claim, dropped at close, or
   swept at owner death. Reference operations stay outside the registry lock.
 - **The geometry is read from the private view, never the shared header.**
@@ -511,9 +529,11 @@ hybrid split the orthodox 9P transport uses.
   caller; today's safety comes from the daemon copying.
 - **The reaper only sees observed deaths.** A client that maps and goes quiet is
   reclaimed at its own exit rather than at the grace.
-- **A transient allocation failure during map pins a flow to the copy path
+- **A map refused for want of memory pins a flow to the copy path
   permanently**, because the identifier was consumed but no binding installed and
-  the idempotent return re-reports it.
+  the idempotent return re-reports it. A flow's ring has one driver, so its server
+  gives out one share. The compositor's pixels and GPU buffers have no such rule, and
+  there every request has a share of its own ([[sub-tapestryd]], 2026-12-25).
 - **The mapping-Proc identity is a bare pid.** Sound while pids are monotonic and
   unreused, which is the tree-wide precedent: since thread-model C6 a pid is drawn
   once from the id space Procs and threads share (`proc_id_alloc`) and never

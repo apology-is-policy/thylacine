@@ -9,7 +9,7 @@ guarded-by: [inv-i5, inv-i32]
 validated-by: [spec-mycelium, spec-handles, gate-smp]
 locks: []
 created: 2026-12-22
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -26,7 +26,8 @@ carries the number is an ordinary one: [[sub-kernel-hypha]] knows nothing of wha
 - `mycelium_claim(p, end, number, w, n, cloexec, got, told)`: all files or none, in one hold of
   the claimer's table and the box. Called with no spinlock held. `end` needs the read right. Each new handle has exactly
   the rights asked for. A file that is not what its entry accepts answers `-T_E_INVAL` with
-  `told`, and the array says what every file is. After any refusal the offer waits on.
+  `told`, and the array says what every file is. `-T_E_NOMEM` also for the record of a claim. After any
+  refusal the offer waits on.
 - `mycelium_drop(p, end, number)`: for a holder of the end it waits at, or for the table
   that made it. Another holder of the maker's end gets `-T_E_NOENT`.
 - An offer ends exactly once: by a claim, a drop, its maker's table letting go of the
@@ -53,7 +54,7 @@ chooses it for whoever closes the end the chain waits at, so the loop yields: ev
 every 4096 pages they held, whichever comes first (a file counts as 64 pages). One file is given
 back whole, 32768 pages at most.
 
-**The maker's last handle.** Every file that can carry or be an offer has `held_pages`, so its
+**The maker's last handle.** Every file that can carry or be an offer has `Dev.held`, so its
 slots form a complete ring ([[sub-kernel-handle]]), and the slot that leaves a ring of one is
 the table's last. `mycelium_left_locked` runs in that same hold: no peer thread can offer on
 the end between the vacate and the sweep. The exit path has no rings to ask and sweeps for every
@@ -71,6 +72,21 @@ room has changed nothing: it answers `-T_E_AGAIN`, `mycelium_claim` drops both l
 have closed its end, a peer may have claimed or dropped the offer or taken the numbers, and
 the answer is that of the last attempt. So a claim is still one step, as [[spec-mycelium]]
 has it.
+
+**A claim looks twice** (MM-2, 2026-12-24). The claimer pays for the files on its own account before
+the maker stops, and the record of a claim is allocated, which no lock may be held for
+([[sub-kernel-retention]]). The first look, under the table's lock and the box's, judges the offer
+and names the maker's claim on each file. With the locks dropped, `retain_from` makes the
+claimer's own from those names: the files may be gone by then, and what the names keep is not.
+The second look installs, and asks everything again. Between the two the claimer holds the end's
+Spoor, and the second look wants the same box and side at the same handle: a number is unique in
+one box only, so another end at that handle could have a different offer under it. A file that the
+table names already, in a slot or an offer, needs no new claim (`handle_group.enters`), and what
+was claimed for nothing is settled at the end.
+
+**A release settles for the maker.** `file_release` names the maker's claim while the record of the
+file stands, and settles it only if the table names the file no more. The maker's Proc may have
+ended meanwhile: the claim keeps its account.
 
 **The table outlives its Proc** while an offer it made is being released elsewhere: each offer
 holds a reference on it. `handle_table_put` is the one place that frees a table.
@@ -132,9 +148,11 @@ most, unless peers take numbers meanwhile. Finding a number walks the queue, old
 - After `box_unlock` in an offer, the offer may be claimed, and once the table's lock drops, freed.
 - Nothing may be held across `mycelium_release`: it yields.
 - A claim that fails must leave the array alone unless `told`.
-- Nothing an attempt has seen is used by the next, and `-T_E_AGAIN` never leaves
+- Nothing an attempt has seen is used by the next but the claims made from the first look, which stand
+  on no file, and `-T_E_AGAIN` never leaves
   `mycelium_claim`: for an offer it means a full queue.
 - `handle_table_put` stays the only `kfree` of a table.
+- `file_release` names the maker's claim before the file closes: a waterhole that is shut has none.
 
 Tests: `mycelium.*`. On the device, `/mycelium-probe`, which joey runs at every boot: two native
 programs over a hypha, with messages, a claim that is refused in three ways and then taken, an
@@ -152,7 +170,7 @@ where a refusal on either side must leave no offer behind.
 
 ## Seams
 
-- If offers may ever outlive their maker (MM-2 pays for them), the refusal of loops has to come
+- If offers may ever outlive their maker (their claims would), the refusal of loops has to come
   back with that: `mycelium_buggy_no_rules.cfg`.
 - With MM-2 the records become `CLASS_META`.
 

@@ -44,7 +44,9 @@
 #include <thylacine/errno.h>       // T_E_INTR
 #include <thylacine/extinction.h>
 #include <thylacine/handle.h>
+#include <thylacine/irqfwd.h>    // kobj_irq_poll -- KObj_IRQ .poll
 #include <thylacine/loom.h>       // loom_poll -- KObj_Loom .poll (KT-1.5)
+#include <thylacine/memaccount.h> // account_poll -- KObj_Account
 #include <thylacine/notes.h>      // thread_die_pending
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
@@ -134,10 +136,17 @@ void poll_waiter_init(struct poll_waiter *pw, struct Rendez *r) {
     if (!pw || !r) extinction("poll_waiter_init: NULL");
     pw->magic  = POLL_WAITER_MAGIC;
     pw->ready  = false;
+    pw->parks  = false;
     pw->rendez = r;
     pw->list   = NULL;
     pw->next   = NULL;
     pw->prev   = NULL;
+}
+
+void poll_waiter_init_park(struct poll_waiter *pw, struct poll_park *k) {
+    if (!k) extinction("poll_waiter_init_park: NULL");
+    poll_waiter_init(pw, &k->rendez);
+    pw->parks = true;
 }
 
 void poll_waiter_list_init(struct poll_waiter_list *l) {
@@ -153,19 +162,38 @@ void poll_waiter_list_init(struct poll_waiter_list *l) {
 // object lock that another CPU holds while it spins on this list lock, a
 // deadlock through the IRQ edge (B-0 audit round 4 F3). A lock acquired while
 // holding an IRQ-taken lock must itself be taken with IRQs masked, everywhere.
-void poll_waiter_list_register(struct poll_waiter_list *l,
-                               struct poll_waiter *pw) {
-    if (!l || !pw)                            extinction("pw_register: NULL");
-    if (pw->magic != POLL_WAITER_MAGIC)       extinction("pw_register: bad magic");
-    if (pw->list != NULL)                     extinction("pw_register: double register");
-
-    irq_state_t s = spin_lock_irqsave(&l->lock);
+static void poll_list_push(struct poll_waiter_list *l, struct poll_waiter *pw) {
     pw->prev = NULL;
     pw->next = l->head;
     if (l->head) l->head->prev = pw;
     pw->list = l;
     l->head  = pw;
+}
+
+static void poll_register_check(struct poll_waiter_list *l, struct poll_waiter *pw) {
+    if (!l || !pw)                            extinction("pw_register: NULL");
+    if (pw->magic != POLL_WAITER_MAGIC)       extinction("pw_register: bad magic");
+    if (pw->list != NULL)                     extinction("pw_register: double register");
+}
+
+void poll_waiter_list_register(struct poll_waiter_list *l,
+                               struct poll_waiter *pw) {
+    poll_register_check(l, pw);
+    irq_state_t s = spin_lock_irqsave(&l->lock);
+    poll_list_push(l, pw);
     spin_unlock_irqrestore(&l->lock, s);
+}
+
+// One hook is less than a batch, so no walk of such a list ever parks and the
+// head is the hook or nothing. The Rendez names the call: each has its own.
+bool poll_waiter_list_register_sole(struct poll_waiter_list *l,
+                                    struct poll_waiter *pw) {
+    poll_register_check(l, pw);
+    irq_state_t s = spin_lock_irqsave(&l->lock);
+    bool ours = !l->head || l->head->rendez == pw->rendez;
+    if (!l->head) poll_list_push(l, pw);
+    spin_unlock_irqrestore(&l->lock, s);
+    return ours;
 }
 
 // Unlink `pw` (a hook or a bookmark) from `l`, whose lock the caller holds.
@@ -537,45 +565,51 @@ struct poll_far {
 _Static_assert(POLL_FAR_PAGES * sizeof(struct poll_far *) <= PAGE_SIZE,
                "one page names all of them");
 
-// What lives as long as the call. The slots of the first POLL_FEW_NFDS entries stand
-// in poll_pass's frame and not here, because of what a dropped ref can cost: the last
-// one of an object closes it, and a close that writes a file back goes deep. With the
-// slots under it, a poll took more of the kernel stack than any other call.
+// What lives as long as the call. The slots of the first `nfew` entries stand in the
+// frame of a pass (pass_few, pass_one) and not here, because of what a dropped ref can
+// cost: the last one of an object closes it, and a close that writes a file back goes
+// deep. With the slots under it, a poll took more of the kernel stack than any other call.
 struct poll_call {
     struct Proc          *p;
     struct pollfd        *kfds;
     u64                   nfds;
+    u64                   nfew;         // POLL_FEW_NFDS, or 1 with one entry
     s64                   timeout_ms;
     u64                   deadline_ns;  // on timer_now_ns's timebase; 0: none
     bool                  parked;
-    struct Rendez         rendez;
-    struct poll_far     **far;          // NULL up to POLL_FEW_NFDS entries
+    struct poll_park      park;         // the call's own; due_ns is the pass's
+    struct Thread        *until_cont;   // the wait ends at this thread's job_continued too
+    struct poll_far     **far;          // NULL up to `nfew` entries
     // RW-2 2C-F1: the ref a pass has on each object it polls (zeroed: none), taken
     // before the pass and dropped after it, when no hook or snapshot is left.
-    struct Handle         few_held[POLL_FEW_NFDS];
+    struct Handle        *few_held;     // `nfew` of them, the caller's frame
 };
 
 struct poll_slots {
     struct poll_call *c;
-    struct poll_slot  few[POLL_FEW_NFDS];
+    struct poll_slot *few;
 };
 
 static struct poll_far *far_of(const struct poll_call *c, u64 i) {
-    i -= POLL_FEW_NFDS;
+    i -= c->nfew;
     return &c->far[i / POLL_FAR_A_PAGE][i % POLL_FAR_A_PAGE];
 }
 
 static struct poll_slot *slot_of(struct poll_slots *s, u64 i) {
-    return i < POLL_FEW_NFDS ? &s->few[i] : &far_of(s->c, i)->slot;
+    return i < s->c->nfew ? &s->few[i] : &far_of(s->c, i)->slot;
 }
 
 static struct Handle *held_of(struct poll_call *c, u64 i) {
-    return i < POLL_FEW_NFDS ? &c->few_held[i] : &far_of(c, i)->held;
+    return i < c->nfew ? &c->few_held[i] : &far_of(c, i)->held;
 }
 
-static u64 far_pages(u64 nfds) {
-    if (nfds <= POLL_FEW_NFDS) return 0;
-    return (nfds - POLL_FEW_NFDS + POLL_FAR_A_PAGE - 1) / POLL_FAR_A_PAGE;
+static u64 far_pages(const struct poll_call *c) {
+    if (c->nfds <= c->nfew) return 0;
+    return (c->nfds - c->nfew + POLL_FAR_A_PAGE - 1) / POLL_FAR_A_PAGE;
+}
+
+static bool call_continued(const struct poll_call *c) {
+    return c->until_cont && __atomic_load_n(&c->until_cont->job_continued, __ATOMIC_ACQUIRE);
 }
 
 static void far_free(struct poll_call *c, u64 pages) {
@@ -587,7 +621,7 @@ static void far_free(struct poll_call *c, u64 pages) {
 
 // False, with nothing held, without memory.
 static bool far_alloc(struct poll_call *c) {
-    const u64 pages = far_pages(c->nfds);
+    const u64 pages = far_pages(c);
     c->far = NULL;
     if (pages == 0) return true;
     c->far = proc_call_alloc(c->p, PAGE_SIZE);
@@ -601,10 +635,11 @@ static bool far_alloc(struct poll_call *c) {
 
 static void slots_init(struct poll_slots *s, struct poll_call *c) {
     s->c = c;
+    c->park.due_ns = 0;
     for (u64 i = 0; i < c->nfds; i++) {
         struct poll_slot *e = slot_of(s, i);
-        poll_waiter_init(&e->waiter, &c->rendez);
-        e->snap = (struct poll_snap){ .rendez = &c->rendez };
+        poll_waiter_init_park(&e->waiter, &c->park);
+        e->snap = (struct poll_snap){ .rendez = &c->park.rendez };
     }
 }
 
@@ -618,7 +653,7 @@ static int poll_cond_any_flagged(void *arg) {
     for (u64 i = 0; i < s->c->nfds; i++) {
         if (slot_of(s, i)->waiter.ready) return 1;
     }
-    return 0;
+    return call_continued(s->c) ? 1 : 0;
 }
 
 // A cond that is never true, so a wait on it can only end on its deadline, a
@@ -668,12 +703,18 @@ static void poll_resolve_one(struct Proc *p, struct pollfd *pfd, struct Spoor *p
         pfd->revents = (s16)(pfd->events & POLL_REQUESTABLE);
         break;
     }
+    case KOBJ_IRQ:
+        // To poll it is to wait on it, so it asks for WAIT's right.
+        if (held->rights & RIGHT_SIGNAL) return;
+        break;
     case KOBJ_SRV:
     case KOBJ_LOOM:
+    case KOBJ_ACCOUNT:             // its list is everybody's and is never freed
+    case KOBJ_ACCOUNT_WATCH:
         return;
     default:
-        // Every other kobj kind (Burrow / Mmio / Irq / Dma / Interrupt /
-        // Process / Thread / Account) lacks readiness semantics in v1.0.
+        // Every other kobj kind (Burrow / Mmio / Dma / Interrupt / Process /
+        // Thread) has no readiness.
         break;
     }
     handle_put(held);              // zeroes it
@@ -712,6 +753,19 @@ static void poll_scan_one(struct pollfd *pfd, const struct Handle *held,
         // Meaningful on an SQPOLL ring, whose kthread posts CQEs without ENTER.
         pfd->revents = (s16)loom_poll((struct Loom *)held->obj, pfd->events, pw_or_null);
         break;
+    case KOBJ_IRQ:
+        pfd->revents = (s16)kobj_irq_poll((struct KObj_IRQ *)held->obj, pfd->events, pw_or_null);
+        break;
+    case KOBJ_ACCOUNT: {
+        struct MemoryAccount *a = (struct MemoryAccount *)held->obj;
+        pfd->revents = account_poll(a, &a->control, pfd->events, pw_or_null);
+        break;
+    }
+    case KOBJ_ACCOUNT_WATCH: {
+        struct account_watch *w = (struct account_watch *)held->obj;
+        pfd->revents = account_poll(w->account, &w->read, pfd->events, pw_or_null);
+        break;
+    }
     default:
         break;                     // nothing held: answered already
     }
@@ -818,7 +872,7 @@ static int poll_settle(struct poll_slots *slots, u64 sent_ns) {
         }
         if (!out && !unsent) return 0;
         u64 wake = (unsent && resend_at < limit) ? resend_at : limit;
-        if (tsleep(&c->rendez, poll_cond_settled, slots, wake) == TSLEEP_INTR) return -1;
+        if (tsleep(&c->park.rendez, poll_cond_settled, slots, wake) == TSLEEP_INTR) return -1;
     }
 }
 
@@ -872,11 +926,11 @@ u64 poll_deadline_at(u64 now_ns, s64 timeout_ms) {
 }
 
 // One pass, from the scan to the sweep, with its park where nothing is ready. True:
-// the call is over, with *out. False: something woke it, so go round. The slots stand
-// in this frame, so it is never inlined, and nothing here drops an object ref.
-static __attribute__((noinline)) bool poll_pass(struct poll_call *c, s64 *out) {
+// the call is over, with *out. False: something woke it, so go round. Nothing here
+// drops an object ref.
+static bool poll_pass(struct poll_call *c, struct poll_slot *few, s64 *out) {
     struct pollfd *kfds = c->kfds;
-    struct poll_slots slots;
+    struct poll_slots slots = { .few = few };
     slots_init(&slots, c);
     struct Thread *t = current_thread();
     bool over = true;
@@ -944,6 +998,10 @@ static __attribute__((noinline)) bool poll_pass(struct poll_call *c, s64 *out) {
     // readiness, so the park is bounded by the retry timer (poll
     // buggy_no_retry); its expiry is a wake like any other.
     u64 park_dl = c->deadline_ns;
+    // What falls due by the clock has no producer to walk its list: the park
+    // ends then, and the pass after it samples (specs/poll_due.tla Park).
+    u64 due = c->park.due_ns;
+    if (due != 0 && (park_dl == 0 || due < park_dl)) park_dl = due;
     if (any_remote && !poll_arm_remote(&slots)) {
         u64 retry = timer_now_ns() + POLL_ARM_RETRY_NS;
         if (park_dl == 0 || retry < park_dl) park_dl = retry;
@@ -953,7 +1011,7 @@ static __attribute__((noinline)) bool poll_pass(struct poll_call *c, s64 *out) {
         __atomic_fetch_add(&g_poll_slept, 1u, __ATOMIC_RELAXED);
         c->parked = true;
     }
-    int ts = tsleep_noteintr(&c->rendez, poll_cond_any_flagged, &slots, park_dl);
+    int ts = tsleep_noteintr(&c->park.rendez, poll_cond_any_flagged, &slots, park_dl);
 
     // #811 (ARCH §8.8.1): death-interrupted -> the Proc is group-
     // terminating. No re-sample (the Thread dies at its EL0-return
@@ -971,7 +1029,7 @@ static __attribute__((noinline)) bool poll_pass(struct poll_call *c, s64 *out) {
     // Whatever tsleep returned, go round: a flag is a HINT (the list it
     // sits on is walked for every event on the object, asked-about or not,
     // and a competing reader can drain what readied it before we look),
-    // and TIMEDOUT may be the retry timer's rather than the call's (poll
+    // and TIMEDOUT may be the retry timer's or a due time's rather than the call's (poll
     // buggy_retry_is_timeout) -- whether the call has timed out is the next
     // pass's `expired`, read off the clock. Every pass RE-REGISTERS: every
     // hook comes off its list, then each local fd's .poll runs with a clear
@@ -988,35 +1046,40 @@ sweep:
     return over;
 }
 
+// The slots stand in these two frames, so neither is ever inlined. The second is for a
+// wait at the bottom of a read, which has no room for the slots of the first.
+static __attribute__((noinline)) bool pass_few(struct poll_call *c, s64 *out) {
+    struct poll_slot few[POLL_FEW_NFDS];
+    return poll_pass(c, few, out);
+}
+static __attribute__((noinline)) bool pass_one(struct poll_call *c, s64 *out) {
+    struct poll_slot one;
+    return poll_pass(c, &one, out);
+}
+
 s64 sys_poll_for_proc(struct Proc *p, struct pollfd *kfds, u64 nfds,
                       s64 timeout_ms) {
     return sys_poll_for_proc_spoors(p, kfds, nfds, timeout_ms, NULL);
 }
 
-s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
-                             s64 timeout_ms, struct Spoor *const *pre) {
-    if (!p)                                   return -1;
-    if (nfds == 0 || nfds > POLL_MAX_NFDS)    return -1;
-    if (!kfds)                                return -1;
+// The caller has filled in p, kfds, nfds, nfew, few_held, timeout_ms and until_cont. A copy
+// for each, with the one pass it uses: a call of either from here would put the slots of
+// pass_few on the chain of a read.
+static inline __attribute__((always_inline))
+s64 poll_run(struct poll_call *c, struct Spoor *const *pre, const bool one) {
+    c->parked = false;
+    rendez_init(&c->park.rendez);
+    if (!far_alloc(c)) return -(s64)T_E_NOMEM;
 
-    struct poll_call c;
-    c.p          = p;
-    c.kfds       = kfds;
-    c.nfds       = nfds;
-    c.timeout_ms = timeout_ms;
-    c.parked     = false;
-    rendez_init(&c.rendez);
-    if (!far_alloc(&c)) return -(s64)T_E_NOMEM;
-
-    c.deadline_ns = poll_deadline_at(timer_now_ns(), timeout_ms);
+    c->deadline_ns = poll_deadline_at(timer_now_ns(), c->timeout_ms);
 
     struct Thread *t = current_thread();
     s64 result = 0;
     for (;;) {
-        for (u64 i = 0; i < nfds; i++)
-            poll_resolve_one(p, &kfds[i], pre ? pre[i] : NULL, held_of(&c, i));
-        const bool over = poll_pass(&c, &result);
-        for (u64 i = 0; i < nfds; i++) handle_put(held_of(&c, i));
+        for (u64 i = 0; i < c->nfds; i++)
+            poll_resolve_one(c->p, &c->kfds[i], pre ? pre[i] : NULL, held_of(c, i));
+        const bool over = one ? pass_one(c, &result) : pass_few(c, &result);
+        for (u64 i = 0; i < c->nfds; i++) handle_put(held_of(c, i));
         if (over) break;
 
         // tsleep's own die-check and stop detour sit BEHIND its cond test: a
@@ -1029,9 +1092,33 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
         if (t->proc && proc_stop_requested(t->proc) &&
             proc_stop_sleeper_park(t) == SLEEP_INTR)
             break;
+        // Behind the stop, which it would otherwise be asked before.
+        if (call_continued(c)) break;
     }
-    far_free(&c, far_pages(nfds));
+    far_free(c, far_pages(c));
     return result;
+}
+
+s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
+                             s64 timeout_ms, struct Spoor *const *pre) {
+    if (!p)                                   return -1;
+    if (nfds == 0 || nfds > POLL_MAX_NFDS)    return -1;
+    if (!kfds)                                return -1;
+    struct Handle    held[POLL_FEW_NFDS];
+    struct poll_call c;
+    c.p = p; c.kfds = kfds; c.nfds = nfds; c.nfew = POLL_FEW_NFDS; c.few_held = held;
+    c.timeout_ms = timeout_ms; c.until_cont = NULL;
+    return poll_run(&c, pre, false);
+}
+
+s64 poll_readable(struct Spoor *sp) {
+    struct Thread   *t   = current_thread();
+    struct pollfd    one = { .fd = 0, .events = POLLIN };
+    struct Handle    held;
+    struct poll_call c;
+    c.p = t->proc; c.kfds = &one; c.nfds = 1; c.nfew = 1; c.few_held = &held;
+    c.timeout_ms = -1; c.until_cont = t;
+    return poll_run(&c, &sp, true);
 }
 
 s64 sys_poll_sleep_for(s64 timeout_ms) {

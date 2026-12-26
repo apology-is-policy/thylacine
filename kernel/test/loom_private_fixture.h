@@ -25,18 +25,17 @@
 #define LP_CHECK(x, msg) do { if (!(x)) { error = msg; goto done; } } while (0)
 
 // The charge-settling range detach, with the discipline vma_detach_range_in
-// requires: as->lock held across the call, and the returned chain of Burrows
-// whose last mapping went handed to burrow_free_deferred AFTER the unlock,
-// because a FILE Burrow's free may sleep. `payer` is what makes this settle at
+// requires: as->lock held across the call, and what the removal leaves
+// finished AFTER the unlock, because a FILE Burrow's free may sleep. `payer` is what makes this settle at
 // all -- passing NULL settles nothing and leaves an eager region charged, which
 // is the safe direction and the wrong one for this fixture.
 static bool lp_detach_settling(struct Proc *p, u64 vaddr, u32 length) {
-    struct Burrow *dead = NULL;
+    struct vma_dead gone = { 0 };
     spin_lock(&p->as->lock);
     int rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
-                                 vaddr, (u64)length, 0, &dead);
+                                 vaddr, (u64)length, 0, &gone);
     spin_unlock(&p->as->lock);
-    burrow_free_deferred(dead);
+    vma_dead_finish(&gone);
     return rc == 0;
 }
 
@@ -426,28 +425,9 @@ static const char *loom_private_fixture(void) {
     // the owner's drop IS the final lifetime drop while a ring is outstanding.
     // Under the pinned leg above, the fixture's own reference makes that drop
     // non-final, so the guard cannot fire there and the mutant stays invisible.
-    // WHAT THIS LEG DOES NOT WITNESS. The mutant below proves the ring TAKES an
-    // image reference; nothing here proves it RELEASES one. A page-granular
-    // gauge looked like the answer -- the final lifetime drop is also what runs
-    // proc_pgtable_destroy, so a reference never released strands whole PAGE
-    // TABLES, which phys_free_pages does see -- and it was written, then taken
-    // back out, because its instrument cannot be made sound HERE. phys_free_pages
-    // reports g_zone0.total_free_pages alone (mm/phys.c:267) and an order-0 free
-    // goes to a per-CPU magazine instead, flags cleared, "magazine ownership, not
-    // free list" (mm/magazines.c:141), so the reading exists only after
-    // magazines_drain_all (mm/magazines.c:163). That walk was unlocked when
-    // this was written; each set is drained under its own lock now, so it is
-    // safe, but it still gives no stable global count: a peer may refill its set
-    // the moment the drain lets go. The tree's other page-accounting tests free
-    // on the CPU they measure from. This leg cannot: the retirer frees the dying
-    // image on whatever CPU it ran on, which makes the cross-CPU pass
-    // LOAD-BEARING for the reading, in a suite that runs after smp_init
-    // (main.c:689 vs :874) with kthreads runnable. A measurement whose instrument
-    // needs a quiescence this fixture cannot establish is not a weaker witness
-    // but a different claim. So release stays OPEN and recorded, and restoring
-    // it wants a production counter, plus an omitted-put-only mutant to show the gauge can redden at
-    // all -- the balanced mutant tests acquisition (astra, yip 0161 t55; the
-    // symmetric discipline the tree does encode is test_cow.c:249-253).
+    // The mutant below proves that the ring TAKES an image reference. That it
+    // gives it back is the release probe's, at the top, which holds one itself
+    // and so can count.
     p = test_proc_make();
     LP_CHECK(p, "unpinned-reap creator allocated");
     l = loom_create_private(p, 2, 2, true);
@@ -519,7 +499,7 @@ static const char *loom_private_fixture(void) {
     LP_CHECK(!p->as->private_rings,
              "the image pin is released at retirement even when the ring lives");
     // The detach must be the CHARGE-SETTLING one. burrow_unmap passes no payer,
-    // so it reaches vma_free_freed and settles nothing: the last mapping would
+    // so it reaches vma_free and settles nothing: the last mapping would
     // free the ring and leave the recorded backing charged forever, and this
     // leg's closing assertion would fail for a reason that has nothing to do
     // with the retirement under test (astra, yip 0161 note 32). burrow_unmap's

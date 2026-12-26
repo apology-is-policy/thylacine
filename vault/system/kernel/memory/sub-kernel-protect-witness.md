@@ -19,7 +19,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-09-23
-updated: 2026-11-04
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -41,7 +41,15 @@ is stopped on the way out, which is what the kernel suite cannot reach from a th
 no user memory. The account is shared with every other Proc while it runs, so a figure is
 asserted only where they cannot move it past the test ([[sub-kernel-accounts]]). Since MM-1c
 The tails leg's child also checks the environment and cwd its spawn named, and the parent prints what it reports. `account_control_legs` adds CHILD and SET_LIMITS from EL0, and spawns `capacity-probe
-account-child` under a new account, whose exit status names the fault.
+account-child` under a new account, whose exit status names the fault. The leg before lifts the limits it set there: a limit
+binds what a program takes to be loaded, so none could start under the one page it ended on. Then a limit of 8 MiB on that
+account and `capacity-probe account-own` twice: it is refused a mapping of 8 MiB, has one of 1 MiB, and
+touches a reservation to within 16 pages of the limit. The first ends there with 0; the second goes on
+64 pages and dies of the fault, status 1, so that only the pages past the limit differ. Then
+`account_debug_legs`, for I-39's account rule: `capacity-probe account-wait` runs under this program's
+account and under the new one, and `capacity-probe account-debug` attaches to one of them, four times. It
+may from the upper account to both, and from the new one to its own; from there to the upper one it is
+`-EACCES`.
 
 ## Contract
 
@@ -222,3 +230,25 @@ control -- a fresh reserve lands at the first base again -- is unchanged.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)
+
+## `under`: a program in an account with a limit (2026-12-25)
+
+`capacity-probe under <program> [argument...]` makes a child account, runs the program in it and takes its limit from
+lines on its own input, which has to be a terminal: ut gives a program that it runs from the console an input that has
+ended, so the scenarios start it as `ptyhost /bin/capacity-probe under ...`. `room N` sets the allocation class's limit
+N MiB above what is taken now, `room -N` below it, `room all` lifts it. `window` opens a window of the probe's own, whose pixels are on no account below, and `no window`
+closes it. `free N` leaves the machine's pool N MiB and less than one more: the probe gives back what it held, reserves as much as
+the headroom of its own account, which has no limit, and touches it a page at a time, never more than half of what is
+still to take before it looks again. So it does not matter in what blocks the memory is free (S29-539: it took blocks of
+1 MiB and more until 2026-12-26, and after a whole boot 208 MiB were left that had none). It says what is left and the
+pressure level; `free all` gives everything back. `blocks` says how much of what is left can be had in blocks of 2 MiB
+and more, which pixels are made of; it asks for all but 32 MiB and gives it back at once. `footprint` says what the account
+has taken, what that was at most since the last such line, looked at each tenth of a second, and what `/ctl/memory`
+has free in the whole machine, and what the kernel holds for the account's programs (META) and they retain. It ends with the program, and says
+the status it passes on. It is the one way to narrow a whole session, whose own account only login can limit; `ls-halcyon-relief.exp`,
+`ls-halcyon-under-pressure.exp` and `ls-halcyon-footprint.exp` run `halcyond --session` with it.
+
+`capacity-probe session` says what account it is on, what that has taken and what it may still have, in KiB, on its
+output and on the serial line. `capacity-probe hold N` attaches N MiB, sets N more aside at the root file system's
+connection, which all sessions share, says the same line and stays until it is ended, or for S seconds with
+`hold N S`; it looks at its bytes each second. joey uses both to look at four sessions at once ([[sub-stratum-boot]]).

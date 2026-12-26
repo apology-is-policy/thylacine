@@ -22,6 +22,9 @@ and generation stamping within the existing 160-byte per-fid reservation. If
 that reservation cannot hold the fields, revise the layout, not the bound.
 Unsupported clients retain the existing lifecycle. Initial adoption is Halcyon
 terminal content; chrome, menus, status/rail and external GL sources are excluded.
+Since 2026-12-25 `gallery` adopts it too, through libtapestry's `Window`, which any
+program with one window can use. An SDL program cannot yet: it may keep the pointer to
+its pixels while the window is hidden (S29-514).
 
 ## Wire contract
 
@@ -47,12 +50,21 @@ E_AGAIN and have no side effects. Authority remains the existing owned ctl;
 a token is a freshness check, not transferable authority. No unbounded retry,
 pending RPC or additional thread is introduced by this extension.
 
+`storage resume TOKEN fund=ID` names the voucher that pays for the new generation (TAPESTRY.md
+18.3a). The client set it aside for the size it last acknowledged. If the pane has another size by
+then, nothing is allocated, the answer is E_AGAIN, the offer ends, and the next one follows
+the client's acknowledgement of the new size, or the pane's return to the size the client has,
+which leaves nothing to acknowledge. A resume without the word is E_INVAL, and its offer
+stands. No other storage line takes the word.
+
 `storage abort TOKEN` discards an unpresented resume generation after mapping
 or setup failure. It is accepted only for the exact resume token, before any
 successful full present. It cannot discard another/newer generation. This
 leaves the semantic surface dormant. One failed resume attempt is reported per
 visible episode; retry follows a subsequent hide/reveal or explicit user retry,
 not every FRAME tick. The protocol must not allocate repeatedly on an idle loop.
+A client whose own account refuses the voucher has sent nothing: the offer stands,
+and the client may answer it later, once it can pay (SHARED-MEMORY-ACCOUNTING 19).
 
 Each weave and present fid captures the current pixel generation at open.
 For opted-in surfaces every geometry read, Tweft request and present validates
@@ -97,7 +109,7 @@ Reveal ordering:
 
 1. Tapestry offers Resume when the same live pane is visible and dormant.
 2. Resume rechecks the token/visibility and allocates one fresh generation at
-   the latest valid target dimensions. Allocation failure keeps the pane and
+   the latest valid target dimensions, or none when a voucher was set aside for others. Allocation failure keeps the pane and
    its terminal state; there is no destroy/close of the semantic surface.
 3. Fresh fids read geometry and map that generation. Partial setup failure
    closes new fids, then Abort retires only that unpresented generation.

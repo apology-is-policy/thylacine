@@ -1,13 +1,14 @@
 ---
 id: seam-kaslr-link-va-unchecked
 type: seam
-status: open
+status: closed
 title: "Two headers each claim the other enforces a cross-check that neither performs"
 surface: [sub-kernel-kaslr, sub-kernel-boot-entry]
 opened-by: chg-2026-08-02-boot-sweep
 tracker: "task #24"
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-26
+closed-by: chg-2026-12-26-the-linker-compares-the-link-address
 ---
 ## What
 
@@ -86,3 +87,12 @@ a silent divergence into a build failure that points at the other copy.
 
 Correct both comments while doing it — the claim that a check exists is what
 would stop someone from adding one.
+
+## As of 2026-12-26
+
+- Closed by [[chg-2026-12-26-the-linker-compares-the-link-address]], in another way than
+  proposed above: `kaslr.c` sets the absolute symbols `c_kernel_link_va` and
+  `c_kernel_window_bits` to C's values, and `kernel.ld` asserts that they are its own. That
+  compares the two sides, where a pin to the literal would only have noticed a change of the
+  C side.
+- The comments in `kaslr.h` and `kernel.ld` say what is checked now, and name the right files.

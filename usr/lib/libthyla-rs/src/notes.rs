@@ -674,6 +674,18 @@ impl PollNote {
         })
     }
 
+    /// Runs `f` with the mask this thread had before [`catch`](Self::catch): what has
+    /// waited comes first, and the class does in there what it does by default. The note
+    /// itself can come too, and then it ends no poll later: look again at what it is about.
+    pub fn let_in<R>(&self, f: impl FnOnce() -> R) -> R {
+        let held = set_mask(self.outside);
+        let r = f();
+        if let Ok(held) = held {
+            let _ = set_mask(held);
+        }
+        r
+    }
+
     pub(crate) fn mask_inside(&self) -> NoteMask {
         self.inside
     }

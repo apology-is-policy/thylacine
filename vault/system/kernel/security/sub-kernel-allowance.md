@@ -14,7 +14,7 @@ locks: []
 abis: []
 design: ["docs/MENAGERIE.md section 4", "specs/allowance.tla"]
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -59,9 +59,11 @@ cannot slip a handle through a gate that is being closed. That is the spec's
 
 The number comes before the lock because the handle table grows on demand
 ([[sub-kernel-handle]]): a table with no room allocates, and that may sleep.
-`handle_install_reserved` takes the handle-table lock alone and never sleeps,
-so it is what runs under the allowance lock. A revoke that won gives the
-number back. The order is `al->lock -> handle-table lock`; nothing takes them the other way round, so
+`handle_install_claimed` takes the handle-table lock alone and never sleeps,
+so it is what runs under the allowance lock. A DMA buffer is also a claim on the
+driver's account ([[sub-kernel-retention]]), and a claim allocates, so it is taken after the number
+and before the lock (`handle_claim`), and the install says it has been paid. A revoke that won gives
+both back, and a claim refused for want of memory gives back the number (`-T_E_NOMEM`). The order is `al->lock -> handle-table lock`; nothing takes them the other way round, so
 it is acyclic.
 
 **Revocation is folded into termination.** `proc_revoke_allowance` is called
@@ -163,7 +165,8 @@ p's allowance at p's next commit, before the re-check: the race a device
 removal wins, out of a test's reach otherwise. It is keyed on one Proc and
 spent once, so another Proc's create cannot consume it; arming NULL disarms.
 `hw_create_fault_arm_for_test(f, p)` lives beside it on the same terms: it arms
-one fault for p's next hardware create -- an allocation that fails, a PCI claim
+one fault for p's next hardware create -- an allocation that fails, the second of a DMA
+object's blocks that fails, a PCI claim
 table with no free slot, a transport that does not reset -- and
 `hw_create_fault_take_for_test(f)`, called at that step in `mmio_handle.c`,
 `irqfwd.c`, `dma_handle.c` and `pci_handle.c`, spends it for the current Proc
@@ -171,7 +174,8 @@ only ([[sub-kernel-hwcap]]).
 `kernel/test/test_allowance.c` drives the gate, the commit, confer, clone and
 free, and, for each hardware create, the three refusals of authority -- no
 capability, outside the allowance, a revoke at the commit -- each one
-variable away from a create that commits.
+variable away from a create that commits. `allowance.dma_handle_pays_retention` asks what a narrowed
+commit costs: nothing when it fails, whichever way, and the buffer's size when it stands.
 
 ## Performance
 

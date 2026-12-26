@@ -1,0 +1,201 @@
+From 39e2108887fe0674a902a6dbf14e801884dddddd Mon Sep 17 00:00:00 2001
+From: Michal Frdlik <michaelf.ms@gmail.com>
+Date: Thu, 24 Dec 2026 23:54:48 +0100
+Subject: [PATCH] thylacine: a buffer's guest memory is paid for by its program
+
+tapestryd allocates the guest memory of every buffer a context makes, and
+paid for it too. warp_bo_create now sets the memory aside on the program's
+own memory account with a voucher, and names the voucher in the create3d
+line. The kernel then charges the program until the buffer is gone.
+
+Buffers are many and small, so one voucher of a kernel block (2 MiB) serves
+until it has less left than the next buffer takes; then it is closed and the
+next one is made. A buffer comes off the count before the answer is known: a
+create that the device refused has spent the voucher, one that the server
+refused has not, and the answer does not say which. So the server never
+finds a voucher short, and the rest goes back at the close.
+
+When the account refuses a whole block, just what the buffer takes is asked
+for. When it refuses that, there is no buffer, and the server is not asked
+to pay in the program's place. Where nobody can have a voucher the line goes
+without the word, and the server decides.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01V8fxs9niyqYncuqxNzuUvx
+---
+ .../winsys/virgl/thylacine/warp_client.c      | 85 ++++++++++++++++++-
+ .../winsys/virgl/thylacine/warp_client.h      | 16 +++-
+ 2 files changed, 99 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/winsys/virgl/thylacine/warp_client.c b/src/gallium/winsys/virgl/thylacine/warp_client.c
+index c8af807..57c584f 100644
+--- a/src/gallium/winsys/virgl/thylacine/warp_client.c
++++ b/src/gallium/winsys/virgl/thylacine/warp_client.c
+@@ -13,6 +13,7 @@
+ #include <string.h>
+ #include <time.h>
+ 
++#include <thyla/account.h>
+ #include <thyla/syscall.h>
+ 
+ #include "warp_client.h"
+@@ -413,6 +414,79 @@ static void warp_diag_once(struct warp_conn *w, const char *arm,
+            arm, target, vformat, width, height, last_level, size);
+ }
+ 
++/* The kernel's block: a buffer takes whole ones, and a last one of a power of
++ * two of pages (kobj_dma_plan_pages). Also what a voucher is made for when the
++ * buffer that needs it takes less. */
++#define WARP_BLOCK (2u * 1024u * 1024u)
++
++static uint64_t bo_takes(uint32_t size)
++{
++   uint64_t rest = size % WARP_BLOCK;
++   uint64_t last = rest ? WARP_PAGE : 0;
++   while (last < rest)
++      last <<= 1;
++   return size - rest + last;
++}
++
++static long voucher_call(unsigned long op, struct t_account_voucher_rec *r)
++{
++   r->h.version = T_ACCOUNT_VERSION;
++   r->h.size = sizeof(*r);
++   return t_account(T_ACCOUNT_SELF, op, r, sizeof(*r));
++}
++
++static void voucher_close(struct warp_conn *w)
++{
++   struct t_account_voucher_rec r = { .conn = (int)w->root, .id = w->voucher };
++   if (w->voucher != 0)
++      (void)voucher_call(T_VOUCHER_CLOSE, &r);
++   w->voucher = w->voucher_left = 0;
++}
++
++static long voucher_create(struct warp_conn *w, uint64_t bytes)
++{
++   struct t_account_voucher_rec r = { .conn = (int)w->root,
++                                      .cls = T_CLASS_ALLOC, .bytes = bytes };
++   long rc = voucher_call(T_VOUCHER_CREATE, &r);
++   if (rc == 0) {
++      w->voucher = r.id;
++      w->voucher_left = bytes;
++   }
++   return rc;
++}
++
++/* Writes the word that names who pays for a buffer of `size` bytes, or none
++ * where no voucher can be had, whoever asks: then the server decides. Call it
++ * right before the create, with the caller's lock held from here to the
++ * answer, because other threads draw on the same voucher.
++ *
++ * The buffer comes off voucher_left whatever the answer will be. A create that
++ * is refused may have spent it, when the device refused and not the server,
++ * and the answer does not say. So the server never finds the voucher short,
++ * and what was not spent goes back when the voucher is closed.
++ *
++ * Returns 0, or the errno with which the account refused. */
++static long bo_pay(struct warp_conn *w, uint32_t size, char *word, size_t cap)
++{
++   const uint64_t takes = bo_takes(size);
++   long rc = 0;
++
++   word[0] = '\0';
++   if (w->voucher == 0 || w->voucher_left < takes) {
++      voucher_close(w);
++      rc = voucher_create(w, takes > WARP_BLOCK ? takes : WARP_BLOCK);
++      if (rc == -ENOMEM && takes < WARP_BLOCK)
++         rc = voucher_create(w, takes); /* no room for a whole block */
++   }
++   if (rc == -EBADF || rc == -ENOSPC || rc == -EAGAIN)
++      return 0;
++   if (rc != 0)
++      return rc;
++   w->voucher_left -= takes;
++   snprintf(word, cap, " fund=%016llx", (unsigned long long)w->voucher);
++   return 0;
++}
++
+ uint32_t warp_bo_create(struct warp_conn *w,
+                         uint32_t target, uint32_t vformat, uint32_t vbind,
+                         uint32_t width, uint32_t height, uint32_t depth,
+@@ -427,6 +501,7 @@ uint32_t warp_bo_create(struct warp_conn *w,
+    uint32_t bo, size;
+    long long rid;
+    long rc;
++   int len;
+ 
+    if (w->wedged)
+       return 0;
+@@ -436,7 +511,7 @@ uint32_t warp_bo_create(struct warp_conn *w,
+    size = *size_inout ? *size_inout : 1;
+    size = (size + (WARP_PAGE - 1)) & ~(WARP_PAGE - 1);
+ 
+-   snprintf(verb, sizeof(verb),
++   len = snprintf(verb, sizeof(verb),
+             "create3d %u %u %u %u %u %u %u %u %u %u %u",
+             target, vformat, vbind, width, height, depth, array_size,
+             last_level, nr_samples, flags, size);
+@@ -451,6 +526,13 @@ uint32_t warp_bo_create(struct warp_conn *w,
+       /* The server consumes the mint on a refused create3d (#218), one that
+        * a stall kept included: nothing lingers in the ctx's bos[] to starve
+        * later mints, and asking again mints again. */
++      rc = bo_pay(w, size, verb + len, sizeof(verb) - (size_t)len);
++      if (rc != 0) {
++         warp_bo_destroy(w, bo, -1); /* the mint, which nothing consumed */
++         warp_diag_once(w, "voucher", target, vformat, width, height,
++                        last_level, size);
++         return 0;
++      }
+       snprintf(path, sizeof(path), "ctx/%u/bo/%u/ctl", w->ctx, bo);
+       rc = write_verb_rc(w->root, path, verb);
+    } while (rc == -EAGAIN && mint_again(w, &again));
+@@ -1068,6 +1150,7 @@ fail:
+ void warp_close(struct warp_conn *w)
+ {
+    char path[64];
++   voucher_close(w);
+    if (w->ctx != 0 && w->root >= 0) {
+       snprintf(path, sizeof(path), "ctx/%u/ctl", w->ctx);
+       (void)write_verb(w->root, path, "destroy");
+diff --git a/src/gallium/winsys/virgl/thylacine/warp_client.h b/src/gallium/winsys/virgl/thylacine/warp_client.h
+index a791eaa..0889953 100644
+--- a/src/gallium/winsys/virgl/thylacine/warp_client.h
++++ b/src/gallium/winsys/virgl/thylacine/warp_client.h
+@@ -60,6 +60,14 @@
+  * stall lasts for hundreds of milliseconds, sometimes for seconds, and a
+  * dropped submission or a refused context costs the program its GPU for good.
+  *
++ * Paying. The server allocates a buffer's guest memory, and the program that
++ * has it allocated pays: warp_bo_create sets memory aside on the program's own
++ * account with a voucher and names the voucher in the create (Thylacine's
++ * SHARED-MEMORY-ACCOUNTING.md section 17). Buffers are many and small, so one
++ * voucher serves until it has less left than the next one takes. When the
++ * account refuses, there is no buffer: the server is not asked to pay for what
++ * the program may not have.
++ *
+  * Errors: functions return 0/-1 (or a pointer/NULL); a hard transport
+  * failure or a poisoned context LATCHES the connection (warp_wedged())
+  * so a submit-drop can never silently corrupt downstream rendering.
+@@ -101,6 +109,11 @@ struct warp_conn {
+    bool ledger_warned; /* one-shot: the #210 conservation clamp fired */
+    bool build_diag_said; /* one-shot: first refused BO create named */
+    bool xfer_warned;  /* one-shot: first failed transfer named */
++   /* What pays for the buffers' guest memory: a voucher on this program's
++    * memory account, which warp_bo_create draws on for buffer after buffer.
++    * 0: none. voucher_left is never more than it has. */
++   uint64_t voucher;
++   uint64_t voucher_left;
+    /* Called around each wait for a refused mint, which may last as long as a
+     * stall does, so that the caller can let go of the lock it calls with: the
+     * program's other threads go on. Set after warp_open (which clears them);
+@@ -150,7 +163,8 @@ long warp_read_venus_caps(struct warp_conn *w, void *buf, unsigned long len);
+  * to the page here (the seam refuses unaligned backings). On success
+  * returns the BO public id (>= 1) and stores the device-global resource
+  * id — the value command streams name — in *res_id. Returns 0 on
+- * failure (E_NOMEM at the bo-cap, E_IO on implausible geometry). */
++ * failure (E_NOMEM at the bo-cap, E_IO on implausible geometry, or the
++ * program's memory account has no room for the backing). */
+ uint32_t warp_bo_create(struct warp_conn *w,
+                         uint32_t target, uint32_t vformat, uint32_t vbind,
+                         uint32_t width, uint32_t height, uint32_t depth,

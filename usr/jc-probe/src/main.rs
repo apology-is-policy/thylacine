@@ -4,13 +4,10 @@
 // the slave (the ptyhost shape, minus the pumps -- the probe IS the outer
 // terminal), and script the job-control ladder against the master.
 //
-// The stoppable foreground job is `debug-child tick` (NOT `cat`): a v1.0 pts
-// has no foreground-read arbitration (TTIN), so a stopped job holding an
-// outstanding terminal READ would steal the shell's subsequent input off the
-// shared pts slave. The tick child only writes, holds no terminal read, and
-// stops/resumes cleanly -- so it exercises the whole stop/report/resume
-// machinery without depending on TTIN (the documented follow-up; see
-// docs/reference/136-ptyfs.md "Known caveats"). It is ended by `^C`, never by
+// The stoppable foreground job is `debug-child tick`: it only writes, so what
+// those legs show is the stop/report/resume machinery and nothing of who may
+// read the terminal. That is the cat legs' subject (PTY-DESIGN 4.2). The tick
+// child is ended by `^C`, never by
 // its own limit (60 s, past the watchdog): a short job's wall deadline keeps
 // running WHILE the job is stopped, so the stop window and the post-resume
 // window both race the expiry -- the PTY-4e F2 right edge, and the repro
@@ -54,6 +51,24 @@
 //          Post-resume signal delivery, the F4 leg -- no deadline reliance.
 //   health `echo fgok | tr a-z A-Z` -> FGOK (the shell owns the terminal and
 //          still runs pipelines after the whole stop/resume cycle)
+//   catstop `^Z` on a `cat` that waits for a line. The next line goes to the
+//          SHELL, which runs it (TYPED); after `fg` the next one goes to cat.
+//          A reader that waited in ptyfs would take the shell's line: its read
+//          was let through while it was in front, and a stop does not recall it.
+//   ahead  The same with the `^Z` and the shell's line in ONE write, so no time
+//          passes between the stop and the line behind it (AHEAD).
+//   ttin   `cat &` reads the terminal from behind: `tty:ttin` stops it. `wait`
+//          ends at the stop with 149, 128 + SIGTTIN, and the next prompt says
+//          `Stopped (tty input)`. `fg` gives it the terminal: it reads a line.
+//   eof    `^D` in line mode (PTY-DESIGN 5): after text it hands the text to
+//          `cat`, on an empty line it ends cat's input, and cat ends with 0
+//          (EOFWAS-0; a `^C` gives 130). Then a `^D` at a job that reads
+//          nothing, and `^C`: it must not reach the prompt behind the job, where
+//          it is the key that ends the session (ALIVE).
+//   nested A shell inside a script. The one that leaves gives the terminal back
+//          to the script's group, whose next command reads it. Then the script is
+//          stopped under the shell: the outer shell has the terminal, the inner
+//          one ends at its first read, and must not hand the terminal on.
 //   spinint `debug-child spin-tty` writes SPINNING and spins with no syscall;
 //          `^C` must end it and give a prompt. Only an IRQ return reaches a
 //          thread that never traps (ARCH 8.8.3, #964: the IRQ tail had no
@@ -83,7 +98,9 @@
 extern crate alloc;
 
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use core::time::Duration;
 use libthyla_rs::fs::{self, File, OpenOptions};
 use libthyla_rs::io::{Read, Write};
@@ -119,6 +136,8 @@ const TICK: &[u8] = b"TICK";
 /// count of polls, so a slow guest cannot stretch it past the watchdog.
 const HANDOFF_POLL: Duration = Duration::from_millis(5);
 const HANDOFF_LIMIT: Duration = Duration::from_secs(8);
+/// Sixteen in that limit, which the redraws of a line leave room for in the terminal's 4 KiB.
+const KEY_EVERY: Duration = Duration::from_millis(500);
 
 /// A pause AFTER a job is known to hold the terminal, for the spin legs' own
 /// reason (a spinner past its write's return tail). Nothing fails if it is too
@@ -131,7 +150,7 @@ const SETTLE: Duration = Duration::from_millis(400);
 const MASK_HOLD_TICKS: usize = 3;
 
 /// The silent-hang watchdog (PTY-4e F2): a mis-routed signal leaves the ladder
-/// blocked in `t_read` with no further bytes ever arriving -- ptyfs is
+/// blocked in `t_read` with no further bytes ever arriving -- the master is
 /// deliberately non-QTPOLL, so no read timeout exists. 40 s covers heavy-host
 /// dilation while still converting a hang into a clean named FAIL well inside
 /// the 90 s boot timeout.
@@ -147,18 +166,58 @@ const WATCHDOG_STACK: u64 = 32 * 1024;
 /// slow-but-passing run (the [PASS-print .. process-exit] tail racing the
 /// 25 s mark, or a dilated-host ladder) is never converted into a FAIL by
 /// the watchdog's exit_group beating the main thread's own exit.
-static WD_DISARM: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static WD_DISARM: AtomicBool = AtomicBool::new(false);
+
+/// What the watchdog can say of a silent hang: the step that waits, and the last bytes the
+/// terminal gave. The main thread writes them and the watchdog reads them while it is parked.
+static STEP: [AtomicU8; 32] = [const { AtomicU8::new(0) }; 32];
+static SEEN: [AtomicU8; 512] = [const { AtomicU8::new(0) }; 512];
+static SEEN_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn note_step(step: &str) {
+    for (i, slot) in STEP.iter().enumerate() {
+        slot.store(step.as_bytes().get(i).copied().unwrap_or(0), Ordering::Relaxed);
+    }
+}
+
+fn note_seen(bytes: &[u8]) {
+    let at = SEEN_LEN.load(Ordering::Relaxed);
+    for (i, &b) in bytes.iter().enumerate() {
+        SEEN[(at + i) % SEEN.len()].store(b, Ordering::Relaxed);
+    }
+    SEEN_LEN.store(at + bytes.len(), Ordering::Release);
+}
+
+fn say_where_it_hangs() {
+    let step: Vec<u8> =
+        STEP.iter().map(|b| b.load(Ordering::Relaxed)).take_while(|&b| b != 0).collect();
+    let end = SEEN_LEN.load(Ordering::Acquire);
+    let tail: Vec<u8> = (end.saturating_sub(SEEN.len())..end)
+        .map(|i| SEEN[i % SEEN.len()].load(Ordering::Relaxed))
+        .collect();
+    t_putstr(&format!(
+        "jc-probe: it waits at {}; the terminal's last bytes: \"{}\"\n",
+        String::from_utf8_lossy(&step),
+        tail.escape_ascii()
+    ));
+    let mut procs = String::new();
+    if File::open("/ctl/procs").and_then(|mut f| f.read_to_string(&mut procs)).is_ok() {
+        for line in procs.lines() {
+            t_putstr(&format!("jc-probe: procs: {}\n", line));
+        }
+    }
+}
 
 extern "C" fn watchdog_main(_arg: u64) {
     let _ = libthyla_rs::time::sleep(Duration::from_secs(WATCHDOG_SECS));
-    if WD_DISARM.load(core::sync::atomic::Ordering::Acquire) {
+    if WD_DISARM.load(Ordering::Acquire) {
         // The ladder passed while we slept: exit just this thread and let
         // the main thread's exit carry the real status.
         // SAFETY: `!`-returning SVC.
         unsafe { libthyla_rs::t_thread_exit() }
     }
     t_putstr("jc-probe: FAIL (watchdog -- a leg hung silently)\n");
+    say_where_it_hangs();
     // SAFETY: `!`-returning SVC.
     unsafe { t_exit_group(3) }
 }
@@ -197,6 +256,59 @@ fn await_terminal(mfd: i64, shell_fg: i64, to_job: bool, leg: &str) -> bool {
     } else {
         ": ut never took the terminal back)\n"
     });
+    false
+}
+
+/// Wait until a group that is none of `known` has the terminal, and say which.
+fn await_new_group(mfd: i64, known: &[i64], leg: &str) -> Option<i64> {
+    let start = Instant::now();
+    while start.elapsed() < HANDOFF_LIMIT {
+        // SAFETY: SVC wrapper on the live master.
+        let fg = unsafe { t_tty_get_fg(mfd) };
+        if fg > 0 && !known.contains(&fg) {
+            return Some(fg);
+        }
+        let _ = libthyla_rs::time::sleep(HANDOFF_POLL);
+    }
+    t_putstr(&format!("jc-probe: FAIL ({}: no new group took the terminal)\n", leg));
+    None
+}
+
+fn await_group(mfd: i64, group: i64, leg: &str) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < HANDOFF_LIMIT {
+        // SAFETY: SVC wrapper on the live master.
+        if unsafe { t_tty_get_fg(mfd) } == group {
+            return true;
+        }
+        let _ = libthyla_rs::time::sleep(HANDOFF_POLL);
+    }
+    t_putstr(&format!("jc-probe: FAIL ({}: group {} never had the terminal)\n", leg, group));
+    false
+}
+
+/// Wait until `pid`, a shell that is behind, has ended: a zombie, or reaped. It ends at a read,
+/// which it makes when it sees that there is something to read. The shell in front can have taken
+/// all of that before it looks, so a space is typed now and then.
+fn await_end(d: &Driver, pid: i64, leg: &str) -> bool {
+    let start = Instant::now();
+    let mut keys = 0;
+    while start.elapsed() < HANDOFF_LIMIT {
+        let mut status = String::new();
+        let read = File::open(&format!("/proc/{}/status", pid))
+            .and_then(|mut f| f.read_to_string(&mut status));
+        if read.is_err() || status.contains("ZOMBIE") {
+            return true;
+        }
+        if start.elapsed() >= KEY_EVERY * (keys + 1) {
+            keys += 1;
+            if !d.send(b" ", leg) {
+                return false;
+            }
+        }
+        let _ = libthyla_rs::time::sleep(HANDOFF_POLL);
+    }
+    t_putstr(&format!("jc-probe: FAIL ({}: the inner shell did not end)\n", leg));
     false
 }
 
@@ -377,6 +489,7 @@ struct Driver {
 
 impl Driver {
     fn send(&self, b: &[u8], leg: &str) -> bool {
+        note_step(leg);
         // SAFETY: SVC wrapper; b is a valid slice, mfd the live master.
         let ok = unsafe { t_write(self.mfd, b.as_ptr(), b.len()) } == b.len() as i64;
         if !ok {
@@ -391,6 +504,7 @@ impl Driver {
     /// accumulated SINCE `mark`. Bounded by MAX_READS_PER_LEG (chatty streams)
     /// + the watchdog (silent ones).
     fn read_until(&mut self, mark: usize, needle: &[u8], count: usize, leg: &str) -> bool {
+        note_step(leg);
         let mut reads = 0;
         loop {
             if occurrences(&self.acc[mark..], needle) >= count {
@@ -411,6 +525,7 @@ impl Driver {
                 t_putstr("\n");
                 return false;
             }
+            note_seen(&b[..n as usize]);
             self.acc.extend_from_slice(&b[..n as usize]);
             reads += 1;
         }
@@ -436,6 +551,7 @@ impl Driver {
         bad: &str,
         leg: &str,
     ) -> bool {
+        note_step(leg);
         let mut reads = 0;
         loop {
             // Name the token that fired. "precondition never held" was true but
@@ -469,6 +585,7 @@ impl Driver {
                 t_putstr("\n");
                 return false;
             }
+            note_seen(&b[..n as usize]);
             self.acc.extend_from_slice(&b[..n as usize]);
             reads += 1;
         }
@@ -476,7 +593,7 @@ impl Driver {
 
     /// How many times `needle` occurs since `mark`. The quiet-window assertion
     /// reads this AFTER a positively-terminated window, never as a blocking
-    /// wait -- ptyfs is non-QTPOLL, so "read and hope nothing comes" would park
+    /// wait -- the master is non-QTPOLL, so "read and hope nothing comes" would park
     /// forever exactly when the code under test is WORKING.
     fn count_since(&self, mark: usize, needle: &[u8]) -> usize {
         occurrences(&self.acc[mark..], needle)
@@ -484,6 +601,7 @@ impl Driver {
 
     /// Read until EOF (the exit leg). True iff EOF arrived within bounds.
     fn read_to_eof(&mut self, leg: &str) -> bool {
+        note_step(leg);
         let mut reads = 0;
         loop {
             if reads >= MAX_READS_PER_LEG {
@@ -498,6 +616,7 @@ impl Driver {
             if n <= 0 {
                 return true;
             }
+            note_seen(&b[..n as usize]);
             self.acc.extend_from_slice(&b[..n as usize]);
             reads += 1;
         }
@@ -514,6 +633,120 @@ impl Driver {
             .position(|w| w == needle)
             .map(|i| mark + i + needle.len())
     }
+}
+
+/// A `cat` in front gets `line` and writes it back: once as the terminal's echo
+/// of the typing, once as cat's own output.
+fn cat_answers(d: &mut Driver, line: &[u8], leg: &str) -> bool {
+    let m = d.mark();
+    d.send(line, leg) && d.send(b"\r", leg) && d.read_until(m, line, 2, leg)
+}
+
+/// `^C` ends the `cat` in front, and ut has the terminal again.
+fn cat_ends(d: &mut Driver, shell_fg: i64, leg: &str) -> bool {
+    let m = d.mark();
+    d.send(&[0x03], leg)
+        && d.read_until(m, PROMPT, 1, leg)
+        && await_terminal(d.mfd, shell_fg, false, leg)
+}
+
+/// The nested rung's script. It says when it runs, and reading up to that empties the
+/// master's ring of the editor's redraws. Its first `head` ends with a line, so the script's
+/// group is known before the shell inside takes the terminal.
+const NEST_PATH: &str = "/jc-nest.ut";
+const NEST_SCRIPT: &[u8] = b"echo nesting | tr a-z A-Z\nhead -n 1\nut\nhead -n 1\n";
+const NEST_LINE: &[u8] = b"ut /jc-nest.ut\r";
+
+/// As `cat_answers`, and the offset just past the answer: what follows can come in the
+/// same read, so a mark taken afterwards may lie behind it.
+fn answered(d: &mut Driver, line: &[u8], leg: &str) -> Option<usize> {
+    let m = d.mark();
+    if !cat_answers(d, line, leg) {
+        return None;
+    }
+    let echo = d.past(m, line)?;
+    d.past(echo, line)
+}
+
+/// Runs the script up to the prompt of the shell inside it: (the script's group, the
+/// inner shell's).
+fn nest(d: &mut Driver, shell_fg: i64, line: &[u8]) -> Option<(i64, i64)> {
+    let m = d.mark();
+    if !d.send(NEST_LINE, "nested-spawn") || !d.read_until(m, b"NESTING", 1, "nested-spawn") {
+        return None;
+    }
+    let script = await_new_group(d.mfd, &[shell_fg], "nested-script")?;
+    let m = answered(d, line, "nested-first")?;
+    let inner = await_new_group(d.mfd, &[shell_fg, script], "nested-inner")?;
+    d.read_until(m, PROMPT, 1, "nested-inner-prompt")
+        .then_some((script, inner))
+}
+
+/// The script's last command reads `line`, and the outer shell has the terminal again.
+fn nest_ends(d: &mut Driver, shell_fg: i64, line: &[u8]) -> bool {
+    let Some(m) = answered(d, line, "nested-last") else {
+        return false;
+    };
+    d.read_until(m, PROMPT, 1, "nested-end")
+        && await_terminal(d.mfd, shell_fg, false, "nested-end")
+}
+
+fn nested(d: &mut Driver, shell_fg: i64) -> bool {
+    let made = File::create(NEST_PATH).and_then(|mut f| f.write_all(NEST_SCRIPT));
+    if made.is_err() {
+        t_putstr("jc-probe: FAIL (cannot write the script) at leg nested\n");
+        return false;
+    }
+    let ok = nested_gives_back(d, shell_fg) && nested_leaves_alone(d, shell_fg);
+    let _ = fs::remove_file(NEST_PATH);
+    ok
+}
+
+fn nested_gives_back(d: &mut Driver, shell_fg: i64) -> bool {
+    let Some((script, _)) = nest(d, shell_fg, b"nestone") else {
+        return false;
+    };
+    // The inner shell's group is empty once it has gone. Had it kept the terminal, the
+    // script's `head` would read from behind and be stopped.
+    d.send(b"exit\r", "nested-exit")
+        && await_group(d.mfd, script, "nested-back")
+        && nest_ends(d, shell_fg, b"nesttwo")
+}
+
+fn nested_leaves_alone(d: &mut Driver, shell_fg: i64) -> bool {
+    let Some((script, inner)) = nest(d, shell_fg, b"nestthree") else {
+        return false;
+    };
+    let m = d.mark();
+    if !ctl_write(script as i32, b"suspend") {
+        t_putstr("jc-probe: FAIL (the /proc suspend write was refused) at leg nested\n");
+        return false;
+    }
+    // The inner shell ends, and the outer one has only read keys meanwhile: it has run nothing,
+    // after which it would have taken the terminal back whoever had it.
+    if !d.read_until(m, b"Stopped  ut", 1, "nested-stop")
+        || !await_terminal(d.mfd, shell_fg, false, "nested-stop")
+        || !d.send(b"echo outer | tr a-z A-Z", "nested-outer")
+        || !d.read_until(m, b"outer", 1, "nested-outer")
+        || !await_end(d, inner, "nested-inner-end")
+    {
+        return false;
+    }
+    // SAFETY: SVC wrapper on the live master.
+    let has = unsafe { t_tty_get_fg(d.mfd) };
+    if has != shell_fg {
+        t_putstr(&format!("jc-probe: FAIL (nested-inner-end: group {} has the terminal)\n", has));
+        return false;
+    }
+    if !d.send(b"\r", "nested-outer") || !d.read_until(m, b"OUTER", 1, "nested-outer") {
+        return false;
+    }
+    let after = d.past(m, b"OUTER").unwrap_or(m);
+    d.read_until(after, PROMPT, 1, "nested-outer-prompt")
+        && await_terminal(d.mfd, shell_fg, false, "nested-outer")
+        && d.send(b"fg\r", "nested-fg")
+        && await_group(d.mfd, script, "nested-fg")
+        && nest_ends(d, shell_fg, b"nestfour")
 }
 
 fn run() -> i64 {
@@ -718,6 +951,145 @@ fn run() -> i64 {
         return 10;
     }
 
+    // (h1) WHO READS THE TERMINAL (PTY-DESIGN 4.2). `cat` in front waits for a
+    //      line; `^Z`; the line typed next is the shell's. Its only witness is
+    //      uppercase: had cat taken it, the shell would run nothing and the
+    //      watchdog would name this leg.
+    leg("catstop");
+    let m = d.mark();
+    if !d.send(b"cat\r", "catstop-spawn")
+        || !await_handoff(d.mfd, shell_fg, "catstop")
+        || !cat_answers(&mut d, b"firstline", "catstop-first")
+    {
+        return 16;
+    }
+    // cat has answered: time for it to wait for its next line, which is the
+    // reader the leg is about. Too short a time fails nothing.
+    settle();
+    let m2 = d.mark();
+    if !d.send(&[0x1a], "catstop")
+        || !d.read_until(m2, b"Stopped  cat", 1, "catstop")
+        || !d.read_until(m2, PROMPT, 1, "catstop-prompt")
+        || !d.send(b"echo typed | tr a-z A-Z\r", "catstop-line")
+        || !d.read_until(m, b"TYPED", 1, "catstop-line")
+    {
+        return 16;
+    }
+    let after = d.past(m, b"TYPED").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "catstop-line-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "catstop-line")
+        || !d.send(b"fg\r", "catstop-fg")
+        || !await_handoff(d.mfd, shell_fg, "catstop-fg")
+        || !cat_answers(&mut d, b"secondline", "catstop-second")
+    {
+        return 16;
+    }
+
+    // (h1b) The same, the stop and the line behind it in one write. cat has
+    //       answered and has nothing to read, so 400 ms later it waits for a
+    //       line and has no read under way; only one under way at that moment
+    //       could still take what is typed behind the `^Z`.
+    leg("ahead");
+    settle();
+    let m = d.mark();
+    if !d.send(b"\x1aecho ahead | tr a-z A-Z\r", "ahead")
+        || !d.read_until(m, b"Stopped  cat", 1, "ahead-stop")
+        || !d.read_until(m, b"AHEAD", 1, "ahead-line")
+    {
+        return 17;
+    }
+    let after = d.past(m, b"AHEAD").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "ahead-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "ahead")
+        || !d.send(b"fg\r", "ahead-fg")
+        || !await_handoff(d.mfd, shell_fg, "ahead-fg")
+        || !cat_answers(&mut d, b"thirdline", "ahead-third")
+        || !cat_ends(&mut d, shell_fg, "ahead-end")
+    {
+        return 17;
+    }
+
+    // (h1c) A reader that never was in front. `wait` is what makes this exact:
+    //       it ends when the job has stopped, whenever that is, and a job that
+    //       went on (or read end-of-input at once) gives another status.
+    leg("ttin");
+    let m = d.mark();
+    if !d.send(b"cat &\r", "ttin-spawn")
+        || !d.read_until(m, b"[1] ", 1, "ttin-spawn")
+        || !d.send(b"wait\r", "ttin-wait")
+        || !d.read_until(m, b"Stopped (tty input)  cat", 1, "ttin-stop")
+        || !d.send(b"wait; echo ttin-^$status | tr a-z A-Z\r", "ttin-status")
+        || !d.read_until(m, b"TTIN-149", 1, "ttin-status")
+    {
+        return 18;
+    }
+    let after = d.past(m, b"TTIN-149").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "ttin-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "ttin")
+        || !d.send(b"fg\r", "ttin-fg")
+        || !await_handoff(d.mfd, shell_fg, "ttin-fg")
+        || !cat_answers(&mut d, b"fourthline", "ttin-fourth")
+        || !cat_ends(&mut d, shell_fg, "ttin-end")
+    {
+        return 18;
+    }
+    // Said once: the second `wait` found it stopped, and told nobody again.
+    if d.count_since(m, b"Stopped (tty input)") != 1 {
+        t_putstr("jc-probe: FAIL (the stop was not announced exactly once) at leg ttin\n");
+        return 18;
+    }
+
+    // (h1d) The end of the input, read and unread.
+    leg("eof");
+    let m = d.mark();
+    if !d.send(b"cat; echo eofwas-^$status | tr a-z A-Z\r", "eof-spawn")
+        || !await_handoff(d.mfd, shell_fg, "eof")
+        || !cat_answers(&mut d, b"fifthline", "eof-fifth")
+    {
+        return 20;
+    }
+    let part = d.mark();
+    if !d.send(b"unfinished\x04", "eof-part")
+        || !d.read_until(part, b"unfinished", 2, "eof-part")
+        || !d.send(&[0x04], "eof-end")
+        || !d.read_until(m, b"EOFWAS-0", 1, "eof-end")
+    {
+        return 20;
+    }
+    let after = d.past(m, b"EOFWAS-0").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "eof-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "eof")
+    {
+        return 20;
+    }
+    let m = d.mark();
+    if !d.send(JOB_LINE, "eof-unread")
+        || !await_handoff(d.mfd, shell_fg, "eof-unread")
+        || !d.read_until(m, TICK, 1, "eof-unread")
+    {
+        return 20;
+    }
+    let m = d.mark();
+    if !d.send(&[0x04, 0x03], "eof-unread-int")
+        || !d.read_until(m, PROMPT, 1, "eof-unread-prompt")
+        || !d.send(b"echo alive | tr a-z A-Z\r", "eof-unread-alive")
+        || !d.read_until(m, b"ALIVE", 1, "eof-unread-alive")
+    {
+        return 20;
+    }
+    let after = d.past(m, b"ALIVE").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "eof-alive-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "eof-alive")
+    {
+        return 20;
+    }
+
+    // (h1e) A shell in a script: which group has the terminal after it.
+    leg("nested");
+    if !nested(&mut d, shell_fg) {
+        return 19;
+    }
+
     // (h2) A foreground job that never enters the kernel takes `^C`. Only an
     //      IRQ return can deliver the interrupt to it (ARCH 8.8.3, #964), and
     //      the kick sends its CPU one at once. SPINNING reaches us from inside
@@ -909,9 +1281,9 @@ fn run() -> i64 {
         return r;
     }
 
-    WD_DISARM.store(true, core::sync::atomic::Ordering::Release);
+    WD_DISARM.store(true, Ordering::Release);
     t_putstr(
-        "jc-probe: PASS (run/stop/jobs/fg-restop/bg/fg-int/spinint/spinnote/maskstop/exit/killst over a hosted ut)\n",
+        "jc-probe: PASS (run/stop/jobs/fg-restop/bg/fg-int/catstop/ahead/ttin/nested/spinint/spinnote/maskstop/exit/killst over a hosted ut)\n",
     );
     0
 }

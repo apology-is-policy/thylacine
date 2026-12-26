@@ -1,5 +1,6 @@
 #!/bin/bash
-# storetest.sh BUILDDIR SOURCE OUTDIR: storetest.cpp compiled as a file of the engine's WebKit library and linked as PagePaint is, then run. STORE END on every way out.
+# storetest.sh BUILDDIR SOURCE OUTDIR [link]: SOURCE compiled as a file of the engine's WebKit library and linked as PagePaint is, to OUTDIR/storetest; then
+# run, but for link. STORE END on every way out.
 set -uo pipefail
 b=$1 src=$2 o=$3; trap 'echo "STORE END (script)"' EXIT; mkdir -p "$o" || exit 1
 ninja -C "$b" -t compdb -x > "$o/compdb.json" || exit 1  # -x: a response file is written out, ninja has deleted it by now
@@ -20,4 +21,4 @@ w[i[0]+1]=o+'/storetest'; l=' '.join(w)
 print('set -e'); print(shlex.join(a)); print(l)
 PY
 (cd "$b" && bash "$o/run.sh") > "$o/build.out" 2>&1 || { grep -E 'error|undefined' "$o/build.out" | head -n 30 | cut -c1-300; exit 1; }
-timeout 120 "$o/storetest"
+[ "${4-}" = link ] || timeout 120 "$o/storetest"

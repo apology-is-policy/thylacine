@@ -32,8 +32,8 @@
 //     is held alive through the syscall (so the fd stays valid for
 //     the kernel to refcount-bump on inheritance), then closed when
 //     Command::spawn returns.
-//   - `Stdio::Null`    — NOT IMPLEMENTED at v1 (no kernel /dev/null
-//     analog whose fd we can supply without an extra open).
+//   - `Stdio::Null`    — child gets /dev/null, which the spawn opens in the
+//     caller's namespace: an input that has ended, or an output nobody reads.
 //
 // ENVIRONMENT: with no `env`/`env_remove`/`env_clear` the child inherits the
 // caller's /env whole (the kernel's copy at spawn). Any of the three makes the
@@ -81,9 +81,8 @@ pub enum Stdio {
     /// closed in the parent on spawn return; the child has the same
     /// underlying Spoor refcount-bumped).
     File(File),
-    /// Discard. **NOT YET IMPLEMENTED at v1** — needs a /dev/null
-    /// analog in the kernel namespace whose fd we can supply.
-    /// Spawning with `Stdio::Null` returns `Error::NotImplemented`.
+    /// An input that has ended, or an output that is thrown away: `/dev/null`. In a namespace
+    /// without that file the spawn fails as the open of it does.
     Null,
 }
 
@@ -178,7 +177,12 @@ fn resolve_stdio(stdio: &mut Stdio, slot_index: u32) -> Result<PreparedStdio> {
             keep_through_syscall: None,
             parent_keeps: None,
         }),
-        Stdio::Null => Err(Error::NotImplemented),
+        Stdio::Null => {
+            *stdio = Stdio::Null; // nothing of it is used up, and the next child is to have it too
+            let input = slot_index == 0;
+            let null = OpenOptions::new().read(input).write(!input).open("/dev/null")?;
+            resolve_stdio(&mut Stdio::File(null), slot_index)
+        }
         Stdio::File(f) => {
             // The child gets f's fd. The parent must hold f alive
             // through the syscall (otherwise the fd is closed before

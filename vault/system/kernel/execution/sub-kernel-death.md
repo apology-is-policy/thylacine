@@ -10,7 +10,7 @@ validated-by: [spec-death-wake, gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Session registry retirement
 
@@ -279,8 +279,9 @@ ends a claim early -- so it never publishes the ZOMBIE without a group claim.
 **What the last thread owes.** `proc_exit_last_out(p, close)` runs on both exit
 paths, in the window below, by the last live thread only: the Proc's /srv
 services are tombstoned and their backlogs drained to EOF
-([[sub-kernel-devsrv]]),
-then its handles close, then the weft shares the kernel never claimed are
+([[sub-kernel-devsrv]]), its pending /cap grants dropped ([[sub-kernel-caps]]),
+then its handles close, then the vouchers it made on connections that outlive it end
+([[sub-kernel-voucher]]; an exec ends them too), then the weft shares the kernel never claimed are
 released with their pins ([[sub-kernel-weft]]) -- after the close, whose first
 step quiesces the Proc's devices, because a pin can be a DMA Burrow's last
 reference. Before C5 `exits()` ran the three departures at its very top, before
@@ -365,6 +366,21 @@ neither its stop nor its continue, `stop`, `waitstop` and a step's wait read it
 as gone, the orphan rule does not count it as a stopped member, and
 `/ctl/procs` does not show it STOPPED ([[sub-kernel-jobctl]],
 [[sub-kernel-devproc]]).
+
+**The address space goes in the same window, before the territory** (S29-526, operator
+vote 2026-12-26; ARCH 7.9). Until then a dead Proc kept its whole memory until its parent
+waited for it. `proc_leave_space_at_exit` does the last thread's own clear-child-tid
+handoff while there is memory to write it to, waits until every peer is freed
+(`proc_wait_alone`, exec's wait: a peer's tail writes that memory too), leaves the space
+under [[lock-proc-table]] (`proc_leave_space_locked`, [[sub-kernel-proc]]) and, when it was
+the last owner, runs `addrspace_destroy` with no lock held and interrupts served. The
+dying thread goes on with `sched_leave_addrspace`'s translation, a kernel thread's, which
+maps nothing: the pointer and the translation change in one masked hold, for a switch
+between them would bring the thread back on an ASID that a rollover may have given away.
+From there on nothing may touch user memory (a uaccess is refused by its fixup), and
+`Proc.as` is NULL on a Proc still `ALIVE`: devproc's `mem`, `maps` and `status`, weft's
+reaper and clunk, and the image join take that for an answer.
+`proc_become_zombie_locked` extincts on a Proc that still has a space.
 
 **The territory release rides the same window** (arm-6 Part D, IDENTITY-DESIGN
 9.9.1; extends #926/#68 from the handle table to the namespace). A Proc's
@@ -511,7 +527,7 @@ in the same cache line so the tail's fast path reads both in two ACQUIRE
 loads. `Thread.debug_rendez` is per-Thread, so a multi-thread target parks
 each thread on its own single-waiter rendez.
 
-`Proc.stop_report_pending` / `cont_report_pending` — the PTY-1e latches a
+`Proc.stop_report` (the signal, 0 for none) / `cont_report_pending` — the PTY-1e latches a
 `WAIT_UNTRACED`/`WAIT_CONTINUED` wait reports and consumes, without reaping.
 
 ## Concurrency
@@ -848,7 +864,7 @@ function (each holds a reference) and no hostmem client still maps one of its
 BARs (each hostmem Burrow holds one too).
 
 The mapped-device walk moved too. A dying holder reads the space's count at its
-exit close and again at its reap, and drops its reference only at the reap, so
+exit close and drops its reference later, so
 two holders leaving at once can each read the other's reference and both skip
 the walk, and the last drop then drained with the device armed. `addrspace_unref` now runs the
 walk (`addrspace_quiesce_mapped_devices`, [[sub-kernel-addrspace]]) at the last

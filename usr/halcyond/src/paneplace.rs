@@ -1026,15 +1026,15 @@ impl PanePlaceServer {
             return Err(PostError::Unavailable);
         }
         let published = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
-        let may_owe = seat.is_some();
+        let laned = seat.is_some();
         let shared = Shared {
             user: String::from(user),
             principal: uid as u32,
             published: published.clone(),
             seat: libthyla_rs::sync::Mutex::new(seat.map(|s| (0, s))),
-            may_owe: core::sync::atomic::AtomicBool::new(may_owe),
+            may_owe: core::sync::atomic::AtomicBool::new(false),
             epoch: core::sync::atomic::AtomicU64::new(0),
-            laned: may_owe,
+            laned,
             mail: libthyla_rs::sync::Mutex::new(Mailbox {
                 routes: Routes::empty(),
                 hosts: halcyond::hostbindings::Desired::empty(),
@@ -1354,6 +1354,44 @@ fn run_owner(shared: &Shared, control: &libthyla_rs::service_worker::Control) ->
     }
     result
 }
+fn post_name(user: &str) -> Result<File, Error> {
+    let name = alloc::format!("halcyon-{}", user);
+    let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv".as_ptr(), 4, T_OPATH) };
+    Error::from_syscall_return(root)?;
+    let fd = unsafe { t_walk_create(root, name.as_ptr(), name.len(), T_OREAD, 0) };
+    unsafe {
+        t_close(root);
+    }
+    Error::from_syscall_return(fd)?;
+    Ok(unsafe { File::from_raw_fd(fd as i32, Rights::READ) })
+}
+/// Gives this member's place at the seat back, after which it owes nothing. A
+/// takeover does not hold it up: that waits for this member. An error leaves
+/// `may_owe` as it stands, for `run_owner` to judge.
+fn leave_seat(
+    shared: &Shared,
+    control: &libthyla_rs::service_worker::Control,
+    seat: &mut crate::session_seat::Link,
+) -> Result<(), Error> {
+    const LEAVE_NS: u64 = 4_000_000_000;
+    // Setup waits on from here.
+    control.notify()?;
+    let deadline = libthyla_rs::time::monotonic_ns() + LEAVE_NS;
+    seat.stop();
+    loop {
+        let pumped = seat.pump();
+        shared.may_owe.store(seat.may_owe(), core::sync::atomic::Ordering::Release);
+        pumped?;
+        if seat.retired() {
+            return Ok(());
+        }
+        if libthyla_rs::time::monotonic_ns() >= deadline {
+            return Err(Error::TimedOut);
+        }
+        let mut p = [TPollFd { fd: seat.fd(), events: T_POLLIN, revents: 0 }];
+        unsafe { libthyla_rs::t_poll(p.as_mut_ptr(), p.len(), 10); }
+    }
+}
 fn serve_owner(
     shared: &Shared,
     control: &libthyla_rs::service_worker::Control,
@@ -1368,6 +1406,18 @@ fn serve_owner(
     if setup.is_some() {
         test_seat_start_hold("before-join", Some(control));
     }
+    // Before the Join: what fails here owes nothing.
+    let mut conns = Vec::new();
+    let mut pool = Pool::new();
+    conns
+        .try_reserve_exact(ACTIVE_CONNECTIONS)
+        .map_err(|_| Error::NoMemory)?;
+    let mut completed = Vec::new();
+    completed
+        .try_reserve_exact(MAX_CONNS)
+        .map_err(|_| Error::NoMemory)?;
+    // From here: a Link that does not come up may have sent its Join.
+    shared.may_owe.store(setup.is_some(), core::sync::atomic::Ordering::Release);
     let mut seat = match setup {
         Some(s) => Some(crate::session_seat::Link::new(s, shared.principal).map_err(|_| Error::Io)?),
         None => None,
@@ -1427,28 +1477,17 @@ fn serve_owner(
             unsafe { libthyla_rs::t_poll(p.as_mut_ptr(), p.len(), 10); }
         }
     }
-    let mut conns = Vec::new();
-    let mut pool = Pool::new();
-    conns
-        .try_reserve_exact(ACTIVE_CONNECTIONS)
-        .map_err(|_| Error::NoMemory)?;
-    let mut completed = Vec::new();
-    completed
-        .try_reserve_exact(MAX_CONNS)
-        .map_err(|_| Error::NoMemory)?;
-    let name = alloc::format!("halcyon-{}", shared.user);
-    let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv".as_ptr(), 4, T_OPATH) };
-    if root < 0 {
-        return Err(Error::Io);
-    }
-    let fd = unsafe { t_walk_create(root, name.as_ptr(), name.len(), T_OREAD, 0) };
-    unsafe {
-        t_close(root);
-    }
-    if fd < 0 {
-        return Err(Error::Io);
-    }
-    let listener = unsafe { File::from_raw_fd(fd as i32, Rights::READ) };
+    // Refused, to a session that login did not start for one, nothing is
+    // published and the session goes on without the service.
+    let listener = match post_name(&shared.user) {
+        Ok(listener) => listener,
+        Err(e) => {
+            if let Some(seat) = seat.as_mut() {
+                leave_seat(shared, control, seat)?;
+            }
+            return Err(e);
+        }
+    };
     // Publication has happened; caller error paths now end the posting Proc.
     // This flag is independent of mailbox revision and cannot be coalesced.
     shared

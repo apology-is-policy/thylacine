@@ -307,6 +307,7 @@ static spin_lock_t       g_weft_lock = SPIN_LOCK_INIT;   // leaf; process contex
 
 u64 weft_share_register(struct Proc *owner, struct Burrow *v) {
     if (!owner || !v) return 0u;
+    if (!retain(burrow_retainee(v), owner->account)) return 0u;
 
     // Take the registration pin BEFORE publishing the entry, so the slot never
     // names a Burrow it does not hold alive (and so burrow_ref stays OUTSIDE
@@ -320,7 +321,9 @@ u64 weft_share_register(struct Proc *owner, struct Burrow *v) {
     }
     if (slot < 0) {
         spin_unlock(&g_weft_lock);
+        struct retain_claim own = retain_name(burrow_retainee(v), owner->account);
         burrow_unref(v);                 // table full: drop the pin we took
+        retain_settle(&own);
         return 0u;
     }
     u64 id = g_weft_next_id++;
@@ -332,7 +335,10 @@ u64 weft_share_register(struct Proc *owner, struct Burrow *v) {
     return id;
 }
 
-struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes) {
+struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes,
+                                     struct retain_claim *sharer) {
+    struct retain_claim own = { 0 };
+    if (sharer) *sharer = own;
     // 0 is never a valid id, nor the tag of a live Proc.
     if (share_id == 0u || owner_stripes == 0u) return NULL;
 
@@ -344,6 +350,9 @@ struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes) {
                 return NULL;
             }
             struct Burrow *v = g_weft_shares[i].burrow;
+            // Named here because the owner may be gone once the lock is dropped; its
+            // account is not, while the claim stands.
+            own = retain_name(burrow_retainee(v), g_weft_shares[i].owner->account);
             // Consume-exactly-once: free the slot. The registration pin is now
             // OWNED by the caller (transferred out of the registry) -- no extra
             // ref/unref. A replay of this id finds nothing -> NULL.
@@ -351,6 +360,8 @@ struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes) {
             g_weft_shares[i].burrow   = NULL;
             g_weft_shares[i].owner    = NULL;
             spin_unlock(&g_weft_lock);
+            if (sharer) *sharer = own;
+            else        retain_settle(&own);
             return v;
         }
     }
@@ -358,9 +369,20 @@ struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes) {
     return NULL;
 }
 
-struct Burrow *weft_share_claim_offered(u64 share_id, u64 server_stripes) {
-    struct Burrow *v = weft_share_claim_from(share_id, server_stripes);
-    return v ? v : weft_share_claim_from(share_id, proc_seat_relayed_stripes(server_stripes));
+struct Burrow *weft_share_claim_offered(u64 share_id, u64 server_stripes,
+                                        struct retain_claim *sharer) {
+    struct Burrow *v = weft_share_claim_from(share_id, server_stripes, sharer);
+    return v ? v : weft_share_claim_from(share_id, proc_seat_relayed_stripes(server_stripes),
+                                         sharer);
+}
+
+// Drops a pin that `owner`'s registration held and gives its account the claim back.
+static void share_let_go(struct Proc *owner, struct Burrow *v) {
+    struct retain_claim own = retain_name(burrow_retainee(v), owner->account);
+    u32 refund = 0;
+    (void)burrow_unref_settled(v, owner, &refund);
+    if (refund) proc_page_uncharge(owner, refund);
+    retain_settle(&own);
 }
 
 int weft_share_unregister(struct Proc *owner, u64 share_id) {
@@ -397,9 +419,7 @@ int weft_share_unregister(struct Proc *owner, u64 share_id) {
     // AS-R9: the drop decides and settles under one hold of the Burrow's lock,
     // so a concurrent final drop by the sharer's own detach cannot strand the
     // record or leave this path writing through freed storage.
-    u32 refund = 0;
-    (void)burrow_unref_settled(victim, owner, &refund);
-    if (refund) proc_page_uncharge(owner, refund);
+    share_let_go(owner, victim);
     return 0;
 }
 
@@ -450,11 +470,7 @@ void weft_share_release_owner(struct Proc *owner) {
     // still charged for" true on every path, which is what makes the accounting
     // auditable at an arbitrary instant rather than only at quiescence (the
     // same reason vma_drain uncharges the shared-in axis for a dying Proc).
-    for (u32 i = 0; i < n; i++) {
-        u32 refund = 0;   // AS-R9: settled under the Burrow's own lock
-        (void)burrow_unref_settled(orphans[i], owner, &refund);
-        if (refund) proc_page_uncharge(owner, refund);
-    }
+    for (u32 i = 0; i < n; i++) share_let_go(owner, orphans[i]);
 }
 
 struct weft_binding *weft_binding_alloc(struct Burrow *burrow, u64 guest_va,
@@ -550,11 +566,12 @@ void weft_binding_release(struct weft_binding *b) {
     // guest exit (the Loom-ring precedent) -- never here.
     if (b->burrow) burrow_unref(b->burrow);
     b->burrow = NULL;
+    retain_hold_put(b->hold);
     kfree(b);
 }
 
 int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer) {
-    if (!wb || !closer) return -1;
+    if (!wb || !closer || !closer->as) return -1;     // dying: its mappings went with its space
     if (!weft_kind_maponly((int)wb->kind)) return -1; // RING keeps its lifetime
     // proc_alloc issues only positive pids, so the conversion is exact.
     if ((u32)closer->pid != wb->map_pid) return -1;   // not the mapping Proc
@@ -568,9 +585,11 @@ int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer) {
     // handle -- the weave's mapping).
     struct Vma *v = vma_lookup(closer, wb->guest_va);
     int rc = -1;
+    struct vma_dead gone = { 0 };
     if (v && v->burrow == wb->burrow && v->vaddr_start == wb->guest_va)
-        rc = burrow_unmap(closer, wb->guest_va, (size_t)wb->ring_size);
+        rc = burrow_unmap_dead_in(closer->as, wb->guest_va, (size_t)wb->ring_size, &gone);
     spin_unlock(&closer->as->lock);
+    vma_dead_finish(&gone);
     return rc;
 }
 
@@ -643,7 +662,7 @@ void weft_reap_unregister(struct weft_binding *wb) {
 // Proc itself can hold it for a whole clone or insert walk, and the find would
 // wait that long with the global lock held and IRQs off. So the callback only
 // MATCHES the pid, gates ALIVE, and pins the space: a Proc on the table owns
-// its space (exec swaps q->as under gptl; proc_free drops it after the reap),
+// the space it names (exec swaps q->as under gptl, and an exit clears it),
 // so the pin is taken on a live descriptor, and it keeps the descriptor and its
 // page table alive once gptl drops. The sweep then takes the space's lock
 // IRQs-on and unmaps under that lock only -- the same envelope as the normal
@@ -718,18 +737,18 @@ static inline void weft_reap_test_window(void) {}
 // the zero Burrow, whose construction ref becomes the binding's pin, or NULL
 // with nothing changed: only the slab can refuse a whole mapping. `v` is
 // freed by the replace, so its prot and ceiling are read first. The binding's
-// pin holds the replaced Burrow, so the replace frees nothing; what it hands
-// back still goes to `*out_free`, for the caller to free past every lock. A
+// pin holds the replaced Burrow, so the replace frees nothing; what it leaves
+// goes to `*gone`, for the caller to finish past every lock. A
 // refused zero Burrow was never mapped and has no page: its free takes only
 // leaf locks, so it drops here.
 static struct Burrow *weft_reap_refill_in(struct AddrSpace *as, bool exempt,
                                           const struct Vma *v, u64 va, u32 len,
-                                          struct Burrow **out_free) {
+                                          struct vma_dead *gone) {
     u32 prot = v->prot & ~(u32)VMA_PROT_EXEC;
     u32 ceiling = vma_prot_max(v) & ~(u32)VMA_PROT_EXEC;
     struct Burrow *z = burrow_create_anon_lazy((size_t)len);
     if (!z) return NULL;
-    if (vma_replace_range_in(as, exempt, NULL, va, (u64)len, z, prot, 0, out_free) != 0) {
+    if (vma_replace_range_in(as, exempt, NULL, va, (u64)len, z, prot, 0, gone) != 0) {
         burrow_unref(z);
         return NULL;
     }
@@ -742,11 +761,11 @@ static struct Burrow *weft_reap_refill_in(struct AddrSpace *as, bool exempt,
 // the sweep has not looked at may follow.
 static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
     struct Burrow *drop[WEFT_REAP_MAX_DROP];
+    struct retain_hold *paid[WEFT_REAP_MAX_DROP];
     struct AddrSpace *unpin[WEFT_REAP_MAX_DROP];
-    struct Burrow *replaced[WEFT_REAP_MAX_DROP];
+    struct vma_dead gone = { 0 };
     int ndrop = 0;
     int nunpin = 0;
-    int nreplaced = 0;
     int reclaimed = 0;
 
 #ifndef KERNEL_TESTS
@@ -754,8 +773,7 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
 #endif
     spin_lock(&g_weft_reap_lock);
     struct weft_binding **pp = &g_maponly_bindings;
-    // Each pass adds at most one to each array (replaced[] only beside an
-    // unpin), so bounding the two that can lead bounds all three.
+    // Each pass adds at most one to each array.
     while (*pp && ndrop < WEFT_REAP_MAX_DROP && nunpin < WEFT_REAP_MAX_DROP) {
         struct weft_binding *wb = *pp;
         // Looked at by this sweep, or by a later one that ran beside it.
@@ -795,7 +813,7 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
         // then work IRQs-on under that space's lock alone, identity-guarded,
         // unless a death path's unlocked walk owns the list: a weave's stale
         // mapping is unmapped (the mapping ref + the shared-in budget drop
-        // inside burrow_unmap_in), a GPU buffer's or a host-visible range's
+        // inside burrow_unmap_dead_in), a GPU buffer's or a host-visible range's
         // is refilled with the client's own zero pages (weft.h). Then strip
         // the registration pin (deferred unref -- the free path takes buddy
         // locks) and repoint wb->burrow under THIS lock, so the eventual
@@ -812,7 +830,6 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
         bool short_of_slab = false;
         if (ctx.pinned) {
             struct AddrSpace *as = ctx.pinned;
-            struct Burrow *fx_free = NULL;
             spin_lock(&as->lock);
             if (!as->quiesced) {
                 struct Vma *v = vma_lookup_in(as, wb->guest_va);
@@ -820,16 +837,16 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
                     if (weft_kind_refills((int)wb->kind) &&
                         v->vaddr_end == wb->guest_va + (u64)wb->ring_size) {
                         refill = weft_reap_refill_in(as, ctx.exempt, v, wb->guest_va,
-                                                     wb->ring_size, &fx_free);
+                                                     wb->ring_size, &gone);
                         short_of_slab = refill == NULL;
                     } else {
-                        (void)burrow_unmap_in(as, wb->guest_va, (size_t)wb->ring_size);
+                        (void)burrow_unmap_dead_in(as, wb->guest_va, (size_t)wb->ring_size,
+                                                   &gone);
                     }
                 }
             }
             spin_unlock(&as->lock);
             unpin[nunpin++] = as;
-            if (fx_free) replaced[nreplaced++] = fx_free;
         }
         if (short_of_slab) {
             // Nothing changed: the orphan stays mapped and registered, its
@@ -838,8 +855,10 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
             pp = &wb->reap_next;
             continue;
         }
+        paid[ndrop]   = wb->hold;
         drop[ndrop++] = wb->burrow;
         wb->burrow = refill;
+        wb->hold   = NULL;
         *pp = wb->reap_next;
         wb->reap_next = NULL;
         reclaimed++;
@@ -847,12 +866,12 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
     *more = *pp != NULL;
     spin_unlock(&g_weft_reap_lock);
 
-    for (int i = 0; i < nreplaced; i++)
-        burrow_free_deferred(replaced[i]);
-    for (int i = 0; i < ndrop; i++)
+    vma_dead_finish(&gone);
+    for (int i = 0; i < ndrop; i++) {
         if (drop[i]) burrow_unref(drop[i]);
-    for (int i = 0; i < nunpin; i++)
-        addrspace_unpin(unpin[i]);
+        retain_hold_put(paid[i]);
+    }
+    for (int i = 0; i < nunpin; i++) addrspace_unpin(unpin[i]);
     return reclaimed;
 }
 
@@ -880,6 +899,40 @@ void weft_reap_register_for_test(struct weft_binding *wb, const struct p9_client
 
 int weft_reap_sweep_for_test(u64 now_ns) {
     return weft_reap_sweep_in(now_ns, true);
+}
+
+u32 weft_test_release(void) {
+    u32 n = 0;
+    for (u32 i = 0; i < WEFT_MAX_SHARES; i++) {
+        spin_lock(&g_weft_lock);
+        struct Burrow *v = g_weft_shares[i].share_id != 0u ? g_weft_shares[i].burrow : NULL;
+        struct Proc *owner = g_weft_shares[i].owner;
+        g_weft_shares[i] = (struct weft_share){ 0 };
+        spin_unlock(&g_weft_lock);
+        if (!v) continue;
+        // As at the end of the owner, whose account has a claim on it. One that its test freed is not
+        // there to give the claim back: the account keeps it until the next boot.
+        if (owner && owner->magic == PROC_MAGIC) share_let_go(owner, v);
+        else burrow_unref(v);
+        n++;
+    }
+    spin_lock(&g_weft_reap_lock);
+    for (struct weft_binding **pp = &g_maponly_bindings; *pp;) {
+        if (!(*pp)->reap_test_only) {
+            pp = &(*pp)->reap_next;
+            continue;
+        }
+        *pp = (*pp)->reap_next;
+        n++;
+    }
+    spin_unlock(&g_weft_reap_lock);
+    return n;
+}
+
+bool weft_test_release_hook(void) {
+    bool set = __atomic_load_n(&g_weft_reap_test_window, __ATOMIC_ACQUIRE) != NULL;
+    weft_reap_test_set_window_hook(NULL);
+    return set;
 }
 #endif
 

@@ -10,6 +10,7 @@ code:
   - usr/pouch-hello/pouch-hello-cancel.c
   - usr/lib/pouch/patches/0033-pouch-getattr-np-main-stack.patch
   - usr/lib/pouch/patches/0045-pouch-main-stack-auxv.patch
+  - usr/lib/pouch/patches/0091-pouch-wall-clock-waits.patch
   - usr/pouch-hello/pouch-hello-threads.c
 audit: hard
 guarded-by: [inv-i9]
@@ -109,16 +110,26 @@ busy-returned instantly.
 it. The kernel steps that clock by itself, back too, when the clock chip and
 the counter have come apart ([[sub-kernel-timer]]), and a sleep of a
 millisecond then lasted as long as the step. POSIX has a set clock change no
-relative sleep. An absolute time is about the named clock; a step is seen
-when the chunk under way ends, so a sleep until a time of day can be up to 50
-minutes late, and a timed wait on `CLOCK_REALTIME` up to an hour.
+relative sleep.
+
+**A wait until a time of day looks at the clock once a minute (0091).** An
+absolute time is about the named clock, and no step of `CLOCK_REALTIME` ends
+a wait of torpor's: it is seen when the chunk under way ends. That chunk is 60
+seconds for `TIMER_ABSTIME` on `CLOCK_REALTIME` and for a timed wait whose
+deadline stands on it, the default of condition variables, semaphores, mutexes
+and read-write locks. The kernel compares its clock with the chip as often
+([[sub-kernel-timer]]). When a chunk of a timed wait ends, the clock is asked
+whether the deadline has come, after the last chunk too: the clock may have
+been set back in it. A chunk that ends before the deadline is a wake that came
+for nothing, as the hour's is. Every other wait keeps its long chunk: nothing
+steps `CLOCK_MONOTONIC`.
 
 **A sleep for ever is 285 years.** What is left is counted in nanoseconds in
 a `long long` and clamped there. `LONG_MAX` seconds, the usual way to say it,
 overflowed into the past and returned at once.
 
 `tools/test-pouch-sleep.py` runs both functions on the host against a kernel
-whose two clocks the test moves, with eleven planted faults. In the boot, joey
+whose two clocks the test moves, with planted faults. In the boot, joey
 steps the wall clock back by 1000 seconds under `/pouch-hello-poll sleeper`.
 
 **Requeue is gone.** `unlock_requeue` cannot move a waiter from the
@@ -259,9 +270,16 @@ the caller's Proc).
   not wait and `__syscall_cp_c` reads the `EINTR`. `cp_leave` takes a promise
   that came too late with one call that never waits, the flag cleared first:
   otherwise a later call of the program's would end with an `EINTR` nobody sent.
-  A handler's own cancellation point puts back what it found (`was`). Host test
+  A handler's own cancellation point puts back what it found (`was`). A thread
+  that ends takes no more of these notes: `__pthread_exit` says so first of all
+  (`cancel_is_over`: `cancelover`, set under `killlock`, which the sender holds
+  from its look to its post), and one that was sent before arrives where the
+  mask opens again. A thread can see the flag and be in its cleanup handlers
+  before the note comes, and a sleep there would end early (as with musl's
+  SIGCANCEL on Linux). Host test
   `tools/test-pouch-cancel.py` brings the note and one signal at every step;
   the kernel's half is `specs/note_break.tla`; `/pouch-hello-cancel` runs it.
+  A sleep whose time is over already looks at the flag too (`pthread_testcancel`).
   A thread at no cancellation point, or with cancellation disabled, may see one
   `EINTR` per `pthread_cancel` from a call that no row restarts (`nanosleep`,
   `poll`, `sigsuspend`, a wait with a time), as on Linux.

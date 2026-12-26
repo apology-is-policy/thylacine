@@ -24,6 +24,7 @@
 // The kernel's errno registry (kernel/include/thylacine/errno.h).
 #define E_NOENT      2
 #define E_IO         5
+#define E_NODEV      19
 #define E_BADF       9
 #define E_ACCES     13
 #define E_BUSY      16
@@ -419,9 +420,9 @@ static void hold_walk(struct t_loom_fid *sf, const char *name) {
     t_loom_target_drop(t);
 }
 
-// The Tread's reply is malformed or the peer hung up: the READ answers -EIO by
-// itself, and the whole scope goes with it.
-static void broken_read(struct t_loom_fid *sf, const char *name) {
+// The Tread's reply is malformed (-EIO), or the peer hung up between two frames
+// (-ENODEV): the READ answers so by itself, and the whole scope goes with it.
+static void broken_read(struct t_loom_fid *sf, const char *name, int err) {
     uint32_t base[STAT_COUNT], v[STAT_COUNT];
     struct t_loom_target *t = hostile_target(name);
     struct t_loom_scope *s = connect(t);
@@ -433,8 +434,8 @@ static void broken_read(struct t_loom_fid *sf, const char *name) {
     CHECK(rc == 0, "submit a READ", rc);
     int32_t res = 0;
     struct t_fixed_read_result *rr = NULL;
-    AWAIT(t_loom_read_done(op, &res, &rr), "a malformed READ reply");
-    CHECK(res == -E_IO && !rr, "a malformed READ reply fails the READ", res);
+    AWAIT(t_loom_read_done(op, &res, &rr), "a malformed READ reply or a hang-up");
+    CHECK(res == -err && !rr, "a malformed READ reply or a hang-up fails the READ", res);
     stats_until(sf, ENDED, base[ENDED] + 1, v);
     CHECK(v[FAULTS] == base[FAULTS] + 1, "the fault was the service's", v[FAULTS]);
     walk_refused(s, "data", -E_NOENT, "no FID reserves under the scope the peer broke");
@@ -525,9 +526,9 @@ static void hostile_peers(struct t_loom_fid *sf, struct t_loom_fid *data) {
     t_loom_target_drop(t);
 
     say("a peer that garbles a reply or hangs up");
-    broken_read(sf, "garbled-read");
-    broken_read(sf, "wrong-read");
-    broken_read(sf, "hangup-read");
+    broken_read(sf, "garbled-read", E_IO);
+    broken_read(sf, "wrong-read", E_IO);
+    broken_read(sf, "hangup-read", E_NODEV);
 
     // None of it touched a sibling scope, and none of it was the client's fault.
     const unsigned char *bytes;

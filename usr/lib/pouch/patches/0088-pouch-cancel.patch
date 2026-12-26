@@ -18,11 +18,16 @@ next system call of the context it goes back to does not wait.
       there, once for each pthread_cancel, as it does on Linux. Behind the call one that
       never waits (getpid) takes a promise that came too late to be used.
       pthread_cancel says it when the row or the note is refused.
+  src/thread/pthread_create.c
+      A thread that ends takes no more of these notes (cancelover, set under the lock that the
+      sender holds). The flag is stored before the note is sent, so a thread can see the first
+      and be in its cleanup handlers when the second arrives. musl has the same moment: there
+      SIGCANCEL cuts a sleep of the handler's short.
   src/signal/block.c
       __block_all_sigs holds `threadint` too, for pthread_kill and pthread_cancel are called
       with asynchronous cancellation on. In a saved set it stands where musl has SIGCANCEL.
   src/time/clock_nanosleep.c
-      A cancellation point, as POSIX has it. It was none.
+      A cancellation point, as POSIX has it, also when its time is over already. It was none.
   src/process/_pouch_process.c, src/internal/_pouch_process.h, src/process/waitpid.c,
   src/linux/wait4.c, src/termios/tcdrain.c
       waitpid, and wait and system on it, are cancellation points again. A thread that was
@@ -42,7 +47,8 @@ next system call of the context it goes back to does not wait.
       is left for the next call, as _pouch_stream.c has it.
 
 Limits: no note is taken inside a handler, so a handler that waits is not cancelled before it
-returns, and a thread that left a handler by siglongjmp is cancelled at its next look at the
+returns (sigsuspend there ends with EINTR for the note that it cannot take, each time it is
+called), and a thread that left a handler by siglongjmp is cancelled at its next look at the
 flag alone, not out of a wait. open, openat and creat are still no cancellation points.
 
 diff -ruN a/src/internal/_pouch_cancel.h b/src/internal/_pouch_cancel.h
@@ -88,11 +94,12 @@ diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
 diff -ruN a/src/internal/pthread_impl.h b/src/internal/pthread_impl.h
 --- a/src/internal/pthread_impl.h
 +++ b/src/internal/pthread_impl.h
-@@ -39,6 +39,7 @@
+@@ -39,6 +39,8 @@
  	volatile unsigned char canceldisable, cancelasync;
  	unsigned char tsd_used:1;
  	unsigned char dlerror_flag:1;
 +	volatile unsigned char cancelpoint; /* pouch: in __syscall_cp_asm's gap or its call */
++	volatile unsigned char cancelover; /* pouch: it ends; pthread_cancel sends it no note */
  	unsigned char *map_base;
  	size_t map_size;
  	void *stack;
@@ -375,7 +382,7 @@ diff -ruN a/src/signal/_pouch_signal.c b/src/signal/_pouch_signal.c
  
  hidden struct sigaction __pouch_sigtab[_NSIG];
  
-@@ -191,12 +192,24 @@
+@@ -198,12 +199,24 @@
      si->si_code = SI_KERNEL;
  }
  
@@ -613,15 +620,65 @@ diff -ruN a/src/thread/pthread_cancel.c b/src/thread/pthread_cancel.c
 +	/* As pthread_kill, which refuses this signal to a program. */
 +	__block_all_sigs(&set);
 +	LOCK(t->killlock);
-+	r = t->tid ? __syscall(SYS_postnote_tid, t->tid, "threadint", 9L) : 0;
++	r = t->tid && !t->cancelover ? __syscall(SYS_postnote_tid, t->tid, "threadint", 9L) : 0;
 +	UNLOCK(t->killlock);
 +	__restore_sigs(&set);
 +	return -r;
  }
+diff -ruN a/src/thread/pthread_create.c b/src/thread/pthread_create.c
+--- a/src/thread/pthread_create.c
++++ b/src/thread/pthread_create.c
+@@ -51,6 +51,21 @@
+ 	if (tl_lock_waiters) __wake(&__thread_list_lock, 1, 0);
+ }
+ 
++/* pouch: this thread ends whatever pthread_cancel says from now on, and the note could only
++ * cut a call short that a cleanup handler or a destructor makes: no row restarts a sleep.
++ * pthread_cancel sends none behind this lock. One that it sent before comes where the mask
++ * opens. */
++static void cancel_is_over(pthread_t self)
++{
++	sigset_t set;
++
++	__block_all_sigs(&set);
++	LOCK(self->killlock);
++	self->cancelover = 1;
++	UNLOCK(self->killlock);
++	__restore_sigs(&set);
++}
++
+ _Noreturn void __pthread_exit(void *result)
+ {
+ 	pthread_t self = __pthread_self();
+@@ -59,6 +74,7 @@
+ 	self->canceldisable = 1;
+ 	self->cancelasync = 0;
+ 	self->result = result;
++	cancel_is_over(self);
+ 
+ 	while (self->cancelbuf) {
+ 		void (*f)(void *) = self->cancelbuf->__f;
 diff -ruN a/src/time/clock_nanosleep.c b/src/time/clock_nanosleep.c
 --- a/src/time/clock_nanosleep.c
 +++ b/src/time/clock_nanosleep.c
-@@ -75,7 +75,7 @@
+@@ -1,5 +1,6 @@
+ #include <time.h>
+ #include <errno.h>
++#include <pthread.h>
+ #include "syscall.h"
+ 
+ /* pouch: Thylacine has no SYS_nanosleep / SYS_clock_nanosleep. Sleeping is
+@@ -44,6 +45,9 @@
+ {
+ 	struct timespec dl;
+ 
++	/* A sleep that is over already makes no call, and looks at the flag all the same. */
++	pthread_testcancel();
++
+ 	if (clk == CLOCK_THREAD_CPUTIME_ID) return EINVAL;
+ 	if (clk != CLOCK_REALTIME && clk != CLOCK_MONOTONIC) return EINVAL;
+ 	if (req->tv_sec < 0) return EINVAL;
+@@ -75,7 +79,7 @@
  
  		/* Nobody wakes &word: 0 = spurious (re-loop), -ETIMEDOUT = the
  		 * chunk elapsed (re-measure; done when the deadline passed). */

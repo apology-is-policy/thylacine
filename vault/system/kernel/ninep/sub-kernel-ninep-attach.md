@@ -90,15 +90,16 @@ attacher decides, and the system's own cape or remote flag puts the session on t
 session's send buffer are `kmalloc` blocks, about 70 KiB for the smallest. A server that
 falls silent also keeps a closer, a kernel thread for each session it stalls
 (`THREAD_POOL_PAGES`, audit round 13, F5). An unexempt attacher pays for all of it out of the pool and on his account's `CLASS_META`
-(`p9_session_charge`), before anything is allocated, and is refused with `-T_E_NOMEM`.
+(`p9_session_charge`, which asks the account's limits first), before anything is allocated, and is refused with `-T_E_NOMEM`.
 The charge is a value the attach holds until the session exists
 (`p9_attached_take_charge`), and `attached_destroy_inner` returns it. Witnesses:
 `sys_attach_9p.session_is_paid_for` and, for a connection and a bulk session's second
 buffer, `9p_srvconn_transport.session_is_paid_for`. An exempt attacher pays nothing: login's one
 session per home is the reserve's.
 A session that a mount opens again is charged to the account that paid for the first one
-(`p9_session_charge_to`, the `payer` of `srvconn_attach_dev9p_root_for`), whoever's path asked for
-it ([[sub-kernel-devsrv]]).
+(`p9_session_charge_to`), whoever's path asked for it ([[sub-kernel-devsrv]]).
+`srvconn_attach_dev9p_root_for` is given the charge and does not take it: `/srv` takes it before
+its server hears of the connection. It hands the charge to the session or returns it.
 
 ## The create ends are the conn's (2026-10-19, B-3e M7)
 
