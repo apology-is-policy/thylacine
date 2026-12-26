@@ -3497,7 +3497,7 @@ index 0000000..1780867
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git b/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000..d5e5392
+index 0000000..b94f2c3
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
 @@ -0,0 +1,286 @@
@@ -3669,7 +3669,7 @@ index 0000000..d5e5392
 +}
 +
 +// What was found stays marked while the page's scrollbar goes and comes.
-+void found(WKPageRef page, WKStringRef text, unsigned matches, const void* info)
++void textFound(WKPageRef page, WKStringRef text, unsigned matches, const void* info)
 +{
 +    printf("pagepaint: \"%s\" found %u times\n", toText(text).c_str(), matches);
 +    auto script = adoptWK(WKStringCreateWithUTF8CString("{ const { style } = document.body, before = style.height; for (const height of ['10px', '5000px', '10px', before]) { style.height = height; document.body.offsetHeight; } }"));
@@ -3678,7 +3678,7 @@ index 0000000..d5e5392
 +    });
 +}
 +
-+void notFound(WKPageRef, WKStringRef text, const void* info)
++void textNotFound(WKPageRef, WKStringRef text, const void* info)
 +{
 +    printf("pagepaint: \"%s\" is not on the page\n", toText(text).c_str());
 +    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
@@ -3773,8 +3773,8 @@ index 0000000..d5e5392
 +    WKPageSetPageNavigationClient(WKViewGetPage(view.get()), &navigationClient.base);
 +    WKPageFindClientV0 findClient { };
 +    findClient.base.clientInfo = &job;
-+    findClient.didFindString = found;
-+    findClient.didFailToFindString = notFound;
++    findClient.didFindString = textFound;
++    findClient.didFailToFindString = textNotFound;
 +    WKPageSetPageFindClient(WKViewGetPage(view.get()), &findClient.base);
 +
 +    auto url = adoptWK(WKURLCreateWithUTF8CString(argv[1]));
