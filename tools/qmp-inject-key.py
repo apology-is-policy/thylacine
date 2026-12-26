@@ -14,6 +14,11 @@ threads starving host-side helpers) it lost the race in 23/40 boots. The
 guest probe's window is wall-clock-bounded as of #362 (usr/virtio-input),
 but the injector's critical path must stay small regardless.
 
+So nothing is written between the sentinel and the key, not even a log line:
+the log lies on the disk that is still taking the pool image copied before the
+boot, and one line has taken 4.3 s there, longer than the probe waits
+(tools/test-qmp-inject-key.py).
+
 Exits 0 in every delivery outcome: enforcement is tools/test.sh's job (it
 greps for the success marker post-boot). Every stage is timestamped to
 stdout (redirected to build/test-inject.log by the caller).
@@ -27,8 +32,8 @@ import sys
 import time
 
 
-def lg(msg):
-    now = time.time()
+def lg(msg, now=None):
+    now = time.time() if now is None else now
     stamp = time.strftime("%H:%M:%S", time.localtime(now))
     print(f"[{stamp}.{int(now % 1 * 1e6):06d}] {msg}", flush=True)
 
@@ -129,12 +134,15 @@ def main():
     if not tail.wait_for(sentinel, deadline, 0.02):
         lg("injector: sentinel never appeared; exiting")
         return
-    lg("injector: sentinel observed; sending key")
+    seen = time.time()
     try:
-        resp = send_key(f, "a")
-        lg(f"injector: send-key {json.dumps(resp)[:100]}")
+        outcome, failed = json.dumps(send_key(f, "a"))[:100], False
     except OSError as e:
-        lg(f"injector: send-key failed: {e}")
+        outcome, failed = f"failed: {e}", True
+    answered = time.time()
+    lg("injector: sentinel observed; sending key", seen)
+    lg(f"injector: send-key {outcome}", answered)
+    if failed:
         return
 
     # Belt-and-suspenders: confirm the guest logged the success marker; one

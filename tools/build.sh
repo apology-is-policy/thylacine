@@ -1239,6 +1239,13 @@ DOSBOXCONF
         || { tail -20 "$BUILD_DIR/regen-halls-symtab.log" >&2
              echo "==> symbol table link check FAILED -- see tools/test-regen-halls-symtab.py" >&2
              exit 1; }
+
+    # The key that test.sh sends to the guest's input probe goes out whether or not
+    # the injector's log can be written. Under a stand-in QEMU; about two seconds.
+    python3 "$REPO_ROOT/tools/test-qmp-inject-key.py" > "$BUILD_DIR/qmp-inject-key.log" 2>&1 \
+        || { tail -20 "$BUILD_DIR/qmp-inject-key.log" >&2
+             echo "==> key injector check FAILED -- see tools/test-qmp-inject-key.py" >&2
+             exit 1; }
 }
 
 # GOOS=thylacine Go-port (Stage 1): cross-compile the runtime-direct Go probe
