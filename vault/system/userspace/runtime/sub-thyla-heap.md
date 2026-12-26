@@ -217,8 +217,8 @@ patterned block below each trim stays intact; a 32 MiB block returns every page
 while a small one stays live; and a reservation switch releases the emptied
 first reservation at the free that empties it, before any trim is asked for.
 Its last legs run it again in an account with a limit, by a spawn without files, for the boot starts the probe with none (S29-621): what
-the heap gives can be written to, what it cannot have is null, the program's own pages are refused by `read_image` at the limit and
-had with room, and a child that asked for nothing beforehand ends.
+the heap gives can be written to, what it cannot have is null, and a child that asked for nothing beforehand ends. With the last page taken too, a
+touch by the kernel answers `EFAULT`, and `read_image` still has every page of the program: they are the system cache's, and their page table is there (S29-627).
 
 ## Seams
 

@@ -24,16 +24,16 @@ use halcyond::ballast::{self, Ballast};
 use halcyond::chrome::{abbrev_home, body_of_placard, parse_leaves_all, parse_rect, tile_name};
 use halcyond::downq::DownQueue;
 use halcyond::input::{map_key, normal_key, Mode, NormalAct};
-use halcyond::layout::{sheet_for, Sheet};
+use halcyond::layout::{sheet_for, Sheet, View};
 use halcyond::menu::{
     build_menu, hit_run, obj_of, run_rect, runs_on_row, step_run_with, Action, Menu, ObjRun,
 };
 use halcyond::paneroute::Quiet;
 use halcyond::raster::GlyphSource;
-use halcyond::select::{FlatRow, Sel, Stamp, GRID_BLOCK};
+use halcyond::select::{FlatRow, Rows, Sel, Stamp, GRID_BLOCK};
 use halcyond::session_init;
 use halcyond::tile::Tile;
-use halcyond::tile::{block_key, selection_bands, Band, Mark, GRID_KEY};
+use halcyond::tile::{block_key, selection_bands, Bands, Mark, GRID_KEY};
 use halcyond::tiles::{plan_tiles, when_none_is_left, Next, Seen};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
@@ -334,7 +334,7 @@ struct SessionTile {
     mode: Mode,
     /// The flat row list + the cursor, live only in Normal mode (rebuilt
     /// when the transcript moved: `flat_seq` vs `scrollback.seq`).
-    flat: Vec<FlatRow>,
+    flat: Rows,
     flat_seq: u64,
     sel: Option<Sel>,
     /// The view's offset from the content bottom (pixels); the cursor drags
@@ -513,7 +513,7 @@ impl SessionTile {
             #[cfg(feature = "test-mode")]
             lat_took: false,
             mode: Mode::Insert,
-            flat: Vec::new(),
+            flat: Rows::default(),
             flat_seq: u64::MAX,
             sel: None,
             program: tile_name(tag, argv),
@@ -584,9 +584,9 @@ impl SessionTile {
             return None;
         }
         let s = self.sel.as_ref()?;
-        let fr = self.flat.get(s.cursor)?;
+        let fr = self.flat.get(&self.tile.scrollback, s.cursor)?;
         Some(Mark {
-            block: block_key(&self.tile.scrollback, *fr)?,
+            block: block_key(&self.tile.scrollback, fr)?,
             item: fr.item,
             row: fr.row,
             obj: s.obj,
@@ -595,10 +595,10 @@ impl SessionTile {
 
     /// The rows of an anchored Normal-mode selection, banded like the
     /// cursor's (HALCYON 4: the selection shows as it extends).
-    fn bands(&self) -> Vec<Band> {
+    fn bands(&self) -> Option<Bands> {
         match (self.mode, self.sel.as_ref()) {
             (Mode::Normal, Some(s)) => selection_bands(&self.tile.scrollback, &self.flat, s),
-            _ => Vec::new(),
+            _ => None,
         }
     }
 
@@ -643,12 +643,15 @@ impl SessionTile {
         }
     }
 
-    /// Lay out the block at `index` (the open block for usize::MAX).
+    /// Lay out the block at `index` (the open block for usize::MAX): of it what `view` says, and the
+    /// source row `row`.
     fn lay(
         &self,
         index: usize,
         sheet: &Sheet,
         gs: &mut GlyphSource,
+        view: View,
+        row: Option<(usize, usize)>,
     ) -> Option<halcyond::layout::LaidBlock> {
         let sb = &self.tile.scrollback;
         let b = if index == usize::MAX {
@@ -656,7 +659,7 @@ impl SessionTile {
         } else {
             sb.frozen_blocks().get(index)?
         };
-        Some(halcyond::layout::layout_block_media(b, self.surf_w(), sheet, gs, Some(&self.tile.media)))
+        Some(halcyond::layout::layout_block_in(b, self.surf_w(), sheet, gs, Some(&self.tile.media), view, row))
     }
 
     /// A KEY in Normal mode, or the Esc that enters it (the caller gates on
@@ -763,7 +766,7 @@ impl SessionTile {
                 let stepped = self.sel.as_ref().map(|s| {
                     (
                         s.cursor,
-                        step_run_with(&self.flat, s.cursor, s.obj, fwd, |fr| self.runs_for(fr)),
+                        step_run_with(&self.tile.scrollback, &self.flat, s.cursor, s.obj, fwd, |fr| self.runs_for(fr)),
                     )
                 });
                 if let (Some(s), Some((from, stepped))) = (self.sel.as_mut(), stepped) {
@@ -799,7 +802,7 @@ impl SessionTile {
                 let at = self
                     .sel
                     .as_ref()
-                    .and_then(|s| self.flat.get(s.cursor).map(|fr| (*fr, s.obj)));
+                    .and_then(|s| self.flat.get(&self.tile.scrollback, s.cursor).map(|fr| (fr, s.obj)));
                 let (fr, cur) = match at {
                     Some(v) => v,
                     None => {
@@ -870,7 +873,7 @@ impl SessionTile {
                         let by = key
                             .and_then(|k| self.tile.frame.iter().find(|f| f.0 == k).map(|f| f.1));
                         let rect = self
-                            .lay(fr.block, sheet, gs)
+                            .lay(fr.block, sheet, gs, View::NONE, Some((fr.item, fr.row)))
                             .and_then(|l| run_rect(&l, fr.item, fr.row, obj));
                         let o = obj_of(&self.tile.scrollback, fr.block, obj)
                             .map(|(t, r)| (String::from(t), String::from(r)));
@@ -925,8 +928,11 @@ impl SessionTile {
             ((rx, by + ry, rw, rh), (String::from(t), String::from(rf)))
         } else {
             let bi = self.block_index(key)?;
-            let laid = self.lay(bi, sheet, gs)?;
-            let (i, r, o) = hit_run(&laid, self.ptr.0, self.ptr.1 - by)?;
+            let at = self.ptr.1 - by;
+            let laid = self.lay(bi, sheet, gs, View::Rows(at, at + 1), None)?;
+            let (i, r, o) = hit_run(&laid, self.ptr.0, at)?;
+            // All of the run: it can go on below or above the line that was hit.
+            let laid = self.lay(bi, sheet, gs, View::NONE, Some((i, r)))?;
             let (rx, ry, rw, rh) = run_rect(&laid, i, r, o)?;
             let (t, rf) = obj_of(&self.tile.scrollback, bi, o)?;
             ((rx, by + ry, rw, rh), (String::from(t), String::from(rf)))
@@ -1034,7 +1040,7 @@ impl SessionTile {
         let mark = self.mark();
         let bands = self.bands();
         self.tile
-            .render_selected(cart, sw, sh, gs, sheet, &mut self.scroll_up, mark, &bands);
+            .render_selected(cart, sw, sh, gs, sheet, &mut self.scroll_up, mark, bands.as_ref());
         let Some(surf) = self.surf.as_mut() else {
             return Ok(());
         };

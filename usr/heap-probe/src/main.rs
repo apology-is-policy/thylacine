@@ -39,10 +39,12 @@ use libthyla_rs::{env, memory};
 use libthyla_rs::{t_account_child, t_account_query3_of, t_account_set_limits};
 use libthyla_rs::{t_spawn_full_argv, t_wait_pid_for, TSpawnArgs, TSpawnExtAccount, T_SPAWN_EXT_ACCOUNT};
 use libthyla_rs::{t_close, t_getpid, t_open, t_putstr, t_read, T_OREAD, T_WALK_OPEN_FROM_ROOT};
+use libthyla_rs::{t_burrow_attach, t_burrow_attach_lazy, t_burrow_detach, t_torpor_wait};
 
 const PAGE: usize = 4096;
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
+const EFAULT: i64 = -14;
 
 /// dlmalloc trims once its top chunk passes 2 MiB, keeping under one 64 KiB
 /// granule of it, so a heap that has freed everything holds at most this many
@@ -583,9 +585,42 @@ fn give_back(v: &mut Vec<(usize, usize)>) -> bool {
     whole
 }
 
+/// The last pages too, one at a time. Then a page that nobody has touched is refused, and when the kernel
+/// does the touching that is an answer; but this program's own pages are had, most of which have not run in
+/// this mode: the system's cache holds them for whoever runs it, and their page table is there.
+fn nothing_left(lazy: i64) -> bool {
+    let mut last = [0i64; 64];
+    let mut n = 0;
+    while n < last.len() {
+        last[n] = unsafe { t_burrow_attach(PAGE as u64) };
+        if last[n] <= 0 {
+            break;
+        }
+        n += 1;
+    }
+    let mut good = fail_unless("limit-last-page", room().unwrap_or(u64::MAX), 0);
+    if unsafe { t_torpor_wait(lazy as *const u32, 0, 0) } != EFAULT {
+        good = fail("limit-touch-by-the-kernel-is-refused");
+    }
+    if !memory::read_image() {
+        good = fail("limit-image-is-the-systems");
+    }
+    for &p in &last[..n] {
+        good &= unsafe { t_burrow_detach(p as u64, PAGE as u64) } == 0 || fail("limit-last-page-detach");
+    }
+    if good {
+        ok("limit-image", (memory::image_len().div_ceil(PAGE)) as u64, "of the program read with nothing left");
+    }
+    good
+}
+
 /// `heap-probe refused`: the heap at a limit.
 fn refused() -> bool {
     let mut v: Vec<(usize, usize)> = Vec::with_capacity(1024);
+    let lazy = unsafe { t_burrow_attach_lazy(PAGE as u64) };
+    if lazy <= 0 {
+        return fail("limit-lazy-page");
+    }
     heap::trim();
     let (Some(room0), held) = (room(), heap::footprint()) else {
         return fail("limit-room");
@@ -613,15 +648,9 @@ fn refused() -> bool {
     if memory::commit_stack(4 * MIB) {
         good = fail("limit-commit-stack-is-refused");
     }
-    // Most of this program has not run in this mode.
-    if memory::read_image() {
-        good = fail("limit-image-is-refused");
-    }
+    good &= nothing_left(lazy);
     if !give_back(&mut v) {
         good = fail("limit-fill-intact");
-    }
-    if !memory::read_image() {
-        good = fail("limit-image-is-had-with-room");
     }
     if good {
         ok("limit-fill", (took / PAGE) as u64, "given out and written to, then null");

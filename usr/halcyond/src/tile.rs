@@ -28,13 +28,13 @@ use alloc::vec::Vec;
 
 use crate::grid::Grid;
 use crate::layout::{
-    block_gap_between, caret_in_block, laid_line_for, layout_block_media, render_block, LaidBlock,
+    block_gap_between, caret_in_block, layout_block_in, layout_block_media, render_block, View, LaidBlock,
     LaidLine, Sheet,
 };
 use crate::menu::{run_rect, ObjRun};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
 use crate::transcript::{
-    BlockKind, SpanMap, SpanTag, Transcript, DEFAULT_MAX_BLOCKS, DEFAULT_MAX_COST,
+    Block, Item, SpanMap, SpanTag, Transcript, DEFAULT_MAX_BLOCKS, DEFAULT_MAX_COST,
     DEFAULT_MAX_LINES_PER_BLOCK,
 };
 use cartoon::{Cartoon, Op};
@@ -142,6 +142,8 @@ pub struct Tile {
     lane: bool,
     /// The lane passes the last render took (bounded at three; r2 B-F1).
     lane_passes: u8,
+    /// The rows of the open block that the last frame showed.
+    open_seen: (i32, i32),
     /// HALCYON 14.3: the program's synchronized frame (DEC mode 2026) and
     /// the bound on how long it may hold this tile's paint. The records
     /// open and close it; the session asks it before painting.
@@ -203,6 +205,7 @@ impl Tile {
             live_laid: None,
             lane: false,
             lane_passes: 0,
+            open_seen: (0, 0),
             hold: vt::FrameHold::default(),
         }
     }
@@ -559,7 +562,7 @@ impl Tile {
     /// prompt.
     pub fn refresh_selected(
         &self,
-        flat: &mut Vec<crate::select::FlatRow>,
+        flat: &mut crate::select::Rows,
         flat_seq: &mut u64,
         mut sel: Option<&mut crate::select::Sel>,
     ) {
@@ -585,7 +588,7 @@ impl Tile {
         &mut self,
         cols: usize,
         rows: usize,
-        flat: &mut Vec<crate::select::FlatRow>,
+        flat: &mut crate::select::Rows,
         flat_seq: &mut u64,
         mut sel: Option<&mut crate::select::Sel>,
     ) {
@@ -714,12 +717,16 @@ impl Tile {
         scroll_up: &mut i32,
         mark: Option<Mark>,
     ) -> i32 {
-        self.render_selected(cart, w, h, gs, sheet, scroll_up, mark, &[])
+        self.render_selected(cart, w, h, gs, sheet, scroll_up, mark, None)
     }
 
     /// `render` with a Normal-mode selection: every row of `bands`
     /// (`selection_bands`) is banded as the cursor's row is, each once --
     /// the console renderer's `sel_rows`.
+    ///
+    /// However long the history, a frame needs memory for what it shows: a
+    /// layout keeps the rows in view and lets the others go (`View`). So a
+    /// session whose account is at its limit goes on showing its tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn render_selected(
         &mut self,
@@ -730,7 +737,7 @@ impl Tile {
         sheet: &Sheet,
         scroll_up: &mut i32,
         mark: Option<Mark>,
-        bands: &[Band],
+        bands: Option<&Bands>,
     ) -> i32 {
         cart.reset();
         // HALCYON-INSTRUMENT 14.7 under the Instrument profile: the raw
@@ -790,20 +797,22 @@ impl Tile {
         // zone-less block alive for its obj table even when its text is
         // still on the grid) takes no gap either -- else every such block
         // is a phantom band.
-        let frozen_kinds: Vec<BlockKind> = self
-            .scrollback
-            .frozen_blocks()
-            .iter()
-            .map(|b| b.kind)
-            .collect();
-        let open_kind = self.scrollback.open_block().kind;
-        let gap_after = |i: usize, hgt: i32| -> i32 {
+        let gap_after = |t: &Transcript, i: usize, hgt: i32| -> i32 {
             if hgt == 0 {
                 return 0;
             }
-            let next = frozen_kinds.get(i + 1).copied().unwrap_or(open_kind);
-            let this = frozen_kinds.get(i).copied().unwrap_or(open_kind);
-            block_gap_between(this, next, sheet)
+            let kind = |i: usize| t.frozen_blocks().get(i).unwrap_or(t.open_block()).kind;
+            block_gap_between(kind(i), kind(i + 1), sheet)
+        };
+        let row_in = |block: u64| mark.filter(|m| m.block == block).map(|m| (m.item, m.row));
+        // What of the open block is likely to show: near the end, the last of
+        // it; else what the last frame showed. A wrong guess costs a second
+        // layout below, once it is known.
+        let guess = if *scroll_up <= viewh {
+            View::Last(scroll_up.saturating_add(2 * viewh))
+        } else {
+            let (top, end) = self.open_seen;
+            View::Likely(top.saturating_sub(viewh), end.saturating_add(viewh))
         };
         // 7.7: the indicator's lane is reserved INSIDE the viewport on
         // overflow, so the layout width follows the last frame's decision
@@ -813,7 +822,7 @@ impl Tile {
         // at the full. Nothing under legacy (the lane is 0).
         let lane = crate::indicator::lane(sheet);
         let mut passes = 0u8;
-        let (lay_w, open_lb, live_lb, prov, total, tail_gap, content_h) = loop {
+        let (lay_w, mut open_lb, live_lb, prov, total, tail_gap, content_h) = loop {
             passes += 1;
             let lay_w = widthi - if self.lane { lane } else { 0 };
             self.laid_last += self.sync_heights(lay_w, sheet, gs);
@@ -824,9 +833,11 @@ impl Tile {
             // the bottom padding.
             let mut total = sheet.pad_top;
             for (i, &(_, _, hgt)) in self.heights.iter().enumerate() {
-                total += hgt + gap_after(i, hgt);
+                total += hgt + gap_after(&self.scrollback, i, hgt);
             }
-            let open_lb = layout_block_media(self.scrollback.open_block(), lay_w, sheet, gs, Some(&self.media));
+            let open_lb = layout_block_in(
+                self.scrollback.open_block(), lay_w, sheet, gs, Some(&self.media), guess, row_in(u64::MAX),
+            );
             self.laid_last += 1;
             self.laid_lines_last += open_lb.lines.len();
             total += open_lb.height;
@@ -917,17 +928,17 @@ impl Tile {
                 .enumerate()
             {
                 if b.id == m.block {
-                    let lb = layout_block_media(b, lay_w, sheet, gs, Some(&self.media));
-                    span = Some(match laid_line_for(&lb, m.item, m.row) {
+                    let lb = layout_block_in(b, lay_w, sheet, gs, Some(&self.media), View::NONE, row_in(b.id));
+                    span = Some(match lb.row {
                         Some((ly, lh)) => (rel + ly, lh),
                         None => (rel, hgt.max(1)),
                     });
                     break;
                 }
-                rel += hgt + gap_after(i, hgt);
+                rel += hgt + gap_after(&self.scrollback, i, hgt);
             }
             if span.is_none() && m.block == u64::MAX {
-                span = Some(match laid_line_for(&open_lb, m.item, m.row) {
+                span = Some(match open_lb.row {
                     Some((ly, lh)) => (rel + ly, lh),
                     None => (rel, open_lb.height.max(1)),
                 });
@@ -969,22 +980,32 @@ impl Tile {
         {
             self.frame.push((b.id, y, hgt));
             if y + hgt >= 0 && y <= view_end {
-                let lb = layout_block_media(b, lay_w, sheet, gs, Some(&self.media));
+                let view = View::Rows(-y, view_end - y);
+                let lb = layout_block_in(b, lay_w, sheet, gs, Some(&self.media), view, row_in(b.id));
                 debug_assert_eq!(lb.height, hgt, "a frozen block's height is deterministic");
-                paint_mark(cart, &lb, y, w, sheet, mark.filter(|m| m.block == b.id));
-                paint_bands(cart, &lb, y, w, sheet, bands, b.id, mark);
+                paint_mark(cart, &lb, y, w, sheet);
+                paint_bands(cart, &lb, y, w, sheet, bands, (b, b.id), mark);
                 render_block(cart, &lb, y, gs);
                 paint_run(cart, &lb, y, sheet, mark.filter(|m| m.block == b.id));
                 self.laid_last += 1;
                 self.laid_lines_last += lb.lines.len();
             }
-            y += hgt + gap_after(i, hgt);
+            y += hgt + gap_after(&self.scrollback, i, hgt);
         }
         self.frame.push((u64::MAX, y, open_lb.height));
+        self.open_seen = (-y, view_end - y);
         if y + open_lb.height >= 0 && y <= view_end {
             let m = mark.filter(|m| m.block == u64::MAX);
-            paint_mark(cart, &open_lb, y, w, sheet, m);
-            paint_bands(cart, &open_lb, y, w, sheet, bands, u64::MAX, mark);
+            let open = self.scrollback.open_block();
+            if !open_lb.keeps(-y, view_end - y) {
+                let view = View::Rows(-y, view_end - y);
+                drop(open_lb);
+                open_lb = layout_block_in(open, lay_w, sheet, gs, Some(&self.media), view, row_in(u64::MAX));
+                self.laid_last += 1;
+                self.laid_lines_last += open_lb.lines.len();
+            }
+            paint_mark(cart, &open_lb, y, w, sheet);
+            paint_bands(cart, &open_lb, y, w, sheet, bands, (open, u64::MAX), mark);
             render_block(cart, &open_lb, y, gs);
             paint_run(cart, &open_lb, y, sheet, m);
         }
@@ -1008,11 +1029,10 @@ impl Tile {
                 });
             }
         }
-        for bd in bands
-            .iter()
-            .filter(|bd| bd.block == GRID_KEY && gm.map_or(true, |m| m.item != bd.item))
+        for r in (0..prov.len())
+            .filter(|&r| bands.is_some_and(|b| b.has(GRID_KEY, r, usize::MAX)) && gm.is_none_or(|m| m.item != r))
         {
-            for (by, bh) in live_row_spans(&live_lb, &prov, bd.item, live_cols) {
+            for (by, bh) in live_row_spans(&live_lb, &prov, r, live_cols) {
                 cart.ops.push(Op::Rect {
                     x: 0,
                     y: y + by,
@@ -1142,7 +1162,7 @@ impl Tile {
         self.heights.truncate(keep);
         let mut laid = 0;
         for b in frozen.iter().skip(self.heights.len()) {
-            let lb = layout_block_media(b, width, sheet, gs, Some(&self.media));
+            let lb = layout_block_in(b, width, sheet, gs, Some(&self.media), View::NONE, None);
             self.heights.push_back((b.id, b.exit, lb.height));
             laid += 1;
         }
@@ -1166,12 +1186,31 @@ pub struct Mark {
     pub obj: Option<u16>,
 }
 
-/// One row of a Normal-mode selection, keyed as a `Mark` keys the cursor.
+/// The rows of a Normal-mode selection, from the first to the last, each keyed
+/// as a `Mark` keys the cursor. The rows between are not listed: a frame asks
+/// for the ones it shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Band {
-    pub block: u64,
-    pub item: usize,
-    pub row: usize,
+pub struct Bands {
+    lo: (u64, usize, usize),
+    hi: (u64, usize, usize),
+}
+
+impl Bands {
+    /// A row's place in the order the blocks are shown in: the frozen ones by
+    /// their ids, the open one, the live grid.
+    fn place(block: u64, item: usize, row: usize) -> (u64, usize, usize) {
+        let block = match block {
+            GRID_KEY => u64::MAX,
+            u64::MAX => u64::MAX - 1,
+            id => id,
+        };
+        (block, item, row)
+    }
+
+    /// Whether the row is one of them.
+    pub fn has(&self, block: u64, item: usize, row: usize) -> bool {
+        (self.lo..=self.hi).contains(&Self::place(block, item, row))
+    }
 }
 
 /// The block key `render` matches a flat row against: a frozen block's id,
@@ -1187,54 +1226,35 @@ pub fn block_key(t: &Transcript, fr: crate::select::FlatRow) -> Option<u64> {
     }
 }
 
-/// Every row of an anchored selection as `render_selected` bands it; none
+/// The rows of an anchored selection as `render_selected` bands them; none
 /// without an anchor, where the cursor's row is the `Mark`'s to band.
-pub fn selection_bands(
-    t: &Transcript,
-    flat: &[crate::select::FlatRow],
-    sel: &crate::select::Sel,
-) -> Vec<Band> {
-    if sel.anchor.is_none() {
-        return Vec::new();
-    }
+pub fn selection_bands(t: &Transcript, flat: &crate::select::Rows, sel: &crate::select::Sel) -> Option<Bands> {
+    sel.anchor?;
     let (lo, hi) = sel.range();
-    flat.iter()
-        .skip(lo)
-        .take(hi - lo + 1)
-        .filter_map(|&fr| {
-            Some(Band {
-                block: block_key(t, fr)?,
-                item: fr.item,
-                row: fr.row,
-            })
-        })
-        .collect()
+    let place = |i: usize| {
+        let fr = flat.get(t, i)?;
+        Some(Bands::place(block_key(t, fr)?, fr.item, fr.row))
+    };
+    Some(Bands { lo: place(lo)?, hi: place(hi.min(flat.len().checked_sub(1)?))? })
 }
 
-/// The cursor row's band under the text (`sel_bg`, full width).
-fn paint_mark(
-    cart: &mut Cartoon,
-    lb: &LaidBlock,
-    y: i32,
-    w: usize,
-    sheet: &Sheet,
-    m: Option<Mark>,
-) {
-    if let Some(m) = m {
-        if let Some((ly, lh)) = laid_line_for(lb, m.item, m.row) {
-            cart.ops.push(Op::Rect {
-                x: 0,
-                y: y + ly,
-                w: w as u32,
-                h: lh.max(0) as u32,
-                color: sheet.sel_bg,
-            });
-        }
+/// The cursor row's band under the text (`sel_bg`, full width): the row the
+/// layout was asked to place, when the cursor is in this block.
+fn paint_mark(cart: &mut Cartoon, lb: &LaidBlock, y: i32, w: usize, sheet: &Sheet) {
+    if let Some((ly, lh)) = lb.row {
+        cart.ops.push(Op::Rect {
+            x: 0,
+            y: y + ly,
+            w: w as u32,
+            h: lh.max(0) as u32,
+            color: sheet.sel_bg,
+        });
     }
 }
 
-/// The rows of `bands` in `block`, banded as `paint_mark` bands the cursor's
-/// row -- which is left to it, so no row is banded twice.
+/// The rows of `bands` in the block `b`, `key`, that the layout kept, banded as
+/// `paint_mark` bands the cursor's row -- which is left to it, so no row is
+/// banded twice.
 #[allow(clippy::too_many_arguments)]
 fn paint_bands(
     cart: &mut Cartoon,
@@ -1242,20 +1262,30 @@ fn paint_bands(
     y: i32,
     w: usize,
     sheet: &Sheet,
-    bands: &[Band],
-    block: u64,
+    bands: Option<&Bands>,
+    (b, key): (&Block, u64),
     mark: Option<Mark>,
 ) {
-    for bd in bands.iter().filter(|bd| bd.block == block) {
-        if mark.is_some_and(|m| m.block == bd.block && m.item == bd.item && m.row == bd.row) {
-            continue;
+    let Some(bands) = bands else { return };
+    // The row a line belongs to: only a table's rows are told apart.
+    let row_of = |l: &LaidLine| match b.items.get(l.src_item) {
+        Some(Item::Table(_)) => (l.src_item, l.src_row),
+        _ => (l.src_item, usize::MAX),
+    };
+    let mut lines = lb.lines.iter().filter(|l| l.src_item != usize::MAX).peekable();
+    while let Some(first) = lines.next() {
+        let (item, row) = row_of(first);
+        let mut end = first.y + first.h;
+        while let Some(l) = lines.next_if(|l| row_of(l) == (item, row)) {
+            end = l.y + l.h;
         }
-        if let Some((ly, lh)) = laid_line_for(lb, bd.item, bd.row) {
+        let marked = mark.is_some_and(|m| (m.block, m.item, m.row) == (key, item, row));
+        if !marked && bands.has(key, item, row) {
             cart.ops.push(Op::Rect {
                 x: 0,
-                y: y + ly,
+                y: y + first.y,
                 w: w as u32,
-                h: lh.max(0) as u32,
+                h: (end - first.y).max(0) as u32,
                 color: sheet.sel_bg,
             });
         }
@@ -1565,6 +1595,8 @@ fn paint_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::laid_line_for;
+    use crate::select::Rows;
     use crate::transcript::{Item, OPEN_BLOCK_MAX_COST};
     use alloc::vec;
     use alloc::vec::Vec;
@@ -2282,11 +2314,8 @@ mod tests {
             wrapped: vec![],
             top_continues: false,
         });
-        let flat = crate::select::flatten_with_grid(&t.scrollback, 4);
-        let grid0 = flat
-            .iter()
-            .position(|fr| fr.block == crate::select::GRID_BLOCK)
-            .expect("premise: the grid's rows trail the history's");
+        let flat = crate::select::Rows::of(&t.scrollback, 4);
+        let grid0 = flat.hist();
         assert!(
             grid0 >= 4,
             "premise: four history rows precede the grid ({grid0})"
@@ -2301,8 +2330,7 @@ mod tests {
         let mut sel = crate::select::Sel::at(3, crate::select::Stamp::default());
         sel.anchor = Some(1);
         let bands = selection_bands(&t.scrollback, &flat, &sel);
-        assert_eq!(bands.len(), 3, "every selected row is a band");
-        let fr = flat[3];
+        let fr = flat.get(&t.scrollback, 3).unwrap();
         let mark = Mark {
             block: block_key(&t.scrollback, fr).unwrap(),
             item: fr.item,
@@ -2310,7 +2338,7 @@ mod tests {
             obj: None,
         };
         let mut cart = Cartoon::new();
-        t.render_selected(&mut cart, w, h, &mut gs, &sheet, &mut 0, Some(mark), &bands);
+        t.render_selected(&mut cart, w, h, &mut gs, &sheet, &mut 0, Some(mark), bands.as_ref());
         assert_eq!(
             banded(&cart),
             3,
@@ -2320,7 +2348,6 @@ mod tests {
         sel.cursor = grid0 + 1;
         sel.anchor = Some(grid0 - 1);
         let bands = selection_bands(&t.scrollback, &flat, &sel);
-        assert_eq!(bands.len(), 3);
         let mark = Mark {
             block: GRID_KEY,
             item: 1,
@@ -2328,13 +2355,13 @@ mod tests {
             obj: None,
         };
         let mut cart = Cartoon::new();
-        t.render_selected(&mut cart, w, h, &mut gs, &sheet, &mut 0, Some(mark), &bands);
+        t.render_selected(&mut cart, w, h, &mut gs, &sheet, &mut 0, Some(mark), bands.as_ref());
         assert_eq!(banded(&cart), 3, "a history row and two grid rows");
         // The control, one variable away: no anchor, the cursor's row alone.
         sel.anchor = None;
-        assert!(selection_bands(&t.scrollback, &flat, &sel).is_empty());
+        assert_eq!(selection_bands(&t.scrollback, &flat, &sel), None);
         let mut cart = Cartoon::new();
-        t.render_selected(&mut cart, w, h, &mut gs, &sheet, &mut 0, Some(mark), &[]);
+        t.render_selected(&mut cart, w, h, &mut gs, &sheet, &mut 0, Some(mark), None);
         assert_eq!(banded(&cart), 1);
     }
 
@@ -2625,6 +2652,7 @@ mod tests {
             live_laid: None,
             lane: false,
             lane_passes: 0,
+            open_seen: (0, 0),
             hold: vt::FrameHold::default(),
         }
     }
@@ -4187,7 +4215,7 @@ mod tests {
             wrapped: vec![true, false, false, false],
             top_continues: false,
         });
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t.scrollback, Some(4), &mut flat, &mut seq, None);
         let mut sel = Sel::at(3, Stamp::of(&t.scrollback, &flat));
         sel.anchor = Some(1);
@@ -4201,11 +4229,11 @@ mod tests {
         refresh(&t.scrollback, Some(4), &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(flat.len(), 2 + 4, "two history rows, then the grid");
         assert_eq!(
-            flat[sel.cursor],
+            flat.get(&t.scrollback, sel.cursor).unwrap(),
             row(3),
             "until the repaint the grid shows d on row 3, and the cursor stays on it"
         );
-        assert_eq!(sel.anchor.map(|a| flat[a]), Some(row(1)), "and the anchor on b");
+        assert_eq!(sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()), Some(row(1)), "and the anchor on b");
         t.apply(Record::CellDiff {
             changed: vec![(0, 0, cs('d')), (1, 0, cs(' ')), (2, 0, cs(' ')), (3, 0, cs(' '))],
             cursor: (0, 1, true),
@@ -4213,7 +4241,7 @@ mod tests {
             top_continues: false,
         });
         refresh(&t.scrollback, Some(4), &mut flat, &mut seq, Some(&mut sel));
-        assert_eq!(flat[sel.cursor], row(0), "the repaint moved grid row 3 up three");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), row(0), "the repaint moved grid row 3 up three");
         assert_eq!(
             sel.anchor,
             Some(0),
@@ -4241,7 +4269,7 @@ mod tests {
             wrapped: vec![false; 4],
             top_continues: false,
         });
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t.scrollback, Some(4), &mut flat, &mut seq, None);
         let mut sel = Sel::at(1, Stamp::of(&t.scrollback, &flat));
         sel.anchor = Some(3);
@@ -4278,9 +4306,9 @@ mod tests {
         refresh(&t.scrollback, Some(2), &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(flat.len(), 4 + 2, "four history rows, then the grid");
         assert_eq!(sel.cursor, 1, "the cursor was on history row 1 at the resize and stays there");
-        assert_eq!(row_text(&t.scrollback, flat[sel.cursor]).trim_end(), "z");
+        assert_eq!(row_text(&t.scrollback, flat.get(&t.scrollback, sel.cursor).unwrap()).trim_end(), "z");
         assert_eq!(
-            sel.anchor.map(|a| flat[a]),
+            sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()),
             Some(prompt),
             "the anchor was on the grid: it starts again at the prompt, and the rows arriving after leave it there"
         );
@@ -4289,7 +4317,7 @@ mod tests {
         refresh(&t.scrollback, Some(2), &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rows_scrolled(), 4, "premise: the repaint settled nothing");
         assert_eq!(sel.cursor, 1, "and moved nothing");
-        assert_eq!(sel.anchor.map(|a| flat[a]), Some(prompt));
+        assert_eq!(sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()), Some(prompt));
     }
 
     #[test]
@@ -4316,7 +4344,7 @@ mod tests {
             wrapped: vec![false; 4],
             top_continues: false,
         });
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t.scrollback, Some(4), &mut flat, &mut seq, None);
         let mut sel = Sel::at(2, Stamp::of(&t.scrollback, &flat));
         sel.anchor = Some(0);
@@ -4341,9 +4369,9 @@ mod tests {
             item: 3,
             row: usize::MAX,
         };
-        assert_eq!(flat[sel.cursor], prompt, "the cursor stays on the prompt");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), prompt, "the cursor stays on the prompt");
         assert_eq!(
-            sel.anchor.map(|a| flat[a]),
+            sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()),
             Some(prompt),
             "so does the anchor that was on grid row 0"
         );
@@ -4374,19 +4402,19 @@ mod tests {
             wrapped: vec![false; 4],
             top_continues: false,
         });
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t.scrollback, Some(4), &mut flat, &mut seq, None);
         let mut sel = Sel::at(1, Stamp::of(&t.scrollback, &flat));
         t.resize_selected(8, 6, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.grid.cursor().0, 3, "premise: a taller grid keeps its rows where they were");
-        assert_eq!(flat[sel.cursor], row(1), "a taller tile keeps the cursor on b");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), row(1), "a taller tile keeps the cursor on b");
         sel.anchor = Some(0);
-        assert_eq!(sel.anchor.map(|a| flat[a]), Some(row(0)), "premise: the anchor is on a");
+        assert_eq!(sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()), Some(row(0)), "premise: the anchor is on a");
         t.resize_selected(8, 3, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.grid.cursor().0, 2, "premise: a shorter one slides a off the top");
-        assert_eq!(flat[sel.cursor], row(0), "and b, now its first row, keeps the cursor");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), row(0), "and b, now its first row, keeps the cursor");
         assert_eq!(
-            sel.anchor.map(|a| flat[a]),
+            sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()),
             Some(row(2)),
             "the anchor on a, slid past, starts again at the prompt"
         );
@@ -4399,15 +4427,15 @@ mod tests {
             wrapped: vec![false; 4],
             top_continues: false,
         });
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t.scrollback, Some(4), &mut flat, &mut seq, None);
         let mut sel = Sel::at(3, Stamp::of(&t.scrollback, &flat));
         sel.anchor = Some(2);
         t.resize_selected(8, 2, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rows_scrolled(), 0, "premise: nothing slid off the top");
-        assert_eq!(flat[sel.cursor], row(0), "d was cut off below: the cursor is on the prompt");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), row(0), "d was cut off below: the cursor is on the prompt");
         assert_eq!(
-            sel.anchor.map(|a| flat[a]),
+            sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()),
             Some(row(0)),
             "so was c, the first row past the window"
         );
@@ -4455,7 +4483,7 @@ mod tests {
         // prompt is not the grid's last row, so no clamp can land on it.
         let mut t = daylight_tile(8, 6);
         t.apply(full("abcd", 3));
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         t.refresh_selected(&mut flat, &mut seq, None);
         let mut sel = Sel::at(3, Stamp::of(&t.scrollback, &flat));
         sel.anchor = Some(2);
@@ -4463,8 +4491,8 @@ mod tests {
         t.resize_selected(8, 6, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rows_scrolled(), 2, "premise: the mirror dropped two rows");
         assert_eq!(t.grid.cursor().0, 1, "premise: after the grow the mirror's prompt is row 1");
-        assert_eq!(flat[sel.cursor], row(1), "premise: the selection slid with d");
-        assert_eq!(sel.anchor.map(|a| flat[a]), Some(row(0)), "premise: and its anchor with c");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), row(1), "premise: the selection slid with d");
+        assert_eq!(sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()), Some(row(0)), "premise: and its anchor with c");
         // An incremental diff in flight is no repaint: nothing settles.
         t.apply(Record::CellDiff {
             changed: vec![(0, 7, cs('x'))],
@@ -4474,16 +4502,16 @@ mod tests {
         });
         t.refresh_selected(&mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rows_scrolled(), 2, "an incremental diff settles nothing");
-        assert_eq!(flat[sel.cursor], row(1), "and moves nothing");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), row(1), "and moves nothing");
         // The producer applied only the last resize -- no change, no rows --
         // acks it and repaints the whole grid.
         t.apply(Record::Control(Control::WinsizeAck));
         t.apply(full("abcd", 3));
         t.refresh_selected(&mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rows_scrolled(), 0, "the repaint settled the two");
-        assert_eq!(flat[sel.cursor], row(3), "the selection is on d, where the repaint shows it");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), row(3), "the selection is on d, where the repaint shows it");
         assert_eq!(
-            sel.anchor.map(|a| flat[a]),
+            sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()),
             Some(row(2)),
             "and its anchor on c: moved down with its row, not started again at the prompt"
         );
@@ -4495,8 +4523,8 @@ mod tests {
         t.apply(full("bcd", 2));
         t.refresh_selected(&mut flat, &mut seq, Some(&mut sel));
         assert_eq!(flat.len(), 1 + 6);
-        assert_eq!(flat[sel.cursor], row(2), "and the next real scroll moves it up one");
-        assert_eq!(sel.anchor.map(|a| flat[a]), Some(row(1)));
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), row(2), "and the next real scroll moves it up one");
+        assert_eq!(sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()), Some(row(1)));
     }
 
     // A grid of `lines` (row-major, each padded to `cols`) as one CellDiff
@@ -4546,7 +4574,7 @@ mod tests {
     fn seam_send_each(
         t: &mut Tile,
         out: Vec<Record>,
-        flat: &mut Vec<crate::select::FlatRow>,
+        flat: &mut Rows,
         seq: &mut u64,
         sel: &mut crate::select::Sel,
     ) {
@@ -4572,13 +4600,13 @@ mod tests {
         cols: usize,
         rows: usize,
         bytes: &[u8],
-    ) -> (Tile, kaua_term::Producer, vt::Vt, Vec<crate::select::FlatRow>, u64, crate::select::Sel) {
+    ) -> (Tile, kaua_term::Producer, vt::Vt, Rows, u64, crate::select::Sel) {
         let mut v = vt::Vt::with_palette(cols, rows, libhalcyon::theme::daylight_palette());
         v.set_capture_events(true);
         let mut p = kaua_term::Producer::new(&v);
         let mut t = Tile::new(cols, rows, libhalcyon::theme::daylight_palette());
         seam_step(&mut t, &mut p, &mut v, bytes);
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         t.refresh_selected(&mut flat, &mut seq, None);
         let at = crate::select::Stamp::of(&t.scrollback, &flat);
         let sel = crate::select::Sel::at(flat.len() - rows + t.grid.cursor().0, at);
@@ -4603,7 +4631,7 @@ mod tests {
         // repaint, which starts them on its prompt.
         let (mut t, mut p, mut v, mut flat, mut seq, mut sel) =
             seam_selected(8, 4, b"aaaaaaaa\r\nbbbbbbbb\r\ncccccccc\r\n$");
-        assert_eq!(flat[sel.cursor], grid_row(3), "premise: the selection is on the prompt");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(3), "premise: the selection is on the prompt");
         t.resize_selected(4, 4, &mut flat, &mut seq, Some(&mut sel));
         t.resize_selected(2, 4, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(
@@ -4611,14 +4639,14 @@ mod tests {
             6,
             "premise: the mirror dropped three rows at four columns and three at two"
         );
-        assert_eq!(flat[sel.cursor], grid_row(3), "premise: each re-cut started the cursor on the prompt");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(3), "premise: each re-cut started the cursor on the prompt");
         // The producer finds only the last resize pending and re-cuts once.
         seam_send(&mut t, seam_resized(&mut p, &mut v, 2, 4));
         t.refresh_selected(&mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rows_scrolled(), 9, "premise: the producer's cut shed nine rows");
         assert_eq!(t.scrollback.rewraps() % 2, 0, "premise: its repaint settled the re-cut");
         assert_eq!(t.grid.cursor().0, 3, "premise: the repaint's prompt is row 3");
-        assert_eq!(flat[sel.cursor], grid_row(3), "the cursor is on the prompt the repaint shows");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(3), "the cursor is on the prompt the repaint shows");
     }
 
     #[test]
@@ -4644,7 +4672,7 @@ mod tests {
         seam_send(&mut t, narrow);
         t.refresh_selected(&mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rewraps() % 2, 0, "premise: the first reply, at the grid's dims, settled");
-        assert_eq!(flat[sel.cursor], grid_row(3), "premise: the cursor is on the prompt that reply shows");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(3), "premise: the cursor is on the prompt that reply shows");
         seam_send(&mut t, wide);
         t.refresh_selected(&mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rewraps() % 2, 1, "the reply at the wide width reopened the re-cut");
@@ -4658,7 +4686,7 @@ mod tests {
         );
         assert_eq!(t.scrollback.rewraps() % 2, 0, "premise: the last reply settled the re-cut");
         assert_eq!(t.grid.cursor().0, 3, "premise: the last reply's prompt is row 3");
-        assert_eq!(flat[sel.cursor], grid_row(3), "the cursor is on the prompt, not on a row counted at eight columns");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(3), "the cursor is on the prompt, not on a row counted at eight columns");
     }
 
     #[test]
@@ -4668,14 +4696,14 @@ mod tests {
         // row the mirror dropped is no row of the repaint's, and moving the
         // selection down by it would leave it on a blank row below the prompt.
         let (mut t, mut p, mut v, mut flat, mut seq, mut sel) = seam_selected(8, 4, b"aaaaaaaa\r\n$");
-        assert_eq!(flat[sel.cursor], grid_row(1), "premise: the selection is on the prompt");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(1), "premise: the selection is on the prompt");
         t.resize_selected(2, 4, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rows_scrolled(), 1, "premise: the narrow re-cut dropped a row");
         t.resize_selected(8, 4, &mut flat, &mut seq, Some(&mut sel));
         seam_send_each(&mut t, seam_resized(&mut p, &mut v, 8, 4), &mut flat, &mut seq, &mut sel);
         assert_eq!(t.scrollback.rows_scrolled(), 0, "premise: the repaint settled the row");
         assert_eq!(t.grid.cursor().0, 1, "premise: the repaint's prompt is row 1");
-        assert_eq!(flat[sel.cursor], grid_row(1), "the cursor is on the prompt, not the blank row below it");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(1), "the cursor is on the prompt, not the blank row below it");
     }
 
     #[test]
@@ -4696,10 +4724,10 @@ mod tests {
             4,
             "premise: the four rows in flight count one past the mirror's three"
         );
-        assert_eq!(flat[sel.cursor], grid_row(3), "inside the re-cut the cursor keeps its grid row");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(3), "inside the re-cut the cursor keeps its grid row");
         seam_send_each(&mut t, seam_resized(&mut p, &mut v, 4, 4), &mut flat, &mut seq, &mut sel);
         assert_eq!(t.grid.cursor().0, 3, "premise: the repaint's prompt is row 3");
-        assert_eq!(flat[sel.cursor], grid_row(3), "the cursor is on the new prompt");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(3), "the cursor is on the new prompt");
     }
 
     #[test]
@@ -4720,7 +4748,7 @@ mod tests {
         seam_send_each(&mut t, seam_resized(&mut p, &mut v, 4, 4), &mut flat, &mut seq, &mut sel);
         assert_eq!(t.scrollback.rows_scrolled(), 0, "premise: the producer's window slid past nothing");
         assert_eq!(t.grid.cursor().0, 2, "premise: the repaint's cursor is on y's first row");
-        assert_eq!(flat[sel.cursor], grid_row(2), "the cursor is on the repaint's cursor row");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(2), "the cursor is on the repaint's cursor row");
     }
 
     #[test]
@@ -4735,15 +4763,15 @@ mod tests {
         p.feed(&mut v, b"\x1b[H", &mut in_flight);
         t.resize_selected(8, 2, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rows_scrolled(), 2, "premise: the mirror slid past a and b");
-        assert_eq!(flat[sel.cursor], grid_row(1), "premise: the cursor slid with d");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(1), "premise: the cursor slid with d");
         seam_send_each(&mut t, in_flight, &mut flat, &mut seq, &mut sel);
         // The prompt the repaint restarts the cursor on is row 0, where wrong
         // paths land too: the cursor must still be on d before the repaint.
-        assert_eq!(flat[sel.cursor], grid_row(1), "the diff in flight moved no row: the cursor is still on d");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(1), "the diff in flight moved no row: the cursor is still on d");
         seam_send_each(&mut t, seam_resized(&mut p, &mut v, 8, 2), &mut flat, &mut seq, &mut sel);
         assert_eq!(t.scrollback.rows_scrolled(), 0, "premise: the producer dropped nothing");
         assert_eq!(t.grid.cursor().0, 0, "premise: the repaint's cursor is on a");
-        assert_eq!(flat[sel.cursor], grid_row(0), "d is gone: the cursor is on the prompt");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(0), "d is gone: the cursor is on the prompt");
     }
 
     #[test]
@@ -4759,25 +4787,25 @@ mod tests {
             (5, 1),
             false,
         ));
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         t.refresh_selected(&mut flat, &mut seq, None);
         let mut sel = crate::select::Sel::at(5, crate::select::Stamp::of(&t.scrollback, &flat));
         t.resize_selected(4, 6, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rewraps() % 2, 1, "premise: the re-cut is unsettled");
         sel.cursor = 4;
         sel.anchor = Some(0);
-        assert_eq!(flat[sel.cursor], grid_row(4), "premise: the cursor is on e");
-        assert_eq!(flat[0], grid_row(0), "premise: the anchor is on a");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(4), "premise: the cursor is on e");
+        assert_eq!(flat.get(&t.scrollback, 0).unwrap(), grid_row(0), "premise: the anchor is on a");
         t.resize_selected(4, 3, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(t.scrollback.rows_scrolled(), 3, "premise: the shorter window slid past a, b and c");
-        assert_eq!(flat[sel.cursor], grid_row(1), "the cursor slid with e");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(1), "the cursor slid with e");
         assert_eq!(t.grid.cursor().0, 2, "premise: the prompt is row 2");
-        assert_eq!(flat[sel.anchor.expect("the anchor stays")], grid_row(2), "the anchor on a starts again at the prompt");
+        assert_eq!(flat.get(&t.scrollback, sel.anchor.expect("the anchor stays")).unwrap(), grid_row(2), "the anchor on a starts again at the prompt");
     }
 
     // What a selection end is on: its grid row's text, or its history row's.
-    fn end_text(t: &Tile, flat: &[crate::select::FlatRow], i: usize) -> String {
-        let fr = flat[i];
+    fn end_text(t: &Tile, flat: &Rows, i: usize) -> String {
+        let fr = flat.get(&t.scrollback, i).unwrap();
         if fr.block == crate::select::GRID_BLOCK {
             String::from(grid_text(t, fr.item).trim_end())
         } else {
@@ -4793,7 +4821,7 @@ mod tests {
         bytes: &[u8],
         more: &[u8],
         on: usize,
-    ) -> (Tile, kaua_term::Producer, vt::Vt, Vec<crate::select::FlatRow>, u64, crate::select::Sel, Vec<Record>) {
+    ) -> (Tile, kaua_term::Producer, vt::Vt, Rows, u64, crate::select::Sel, Vec<Record>) {
         let (mut t, mut p, mut v, mut flat, mut seq, mut sel) = seam_selected(8, rows, bytes);
         sel.cursor = flat.len() - rows + on;
         let mut out = Vec::new();
@@ -4843,7 +4871,7 @@ mod tests {
         t.resize_selected(8, 3, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(grid_text(&t, 0).trim_end(), "b", "premise: the reflow dropped a");
         assert_eq!(t.grid.cursor().0, 2, "premise: the prompt is row 2");
-        assert_eq!(flat[sel.cursor], grid_row(2), "the cursor starts again at the prompt");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(2), "the cursor starts again at the prompt");
     }
 
     // A drag shrinks a seam tile from six rows to three, the cursor on the
@@ -4935,7 +4963,7 @@ mod tests {
         let (mut t, mut p, mut v, mut flat, mut seq, mut sel, repaint) =
             rows_ahead_of_their_repaint(6, b"a\r\nb\r\nc\r\nd\r\ne\r\n$", b"\r\nf\r\n$", 3);
         sel.anchor = Some(flat.len() - 6 + 2);
-        let ends = |t: &Tile, flat: &[crate::select::FlatRow], sel: &crate::select::Sel| {
+        let ends = |t: &Tile, flat: &Rows, sel: &crate::select::Sel| {
             (end_text(t, flat, sel.anchor.expect("the anchor stays")), end_text(t, flat, sel.cursor))
         };
         assert_eq!(ends(&t, &flat, &sel), (String::from("c"), String::from("d")), "premise: c to d");
@@ -4957,7 +4985,7 @@ mod tests {
         // the rows would sit on another row's text, and the band and Enter
         // would act on that row.
         let (mut t, mut p, mut v, mut flat, mut seq, mut sel) = seam_selected(8, 4, b"a\r\nb\r\nc\r\n$");
-        assert_eq!(flat[sel.cursor], grid_row(3), "premise: the selection is on the prompt");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(3), "premise: the selection is on the prompt");
         sel.anchor = Some(flat.len() - 4 + 1);
         let mut out = Vec::new();
         p.feed(&mut v, b"\r\nd\r\n$", &mut out);
@@ -4971,16 +4999,16 @@ mod tests {
             "premise: the rows come ahead of the repaint"
         );
         seam_send_each(&mut t, out, &mut flat, &mut seq, &mut sel);
-        assert_eq!(flat[sel.cursor], grid_row(3), "before the repaint the cursor stays on its row");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(3), "before the repaint the cursor stays on its row");
         assert_eq!(grid_text(&t, 3).trim_end(), "$", "which still shows the prompt");
-        assert_eq!(sel.anchor.map(|a| flat[a]), Some(grid_row(1)), "and the anchor on b's row");
+        assert_eq!(sel.anchor.map(|a| flat.get(&t.scrollback, a).unwrap()), Some(grid_row(1)), "and the anchor on b's row");
         assert_eq!(grid_text(&t, 1).trim_end(), "b");
         seam_send_each(&mut t, repaint, &mut flat, &mut seq, &mut sel);
         assert_eq!(grid_text(&t, 1).trim_end(), "$", "premise: the repaint moved the prompt up two");
-        assert_eq!(flat[sel.cursor], grid_row(1), "and the cursor with it");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(1), "and the cursor with it");
         let anchor = sel.anchor.expect("the anchor stays");
         assert_eq!(
-            crate::select::row_text(&t.scrollback, flat[anchor]).trim_end(),
+            crate::select::row_text(&t.scrollback, flat.get(&t.scrollback, anchor).unwrap()).trim_end(),
             "b",
             "the anchor followed b into history"
         );
@@ -5004,17 +5032,17 @@ mod tests {
         assert_eq!(t.scrollback.rewraps() % 2, 1, "the width change on the alt screen opened the re-cut");
         // Normal mode, the cursor moved up off the prompt: a selection that
         // never moved would stay on this row.
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         t.refresh_selected(&mut flat, &mut seq, None);
         let at = crate::select::Stamp::of(&t.scrollback, &flat);
         let mut sel = crate::select::Sel::at(flat.len() - 4 + 1, at);
-        assert_eq!(flat[sel.cursor], grid_row(1), "premise: the selection is on grid row 1");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(1), "premise: the selection is on grid row 1");
         seam_send_each(&mut t, seam_resized(&mut p, &mut v, 4, 4), &mut flat, &mut seq, &mut sel);
         assert_eq!(t.scrollback.rows_scrolled(), 3, "premise: the producer's re-cut shed three rows");
         assert_eq!(t.scrollback.rewraps() % 2, 0, "premise: its repaint settled the re-cut");
         assert_eq!(t.grid.cursor().0, 3, "premise: the repaint's prompt is row 3");
         assert_eq!(
-            flat[sel.cursor],
+            flat.get(&t.scrollback, sel.cursor).unwrap(),
             grid_row(3),
             "the cursor is on the prompt, not on a row counted at the new width"
         );
@@ -5032,7 +5060,7 @@ mod tests {
             (5, 1),
             false,
         ));
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         t.refresh_selected(&mut flat, &mut seq, None);
         let mut sel = crate::select::Sel::at(5, crate::select::Stamp::of(&t.scrollback, &flat));
         t.resize_selected(4, 6, &mut flat, &mut seq, Some(&mut sel));
@@ -5051,7 +5079,7 @@ mod tests {
             wrapped: vec![false],
         });
         t.refresh_selected(&mut flat, &mut seq, Some(&mut sel));
-        assert_eq!(flat[sel.cursor], grid_row(4), "premise: the held cursor keeps its row");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(4), "premise: the held cursor keeps its row");
         assert_eq!(sel.obj, Some(1), "the grid has not moved: the run is still under the key");
         t.apply(whole_grid(
             8,
@@ -5060,7 +5088,7 @@ mod tests {
             false,
         ));
         t.refresh_selected(&mut flat, &mut seq, Some(&mut sel));
-        assert_eq!(flat[sel.cursor], grid_row(4), "the held cursor still keeps its row");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(4), "the held cursor still keeps its row");
         assert_eq!(sel.obj, None, "but the grid moved under it, and its run went");
     }
 
@@ -5076,7 +5104,7 @@ mod tests {
             (3, 1),
             false,
         ));
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         t.refresh_selected(&mut flat, &mut seq, None);
         let mut sel = crate::select::Sel::at(3, crate::select::Stamp::of(&t.scrollback, &flat));
         t.resize_selected(4, 4, &mut flat, &mut seq, Some(&mut sel));
@@ -5110,7 +5138,7 @@ mod tests {
         ));
         assert_eq!(t.scrollback.rows_left(), left, "premise: the repaint moved no count");
         t.refresh_selected(&mut flat, &mut seq, Some(&mut sel));
-        assert_eq!(flat[sel.cursor], grid_row(0), "the held cursor keeps its row");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(0), "the held cursor keeps its row");
         assert_eq!(sel.obj, None, "but the repaint wrote other cells under it, and its run went");
     }
 
@@ -5125,7 +5153,7 @@ mod tests {
             (5, 1),
             false,
         ));
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         t.refresh_selected(&mut flat, &mut seq, None);
         let mut sel = crate::select::Sel::at(5, crate::select::Stamp::of(&t.scrollback, &flat));
         t.resize_selected(4, 6, &mut flat, &mut seq, Some(&mut sel));
@@ -5139,7 +5167,7 @@ mod tests {
             false,
         ));
         t.refresh_selected(&mut flat, &mut seq, Some(&mut sel));
-        assert_eq!(flat[sel.cursor], grid_row(3), "the held cursor keeps its row");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), grid_row(3), "the held cursor keeps its row");
         assert_eq!(sel.obj, None, "the repaint moved no count, and the run went");
     }
 
@@ -5231,7 +5259,7 @@ mod tests {
         );
         seam_send(&mut t, repaint);
         assert_eq!(grid_text(&t, 0).trim_end(), "m0", "premise: the repaint's top rows show");
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         t.refresh_selected(&mut flat, &mut seq, None);
         let mut sel = crate::select::Sel::at(flat.len() - 3, crate::select::Stamp::of(&t.scrollback, &flat));
         assert_eq!(end_text(&t, &flat, sel.cursor), "m0", "premise: the selection is on m0");
@@ -5399,7 +5427,7 @@ mod tests {
         assert_eq!(t.scrollback.rewraps() % 2, 0, "premise: the repaint settled the re-cut");
         assert_eq!(t.grid.cursor().0, 1, "premise: the repaint's prompt is row 1");
         assert_eq!(
-            flat[sel.cursor],
+            flat.get(&t.scrollback, sel.cursor).unwrap(),
             grid_row(1),
             "the cursor starts on the prompt, not on the row it was moved to"
         );
@@ -5438,10 +5466,10 @@ mod tests {
             .expect("premise: the producer acks the narrow");
         let reply = narrow.split_off(ack);
         assert!(!narrow.is_empty(), "premise: the narrow shed rows ahead of its ack");
-        let held = flat[sel.cursor];
+        let held = flat.get(&t.scrollback, sel.cursor).unwrap();
         assert_eq!(held.block, crate::select::GRID_BLOCK, "premise: the cursor is on the grid");
         seam_send_each(&mut t, narrow, &mut flat, &mut seq, &mut sel);
-        assert_eq!(flat[sel.cursor], held, "the rows alone move no end: the grid has not moved");
+        assert_eq!(flat.get(&t.scrollback, sel.cursor).unwrap(), held, "the rows alone move no end: the grid has not moved");
         assert_eq!(t.scrollback.rewraps() % 2, 0, "nor do they open a re-cut");
         seam_send_each(&mut t, reply, &mut flat, &mut seq, &mut sel);
         assert_eq!(t.scrollback.rewraps() % 2, 1, "the repaint at four columns reopened the re-cut");
@@ -5449,7 +5477,7 @@ mod tests {
         assert_eq!(t.scrollback.rewraps() % 2, 0, "premise: the last reply settled the re-cut");
         assert_eq!(t.grid.cursor().0, 2, "premise: the last reply's prompt is row 2");
         assert_eq!(
-            flat[sel.cursor],
+            flat.get(&t.scrollback, sel.cursor).unwrap(),
             grid_row(2),
             "the cursor is on the prompt, not in history on the c line"
         );

@@ -1572,8 +1572,9 @@ laid again.
 ### Halcyon
 
 The ballast helps only against a refusal that the heap hears of. Three touches of the session's own are not the heap's:
-a deeper stack, a variable on a page that nobody wrote to yet, and a page of its program that has not run yet, which wants a
-page table too. A limit that others reach would end the session at its next help card. So once the first tile is up it commits
+a deeper stack, a variable on a page that nobody wrote to yet, and a page of its program that has not run yet. That page
+itself is the system cache's, which holds it for all who run the file, and is refused only when the machine has none left; but the page
+table it needs here is the account's. A limit that others reach would end the session at its next help card. So once the first tile is up it commits
 the next MiB of its stack and its variables, and reads each page of its code and constants once, if the account has room for
 them. A page that a running program maps is not taken back. The stack of its service thread is committed whole
 when the thread is made, as that of any `service_worker` is: 128 KiB, or no thread.
@@ -1590,6 +1591,12 @@ The session lays in 2 MiB at the start and looks at the ballast once in each tur
    That limit is for the header of an image. Its own bytes lower the room while they come, so one that is finished is held only to
    what the panes keep.
 4. The user is told, and not again of a ballast that had been back for less than ten seconds.
+
+What a frame needs does not grow with the history, or the ballast would be a matter of luck: a terminal with a long command
+once needed several MiB for each frame of its Normal mode (S29-623). A block is laid out line by line, each line that is not
+in view is let go when its height has been counted, and of a picture the rows in view are copied, once, by a reservation that can
+be refused; the place then stays empty for that frame. Normal mode keeps a count of rows for each block and the two ends of a selection, and
+no list of rows. What a frame holds is thus what the view holds, and some tens of bytes for each block.
 
 ### The host of a terminal
 
@@ -1611,8 +1618,8 @@ terminal keeps the size it has, and tries again every half second. A smaller siz
 - The shell in a terminal and what it starts: a command that finds no memory fails or ends.
 - Two refusals within one turn of the loop that together need more than the ballast. The allocation that cannot fail then ends
   the session, as before.
-- A page of a program's own file that has not run yet, and its page table. Nobody can commit a file's mapping;
-  Halcyon reads its own once.
+- The page table for a part of a program's own file that has not run yet, and the page itself when the machine has none.
+  Nobody can commit a file's mapping; Halcyon and the host of a terminal read their own once.
 - A sibling's first touch of a page while a call for the same pages is under way at the limit. The call holds what
   that page will need, so the touch is refused as if the page were one too many. The heap gives nobody a page before
   its call is over.

@@ -959,11 +959,11 @@ const PROG_MAX: usize = 256;
 pub const DEFAULT_MAX_BLOCKS: usize = 1000;
 pub const DEFAULT_MAX_COST: usize = 32 << 20;
 pub const DEFAULT_MAX_LINES_PER_BLOCK: usize = 10_000;
-/// The open block freezes at the smaller of `max_cost / 8` and this: the
-/// open block is laid out WHOLE on every render (it is the one block no
-/// height cache can position), and a block straddling the view is laid out
-/// whole too, so the render transient is O(view + 2 x this), not O(share /
-/// 8) -- 4 MiB of cells at a 32 MiB share. It also bounds what a re-budget
+/// The open block freezes at the smaller of `max_cost / 8` and this: every
+/// line of it is laid on every render (it is the one block no height cache
+/// can position), and of a block straddling the view too, so the TIME a
+/// frame takes is O(view + 2 x this), not O(share / 8) -- 4 MiB of cells at
+/// a 32 MiB share. Its memory is the view's (`View`). It also bounds what a re-budget
 /// cannot evict (the newest frozen block, sized by the cap in force when it
 /// froze). 64 such blocks fill the default budget; the block cap holds 1000.
 pub const OPEN_BLOCK_MAX_COST: usize = 512 << 10;
@@ -6370,11 +6370,11 @@ mod tests {
     fn past_the_scroll_line_ring_a_row_falls_back_and_the_oldest_remembered_resolves() {
         // More lines than the ring remembers within one refresh window.
         // Each line its own zone, so the budget evicts the oldest meanwhile.
-        use crate::select::{flatten_with_grid, Sel, Stamp};
+        use crate::select::{Rows, Sel, Stamp};
         let mut c = Tc1b::new();
         c.t = Transcript::with_caps(daylight(), SCROLL_LINES_MAX + 66, 1 << 20, 10_000);
         c.t.set_cells_mode(true);
-        let flat = flatten_with_grid(&c.t, 16);
+        let flat = Rows::of(&c.t, 16);
         let mut sel = Sel::at(12, Stamp::of(&c.t, &flat));
         let n = SCROLL_LINES_MAX + 76;
         for i in 0..n {
@@ -6406,7 +6406,7 @@ mod tests {
         // row, less what went from the front -- exact here, where no line
         // wrapped.
         c.t.note_grid_moved();
-        let flat = flatten_with_grid(&c.t, 16);
+        let flat = Rows::of(&c.t, 16);
         sel.rebase(&c.t, Stamp::of(&c.t, &flat), flat.len());
         assert_eq!(sel.cursor, 2, "grid row 12 became r12, history row 2 once r0-r9 went");
     }

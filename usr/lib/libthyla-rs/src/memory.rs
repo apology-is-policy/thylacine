@@ -70,10 +70,12 @@ pub fn image_len() -> usize {
     end - start
 }
 
-/// Have each page of the program's code and constants read. They are a file's, which nobody can commit, and
-/// a page that a running program maps stays: true, and no call into code that has not run yet needs memory.
-/// False as soon as one is refused, for want of up to [`image_len`] bytes and a few page tables. The kernel does
-/// the reading (a wait that is over at once), so a refusal is an answer: this program's own touch would end it.
+/// Have each page of the program's code and constants read. They are a file's, which nobody can commit. The
+/// system's cache holds them for all who run the file, and this program's account pays for the page tables
+/// that they need here (for the pages too when the file is one the cache does not keep). A page that a running
+/// program maps stays: true, and no call into code that has not run yet needs memory. False as soon as one
+/// is refused. The kernel does the reading (a wait that is over at once), so a refusal is an answer: this
+/// program's own touch would end it.
 pub fn read_image() -> bool {
     let (start, end) = image();
     (start..end).step_by(PAGE).all(|page| unsafe { t_torpor_wait(page as *const u32, 0, 0) } != EFAULT)
@@ -86,10 +88,15 @@ pub fn room() -> u64 {
 }
 
 /// All of the above, for the initial thread to call: `stack` bytes more of its stack, the variables and
-/// the program's own pages. Nothing is asked for unless there is room for that and for `beside` bytes
-/// more, which others are to find free; false then, and when a part is refused.
+/// the program's own pages. `beside` bytes more are for others to find free: without room for them too
+/// nothing is asked for. False then, when a part is refused, and when the program's pages took what is
+/// `beside`'s.
 pub fn have_own(stack: usize, beside: u64) -> bool {
-    room() >= (stack + data_len() + image_len()) as u64 + beside && commit_stack(stack) && commit_data() && read_image()
+    room() >= (stack + data_len()) as u64 + beside
+        && commit_stack(stack)
+        && commit_data()
+        && read_image()
+        && room() >= beside
 }
 
 #[cfg(test)]

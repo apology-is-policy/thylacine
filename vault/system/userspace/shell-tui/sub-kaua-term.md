@@ -201,7 +201,7 @@ refusal is an answer and nothing stays held. A resize within the cells and rows 
 spare one ([[sub-lib-vt]]) and takes nothing. What is left are small blocks that come and go: a reply, a Beacon frame, the
 frame that the listening thread reads. For those `take` holds 128 KiB while it takes the rest and then gives them to the heap.
 
-`main` takes the room, commits the input thread's stack, and calls `memory::have_own` for 64 KiB of its own stack, the
+`main` takes the room, reserves the input thread's stack and commits it (memory that is not lazy cannot be committed: S29-626), and calls `memory::have_own` for 64 KiB of its own stack, the
 variables and the program's own pages. If any part is refused, the terminal says that memory is short and starts all the
 same, on what it has; it ends if it is refused more.
 

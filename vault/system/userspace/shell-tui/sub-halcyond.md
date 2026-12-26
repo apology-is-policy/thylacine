@@ -1098,8 +1098,8 @@ cursor and anchor are flat positions, and both hosts used to clamp them after a
 re-flatten, so a budget eviction moved the selection onto other rows, and yank
 and Enter acted on those. `Sel` now keeps a `select::Stamp` of the list it
 indexes: the transcript's `rows_dropped` (front drops, budget evictions and
-forgets alike, counted by `Item::flat_rows`, the one row rule `select::flatten`
-uses), `rows_left`, `rewraps` and `repaints` (below), and how many leading rows
+forgets alike, counted by `Item::flat_rows`, the one row rule `select::Rows`
+counts by), `rows_left`, `rewraps` and `repaints` (below), and how many leading rows
 were the transcript's. `Sel::rebase` moves a transcript row up by the front
 drops. A live-grid row follows its text. It moves up one per row the grid has
 SHOWN leaving, and one that left is found through the transcript's record of
@@ -1160,9 +1160,9 @@ flush and the ScreenErased pin still ask the mode, since they read the
 producer's state. The
 console's one mid-list insert (a placed inline image freezes in front of the
 open block's rows) is followed by `Sel::shift_from`. `select::refresh` is the
-one re-flatten and rebase: both hosts call it before a key and before a paint,
+one recount and rebase: both hosts call it before a key and before a paint,
 and it re-reads on a `seq` change or a grid height change. Every transcript
-entry point that changes the flat list bumps `seq`; before TC-1b, scroll-off, a
+entry point that changes the rows bumps `seq`; before TC-1b, scroll-off, a
 held half's flush and a budget re-share did not, so a tile's list could index
 blocks the budget had already dropped until the next Beacon frame arrived.
 
@@ -1183,8 +1183,23 @@ the tags into scrollback, and `local_obj` copies the open block's obj into the
 landing block -- through a `BTreeMap` remap cache (B-F3) -- so a scrolled row keeps
 its reference. `Transcript::{span_tag, block_by_id, obj_in_block}` and
 `Tile::{grid_runs, grid_run, grid_run_obj, grid_hit}` (the GRID_KEY render arms)
-are the readers; `select::flatten_with_grid` folds the grid tail into selection as
-a `GRID_BLOCK`.
+are the readers; `select::Rows` lets the grid tail trail the transcript's rows in a
+selection as a `GRID_BLOCK`.
+
+**What a frame needs is a view's, not a block's (S29-623, S29-624, S29-625; SHARED-MEMORY-ACCOUNTING 21).** `Tile::render_selected`
+used to lay the open block out whole at each frame, 5,343 lines and several MiB of glyphs of one command, and a session at its
+account's limit ended by it. `layout_block_in` lays every line, for the height has to be exact, and keeps those that a `View` says: `Rows(top, end)`;
+`Last(px)`, a guess for a block whose height is not known before the end; `Likely(top, end)`, a guess from the last frame. A line's ink may leave its
+box, so lines within twice the largest type size of the view stay as well; rects are kept by their own extent. Under `Last` what was kept leaves as the flow goes
+on, looked for each time as much again has come. `LaidBlock.kept` says for which rows everything was kept, and `keeps(top, end)` is what a caller
+asks: when a guess was wrong, `render_selected` lays the open block a second time with the view it knows by then. `row` names a source row whose place is reported
+wherever it is (`LaidBlock.row`: the cursor's row drags the view by it) and whose lines stay whole (its underline and the verb menu's place
+are the union of a run's pieces); of a `pre`, one unit in a selection and as long as a block, the place alone.
+`Shapes` gives each item's frame and role one after the other, with the next one to look at, so no table of them is made; a table's cells are measured again where they
+are aligned. The heights of frozen blocks are a layout that keeps nothing.
+
+Normal mode addresses rows by place. `select::Rows` holds a count for each block, finds a row in the transcript (`get`) and walks from
+one to the next (`next_to`, `within`); a selection is its two ends (`tile::Bands`), and a frame asks for each line it shows whether it lies between them.
 
 **An aside is a frame the layout draws, not an item (2026-09-29; BEACON.md 12.2,
 HALCYON-VISUAL 8.4, `dec-2026-09-28-beacon-aside`).** Beacon's `aside` is a
@@ -1881,10 +1896,12 @@ anchors are the H-2 / H-3b / H-3c / H-3d / KT-1 trigger rows +
   holds at most 64 rasters in half the tile's content allowance and evicts its
   oldest, the caption staying as text.
 - **What a block lays is bounded by the cache, not by its rows** (I-47 (d)).
-  `layout_block_media` resamples a cached image once per (id, size) per block
-  into `LaidBlock.blobs`, and every row that names it is a `LaidImage` placement
-  of that raster; `render_block` adds each raster to the frame's blob table once.
-  One picture named on thousands of rows costs one resampled copy.
+  A layout resamples of a placed image the rows that its `View` keeps, once the walk is
+  over, and placements of the same rows of a cached image at one size share the raster
+  (`LaidBlock.blobs`, `LaidImage`); the frame's blob table shares it too (`cartoon::Blob`
+  counts its holders). It is had by a reservation that can be refused: the place is then a
+  plain rect for that frame. A guess (`View::Last`, `View::Likely`) resamples nothing and
+  vouches for no row when an image lies among its own.
 
 ## Error paths
 

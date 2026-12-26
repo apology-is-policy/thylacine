@@ -27,7 +27,9 @@
 
 extern crate alloc;
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 /// The op-set version. In-process consumers ignore it; the H-6 wire
 /// encoding (little-endian, length-prefixed) carries it per list.
@@ -340,11 +342,12 @@ impl AtlasPacker {
 // ---------------------------------------------------------------------------
 // Blobs (decoded rasters for `Op::Image`).
 
-/// A decoded ARGB raster halcyond owns; `argb` rows are `w`-tight.
+/// A decoded ARGB raster halcyond owns; `argb` rows are `w`-tight. A clone shares the pixels.
+#[derive(Clone)]
 pub struct Blob {
     pub w: u32,
     pub h: u32,
-    pub argb: Vec<u32>,
+    pub argb: Rc<Vec<u32>>,
 }
 
 /// The blob table an executor is handed. Ids index it; an out-of-range id
@@ -366,29 +369,28 @@ impl BlobStore {
 }
 
 impl Blob {
-    /// Nearest-neighbor resample to `dw x dh`. The v0 letterbox scaler: the
-    /// author (halcyond's layout) scales a source raster to the reserved rect
-    /// so the executor stays a 1:1 blitter (`Op::Image` paints native size --
-    /// lib header + the H-7/I-47 note). Bilinear is a later refinement; an
-    /// empty/zero request yields an empty blob (fail-safe, like every other
-    /// malformed reference here).
-    pub fn scaled(&self, dw: u32, dh: u32) -> Blob {
-        if dw == 0 || dh == 0 || self.w == 0 || self.h == 0 {
-            return Blob { w: 0, h: 0, argb: Vec::new() };
+    /// The rows `rows` of `src`, a raster of `w` x `h`, resampled to `dw` x `dh`; as many as it has. Nearest
+    /// neighbor: the author (halcyond's layout) scales a source raster to the reserved rect so the executor
+    /// stays a 1:1 blitter (`Op::Image` paints native size -- lib header + the H-7/I-47 note). Bilinear is a
+    /// later refinement. An empty or malformed request yields an empty blob (fail-safe, like every other
+    /// malformed reference here), and None is want of memory for the pixels.
+    pub fn resampled(src: &[u32], (w, h): (u32, u32), (dw, dh): (u32, u32), rows: Range<u32>) -> Option<Blob> {
+        let (from, to) = (rows.start, rows.end.min(dh));
+        let mut argb = Vec::new();
+        if dw == 0 || from >= to || w == 0 || h == 0 || (src.len() as u64) < w as u64 * h as u64 {
+            return Some(Blob { w: 0, h: 0, argb: Rc::new(argb) });
         }
-        if dw == self.w && dh == self.h {
-            return Blob { w: self.w, h: self.h, argb: self.argb.clone() };
-        }
-        let mut argb = Vec::with_capacity((dw as usize) * (dh as usize));
-        for y in 0..dh {
-            let sy = ((y as u64 * self.h as u64) / dh as u64) as u32;
-            let srow = (sy * self.w) as usize;
-            for x in 0..dw {
-                let sx = ((x as u64 * self.w as u64) / dw as u64) as u32;
-                argb.push(self.argb[srow + sx as usize]);
+        argb.try_reserve_exact(dw as usize * (to - from) as usize).ok()?;
+        for y in from..to {
+            let sy = (y as u64 * h as u64 / dh as u64) as usize;
+            let row = &src[sy * w as usize..][..w as usize];
+            if dw == w {
+                argb.extend_from_slice(row);
+            } else {
+                argb.extend((0..dw).map(|x| row[(x as u64 * w as u64 / dw as u64) as usize]));
             }
         }
-        Blob { w: dw, h: dh, argb }
+        Some(Blob { w: dw, h: to - from, argb: Rc::new(argb) })
     }
 }
 
@@ -875,7 +877,7 @@ mod tests {
     fn image_composites_src_over() {
         let mut px = surface(2, 1);
         let mut blobs = BlobStore::new();
-        blobs.blobs.push(Blob { w: 2, h: 1, argb: vec![0xFFFF_FFFF, 0x00FF_FFFF] });
+        blobs.blobs.push(Blob { w: 2, h: 1, argb: vec![0xFFFF_FFFF, 0x00FF_FFFF].into() });
         let mut c = Cartoon::new();
         c.ops.push(Op::Image { blob_id: 0, x: 0, y: 0, w: 2, h: 1 });
         execute(&c, &AtlasStore { gen: 0, pages: Vec::new(), glyphs: Vec::new() },

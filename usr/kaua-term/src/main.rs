@@ -54,7 +54,7 @@ use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::sync::Mutex;
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    env, memory, t_burrow_attach, t_burrow_commit, t_close, t_exit_group, t_putstr, t_read, t_wait_pid_for, t_write, thread,
+    env, memory, t_burrow_attach_lazy, t_burrow_commit, t_close, t_exit_group, t_putstr, t_read, t_wait_pid_for, t_write, thread,
     torpor,
 };
 
@@ -483,7 +483,7 @@ fn run() -> i64 {
     let room = Room::take(c * r, r);
     let room_for = if room.is_some() { (c * r, r) } else { (0, 0) };
     // The input thread's stack.
-    let stack = unsafe { t_burrow_attach(PUMP_STACK) };
+    let stack = unsafe { t_burrow_attach_lazy(PUMP_STACK) };
     let own = room.is_some()
         && stack >= 0
         && unsafe { t_burrow_commit(stack as u64, PUMP_STACK) } == 0

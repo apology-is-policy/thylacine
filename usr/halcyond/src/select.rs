@@ -28,92 +28,179 @@ pub struct FlatRow {
 /// transcript.
 pub const GRID_BLOCK: usize = usize::MAX - 1;
 
-/// Flatten the transcript's current text rows, oldest first.
-pub fn flatten(t: &Transcript) -> Vec<FlatRow> {
-    let mut out = Vec::new();
-    for (bi, b) in t.frozen_blocks().iter().enumerate() {
-        push_block_rows(&mut out, bi, &b.items);
-    }
-    push_block_rows(&mut out, usize::MAX, &t.open_block().items);
-    out
+/// The rows a Normal-mode cursor walks, oldest first: the transcript's text
+/// rows, then `grid` live-grid rows (the virtual trailing block) in a tile.
+/// A count for each block and no entry for a row, so a long history needs no
+/// memory here that its budget does not see. A row is named by its place, and
+/// found in the transcript the counts were taken of; of one that has moved
+/// since, a stale list finds another row or none (`refresh`).
+#[derive(Default)]
+pub struct Rows {
+    /// The rows up to the end of each frozen block.
+    ends: Vec<usize>,
+    /// The transcript's rows: those and the open block's.
+    hist: usize,
+    grid: usize,
 }
 
-/// The transcript's rows followed by `grid_rows` live-grid rows (the
-/// virtual trailing block): a tile's Normal mode walks both.
-pub fn flatten_with_grid(t: &Transcript, grid_rows: usize) -> Vec<FlatRow> {
-    let mut out = flatten(t);
-    for r in 0..grid_rows {
-        out.push(FlatRow {
-            block: GRID_BLOCK,
-            item: r,
-            row: usize::MAX,
-        });
+impl Rows {
+    pub fn of(t: &Transcript, grid: usize) -> Rows {
+        let mut rows = Rows::default();
+        rows.count(t, grid);
+        rows
     }
-    out
+
+    fn count(&mut self, t: &Transcript, grid: usize) {
+        self.ends.clear();
+        let mut n = 0;
+        self.ends.extend(t.frozen_blocks().iter().map(|b| {
+            n += b.flat_rows();
+            n
+        }));
+        self.hist = n + t.open_block().flat_rows();
+        self.grid = grid;
+    }
+
+    pub fn len(&self) -> usize {
+        self.hist + self.grid
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How many of the rows are the transcript's.
+    pub fn hist(&self) -> usize {
+        self.hist
+    }
+
+    /// The row at `i`.
+    pub fn get(&self, t: &Transcript, i: usize) -> Option<FlatRow> {
+        if let Some(g) = i.checked_sub(self.hist) {
+            return (g < self.grid).then(|| grid_row(g));
+        }
+        let bi = self.ends.partition_point(|&end| end <= i);
+        let before = bi.checked_sub(1).map_or(0, |b| self.ends[b]);
+        let block = if bi < self.ends.len() { bi } else { usize::MAX };
+        let mut left = i - before;
+        for (item, it) in items_of(t, block)?.iter().enumerate() {
+            let n = it.flat_rows();
+            if left < n {
+                return Some(FlatRow { block, item, row: row_of(it, left) });
+            }
+            left -= n;
+        }
+        None
+    }
+
+    /// The rows from `lo` to `hi`, both among them.
+    pub fn within<'a>(&'a self, t: &'a Transcript, lo: usize, hi: usize) -> impl Iterator<Item = FlatRow> + 'a {
+        core::iter::successors(self.get(t, lo), move |&fr| self.next_to(t, fr, true)).take(hi.saturating_sub(lo) + 1)
+    }
+
+    /// The row after (`forward`) or before `fr`.
+    pub fn next_to(&self, t: &Transcript, fr: FlatRow, forward: bool) -> Option<FlatRow> {
+        let frozen = t.frozen_blocks().len();
+        let mut block = fr.block;
+        // From where in the block's items the search goes on: past the end, or none left before.
+        let mut from = fr.item;
+        if fr.block == GRID_BLOCK {
+            if forward {
+                return (fr.item + 1 < self.grid).then(|| grid_row(fr.item + 1));
+            }
+            if let Some(g) = fr.item.checked_sub(1) {
+                return Some(grid_row(g));
+            }
+            block = usize::MAX;
+            from = items_of(t, block)?.len();
+        } else {
+            let it = items_of(t, block)?.get(fr.item)?;
+            if fr.row != usize::MAX {
+                let row = if forward { Some(fr.row + 1).filter(|&r| r < it.flat_rows()) } else { fr.row.checked_sub(1) };
+                if let Some(row) = row {
+                    return Some(FlatRow { row, ..fr });
+                }
+            }
+            from += usize::from(forward);
+        }
+        loop {
+            let items = items_of(t, block)?;
+            let found = if forward {
+                items.iter().enumerate().skip(from).find(|(_, it)| it.flat_rows() > 0)
+            } else {
+                items.iter().enumerate().take(from).rev().find(|(_, it)| it.flat_rows() > 0)
+            };
+            if let Some((item, it)) = found {
+                let k = if forward { 0 } else { it.flat_rows() - 1 };
+                return Some(FlatRow { block, item, row: row_of(it, k) });
+            }
+            block = match (forward, block) {
+                (true, usize::MAX) => return (self.grid > 0).then(|| grid_row(0)),
+                (true, b) if b + 1 < frozen => b + 1,
+                (true, _) => usize::MAX,
+                (false, usize::MAX) => frozen.checked_sub(1)?,
+                (false, b) => b.checked_sub(1)?,
+            };
+            from = if forward { 0 } else { usize::MAX };
+        }
+    }
 }
 
-/// Bring a Normal-mode flat list and its selection current with the
-/// transcript: when it moved since `flat_seq`, or the grid is another height,
-/// re-flatten (with `grid_rows` live-grid rows trailing, a tile's shape) and
+fn grid_row(item: usize) -> FlatRow {
+    FlatRow { block: GRID_BLOCK, item, row: usize::MAX }
+}
+
+fn items_of(t: &Transcript, block: usize) -> Option<&[Item]> {
+    if block == usize::MAX {
+        Some(&t.open_block().items)
+    } else {
+        t.frozen_blocks().get(block).map(|b| &b.items[..])
+    }
+}
+
+/// The `FlatRow.row` of an item's row `k`. As many rows per item as
+/// `Item::flat_rows` says -- the rule the transcript counts its dropped rows
+/// by, so a rebase and the counts agree. A table addresses its rows; a line, a
+/// `pre` (PL-1b: one unit, though its laid lines each name their own) and an
+/// inline image (I-47: addressable for the obj-verb menu) are one row each; a
+/// rule has none.
+fn row_of(item: &Item, k: usize) -> usize {
+    if matches!(item, Item::Table(_)) {
+        k
+    } else {
+        usize::MAX
+    }
+}
+
+/// Bring a Normal-mode row list and its selection current with the
+/// transcript: when it moved since `seq`, or the grid is another height,
+/// count again (with `grid_rows` live-grid rows trailing, a tile's shape) and
 /// rebase the selection. Both hosts call it before a key acts AND before a
 /// frame paints -- a stale list indexes the wrong blocks. Returns the ends
 /// the rebase could not follow on the grid (`Sel::rebase`).
 pub fn refresh(
     t: &Transcript,
     grid_rows: Option<usize>,
-    flat: &mut Vec<FlatRow>,
-    flat_seq: &mut u64,
+    rows: &mut Rows,
+    seq: &mut u64,
     sel: Option<&mut Sel>,
 ) -> (bool, bool) {
-    let grid_now = flat
-        .iter()
-        .rev()
-        .take_while(|r| r.block == GRID_BLOCK)
-        .count();
-    if *flat_seq == t.seq && grid_now == grid_rows.unwrap_or(0) {
+    let grid = grid_rows.unwrap_or(0);
+    if *seq == t.seq && rows.grid == grid {
         return (false, false);
     }
-    *flat_seq = t.seq;
-    *flat = match grid_rows {
-        Some(n) => flatten_with_grid(t, n),
-        None => flatten(t),
-    };
+    *seq = t.seq;
+    rows.count(t, grid);
     match sel {
-        Some(s) => s.rebase(t, Stamp::of(t, flat), flat.len()),
+        Some(s) => s.rebase(t, Stamp::of(t, rows), rows.len()),
         None => (false, false),
-    }
-}
-
-/// A block's rows: as many per item as `Item::flat_rows` says -- the rule the
-/// transcript counts its dropped rows by, so a rebase and a flatten agree. A
-/// table addresses its rows; a line, a `pre` (PL-1b: one unit -- its laid
-/// lines all carry src_row=MAX, so a mark bands the whole fence) and an
-/// inline image (I-47: addressable for the obj-verb menu) are one row each;
-/// a rule has none.
-fn push_block_rows(out: &mut Vec<FlatRow>, block: usize, items: &[Item]) {
-    for (ii, item) in items.iter().enumerate() {
-        let table = matches!(item, Item::Table(_));
-        for r in 0..item.flat_rows() {
-            out.push(FlatRow {
-                block,
-                item: ii,
-                row: if table { r } else { usize::MAX },
-            });
-        }
     }
 }
 
 /// The row's text (yank currency). A table row re-derives its plain
 /// realization: cells joined by two spaces.
 pub fn row_text(t: &Transcript, fr: FlatRow) -> String {
-    let items: &[Item] = if fr.block == usize::MAX {
-        &t.open_block().items
-    } else {
-        match t.frozen_blocks().get(fr.block) {
-            Some(b) => &b.items,
-            None => return String::new(),
-        }
-    };
+    let Some(items) = items_of(t, fr.block) else { return String::new() };
     match items.get(fr.item) {
         Some(Item::Line(l)) => l.cells.iter().map(|c| c.ch).collect(),
         Some(Item::Table(tb)) => match tb.rows.get(fr.row) {
@@ -162,16 +249,13 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    pub fn of(t: &Transcript, flat: &[FlatRow]) -> Stamp {
+    pub fn of(t: &Transcript, rows: &Rows) -> Stamp {
         Stamp {
             dropped: t.rows_dropped(),
             scrolled: t.rows_left(),
             rewraps: t.rewraps(),
             repaints: t.repaints(),
-            hist: flat
-                .iter()
-                .position(|r| r.block == GRID_BLOCK)
-                .unwrap_or(flat.len()),
+            hist: rows.hist,
         }
     }
 }
@@ -395,15 +479,30 @@ impl Sel {
 
     /// Yank the selected rows' text, newline-joined (+ trailing newline --
     /// line-wise yank pastes as whole lines, the vim/helix convention).
-    pub fn yank(&self, t: &Transcript, flat: &[FlatRow]) -> String {
+    pub fn yank(&self, t: &Transcript, rows: &Rows) -> String {
         let (lo, hi) = self.range();
         let mut s = String::new();
-        for fr in flat.iter().skip(lo).take(hi.saturating_sub(lo) + 1) {
-            s.push_str(&row_text(t, *fr));
+        for fr in rows.within(t, lo, hi) {
+            s.push_str(&row_text(t, fr));
             s.push('\n');
         }
         s
     }
+}
+
+/// Every row, spelled out: what the counts stand for.
+#[cfg(test)]
+pub(crate) fn flatten(t: &Transcript, grid_rows: usize) -> Vec<FlatRow> {
+    let mut out = Vec::new();
+    let frozen = t.frozen_blocks().iter().enumerate();
+    for (block, b) in frozen.chain([(usize::MAX, t.open_block())]) {
+        for (item, it) in b.items.iter().enumerate() {
+            let table = matches!(it, Item::Table(_));
+            out.extend((0..it.flat_rows()).map(|r| FlatRow { block, item, row: if table { r } else { usize::MAX } }));
+        }
+    }
+    out.extend((0..grid_rows).map(grid_row));
+    out
 }
 
 #[cfg(test)]
@@ -438,20 +537,44 @@ mod tests {
         t
     }
 
+    /// The counts against the list they stand for: each row by its place, each
+    /// step from one to the next and back, and none past either end.
+    #[test]
+    fn a_count_for_each_block_finds_every_row() {
+        let empty = Transcript::new(vt::BONFIRE);
+        for t in [&empty, &corpus(), &crate::layout::tests::rich_transcript()] {
+            for grid in [0, 1, 5] {
+                let (all, rows) = (flatten(t, grid), Rows::of(t, grid));
+                assert_eq!((rows.len(), rows.hist()), (all.len(), all.len() - grid));
+                assert_eq!(rows.is_empty(), all.is_empty());
+                for (i, &fr) in all.iter().enumerate() {
+                    assert_eq!(rows.get(t, i), Some(fr), "row {i}");
+                    assert_eq!(rows.next_to(t, fr, true), all.get(i + 1).copied(), "after row {i}");
+                    assert_eq!(rows.next_to(t, fr, false), i.checked_sub(1).map(|i| all[i]), "before row {i}");
+                }
+                assert_eq!(rows.get(t, all.len()), None);
+                for (lo, hi) in [(0, 0), (1, 3), (2, usize::MAX - 1), (3, 1)] {
+                    let want: Vec<FlatRow> = all.iter().copied().skip(lo).take(hi.saturating_sub(lo).max(0) + 1).collect();
+                    assert_eq!(rows.within(t, lo, hi).collect::<Vec<_>>(), want);
+                }
+            }
+        }
+    }
+
     #[test]
     fn flatten_counts_lines_and_table_rows() {
         let t = corpus();
-        let flat = flatten(&t);
+        let flat = Rows::of(&t, 0);
         // prompt "$ ls" + 2 table rows + "done" = 4 rows.
-        assert_eq!(flat.len(), 4, "{:?}", flat);
-        assert_eq!(flat[1].row, 0, "table rows address by row");
-        assert_eq!(flat[2].row, 1);
+        assert_eq!(flat.len(), 4);
+        assert_eq!(flat.get(&t, 1).unwrap().row, 0, "table rows address by row");
+        assert_eq!(flat.get(&t, 2).unwrap().row, 1);
     }
 
     #[test]
     fn yank_spans_blocks_and_rederives_table_rows() {
         let t = corpus();
-        let flat = flatten(&t);
+        let flat = Rows::of(&t, 0);
         let mut sel = Sel::at_end(flat.len(), Stamp::of(&t, &flat));
         assert_eq!(sel.cursor, 3);
         sel.mv(-3, flat.len());
@@ -528,12 +651,12 @@ mod tests {
     fn the_transcript_counts_dropped_rows_as_flatten_counts_them() {
         let mut t = capped(3);
         zones(&mut t, 0, 3);
-        let before = flatten(&t).len();
+        let before = Rows::of(&t, 0).len();
         assert_eq!(before, 9, "three zones of a two-row table and a line");
         zones(&mut t, 3, 2);
         assert_eq!(t.rows_dropped(), 6, "the budget dropped two zones");
         assert_eq!(
-            flatten(&t).len(),
+            Rows::of(&t, 0).len(),
             before + 6 - 6,
             "and the flat list lost exactly its front"
         );
@@ -543,14 +666,14 @@ mod tests {
             .map(|b| b.flat_rows())
             .sum::<usize>()
             + t.open_block().flat_rows();
-        assert_eq!(per_block, flatten(&t).len(), "one row rule");
+        assert_eq!(per_block, Rows::of(&t, 0).len(), "one row rule");
     }
 
     #[test]
     fn a_selection_keeps_its_rows_when_the_budget_evicts_in_front_of_them() {
         let mut t = capped(3);
         zones(&mut t, 0, 3);
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t, None, &mut flat, &mut seq, None);
         let mut sel = Sel::at_end(flat.len(), Stamp::of(&t, &flat));
         sel.mv(-2, flat.len());
@@ -573,7 +696,7 @@ mod tests {
     fn a_selection_whose_row_was_dropped_moves_to_the_oldest_row_left() {
         let mut t = capped(3);
         zones(&mut t, 0, 3);
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t, None, &mut flat, &mut seq, None);
         let mut sel = Sel::at(1, Stamp::of(&t, &flat));
         sel.obj = Some(1);
@@ -581,7 +704,7 @@ mod tests {
         refresh(&t, None, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(sel.cursor, 0);
         assert_eq!(
-            row_text(&t, flat[0]),
+            row_text(&t, flat.get(&t, 0).unwrap()),
             "z1 r0",
             "the oldest row that remains"
         );
@@ -592,7 +715,7 @@ mod tests {
     fn a_forget_keeps_a_selected_grid_row_and_moves_a_history_one_to_the_top() {
         let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
         zones(&mut t, 0, 2);
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t, Some(4), &mut flat, &mut seq, None);
         assert_eq!(flat.len(), 6 + 4, "four live-grid rows trail six");
         let mut on_grid = Sel::at(flat.len() - 2, Stamp::of(&t, &flat));
@@ -602,7 +725,7 @@ mod tests {
         in_history.rebase(&t, Stamp::of(&t, &flat), flat.len());
         assert_eq!(flat.len(), 4, "only the live grid remains");
         assert_eq!(
-            flat[on_grid.cursor],
+            flat.get(&t, on_grid.cursor).unwrap(),
             FlatRow {
                 block: GRID_BLOCK,
                 item: 2,
@@ -626,10 +749,10 @@ mod tests {
         wire::open(&mut buf, Op::Zone, &[("k", "output")]);
         buf.extend_from_slice(b"live 1\nlive 2\n");
         t.feed(&buf);
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t, None, &mut flat, &mut seq, None);
         let mut sel = Sel::at(4, Stamp::of(&t, &flat));
-        assert_eq!(row_text(&t, flat[sel.cursor]), "live 2");
+        assert_eq!(row_text(&t, flat.get(&t, sel.cursor).unwrap()), "live 2");
         let at = t
             .frozen_blocks()
             .iter()
@@ -642,7 +765,7 @@ mod tests {
         t.feed(b"live 3\n");
         refresh(&t, None, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(
-            row_text(&t, flat[sel.cursor]),
+            row_text(&t, flat.get(&t, sel.cursor).unwrap()),
             "live 2",
             "the selection moved with its row"
         );
@@ -689,7 +812,7 @@ mod tests {
         let (mut t, spans) = cells_transcript();
         t.push_scrolled_rows(&[grid_row("before")], &[false], &spans);
         t.note_grid_moved();
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t, Some(4), &mut flat, &mut seq, None);
         assert_eq!(flat.len(), 1 + 4);
         let at = Stamp::of(&t, &flat);
@@ -710,7 +833,7 @@ mod tests {
         // Until the producer's repaint shows them gone, the grid still shows
         // the rows that arrived: an end keeps its grid row, and its run.
         refresh(&t, Some(4), &mut flat, &mut seq, Some(&mut head));
-        assert_eq!(flat[head.cursor], G0, "the grid shows the first half on row 0 until the repaint");
+        assert_eq!(flat.get(&t, head.cursor).unwrap(), G0, "the grid shows the first half on row 0 until the repaint");
         assert_eq!(head.obj, Some(1), "on the row it was on");
         t.note_grid_moved();
         refresh(&t, Some(4), &mut flat, &mut seq, Some(&mut head));
@@ -722,14 +845,14 @@ mod tests {
             "before, the joined line, plain; then the grid"
         );
         assert_eq!(
-            row_text(&t, flat[head.cursor]),
+            row_text(&t, flat.get(&t, head.cursor).unwrap()),
             "long line continued",
             "the first half's line, not the one before it"
         );
         assert_eq!(head.obj, None, "a grid run's key names nothing in history");
-        assert_eq!(row_text(&t, flat[tail.cursor]), "long line continued");
+        assert_eq!(row_text(&t, flat.get(&t, tail.cursor).unwrap()), "long line continued");
         assert_eq!(
-            flat[stays.cursor], G0,
+            flat.get(&t, stays.cursor).unwrap(), G0,
             "the same content, now on grid row 0"
         );
         assert_eq!(stays.obj, Some(1), "a grid row that stayed keeps its run");
@@ -740,7 +863,7 @@ mod tests {
         let (mut t, spans) = cells_transcript();
         t.push_scrolled_rows(&[grid_row("before")], &[false], &spans);
         t.note_grid_moved();
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t, Some(4), &mut flat, &mut seq, None);
         let mut sel = Sel::at(1, Stamp::of(&t, &flat));
         // Grid row 0 leaves as half a line: its line goes on at the new row 0.
@@ -748,14 +871,14 @@ mod tests {
         t.note_grid_moved();
         refresh(&t, Some(4), &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(flat.len(), 1 + 4, "a held half is no row yet");
-        assert_eq!(flat[sel.cursor], G0, "on the row its line goes on in");
+        assert_eq!(flat.get(&t, sel.cursor).unwrap(), G0, "on the row its line goes on in");
         // Row 0 restarts: the half is a line of its own. No grid row moved,
         // but the list grew, and it must be re-read.
         t.flush_scroll_pending(&spans);
         refresh(&t, Some(4), &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(flat.len(), 2 + 4, "the flushed half is a history row");
-        assert_eq!(row_text(&t, flat[1]).trim_end(), "head");
-        assert_eq!(flat[sel.cursor], G0, "still on the grid's first row");
+        assert_eq!(row_text(&t, flat.get(&t, 1).unwrap()).trim_end(), "head");
+        assert_eq!(flat.get(&t, sel.cursor).unwrap(), G0, "still on the grid's first row");
     }
 
     #[test]
@@ -765,7 +888,7 @@ mod tests {
         let (mut t, spans) = cells_transcript();
         t.push_scrolled_rows(&[grid_row("before")], &[false], &spans);
         t.note_grid_moved();
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t, Some(4), &mut flat, &mut seq, None);
         let mut sel = Sel::at(2, Stamp::of(&t, &flat));
         let g1 = FlatRow {
@@ -773,7 +896,7 @@ mod tests {
             item: 1,
             row: usize::MAX,
         };
-        assert_eq!(flat[sel.cursor], g1, "premise: the cursor is on grid row 1");
+        assert_eq!(flat.get(&t, sel.cursor).unwrap(), g1, "premise: the cursor is on grid row 1");
         t.note_grid_shed(2);
         let lost = refresh(&t, Some(4), &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(lost, (true, false), "reported, not placed on the grid's first row");
@@ -785,20 +908,20 @@ mod tests {
         // at once, with no output to announce it.
         let mut t = capped(10);
         zones(&mut t, 0, 3);
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t, None, &mut flat, &mut seq, None);
         let mut sel = Sel::at(6, Stamp::of(&t, &flat));
-        assert_eq!(row_text(&t, flat[sel.cursor]), "z2 r0");
+        assert_eq!(row_text(&t, flat.get(&t, sel.cursor).unwrap()), "z2 r0");
         t.set_max_cost(1);
         refresh(&t, None, &mut flat, &mut seq, Some(&mut sel));
         assert_eq!(flat.len(), 3, "the newest zone alone");
-        assert_eq!(row_text(&t, flat[sel.cursor]), "z2 r0");
+        assert_eq!(row_text(&t, flat.get(&t, sel.cursor).unwrap()), "z2 r0");
     }
 
     #[test]
     fn refresh_rereads_the_list_when_the_grid_changes_height() {
         let t = Transcript::new(libhalcyon::theme::daylight_palette());
-        let (mut flat, mut seq) = (Vec::new(), u64::MAX);
+        let (mut flat, mut seq) = (Rows::default(), u64::MAX);
         refresh(&t, Some(4), &mut flat, &mut seq, None);
         assert_eq!(flat.len(), 4);
         refresh(&t, Some(6), &mut flat, &mut seq, None);

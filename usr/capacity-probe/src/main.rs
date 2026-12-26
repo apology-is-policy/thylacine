@@ -944,8 +944,16 @@ fn image_mode() -> i64 {
         }
         let mut text = [0u8; inlinewire::LIMIT_TEXT_MAX];
         let n = unsafe { t_pread(says, text.as_mut_ptr(), text.len(), 0) };
-        let limit = usize::try_from(n).ok().and_then(|n| inlinewire::parse_limit(&text[..n]));
-        let Some(limit) = limit else { return fail_rc("image-limit", n, 1) };
+        // The text is a number and a newline. A client takes one that says 0 for none; here it is an answer.
+        let limit = match usize::try_from(n).map(|n| &text[..n]) {
+            Ok(b"0\n") => Some(0),
+            Ok(says) => inlinewire::parse_limit(says),
+            Err(_) => None,
+        };
+        let Some(limit) = limit else {
+            say(format_args!("capacity-probe: FAIL image-limit, the read says {n}\n"));
+            return 1;
+        };
         let h = (if limit == 0 { SMALL } else { limit } / W as u64).min(inlinewire::MAX_H as u64) as u32;
         let mut header = inlinewire::PlaceHeader::argb(W, h);
         header.id = 1;

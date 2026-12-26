@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON.md section 13.2", "docs/TAPESTRY.md section 14"]
 created: 2026-09-05
-updated: 2026-09-17
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -43,9 +43,7 @@ its op together), hands it to `execute` with the store it was authored
 against, and `reset`s it for the next frame. `Cartoon.blobs` can carry the
 frame-local image rasters: `add_blob` returns the index used by `Op::Image`,
 and the caller supplies that store to `execute`. Reset retains the collection
-capacities but drops the individual raster payloads. `Blob::scaled` performs
-nearest-neighbor resampling; its dimensions come from the bounded layout and
-admission path, not directly from unchecked input image dimensions.
+capacities but drops the individual raster payloads. `Blob::resampled` performs nearest-neighbor resampling of some rows of a raster for the image op's one-to-one paint contract, and is None when there is no memory for them; a clone of a `Blob` shares its pixels.
 
 ## Mechanism
 
