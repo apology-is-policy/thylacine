@@ -1,6 +1,7 @@
 set -u
 cd "$(dirname "$0")"; h=$PWD; w=/home/runner/w; mkdir -p $w/files; cd $w
 gh run download 51995920299 -R apology-is-policy/thylacine -n native-program -D prog; ls -la prog; zstd -q -d prog/*.zst -o pagepaint; chmod +x pagepaint; ldd ./pagepaint | grep -i 'not found'; ldd ./pagepaint | wc -l
+(sudo apt-get update -qq; sudo apt-get install -y -qq libgles2 libegl1 libharfbuzz-icu0 fonts-dejavu-core) > apt.out 2>&1 || tail -n 5 apt.out; ldd ./pagepaint | grep -i "not found"
 sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
 cp $h/pingprobe.html files/; echo x > files/files-beside.js; echo '<!DOCTYPE html><title>...</title><script>setTimeout(() => { document.title = "another page"; }, 500)</script>' > files/another1.html
 cat > server.py <<'P'
