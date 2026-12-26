@@ -80,8 +80,10 @@ paddr_t phys_ram_end(void);
 //
 // The reserve is max(CAPACITY_RESERVE_MIN_PAGES, total / 8), clamped to half
 // the machine so a tiny guest still boots with a usable pool. 256 MiB is the
-// TCB's measured ceiling with headroom: the Larder caches at most 128 MiB
-// (LARDER_PAGE_ENTRIES), the DMA envelope 64 MiB, the slabs, the L0 root (one
+// TCB's measured ceiling with headroom: the Larder of a session with the system at both
+// ends caches at most 128 MiB (LARDER_PAGE_ENTRIES; any other's is user memory, and so are
+// the session's own buffers when a user attached it), the DMA envelope 64 MiB, the slabs,
+// the L0 root (one
 // per address space -- the child axis), kproc's kernel stacks plus at most
 // THREAD_KSTACK_CACHE_MAX stacks cached between threads (512 KiB), DMA buffers
 // (the warden's allowance, I-34), the kernel stack range's L3 tables. A user
@@ -97,8 +99,9 @@ paddr_t phys_ram_end(void);
 // under pressure -- an idle image (cached, mapped by no one) is stripped of
 // its pages before a user allocation is refused, the way Plan 9's imagereclaim
 // runs when the page pool runs low and Linux's page cache gives way to
-// anonymous demand (capacity_set_reclaim, image_cache_reclaim). The counters
-// are u32 pages (16 TiB), like page_count.
+// anonymous demand (capacity_set_reclaim, image_cache_reclaim), and after it the
+// pages that users' 9P sessions cache (larder_reclaim). The counters are u32 pages
+// (16 TiB), like page_count.
 #define CAPACITY_RESERVE_MIN_PAGES  65536u    // 256 MiB at 4 KiB
 
 void capacity_init(void);           // after phys_init, before the first Proc
@@ -115,6 +118,17 @@ struct MemoryAccount;
 struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
                                   unsigned flags, bool exempt);
 
+// The same from what is free now, for a cache: never exempt, and a refusal reclaims
+// nothing, so a caller may hold a spinlock. The caller's account is the sponsor.
+struct page *alloc_user_pages_spare(unsigned order, unsigned flags);
+
+// Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on the
+// caller's account. `spare`: from what is free now, as above; else a refusal reclaims first,
+// and `exempt` is never refused. None sleeps. free_user_bytes takes the same `bytes`; NULL is
+// nothing.
+void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare, bool exempt);
+void free_user_bytes(void *at, size_t bytes);
+
 // The kernel memory a user Proc's existence costs that is not a user page (a
 // thread's kernel stack and slot, ARCH 7.3.5): charged to the same pool, with
 // the same bound and the same reclaim under pressure, by its owner, who keeps
@@ -125,14 +139,15 @@ void capacity_uncharge(u32 npages);
 
 // The reclaim step under pressure (B-1a' audit F8): when a NON-exempt
 // allocation would take the pool past its bound, alloc_user_pages calls the
-// registered function with the pages it needs and retries the charge if it
-// freed any; it gives up (NULL) when nothing is registered or nothing was
-// reclaimable. The Image cache registers image_cache_reclaim at init. Runs in
+// registered functions, in the order they were added, with the pages still
+// missing, and retries the charge if they freed any; it gives up (NULL) when
+// nothing was reclaimable. The Image cache adds image_cache_reclaim at init,
+// then the Larder larder_reclaim. Runs in
 // the allocating context, under whatever that holds (as->lock for a fault or
 // an attach): the function must take no lock an allocator's caller can hold,
 // and must allocate nothing.
 typedef u32 (*capacity_reclaim_fn)(u32 npages);
-void capacity_set_reclaim(capacity_reclaim_fn fn);
+void capacity_set_reclaim(capacity_reclaim_fn fn);   // one step more; at boot, before the first Proc
 
 #ifdef KERNEL_TESTS
 // Tests only: hold `npages` of the pool without allocating (an exempt charge,

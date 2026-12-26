@@ -555,6 +555,8 @@ bool dev9p_poll_test_gc_release(void);
 // walk owed inside drains at their release; and whether that lock is held now.
 void dev9p_poll_test_under_lock(void (*fn)(void *), void *arg);
 bool dev9p_poll_test_lock_held(void);
+void dev9p_poll_test_set_prepared(void (*fn)(void));
+bool dev9p_poll_test_prepared_release(void);
 #endif
 
 #endif  // THYLACINE_DEV9P_H

@@ -1814,7 +1814,10 @@ bool proc_resource_exempt(const struct Proc *p);
 // bytes, counted on p->call_pages for as long. NULL, with nothing held or counted, when
 // p's calls hold page_budget already or the pool or the buddy refuses. The free is told
 // the same n; NULL is no block.
+// proc_call_try is for a call that can do without: a buddy with no such block
+// refuses at once (KP_NOWAIT).
 void *proc_call_alloc(struct Proc *p, size_t n);
+void *proc_call_try(struct Proc *p, size_t n);
 void  proc_call_free(struct Proc *p, void *block, size_t n);
 
 // The same count for memory that a call takes by other means. False, with nothing

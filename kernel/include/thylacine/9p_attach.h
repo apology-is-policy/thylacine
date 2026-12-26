@@ -99,6 +99,20 @@ struct SrvAgain;
 //   - For test paths that use a loopback transport (no Spoor-backed adapter),
 //     install_transport is never called and adapter/tx/rx stay NULL —
 //     unref's destroy path skips them.
+// What a session costs the kernel besides its cache: the client, its receive buffer and a
+// bulk session's send buffer, each a whole block. A user's attach pays for them out of the
+// pool, before it allocates them, and the last unref returns it. The system's pays nothing:
+// its sessions are the reserve's.
+struct MemoryAccount;
+struct Proc;
+struct p9_session_charge { u32 pages; struct MemoryAccount *sponsor; };
+bool p9_session_charge(const struct Proc *payer, size_t recv_cap, u32 msize,
+                       struct p9_session_charge *out);   // false, nothing charged: refused
+// The same for a payer that need not live any more: `account`, or nobody if `exempt`.
+bool p9_session_charge_to(struct MemoryAccount *account, bool exempt, size_t recv_cap, u32 msize,
+                          struct p9_session_charge *out);
+void p9_session_refund(struct p9_session_charge *c);     // once; a second is a no-op
+
 struct p9_attached {
     u32                          magic;
     int                          ref;          // F2: refcount; init 1; last-unref destroys
@@ -128,6 +142,7 @@ struct p9_attached {
     // conn's poster). PRINCIPAL_INVALID until stamped, and for an unknown end.
     u32                          ctl_owner;
     u32                          ctl_server;
+    struct p9_session_charge     charge;       // returned by the last unref
     // The closer (docs/FID-LIFECYCLE-DESIGN.md section 9): this session's
     // deferred Tclunks, oldest first, each entry holding one ref on this
     // struct. closer_queued = waiting on the closers' run-queue; closer_busy =
@@ -152,6 +167,9 @@ struct p9_attached {
     // and never changed after.
     struct p9_again             *again;
 };
+
+// The session now returns `c` itself.
+void p9_attached_take_charge(struct p9_attached *a, struct p9_session_charge *c);
 
 // A mount finds its service again by name (docs/NET-SUPERVISION-DESIGN.md). `root` is a new
 // session's, not yet published. Takes over what `of` owns and answers true, or answers false
@@ -407,10 +425,12 @@ typedef bool (*p9_attached_ctl_cb)(const char *label, int id, u32 msize,
 void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg);
 
 // srvconn_attach_dev9p_root_for: srvconn_attach_dev9p_root for an attacher given by value, which
-// need not be a Proc that still lives (a mount that finds its service again).
+// need not be a Proc that still lives (a mount that finds its service again). `payer` is the
+// account that pays for the session unless the principal is the system.
 struct SrvConn;
 struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn, const u8 *aname, size_t aname_len,
-                                            u32 principal, u32 gid, u32 flags, int *out_err);
+                                            u32 principal, u32 gid, struct MemoryAccount *payer,
+                                            u32 flags, int *out_err);
 
 // srvconn_attach_dev9p_root -- wrap a byte-transport SrvConn's CLIENT side into
 // a mountable dev9p root Spoor (stalk-3b-β). kmalloc a p9_srvconn_transport

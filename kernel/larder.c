@@ -4,9 +4,21 @@
 
 #include <thylacine/larder.h>
 #include <thylacine/page.h>     // KP_ZERO for the lazy page-entry array
+#include "../mm/phys.h"   // the user page pool, for a user's session
 #include "../mm/slub.h"   // kmalloc / kfree for the L1e page-buffer pool
 
-
+// A session with the system at both ends caches in the reserve, which was sized for it. Any
+// other can have a server that says what its owner likes, a user's or a foreign machine's, so
+// its tables and pages are user memory, and what the pool refuses is not cached. Both leave l->lock a near-leaf. A table's
+// zeroed array is asked for last: a pool with little left refuses a session on every fill, and
+// should not have the array zeroed for each.
+static void *mem_alloc(const struct larder *l, size_t bytes, unsigned flags) {
+    return l->pooled ? alloc_user_bytes(bytes, flags, /*spare=*/true, /*exempt=*/false) : kmalloc(bytes, flags | KP_NOWAIT);
+}
+static void mem_free(const struct larder *l, void *at, size_t bytes) {
+    if (l->pooled) free_user_bytes(at, bytes);
+    else if (at)   kfree(at);
+}
 
 void larder_init(struct larder *l) {
     if (!l) return;
@@ -14,6 +26,36 @@ void larder_init(struct larder *l) {
     // the kernel has no memset, so a byte loop, like dev9p's t_stat zero.
     for (size_t i = 0; i < sizeof(*l); i++) ((u8 *)l)[i] = 0;
     spin_lock_init(&l->lock);
+}
+
+// The sessions on the pool that cache pages, so that it can have them back. Taken before one
+// l->lock. A session joins once it holds a page, so each on the list paid for a page table.
+static spin_lock_t    g_pooled_lock = SPIN_LOCK_INIT;
+static struct larder *g_pooled;
+
+void larder_use_pool(struct larder *l) { l->pooled = true; }
+
+// After a fill, with no lock held.
+static void pooled_join(struct larder *l) {
+    if (!l->pooled || __atomic_load_n(&l->listed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&l->page_bufs, __ATOMIC_RELAXED) == 0u) return;
+    spin_lock(&g_pooled_lock);
+    if (!l->listed) {
+        l->pooled_next = g_pooled;
+        g_pooled       = l;
+        __atomic_store_n(&l->listed, true, __ATOMIC_RELEASE);
+    }
+    spin_unlock(&g_pooled_lock);
+}
+
+static void pooled_leave(struct larder *l) {
+    if (!l->listed) return;
+    spin_lock(&g_pooled_lock);
+    for (struct larder **at = &g_pooled; *at; at = &(*at)->pooled_next) {
+        if (*at == l) { *at = l->pooled_next; break; }
+    }
+    l->listed = false;
+    spin_unlock(&g_pooled_lock);
 }
 
 // All three sub-caches share the O(1) index shape (the task-#25 page-cache
@@ -84,10 +126,10 @@ static bool attr_ensure_array_locked(struct larder *l) {
     if (l->attr) return true;
     u32 cap = LARDER_ATTR_ENTRIES;
     u32 nb = 1u; while (nb < cap * 2u) nb <<= 1;
-    struct larder_attr_ent *arr = kmalloc((size_t)cap * sizeof(*arr), KP_ZERO);
-    if (!arr) return false;
-    s32 *hh = kmalloc((size_t)nb * sizeof(s32), 0);
-    if (!hh) { kfree(arr); return false; }
+    s32 *hh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);
+    if (!hh) return false;
+    struct larder_attr_ent *arr = mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO);
+    if (!arr) { mem_free(l, hh, (size_t)nb * sizeof(s32)); return false; }
     for (u32 i = 0; i < cap; i++) arr[i].hnext = -1;
     for (u32 i = 0; i < nb; i++)  hh[i] = -1;
     l->attr = arr; l->attr_cap = cap;
@@ -115,35 +157,43 @@ static inline bool page_live(const struct larder *l,
 }
 
 // The one slot a key can hold, live or forgotten. A fill after a forget takes its
-// key's old slot, so no number of forgets lengthens a chain. Caller holds l->lock;
+// key's old slot, so no number of forgets lengthens a chain. With none, *full (a fill asks)
+// is the oldest slot of a chain that may take no more, else -1. Caller holds l->lock;
 // the array exists.
-static struct larder_attr_ent *attr_key_slot_locked(struct larder *l, u64 qid_path) {
-    u32 b = attr_bucket(l->attr_nbuckets, qid_path);
+static struct larder_attr_ent *attr_key_slot_locked(struct larder *l, u64 qid_path, s32 *full) {
+    u32 b = attr_bucket(l->attr_nbuckets, qid_path), n = 0;
+    s32 last = -1;
     for (s32 si = l->attr_hash[b]; si != -1; si = l->attr[si].hnext) {
         struct larder_attr_ent *e = &l->attr[si];
         if (e->valid && e->qid_path == qid_path)
             return e;
+        last = si;
+        n++;
     }
+    if (full) *full = n < LARDER_CHAIN_MAX ? -1 : last;
     return NULL;
 }
 
 // Find the live slot holding `qid_path`, or NULL. Caller holds l->lock.
 static struct larder_attr_ent *attr_find_locked(struct larder *l, u64 qid_path) {
     if (!l->attr) return NULL;
-    struct larder_attr_ent *e = attr_key_slot_locked(l, qid_path);
+    struct larder_attr_ent *e = attr_key_slot_locked(l, qid_path, NULL);
     return e && attr_live(l, e) ? e : NULL;
 }
 
+// CLOCK over a full table: a slot used since the hand last came by gets a second chance. One
+// hold of the lock gives at most LARDER_CHANCES of them, then takes the first it passed over,
+// the oldest there. The hand goes on from where it stopped looking: left at the victim, it
+// would take the ones it has just spared one by one, however often they are used.
 static s32 attr_clock_evict_locked(struct larder *l) {
-    for (u32 spin = 0; spin < 2u * l->attr_cap; spin++) {
-        u32 h = l->attr_hand;
-        l->attr_hand = (h + 1u) % l->attr_cap;
+    u32 first = l->attr_hand, h = first;
+    for (u32 looks = 0; looks < LARDER_CHANCES; looks++, h = (h + 1u) % l->attr_cap) {
         struct larder_attr_ent *e = &l->attr[h];
-        if (!attr_live(l, e)) return (s32)h;
-        if (e->ref) { e->ref = false; continue; }
-        return (s32)h;
+        if (!attr_live(l, e) || !e->ref) { first = h; h = (h + 1u) % l->attr_cap; break; }
+        e->ref = false;
     }
-    return (s32)l->attr_hand;
+    l->attr_hand = h;
+    return (s32)first;
 }
 
 static const struct larder_who larder_by_number = { .kind = LARDER_WHO_NUMBER };
@@ -223,18 +273,19 @@ bool larder_attr_fresh_size_who(struct larder *l, u64 qid_path, u32 cvers,
     return false;
 }
 
-// Choose the install slot for `qid_path`: an existing entry (overwrite), else
-// the free-cursor, else the CLOCK victim (unlinked from its old bucket, linked
-// under the new key). Caller holds l->lock; the array exists. Never NULL.
+// Choose the install slot for `qid_path`: an existing entry (overwrite), else the
+// oldest of a full chain, else the free-cursor, else the CLOCK victim (a victim is
+// unlinked from its old bucket, linked under the new key). Caller holds l->lock;
+// the array exists. Never NULL.
 static struct larder_attr_ent *attr_install_slot_locked(struct larder *l,
                                                         u64 qid_path) {
-    struct larder_attr_ent *e = attr_key_slot_locked(l, qid_path);
-    if (e) return e;                           // overwrite (revalidate-by-overwrite)
     s32 si;
-    if (l->attr_used < l->attr_cap) {
+    struct larder_attr_ent *e = attr_key_slot_locked(l, qid_path, &si);
+    if (e) return e;                           // overwrite (revalidate-by-overwrite)
+    if (si < 0 && l->attr_used < l->attr_cap) {
         si = (s32)l->attr_used++;              // fresh slot (KP_ZERO'd, hnext = -1)
     } else {
-        si = attr_clock_evict_locked(l);
+        if (si < 0) si = attr_clock_evict_locked(l);
         if (attr_live(l, &l->attr[si])) l->attr_evictions++;
         attr_hash_unlink_locked(l, si);
     }
@@ -373,10 +424,10 @@ static bool dentry_ensure_array_locked(struct larder *l) {
     if (l->dentry) return true;
     u32 cap = LARDER_DENTRY_ENTRIES;
     u32 nb = 1u; while (nb < cap * 2u) nb <<= 1;
-    struct larder_dentry_ent *arr = kmalloc((size_t)cap * sizeof(*arr), KP_ZERO);
-    if (!arr) return false;
-    s32 *hh = kmalloc((size_t)nb * sizeof(s32), 0);
-    if (!hh) { kfree(arr); return false; }
+    s32 *hh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);
+    if (!hh) return false;
+    struct larder_dentry_ent *arr = mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO);
+    if (!arr) { mem_free(l, hh, (size_t)nb * sizeof(s32)); return false; }
     for (u32 i = 0; i < cap; i++) arr[i].hnext = -1;
     for (u32 i = 0; i < nb; i++)  hh[i] = -1;
     l->dentry = arr; l->dentry_cap = cap;
@@ -391,15 +442,19 @@ static bool dentry_ensure_array_locked(struct larder *l) {
 static struct larder_dentry_ent *dentry_key_slot_locked(struct larder *l,
                                                         u64 parent_qid_path,
                                                         const char *name,
-                                                        size_t name_len) {
+                                                        size_t name_len, s32 *full) {
     u32 b = larder_bucket2(l->dentry_nbuckets, parent_qid_path,
-                           dentry_name_hash(name, name_len));
+                           dentry_name_hash(name, name_len)), n = 0;
+    s32 last = -1;
     for (s32 si = l->dentry_hash[b]; si != -1; si = l->dentry[si].hnext) {
         struct larder_dentry_ent *e = &l->dentry[si];
         if (e->valid && e->parent_qid_path == parent_qid_path &&
             e->name_len == (u32)name_len && larder_name_eq(e->name, name, name_len))
             return e;
+        last = si;
+        n++;
     }
+    if (full) *full = n < LARDER_CHAIN_MAX ? -1 : last;
     return NULL;
 }
 
@@ -410,20 +465,19 @@ static struct larder_dentry_ent *dentry_find_locked(struct larder *l,
     if (name_len == 0 || name_len > LARDER_DENTRY_NAME_MAX) return NULL;
     if (!l->dentry) return NULL;
     struct larder_dentry_ent *e =
-        dentry_key_slot_locked(l, parent_qid_path, name, name_len);
+        dentry_key_slot_locked(l, parent_qid_path, name, name_len, NULL);
     return e && dentry_live(l, e) ? e : NULL;
 }
 
 static s32 dentry_clock_evict_locked(struct larder *l) {
-    for (u32 spin = 0; spin < 2u * l->dentry_cap; spin++) {
-        u32 h = l->dentry_hand;
-        l->dentry_hand = (h + 1u) % l->dentry_cap;
+    u32 first = l->dentry_hand, h = first;
+    for (u32 looks = 0; looks < LARDER_CHANCES; looks++, h = (h + 1u) % l->dentry_cap) {
         struct larder_dentry_ent *e = &l->dentry[h];
-        if (!dentry_live(l, e)) return (s32)h;
-        if (e->ref) { e->ref = false; continue; }
-        return (s32)h;
+        if (!dentry_live(l, e) || !e->ref) { first = h; h = (h + 1u) % l->dentry_cap; break; }
+        e->ref = false;
     }
-    return (s32)l->dentry_hand;
+    l->dentry_hand = h;
+    return (s32)first;
 }
 
 bool larder_walk_serve(struct larder *l, u64 base_qid_path,
@@ -531,14 +585,14 @@ static struct larder_dentry_ent *dentry_install_slot_locked(struct larder *l,
                                                             u64 parent_qid_path,
                                                             const char *name,
                                                             size_t name_len) {
-    struct larder_dentry_ent *e =
-        dentry_key_slot_locked(l, parent_qid_path, name, name_len);
-    if (e) return e;                           // overwrite (same key/bucket kept)
     s32 si;
-    if (l->dentry_used < l->dentry_cap) {
+    struct larder_dentry_ent *e =
+        dentry_key_slot_locked(l, parent_qid_path, name, name_len, &si);
+    if (e) return e;                           // overwrite (same key/bucket kept)
+    if (si < 0 && l->dentry_used < l->dentry_cap) {
         si = (s32)l->dentry_used++;            // fresh slot (KP_ZERO'd, hnext = -1)
     } else {
-        si = dentry_clock_evict_locked(l);
+        if (si < 0) si = dentry_clock_evict_locked(l);
         if (dentry_live(l, &l->dentry[si])) l->dentry_evictions++;
         dentry_hash_unlink_locked(l, si);      // drop the OLD (parent,name) key
     }
@@ -633,8 +687,8 @@ static void larder_pagecopy(u8 *dst, const u8 *src, u32 n) {
 
 // The L1e page cache is O(1)-per-op at scale (task #25): a chained hash keyed
 // (qid_path, page_index) gives O(1) find; a free-cursor fills fresh slots O(1);
-// a CLOCK (second-chance) hand evicts O(1) amortized once full. Only invalidate is
-// O(page_cap) (an own-write is rare on the read-dominated hot path). All state is
+// a CLOCK (second-chance) hand evicts in a bounded step once full. Only dropping
+// a whole file costs more the more of it is cached. All state is
 // under l->lock. The coherence contract (gen-guard / cvers / own-write invalidate /
 // serve-copy-under-lock) is UNCHANGED from the O(N) L1e -- only the index changes.
 
@@ -647,49 +701,47 @@ static inline u32 page_bucket(u32 nbuckets, u64 qid, u64 idx) {
 }
 
 // Link slot `si` into its (already-set) key's bucket. Caller holds l->lock.
-static void page_hash_link_locked(struct larder *l, s32 si) {
-    struct larder_page_ent *e = &l->page[si];
-    u32 b = page_bucket(l->page_nbuckets, e->qid_path, e->page_index);
-    e->hnext = l->page_hash[b];
-    l->page_hash[b] = si;
-}
-
-// Remove slot `si` from its key's bucket (walk-unlink). Idempotent-safe: a slot not
-// in its bucket leaves hnext = -1. Caller holds l->lock.
-static void page_hash_unlink_locked(struct larder *l, s32 si) {
-    struct larder_page_ent *e = &l->page[si];
-    u32 b = page_bucket(l->page_nbuckets, e->qid_path, e->page_index);
-    s32 *pp = &l->page_hash[b];
-    while (*pp != -1) {
-        if (*pp == si) { *pp = e->hnext; e->hnext = -1; return; }
-        pp = &l->page[*pp].hnext;
-    }
-    e->hnext = -1;
-}
-
 // The SECONDARY index (F3): buckets keyed by qid_path ALONE, so every page of one file
 // shares a single qbucket -> larder_page_invalidate walks O(pages-of-file), not O(cap).
-// A slot is in page_qhash IFF it is in page_hash (the two are linked/unlinked together).
 static inline u32 page_qbucket(u32 nbuckets, u64 qid_path) {
     return larder_bucket2(nbuckets, qid_path, 0);
 }
 
-static void page_qhash_link_locked(struct larder *l, s32 si) {
+// A slot is in both indexes or in neither, and `valid` says which. The chains go both ways: a
+// file's pages are one chain, and the page that leaves is the oldest, the deepest in it.
+static void page_link_locked(struct larder *l, s32 si, u64 qid_path, u64 page_index) {
     struct larder_page_ent *e = &l->page[si];
-    u32 b = page_qbucket(l->page_qnbuckets, e->qid_path);
-    e->qnext = l->page_qhash[b];
-    l->page_qhash[b] = si;
+    e->qid_path   = qid_path;
+    e->page_index = page_index;
+    s32 *h = &l->page_hash[page_bucket(l->page_nbuckets, qid_path, page_index)];
+    s32 *q = &l->page_qhash[page_qbucket(l->page_qnbuckets, qid_path)];
+    e->hprev = -1;
+    e->hnext = *h;
+    if (*h != -1) l->page[*h].hprev = si;
+    *h = si;
+    e->qprev = -1;
+    e->qnext = *q;
+    if (*q != -1) l->page[*q].qprev = si;
+    *q = si;
+    e->valid = true;
 }
 
-static void page_qhash_unlink_locked(struct larder *l, s32 si) {
+static void page_unlink_locked(struct larder *l, s32 si) {
     struct larder_page_ent *e = &l->page[si];
-    u32 b = page_qbucket(l->page_qnbuckets, e->qid_path);
-    s32 *pp = &l->page_qhash[b];
-    while (*pp != -1) {
-        if (*pp == si) { *pp = e->qnext; e->qnext = -1; return; }
-        pp = &l->page[*pp].qnext;
-    }
-    e->qnext = -1;
+    if (!e->valid) return;
+    if (e->hprev != -1) l->page[e->hprev].hnext = e->hnext;
+    else l->page_hash[page_bucket(l->page_nbuckets, e->qid_path, e->page_index)] = e->hnext;
+    if (e->hnext != -1) l->page[e->hnext].hprev = e->hprev;
+    if (e->qprev != -1) l->page[e->qprev].qnext = e->qnext;
+    else l->page_qhash[page_qbucket(l->page_qnbuckets, e->qid_path)] = e->qnext;
+    if (e->qnext != -1) l->page[e->qnext].qprev = e->qprev;
+    e->valid = false;
+}
+
+// A slot's buffer is one page, kept as its number so that the entry is 64 bytes.
+_Static_assert(LARDER_PAGE_SIZE == PAGE_SIZE && LARDER_PAGE_SIZE <= 0xffffu, "a buffer is one page");
+static u8 *page_bytes(const struct larder_page_ent *e) {
+    return pa_to_kva((paddr_t)(e->pfn1 - 1u) << PAGE_SHIFT);
 }
 
 // Lazily allocate the page-entry array + hash on the first install (a cacheable
@@ -700,31 +752,37 @@ static bool page_ensure_array_locked(struct larder *l) {
     if (l->page) return true;
     u32 cap = LARDER_PAGE_ENTRIES;
     u32 nb = 1u; while (nb < cap * 2u) nb <<= 1;    // pow2 >= 2*cap (~50% load)
-    struct larder_page_ent *arr = kmalloc((size_t)cap * sizeof(*arr), KP_ZERO);
-    if (!arr) return false;
-    s32 *hh = kmalloc((size_t)nb * sizeof(s32), 0);
-    if (!hh) { kfree(arr); return false; }
-    s32 *qh = kmalloc((size_t)nb * sizeof(s32), 0);   // the F3 qid_path-only index
-    if (!qh) { kfree(hh); kfree(arr); return false; }
-    for (u32 i = 0; i < cap; i++) { arr[i].hnext = -1; arr[i].qnext = -1; }
-    for (u32 i = 0; i < nb; i++)  { hh[i] = -1; qh[i] = -1; }   // empty buckets
+    s32 *hh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);
+    s32 *qh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);   // the F3 qid_path-only index
+    struct larder_page_ent *arr = hh && qh
+        ? mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO) : NULL;
+    if (!arr) {
+        mem_free(l, qh, (size_t)nb * sizeof(s32));
+        mem_free(l, hh, (size_t)nb * sizeof(s32));
+        return false;
+    }
+    for (u32 i = 0; i < nb; i++) { hh[i] = -1; qh[i] = -1; }   // empty buckets
     l->page = arr; l->page_cap = cap;
     l->page_hash = hh; l->page_nbuckets = nb;
     l->page_qhash = qh; l->page_qnbuckets = nb;
-    l->page_used = 0; l->page_hand = 0;
+    l->page_used = 0; l->page_free = -1; l->page_hand = -1;
     return true;
 }
 
 // The one slot a key can hold, as attr_key_slot_locked. A slot found here held
 // content, so it has its buffer.
 static struct larder_page_ent *page_key_slot_locked(struct larder *l, u64 qid_path,
-                                                    u64 page_index) {
-    u32 b = page_bucket(l->page_nbuckets, qid_path, page_index);
+                                                    u64 page_index, s32 *full) {
+    u32 b = page_bucket(l->page_nbuckets, qid_path, page_index), n = 0;
+    s32 last = -1;
     for (s32 si = l->page_hash[b]; si != -1; si = l->page[si].hnext) {
         struct larder_page_ent *e = &l->page[si];
-        if (e->valid && e->qid_path == qid_path && e->page_index == page_index)
+        if (e->qid_path == qid_path && e->page_index == page_index)
             return e;
+        last = si;
+        n++;
     }
+    if (full) *full = n < LARDER_CHAIN_MAX ? -1 : last;
     return NULL;
 }
 
@@ -732,23 +790,175 @@ static struct larder_page_ent *page_key_slot_locked(struct larder *l, u64 qid_pa
 static struct larder_page_ent *page_find_locked(struct larder *l, u64 qid_path,
                                                 u64 page_index) {
     if (!l->page) return NULL;
-    struct larder_page_ent *e = page_key_slot_locked(l, qid_path, page_index);
+    struct larder_page_ent *e = page_key_slot_locked(l, qid_path, page_index, NULL);
     return e && page_live(l, e) ? e : NULL;
 }
 
-// CLOCK second-chance: advance the hand clearing ref bits; the first ref==0 (or an
-// already-free slot) is the victim slot index. Terminates within 2*cap. l->lock held.
+// CLOCK second-chance over the slots with a buffer, which in a full table are all of them:
+// the first not read since the hand last came by, or empty, else as attr_clock_evict_locked.
+// l->lock held, the ring not empty.
 static s32 page_clock_evict_locked(struct larder *l) {
-    for (u32 spin = 0; spin < 2u * l->page_cap; spin++) {
-        u32 h = l->page_hand;
-        l->page_hand = (h + 1u) % l->page_cap;
-        struct larder_page_ent *e = &l->page[h];
-        if (!page_live(l, e)) return (s32)h;   // a freed or forgotten slot -- take it
-        if (e->ref) { e->ref = false; continue; }
-        return (s32)h;                      // ref == 0: the victim
+    s32 first = l->page[l->page_hand].bnext;
+    for (u32 looks = 0; looks < LARDER_CHANCES; looks++) {
+        s32 si = l->page_hand = l->page[l->page_hand].bnext;
+        struct larder_page_ent *e = &l->page[si];
+        if (!page_live(l, e) || !e->ref) { first = si; break; }
+        e->ref = false;
     }
-    return (s32)l->page_hand;               // fallback (all ref-set race; take current)
+    return first;
 }
+
+// Written under l->lock; larder_reclaim compares the sessions' without it.
+static void page_bufs_set(struct larder *l, u32 n) { __atomic_store_n(&l->page_bufs, n, __ATOMIC_RELAXED); }
+
+// An empty slot with a buffer, for an install; -1 with none to be had. The key's chain is full:
+// its oldest slot. Else a page more while there is a slot for it and memory, else the CLOCK's
+// victim, whose buffer is there: a session the pool gives nothing more goes on with the pages
+// it has.
+static s32 page_slot_locked(struct larder *l, s32 full) {
+    bool room = full < 0 && (l->page_free >= 0 || l->page_used < l->page_cap);
+    void *at  = room ? mem_alloc(l, LARDER_PAGE_SIZE, 0) : NULL;
+    if (!at) {
+        if (l->page_bufs == 0) return -1;
+        s32 vi = full < 0 ? page_clock_evict_locked(l) : full;
+        if (page_live(l, &l->page[vi])) l->page_evictions++;
+        page_unlink_locked(l, vi);
+        return vi;
+    }
+    s32 si = l->page_free;
+    if (si >= 0) l->page_free = l->page[si].bnext;
+    else         si = (s32)l->page_used++;
+    struct larder_page_ent *e = &l->page[si];
+    e->pfn1 = (u32)(kva_to_pa(at) >> PAGE_SHIFT) + 1u;
+    // On the ring behind the hand, to be looked at last.
+    if (l->page_hand < 0) {
+        e->bnext = si;
+    } else {
+        e->bnext = l->page[l->page_hand].bnext;
+        l->page[l->page_hand].bnext = si;
+    }
+    l->page_hand = si;
+    page_bufs_set(l, l->page_bufs + 1u);
+    return si;
+}
+
+// Up to `want` page buffers of one session back to the pool, as the CLOCK picks: what an
+// empty slot kept, then what nobody has read since the hand last came by. Each step gives a
+// page or spends a chance.
+static u32 pages_give_back_locked(struct larder *l, u32 want) {
+    u32 got = 0, chances = LARDER_CHANCES;
+    while (got < want && l->page_bufs) {
+        struct larder_page_ent *before = &l->page[l->page_hand];
+        s32 si = before->bnext;
+        struct larder_page_ent *e = &l->page[si];
+        l->page_give_looks++;
+        if (page_live(l, e)) {
+            if (e->ref && chances) {
+                chances--;
+                e->ref       = false;
+                l->page_hand = si;
+                continue;
+            }
+            l->page_evictions++;
+        }
+        if (e == before) l->page_hand = -1;
+        else             before->bnext = e->bnext;
+        mem_free(l, page_bytes(e), LARDER_PAGE_SIZE);
+        page_unlink_locked(l, si);
+        e->pfn1      = 0;
+        e->bnext     = l->page_free;
+        l->page_free = si;
+        page_bufs_set(l, l->page_bufs - 1u);
+        got++;
+    }
+    return got;
+}
+
+static u32 larder_give_back(struct larder *l, u32 want) {
+    spin_lock(&l->lock);
+    u32 got = pages_give_back_locked(l, want);
+    spin_unlock(&l->lock);
+    return got;
+}
+
+// The pool's step before it refuses an allocation (capacity_set_reclaim): a cached page can
+// be read again, and what is asked for cannot wait. The session that holds the most gives, so
+// that nobody's hoard outlives another's few pages; if it had fewer than are wanted, so has each
+// of the others, and they give as they come. The caller asks again while it is short, so the
+// locks are let go between. A fill never comes here (alloc_user_pages_spare), so no caller holds
+// an l->lock.
+static u32 larder_reclaim(u32 want) {
+    struct larder *most = NULL;
+    u32 bufs = 0, got = 0;
+    if (want < LARDER_GIVE_MIN) want = LARDER_GIVE_MIN;
+    if (want > LARDER_GIVE_MAX) want = LARDER_GIVE_MAX;
+    spin_lock(&g_pooled_lock);
+    for (struct larder *l = g_pooled; l; l = l->pooled_next) {
+        u32 n = __atomic_load_n(&l->page_bufs, __ATOMIC_RELAXED);
+        if (n > bufs) { bufs = n; most = l; }
+    }
+    if (most) got = larder_give_back(most, want);
+    for (struct larder *l = g_pooled; l && got < want; l = l->pooled_next)
+        if (__atomic_load_n(&l->page_bufs, __ATOMIC_RELAXED)) got += larder_give_back(l, want - got);
+    spin_unlock(&g_pooled_lock);
+    return got;
+}
+
+void larder_reclaim_init(void) { capacity_set_reclaim(larder_reclaim); }
+
+#ifdef KERNEL_TESTS
+// Is the page cache whole? Every used slot is on the ring (with a buffer) or on the free list
+// (with none), once; a valid one is in both chains of its key, whose links agree both ways and
+// of which the first is no longer than it may be.
+bool larder_pages_whole_for_test(struct larder *l) {
+    spin_lock(&l->lock);
+    u32 ring = 0, idle = 0, valid = 0, bad = 0;
+    u32 chained[2] = { 0, 0 };
+    if (l->page) {
+        for (u32 i = 0; i < l->page_cap; i++) {
+            const struct larder_page_ent *e = &l->page[i];
+            valid += e->valid;
+            bad   += (e->valid && !e->pfn1) || (i >= l->page_used && (e->pfn1 || e->valid));
+        }
+        s32 si = l->page_hand;
+        while (l->page_hand >= 0 && ring <= l->page_cap) {
+            bad += !l->page[si].pfn1;
+            ring++;
+            si = l->page[si].bnext;
+            if (si == l->page_hand) break;
+        }
+        for (si = l->page_free; si != -1 && idle <= l->page_cap; si = l->page[si].bnext) {
+            bad += l->page[si].pfn1 || l->page[si].valid;
+            idle++;
+        }
+        for (u32 b = 0; b < l->page_nbuckets; b++) {
+            s32 before = -1;
+            u32 first = chained[0];
+            for (si = l->page_hash[b]; si != -1 && chained[0] <= l->page_cap; si = l->page[si].hnext) {
+                const struct larder_page_ent *e = &l->page[si];
+                bad += !e->valid || e->hprev != before ||
+                       page_bucket(l->page_nbuckets, e->qid_path, e->page_index) != b;
+                before = si;
+                chained[0]++;
+            }
+            bad += chained[0] - first > LARDER_CHAIN_MAX;
+        }
+        for (u32 b = 0; b < l->page_qnbuckets; b++) {
+            s32 before = -1;
+            for (si = l->page_qhash[b]; si != -1 && chained[1] <= l->page_cap; si = l->page[si].qnext) {
+                const struct larder_page_ent *e = &l->page[si];
+                bad += !e->valid || e->qprev != before || page_qbucket(l->page_qnbuckets, e->qid_path) != b;
+                before = si;
+                chained[1]++;
+            }
+        }
+    }
+    bool whole = bad == 0 && ring == l->page_bufs && ring + idle == l->page_used &&
+                 chained[0] == valid && chained[1] == valid;
+    spin_unlock(&l->lock);
+    return whole;
+}
+#endif
 
 u32 larder_page_serve(struct larder *l, u64 qid_path, u64 page_index,
                       u32 page_off, u32 want, u32 want_cvers,
@@ -775,7 +985,7 @@ u32 larder_page_serve_who(struct larder *l, u64 qid_path, u64 page_index,
         page_off < e->valid_len) {
         u32 avail = e->valid_len - page_off;
         u32 chunk = (want < avail) ? want : avail;
-        larder_pagecopy(out, e->page + page_off, chunk);
+        larder_pagecopy(out, page_bytes(e) + page_off, chunk);
         e->ref = true;                 // CLOCK: touched -> second chance on evict
         l->page_hits++;
         spin_unlock(&l->lock);
@@ -789,31 +999,18 @@ u32 larder_page_serve_who(struct larder *l, u64 qid_path, u64 page_index,
     return 0;
 }
 
-// Choose the install slot for (qid_path, page_index): an existing entry
-// (overwrite), else a free slot, else the LRU victim (its retained buffer is
-// reused). Caller holds l->lock. Never returns NULL.
+// The slot that (qid_path, page_index) is installed into, linked under that key and with a
+// buffer; the caller fills it in the same hold of l->lock. NULL: none to be had.
 static struct larder_page_ent *page_install_slot_locked(struct larder *l,
                                                         u64 qid_path,
                                                         u64 page_index) {
-    struct larder_page_ent *e = page_key_slot_locked(l, qid_path, page_index);
-    if (e) return e;                           // overwrite (revalidate; key/bucket kept)
     s32 si;
-    if (l->page_used < l->page_cap) {
-        si = (s32)l->page_used++;              // fresh slot (KP_ZERO'd, hnext = -1)
-    } else {
-        si = page_clock_evict_locked(l);       // full: CLOCK-pick a victim to reuse
-        struct larder_page_ent *v = &l->page[si];
-        if (page_live(l, v)) { l->page_evictions++; }
-        page_hash_unlink_locked(l, si);        // drop the victim's OLD key from both
-        page_qhash_unlink_locked(l, si);       //   indexes (kept in lockstep)
-    }
-    struct larder_page_ent *s = &l->page[si];
-    s->valid = false;                          // not servable until the caller copies content
-    s->qid_path = qid_path;
-    s->page_index = page_index;
-    page_hash_link_locked(l, si);              // link under the NEW key (both indexes)
-    page_qhash_link_locked(l, si);
-    return s;
+    struct larder_page_ent *e = page_key_slot_locked(l, qid_path, page_index, &si);
+    if (e) return e;                           // overwrite (revalidate; key/bucket kept)
+    si = page_slot_locked(l, si);
+    if (si < 0) return NULL;
+    page_link_locked(l, si, qid_path, page_index);
+    return &l->page[si];
 }
 
 void larder_page_install(struct larder *l, u64 seq0, u64 qid_path, u64 page_index,
@@ -838,35 +1035,25 @@ void larder_page_install(struct larder *l, u64 seq0, u64 qid_path, u64 page_inde
         return;
     }
     struct larder_page_ent *e = page_install_slot_locked(l, qid_path, page_index);
-    // Lazily allocate the slot's 4 KiB buffer (retained + reused across evictions).
-    // kmalloc is non-blocking (buddy zone->lock, a leaf below l->lock -- the pinned
-    // larder -> buddy order), so it is safe under the spinlock. A failure skips the
-    // install (best-effort; the RPC already served the bytes -- I-38 never depends
-    // on a fill). Only a cacheable client reaches here, so netd allocates no pages.
-    if (!e->page) {
-        e->page = kmalloc(LARDER_PAGE_SIZE, 0);
-        if (!e->page) {
-            // OOM on a not-yet-valid slot (fresh/reused): unlink it from BOTH indexes
-            // (kept in lockstep) so a later install of the same key does not double-link
-            // a bucket. Its key is already set; it stays !valid + unlinked (a free slot
-            // the CLOCK reuses).
-            page_hash_unlink_locked(l, (s32)(e - l->page));
-            page_qhash_unlink_locked(l, (s32)(e - l->page));
-            spin_unlock(&l->lock);
-            return;
-        }
+    // Neither kmalloc nor the pool's spare pages block (the allocator's own locks are
+    // leaves below l->lock), so asking for the slot's buffer is safe under the spinlock.
+    // With none the install is skipped (best-effort; the RPC already served the bytes --
+    // I-38 never depends on a fill). Only a cacheable client reaches here, so netd
+    // allocates no pages.
+    if (!e) {
+        spin_unlock(&l->lock);
+        return;
     }
-    // key (qid_path/page_index) is already set by page_install_slot_locked.
-    larder_pagecopy(e->page, data, len);
+    larder_pagecopy(page_bytes(e), data, len);
     e->cvers      = cvers;
-    e->valid_len  = len;
-    e->valid      = true;
+    e->valid_len  = (u16)len;
     e->epoch      = l->epoch;
     e->ref        = true;          // CLOCK: freshly installed -> a second chance
     e->own        = false;         // a read-populate observed SERVER content: the
                                    // own bypass upgrades to the normal cvers gate
     l->page_installs++;
     spin_unlock(&l->lock);
+    pooled_join(l);
 }
 
 // Under l->lock, with page_off < LARDER_PAGE_SIZE and len <= the room after it.
@@ -883,28 +1070,20 @@ static void page_install_own_locked(struct larder *l, u64 qid_path, u64 page_ind
         // or overlap is skipped (appends are monotonic; anything else is a
         // shape this API refuses -- the wire serves those reads).
         struct larder_page_ent *e = page_find_locked(l, qid_path, page_index);
-        if (e && e->valid && e->own && e->valid_len == page_off &&
+        if (e && e->own && e->valid_len == page_off &&
             e->own_has_gen == has_gen && e->own_gen == gen) {
-            larder_pagecopy(e->page + page_off, data, len);
-            e->valid_len = page_off + len;
+            larder_pagecopy(page_bytes(e) + page_off, data, len);
+            e->valid_len = (u16)(page_off + len);
             e->ref = true;
             l->page_own_installs++;
         }
         return;
     }
     struct larder_page_ent *e = page_install_slot_locked(l, qid_path, page_index);
-    if (!e->page) {
-        e->page = kmalloc(LARDER_PAGE_SIZE, 0);
-        if (!e->page) {
-            page_hash_unlink_locked(l, (s32)(e - l->page));
-            page_qhash_unlink_locked(l, (s32)(e - l->page));
-            return;
-        }
-    }
-    larder_pagecopy(e->page, data, len);
+    if (!e) return;
+    larder_pagecopy(page_bytes(e), data, len);
     e->cvers     = 0;
-    e->valid_len = len;
-    e->valid     = true;
+    e->valid_len = (u16)len;
     e->epoch     = l->epoch;
     e->ref       = true;
     e->own       = true;
@@ -922,6 +1101,7 @@ void larder_page_install_own(struct larder *l, u64 qid_path, u64 page_index,
     page_install_own_locked(l, qid_path, page_index, page_off, data, len,
                             &larder_by_number);
     spin_unlock(&l->lock);
+    pooled_join(l);
 }
 
 bool larder_page_install_own_run(struct larder *l, u64 seq0, u64 qid_path,
@@ -947,12 +1127,18 @@ bool larder_page_install_own_run(struct larder *l, u64 seq0, u64 qid_path,
                                     buf + (s - off), (u32)(e2 - s), writer);
         spin_unlock(&l->lock);
     }
+    pooled_join(l);
     if (!hit) return true;
     spin_lock(&l->lock);
     l->page_own_skips++;
     spin_unlock(&l->lock);
     larder_page_invalidate(l, qid_path);
     return false;
+}
+
+static void page_drop_locked(struct larder *l, struct larder_page_ent *e) {
+    if (page_live(l, e)) l->page_invalidations++;
+    page_unlink_locked(l, (s32)(e - l->page));
 }
 
 void larder_page_invalidate(struct larder *l, u64 qid_path) {
@@ -964,26 +1150,15 @@ void larder_page_invalidate(struct larder *l, u64 qid_path) {
     // never-installed client).
     inval_log_locked(l, qid_path, /*hard=*/false);
     if (l->page) {
-        // Walk ONLY this file's qbucket (every page of qid_path chains here), splicing
-        // each matching valid page out of BOTH indexes -- O(pages-of-file + qbucket
-        // collisions), never O(page_cap). A !valid same-qid_path slot (a fresh install
-        // mid-copy) is left linked: the gen bump above makes its install's seq0 guard
-        // skip, and CLOCK reclaims it later (unlinking it from both). A collision from
-        // another file (qid_path mismatch) is skipped, staying linked.
-        u32 qb = page_qbucket(l->page_qnbuckets, qid_path);
-        s32 *pp = &l->page_qhash[qb];
-        while (*pp != -1) {
-            s32 si = *pp;
+        // Walk ONLY this file's qbucket (every page of qid_path chains here), taking
+        // each of its pages out of BOTH indexes -- O(pages-of-file + qbucket
+        // collisions), never O(page_cap). The slot keeps its buffer for reuse. A
+        // collision from another file (qid_path mismatch) stays.
+        s32 next;
+        for (s32 si = l->page_qhash[page_qbucket(l->page_qnbuckets, qid_path)]; si != -1; si = next) {
             struct larder_page_ent *e = &l->page[si];
-            if (e->qid_path == qid_path && e->valid) {
-                page_hash_unlink_locked(l, si);   // drop from the (path,index) bucket
-                *pp = e->qnext;                   // splice out of the qbucket
-                e->qnext = -1;
-                if (page_live(l, e)) l->page_invalidations++;
-                e->valid = false;                 // buffer retained for reuse
-            } else {
-                pp = &e->qnext;                   // keep walking the qbucket
-            }
+            next = e->qnext;
+            if (e->qid_path == qid_path) page_drop_locked(l, e);
         }
     }
     spin_unlock(&l->lock);
@@ -1014,25 +1189,21 @@ void larder_page_invalidate_range(struct larder *l, u64 qid_path,
     // out (the range narrows the DROP set, not the guard -- an in-flight read
     // may span the written range).
     inval_log_locked(l, qid_path, /*hard=*/false);
-    if (l->page) {
-        // The same qbucket walk, dropping only pages whose index lies in
-        // [first_idx, last_idx]. Out-of-range pages stay linked AND valid --
-        // the G1b range-scoped write-through discipline (larder.h).
-        u32 qb = page_qbucket(l->page_qnbuckets, qid_path);
-        s32 *pp = &l->page_qhash[qb];
-        while (*pp != -1) {
-            s32 si = *pp;
+    // Out-of-range pages stay linked AND valid -- the G1b range-scoped
+    // write-through discipline (larder.h). A write names few pages and its file
+    // may have the whole table: each by its key, not the file's chain.
+    if (l->page && last_idx - first_idx < LARDER_RANGE_FINDS) {
+        for (u64 left = last_idx - first_idx + 1u, i = first_idx; left; left--, i++) {
+            struct larder_page_ent *e = page_key_slot_locked(l, qid_path, i, NULL);
+            if (e) page_drop_locked(l, e);
+        }
+    } else if (l->page) {
+        s32 next;
+        for (s32 si = l->page_qhash[page_qbucket(l->page_qnbuckets, qid_path)]; si != -1; si = next) {
             struct larder_page_ent *e = &l->page[si];
-            if (e->qid_path == qid_path && e->valid &&
-                e->page_index >= first_idx && e->page_index <= last_idx) {
-                page_hash_unlink_locked(l, si);
-                *pp = e->qnext;
-                e->qnext = -1;
-                if (page_live(l, e)) l->page_invalidations++;
-                e->valid = false;
-            } else {
-                pp = &e->qnext;
-            }
+            next = e->qnext;
+            if (e->qid_path == qid_path && e->page_index >= first_idx && e->page_index <= last_idx)
+                page_drop_locked(l, e);
         }
     }
     spin_unlock(&l->lock);
@@ -1059,7 +1230,7 @@ static bool pages_cover_locked(struct larder *l, u64 qid_path, u32 cvers,
         if (e->valid_len < need) return false;
         e->ref = true;
         if (out)
-            larder_pagecopy(out + i * LARDER_PAGE_SIZE, e->page, need);
+            larder_pagecopy(out + i * LARDER_PAGE_SIZE, page_bytes(e), need);
     }
     return true;
 }
@@ -1121,28 +1292,28 @@ bool larder_pages_snapshot_who(struct larder *l, u64 qid_path, u32 cvers,
 
 void larder_destroy(struct larder *l) {
     if (!l) return;
+    pooled_leave(l);                 // from here no reclaim reaches it
     spin_lock(&l->lock);
     if (l->attr) {
-        kfree(l->attr);
-        if (l->attr_hash) kfree(l->attr_hash);
+        mem_free(l, l->attr, (size_t)l->attr_cap * sizeof(*l->attr));
+        mem_free(l, l->attr_hash, (size_t)l->attr_nbuckets * sizeof(s32));
         l->attr = NULL; l->attr_hash = NULL;
         l->attr_cap = 0; l->attr_nbuckets = 0;
         l->attr_used = 0; l->attr_hand = 0;
     }
     if (l->dentry) {
-        kfree(l->dentry);
-        if (l->dentry_hash) kfree(l->dentry_hash);
+        mem_free(l, l->dentry, (size_t)l->dentry_cap * sizeof(*l->dentry));
+        mem_free(l, l->dentry_hash, (size_t)l->dentry_nbuckets * sizeof(s32));
         l->dentry = NULL; l->dentry_hash = NULL;
         l->dentry_cap = 0; l->dentry_nbuckets = 0;
         l->dentry_used = 0; l->dentry_hand = 0;
     }
     if (l->page) {
-        for (u32 i = 0; i < l->page_cap; i++) {
-            if (l->page[i].page) kfree(l->page[i].page);
-        }
-        kfree(l->page);          // the heap page-entry array itself (lazy-allocated)
-        if (l->page_hash) kfree(l->page_hash);
-        if (l->page_qhash) kfree(l->page_qhash);
+        for (u32 i = 0; i < l->page_used; i++)
+            if (l->page[i].pfn1) mem_free(l, page_bytes(&l->page[i]), LARDER_PAGE_SIZE);
+        mem_free(l, l->page, (size_t)l->page_cap * sizeof(*l->page));
+        mem_free(l, l->page_hash, (size_t)l->page_nbuckets * sizeof(s32));
+        mem_free(l, l->page_qhash, (size_t)l->page_qnbuckets * sizeof(s32));
         l->page = NULL;
         l->page_hash = NULL;
         l->page_qhash = NULL;
@@ -1150,7 +1321,9 @@ void larder_destroy(struct larder *l) {
         l->page_nbuckets = 0;
         l->page_qnbuckets = 0;
         l->page_used = 0;
-        l->page_hand = 0;
+        l->page_free = -1;
+        l->page_hand = -1;
+        page_bufs_set(l, 0);
     }
     spin_unlock(&l->lock);
 }

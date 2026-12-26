@@ -72,6 +72,9 @@ crosses a mount of the session's root opens the name again and goes on in the ne
   the walker, whose path only happens to be the first: it would lend its identity to everybody who shares the mount, or gain
   the maker's (I-22).
 - **Without the console.** Console attachment is something a process has now. A mount does not keep it.
+- **On the maker's account.** A session costs about 70 KiB of kernel memory. What paid for the first one pays for the next,
+  also when the maker has ended: never the walker, who may have nothing left and would lose the mount for everybody, and
+  nobody where the system made the mount.
 - **The server must be the one it was**: the same principal, and a trusted post stays a trusted post. The registry already
   keeps a dead trusted name from being taken by a user's post; a user's own name can be taken by another user, and a mount
   does not follow it there (I-23).

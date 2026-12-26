@@ -45,6 +45,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/handle.h>
+#include <thylacine/memaccount.h>   // who pays for a session
 #include <thylacine/page.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
@@ -1291,13 +1292,14 @@ void devsrv_connect_release(struct SrvConnectAdmission *a) {
 // Make the published connection of a 9P-mode service a session: its root, or NULL with *err the
 // reason (0: a conn that carries a session already) and the conn torn down. Runs the handshake,
 // with no lock held. Drops the admission either way.
-static struct Spoor *srv_session_of(struct SrvConnectAdmission *a, u32 principal, u32 gid, int *err) {
+static struct Spoor *srv_session_of(struct SrvConnectAdmission *a, u32 principal, u32 gid,
+                                    struct MemoryAccount *payer, int *err) {
     // Strict and uncaped: the cape's no-escalation argument rests on the
     // attacher holding the raw transport, which a 9P-mode opener never does
     // (a DMSRVCAPE post is byte-mode only, so none reaches here).
     *err = 0;
     struct Spoor *root = srvconn_attach_dev9p_root_for(a->conn, NULL, 0, principal, gid,
-                                                       /*flags=*/0, err);
+                                                       payer, /*flags=*/0, err);
     // A refused take answers no errno (vote M68): that conn carries another
     // mount's session. Unreachable for the conn this open just minted, which
     // it takes first, but the helper's contract binds every caller.
@@ -1341,15 +1343,17 @@ struct Spoor *devsrv_open_again(const struct SrvAgain *of, u64 walker, int *why)
     if (rc) { devsrv_connect_release(&a); *why = -rc; return NULL; }
     devsrv_connect_wake(&a);
     int err = 0;
-    struct Spoor *root = srv_session_of(&a, of->peer_principal, of->peer_gid, &err);
+    struct Spoor *root = srv_session_of(&a, of->peer_principal, of->peer_gid, of->payer, &err);
     *why = root ? 0 : err ? -err : T_E_IO;
     return root;
 }
 
 void devsrv_again_clear(struct SrvAgain *of) {
     struct SrvRegistry *view = of->view;
+    struct MemoryAccount *payer = of->payer;
     *of = (struct SrvAgain){0};
     if (view) srv_registry_unref(view);
+    if (payer) account_unref(payer);
 }
 
 VISIBLE_IF_KERNEL_TESTS
@@ -1399,7 +1403,8 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
     // above, accepts + responds concurrently. On any failure the conn is torn
     // down so the poster's accept sees a dead conn.
     struct SrvAgain of = {
-        .view = ref->reg, .peer_stripes = id.stripes, .peer_pid = id.pid,
+        .view = ref->reg, .payer = proc_resource_exempt(p) ? NULL : p->account,
+        .peer_stripes = id.stripes, .peer_pid = id.pid,
         .peer_principal = id.access.principal_id, .peer_gid = id.access.primary_gid,
         .server_principal = cn->server_principal, .server_cap_posted = admission.cap_posted,
         .name_len = ref->name_len,
@@ -1407,17 +1412,18 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
     for (u32 i = 0; i < ref->name_len; i++) of.name[i] = ref->name[i];
     int err = 0;
     struct Spoor *root = srv_session_of(&admission, id.access.principal_id,
-                                        id.access.primary_gid, &err);
+                                        id.access.primary_gid, of.payer, &err);
     if (!root) {
         // A handshake a caught note cancelled reports that, or the call reads EIO and
-        // no restart follows (ARCH 8.8.3). Any other failure keeps the generic open
-        // error above.
-        if (err == -T_E_INTR) ref->open_errno = err;
+        // no restart follows (ARCH 8.8.3), and so does a session the opener has no memory
+        // for. Any other failure keeps the generic open error above.
+        if (err == -T_E_INTR || err == -T_E_NOMEM) ref->open_errno = err;
         return NULL;
     }
     // A mount made of this root finds the service again by its name. Without the memory for
     // that it is an ordinary one, which its server's death ends.
     srv_registry_ref(of.view);
+    if (of.payer) account_ref(of.payer);
     if (!p9_attached_remember(root, &of)) devsrv_again_clear(&of);
     return root;
 }

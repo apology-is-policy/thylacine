@@ -1419,7 +1419,7 @@ static enum fault_result file_demand_page_cluster(struct Proc *p,
     // path. order = smallest power-of-two >= ncluster. alloc failure -> degrade.
     unsigned sorder = 0;
     while ((size_t)(1u << sorder) < ncluster) sorder++;
-    struct page *stage = alloc_pages(sorder, KP_ZERO);
+    struct page *stage = alloc_pages(sorder, KP_ZERO | KP_NOWAIT);
     if (!stage)
         return file_demand_page_single(p, fi, freq);
     u8 *sbuf = (u8 *)pa_to_kva(page_to_pa(stage));

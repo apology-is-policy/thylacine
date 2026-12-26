@@ -744,7 +744,8 @@ create gid are [[sub-kernel-loom]]'s.
 
 State per priv under `wb_lock`: one contiguous append run
 `[wb_off, wb_off+wb_len)` in `wb_buf` (cap ≤ `DEV9P_WB_CAP` 256 KiB, grown
-by doubling with the global-budget delta charged), the append anchor
+by doubling with the global-budget delta charged; asked for with `KP_NOWAIT`,
+under the spinlock, and a refusal writes through), the append anchor
 `wb_base` (valid iff `wb_known`; born 0 at create/OTRUNC; advanced by
 completed flushes and through-writes), `wb_flushers` (freezes the run),
 `wb_err` (the latched NFS-model errno).

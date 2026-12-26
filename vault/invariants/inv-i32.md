@@ -241,6 +241,15 @@ or for a Loom SQPOLL poller the Proc it works for -- and returned exactly once
 bound, not the reserve's, and an exempt Proc's threads are counted, never
 refused. The budget confines one Proc; the pool bounds them all.
 
+**A user's 9P sessions are pool memory too.** Anybody can serve himself a session over two
+pipes, in any number, so what a session costs is charged to the pool: its buffers to the Proc
+that attaches ([[sub-kernel-ninep-attach]]), its cache page by page to whoever fills it
+([[sub-kernel-larder]]). Only a session with the system at both ends, and no
+foreign server declared behind it, is the reserve's. Neither
+is on the attacher's own budget, so a Proc whose budget was narrowed can hold more than it
+says; the pool takes the cached pages back before it refuses anybody, so what stays is the
+buffers and the tables. A confined Proc attaches nothing at all.
+
 ## Validation
 
 Prose + the focused audits; [[gate-smp]] for the counter races; since B-1a'

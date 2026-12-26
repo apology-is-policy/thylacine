@@ -367,8 +367,21 @@ fixed capacity (no unbounded growth).
   staleness window (the close-to-open revalidation); pinned in the spec.
 - **I-32 (per-Proc/session resource floor).** The Larder is LRU-capped: a
   bounded attr+dentry entry count (the measured working set is ~313 dirs + ~1191
-  files) + a bounded page pool (~72 MB working set → a fixed page budget). No
-  unbounded kernel-memory growth from a hostile workload.
+  files) + a bounded page pool (~72 MB working set → a fixed page budget). That
+  bounds a session, and not a program: anybody can serve himself a session over
+  two pipes, the server's word makes a file cacheable, and there is no limit on
+  how many sessions there are. So only a session with the system at both ends, and no
+  foreign server declared behind it, caches in the kernel's reserve, which was sized for
+  it (`mm/phys.h`). A user's home is not
+  one: login attaches it, and a proxy that runs as the user serves it. Every other one
+  takes its tables and pages from the user pool (`larder_use_pool`, stamped at both
+  attaches), on the account of whoever fills them, and does not cache what the pool
+  refuses. A fill does not ask the pool to reclaim, for it holds the cache's spinlock.
+  The pool does take these pages back before it refuses anybody else (`larder_reclaim`,
+  after the idle images), from the session that holds the most first: the empty slots'
+  and then the least recently read. The tables
+  stay until the session ends. The session's own buffers, about 70 KiB, are charged to
+  the pool as well, to the Proc that attaches (`p9_session_charge`).
 - **I-10 / I-11 (tag uniqueness / fid identity).** Untouched — the Larder sits
   *above* the fid/tag layer (it serves before, or populates after, an RPC; it
   never mutates the wire protocol).

@@ -154,11 +154,14 @@ struct SrvConnectAdmission {
     bool cap_posted;             // the post is a user's (CAP_POST_SERVICE), not a trusted one's
     bool last_place;             // publishing may take the queue's last place
 };
+struct MemoryAccount;
 // What a mount of a 9P service keeps, to open its name again once the server is gone
 // (docs/NET-SUPERVISION-DESIGN.md): the registry and the name, for whom the session was
-// made, and who served it. All by value but the registry, whose reference it owns.
+// made, who paid for it, and who served it. By value but the registry and the account, whose
+// references it owns.
 struct SrvAgain {
     struct SrvRegistry *view;
+    struct MemoryAccount *payer;     // NULL for the system's mount, which nobody pays for
     u64  peer_stripes;
     int  peer_pid;
     u32  peer_principal;

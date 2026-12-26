@@ -109,11 +109,11 @@ _Static_assert(sizeof(struct page) == 48,
 
 // Allocation flags (caller-passed to alloc_pages / kpage_alloc).
 //
-// Per ARCHITECTURE.md §6.3. v1.0 supports KP_ZERO meaningfully; the
-// other flags are accepted but no-op until later phases:
+// Per ARCHITECTURE.md §6.3. KP_NOWAIT: the caller can do without, so a
+// refusal comes at once, with blocks still parked in the CPUs' magazines.
+// The other two are accepted but no-op until later phases:
 //   - KP_DMA wants a < 4 GiB PA; v1.0 has a single zone (already low
 //     PA) so the flag is satisfied unconditionally.
-//   - KP_NOWAIT is implicit at v1.0 (no scheduler).
 //   - KP_COMPLETE (don't return until magazine refill) is unused.
 #define KP_ZERO       (1u << 0)
 #define KP_DMA        (1u << 1)

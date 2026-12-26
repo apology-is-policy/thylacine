@@ -351,7 +351,8 @@ looked up.
   multishot) }`. `result >= 0` = byte count / packed qid / 0; `result < 0` =
   `-errno` (the `Rlerror` passthrough, mapped by the client's existing errno
   convention). `-EAGAIN` raised by the kernel itself means the op never left
-  it: its session's tag pool or send ring was full. The session is intact and
+  it: its session's tag pool, with every reply that had come read, or its send ring
+  was full. The session is intact and
   the SQE may be resubmitted (NET-DESIGN 12.2, "a shortage is not an answer").
   It also stands for a server's ENOSPC while a close handed to a closer before
   the op was not yet sent, since that close may give the room back
@@ -684,10 +685,10 @@ if `min_complete > 0`, sleeps on the CQ wait-list (death-interruptible, #811)
 until the target is met or nothing more can complete. It wakes the kthread again before each
 such sleep if work is held: the kthread parks over held work while the CQ is full, and the
 program may have reaped between the first wake and the look. What can still complete is an op in
-flight, a held re-arm or a held chain op. An SQE the kthread has not taken yet is not counted, so
-an `ENTER` right after publishing one can return at once with nothing, and the program asks again.
-`poll(2)` on the ring only waits: a program that reaped while `NEED_WAKEUP` is set enters before it
-polls.
+flight, a held re-arm, a held chain op, or an SQE the kthread has not taken yet. A slot of the SQ
+that names no entry is dropped without a completion, and the drop wakes the waiters, who counted it.
+`poll(2)` on the ring, with any timeout, gives the same wake when it finds nothing to read, so a program that
+reaped need not enter first. For an SQE it published, it goes by `NEED_WAKEUP` as ever.
 
 `LOOM_RING_SQ_NEED_WAKEUP` is the kthread's: it sets the flag before it parks and clears it
 when it is awake. Until 2026-12-23 `ENTER` cleared it, and an `ENTER` with nothing new

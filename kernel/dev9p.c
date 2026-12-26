@@ -884,7 +884,7 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
                 spin_unlock(&p->wb_lock);
                 return 0;
             }
-            u8 *nb = kmalloc(ncap, 0);
+            u8 *nb = kmalloc(ncap, KP_NOWAIT);
             if (!nb) {
                 wb_budget_uncharge((u64)(ncap - p->wb_cap));
                 spin_unlock(&p->wb_lock);
@@ -2419,12 +2419,12 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
     if (!co_budget_charge(charge)) { return co_abandon(src_priv, cofid); }
     u8 *buf = NULL;
     if (size > 0) {
-        buf = kmalloc((size_t)size, 0);
+        buf = kmalloc((size_t)size, KP_NOWAIT);     // else an ordinary open
         if (!buf) return co_mint_fail(src_priv, cofid, NULL, NULL, charge);
     }
     u8 *conames = NULL;
     if (conames_len > 0) {
-        conames = kmalloc(conames_len, 0);
+        conames = kmalloc(conames_len, KP_NOWAIT);
         if (!conames) return co_mint_fail(src_priv, cofid, buf, NULL, charge);
         u8 *w = conames;
         for (int i = 0; i < nname; i++) {

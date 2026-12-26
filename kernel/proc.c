@@ -1342,14 +1342,17 @@ void proc_call_uncharge(struct Proc *p, u32 pages) {
         extinction("proc_call_uncharge: more pages given back than the calls held");
 }
 
-void *proc_call_alloc(struct Proc *p, size_t n) {
+static void *call_block(struct Proc *p, size_t n, unsigned flags) {
     u32 pages = kmalloc_user_pages(n);
     // Counted before it is taken, so peers cannot each find room for the last block.
     if (pages == 0 || !proc_call_charge(p, pages)) return NULL;
-    void *block = kmalloc_user(n, proc_resource_exempt(p));
+    void *block = kmalloc_user(n, flags, proc_resource_exempt(p));
     if (!block) proc_call_uncharge(p, pages);
     return block;
 }
+
+void *proc_call_alloc(struct Proc *p, size_t n) { return call_block(p, n, 0); }
+void *proc_call_try(struct Proc *p, size_t n)   { return call_block(p, n, KP_NOWAIT); }
 
 void proc_call_free(struct Proc *p, void *block, size_t n) {
     if (!block) return;

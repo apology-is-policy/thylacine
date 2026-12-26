@@ -3,10 +3,10 @@ id: lock-9p-client-c-lock
 type: lock
 title: "c->lock (per-p9_client spinlock)"
 kind: spin
-guards: "The whole shared-client state: the session's tag table (each active tag's registered rpc, its chunks and counters, grown under this lock) + its fid table, out_buf staging, the reader election (reader_active, be_reader hand-off), the send-flow state (send_progress, send_waiters + list registration), done_reply_buf, and the c->dead latch."
+guards: "The whole shared-client state: the session's tag table (each active tag's registered rpc, its chunks and counters, grown under this lock) + its fid table, out_buf staging, the reader election (reader_active, be_reader hand-off), the send-flow state (send_progress, send_waiters + list registration), and the c->dead latch."
 orders-before: [lock-larder-l-lock]
 created: 2026-07-31
-updated: 2026-11-02
+updated: 2026-12-24
 ---
 ## Discipline
 
@@ -34,7 +34,14 @@ updated: 2026-11-02
   `s2c.lock` nested in `srvconn_poll`'s order, and wakes outside the channel
   locks. Neither pipe.c nor srvconn.c calls into the client, so no lock ranks
   above `c->lock`.
-- `kmalloc`/`kfree` under it are legal (non-blocking slub/alloc_pages path —
-  the `rpc.reply_buf` precedent; the spill buffer relies on this).
+- **The pool's reclaim runs under it** (2026-12-24): a user session's table that grows asks
+  the user pool, which may strip idle images (`g_image_lock` -> `v->lock` -> buddy) and take
+  cached pages (`g_pooled_lock` -> `l->lock` -> buddy), its own session's too. Nothing that
+  holds one of those calls into a client, so all of them rank below `c->lock`. A submit under
+  `g_dev9p_poll_lock`, which ranks above, does not reclaim ([[lock-dev9p-poll-glock]]).
+- `kmalloc`/`kfree` under it are legal (non-blocking slub/alloc_pages path);
+  the spill buffer relies on this.
+- The reader writes a waiting op's memory under it (`rpc->out`, `rpc->into`), and
+  a submitter drops its registration under it before it returns.
 - Acquisition contexts: every public op, the demux, the completion seam
   (`on_complete` runs under it — no sleep, no re-entry), destroy.

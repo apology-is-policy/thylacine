@@ -25,6 +25,8 @@
 #include <thylacine/errno.h>
 #include <thylacine/fid_payer.h>
 #include <thylacine/handle.h>
+#include <thylacine/image.h>      // image_cache_evict_idle_for_test
+#include <thylacine/larder.h>
 #include <thylacine/loom.h>
 #include <thylacine/loom_service_wire.h>   // ARCH 21.12: the async walk's slot shortage
 #include <thylacine/page.h>       // pa_to_kva / page_to_pa (the buffer direct map)
@@ -39,6 +41,7 @@
 #include <thylacine/thread.h>     // flush(5) legs: current_thread()->note_interruptible
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>  // flush(5) legs: a Linux sigtab row catches child_exit
+#include "../../mm/phys.h"       // phys_free_pages: what a waiting call holds
 #include "../../mm/slub.h"       // flush(5) legs: kzalloc a sigtab proc_free frees
 
 // The pool as it was before ARCH 21.11. A test that needs a full pool sets it
@@ -822,6 +825,109 @@ void test_9p_client_readlink(void) {
     p9_loopback_destroy(&g_loopback);
 }
 
+// While the server has a request, the call that waits for it holds no memory for
+// the answer, however long an answer the session may carry: a program chooses how
+// many calls wait. Nor does a finished call leave any behind.
+static u64 g_metered_free;
+static int metered_responder(void *ctx, const u8 *req, size_t req_len,
+                             u8 *resp, size_t resp_cap) {
+    g_metered_free = phys_free_pages();
+    return canonical_responder(ctx, req, req_len, resp, resp_cap);
+}
+
+void test_9p_client_waiting_call_holds_no_memory(void) {
+    enum { FRAME = 128 * 1024, FRAME_PAGES = FRAME / 4096 };
+    u8 *frame = test_scratch(FRAME);
+    if (!frame) return;
+    TEST_EXPECT_EQ(p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+                                    metered_responder, NULL), 0, "loopback");
+    TEST_EXPECT_EQ(p9_client_init(fx_client(), 0, FRAME, p9_loopback_ops_for(&g_loopback),
+                                  frame, FRAME), 0, "a session of long frames");
+    const u8 uname[] = {'r','o','o','t'};
+    const u8 aname[] = {'/'};
+    u64 before = phys_free_pages();
+    TEST_EXPECT_EQ(p9_client_handshake(fx_client(), uname, sizeof(uname),
+                                       aname, sizeof(aname), 0), 0, "handshake");
+    TEST_ASSERT(phys_free_pages() + FRAME_PAGES / 2 > before, "the handshake leaves none behind");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(p9_client_walk_one(fx_client(), 0, &fid, (const u8 *)"f", 1, NULL), 0, "walk");
+    TEST_ASSERT(g_metered_free + FRAME_PAGES / 2 > before, "a walk holds no frame while it waits");
+    TEST_ASSERT(phys_free_pages() + FRAME_PAGES / 2 > before, "and leaves none");
+    before = phys_free_pages();
+    u8 data[8];
+    u32 n = 0;
+    TEST_EXPECT_EQ(p9_client_read(fx_client(), fid, 0, sizeof(data), data, &n), 0, "read");
+    TEST_EXPECT_EQ((u64)n, (u64)5, "hello");
+    TEST_ASSERT(g_metered_free + FRAME_PAGES / 2 > before, "a read holds no frame while it waits");
+    TEST_ASSERT(phys_free_pages() + FRAME_PAGES / 2 > before, "and leaves none");
+
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+}
+
+// A server that answers a read or a readdir with more than was asked for. The
+// bytes go straight to the caller's memory, so what does not fit there is dropped
+// before the count is refused.
+static u32 g_long_reply_by;
+static int long_reply_responder(void *ctx, const u8 *req, size_t req_len,
+                                u8 *resp, size_t resp_cap) {
+    u32 size; u8 type; u16 tag;
+    if (p9_peek_header(req, req_len, &size, &type, &tag) < 0 ||
+        (type != P9_TREAD && type != P9_TREADDIR))
+        return canonical_responder(ctx, req, req_len, resp, resp_cap);
+    u32 n = (u32)req[P9_HDR_LEN + 12] + g_long_reply_by;   // the legs ask for under 256
+    u32 total = P9_HDR_LEN + 4 + n;
+    if (n > 255 || resp_cap < total) return -1;
+    for (u32 i = 0; i < total; i++) resp[i] = 0;
+    resp[0]  = (u8)total;
+    resp[4]  = (u8)(type + 1);
+    resp[5]  = (u8)tag;
+    resp[6]  = (u8)(tag >> 8);
+    resp[7]  = (u8)n;
+    for (u32 i = 0; i < n; i++) resp[P9_HDR_LEN + 4 + i] = 'Z';
+    return (int)total;
+}
+
+void test_9p_client_reply_stays_in_what_was_asked(void) {
+    TEST_EXPECT_EQ(p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+                                    long_reply_responder, NULL), 0, "loopback");
+    TEST_EXPECT_EQ(p9_client_init(fx_client(), 0, 8192, p9_loopback_ops_for(&g_loopback),
+                                  g_recv_buf, sizeof(g_recv_buf)), 0, "client");
+    const u8 uname[] = {'r','o','o','t'};
+    const u8 aname[] = {'/'};
+    TEST_EXPECT_EQ(p9_client_handshake(fx_client(), uname, sizeof(uname),
+                                       aname, sizeof(aname), 0), 0, "handshake");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(p9_client_walk_one(fx_client(), 0, &fid, (const u8 *)"f", 1, NULL), 0, "walk");
+
+    for (u32 leg = 0; leg < 4; leg++) {
+        bool dir = (leg & 1u) != 0, too_long = (leg & 2u) != 0;
+        struct { u8 asked[8]; u8 after[24]; } b;
+        for (u32 i = 0; i < sizeof(b); i++) ((u8 *)&b)[i] = 0xA5;
+        g_long_reply_by = too_long ? sizeof(b.after) : 0;
+        u32 n = 0;
+        int rc = dir ? p9_client_readdir(fx_client(), fid, 0, sizeof(b.asked), b.asked, &n)
+                     : p9_client_read(fx_client(), fid, 0, sizeof(b.asked), b.asked, &n);
+        bool filled = true, intact = true;
+        for (u32 i = 0; i < sizeof(b.asked); i++) filled = filled && b.asked[i] == 'Z';
+        for (u32 i = 0; i < sizeof(b.after); i++) intact = intact && b.after[i] == 0xA5;
+        TEST_EXPECT_EQ((s64)rc, too_long ? (s64)-P9_E_IO : (s64)0, "a reply past the count is refused");
+        TEST_EXPECT_EQ((u64)n, too_long ? (u64)0 : (u64)sizeof(b.asked), "its count reaches no caller");
+        TEST_ASSERT(too_long || filled, "control: what was asked for arrives");
+        TEST_ASSERT(intact, "and nothing past it is written");
+    }
+
+    // A link's target longer than the room for it: what fits, and its true length.
+    u8 target[4] = { 0xA5, 0xA5, 0xA5, 0xA5 };
+    u16 target_len = 2;
+    TEST_EXPECT_EQ(p9_client_readlink(fx_client(), fid, target, &target_len), -P9_E_INVAL, "too short");
+    TEST_EXPECT_EQ((u64)target_len, (u64)4, "the target's length");
+    TEST_ASSERT(target[0] == '/' && target[1] == 't' && target[2] == 0xA5, "what fits of it");
+
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+}
+
 // Rlerror responder returns ecode=2 (ENOENT) for every op except
 // version/attach. The client must surface -2.
 void test_9p_client_rlerror_propagates_to_negative_errno(void) {
@@ -1090,7 +1196,9 @@ static int test_build_getattr(struct p9_session *s, u8 *out, size_t cap, void *c
 #include "private_client_fixture.h"
 
 void test_9p_client_async_op_posts_cqe(void) {
-    const char *private_error = private_client_fixture_run();
+    struct pc_fixture *storage = test_scratch(sizeof *storage);
+    if (!storage) return;
+    const char *private_error = private_client_fixture_run(storage);
     TEST_ASSERT(private_error == NULL, private_error);
     struct Loom *l = loom_create(8, 16, false);
     TEST_ASSERT(l != NULL, "loom_create(8,16)");
@@ -1315,13 +1423,13 @@ void test_9p_client_async_handoff_skips_async(void) {
     // the target.
     struct p9_rpc async_rpc = { 0 };
     async_rpc.tag = ta; async_rpc.done = false; async_rpc.dead = false;
-    async_rpc.be_reader = false; async_rpc.reply_len = 0; async_rpc.reply_buf = NULL;
+    async_rpc.be_reader = false;
     async_rpc.on_complete = test_handoff_async_recorder;   // async -> must be skipped
     rendez_init(&async_rpc.rendez);
 
     struct p9_rpc sync_rpc = { 0 };
     sync_rpc.tag = ts; sync_rpc.done = false; sync_rpc.dead = false;
-    sync_rpc.be_reader = false; sync_rpc.reply_len = 0; sync_rpc.reply_buf = NULL;
+    sync_rpc.be_reader = false;
     sync_rpc.on_complete = NULL;                      // sync -> the handoff target
     rendez_init(&sync_rpc.rendez);
 
@@ -5976,7 +6084,9 @@ void test_9p_client_async_send_eagain_keeps_session_alive(void) {
 // full pool's used to be -EIO, which a poll reported as a socket error), and
 // once a reply frees a tag the same op goes out. The share is TP_POOL; the mq
 // transport stages every unread reply, so TP_POOL unpumped async ops genuinely
-// hold it, while the op share keeps room for the ops a thread waits on.
+// hold it, while the op share keeps room for the ops a thread waits on. The submit
+// itself reads what is there first (refused_submit_reads_first), unless another
+// thread is reading.
 static struct test_async_op g_pool_ops[TP_POOL];
 static u32                  g_pool_fids[TP_POOL + 1];
 
@@ -6017,7 +6127,7 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
                                               test_build_clunk, &g_pool_fids[i]),
                        0, "an async clunk goes out; its reply stays unpumped");
     }
-    TEST_ASSERT(!p9_session_async_room(&fx_client()->session), "the async share is full");
+    TEST_ASSERT(!p9_session_async_room(&fx_client()->session, P9_GROW_RECLAIM), "the async share is full");
     TEST_ASSERT(p9_session_has_free_tag(&fx_client()->session), "the op share is not");
 
     u64 sends = g_mq.sends;
@@ -6025,8 +6135,10 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
     g_async_op.last_result     = 0x7fffffff;
     g_async_op.completed       = false;
     g_async_op.rpc.on_complete = test_async_record;
+    fx_client()->reader_active = true;    // the replies are another reader's
     rc = p9_client_submit_async(fx_client(), &g_async_op.rpc, test_build_clunk,
                                 &g_pool_fids[N]);
+    fx_client()->reader_active = false;
     TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-P9_E_AGAIN,
                    "a submit that finds the async share full returns -P9_E_AGAIN");
     TEST_ASSERT(g_async_op.completed, "the op completed");
@@ -6036,7 +6148,7 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
     TEST_ASSERT(!fx_client()->dead, "the session stays LIVE");
 
     TEST_EXPECT_EQ(p9_client_reader_pump_ready(fx_client()), 1, "one staged reply is demuxed");
-    TEST_ASSERT(p9_session_async_room(&fx_client()->session), "its share is free again");
+    TEST_ASSERT(p9_session_async_room(&fx_client()->session, P9_GROW_RECLAIM), "its share is free again");
     g_async_op.last_result = 0x7fffffff;
     g_async_op.completed   = false;
     rc = p9_client_submit_async(fx_client(), &g_async_op.rpc, test_build_clunk,
@@ -6290,6 +6402,58 @@ void test_9p_client_clunk_dying_keeps_fid_bound(void) {
     TEST_ASSERT(!p9_session_fid_bound(&fx_client()->session, fids[0]) &&
                 !p9_session_fid_bound(&fx_client()->session, fids[1]), "both clunked");
     TEST_EXPECT_EQ((u64)rec_count(P9_TCLUNK), (u64)2, "the server saw both Tclunks");
+    dy_client_close();
+}
+
+// One thread's reply read by another: it is in the waiter's memory before the
+// reader's own reply, or any later one, lands on the frame it came in.
+void test_9p_client_reader_delivers_anothers_bytes(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(dy_bind(&fid), 1u, "a fid");
+    dy_hold_reader(true);
+    TEST_ASSERT(dy_start(DY_READ, fid, /*dying=*/false), "a reading thread");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_dy) &&
+                     p9_session_inflight(&fx_client()->session) == 1);
+    TEST_EXPECT_EQ((u64)rec_count(P9_TREAD), (u64)1, "its Tread is answered, and nobody reads");
+    dy_hold_reader(false);
+
+    u8 target[8] = { 0 };
+    u16 target_len = sizeof(target);
+    int rc = p9_client_readlink(fx_client(), fid, target, &target_len);
+    TEST_YIELD_UNTIL(test_dying_done(&g_dy));
+    test_dying_reap(&g_dy);
+    TEST_EXPECT_EQ(rc, 0, "the reader's own call");
+    TEST_ASSERT(target_len == 4 && target[0] == '/' && target[3] == 'p', "with its own bytes");
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, (u64)5, "the other's read ends with its count");
+    TEST_ASSERT(g_dyop.data[0] == 'h' && g_dyop.data[1] == 'e' && g_dyop.data[4] == 'o' &&
+                g_dyop.data[5] == 0, "and its bytes, not the later frame's");
+    dy_client_close();
+}
+
+// A reader that was killed has returned, and what it read into is somebody else's by
+// now: the answer that comes late does not go there.
+void test_9p_client_late_reply_finds_no_memory(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(dy_bind(&fid), 1u, "a fid");
+    dy_hold_reader(true);
+    TEST_ASSERT(dy_start(DY_READ, fid, /*dying=*/false), "a reading thread");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && rec_count(P9_TREAD) == 1);
+    test_dying_kill(&g_dy);
+    TEST_YIELD_UNTIL(test_dying_done(&g_dy));
+    test_dying_reap(&g_dy);
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, (u64)(s64)-P9_E_IO, "its read failed");
+    for (u32 i = 0; i < sizeof(g_dyop.data); i++) g_dyop.data[i] = 0xA5;
+    dy_hold_reader(false);
+    int  late = p9_client_reader_pump_ready(fx_client()), flushed = p9_client_reader_pump_ready(fx_client());
+    bool alone = true;
+    for (u32 i = 0; i < sizeof(g_dyop.data); i++) alone = alone && g_dyop.data[i] == 0xA5;
+    TEST_EXPECT_EQ(late, 1, "the late Rread");
+    TEST_ASSERT(alone, "writes nothing where its reader had asked for it");
+    TEST_EXPECT_EQ(flushed, 1, "the Rflush");
+    TEST_EXPECT_EQ((u64)p9_session_inflight(&fx_client()->session), (u64)0, "and the tags are free");
+    TEST_ASSERT(!fx_client()->dead, "the session stays live");
     dy_client_close();
 }
 
@@ -7285,8 +7449,8 @@ void test_9p_client_note_flush_reader_honours_walk(void) {
 // Fill the tag pool with `n` never-sent fsyncs on the root fid, the way a busy
 // shared session holds its tags; dy_unfill_pool takes them back. The table is
 // capped at TP_POOL tags first, so once it is full neither an op nor a Tflush
-// finds a tag: the state a failed chunk allocation leaves (ARCH 21.11 part 1),
-// the only one in which a Tflush still waits for a tag.
+// finds a tag: a reserved table's state (ARCH 21.11 part 2), the only one in which
+// a Tflush still waits for a tag.
 static u32 dy_fill_tags(u32 n, u16 *tags);
 
 static u32 dy_fill_pool(u32 n, u16 *tags) {
@@ -9007,15 +9171,15 @@ void test_9p_client_tag_table_grows(void) {
     TEST_EXPECT_EQ((u64)clunked, (u64)N, "the burst's clunks all sent");
     TEST_EXPECT_EQ(drained, 0ull, "none of them waited on a drained reply");
     TEST_EXPECT_EQ(held, (u64)N, "every clunk holds its own tag");
-    TEST_EXPECT_EQ((u64)chunks, 2ull, "the table grew one chunk past the first 64");
+    TEST_EXPECT_EQ((u64)chunks, 3ull, "the table grew twice: ops hold at most half of it");
     TEST_EXPECT_EQ((u64)(s64)wrc, 0ull, "a sync walk then completes");
     TEST_EXPECT_EQ(end, 0ull, "and its reader drained the burst's replies");
     TEST_ASSERT(live, "the session lives");
 }
 
 // ARCH 21.11 part 2 at the #845 abandon: a walk holding the last op tag of a
-// full share dies. Its Tflush still finds a tag -- the table grows a chunk for
-// it -- and goes out, so the walk is abandoned the flushed way, its tag freed by
+// full share dies. Its Tflush still finds a tag -- ops hold at most half of the
+// table -- and goes out, so the walk is abandoned the flushed way, its tag freed by
 // the Rflush, never the flush-less way whose tag waits on a reply the server may
 // never send. The late Rwalk is honoured (flush(5)); the fid it binds is kept.
 void test_9p_client_abandon_flush_fits_full_share(void) {
@@ -9054,13 +9218,391 @@ void test_9p_client_abandon_flush_fits_full_share(void) {
     TEST_ASSERT(full, "with the walk's tag the op share is full");
     TEST_EXPECT_EQ((u64)flushes, 1ull, "the dying walk's Tflush went out");
     TEST_EXPECT_EQ((u64)abandoned, 0ull, "no flush-less abandon");
-    TEST_EXPECT_EQ((u64)chunks, 2ull, "on a chunk the table grew for it");
+    TEST_EXPECT_EQ((u64)chunks, 2ull, "in the half of the table that ops leave");
     TEST_EXPECT_EQ(late, 1, "the late Rwalk is read");
     TEST_EXPECT_EQ(rflush, 1, "then the Rflush");
     TEST_EXPECT_EQ(end, 0ull, "which freed the walk's tag and its own");
     TEST_ASSERT(kept, "the honoured late Rwalk bound the walk's fid");
     TEST_EXPECT_EQ(clunk, 0, "and it clunks");
     TEST_ASSERT(!dead, "the session stays live");
+}
+
+// A user's session whose table may not grow, for the pool is full. One thread asks for a
+// tag with ops at half of the table, or for a fid with every slot taken and a clunk owed:
+// it waits, and goes on when there is memory again, though nothing on the session tells it
+// so. The TCB's walk is not refused memory and does not wait; its clunk is as anybody's.
+// `ask` is an op sent as a poll's snapshot is, which is refused where a walk would wait.
+struct mw_leg { u32 principal; bool reader_held, clunk, fids, kill, stop, ask; };
+static struct { struct mw_leg leg; u32 fid; int rc; bool there, go; } g_mw;
+static void mw_run(void *arg) {
+    (void)arg;
+    current_thread()->proc->principal_id = g_mw.leg.principal;
+    __atomic_store_n(&g_mw.there, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_mw.go, __ATOMIC_ACQUIRE)) sched();
+    if (g_mw.leg.ask) {
+        static u32 root;
+        struct test_async_op *op = &g_pool_ops[0];
+        op->loom            = NULL;
+        op->rpc.on_complete = test_async_record;
+        op->rpc.no_wait     = false;
+        op->rpc.awaited     = true;
+        g_mw.rc = p9_client_submit_async(fx_client(), &op->rpc, test_build_getattr, &root);
+        op->rpc.awaited     = false;
+        return;
+    }
+    g_mw.rc = g_mw.leg.clunk ? p9_client_clunk_async(fx_client(), g_mw.fid)
+                             : p9_client_walk_one(fx_client(), 0, &g_mw.fid, (const u8 *)"w", 1, NULL);
+}
+// Whoever waits as the reader looks for a reply each time before it sleeps.
+static bool (*g_mw_recv_ready)(void *ctx, struct poll_waiter *pw);
+static u32 g_mw_looks;
+static bool mw_recv_ready(void *ctx, struct poll_waiter *pw) {
+    __atomic_fetch_add(&g_mw_looks, 1u, __ATOMIC_ACQ_REL);
+    return g_mw_recv_ready(ctx, pw);
+}
+struct mw_seen { bool ran, waited, killed, dead, stopped; u32 held, full_sent, sent, chunks, looks; int rc; };
+static struct mw_seen mw_wait(struct mw_leg leg) {
+    struct mw_seen r = { .rc = -1 };
+    const u8 type = leg.ask ? P9_TGETATTR : leg.clunk ? P9_TCLUNK : P9_TWALK;
+    u16 tags[TP_POOL];
+    u32 owed = P9_NOFID;
+    if (dy_client_open() != 0) return r;
+    p9_session_use_pool(&fx_client()->session, NULL, 0);
+    g_mw_recv_ready = fx_client()->transport.ops.recv_ready;
+    fx_client()->transport.ops.recv_ready = mw_recv_ready;
+    g_mw.leg = leg;
+    g_mw.fid = P9_NOFID;
+    if (leg.clunk && dy_bind(&g_mw.fid) != 1u) { dy_client_close(); return r; }
+    if (leg.fids) {
+        // The server keeps a Tclunk: its slot is reserved, and a reply is owed for it.
+        g_rec_hold = P9_TCLUNK;
+        if (dy_bind(&owed) != 1u || p9_client_clunk_async(fx_client(), owed) != 0) {
+            dy_client_close();
+            return r;
+        }
+    }
+    const u32 before = rec_count(type);
+    g_mw.rc  = 0x7fffffff;
+    g_mw.there = g_mw.go = false;
+    r.ran = test_dying_start(&g_dy, mw_run, NULL, /*dead_now=*/false);
+    TEST_YIELD_UNTIL_SOFT(!r.ran || __atomic_load_n(&g_mw.there, __ATOMIC_ACQUIRE));
+    (void)image_cache_evict_idle_for_test();
+    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    if (leg.fids) {
+        spin_lock(&fx_client()->lock);
+        r.held = (u32)p9_session_fill_fids_for_test(&fx_client()->session, P9_FID_CHUNK);
+        spin_unlock(&fx_client()->lock);
+    } else {
+        r.held = dy_fill_tags(TP_POOL, tags);
+    }
+    dy_hold_reader(leg.reader_held);
+    __atomic_store_n(&g_mw.go, true, __ATOMIC_RELEASE);
+    TEST_YIELD_UNTIL_SOFT(!r.ran || test_dying_parked(&g_dy) || test_dying_done(&g_dy));
+    r.waited    = r.ran && test_dying_parked(&g_dy) && !test_dying_done(&g_dy);
+    r.full_sent = rec_count(type) - before;
+    if (leg.kill && r.ran) {
+        u32 looks = __atomic_load_n(&g_mw_looks, __ATOMIC_ACQUIRE);
+        test_dying_kill(&g_dy);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_dy));
+        r.looks  = __atomic_load_n(&g_mw_looks, __ATOMIC_ACQUIRE) - looks;
+        r.chunks = fx_client()->session.n_chunks;
+    }
+    if (leg.stop && r.waited) {
+        dy_stop(&g_dy, /*job=*/false);
+        TEST_YIELD_UNTIL_SOFT(dy_stop_parked(&g_dy));
+        r.stopped = dy_stop_parked(&g_dy) && fx_client()->reader_active == leg.reader_held;
+    }
+    capacity_pool_unpark_for_test(park);
+    if (leg.stop && r.waited) dy_resume(&g_dy, /*job=*/false);
+    if (!leg.kill) TEST_YIELD_UNTIL_SOFT(!r.ran || test_dying_done(&g_dy) || rec_count(type) - before == 1u);
+    r.sent = rec_count(type) - before;
+    if (leg.reader_held) {
+        dy_hold_reader(false);
+        p9_client_handoff_reader(fx_client());
+    }
+    if (r.ran) dy_finish(&r.killed);
+    r.rc   = g_mw.rc;
+    while ((leg.clunk || leg.ask) && p9_client_reader_pump_ready(fx_client()) == P9_PUMP_PROGRESS) { }
+    r.dead = fx_client()->dead;
+    if (!leg.kill) r.chunks = fx_client()->session.n_chunks;
+    if (!leg.fids) dy_unfill_pool(r.held, tags);
+    dy_client_close();
+    return r;
+}
+void test_9p_client_tag_wait_asks_for_memory(void) {
+    struct mw_seen user  = mw_wait((struct mw_leg){ .principal = 0x1234u, .reader_held = true }),
+                   alone = mw_wait((struct mw_leg){ .principal = 0x1234u }),
+                   tcb   = mw_wait((struct mw_leg){ .principal = PRINCIPAL_SYSTEM, .reader_held = true }),
+                   clunk = mw_wait((struct mw_leg){ .principal = PRINCIPAL_SYSTEM, .reader_held = true,
+                                                    .clunk = true });
+    TEST_ASSERT(user.ran && alone.ran && tcb.ran && clunk.ran, "each walk has its thread");
+    TEST_EXPECT_EQ(user.held, TP_POOL / 2u, "with no memory ops hold half of the tags");
+    TEST_ASSERT(user.waited && user.full_sent == 0u, "a user's walk waits behind the reader");
+    TEST_ASSERT(alone.waited && alone.full_sent == 0u, "and as the reader");
+    TEST_ASSERT(user.sent == 1u && !user.killed && user.rc == 0, "memory comes, and it goes on");
+    TEST_ASSERT(alone.sent == 1u && !alone.killed && alone.rc == 0, "and so does the reader");
+    TEST_ASSERT(!user.dead && !alone.dead, "the session stays live");
+    TEST_EXPECT_EQ(user.chunks, 2u, "on a chunk the table grew");
+    TEST_EXPECT_EQ(tcb.held, TP_POOL / 2u, "control: the same half");
+    TEST_ASSERT(tcb.full_sent == 1u && tcb.rc == 0, "the TCB's walk takes the reserve and goes out");
+    TEST_ASSERT(clunk.waited && clunk.full_sent == 0u, "its clunk waits as anybody's does");
+    TEST_ASSERT(clunk.sent == 1u && !clunk.killed && clunk.rc == 0, "and goes out with memory");
+}
+
+// A poll's snapshot is refused where a walk of its thread waits, and has the reserve where
+// such a walk has it.
+void test_9p_client_snapshot_has_its_threads_memory(void) {
+    struct mw_seen user = mw_wait((struct mw_leg){ .principal = 0x1234u, .reader_held = true, .ask = true }),
+                   tcb  = mw_wait((struct mw_leg){ .principal = PRINCIPAL_SYSTEM, .reader_held = true,
+                                                   .ask = true });
+    TEST_ASSERT(user.ran && tcb.ran, "each has its thread");
+    TEST_ASSERT(user.held == TP_POOL / 2u && tcb.held == TP_POOL / 2u, "premise: ops hold their half");
+    TEST_ASSERT(user.rc == -P9_E_AGAIN && user.sent == 0u, "a user's is refused");
+    TEST_ASSERT(tcb.rc == 0 && tcb.full_sent == 1u, "the TCB's goes out on the reserve");
+    TEST_ASSERT(!user.dead && !tcb.dead, "the session stays live");
+}
+
+// A stop ends the wait for memory with nothing held, the reader's role among it, and the
+// walk goes on when it is resumed.
+void test_9p_client_tag_wait_for_memory_stops(void) {
+    struct mw_seen parked = mw_wait((struct mw_leg){ .principal = 0x1234u, .reader_held = true, .stop = true }),
+                   reader = mw_wait((struct mw_leg){ .principal = 0x1234u, .stop = true });
+    TEST_ASSERT(parked.waited && reader.waited, "premise: a walk waits behind the reader, one as it");
+    TEST_ASSERT(parked.stopped, "the first parks for the stop");
+    TEST_ASSERT(reader.stopped, "and so does the reader, its role given up");
+    TEST_ASSERT(parked.sent == 1u && !parked.killed && parked.rc == 0, "resumed, the first goes on");
+    TEST_ASSERT(reader.sent == 1u && !reader.killed && reader.rc == 0, "and the second");
+    TEST_ASSERT(!parked.dead && !reader.dead, "the session stays live");
+}
+
+// The wait for memory ends at a death as every other wait for a tag does.
+void test_9p_client_tag_wait_for_memory_ends_at_a_death(void) {
+    struct mw_seen parked = mw_wait((struct mw_leg){ .principal = 0x1234u, .reader_held = true, .kill = true }),
+                   reader = mw_wait((struct mw_leg){ .principal = 0x1234u, .kill = true });
+    TEST_ASSERT(parked.waited && reader.waited, "premise: a walk waits behind the reader, one as it");
+    TEST_ASSERT(!parked.killed && !reader.killed, "a kill ends either");
+    TEST_ASSERT(parked.rc == -P9_E_IO && reader.rc == -P9_E_IO, "with the walk refused");
+    TEST_ASSERT(parked.sent == 0u && reader.sent == 0u, "nothing sent");
+    TEST_ASSERT(parked.chunks == 1u && reader.chunks == 1u, "and nothing grown");
+    TEST_ASSERT(reader.looks <= 1u, "the reader leaves at once, not at the next time to ask");
+    TEST_ASSERT(!parked.dead && !reader.dead, "the session stays live");
+}
+
+// A walk that no slot is free for waits for the reply that frees one, and where only
+// memory keeps the fid table from growing it asks for memory too.
+void test_9p_client_fid_wait_asks_for_memory(void) {
+    struct mw_seen user  = mw_wait((struct mw_leg){ .principal = 0x1234u, .reader_held = true, .fids = true }),
+                   alone = mw_wait((struct mw_leg){ .principal = 0x1234u, .fids = true }),
+                   tcb   = mw_wait((struct mw_leg){ .principal = PRINCIPAL_SYSTEM, .reader_held = true,
+                                                    .fids = true });
+    TEST_ASSERT(user.ran && alone.ran && tcb.ran, "each walk has its thread");
+    TEST_EXPECT_EQ(user.held, P9_FID_CHUNK, "premise: every slot is taken, one by the clunk");
+    TEST_ASSERT(user.waited && user.full_sent == 0u, "a user's walk waits behind the reader");
+    TEST_ASSERT(alone.waited && alone.full_sent == 0u, "and as the reader");
+    TEST_ASSERT(user.sent == 1u && !user.killed && user.rc == 0, "memory comes, and it goes on");
+    TEST_ASSERT(alone.sent == 1u && !alone.killed && alone.rc == 0, "and so does the reader");
+    TEST_ASSERT(!user.dead && !alone.dead, "with the clunk's reply still owed");
+    TEST_ASSERT(tcb.full_sent == 1u && tcb.rc == 0, "the TCB's walk takes the reserve and goes out");
+}
+
+// Two walks wait for a slot behind the reader, a clunk's reply owed and no memory. A pass of
+// the reclaim that gives nothing back is over for both when it ends: neither the other's
+// signal nor the time to ask for memory again earns one more.
+static struct { u32 fid; int rc; } g_cw[2];
+static u32 g_cw_there, g_cw_passes;
+static bool g_cw_go;
+static int crowd_reclaim(void *arg, bool exempt) {
+    (void)arg; (void)exempt;
+    __atomic_fetch_add(&g_cw_passes, 1u, __ATOMIC_ACQ_REL);
+    return 0;
+}
+static void crowd_walk(void *arg) {
+    u32 i = (u32)(u64)arg;
+    current_thread()->proc->principal_id = 0x1234u;
+    __atomic_fetch_add(&g_cw_there, 1u, __ATOMIC_ACQ_REL);
+    while (!__atomic_load_n(&g_cw_go, __ATOMIC_ACQUIRE)) sched();
+    g_cw[i].rc = p9_client_walk_one(fx_client(), 0, &g_cw[i].fid, (const u8 *)"w", 1, NULL);
+}
+void test_9p_client_slot_waiters_pass_once(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    struct p9_client *c = fx_client();
+    p9_session_use_pool(&c->session, NULL, 0);
+    p9_client_set_reclaim(c, crowd_reclaim, NULL);
+    u32 owed = P9_NOFID;
+    g_rec_hold = P9_TCLUNK;                    // the server keeps the Tclunk
+    bool up = dy_bind(&owed) == 1u && p9_client_clunk_async(c, owed) == 0;
+    g_cw_there = g_cw_passes = 0;
+    g_cw_go    = false;
+    g_cw[0].rc = g_cw[1].rc = 0x7fffffff;
+    bool ran0 = up && test_dying_start(&g_dy, crowd_walk, (void *)0ul, /*dead_now=*/false);
+    bool ran1 = ran0 && test_dying_start(&g_dyx, crowd_walk, (void *)1ul, /*dead_now=*/false);
+    TEST_YIELD_UNTIL_SOFT(!ran1 || __atomic_load_n(&g_cw_there, __ATOMIC_ACQUIRE) == 2u);
+    (void)image_cache_evict_idle_for_test();
+    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    spin_lock(&c->lock);
+    u32 held = (u32)p9_session_fill_fids_for_test(&c->session, P9_FID_CHUNK);
+    spin_unlock(&c->lock);
+    dy_hold_reader(true);
+    const u32 before = rec_count(P9_TWALK);
+    __atomic_store_n(&g_cw_go, true, __ATOMIC_RELEASE);
+    TEST_YIELD_UNTIL_SOFT(!ran1 || (test_dying_parked(&g_dy) && test_dying_parked(&g_dyx)));
+    for (u64 t = timer_now_ns() + 250ull * 1000ull * 1000ull; timer_now_ns() < t;) sched();
+    u32  passes = __atomic_load_n(&g_cw_passes, __ATOMIC_ACQUIRE);
+    bool wait   = ran1 && !test_dying_done(&g_dy) && !test_dying_done(&g_dyx) &&
+                  rec_count(P9_TWALK) == before;
+    capacity_pool_unpark_for_test(park);
+    TEST_YIELD_UNTIL_SOFT(!ran1 || rec_count(P9_TWALK) == before + 2u);
+    dy_hold_reader(false);
+    p9_client_handoff_reader(c);
+    bool killed0 = true, killed1 = true;
+    if (ran0) dy_finish_of(&g_dy, &killed0);
+    if (ran1) dy_finish_of(&g_dyx, &killed1);
+    bool dead = c->dead;
+    dy_client_close();
+    TEST_ASSERT(up && ran1, "a clunk is owed its reply, and each walk has its thread");
+    TEST_EXPECT_EQ(held, P9_FID_CHUNK, "premise: every slot is taken");
+    TEST_ASSERT(wait, "both wait, over two turns of asking for memory");
+    TEST_ASSERT(passes >= 1u && passes <= 2u, "with no more than a pass each");
+    TEST_ASSERT(!killed0 && !killed1 && g_cw[0].rc == 0 && g_cw[1].rc == 0, "memory comes, and both go on");
+    TEST_ASSERT(!dead, "the session stays live");
+}
+
+// A submit that finds no tag reads the replies that have come: perhaps nobody else will, for
+// who sends a clunk does not wait for its reply. One that holds a lock others need does not.
+void test_9p_client_refused_submit_reads_first(void) {
+    enum { HALF = P9_TAG_CHUNK / 2 };
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    p9_session_use_pool(&fx_client()->session, NULL, 0);
+    (void)image_cache_evict_idle_for_test();
+    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    u32 root = 0, sent = 0, answered = 0;
+    int rc[2] = { 1, 1 };
+    bool read[2] = { false, false };
+    for (u32 i = 0; i < HALF + 2u; i++) {
+        struct test_async_op *op = &g_pool_ops[i];
+        op->loom            = NULL;
+        op->last_result     = 0x7fffffff;
+        op->completed       = false;
+        op->rpc.on_complete = test_async_record;
+        op->rpc.awaited     = i < HALF;
+        op->rpc.no_wait     = i == HALF;
+        int e = p9_client_submit_async(fx_client(), &op->rpc, test_build_getattr, &root);
+        op->rpc.awaited     = op->rpc.no_wait = false;
+        if (i < HALF) { sent += e == 0 ? 1u : 0u; continue; }
+        rc[i - HALF]   = e;
+        read[i - HALF] = g_pool_ops[0].completed;
+    }
+    capacity_pool_unpark_for_test(park);
+    u32 chunks = fx_client()->session.n_chunks;
+    while (p9_client_reader_pump_ready(fx_client()) == P9_PUMP_PROGRESS) { }
+    for (u32 i = 0; i < HALF + 2u; i++)
+        if (i != HALF && g_pool_ops[i].completed && g_pool_ops[i].last_result == 0) answered++;
+    bool dead = fx_client()->dead;
+    dy_client_close();
+    TEST_EXPECT_EQ(sent, (u32)HALF, "premise: ops hold half of the tags, each with its answer unread");
+    TEST_ASSERT(rc[0] == -P9_E_AGAIN && !read[0], "one more under a lock is refused, with nothing read");
+    TEST_ASSERT(rc[1] == 0 && read[1], "one that may read does, and goes out");
+    TEST_EXPECT_EQ(chunks, 1u, "in the same table");
+    TEST_EXPECT_EQ(answered, (u32)HALF + 1u, "and each has its answer");
+    TEST_ASSERT(!dead, "the session stays live");
+}
+
+// A client on the pool has room for as many requests parked on the server as its whole table
+// once had, whatever memory there is; and an op that a thread waits for (a poll's snapshot)
+// goes out beside them.
+void test_9p_client_parked_ops_in_a_full_pool(void) {
+    enum { PARKED = P9_CLIENT_TAG_CHUNKS * P9_TAG_CHUNK / 4 + P9_TAG_CHUNK / 4 };
+    _Static_assert(PARKED == TP_POOL, "a quarter of the chunks a client has");
+    static struct test_async_op more[2];
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    p9_client_use_pool(fx_client());
+    (void)image_cache_evict_idle_for_test();
+    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    g_rec_hold = P9_TGETATTR;                  // the server defers every Tgetattr
+    u32 root = 0, sent = 0, fid = P9_NOFID;
+    int rc[2];
+    for (u32 i = 0; i < PARKED + 2u; i++) {
+        struct test_async_op *op = i < PARKED ? &g_pool_ops[i] : &more[i - PARKED];
+        op->loom            = NULL;
+        op->last_result     = 0x7fffffff;
+        op->completed       = false;
+        op->rpc.on_complete = test_async_record;
+        op->rpc.no_wait     = false;
+        op->rpc.awaited     = i == PARKED + 1u;
+        int e = p9_client_submit_async(fx_client(), &op->rpc, test_build_getattr, &root);
+        if (i < PARKED) sent += e == 0 ? 1u : 0u;
+        else            rc[i - PARKED] = e;
+    }
+    u32 parked = fx_client()->session.n_async;
+    int walk   = p9_client_walk_one(fx_client(), 0, &fid, (const u8 *)"w", 1, NULL);
+    bool grown = fx_client()->session.tag_dir != NULL;
+    capacity_pool_unpark_for_test(park);
+    p9_client_abandon_async(fx_client(), &more[1].rpc);
+    bool freed = p9_client_reader_pump_ready(fx_client()) == 1;      // its Rflush
+    u32 after = fx_client()->session.n_async;
+    for (u32 i = 0; i < PARKED; i++) p9_client_abandon_async(fx_client(), &g_pool_ops[i].rpc);
+    p9_client_abandon_async(fx_client(), &more[0].rpc);
+    bool dead = fx_client()->dead;
+    dy_client_close();
+    TEST_EXPECT_EQ(sent, (u32)PARKED, "each of them goes out");
+    TEST_EXPECT_EQ((u64)(s64)rc[0], (u64)(s64)-P9_E_AGAIN, "one more is refused");
+    TEST_EXPECT_EQ((u64)(s64)rc[1], 0ull, "but not one that a thread waits for");
+    TEST_ASSERT(freed && parked == PARKED && after == PARKED, "which is never counted with them");
+    TEST_EXPECT_EQ((u64)(s64)walk, 0ull, "and a walk is answered");
+    TEST_ASSERT(!grown && !dead, "all in a table that asked for no memory");
+}
+
+// A submit under a lock that others need (a poll's arm) grows the table out of free memory
+// alone; what the pool has to reclaim for it is reclaimed before, by p9_client_async_prepare.
+void test_9p_client_async_growth_under_a_lock(void) {
+    static struct larder cache;
+    static u8 bytes[LARDER_PAGE_SIZE];
+    enum { QUARTER = P9_TAG_CHUNK / 4 };
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    p9_session_use_pool(&fx_client()->session, NULL, 0);
+    larder_init(&cache);
+    larder_use_pool(&cache);
+    for (u64 i = 0; i < 16; i++)
+        larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, sizeof(bytes));
+    (void)image_cache_evict_idle_for_test();
+    u32 cached = cache.page_bufs, park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    g_rec_hold = P9_TGETATTR;                  // the server defers every Tgetattr
+    u32 fid = 0, sent = 0;
+    int refused = 0, after = -1;
+    u32 kept = 0, given = 0;
+    for (u32 i = 0; i <= QUARTER + 1u; i++) {
+        if (i == QUARTER + 1u) {
+            kept = cache.page_bufs;
+            p9_client_async_prepare(fx_client());
+            given = kept - cache.page_bufs;
+        }
+        struct test_async_op *op = &g_pool_ops[i];
+        op->loom            = NULL;
+        op->last_result     = 0x7fffffff;
+        op->completed       = false;
+        op->rpc.on_complete = test_async_record;
+        op->rpc.no_wait     = true;
+        int rc = p9_client_submit_async(fx_client(), &op->rpc, test_build_getattr, &fid);
+        if (i < QUARTER)       sent += rc == 0 ? 1u : 0u;
+        else if (i == QUARTER) refused = rc;
+        else                   after = rc;
+        op->rpc.no_wait     = false;
+    }
+    capacity_pool_unpark_for_test(park);
+    for (u32 i = 0; i <= QUARTER + 1u; i++) p9_client_abandon_async(fx_client(), &g_pool_ops[i].rpc);
+    dy_client_close();
+    larder_destroy(&cache);
+    TEST_EXPECT_EQ(cached, 16u, "control: somebody caches pages, and the pool has no other");
+    TEST_EXPECT_EQ(sent, (u32)QUARTER, "async ops take their quarter of the table");
+    TEST_EXPECT_EQ((u64)(s64)refused, (u64)(s64)-P9_E_AGAIN, "one more is refused");
+    TEST_EXPECT_EQ(kept, cached, "with nothing reclaimed for it");
+    TEST_ASSERT(given > 0u, "the reclaim is the preparation's");
+    TEST_EXPECT_EQ((u64)(s64)after, 0ull, "and then there is room");
 }
 
 // ARCH 21.11 part 2: async ops the server defers hold at most the async share.
@@ -9083,7 +9625,7 @@ void test_9p_client_async_share_leaves_sync_tags(void) {
         if (p9_client_submit_async(fx_client(), &g_pool_ops[i].rpc,
                                    test_build_getattr, &fid) == 0) sent++;
     }
-    bool share_full = !p9_session_async_room(&fx_client()->session);
+    bool share_full = !p9_session_async_room(&fx_client()->session, P9_GROW_RECLAIM);
     u64 sends = g_mq.sends;
     g_async_op.loom            = NULL;
     g_async_op.last_result     = 0x7fffffff;

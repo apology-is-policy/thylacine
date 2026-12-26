@@ -25,9 +25,9 @@ LOOM=['with_ops','loom_free','loom_ref','loom_unref','loom_drive_moved_locked','
  'loom_cq_ready','loom_cq_has','loom_cq_reserved','loom_admitted','loom_note_reaps','loom_reap_terminal','loom_rearm_pending',
  'chain_entry_done','chain_entry_failed','chain_pass','loom_chain_drain_admits','loom_reclaim_chain','loom_admit_chain',
  'loom_cqw_cond','loom_fanin_init','loom_fanin_has','loom_fanin_collect','loom_fanin_pump','loom_fanin_hook',
- 'loom_fanin_flagged','loom_fanin_release','loom_fanin_sleep','loom_fanin_cond','loom_wait_for_completions','loom_sq_release',
+ 'loom_sqpoll_held','loom_fanin_flagged','loom_fanin_release','loom_fanin_sleep','loom_fanin_cond','loom_wait_for_completions','loom_sq_release',
  'loom_drain_sq','loom_enter','loom_sqpoll_exited_cond','loom_sqpoll_main','loom_sqpoll_park_cond','loom_sqpoll_fanin_cond',
- 'loom_sqpoll_fanin_park']
+ 'loom_sqpoll_fanin_park','loom_poll']
 POLL=['poll_waiter_init','poll_waiter_list_init','poll_waiter_list_register','poll_list_unlink','poll_waiter_list_unregister',
  'poll_walk','poll_waiter_list_wake','poll_list_push_mark','poll_await_pause','poll_list_await_no_mark','poll_deferred_init',
  'poll_defer_enter','poll_defer_exit','poll_wake_deferred','poll_deferred_await']
@@ -49,10 +49,10 @@ ADAPT=[
  ('if (w->cq->ready ||','if ('+READY%'w->cq->ready'+' ||'),
 ]
 
-ANY,LINKED,STATS=0,1,2
+ANY,LINKED,STATS,SOLO=0,1,2,4
 WAKE='    if (posted == 0) poll_wake_deferred(&l->cq_owed);\n    spin_unlock(&l->lock);\n'
 KICK='        wakeup(&l->sqpoll_park);\n    } else {\n'
-HELD_SQE=' || l->chain != NULL ||\n                        __atomic_load_n(&sqh->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;\n'
+HELD_SQE=' || l->chain != NULL ||\n           __atomic_load_n(&h->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;\n'
 # name, sanitizer, percent of polled rings, shape of ring and program, edits. Which of its symptoms
 # a mutant shows first is chance, so a stall, a failed check and a sanitizer's report all count.
 MUTANTS=[
@@ -69,8 +69,12 @@ MUTANTS=[
  ('chain-end-unwoken','address',40,LINKED,[('    if (gave) poll_wake_deferred(&l->cq_owed);\n','')]),
  ('kick-once','address',100,ANY,[('            if (held) wakeup(&l->sqpoll_park);\n','')]),
  ('kick-no-sqe','address',100,ANY,[(HELD_SQE,' || l->chain != NULL;\n')]),
- ('kick-no-rearm','address',100,ANY,[('            bool held = __atomic_load_n(&l->rearm_pending, __ATOMIC_ACQUIRE) != 0u || ','            bool held = ')]),
- ('kick-no-chain','address',100,LINKED,[(HELD_SQE,' ||\n                        __atomic_load_n(&sqh->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;\n')]),
+ ('kick-no-rearm','address',100,ANY,[('    return __atomic_load_n(&l->rearm_pending, __ATOMIC_ACQUIRE) != 0u || l->chain','    return l->chain')]),
+ ('kick-no-chain','address',100,LINKED,[(HELD_SQE,' ||\n           __atomic_load_n(&h->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;\n')]),
+ ('sqe-uncounted','address',100,SOLO,[('            bool sq_more    = l->async_inflight > 0 || l->admitting > 0 || loom_sqpoll_held(l);\n',
+   '            bool sq_more    = l->async_inflight > 0 || l->admitting > 0 || l->rearm_pending || l->chain;\n')]),
+ ('dropped-unwoken','address',100,SOLO,[('            poll_wake_deferred(&l->cq_owed);                // a waiter counted','            // a waiter counted')]),
+ ('poll-no-kick','address',100,SOLO,[('    if (kick) wakeup(&l->sqpoll_park);','    if (0) wakeup(&l->sqpoll_park);')]),
  ('min-unbounded','address',100,ANY,[('    if (min_complete > l->cq_entries) min_complete = l->cq_entries;\n','')]),
  ('flag-cleared','address',100,ANY,[(KICK,'        struct loom_ring_hdr *mh = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);\n'
    '        __atomic_fetch_and(&mh->flags, ~(u32)LOOM_RING_SQ_NEED_WAKEUP, __ATOMIC_RELEASE);\n'+KICK)]),
@@ -81,7 +85,7 @@ MUTANT_SECONDS,MUTANT_RINGS,MUTANT_SEEDS,MUTANT_JOBS=5,300,24,3
 # called a stall; a mutant's is called sooner, for there the stall is what we look for.
 CLEAN_PATIENCE,MUTANT_PATIENCE=1500,150
 # A run that never met these proves nothing about them.
-MET=['rings','polled','one_waiter','links','kicks','ops','streams','more','pumped','by_another_reader','refused','withheld','sleeps','stats']
+MET=['rings','polled','one_waiter','links','kicks','ops','streams','more','pumped','by_another_reader','refused','withheld','sleeps','stats','solo_waits','solo_polls','solo_slept','bad_slots']
 
 def cut(src,names):
     found=sorted((src.index(f),f) for f in (helper.function(src,n) for n in names))

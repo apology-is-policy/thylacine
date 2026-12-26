@@ -14,6 +14,7 @@
 #include <thylacine/dev9p.h>
 #include <thylacine/devsrv.h>
 #include <thylacine/errno.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/path.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
@@ -751,6 +752,60 @@ void test_srv_again_only_the_same_server_takes_the_place(void) {
     TEST_ASSERT(!self && self_why == T_E_IO, "a server on a path through its own mount is refused");
     TEST_EXPECT_EQ((u64)taken2, 0ull, "before it has a connection from itself");
     TEST_ASSERT(plain_ok && plain_why == 0, "CONTROL: anybody else's path opens it");
+}
+
+// ---- who pays for the new session ------------------------------------------------------------------
+struct sa_paid { struct p9_session_charge charge; bool pooled; };
+static struct sa_paid sa_paid_for(struct Spoor *root) {
+    struct p9_attached *a = root ? ((struct dev9p_priv *)root->aux)->attached_owner : NULL;
+    return a ? (struct sa_paid){ a->charge, a->client->larder.pooled } : (struct sa_paid){ {0, NULL}, false };
+}
+// A mount made by `principal`, on `on`'s account; the maker ends, and the system's thread is the
+// first over the dead session.
+static bool sa_again_of(u32 principal, struct MemoryAccount *on, struct sa_paid *was, struct sa_paid *now) {
+    srv_registry_reset();
+    struct sa_srv *a = &g_sa_s[0], *b = &g_sa_s[1];
+    struct Proc *who = sa_maker();
+    if (who) {
+        who->principal_id = principal;
+        account_ref(on);
+        account_unref(who->account);
+        who->account = on;
+    }
+    bool up = who && sa_post(a);
+    struct Spoor *root = up ? sa_open(who) : NULL;
+    *was = sa_paid_for(root);
+    bool dead = up && sa_kill(a);
+    sa_maker_ends(who);
+    int why = -1;
+    bool post = root && dead && sa_post(b);
+    struct Spoor *got = post ? root->dev->again(root, &why) : NULL;
+    bool made = got != NULL && why == 0;
+    *now = sa_paid_for(got);
+    if (got)  spoor_clunk(got);
+    if (root) spoor_clunk(root);
+    bool buried = sa_kill(b);
+    srv_registry_reset();
+    return made && buried;
+}
+void test_srv_again_the_first_opener_pays(void) {
+    struct MemoryAccount *above = account_child(account_root());
+    struct MemoryAccount *mine  = above ? account_child(above) : NULL;
+    struct sa_paid was[2] = {0}, now[2] = {0};
+    bool users  = mine && sa_again_of(4242u, mine, &was[0], &now[0]);
+    u64  left   = mine ? account_used(mine, CLASS_META) : 1;
+    bool system = mine && sa_again_of(PRINCIPAL_SYSTEM, mine, &was[1], &now[1]);
+    if (mine) account_unref(mine);
+    u64  kept   = above ? account_used(above, CLASS_META) : 1;  // the page of an account that is not gone
+    if (above) account_unref(above);
+    TEST_ASSERT(users && system, "premise: a user's mount and the system's each found the new server");
+    TEST_ASSERT(was[0].charge.pages > 0 && was[0].charge.sponsor == mine, "premise: the user paid for the first session");
+    TEST_ASSERT(now[0].charge.sponsor == mine, "and pays for the next, whoever's path makes it");
+    TEST_EXPECT_EQ(now[0].charge.pages, was[0].charge.pages, "the same pages");
+    TEST_ASSERT(was[0].pooled && now[0].pooled, "and what it caches is a user's as before");
+    TEST_EXPECT_EQ(left, 0ull, "all of it is returned");
+    TEST_EXPECT_EQ(kept, 0ull, "and the mount's record lets the account go");
+    TEST_ASSERT(now[1].charge.pages == 0 && !was[1].pooled && !now[1].pooled, "CONTROL: nobody pays for the system's");
 }
 
 // ---- the one who opens is stopped: another takes the turn -----------------------------------------

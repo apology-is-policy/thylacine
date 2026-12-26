@@ -116,8 +116,9 @@
 // larger than gofmt re-thrashes -> a memory-pressure-adaptive cap (a shrinker) is the
 // v1.x design (Thylacine has no reclaim framework yet); the buffers stay resident until
 // larder_destroy (mount teardown) -- the v1.0 no-reclaim window, bounded per client
-// (~2-3 cacheable FS-mount clients at v1.0 -> ~256-384 MiB peak on the 2 GiB dev target,
-// ~13-19%). STEWARDSHIP (task-#29 audit F1): on a small-RAM target (RPi4 / Lazarus) the
+// (the system's own sessions; one with a user at either end caches in the user pool, which
+// takes its pages back under pressure, larder_use_pool). STEWARDSHIP (task-#29 audit F1): on
+// a small-RAM target (RPi4 / Lazarus) the
 // 128 MiB x client-count makes the absent shrinker load-bearing -- land the adaptive cap
 // (or shrink the constant) before a constrained-RAM bring-up.
 // Task-#25 audit P3 dispositions (all correctness-safe):
@@ -211,28 +212,54 @@ struct larder_dentry_ent {
 // start does not populate it (LARDER-DESIGN section 4), so there is never a hole; a
 // serve reads only within [0, valid_len) and misses beyond (falls to the RPC), so
 // a partial (small-file / EOF) page is served soundly without an EOF determination.
-// `page` is a lazily-allocated heap buffer, reused across evictions, freed only at
-// larder_destroy (a slot's buffer outlives the (qid_path,page_index) it caches).
+// The buffer comes with the slot's first fill and is reused across evictions; it goes at
+// larder_destroy or, in a session on the pool, when the pool runs short.
 struct larder_page_ent {
     u64  qid_path;     // key part 1
     u64  page_index;   // key part 2: file offset / LARDER_PAGE_SIZE
+    u64  own_gen;      // see own_has_gen
+    u64  epoch;        // l->epoch at install: another value is an empty slot
     u32  cvers;        // content-version (fid qid.vers) at fetch -- the freshness gate
-    u32  valid_len;    // bytes [0, valid_len) of `page` hold content (<= LARDER_PAGE_SIZE)
-    bool valid;        // slot occupied (buffer may still be allocated when !valid)
-    bool ref;          // CLOCK second-chance reference bit (set on serve-hit / install)
-    bool own;          // G1 write-populate: the writer's OWN landed bytes; the serve
+    u32  pfn1;         // the buffer: its page's frame number + 1, 0 = none
+    s32  bnext;        // with a buffer: the next slot on the CLOCK's ring; without: on the free list
+    s32  hnext;        // (qid_path,page_index) hash chain: next slot in this bucket, -1 = end
+    s32  hprev;        //   and the one before, -1 = first
+    s32  qnext;        // qid_path-only hash chain (page_qhash): O(pages-of-file) invalidate
+    s32  qprev;
+    u16  valid_len;    // bytes [0, valid_len) of the buffer hold content (<= LARDER_PAGE_SIZE)
+    bool valid : 1;    // in both chains, with content; else in neither (the buffer may be there)
+    bool ref   : 1;    // CLOCK second-chance reference bit (set on serve-hit / install)
+    bool own   : 1;    // G1 write-populate: the writer's OWN landed bytes; the serve
                        // bypasses the cvers gate (sound under the loose single-writer
                        // premise the wb asserts -- fs_cache.tla EnableFlushPopulate)
-    bool own_has_gen;  // an own page's file: the generation its writer registered
-    u64  own_gen;      //   under (votes M34/M34a), else none (a server without one)
-    s32  hnext;        // (qid_path,page_index) hash chain: next slot in this bucket, -1 = end
-    s32  qnext;        // qid_path-only hash chain (page_qhash): O(pages-of-file) invalidate
-    u64  epoch;        // l->epoch at install: another value is an empty slot
-    u8  *page;         // heap buffer (lazily kmalloc'd; reused; freed at larder_destroy)
+    bool own_has_gen : 1;  // an own page's file: the generation its writer registered
+                       //   under (votes M34/M34a), else none (a server without one)
 };
+_Static_assert(sizeof(struct larder_page_ent) == 64, "the page table is one 2 MiB block");
+
+// What one reclaim takes (larder_reclaim): at least the first, so that a run of single pages
+// does not compare the sessions each time; at most the second, for it holds spinlocks.
+#define LARDER_GIVE_MIN      32u
+#define LARDER_GIVE_MAX      128u
+
+// What one hold of l->lock may cost, whatever a server, a program or a file's size makes of
+// the tables; every walk through the mount waits for that lock, and so does the reclaim.
+// - The hand of a CLOCK passes over this many entries used since it last came by, then takes
+//   a used one: a fill the first of them, a reclaim those that follow.
+#define LARDER_CHANCES       1024u
+// - No hash chain of a key grows longer: a key whose chain is full takes its oldest slot. At
+//   half load honest keys do not meet (16 to a bucket: less than one in 10^18). Who picks keys
+//   that collide drives out what that one chain holds, for a fetch of its own each.
+#define LARDER_CHAIN_MAX     16u
+// - A write's pages are looked up one by one, up to this many (a write is one message, 33
+//   pages at most). Only a wider range walks the file's chain, as a whole file's does.
+#define LARDER_RANGE_FINDS   64u
 
 struct larder {
     spin_lock_t               lock;       // dedicated near-leaf; never held across an RPC
+    bool                      pooled;     // its memory is user pages (larder_use_pool)
+    bool                      listed;     // on the list below (written under g_pooled_lock; atomic)
+    struct larder            *pooled_next; // the sessions on the pool that cache pages (g_pooled_lock)
     u64                       gen;        // monotonic invalidation sequence (populate guard)
     u64                       epoch;      // moved by a forget: every older entry is gone.
                                           //   64 bits: a forget costs one RTT, so 32 could
@@ -271,7 +298,10 @@ struct larder {
     s32                      *page_hash;     // heap bucket heads (page_nbuckets); -1 empty
     u32                       page_nbuckets; // pow2, ~= 2*page_cap (open-chain hash)
     u32                       page_used;     // free-cursor: next never-used slot (fill phase)
-    u32                       page_hand;     // CLOCK hand (eviction, once cap-full)
+    s32                       page_free;     // used slots without a buffer, a list by bnext; -1 none
+    s32                       page_hand;     // CLOCK: the ring's slot last looked at, the next is its
+                                             //   bnext (eviction once cap-full, and the pool's reclaim); -1 empty
+    u32                       page_bufs;     // slots on the ring (written under lock; atomic)
     s32                      *page_qhash;    // heap qid_path-only bucket heads (page_qnbuckets); -1 empty
     u32                       page_qnbuckets;// pow2; the F3 O(pages-of-file)-invalidate index
     // Diagnostics (hit-rate measurement for the L1f bench; not load-bearing).
@@ -299,6 +329,7 @@ struct larder {
     u64 page_own_skips;       // own installs the guard stopped (an event since the freeze)
     u64 page_invalidations;   // pages dropped by own-write invalidate
     u64 page_evictions;
+    u64 page_give_looks;      // slots a reclaim looked at
     u64 co_snapshots;         // cached-open snapshots served (fidless opens minted)
     u64 co_misses;            // cached-open snapshot failures (coverage lost pre-copy)
 };
@@ -306,6 +337,15 @@ struct larder {
 // Initialize an embedded Larder (memset-equivalent + lock init). No teardown --
 // the inline array frees with its owning p9_client.
 void larder_init(struct larder *l);
+// A session without the system at both ends, or whose server was declared foreign: its tables and pages come from the user pool, on
+// the account of whoever fills them, what that refuses is not cached, and the pool takes the
+// pages back before it refuses anybody else. Said before the first fill; ends at
+// larder_destroy.
+void larder_use_pool(struct larder *l);
+void larder_reclaim_init(void);   // boot, once: the pool's reclaim step
+#ifdef KERNEL_TESTS
+bool larder_pages_whole_for_test(struct larder *l);
+#endif
 
 // Serve (Read). On a HIT, copy the cached attr for `qid_path` into *out under the
 // lock and return true (no RPC). On a MISS, set *seq0_out to the current gen (the

@@ -405,7 +405,8 @@ sample and unregisters its hook (register, then observe; KERNEL_TESTS hook
 **A mount opens its name again (vote 226, `docs/NET-SUPERVISION-DESIGN.md` 4 and 5).** A
 successful 9P-mode open leaves a `struct SrvAgain` with the session it made
 (`p9_attached_remember`, [[sub-kernel-ninep-attach]]): the registry, referenced, the name, for
-whom the session was made (principal, gid, pid, stripes), and who served it (the poster's
+whom the session was made (principal, gid, pid, stripes), who paid for it (`payer`, the opener's
+memory account, referenced; NULL for the system's mount), and who served it (the poster's
 principal and whether the post was a user's, `cap_posted`, which the admission now carries).
 Without the memory for it the mount is an ordinary one, which ends with its server.
 `devsrv_open_again(of, walker, &why)` opens that name for a mount whose server is gone:
@@ -419,6 +420,11 @@ Without the memory for it the mount is an ordinary one, which ends with its serv
 - The connection carries the FIRST opener's identity by value, never the walker's (I-22), and
   `console_attached = false`: that is something a Proc has now. The first opener may be dead;
   its pid is a number in `/ctl/9p-sessions`, not a claim that it lives.
+- **The maker's account pays** for the new session, not the walker's (`SrvAgain.payer`, which the
+  record keeps alive when the maker is gone): whoever's path happens to be the first would else pay
+  for a session that all who share the mount use, or be told `T_E_NOMEM` for it. Nobody pays for
+  the system's mount, and only its session keeps the fast tables, first and later
+  (`srv_again.the_first_opener_pays`).
 - From there it is the ordinary connect: `srv_connect_prepare` on the captured generation (a
   post that changed in between is refused), publish, wake, and the handshake with no lock held
   in `srv_session_of`, which `devsrv_open_connect` runs too.
@@ -515,7 +521,9 @@ collision, mode/class/cape rebind flip, a caped 9P-mode post, registry full, han
 for `spoor_open_errno`, and refused BEFORE the SrvConn is minted so nothing
 reaches the poster's backlog; dead/missing service, raced tombstone at the push, global cap, backlog
 full [double-unref: backlog + create refs], OOM, handshake failure
-[teardown-then-unref so the poster sees a dead conn]); accept (wrong
+[teardown-then-unref so the poster sees a dead conn], a 9P-mode session the
+opener has no memory for [the same; `T_E_NOMEM` on the service-ref, like a
+cancelled handshake's `T_E_INTR`; `devsrv.open_says_no_memory`]); accept (wrong
 kind/rights/magic, stripes mismatch, service died while blocked,
 endpoint-build failure [teardown so the client EOFs]); peer (bad handle,
 non-conn Spoor, CSRVCLIENT, poster mismatch, bad user VA, store fault
