@@ -1,6 +1,6 @@
-From 6c84c7db86d857c2097ea4ec2f70a78ca4637354 Mon Sep 17 00:00:00 2001
+From 0ffcf7c0800124e1fa18d97000a3c2201b7b86b7 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 06:31:11 +0100
+Date: Sat, 26 Dec 2026 07:07:27 +0100
 Subject: [PATCH 11/12] thylacine: B-5 WebKit2: one program for every process,
  a page painted for its caller
 
@@ -15,6 +15,7 @@ no parent can hand it down, and the other two run no page's code.
 
 Input is WebKit's own events. WKPagePaint draws what the drawing area holds into
 the caller's pixels, and the page's background where nothing has been painted yet.
+A page's context menu goes to the client of the page, which shows it.
 The pasteboard is kept in memory by type. Website data stands under
 $HOME/lib/webkit.
 
@@ -23,7 +24,7 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  Source/WebKit/Platform/IPC/Connection.h       |   2 +-
  .../Platform/IPC/unix/ConnectionUnix.cpp      |   4 +-
- Source/WebKit/PlatformThylacine.cmake         | 122 +++++++++++++
+ Source/WebKit/PlatformThylacine.cmake         | 123 +++++++++++++
  Source/WebKit/Shared/API/c/WKBase.h           |   2 +-
  Source/WebKit/Shared/NativeWebKeyboardEvent.h |   5 +
  Source/WebKit/Shared/NativeWebMouseEvent.h    |   5 +
@@ -40,14 +41,19 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../DrawingAreaProxyCoordinatedGraphics.h     |   3 +
  .../Launcher/thylacine/EngineProgram.h        |  35 ++++
  .../thylacine/ProcessLauncherThylacine.cpp    | 133 ++++++++++++++
+ Source/WebKit/UIProcess/WebPageProxy.cpp      |   1 +
  Source/WebKit/UIProcess/WebPasteboardProxy.h  |   2 +-
  .../UIProcess/WebPasteboardProxy.messages.in  |   2 +-
  Source/WebKit/UIProcess/WebPreferences.cpp    |   2 +-
  .../WebsiteData/WebsiteDataStore.cpp          |  18 +-
  .../thylacine/WebsiteDataStoreThylacine.cpp   |  65 +++++++
+ .../UIProcess/playstation/PageClientImpl.cpp  |  11 ++
+ .../UIProcess/playstation/PageClientImpl.h    |   3 +
  .../playstation/PlayStationWebView.cpp        |   4 +
  .../playstation/WebPageProxyPlayStation.cpp   |   2 +
  .../UIProcess/skia/BackingStoreSkia.cpp       |   2 +-
+ .../WebContextMenuProxyThylacine.cpp          |  50 ++++++
+ .../thylacine/WebContextMenuProxyThylacine.h  |  50 ++++++
  .../thylacine/WebPasteboardProxyThylacine.cpp |  73 ++++++++
  .../thylacine/WebProcessPoolThylacine.cpp     |  57 ++++++
  .../thylacine/InjectedBundleThylacine.cpp     |  49 ++++++
@@ -60,12 +66,14 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../LayerTreeHostPlayStation.cpp              |   2 +-
  Source/WebKit/WebProcess/WebPage/WebPage.cpp  |   4 +-
  .../thylacine/WebProcessMainThylacine.cpp     |  63 +++++++
- 39 files changed, 856 insertions(+), 43 deletions(-)
+ 44 files changed, 972 insertions(+), 43 deletions(-)
  create mode 100644 Source/WebKit/PlatformThylacine.cmake
  create mode 100644 Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
  create mode 100644 Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
  create mode 100644 Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
  create mode 100644 Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
+ create mode 100644 Source/WebKit/UIProcess/thylacine/WebContextMenuProxyThylacine.cpp
+ create mode 100644 Source/WebKit/UIProcess/thylacine/WebContextMenuProxyThylacine.h
  create mode 100644 Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
  create mode 100644 Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
  create mode 100644 Source/WebKit/WebProcess/InjectedBundle/thylacine/InjectedBundleThylacine.cpp
@@ -108,10 +116,10 @@ index 3ee3ad88d8..c31e512789 100644
              int fd;
 diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
 new file mode 100644
-index 0000000000..dcb333cc56
+index 0000000000..9e8ac1b9d7
 --- /dev/null
 +++ b/Source/WebKit/PlatformThylacine.cmake
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,123 @@
 +include(Headers.cmake)
 +include(Platform/Curl.cmake)
 +include(Platform/Skia.cmake)
@@ -172,6 +180,7 @@ index 0000000000..dcb333cc56
 +
 +    UIProcess/skia/BackingStoreSkia.cpp
 +
++    UIProcess/thylacine/WebContextMenuProxyThylacine.cpp
 +    UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
 +    UIProcess/thylacine/WebProcessPoolThylacine.cpp
 +
@@ -857,6 +866,18 @@ index 0000000000..9706766b79
 +}
 +
 +} // namespace WebKit
+diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
+index 90c12b429d..a3ca585a3d 100644
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -12722,6 +12722,7 @@ void WebPageProxy::showContextMenuFromFrame(IPC::Connection& connection, FrameIn
+ {
+     Ref process = WebProcessProxy::fromConnection(connection);
+     MESSAGE_CHECK(process, (!frameInfo.webPageProxyID || process->isAssociatedWithPage(*frameInfo.webPageProxyID)));
++    MESSAGE_CHECK(process, contextMenuContextData.webHitTestResultData());
+ 
+     RefPtr frame = WebFrameProxy::webFrame(frameInfo.frameID);
+     if (!frame)
 diff --git a/Source/WebKit/UIProcess/WebPasteboardProxy.h b/Source/WebKit/UIProcess/WebPasteboardProxy.h
 index a2376760b2..859fb54ec8 100644
 --- a/Source/WebKit/UIProcess/WebPasteboardProxy.h
@@ -1052,6 +1073,49 @@ index 0000000000..0908ac448d
 +}
 +
 +} // namespace WebKit
+diff --git a/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp b/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp
+index d5d6744c38..f99547b583 100644
+--- a/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp
++++ b/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp
+@@ -37,6 +37,10 @@
+ #include "DrawingAreaProxyWC.h"
+ #endif
+ 
++#if PLATFORM(THYLACINE)
++#include "WebContextMenuProxyThylacine.h"
++#endif
++
+ #if USE(WPE_RENDERER)
+ #include <wpe/wpe.h>
+ #endif
+@@ -219,6 +223,13 @@ RefPtr<WebPopupMenuProxy> PageClientImpl::createPopupMenuProxy(WebPageProxy&  pa
+     return { };
+ }
+ 
++#if ENABLE(CONTEXT_MENUS)
++Ref<WebContextMenuProxy> PageClientImpl::createContextMenuProxy(WebPageProxy& page, FrameInfoData&& frameInfo, ContextMenuContextData&& context, const UserData& userData)
++{
++    return WebContextMenuProxyThylacine::create(page, WTF::move(frameInfo), WTF::move(context), userData);
++}
++#endif
++
+ #if USE(GRAPHICS_LAYER_WC)
+ bool PageClientImpl::usesOffscreenRendering() const
+ {
+diff --git a/Source/WebKit/UIProcess/playstation/PageClientImpl.h b/Source/WebKit/UIProcess/playstation/PageClientImpl.h
+index fdf02c7943..587aa4dec2 100644
+--- a/Source/WebKit/UIProcess/playstation/PageClientImpl.h
++++ b/Source/WebKit/UIProcess/playstation/PageClientImpl.h
+@@ -117,6 +117,9 @@ private:
+ #endif
+ 
+     RefPtr<WebPopupMenuProxy> createPopupMenuProxy(WebPageProxy&) override;
++#if ENABLE(CONTEXT_MENUS)
++    Ref<WebContextMenuProxy> createContextMenuProxy(WebPageProxy&, FrameInfoData&&, ContextMenuContextData&&, const UserData&) override;
++#endif
+ 
+     RefPtr<WebColorPicker> createColorPicker(WebPageProxy&, const WebCore::Color& intialColor, const WebCore::IntRect&, ColorControlSupportsAlpha, Vector<WebCore::Color>&&, std::optional<WebCore::FrameIdentifier>) override { return nullptr; }
+     RefPtr<WebDataListSuggestionsDropdown> createDataListSuggestionsDropdown(WebPageProxy&) override { return nullptr; }
 diff --git a/Source/WebKit/UIProcess/playstation/PlayStationWebView.cpp b/Source/WebKit/UIProcess/playstation/PlayStationWebView.cpp
 index 705c9d0b43..cf0bb2df31 100644
 --- a/Source/WebKit/UIProcess/playstation/PlayStationWebView.cpp
@@ -1097,6 +1161,118 @@ index 05e0e9a5ac..55b594ec53 100644
  
      // Paint all update rects.
      WebCore::IntPoint updateRectLocation = updateInfo.updateRectBounds.location();
+diff --git a/Source/WebKit/UIProcess/thylacine/WebContextMenuProxyThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebContextMenuProxyThylacine.cpp
+new file mode 100644
+index 0000000000..810cf805b0
+--- /dev/null
++++ b/Source/WebKit/UIProcess/thylacine/WebContextMenuProxyThylacine.cpp
+@@ -0,0 +1,50 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WebContextMenuProxyThylacine.h"
++
++#if ENABLE(CONTEXT_MENUS)
++
++#include "APIContextMenuClient.h"
++#include "WebContextMenuItem.h"
++#include "WebPageProxy.h"
++
++namespace WebKit {
++
++WebContextMenuProxyThylacine::WebContextMenuProxyThylacine(WebPageProxy& page, FrameInfoData&& frameInfo, ContextMenuContextData&& context, const UserData& userData)
++    : WebContextMenuProxy(page, WTF::move(frameInfo), WTF::move(context), userData)
++{
++}
++
++void WebContextMenuProxyThylacine::showContextMenuWithItems(Vector<Ref<WebContextMenuItem>>&& items)
++{
++    if (RefPtr page = this->page(); page && !items.isEmpty())
++        page->contextMenuClient().showContextMenu(*page, menuLocation(), items);
++}
++
++} // namespace WebKit
++
++#endif // ENABLE(CONTEXT_MENUS)
+diff --git a/Source/WebKit/UIProcess/thylacine/WebContextMenuProxyThylacine.h b/Source/WebKit/UIProcess/thylacine/WebContextMenuProxyThylacine.h
+new file mode 100644
+index 0000000000..cc33600a08
+--- /dev/null
++++ b/Source/WebKit/UIProcess/thylacine/WebContextMenuProxyThylacine.h
+@@ -0,0 +1,50 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include "WebContextMenuProxy.h"
++
++#if ENABLE(CONTEXT_MENUS)
++
++namespace WebKit {
++
++// The engine has no menus of its own: the client of the page shows the items and says which one was taken.
++class WebContextMenuProxyThylacine final : public WebContextMenuProxy {
++public:
++    static Ref<WebContextMenuProxyThylacine> create(WebPageProxy& page, FrameInfoData&& frameInfo, ContextMenuContextData&& context, const UserData& userData)
++    {
++        return adoptRef(*new WebContextMenuProxyThylacine(page, WTF::move(frameInfo), WTF::move(context), userData));
++    }
++
++private:
++    WebContextMenuProxyThylacine(WebPageProxy&, FrameInfoData&&, ContextMenuContextData&&, const UserData&);
++
++    void showContextMenuWithItems(Vector<Ref<WebContextMenuItem>>&&) final;
++};
++
++} // namespace WebKit
++
++#endif // ENABLE(CONTEXT_MENUS)
 diff --git a/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
 new file mode 100644
 index 0000000000..1ab74a1183

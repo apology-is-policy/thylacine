@@ -574,6 +574,9 @@ under `thylacine/`.
   last, whose scale it never gave, or that lists more rectangles than an honest process sends. The area to scroll is cut to the view.
   Upstream has assertions there, which a release build does not make, and would end the client or fill its memory.
 - *Input* is WebKit's own events (`NativeWebMouseEvent`, `NativeWebWheelEvent`, `NativeWebKeyboardEvent` wrap them).
+- *A context menu* is the client's: `WebContextMenuProxyThylacine` hands it the items and the place
+  (`WKPageSetPageContextMenuClient`), and shows nothing when the client has none of that. A page's process that sends a menu
+  without the hit test's result fails a `MESSAGE_CHECK`; the code behind it takes the result for given.
 - *Processes.* `ProcessLauncher::launchProcess` spawns through `posix_spawn`, with the child's end of the channel as
   descriptor 3. `endChild` kills and then waits on a thread of its own: until then the number names nobody else. A child that
   could not be started leaves the other end with no holder, so the connection closes and WebKit takes its
