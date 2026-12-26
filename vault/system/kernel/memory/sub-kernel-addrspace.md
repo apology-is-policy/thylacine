@@ -197,8 +197,13 @@ at L-2; an earlier claim that it did was fiction.
 then the copy was one hold, as long as the program's mappings were many. On the Pi the longest hold
 went from 68 ms to 0.49 for 32,768 mappings with a page in half of them, and from 7.8 ms to 0.13 for
 256 MiB in one mapping; the forks as a whole take 66 to 99 ms and 17. A store that faults while a
-copy runs waits for its end, so for as long as the rest of that fork takes, and for no
-other fork after it.
+copy runs waits for its end, so for as long as the rest of that fork takes. The store can meet the
+next copy too, which may take the leaf out again before the store has run once more: beside 1, 3
+and 8 threads that fork without a pause it met two at most, 18 ms (one boot, 2026-12-26). When a
+copy did not wait for who had been woken it met 1, 5 and 19, and 62 ms.
+An access that needs two pages is worse off, for a copy may take the first while it waits for
+the second (audit round 37, F2). Nothing rules that out; what helps is that a fork which the
+last waiter wakes comes too late to take the page back.
 
 `copy_begin` sets `AddrSpace.copying` to the thread that forks, in a hold that found all of
 this: no other copy runs; nothing of the space is leaving, or a page on its way out would be
@@ -212,21 +217,23 @@ off; and the space maps no memory that another program lent, which no fork copie
   not have the lock. So the list cannot change, and the copy keeps its place in it.
   `addrspace_check_change`, wherever the list or a mapping in it changes, stops the kernel at a
   change by anybody but the forking thread. A change that even a dying thread has to make takes
-  `addrspace_lock_to_finish`. That one waits awake, for a sleep ends at once in a thread that is
-  to die, and with interrupts on: it may come from the way back to EL0, where they are masked,
-  and the fork may be another Proc's on this space, as long as its memory (audit round 36, F1;
-  `fork_copy.exit_waits_unmasked`).
+  `addrspace_lock_to_finish`, a sleep that no death ends (`Thread.death_held`,
+  [[sub-kernel-death]]; ARCH 7.9.1): the fork may be another Proc's on this space, as long as
+  its memory, but it waits for nothing but a CPU (`fork_copy.exit_waits_when_killed`).
 - **A page fault waits too** ([[sub-kernel-fault]]). It would put a writable leaf back on a page
   that the child has already. Under a counted lock it is refused, as a page-in is there. One
   whose page-in from a file began before the copy ends in the middle of it: its leaf is
   read-only, on a page of a Burrow that parent and child share.
 - **Who waits holds copies off**, from the start of its wait until it has had the lock
-  (`addrspace_await_copy`). So the next copy begins after everybody that the last one woke, and
-  threads that fork without a pause keep no sibling from its memory; `copy_begin` waits awake,
-  giving its CPU away. A stop is the exception. A stopped thread parks in its sleep for as long as its
-  debugger or its shell likes, and another Proc may fork the same space. So a stop ends the
-  wait that holds copies off (`stop_unwinds`, [[sub-kernel-rendez]]), and the thread parks in one
-  that does not.
+  (`addrspace_await_copy`), so the next copy begins after everybody that the last one woke. A
+  stop is the exception. A stopped thread parks for as long as its debugger or its shell likes,
+  and another Proc may fork the same space. So a stop ends the wait (`stop_unwinds`,
+  [[sub-kernel-rendez]]), and the thread parks holding nothing off; when it goes on it looks
+  again, and waits as any other if a copy runs (audit round 37, F1; `fork_copy.a_resumed_waiter`).
+- **A fork waits for them asleep** (`copy_begin`), on the same list, and the last one wakes it
+  (`copy_hold_ends`, under `lock`; its walk is as long as the forks that wait). Nobody waits
+  awake for a copy or for its beginning. Two threads that did, in the INTERACTIVE band, would
+  keep the thread they wait for from their CPU for good (audit round 37, F3).
 - **A store through a leaf that is still there goes on.** No lock could stop it. The page has
   not been copied, and the child will have the store.
 - **Three accesses can neither wait nor be refused**, so they hold copies off for their length
@@ -258,7 +265,7 @@ a flag before that, for a fault waits. The walk goes in pieces as well.
 
 Tests: `fork_copy.*` (a sibling thread in the middle of a copy: who waits, who does not, the
 order of its stores, a failure at each piece, an exit, two forks, one fork after another, a
-waiter that dies, one that is stopped, notes beside forks on other CPUs),
+waiter that dies, one that is stopped, one that goes on after a stop, notes beside forks on other CPUs),
 `long_loops.fork_pieces`, `.fork_of_far_pages`, `.fork_of_many_mappings`, `.dying_fork`,
 `.beside_what_leaves`. On the host `tools/test-burrow-ranges.py`, where siblings call anything
 at each pause and the child is held against the parent's memory at the end.
@@ -374,7 +381,8 @@ private images since vote 118, shared anonymous memory since vote 119 -- under
 [[sub-kernel-torpor]]). `leaving` links, under `lock`, what each unmap in progress has taken
 and not yet given back ([[sub-kernel-vma]], `struct vma_gone`); the final drop asserts that it
 is empty. `copying` is the thread whose fork copies the space, or NULL, `copy_holds` counts the
-stretches that hold copies off and those who wait, and `copy_waiters` has who waits, all under `lock`. The claims that mappings have on the account of the space's Proc are not here but in
+stretches that hold copies off and those who wait for the end, and `copy_waiters` has who waits, forks for the
+last of those stretches among them, all under `lock`. The claims that mappings have on the account of the space's Proc are not here but in
 the mappings (MM-2, [[sub-kernel-vma]], [[sub-kernel-retention]]); an account may not be touched
 under `lock`, so a removal hands them to its caller. `addrspace_destroy` calls
 `burrow_payers_lapse` after `vma_drain_in`: the record-paid Burrows only this
@@ -531,20 +539,17 @@ and the I-32 axes bound far below.
 
 ## Performance
 
-`alloc`/`ref`/`unref` are O(1) plus a page-table create/destroy. The clone
-is **three walks of the parent's VMA list** under one lock hold — two full
-passes plus the per-VMA build — and the build inserts each child mapping
-after the last one built (`vma_insert_after_in` through a tail cursor), so
-the whole clone is linear in region count (plus the resident pages each
-Burrow clone shares). It was not linear before 2026-11-14: each child
+`alloc`/`ref`/`unref` are O(1) plus a page-table create/destroy. The clone's build
+inserts each child mapping after the last one built (`vma_insert_after_in` through a
+tail cursor), so the whole clone is linear in region count, plus the resident pages each
+Burrow clone shares. It was not linear before 2026-11-14: each child
 mapping was a `vma_insert_in` walk from the head of the child's list, so a
 clone of N regions visited about N^2/2 nodes -- some 2x10^9 at
 `PROC_VMA_MAX` (65536), an estimate never measured -- while every thread
 asking for the parent's lock waited (audit round 37 P2-1; OPEN-BUGS
 2026-11-14T17:55:58Z). `cow.clone_builds_in_order` pins the build at zero
-walk steps. A `fork` in an address space with tens of thousands of regions
-is still a long hold of the parent's lock, linear now, bounded only by
-`PROC_VMA_MAX`; that is recorded as a seam rather than measured.
+walk steps. The parent's lock is held for 256 mappings, pages or index nodes at a time
+(2026-12-26; times under "The copy goes in pieces").
 
 The counter CAS loops are uncontended in the common case. The COW lock is
 held for a single compare; contention exists only between concurrent

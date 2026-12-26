@@ -970,6 +970,24 @@ static void fork_many(void) {
         FAIL("a fork of %u mappings is refused: %u pages of %u", g_proc[s]->as->vma_count, g_proc[s]->as->page_count, g_proc[s]->as->page_budget);
 }
 
+// An unmap of so many that all but the first of them leave as one run, with a device window
+// behind them, which must not: whatever the seed.
+static void unmap_many_and_a_window(void) {
+    int s = 0;
+    while (s < SPACES && !g_proc[s]) s++;
+    if (s == SPACES) return;
+    g_proc[s]->as->vma_count -= g_count_bias[s];
+    g_count_bias[s] = 0;
+    unmap_range(s, WIN_LO, addr(WIN));
+    look(s, "with nothing mapped");
+    while (g_proc[s]->as->vma_count < 400) many(s);
+    const u64 windows = g_windows;
+    for (u32 k = 0; k < 50 && g_windows == windows; k++) window(s);
+    if (g_windows == windows) FAIL("no device window behind many mappings");
+    unmap_range(s, WIN_LO, addr(WIN));
+    look(s, "with many mappings and a window unmapped");
+}
+
 static void any_call(void) {
     int s = g_depth && rnd(4) ? g_call[g_depth - 1].space : (int)rnd(SPACES);
     if (!g_proc[s]) s = 0;
@@ -1018,7 +1036,7 @@ static void space_end(int s) {
     g_quiet = true;
     for (u32 q = 0; q < 2; q++) if (g_sleeper[q].state == ASLEEP && g_sleeper[q].space == s) wake(q);
     for (u32 q = 0; q < PINS; q++) if (g_pin[q].burrow && g_pin[q].space == s) unpin(q);
-    if (g_held == g_proc[s]->as) (void)sched_yield_hint();
+    if (g_held == g_proc[s]->as) holder_lets_go();
     g_forked[s] = false;
     g_proc[s]->as->vma_count -= g_count_bias[s];
     g_count_bias[s] = 0;
@@ -1060,7 +1078,7 @@ int main(int argc, char **argv) {
         }
         g_fail_structs = g_fail_pages = g_no_room = 0;
         g_may_die = false;
-        if (g_alone && r + 1 == rounds) fork_many();
+        if (r + 1 == rounds) { if (g_alone) fork_many(); else unmap_many_and_a_window(); }
         if (rnd(2)) server(false);          // a mapping of a program's is then the last
         for (int s = SPACES - 1; s >= 0; s--) if (g_proc[s]) space_end(s);
         server(false);
@@ -1079,6 +1097,6 @@ int main(int argc, char **argv) {
              g_ended_inside, g_stores, g_copy_waits);
     printf("ok: %llu calls, %llu pauses, %llu gaps, %llu joins, %llu forks, %llu blocks forked, %llu refused, "
            "%llu died, %llu lent, %llu windows, %llu claims refused, %llu pauses of a copy, %llu copies held off%s; longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_forks, g_blocks_forked,
-           g_refused, g_died, g_claims, g_windows, g_claims_refused, g_copy_pauses, g_gave_way, g_alone ? "" : inside, g_longest[LEAVES], g_longest[FREED], g_longest[STRUCTS]);
+           g_refused, g_died, g_claims, g_windows, g_claims_refused, g_copy_pauses, g_holds_waited, g_alone ? "" : inside, g_longest[LEAVES], g_longest[FREED], g_longest[STRUCTS]);
     return 0;
 }

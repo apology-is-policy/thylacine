@@ -671,9 +671,25 @@ row, which hands the values to a Linux guest as Linux's own.
 
 ## Performance
 
-O(N) per operation against an N of a handful. The tradeoff is stated in the
-header and remains right: an interval tree pays its complexity back only past
-roughly thirty entries per Proc, which nothing here reaches.
+A lookup, an insert and a first-fit walk the sorted list, so each costs what the space has
+mappings; the index under Seams is the cure.
+
+An unmap's one hold, for 32,768 mappings of one page each, two in every GiB, on the Pi (KVM, one
+boot, 2026-12-26, 066a0d360; `measure5` in microseconds):
+
+| Whose memory | The hold | Deciding | Leaves and tables | Longest piece before it |
+|---|---|---|---|---|
+| the program's own, a page at a time | 4,684 | 3,163 | 97 | 1,735 |
+| the same, never touched | 3,201 | 2,168 | 2 | 882 |
+| the program's own, whole blocks | 3,950 | 2,576 | 77 | 1,777 |
+| half of it lent by another program | 3,696 | 2,319 | 104 | 1,778 |
+| half of it a waterhole's | 18,638 | 1,772 | 12,639 | 980 |
+
+With three walks instead of one the first row was 12,607. The last row is the longest hold known:
+16,384 mappings of one waterhole, each in a page table of its own, and each table keeps a leaf
+until the hold ([[sub-kernel-waterhole]]). `PROC_SHARED_MAP_MAX_PAGES` allows twice as many. A table
+that no other memory uses must keep its leaf too: a sibling may map and unmap beside it between
+two pieces, and that unmap gives an empty table back.
 
 ## Prosecution
 

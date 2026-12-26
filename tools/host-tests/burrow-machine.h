@@ -113,29 +113,34 @@ __attribute__((unused)) static void siblings(u32 most, void (*call)(void)) {
 // The wait for the end of a fork's copy (ARCH 6.5). That copy is further up this very stack and
 // cannot go on, so whoever would wait is to die, and leaves the space as it is. A wait that
 // ends is for kernel/test/test_fork_copy.c.
-static u64 g_copy_waits;
+//
+// A fork waits asleep for who holds copies off as well. That one goes on then, and has to wake it.
+static u64 g_copy_waits, g_holds_waited;
+static struct AddrSpace *g_held;                // a space whose copies somebody holds off
+static struct poll_waiter_list *g_wakes_to;
+static void holder_lets_go(void) {
+    struct AddrSpace *as = g_held;
+    g_held   = NULL;
+    g_wakes_to = NULL;
+    addrspace_let_copies(as);
+}
 int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
-    (void)l;
     spin_unlock(lock);
+    if (g_held && l == &g_held->copy_waiters && !g_held->copying) {
+        holder_lets_go();
+        if (g_wakes_to != l) FAIL("the last that held copies off woke no fork");
+        g_holds_waited++;
+        return SLEEP_OK;
+    }
     if (g_thread == g_threads) FAIL("a copy has ended, and a thread waits for it");
     g_dying = true;
     g_copy_waits++;
     return SLEEP_INTR;
 }
 void poll_waiter_list_init(struct poll_waiter_list *l) { (void)l; }
-void poll_waiter_list_wake(struct poll_waiter_list *l) { (void)l; }
-
-// The space whose copies somebody holds off, and goes on when another gives way.
-static struct AddrSpace *g_held;
-static u64 g_gave_way;
-bool sched_yield_hint(void) {
-    struct AddrSpace *as = g_held;
-    if (!as) FAIL("a wait for nobody");
-    g_held = NULL;
-    addrspace_let_copies(as);
-    g_gave_way++;
-    return true;
-}
+void poll_waiter_list_wake(struct poll_waiter_list *l) { g_wakes_to = l; }
+int  proc_stop_sleeper_park(struct Thread *t) { (void)t; FAIL("nobody is stopped here"); return SLEEP_INTR; }
+bool sched_yield_hint(void) { FAIL("nobody waits awake here"); return false; }
 
 struct sched_body sched_body_begin(void) { return (struct sched_body){ 0 }; }
 void sched_body_end(struct sched_body was) { (void)was; }

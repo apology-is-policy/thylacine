@@ -226,10 +226,11 @@ struct AddrSpace {
     struct Thread *copying;
 
     // Threads in a stretch that no copy may begin in (addrspace_hold_copies), and those that
-    // wait for this one's end (addrspace_await_copy). Under lock.
+    // wait for this one's end (addrspace_await_copy). The last wakes who waits to copy. Under lock.
     u32            copy_holds;
 
-    // Who waits for the copy to end. Registered under lock.
+    // Who waits for the copy to end, and forks that wait for copy_holds to be 0. Registered
+    // under lock.
     struct poll_waiter_list copy_waiters;
 };
 
@@ -259,9 +260,8 @@ bool addrspace_lock_change(struct AddrSpace *as);
 // begins before this thread has had the lock, unless it was stopped while it waited.
 bool addrspace_await_copy(struct AddrSpace *as);
 
-// The same for a change that must be made even by a thread that is to die. That one waits
-// awake, with interrupts on, and gives its CPU to whoever is queued there. The copy waits for
-// nothing but a CPU, but it may be another Proc's on this space, and as long as its memory.
+// The same for a change that must be made even by a thread that is to die: no death ends the
+// wait (Thread.death_held).
 void addrspace_lock_to_finish(struct AddrSpace *as);
 
 // Between these two no copy of `as` begins, and none runs. For a stretch whose change, or
@@ -500,8 +500,6 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt);
 #ifdef KERNEL_TESTS
 // Called between two pieces of a copy, with no lock held. NULL takes it out.
 void addrspace_copy_hook_for_test(void (*hook)(struct AddrSpace *src));
-// How often a thread to die has looked again for a copy's end, or has with interrupts masked.
-u32 addrspace_waits_awake_for_test(bool masked);
 #endif // KERNEL_TESTS
 
 // Total lifetime references, including kernel pins. 0 for NULL. Diagnostic

@@ -756,8 +756,8 @@ the held spawn's birth wait, all through `sleep_death_only`
 way round, for a caller choosing whether it may start a wait at all: a death
 can end the thread's sleeps unless it is a kernel thread or held (dev9p's
 clunk, [[sub-kernel-ninep-dev9p]]). All three read one hold,
-`thread_death_held`: `loom_free`'s SQPOLL kthread join (`kthread_join_active`)
-always, and the final close (`exit_close_active`) until a kill finds the Proc
+`thread_death_held`: `death_held` (`loom_free`'s SQPOLL kthread join, and the wait
+for a fork's copy in `addrspace_lock_to_finish`) always, and the final close (`exit_close_active`) until a kill finds the Proc
 already terminating and sets `PROC_FLAG_EXIT_CLOSE_FORCED` (ARCH 7.9.1 part B,
 [[sub-kernel-death]]). Caught delivery stays shut under either flag, forced or
 not: a forced close unwinds as a death, never for a caught note. The latch's walk passes

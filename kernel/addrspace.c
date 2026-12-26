@@ -289,34 +289,53 @@ void addrspace_private_end(struct AddrSpace *as) {
 // The space stands still while a fork copies it (ARCH 6.5; specs/fork_copy.tla).
 // =============================================================================
 
-// The hook is listed in the hold that found the copy running, and the copy's end is a hold
-// before its wake, so none is missed (fork_copy.tla, BUGGY_LATE_REGISTER). Out of line: a
-// page fault comes here from the deepest frames there are. A caught note does not cut the
-// wait short, as none cuts a page-in short (fault.c, userland_demand_page).
-//
-// Whoever waits holds copies off, so the next one begins only when this thread has had the
-// lock: siblings that fork without a pause would keep it from its own memory for good
-// (BUGGY_FORKS_FIRST). But a stopped thread parks in its sleep for as long as its debugger or
-// its shell likes, and the space may be another Proc's too. So a stop ends a wait that
-// holds copies off, and the thread parks in one that does not (BUGGY_STOPPED_HOLDS).
-__attribute__((noinline))
-bool addrspace_await_copy(struct AddrSpace *as) {
+// Asleep until copy_waiters is walked; the lock is let go meanwhile, and held again. False: the
+// thread is to die. The hook is listed in the hold that looked, and what is waited for changes
+// in a hold before its walk, so none is missed (fork_copy.tla, BUGGY_LATE_REGISTER). A caught
+// note does not cut the wait short, as none cuts a page-in short (fault.c, userland_demand_page).
+static bool copy_sleep(struct AddrSpace *as) {
     struct Thread *t = current_thread();
     const bool intr = t->note_interruptible;
     t->note_interruptible = false;
+    const int rc = poll_block_locked(&as->copy_waiters, &as->lock);
+    t->note_interruptible = intr;
+    spin_lock(&as->lock);
+    return rc != SLEEP_INTR;
+}
+
+// Lock held. The last one wakes the forks that wait for it (copy_begin). While a copy runs there
+// are none: they wait for its end, as everybody does.
+static void copy_hold_ends(struct AddrSpace *as) {
+    if (as->copy_holds == 0) extinction("a hold on copies ends that nobody has");
+    if (--as->copy_holds == 0 && !as->copying) poll_waiter_list_wake(&as->copy_waiters);
+}
+
+// Out of line: a page fault comes here from the deepest frames there are.
+//
+// Whoever waits holds copies off, so the next one begins only when this thread has had the
+// lock: siblings that fork without a pause would keep it from its own memory for good
+// (BUGGY_FORKS_FIRST). But a stopped thread is stopped for as long as its debugger or its shell
+// likes, and the space may be another Proc's too. So a stop ends the wait, and the thread parks
+// holding nothing off (BUGGY_STOPPED_HOLDS). When it goes on it looks again.
+__attribute__((noinline))
+bool addrspace_await_copy(struct AddrSpace *as) {
+    struct Thread *t = current_thread();
     bool lives = true;
     while (lives && as->copying) {
         if (as->copying == t) extinction("a fork waits for its own copy");
-        const bool holds = !t->proc || !proc_stop_requested(t->proc);
-        if (holds) as->copy_holds++;
-        t->stop_unwinds = holds;
-        lives = poll_block_locked(&as->copy_waiters, &as->lock) != SLEEP_INTR || t->stop_unwound;
+        if (t->proc && proc_stop_requested(t->proc)) {
+            spin_unlock(&as->lock);
+            lives = proc_stop_sleeper_park(t) != SLEEP_INTR;
+            spin_lock(&as->lock);
+            continue;
+        }
+        as->copy_holds++;
+        t->stop_unwinds = true;
+        lives = copy_sleep(as) || t->stop_unwound;
         t->stop_unwinds = t->stop_unwound = false;
-        spin_lock(&as->lock);
-        if (holds) as->copy_holds--;
+        copy_hold_ends(as);
     }
     if (!lives) spin_unlock(&as->lock);
-    t->note_interruptible = intr;
     return lives;
 }
 
@@ -325,32 +344,15 @@ bool addrspace_lock_change(struct AddrSpace *as) {
     return !as->copying || addrspace_await_copy(as);
 }
 
-#ifdef KERNEL_TESTS
-static u32 g_waits_awake[2];             // looks of a thread to die; [1] with interrupts masked
-static void copy_wait_awake_note(void) {
-    __atomic_fetch_add(&g_waits_awake[0], 1u, __ATOMIC_RELAXED);
-    if (irqs_masked()) __atomic_fetch_add(&g_waits_awake[1], 1u, __ATOMIC_RELAXED);
-}
-u32 addrspace_waits_awake_for_test(bool masked) { return __atomic_load_n(&g_waits_awake[masked], __ATOMIC_RELAXED); }
-#endif
-
-// The caller holds no lock. Another CPU has what is waited for, or this one has it queued.
-static void give_way(void) {
-    if (!sched_yield_hint()) __asm__ __volatile__("yield" ::: "memory");
-}
-
-// A thread that dies on its way back to EL0 comes here with interrupts masked, and another
-// Proc's fork may be as long as its memory (ARCH 8.12).
+// The copy may be another Proc's on this space, and as long as its memory, but it waits for
+// nothing but a CPU. So the wait is a sleep: two threads that waited awake in the band above
+// would keep the copy from theirs.
 void addrspace_lock_to_finish(struct AddrSpace *as) {
-    if (addrspace_lock_change(as)) return;
-    const struct sched_body wait = sched_body_begin();
-    do {
-#ifdef KERNEL_TESTS
-        copy_wait_awake_note();
-#endif
-        give_way();
-    } while (!addrspace_lock_change(as));
-    sched_body_end(wait);
+    struct Thread *t = current_thread();
+    const bool held = t->death_held;
+    t->death_held = true;
+    if (!addrspace_lock_change(as)) extinction("addrspace_lock_to_finish: a death ended the wait");
+    t->death_held = held;
 }
 
 void addrspace_hold_copies(struct AddrSpace *as) {
@@ -376,8 +378,7 @@ bool addrspace_try_hold_copies(struct AddrSpace *as) {
 
 void addrspace_let_copies(struct AddrSpace *as) {
     spin_lock(&as->lock);
-    if (as->copy_holds == 0) extinction("addrspace_let_copies without a hold");
-    as->copy_holds--;
+    copy_hold_ends(as);
     spin_unlock(&as->lock);
 }
 
@@ -388,21 +389,21 @@ void addrspace_check_change(const struct AddrSpace *as) {
 
 // All that has to be so when a copy begins, seen in one hold: nobody else copies the space, nothing of
 // it is leaving, nobody holds copies off, and it maps no memory that another program
-// lent, which a child would have without being counted for it. False with the lock free: refused, or the
-// thread is to die. True with the lock held.
+// lent, which a child would have without being counted for it. It waits asleep for who holds them
+// off: one that only gave its CPU away could keep that thread from it, if it runs in a band
+// above. False with the lock free: refused, or the thread is to die. True with the lock held.
 static bool copy_begin(struct AddrSpace *as) {
     spin_lock(&as->lock);
-    for (;;) {
+    do {
         if (burrow_leaving_finish(as)) return false;
-        if (as->copy_holds == 0) break;
-        spin_unlock(&as->lock);
-        if (thread_die_pending(current_thread())) return false;
-        give_way();
-        spin_lock(&as->lock);
-    }
-    if (as->shared_map_pages) { spin_unlock(&as->lock); return false; }
-    as->copying = current_thread();
-    return true;
+        if (as->copy_holds == 0) {
+            if (as->shared_map_pages) break;
+            as->copying = current_thread();
+            return true;
+        }
+    } while (copy_sleep(as));
+    spin_unlock(&as->lock);
+    return false;
 }
 
 // Called with the lock held, and lets it go.

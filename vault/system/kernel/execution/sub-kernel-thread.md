@@ -313,9 +313,11 @@ self-managing ([[sub-kernel-notes]]; a third byte from the same padding); and si
 unwound one of the thread's frozen reads, so its next console read re-takes the
 reader slot by waiting; the thread sets and consumes it, and exec clears it
 ([[sub-kernel-cons]]); and since 2026-10-07 an exit-close flag in the same
-hole (ARCH 7.9.1): `kthread_join_active`, which `loom_free` sets with save and
-restore around its SQPOLL kthread join so no death reaches that sleep, not
-even the kill that forces a final close ([[sub-kernel-loom]]). A second flag,
+hole (ARCH 7.9.1): `death_held` (`kthread_join_active` until 2026-12-26). While it
+is set no death reaches the thread's sleeps, not even the kill that forces a final
+close. `loom_free` sets it, with save and restore, around its SQPOLL kthread join
+([[sub-kernel-loom]]), and `addrspace_lock_to_finish` around its wait for a fork's copy
+([[sub-kernel-addrspace]]). A second flag,
 `closes_never_wait`, was removed in B-3h's audit round 3: `Dev.close` now waits on no
 thread, so nothing needs to mark one ([[sub-kernel-ninep-dev9p]]). `exit_close_active` has
 one setter again, the at-exit close. The struct size is unchanged at 1760.

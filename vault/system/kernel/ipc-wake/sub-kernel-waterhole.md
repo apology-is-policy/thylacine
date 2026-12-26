@@ -97,16 +97,19 @@ See the contract. A corrupt magic, or a page missing from the map, extincts.
 
 ## Performance
 
-A map of 32,768 pages (128 MiB) took 0.49 to 0.53 ms and its unmap 0.45 to 0.46 ms, three times
-each (2026-12-22, a guest of four CPUs on the Mac under HVF with a second guest beside it).
-Creation is not measured; it zeroes every page. Mapping and unmapping cost one leaf write and one
-broadcast TLB invalidate for each page, under `as->lock`. A map waits for the other CPUs once for
-each 128 pages; an unmap once for all of them, and once for each table it gives back
-(`waterhole.map_waits_by_the_run`; since 2026-12-25, so after the times above).
+On the Pi (KVM, one boot, 2026-12-26) a map of 32,768 pages (128 MiB) takes 6.0 ms and holds
+`as->lock` for 0.08 ms at a time; in one hold it was 6.1 ms. Creation is not measured; it zeroes
+every page. Mapping and unmapping cost one leaf write and one broadcast TLB invalidate for each
+page. A map waits for the other CPUs once for each 128 pages, an unmap once in each hold, and
+once for each table it gives back (`waterhole.map_waits_by_the_run`).
+
+Many small mappings of a waterhole, far from each other, are its dear case: the leaves that stay
+until the unmap's hold make that one 18.6 ms for 16,384 of them ([[sub-kernel-vma]]).
 
 ## Prosecution
 
-- No path may install, clear or change a leaf of a waterhole mapping but its map and unmap.
+- No path may install, clear or change a leaf of a waterhole mapping but its map, its unmap, and
+  the fault that puts back what an unfinished unmap took.
 - The shared-in charge is the whole object's, also for a part: charge and all three
   give-backs ask `vma_shared_in_pages`.
 - `handle_held_give` must refuse while any descriptor is not a slot of that table.

@@ -11,9 +11,14 @@
 //   fork_copy.failed_at_each_piece  no room for the child: no trace, and the waiter goes on
 //   fork_copy.refused_before_any_work   a space with lent memory has no child, and loses no leaf
 //   fork_copy.exit_waits            an exiting thread clears its word after the copy
-//   fork_copy.waits_for_who_holds   a copy begins when nobody holds copies off
+//   fork_copy.waits_for_who_holds   a copy begins when nobody holds copies off, and waits asleep
 //   fork_copy.two_at_once           two threads fork: one after the other, two whole children
+//   fork_copy.waits_once            who waited for a copy goes on before the next one begins
+//   fork_copy.a_stopped_waiter      but one that is stopped keeps no copy off
+//   fork_copy.a_resumed_waiter      until it goes on
+//   fork_copy.notes_beside_forks    a note waits once too, and holds copies off to its frame's end
 //   fork_copy.dying_waiter          a thread that is to die does not wait
+//   fork_copy.exit_waits_when_killed   but for the word that it has to clear
 //   fork_copy.dying_at_the_end      a fork that has copied everything ends as one that is not
 
 #include "test.h"
@@ -579,20 +584,28 @@ void test_fork_copy_exit_waits(void) {
 // The other way round: the sibling is in the stretch where it may not wait, and touches memory
 // at its end, 20 ms after the fork has asked.
 static volatile bool g_fc_held, g_fc_asks, g_fc_copied;
-static bool fc_asks(void) { return __atomic_load_n(&g_fc_asks, __ATOMIC_ACQUIRE); }
+static bool fc_asks(void)   { return __atomic_load_n(&g_fc_asks, __ATOMIC_ACQUIRE); }
+static bool fc_copied(void) { return __atomic_load_n(&g_fc_copied, __ATOMIC_ACQUIRE); }
+static bool fc_fork_sleeps(void) { return __atomic_load_n(&g_fc.main->rendez_blocked_on, __ATOMIC_ACQUIRE) != NULL; }
 static bool fc_holds(struct Proc *p) {
     addrspace_hold_copies(p->as);
+    if (current_thread()->death_held) g_fc.error = "a death reaches the thread again after that call";
     __atomic_store_n(&g_fc_held, true, __ATOMIC_RELEASE);
     const bool asked = fc_until(fc_asks);
     const u64 until = timer_now_ns() + 20000000ull;
     while (timer_now_ns() < until) sched();
-    const bool none = asked && __atomic_load_n(&p->as->copying, __ATOMIC_ACQUIRE) == NULL && !g_fc_copied;
+    const bool none = asked && __atomic_load_n(&p->as->copying, __ATOMIC_ACQUIRE) == NULL && !fc_copied();
     const bool ok   = uaccess_store_u32(g_fc.va, FC_STORED) == 0;
+    if (!fc_until(fc_fork_sleeps)) g_fc.error = "the fork waits for that asleep";
     addrspace_let_copies(p->as);
+    if (!fc_until(fc_copied)) {
+        if (!g_fc.error) g_fc.error = "and is woken when nobody holds copies off";
+        poll_waiter_list_wake(&p->as->copy_waiters);
+    }
     return none && ok;
 }
 static bool fc_held(void) { return __atomic_load_n(&g_fc_held, __ATOMIC_ACQUIRE); }
-static void fc_copies(struct AddrSpace *as) { (void)as; g_fc_copied = true; }
+static void fc_copies(struct AddrSpace *as) { (void)as; __atomic_store_n(&g_fc_copied, true, __ATOMIC_RELEASE); }
 static const char *fc_waits_for_holder(struct Proc *p) {
     g_fc_held = g_fc_asks = g_fc_copied = false;
     g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
@@ -607,6 +620,7 @@ static const char *fc_waits_for_holder(struct Proc *p) {
     if (kid) addrspace_unref(kid);
     if (!fc_until(fc_done)) return "fixture: the sibling ends";
     if (!g_fc.ok)           return "no copy runs while it holds them off, and its store is served";
+    if (g_fc.error)         return g_fc.error;
     if (!whole)             return "and the child, copied after that, has the store";
     return NULL;
 }
@@ -652,6 +666,7 @@ static const char *fc_twice(struct Proc *p) {
     const bool whole = kid && fc_whole(kid, FC_PAGES), stored = next && fc_whole(next, 0);
     if (kid)  addrspace_unref(kid);
     if (next) addrspace_unref(next);
+    if (g_fc.error)         return g_fc.error;
     if (!kid || !next || !g_fc.slept || !g_fc.gaps) return "fixture: two forks, and a sibling that waits for the first";
     if (!ended || !g_fc.ok) return "its store is served";
     if (g_fc_unfair)        return g_fc_unfair;
@@ -678,7 +693,7 @@ static bool fc_stop(struct Proc *p, bool on) {
     proc_table_lock_release(s);
     return sent;
 }
-static bool fc_stops(struct Proc *p) { return fc_stop(p, true) && fc_until(fc_parked) && fc_waiting(); }
+static bool fc_stops(struct Proc *p) { return fc_stop(p, true) && fc_until(fc_parked) && !fc_done(); }
 static const char *fc_stopped(struct Proc *p) {
     g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
     if (!g_fc.peer) return "fixture: a second thread";
@@ -706,6 +721,21 @@ static const char *fc_stopped(struct Proc *p) {
 void test_fork_copy_a_stopped_waiter(void) {
     static const struct fc_case c = { "stores", NULL, fc_store, FC_PAGES };
     const char *err = fc_run(&c, fc_stopped);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// One that goes on before the copy has ended looks again, and is then a waiter as any other.
+static bool fc_counted(void) { return fc_waiting() && __atomic_load_n(&g_fc.p->as->copy_holds, __ATOMIC_ACQUIRE) == 1u; }
+static bool fc_stops_and_goes_on(struct Proc *p) {
+    return fc_counted() && fc_stops(p) && p->as->copy_holds == 0 && fc_stop(p, false) && fc_until(fc_counted);
+}
+static const char *fc_resumed(struct Proc *p) {
+    g_fc.meanwhile = fc_stops_and_goes_on;
+    return fc_twice(p);
+}
+void test_fork_copy_a_resumed_waiter(void) {
+    static const struct fc_case c = { "stores", NULL, fc_store, 0 };
+    const char *err = fc_run(&c, fc_resumed);
     TEST_ASSERT(err == NULL, err);
 }
 
@@ -824,10 +854,9 @@ void test_fork_copy_dying_waiter(void) {
 
 // ---------------------------------------------------------------------------
 // The same Proc is killed and its thread has a word to clear. It dies on its way back to EL0,
-// where interrupts are masked, and the store waits for the other Proc's fork: awake, but not
-// masked, for that is as long as the other's memory.
-static u32 g_fc_awake, g_fc_masked;
-static bool fc_awake(void) { return addrspace_waits_awake_for_test(false) != g_fc_awake; }
+// where interrupts are masked, and the store waits for the other Proc's fork, which is as long
+// as the other's memory. So that wait is a sleep, whether the kill comes before it or in it.
+static bool g_fc_killed_first;
 static void fc_dies_with_a_word(void *arg) {
     (void)arg;
     current_thread()->clear_child_tid = g_fc.va;
@@ -836,20 +865,25 @@ static void fc_dies_with_a_word(void *arg) {
     (void)spin_lock_irqsave(NULL);
     thread_exit_self();
 }
+static bool fc_exits_asleep(void) {
+    const struct Thread *t = __atomic_load_n(&g_fc_other, __ATOMIC_ACQUIRE)->threads;
+    return fc_waiting() && t && __atomic_load_n(&t->rendez_blocked_on, __ATOMIC_ACQUIRE) != NULL;
+}
 static void fc_kills_the_exiting(struct AddrSpace *as) {
     (void)as;
     if (g_fc.gaps++ == 0) {
-        proc_group_terminate(g_fc_other, 0, "killed");
+        if (g_fc_killed_first) proc_group_terminate(g_fc_other, 0, "killed");
         __atomic_store_n(&g_fc_go, true, __ATOMIC_RELEASE);
-        if (!fc_until(fc_awake)) g_fc.error = "the thread to die waits for the copy";
+        if (!fc_until(fc_exits_asleep)) g_fc.error = "the thread to die waits for the copy, asleep";
+        if (!g_fc_killed_first) proc_group_terminate(g_fc_other, 0, "killed");
+        for (u32 i = 0; i < 100u; i++) sched();
+        if (!g_fc.error && !fc_exits_asleep()) g_fc.error = "and no death ends that wait";
     }
     g_fc.early = fc_cleared();
 }
 static const char *fc_exit_killed(struct Proc *p) {
     g_fc_other  = NULL;
     g_fc_go     = false;
-    g_fc_awake  = addrspace_waits_awake_for_test(false);
-    g_fc_masked = addrspace_waits_awake_for_test(true);
     int pid = rfork(RFPROC | RFMEM, fc_dies_with_a_word, NULL), status = -1;
     if (pid <= 0 || !fc_until(fc_there)) return "fixture: a second Proc on the space";
     addrspace_copy_hook_for_test(fc_kills_the_exiting);
@@ -863,12 +897,14 @@ static const char *fc_exit_killed(struct Proc *p) {
     if (!whole || g_fc.gaps < 2)  return "the child has the word as it was";
     if (g_fc.early)               return "which is cleared when the copy has ended";
     if (!fc_cleared())            return "and it is";
-    if (addrspace_waits_awake_for_test(true) != g_fc_masked) return "with interrupts on meanwhile";
     return NULL;
 }
-void test_fork_copy_exit_waits_unmasked(void) {
-    const char *err = fc_run(NULL, fc_exit_killed);
-    TEST_ASSERT(err == NULL, err);
+void test_fork_copy_exit_waits_when_killed(void) {
+    for (u32 i = 0; i < 2u; i++) {
+        g_fc_killed_first = i == 0;
+        const char *err = fc_run(NULL, fc_exit_killed);
+        TEST_ASSERT(err == NULL, err);
+    }
 }
 
 // ---------------------------------------------------------------------------

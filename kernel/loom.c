@@ -1151,9 +1151,9 @@ static void loom_free(struct Loom *l) {
     // memory -- a silent UAF, and the worse half of the reason there is no
     // abandon path.
     //
-    // `kthread_join_active` is that mechanism: while it is set no death
+    // `death_held` is that mechanism: while it is set no death
     // reaches this thread's sleeps -- not even the kill that forces a final
-    // close (ARCH 7.9.1 part B), which makes every OTHER wait of that close
+    // close (ARCH 7.9.1 part B), which makes that close's waits for a server
     // unwind, and under which a join that honoured death would spin right here.
     // Its own flag, not exit_close_active, for exactly that reason: the final
     // close's waits are held only until a kill forces them; this one is held
@@ -1173,11 +1173,11 @@ static void loom_free(struct Loom *l) {
         __atomic_store_n(&l->sqpoll_stopping, true, __ATOMIC_RELEASE);
         wakeup(&l->sqpoll_park);
         struct Thread *self       = current_thread();
-        bool           prev_join  = self->kthread_join_active;
-        self->kthread_join_active = true;
+        bool           prev_join  = self->death_held;
+        self->death_held = true;
         while (!__atomic_load_n(&l->sqpoll_exited, __ATOMIC_ACQUIRE))
             (void)sleep(&l->sqpoll_join, loom_sqpoll_exited_cond, l);
-        self->kthread_join_active = prev_join;
+        self->death_held = prev_join;
         thread_free(l->sqpoll);
         l->sqpoll = NULL;
     }

@@ -416,12 +416,14 @@ struct Thread {
     // console read a wait for a busy slot where it would have been refused.
     // Fits the padding after exit_close_active -- no size change.
     bool               cons_frozen_unwound;
-    // loom_free's SQPOLL kthread join: no death reaches this thread's sleeps
-    // while set, not even a kill that forces the final close -- abandoning the
-    // join frees a live Thread, and a sleep a death refuses would spin the join
-    // in a non-preemptible syscall body. Owner-only; a nested setter saves and
-    // restores. Fits the same padding.
-    bool               kthread_join_active;
+    // No death reaches this thread's sleeps while set, not even a kill that
+    // forces the final close, and none of them may wait for a server. Two set
+    // it: loom_free's SQPOLL kthread join, which abandoned would free a live
+    // Thread, and the wait for a fork's copy by who has to change the space
+    // even as it dies (addrspace_lock_to_finish). A sleep a death refuses would
+    // spin either in a non-preemptible syscall body. Owner-only; a setter saves
+    // and restores. Fits the same padding.
+    bool               death_held;
     // 8a-1b-beta (I-39; docs/DEBUG-FS-DESIGN.md section 4.2; specs/debug_stop.tla):
     // this Thread's OWN debugger park rendez. A thread observing a debugger stop
     // at its EL0-return tail (el0_return_stop_check) parks here via sleep(); the

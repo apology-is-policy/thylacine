@@ -1921,8 +1921,9 @@ static void leaves_go_in(struct AddrSpace *as, const struct Vma *v, u64 at, u64 
 }
 
 // Takes the leaves of all but the last piece of [at, end) out, ahead of a call that needs
-// them gone in one hold. Nobody sees it: a touch puts a leaf back, and that hold takes
-// what it finds. Called with as->lock held. True for a thread that is to die, and then the
+// them gone in one hold. That hold takes what it finds: the last piece, what waterholes keep,
+// and what was touched meanwhile, for a touch puts a leaf back and nobody sees any of this.
+// Called with as->lock held. True for a thread that is to die, and then the
 // lock is free.
 static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end) {
     for (;;) {
@@ -1980,7 +1981,8 @@ bool burrow_leaving_finish(struct AddrSpace *as) {
 }
 
 // Both, for an unmap whose one hold is next: nothing of another's is leaving, and at most a
-// piece of leaves is left in [at, end), but for what was touched since they went. So the
+// piece of leaves is left in [at, end), but for what was touched since they went and for one
+// of each waterhole mapping in each page table (leaves_go_in). So the
 // wait, which is as long as others' unmaps are, comes before the leaves go, and again if
 // something else was taken meanwhile. A sibling that takes something each time makes the
 // call look READY_LOOKS times and no more: then only the wait is left, and what was

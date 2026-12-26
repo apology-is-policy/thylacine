@@ -348,8 +348,10 @@ hangup, leave it orderly. Witnesses: `spawn_root.goes_when_ended` (a Proc that
 serves itself a file over two pipes, holds a lock on it and answers no more, ended
 by one kill and by its parent's end; a plain one waits for the second) and
 `proc.kill_forces_final_close`. `loom_free`'s SQPOLL join does not ride
-`exit_close_active` any more: it sets its own `kthread_join_active`, which
-holds every death, forced or not ([[sub-kernel-loom]]).
+`exit_close_active` any more: it sets `death_held`, which holds every death,
+forced or not ([[sub-kernel-loom]]). So does a thread that has to change its space
+as it dies and finds a fork copying it (`addrspace_lock_to_finish`,
+[[sub-kernel-addrspace]]). Neither waits for a server.
 
 Because the closer reads no death, a stop must not park it either: group death
 clears no stop owner, and a closer parked for a stop would hold the dying Proc

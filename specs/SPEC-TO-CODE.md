@@ -4248,7 +4248,9 @@ lets the space's lock go between two pieces.
 - **`Begin`** -- `kernel/addrspace.c::copy_begin`: the hold that sets
   `AddrSpace.copying`. Not while another copy runs (`burrow_leaving_finish`,
   which also waits until nothing is leaving), nor while `copy_holds` counts a
-  thread between `ExitSays` and its store.
+  thread between `ExitSays` and its store. **`ForkWaits`**: then it sleeps on
+  `copy_waiters` (`copy_sleep`). **`Wakes`**: `copy_hold_ends`, in the hold that
+  leaves nobody who holds copies off.
 - **`Piece`** -- `kernel/burrow.c::burrow_clone_some`, from `clone_lazy`: in one
   hold the leaves of the piece go and its pages are shared.
 - **`Finish`**, **`Fail`** -- the last walk of `addrspace_clone`, which flags
@@ -4259,8 +4261,10 @@ lets the space's lock go between two pieces.
   for a call that changes the mappings: it looks and registers in one hold, then
   sleeps. **`Pass`**: it holds copies off while it waits (`copy_holds`), so the next
   begins only when it has had the lock. **`Park`**: a stop ends that wait
-  (`stop_unwinds`), and the thread parks in one that holds nothing off.
-  `Die`: a thread that is to die does not. `addrspace_check_change`
+  (`stop_unwinds`), and the thread parks (`proc_stop_sleeper_park`) holding
+  nothing off. **`Resume`**: it takes the lock and looks again.
+  `Die`: a thread that is to die does not wait, but in
+  `addrspace_lock_to_finish`, where no death reaches it. `addrspace_check_change`
   stops the kernel at a change that did not ask.
 - **`ExitSays`**, **`ExitStore`** -- `kernel/proc.c::thread_exit_self`:
   `addrspace_hold_copies` while the thread may sleep, then

@@ -1059,7 +1059,10 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    it, that of its last page there. A table with a leaf in it is given back by nobody, neither by this
    call nor by the unmap of other memory in the same 2 MiB. To keep the tables that this call
    empties was not enough for that (audit round 36, F2; `long_loops.lent_comes_back`,
-   `.lent_and_refused`, `.lent_beside_own`). A device window's
+   `.lent_and_refused`, `.lent_beside_own`). So a waterhole that is mapped many times in small
+   parts leaves a leaf of each part to the one hold ([[sub-kernel-vma]] has the times; audit
+   round 37, F4). One leaf for a table that several parts share would not do: a sibling may
+   unmap the part it belongs to. A device window's
    leaves stay. If another call took something meanwhile, both again, four times
    at most (`READY_LOOKS`); then only the wait. The lock stays held after the last of it. A second
    look passes over the pages whose leaves have gone, so in dense memory it does not let the lock
@@ -1126,7 +1129,9 @@ of the list is one per piece, `protect.range_walk_is_linear`. `tools/test-burrow
 `vma.c`, `pagemap.c` and `addrspace.c` on the host at every build: random calls against a
 shadow of every address, more of them at each pause, among them an unmap that falls asleep
 between its hold and its end, and alone never more than 256 leaves
-or 256 pages in one hold. A hold that ends before its wait for the other CPUs is an error. A piece that ends with fewer leaves must have used up the steps
+or 256 pages in one hold. A hold that ends before its wait for the other CPUs is an error, and so
+is the end of the last hold on copies that wakes no fork. Each run ends with an unmap of 400
+mappings and a device window behind them, which may not leave with the others. A piece that ends with fewer leaves must have used up the steps
 that finding them may take. It keeps its own account of who pays for an eager block, and
 forks sealed ones. It models no page tables, files, devices or code, and one thread. Mapped
 files are `tools/test-burrow-files.py`'s, at every build too: with `image.c`, and with

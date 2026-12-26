@@ -1610,10 +1610,11 @@ void notes_mark_self_managing(struct Proc *p) {
     if (notes_table_governs(p)) notes_disposition_reread(p);
 }
 
-// No death reaches this thread's sleeps: loom_free's kthread join always, and
-// the final close until a kill forces it (ARCH 7.9.1 part B).
+// No death reaches this thread's sleeps: with death_held always (two short waits
+// that no server is in), and the final close until a kill forces it (ARCH 7.9.1
+// part B).
 static bool thread_death_held(const struct Thread *t) {
-    if (t->kthread_join_active) return true;
+    if (t->death_held) return true;
     if (!t->exit_close_active) return false;
     const struct Proc *p = t->proc;
     return !(p && (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) &
@@ -1715,9 +1716,9 @@ bool thread_die_pending(struct Thread *t) {
     // dying Proc there; a kill that finds the Proc already terminating sets
     // PROC_FLAG_EXIT_CLOSE_FORCED (proc_group_kill), and from then on the
     // death legs reach the close again, which hands what it cannot finish
-    // to the closer (ARCH 7.9.1 parts B and C). loom_free's SQPOLL kthread
-    // join is held against every death, forced or not: abandoning it frees a
-    // live Thread (kthread_join_active). Only the owning thread sets or
+    // to the closer (ARCH 7.9.1 parts B and C). A wait under death_held is
+    // held against every death, forced or not: loom_free's SQPOLL kthread
+    // join, which abandoned would free a live Thread. Only the owning thread sets or
     // clears either flag and every caller passes self, so the reads need no
     // synchronization; the forced bit is published before the death wake.
     if (thread_death_held(t)) return false;
@@ -1810,7 +1811,7 @@ static bool notes_caught_pending_for(struct Proc *p, const struct Thread *t) {
 VISIBLE_IF_KERNEL_TESTS
 bool thread_caught_note_deliverable(struct Thread *t) {
     if (!t) return false;
-    if (t->exit_close_active || t->kthread_join_active) return false;
+    if (t->exit_close_active || t->death_held) return false;
     // ARCH 8.8.3 (signal(7)'s list): only a wait whose syscall is one a signal
     // may interrupt unwinds for a caught note. Every other wait -- socket(),
     // open(), a regular file's read(), any page-in -- rides the note out and
@@ -1964,7 +1965,7 @@ static void notes_call_rewind(struct exception_context *ctx, const struct Thread
 // re-read refuses, so the wait rides the note out.
 u8 thread_caught_wait_kind(const struct Thread *t, bool caught_ok) {
     if (!caught_ok || !t->note_interruptible || t->in_handler ||
-        t->exit_close_active || t->kthread_join_active)
+        t->exit_close_active || t->death_held)
         return CAUGHT_WAIT_HOLDS;
     struct Proc *p = t->proc;
     if (!p || p == kproc())
