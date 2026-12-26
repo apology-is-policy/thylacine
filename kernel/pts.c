@@ -901,4 +901,22 @@ u64 pts_interaction_test_exchange_next_id(u64 next) {
     spin_unlock(&g_pts_lock);
     return previous;
 }
+
+u32 pts_test_release(void) {
+    u32 freed = 0;
+    for (u32 i = 0; i < PTS_MAX; i++) {
+        struct SrvConn *drop[PTS_BINDINGS_MAX];
+        struct pti_binding *wake = NULL;
+        int ndrop = 0;
+        spin_lock(&g_pts_lock);
+        if (g_pts[i].live) {
+            ndrop = pts_clear_locked(&g_pts[i], drop, NULL, NULL, &wake);
+            freed++;
+        }
+        spin_unlock(&g_pts_lock);
+        pti_wake(wake);
+        for (int k = 0; k < ndrop; k++) srvconn_unref(drop[k]);
+    }
+    return freed;
+}
 #endif

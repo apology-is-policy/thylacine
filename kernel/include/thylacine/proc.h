@@ -3498,6 +3498,8 @@ void proc_test_link_child(struct Proc *parent, struct Proc *p);
 void proc_release_territory_at_exit_for_test(struct Proc *p);
 void proc_test_orphan_rule(struct Proc *dying);
 u32 proc_test_release_leaked(int *pids, u32 max);
+u32 proc_test_children(int *pids, u32 max);
+bool proc_test_kill_child(int pid);
 void proc_test_seat_expire(void);
 u64 proc_test_seat_deadline(u64 *limit);
 void proc_test_seat_limit(u64 limit);
