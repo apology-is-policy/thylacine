@@ -33,7 +33,7 @@ hazards: []
 abis: []
 design: [docs/BROWSER-DESIGN.md, docs/BROWSER-IPC-DESIGN.md]
 created: 2026-09-21
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -56,8 +56,9 @@ WebCore is here (B-5).
 
 The source is NOT vendored. WebKit is about 13 GB; it lives in a sparse,
 partial clone beside the other forks (`~/projects/webkit-thylacine`, branch
-`thylacine`), pinned to `webkitgtk-2.54.0` =
-`5220e80b97a253c60ed899361654142ab5021998`. This directory carries the patch
+`thylacine`), pinned to `webkitgtk-2.54.6` =
+`57bd049a46a7b7259b5c6af5acc9d4ac8322b752`, a release
+of upstream's stable line `webkitglib/2.54`. This directory carries the patch
 series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
 `CHUNK_WEBKIT=y` (default off) builds and bakes it -- the wiring is described in
 [[sub-substrate-build]].
@@ -199,10 +200,10 @@ on another CPU after its previous holder patched. HotSpot's
 `cross_modify_fence` at safepoint exit is the precedent. `build_jsc`
 disassembles the symbol-bearing `jsc` and refuses the build when that function
 holds no `isb` (after checking it disassembled at least eight instructions),
-because no run can show the fence missing. With jump islands off,
-`ARM64Assembler.h`'s three 26-bit branch encoders (`linkJumpOrCall`,
-`replaceWithJump`, `fillNearTailCall`) checked the range only in debug builds
-and masked the offset in release; they `RELEASE_ASSERT` it now. The pool's
+because no run can show the fence missing. A branch out of its 26-bit range
+stops the process: upstream's `unconditionalBranchImmediate`, which every such
+branch goes through (`linkJumpOrCall`, `replaceWithJump`, `fillNearTailCall`),
+has a `RELEASE_ASSERT` on the offset. The pool's
 `static_assert` puts every branch inside the pool in range; the check catches
 a target outside it. The DFG emits ARMv8.0 code only: Pouch compiles for
 `armv8-a`, and `collectCPUFeatures` has no Thylacine arm, so LSE atomics,
@@ -434,9 +435,9 @@ loop's lock and only while the loop polls. Readiness is a level: the callback ru
 turn until it has read, or stopped the monitor. A nested loop leaves out the source whose
 callback started it. `wtf/thylacine/HyphaCalls.{h,cpp}` holds the native calls that Pouch
 has no function for: make a hypha with a chosen queue, offer, claim, drop, and duplicate
-with fewer rights. The patch also mends a fault of upstream's: the loop keeps its timers in WTF's `RedBlackTree`,
-whose `remove()` left the removed node checked pointers to its former children. A timer that had fired
-and outlived the next one then ended the process, `jsc` too.
+with fewer rights. The loop keeps its timers in WTF's `RedBlackTree`, whose `remove()`
+resets the removed node (upstream's since 2.54.6): with checked pointers left to its former children, a timer
+that had fired and outlived the next one would end the process, `jsc` too.
 A loop takes 63 monitors at most (`maxDescriptorSources`), which with the wake pipe is a `poll()` of 64
 entries. The kernel takes more, but keeps only 64 without asking for memory, and the loop has no answer to
 `ENOMEM`: it would spin and call nobody. A connection's own loop has two. `tools/check-webkit-numbers.py`
@@ -684,7 +685,7 @@ gain needs a longer benchmark.
   the deny path. B-2d (patch 0004) has its own row: enumerate every thread
   that writes code and show the thread that next runs it synchronizes its CPU
   first; no multi-instruction rewrite of a range some thread is executing;
-  the 26-bit release checks; the tier gate with the DFG on. gcpark (patch
+  the 26-bit release check, now upstream's; the tier gate with the DFG on. gcpark (patch
   0003) has its own row: prosecute that every
   release of heap access parks and every acquire unparks, that the image is a
   copy covering the callee-saves and the stack to its origin, the exclusion

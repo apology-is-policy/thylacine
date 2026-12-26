@@ -639,7 +639,9 @@ before any syscall, and the engine then runs its interpreter.
 - **No near branch may silently leave the pool.** With jump islands off, the
   three encoders of a 26-bit branch (`linkJumpOrCall`, `replaceWithJump`,
   `fillNearTailCall`) checked the range only in debug builds and masked the
-  offset in release; a target out of range now stops the process. The 64 MiB
+  offset in release; a target out of range now stops the process (our patch at
+  first; upstream's own check in `unconditionalBranchImmediate` since
+  webkitgtk-2.54.6). The 64 MiB
   pool's static assert proves every branch inside the pool in range; the check
   catches a target outside it. A conditional branch is encoded directly only
   when the link step has measured its target in range; otherwise it goes

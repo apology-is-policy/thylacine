@@ -4,8 +4,8 @@ on:
   push:
     branches: ['try/**']
 jobs:
-  port:
-    name: port
+  webcore:
+    name: webcore
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 355
     env:
@@ -15,9 +15,12 @@ jobs:
       WEBKITFORK: /home/runner/projects/webkit-thylacine
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
       - name: tools
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang lld unifdef pkg-config ruby gperf zlib1g-dev autoconf automake libtool > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang lld unifdef pkg-config ruby gperf ccache libegl-dev libgles-dev zlib1g-dev autoconf automake libtool > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
           cat > "$RUNNER_TEMP/step" <<'S'
           #!/bin/bash
           # step NAME CMD...: runs CMD, its output to a file; one line with rc and seconds, the end of the output when red
@@ -51,55 +54,105 @@ jobs:
       - name: unpack the compiler
         if: steps.tc.outputs.cache-hit == 'true'
         run: mkdir -p "$LLVMFORK/build" && tar -I zstd -xf /home/runner/tc.tar.zst -C "$LLVMFORK/build" && "$LLVMFORK/build/bin/clang" --version | head -n 1
+      - name: the sanitizers from the cache
+        id: rt
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/rt.tar.zst
+          key: rt-${{ hashFiles('.b5/llvm.diff') }}
+      - name: the sanitizers' runtimes
+        if: steps.rt.outputs.cache-hit != 'true'
+        run: |
+          v=$("$LLVMFORK/build/bin/clang" -print-resource-dir)
+          "$RUNNER_TEMP/step" rt-configure cmake -G Ninja -S "$LLVMFORK/compiler-rt" -B /home/runner/rt -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$LLVMFORK/build/bin/clang" -DCMAKE_CXX_COMPILER="$LLVMFORK/build/bin/clang++" \
+            -DCMAKE_ASM_COMPILER="$LLVMFORK/build/bin/clang" -DCMAKE_AR="$LLVMFORK/build/bin/llvm-ar" -DCMAKE_RANLIB="$LLVMFORK/build/bin/llvm-ranlib" -DCMAKE_NM="$LLVMFORK/build/bin/llvm-nm" \
+            -DCMAKE_C_COMPILER_TARGET=aarch64-unknown-linux-gnu -DCMAKE_CXX_COMPILER_TARGET=aarch64-unknown-linux-gnu -DCMAKE_ASM_COMPILER_TARGET=aarch64-unknown-linux-gnu -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON \
+            -DCOMPILER_RT_BUILD_BUILTINS=OFF -DCOMPILER_RT_BUILD_XRAY=OFF -DCOMPILER_RT_BUILD_LIBFUZZER=OFF -DCOMPILER_RT_BUILD_PROFILE=OFF -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF -DCOMPILER_RT_BUILD_MEMPROF=OFF -DCOMPILER_RT_BUILD_ORC=OFF \
+            -DCOMPILER_RT_BUILD_GWP_ASAN=OFF -DCOMPILER_RT_INCLUDE_TESTS=OFF "-DCOMPILER_RT_SANITIZERS_TO_BUILD=asan;tsan" -DCMAKE_INSTALL_PREFIX="$v"
+          "$RUNNER_TEMP/step" rt ninja -C /home/runner/rt -j4 install; find "$v/lib" -name '*.a' | head -n 20
+          tar -I 'zstd -T4' -cf /home/runner/rt.tar.zst -C "$LLVMFORK/build" lib/clang
+      - uses: actions/cache/save@v4
+        if: steps.rt.outputs.cache-hit != 'true'
+        with:
+          path: /home/runner/rt.tar.zst
+          key: rt-${{ hashFiles('.b5/llvm.diff') }}
+      - name: unpack the sanitizers
+        if: steps.rt.outputs.cache-hit == 'true'
+        run: tar -I zstd -xf /home/runner/rt.tar.zst -C "$LLVMFORK/build"
+      - name: the libraries from the cache
+        id: libs
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/libs.tar.zst
+          key: libs-${{ hashFiles('.b5/llvm.diff', '.b5/base') }}
       - name: the C library
+        if: steps.libs.outputs.cache-hit != 'true'
         run: '"$RUNNER_TEMP/step" sysroot tools/build.sh sysroot'
       - name: libc++
+        if: steps.libs.outputs.cache-hit != 'true'
         run: '"$RUNNER_TEMP/step" libcxx tools/build.sh libcxx'
       - name: the sources
-        run: '"$RUNNER_TEMP/step" forage tools/forage.sh webkit; for f in codecs libxml2 fonts sqlite openssl curl; do "$RUNNER_TEMP/step" "forage-$f" tools/forage.sh $f || true; done'
+        run: '"$RUNNER_TEMP/step" forage tools/forage.sh webkit; [ -s /home/runner/libs.tar.zst ] || for f in codecs libxml2 fonts sqlite openssl curl; do "$RUNNER_TEMP/step" "forage-$f" tools/forage.sh $f || true; done'
       - name: ICU
+        if: steps.libs.outputs.cache-hit != 'true'
         run: '"$RUNNER_TEMP/step" icu tools/build.sh icu'
       - name: the libraries
+        if: steps.libs.outputs.cache-hit != 'true'
         run: 'for t in codecs libxml2 fonts sqlite openssl curl; do "$RUNNER_TEMP/step" "$t" tools/build.sh $t || true; done'
-      - name: JavaScriptCore
-        run: '"$RUNNER_TEMP/step" jsc tools/build.sh jsc'
+      - name: keep the libraries
+        if: steps.libs.outputs.cache-hit != 'true'
+        run: |
+          ! grep -E '^STEP (codecs|libxml2|fonts|sqlite|openssl|curl|icu) rc [1-9]' "$RUNNER_TEMP/steps"
+          tar -I 'zstd -T4' -cf /home/runner/libs.tar.zst build/sysroot build/pouch/*/stage && ls -la /home/runner/libs.tar.zst
+      - uses: actions/cache/save@v4
+        if: steps.libs.outputs.cache-hit != 'true'
+        with:
+          path: /home/runner/libs.tar.zst
+          key: libs-${{ hashFiles('.b5/llvm.diff', '.b5/base') }}
+      - name: unpack the libraries
+        if: steps.libs.outputs.cache-hit == 'true'
+        run: tar -I zstd -xf /home/runner/libs.tar.zst
+      - name: the whole engine's source and the port
+        run: |
+          cd "$WEBKITFORK" && "$RUNNER_TEMP/step" whole git sparse-checkout add Source Tools/Scripts && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && git diff --cached --stat | tail -n 1; du -sm Source
+      - name: compiled objects from the last run
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.cache/ccache
+          key: cc-${{ github.run_id }}
+          restore-keys: cc-
+      - name: configure
+        run: |
+          gl="$PWD/build/gl/usr"; mkdir -p "$gl/include" "$gl/lib"; cp -r /usr/include/EGL /usr/include/GLES2 /usr/include/GLES3 /usr/include/KHR "$gl/include/"
+          for l in EGL GLESv2; do "$LLVM_PREFIX/bin/llvm-ar" cr "$gl/lib/lib$l.a"; done
+          roots="$PWD/build/gl"; for d in build/pouch/*/stage; do case $d in */freetype-nohb/*|*/lib-tests/*) ;; *) roots="$roots;$PWD/$d";; esac; done; echo "$roots" | tr ';' '\n'
+          "$RUNNER_TEMP/step" configure cmake -S "$WEBKITFORK" -B /home/runner/b -G Ninja -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
+            -DLLVMFORK="$LLVMFORK/build" -DHOSTLLVM="$LLVM_PREFIX" -DTHYLACINE_SYSROOT="$PWD/build/sysroot" "-DTHYLACINE_EXTRA_ROOTS=$roots" -DTHYLACINE_EXTRA_INCLUDES="$PWD/usr/lib/thylajit" \
+            -DICU_ROOT="$PWD/build/pouch/icu/stage" -DCMAKE_BUILD_TYPE=Release -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=OFF -DENABLE_TOOLS=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache || { grep -nE 'CMake Error|Could NOT|missing:' "$RUNNER_TEMP/configure.out" | head -n 40; exit 1; }
+          grep -E 'ENABLE_|USE_' "$RUNNER_TEMP/configure.out" | grep -E ' ON$' | awk '{print $2}' | tr '\n' ' ' | cut -c1-3000
+      - name: build
+        run: |
+          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=6G NINJA_STATUS='[%f/%t %es] '; ccache -z > /dev/null
+          (while sleep 600; do echo "$(date -u +%H:%M:%SZ) $(tail -c 300 "$RUNNER_TEMP/build.out" | tr '\r' '\n' | tail -n 1 | cut -c1-100) | $(free -m | awk 'NR==2{print $7" MB available"}') $(df -m / | awk 'NR==2{print $4" MB disk"}')"; done) &
+          r=0; s=$(date +%s); timeout 270m ninja -C /home/runner/b -j4 -k 0 WebCore > "$RUNNER_TEMP/build.out" 2>&1 || r=$?
+          echo "STEP WebCore rc $r $(( $(date +%s) - s ))s: $(tail -n 1 "$RUNNER_TEMP/build.out" | cut -c1-140)" | tee -a "$RUNNER_TEMP/steps"; ccache -s | head -n 12
+          python3 .b5/errs.py "$RUNNER_TEMP/build.out"
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: /home/runner/.cache/ccache
+          key: cc-${{ github.run_id }}
       - name: every step
         if: always()
         run: |
-          cat "$RUNNER_TEMP/steps"; ls -la build/webkit/stage 2>/dev/null || true; du -sm "$LLVMFORK" build "$WEBKITFORK" 2>/dev/null || true
-          ! grep -v ' rc 0 ' "$RUNNER_TEMP/steps"
+          cat "$RUNNER_TEMP/steps"; ! grep -v ' rc 0 ' "$RUNNER_TEMP/steps"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: port-logs
+          name: webcore-logs
           path: |
             ${{ runner.temp }}/*.out
-            build/pouch/*/*.log
-            build/pouch/*/*/*.log
-            build/icu-host/*.log
+            /home/runner/b/CMakeCache.txt
+            /home/runner/b/cmakeconfig.h
           retention-days: 5
-  upstream:
-    name: upstream
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 355
-    steps:
-      - name: tools
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang lld unifdef pkg-config ruby gperf gettext libglib2.0-dev libharfbuzz-dev libicu-dev libjpeg-dev libpng-dev libwebp-dev libepoxy-dev \
-            libgcrypt20-dev libsoup-3.0-dev libtasn1-6-dev libxkbcommon-dev libxml2-dev libsqlite3-dev zlib1g-dev libfreetype-dev libfontconfig-dev libwpe-1.0-dev libwoff-dev libdrm-dev libgbm-dev libegl-dev libgles-dev \
-            libseccomp-dev > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
-          nproc; free -m | head -n 2; df -m / | tail -n 1
-      - name: source
-        run: |
-          mkdir w && cd w && curl -sSfLO https://wpewebkit.org/releases/wpewebkit-2.54.6.tar.xz && echo "4f13364740c9fb2d406fb838f5d0369cfc7e9e8037fee5f42b3c7283ac36ffcb  wpewebkit-2.54.6.tar.xz" | sha256sum -c && tar xJf *.tar.xz
-      - name: configure
-        run: |
-          cd w && CC=clang CXX=clang++ cmake -S wpewebkit-2.54.6 -B b -G Ninja -DPORT=WPE -DCMAKE_BUILD_TYPE=Release -DENABLE_VIDEO=OFF -DENABLE_WEB_AUDIO=OFF -DENABLE_WEB_CODECS=OFF -DENABLE_MEDIA_STREAM=OFF -DENABLE_MEDIA_RECORDER=OFF \
-            -DENABLE_ENCRYPTED_MEDIA=OFF -DENABLE_WEBDRIVER=OFF -DENABLE_XSLT=OFF -DENABLE_SPEECH_SYNTHESIS=OFF -DENABLE_GAMEPAD=OFF -DENABLE_DOCUMENTATION=OFF -DENABLE_INTROSPECTION=OFF -DENABLE_JOURNALD_LOG=OFF -DENABLE_PDFJS=OFF \
-            -DENABLE_BUBBLEWRAP_SANDBOX=OFF -DENABLE_WPE_PLATFORM=OFF -DENABLE_WPE_LEGACY_API=ON -DUSE_ATK=OFF -DUSE_FLITE=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_LIBHYPHEN=OFF -DUSE_AVIF=OFF -DUSE_JPEGXL=OFF -DUSE_LCMS=OFF \
-            -DUSE_SYSPROF_CAPTURE=OFF > conf.out 2>&1 || { grep -vE '^--' conf.out | tail -n 40; exit 1; }
-          tail -n 3 conf.out; ninja -C b -t targets all | wc -l
-      - name: build
-        run: |
-          cd w; (while sleep 600; do echo "$(date -u +%H:%M:%SZ) $(tail -c 300 build.out | tr '\r' '\n' | tail -n 1 | cut -c1-100) | $(free -m | awk 'NR==2{print $7" MB available"}') $(df -m / | awk 'NR==2{print $4" MB disk"}')"; done) &
-          export NINJA_STATUS='[%f/%t %es] '; for t in JavaScriptCore WebCore ''; do s=$(date +%s); ninja -C b -j4 $t > build.out 2>&1; r=$?; echo "STEP ${t:-all} rc $r $(( $(date +%s) - s ))s: $(tail -n 1 build.out | cut -c1-120)"; [ $r = 0 ] || { grep -E 'error:|Killed' build.out | head -n 20; tail -n 15 build.out | cut -c1-300; exit 1; }; done; du -sm b

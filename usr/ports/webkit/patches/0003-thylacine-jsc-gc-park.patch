@@ -1,8 +1,8 @@
-From 566b6e936abddffcff1ad2187ae4454ca970de96 Mon Sep 17 00:00:00 2001
+From 8911c0f361f187bf55b8009017e1b2b6963a2df8 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Mon, 12 Oct 2026 19:45:00 +0200
-Subject: [PATCH] thylacine: gcpark the conservative scan reads parked stack
- images, never suspends
+Subject: [PATCH 3/8] thylacine: gcpark the conservative scan reads parked
+ stack images, never suspends
 
 OS(THYLACINE): Thread::suspend is unavailable (Pouch has no per-thread
 signal), and the collector's conservative scan suspended every thread in the
@@ -39,10 +39,10 @@ leaves the heap or re-enters it, and read only with the world stopped
  7 files changed, 159 insertions(+), 5 deletions(-)
 
 diff --git a/Source/JavaScriptCore/heap/Heap.cpp b/Source/JavaScriptCore/heap/Heap.cpp
-index 67e317d5bb..490eaf090c 100644
+index 62215a8441..08f51ff545 100644
 --- a/Source/JavaScriptCore/heap/Heap.cpp
 +++ b/Source/JavaScriptCore/heap/Heap.cpp
-@@ -907,6 +907,10 @@ void Heap::assertMarkStacksEmpty()
+@@ -910,6 +910,10 @@ void Heap::assertMarkStacksEmpty()
  
  void Heap::gatherStackRoots(ConservativeRoots& roots)
  {
@@ -53,7 +53,7 @@ index 67e317d5bb..490eaf090c 100644
      m_machineThreads->gatherConservativeRoots(roots, *m_jitStubRoutines, *m_codeBlocks, m_currentThreadState, m_currentThread);
  #if ENABLE(C_LOOP)
      vm().cloopStack().gatherConservativeRoots(roots, *m_jitStubRoutines, *m_codeBlocks);
-@@ -2189,6 +2193,9 @@ void Heap::acquireAccessSlow()
+@@ -2192,6 +2196,9 @@ void Heap::acquireAccessSlow()
          RELEASE_ASSERT(!(oldState & stoppedBit));
          unsigned newState = oldState | hasAccessBit;
          if (m_worldState.compareExchangeWeak(oldState, newState)) {
@@ -63,7 +63,7 @@ index 67e317d5bb..490eaf090c 100644
              handleNeedFinalize();
              m_mutatorDidRun = true;
              stopIfNecessary();
-@@ -2224,6 +2231,10 @@ void Heap::releaseAccessSlow()
+@@ -2227,6 +2234,10 @@ void Heap::releaseAccessSlow()
              newState |= stoppedBit;
          }
  
@@ -74,7 +74,7 @@ index 67e317d5bb..490eaf090c 100644
          if (m_worldState.compareExchangeWeak(oldState, newState)) {
              if (oldState & mutatorHasConnBit)
                  finishRelinquishingConn();
-@@ -2232,6 +2243,18 @@ void Heap::releaseAccessSlow()
+@@ -2235,6 +2246,18 @@ void Heap::releaseAccessSlow()
      }
  }
  
@@ -94,10 +94,10 @@ index 67e317d5bb..490eaf090c 100644
  {
      RELEASE_ASSERT(oldState & hasAccessBit);
 diff --git a/Source/JavaScriptCore/heap/Heap.h b/Source/JavaScriptCore/heap/Heap.h
-index eaa7a00f76..7d98331540 100644
+index 155cfb5ae7..ef10312882 100644
 --- a/Source/JavaScriptCore/heap/Heap.h
 +++ b/Source/JavaScriptCore/heap/Heap.h
-@@ -555,6 +555,9 @@ public:
+@@ -556,6 +556,9 @@ public:
      // on the ParkingLot.
      void releaseAccess()
      {
@@ -107,7 +107,7 @@ index eaa7a00f76..7d98331540 100644
          if (m_worldState.compareExchangeWeak(hasAccessBit, 0))
              return;
          releaseAccessSlow();
-@@ -739,6 +742,10 @@ private:
+@@ -740,6 +743,10 @@ private:
      
      JS_EXPORT_PRIVATE void acquireAccessSlow();
      JS_EXPORT_PRIVATE void releaseAccessSlow();
@@ -354,10 +354,10 @@ index 0fa9323dc1..29b5080d58 100644
      }
  
 diff --git a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
-index e9f6b33897..4301f3dda2 100644
+index 86329b5b37..ee1aac166f 100644
 --- a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
 +++ b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
-@@ -194,8 +194,11 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+@@ -208,8 +208,11 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
  
  #if OS(THYLACINE)
      // Pouch delivers no per-thread asynchronous signal, so there is no handler to install
