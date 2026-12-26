@@ -16,10 +16,11 @@ use crate::vm::Guest;
 const FORMAT: &str = "thylacine guest 1";
 
 // Their names are a build directory's (vm::Guest::of_build).
-const FILES: [&str; 4] = [
+const FILES: [&str; 5] = [
     "kernel/thylacine.bin",
     "ramfs.cpio",
     "disk.img",
+    "fixtures/system.img",
     "fixtures/pool.img",
 ];
 
@@ -83,7 +84,7 @@ fn at(path: &Path, what: impl std::fmt::Display) -> String {
     format!("{}: {what}", path.display())
 }
 
-// The files, each of the four once, and the length and the sum of their bytes together.
+// The files, each of the five once, and the length and the sum of their bytes together.
 fn parse(text: &str) -> Option<(Vec<Packed>, u64, String)> {
     let mut lines = text.lines();
     if lines.next()? != FORMAT {
@@ -507,7 +508,7 @@ mod tests {
     const POOL: u64 = 100 << 20;
     const MANIFEST: &str = "thylacine guest 1\nfile kernel/thylacine.bin 6 1\nrun 0 6\n\
         file ramfs.cpio 5 1\nrun 0 5\nfile disk.img 65536 0\n\
-        file fixtures/pool.img 104857600 2\nrun 0 5\nrun 104857596 4\n\
+        file fixtures/system.img 131072 0\nfile fixtures/pool.img 104857600 2\nrun 0 5\nrun 104857596 4\n\
         end 20 d064d74b176dd74d6abb4b10b12c396e88130e4ca383a95e7a2c0e0c61657b6d\n";
     const DATA: &[u8] = b"kernelramfsfirstlast";
     const SUM: &str = "d064d74b176dd74d6abb4b10b12c396e88130e4ca383a95e7a2c0e0c61657b6d"; // shasum -a 256
@@ -525,6 +526,7 @@ mod tests {
         assert_eq!(read("kernel/thylacine.bin"), b"kernel");
         assert_eq!(read("ramfs.cpio"), b"ramfs");
         assert_eq!(read("disk.img"), vec![0; 65536]);
+        assert_eq!(read("fixtures/system.img"), vec![0; 131072]);
         let pool = read("fixtures/pool.img");
         assert_eq!(pool.len() as u64, POOL);
         assert_eq!(&pool[..6], b"first\0");
@@ -792,6 +794,10 @@ mod tests {
             ("more after its end", format!("{MANIFEST}{END}")),
             ("another length", with("end 20", "end 21")),
             ("a file short", without("file disk.img 65536 0\n")),
+            (
+                "no disk for the system",
+                without("file fixtures/system.img 131072 0\n"),
+            ),
             (
                 "a file twice",
                 with("file disk.img 65536", "file ramfs.cpio 65536"),

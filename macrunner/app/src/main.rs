@@ -126,6 +126,16 @@ struct Boot {
 }
 
 impl Boot {
+    // As its files are now. A person can go to another of their systems between two starts, and one from before
+    // the system's files had a disk of their own has none.
+    fn machine(&self) -> Machine {
+        let mut machine = self.machine.clone();
+        if let Some(home) = &self.home {
+            machine.guest = Guest::as_it_is(&home.system());
+        }
+        machine
+    }
+
     // Where the machine is put away when its window is closed, if it is a person's own.
     fn place(&self) -> Option<Place> {
         let (home, keys) = (self.home.as_ref()?, self.keys.clone()?);
@@ -148,12 +158,14 @@ impl Boot {
     // What its memory belongs to: the helper that runs it, and its disks as they are now.
     fn belongs(&self, helper: &str) -> Result<Belongs, String> {
         let mark = |file: &Path| Mark::of(file).map_err(|e| format!("{}: {e}", file.display()));
+        let machine = self.machine();
         Ok(Belongs {
             helper: helper.into(),
             mac: saved::mac()?,
-            machine: Sum::of(self.machine.kind().as_bytes()),
-            pool: mark(&self.machine.guest.pool)?,
-            disk: mark(&self.machine.guest.disk)?,
+            machine: Sum::of(machine.kind().as_bytes()),
+            system: machine.guest.system.as_deref().map(mark).transpose()?,
+            pool: mark(&machine.guest.pool)?,
+            disk: mark(&machine.guest.disk)?,
         })
     }
 }
@@ -163,6 +175,7 @@ struct Running {
     number: u64,
     helper: Helper,
     build: Option<Result<String, String>>, // which helper that is, for a machine that has a place to be put away in
+    system: Option<Mark>,                  // the disk with the system's files that it was given
     said: Record,
     console: Record,
     _awake: Awake,
@@ -978,7 +991,10 @@ impl Delegate {
         if let Some(Err(why)) = &build {
             eprintln!("thylacine-mac: which helper this is: {why}");
         }
-        let mut argv = boot.machine.argv();
+        let machine = boot.machine();
+        let system = machine.guest.system.as_deref().map(Mark::of).transpose();
+        let system = system.map_err(|e| format!("the disk with the system's files: {e}"))?;
+        let mut argv = machine.argv();
         if waiting.is_some() {
             argv.extend(["-incoming", "defer"].map(String::from));
         }
@@ -1042,6 +1058,7 @@ impl Delegate {
             number,
             helper,
             build,
+            system,
             said,
             console: guests,
             _awake: Awake::new(),
@@ -1061,15 +1078,15 @@ impl Delegate {
         let anew = &self.ivars().anew;
         let mut failed = self.ivars().failed.take();
         loop {
+            let now = helper
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|helper| boot.belongs(helper));
             let found = match place.waits() {
-                Ok(true) => match failed.take() {
-                    Some(why) => Err(No::Now(why)),
-                    None => helper
-                        .as_ref()
-                        .map_err(Clone::clone)
-                        .and_then(|helper| boot.belongs(helper))
-                        .map_err(No::Now)
-                        .and_then(|now| place.load(&now)),
+                Ok(true) => match (failed.take(), &now) {
+                    (Some(why), _) => Err(No::Now(why)),
+                    (None, Ok(now)) => place.load(now),
+                    (None, Err(why)) => Err(No::Now(why.clone())),
                 },
                 Ok(false) => {
                     if anew.borrow().is_none() {
@@ -1081,10 +1098,11 @@ impl Delegate {
                 }
                 Err(e) => Err(No::Now(e.to_string())),
             };
+            let could_start = now.is_ok_and(|now| place.could_start(&now));
             match found {
                 Ok(it) => return Ok(Some(it)),
                 Err(No::Never(why)) => self.throw_away(place, Some(&why))?,
-                Err(No::Now(why)) if self.starts_all_the_same(&why)? => {
+                Err(No::Now(why)) if self.starts_all_the_same(&why, could_start)? => {
                     self.throw_away(place, None)?
                 }
                 // Everything is looked at again.
@@ -1095,8 +1113,8 @@ impl Delegate {
     }
 
     // What the window's closing saved cannot be read now. Whether the person wants to go on without it: if
-    // not, it is tried again.
-    fn starts_all_the_same(&self, why: &str) -> Result<bool, String> {
+    // not, it is tried again. Where a start from the beginning would have to do without the same file, it is no way.
+    fn starts_all_the_same(&self, why: &str, could_start: bool) -> Result<bool, String> {
         eprintln!("thylacine-mac: the machine that was put away cannot be read now: {why}");
         if !self.has_a_person() {
             return Err(format!(
@@ -1105,18 +1123,29 @@ impl Delegate {
         }
         self.appear();
         let what = "Thylacine cannot go on from where it was now";
+        let then = match could_start {
+            true => {
+                "If you start from the beginning, your files are there as they were last written to the disk, \
+                 and what was open and not saved is lost."
+            }
+            false => "Without that, Thylacine cannot start from the beginning either.",
+        };
         let alert = alert(
             self.mtm(),
             what,
             &format!(
-                "It was saved as it was when you closed its window, and it cannot be read now: {why}.\n\nIt stays saved if you try again or quit. If you start from the beginning, your files are \
-                 there as they were last written to the disk, and what was open and not saved is lost."
+                "It was saved as it was when you closed its window, and it cannot be read now: {why}.\n\n\
+                 It stays saved if you try again or quit. {then}"
             ),
         );
-        for title in ["Try Again", "Quit", "Start From the Beginning"] {
+        let ways = &["Try Again", "Quit", "Start From the Beginning"][..2 + could_start as usize];
+        for title in ways {
             alert.addButtonWithTitle(&NSString::from_str(title));
         }
-        eprintln!("thylacine-mac: the person is asked: {what}");
+        eprintln!(
+            "thylacine-mac: the person is asked: {what}: {}",
+            ways.join(", ")
+        );
         if let Some(title) = self.ivars().answers.borrow_mut().pop_front() {
             press(&alert, &title);
         }
@@ -1424,10 +1453,12 @@ impl Delegate {
         if self.number() != Some(number) || done.as_ref().is_err_and(QmpError::is_gone) {
             return;
         }
-        let build = iv.running.borrow().as_ref().and_then(|r| r.build.clone());
-        let (Some(mut saving), Some(Ok(build))) = (iv.saving.take(), build) else {
+        let of_running = |r: &Running| Some((r.build.clone()?, r.system.clone()));
+        let running = iv.running.borrow().as_ref().and_then(of_running);
+        let (Some(mut saving), Some((Ok(build), system))) = (iv.saving.take(), running) else {
             return;
         };
+        let belongs = || boot.belongs(&build)?.of_one_with(&system);
         let window = self.place_of_window();
         let out = done.is_ok();
         // One that has come since the window was closed: Sparkle goes on with what it does.
@@ -1436,7 +1467,7 @@ impl Delegate {
             if update {
                 return Err("a newer version waits, which could not go on with it".into());
             }
-            let now = boot.belongs(&build)?;
+            let now = belongs()?;
             saving.whole(&now, &window).map_err(|e| e.to_string())
         });
         if let Err(why) = whole {
@@ -1451,7 +1482,7 @@ impl Delegate {
         let Some(ended) = self.end_machine() else {
             return;
         };
-        match saving.keep(ended, boot.belongs(&build)) {
+        match saving.keep(ended, belongs()) {
             Ok(n) => {
                 eprintln!(
                     "thylacine-mac: the machine is put away: {} MB",
@@ -2543,8 +2574,14 @@ fn main() {
     } else if home.is_some() || (qmp.is_none() && mac_line.is_none()) {
         match install::own(home) {
             Ok((home, template)) => {
+                let system = home.system();
+                // One that is still to be made will have every file.
+                let guest = match &template {
+                    Some(_) => Guest::in_dir(&system),
+                    None => Guest::as_it_is(&system),
+                };
                 first_run = template;
-                Some((Guest::in_dir(&home.system()), Some(Arc::new(home))))
+                Some((guest, Some(Arc::new(home))))
             }
             Err(e) if print_machine => fail(e),
             Err(e) => {
@@ -2747,6 +2784,60 @@ fn main() {
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+
+    // The one from before the system's files had a disk of their own has them in its pool, and does not start with a
+    // disk that is not there.
+    #[test]
+    fn each_of_a_persons_systems_starts_with_the_disks_that_it_has() {
+        let dir = std::env::temp_dir().join(format!("thylacine-boot-{}", std::process::id()));
+        for (system, files) in [
+            (dir.join("system"), &["pool.img"][..]),
+            (dir.join("system.1"), &["pool.img", "system.img"]),
+        ] {
+            for file in ["kernel/thylacine.bin", "ramfs.cpio", "disk.img"] {
+                std::fs::create_dir_all(system.join(file).parent().unwrap()).unwrap();
+                std::fs::write(system.join(file), "x").unwrap();
+            }
+            std::fs::create_dir(system.join("fixtures")).unwrap();
+            for file in files {
+                std::fs::write(system.join("fixtures").join(file), "x").unwrap();
+            }
+        }
+        let (home, to_make) = install::own(Some(dir.clone())).unwrap();
+        assert!(to_make.is_none());
+        let boot = Boot {
+            machine: Machine {
+                guest: Guest::in_dir(&home.system()),
+                cpus: 4,
+                memory_mib: 2048,
+                sound: false,
+                gl: false,
+                line: None,
+                words: vec![],
+            },
+            log_dir: dir.clone(),
+            logs: OnceCell::new(),
+            line_dir: None,
+            home: Some(Arc::new(home)),
+            keys: None,
+        };
+        let seen = || {
+            let words = boot.machine().argv().join(" ");
+            let belongs = boot.belongs("helper").unwrap();
+            let said =
+                ["system.img", "thylacine.system-disk=", "pool.img"].map(|w| words.contains(w));
+            (said, belongs.system.is_some())
+        };
+        let before = seen();
+        boot.home.as_ref().unwrap().take(1).unwrap();
+        let after = seen();
+        boot.home.as_ref().unwrap().take(1).unwrap();
+        let back = seen();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(before, ([false, false, true], false));
+        assert_eq!(after, ([true, true, true], true));
+        assert_eq!(back, before);
+    }
 
     #[test]
     fn what_becomes_of_the_machine_when_its_window_is_closed() {
