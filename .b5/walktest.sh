@@ -211,6 +211,11 @@ js=second() => siblings: where it leads | web/taken.html?came# | - | 1/2
 forward => yields: here | /one/taken.html?yields# | /one/ | 2/2
 back => came: here | web/taken.html?came# | - | 1/2
 STEPS
+# The first half alone. plant.py has the website keep back what its page writes into the entry, and it must learn no more by that.
+run tells --taken <<STEPS
+open=$L?yields#then=siblings&$its => yields: waits | /one/taken.html?yields# | /one/ | 1/1
+js=second() => siblings: where it leads | web/taken.html?came# | - | 1/2
+STEPS
 run inherits --taken <<STEPS
 open=$L?yields#then=inherits&$its => yields: waits | /one/taken.html?yields# | /one/ | 1/1
 js=second() => inherits: where it leads | web/taken.html?came# | - | 1/2
