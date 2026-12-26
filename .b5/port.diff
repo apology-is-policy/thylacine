@@ -1062,10 +1062,10 @@ index 815baec..9b471b2 100644
      void clearHSTSCache(PAL::SessionID, WallTime modifiedSince);
 diff --git b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
 new file mode 100644
-index 0000000..4d7a6c9
+index 0000000..29228dd
 --- /dev/null
 +++ b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,227 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1163,6 +1163,8 @@ index 0000000..4d7a6c9
 +            entry.value.modified.secondsSinceEpoch().secondsAs<uint32_t>(), ' ', entry.value.includesSubdomains ? '1' : '0', '\n');
 +    }
 +    auto text = builder.toString().utf8();
++    // Only Cocoa's browser makes the directory before it names it to this process.
++    FileSystem::makeAllDirectories(FileSystem::parentPath(m_path));
 +    auto newPath = makeString(m_path, ".new"_s);
 +    if (FileSystem::overwriteEntireFile(newPath, byteCast<uint8_t>(text.span())) != text.length() || !FileSystem::moveFile(newPath, m_path)) {
 +        FileSystem::deleteFile(newPath);
@@ -3290,10 +3292,10 @@ index 0000000..79a2428
 +} // namespace WebKit
 diff --git b/Source/cmake/OptionsThylacine.cmake b/Source/cmake/OptionsThylacine.cmake
 new file mode 100644
-index 0000000..21f139c
+index 0000000..bc6d1a3
 --- /dev/null
 +++ b/Source/cmake/OptionsThylacine.cmake
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,123 @@
 +# The Thylacine port: WebKit2 over curl, OpenSSL, Skia on the CPU, FreeType, HarfBuzz and fontconfig, static, for aarch64-thylacine (Pouch).
 +set(PORT Thylacine)
 +
@@ -3332,6 +3334,11 @@ index 0000000..21f139c
 +        add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
 +    endif ()
 +    find_package(WebP REQUIRED COMPONENTS demux)
++    # A static libwebp does not name the library that it converts colours with.
++    if (CMAKE_SYSTEM_NAME STREQUAL "Thylacine")
++        find_library(SharpYuv_LIBRARY sharpyuv REQUIRED)
++        target_link_libraries(WebP::libwebp INTERFACE "${SharpYuv_LIBRARY}")
++    endif ()
 +    find_package(ZLIB 1.2.11 REQUIRED)
 +    # Skia and WebCore include these two by their system names and link them as files. Each library has a root of its own here.
 +    include_directories(SYSTEM ${EGL_INCLUDE_DIRS} ${Fontconfig_INCLUDE_DIR})
@@ -3445,10 +3452,10 @@ index 0000000..dd8075f
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git b/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000..d775ae6
+index 0000000..09bb1af
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,251 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3476,6 +3483,9 @@ index 0000000..d775ae6
 +
 +// pagepaint URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
 +// Ends with 0 only when the page finished loading, its view was told that pixels changed, and the picture was written.
++#if defined(HAVE_CONFIG_H) && HAVE_CONFIG_H && defined(BUILDING_WITH_CMAKE)
++#include "cmakeconfig.h"
++#endif
 +#include <WebKit/WKContext.h>
 +#include <WebKit/WKContextConfigurationPlayStation.h>
 +#include <WebKit/WKContextConfigurationRef.h>
