@@ -46,6 +46,8 @@ MUTANTS = [
     ("a-handle-is-kept", "    (void)t_close(s);\n    return rc;\n", "    return rc;\n", "a fresh pool"),
     ("the-path-stays", "    path[len] = 0;\nout:", "out:", "a directory of the system's cannot be read"),
 ]
+# These write past a buffer, which a sanitized build reports before the case can fail.
+REPORTED = {"a-path-ends-late": "global-buffer-overflow"}
 def cut(text, a, b):
     assert text.count(a) == 1 and text.count(b) == 1, (a, text.count(a), text.count(b))
     return text[text.index(a):text.index(b)]
@@ -66,6 +68,7 @@ def main():
             if a.sanitize: cmd += sanitizer_cc.SANITIZE
             sanitizer_cc.build(cmd, a.logs / (name + "-build.log"))
             r = subprocess.run([str(exe)], capture_output=True, text=True, errors="replace", timeout=15); (a.logs / (name + ".log")).write_text(r.stdout + r.stderr)
-            sanitizer_cc.check(name, r, want)
+            report = REPORTED.get(name) if a.sanitize else None
+            sanitizer_cc.check(name, r, report or want, by_sanitizer=bool(report))
             print("PASS " + name + (": " + want if want else ""), flush=True)
 if __name__ == "__main__": main()

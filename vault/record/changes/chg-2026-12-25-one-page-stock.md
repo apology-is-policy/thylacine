@@ -4,7 +4,7 @@ type: chg
 title: "Each CPU parks single pages alone; a 2 MiB block goes back to the buddy at once"
 date: 2026-12-25
 arc: arc-boosty
-commits: []
+commits: ["5a991da38", "b556f59be", "f92082714", "1ea39d3e3", "9e1734d31", "eb251fbdc"]
 touched:
   - sub-kernel-mm-phys
   - sub-kernel-mm-slub

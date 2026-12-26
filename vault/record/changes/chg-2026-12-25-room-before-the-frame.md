@@ -4,7 +4,7 @@ type: chg
 title: "A 9P request waits for a tag and for room before its frame is built"
 date: 2026-12-25
 arc: arc-boosty
-commits: []
+commits: ["be997e6b7", "59b3ced21", "f229ea9ae", "4e9eb1e5f", "bb55cc207", "b8c3d7265", "79efed2d7", "64cf3ad00", "ea1a67f6c", "d843c6de7", "9531f0231", "dc44e2fce", "66406feb0", "af633d719", "52d15e6db", "99892f6f9"]
 touched:
   - sub-kernel-ninep-client
   - sub-kernel-ninep-session
