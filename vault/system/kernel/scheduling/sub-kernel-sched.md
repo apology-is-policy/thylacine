@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-23
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -46,6 +46,29 @@ machinery around it.
   which `preempt_check_irq` leaves to the EL0 return (ARCH 8.12). The loop
   over a transfer's steps calls it, since one call moves up to 2 GiB
   ([[sub-kernel-syscall-dispatch]]). Test: `sys_prw.a_long_call_gives_way`.
+- `sched_loop_pause(i)` — the same for a loop whose length the caller's program
+  chose, asked after step `i`: every `SCHED_LOOP_STRIDE` (256) steps it takes the
+  switch that was asked for, then looks for a death. True means the thread is to
+  die, so the loop stops and undoes what it did. It extincts under a counted spin
+  lock whether or not a switch is due, so a caller that holds one is found by its
+  first long call. Callers: the eager attach, the populate, the waterhole
+  ([[sub-kernel-burrow]]), the two copies out of a file that may be cached
+  (`mmap_eager_copy`, exec's writable segments), `SYS_ICACHE_SYNC`, and
+  `burrow_piece_pause`: the decommit, and the leaves that go ahead of an unmap, a
+  protect, a `MAP_FIXED`, a fork and the end of a code region. Tests: `long_loops.*`, `waterhole.making_one_gives_way`.
+- `sched_loop_offer(i)` — the same stride for a free, which cannot stop half way
+  and does not know who called it: it takes the switch in a syscall body that holds
+  no counted spin lock, and is nothing anywhere else. A thread that is not in a
+  syscall is preempted by the tick and needs no offer. Callers: the pages of a
+  dead Burrow ([[sub-kernel-burrow]]), what an unmap took and gives back, the mappings
+  and the tables of a dead space ([[sub-kernel-vma]], [[sub-kernel-mmu]]). Tests: `long_loops.last_drop`,
+  `.small_burrows`, `.drain_of_mappings`, `.tables`.
+- `sched_body_begin()`, `sched_body_end(was)` — around a stretch as long as its program
+  chose, where a thread runs with interrupts masked. Between them it runs like a syscall
+  body: marked, so that the offers above count, and with interrupts served. The end puts
+  both back as they were. The caller holds no lock. Callers: the last close of a dying Proc
+  and the release of its namespace ([[sub-kernel-death]]), and a page fault's last drop of
+  a Burrow ([[sub-kernel-fault]]). Tests: `long_loops.exit_close`, `.drop_by_a_fault`.
 - `sched_tick()` — called from every timer IRQ. Ages the slice and, at
   expiry, requests preemption.
 - `preempt_check_irq()` — called from the IRQ-return and syscall-return

@@ -5,8 +5,8 @@
 // at boot from contiguous RAM just past the kernel image; sized
 // dynamically based on DTB-discovered RAM. Linked-list pointers in
 // struct page back the buddy allocator's per-order free lists; the
-// magazine layer (mm/magazines.c) layers on top of buddy without
-// touching struct page directly.
+// magazine layer (mm/magazines.c) stacks pointers to single pages in
+// front of them.
 
 #ifndef THYLACINE_PAGE_H
 #define THYLACINE_PAGE_H
@@ -77,7 +77,11 @@ struct page {
     // lock: two sharers of one page hold DIFFERENT Burrow locks, so no
     // per-Burrow lock could serialise the break's decide. See cow.h.
     u32 cow_share;
-    void *slab_freelist;        // SLUB: head of free objects in this slab
+    // Which of these: PG_SLAB, or a table of a user address space, which is never a slab's.
+    union {
+        void *slab_freelist;    // SLUB: head of free objects in this slab
+        u64   table_lines;      // the table's cache lines that hold a valid entry (arch/arm64/mmu.c)
+    };
     // Which of these a block holds is the head page's flags: PG_SLAB or PG_SPONSORED,
     // never both, because a slab comes from alloc_pages and is never sponsored.
     union {
@@ -110,7 +114,7 @@ _Static_assert(sizeof(struct page) == 48,
 // Allocation flags (caller-passed to alloc_pages / kpage_alloc).
 //
 // Per ARCHITECTURE.md §6.3. KP_NOWAIT: the caller can do without, so a
-// refusal comes at once, with blocks still parked in the CPUs' magazines.
+// refusal comes at once, with pages still parked in the CPUs' magazines.
 // The other two are accepted but no-op until later phases:
 //   - KP_DMA wants a < 4 GiB PA; v1.0 has a single zone (already low
 //     PA) so the flag is satisfied unconditionally.

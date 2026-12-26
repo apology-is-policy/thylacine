@@ -630,7 +630,7 @@ void test_srvconn_bulk_ring_class(void) {
     // bulk-class frame whole on the empty bulk ring -- the boot-wedge
     // regression: a stale default-cap `freeb` bound in
     // srvconn_client_send_frame made a 128 KiB Twrite frame "not fit"
-    // (65536 - count vs n), so client_send_flow EAGAIN-spun forever on
+    // (65536 - count vs n), so its sender EAGAIN-spun forever on
     // the FIRST bulk write (the fsbench hang). 96 KiB > the old 64 KiB
     // cap; must be accepted whole, frame-atomically, in ONE call.
     {

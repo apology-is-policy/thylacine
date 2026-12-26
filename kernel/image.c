@@ -31,15 +31,17 @@
 // stands, so a handle_count==1 entry has NO in-flight mapper and mapping_count
 // cannot rise.
 //
-// One reference is taken without g_image_lock: the last unmap of an image whose
+// Two references are taken without g_image_lock. The last unmap of an image whose
 // session nobody else holds turns its mapping into a handle, in one hold of
 // v->lock, and drops that handle once it holds no lock
-// (burrow_release_mapping_settled_deferred). The counts are read here one after
-// the other and without v->lock, so {2,0} can be read as {1,0}. The eviction is
-// good all the same: that reference maps nothing and reads no page, the slot is
-// cleared under the lock, so no lookup finds the Burrow again, and which of the
-// two unrefs is the last is decided under v->lock. Only the number that
-// image_cache_reclaim_dev returns can then be one too many.
+// (burrow_release_mapping_settled_deferred). And a fault pins the image over its
+// read, while a sibling may unmap it. The counts are read here one after the other
+// and without v->lock, so {2,0} can be read as {1,0}. The eviction is good all the
+// same: the first maps nothing and reads no page, the second reads into a page of
+// its own and finds no mapping to put it in; the slot is cleared under the lock, so
+// no lookup finds the Burrow again; and which of the unrefs is the last is decided
+// under v->lock. Only the number that image_cache_reclaim_dev returns can then be
+// one too many.
 //
 // So the victim's burrow_unref OUTSIDE the lock frees at most once. Lock order:
 // g_image_lock -> v->lock (burrow_ref/unref take v->lock); never the reverse (the
@@ -51,6 +53,7 @@
 #include <thylacine/extinction.h>
 #include <thylacine/image.h>
 #include <thylacine/page.h>          // PAGE_SIZE
+#include <thylacine/sched.h>         // sched_loop_offer
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>         // struct Spoor + spoor_clunk + SPOOR_MAGIC + qid
 #include <thylacine/types.h>         // SIZE_MAX
@@ -148,6 +151,15 @@ static int find_install_slot(void) {
         }
     }
     return victim;
+}
+
+// The entry goes, under g_image_lock. Its reference is the caller's to drop, past the lock.
+static struct Burrow *entry_leave(struct image_entry *e) {
+    struct Burrow *b = e->burrow;
+    b->cached = false;
+    e->used   = false;
+    e->burrow = NULL;
+    return b;
 }
 
 struct Burrow *image_lookup_or_create(struct Spoor *spoor, u64 file_offset,
@@ -261,7 +273,7 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
     // Install. The cache KEEPS the construction ref (=1); bump for the caller (=2).
     struct Burrow *victim = NULL;
     if (g_image[slot].used) {
-        victim = g_image[slot].burrow;       // detached here; unref'd outside the lock
+        victim = entry_leave(&g_image[slot]);
         g_image_evictions++;
     }
     burrow_ref(fresh);                        // the caller's handle ref (cache keeps the original)
@@ -274,6 +286,7 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
     g_image[slot].file_offset = file_offset;
     g_image[slot].size        = size;
     g_image[slot].burrow      = fresh;
+    fresh->cached             = true;
     g_image[slot].lru         = ++g_image_clock;
     g_image_creates++;
     spin_unlock(&g_image_lock);
@@ -297,8 +310,8 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
 // on the next pick. The entry stays cached, and empty once every page has
 // gone; the next mapper pages it in again (the Plan 9 imagereclaim shape: the
 // Image outlives its pages). Returns the pages freed. Runs in the
-// allocating context under whatever that holds (as->lock for a fault or an
-// attach); takes g_image_lock -> v->lock -> the buddy, never the cache's own
+// allocating context under whatever that holds (as->lock for a
+// fault); takes g_image_lock -> v->lock -> the buddy, never the cache's own
 // allocation path, and allocates nothing.
 static u32 image_cache_reclaim(u32 want) {
     u32 freed = 0;
@@ -306,11 +319,11 @@ static u32 image_cache_reclaim(u32 want) {
     while (freed < want) {
         // The least recently used IDLE entry that still holds pages. An idle
         // entry ({1,0}) gets no user under g_image_lock -- the file header's
-        // eviction proof: a mapper must pass through this lock first, and the one
-        // reference taken without it touches no page -- so the strip below, under
-        // the lock, runs against a map nothing else can reach: no PTE names its
-        // pages (the last mapping's teardown cleared them), no fault is filling
-        // it (a filler holds a handle ref).
+        // eviction proof: a mapper must pass through this lock first, and neither
+        // reference taken without it puts a page of the image into a page table --
+        // so the strip below, under the lock, takes pages that no PTE names (the
+        // last mapping's teardown cleared them). A fault that still pins it, read
+        // here as idle, finds no mapping when it looks again under as->lock.
         int victim = -1;
         u64 best = (u64)-1;
         for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
@@ -334,6 +347,7 @@ static u32 image_cache_reclaim(u32 want) {
 #define IMAGE_RECLAIM_BATCH 8
 int image_cache_reclaim_dev(int dc, u64 devno) {
     int total = 0;
+    u32 gone  = 0;
     for (;;) {
         struct Burrow *victims[IMAGE_RECLAIM_BATCH];
         int nv = 0;
@@ -343,14 +357,14 @@ int image_cache_reclaim_dev(int dc, u64 devno) {
                 continue;
             struct Burrow *b = g_image[i].burrow;
             if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0) {
-                victims[nv++]     = b;
-                g_image[i].used   = false;
-                g_image[i].burrow = NULL;
+                victims[nv++] = entry_leave(&g_image[i]);
                 g_image_evictions++;
             }
         }
         spin_unlock(&g_image_lock);
         for (int i = 0; i < nv; i++) {
+            // Between two images: one may be too short to offer the CPU itself.
+            if (gone++ > 0) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
             // An open file, or another window of the same one, holds on to the
             // Spoor, and then this entry gives nothing back.
             if (spoor_keep_is_last(victims[i]->spoor)) total++;
@@ -380,9 +394,7 @@ int image_cache_evict_idle_for_test(void) {
             continue;
         struct Burrow *b = g_image[i].burrow;
         if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0) {
-            victims[nv++] = b;
-            g_image[i].used   = false;
-            g_image[i].burrow = NULL;
+            victims[nv++] = entry_leave(&g_image[i]);
         }
     }
     spin_unlock(&g_image_lock);

@@ -530,6 +530,12 @@ image that a machine has open: it asks for an fcntl lock itself, since QEMU's lo
 server's do not see each other on Linux, and `qemu-img info` does not refuse on macOS. The lock lasts
 as long as the script or its server does, and is gone when the script returns. The library
 has the four steps for any scenario: `lc_pool`, `lc_disk`, `lc_cut_power` and `lc_start_says`.
+`THYLACINE_POOL_KEY` names another key than the build's, which a copy of the system's disk needs.
+
+All lanes read one `system.img` (`lc_system_disk`), since no machine can write to it. `ls-system-disk` gives the pool
+a file of the host owner's in a directory of the system's, takes it away again, and holds the disk's sum after three
+starts against the one before. `ls-system-disk-no` starts without that disk, without the pool, with a disk of zeros and
+with one of another build: each start has to say its line and end. It needs no login, so any image will do.
 
 `ls-lean-accounts` is for an image without the start's probes and skips on any other.
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default

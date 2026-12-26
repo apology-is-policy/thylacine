@@ -2055,7 +2055,7 @@ memory.
 
 | Spec action | Implementation site |
 |---|---|
-| `Take(s)` | a sync op's `alloc_tag(s, false)` in `p9_session_send_*`, behind `client_await_tag_locked` -> `client_drain_until_free_tag` (TP-2) |
+| `Take(s)` | a sync op's `alloc_tag(s, false)` in `p9_session_send_*`, behind `client_await_frame_locked` (TP-2; ARCH 21.13) |
 | `ReplySync(s)` | `demux_frame_locked` dispatching a sync reply into the op's result (TP-1) |
 | `Die(s)` / `Rflush(s)` | `client_run`'s `CLIENT_WAIT_DIED` abandon (`p9_session_send_flush`) / the ownerless Rflush arm of `demux_frame_locked` |
 | `Submit(a)` / `ReplyAsync(a)` | `p9_client_submit_async` (refused `-P9_E_AGAIN` past `P9_ASYNC_MAX`, TP-3) / the async arm of `demux_frame_locked` |
@@ -2097,8 +2097,8 @@ a slot is owed).
 | Spec action | Implementation site |
 |---|---|
 | `Take(s)` | `p9_session_send_walk` / `_walkgetattr`'s `slot_reserve` (the slot starts `slot_unsent`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` |
-| `WPush(s)` / `CPush(s)` | `client_send_flow`'s whole-frame push (before a pending stop parks it) or `p9_client_submit_async`'s, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
-| `WTakeBack(s)` / `CTakeBack(s)` | `CLIENT_SEND_NEVER` -> `client_take_back_unsent_locked` (`abort_unsent` frees a walk's slot; `retract_unsent` re-binds a Tclunk's fid) + a progress signal; `KClose(s)` the closer kthread's Tclunk for the handed fid |
+| `WPush(s)` / `CPush(s)` | `client_push_locked`, in the hold of `c->lock` that built the frame (ARCH 21.13: `Take` and the push are one step of a blocking sender, so the model allows more than the code does), or `p9_client_submit_async`'s, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
+| `WTakeBack(s)` / `CTakeBack(s)` | none of a blocking sender's since ARCH 21.13; `p9_client_submit_async` takes a refused frame back in the hold that built it (`p9_session_retract_unsent`; no signal, since nobody saw the slot taken); `KClose(s)` the closer kthread's Tclunk for the handed fid |
 | `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`; `BUGGY_REFUSE_AT_ONCE` = the as-built `return -1` -> `-P9_E_IO` |
 | `Recv(s)` | `P9_SLOT_OWED` -> `client_pump_or_park_locked` (reader when none is active); with `P9_SLOT_STAGED` the waiter parks (`client_park_for_progress_locked`); `BUGGY_PUMP_STAGED` pumps on STAGED too |
 | `ReplyWalk(s)` | `slot_bind` / `clear_outstanding` -> `slot_release` |
@@ -2145,6 +2145,56 @@ TLC 2026-11-25, `-workers 1 -lncheck final`; the FT-3 remodel 2026-12-15 on thyl
 clean cfg listed as buggy each fail it). Regressions: the kernel tests
 `9p_client.full_fid_*` (`full_fid_staged_slot_parks` is `BUGGY_PUMP_STAGED`'s)
 and the device witness `ls-fid-table`, red on the as-built kernel.
+
+## send_room.tla — a 9P request waits for a tag and for room before it is built (2026-12-25; model-first)
+
+Written before the code of ARCH 21.13. One session: threads that send small and
+large frames and wait for the answers, async requests that go at once or not at all
+and may never be answered, a server that reads its ring in order and answers what it
+has read when it likes, one reader at a time. Tags are counted (`9p_client.tla` owns
+their identity, `tag_pool.tla` the shares and the memory), fid slots are
+`fid_table.tla`'s.
+
+Extended the same day by audit round 25, whose findings F1, F2 and F6 it could not show:
+a reply may come in two parts (`Parts`), a note may interrupt a call, which then waits for
+room for its Tflush holding its request's tag (`Noted`, `HeldBack`), and another thread may
+give a tag back with no reply (`Kept`; in the code it is a fid slot).
+
+| Spec action | Implementation site (`kernel/9p_client.c`) |
+|---|---|
+| `Send(t)` | `client_await_frame_locked` returns 0, then the build and `client_push_locked` in the same hold of `c->lock` |
+| `Wait(t)` | the same loop with a tag or room missing: `client_pump_or_park_locked` with `room` = the frame's size when room is missing |
+| `Read(t)` / `RoomFirst(t)` | `client_reply_or_need_locked`: `NEED_READ`, then `do_reader_recv_frame` with `now` until a frame is whole / `NEED_ASK` with room (`BUGGY_TO_THE_END`: a recv that blocks for the rest of a frame) |
+| `Wake(t)`, `WakeAll`, `WakeRoom` | `send_progress` and `send_waiters_list`; the hook that `send_ready` files on the transport's room list |
+| `Give`, `WakeGiven` | `p9_session_drop_held` or `p9_session_fid_unqueue`, then `client_send_progress_signal`: heard by a parked waiter and by one that reads and does not lack room (`BUGGY_READER_DEAF`: by the parked alone) |
+| `Note(t)`, `Send(t)` from `fwant` | a caught note ends `client_wait`; `client_flush_wait`: `p9_transport_send_ready` for `P9_TFLUSH_LEN`, the build and the push in one hold, else `client_pump_or_park_locked` (`BUGGY_FLUSH_DEAF`: `room` 0) |
+| `SendAsync(a)` | `p9_client_submit_async`, which takes a refused frame back in the hold that built it |
+| `Leave(t)` | a death, or a stop that never ends: `client_self_dying`, `client_debug_stop_park`; from the flush wait the request's tag stays taken until its answer |
+
+Bounds: three threads (two of them send large frames), one async request, two sends
+each, a ring of 4 units, 3 tags; `torn` has 4 tags, `flush` a ring of 3, `given_back` 2 tags
+of which another thread holds one, the `tight` two a ring of 2. The buggy cfgs that hang
+have one send each, which is enough to show it, and so have `flush` and `torn_flush`, which are
+three times the size of the others with two (`flush` holds with two as well: 444,680 distinct
+states, 43 minutes on thyla-pi).
+Checker: `specs/check-send-room.sh`.
+
+| Cfg | Verdict | States |
+|---|---|---|
+| `send_room.cfg` | clean: TypeOK, Cleared, RingHolds, PushFits, TagsHold; SyncProgress; every reply may come in two parts | 170,671 distinct |
+| `send_room_relay.cfg` | clean, with a server that answers a large request only when it has read a small one | 155,719 distinct |
+| `send_room_torn.cfg` | clean, with a server that stops inside the reply to a large request until it has read a small one | 103,526 distinct |
+| `send_room_flush.cfg` | clean, FlushProgress too: a call whose reply the server holds is interrupted | 29,736 distinct |
+| `send_room_torn_flush.cfg` | clean, FlushProgress too: a call is interrupted whose reply comes in two parts | 35,767 distinct |
+| `send_room_given_back.cfg` | clean: a tag that another thread gives back with no reply | 107,522 distinct |
+| `send_room_tight_ends.cfg` | clean: a ring that one large frame fills, and competitors that stop | 110,357 distinct |
+| `send_room_tight.cfg` | SyncProgress violated, as accepted (ARCH 21.13 part 7): small senders that never stop keep the large frame out | 28,299 distinct |
+| `send_room_buggy_ask_apart.cfg` | PushFits violated (tag and room asked in two holds) | 1,321 distinct |
+| `send_room_buggy_reply_only.cfg` | SyncProgress violated (a parked waiter that only a reply wakes) | 6,638 distinct |
+| `send_room_buggy_pump_blocks.cfg` | SyncProgress violated (a reader that lacks room blocks in the transport) | 6,622 distinct |
+| `send_room_buggy_to_the_end.cfg` | SyncProgress violated (a reader that lacks room blocks for the rest of a reply) | 7,443 distinct |
+| `send_room_buggy_reader_deaf.cfg` | SyncProgress violated (what another thread gives back wakes the parked alone) | 7,520 distinct |
+| `send_room_buggy_flush_deaf.cfg` | FlushProgress violated (the wait for a Tflush's room wakes on replies alone) | 30,384 distinct |
 
 ## net_poll.tla — net-6b (the dev9p.poll readiness bridge); rewritten for #98 (the SAMPLE/ARM split, 2026-09-28; spec-first re-enabled, model-first)
 
@@ -2357,7 +2407,7 @@ Spec action ↔ impl mapping (`kernel/dev9p_poll.c` unless noted):
   is that entry, and the job's Twrites are not modelled (they precede the
   Tclunk on the same closer, so `CloserSend` still clunks each entry once).
   That is the safety half; the liveness half weakens (below).
-- `CloserSend` = `closer_serve` -> `closer_send` -> `p9_client_clunk_async` on a
+- `CloserSend` = `closer_serve` -> `p9_client_clunk_async_for` on a
   closer thread (kproc, never dying); the entry's session reference keeps the
   client alive until it is dropped after the send. Its weak fairness is the
   closer pool's liveness: a session with pending closes is served by one
@@ -3952,7 +4002,7 @@ second invariant and why both buggy cfgs are judged on it.
   .., p->as, ..)` charges the node pages it allocates to the SAME address space
   (a refused charge installs nothing and takes the graceful per-Proc
   terminate). Metadata rides the slot it indexes -- not modelled separately.
-- **`Decommit(b, s)`** -> `kernel/burrow.c::burrow_decommit_in`
+- **`Decommit(b, s)`** -> `kernel/burrow.c::release_in_pieces`
   (`SYS_BURROW_DECOMMIT` 84): take, free, uncharge per slot; the mapping kept.
 - **`Detach(b, s)`** -> `kernel/vma.c::vma_detach_range_in`, phase 3:
   `burrow_release_lazy_range_in(as, v, lo, hi)` over the overlap BEFORE the
@@ -3967,6 +4017,19 @@ second invariant and why both buggy cfgs are judged on it.
   piece, `vma_detach_range_in(.., extra_vmas = 1, ..)` the window (which
   releases the window's slots of the OLD Burrow), insert. F5 closed by
   construction: there is no second copy of the release to forget.
+- **`Unmap(a)`, `ReplaceLeft(a)`** (2026-12-25, the long unmap) ->
+  `kernel/vma.c::detach_in` without `at_once`, from `vma_unmap_in` and
+  `vma_replace_gone_in`: past the first 256 pages a mapping goes onto
+  `vma_gone.leaving` with its pages, its charge and its hold on the Burrow.
+  The one hold that decides the refusals also takes the range.
+- **`ReleaseLeft(m)`** -> `kernel/vma.c::vma_leaving_piece_in`, called by
+  `kernel/burrow.c::burrow_gone_end` before the call returns, and by
+  `ready_in` before a fork copies and before another long unmap takes its
+  range. The model's guard on
+  `Extend`, nothing of the Burrow leaving, is `burrow_lazy_extend`'s
+  `maps != maps_here`: a mapping that is leaving counts in `mapping_count`
+  and not in the list. Witnesses: `long_loops.mapped_where_it_leaves`,
+  `.beside_what_leaves` (the fork), `.detach_pieces`, `.map_over_in_one_step`.
 - **`FreeIfLast`** -> `burrow_free_internal` (`pagemap_destroy` with the COW
   put): Proc-agnostic, refunds nothing. The load-bearing fact.
 - **The address space's death** (not modelled: one address space that never
@@ -4041,15 +4104,14 @@ model too: its Burrows have a fixed number of slots and no handles
 may reuse any live Burrow, a superset of the kernel's neighbour.
 
 Gate: `specs/check-capacity.sh`. `capacity.cfg` clean, pinned at
-**625 distinct and 5785 generated states** (4 addresses x 2 Burrows; the
-generated count is the pin that sees an action change -- without `Extend`
-it is 5001, with the distinct count unmoved);
+**121841 distinct and 1219489 generated states** (4 addresses x 2 Burrows; the
+generated count is the pin that sees an action change that adds no state);
 `capacity_buggy_replace_orphans.cfg` and `capacity_buggy_detach_no_refund.cfg`
 must each violate `NoOrphan` with `ChargeConserved` listed ahead of it and
 HOLDING -- a run that reported the counter instead would mean the model no
 longer says the counter is blind; `capacity_buggy_extend_alias.cfg` must
 violate `NoAlias` with `ChargeConserved`, `NoOrphan` and `ZeroRead` ahead of
-it and holding.
+it and holding, and so must `capacity_buggy_extend_over_leaving.cfg`.
 
 ## `payer.tla` -- the payer record: pages that outlive the mapping that faulted them (vote 119, 2026-11-14)
 
@@ -4069,16 +4131,17 @@ against that tree. The vault note is spec-payer.
 - **`Fork(p, c)`** -> `kernel/addrspace.c::clone_one_vma`, the
   `BURROW_TYPE_ANON_SHARED` arm (and the FILE arm, for a private image): the
   child's VMA names the parent's Burrow (`vma_alloc` takes the mapping ref)
-  with `flags = src->flags & VMA_FLAG_MAX_MASK` -- no `VMA_FLAG_COW`, no
-  `VMA_FLAG_PAYER`. Nothing is charged. `vma_is_cow` is false for it, so the
+  with `flags = src->flags & VMA_FLAG_MAX_MASK` -- no `VMA_FLAG_COW` -- and a
+  stake of the child's own (`vma_alloc_clone`): no `pays`, no leaf. The model's
+  `flagged[sp]` is that stake's `pays`. Nothing is charged. `vma_is_cow` is false for it, so the
   parent's leaves stay writable.
 - **`Charge(sp, s)`** -> `arch/arm64/fault.c`, the shared arm's miss (and
   `file_install_locked` / `file_cluster_install_slot` for an image):
   `burrow_mint_charge(v, p->as, exempt, 1)` under `g_payer_lock` --
   `mint_payer_locked` picks the payer, a lapsed record makes the faulter the
   payer at `owed = payer_charge_pages`, `paid_link_locked` links it -- then
-  `payer_adopt_if_due` (`vma_payer_adopt_in`: each unflagged mapping's leaves
-  uninstalled and refunded, the flag set) before anything can bail. The
+  `payer_adopt_if_due` (`vma_payer_adopt_in`: the leaves the space's stake
+  counts refunded, and left where they are, `pays` set) before anything can bail. The
   model's `Charge` adopts atomically with every charge; the image cluster
   charges its read-ahead slot by slot after the faulting slot, so it adopts
   again after the read-ahead (audit round 35 F2: a read-ahead charge can make
@@ -4097,8 +4160,8 @@ against that tree. The vault note is spec-payer.
   frees its page and `burrow_mint_refund(v, 1)` refunds whoever pays NOW (the
   image fills' loser arms: `demand_page.file_private_single_fill_loser_refunds`,
   `..._cluster_loser_refunds`, audit round 38 F2). Then
-  the leaf, at step 5: charged (`addrspace_charge_pages`) iff
-  `!(vma->flags & VMA_FLAG_PAYER)`. A node the slot's path lacks is one more
+  the leaf, at step 5: charged iff the space does not pay (`vma_leaf_charge_in`).
+  A node the slot's path lacks is one more
   `Charge` -- `record_node_charge`, all the path's nodes or none, through
   `mint_payer_locked` like a page, so it can make the hand-over -- and a node
   a racer made unnecessary is a loser's refund (`record_node_uncharge`); a
@@ -4107,10 +4170,10 @@ against that tree. The vault note is spec-payer.
   no second unit kind.
 - **`Hit(sp, s)`** -> the shared arm's resident hit: `payer_adopt_if_due`, then
   the leaf on the same rule.
-- **`Uninstall(sp, s)`** -> `kernel/vma.c::vma_uninstall_range_in`, the
-  per-leaf refund for an unflagged mapping of a record-paid Burrow (reached
-  from the phenotype's `MADV_DONTNEED` over a shared range, the protect paths,
-  the adopt itself).
+- **`Uninstall(sp, s)`** -> `kernel/vma.c::vma_uninstall_one_in`, the
+  per-leaf refund in a space that does not pay for the Burrow
+  (`vma_leaves_refund_in`; reached from the phenotype's `MADV_DONTNEED` over a
+  shared range, and the protect and unmap paths).
 - **`Unmap(sp, s)`** -> `vma_detach_range_in`: the uninstall (above), then NO
   release -- `lazy_release_admits` admits `ANON_LAZY` alone -- then the
   geometry. The whole mapping's drop is `vma_free_settled_deferred`; the last
@@ -4143,14 +4206,15 @@ cap, exemption or pool -- they bound how much is charged, never to whom (the
 shared arm's nodes ARE charged to whom the record says, vote 121, and so are
 a private image's, vote 124, as the `Install` row maps them); the
 descriptor's lifetime (the host fixture's); and no geometry below "which slots
-a space maps", so a split's carriage of the payer flag, the protect paths and
+a space maps", so the one stake of a cut mapping's pieces, the protect paths and
 the fixed overlay are the kernel tests'. A space's own steps are atomic in the
 model because its `as->lock` serializes them; only the mint is split, at the
 two locks it takes in turn.
 
 Gate: `specs/check-payer.sh`. `payer.cfg` clean (three spaces, two slots),
-15603 distinct and 89443 generated states, pinned at the first TLC run
-(2026-11-14); the seven buggy cfgs each violate their named
+15827 distinct and 90131 generated states (TLC, 2026-12-26, and an explorer written apart;
+15603 and 89443 while the
+adoption took the leaves out, until 2026-12-25); the seven buggy cfgs each violate their named
 invariant -- three of them with a law that must HOLD listed ahead
 (`loser_keeps_charge`: ChargeExact; `unmap_releases`: RecordIsResidency and
 ChargeExact; `unmap_lapses`: ChargeExact).

@@ -22,6 +22,49 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (leda): a request waits holding nothing, and a long call gives way
+
+What follows B-4 (how confined processes talk): three branches in one turn, on main c1155c8d4 (merged first with b6bd0bc69). Opus 5.6. The operator's votes 24, 25 and 27 to 29.
+
+**What came out.** A 9P request waits for its tag and for room in the ring before it is built, so a slow server no longer makes each waiting thread keep a copy of its frame, up to 128 KiB that no limit counted (`room-first`). The page allocator's stock for each CPU holds single pages alone (`one-stock`). A system call whose length its program chooses, an unmap above all, gives the CPU and the address space's lock away as it goes, and the hand-over of the payment for shared memory is one short step (`long-loops`). ARCHITECTURE.md says all three (6.3, 6.5, 8.1, 21.13, 25.4, I-32).
+
+**Numbers.** On the Mac, in one run of an hour and twenty minutes on d25e235ea (the merge with main c1155c8d4 in it): the ci bake, 3137 of 3137 kernel tests and the whole boot, 421 of 421 host legs, a planted fault red by its test between two green controls, 50 SMP boots without a failure (default on 1, 4 and 8 CPUs, UBSan on 4 and 8), and the three console pictures. On the Pi, the merged tip: 3137 of 3137 kernel tests and the whole boot; 30 planted faults in the merged parts, 28 red by their own test, one by an earlier test of the same thing, one green by design. Audit round 35, on what the merge brings together and nothing else, 0/0/0/3 (Opus 5.6 on Opus). The kernel stack: 13,200 of 13,312 bytes.
+
+**Wrong turns.**
+- "100 KiB left" for the UBSan kernel was measured on its first link. The build links twice, and the second link adds a symbol table of about 270 KiB, with which the kernel was 168 KiB too large. The linker then took the file away and the script around it ended with 0, so nobody was told. The tests are compiled without inlining now, which brings the room back, and the script ends with 1.
+- The first cure for that was `-Os` for the tests. It makes the compiler call memcpy and memset, which this kernel does not have. A size measured without a look for missing symbols is a size of something that does not link.
+- test-user-tables.py was green for days and read freed memory in each run, in the program's own bookkeeping and not in the kernel's code. My helper ran it without `--sanitize`, and the gate runs it with. The helper runs it as the gate does now.
+- Git merged main's new test of the poll pump without a conflict into a file whose fixture had moved to the heap. The compiler found it. Where a buffer becomes a pointer, `sizeof` of it compiles in silence, so those were looked for by name.
+- main's check of the kernel stack named a function that this branch had split in two, and said "gone". I gave the working half the old name back, without looking whether the other half still had it. It had: a wrapper that the compiler takes in. The build failed, the check measured the old file, and only its odd answer showed it. The rule names the working half now.
+- On the Pi I removed an old boot tree of mine to make room, and my own script copied the image from there. The second copy was in place, so nothing was lost. I had looked at what was in it and not at who read it.
+
+- The first start of this landing turn stopped at one of 421 host legs, in a test that had come to main two hours before: a planted fault writes a byte past a buffer, and in the sanitized run the sanitizer speaks first. It had been run plain. That is the mistake of my test-user-tables.py in another place, on the same day. The same start showed that my lanes for planted faults copied three directories of the kernel's sources and not lib/, so a new function of main's did not link there.
+- I started five copies of the stack check side by side to save time, on a Mac with 8 GB where guests ran. Three took a minute instead of 17 seconds and two did not end in three.
+
+**Decisions of the operator.** Votes 27 to 29, 2026-12-26: the text of ARCHITECTURE.md for a long unmap (6.5), for who pays (25.4, I-32) and for the end of a page fault (8.1), each as recommended.
+
+**Not covered.** corona planted 26 faults in the same files on top of this branch, and four got past its tests: two mappings that differ in their stake alone, two ways to lose what an unmap has already gathered, and a lent mapping let out of the hold. The tests for them are written and land with the memory accounts. No model has the wait for room and the starved server together; round 35 put them side by side by reading. main's check of the kernel stack counts once a ring of calls that can go round twice (an image ends a session, whose successor ends with more images); by hand its worst is about 12,600 bytes, and the tool's tables have no word for it yet. The copy of an address space at a fork is still one step, 68 ms on the Pi for 32,768 mappings, and so is the unmap of memory that another program lent, 27 ms for 16,384 pages. Both stand in the list of open bugs.
+
+## 2026-12-26 (aux): the system's files on a disk of their own, and six tools that say what was lost
+
+The Mac runner arc, for the beta (vote M143), on main b6bd0bc69. Opus 5.6. The design first, then the build, joey, the harness and the Mac app; before them a change of Stratum's block device.
+
+**What came out.** A bake makes two pools. The system's is read-only and the same for everybody, and joey puts it into the tree behind what the host owner has. An image without the second disk starts as it always did. Whoever makes the machine names both slots, and a disk of another build ends the start with one line.
+
+**Numbers.** Kernel tests 3073 of 3073. Nine scenarios on the full test image, git-shell skipped for want of a git in it. The image for people: 255 MiB packed, its first start and ls-people pass, 248 tests of the app and the twelve legs of boot.sh. To the first question 1.55 s with two disks and 1.54 with one (medians of eight). The two servers hold 7.0 MiB in a session where the one held 7.7, and 109 MiB after a build with Go on both images; each may cache up to 128 MiB.
+
+**Wrong turns.**
+- Two file servers in one machine were taken for granted in the first sketch. Stratum's driver claimed the whole bank of 32 slots, so the second would not have started. It claims the page of its own slot now, which is also what a seam in the vault had been waiting for since August.
+- The pool's server took the highest slot with a disk. With a system disk and no pool that is the system's, which would have been served for writing. Beside a system disk nothing starts now without both slots in words.
+- A scenario waited for words that nobody prints, twice, and a review found it twice by reading. The first look in a guest was made without a bake, for which the Mac had no room: the ready image's disk cloned twice, and from each copy went what belongs on the other.
+- The first full image did not start, though every part of it had been green. The kernel's table of services had 16 places, a name keeps its place until the next boot, and a start of the test image posts 17: the second file server's was one, and a probe that I had landed the same morning another. The stand-in image was older than that probe. A throwaway kernel printed the names as they were taken; there are 24 places now, which is what fits into the two pages that a registry has always had. A budget that all programs of a start share is measured on a full image and on the merged tree, or not at all.
+
+**Decisions of the operator.** M143, 2026-12-25: a read-only disk from the beta on, and every later Stratum opens every format that was given out.
+
+**Beside it.** halcyon, lantern, manual, nocturne-vol, sntp and https say when their result was not taken, as the coreutils do since this morning.
+
+**Not covered.** The update itself, the copy from before it and the way back (section 7 of docs/SYSTEM-DISK-DESIGN.md); four questions for the operator stand in its section 9. If the second server dies later, nothing starts it again. No scenario asks sntp and https; they were run once by hand against servers on the net. Whether the second server's memory stays small over a long session was not measured, only its limit is known.
+
 ## 2026-12-26 (aux): a kept copy under every name of its file, and output that nobody took
 
 The Mac runner arc, station 6, on main fa768852d. Opus 5.6. Three defects that reviews had found beside their subject.

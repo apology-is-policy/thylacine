@@ -50,7 +50,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The fid cap check (2026-12-15)
 
@@ -81,8 +81,9 @@ counted too low, and nothing says so: whoever writes one adds its row.
 
 Three tables hold what a graph cannot know, a reason in each row: `ONLY` (an indirect call's
 receiver is one device), `NEVER` (what is not reached below a function: a walk closes no
-connection), `HELD` (the reference dropped there is not the last). A row that keeps nothing out
-fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
+connection), `HELD` (the reference dropped there is not the last). The pipe ends of a pipe mount are in
+no row of `NEVER`: whoever holds the last file of its session closes them, an unmap too. A row that
+keeps nothing out fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
 small kernel of its own, with sums worked out by hand.
 
 It needs `llvm-objdump` and `llvm-symbolizer` (`LLVM_PREFIX`) and the `-g` that every kernel build has.
@@ -100,7 +101,7 @@ the build. A limit that the kernel has raised prints a note and stops nothing.
 
 Produce the bootable image: kernel ELF + flat binary, the native and Rust
 userspace, the pouch POSIX sysroot, the Go GOROOT, the Clade toolchain, the
-`ramfs.cpio` initrd, and the Stratum `pool.img` + `system.key` twins.
+`ramfs.cpio` initrd, and two Stratum pools with their keys: `pool.img` and `system.img`.
 
 ## Contract
 
@@ -379,7 +380,7 @@ rebuild empties `build/pouch`) is spent on a build that cannot finish;
 `build_stratumd` and `build_stratum_host_tools` refuse again on their own paths,
 and the host tools' stale check reads a refused source as stale, so the `pool`
 step reaches the refusal rather than taking tools built from the old tree as
-current. `THYLACINE_MKFS_PRESERVE=1` with both files present is decided before
+current. `THYLACINE_MKFS_PRESERVE=1` with a bake's five files present is decided before
 the stale check: it runs no host tool and needs no source. The stale check
 watches `third_party/` too, since BLAKE3 and xxHash are compiled into the
 tools. The same file drops a Stratum build directory (`build/host-stratum`,
@@ -388,8 +389,11 @@ since CMake refuses to configure it and the directory is only a cache; trees
 are compared by their real paths (`CDPATH` ignored, a name starting with a dash
 still a name), and nothing is dropped for a refused source, so a `STRATUM_SRC`
 that is briefly wrong costs no warm build. (A checkout pulled to the new layout
-drops its dirs once, since they were configured from its `v2/`.) A tree that is
-gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
+drops its dirs once, since they were configured from its `v2/`.) A directory
+whose cache names another place is dropped as well: it came with a `build/`
+copied from another worktree, and CMake refuses it the first time a newer
+Stratum makes the tools stale, which can be days after the copy. A tree or a
+place that is gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
 `cd` into it is caught, never left to end the build without a word, and a cache
 that cannot be read is kept for CMake to report. `test-stratum-src.sh` runs
 these rules against made-up checkouts (each call of the build-dir rule as
@@ -465,6 +469,17 @@ pointing at the wrong pool → `STM_EBADTAG` at mount. That mismatch is "the
 year-long 'AEGIS corruption' ghost." The `pool` target therefore couples the
 two, and the `kernel`/`all` chain regenerates both together so they always
 agree.
+
+**A bake makes two pools** (`docs/SYSTEM-DISK-DESIGN.md`). `disk_of <path>` says which of them a path
+belongs to: `system.img` has what no guest changes (`/goroot`, `/manual`, `/deck`, `/etc/ssl`, `/lib`
+without `/lib/aurora` and `/lib/pouch-links`, whose times a boot probe sets), `pool.img` the rest, and a few
+directories are on both. Every write of the bake goes through `on_disk`, which asks it, and a path that it does
+not know ends the build. `test-builder-paths.py` asks it before a bake for every path that the script names, and
+whether the directory of each is on the same disk. Each pool has its own
+key and its own stratumd while the bake runs. `fixtures/system-disk.version` is the text of the system
+disk's `/thylacine-version`, with a number drawn for the bake; it and `system-disk.key` go into the ramfs, and
+joey refuses a disk with another text ([[sub-stratum-boot]]). A run with `PRESERVE=1` keeps the pair. With one of
+the five files missing it stops and touches none, since a bake would delete a pool that was to be kept. No guest writes to `system.img`, so it has no `.baked-snapshot` twin.
 
 **`ramfs.cpio` is not re-baked by `disk` or `userspace`.** The devramfs
 holds the PRE-PIVOT binaries — joey's boot chain and every probe that runs
@@ -1180,7 +1195,7 @@ and the other ports are outside it.
 `build/` layout: `kernel/` and `kernel-undefined/` (parallel sanitizer
 trees, so the production CMake cache is never clobbered), `sysroot/`,
 `go/goroot/`, `clade/stage/`, `fixtures/{pool.img,system.key}` + their
-`.baked-snapshot` twins, `ramfs.cpio`, `disk.img`.
+`.baked-snapshot` twins, `fixtures/{system.img,system-disk.key,system-disk.version}`, `ramfs.cpio`, `disk.img`.
 
 ## Concurrency
 
@@ -1396,6 +1411,10 @@ its acceptance one variable away. A boot from the tree is never touched. Until
 then nothing ran it, and it went stale for nine days: f48fc214c made run-vm.sh
 declare an MSI controller for GICv3 under hvf, and the check still wanted none
 (fixed in 35af3e4ce). The operator put it in the build (vote M39, 2026-11-19).
+
+Beside it runs `tools/test-regen-halls-symtab.py`, under a stand-in compiler driver and symbol lister: the second
+link, which puts the symbol table into the kernel ([[sub-kernel-halls]]), has to end the build when it fails. Until
+2026-12-25 it did not, and a UBSan build that was over the linker's floor ended green with no ELF.
 
 ## The kernel test registry check (2026-10-28)
 

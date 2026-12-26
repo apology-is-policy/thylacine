@@ -7,7 +7,7 @@ guards: [sub-kernel-rendez, sub-kernel-sched-smp, sub-kernel-death, sub-kernel-n
 validated-by: [spec-scheduler, spec-tsleep, spec-sched-tickless, spec-sched-rebalance, spec-death-wake, spec-reader-frame, spec-9p-client, spec-net-poll, spec-net-poll-teardown, spec-poll, spec-pipe, gate-smp]
 strength: spec
 created: 2026-07-31
-updated: 2026-08-02
+updated: 2026-12-25
 ---
 ## Statement
 
@@ -56,7 +56,7 @@ popped under the waker. Acyclicity rests on only the OWNER ever writing
 `rendez_blocked_on`.
 
 On the 9P-client surface: `sleep`/`tsleep` register-then-observe (the #811
-contract) · the send-side park in `client_send_flow` (hook registered +
+contract) · the send-side park, `client_park_for_progress_locked` (hook registered +
 `send_progress` snapshotted under `c->lock`, own-rendez re-check — the
 poll.tla pattern) · `client_mark_dead_locked` as the SOLE `c->dead` setter,
 waking both the per-rpc rendez set and the parked-sender list (no strand on

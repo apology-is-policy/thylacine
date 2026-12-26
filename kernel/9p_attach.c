@@ -844,7 +844,7 @@ struct Spoor *p9_attached_again(struct p9_attached *a, struct Spoor *src, int *w
 // The closer (docs/FID-LIFECYCLE-DESIGN.md section 9; dec-2026-09-28-tclunk-
 // closer). Plan 9's closeproc pool, serialized per session. A session with
 // deferred Tclunks waits on the run-queue until a closer takes it; that closer
-// sends them all, oldest first, parking on back-pressure like any live thread.
+// sends them all, oldest first, waiting for a tag and for room like any live thread.
 // The closer that takes a session spawns a spare when no other closer is idle,
 // and a closer that finds no work retires when another is idle, so one idle
 // closer is kept and a server that never answers holds only its own session's
@@ -878,9 +878,8 @@ struct p9_closer {
     bool              started;  // its first loop top ran: its spawn is over
 };
 
-// Backoff for a closer's own -P9_E_AGAIN: a closer never dies, so that is a
-// spill buffer that could not be allocated under back-pressure. Bounded; then
-// the fid is reported as a live leak.
+// Backoff for a close job that failed with its fid still bound. Bounded; then the
+// job's bytes are reported lost.
 #define CLOSER_RETRY_NS_MIN   1000000ull      // 1 ms, doubling
 #define CLOSER_RETRIES        10u             // ~1 s in all
 // The longest nap of an op that waits for room (p9_attached_closes_wait), which
@@ -1138,27 +1137,12 @@ static int closer_never_cond(void *arg) {
     return 0;
 }
 
-// Send one deferred Tclunk. A closer is kproc's, which never dies and never
-// stops, so -P9_E_AGAIN here is a spill-OOM under back-pressure, and the fid
-// was taken back: wait for memory, a bounded number of times. Nobody wakes
-// a busy closer's Rendez (kicks go to the idle closer), so each wait runs to
-// its deadline.
-static int closer_send(struct p9_closer *self, struct p9_attached *a, u32 fid,
-                       bool exempt) {
-    u64 backoff = CLOSER_RETRY_NS_MIN;
-    for (u32 tries = 0;; tries++) {
-        int rc = p9_client_clunk_async_for(a->client, fid, exempt);
-        if (rc != -P9_E_AGAIN || tries >= CLOSER_RETRIES) return rc;
-        (void)tsleep(&self->r, closer_never_cond, NULL, timer_now_ns() + backoff);
-        backoff *= 2;
-    }
-}
-
-// Run a close job, retried like closer_send while the fid is still bound on a
-// live session: a write never sent for want of memory comes back -P9_E_IO
-// too (a walk -P9_E_NOMEM), as does a server's EIO or EBADF (map_error folds EBADF), and a resend
-// of the run's explicit offsets is idempotent. A job alone names no fid and runs
-// once: it flushes as an open does, which drops the run on a failure.
+// Run a close job, again after a wait, a bounded number of times, while the fid is
+// still bound on a live session: a walk may have found no memory (-P9_E_NOMEM) and
+// a server's EIO may pass, and a resend of the run's explicit offsets is idempotent.
+// A job alone names no fid and runs once: it flushes as an open does, which drops
+// the run on a failure. Nobody wakes a busy closer's Rendez (kicks go to the idle
+// closer), so each wait runs to its deadline.
 static int closer_run_job(struct p9_closer *self, struct p9_attached *a,
                           struct p9_closer_entry *e) {
     u64 backoff = CLOSER_RETRY_NS_MIN;
@@ -1200,7 +1184,9 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
         // if a flush still stood then (p9_close_job_lost). A flush a death
         // cancelled keeps its run for the close that follows.
         bool clunk = e->fid != P9_NOFID;
-        int  rc   = clunk ? closer_send(self, a, e->fid, e->exempt) : 0;
+        // A closer is kproc's, which never dies and never stops, so its Tclunk waits
+        // for what it needs and is never refused on a live session.
+        int  rc   = clunk ? p9_client_clunk_async_for(a->client, e->fid, e->exempt) : 0;
         bool live = rc != 0 && p9_client_fid_held(a->client, e->fid);
         if (live) p9_clunk_refused(e->fid, rc);
         // A sent Tclunk ended the fid's queuing at its build; one never sent

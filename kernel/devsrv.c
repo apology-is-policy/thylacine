@@ -40,6 +40,7 @@
 // SrvBind / SrvAccept / ProcExit; specs/handles.tla — KObj_Srv.
 
 #include <thylacine/9p_attach.h>
+#include <thylacine/cons.h>        // a trusted post that finds no place is told
 #include <thylacine/dev.h>
 #include <thylacine/devsrv.h>
 #include <thylacine/errno.h>
@@ -80,6 +81,9 @@ struct SrvRegistry {
     u32 route_count;
     struct srv_route routes[SRV_MAX_ROUTES];
 };
+
+_Static_assert(sizeof(struct SrvRegistry) <= 2 * PAGE_SIZE,
+               "a registry is two pages: one place more takes four");
 
 // Deduplicated Proc-owned references, detached at death before teardown.
 struct SrvPostMembership {
@@ -318,6 +322,37 @@ u64 srv_registry_total_destroyed(void) { return __atomic_load_n(&g_srv_registry_
 // Registry API — the reserve / commit / abort two-phase post.
 // =============================================================================
 
+#ifdef KERNEL_TESTS
+static u32  g_srv_full_told;
+static bool g_srv_full_quiet;
+
+u32 srv_full_told_for_test(bool quiet) {
+    __atomic_store_n(&g_srv_full_quiet, quiet, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_srv_full_told, __ATOMIC_RELAXED);
+}
+#endif // KERNEL_TESTS
+
+// A trusted service that finds no place is missing for the whole start, and its
+// program knows only that the post was refused. A user's post has a quota of its
+// own and is not told of here. The name is printable: devsrv_post_listener looks.
+static void srv_say_full(const char *name, u8 name_len) {
+#ifdef KERNEL_TESTS
+    __atomic_fetch_add(&g_srv_full_told, 1u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&g_srv_full_quiet, __ATOMIC_RELAXED)) return;
+#endif
+    char text[SRV_NAME_MAX + 1];
+    for (u8 i = 0; i < name_len; i++) text[i] = name[i];
+    text[name_len] = '\0';
+    struct cons_diag_line dl;
+    cons_diag_line_init(&dl);
+    cons_diag_line_puts(&dl, "devsrv: no place for the service ");
+    cons_diag_line_puts(&dl, text);
+    cons_diag_line_puts(&dl, ": all ");
+    cons_diag_line_putdec(&dl, SRV_MAX_SERVICES);
+    cons_diag_line_puts(&dl, " names are taken\n");
+    cons_diag_line_emit(&dl);
+}
+
 // srv_reserve_in — phase 1 against an explicit `reg`. The public
 // srv_reserve binds the boot registry (the retained syscall path).
 static int srv_reserve_in(struct SrvRegistry *reg,
@@ -440,6 +475,7 @@ static int srv_reserve_in(struct SrvRegistry *reg,
         }
         if (!e) {
             spin_unlock_irqrestore(&reg->lock, s);
+            if (!cap_post) srv_say_full(name, name_len);
             return -1;   // registry full
         }
         *prior_out = SRV_STATE_FREE;
@@ -1627,7 +1663,7 @@ static long devsrv_write(struct Spoor *c, const void *buf, long n, s64 off) {
     // a 0 from a full s2c ring -- its write_full treats 0 as EPIPE and
     // CLOSES the kernel-attached mount mid-build. srvconn_server_send_
     // blocking parks the writer until the kernel client drains s2c (the s2c
-    // twin of #349's c2s client_send_flow). A 2nd concurrent blocking writer
+    // twin of #349's wait for room in c2s). A 2nd concurrent blocking writer
     // PARKS until the first releases the role (#354 close -- pre-fix it was
     // refused -1, sound only while stratumd's own write_mu serialized its
     // CF-2 worker threads' replies; the kernel no longer leans on that).

@@ -15,7 +15,7 @@ Every entry point is a single acquire/release pair — no cross-op held
 state, no mid-op release. The only locks ever taken below it are the
 allocator's, via the non-blocking `kmalloc`/`kfree` or, in a session on the user
 pool, `alloc_user_pages_spare`/`free_pages` (the lazy entry arrays, the per-slot
-4 KiB page buffers): a CPU's magazine lock for a block of order 0 or 9, then the buddy
+4 KiB page buffers): a CPU's magazine lock for a single page, then the buddy
 zone's, and the slab's ([[lock-kmem-cache]]) when the last page of a dead account
 frees the account. All are leaves. Above it stands `g_pooled_lock` (larder.c), which
 guards the list of the sessions on the pool: `larder_reclaim` holds it while it compares

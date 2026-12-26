@@ -39,7 +39,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The layout dump and the skeleton's executor (December 15, M86 d2)
 
@@ -422,6 +422,11 @@ at and how many systems it listed. `ls-gfx-session` reads both and fails on
   in-flight restore only -- no escalation, no crash. The fix (blocking a subtree
   with a foreign-owned empty leaf) lands with the multi-seat hardening. Prosecuted
   where the rule lives: [[sub-tapestryd]].
+
+- **What the tool prints as its result goes through one sink.** The layout list, the
+  theme lint and the help are written through `io::OutSink`: a write or a close that is
+  refused is `halcyon: write error` and one. What a verb says beside its work (a pane
+  opened, a layout deleted) stays best effort, for the work is done.
 
 ## `instrument` -- the second schema, the projections, the bundle (HALCYON-INSTRUMENT 4)
 

@@ -25,7 +25,7 @@
 //     refcount lifecycle in isolation per specs/burrow.tla.
 //
 // At v1.0 P3-Db:
-//   - BURROW_TYPE_ANON only. Eager allocation via alloc_pages(order, KP_ZERO)
+//   - BURROW_TYPE_ANON only. Eager allocation of one block, zeroed after it,
 //     where order = ceil_log2(page_count). Size rounded up to page_count
 //     * PAGE_SIZE. Wasted memory possible for non-power-of-two page_count
 //     (acceptable for tests; production-grade per-page allocation deferred).
@@ -193,6 +193,7 @@ enum burrow_type {
 };
 
 struct page;
+struct vma_gone;       // <thylacine/vma.h>: what an unmap has still to give back
 struct AddrSpace;      // <thylacine/addrspace.h> — LINEAGE L-1; burrow_lazy_populate /
                        //   burrow_map_in take one. Forward-declared so a translation
                        //   unit that includes only this header does not get the
@@ -261,6 +262,9 @@ struct Burrow {
     // FILE: the hold on `spoor` is a keep, not a reference: the image cache
     // registered this Burrow (burrow_keep_spoor). Only the free reads it.
     bool              spoor_kept;
+    // FILE: an entry of the image cache names this Burrow (image.c, with the entry). Its
+    // handle reference is the cache's, so a free meanwhile is another's drop too many.
+    bool              cached;
     u64               file_offset;  // FILE: segment base byte offset in the backing file
     // #194 (I-32): bytes in the backing file, sampled ONCE when the Burrow is
     // created (image_lookup_or_create stamps it from the caller's stat; the
@@ -403,7 +407,7 @@ void burrow_init(void);
 
 // Allocate an anonymous BURROW of `size` bytes. Size is rounded up to a
 // multiple of PAGE_SIZE. Backing pages are allocated eagerly via
-// alloc_pages(order, KP_ZERO) where order = ceil_log2(page_count) —
+// alloc_pages(order), and zeroed, where order = ceil_log2(page_count) —
 // this rounds the allocation up to a power of two of pages, possibly
 // wasting some.
 //
@@ -413,6 +417,10 @@ void burrow_init(void);
 //   - size == 0
 //   - SLUB OOM
 //   - alloc_pages OOM
+//   - a death of the calling thread, seen while zeroing
+//
+// The caller holds no spin lock: a block of SCHED_LOOP_STRIDE pages or more
+// gives the CPU up while it is zeroed.
 //
 // The caller's handle_count=1 is "consumed" — handle_alloc on this
 // BURROW does NOT increment; burrow_create_anon's count of 1 IS the count
@@ -641,8 +649,9 @@ bool burrow_lazy_swap_slot(struct Burrow *v, size_t slot,
 // whole charge returned, leaving the Burrow exactly as it was found -- so a caller
 // that gives up can simply burrow_unref. Returns 0, or -1 on: a non-ANON_LAZY
 // Burrow, a range outside page_count, an alloc_pages shortfall, an over-cap charge,
-// or a slot in the run that was ALREADY resident (a caller bug -- exec populates
-// each run exactly once; failing closed beats silently miscounting the charge).
+// a death of the calling thread, or a slot in the run that was ALREADY resident (a
+// caller bug -- exec populates each run exactly once; failing closed beats silently
+// miscounting the charge). The caller holds no spin lock: a long run gives the CPU up.
 int burrow_lazy_populate(struct AddrSpace *as, bool exempt, struct Burrow *v,
                          size_t first, size_t n);
 
@@ -938,14 +947,13 @@ int burrow_map_in(struct AddrSpace *as, bool exempt, struct Burrow *v,
 // costs the window a re-fault.
 //
 // Returns 0 or -T_E_* (vma.h: INVAL for the shape, ACCES for a CODE alias or a
-// cut shared-in mapping, NOMEM for headroom or slab). `payer` is the Proc whose
-// eager charges under the window may be refunded (burrow_map_fixed passes the
-// owner). `*out_free` (mandatory) receives the chain of Burrows whose last
-// mapping went; the caller frees it with burrow_free_deferred AFTER dropping
-// as->lock, because a 9P FILE Burrow's free may sleep (spoor_clunk). Written on
-// every return path. Caller holds as->lock, exactly as for burrow_map.
+// cut shared-in mapping, NOMEM for headroom or slab). `p` is also the payer whose
+// eager charges under the window may be refunded. `*gone` (mandatory, written on every
+// return path) is what was there: the caller hands it to burrow_gone_end AFTER dropping
+// as->lock, because a 9P FILE Burrow's free may sleep (spoor_clunk) and a long range's
+// pages are still in it. Caller holds as->lock, exactly as for burrow_map.
 int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
-                     u32 prot, u64 burrow_offset, struct Burrow **out_free);
+                     u32 prot, u64 burrow_offset, struct vma_gone *gone);
 
 // B-1a: burrow_protect -- the permission ceiling's one mutation (ARCH 6.5;
 // SYS_BURROW_PROTECT). Move [vaddr, vaddr+length) to `prot` in {none, R, RW}
@@ -964,9 +972,15 @@ int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
 // failure after the uninstall -- no memory for a split piece -- leaves every
 // prot unchanged and merely costs the range's resident pages a re-fault.
 //
-// Caller holds as->lock (burrow_protect: p->as->lock), exactly as for
-// burrow_map. Any user mapping the precheck admits, in any region: RELRO lives
-// in the image, thread stacks in the burrow window.
+// Any user mapping the precheck admits, in any region: RELRO lives in the image,
+// thread stacks in the burrow window.
+//
+// The caller of burrow_protect holds no lock. The change itself is one hold of as->lock,
+// so a sibling sees all of the range at the old permission or all of it at the new one.
+// The leaves of a long range go ahead of it in pieces (burrow_piece_pause); a touch puts
+// one back at the old permission, and the hold takes what it finds. -T_E_IO: the thread
+// is to die, and no permission changed. burrow_protect_in is that one hold, and its
+// caller holds as->lock.
 int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal);
 #ifdef KERNEL_TESTS
 int burrow_protect_in(struct AddrSpace *as, bool exempt,
@@ -1028,17 +1042,22 @@ int burrow_unmap_in(struct AddrSpace *as, u64 vaddr, size_t length);
 // pages AND the nodes. The mappings + the reservation stay; a later touch
 // re-faults a fresh zero page. Idempotent on never-faulted slots.
 //
-// Returns 0 on success (>= 0 pages released); -T_E_INVAL on a bad range or a
+// The admission is one look under as->lock. The release then goes in pieces of
+// SCHED_LOOP_STRIDE resident pages, and between two of them the lock is let go and the
+// CPU offered (sched_loop_pause). So a sibling thread's fault waits for a piece, not for
+// the range; and what a sibling maps into the range meanwhile is released like the rest
+// if it is plain lazy memory, else left alone.
+//
+// Returns 0 on success (>= 0 pages released); -T_E_IO if the calling thread is to die
+// (some pieces were released, some not); -T_E_INVAL on a bad range or a
 // mapping that is not plain lazy anonymous memory (Linux's "advice not
 // applicable to this mapping"); -T_E_NOMEM on a hole (B-1b: the errno reaches
 // the phenotype madvise row; the native SYS_BURROW_DECOMMIT flattens to -1).
 //
-// PRECONDITION: the caller MUST hold as->lock (a vmas reader + a pagemap
-// mutator — the #713 discipline, like burrow_unmap). Decommit relies on as->lock
-// excluding concurrent faulters (the single-address-space invariant of an
-// ANON_LAZY Burrow), so the take is race-free; free_pages runs under as->lock
-// (the established attach/unmap order), never under v->lock. Lock order
-// as->lock -> v->lock for the per-slot take.
+// The caller holds no lock. Each piece runs under as->lock, which excludes concurrent
+// faulters (the single-address-space invariant of an ANON_LAZY Burrow), so a take is
+// race-free; free_pages runs under as->lock (the established attach/unmap order), never
+// under v->lock. Lock order as->lock -> v->lock for the per-slot take.
 int burrow_decommit(struct Proc *p, u64 vaddr, size_t length);
 
 // burrow_dontneed: the phenotype's madvise(MADV_DONTNEED) (votes 117 + 119;
@@ -1046,8 +1065,45 @@ int burrow_decommit(struct Proc *p, u64 vaddr, size_t length);
 // the range is admitted too, and only unmapped: its pages stay in the Burrow
 // (another space may map them, I-7), its leaves are refunded if this space is
 // not the payer, and the next touch reads what is there -- Linux's zap. Same
-// errnos, same precondition.
+// errnos, same locks.
 int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
+
+// The unmap of any page range (SYS_BURROW_DETACH and munmap in the burrow window). The
+// leaves of a long range go ahead in pieces, which nobody sees; then one hold decides,
+// and takes the whole range from its addresses (vma_unmap_in); then what it held is given
+// back in pieces. So a refused call changes nothing, and a sibling thread finds the range
+// mapped whole or not at all. The budget has every page back when the call returns; the
+// free of the last of them may still be under way, if another call took that over.
+//
+// The caller holds no lock and has checked that the range may go. Returns 0; the
+// detach's refusal; -T_E_IO for a thread that is to die, with nothing unmapped.
+int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length);
+
+// The three steps of that, for a caller with more to do in the hold (a MAP_FIXED, which
+// is burrow_map_fixed in the middle). The first and the last are called with no lock held.
+// The first answers 0 with as->lock held, for the hold that follows, or a refusal with it
+// free. The last is owed whatever the middle one answered.
+//
+// The first also bounds what is leaving, for that is in no count of the space's
+// (vma_count): an unmap of more than SCHED_LOOP_STRIDE pages or mappings starts when no
+// other's is left, and helps those to their ends. Others may go on unmapping for as long
+// as they like, and it waits for that, but not for a thread that is to die. So the mappings
+// of a space number PROC_VMA_MAX, as many again while one long unmap gives back, and a
+// piece for each shorter one.
+int  burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length);
+void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
+
+// The same two things ahead of a fork's hold. The copy of a Burrow takes every page in it,
+// and one that is leaving would be the child's for life. And the leaves of the memory it
+// copies go, all but the last piece; a touch puts one back, and the hold takes what it
+// finds. Called with as->lock held, which is let go between pieces. True for a thread that
+// is to die, and then the lock is free.
+bool burrow_fork_ahead(struct AddrSpace *as);
+
+// Lets go of as->lock between two pieces of a long call, for a sibling's fault and for
+// the CPU (sched_loop_pause). The next starts at `at`. False: the lock is held again, and
+// what is mapped may have changed. True: the thread is to die, and the lock is not held.
+bool burrow_piece_pause(struct AddrSpace *as, u64 at);
 
 // The per-mapping half of the above, for vma.c's range detach: release the
 // resident slots of ONE plain ANON_LAZY mapping `v` over [lo, hi) (within it;
@@ -1056,14 +1112,22 @@ int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 struct Vma;
 u32 burrow_release_lazy_range_in(struct AddrSpace *as, const struct Vma *v,
                                  u64 lo, u64 hi);
+// The same, `most` pages of it at most. *stop is where it ended: `hi`, or where the next
+// call goes on.
+u32 burrow_release_lazy_some_in(struct AddrSpace *as, const struct Vma *v,
+                                u64 lo, u64 hi, size_t most, u64 *stop);
 
 #ifdef KERNEL_TESTS
+// Called between two pieces of a long call, with no lock held and the address the next
+// piece starts at, or 0 while an unmap gives back what it took. NULL takes it out.
+void burrow_piece_pause_hook_for_test(void (*hook)(struct AddrSpace *as, u64 at));
+#endif // KERNEL_TESTS
+
 // burrow_lazy_resident_count: the number of resident (faulted-in, not-decommitted)
 // pages in a lazy Burrow (ANON_LAZY, CODE or ANON_SHARED) — O(1) since B-1a' (the pagemap keeps
 // the count). Read under v->lock (lock order as->lock -> v->lock; the caller
 // holds as->lock). Returns 0 for a NULL / corrupted / other-type Burrow.
 u32 burrow_lazy_resident_count(struct Burrow *v);
-#endif // KERNEL_TESTS
 // burrow_lazy_footprint: resident pages PLUS the pagemap's node pages -- what a
 // clone charges its address space for (the nodes are real pages the address
 // space holds; they are uncharged again by the takes that empty them).

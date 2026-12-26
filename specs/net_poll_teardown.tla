@@ -222,7 +222,7 @@ KthreadGcFlush ==
 (*    live Tread makes the session refuse the Tclunk: no clunk, ever.       *)
 (*                                                                         *)
 (* The clunk a close delivers (Deliver): a live thread sends it; a dying   *)
-(* one cannot (client_send_flow refuses it), so it hands the Tclunk to the  *)
+(* one cannot (its wait for room ends), so it hands the Tclunk to the      *)
 (* closer threads -- dev9p_clunk_fid on -P9_E_AGAIN, p9_attached_defer_clunk *)
 (* -- or, NO_CLOSER, the Tclunk is refused and lost.                        *)
 (***************************************************************************)

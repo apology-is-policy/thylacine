@@ -799,6 +799,14 @@ void test_protect_range_walk_is_linear(void) {
     struct Vma *v = vma_lookup(p, (u64)base + (K / 2) * P);
     TEST_ASSERT(v != NULL && v->prot == VMA_PROT_READ, "and every piece changed");
 
+    // Releases that leave the mappings, in pieces: a walk from the head for each piece.
+    before = vma_scan_steps();
+    TEST_EXPECT_EQ(sys_burrow_decommit_for_proc(p, (u64)base, (u64)K * P), 0, "a decommit of all K");
+    TEST_EXPECT_EQ(burrow_dontneed(p, (u64)base, (u64)K * P), 0, "the phenotype's advice over them");
+    steps = vma_scan_steps() - before;
+    TEST_ASSERT(steps < 64ull * K, "the releases' scans are linear in K too");
+    TEST_EXPECT_EQ(count_vmas(p->as), (u32)K, "and every mapping stays");
+
     before = vma_scan_steps();
     TEST_EXPECT_EQ(sys_munmap_range_for_proc(p, (u64)base, (u64)K * P), 0,
                    "the phenotype munmap over all K");
@@ -806,13 +814,26 @@ void test_protect_range_walk_is_linear(void) {
     TEST_ASSERT(steps < 64ull * K, "the munmap's two loops are linear in K too");
     TEST_EXPECT_EQ(count_vmas(p->as), 0u, "everything detached");
 
+    s64 again = 0;
+    for (int i = 0; i < K; i++) {
+        s64 va = reserve(p, P, (i & 1) ? PR_NONE : PR_RW, 0);
+        if (i == 0) again = va;
+    }
+    TEST_EXPECT_EQ(count_vmas(p->as), (u32)K, "K mappings again");
+    before = vma_scan_steps();
+    TEST_EXPECT_EQ(sys_mmap_fixed_anon_for_proc(p, (u64)again, (u64)K * P, 3 /* R|W */), again,
+                   "one mapping over all K");
+    steps = vma_scan_steps() - before;
+    TEST_ASSERT(steps < 64ull * K, "that is linear in K as well");
+    TEST_EXPECT_EQ(count_vmas(p->as), 1u, "and stands alone");
+
     drop(p);
 }
 
 // Audit F2 (P2), the uninstall leg: mmu_uninstall_user_range walks by subtree,
-// so a range with nothing under an L1 / L2 entry costs no per-page visit. One
-// resident page in a GiB: exactly the 512 pages of its 2 MiB table are
-// visited (262144 without the skip); an empty GiB: none.
+// so a range with nothing under an L1 / L2 entry costs no per-page visit. Nor does a
+// table with one entry cost its 512: a line of each table is read (page->table_lines).
+// One resident page in a GiB: a few entries (262144 pages), and an empty GiB fewer.
 void test_protect_uninstall_range_skips_absent_subtrees(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -826,18 +847,40 @@ void test_protect_uninstall_range_skips_absent_subtrees(void) {
     u64 before = mmu_uninstall_pte_calls();
     TEST_EXPECT_EQ(mmu_uninstall_user_range(p->as, (u64)va, (u64)va + GIB),
                    1, "uninstall the whole GiB: the one leaf cleared");
-    TEST_EXPECT_EQ(mmu_uninstall_pte_calls() - before, 512ull,
-                   "only the one present 2 MiB table is visited page by page");
+    TEST_ASSERT(mmu_uninstall_pte_calls() - before <= 24ull,
+                "a line of each table is read, and a walk or two from the root");
     TEST_ASSERT(pte_of(p->as->pgtable_root, (u64)va) == 0, "the leaf is gone");
 
     before = mmu_uninstall_pte_calls();
     TEST_EXPECT_EQ(mmu_uninstall_user_range(p->as,
                                             (u64)va + GIB, (u64)va + 2 * GIB),
                    0, "an empty GiB");
-    TEST_EXPECT_EQ(mmu_uninstall_pte_calls() - before, 0ull,
-                   "nothing visited under an absent subtree");
+    TEST_ASSERT(mmu_uninstall_pte_calls() - before <= 8ull,
+                "nothing visited under an absent subtree");
 
     drop(p);
+}
+
+// Nor is an entry passed over worth a walk from the root: of eight tables of tables with a
+// leaf table each, in the middle of it, two walks for each. The empty entries before the leaf
+// table cost none.
+void test_protect_uninstall_range_passes_tables_in_place(void) {
+    struct Proc *p = mk();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const u64 GIB = 1ull << 30;
+    s64 va = reserve(p, 8 * GIB, PR_RW, 30);
+    bool in = va > 0;
+    for (u64 i = 0; in && i < 8; i++)
+        in = fault(p, (u64)va + i * GIB + (300ull << 21) + 5 * PAGE_SIZE, true) == FAULT_HANDLED;
+    u64 walks = mmu_root_walks();
+    long kept = in ? mmu_uninstall_user_range_keep_tables(p->as, (u64)va, (u64)va + 8 * GIB) : -1;
+    walks = mmu_root_walks() - walks;
+    long none = in ? mmu_uninstall_user_range(p->as, (u64)va, (u64)va + 8 * GIB) : -1;
+    drop(p);
+    TEST_ASSERT(in, "fixture: a page in each of 8 GiB");
+    TEST_EXPECT_EQ(kept, 8, "each leaf goes");
+    TEST_EXPECT_EQ(none, 0, "and only once");
+    TEST_ASSERT(walks >= 8 && walks <= 17, "with two walks for each table");
 }
 
 // Audit F6 (P3): a protect that would change nothing answers 0 before any

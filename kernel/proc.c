@@ -5097,6 +5097,9 @@ static void proc_close_handles_at_exit(struct Proc *p) {
         struct Thread *closer = current_thread();
         __atomic_or_fetch(&p->proc_flags, PROC_FLAG_EXIT_CLOSING, __ATOMIC_RELEASE);
         closer->exit_close_active = true;
+        // As long as what the Proc holds, and a thread that dies on its way back to EL0
+        // comes here with interrupts masked. Its mounts below, too.
+        const struct sched_body step = sched_body_begin();
         // RW-7 R3-F1: stop this Proc's virtio devices before its fds (and the
         // KObj_DMA pages they hold) close -- the at-exit leg of the
         // device-death quiesce. proc_free covers the orphan/rollback paths.
@@ -5109,6 +5112,7 @@ static void proc_close_handles_at_exit(struct Proc *p) {
         // it -- the reason the handle table itself closes here. Inside exit_close_active for the same
         // close-time Tclunk. NULL-safe (a native Proc has no table).
         viv_socktab_reset(__atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE));
+        sched_body_end(step);
         closer->exit_close_active = false;
     }
 }
@@ -5199,7 +5203,9 @@ static void proc_release_territory_at_exit(struct Proc *p, irq_state_t *s) {
     if (!dead) return;
     p->territory = NULL;                                  // detach UNDER the lock
     proc_table_lock_release(*s);
+    const struct sched_body step = sched_body_begin();
     territory_unref(dead);                                // sleep-legal, lock dropped
+    sched_body_end(step);
     *s = proc_table_lock_acquire();
 }
 

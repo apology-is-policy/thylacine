@@ -25,7 +25,7 @@ KEPT = {"https://github.com/madsmtm/objc2": "objc2", "https://github.com/knurlin
 # A program in C for Pouch has the C library and the compiler's own in it.
 C = ("musl", "LLVM's libraries")
 PARTS = {
-    "bin/joey": (), "bin/system.key": (),
+    "bin/joey": (), "bin/system.key": (), "bin/system-disk.key": (), "bin/system-disk.version": (),
     "bin/stratumd": ("Stratum", "BLAKE3", "xxHash", "libsodium", *C),
     "bin/dosbox-x": ("DOSBox-X", "SDL2", "zlib", *C),
     "lib/libc.so": C,

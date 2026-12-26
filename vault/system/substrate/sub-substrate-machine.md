@@ -12,7 +12,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md"]
 created: 2026-08-01
-updated: 2026-12-23
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -29,7 +29,9 @@ inconsistencies" (TOOLING.md §3).
 - Runs the `qemu-system-aarch64` on PATH, or the one `THYLACINE_QEMU` names.
   That one has to have the same file name (the interactive harness finds its
   guests, to end them, by it) and has to run: the accelerator probes read a
-  QEMU that says nothing as one without the accelerator. No device asks for a
+  QEMU that says nothing as one without the accelerator. Its list is read once,
+  whole, and then matched: a probe that stopped reading at its match could kill the
+  writer and take an accelerator that is there for missing. No device asks for a
   boot ROM (`romfile=` on the PCI NIC), which a QEMU without data files, such
   as the Mac app's, does not have.
 - Wires the full device complement: two virtio-blk (pool + scratch disk),
@@ -62,19 +64,21 @@ requirement, not a preference.** QEMU's `load_aarch64_image()` detects the
 entirely** — the guest then boots with `x0 = 0` and no hardware view at all.
 The ELF exists only for the debugger.
 
-**Slot allocation is reverse-order, and the tree exploits it deliberately.**
-QEMU's virt machine assigns virtio-mmio slots by reading the device list
-back-to-front, so the FIRST `-device` on the command line lands in the
-highest slot (31). Two virtio-blk devices are wired, and the collision is
-resolved by scan direction rather than by configuration:
+**Each disk has a slot by name** (`bus=virtio-mmio-bus.N`), and the guest hears
+which is which on the command line:
 
-| Device | Slot | Claimed by | Scan direction |
+| Device | Slot | Claimed by | How it is found |
 |---|---|---|---|
-| `pool.img` (Stratum) | 31 | stratumd's `bdev_thylacine.c` | HIGH → LOW |
-| `disk.img` (scratch) | 30 | `virtio-blk-probe` / `virtio-blk-rw` | LOW → HIGH |
+| `pool.img` (Stratum) | 31 | the first stratumd | `thylacine.pool-disk=31` |
+| `system.img` (Stratum, `readonly=on`) | 8 | the second stratumd | `thylacine.system-disk=8` |
+| `disk.img` (scratch) | 0 | `virtio-blk-probe` / `virtio-blk-rw` | the lowest slot with a disk |
 
-Two devices, two directions, no negotiation and no collision. It works
-because each consumer stops at its first match from opposite ends.
+A stratumd holds the 4 KiB page that its slot is in, eight slots, from its
+start to its end. The three are in three pages, so no claim meets another
+([[sub-stratum-bdev]]). `THYLACINE_SYSTEM_IMG` names another system's disk;
+without the file the machine has none, and its word is not said. Without a
+`bus` QEMU's virt machine gives a virtio-mmio device the highest slot that is
+free, in the order of the command line: the network's has 30.
 
 **`-device` ORDER is load-bearing for the PCI functions, for a reason that
 is not about slots at all.** qemu-virt's PCI INTx has only four shared

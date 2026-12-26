@@ -72,6 +72,8 @@ mirrors:
   - "tools/interactive/tile-follow.exp (EXTINCTION: only -- prowl and quarry in a tile that is resized)"
   - "tools/interactive/tag-tile.exp (EXTINCTION: only -- the program that a pane's tag names)"
   - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
+  - "tools/interactive/ls-system-disk.exp (EXTINCTION: only -- the system's files on a disk of their own, behind the host owner's)"
+  - "tools/interactive/ls-system-disk-no.exp (joey exited non-zero -- a start with the wrong system disk)"
   - "tools/interactive/ls-people.exp (EXTINCTION: only -- the image that is given away, used by the owner whom its first start makes)"
   - "tools/interactive/ls-power.exp (EXTINCTION: only -- the machine switching itself off, and a press during the start)"
   - "tools/interactive/ls-power-session.exp (EXTINCTION: only -- the machine switching itself off under a graphical session)"

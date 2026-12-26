@@ -133,9 +133,11 @@ struct p9_transport_ops {
     // as does whatever makes the next send fail at once; nothing else walks
     // it, so a woken sender's retry finds room unless another took it (vote
     // M66: Plan 9's Queue keeps its writers on their own Rendez).
-    // The caller unregisters `pw` before the backend is freed. NULL-permitted:
-    // a backend that cannot say files no hook, and its back-pressured sender
-    // waits for a reply. Called under the 9P client's c->lock, so it must not
+    // The caller unregisters `pw` before the backend is freed. MANDATORY: a sync
+    // op builds its frame only after a yes, and pushes it in the same hold of
+    // c->lock (ARCH 21.13), so a no that is not true makes it wait and a yes that
+    // is not true ends the session. A backend that never refuses a frame says yes.
+    // Called under the 9P client's c->lock, so it must not
     // sleep and may take only locks ordered after it (as recv_ready).
     bool (*send_ready)(void *ctx, size_t need, struct poll_waiter *pw);
 
@@ -155,11 +157,10 @@ struct p9_transport_ops {
 
     // The instant (timer_now_ns) at which the backend's blocking recv gives
     // up, 0 for none. NULL-permitted: no deadline. While the session is not
-    // yet OPEN, a back-pressured frame's wait for room ends there too, so a
+    // yet OPEN, the Tattach's wait for room ends there too, so a
     // server that answers Tversion before it reads its requests and then goes
     // quiet cannot hold the handshake past the deadline its recv already has
-    // (vote M70); one that answers the unsent Tattach early kills the session
-    // at the demux. Called under the 9P client's c->lock, so it must not sleep
+    // (vote M70). Called under the 9P client's c->lock, so it must not sleep
     // or take a lock.
     u64 (*deadline)(void *ctx);
 
@@ -220,10 +221,11 @@ int  p9_transport_close(struct p9_transport *t);
 
 // Transient send back-pressure (#349). A backend whose outbound buffer is
 // momentarily full but ALIVE returns this from ops.send, and p9_transport_send
-// propagates it -- distinct from a genuine break (<0) and from success (0). The
-// caller (client_run's flow control) drains the reply path + retries; it is NOT
-// a session death. Only the SrvConn c2s ring backend produces it (a transiently-
-// full ring under #841 pipelining); single-frame backends never do. The value
+// propagates it -- distinct from a genuine break (<0) and from success (0). A sync
+// op has asked for room before it built its frame (ARCH 21.13), so it meets this
+// only where a stranger writes into the ring; an async submit and a dying op's
+// Tflush do not ask, and take the frame back. The SrvConn c2s ring and a pipe
+// produce it (a full ring under #841 pipelining). The value
 // is outside {0, -1, any byte count} so no backend collides with it.
 #define P9_TRANSPORT_EAGAIN  (-11)
 
@@ -256,8 +258,8 @@ int  p9_transport_recv(struct p9_transport *t);
 // p9_transport_recv's ERROR latch may use it.
 bool p9_transport_recv_ready(struct p9_transport *t, struct poll_waiter *pw);
 
-// The backend's send_ready, or false with no hook filed when it has none. A
-// CLOSED transport is ready: its next send fails at once.
+// The backend's send_ready. A CLOSED transport is ready: its next send fails at
+// once.
 bool p9_transport_send_ready(struct p9_transport *t, size_t need,
                              struct poll_waiter *pw);
 

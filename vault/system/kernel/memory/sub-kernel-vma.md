@@ -178,6 +178,23 @@ choice against a class of bug rather than a response to one.
 is three phases under one `as->lock` hold, and the order of the last two is the
 accounting law of [[spec-capacity]].
 
+What a range holds is the program's choice: 256 MiB of touched memory took 32 ms
+under that hold on the Pi (2026-12-25), and a syscall body is not preempted. So there
+are two forms over one body (`detach_in`). `vma_detach_range_in` releases everything in
+the hold, for a caller that knows its range to be short: weft, Loom, a hardware window.
+`vma_unmap_in` is for a program's own range ([[sub-kernel-burrow]], `burrow_detach_range`).
+It decides and re-shapes the same way but releases 256 pages at most
+(`SCHED_LOOP_STRIDE`), a mapping that holds none counting for one.
+
+A mapping past that *leaves*. It goes out of `as->vmas` as it is, onto
+`struct vma_gone.leaving`, and keeps its pages, its charge and its hold on the Burrow; a
+mapping that the range only cuts leaves in part, as a mapping of its own. No address names
+it any more. `vma_leaving_piece_in` gives it back, 256 pages at each call, and a page that
+is leaving counts as mapped for `NoOrphan` ([[spec-capacity]], `Unmap` and `ReleaseLeft`).
+With no struct for a part, that part is released in the hold (`long_loops.no_struct`). A
+shared-in mapping never leaves: its sharer's teardown finds it in the list or not at all. Nor
+does a device window, whose claim another call may ask for next (`may_leave`).
+
 *Phase 1 decides every refusal and mutates nothing.* The shape first
 (`-T_E_INVAL`: a zero length, an unaligned base or length, a wrap, an end above
 `USER_VA_TOP`); then ONE scan from `vma_next_overlap_in` and successors (the
@@ -203,12 +220,14 @@ geometry check, the #190 verify-and-bail, correct against a concurrent cut);
 a guard's tail is a guard (`vma_alloc_guard`). A refusal therefore changes
 nothing, not even a PTE.
 
-*Phase 2 uninstalls the range's leaf PTEs* (`vma_uninstall_range_in(as, ..)`:
-the range clear mapping by mapping, so a FILE mapping's leaves refund the
+*Phase 2 uninstalls the range's leaf PTEs* (`mmu_clear_user_range`, then one
+`mmu_clear_end`: the range clear mapping by mapping, with one wait for the other CPUs for all the
+leaves, beside one for each table it gives back, so a FILE mapping's leaves refund the
 holder's charge -- the round-2 close, `addrspace_uncharge_file` -- and a
 non-payer's shared anonymous leaves refund the sharer's -- by subtree,
-reclaiming the tables it empties -- [[sub-kernel-mmu]]) BEFORE any page is freed or any mapping
-changes: hardware resolves a PTE without `as->lock`, so a stale PTE or TLB
+reclaiming the tables it empties, but past `GONE_TABLES` only after the hold, in
+`burrow_gone_end` (`vma_gone.tables`) -- [[sub-kernel-mmu]]) BEFORE any page is freed or any
+mapping changes: hardware resolves a PTE without `as->lock`, so a stale PTE or TLB
 entry would alias a recycled page.
 
 *Phase 3 releases, then re-shapes*, mapping by mapping, the successor read
@@ -256,7 +275,8 @@ followed by an insert: the new mapping is allocated FIRST (a slab shortfall
 changes nothing; it holds its mapping ref on the new Burrow across the
 detach), the window is detached with `extra_vmas = 1`, and the insert into the
 range just vacated cannot fail (no overlap; the headroom reserved) and
-extincts if it does. So every shape the detach serves is served here -- free
+extincts if it does. (`vma_replace_gone_in` is the same over the `vma_unmap_in` form,
+for a program's `MAP_FIXED`; weft's replace keeps this one.) So every shape the detach serves is served here -- free
 space (Linux MAP_FIXED does not require the target mapped; refusing it
 answered `ENOMEM`, which an allocator reads as OOM, #196), a window wholly
 inside one mapping, a span across several, a cut at either end -- and the
@@ -337,41 +357,40 @@ writable at RW). A resident page costs one re-fault and nothing else: its slot
 and its charge stay, as Linux keeps a PROT_NONE mapping's contents;
 `SYS_BURROW_DECOMMIT` is how pages are returned.
 
-### A payer mapping pays no leaf (2026-11-13; operator vote 118; votes 117 + 119 on 2026-11-14)
+### A space that pays for the pages pays no leaf (2026-11-13; operator vote 118; votes 117 + 119 on 2026-11-14)
 
-`VMA_FLAG_PAYER` marks a mapping of a record-paid Burrow -- a private image
-([[sub-kernel-image]]) or shared anonymous memory -- in the space that pays
-for its pages ([[sub-kernel-burrow]]). Its leaves are installed uncharged
-([[sub-kernel-fault]]), and `vma_uninstall_range_in` refunds none of them; an
-unflagged mapping's leaves are refunded per type, a FILE leaf through
-`addrspace_uncharge_file` and an ANON_SHARED leaf through
-`addrspace_uncharge_pages` (the fault charged it as anon data). Only two
-places set it:
+A record-paid Burrow is a private image ([[sub-kernel-image]]) or shared anonymous memory
+([[sub-kernel-burrow]]). One space pays for its pages, and `pays` in that space's stake
+(`struct Stake`, below) says so. Its leaves are installed uncharged. In every other space a
+fault pays one page for each leaf it installs (`vma_leaf_charge_in`, [[sub-kernel-fault]]),
+the stake counts it, and the clear of the leaf gives it back (`vma_leaves_refund_in`, from
+`vma_uninstall_one_in`): a FILE leaf through `addrspace_uncharge_file` and an ANON_SHARED leaf
+through `addrspace_uncharge_pages`. More given back than was counted is an extinction. A
+cached image has no record and no stake, and its leaves are charged and given back the same
+way, uncounted. `pays` is set in two places, and never taken back while the space lives:
 
-- `vma_payer_mark_fresh` flags a just-allocated mapping, which holds no
-  leaf, when its Burrow carries a payer record and the payer is the space
-  being mapped into (no type test: the record is the fact). `burrow_map_in`
-  and `vma_replace_range_in` call it after `vma_alloc`.
-- `vma_payer_adopt_in`, under `as->lock`, runs when a space has become
-  the payer by a hand-over. It uninstalls every leaf of each of the space's
-  unflagged mappings of the Burrow, each refunded because the mapping is still
-  unflagged, and then flags them. It is one walk of the list, by `vma_uninstall_one_in`.
-  Until 2026-12-25 it looked for each mapping from the list's head. A fault does this with
-  interrupts masked, and for a sharer that has cut its view into 65,533 pieces the walks
-  alone take 5.3 s in a host program (B-4's audit round 29, F1;
-  `shared_anon.hand_over_is_one_walk`). A sparse view is still long: one page in each GiB of
-  64 TiB is 34 million steps, 0.3 s in a host program (round 30, F1).
+- `vma_payer_mark_fresh`, for a just-allocated mapping, which holds no leaf, when the payer
+  is the space being mapped into. `burrow_map_in` and both forms of the MAP_FIXED replace call it
+  after `vma_alloc`.
+- `vma_payer_adopt_in`, under `as->lock`, when a space has become the payer by a hand-over.
+  It gives back what the stake counts. The leaves stay where they are.
 
-It is never derived onto an existing mapping: that mapping's leaves were
-charged, and their uninstall must refund them. A split piece copies it with
-the rest of `flags`, since the piece's leaves were installed under it.
-`clone_one_vma` keeps only the ceiling, so a fork's child is a holder, not the
-payer. It is one of the `VMA_FLAG_STATE_MASK` bits.
+A fault makes that hand-over with interrupts masked, so it must not depend on what the
+program has built, and it does not: it reads one number (`shared_anon.hand_over_in_one_step`).
+It took two rounds of audit to get there. Until 2026-12-25 each mapping carried the fact as a
+flag. The hand-over took the leaves out and looked for each mapping from the list's head: for a
+sharer that has cut its view into 65,533 pieces the walks alone take 5.3 s in a host program
+(round 29, F1). Then it counted the leaves where they were, in one walk of the list; but a view with
+one page in each GiB still cost 512 steps for each, 100 ms for 64 TiB (round 30, F1).
+
+The pieces of a cut mapping have one stake, so a cut and a merge change nothing in it.
+`clone_one_vma` gives the child one of its own, so a fork's child is a holder and not the
+payer.
 
 ## Data structures
 
 A mapping whose Burrow has a `futex_id` has a larger descriptor, `struct KeyedVma`: a `struct
-Vma` first, then the two links of the space's `keyed` list, from a cache of its own. `vma_alloc`
+StakeVma` (below) first, then the two links of the space's `keyed` list, from a cache of its own. `vma_alloc`
 chooses by the Burrow, whose `futex_id` is set before anything can map it and never changes, so
 a free finds the cache the same way (and asks before it drops the Burrow). The links are in the
 descriptor because such a mapping can be cut in two where nothing may fail.
@@ -395,20 +414,25 @@ STATE (`VMA_FLAG_STATE_MASK`), and the two are kept apart so that a "has no flag
 test reads the state bits only and does not meet the ceiling, which is zero only for a
 guard and for a page sealed at no access.
 
-**`struct BlockVma`: the ring of a space's pieces of one eager block** (2026-12-24). A mapping of a
-`BURROW_TYPE_ANON` block has a descriptor of its own kind, as one whose Burrow names futexes has
-(`struct KeyedVma`): the same `struct Vma` first, then two links and `twin`. The links join the
-mappings of that block in this space, in the order of their addresses. They all come of one mapping by
-cuts, a detach's (`vma_cut_join`, above the head that stays) or a protect's (below and above the piece
-that changes), because nothing maps a block into a space twice; the exception, a space that claims its
-own share, is `SHARED_IN`, is never cut, and stands alone. Every free takes its piece out
-(`vma_block_leave`), a merge's too. So `vma_block_last` answers in one look, when a mapping goes whole,
-whether the space pays on, and `vma_block_first` tells a clone for which piece the child pays;
-`vma_block_cloned` builds the child's ring piece after piece, through the `twin` of the piece below,
-and the clone's last walk forgets every twin on every outcome. All of it is under `as->lock`, and
-nothing is written on the block, which other spaces map: until the same day a detach and a clone left a
-number on the Burrow and took it off again, and a child that forked in a loop could take a parent's
-refund away for good.
+**`struct Stake`: what a space has in one Burrow that it may have to pay for** (2026-12-25). A
+mapping of an eager block (`BURROW_TYPE_ANON`) or of a Burrow with a payer record has a
+descriptor of its own kind, `struct StakeVma`: a `struct Vma` first, then a pointer to the
+stake. The kernel maps such a Burrow into a space once, and a detach or a protect may cut that mapping
+(`vma_alloc_piece`): all its pieces have the one stake. (The exception, a space that claims its own share, is
+`SHARED_IN` and is never cut; it has a stake apart, and two mappings with a stake each never merge.) So
+three questions are answered in one look, however many pieces there are:
+
+- `pieces` says, when a mapping goes whole, whether it is the space's last of a block
+  (`vma_last_piece`), which gives back what the space paid for it;
+- `twin`, the child's stake while `addrspace_clone` makes it (`vma_alloc_clone`), says whether
+  a clone is at the first piece of a block (`vma_clone_first`), for which the child pays. The
+  clone's last walk forgets it on every outcome (`vma_clone_done`);
+- `leaves` and `pays` are the record's side, above.
+
+All of it is under `as->lock`, and nothing is written on the Burrow, which other spaces map: until
+2026-12-24 a detach and a clone left a number on it and took it off again, and a child that forked in a
+loop could take a parent's refund away for good. For a day the pieces of a block stood in a ring, by
+two more links in each descriptor; the stake answers the same questions with a count.
 
 The second flag marks a mapping as participating in **copy-on-write**, and three
 things about it are worth stating because each would be natural to get wrong.
@@ -493,6 +517,12 @@ The same hazard surfaced at a fourth site: F1 deferred the three teardown paths,
 F5 caught the split's replace-free. It is latent today only because `/bin` execs
 come from the non-sleeping devramfs; it becomes live for a 9P-paged exec text
 Burrow (D-4/D-5).
+
+A space can hold 65,536 mappings, so the drain lets go of the lock every 256 of them,
+frees what they left dead and offers the CPU (`sched_loop_offer`,
+[[sub-kernel-sched]]). Nobody adds a mapping to a space without an owner, and the list
+is whole at each of these points for the weft reaper and for a reader of
+`/proc/<pid>/maps`, which pins the space: the two callers that can come in (`long_loops.drain_of_mappings`).
 
 **The header does not say this, and the gap has widened.** `vma_insert_in`'s
 docblock still reads "Phase 5+ multi-thread Procs need a per-Proc lock around the
@@ -875,9 +905,9 @@ free slot, a replacement at the cap and a removal of nothing.
 
 ## The round-2 close: the range clear per mapping (2026-09-23; B-1a' audit F8)
 
-`vma_uninstall_range_in(as, lo, hi)` is the one range clear every teardown
-uses now -- the detach's phase 2, `burrow_protect`, `burrow_unmap`,
-`burrow_decommit` -- and it exists so a leaf's refund lands on the right
+`vma_uninstall_range_in(as, lo, hi)` is the range clear of
+`burrow_protect`, `burrow_unmap` and `burrow_decommit` (the detach's phase 2 does the same
+with `mmu_clear_user_range` since 2026-12-25) -- and it exists so a leaf's refund lands on the right
 counter. It walks the mappings overlapping `[lo, hi)` (`vma_next_overlap_in`
 and successors) and clears each one's share of the range with
 `mmu_uninstall_user_range` (which returns the valid leaves it cleared since
@@ -956,7 +986,8 @@ kernel places beside it may extend it, like any lazy mapping in the window.
 Both arms pass `burrow_lazy_extend` the Burrow's mappings in this space
 (`mappings_here`, one walk of the list under the same hold), which it holds
 against the Burrow's `mapping_count`: a Burrow another space maps is never
-extended (`anon_merge.another_space_is_never_extended`).
+extended (`anon_merge.another_space_is_never_extended`), nor one of which an unmap still
+has something to give back (`long_loops.mapped_where_it_leaves`).
 
 What makes "the addresses are free" imply "no mapping covers those offsets" is
 the ONE BIAS rule: every mapping of an `ANON_LAZY` Burrow sits at one

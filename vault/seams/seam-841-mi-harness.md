@@ -7,7 +7,7 @@ surface: [sub-kernel-ninep-client]
 opened-by: chg-2026-06-03-841-pipeline
 tracker: "standing (carried across #841/#845/#349/#375/#52-#53/Loom/8c-3/#90)"
 created: 2026-07-31
-updated: 2026-07-31
+updated: 2026-12-25
 ---
 ## Owed
 
@@ -15,8 +15,7 @@ A deterministic two-thread-same-client / loopback-fake-server harness
 driving ≥3 concurrent in-flight ops with scripted death, election races, and
 back-pressure. It owns, accumulated across the lineage: the pre-fix failures
 of the #841 F1/F6/F7 class; the live `client_run` DIED → Tflush → survivor
-Rflush drain; the live park→retry→complete loop of `client_send_flow`
-(including the park-arm spill drive); the clunk_async never-sent arm and the
+Rflush drain; the live wait→build→complete loop of `client_await_frame_locked`; the
 DIED-path rollback; a live reader-death mid-frame with a survivor taking the
 role; a debugged reader-role holder at stop-time with a concurrent
 survivor's op completing.
