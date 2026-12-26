@@ -102,6 +102,15 @@ static void poll_deferred_init(struct poll_deferred *d, int *l, const struct pol
 static void poll_wake_deferred(struct poll_deferred *d) { CHECK(d->bound, "a wake on an unbound walk"); }
 static void poll_deferred_await(struct poll_deferred *d) { CHECK(d->bound, "an await on an unbound walk"); }
 static void wakeup(int *p) { (void)p; }
+// The poll pump's bell: it may be rung only once the mark has fallen, with no lock held.
+static unsigned bells;
+static struct SrvConn *torn;
+static void srvconn_ring_bell(void) {
+    bells++;
+    CHECK(g_srvconn_starved == 0, "the bell rang over a standing mark");
+    CHECK(torn, "a teardown without a mark rings no bell");
+    CHECK(!torn->lock && !torn->c2s.lock && !torn->s2c.lock, "the bell rang under a lock");
+}
 static void srvconn_ctl_link(struct SrvConn *p) { (void)p; linked++; }
 static void srvconn_ctl_unlink(struct SrvConn *p) { (void)p; CHECK(linked, "unlink imbalance"); linked--; }
 static int t_atomic_fetch_add_relaxed_int(int *p, int n) { return __atomic_fetch_add(p, n, __ATOMIC_RELAXED); }
@@ -256,9 +265,10 @@ int main(void) {
     allocation_hook = expect_full;
     held[SRV_MAX_CONNS - 1] = make();
     CHECK(held[SRV_MAX_CONNS - 1], "last slot refused"); expect_full();
-    held[0]->s2c.starved = true; g_srvconn_starved = 1;
+    held[0]->s2c.starved = true; g_srvconn_starved = 1; torn = held[0];
     srvconn_ref(held[0]); srvconn_teardown(held[0]); srvconn_teardown(held[0]);
     CHECK(!held[0]->s2c.starved && g_srvconn_starved == 0, "a torn conn keeps no starved mark");
+    CHECK(bells == 1, "a mark that a teardown takes down rings the bell once"); torn = NULL;
     srvconn_unref(held[0]); expect_full();
     // Reenter during final freeing: capacity may return only AFTER storage.
     free_hook = expect_full; srvconn_unref(held[0]);
@@ -295,6 +305,20 @@ mutants = {
         "srvconn_ctl_unlink(cn);",
         "srvconn_unreserve(cn->domain, cn->credit_charge);\n    srvconn_ctl_unlink(cn);",
         "in-flight or retained storage lost its reservation"),
+    "silent-teardown": (
+        "if (marked) srvconn_ring_bell();", "(void)marked;",
+        "a mark that a teardown takes down rings the bell once"),
+    "mark-read-too-late": (
+        "bool marked = cn->s2c.starved;\n    chan_unmark_locked(&cn->s2c);",
+        "chan_unmark_locked(&cn->s2c);\n    bool marked = cn->s2c.starved;",
+        "a mark that a teardown takes down rings the bell once"),
+    "bell-for-nothing": (
+        "if (marked) srvconn_ring_bell();", "(void)marked; srvconn_ring_bell();",
+        "a teardown without a mark rings no bell"),
+    "bell-under-the-lock": (
+        "chan_unmark_locked(&cn->s2c);\n    spin_unlock(&cn->s2c.lock);",
+        "chan_unmark_locked(&cn->s2c);\n    if (marked) srvconn_ring_bell();\n    marked = false;\n    spin_unlock(&cn->s2c.lock);",
+        "the bell rang under a lock"),
     "principals-crossed": (
         "cn->server_principal   = server_principal;", "cn->server_principal   = peer_principal; (void)server_principal;",
         "connection does not carry both ends' principals"),
