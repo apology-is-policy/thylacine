@@ -5899,10 +5899,7 @@ void test_9p_client_send_backpressure_multi_waiter(void) {
     // sender's send_wait_cond (send_progress != gen) would now flip true on retry.
     fx_client()->send_progress++;
     poll_waiter_list_wake(&fx_client()->send_waiters_list);
-
-    TEST_ASSERT(pw1.ready, "sender 1 woken by the shared-list wake");
-    TEST_ASSERT(pw2.ready, "sender 2 woken (no single-waiter extinction at the 2nd parker)");
-    TEST_ASSERT(fx_client()->send_progress != gen, "progress generation advanced (the park cond would flip)");
+    bool moved = fx_client()->send_progress != gen;
 
     poll_waiter_list_unregister(&pw1);
     poll_waiter_list_unregister(&pw2);
@@ -5910,6 +5907,9 @@ void test_9p_client_send_backpressure_multi_waiter(void) {
 
     p9_client_destroy(fx_client());
     p9_mq_loopback_destroy(&g_mq);
+    TEST_ASSERT(pw1.ready, "sender 1 woken by the shared-list wake");
+    TEST_ASSERT(pw2.ready, "sender 2 woken (no single-waiter extinction at the 2nd parker)");
+    TEST_ASSERT(moved, "progress generation advanced (the park cond would flip)");
 }
 
 // =============================================================================
