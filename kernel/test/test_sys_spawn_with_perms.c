@@ -33,12 +33,10 @@
 // the child's thunk before exec_setup, so a successful spawn means the
 // flag is already there; we don't need to wait).
 //
-// IMPORTANT: this test marks the current Proc (kproc) console-attached
-// as a one-way side effect. The post-test boot path (joey_run + the
-// per-Proc tests that follow) is unaffected: rfork does NOT propagate
-// the console bit, so joey starts un-attached and self-stamps inside
-// joey_thunk (the existing pattern). kproc carrying the bit after this
-// test is benign.
+// A test that marks the current Proc (kproc) console-attached takes the mark
+// back. The kernel's own threads are not attached (cons_caller_frozen), so a
+// kproc left with it would have their log lines cut into a trusted episode for
+// the rest of the boot.
 
 #include "test.h"
 
@@ -76,10 +74,6 @@ void test_sys_spawn_with_perms_console_attached_grants_may_post(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
-    // Mark the calling Proc (kproc) console-attached. proc_mark_console_-
-    // attached is idempotent; if the previous test ran first this is a
-    // no-op. The mark is permanent for kproc's lifetime — see the test
-    // file header for the rationale on why that's benign.
     proc_mark_console_attached(t->proc);
     TEST_ASSERT(proc_is_console_attached(t->proc),
         "kproc is now console-attached (pre-spawn invariant)");
@@ -87,6 +81,7 @@ void test_sys_spawn_with_perms_console_attached_grants_may_post(void) {
     int pid = sys_spawn_with_perms_for_proc(t->proc, "hello", 5,
                                             NULL, 0, CAP_NONE,
                                             SPAWN_PERM_MAY_POST_SERVICE);
+    proc_revoke_console_attached(t->proc);
     TEST_ASSERT(pid > 0, "spawn_with_perms + console-attached parent → pid");
 
     struct Proc *child = proc_find_by_pid(pid);
@@ -171,13 +166,14 @@ void test_sys_spawn_with_perms_rejects_unknown_perm_bits(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
-    // Even from a console-attached parent (set by an earlier test), a
-    // perm_flags carrying garbage bits beyond SPAWN_PERM_ALL is rejected.
+    // Even from a console-attached parent, a perm_flags carrying garbage
+    // bits beyond SPAWN_PERM_ALL is rejected.
     proc_mark_console_attached(t->proc);
     u32 bad_perm = 0xDEAD0000u | SPAWN_PERM_MAY_POST_SERVICE;
     int rc = sys_spawn_with_perms_for_proc(t->proc, "hello", 5,
                                             NULL, 0, CAP_NONE,
                                             bad_perm);
+    proc_revoke_console_attached(t->proc);
     TEST_EXPECT_EQ(rc, -1, "unknown SPAWN_PERM_* bits → -1");
 }
 
@@ -236,9 +232,10 @@ void test_sys_spawn_with_perms_console_trusted_not_delegable(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
     proc_mark_console_attached(t->proc);
-    TEST_EXPECT_EQ(spawn_perm_grant_check(t->proc,
-        SPAWN_PERM_MAY_POST_SERVICE | SPAWN_PERM_CONSOLE_TRUSTED), 0,
-        "console-attached grants both bits");
+    int both = spawn_perm_grant_check(t->proc,
+        SPAWN_PERM_MAY_POST_SERVICE | SPAWN_PERM_CONSOLE_TRUSTED);
+    proc_revoke_console_attached(t->proc);
+    TEST_EXPECT_EQ(both, 0, "console-attached grants both bits");
 }
 
 // LS-5 (P1 console owner): SPAWN_PERM_CONSOLE_OWNER takes a console-attached
@@ -291,8 +288,9 @@ void test_sys_spawn_with_perms_console_owner_grant_gate(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
     proc_mark_console_attached(t->proc);
-    TEST_EXPECT_EQ(spawn_perm_grant_check(t->proc, SPAWN_PERM_CONSOLE_OWNER), 0,
-        "console-attached grants CONSOLE_OWNER");
+    int owner = spawn_perm_grant_check(t->proc, SPAWN_PERM_CONSOLE_OWNER);
+    proc_revoke_console_attached(t->proc);
+    TEST_EXPECT_EQ(owner, 0, "console-attached grants CONSOLE_OWNER");
 }
 
 // LS-5 (P1 console owner): the bit->action WIRING. apply_spawn_perms is what
