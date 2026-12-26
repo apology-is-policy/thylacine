@@ -571,7 +571,7 @@ void weft_binding_release(struct weft_binding *b) {
 }
 
 int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer) {
-    if (!wb || !closer) return -1;
+    if (!wb || !closer || !closer->as) return -1;     // dying: its mappings went with its space
     if (!weft_kind_maponly((int)wb->kind)) return -1; // RING keeps its lifetime
     // proc_alloc issues only positive pids, so the conversion is exact.
     if ((u32)closer->pid != wb->map_pid) return -1;   // not the mapping Proc
@@ -662,7 +662,7 @@ void weft_reap_unregister(struct weft_binding *wb) {
 // Proc itself can hold it for a whole clone or insert walk, and the find would
 // wait that long with the global lock held and IRQs off. So the callback only
 // MATCHES the pid, gates ALIVE, and pins the space: a Proc on the table owns
-// its space (exec swaps q->as under gptl; proc_free drops it after the reap),
+// the space it names (exec swaps q->as under gptl, and an exit clears it),
 // so the pin is taken on a live descriptor, and it keeps the descriptor and its
 // page table alive once gptl drops. The sweep then takes the space's lock
 // IRQs-on and unmaps under that lock only -- the same envelope as the normal

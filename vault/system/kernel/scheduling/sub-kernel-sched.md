@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-slice, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -86,6 +86,8 @@ machinery around it.
 - `sched_activate_addrspace(t)` — install `t`'s CURRENT address space in
   the hardware **now**, rather than at the next switch. Exactly one caller
   is correct (execve); see Mechanism.
+- `sched_leave_addrspace(t)` — the exit's half: `t`, whose Proc has no space
+  any more, goes on with the kernel threads' translation, which maps nothing.
 
 ## Mechanism
 
@@ -294,6 +296,16 @@ caller's barrier**: after it, no instruction fetch or data access on this
 CPU can still be walking the old root, which is precisely the precondition
 the outgoing address space's teardown needs. Removing it does not just
 risk a stale fetch — it removes the licence to free the old tables.
+
+**`sched_leave_addrspace` is the second place** (S29-526, ARCH 7.9). The last
+thread out of a dying Proc loads the kernel's own TTBR0 (ASID 0), records NULL for
+the CPU, and goes on to its last drops. Its caller cleared `Proc.as` in the same
+masked hold, and the function extincts when it did not, or when interrupts are on.
+With `as` NULL a switch composes nothing and restores what the last one saved, so a
+switch between the two stores would bring the thread back on the old space's ASID,
+which a rollover may have given to another space (I-31). `context.S` then treats the
+thread as a kernel thread: it saves and loads no V state for it, and it has no EL0
+to go back to.
 
 ### The per-CPU space record and `sched_sync_space` (B-2e2)
 

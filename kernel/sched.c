@@ -47,6 +47,7 @@
 #include <thylacine/visibility.h>
 #include <atomic_lse.h>   // t_atomic_fetch_add_relaxed_u32 (W1.5 LSE-patchable)
 
+#include "../arch/arm64/mmu.h"      // sched_leave_addrspace: the root that maps nothing
 #include "../arch/arm64/asid.h"     // RW-1 B-F1: asid_resolve (context-switch ASID pre-hook).
 #include "../arch/arm64/exception.h" // #214 F1: exception_sync_depth_reset_this_cpu at the switch
 #include "../arch/arm64/hwdebug.h"  // 8a-2b: hwdebug_switch_in (context-switch HW-breakpoint install).
@@ -1300,6 +1301,18 @@ void sched_activate_addrspace(struct Thread *t) {
     __asm__ __volatile__("msr ttbr0_el1, %0\n\tisb"
                          :: "r"(t->ctx.ttbr0) : "memory");
     spin_unlock_irqrestore(NULL, s);
+}
+
+// With Proc.as NULL a switch composes no value for `t` and loads what the last one saved. So a
+// switch between that store and this load would bring `t` back on the old space's ASID, which a
+// rollover may have given to another space by then, and a speculative walk of the old tables
+// would fill the TLB in that space's name (I-31).
+void sched_leave_addrspace(struct Thread *t) {
+    if (!t || !t->proc || t->proc->as) extinction("sched_leave_addrspace: the Proc has a space");
+    if (!irqs_masked())                extinction("sched_leave_addrspace with interrupts on");
+    t->ctx.ttbr0 = (u64)mmu_kernel_ttbr0_pa();
+    __asm__ __volatile__("msr ttbr0_el1, %0\n\tisb" :: "r"(t->ctx.ttbr0) : "memory");
+    sched_record_space(NULL);
 }
 
 // The resume half of every switch, run on the CPU that switched, by the thread

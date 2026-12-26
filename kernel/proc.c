@@ -750,10 +750,10 @@ int proc_quiesce_owned_devices(struct Proc *p) {
     // is still driving. Any future change that lets a hardware handle reach a
     // second Proc must add a sole-ownership gate here, exactly like walk (b).
     //
-    // A dying Proc reads the count here at its exit close and again at its reap,
-    // and drops its reference only at the reap, so two holders leaving at once can
-    // each read the other's reference and both skip this walk. The last
-    // addrspace_unref therefore repeats it before the drain frees anything; this
+    // A dying Proc reads the count here at its exit close and drops its reference
+    // later, so two holders leaving at once can each read the other's reference and
+    // both skip this walk. The last
+    // drop therefore repeats it before the drain frees anything; this
     // call stays for what must be quiet before this Proc's own handles close, since
     // a DMA buffer held only by a handle frees at that close.
     if (addrspace_owner_count(p->as) == 1)
@@ -777,9 +777,9 @@ u64 proc_exec_walk_a_seq_for_test(void) {
 // I-39 (DEBUG-FS-DESIGN 3.3): a holder leaving an address space leaves what it
 // held in the image's record, because the bytes outlive it -- an RFMEM child
 // keeps the image its creator filled, and the image join would otherwise stop
-// weighing the creator at its reap. A live Proc's caps only grow, so the caps it
-// carries as it leaves are every cap it held. Every departure calls this: the
-// ZOMBIE transition, the exec swap, and proc_free.
+// weighing the creator when it goes. A live Proc's caps only grow, so the caps it
+// carries as it leaves are every cap it held. Every departure calls this: the exec's
+// and the exit's (proc_leave_space_locked), and proc_free.
 static void addrspace_record_holder(struct AddrSpace *as, const struct Proc *p) {
     if (!as) return;
     __atomic_fetch_or(&as->caps_ever, __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE),
@@ -831,10 +831,9 @@ void proc_free(struct Proc *p) {
     srv_proc_exit_notify(p); // also covers construction/rollback frees
     proc_quiesce_owned_devices(p);
 
-    // Every proc_free that does not follow a reap frees a Proc that was never
-    // published (the proc_alloc_in and rfork rollbacks), so in production this
-    // repeats the ZOMBIE transition's OR or records caps the parent already holds;
-    // it records a unit fixture's unlinked Proc.
+    // A Proc that ran left its space at its exit. What still has one was never
+    // published (the proc_alloc_in and rfork rollbacks), or is a unit fixture's: the
+    // record then repeats caps the parent already holds, or is the fixture's own.
     addrspace_record_holder(p->as, p);
 
     // P3-Da: release the address space here, BEFORE handle_table_free. The
@@ -3213,18 +3212,12 @@ void proc_mark_seat_manager(struct Proc *p) {
 // Both step with proc_walk_next, so the nesting costs no stack per tree level
 // however deep an EL0 program builds the tree.
 //
-// WHO COUNTS AS A MAPPER: every Proc in the table whose `as` is the target's,
-// whatever its state -- zombies INCLUDED for the caps and flags union. A zombie
-// keeps its address-space reference until it is REAPED (proc_free), so its bytes
-// are still in the image and a seal it took must still refuse a read of them.
-// Its caps cost nothing real either: a child's caps are always a subset of its
-// parent's (the I-2 carve), so a dead sibling can only repeat authority a live
-// mapper already contributes. `shared` is the ONE question a zombie must NOT
-// answer -- see proc_image_join_locked.
+// WHO COUNTS AS A MAPPER: every Proc in the table whose `as` is the target's. A
+// Proc leaves its space before it is a ZOMBIE (proc_leave_space_at_exit), and
+// from then on the space's record answers for it.
 struct proc_image_walk {
     const struct Proc    *target;
     struct ProcImageJoin *out;
-    u32                   zombies;   // zombie mappers the traversal actually saw
     u32                   bits;      // the stamp's payload
 };
 
@@ -3239,7 +3232,6 @@ static void proc_image_join_one(struct Proc *q, struct proc_image_walk *w) {
     if (q == w->target || q->as != w->target->as) return;
     w->out->caps  |= __atomic_load_n(&q->caps, __ATOMIC_ACQUIRE);
     w->out->flags |= __atomic_load_n(&q->proc_flags, __ATOMIC_ACQUIRE);
-    if (q->state == PROC_STATE_ZOMBIE) w->zombies++;
 }
 
 // What `as`'s records add to its image: the space's own record of departed
@@ -3291,14 +3283,14 @@ void proc_image_join_locked(const struct Proc *p, struct ProcImageJoin *out) {
     out->caps   = CAP_NONE;
     out->flags  = 0;
     out->shared = false;
-    if (!p || !p->as) return;
+    if (!p) return;
+    if (!p->as) { out->caps = p->left_caps; return; }
 
     // The records: the holders that have LEFT the image, sole mapper or not --
     // what they held is still in the bytes (a creator's code aliases, a
     // driver's device windows, a sealed parent's secrets), and no live
-    // mapper's word names it any more; the record is written under this lock
-    // at the ZOMBIE transition and the exec swap, so a holder is in the record
-    // before a reap can take it out of the walk below. And the other address
+    // mapper's word names it any more; the record is written in the hold of
+    // this lock that takes a holder out of the walk below. And the other address
     // spaces this image reaches through shared anonymous memory: the share
     // family's record holds every member's caps and guards, departed ones
     // included, and while this space maps shared anonymous memory it makes
@@ -3324,28 +3316,10 @@ void proc_image_join_locked(const struct Proc *p, struct ProcImageJoin *out) {
     // bounded by the parent this join already weighed, so it widens nothing the
     // check admitted.
     // Kernel-only retirement pins retain storage, never a competing mapper.
-    int refs = addrspace_owner_count(p->as);
-    if (refs <= 1) return;
-
-    struct proc_image_walk w = { .target = p, .out = out, .zombies = 0, .bits = 0 };
+    if (addrspace_owner_count(p->as) <= 1) return;
+    out->shared = true;
+    struct proc_image_walk w = { .target = p, .out = out, .bits = 0 };
     proc_image_visit(proc_image_join_one, &w);
-
-    // `shared` asks "could another Proc still USE this image", and a ZOMBIE
-    // cannot: an attach refuses a non-ALIVE target and the stopped-only gate
-    // requires ALIVE, so neither its memory nor its registers is reachable. It
-    // still holds the address-space reference until it is reaped, though, so
-    // counting references alone refuses every elevation its parent attempts --
-    // permanently, for a parent that never waits. A vfork child that _exits
-    // instead of exec'ing releases its parent into exactly that state.
-    //
-    // Subtracting only the zombies the traversal SAW keeps the reap window
-    // conservative: a Proc unlinked but not yet freed (wait_pid_for unlinks,
-    // drops the lock, then frees) is invisible to the traversal while its
-    // reference still counts, so it lands in the difference and `shared` stays
-    // true -- which is the direction that matters, since a missed sharer here is
-    // a privilege question rather than a cosmetic one.
-    u32 others = (u32)(refs - 1);
-    if (others > w.zombies) out->shared = true;
 }
 
 struct ShareFamily *proc_image_share_fork_locked(struct Proc *parent, struct Proc *child) {
@@ -3409,8 +3383,8 @@ static void proc_image_stamp_one(struct Proc *q, struct proc_image_walk *w) {
         __atomic_fetch_or(&q->proc_flags, w->bits, __ATOMIC_RELAXED);
 }
 
-// OR `bits` into `p` AND into every other mapper of its address space (zombies
-// included), and into its space's share family record -- a restriction on the
+// OR `bits` into `p` AND into every other mapper of its address space, and into
+// its space's share family record -- a restriction on the
 // image binds every door to it. Caller holds g_proc_table_lock, and no address
 // space's lock.
 
@@ -3425,7 +3399,7 @@ static void proc_image_stamp_locked(struct Proc *p, u32 bits) {
     if (p->as && p->as->family && guards)
         __atomic_fetch_or(&p->as->family->guards, guards, __ATOMIC_RELEASE);
     if (!p->as || addrspace_owner_count(p->as) <= 1) return;
-    struct proc_image_walk w = { .target = p, .out = NULL, .zombies = 0, .bits = bits };
+    struct proc_image_walk w = { .target = p, .out = NULL, .bits = bits };
     proc_image_visit(proc_image_stamp_one, &w);
 }
 
@@ -5013,9 +4987,7 @@ static void proc_launcher_rule_locked(struct Proc *p);
 //         literal). NULL becomes "ok".
 static void proc_become_zombie_locked(struct Proc *p, int status, int sig,
                                       const char *msg, struct pts_wakes *wakes) {
-    // The departure record, under the lock every image join reads it under, and
-    // before any reap can unlink p out of the joins' traversal.
-    addrspace_record_holder(p->as, p);
+    if (p->as) extinction("proc_become_zombie_locked: the last thread left the Proc its space");
     pts_interaction_invalidate_locked(p, true, wakes);
 
     // A-4a (I-25): if p is a legate ROOT, tear down its scope as it dies. Placed
@@ -5322,6 +5294,111 @@ void proc_release_territory_at_exit_for_test(struct Proc *p) {
     proc_table_lock_release(s);
 }
 #endif
+
+#ifdef KERNEL_TESTS
+static u64 g_peer_waits;
+u64 proc_peer_waits_for_test(void) {
+    return __atomic_load_n(&g_peer_waits, __ATOMIC_ACQUIRE);
+}
+#endif
+
+// The live-peer count is blind to a peer that has committed THREAD_EXITING but is
+// still on another CPU, between its commit and its last switch-out. Its tail stores
+// the clear-child-tid word through this Proc's translation
+// (thread_clear_child_tid_handoff): into a page addrspace_destroy frees, by a stale
+// TLB entry, or, by a fault that demand-pages through p->as, into the image an exec
+// has installed. So who is about to leave the space waits until the caller is the
+// only thread on the list (F-1, ARCH 7.3.2): a peer leaves the list only when the
+// resume path of its last switch-out frees it, so none is on a CPU. The wait ends
+// because a tail runs straight to its own sched(): sleep extincts on a thread that is
+// not RUNNING (seam-exiting-tails-never-sleep), and preempt_check_irq does not switch
+// one out.
+static void proc_wait_alone(struct Proc *p) {
+    for (;;) {
+        irq_state_t s = proc_threads_lock(p);
+        int n = __atomic_load_n(&p->thread_count, __ATOMIC_RELAXED);
+        proc_threads_unlock(p, s);
+        if (n == 1) return;
+#ifdef KERNEL_TESTS
+        __atomic_fetch_add(&g_peer_waits, 1u, __ATOMIC_RELEASE);
+#endif
+        __asm__ __volatile__("yield" ::: "memory");
+    }
+}
+
+// `p`, whose one thread is the caller, leaves its address space for `nas`, or for none when
+// it dies. *out is what it left, for addrspace_destroy with no lock held when this returns
+// true: nobody else has it. One hold of g_proc_table_lock, which the caller has:
+//   - whoever looks a Proc's space up under that lock finds the old one, still owned, the new
+//     one, or none;
+//   - this CPU translates through the old one no more, by the time its count drops. Every user
+//     PTE is nG and the ASID is another, so no TLB entry of it can be matched either. That is
+//     the whole of what a drop asks (addrspace.h);
+//   - a parent suspended by vfork watches exactly this field (vfork_child_released), so the
+//     wake belongs here. The count drops in the same hold, or the parent would find its image
+//     still shared and be refused an elevation. Waking without asking whether it is suspended
+//     costs a re-scan; asking would be a second place that has to agree with the park.
+static bool proc_leave_space_locked(struct Proc *p, struct AddrSpace *nas, struct AddrSpace **out) {
+    struct Thread *self = current_thread();
+    struct AddrSpace *old = p->as;
+    // The image may be tainted where the Proc's own word is not (votes 120 + 122: shared memory
+    // debugged through another member of its share family, or tainted memory it unmapped). The
+    // taint survives an exec, so it goes on the word first.
+    if (proc_image_tainted_locked(p))
+        __atomic_fetch_or(&p->proc_flags, PROC_FLAG_DEBUG_TAINTED, __ATOMIC_RELAXED);
+    if (!nas) {
+        struct ProcImageJoin had;
+        proc_image_join_locked(p, &had);
+        p->left_caps = had.caps;
+        __atomic_fetch_or(&p->proc_flags, had.flags & PROC_IMAGE_GUARDS, __ATOMIC_RELAXED);
+    }
+    addrspace_record_holder(old, p);
+    p->as = nas;
+    if (nas) sched_activate_addrspace(self);
+    else     sched_leave_addrspace(self);
+    if (p->parent) proc_wake_or_owe(&p->parent->child_owed);
+    *out = old;
+    return addrspace_release(old);
+}
+
+// Right after the hold in which `p` left its space, at its exit or its exec, on the thread that
+// left it, before anything of the space is freed. Compiled out of production.
+#ifdef KERNEL_TESTS
+static void (*g_left_space_test_hook)(void);
+static struct Proc *g_left_space_test_proc;
+void proc_left_space_test_set_hook(struct Proc *p, void (*fn)(void)) {
+    __atomic_store_n(&g_left_space_test_proc, p, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_left_space_test_hook, fn, __ATOMIC_RELEASE);
+}
+static inline void left_space_test_hook(struct Proc *p) {
+    void (*fn)(void) = __atomic_load_n(&g_left_space_test_hook, __ATOMIC_ACQUIRE);
+    if (fn && __atomic_load_n(&g_left_space_test_proc, __ATOMIC_RELAXED) == p) fn();
+}
+#else
+static inline void left_space_test_hook(struct Proc *p) { (void)p; }
+#endif
+
+// ARCH 7.9: the last thread out leaves the address space before the Proc is a ZOMBIE, so a dead
+// Proc holds no memory whether or not anybody waits for it. Called in the same window as the
+// closes before it (proc_exit_last_out: RUNNING, ALIVE, no live peer, no lock), so the drain may
+// sleep. Its own clear-child-tid word goes first, while there is something to write it to: who
+// waits on it is in another Proc on this space, and reads nothing of this thread's state.
+// Nothing after this may touch user memory.
+static void proc_leave_space_at_exit(struct Thread *t, struct Proc *p) {
+    if (!p->as) return;
+    thread_clear_child_tid_handoff(t, p);
+    t->clear_child_tid = 0;
+    proc_wait_alone(p);
+    struct AddrSpace *old;
+    irq_state_t s = proc_table_lock_acquire();
+    const bool last = proc_leave_space_locked(p, NULL, &old);
+    proc_table_lock_release(s);
+    left_space_test_hook(p);
+    if (!last) return;
+    const struct sched_body step = sched_body_begin();
+    addrspace_destroy(old);
+    sched_body_end(step);
+}
 
 // Internal: count peer Threads that are NOT in THREAD_EXITING state
 // (i.e. still live — RUNNING / RUNNABLE / SLEEPING / etc.) AND are not
@@ -5675,6 +5752,7 @@ static void exits_term(int code, int sig, const char *msg) {
     proc_threads_unlock(p, ts);
     proc_table_lock_release(s);
     proc_exit_last_out(p, close);
+    proc_leave_space_at_exit(t, p);
     s = proc_table_lock_acquire();
 
     // Part D (arm-6, IDENTITY-DESIGN 9.9.1): release the namespace at exit, not
@@ -5697,14 +5775,6 @@ static void exits_term(int code, int sig, const char *msg) {
 
     proc_table_lock_release(s);
     pts_interaction_wake(&wakes);
-
-    // F3 audit close: the clear-child-tid handoff runs AFTER the EXITING
-    // commit (and the ZOMBIE transition) so any joiner woken by the
-    // torpor_wake observes a consistent state -- the EXITING write is visible
-    // through the unlock's release, paired with the joiner's acquire of any
-    // synchronizing lock. It runs with no lock held (torpor_wake takes
-    // a bucket's lock); its store may fault but never sleeps (demand_page_locked).
-    thread_clear_child_tid_handoff(t, p);
 
     // Yield. Will not return — we're EXITING, sched() doesn't re-insert,
     // and there's no future wake target for us.
@@ -5821,6 +5891,7 @@ void thread_exit_self(void) {
         // handle_table_free remains the fallback for orphan/rollback paths
         // (idempotent: p->handles is NULLed by the close).
         proc_exit_last_out(p, p->handles != NULL);
+        proc_leave_space_at_exit(t, p);
 
         irq_state_t g = proc_table_lock_acquire();
         // Part D (arm-6, IDENTITY-DESIGN 9.9.1): release the namespace at exit
@@ -5855,7 +5926,8 @@ void thread_exit_self(void) {
     // live-peer decision relies on it --
     // and with no lock held (torpor_wake takes a bucket's lock). The store may
     // fault but never sleeps: demand_page_locked refuses a thread that is not
-    // RUNNING the one page-in that would.
+    // RUNNING the one page-in that would. The last thread out has done its own
+    // before it left the space.
     thread_clear_child_tid_handoff(t, p);
 
     sched();
@@ -6205,37 +6277,6 @@ void proc_exec_drop_image_state_for_test(struct Proc *p, struct Thread *t, u32 p
 }
 #endif
 
-#ifdef KERNEL_TESTS
-static u64 g_exec_peer_waits;
-u64 proc_exec_peer_waits_for_test(void) {
-    return __atomic_load_n(&g_exec_peer_waits, __ATOMIC_ACQUIRE);
-}
-#endif
-
-// The live-peer count exec admits on is blind to a peer that has committed
-// THREAD_EXITING but is still on another CPU, between its commit and its last
-// switch-out. Its tail stores the clear-child-tid word through this Proc's
-// translation (thread_clear_child_tid_handoff): into a page addrspace_destroy
-// frees, by a stale TLB entry, or, by a fault that demand-pages through p->as,
-// into the NEW image once it is installed. So the swap waits until the caller
-// is the only thread on the list (F-1, ARCH 7.3.2): a peer leaves the list only
-// when the resume path of its last switch-out frees it, so none is on a CPU.
-// The wait ends because a tail runs straight to its own sched(): sleep extincts
-// on a thread that is not RUNNING (seam-exiting-tails-never-sleep), and
-// preempt_check_irq does not switch one out.
-static void proc_exec_wait_alone(struct Proc *p) {
-    for (;;) {
-        irq_state_t s = proc_threads_lock(p);
-        int n = __atomic_load_n(&p->thread_count, __ATOMIC_RELAXED);
-        proc_threads_unlock(p, s);
-        if (n == 1) return;
-#ifdef KERNEL_TESTS
-        __atomic_fetch_add(&g_exec_peer_waits, 1u, __ATOMIC_RELEASE);
-#endif
-        __asm__ __volatile__("yield" ::: "memory");
-    }
-}
-
 void proc_exec_replace(struct Proc *p, struct AddrSpace *nas, u32 new_pheno) {
     if (!p || p->magic != PROC_MAGIC) extinction("proc_exec_replace: bad Proc");
     if (!nas)                         extinction("proc_exec_replace: NULL address space");
@@ -6247,9 +6288,10 @@ void proc_exec_replace(struct Proc *p, struct AddrSpace *nas, u32 new_pheno) {
     // only live one, and while the claim holds only a live thread could admit
     // another. Wait until each is freed: the new image starts as this thread
     // alone, with its whole thread budget, as Linux's de_thread leaves it.
-    proc_exec_wait_alone(p);
+    proc_wait_alone(p);
 
     struct AddrSpace *old;
+    bool last;
     struct pts_wakes wakes = { .n = 0 };
     {
         irq_state_t s = proc_table_lock_acquire();
@@ -6285,34 +6327,10 @@ void proc_exec_replace(struct Proc *p, struct AddrSpace *nas, u32 new_pheno) {
         // lock -- nothing here may sleep or fail, because the swap below cannot
         // be unwound.
         handle_private_exec_latch(p);
-        old   = p->as;
-        // The image this Proc leaves may be tainted where its own word is not
-        // (votes 120 + 122: shared memory debugged through another member of
-        // its share family, or tainted memory it unmapped); the taint survives exec, so it goes on the
-        // word before the image does.
-        if (proc_image_tainted_locked(p))
-            __atomic_fetch_or(&p->proc_flags, PROC_FLAG_DEBUG_TAINTED, __ATOMIC_RELAXED);
-        addrspace_record_holder(old, p);
-        p->as = nas;
-
-        // LINEAGE L-3c-2: this swap IS the vfork release. A parent suspended in
-        // vfork_await_release is watching exactly this field -- the moment it
-        // stops matching its own, we are off its frame -- so the wake belongs
-        // here, in the same critical section, rather than anywhere later where
-        // it could be reordered against the thing it reports.
-        //
-        // Owed under the lock for proc_become_zombie_locked's reason: the
-        // parent cannot exit while we hold it, and the release begins the walk
-        // before it drops the lock, so the parent stays alive through it and
-        // no wake is lost (I-9). Waking unconditionally rather than testing
-        // whether anyone is suspended is deliberate -- a spurious wake costs a
-        // re-scan, whereas a test would be a second place that has to agree
-        // with the park about who is waiting.
-        if (p->parent)
-            proc_wake_or_owe(&p->parent->child_owed);
-
+        last = proc_leave_space_locked(p, nas, &old);
         proc_table_lock_release(s);
     }
+    left_space_test_hook(p);
     pts_interaction_wake(&wakes);
     proc_vouchers_end(p);       // their numbers went with the old image
 
@@ -6357,17 +6375,10 @@ void proc_exec_replace(struct Proc *p, struct AddrSpace *nas, u32 new_pheno) {
     // and releases that lock, then resolves the Proc afresh. That is what makes
     // the drop safe rather than a race.
 
-    // Put the NEW translation in the hardware before touching the old one. After
-    // the isb inside this call, no fetch or access on this CPU walks `old`, and
-    // the ASID is a different one, so no lingering TLB entry of the old address
-    // space can be matched either (every user PTE is nG). Those two facts are the
-    // whole of addrspace_unref's precondition here.
-    sched_activate_addrspace(self);
-
-    // Now this Proc's reference to the outgoing address space can go. If it was
-    // the last, addrspace_destroy drains the VMA list -- dropping each Burrow's
-    // mapping ref, which is what actually frees the old image's anonymous pages
-    // and releases its Image-cache text -- and destroys the page table.
+    // If this Proc's reference to the outgoing address space was the last,
+    // addrspace_destroy drains the VMA list -- dropping each Burrow's mapping ref,
+    // which is what actually frees the old image's anonymous pages and releases its
+    // Image-cache text -- and destroys the page table.
     //
     // "If it was the last" is load-bearing rather than pedantic, and the case is
     // the ordinary one rather than an exotic corner: a vfork child execs while
@@ -6394,7 +6405,7 @@ void proc_exec_replace(struct Proc *p, struct AddrSpace *nas, u32 new_pheno) {
     // one only once the new image has closed that descriptor and every IRQ
     // descriptor of the function and no hostmem client still maps one of its
     // BARs.
-    if (addrspace_release(old)) {
+    if (last) {
         int reset = quiesce_fd_devices(p->handles);
 #ifdef KERNEL_TESTS
         __atomic_fetch_add(&g_exec_device_resets, (u64)reset, __ATOMIC_RELEASE);

@@ -1523,9 +1523,10 @@ static int devproc_read_cb(struct Proc *p, void *arg) {
         }
         // A pin, not the space's lock: that is taken for the render, after the
         // table lock drops, so a long holder of it (a fork's clone) never stalls
-        // this walk with interrupts off. A Proc in the table owns its space (an
-        // exec swaps it under this lock; the reap unlinks before proc_free drops
-        // it), so the pin is taken from a live owner.
+        // this walk with interrupts off. What a Proc in the table names it
+        // owns (an exec swaps it under this lock and an exit clears it), so the
+        // pin is taken from a live owner. None: the Proc is dying, and its file
+        // reads empty.
         r->as        = p->as;
         r->show_code = devproc_maps_code_visible_locked(r->caller, p);
         if (r->as) addrspace_pin(r->as);
@@ -2299,7 +2300,10 @@ static int devproc_mem_walk_cb(struct Proc *target, void *arg) {
     // Interrupts are already masked (proc_for_each), so the plain try serves.
     // A busy space is pinned -- the target, a live owner, links it under this
     // lock -- and nothing is copied: the caller waits, then judges it all again.
+    // A dying target parks for its debugger too, in a wait of its last drops, and has
+    // left its space by then: there is nothing to read.
     struct AddrSpace *as = target->as;
+    if (!as) { m->result = -1; return 1; }
     if (!spin_trylock(&as->lock)) {
         addrspace_pin(as);
         m->busy = as;

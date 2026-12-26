@@ -170,7 +170,7 @@ execquiesce). Before `vma_drain_in`, `addrspace_unref` runs
 `addrspace_quiesce_mapped_devices`: every device a `BURROW_TYPE_MMIO` mapping in
 the space claims is reset (a PCI function quiesced) before the drain frees the
 DMA buffers it was handed (RW-7 R3-F1). A dying holder also checks, but reads the
-count at its exit close and its reap and drops its reference only at the reap, so
+count at its exit close and drops its reference later, so
 two holders leaving at once can each read the other's and both skip; the last
 reference is the one point that cannot be skipped -- the same argument that moved
 the drain here. The walk is a no-op on a space with no device mapping (a failed

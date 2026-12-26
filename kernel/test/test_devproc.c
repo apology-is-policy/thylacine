@@ -3022,6 +3022,32 @@ static void mb_waited(struct AddrSpace *as) {
     g_mb_wait_refs = addrspace_ref_count(as);
 }
 
+// A dying target can be stopped for its debugger in a wait of its last drops, when it has left its
+// address space (ARCH 7.9): its memory is not there, and asking for it ends nothing.
+void test_devproc_mem_of_a_target_that_left(void) {
+    struct Thread *tt = current_thread();
+    struct Proc *tgt = proc_alloc();
+    TEST_ASSERT(tgt != NULL && tgt->as, "alloc the mem target");
+    tgt->principal_id   = tt->proc->principal_id;
+    tgt->state          = PROC_STATE_ALIVE;
+    tgt->debug_stop_req = 1;
+    proc_test_link(tgt);
+    struct Spoor *mem = open_mem_for_pid(tgt->pid);
+    u8 buf[8] = { 0 };
+    const long there = mem ? devproc.read(mem, buf, sizeof(buf), 0x20000000) : -2;
+    struct AddrSpace *own = tgt->as;
+    tgt->as = NULL;
+    const long left = mem ? devproc.read(mem, buf, sizeof(buf), 0x20000000) : -2;
+    tgt->as = own;
+    if (mem) spoor_clunk(mem);
+    proc_test_unlink(tgt);
+    tgt->state = PROC_STATE_ZOMBIE;
+    proc_free(tgt);
+    TEST_ASSERT(mem != NULL, "its mem file opens");
+    TEST_EXPECT_EQ(there, 0L, "control: a hole in a space reads short");
+    TEST_EXPECT_EQ(left, -1L, "no space is no memory");
+}
+
 void test_devproc_mem_waits_outside_the_hold(void) {
     // control, busy once, busy always, stop lifted in the gap, busy once on a write,
     // gone in the gap
@@ -5389,71 +5415,6 @@ void test_proc_seal_stamps_the_image(void) {
                 "the stamp: sealing E seals C, which maps the same image");
     TEST_ASSERT((solo_flags & (PROC_FLAG_NODUMP | PROC_FLAG_NOTRACE)) == 0,
                 "control: an unrelated Proc is NOT swept up by the stamp");
-}
-
-// Audit F3's regression. A ZOMBIE mapper must NOT refuse its parent's elevation.
-// The address-space reference outlives the Proc until the reap, so counting
-// references alone is a FALSE POSITIVE, not a hardening: a non-ALIVE Proc can be
-// neither attached to nor stopped, so it is no door to the image. A vfork child
-// that _exits instead of exec'ing puts its parent in exactly that state, and a
-// parent that never waits would never elevate again.
-// The ALIVE pair is the control ONE VARIABLE away -- same two mappers, same
-// reference count of 2, differing only in the sharer's state -- so a build that
-// simply stopped refusing anything cannot pass both legs.
-void test_proc_elevation_ignores_a_zombie_sharer(void) {
-    struct Proc *e    = proc_alloc();
-    struct Proc *dead = e ? proc_alloc_in(e->as, e->page_budget) : NULL;
-    struct Proc *live = proc_alloc();
-    struct Proc *sib  = live ? proc_alloc_in(live->as, live->page_budget) : NULL;
-    bool allocated = e && dead && live && sib;
-    bool premise = false;
-    int zombie_rc = 1, alive_rc = 0;
-
-    if (allocated) {
-        struct Thread *th = current_thread();
-        u32 me = th && th->proc ? th->proc->principal_id : 0xA11CEu;
-        e->principal_id = dead->principal_id = me;
-        live->principal_id = sib->principal_id = me;
-        e->caps = dead->caps = live->caps = sib->caps = 0;
-        e->state = live->state = sib->state = PROC_STATE_ALIVE;
-        // LINKED first: the subtraction counts only the zombies the traversal
-        // SAW, so an unlinked zombie would fall in the difference and keep
-        // `shared` true -- this test would then pass for the wrong reason.
-        proc_test_link(e);
-        proc_test_link(dead);
-        proc_test_link(live);
-        proc_test_link(sib);
-        dead->state = PROC_STATE_ZOMBIE;
-
-        premise = (e->as != NULL && dead->as == e->as &&
-                   addrspace_ref_count(e->as) == 2 &&
-                   live->as != NULL && sib->as == live->as &&
-                   addrspace_ref_count(live->as) == 2 &&
-                   dead->state == PROC_STATE_ZOMBIE &&
-                   sib->state == PROC_STATE_ALIVE &&
-                   (e->proc_flags & PROC_FLAG_DEBUG_TAINTED) == 0 &&
-                   (live->proc_flags & PROC_FLAG_DEBUG_TAINTED) == 0);
-
-        zombie_rc = proc_become_legate(e, CAP_KILL, 1u, 0u, 0u);
-        alive_rc  = proc_become_legate(live, CAP_KILL, 1u, 0u, 0u);
-
-        proc_test_unlink(sib);
-        proc_test_unlink(live);
-        proc_test_unlink(dead);
-        proc_test_unlink(e);
-    }
-    if (sib)  { sib->state  = PROC_STATE_ZOMBIE; proc_free(sib); }
-    if (live) { live->state = PROC_STATE_ZOMBIE; proc_free(live); }
-    if (dead) { proc_free(dead); }                 // already a ZOMBIE above
-    if (e)    { e->state    = PROC_STATE_ZOMBIE; proc_free(e); }
-
-    TEST_ASSERT(allocated, "alloc the zombie-sharer and live-sharer pairs");
-    TEST_ASSERT(premise,
-                "premise: both pairs really share one image at ref 2, one sharer "
-                "dead and one alive, neither parent tainted");
-    TEST_EXPECT_EQ(zombie_rc, 0,
-        "a ZOMBIE sharer does not refuse its parent's elevation");
-    TEST_ASSERT(alive_rc != 0, "control: an ALIVE sharer still refuses it");
 }
 
 // The debug taint (C): a Proc whose image has been under debug CONTROL never

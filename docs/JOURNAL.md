@@ -22,6 +22,20 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 08:22Z-08:32Z): a dead program gives its memory back
+
+Branch corona/exit-memory, on eeb767788. Opus 5.6. **Compiled by syntax only: not booted, and the model's new step has not been through TLC.**
+
+The operator's yes of this morning (S29-526). The last thread out leaves the address space before its Proc is a ZOMBIE, as Plan 9's pexit and Linux's exit_mm do. ARCH 7.9 has the order and I-48 the rule.
+
+**What the design memo of 12-25 did not have, found by reading every reader of `Proc.as`:**
+- The pointer and the translation have to change in one masked hold. exec may be switched out between the two, for a switch back composes the new space's value. With no space there is none to compose, and the thread would come back on an ASID that a rollover may have given to somebody else.
+- A dying thread can park for its debugger in a wait of its last drops. `mem` followed the target's space without asking whether it had one.
+- The debug gate weighs the image and not the Proc alone. A Proc that has left its image would have been weighed for less, with registers that came out of it. It keeps the caps its image had on record.
+- Dropping the owner count after the hold leaves a moment in which a parent released from its suspend is refused an elevation. exec has that gap today (S29-556); both go through one function now, and the count drops in the hold.
+
+**What went away:** the join's counting of zombies, since no dead Proc holds a space, and the test that made one by hand. The new tests let Procs die for real and ask at the instant of the leaving.
+
 ## 2026-12-26 (corona, 08:06Z-08:17Z): who pays, and how long it may take
 
 Branch corona/relief, on 899c2ba35. Opus 5.6. **Compiled by syntax only; nothing of this merge has booted.**

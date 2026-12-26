@@ -21,7 +21,7 @@ design:
   - "docs/IMPERIUM-DESIGN.md section 11.3 item 10"
   - "docs/IDENTITY-DESIGN.md reserved ids (none owns nothing)"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -203,7 +203,9 @@ the start, so a resume, a death or a seal in the gap is judged afresh; after
 not-stopped -1, so a debugger can tell a busy lock from a target that resumed. Any
 holder can cause it, a `maps` reader of an unsealed target included, since the lock
 is not fair (audit round 40 F5; DEBUG-FS-DESIGN 3.2; ERRORS.md "The debug memory
-file"). So a read
+file"). A target that has left its space to die ([[sub-kernel-death]]) can still park for
+its debugger in a wait of its last drops: it answers the not-stopped -1, for there is no
+memory (`devproc.mem_of_a_target_that_left`). So a read
 happens wholly before or wholly after a seal, whichever axis admitted the reader,
 including against a Proc that seals itself and then loads a secret, and
 `SPAWN_PERM_SEAL`'s two bits land in one critical section. That holds for the

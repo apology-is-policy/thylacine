@@ -303,9 +303,10 @@ struct Proc {
     // `p->as == NULL`. (The mmu API's own `pgtable_root == 0` rejects are
     // parameter validation on a bare paddr_t -- a different question, unchanged.)
     //
-    // Allocated by addrspace_alloc in proc_alloc; released by addrspace_unref
-    // in proc_free at exactly the point the inline page-table destroy used to
-    // run -- after vma_drain, before the Proc struct is freed.
+    // Allocated by addrspace_alloc in proc_alloc. An exec swaps it, and the last
+    // thread out clears it before the Proc is a ZOMBIE (ARCH 7.9), each under
+    // g_proc_table_lock; proc_free drops one that no exit did. So a published Proc
+    // that is dying is ALIVE with none for a moment.
     struct AddrSpace  *as;
 
     // P4-Ib: per-Proc capability bitmask. Drawn from CAP_* in
@@ -1129,6 +1130,11 @@ struct Proc {
     // armed, unless there is one already, and copied to every child; nothing else writes
     // it. Under g_proc_table_lock.
     u32                     login_sid;
+
+    // What the image this Proc left at its exit had on record (ProcImageJoin.caps): its last
+    // thread's registers came out of that image, and whoever would debug it is still weighed
+    // against it. The seals and the taint go onto proc_flags. Under g_proc_table_lock.
+    caps_t                  left_caps;
 };
 
 #define BIRTH_HOLD_NONE    0u
@@ -1543,8 +1549,8 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // message prose carries only each field's landing RATIONALE. Absolute offsets
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
-_Static_assert(sizeof(struct Proc) == 568,
- "struct Proc size: login_sid (a u32, padded to the next 8-byte boundary) at the end: "
+_Static_assert(sizeof(struct Proc) == 576,
+ "struct Proc size: left_caps (a caps_t) at the end: 568 -> 576. Before that: login_sid (a u32, padded to the next 8-byte boundary) at the end: "
  "560 -> 568. Before that: MM-2c appended voucher_maker (a pointer): 552 -> 560. Before that: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
  "16-byte list): 528 -> 552. Before that: the fid share appended fid_payer (a pointer) after account: "
  "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "
@@ -3203,19 +3209,15 @@ void proc_seal(struct Proc *p, u32 bits);
 // image is older than the parent's last unmap never holds what the parent
 // gained after it.
 struct ProcImageJoin {
-    // The union over every OTHER Proc in the table mapping this address space,
-    // ZOMBIES INCLUDED: a zombie holds its reference until it is reaped, so its
-    // bytes are still in the image and a seal it took must still refuse a read.
+    // The union over every OTHER Proc in the table mapping this address space.
     // Plus the space's record of every holder that has LEFT it (caps_ever,
-    // guards_ever): what a holder held stays in the bytes after it is gone.
+    // guards_ever): what a holder held stays in the bytes after it is gone. For
+    // a Proc that has left its own image to die, what that image answered then.
     caps_t caps;
     u32    flags;
-    // Whether another Proc could still USE this image -- which is the one
-    // question a zombie must NOT answer yes to, since a non-ALIVE Proc can be
-    // neither attached to nor stopped, so neither its memory nor its registers
-    // is reachable. Counted as "references, minus the zombies the traversal
-    // saw", which leaves an unlinked-but-unfreed Proc counted (the traversal
-    // cannot see it, so it falls in the difference) and fails safe.
+    // Whether another Proc could still USE this image: whether it has another
+    // owner. A holder drops its count in the hold that takes it out of the
+    // walk, at its exec and at its exit, so no dead Proc is one.
     // Also true while p's space is in a share family and maps shared anonymous
     // memory (votes 120 + 122; ever shared, while mapping).
     bool   shared;
@@ -3525,10 +3527,11 @@ u32 caught_repicks_for_test(void);
 void proc_close_handles_at_exit_for_test(struct Proc *p);
 u64 proc_exec_device_resets_for_test(void);
 void proc_exec_drop_image_state_for_test(struct Proc *p, struct Thread *t, u32 pheno);
-u64 proc_exec_peer_waits_for_test(void);
+u64 proc_peer_waits_for_test(void);
 u64 proc_exec_walk_a_seq_for_test(void);
 void proc_exit_close_test_set_window_hook(void (*fn)(void));
 void proc_exit_tail_test_set_hook(void (*fn)(void));
+void proc_left_space_test_set_hook(struct Proc *p, void (*fn)(void));
 void proc_rfork_test_set_link_hook(void (*fn)(struct Proc *));
 u64 proc_id_counter_swap_for_test(u64 v);
 bool proc_table_held_for_test(void);

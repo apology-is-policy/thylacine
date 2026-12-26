@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Session posting ownership
 
@@ -443,18 +443,14 @@ unmap is seen as the mapping or the fold, never neither. No VMA operation takes
 the count through zero while the bytes stay mapped. The join, the stamp, the
 taint query and the publication take no address space's lock.
 
-`shared` is **references minus the zombies the traversal saw**, and each half of
-that earns its place. It asks whether another Proc could still *use* the image,
-and a zombie cannot -- an attach refuses a non-`ALIVE` target and the stopped-only
-gate requires `ALIVE`. But a zombie keeps its reference until it is reaped, so
-counting references alone refuses every elevation its parent attempts, forever if
-the parent never waits; a vfork child that `_exit`s rather than exec'ing produces
-exactly that. Subtracting only the *seen* zombies keeps the reap window
-conservative: a Proc unlinked but not yet freed is invisible to the traversal
-while its reference still counts, so it falls in the difference and `shared` stays
-true -- the direction that matters, since a missed sharer at the redeem is a
-privilege question. The caps and flags union still counts zombies: their bytes are
-still in the image.
+`shared` is **another owner of the space**. A Proc leaves its space at its exit
+([[sub-kernel-death]]) and at its exec through one function,
+`proc_leave_space_locked`: in one `g_proc_table_lock` hold the taint goes onto its
+word, the space records what it held, `Proc.as` changes, the CPU's translation
+changes, the vfork parent's walk is owed and the owner count drops. So a dead Proc is
+no sharer, and a parent released from its suspend finds its image its own. A dying Proc
+is `ALIVE` with a NULL `as` for a moment; the join answers `left_caps` for it, the caps
+its image had on record, because its last thread's registers came from there.
 
 The traversal is **nested**: the join runs inside a walk, on a path any EL0
 program can drive, since `maps` is mode 0444 and its read asks the seal, which
@@ -536,7 +532,7 @@ family and `proc.exec_from_a_peer_takes_the_pid` in
 `kernel/test/test_thread_spawn.c`.
 
 **Before the swap, exec waits until it is the only thread on the list**
-(`proc_exec_wait_alone`: `thread_count == 1` under the thread lock), and the
+(`proc_wait_alone`: `thread_count == 1` under the thread lock), and the
 swap re-checks `live_threads == 1 && thread_count == 1` under the table lock with
 the thread lock nested. The claim returned with no live peer, and admission
 refuses while the claim is held, so every peer is EXITING; but one can still be on another CPU between
