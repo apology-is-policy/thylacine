@@ -1122,7 +1122,10 @@ transport and one policy point (vote M5).
 Plan 9 mount does when its server hangs up. The namespace is copied at spawn, so a remount
 mends only the program that remounts and its later children. The next login mounts the new
 line. The app's lifetime is the VM's, except after an app crash that leaves the helper
-running.
+running, and after a Close: the machine that was put away goes on with another app (4.8). It
+believes that it is connected still, and a request into a session that this app never had is
+answered by nobody. So the app connects to the line of such a machine only when its memory is
+in. QEMU then tells the guest of the change, and the driver's HELLO opens the line anew.
 
 **Quit (vote M12).**
 
@@ -1387,7 +1390,19 @@ Size: section 3.6 P4.
 - **The four files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so
   the ramfs of a newer app could not open an older pool; and the programs in `/bin` are the ramfs's
   while `/lib` is the pool's. An app that carries a newer guest therefore goes on with the system
-  that is there. How a person's system is brought up to date is the updater's question, below.
+  that is there.
+- **A newer guest gets a system of its own, beside the old one** (vote M142, for the test versions). The menu
+  System has "Start With This Version's System" when the bundle's guest is one that no system here was made from:
+  a system says in `made-from` the SHA-256 of the packed bytes it came from, and the manifest ends with
+  its own. The app asks, the guest shuts down as at a Quit, the new system is made as at the first run, and the
+  machine starts from it: empty, it asks for its owner. The old one stays whole as `system.<n>`, and the menu has
+  "Change to the System of <date>" for each that is kept. A change is one step of the file system (two directories
+  trade names, `renamex_np` with `RENAME_SWAP`), so there is a `system` at any moment, whenever the power goes. A
+  new one is therefore made as a kept one first and changed to when it is whole. The app deletes no system. What
+  is shared (`folders`) is the person's and goes with neither, so files can go across through a folder. A Quit
+  while the guest shuts down for a change is a Quit, and nothing is changed; "Power Off", when the guest does not
+  shut down, goes on with the change. From the beta on the system's files are to be on a disk of their own, and
+  an update replaces that (vote M143).
 - **Whose image it may be.** `bundle.sh` refuses every guest unless `--developer` says that it is meant,
   and names what it knows to be wrong with it (the passwords of `DEV_ACCOUNTS`, another bake's key);
   `dmg.sh` refuses such a one too, and one that names the builder's home. The packed guest says whom it is
@@ -1437,13 +1452,34 @@ Size: section 3.6 P4.
   initiated shutdown -> QEMU exits -> XPC invalidation -> the window closes cleanly. Sleep
   ahead: `NSWorkspace.willSleepNotification` -> `/mnt/mac/power` event -> guest flushes;
   resume -> time resync.
-- Suspend to disk (vote M4: Close = suspend, like Parallels): `migrate "file:state"` with
-  the disk images untouched, restore with `-incoming` (E4), then `cont`: a machine that was
-  stopped for the save comes back stopped. What the app owes besides: the state goes before the
-  machine runs on, since it belongs to the disk as it was; a machine type with a version, since an
-  update of the app brings another QEMU; the guest's clock, which is behind by the time it was
-  saved; and a file that nobody else can read, since it holds the guest's memory. With OpenGL
-  there is no save (E4): what Close does then is open.
+- Closing the window puts the machine away (votes M4 and M145; `macrunner/app/src/saved.rs`, `seal.rs`).
+  The app stops the machine and has QEMU write its memory to a socket that it hands over the
+  monitor (`getfd`, `migrate fd:`), seals the stream as it comes (AES-256 in counter mode, an HMAC
+  over each piece) and writes it to `system/state` beside the images. The key is made for this one
+  state and is in the Mac's keychain; the keys of an open home are in that memory, so the plain
+  stream is in no file. The next start gives QEMU `-incoming defer`, opens the state and has it read
+  the same way, and `cont` lets the machine go on.
+  - The order keeps what a person has. The state and its page (what it belongs to, and where the
+    window was) are on the disk before QEMU ends, and the page gets its name when it has ended. So a
+    crash before that leaves a machine that runs or a system that starts anew, and never a state
+    beside disks that went on without it. Loading takes the page, the key and the state away before
+    the machine runs: a state is used once.
+  - A state belongs to the helper that wrote it (the SHA-256 of its program), the Mac's processor,
+    the machine's arguments and both images, by their size and times. If one differs, or the file is
+    damaged, the app starts the system from the beginning, which for the disk is a power cut at the
+    moment of the save, and says so with the reason. That is why no machine type with a version is
+    named: another helper never loads it.
+  - No backup takes a state (`NSURLIsExcludedFromBackupKey`): it is as large as the guest's memory and new
+    at every Close, and one that comes back from a backup has no key once it was used.
+  - If the save fails, the window comes back with the reason and the machine goes on. A save that has
+    not ended after 20 s brings the window back with a question: keep waiting, or cut the power.
+  - The guest's clock is behind by the time away until its kernel looks at the clock chip.
+  - What the machine had to do with the outside ends: its connections through the network, and the
+    line to the Mac, whose mounts read EIO (4.4).
+  - With OpenGL there is no save (E4): the window closes, the machine is paused and stays in memory,
+    and a click in the Dock lets it go on. Quit wakes it to shut it down.
+  - A system that `--boot` started, and an app without its own helper, have no state: closing the
+    window is Quit there.
 
 ---
 
@@ -1812,6 +1848,7 @@ overturn any of them.
 | F24 power-off | a kernel control file only the host owner can open (`off` -> PSCI `SYSTEM_OFF`, `reboot` -> `SYSTEM_RESET`), written in userspace after the sessions are ended and stratumd is halted; the power-key driver does all of it itself (4.4) | votes M16 (2026-11-14), M131 (2026-12-25) | a power syscall; the key driver sending a note to the service supervisor |
 | F25 who may power off | a fork-grantable right of its own, `CAP_POWER` (bit 15), for the power-key driver, beside `CAP_HOSTOWNER`; an imperium may confer it (`docs/POWER-DESIGN.md` 2) | votes M124 (2026-12-24), M132 (2026-12-25) | the host owner alone, which no program that the system starts can be; every process of the system's identity |
 | F26 the sessions at Quit | every login session ends first, and with it every program of a user's; unsaved work is lost, as at a logout (`docs/POWER-DESIGN.md` 4) | vote M125 (2026-12-24) | no session is ended: what a program has not closed or synced is lost; login ending its own session, a third axis on the kill gate |
+| F27 a newer guest in a newer app | the old system stays and a new one is made beside it when the person asks; either can be gone back to (4.7). For the test versions only | vote M142 (2026-12-25) | going on with the old one for ever; writing the new files into the person's pool |
 | F17 capturing the pointer | the person's chord, Control-Command-G, now; a surface's own request once the guest can reach the app (4.2, 4.4) | aux, 2026-11-12, under the 2026-09-01 authorization | capture on a click or on full screen; a chord of modifiers alone; motion straight from the device |
 
 ## 12. What was not read, and what is UNVERIFIED

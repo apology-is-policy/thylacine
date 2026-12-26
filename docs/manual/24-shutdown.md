@@ -14,6 +14,18 @@ Press the power button once. In the Mac app, quitting the app presses it.
 
 A press while the machine is still starting is remembered. The machine finishes its start and then shuts down.
 
+### Close the window on a Mac
+
+In the Mac app, closing the window saves the machine as it is and ends the app. **Close Window** in the **Thylacine** menu does the same. The machine continues from there when the app is opened again, with every program as it was. To shut the machine down, choose **Quit Thylacine**.
+
+Connections to the outside do not continue. A program that had a network connection, or a file of a shared folder open, gets an error and has to open it again. The shared folders and the clipboard are available again from the next login.
+
+The saved machine is encrypted with a key in the Mac's keychain. It is used once, and it works only with the same version of the app's machine, on the same Mac, and with the disks unchanged. If the machine cannot continue from it, the system starts from the beginning and the app gives the reason. Files are then as they were last written to the disk, as after a power cut.
+
+If the machine cannot be saved, the window opens again with the reason, and the machine keeps running.
+
+A machine that uses OpenGL cannot be saved. Its window closes and it stays paused in the Mac's memory. Click the app in the Dock to continue.
+
 ### Shut down from a shell
 
 Shutting down requires the right to end the machine, which an elevated shell can have:

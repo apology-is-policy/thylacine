@@ -9,6 +9,8 @@ code:
   - macrunner/app/src/record.rs
   - macrunner/app/src/private.rs
   - macrunner/app/src/install.rs
+  - macrunner/app/src/saved.rs
+  - macrunner/app/src/seal.rs
   - macrunner/app/Info.plist
   - macrunner/app/test/machine.py
   - macrunner/app/test/boot.sh
@@ -97,7 +99,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-12-23
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -148,12 +150,24 @@ command line, where the person's own system comes from, and what is done when ei
 - **`install::own(dir)`** is a person's own system: `Home`, the directory (Application Support's, or
   `--home`'s) with its lock, and a `Template` when there is no system in it yet. `Home::install`
   makes `system/` from the template: the kernel, the ramfs, the disk and the pool where
-  `Guest::in_dir` looks for them. It is there whole or not at all. A second app is told that
-  Thylacine is running already. `Home::folders` is where the window keeps what the person shares
-  ([[sub-macrunner-app]]).
+  `Guest::in_dir` looks for them. It is there whole or not at all, and only if the bytes have the sum that
+  the manifest names. A second app is told that Thylacine is running already. `Home::folders` is where the
+  window keeps what the person shares ([[sub-macrunner-app]]). What a run left that was cut short while it made
+  a system (`system.new`) goes at the next start.
+- **More than one system** (vote M142). `system` is the one that the machine starts from, and `system.<n>` are
+  those beside it. `Origin` is what each says of itself in `made-from`: the app's version, the sum of the guest it
+  came from, and by the file's time when. `Home::add` makes one from the template under the lowest free number;
+  `Home::take(n)` has the two directories trade names in one step of the file system, after a look that the other
+  one has its four files. So `system` is never missing and nothing here removes a system. If the disk does not
+  confirm the trade, they trade back: an error means that nothing has changed. `whole` and `room` say what would
+  refuse a change, and the window asks them before it asks the person, whose guest is shut down for it. In the window
+  (`main.rs`) the menu System offers this version's guest if no system has its sum, and each that is kept.
+  `Leaving::Changing(to)` is a guest that shuts down for that: when it has ended, for whatever reason, `change_now`
+  makes and takes, and the machine is started again in the same window. A Quit in between makes it `Asked`, and
+  the system stays. What fails is told as a machine that stopped is, with Restart, which starts the old one.
 - **The packed guest** (`Contents/Resources/guest`, `pack-guest.py`): `manifest`, text, is
   `thylacine guest 1`, then for each of the four files `file <name> <size> <runs>` and as many lines
-  `run <offset> <length>`, in order and apart, then `end <bytes>`; `data` is the runs' bytes one
+  `run <offset> <length>`, in order and apart, then `end <bytes> <SHA-256 of data>`; `data` is the runs' bytes one
   after another. What is in no run is zero. The app takes a manifest whole or not at all. `for` beside them
   says whom the guest is for, `people` or `a developer`. `pack-guest.py --check`, which `dmg.sh` runs, lets
   only the first through; a guest that says nothing is refused too. Without `--developer` only an image
@@ -198,6 +212,16 @@ command line, where the person's own system comes from, and what is done when ei
   window, which serves the line alone, has them unblocked and is ended by them as any program is. While a machine runs the app holds
   an `NSProcessInfo` activity, so that macOS does not put it to rest when its window is out of sight
   (Performance has what that costs a guest); the activity does not keep the Mac awake.
+- **Closing the window puts the machine away** (votes M4, M145; `saved.rs`, `seal.rs`). `Place::save` gives
+  a socket for QEMU's memory and a thread that seals what comes into `state` (a line, then pieces under
+  AES-256 in counter mode, each with an HMAC-SHA256 over its number, its length and its bytes).
+  `Saving::whole` makes file and page durable while the machine could still go on, the app ends QEMU,
+  and `Saving::keep` gives the page its name. `Place::load` refuses a state that is not `Belongs`: the
+  helper's program by its SHA-256, the Mac's processor, `Machine::kind` (the arguments without paths),
+  the pool and the disk by size and times. `Loading::used` takes page, key and state away before the machine runs.
+  A `migrate` that QEMU refuses outright is followed by `closefd`: the monitor would hold the socket, and the
+  thread that reads its other end would wait for ever. The key is
+  a generic password in the user's keychain; a test names a directory for it (`--state-keys`).
 - **`macrunner/helper/build.sh`** builds glib, pixman, libslirp, libfdt, ANGLE, epoxy, virglrenderer and
   QEMU for macOS 15.0 from what `sources` pins: tarballs by SHA-256, and ANGLE and virglrenderer as a
   commit whose files, those that are taken of it, must have the git tree that is written there
@@ -353,6 +377,12 @@ and the rename to `system` is what makes it a system. A `system.new` that is fou
 cut short; it is removed and made again. A bundle has the guest packed because its signature covers
 every byte a file appears to have, holes too.
 
+**The page is the last to come and the first to go.** A memory belongs to its disks as they were at one
+moment. A state beside disks that ran on would put blocks back that the file server has freed, so nothing
+may load it twice, or after the machine went on. A state without a page is what a crash left and is thrown
+away at the next start. A state that is refused, or that QEMU does not take, is thrown away too, with a
+notice, and the system starts from the beginning: for the disk that is a power cut at the save.
+
 **An app with a newer guest** goes on with the system that is there. The ramfs has the key its pool
 was made with (`/bin/system.key`), so no part of one bake goes with another's.
 
@@ -383,6 +413,12 @@ starts it.
 - In the service, the message's handler and the machine are on different threads. The handler touches
   the machine once: `qemu_system_killed`, which QEMU's own signal handler calls.
 
+- The seal runs on a thread of its own, and QEMU's answer and that thread's both have to come before the
+  state is whole; each is told to the main thread with the machine's number. The last of a
+  state goes to the disk before that, and the input's thread is the one that waits for it, so a slow disk
+  does not stop the app from asking. After 20 s without an
+  end the person is asked: keep waiting, or cut the power. A Quit that comes meanwhile waits for the save and is then a shutdown.
+
 ## Invariants enforced
 
 No section-28 invariant names the host half (I-45 leaves it trusted). What this side keeps: a guest's
@@ -399,6 +435,9 @@ guest's console cannot fill the Mac's disk; nothing on the serial port has the t
   shared folders that cannot be read: the same alert, with that reason, and no machine. What was
   written of the system is removed.
 - A machine that stops under a test ends the app with 3.
+- The machine cannot be put away (a full disk, no keychain, QEMU's refusal): nothing of the state is kept, the window
+  comes back with the reason, and the machine runs on. It cannot go on from its state: a notice, and a start
+  from the beginning.
 - The service killed: no word from the monitor, and the sheet says so.
 - A log that cannot be written is said once, the console is read on, and the next words are tried again.
 - The Mac's disk full: a person gets the sheet; a run under a test says `the machine is paused` and
@@ -437,7 +476,8 @@ end for as long as the app's own limits, 6 to 10 s); a path where the images are
 from a connection that is not the app's, and an app that goes before QEMU is up; anything in the
 bundle that is read from outside it; an entitlement on anything but the service; a guest that can make
 QEMU exit, or make the logs grow; anything that answers `wait`, or lets go of it, while a machine runs; a patch that no longer applies as it stands (`patch -F0` refuses a
-shifted guess); a device whose order in `argv()` changed (the guest's interrupt lines follow it); a first run that ends
+shifted guess); a state that could be loaded beside disks that went on, or twice; the plain memory or a key in a
+file, a log or an argument; a device whose order in `argv()` changed (the guest's interrupt lines follow it); a first run that ends
 at any point and leaves a `system` that is not whole, or two apps on one.
 
 ## Seams
@@ -452,6 +492,11 @@ at any point and leaves a `system` that is not whole, or two apps on one.
 
 ## Caveats
 
+- **A state is marked as nothing for a backup** (`no_backup_takes`, on `state` and on its page, whose mark goes with it at
+  its rename). If macOS does not take the mark, the log says so and the state is kept all the same.
+- **The keychain has been read and written by no test**: each one names a directory instead. The app is signed ad hoc, so
+  macOS may ask the person before a newer version of the app reads a key that an older one made.
+- **With OpenGL a closed window saves nothing**: the machine waits in memory, and a Mac that is restarted ends it.
 - **Any program of the same user can take the line to the Mac** (MAC-RUNNER 4.1): QEMU serves whoever
   connects first, and nothing checks who that is.
 - **A Quit during the guest's start** waits until the start is over, which can take longer than the 20 s:
