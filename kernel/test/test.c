@@ -2564,6 +2564,7 @@ struct test_case g_tests[] = {
     { "notewait.poll_tail_note_goes_to_the_tail",  test_notewait_poll_tail_note_goes_to_the_tail, false, NULL },
     { "notewait.poll_a_stop_that_crossed_the_mask", test_notewait_poll_a_stop_that_crossed_the_mask, false, NULL },
     { "notewait.a_stop_let_out_reaches_a_sleeper", test_notewait_a_stop_let_out_reaches_a_sleeper, false, NULL },
+    { "notewait.a_promised_call_is_not_reissued", test_notewait_a_promised_call_is_not_reissued, false, NULL },
     { "notewait.a_stop_let_out_by_its_own_handler", test_notewait_a_stop_let_out_by_its_own_handler, false, NULL },
     { "notewait.the_own_mask_is_looked_with_too", test_notewait_the_own_mask_is_looked_with_too, false, NULL },
     { "notewait.each_look_has_its_own_budget", test_notewait_each_look_has_its_own_budget, false, NULL },

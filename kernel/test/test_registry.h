@@ -1066,6 +1066,7 @@ void test_notewait_poll_note_ends_the_wait(void); // the call's mask until the t
 void test_notewait_poll_tail_note_goes_to_the_tail(void); // no time lost
 void test_notewait_poll_a_stop_that_crossed_the_mask(void);  // the sleeper is stopped
 void test_notewait_a_stop_let_out_reaches_a_sleeper(void);
+void test_notewait_a_promised_call_is_not_reissued(void);
 void test_notewait_a_stop_let_out_by_its_own_handler(void);
 void test_notewait_the_own_mask_is_looked_with_too(void);
 void test_notewait_each_look_has_its_own_budget(void);

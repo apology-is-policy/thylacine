@@ -24,6 +24,7 @@ MUTANTS={
  'before-the-epoch-is-refused':(WAIT,'if (at->tv_sec < 0) return ETIMEDOUT;','if (at->tv_sec < 0) return EINVAL;',['wait-before-the-epoch']),
  'negative-second':(SLEEP,'\tif (req->tv_sec < 0) return EINVAL;\n','\tif (req->tv_sec < 0) return 0;\n',['refused']),
  'rem-of-a-time':(SLEEP,'if (rem && !(flags & TIMER_ABSTIME))','if (rem)',['time-of-day-interrupted']),
+ 'over-and-no-look':(SLEEP,'\tpthread_testcancel();\n','',['a-sleep-that-is-over-looks-too']),
  'no-cancellation-point':(SLEEP,'__syscall_cp(SYS_torpor_wait','__syscall(SYS_torpor_wait',['a-cancellation-point']),
  'hour-is-a-timeout':(WAIT,'return r == -ETIMEDOUT ? 0 : r;','return r;',['wait-over-an-hour']),
  'more-than-the-hour':(WAIT,'to->tv_sec >= 3600L','to->tv_sec > 3600L',['wait-just-over-an-hour']),

@@ -2808,6 +2808,9 @@ again:
     }
 
     if (row_flags & VIV_SA_RESETHAND) notes_handler_resets_locked(p, sn);
+    // Asked before the mask: a call that NINTR promised not to wait keeps its answer, and
+    // the way into the handler ends the promise that says so.
+    const bool restarts = (row_flags & VIV_SA_RESTART) && notes_call_restarts(ctx, t);
     // The handler's mask. A delivery no row governs leaves the mask as it is, and still
     // saves it.
     notes_handler_mask_enter(t, next_mask);
@@ -2816,8 +2819,7 @@ again:
 
     // Everything that can fail has, so the rewind stands. Before the save, as in
     // notes_deliver_linux_locked, so SYS_NOTED's restore re-issues the call.
-    if ((row_flags & VIV_SA_RESTART) && notes_call_restarts(ctx, t))
-        notes_call_rewind(ctx, t);
+    if (restarts) notes_call_rewind(ctx, t);
     t->note_call_unwound = false;       // a handler answers for the call now
 
     // SS first, as in notes_deliver_linux_locked (DEBUG-FS-DESIGN 5.5).

@@ -253,6 +253,9 @@ and `notes_noted_restore` puts it back, so the calls of a second handler neither
 `thread_wait_breaks` makes `thread_caught_note_unwinds` answer true with no note and no claim, for every wait of the call
 that a caught note may end (`thread_caught_wait_kind`, a table that governs). The unwind sets `note_call_unwound` like any
 other, because the 9P and handle code read their errors by it; `notes_call_unwound_eintr` then refuses the re-issue.
+Both deliveries ask that before `notes_handler_mask_enter`, which ends the promise: asked behind it, a caught note at
+the tail of such a call issues it again, and it waits with nothing left that ends it
+(`notewait.a_promised_call_is_not_reissued`).
 
 The lesson generalises past this pair: in a design where the name is the
 identity, **collapsing two identities onto one name is a decision that cannot

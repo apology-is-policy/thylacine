@@ -57,7 +57,8 @@ static long sys(long n, long a, long b, long c) {
 #define __syscall(...) PICK(__VA_ARGS__,sc3,sc2,0,0)(__VA_ARGS__)
 #define sc2(n,a,b) sys(n,(long)(a),(long)(b),0)
 #define sc3(n,a,b,c) sys(n,(long)(a),(long)(b),(long)(c))
-static int cp_waits;                               /* the waits at which pthread_cancel ends the thread */
+static int cp_waits, looks;                        /* the waits at which pthread_cancel ends the thread; its looks at the flag alone */
+#define pthread_testcancel() ((void)looks++)
 #define __syscall_cp(...) (cp_waits++, __syscall(__VA_ARGS__))
 #define weak_alias(old, new) struct weak_alias_unused
 #define __eintr_valid_flag dummy
@@ -71,7 +72,7 @@ static int failures;
 static long long t0;
 static struct timespec rem;
 static void reset(void) {
- counter = 5000 * NS + 123; cp_waits = 0; wall = 1766700000 * NS; t0 = counter; waits = 0; clock_bad = 0; last_us = 0;
+ counter = 5000 * NS + 123; cp_waits = looks = 0; wall = 1766700000 * NS; t0 = counter; waits = 0; clock_bad = 0; last_us = 0;
  for (int i = 0; i < 8; i++) { plan[i].run = -1; plan[i].step = 0; plan[i].ret = 0; }
  rem = (struct timespec){ -7, -7 };
  dummy = 1; /* a handler that interrupts is installed: an EINTR is passed on */
@@ -104,6 +105,7 @@ int main(void) {
  reset(); PLAN(0, NS / 4, -1000 * NS, -EINTR);
  CASE("interval-interrupted", sleeps(CLOCK_REALTIME, 0, 1, 0) == EINTR && gone() == NS / 4 && rem.tv_sec == 0 && rem.tv_nsec == 3 * NS / 4);
  reset(); CASE("a-cancellation-point", sleeps(CLOCK_REALTIME, 0, 3 * 3600, 0) == 0 && waits > 3 && cp_waits == waits);
+ reset(); CASE("a-sleep-that-is-over-looks-too", sleeps(CLOCK_REALTIME, TIMER_ABSTIME, 1, 0) == 0 && looks == 1 && sleeps(CLOCK_MONOTONIC, 0, 0, 0) == 0 && looks == 2 && waits == 0);
  reset(); CASE("three-hours", sleeps(CLOCK_REALTIME, 0, 3 * 3600, 0) == 0 && lasted(3 * HOUR) && waits > 3);
  reset(); PLAN(3, 0, 0, -EINTR);
  CASE("for-ever", sleeps(CLOCK_REALTIME, 0, LONG_MAX, 999999999) == EINTR && waits == 4 && rem.tv_sec > 200LL * 365 * 86400);

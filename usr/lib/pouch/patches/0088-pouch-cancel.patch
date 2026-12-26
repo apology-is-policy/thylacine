@@ -27,7 +27,7 @@ next system call of the context it goes back to does not wait.
       __block_all_sigs holds `threadint` too, for pthread_kill and pthread_cancel are called
       with asynchronous cancellation on. In a saved set it stands where musl has SIGCANCEL.
   src/time/clock_nanosleep.c
-      A cancellation point, as POSIX has it. It was none.
+      A cancellation point, as POSIX has it, also when its time is over already. It was none.
   src/process/_pouch_process.c, src/internal/_pouch_process.h, src/process/waitpid.c,
   src/linux/wait4.c, src/termios/tcdrain.c
       waitpid, and wait and system on it, are cancellation points again. A thread that was
@@ -47,7 +47,8 @@ next system call of the context it goes back to does not wait.
       is left for the next call, as _pouch_stream.c has it.
 
 Limits: no note is taken inside a handler, so a handler that waits is not cancelled before it
-returns, and a thread that left a handler by siglongjmp is cancelled at its next look at the
+returns (sigsuspend there ends with EINTR for the note that it cannot take, each time it is
+called), and a thread that left a handler by siglongjmp is cancelled at its next look at the
 flag alone, not out of a wait. open, openat and creat are still no cancellation points.
 
 diff -ruN a/src/internal/_pouch_cancel.h b/src/internal/_pouch_cancel.h
@@ -660,7 +661,24 @@ diff -ruN a/src/thread/pthread_create.c b/src/thread/pthread_create.c
 diff -ruN a/src/time/clock_nanosleep.c b/src/time/clock_nanosleep.c
 --- a/src/time/clock_nanosleep.c
 +++ b/src/time/clock_nanosleep.c
-@@ -75,7 +75,7 @@
+@@ -1,5 +1,6 @@
+ #include <time.h>
+ #include <errno.h>
++#include <pthread.h>
+ #include "syscall.h"
+ 
+ /* pouch: Thylacine has no SYS_nanosleep / SYS_clock_nanosleep. Sleeping is
+@@ -44,6 +45,9 @@
+ {
+ 	struct timespec dl;
+ 
++	/* A sleep that is over already makes no call, and looks at the flag all the same. */
++	pthread_testcancel();
++
+ 	if (clk == CLOCK_THREAD_CPUTIME_ID) return EINVAL;
+ 	if (clk != CLOCK_REALTIME && clk != CLOCK_MONOTONIC) return EINVAL;
+ 	if (req->tv_sec < 0) return EINVAL;
+@@ -75,7 +79,7 @@
  
  		/* Nobody wakes &word: 0 = spurious (re-loop), -ETIMEDOUT = the
  		 * chunk elapsed (re-measure; done when the deadline passed). */

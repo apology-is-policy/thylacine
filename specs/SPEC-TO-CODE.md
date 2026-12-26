@@ -4954,12 +4954,12 @@ cancellation point, another cancels it, and other notes come at any time.
 
 | action | binds to |
 |---|---|
-| `Begin`, `Look`, `Svc`, `Return`, `Clear` | the C library's cancellation point (owed: Pouch's `__syscall_cp_c`): its word up, the look at the flag, the call, the look behind it, and the call that never waits |
+| `Begin`, `Look`, `Svc`, `Return`, `Clear` | the C library's cancellation point (Pouch's `__syscall_cp_c`, patch 0088): its word up, the look at the flag, the call, the look behind it, and the call that never waits |
 | `Enter` | `notes_break_enter`, at every call's entry (`syscall_dispatch_body`) |
 | `Handle` | `notes_handler_mask_enter`, which both deliveries go through |
 | `Answers` | `sys_noted_handler`: `notes_noted_restore`, and `notes_noted_break` for the third answer |
-| `Breaks` | `thread_wait_breaks` in `thread_caught_note_unwinds`; `notes_call_unwound_eintr` refuses the re-issue |
+| `Breaks` | `thread_wait_breaks` in `thread_caught_note_unwinds`; `notes_call_unwound_eintr` refuses the re-issue, asked before `notes_handler_mask_enter` ends the promise |
 | `Unwinds` | a wait that a caught note ends: `notes_call_rewind`, then the handler |
 
 Gate: `specs/check-note-break.sh`. Clean counts (distinct / generated): `note_break` 261 / 488,
-`note_break_data` 499 / 983. The library's half is not written yet, so its actions are what it has to do.
+`note_break_data` 499 / 983. The library's half is patch 0088; `tools/test-pouch-cancel.py` runs it against a kernel of the test's own.

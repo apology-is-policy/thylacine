@@ -25,6 +25,7 @@ MUTANTS={
  'ends-with-its-notes-shut':(CREATE,'\tUNLOCK(self->killlock);\n\t__restore_sigs(&set);\n}\n\n_Noreturn','\tUNLOCK(self->killlock);\n}\n\n_Noreturn',['a-wait-ends']),
  'said-behind-the-cleanup':(CREATE,'\tcancel_is_over(self);\n\n\twhile (self->cancelbuf) {','\twhile (self->cancelbuf) {',['a-wait-ends']),
  'sent-to-one-that-ends':(CANCEL,'t->tid && !t->cancelover ?','t->tid ?',['a-thread-on-its-way-out']),
+ 'the-kernel-issues-it-again':('kernel','-DREISSUED=1','',['a-wait-ends']),
  'row-interrupts':(CANCEL,'(long)POUCH_NOTE_DISP_RESTART','0L',['the-row']),
  'no-row-goes-unsaid':(CANCEL,'if ((r = init_cancellation()) < 0) return -r;','init_cancellation();',['no-row-no-cancel']),
  'sent-unlocked':(CANCEL,'\tLOCK(t->killlock);\n','\tLOCK(t->killlock); UNLOCK(t->killlock);\n',['sent-under-the-lock-with-every-note-held']),
@@ -48,6 +49,7 @@ bits=a.musl/'arch/aarch64/bits/syscall.h.in'
 for lib,sys in [('notify','SYS_NOTIFY'),('note_mask','SYS_NOTE_MASK'),('postnote_tid','SYS_POSTNOTE_TID'),('note_dispose','SYS_NOTE_DISPOSE')]:
  assert one(bits,r'(?m)^#define __NR_%s\s+(\d+)'%lib)==one(kern,r'\b%s\s*=\s*(\d+)'%sys),lib
 m=MUTANTS.get(a.mutant)
+if m and m[0]=='kernel':defs.append(m[1])
 def stepped(s):return re.subn(r'self->(canceldisable|cancelasync|cancelpoint|cancelover|cancel)\b(?!, nr)',r'(*(step(), &self->\1))',s)
 for source,dest in [(CANCEL,'cancel-under-test.c'),(BLOCK,'block-under-test.c'),(CREATE,'')]:
  f=a.musl/source;inputs.append(f);s=f.read_text()

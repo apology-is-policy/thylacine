@@ -279,6 +279,7 @@ the caller's Proc).
   SIGCANCEL on Linux). Host test
   `tools/test-pouch-cancel.py` brings the note and one signal at every step;
   the kernel's half is `specs/note_break.tla`; `/pouch-hello-cancel` runs it.
+  A sleep whose time is over already looks at the flag too (`pthread_testcancel`).
   A thread at no cancellation point, or with cancellation disabled, may see one
   `EINTR` per `pthread_cancel` from a call that no row restarts (`nanosleep`,
   `poll`, `sigsuspend`, a wait with a time), as on Linux.

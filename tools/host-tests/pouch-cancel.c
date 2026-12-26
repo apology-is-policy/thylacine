@@ -40,6 +40,9 @@ enum { NEXT = 1, NOW = 2, SAVED = 4 };             /* Thread.note_break */
 static int brk, in_handler, note, sig, sig_calls;  /* note, sig: pending */
 static int sender, taken;                          /* 1: it wants the lock, 2: it has it and saw a thread that stays; notes taken */
 static int pace, left;                             /* steps from its look to its post */
+#ifndef REISSUED
+#define REISSUED 0                                 /* a kernel that issues a promised call again (it was one, for a day) */
+#endif
 static int twice;                                  /* the second cancellation comes in the place of the signal */
 static uint64_t mask;
 static int steps, at_flag, at_note, at_sig;        /* when each comes, in steps */
@@ -107,7 +110,13 @@ again:
  }
  case WAIT:
   for (;;) {
-   if (brk & NOW) return -EINTR;
+   if (brk & NOW) {                                /* the call's tail may enter a handler; it is not issued again for that */
+    events();
+    int again = REISSUED && due() && !in_handler;
+    deliver();
+    if (again) goto again;
+    return -EINTR;
+   }
    if (!more() && !(in_handler ? 0 : note || sig)) {
     if (self_.canceldisable == PTHREAD_CANCEL_DISABLE || at_note < 0) return 9;   /* nobody ends the thread: the data comes */
     longjmp(out, HUNG);

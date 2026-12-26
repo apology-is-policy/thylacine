@@ -10,7 +10,9 @@
 //              before this program has a handler of any kind: pthread_cancel brings the first.
 //   gap        the same, many times, cancelled at about the moment the wait begins. A note
 //              taken between the library's look at the flag and the kernel's wait must end
-//              that wait. Every second round SIGUSR1 comes first, and its handler reads.
+//              that wait. Every second round SIGUSR1 comes first, and its handler reads. Some
+//              rounds have SIGUSR2 right behind it, whose row restarts a call and whose
+//              handler makes none: the call that was not to wait is not made again for it.
 //   late       a cancellation whose note comes when the thread is in its cleanup handler
 //              already, cancelled before or leaving by pthread_exit: the handler's sleep is
 //              as long as it was. The flag is stored before the note is sent, so `gap` meets
@@ -61,6 +63,7 @@ static pthread_t g_other;
 static pid_t g_child;
 extern char **environ;
 static volatile int g_cleaned, g_cut, g_locked, g_saw, g_errno, g_go, g_polled, g_interrupted;
+static int g_may_cut;                                // a signal of the program's own may end the handler's sleep
 static const char *g_leg = "?";
 
 static int fail(const char *what, long v) {
@@ -128,7 +131,7 @@ static int cancelled(pthread_t t) {
     if (ended(t, &r)) return 1;
     if (r != PTHREAD_CANCELED) return fail("it ended by itself", (long)(intptr_t)r);
     if (g_cleaned != 1) return fail("cleanup handlers run", g_cleaned);
-    if (g_cut) return fail("the cleanup handler's sleep was cut short", g_cut);
+    if (g_cut && !g_may_cut) return fail("the cleanup handler's sleep was cut short", g_cut);
     return 0;
 }
 
@@ -159,13 +162,17 @@ static int leg_waits(void) {
 
 static void on_usr1(int sig) { char c; (void)sig; int e = errno; (void)read(g_usr[0], &c, 1); errno = e; }
 
+static void on_usr2(int sig) { (void)sig; }
+
 static int leg_gap(void) {
-    struct sigaction sa, old;
+    struct sigaction sa, old, old2;
     g_leg = "gap";
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_usr1;
     sa.sa_flags = SA_RESTART;
     if (sigaction(SIGUSR1, &sa, &old) != 0) return fail("sigaction", errno);
+    sa.sa_handler = on_usr2;
+    if (sigaction(SIGUSR2, &sa, &old2) != 0) return fail("sigaction", errno);
     for (int n = 0; n < GAP_ROUNDS; n++) {
         pthread_t t;
         if (start(&t, waiter, (size_t)(n / 2) % 2)) return 1;      // read, nanosleep
@@ -177,13 +184,16 @@ static int leg_gap(void) {
         }
         int e = pthread_cancel(t);
         if (e) return fail("pthread_cancel", e);
+        g_may_cut = n % 8 == 4;                      // a read, which the row restarts
+        if (g_may_cut && (e = pthread_kill(t, SIGUSR2)) != 0) return fail("pthread_kill", e);
         if (cancelled(t)) return fail("in round", n);
+        g_may_cut = 0;
         // A handler that came too late for the thread left its byte.
         struct pollfd p = { g_usr[0], POLLIN, 0 };
         char c;
         if (n % 2 && poll(&p, 1, 0) == 1) (void)read(g_usr[0], &c, 1);
     }
-    return sigaction(SIGUSR1, &old, NULL) ? fail("sigaction", errno) : 0;
+    return sigaction(SIGUSR1, &old, NULL) || sigaction(SIGUSR2, &old2, NULL) ? fail("sigaction", errno) : 0;
 }
 
 static void cleans_slowly(void *arg) {
