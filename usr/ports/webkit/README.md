@@ -15,6 +15,26 @@ tools/build.sh webkit                  # WebCore, WebKit2 and pagepaint: hours o
 tools/test-interactive.sh ls-webkit    # after a kernel build with CHUNK_WEBKIT=y, which bakes what is staged
 ```
 
+### The same port on Linux
+
+`PORT=Thylacine` also builds for the ARM Linux host that builds it (Debian or Ubuntu with clang, and the distribution's
+harfbuzz, ICU, png, jpeg, webp, xml2, sqlite, freetype, fontconfig, curl, psl and OpenSSL). It is a way to look at a
+page, and to ask what no page can ask on the device; it is not a check of the device.
+
+```
+sed -i '/HyphaCalls/d' "$WEBKITFORK/Source/WTF/wtf/PlatformThylacine.cmake"    # the system calls that Linux has not
+cmake -S "$WEBKITFORK" -B b -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
+      -DCMAKE_BUILD_TYPE=Release -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=WEBKIT_ON -DENABLE_TOOLS=WEBKIT_ON
+ninja -C b PagePaint && b/bin/pagepaint "file://$PWD/tests/page.html" page.png 1024 768 60
+TRUST=1 bash tests/linux/keeptest.sh "$PWD/b/bin/pagepaint" keep    # KEEP ok|RED, ends with KEEP END
+bash tests/linux/storetest.sh "$PWD/b" "$PWD/tests/linux/storetest.cpp" "$PWD/store"    # STORE ok|RED, ends with STORE END
+```
+
+`keeptest.sh` runs the program again and again over one home: what a page leaves is found again, by one browser at a time, and
+which cookie goes where, over a test server with several names (`sites.html`, `keepserve.py`). With `TRUST=1` it makes
+the machine trust the server's certificate and writes names into `/etc/hosts`: for a machine that is thrown away. `storetest.cpp`
+asks the engine's cookie store and its list of https hosts directly.
+
 `CHUNK_WEBKIT` defaults OFF: on an 8-core / 8 GiB host ICU and JavaScriptCore took about 40 min
 cold when first measured, and 5 min on 2026-12-25, with nothing beside them and ICU's host tools
 already built. The pins live in

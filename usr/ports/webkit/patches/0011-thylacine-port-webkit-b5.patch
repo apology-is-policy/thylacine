@@ -1,6 +1,6 @@
-From c6ae699fc6f90c2866e6c4efd9551305d6e79aed Mon Sep 17 00:00:00 2001
+From e40cc58799b803571b1bdc437bb1cfb02bafe96a Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 12:31:28 +0100
+Date: Sat, 26 Dec 2026 13:47:31 +0100
 Subject: [PATCH 11/12] thylacine: B-5 WebKit2: one program for every process,
  a page painted for its caller
 
@@ -51,19 +51,19 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../NetworkProcess/cache/NetworkCache.cpp     |   5 +
  .../cache/NetworkCacheFileSystem.cpp          |   4 +
  .../cache/NetworkCacheStorage.cpp             |  12 +
- .../NetworkProcess/curl/HSTSPoliciesCurl.cpp  | 242 ++++++++++++++++++
- .../NetworkProcess/curl/HSTSPoliciesCurl.h    |  71 +++++
- .../curl/NetworkDataTaskCurl.cpp              |  60 ++++-
+ .../NetworkProcess/curl/HSTSPoliciesCurl.cpp  | 291 ++++++++++++++++++
+ .../NetworkProcess/curl/HSTSPoliciesCurl.h    |  72 +++++
+ .../curl/NetworkDataTaskCurl.cpp              |  70 ++++-
  .../NetworkProcess/curl/NetworkDataTaskCurl.h |   3 +
  .../curl/NetworkProcessCurl.cpp               |  18 ++
  .../curl/NetworkSessionCurl.cpp               |   1 +
  .../NetworkProcess/curl/NetworkSessionCurl.h  |   6 +
- .../NetworkProcess/curl/WebSocketTaskCurl.cpp |   2 +-
+ .../NetworkProcess/curl/WebSocketTaskCurl.cpp |  19 +-
  .../storage/SQLiteStorageArea.cpp             |   5 +-
  Source/WebKit/Platform/Curl.cmake             |   1 +
  Source/WebKit/Platform/IPC/Connection.h       |   2 +-
  .../Platform/IPC/unix/ConnectionUnix.cpp      |   4 +-
- Source/WebKit/PlatformThylacine.cmake         | 124 +++++++++
+ Source/WebKit/PlatformThylacine.cmake         | 124 ++++++++
  Source/WebKit/Shared/API/c/WKBase.h           |   2 +-
  Source/WebKit/Shared/NativeWebKeyboardEvent.h |   5 +
  Source/WebKit/Shared/NativeWebMouseEvent.h    |   5 +
@@ -75,11 +75,11 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../API/APIProcessPoolConfiguration.cpp       |   2 +-
  .../API/APIProcessPoolConfiguration.h         |   4 +-
  Source/WebKit/UIProcess/API/C/WKAPICast.h     |   2 +-
- .../C/thylacine/WKPagePrivateThylacine.cpp    | 162 ++++++++++++
+ .../C/thylacine/WKPagePrivateThylacine.cpp    | 162 ++++++++++
  .../DrawingAreaProxyCoordinatedGraphics.cpp   |  42 +++
  .../DrawingAreaProxyCoordinatedGraphics.h     |   6 +
  .../Launcher/thylacine/EngineProgram.h        |  35 +++
- .../thylacine/ProcessLauncherThylacine.cpp    | 158 ++++++++++++
+ .../thylacine/ProcessLauncherThylacine.cpp    | 158 ++++++++++
  Source/WebKit/UIProcess/WebPageProxy.cpp      |   1 +
  .../WebKit/UIProcess/WebPasteboardProxy.cpp   |   2 +-
  Source/WebKit/UIProcess/WebPasteboardProxy.h  |   2 +-
@@ -88,17 +88,17 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../WebsiteData/WebsiteDataStore.cpp          |  18 +-
  .../UIProcess/WebsiteData/WebsiteDataStore.h  |   3 +
  .../WebsiteDataStoreConfiguration.cpp         |   3 +
- .../thylacine/WebsiteDataStoreThylacine.cpp   | 111 ++++++++
+ .../thylacine/WebsiteDataStoreThylacine.cpp   | 111 +++++++
  .../UIProcess/playstation/PageClientImpl.cpp  |  11 +
  .../UIProcess/playstation/PageClientImpl.h    |   3 +
  .../playstation/PlayStationWebView.cpp        |   4 +
  .../playstation/WebPageProxyPlayStation.cpp   |   2 +
  .../UIProcess/skia/BackingStoreSkia.cpp       |   2 +-
- .../WebContextMenuProxyThylacine.cpp          |  50 ++++
- .../thylacine/WebContextMenuProxyThylacine.h  |  50 ++++
- .../thylacine/WebPasteboardProxyThylacine.cpp |  88 +++++++
- .../thylacine/WebProcessPoolThylacine.cpp     |  57 +++++
- .../thylacine/InjectedBundleThylacine.cpp     |  49 ++++
+ .../WebContextMenuProxyThylacine.cpp          |  50 +++
+ .../thylacine/WebContextMenuProxyThylacine.h  |  50 +++
+ .../thylacine/WebPasteboardProxyThylacine.cpp |  88 ++++++
+ .../thylacine/WebProcessPoolThylacine.cpp     |  57 ++++
+ .../thylacine/InjectedBundleThylacine.cpp     |  49 +++
  .../Inspector/WebInspectorBackendClient.cpp   |   4 +-
  .../WebCoreSupport/WebChromeClient.cpp        |   2 +-
  .../WebCoreSupport/WebChromeClient.h          |   2 +-
@@ -107,8 +107,8 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../DrawingAreaCoordinatedGraphics.cpp        |   7 +-
  .../LayerTreeHostPlayStation.cpp              |   2 +-
  Source/WebKit/WebProcess/WebPage/WebPage.cpp  |   4 +-
- .../thylacine/WebProcessMainThylacine.cpp     |  63 +++++
- 63 files changed, 1525 insertions(+), 55 deletions(-)
+ .../thylacine/WebProcessMainThylacine.cpp     |  63 ++++
+ 63 files changed, 1598 insertions(+), 59 deletions(-)
  create mode 100644 Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
  create mode 100644 Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
  create mode 100644 Source/WebKit/PlatformThylacine.cmake
@@ -281,10 +281,10 @@ index eccd8b1303..014fb9d121 100644
  void Storage::dispatchWriteOperation(std::unique_ptr<WriteOperation> writeOperationPtr)
 diff --git a/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
 new file mode 100644
-index 0000000000..10214d1698
+index 0000000000..e4f166e43a
 --- /dev/null
 +++ b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,291 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -324,6 +324,7 @@ index 0000000000..10214d1698
 +
 +static constexpr size_t maximumHosts = 4096;
 +static constexpr size_t maximumHostsPerSite = 64;
++static constexpr size_t minimumHostsPerName = 4;
 +static constexpr unsigned maximumHostLength = 253;
 +static constexpr uint64_t maximumAge = 10ull * 365 * 24 * 60 * 60;
 +// Most answers of a host only move the end of its policy a little. The file follows when it is off by a tenth of the policy's length or by this much.
@@ -403,23 +404,75 @@ index 0000000000..10214d1698
 +    });
 +}
 +
-+// Of the policies that count there is one fewer than the most: the one that ends first makes way for the next.
-+void HSTSPolicies::makeRoom(size_t mostHosts, NOESCAPE const Function<bool(const String&)>& isCounted)
++static bool isWithin(const String& host, const String& name)
 +{
-+    size_t count = 0;
++    return host.endsWith(name) && (host.length() == name.length() || host[host.length() - name.length() - 1] == '.');
++}
++
++// A site's pages can send each other through as many of its hosts as they like, and who has a part of a site has it below one name: there is room for 64
++// hosts of a site, for half as many below each name of the next level, and so on. The newcomer takes the place of its nearest relative, the one whose
++// policy ends first, and never of a host that it is below itself.
++void HSTSPolicies::makeRoomInSite(const String& host)
++{
++    auto site = WebCore::RegistrableDomain::uncheckedCreateFromHost(host).string();
++    struct Name {
++        String name;
++        size_t hosts { 0 };
++        String first { };
++        WallTime end { WallTime::infinity() };
++    };
++    Vector<Name> names;
++    for (auto name = host; ; ) {
++        names.append({ name });
++        auto dot = name.find('.');
++        if (name == site || dot == notFound)
++            break;
++        name = name.substring(dot + 1);
++    }
++
++    for (auto& entry : m_policies) {
++        // Below a site that is a public suffix there are other sites.
++        if (!isWithin(entry.key, site) || WebCore::RegistrableDomain::uncheckedCreateFromHost(entry.key).string() != site)
++            continue;
++        for (auto& name : names) {
++            if (!isWithin(entry.key, name.name))
++                continue;
++            ++name.hosts;
++            if (entry.value.expires < name.end && !isWithin(host, entry.key)) {
++                name.first = entry.key;
++                name.end = entry.value.expires;
++            }
++        }
++    }
++
++    for (size_t i = 0; i < names.size(); ++i) {
++        auto level = std::min<size_t>(names.size() - 1 - i, 8);
++        if (names[i].hosts < std::max(maximumHostsPerSite >> level, minimumHostsPerName))
++            continue;
++        for (auto& name : names) {
++            if (name.first.isNull())
++                continue;
++            m_policies.remove(name.first);
++            return;
++        }
++    }
++}
++
++// Of all policies the one that ends first makes way.
++void HSTSPolicies::makeRoom()
++{
++    if (m_policies.size() < maximumHosts)
++        return;
++
 +    String first;
 +    auto end = WallTime::infinity();
 +    for (auto& entry : m_policies) {
-+        if (!isCounted(entry.key))
-+            continue;
-+        ++count;
 +        if (entry.value.expires < end) {
 +            first = entry.key;
 +            end = entry.value.expires;
 +        }
 +    }
-+    if (count >= mostHosts)
-+        m_policies.remove(first);
++    m_policies.remove(first);
 +}
 +
 +void HSTSPolicies::didReceiveHeader(StringView hostView, StringView value)
@@ -461,12 +514,8 @@ index 0000000000..10214d1698
 +    auto known = m_policies.find(host);
 +    if (known == m_policies.end()) {
 +        dropExpired();
-+        // A site's pages can send each other through as many of its hosts as they like: they make room among themselves, and not among the others'.
-+        auto site = WebCore::RegistrableDomain::uncheckedCreateFromHost(host).string();
-+        makeRoom(maximumHostsPerSite, [&](auto& known) {
-+            return known.endsWith(site) && (known.length() == site.length() || known[known.length() - site.length() - 1] == '.');
-+        });
-+        makeRoom(maximumHosts, [](auto&) { return true; });
++        makeRoomInSite(host);
++        makeRoom();
 +        m_policies.set(host, policy);
 +        return save();
 +    }
@@ -529,10 +578,10 @@ index 0000000000..10214d1698
 +} // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
 new file mode 100644
-index 0000000000..8fbcd3833f
+index 0000000000..a2ce3951c8
 --- /dev/null
 +++ b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,72 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -597,7 +646,8 @@ index 0000000000..8fbcd3833f
 +    void load();
 +    void save();
 +    void dropExpired();
-+    void makeRoom(size_t mostHosts, NOESCAPE const Function<bool(const String&)>& isCounted);
++    void makeRoomInSite(const String& host);
++    void makeRoom();
 +
 +    String m_path;
 +    HashMap<String, Policy> m_policies;
@@ -605,10 +655,18 @@ index 0000000000..8fbcd3833f
 +
 +} // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-index 0a2c25f815..02515ba484 100644
+index 0a2c25f815..11a21b9e8e 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
 +++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-@@ -100,10 +100,63 @@ void NetworkDataTaskCurl::resume()
+@@ -95,15 +95,71 @@ NetworkDataTaskCurl::~NetworkDataTaskCurl()
+ void NetworkDataTaskCurl::resume()
+ {
+     ASSERT(m_state != State::Running);
++    // The answer to this one is on its way already: it is not to be asked for.
++    if (m_failureScheduled)
++        return;
+     if (m_state == State::Canceling || m_state == State::Completed)
+         return;
  
      m_state = State::Running;
  
@@ -672,7 +730,7 @@ index 0a2c25f815..02515ba484 100644
  void NetworkDataTaskCurl::cancel()
  {
      if (m_state == State::Canceling || m_state == State::Completed)
-@@ -168,6 +221,7 @@ void NetworkDataTaskCurl::curlDidReceiveResponse(CurlRequest& request, CurlRespo
+@@ -168,6 +224,7 @@ void NetworkDataTaskCurl::curlDidReceiveResponse(CurlRequest& request, CurlRespo
      m_response.setDeprecatedNetworkLoadMetrics(Box<NetworkLoadMetrics>::create(WTF::move(receivedResponse.networkLoadMetrics)));
  
      handleCookieHeaders(request.resourceRequest(), receivedResponse);
@@ -680,7 +738,7 @@ index 0a2c25f815..02515ba484 100644
  
      if (shouldStartHTTPRedirection()) {
          willPerformHTTPRedirection();
-@@ -350,6 +404,8 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
+@@ -350,6 +407,8 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
      if (!redirectedURL.hasFragmentIdentifier() && request.url().hasFragmentIdentifier())
          redirectedURL.setFragmentIdentifier(request.url().fragmentIdentifier());
      request.setURL(WTF::move(redirectedURL));
@@ -689,12 +747,28 @@ index 0a2c25f815..02515ba484 100644
  
      m_hasCrossOriginRedirect = m_hasCrossOriginRedirect || !SecurityOrigin::create(m_response.url())->canRequest(request.url(), WebCore::EmptyOriginAccessPatterns::singleton());
  
-@@ -551,13 +607,13 @@ void NetworkDataTaskCurl::appendCookieHeader(WebCore::ResourceRequest& request)
+@@ -539,8 +598,12 @@ void NetworkDataTaskCurl::restartWithCredential(const ProtectionSpace& protectio
+     }
+ }
+ 
++// What is asked for without credentials is asked for as by a stranger: its answer may be for everybody to read.
+ void NetworkDataTaskCurl::appendCookieHeader(WebCore::ResourceRequest& request)
+ {
++    if (!request.allowCookies())
++        return;
++
+     if (CheckedPtr storageSession = m_session->networkStorageSession()) {
+         auto includeSecureCookies = request.url().protocolIs("https"_s) ? IncludeSecureCookies::Yes : IncludeSecureCookies::No;
+         auto cookieHeaderField = storageSession->cookieRequestHeaderFieldValue(request.firstPartyForCookies(), WebCore::SameSiteInfo::create(request), request.url(), std::nullopt, std::nullopt, includeSecureCookies, ApplyTrackingPrevention::Yes, WebCore::ShouldRelaxThirdPartyCookieBlocking::No, WebCore::IsKnownCrossSiteTracker::No).first;
+@@ -551,13 +614,16 @@ void NetworkDataTaskCurl::appendCookieHeader(WebCore::ResourceRequest& request)
  
  void NetworkDataTaskCurl::handleCookieHeaders(const WebCore::ResourceRequest& request, const CurlResponse& response)
  {
 -    static constexpr auto setCookieHeader = "set-cookie: "_s;
 +    static constexpr auto setCookieHeader = "set-cookie:"_s;
++
++    if (m_blockingCookies || !request.allowCookies())
++        return;
  
      if (auto* storageSession = m_session->networkStorageSession()) {
          for (auto header : response.headers) {
@@ -789,14 +863,45 @@ index c5e968f831..4831b2da89 100644
  
  } // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp
-index d94cbabdd7..0fdc3fcdf4 100644
+index d94cbabdd7..31f1db2203 100644
 --- a/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp
 +++ b/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp
-@@ -328,7 +328,7 @@ Expected<bool, String> WebSocketTask::validateOpeningHandshake()
-     auto serverSetCookie = m_handshake->serverSetCookie();
-     if (!serverSetCookie.isEmpty()) {
-         if (CheckedPtr storageSession = networkSession() ? networkSession()->networkStorageSession() : nullptr)
+@@ -137,7 +137,7 @@ void WebSocketTask::didOpen(WebCore::CurlStreamID)
+ 
+     CString cookieHeader;
+     if (!cookieHeaderField.isEmpty())
+-        cookieHeader = makeString("Cookie: "_s, cookieHeaderField, "\r\n"_s).utf8();
++        cookieHeader = makeString("Cookie: "_s, cookieHeaderField, "\r\n"_s).latin1();
+ 
+     auto originalMessage = m_handshake->clientHandshakeMessage();
+     auto handshakeMessageLength = originalMessage.length() + cookieHeader.length();
+@@ -313,6 +313,16 @@ Expected<bool, String> WebSocketTask::validateOpeningHandshake()
+     if (headerLength <= 0)
+         return false;
+ 
++    // The handshake joins all of them to one text with commas and reads it as UTF-8. Here each is a cookie, and its bytes, as in an answer over HTTP.
++    Vector<String> serverSetCookies;
++    if (m_request.allowCookies()) {
++        static constexpr auto setCookieHeader = "set-cookie:"_s;
++        for (auto line : StringView { byteCast<Latin1Character>(m_receiveBuffer.span().first(headerLength)) }.split('\n')) {
++            if (line.startsWithIgnoringASCIICase(setCookieHeader))
++                serverSetCookies.append(line.substring(setCookieHeader.length()).toString());
++        }
++    }
++
+     skipReceivedBuffer(headerLength);
+ 
+     if (m_handshake->mode() != WebCore::WebSocketHandshake::Connected) {
+@@ -325,10 +335,9 @@ Expected<bool, String> WebSocketTask::validateOpeningHandshake()
+         return makeUnexpected(reason);
+     }
+ 
+-    auto serverSetCookie = m_handshake->serverSetCookie();
+-    if (!serverSetCookie.isEmpty()) {
+-        if (CheckedPtr storageSession = networkSession() ? networkSession()->networkStorageSession() : nullptr)
 -            storageSession->setCookiesFromHTTPResponse(m_request.firstPartyForCookies(), m_request.url(), serverSetCookie);
++    if (CheckedPtr storageSession = networkSession() ? networkSession()->networkStorageSession() : nullptr) {
++        for (auto& serverSetCookie : serverSetCookies)
 +            storageSession->setCookiesFromHTTPResponse(m_request.firstPartyForCookies(), WebCore::SameSiteInfo::create(m_request), m_request.url(), serverSetCookie);
      }
  

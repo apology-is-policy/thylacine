@@ -3,8 +3,8 @@
 
 The function is taken as the series in usr/ports/llvm/patches writes it, compiled for this machine over a read and a write of the
 test's own, and asked: calls that move a part of what they were asked to, calls that a signal broke off, an error of the first
-buffer, of a middle one and of the last, a write that takes nothing, and a real file with a limit of size. Then again with a fault
-planted in it, which has to be seen.
+buffer, of a middle one and of the last, a write that takes nothing, a close that says what the writes did not, and a real file
+with a limit of size. Then again with a fault planted in it, which has to be seen.
 """
 import glob, os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +20,7 @@ HARNESS = r"""
 #include <new>
 #include <string>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
 using namespace std;
@@ -28,7 +29,7 @@ static error_code capture_errno() { return error_code(errno, generic_category())
 
 // What the calls are to do: at most `most` bytes each (a write a quarter of that, so that one read is several writes), every `broken`th call broken off by a signal, and an error (or, with 0,
 // nothing taken) once `after` bytes have gone.
-static struct Calls { string from, to; size_t at = 0, most = SIZE_MAX; int broken = 0, calls = 0; long reads_end = -1, writes_end = -1; int error = 0; } c;
+static struct Calls { string from, to; size_t at = 0, most = SIZE_MAX; int broken = 0, calls = 0; long reads_end = -1, writes_end = -1; int error = 0, close_error = 0, closed = 0; } c;
 static ssize_t test_read(int fd, void* to, size_t n) {
     if (fd >= 0) return read(fd, to, n);
     if (c.broken && ++c.calls % c.broken == 0) { errno = EINTR; return -1; }
@@ -47,19 +48,27 @@ static ssize_t test_write(int fd, const void* from, size_t n) {
     n = min(n, c.most / 4 + 1); c.to.append((const char*)from, n);
     return n;
 }
+[[maybe_unused]] static int test_close(int fd) {
+    if (fd >= 0) return close(fd);
+    ++c.closed; if (!c.close_error) return 0;
+    errno = c.close_error; return -1;
+}
 #define read test_read
 #define write test_write
+#define close test_close
 @FUNCTION@
 #undef read
 #undef write
+#undef close
 
 static int red;
 static void say(const char* name, bool ok) { printf("%s %s\n", ok ? "ok  " : "RED ", name); red += !ok; }
 static string bytes(size_t n) { string s(n, 0); for (size_t i = 0; i < n; ++i) s[i] = char(i * 31 + i / 251); return s; }
 static bool copies(Calls calls, error_code want) {
-    c = calls; error_code ec = make_error_code(errc::owner_dead); FileDescriptor in{-1}, out{-1};
+    c = calls; error_code ec = make_error_code(errc::owner_dead); FileDescriptor in{-1}, out{-2};
     bool said = copy_file_impl(in, out, ec);
-    return said == !want && ec == want && (want || c.to == c.from) && c.from.compare(0, c.to.size(), c.to) == 0;
+    // Closed once, by the function after the last write or by its caller's FileDescriptor.
+    return said == !want && ec == want && (want || c.to == c.from) && c.from.compare(0, c.to.size(), c.to) == 0 && (c.closed ? c.closed == 1 && out.fd == -1 : want && out.fd == -2);
 }
 int main(int, char** argv) {
     alarm(4);
@@ -68,6 +77,7 @@ int main(int, char** argv) {
         say(("a file of " + to_string(n) + " bytes").c_str(), copies(whole, {}));
         Calls parts = whole; parts.most = 4099; say("  in parts", copies(parts, {}));
         Calls broken = parts; broken.broken = 3; say("  and broken off by signals", copies(broken, {}));
+        Calls late = whole; late.close_error = ENOSPC; say("  a disk that says at the close that it is full", copies(late, error_code(ENOSPC, generic_category())) && c.to == c.from);
         if (!n) continue;
         for (long at : {0L, long(n / 2), long(n - 1)}) {
             Calls full = whole; full.writes_end = at; full.error = ENOSPC;
@@ -83,7 +93,8 @@ int main(int, char** argv) {
     for (rlim_t limit : {rlim_t(RLIM_INFINITY), rlim_t(700001)}) {
         rlimit r{limit, RLIM_INFINITY}; setrlimit(RLIMIT_FSIZE, &r);
         FileDescriptor in{open((dir + "/from").c_str(), O_RDONLY)}, out{open((dir + "/to").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600)}; error_code ec;
-        bool said = copy_file_impl(in, out, ec); off_t there = lseek(out.fd, 0, SEEK_END); close(in.fd); close(out.fd);
+        bool said = copy_file_impl(in, out, ec); close(in.fd); if (out.fd != -1) close(out.fd);
+        struct stat s; off_t there = stat((dir + "/to").c_str(), &s) ? -1 : s.st_size;
         if (limit == RLIM_INFINITY) say("a real file", said && !ec && there == 1000000);
         else say("a real file that may not grow so large", !said && ec == error_code(EFBIG, generic_category()) && there < 1000000);
     }
@@ -100,16 +111,28 @@ FAULTS = {
     "a signal ends the reading": ("    if (there < 0 && errno == EINTR)\n      continue;\n", ""),
     "a write that takes nothing is asked for ever": ("      if (now == 0) {\n        ec = make_error_code(errc::io_error);\n        return false;\n      }\n", ""),
     "the error of before stays": ("  ec.clear();\n", ""),
+    "an error of close is not looked at": ("  if (closed < 0) {\n    ec = capture_errno();\n    return false;\n  }\n", "  (void)closed;\n"),
+    "the close is left to the destructor": ("  int closed  = ::close(write_fd.fd);\n  write_fd.fd = -1;\n", "  int closed  = 0;\n"),
+    "a closed descriptor is closed again": ("  write_fd.fd = -1;\n", ""),
 }
 
 
-def function():
-    """copy_file_impl for Thylacine, as the last patch that has it writes it."""
+def function(patches=None):
+    """copy_file_impl for Thylacine: as the last patch that has all of it writes it, with the hunks of the later ones."""
     found = None
-    for path in sorted(glob.glob(f"{ROOT}/usr/ports/llvm/patches/*.patch")):
-        text = "\n".join(l[1:] for l in open(path, errors="replace").read().split("\n") if l.startswith("+") and not l.startswith("+++")) + "\n"
+    for path in patches or sorted(glob.glob(f"{ROOT}/usr/ports/llvm/patches/*.patch")):
+        lines = open(path, errors="replace").read().split("\n")
+        text = "\n".join(l[1:] for l in lines if l.startswith("+") and not l.startswith("+++")) + "\n"
         m = re.search(r"^#elif defined\(_LIBCPP_FILESYSTEM_USE_READ_WRITE\)\n(bool copy_file_impl\(.*?^\}\n)", text, re.S | re.M)
-        found = m[1] if m else found
+        if m:
+            found = m[1]
+            continue
+        for hunk in re.findall(r"^@@ [^\n]* @@ bool copy_file_impl\([^\n]*\n((?:[ +-][^\n]*\n)+)", "\n".join(lines), re.M) if found else []:
+            rows = hunk.split("\n-- \n")[0].rstrip("\n").split("\n")
+            before, after = ("".join(l[1:] + "\n" for l in rows if l[0] in kinds) for kinds in (" -", " +"))
+            if found.count(before) != 1:
+                sys.exit(f"FAIL {os.path.basename(path)} changes a copy_file_impl, and its place in the one for Thylacine is there {found.count(before)} times")
+            found = found.replace(before, after)
     return found
 
 

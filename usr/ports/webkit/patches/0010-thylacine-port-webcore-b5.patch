@@ -1,6 +1,6 @@
-From 396ed1758df45e6e1112a5c24c39a5c2ed338384 Mon Sep 17 00:00:00 2001
+From 96384d85803e83b1346a312451b9ac7683961745 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 12:31:27 +0100
+Date: Sat, 26 Dec 2026 13:47:30 +0100
 Subject: [PATCH 10/12] thylacine: B-5 WebCore
 
 The shared conditions that name PlayStation, or WPE for its keyboard and its
@@ -79,18 +79,19 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../graphics/texmap/TextureMapperGLHeaders.h  |  20 ++
  .../platform/libwpe/PasteboardLibWPE.cpp      |   2 +-
  .../platform/network/NetworkStorageSession.h  |   2 +-
- .../platform/network/curl/CookieJarDB.cpp     | 251 ++++++++++++++----
- .../platform/network/curl/CookieJarDB.h       |  12 +-
- .../platform/network/curl/CookieUtil.cpp      |  47 ++--
- .../curl/NetworkStorageSessionCurl.cpp        |  41 ++-
+ .../platform/network/curl/CookieJarDB.cpp     | 291 ++++++++++++++----
+ .../platform/network/curl/CookieJarDB.h       |  15 +-
+ .../platform/network/curl/CookieUtil.cpp      |  57 ++--
+ .../platform/network/curl/CookieUtil.h        |   2 +
+ .../curl/NetworkStorageSessionCurl.cpp        |  89 ++++--
  .../thylacine/CurlSSLHandleThylacine.cpp      |  36 +++
  .../WebCore/platform/sql/SQLiteDatabase.cpp   |   8 +
- .../PlatformKeyboardEventThylacine.cpp        |  46 ++++
- .../platform/thylacine/UserAgentThylacine.cpp |  48 ++++
+ .../PlatformKeyboardEventThylacine.cpp        |  46 +++
+ .../platform/thylacine/UserAgentThylacine.cpp |  48 +++
  .../rendering/RenderLayerCompositor.cpp       |   4 +
  .../service/server/SWRegistrationDatabase.cpp |   2 +-
  .../service/server/SWScriptStorage.cpp        |  11 +-
- 32 files changed, 557 insertions(+), 109 deletions(-)
+ 33 files changed, 643 insertions(+), 126 deletions(-)
  create mode 100644 Source/WebCore/PAL/pal/PlatformThylacine.cmake
  create mode 100644 Source/WebCore/PlatformThylacine.cmake
  create mode 100644 Source/WebCore/platform/network/thylacine/CurlSSLHandleThylacine.cpp
@@ -530,7 +531,7 @@ index 8cd9741c85..8e05c66161 100644
      WEBCORE_EXPORT void setProxySettings(const CurlProxySettings&);
  
 diff --git a/Source/WebCore/platform/network/curl/CookieJarDB.cpp b/Source/WebCore/platform/network/curl/CookieJarDB.cpp
-index d49c4431f7..3ba424af76 100644
+index d49c4431f7..850727ccdd 100644
 --- a/Source/WebCore/platform/network/curl/CookieJarDB.cpp
 +++ b/Source/WebCore/platform/network/curl/CookieJarDB.cpp
 @@ -31,6 +31,7 @@
@@ -826,7 +827,7 @@ index d49c4431f7..3ba424af76 100644
  
      statement.bindText(1, name);
      statement.bindText(2, domain);
-@@ -487,25 +551,101 @@ bool CookieJarDB::hasHttpOnlyCookie(const String& name, const String& domain, co
+@@ -487,28 +551,105 @@ bool CookieJarDB::hasHttpOnlyCookie(const String& name, const String& domain, co
      return statement.step() == SQLITE_ROW;
  }
  
@@ -910,9 +911,11 @@ index d49c4431f7..3ba424af76 100644
 -bool CookieJarDB::canAcceptCookie(const Cookie& cookie, const URL& firstParty, const URL& url, CookieJarDB::Source source)
 +bool CookieJarDB::canAcceptCookie(const Cookie& cookie, const URL& firstParty, const SameSiteInfo& sameSiteInfo, const URL& url, CookieJarDB::Source source)
  {
-     if (PublicSuffixStore::singleton().isPublicSuffix(cookie.domain))
-         return false;
- 
+-    if (PublicSuffixStore::singleton().isPublicSuffix(cookie.domain))
++    auto host = url.host().convertToASCIILowercase();
++    if (cookie.domain != host && PublicSuffixStore::singleton().isPublicSuffix(cookie.domain))
++        return false;
++
 +    // RFC 6265bis 5.7: another site's page leaves only cookies that are for every site, unless it goes to the cookie's site itself; and who speaks
 +    // without protection neither makes a secure cookie nor writes over one.
 +    if (cookie.sameSite != Cookie::SameSitePolicy::None && !sameSiteInfo.isSameSite && !sameSiteInfo.isTopSite)
@@ -923,20 +926,27 @@ index d49c4431f7..3ba424af76 100644
 +
 +    if (!url.protocolIs("https"_s) && !url.protocolIs("wss"_s)
 +        && (cookie.secure || hasSecureCookie(cookie.name, cookie.domain, cookie.path) || (hasOtherName && hasSecureCookie(readName, cookie.domain, cookie.path))))
-+        return false;
-+
+         return false;
+ 
      bool fromJavaScript = source == CookieJarDB::Source::Script;
 -    if (fromJavaScript && (cookie.httpOnly || hasHttpOnlyCookie(cookie.name, cookie.domain, cookie.path)))
 +    if (fromJavaScript
 +        && (cookie.httpOnly || hasHttpOnlyCookie(cookie.name, cookie.domain, cookie.path) || (hasOtherName && hasHttpOnlyCookie(readName, cookie.domain, cookie.path))))
          return false;
  
-     if (!CookieUtil::domainMatch(cookie.domain, url.host().convertToASCIILowercase()))
-@@ -519,13 +659,15 @@ bool CookieJarDB::canAcceptCookie(const Cookie& cookie, const URL& firstParty, c
+-    if (!CookieUtil::domainMatch(cookie.domain, url.host().convertToASCIILowercase()))
++    if (!CookieUtil::domainMatch(cookie.domain, host))
+         return false;
+ 
+     if (!checkCookieAcceptPolicy(firstParty, url))
+@@ -519,13 +660,18 @@ bool CookieJarDB::canAcceptCookie(const Cookie& cookie, const URL& firstParty, c
  
  bool CookieJarDB::setCookie(const Cookie& cookie)
  {
 +    if (!m_database.isOpen())
++        return false;
++
++    if (CookieUtil::hasControlCharacter(cookie.name) || CookieUtil::hasControlCharacter(cookie.value) || CookieUtil::hasControlCharacter(cookie.domain) || CookieUtil::hasControlCharacter(cookie.path))
 +        return false;
 +
      auto expires = cookie.expires.value_or(0.0);
@@ -950,7 +960,7 @@ index d49c4431f7..3ba424af76 100644
      statement.bindText(1, cookie.name);
      statement.bindText(2, cookie.value);
      statement.bindText(3, cookie.domain);
-@@ -535,10 +677,14 @@ bool CookieJarDB::setCookie(const Cookie& cookie)
+@@ -535,10 +681,40 @@ bool CookieJarDB::setCookie(const Cookie& cookie)
      statement.bindInt(7, cookie.session ? 1 : 0);
      statement.bindInt(8, cookie.httpOnly ? 1 : 0);
      statement.bindInt(9, cookie.secure ? 1 : 0);
@@ -963,11 +973,47 @@ index d49c4431f7..3ba424af76 100644
  }
  
 -bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const String& body, CookieJarDB::Source source, std::optional<Seconds> cappedLifetime)
++// A cookie in its parts, from a page's process and not from a header: the rules are those for a script of that page.
++bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const Cookie& newCookie)
++{
++    if (!isEnabled() || !m_database.isOpen())
++        return false;
++
++    auto cookie = newCookie;
++    cookie.domain = cookie.domain.convertToASCIILowercase();
++    if (cookie.path.isEmpty())
++        cookie.path = "/"_s;
++
++    // The host itself is what a header says without a Domain attribute.
++    auto asInHeader = cookie;
++    if (asInHeader.domain == url.host().convertToASCIILowercase())
++        asInHeader.domain = emptyString();
++    if (!checkSecureCookie(asInHeader))
++        return false;
++
++    SameSiteInfo sameSiteInfo;
++    sameSiteInfo.isSameSite = RegistrableDomain { firstParty }.matches(url);
++    if (!canAcceptCookie(cookie, firstParty, sameSiteInfo, url, CookieJarDB::Source::Script))
++        return false;
++
++    return setCookie(cookie);
++}
++
 +bool CookieJarDB::setCookie(const URL& firstParty, const SameSiteInfo& sameSiteInfo, const URL& url, const String& body, CookieJarDB::Source source, std::optional<Seconds> cappedLifetime)
  {
      if (!isEnabled() || !m_database.isOpen())
          return false;
-@@ -559,7 +705,7 @@ bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const String&
+@@ -553,13 +729,15 @@ bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const String&
+     if (!checkSecureCookie(*cookie))
+         return false;
+ 
+-    if (cookie->domain.isEmpty())
+-        cookie->domain = url.host().convertToASCIILowercase();
++    // RFC 6265bis 5.7: a Domain attribute that names a public suffix makes no cookie, but at the host of that very name, where it is as good as none.
++    auto host = url.host().convertToASCIILowercase();
++    if (cookie->domain.isEmpty() || (cookie->domain.length() == host.length() + 1 && cookie->domain.endsWith(host) && PublicSuffixStore::singleton().isPublicSuffix(host)))
++        cookie->domain = host;
+ 
      if (cookie->path.isEmpty())
          cookie->path = CookieUtil::defaultPathForURL(url);
  
@@ -976,7 +1022,7 @@ index d49c4431f7..3ba424af76 100644
          return false;
  
      if (cappedLifetime && cookie->expires) {
-@@ -624,6 +770,9 @@ bool CookieJarDB::deleteCookies(const String&)
+@@ -624,6 +802,9 @@ bool CookieJarDB::deleteCookies(const String&)
  
  bool CookieJarDB::deleteCookiesForHostname(const String& hostname, IncludeHttpOnlyCookies includeHttpOnlyCookies)
  {
@@ -986,7 +1032,7 @@ index d49c4431f7..3ba424af76 100644
      auto& statement = preparedStatement(includeHttpOnlyCookies == IncludeHttpOnlyCookies::Yes ? DELETE_COOKIES_BY_DOMAIN_SQL : DELETE_COOKIES_BY_DOMAIN_EXCEPT_HTTP_ONLY_SQL);
      statement.bindText(1, hostname);
      return checkSQLiteReturnCode(statement.step());
-@@ -637,11 +786,13 @@ bool CookieJarDB::deleteAllCookies()
+@@ -637,11 +818,13 @@ bool CookieJarDB::deleteAllCookies()
      return executeSQLStatement(m_database.prepareStatement(DELETE_ALL_COOKIE_SQL));
  }
  
@@ -1003,7 +1049,7 @@ index d49c4431f7..3ba424af76 100644
  
  SQLiteStatement& CookieJarDB::preparedStatement(const String& sql)
 diff --git a/Source/WebCore/platform/network/curl/CookieJarDB.h b/Source/WebCore/platform/network/curl/CookieJarDB.h
-index 96e0a63b34..3200188a11 100644
+index 96e0a63b34..71a366311d 100644
 --- a/Source/WebCore/platform/network/curl/CookieJarDB.h
 +++ b/Source/WebCore/platform/network/curl/CookieJarDB.h
 @@ -28,6 +28,7 @@
@@ -1014,7 +1060,7 @@ index 96e0a63b34..3200188a11 100644
  #include <wtf/HashMap.h>
  #include <wtf/Noncopyable.h>
  #include <wtf/TZoneMalloc.h>
-@@ -59,9 +60,9 @@ public:
+@@ -59,10 +60,11 @@ public:
      CookieAcceptPolicy acceptPolicy() const { return m_acceptPolicy; }
  
      HashSet<String> allDomains();
@@ -1022,11 +1068,14 @@ index 96e0a63b34..3200188a11 100644
 +    std::optional<Vector<Cookie>> searchCookies(const URL& firstParty, const std::optional<SameSiteInfo>&, const URL& requestUrl, const std::optional<bool>& httpOnly, const std::optional<bool>& secure, const std::optional<bool>& session);
      Vector<Cookie> getAllCookies();
 -    WEBCORE_EXPORT bool setCookie(const URL& firstParty, const URL&, const String& cookie, Source, std::optional<Seconds> cappedLifetime = std::nullopt);
+-    bool setCookie(const Cookie&);
 +    WEBCORE_EXPORT bool setCookie(const URL& firstParty, const SameSiteInfo&, const URL&, const String& cookie, Source, std::optional<Seconds> cappedLifetime = std::nullopt);
-     bool setCookie(const Cookie&);
++    WEBCORE_EXPORT bool setCookie(const URL& firstParty, const URL&, const Cookie&);
++    WEBCORE_EXPORT bool setCookie(const Cookie&);
  
      bool deleteCookie(const String& url, const String& name);
-@@ -81,6 +82,7 @@ private:
+     bool deleteCookies(const String& url);
+@@ -81,6 +83,7 @@ private:
      bool isOnMemory() const { return m_databasePath == ":memory:"_s; };
  
      bool openDatabase();
@@ -1034,7 +1083,7 @@ index 96e0a63b34..3200188a11 100644
      void closeDatabase();
  
      bool checkSQLiteReturnCode(int);
-@@ -94,13 +96,15 @@ private:
+@@ -94,13 +97,15 @@ private:
      void verifySchemaVersion();
      void deleteAllTables();
  
@@ -1053,7 +1102,7 @@ index 96e0a63b34..3200188a11 100644
      bool hasCookies(const URL&);
  
 diff --git a/Source/WebCore/platform/network/curl/CookieUtil.cpp b/Source/WebCore/platform/network/curl/CookieUtil.cpp
-index 7d0ffb01d0..425b003861 100644
+index 7d0ffb01d0..42dc7926b6 100644
 --- a/Source/WebCore/platform/network/curl/CookieUtil.cpp
 +++ b/Source/WebCore/platform/network/curl/CookieUtil.cpp
 @@ -60,25 +60,17 @@ bool isIPAddress(const String& hostname)
@@ -1066,16 +1115,16 @@ index 7d0ffb01d0..425b003861 100644
 -
 -    // Check if host equals cookie domain.
 -    if (tailMatch && !index)
+-        return true;
+-
+-    // Check if host is a subdomain of the domain in the cookie.
+-    // Curl uses a '.' in front of domains to indicate it's valid on subdomains.
+-    if (tailMatch && index > 0 && host[index] == '.')
 +    if (host.isEmpty() || cookieDomain.isEmpty())
 +        return false;
 +    if (host == cookieDomain)
          return true;
  
--    // Check if host is a subdomain of the domain in the cookie.
--    // Curl uses a '.' in front of domains to indicate it's valid on subdomains.
--    if (tailMatch && index > 0 && host[index] == '.')
--        return true;
--
 -    // Check the special case where host equals the cookie domain, except for a leading '.' in the cookie domain.
 -    // E.g. cookie domain is .apple.com and host is apple.com.
 -    if (cookieDomain[0] == '.' && cookieDomain.find(host) == 1)
@@ -1107,38 +1156,62 @@ index 7d0ffb01d0..425b003861 100644
          if (attributeValue.isEmpty())
              return;
  
-@@ -146,11 +145,19 @@ static void parseCookieAttributes(const String& attribute, bool& hasMaxAge, Cook
+@@ -146,11 +145,23 @@ static void parseCookieAttributes(const String& attribute, bool& hasMaxAge, Cook
      }
  }
  
 -std::optional<Cookie> parseCookieHeader(const String& cookieLine)
-+std::optional<Cookie> parseCookieHeader(const String& untrimmedCookieLine)
++// RFC 6265bis 5.6: a cookie with a control character in it is no cookie. One with a line break would write lines into the requests it goes with.
++bool hasControlCharacter(const String& text)
  {
++    return text.find([](char16_t character) {
++        return (character < 0x20 && character != '\t') || character == 0x7F;
++    }) != notFound;
++}
++
++std::optional<Cookie> parseCookieHeader(const String& untrimmedCookieLine)
++{
 +    auto cookieLine = untrimmedCookieLine.trim(deprecatedIsSpaceOrNewline);
      if (cookieLine.length() >= MAX_COOKIE_LINE)
          return std::nullopt;
  
-+    // RFC 6265bis 5.6: a cookie with a control character in it is no cookie. One with a line break would write lines into the requests it goes with.
-+    auto isControlCharacter = [](char16_t character) {
-+        return (character < 0x20 && character != '\t') || character == 0x7F;
-+    };
-+    if (cookieLine.find(isControlCharacter) != notFound)
++    if (hasControlCharacter(cookieLine))
 +        return std::nullopt;
 +
      // This Algorithm is based on the algorithm defined in RFC 6265 5.2 https://tools.ietf.org/html/rfc6265#section-5.2/
  
      size_t separatorPosition = cookieLine.find(';');
-@@ -176,6 +183,8 @@ std::optional<Cookie> parseCookieHeader(const String& cookieLine)
+@@ -176,9 +187,13 @@ std::optional<Cookie> parseCookieHeader(const String& cookieLine)
  
      bool hasMaxAge = false;
      cookie.session = true;
 +    // A cookie that does not say is Lax, as in RFC 6265bis and libsoup.
 +    cookie.sameSite = Cookie::SameSitePolicy::Lax;
  
-     for (auto attribute : cookieLine.splitAllowingEmptyEntries(';'))
-         parseCookieAttributes(attribute, hasMaxAge, cookie);
+-    for (auto attribute : cookieLine.splitAllowingEmptyEntries(';'))
+-        parseCookieAttributes(attribute, hasMaxAge, cookie);
++    if (separatorPosition != notFound) {
++        for (auto attribute : cookieLine.substring(separatorPosition + 1).splitAllowingEmptyEntries(';'))
++            parseCookieAttributes(attribute, hasMaxAge, cookie);
++    }
+ 
+     return cookie;
+ }
+diff --git a/Source/WebCore/platform/network/curl/CookieUtil.h b/Source/WebCore/platform/network/curl/CookieUtil.h
+index 7dc22680ab..e23490c1a7 100644
+--- a/Source/WebCore/platform/network/curl/CookieUtil.h
++++ b/Source/WebCore/platform/network/curl/CookieUtil.h
+@@ -36,6 +36,8 @@ namespace CookieUtil {
+ 
+ std::optional<Cookie> parseCookieHeader(const String&);
+ 
++bool hasControlCharacter(const String&);
++
+ bool isIPAddress(const String&);
+ 
+ bool domainMatch(const String& cookieDomain, const String& host);
 diff --git a/Source/WebCore/platform/network/curl/NetworkStorageSessionCurl.cpp b/Source/WebCore/platform/network/curl/NetworkStorageSessionCurl.cpp
-index 5a78d6c775..9a9d5e3620 100644
+index 5a78d6c775..aff2d86b00 100644
 --- a/Source/WebCore/platform/network/curl/NetworkStorageSessionCurl.cpp
 +++ b/Source/WebCore/platform/network/curl/NetworkStorageSessionCurl.cpp
 @@ -52,6 +52,10 @@ static String defaultCookieJarPath()
@@ -1152,29 +1225,13 @@ index 5a78d6c775..9a9d5e3620 100644
  #else
      // FIXME: https://bugs.webkit.org/show_bug.cgi?id=192417
      return defaultFileName;
-@@ -65,14 +69,14 @@ static String alternativeServicesStorageFile(const String& alternativeServicesDi
+@@ -65,22 +69,65 @@ static String alternativeServicesStorageFile(const String& alternativeServicesDi
      return FileSystem::pathByAppendingComponent(alternativeServicesDirectory, defaultFileName);
  }
  
 -static std::pair<String, bool> cookiesForSession(const NetworkStorageSession& session, const URL& firstParty, const URL& url, bool forHTTPHeader, IncludeSecureCookies includeSecureCookies)
-+static std::pair<String, bool> cookiesForSession(const NetworkStorageSession& session, const URL& firstParty, const SameSiteInfo& sameSiteInfo, const URL& url, bool forHTTPHeader, IncludeSecureCookies includeSecureCookies)
- {
-     StringBuilder cookies;
-     bool didAccessSecureCookies = false;
-     auto searchHTTPOnly = forHTTPHeader ? std::nullopt : std::optional<bool> { false };
-     auto secure = includeSecureCookies == IncludeSecureCookies::Yes ? std::nullopt : std::optional<bool> { false };
- 
--    if (auto result = session.cookieDatabase().searchCookies(firstParty, url, searchHTTPOnly, secure, std::nullopt)) {
-+    if (auto result = session.cookieDatabase().searchCookies(firstParty, sameSiteInfo, url, searchHTTPOnly, secure, std::nullopt)) {
-         for (const auto& cookie : *result) {
-             if (!cookies.isEmpty())
-                 cookies.append("; "_s);
-@@ -114,10 +118,24 @@ CookieJarDB& NetworkStorageSession::cookieDatabase() const
-     return m_cookieDatabase;
- }
- 
--void NetworkStorageSession::setCookiesFromDOM(const URL& firstParty, const SameSiteInfo&, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier> pageID, ApplyTrackingPrevention, RequiresScriptTrackingPrivacy requiresScriptTrackingPrivacy, const String& value, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
-+// The database holds a cookie's bytes, each as the character of its number, as headers come from curl and go to it. Scripts write and read them as UTF-8.
++// The database holds a cookie's bytes, each as the character of its number, as headers come from curl and go to it. Scripts and the browser write and read
++// them as UTF-8, each name and value for itself: one that is no UTF-8 is read as Latin-1, and it alone.
 +static String bytesOfText(const String& text)
 +{
 +    if (text.containsOnlyASCII())
@@ -1188,6 +1245,61 @@ index 5a78d6c775..9a9d5e3620 100644
 +    return bytes.containsOnlyASCII() ? bytes : String::fromUTF8WithLatin1Fallback(bytes.latin1().span());
 +}
 +
++static Cookie withBytes(const Cookie& cookie)
++{
++    auto result = cookie;
++    result.name = bytesOfText(cookie.name);
++    result.value = bytesOfText(cookie.value);
++    result.path = bytesOfText(cookie.path);
++    return result;
++}
++
++static Vector<Cookie> withText(Vector<Cookie>&& cookies)
++{
++    for (auto& cookie : cookies) {
++        cookie.name = textOfBytes(cookie.name);
++        cookie.value = textOfBytes(cookie.value);
++        cookie.path = textOfBytes(cookie.path);
++    }
++    return WTF::move(cookies);
++}
++
++static void deleteCookieWithName(CookieJarDB& database, const String& url, const String& name)
++{
++    auto bytes = bytesOfText(name);
++    database.deleteCookie(url, bytes);
++    // Or it was no UTF-8, and its bytes are what is read.
++    if (bytes != name)
++        database.deleteCookie(url, name);
++}
++
++static std::pair<String, bool> cookiesForSession(const NetworkStorageSession& session, const URL& firstParty, const SameSiteInfo& sameSiteInfo, const URL& url, bool forHTTPHeader, IncludeSecureCookies includeSecureCookies)
+ {
+     StringBuilder cookies;
+     bool didAccessSecureCookies = false;
+     auto searchHTTPOnly = forHTTPHeader ? std::nullopt : std::optional<bool> { false };
+     auto secure = includeSecureCookies == IncludeSecureCookies::Yes ? std::nullopt : std::optional<bool> { false };
+ 
+-    if (auto result = session.cookieDatabase().searchCookies(firstParty, url, searchHTTPOnly, secure, std::nullopt)) {
++    if (auto result = session.cookieDatabase().searchCookies(firstParty, sameSiteInfo, url, searchHTTPOnly, secure, std::nullopt)) {
+         for (const auto& cookie : *result) {
+             if (!cookies.isEmpty())
+                 cookies.append("; "_s);
+             if (!cookie.name.isEmpty())
+-                cookies.append(cookie.name, '=');
++                cookies.append(forHTTPHeader ? cookie.name : textOfBytes(cookie.name), '=');
+             if (cookie.secure)
+                 didAccessSecureCookies = true;
+-            cookies.append(cookie.value);
++            cookies.append(forHTTPHeader ? cookie.value : textOfBytes(cookie.value));
+         }
+     }
+ 
+@@ -114,10 +161,10 @@ CookieJarDB& NetworkStorageSession::cookieDatabase() const
+     return m_cookieDatabase;
+ }
+ 
+-void NetworkStorageSession::setCookiesFromDOM(const URL& firstParty, const SameSiteInfo&, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier> pageID, ApplyTrackingPrevention, RequiresScriptTrackingPrivacy requiresScriptTrackingPrivacy, const String& value, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
 +void NetworkStorageSession::setCookiesFromDOM(const URL& firstParty, const SameSiteInfo& sameSiteInfo, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier> pageID, ApplyTrackingPrevention, RequiresScriptTrackingPrivacy requiresScriptTrackingPrivacy, const String& value, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
  {
      auto cappedLifetime = clientSideCookieCap(RegistrableDomain { firstParty }, requiresScriptTrackingPrivacy, pageID);
@@ -1196,7 +1308,7 @@ index 5a78d6c775..9a9d5e3620 100644
  }
  
  bool NetworkStorageSession::setCookieFromDOM(const URL&, const SameSiteInfo&, const URL&, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, ApplyTrackingPrevention, RequiresScriptTrackingPrivacy, const Cookie&, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
-@@ -126,9 +144,9 @@ bool NetworkStorageSession::setCookieFromDOM(const URL&, const SameSiteInfo&, co
+@@ -126,9 +173,9 @@ bool NetworkStorageSession::setCookieFromDOM(const URL&, const SameSiteInfo&, co
      return false;
  }
  
@@ -1208,7 +1320,7 @@ index 5a78d6c775..9a9d5e3620 100644
  }
  
  void NetworkStorageSession::setCookieAcceptPolicy(CookieAcceptPolicy policy) const
-@@ -153,9 +171,10 @@ HTTPCookieAcceptPolicy NetworkStorageSession::cookieAcceptPolicy() const
+@@ -153,9 +200,9 @@ HTTPCookieAcceptPolicy NetworkStorageSession::cookieAcceptPolicy() const
      return HTTPCookieAcceptPolicy::OnlyFromMainDocumentDomain;
  }
  
@@ -1216,12 +1328,56 @@ index 5a78d6c775..9a9d5e3620 100644
 +std::pair<String, bool> NetworkStorageSession::cookiesForDOM(const URL& firstParty, const SameSiteInfo& sameSiteInfo, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, IncludeSecureCookies includeSecureCookies, ApplyTrackingPrevention, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
  {
 -    return cookiesForSession(*this, firstParty, url, false, includeSecureCookies);
-+    auto [cookies, didAccessSecureCookies] = cookiesForSession(*this, firstParty, sameSiteInfo, url, false, includeSecureCookies);
-+    return { textOfBytes(cookies), didAccessSecureCookies };
++    return cookiesForSession(*this, firstParty, sameSiteInfo, url, false, includeSecureCookies);
  }
  
  std::optional<Vector<Cookie>> NetworkStorageSession::cookiesForDOMAsVector(const URL&, const SameSiteInfo&, const URL&, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, IncludeSecureCookies, ApplyTrackingPrevention, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker, CookieStoreGetOptions&&) const
-@@ -236,7 +255,7 @@ void NetworkStorageSession::hasCookies(const RegistrableDomain&, CompletionHandl
+@@ -167,29 +214,29 @@ std::optional<Vector<Cookie>> NetworkStorageSession::cookiesForDOMAsVector(const
+ void NetworkStorageSession::setCookies(const Vector<Cookie>& cookies, const URL&, const URL& /* mainDocumentURL */)
+ {
+     for (const auto& cookie : cookies)
+-        cookieDatabase().setCookie(cookie);
++        setCookie(cookie);
+ }
+ 
+ void NetworkStorageSession::setCookie(const Cookie& cookie)
+ {
+-    cookieDatabase().setCookie(cookie);
++    cookieDatabase().setCookie(withBytes(cookie));
+ }
+ 
+-void NetworkStorageSession::setCookie(const Cookie& cookie, const URL&, const URL&)
++void NetworkStorageSession::setCookie(const Cookie& cookie, const URL& url, const URL& mainDocumentURL)
+ {
+-    setCookie(cookie);
++    cookieDatabase().setCookie(mainDocumentURL, url, withBytes(cookie));
+ }
+ 
+ void NetworkStorageSession::deleteCookie(const Cookie& cookie, CompletionHandler<void()>&& completionHandler)
+ {
+     String url = makeString(cookie.secure ? "https"_s : "http"_s, "://"_s, cookie.domain, cookie.path);
+-    cookieDatabase().deleteCookie(url, cookie.name);
++    deleteCookieWithName(cookieDatabase(), url, cookie.name);
+     completionHandler();
+ }
+ 
+ void NetworkStorageSession::deleteCookie(const URL&, const URL& url, const String& name, CompletionHandler<void()>&& completionHandler) const
+ {
+-    cookieDatabase().deleteCookie(url.string(), name);
++    deleteCookieWithName(cookieDatabase(), url.string(), name);
+     completionHandler();
+ }
+ 
+@@ -214,7 +261,7 @@ void NetworkStorageSession::deleteCookiesForHostnames(std::span<const String> co
+ 
+ Vector<Cookie> NetworkStorageSession::getAllCookies()
+ {
+-    return cookieDatabase().getAllCookies();
++    return withText(cookieDatabase().getAllCookies());
+ }
+ 
+ void NetworkStorageSession::getHostnamesWithCookies(HashSet<String>& hostnames)
+@@ -236,17 +283,17 @@ void NetworkStorageSession::hasCookies(const RegistrableDomain&, CompletionHandl
  
  bool NetworkStorageSession::getRawCookies(const URL& firstParty, const SameSiteInfo&, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, ApplyTrackingPrevention, ShouldRelaxThirdPartyCookieBlocking, Vector<Cookie>& rawCookies) const
  {
@@ -1230,7 +1386,8 @@ index 5a78d6c775..9a9d5e3620 100644
      if (!cookies)
          return false;
  
-@@ -244,9 +263,9 @@ bool NetworkStorageSession::getRawCookies(const URL& firstParty, const SameSiteI
+-    rawCookies = WTF::move(*cookies);
++    rawCookies = withText(WTF::move(*cookies));
      return true;
  }
  

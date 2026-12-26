@@ -1,6 +1,6 @@
-From a4d9c35a21a7b6a32f5812959d5e529a4fa98258 Mon Sep 17 00:00:00 2001
+From 70a94692016e4dfeb6327ba43726466be4b0b0d2 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 12:31:29 +0100
+Date: Sat, 26 Dec 2026 13:47:32 +0100
 Subject: [PATCH 12/12] thylacine: B-5 pagepaint, a program that paints a page
  without a display
 
@@ -15,9 +15,9 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  Tools/PagePaint/CMakeLists.txt |  17 ++
- Tools/PagePaint/pagepaint.cpp  | 308 +++++++++++++++++++++++++++++++++
+ Tools/PagePaint/pagepaint.cpp  | 335 +++++++++++++++++++++++++++++++++
  Tools/PlatformThylacine.cmake  |   3 +
- 3 files changed, 328 insertions(+)
+ 3 files changed, 355 insertions(+)
  create mode 100644 Tools/PagePaint/CMakeLists.txt
  create mode 100644 Tools/PagePaint/pagepaint.cpp
  create mode 100644 Tools/PlatformThylacine.cmake
@@ -47,10 +47,10 @@ index 0000000000..1780867b70
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000000..9a001ef54d
+index 0000000000..e8b14c0535
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,335 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -105,6 +105,7 @@ index 0000000000..9a001ef54d
 +#include <cstdlib>
 +#include <cstring>
 +#include <png.h>
++#include <memory>
 +#include <set>
 +#include <string>
 +#include <thread>
@@ -126,7 +127,9 @@ index 0000000000..9a001ef54d
 +    const char* find { nullptr };
 +    WKViewRef view { nullptr };
 +    unsigned displayRequests { 0 };
++    unsigned document { 0 };
 +    bool goesOn { false };
++    bool isDone { false };
 +    int result { 1 };
 +};
 +
@@ -212,28 +215,45 @@ index 0000000000..9a001ef54d
 +    });
 +}
 +
++// The document that is asked, by its number: another one may take its place while the answer is on its way.
++struct Question {
++    Job& job;
++    unsigned document;
++};
++
 +// Paints the page once it is done. One that goes on after it was loaded ends its title with "..." for as long as it does. The page itself is
 +// asked: the title that WKPageCopyTitle knows comes in a message of its own, which may be later than the one that the page was loaded.
 +void paintWhenDone(void* info)
 +{
++    std::unique_ptr<Question> question(static_cast<Question*>(info));
++    if (question->document != question->job.document)
++        return;
 +    auto script = adoptWK(WKStringCreateWithUTF8CString("document.title"));
-+    WKPageEvaluateJavaScriptInMainFrame(WKViewGetPage(static_cast<Job*>(info)->view), script.get(), info, [](WKTypeRef result, WKErrorRef, void* info) {
-+        auto title = result && WKGetTypeID(result) == WKStringGetTypeID() ? toText(static_cast<WKStringRef>(result)) : std::string();
-+        if (title.ends_with("...")) {
-+            if (!std::exchange(static_cast<Job*>(info)->goesOn, true)) {
++    auto page = WKViewGetPage(question->job.view);
++    WKPageEvaluateJavaScriptInMainFrame(page, script.get(), question.release(), [](WKTypeRef result, WKErrorRef, void* info) {
++        std::unique_ptr<Question> question(static_cast<Question*>(info));
++        auto& job = question->job;
++        // The next document has begun, and its title may not be there yet: it is asked once it was loaded.
++        if (question->document != job.document)
++            return;
++        bool isAnswered = result && WKGetTypeID(result) == WKStringGetTypeID();
++        auto title = isAnswered ? toText(static_cast<WKStringRef>(result)) : std::string();
++        if (!isAnswered || title.ends_with("...")) {
++            if (!std::exchange(job.goesOn, true)) {
 +                printf("pagepaint: loaded, and it goes on\n");
 +                fflush(stdout);
 +            }
-+            std::thread([info] {
++            std::thread([info = question.release()] {
 +                std::this_thread::sleep_for(std::chrono::milliseconds(50));
 +                WKRunLoopCallOnMainThread(paintWhenDone, info);
 +            }).detach();
 +            return;
 +        }
++        if (std::exchange(job.isDone, true))
++            return;
 +        printf("pagepaint: loaded, its title is \"%s\"\n", title.c_str());
-+        auto& job = *static_cast<Job*>(info);
 +        if (!job.find)
-+            return repaint(WKViewGetPage(job.view), info);
++            return repaint(WKViewGetPage(job.view), &job);
 +        auto text = adoptWK(WKStringCreateWithUTF8CString(job.find));
 +        WKPageFindString(WKViewGetPage(job.view), text.get(), kWKFindOptionsCaseInsensitive | kWKFindOptionsWrapAround | kWKFindOptionsShowOverlay | kWKFindOptionsShowHighlight, 1000);
 +    });
@@ -255,9 +275,15 @@ index 0000000000..9a001ef54d
 +    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
 +}
 +
++void committed(WKPageRef, WKNavigationRef, WKTypeRef, const void* info)
++{
++    ++static_cast<Job*>(const_cast<void*>(info))->document;
++}
++
 +void finished(WKPageRef, WKNavigationRef, WKTypeRef, const void* info)
 +{
-+    paintWhenDone(const_cast<void*>(info));
++    auto& job = *static_cast<Job*>(const_cast<void*>(info));
++    paintWhenDone(new Question { job, job.document });
 +}
 +
 +void webProcessEnded(WKPageRef, WKProcessTerminationReason reason, const void* info)
@@ -340,6 +366,7 @@ index 0000000000..9a001ef54d
 +    navigationClient.decidePolicyForNavigationAction = decide;
 +    navigationClient.didFailProvisionalNavigation = failed;
 +    navigationClient.didFailNavigation = failed;
++    navigationClient.didCommitNavigation = committed;
 +    navigationClient.didFinishNavigation = finished;
 +    navigationClient.webProcessDidTerminate = webProcessEnded;
 +    WKPageSetPageNavigationClient(WKViewGetPage(view.get()), &navigationClient.base);

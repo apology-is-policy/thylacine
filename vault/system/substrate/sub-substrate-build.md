@@ -469,7 +469,15 @@ theirs beside them later, and a sum taken at every question made each library th
 before them another one at the next build. `tools/test-build-inputs.py` changes each
 of these alone, and lists every variable of the environment that a recipe reads with the
 record that holds it: a new one is red until somebody says which. `tools/test-libcxx-copy.py`
-takes `copy_file`'s loop out of the LLVM series and drives it with short, broken-off and failing calls.
+takes `copy_file`'s loop out of the LLVM series and drives it with short, broken-off and failing calls and
+a failing close.
+
+What the tools read from the environment by themselves stands in no recipe, so it could stand in no record:
+`CFLAGS`, `CPATH`, `CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`, `MAKEFLAGS`, `RUSTFLAGS` (which would replace the linker
+script and the hardening), `GOFLAGS`, `POUCH_SYSROOT` and their kin. `shed_environment` is the first thing that
+`tools/build.sh` does: it unsets them and names in one line what was set. Its own knobs have names of their own and stay, and so do
+a compiler launcher and a number of jobs, which change no program. The part `shed` of the same test sets every such name, and
+derives two lists from the script itself: what it reads as `${NAME:-...}` has to stay, what its recipes hand to a tool has to go.
 
 `stratum_host_tools_stale` mirrors it for the host-native Stratum tools. Its
 predecessor rebuilt only when a *binary was missing*, so a Stratum source

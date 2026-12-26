@@ -67,6 +67,31 @@
 
 set -euo pipefail
 
+# What the caller's shell keeps for other builds would be in this one and in no record of it: configure, cmake, make,
+# cargo, go and clang each read some of these by themselves, and RUSTFLAGS takes the place of usr/.cargo/config.toml,
+# linker script and hardening included. What this script is to be told has a name of its own (LLVM_PREFIX, POUCH_CC,
+# WEBKIT_CMAKE_ARGS and the rest). A compiler launcher and a number of jobs change no program and stay.
+shed_environment() {
+    local v gone=""
+    for v in $(compgen -e); do
+        case "$v" in
+            TQ_EXTRA_CFLAGS|CMAKE_BUILD_PARALLEL_LEVEL|CMAKE_*_COMPILER_LAUNCHER|CARGO_BUILD_JOBS|CARGO_BUILD_RUSTC_WRAPPER) continue ;;
+            CC|CXX|CPP|LD|AR|AS|NM|RANLIB|STRIP|OBJCOPY|OBJDUMP|READELF|OBJC|OBJCXX|CROSS_COMPILE) ;;
+            CC_*|CXX_*|AR_*|*_FOR_BUILD|HOST_CC|HOST_CXX|TARGET_CC|TARGET_CXX) ;;
+            *FLAGS|CFLAGS_*|CXXFLAGS_*|LIBS|LDLIBS|LIBCC|MAKEOVERRIDES|DESTDIR|CONFIG_SITE) ;;
+            CPATH|*_INCLUDE_PATH|LIBRARY_PATH|COMPILER_PATH|GCC_EXEC_PREFIX|CCC_*|POUCH_SYSROOT) ;;
+            CMAKE_*|PKG_CONFIG|PKG_CONFIG_*) ;;
+            RUSTC|CARGO_BUILD_*|CARGO_TARGET_*|CARGO_PROFILE_*) ;;
+            GOROOT|GOOS|GOARCH|GOARM64|GOEXPERIMENT|GOWORK|GO111MODULE|CGO_*) ;;
+            *) continue ;;
+        esac
+        [[ -z "${!v}" ]] || gone+=" $v"
+        unset "$v"
+    done
+    [[ -z "$gone" ]] || echo "==> set in the environment and not used, this build takes no tools, flags or search paths from there:$gone" >&2
+}
+shed_environment
+
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$REPO_ROOT/build"
 KERNEL_BUILD="$BUILD_DIR/kernel"

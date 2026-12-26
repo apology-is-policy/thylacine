@@ -14,9 +14,10 @@ functions run over a small copy of what they read, with stand-ins for clang, cma
                        alone is no part of it, and when the runtime's sources beside it are not the series';
   jsc and the engine   are built over a fresh sysroot, configured afresh, in a directory where nothing was built with another
                        compiler or other libraries, and recorded only when the tree stood still;
-  the environment      changes nothing that no record names.
+  the environment      changes nothing that no record names, and what the caller's shell keeps for other builds, tools, flags and
+                       search paths, is gone before the script does anything, with a line that says so.
 
-usage: test-build-inputs.py [PART...]        (stale stamps compiler environment jsc pagepaint; default all)
+usage: test-build-inputs.py [PART...]        (stale stamps compiler environment shed jsc pagepaint; default all)
 """
 import hashlib, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -431,6 +432,54 @@ def environment(d):
             ("and no known one is gone", not set(ASKED) - set(read), sorted(set(ASKED) - set(read)))]
 
 
+# Names by which the tools of a build are told something by themselves, as their own manuals have them.
+THEIRS = """CC CXX CPP LD AR AS NM RANLIB STRIP OBJCOPY OBJDUMP READELF OBJC OBJCXX CROSS_COMPILE CC_FOR_BUILD CFLAGS_FOR_BUILD CC_aarch64_unknown_none
+    CXX_aarch64_unknown_none AR_aarch64_unknown_none HOST_CC HOST_CXX TARGET_CC TARGET_CXX HOST_CFLAGS TARGET_CFLAGS CFLAGS CXXFLAGS CPPFLAGS LDFLAGS ASFLAGS
+    ASMFLAGS ARFLAGS OBJCFLAGS CFLAGS_aarch64_unknown_none CXXFLAGS_aarch64_unknown_none LIBS LDLIBS LIBCC DESTDIR CONFIG_SITE MAKEFLAGS MFLAGS GNUMAKEFLAGS
+    MAKEOVERRIDES CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH OBJCPLUS_INCLUDE_PATH LIBRARY_PATH COMPILER_PATH GCC_EXEC_PREFIX CCC_OVERRIDE_OPTIONS
+    CCC_ADD_ARGS CMAKE_PREFIX_PATH CMAKE_INCLUDE_PATH CMAKE_LIBRARY_PATH CMAKE_PROGRAM_PATH CMAKE_TOOLCHAIN_FILE CMAKE_GENERATOR CMAKE_BUILD_TYPE CMAKE_INSTALL_PREFIX
+    CMAKE_INSTALL_MODE CMAKE_C_FLAGS CMAKE_EXPORT_COMPILE_COMMANDS PKG_CONFIG PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR RUSTFLAGS RUSTDOCFLAGS RUSTC
+    CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_BUILD_TARGET CARGO_BUILD_TARGET_DIR CARGO_TARGET_DIR CARGO_TARGET_AARCH64_UNKNOWN_NONE_RUSTFLAGS
+    CARGO_TARGET_AARCH64_UNKNOWN_NONE_LINKER CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_PANIC GOROOT GOFLAGS GOOS GOARCH GOARM64 GOEXPERIMENT GOWORK
+    GO111MODULE CGO_ENABLED CGO_CFLAGS CGO_LDFLAGS POUCH_SYSROOT""".split()
+# What changes no program: how many run at once, what keeps their answers, where caches and homes lie.
+STAYS = """CMAKE_BUILD_PARALLEL_LEVEL CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER CARGO_BUILD_JOBS CARGO_BUILD_RUSTC_WRAPPER RUSTC_WRAPPER CARGO_HOME CARGO_NET_OFFLINE
+    RUSTUP_HOME RUSTUP_TOOLCHAIN GOCACHE GOPATH GOPROXY GOMAXPROCS CCACHE_DIR HOME PATH TMPDIR LC_ALL SSL_CERT_FILE GIT_SSL_CAINFO""".split()
+
+
+def shed(d):
+    """What the caller's shell keeps for other builds is gone before the script does anything."""
+    code = re.sub(r"(?m)^\s*#.*\n", "", BUILD)
+    first, rest = code.split("\nshed_environment\n", 1)
+    out = [("nothing runs before the environment is shed", re.fullmatch(r"\s*set -euo pipefail\s*shed_environment\(\) \{\n.*?\n\}", first, re.S) is not None and "shed_environment" not in rest, first[:200])]
+    # Its own knobs are read somewhere as ${NAME:-...}; what a recipe hands to a tool stands in front of the tool.
+    knobs = set(re.findall(r"\$\{([A-Z][A-Z0-9_]+):?[-+=?]", code))
+    handed = set()
+    for line in re.sub(r"(?m)^\s*(?:echo|ledger) .*$", "", code).replace("\\\n", " ").split("\n"):
+        for m in re.finditer(r"""((?:\b[A-Z][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|\$\([^)]*\)|[^\s"'])*\s+)+)"?[^\s"]*(?:configure|Configure|make|cargo|\bgo|go_bin)"?(?=\s)""", line):
+            handed |= set(re.findall(r"(?:^|\s)([A-Z][A-Z0-9_]*)=", m[1]))
+    handed -= set(STAYS) | knobs | {"GOENV", "GOTELEMETRY"}
+
+    def go(**env):
+        r = subprocess.run(["/bin/bash", "-c", first + '\nshed_environment\necho "rc $?"\n/usr/bin/env\n'], cwd="/", capture_output=True, text=True, env={"PATH": os.environ["PATH"], **env})
+        return r, dict(l.split("=", 1) for l in r.stdout.split("\n") if "=" in l)
+
+    said = lambda r: set(r.stderr.partition("from there:")[2].split())
+    r, left = go(**{n: "theirs" for n in THEIRS})
+    out.append((f"{len(THEIRS)} names of tools, flags and search paths are not in it afterwards", r.returncode == 0 and "rc 0" in r.stdout and not set(left) & set(THEIRS), sorted(set(left) & set(THEIRS))))
+    out.append(("and one line names each of them", said(r) == set(THEIRS) and r.stderr.count("\n") == 1, r))
+    r, left = go(**{n: "theirs" for n in sorted(handed)})
+    out.append((f"nor is what a recipe hands to its tools ({len(handed)} names)", len(handed) >= 8 and not set(left) & handed, (sorted(handed), sorted(set(left) & handed))))
+    ours = {n: "ours" for n in sorted(knobs | set(STAYS)) if n not in ("PATH", "POUCH_SYSROOT")}
+    r, left = go(**ours)
+    out.append((f"what this script asks for by name stays, and what changes no program ({len(ours)} names)", len(knobs) >= 50 and {**left, **ours} == left and not r.stderr, sorted(set(ours) - set(left))))
+    r, left = go(CFLAGS="", LDFLAGS="-L/a -L/b\n*")
+    out.append(("an empty one goes without a word", said(r) == {"LDFLAGS"} and not {"CFLAGS", "LDFLAGS"} & set(left), r))
+    r, left = go()
+    out.append(("and a clean environment is told nothing", r.returncode == 0 and not r.stderr and "rc 0" in r.stdout, r))
+    return out
+
+
 def told(saw):
     """What a case saw, without the script that was run."""
     if isinstance(saw, subprocess.CompletedProcess):
@@ -441,7 +490,7 @@ def told(saw):
 def main():
     red = 0
     parts = {"jsc": (engine, "jsc", "build_jsc", "jsc"), "pagepaint": (engine, "pagepaint", "build_webkit", "webkit"), "stale": (stale,), "stamps": (stamps,),
-             "compiler": (compiler,), "environment": (environment,)}
+             "compiler": (compiler,), "environment": (environment,), "shed": (shed,)}
     if set(sys.argv[1:]) - set(parts):
         sys.exit(__doc__.split("\n\n")[-1])
     with tempfile.TemporaryDirectory() as d, ThreadPoolExecutor(4) as pool:

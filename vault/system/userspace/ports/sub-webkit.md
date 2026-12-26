@@ -623,7 +623,10 @@ under `thylacine/`.
   request of another site: `Lax` cookies go only with a safe walk of the top frame, `Strict` ones never. Setting one obeys the same
   line, and only `https` makes a secure cookie, writes over one or stands another of its name beside it (`hasSecureCookie`: the same
   host, one above it or below it, the same path or one below). `NetworkDataTaskCurl` judges each redirect again: a request that its
-  own site moves to another is a request of another site. One site keeps at most `maximumCookiesPerSite` cookies
+  own site moves to another is a request of another site. A request without credentials (`ResourceRequest::allowCookies`: `fetch` with
+  `omit`, or to another site with `same-origin`) carries no cookie and its answer sets none (`appendCookieHeader`, `handleCookieHeaders`, a
+  WebSocket's handshake as well): upstream's curl half never asks, so such a request went out as the user's own, and an answer with
+  `Access-Control-Allow-Origin: *` was the other page's to read. One site keeps at most `maximumCookiesPerSite` cookies
   (`deleteSurplusCookies`: ended ones go first, then unprotected ones, the oldest first) and gets all of them, and a cookie that a
   past date ends is deleted. Upstream has no bound for what is kept, stops reading after eighty with the oldest first, so that a
   site's newest cookies are the ones it never sees again, and compares that date with the time since boot.
@@ -631,10 +634,13 @@ under `thylacine/`.
   address: upstream looked whether the host begins with the domain, so `other.te` wrote over and deleted the cookies of `other.test`.
   `parseCookieHeader` refuses control characters, because curl sends a header as it gets it and a line break in a cookie wrote header lines into
   every request the cookie went with. A cookie without a name is judged by the name that a server reads out of it (`nameAsRead`), and `__Host-` and
-  `__Secure-` count in any case. The jar holds bytes; scripts read and write them as UTF-8 (`bytesOfText`, `textOfBytes`).
+  `__Secure-` count in any case. The jar holds bytes; scripts read and write them as UTF-8, each name and each value for itself, so that one
+  cookie that is none garbles no other (`bytesOfText`, `textOfBytes`). A host that is a public suffix itself keeps cookies for itself alone.
+  A cookie that a page's process hands over ready made is judged like one from a script (`CookieJarDB::setCookie`).
 - *Hosts that want https alone* (RFC 6797), which upstream's curl half did not remember either: `HSTSPolicies` of the network session
   keeps them in `cache/HSTS/hsts.txt` (at most 4096, and 64 of one site: `makeRoom` takes from the site itself first, so that no site
-  can push the others out), `NetworkDataTaskCurl::upgradeToHTTPS` sends a page's own request there at
+  can push the others out; inside a site, `makeRoomInSite` gives each name of the next level half of what its parent has and takes from the
+  newcomer's own side, never a promise that stands above it, so that a user's page on a shared site cannot push out the site's own), `NetworkDataTaskCurl::upgradeToHTTPS` sends a page's own request there at
   once, as if its server had redirected it, and `noteTransportSecurity` learns from https answers alone whose certificate was
   checked, and only from the page's own host. Requests of a page for its parts are not upgraded (libsoup's port draws the same line):
   the upgrades of many hosts would tell a site who was there before. Every answer moves the end of a promise in memory; the file is
@@ -658,7 +664,9 @@ under `thylacine/`.
   ordinary painting.
 - *A host without hyphae.* The port also builds for the Linux host that builds it: `CMAKE_SYSTEM_NAME` picks
   WebKit's unix sockets there and leaves the native calls out. So a page can be painted and judged
-  before there is a device.
+  before there is a device. `usr/ports/webkit/tests/linux/` holds what is asked there and not on the device: `keeptest.sh` with a test server
+  of several names (which cookie goes where, what a second browser gets), and `storetest.cpp`, linked as `pagepaint` is, which asks
+  `CookieJarDB`, `NetworkStorageSession` and `HSTSPolicies` directly.
 
 **The engine's gate.** `tools/interactive/ls-webkit.exp`, as the logged-in user: it paints `usr/ports/webkit/tests/page.html`,
 takes the PNG over the console, and `tools/interactive/page-look.py` looks for known colours at known
