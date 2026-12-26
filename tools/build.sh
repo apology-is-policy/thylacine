@@ -679,6 +679,13 @@ test_mode_packages() {
         <<<"$tree" | sort -u | tr '\n' ' '
 }
 
+# A bake that was cut leaves files that look like a pool. A ramfs made beside them would not know of the system's disk.
+whole_bake() {
+    [[ -e "$BUILD_DIR/fixtures/system-disk.version.new" ]] || return 0
+    echo "==> the last bake of the disks in $BUILD_DIR/fixtures did not come to its end: tools/build.sh kernel makes them anew" >&2
+    return 1
+}
+
 build_ramfs() {
     local ramfs_src="$BUILD_DIR/ramfs-src"
     local ramfs_out="$BUILD_DIR/ramfs.cpio"
@@ -1059,6 +1066,12 @@ DOSBOXCONF
     if [[ -f "$keyfile_src" ]]; then
         cp "$keyfile_src" "$ramfs_bin/system.key"
         chmod 0400 "$ramfs_bin/system.key"
+    fi
+    whole_bake || exit 1
+    # The key of the system's own disk, and what joey expects to find on it (docs/SYSTEM-DISK-DESIGN.md 4).
+    if [[ -f "$BUILD_DIR/fixtures/system-disk.version" ]]; then
+        cp "$BUILD_DIR/fixtures/system-disk.key" "$BUILD_DIR/fixtures/system-disk.version" "$ramfs_bin/"
+        chmod 0400 "$ramfs_bin/system-disk.key" && chmod 0444 "$ramfs_bin/system-disk.version"
     fi
 
     # The root holds bin/ and lib/ only; the six mount points are the kernel's.
@@ -3961,6 +3974,22 @@ pool_data_stage() {
 }
 POOL_DATA_CHUNKS="quake duke3d tombraider webkit vivarium"
 
+# disk_of <path in the guest's tree>: which of the two disks a bake writes it to: the system's, which nobody
+# writes to again, or the pool, which is the person's (docs/SYSTEM-DISK-DESIGN.md 2). Both have the directories
+# that are above something of each. A path that is not known here ends the build: a system file that lands in the
+# pool stays there when the system is brought up to date, and hides the newer one.
+disk_of() {
+    case "$1/" in
+        /lib/|/etc/|/thylacine-version/)                        echo "system pool" ;;  # the pool's says what made it
+        /lib/aurora/*)                                          echo pool ;;           # aurora writes its config
+        /lib/pouch-links/*)                                     echo pool ;;           # a boot probe sets a link's times
+        /goroot/*|/lib/*|/manual/*|/deck/*|/etc/ssl/*)          echo system ;;
+        /tmp/|/var/*|/etc/fonts/*|/usr/*|/clade/*|/storm/*|/go-cache/*|/go4c/*|/chase-w2/) echo pool ;;
+        /quake/*|/duke3d/*|/tombraider/*|/webkit/*|/vivarium/*|/test.png/|/test-large.png/|/test.jpg/) echo pool ;;
+        *) echo "==> tools/build.sh: no disk is named for $1 (disk_of)" >&2; return 1 ;;
+    esac
+}
+
 build_stratum_pool_fixture() {
     # Phase 6 (Pouch) sub-chunk 16b-beta. Generates the boot system pool
     # fixture that QEMU mounts as a second virtio-blk-device at boot. The
@@ -3984,8 +4013,8 @@ build_stratum_pool_fixture() {
     local host_build="$BUILD_DIR/host-stratum"
     local mkfs_bin="$host_build/src/cmd/stratum-mkfs/stratum-mkfs"
     local fixtures="$BUILD_DIR/fixtures"
-    local pool_img="$fixtures/pool.img"
-    local keyfile="$fixtures/system.key"
+    local pool_img="$fixtures/pool.img" system_img="$fixtures/system.img"
+    local keyfile="$fixtures/system.key" system_key="$fixtures/system-disk.key"
 
     # 16c: also need stratumd + stratum-fs for the populate step at the
     # bottom. Rebuild all three host tools if any is missing OR if a Stratum
@@ -3993,18 +4022,28 @@ build_stratum_pool_fixture() {
     local host_stratumd="$host_build/src/cmd/stratumd/stratumd"
     local host_stratum_fs="$host_build/src/cmd/stratum-fs/stratum-fs"
 
-    # PRESERVE mode: if THYLACINE_MKFS_PRESERVE=1 AND both files
+    # PRESERVE mode: if THYLACINE_MKFS_PRESERVE=1 AND the five files
     # already exist, skip regeneration entirely. The bytes from the
     # prior build are reused verbatim. This is the only way to get
     # FULL byte-identical pool content across builds (--seed alone
     # pins UUIDs but not the libsodium-randomized keyfile + per-run
     # nonces). Use case: after a build that triggers a content-
-    # sensitive bug, save pool.img + system.key and re-run with
+    # sensitive bug, save the two images, the two keys and the version text, and re-run with
     # PRESERVE=1 to get byte-perfect reproduction. It runs no host
     # tool, so it is decided before they are checked and needs no
-    # Stratum source.
-    if [[ "${THYLACINE_MKFS_PRESERVE:-0}" == "1" ]] \
-        && [[ -f "$pool_img" ]] && [[ -f "$keyfile" ]]; then
+    # Stratum source. With only some of them there, one was asked to be
+    # kept that a bake would delete: that is refused.
+    local kept=0 kept_file
+    for kept_file in "$pool_img" "$keyfile" "$system_img" "$system_key" "$fixtures/system-disk.version"; do
+        [[ ! -f "$kept_file" ]] || kept=$((kept + 1))
+    done
+    if [[ "${THYLACINE_MKFS_PRESERVE:-0}" == "1" && "$kept" != 0 && "$kept" != 5 ]]; then
+        echo "==> stratum pool fixture: THYLACINE_MKFS_PRESERVE=1, and $fixtures has $kept of the 5 files of one bake" >&2
+        echo "    (pool.img, system.key, system.img, system-disk.key, system-disk.version). Nothing was touched: a bake" >&2
+        echo "    makes all five anew, so move away what you want to keep, or go without THYLACINE_MKFS_PRESERVE." >&2
+        return 1
+    fi
+    if [[ "${THYLACINE_MKFS_PRESERVE:-0}" == "1" && "$kept" == 5 ]]; then
         echo "==> stratum pool fixture: PRESERVED (THYLACINE_MKFS_PRESERVE=1; $(wc -c < "$pool_img" | tr -d ' ') bytes pool.img, $(wc -c < "$keyfile" | tr -d ' ') bytes system.key from prior build)"
         ledger "pool.img + system.key: PRESERVED (THYLACINE_MKFS_PRESERVE=1; the existing key is kept -- rebuild the ramfs to re-bake it)"
         return 0
@@ -4036,7 +4075,9 @@ build_stratum_pool_fixture() {
     # Reproducible regenerate: blow away existing files so stratum-mkfs
     # doesn't reuse the previous keyfile (which would otherwise mismatch
     # if the pool size or schema changed across builds).
-    rm -f "$pool_img" "$keyfile"
+    rm -f "$pool_img" "$keyfile" "$system_img" "$system_key" "$fixtures/system-disk.version"
+    # There from here to the bake's last act: with it, nothing here is whole (whole_bake).
+    : > "$fixtures/system-disk.version.new"
 
     # A-3: PRINCIPAL_SYSTEM == GID_SYSTEM == 4294967294 == (u32)-2. The root
     # inode (mkfs --root-uid/-gid) AND every baked file (stratumd
@@ -4165,23 +4206,24 @@ build_stratum_pool_fixture() {
             fi
         done
     fi
+    # The system's disk is written once, here, and holds the staged trees at the same four times their size.
+    local system_kb=0
+    for stage in "$REPO_ROOT/docs/manual" "$REPO_ROOT/usr/lantern/deck" "$BUILD_DIR/shcompat" "$BUILD_DIR/pouch/lib-tests/stage/lib"; do
+        [[ ! -d "$stage" ]] || system_kb=$(( system_kb + $(du -sk "$stage" | cut -f1) ))
+    done
+    [[ "$bake_goroot" != 1 ]] || system_kb=$(( system_kb + $(du -sk "$BUILD_DIR/go/goroot" | cut -f1) ))
+    local system_size="$(( 64 + system_kb * 4 / 1024 ))M"
     disk_floor_check "the pool generate ($pool_img, size=$pool_size)"
     echo "==> generating stratum pool fixture ($pool_img, system.key, size=$pool_size)"
-    "$mkfs_bin" "$pool_img" --size "$pool_size" --keyfile "$keyfile" \
-            --seed "$mkfs_seed" --cipher "$mkfs_cipher" \
-            --root-uid "$bake_owner" --root-gid "$bake_owner" \
-            >/dev/null 2>&1 || {
-        echo "==> stratum-mkfs failed; rerunning with stderr visible" >&2
-        "$mkfs_bin" "$pool_img" --size "$pool_size" --keyfile "$keyfile" \
-            --seed "$mkfs_seed" --cipher "$mkfs_cipher" \
-            --root-uid "$bake_owner" --root-gid "$bake_owner"
-        exit 2
+    # Two pools with a key each: the system's is the same for everybody, the other one is to become its owner's.
+    make_pool() {
+        "$mkfs_bin" "$1" --size "$2" --keyfile "$3" --seed "$mkfs_seed" --cipher "$mkfs_cipher" \
+            --root-uid "$bake_owner" --root-gid "$bake_owner" > "$fixtures/mkfs.log" 2>&1 && [[ -f "$1" && -f "$3" ]] \
+            || { echo "==> stratum-mkfs made no ${1##*/} with its key:" >&2; cat "$fixtures/mkfs.log" >&2; return 1; }
     }
-
-    if [[ ! -f "$pool_img" || ! -f "$keyfile" ]]; then
-        echo "==> stratum pool fixture: mkfs did not produce both pool.img and system.key" >&2
-        exit 1
-    fi
+    make_pool "$pool_img" "$pool_size" "$keyfile" || exit 2
+    make_pool "$system_img" "$system_size" "$system_key" || exit 2
+    echo "==> stratum pool fixture: $(wc -c < "$system_img" | tr -d ' ') bytes ($system_img, size=$system_size)"
     echo "==> stratum pool fixture: $(wc -c < "$pool_img" | tr -d ' ') bytes ($pool_img), $(wc -c < "$keyfile" | tr -d ' ') bytes ($keyfile)"
     ledger "pool.img + system.key: REGENERATED (fresh random key, seed=$mkfs_seed, cipher=$mkfs_cipher) -- the ramfs MUST be re-baked so /bin/system.key matches"
 
@@ -4223,13 +4265,13 @@ populate_stratum_pool() {
     local stratumd_bin="$host_build/src/cmd/stratumd/stratumd"
     local stratum_fs_bin="$host_build/src/cmd/stratum-fs/stratum-fs"
     local fixtures="$BUILD_DIR/fixtures"
-    local pool_img="$fixtures/pool.img"
-    local keyfile="$fixtures/system.key"
+    local pool_img="$fixtures/pool.img" system_img="$fixtures/system.img"
+    local keyfile="$fixtures/system.key" system_key="$fixtures/system-disk.key"
     # Unique-per-build socket path. The basename includes $$ so two
     # concurrent build runs (unlikely but possible on a CI matrix)
     # don't collide. Path stays under build/fixtures so cleanup is
     # bounded.
-    local sock_path="$fixtures/mkfs-populate.$$.sock"
+    local sock_path="$fixtures/mkfs-populate.$$.sock" system_sock="$fixtures/mkfs-populate-system.$$.sock"
     local stratumd_log="$fixtures/mkfs-populate.stratumd.log"
 
     if [[ ! -x "$stratumd_bin" || ! -x "$stratum_fs_bin" ]]; then
@@ -4240,7 +4282,7 @@ populate_stratum_pool() {
     fi
 
     # Defensive: rm a stale socket from a prior interrupted run.
-    rm -f "$sock_path"
+    rm -f "$sock_path" "$system_sock"
 
     # A-5c-b: build the host corvus-mint tool BEFORE starting stratumd (its build
     # is independent + can be slow on a cold cargo cache; don't hold the pool open
@@ -4300,6 +4342,9 @@ populate_stratum_pool() {
         --bake-owner-gid "$bake_owner" \
         > "$stratumd_log" 2>&1 &
     local stratumd_pid=$!
+    "$stratumd_bin" "$system_img" --listen "$system_sock" --keyfile "$system_key" --root-dataset 1 --backlog 4 \
+        --bake-owner-uid "$bake_owner" --bake-owner-gid "$bake_owner" > "$stratumd_log.system" 2>&1 &
+    local system_pid=$!
 
     # Cleanup trap: SIGTERM stratumd on any path out (including script
     # interrupt). Defensive against build script bailing mid-populate
@@ -4307,18 +4352,18 @@ populate_stratum_pool() {
     # cleared after the explicit kill at the end of the happy path so
     # subsequent populate runs in the same shell don't fire it twice.
     # The single files' copies go too: the system identity's wraps are among them.
-    trap "kill -TERM $stratumd_pid 2>/dev/null; rm -f \"$sock_path\"; rm -rf \"$pool_files\"" EXIT INT TERM
+    trap "kill -TERM $stratumd_pid $system_pid 2>/dev/null; rm -f \"$sock_path\" \"$system_sock\"; rm -rf \"$pool_files\"" EXIT INT TERM
 
     # Poll for the socket to appear. stratumd's listen_unix is
     # synchronous (bind -> chmod -> listen -> fcntl) so the socket file
     # exists once the listen() returns. ~5 second window covers cold
     # mount + listen on a slow CI; failure logs the stratumd output.
     local waited=0
-    while [[ ! -S "$sock_path" ]]; do
+    while [[ ! -S "$sock_path" || ! -S "$system_sock" ]]; do
         if [[ $waited -ge 50 ]]; then
-            echo "==> populate pool: stratumd did not bind $sock_path within 5s" >&2
-            echo "==> populate pool: stratumd log follows:" >&2
-            cat "$stratumd_log" >&2 || true
+            echo "==> populate pool: a stratumd did not bind $sock_path and $system_sock within 5s" >&2
+            echo "==> populate pool: the logs of both follow:" >&2
+            cat "$stratumd_log" "$stratumd_log.system" >&2 || true
             kill -TERM "$stratumd_pid" 2>/dev/null || true
             exit 1
         fi
@@ -4347,12 +4392,26 @@ populate_stratum_pool() {
     # consumer needs the binaries on the pool. Phase 7's interactive
     # shell (Utopia) is the first consumer that would; this is where
     # the corpus populate lands.
+    # on_disk <stratum-fs command> <its arguments>: on the disk that the path belongs to (disk_of). A directory that is
+    # on both is made on both, and what is asked for is synced on both. Of a `put` and a `chmod` the path is the second
+    # argument. What is written is read anew for each disk, from where pool_write keeps it.
+    on_disk() {
+        local path="${2:-}" disks d
+        case "$1" in put|chmod) path="$3" ;; esac
+        if [[ "$1" == sync ]]; then disks="system pool"; else disks="$(disk_of "$path")" || return 1; fi
+        for d in $disks; do
+            if [[ "$d" == system ]]; then d="$system_sock"; else d="$sock_path"; fi
+            if [[ "$1" == write ]]; then "$stratum_fs_bin" -s "$d" "$@" < "$pool_files$path"
+            else "$stratum_fs_bin" -s "$d" "$@"; fi || return 1
+        done
+    }
+
     # What goes into the pool goes through one of these two, and is looked at on its way.
     # pool_put <tree> <path in the pool>: the tree is looked at where it is staged.
     pool_put() {
         people_image pool "$2" "$1" || return 1
         no_builder_paths "$2" "$1" || return 1
-        "$stratum_fs_bin" -s "$sock_path" put "$1" "$2"
+        on_disk put "$1" "$2"
     }
     # pool_write <path in the pool>, with the bytes on stdin: many of them are made for this and
     # gone a few lines on, so each is kept under the name that it has in the pool, written from
@@ -4361,14 +4420,19 @@ populate_stratum_pool() {
         [[ -d "$pool_files" ]] || { echo "==> populate pool: $1 comes behind the look at the single files" >&2; return 1; }
         people_image pool "$1" || return 1
         mkdir -p "$pool_files$(dirname "$1")" && cat > "$pool_files$1" \
-            && "$stratum_fs_bin" -s "$sock_path" write "$1" < "$pool_files$1"
+            && on_disk write "$1"
     }
 
     local sentinel_content="Thylacine 1.0-dev (16c boot-from-disk; populated at host build time)"
 
+    # Which build the disk is of. joey holds it against the copy in the ramfs, which is made after this. The file gets its
+    # name when both servers have ended: a bake that was cut has none, and PRESERVE takes it for no whole one.
+    sentinel_content="$sentinel_content
+build $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown) $(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
+    echo "$sentinel_content" > "$fixtures/system-disk.version.new"
     echo "$sentinel_content" | pool_write /thylacine-version \
         || { echo "==> populate pool: write /thylacine-version FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" sync \
+    on_disk sync \
         || { echo "==> populate pool: sync FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     echo "==> populate pool: /thylacine-version written ($(echo "$sentinel_content" | wc -c | tr -d ' ') bytes)"
 
@@ -4391,7 +4455,7 @@ populate_stratum_pool() {
         echo "==> populate pool: baking Go GOROOT ($goroot_stage -> /goroot, $(du -sh "$goroot_stage" | cut -f1))"
         pool_put "$goroot_stage" /goroot \
             || { echo "==> populate pool: put GOROOT FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync after GOROOT FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: Go GOROOT baked at /goroot"
         # Stage 4c: the seed-warmed GOCACHE (-> /go-cache, read+write by the
@@ -4405,7 +4469,7 @@ populate_stratum_pool() {
                 || { echo "==> populate pool: put /go-cache FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
             pool_put "$go4c_stage" /go4c \
                 || { echo "==> populate pool: put /go4c FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-            "$stratum_fs_bin" -s "$sock_path" sync \
+            on_disk sync \
                 || { echo "==> populate pool: sync after Go cache FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
             echo "==> populate pool: Go warm cache + probe source baked"
         fi
@@ -4420,7 +4484,7 @@ populate_stratum_pool() {
         echo "==> populate pool: baking device toolchain ($clade_stage -> /clade, $(du -sh "$clade_stage" | cut -f1))"
         pool_put "$clade_stage" /clade \
             || { echo "==> populate pool: put /clade FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync after /clade FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: device toolchain baked at /clade"
     fi
@@ -4433,7 +4497,7 @@ populate_stratum_pool() {
         echo "==> populate pool: baking build-storm payload ($storm_stage -> /storm, $(du -sh "$storm_stage" | cut -f1))"
         pool_put "$storm_stage" /storm \
             || { echo "==> populate pool: put /storm FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync after /storm FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: build-storm payload baked at /storm"
     fi
@@ -4453,7 +4517,7 @@ populate_stratum_pool() {
         echo "==> populate pool: baking Quake shareware data ($quake_stage -> /quake, $(du -sh "$quake_stage" | cut -f1))"
         pool_put "$quake_stage" /quake \
             || { echo "==> populate pool: put /quake FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync after /quake FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: Quake shareware baked at /quake"
     fi
@@ -4471,7 +4535,7 @@ populate_stratum_pool() {
         echo "==> populate pool: baking Duke3D shareware data ($duke3d_stage -> /duke3d, $(du -sh "$duke3d_stage" | cut -f1))"
         pool_put "$duke3d_stage" /duke3d \
             || { echo "==> populate pool: put /duke3d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync after /duke3d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: Duke3D shareware baked at /duke3d"
     fi
@@ -4487,7 +4551,7 @@ populate_stratum_pool() {
         echo "==> populate pool: baking Tomb Raider 3dfx demo ($tombraider_stage -> /tombraider, $(du -sh "$tombraider_stage" | cut -f1))"
         pool_put "$tombraider_stage" /tombraider \
             || { echo "==> populate pool: put /tombraider FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync after /tombraider FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: Tomb Raider 3dfx demo baked at /tombraider"
     fi
@@ -4500,7 +4564,7 @@ populate_stratum_pool() {
         echo "==> populate pool: baking JavaScriptCore ($webkit_stage -> /webkit, $(du -sh "$webkit_stage" | cut -f1))"
         pool_put "$webkit_stage" /webkit \
             || { echo "==> populate pool: put /webkit FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync after /webkit FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: JavaScriptCore baked at /webkit/jsc"
     fi
@@ -4522,10 +4586,10 @@ populate_stratum_pool() {
         # host mode, so the git-net push token is restamped 0600 here.
         local gn_token=/vivarium/git-net/rootfs/etc/gitnet/push-token
         if [[ -f "$viv_stage${gn_token#/vivarium}" ]]; then
-            "$stratum_fs_bin" -s "$sock_path" chmod 0600 "$gn_token" \
+            on_disk chmod 0600 "$gn_token" \
                 || { echo "==> populate pool: chmod $gn_token FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         fi
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync after /vivarium FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: viv bundles baked at /vivarium"
     fi
@@ -4566,19 +4630,19 @@ populate_stratum_pool() {
     #   /var/lib/corvus -- the system-identity wraps live here (baked just below).
     local d
     for d in /tmp /var /var/lib /var/lib/corvus; do
-        "$stratum_fs_bin" -s "$sock_path" mkdir "$d" \
+        on_disk mkdir "$d" \
             || { echo "==> populate pool: mkdir $d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     done
     for f in $identity_files; do
         pool_write "/var/lib/corvus/$f" < "$cm_out/$f" \
             || { echo "==> populate pool: write $f FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     done
-    "$stratum_fs_bin" -s "$sock_path" sync \
+    on_disk sync \
         || { echo "==> populate pool: sync (system identity) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     # Byte-verify the round-trip through the pool (catches any binary mangling on
     # the stratum-fs write path NOW, not at the boot that reads them).
     for f in $identity_files; do
-        "$stratum_fs_bin" -s "$sock_path" read "/var/lib/corvus/$f" | cmp -s - "$cm_out/$f" \
+        on_disk read "/var/lib/corvus/$f" | cmp -s - "$cm_out/$f" \
             || { echo "==> populate pool: $f readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     done
     rm -rf "$cm_out"
@@ -4603,7 +4667,7 @@ populate_stratum_pool() {
         # through the pool's session is admitted only to system (IDENTITY-DESIGN
         # 9.7 M7), so the user who runs the tests binds a directory of their own
         # over testdata/out first (`bind -bc`, tools/interactive/ls-libs.exp).
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync after the library tests FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: library tests baked at /var/icu_tests"
     fi
@@ -4618,7 +4682,7 @@ populate_stratum_pool() {
             || { echo "==> populate pool: $lt_writable lists nothing (restage: tools/build.sh lib-tests)" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         pool_put "$libt_stage/var/lib_tests" /var/lib_tests \
             || { echo "==> populate pool: put /var/lib_tests FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync after the muster tests FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: muster tests baked at /var/lib_tests ($(wc -l < "$lt_writable" | tr -d ' ') dirs the tests write into)"
     fi
@@ -4631,14 +4695,14 @@ populate_stratum_pool() {
     # split's live source. mkdir is single-level (no -p); /lib then /lib/ndb.
     local ndb_src="$REPO_ROOT/usr/netd/ndb/local"
     for d in /lib /lib/ndb; do
-        "$stratum_fs_bin" -s "$sock_path" mkdir "$d" \
+        on_disk mkdir "$d" \
             || { echo "==> populate pool: mkdir $d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     done
     pool_write /lib/ndb/local < "$ndb_src" \
         || { echo "==> populate pool: write /lib/ndb/local FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" sync \
+    on_disk sync \
         || { echo "==> populate pool: sync (ndb) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" read /lib/ndb/local | cmp -s - "$ndb_src" \
+    on_disk read /lib/ndb/local | cmp -s - "$ndb_src" \
         || { echo "==> populate pool: /lib/ndb/local readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     echo "==> populate pool: /lib/ndb/local baked + readback-verified (NET-DESIGN s5 ndb)"
 
@@ -4662,13 +4726,13 @@ populate_stratum_pool() {
         printf 'gaps 8\nchord super+g zoom\nchord super+f none\n' >> "$aurcfg_baked"
         echo "==> populate pool: cfg-4 test config ENABLED (gaps 8 + super+g=zoom + super+f=none)"
     fi
-    "$stratum_fs_bin" -s "$sock_path" mkdir /lib/aurora \
+    on_disk mkdir /lib/aurora \
         || { echo "==> populate pool: mkdir /lib/aurora FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     pool_write /lib/aurora/config < "$aurcfg_baked" \
         || { echo "==> populate pool: write /lib/aurora/config FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" sync \
+    on_disk sync \
         || { echo "==> populate pool: sync (aurora config) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" read /lib/aurora/config | cmp -s - "$aurcfg_baked" \
+    on_disk read /lib/aurora/config | cmp -s - "$aurcfg_baked" \
         || { echo "==> populate pool: /lib/aurora/config readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     echo "==> populate pool: /lib/aurora/config baked + readback-verified (aurora-config cfg-2a)"
 
@@ -4680,13 +4744,13 @@ populate_stratum_pool() {
     # opted-out emulator.
     local dbxconf_stage="$BUILD_DIR/dosbox-x-sysconf/dosbox-x.conf"
     if [[ "${THYLACINE_BAKE_DOSBOX:-1}" == "1" && -f "$dbxconf_stage" ]]; then
-        "$stratum_fs_bin" -s "$sock_path" mkdir /lib/dosbox-x \
+        on_disk mkdir /lib/dosbox-x \
             || { echo "==> populate pool: mkdir /lib/dosbox-x FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         pool_write /lib/dosbox-x/dosbox-x.conf < "$dbxconf_stage" \
             || { echo "==> populate pool: write /lib/dosbox-x/dosbox-x.conf FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (dosbox-x sysconf) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" read /lib/dosbox-x/dosbox-x.conf | cmp -s - "$dbxconf_stage" \
+        on_disk read /lib/dosbox-x/dosbox-x.conf | cmp -s - "$dbxconf_stage" \
             || { echo "==> populate pool: /lib/dosbox-x/dosbox-x.conf readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: /lib/dosbox-x/dosbox-x.conf baked + readback-verified (DX-8 system defaults, preset ${THYLACINE_DOSBOX_CPU_PRESET:-pentium})"
     fi
@@ -4705,7 +4769,7 @@ populate_stratum_pool() {
     if [[ "$first_start" != ON && -L "$BUILD_DIR/shcompat/sh" ]]; then
         pool_put "$BUILD_DIR/shcompat" /lib/shcompat \
             || { echo "==> populate pool: put /lib/shcompat FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (shcompat) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: /bin/sh compat shim baked (/lib/shcompat/sh -> /viv/abin/sh; joey grafts MAFTER at /bin -- UM-6/X-11)"
     fi
@@ -4718,7 +4782,7 @@ populate_stratum_pool() {
     # directory outside the fixture, which go-fs's os.Root must refuse in
     # every spelling, a trailing slash included. Staged from nothing here,
     # so it cannot be stale; stratum-fs put copies a link AS a link (lstat +
-    # readlink). /lib exists by now (the ndb bake). Nothing writes it after.
+    # readlink). /lib exists by now (the ndb bake). Only the times test writes it after.
     if [[ "$first_start" != ON ]]; then    # a test reads it
         local plinks="$BUILD_DIR/pouch-links"
         rm -rf "$plinks"; mkdir -p "$plinks/sub"
@@ -4734,13 +4798,13 @@ populate_stratum_pool() {
         ln -s .. "$plinks/up"
         pool_put "$plinks" /lib/pouch-links \
             || { echo "==> populate pool: put /lib/pouch-links FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (pouch-links) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        [[ "$("$stratum_fs_bin" -s "$sock_path" readlink /lib/pouch-links/abs)" == "/lib/pouch-links/target" ]] \
+        [[ "$(on_disk readlink /lib/pouch-links/abs)" == "/lib/pouch-links/target" ]] \
             || { echo "==> populate pool: /lib/pouch-links/abs readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         local plink
         for plink in long up; do
-            [[ "$("$stratum_fs_bin" -s "$sock_path" readlink "/lib/pouch-links/$plink")" == "$(readlink "$plinks/$plink")" ]] \
+            [[ "$(on_disk readlink "/lib/pouch-links/$plink")" == "$(readlink "$plinks/$plink")" ]] \
                 || { echo "==> populate pool: /lib/pouch-links/$plink readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         done
         echo "==> populate pool: /lib/pouch-links baked + readback-verified (B-3f' symlink fixture)"
@@ -4763,13 +4827,13 @@ populate_stratum_pool() {
         printf 'path   wedge-test   #wedge 6000\n' > "$verbs_baked"
         cat "$verbs_src" >> "$verbs_baked"
     fi
-    "$stratum_fs_bin" -s "$sock_path" mkdir /lib/beacon \
+    on_disk mkdir /lib/beacon \
         || { echo "==> populate pool: mkdir /lib/beacon FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     pool_write /lib/beacon/verbs < "$verbs_baked" \
         || { echo "==> populate pool: write /lib/beacon/verbs FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" sync \
+    on_disk sync \
         || { echo "==> populate pool: sync (beacon verbs) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" read /lib/beacon/verbs | cmp -s - "$verbs_baked" \
+    on_disk read /lib/beacon/verbs | cmp -s - "$verbs_baked" \
         || { echo "==> populate pool: /lib/beacon/verbs readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     if [[ "$verbs_baked" != "$verbs_src" ]]; then
         rm -f "$verbs_baked"
@@ -4787,13 +4851,13 @@ populate_stratum_pool() {
     if [[ "${THYLACINE_HALCYON:-0}" != "0" ]]; then
         local halrend=/tmp/thyla-halcyon-renderer.$$
         printf 'halcyond\n' > "$halrend"
-        "$stratum_fs_bin" -s "$sock_path" mkdir /lib/halcyon \
+        on_disk mkdir /lib/halcyon \
             || { echo "==> populate pool: mkdir /lib/halcyon FAILED" >&2; rm -f "$halrend"; kill -TERM "$stratumd_pid"; exit 1; }
         pool_write /lib/halcyon/renderer < "$halrend" \
             || { echo "==> populate pool: write /lib/halcyon/renderer FAILED" >&2; rm -f "$halrend"; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (halcyon renderer) FAILED" >&2; rm -f "$halrend"; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" read /lib/halcyon/renderer | cmp -s - "$halrend" \
+        on_disk read /lib/halcyon/renderer | cmp -s - "$halrend" \
             || { echo "==> populate pool: /lib/halcyon/renderer readback MISMATCH" >&2; rm -f "$halrend"; kill -TERM "$stratumd_pid"; exit 1; }
         rm -f "$halrend"
         echo "==> populate pool: HALCYON renderer lever ENABLED (/lib/halcyon/renderer = halcyond)"
@@ -4813,9 +4877,9 @@ populate_stratum_pool() {
         if [[ -f "$testpng" ]]; then
             pool_write /test.png < "$testpng" \
                 || { echo "==> populate pool: write /test.png FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-            "$stratum_fs_bin" -s "$sock_path" sync \
+            on_disk sync \
                 || { echo "==> populate pool: sync (test.png) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-            "$stratum_fs_bin" -s "$sock_path" read /test.png | cmp -s - "$testpng" \
+            on_disk read /test.png | cmp -s - "$testpng" \
                 || { echo "==> populate pool: /test.png readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
             echo "==> populate pool: /test.png baked + readback-verified (I-47 inline-media fixture, $(wc -c < "$testpng" | tr -d ' ') B)"
         else
@@ -4832,9 +4896,9 @@ populate_stratum_pool() {
         if [[ -f "$testlarge" ]]; then
             pool_write /test-large.png < "$testlarge" \
                 || { echo "==> populate pool: write /test-large.png FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-            "$stratum_fs_bin" -s "$sock_path" sync \
+            on_disk sync \
                 || { echo "==> populate pool: sync (test-large.png) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-            "$stratum_fs_bin" -s "$sock_path" read /test-large.png | cmp -s - "$testlarge" \
+            on_disk read /test-large.png | cmp -s - "$testlarge" \
                 || { echo "==> populate pool: /test-large.png readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
             echo "==> populate pool: /test-large.png baked + readback-verified (the fit-to-limit fixture, $(wc -c < "$testlarge" | tr -d ' ') B)"
         else
@@ -4849,9 +4913,9 @@ populate_stratum_pool() {
         if [[ -f "$testjpg" ]]; then
             pool_write /test.jpg < "$testjpg" \
                 || { echo "==> populate pool: write /test.jpg FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-            "$stratum_fs_bin" -s "$sock_path" sync \
+            on_disk sync \
                 || { echo "==> populate pool: sync (test.jpg) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-            "$stratum_fs_bin" -s "$sock_path" read /test.jpg | cmp -s - "$testjpg" \
+            on_disk read /test.jpg | cmp -s - "$testjpg" \
                 || { echo "==> populate pool: /test.jpg readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
             echo "==> populate pool: /test.jpg baked + readback-verified (I-47 JPEG fixture, $(wc -c < "$testjpg" | tr -d ' ') B)"
         else
@@ -4873,8 +4937,8 @@ populate_stratum_pool() {
     if compgen -G "$themes_dir/*.toml" >/dev/null; then
         # /lib/halcyon may or may not exist yet (the renderer lever above
         # makes it only under THYLACINE_HALCYON): tolerate EEXIST.
-        "$stratum_fs_bin" -s "$sock_path" mkdir /lib/halcyon >/dev/null 2>&1 || true
-        "$stratum_fs_bin" -s "$sock_path" mkdir /lib/halcyon/themes >/dev/null 2>&1 || true
+        on_disk mkdir /lib/halcyon >/dev/null 2>&1 || true
+        on_disk mkdir /lib/halcyon/themes >/dev/null 2>&1 || true
         local theme_src theme_base baked=0
         for theme_src in "$themes_dir"/*.toml; do
             theme_base="$(basename "$theme_src")"
@@ -4882,14 +4946,14 @@ populate_stratum_pool() {
                 || { echo "==> populate pool: write $theme_base FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
             baked=$((baked + 1))
         done
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (themes) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         # Readback-verified like the verb table: a theme that arrived
         # TRUNCATED would still be valid TOML, and the loader would refuse it
         # for its size rather than tell anyone the bake was short.
         for theme_src in "$themes_dir"/*.toml; do
             theme_base="$(basename "$theme_src")"
-            "$stratum_fs_bin" -s "$sock_path" read "/lib/halcyon/themes/$theme_base" | cmp -s - "$theme_src" \
+            on_disk read "/lib/halcyon/themes/$theme_base" | cmp -s - "$theme_src" \
                 || { echo "==> populate pool: $theme_base readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         done
         echo "==> populate pool: $baked theme(s) baked + readback-verified into /lib/halcyon/themes (HALCYON-THEME TH-5)"
@@ -4904,8 +4968,8 @@ populate_stratum_pool() {
     # verified here, since an empty listing cannot tell "no sections" from
     # "no /manual".
     local manual_src="$REPO_ROOT/docs/manual"
-    "$stratum_fs_bin" -s "$sock_path" mkdir /manual >/dev/null 2>&1 || true
-    "$stratum_fs_bin" -s "$sock_path" stat /manual >/dev/null 2>&1 \
+    on_disk mkdir /manual >/dev/null 2>&1 || true
+    on_disk stat /manual >/dev/null 2>&1 \
         || { echo "==> populate pool: mkdir /manual FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     local section_base sections=0
     while IFS= read -r section_base; do
@@ -4914,11 +4978,11 @@ populate_stratum_pool() {
             || { echo "==> populate pool: write /manual/$section_base FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         sections=$((sections + 1))
     done <<< "$manual_sections"
-    "$stratum_fs_bin" -s "$sock_path" sync \
+    on_disk sync \
         || { echo "==> populate pool: sync (manual) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     while IFS= read -r section_base; do
         [[ -n "$section_base" ]] || continue
-        "$stratum_fs_bin" -s "$sock_path" read "/manual/$section_base" | cmp -s - "$manual_src/$section_base" \
+        on_disk read "/manual/$section_base" | cmp -s - "$manual_src/$section_base" \
             || { echo "==> populate pool: /manual/$section_base readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     done <<< "$manual_sections"
     echo "==> populate pool: $sections manual section(s) baked + readback-verified into /manual (MANUAL-DESIGN 6)"
@@ -4949,8 +5013,8 @@ populate_stratum_pool() {
             exit 1
         fi
         rm -rf "$deck_check"
-        "$stratum_fs_bin" -s "$sock_path" mkdir /deck >/dev/null 2>&1 || true
-        "$stratum_fs_bin" -s "$sock_path" stat /deck >/dev/null 2>&1 \
+        on_disk mkdir /deck >/dev/null 2>&1 || true
+        on_disk stat /deck >/dev/null 2>&1 \
             || { echo "==> populate pool: mkdir /deck FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         local deck_file deck_files=0
         for deck_file in "$deck_src"/*; do
@@ -4960,12 +5024,12 @@ populate_stratum_pool() {
                 || { echo "==> populate pool: write /deck/$deck_base FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
             deck_files=$((deck_files + 1))
         done
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (deck) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         for deck_file in "$deck_src"/*; do
             local deck_base
             deck_base="$(basename "$deck_file")"
-            "$stratum_fs_bin" -s "$sock_path" read "/deck/$deck_base" | cmp -s - "$deck_file" \
+            on_disk read "/deck/$deck_base" | cmp -s - "$deck_file" \
                 || { echo "==> populate pool: /deck/$deck_base readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         done
         echo "==> populate pool: $deck_files lantern deck file(s) baked + readback-verified into /deck (LANTERN-DESIGN 1)"
@@ -4993,12 +5057,12 @@ populate_stratum_pool() {
         local want_theme="$REPO_ROOT/usr/lib/halcyon/themes/${THYLACINE_HALCYON_THEME}.toml"
         [[ -f "$want_theme" ]] \
             || { echo "==> populate pool: no such theme ${THYLACINE_HALCYON_THEME}" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" mkdir /lib/halcyon >/dev/null 2>&1 || true
+        on_disk mkdir /lib/halcyon >/dev/null 2>&1 || true
         pool_write /lib/halcyon/theme.toml < "$want_theme" \
             || { echo "==> populate pool: write theme.toml FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (theme.toml) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" read /lib/halcyon/theme.toml | cmp -s - "$want_theme" \
+        on_disk read /lib/halcyon/theme.toml | cmp -s - "$want_theme" \
             || { echo "==> populate pool: theme.toml readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: HALCYON theme lever ENABLED (/lib/halcyon/theme.toml = ${THYLACINE_HALCYON_THEME})"
     fi
@@ -5021,12 +5085,12 @@ populate_stratum_pool() {
             legacy|instrument) ;;
             *) echo "==> populate pool: THYLACINE_HALCYON_PROFILE must be legacy or instrument (got '${THYLACINE_HALCYON_PROFILE}')" >&2; kill -TERM "$stratumd_pid"; exit 1 ;;
         esac
-        "$stratum_fs_bin" -s "$sock_path" mkdir /lib/halcyon >/dev/null 2>&1 || true
+        on_disk mkdir /lib/halcyon >/dev/null 2>&1 || true
         printf '%s\n' "${THYLACINE_HALCYON_PROFILE}" | pool_write /lib/halcyon/profile \
             || { echo "==> populate pool: write /lib/halcyon/profile FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (profile) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        [[ "$("$stratum_fs_bin" -s "$sock_path" read /lib/halcyon/profile)" == "${THYLACINE_HALCYON_PROFILE}" ]] \
+        [[ "$(on_disk read /lib/halcyon/profile)" == "${THYLACINE_HALCYON_PROFILE}" ]] \
             || { echo "==> populate pool: /lib/halcyon/profile readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         echo "==> populate pool: HALCYON profile lever ENABLED (/lib/halcyon/profile = ${THYLACINE_HALCYON_PROFILE})"
     fi
@@ -5045,12 +5109,12 @@ populate_stratum_pool() {
     if [[ "${THYLACINE_HALCYON_SESSION:-0}" != "0" ]]; then
         local halsess=/tmp/thyla-halcyon-session.$$
         printf 'on\n' > "$halsess"
-        "$stratum_fs_bin" -s "$sock_path" mkdir /lib/halcyon 2>/dev/null || true
+        on_disk mkdir /lib/halcyon 2>/dev/null || true
         pool_write /lib/halcyon/session < "$halsess" \
             || { echo "==> populate pool: write /lib/halcyon/session FAILED" >&2; rm -f "$halsess"; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (halcyon session) FAILED" >&2; rm -f "$halsess"; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" read /lib/halcyon/session | cmp -s - "$halsess" \
+        on_disk read /lib/halcyon/session | cmp -s - "$halsess" \
             || { echo "==> populate pool: /lib/halcyon/session readback MISMATCH" >&2; rm -f "$halsess"; kill -TERM "$stratumd_pid"; exit 1; }
         rm -f "$halsess"
         echo "==> populate pool: HALCYON session lever ENABLED (/lib/halcyon/session = on)"
@@ -5064,12 +5128,12 @@ populate_stratum_pool() {
         # feature, and ls-gfx-session's first login is its witness.
         local hallay=/tmp/thyla-halcyon-default-layout.$$
         printf 'halcyon-layout v1\nsplith n=2 active=1\n  leaf tag="halcyon welcome"\n  leaf env\n' > "$hallay"
-        "$stratum_fs_bin" -s "$sock_path" mkdir /lib/halcyon/layouts 2>/dev/null || true
+        on_disk mkdir /lib/halcyon/layouts 2>/dev/null || true
         pool_write /lib/halcyon/layouts/default < "$hallay" \
             || { echo "==> populate pool: write /lib/halcyon/layouts/default FAILED" >&2; rm -f "$hallay"; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (halcyon default layout) FAILED" >&2; rm -f "$hallay"; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" read /lib/halcyon/layouts/default | cmp -s - "$hallay" \
+        on_disk read /lib/halcyon/layouts/default | cmp -s - "$hallay" \
             || { echo "==> populate pool: /lib/halcyon/layouts/default readback MISMATCH" >&2; rm -f "$hallay"; kill -TERM "$stratumd_pid"; exit 1; }
         rm -f "$hallay"
         echo "==> populate pool: HALCYON welcome layout baked + readback-verified (/lib/halcyon/layouts/default)"
@@ -5089,9 +5153,9 @@ populate_stratum_pool() {
         printf '\033]7770;aurora;theme;spinifex\nmode 640 480\007' > "$osc_attack"
         pool_write /lib/aurora/osc-newline-attack < "$osc_attack" \
             || { echo "==> populate pool: write osc-newline-attack FAILED" >&2; rm -f "$osc_attack"; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (osc attack) FAILED" >&2; rm -f "$osc_attack"; kill -TERM "$stratumd_pid"; exit 1; }
-        "$stratum_fs_bin" -s "$sock_path" read /lib/aurora/osc-newline-attack | cmp -s - "$osc_attack" \
+        on_disk read /lib/aurora/osc-newline-attack | cmp -s - "$osc_attack" \
             || { echo "==> populate pool: osc-newline-attack readback MISMATCH" >&2; rm -f "$osc_attack"; kill -TERM "$stratumd_pid"; exit 1; }
         rm -f "$osc_attack"
         echo "==> populate pool: /lib/aurora/osc-newline-attack baked (cfg-3 F1 regression fixture)"
@@ -5105,14 +5169,14 @@ populate_stratum_pool() {
     # v1.x adds a refresh/update mechanism). mkdir is single-level (no -p).
     local cabundle_src="$REPO_ROOT/usr/https/ca-certificates.crt"
     for d in /etc /etc/ssl /etc/ssl/certs; do
-        "$stratum_fs_bin" -s "$sock_path" mkdir "$d" \
+        on_disk mkdir "$d" \
             || { echo "==> populate pool: mkdir $d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     done
     pool_write /etc/ssl/certs/ca-certificates.crt < "$cabundle_src" \
         || { echo "==> populate pool: write ca-certificates.crt FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" sync \
+    on_disk sync \
         || { echo "==> populate pool: sync (ca bundle) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" read /etc/ssl/certs/ca-certificates.crt | cmp -s - "$cabundle_src" \
+    on_disk read /etc/ssl/certs/ca-certificates.crt | cmp -s - "$cabundle_src" \
         || { echo "==> populate pool: ca-certificates.crt readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     echo "==> populate pool: /etc/ssl/certs/ca-certificates.crt baked + readback-verified ($(grep -c 'BEGIN CERTIFICATE' "$cabundle_src" | tr -d ' ') roots, NET-DESIGN s9)"
 
@@ -5126,21 +5190,21 @@ populate_stratum_pool() {
     # their own home. Read-only SYSTEM masters, like /var/lib_tests. ---
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$libt_stage/usr/bin/fc-match" ]]; then
         for d in /usr /usr/share /usr/share/xml; do
-            "$stratum_fs_bin" -s "$sock_path" mkdir "$d" \
+            on_disk mkdir "$d" \
                 || { echo "==> populate pool: mkdir $d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         done
         for d in etc/fonts usr/share/fontconfig usr/share/xml/fontconfig usr/bin lib/font; do
             pool_put "$libt_stage/$d" "/$d" \
                 || { echo "==> populate pool: put /$d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         done
-        "$stratum_fs_bin" -s "$sock_path" sync \
+        on_disk sync \
             || { echo "==> populate pool: sync (fontconfig) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         # Every conf.d link reads back as the link that was staged: one put as
         # a file, or with another target, would load nothing from conf.avail.
         local fcl fcn=0
         for fcl in "$libt_stage/etc/fonts/conf.d"/*.conf; do
             [[ -L "$fcl" ]] || continue
-            [[ "$("$stratum_fs_bin" -s "$sock_path" readlink "/etc/fonts/conf.d/${fcl##*/}")" == "$(readlink "$fcl")" ]] \
+            [[ "$(on_disk readlink "/etc/fonts/conf.d/${fcl##*/}")" == "$(readlink "$fcl")" ]] \
                 || { echo "==> populate pool: /etc/fonts/conf.d/${fcl##*/} readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
             fcn=$((fcn + 1))
         done
@@ -5185,7 +5249,7 @@ populate_stratum_pool() {
     # that is definitely there. Without it, an all-missing result would be
     # ambiguous between "the payloads are absent" and "this check is broken",
     # and a check that cannot tell those apart is not a check.
-    if ! "$stratum_fs_bin" -s "$sock_path" stat /thylacine-version >/dev/null 2>&1; then
+    if ! on_disk stat /thylacine-version >/dev/null 2>&1; then
         echo "==> populate pool: BAKE VERIFY IS BROKEN -- the /thylacine-version sentinel" >&2
         echo "    is absent, so a 'payload missing' verdict here would prove nothing." >&2
         kill -TERM "$stratumd_pid"; exit 1
@@ -5301,7 +5365,7 @@ FONTPLEX /lib/font/IBMPlexSans-Regular.ttf"
     local bake_present=""
     while read -r bl bp; do
         [[ -n "$bl" ]] || continue
-        if "$stratum_fs_bin" -s "$sock_path" stat "$bp" >/dev/null 2>&1; then
+        if on_disk stat "$bp" >/dev/null 2>&1; then
             bake_present="$bake_present $bl"
         else
             bake_missing="$bake_missing $bl($bp)"
@@ -5332,9 +5396,13 @@ FONTPLEX /lib/font/IBMPlexSans-Regular.ttf"
     # Clean stratumd shutdown: SIGTERM then wait. stratumd unmounts the
     # pool + flushes on its way out, so the pool.img bytes after this
     # wait are the steady state joey will see when it mounts via 9P.
-    kill -TERM "$stratumd_pid"
-    wait "$stratumd_pid" 2>/dev/null || true
-    rm -f "$sock_path"
+    kill -TERM "$stratumd_pid" "$system_pid"
+    local ended=0
+    wait "$stratumd_pid" 2>/dev/null || ended=$?
+    wait "$system_pid" 2>/dev/null || ended=$?
+    [[ "$ended" == 0 ]] || { echo "==> populate pool: a file server ended with $ended, and what it held may not be on its disk" >&2; exit 1; }
+    mv "$fixtures/system-disk.version.new" "$fixtures/system-disk.version" || exit 1
+    rm -f "$sock_path" "$system_sock"
     # Clear the trap; happy path is done.
     trap - EXIT INT TERM
     echo "==> populate pool: stratumd shut down cleanly; pool.img populated"

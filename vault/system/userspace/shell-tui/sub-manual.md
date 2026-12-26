@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: ["docs/MANUAL-DESIGN.md", "docs/thylacine-operators-manual-writing-guide.md", "docs/BEACON.md"]
 created: 2026-09-16
-updated: 2026-10-01
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -222,7 +222,9 @@ None. Single-threaded, short-lived, no shared state.
 Read failures print `manual: <path>: <libthyla-rs error>`; a file over 1 MiB is
 "larger than 1 MiB"; non-UTF-8 is "not valid UTF-8"; `/manual` absent reads as
 no sections, any other directory error is reported with exit 1; a failed stdout
-write latches (`io::OutSink`) and exits 1 with "write error".
+write latches (`io::OutSink`) and exits 1 with "write error", of `--help` too.
+A refusal that comes only at the close of stdout counts as one
+(`OutSink::finish`); a reader that has left does not, and ends it with 0.
 
 ## Performance
 

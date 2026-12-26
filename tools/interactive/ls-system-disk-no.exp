@@ -1,0 +1,67 @@
+#!/usr/bin/expect -f
+# ls-system-disk-no -- a start with the wrong system disk ends, and says why in one line
+# (docs/SYSTEM-DISK-DESIGN.md 4).
+#
+#   none     the machine has no system disk, though the image is one that has it.
+#   no pool  the machine has no pool. Its server would find the system's disk, and take it from its own.
+#   empty    the system's disk is nothing but zeros.
+#   other    it is a good disk of another build: the same one, with another /thylacine-version.
+#
+# Any image will do that has a system disk: nobody logs in.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+set system [lc_system_disk]
+if {![file exists $system]} { lc_refuse "no system disk at $system: this image is from before it had one" }
+set pool [lc_pool]
+set dir [file dirname $pool]
+set nowhere [file join $dir no-such-disk.img]
+set made [file join $dir system-disk.made.img]
+
+# A start with what the environment names now. It says $line, and then the kernel ends it.
+proc refused {phase line} {
+    global lc_boot_timeout timeout
+    lc_boot
+    set timeout $lc_boot_timeout
+    set said 0
+    expect {
+        -re "joey: the system's disk: $line FAILED\[\r\n\]" { set said 1; exp_continue }
+        -re {joey: the system's disk[^\r\n]*[\r\n]} { lc_fail "another word: [string trim $expect_out(0,string)] ($phase)" }
+        -re {EXTINCTION: ([^\r\n]*)[\r\n]} { set end $expect_out(1,string) }
+        -ex "Thylacine login: " { lc_fail "the start went on to the login ($phase)" }
+        timeout                 { lc_fail "the start does not end within ${lc_boot_timeout}s ($phase)" }
+        eof                     { lc_fail "qemu exited before the start ended ($phase)" }
+    }
+    if {!$said} { lc_fail "it ends without the line \[$line\]: $end ($phase)" }
+    if {![string match "joey: bin/joey exited non-zero*" $end]} { lc_fail "it ends in another way: $end ($phase)" }
+    lc_step "refused: $line ($phase)"
+    lc_cut_power $phase
+}
+
+set ::env(THYLACINE_SYSTEM_IMG) $nowhere
+refused "none" {this image has one, and the command line does not say its slot: thylacine\.system-disk=}
+
+set ::env(THYLACINE_SYSTEM_IMG) $system
+set ::env(THYLACINE_POOL_IMG) $nowhere
+refused "no pool" {beside it the pool needs a slot, and the command line does not say one: thylacine\.pool-disk=}
+set ::env(THYLACINE_POOL_IMG) $pool
+
+file delete $made
+set f [open $made w]; fconfigure $f -translation binary; seek $f [expr {64 * 1024 * 1024 - 1}]; puts -nonewline $f "\x00"; close $f
+set ::env(THYLACINE_SYSTEM_IMG) $made
+refused "empty" {its server ended before it served}
+
+file delete $made
+if {[catch {exec cp -c $system $made}]} { exec cp $system $made }
+set said [file join $dir system-disk.version]
+set f [open $said w]; puts $f "Thylacine of another day"; close $f
+set ::env(THYLACINE_POOL_KEY) [file join $::lc_repo build fixtures system-disk.key]
+if {[catch {exec -ignorestderr [file join $::lc_repo tools pool-edit.sh] $made "write /thylacine-version $said" 2>@1} out]} { lc_fail "the copy could not be changed: $out" }
+unset ::env(THYLACINE_POOL_KEY)
+refused "other" {it is of another build than this kernel's files}
+
+file delete $made $said
+lc_pass "ls-system-disk-no: no start goes on without the disk that its files belong to"
+exit 0

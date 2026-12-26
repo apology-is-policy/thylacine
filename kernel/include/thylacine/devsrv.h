@@ -57,8 +57,15 @@ struct poll_waiter;
 // slots. Trusted tombstones reserve their names until that registry retires.
 // Every post, connect and end of a poster scans all of them, one registry lock
 // at a time. The number of usernames that have logged in since boot is no
-// reason to raise it.
-#define SRV_MAX_SERVICES  16u
+// reason to raise it. The number of trusted names is: the boot registry has to
+// have a place for each name that one start posts, a probe's too, for ever.
+// The ledger (2026-12-26), 19: stratum-fs, stratum-ctl, system-fs, corvus, net,
+// ptyfs, diorama, lictor, tapestry, tapestry-interaction, warp, nocturne,
+// nocturne-ctl, mac beside the Mac app, and halcyon where it draws the console;
+// the test image's probes pouch-sock-demo, pouch-sock-xproc, pouch-hello-intr
+// and smoke-late. SRV_CAP_SLOTS more can be users' posts, 23 in all.
+// 24 is what fits into the two pages that a registry has (devsrv.c asserts it).
+#define SRV_MAX_SERVICES  24u
 
 // SYS_SRV_REGISTRY_NEW's route manifest; all unused name bytes must be zero.
 struct srv_route { u32 name_len; u32 reserved; u8 name[32]; };
@@ -451,6 +458,9 @@ void srv_proc_exit_notify(struct Proc *p);
 // srv_registry_count — number of non-FREE registry entries. Tests +
 // diagnostics; takes the registry lock.
 int srv_registry_count(void);
+// How many trusted posts have found no place since the boot. The gates take the
+// line about one for a failure: `quiet` leaves it out from here on.
+u32 srv_full_told_for_test(bool quiet);
 // Tests only: run inside devsrv_poll, between its kernel-attached check and
 // the conn's sample, on every conn polled while set.
 extern void (*volatile g_devsrv_poll_test_hook)(struct SrvConn *cn);

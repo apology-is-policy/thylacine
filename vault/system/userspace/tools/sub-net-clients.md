@@ -169,7 +169,8 @@ read, which is quadratic but bounded by the head cap.
   through `OutSink` and take their status from it: `write error` and one on a
   full disk, silence and zero when the reader has left. `-s` takes the words and
   leaves the status. `net-refused` drives both against `httpd`, with the same
-  file on a pipe first.
+  file on a pipe first. The one line of `https` and the answer of `sntp` go the same
+  way; a clock that was stepped stays stepped when its line was lost.
 
 ## Seams
 

@@ -34,7 +34,7 @@ hazards: []
 abis: []
 design: [docs/NOCTURNE.md]
 created: 2026-09-17
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -48,7 +48,8 @@ protocol and its authority boundary, rather than owning audio hardware.
 fresh `/srv/nocturne-ctl` connection. The server decides whether that peer may
 change sink controls. The shared playback mount does not substitute for this
 per-client authority check. The levels go to its standard output, a refusal to its
-standard error, nothing to the log.
+standard error, nothing to the log. Levels that could not be written are
+`nocturne-vol: write error` and one.
 
 ## Mechanism
 
