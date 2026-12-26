@@ -352,6 +352,15 @@ The mount is LOOSE, which is right for a disk that takes no writes. Its first ch
 `/thylacine-version` on it against the initrd's: both have a number that was drawn for the bake. A step that
 fails for the system's own disk ends the start with one line, `joey: the system's disk: <what> FAILED`.
 
+**A pool with nothing in it is filled at the first start** (`pool_fill`, `docs/SYSTEM-DISK-DESIGN.md` 7.2). An image for people has
+such a pool, and the Mac app makes one for each person ([[sub-mac-app-machine]]). joey does it between the two attaches and the plan above, on the bare
+tree, and only where there is a disk with the system's files: `/tmp`, `/lib/aurora`, `/thylacine-version` with the text of that disk, and
+`/var/lib/corvus/unfounded`, by which the first start asks for an owner. `/being-made` is made before all of it and taken away
+last, and a pool that has it is filled again: Stratum commits the whole pool up to one moment, so a cut leaves a pool that is empty, one with that
+name, or a whole one. The mark goes only into a directory of corvus's that has nothing else in it. A pool whose top cannot be read is taken for no new
+one, with a line. A step that fails ends the start, `joey: the new pool: <what> FAILED`. `tools/test-joey-sysdisk.py` cuts the power
+before each step and refuses each one.
+
 **A boot selftest proves the split without stratumd or an episode**
 (`sd_drain_selftest`, BOOT_PROBES, boot-fatal). A sink that parks until
 thawed stands in for the frozen console and takes at most 100 bytes a call
@@ -791,6 +800,8 @@ event-driven; no timing constant appears in this path.
   directly) skips `main`'s wrapper, and stratumd's last words are lost then;
   an exit added that skips it loses them again.
 - A blocking reap (`wait_pid_for`) must not be reintroduced on the daemon path.
+- **The mark `unfounded` gives a system to whoever sits at the console.** Nothing but an empty pool, or one that joey did not finish, may get it, and no
+  pool in which corvus has an identity. A read that fails is not an empty directory.
 
 ## Seams
 

@@ -62,31 +62,53 @@ The programs that make up the system report in a log what they do: a service tha
 
 The app can look for newer versions of itself. It asks once whether it may do so by itself; **Check for Updates…** in the **Thylacine** menu looks at once. When there is a newer version, the app shows what is new in it and installs it only after a confirmation.
 
-To install it, the app shuts Thylacine down as **Quit Thylacine** does, replaces itself and starts again. The system on the Mac and everything in it stay as they are. An update that the app has downloaded and checked is also installed when the app ends in another way. Until then, closing the window asks first: **Shut Down** shuts the machine down, and **Cancel** leaves the window open. The machine cannot be saved then, because the newer version cannot continue a machine that the older one saved. An update can be declined until **Install Update** is chosen. After that it is installed as soon as the app ends.
+To install it, the app shuts Thylacine down as **Quit Thylacine** does, replaces itself and starts again. The new version then updates the system on the Mac, as the next part describes. An update that the app has downloaded and checked is also installed when the app ends in another way. Until then, closing the window asks first: **Shut Down** shuts the machine down, and **Cancel** leaves the window open. The machine cannot be saved then, because the newer version cannot continue a machine that the older one saved. An update can be declined until **Install Update** is chosen. After that it is installed as soon as the app ends.
 
 A version of the app that was built from the source does not look for newer ones, and its menu lacks the item.
 
+### Update the system, and go back
+
+Each version of the app brings a version of the system: its kernel, its programs and the files that belong to them. When the app is newer than the system, it updates the system the next time that starts from the beginning. The user's files, accounts and settings are on a disk of their own and stay as they are. The window's title says that a new version starts until the system asks for a name.
+
+Before an update the app makes a copy of the system, which takes room only for what changes in either of the two afterwards. To return to it, choose **Go Back to Before the Update of** followed by the date in the **System** menu. What has changed since the update is not in the copy. It stays in the updated system, which is kept and has a line in the same menu.
+
+After going back, the app leaves the system at its older version. **Update to This Version's System…** updates it again, and so does the next newer version of the app.
+
+If an updated system has started and has not come as far as to ask for a name, the app asks at its next start whether to go back, to try again or to quit. If the app cannot update the system, for example because the Mac's disk is full, it says why and starts the system as it was. It tries again at the next start.
+
 ### Change to another system
 
-A newer version of the app goes on with the system that is on the Mac. To use the system that the newer version brings, choose **Start With This Version's System…** in the **System** menu. The app shuts Thylacine down and starts the new system, which is empty and asks for a name and a passphrase. The other one stays on the Mac with everything in it.
+To begin with an empty system, choose **Start With an Empty System…** in the **System** menu. The app shuts Thylacine down and starts the new system, which asks for a name and a passphrase. The other one stays on the Mac with everything in it.
 
-The **System** menu then has a line for each system that is kept, with the version of the app that made it and the time. Choose the line to change to that system. Files are carried from one system to the other through a shared folder, which both of them see.
+The **System** menu then has a line for each system that is kept, with the time it was made and its version. Choose the line to change to that system. Files are carried from one system to the other through a shared folder, which both of them see.
 
-The app keeps the systems in `Library/Application Support/Thylacine` of the Mac's home folder. The one in use is the folder `system`; the others are `system.1`, `system.2` and so on. The file `made-from` in each names the version of the app that made it. A system that is no longer needed can be deleted with its folder while the app is not running.
+### Remove a system that is kept
+
+The **System** menu has a line to remove the copy from before the last update, and one for each other system that is kept. Each says how much room this gives back to the Mac's disk. The app asks before it removes one. What was in it cannot be restored, except from a backup.
+
+A passphrase that is set anew is new in the system in use alone. The copy from before the update and the other systems still open with the earlier one. If somebody else may know that one, remove them, or change to each and set a new passphrase there.
+
+The next update removes the copy from before the last one by itself. The app removes no other system unless it is told to.
+
+### Where the systems are
+
+The app keeps the systems in `Library/Application Support/Thylacine` of the Mac's home folder. The one in use is the folder `system`; the others are `system.1`, `system.2` and so on. In each, `pool.img` is the disk, `pool.key` is the key that opens it, and `version` names the version of the system that it starts with. The versions are in the folder `versions`. The app adds and removes them as they are needed.
 
 ### Back up the systems
 
-Time Machine backs up the app's folder with the rest of the Mac's home folder, and every system in it. The disk of a system is one file, `fixtures/pool.img` in the system's folder. The Finder shows it as about 69 GB, though it takes up only the space of what is stored in it.
+Time Machine backs up the app's folder with the rest of the Mac's home folder, and every system in it. The disk of a system is one file, `pool.img` in the system's folder. The Finder shows it as about 69 GB, though it takes up only the space of what is stored in it.
 
 On a backup disk in the APFS format, which is the usual one, a backup copies the parts of the file that have changed since the last one. A backup disk in the older Mac OS Extended format receives the whole 69 GB each time the system has been used. To leave the systems out, add the folder `Library/Application Support/Thylacine` to the exclusions in the Time Machine options of System Settings.
 
-To restore a system, quit the app and put the system's folder back as a whole. A machine that was saved when its window was closed is not part of a backup, so a restored system starts from the beginning. Its files are as they were last written to the disk when the backup was made.
+To restore a system, quit the app and put the whole folder `Thylacine` back. The disk cannot be opened without the key beside it, and a system does not start without its version. A machine that was saved when its window was closed is not part of a backup, so a restored system starts from the beginning. Its files are as they were last written to the disk when the backup was made.
 
 ### Errors
 
 | Message | Cause and response |
 | --- | --- |
 | **Thylacine cannot change the system**, in the app | The Mac's disk has too little room for one more system, or files of the chosen one are missing. The message says which. The system in use goes on. |
+| **Thylacine could not update your system**, in the app | The message says why. The system runs with the version it had, and the app tries again at its next start. |
+| **Thylacine has not started since its update**, in the app | The updated system has not asked for a name. Choose **Go Back** for the system from before the update, or **Try Again**. |
 | `newns: /mnt/mac not mounted`, followed by a reason, at login | The app was not connected when the session started. The session works without the tree. Log in again once the app is running. |
 | `stale file handle` | The folder is no longer shared, or was shared again or made read-only or writable since the file was opened. Open the file again under its name in `/mnt/mac/folders`. |
 | `permission denied` | The folder is read-only, the Mac's user has no right to the file, or the directory is the app's own. |

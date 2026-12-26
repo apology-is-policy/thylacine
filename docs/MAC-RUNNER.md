@@ -1367,18 +1367,18 @@ Size: section 3.6 P4.
 ### 4.7 Packaging, signing, first run, updates
 
 - Bundle (`macrunner/bundle.sh`): `Thylacine.app/Contents/{MacOS/Thylacine,
-  XPCServices/thylacine-vmm.xpc, Resources/guest/{manifest, data}}`. The guest
+  XPCServices/thylacine-vmm.xpc, Helpers/stratum-mkfs, Resources/guest/{manifest, data}}`. The guest
   (`bundle.sh --guest`) is what `tools/build.sh` built, packed by `macrunner/pack-guest.py`: the
-  names and sizes of the kernel, the ramfs, the tests' disk, the system's disk and the baked pool, and those
-  runs of their bytes that are not zero. A bundle's signature is made and checked over every byte a file appears
-  to have, and a pool is mostly hole: the ci image's is 2.5 GB with 312 MB in it, and a person's
-  has to be much larger, because a pool cannot grow. The helper's dylibs are in the helper's own `Contents/Frameworks`, with the licences
+  number of the app's build, the names and sizes of the kernel, the ramfs and the system's disk, and those
+  runs of their bytes that are not zero: a bundle's signature is made and checked over every byte a file appears
+  to have, and a disk is mostly hole. There is no pool in it and no key of one. `stratum-mkfs` makes a person's
+  (`macrunner/disk-maker.sh`), from the commit of Stratum that the guest names. The helper's dylibs are in the helper's own `Contents/Frameworks`, with the licences
   and what it was built from in its `Resources`: it is a GPLv2 program whole by itself, and
   the app loads none of its libraries.
-- A person's system is `~/Library/Application Support/Thylacine/system`, those five files laid out as
-  in a build directory. The app without arguments runs it, and makes it at the first run
-  (`app/src/install.rs`): unpacked under another name, synced, renamed, so that it is there whole or
-  not at all. One app at a time has it (a lock on the directory). It says what guest it was made from.
+- A person's system is `~/Library/Application Support/Thylacine/system`: a disk of 64 GB, its key and a page that
+  names the version that it starts with, which is in `versions` beside it (`docs/SYSTEM-DISK-DESIGN.md` 7.1). The app
+  without arguments runs it, and makes it at the first run (`app/src/systems.rs`, `app/src/install.rs`): under another
+  name, synced, renamed, so that it is there whole or not at all. One app at a time has it (a lock on the directory).
   Beside `system`, the file `folders` has what the person shares with the guest: a line for each, the
   UUID of the folder's volume (`-` if it has none), and the folder as `--share` takes it. A change
   that takes something away is on the disk before the menu says that it is done; if it cannot be
@@ -1389,27 +1389,25 @@ Size: section 3.6 P4.
   are.
   The unpacking takes the place of the `clonefile` of a sparse template that E5 proposed, for
   the reason above.
-- **The five files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so
-  the ramfs of a newer app could not open an older pool; and it has the key and the version of the
-  system's disk, whose `/lib` belongs to its `/bin`. An app that carries a newer guest therefore goes on
-  with the system that is there.
+- **What belongs together.** A ramfs opens one pool, by the key that is in it, so the app writes a person's key
+  into a copy of the version's ramfs. The key and the version of the system's disk are in it from the bake, since its
+  `/lib` belongs to its `/bin`: a version is those three files, or it is not there.
 - **The system's files are on a disk that the machine only reads** (vote M143, `docs/SYSTEM-DISK-DESIGN.md`):
   `/goroot`, `/manual`, `/lib` and the rest of what a build brings. The app gives the three disks slots by name
-  and says two of them to the guest. From the beta on that disk, the kernel and the ramfs are what an update
-  changes (section 7 of that design; not built). A system that an app from before made has no such disk, and
-  starts as it did.
-- **A newer guest gets a system of its own, beside the old one** (vote M142, for the test versions). The menu
-  System has "Start With This Version's System" when the bundle's guest is one that no system here was made from:
-  a system says in `made-from` the SHA-256 of the packed bytes it came from, and the manifest ends with
-  its own. The app asks, the guest shuts down as at a Quit, the new system is made as at the first run, and the
-  machine starts from it: empty, it asks for its owner. The old one stays whole as `system.<n>`, and the menu has
-  "Change to the System of <date>" for each that is kept. A change is one step of the file system (two directories
-  trade names, `renamex_np` with `RENAME_SWAP`), so there is a `system` at any moment, whenever the power goes. A
-  new one is therefore made as a kept one first and changed to when it is whole. The app deletes no system. What
-  is shared (`folders`) is the person's and goes with neither, so files can go across through a folder. A Quit
+  and says two of them to the guest. That disk, the kernel and the ramfs are what an update changes.
+- **A newer version goes into the system that is there** (votes M143, M149, M150; section 7.3 of that design), at the
+  next start from the beginning, with a copy of the system from before that takes no room of its own until one of the two
+  is written to. The menu System goes back to it, updates after all, and removes it. When the new version has started and
+  its guest never asked for a name, the next start asks whether to go back.
+- **Other systems beside it** (vote M142). "Start With an Empty System" makes one as at the first run, once the guest
+  has shut down as at a Quit, and starts the machine from it: it asks for its owner. The other one stays whole as
+  `system.<n>`, and the menu has "Change to the System of <date>" for each that is kept, and a line that removes it and
+  says how much room that gives back. A change is one step of the file system (two directories trade names, `renamex_np`
+  with `RENAME_SWAP`), so there is a `system` at any moment, whenever the power goes. A new one is therefore made as a
+  kept one first and changed to when it is whole. The app removes none by itself but the copy from before an update.
+  What is shared (`folders`) is the person's and goes with none of them, so files can go across through a folder. A Quit
   while the guest shuts down for a change is a Quit, and nothing is changed; "Power Off", when the guest does not
-  shut down, goes on with the change. From the beta on the system's files are to be on a disk of their own, and
-  an update replaces that (vote M143).
+  shut down, goes on with the change.
 - **Whose image it may be.** `bundle.sh` refuses every guest unless `--developer` says that it is meant,
   and names what it knows to be wrong with it (the passwords of `DEV_ACCOUNTS`, another bake's key);
   `dmg.sh` refuses such a one too, and one that names the builder's home. The packed guest says whom it is
@@ -1422,13 +1420,11 @@ Size: section 3.6 P4.
   boot provers that log in with it are left out. The bake looks for all three in whatever it stages, and ends if
   it finds one. What else such an image holds is a closed list (`tools/people-image.list`, vote M139): the system,
   Halcyon, the manual, DOSBox-X without games, and Go. No games' data, no test containers and no test program is on
-  it; the packer asks the list once more of the ramfs, and so does `--check` of a packed one. The pool is 64 GB large
-  (vote M140) and mostly hole. The kernel and the ramfs say it for themselves
+  it; the packer asks the list once more of the ramfs, and so does `--check` of a packed one. The kernel and the ramfs say it for themselves
   (`thylacine.bin.for`, `ramfs.cpio.for`, with the digest of what it is said of), and `pack-guest.py` searches the
   ramfs once more for the password and for the words of the test levers.
-- **What the disk's key protects.** The pool's key is in the ramfs, so every copy has the same one (vote
-  M127; `docs/INSTALLER.md` section 7 wants the owner's passphrase to unlock the pool, which a copied disk
-  cannot have). A home has a key of its own that only its user's passphrase or recovery phrase opens. What
+- **What the disk's key protects.** Each person's pool has a key of its own, in a file beside it (vote M148; the
+  passphrase that opens the pool, `docs/INSTALLER.md` section 7, is a later step). A home has a key of its own that only its user's passphrase or recovery phrase opens. What
   lies outside the homes is open to whoever has the folder; `Open me first.txt` says so, and that FileVault
   closes it.
 - **The licences travel with what they are for.** The app's own (GPLv3) and the text of every crate that

@@ -226,13 +226,22 @@ between. It starts its own QEMU, hidden in the app's bundle
   it leads now, and no link in it is followed later. A path that cannot be a line of text is shared for this run, and the
   person is told that it will not be remembered. A folder from `--share` is
   this run's alone and is not written there.
+- **What a start has to tell** is one sheet (`view::began`): that a machine that was put away could not go on, that the
+  system could not be updated, or both. The usual start after an update of the app can have both, and a second sheet takes the first away.
 - **The System menu**, there when the machine is a person's own system
-  ([[sub-mac-app-machine]]), says which app made it, and lists the ones that are kept
-  beside it, each to change back to. **Start With This Version's System** is in it
-  while no system there was made from the guest that this app carries. A change is
-  asked about first, with the room it takes; what would refuse it is found out before
-  the guest is shut down for it. No question is put over another one, and none about
-  a system while a machine is read or on its way down (`may_change`).
+  ([[sub-mac-app-machine]]), is filled as it opens (`menuNeedsUpdate:`), for the room that a
+  system takes changes with each start. AppKit asks for that only then, and not at `update`, so a test's choice (`--choose`) fills it first. It says when the system was made and with which
+  version of the app it came. Then it has, where each has a sense: Go Back to Before the
+  Update of a date; Update to This Version's System, for a system that is behind the app, as after a
+  way back; Change to the System of a date, for each that is kept; Start With an Empty
+  System; and Remove, for the copy from before the update and for each that is kept, with the
+  room that gives back. A change is asked about first; what would refuse it is found out before
+  the guest is shut down for it. A removal shuts nothing down, and Cancel is its first button. No question is put
+  over another one, and none about a system while a machine is read or on its way down (`may_change`).
+  `menuHasKeyEquivalent:` answers no, or AppKit would have the menu filled at every key with Command.
+- **An update of the system is seen and not asked about** (vote M150): the small window with a bar as at a first run, and
+  then the title "Thylacine -- starting its new version" (`name_window`) until the guest asks for a name. A start after one in
+  which no guest did asks before there is a window: Go Back, Try Again, Quit (`goes_back`, `ask_first`).
 - **The click that activates the window is not sent** to the guest (AppKit's
   `acceptsFirstMouse:` default).
 - **A test's arguments** (`view::Options`): `--stats`, `--no-activate`,

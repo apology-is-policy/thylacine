@@ -289,3 +289,6 @@ host-bake all already exist — the installer is their runtime front-end.
   suite** (Menagerie + trusted-path + Aurora + installer); the build arc is next.
 - **2026-12-24**: the first start of a copied image, sections 7, 8 and 11 for a disk that was made
   beforehand, has its own design: `docs/FIRST-START.md` (votes M126, M127).
+- **2026-12-26**: the Mac app is the first caller of step 1 of section 3 outside a bake: it makes each person's pool with
+  `stratum-mkfs` and a key of its own in a file beside it, and `joey` puts into it what a pool needs at its first start (vote
+  M148; `docs/SYSTEM-DISK-DESIGN.md` 7.2). The passphrase of section 7 stays a later step.

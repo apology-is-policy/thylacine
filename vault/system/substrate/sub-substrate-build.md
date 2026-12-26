@@ -277,16 +277,18 @@ last good build's record. Until 2026-10-29 the record was written before any
 stage ran, so either could leave it naming a config no image had been built
 from.
 
-`FIRST_START=y` makes an image without an owner (`docs/FIRST-START.md`): the pool gets the mark
-`/var/lib/corvus/unfounded` where it otherwise gets `corvus-mint`'s two identity files, and no
-recovery phrase is made or logged. `bc_resolve` refuses it beside anything that `BC_NOT_FOR_PEOPLE`
+`FIRST_START=y` makes an image without an owner (`docs/FIRST-START.md`): its pool is as `stratum-mkfs` leaves it, with nothing in
+it, for joey fills it at the first start ([[sub-stratum-boot]]). Nobody serves the pool in such a bake, `on_disk` refuses a path that
+would go into it, and no `in` of the list below may lie on it. No recovery phrase is made or logged. The archive for people is
+`ramfs-people.cpio`, which has no `bin/system.key`: each person's disk has a key of its own, which the Mac app puts in
+([[sub-mac-app-machine]]). `mkcpio.py --add` makes `ramfs.cpio` of it with the key of this bake's pool, for the harness, in the same way. `bc_resolve` refuses it beside anything that `BC_NOT_FOR_PEOPLE`
 names (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial
 line on, the bundle that can carry the builder's token, and what the list below leaves out) and changes nothing for the caller. `bc_export` refuses
 it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
 `owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
 Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest, and the
-commits of this repository and of Stratum's that it is made of (`bc_sources`; the pool's record ends with them): the three can
-be of three builds, and `pack-guest.py` asks each. `configs/people.config` is the image that is given away.
+commits of this repository and of Stratum's that it is made of (`bc_sources`; the pool's record has them, and in `system-disk=` the digest of the text
+that only this bake's disk has): the kernel, the ramfs and the system's disk can be of three builds, and `pack-guest.py` asks each. `configs/people.config` is the image that is given away.
 
 **What an image for people holds is written out** (vote M139). `tools/people-image.list` has a line for each program of the
 ramfs and each path of the pool, `in` or `out`; the longest name that fits counts, and a pattern stands only in `out`.

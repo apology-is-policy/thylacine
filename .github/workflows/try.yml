@@ -1,0 +1,70 @@
+# THROWAWAY: not to land.
+name: aux-app
+on:
+  push:
+    branches: ['try/aux-app**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+jobs:
+  mac:
+    name: ${{ matrix.g.name }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: app, ref: '', part: app}
+          - {name: founding, ref: '', part: founding}
+          - {name: updates, ref: '', part: updates}
+          - {name: maker, ref: '', part: maker}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.g.ref }}
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc --version; sw_vers -productVersion; xcrun --show-sdk-version; uname -m
+          python3 -B tools/patch-crates.py
+      - name: app
+        if: matrix.g.part == 'app'
+        run: cd macrunner/app && cargo test --locked --no-fail-fast 2>&1
+      - name: founding
+        if: matrix.g.part == 'founding'
+        run: cd usr && cargo test --locked --lib --no-default-features --target aarch64-apple-darwin -p founding 2>&1 | tail -n 60 | tee "$RUNNER_TEMP/founding"; grep -q 'the_app_knows_when_a_person_is_asked ... ok' "$RUNNER_TEMP/founding"
+      - name: faults
+        if: matrix.g.part == 'faults'
+        run: CARGO_INCREMENTAL=1 python3 -B .fault/appmut.py "$PWD" ${{ matrix.g.n }} 2
+      - name: updates
+        if: matrix.g.part == 'updates'
+        run: |
+          cd macrunner/app && MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release --locked 2>&1 | tail -n 3
+          set +e; ../updates/test.sh target/release/thylacine-mac "$RUNNER_TEMP/up"; r=$?; tail -n 5 "$RUNNER_TEMP/up/press" "$RUNNER_TEMP/up/server"; exit $r
+      - name: disk maker
+        if: matrix.g.part == 'maker'
+        run: |
+          command -v pkg-config || brew install -q pkgconf
+          git clone -q https://github.com/apology-is-policy/stratum.git "$RUNNER_TEMP/stratum" && git -C "$RUNNER_TEMP/stratum" checkout -q 595d6ff8
+          export STRATUM_SRC="$RUNNER_TEMP/stratum"; mkdir "$RUNNER_TEMP/out"
+          time macrunner/disk-maker.sh "$RUNNER_TEMP/out"
+          time macrunner/disk-maker.sh "$RUNNER_TEMP/out"
+          cat "$RUNNER_TEMP/out/disk/from"; otool -L "$RUNNER_TEMP/out/disk/stratum-mkfs"
+          python3 -B macrunner/check-macho.py --macos 15.0 --forbid "$RUNNER_TEMP" --forbid "$PWD" --forbid "$HOME" "$RUNNER_TEMP/out/disk/stratum-mkfs"
+          cd macrunner/app && THYLACINE_DISK_MAKER="$RUNNER_TEMP/out/disk/stratum-mkfs" cargo test --locked -- --ignored the_program_in_the_bundle 2>&1 | tail -n 12 | tee "$RUNNER_TEMP/maker"
+          grep -q 'makes_a_disk_and_its_key ... ok' "$RUNNER_TEMP/maker"
+      - name: disk maker's log
+        if: matrix.g.part == 'maker' && failure()
+        run: tail -n 60 "$RUNNER_TEMP/out/disk/log" || true
+      - uses: actions/upload-artifact@v4
+        if: matrix.g.part == 'updates' && always()
+        with:
+          name: shots
+          path: |
+            ${{ runner.temp }}/up/shot-*.png
+            ${{ runner.temp }}/up/run.*/said
+            ${{ runner.temp }}/up/run.*/windows
+          if-no-files-found: ignore
