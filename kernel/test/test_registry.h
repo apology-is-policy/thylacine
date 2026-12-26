@@ -778,6 +778,7 @@ void test_account_query_v2_reports_the_fid_triple(void);
 void test_account_fid_count_is_the_subtree_sum(void);
 void test_account_query_v1_writes_no_byte_past_168(void);
 void test_account_query_version_pairs_with_size(void);
+void test_account_a_ring_pays_for_what_it_keeps(void);
 void test_account_own_pages_stop_at_the_limit(void);
 void test_account_own_pages_see_what_is_set_aside(void);
 void test_account_own_limit_is_asked_before_the_pool(void);

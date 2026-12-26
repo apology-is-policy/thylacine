@@ -2212,6 +2212,7 @@ struct test_case g_tests[] = {
     { "account.fid_count_is_the_subtree_sum", test_account_fid_count_is_the_subtree_sum, false, NULL },
     { "account.query_v1_writes_no_byte_past_168", test_account_query_v1_writes_no_byte_past_168, false, NULL },
     { "account.query_version_pairs_with_size", test_account_query_version_pairs_with_size, false, NULL },
+    { "account.a_ring_pays_for_what_it_keeps", test_account_a_ring_pays_for_what_it_keeps, false, NULL },
     { "account.own_pages_stop_at_the_limit", test_account_own_pages_stop_at_the_limit, false, NULL },
     { "account.own_pages_see_what_is_set_aside", test_account_own_pages_see_what_is_set_aside, false, NULL },
     { "account.own_limit_is_asked_before_the_pool", test_account_own_limit_is_asked_before_the_pool, false, NULL },
