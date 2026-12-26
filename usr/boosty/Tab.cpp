@@ -156,8 +156,11 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
         from(info).pageCame(navigation);
     };
     navigationClient.didSameDocumentNavigation = [](WKPageRef, WKNavigationRef, WKSameDocumentNavigationType, WKTypeRef, const void* info) {
-        // One that the user asked for is told as lost behind this, for no page comes of it.
-        from(info).changed();
+        auto& tab = from(info);
+        // The user may ask for another place in the page that is there. No load comes of that, and the engine tells of it as the page's own doing.
+        if (tab.isAwaited() && URL { toString(adoptWK(WKPageCopyCommittedURL(tab.page()))) } == tab.m_requested)
+            tab.leaveRequest();
+        tab.changed();
     };
     navigationClient.didFinishNavigation = [](WKPageRef, WKNavigationRef, WKTypeRef, const void* info) {
         auto& tab = from(info);

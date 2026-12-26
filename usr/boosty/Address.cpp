@@ -67,6 +67,20 @@ static String searchAddress()
     return { };
 }
 
+// Every character that could end the words, or begin another part of the address.
+static String escapedForQuery(const String& words)
+{
+    StringBuilder escaped;
+    auto bytes = words.utf8();
+    for (auto byte : byteCast<uint8_t>(bytes.span())) {
+        if (isASCIIAlphanumeric(byte) || byte == '-' || byte == '.' || byte == '_' || byte == '~')
+            escaped.append(static_cast<char>(byte));
+        else
+            escaped.append('%', hex(byte, 2));
+    }
+    return escaped.toString();
+}
+
 static Destination searchFor(const String& words)
 {
     auto address = searchAddress();
@@ -80,7 +94,7 @@ static Destination searchFor(const String& words)
         return character == '/' || character == '?' || character == '#';
     }, host + 3);
     if (place != notFound && end != notFound && end < place && address.find("%s"_s, place + 2) == notFound) {
-        URL url { makeString(StringView { address }.left(place), encodeWithURLEscapeSequences(words), StringView { address }.substring(place + 2)) };
+        URL url { makeString(StringView { address }.left(place), escapedForQuery(words), StringView { address }.substring(place + 2)) };
         if (url.isValid() && !url.host().isEmpty() && (url.protocolIs("https"_s) || (url.protocolIs("http"_s) && isLocal(url))))
             return { WTF::move(url), { } };
     }

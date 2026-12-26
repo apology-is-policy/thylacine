@@ -32,6 +32,8 @@ addEventListener("keyup", event => {
 addEventListener("scroll", () => say(`scrolled to ${Math.round(scrollY)}`));
 addEventListener("resize", () => say(`size ${innerWidth} x ${innerHeight}`));
 addEventListener("focus", () => location.hash == "#focus" && say("focus"));
+if (location.hash == "#focus" && document.hasFocus())
+    say("focus");
 addEventListener("blur", () => location.hash == "#focus" && say("blur"));
 document.addEventListener("selectionchange", () => {
     const text = getSelection().toString();

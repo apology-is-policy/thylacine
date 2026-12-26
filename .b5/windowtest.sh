@@ -1,6 +1,7 @@
 #!/bin/bash
 # windowtest.sh BOOSTY PAGEPAINT DIR: the browser's window on a Linux machine, where it is drawn on paper (usr/boosty/PaperScreen.cpp): each run is one browser and
 # a script of what its user does. window.html says in its title what reached it, and a step "title" waits for that. DIR is new; it gets the pictures and each run's words.
+# With ONLY="run run" these alone.
 set -uo pipefail
 boosty=$1 pagepaint=$2; here=$(cd "$(dirname "$0")" && pwd); mkdir "$3" || exit 1; cd "$3" || exit 1; out=$PWD; red=0
 say() { if [ "$1" = 0 ]; then echo "WINDOW ok $2"; else echo "WINDOW RED $2"; red=$((red + 1)); fi; }
@@ -142,7 +143,7 @@ title selected words
 STEPS
 
 run focus "file://$page#focus" <<'STEPS'
-title the window's page
+title focus
 click 600 500
 focus 0
 title blur
@@ -307,7 +308,7 @@ title one: private
 STEPS
 
 # What the address line says, in each state that a tab can be in, and who gets what the user does then.
-evil=http://evil.localhost:$port bank=http://bank.localhost:$port
+evil=http://evil.localhost:$port bank=http://bank.localhost:$port; export BANK_PORT=:$port
 at="http://|evil.localhost|:$port/window.html"
 run asks "$evil/window.html#keys" <<STEPS
 title the window's page
@@ -387,7 +388,7 @@ type bank.localhost:$port/never
 key 28 13 0
 line http://|bank.localhost|:$port/never|none|asked
 sleep 1500
-sh for p in \$(pgrep -P \$BROWSER -f WebKitWebProcess); do [ \$p = \$PAGE ] || kill -9 \$p; done
+sh for p in \$(pgrep -P \$BROWSER WebKitWebProc); do [ \$p = \$PAGE ] || kill -9 \$p; done
 trouble This page did not load
 line! http://|bank.localhost|:$port/never|none|asked
 key 105 0 4
@@ -516,6 +517,7 @@ STEPS
 mkdir -p home-search/lib; printf '# mine\nsearch   http://localhost:%s/find?q=%%s\n' "$port" > home-search/lib/boosty
 run search "$page" <<STEPS
 goes two words => http://localhost:$port/find?q=two%20words
+goes a&b=c#d+e%s => http://localhost:$port/find?q=a%26b%3Dc%23d%2Be%25s
 title the window's page
 key 38 12 2
 type größe & maß?
@@ -584,11 +586,20 @@ shows about:blank => |about:blank||none
 shows blob:https://bank.example/1234 => |blob:|https://bank.example/1234|none
 STEPS
 
+tile() {
+    timeout 90 "$(dirname "$boosty")/tiletest" > tiletest.out 2>&1; local r=$?; [ "$r" = 0 ] && grep -q '^TILE END 0 red$' tiletest.out; say $? "tiletest: the window on Halcyon's display ($(grep -c '^TILE ok' tiletest.out) ok, it ended with $r)"; grep -v '^TILE ok' tiletest.out | head -n 12 | cut -c1-200
+}
+[ -z "${ONLY:-}" ] || names=${ONLY/tiletest/}
 printf '%s\n' $names | xargs -P 4 -I{} bash -c 'one {}'
 for name in $names; do
     r=$(cat "$name.rc"); [ "$r" = 0 ] && grep -q 'pictures shown' "$name.out" && ! grep -q 'waited too long\|not written\|no such step\|paper: wrong' "$name.out" && ! grep 'were not told of' "$name.out" | grep -qv 'paper: 0 pixels'
     say $? "$name$([ "$r" = 0 ] || echo ": it ended with $r")"; grep -E 'waited|not written|no such|wrong|not told of' "$name.out" | sort | uniq -c | cut -c1-200; head -n 5 "$name.err" | cut -c1-200
 done
+
+if [ -n "${ONLY:-}" ]; then
+    case " $ONLY " in *" tiletest "*) tile;; esac
+    echo "WINDOW END $red red"; [ "$red" = 0 ]; exit
+fi
 
 "$pagepaint" "file://$(realpath "$same")" pagepaint.png 1024 768 60 > pagepaint.out 2>&1; say $? "pagepaint paints the same page"
 python3 - pagepaint.png same.png 62 <<'PY'
@@ -619,7 +630,7 @@ print(f'{len(wrong)} of {w * h} points differ', wrong[:3], wrong[-3:]); sys.exit
 PY
 say $? "the page's rectangle in the window is pagepaint's picture"
 ! grep -l -E "keeps the host.s root|has no fonts|pages have no fonts|did not take its rules" ./*.err; say $? "every page left the host's root and found its fonts"
-"$(dirname "$boosty")/tiletest" > tiletest.out 2>&1; r=$?; [ "$r" = 0 ] && grep -q '^TILE END 0 red$' tiletest.out; say $? "tiletest: the window on Halcyon's display ($(grep -c '^TILE ok' tiletest.out) ok, it ended with $r)"; grep -v '^TILE ok' tiletest.out | head -n 12 | cut -c1-200
+tile
 ! grep -q 'it goes on' closes.out; say $? "a browser whose last page is closed ends"
 sleep 3; left=$(pgrep -c -f 'WebKit(Web|Network)Process'); [ "$left" = 0 ]; say $? "no helper process is left: $left"
 echo "WINDOW END $red red"; [ "$red" = 0 ]

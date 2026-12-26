@@ -229,7 +229,6 @@ int main()
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     WTF::initializeMainThread();
-    RunLoop::initializeMain();
 
     {
         Run run;
