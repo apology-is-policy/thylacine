@@ -7,6 +7,8 @@ code:
   - usr/joey/joey.c
   - tools/test-joey-owner.py
   - tools/host-tests/joey-owner.c
+  - tools/test-joey-warden.py
+  - tools/host-tests/joey-warden.c
 audit: hard
 guarded-by: [inv-i28, inv-i45]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -14,7 +16,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Session factory handoff
 
@@ -459,6 +461,14 @@ only) has joey sever it and make no check, so that the renderer always starts wi
 compositor there. Resident is a warden that said `READY`; one that said `STAYING` keeps
 drivers and no display ([[sub-warden]]).
 
+**The first open of `/srv/net` waits for a netd that warden starts again** (`joey_open_net`). The
+mount at `/net` finds a new netd by itself ([[sub-kernel-ninep-attach]]), but it has to be made
+once. Where the line of warden names netd (`joey_read_ready_line`), joey tries that open for 15 s;
+where it does not, once, and a machine without a network card loses no time. Both functions run
+over a mocked pipe, name and clock in `tools/test-joey-warden.py`; `net-again-boot`, whose lever
+(`thylacine.test-net-away`, a probes build only) has joey kill netd just before, shows it in a
+guest.
+
 The GPU seam's entire authority model keys on the connection: the owning
 connection gates every context and buffer resolve, and one context per
 connection *is* the [[inv-i45]] exposure bound. **A shared mount is one
@@ -527,6 +537,8 @@ pivot. A pre-pivot probe therefore sees `/bin` as its working directory (the
 **The `/net` probes are for QEMU's network.** They ask for its addresses and are boot-fatal,
 so joey first reads `/net/ipifc/0/status` and leaves them out, with a line that says so, where
 the address is another or there is none (`net_is_qemus`). `tools/test.sh` fails on that line.
+One of them writes, as the system, lines to the interface's `ctl` that netd has to refuse:
+an unknown verb, and addresses and gateways that no machine can have.
 
 **A tool that a person starts too gets the console as its output.** `console_tool` starts the network, time
 and measuring programs of the probe ladder with `/dev/cons` as fd 0, 1 and 2. They print to their descriptors, and
@@ -683,6 +695,9 @@ The capability grant is where the hardware-authority chain starts: joey
 holds `CAP_HW_CREATE` and confers it on exactly one child. `CAP_CSPRNG_READ`
 is needed because libsodium's `sodium_init` reaches `getrandom` before the
 mount can proceed.
+
+`coreutil-smoke` gets `SPAWN_PERM_MAY_POST_SERVICE` and no capability: it posts one
+file server of its own, whose file refuses what is written to it.
 
 `SPAWN_PERM_MAY_POST_SERVICE` is a *per-bit* delegation, distinct from
 console trust: it lets stratumd `bind()` onto `/srv/stratum-fs` and confers

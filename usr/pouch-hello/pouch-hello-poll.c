@@ -145,7 +145,16 @@ static void *write_late(void *fd) {
     return NULL;
 }
 
-int main(void) {
+// Started as "pouch-hello-poll sleeper": a byte after each of ten sleeps of 50 ms. joey reads
+// two of them and steps the wall clock back, which must not make the sleep under way longer.
+static int sleeper(void) {
+    for (int i = 0; i < 10; i++)
+        if (usleep(50 * 1000) != 0 || write(1, "z", 1) != 1) return 21;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "sleeper") == 0) return sleeper();
     int pipefd[2];
     if (sys_pipe_pair(pipefd) != 0) {
         printf("pouch-hello-poll: pipe failed: errno=%d\n", errno);

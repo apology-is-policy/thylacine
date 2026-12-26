@@ -14,10 +14,12 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
+use core::fmt::Write;
 use core::time::Duration;
 use libthyla_rs::env::{self, Args};
+use libthyla_rs::eprintln;
+use libthyla_rs::io::OutSink;
 use libthyla_rs::time::SystemTime;
-use libthyla_rs::{eprintln, println};
 
 const WDAY: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -61,9 +63,10 @@ fn run(args: Args) -> i64 {
         .unwrap_or(Duration::ZERO)
         .as_secs();
 
+    let mut out = OutSink::new();
     if want_epoch {
-        println!("{}", secs);
-        return 0;
+        let _ = writeln!(out, "{}", secs);
+        return out.finish("date", 0);
     }
 
     // Civil date from Unix seconds (UTC). Howard Hinnant's civil_from_days,
@@ -85,9 +88,10 @@ fn run(args: Args) -> i64 {
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
     let year = y + if m <= 2 { 1 } else { 0 };
 
-    println!(
+    let _ = writeln!(
+        out,
         "{} {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
         wday, year, m, d, hh, mm, ss
     );
-    0
+    out.finish("date", 0)
 }

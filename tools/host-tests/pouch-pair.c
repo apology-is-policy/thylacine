@@ -15,9 +15,10 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include "syscall.h"
+#include "_pouch_fd.h"
 #include "_pouch_net.h"
 #include "_pouch_pair.h"
-#include "_pouch_socket.h"
+#include "pouch-vector.h"
 
 enum { NONE, END, PIPE, CONN };
 #define FDS 16
@@ -103,9 +104,13 @@ static long k_read(int fd, void *p, size_t n) {
  }
  return (long)take(s, p, n);
 }
+static long v_read(int fd, void *p, size_t n, long off, int at) { (void)off; (void)at; return k_read(fd, p, n); }
+static long v_write(int fd, const void *p, size_t n, long off, int at) { (void)off; (void)at; return k_write(fd, p, n); }
 long mock_syscall(long nr, ...) {
- va_list ap; va_start(ap, nr); long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long); va_end(ap);
+ va_list ap; va_start(ap, nr); long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long), d = va_arg(ap, long), e = va_arg(ap, long); va_end(ap);
+ long r;
  switch (nr) {
+ case SYS_thyla_vector_io: return e & KVEC_AT ? -1 : kvec((int)a, (void *)b, (unsigned long)c, d, e, v_read, v_write);
  case SYS_write: return k_write((int)a, (const void *)b, (size_t)c);
  case SYS_read:  return k_read((int)a, (void *)b, (size_t)c);
  case SYS_close: return k_close((int)a);
@@ -115,12 +120,14 @@ long mock_syscall(long nr, ...) {
   if (!live((int)a)) return -EBADF;
   fds[a].nowait = b != 0; return 0;
  case SYS_thyla_fd_devclass: return !live((int)a) ? -EBADF : fds[a].kind == END ? 'y' : fds[a].kind == CONN ? 's' : '|';
+ case SYS_poll: { int was = polls; r = mock_poll((struct pollfd *)a, (nfds_t)b, (int)c); polls = was; return r; }
  case SYS_srv_peer:
   if (!live((int)a) || fds[a].kind != CONN) return -EINVAL;
   ((unsigned long *)b)[0] = 77; ((unsigned *)b)[6] = 1000; ((unsigned *)b)[7] = 1001; return 0;
  }
  stuck++; return -ENOSYS;
 }
+long __pouch_at(int fd, long r) { (void)fd; return r; }
 long mock_ret(long r) { if (r < 0) { errno = (int)-r; return -1; } return r; }
 void mock_hypha(long *x0, long *x1) {
  long flags = *x0; cap = (size_t)*x1;
@@ -153,9 +160,6 @@ int mock_poll(struct pollfd *p, nfds_t n, int ms) {
  if (n == 1 && live(p->fd) && fds[p->fd].kind == END && !ends[!fds[p->fd].side]) p->revents = POLLHUP;
  return p->revents != 0;
 }
-
-static struct pouch_sock_slot slot;
-struct pouch_sock_slot *pouch_sock_resolve(int fd) { return fd == (POUCH_SOCK_TAG | 1) ? &slot : 0; }
 
 /* No conversation of netd's is here: _pouch_net.h's answers for the other sockets. The
  * calls themselves, tools/test-pouch-net.py tests. */
@@ -220,6 +224,10 @@ int main(void) {
  CASE("stream-long-write", t_write(p[0], big, sizeof big) == (ssize_t)sizeof big);
  while (in[1].n) sunk += take(1, sink + sunk, sizeof sink - sunk);
  CASE("stream-long-write-bytes", sunk == sizeof big && !memcmp(sink, big, sizeof big) && !stuck);
+ pair(SOCK_STREAM); drains = 1; struct iovec parts[3] = { { big, 5000 }, { 0, 0 }, { big + 5000, sizeof big - 5000 } };
+ CASE("stream-long-vector", t_writev(p[0], parts, 3) == (ssize_t)sizeof big);
+ while (in[1].n) sunk += take(1, sink + sunk, sizeof sink - sunk);
+ CASE("stream-long-vector-bytes", sunk == sizeof big && !memcmp(sink, big, sizeof big) && !stuck);
  pair(SOCK_STREAM); fds[p[0]].nowait = 1;
  CASE("stream-long-write-short-when-full", t_write(p[0], big, sizeof big) == 16384 && is(t_write(p[0], big, sizeof big), EAGAIN));
  pair(SOCK_STREAM); k_close(p[1]);
@@ -237,6 +245,10 @@ int main(void) {
  CASE("packet-exact", t_recvmsg(p[0], &m, 0) == 6 && !memcmp(got, "second", 6) && m.msg_flags == 0);
  put(0, "whole", 5); v.iov_len = 1; int cut;
  CASE("packet-real-length", __pouch_pair_recv(p[0], &v, 1, MSG_TRUNC, &cut) == 5 && cut && !in[0].n);
+ put(0, big, 32768);
+ CASE("packet-longest-cut", __pouch_pair_recv(p[0], &v, 1, MSG_TRUNC, &cut) == 32768 && cut && got[0] == big[0] && !in[0].n);
+ put(0, "whole", 5);
+ CASE("packet-no-room", __pouch_pair_recv(p[0], 0, 0, 0, &cut) == 0 && cut && !in[0].n);
  put(0, "abcdefg", 7); struct iovec two[2] = { { got, 3 }, { got + 100, 2 } };
  CASE("packet-cut-scattered", __pouch_pair_recv(p[0], two, 2, 0, &cut) == 5 && cut && !memcmp(got, "abc", 3) && !memcmp(got + 100, "de", 2) && !in[0].n);
  put(0, big, 32768); v.iov_base = got; v.iov_len = sizeof got;
@@ -289,7 +301,7 @@ int main(void) {
  CASE("not-a-socket", is(__pouch_pair_send(q, &one, 1, 0), ENOTSOCK) && is(__pouch_pair_recv(q, &v, 1, 0, &cut), ENOTSOCK));
  CASE("no-descriptor", is(__pouch_pair_send(14, &one, 1, 0), EBADF) && is(t_write(14, big, 1), EBADF));
  reset(); fds[5].kind = CONN; memcpy(came, "0123456789abcdefghijklmnopq", ncame = 27); v.iov_len = 4;
- CASE("accepted-kind", __pouch_pair_of(5, &t) == 0 && t.accepted && t.type == SOCK_STREAM);
+ CASE("accepted-kind", __pouch_pair_of(5, &t) == 0 && t.kind == POUCH_UNIX_CONN && t.type == SOCK_STREAM);
  CASE("accepted-short-keeps-rest", __pouch_pair_recv(5, &v, 1, 0, &cut) == 4 && !cut && !memcmp(got, "0123", 4) && ncame == 23);
  CASE("accepted-dontwait", is(__pouch_pair_recv(5, &v, 1, MSG_DONTWAIT, &cut), EOPNOTSUPP) && ncame == 23 && !fds[5].nowait);
  CASE("accepted-dontwait-send", is(__pouch_pair_send(5, &one, 1, MSG_DONTWAIT), EOPNOTSUPP) && !sunk);
@@ -309,8 +321,6 @@ int main(void) {
  CASE("pair-peer", option(p[0], SO_RCVBUF) == 32768 && is(t_getsockopt(p[0], SOL_SOCKET, SO_PEERCRED, &who, &wl), ENOPROTOOPT));
  fds[q].kind = PIPE;
  CASE("options-no-socket", option(q, SO_TYPE) == -1 && errno == ENOTSOCK && is(t_getsockopt(q, SOL_SOCKET, SO_PEERCRED, &who, &wl), ENOTSOCK));
- slot = (struct pouch_sock_slot){ .state = 0, .kernel_fd = 5 };
- CASE("slot-options", option(POUCH_SOCK_TAG | 1, SO_TYPE) == -1 && errno == ENOPROTOOPT && is(t_getsockopt(POUCH_SOCK_TAG | 1, SOL_SOCKET, SO_PEERCRED, &who, &wl), ENOTCONN));
  reset();
  printf("tests=%d failures=%d\n", checks, failures); return !!failures;
 }

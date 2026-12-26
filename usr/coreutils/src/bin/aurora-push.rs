@@ -22,8 +22,7 @@ use alloc::format;
 use alloc::string::String;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::File;
-use libthyla_rs::io::Read;
-use libthyla_rs::t_write;
+use libthyla_rs::io::{OutSink, Read};
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
@@ -108,6 +107,7 @@ fn run(args: Args) -> i64 {
     // An absent/unreadable file still pushed the reset above -- the normal
     // no-per-user-config case.
 
-    let _ = unsafe { t_write(1, out.as_ptr(), out.len()) };
-    0
+    let mut sink = OutSink::new();
+    sink.put_whole(out.as_bytes());
+    sink.finish("aurora-push", 0)
 }

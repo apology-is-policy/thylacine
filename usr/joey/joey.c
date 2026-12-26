@@ -167,8 +167,9 @@ static const char *joey_daemon_name(long pid) {
 // The first line on a readiness pipe, read to its newline: 1 for "READY", 2 for
 // "STAYING" (a warden that stays, and keeps no compositor), 0 for an end of file
 // before any byte (the writer exited without a line), -1 for any other line, a line
-// longer than the buffer, or a read error.
-static int joey_read_ready_line(long fd) {
+// longer than the buffer, or a read error. Behind the word, each after a blank, stand
+// the services that warden starts again under their names: *netd, whether netd is one.
+static int joey_read_ready_line(long fd, int *netd) {
     char line[64];
     unsigned int got = 0;
     for (;;) {
@@ -176,15 +177,49 @@ static int joey_read_ready_line(long fd) {
         if (n == 0) return got == 0 ? 0 : -1;
         if (n < 0) return -1;
         if (line[got] == '\n') break;
-        if (++got == sizeof(line)) return -1;
+        if (line[got] == '\0' || ++got == sizeof(line)) return -1;
     }
+    line[got] = '\0';
     static const char *const words[] = { "READY", "STAYING" };
+    static const char name[] = "netd";
+    *netd = 0;
     for (int w = 0; w < 2; w++) {
         unsigned int i = 0;
-        while (i < got && words[w][i] == line[i] && line[i]) i++;
-        if (i == got && words[w][i] == '\0') return w + 1;
+        while (words[w][i] && words[w][i] == line[i]) i++;
+        if (words[w][i] || (line[i] && line[i] != ' ')) continue;
+        while (line[i]) {
+            unsigned int n = 0;
+            i++;
+            while (name[n] && line[i + n] == name[n]) n++;
+            if (!name[n] && (!line[i + n] || line[i + n] == ' ')) *netd = 1;
+            while (line[i] && line[i] != ' ') i++;
+        }
+        return w + 1;
     }
     return -1;
+}
+
+// How long the first open of /srv/net is tried again while warden keeps netd: the back-off
+// and a start (warden gives one 10 s), with room.
+#define NET_OPEN_SEC     15
+#define NET_OPEN_PACE_US 200000L
+
+// The root of netd's tree, or an error. A mount finds a new netd by itself
+// (docs/NET-SUPERVISION-DESIGN.md), but there has to be one: a netd that dies before this
+// first open would leave the machine without /net until it is started again.
+static long joey_open_net(int kept) {
+    struct t_timespec t0 = { 0, 0 }, now = { 0, 0 };
+    (void)t_clock_gettime(T_CLOCK_MONOTONIC, &t0);
+    unsigned int pacer = 0;
+    for (long i = 0;; i++) {
+        long root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/net", 8, T_OREAD);
+        if (root >= 0 || !kept) return root;
+        if (i == 0) t_putstr("joey: /srv/net is away; waiting for warden to start netd again\n");
+        (void)t_clock_gettime(T_CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - t0.tv_sec >= NET_OPEN_SEC ||
+            i >= NET_OPEN_SEC * 1000000L / NET_OPEN_PACE_US) return root;
+        (void)t_torpor_wait(&pacer, 0u, NET_OPEN_PACE_US);
+    }
 }
 
 // What the boot check of the compositor's tree found.
@@ -272,6 +307,45 @@ static void joey_test_sever_compositor(void) {
                       : "joey: test-boot-sever: no compositor to sever\n");
     if (ctl >= 0) (void)t_close(ctl);
     if (root >= 0) (void)t_close(root);
+}
+
+// Test lever (net-again-boot): just before joey opens /srv/net, netd is killed. Its pid
+// is one of the first after warden's, whose child it is: a kernel that ran its own tests
+// first has given out thousands before either.
+static void joey_test_net_away(void) {
+    static const char lever[] = "thylacine.test-net-away", self[] = "/netd";
+    if (!bootarg_has(lever, sizeof(lever) - 1)) return;
+    long killed = 0, first = 2;
+    for (unsigned int i = 0; i < g_joey_daemon_count; i++)
+        if (g_joey_daemons[i].name[0] == 'w') first = g_joey_daemons[i].pid + 1;   // "warden"
+    for (long pid = first; pid < first + 254 && !killed; pid++) {
+        char path[32] = "/proc/", exe[64], digits[16];
+        unsigned int at = 6;
+        for (const char *d = itoa_dec(pid, digits, sizeof(digits)); *d && at < 24; d++) path[at++] = *d;
+        for (unsigned int i = 0; i < 4; i++) path[at + i] = "/exe"[i];
+        long fd = t_open(T_WALK_OPEN_FROM_ROOT, path, at + 4, T_OREAD);
+        long n = fd < 0 ? -1 : t_read(fd, exe, sizeof(exe));
+        if (fd >= 0) (void)t_close(fd);
+        const long tail = sizeof(self) - 1;
+        int same = n >= tail;
+        for (long i = 0; same && i < tail; i++) same = exe[n - tail + i] == self[i];
+        if (!same) continue;
+        for (unsigned int i = 0; i < 4; i++) path[at + i] = "/ctl"[i];
+        fd = t_open(T_WALK_OPEN_FROM_ROOT, path, at + 4, T_OWRITE);
+        if (fd >= 0 && t_write(fd, "kill", 4) == 4) killed = pid;
+        if (fd >= 0) (void)t_close(fd);
+    }
+    // Until its name is gone; warden's next one takes longer than this to post it.
+    long root = -1;
+    unsigned int pacer = 0;
+    for (int i = 0; killed && i < 200; i++) {
+        root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/net", 8, T_OREAD);
+        if (root < 0) break;
+        (void)t_close(root);
+        (void)t_torpor_wait(&pacer, 0u, 10000L);
+    }
+    t_putstr(killed && root < 0 ? "joey: test-net-away: netd was killed, and its name is gone\n"
+                                : "joey: test-net-away: FAILED\n");
 }
 
 // joey_daemon_registry_selftest -- #80. No daemon dies in a healthy boot, so
@@ -2503,7 +2577,9 @@ static int do_git_workflow_gate(void) {
 // any failure (which fails the boot -- the suite is a boot gate).
 static int do_native_coreutil_smoke(void) {
     static const char cs_name[] = "coreutil-smoke";
-    long cs_pid = t_spawn(cs_name, sizeof(cs_name) - 1);
+    // It posts one service, a file server that refuses what is written to it.
+    long cs_pid = t_spawn_with_perms(cs_name, sizeof(cs_name) - 1, NULL, 0, 0,
+                                     T_SPAWN_PERM_MAY_POST_SERVICE);
     if (cs_pid <= 0) {
         t_putstr("joey: t_spawn(\"coreutil-smoke\") FAILED\n");
         return -1;
@@ -2810,6 +2886,38 @@ out:
 }
 #endif /* THYLA_DEV_ACCOUNTS && !THYLA_BOOT_PROBES */
 
+#if THYLA_BOOT_PROBES
+// Start pouch-hello-poll's sleeper and return its pid once it has slept twice, with *asleep
+// set: it is then in one of its next sleeps. *rd is the reader of its bytes, which it needs
+// to its end; -1 when there is none.
+static long clock_sleeper_start(int *asleep, long *rd) {
+    static const char name[] = "/bin/pouch-hello-poll";
+    static const char argv[] = "pouch-hello-poll\0sleeper";
+    long wr = -1;
+    *rd = -1;
+    if (t_pipe(rd, &wr) < 0) return -1;
+    unsigned int fds[3] = { (unsigned int)wr, (unsigned int)wr, (unsigned int)wr };
+    struct t_sys_spawn_args req = {
+        .name_va       = (unsigned long)name,
+        .argv_data_va  = (unsigned long)argv,
+        .fd_list_va    = (unsigned long)fds,
+        .name_len      = sizeof(name) - 1,
+        .argv_data_len = sizeof(argv),
+        .argc          = 2,
+        .fd_count      = 3,
+    };
+    long pid = t_spawn_full_argv(&req);
+    (void)t_close(wr);
+    // Bounded, so that a program that says nothing fails the boot instead of holding it.
+    struct pollfd pfd = { .fd = (int)*rd, .events = POLLIN, .revents = 0 };
+    int told = 0;
+    char z;
+    while (pid > 0 && told < 2 && t_poll(&pfd, 1, 20000) == 1 && t_read(*rd, &z, 1) == 1) told++;
+    *asleep = told == 2;
+    return pid;
+}
+#endif /* THYLA_BOOT_PROBES (the clock's sleeper) */
+
 // A-1.7: corvus bringup -- spawn /sbin/corvus handing it `storage_dup_fd`
 // (a R|W-no-TRANSFER storage-root capability) at fd 0, then drive the
 // verb-protocol E2E over /srv/corvus. Moved out of main + called
@@ -3019,6 +3127,9 @@ static int do_corvus_bringup(long storage_dup_fd) {
     // (project the saved wall time forward by the elapsed monotonic so the wall
     // clock stays coherent for the rest of bringup). RAM-only -- nothing persists,
     // so it is safe to run every boot, incl. cross-reboot / smp-multiboot.
+    // The restoring is a step BACK of 1000 seconds, and a Pouch program sleeps
+    // 50 ms at a time across it: a sleep is an interval, whatever the wall clock
+    // does, so the program is soon over.
     {
         struct t_timespec mono0, real0;
         if (t_clock_gettime(T_CLOCK_MONOTONIC, &mono0) == 0 &&
@@ -3027,11 +3138,25 @@ static int do_corvus_bringup(long storage_dup_fd) {
             long src = t_clock_settime(T_CLOCK_REALTIME, &step);
             struct t_timespec after;
             (void)t_clock_gettime(T_CLOCK_REALTIME, &after);
+            int asleep = 0;
+            long asleep_rd = -1;
+            long sleeper = clock_sleeper_start(&asleep, &asleep_rd);
             struct t_timespec mono1;
             (void)t_clock_gettime(T_CLOCK_MONOTONIC, &mono1);
-            struct t_timespec restore = { real0.tv_sec + (mono1.tv_sec - mono0.tv_sec),
-                                          real0.tv_nsec };
-            (void)t_clock_settime(T_CLOCK_REALTIME, &restore);
+            long gone = (mono1.tv_sec - mono0.tv_sec) * 1000000000L
+                      + (mono1.tv_nsec - mono0.tv_nsec) + real0.tv_nsec;
+            struct t_timespec restore = { real0.tv_sec + gone / 1000000000L,
+                                          gone % 1000000000L };
+            long back = t_clock_settime(T_CLOCK_REALTIME, &restore);
+            int slept = -1;
+            long reaped = sleeper > 0 ? reap_bounded(sleeper, &slept, 20) : -1;
+            if (asleep_rd >= 0) (void)t_close(asleep_rd);
+            if (reaped > 0 && slept == 0 && asleep && back == 0) {
+                t_putstr("joey: a Pouch program's sleep is no longer for a clock set back OK\n");
+            } else {
+                t_putstr("joey: a Pouch program's sleep across a clock set back FAILED\n");
+                return 1;
+            }
             if (src == 0 && after.tv_sec >= step.tv_sec &&
                 after.tv_sec < step.tv_sec + 5) {
                 t_putstr("joey: net-7a SYS_CLOCK_SETTIME round-trip OK\n");
@@ -9116,6 +9241,7 @@ static int joey_main(void) {
     // crash-probe (the 5e-2 restart loop). Those stay opt-in: only a probes
     // build passes --with-fixtures, so a shipped box binds real hardware only.
     int compositor_kept = 0;   // warden is resident and keeps one
+    int netd_kept = 0;         // or netd
     {
         static const char wd_name[] = "warden";
 #if THYLA_BOOT_PROBES
@@ -9177,7 +9303,7 @@ static int joey_main(void) {
         // The drivers it binds outlive it and are born under what it was born under.
         if (joey_service_is_on_its_account(wd_pid) != 0) return 1;
 #endif
-        int wd_ready = joey_read_ready_line(wd_rd);
+        int wd_ready = joey_read_ready_line(wd_rd, &netd_kept);
         (void)t_close(wd_rd);
         if (wd_ready < 0) {
             t_putstr("joey: /warden FAILED (its readiness pipe carried no READY line)\n");
@@ -11013,7 +11139,10 @@ static int joey_main(void) {
             // network namespace. A missing /srv/net (netd gave up / no NIC) is
             // NON-FATAL: /net is simply absent, the box still boots.
             {
-                long net_root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/net", 8, T_OREAD);
+#if THYLA_BOOT_PROBES
+                joey_test_net_away();
+#endif
+                long net_root = joey_open_net(netd_kept);
                 if (net_root >= 0) {
                     long mk = t_walk_create(T_WALK_OPEN_FROM_ROOT, "net", 3, T_OREAD,
                                             T_WALK_CREATE_DMDIR | 0755u);
@@ -11548,20 +11677,32 @@ static int joey_main(void) {
                             t_putstr("joey: net-4c PROBE ipifc local FAILED\n");
                             return 1;
                         }
-                        // The 9P ctl-write path: a malformed verb is REJECTED
-                        // (a guaranteed no-op -- ipifc_ctl rejects the verb before
-                        // any mutation, so the live config is untouched). This
-                        // exercises the wire write -> netd h_write -> ipifc_ctl ->
-                        // Rlerror path without disturbing networking; a real
-                        // `add`/`remove` is proven by netd's in-guest E2E.
-                        long cf = t_open(T_WALK_OPEN_FROM_ROOT,
-                                         "/net/ipifc/0/ctl", 16, T_ORDWR);
-                        static const char bogus[] = "bogus-verb";
-                        long cw = (cf >= 0) ? t_write(cf, bogus, sizeof(bogus) - 1) : 0;
-                        if (cf >= 0) (void)t_close(cf);
-                        if (cf < 0 || cw >= 0) {
-                            t_putstr("joey: net-4c PROBE ipifc ctl reject FAILED\n");
-                            return 1;
+                        // The 9P ctl-write path, which is the system's alone (mode
+                        // 0644): a malformed verb is REJECTED, and so is an address
+                        // or a gateway that no machine can have, which once ended
+                        // netd. ipifc_ctl rejects each before any mutation, so the
+                        // live config is untouched; a real `add`/`remove` is proven
+                        // by netd's in-guest E2E.
+                        static const char *const refused[] = {
+                            "bogus-verb",
+                            "add 224.0.0.1 24",
+                            "add 255.255.255.255 24",
+                            "add 0.0.0.0 24",
+                            "add 10.0.2.15 0",
+                            "add 10.0.2.15 24 239.1.1.1",
+                            "add 10.0.2.15 24 0.0.0.0",
+                        };
+                        for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+                            long cf = t_open(T_WALK_OPEN_FROM_ROOT,
+                                             "/net/ipifc/0/ctl", 16, T_ORDWR);
+                            size_t cn = 0;
+                            while (refused[i][cn]) cn++;
+                            long cw = (cf >= 0) ? t_write(cf, refused[i], cn) : 0;
+                            if (cf >= 0) (void)t_close(cf);
+                            if (cf < 0 || cw >= 0) {
+                                t_putstr("joey: net-4c PROBE ipifc ctl reject FAILED\n");
+                                return 1;
+                            }
                         }
                         t_putstr("joey: net-4c PROBE OK (ipifc status addr=10.0.2.15 "
                                  "dhcp gw=10.0.2.2; ndb ip=10.0.2.15 dns; local addr; "

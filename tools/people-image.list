@@ -1,0 +1,285 @@
+# What an image for people (FIRST_START=y) holds: vote M139. tools/people-image.py reads this and says how.
+# A new program or a new path in the pool needs a line here, or no image is made: `in` if a person uses it or the
+# system needs it, `out` if it is a test, a measurement, a demonstration or somebody else's work. What is `in` has to be
+# there as well: an image for people that lacks one of these is refused, so what a setting of the build brings is `in`
+# only if configs/people.config has that setting. A name that ends in a slash lets in all that is below it, so it stands
+# only where one tool or one directory of this repository makes the whole of it.
+
+# The system, as joey, login, the warden and the session start it.
+in bin/joey
+in bin/system.key
+in bin/stratumd
+in bin/corvus
+in bin/founding
+in bin/login
+in bin/newns
+in bin/warden
+in bin/virtio-mmio-source
+in bin/netdev-driver
+in bin/netd
+in bin/nocturned
+in bin/virtio-serial
+in bin/lictor
+in bin/tapestryd
+in bin/aurora
+in bin/aurora-push
+in bin/ptyfs
+in bin/ptyhost
+in bin/diorama
+in bin/imperium
+in bin/power-key
+in bin/fshalt
+in bin/ut
+in lib/libc.so
+
+# Halcyon, and what one works with in it.
+in bin/halcyon
+in bin/halcyond
+in bin/kaua-term
+in bin/nora
+in bin/prowl
+in bin/lantern
+in bin/manual
+in bin/view
+in bin/view-decode
+in bin/gallery
+in bin/nocturne-vol
+in bin/viv
+in bin/dosbox-x
+
+# The tools.
+in bin/basename
+in bin/cat
+in bin/chmod
+in bin/clear
+in bin/cmp
+in bin/cp
+in bin/cut
+in bin/date
+in bin/dirname
+in bin/echo
+in bin/env
+in bin/false
+in bin/grep
+in bin/head
+in bin/hexdump
+in bin/id
+in bin/ls
+in bin/mkdir
+in bin/mv
+in bin/ns
+in bin/pelt
+in bin/ps
+in bin/pwd
+in bin/qid
+in bin/realm
+in bin/realpath
+in bin/rm
+in bin/rmdir
+in bin/seq
+in bin/sleep
+in bin/sort
+in bin/stat
+in bin/tail
+in bin/tee
+in bin/touch
+in bin/tr
+in bin/true
+in bin/uname
+in bin/uniq
+in bin/wc
+in bin/which
+in bin/whoami
+in bin/yes
+
+# The net's.
+in bin/con
+in bin/curl
+in bin/dial
+in bin/haul
+in bin/httpd
+in bin/https
+in bin/ipconfig
+in bin/nc
+in bin/netstat
+in bin/nslookup
+in bin/ping
+in bin/sntp
+in bin/tcpproxy
+in bin/wget
+
+# The pool.
+in /thylacine-version
+in /etc/ssl/certs/ca-certificates.crt
+in /lib/aurora/config
+in /lib/beacon/verbs
+in /lib/dosbox-x/dosbox-x.conf
+in /lib/halcyon/layouts/default
+in /lib/halcyon/profile
+in /lib/halcyon/session
+out /lib/halcyon/theme.toml        # HALCYON_THEME's: people have Halcyon's own look, and themes to choose from
+in /lib/halcyon/themes/
+in /lib/ndb/local
+in /manual/
+in /deck/                          # the manual's page on lantern shows them
+in /var/lib/corvus/unfounded
+in /goroot/VERSION
+in /goroot/go.env
+in /goroot/bin/ambush
+in /goroot/bin/go
+in /goroot/bin/gofmt
+in /goroot/bin/gopls
+in /goroot/bin/nora-demo           # the help in nora names it
+out /goroot/bin/ambush-child
+in /goroot/demo/
+in /goroot/lib/                    # these three are the fork's checkout, which has to be clean (tools/build.sh)
+in /goroot/src/
+in /goroot/pkg/include/
+in /goroot/pkg/tool/thylacine_arm64/asm
+in /goroot/pkg/tool/thylacine_arm64/buildid
+in /goroot/pkg/tool/thylacine_arm64/compile
+in /goroot/pkg/tool/thylacine_arm64/cover
+in /goroot/pkg/tool/thylacine_arm64/link
+in /goroot/pkg/tool/thylacine_arm64/pack
+in /goroot/pkg/tool/thylacine_arm64/vet
+
+# The system's own identity, whose passphrase is in this repository.
+out /var/lib/corvus/system-wrap
+out /var/lib/corvus/system-recovery-wrap
+
+# Tests and what they need.
+out bin/alloc-smoke
+out bin/ambush                     # the one that people have is in /goroot/bin
+out bin/ambush-*
+out bin/argv-smoke
+out bin/argwidth-probe
+out bin/attach-probe
+out bin/builtin-test.rc
+out bin/burrow-torture
+out bin/bus-probe-child
+out bin/capacity-probe
+out bin/caps-probe
+out bin/coreutil-smoke
+out bin/crash-probe
+out bin/dap-probe
+out bin/debug-child
+out bin/debug-probe
+out bin/diorama-probe
+out bin/dosbox-x.conf
+out bin/DX2C.COM
+out bin/DX3K.COM
+out bin/exec-empty
+out bin/exec-notelf
+out bin/exec-probe
+out bin/exec-wx
+out bin/fork-probe
+out bin/fs-mut-smoke
+out bin/go-*
+out bin/heap-probe
+out bin/hello
+out bin/hello-rs
+out bin/hwbp-verify
+out bin/imperium-probe
+out bin/irq-probe
+out bin/jc-probe
+out bin/jit-prover
+out bin/kaua-term-probe
+out bin/legate-prover
+out bin/loom-*
+out bin/lsp-probe
+out bin/mac-line-probe
+out bin/menagerie-probe
+out bin/mmio-probe
+out bin/mycelium-probe
+out bin/net-echo
+out bin/nocturne-capture-probe
+out bin/nocturne-probe
+out bin/nocturne-tap-probe
+out bin/nocturne-vol-probe
+out bin/parley-echo
+out bin/parley-probe
+out bin/pipe-probe
+out bin/pipe-sink
+out bin/pipe-src
+out bin/pouch-hello*
+out bin/protect-guard-child
+out bin/protect-probe
+out bin/pty-probe
+out bin/r1hello
+out bin/ring-voice-probe
+out bin/sdl-audio-probe
+out bin/sdl-probe
+out bin/srvfull-probe
+out bin/stack-child
+out bin/stack-probe
+out bin/stratumd-stub
+out bin/stub-driver
+out bin/stub-fs-probe
+out bin/stub-walk-probe
+out bin/susp-mask-child
+out bin/symlink-probe
+out bin/tapestry-battery
+out bin/thread-fault-probe
+out bin/thread-probe
+out bin/thylacine-venus-prove
+out bin/thylacine-vk-sdl-prove
+out bin/tls-smoke
+out bin/u-*
+out bin/version
+out bin/virtio-blk-probe
+out bin/virtio-blk-rw
+out bin/virtio-gpu                 # lictor drives the display and the input
+out bin/virtio-input
+out bin/virtio-net-arp
+out bin/virtio-net-loop
+out bin/virtio-net-probe
+out bin/viv-pheno-probe
+out bin/viv-probe
+out bin/warp-prove
+out bin/welcome
+out lib/libdlprobe.so
+out /chase-w2
+out /go-cache/
+out /go4c/
+out /lib/aurora/osc-newline-attack
+out /lib/halcyon/renderer          # the console renderer that leaves the serial line on
+out /lib/pouch-links/
+out /lib/shcompat/                 # for the busybox of /vivarium
+out /test-large.png
+out /test.jpg
+out /test.png
+out /vivarium/
+
+# Measurements.
+out bin/cpubench
+out bin/fsbench
+out bin/irq-bench
+out bin/netperf
+out bin/nettest
+out bin/tlsperf
+out bin/weft-bench
+
+# Demonstrations, and others' work.
+out bin/fun.ut
+out bin/net-demo.ut
+out bin/quarry                     # it starts the Quakes below
+out bin/tapestry-demo
+out bin/tyr-glquake
+out bin/tyr-quake
+out bin/vkquake
+out /duke3d/
+out /quake/
+out /tombraider/
+
+# Not in the vote: what an image for people does not have today.
+out bin/make                       # its recipes want a /bin/sh, which only the busybox of /vivarium is
+out /clade/
+out /storm/
+out /webkit/
+out /etc/fonts/
+out /lib/font/
+out /usr/bin/fc-match
+out /usr/share/fontconfig/
+out /usr/share/xml/fontconfig/
+out /var/icu_tests/
+out /var/lib_tests/

@@ -1026,8 +1026,11 @@ paragraphs at the rows, not ceiling asserts, which `< 109` would fail).
 the subset musl's DEFAULT (non-robust, non-PI) mutex + cond + join emit, verified
 against `third_party/musl` 1.2.5. The private bit is *discarded*: all peers share
 one AddrSpace, so torpor's `(proc, addr)` key already scopes the wait. `WAIT`
-converts musl's RELATIVE `timespec` to torpor microseconds (clamped to the 1-hour
-ceiling before the multiply, so a huge `tv_sec` cannot overflow). **`REQUEUE` has
+converts musl's RELATIVE `timespec` to torpor microseconds, rounded up
+(`vivarium_futex_wait_us`). torpor takes an hour at most: a longer time is cut to
+that before the multiply, and the end of a cut wait is answered 0, a spurious wake,
+because the caller's own deadline is not over
+(`vivarium_futex_wait_answer`). **`REQUEUE` has
 no torpor primitive and is emulated as `torpor_wake(uaddr, val+val2)`** — a
 CORRECT implementation, not an approximation: `FUTEX_WAIT` is spurious-wake-
 tolerant by contract, so a woken-not-requeued waiter re-checks its word and
@@ -3033,8 +3036,8 @@ is a bounded client loop.** There is no third idiom.
      table of answers for the last component. They answered `EINVAL` for every
      `.`, `..` and root, and `ENOTDIR` for every rename with an ending `/`,
      where Linux has `EISDIR` / `EBUSY` / `ENOTEMPTY` and allows a directory's
-     `rename("d/", "e")`; now they answer as Linux does, but for `rmdir("..")`
-     (`EEXIST`).
+     `rename("d/", "e")`; now they answer as Linux does (`rmdir("..")` since vote
+     223: `ENOTEMPTY`).
 
 **Documented degradations (loud or cosmetic, none silent-wrong):**
 - A **dangling** final symlink + `O_CREAT` answers EEXIST where Linux creates
@@ -3849,7 +3852,6 @@ degradation; anything that changes what the guest can *reach* is not, and is OUT
 | **Memory protection is advisory below `PROT_EXEC`** (§6.21) | Thylacine anonymous memory is always RW/XN and there is no prot-mutation syscall (an I-12 design choice), so a phenotyped `mmap` grants read+write whatever `prot` asks. Guard pages are therefore **not protective**, and a `PROT_READ` mapping is writable. `mprotect` answers `ENOSYS`, which musl anticipates (`mallocng/malloc.c:92`). `PROT_EXEC` is refused outright rather than degraded — that is I-42/`CAP_JIT` territory. Self-harm only: the pages are the guest's own. **ENDED at B-1a (landed 2026-09-23): `burrow_protect` (ARCH §6.5) makes the mint exact and 226 a translated row — guard pages ARE protective and a `PROT_READ` mapping is read-only under the Linux phenotype now. The row stays as the record of the degradation and its sanction.** |
 | **`exit(N)` is boolean** (task #91) | Any nonzero status reports 1, a Thylacine-wide v1.0 property (`sys_exit_group_handler` collapses to `exits("fail")`). A shell reading `$?` in a container sees 0-or-1 |
 | **`lseek` on a non-seekable fd reports `EPERM`, not `ESPIPE`** (V-8 F1, tasks #100/#106) | The refusal is CORRECT — a pipe, socket or `/proc` file is not seekable and the call must fail — but the code naming it is wrong. `T_E_SPIPE` (29) is not in the errno registry and appending one is signoff-bearing, so `sys_lseek_handler`'s non-seekable arm still returns a bare `-1`, which stock musl's `__syscall_ret` reads as `errno = 1` = `EPERM`. Substituting `EINVAL` would be the "differently wrong" answer #100 explicitly declined: a caller that special-cases `ESPIPE` (the standard "this stream is not seekable, fall back to reading forward" idiom) sees a permission error instead and may report it as one. `pread`/`pwrite` carry the same residual in `spoor_read_on`/`spoor_write_on` but are not table rows yet, so today only `lseek` is reachable from a guest. Every OTHER error on the T1 byte-I/O surface names itself correctly as of #100 |
-| **`recvmsg` with more than 1024 entries reports `EINVAL`, not `EMSGSIZE`** (B-3k) | The refusal is Linux's, its name is not: 90 is not in the errno registry and appending one is signoff-bearing. `readv` and `writev` answer `EINVAL` on Linux too |
 | **`/proc/self` names the mounter** (task #90) | The per-container diorama reports `viv` rather than the reading Proc |
 | **A handler's `ucontext` carries no FPSIMD record** (§6.22, task #96) | **NARROWED at V-8 -- the register corruption it used to describe is FIXED.** Note delivery now saves and restores Q0-Q31 + FPSR + FPCR around a handler (`fp_save_area`/`fp_restore_area`, a 520-byte block on `struct Thread`), so a handler may use floating point and autovectorised routines freely and the interrupted computation resumes intact. This was never an authority question -- the registers are the Proc's own -- but it was silent data corruption, PRE-EXISTING on the native note path and made reachable by ordinary compiled C once the phenotype landed. What REMAINS degraded is only the *reporting*: the frame's `_aarch64_ctx` chain is still terminated immediately rather than carrying an `fpsimd_context`, so a guest that walks `__reserved` looking for its FP state is told the record is absent rather than being handed one. Absent-and-honest, not present-and-wrong; and the state itself is now genuinely preserved underneath |
 | **`siginfo` carries the signal number only** (§6.22) | `si_signo`/`si_errno`/`si_code` are filled and the `_sifields` union is zeroed, with `si_code = SI_KERNEL` -- the one value that claims nothing about the union. A note carries a 16-byte name and one u32 arg, so `si_pid`, `si_uid`, `si_status` and `si_addr` have no source. Queued `siginfo` is the Tier-2 item §5.4 already names |

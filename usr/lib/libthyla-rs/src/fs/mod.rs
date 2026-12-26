@@ -192,12 +192,7 @@ fn unlink(path: &Path, flags: u32) -> Result<()> {
 /// The root answers `Busy`, a `.` leaf `InvalidArgument`, a `..` leaf
 /// `DirectoryNotEmpty`; a file `NotADirectory`, with or without an ending slash.
 pub fn remove_dir<P: AsRef<Path>>(path: P) -> Result<()> {
-    // POSIX has two names for a directory that is not empty, and the kernel says
-    // the other one for "..".
-    match unlink(path.as_ref(), crate::T_UNLINK_REMOVEDIR) {
-        Err(Error::Exists) => Err(Error::DirectoryNotEmpty),
-        r => r,
-    }
+    unlink(path.as_ref(), crate::T_UNLINK_REMOVEDIR)
 }
 
 /// Rename `from` to `to`, atomically replacing an existing `to` (POSIX rename

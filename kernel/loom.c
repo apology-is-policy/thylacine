@@ -2150,7 +2150,7 @@ static s32 loom_payload_result(struct loom_async_op *op, int status,
         // reports -- on a caped session the cape's, marked valid like any
         // server-filled field.
         struct p9_attr a;
-        loom_bufcopy((u8 *)&a, (const u8 *)&dr->attr, (u32)sizeof(a));
+        loom_bufcopy((u8 *)&a, (const u8 *)&dr->body.attr, (u32)sizeof(a));
         if (op->client->cape) {
             a.uid    = op->client->cape_uid;
             a.gid    = op->client->cape_gid;
@@ -2167,7 +2167,7 @@ static s32 loom_payload_result(struct loom_async_op *op, int status,
         u32 got = (u32)sizeof(struct p9_statfs);
         if (got > op->op_count) got = op->op_count;
         if (got != 0 && op->buf_kva)
-            loom_bufcopy(op->buf_kva, (const u8 *)&dr->statfs, got);
+            loom_bufcopy(op->buf_kva, (const u8 *)&dr->body.statfs, got);
         return loom_count_result(got);
     }
     default:
@@ -3165,8 +3165,8 @@ static bool loom_sqpoll_held(const struct Loom *l) {
 // advances the CQ while the owner sleeps in poll(), so it never signals --
 // correct, not useful. POLLOUT (SQ space) is not modelled at v1.0: the
 // compositor submits via SQPOLL/ENTER and never blocks on a full SQ. The
-// keep_out ref-retention in poll_scan_one holds the loom_ref across the sleep
-// once pw lists on cq_waiters (handle_put's loom_unref pairs it).
+// ref that poll_resolve_one takes holds the Loom for the whole pass, the sleep
+// with pw on cq_waiters included (handle_put's loom_unref pairs it).
 short loom_poll(struct Loom *l, short events, struct poll_waiter *pw) {
     if (!l || l->magic != LOOM_MAGIC) return POLLERR;
     short revents = 0;

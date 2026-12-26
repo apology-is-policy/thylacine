@@ -260,6 +260,8 @@ past its deadline (`tools/interactive/ls-gpu-gap-late.exp`).
 `THYLACINE_TEST_SET_ASIDE=1` appends `thylacine.test-set-aside`, which has a test-mode
 Lictor take one free of its first retire as refused
 (`tools/interactive/ls-gpu-set-aside.exp`).
+`THYLACINE_TEST_NET_AWAY=1` appends `thylacine.test-net-away`, which has a probes build's joey
+kill netd just before it opens `/srv/net` (`tools/interactive/net-again-boot.exp`).
 `THYLACINE_TEST_STALL_FOR=1` appends `thylacine.test-stall-for`, which allows
 `warp-prove stall MS` to have a test-mode Lictor stall its engine for that long
 (`tools/interactive/ls-gpu-stall.exp`, `ls-halcyon-session-stall.exp`).

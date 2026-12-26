@@ -14,7 +14,7 @@ design:
   - "docs/ARCHITECTURE.md section 9.4"
   - "docs/IDENTITY-DESIGN.md section 9.8"
 created: 2026-08-02
-updated: 2026-12-23
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -157,7 +157,8 @@ Ungated, world-readable, the same on every Unix. Their presence is what makes
 the gate visibly *leaf-specific*: the test that opens them from a non-attached
 thread proves the gate is not a blanket one.
 
-The full disk is the only one that refuses writes; the randomness leaves
+The full disk is the only one that refuses writes, with `ENOSPC`, as a full disk
+does; the randomness leaves
 consume writes rather than stirring the pool, which is a deliberate deferral
 since the generator reseeds on its own cadence.
 

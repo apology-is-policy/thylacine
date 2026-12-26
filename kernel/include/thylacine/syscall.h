@@ -429,6 +429,9 @@ enum {
     // Gated to the service's poster — the caller must hold the service
     // handle AND its stripes must match the registry entry's poster.
     //
+    // A listener that does not wait (SYS_SET_NONBLOCK) answers at once: -T_E_AGAIN
+    // when no client stands there. A caught note ends a wait with -T_E_INTR.
+    //
     // Returns the connection handle (hidx ≥ 0) on success, -1 on:
     //   - service_handle is not a KObj_Srv service handle the caller holds
     //   - the caller is not the service's current poster
@@ -1055,8 +1058,8 @@ enum {
     // bounds read/write/transfer, never metadata secrecy).
     //
     // Returns 0 on success (out_stat populated), or:
-    //   - -T_E_BADF: spoor_fd names no Spoor (empty, closed, out of range, or
-    //     another kind -- a KOBJ_SRV listener)
+    //   - -T_E_BADF: spoor_fd names no Spoor and no /srv listener, which is a
+    //     socket (empty, closed, out of range, or another kind)
     //   - -T_E_FAULT: stat_va outside the user-VA bound / unmapped at store time
     //   - the Dev's refusal: its -errno when in [-4095,-2] (dev9p carries the
     //     server's), else -T_E_IO (no stat_native slot, or a flat Dev failure);
@@ -2480,7 +2483,7 @@ enum {
     // handle to that open file shares it, as Unix has it -- except on an end of a
     // hypha, where it is the handle's: a duplicate and a fork's child start with a
     // copy, a file handed over at a spawn or by SYS_CLAIM starts waiting, and no
-    // holder can change another's.
+    // holder can change another's. A /srv listener keeps it too, for SYS_SRV_ACCEPT.
     SYS_SET_NONBLOCK = 123,
 
     // B-1a -- the permission ceiling (ARCH 6.5 "The permission ceiling",
@@ -2968,6 +2971,28 @@ enum {
     // native switch (vivarium.c).
     SYS_CLAIM = 145,
 
+    // SYS_VECTOR_IO(fd, vec_va, count, off, flags) -> bytes moved: one read or one
+    // write over several buffers. It does what SYS_READ, SYS_WRITE, SYS_PREAD or
+    // SYS_PWRITE does with one buffer as long as all of them together, and answers what
+    // that one would: a message stays whole, a write a pipe takes whole or not at all
+    // is judged by the sum, and a short read has filled the buffers in front.
+    //
+    //   x0 = fd
+    //   x1 = vec_va   an array of struct t_vec
+    //   x2 = count    its entries, at most SYS_VECTOR_MAX. One of no bytes names no
+    //                 memory, and its base is not looked at
+    //   x3 = off      the position with SYS_VECTOR_AT, else 0
+    //   x4 = flags    SYS_VECTOR_WRITE: a write, else a read
+    //                 SYS_VECTOR_AT:    at off, else at the file's own position
+    //
+    // The whole array is judged before a byte moves. Beside those calls' own errors:
+    //   -T_E_INVAL  another flag, an off without SYS_VECTOR_AT or below 0, too many
+    //               entries, or lengths that together pass INT64_MAX
+    //   -T_E_FAULT  the array, or a buffer in it, is no memory of the caller's
+    //
+    // Linux's 146 is setuid, whose row never reaches the native switch (vivarium.c).
+    SYS_VECTOR_IO = 146,
+
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
     // rather than to a symbol a person must remember to re-point.
@@ -2983,6 +3008,18 @@ enum {
     SYS__NATIVE_TOP,
 };
 
+// SYS_VECTOR_IO. ABI: mirrored by libt and libthyla-rs. The entry is a C library's
+// struct iovec. There may be sixteen more of them than its IOV_MAX, for what a library
+// puts around its caller's own: a header in front, room for a message's end behind.
+struct t_vec {
+    u64 base;
+    u64 len;
+};
+_Static_assert(sizeof(struct t_vec) == 16 && __builtin_offsetof(struct t_vec, len) == 8,
+               "t_vec ABI");
+#define SYS_VECTOR_MAX    1040u
+#define SYS_VECTOR_WRITE  1u
+#define SYS_VECTOR_AT     2u
 
 // SYS_OFFER and SYS_CLAIM. ABI: mirrored by libt and libthyla-rs.
 #define SYS_OFFER_FILES_MAX  256u
@@ -4894,7 +4931,7 @@ s64 viv_dup3_for_test(struct Proc *p, u64 oldfd, u64 newfd, u64 flags);
 s64 viv_dup_for_test(struct Proc *p, u64 fd);
 s64 viv_fcntl_for_test(struct Proc *p, u64 fd, u64 cmd, u64 arg);
 struct pollfd;
-s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeout_ms);
+s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s64 timeout_ms);
 bool file_is_slow_for_test(struct Proc *p, u64 fd);
 struct Thread;
 void native_note_class_for_test(struct Thread *t, struct Proc *p,
@@ -4938,7 +4975,7 @@ s64 sys_wstat_spoor_for_proc(struct Proc *p, struct Spoor *c,
                              u32 valid, u32 mode, u32 uid, u32 gid,
                              const struct t_timespec *times);
 s64 viv_select_wait(struct Proc *p, struct pollfd *kfds, u32 count, u32 set_bytes,
-                    u8 *rd, u8 *wr, u8 *ex, s32 timeout_ms, u32 *bits);
+                    u8 *rd, u8 *wr, u8 *ex, s64 timeout_ms, u32 *bits);
 s64 viv_umask_for_test(struct Proc *p, u64 mask);
 #endif // KERNEL_TESTS
 

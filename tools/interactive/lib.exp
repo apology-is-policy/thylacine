@@ -141,7 +141,7 @@ proc lc_require_image {needs} {
     foreach need $needs {
         if {$need eq "noowner"} {
             if {!$noowner} {
-                lc_refuse "this pool has an owner already -- bake one without: --config production --set FIRST_START=y --set DEV_ACCOUNTS=n"
+                lc_refuse "this pool has an owner already -- bake one without: --config people"
             }
         } elseif {$need eq "shell"} {
             if {[lsearch -exact $labels SESSION] >= 0} {
@@ -1029,6 +1029,11 @@ proc lc_login {user pass} {
     expect {
         -ex "Thylacine textual shell" { lc_step "shell up -- login OK (LS-1)" }
         -ex "login: session compositor (halcyond) spawned" {
+            # Without a display it cannot stay, and login gives the text shell in its place.
+            if {[info exists ::env(THYLACINE_DISPLAY)] && $::env(THYLACINE_DISPLAY) eq "console"} {
+                lc_step "login started halcyond on a machine without a display"
+                exp_continue
+            }
             lc_step "IMAGE: login started halcyond (HALCYON_SESSION=y) -- a shell gate needs tools/build.sh kernel --config ci"
             lc_fail "this image boots the Halcyon session (HALCYON_SESSION=y): login started halcyond, and no shell comes to the serial console -- a shell gate needs tools/build.sh kernel --config ci"
         }

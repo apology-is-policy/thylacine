@@ -3,7 +3,7 @@ id: sub-kernel-ninep-attach
 type: sub
 title: "9P attach layer (p9_attached + srvconn_attach_dev9p_root)"
 parent: moc-kernel-ninep
-code: [kernel/9p_attach.c, kernel/include/thylacine/9p_attach.h, kernel/test/test_9p_closer.c]
+code: [kernel/9p_attach.c, kernel/include/thylacine/9p_attach.h, kernel/test/test_9p_closer.c, kernel/test/test_srv_again.c]
 audit: hard
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -96,6 +96,9 @@ The charge is a value the attach holds until the session exists
 `sys_attach_9p.session_is_paid_for` and, for a connection and a bulk session's second
 buffer, `9p_srvconn_transport.session_is_paid_for`. An exempt attacher pays nothing: login's one
 session per home is the reserve's.
+A session that a mount opens again is charged to the account that paid for the first one
+(`p9_session_charge_to`, the `payer` of `srvconn_attach_dev9p_root_for`), whoever's path asked for
+it ([[sub-kernel-devsrv]]).
 
 ## The create ends are the conn's (2026-10-19, B-3e M7)
 
@@ -333,6 +336,20 @@ the list is itself the liveness proof: a session the walker can reach has not
 begun tearing down, and a session that has begun tearing down is already
 unreachable. No reference is taken and none is needed.
 
+`p9_attached_each_starved` walks the same list for the poll pump thread and
+hands it each session whose server asked for a reader and has answers left
+unread. The thread keeps what it finds beyond the walk: it takes a reference with
+`attached_tryref`, so a session whose count has reached 0 and which waits for
+this lock to unlink itself is passed over. Its teardown hangs the connection up,
+and that ends the server's wait. That reference is a holder's, so the walk may drop
+one only while it knows of another holder's: the last holder has the image cache
+close files, which no holder of this lock may do. A server can ask between the
+handshake and the entry into this list, where the walk finds nobody and no second
+bell comes: `p9_attached_create` looks once after the entry and rings
+(`srvconn_ring_bell`). Test: `9p_srvconn_transport.server_that_asked_early_is_read`,
+through a hook right before the entry (`p9_attached_test_set_unlisted`, released by
+the runner after every test).
+
 Reverse either half and it breaks. A walker that dropped the lock mid-walk could
 resume into a freed entry; an unlink placed after any teardown step would leave a
 window where the walker reaches a half-destroyed session and snapshots it.
@@ -395,6 +412,53 @@ produced the empty label.
 the 32 KiB default-tier `out_buf`; a bulk session kmallocs an msize-sized
 `out_buf` besides — CF-3 B), so kmalloc routes it through the alloc_pages
 large-object bypass. recv_buf is msize-sized.
+
+### A mount finds its service again (vote 226, 2026-12-25)
+
+`docs/NET-SUPERVISION-DESIGN.md` is the design, [[spec-srv-again]] the model. All sessions made
+from one opened `/srv` name share one `struct p9_again`: the name and its two identities
+(`struct SrvAgain`, [[sub-kernel-devsrv]]), the count of sessions, `busy`, `limits`, `next` (the
+newest session's root, referenced) and the list of those who wait.
+
+- `p9_attached_remember(root, of)`: the first session gets the record, before its root is
+  published. `a->again` never changes after that.
+- `p9_attached_again(a, src, &why)`, behind `Dev.again`: answers at once with NULL unless the
+  session has a record, `src` is its root (`dev9p_priv.at_root`, [[sub-kernel-ninep-dev9p]]: a
+  clone of the root is one too, a directory below it is not, whatever number its server gave
+  it) and its server is gone. Then: `next` if its server lives; a refusal (`T_E_IO`) if the
+  walker is the one that has posted the name now (`devsrv_again_is_mine`), asked at every round,
+  since as a waiter it would keep the opener waiting too, whom it has yet to accept; else
+  the first caller sets `busy` and opens the name, and the others register on the list BEFORE
+  they read `busy`, and sleep until the opener has cleared it and walked the list (I-9). A
+  caught note or a death ends the sleep.
+- The opener has one way out (`again_open`): it sets `next` or not, clears `busy`, wakes
+  everybody. Those who wake look again, so an opener that was killed or whose server died
+  passes the turn on.
+- A stop, a debugger's or a job's, passes the turn on too: whoever may suspend one program could
+  else hold up every path through the mount, in every namespace, for as long as he liked.
+  `again_open` sets `Thread.stop_gives_up` around the opening; the 9P client then ends the
+  handshake where a stop would park it ([[sub-kernel-ninep-client]]). The opener parks after
+  that (`proc_stop_sleeper_park`), with nothing held and on no list, and looks again when it is
+  continued. Each such round costs the server one connection that says nothing. Two who race for
+  the turn have no order between them, so a program that is stopped and continued without end
+  can win it many times; it ends with the first opening that is let run, whoever's it is.
+- An opening that a LIVING server let run into `SRVCONN_HANDSHAKE_DEADLINE_NS` counts in `limits`,
+  and whoever waited through it returns with nothing instead of sitting through the next one.
+- `p9_attached_newest(a, src)`, behind `Dev.newest`: the `devno` of `next`, 0 for none or for
+  itself. It takes the record's lock alone, so a holder of `ns_lock` may call it.
+
+**Life.** Each session holds the record, and the record holds `next`. `again_leave`, the last
+thing in `attached_destroy_inner`, lets `next` go when it is the only session left; its end
+then frees the record. So n deaths of a service leave one record and the sessions still used,
+and the destroy chain is two deep whatever n is. A caller of `p9_attached_again` keeps its own
+session, and with it the record, for the length of the call. `next` is a root like any other and
+counts in its session's `held`: the image cache keeps that session's files as long as an earlier
+session of the record is alive, be it only by an image a program still maps. That program's last
+unmap ends the earlier session, whose `again_leave` lets `next` go, and with it the files.
+
+**The attacher by value.** `srvconn_attach_dev9p_root_for` is the attach helper with principal and
+gid instead of a Proc, because the one a session is made for need not live any more.
+`srvconn_attach_dev9p_root` reads both off its Proc and calls it.
 
 ### The closer pool (FID-LIFECYCLE section 9, 2026-09-29)
 
@@ -522,6 +586,11 @@ by its reaper once the closer has left the lists. A kick sets `kicked`
 before the wakeup, so a closer between its unlock and its tsleep sees it at
 the sleep's first cond check (I-9).
 
+`p9_again.lock` guards the record's `sessions`, `busy`, `limits` and `next`. It is a leaf:
+`spoor_ref` is the only thing done under it, and it may be taken under a Territory's `ns_lock`.
+The list of waiters has its own lock and is walked after the record's is let go. No lock is
+held while the name is opened.
+
 ## Invariants enforced
 
 None of §28 directly — the layer is composition. It carries three
@@ -554,6 +623,15 @@ are rare (mount-time); nothing here is hot.
 
 ## Prosecution
 
+- **The reopening record outlives no session and keeps none.** Look for a session of the
+  record that a server's second death leaves behind, for a live session or a directory below
+  the root that asks, and for a waiter who is told of a time limit he did not sit through:
+  `srv_again.a_second_death_makes_a_third_session`, `srv_again.only_a_dead_root_asks`,
+  `srv_again.a_lost_opening_passes_the_turn`.
+- **Nobody waits for one who need not go on.** A new sleep in the opener's path must end at a
+  stop (`stop_gives_up`), and the server must never be among those who wait:
+  `srv_again.a_stopped_opener_passes_the_turn` (in Tversion's answer and in Tattach's, resumed,
+  killed, and with nobody else there), `srv_again.a_server_does_not_wait_for_itself`.
 - **The failure-path ledger**: every exit must leave (adapter ref ×
   srvconn ref × attached ref × spoor refs) balanced — the 16c rounds found
   three distinct imbalances (R1-F5 missing destroys, R2-F2R2 adapter leak,
