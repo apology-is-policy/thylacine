@@ -42,11 +42,15 @@ const tell = step => () => { for (const frame of frames()) frame.contentWindow.p
 onload = async () => { await all(load); await all(tell("write")); await all(load); await all(tell("read")); document.title = "frames: " + sites.map(site => heard[site]).join(" "); };
 setTimeout(() => { if (document.title.endsWith("...")) document.title = "frames: not done, " + JSON.stringify(said); }, 20000);
 </script><body>''',Content_Type='text/html')
+        if self.path=='/worker.js': return self.say(b'onmessage = event => (0, eval)(event.data);',Content_Type='text/javascript')
         if self.path=='/blobframe': return self.say(b'''<!doctype html><script>
-const asked = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error); });
-const opened = (() => { const request = indexedDB.open("frame", 1); request.onupgradeneeded = () => request.result.createObjectStore("blobs"); return asked(request); })();
+const tools = `const asked = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error); });
+const opened = (() => { const request = indexedDB.open("frame", 1); request.onupgradeneeded = () => request.result.createObjectStore("blobs"); return asked(request); })();`;
+(0, eval)(tools.replace(/const /g, "var "));
+// A worker writes and is ended: whoever still holds the Blob it wrote is answered from memory, and not from the database's file.
+const writer = `${tools} (async () => { const db = await opened, t = db.transaction("blobs", "readwrite"); t.objectStore("blobs").put(new Blob([location.hostname]), 1); await new Promise((yes, no) => { t.oncomplete = yes; t.onabort = () => no(t.error); }); db.close(); postMessage("written"); })().catch(error => postMessage("wrong: " + error.message));`;
 const steps = {
-    write: async () => { const t = (await opened).transaction("blobs", "readwrite"); t.objectStore("blobs").put(new Blob([location.hostname]), 1); await new Promise((yes, no) => { t.oncomplete = yes; t.onabort = () => no(t.error); }); return "written"; },
+    write: () => new Promise((yes, no) => { const worker = new Worker("/worker.js"); worker.onerror = event => no(new Error(event.message || "a worker's error")); worker.onmessage = event => { worker.terminate(); setTimeout(yes, 300, event.data); }; worker.postMessage(writer); }),
     read: async () => (await asked((await opened).transaction("blobs").objectStore("blobs").get(1))).text(),
 };
 onmessage = event => steps[event.data]().catch(error => "wrong: " + error.message).then(text => event.source.postMessage(text, "*"));
