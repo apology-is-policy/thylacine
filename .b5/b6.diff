@@ -428,10 +428,10 @@ index 0000000..9b142ea
 +#endif
 diff --git b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
 new file mode 100644
-index 0000000..fafc84f
+index 0000000..266264f
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,143 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -464,11 +464,13 @@ index 0000000..fafc84f
 +#include <errno.h>
 +#include <fcntl.h>
 +#include <limits.h>
++#include <linux/capability.h>
 +#include <sched.h>
 +#include <stdlib.h>
 +#include <sys/mount.h>
 +#include <sys/prctl.h>
 +#include <sys/stat.h>
++#include <sys/syscall.h>
 +#include <unistd.h>
 +#include <wtf/FileSystem.h>
 +#include <wtf/SafeStrerror.h>
@@ -500,11 +502,19 @@ index 0000000..fafc84f
 +    return directory;
 +}
 +
++// The maker of a user namespace has every right in it, also to read a file of its user's that nobody may read.
++static bool givesUpRights()
++{
++    __user_cap_header_struct header { _LINUX_CAPABILITY_VERSION_3, 0 };
++    std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> none { };
++    return isDone(!syscall(SYS_capset, &header, none.data()), "capset");
++}
++
 +void pageProcessGivesUpRoot()
 +{
 +    auto directory = emptyDirectory().utf8();
-+    if (isDone(!unshare(CLONE_NEWUSER), "unshare"))
-+        isDone(!chroot(directory.data()) && !chdir("/"), directory.data());
++    if (isDone(!unshare(CLONE_NEWUSER), "unshare") && isDone(!chroot(directory.data()) && !chdir("/"), directory.data()))
++        givesUpRights();
 +    // The new user namespace took this away, and with it the core files.
 +    prctl(PR_SET_DUMPABLE, 1);
 +}
@@ -559,7 +569,7 @@ index 0000000..fafc84f
 +    // What glibc asks for a host's address, in the place of /net.
 +    for (auto file : { "/etc/hosts"_s, "/etc/resolv.conf"_s, "/etc/nsswitch.conf"_s, "/etc/host.conf"_s, "/etc/gai.conf"_s })
 +        isComplete &= showAt(root, file, CString { file });
-+    isComplete &= isDone(!chroot(root.utf8().data()) && !chdir("/"), "chroot");
++    isComplete &= isDone(!chroot(root.utf8().data()) && !chdir("/"), "chroot") && givesUpRights();
 +    prctl(PR_SET_DUMPABLE, 1);
 +    return isComplete;
 +}
@@ -1210,7 +1220,7 @@ index 1fe271c..39059b1 100644
  
      WebPageProxyMap m_pageMap;
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-index ea32e36..0d49423 100644
+index ea32e36..f22344a 100644
 --- a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 @@ -26,6 +26,9 @@
@@ -1223,18 +1233,20 @@ index ea32e36..0d49423 100644
  #include <errno.h>
  #include <fcntl.h>
  #include <mutex>
-@@ -35,7 +38,10 @@
+@@ -35,7 +38,12 @@
  #include <unistd.h>
  #include <wtf/Assertions.h>
  #include <wtf/FileSystem.h>
 +#include <wtf/MainThread.h>
 +#include <wtf/NeverDestroyed.h>
  #include <wtf/SafeStrerror.h>
++#include <wtf/text/CString.h>
++#include <wtf/text/MakeString.h>
 +#include <wtf/unix/UnixFileDescriptor.h>
  
  namespace WebKit {
  
-@@ -55,28 +61,99 @@ static bool isOursToKeep(const String& directory)
+@@ -55,28 +63,140 @@ static bool isOursToKeep(const String& directory)
      return false;
  }
  
@@ -1311,6 +1323,49 @@ index ea32e36..0d49423 100644
 +    return directory;
 +}
 +
++static constexpr auto temporaryPrefix = "WebKit-"_s;
++
++static CString lockIn(const String& directory)
++{
++    return FileSystem::fileSystemRepresentation(FileSystem::pathByAppendingComponent(directory, "lock"_s));
++}
++
++// A browser holds the lock in its directory for as long as it lives, so one whose lock can be had is of a browser that was killed, and nobody else
++// would clear away what a private session wrote there. One without a lock was made this moment and holds nothing.
++static void clearAwayWhatWasLeft()
++{
++    for (auto& name : FileSystem::listDirectory("/tmp"_s)) {
++        if (!name.startsWith(temporaryPrefix))
++            continue;
++        auto directory = FileSystem::pathByAppendingComponent("/tmp"_s, name);
++        struct stat information;
++        if (lstat(FileSystem::fileSystemRepresentation(directory).data(), &information) || !S_ISDIR(information.st_mode) || information.st_uid != getuid())
++            continue;
++        UnixFileDescriptor lock { open(lockIn(directory).data(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), UnixFileDescriptor::Adopt };
++        if (lock && !flock(lock.value(), LOCK_EX | LOCK_NB))
++            FileSystem::deleteNonEmptyDirectory(directory);
++    }
++}
++
++static String makeTemporaryDirectory()
++{
++    clearAwayWhatWasLeft();
++    // Another browser that clears away may be quicker with the new one's lock. It takes that one, and this browser makes the next.
++    for (unsigned i = 0; i < 100; ++i) {
++        auto name = makeString("/tmp/"_s, temporaryPrefix, "XXXXXX"_s).utf8();
++        if (!mkdtemp(name.mutableSpanIncludingNullTerminator().data()))
++            break;
++        auto directory = String::fromUTF8(name.span());
++        int lock = open(lockIn(directory).data(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
++        // Where nobody can hold a lock, nobody can take this one for left either.
++        if (lock >= 0 && (!flock(lock, LOCK_EX | LOCK_NB) || errno != EWOULDBLOCK))
++            return directory;
++        if (lock >= 0)
++            close(lock);
++    }
++    return { };
++}
++
 +String temporaryDirectory()
 +{
 +    auto& directory = currentTemporaryDirectory();
@@ -1323,9 +1378,7 @@ index ea32e36..0d49423 100644
 +        mkdir(FileSystem::fileSystemRepresentation(directory).data(), S_IRWXU);
 +        return directory;
 +    }
-+    char name[] = "/tmp/WebKit-XXXXXX";
-+    if (mkdtemp(name))
-+        directory = String::fromUTF8(name);
++    directory = makeTemporaryDirectory();
 +    return directory;
 +}
 +
@@ -1347,7 +1400,7 @@ index ea32e36..0d49423 100644
  }
  
  void WebsiteDataStore::platformInitialize()
-@@ -89,12 +166,12 @@ void WebsiteDataStore::platformDestroy()
+@@ -89,12 +209,12 @@ void WebsiteDataStore::platformDestroy()
  
  String WebsiteDataStore::cacheDirectoryFileSystemRepresentation(const String& directoryName, const String& baseCacheDirectory, ShouldCreateDirectory)
  {
