@@ -2508,7 +2508,7 @@ index 0000000..1f665ec
 +
 +} // namespace WebKit
 diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
-index e75f195..cfd9c30 100644
+index e75f195..0540f57 100644
 --- a/Tools/PagePaint/pagepaint.cpp
 +++ b/Tools/PagePaint/pagepaint.cpp
 @@ -23,7 +23,7 @@
@@ -2520,7 +2520,16 @@ index e75f195..cfd9c30 100644
  // Ends with 0 only when the page finished loading, its view was told that pixels changed, and the picture was written.
  #if defined(HAVE_CONFIG_H) && HAVE_CONFIG_H && defined(BUILDING_WITH_CMAKE)
  #include "cmakeconfig.h"
-@@ -63,6 +63,8 @@
+@@ -40,6 +40,8 @@
+ #include <WebKit/WKPageFindClient.h>
+ #include <WebKit/WKPageNavigationClient.h>
+ #include <WebKit/WKPagePrivatePlayStation.h>
++#include <WebKit/WKPreferencesRef.h>
++#include <WebKit/WKPreferencesRefPrivate.h>
+ #include <WebKit/WKRetainPtr.h>
+ #include <WebKit/WKRunLoop.h>
+ #include <WebKit/WKString.h>
+@@ -63,6 +65,8 @@
  namespace WebKit {
  int WebProcessMain(int argc, char** argv);
  int NetworkProcessMain(int argc, char** argv);
@@ -2529,7 +2538,7 @@ index e75f195..cfd9c30 100644
  }
  
  namespace {
-@@ -86,7 +88,17 @@ std::string toText(WKStringRef string)
+@@ -86,7 +90,17 @@ std::string toText(WKStringRef string)
          return { };
      std::vector<char> buffer(WKStringGetMaximumUTF8CStringSize(string));
      WKStringGetUTF8CString(string, buffer.data(), buffer.size());
@@ -2548,7 +2557,7 @@ index e75f195..cfd9c30 100644
  }
  
  void end(Job& job, int result)
-@@ -266,8 +278,14 @@ int main(int argc, char** argv)
+@@ -266,8 +280,20 @@ int main(int argc, char** argv)
          argc -= 2;
          argv += 2;
      }
@@ -2558,13 +2567,19 @@ index e75f195..cfd9c30 100644
 +        argc -= 2;
 +        argv += 2;
 +    }
++#if defined(ENABLE_IPC_TESTING_API) && ENABLE_IPC_TESTING_API
++    // With --taken a page may write its process's messages itself (window.IPC), as one that somebody has taken over could. No engine that is given away has that compiled in.
++    bool isTaken = argc > 1 && !strcmp(argv[1], "--taken");
++    argc -= isTaken;
++    argv += isTaken;
++#endif
      if (argc < 3) {
 -        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
 +        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] [--agent TEXT] [--program PATH] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
          return 2;
      }
      setvbuf(stdout, nullptr, _IOLBF, 0);
-@@ -286,6 +304,8 @@ int main(int argc, char** argv)
+@@ -286,6 +312,8 @@ int main(int argc, char** argv)
      endAfter(argc > 5 ? strtoul(argv[5], nullptr, 10) : 120);
  
      WKRunLoopInitializeMain();
@@ -2573,7 +2588,20 @@ index e75f195..cfd9c30 100644
      auto contextConfiguration = adoptWK(WKContextConfigurationCreate());
      // Started by a path, this file is the program of all the engine's processes; by a bare name, the installed one is.
      if (strchr(program, '/')) {
-@@ -333,12 +353,16 @@ int main(int argc, char** argv)
+@@ -303,6 +331,12 @@ int main(int argc, char** argv)
+     WKPageConfigurationSetContext(pageConfiguration.get(), context.get());
+     WKPageConfigurationSetWebsiteDataStore(pageConfiguration.get(), store.get());
+ 
++#if defined(ENABLE_IPC_TESTING_API) && ENABLE_IPC_TESTING_API
++    auto preferences = adoptWK(WKPreferencesCreate());
++    WKPreferencesSetBoolValueForKeyForTesting(preferences.get(), isTaken, adoptWK(WKStringCreateWithUTF8CString("IPCTestingAPIEnabled")).get());
++    WKPageConfigurationSetPreferences(pageConfiguration.get(), preferences.get());
++#endif
++
+     auto view = adoptWK(WKViewCreate(pageConfiguration.get()));
+     job.view = view.get();
+     WKViewClientV0 viewClient { };
+@@ -333,12 +367,16 @@ int main(int argc, char** argv)
          WKPageSetCustomUserAgent(WKViewGetPage(view.get()), adoptWK(WKStringCreateWithUTF8CString(agent)).get());
  
      auto url = adoptWK(WKURLCreateWithUTF8CString(argv[1]));

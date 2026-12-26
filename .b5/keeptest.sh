@@ -30,14 +30,15 @@ beside() { # name, title wanted, options of the one that is there already
     grep -qF "its title is \"$want\"" "$d/$n.out"; say $? "$n: wanted \"$want\", got $(grep -oE 'its title is ".*|did not load.*|not done after.*' "$d/$n.out" | head -n 1)"
 }
 beside private "keep: again"; ! grep -q 'is kept: ' "$d/private.out"; say $? "beside a private one everything is kept"
+# One that was killed left its directory, and the next one that keeps nothing (the second below) clears it away.
+left=$(ls -dA /tmp/WebKit-*/ 2> /dev/null | tr '\n' ' '); [ -n "$left" ]; say $? "the control: a killed private browser left $left"
 beside second "keep: first" --keep; grep -q 'is kept: .*/lock: another browser holds it' "$d/second.out"; say $? "the second one says that it keeps nothing"
+left=$(ls -dA /tmp/WebKit-*/ 2> /dev/null | tr '\n' ' '); [ -z "$left" ]; say $? "and it cleared away what the killed one had left: $left"
 run fourth "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/fourth.png" 640 480 60
 # A file that cannot be opened is not a broken one: it stays.
 cp -R "$d/home" "$d/shut"; c="$d/shut/lib/webkit/kept/data/cookies/cookies.db"; was=$(cksum < "$c"); chmod 0 "$c"; env HOME="$d/shut" "$b" --keep "$u" "$d/shut.png" 640 480 60 > "$d/shut.out" 2>&1; gone shut; chmod 600 "$c"
 [ "$(cksum < "$c")" = "$was" ] && grep -q 'cookies of this session are not kept' "$d/shut.out"; say $? "cookies that cannot be read stay: $(grep -oE 'its title is ".*|The cookies of.*' "$d/shut.out" | tr '\n' ' ')"
 # Without --keep the session is a private one, and those keep no Blob in a database (webkit.org/b/156347); everything else is there.
-# A private browser that was killed (above) left its directory, and the next private one clears it away.
-left=$(ls -dA /tmp/WebKit-*/ 2> /dev/null | tr '\n' ' '); [ -n "$left" ]; say $? "the control: a killed private browser left $left"
 run passing "keep: blob was not written: Error preparing Blob/File data to be stored in object store" env HOME="$d/home" "$b" "$u" "$d/passing.png" 640 480 60
 run homeless "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless.png" 640 480 60
 run homeless-again "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless2.png" 640 480 60
