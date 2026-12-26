@@ -1258,8 +1258,8 @@ As built (2026-12-25), 30 patches:
   could end QEMU by an assert there, also while its machine was being saved.
 
 virglrenderer (upstream's main at a pinned commit: 1.3.0 lacks bounds checks made since) has
-nineteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
-3.0, two of ours for the thread that waits for fences, and eleven of ours for what a guest could do:
+twenty, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
+3.0, two of ours for the thread that waits for fences, and twelve of ours for what a guest could do:
 
 - `0009`: that thread told a fence through a context that had been freed meanwhile, a function
   pointer out of memory the guest can fill.
@@ -1284,12 +1284,18 @@ nineteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host 
   began with the Mac. On any other host of virgl the GPU has a clock of its own too.
 - `0019`: two lines of the log began with the name that a program gives its context, so it could write
   one that begins like the host's own (QEMU's `0011` sorts them by that). The name comes last.
+- `0020`: a program that asked how many primitives it draws (`GL_PRIMITIVES_GENERATED`) lost its context.
+  OpenGL ES has that query with geometry shaders only, and ANGLE on Metal has none. Without them the number
+  follows from the draws, so the library counts them while the query is active: vertices, instances, and
+  the indices where one of them can restart.
 
-ANGLE has two, `macrunner/angle-patches`. `0001`: a command buffer that Metal ended with an error counts as
+ANGLE has three, `macrunner/angle-patches`. `0001`: a command buffer that Metal ended with an error counts as
 over, and its error is told to no other context. `0002`: a context that waits for another's fence gives
 the GPU no event to wait for. All contexts have one queue, whose order is that wait already (Metal tells
 the ends of its command buffers in the order of their commits, which `helper/test/angle.m` asks); and an event
-that a failed buffer was to signal never comes, so that everybody's work stood behind the wait. `0001` goes with a build switch of ANGLE's that has to be given its two words as well
+that a failed buffer was to signal never comes, so that everybody's work stood behind the wait. `0003`: a buffer that was
+mapped for reading keeps what ANGLE made of its contents, indices of a byte as shorts and the like. The next draw
+made that anew for the whole buffer, and `0020` above maps the indices before each draw. `0001` goes with a build switch of ANGLE's that has to be given its two words as well
 (`angle/CMakeLists.txt`). By ANGLE's default one such buffer, which any
 program of the Mac that hangs the GPU can cause, ends every fence and every new context for good.
 epoxy has one, to find ANGLE. `macrunner/helper/test/angle.sh` tries all of it without a machine, with
