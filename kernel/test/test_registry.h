@@ -1135,6 +1135,7 @@ void test_directmap_kva_round_trip(void);
 void test_directmap_alloc_through_directmap(void);
 void test_directmap_vmalloc_mmio_smoke(void);
 void test_directmap_stays_in_blocks(void);
+void test_directmap_window_is_whole_in_both(void);
 void test_elf_parse_minimal_ok(void);
 void test_elf_parse_multi_segment_ok(void);
 void test_elf_header_rejection(void);

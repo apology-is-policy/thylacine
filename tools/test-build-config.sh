@@ -119,6 +119,12 @@ for with in DEV_ACCOUNTS BOOT_PROBES TESTS TEST_LEVERS READINESS_QUAL PRIVATE_AS
     esac
 done
 for_people
+bc_set SANITIZE=ubsan
+said="$(bc_resolve 2>&1)" && bad "FIRST_START=y passes with a sanitizer's kernel" || case "$said" in
+    *" it needs SANITIZE=none too"*) ok "refused with a sanitizer's kernel" ;;
+    *) bad "refused with a sanitizer's kernel, but it says: $said" ;;
+esac
+for_people
 if bc_resolve 2>/dev/null; then ok "alone it passes"; else bad "FIRST_START=y is refused alone"; fi
 first_start=""; bc_export
 eq "export first_start" "$first_start" "ON"
@@ -144,6 +150,8 @@ for_people
 eq "what is made says that it is for people" "$(said_of)" "people"
 bc__set_raw HALCYON_CONSOLE y
 eq "and with a switch on that it is not" "$(said_of)" "developer"
+for_people; bc__set_raw SANITIZE ubsan
+eq "nor with a sanitizer's kernel" "$(said_of)" "developer"
 bc_reset
 eq "and so without FIRST_START" "$(said_of)" "developer"
 # And what it is made of. A tree that is another by then than when the build began is no commit's.
