@@ -30,7 +30,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -285,11 +285,18 @@ else ("changed or appeared after the copy; left in place") with each directory a
 is no longer the file it was. Each failure is said, naming the entry, and the walk goes on, for `rm` as for `mv`, as
 POSIX, Plan 9's rm and GNU's do (round 3; `rm` stopped at the first before).
 
+**`netpump::lost` is what a pump says of its stdout.** A reader that went away
+ends the pump with the status it had and no word; any other refusal is a write
+error with its cause, and one.
+
 **`ui` is the card renderer**, carrying both a plain and a coloured string per
 row (plain sizes the box, coloured prints) per beacon's compute-on-plain /
 colour-at-emit rule. It draws through the re-exported `boxd`/`color`/`palette`,
 so netstat's connection table and the nslookup/ping/dial/bench cards share one
-look with `ls -l`.
+look with `ls -l`. A card goes into the caller's `OutSink`, so the tool knows at
+its end whether it was taken; `pour` passes a small file on to the same sink,
+and its error is the file's alone. `rate_card`, for the benches, makes a sink
+of its own and does not ask it.
 
 ## Data structures
 
@@ -324,7 +331,10 @@ must be the cleaned absolute form or no frame is emitted.
 ## Error paths
 
 The help plumbing implements the GNU convention deliberately: `--help`
-anywhere before a `--` terminator prints usage to stdout and exits zero; a
+anywhere before a `--` terminator prints usage to stdout and exits zero, or one
+with `write error` under the tool's name when stdout did not take it (the name
+it was started by, so each caller needs no word of its own; `help_or` gives two
+instead of one, for `cmp` and `grep`, whose one is an answer); a
 usage error prints to stderr with a "try --help" hint and exits two.
 Position-independence matters -- a user types `--help` at the end as often as
 at the start.
@@ -412,7 +422,10 @@ emits truecolour only.
   handed over as it arrives, the compare positions, the tail window, the skip
   to line or byte N, the line bound, a long line's room given back, and `cat`'s
   transforms under every flag combination and piece size), four each for
-  `find` and `select`, and `counting`'s own control, which shows it counts. The colour-gate,
+  `find` and `select`, and `counting`'s own control, which shows it counts.
+  `envcmd`, `nsmount` and `stamp` came later with tests of their own, and
+  `counting` holds the crate's rule on output (`no_tool_prints_past_the_sink`:
+  no source file may call what drops a failed write). The colour-gate,
   palette, and box-geometry tests -- the majority of the fifteen this dossier
   once counted -- moved with their code and are beacon's now.
 

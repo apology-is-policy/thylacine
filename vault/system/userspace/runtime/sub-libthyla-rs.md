@@ -52,7 +52,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -713,6 +713,9 @@ write errors by design, so a program whose output is optional does not fail
 spuriously. A program that must know whether its output landed has to use the
 write methods directly. This is documented at the macros and is easy to miss at
 a call site, since the macro looks exactly like the one it is modelled on.
+`io::out` is the byte-slice case of the same family: it is for what a program
+says beside its work, and what a program exists to print goes through
+`OutSink` (below). The coreutils call neither.
 
 Since H-4d-1 the family also writes each statement in a **single** write:
 `write_fmt` formats the whole line — and `println!`/`eprintln!` its trailing
@@ -726,9 +729,11 @@ status.** It writes whole lines (above), stops writing at the first failure, and
 whether that write found the reader gone (`reader_gone()`: EPIPE, which the
 kernel returns for a pipe that has lost its reader). `finish(prog, status)`
 turns the outcome into the exit status: a reader that went away had what it
-wanted, so the status stands and nothing is printed -- the behaviour `yes` and
-`seq` already had -- while any other failed write is reported as `prog: write
-error` and exits 1. A streaming filter checks `failed()` after each line and
+wanted, so the status stands and nothing is printed, while any other failed write is reported as `prog: write
+error` and exits 1. It also closes stdout and counts the close's answer as a write's (`Stdout::close`): a
+file's server may refuse the last writes only then, and the close of an exit tells nobody. `Child::lost` is the
+other end of that. `Command::spawn` lets go of the child's files once the child has them, and when the child has
+ended by then the last close, with its answer, is the parent's. A streaming filter checks `failed()` after each line and
 stops reading, which is what lets `yes | grep y | head -1` end.
 
 ## Performance
@@ -956,6 +961,8 @@ stat of its path, which a rename in between could point at another directory (M1
 `File::open_at(name, omode)` (SYS_OPENAT relative to the handle; `T_OPATH | T_ONOFOLLOW` examines an entry without
 following it), `unlink_at(name, dir)`, `rename_at(old, &to, new)`, `File::sync_all()` (SYS_FSYNC) and
 `ReadDir::from_file(f)` (the listing of a directory already opened for reading).
+`File::reached_by()` is the kernel's name of an open file, with every link on the way followed (SYS_FD2PATH). It is of
+the moment of the opening, so a caller looks at that name again and compares before it relies on it (nora does).
 `fs::install(f, tmp, path, data)` gives a file new content, whole or not at all: it writes `data` to `f`, just created
 as `tmp` beside `path`, syncs, renames, and syncs again on the same handle, which follows the file. Both answers count.
 A server tells a lost write once, at the first sync after it, so a caller that drops that answer renames a broken file

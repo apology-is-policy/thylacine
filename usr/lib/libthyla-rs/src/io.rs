@@ -560,6 +560,21 @@ impl Read for Stdin {
     }
 }
 
+impl Stdout {
+    /// Close fd 1 and report what the close reports: a file's server may refuse
+    /// the last writes only then, and the close of an exit tells nobody. For the
+    /// end of a program; nothing reaches stdout after it. Where no stdout is
+    /// open nothing is lost.
+    pub fn close(self) -> Result<()> {
+        // SAFETY: fd 1 is this process's own, and by this call's contract nothing
+        // uses it any more.
+        match Error::from_syscall_return(unsafe { t_close(FD_STDOUT) }) {
+            Ok(_) | Err(Error::BadHandle) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl Write for Stdout {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         // SAFETY: buf is a valid user-VA byte slice.
@@ -632,10 +647,10 @@ pub fn copy<R: Read + ?Sized, W: Write + ?Sized>(reader: &mut R, writer: &mut W)
     }
 }
 
-/// Best-effort write of all of `buf` to stdout (fd 1); errors swallowed.
-/// The unconditional-output workhorse for the coreutils -- a standalone run
-/// with an unwired fd 1 (G06) should not spuriously fail. Pairs with the
-/// `print!` / `println!` macros for the byte-slice (non-formatted) case.
+/// Best-effort write of all of `buf` to stdout (fd 1); errors swallowed, as
+/// by `print!` / `println!`, whose byte-slice case this is. For what a program
+/// says beside its work. What it exists to print goes through an `OutSink`:
+/// lost output is no success.
 #[inline]
 pub fn out(buf: &[u8]) {
     let _ = stdout().write_all(buf);
@@ -804,10 +819,14 @@ impl OutSink {
     /// The exit status once the payload is written: `status`, unless a write
     /// failed for a reason other than the reader going away -- that is
     /// reported (`prog: write error`) and exits 1. What is held is written
-    /// first.
+    /// first, and stdout is closed, whose answer counts as a write's
+    /// (`Stdout::close`).
     #[must_use]
     pub fn finish(&mut self, prog: &str, status: i64) -> i64 {
         self.flush();
+        if !self.failed && Stdout.close().is_err() {
+            self.failed = true;
+        }
         if self.failed && !self.reader_gone {
             let _ = stderr().write_fmt(format_args!("{}: write error\n", prog));
             return 1;

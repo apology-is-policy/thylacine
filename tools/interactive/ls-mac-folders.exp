@@ -358,7 +358,7 @@ lc_pass "ls-mac-folders: a link the Mac swapped in is refused from a held handle
 read_ok /mnt/mac/folders/docs/readme.txt "READ ONLY WORDS" "the read-only share reads"
 set ::mac_mode [file attributes $::R/readme.txt -permissions]
 lassign [tool_status ut "echo should not land > /mnt/mac/folders/docs/new.txt" leg6a "a create in the read-only share"] st why
-if {$st == 0 || $why ne "> /mnt/mac/folders/docs/new.txt: open failed: PermissionDenied"} {
+if {$st == 0 || $why ne "> /mnt/mac/folders/docs/new.txt: open failed: permission denied"} {
     lc_fail "a create in the read-only share gave status $st, '$why' -- not permission denied (the guest's mode check)"
 }
 lc_step "the create was refused in the guest: $why"
@@ -366,7 +366,7 @@ on_mac [expr {![file exists $::R/new.txt]}] "docs/new.txt was never made"
 # An existing file: the kernel opens it O_WRONLY|O_TRUNC rather than creating it, so this is the
 # open's check, and a miss would truncate the Mac's file.
 lassign [tool_status ut "echo should not land > /mnt/mac/folders/docs/readme.txt" leg6b "a write over a read-only file"] st why
-if {$st == 0 || $why ne "> /mnt/mac/folders/docs/readme.txt: open failed: PermissionDenied"} {
+if {$st == 0 || $why ne "> /mnt/mac/folders/docs/readme.txt: open failed: permission denied"} {
     lc_fail "a write over a read-only file gave status $st, '$why' -- not permission denied (the guest's mode check)"
 }
 lc_step "the write was refused in the guest: $why"

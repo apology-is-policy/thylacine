@@ -77,7 +77,7 @@ if {$now ne $reason} { lc_fail "ut-errors: a background pipeline changed \$errst
 lc_step "saw: \$errstr is <$reason> after a command in front, and a background pipeline leaves it"
 
 lc_send "echo x >> /nonexistent-uterr/f"
-said "ut: >> /nonexistent-uterr/f: open failed: \[A-Za-z\]+" "a file a redirect cannot open"
+said "ut: >> /nonexistent-uterr/f: open failed: $missing" "a file a redirect cannot open"
 lc_run_expect {echo redir $status} "redir 1\r"
 
 lc_send "nosuch-uterr-bg &"
@@ -94,11 +94,71 @@ says 0 "ls /nonexistent-uterr" {$status} "a command that starts and fails"
 if {$marked eq "0"} { lc_fail "ut-errors: ls of a missing directory succeeded: the control says nothing" }
 lc_step "saw: a command that starts and fails is not ut's to report (status $marked)"
 
+# What a tool prints and nobody takes is an error of the tool's: /dev/full refuses every write.
+# The control is the same line with a stdout that takes it. A reader that leaves is no error.
+# `cmd` says `tool: why`, in one line and no more, and ends with `want`.
+proc says_once {cmd tool why want} {
+    set tok "once-[incr ::quiet_n]"
+    set lines {}
+    lc_send "$cmd; echo $tok \$status"
+    lc_within $::lc_cmd_timeout {
+        -re "\[\r\n\]($tool: \[^\r\n\]*)\r" { lappend lines $expect_out(1,string); exp_continue }
+        -re "\[\r\n\]$tok (\[0-9\]+)\r" { set got $expect_out(1,string) }
+        -re {EXTINCTION:} { lc_extinction_fail "ut-errors: $cmd" }
+        timeout { lc_fail "ut-errors: no end of <$cmd>" }
+        eof { lc_fail "EOF: ut-errors: $cmd" }
+    }
+    if {[llength $lines] != 1 || ![string match "$tool: $why*" [lindex $lines 0]]} {
+        lc_fail "ut-errors: $cmd said <[join $lines { | }]>, want one line, $tool: $why"
+    }
+    if {$got ne $want} { lc_fail "ut-errors: $cmd ended with $got, want $want" }
+    lc_step "saw once: [lindex $lines 0] ($got)"
+}
+set n 0
+foreach cmd {{echo uterr-full} date {env A=b} netstat ipconfig {nslookup localhost}} {
+    set tool [lindex $cmd 0]
+    set want [expr {$tool eq "env" ? 125 : 1}]
+    says 0 "$cmd > /dev/null" {$status} "$tool with a stdout that takes it"
+    if {$marked ne "0"} { lc_fail "ut-errors: $tool failed with a good stdout too (status $marked)" }
+    says_once "$cmd > /dev/full" $tool "write error" $want
+}
+# The cause is that of a full disk.
+says_once "cat /lib/ndb/local > /dev/full" cat "write error: no space left" 1
+# Many times what the pipe holds, so that the writer is there when its reader leaves.
+says 0 "seq 200000 | head -n 1 > /dev/null" {$status} "a reader that leaves early"
+if {$marked ne "0"} { lc_fail "ut-errors: seq took a reader that left for an error (status $marked)" }
+
+# What -v tells is beside the work: the work is done all the same, and the loss is said once.
+# First with a stdout that takes the lines: the tool tells, and ends well.
+foreach {dir lost} {uterr-v1 0 uterr-v2 1} {
+    foreach {cmd told} [list \
+            "mkdir -v /tmp/$dir" "created directory" \
+            "cp -v /lib/ndb/local /tmp/$dir/a" "' -> '" \
+            "mv -v /tmp/$dir/a /tmp/$dir/b" "' -> '" \
+            "cmp /lib/ndb/local /tmp/$dir/b" "" \
+            "rm -rv /tmp/$dir" "removed directory"] {
+        set tool [lindex $cmd 0]
+        incr n
+        if {$told eq ""} {
+            lc_run_expect "$cmd; echo full-$n \$status" "full-$n 0\r"
+            continue
+        }
+        if {$lost} {
+            says_once "$cmd > /dev/full" $tool "write error" 1
+            continue
+        }
+        lc_send $cmd
+        lc_expect $told "$tool tells what it did"
+        lc_run_expect "echo full-$n \$status" "full-$n 0\r"
+    }
+    lc_run_expect "ls /tmp/$dir > /dev/null; echo gone-$n \$status" "gone-$n 1\r"
+}
+
 # In a script: the line says why it stopped, and the next line does not run.
 lc_send {echo 'echo x > /nonexistent-uterr/g; echo uterr-after' > /tmp/uterr}
 lc_run_expect {echo uscript $status} "uscript 0\r"
 lc_send "ut /tmp/uterr"
-said "ut: > /nonexistent-uterr/g: open failed: \[A-Za-z\]+" "a script stopped by it"
+said "ut: > /nonexistent-uterr/g: open failed: $missing" "a script stopped by it"
 lc_send {echo sstat $status}
 set timeout $lc_cmd_timeout
 expect {

@@ -25,7 +25,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use coreutils::envcmd::{self, ParseError};
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::io::{self, Read, Write};
+use libthyla_rs::io::{OutSink, Read, Write};
 use libthyla_rs::{eprintln, fs};
 
 #[no_mangle]
@@ -49,8 +49,9 @@ fn run(args: Args) -> i64 {
     let inv = match envcmd::parse(&ops) {
         Ok(inv) => inv,
         Err(ParseError::Help) => {
-            io::out(USAGE.as_bytes());
-            return 0;
+            let mut out = OutSink::new();
+            out.put(USAGE.as_bytes());
+            return printed(out);
         }
         Err(ParseError::BadOption(o)) => {
             eprintln!("env: invalid option '{}'", String::from_utf8_lossy(o));
@@ -140,11 +141,19 @@ fn print_environ() -> i64 {
         eprintln!("env: cannot read {}: {}", path, e);
         return 125;
     }
+    let mut out = OutSink::new();
     for rec in buf.split(|&c| c == 0).filter(|r| !r.is_empty()) {
-        io::out(rec);
-        io::out(b"\n");
+        out.put(rec);
+        out.put(b"\n");
     }
-    0
+    printed(out)
+}
+
+fn printed(mut out: OutSink) -> i64 {
+    match out.finish("env", 0) {
+        0 => 0,
+        _ => 125,
+    }
 }
 
 // The first existing PATH entry holding the name, else the name under /bin so

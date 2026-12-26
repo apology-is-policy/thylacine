@@ -29,6 +29,11 @@
 #
 # The fourth leg's client never ends. What the proxy has for it will never be
 # taken, so after half a minute without a byte the proxy gives both sides up.
+#
+# The last three legs are nc's own stdout. One that refuses every write is an
+# error, said with its cause. A reader that has what it wanted and leaves is
+# none: nc ends with it, silently, and the pipeline succeeds. But when nc still
+# had input for the peer, that input was cut short, and nc says so and fails.
 
 set ::env(THYLACINE_ACCEL) hvf
 
@@ -146,6 +151,37 @@ proxy_end
 deaf_leg nrfour 7072 1000000 1 $log
 lc_pass "net-reset: tcpproxy gives up a client that takes nothing, when its server is gone"
 proxy_end
+
+set port [peer_start $log --mode send-reset --send 49152]
+lc_send "nc 10.0.2.2 $port < /dev/null > /dev/full; echo nrfive \$status"
+lc_within 30 {
+    -re {nc: write error: [^\r\n]+\r} { lc_step "saw: [string trim $expect_out(0,string)]" }
+    -re {\nnrfive [0-9]+\r} { lc_fail "nrfive: nc said nothing of a stdout that refused its write" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during nrfive" }
+    timeout { lc_fail "nrfive: nc did not end" }
+    eof { lc_fail "nrfive: unexpected EOF" }
+}
+lc_expect "nrfive 1\r" "nc fails when its stdout does"
+set port [peer_start $log --mode send-reset --send 49152]
+lc_send "nc 10.0.2.2 $port < /dev/null | head -c 1 > /dev/null; echo nrsix \$status"
+lc_within 30 {
+    -re {nc: [a-z][^\r\n]*\r|\nnrsix [1-9][0-9]*\r} { lc_fail "nrsix: a reader that left is an error of nc's: [string trim $expect_out(0,string)]" }
+    -re {\nnrsix 0\r} { lc_step "nc ended silently with its reader" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during nrsix" }
+    timeout { lc_fail "nrsix: nc did not end with its reader" }
+    eof { lc_fail "nrsix: unexpected EOF" }
+}
+set port [peer_start $log --mode send-reset --send 49152]
+lc_send "nc 10.0.2.2 $port < /dev/zero | head -c 1 > /dev/null; echo nrseven \$status"
+lc_within 30 {
+    -re {nc: the reader left before all input was sent\r} { lc_step "saw: [string trim $expect_out(0,string)]" }
+    -re {nc: [a-z][^\r\n]*\r|\nnrseven [0-9]+\r} { lc_fail "nrseven: input that was never sent is not told: [string trim $expect_out(0,string)]" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during nrseven" }
+    timeout { lc_fail "nrseven: nc did not end with its reader" }
+    eof { lc_fail "nrseven: unexpected EOF" }
+}
+lc_expect "nrseven 1\r" "nc fails when its reader leaves with input unsent"
+lc_pass "net-reset: nc says that its stdout failed, and of a reader that left only when input was cut short"
 file delete -force $log
 lc_quit
 lc_pass "LS-CI net-reset: a refused write ends the sending alone"

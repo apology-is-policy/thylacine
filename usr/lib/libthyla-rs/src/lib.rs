@@ -3264,6 +3264,11 @@ pub fn stdout_is_terminal() -> bool {
     matches!(fd_devclass(1), Some(b'c') | Some(b't'))
 }
 
+/// The same of fd 0: input that is typed, and has no end of its own.
+pub fn stdin_is_terminal() -> bool {
+    matches!(fd_devclass(0), Some(b'c') | Some(b't'))
+}
+
 // t_getpid / t_getuid / t_getgid -- the calling Proc's pid / principal_id /
 // primary_gid (LS-K). No args; the value is the return (always >= 0, < 2^32).
 // See the `identity` module for the safe u32 wrappers.

@@ -18,7 +18,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: []
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 area: userspace
 ---
 ## Purpose
@@ -418,7 +418,7 @@ Every other error means that the text is not on the disk, and the editor says so
 
 ## How a text gets into its file
 
-`save.rs` is the algorithm, over a trait of seven calls (`Files`) and one of three looks (`Sight`), in the
+`save.rs` is the algorithm, over a trait of seven calls (`Files`) and one of four looks (`Sight`), in the
 library so that a host can run it; `disk.rs` makes the calls of the system's files. A save of a file that is there has three
 steps. The new text goes into a new file beside it (`<name>.nora-save`, 0600, exclusive) and is
 synced. Then the file itself is written over and synced. Then the copy goes, and that is synced too:
@@ -434,7 +434,9 @@ text.
 
 - **The copy** goes to the home, then to the working directory, where the file's own directory takes no
   new file. There it has the whole name of its file, with `%` for every `/`
-  (`~/%etc%motd.nora-save`), so that it is known whose it is. A disk without room for it ends the save before the file is touched. A copy that is there
+  (`~/%etc%motd.nora-save`), so that it is known whose it is. A `%` or a `=` that the name has itself gets a
+  `=` before it (`flat`), and of a name that is too long the end stays, behind a number made of all of it
+  (`base`), so no two files have one name for their copies. A disk without room for it ends the save before the file is touched. A copy that is there
   already stays, and the next one is `-2`: it may be the only whole text of an earlier day. Where a
   server knows no fsync there is no copy.
 - **`Untouched`** is an error from before the file was opened to be written over. **`Unsaved`** is every
@@ -462,9 +464,22 @@ changes nothing, but the buffer remembers it with its own copies, and the next s
 disk has removes it, if it still has that content (`tidy`). A `.nora-kept` was named to its user, and is
 never removed.
 
-Three kinds of copies are not found from their file: one whose name had to be cut or has a `%` in it, one
-that lies beside a link to the file, and one in a working directory, unless the editor starts there again.
-Each was named when it was made. And of several texts only the newest is named.
+**A link and its file have the same copies.** They lie beside the file that the link leads to, or at home under
+its real name, so whoever opens the file by either name finds them (`Sight::real`). The real name is the kernel's
+name of the open file (`SYS_FD2PATH`), which is not to be trusted for a second opening: a rename leaves it behind. So
+`disk.rs` asks what is at that name, and takes it only if it is the same file; if not, the name is the one that was
+typed. A link to nothing has its copies under its own name (its directory's real one and its last part), and both places
+are searched once its file is there. Beside a link is also the last place of all, where neither the file's directory nor
+the home nor the working directory takes a file.
+
+Of several texts the newest is named, and how many there are. Three kinds of copies are not found from their file: one
+in a working directory, unless the editor starts there again (it lies there only when neither the file's directory nor
+the home took it, so no note at home could tell either), one of a session that had other names bound, and one that a nora
+of before 2026-12-26 left at home for a file with a `=` or a `%` in its name, or for one that was opened through a linked
+directory: it had the name as typed, with nothing before a `%`. Each was named when it was made.
+
+An editor that ends without its user asks the file's server for the real name first, and tries a copy beside the file. If
+that server does not answer, the editor waits for it.
 
 The tests in `save.rs` run it against a server whose calls fail in every way, up to three at a time, and
 look at the disk after every call: that a whole text is on it, and that the next editor would name it.
@@ -483,7 +498,7 @@ look at the disk after every call: that a whole text is on it, and that the next
 ## Caveats
 
 - **This layer has no tests, and that is the design rather than an omission.**
-  nora's host tests (307 on 2026-12-25) live in the library's files, `save.rs` among
+  nora's host tests (310 on 2026-12-26) live in the library's files, `save.rs` among
   them; `main.rs`, `disk.rs` and the three hosts have none. The split is deliberate and stated in the first
   paragraph of the crate: everything protocol-shaped is in the client library,
   everything terminal-shaped is here, and the engine in between is host-tested.

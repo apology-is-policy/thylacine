@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -277,7 +277,9 @@ which is the correct shape for a sentinel.
 **The trivial Devs** (`null.c`, `zero.c`, `full.c`, `random.c`) are the
 minimal instances: a single file, no walk, `dev_simple_*` lifecycle,
 and read/write semantics that are the entire point. None sets
-`.stat_native`, `.seekable` or `.perm_enforced`.
+`.stat_native`, `.seekable` or `.perm_enforced`. A write to
+`/dev/full` answers ENOSPC, the cause a full disk gives (EIO until
+2026-12-26), so a program can be driven through the words it has for that.
 
 **`dev_walk_attrs_unsupported`** is a distinguished return address for
 `walk_attrs`, meaning "this session's backing does not implement the

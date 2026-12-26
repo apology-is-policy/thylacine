@@ -23,6 +23,8 @@
 
 extern crate alloc;
 
+mod late;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -34,7 +36,7 @@ use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::io::{Read, Write};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::{self, Child, Command, Stdio};
-use libthyla_rs::{t_putstr, t_set_nonblock};
+use libthyla_rs::{env, t_putstr, t_set_nonblock};
 use libthyla_rs::time::{self, Instant};
 
 #[global_allocator]
@@ -480,18 +482,25 @@ fn reader_gone_first(c: &mut Checker, label: &str, name: &str, args: &[&str], wa
 /// `name args` with its stdout sent to `to` and its stderr read, within the
 /// bound; None if it cannot be spawned.
 fn run_to(name: &str, args: &[&str], to: File) -> Option<Ran> {
+    run_into(name, args, b"", to).map(|(ran, _)| ran)
+}
+
+/// The same with `input` on its stdin, and what `to`'s last close said when that
+/// was this side's (`Child::lost`).
+fn run_into(name: &str, args: &[&str], input: &[u8], to: File) -> Option<(Ran, Option<Error>)> {
     let mut cmd = Command::new(name);
     for a in args {
         cmd.arg(*a);
     }
     cmd.stdin(Stdio::Piped).stdout(Stdio::File(to)).stderr(Stdio::Piped);
     let mut child = spawn(name, &mut cmd)?;
-    Some(converse(&mut child, b"", LEAVE_BOUND))
+    let lost = child.lost();
+    Some((converse(&mut child, input, LEAVE_BOUND), lost))
 }
 
 /// `name args` writing to /dev/full, where every write fails and not for want
-/// of a reader: it must say so (`name: write error...`) and exit 1.
-fn write_fails(c: &mut Checker, label: &str, name: &str, args: &[&str]) {
+/// of a reader: it must say so (`name: write error...`) and exit `status`.
+fn write_fails(c: &mut Checker, label: &str, name: &str, args: &[&str], status: i32) {
     let full = match OpenOptions::new().write(true).open("/dev/full") {
         Ok(f) => f,
         Err(e) => return c.fail(label, &format!("/dev/full: {}", e)),
@@ -501,8 +510,8 @@ fn write_fails(c: &mut Checker, label: &str, name: &str, args: &[&str]) {
     };
     let want = format!("{}: write error", name);
     match r.code {
-        Some(1) if r.err.starts_with(want.as_bytes()) => c.pass(label),
-        code => c.fail(label, &format!("got {} stderr {:?} (want code=1, {:?}...)", ended(code), said(&r.err), want)),
+        Some(code) if code == status && r.err.starts_with(want.as_bytes()) => c.pass(label),
+        code => c.fail(label, &format!("got {} stderr {:?} (want code={}, {:?}...)", ended(code), said(&r.err), status, want)),
     }
 }
 
@@ -562,6 +571,9 @@ fn beacon_rich_vs_plain(
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    if env::args().nth(1) == Some(late::SERVE.as_bytes()) {
+        return late::serve();
+    }
     let mut c = Checker { fails: 0, checks: 0 };
 
     // --- the capture itself: a tool that says more than a pipe holds (here
@@ -720,15 +732,13 @@ pub extern "C" fn rs_main() -> i64 {
     reader_gone_first(&mut c, "grep -c finds its verdict with no reader", "grep", &["-c", "Thylacine", "/dev/null", "/bin/version"], 0);
     // A write that fails for another reason is reported, a banner or raw text
     // as much as the payload, and the status says so.
-    write_fails(&mut c, "head reports a banner it could not write", "head", &["-n", "1", "/dev/null", "/dev/null"]);
-    write_fails(&mut c, "tail reports a banner it could not write", "tail", &["-n", "1", "/dev/null", "/dev/null"]);
-    write_fails(&mut c, "ns reports raw text it could not write", "ns", &["--color=never"]);
+    write_fails(&mut c, "head reports a banner it could not write", "head", &["-n", "1", "/dev/null", "/dev/null"], 1);
+    write_fails(&mut c, "tail reports a banner it could not write", "tail", &["-n", "1", "/dev/null", "/dev/null"], 1);
+    write_fails(&mut c, "ns reports raw text it could not write", "ns", &["--color=never"], 1);
 
     // --- LS-3c misc coreutils ---
     // (#91 landed: a child's real non-zero exit now survives verbatim -- cmp's
-    // error-2 and env's 125 arrive as themselves. Neither is smoked here for its
-    // error code: env only answers --help below, and cmp is smoked only for
-    // equal/differ, a genuine 0/1.) `yes` is not captured by `expect`: it never
+    // error-2 and env's 125 arrive as themselves, below.) `yes` is not captured by `expect`: it never
     // ends, so its check could only end at the bound. It feeds the capture's own
     // check and the reader-leaves checks above, which drop its reader and
     // require it to stop.
@@ -764,6 +774,38 @@ pub extern "C" fn rs_main() -> i64 {
     c.expect("id -u SYSTEM", "id", &["-u"], b"", b"4294967294\n", 0);
     c.expect("id SYSTEM", "id", &[], b"", b"uid=4294967294 gid=4294967294 groups=4294967294\n", 0);
     c.expect_contains("date UTC", "date", &[], b"", b"UTC", 0);
+
+    // --- an output that nobody took is no success: the tools that say one thing.
+    // On a pipe first, where the same command prints and ends as it should. ---
+    for (name, args, taken, lost) in [
+        ("echo", &["a", "b"][..], 0, 1),
+        ("echo", &["-n", "x"], 0, 1),
+        ("basename", &["/a/b"], 0, 1),
+        ("dirname", &["/a/b"], 0, 1),
+        ("pwd", &[], 0, 1),
+        ("uname", &["-a"], 0, 1),
+        ("which", &["/bin/version"], 0, 1),
+        ("clear", &[], 0, 1),
+        ("env", &["--help"], 0, 125),
+        ("cmp", &["/bin/version", "/bin/welcome"], 1, 2),
+        ("date", &[], 0, 1),
+        ("date", &["+%s"], 0, 1),
+        ("id", &[], 0, 1),
+        ("whoami", &[], 0, 1),
+        ("seq", &["3"], 0, 1),
+        ("head", &["--help"], 0, 1),
+        ("aurora-push", &["/nonexistent"], 0, 1),
+    ] {
+        let label = format!("{} {} on a full disk", name, args.join(" "));
+        match run_tool(name, args, b"") {
+            Some(r) if r.code == Some(taken) && !r.out.is_empty() => write_fails(&mut c, &label, name, args, lost),
+            Some(r) => c.fail(&label, &format!("on a pipe: got {}, {} bytes (want code={}, some)", ended(r.code), r.out.len(), taken)),
+            None => c.fail(&label, "spawn failed"),
+        }
+    }
+    // Its endless output has its control in the readers that leave, above.
+    write_fails(&mut c, "yes on a full disk", "yes", &[], 1);
+    late::checks(&mut c);
 
     // --- H-1c-2: the Beacon emitters + the --color=auto flip, end to end.
     // Every child here has a PIPED stdout, so SYS_FD_DEVCLASS answers '|'
