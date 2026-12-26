@@ -412,6 +412,14 @@ title ready
 loading 0
 notice
 STEPS
+# It answers again before the user has done anything about it.
+run answers "$evil/act?for(const end=Date.now()+9000;Date.now()<end;);document.title='awake'" <<'STEPS'
+title ready
+click 600 300
+notice This page does not answer...
+title awake
+notice
+STEPS
 # A page of the same site that does not come to its end.
 run stops "$evil/window.html" <<STEPS
 title the window's page
@@ -708,6 +716,9 @@ still
 middle 100 117
 still
 tabs 2
+middle 100 237
+still
+tabs 3
 key 3 50 2
 title cookies: none
 key 38 12 2

@@ -291,10 +291,10 @@ index 437e9be..66548e5 100644
  )
 diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
 new file mode 100644
-index 0000000..fe42116
+index 0000000..b297af1
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,216 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -487,12 +487,6 @@ index 0000000..fe42116
 +    return toCopiedAPI(toImpl(page)->originOfPage());
 +}
 +
-+WKStringRef WKNavigationActionCopyOriginOfSource(WKNavigationActionRef action)
-+{
-+    RefPtr source = toImpl(action)->sourceFrame();
-+    return toCopiedAPI(source ? source->frameInfoData().securityOrigin.toString() : String { });
-+}
-+
 +bool WKPageDoesNotAnswer(WKPageRef page)
 +{
 +    return toImpl(page)->doesNotAnswer();
@@ -519,10 +513,10 @@ index 0000000..fe42116
 +}
 diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
 new file mode 100644
-index 0000000..1fbd898
+index 0000000..67e26c2
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,66 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -576,7 +570,6 @@ index 0000000..1fbd898
 +// Whose content an address without a site has ("about:blank"): the origin that the page writes with which is there, and the one of the frame that asks for
 +// something. "null" for one that shares its content with nobody.
 +WK_EXPORT WKStringRef WKPageCopyOriginOfPage(WKPageRef);
-+WK_EXPORT WKStringRef WKNavigationActionCopyOriginOfSource(WKNavigationActionRef);
 +
 +// The process of the page that is there has not answered for some seconds (WKPageStateClient tells of each change), and what WKPageBeginLoad began still
 +// waits for it.

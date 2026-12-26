@@ -48,8 +48,10 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <wtf/FileSystem.h>
 #include <wtf/MonotonicTime.h>
 #include <wtf/RunLoop.h>
+#include <wtf/text/MakeString.h>
 
 namespace WebKit {
 int WebProcessMain(int argc, char** argv);
@@ -254,7 +256,11 @@ int main(int argc, char** argv)
     WKPageSetPageNavigationClient(walk.page, &navigationClient.base);
     WKPageUIClientV0 userClient { };
     userClient.runOpenPanel = [](WKPageRef, WKFrameRef, WKOpenPanelParametersRef, WKOpenPanelResultListenerRef listener, const void*) {
-        auto url = adoptWK(WKURLCreateWithUTF8CString(("file://" + walk.chosen).c_str()));
+        // The process that reads it for the page has no name of the user's files. So it gets a copy, in the one directory that it shares with the browser.
+        static constexpr const char* name = "/chosen.txt";
+        if (!FileSystem::copyFile(makeString(WebKit::temporaryDirectory(), String::fromUTF8(name)), String::fromUTF8(walk.chosen.c_str())))
+            happened("no copy of what was chosen");
+        auto url = adoptWK(WKURLCreateWithUTF8CString((std::string("file:///tmp") + name).c_str()));
         WKTypeRef urls[] = { url.get() };
         WKOpenPanelResultListenerChooseFiles(listener, adoptWK(WKArrayCreate(urls, 1)).get(), adoptWK(WKArrayCreate(nullptr, 0)).get());
     };

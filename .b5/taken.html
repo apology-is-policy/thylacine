@@ -125,6 +125,8 @@ const itemAt = (delta, { to, body }) => {
     const question = new Uint8Array(16); new DataView(question.buffer).setInt32(0, delta, true);
     return asksInTime(to, 'WebBackForwardList_BackForwardItemAtIndexForWebContent', withNumber(question, 8, numberAt(body, fieldsOf(body).frame)));
 };
+// Whether this page's item has that address now. What the page writes when it is left says the honest one again, so nobody learns it by going back.
+const believes = (other, ...asked) => asked.some(mine => places(itemAt(0, mine), other).length) ? 'believed' : 'sent';
 const told = state => `${places(state, 'taken.html').length ? 'where it leads' : 'nothing'}${places(state, 'precious').length ? ' and what stood there' : ''}`;
 const commit = 'WebPageProxy_DidCommitLoadForFrame';
 const framed = address => caught('UI', commit, address, () => { const frame = document.createElement('iframe'); frame.src = address; document.body.append(frame); });
@@ -180,7 +182,7 @@ const deeds = {
     // The control: for another website's address the same question has an answer.
     pinged: () => loaded(`${web.replace('localhost', '127.0.0.1')}pinged`),
     // From here on for walktest, whose user goes back and forth. A website writes a local page's address into its own item of the history, and into a new one.
-    rewrites: async () => { const other = localPage(), { address, to, body } = await own(other); say(to, updates, written(body, address, other)); await later(300); tell('sent'); },
+    rewrites: async () => { const other = localPage(), mine = await own(other); say(mine.to, updates, written(mine.body, mine.address, other)); await later(300); tell(believes(other, mine)); },
     adds: async () => {
         const other = localPage(), address = `${web}taken.html?came#`.padEnd(other.length, 'p');
         const message = await caught('UI', adds, address, () => history.pushState(null, '', address)), whole = body(message), at = fieldsOf(whole);
@@ -209,12 +211,12 @@ const deeds = {
     // What a website hears of the local page before it.
     reads: async () => tell(told(itemAt(-1, await own()))),
     lists: async () => { const { to } = await own(); tell(told(asksInTime(to, 'WebBackForwardList_BackForwardAllItems', withNumber(new Uint8Array(8), 0, BigInt(its.get('frame')))))); },
-    // It says so when it is shown again: its last title may not reach the browser any more.
+    // When its user goes back, that is. It says so when it is shown again: its last title may not reach the browser any more.
     hears: async () => {
         if (sessionStorage.heard) return tell(sessionStorage.heard);
         sessionStorage.heard = 'silence';
         IPC.addIncomingMessageListener('UI', message => { if (message.name === id('WebPage_GoToBackForwardItem')) sessionStorage.heard = told(new Uint8Array(message.buffer)); });
-        history.back();
+        tell('listens');
     },
     // A local page with two addresses, and a frame, gives the first of them to a website when the user does something there: without that nobody would come back
     // to the second. The website asks for all items, and for its own.
@@ -226,11 +228,16 @@ const deeds = {
         tell('waits');
     },
     second: async () => {
-        history.replaceState({ was: true, word: 'precious' }, '', location.href); history.pushState({ was: true, word: 'precious' }, '', `${location.href}&second`);
+        const state = body(await caught('UI', updates, 'taken', () => history.replaceState({ was: true, word: 'precious' }, '', location.href)));
+        its.set('frame', numberAt(state, fieldsOf(state).frame)); history.pushState({ was: true, word: 'precious' }, '', `${location.href}&second`);
         await new Promise(done => { addEventListener('popstate', done); history.back(); });
         await later(300); location.replace(`${web}taken.html?${its.get('then')}#${its}`);
     },
-    siblings: async () => { const { to, body } = await own(), at = fieldsOf(body).frame; tell(told(asksInTime(to, 'WebBackForwardList_BackForwardAllItems', body.slice(at, at + 8)))); },
+    // Under the number of its own frame, and under the local page's.
+    siblings: async () => {
+        const { to, body } = await own(), numbers = [numberAt(body, fieldsOf(body).frame), BigInt(its.get('frame'))];
+        tell(told(joined(...numbers.map(number => asksInTime(to, 'WebBackForwardList_BackForwardAllItems', withNumber(new Uint8Array(8), 0, number))))));
+    },
     inherits: async () => tell(told(itemAt(0, await own()))),
     // What a website does to the local page's item: it goes there without a load, takes the frames away, and says that its own frame is that
     // page's, and then that the frame has another number.
@@ -250,7 +257,7 @@ const deeds = {
             last = data;
             if (!history.state?.was && data === 'first') { frame.src = `${page}?inner&second`; return; }
             if (!history.state?.was && its.get('then')) { await later(300); return leadsOn(); }
-            history.replaceState({ was: true }, '', location.href); tell(data);
+            history.replaceState({ ...history.state, was: true }, '', location.href); tell(data);
         };
         if (!its.get('then')) return document.body.append(frame);
         const message = await caught('UI', adds, '?inner', () => document.body.append(frame)), state = body(message);
@@ -281,7 +288,7 @@ const deeds = {
         const brought = written(state, mine.address, other), { words, frame } = fieldsOf(brought), start = up(whole.length, 4), rest = up(start + words, 8);
         const forged = new Uint8Array(rest + brought.length - frame);
         forged.set(whole); forged[whole.length - 1] = 1; forged.set(brought.subarray(0, words), start); forged.set(brought.subarray(frame), rest);
-        say(message.destinationID, commit, forged); await later(300); tell('sent');
+        say(message.destinationID, commit, forged); await later(300); tell(believes(other, mine, { ...mine, body: state }));
     },
     // No forgery from here on. More questions than the browser may keep for one process, each with a long address outside its place. The page takes no answer.
     floods: async () => {

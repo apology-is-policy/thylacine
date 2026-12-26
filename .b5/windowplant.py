@@ -51,14 +51,16 @@ F=[
  (29,'asks-empty','a place in the page that is here is awaited for ever',T,'        if (tab.isAwaited() && URL {','        if (tab.isAwaited() && !planted(29) && URL {'),
  (30,'steals','what the user asked for is gone when the page goes on by itself',T,'                m_againTimer.startOneShot(0_s);\n            } else','                if (!planted(30))\n                    m_againTimer.startOneShot(0_s);\n            } else'),
  (31,'blank-taken','the page before is taken for the maker of one without an address',T,'    setMaker(adoptWK(WKPageCopyOriginOfPage(page())), m_opener);','    if (!planted(31) || !URL { m_lastAddress }.isAboutBlank())\n        setMaker(adoptWK(WKPageCopyOriginOfPage(page())), m_opener);'),
- (32,'blank-frame','what a frame opens is said to be the page\'s',T,'adoptWK(WKNavigationActionCopyOriginOfSource(action))','adoptWK(planted(32) ? WKPageCopyOriginOfPage(tab.page()) : WKNavigationActionCopyOriginOfSource(action))'),
+ (32,'blank-frame','what a frame opens is said to be the page\'s',T,'namespace Boosty {\n','namespace Boosty {\n\nstatic WKRetainPtr<WKStringRef> plantedMaker;\n'),
+ (32,'blank-frame','what a frame opens is said to be the page\'s',T,'        if (!opened)\n            return nullptr;\n','        if (!opened)\n            return nullptr;\n        if (planted(32))\n            plantedMaker = adoptWK(WKPageCopyOriginOfPage(tab.page()));\n'),
+ (32,'blank-frame','what a frame opens is said to be the page\'s',T,'    setMaker(','    if (plantedMaker)\n        setMaker(WKRetainPtr { plantedMaker }, true);\n    else\n        setMaker('),
  (33,'stops','a page that is there and still loads cannot be stopped',T,'return isAwaited() || WKPageIsLoading(page());','return isAwaited() || (!planted(33) && WKPageIsLoading(page()));'),
  (34,'restless','a load that is given up before its process began is awaited for ever',P,'    if (!m_awaitedNavigation || std::exchange(','    if (!m_awaitedNavigation || planted(34) || std::exchange('),
  (35,'hangs','a page that does not answer keeps its tab',T,'    if (WKPageStandsInTheWay(page()))','    if (!planted(35) && WKPageStandsInTheWay(page()))'),
  (36,'silent','a page that does not answer cannot be loaded again',T,'    if (doesNotAnswer())\n        endProcess("It did not answer any more."_s);\n    WKPageReload','    if (doesNotAnswer() && !planted(36))\n        endProcess("It did not answer any more."_s);\n    WKPageReload'),
  (37,'held-goes','a key that is held goes on in the next page',W,'held.tab == taker && held.page == page &&','held.tab == taker && (planted(37) || held.page == page) &&'),
  (38,'waits','a new page stays covered when its place was painted over',T,'void Tab::pictureWasDamaged()\n{\n    if (m_awaitsPicture)','void Tab::pictureWasDamaged()\n{\n    if (m_awaitsPicture && !planted(38))'),
- (39,'waits','the notice still says that a page is awaited which is here',W,'    if (m_isNoticeOfWaiting && ','    if (m_isNoticeOfWaiting && !planted(39) && '),
+ (39,'waits','the notice still says that a page is awaited which is here',W,'    if ((m_noticeUntil == Until::PageIsHere && ','    if ((m_noticeUntil == Until::PageIsHere && !planted(39) && '),
  (40,'covers','a click goes to a page that nobody has seen',W,'        if (!tab->takesClicks())\n','        if (!tab->takesClicks() && !planted(40))\n'),
  (41,'trouble-stays','the page behind a trouble takes away what the user asked for',T,'    if (isOwn(navigation)) {\n        m_requested','    if (isOwn(navigation) || (planted(41) && !isAwaited())) {\n        m_requested'),
  (42,'closes-asked','a page that closes itself takes along what the user asked for',W,'!isWrittenIn && !m_tabs[index]->isAsked()','!isWrittenIn && (planted(42) || !m_tabs[index]->isAsked())'),
@@ -71,6 +73,7 @@ F=[
  (49,'table','what goes to a stranger with a number is not encrypted',A,'    if (auto numbers = numbersOf(host)) {\n','    if (auto numbers = numbersOf(host)) {\n        if (planted(49))\n            return true;\n'),
  (50,'ends-pushed','a page that has ended shows an address that it had left',T,'        tab.m_lastAddress = WTF::move(address);','        if (!planted(50))\n            tab.m_lastAddress = WTF::move(address);'),
  (51,'ends-awaited','nobody tells that the process of the page before has ended',T,'    if (isAwaited()) {\n        m_navigation = nullptr;\n        setTrouble({ "This page did not load"_s, "The process','    if (isAwaited() && !planted(51)) {\n        m_navigation = nullptr;\n        setTrouble({ "This page did not load"_s, "The process'),
+ (61,'answers','the notice still says that a page does not answer which answers again',W,' || (m_noticeUntil == Until::PageAnswers && ',' || (m_noticeUntil == Until::PageAnswers && !planted(61) && '),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)

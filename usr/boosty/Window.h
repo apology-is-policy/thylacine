@@ -62,7 +62,7 @@ private:
     Tab* openTabFor(Tab& opener, WKPageConfigurationRef) final;
     void openBehind(Tab& opener, WKURLRequestRef) final;
     void tabAsksToClose(Tab&) final;
-    void tell(Tab&, const String&) final;
+    void tell(Tab&, const String&, Until = Until::UserActs) final;
 
     Tab* current() const { return m_current < m_tabs.size() ? m_tabs[m_current].get() : nullptr; }
     size_t indexOf(Tab::Number) const; // notFound
@@ -104,7 +104,7 @@ private:
     void showAddressToEdit();
     void endEditing();
     void go();
-    void setNotice(const String&, bool isOfWaiting = false);
+    void setNotice(const String&, Until = Until::UserActs);
     void keepCaretInField();
 
     void damage(const IntRect&);
@@ -125,7 +125,7 @@ private:
     String m_title;
     String m_notice;
     // It says that a page is awaited, and goes with that.
-    bool m_isNoticeOfWaiting { false };
+    Until m_noticeUntil { Until::UserActs };
 
     Picture m_picture;
     IntSize m_size;

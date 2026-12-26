@@ -22,7 +22,9 @@ public:
     virtual Tab* openTabFor(Tab& opener, WKPageConfigurationRef) = 0;
     virtual void openBehind(Tab& opener, WKURLRequestRef) = 0;
     virtual void tabAsksToClose(Tab&) = 0;
-    virtual void tell(Tab&, const String&) = 0;
+    // What a notice is about may pass without the user, and the notice goes with it.
+    enum class Until : uint8_t { UserActs, PageIsHere, PageAnswers };
+    virtual void tell(Tab&, const String&, Until = Until::UserActs) = 0;
 };
 
 class Tab {

@@ -189,14 +189,11 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
     WKPageUIClientV6 uiClient { };
     uiClient.base.version = 6;
     uiClient.base.clientInfo = this;
-    uiClient.createNewPage = [](WKPageRef, WKPageConfigurationRef configuration, WKNavigationActionRef action, WKWindowFeaturesRef, const void* info) -> WKPageRef {
+    uiClient.createNewPage = [](WKPageRef, WKPageConfigurationRef configuration, WKNavigationActionRef, WKWindowFeaturesRef, const void* info) -> WKPageRef {
         auto& tab = from(info);
         auto* opened = tab.m_client.openTabFor(tab, configuration);
         if (!opened)
             return nullptr;
-        // Not always the page itself: a frame in it may be another site's.
-        opened->setMaker(adoptWK(WKNavigationActionCopyOriginOfSource(action)), true);
-        opened->changed();
         WKRetain(opened->page());
         return opened->page();
     };
@@ -293,7 +290,9 @@ void Tab::processIsSilent()
     if (WKPageStandsInTheWay(page()))
         beginAgain();
     else if (doesNotAnswer())
-        m_client.tell(*this, "This page does not answer. Ctrl+R ends it and loads it again."_s);
+        m_client.tell(*this, "This page does not answer. Ctrl+R ends it and loads it again."_s, Client::Until::PageAnswers);
+    else
+        changed();
 }
 
 void Tab::takeRequestFrom(const Tab& other)

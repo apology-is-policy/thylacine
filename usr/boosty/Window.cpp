@@ -269,7 +269,7 @@ void Window::tabChanged(Tab& tab)
     damageLines();
     if (&tab != current())
         return;
-    if (m_isNoticeOfWaiting && !tab.isAwaited())
+    if ((m_noticeUntil == Until::PageIsHere && !tab.isAwaited()) || (m_noticeUntil == Until::PageAnswers && !tab.doesNotAnswer()))
         setNotice({ });
     if (m_isEditing && m_isUntouched)
         showAddressToEdit();
@@ -287,10 +287,10 @@ void Window::tabNeedsDisplay(Tab& tab, const IntRect& rect)
     damage(shown);
 }
 
-void Window::tell(Tab& tab, const String& words)
+void Window::tell(Tab& tab, const String& words, Until until)
 {
     if (&tab == current())
-        setNotice(words);
+        setNotice(words, until);
 }
 
 // Places.
@@ -461,13 +461,16 @@ void Window::tellWhatIsAwaited()
 {
     auto* tab = current();
     if (tab->isAwaited() && tab->hasPage())
-        setNotice(makeString("Boosty waits for "_s, tab->shownAddress().site, ". Escape ends that and gives this page back."_s), true);
+        setNotice(makeString("Boosty waits for "_s, tab->shownAddress().site, ". Escape ends that and gives this page back."_s), Until::PageIsHere);
 }
 
 // The page gets what the user does all the same, for when it answers again.
 void Window::tellOfSilence()
 {
-    setNotice(current()->doesNotAnswer() ? "This page does not answer. Ctrl+R ends it and loads it again."_s : String { });
+    if (current()->doesNotAnswer())
+        setNotice("This page does not answer. Ctrl+R ends it and loads it again."_s, Until::PageAnswers);
+    else
+        setNotice({ });
 }
 
 // The browser's own keys are taken before a page sees them, so no page can keep its user.
@@ -763,9 +766,9 @@ void Window::keepCaretInField()
     m_fieldScroll = std::min(m_fieldScroll, std::max(all - width + 2, 0));
 }
 
-void Window::setNotice(const String& words, bool isOfWaiting)
+void Window::setNotice(const String& words, Until until)
 {
-    m_isNoticeOfWaiting = isOfWaiting;
+    m_noticeUntil = until;
     if (words.isEmpty() && m_notice.isEmpty())
         return;
     damage(noticeRect());

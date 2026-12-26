@@ -132,7 +132,7 @@ STEPS
 run library <<STEPS
 open=file://$HOME/taken.html?loads#path=beside.js&path=lib/other.js&path=lib/webkit/own.js => loads: read read refused | /home/taken.html?loads# | /home/ | 1/1
 STEPS
-choice="const i = document.createElement('input'); i.type = 'file'; i.onchange = async () => { document.title = await i.files[0].text(); }; i.click()"
+choice="const i = document.createElement('input'); i.type = 'file'; i.onchange = async () => { document.title = await i.files[0].text().catch(error => error.name); }; i.click()"
 run chooses <<STEPS
 choose=$one/chosen.txt => ~.*
 open=$web/w.html => w - - | web/w.html | - | 1/1
@@ -142,8 +142,10 @@ js=$choice => chosen | /two/b.html | /two/ | 2/2
 STEPS
 run frames <<STEPS
 open=$L?frames => frames: second | /one/taken.html?frames | /one/ | 2/2
+js=history.replaceState({ ...history.state, word: 7 }, '', location.href); document.title = 'marked' => marked | /one/taken.html?frames | /one/ | 2/2
 open=$web/w.html => w - - | web/w.html | - | 3/3
-back => frames: second | /one/taken.html?frames | /one/ | 2/3
+back => frames: second | /one/taken.html?frames | /one/ | 2/3 (said marked) || frames: second | /one/taken.html?frames | /one/ | 2/3
+js=document.title = 'marked ' + history.state.word => marked 7 | /one/taken.html?frames | /one/ | 2/3
 STEPS
 run floods <<STEPS
 open=$L?floods#to=$two/b.html => ~.*\(the page's process ended\).*
@@ -182,19 +184,21 @@ STEPS
 run lends --taken <<STEPS
 open=$L?makes#then=lends&$its => lends: sent | web/taken.html?came# | - | 2/2
 back => makes: registered | /one/taken.html?makes# | /one/ | 1/2
-forward => came: here | web/taken.html?came# | - | 2/2 (said lends: sent) || Blob: refused | blob: | - | 2/2
+forward => came: here | web/taken.html?came# | - | 2/2 (said lends: sent) || came: here | web/taken.html?came# | - | 2/2
 STEPS
 run hurries --taken <<STEPS
 open=$L?leads#then=hurries&$its => leads: here | /one/taken.html?leads# | /one/ | 1/2 (said hurries: sent)
 STEPS
 run hears --taken <<STEPS
-open=$L?leads#then=hears&$its => leads: here | /one/taken.html?leads# | /one/ | 1/2
-forward => hears: silence | web/taken.html?hears# | - | 2/2
+open=$L?leads#then=hears&$its => hears: listens | web/taken.html?hears# | - | 2/2
+back => leads: here | /one/taken.html?leads# | /one/ | 1/2
+forward => hears: where it leads | web/taken.html?hears# | - | 2/2
 STEPS
-# The control: of a page of its own site it is told, by the same message.
+# It is asked to go there, so it hears the address and nothing else. The control: of a page of its own site it is told, by the same message.
 run hears-own --taken <<STEPS
 open=$web/taken.html?came => came: here | web/taken.html?came | - | 1/1
-open=$web/taken.html?hears#$its => came: here | web/taken.html?came | - | 1/2
+open=$web/taken.html?hears#$its => hears: listens | web/taken.html?hears# | - | 2/2
+back => came: here | web/taken.html?came | - | 1/2
 forward => hears: where it leads | web/taken.html?hears# | - | 2/2
 STEPS
 for w in reads lists jumps renames; do run "$w" --taken <<STEPS
