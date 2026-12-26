@@ -3,7 +3,7 @@
 // A Go binary that drives os/exec end-to-end: spawn a /bin coreutil via
 // SYS_SPAWN_FULL_ARGV (os.StartProcess), capture its stdout through a pipe
 // (os.Pipe + internal/poll), and reap it via SYS_WAIT_PID (os.Process.Wait).
-// Four checks:
+// Five checks:
 //
 //  1. exec.Command("/bin/echo", ...).Output() -- spawn + pipe-capture + wait,
 //     asserting the captured bytes and the clean (0) exit.
@@ -15,6 +15,10 @@
 //     and Wait read every death as exit status 1.
 //  4. Signal to a pid no process holds reads os.ErrProcessDone: the kernel's
 //     ESRCH, which SYS_POSTNOTE answered as a bare -1 before S-3.
+//  5. With nothing to wait for but a timer two hours away the program sleeps.
+//     The kernel refuses a wait of more than an hour, and the runtime asked
+//     again without a pause: a CPU busy until an hour was left. Seen by the
+//     program's own processor time while a child sleeps for a second.
 //
 // It runs POST-pivot (the binaries live under /bin, bound from the initrd).
 // Self-checking: any mismatch prints "go-exec: FAIL" and exits 1, which
@@ -27,12 +31,34 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 func fail(what string) {
 	fmt.Printf("go-exec: FAIL: %s\n", what)
 	os.Exit(1)
+}
+
+// cpu is this program's processor time, as the kernel counts it.
+func cpu() time.Duration {
+	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", os.Getpid()))
+	if err != nil {
+		fail(fmt.Sprintf("own status: %v", err))
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		if v, ok := strings.CutPrefix(line, "cpu_ns:"); ok {
+			ns, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil {
+				fail(fmt.Sprintf("own processor time: %v", err))
+			}
+			return time.Duration(ns)
+		}
+	}
+	fail("own status names no processor time")
+	return 0
 }
 
 func main() {
@@ -79,6 +105,21 @@ func main() {
 		fail(fmt.Sprintf("Signal(missing pid): %v (want os.ErrProcessDone)", err))
 	}
 
+	// 5. Only a timer two hours away, while a child sleeps for a second.
+	far := time.AfterFunc(2*time.Hour, func() {})
+	before, began := cpu(), time.Now()
+	if err := exec.Command("/bin/sleep", "1").Run(); err != nil {
+		fail(fmt.Sprintf("sleep Run: %v", err))
+	}
+	used, took := cpu()-before, time.Since(began)
+	if !far.Stop() || took < time.Second {
+		fail(fmt.Sprintf("a second's sleep took %v", took))
+	}
+	if used <= 0 || used > took/4 {
+		fail(fmt.Sprintf("%v of processor time in %v with only a timer two hours away", used, took))
+	}
+
+	fmt.Printf("go-exec: %v of processor time in %v of waiting for a child, a timer two hours away\n", used, took)
 	fmt.Printf("go-exec: captured %q via os/exec + pipe; /bin/false exit code %d; SIGTERM reads %v\n",
 		string(got), ee.ExitCode(), sl.ProcessState)
 	fmt.Println("go-exec: STAGE 3b OK (os/exec: spawn /bin coreutil + capture stdout + wait + exit-status)")
