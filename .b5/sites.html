@@ -16,6 +16,7 @@ const set = (site, lines) => ask(site + "/set", { method: "POST", body: lines.jo
         await set("", ["strict=1; SameSite=Strict", "lax=1; SameSite=Lax", "none=1; SameSite=None", "plain=1", "odd=1; SameSite=Whatever", "secure=1; Secure"].map(line => line + "; Max-Age=86400"));
         document.cookie = "written=1; SameSite=Strict; Max-Age=86400";
         said.push("own " + names(await ask("/cookie")));
+        said.push("omitted " + names(await ask("/cookie", { credentials: "omit" })));
         // A cookie that no script may touch, ended by a date long past: its name is free again.
         await set("", ["ended=1; HttpOnly; Max-Age=86400"]);
         await set("", ["ended=1; HttpOnly; Expires=Wed, 01 Jan 2020 00:00:00 GMT"]);
@@ -23,8 +24,15 @@ const set = (site, lines) => ask(site + "/set", { method: "POST", body: lines.jo
         said.push("script " + names(document.cookie));
     } else {
         said.push("asked " + names(await ask(other + "/cookie")));
+        // Without credentials nothing goes along and nothing is kept: such an answer may be for everybody to read.
+        for (const credentials of ["omit", "same-origin"])
+            await ask(other + "/set", { method: "POST", credentials, body: "stray=1; SameSite=None; Max-Age=86400" });
         await set(other, ["latelax=1; SameSite=Lax; Max-Age=86400", "latenone=1; SameSite=None; Max-Age=86400"]);
         said.push("then " + names(await ask(other + "/cookie")));
+        for (const credentials of ["omit", "same-origin"])
+            said.push(credentials + " " + names(await ask(other + "/cookie", { credentials })));
+        // One that has to be asked for first, and the asking itself.
+        said.push("custom " + names(await ask(other + "/cookie?told", { credentials: "same-origin", headers: { "X-Custom": "1" } })));
         said.push("moved " + names(await ask("/hop?" + other + "/cookie")));
         const told = new Promise(yes => onmessage = event => yes(event.data)), frame = document.createElement("iframe");
         frame.src = other + "/framed";
