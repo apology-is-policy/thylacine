@@ -931,6 +931,81 @@ void test_notewait_poll_tail_note_goes_to_the_tail(void) {
     TEST_EXPECT_EQ((u64)g_nw_mask_after, NW_CHILD, "the thread's mask is back");
 }
 
+// A suspend that crossed the start of the wait: the mask lets the class in after the fan has
+// read it, and the thread sleeps by then. The stop reaches the sleeper, and the wait goes
+// on when the job does. The sleep is real; the window hook opens the mask.
+static struct Thread *g_nw_opens;
+static void nw_open_window(struct Proc *q) {
+    (void)q;
+    __atomic_store_n(&g_nw_opens->note_mask, 0, __ATOMIC_RELAXED);
+}
+
+static bool nw_view_until(struct nw_run *r, bool stopped) {
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (timer_now_ns() < dl) {
+        struct test_thread_view v = test_thread_view(r->p, r->tid);
+        if (v.present && v.state == THREAD_SLEEPING && v.on_debug_rendez == stopped &&
+            (stopped || v.blocked_on))
+            return true;
+        sched();
+    }
+    return false;
+}
+
+void test_notewait_poll_a_stop_that_crossed_the_mask(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct Proc *leader = proc_alloc();
+    struct Proc *p = leader ? nw_proc(false) : NULL;
+    if (!p) {
+        if (leader) proc_free(leader);
+        TEST_ASSERT(false, "proc_alloc");
+        return;
+    }
+    proc_test_link(leader);
+    p->sid  = (u32)leader->pid;
+    p->pgid = (u32)p->pid;
+    proc_test_link_child(leader, p);
+    nw_reset(NW_BIT(NOTE_BIT_TTY), NW_BIT(NOTE_BIT_TTY), false, -1);
+    g_nw_poll_ms = -1; g_nw_stop_at_the_tail = true;
+    struct nw_run r;
+    bool started = nw_start(&r, p);
+    bool blocked = started && nw_until_blocked(&r);
+    int  visits = 0, stop = -1;
+    u32  left = 0;
+    bool parked = false, resumed = false, done = false;
+    if (blocked) {
+        g_nw_opens = r.t;
+        proc_test_set_job_stop_window(nw_open_window);
+        visits = proc_job_stop_pgrp(p->pgid);
+        proc_test_set_job_stop_window(NULL);
+        stop    = (int)p->job_stop_req;
+        left    = nw_queued(p);
+        parked  = nw_view_until(&r, true);
+        (void)proc_job_cont_pgrp(p->pgid);
+        resumed = nw_view_until(&r, false);
+        // A note that the Proc's own table calls caught ends the wait.
+        notes_set_handler(p, NW_HANDLER);
+        if (sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT, 0) == 0 &&
+            notes_post(p, NOTE_NAME_USR1, 0u, NULL, true) == 0)
+            proc_caught_note_wake(p);
+        done = nw_until_done();
+    }
+    proc_test_unlink(p);
+    nw_finish(&r);
+    proc_test_unlink(leader);
+    leader->state = PROC_STATE_ZOMBIE;
+    proc_free(leader);
+
+    TEST_ASSERT(started && blocked, "the wait stands before the key");
+    TEST_EXPECT_EQ(visits, 1, "the fan reaches the Proc");
+    TEST_EXPECT_EQ(stop, 1, "the stop is applied");
+    TEST_EXPECT_EQ(left, 0u, "and no note stays");
+    TEST_ASSERT(parked, "the sleeper is parked for the stop");
+    TEST_ASSERT(resumed, "and waits on when the job goes on");
+    TEST_ASSERT(done, "a caught note ends the wait");
+    TEST_EXPECT_EQ(g_nw_rc, NW_EINTR, "with EINTR");
+}
+
 // A fatal note the call's mask lets in, posted while the poll sleeps. The poll core answers
 // the death wake with 0, and the mask must stay: the tail ends the Proc under it. Restored,
 // the note would wait behind the caller's mask and an untimed poll would read a timeout.
@@ -1023,6 +1098,86 @@ void test_notewait_poll_no_table_has_no_tail_note(void) {
     TEST_EXPECT_EQ((u64)g_nw_elr, 0x8000ull, "no re-issue");
     TEST_EXPECT_EQ((u64)g_nw_mask_after, NW_BIT(NOTE_BIT_TTY), "the thread's mask is back");
     TEST_EXPECT_EQ(left, 1u, "the note stays");
+}
+
+// A default stop arms nothing a wait reads. One that the call's mask lets in is the tail's if
+// the call goes there, and else it is taken at the call's start and applied, since the wait
+// would sleep over it: with no table, or behind a caught note, which a peer may have claimed.
+struct nw_begun { s64 rc; int stop; u32 left; bool unwound; };
+
+static struct nw_begun nw_begin(struct Proc *p, u64 mask) {
+    p->job_stop_req        = 0;
+    p->stop_report_pending = false;
+    nw_fake_on(p);
+    g_nw_fake.note_mask = NW_BIT(NOTE_BIT_TTY) | NW_USR1;
+    struct nw_begun b = { .rc = notes_wait_mask_begin(&g_nw_fake, mask, false) };
+    b.stop    = (int)p->job_stop_req;
+    b.left    = nw_queued(p);
+    b.unwound = g_nw_fake.note_call_unwound;
+    return b;
+}
+
+void test_notewait_poll_takes_a_stop_it_would_sleep_over(void) {
+    struct Proc *leader = proc_alloc();
+    struct Proc *p = leader ? nw_proc(false) : NULL;
+    if (!p) {
+        if (leader) proc_free(leader);
+        TEST_ASSERT(false, "proc_alloc");
+        return;
+    }
+    proc_test_link(leader);
+    p->sid  = (u32)leader->pid;
+    p->pgid = (u32)p->pid;
+    proc_test_link_child(leader, p);
+    const u64 tty = NW_BIT(NOTE_BIT_TTY);
+    #define NW_POST(name) (void)notes_post(p, (name), 0u, NULL, true)
+
+    NW_POST(NOTE_NAME_TTY_WINCH);
+    struct nw_begun other = nw_begin(p, 0);
+    NW_POST(NOTE_NAME_TTY_SUSP);
+    struct nw_begun held = nw_begin(p, tty);
+    struct nw_begun let_in = nw_begin(p, 0);
+    NW_POST(NOTE_NAME_TTY_SUSP); NW_POST(NOTE_NAME_TTY_SUSP);
+    struct nw_begun two = nw_begin(p, 0);
+    notes_set_handler(p, NW_HANDLER);
+    NW_POST(NOTE_NAME_TTY_SUSP);
+    struct nw_begun handled = nw_begin(p, 0);
+
+    // From here a table governs: the note its handler takes is ahead of the stop.
+    (void)notes_discard_name(p, NOTE_NAME_TTY_WINCH);
+    (void)notes_discard_name(p, NOTE_NAME_TTY_SUSP);
+    s64 row = sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT, 0);
+    NW_POST(NOTE_NAME_USR1); NW_POST(NOTE_NAME_TTY_SUSP);
+    struct nw_begun behind = nw_begin(p, 0);
+    (void)notes_discard_name(p, NOTE_NAME_USR1);
+    NW_POST(NOTE_NAME_TTY_SUSP);
+    struct nw_begun tails = nw_begin(p, 0);
+    #undef NW_POST
+
+    g_nw_fake.note_wait_flags = 0;
+    g_nw_fake.proc = NULL;
+    proc_test_unlink(p);
+    nw_free(p);
+    proc_test_unlink(leader);
+    leader->state = PROC_STATE_ZOMBIE;
+    proc_free(leader);
+
+    TEST_ASSERT(other.rc == 0 && other.stop == 0 && other.left == 1u,
+                "control: a note that no tail takes is left alone");
+    TEST_ASSERT(held.rc == 0 && held.stop == 0 && held.left == 2u,
+                "control: a stop that the call's mask holds waits on");
+    TEST_EXPECT_EQ(let_in.stop, 1, "no table: a stop that the mask lets in is applied");
+    TEST_EXPECT_EQ(let_in.left, 1u, "no table: it is gone, and the other note stays");
+    TEST_ASSERT(let_in.rc == 0 && !let_in.unwound, "no table: and the call goes on to its wait");
+    TEST_ASSERT(two.stop == 1 && two.left == 1u, "two stops are one, and both are gone");
+    TEST_ASSERT(handled.rc == 0 && handled.stop == 0 && handled.left == 2u,
+                "a handler with no table catches it: no stop");
+    TEST_EXPECT_EQ(row, 0ll, "a table governs");
+    TEST_EXPECT_EQ(behind.rc, 0ll, "behind a caught note: the call goes on, a ready fd first");
+    TEST_EXPECT_EQ(behind.stop, 1, "behind a caught note: the stop is applied");
+    TEST_EXPECT_EQ(behind.left, 1u, "behind a caught note: which stays for its handler");
+    TEST_ASSERT(tails.rc == NW_EINTR && tails.unwound, "alone, with a table: the tail's");
+    TEST_ASSERT(tails.stop == 0 && tails.left == 1u, "alone, with a table: left for it");
 }
 
 // In a handler the saved slot holds the mask the handler returns to, and no note can run

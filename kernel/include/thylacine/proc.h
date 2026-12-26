@@ -2547,9 +2547,11 @@ static inline bool proc_stop_requested(const struct Proc *p) {
 //   - CAUGHT (an async handler registered, OR self-managing via the notes
 //     fd, OR every thread masks NOTE_BIT_TTY): the tty:susp note is POSTED
 //     (delivered/deferred on the target's own terms) and NO stop happens.
-//     (The all-masked case is note-only at v1.0: the POSIX stop-on-unmask
-//     of a pending stop signal is a recorded deviation -- masking defers
-//     the note, and the stop disposition is evaluated once, at post.)
+//     All-masked, the stop is applied where a thread lets the class in: at
+//     its tail (notes_deliver_at_el0_return), or here, when a thread let it
+//     in between this answer and the post. The question is asked again after
+//     the post, for such a thread may sleep, and a queued default stop wakes
+//     nobody (specs/pty_stop_post.tla).
 //   - UNCAUGHT + the group ORPHANED (no member has a parent in the same
 //     session but another group -- nobody to resume it): DISCARDED entirely
 //     (the POSIX orphan rule's stop-suppression half; no note, no stop).
@@ -3495,6 +3497,7 @@ struct Proc *proc_test_console_owner(void);
 void proc_test_legate_teardown(u32 scope_id, struct Proc *except);
 void proc_test_link(struct Proc *p);
 void proc_test_link_child(struct Proc *parent, struct Proc *p);
+void proc_test_set_job_stop_window(void (*fn)(struct Proc *q));
 void proc_release_territory_at_exit_for_test(struct Proc *p);
 void proc_test_orphan_rule(struct Proc *dying);
 u32 proc_test_release_leaked(int *pids, u32 max);
