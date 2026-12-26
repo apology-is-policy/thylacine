@@ -289,6 +289,8 @@ and `shutdown` (`EOPNOTSUPP`; a socket closes whole), a destination
   objects: a port is rebuilt, not relinked, to have it. It says why only where
   fd 2 is a terminal, since fd 2 is routinely another file here.
 - Timeouts are clamped before they are multiplied (0042).
+  `/pouch-hello-poll sleeper` is no leg of these but joey's sleeping program
+  ([[sub-pouch-thread]]).
 
 ## Names (0083)
 

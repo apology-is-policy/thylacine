@@ -57,6 +57,13 @@ void test_clock_settime_reanchors(void);
 void test_clock_settime_cap_gate(void);
 void test_clock_nanosleep_caught_note(void);           // VIVARIUM 6.29
 void test_clock_nanosleep_wall_step(void);             // VIVARIUM 6.29
+void test_clock_chip_interrupt(void);                   // ARCH 22.6: the clock chip
+void test_clock_look_steps_by_the_jump(void);
+void test_clock_look_adds_up_short_stops(void);
+void test_clock_look_leaves_a_set_clock(void);
+void test_clock_anchor_marks_the_chip(void);
+void test_clock_look_invents_no_time(void);
+void test_clock_alarm_rings_the_look(void);
 void test_hardening_detect_smoke(void);
 void test_hwdebug_dfr0_enumerate(void);
 void test_hwdebug_arm_disarm_roundtrip(void);

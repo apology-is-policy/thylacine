@@ -151,10 +151,11 @@ void timer_busy_wait_ticks(u64 n);
 // ---------------------------------------------------------------------------
 // LS-K: wall clock (CLOCK_REALTIME) over the monotonic timebase.
 //
-// timer_now_ns() above IS CLOCK_MONOTONIC (ns since boot). The wall clock is a
-// boot-time anchor: the kernel reads the RTC once (rtc_read_epoch_seconds) and
-// ties that epoch to the monotonic counter, so CLOCK_REALTIME advances with the
-// same fast counter without ever re-reading the slow RTC. See ARCH §22.6.
+// timer_now_ns() above IS CLOCK_MONOTONIC (ns since boot). The wall clock is the
+// same counter and an offset, so telling the time never asks the slow clock chip.
+// The offset has three writers, under one lock: the boot, from the chip's time;
+// SYS_CLOCK_SETTIME; and once a minute a look at the chip, which steps the clock
+// when the machine stood still (kernel/clockwatch.c). See ARCH §22.6.
 // ---------------------------------------------------------------------------
 
 #ifdef KERNEL_TESTS
@@ -167,8 +168,8 @@ void timer_busy_wait_ticks(u64 n);
 u64 timer_wallclock_offset_ns(u64 epoch_seconds, u64 mono_now_ns);
 #endif // KERNEL_TESTS
 
-// Set the wall-clock anchor from the boot RTC read. WRITE-ONCE on the boot CPU,
-// before smp_init (the g_freq discipline): the offset is a single aligned u64,
+// Set the wall-clock anchor from the boot RTC read, and mark where the chip stands.
+// Called once, on the boot CPU before smp_init. The offset is a single aligned u64,
 // so an unsynchronized read on any CPU is a coherent snapshot (no lock). Stores
 // timer_wallclock_offset_ns(epoch_seconds, timer_now_ns()).
 void timer_set_wallclock_anchor(u64 epoch_seconds);
@@ -181,6 +182,13 @@ void timer_set_wallclock_anchor(u64 epoch_seconds);
 // enforces the CAP_HOSTOWNER gate + clk_id == REALTIME + bounds epoch_ns so the
 // seconds*1e9 + nsec composition cannot overflow.
 void timer_reset_wallclock_anchor_ns(u64 epoch_ns);
+
+// Compare the clock chip with the counter (kernel/clockwatch.c, once a minute). If the chip
+// has run on alone by more than two seconds since the wall clock was last set or stepped, the
+// machine stood still: step the wall clock by as much, wake the step list, and return true.
+// The chip has whole seconds, so the clock is right to one second then, however many steps it
+// had. Process context; not under a lock.
+bool timer_wallclock_look(void);
 
 // Hook `pw` on the wall clock's step list, which every runtime re-anchor wakes
 // after it publishes the new offset. For a sleeper whose deadline is an instant
@@ -198,7 +206,7 @@ u64 timer_realtime_ns(void);
 // The current wall-clock offset (the g_wallclock_offset_ns of CLOCK_REALTIME =
 // CLOCK_MONOTONIC + offset). Used by vdso_init to seed the shared clock page
 // from the boot anchor (which runs before burrow_init / vdso_init); subsequent
-// updates ride wallclock_publish_ns -> vdso_publish_wall. An aligned-u64 atomic
+// updates ride wallclock_publish_offset -> vdso_publish_wall. An aligned-u64 atomic
 // load (no seqlock; the single-field invariant).
 u64 timer_wallclock_offset_ns_now(void);
 
