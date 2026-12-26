@@ -196,7 +196,9 @@ static long devnotes_read(struct Spoor *c, void *buf, long n, s64 off) {
         struct Note popped;
         int got = notes_dequeue_for_fd_locked(p, t, &popped);
         if (got) {
+            bool bared = notes_take_bares_a_stop_locked(p, &popped);
             spin_unlock(&q->lock);
+            if (bared) (void)proc_job_stop_queued(p);
             // Plain kernel-to-kernel byte copy (buf is the sys_read_-
             // for_proc scratch on this Thread's kstack).
             u8 *u = (u8 *)buf;

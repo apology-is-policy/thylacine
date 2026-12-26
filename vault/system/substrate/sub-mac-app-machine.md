@@ -97,8 +97,10 @@ code:
   - macrunner/virgl-patches/0017-vrend-learn-where-a-level-lies-from-the-backing-s-up.patch
   - macrunner/virgl-patches/0018-vrend-answer-a-timestamp-query-where-OpenGL-ES-has-n.patch
   - macrunner/virgl-patches/0019-vrend-no-line-of-the-log-begins-with-a-context-s-nam.patch
+  - macrunner/virgl-patches/0020-vrend-count-primitives-where-OpenGL-ES-has-no-query-.patch
   - macrunner/angle-patches/0001-metal-a-command-buffer-that-failed-is-over.patch
   - macrunner/angle-patches/0002-metal-do-not-wait-for-an-event-of-the-same-queue.patch
+  - macrunner/angle-patches/0003-metal-a-look-at-a-buffer-leaves-what-was-converted.patch
   - macrunner/epoxy-patches/0001-dispatch-EGL-and-OpenGL-ES-on-macOS-from-ANGLE.patch
 audit: hard
 guarded-by: []
@@ -415,6 +417,19 @@ a level lies: only an upload out of the backing does.
 the host's OpenGL lacks. Each such call in virglrenderer has a guard, but for one that had been forgotten
 (a surface of several layers), and epoxy's hook makes the next forgotten one an error of the context.
 `helper/test/virgl.m` gives the library these commands as a guest would, without a machine.
+
+**A query that OpenGL ES lacks is answered by the library.** ANGLE on Metal has no timestamps and, without
+geometry shaders, no `GL_PRIMITIVES_GENERATED`. The first never became available, the second was an error
+that cost the program its context, and no capability tells a guest that either is missing. A timestamp is
+the Mac's clock (`timestamps_by_clock`). Primitives are counted at each draw while a query is active
+(`count_primitives`, `vrend_count_primitives`): of the vertices, the instances and, where an index can
+restart, the index buffer, which is mapped for reading before the draw. ANGLE keeps what it converted of a
+buffer over such a map (its patch 0003): every unmap threw it away, and the draw behind it read the whole
+buffer again, however few indices it had. Each of a context's sub contexts has one such query at a time, as
+in OpenGL. What only a GPU knows is left out, and the log says so: an indirect or a tessellated draw, and
+one under a render condition, none of which ANGLE on Metal has. The leg `counts` hooks epoxy's draw
+functions to see a number of more than 32 bits and a draw that cannot be counted; `angle.m` compares the time
+of draws after a map for reading with that after one for writing.
 
 **Why a listening socket for the line to the Mac** when the display, the monitor and the console are
 inherited: that line is mended by connecting again (MAC-RUNNER 4.4), and an inherited socket is one

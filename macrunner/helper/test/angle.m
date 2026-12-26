@@ -530,6 +530,79 @@ static void new_memory(void)
     }
 }
 
+// Metal has no indices of a byte, so ANGLE keeps a buffer of them once more as shorts, for the whole of it.
+// Whether that is made anew shows in the time: a map for writing asks for it, one for reading must not.
+enum { INDICES = 32 << 20, LOOKS = 20 };
+
+static bool drawn(void)
+{
+    uint8_t pixel[4] = {0};
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLE_STRIP, 3, GL_UNSIGNED_BYTE, NULL);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    return pixel[0] == 255;
+}
+
+static double looked_at(GLbitfield access)
+{
+    double best = 1e9;
+
+    for (int round = 0; round < 3; round++) {
+        double t = ms();
+        for (int i = 0; i < LOOKS; i++) {
+            const uint8_t *p = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, 3, access);
+            need(p && glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER), "indices cannot be mapped");
+            glDrawElements(GL_TRIANGLE_STRIP, 3, GL_UNSIGNED_BYTE, NULL);
+        }
+        glFinish();
+        best = MIN(best, ms() - t);
+    }
+    return best;
+}
+
+static void a_look_at_indices(void)
+{
+    uint8_t *indices = calloc(1, INDICES);
+    GLuint buffer;
+    double read, written;
+
+    framebuffer(texture(1, 1));
+    glViewport(0, 0, 1, 1);
+    glUseProgram(every_pixel("#version 300 es\nprecision highp float; out vec4 c; void main() { c = vec4(1.0); }"));
+    glClearColor(0, 0, 0, 0);
+    glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    memcpy(indices, (uint8_t[]){0, 1, 2}, 3);
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, INDICES, indices, GL_STATIC_DRAW);
+    need(drawn(), "indices of a byte draw nothing");
+    const uint8_t *p = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, 3, GL_MAP_READ_BIT);
+    need(p && !memcmp(p, indices, 3) && glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER), "indices cannot be read");
+    if (!drawn()) {
+        bad("after a look at the indices nothing is drawn");
+    }
+    for (int i = 0; i < 2; i++) {
+        uint8_t *w = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, 3, GL_MAP_WRITE_BIT | (i ? GL_MAP_READ_BIT : 0));
+        need(w, "indices cannot be written");
+        memcpy(w, i ? (uint8_t[]){0, 1, 2} : (uint8_t[]){0, 0, 0}, 3);
+        need(glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER), "indices are lost");
+        if (drawn() != i) {
+            bad("a draw goes by indices that have been written over");
+        }
+    }
+    read = looked_at(GL_MAP_READ_BIT);
+    written = looked_at(GL_MAP_READ_BIT | GL_MAP_WRITE_BIT);
+    if (read * 4 > written) {
+        bad("a look at three indices has the whole buffer converted anew");
+    }
+    printf("%d draws from a buffer of %d MB: %.1f ms with a look at the indices before each, %.1f ms if they are written\n",
+           LOOKS, INDICES >> 20, read, written);
+    glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    glDeleteBuffers(1, &buffer);
+    free(indices);
+}
+
 static int by_size(const void *a, const void *b)
 {
     double x = *(const double *)a, y = *(const double *)b;
@@ -581,6 +654,7 @@ int main(void)
         one_after_another();
         two_threads();
         new_memory();
+        a_look_at_indices();
         work_thrown_away(3);
         a_lost_signal();
         costs(4);

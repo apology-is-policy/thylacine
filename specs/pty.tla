@@ -249,9 +249,11 @@ MasterSleep ==
                    sClosed, hupCount, slaveWaiting>>
 
 \* The slave writes one byte toward the master (child output). Wakes the
-\* master reader.
+\* master reader. With the master gone the write is refused (EIO): nobody
+\* would ever read it.
 SlaveWrite ==
     /\ ~sClosed
+    /\ ~mClosed
     /\ s2m < CAP
     /\ s2m'           = s2m + 1
     /\ masterWaiting' = FALSE

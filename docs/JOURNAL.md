@@ -22,6 +22,33 @@ needed the operator.
 
 
 ---
+## 2026-12-26 -- aux: a held ^Z is not slept over
+
+A program may block ^Z and let it in only where it waits: ppoll, pselect and sigsuspend take a mask for that. Such a program did not stop at a ^Z typed just before the wait let it in. The note was queued, the wait slept over it, and the program stopped when the wait was over, or never. Review V of an earlier change found it, by reading. It was older than that change.
+
+- **The rule**: a queued default stop is applied by whoever lets it out. There are more of those than I had thought. The first version covered the wait. The reviews and the models added the poster (its look at the masks is older than its post), the return tail before a handler, a one-shot handler whose reset lets the stop out, and a disposition that becomes the default again under a sleeping peer.
+- **A fatal note beside the stop took three attempts.** The first stopped, so ^C ended the program only after somebody had resumed it. The second left the stop to the death, and slept over it when a ready descriptor ended the wait and no death came. The third made the death certain, and so ended programs that Linux lets live. Now leaving a stop decides nothing, and whoever takes the fatal note without dying looks for the stop.
+- **A merge without a conflict brought the fourth.** `tty:ttin`, the stop of a read from the background, came to main in the meantime, and both notes used one mark for "no continue came since". A fresh post of the one made an old one of the other fresh as well, and a job that had been continued stopped again. Review XX found that in the joined code.
+
+Four models hold the order of these steps, and each rule has faults that become counterexamples. They ran on GitHub's machines, as did the kernel suite and its 69 planted faults, so the Mac was needed only for the guests.
+
+On the guest `pty-susp-wait` passes, and fails with main's kernel under the same image, at the native program, which is its first half. The other two programs of that scenario were not reached there, so for them the kernel tests and their faults are the only control.
+
+Not covered: a job with several members that take the stop at different places has kernel tests and models only, and no guest has shown it.
+
+## 2026-12-26 -- aux: a query the Mac could not answer, and waits that slept past their hour
+
+Three small defects, none of them seen by a person, and a test of mine that was red. They wait together because each needed the Mac for a few minutes.
+
+- **A query of primitives cost a program its context** (`--gl`). The first plan said that the extension for tessellation brings the query to OpenGL ES; the registry (gl.xml) says that it does not. The counting was compared with desktop OpenGL over 6000 random draws. My guess at why 151 of them differed was half wrong: macOS counts a line for a loop of one vertex, and nothing else differs. Review YY then measured the cost: 40 draws of 12 indices from 64 MB took 263 ms, because ANGLE threw away its converted indices at every unmap. ANGLE patch 0003 brings that to 2.4 ms.
+- **A C program's wait until a time of day** could be up to an hour late after the Mac had slept. It looks once a minute now (Pouch 0091). YY found the other direction, which was older than the patch: with the clock set back during the last chunk, the wait ended before its time by as much. I had tested the step back only under a sleep, where it was right.
+- **A Go program with nothing but a timer more than an hour away kept a CPU busy.** YY had left open how Go waits, and reading it for the clock showed this instead: `futexsleep` hands the kernel any time, and the kernel refuses more than an hour at once. In a guest go-exec used 1.0004 s of processor time in 1.0010 s before the fork's commit, and 0.0001 s after it.
+- **Two cases of `test-warp-image-gate` had been red on main** since I made an image for people one word (`--config people`): the harness's sentence changed and the test kept the old one. No build runs that test. All the host tests of `tools/`, run over this landing for another reason, found it.
+
+One image carried these and the next landing, so that the Mac was baked for once: ls-ci, pty-observer, go-sleeps and ls-clock-still passed on it, with 3293 of 3293 kernel tests (21 of them the next landing's). In ls-clock-still the Mac's guest stood still for 65 s, and its clock was right again as it went on.
+
+Not covered: no program in a guest has asked the query of primitives, and a timed wait of the C library across a step has only its host test.
+
 ## 2026-12-26 (corona, 13:41Z-16:35Z): the session images, twenty boots, and two more tests that were wrong
 
 Branch corona/relief, image bcfebe1e9, tip b4d9bcdc7. Opus 5.6. The commits after the image change tests, one boot limit and texts. The programs of the session images are the gate image's byte for byte: put into its archive, their `ut` gives the gate image's hash again, and only the system disk's keys and version are new with each bake.
