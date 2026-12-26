@@ -1,0 +1,655 @@
+diff --git a/Source/WTF/wtf/RandomDevice.cpp b/Source/WTF/wtf/RandomDevice.cpp
+index 95921fd..a20adfd 100644
+--- a/Source/WTF/wtf/RandomDevice.cpp
++++ b/Source/WTF/wtf/RandomDevice.cpp
+@@ -35,6 +35,11 @@
+ #include <unistd.h>
+ #endif
+ 
++#if OS(THYLACINE) || PLATFORM(THYLACINE)
++#include <algorithm>
++#include <sys/random.h>
++#endif
++
+ #if OS(WINDOWS)
+ #include <windows.h>
+ #include <wincrypt.h> // windows.h must be included before wincrypt.h.
+@@ -51,7 +56,7 @@
+ 
+ namespace WTF {
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && OS(UNIX)
++#if !OS(DARWIN) && !OS(FUCHSIA) && OS(UNIX) && !OS(THYLACINE) && !PLATFORM(THYLACINE)
+ NEVER_INLINE NO_RETURN_DUE_TO_CRASH static void crashUnableToOpenURandom()
+ {
+     CRASH();
+@@ -63,7 +68,7 @@ NEVER_INLINE NO_RETURN_DUE_TO_CRASH static void crashUnableToReadFromURandom()
+ }
+ #endif
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS) && !OS(THYLACINE) && !PLATFORM(THYLACINE)
+ RandomDevice::RandomDevice()
+ {
+     int ret = 0;
+@@ -76,7 +81,7 @@ RandomDevice::RandomDevice()
+ }
+ #endif
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS) && !OS(THYLACINE) && !PLATFORM(THYLACINE)
+ RandomDevice::~RandomDevice()
+ {
+     close(m_fd);
+@@ -91,6 +96,14 @@ void RandomDevice::cryptographicallyRandomValues(std::span<uint8_t> buffer)
+     RELEASE_ASSERT(!CCRandomGenerateBytes(buffer.data(), buffer.size()));
+ #elif OS(FUCHSIA)
+     zx_cprng_draw(buffer.data(), buffer.size());
++#elif OS(THYLACINE) || PLATFORM(THYLACINE)
++    // The kernel is asked by a call: a page's process is born without a root, and could open no device.
++    static constexpr size_t mostAtOnce = 256;
++    while (!buffer.empty()) {
++        auto part = buffer.first(std::min(buffer.size(), mostAtOnce));
++        RELEASE_ASSERT(!getentropy(part.data(), part.size()));
++        buffer = buffer.subspan(part.size());
++    }
+ #elif OS(UNIX)
+     ssize_t amountRead = 0;
+     while (static_cast<size_t>(amountRead) < buffer.size()) {
+diff --git a/Source/WTF/wtf/RandomDevice.h b/Source/WTF/wtf/RandomDevice.h
+index ce4af34..d4a20f6 100644
+--- a/Source/WTF/wtf/RandomDevice.h
++++ b/Source/WTF/wtf/RandomDevice.h
+@@ -36,7 +36,7 @@ class RandomDevice {
+     WTF_MAKE_NONCOPYABLE(RandomDevice);
+     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(RandomDevice);
+ public:
+-#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS)
++#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS) || OS(THYLACINE) || PLATFORM(THYLACINE)
+     RandomDevice() = default;
+ #else
+     RandomDevice();
+@@ -49,7 +49,7 @@ public:
+     void cryptographicallyRandomValues(std::span<uint8_t> buffer);
+ 
+ private:
+-#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS)
++#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS) || OS(THYLACINE) || PLATFORM(THYLACINE)
+ #elif OS(UNIX)
+     int m_fd { -1 };
+ #else
+diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
+index d58ae27..b5e6111 100644
+--- a/Source/WebKit/PlatformThylacine.cmake
++++ b/Source/WebKit/PlatformThylacine.cmake
+@@ -74,9 +74,8 @@ list(APPEND WebKit_SOURCES
+ 
+     WebProcess/WebPage/playstation/WebPagePlayStation.cpp
+ 
+-    WebProcess/playstation/WebProcessPlayStation.cpp
+-
+     WebProcess/thylacine/WebProcessMainThylacine.cpp
++    WebProcess/thylacine/WebProcessThylacine.cpp
+ )
+ 
+ # Hyphae carry the messages. A Linux host has WebKit's own sockets instead.
+@@ -103,6 +102,7 @@ list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
+     "${WEBKIT_DIR}/Platform/classifier"
+     "${WEBKIT_DIR}/Platform/generic"
+     "${WEBKIT_DIR}/Shared/libwpe"
++    "${WEBKIT_DIR}/Shared/thylacine"
+     "${WEBKIT_DIR}/UIProcess/API/C/playstation"
+     "${WEBKIT_DIR}/UIProcess/API/playstation"
+     "${WEBKIT_DIR}/UIProcess/CoordinatedGraphics"
+diff --git a/Source/WebKit/Shared/WebProcessCreationParameters.h b/Source/WebKit/Shared/WebProcessCreationParameters.h
+index af57b97..b39241c 100644
+--- a/Source/WebKit/Shared/WebProcessCreationParameters.h
++++ b/Source/WebKit/Shared/WebProcessCreationParameters.h
+@@ -198,6 +198,10 @@ struct WebProcessCreationParameters {
+     bool useOverlayScrollbars { true };
+ #endif
+ 
++#if PLATFORM(THYLACINE)
++    Vector<CString> fontRules;
++#endif
++
+ #if USE(WPE_RENDERER)
+     bool isServiceWorkerProcess { false };
+     UnixFileDescriptor hostClientFileDescriptor;
+diff --git a/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in b/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in
+index c85c399..16f2798 100644
+--- a/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in
++++ b/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in
+@@ -135,6 +135,10 @@ using WebCore::SystemSettings::State = WebCore::SystemSettingsState;
+     bool useOverlayScrollbars;
+ #endif
+ 
++#if PLATFORM(THYLACINE)
++    Vector<CString> fontRules;
++#endif
++
+ #if USE(WPE_RENDERER)
+     bool isServiceWorkerProcess;
+     UnixFileDescriptor hostClientFileDescriptor;
+diff --git b/Source/WebKit/Shared/thylacine/PageProcessStart.h b/Source/WebKit/Shared/thylacine/PageProcessStart.h
+new file mode 100644
+index 0000000..8c960a3
+--- /dev/null
++++ b/Source/WebKit/Shared/thylacine/PageProcessStart.h
+@@ -0,0 +1,52 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++// A page's process is born without a root, so it can name no file, no server and no other process, and without an environment. What it needs
++// the browser gives it: these descriptors, and behind its arguments the words (NAME=VALUE) that the engine reads of its user's environment.
++namespace WebKit::PageProcessStart {
++
++// The channel to the browser. The network's process finds its own under the same number.
++static constexpr int connectionDescriptor = 3;
++
++// The reading end of a pipe that brings one byte: whether this process may compile. One that is closed without a byte says no.
++static constexpr int wordDescriptor = 4;
++static constexpr char mayCompile = 'j';
++static constexpr char mayNotCompile = 'n';
++
++// The directory of the fonts, which becomes the process's root. Not there when the browser has none.
++static constexpr int fontsDescriptor = 5;
++
++// The first of the words among the arguments: the name, the process's identifier and the channel's number stand before them.
++static constexpr int firstWord = 3;
++
++#if OS(THYLACINE)
++static constexpr auto fontsDirectory = "/lib/font"_s;
++#else
++static constexpr auto fontsDirectory = "/usr/share/fonts"_s;
++#endif
++
++} // namespace WebKit::PageProcessStart
+diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
+index 9542d43..ae6a8ea 100644
+--- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
++++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
+@@ -28,6 +28,7 @@
+ 
+ #include "EngineProgram.h"
+ #include "IPCUtilities.h"
++#include "PageProcessStart.h"
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <signal.h>
+@@ -35,23 +36,30 @@
+ #include <stdlib.h>
+ #include <sys/socket.h>
+ #include <sys/wait.h>
++#include <unicode/ucal.h>
+ #include <unistd.h>
+ #include <wtf/MainThread.h>
+ #include <wtf/MonotonicTime.h>
+ #include <wtf/NeverDestroyed.h>
++#include <wtf/NumberOfCores.h>
+ #include <wtf/RunLoop.h>
+ #include <wtf/SafeStrerror.h>
+ #include <wtf/Threading.h>
++#include <wtf/WorkQueue.h>
+ #include <wtf/text/CString.h>
++#include <wtf/text/MakeString.h>
+ #include <wtf/text/WTFString.h>
++#include <wtf/unicode/icu/ICUHelpers.h>
++#include <wtf/unix/UnixFileDescriptor.h>
++
++#if OS(THYLACINE) && ENABLE(JIT)
++#include <thyla_capjit.h>
++#endif
+ 
+ extern char** environ;
+ 
+ namespace WebKit {
+ 
+-// The child finds its end of the channel under this number.
+-static constexpr int childConnectionDescriptor = 3;
+-
+ // The engine is linked statically, so one program holds all roles and is told its own by its name.
+ static ASCIILiteral roleName(ProcessLauncher::ProcessType processType)
+ {
+@@ -99,33 +107,134 @@ static void endChild(pid_t child, Seconds grace)
+     })->detach();
+ }
+ 
++// A child's descriptors are put in their places one after the other, so none may come from a place that is filled before its turn.
++static UnixFileDescriptor outOfTheWay(UnixFileDescriptor&& descriptor)
++{
++    static constexpr int firstFree = PageProcessStart::fontsDescriptor + 1;
++    if (!descriptor || descriptor.value() >= firstFree)
++        return WTF::move(descriptor);
++    return { fcntl(descriptor.value(), F_DUPFD_CLOEXEC, firstFree), UnixFileDescriptor::Adopt };
++}
++
++// What the engine reads of its user's environment, and what it would look up by a name: the time zone and the number of processors.
++static Vector<CString> wordsForPage()
++{
++    Vector<CString> words;
++    bool hasTimeZone = false;
++    for (char** entry = environ; entry && *entry; ++entry) {
++        auto word = unsafeSpan(*entry);
++        bool isTimeZone = spanHasPrefix(word, "TZ="_span);
++        hasTimeZone |= isTimeZone;
++        if (isTimeZone || spanHasPrefix(word, "LANG="_span) || spanHasPrefix(word, "LC_"_span) || spanHasPrefix(word, "JSC_"_span))
++            words.append(CString { word });
++    }
++    if (!hasTimeZone) {
++        Vector<char16_t, 32> name;
++        if (auto status = callBufferProducingFunction(ucal_getHostTimeZone, name); U_SUCCESS(status) && !name.isEmpty())
++            words.append(makeString("TZ="_s, StringView { name.span() }).utf8());
++    }
++    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());
++    return words;
++}
++
++static bool grantCompiling(pid_t child)
++{
++#if OS(THYLACINE) && ENABLE(JIT)
++    // Who holds a connection to corvus speaks for this process there, and corvus has few places: one question, and it is closed.
++    unsigned char refusal = 0;
++    int corvus = thyla_capjit_connect();
++    int result = corvus < 0 ? -corvus : thyla_capjit_for_child(corvus, child, &refusal);
++    if (corvus >= 0)
++        close(corvus);
++    if (result)
++        WTFLogAlways("The page's process %d gets no jit clearance (step %d, corvus's status %d): its scripts are interpreted", child, result, refusal);
++    return !result;
++#else
++    UNUSED_PARAM(child);
++    return true;
++#endif
++}
++
++// Tells a page's process whether it may compile. It waits for that, and the browser's window must not wait with it: corvus may be slow to answer.
++// A child that has ended by then is unknown to corvus; one that got its number since is a page's process of this browser too, or never asks.
++static void sayWhetherToCompile(pid_t child, bool isWanted, UnixFileDescriptor&& pipe)
++{
++    static NeverDestroyed<Ref<WorkQueue>> queue { WorkQueue::create("WebKit: clearances"_s) };
++    queue.get()->dispatch([child, isWanted, pipe = WTF::move(pipe)] {
++        char word = isWanted && grantCompiling(child) ? PageProcessStart::mayCompile : PageProcessStart::mayNotCompile;
++        // Nobody may be there to read it, and that ends no browser.
++        sigset_t signals;
++        sigemptyset(&signals);
++        sigaddset(&signals, SIGPIPE);
++        pthread_sigmask(SIG_BLOCK, &signals, nullptr);
++        while (write(pipe.value(), &word, 1) == -1 && errno == EINTR) { }
++    });
++}
++
+ void ProcessLauncher::launchProcess()
+ {
++    bool isPage = m_launchOptions.processType == ProcessType::Web;
+     auto socketPair = IPC::createPlatformConnection(SOCK_SEQPACKET);
++    auto client = outOfTheWay(WTF::move(socketPair.client));
+     auto path = engineProgram();
+     auto role = roleName(m_launchOptions.processType);
+     auto processIdentifier = String::number(m_launchOptions.processIdentifier.toUInt64()).utf8();
+-    auto connectionIdentifier = String::number(childConnectionDescriptor).utf8();
+-    char* arguments[] = { const_cast<char*>(role.characters()), const_cast<char*>(processIdentifier.data()), const_cast<char*>(connectionIdentifier.data()), nullptr };
++    auto connectionIdentifier = String::number(PageProcessStart::connectionDescriptor).utf8();
++    Vector<char*> arguments { const_cast<char*>(role.characters()), const_cast<char*>(processIdentifier.data()), const_cast<char*>(connectionIdentifier.data()) };
++    Vector<CString> words;
++    if (isPage)
++        words = wordsForPage();
++    for (auto& word : words)
++        arguments.append(const_cast<char*>(word.data()));
++    arguments.append(nullptr);
+ 
+     posix_spawn_file_actions_t actions;
+     RELEASE_ASSERT(!posix_spawn_file_actions_init(&actions));
+-    RELEASE_ASSERT(!posix_spawn_file_actions_adddup2(&actions, socketPair.client.value(), childConnectionDescriptor));
++    RELEASE_ASSERT(!posix_spawn_file_actions_adddup2(&actions, client.value(), PageProcessStart::connectionDescriptor));
+     // A child has nothing to read from the user, and what it says goes where this process's words go, if they go anywhere.
+     RELEASE_ASSERT(!posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0));
+     for (int output : { STDOUT_FILENO, STDERR_FILENO }) {
+         if (int flags = fcntl(output, F_GETFD); flags == -1 || (flags & FD_CLOEXEC))
+             RELEASE_ASSERT(!posix_spawn_file_actions_addopen(&actions, output, "/dev/null", O_WRONLY, 0));
+     }
++
++    int error = 0;
++    UnixFileDescriptor sayingEnd, hearingEnd, fonts;
++    if (isPage) {
++        if (int ends[2]; !pipe2(ends, O_CLOEXEC)) {
++            sayingEnd = { ends[1], UnixFileDescriptor::Adopt };
++            hearingEnd = outOfTheWay({ ends[0], UnixFileDescriptor::Adopt });
++            RELEASE_ASSERT(!posix_spawn_file_actions_adddup2(&actions, hearingEnd.value(), PageProcessStart::wordDescriptor));
++        } else
++            error = errno;
++        fonts = outOfTheWay({ open(PageProcessStart::fontsDirectory.characters(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), UnixFileDescriptor::Adopt });
++        if (fonts)
++            RELEASE_ASSERT(!posix_spawn_file_actions_adddup2(&actions, fonts.value(), PageProcessStart::fontsDescriptor));
++        else
++            WTFLogAlways("%s: %s: pages have no fonts", PageProcessStart::fontsDirectory.characters(), safeStrerror(errno).data());
++    }
++
++    posix_spawnattr_t attributes;
++    RELEASE_ASSERT(!posix_spawnattr_init(&attributes));
++#if OS(THYLACINE)
++    // What is loaded from anywhere runs in these two, so they get nothing of what this process may do. A page's gets no name for anything either.
++    RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, 0));
++    if (isPage)
++        RELEASE_ASSERT(!posix_spawnattr_setroot_np(&attributes, -1));
++#endif
++    char* nothing = nullptr;
+     pid_t child = 0;
+-    int error = posix_spawn(&child, path.data(), &actions, nullptr, arguments, environ);
++    if (!error)
++        error = posix_spawn(&child, path.data(), &actions, &attributes, arguments.span().data(), isPage ? &nothing : environ);
++    posix_spawnattr_destroy(&attributes);
+     posix_spawn_file_actions_destroy(&actions);
+ 
+     // Without a child nobody holds the other end: the connection that the client makes of ours closes at once.
+     if (error) {
+         WTFLogAlways("%s (%s) could not be started: %s", role.characters(), path.data(), safeStrerror(error).data());
+         child = 0;
+-    }
++    } else if (isPage)
++        sayWhetherToCompile(child, m_client && m_client->isJITEnabled(), WTF::move(sayingEnd));
+ 
+     RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, child, server = WTF::move(socketPair.server)] mutable {
+         protectedThis->didFinishLaunchingProcess(child, IPC::Connection::Identifier { WTF::move(server) });
+diff --git a/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
+index 3c650b3..c147b25 100644
+--- a/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
++++ b/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
+@@ -29,9 +29,40 @@
+ #include "APIProcessPoolConfiguration.h"
+ #include "EngineProgram.h"
+ #include "WebProcessCreationParameters.h"
++#include <fontconfig/fontconfig.h>
++#include <wtf/FileSystem.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/text/CString.h>
+ 
+ namespace WebKit {
+ 
++// The files that fontconfig reads for this user, the system's and their own. A page's process can open none of them.
++static Vector<CString> readFontRules()
++{
++    Vector<CString> rules;
++    auto* config = FcInitLoadConfig();
++    if (!config)
++        return rules;
++    FcConfigFileInfoIter iterator;
++    FcConfigFileInfoIterInit(config, &iterator);
++    do {
++        FcChar8* name = nullptr;
++        FcBool isEnabled = FcFalse;
++        if (!FcConfigFileInfoIterGet(config, &iterator, &name, nullptr, &isEnabled))
++            break;
++        if (isEnabled) {
++            if (auto text = FileSystem::readEntireFile(String::fromUTF8(byteCast<char>(name))))
++                rules.append(CString { byteCast<char>(text->span()) });
++        }
++        FcStrFree(name);
++    } while (FcConfigFileInfoIterNext(config, &iterator));
++    FcConfigDestroy(config);
++    // A file stands behind those it includes. The outermost one's rules are for before them: it makes "monospace" of "mono", and they name fonts for that.
++    if (rules.size() > 1)
++        rules.insert(0, rules.takeLast());
++    return rules;
++}
++
+ void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
+ {
+     if (auto& program = m_configuration->webProcessPath(); !program.isEmpty())
+@@ -42,8 +73,10 @@ void WebProcessPool::platformInitializeNetworkProcess(NetworkProcessCreationPara
+ {
+ }
+ 
+-void WebProcessPool::platformInitializeWebProcess(const WebProcessProxy&, WebProcessCreationParameters&)
++void WebProcessPool::platformInitializeWebProcess(const WebProcessProxy&, WebProcessCreationParameters& parameters)
+ {
++    static NeverDestroyed<Vector<CString>> fontRules = readFontRules();
++    parameters.fontRules = fontRules.get();
+ }
+ 
+ void WebProcessPool::platformInvalidateContext()
+diff --git a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
+index 79a2428..858b78e 100644
+--- a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
++++ b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
+@@ -27,27 +27,80 @@
+ #include "WebProcessMain.h"
+ 
+ #include "AuxiliaryProcessMain.h"
++#include "PageProcessStart.h"
+ #include "WebProcess.h"
+ #include <WebCore/ProcessCapabilities.h>
++#include <errno.h>
++#include <locale.h>
++#include <poll.h>
+ #include <skia/core/SkGraphics.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <wtf/MonotonicTime.h>
++#include <wtf/SafeStrerror.h>
++#include <wtf/StdLibExtras.h>
++#include <wtf/text/CString.h>
++
++#if OS(LINUX)
++#include <sched.h>
++#include <sys/prctl.h>
++#endif
+ 
+ #if OS(THYLACINE) && ENABLE(JIT)
+-#define THYLA_CAPJIT_SELF_ONLY
+ #include <thyla_capjit.h>
+ #endif
+ 
+ namespace WebKit {
+ 
++#if OS(LINUX)
++// Thylacine starts this process without a root. The nearest that a Linux host has is a root whose directory is gone: what the engine still opens
++// by a name fails there as well, and the tests see it.
++static void giveUpRoot()
++{
++    char directory[] = "/tmp/WebKit-nothing-XXXXXX";
++    bool isGone = !unshare(CLONE_NEWUSER) && mkdtemp(directory) && !chdir(directory) && !rmdir(directory) && !chroot(".");
++    if (!isGone)
++        WTFLogAlways("WebKitWebProcess: it keeps the host's root: %s", safeStrerror(errno).data());
++    // The new user namespace took this away, and with it the core files.
++    prctl(PR_SET_DUMPABLE, 1);
++}
++#endif
++
++static bool waitForMayCompile()
++{
++    using namespace PageProcessStart;
++    // The browser may be gone, or corvus may never answer. A page without its compilers is better than none.
++    auto deadline = MonotonicTime::now() + 5_s;
++    char word = mayNotCompile;
++    while (true) {
++        struct pollfd pipe { wordDescriptor, POLLIN, 0 };
++        auto left = std::max(deadline - MonotonicTime::now(), 0_s);
++        int count = poll(&pipe, 1, left.millisecondsAs<int>());
++        if (count > 0 && !(pipe.revents & POLLNVAL))
++            count = read(wordDescriptor, &word, 1);
++        if (count != -1 || errno != EINTR)
++            break;
++    }
++    close(wordDescriptor);
++    return word == mayCompile;
++}
++
+ class WebProcessMainThylacine final : public AuxiliaryProcessMainBase<WebProcess> {
+ public:
+     // Comes before JavaScriptCore makes its pool of code.
+     bool platformInitialize() override
+     {
++        bool canCompile = waitForMayCompile();
+ #if OS(THYLACINE) && ENABLE(JIT)
+-        // No parent can hand CAP_JIT down, and of the engine's processes this one alone runs a page's code. Refused, the pool
+-        // stays empty and the interpreters run.
+-        thyla_acquire_cap_jit("WebKitWebProcess");
++        // No parent can hand CAP_JIT down. The browser had it made out to this process, which has to take it.
++        if (canCompile && thyla_capjit_take()) {
++            WTFLogAlways("WebKitWebProcess: the jit clearance was granted and could not be taken");
++            canCompile = false;
++        }
+ #endif
++        if (!canCompile)
++            setenv("JSC_useJIT", "0", 1);
+         // No display and no GL behind the port: WebCore takes it for granted that a buffer may be on the GPU until it is told otherwise.
+         WebCore::ProcessCapabilities::setCanUseAcceleratedBuffers(false);
+         SkGraphics::Init();
+@@ -57,6 +110,17 @@ public:
+ 
+ int WebProcessMain(int argc, char** argv)
+ {
++#if OS(LINUX)
++    giveUpRoot();
++#endif
++    std::span arguments = unsafeMakeSpan(argv, argc);
++    for (char* word : arguments.subspan(std::min<size_t>(PageProcessStart::firstWord, arguments.size()))) {
++        if (strchr(word, '='))
++            putenv(word);
++    }
++    // What the engine takes a user's language from.
++    setlocale(LC_CTYPE, "");
++    setlocale(LC_MESSAGES, "");
+     return AuxiliaryProcessMain<WebProcessMainThylacine>(argc, argv);
+ }
+ 
+diff --git b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
+new file mode 100644
+index 0000000..6f1df6c
+--- /dev/null
++++ b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
+@@ -0,0 +1,108 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WebProcess.h"
++
++#include "PageProcessStart.h"
++#include "WebProcessCreationParameters.h"
++#include <errno.h>
++#include <fontconfig/fontconfig.h>
++#include <unistd.h>
++#include <wtf/SafeStrerror.h>
++#include <wtf/text/CString.h>
++#include <wtf/text/MakeString.h>
++
++namespace WebKit {
++
++// The one directory that this process was handed becomes its root, so that fontconfig and FreeType find by its name what is in it, and nothing else.
++static bool enterFonts()
++{
++#if OS(THYLACINE)
++    static constexpr long chrootCall = 35;
++    register long x0 __asm__("x0") = PageProcessStart::fontsDescriptor;
++    register long x8 __asm__("x8") = chrootCall;
++    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
++    bool isEntered = !x0;
++#else
++    bool isEntered = !fchdir(PageProcessStart::fontsDescriptor) && !chroot(".") && !chdir("/");
++#endif
++    if (!isEntered)
++        WTFLogAlways("WebKitWebProcess: it has no fonts: %s", safeStrerror(errno).data());
++    close(PageProcessStart::fontsDescriptor);
++    return isEntered;
++}
++
++static void loadFonts(const Vector<CString>& rules)
++{
++    static constexpr auto itsRoot = "<fontconfig><dir>/</dir></fontconfig>"_s;
++    auto* config = FcConfigCreate();
++    RELEASE_ASSERT(config);
++    for (auto& text : rules)
++        FcConfigParseAndLoadFromMemory(config, byteCast<FcChar8>(text.data()), FcTrue);
++    if (enterFonts())
++        FcConfigParseAndLoadFromMemory(config, byteCast<FcChar8>(itsRoot.characters()), FcTrue);
++    // fontconfig looks from time to time whether its files have changed. From here they are gone, and it would start again with nothing.
++    FcConfigSetRescanInterval(config, 0);
++    if (!FcConfigSetCurrent(config))
++        WTFLogAlways("WebKitWebProcess: fontconfig did not take its rules");
++    FcConfigDestroy(config);
++}
++
++void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters& parameters)
++{
++    loadFonts(parameters.fontRules);
++    applyProcessCreationParameters(WTF::move(parameters.auxiliaryProcessParameters));
++}
++
++void WebProcess::platformInitializeProcess(const AuxiliaryProcessInitializationParameters&)
++{
++}
++
++void WebProcess::platformSetWebsiteDataStoreParameters(WebProcessDataStoreParameters&&)
++{
++}
++
++void WebProcess::platformTerminate()
++{
++}
++
++void WebProcess::platformSetCacheModel(CacheModel)
++{
++}
++
++void WebProcess::grantAccessToAssetServices(Vector<WebKit::SandboxExtension::Handle>&&)
++{
++}
++
++void WebProcess::revokeAccessToAssetServices()
++{
++}
++
++void WebProcess::switchFromStaticFontRegistryToUserFontRegistry(Vector<WebKit::SandboxExtension::Handle>&&)
++{
++}
++
++} // namespace WebKit
