@@ -6167,6 +6167,18 @@ static u32 test_kproc_handles(bool note) {
 
 static bool leftover_handles(void) { return test_kproc_handles(false) != 0; }
 
+// kproc's flags before the first test. The kernel's own threads run in it, and a flag that a
+// test leaves there changes what they are for the rest of the boot (cons_caller_frozen).
+static u32 g_kproc_flags;
+
+static bool leftover_flags(void) {
+    u32 *flags = &kproc()->proc_flags;
+    if (__atomic_load_n(flags, __ATOMIC_ACQUIRE) == g_kproc_flags) return false;
+    __atomic_fetch_and(flags, g_kproc_flags, __ATOMIC_RELAXED);
+    __atomic_fetch_or(flags, g_kproc_flags, __ATOMIC_RELAXED);
+    return true;
+}
+
 // A device function first: its interrupts name it, and it holds the claims on its windows.
 static bool leftover_hw_claims(void) {
     u32 n = kobj_irq_test_release();
@@ -6231,6 +6243,7 @@ static const struct {
     bool        frees;
 } g_test_leftovers[] = {
     { "KPROC-NARROWED ", allowance_test_release, "test left kproc's allowance narrowed (see KPROC-NARROWED)", false },
+    { "KPROC-FLAGS ", leftover_flags, "test left kproc with other flags than it had (see KPROC-FLAGS)", false },
     { "KPROC-HANDLE ", leftover_handles, "test left a handle open in kproc's table (see KPROC-HANDLE)", false },
     { "HW-CLAIM ", leftover_hw_claims, "test left a claim on hardware (see HW-CLAIM)", true },
     { "WEFT-LEFT ", leftover_weft, "test left a weft share or binding (see WEFT-LEFT)", true },
@@ -6248,7 +6261,7 @@ static const struct {
 static void left_window(void) {}
 static void test_release_leftovers(bool standing, bool ended);
 static void test_harness_leftovers_are_put_back(void) {
-    bool none = true, found[10], again = true;
+    bool none = true, found[11], again = true;
     for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
         none = !g_test_leftovers[k].release() && none;
 
@@ -6292,6 +6305,13 @@ static void test_harness_leftovers_are_put_back(void) {
     demand_page_test_leave();
     found[8] = demand_page_test_release();
 
+    // One time a flag is missing, one time there is one too many.
+    const u32 flags = g_kproc_flags, odd = PROC_FLAG_CONSOLE_ATTACHED | PROC_FLAG_POWER_KEEPER;
+    g_kproc_flags = flags ^ odd;
+    found[10] = leftover_flags() && kproc()->proc_flags == (flags ^ odd);
+    g_kproc_flags = flags;
+    found[10] = leftover_flags() && kproc()->proc_flags == flags && found[10];
+
     // A lock of its own, which stays taken.
     static spin_lock_t left_lock;
     spin_lock_init(&left_lock);
@@ -6314,6 +6334,7 @@ static void test_harness_leftovers_are_put_back(void) {
     TEST_ASSERT(found[7], "and so is a window hook left set");
     TEST_ASSERT(found[8], "a page-in knob left set is put back");
     TEST_ASSERT(found[9], "a lock walked out of, with its interrupts, is taken off this thread");
+    TEST_ASSERT(found[10], "kproc has the flags again that it had before the first test");
     TEST_ASSERT(again, "and nothing is left then");
 }
 
@@ -6375,6 +6396,7 @@ void test_run_all(void) {
     test_children_note(&standing);
     test_children_note(&g_from_boot);
     (void)test_kproc_handles(true);
+    g_kproc_flags = __atomic_load_n(&kproc()->proc_flags, __ATOMIC_ACQUIRE);
     g_test_irqs = spin_lock_irqsave(NULL);
     spin_unlock_irqrestore(NULL, g_test_irqs);
     clock_test_note();

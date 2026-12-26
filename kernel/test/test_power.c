@@ -653,6 +653,7 @@ void test_power_file(void) {
     power_firmware_for_test(NULL);
     power_up_for_test(-1);
     me->caps = caps;
+    __atomic_fetch_and(&me->proc_flags, ~PROC_FLAG_POWER_KEEPER, __ATOMIC_RELAXED);
 
     TEST_ASSERT(caps & CAP_POWER, "premise: the kernel's Proc holds the right");
     TEST_ASSERT(walked, "/ctl has it");
