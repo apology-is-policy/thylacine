@@ -22,6 +22,75 @@ needed the operator.
 
 
 ---
+
+## 2026-12-26 -- aux: room for the sanitizer's kernel, and a failing kernel test spoils no other
+
+The UBSan kernel had 52 KiB left before the end of the region that its image must end in. Two landings of the day had taken 96, and Leda's next branch alone needs as much as was left. The region's size is also the step of the KASLR slide, so 16 MiB for every kernel would take one of the eleven random bits from the base of the kernel people run. Only the sanitizer's kernel gets it. The number stood in three files that a comment asked people to change together; it stands in one now, and the compiler and the linker are both given it.
+
+Three odd kernels were tried on GitHub beside it: a sanitizer's image padded past 8 MiB boots with the wide window, the same image with tables for 8 MiB dies at its start, and a padded ordinary kernel is refused by the linker. The review found nothing wrong in either kernel. It found two ways round the sentence "nobody runs that kernel but the tests". An image for people could be configured with the sanitizer and was then marked as one for people. The check at compile time stepped aside for any single check of the sanitizer's group. Both are shut. It also saw that no test touched the second half of the wide window; a test asks every page of it now, through both mappings, and nine wrong page tables each turn it red. One of the nine was no fair fault at first: it took away a page that the running kernel used, and the machine stopped before the test.
+
+The second change is the test runner's. A failing assertion returns past the lines that put back what the test had changed, so one red kernel test could redden others, and the first red of a run was the only one worth reading. The runner puts that state back now. The measure was a throwaway runner that makes every test fail at its first, its middle and its last assertion and runs the whole suite after each. My first reading of it was wrong: I took eleven tests for ones that spoil themselves, and seven of them had been spoiled by three others. A few tests run again after every failure, as canaries, told the two apart.
+
+One cure of that landing had a witness that could not turn red, and two runs with planted faults said so before I believed it. The runner waits after a red test until its threads rest, also those on other CPUs. The test for that left a thread for another CPU to take, but during the suite the others neither tick nor get a wake-up, so the thread ran on the runner's own CPU each time. It is sent there by an interrupt now. The review came to the same answer by reading. It also showed that a CPU in the act of taking a thread looks idle for a moment while no tree holds the thread; the question is asked with every run lock held now.
+
+`check-pty.sh` called one right answer of TLC v1.7.4 wrong. My runs had used v1.8.0 only; they use both now.
+
+The review of the window asked what would notice if C and the linker script were given two numbers. For the window nothing could any more; for the address the kernel is linked at, both files said that the other checks, and neither did, which this vault had noted in August. The linker compares the two now. The review of that found that I had the first symptom wrong: before anything jumps, the walk that relocates the image would write its pointers over other memory.
+
+A Venus client that was refused a ring kept the ring's number for good, and had none left after 64 refusals. Mesa patch 0028 gives it back. It lands as source: the archives that programs are linked from have to be built again, and no program in a guest has run with it.
+
+Open: `retain.siblings_pay_once_above` was red once in one of my runs and once in Leda's, and its cause is not known; Leda has it.
+
+## 2026-12-26 -- main: a handler that says "do not wait", and three more votes
+
+Four votes of the operator (231, 233, 234, 235) reach main together, with the threads' cancellation that the browser's port asked for.
+
+- **A handler can say that the next call shall not wait** (vote 233). SYS_NOTED has a third answer, NINTR. A signal that came just before a wait was lost for the wait: the handler ran, the program went to sleep, and nothing woke it. pthread_cancel rests on it, with a note of its own (`threadint`, vote 227).
+- **The first review found the whole of it dead for the commonest program.** A wait took its kind (may a caught note end it) only when a handler stood already. A program whose first handler comes with its first pthread_cancel began its waits before that, and hung in pthread_join. The same gap was older than the vote: a SIGTERM behind a program's first sigaction woke nobody. The kind of a wait now hangs on the program's table and not on a handler that may come later.
+- **The second review went to the library.** Calls that the C library makes for its own purposes (the size of the terminal inside printf, the closes behind a made child) were cancellation points, so a thread could end with stdout locked and exit() hung for ever. They ask the kernel directly now. pclose, tmpnam and tempnam, which had never worked, do.
+- **The first whole boot found what the tests on the Mac could not.** `/pouch-hello-cancel` had never run on a guest. In round 150 of 400 a sleep in a cancelled thread's cleanup handler ended with EINTR. pthread_cancel stores its flag and sends the note behind it. The thread had seen the flag, was cleaning up already, and the note cut the sleep there. The host test brought flag and note at every pair of steps, but its cleanup handler made only calls that no note can end, so it was green over the fault. It runs the real way out of a thread now, with sleeps in it. A thread that ends says so under the lock that the sender holds, and nothing is sent to it behind that.
+- **The second boot was red by the test itself**: it opened /dev/cons, which the kernel gives to the console's own programs alone. It takes a terminal of its own now and runs later in the boot, where /dev/pts is there. It also goes through all its legs before it says that it failed, for each boot had told of one leg only.
+- **The merge with main made a fault that neither side had** (review round 3, P1; cured in 6ffae496a). Main's held ^Z had moved the way into a handler's mask, so that it happens under the queue's lock. On this branch the same step ends the promise "the next call does not wait". Git joined the two without a conflict, and every line of both was there. But the native delivery now asked whether the call is one to issue again *behind* that step, when the promise that forbids it was gone. A cancelled thread whose promised read met a second caught note went back into the read and waited for ever, and pthread_join with it. No test of ours showed it; the reviewer did. The question comes before the mask now, as in the Linux delivery. The test `notewait.a_promised_call_is_not_reissued` goes through the real way out to user space, and four planted faults belong to it.
+- **A sleep whose time was already over never looked for a cancellation** (same round, P3). It made no call at all, so a thread with a fixed beat that had fallen behind could not be cancelled. It looks first now.
+- **fork-probe asked too much** (leda's cure, taken along): a vfork parent is released before its child is a zombie, and about one boot in seven ended there.
+- **dup2 onto a descriptor that was reused meanwhile** (vote 234). SYS_HANDLE_DUP_TO takes the file that is expected at the target and answers ESTALE when another one stands there. It never matches a /srv listener or the root of a 9P session; both are named where the call is described.
+- **Log lines behind the trusted panel** (vote 235). The kernel keeps up to 8 KiB of them while the panel is open and prints them when it closes. Before, they were lost.
+- **A ring pays for what it keeps** (vote 231) needed no code of its own. The memory accounts that came to main in between do it already. A test holds it now (`account.a_ring_pays_for_what_it_keeps`), and two planted faults make it fail.
+
+**What ran.** Over 6ffae496a. On the Mac: the host gate (47 checkers, 564 legs, none failed), a ci bake, the whole boot (3309 of 3309 kernel tests and every probe), the stack check (13,120 of 13,312 bytes), and seven scenarios: `/bin/pouch-hello-cancel` 25 times in one guest, each with 400 rounds of the leg that had been red, then ls-ci, pty-susp-wait, pty-susp-pouch, ls-corvus-kept, ls-power and ls-5. On GitHub: the kernel suite with four CPUs, where nothing is red that is not red on main there too, the same suite with one CPU, where nothing more is red than with four, and 46 of 46 planted kernel faults seen. The library on the Mac's own test benches: 27 of 27 planted cancellation faults seen. Three reviews by a reader who had not seen the work; the third's cures are in this boot. Not run: the sanitizer kernels' boots and the full multi-boot gate.
+
+**What it does not cover.** wait3 and wait4 are no cancellation points, as in musl. A program that sets its first row while another of its threads waits does not end that wait. A native descriptor of a /srv listener cannot be named as the expected file.
+
+
+---
+
+## 2026-12-26 -- aux: a held ^Z is not slept over
+
+A program may block ^Z and let it in only where it waits: ppoll, pselect and sigsuspend take a mask for that. Such a program did not stop at a ^Z typed just before the wait let it in. The note was queued, the wait slept over it, and the program stopped when the wait was over, or never. Review V of an earlier change found it, by reading. It was older than that change.
+
+- **The rule**: a queued default stop is applied by whoever lets it out. There are more of those than I had thought. The first version covered the wait. The reviews and the models added the poster (its look at the masks is older than its post), the return tail before a handler, a one-shot handler whose reset lets the stop out, and a disposition that becomes the default again under a sleeping peer.
+- **A fatal note beside the stop took three attempts.** The first stopped, so ^C ended the program only after somebody had resumed it. The second left the stop to the death, and slept over it when a ready descriptor ended the wait and no death came. The third made the death certain, and so ended programs that Linux lets live. Now leaving a stop decides nothing, and whoever takes the fatal note without dying looks for the stop.
+- **A merge without a conflict brought the fourth.** `tty:ttin`, the stop of a read from the background, came to main in the meantime, and both notes used one mark for "no continue came since". A fresh post of the one made an old one of the other fresh as well, and a job that had been continued stopped again. Review XX found that in the joined code.
+
+Four models hold the order of these steps, and each rule has faults that become counterexamples. They ran on GitHub's machines, as did the kernel suite and its 69 planted faults, so the Mac was needed only for the guests.
+
+On the guest `pty-susp-wait` passes, and fails with main's kernel under the same image, at the native program, which is its first half. The other two programs of that scenario were not reached there, so for them the kernel tests and their faults are the only control.
+
+Not covered: a job with several members that take the stop at different places has kernel tests and models only, and no guest has shown it.
+
+## 2026-12-26 -- aux: a query the Mac could not answer, and waits that slept past their hour
+
+Three small defects, none of them seen by a person, and a test of mine that was red. They wait together because each needed the Mac for a few minutes.
+
+- **A query of primitives cost a program its context** (`--gl`). The first plan said that the extension for tessellation brings the query to OpenGL ES; the registry (gl.xml) says that it does not. The counting was compared with desktop OpenGL over 6000 random draws. My guess at why 151 of them differed was half wrong: macOS counts a line for a loop of one vertex, and nothing else differs. Review YY then measured the cost: 40 draws of 12 indices from 64 MB took 263 ms, because ANGLE threw away its converted indices at every unmap. ANGLE patch 0003 brings that to 2.4 ms.
+- **A C program's wait until a time of day** could be up to an hour late after the Mac had slept. It looks once a minute now (Pouch 0091). YY found the other direction, which was older than the patch: with the clock set back during the last chunk, the wait ended before its time by as much. I had tested the step back only under a sleep, where it was right.
+- **A Go program with nothing but a timer more than an hour away kept a CPU busy.** YY had left open how Go waits, and reading it for the clock showed this instead: `futexsleep` hands the kernel any time, and the kernel refuses more than an hour at once. In a guest go-exec used 1.0004 s of processor time in 1.0010 s before the fork's commit, and 0.0001 s after it.
+- **Two cases of `test-warp-image-gate` had been red on main** since I made an image for people one word (`--config people`): the harness's sentence changed and the test kept the old one. No build runs that test. All the host tests of `tools/`, run over this landing for another reason, found it.
+
+One image carried these and the next landing, so that the Mac was baked for once: ls-ci, pty-observer, go-sleeps and ls-clock-still passed on it, with 3293 of 3293 kernel tests (21 of them the next landing's). In ls-clock-still the Mac's guest stood still for 65 s, and its clock was right again as it went on.
+
+Not covered: no program in a guest has asked the query of primitives, and a timed wait of the C library across a step has only its host test.
+
 ## 2026-12-26 (corona, 13:41Z-16:35Z): the session images, twenty boots, and two more tests that were wrong
 
 Branch corona/relief, image bcfebe1e9, tip b4d9bcdc7. Opus 5.6. The commits after the image change tests, one boot limit and texts. The programs of the session images are the gate image's byte for byte: put into its archive, their `ut` gives the gate image's hash again, and only the system disk's keys and version are new with each bake.

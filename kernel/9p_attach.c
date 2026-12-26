@@ -102,6 +102,20 @@ static void attached_ctl_unlink(struct p9_attached *a) {
     a->ctl_next = NULL;
 }
 
+#ifdef KERNEL_TESTS
+u32 p9_attached_test_unlist(void) {
+    u32 n = 0;
+    spin_lock(&g_p9_ctl_lock);
+    for (struct p9_attached *a = g_p9_ctl_head, *next; a; a = next, n++) {
+        next = a->ctl_next;
+        a->ctl_next = NULL;
+    }
+    g_p9_ctl_head = NULL;
+    spin_unlock(&g_p9_ctl_lock);
+    return n;
+}
+#endif
+
 VISIBLE_IF_KERNEL_TESTS
 void p9_attached_set_ctl_ident(struct p9_attached *a, const char *label,
                                int id) {

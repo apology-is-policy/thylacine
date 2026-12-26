@@ -42,7 +42,7 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 69
+## Open seams: 68
 
 - [[seam-242-selftest-nonfatal]] (sub-netd-nic)
 - [[seam-350-async-eagain]] (sub-kernel-ninep-client)
@@ -73,7 +73,6 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-handle-based-dot]] (sub-kernel-territory)
 - [[seam-hmp-push]] (sub-kernel-sched-smp)
 - [[seam-hwcap-boot-cpu-only]] (sub-kernel-boot-sequence, sub-kernel-alternatives)
-- [[seam-kaslr-link-va-unchecked]] (sub-kernel-kaslr, sub-kernel-boot-entry)
 - [[seam-kstack-va-predictable]] (sub-kernel-thread)
 - [[seam-larder-cacheable-proxy]] (sub-kernel-larder, sub-kernel-ninep-dev9p)
 - [[seam-larder-lazy-array-robustness]] (sub-kernel-larder)
@@ -117,11 +116,11 @@ Generated — do not edit between the markers (`quaestor render`).
 ## Recent changes
 
 - 2026-12-26 [[chg-2026-12-26-a-disk-for-the-system]] — The system's files are on a read-only disk of their own, behind the person's in one tree
+- 2026-12-26 [[chg-2026-12-26-a-failing-test-spoils-no-other]] — The kernel suite's runner puts back what a failing test leaves
+- 2026-12-26 [[chg-2026-12-26-a-held-stop-is-not-slept-over]] — A ^Z that a program holds behind its mask stops it as soon as a wait lets the note in
 - 2026-12-26 [[chg-2026-12-26-a-kept-copy-under-every-name]] — nora finds a kept copy under every name of its file
 - 2026-12-26 [[chg-2026-12-26-a-key-for-imperium-at-the-first-start]] — The first start asks for a key for administrator rights, and Enter goes without
+- 2026-12-26 [[chg-2026-12-26-a-refused-ring-gives-its-number-back]] — A program that was refused a Venus ring may ask again as often as it likes
 - 2026-12-26 [[chg-2026-12-26-a-wait-is-as-long-as-asked]] — A futex wait past an hour, and a poll or select past 24.8 days, end when they were told to
 - 2026-12-26 [[chg-2026-12-26-a-window-that-can-be-closed]] — Closing the Mac app's window puts the machine away, a new version's system comes beside the old one, and the app brings itself up to date
-- 2026-12-26 [[chg-2026-12-26-an-image-for-people]] — An image for people holds what a list lets in, and brings the notices of what others made
-- 2026-12-26 [[chg-2026-12-26-lost-output-is-no-success]] — Output that nobody took is no success, in every coreutil, curl and wget; echo's line is one write
-- 2026-12-26 [[chg-2026-12-26-six-more-tools-say-what-was-lost]] — halcyon, lantern, manual, nocturne-vol, sntp and https say when their result was not taken; kaua's feature source stands alone
 <!-- generated:end -->

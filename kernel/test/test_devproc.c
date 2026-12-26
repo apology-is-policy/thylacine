@@ -5192,13 +5192,13 @@ void test_devproc_account_read_gated(void) {
     caller->caps         = CAP_HOSTOWNER;
     denied = true;
     n = devproc_account_read_gated(caller, target, buf, sizeof(buf), &denied);
+    account_refund(a, CLASS_META, 2);       // two pages that nobody has: the ledger's own tests count them
     TEST_ASSERT(!denied && n > 0, "CAP_HOSTOWNER account read allowed");
     TEST_ASSERT(!contains(buf, n, "incarnation: 1\n"), "the target's account, not the boot one");
     TEST_ASSERT(contains(buf, n, "alloc: used 0 reserved 0 limit "), "alloc line");
     TEST_ASSERT(contains(buf, n, "meta: used 8192 reserved 0 limit "), "meta line, in bytes");
     TEST_ASSERT(contains(buf, n, "device: used 0 reserved 0 limit none\n"), "device has no ceiling");
 
-    account_refund(a, CLASS_META, 2);
     caller->state = PROC_STATE_ZOMBIE;
     target->state = PROC_STATE_ZOMBIE;
     proc_free(caller);

@@ -546,6 +546,33 @@ static bool att_contains(const char *h, size_t hl, const char *needle) {
     return false;
 }
 
+// What the runner does after each test: a session nobody closed has no row any more, and a
+// late close of it still works.
+void test_p9_attached_a_left_session_is_unlisted(void) {
+    int rc = p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+                              attach_responder, NULL);
+    const u8 uname[] = {'r'};
+    const u8 aname[] = {'l','e','f','t'};
+    struct p9_attached *a = rc != 0 ? NULL : p9_attached_create(
+        p9_loopback_ops_for(&g_loopback), 4096, 0, 16384,
+        uname, sizeof(uname), aname, sizeof(aname), 0, NULL);
+    struct att_ctl_probe before = { "left", false, 0, 0, 0, 0, 0 };
+    p9_attached_ctl_iterate(att_ctl_cb, &before);
+    u32 took = p9_attached_test_unlist();
+    struct att_ctl_probe after = { "left", false, 0, 0, 0, 0, 0 };
+    p9_attached_ctl_iterate(att_ctl_cb, &after);
+    u32 again = p9_attached_test_unlist();
+    if (a) p9_attached_destroy(a);
+    if (rc == 0) p9_loopback_destroy(&g_loopback);
+
+    TEST_EXPECT_EQ(rc, 0, "loopback init");
+    TEST_ASSERT(a != NULL, "attached created");
+    TEST_ASSERT(before.found, "it has a row");
+    TEST_EXPECT_EQ(took, 1u, "the one session is taken off");
+    TEST_ASSERT(!after.found, "its row is gone");
+    TEST_EXPECT_EQ(again, 0u, "nothing is left then");
+}
+
 void test_p9_attached_ctl_registry(void) {
     int rc = p9_loopback_init(&g_loopback, g_loopback_resp,
                                 sizeof(g_loopback_resp),

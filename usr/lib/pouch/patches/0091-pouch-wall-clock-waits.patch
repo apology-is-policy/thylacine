@@ -1,0 +1,87 @@
+pouch boundary-line patch 0091 - a wait until a time of day looks at the clock once a minute.
+
+The kernel steps CLOCK_REALTIME by itself since vote M146, when the machine stood still and the
+clock chip ran on; a time server steps it too. No step ends a wait of Pouch's. A sleep until
+an instant looked at the clock again after 50 minutes at most, a timed wait after an hour, so
+a program could be that late after the Mac had slept.
+
+  src/time/clock_nanosleep.c   TIMER_ABSTIME on CLOCK_REALTIME waits 60 seconds at a time.
+      Any other sleep keeps its 50 minutes: nothing steps CLOCK_MONOTONIC.
+  src/thread/__timedwait.c     The same for a deadline on CLOCK_REALTIME, which is what a
+      condition variable, a semaphore, a mutex and a read-write lock have by default. When
+      the time asked for is over the clock says whether the deadline has come, also after
+      the last minute, in which the clock may have been set back. If it has not, that is a
+      wake that came for nothing; every caller looks at its word again and comes back, as
+      after the hour of 0087's kind (0004). A deadline before the epoch is over: the
+      difference from now need not fit in a time_t, and the wait had no end.
+
+A waiting thread runs once a minute for that, if its deadline is more than a minute away. A
+wake at the step itself would need the kernel to know what a wait's deadline stands for.
+
+Witness: tools/test-pouch-sleep.py.
+
+diff -ruN a/src/thread/__timedwait.c b/src/thread/__timedwait.c
+--- a/src/thread/__timedwait.c
++++ b/src/thread/__timedwait.c
+@@ -64,16 +64,29 @@
+ 	if (at) {
+ 		if (at->tv_nsec >= 1000000000UL) return EINVAL;
+ 		if (__clock_gettime(clk, &to)) return EINVAL;
++		/* No clock stands before its epoch, and the difference might not fit. */
++		if (at->tv_sec < 0) return ETIMEDOUT;
+ 		to.tv_sec = at->tv_sec - to.tv_sec;
+ 		if ((to.tv_nsec = at->tv_nsec - to.tv_nsec) < 0) {
+ 			to.tv_sec--;
+ 			to.tv_nsec += 1000000000;
+ 		}
+ 		if (to.tv_sec < 0) return ETIMEDOUT;
++		/* The wall clock can be stepped during the wait, and that ends no wait:
++		 * so it waits a minute at a time. */
++		if (clk == CLOCK_REALTIME && to.tv_sec >= 60) {
++			to.tv_sec = 60;
++			to.tv_nsec = 0;
++		}
+ 		top = &to;
+ 	}
+ 
+ 	r = -__futex4_cp(addr, FUTEX_WAIT|priv, val, top);
++	/* The time asked for went by, and whether the deadline has come the clock
++	 * says: it may have been set back meanwhile, or this was one minute of
++	 * several. If not, it is a wake that came for nothing, as the hour's above. */
++	if (r == ETIMEDOUT && clk == CLOCK_REALTIME && !__clock_gettime(clk, &to)
++	    && (to.tv_sec < at->tv_sec || (to.tv_sec == at->tv_sec && to.tv_nsec < at->tv_nsec))) r = 0;
+ 	if (r != EINTR && r != ETIMEDOUT && r != ECANCELED) r = 0;
+ 	/* Mitigate bug in old kernels wrongly reporting EINTR for non-
+ 	 * interrupting (SA_RESTART) signal handlers. This is only practical
+diff -ruN a/src/time/clock_nanosleep.c b/src/time/clock_nanosleep.c
+--- a/src/time/clock_nanosleep.c
++++ b/src/time/clock_nanosleep.c
+@@ -25,6 +25,11 @@
+ 
+ #define THYLA_TORPOR_CHUNK_US 3000000000LL /* 50 min, under the 1 h clamp */
+ 
++/* An instant on the wall clock comes sooner or later than it looked when the wait began if
++ * the clock is stepped meanwhile. No step ends the wait, so the clock is looked at again
++ * once a minute: as often as the kernel compares it with the clock chip. */
++#define THYLA_WALL_CHUNK_US 60000000LL
++
+ /* 285 years: what a long long holds in nanoseconds. A longer sleep, the usual
+  * "for ever", is this long. */
+ #define THYLA_SLEEP_MAX_S 9000000000LL
+@@ -68,6 +73,7 @@
+ 	}
+ 
+ 	for (;;) {
++		long long most = clk == CLOCK_REALTIME ? THYLA_WALL_CHUNK_US : THYLA_TORPOR_CHUNK_US;
+ 		long long us, left = thyla_left_ns(clk, &dl);
+ 		unsigned int word = 0;
+ 		long r;
+@@ -75,7 +81,7 @@
+ 		if (left <= 0) return 0;
+ 
+ 		us = (left + 999) / 1000;
+-		if (us > THYLA_TORPOR_CHUNK_US) us = THYLA_TORPOR_CHUNK_US;
++		if (us > most) us = most;
+ 
+ 		/* Nobody wakes &word: 0 = spurious (re-loop), -ETIMEDOUT = the
+ 		 * chunk elapsed (re-measure; done when the deadline passed). */

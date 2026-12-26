@@ -50,13 +50,7 @@
 #include <thylacine/types.h>
 #include <thylacine/devproc.h>
 
-static void drain_zombies(void) {
-    int status = 0;
-    while (wait_pid(&status) > 0) { /* drain */ }
-}
-
 void test_sys_spawn_with_perms_zero_perm_is_spawn_full(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -79,7 +73,6 @@ void test_sys_spawn_with_perms_zero_perm_is_spawn_full(void) {
 }
 
 void test_sys_spawn_with_perms_console_attached_grants_may_post(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -124,8 +117,6 @@ void test_sys_spawn_with_perms_console_attached_grants_may_post(void) {
 }
 
 void test_sys_spawn_with_perms_rejects_non_console_attached_parent(void) {
-    drain_zombies();
-
     // Make a fresh, NON-console-attached Proc to act as the parent.
     // The gate check inspects this Proc's flags, not current_thread's,
     // so we exercise the "ordinary unauthorized caller" path without
@@ -177,7 +168,6 @@ void test_sys_spawn_with_perms_rejects_non_console_attached_parent(void) {
 }
 
 void test_sys_spawn_with_perms_rejects_unknown_perm_bits(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -198,8 +188,6 @@ void test_sys_spawn_with_perms_rejects_unknown_perm_bits(void) {
 // must not weaken. Driven through spawn_perm_grant_check directly: the gate
 // DECISION is the security-relevant logic, decoupled from the spawn body.
 void test_sys_spawn_with_perms_holder_delegates_may_post(void) {
-    drain_zombies();
-
     struct Proc *holder = proc_alloc();
     TEST_ASSERT(holder != NULL, "proc_alloc holder Proc");
     TEST_ASSERT(!proc_is_console_attached(holder),
@@ -227,8 +215,6 @@ void test_sys_spawn_with_perms_holder_delegates_may_post(void) {
 // by the held-MAY_POST_SERVICE path — it stays console-attach-only, so a
 // service-poster can never confer the console-trust used for elevation (I-27).
 void test_sys_spawn_with_perms_console_trusted_not_delegable(void) {
-    drain_zombies();
-
     struct Proc *holder = proc_alloc();
     TEST_ASSERT(holder != NULL, "proc_alloc holder Proc");
     proc_mark_may_post_service(holder);
@@ -260,8 +246,6 @@ void test_sys_spawn_with_perms_console_trusted_not_delegable(void) {
 // from joey -- confers console ownership on the session shell. But it is NOT a back door to
 // CONSOLE_TRUSTED: a mere holder still cannot grant console-trust (I-27).
 void test_sys_spawn_with_perms_console_owner_grant_gate(void) {
-    drain_zombies();
-
     struct Proc *holder = proc_alloc();
     TEST_ASSERT(holder != NULL, "proc_alloc holder Proc");
     TEST_ASSERT(!proc_is_console_attached(holder),
@@ -317,8 +301,6 @@ void test_sys_spawn_with_perms_console_owner_grant_gate(void) {
 // note), and NOTHING else must touch the owner pointer. Driven on a synthetic
 // Proc because a real spawn races the child's exit clearing the owner.
 void test_sys_spawn_with_perms_console_owner_set_wiring(void) {
-    drain_zombies();
-
     // Save the live owner so the test leaves the boot/session state untouched
     // (NULL during the suite -- joey has not relinquished, no session yet).
     struct Proc *saved = proc_test_console_owner();
@@ -356,7 +338,6 @@ void test_sys_spawn_with_perms_console_owner_set_wiring(void) {
 // input) AND single-holder (refused while a live renderer holds the role; the
 // child-thunk claim is a CAS that at most one concurrent grant wins).
 void test_sys_spawn_with_perms_renderer_gate(void) {
-    drain_zombies();
     proc_test_clear_console_renderer();          // known state
 
     // A non-attached Proc -- even holding MAY_POST_SERVICE -- cannot grant it.
@@ -425,7 +406,6 @@ static u64 seat_roles_bound_client(struct Proc *service) {
 }
 
 void test_sys_spawn_with_perms_seat_roles(void) {
-    drain_zombies();
     proc_test_seat_reset();
 
     struct Proc *plain = proc_alloc(), *poster = proc_alloc(), *manager = proc_alloc();
@@ -497,8 +477,6 @@ void test_sys_spawn_with_perms_seat_roles(void) {
 //     equally satisfied by a fixture nothing could ever debug.
 //   - the refusal runs the word login passes NOW.
 void test_sys_spawn_with_perms_seal_blocks_debug_and_dump(void) {
-    drain_zombies();
-
     struct Proc *shell = proc_alloc();
     struct Proc *bare  = proc_alloc();
     struct Proc *proxy = proc_alloc();

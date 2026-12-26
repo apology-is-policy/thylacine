@@ -11,7 +11,7 @@
  *   linked into the TTBR1 high half per ARCH §6.2 ("Kernel modules +
  *   KASLR" region 0xFFFF_A000_*). PIE relocations (R_AARCH64_RELATIVE
  *   entries in .rela.dyn) let the boot stub slide the runtime VA by a
- *   randomized 8 MiB-aligned offset, applied via the slide computed
+ *   randomized window-aligned offset, applied via the slide computed
  *   in arch/arm64/kaslr.c. The boot stub runs at LMA initially (TTBR0
  *   identity-maps the low 4 GiB), applies relocations, sets up TTBR1
  *   to map the randomized high VA range to LMA, then long-branches
@@ -48,11 +48,11 @@
  *   _boot_stack_top       — top of the boot stack (start.S sets SP)
  *   _image_size           — _kernel_end - _kernel_start (Linux header)
  *
- * Note: KERNEL_LINK_VA itself is hardcoded as a #define in
- * arch/arm64/mmu.h (KASLR_LINK_VA) for kaslr.c's slide math. PIE mode
- * means absolute symbols can't be read via PC-relative addressing, so
- * we keep the constant on both sides and assert their equality at
- * runtime by linker ASSERT.
+ * Note: KERNEL_LINK_VA is also a #define in arch/arm64/kaslr.h
+ * (KASLR_LINK_VA) for the slide math. PIE mode means absolute symbols
+ * can't be read via PC-relative addressing, so the constant stands on
+ * both sides. kaslr.c exports C's as c_kernel_link_va, and an ASSERT
+ * below compares the two. The same for the window's bits.
  */
 
 ENTRY(_start)
@@ -61,6 +61,7 @@ KERNEL_LOAD_PA   = 0x40080000;
 KERNEL_LINK_VA   = 0xFFFFA00000080000;
 PAGE_SIZE        = 0x1000;       /* 4 KiB */
 BOOT_STACK_SIZE  = 0x4000;       /* 16 KiB; matches ARCH §7.3 thread stack */
+KERNEL_WINDOW    = 1 << KERNEL_WINDOW_BITS;    /* the bits: --defsym, kernel/CMakeLists.txt */
 
 SECTIONS
 {
@@ -146,7 +147,7 @@ SECTIONS
      * -z norelro -z nopack-relative-relocs, because lld still wants
      * the dynamic-section family resident. They're tiny (a few hundred
      * bytes total) and live in the loaded image; mmu.c's L3 mapping
-     * of the kernel's 8 MiB region covers them transparently. */
+     * of the kernel's window covers them transparently. */
     .dynamic   : ALIGN(8) { *(.dynamic) }
     .dynsym    : ALIGN(8) { *(.dynsym) }
     .dynstr    : ALIGN(8) { *(.dynstr) }
@@ -215,49 +216,50 @@ _image_size = _kernel_end - _kernel_start;
 /* Sanity assertions: the linker errors out if these are violated. */
 ASSERT(_kernel_start == KERNEL_LINK_VA,
        "Kernel must link at KERNEL_LINK_VA (0xFFFFA00000080000)")
+ASSERT(c_kernel_link_va == KERNEL_LINK_VA,
+       "The kernel's link address differs between C and the linker script: KASLR_LINK_VA (arch/arm64/kaslr.h) and KERNEL_LINK_VA (arch/arm64/kernel.ld)")
+ASSERT((1 << c_kernel_window_bits) == KERNEL_WINDOW,
+       "The kernel's window differs between C and the linker script: both take KERNEL_WINDOW_BITS from kernel/CMakeLists.txt")
 ASSERT((_boot_stack_top - _boot_stack_bottom) == BOOT_STACK_SIZE,
        "Boot stack size mismatch")
 ASSERT((_boot_stack_bottom - _boot_stack_guard) == PAGE_SIZE,
        "Boot stack guard page must be exactly 4 KiB")
 
-/* The kernel image is mapped by KERNEL_L3_TABLES (= 4) contiguous
- * page-grain L3 tables covering exactly the 8 MiB region starting at the
- * 2 MiB-aligned PA below the load PA — i.e. [KERNEL_LOAD_PA & ~(2 MiB -
- * 1), that + 8 MiB) — per arch/arm64/mmu.c::build_page_tables (2 MiB
- * originally; 4 MiB at P5-kernel-l3-4mib; 8 MiB at the F1 write-behind
- * chunk — each widened when the UBSan image crossed the prior ceiling).
- * The firmware reservation [kernel_2mib_pa, KERNEL_LOAD_PA) sits in
- * front of the image inside that same 8 MiB region (typically 512 KiB on
- * QEMU virt, since KERNEL_LOAD_PA = 0x40080000 and the region starts at
- * 0x40000000). The L3 tables have no entries past + 8 MiB; any access to
- * a higher PA from the kernel high-VA or direct-map alias takes an
- * unhandled translation fault. The image-only assert is therefore
- * conservative-low: the real constraint is image_size + firmware offset
- * within the 8 MiB region. The 0x800000 literal mirrors mmu.c's
- * KERNEL_L3_SPAN — keep them in sync. */
+/* The kernel image is mapped by KERNEL_L3_TABLES contiguous page-grain L3
+ * tables covering exactly KERNEL_WINDOW bytes from the 2 MiB-aligned PA below
+ * the load PA, i.e. [KERNEL_LOAD_PA & ~(2 MiB - 1), that + KERNEL_WINDOW), per
+ * arch/arm64/mmu.c::build_page_tables. The window is 8 MiB, and 16 MiB in a
+ * sanitizer's kernel (kernel/CMakeLists.txt gives this script and C the one
+ * number; it was 2 MiB and 4 MiB before the image crossed those). The firmware
+ * reservation [kernel_2mib_pa, KERNEL_LOAD_PA) sits in front of the image
+ * inside that same window (typically 512 KiB on QEMU virt, since
+ * KERNEL_LOAD_PA = 0x40080000 and the window starts at 0x40000000). The L3
+ * tables have no entries past it; any access to a higher PA from the kernel
+ * high-VA alias takes an unhandled translation fault. So the image and the
+ * firmware's reservation have to end inside the window. */
 ASSERT((_kernel_end - _kernel_start)
-       + (KERNEL_LOAD_PA & (0x800000 - 1)) < 0x800000,
-       "Kernel image + firmware reservation overflow the 8 MiB L3 mapping at kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)). Either shrink the image or widen the L3 mapping in arch/arm64/mmu.c::build_page_tables (KERNEL_L3_TABLES) + this assert + kaslr.h KASLR_ALIGN_BITS.")
+       + (KERNEL_LOAD_PA & (KERNEL_WINDOW - 1)) < KERNEL_WINDOW,
+       "Kernel image + firmware reservation overflow the kernel's window, the L3 mapping at kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)). Either shrink the image or widen the window: KERNEL_WINDOW_BITS in kernel/CMakeLists.txt, which costs the KASLR slide one bit.")
 
-/* A floor 256 KiB under that line. The UBSan test image is the largest, every
- * test static grows it, and the gates that build it run rarely, so the line
- * above is met late, by every sanitizer build at once. Failing here leaves room
- * to move large test statics to the heap (test_scratch, kernel/test/test.h). */
+/* A floor 256 KiB under that line. Every test static grows the image, and the
+ * sanitizer's build runs rarely, so the line above is met late, by every build
+ * at once. Failing here leaves room to move large test statics to the heap
+ * (test_scratch, kernel/test/test.h). */
 ASSERT((_kernel_end - _kernel_start)
-       + (KERNEL_LOAD_PA & (0x800000 - 1)) + 0x40000 <= 0x800000,
-       "Kernel image + firmware reservation within 256 KiB of the 8 MiB L3 mapping: move large test statics to the heap (test_scratch in kernel/test/test.h), or see the assert above for widening the mapping.")
+       + (KERNEL_LOAD_PA & (KERNEL_WINDOW - 1)) + 0x40000 <= KERNEL_WINDOW,
+       "Kernel image + firmware reservation within 256 KiB of the end of the kernel's window: move large test statics to the heap (test_scratch in kernel/test/test.h), or see the assert above for widening the window.")
 
-/* The 8 MiB L3 region must lie within a single 1 GiB L2 table.
+/* The window must lie within a single 1 GiB L2 table.
  * build_page_tables wires its 2 MiB slices as KERNEL_L3_TABLES
  * consecutive L2 entries of one per-GiB table (l2_ttbr0[gib] for TTBR0;
  * the single l2_directmap_kernel for the direct-map alias). If
  * kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)) were within the last
- * 8 MiB of a 1 GiB block, the run would index past the 512-entry table
- * (an out-of-bounds write) and the tail slices would land in the next
+ * KERNEL_WINDOW of a 1 GiB block, the run would index past the 512-entry
+ * table (an out-of-bounds write) and the tail slices would land in the next
  * GiB. The TTBR1 high-half path is guarded at runtime instead (its index
  * derives from the KASLR slide, a runtime value); this ASSERT pins the
  * fixed-PA TTBR0 + direct-map paths at link time. The current
- * KERNEL_LOAD_PA = 0x40080000 puts the region at [0x40000000,
- * 0x40800000) — comfortably inside GiB 1. */
-ASSERT(((KERNEL_LOAD_PA & ~(0x200000 - 1)) & (0x40000000 - 1)) + 0x800000 <= 0x40000000,
-       "The kernel image's 8 MiB L3 region straddles a 1 GiB boundary: kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)) is in the last 8 MiB of a 1 GiB block, so build_page_tables' consecutive-L2 wiring overruns l2_ttbr0 / l2_directmap_kernel. Move KERNEL_LOAD_PA so kernel_2mib_pa + 8 MiB stays within one 1 GiB block.")
+ * KERNEL_LOAD_PA = 0x40080000 starts the window at 0x40000000, the first
+ * byte of GiB 1. */
+ASSERT(((KERNEL_LOAD_PA & ~(0x200000 - 1)) & (0x40000000 - 1)) + KERNEL_WINDOW <= 0x40000000,
+       "The kernel's window straddles a 1 GiB boundary: kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)) is too near the end of a 1 GiB block, so build_page_tables' consecutive-L2 wiring overruns l2_ttbr0 / l2_directmap_kernel. Move KERNEL_LOAD_PA so kernel_2mib_pa + KERNEL_WINDOW stays within one 1 GiB block.")

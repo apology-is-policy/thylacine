@@ -168,13 +168,16 @@ void test_account_refund_past_zero_is_counted(void) {
     u64 root0 = alloc_of(account_root());
     account_charge(a, CLASS_ALLOC, 2);
     account_refund(a, CLASS_ALLOC, 3);
-    TEST_EXPECT_EQ(account_unpaired() - before, 1u, "counted once");
-    TEST_EXPECT_EQ(alloc_of(a), 2u, "with the account left as it was");
-    TEST_EXPECT_EQ(alloc_of(account_root()), root0 + 2u, "and nothing taken from its parent");
+    u64 counted = account_unpaired() - before, held = alloc_of(a), above = alloc_of(account_root());
     account_refund(a, CLASS_ALLOC, 2);
-    TEST_EXPECT_EQ(alloc_of(a), 0u, "the right refund still lands");
+    u64 after = alloc_of(a);
     account_unref(a);
     account_unpaired_rewind_for_test(before);
+
+    TEST_EXPECT_EQ(counted, 1u, "counted once");
+    TEST_EXPECT_EQ(held, 2u, "with the account left as it was");
+    TEST_EXPECT_EQ(above, root0 + 2u, "and nothing taken from its parent");
+    TEST_EXPECT_EQ(after, 0u, "the right refund still lands");
 }
 
 // The grandchild runs under the account its parent adopted, so a default of "the root"
@@ -1067,12 +1070,22 @@ void test_account_query_v1_writes_no_byte_past_168(void) {
 // Version 3 has the room of each class: under its nearest limit, wherever on the way up that is,
 // and for a RAM class that meets none in the pool. The tightest class alone, which `headroom`
 // gives, says nothing of the others.
+// What an account with no limit on its way up may have of a RAM class: what the pool has free, and no more than
+// the machine's memory less what the class holds. The two differ by what is on the ledger and not in the pool: DMA.
+static u64 unlimited_room(unsigned cls) {
+    const u64 pool = capacity_pool_pages(), unused = pool - capacity_pool_charged();
+    const u64 used = account_used(account_root(), cls), left = pool > used ? pool - used : 0u;
+    return (left < unused ? left : unused) << PAGE_SHIFT;
+}
+
 void test_account_query_v3_has_the_room_of_each_class(void) {
     struct MemoryAccount *up = account_child(account_root()), *a = up ? account_child(up) : NULL;
     TEST_ASSERT(a != NULL, "an account below another");
     struct account_query3 bare;
     account_query3_fill(a, &bare);
-    const u64 all = (u64)(capacity_pool_pages() - capacity_pool_charged()) << PAGE_SHIFT;
+    const u64 alloc = unlimited_room(CLASS_ALLOC), meta = unlimited_room(CLASS_META), retain = unlimited_room(CLASS_RETAIN);
+    u64 all = alloc < meta ? alloc : meta;
+    if (retain < all) all = retain;
     u64 of_up[ACCOUNT_CLASSES] = { 9u << PAGE_SHIFT, ~0ull, ~0ull, ~0ull };
     u64 of_a[ACCOUNT_CLASSES]  = { ~0ull, ~0ull, 7u << PAGE_SHIFT, 3u << PAGE_SHIFT };
     bool set = account_set_limits(up, of_up) == 0 && account_set_limits(a, of_a) == 0;
@@ -1081,13 +1094,13 @@ void test_account_query_v3_has_the_room_of_each_class(void) {
     struct account_query3 q;
     for (unsigned i = 0; i < sizeof(q); i++) ((u8 *)&q)[i] = 0xa5u;
     account_query3_fill(a, &q);
-    const u64 left = (u64)(capacity_pool_pages() - capacity_pool_charged()) << PAGE_SHIFT;
+    const u64 left = unlimited_room(CLASS_RETAIN);
     account_refund(up, CLASS_ALLOC, 1);
     account_refund(a, CLASS_ALLOC, 2);
     account_unref(a);
     account_unref(up);
 
-    TEST_ASSERT(bare.room[CLASS_ALLOC] == all && bare.room[CLASS_META] == all && bare.room[CLASS_RETAIN] == all,
+    TEST_ASSERT(bare.room[CLASS_ALLOC] == alloc && bare.room[CLASS_META] == meta && bare.room[CLASS_RETAIN] == retain,
                 "with no limit on the way up every RAM class has what the pool has");
     TEST_ASSERT(bare.room[CLASS_DEVICE] > all, "and device memory, which is not the pool's, more");
     TEST_EXPECT_EQ(bare.q.q.headroom, all, "headroom too");
