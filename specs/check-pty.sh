@@ -98,6 +98,20 @@ echo "$CLEAN" | while IFS=: read -r cfg want wantgen; do
     fi
 done
 
+# A temporal violation names its property under SPEC-POLICY's v1.8.0; v1.7.4 says only
+# "Temporal properties were violated.", which names the property only when the cfg
+# checks that one and no other, so it is accepted from such a cfg alone.
+cfg_properties() {  # $1 = cfg: each name after PROPERTY/PROPERTIES, same line or below
+    awk '/^\\\*/{next} /^[A-Z]/{p=0}
+         /^PROPERT(Y|IES)([ \t]|$)/{p=1; for (i = 2; i <= NF; i++) print $i; next}
+         p{for (i = 1; i <= NF; i++) print $i}' "$1.cfg"
+}
+as_claimed() {  # $1 = cfg, $2 = kind, $3 = property
+    grep -qE "$2 (property )?$3 (is|was) violated" "$LOG" && return 0
+    [ "$2" = Temporal ] && grep -q 'Temporal properties were violated' "$LOG" || return 1
+    [ "$(cfg_properties "$1")" = "$3" ]
+}
+
 echo "== red (must violate, and violate the NAMED property) =="
 echo "$RED" | while IFS=: read -r cfg kind want; do
     wanted "$cfg" || continue
@@ -105,7 +119,7 @@ echo "$RED" | while IFS=: read -r cfg kind want; do
     if [ "$RC" -eq 0 ]; then
         echo "FAIL $cfg: rc=0 -- no counterexample; $want is unguarded"
         echo fail > "$TMP/failed"
-    elif ! grep -qE "$kind (property )?$want (is|was) violated" "$LOG"; then
+    elif ! as_claimed "$cfg" "$kind" "$want"; then
         echo "FAIL $cfg: rc=$RC but not via $want -- got: $(grep 'Error:' "$LOG" | head -2 | tr '\n' ' ')"
         echo fail > "$TMP/failed"
     else

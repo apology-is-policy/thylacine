@@ -120,6 +120,12 @@ bool kobj_mmio_pa_claimed(u64 pa, size_t size);
 // "Cross-file declarations"): hooks compiled only with the tests, and
 // functions that are static in a production build (VISIBLE_IF_KERNEL_TESTS).
 bool kobj_mmio_test_reservation_union(void);
+
+// The runner's, after a test: gives back whole every claim that a KObj_MMIO holds, whatever
+// its count says, and answers how many. The kernel's own reservations stay. Nobody holds
+// one between two tests; what still names it lies in a table or a mapping that the test
+// left, and nothing walks those again. The same for an IRQ (irqfwd.h) and a PCI function.
+u32 kobj_mmio_test_release(void);
 #endif // KERNEL_TESTS
 
 #endif  // THYLACINE_MMIO_HANDLE_H
