@@ -6,7 +6,7 @@ patch series. Gather and build:
 
 ```
 tools/forage.sh webkit                 # the sparse clone at the pin + this series; the ICU tarball
-tools/build.sh jsc                     # ICU (host tools, then cross) + JavaScriptCore
+tools/build.sh jsc                     # ICU (host tools, then cross) + JavaScriptCore; nothing if the staged one is this tree's
 tools/build.sh kernel --config ci --set CHUNK_WEBKIT=y   # ...and bake /webkit/jsc
 tools/test-interactive.sh ls-jsc       # the device gate
 

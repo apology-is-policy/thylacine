@@ -866,7 +866,8 @@ defaults off, so reaching `build_jsc` means it was asked for by name, and
 The objects live under `build/pouch/{icu,jsc}` deliberately: `build_sysroot` wipes
 `build/pouch/`, and a static binary linked against the old `libc.a` is exactly
 what must not survive a libc change. The ICU HOST tools (`build/icu-host`) do not
-depend on the sysroot and survive it. `libc.a` is not a ninja input, so
+depend on the sysroot and survive it. The staged programs survive it too: what they are
+made of is compared by content, below. `libc.a` is not a ninja input, so
 `build_jsc` removes `bin/jsc` to force the relink. After the link it asserts the
 shape the platform requires -- `ET_EXEC`, no `PT_DYNAMIC`, no `LOAD` segment both
 writable and executable, and at least two `LOAD` segments seen, so a parse that
@@ -921,18 +922,26 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
 - *The program.* `webkit_program_ok NAME OUT` asks a linked program for the shape and the
   fences described above, for `jsc` and `pagepaint` alike;
   `tools/test-webkit-program.py` runs it over programs made to break each rule.
-- *A program from another machine.* The stage carries `pagepaint.made-of`, one line each
-  (`webkit_made_of`): the pin; a sum over the port's series and the JIT thunk's header; one
-  over Pouch's series; one over the compiler's series and the cross files; one over the
-  pinned sums, the series and the vendored sources of every library that is linked in; and
-  one over the text of the recipes that make them, comments left out. It is taken when the
-  build begins, and the build ends in an error if the tree says something else at its end.
-  `webkit_stage_fits` compares it before a bake and refuses any other program: an engine
-  with last month's OpenSSL is not this tree's. The test pages are no part of it; a bake
-  copies the tree's own. No engine staged is a ledger line, not an error.
-  `tools/test-webkit-made-of.py` changes each input alone and wants its own line to change.
+- *A program from another machine.* The stage carries `pagepaint.made-of` and `jsc.made-of`,
+  one line each (`webkit_made_of PROGRAM`): the pin; a sum over the port's series and the JIT
+  thunk's headers; one over the C library, which is musl, the compiler runtime, Pouch's series
+  with its order, and the system call headers; one over the compiler's base, its series, the
+  cross files and the C compiler's wrappers; one over the pinned sums, the series and the
+  vendored sources of every library that is linked in; and one over the text of the recipes
+  that make them, comments left out. `files_sum` takes names and bytes in one order on every
+  machine and leaves documents out. The record is taken when the build begins, and the build
+  ends in an error if the tree says something else at its end. The host's own compiler, which
+  compiles the C libraries, is not in it: it differs between the machines.
+- *What a bake does with it.* `webkit_staged` compares and names the lines that differ.
+  `webkit_stage_fits` refuses any other engine: one with last month's OpenSSL is not this
+  tree's, and no kernel build makes it. No engine staged is a ledger line, not an error.
+  `build_jsc` takes a `jsc` that fits with neither the compiler, WebKit's source nor ICU on
+  the machine, builds any other again, and ends in an error where it cannot, because the
+  stage is baked whole. The test pages and SunSpider's driver are no part of the record; a
+  bake copies the tree's own. `tools/test-webkit-made-of.py` changes each input alone and
+  wants its own line to change in the record of each program that it goes into.
 
-`WEBKIT_CMAKE_ARGS` hands cmake further arguments (a compiler cache), and
+`WEBKIT_CMAKE_ARGS` hands both programs' cmake further arguments (a compiler cache), and
 `WEBKIT_KEEP_GOING` lets ninja go on after an error, to count them all. bake-verify adds
 `PAGEPAINT` and `PAGETEST`. The device gate is `tools/interactive/ls-webkit.exp`
 ([[sub-webkit]]).

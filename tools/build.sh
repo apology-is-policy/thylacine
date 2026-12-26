@@ -8844,23 +8844,26 @@ webkit_checkout_ok() {
     return 0
 }
 
-# SunSpider 1.0.2 (the fork's PerformanceTests, in the manifest's sparse cone) and
-# its driver, staged beside jsc so the bake carries /webkit/sunspider. 23 of its 26
+# SunSpider 1.0.2 (the fork's PerformanceTests, in the manifest's sparse cone),
+# staged with its driver beside jsc so the bake carries /webkit/sunspider. 23 of its 26
 # tests check their own result, so the benchmark is also a correctness run for
 # those (date-format-tofte, date-format-xparb and string-validate-input check
 # nothing).
 stage_jsc_bench() {
-    local wk="$1" stage="$2" port_dir="$3"
-    local src="$wk/PerformanceTests/SunSpider/tests/sunspider-1.0.2" n
+    local src="$1/PerformanceTests/SunSpider/tests/sunspider-1.0.2" stage="$2"
     [[ -f "$src/LIST" ]] || { echo "==> jsc: SunSpider 1.0.2 is not in the checkout ($src)" \
         "-- run 'tools/forage.sh webkit' (the manifest's sparse cone names it)" >&2; exit 1; }
     rm -rf "${stage:?}/sunspider"
     mkdir -p "$stage/sunspider"
     cp "$src/LIST" "$src"/*.js "$stage/sunspider/"
-    cp "$port_dir/sunspider-run.js" "$stage/sunspider/run.js"
-    n="$(grep -c . "$src/LIST")"
-    [[ "$(find "$stage/sunspider" -name '*.js' | wc -l | tr -d ' ')" == "$((n + 1))" ]] \
-        || { echo "==> jsc: the SunSpider stage does not hold LIST's $n tests plus run.js" >&2; exit 1; }
+}
+
+# The driver is this tree's at every bake, also beside a program from another machine.
+stage_jsc_runner() {
+    local stage="$1" port_dir="$2" n
+    cp "$port_dir/sunspider-run.js" "$stage/sunspider/run.js" && n="$(grep -c . "$stage/sunspider/LIST")" \
+        && [[ "$(find "$stage/sunspider" -name '*.js' | wc -l | tr -d ' ')" == "$((n + 1))" ]] \
+        || { echo "==> jsc: $stage/sunspider does not hold the tests of its LIST plus run.js" >&2; exit 1; }
 }
 
 # What every program that holds JavaScriptCore has to be, asked of the linked file with its
@@ -8936,8 +8939,18 @@ build_jsc() {
     local stage="$BUILD_DIR/webkit/stage"
     local strip="$LLVM_PREFIX/bin/llvm-strip"
     local jobs; jobs="$(webkit_jobs)"
+    local made
 
+    # This tree's program may come from another machine: then nothing it is made with is asked for.
+    if [[ -z "${WEBKIT_FORCE:-}" ]] && webkit_staged jsc; then
+        stage_jsc_runner "$stage" "$port_dir"
+        ledger "jsc (JavaScriptCore, every tier built and on): REUSED (made of this tree's inputs)"
+        return 0
+    fi
+    made="$(webkit_made_of jsc)" || exit 1
     if [[ ! -x "$fork/build/bin/clang++" ]]; then
+        [[ ! -e "$stage/jsc" ]] \
+            || { echo "==> jsc: no fork clang++ under $fork/build to build it again: take $stage/jsc out of the stage" >&2; exit 1; }
         echo "==> jsc: fork clang++ not found under $fork/build -- skipping (build the LLVM fork)"
         return 0
     fi
@@ -8950,23 +8963,9 @@ build_jsc() {
     command -v unifdef >/dev/null 2>&1 \
         || { echo "==> jsc: host 'unifdef' not found (the sparse clone has no ThirdParty/unifdef)" >&2; exit 1; }
     build_icu
-    [[ -f "$icu_stage/lib/libicuuc.a" ]] || { echo "==> jsc: ICU stage absent -- skipping"; return 0; }
+    [[ -f "$icu_stage/lib/libicuuc.a" ]] || { echo "==> jsc: no ICU under $icu_stage" >&2; exit 1; }
 
     local out="$bdir/bin/jsc"
-    if [[ -f "$out" && -f "$stage/jsc" && -z "${WEBKIT_FORCE:-}" ]]; then
-        local stale
-        stale="$(find "$port_dir" "$REPO_ROOT/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
-                      "$REPO_ROOT/cmake/Platform/Thylacine.cmake" "$REPO_ROOT/usr/lib/thylajit" \
-                      -type f ! -name sunspider-run.js -newer "$out" -print -quit 2>/dev/null)"
-        if [[ -z "$stale" && ! "$sysroot/lib/libc.a" -nt "$out" && ! "$sysroot/lib/libc++.a" -nt "$out" \
-              && ! "$icu_stage/lib/libicuuc.a" -nt "$out" && ! "$wk/.git/HEAD" -nt "$out" \
-              && "$(cat "$bdir/.webkit-head" 2>/dev/null)" == "$(git -C "$wk" rev-parse HEAD)" ]]; then
-            stage_jsc_bench "$wk" "$stage" "$port_dir"
-            ledger "jsc (JavaScriptCore, every tier built and on): REUSED (cached + up-to-date)"
-            return 0
-        fi
-    fi
-
     echo "==> building JavaScriptCore (WebKit $WEBKIT_PIN, PORT=JSCOnly, static, every tier built and on, -j$jobs)"
     mkdir -p "$bdir" "$stage"
     # A changed toolchain file or sysroot invalidates the cache wholesale; ninja's
@@ -8983,6 +8982,7 @@ build_jsc() {
         -DENABLE_WEBASSEMBLY=ON -DUSE_SYSTEM_MALLOC=ON \
         -DENABLE_SAMPLING_PROFILER=OFF -DENABLE_REMOTE_INSPECTOR=OFF \
         -DDEVELOPER_MODE=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_SYSTEM_UNIFDEF=ON \
+        ${WEBKIT_CMAKE_ARGS:+$WEBKIT_CMAKE_ARGS} \
         > "$bdir/configure.log" 2>&1 \
         || { echo "==> jsc: cmake configure failed -- see $bdir/configure.log" >&2; tail -20 "$bdir/configure.log" >&2; exit 1; }
     rm -f "$out"   # libc.a is not a ninja input: force the relink
@@ -8990,9 +8990,13 @@ build_jsc() {
         || { echo "==> jsc: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
 
     webkit_program_ok jsc "$out"
+    [[ "$(webkit_made_of jsc)" == "$made" ]] \
+        || { echo "==> jsc: the tree changed while it was built: build it again" >&2; exit 1; }
+    rm -f "$stage/jsc.made-of"
     "$strip" -o "$stage/jsc" "$out"
-    git -C "$wk" rev-parse HEAD > "$bdir/.webkit-head"
-    stage_jsc_bench "$wk" "$stage" "$port_dir"
+    stage_jsc_bench "$wk" "$stage"
+    stage_jsc_runner "$stage" "$port_dir"
+    echo "$made" > "$stage/jsc.made-of"
     echo "    jsc: $(wc -c < "$stage/jsc" | tr -d ' ') bytes stripped ($(wc -c < "$out" | tr -d ' ') with symbols; ET_EXEC, static, no W+X, every cross-CPU ISB present, the Wasm space sync)"
     ledger "jsc (JavaScriptCore, every tier built and on): BUILT -> $stage/jsc (baked at /webkit/jsc)"
 }
@@ -9027,31 +9031,64 @@ build_nogl() {
     ledger "nogl (libglvnd $GLVND_VER's headers; an EGL without a display): BUILT"
 }
 
-# What /webkit/pagepaint is made of, one line each. The program is hours of work on a small
-# machine and may come from another one, so its stage carries this and the bake compares: a
-# program of another port, by another compiler, or over another C library, OpenSSL or curl
-# than this tree's is no part of an image. Read as text, never by `declare -f`, which every
-# bash prints in its own way: the two machines need not have the same one.
+# One sum over the files under PATHS (named from the tree's root): their names and their
+# bytes, in the same order on every machine. A document is no input.
+files_sum() {
+    ( cd "$REPO_ROOT" && find "$@" -type f ! -name '*.md' ! -name '*.pyc' ! -name .DS_Store | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256 ) \
+        | shasum -a 256 | cut -c1-64
+}
+
+# What /webkit/PROGRAM (pagepaint or jsc) is made of, one line each. The program is hours of
+# work on a small machine and may come from another one, so its stage carries this and the bake
+# compares: a program of another port, by another compiler, or over another C library, OpenSSL
+# or curl than this tree's is no part of an image. Read as text, never by `declare -f`, which
+# every bash prints in its own way: the two machines need not have the same one.
 webkit_made_of() {
-    local ports="$REPO_ROOT/usr/ports" script="$REPO_ROOT/tools/build.sh" recipes lib
-    recipes="$(awk -v want="build_machine cmake_lib meson_tool meson_lib build_libcxx build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl build_webkit" '
+    local script="$REPO_ROOT/tools/build.sh" fns pins base recipes port pouch compiler libraries lib
+    local -a libs=() trees=()
+    case "$1" in
+        jsc)       fns="build_icu build_jsc"
+                   pins="$ICU_SHA256"
+                   libs=( icu ) ;;
+        pagepaint) fns="cmake_lib meson_tool meson_lib build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl build_webkit"
+                   pins="$ICU_SHA256 $PNG_SHA256 $JPEG_SHA256 $WEBP_SHA256 $XML_SHA256 $FT_SHA256 $HB_SHA256 $FC_SHA256 $SQLITE_SHA256 $OPENSSL_SHA256 $PSL_SHA256 $CURL_SHA256 $GLVND_SHA256"
+                   libs=( icu libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl )
+                   trees=( usr/ports/webkit/nogl third_party/zlib ) ;;
+        *)         echo "==> webkit_made_of: no program $1" >&2; exit 1 ;;
+    esac
+    fns="build_machine build_sysroot build_compiler_rt build_libcxx $fns"
+    for lib in "${libs[@]}"; do
+        [[ ! -d "$REPO_ROOT/usr/ports/$lib/patches" ]] || trees+=( "usr/ports/$lib/patches" )
+    done
+    recipes="$(awk -v want="$fns" '
         /^[a-z_0-9]+\(\) \{$/ { name = $1; sub(/\(\)$/, "", name); on = index(" " want " ", " " name " ") > 0; n += on }
         on && !/^[[:space:]]*#/ { print }
         /^\}/ { on = 0 }
         END { exit (n != split(want, all, " ")) }' "$script")" \
-        || { echo "==> webkit: a recipe that the engine is made with is not in $script" >&2; exit 1; }
+        || { echo "==> webkit: a recipe that $1 is made with is not in $script" >&2; exit 1; }
+    base="$(awk '/^\[/ { on = ($0 == "[fork.llvm]") } on && $1 == "base" { print $3; n++ } END { exit (n != 1) }' "$REPO_ROOT/tools/build-manifest.toml")" \
+        && port="$(files_sum usr/ports/webkit/patches usr/lib/thylajit)" \
+        && pouch="$(files_sum third_party/musl third_party/compiler-rt third_party/mesa-gl-headers usr/lib/pouch usr/lib/libt/include/thyla)" \
+        && compiler="$(files_sum usr/ports/llvm/patches cmake/Toolchain-aarch64-pouch.cmake cmake/Toolchain-aarch64-pouch-cxx.cmake cmake/Platform tools/pouch-clang tools/pouch-ld)" \
+        && libraries="$([[ ${#trees[@]} -eq 0 ]] || files_sum "${trees[@]}")" \
+        || { echo "==> webkit: what $1 is made of could not be read" >&2; exit 1; }
     echo "webkit $WEBKIT_PIN"
-    echo "port $(cat "$ports"/webkit/patches/*.patch "$REPO_ROOT"/usr/lib/thylajit/* | shasum -a 256 | cut -c1-64)"
-    echo "pouch $(cat "$REPO_ROOT"/usr/lib/pouch/patches/*.patch | shasum -a 256 | cut -c1-64)"
-    echo "compiler $(cat "$ports"/llvm/patches/*.patch "$REPO_ROOT"/cmake/Toolchain-aarch64-pouch*.cmake "$REPO_ROOT"/cmake/Platform/* | shasum -a 256 | cut -c1-64)"
-    echo "libraries $({
-        echo "$ICU_SHA256 $PNG_SHA256 $JPEG_SHA256 $WEBP_SHA256 $XML_SHA256 $FT_SHA256 $HB_SHA256 $FC_SHA256 $SQLITE_SHA256 $OPENSSL_SHA256 $PSL_SHA256 $CURL_SHA256 $GLVND_SHA256"
-        for lib in icu libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl; do
-            [[ ! -d "$ports/$lib/patches" ]] || cat "$ports/$lib"/patches/*.patch
-        done
-        cat "$ports"/webkit/nogl/*.py "$REPO_ROOT"/third_party/zlib/*.[ch]
-    } | shasum -a 256 | cut -c1-64)"
+    echo "port $port"
+    echo "pouch $pouch"
+    echo "compiler $(shasum -a 256 <<< "$base $compiler" | cut -c1-64)"
+    echo "libraries $(shasum -a 256 <<< "$pins $libraries" | cut -c1-64)"
     echo "recipes $(shasum -a 256 <<< "$recipes" | cut -c1-64)"
+}
+
+# Is PROGRAM in the stage, and this tree's? Says what differs if it is another's.
+webkit_staged() {
+    local stage="$BUILD_DIR/webkit/stage" want
+    [[ -f "$stage/$1" ]] || return 1
+    want="$(webkit_made_of "$1")" || exit 1
+    [[ "$(cat "$stage/$1.made-of" 2>/dev/null)" != "$want" ]] || return 0
+    echo "==> webkit: $stage/$1 was made of something else than this tree:" >&2
+    diff <(echo "$want") "$stage/$1.made-of" >&2 || true
+    return 1
 }
 
 # The engine's program in the stage, if there is one, is this tree's: asked before a bake
@@ -9062,12 +9099,8 @@ webkit_stage_fits() {
         ledger "webkit (the engine): NOT STAGED -- 'tools/build.sh webkit' makes /webkit/pagepaint"
         return 0
     fi
-    if [[ "$(cat "$stage/pagepaint.made-of" 2>/dev/null)" != "$(webkit_made_of)" ]]; then
-        echo "==> webkit: $stage/pagepaint was made of something else than this tree:" >&2
-        diff <(webkit_made_of) "$stage/pagepaint.made-of" >&2 || true
-        echo "    build it again ('tools/build.sh webkit'), or take it out of the stage" >&2
-        exit 1
-    fi
+    webkit_staged pagepaint \
+        || { echo "    build it again ('tools/build.sh webkit'), or take it out of the stage" >&2; exit 1; }
     # The pages it is tried on are no part of it: this tree's, at every bake.
     mkdir -p "$stage/tests"
     cp "$REPO_ROOT"/usr/ports/webkit/tests/*.html "$stage/tests/"
@@ -9085,7 +9118,7 @@ build_webkit() {
     local jobs; jobs="$(webkit_jobs)"
     local tool why lib made roots=""
 
-    made="$(webkit_made_of)"
+    made="$(webkit_made_of pagepaint)" || exit 1
     [[ -x "$fork/build/bin/clang++" ]] \
         || { echo "==> webkit: fork clang++ not found under $fork/build (build the LLVM fork)" >&2; exit 1; }
     why="$(webkit_checkout_ok "$wk" "$port_dir")" \
@@ -9110,12 +9143,14 @@ build_webkit() {
 
     echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, pagepaint; static, -j$jobs)"
     mkdir -p "$bdir" "$stage"
+    # Half of the stages are installed under /usr, the others under /, and the platform file
+    # names neither: without the prefix path cmake looks at the top of each root for no library.
     cmake -S "$wk" -B "$bdir" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="$REPO_ROOT/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
         -DLLVMFORK="$fork/build" -DHOSTLLVM="$LLVM_PREFIX" \
         -DTHYLACINE_SYSROOT="$sysroot" "-DTHYLACINE_EXTRA_ROOTS=${roots#;}" \
         -DTHYLACINE_EXTRA_INCLUDES="$REPO_ROOT/usr/lib/thylajit" \
-        -DICU_ROOT="$BUILD_DIR/pouch/icu/stage" -DCMAKE_BUILD_TYPE=Release \
+        "-DCMAKE_PREFIX_PATH=/;/usr" -DICU_ROOT="$BUILD_DIR/pouch/icu/stage" -DCMAKE_BUILD_TYPE=Release \
         -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON \
         ${WEBKIT_CMAKE_ARGS:+$WEBKIT_CMAKE_ARGS} \
         > "$bdir/configure.log" 2>&1 \
@@ -9125,7 +9160,7 @@ build_webkit() {
     ninja -C "$bdir" -j"$jobs" ${WEBKIT_KEEP_GOING:+-k 0} PagePaint > "$bdir/build.log" 2>&1 \
         || { echo "==> webkit: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
     webkit_program_ok webkit "$out"
-    [[ "$(webkit_made_of)" == "$made" ]] \
+    [[ "$(webkit_made_of pagepaint)" == "$made" ]] \
         || { echo "==> webkit: the tree changed while the engine was built: build it again" >&2; exit 1; }
     rm -f "$stage/pagepaint.made-of"
     "$LLVM_PREFIX/bin/llvm-strip" -o "$stage/pagepaint" "$out"

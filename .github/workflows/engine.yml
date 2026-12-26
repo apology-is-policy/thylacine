@@ -108,7 +108,12 @@ jobs:
         if: steps.libs.outputs.cache-hit != 'true'
         with:
           path: /home/runner/libs.tar.zst
-          key: libs-e1d8152c74e5243953132b547c72974afb320bc1
+          key: libs-914ddcd3fe1be2388b65a2c5175719ab46d8c3be
+      - uses: actions/cache/save@v4
+        if: steps.libs.outputs.cache-hit == 'true'
+        with:
+          path: /home/runner/libs.tar.zst
+          key: libs-914ddcd3fe1be2388b65a2c5175719ab46d8c3be
       - name: unpack the libraries
         if: steps.libs.outputs.cache-hit == 'true'
         run: tar -I zstd -xf /home/runner/libs.tar.zst
@@ -128,7 +133,10 @@ jobs:
           r=0; "$RUNNER_TEMP/step" webkit timeout 270m tools/build.sh webkit || r=$?; grep -E 'REUSED|BUILT' "$RUNNER_TEMP/webkit.out" | cut -c1-120; ccache -sv | head -n 40; cp build/pouch/webkit/build.log "$RUNNER_TEMP/build.out" 2>/dev/null || true
           [ $r = 0 ] || { python3 .b5/errs.py "$RUNNER_TEMP/build.out"; exit $r; }
           e=0; PATH="$LLVM_PREFIX/bin:$PATH" python3 .b5/sentinels.py build/pouch/webkit/bin/pagepaint > "$RUNNER_TEMP/sentinels.out" || e=$?; echo "STEP sentinels rc $e 0s" | tee -a "$RUNNER_TEMP/steps"; cut -c1-300 "$RUNNER_TEMP/sentinels.out" | head -n 80
-          "$LLVM_PREFIX/bin/llvm-nm" build/pouch/webkit/bin/pagepaint | sort > build/webkit/pagepaint.symbols; tar -C build/webkit -I 'zstd -12 -T4' -cf "$RUNNER_TEMP/stage.tar.zst" stage pagepaint.symbols; ls -la build/webkit/stage "$RUNNER_TEMP/stage.tar.zst"; cat build/webkit/stage/pagepaint.made-of
+          "$LLVM_PREFIX/bin/llvm-nm" build/pouch/webkit/bin/pagepaint | sort > build/webkit/pagepaint.symbols
+          j=0; "$RUNNER_TEMP/step" jsc timeout 60m tools/build.sh jsc || j=$?; [ $j = 0 ] || python3 .b5/errs.py build/pouch/jsc/build.log || true
+          [ $j != 0 ] || "$LLVM_PREFIX/bin/llvm-nm" build/pouch/jsc/bin/jsc | sort > build/webkit/jsc.symbols
+          (cd build/webkit; tar -I 'zstd -12 -T4' -cf "$RUNNER_TEMP/stage.tar.zst" stage *.symbols); ls -la build/webkit/stage "$RUNNER_TEMP/stage.tar.zst"; cat build/webkit/stage/*.made-of; exit $j
       - uses: actions/upload-artifact@v4
         with:
           name: device-stage

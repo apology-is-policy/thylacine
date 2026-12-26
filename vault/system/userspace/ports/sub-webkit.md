@@ -790,6 +790,11 @@ check with no fault handler and the exit stubs that crashed on a full pool
 B-5 leaves for the confined processes of B-6: the page's process keeps the connection to corvus over which it got `CAP_JIT`
 (`thyla_acquire_cap_jit` leaves it open), and it can open whatever its user can.
 
+Nothing tells the engine that memory runs short. The port takes WTF's generic files, so `memoryFootprint()` is 0 and
+`MemoryPressureHandler` never fires; GTK and WPE free their caches near a limit and end a page above it. Here a page's
+process grows until the kernel refuses it a page (I-32) and ends by itself: contained, but with nothing given back first.
+A cure needs the process's own page count.
+
 ## Caveats
 
 - `build_sysroot` wipes `build/pouch/`, which holds the ICU and JSC objects

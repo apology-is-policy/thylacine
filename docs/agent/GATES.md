@@ -320,8 +320,9 @@ python3 DIR/webkit-ipc.py faults DIR
 
 # The browser engine (B-5): WebCore and WebKit2 paint a page without a display, and a judge looks
 # at the picture. The engine is hours of work on a small machine, so no kernel build makes it: the
-# first line does, or its stage (build/webkit/stage, with pagepaint.made-of) comes from another
-# machine that built the same tree. A stage of another tree is refused by the bake.
+# first line does, or its stage (build/webkit/stage, each program with its .made-of) comes from
+# another machine that built the same tree. The bake refuses another tree's engine and builds
+# another tree's jsc again.
 tools/forage.sh engine && tools/build.sh webkit     # when anything that it is made of changed
 THYLACINE_BAKE_WEBKIT=1 tools/build.sh kernel --config ci && tools/test-interactive.sh ls-webkit
 
