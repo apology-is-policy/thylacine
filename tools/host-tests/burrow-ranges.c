@@ -349,6 +349,10 @@ static bool forks_beside(int s) {
         if (g_call[i].what == FORK && g_call[i].space == s && g_proc[s]->as->copying != g_call[i].by) return true;
     return false;
 }
+static bool forks_in(int s) {
+    for (int i = 0; i < g_depth; i++) if (g_call[i].what == FORK && g_call[i].space == s) return true;
+    return false;
+}
 static struct call *enter(int s, enum what what, u64 lo, u64 hi) {
     g_call[g_depth] = (struct call){ .space = s, .what = what, .lo = lo, .hi = hi, .at = lo,
                                      .leaving = unmaps_in(g_proc[s]->as), .by = g_thread };
@@ -757,6 +761,7 @@ static void fork_(int s, int child) {
     leave(as ? 0 : g_dying ? -(int)T_E_IO : -(int)T_E_NOMEM);
     const struct AddrSpace *from = g_proc[s]->as;
     if (from->copying == g_thread) FAIL("a copy has no end");
+    if (from->copy_turns && !forks_in(s)) FAIL("a turn outlived its fork");
     for (const struct Vma *v = from->copying ? NULL : from->vmas; v; v = v->next) {
         if (v->burrow && v->burrow->clone_cursor)              FAIL("a cursor outlived its fork");
         if (!as && !g_forked[s] && (v->flags & VMA_FLAG_COW)) FAIL("a failed fork flagged a mapping");
@@ -954,6 +959,15 @@ static void many(int s) {
     }
 }
 
+// With no sibling at its pauses: what they map there could leave no room for many.
+static void empty(int s) {
+    const bool quiet = g_quiet;
+    g_quiet = true;
+    unmap_range(s, WIN_LO, addr(WIN));
+    g_quiet = quiet;
+    look(s, "with nothing mapped");         // and forgets the blocks that went
+}
+
 // A fork of so many that each of its two walks over them has to pause, whatever the seed.
 static void fork_many(void) {
     int s = 0, child = 0;
@@ -962,8 +976,7 @@ static void fork_many(void) {
     if (s == SPACES || child == SPACES) return;         // a sleeping thread has the other two
     g_proc[s]->as->vma_count -= g_count_bias[s];        // room for all of them
     g_count_bias[s] = 0;
-    unmap_range(s, WIN_LO, addr(WIN));
-    look(s, "with nothing mapped");         // and forgets the blocks that went
+    empty(s);
     while (g_proc[s]->as->vma_count < 600) many(s);
     const u64 forks = g_forks;
     fork_(s, child);
@@ -979,8 +992,7 @@ static void unmap_many_and_a_window(void) {
     if (s == SPACES) return;
     g_proc[s]->as->vma_count -= g_count_bias[s];
     g_count_bias[s] = 0;
-    unmap_range(s, WIN_LO, addr(WIN));
-    look(s, "with nothing mapped");
+    empty(s);
     while (g_proc[s]->as->vma_count < 400) many(s);
     const u64 windows = g_windows;
     for (u32 k = 0; k < 50 && g_windows == windows; k++) {

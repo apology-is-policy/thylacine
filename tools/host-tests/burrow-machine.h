@@ -111,44 +111,53 @@ __attribute__((unused)) static void siblings(u32 most, void (*call)(void)) {
 }
 
 // The wait for the end of a fork's copy (ARCH 6.5). That copy is further up this very stack and
-// cannot go on, so whoever would wait is to die, and leaves the space as it is. A wait that
-// ends is for kernel/test/test_fork_copy.c.
+// cannot go on, so whoever would wait is to die, and leaves the space as it is; a fork that
+// would wait for its turn too. A wait that ends is for kernel/test/test_fork_copy.c.
 //
-// A fork waits asleep for who holds copies off as well. That one goes on then, and has to wake it.
-// Now and then it is a page fault that has waited for a copy, and the space rests after it.
+// The fork whose turn it is looks again and again while somebody holds copies off, and that one
+// goes on in one of its sleeps. Now and then it is a page fault that has waited for a copy, and the
+// space rests after it.
 static u64 g_copy_waits, g_holds_waited, g_now, g_rests;
 static struct AddrSpace *g_held;                // a space whose copies somebody holds off
-static struct poll_waiter_list *g_wakes_to;
+static u32 g_looks;                             // sleeps of forks since the last that did, let go
 static void holder_lets_go(void) {
     struct AddrSpace *as = g_held;
-    g_held   = NULL;
-    g_wakes_to = NULL;
+    g_held  = NULL;
+    g_looks = 0;
     addrspace_let_copies(as);
-    if (rnd(2)) addrspace_rest_from_copies(as);
+    if (rnd(2)) return;
+    spin_lock(&as->lock);
+    addrspace_rest_from_copies(as);
+    spin_unlock(&as->lock);
 }
-u64 timer_now_ns(void) { return g_now; }
-int tsleep(struct Rendez *r, int (*cond)(void *), void *arg, u64 until) {
-    if (until <= g_now || cond(arg)) FAIL("a sleep that is over before it begins");
-    (void)r;
-    g_now = until;
-    g_rests++;
-    return TSLEEP_TIMEDOUT;
-}
-int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
-    spin_unlock(lock);
-    if (g_held && l == &g_held->copy_waiters && !g_held->copying) {
-        holder_lets_go();
-        if (g_wakes_to != l) FAIL("the last that held copies off woke no fork");
-        g_holds_waited++;
-        return SLEEP_OK;
-    }
-    if (g_thread == g_threads) FAIL("a copy has ended, and a thread waits for it");
+static int waits_for_a_copy(const char *what) {
+    if (g_locks) FAIL("a sleep under a lock");
+    if (g_thread == g_threads) FAIL("no copy runs, and a thread waits %s", what);
     g_dying = true;
     g_copy_waits++;
     return SLEEP_INTR;
 }
+u64 timer_now_ns(void) { return g_now; }
+int tsleep(struct Rendez *r, int (*cond)(void *), void *arg, u64 until) {
+    (void)r;
+    if (cond(arg)) FAIL("a fork is called, and nobody has ended a copy");
+    if (!until) return waits_for_a_copy("for its turn") == SLEEP_INTR ? TSLEEP_INTR : TSLEEP_AWOKEN;
+    if (g_locks) FAIL("a sleep under a lock");
+    if (until <= g_now) FAIL("a sleep that is over before it begins");
+    g_now = until;
+    if (!g_held) {
+        g_rests++;
+        if (++g_looks > 32) FAIL("a fork waits, and nobody holds copies off");     // each space rests once
+    } else if (rnd(2)) {
+        holder_lets_go();
+        g_holds_waited++;
+    }
+    return TSLEEP_TIMEDOUT;
+}
+int  wakeup(struct Rendez *r) { (void)r; FAIL("a fork waits for a turn that another gives back"); return 0; }
+int  poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) { (void)l; spin_unlock(lock); return waits_for_a_copy("for its end"); }
 void poll_waiter_list_init(struct poll_waiter_list *l) { (void)l; }
-void poll_waiter_list_wake(struct poll_waiter_list *l) { g_wakes_to = l; }
+void poll_waiter_list_wake(struct poll_waiter_list *l) { (void)l; }
 int  proc_stop_sleeper_park(struct Thread *t) { (void)t; FAIL("nobody is stopped here"); return SLEEP_INTR; }
 bool sched_yield_hint(void) { FAIL("nobody waits awake here"); return false; }
 

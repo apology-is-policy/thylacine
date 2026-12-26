@@ -130,11 +130,16 @@ static void leave(void) {
 static void any_call(void);
 static void fork_(int space);
 static void some_calls(void) { if (g_depth < DEPTH) siblings(4, any_call); }
+static int g_fork_in;
+static void a_fork(void) { fork_(g_fork_in); }
 static void paused(struct AddrSpace *as, u64 at) {
     (void)as; (void)at;
     if (g_locks) FAIL("a pause under a lock");
     g_gaps++;
-    if (g_depth < DEPTH && rnd(4) == 0) fork_(g_call[g_depth].space);   // it finishes this unmap
+    if (g_depth < DEPTH && rnd(2)) {
+        g_fork_in = g_call[g_depth].space;
+        siblings(2, a_fork);                // it finishes this unmap
+    }
     some_calls();
 }
 static void copied(struct AddrSpace *as) {

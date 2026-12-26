@@ -208,19 +208,32 @@ it 7 and 15, 21 and 51 ms (one boot each, 2026-12-26).
 
 **After a page fault that waited, the space rests** (`addrspace_rest_from_copies`,
 `copy_rest_until`): no copy begins for a quarter of a tick, counted from the moment its page is
-in. For the fault is not what the thread wants; the instruction has still to run. Without the
-rest a fork that is woken by the end of the wait is at the lock at once, and on the same CPU, in a
-band above, it runs before that instruction does and takes the page back, every time (audit round
-38, F1; `fork_copy.a_store_among_forks`). A fork sleeps the rest out (`copy_sleep_until`), so a
-tick wakes it, up to a millisecond later. Only who waited for a copy brings a rest about, so there
-is one to a copy at most, and forks go on. It is time and no promise: a thread that does not get
-its CPU within it can lose the page once more.
+in. For the fault is not what the thread wants; the instruction has still to run, and may need a
+second page. A fork on another CPU could be at the lock before it does, and take the page back
+(audit round 38, F1; `fork_copy.a_rest_after_a_fault`). A tick wakes the fork that sleeps the rest
+out, up to a millisecond later. Only who waited for a copy brings a rest about, so there is one to a
+copy at most, and forks go on. It is time and no promise: a thread that does not get its CPU
+within it can lose the page once more.
+
+**Forks take turns** ([[spec-fork-turns]]). A fork joins a ring (`struct copy_turn` on its stack,
+`copy_turns`) behind all that have asked; only the first may copy, and it keeps its turn to
+the copy's end. The others sleep, each on its own rendezvous, and whoever leaves the front calls the
+next in the same hold (`turn_leave`), so a copy's end wakes one fork and not all. While
+somebody holds copies off, or the space rests, the first looks again at a tick, asleep between
+two looks. **The end of a hold wakes no fork**, on purpose: such a wake took the CPU from the
+thread whose wait had just ended, before the instruction it waited for had run. With a third
+thread that computed on the same CPU the rest went by meanwhile, and a store was not made for as long
+as anybody looked (audit round 39, F1; `fork_copy.a_store_among_forks`). It costs a fork up to
+a tick beside a hold. Without turns a fork that slept a rest out was passed by those that asked
+later, hundreds of times (F2; `fork_copy.forks_take_turns`). A fork that is stopped in its sleep
+gives its turn back, parks, and asks again when it goes on, for the next one may be another
+Proc's; one that is to die, or is refused, gives it back too (`fork_copy.a_stopped_fork`).
 
 `copy_begin` sets `AddrSpace.copying` to the thread that forks, in a hold that found all of
-this: no other copy runs; nothing of the space is leaving, or a page on its way out would be
+this: it is this fork's turn, so no other copy runs; nothing of the space is leaving, or a page on its way out would be
 the child's for life (`burrow_leaving_finish`, [[sub-kernel-burrow]]); nobody holds copies
-off; and the space maps no memory that another program lent, which no fork copies.
-`copy_end` clears it and wakes `copy_waiters`. In between:
+off; it does not rest; and it maps no memory that another program lent, which no fork copies.
+`copy_end` clears it, calls the next fork, and wakes `copy_waiters`. In between:
 
 - **Whoever would change the space waits, asleep.** `addrspace_lock_change` is the lock for a
   call that changes the mappings, takes their pages, or changes what a block is to a fork (a
@@ -241,10 +254,9 @@ off; and the space maps no memory that another program lent, which no fork copie
   and another Proc may fork the same space. So a stop ends the wait (`stop_unwinds`,
   [[sub-kernel-rendez]]), and the thread parks holding nothing off; when it goes on it looks
   again, and waits as any other if a copy runs (audit round 37, F1; `fork_copy.a_resumed_waiter`).
-- **A fork waits for them asleep** (`copy_begin`), on the same list, and the last one wakes it
-  (`copy_hold_ends`, under `lock`; its walk is as long as the forks that wait). Nobody waits
-  awake for a copy or for its beginning. Two threads that did, in the INTERACTIVE band, would
-  keep the thread they wait for from their CPU for good (audit round 37, F3).
+- **Nobody waits awake** for a copy or for its beginning. Two threads that did, in the
+  INTERACTIVE band, would keep the thread they wait for from their CPU for good (audit round
+  37, F3; `fork_copy.waits_for_who_holds`).
 - **A store through a leaf that is still there goes on.** No lock could stop it. The page has
   not been copied, and the child will have the store.
 - **Three accesses can neither wait nor be refused**, so they hold copies off for their length
@@ -393,9 +405,9 @@ private images since vote 118, shared anonymous memory since vote 119 -- under
 [[sub-kernel-torpor]]). `leaving` links, under `lock`, what each unmap in progress has taken
 and not yet given back ([[sub-kernel-vma]], `struct vma_gone`); the final drop asserts that it
 is empty. `copying` is the thread whose fork copies the space, or NULL, `copy_holds` counts the
-stretches that hold copies off and those who wait for the end, and `copy_waiters` has who waits, forks for the
-last of those stretches among them, and `copy_rest_until` is the time before which no copy begins, all
-under `lock`. The claims that mappings have on the account of the space's Proc are not here but in
+stretches that hold copies off and those who wait for the end, `copy_waiters` has who waits for
+the end, `copy_turns` the forks in the order they asked, the one that copies first, and
+`copy_rest_until` is the time before which no copy begins, all under `lock`. The claims that mappings have on the account of the space's Proc are not here but in
 the mappings (MM-2, [[sub-kernel-vma]], [[sub-kernel-retention]]); an account may not be touched
 under `lock`, so a removal hands them to its caller. `addrspace_destroy` calls
 `burrow_payers_lapse` after `vma_drain_in`: the record-paid Burrows only this

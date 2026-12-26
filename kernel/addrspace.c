@@ -187,6 +187,7 @@ static void addrspace_lifetime_put(struct AddrSpace *as) {
     if (as->vmas || as->keyed || as->leaving)
         extinction("AddrSpace final lifetime drop before mapping drain");
     if (as->private_rings) extinction("AddrSpace final lifetime drop with private rings");
+    if (as->copying || as->copy_turns) extinction("AddrSpace final lifetime drop beside a fork of it");
 
     // B-1a': nothing returns to the pool here. The pool is physical -- every
     // page the drain just freed returned its charge at free_pages, and the
@@ -304,11 +305,11 @@ static bool copy_sleep(struct AddrSpace *as) {
     return rc != SLEEP_INTR;
 }
 
-// Lock held. The last one wakes the forks that wait for it (copy_begin). While a copy runs there
-// are none: they wait for its end, as everybody does.
+// Lock held. No fork is woken: one in the band above would have the CPU before this thread has
+// used what it waited for. The next one looks again by itself (copy_begin).
 static void copy_hold_ends(struct AddrSpace *as) {
     if (as->copy_holds == 0) extinction("a hold on copies ends that nobody has");
-    if (--as->copy_holds == 0 && !as->copying) poll_waiter_list_wake(&as->copy_waiters);
+    as->copy_holds--;
 }
 
 // Out of line: a page fault comes here from the deepest frames there are.
@@ -345,18 +346,6 @@ bool addrspace_await_copy(struct AddrSpace *as) {
 #define COPY_REST_NS ((u64)SCHED_TICK_NS / 4u)
 
 void addrspace_rest_from_copies(struct AddrSpace *as) { as->copy_rest_until = timer_now_ns() + COPY_REST_NS; }
-
-static int copy_rest_goes_on(void *arg) { (void)arg; return 0; }
-
-// Asleep until then; the lock as in copy_sleep, and the answer.
-static bool copy_sleep_until(struct AddrSpace *as, u64 until) {
-    struct Rendez r;
-    rendez_init(&r);
-    spin_unlock(&as->lock);
-    const int rc = tsleep(&r, copy_rest_goes_on, NULL, until);
-    spin_lock(&as->lock);
-    return rc != TSLEEP_INTR;
-}
 
 bool addrspace_lock_change(struct AddrSpace *as) {
     spin_lock(&as->lock);
@@ -406,38 +395,118 @@ void addrspace_check_change(const struct AddrSpace *as) {
         extinction("a space changes while a fork copies it");
 }
 
-// All that has to be so when a copy begins, seen in one hold: nobody else copies the space, nothing of
-// it is leaving, nobody holds copies off, and it maps no memory that another program
-// lent, which a child would have without being counted for it. It waits asleep for who holds them
-// off: one that only gave its CPU away could keep that thread from it, if it runs in a band
-// above. And it lets a thread that has waited for a copy use its page first. False with the
-// lock free: refused, or the thread is to die. True with the lock held.
-static bool copy_begin(struct AddrSpace *as) {
-    bool lives = true;
+// Forks take turns (specs/fork_turns.tla): each has one of these on its stack from the moment it
+// asks until its copy has ended, in a ring that begins at as->copy_turns. All under as->lock, the
+// call too, so nobody touches a turn that has left.
+struct copy_turn {
+    struct copy_turn *next, *prev;
+    struct Rendez     r;
+    bool              called;           // it is the first now, and is to look
+};
+
+static void turn_join(struct AddrSpace *as, struct copy_turn *me) {
+    struct copy_turn *first = as->copy_turns;
+    me->next = first ? first : me;
+    me->prev = first ? first->prev : me;
+    me->prev->next = me;
+    me->next->prev = me;
+    if (!first) as->copy_turns = me;
+}
+
+// If it was the first, the next one is now.
+static void turn_leave(struct AddrSpace *as, struct copy_turn *me) {
+    struct copy_turn *next = me->next == me ? NULL : me->next;
+    me->next->prev = me->prev;
+    me->prev->next = me->next;
+    if (as->copy_turns != me) return;
+    as->copy_turns = next;
+    if (!next) return;
+    __atomic_store_n(&next->called, true, __ATOMIC_RELEASE);
+    wakeup(&next->r);
+}
+
+static int turn_called(void *arg) { return __atomic_load_n(&((struct copy_turn *)arg)->called, __ATOMIC_ACQUIRE); }
+
+// Asleep until it is called, or until then if that is not 0. The lock and the answer are as
+// copy_sleep's. A stop is as long as its debugger or its shell likes, and the forks behind it
+// may be another Proc's: the thread gives its turn back, parks, and asks again.
+static bool turn_sleep(struct AddrSpace *as, struct copy_turn *me, u64 until) {
+    struct Thread *t = current_thread();
+    me->called = false;
+    spin_unlock(&as->lock);
+    t->stop_unwinds = true;
+    bool lives = tsleep(&me->r, turn_called, me, until) != TSLEEP_INTR;
+    const bool stopped = t->stop_unwound;
+    t->stop_unwinds = t->stop_unwound = false;
     spin_lock(&as->lock);
-    while (lives) {
-        if (burrow_leaving_finish(as)) return false;
-        const u64 rest = as->copy_rest_until;
-        if (as->copy_holds) {
-            lives = copy_sleep(as);
-        } else if (timer_now_ns() < rest) {
-            lives = copy_sleep_until(as, rest);
-        } else {
-            if (as->shared_map_pages) break;
-            as->copying = current_thread();
-            return true;
-        }
+    if (stopped) {
+        turn_leave(as, me);
+        spin_unlock(&as->lock);
+        lives = proc_stop_sleeper_park(t) != SLEEP_INTR;
+        spin_lock(&as->lock);
+        turn_join(as, me);
     }
+    return lives;
+}
+
+// All that has to be so when a copy begins, seen in one hold: it is this fork's turn, so nobody
+// else copies the space; nothing of it is leaving, nobody holds copies off, and it maps no memory
+// that another program lent, which a child would have without being counted for it. And a
+// thread that has waited for a copy uses its page first.
+//
+// While somebody holds copies off it looks at a tick, asleep between two looks: awake, or woken
+// by the end of the hold, it could keep that thread from the CPU, if it runs in a band above.
+//
+// False with the lock free, and the turn given back: refused, or the thread is to die. True with
+// the lock held, and the turn kept to copy_end.
+static bool copy_begin(struct AddrSpace *as, struct copy_turn *me) {
+    bool lives = true;
+    rendez_init(&me->r);
+    spin_lock(&as->lock);
+    turn_join(as, me);
+    while (lives) {
+        if (as->copy_turns != me) {
+            lives = turn_sleep(as, me, 0);
+            continue;
+        }
+        if (burrow_leaving_finish(as)) {
+            spin_lock(&as->lock);
+            break;
+        }
+        const u64 now = timer_now_ns();
+        u64 until = as->copy_rest_until;
+        if (as->copy_holds && until < now + COPY_REST_NS) until = now + COPY_REST_NS;
+        if (now < until) {
+            lives = turn_sleep(as, me, until);
+            continue;
+        }
+        if (as->shared_map_pages) break;
+        as->copying = current_thread();
+        return true;
+    }
+    turn_leave(as, me);
     spin_unlock(&as->lock);
     return false;
 }
 
 // Called with the lock held, and lets it go.
-static void copy_end(struct AddrSpace *as) {
+static void copy_end(struct AddrSpace *as, struct copy_turn *me) {
     as->copying = NULL;
+    turn_leave(as, me);
     spin_unlock(&as->lock);
     poll_waiter_list_wake(&as->copy_waiters);
 }
+
+#ifdef KERNEL_TESTS
+u32 addrspace_turns_for_test(struct AddrSpace *as) {
+    u32 n = 0;
+    spin_lock(&as->lock);
+    struct copy_turn *first = as->copy_turns, *at = first;
+    if (first) do { n++; at = at->next; } while (at != first);
+    spin_unlock(&as->lock);
+    return n;
+}
+#endif
 
 // =============================================================================
 // LINEAGE L-4b: the copy-on-write clone (see the header for what each VMA kind
@@ -644,7 +713,8 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     // The source stands still from here to copy_end, though its lock is let go between
     // pieces: no other thread changes its mappings, or puts a leaf in, but one whose page-in
     // from a file began before. That leaf is read-only, on a page the child shares for good.
-    if (!copy_begin(src)) {
+    struct copy_turn turn;
+    if (!copy_begin(src, &turn)) {
         addrspace_unref(dst);
         return NULL;
     }
@@ -695,7 +765,7 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
         copy_took(&c, 1);
     }
 
-    copy_end(src);
+    copy_end(src, &turn);
 
     if (!ok) {
         // Discard the partial child WHOLESALE: the last unref drains its VMA list,

@@ -5,8 +5,8 @@ title: "fork_copy.tla"
 models: [sub-kernel-addrspace, sub-kernel-burrow, sub-kernel-fault]
 pins: [inv-i44, inv-i9]
 cfgs:
-  - "fork_copy.cfg -- clean, two pages, two other threads, two forks: CopyIsTheEnd + ChildIsAlone + ShareIsHolders + FlagHasAFork + WaitsOnce + WaitersGoOn + ForksGoOn; 661377 distinct states"
-  - "fork_copy_three.cfg -- clean, three pages, one fork, maps and unmaps: 1328436 distinct states"
+  - "fork_copy.cfg -- clean, two pages, two other threads, two forks: CopyIsTheEnd + ChildIsAlone + ShareIsHolders + FlagHasAFork + WaitsOnce + WaitersGoOn + ForksGoOn; 647337 distinct states"
+  - "fork_copy_three.cfg -- clean, three pages, one fork, maps and unmaps: 1325881 distinct states"
   - "fork_copy_buggy_fault_goes_on.cfg -- a page fault does not wait for the copy, and puts a writable leaf back on a copied page: ChildIsAlone"
   - "fork_copy_buggy_change_goes_on.cfg -- a map or an unmap does not wait: CopyIsTheEnd"
   - "fork_copy_buggy_exit_uncounted.cfg -- a copy does not wait for an exiting thread, whose fault does the same: ChildIsAlone"
@@ -17,8 +17,7 @@ cfgs:
   - "fork_copy_buggy_fail_stays_shut.cfg -- a failed fork wakes nobody: WaitersGoOn (temporal)"
   - "fork_copy_buggy_forks_first.cfg -- a copy begins though a thread that the last one woke has not had the lock: WaitsOnce"
   - "fork_copy_buggy_stopped_holds.cfg -- a copy waits for a thread that is stopped: ForksGoOn (temporal)"
-  - "fork_copy_buggy_last_is_silent.cfg -- the last one that held a copy off does not wake the fork that waits: ForksGoOn (temporal)"
-gate: "any change to the order of a fork's copy, to who waits for it, or to the exit's clear-child-tid store; specs/check-fork-copy.sh runs the thirteen cfgs, pins the clean and the temporal counts, judges each buggy cfg by the NAME TLC reports, and refuses a cfg it does not name"
+gate: "any change to the order of a fork's copy, to who waits for it, or to the exit's clear-child-tid store; specs/check-fork-copy.sh runs the twelve cfgs, pins the clean and the temporal counts, judges each buggy cfg by the NAME TLC reports, and refuses a cfg it does not name"
 created: 2026-12-26
 updated: 2026-12-26
 ---
@@ -43,7 +42,8 @@ ended.
   A copy begins only when everybody that the last one woke has had the lock.
 - **ForksGoOn**: a fork that is asked for begins, though a thread that waited may be stopped
   for good. Such a one is `parked` and counts for nobody. A fork that finds somebody who holds
-  it off sleeps (`ForkWaits`), and the last of those wakes it (`Wakes`).
+  it off looks again by itself, at a tick, so here `Begin` is not enabled yet and no wake can
+  be lost. Forks come one after another; which one is next is [[spec-fork-turns]].
 
 Beneath the model, said so the green reads no larger: the free of a frame and the
 break against a peer in ANOTHER space ([[spec-cow]]), who pays ([[spec-payer]],
@@ -80,7 +80,8 @@ the space could not have forked. It was found in the code of the sleep, before t
 Two things the model claimed the code of 762fc3df1 did not do (audit round 37). `Resume` looks
 again, but the code went back to its old sleep, uncounted. And `WF(Pass)` says that a woken
 thread gets a CPU, while the fork waited for it awake and could have kept it from one. The code
-was changed to what the model says.
+was changed to what the model says. For a day a fork slept until the last of those who held it off
+woke it, and the model had that wake and a bug that lost it. The wake is gone (audit round 39).
 
 And one thing it does not claim, which cost another round (audit round 38). `Pass` is the end of a
 wait and not of what the thread waited for: after a page fault the instruction has still to run, and

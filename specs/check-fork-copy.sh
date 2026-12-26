@@ -16,8 +16,8 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="fork_copy:661377
-fork_copy_three:1328436"
+CLEAN="fork_copy:647337
+fork_copy_three:1325881"
 
 # buggy: cfg, invariant that must be the one reported
 BUGGY="fork_copy_buggy_fault_goes_on:ChildIsAlone
@@ -29,10 +29,9 @@ fork_copy_buggy_fail_flags:FlagHasAFork
 fork_copy_buggy_forks_first:WaitsOnce"
 
 # temporal: cfg, the property that must be the one reported, expected distinct states
-TEMPORAL="fork_copy_buggy_late_register:WaitersGoOn:315
-fork_copy_buggy_fail_stays_shut:WaitersGoOn:186
-fork_copy_buggy_stopped_holds:ForksGoOn:3702
-fork_copy_buggy_last_is_silent:ForksGoOn:3800"
+TEMPORAL="fork_copy_buggy_late_register:WaitersGoOn:312
+fork_copy_buggy_fail_stays_shut:WaitersGoOn:183
+fork_copy_buggy_stopped_holds:ForksGoOn:3599"
 
 for f in fork_copy*.cfg; do
     printf '%s\n' "$CLEAN" "$BUGGY" "$TEMPORAL" | grep -q "^${f%.cfg}:" ||

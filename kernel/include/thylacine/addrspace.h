@@ -226,26 +226,29 @@ struct AddrSpace {
     struct Thread *copying;
 
     // Threads in a stretch that no copy may begin in (addrspace_hold_copies), and those that
-    // wait for this one's end (addrspace_await_copy). The last wakes who waits to copy. Under lock.
+    // wait for this one's end (addrspace_await_copy). Under lock.
     u32            copy_holds;
 
-    // Who waits for the copy to end, and forks that wait for copy_holds to be 0. Registered
-    // under lock.
+    // Who waits for the copy to end. Registered under lock.
     struct poll_waiter_list copy_waiters;
+
+    // The forks that are to copy this space (struct copy_turn, on the stacks of the calls), in
+    // the order they asked. The first copies it, or is the next that may. Under lock.
+    struct copy_turn *copy_turns;
 
     // No copy begins before this time (addrspace_rest_from_copies). Under lock.
     u64            copy_rest_until;
 };
 
-_Static_assert(sizeof(struct AddrSpace) == 168,
-               "AddrSpace is 168 bytes: ref+lock (8) + pgtable_root (8) + "
+_Static_assert(sizeof(struct AddrSpace) == 176,
+               "AddrSpace is 176 bytes: ref+lock (8) + pgtable_root (8) + "
                "context_id (8) + vmas (8) + the three I-32 u32 axes + "
                "page_budget + page_peak + pgtable_pages + file_pages + "
                "guards_ever (32) + id (8) + caps_ever (8) + owners + "
                "private_rings (8) + paid_burrows (8) + family (8) + "
                "shared_maps + quiesced (8) + keyed (8) + leaving (8) + "
                "copying (8) + copy_holds (8) + copy_waiters (16) + "
-               "copy_rest_until (8). "
+               "copy_turns (8) + copy_rest_until (8). "
                "Growth is fine -- this assert is a drift alarm, not an ABI.");
 
 // A fork copies a space in pieces, with the lock and the CPU given away between them, and
@@ -509,6 +512,8 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt);
 #ifdef KERNEL_TESTS
 // Called between two pieces of a copy, with no lock held. NULL takes it out.
 void addrspace_copy_hook_for_test(void (*hook)(struct AddrSpace *src));
+// The forks that wait for this space, and the one that copies it.
+u32  addrspace_turns_for_test(struct AddrSpace *as);
 #endif // KERNEL_TESTS
 
 // Total lifetime references, including kernel pins. 0 for NULL. Diagnostic

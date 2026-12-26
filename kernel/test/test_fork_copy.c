@@ -18,6 +18,9 @@
 //   fork_copy.a_resumed_waiter      until it goes on
 //   fork_copy.notes_beside_forks    a note waits once too, and holds copies off to its frame's end
 //   fork_copy.a_store_among_forks   and its store is made, though a fork outranks it on its CPU
+//   fork_copy.a_rest_after_a_fault  for no copy begins while its instruction has its first chance
+//   fork_copy.forks_take_turns      each fork copies before those that asked later
+//   fork_copy.a_stopped_fork        but for one that is stopped, or to die: the next one's turn comes
 //   fork_copy.dying_waiter          a thread that is to die does not wait
 //   fork_copy.exit_waits_when_killed   but for the word that it has to clear
 //   fork_copy.dying_at_the_end      a fork that has copied everything ends as one that is not
@@ -90,7 +93,10 @@ static bool fc_until(bool (*is)(void)) {
     return true;
 }
 static bool fc_done(void)    { return __atomic_load_n(&g_fc.done, __ATOMIC_ACQUIRE); }
-static bool fc_waiting(void) { return !poll_waiter_list_empty(&g_fc.p->as->copy_waiters); }
+// For the end of a copy that runs: a fork waits for its turn, anybody else in the list.
+static bool fc_waiting(void) {
+    return !poll_waiter_list_empty(&g_fc.p->as->copy_waiters) || addrspace_turns_for_test(g_fc.p->as) > 1u;
+}
 static bool fc_settled(void) { return fc_waiting() || fc_done(); }
 
 static void fc_peer(void *arg) {
@@ -325,6 +331,15 @@ static bool fc_a_note(struct Proc *p) {
     return entered && t->note_saved_elr == 0x8000u - 4u && t->note_saved_regs[0] == 5u;
 }
 
+// An unmap that has helped another's along, piece by piece, and finds that a copy has begun since.
+static bool fc_helped(struct Proc *p) {
+    spin_lock(&p->as->lock);
+    if (burrow_leaving_finish(p->as)) return false;
+    const bool none = !p->as->copying;
+    spin_unlock(&p->as->lock);
+    return none;
+}
+
 static bool fc_note(struct Proc *p) { g_fc_enters = FC_HANDLER; return fc_a_note(p); }
 // Another handler is set while the thread waits, whose code may be gone when that returns. And a
 // thread that is stopped there has registers to show (/proc/<pid>/regs).
@@ -345,6 +360,7 @@ static const struct fc_case g_fc_waits[] = {
     { "a reservation",                      NULL,           fc_reserve,       FC_PAGES },
     { "the unmap of a page",                NULL,           fc_detach,        FC_PAGES },
     { "the unmap of all",                   NULL,           fc_detach_all,    FC_PAGES },
+    { "an unmap after another's",           NULL,           fc_helped,        FC_PAGES },
     { "a protect",                          NULL,           fc_protect,       FC_PAGES },
     { "a decommit",                         NULL,           fc_decommit,      FC_PAGES },
     { "Linux's MADV_DONTNEED",              NULL,           fc_dontneed,      FC_PAGES },
@@ -599,10 +615,7 @@ static bool fc_holds(struct Proc *p) {
     const bool ok   = uaccess_store_u32(g_fc.va, FC_STORED) == 0;
     if (!fc_until(fc_fork_sleeps)) g_fc.error = "the fork waits for that asleep";
     addrspace_let_copies(p->as);
-    if (!fc_until(fc_copied)) {
-        if (!g_fc.error) g_fc.error = "and is woken when nobody holds copies off";
-        poll_waiter_list_wake(&p->as->copy_waiters);
-    }
+    if (!fc_until(fc_copied) && !g_fc.error) g_fc.error = "and copies when nobody holds copies off";
     return none && ok;
 }
 static bool fc_held(void) { return __atomic_load_n(&g_fc_held, __ATOMIC_ACQUIRE); }
@@ -806,10 +819,12 @@ void test_fork_copy_notes_beside_forks(void) {
 }
 
 // ---------------------------------------------------------------------------
-// A thread that stores in EL0 and two that fork without a pause, all on one CPU, one of the two in
-// the band above. Its fault is served, and then the store has to run: a fork that is woken by
-// the end of its wait gets the CPU first, and takes the page again.
-#define FC_BESIDE_FORKS 400u
+// A thread that stores in EL0, two that fork without a pause, one of them in the band above, and
+// one that computes, all on one CPU. Its fault is served, and then the store has to run: if a
+// fork had the CPU first, or the computing one had it until the next fork, the page would be
+// gone again.
+#define FC_BESIDE_STORES 32u                                    // forks that find a new one
+#define FC_BESIDE_RESTS  4u                                     // served faults for one; two are ordinary
 #define FC_TEXT         0x10000ull
 #define FC_BESIDE_PAGES 8192u                                   // a copy of a millisecond
 static const u32 g_fc_storer[] = {
@@ -821,7 +836,7 @@ static const u32 g_fc_storer[] = {
     0xd4000001u,                                                //    svc  #0
 };
 _Static_assert(SYS_THREAD_EXIT == 42, "the number in g_fc_storer");
-static struct { u32 forks, failed, word, at, most; } g_fc_beside;
+static struct { u32 failed, word, stores, rests, most; u64 rest, from; volatile bool over; } g_fc_beside;
 
 // As exec maps a program's text, which a fork shares.
 static bool fc_text(struct Proc *p) {
@@ -838,15 +853,31 @@ static void fc_fork_beside(struct Proc *p) {
     struct AddrSpace *kid = addrspace_clone(p->as, true);
     if (kid) addrspace_unref(kid);
     else     __atomic_fetch_add(&g_fc_beside.failed, 1u, __ATOMIC_RELAXED);
-    const u32 n = __atomic_add_fetch(&g_fc_beside.forks, 1u, __ATOMIC_ACQ_REL), w = fc_word(p->as, g_fc.va);
-    if (w != g_fc_beside.word) { g_fc_beside.word = w; g_fc_beside.at = n; }
-    else if (n > g_fc_beside.at && n - g_fc_beside.at > g_fc_beside.most) g_fc_beside.most = n - g_fc_beside.at;
+    spin_lock(&p->as->lock);
+    const u32 w = fc_word(p->as, g_fc.va);
+    const u64 rest = p->as->copy_rest_until;
+    if (w != g_fc_beside.word) {
+        g_fc_beside.word  = w;
+        g_fc_beside.rests = 0;
+        g_fc_beside.stores++;
+    } else if (rest != g_fc_beside.rest && ++g_fc_beside.rests > g_fc_beside.most) {
+        g_fc_beside.most = g_fc_beside.rests;
+    }
+    g_fc_beside.rest = rest;
+    if (g_fc_beside.stores >= FC_BESIDE_STORES || g_fc_beside.most > FC_BESIDE_RESTS ||
+        timer_now_ns() - g_fc_beside.from > FC_LONG) __atomic_store_n(&g_fc_beside.over, true, __ATOMIC_RELEASE);
+    spin_unlock(&p->as->lock);
 }
-static bool fc_all_forked(void) { return __atomic_load_n(&g_fc_beside.forks, __ATOMIC_ACQUIRE) >= FC_BESIDE_FORKS; }
+static bool fc_beside_over(void) { return __atomic_load_n(&g_fc_beside.over, __ATOMIC_ACQUIRE); }
 static bool fc_stores(void)     { return fc_word(g_fc.p->as, g_fc.va) > 1u; }
 static bool fc_alone(void)      { return __atomic_load_n(&g_fc.p->thread_count, __ATOMIC_ACQUIRE) == 1; }
 static void fc_outranks(void *arg) {
-    while (!fc_all_forked()) fc_fork_beside((struct Proc *)arg);
+    while (!fc_beside_over()) fc_fork_beside((struct Proc *)arg);
+    thread_exit_self();
+}
+static void fc_computes(void *arg) {
+    (void)arg;
+    while (!fc_beside_over()) { }
     thread_exit_self();
 }
 static const char *fc_store_among(struct Proc *p) {
@@ -859,24 +890,109 @@ static const char *fc_store_among(struct Proc *p) {
         if (uaccess_store_u32((u64)more + (u64)i * PAGE_SIZE, i) != 0) return "fixture: pages";
     if (!fc_text(p)) return "fixture: code";
     struct Thread *storer = thread_create_user(p, FC_TEXT, 0, g_fc.va, 0), *above = thread_create_with_arg(p, fc_outranks, p);
-    if (!storer || !above) return "fixture: two threads";
-    me->cpu_pinned = storer->cpu_pinned = above->cpu_pinned = true;
+    struct Thread *busy = thread_create_with_arg(p, fc_computes, NULL);
+    if (!storer || !above || !busy) return "fixture: three threads";
+    me->cpu_pinned = storer->cpu_pinned = above->cpu_pinned = busy->cpu_pinned = true;
     above->band = SCHED_BAND_INTERACTIVE;
     ready_on(home, storer);
     const bool stores = fc_until(fc_stores);
+    g_fc_beside.from = timer_now_ns();
+    ready_on(home, busy);
     ready_on(home, above);
-    while (!fc_all_forked()) fc_fork_beside(p);
+    while (!fc_beside_over()) fc_fork_beside(p);
     const bool told = uaccess_store_u32(g_fc.va + 4u, 1u) == 0, alone = fc_until(fc_alone);
     me->cpu_pinned = false;
     if (!stores)             return "fixture: it stores";
-    if (!told || !alone)     return "fixture: both threads end";
+    if (!told || !alone)     return "fixture: the threads end";
     if (g_fc_beside.failed)  return "fixture: every fork is made";
-    // Two threads may use their slices up before it has its turn, a few forks each.
-    if (g_fc_beside.most > FC_BESIDE_FORKS / 2u) return "a store is made, however many forks follow";
+    if (g_fc_beside.most > FC_BESIDE_RESTS)    return "a page that is served is stored to";
+    if (g_fc_beside.stores < FC_BESIDE_STORES) return "a store is made, however many forks follow";
     return p->as->copy_holds ? "nobody holds copies off when all of it is over" : NULL;
 }
 void test_fork_copy_a_store_among_forks(void) {
     const char *err = fc_run(NULL, fc_store_among);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// The fault says so, and the next copy keeps to it, whoever asks for one.
+static void fc_begun(struct AddrSpace *as) {
+    if (g_fc.gaps++ == 0 && timer_now_ns() < as->copy_rest_until) g_fc_unfair = "no copy begins until the space has rested";
+}
+static const char *fc_rests(struct Proc *p) {
+    const char *err = fc_twice(p);
+    if (err) return err;
+    if (p->as->copy_rest_until == 0) return "the space rests after a page fault that waited";
+    for (u32 i = 0; i < 8u; i++) {
+        spin_lock(&p->as->lock);
+        addrspace_rest_from_copies(p->as);
+        spin_unlock(&p->as->lock);
+        g_fc.gaps = 0;
+        addrspace_copy_hook_for_test(fc_begun);
+        struct AddrSpace *kid = addrspace_clone(p->as, true);
+        addrspace_copy_hook_for_test(NULL);
+        if (!kid || g_fc.gaps == 0) return "fixture: a fork in pieces";
+        addrspace_unref(kid);
+    }
+    return g_fc_unfair;
+}
+void test_fork_copy_a_rest_after_a_fault(void) {
+    static const struct fc_case c = { "stores", NULL, fc_store, 0 };
+    const char *err = fc_run(&c, fc_rests);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// Three threads ask in the middle of a copy, one after another, and the thread that copies asks
+// again as soon as it has its child.
+#define FC_ASKERS 3u
+static struct {
+    struct Thread *t[FC_ASKERS], *order[FC_ASKERS + 2u];        // who asks; whose copies ran
+    u32            asked, copies, failed;
+    volatile u32   left;
+} g_fc_turns;
+static bool fc_asked(void) { return addrspace_turns_for_test(g_fc.p->as) == g_fc_turns.asked + 1u; }
+static bool fc_served(void) { return __atomic_load_n(&g_fc_turns.left, __ATOMIC_ACQUIRE) == 0; }
+static void fc_one_copy(struct AddrSpace *as) {
+    (void)as;
+    const u32 n = g_fc_turns.copies;
+    if (n > 0 && g_fc_turns.order[n - 1u] == current_thread()) return;
+    if (n < FC_ASKERS + 2u) g_fc_turns.order[n] = current_thread();
+    g_fc_turns.copies++;
+    while (n == 0 && g_fc_turns.asked < FC_ASKERS && !g_fc.error) {
+        ready(g_fc_turns.t[g_fc_turns.asked++]);
+        if (!fc_until(fc_asked)) g_fc.error = "fixture: a fork waits for its turn";
+    }
+}
+static void fc_asks_once(void *arg) {
+    struct AddrSpace *kid = addrspace_clone(((struct Proc *)arg)->as, true);
+    if (kid) addrspace_unref(kid);
+    else     __atomic_fetch_add(&g_fc_turns.failed, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&g_fc_turns.left, 1u, __ATOMIC_RELEASE);
+    thread_exit_self();
+}
+static const char *fc_turns(struct Proc *p) {
+    for (size_t i = 0; i < sizeof(g_fc_turns); i++) ((u8 *)&g_fc_turns)[i] = 0;
+    for (u32 i = 0; i < FC_ASKERS; i++)
+        if (!(g_fc_turns.t[i] = thread_create_with_arg(p, fc_asks_once, p))) return "fixture: three threads";
+    g_fc_turns.left = FC_ASKERS;
+    addrspace_copy_hook_for_test(fc_one_copy);
+    struct AddrSpace *kid = addrspace_clone(p->as, true), *next = addrspace_clone(p->as, true);
+    while (g_fc_turns.asked < FC_ASKERS) ready(g_fc_turns.t[g_fc_turns.asked++]);       // they have to end
+    const bool served = fc_until(fc_served);
+    addrspace_copy_hook_for_test(NULL);
+    const bool both = kid && next;
+    if (kid)  addrspace_unref(kid);
+    if (next) addrspace_unref(next);
+    if (g_fc.error)                             return g_fc.error;
+    if (!served || !both || g_fc_turns.failed)  return "each of the forks has its child";
+    if (g_fc_turns.copies != FC_ASKERS + 2u)    return "and one copy after another";
+    for (u32 i = 0; i < FC_ASKERS; i++)
+        if (g_fc_turns.order[i + 1u] != g_fc_turns.t[i]) return "in the order they asked";
+    return g_fc_turns.order[FC_ASKERS + 1u] == g_fc.main ? NULL : "and who asks again is behind them";
+}
+void test_fork_copy_forks_take_turns(void) {
+    const char *err = fc_run(NULL, fc_turns);
     TEST_ASSERT(err == NULL, err);
 }
 
@@ -926,6 +1042,58 @@ static const char *fc_dying(struct Proc *p) {
 void test_fork_copy_dying_waiter(void) {
     const char *err = fc_run(NULL, fc_dying);
     TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// The first of two forks waits for who holds copies off, and is stopped there, or killed. It is
+// another Proc's, and the one behind it does not wait for what becomes of that.
+static bool g_fc_killed;
+static void fc_forking_entry(void *arg) {
+    (void)arg;
+    struct Proc *q = current_thread()->proc;
+    __atomic_store_n(&g_fc_other, q, __ATOMIC_RELEASE);
+    struct AddrSpace *kid = fc_until(fc_went) ? addrspace_clone(q->as, true) : NULL;
+    if (kid) addrspace_unref(kid);
+    __atomic_store_n(&g_fc_answer, kid != NULL, __ATOMIC_RELEASE);
+    exits("ok");
+}
+static bool fc_one_asks(void) { return addrspace_turns_for_test(g_fc.p->as) == 1u; }
+static bool fc_two_ask(void)  { return addrspace_turns_for_test(g_fc.p->as) == 2u; }
+static bool fc_answered(void) { return __atomic_load_n(&g_fc_answer, __ATOMIC_ACQUIRE) != -1; }
+static const char *fc_turn_given_back(struct Proc *p) {
+    g_fc_other  = NULL;
+    g_fc_go     = false;
+    g_fc_answer = -1;
+    int pid = rfork(RFPROC | RFMEM, fc_forking_entry, NULL), status = -1;
+    if (pid <= 0 || !fc_until(fc_there)) return "fixture: a second Proc on the space";
+    g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
+    if (!g_fc.peer) return "fixture: a second thread";
+    addrspace_hold_copies(p->as);
+    __atomic_store_n(&g_fc_go, true, __ATOMIC_RELEASE);
+    bool placed = fc_until(fc_one_asks);
+    ready(g_fc.peer);
+    placed = fc_until(fc_two_ask) && placed;
+    if (g_fc_killed) proc_group_terminate(g_fc_other, 0, "killed");
+    else             placed = fc_stop(g_fc_other, true) && placed;
+    const bool given = fc_until(fc_one_asks);
+    addrspace_let_copies(p->as);
+    const bool next = fc_until(fc_done), still = g_fc_killed || !fc_answered();
+    if (!g_fc_killed) (void)fc_stop(g_fc_other, false);
+    const bool ended = wait_pid_for(pid, 0, &status) == pid;
+    if (!placed)            return "fixture: two forks wait, and the first is stopped or killed";
+    if (!given)             return "it gives its turn back";
+    if (!next || !g_fc.ok)  return "and the next one's comes";
+    if (!still || !ended)   return "fixture: it is stopped until then, and its Proc ends";
+    if (g_fc_answer != (g_fc_killed ? 0 : 1)) return "a stopped fork is made when it goes on, and a killed one is not";
+    return p->as->copy_turns ? "nobody waits for a turn when all of it is over" : NULL;
+}
+void test_fork_copy_a_stopped_fork(void) {
+    static const struct fc_case c = { "forks too", NULL, fc_forks_too, FC_PAGES };
+    for (u32 i = 0; i < 2u; i++) {
+        g_fc_killed = i == 1u;
+        const char *err = fc_run(&c, fc_turn_given_back);
+        TEST_ASSERT(err == NULL, err);
+    }
 }
 
 // ---------------------------------------------------------------------------

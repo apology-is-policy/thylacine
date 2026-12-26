@@ -4246,15 +4246,15 @@ ended, with every leaf read-only; this module is the fork itself, whose copy
 lets the space's lock go between two pieces.
 
 - **`Begin`** -- `kernel/addrspace.c::copy_begin`: the hold that sets
-  `AddrSpace.copying`. Not while another copy runs (`burrow_leaving_finish`,
-  which also waits until nothing is leaving), nor while `copy_holds` counts a
-  thread between `ExitSays` and its store. **`ForkWaits`**: then it sleeps on
-  `copy_waiters` (`copy_sleep`). **`Wakes`**: `copy_hold_ends`, in the hold that
-  leaves nobody who holds copies off. The code begins later still, when the space
-  has rested after a page fault that waited (`copy_rest_until`). That is time, and
-  the module has none: it only ever puts `Begin` off, and it ends, so what is shown
-  here holds with it. What it is for, that the access itself is made, `Pass` does
-  not say; `fork_copy.a_store_among_forks` does.
+  `AddrSpace.copying`. Not while another copy runs (it is this fork's turn,
+  `fork_turns.tla`), nor while something is leaving (`burrow_leaving_finish`), nor
+  while `copy_holds` counts a thread between `ExitSays` and its store, or one that
+  has waited and not had the lock. Then the fork looks again at the next tick, by
+  itself, so there is no wake here to lose. The code begins later still, when the
+  space has rested after a page fault that waited (`copy_rest_until`). That is time,
+  and the module has none: it only ever puts `Begin` off, and it ends, so what is
+  shown here holds with it. What it is for, that the access itself is made, `Pass`
+  does not say; `fork_copy.a_store_among_forks` does.
 - **`Piece`** -- `kernel/burrow.c::burrow_clone_some`, from `clone_lazy`: in one
   hold the leaves of the piece go and its pages are shared.
 - **`Finish`**, **`Fail`** -- the last walk of `addrspace_clone`, which flags
@@ -4276,6 +4276,23 @@ lets the space's lock go between two pieces.
   The frame of a note is another such stretch (`kernel/notes.c::notes_frame_begin`).
 - **`Store`** -- a store through a leaf that is still writable. The hardware
   does it, and nothing stops it.
+
+## `fork_turns.tla` -- which of several forks copies the space next (ARCH 6.5, I-8, I-9, 2026-12-26)
+
+All of it is in `kernel/addrspace.c`, under the space's lock.
+
+- **`Ask`** -- `turn_join`, at the top of `copy_begin`.
+- **`Turned`**, **`Falls`** -- `turn_sleep`: `called` goes in the hold that looked, and
+  `tsleep` asks it once more (`turn_called`) under the rendezvous' lock. With no
+  deadline for one that is not the first; to the next tick for the first beside a
+  hold or a rest, whose **`Tick`** is `timerwait_tick`.
+- **`Begin`** -- the end of `copy_begin`; the turn stays in the ring.
+- **`End`** -- `copy_end`. **`Leave`**, in every action that uses it -- `turn_leave`:
+  out of the ring, and the next one called in the same hold.
+- **`Refused`**, **`Die`** -- the end of `copy_begin` that answers false.
+- **`Stop`**, **`Resume`** -- `turn_sleep`'s `stopped`: the turn goes back, the thread
+  parks (`proc_stop_sleeper_park`), and joins again behind the others.
+- **`Hold`**, **`LetGo`** -- `copy_holds` and `copy_rest_until`.
 
 ## `payer.tla` -- the payer record: pages that outlive the mapping that faulted them (vote 119, 2026-11-14)
 
