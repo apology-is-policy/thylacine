@@ -1,0 +1,17 @@
+# THROWAWAY: not to land.
+name: webkit-question
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  q:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: source
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse --branch webkitgtk-2.54.6 https://github.com/WebKit/WebKit.git ~/wk && cd ~/wk && git sparse-checkout set Source Tools/Scripts Tools/MiniBrowser Tools/TestWebKitAPI/playstation Tools/WebKitTestRunner/playstation 2>/dev/null
+          git -c user.name=q -c user.email=q@example.invalid am -q $GITHUB_WORKSPACE/.b5/patches/*.patch; git log --oneline | wc -l; du -sm ~/wk | cut -f1
+      - name: question
+        run: cd ~/wk && echo "=====ANSWER" && bash $GITHUB_WORKSPACE/.b5/q.sh 2>&1; echo "=====END rc $?"
