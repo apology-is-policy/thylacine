@@ -373,9 +373,10 @@ _Static_assert(sizeof(NOTE_NAME_THREADINT) <= NOTE_NAME_MAX,
 // family unmasked and nothing catches it, proc_job_stop_pgrp applies the
 // stop at POST time and queues nothing; the susp is QUEUED when a handler
 // or self-management catches it, when EVERY thread masks the family (POSIX
-// pending -- the EL0 tail's stop consumer takes it once the mask lifts), or
-// when the Proc has no thread yet, and the tail's stop arm applies the
-// deferred default for the last two); tty:winch /
+// pending), or when the Proc has no thread yet. The deferred default of the
+// last two is applied by whoever lets the note out: a thread at its EL0 tail
+// or at the start of a wait with a mask of its own, the poster when a mask
+// changed under it, or the change of a disposition); tty:winch /
 // tty:cont are informational (queue for the fd-read path, no default
 // action -- the pipe/child_exit shape; cont's RESUME side effect is the
 // kernel stop-clear -- proc_job_cont_pgrp -- not a note disposition).
@@ -622,7 +623,7 @@ const char *notes_terminate_note_name_locked(struct Proc *p, struct Thread *t);
 // lifts, and where a spawn-window ^Z -- posted with susp_stop_armed set -- is
 // taken by the first thread's first EL0 return.
 //
-// PREDICATE ONLY, and NOT on the dispatcher's path -- the dispatcher calls
+// PREDICATE ONLY, and NOT on the dispatcher's path -- the dispatcher uses
 // notes_stop_dequeue_locked below, which answers the same question and
 // consumes in one call. (It used to call this and then dequeue separately;
 // that is the split that let the two disagree.) This is kept because the
@@ -633,7 +634,9 @@ const char *notes_terminate_note_name_locked(struct Proc *p, struct Thread *t);
 const char *notes_stop_note_name_locked(struct Proc *p, struct Thread *t);
 
 // Consume the note notes_stop_note_name_locked selected. Returns 1 and writes
-// `out` on a hit, 0 otherwise. Same gates, same class-filtered scan.
+// `out` on a hit, 0 otherwise. Same gates, same class-filtered scan. The tail and the
+// start of a wait call it through notes_stop_take_locked, which leaves the stop where a
+// fatal note is deliverable to `t` as well, and commits that death.
 //
 // It exists because the general notes_dequeue_locked is CLASS-BLIND: it pops
 // the first mask-permitted entry in FIFO order, which is the queue head, not
@@ -644,6 +647,7 @@ const char *notes_stop_note_name_locked(struct Proc *p, struct Thread *t);
 // selected its note by class. Caller MUST hold p->notes->lock.
 int notes_stop_dequeue_locked(struct Proc *p, struct Thread *t,
                               struct Note *out);
+int notes_stop_take_locked(struct Proc *p, struct Thread *t, struct Note *out);
 #endif // KERNEL_TESTS
 
 // PTY-1b (PTY-DESIGN.md section 4): kernel-synthetic note fan-out to a
@@ -690,10 +694,12 @@ int notes_post_pid(int pid, const char *name, u32 arg);
 
 // ARCH 8.8.3: a disposition just changed. Discards nothing: it sets the terminate
 // and caught latches to what the queue says under the new disposition, then wakes
-// and rouses as a post would. The caller stored the disposition first and holds no
-// lock (it takes q->lock, then p->threads_lock). `p` is the caller's own, or one
-// it pins.
-void notes_disposition_reread(struct Proc *p);
+// and rouses as a post would. A queued stop whose default applies now is applied, if a
+// thread lets it in (proc_job_stop_queued): true says that it was, and a caller past its
+// tail's stop check must go back to it. The caller stored the disposition first and holds
+// no lock (it takes q->lock, p->threads_lock and g_proc_table_lock). `p` is the caller's
+// own, or one it pins.
+bool notes_disposition_reread(struct Proc *p);
 
 // Register/clear the async note handler (the SYS_NOTIFY body). Stores
 // handler_va with RELEASE (pairs with the dispatcher's acquire, F9); clearing it
@@ -716,7 +722,9 @@ void notes_mark_self_managing(struct Proc *p);
 // other way, for a word that names rows.
 //
 // notes_wait_mask_begin puts a mask in place for one call that can also end some other
-// way: 0 to go on, or -T_E_INTR when only the tail can act on what is queued. `forever`
+// way: 0 to go on, or -T_E_INTR when only the tail can act on what is queued. A queued
+// default stop that the mask lets in is applied before a 0, and the caller's wait parks for
+// it; so the caller holds no lock (g_proc_table_lock is taken). `forever`
 // says the call has no timeout, so that re-issuing it loses nothing. notes_wait_mask_end
 // takes the call's answer: anything but -T_E_INTR had no note to report, and puts the
 // mask back at once. Neither does anything in a handler. notes_wait_pending answers a
@@ -757,6 +765,11 @@ bool thread_die_pending(struct Thread *t);
 // ARCH 8.8.2 (vote 35): the note `p`'s committed death is by -- the one terminate
 // latch the commit left armed -- or NULL when no death is committed. Lock-free.
 const char *notes_death_committed(const struct Proc *p);
+
+// Would a queued note end `p` at `t`'s next look? Then the death is committed, as
+// thread_die_pending's true read commits it, and the answer is true. For a caller that is
+// not `t`; it holds p->threads_lock.
+bool notes_commit_for_peer(struct Proc *p, const struct Thread *t);
 
 // thread_die_pending's group-death leg alone, with the same holds (the exit
 // close until forced, the kthread join): never a terminate latch. The
@@ -808,9 +821,9 @@ bool thread_caught_note_deliverable(struct Thread *t);
 bool thread_caught_note_claim(struct Thread *t);
 
 // ARCH 8.8.3: the tail's last word on a call whose wait unwound with no handler run
-// here. Re-issues it if nothing is left to report; clears the mark.
+// here. Re-issues it if nothing is left to report, and says so; clears the mark.
 struct exception_context;
-void notes_call_settle(struct exception_context *ctx, struct Thread *t);
+bool notes_call_settle(struct exception_context *ctx, struct Thread *t);
 #endif // KERNEL_TESTS
 
 // ARCH 8.8.3 (dec-2026-10-12-note-target): the posting walk's designation.
