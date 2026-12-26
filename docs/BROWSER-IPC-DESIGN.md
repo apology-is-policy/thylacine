@@ -227,8 +227,11 @@ is shared: its key would change under a thread already asleep on it.
   cannot write the file, cannot map it writable, and cannot raise a mapping to
   writable later. A mapping stays as it was made, as every mapping of shared memory
   does today: `SYS_BURROW_PROTECT` refuses it, and it is unmapped whole. To change it,
-  map again. That is also why a page table cannot go away under a mapping and be
-  missing at the next touch. The object has no name, so there is nothing to reopen.
+  map again. The object has no name, so there is nothing to reopen.
+- **Its page tables last as long as the mapping.** An unmap of a long range takes the
+  entries out in pieces, ahead of the step that takes the range (ARCH 6.5), and keeps
+  the tables. A page that is touched in between, or after an unmap that was refused,
+  comes back into the table that is there. So a touch needs no memory even then.
 - **Mapping** uses `SYS_BURROW_MAP_FILE` with a new flag, `BURROW_MAP_SHARED`. The flag
   is required for a waterhole and refused for every other file.
 - `read` and `write` at an offset also work, for programs that do not want to map it.

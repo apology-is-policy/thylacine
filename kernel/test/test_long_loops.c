@@ -1086,6 +1086,138 @@ void test_long_loops_kinds_that_leave(void) {
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
+// Memory that another program lent, mapped to be read: a waterhole, whose leaves all come with
+// the mapping, a ring, a weave and a GPU buffer, whose leaves come with the touch. *word is
+// the first word of its sixth page.
+enum ll_lent { LL_HOLE, LL_RING, LL_WEAVE, LL_GPU, LL_LENT_KINDS };
+static struct Proc *ll_borrower(void) {
+    struct Proc *p = proc_alloc();
+    if (!p) return NULL;
+    p->principal_id = 0x1234u;           // no exemption: what a touch needs, it is asked for
+    if (test_proc_own_account(p)) return p;
+    ll_space_free(p);
+    return NULL;
+}
+static bool ll_access(struct Proc *p, u64 va, bool write) {
+    struct fault_info fi;
+    for (u32 k = 0; k < sizeof(fi); k++) ((u8 *)&fi)[k] = 0;
+    fi.vaddr       = va;
+    fi.ec          = 0x24;
+    fi.fsc         = 0x07;
+    fi.fault_level = 3;
+    fi.is_write    = write;
+    fi.from_user   = fi.is_translation = true;
+    return userland_demand_page(p, &fi) == FAULT_HANDLED;
+}
+static u64 ll_lend(struct Proc *p, enum ll_lent kind, u32 pages, u32 **word) {
+    const u64 size = (u64)pages * PAGE_SIZE;
+    *word = NULL;
+    if (kind == LL_HOLE) {
+        s64 h  = sys_waterhole_for_proc(p, size, 0);
+        s64 va = h < 0 ? h : sys_burrow_map_file_for_proc(p, (u64)h, 0, size, BURROW_PROT_READ, BURROW_MAP_SHARED, 0);
+        if (h < 0 || handle_close(p, (hidx_t)h) != 0 || va <= 0) return 0;
+        *word = burrow_waterhole_kva(vma_lookup(p, (u64)va)->burrow, 5);
+        return (u64)va;
+    }
+    const u64 va = 0x40000000ull;
+    struct KObj_DMA *k = kind == LL_WEAVE ? kobj_dma_create_weave(size, NULL)
+                       : kind == LL_GPU   ? kobj_dma_create_gpu_bo(size, NULL) : NULL;
+    struct Burrow *b = kind == LL_RING ? burrow_create_anon(size, false) : k ? burrow_create_dma(k) : NULL;
+    bool ok = b != NULL;
+    if (ok) *word = pa_to_kva(k ? kobj_dma_pa_at(k, 5 * PAGE_SIZE) : page_to_pa(b->pages) + 5 * PAGE_SIZE);
+    spin_lock(&p->as->lock);
+    ok = ok && burrow_share_into(p, b, va, VMA_PROT_READ) == 0;
+    spin_unlock(&p->as->lock);
+    for (u32 i = 0; ok && i < pages; i++) ok = ll_access(p, va + i * PAGE_SIZE, false);
+    if (b) burrow_unref(b);
+    if (k) kobj_dma_unref(k);
+    return ok ? va : 0;
+}
+
+// Its leaves go ahead of the hold as those of other memory do, and one that is touched
+// meanwhile comes back: the same page, with the mapping's rights and no more, in a space that
+// has no page left to pay for a table. At the last pause, for by then the table of the
+// sixth page has no other leaf.
+static u32 *g_ll_word;
+static void ll_read_what_was_lent(u64 at) {
+    if (g_ll_did || at < g_ll_lo + 768 * PAGE_SIZE) return;
+    g_ll_did = true;
+    struct AddrSpace *as = g_ll_p->as;
+    const u64 va = g_ll_lo + 5 * PAGE_SIZE;
+    const u32 paid = as->page_count, tables = as->pgtable_pages, budget = as->page_budget;
+    u32 read = 0;
+    as->page_budget = paid;
+    bool ok = !mmu_user_pte_admits(as, va, false, false) && ll_access(g_ll_p, va, false);
+    ok = ok && mmu_user_pte_admits(as, va, false, false) && !mmu_user_pte_admits(as, va, true, false) &&
+         !ll_access(g_ll_p, va, true);
+    ok = ok && mmu_cross_proc_read(as->pgtable_root, va, &read, 4) == 4 && read == *g_ll_word;
+    as->page_budget = budget;
+    g_ll_made = ok && as->page_count == paid && as->pgtable_pages == tables ? 0 : -1;
+}
+void test_long_loops_lent_comes_back(void) {
+    struct test_retained was = test_retained_now();
+    u32 made = 0, back = 0, clean = 0;
+    u64 live = burrow_total_created() - burrow_total_destroyed(), dma = kobj_dma_live_count();
+    for (enum ll_lent kind = LL_HOLE; kind < LL_LENT_KINDS; kind++) {
+        struct Proc *p = ll_borrower();
+        const u64 va = p ? ll_lend(p, kind, 1024, &g_ll_word) : 0;
+        if (va) {
+            made++;
+            *g_ll_word  = 0x1E570000u + kind;
+            g_ll_made   = -1;
+            g_ll_beside = ll_read_what_was_lent;
+            s64 rc = ll_counted_detach(p, va, 1024 * PAGE_SIZE);
+            back  += rc == 0 && g_ll_pauses == 3 && g_ll_gaps == 0 && g_ll_made == 0;
+            clean += !p->as->vmas && p->as->shared_map_pages == 0 && p->as->page_count == 0 &&
+                     !mmu_user_pte_admits(p->as, va, false, false) && test_proc_retains(p) == 0;
+        }
+        if (p) ll_space_free(p);
+    }
+    TEST_EXPECT_EQ(made, (u32)LL_LENT_KINDS, "fixture: 1024 pages of each kind, lent to be read");
+    TEST_EXPECT_EQ(back, (u32)LL_LENT_KINDS, "the leaves go in four pieces, and a touch puts one back for nothing");
+    TEST_EXPECT_EQ(clean, (u32)LL_LENT_KINDS, "which goes with the rest, and with all that it cost");
+    TEST_ASSERT(burrow_total_created() - burrow_total_destroyed() == live && kobj_dma_live_count() == dma &&
+                test_retained_same(&was), "nothing is left");
+}
+
+// Many mappings of one waterhole, nothing else holding it: they leave as other mappings do,
+// each counted until it has gone, and the last one ends the memory and what it cost.
+static u32 g_ll_counted_in[4], g_ll_kept_for[4];
+static void ll_count_what_was_lent(u64 at) {
+    if (at || g_ll_gaps > 4) return;
+    g_ll_counted_in[g_ll_gaps - 1] = g_ll_p->as->shared_map_pages;
+    g_ll_kept_for[g_ll_gaps - 1]   = (u32)test_proc_retains(g_ll_p);
+}
+void test_long_loops_many_lent_mappings(void) {
+    struct test_retained was = test_retained_now();
+    struct Proc *p = ll_borrower();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    s64 h = sys_waterhole_for_proc(p, 2 * PAGE_SIZE, 0), va = 0;
+    bool ok = h >= 0;
+    for (u32 i = 0; ok && i < 600; i++) {
+        s64 at = sys_burrow_map_file_for_proc(p, (u64)h, (i % 2) * PAGE_SIZE, PAGE_SIZE, BURROW_PROT_READ,
+                                              BURROW_MAP_SHARED, 0);
+        if (i == 0) va = at;
+        ok = at > 0 && at == va + (s64)(i * PAGE_SIZE);
+    }
+    ok = ok && handle_close(p, (hidx_t)h) == 0 && p->as->shared_map_pages == 1200 && test_proc_retains(p) == 2;
+    for (u32 i = 0; i < 4; i++) g_ll_counted_in[i] = g_ll_kept_for[i] = 0;
+    g_ll_beside = ll_count_what_was_lent;
+    s64 rc = ok ? ll_counted_detach(p, (u64)va, 600 * PAGE_SIZE) : -1;
+    const u32 pauses = g_ll_pauses, gaps = g_ll_gaps;
+    const bool none = !p->as->vmas && !p->as->leaving && p->as->shared_map_pages == 0 && p->as->page_count == 0 &&
+                      p->as->vma_count == 0 && test_proc_retains(p) == 0;
+    const u64 after = burrow_total_created() - burrow_total_destroyed();
+    ll_space_free(p);
+    TEST_ASSERT(ok, "fixture: 600 mappings of a page, side by side, of one waterhole with two");
+    TEST_ASSERT(rc == 0 && pauses == 2 && gaps == 2, "the leaves go in three pieces, the mappings in three");
+    TEST_EXPECT_EQ(g_ll_counted_in[0], 2 * 88u, "the 88 left after two pieces are counted, two pages each");
+    TEST_EXPECT_EQ(g_ll_kept_for[0], 2u, "and keep the memory");
+    TEST_ASSERT(g_ll_counted_in[1] == 0 && none, "after the last nothing is counted");
+    TEST_ASSERT(after == live && test_retained_same(&was), "or left");
+}
+
 // With no struct for a mapping a call that needs one is refused, and one that does not
 // releases in the hold what it could not take along.
 void test_long_loops_no_struct(void) {
@@ -1185,6 +1317,37 @@ void test_long_loops_refused_by_a_sibling(void) {
     TEST_ASSERT(cut == -1 && after_cut == 400, "an unmap that would cut it is refused with every page there");
     TEST_ASSERT(over == -(s64)T_E_NOMEM && after_over == 400, "and so is a mapping over the middle, short of a slot");
     TEST_EXPECT_EQ(alone, va + 10 * (s64)PAGE_SIZE, "control: with room it is made");
+}
+
+// The touch of a waterhole cannot fail (docs/BROWSER-IPC-DESIGN.md section 5), and an unmap
+// that is refused after its leaves went ahead changes nothing: every page is there to be read
+// in a space that can pay for no table.
+void test_long_loops_lent_and_refused(void) {
+    struct Proc *p = ll_borrower();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u32 *word;
+    const u64 va = ll_lend(p, LL_HOLE, 700, &word);
+    g_ll_made   = 0;
+    g_ll_beside = ll_shared_across_the_end;
+    s64 cut = va ? ll_counted_detach(p, va, 900 * PAGE_SIZE) : 0;
+    const u32 pauses = g_ll_pauses, paid = p->as->page_count, budget = p->as->page_budget;
+    const bool across = va && g_ll_made == (s64)(va + 700 * PAGE_SIZE);
+    const bool out = va && !mmu_user_pte_admits(p->as, va, false, false);
+    p->as->page_budget = paid;
+    u32 there = 0;
+    for (u32 i = 0; va && i < 700; i++) there += ll_access(p, va + i * PAGE_SIZE, false);
+    p->as->page_budget = budget;
+    const bool same = p->as->page_count == paid && p->as->shared_map_pages == 700;
+    struct Vma *v = across ? vma_lookup(p, (u64)g_ll_made) : NULL;
+    if (v) v->flags &= ~VMA_FLAG_SHARED_IN;
+    s64 whole = va ? ll_counted_detach(p, va, 1200 * PAGE_SIZE) : -1;
+    const bool none = !p->as->vmas && p->as->shared_map_pages == 0 && p->as->page_count == 0;
+    ll_space_free(p);
+    TEST_ASSERT(across && pauses == 2 && out, "fixture: the leaves of 700 pages went, and then something is across the range's end");
+    TEST_EXPECT_EQ(cut, (s64)-1, "the unmap is refused");
+    TEST_EXPECT_EQ(there, 700u, "and every page can be read, with no memory to be had");
+    TEST_ASSERT(same, "none was taken");
+    TEST_ASSERT(whole == 0 && none, "control: with nothing across it, the range goes");
 }
 
 static struct AddrSpace *g_ll_child;

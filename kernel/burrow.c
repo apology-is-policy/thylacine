@@ -1847,8 +1847,8 @@ static bool leaves_return(const struct Vma *v) {
 
 // Where a piece of the work on [at, end) ends: SCHED_LOOP_STRIDE resident pages on, a
 // mapping with none, or one that `goes` does not name, counting for one, and memory
-// without a pagemap, such as an eager block, all resident. *first is the lowest mapping there, so that a
-// piece costs one walk from the head. Caller holds as->lock.
+// without a pagemap, such as an eager block, all resident. *first is the lowest mapping
+// there, so that a piece costs one walk from the head. Caller holds as->lock.
 static u64 piece_end_in(struct AddrSpace *as, u64 at, u64 end,
                         bool (*goes)(const struct Vma *), struct Vma **first) {
     struct Vma *v = *first = vma_next_overlap_in(as, at, end);
