@@ -188,7 +188,7 @@ pub fn terminal_size(timeout_ms: u32) -> ProbeResult {
 /// launch, `request_resize_probe()` after a `tty:winch`, whose answer the
 /// PollSource delivers as `Event::Resize`. A serial console raises no
 /// `tty:winch`, so there the launch question is the only one.
-#[cfg(feature = "backend")]
+#[cfg(feature = "source")]
 pub fn read_winsize() -> Option<(u16, u16)> {
     use libthyla_rs::fs::File;
     use libthyla_rs::io::Read;
@@ -230,7 +230,7 @@ pub fn parse_winsize(s: &[u8]) -> Option<(u16, u16)> {
 /// callers only — the park/restore pair must not interleave with a concurrent
 /// frame emit — and only while this program reads fd 0: the answer goes to
 /// whoever reads there next.
-#[cfg(feature = "backend")]
+#[cfg(feature = "source")]
 pub fn request_resize_probe() {
     use crate::encode::{PARK_CURSOR_FAR, REQUEST_CURSOR_POS, RESTORE_CURSOR, SAVE_CURSOR};
     use libthyla_rs::io::{stdout, Write};

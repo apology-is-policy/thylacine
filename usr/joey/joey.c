@@ -42,7 +42,7 @@
 // One console write: another process's line can land between two, and a
 // scenario reads a spawn line whole. An overlong line keeps its newline.
 static void joey_put_line(const char *const *parts, size_t count) {
-    char line[160];
+    char line[320];
     size_t len = 0;
     for (size_t i = 0; i < count; i++) {
         for (const char *p = parts[i]; *p && len < sizeof(line) - 1; p++) {
@@ -51,6 +51,39 @@ static void joey_put_line(const char *const *parts, size_t count) {
     }
     if (len == 0 || line[len - 1] != '\n') line[len++] = '\n';
     (void)t_puts(line, len);
+}
+
+// bootarg_after: where the text behind the first `needle` begins in `buf`, which gets the whole
+// line and a NUL; -1 without one. The launcher writes some thirty words, so one read is not all.
+static long bootarg_after(char *buf, long cap, const char *needle, long nlen) {
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/hw/chosen/bootargs", 19, T_OREAD);
+    if (fd < 0) return -1;  // no bootargs property -> nothing opted out
+    long n = 0, got = 0;
+    while (n < cap - 1 && (got = t_read(fd, buf + n, (size_t)(cap - 1 - n))) > 0) n += got;
+    (void)t_close(fd);
+    if (got < 0 || nlen <= 0) return -1;
+    buf[n] = 0;
+    for (long i = 0; i + nlen <= n; i++) {
+        long j = 0;
+        while (j < nlen && buf[i + j] == needle[j]) j++;
+        if (j == nlen) return i + nlen;
+    }
+    return -1;
+}
+
+static char g_bootargs[4096];   // joey's main thread's alone
+
+// The number below `limit` behind `name`, which ends in '='; -1 without the word, for anything else, and for one that
+// the buffer may have cut.
+static long bootarg_number(const char *name, long nlen, long limit) {
+    long at = bootarg_after(g_bootargs, sizeof(g_bootargs), name, nlen), v = 0, digits = 0;
+    if (at < 0 || (at > nlen && g_bootargs[at - nlen - 1] != ' ')) return -1;
+    for (; g_bootargs[at] >= '0' && g_bootargs[at] <= '9'; at++, digits++) {
+        v = v * 10 + (g_bootargs[at] - '0');
+        if (v >= limit) return -1;
+    }
+    if (digits == 0 || at == (long)sizeof(g_bootargs) - 1) return -1;
+    return g_bootargs[at] == ' ' || g_bootargs[at] == 0 || g_bootargs[at] == '\n' ? v : -1;
 }
 
 static const char *itoa_dec(long v, char *buf, size_t buf_sz) {
@@ -1764,7 +1797,8 @@ static int run_viv_bundle(const char *vargv, unsigned int vargv_len,
 
     long rd = -1, wr = -1;
     if (t_pipe(&rd, &wr) < 0) {
-        t_putstr("joey: "); t_putstr(what); t_putstr(" t_pipe FAILED\n");
+        const char *const line[] = { "joey: ", what, " t_pipe FAILED\n" };
+        joey_put_line(line, sizeof(line) / sizeof(line[0]));
         return -1;
     }
     // THREE fds, not the two the pouch smokes use. `viv` decides whether to
@@ -1801,13 +1835,14 @@ static int run_viv_bundle(const char *vargv, unsigned int vargv_len,
     };
     long pid = t_spawn_full_argv(&req);
     if (pid <= 0) {
-        t_putstr("joey: "); t_putstr(what);
-        t_putstr(" spawn /bin/viv FAILED\n");
+        const char *const line[] = { "joey: ", what, " spawn /bin/viv FAILED\n" };
+        joey_put_line(line, sizeof(line) / sizeof(line[0]));
         (void)t_close(rd); (void)t_close(wr);
         return -1;
     }
     if (t_close(wr) != 0) {
-        t_putstr("joey: "); t_putstr(what); t_putstr(" t_close(wr) FAILED\n");
+        const char *const line[] = { "joey: ", what, " t_close(wr) FAILED\n" };
+        joey_put_line(line, sizeof(line) / sizeof(line[0]));
         (void)t_close(rd);
         return -1;
     }
@@ -3947,13 +3982,9 @@ static int do_corvus_bringup(long storage_dup_fd) {
 // provisioned + unlocked" confirm the resolved identity + the DEK path.
 // Returns 0 / -1.
 // login_e2e_run -- one full seeded login cycle for (user, pass). Called for
-// michael AND -- since #30 -- cora, IN THAT ORDER: michael's leg leaves a
-// tombstoned /srv/home-michael in the shared boot registry, so cora's leg is
-// a FRESH service name posted AFTER the boot's permanent posts + tombstones
-// have accumulated -- the exact shape that silently broke when the registry
-// hit SRV_MAX_SERVICES (a fresh /srv/home-<user> found no free slot -> bind
-// EACCES -> an unprovisionable home for every user but michael, invisible to
-// a michael-only gate). A registry-capacity regression now fails the BOOT.
+// michael and then for cora: when all sessions shared one registry, a second
+// user's home once found no place in it, and a gate with michael alone did not
+// see that. Each session has a registry of its own now, with its home in it.
 static int login_e2e_run(const char *user, size_t ulen,
                          const char *pass, size_t plen) {
     long cr_rd = -1, cr_wr = -1;
@@ -5338,26 +5369,7 @@ static int gl_gate(void) {
 // devhw is `.seekable = false`, so this MUST be a sequential read -- a
 // positioned pread is rejected by the #37 ESPIPE gate.
 static int bootarg_has(const char *needle, long nlen) {
-    char buf[256];
-    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/hw/chosen/bootargs", 19, T_OREAD);
-    if (fd < 0) {
-        return 0;  // no bootargs property -> nothing opted out
-    }
-    long n = t_read(fd, buf, (long)sizeof(buf));
-    (void)t_close(fd);
-    if (n <= 0 || nlen <= 0) {
-        return 0;
-    }
-    for (long i = 0; i + nlen <= n; i++) {
-        long j = 0;
-        while (j < nlen && buf[i + j] == needle[j]) {
-            j++;
-        }
-        if (j == nlen) {
-            return 1;
-        }
-    }
-    return 0;
+    return bootarg_after(g_bootargs, sizeof(g_bootargs), needle, nlen) >= 0;
 }
 
 // Gated on /storm/Makefile: a normal (non-clade) boot skips silently.
@@ -7408,12 +7420,15 @@ struct sd_drain {
     int           no_printer; // the printer did not spawn: the settle prints instead
 };
 
-static struct sd_drain sd_drain;
-static unsigned char sd_read_stack[16384] __attribute__((aligned(16)));
-static unsigned char sd_print_stack[16384] __attribute__((aligned(16)));
-// joey's main thread's: whether the drainer runs, and the fd its exit polls.
-static int sd_drain_up;
-static long sd_drain_fd = -1;
+// One for the pool's stratumd and one for the system disk's.
+static struct sd_daemon {
+    struct sd_drain drain;
+    unsigned char read_stack[16384] __attribute__((aligned(16)));
+    unsigned char print_stack[16384] __attribute__((aligned(16)));
+    // joey's main thread's: whether the drainer runs, and the fd its exit polls.
+    int up;
+    long fd;
+} sd_pool, sd_system;
 
 static long sd_console_sink(void *ctx, const char *buf, size_t len) {
     (void)ctx;
@@ -7641,7 +7656,345 @@ static int sd_drain_settle_on(struct sd_drain *d, long fd, int parks) {
 }
 
 static void sd_drain_settle(void) {
-    if (sd_drain_up) (void)sd_drain_settle_on(&sd_drain, sd_drain_fd, SD_SETTLE_PARKS);
+    if (sd_pool.up) (void)sd_drain_settle_on(&sd_pool.drain, sd_pool.fd, SD_SETTLE_PARKS);
+    if (sd_system.up) (void)sd_drain_settle_on(&sd_system.drain, sd_system.fd, SD_SETTLE_PARKS);
+}
+
+// Reads a stratumd's output, which goes to the boot log, until it says that it serves, or has ended (0).
+static int sd_await_ready(long rd) {
+    static const char ready_token[] = "bound and ready";
+    const long rtlen = (long)sizeof(ready_token) - 1;
+    unsigned char carry[sizeof(ready_token)];   // last (rtlen-1) bytes across reads
+    long carry_len = 0;
+    int  sd_ready = 0;                           // freestanding joey: no <stdbool.h>
+    for (;;) {
+        unsigned char rd_buf[256];
+        long n = t_read(rd, rd_buf, sizeof(rd_buf));
+        if (n <= 0) break;                              // EOF == stratumd died
+        (void)t_puts((const char *)rd_buf, (size_t)n);  // surface to the boot log
+        // Search (carried tail ++ this chunk) so the token is found even
+        // when it straddles a read boundary.
+        unsigned char scan[256 + sizeof(ready_token)];
+        long sl = 0;
+        for (long k = 0; k < carry_len; k++) scan[sl++] = carry[k];
+        for (long k = 0; k < n; k++)         scan[sl++] = rd_buf[k];
+        for (long i = 0; !sd_ready && i + rtlen <= sl; i++) {
+            long j = 0;
+            while (j < rtlen && scan[i + j] == (unsigned char)ready_token[j]) j++;
+            if (j == rtlen) sd_ready = 1;
+        }
+        if (sd_ready) break;
+        carry_len = (sl < rtlen - 1) ? sl : (rtlen - 1);
+        for (long k = 0; k < carry_len; k++) carry[k] = scan[sl - carry_len + k];
+    }
+    return sd_ready;
+}
+
+// Hands the pipe's read end to the two threads that empty it from here on.
+static void sd_drain_start(struct sd_daemon *d, long rd) {
+    d->drain.fd = rd;
+    d->drain.sink = sd_console_sink;
+    d->drain.sink_ctx = (void *)0;
+    d->drain.quiet_ms = SD_GAP_QUIET_MS;
+    long sd_read_tid = t_thread_spawn(
+        sd_reader_main,
+        (void *)(d->read_stack + sizeof(d->read_stack)),
+        (void *)&d->drain, (void *)0);
+    if (sd_read_tid < 0) {
+        // No drainer owns the fd; close it so post-startup
+        // stratumd writes fail fast (EPIPE) instead of
+        // blocking on a full never-read pipe -- the degraded
+        // mode is silenced diagnostics, never the FS wedge.
+        (void)t_close(rd);
+        t_putstr("joey: stratumd stderr drainer spawn FAILED "
+                 "(#370: daemon diagnostics silenced)\n");
+    } else {
+        d->fd = rd;
+        d->up = 1;
+        // Without the printer the reader still drains, so stratumd
+        // never blocks; its output stays in the ring or is counted,
+        // and reaches the console only if the boot ends while joey
+        // still owns the console (the settle prints it then).
+        long sd_print_tid = t_thread_spawn(
+            sd_printer_main,
+            (void *)(d->print_stack + sizeof(d->print_stack)),
+            (void *)&d->drain, (void *)0);
+        if (sd_print_tid < 0) {
+            __atomic_store_n(&d->drain.no_printer, 1, __ATOMIC_RELEASE);
+            t_putstr("joey: stratumd output printer spawn FAILED "
+                     "(#370: stratumd is drained; its output shows only "
+                     "if the boot ends here)\n");
+        } else {
+            t_putstr("joey: stratumd stderr drainer up (#370)\n");
+        }
+    }
+}
+
+// === The system's own disk (docs/SYSTEM-DISK-DESIGN.md) ===
+//
+// /goroot, /manual and most of /lib come from a disk that nobody writes to, with a stratumd of its own. The
+// pool stays the root. A directory of the system's that the pool has none of is mounted there whole. One that
+// both have is a union, the pool's first, and what both have below it is one again: a union is of one level,
+// so the pool's /lib/halcyon would hide the system's.
+//
+// What is to be mounted is found out before the first mount, on the two bare trees: a walk through the
+// namespace would cross into what is mounted already.
+#define SYSDISK_BINDS 64u    // directories that the pool shares with the system; a host owner makes them by hand
+#define SYSDISK_TOP   16u    // of these for the ones at the top, which the pool's below them cannot use up
+#define SYSDISK_DEPTH 8u
+#define SYSDISK_PATH  160u
+
+static struct {
+    struct { char path[SYSDISK_PATH]; unsigned short len; unsigned char whole; } bind[SYSDISK_BINDS];
+    unsigned int n;
+    unsigned char entries[SYSDISK_DEPTH][2048];   // one level's directory each, while the levels below are read
+} g_sysdisk;
+
+static const char sysdisk_version[] = "/bin/system-disk.version";
+static const char sysdisk_srv[]     = "/srv/system-fs";
+
+static int sysdisk_no(const char *what, const char *where) {
+    const char *const line[] = { "joey: the system's disk: ", what, where, " FAILED\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return -1;
+}
+
+// What the pool has in the way of the system's stays in front of it, and the start goes on: nobody could mend the pool
+// from inside otherwise.
+static int sysdisk_left(const char *what, const char *where) {
+    const char *const line[] = { "joey: the system's disk: ", what, where, ", so the system's is not seen there\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return 0;
+}
+static int sysdisk_below(const char *what, const char *where) {
+    const char *const line[] = { "joey: the system's disk: ", what, where, ", so a directory in it hides the system's of that name\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return 0;
+}
+
+static int sysdisk_wanted(void) {
+    struct t_stat st;
+    return t_stat_path(sysdisk_version, sizeof(sysdisk_version) - 1, &st) == 0;
+}
+
+// The arguments of a stratumd for the disk in `slot`, or with -1 for the one in the highest slot that has a disk:
+// the first two, and then `tail`, which starts with the NUL behind them. Returns their length.
+#define SD_ARGV_HEAD 48u
+static unsigned long sd_argv(char *out, long slot, const char *tail, unsigned long tail_len) {
+    static const char head[] = "stratumd\0/dev/virtio-blk";
+    char digits[24];
+    unsigned long n = 0;
+    for (unsigned long i = 0; i < sizeof(head) - 1; i++) out[n++] = head[i];
+    if (slot >= 0) {
+        out[n++] = '/';
+        for (const char *d = itoa_dec(slot, digits, sizeof(digits)); *d; d++) out[n++] = *d;
+    }
+    for (unsigned long i = 0; i < tail_len; i++) out[n++] = tail[i];
+    return n;
+}
+
+// The slot of the pool's disk, or -1 for a search from the highest one down. Where the system has a disk too, the
+// search could end there, when the pool is missing, and take it from its own server: so there it is -2 without the word.
+static long pool_slot(void) {
+    static const char word[] = "thylacine.pool-disk=";
+    long slot = bootarg_number(word, sizeof(word) - 1, 1024);
+    if (slot >= 0 || !sysdisk_wanted()) return slot;
+    (void)sysdisk_no("beside it the pool needs a slot, and the command line does not say one: ", word);
+    return -2;
+}
+
+// Starts its stratumd. 1 with the read end of its output, 0 for an image whose files are all in the pool, -1 when
+// the image wants the disk and cannot have it.
+static int sysdisk_start(long *rd) {
+    if (!sysdisk_wanted()) return 0;
+    static const char word[] = "thylacine.system-disk=";
+    long slot = bootarg_number(word, sizeof(word) - 1, 1024);
+    if (slot < 0) return sysdisk_no("this image has one, and the command line does not say its slot: ", word);
+
+    static const char name[] = "stratumd";
+    static const char tail[] = "\0--listen\0/srv/system-fs\0--keyfile\0/bin/system-disk.key\0--read-only\0--fs-workers\0" "4\0";
+    char argv[SD_ARGV_HEAD + sizeof(tail)];
+    unsigned long n = sd_argv(argv, slot, tail, sizeof(tail) - 1);
+
+    long wr = -1;
+    if (t_pipe(rd, &wr) < 0) return sysdisk_no("no pipe for its server", "");
+    unsigned int fds[3] = { (unsigned int)wr, (unsigned int)wr, (unsigned int)wr };
+    struct joey_service_record rec = { .a = {
+        .name_va       = (unsigned long)name,
+        .argv_data_va  = (unsigned long)argv,
+        .fd_list_va    = (unsigned long)fds,
+        .name_len      = sizeof(name) - 1,
+        .argv_data_len = (unsigned int)n,
+        .argc          = 9,
+        .fd_count      = 3,
+        .perm_flags    = (unsigned int)T_SPAWN_PERM_MAY_POST_SERVICE,
+        .ext_flags     = T_SPAWN_EXT_ACCOUNT,
+        .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ,
+    }, .acct = { .account_h = (unsigned int)g_services_account, .incarnation = g_services_incarnation } };
+    long pid = g_services_account < 0 ? -1 : t_spawn_full_argv(&rec.a);
+    (void)t_close(wr);
+    if (pid <= 0) { (void)t_close(*rd); return sysdisk_no("its server does not start", ""); }
+    joey_daemon_record(pid, "stratumd-system");
+    return 1;
+}
+
+// Its root, once its server says that it serves.
+static long sysdisk_attach(long rd) {
+    if (!sd_await_ready(rd)) { (void)t_close(rd); return sysdisk_no("its server ended before it served", ""); }
+    sd_drain_start(&sd_system, rd);
+    long srv = t_open(T_WALK_OPEN_FROM_ROOT, sysdisk_srv, sizeof(sysdisk_srv) - 1, T_ORDWR);
+    if (srv < 0) return sysdisk_no("nothing answers at ", sysdisk_srv);
+    // LOOSE: nothing can change on a disk that takes no writes, so what was read once stays right.
+    long root = t_attach_9p_srv(srv, "", 0, 0, T_ATTACH_9P_LOOSE);
+    (void)t_close(srv);
+    return root < 0 ? sysdisk_no("no root at ", sysdisk_srv) : root;
+}
+
+// Reads a small file whole: its length, or -1, also when it does not fit.
+static long sysdisk_text(long at, const char *path, unsigned long len, char *buf, long cap) {
+    long fd = t_open(at, path, len, T_OREAD), n = 0, got = 0;
+    if (fd < 0) return -1;
+    while (n < cap && (got = t_read(fd, buf + n, (size_t)(cap - n))) > 0) n += got;
+    (void)t_close(fd);
+    return got < 0 || n == cap ? -1 : n;
+}
+
+// Whether it is the disk that this kernel's files were made with. Both texts have the bake's own number in them.
+static int sysdisk_is_ours(long root) {
+    char ours[256], its[256];
+    long n = sysdisk_text(T_WALK_OPEN_FROM_ROOT, sysdisk_version, sizeof(sysdisk_version) - 1, ours, sizeof(ours));
+    long m = sysdisk_text(root, "thylacine-version", 17, its, sizeof(its));
+    if (n <= 0 || m <= 0) return sysdisk_no("it does not say what it is", "");
+    int same = n == m;
+    for (long i = 0; same && i < n; i++) same = ours[i] == its[i];
+    return same ? 0 : sysdisk_no("it is of another build than this kernel's files", "");
+}
+
+// A directory below `at`, to walk on from: -1 for none of that name (or for something else than a directory, a link
+// too), -2 when that cannot be told, -3 when `at` lets nobody like joey look for a name in it.
+static long sysdisk_dir(long at, const char *name, unsigned long len) {
+    struct t_stat st;
+    long fd = t_open(at, name, len, T_OPATH | T_ONOFOLLOW);
+    if (fd == -2) return -1;   // -T_E_NOENT; a link is not followed, and has a handle like a file
+    if (fd < 0) return fd == -13 /* -T_E_ACCES */ ? -3 : -2;
+    int known = t_fstat(fd, &st) == 0;
+    if (known && (st.qid_type & 0x80u)) return fd;
+    (void)t_close(fd);
+    return known ? -1 : -2;
+}
+
+// 1 when there is no room for it. `depth` is 1 for a directory at the top.
+static int sysdisk_note(const char *path, unsigned long len, int whole, unsigned int depth) {
+    if (g_sysdisk.n >= (depth == 1 ? SYSDISK_BINDS : SYSDISK_BINDS - SYSDISK_TOP)) return 1;
+    unsigned int i = g_sysdisk.n++;
+    for (unsigned long k = 0; k <= len; k++) g_sysdisk.bind[i].path[k] = path[k];
+    g_sysdisk.bind[i].len = (unsigned short)len;
+    g_sysdisk.bind[i].whole = (unsigned char)whole;
+    return 0;
+}
+
+static const char sysdisk_many[] = "the pool shares too many directories, at ";
+
+// The two behind each other, where nobody can say what the pool's has below it.
+static int sysdisk_blind(const char *what, const char *path, unsigned long len, unsigned int depth) {
+    return sysdisk_note(path, len, 0, depth) == 0 ? sysdisk_below(what, path) : sysdisk_left(sysdisk_many, path);
+}
+
+static int sysdisk_plan(long sys, long pool, char *path, unsigned long len, unsigned int depth);
+
+// One name of the pool's below a directory that both have, or of the system's at the top (depth 0). What the system has
+// no directory for is the pool's own business, whatever it is. 1 when the names after it would say no more.
+static int sysdisk_name(long sys, long pool, char *path, unsigned long len, unsigned int depth,
+                        const char *name, unsigned long el) {
+    long s = sysdisk_dir(sys, name, el), p = -1;
+    if (s == -1) return 0;
+    if (s < 0) return sysdisk_no("a directory of its own cannot be read, in ", path);
+    int rc = 0;
+    if (len + 2 + el > SYSDISK_PATH) { rc = sysdisk_left("a path of the pool's is too long, in ", path); goto out; }
+    unsigned long to = len;
+    path[to++] = '/';
+    for (unsigned long k = 0; k < el; k++) path[to++] = name[k];
+    path[to] = 0;
+    p = sysdisk_dir(pool, name, el);
+    if (p >= 0) rc = sysdisk_plan(s, p, path, to, depth + 1);
+    else if (p == -3 && depth != 0) {   // whoever it keeps out finds the system's there, and nobody else does
+        path[len] = 0;
+        (void)sysdisk_below("the pool's own cannot be looked into: ", path);
+        rc = 1;
+    } else if (p < -1) rc = sysdisk_left("the pool's own cannot be read: ", path);
+    else if (depth != 0) rc = sysdisk_left("the pool has something else at ", path);
+    else {   // the pool has none: a place for it, unless something else has the name
+        long made = t_walk_create(pool, name, el, T_OREAD, T_WALK_CREATE_DMDIR | 0755u);
+        if (made >= 0) {
+            (void)t_close(made);
+            if (sysdisk_note(path, to, 1, 1) != 0) rc = sysdisk_no("it has too many directories at its top, at ", path);
+        } else if (made == -17 /* -T_E_EXIST */) rc = sysdisk_left("the pool has something else at ", path);
+        else rc = sysdisk_left("the pool takes no directory ", path);
+    }
+    path[len] = 0;
+out:
+    if (p >= 0) (void)t_close(p);
+    (void)t_close(s);
+    return rc;
+}
+
+// The directory `path` that both trees have, then each below it that both have, parents first. An empty one of the
+// pool's says nothing, and the system's is mounted whole there: joey makes such places itself. The top is no mount, and
+// goes by the system's entries, since the pool may have none of them; below, the pool's are looked at, which are few.
+// One of the pool's that does not say what is in it still goes in front of the system's, whose files are found by name
+// all the same; a list of the two is the first one's to refuse. -1 is a disk of the system's that cannot be read.
+static int sysdisk_plan(long sys, long pool, char *path, unsigned long len, unsigned int depth) {
+    static const char unlisted[] = "the pool's own cannot be listed: ";
+    if (depth == SYSDISK_DEPTH) return sysdisk_blind("the pool shares directories too deep down, at ", path, len, depth);
+    unsigned char *db = g_sysdisk.entries[depth];
+    long list = t_open(depth ? pool : sys, ".", 1, T_OREAD), dn = 0;
+    if (list < 0) return depth ? sysdisk_blind(unlisted, path, len, depth) : sysdisk_no("its top cannot be read", "");
+    int rc = 0, any = depth == 0;
+    while (rc == 0 && (dn = t_readdir(list, db, sizeof(g_sysdisk.entries[depth]))) > 0) {
+        for (long off = 0, el; rc == 0 && off + 24 <= dn; off += 24 + el) {
+            el = (long)db[off + 22] | ((long)db[off + 23] << 8);
+            const char *name = (const char *)db + off + 24;
+            if (off + 24 + el > dn) break;
+            if ((el == 1 && name[0] == '.') || (el == 2 && name[0] == '.' && name[1] == '.')) continue;
+            if (!any) {
+                any = 1;
+                if (sysdisk_note(path, len, 0, depth) != 0) { (void)t_close(list); return sysdisk_left(sysdisk_many, path); }
+            }
+            rc = sysdisk_name(sys, pool, path, len, depth, name, (unsigned long)el);
+        }
+    }
+    (void)t_close(list);
+    if (rc != 0) return rc < 0 ? rc : 0;
+    if (dn < 0 && depth == 0) return sysdisk_no("its top cannot be read", "");
+    if (dn < 0) return any ? sysdisk_below(unlisted, path) : sysdisk_blind(unlisted, path, len, depth);
+    if (any) return 0;
+    return sysdisk_note(path, len, 1, depth) == 0 ? 0 : sysdisk_left(sysdisk_many, path);
+}
+
+// Before the pivot, on the two bare trees.
+static int sysdisk_look(long sys, long pool) {
+    static char path[SYSDISK_PATH];
+    path[0] = 0;
+    return sysdisk_is_ours(sys) != 0 ? -1 : sysdisk_plan(sys, pool, path, 0, 0);
+}
+
+// After it. The initrd's lib/ goes in front of what is at /lib then, so this comes before that.
+static int sysdisk_bind(long sys) {
+    unsigned int whole = 0;
+    for (unsigned int i = 0; i < g_sysdisk.n; i++) {
+        const char *path = g_sysdisk.bind[i].path;
+        long src = t_open(sys, path + 1, g_sysdisk.bind[i].len - 1u, T_OPATH);
+        long rc = src < 0 ? src : t_mount(path, g_sysdisk.bind[i].len, src, g_sysdisk.bind[i].whole ? T_MREPL : T_MAFTER);
+        if (src >= 0) (void)t_close(src);
+        if (rc != 0) return sysdisk_no("no mount at ", path);
+        whole += g_sysdisk.bind[i].whole;
+    }
+    char a[24], b[24];
+    const char *const line[] = { "joey: the system's disk is in the tree: ", itoa_dec((long)whole, a, sizeof(a)),
+                                 " directories whole, ", itoa_dec((long)(g_sysdisk.n - whole), b, sizeof(b)),
+                                 " behind the pool's own OK\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return 0;
 }
 
 #if THYLA_BOOT_PROBES
@@ -9786,11 +10139,10 @@ static int joey_main(void) {
     //
     // The real end-to-end integration: spawn stratumd with argv pointing at
     // the pre-generated pool fixture, CAP_HW_CREATE granted from joey, and
-    // SPAWN_PERM_MAY_POST_SERVICE for bind() onto /srv/stratum-fs. stratumd
-    // claims the virtio-mmio bank via bdev_thylacine.c (Stratum-side arm on
-    // the thylacine-pouch-arm branch), finds the second virtio-blk-device
-    // (the pool backing; QEMU virt slot 31 — HIGH-to-LOW scan picks the
-    // pool first), reads pool.img's superblock via the bdev I/O ops,
+    // SPAWN_PERM_MAY_POST_SERVICE for bind() onto /srv/stratum-fs. stratumd's
+    // driver (Stratum's bdev_thylacine.c) claims the page of the virtio-mmio
+    // bank that the pool's slot is in: the slot that the command line names,
+    // or the highest with a disk. It reads pool.img's superblock,
     // mounts the FS, accepts the system.key wrap-keyfile from the initrd
     // file /bin/system.key (FHS-shaped /etc/stratum/ is a v1.x lift), and
     // binds /srv/stratum-fs.
@@ -9816,12 +10168,8 @@ static int joey_main(void) {
     // parent-exit child cleanup. 16c retires the stub demo and pivots
     // joey to use stratumd's real FS.
     {
-        // argv = { "stratumd", "/dev/virtio-blk", "--listen",
-        //          "/srv/stratum-fs", "--keyfile", "/bin/system.key" }.
-        // The flat buffer concatenates with explicit NUL terminators;
-        // the trailing C-implicit NUL is excluded via the sizeof - 1.
-        // bdev_thylacine.c ignores the path argument (slot determined by
-        // virtio-mmio scan), so "/dev/virtio-blk" is purely informational.
+        // argv = { "stratumd", "/dev/virtio-blk/<slot>", "--listen",
+        //          "/srv/stratum-fs", "--keyfile", "/bin/system.key", ... }.
         // A-5b (#827): beyond the FS listen, the coordinator also (a) serves
         // the /ctl control surface (--ctl-listen /srv/stratum-ctl) that login
         // drives for the per-user DEK lifecycle (provision/install/evict-dek);
@@ -9845,10 +10193,8 @@ static int joey_main(void) {
         // its own serial serve path -- the pool applies to FS
         // connections only.
         static const char sd_name[] = "stratumd";
-        static const char sd_argv_data[] =
-            "stratumd\0"
-            "/dev/virtio-blk\0"
-            "--listen\0"
+        static const char sd_tail[] =
+            "\0--listen\0"
             "/srv/stratum-fs\0"
             "--keyfile\0"
             "/bin/system.key\0"
@@ -9860,17 +10206,16 @@ static int joey_main(void) {
             "4294967294\0"
             "--fs-workers\0"
             "4\0";
-        // 14 strings: "stratumd"(9) + "/dev/virtio-blk"(16) + "--listen"(9) +
-        // "/srv/stratum-fs"(16) + "--keyfile"(10) + "/bin/system.key"(16) +
-        // "--ctl-listen"(13) + "/srv/stratum-ctl"(17) + "--corvus-socket"(16) +
-        // "/srv/corvus/ctl"(16) + "--system-uid"(13) + "4294967294"(11) +
-        // "--fs-workers"(13) + "4"(2) = 177.
+        long sd_slot = pool_slot();
+        if (sd_slot == -2) return 1;
+        char sd_argv_data[SD_ARGV_HEAD + sizeof(sd_tail)];
+        unsigned long sd_argv_len = sd_argv(sd_argv_data, sd_slot, sd_tail, sizeof(sd_tail) - 1);
         struct joey_service_record sd_rec = { .a = {
             .name_va       = (unsigned long)sd_name,
             .argv_data_va  = (unsigned long)sd_argv_data,
             .fd_list_va    = 0,
             .name_len      = sizeof(sd_name) - 1,
-            .argv_data_len = sizeof(sd_argv_data) - 1,
+            .argv_data_len = (unsigned int)sd_argv_len,
             .argc          = 14,
             .fd_count      = 0,
             .perm_flags    = (unsigned int)T_SPAWN_PERM_MAY_POST_SERVICE,
@@ -9925,6 +10270,11 @@ static int joey_main(void) {
             return 1;
         }
 
+        // The system's own disk has a stratumd too. Both open their disks at the same time.
+        long sys_rd = -1;
+        int sys_want = sysdisk_start(&sys_rd);
+        if (sys_want < 0) return 1;
+
         // Retry t_srv_connect with a bounded busy-wait between attempts,
         // so stratumd has time to libsodium-init + bdev_thylacine MMIO
         // claim + pool mount + pthread spawn + listen + bind.
@@ -9970,31 +10320,7 @@ static int joey_main(void) {
         // pipe, so stratumd never stalls on a full buffer. The harness 180 s
         // boot timeout is the only outer backstop, for a stratumd that hangs
         // ALIVE without ever signaling (a stratumd bug, not a host-speed race).
-        static const char ready_token[] = "bound and ready";
-        const long rtlen = (long)sizeof(ready_token) - 1;
-        unsigned char carry[sizeof(ready_token)];   // last (rtlen-1) bytes across reads
-        long carry_len = 0;
-        int  sd_ready = 0;                           // freestanding joey: no <stdbool.h>
-        for (;;) {
-            unsigned char rd_buf[256];
-            long n = t_read(sd_rd, rd_buf, sizeof(rd_buf));
-            if (n <= 0) break;                              // EOF == stratumd died
-            (void)t_puts((const char *)rd_buf, (size_t)n);  // surface to the boot log
-            // Search (carried tail ++ this chunk) so the token is found even
-            // when it straddles a read boundary.
-            unsigned char scan[256 + sizeof(ready_token)];
-            long sl = 0;
-            for (long k = 0; k < carry_len; k++) scan[sl++] = carry[k];
-            for (long k = 0; k < n; k++)         scan[sl++] = rd_buf[k];
-            for (long i = 0; !sd_ready && i + rtlen <= sl; i++) {
-                long j = 0;
-                while (j < rtlen && scan[i + j] == (unsigned char)ready_token[j]) j++;
-                if (j == rtlen) sd_ready = 1;
-            }
-            if (sd_ready) break;
-            carry_len = (sl < rtlen - 1) ? sl : (rtlen - 1);
-            for (long k = 0; k < carry_len; k++) carry[k] = scan[sl - carry_len + k];
-        }
+        int sd_ready = sd_await_ready(sd_rd);
         if (sd_ready) {
             sd_srv_fd = t_open(T_WALK_OPEN_FROM_ROOT, srv_path,
                                sizeof(srv_path) - 1, T_ORDWR);
@@ -10008,42 +10334,7 @@ static int joey_main(void) {
                 // sd_drain_settle). The reader is the half that keeps stratumd
                 // from ever blocking on its output, so it goes first. Spawn
                 // failure is non-fatal.
-                sd_drain.fd = sd_rd;
-                sd_drain.sink = sd_console_sink;
-                sd_drain.sink_ctx = (void *)0;
-                sd_drain.quiet_ms = SD_GAP_QUIET_MS;
-                long sd_read_tid = t_thread_spawn(
-                    sd_reader_main,
-                    (void *)(sd_read_stack + sizeof(sd_read_stack)),
-                    (void *)&sd_drain, (void *)0);
-                if (sd_read_tid < 0) {
-                    // No drainer owns the fd; close it so post-startup
-                    // stratumd writes fail fast (EPIPE) instead of
-                    // blocking on a full never-read pipe -- the degraded
-                    // mode is silenced diagnostics, never the FS wedge.
-                    (void)t_close(sd_rd);
-                    t_putstr("joey: stratumd stderr drainer spawn FAILED "
-                             "(#370: daemon diagnostics silenced)\n");
-                } else {
-                    sd_drain_fd = sd_rd;
-                    sd_drain_up = 1;
-                    // Without the printer the reader still drains, so stratumd
-                    // never blocks; its output stays in the ring or is counted,
-                    // and reaches the console only if the boot ends while joey
-                    // still owns the console (the settle prints it then).
-                    long sd_print_tid = t_thread_spawn(
-                        sd_printer_main,
-                        (void *)(sd_print_stack + sizeof(sd_print_stack)),
-                        (void *)&sd_drain, (void *)0);
-                    if (sd_print_tid < 0) {
-                        __atomic_store_n(&sd_drain.no_printer, 1, __ATOMIC_RELEASE);
-                        t_putstr("joey: stratumd output printer spawn FAILED "
-                                 "(#370: stratumd is drained; its output shows only "
-                                 "if the boot ends here)\n");
-                    } else {
-                        t_putstr("joey: stratumd stderr drainer up (#370)\n");
-                    }
-                }
+                sd_drain_start(&sd_pool, sd_rd);
             }
         }
 
@@ -10113,6 +10404,8 @@ static int joey_main(void) {
             t_putstr("joey: stratumd-boot t_attach_9p_srv OK; attach_fd=");
             t_putstr(itoa_dec(sd_attach_fd, buf, sizeof(buf)));
             t_putstr("\n");
+            long sys_root = sys_want ? sysdisk_attach(sys_rd) : -1;
+            if (sys_want && (sys_root < 0 || sysdisk_look(sys_root, sd_attach_fd) != 0)) return 1;
             // The kernel 9P client now owns the SrvConn; userspace can
             // release its client handle. (The adapter takes its own
             // srvconn_ref; SrvConn lives until both refs drop.)
@@ -10305,6 +10598,11 @@ static int joey_main(void) {
                 }
             }
             (void)t_close(bin_src_h);
+
+            if (sys_want) {
+                if (sysdisk_bind(sys_root) != 0) return 1;
+                (void)t_close(sys_root);
+            }
 
             // B-1d (ARCH 6.5 "Dynamic loading"): /lib becomes a Plan 9 union,
             // the initrd's lib/ (libc.so, which every dynamic program names as

@@ -122,18 +122,14 @@ fi
 # slot via virtio_mmio_find_by_device_id and reports SKIP rather than
 # spawning a probe that would block forever on t_irq_wait).
 #
-# Slot assignment on QEMU virt: virtio-mmio devices are added to slots
-# in REVERSE order of their flag position (hw/arm/virt.c reads the
-# device list back-to-front). We list virtio-blk-device FIRST so it
-# lands in slot 31 (PA 0x0a003e00, INTID 79). virtio-rng-device follows
-# and gets slot 30 (PA 0x0a003c00, INTID 78). The probe scans all 32
-# slots, so the order is informational rather than load-bearing.
+# It has slot 0 by name. The programs of the tests take the lowest slot
+# with a disk, stratumd the highest, and the system's disk is between.
 DISK_IMG="${THYLACINE_DISK_IMG:-$REPO_ROOT/build/disk.img}"
 disk_flags=()
 if [[ -f "$DISK_IMG" ]]; then
     disk_flags=(
         -drive "if=none,id=disk0,format=raw,file=$DISK_IMG,cache=writeback"
-        -device virtio-blk-device,drive=disk0
+        -device virtio-blk-device,drive=disk0,bus=virtio-mmio-bus.0
     )
 fi
 
@@ -142,19 +138,13 @@ fi
 # pre-generates build/fixtures/pool.img (64 MiB, populated by host
 # stratum-mkfs with the bootstrap pool + a single root inode in dataset
 # id=1). stratumd is spawned by joey holding CAP_HW_CREATE, claims the
-# virtio-mmio bank via bdev_thylacine.c (on Stratum's main), finds this slot, mounts the pool, binds /srv/stratum-fs.
+# page of its disk's slot via bdev_thylacine.c (on Stratum's main), mounts the pool, binds /srv/stratum-fs.
 #
-# Slot assignment: QEMU virt-machine assigns virtio-mmio slots in
-# REVERSE creation order. pool_flags is listed FIRST so pool.img gets
-# slot 31 (the "primary" virtio-blk slot); disk_flags follows so the
-# test-disk lands at slot 30.
-#
-# bdev_thylacine.c scans HIGH-to-LOW so stratumd picks slot 31 (pool).
-# The legacy virtio-blk-probe / virtio-blk-rw test binaries scan
-# LOW-to-HIGH so they pick slot 30 (disk.img with the "THYLACINE-DISK-1"
-# signature they expect). Two virtio-blk-devices, two scan directions,
-# no collision.
+# Slot assignment: QEMU's virt machine gives a virtio-mmio device without
+# a bus the highest slot that is free. pool_flags is listed FIRST, so
+# pool.img gets slot 31, and stratumd takes the highest slot with a disk.
 POOL_IMG="${THYLACINE_POOL_IMG:-$REPO_ROOT/build/fixtures/pool.img}"
+POOL_SLOT=31
 pool_flags=()
 if [[ -f "$POOL_IMG" ]]; then
     pool_drive="if=none,id=pool0,format=raw,file=$POOL_IMG,cache=writeback"
@@ -171,7 +161,7 @@ if [[ -f "$POOL_IMG" ]]; then
     fi
     pool_flags=(
         -drive "$pool_drive"
-        -device virtio-blk-device,drive=pool0
+        -device "virtio-blk-device,drive=pool0,bus=virtio-mmio-bus.$POOL_SLOT"
     )
     # #101: say WHICH pool is being booted. run-vm does not produce the image,
     # so it cannot have the silent-re-bake defect -- but it is the last place
@@ -182,6 +172,19 @@ if [[ -f "$POOL_IMG" ]]; then
     echo "==> run-vm: pool $POOL_IMG ($(wc -c < "$POOL_IMG" | tr -d ' ') bytes)" >&2
 else
     echo "==> run-vm: no pool image at $POOL_IMG -- booting without /srv/stratum-fs" >&2
+fi
+
+# The system's own disk (docs/SYSTEM-DISK-DESIGN.md): read-only, so that one file serves every machine
+# that runs of it. A second stratumd serves it, and a daemon holds the page that its slot is in, eight
+# slots, so it is not in the pool's. joey finds the slot in the word on the command line.
+SYSTEM_IMG="${THYLACINE_SYSTEM_IMG:-$REPO_ROOT/build/fixtures/system.img}"
+SYSTEM_SLOT=8
+system_flags=()
+if [[ -f "$SYSTEM_IMG" ]]; then
+    system_flags=(
+        -drive "if=none,id=system0,format=raw,file=$SYSTEM_IMG,readonly=on"
+        -device "virtio-blk-device,drive=system0,bus=virtio-mmio-bus.$SYSTEM_SLOT"
+    )
 fi
 
 # P4-Ja: virtio-net-device backing. QEMU's user-mode network (slirp)
@@ -195,11 +198,10 @@ fi
 # A network filter (-object filter-dump) is NOT installed by default;
 # add via THYLACINE_NET_DUMP=path to capture frames for debugging.
 #
-# Slot assignment: this -device sits AFTER disk_flags in the exec
-# invocation (QEMU virt assigns virtio-mmio slots in reverse creation
-# order, so virtio-blk-device stays at slot 31; virtio-net lands at
-# slot 30; virtio-rng-device drops to slot 29). The probe scans all
-# 32 slots, so order is informational.
+# Slot assignment: the disks have slots by name, and QEMU virt gives each
+# other virtio-mmio device the highest free one in the order of the command
+# line: virtio-net 30, and those after it the next. The probe scans all 32
+# slots, so the order is informational.
 # NP-3 (M6): an OPTIONAL slirp guestfwd on net1 (netd's NIC -- the warden binds
 # `virtio-pci:1` -> netd, which opens VirtioNetPci on net1). When THYLACINE_GUESTFWD
 # is set, the guest's magic `10.0.2.100:7820` forwards to a HOST server on
@@ -299,11 +301,9 @@ fi
 # substrate.
 #
 # Slot assignment: this -device sits AFTER net_flags in the exec
-# invocation. With QEMU's reverse-creation slot allocation, disk stays
-# at slot 31, net at slot 30, keyboard lands at slot 29, gpu drops to
-# slot 28, virtio-rng drops to slot 27. The probe scans all 32 slots
-# so order is informational. THYLACINE_NO_INPUT=1 disables for
-# environments where the device isn't desired.
+# invocation, so it has the slot below virtio-net's. The probe scans all
+# 32 slots, so the order is informational. THYLACINE_NO_INPUT=1 disables
+# for environments where the device isn't desired.
 # G-3 adds virtio-keyboard-pci id=kbd-pci0: the RESIDENT compositor's input
 # device. The G-1 co-page rule applies to input verbatim -- the MMIO keyboard
 # slot shares the one page-exclusive 4-KiB slot page whose lifetime belongs
@@ -1023,7 +1023,7 @@ if [[ "${THYLACINE_NO_RNG:-0}" != "1" ]]; then
     rng_flags=(-device virtio-rng-device,id=rng0 -device virtio-rng-pci,id=rng_pci0)
 fi
 _prev=
-for _arg in ${pool_flags[@]+"${pool_flags[@]}"} ${disk_flags[@]+"${disk_flags[@]}"} \
+for _arg in ${pool_flags[@]+"${pool_flags[@]}"} ${system_flags[@]+"${system_flags[@]}"} ${disk_flags[@]+"${disk_flags[@]}"} \
             ${net_flags[@]+"${net_flags[@]}"} ${input_flags[@]+"${input_flags[@]}"} \
             ${gpu_flags[@]+"${gpu_flags[@]}"} ${rng_flags[@]+"${rng_flags[@]}"} ${audio_flags[@]+"${audio_flags[@]}"} \
             ${mouse_flags[@]+"${mouse_flags[@]}"} ${display_flags[@]+"${display_flags[@]}"} \
@@ -1051,6 +1051,8 @@ done
 if [[ "$cpus" =~ ^[0-9]+$ ]] && (( cpus >= 2 )); then
     append_tokens+=("thylacine.smp")
 fi
+(( ${#pool_flags[@]} == 0 )) || append_tokens+=("thylacine.pool-disk=$POOL_SLOT")
+(( ${#system_flags[@]} == 0 )) || append_tokens+=("thylacine.system-disk=$SYSTEM_SLOT")
 # An MSI controller, when the launcher can know the machine has one: GICv2
 # always carries a v2m frame, and GICv3 under TCG an ITS unless its=off. Under
 # hvf with its=auto a GICv3 machine has one either way: QEMU's own GICv3 brings
@@ -1068,10 +1070,6 @@ fi
 
 # Canonical QEMU flags per TOOLING.md §3.
 #
-# disk_flags (P4-Ic5b2) comes BEFORE virtio-rng-device because QEMU
-# assigns virtio-mmio slots in reverse-creation order, so the first
-# -device lands at slot 31. virtio-blk-probe scans 0..31 either way;
-# the ordering keeps slot 31 conventionally the "primary device."
 # The guest MMIO drivers require VirtIO 1.0 (transport version 2).
 # QEMU builds can default to legacy transport; pin the device contract on
 # every host instead of relying on a distributor-specific default.
@@ -1102,6 +1100,7 @@ exec "$QEMU" \
     ${append_flags[@]+"${append_flags[@]}"} \
     ${ramfs_flags[@]+"${ramfs_flags[@]}"} \
     ${pool_flags[@]+"${pool_flags[@]}"} \
+    ${system_flags[@]+"${system_flags[@]}"} \
     ${disk_flags[@]+"${disk_flags[@]}"} \
     ${net_flags[@]+"${net_flags[@]}"} \
     ${input_flags[@]+"${input_flags[@]}"} \

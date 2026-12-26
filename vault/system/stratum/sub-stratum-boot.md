@@ -9,6 +9,8 @@ code:
   - tools/host-tests/joey-owner.c
   - tools/test-joey-sessions.py
   - tools/host-tests/joey-sessions.c
+  - tools/test-joey-sysdisk.py
+  - tools/host-tests/joey-sysdisk.c
   - tools/test-joey-warden.py
   - tools/host-tests/joey-warden.c
 audit: hard
@@ -345,6 +347,29 @@ FS wedge. If only the printer fails, the reader still drains: stratumd never
 blocks, and its output stays in the ring or is counted. It reaches the
 console only if the boot ends while joey still owns the console: the settle
 (below) prints it then.
+
+**The system's files come from a second stratumd, when the initrd says that there is one.**
+`/bin/system-disk.version` is that word (`sysdisk_wanted`; `docs/SYSTEM-DISK-DESIGN.md`). joey takes the
+slots of both disks from the command line, `thylacine.pool-disk` and `thylacine.system-disk`, starts
+`stratumd /dev/virtio-blk/<slot> --listen /srv/system-fs --keyfile /bin/system-disk.key --read-only` beside
+the pool's, and each has a drainer of its own (`struct sd_daemon`). Without the pool's word it starts
+neither: the driver's search for a pool could end at the system's disk and take it from its server.
+
+What goes where is found out on the two bare trees, before the pivot and before the first mount: a walk
+through the namespace would cross into what is mounted by then. `sysdisk_plan` starts from the system's top
+directories. One that the pool has none of gets a place there, and it, like one that is empty in the
+pool, is mounted whole. One with something in it is a union, the pool's first, and what both have below is
+looked at in the same way, because a union has one level: the pool's `/lib/halcyon` would hide all of the
+system's. So the work is bounded by the directories that the host owner made: 47 below the top, 8 deep, with
+paths of 160 bytes. What is over the 47 or the 160, cannot be opened, or is no directory where the system has one stays in
+front of the system's, which is not seen there (`sysdisk_left`). A directory 8 deep, one that does not say what is in it and
+one that joey may look for no name in are a union all the same, and a directory in them hides the system's of that name
+(`sysdisk_below`). Each has one line, and the start goes on, since nobody could mend it from inside. `tools/test-joey-sysdisk.py` runs the plan over two trees in memory. After
+the pivot `sysdisk_bind` mounts them, parents first, and the initrd's `lib/` goes in front of `/lib` then.
+
+The mount is LOOSE, which is right for a disk that takes no writes. Its first check is the text of
+`/thylacine-version` on it against the initrd's: both have a number that was drawn for the bake. A step that
+fails for the system's own disk ends the start with one line, `joey: the system's disk: <what> FAILED`.
 
 **A boot selftest proves the split without stratumd or an episode**
 (`sd_drain_selftest`, BOOT_PROBES, boot-fatal). A sink that parks until
@@ -711,7 +736,8 @@ against the re-grafted `/bin`, contained at the new root with per-component
 X-search.
 
 The capability grant is where the hardware-authority chain starts: joey
-holds `CAP_HW_CREATE` and confers it on exactly one child. `CAP_CSPRNG_READ`
+holds `CAP_HW_CREATE` and confers it on its two file servers and the warden. A file server can claim the
+one page that its disk's slot is in. `CAP_CSPRNG_READ`
 is needed because libsodium's `sodium_init` reaches `getrandom` before the
 mount can proceed.
 
@@ -839,6 +865,10 @@ event-driven; no timing constant appears in this path.
   joey must hand the warden every bit it may pass down ([[sub-warden]]).
 - The keyfile is read from a literal `/bin/system.key`, in the initrd's `bin/`;
   the FHS-shaped `/etc/stratum/` placement is a deferred lift.
+- The system's disk is under a key that every copy of a version has. It is there because Stratum has no
+  pool without one, and it keeps nothing secret.
+- An empty directory of the pool's at a place where the system has files hides nothing: the system's is
+  mounted there whole. A host owner who wants a directory of the system's gone cannot say so this way.
 - `--fs-workers 4` is a flat constant, not probed: in-VM musl `sysconf` has
   no substrate and reports 1, so the deployment states its worker count
   explicitly.

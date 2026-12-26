@@ -57,7 +57,7 @@ claim. [[seam-srv-registry-lifecycle]] remains open until runtime verification.
 
 ## October 1 capacity recheck
 
-The stable Main/Aux reconciliation still defines `SRV_MAX_SERVICES` as 16.
+`SRV_MAX_SERVICES` was 16 then, and is 24 since 2026-12-26 (Constants, below).
 Trusted-service tombstones retain names and slots; the restricted recycling of
 capability-posted tombstones does not reclaim boot/home services. The September
 15/16 one-user observation remains historical, not a fresh occupancy measurement.
@@ -449,7 +449,7 @@ session deep inside a path's resolution can be the registry's last reference
 ## Data structures
 
 `struct SrvRegistry` — magic @0 (`SRV_REGISTRY_MAGIC`), atomic ref,
-irqsave lock, 16 entries. `struct SrvService` — magic @0
+irqsave lock, 24 entries. `struct SrvService` — magic @0
 (`SRV_SERVICE_MAGIC`, permanent), state, name (not NUL-terminated;
 `name_len` authoritative), poster stripes/pid/principal by value (the
 principal taken at the post, cleared with the rest at a tombstone), `mode`
@@ -468,9 +468,13 @@ four magics (`SRVSVC`/`SRVCONN`/`SRVNODE`/`SRVREGI`) are pairwise
 distinct — the whole aux/obj discrimination scheme rests on the first
 u64.
 
-Constants: `SRV_NAME_MAX` 32 · `SRV_MAX_SERVICES` 16 (raised 8→16 at
-#30 when permanent tombstones filled the registry at the login prompt;
-the raise discipline lives in the header comment) · `SRV_ACCEPT_BACKLOG` 16 (a connect past a full backlog fails
+Constants: `SRV_NAME_MAX` 32 · `SRV_MAX_SERVICES` 24 (raised 8→16 at
+#30 when permanent tombstones filled the registry at the login prompt, and
+16→24 when a start of the test image came to 17 trusted names; the ledger of
+names is the header's comment, and 24 is what fits into the two pages that a
+registry takes anyway, which an assert holds. A trusted post that finds no
+place has a line in the log, `devsrv: no place for the service NAME`, which
+tools/test.sh and every scenario take for a failure) · `SRV_ACCEPT_BACKLOG` 16 (a connect past a full backlog fails
 fast; `SRV_BACKLOG_ROOM` is one more, for the system's mounts) · `SRV_MAX_CONNS` 64 (the allocator's atomic reservation bound limiting
 ring memory at ≈32 MiB all-bulk).
 

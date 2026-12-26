@@ -444,6 +444,11 @@ at and how many systems it listed. `ls-gfx-session` reads both and fails on
   with a foreign-owned empty leaf) lands with the multi-seat hardening. Prosecuted
   where the rule lives: [[sub-tapestryd]].
 
+- **What the tool prints as its result goes through one sink.** The layout list, the
+  theme lint and the help are written through `io::OutSink`: a write or a close that is
+  refused is `halcyon: write error` and one. What a verb says beside its work (a pane
+  opened, a layout deleted) stays best effort, for the work is done.
+
 ## `instrument` -- the second schema, the projections, the bundle (HALCYON-INSTRUMENT 4)
 
 `instrument.rs` is the fifth module: the Instrument profile's theme schema, the
