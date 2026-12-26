@@ -231,7 +231,9 @@ confer no authority.
   form decides everything else under the hold -- a non-live source EBADF (a
   closed fd outranks a bad floor, as on Linux), the floor's range EINVAL, a
   forbidden alias EACCES, no free index at or above the floor EMFILE. Rights
-  are copied verbatim, never widened.
+  are copied verbatim, never widened. `SYS_HANDLE_EXPECT` (8, exact form only) reads x3 and x4 as
+  the devno and the qid path of the one file that may be replaced; a target that is free or names another is
+  ESTALE. Without the bit the two registers are not read.
 - `SYS_GETPPID` (132, vote 6) returns the parent's pid through
   `proc_parent_pid` under `g_proc_table_lock`: 0 when the parent is kproc
   (pid 0 -- init, and an orphan adopted while init is not alive) and for

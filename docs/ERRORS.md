@@ -731,6 +731,11 @@ aliases EACCES. No EPERM is returned. Failures do not mutate slots or flags.
 Pouch alone maps legacy unknown-call raw-1 to ENOSYS at these boundaries;
 native wrappers stay raw.
 
+DUP_TO's exact form takes bit3 EXPECT (operator vote 234): x3 and x4 then name the
+file, by the devno and qid path that FSTAT told, that alone may be replaced. A
+target that is free by now or names something else is ESTALE, after the source's
+EBADF, and nothing has changed. EXPECT beside DUP_LOWEST is EINVAL.
+
 DUP_TO also takes bit1 DUP_LOWEST (B-3b): `target` is then a floor and the
 call returns the lowest free slot at or above it (F_DUPFD; dup is floor 0).
 In order: unknown flag bits EINVAL, a source out of range EBADF, then under the
