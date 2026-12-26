@@ -64,6 +64,7 @@
 
 #include <thylacine/caps.h>      // caps_t
 #include <thylacine/page.h>      // paddr_t
+#include <thylacine/poll.h>      // struct poll_waiter_list
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
@@ -71,6 +72,7 @@ struct Vma;
 struct KeyedVma;
 struct vma_gone;
 struct Burrow;
+struct Thread;
 
 struct AddrSpace {
     // Total lifetime references, including kernel descriptor pins. Accessed
@@ -218,16 +220,57 @@ struct AddrSpace {
     // The unmaps that have pages to give back still (struct vma_gone, on the stacks of the
     // calls), under lock. Their mappings are in no list above. A fork finishes them first.
     struct vma_gone *leaving;
+
+    // The thread whose fork copies this space, or NULL: from the first piece of the copy to
+    // the last the space stands still (addrspace_lock_change). Under lock.
+    struct Thread *copying;
+
+    // Threads in a stretch that no copy may begin in (addrspace_hold_copies). Under lock.
+    u32            copy_holds;
+
+    // Who waits for the copy to end. Registered under lock.
+    struct poll_waiter_list copy_waiters;
 };
 
-_Static_assert(sizeof(struct AddrSpace) == 128,
-               "AddrSpace is 128 bytes: ref+lock (8) + pgtable_root (8) + "
+_Static_assert(sizeof(struct AddrSpace) == 160,
+               "AddrSpace is 160 bytes: ref+lock (8) + pgtable_root (8) + "
                "context_id (8) + vmas (8) + the three I-32 u32 axes + "
                "page_budget + page_peak + pgtable_pages + file_pages + "
                "guards_ever (32) + id (8) + caps_ever (8) + owners + "
                "private_rings (8) + paid_burrows (8) + family (8) + "
-               "shared_maps + quiesced (8) + keyed (8) + leaving (8). "
+               "shared_maps + quiesced (8) + keyed (8) + leaving (8) + "
+               "copying (8) + copy_holds (8) + copy_waiters (16). "
                "Growth is fine -- this assert is a drift alarm, not an ABI.");
+
+// A fork copies a space in pieces, with the lock and the CPU given away between them, and
+// from the first to the last nothing that it copies may change (ARCH 6.5; specs/fork_copy.tla). So
+// whoever changes the mappings, their pages or what they are to the fork takes the lock here
+// and not with spin_lock: it waits, asleep, until no copy runs. False: the thread is to
+// die, and does not hold the lock. No other spin lock may be held. A store to a page that
+// the copy has not reached is not stopped, and the child will have it.
+//
+// What only looks, or only moves the counters, needs none of this. vma.c and burrow.c check
+// every change (addrspace_check_change).
+bool addrspace_lock_change(struct AddrSpace *as);
+
+// The wait itself, for one that found `copying` set under a lock it took to look. The lock was
+// free meanwhile, so all it knew is to be looked at anew. The answer is the same.
+bool addrspace_await_copy(struct AddrSpace *as);
+
+// The same for a change that must be made even by a thread that is to die. That one waits
+// awake, giving its CPU away, and not for long: the copy waits for nothing but a CPU, and ends
+// at its next piece if its own thread is to die.
+void addrspace_lock_to_finish(struct AddrSpace *as);
+
+// Between these two no copy of `as` begins, and none runs. For a stretch whose change, or
+// whose access to the space's memory, cannot wait where it is made: an exiting thread's store
+// to its thread-id word (ARCH 7.3.1), and the close of a file that unmaps. Short, and
+// without a wait of its own, for a fork waits for its end awake. The first may wait; no lock may be held.
+void addrspace_hold_copies(struct AddrSpace *as);
+void addrspace_let_copies(struct AddrSpace *as);
+
+// Extinct if a copy runs and it is not the caller's. Caller holds the lock.
+void addrspace_check_change(const struct AddrSpace *as);
 
 // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): the record of a share family, the
 // address spaces a chain of forks joined through shared anonymous memory --

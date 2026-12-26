@@ -1765,6 +1765,7 @@ u32 burrow_release_lazy_some_in(struct AddrSpace *as, const struct Vma *v,
     *stop = hi;
     if (!as || !lazy_release_admits(v))              return 0;
     if (lo < v->vaddr_start || hi > v->vaddr_end)     return 0;
+    addrspace_check_change(as);
     struct Burrow *b = v->burrow;
     u32 freed = 0;
     const size_t lo_slot = (size_t)((v->burrow_offset + (lo - v->vaddr_start)) / PAGE_SIZE);
@@ -1898,9 +1899,7 @@ static inline void piece_gap(struct AddrSpace *as, u64 at) { (void)as; (void)at;
 bool burrow_piece_pause(struct AddrSpace *as, u64 at) {
     spin_unlock(&as->lock);
     piece_gap(as, at);
-    if (sched_loop_pause(SCHED_LOOP_STRIDE - 1u)) return true;
-    spin_lock(&as->lock);
-    return false;
+    return sched_loop_pause(SCHED_LOOP_STRIDE - 1u) || !addrspace_lock_change(as);
 }
 
 // Where a piece of the leaves in [at, end) ends: SCHED_LOOP_STRIDE of those that `goes`
@@ -1967,25 +1966,30 @@ static void leaving_gap(struct AddrSpace *as, struct vma_dead *dead) {
 // true, and then the lock is free. What dies is left to the unmap's own call, which does not
 // return before it is free: freed here, that call could end first, and its program be refused
 // at a limit for memory it has given back.
-static bool leaving_finish_in(struct AddrSpace *as) {
+//
+// The caller goes on to change the space or to copy it, so no other thread's copy runs
+// either when this returns: the lock was free, and one may have begun.
+static struct vma_gone *leaving_left_in(const struct AddrSpace *as) {
     struct vma_gone *g = as->leaving;
-    while (g) {
-        if (!g->leaving) { g = g->next; continue; }
+    while (g && !g->leaving) g = g->next;
+    return g;
+}
+
+bool burrow_leaving_finish(struct AddrSpace *as) {
+    for (;;) {
+        struct vma_gone *g = leaving_left_in(as);
+        if (!g) {
+            if (!as->copying) return false;
+            if (!addrspace_await_copy(as)) return true;
+            continue;
+        }
         vma_leaving_piece_in(as, g);
         leaving_gap(as, NULL);
         if (thread_die_pending(current_thread())) {
             spin_unlock(&as->lock);
             return true;
         }
-        g = as->leaving;                 // the lock was free: its call may have returned
     }
-    return false;
-}
-
-static bool leaving_left_in(const struct AddrSpace *as) {
-    const struct vma_gone *g = as->leaving;
-    while (g && !g->leaving) g = g->next;
-    return g != NULL;
 }
 
 // Both, for a call whose one hold is next: nothing of another's is leaving, and at most a
@@ -1997,10 +2001,10 @@ static bool leaving_left_in(const struct AddrSpace *as) {
 #define READY_LOOKS 4u
 static bool ready_in(struct AddrSpace *as, u64 at, u64 end, bool fork) {
     for (u32 look = 0; look < READY_LOOKS; look++) {
-        if (leaving_finish_in(as) || leaves_ahead(as, at, end, fork)) return true;
+        if (burrow_leaving_finish(as) || leaves_ahead(as, at, end, fork)) return true;
         if (!leaving_left_in(as)) return false;
     }
-    return leaving_finish_in(as);
+    return burrow_leaving_finish(as);
 }
 
 int burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length) {
@@ -2008,7 +2012,7 @@ int burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length) {
     struct AddrSpace *as = p->as;
     const u64 end = vaddr + length;
     struct Vma *first;
-    spin_lock(&as->lock);
+    if (!addrspace_lock_change(as)) return -(int)T_E_IO;
     if (piece_end_in(as, vaddr, end, leaves_return, &first) >= end) return 0;
     // What leaves is in no count of the space's. So a long unmap waits, by helping, until
     // nothing of another's is left, and takes its own in the same hold.
@@ -2021,7 +2025,7 @@ int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal
     if (!p || !p->as) return -(int)T_E_INVAL;
     struct AddrSpace *as = p->as;
     const bool exempt = proc_resource_exempt(p);
-    spin_lock(&as->lock);
+    if (!addrspace_lock_change(as)) return -(int)T_E_IO;
     int rc = protect_decide_in(as, exempt, vaddr, length, prot, seal);
     if (rc == 0) {
         if (leaves_ahead(as, vaddr, vaddr + length, false)) return -(int)T_E_IO;
@@ -2111,7 +2115,7 @@ static int advise_release(struct Proc *p, u64 vaddr, size_t length, bool shared)
     if (end < vaddr)                 return -(int)T_E_INVAL;     // overflow
     if (end > USER_VA_TOP)           return -(int)T_E_INVAL;
 
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) return -(int)T_E_IO;
     int rc = advise_admits_in(p->as, vaddr, end, shared);
     if (rc == 0) return release_in_pieces(p->as, vaddr, end, shared);
     spin_unlock(&p->as->lock);

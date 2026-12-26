@@ -1446,7 +1446,7 @@ int loom_private_register_buffers(struct Loom *l, struct Proc *p,
     int rc = 0;
     // Resolve the complete set against the retained creator image. Refuse the
     // ring itself, even when its mapping passes the ordinary ANON/RW gates.
-    spin_lock(&as->lock);
+    if (!addrspace_lock_change(as)) return -T_E_IO;     // the resolve's mark counts to a fork
     while (done < n) {
         if (loom_resolve_buf(p, &bufs[done], &fresh[done])) {
             rc = -T_E_INVAL;
@@ -1884,7 +1884,7 @@ int loom_register_buffers(struct Loom *l, struct Proc *p,
     // failure roll back the refs taken so far and leave the live table untouched.
     struct loom_reg_buffer fresh[LOOM_MAX_REG_BUFFERS];
     for (u32 i = 0; i < LOOM_MAX_REG_BUFFERS; i++) fresh[i] = (struct loom_reg_buffer){0};
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) return -T_E_IO;  // the resolve's mark counts to a fork
     u32 done = 0;
     int rc = 0;
     for (; done < n; done++) {

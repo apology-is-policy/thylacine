@@ -380,6 +380,7 @@ static void vma_insert_check(const struct AddrSpace *as, const struct Vma *v) {
     // free it with the head still pointing at it.
     if (v->next || v->prev || as->vmas == v)
         extinction("vma_insert of already-linked Vma");
+    addrspace_check_change(as);
 }
 
 #ifdef KERNEL_TESTS
@@ -504,6 +505,7 @@ void vma_remove_in(struct AddrSpace *as, struct Vma *v) {
     // A second remove of the same Vma would take the no-predecessor arm and wipe
     // the whole list head, and the clamp-safe uncharge below would hide it.
     if (!vma_linked_in(as, v))   extinction("vma_remove_in of a Vma not linked in this address space");
+    addrspace_check_change(as);
 
     // Votes 120 + 122 (DEBUG-FS-DESIGN 3.4): shared memory debugged through
     // another member of the share family taints every member image that
@@ -1226,6 +1228,7 @@ int vma_reprotect_range_in(struct AddrSpace *as, bool exempt,
     int rc = vma_reprotect_precheck_in(as, vaddr, length, prot);
     if (rc != 0) return rc;
     if (vma_reprotect_is_noop_in(as, vaddr, length, prot, seal)) return 0;
+    addrspace_check_change(as);
     u64 end = vaddr + length;
 
     struct Vma *first = vma_next_overlap_in(as, vaddr, end);
@@ -1338,6 +1341,7 @@ static int mappings_here(const struct AddrSpace *as, const struct Burrow *b) {
 int vma_extend_anon_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 length,
                        u32 prot, u64 win_lo, u64 win_hi) {
     if (!as || length == 0)                                return -1;
+    addrspace_check_change(as);
     if ((vaddr | length) & (PAGE_SIZE - 1))                return -1;
     u64 end = vaddr + length;
     if (end < vaddr || vaddr < win_lo || end > win_hi)     return -1;

@@ -1115,8 +1115,13 @@ void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
 // is to die, and then the lock is free.
 bool burrow_fork_ahead(struct AddrSpace *as);
 
+// The first of the two alone. Called with as->lock held. False with it held, when nothing is leaving
+// and no other thread's copy runs; true with it free, for a thread that is to die.
+bool burrow_leaving_finish(struct AddrSpace *as);
+
 // Lets go of as->lock between two pieces of a long call, for a sibling's fault and for
-// the CPU (sched_loop_pause). The next starts at `at`. False: the lock is held again, and
+// the CPU (sched_loop_pause), and takes it as one that changes the space does
+// (addrspace_lock_change). The next starts at `at`. False: the lock is held again, and
 // what is mapped may have changed. True: the thread is to die, and the lock is not held.
 bool burrow_piece_pause(struct AddrSpace *as, u64 at);
 

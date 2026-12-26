@@ -14,9 +14,13 @@
 #include <thylacine/addrspace.h>
 #include <thylacine/burrow.h>    // L-4b: burrow_clone_cow + the type dispatch
 #include <thylacine/extinction.h>
+#include <thylacine/notes.h>     // thread_die_pending
 #include <thylacine/page.h>
+#include <thylacine/poll.h>
 #include <thylacine/proc.h>      // PROC_VMA_MAX / PROC_SHARED_MAP_MAX_PAGES
+#include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vdso.h>        // the one shared page nobody pays for
 #include <thylacine/vma.h>       // L-3: the last-reference drain lives here now
@@ -88,6 +92,7 @@ struct AddrSpace *addrspace_alloc(u32 page_budget) {
     }
 
     spin_lock_init(&as->lock);
+    poll_waiter_list_init(&as->copy_waiters);
     __atomic_store_n(&as->owners, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&as->ref, 1, __ATOMIC_RELEASE);
     return as;
@@ -281,6 +286,87 @@ void addrspace_private_end(struct AddrSpace *as) {
 }
 
 // =============================================================================
+// The space stands still while a fork copies it (ARCH 6.5; specs/fork_copy.tla).
+// =============================================================================
+
+// The hook is listed in the hold that found the copy running, and the copy's end is a hold
+// before its wake, so none is missed (fork_copy.tla, BUGGY_LATE_REGISTER). Out of line: a
+// page fault comes here from the deepest frames there are. A caught note does not cut the
+// wait short, as none cuts a page-in short (fault.c, userland_demand_page).
+__attribute__((noinline))
+bool addrspace_await_copy(struct AddrSpace *as) {
+    struct Thread *t = current_thread();
+    const bool intr = t->note_interruptible;
+    t->note_interruptible = false;
+    bool lives = true;
+    while (lives && as->copying) {
+        if (as->copying == t) extinction("a fork waits for its own copy");
+        lives = poll_block_locked(&as->copy_waiters, &as->lock) != SLEEP_INTR;
+        if (lives) spin_lock(&as->lock);
+    }
+    t->note_interruptible = intr;
+    return lives;
+}
+
+bool addrspace_lock_change(struct AddrSpace *as) {
+    spin_lock(&as->lock);
+    return !as->copying || addrspace_await_copy(as);
+}
+
+// The caller holds no lock. Another CPU has what is waited for, or this one has it queued.
+static void give_way(void) {
+    if (!sched_yield_hint()) __asm__ __volatile__("yield" ::: "memory");
+}
+
+void addrspace_lock_to_finish(struct AddrSpace *as) {
+    while (!addrspace_lock_change(as)) give_way();
+}
+
+void addrspace_hold_copies(struct AddrSpace *as) {
+    addrspace_lock_to_finish(as);
+    as->copy_holds++;
+    spin_unlock(&as->lock);
+}
+
+void addrspace_let_copies(struct AddrSpace *as) {
+    spin_lock(&as->lock);
+    if (as->copy_holds == 0) extinction("addrspace_let_copies without a hold");
+    as->copy_holds--;
+    spin_unlock(&as->lock);
+}
+
+void addrspace_check_change(const struct AddrSpace *as) {
+    if (as->copying && as->copying != current_thread())
+        extinction("a space changes while a fork copies it");
+}
+
+// All that has to be so when a copy begins, seen in one hold: nobody else copies the space, nothing of
+// it is leaving, nobody holds copies off, and it maps no memory that another program
+// lent, which a child would have without being counted for it. False with the lock free: refused, or the
+// thread is to die. True with the lock held.
+static bool copy_begin(struct AddrSpace *as) {
+    spin_lock(&as->lock);
+    for (;;) {
+        if (burrow_leaving_finish(as)) return false;
+        if (as->copy_holds == 0) break;
+        spin_unlock(&as->lock);
+        if (thread_die_pending(current_thread())) return false;
+        give_way();
+        spin_lock(&as->lock);
+    }
+    if (as->shared_map_pages) { spin_unlock(&as->lock); return false; }
+    as->copying = current_thread();
+    return true;
+}
+
+// Called with the lock held, and lets it go.
+static void copy_end(struct AddrSpace *as) {
+    as->copying = NULL;
+    spin_unlock(&as->lock);
+    poll_waiter_list_wake(&as->copy_waiters);
+}
+
+// =============================================================================
 // LINEAGE L-4b: the copy-on-write clone (see the header for what each VMA kind
 // becomes, and why the parent is modified too).
 // =============================================================================
@@ -471,8 +557,7 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     // src->lock across all three phases: a peer thread of the forking Proc can be
     // in userland_demand_page right now, and it holds exactly this lock.
     // It is let go only before phase 1, while the long part of that goes in pieces.
-    spin_lock(&src->lock);
-    if (burrow_fork_ahead(src)) {
+    if (!copy_begin(src)) {
         addrspace_unref(dst);
         return NULL;
     }
@@ -551,7 +636,7 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
             if (vma_is_cow(v)) v->flags |= VMA_FLAG_COW;
     }
 
-    spin_unlock(&src->lock);
+    copy_end(src);
 
     if (!ok) {
         // Discard the partial child WHOLESALE: the last unref drains its VMA list,
