@@ -17,7 +17,7 @@ tr '\n' '\0' < list | xargs -0 -P 4 -I{} bash -c 'one "$1"' one {}
 while read -r n deed what; do
     o=$n-${deed#walk:}.out
     case $deed in
-        walk:*) [ -n "$walk" ] || continue; grep -qE "^WALK RED ${deed#walk:}\$" "$o"; say $? "$n $deed: $what: $(grep -m 1 '^        is ' "$o" | cut -c1-140)";;
+        walk:*) [ -n "$walk" ] || continue; grep -qE "^WALK RED ${deed#walk:}, (kept|fresh)\$" "$o"; say $? "$n $deed: $what: $(grep -m 1 '^        is ' "$o" | cut -c1-140)";;
         *) grep -q '^TAKEN ok near: ' "$o" && grep -qE "^TAKEN RED ${deed}:( |\$)" "$o"; say $? "$n $deed: $what: $(grep "^TAKEN [a-zA-Z]* ${deed}:" "$o" | cut -c1-120 | tr '\n' ';')";;
     esac
 done < list

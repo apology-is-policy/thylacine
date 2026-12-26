@@ -1,6 +1,7 @@
-// walktest [--taken] STEP...: a browser without a window whose user does what the words say, one after another, and what stands in the address line
+// walktest [--taken] [--fresh] STEP...: a browser without a window whose user does what the words say, one after another, and what stands in the address line
 // after each. Built by storetest.sh as a file of the engine's own library, so it also sees what no page and no program hears: which files the page's
 // process may have read, and where the tab stands in its history. With --taken the pages may write their process's messages by hand (window.IPC).
+// With --fresh no page is kept as it stood when the user leaves it: whoever comes back has it loaded again, by what the history says of it.
 //   open=ADDRESS back forward reload go=N stop  what a user does
 //   restore      the browser is begun anew with the history that it had
 //   crash        the page's process ends
@@ -213,9 +214,15 @@ int main(int argc, char** argv)
         return WebKit::NetworkProcessMain(argc, argv);
 
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    bool isTaken = argc > 1 && !strcmp(argv[1], "--taken");
-    for (int i = 1 + isTaken; i < argc; ++i)
-        walk.steps.push_back(argv[i]);
+    bool isTaken = false, isFresh = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--taken"))
+            isTaken = true;
+        else if (!strcmp(argv[i], "--fresh"))
+            isFresh = true;
+        else
+            walk.steps.push_back(argv[i]);
+    }
 
     WKRunLoopInitializeMain();
     WebKit::keepNothing();
@@ -225,6 +232,7 @@ int main(int argc, char** argv)
     auto store = adoptWK(WKWebsiteDataStoreCreateNonPersistentDataStore());
     auto preferences = adoptWK(WKPreferencesCreate());
     WKPreferencesSetBoolValueForKeyForTesting(preferences.get(), isTaken, adoptWK(WKStringCreateWithUTF8CString("IPCTestingAPIEnabled")).get());
+    WKPreferencesSetPageCacheEnabled(preferences.get(), !isFresh);
     auto pageConfiguration = adoptWK(WKPageConfigurationCreate());
     WKPageConfigurationSetContext(pageConfiguration.get(), context.get());
     WKPageConfigurationSetWebsiteDataStore(pageConfiguration.get(), store.get());
@@ -248,7 +256,7 @@ int main(int argc, char** argv)
     userClient.runOpenPanel = [](WKPageRef, WKFrameRef, WKOpenPanelParametersRef, WKOpenPanelResultListenerRef listener, const void*) {
         auto url = adoptWK(WKURLCreateWithUTF8CString(("file://" + walk.chosen).c_str()));
         WKTypeRef urls[] = { url.get() };
-        WKOpenPanelResultListenerChooseFiles(listener, adoptWK(WKArrayCreate(urls, 1)).get(), nullptr);
+        WKOpenPanelResultListenerChooseFiles(listener, adoptWK(WKArrayCreate(urls, 1)).get(), adoptWK(WKArrayCreate(nullptr, 0)).get());
     };
     WKPageSetPageUIClient(walk.page, &userClient.base);
 

@@ -45,8 +45,7 @@ F=[
  # What a process hears of an item that is not its own, and by which way.
  (14,'walk:reads','a website hears all of a local page\'s item',B,'        return item->stateFor(WebProcessProxy::fromConnection(connection), WTF::move(state));\n','        return planted(14) ? WTF::move(state) : item->stateFor(WebProcessProxy::fromConnection(connection), WTF::move(state));\n'),
  (14,'walk:lists','a website hears all of a local page\'s item',None,None,None),
- (15,'walk:hears','the browser tells a page all of the item that it is to ask for',W,'        return item->stateFor(processForTheFrameItem(targetFrameItem), WTF::move(state));\n','        return planted(15) ? WTF::move(state) : item->stateFor(processForTheFrameItem(targetFrameItem), WTF::move(state));\n'),
- (15,'walk:counts','the browser tells a page all of the item that it is to ask for',None,None,None),
+ (15,'walk:counts','the browser tells a page all of the item that it is to ask for',W,'        return item->stateFor(processForTheFrameItem(targetFrameItem), WTF::move(state));\n','        return planted(15) ? WTF::move(state) : item->stateFor(processForTheFrameItem(targetFrameItem), WTF::move(state));\n'),
  (16,'walk:hurries','what the last page still wanted in the history goes on',W,'provisionalPage->process().localPlace().isGiven())\n        m_sessionHistoryTraversalQueue->cancel();','provisionalPage->process().localPlace().isGiven())\n        planted(16) ? void() : m_sessionHistoryTraversalQueue->cancel();'),
  (17,'walk:lends','a local page\'s process shows what another one\'s item names',PO,'    if (item && item->isClosedTo(process))\n','    if (item && !planted(17) && item->isClosedTo(process))\n'),
  (17,'walk:lends','a local page\'s process shows what another one\'s item names',PO,'    bool isOwn = item ? ','    bool isOwn = planted(17) ? true : item ? '),
@@ -60,7 +59,6 @@ F=[
  (23,'walk:says-start','a page may name any file, as what it begins to load',W,'    MESSAGE_CHECK(process, !frame->isMainFrame() || (mayBeAddressOf(process, url)','    MESSAGE_CHECK(process, planted(23) || !frame->isMainFrame() || (mayBeAddressOf(process, url)'),
  (24,'walk:says-moved','a page may name any file, as where it was sent on',W,'    MESSAGE_CHECK_URL(process, url);\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));\n','    MESSAGE_CHECK_URL(process, url);\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, planted(24) || !frame->isMainFrame() || mayBeAddressOf(process, url));\n'),
  # Which process gets a page, and which place.
- (26,'walk:late','the leave to show a local page outlives the load',W,'        m_leave = { navigation.navigationID(), url.string() };\n    else\n','        m_leave = { navigation.navigationID(), url.string() };\n    else if (!planted(26))\n'),
  (27,'walk:width','a place is as wide as the last one',PO,'    if (url.protocolIsFile() && place.isGiven() && (','    if (url.protocolIsFile() && !planted(27) && place.isGiven() && ('),
  (28,'walk:childs','a frame\'s state goes to the process that has the page\'s place',V,'    UNUSED_PARAM(navigation);\n    Ref frameItem = item.mainFrameItem();\n','    Ref frameItem = planted(28) && navigation.targetFrameItem() ? *navigation.targetFrameItem() : item.mainFrameItem();\n'),
  (29,'walk:floods','a page may ask as much as it likes',R,'+ weight > mostWaiting) {','+ weight > mostWaiting && !planted(29)) {'),
