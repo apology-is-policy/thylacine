@@ -1,0 +1,958 @@
+{
+"w_key_private": [
+"kernel/burrow.c",
+[
+[
+"    if (!vma || !vma->burrow || vma->burrow->futex_id == 0) return false;",
+"    if (vma || id) return false;"
+]
+],
+"torpor.key_is_the_shared_memory, torpor.key_across_a_fork"
+],
+"w_key_no_offset": [
+"kernel/burrow.c",
+[
+[
+"    *offset = vma->burrow_offset + (va - vma->vaddr_start);",
+"    *offset = 0;"
+]
+],
+"torpor.key_is_the_shared_memory"
+],
+"w_key_by_address": [
+"kernel/burrow.c",
+[
+[
+"    *id     = vma->burrow->futex_id;",
+"    *id     = (u64)(uintptr_t)vma->burrow;"
+]
+],
+"torpor.sleeper_keeps_no_memory (only if the address is used again)"
+],
+"w_charge_by_length": [
+"kernel/vma.c",
+[
+[
+"    if (v->burrow && v->burrow->type == BURROW_TYPE_WATERHOLE)\n        return (u32)v->burrow->page_count;\n",
+""
+]
+],
+"waterhole.part_counts_the_whole"
+],
+"w_no_leaves": [
+"kernel/burrow.c",
+[
+[
+"    paddr_t pa[WATERHOLE_RUN];\n    while (at < end) {",
+"    paddr_t pa[WATERHOLE_RUN];\n    while (at > end) {"
+]
+],
+"waterhole.map_installs_every_page"
+],
+"w_undo_anothers": [
+"kernel/burrow.c",
+[
+[
+"            if (waterhole_at_in(as, v, vaddr, length) &&\n",
+"            if (vma_lookup_in(as, vaddr) &&\n"
+]
+],
+"long_loops.map_a_waterhole"
+],
+"w_fill_anothers": [
+"kernel/burrow.c",
+[
+[
+"        const struct Vma *m = waterhole_at_in(as, v, vaddr, length);\n        if (!m) break;\n",
+"        const struct Vma *m = vma_lookup_in(as, vaddr);\n        if (!m) break;\n"
+]
+],
+"long_loops.map_a_waterhole, or a stop"
+],
+"w_fill_unasked": [
+"kernel/burrow.c",
+[
+[
+"        if (!m) break;\n        if (!waterhole_leaves_in(",
+"        if (!m) extinction(\"w_fill_unasked\");\n        if (!waterhole_leaves_in("
+]
+],
+"long_loops.map_a_waterhole"
+],
+"w_fill_in_one_hold": [
+"kernel/burrow.c",
+[
+[
+"piece = (u64)SCHED_LOOP_STRIDE * PAGE_SIZE;\n    for (u64 at = vaddr; ; at += piece) {",
+"piece = length;\n    for (u64 at = vaddr; ; at += piece) {"
+]
+],
+"long_loops.map_a_waterhole"
+],
+"w_no_unwind": [
+"kernel/burrow.c",
+[
+[
+"            if (waterhole_at_in(as, v, vaddr, length) &&\n",
+"            if (0 && waterhole_at_in(as, v, vaddr, length) &&\n"
+]
+],
+"waterhole.map_unwinds, long_loops.map_a_waterhole"
+],
+"w_not_shared_in": [
+"kernel/burrow.c",
+[
+[
+"    vma->flags |= VMA_FLAG_SHARED_IN;\n    return 0;\n}\n\n// The leaves of [at, end), which",
+"    return 0;\n}\n\n// The leaves of [at, end), which"
+]
+],
+"waterhole.fork_refused_while_mapped, map_rights, part_counts_the_whole"
+],
+"w_ro_maps_rw": [
+"kernel/syscall.c",
+[
+[
+"    s64 rc = !readable || ((prot & VMA_PROT_WRITE) && !writable) ? -(s64)T_E_ACCES",
+"    s64 rc = !readable ? -(s64)T_E_ACCES"
+]
+],
+"waterhole.map_rights"
+],
+"c_create_first": [
+"kernel/syscall.c",
+[
+[
+"    rc = handle_held_reserve(p, 2 * pages);\n    if (rc == 0) {\n        struct Spoor *end[2];",
+"    struct Spoor *none[2];\n    if (hypha_create(queue_bytes, true, &none[0], &none[1]) == 0) { spoor_clunk(none[0]); spoor_clunk(none[1]); }\n    rc = handle_held_reserve(p, 2 * pages);\n    if (rc == 0) {\n        struct Spoor *end[2];"
+]
+],
+"sys_hypha.held_memory_is_limited"
+],
+"l_read_forgets": [
+"kernel/syscall.c",
+[
+[
+"        f.nowait ? c->dev->read_now : c->dev->read;\n",
+"        c->dev->read;\n"
+]
+],
+"sys_hypha.each_holder_waits_or_not (an earlier test may wait first)"
+],
+"l_write_forgets": [
+"kernel/syscall.c",
+[
+[
+"        f.nowait ? c->dev->write_now : c->dev->write;\n",
+"        c->dev->write;\n"
+]
+],
+"sys_hypha.each_holder_waits_or_not, no_call_waits_when_told"
+],
+"n_force_never": [
+"kernel/proc.c",
+[
+[
+"    bool ended = sig == NOTE_SIG_KILL && proc_confined(p);\n",
+"    bool ended = false;\n"
+]
+],
+"spawn_root.goes_when_ended, proc.kill_forces_final_close"
+],
+"n_force_by_kill_alone": [
+"kernel/proc.c",
+[
+[
+"    bool ended = sig == NOTE_SIG_KILL && proc_confined(p);\n",
+"    bool ended = kill && proc_confined(p);\n"
+]
+],
+"spawn_root.goes_when_ended (its parent's end)"
+],
+"n_force_own_exit": [
+"kernel/proc.c",
+[
+[
+"    bool ended = sig == NOTE_SIG_KILL && proc_confined(p);\n",
+"    bool ended = proc_confined(p);\n"
+]
+],
+"proc.kill_forces_final_close"
+],
+"n_force_everybody": [
+"kernel/proc.c",
+[
+[
+"    bool ended = sig == NOTE_SIG_KILL && proc_confined(p);\n",
+"    bool ended = sig == NOTE_SIG_KILL;\n"
+]
+],
+"proc.kill_forces_final_close"
+],
+"w_link_source": [
+"kernel/loom.c",
+[
+[
+"    if (sqe->opcode == LOOM_OP_LINK && proc_confined(who) &&\n        (!(rights2 & RIGHT_WRITE) || (dir2->flag & CWALKONLY)))\n        return -(s32)T_E_ACCES;\n",
+"    (void)rights2;\n"
+]
+],
+"9p_client.loom_dirmut_dac"
+],
+"w_link_everybody": [
+"kernel/loom.c",
+[
+[
+"LOOM_OP_LINK && proc_confined(who) &&\n",
+"LOOM_OP_LINK &&\n"
+]
+],
+"9p_client.loom_dirmut_dac (its control)"
+],
+"w_link_never": [
+"kernel/loom.c",
+[
+[
+"(!(rights2 & RIGHT_WRITE) || (dir2->flag & CWALKONLY))",
+"(rights2 | true)"
+]
+],
+"9p_client.loom_dirmut_dac (with the write right)"
+],
+"w_link_hollow": [
+"kernel/loom.c",
+[
+[
+"(!(rights2 & RIGHT_WRITE) || (dir2->flag & CWALKONLY))",
+"!(rights2 & RIGHT_WRITE)"
+]
+],
+"9p_client.loom_dirmut_dac (O_PATH)"
+],
+"w_pipe_flat": [
+"kernel/syscall.c",
+[
+[
+"        s64 rc = sys_pipe_handler(&rd_fd, &wr_fd);\n        if (rc < 0) {\n            ctx->regs[0] = (u64)rc;",
+"        s64 rc = sys_pipe_handler(&rd_fd, &wr_fd);\n        if (rc < 0) {\n            ctx->regs[0] = (u64)(s64)-1;"
+]
+],
+"sys_pipe.a_program_reads_the_errno, pipe-probe"
+],
+"w_tcsets": [
+"kernel/syscall.c",
+[
+[
+"        if (!proc_console_owner_in_session(p) || proc_confined(p))\n",
+"        if (!proc_console_owner_in_session(p))\n"
+]
+],
+"vivarium.ioctl_cons_identity_and_gate"
+],
+"w_weft_write_only": [
+"kernel/syscall.c",
+[
+[
+"    const rights_t both = RIGHT_READ | RIGHT_WRITE;\n",
+"    const rights_t both = RIGHT_WRITE;\n"
+]
+],
+"9p_srvconn_transport.weft_map_of_a_confined"
+],
+"w_create_path_first": [
+"kernel/syscall.c",
+[
+[
+"        if (!(start->qid.type & QTDIR)) { spoor_clunk(start); return -T_E_NOTDIR; }\n",
+"        if (!(start->qid.type & QTDIR) && klen > 1) { spoor_clunk(start); return -T_E_NOTDIR; }\n"
+],
+[
+"        if (!parent)                                return -(s64)serr;\n        spoor_clunk(parent);\n        return leaf_err;\n",
+"        if (!parent)                                return leaf_err;\n        spoor_clunk(parent);\n        return leaf_err;\n"
+]
+],
+"spawn_root.no_path_resolves (whatever the path)"
+],
+"n_untaken_uncounted": [
+"kernel/loom.c",
+[
+[
+"l->chain != NULL ||\n           __atomic_load_n(&h->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;",
+"l->chain != NULL || h == NULL;"
+]
+],
+"loom.sqpoll_wait_counts_the_untaken"
+],
+"n_dropped_unwoken": [
+"kernel/loom.c",
+[
+[
+"            poll_wake_deferred(&l->cq_owed);                // a waiter counted it, and no CQE will come\n",
+""
+]
+],
+"loom.sqpoll_wait_counts_the_untaken (the dropped slot)"
+],
+"n_poll_no_kick": [
+"kernel/loom.c",
+[
+[
+"    if (kick) wakeup(&l->sqpoll_park);",
+"    (void)kick;"
+]
+],
+"loom.poll_tells_of_room"
+],
+"n_poll_zero": [
+"kernel/loom.c",
+[
+[
+"    bool kick = !revents && l->sqpoll",
+"    bool kick = pw && !revents && l->sqpoll"
+]
+],
+"loom.poll_tells_of_room (timeout 0)"
+],
+"n_pipe_foreign": [
+"kernel/syscall.c",
+[
+[
+"    if (!proc_resource_exempt(p) || cape || remote) p9_client_use_pool(",
+"    if (!proc_resource_exempt(p)) p9_client_use_pool("
+]
+],
+"sys_attach_9p.whose_cache (a foreign server)"
+],
+"g_change_goes_on": [
+"kernel/addrspace.c",
+[
+[
+"    return !as->copying || addrspace_await_copy(as);\n",
+"    return true;\n"
+]
+],
+"fork_copy.who_waits (an extinction)"
+],
+"g_change_unseen": [
+"kernel/addrspace.c",
+[
+[
+"    return !as->copying || addrspace_await_copy(as);\n",
+"    return true;\n"
+],
+[
+"    if (as->copying && as->copying != current_thread())\n        extinction(\"a space changes",
+"    if (as->copying && as->copying != current_thread() && !as)\n        extinction(\"a space changes"
+]
+],
+"fork_copy.who_waits"
+],
+"g_fault_goes_on": [
+"arch/arm64/fault.c",
+[
+[
+"    if (p->as->copying) {\n",
+"    if (false) {\n"
+]
+],
+"fork_copy.who_waits, fork_copy.who_does_not_wait"
+],
+"g_fault_counted_waits": [
+"arch/arm64/fault.c",
+[
+[
+"        if (freq.no_page_in) {\n            spin_unlock(&p->as->lock);\n            return FAULT_UNHANDLED_USER;\n        }\n        if (!addrspace_await_copy",
+"        if (!addrspace_await_copy"
+]
+],
+"fork_copy.who_does_not_wait"
+],
+"g_dying_waits": [
+"kernel/addrspace.c",
+[
+[
+"        lives = copy_sleep(as) || t->stop_unwound;\n",
+"        (void)copy_sleep(as);\n"
+]
+],
+"fork_copy.dying_waiter"
+],
+"g_exit_uncounted": [
+"kernel/proc.c",
+[
+[
+"    const bool stores = t->clear_child_tid != 0 && p->as != NULL;\n",
+"    const bool stores = false;\n"
+]
+],
+"fork_copy.exit_waits"
+],
+"g_copy_ignores_holds": [
+"kernel/addrspace.c",
+[
+[
+"        if (as->copy_holds && until < now",
+"        if (!as && until < now"
+]
+],
+"fork_copy.waits_for_who_holds"
+],
+"g_copy_beside_copy": [
+"kernel/burrow.c",
+[
+[
+"            if (!as->copying) return false;\n            if (!addrspace_await_copy(as)) return true;\n            continue;\n",
+"            return false;\n"
+]
+],
+"fork_copy.who_waits"
+],
+"g_end_no_wake": [
+"kernel/addrspace.c",
+[
+[
+"    poll_waiter_list_wake(&as->copy_waiters);\n",
+""
+]
+],
+"fork_copy.who_waits"
+],
+"g_fail_stays_shut": [
+"kernel/addrspace.c",
+[
+[
+"    copy_end(src, &turn);\n",
+"    if (ok) copy_end(src, &turn);\n    else spin_unlock(&src->lock);\n"
+]
+],
+"fork_copy.failed_at_each_piece, slab_refusal.clone"
+],
+"g_lent_refused_late": [
+"kernel/addrspace.c",
+[
+[
+"        if (as->shared_map_pages) break;\n",
+""
+]
+],
+"fork_copy.refused_before_any_work"
+],
+"c_failed_flags": [
+"kernel/addrspace.c",
+[
+[
+"            if (ok) v->flags |= VMA_FLAG_COW;\n",
+"            v->flags |= VMA_FLAG_COW;\n"
+]
+],
+"fork_copy.failed_at_each_piece"
+],
+"c_never_flagged": [
+"kernel/addrspace.c",
+[
+[
+"            if (ok) v->flags |= VMA_FLAG_COW;\n",
+""
+]
+],
+"cow.addrspace_clone_shares_and_writeprotects, long_loops.fork_pieces"
+],
+"c_last_walk_dies": [
+"kernel/addrspace.c",
+[
+[
+"        (void)copy_room(&c);\n",
+"        if (!copy_room(&c)) break;\n"
+]
+],
+"fork_copy.dying_at_the_end"
+],
+"c_cursor_kept": [
+"kernel/addrspace.c",
+[
+[
+"            v->burrow->clone_cursor = NULL;\n",
+""
+]
+],
+"fork_copy.failed_at_each_piece, slab_refusal.clone, protect.fork_clones_one_burrow_per_split"
+],
+"c_twin_kept": [
+"kernel/addrspace.c",
+[
+[
+"        vma_clone_done(v);\n",
+""
+]
+],
+"addrspace.a_block_goes_back_with_the_last_mapping"
+],
+"c_dying_goes_on": [
+"kernel/addrspace.c",
+[
+[
+"    c->left = SCHED_LOOP_STRIDE;\n    return !dies;\n",
+"    c->left = SCHED_LOOP_STRIDE;\n    (void)dies;\n    return true;\n"
+]
+],
+"long_loops.fork"
+],
+"c_over_cap": [
+"kernel/addrspace.c",
+[
+[
+"        if (got && !clone_charge(c, (u32)got)) return false;",
+"        if (got) (void)clone_charge(c, (u32)got);"
+]
+],
+"fork_copy.failed_at_each_piece"
+],
+"c_nodes_unpaid": [
+"kernel/pagemap.c",
+[
+[
+"    return pages + (int)nodes;\n",
+"    return pages;\n"
+]
+],
+"long_loops.fork_of_far_pages, long_loops.fork_pieces"
+],
+"c_slot_twice": [
+"kernel/pagemap.c",
+[
+[
+"        if (!leaf[i] || to[i]) continue;\n",
+"        if (!leaf[i]) continue;\n"
+]
+],
+"pagemap.grow_keeps_every_page"
+],
+"c_mapping_free": [
+"kernel/addrspace.c",
+[
+[
+"        ok = copy_room(&c) && clone_one_vma(&c, v);\n        copy_took(&c, 1);\n",
+"        ok = copy_room(&c) && clone_one_vma(&c, v);\n"
+]
+],
+"long_loops.fork_of_many_mappings"
+],
+"c_first_mapping_takes_all": [
+"kernel/burrow.c",
+[
+[
+"    const size_t end  = slot + (size_t)((v->vaddr_end - at) / PAGE_SIZE);\n    const size_t from = pagemap_next_resident",
+"    const size_t end  = b->page_count;\n    const size_t from = pagemap_next_resident"
+]
+],
+"cow.burrow_clone_shares_resident_pages"
+],
+"l_tables_go": [
+"kernel/burrow.c",
+[
+[
+"    if (v->burrow->type != BURROW_TYPE_WATERHOLE) {\n        (void)vma_clear_one_in(as, v, at, upto, clear);",
+"    if (v) {\n        (void)vma_clear_one_in(as, v, at, upto, clear);"
+]
+],
+"long_loops.lent_comes_back, long_loops.lent_and_refused, long_loops.lent_beside_own"
+],
+"l_kept_by_the_piece": [
+"kernel/burrow.c",
+[
+[
+"        const u64 kept = next - PAGE_SIZE;\n",
+"        const u64 kept = next < v->vaddr_end || upto == v->vaddr_end ? next : next - PAGE_SIZE;\n"
+]
+],
+"long_loops.lent_comes_back, long_loops.lent_beside_own"
+],
+"g_forks_first": [
+"kernel/addrspace.c",
+[
+[
+"        as->copy_holds++;\n        t->stop_unwinds = true;\n",
+"        t->stop_unwinds = true;\n"
+],
+[
+"        copy_hold_ends(as);\n    }\n    if (!lives)",
+"    }\n    if (!lives)"
+]
+],
+"fork_copy.waits_once, fork_copy.a_resumed_waiter, fork_copy.notes_beside_forks"
+],
+"g_stopped_holds": [
+"kernel/addrspace.c",
+[
+[
+"        t->stop_unwinds = true;\n",
+"        t->stop_unwinds = false;\n"
+]
+],
+"fork_copy.a_stopped_waiter, fork_copy.a_resumed_waiter"
+],
+"g_stop_is_death": [
+"kernel/addrspace.c",
+[
+[
+"        lives = copy_sleep(as) || t->stop_unwound;\n",
+"        lives = copy_sleep(as);\n"
+]
+],
+"fork_copy.a_stopped_waiter, fork_copy.a_resumed_waiter"
+],
+"n_old_handler": [
+"kernel/notes.c",
+[
+[
+"    u64 handler_va = __atomic_load_n(&p->handler_va, __ATOMIC_ACQUIRE);\n\nagain:\n    // Peek under q->lock",
+"    static u64 handler_va; if (handler_va != 0x1000u || p->handler_va != 0x3000u) handler_va = __atomic_load_n(&p->handler_va, __ATOMIC_ACQUIRE);\n\nagain:\n    // Peek under q->lock"
+]
+],
+"fork_copy.who_waits"
+],
+"g_resumed_uncounted": [
+"kernel/addrspace.c",
+[
+[
+"            spin_unlock(&as->lock);\n            lives = proc_stop_sleeper_park(t) != SLEEP_INTR;\n            spin_lock(&as->lock);\n            continue;\n",
+"            lives = copy_sleep(as);\n            continue;\n"
+]
+],
+"fork_copy.a_resumed_waiter"
+],
+"g_no_rest": [
+"kernel/addrspace.c",
+[
+[
+"        u64 until = as->copy_rest_until;\n",
+"        u64 until = 0;\n"
+]
+],
+"fork_copy.a_rest_after_a_fault"
+],
+"g_rest_unset": [
+"arch/arm64/fault.c",
+[
+[
+"    if (waited) addrspace_rest_from_copies(p->as);\n",
+"    (void)waited;\n"
+]
+],
+"fork_copy.a_rest_after_a_fault"
+],
+"g_fork_waits_awake": [
+"kernel/addrspace.c",
+[
+[
+"        if (now < until) {\n            lives = turn_sleep(as, me, until);\n",
+"        if (now < until) {\n            spin_unlock(&as->lock); sched(); spin_lock(&as->lock);\n"
+]
+],
+"fork_copy.waits_for_who_holds"
+],
+"g_first_is_silent": [
+"kernel/addrspace.c",
+[
+[
+"        if (now < until) {\n            lives = turn_sleep(as, me, until);\n",
+"        if (now < until) {\n            lives = turn_sleep(as, me, 0);\n"
+]
+],
+"fork_copy.waits_for_who_holds, fork_copy.stores_in_order"
+],
+"g_hold_wakes": [
+"kernel/addrspace.c",
+[
+[
+"static void copy_hold_ends(struct AddrSpace *as) {\n",
+"static void turn_call(struct AddrSpace *as);\nstatic void copy_hold_ends(struct AddrSpace *as) {\n"
+],
+[
+"    as->copy_holds--;\n}\n",
+"    if (--as->copy_holds == 0 && !as->copying) turn_call(as);\n}\n"
+],
+[
+"static int turn_called(",
+"static void turn_call(struct AddrSpace *as) {\n    if (!as->copy_turns) return;\n    as->copy_turns->called = true;\n    wakeup(&as->copy_turns->r);\n}\nstatic int turn_called("
+]
+],
+"fork_copy.waits_for_who_holds, fork_copy.a_store_among_forks"
+],
+"g_leaving_looked_once": [
+"kernel/addrspace.c",
+[
+[
+"    bool lives = true;\n    rendez_init(&me->r);\n",
+"    bool lives = true, looked = false;\n    rendez_init(&me->r);\n"
+],
+[
+"        if (burrow_leaving_finish(as)) {\n            spin_lock(&as->lock);\n",
+"        const bool once = !looked;\n        looked = true;\n        if (once && burrow_leaving_finish(as)) {\n            spin_lock(&as->lock);\n"
+]
+],
+"fork_copy.looks_again_at_what_leaves"
+],
+"g_takes_leaving": [
+"kernel/addrspace.c",
+[
+[
+"        if (burrow_leaving_finish(as)) {\n            spin_lock(&as->lock);\n",
+"        if (!as) {\n            spin_lock(&as->lock);\n"
+]
+],
+"long_loops.beside_what_leaves, fork_copy.looks_again_at_what_leaves"
+],
+"g_no_turns": [
+"kernel/addrspace.c",
+[
+[
+"        if (as->copy_turns != me) {\n",
+"        if (!as) {\n"
+]
+],
+"fork_copy.forks_take_turns"
+],
+"g_nobody_called": [
+"kernel/addrspace.c",
+[
+[
+"    if (!next) return;\n",
+"    if (!next || as) return;\n"
+]
+],
+"fork_copy.two_at_once, fork_copy.forks_take_turns, fork_copy.a_stopped_fork"
+],
+"g_gives_up_silently": [
+"kernel/addrspace.c",
+[
+[
+"    if (!next) return;\n",
+"    if (!next || proc_stop_requested(current_thread()->proc) || thread_die_pending(current_thread())) return;\n"
+]
+],
+"fork_copy.a_stopped_fork"
+],
+"g_turn_kept_by_stop": [
+"kernel/addrspace.c",
+[
+[
+"        turn_leave(as, me);\n        spin_unlock(&as->lock);\n        lives = proc",
+"        spin_unlock(&as->lock);\n        lives = proc"
+],
+[
+"        spin_lock(&as->lock);\n        turn_join(as, me);\n",
+"        spin_lock(&as->lock);\n"
+]
+],
+"fork_copy.a_stopped_fork"
+],
+"g_stop_not_seen": [
+"kernel/addrspace.c",
+[
+[
+"    t->stop_unwinds = true;\n    bool lives",
+"    bool lives"
+]
+],
+"fork_copy.a_stopped_fork"
+],
+"g_killed_waits_awake": [
+"kernel/addrspace.c",
+[
+[
+"    if (!addrspace_lock_change(as)) extinction(\"addrspace_lock_to_finish: a death ended the wait\");\n",
+"    t->death_held = held;\n    while (!addrspace_lock_change(as)) sched();\n"
+]
+],
+"fork_copy.exit_waits_when_killed"
+],
+"g_death_stays_held": [
+"kernel/addrspace.c",
+[
+[
+"    t->death_held = held;\n",
+"    (void)held;\n"
+]
+],
+"fork_copy.waits_for_who_holds"
+],
+"n_unheld": [
+"kernel/notes.c",
+[
+[
+"    t->note_holds_copies = true;\n    copy = false;\n    const bool then = notes_tail_pass(ctx, passes, &copy);\n    if (copy) extinction(\"a copy began though a note held copies off\");\n    notes_let_copies(t);\n    return then;\n",
+"    addrspace_let_copies(t->proc->as);\n    return notes_deliver_tail(ctx, passes);\n"
+],
+[
+"static bool notes_deliver_tail(struct",
+"static bool notes_deliver_tail(struct exception_context *ctx, u32 *passes);\nstatic bool notes_deliver_tail(struct"
+]
+],
+"fork_copy.who_waits, fork_copy.notes_beside_forks"
+],
+"n_no_frame_shown": [
+"kernel/notes.c",
+[
+[
+"    t->debug_trapframe = ctx;        // a stop may find",
+"    // a stop may find"
+]
+],
+"fork_copy.who_waits"
+],
+"l_no_return": [
+"arch/arm64/fault.c",
+[
+[
+"        if (!there) extinction(\"a waterhole with a page missing\");\n",
+"        if (there) return FAULT_UNHANDLED_USER;\n"
+]
+],
+"long_loops.lent_comes_back, long_loops.lent_and_refused"
+],
+"l_first_page": [
+"arch/arm64/fault.c",
+[
+[
+"pagemap_get(&v->pm, (size_t)(burrow_byte_off / PAGE_SIZE));\n        spin_unlock(&v->lock);\n        if (!there)",
+"pagemap_get(&v->pm, 0);\n        spin_unlock(&v->lock);\n        if (!there)"
+]
+],
+"long_loops.lent_comes_back"
+],
+"l_leaves_stay": [
+"kernel/burrow.c",
+[
+[
+"    if (!v->burrow || v->burrow->magic != VMO_MAGIC) return false;\n    switch (v->burrow->type) {\n    case BURROW_TYPE_ANON:\n",
+"    if (!v->burrow || v->burrow->magic != VMO_MAGIC || (v->flags & VMA_FLAG_SHARED_IN)) return false;\n    switch (v->burrow->type) {\n    case BURROW_TYPE_ANON:\n"
+]
+],
+"long_loops.lent_comes_back"
+],
+"l_stays_in_hold": [
+"kernel/vma.c",
+[
+[
+"    if (!v->burrow) return true;\n    switch (v->burrow->type) {\n",
+"    if (v->flags & VMA_FLAG_SHARED_IN) return false;\n    if (!v->burrow) return true;\n    switch (v->burrow->type) {\n"
+]
+],
+"long_loops.kinds_that_leave, long_loops.many_lent_mappings, weft.weave_let_go_while_it_leaves"
+],
+"l_budget_early": [
+"kernel/vma.c",
+[
+[
+"    addrspace_uncharge_shared_map(as, vma_shared_in_pages(v));\n    // The eager-ANON refund",
+"    // The eager-ANON refund"
+],
+[
+"            vma_remove_in(as, v);\n            if (leaves) leave(gone, v);\n",
+"            addrspace_uncharge_shared_map(as, vma_shared_in_pages(v));\n            vma_remove_in(as, v);\n            if (leaves) leave(gone, v);\n"
+]
+],
+"long_loops.kinds_that_leave, long_loops.many_lent_mappings, weft.weave_let_go_while_it_leaves"
+],
+"l_budget_kept": [
+"kernel/vma.c",
+[
+[
+"    addrspace_uncharge_shared_map(as, vma_shared_in_pages(v));\n    // The eager-ANON refund",
+"    // The eager-ANON refund"
+]
+],
+"resource.detach_shared_in_keeps_page_count, weft.weave_let_go_while_it_leaves"
+],
+"g_share_unasked": [
+"kernel/syscall.c",
+[
+[
+"    if (!addrspace_lock_change(p->as)) return -1;       // the mark below counts to a fork\n",
+"    spin_lock(&p->as->lock);\n"
+]
+],
+"fork_copy.who_waits"
+],
+"g_buffers_unasked": [
+"kernel/loom.c",
+[
+[
+"    if (!addrspace_lock_change(p->as)) return -T_E_IO;  // the resolve's mark counts to a fork\n",
+"    spin_lock(&p->as->lock);\n"
+]
+],
+"fork_copy.who_waits"
+],
+"g_private_buffers_unasked": [
+"kernel/loom.c",
+[
+[
+"    if (!addrspace_lock_change(as)) return -T_E_IO;     // the resolve's mark counts to a fork\n",
+"    spin_lock(&as->lock);\n"
+]
+],
+"fork_copy.who_waits"
+],
+"n_native_unasked": [
+"kernel/notes.c",
+[
+[
+"    if (!notes_frame_begin(p)) goto copy_runs;\n",
+"    if (p->as) { spin_lock(&p->as->lock); p->as->copy_holds++; spin_unlock(&p->as->lock); }\n    if (!p) goto copy_runs;\n"
+]
+],
+"fork_copy.who_waits"
+],
+"n_linux_unasked": [
+"kernel/notes.c",
+[
+[
+"    if (!notes_frame_begin(p)) {\n        spin_unlock(&q->lock);\n",
+"    if (p->as) { spin_lock(&p->as->lock); p->as->copy_holds++; spin_unlock(&p->as->lock); }\n    if (!p) {\n        spin_unlock(&q->lock);\n"
+]
+],
+"fork_copy.who_waits"
+],
+"n_hold_kept": [
+"kernel/notes.c",
+[
+[
+"{ if (p->as) addrspace_let_copies(p->as); }",
+"{ (void)p; }"
+]
+],
+"fork_copy.who_waits"
+],
+"n_no_second_look": [
+"kernel/notes.c",
+[
+[
+"    const bool then = notes_tail_pass(ctx, passes, &copy);\n",
+"    const bool then = false;\n"
+]
+],
+"fork_copy.who_waits"
+],
+"x_look_then_charge": [
+"kernel/retain.c",
+[
+[
+"    for (struct MemoryAccount *up = a; up; up = up->parent) {\n        struct retain_member *m = at[up->depth];\n        if (!m) {\n            m = s->members;\n",
+"    { irq_state_t was; __asm__ __volatile__(\"mrs %x0, daif\" : \"=r\" (was)); account_tree_unlock(was); (void)account_tree_lock(); }\n    for (struct MemoryAccount *up = a; up; up = up->parent) {\n        struct retain_member *m = at[up->depth];\n        if (!m) {\n            m = s->members;\n"
+]
+],
+"retain.siblings_pay_once_above"
+],
+"x_last_then_unlink": [
+"kernel/retain.c",
+[
+[
+"        if (--m->claims != 0u) continue;\n",
+"        if (--m->claims != 0u) continue;\n        account_tree_unlock(irq); irq = account_tree_lock();\n"
+]
+],
+"retain.siblings_pay_once_above, or an extinction"
+]
+}

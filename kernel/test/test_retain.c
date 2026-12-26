@@ -498,9 +498,11 @@ void test_retain_a_hold_refused_leaves_nothing(void) {
 
 // Two siblings claim one object and let it go, each on a CPU of its own, and the parent has room
 // for that object once. Whoever comes first pays for both, so neither is ever refused, and the
-// parent is charged once whoever goes last. Every PAIR_MEETth time each waits for the other.
+// parent is charged once whoever goes last. Every PAIR_MEETth time each waits for the other. In
+// PAIR_GOES goes: a join waits 2 s, and an emulated guest needs 1.8 for the turns of them all.
 #define PAIR       2u
-#define PAIR_TURNS 20000u
+#define PAIR_GOES  4u
+#define PAIR_TURNS 5000u
 #define PAIR_MEET  64u
 #define PAIR_PAGES 20ull
 #define PAIR_WAIT_NS 2000000000ull
@@ -510,6 +512,7 @@ static volatile u32 g_pair_at[PAIR];
 static volatile bool g_pair_exited[PAIR];
 static u32 g_pair_met[PAIR];
 static const char *g_pair_error[PAIR];
+static bool g_pair_went;
 
 static const char *pair_turn(u32 id, u32 turn) {
     struct MemoryAccount *a = g_pair_a[id];
@@ -538,11 +541,7 @@ static void pair_run(void *arg) {
     test_kthread_park_terminal(&g_pair_exited[id]);
 }
 
-void test_retain_siblings_pay_once_above(void) {
-    if (smp_cpu_online_count() < PAIR + 1u) {
-        uart_puts("    retain.siblings_pay_once_above: NOT RUN, fewer than three CPUs\n");
-        return;
-    }
+static void pair_go(void) {
     struct test_retained was = test_retained_now();
     struct MemoryAccount *p = account_child(account_root());
     TEST_ASSERT(p != NULL, "a parent");
@@ -577,4 +576,16 @@ void test_retain_siblings_pay_once_above(void) {
     account_unref(g_pair_a[1]);
     account_unref(p);
     TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
+    g_pair_went = true;
+}
+void test_retain_siblings_pay_once_above(void) {
+    if (smp_cpu_online_count() < PAIR + 1u) {
+        uart_puts("    retain.siblings_pay_once_above: NOT RUN, fewer than three CPUs\n");
+        return;
+    }
+    for (u32 go = 0; go < PAIR_GOES; go++) {
+        g_pair_went = false;
+        pair_go();
+        if (!g_pair_went) return;
+    }
 }

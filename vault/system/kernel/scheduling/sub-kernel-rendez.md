@@ -195,7 +195,8 @@ the backref stays valid until it resumes.
   reader role and parks the thread itself. The elected 9P reader holds
   `stop_unwinds` for its whole recv, because a reader parked in place would
   hold the role and freeze every survivor sharing the client; every other
-  wait inside the client sets it too. The reader unwinds at any byte of a
+  wait inside the client sets it too, and so does a wait for a fork's copy while it holds
+  other copies off ([[sub-kernel-addrspace]]). The reader unwinds at any byte of a
   frame: the client keeps what it has read (`rx_got`) and the next reader
   resumes it ([[dec-2026-10-06-seam90-unwind-any-byte]]). From 2026-07-19 to
   2026-10-06 a reader mid-frame blocked through a stop, a death and a caught

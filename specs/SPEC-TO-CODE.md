@@ -4200,7 +4200,7 @@ site:
   COW read arm's `install_prot = vma->prot & ~WRITE` is `ptew` staying FALSE.
 - **`Held(s)` / `InitShare` / `ShareIsHolderCount`** ->
   `kernel/addrspace.c::clone_one_vma`'s `clone_cursor` dedupe: ONE
-  `burrow_clone_cow` per SOURCE Burrow per fork, every later piece of the same
+  `burrow_clone_empty` per SOURCE Burrow per fork, every later piece of the same
   Burrow mapping that clone. `cow_buggy_clone_per_piece` (`Pieces = 2`) is the
   pre-B-1a clone-per-VMA shape, and it is violated by the INITIAL state -- the
   fork itself is where that bug lives. Runtime twin:
@@ -4391,7 +4391,7 @@ second invariant and why both buggy cfgs are judged on it.
   20:36Z). Witness: `anon_merge.unmap_releases_lazy_slots`.
 
 What the model cannot see, listed so the green reads no larger: one address
-space, so no fork clone of the pagemap (`pagemap_mirror` is `cow.tla`'s
+space, so no fork clone of the pagemap (`pagemap_share_leaf` is `cow.tla`'s
 territory); the pool as a second bound above `page_count`, PHYSICAL since the round-1
 close -- charged at `alloc_user_pages`, returned at `free_pages`, a mirror of
 no counter (`capacity.pool_refuses_users_keeps_tcb`: refused at exactly K
@@ -4421,6 +4421,61 @@ HOLDING -- a run that reported the counter instead would mean the model no
 longer says the counter is blind; `capacity_buggy_extend_alias.cfg` must
 violate `NoAlias` with `ChargeConserved`, `NoOrphan` and `ZeroRead` ahead of
 it and holding, and so must `capacity_buggy_extend_over_leaving.cfg`.
+
+## `fork_copy.tla` -- a fork's copy of the address space, in pieces (ARCH 6.5, I-44, 2026-12-26)
+
+**Model-first, and the code follows it.** `cow.tla` begins where a fork has
+ended, with every leaf read-only; this module is the fork itself, whose copy
+lets the space's lock go between two pieces.
+
+- **`Begin`** -- `kernel/addrspace.c::copy_begin`: the hold that sets
+  `AddrSpace.copying`. Not while another copy runs (it is this fork's turn,
+  `fork_turns.tla`), nor while something is leaving (`burrow_leaving_finish`), nor
+  while `copy_holds` counts a thread between `ExitSays` and its store, or one that
+  has waited and not had the lock. Then the fork looks again at the next tick, by
+  itself, so there is no wake here to lose. The code begins later still, when the
+  space has rested after a page fault that waited (`copy_rest_until`). That is time,
+  and the module has none: it only ever puts `Begin` off, and it ends, so what is
+  shown here holds with it. What it is for, that the access itself is made, `Pass`
+  does not say; `fork_copy.a_store_among_forks` does.
+- **`Piece`** -- `kernel/burrow.c::burrow_clone_some`, from `clone_lazy`: in one
+  hold the leaves of the piece go and its pages are shared.
+- **`Finish`**, **`Fail`** -- the last walk of `addrspace_clone`, which flags
+  the parent only for a child that lives, then `copy_end`: the mark goes and
+  every waiter is woken.
+- **`Wait`** -- `addrspace_await_copy`, for a page fault
+  (`arch/arm64/fault.c::demand_page_one`) and through `addrspace_lock_change`
+  for a call that changes the mappings: it looks and registers in one hold, then
+  sleeps. **`Pass`**: it holds copies off while it waits (`copy_holds`), so the next
+  begins only when it has had the lock. **`Park`**: a stop ends that wait
+  (`stop_unwinds`), and the thread parks (`proc_stop_sleeper_park`) holding
+  nothing off. **`Resume`**: it takes the lock and looks again.
+  `Die`: a thread that is to die does not wait, but in
+  `addrspace_lock_to_finish`, where no death reaches it. `addrspace_check_change`
+  stops the kernel at a change that did not ask.
+- **`ExitSays`**, **`ExitStore`** -- `kernel/proc.c::thread_exit_self`:
+  `addrspace_hold_copies` while the thread may sleep, then
+  `thread_clear_child_tid_handoff` when it may not, then `addrspace_let_copies`.
+  The frame of a note is another such stretch (`kernel/notes.c::notes_frame_begin`).
+- **`Store`** -- a store through a leaf that is still writable. The hardware
+  does it, and nothing stops it.
+
+## `fork_turns.tla` -- which of several forks copies the space next (ARCH 6.5, I-8, I-9, 2026-12-26)
+
+All of it is in `kernel/addrspace.c`, under the space's lock.
+
+- **`Ask`** -- `turn_join`, at the top of `copy_begin`.
+- **`Turned`**, **`Falls`** -- `turn_sleep`: `called` goes in the hold that looked, and
+  `tsleep` asks it once more (`turn_called`) under the rendezvous' lock. With no
+  deadline for one that is not the first; to the next tick for the first beside a
+  hold or a rest, whose **`Tick`** is `timerwait_tick`.
+- **`Begin`** -- the end of `copy_begin`; the turn stays in the ring.
+- **`End`** -- `copy_end`. **`Leave`**, in every action that uses it -- `turn_leave`:
+  out of the ring, and the next one called in the same hold.
+- **`Refused`**, **`Die`** -- the end of `copy_begin` that answers false.
+- **`Stop`**, **`Resume`** -- `turn_sleep`'s `stopped`: the turn goes back, the thread
+  parks (`proc_stop_sleeper_park`), and joins again behind the others.
+- **`Hold`**, **`LetGo`** -- `copy_holds` and `copy_rest_until`.
 
 ## `payer.tla` -- the payer record: pages that outlive the mapping that faulted them (vote 119, 2026-11-14)
 

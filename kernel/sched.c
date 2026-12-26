@@ -2316,8 +2316,8 @@ static int sleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
                 // vfork parent would return with its child on its stack), and
                 // only the 9P client's waits set stop_unwinds (the reader's
                 // recv, the rpc sleep, the progress park, the self-pump's wait
-                // for a reply or room, a Tversion whose caller may not park),
-                // none of which waits so.
+                // for a reply or room, a Tversion whose caller may not park)
+                // and the wait for a fork's copy, none of which waits so.
                 if (unwind == SLEEP_UNWIND_DEATH)
                     extinction("sleep_death_only: a stop-unwinding 9P wait");
                 t->stop_unwound = true;

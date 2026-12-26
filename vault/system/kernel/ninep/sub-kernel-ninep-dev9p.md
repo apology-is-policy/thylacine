@@ -394,7 +394,8 @@ under `wb_lock` ([[lock-dev9p-wb-priv]]).
 2. Weft release: ACQUIRE-load + NULL (RELEASE) → `weft_reap_unregister`
    (leave the G-3 reaper registry FIRST — after it returns no sweep holds
    the binding) → the G-2 weave clunk-unmap (pid-matched, VMA-identity
-   guarded) → `weft_binding_release`.
+   guarded; forks' copies of the space held off around it, for a refilled buffer's zero pages are
+   ordinary memory, [[sub-kernel-addrspace]]) → `weft_binding_release`.
 3. Cached-open: free `co_buf` + uncharge the global budget.
 4. Write-behind: flush the staged run (the fid must still be live for the
    flush Twrites); a failure latches and drops the run, and the close
