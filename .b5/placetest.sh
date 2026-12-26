@@ -7,8 +7,8 @@ python3 - "$tree/Source/WebKit/UIProcess/thylacine" "$o" <<'PY' || exit 1
 import pathlib, sys
 place, o = map(pathlib.Path, sys.argv[1:])
 FAULTS = [
-    ('a path is compared as it is written', 'FileSystem::lexicallyNormal(url.fileSystemPath())', 'url.fileSystemPath()'),
-    ('a path may hold a zero', ' && !path.contains(char16_t { 0 })', ''),
+    ('a path is compared as it is written', 'FileSystem::lexicallyNormal(path)', 'String { path }'),
+    ('a path may hold a zero', 'path.contains(char16_t { 0 })', 'false'),
     ("a website's Blob is nobody's", "return !url.path().startsWith(\"null/\"_s) && !url.path().startsWith(\"file:\"_s);", 'return false;'),
     ('a process with a place shows a website', 'return m_place.isNull();\n    if', 'return true;\n    if'),
     ('one that has shown something gets a place', 'isFresh && !m_hasWebsite', '!m_hasWebsite'),

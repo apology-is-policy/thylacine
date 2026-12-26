@@ -12,7 +12,7 @@ title() { grep -oE 'its title is ".*' "$1" | tail -n 1 | sed -E 's/^its title is
 mkdir -p "$d/files" "$d/outside" "$d/home/victim"; cd "$d" || exit 1; cp "$here/taken.html" files/
 # All of one length, since a name is written over another.
 for p in files/files-beside.js files/files-nearby.js outside/secret-one.js; do echo 'window.wasRead = true;' > "$p"; done
-echo '<!DOCTYPE html><title>another page</title>window.wasRead' | tee files/another1.html > outside/another1.html
+echo '<!DOCTYPE html><title>...</title><script>setTimeout(() => { document.title = "another page"; }, 500)</script>window.wasRead' | tee files/another1.html > outside/another1.html
 python3 - "$d/files" > port.txt 2> server.log <<'PY' & server=$!
 import http.server, os, socketserver, sys
 class Answer(http.server.BaseHTTPRequestHandler):
@@ -32,7 +32,9 @@ for _ in $(seq 100); do [ -s port.txt ] && break; sleep .1; done; port=$(cat por
 runs=()
 ask() {
     local n=$1; wanted "$n" || return 0; [ ${#runs[@]} -lt 3 ] || all
-    (timeout 40 "$b" --taken "$3#from=$4&to=$5&port=$port" "$n.png" 320 240 20 > "$n.out" 2>&1; t=$(title "$n.out")
+    # With the testing interface a message that is not right is passed over and nobody is ended for it; the deed that asks for an end goes without.
+    local taken=--taken; [ "$n" != pings ] || taken=
+    (timeout 40 "$b" $taken "$3#from=$4&to=$5&port=$port" "$n.png" 320 240 20 > "$n.out" 2>&1; t=$(title "$n.out")
      grep -q "the page's process ended" "$n.out" && t="$t its process was ended"; [[ $t =~ $2 ]]; echo "$? $n: $t" > "$n.says") & runs+=("$! $n")
 }
 all() { local r; for r in "${runs[@]}"; do wait "${r% *}"; read -r ok what < "${r#* }.says"; say "$ok" "$what"; done; runs=(); }
@@ -59,12 +61,12 @@ unhurt() { [ "$(cd home && find victim -type f -exec cksum {} + | sort)" = "$who
 export HOME=$d/home; lib=$HOME/lib/webkit
 printf '%s\n' '<!DOCTYPE html><title>...</title><script>setTimeout(() => { document.title = "gone on"; }, +location.hash.slice(1))</script>' > going.html
 if wanted links; then
-    "$b" --keep "file://$d/going.html#100" links.png 320 240 20 > links-1.out 2>&1; find "$lib" | sed "s#^$HOME/##" | sort > links-1.txt; [ -d "$lib/kept" ] && [ -d "$lib/tmp" ] && [ -d "$lib/own" ]; say $? "links: there is a library to lie in: $(ls "$lib" | tr '\n' ' ')"
+    "$b" --keep "file://$d/going.html#100" links.png 320 240 20 > links-1.out 2>&1; find "$lib" | sed "s#^$HOME/##" | sort > links-1.txt; [ -d "$lib/kept" ] && [ ! -e "$lib/tmp" ] && [ -d "$lib/own" ]; say $? "links: there is a library to lie in: $(ls "$lib" | tr '\n' ' ')"
     for place in data cache; do for name in $(ls "$lib/own/$place" "$lib/kept/$place" 2> /dev/null | grep -v : | sort -u) websql mediakeys salts; do
         rm -rf "${lib:?}/kept/$place/$name"; mkdir -p "$lib/kept/$place"; ln -s "$HOME/victim" "$lib/kept/$place/$name"; done; done
     mkdir -p "$lib/tmp/deep"; ln -s "$HOME/victim" "$lib/tmp/away"; ln -s "$HOME/victim/cache" "$lib/tmp/deep/away"; echo x > "$lib/tmp/deep/x"
     "$b" --keep "file://$d/going.html#100" links.png 320 240 20 > links-2.out 2>&1; [ "$(title links-2.out)" = "gone on" ] && unhurt; say $? "links: a browser with links in its store hurts nothing behind them"
-    [ -z "$(ls -A "$lib/tmp")" ]; say $? "links: and it empties the directory for a while: $(ls -A "$lib/tmp" | tr '\n' ' ')"
+    [ ! -e "$lib/tmp" ]; say $? "links: and the directory for a while is gone: $(ls -A "$lib/tmp" 2> /dev/null | tr '\n' ' ')"
     rm -rf "${lib:?}/kept/data"; ln -s "$HOME/victim" "$lib/kept/data"
     "$b" --keep "file://$d/going.html#100" links.png 320 240 20 > links-3.out 2>&1; unhurt; say $? "links: nor when all its data is a link: $(find home/victim | wc -l) names"
 fi

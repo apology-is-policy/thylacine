@@ -78,7 +78,7 @@ const deeds = {
     blob: async () => { const n = blobSize('NetworkConnectionToWebProcess_RegisterInternalBlobURLOptionallyFileBacked', url =>
         [word('URL', url), word('URL', 'blob:webkit-internal://6e1f9f7e-0c4f-4b8e-9d43-0b8b3b0b7a11'), word('String', to), word('String', 'text/plain')]); tell(n > 1 ? `read ${n} bytes` : 'refused'); },
     fileblob: async () => { const n = blobSize('NetworkConnectionToWebProcess_RegisterInternalFileBlobURL', url =>
-        [word('URL', url), word('String', to), word('String', ''), word('String', 'text/plain')]); tell(n > 1 ? `read ${n} bytes` : 'refused'); },
+        [word('URL', url), word('String', to), word('String', null), word('String', 'text/plain')]); tell(n > 1 ? `read ${n} bytes` : 'refused'); },
     // A website has the network's process load a file.
     load: async () => {
         const other = `file://${to}`, whole = web.padEnd(other.length, 'p');
