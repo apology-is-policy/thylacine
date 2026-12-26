@@ -139,6 +139,7 @@ mirrors:
   - "tools/interactive/ls-halcyon.exp"
   - "tools/interactive/pty-4.exp"
   - "tools/interactive/pty-susp-pouch.exp"
+  - "tools/interactive/pty-susp-wait.exp"
   - "tools/interactive/r5f9-ash.exp"
   - "tools/test-smp-classify.sh (the classifier's own fixtures — both literals)"
   - "tools/testdata/smp-classify/real-pass-harness.log (a classifier input fixture)"

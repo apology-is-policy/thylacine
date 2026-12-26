@@ -32,6 +32,13 @@
 // it held the terminal would fall silent then whether or not it was ever
 // parked, and its silence would say nothing about the stop.
 //
+// `pouch-hello-susp ppoll` (tools/interactive/pty-susp-wait.exp) holds the stop back
+// itself: it blocks SIGTSTP, waits until one is pending, and calls ppoll with an empty
+// mask, which lets it in.
+//   SUSP-MASKED            SIGTSTP is blocked, and the key may come
+//   SUSP-HELD              it is pending, and the program still runs
+//   SUSP-PAST <rc>         ppoll has answered: 0, at its deadline, after the resume
+//
 // THE COUNTER IS THE POINT, not decoration. Proving "^Z stopped it" needs a
 // NEGATIVE assertion (no output while stopped), and a negative is satisfied by
 // a fixture that broke for any other reason -- a crash, a failed spawn, a shell
@@ -60,8 +67,12 @@
 // either, so the vehicle cannot introduce a phantom that looks like a kernel
 // resume bug.
 
+#define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -78,11 +89,39 @@ static void tick_sleep(void) {
     }
 }
 
-int main(void) {
+// A minute for the key, past the scenario's own limit, so that a program nobody
+// drives does not stay.
+#define HELD_TICKS_MAX 240
+// The program goes on for this many ticks with the stop pending.
+#define HOLD_TICKS     3
+
+static int stop_by_ppoll(void) {
+    sigset_t tstp, pending, none;
+    sigemptyset(&tstp);
+    sigaddset(&tstp, SIGTSTP);
+    sigemptyset(&none);
+    if (sigprocmask(SIG_BLOCK, &tstp, NULL) != 0) return 3;
+    printf("SUSP-MASKED\n");
+    for (int n = 0;; n++) {
+        if (sigpending(&pending) != 0 || n == HELD_TICKS_MAX) return 3;
+        if (sigismember(&pending, SIGTSTP) == 1) break;
+        tick_sleep();
+    }
+    for (int n = 0; n < HOLD_TICKS; n++) tick_sleep();
+    printf("SUSP-HELD\n");
+    struct timespec limit = { .tv_sec = 4, .tv_nsec = 0 };
+    int r = ppoll(NULL, 0, &limit, &none);
+    printf("SUSP-PAST %d\n", r);
+    return r == 0 ? 0 : 3;
+}
+
+int main(int argc, char **argv) {
     // Unbuffered: a stopped process must produce NO bytes, and stdio holding a
     // full buffer that flushes on resume would forge exactly the output the
     // scenario reads as "it never stopped".
     setvbuf(stdout, NULL, _IONBF, 0);
+
+    if (argc > 1 && strcmp(argv[1], "ppoll") == 0) return stop_by_ppoll();
 
     printf("SUSP-READY\n");
 
