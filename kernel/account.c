@@ -400,7 +400,10 @@ struct tightest {
 
 static void tighten(struct tightest *t, u32 cls, u32 level, u64 room, u64 target) {
     if (level < t->level || (level == t->level && room >= t->room)) return;
-    *t = (struct tightest){ .level = level, .cls = cls, .room = room, .target = target };
+    t->level = level;
+    t->cls = cls;
+    t->room = room;
+    t->target = target;
 }
 
 // Each class reads up to its nearest limit and no further, so an account with limits of its own
