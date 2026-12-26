@@ -1,5 +1,5 @@
 // Host tests: the real dlmalloc over the real Reservations, with a backend that
-// models the kernel's three calls on host memory.
+// models the kernel's four calls on host memory.
 //
 // Run: cd usr && cargo test -p thyla-heap --target aarch64-apple-darwin
 //
@@ -8,6 +8,10 @@
 // after a detach shows up in the dead range at the end. It refuses a decommit or a
 // detach outside a single live mapping, which the heap never needs; a refusal
 // there is a bookkeeping bug surfacing, not a kernel rule being modelled.
+//
+// It counts the pages that are committed and refuses past a limit, whole. A page that is
+// not committed holds nothing but what the backend put there: a store to one, which would
+// end a program at a limit, is found at the end of a test.
 
 extern crate std;
 
@@ -37,6 +41,10 @@ struct Mock {
     maps: Mutex<Vec<Map>>,
     decommitted: AtomicUsize,
     reserves: AtomicUsize,
+    // By page of the arena, and how many; under one lock.
+    committed: Mutex<(Vec<bool>, usize)>,
+    limit: AtomicUsize,
+    commits: AtomicUsize,
 }
 
 const ARENA: usize = 1 << 30;
@@ -55,7 +63,45 @@ impl Mock {
             maps: Mutex::new(Vec::new()),
             decommitted: AtomicUsize::new(0),
             reserves: AtomicUsize::new(0),
+            committed: Mutex::new((std::vec![false; ARENA / PAGE], 0)),
+            limit: AtomicUsize::new(usize::MAX),
+            commits: AtomicUsize::new(0),
         }))
+    }
+
+    fn pages(&self, va: usize, len: usize) -> core::ops::Range<usize> {
+        (va - self.arena) / PAGE..(va + len - self.arena) / PAGE
+    }
+
+    // The bytes that are committed.
+    fn cost(&self) -> usize {
+        self.committed.lock().unwrap().1 * PAGE
+    }
+
+    // Room for `bytes` more than what is committed now.
+    fn leave(&self, bytes: usize) {
+        self.limit.store((self.cost() + bytes) / PAGE, Ordering::SeqCst);
+    }
+
+    fn uncommit(&self, va: usize, len: usize) {
+        let mut c = self.committed.lock().unwrap();
+        for i in self.pages(va, len) {
+            c.1 -= c.0[i] as usize;
+            c.0[i] = false;
+        }
+    }
+
+    // No page of a live mapping holds anything unless it was committed.
+    fn assert_uncommitted_untouched(&self) {
+        let c = self.committed.lock().unwrap();
+        for m in self.maps.lock().unwrap().iter().filter(|m| m.live) {
+            for i in self.pages(m.base, m.len).filter(|&i| !c.0[i]) {
+                let at = self.arena + i * PAGE;
+                let page = unsafe { core::slice::from_raw_parts(at as *const u8, PAGE) };
+                let whole = page.iter().all(|&b| b == page[0]);
+                assert!(whole && (page[0] == 0 || page[0] == POISON), "a store to {:#x}, not committed", at);
+            }
+        }
     }
 
     fn live_maps(&self) -> usize {
@@ -120,6 +166,25 @@ impl Backend for Mock {
         Some(cand)
     }
 
+    fn commit(&self, va: usize, len: usize) -> bool {
+        let maps = self.maps.lock().unwrap();
+        assert!(len != 0 && va.is_multiple_of(PAGE) && len.is_multiple_of(PAGE));
+        assert!(maps.iter().any(|m| m.live && va >= m.base && va + len <= m.base + m.len));
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        let mut c = self.committed.lock().unwrap();
+        let lacks = self.pages(va, len).filter(|&i| !c.0[i]).count();
+        if c.1 + lacks > self.limit.load(Ordering::SeqCst) {
+            return false;
+        }
+        c.1 += lacks;
+        for i in self.pages(va, len) {
+            if !core::mem::replace(&mut c.0[i], true) {
+                unsafe { ptr::write_bytes((self.arena + i * PAGE) as *mut u8, 0, PAGE) };
+            }
+        }
+        true
+    }
+
     fn decommit(&self, va: usize, len: usize) -> bool {
         if len == 0 || !va.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
             return false;
@@ -129,6 +194,7 @@ impl Backend for Mock {
             return false;
         }
         unsafe { ptr::write_bytes(va as *mut u8, POISON, len) };
+        self.uncommit(va, len);
         self.decommitted.fetch_add(len, Ordering::SeqCst);
         true
     }
@@ -143,6 +209,7 @@ impl Backend for Mock {
             None => return false,
         };
         unsafe { ptr::write_bytes(va as *mut u8, POISON, len) };
+        self.uncommit(va, len);
         let (base, end) = (maps[i].base, maps[i].base + maps[i].len);
         maps[i] = Map { base: va, len, live: false };
         if va > base {
@@ -429,7 +496,7 @@ fn direct_realloc_keeps_shrinks_in_place_and_moves_to_grow() {
 }
 
 // A backend that reads the footprint, as a peer thread would, at each direct
-// block's reserve and detach: the heap's lock must be free there, and the block
+// block's reserve, commit and detach: the heap's lock must be free there, and the block
 // counted.
 #[derive(Clone, Copy)]
 struct Watcher;
@@ -438,6 +505,7 @@ static WATCHED: Heap<Watcher> = Heap::new(Watcher);
 static WATCHED_MOCK: std::sync::OnceLock<&'static Mock> = std::sync::OnceLock::new();
 const LOCK_HELD: usize = usize::MAX;
 static AT_RESERVE: AtomicUsize = AtomicUsize::new(0);
+static AT_COMMIT: AtomicUsize = AtomicUsize::new(0);
 static AT_DETACH: AtomicUsize = AtomicUsize::new(0);
 
 fn watched_footprint() -> usize {
@@ -451,6 +519,10 @@ impl Backend for Watcher {
     fn reserve(&self, len: usize, align_log2: u32) -> Option<usize> {
         AT_RESERVE.store(watched_footprint(), Ordering::SeqCst);
         WATCHED_MOCK.get().unwrap().reserve(len, align_log2)
+    }
+    fn commit(&self, va: usize, len: usize) -> bool {
+        AT_COMMIT.store(watched_footprint(), Ordering::SeqCst);
+        WATCHED_MOCK.get().unwrap().commit(va, len)
     }
     fn decommit(&self, va: usize, len: usize) -> bool {
         WATCHED_MOCK.get().unwrap().decommit(va, len)
@@ -468,6 +540,7 @@ fn a_direct_block_is_counted_for_as_long_as_it_is_held() {
     let p = unsafe { WATCHED.alloc(l) };
     assert!(!p.is_null());
     assert_eq!(AT_RESERVE.load(Ordering::SeqCst), DIRECT_MIN, "the block was reserved before it was counted");
+    assert_eq!(AT_COMMIT.load(Ordering::SeqCst), DIRECT_MIN, "its pages were asked for before it was counted");
     unsafe { WATCHED.dealloc(p, l) };
     assert_eq!(AT_DETACH.load(Ordering::SeqCst), DIRECT_MIN, "the block was uncounted before it was detached");
     assert_eq!(WATCHED.footprint(), 0);
@@ -500,6 +573,9 @@ impl Backend for Nester {
             assert!(unsafe { NESTED.alloc(half_of_everything()) }.is_null());
         }
         None
+    }
+    fn commit(&self, _va: usize, _len: usize) -> bool {
+        false
     }
     fn decommit(&self, _va: usize, _len: usize) -> bool {
         false
@@ -575,6 +651,7 @@ fn churn_keeps_every_block_intact_and_gives_everything_back() {
             live[i] = (q, nl, k);
         }
     }
+    m.assert_uncommitted_untouched();
     for (p, l, key) in live.drain(..) {
         unsafe {
             check(p, l.size(), key);
@@ -585,5 +662,171 @@ fn churn_keeps_every_block_intact_and_gives_everything_back() {
     assert!(h.footprint() <= TRIMMED, "footprint {} after the churn drained", h.footprint());
     assert_eq!(h.reservations(), 1);
     assert_eq!(m.live_maps(), 1);
+    assert_eq!(h.footprint(), m.cost(), "the footprint is not what is committed");
     m.assert_dead_untouched();
+    m.assert_uncommitted_untouched();
+}
+
+// Blocks until one is refused.
+unsafe fn until_refused(h: &Heap<&'static Mock>, l: Layout) -> Vec<*mut u8> {
+    let mut held = Vec::new();
+    loop {
+        let p = h.alloc(l);
+        if p.is_null() {
+            return held;
+        }
+        fill(p, l.size(), held.len());
+        held.push(p);
+    }
+}
+
+#[test]
+fn a_refused_carve_is_a_null_block_and_costs_nothing() {
+    let (m, h) = heap(4 * MIB);
+    let l = Layout::from_size_align(10 * KIB, 8).unwrap();
+    m.limit.store(15, Ordering::SeqCst);
+    assert!(unsafe { h.alloc(l) }.is_null(), "a granule is sixteen pages");
+    let left = (h.reservations(), m.live_maps(), h.footprint(), m.cost());
+    assert_eq!(left, (0, 0, 0, 0), "the reservation of a refused carve stayed");
+
+    // Past the first reservation, so that both ways of carving meet the limit.
+    for limit in [MIB, 6 * MIB] {
+        m.limit.store(limit / PAGE, Ordering::SeqCst);
+        let held = unsafe { until_refused(&h, l) };
+        assert!(held.len() * l.size() > limit * 9 / 10, "{} blocks in {}", held.len(), limit);
+        assert_eq!(h.footprint(), m.cost());
+        assert_eq!(m.live_maps(), h.reservations());
+        for (k, &p) in held.iter().enumerate() {
+            unsafe { check(p, l.size(), k) };
+        }
+        unsafe { h.dealloc(held[7], l) };
+        let again = unsafe { h.alloc(l) };
+        assert!(!again.is_null(), "a block that was freed is there for the next");
+        unsafe { h.dealloc(again, l) };
+        for (k, &p) in held.iter().enumerate().filter(|&(k, _)| k != 7) {
+            unsafe { check(p, l.size(), k) };
+            unsafe { h.dealloc(p, l) };
+        }
+        h.trim();
+        assert!(h.footprint() <= TRIMMED);
+        assert_eq!(h.footprint(), m.cost());
+    }
+    m.assert_dead_untouched();
+    m.assert_uncommitted_untouched();
+}
+
+#[test]
+fn a_refused_direct_block_gives_its_reservation_back() {
+    let (m, h) = heap(RESERVATION_LEN);
+    let l = Layout::from_size_align(MIB, 8).unwrap();
+    m.limit.store((2 * MIB - PAGE) / PAGE, Ordering::SeqCst);
+    let p = unsafe { h.alloc(l) };
+    assert!(!p.is_null());
+    unsafe { fill(p, l.size(), 1) };
+    let commits = m.commits.load(Ordering::SeqCst);
+    assert!(unsafe { h.alloc(l) }.is_null(), "a page short of two");
+    assert_eq!(m.commits.load(Ordering::SeqCst), commits + 1, "asked again with nothing given back");
+    assert!(unsafe { h.realloc(p, l, 2 * MIB) }.is_null());
+    assert_eq!((m.live_maps(), h.footprint(), m.cost()), (1, MIB, MIB));
+    unsafe { check(p, l.size(), 1) };
+    m.leave(MIB);
+    let q = unsafe { h.alloc(l) };
+    assert!(!q.is_null(), "with the page it fits");
+    unsafe { h.dealloc(q, l) };
+    unsafe { h.dealloc(p, l) };
+    assert_eq!((m.live_maps(), h.footprint(), m.cost()), (0, 0, 0));
+}
+
+#[test]
+fn the_ballast_is_spent_once_on_the_allocation_that_was_refused() {
+    const BALLAST: usize = 2 * MIB;
+    for l in [Layout::from_size_align(10 * KIB, 8).unwrap(), Layout::from_size_align(300 * KIB, 8).unwrap()] {
+        let (m, h) = heap(RESERVATION_LEN);
+        assert_eq!(h.ballast(), 0);
+        m.limit.store((MIB) / PAGE, Ordering::SeqCst);
+        assert!(!h.lay_ballast(BALLAST), "there is no room for one");
+        assert_eq!((h.ballast(), h.footprint(), m.live_maps()), (0, 0, 0));
+        m.limit.store((BALLAST + MIB) / PAGE, Ordering::SeqCst);
+        assert!(h.lay_ballast(BALLAST));
+        let commits = m.commits.load(Ordering::SeqCst);
+        assert!(h.lay_ballast(BALLAST) && m.commits.load(Ordering::SeqCst) == commits, "a second is the first");
+        assert_eq!((h.ballast(), h.footprint(), m.cost()), (BALLAST, BALLAST, BALLAST));
+
+        let mut held = Vec::new();
+        while h.ballast() != 0 {
+            let p = unsafe { h.alloc(l) };
+            assert!(!p.is_null(), "refused with a ballast at hand");
+            unsafe { fill(p, l.size(), held.len()) };
+            held.push(p);
+        }
+        let used = held.len() * l.size();
+        assert!(used > MIB * 7 / 10 && used < MIB + l.size() + 64 * KIB, "spent after {} bytes", used);
+        assert_eq!(h.footprint(), m.cost(), "the ballast went back to the system");
+        assert!(!h.lay_ballast(BALLAST), "no room for another");
+
+        // The ballast's room, and then a refusal is one.
+        held.extend(unsafe { until_refused(&h, l) });
+        assert!(held.len() * l.size() > (BALLAST + MIB) * 7 / 10);
+        for (k, &p) in held.iter().enumerate() {
+            if k < used / l.size() {
+                unsafe { check(p, l.size(), k) };
+            }
+            unsafe { h.dealloc(p, l) };
+        }
+        h.trim();
+        assert!(h.lay_ballast(BALLAST), "with room again there is another");
+        assert_eq!(h.ballast(), BALLAST);
+        m.assert_dead_untouched();
+        m.assert_uncommitted_untouched();
+    }
+}
+
+// A backend with a peer thread that comes in at a commit: it is refused beside the one that
+// is, and spends the ballast first; or it lays a ballast while one is being laid.
+#[derive(Clone, Copy)]
+struct Pair;
+
+static PAIRED: Heap<Pair> = Heap::new(Pair);
+static PAIRED_MOCK: std::sync::OnceLock<&'static Mock> = std::sync::OnceLock::new();
+static PAIRED_PEER: AtomicUsize = AtomicUsize::new(0);
+const PAIRED_ARMED: usize = 1;
+static PAIRED_LAYS: AtomicUsize = AtomicUsize::new(0);
+
+impl Backend for Pair {
+    fn reserve(&self, len: usize, align_log2: u32) -> Option<usize> {
+        PAIRED_MOCK.get().unwrap().reserve(len, align_log2)
+    }
+    fn commit(&self, va: usize, len: usize) -> bool {
+        if PAIRED_LAYS.swap(0, Ordering::SeqCst) != 0 {
+            assert!(PAIRED.lay_ballast(MIB));
+        }
+        let done = PAIRED_MOCK.get().unwrap().commit(va, len);
+        if !done && PAIRED_PEER.swap(0, Ordering::SeqCst) == PAIRED_ARMED {
+            let p = unsafe { PAIRED.alloc(Layout::from_size_align(DIRECT_MIN, 8).unwrap()) };
+            PAIRED_PEER.store(p as usize, Ordering::SeqCst);
+        }
+        done
+    }
+    fn decommit(&self, va: usize, len: usize) -> bool {
+        PAIRED_MOCK.get().unwrap().decommit(va, len)
+    }
+    fn detach(&self, va: usize, len: usize) -> bool {
+        PAIRED_MOCK.get().unwrap().detach(va, len)
+    }
+}
+
+#[test]
+fn a_ballast_beside_a_peer_is_one_and_is_worth_another_ask_when_it_is_spent() {
+    let m = *PAIRED_MOCK.get_or_init(Mock::new);
+    let l = Layout::from_size_align(DIRECT_MIN, 8).unwrap();
+    PAIRED_LAYS.store(1, Ordering::SeqCst);
+    assert!(PAIRED.lay_ballast(2 * MIB));
+    assert_eq!((PAIRED.ballast(), PAIRED.footprint(), m.cost()), (MIB, MIB, MIB), "two that are laid at once are one");
+    m.leave(0);
+    PAIRED_PEER.store(PAIRED_ARMED, Ordering::SeqCst);
+    let p = unsafe { PAIRED.alloc(l) };
+    assert!(PAIRED_PEER.load(Ordering::SeqCst) > PAIRED_ARMED, "fixture: the peer got its block from the ballast");
+    assert_eq!(PAIRED.ballast(), 0);
+    assert!(!p.is_null(), "refused with three quarters of the ballast free");
+    assert_eq!(m.cost(), 2 * DIRECT_MIN);
 }

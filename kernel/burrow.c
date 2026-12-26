@@ -2194,11 +2194,11 @@ static int stock_more(struct AddrSpace *as, struct user_stock *stock, u32 pages,
     // Nobody is short of what the machine never had; and an exempt program, which nothing
     // refuses, does not empty the machine to learn that it cannot have it.
     const bool absurd = pages > (exempt ? phys_free_pages() : capacity_pool_pages());
-    const bool paid = !absurd && addrspace_charge_pages(as, charged, exempt);
+    // Nothing is asked for nothing: the space or the account may be past a limit that came later.
+    const bool paid = !absurd && (charged == 0 || addrspace_charge_pages(as, charged, exempt));
     if (paid) stock->charged += charged;
     spin_unlock(&as->lock);
     if (!paid) return -(int)T_E_NOMEM;
-    // Nothing is asked for nothing: the account may be past a limit that was lowered.
     if (pages != 0 && !user_pages_pay(payer, pages, exempt)) return -(int)T_E_NOMEM;
     for (u32 got = 0; got < pages; got++) {
         const bool dies = got > 0 && sched_loop_pause(got - 1u);
@@ -2270,7 +2270,8 @@ int burrow_commit(struct Proc *p, u64 vaddr, size_t length) {
 
     spin_lock(&as->lock);
     // All of the range is in the space's count in the end, so this bounds the looks too.
-    const u64 most = exempt ? phys_total_pages() : as->page_budget;
+    const u32 had = __atomic_load_n(&as->page_count, __ATOMIC_ACQUIRE);
+    const u64 most = exempt ? phys_total_pages() : had > as->page_budget ? had : as->page_budget;
     int rc = !commit_admits_in(as, vaddr, end) ? -(int)T_E_INVAL
            : length / PAGE_SIZE > most         ? -(int)T_E_NOMEM : 0;
     if (rc != 0) {

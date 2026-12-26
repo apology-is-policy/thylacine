@@ -8,6 +8,11 @@
 //! memory back: dlmalloc's trim decommits the top segment's tail and releases a
 //! reservation it has emptied, and a direct block takes its pages with it.
 //!
+//! What the heap hands out is committed first: a reservation costs address space
+//! only, and its pages are charged at their first touch, where a refusal ends the
+//! program. So a refusal is met here, as a null allocation (SHARED-MEMORY-ACCOUNTING
+//! 21). [`Heap::lay_ballast`] is for a program that has to live past one.
+//!
 //! The kernel calls belong to a [`Backend`]. libthyla-rs supplies the
 //! syscalls; a host test supplies its own, so what it measures is the guest's
 //! policy.
@@ -33,7 +38,7 @@ pub const DIRECT_MIN: usize = 256 * 1024;
 /// The first reservation's length. Each reservation opened while others are
 /// live doubles it, up to [`RESERVATION_DOUBLINGS`] times, so a heap of any
 /// size stays a handful of segments. A reservation costs address space only:
-/// its pages are charged when they are touched.
+/// its pages are charged when they are committed, a carve at a time.
 pub const RESERVATION_LEN: usize = 256 << 20;
 
 /// 256 MiB doubled seventeen times is 32 TiB: seventeen reservations reach
@@ -52,6 +57,9 @@ pub trait Backend {
     /// A lazy, read-write, demand-zero reservation of `len` bytes (a page
     /// multiple), its base aligned to `2^align_log2` (0 means a page).
     fn reserve(&self, len: usize, align_log2: u32) -> Option<usize>;
+    /// Pay for every page of `[va, va + len)`, part of a reservation, and have it
+    /// there: no write to it is refused from now on.
+    fn commit(&self, va: usize, len: usize) -> bool;
     /// Return the pages of `[va, va + len)`. The range stays reserved and reads
     /// as zero when it is next touched.
     fn decommit(&self, va: usize, len: usize) -> bool;
@@ -62,6 +70,9 @@ pub trait Backend {
 impl<T: Backend + ?Sized> Backend for &T {
     fn reserve(&self, len: usize, align_log2: u32) -> Option<usize> {
         (**self).reserve(len, align_log2)
+    }
+    fn commit(&self, va: usize, len: usize) -> bool {
+        (**self).commit(va, len)
     }
     fn decommit(&self, va: usize, len: usize) -> bool {
         (**self).decommit(va, len)
@@ -108,7 +119,19 @@ struct Table {
     direct: usize,
     /// The most `carved + direct` has been since the last reset.
     peak: usize,
+    /// The ballast, a direct block that nobody was given; `len` is 0 without one.
+    ballast: Direct,
+    /// How often a ballast has gone back to the system.
+    spent: usize,
 }
+
+#[derive(Clone, Copy)]
+struct Direct {
+    base: usize,
+    len: usize,
+}
+
+const NO_BALLAST: Direct = Direct { base: 0, len: 0 };
 
 impl Table {
     fn grew(&mut self) {
@@ -150,6 +173,8 @@ impl<B> Reservations<B> {
                 carved: 0,
                 direct: 0,
                 peak: 0,
+                ballast: NO_BALLAST,
+                spent: 0,
             }),
         }
     }
@@ -179,16 +204,17 @@ impl<B> Reservations<B> {
     }
 
     /// Count a direct block, unless the footprint would pass `isize::MAX`: no
-    /// system holds that much, and past it the counts could overflow.
-    fn add_direct(&self, len: usize) -> bool {
+    /// system holds that much, and past it the counts could overflow. Returns how
+    /// many ballasts were spent by then.
+    fn add_direct(&self, len: usize) -> Option<usize> {
         let mut t = self.table.borrow_mut();
         match t.carved.checked_add(t.direct).and_then(|f| f.checked_add(len)) {
             Some(f) if f <= isize::MAX as usize => {
                 t.direct += len;
                 t.grew();
-                true
+                Some(t.spent)
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -198,6 +224,23 @@ impl<B> Reservations<B> {
 }
 
 impl<B: Backend> Reservations<B> {
+    /// Whether a commit refused since `spent` was read is worth asking for again:
+    /// the ballast goes back now, or has gone back meanwhile for another thread.
+    fn spend_ballast(&self, t: &mut Table, spent: usize) -> bool {
+        let Direct { base, len } = t.ballast;
+        if len != 0 && self.backend.detach(base, len) {
+            t.ballast = NO_BALLAST;
+            t.direct -= len;
+            t.spent += 1;
+        }
+        t.spent != spent
+    }
+
+    fn commit(&self, t: &mut Table, va: usize, len: usize) -> bool {
+        let spent = t.spent;
+        self.backend.commit(va, len) || (self.spend_ballast(t, spent) && self.backend.commit(va, len))
+    }
+
     fn carve(&self, size: usize) -> Option<usize> {
         if size == 0 || !size.is_multiple_of(PAGE) {
             return None;
@@ -205,11 +248,13 @@ impl<B: Backend> Reservations<B> {
         let mut t = self.table.borrow_mut();
         if t.n > 0 {
             let latest = t.n - 1;
-            let r = &mut t.live[latest];
+            let Reservation { base, len, bump: va } = t.live[latest];
             // Strictly more room than asked: see the type's comment.
-            if r.base + r.len - r.bump > size {
-                let va = r.bump;
-                r.bump += size;
+            if base + len - va > size {
+                if !self.commit(&mut t, va, size) {
+                    return None;
+                }
+                t.live[latest].bump += size;
                 t.carved += size;
                 t.grew();
                 return Some(va);
@@ -230,6 +275,10 @@ impl<B: Backend> Reservations<B> {
             }
             len = cmp::max(len / 2 / PAGE * PAGE, least);
         };
+        if !self.commit(&mut t, base, size) {
+            self.backend.detach(base, len);
+            return None;
+        }
         let n = t.n;
         t.live[n] = Reservation { base, len, bump: base + size };
         t.n += 1;
@@ -307,7 +356,7 @@ unsafe impl<B: Backend + Send> Allocator for Reservations<B> {
         true
     }
 
-    // A carve is either never touched or decommitted since it was last used.
+    // A carve was never committed before, or decommitted since it was last used.
     fn allocates_zeros(&self) -> bool {
         true
     }
@@ -339,9 +388,9 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         }
     }
 
-    /// The bytes the heap holds from the system: dlmalloc's segments plus the
-    /// direct blocks. A reader on any thread never sees less than the heap
-    /// holds, and the kernel's count of its touched pages is at most this.
+    /// The bytes the heap holds from the system: dlmalloc's segments, the direct
+    /// blocks and the ballast. All of them are committed, so this is what the heap
+    /// costs, and a reader on any thread never sees less.
     pub fn footprint(&self) -> usize {
         self.small.lock().allocator().footprint()
     }
@@ -370,6 +419,39 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         unsafe { self.small.lock().trim(0) }
     }
 
+    /// Commit `size` bytes, rounded up to a page, that nobody is given. When the
+    /// system refuses memory the heap gives them back, once, and asks again: so the
+    /// allocation that met the limit succeeds, and the program finds the ballast gone
+    /// ([`Heap::ballast`]) at a place of its own choosing. True when there is a ballast,
+    /// one that was laid before included.
+    pub fn lay_ballast(&self, size: usize) -> bool {
+        if self.ballast() != 0 {
+            return true;
+        }
+        let va = self.direct_alloc(size, PAGE);
+        if va.is_null() {
+            return false;
+        }
+        let laid = Direct { base: va as usize, len: page_round(size).unwrap_or(0) };
+        let small = self.small.lock();
+        let mut t = small.allocator().table.borrow_mut();
+        let first = t.ballast.len == 0;
+        if first {
+            t.ballast = laid;
+        }
+        drop(t);
+        drop(small);
+        if !first {
+            self.direct_free(va, size);
+        }
+        true
+    }
+
+    /// The bytes of the ballast; 0 before one is laid and once the heap has used it.
+    pub fn ballast(&self) -> usize {
+        self.small.lock().allocator().table.borrow().ballast.len
+    }
+
     fn direct_alloc(&self, size: usize, align: usize) -> *mut u8 {
         let len = match page_round(size) {
             Some(len) => len,
@@ -378,16 +460,24 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         let align_log2 = if align > PAGE { align.trailing_zeros() } else { 0 };
         // Counted before the reservation exists, as a free uncounts only after
         // the detach, so the footprint is never below what the heap holds.
-        if !self.small.lock().allocator().add_direct(len) {
+        let Some(spent) = self.small.lock().allocator().add_direct(len) else {
             return ptr::null_mut();
-        }
-        match self.backend.reserve(len, align_log2) {
-            Some(va) => va as *mut u8,
-            None => {
-                self.small.lock().allocator().sub_direct(len);
-                ptr::null_mut()
+        };
+        if let Some(va) = self.backend.reserve(len, align_log2) {
+            if self.backend.commit(va, len) || (self.spend_ballast(spent) && self.backend.commit(va, len)) {
+                return va as *mut u8;
             }
+            self.backend.detach(va, len);
         }
+        self.small.lock().allocator().sub_direct(len);
+        ptr::null_mut()
+    }
+
+    fn spend_ballast(&self, spent: usize) -> bool {
+        let small = self.small.lock();
+        let r = small.allocator();
+        let mut t = r.table.borrow_mut();
+        r.spend_ballast(&mut t, spent)
     }
 
     fn direct_free(&self, p: *mut u8, size: usize) {
@@ -429,7 +519,7 @@ unsafe impl<B: Backend + Copy + Send + Sync> GlobalAlloc for Heap<B> {
         }
     }
 
-    // A direct block is a fresh reservation, so it is zero already.
+    // A direct block is a fresh reservation, and what a commit puts there is zero.
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if is_direct(layout.size(), layout.align()) {
             self.direct_alloc(layout.size(), layout.align())

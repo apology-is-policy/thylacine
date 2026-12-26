@@ -437,6 +437,18 @@ void test_long_loops_decommit(void) {
     TEST_ASSERT(err == NULL, err);
 }
 
+static bool ll_commit(struct Proc *self, size_t pages) {
+    s64 va = sys_burrow_attach_lazy_for_proc(self, pages * PAGE_SIZE);
+    bool made = va > 0 && sys_burrow_commit_for_proc(self, (u64)va, pages * PAGE_SIZE) == 0;
+    ll_live_on(self);
+    return va > 0 && sys_burrow_detach_for_proc(self, (u64)va, pages * PAGE_SIZE) == 0 && made;
+}
+void test_long_loops_commit(void) {
+    static const struct ll_case c = { ll_commit, false };
+    const char *err = ll_judge(&c);
+    TEST_ASSERT(err == NULL, err);
+}
+
 void test_long_loops_detach(void) {
     static const struct ll_case c = { ll_detach, true };
     const char *err = ll_judge(&c);

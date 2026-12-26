@@ -38,7 +38,7 @@ STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states, expected generated states ("-" = do not pin)
 CLEAN="capacity:121841:1219489
-capacity_commit:-:-"
+capacity_commit:4605094:43001994"
 
 # buggy: cfg, invariant that must be the one reported
 BUGGY="capacity_buggy_replace_orphans:NoOrphan
