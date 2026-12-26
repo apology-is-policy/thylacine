@@ -656,7 +656,7 @@ static void commit(int s) {
     const bool alone = g_calls == calls && g_ended_inside == ended;
     const u64 over = g_fetched - fetched - (g_nused - used);
     if (g_paid)            FAIL("a commit (%d) has paid for %llu pages that nobody has", rc, g_paid);
-    if (g_short != g_told) FAIL("the machine had no page for a commit, and nobody is told of it");
+    if (g_short != g_heard) FAIL("the machine had no page for a commit, and nobody is told of it");
     if ((rc == -(int)T_E_INVAL) == plain) FAIL("a commit answers %d, and its range is %splain", rc, plain ? "" : "not ");
     if (rc == 0) {
         g_commits++;
@@ -779,7 +779,9 @@ static void sleeper(int s) {
     if (rc == 0) {
         g_sleeper[q].ndies = 0;
         const struct Vma *v = also > va ? vma_lookup(g_proc[s], also) : NULL;
-        if (v && kind_of(v) == COMMON && v->burrow->mapping_count == 1 && !v->burrow->handle_count)
+        // One that a sibling mapped there since may be longer, and what is left of it keeps its pages.
+        if (v && kind_of(v) == COMMON && v->vaddr_start >= va && v->vaddr_end <= va + length &&
+            v->burrow->mapping_count == 1 && !v->burrow->handle_count)
             for (u64 at = v->vaddr_start; at < v->vaddr_end && g_sleeper[q].ndies < DIES; at += PAGE_SIZE) {
                 const struct page *pg = page_at(v, at);
                 if (!pg) continue;

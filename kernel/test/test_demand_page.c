@@ -3078,9 +3078,9 @@ void test_demand_page_reclaim_asks_for_the_shortfall(void) {
     TEST_ASSERT(pg != NULL, "served at the overshoot");
     TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 2,
                    "TWO reclaim calls, of 512 pages and of the rest: not one, and not one per page");
-    TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + n,
-                   "and they freed what the charge was short by");
-    TEST_EXPECT_EQ(burrow_image_resident_count(v), 0u, "the image is stripped");
+    TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + n - 1,
+                   "and they freed what the charge was short by: these and the node over the first 512");
+    TEST_EXPECT_EQ(burrow_image_resident_count(v), 1u, "so the image keeps a page");
     TEST_EXPECT_EQ(capacity_pool_charged(), pool, "at the edge");
     free_pages(pg, 0);
     capacity_pool_unpark_for_test(room + n - 1);

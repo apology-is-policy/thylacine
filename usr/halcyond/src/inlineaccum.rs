@@ -248,7 +248,7 @@ mod tests {
             match a.write(off, &msg[i..end]) {
                 AccumStep::More => {}
                 AccumStep::Done { w, h, argb, .. } => done = Some((w, h, argb)),
-                AccumStep::Reject => panic!("unexpected reject at {}", i),
+                AccumStep::Reject | AccumStep::NoMemory => panic!("unexpected refusal at {}", i),
             }
             off += (end - i) as u64;
             i = end;

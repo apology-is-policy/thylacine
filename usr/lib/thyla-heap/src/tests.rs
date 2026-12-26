@@ -808,6 +808,7 @@ static PAIRED: Heap<Pair> = Heap::new(Pair);
 static PAIRED_MOCK: std::sync::OnceLock<&'static Mock> = std::sync::OnceLock::new();
 static PAIRED_PEER: AtomicUsize = AtomicUsize::new(0);
 const PAIRED_ARMED: usize = 1;
+// The peer lays a ballast in the commit that takes this to 0.
 static PAIRED_LAYS: AtomicUsize = AtomicUsize::new(0);
 
 impl Backend for Pair {
@@ -815,7 +816,9 @@ impl Backend for Pair {
         PAIRED_MOCK.get().unwrap().reserve(len, align_log2)
     }
     fn commit(&self, va: usize, len: usize) -> bool {
-        if PAIRED_LAYS.swap(0, Ordering::SeqCst) != 0 {
+        let lays = PAIRED_LAYS.load(Ordering::SeqCst);
+        PAIRED_LAYS.store(lays.saturating_sub(1), Ordering::SeqCst);
+        if lays == 1 {
             assert!(PAIRED.lay_ballast(MIB));
         }
         let done = PAIRED_MOCK.get().unwrap().commit(va, len);
@@ -847,4 +850,13 @@ fn a_ballast_beside_a_peer_is_one_and_is_worth_another_ask_when_it_is_spent() {
     assert_eq!(PAIRED.ballast(), 0);
     assert!(!p.is_null(), "refused with three quarters of the ballast free");
     assert_eq!(m.cost(), 2 * DIRECT_MIN);
+
+    // It is spent for nothing on a block too large, and a peer lays one before it is laid again.
+    m.leave(2 * MIB);
+    assert!(PAIRED.lay_ballast(MIB));
+    PAIRED_LAYS.store(2, Ordering::SeqCst);
+    assert!(unsafe { PAIRED.alloc(Layout::from_size_align(3 * MIB, 8).unwrap()) }.is_null());
+    assert_eq!(PAIRED_LAYS.load(Ordering::SeqCst), 0, "fixture: the peer laid one at the second ask");
+    let one = 2 * DIRECT_MIN + MIB;
+    assert_eq!((PAIRED.ballast(), PAIRED.footprint(), m.cost()), (MIB, one, one), "there are two");
 }

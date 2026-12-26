@@ -166,7 +166,7 @@ void free_pages(struct page *p, unsigned order) {
 // What a commit pays for ahead: `n` pages in one step, and then each as it is fetched.
 static u64 g_paid;                      // paid for, and not fetched yet
 static u64 g_payments, g_fetched;
-static u64 g_short, g_told;             // pages the machine did not have, and who heard of it
+static u64 g_short, g_heard;             // pages the machine did not have, and who heard of it
 u64 phys_total_pages(void)    { return PAGES; }
 u64 phys_free_pages(void)     { return PAGES - g_nused; }
 u32 capacity_pool_pages(void) { return PAGES; }
@@ -193,7 +193,7 @@ struct page *alloc_user_page_paid(struct MemoryAccount *a, unsigned flags) {
     g_fetched++;
     return pg;
 }
-void account_refused(struct MemoryAccount *a) { (void)a; g_told++; }
+void account_refused(struct MemoryAccount *a) { (void)a; g_heard++; }
 
 void pages_zero(struct page *p, size_t n) {
     for (size_t k = 0; k < n; k++) fill(p + k, 0);
@@ -312,8 +312,8 @@ NOT_REACHED(kobj_pci_user_range)
 #ifndef COMMITS
 NOT_REACHED(userland_put_in)
 #ifndef REAL_TABLES
-NOT_REACHED(mmu_user_pte_admits)
-NOT_REACHED(mmu_tables_lacking)
+bool mmu_user_pte_admits(struct AddrSpace *as, u64 va, bool write, bool exec) { FAIL("no test here commits"); }
+u32  mmu_tables_lacking(const struct AddrSpace *as, u64 va, u64 prev)         { FAIL("no test here commits"); }
 #endif
 #endif
 

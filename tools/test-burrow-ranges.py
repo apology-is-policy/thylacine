@@ -57,7 +57,7 @@ MUTANTS=[
  ('claim-never-settled','vma','    retain_settle_owed(now.owed);\n','','siblings','pays for|are left|is left'),
  ('claim-of-the-first-program-is-enough','retain','        if (!m) {\n            m = s->members;','        if (!m && u->members) return true;\n        if (!m) {\n            m = s->members;','siblings','pays for|nobody took'),
  ('commit-in-one-hold','burrow','    return end - at > most ? at + most : end;\n','    return end - at > most ? end : end;\n','alone','one hold of the lock took .* pages to put in'),
- ('commit-keeps-what-is-over','burrow','    addrspace_uncharge_pages(as, stock->charged);\n    stock->charged = 0;\n','    stock->charged = 0;\n','siblings','pays for'),
+ ('commit-keeps-what-is-over','burrow','    addrspace_uncharge_pages(as, stock->charged);\n    stock->charged = 0;\n','    stock->charged = 0;\n','siblings','pays for|a refused commit .* has changed something'),
  ('copy-counted-as-the-space-s','burrow','            l->charged += own;\n','            l->charged += own + copy;\n','siblings','has charged the space for'),
  ('nodes-counted-by-the-page','burrow','b->count_run == l->run ? b->count_slot : SIZE_MAX','SIZE_MAX','alone','pages more than it put in|has charged the space for'),
  ('a-map-is-forgotten-behind-another','burrow','            l->last = va;\n','            for (struct Vma *o = v->prev; o; o = o->prev) if (o->burrow && o->burrow != b) o->burrow->count_run = 0;\n            l->last = va;\n','alone','pages more than it put in|has charged the space for'),
