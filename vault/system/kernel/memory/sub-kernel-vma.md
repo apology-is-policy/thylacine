@@ -190,9 +190,10 @@ A mapping past that *leaves*. It goes out of `as->vmas` as it is, onto
 mapping that the range only cuts leaves in part, as a mapping of its own. No address names
 it any more. `vma_leaving_piece_in` gives it back, 256 pages at each call, and a page that
 is leaving counts as mapped for `NoOrphan` ([[spec-capacity]], `Unmap` and `ReleaseLeft`).
-With no struct for a part, that part is released in the hold (`long_loops.no_struct`). A
-shared-in mapping never leaves: its sharer's teardown finds it in the list or not at all. Nor
-does a device window, whose claim another call may ask for next (`may_leave`).
+With no struct for a part, that part is released in the hold (`long_loops.no_struct`). Lent
+memory leaves as any other since 2026-12-26: its lender's teardown looks for the mapping by its
+address, and one that is in no list has no leaf left either; it counts in `shared_map_pages` to
+its end. A device window never leaves, whose claim another call may ask for next (`may_leave`).
 
 *Phase 1 decides every refusal and mutates nothing.* The shape first
 (`-T_E_INVAL`: a zero length, an unaligned base or length, a wrap, an end above
@@ -346,7 +347,7 @@ anything left in the record is an extinction rather than a leak.
 **The PTE uninstall is the caller's half of the contract, and it runs FIRST.**
 `burrow_protect_in` ([[sub-kernel-burrow]]) is precheck ->
 `vma_uninstall_range_in` over the range -> `vma_reprotect_range_in`, one
-locked step. The order is the D-3b rule and `addrspace_clone`'s phase-1
+locked step. The order is the D-3b rule and `addrspace_clone`'s
 argument: hardware resolves a PTE without taking `as->lock`, so a writable PTE
 must be gone before the prot that justified it is
 (`cow.tla::BUGGY_PROTECT_KEEPS_PTE`). The uninstall runs on a raise too,
@@ -417,8 +418,8 @@ one hold. `vma.removals_share_a_list` has two of each kind do so (a range detach
 claims. The orphan sweep ([[sub-kernel-weft]]) is the only caller that gives one record to several: a
 batch's refills and unmaps. The bindings' pins keep the objects past the hold there, but each mapping
 has a claim of its own, and one that a later refill dropped from the record would be paid for ever.
-`long_loops.kinds_that_leave` looks, while a long unmap lets others run, that neither a device window
-nor a shared-in mapping is among the mappings that left the list.
+`long_loops.kinds_that_leave` looks, while a long unmap lets others run, that no device window
+is among the mappings that left the list, and that lent memory is.
 
 ## Data structures
 
@@ -940,12 +941,11 @@ free slot, a replacement at the cap and a removal of nothing.
 ## The round-2 close: the range clear per mapping (2026-09-23; B-1a' audit F8)
 
 `vma_uninstall_range_in(as, lo, hi)` is the range clear of
-`burrow_protect`, `burrow_unmap` and `burrow_decommit` (the detach's phase 2 does the same
-with `mmu_clear_user_range` since 2026-12-25) -- and it exists so a leaf's refund lands on the right
+`burrow_protect`, `burrow_unmap` and `burrow_decommit` -- and it exists so a leaf's refund lands on the right
 counter. It walks the mappings overlapping `[lo, hi)` (`vma_next_overlap_in`
-and successors) and clears each one's share of the range with
-`mmu_uninstall_user_range` (which returns the valid leaves it cleared since
-the close); a FILE mapping's count is refunded to the space
+and successors) and clears each one's share of the range with `vma_clear_one_in`, which the
+detach's phase 2, the pieces that go ahead and `vma_uninstall_one_in` use as well. The wait for
+the other CPUs is one for the whole range (`mmu_clear_end`, [[sub-kernel-mmu]]); a FILE mapping's count is refunded to the space
 (`addrspace_uncharge_file`: the Image cache's pages are charged to each holder
 per leaf the fault installs, [[sub-kernel-fault]]), as is an ANON_SHARED
 mapping's that is not the payer's (`addrspace_uncharge_pages`, since

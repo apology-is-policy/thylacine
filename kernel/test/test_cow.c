@@ -617,11 +617,10 @@ void test_cow_addrspace_clone_refuses_and_leaves_parent_intact(void) {
                    "the uninstall runs BEFORE the clone, so it runs even when "
                    "the clone then fails");
 
-    // Phase 3 did NOT run, which is what "a failed fork leaves the parent intact"
-    // means once phase 1 has moved: unflagged, so the faults phase 1 just cost it
-    // re-install WRITABLE and it never learns a fork was attempted. The flag could
-    // not join phase 1 for exactly this reason -- an uninstall is recoverable by
-    // re-faulting, VMA_FLAG_COW is never cleared.
+    // What "a failed fork leaves the parent intact" means: unflagged, so the faults that
+    // the copy cost it re-install WRITABLE and it never learns a fork was attempted. The
+    // flag waits for the last walk for exactly this reason -- an uninstall is recoverable
+    // by re-faulting, VMA_FLAG_COW is never cleared.
     TEST_EXPECT_EQ((u64)(pv->flags & VMA_FLAG_COW), 0ull,
                    "a FAILED fork flags nothing -- the flag pass runs on success only");
 

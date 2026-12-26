@@ -541,7 +541,8 @@ thread reads the claim, marks the close, drops every lock for the handle close,
 then commits under the thread lock nested in `g_proc_table_lock` and publishes
 ZOMBIE in that same global hold, so `wait_pid_for` never sees a ZOMBIE with a
 thread still live (`thread_reap.tla` `ZombieImpliesAllExiting`). The
-clear-child-tid store follows the commit and cannot sleep: the FILE page-in
+clear-child-tid store follows the commit and cannot sleep, so the thread holds forks' copies off
+from before the commit until it is made (`addrspace_hold_copies`, [[sub-kernel-addrspace]]): the FILE page-in
 refuses a thread that is not RUNNING ([[sub-kernel-fault]],
 [[seam-exiting-tails-never-sleep]]).
 A bucket's lock and `wait_lock` never nest (torpor drops its lock before

@@ -53,9 +53,13 @@ flight has one for its length.
 
 **Every leaf before the call returns** (`burrow_map_waterhole`), in one hold of `as->lock`,
 128 at a time: `mmu_install_user_run` writes them and waits for the other CPUs once
-([[sub-kernel-mmu]]). The hold is as long as the mapping, and so is the unmap's. A failure halfway
-unmaps what was built, so its leaves, tables, count and VMA go together. Nothing clears a leaf
-under a live mapping: protect and decommit refuse it, and a fork clears only its COW ranges.
+([[sub-kernel-mmu]]). The hold is as long as the mapping. The unmap goes in pieces
+([[sub-kernel-burrow]]), and one that is refused after its first pieces, or whose thread is to
+die, leaves the mapping with leaves missing. Then a touch faults, and the fault finds the page
+where it is and puts the leaf back; the tables were kept, so that takes no memory
+(`long_loops.lent_comes_back`). A failure halfway through the map
+unmaps what was built, so its leaves, tables, count and VMA go together. Nothing else clears a
+leaf under a live mapping: protect and decommit refuse it, and a fork refuses the space.
 
 ## Data structures
 

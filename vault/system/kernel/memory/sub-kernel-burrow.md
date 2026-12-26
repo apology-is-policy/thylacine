@@ -3,7 +3,7 @@ id: sub-kernel-burrow
 type: sub
 parent: moc-kernel-memory
 title: "The Burrow — a memory object with two refcounts and nine backings"
-code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c", "kernel/test/test_shared_anon.c"]
+code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c", "kernel/test/test_shared_anon.c", "kernel/test/test_long_loops.c"]
 audit: hard
 guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
@@ -506,7 +506,7 @@ the only one, never used again. It is not `shared_out`'s, which is set on a Burr
 open for writing ([[sub-kernel-vivarium]]). Its backing is ANON_LAZY's -- a
 pagemap, demand-zero -- and it is a TYPE, not a flag on a lazy Burrow,
 because every private-lazy test in the tree is `type == BURROW_TYPE_ANON_LAZY`
-(`vma_is_cow`, `burrow_clone_cow`, `lazy_release_admits`, `extend_admits`,
+(`vma_is_cow`, `burrow_clone_empty`, `lazy_release_admits`, `extend_admits`,
 populate, swap), so each refuses shared memory by default; the census before
 the build found every other admission (the share, Loom, weft) fails closed for
 a new type as well. Admitted where it was named on purpose: the acquire's
@@ -613,7 +613,7 @@ over the range -> `vma_reprotect_range_in`, under one `as->lock` hold
 ([[sub-kernel-vma]] owns the cut and the merge). Every refusal is decided
 first, so a refused call costs the range's resident pages nothing -- not even
 a re-fault. Then the leaf PTEs go, and only then does any `prot` change. The
-order is the D-3b rule and `addrspace_clone`'s phase-1 argument: hardware
+order is the D-3b rule and `addrspace_clone`'s argument: hardware
 resolves a PTE without taking `as->lock`, so a peer thread holding an installed
 writable PTE stores with no fault, no kernel entry and no lock, and a writable
 PTE must be gone before the permission that justified it is
@@ -637,37 +637,31 @@ refuses it in the precheck and the boundary refuses it before any lookup.
 
 Until B-1a a lazy Burrow had exactly one VMA, so "clone per VMA" and "clone per
 Burrow" were the same count. A protect (or a D-3b window) splits a lazy mapping
-into pieces that all name ONE Burrow, and `burrow_clone_cow` walks the WHOLE
-source, taking a COW share on every resident page -- so a clone per piece
-would leave the child holding k shares of every page while being one holder,
+into pieces that all name ONE Burrow. A clone per piece, with a COW share of every
+resident page of the source, would leave the child holding k shares of every page while being one holder,
 charged k x the resident count, and the parent unable to take a page in place
 until the child died (`cow.tla::BUGGY_CLONE_PER_PIECE`, violated by the
 initial state: the fork itself is the bug). `struct Burrow.clone_cursor` is
 the fix: the first piece `addrspace_clone` meets mints the clone and parks it
-on the source's cursor; later pieces of the same Burrow map that clone, taking
-only a mapping ref and charging nothing. The cursor is meaningful ONLY under
-the source address space's lock for the duration of one `addrspace_clone`,
-which clears every cursor it set before it unlocks, on every outcome -- a
+on the source's cursor; later pieces of the same Burrow map that clone, and each shares into
+it the pages of its own addresses. The cursor means something ONLY to one `addrspace_clone`,
+from its first piece to its last walk, and the space stands still between them: that walk clears
+every cursor, on every outcome -- a
 cursor that outlived the clone would name a Burrow a failed child's drain may
 already have freed. Nothing else reads it ([[sub-kernel-addrspace]] owns the
 clone; `cow.clone_dedupes_split_pieces` counts exactly two holders per page).
 An ANON_SHARED Burrow never reaches the cursor: the fork maps the source
 itself, every piece of it ([[sub-kernel-addrspace]]).
 
-The clone's slot table is a `pagemap_mirror` (B-1a'): `burrow_clone_cow(src, exempt)`
-allocates the struct, an empty map of the same count, and a pool of exactly
-`pagemap_node_count(src)` node pages from the user pool
-(`pagemap_pool_alloc(.., exempt)`: the physical pool's only cost of a fork,
-[[sub-kernel-mm-phys]]) -- all OUTSIDE `src->lock`, charged to no address
-space until `clone_one_vma` charges the child the footprint --
-then mirrors under `src->lock` with `clone_take_share` (one `cow_page_get` per
-page, in the hold that writes the slot), frees the unconsumed pool, and on a
-short pool (a caller bug: the source grew under a lock the caller did not hold)
-destroys the partial clone through `lazy_put_page`, which puts back exactly the
-shares taken. The header says the caller charges the clone's footprint
-(`burrow_lazy_footprint`, resident + nodes) as one decision after the mapping
-ref lands; as built `clone_one_vma` charges the resident count only, so the
-clone's nodes are uncharged ([[sub-kernel-pagemap]] Seams).
+The clone is made empty (`burrow_clone_empty`: the source's size, no page, one handle) and
+filled a piece at a time. `burrow_clone_some(as, v, clone, at, most, exempt, c, &stop)` finds the
+first resident page of the mapping `v` from `at` on, takes at most one node of the index and
+`most` slots, clears their leaves in `as` with the tables kept (`mmu_clear_user_range`; the caller
+ends the clear before its hold does), and shares the pages (`pagemap_share_leaf`,
+`clone_take_share`: one `cow_page_get` for each, in the hold that writes the slot). It returns the
+pages and nodes the clone has more, which `addrspace_clone` charges to the child, and where the
+next piece begins. When a node could not be had it returns -1 with no page shared, and the
+fork fails: the child's end puts back exactly the shares taken.
 
 `burrow_create_file` names the system cache as its map's node sponsor: [[sub-kernel-pagemap]].
 
@@ -1044,23 +1038,26 @@ is to die ends the call between two pieces with `-T_E_IO`
 phenotype's `munmap`, for a range of any length. It has three steps.
 
 1. *It gets ready* (`burrow_unmap_ahead`, `ready_in`). First it finishes what other calls'
-   unmaps have taken and not yet given back (`leaving_finish_in`). Then the leaves go ahead
+   unmaps have taken and not yet given back (`burrow_leaving_finish`), and waits for a fork that
+   copies the space ([[sub-kernel-addrspace]]). Then the leaves go ahead
    (`leaves_ahead`): those of all but the last piece, a piece at a
    time with the lock free in between. Such a piece is 256 leaves that are installed
    (`mmu_leaves_end`, [[sub-kernel-mmu]]), not 256 resident pages, or as many steps as finding
    leaves may take (`PIECE_STEPS`): 65,536 entries of page tables read or passed over, a mapping
-   counting for 256 and so does a leaf table with no leaf. Nobody sees that: a touch puts a leaf back, and the
+   counting for 256 and so does a leaf table with no leaf. A hold waits for the other CPUs once,
+   for the leaves of all its mappings. Nobody sees that: a touch puts a leaf back, and the
    next step takes what it finds. Only leaves that a fault brings back go this way
-   (`leaves_return`), so a shared-in mapping's stay (a waterhole's are all put in when it
-   is mapped), and a device's. If another call took something meanwhile, both again, four times
+   (`leaves_return`). Lent memory's do since 2026-12-26: a fault finds the page where it is, and
+   the tables stay until the hold, so that a touch of a waterhole needs no memory even after an
+   unmap that was refused (`long_loops.lent_comes_back`, `.lent_and_refused`). A device window's
+   leaves stay. If another call took something meanwhile, both again, four times
    at most (`READY_LOOKS`); then only the wait. The lock stays held after the last of it. A second
    look passes over the pages whose leaves have gone, so in dense memory it does not let the lock
-   go and nothing more can be taken (`long_loops.fork_looks_again`). In sparse memory it does, and
-   a sibling that unmaps each time gets a turn at each look: without a bound the fork went on as
-   long as the sibling did (audit rounds 31, F2, and 32, F2; `long_loops.fork_looks_four_times`).
-   The steps have a bound because for a day only leaves had one: a fork of 60,000 mappings with
-   none looked through all of them and copied them in one hold, 93 ms on a Mac where it had been
-   59 (round 32, F1; `long_loops.fork_passes_mappings`). The leaves go last because the wait is as long as the others' unmaps
+   go and nothing more can be taken (`long_loops.unmap_looks_again`). In sparse memory it does, and
+   a sibling that unmaps each time gets a turn at each look: without a bound the call went on as
+   long as the sibling did (audit rounds 31, F2, and 32, F2; `long_loops.unmap_looks_four_times`).
+   The steps have a bound because for a day only leaves had one, and a call that found none looked
+   through 60,000 mappings in one hold (round 32, F1). The leaves go last because the wait is as long as the others' unmaps
    are, and what is touched during it would be left for the one hold (audit round 30, F2;
    `long_loops.leaves_go_last`).
 2. *One hold decides and takes the range* (`vma_unmap_in`, [[sub-kernel-vma]]): every
@@ -1068,7 +1065,7 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    A mapping past that leaves the list with what it holds.
 3. *What left is given back* (`burrow_gone_end`), a piece at a time. `struct vma_gone` is on
    the call's stack and linked in `AddrSpace.leaving` until it is empty, and the call does
-   not return before. Another call that helps (`leaving_finish_in`) takes pieces, under the lock,
+   not return before. Another call that helps (`burrow_leaving_finish`) takes pieces, under the lock,
    but what is dead after one it leaves in `gone->dead` for the unmap's own call, which frees it.
 
 So a refused call changes nothing, a sibling finds the range mapped whole or not at all,
@@ -1093,29 +1090,23 @@ landing, 2026-12-26, S29-581). Two calls that give back at
 once are two entries in `AddrSpace.leaving`, and either may end first
 (`long_loops.the_older_ends_first`).
 
-Two more calls have to know of what is leaving. A fork copies whole Burrows, so it finishes it
-first (`burrow_fork_ahead`, the same `ready_in`): a page on its way out would be the child's for life. A
+Two more calls have to know of what is leaving. A fork's copy begins only when nothing is
+(`copy_begin`, `burrow_leaving_finish`): a page on its way out would be the child's for life. A
 thread that is to die gives that wait up. The
 anonymous merge maps free slots of a live Burrow, so `burrow_lazy_extend` takes none that
 has more mappings than the list shows, and one with something leaving always has.
 
-Two parts no piece cuts, and they go in the hold. A shared-in mapping's leaves: at most the
-shared budget's 32768. With 16384 of them, one in each GiB (so each in two tables of its own) and an
-untouched mapping before each, the hold is 27 ms on the Pi and the whole unmap 159 ms. Of the tables they
-empty, `GONE_TABLES` (64) go back in the hold, and the rest after it, in pieces
-(`burrow_gone_end`). They are the first thing given back there: they stay paid for, no other call
-finds them, and the free of a dead Burrow may close a file and sleep. And a device
-window (MMIO, DMA, host memory), its leaves and itself: only the holder of a hardware claim
-has one, and the claim is free when the call returns.
+Of the tables that the hold empties, `GONE_TABLES` (64) go back in it, and the rest after it, in
+pieces (`burrow_gone_end`). They are the first thing given back there: they stay paid for, no
+other call finds them, and the free of a dead Burrow may close a file and sleep. One part no piece
+cuts: a device window (MMIO, DMA, host memory of the program's own), its leaves and itself. Only
+the holder of a hardware claim has one, and the claim is free when the call returns.
 
 `MAP_FIXED` is the same three steps with the new mapping put in during the second
 (`burrow_map_fixed`, `vma_replace_gone_in`), so there is no hole for a sibling's `mmap` to
 land in. `burrow_protect` and `SYS_JIT_DESTROY` send their leaves ahead and change the rest
-in one hold ([[sub-kernel-syscall-dispatch]]). A fork sends the leaves of the memory it
-copies ahead (`burrow_fork_ahead`; the tables stay, [[sub-kernel-addrspace]]), and its
-copy is still one hold for any length: 7.8 ms for 256 MiB on the Pi, and 7.0 ms with no leaf
-in place. It is as long as the mappings are many, too: 68 ms for 32768 of them (the space above, its
-pages the program's own; the whole fork 141 ms, and no other piece of it past 1.5 ms).
+in one hold ([[sub-kernel-syscall-dispatch]]). A fork copies in pieces of its own
+([[sub-kernel-addrspace]]).
 
 Tests: `long_loops.detach`, `.detach_pieces`, `.kinds_that_leave`, `.dying_file_map`,
 `.protect_refused_late`, `.map_over`, `.map_over_in_one_step`,
@@ -1125,7 +1116,7 @@ of the list is one per piece, `protect.range_walk_is_linear`. `tools/test-burrow
 `vma.c`, `pagemap.c` and `addrspace.c` on the host at every build: random calls against a
 shadow of every address, more of them at each pause, among them an unmap that falls asleep
 between its hold and its end, and alone never more than 256 leaves
-or 256 pages in one hold. A piece that ends with fewer leaves must have used up the steps
+or 256 pages in one hold. A hold that ends before its wait for the other CPUs is an error. A piece that ends with fewer leaves must have used up the steps
 that finding them may take. It keeps its own account of who pays for an eager block, and
 forks sealed ones. It models no page tables, files, devices or code, and one thread. Mapped
 files are `tools/test-burrow-files.py`'s, at every build too: with `image.c`, and with
@@ -1153,7 +1144,7 @@ under its own lock -- which is what makes freeing a page nothing else names
 safe. No address space is refunded here: a FILE page's holders were refunded
 when their leaves went ([[sub-kernel-vma]]), and an idle image has none. The
 protect, the unmap and the decommit clear their leaves
-through `vma_uninstall_range_in`, and the detach's phase 2 in the same way, mapping by mapping,
+through `vma_uninstall_range_in`, and the detach's phase 2 through `vma_clear_one_in`, mapping by mapping,
 so a FILE mapping's refund lands on the right counter.
 
 ## The test file is claimed, not newly described (2026-10-07)

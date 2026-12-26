@@ -1609,7 +1609,7 @@ int burrow_protect_in(struct AddrSpace *as, bool exempt,
     int rc = protect_decide_in(as, exempt, vaddr, length, prot, seal);
     if (rc != 0) return rc < 0 ? rc : 0;
 
-    // Uninstall FIRST (the D-3b rule; addrspace_clone's phase-1 argument): a
+    // Uninstall FIRST (the D-3b rule; addrspace_clone's argument): a
     // peer thread holding an installed writable PTE stores in hardware with no
     // fault and no lock, so the PTE must be gone before the prot that
     // justified it is. vma_uninstall_range_in allocates nothing and cannot
