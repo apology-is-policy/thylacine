@@ -36,15 +36,15 @@ jobs:
       - name: configure
         run: |
           sed -i '/HyphaCalls/d' "$WEBKITFORK/Source/WTF/wtf/PlatformThylacine.cmake"
-          "$RUNNER_TEMP/step" configure cmake -S "$WEBKITFORK" -B /home/runner/b -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_BUILD_TYPE=Release -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON \
+          "$RUNNER_TEMP/step" configure cmake -S "$WEBKITFORK" -B /home/runner/b -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ '-DCMAKE_CXX_FLAGS=-Xclang -fno-pch-timestamp' -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_BUILD_TYPE=Release -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache || { grep -nE 'CMake Error|Could NOT|missing:' "$RUNNER_TEMP/configure.out" | head -n 40; exit 1; }
           grep -E 'ENABLE_|USE_' "$RUNNER_TEMP/configure.out" | grep -E ' ON$' | awk '{print $2}' | tr '\n' ' ' | cut -c1-3000
       - name: build
         run: |
-          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=6G NINJA_STATUS='[%f/%t %es] '; ccache -z > /dev/null
+          export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime CCACHE_MAXSIZE=6G NINJA_STATUS='[%f/%t %es] '; ccache -z > /dev/null
           (while sleep 600; do echo "$(date -u +%H:%M:%SZ) $(tail -c 300 "$RUNNER_TEMP/build.out" | tr '\r' '\n' | tail -n 1 | cut -c1-100) | $(free -m | awk 'NR==2{print $7" MB available"}') $(df -m / | awk 'NR==2{print $4" MB disk"}')"; done) &
           r=0; s=$(date +%s); timeout 270m ninja -C /home/runner/b -j4 -k 0 PagePaint > "$RUNNER_TEMP/build.out" 2>&1 || r=$?
-          echo "STEP PagePaint rc $r $(( $(date +%s) - s ))s: $(tail -n 1 "$RUNNER_TEMP/build.out" | cut -c1-140)" | tee -a "$RUNNER_TEMP/steps"; ccache -s | head -n 12
+          echo "STEP PagePaint rc $r $(( $(date +%s) - s ))s: $(tail -n 1 "$RUNNER_TEMP/build.out" | cut -c1-140)" | tee -a "$RUNNER_TEMP/steps"; ccache -sv | head -n 40
           python3 .b5/errs.py "$RUNNER_TEMP/build.out"
       - uses: actions/cache/save@v4
         if: always()
@@ -53,8 +53,9 @@ jobs:
           key: ccn-${{ github.run_id }}
       - name: the page
         run: |
-          cp .b5/page.html .b5/look.py "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; b=$(find /home/runner/b -name pagepaint -type f -perm -u+x | head -n 1); ls -la "$b"
+          cp .b5/page.html .b5/loop.html .b5/look.py "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; b=$(find /home/runner/b -name pagepaint -type f -perm -u+x | head -n 1); ls -la "$b"
           r=0; "$b" "file://$PWD/page.html" page.png 1024 768 60 > page.out 2>&1 || r=$?; echo "STEP page rc $r 0s" | tee -a steps; tail -n 40 page.out | cut -c1-300
+          for j in 1 0; do r=0; JSC_useJIT=$j "$b" "file://$PWD/loop.html" loop.png 320 240 60 > loop$j.out 2>&1 || r=$?; echo "STEP loop$j rc $r 0s" | tee -a steps; tail -n 3 loop$j.out | cut -c1-300; done
           r=0; python3 look.py page.png || r=$?; echo "STEP look rc $r 0s" | tee -a steps
       - name: every step
         if: always()
