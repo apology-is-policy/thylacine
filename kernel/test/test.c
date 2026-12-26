@@ -2187,6 +2187,7 @@ struct test_case g_tests[] = {
     { "commit.copies_what_a_fork_shares", test_commit_copies_what_a_fork_shares, false, NULL },
     { "commit.beside_a_sibling", test_commit_beside_a_sibling, false, NULL },
     { "commit.stops_for_a_thread_that_is_to_die", test_commit_stops_for_a_thread_that_is_to_die, false, NULL },
+    { "commit.looks_for_room_a_step_at_a_time", test_commit_looks_for_room_a_step_at_a_time, false, NULL },
     { "commit.who_hears_of_a_refusal", test_commit_who_hears_of_a_refusal, false, NULL },
     { "commit.exempt", test_commit_exempt, false, NULL },
     { "mm0.today_alias_charges_each_mapping", test_mm0_today_alias_charges_each_mapping, false, NULL },

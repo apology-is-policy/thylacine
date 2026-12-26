@@ -451,7 +451,8 @@ skipped).
 
 `user_pages_pay(sponsor, n, exempt)` is the account's and the pool's yes to `n` single pages, or neither's. It looks for room first:
 in the limits (`account_has_room`, which tells whom a limit refuses, as a charge does), then in the pool, which reclaims until it has it
-or nothing is left (the account is told). Then both are charged. While the pool reclaims nobody is charged, so a request that is
+or nothing is left (the account is told). Its caller holds no lock, so the CPU is offered between two steps of the reclaim
+(`sched_loop_pause`), and a thread that is to die gets `-T_E_IO`. Then both are charged. While the pool reclaims nobody is charged, so a request that is
 refused took no page from anybody for that time. When somebody takes the room between the look and the charge,
 the account's charge goes back and it looks again. `alloc_user_page_paid` then takes one of
 them: it is the sponsor's as any other is, so `free_pages` returns the charge. `user_pages_unpay` returns

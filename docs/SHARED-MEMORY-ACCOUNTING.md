@@ -1514,7 +1514,7 @@ A commit has four steps:
    The difference is the copies of pages that a fork shares: such a page is in the space's count already.
 2. **Pay.** First a look: has the space's budget room for `charged`, have the account's limits room for `pages`, and has the
    pool, which reclaims until it has or until there is nothing left to reclaim? Nobody is charged meanwhile, and a no from any
-   of them is `-ENOMEM`. Then the account, the pool and, last, the space are charged, each in one step. If somebody took the
+   of them is `-ENOMEM`. The CPU is offered between two steps of the reclaim, and a thread that is to die looks no further. Then the account, the pool and, last, the space are charged, each in one step. If somebody took the
    room in between, what was charged goes back.
 3. **Fetch.** The pages come from the buddy, zeroed, with no lock held, onto a list that the call has on its stack: the stock.
    Each page is the account's from here on, as any page of the pool is, so whatever becomes of the call,
@@ -1563,7 +1563,8 @@ the very code that is allocating, so the heap cannot call back for them. So a pr
 block that it committed and does not use. When the heap is refused it gives the ballast back to the kernel, once,
 and asks again. The program finds out at a place of its own choosing, where nothing is borrowed: it asks whether the ballast is still there,
 and if not it gives up what it can and lays in a new one. An allocation that is too large even with the ballast's room is refused, and
-the heap lays the ballast again at once: it is worth more for the next small one.
+the heap lays the ballast again at once: it is worth more for the next small one. Who has seen it gone in that moment takes it as
+laid again.
 
     alloc::lay_ballast(bytes) -> bool     // at the start, and again when there is room
     alloc::ballast() -> usize             // 0 when the heap has used it
@@ -1586,6 +1587,8 @@ The session lays in 2 MiB at the start and looks at the ballast once in each tur
    oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room. A
    program that sends an image hears `ENOMEM`, also in the middle of one. With a ballast the limit an image is held to leaves
    the account room for a ballast twice, and an image that is refused memory all the same is refused, and no more.
+   That limit is for the header of an image. Its own bytes lower the room while they come, so one that is finished is held only to
+   what the panes keep.
 4. The user is told, and not again of a ballast that had been back for less than ten seconds.
 
 ### What this does not cover

@@ -46,12 +46,16 @@ fn pages_over(start: usize, end: usize) -> usize {
     (end - start).div_ceil(PAGE) * PAGE
 }
 
-/// Commit the program's variables, .data and .bss: the kernel gives a page of them at its first touch,
-/// as it does a stack's. False when there is no room for them.
+/// The program's variables, .data and .bss, in whole pages.
+pub fn data_len() -> usize {
+    pages_over(addr_of!(__thyla_data_start) as usize, addr_of!(__thyla_data_end) as usize)
+}
+
+/// Commit them: the kernel gives a page of them at its first touch, as it does a stack's. False when
+/// there is no room for them.
 pub fn commit_data() -> bool {
-    let (start, end) = (addr_of!(__thyla_data_start) as usize, addr_of!(__thyla_data_end) as usize);
-    let len = pages_over(start, end);
-    len == 0 || unsafe { t_burrow_commit(start as u64, len as u64) == 0 }
+    let len = data_len();
+    len == 0 || unsafe { t_burrow_commit(addr_of!(__thyla_data_start) as u64, len as u64) == 0 }
 }
 
 fn image() -> (usize, usize) {

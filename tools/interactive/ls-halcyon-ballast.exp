@@ -7,14 +7,17 @@
 # in ls-halcyon-relief. In a terminal `capacity-probe talk` prints 2,000 lines a second and asks for no memory,
 # so it is the session's history that grows.
 #
+#   image:  a program sends the largest image that the account has room for. Its own bytes take of that
+#           room while they come, and it is taken all the same.
 #   used:   the limit comes down to what is taken. The history wants its next piece, is refused, and the
 #           ballast goes. Without one the session ends here.
 #   told:   the user is told that memory is short.
+#   none:   the same program is told ENOMEM now, and not the session.
 #   deeper: still at the limit, the help card, another scale, the picker, a new terminal and another
 #           workspace are asked for. Each runs code that has not run yet. They may be refused; the session
 #           stands, and the terminal goes on printing.
-#   back:   with the limit gone there is a ballast again within seconds, a terminal opens, and a command in
-#           it runs.
+#   back:   with the limit gone there is a ballast again within seconds, a terminal opens, a command in
+#           it runs, and an image is taken.
 #   again:  the limit comes down a second time, and it is all the same.
 #
 # Needs an image with the Instrument profile, whose login starts the shell:
@@ -68,6 +71,23 @@ proc used {where} {
     lc_step "$where: $line, after $i settings of the limit"
 }
 
+# One image from `capacity-probe image`, which has the focus: what became of it, and the limit it was made for.
+proc image {where} {
+    set line ""
+    typed "\n"
+    lc_within 20 {
+        -re {EXTINCTION:|capacity-probe: (under ended|FAIL|image \d+ pixels of)[^\r\n]*[\r\n]} {
+            set line [string trim $expect_out(0,string)]
+        }
+        timeout { lc_fail "$where: nothing is heard of the image" }
+        eof { lc_fail "EOF: $where" }
+    }
+    if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
+    if {![regexp {image (\d+) pixels of (\d+), (.*)$} $line -> px limit what]} { lc_fail "$where: $line" }
+    lc_step "$where: $px pixels of $limit, $what"
+    return [list $what $limit $px]
+}
+
 # Nothing ends for `secs` seconds.
 proc stands {where secs} {
     lc_within $secs {
@@ -88,6 +108,32 @@ set one [session_under_a_limit]
 key "meta_l+2"
 after 1000
 key "meta_l+n"
+set pictures [terminal "the terminal with images"]
+after 1500
+typed "/bin/capacity-probe image\n"
+lc_within 20 {
+    -re {EXTINCTION:|capacity-probe: (FAIL|image ready)[^\r\n]*[\r\n]} {
+        set line [string trim $expect_out(0,string)]
+        if {$line eq "EXTINCTION:"} { lc_extinction_fail "the program with images" }
+        if {$line ne "capacity-probe: image ready"} { lc_fail "the program with images: $line" }
+    }
+    timeout { lc_fail "the program with images does not start" }
+    eof { lc_fail "EOF at the program with images" }
+}
+lassign [image "no limit"] what most
+if {$what ne "taken"} { lc_fail "with no limit an image is not taken" }
+# Half a million pixels go into 12 MiB: four stay for the ballast, and two images of eight bytes a
+# pixel are to fit into the rest.
+room 12
+after 1500
+lassign [image "room for one"] what limit px
+if {$limit >= $most || $limit == 0} { lc_fail "a limit of $limit after one of $most is not the account's, so this shows nothing" }
+if {$px * 10 < $limit * 9} { lc_fail "$px pixels are too few for a limit of $limit" }
+if {$what ne "taken"} { lc_fail "the largest image there is room for is $what" }
+lc_pass "an image as large as the account has room for is taken, whose own bytes lower that room"
+room all
+
+key "meta_l+n"
 set two [terminal "the terminal that prints"]
 after 1500
 typed "/bin/capacity-probe talk 600\n"
@@ -96,6 +142,13 @@ after 3000
 used "the first time"
 says "the first time" 10 "halcyond: status notice \"Memory is short; history stops growing until some is free\"*"
 lc_pass "at its limit the session lives on its ballast and tells the user"
+
+key "meta_l+left"
+after 500
+lassign [image "with the ballast gone"] what limit
+if {$what ne "refused 12 at byte 0"} { lc_fail "with the ballast gone an image is $what" }
+stands "after an image" 2
+lc_pass "with the ballast gone an image is refused, and the session stands"
 
 foreach chord {meta_l+slash esc meta_l+equal meta_l+0 meta_l+t esc meta_l+n meta_l+3 meta_l+2 meta_l+f meta_l+f} {
     key $chord
@@ -122,8 +175,14 @@ lc_within 20 {
 }
 lc_pass "with the limit gone there is a ballast again, and a new terminal works"
 
-after 11000
 key "meta_l+2"
+foreach i {1 2 3} { key "meta_l+left" }
+after 500
+lassign [image "after the shortage"] what
+if {$what ne "taken"} { lc_fail "after the shortage an image is $what" }
+lc_pass "and an image is taken again"
+
+after 11000
 used "the second time"
 says "the second time" 10 "halcyond: status notice \"Memory is short;*"
 room all

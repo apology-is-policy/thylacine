@@ -322,7 +322,7 @@ the lock only to count the block.
 A program at its limit can still end by a touch: its stack goes deeper, or a page of its own code runs for
 the first time. `memory` has that memory before it is needed (2026-12-26, S29-518). `commit_stack(below)` commits
 the pages from the stack pointer down, not past the stack's end, and is false on any stack but the initial
-thread's. `commit_data()` commits `.data` and `.bss`, which the kernel gives page by page as well. `read_image()` reads each page of `.text` and `.rodata` once: a file's mapping cannot be committed, but a page
+thread's. `commit_data()` commits `.data` and `.bss` (`data_len()` bytes), which the kernel gives page by page as well. `read_image()` reads each page of `.text` and `.rodata` once: a file's mapping cannot be committed, but a page
 that a running program maps is not taken back. The reads are touches like any other, so the caller looks first whether the
 account has room for `image_len()` bytes. The bounds are symbols that `usr/scripts/aarch64-userspace.ld` provides
 to a program that asks for them. Halcyon's session calls all three ([[sub-halcyond]]). A `service_worker` has its whole stack, 128 KiB,

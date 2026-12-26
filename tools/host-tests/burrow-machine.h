@@ -170,13 +170,13 @@ static u64 g_short, g_heard;             // pages the machine did not have, and 
 u64 phys_total_pages(void)    { return PAGES; }
 u64 phys_free_pages(void)     { return PAGES - g_nused; }
 u32 capacity_pool_pages(void) { return PAGES; }
-bool user_pages_pay(struct MemoryAccount *a, u32 n, bool exempt) {
+int user_pages_pay(struct MemoryAccount *a, u32 n, bool exempt) {
     (void)a; (void)exempt;
     if (g_locks) FAIL("a payment under a lock");
-    if (g_fail_pages && rnd(g_fail_pages / 20u) == 0) return false;
+    if (g_fail_pages && rnd(g_fail_pages / 20u) == 0) return -(int)T_E_NOMEM;
     g_payments++;
     g_paid += n;
-    return true;
+    return 0;
 }
 void user_pages_unpay(struct MemoryAccount *a, u32 n) {
     (void)a;

@@ -51,6 +51,10 @@ account and under the new one, and `capacity-probe account-debug` attaches to on
 may from the upper account to both, and from the new one to its own; from there to the upper one it is
 `-EACCES`.
 
+It has modes that no boot runs, for the scenarios of a session at its limit: `under`, `session`, `hold`, `talk`, and `image`, which sends one image
+to its terminal's place channel for each line that it reads, as large as the channel says, and says what became of it
+(`ls-halcyon-ballast`, [[sub-halcyond]]).
+
 ## Contract
 
 `kernel/test/test_protect.c` registers nineteen tests in `kernel/test/test.c`'s

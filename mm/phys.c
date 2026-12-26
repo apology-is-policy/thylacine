@@ -22,9 +22,11 @@
 #include "../arch/arm64/uart.h"
 
 #include <thylacine/dtb.h>
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
+#include <thylacine/sched.h>
 #include <thylacine/types.h>
 
 // Snapshot of the layout for diagnostic queries (banner).
@@ -542,16 +544,19 @@ struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned orde
 // Charged when both have room, and not while the pool looks for it: until then the pages are
 // there for whoever touches one. Between the look and the charge somebody else can have taken
 // the room; then it looks again.
-bool user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt) {
+int user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt) {
     for (;;) {
-        if (!account_has_room(sponsor, CLASS_ALLOC, n)) return false;
+        if (!account_has_room(sponsor, CLASS_ALLOC, n)) return -(int)T_E_NOMEM;
         while (!pool_has_room(n, exempt)) {
-            if (capacity_reclaim(pool_shortfall(n)) != 0) continue;
-            account_refused(sponsor);
-            return false;
+            if (capacity_reclaim(pool_shortfall(n)) == 0) {
+                account_refused(sponsor);
+                return -(int)T_E_NOMEM;
+            }
+            // There are as many steps as the caches are large.
+            if (sched_loop_pause(SCHED_LOOP_STRIDE - 1u)) return -(int)T_E_IO;
         }
-        if (!account_admit(sponsor, CLASS_ALLOC, n)) return false;
-        if (pool_charge(n, exempt)) return true;
+        if (!account_admit(sponsor, CLASS_ALLOC, n)) return -(int)T_E_NOMEM;
+        if (pool_charge(n, exempt)) return 0;
         account_refund(sponsor, CLASS_ALLOC, n);
     }
 }

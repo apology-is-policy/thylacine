@@ -138,7 +138,9 @@ struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned orde
 // the sponsor's like any other, and free_pages returns its charge; what was paid for and is
 // not taken goes back by user_pages_unpay. `flags` as alloc_pages'. NULL: the machine has no
 // page, and that one stays paid for.
-bool user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt);
+// The caller holds no lock: between two steps of the reclaim the CPU is offered. 0, -T_E_NOMEM,
+// or -T_E_IO for a thread that is to die.
+int user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt);
 void user_pages_unpay(struct MemoryAccount *sponsor, u32 n);
 struct page *alloc_user_page_paid(struct MemoryAccount *sponsor, unsigned flags);
 

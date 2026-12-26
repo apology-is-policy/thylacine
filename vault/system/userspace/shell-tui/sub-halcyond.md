@@ -19,6 +19,7 @@ code:
   - tools/interactive/ls-halcyon-relief.exp
   - tools/interactive/ls-halcyon-under-pressure.exp
   - tools/interactive/ls-halcyon-footprint.exp
+  - tools/interactive/ls-halcyon-ballast.exp
   - tools/interactive/under-limit.tcl
   - usr/halcyond/src/rebinds.rs
   - usr/halcyond/src/lib.rs
@@ -242,7 +243,7 @@ nothing tells a tile without pixels that it was hidden.
 
 `Keep` is what the session keeps of its account's room: for its heap a byte for each pixel of the
 display, at least 2 MiB, and the pixels of the dialog that closes a tile, at the display's scale. `new_ring` gives it to each ring (`keep_free`), and so does each layout pass. The heap is
-charged to the same account at first touch, and a touch past the limit ends the session. A tile and a placard leave room for
+charged to the same account, as it grows; what it does when that is refused is the next section. A tile and a placard leave room for
 the dialog that closes it, a dialog a quarter of the heap's part, the bars and headers nothing (`Leaves`, [[sub-libhalcyon]]). `ChromeSet::pump` only notes the size a chrome surface is offered; `reconcile` takes it
 (`Tile::take_size`), since the layout says whether the pane shows a placard or a header now, and tries one there was no memory for again each time.
 `drop_caches` trims the heap only while the account has left what the surface it is called for leaves.
@@ -297,6 +298,41 @@ where the picture comes by itself, passed on the Pi on 2026-12-26 (27722b6a2, jo
 nothing held the watch's half (audit round 10 A, F4). A tile that a slow look relieved is now said to be, `given` refuses that, and `little` has it: 6 MiB
 come back of about 100, which changes no level. Not run yet: `given` as it is now, and `little`. The second's leg `pool` wants an image with joey's boot
 probes, one of which gives michael the level imperium.
+
+## A refusal the session lives through (2026-12-26, S29-518)
+
+What the session leaves itself keeps its own heap going against its own pixels, and not against what others in the account
+take. So it lays a ballast at the start (`ballast::BYTES`, 2 MiB; [[sub-thyla-heap]] spends it when the kernel refuses the heap)
+and looks at it once a pass, behind `evict_if_full`, where nothing is borrowed. `halcyond::ballast::Ballast` is the
+state, without a clock or a system call of its own:
+
+- *Used*: the caches go, the user is told, and each tile stops growing. `Tile::stop_growing` makes the bound of the history
+  what it has, at least 64 KiB, and that of the images what they have; the oldest go as new ones come, and nothing goes when
+  it begins (`Transcript::hold_max_cost`: the open block keeps its cap until its next line). No image is taken: the place
+  service answers `ENOMEM`, in the middle of one too. It is said again in
+  every pass while there is no ballast, for the tiles that came meanwhile.
+- *Asked for again* in the next pass and after 10, 20, 40 ms and so on up to two seconds, or at once when the account's level
+  falls. Only with room for it twice.
+- *Back*: the tiles have their share of the budget again. Also when the heap has one again by itself: it lays the
+  ballast again after an allocation that it did not help, and the session may have looked in between.
+- The user is told once of a shortage that comes and goes: not of a ballast that had been back for under ten seconds.
+
+The wait ends at once when the heap has used the ballast in the pass before it, so the session does not sleep
+over it.
+
+Three touches are not the heap's. Once the first tile is up, `have_own` commits the next MiB of the stack and the variables, and reads each page
+of the program's code and constants (`libthyla_rs::memory`, [[sub-libthyla-rs]]), if the account has room for that and a ballast twice;
+if not, it is asked for again when there is a ballast again or the level falls.
+
+An image is held to `inlineaccum::ImageLimits`, worked out in every pass. `new` is for one whose header comes: the pane's share of the
+working budget, at least 64 Kpx, but no more than its image cache keeps and than the account has room for with a ballast twice left over; if
+that is not 64 Kpx, none, and the program hears `ENOMEM`. `kept`, what every pane keeps, is for one that is finished. An image's own bytes
+take of the room while they come, so held to `new` again the largest that fits was refused at its last byte (audit round 14).
+Without a ballast both are 0, and one that is half here ends too. Both of an image's
+allocations may be refused, the transfer's and the raster's, and that is `ENOMEM` as well.
+
+What ends the session still: two refusals in one pass that want more than the ballast has. SHARED-MEMORY-ACCOUNTING 21
+has the rest of what this does not cover. `ls-halcyon-ballast` is the scenario; it had not run on 2026-12-26.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 
@@ -1631,7 +1667,7 @@ halcyond's exposure is a bounded WRITE of untrusted bytes, not a codec.
 - **The limit read** (2026-09-29, HALCYON 14.7's refinement of that date): a
   `Tread` on `place` answers the per-image cap the channel's admission applies
   to a new transfer -- `max_pixels` on the console (`set_max_pixels`),
-  `budget.max_pixels` in a session -- as `inlinewire::limit_read`'s window:
+  `budget.limits.new` in a session -- as `inlinewire::limit_read`'s window:
   ASCII decimal and a LF at offset 0, end of file past the text. `h_read` checks
   what it checked when a read answered end of file (a known, opened fid that is
   not a directory) and allocates nothing. The figure tells a pane's programs the
@@ -1716,8 +1752,8 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
   route at every reap site (reconcile drop, the surface-event reap, the ingest
   reap).
 - **The DoS floor.** `MAX_CONNS` = 2 bounds concurrent transfers (a third
-  `view` WAITS); the per-image cap is `place_cap(&gs)` = the same heap residual
-  as the console DIVIDED by `MAX_CONNS`, so the aggregate in-flight
+  `view` WAITS); the per-image cap is `place_limits(..).new`: the same heap residual
+  as the console DIVIDED by `MAX_CONNS`, or less when the account has not the room, so the aggregate in-flight
   (`MAX_CONNS x per-image-peak`) stays within the residual at every display scale
   -- a static bound, no cross-connection byte sum, `inlineaccum` untouched. The
   per-pane stored budget is split equally between transcript and raster cache.
@@ -1747,7 +1783,7 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
 - `PanePlaceServer` / `Conn` / `Fid{node}` (`paneplace.rs`, I-47, the session
   deployment) -- the `/srv/halcyon-<user>` listener + `routes: BTreeMap<u128,u32>`
   (token -> live leaf) + `principal` (the accept gate) + `user` (the addresses it
-  hands panes) + `max_pixels`; `MAX_CONNS` = 2. A fid's node is
+  hands panes) + `limits`; `MAX_CONNS` = 2. A fid's node is
   `paneroute::Node` (`Root` | `Dir(token)` | `Place(token)`); completions are
   `PaneCompletedImage { leaf, w, h, argb }`. `paneroute` (PURE): `hex32` /
   `parse_hex32` (the canonical 32-lowercase-hex token codec) + `walk_child` (the
@@ -2099,8 +2135,8 @@ presents are a recorded optimization.
   accepts ONLY the canonical form -- rejecting short/long/uppercase/non-hex so a
   token has no alias; `walk_child` resolves only LIVE tokens and fail-closes on a
   dead one; `.`/`..` climb; the address tail matches the walk) and
-  **inlineaccum's 11** (the I-47 place-request accumulator, adversarial:
-  `set_max_pixels_gates_the_reused_accum` -- the F2 regression, discriminating
+  **inlineaccum's 14** (the I-47 place-request accumulator, adversarial:
+  `the_limits_gate_the_reused_accum` -- the F2 regression, discriminating
   that a refreshed cap gates a reused accum's next image; plus a
   one-write and a split-write complete
   to the right pixels; bad magic, over-cap dimensions, a giant-claiming header,

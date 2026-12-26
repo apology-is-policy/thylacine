@@ -14,6 +14,58 @@
 
 extern crate alloc;
 
+#[cfg(test)]
+extern crate std;
+
+/// The tests' heap, which refuses a thread its large blocks when a test asks for that.
+#[cfg(test)]
+mod short {
+    use core::cell::Cell;
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    const LARGE: usize = 64 << 10;
+    std::thread_local! {
+        static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    fn had(size: usize) -> bool {
+        size < LARGE
+            || LEFT.with(|left| match left.get() {
+                usize::MAX => true,
+                0 => false,
+                n => {
+                    left.set(n - 1);
+                    true
+                }
+            })
+    }
+
+    struct Heap;
+    // SAFETY: the system's own blocks, or none.
+    unsafe impl GlobalAlloc for Heap {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            if had(l.size()) { unsafe { System.alloc(l) } } else { core::ptr::null_mut() }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+            if had(size) { unsafe { System.realloc(p, l, size) } } else { core::ptr::null_mut() }
+        }
+    }
+
+    #[global_allocator]
+    static HEAP: Heap = Heap;
+
+    /// What `f` gives when this thread is refused every large block after `n`.
+    pub fn after<R>(n: usize, f: impl FnOnce() -> R) -> R {
+        LEFT.with(|left| left.set(n));
+        let r = f();
+        LEFT.with(|left| left.set(usize::MAX));
+        r
+    }
+}
+
 pub mod apprecord;
 pub mod application;
 pub mod ballast;

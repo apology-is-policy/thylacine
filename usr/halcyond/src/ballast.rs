@@ -38,8 +38,9 @@ impl Ballast {
         Ballast { look: None, since: laid.then_some(now) }
     }
 
-    /// `there`: whether the heap still has one. `room` is what the account has left, and `lay` asks
-    /// for a new one.
+    /// `there`: whether the heap has one, which can be again by itself: an allocation that one did not
+    /// help leaves it, and another thread may have looked in between. `room` is what the account has
+    /// left, and `lay` asks for a new one.
     pub fn turn(&mut self, there: bool, now: u64, room: impl FnOnce() -> u64, lay: impl FnOnce() -> bool) -> Turn {
         let Some((at, pause)) = self.look else {
             if there {
@@ -50,10 +51,10 @@ impl Ballast {
             let tell = self.since.is_none_or(|t| now.saturating_sub(t) >= AGAIN_NS);
             return Turn::Used { tell };
         };
-        if now < at {
+        if !there && now < at {
             return Turn::Same;
         }
-        if room() >= ROOM && lay() {
+        if there || (room() >= ROOM && lay()) {
             self.look = None;
             self.since = Some(now);
             return Turn::Back;
@@ -70,9 +71,13 @@ impl Ballast {
     }
 
     /// When the next turn is due, for the caller's wait: at once when the heap has used the ballast
-    /// since the last one, `there` as for `turn`.
+    /// since the last one, or has it again; `there` as for `turn`.
     pub fn deadline(&self, there: bool, now: u64) -> Option<u64> {
-        self.look.map(|(at, _)| at).or((!there).then_some(now))
+        match self.look {
+            Some((at, _)) if !there => Some(at),
+            None if there => None,
+            _ => Some(now),
+        }
     }
 
     /// Whether the histories are to stand still.
@@ -141,6 +146,16 @@ mod tests {
         let mut b = Ballast::new(false, 0);
         assert_eq!(b.turn(false, 1, never, || true), Turn::Used { tell: true });
         assert_eq!(b.turn(false, 2, || ROOM, || true), Turn::Back);
+    }
+
+    #[test]
+    fn one_that_is_there_again_by_itself_is_back() {
+        let mut b = Ballast::new(true, 0);
+        assert_eq!(b.turn(false, 60 * S, never, || panic!("laid")), Turn::Used { tell: true });
+        assert_eq!(b.turn(false, 60 * S, || 0, || panic!("laid")), Turn::Same);
+        assert_eq!(b.deadline(true, 60 * S + 1), Some(60 * S + 1), "nobody sleeps over that either");
+        assert_eq!(b.turn(true, 60 * S + 1, never, || panic!("a second one laid")), Turn::Back);
+        assert!(!b.used() && b.deadline(true, 60 * S + 1).is_none());
     }
 
     #[test]

@@ -754,6 +754,7 @@ void test_commit_refuses_what_is_not_plain(void);
 void test_commit_copies_what_a_fork_shares(void);
 void test_commit_beside_a_sibling(void);
 void test_commit_stops_for_a_thread_that_is_to_die(void);
+void test_commit_looks_for_room_a_step_at_a_time(void);
 void test_commit_who_hears_of_a_refusal(void);
 void test_commit_exempt(void);
 void test_mm0_today_alias_charges_each_mapping(void);

@@ -2202,7 +2202,8 @@ static int stock_more(struct AddrSpace *as, struct user_stock *stock, u32 pages,
     // Nothing is asked for nothing: the space or the account may be past a limit that came later.
     const bool room = !absurd && (charged == 0 || addrspace_has_room(as, charged, exempt));
     spin_unlock(&as->lock);
-    if (!room || (pages != 0 && !user_pages_pay(payer, pages, exempt))) return -(int)T_E_NOMEM;
+    const int rc = !room ? -(int)T_E_NOMEM : pages != 0 ? user_pages_pay(payer, pages, exempt) : 0;
+    if (rc != 0) return rc;
     if (charged != 0) {
         spin_lock(&as->lock);
         const bool paid = addrspace_charge_pages(as, charged, exempt);

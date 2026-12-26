@@ -1233,10 +1233,11 @@ code region installs without `as->lock`, and would have taken pages from another
 A sibling's first touch of a page while a commit of the same pages is under way at the limit is refused, for the
 call holds what that page needs. The heap gives nobody a page before its call is over.
 
-Tests: `commit.*` (eight) and `long_loops.commit`. `commit.costs_what_the_touches_do` compares the count with what a
+Tests: `commit.*` (nine) and `long_loops.commit`. `commit.costs_what_the_touches_do` compares the count with what a
 twin program pays by touching, over 24 random ranges that cross the seam of a mapping or the end of a table, eight of them
 through a third mapping and back;
-`commit.beside_a_sibling` runs one that touches, gives back, unmaps or protects. The model is
+`commit.beside_a_sibling` runs one that touches, gives back, unmaps or protects; `commit.looks_for_room_a_step_at_a_time` has the reclaim give
+little and often. The model is
 `specs/capacity.tla` with `capacity_commit.cfg` and three buggy configurations ([[spec-capacity]]).
 `tools/test-burrow-ranges.py` has a commit among its random calls: it must put in all of a plain range and refuse any
 other, hold no more than it put in when nobody else ran, in one payment, and leave no moment's charge on the space when it is refused.

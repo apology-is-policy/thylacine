@@ -411,6 +411,59 @@ void test_commit_stops_for_a_thread_that_is_to_die(void) {
     TEST_EXPECT_EQ(capacity_pool_charged(), pool, "nothing is left of it");
 }
 
+// A pool that finds its pages a few at a time, and in the end none: between two steps the CPU is
+// offered, and a thread that is to die looks no further.
+static struct { u32 steps; bool dies, started, ran; } g_steps;
+static u32 gives_little(u32 want) {
+    (void)want;
+    if (++g_steps.steps == 1u) {
+        if (g_steps.dies) __atomic_store_n(&current_thread()->proc->group_exit_msg, "killed", __ATOMIC_RELEASE);
+        else              g_steps.started = test_beside_start();
+    }
+    if (g_steps.steps == 3u) g_steps.ran = test_beside_ran();
+    return g_steps.steps < 4u;
+}
+static const char *volatile g_looking;
+static void looking_child(void *arg) {
+    (void)arg;
+    struct Proc *p = current_thread()->proc;
+    const char *error = NULL;
+    s64 rc[2];
+    u32 steps[2];
+    p->principal_id = 1000;                                     // the system's own is refused by no pool
+    const s64 r = sys_burrow_reserve_for_proc(p, 512 * P, RW, 21);
+    CC(r > 0 && !proc_resource_exempt(p), "fixture: a reserve, and a pool that can refuse it");
+    const u32 parked = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(parked);
+    capacity_reclaim_only_for_test(gives_little);
+    for (u32 i = 0; i < 2; i++) {
+        g_steps.steps = 0;
+        g_steps.dies  = i != 0;
+        rc[i]    = commit(p, (u64)r, 16);
+        steps[i] = g_steps.steps;
+    }
+    capacity_reclaim_restore_for_test();
+    capacity_pool_unpark_for_test(parked);
+    __atomic_store_n(&p->group_exit_msg, NULL, __ATOMIC_RELEASE);
+    CC(rc[0] == NOMEM && steps[0] == 4u, "it looks as long as something is given");
+    CC(g_steps.started && g_steps.ran, "and lets another thread run between two steps");
+    CC(rc[1] == -(s64)T_E_IO && steps[1] == 1u, "one that is to die looks no further");
+    CC(commit(p, (u64)r, 16) == 0, "control: with room it is made");
+done:
+    g_looking = error;
+    exits("ok");
+}
+void test_commit_looks_for_room_a_step_at_a_time(void) {
+    g_looking = "the child has not run";
+    g_steps.started = g_steps.ran = false;
+    int st = -1, pid = rfork(RFPROC, looking_child, NULL);
+    const int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    const bool ended = test_beside_end();
+    TEST_ASSERT(pid > 0 && got == pid && st == 0, "fixture: a child");
+    TEST_ASSERT(g_looking == NULL, g_looking);
+    TEST_ASSERT(ended, "fixture: the thread beside it ends");
+}
+
 // By the call itself, in a Proc with an account of its own: its limit holds to the page, and
 // the account hears of a refusal that is its own or the machine's, and of no other.
 static struct { struct Proc *p; struct MemoryAccount *a; } g_heard;
