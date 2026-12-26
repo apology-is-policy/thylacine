@@ -1,11 +1,11 @@
 #!/bin/bash
-# keeptest.sh PROGRAM DIR [LOADS]: what a page leaves behind is found again by the next run, all of it under HOME, and nothing without one. DIR (new) holds everything; keep.html and
-# sites.html and keepserve.py lie beside this script. One line "KEEP ok|RED what" per check; KEEP END with the number of reds on every way out. PROGRAM takes `--keep URL OUT.png W H SECONDS`.
+# keeptest.sh PROGRAM DIR [LOADS]: what a page leaves behind is found again by the next run, all of it under HOME, and nothing without one. DIR (new) holds everything; keepserve.py and
+# sites.html lie beside this script, keep.html, keepworker.js and hold.html there or one directory above. One line "KEEP ok|RED what" per check; KEEP END with the number of reds on every way out. PROGRAM takes `--keep URL OUT.png W H SECONDS`.
 set -uo pipefail
 b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); red=0; srv=
 trap '[ -z "$srv" ] || kill "$srv"; echo "KEEP END $red red"' EXIT
 say() { if [ "$1" = 0 ]; then echo "KEEP ok $2"; else echo "KEEP RED $2"; red=$((red+1)); fi; }
-mkdir "$d/www" "$d/home" "$d/cwd"; cp "$here/keep.html" "$here/keepworker.js" "$here/hold.html" "$here/sites.html" "$d/www/"; cd "$d/cwd" || exit 1
+mkdir "$d/www" "$d/home" "$d/cwd"; pages=$here; [ -f "$pages/keep.html" ] || pages=$here/..; cp "$pages/keep.html" "$pages/keepworker.js" "$pages/hold.html" "$here/sites.html" "$d/www/"; cd "$d/cwd" || exit 1
 KEEPLOG="$d/logs/lib/webkit/data/cookies/cookies.db-wal" python3 "$here/keepserve.py" "$d/www" 8731 8732 "$d/own.crt" > "$d/server.log" 2>&1 & srv=$!
 for _ in $(seq 100); do grep -q SERVING "$d/server.log" && break; sleep .1; done; grep -q SERVING "$d/server.log"; say $? "the server is up"
 u=http://127.0.0.1:8731/keep.html?served
