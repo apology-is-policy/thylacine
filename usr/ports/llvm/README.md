@@ -97,6 +97,13 @@ With the fork clang built, `tools/build.sh`:
   `-shared`, and `-pie` with `/lib/libc.so`; `-static-pie` is refused. The
   sysroot's `libc.so` and every dynamic program need it. Only the host compiler was
   built with it so far: the device toolchain in `/clade` is of `0001` to `0014`.
+- `0016`, `0017` — B-5: two calls of `std::filesystem` that failed on every use.
+  `copy_file` asked for `sendfile`, which answers `ENOSYS`; it copies through its
+  streams now. `remove_all` went by names relative to an open directory, which the C
+  library refuses with `ENOTSUP`; it goes by whole paths now. Both choose what upstream
+  has for a system without those calls. They touch the C++ runtime alone, so the
+  compiler of `0001` to `0015` is still this tree's (`fork_compiler_ok`,
+  `RUNTIME_SOURCES` in `tools/build.sh`).
 
 ## Refresh (when the fork changes)
 

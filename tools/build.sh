@@ -7308,21 +7308,35 @@ fork_compiler_sum() {
     shasum -a 256 "${POUCH_CXX:-${LLVMFORK:-$HOME/projects/llvm-thylacine}/build/bin/clang++}" 2>/dev/null | cut -c1-64
 }
 
+# What the C++ runtime takes from the LLVM fork. No part of it is in the compiler.
+RUNTIME_SOURCES=( libcxx libcxxabi libunwind libc runtimes cmake llvm/cmake )
+
+# Those files as they lie in the fork, committed or not: each one's mode, sum and name.
+runtime_sources_sum() {
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}" idx index files rc=0
+    idx="$(mktemp -d "${TMPDIR:-/tmp}/runtime-sources.XXXXXX")" || return 1
+    { index="$(git -C "$fork" rev-parse --git-path index)" \
+        && ( cd "$fork" && cp "$index" "$idx/index" ) \
+        && GIT_INDEX_FILE="$idx/index" git -C "$fork" add -A -- "${RUNTIME_SOURCES[@]}" \
+        && files="$(GIT_INDEX_FILE="$idx/index" git -C "$fork" ls-files -s -- "${RUNTIME_SOURCES[@]}")"; } || rc=1
+    rm -rf "$idx"
+    (( rc == 0 )) || { echo "==> the C++ runtime's sources in $fork could not be read" >&2; return 1; }
+    shasum -a 256 <<< "$files" | cut -c1-64
+}
+
 # What the C++ runtime in the sysroot is built by. The sysroot itself is no part of it: a new
 # one has no runtime.
 libcxx_made_of() {
-    local recipe; recipe="$(recipe_text build_libcxx | shasum -a 256 | cut -c1-64)" || return 1
+    local recipe sources; recipe="$(recipe_text build_libcxx | shasum -a 256 | cut -c1-64)" || return 1
+    sources="$(runtime_sources_sum)" || return 1
     echo "recipe $recipe"
+    echo "sources $sources"
     echo "compiler $(fork_compiler_sum)"
 }
 
 libcxx_is_stale() {
-    local sysroot="$BUILD_DIR/sysroot" fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}" part
+    local sysroot="$BUILD_DIR/sysroot"
     [[ -f "$sysroot/lib/libc++.a" && -f "$sysroot/include/c++/v1/__config_site" ]] || return 0
-    # A change in any of the three source trees counts, not only in libcxx's.
-    for part in libcxx libcxxabi libunwind; do
-        [[ ! "$fork/$part/CMakeLists.txt" -nt "$sysroot/lib/libc++.a" ]] || return 0
-    done
     [[ "$(cat "$sysroot/.libcxx-made-of" 2>/dev/null)" != "$(libcxx_made_of)" ]]
 }
 
@@ -8995,9 +9009,11 @@ ISBSYMS
 }
 
 # The compiler under FORK is the one that this tree's patches make: the commit that its clang++
-# names holds the base with the series and nothing else. Prints why not.
+# names holds the base with the series and nothing else. The C++ runtime is not in the compiler,
+# which compiles it from the files that lie in FORK: a patch of the runtime asks for no other
+# compiler, and those files are the series' too. Prints why not.
 fork_compiler_ok() {
-    local fork="$1" said commit base have want
+    local fork="$1" said commit base have want other
     said="$("$fork/build/bin/clang++" --version)" || { echo "its clang++ does not run"; return 1; }
     commit="$(sed -nE '1s/^clang version .* ([0-9a-f]{40})\)$/\1/p' <<< "$said")"
     [[ -n "$commit" ]] || { echo "its clang++ does not name the commit that it was built from"; return 1; }
@@ -9005,7 +9021,10 @@ fork_compiler_ok() {
         || { echo "it does not hold $commit, which its clang++ was built from"; return 1; }
     base="$(fork_llvm_base)" || { echo "tools/build-manifest.toml names no base"; return 1; }
     want="$(webkit_series_tree "$fork" "$base" "$REPO_ROOT"/usr/ports/llvm/patches/*.patch)" || { echo "$want"; return 1; }
-    [[ "$have" == "$want" ]] || { echo "its clang++ was built from $commit, which is not $base with usr/ports/llvm/patches"; return 1; }
+    other="$(git -C "$fork" diff --name-only "$have" "$want" -- . "${RUNTIME_SOURCES[@]/#/:!}")" || { echo "$have and $want could not be compared"; return 1; }
+    [[ -z "$other" ]] || { echo "its clang++ was built from $commit, which is not $base with usr/ports/llvm/patches: ${other%%$'\n'*}"; return 1; }
+    other="$(git -C "$fork" diff --name-only "$want" -- "${RUNTIME_SOURCES[@]}")" || { echo "the C++ runtime's sources in it could not be compared"; return 1; }
+    [[ -z "$other" ]] || { echo "the C++ runtime's sources in it are not $base with usr/ports/llvm/patches: ${other%%$'\n'*}"; return 1; }
 }
 
 fork_llvm_base() {

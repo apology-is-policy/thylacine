@@ -9,7 +9,9 @@ mkdir "$d/www" "$d/home" "$d/cwd"; cp "$here/keep.html" "$here/sites.html" "$d/w
 python3 "$here/keepserve.py" "$d/www" 8731 8732 "$d/own.crt" > "$d/server.log" 2>&1 & srv=$!
 for _ in $(seq 100); do grep -q SERVING "$d/server.log" && break; sleep .1; done; grep -q SERVING "$d/server.log"; say $? "the server is up"
 u=http://127.0.0.1:8731/keep.html?served
-run() { local n=$1 want=$2; shift 2; "$@" > "$d/$n.out" 2>&1; grep -qF "its title is \"$want\"" "$d/$n.out"; say $? "$n: wanted \"$want\", got $(grep -oE 'its title is ".*|did not load.*|not done after.*' "$d/$n.out" | head -n 1 | cut -c1-200)"; }
+# The network's process may write for some seconds after the program has ended: nothing is looked at before it is gone.
+gone() { local i; for i in $(seq 80); do pgrep -f '^WebKit(Network|Web)Process ' > /dev/null || return 0; sleep .1; done; say 1 "$1: a process is left 8 seconds after the end"; }
+run() { local n=$1 want=$2; shift 2; "$@" > "$d/$n.out" 2>&1; gone "$n"; grep -qF "its title is \"$want\"" "$d/$n.out"; say $? "$n: wanted \"$want\", got $(grep -oE 'its title is ".*|did not load.*|not done after.*' "$d/$n.out" | head -n 1 | cut -c1-200)"; }
 run first "keep: first" env HOME="$d/home" "$b" --keep "$u" "$d/first.png" 640 480 60
 run again "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/again.png" 640 480 60
 run third "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/third.png" 640 480 60
@@ -26,6 +28,7 @@ run sites-own "sites: own lax none odd plain strict written, script ended lax no
 run sites-other "sites: asked none, then latenone none, moved latenone none, framed latenone none" env HOME="$d/sites" "$b" --keep "$t/sites.html" "$d/sites2.png" 640 480 60
 run sites-walk "saw: latenone lax none odd plain" env HOME="$d/sites" "$b" --keep "$t/hop?$o/saw" "$d/sites3.png" 640 480 60
 run sites-direct "saw: latenone lax none odd plain strict written" env HOME="$d/sites" "$b" --keep "$o/saw" "$d/sites4.png" 640 480 60
+run turned "turned: plain" "$b" "$o/turn" "$d/turned.png" 320 240 60
 mkdir "$d/flood"; run flood "flood: done" env HOME="$d/flood" "$b" --keep "$o/flood" "$d/flood.png" 320 240 60
 n=$(python3 -c 'import sqlite3,sys; c=[r[0] for r in sqlite3.connect(sys.argv[1]).execute("SELECT name FROM Cookie")]; print(len(c), "f399" in c, "f0" in c)' "$d/flood/lib/webkit/data/cookies/cookies.db" 2>&1 | tail -n 1); [ "$n" = "180 True False" ]; say $? "of 400 cookies of one site the newest 180 stay: $n"
 env HOME="$d/home" "$b" https://127.0.0.1:8732/keep.html "$d/unknown.png" 640 480 60 > "$d/unknown.out" 2>&1

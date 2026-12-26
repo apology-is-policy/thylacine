@@ -7,9 +7,10 @@ functions run over a small copy of what they read, with stand-ins for clang, cma
 
   the sysroot          is stale for another byte in its sources, its series or its recipes, whatever the files' dates say, and
                        takes a changed system call header by a copy;
-  the C++ runtime      is stale for another recipe and another compiler;
+  the C++ runtime      is stale for another recipe, another compiler and another byte in its sources;
   a library's stamp    changes with its recipe, the settings that it names, the compiler and the sysroot's headers;
-  the compiler         is refused when it was built from anything but the base and the series;
+  the compiler         is refused when it was built from anything but the base and the series, where a patch of the C++ runtime
+                       alone is no part of it, and when the runtime's sources beside it are not the series';
   jsc and the engine   are built over a fresh sysroot, configured afresh, in a directory that no other compiler wrote in, and
                        recorded only when the tree stood still.
 """
@@ -26,7 +27,8 @@ SOURCES = {"third_party/musl/a.c": "musl\n", "third_party/compiler-rt/builtins/a
            "cmake/Toolchain-aarch64-pouch.cmake": "a\n", "cmake/Toolchain-aarch64-pouch-cxx.cmake": "b\n", "cmake/Platform/Thylacine.cmake": "c\n",
            "tools/pouch-clang": "d\n", "tools/pouch-ld": "e\n"}
 SYSROOT = ["files_sum", "recipe_text", "sysroot_made_of", "sysroot_is_stale"]
-RUNTIME = SYSROOT + ["fork_compiler_sum", "libcxx_made_of", "libcxx_is_stale", "need_cxx_sysroot"]
+RUNTIME = SYSROOT + ["fork_compiler_sum", "runtime_sources_sum", "libcxx_made_of", "libcxx_is_stale", "need_cxx_sysroot"]
+PARTS = re.search(r"^RUNTIME_SOURCES=\( (.*) \)$", BUILD, re.M)[1].split()
 COMPILER = ["webkit_series_tree", "fork_llvm_base", "fork_compiler_ok"]
 ENGINE = RUNTIME + COMPILER + ["webkit_made_of", "webkit_stage_record", "webkit_staged", "webkit_stage_fits", "webkit_build_dir", "stage_jsc_runner", "build_jsc", "build_webkit"]
 IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
@@ -58,13 +60,13 @@ class Tree:
         # The compiler's source is a base and a series, and the compiler names the commit that has both.
         git = lambda *a: subprocess.run(["git", "-C", self.fork, *a], check=True, capture_output=True, text=True, env={**os.environ, **IDENTITY}).stdout.strip()
         self.write("llvm/f.txt", "one\n")
-        git("init", "-q", "-b", "main"); git("add", "f.txt"); git("commit", "-q", "-m", "base"); git("tag", "base")
+        for part in PARTS:
+            self.write(f"llvm/{part}/CMakeLists.txt", "x\n", date=1000000000)
+        git("init", "-q", "-b", "main"); git("add", "."); git("commit", "-q", "-m", "base"); git("tag", "base")
         self.write("llvm/f.txt", "one\ntwo\n")
         self.write("usr/ports/llvm/patches/0001-two.patch", git("diff") + "\n")
         git("commit", "-q", "-a", "-m", "two")
         self.commit, self.git = git("rev-parse", "HEAD"), git
-        for part in ("libcxx", "libcxxabi", "libunwind"):
-            self.write(f"llvm/{part}/CMakeLists.txt", "x\n", date=1000000000)
         self.clang()
         self.sysroot()
 
@@ -94,7 +96,7 @@ class Tree:
 
     def run(self, what, functions=RUNTIME, stubs="", **env):
         text = self.read("tools/build.sh")
-        pins = "\n".join(re.findall(r'^(?:WEBKIT_PIN|[A-Z]+_SHA256)=".*$', text, re.M))
+        pins = "\n".join(re.findall(r'^(?:WEBKIT_PIN="|[A-Z]+_SHA256="|RUNTIME_SOURCES=).*$', text, re.M))
         head = f"set -euo pipefail\nSOURCE_NAMES=(-fx=/build)\nLLVM_PREFIX={self.at}\n{pins}\nledger() {{ echo \"ledger: $*\"; }}\n"
         env = {**os.environ, **IDENTITY, "PATH": f"{self.bin}:{os.environ['PATH']}", "REPO_ROOT": self.at, "BUILD_DIR": self.build, "LLVMFORK": self.fork,
                "WEBKITFORK": f"{self.at}/webkit", "LOG": self.log, "MEANWHILE": "", **env}
@@ -137,10 +139,31 @@ def stale(d):
     r = t.run(ask)
     out.append(("another compiler: the runtime is stale", r.stdout.split() == ["runtime"], r))
     t.clang()
-    t.write("llvm/libunwind/CMakeLists.txt", "x\n", date=4000000000)
+    # The runtimes that are configured, the project that configures them, the helpers of cmake that it takes, and the headers that libc++ has from libc.
+    named = re.search(r'-DLLVM_ENABLE_RUNTIMES="([^"]*)"', function(BUILD, "build_libcxx"))[1].split(";")
+    out.append(("every part that the runtime is built from is one of its sources", len(named) == 3 and sorted(PARTS) == sorted([*named, "runtimes", "cmake", "llvm/cmake", "libc"]), (named, PARTS)))
+    for part in PARTS:
+        t.write(f"llvm/{part}/CMakeLists.txt", "y\n", date=1000000000)
+        r = t.run(ask)
+        out.append((f"another byte in {part}, with an old date: the runtime is stale", r.stdout.split() == ["runtime"] and not r.stderr, r))
+        t.write(f"llvm/{part}/CMakeLists.txt", "x\n", date=4000000000)
+        r = t.run(ask)
+        out.append((f"{part} as it was, with a new date: nothing is stale", r.returncode == 0 and not r.stdout and not r.stderr, r))
+    t.write("llvm/libcxx/new.cpp", "x\n", date=1000000000)
+    r, record = t.run(ask), t.run("libcxx_made_of")
+    out.append(("a new file of the runtime that nobody committed: it is stale", r.stdout.split() == ["runtime"], r))
+    t.git("add", "libcxx/new.cpp"); t.git("commit", "-q", "-m", "new")
+    r = t.run("libcxx_made_of")
+    out.append(("the same file, committed: the same runtime", r.returncode == 0 and r.stdout == record.stdout and "sources " in r.stdout, (record, r)))
+    t.git("reset", "-q", "--hard", t.commit)
+    t.write("llvm/clang/a.cpp", "x\n")
     r = t.run(ask)
-    out.append(("a newer source of the runtime: it is stale", r.stdout.split() == ["runtime"], r))
-    t.write("llvm/libunwind/CMakeLists.txt", "x\n", date=1000000000)
+    out.append(("a new file of the compiler: the runtime is what it was", r.returncode == 0 and not r.stdout and not r.stderr, r))
+    os.remove(f"{t.fork}/clang/a.cpp")
+    os.rename(f"{t.fork}/.git", f"{t.at}/git")
+    r = t.run("libcxx_made_of > /dev/null || echo refused")
+    out.append(("sources that cannot be read are no record", r.stdout.split() == ["refused"] and "could not be read" in r.stderr, r))
+    os.rename(f"{t.at}/git", f"{t.fork}/.git")
     os.remove(f"{t.build}/sysroot/.made-of")
     r = t.run(ask)
     out.append(("a sysroot without a record is stale", r.stdout.split() == ["sysroot"], r))
@@ -216,6 +239,24 @@ def compiler(d):
     asked("another series", "no: its clang++ was built from")
     t.write("usr/ports/llvm/patches/0001-two.patch", patch.replace(" one", " none"))
     asked("a series that does not apply", "no: patch 0001-two.patch does not apply")
+    # A patch of the runtime alone, over a compiler that was there before it.
+    t.write("usr/ports/llvm/patches/0001-two.patch", patch)
+    t.write("llvm/libcxx/CMakeLists.txt", "x\nours\n")
+    t.write("usr/ports/llvm/patches/0002-runtime.patch", t.git("diff") + "\n")
+    asked("a patch of the runtime that lies in the fork", "fits")
+    t.git("commit", "-q", "-a", "-m", "runtime")
+    asked("the same one, committed", "fits")
+    t.write("llvm/libcxx/CMakeLists.txt", "x\nours\nmore\n")
+    asked("a runtime with more than the series", "no: the C++ runtime's sources in it are not base with usr/ports/llvm/patches: libcxx/CMakeLists.txt")
+    t.write("llvm/libcxx/CMakeLists.txt", "x\n")
+    asked("a runtime without its patch", "no: the C++ runtime's sources in it are not")
+    t.git("checkout", "-q", "libcxx/CMakeLists.txt")
+    t.write("llvm/f.txt", "one\ntwo\nthree\n")
+    t.write("usr/ports/llvm/patches/0003-three.patch", t.git("diff") + "\n")
+    asked("a patch of the compiler that it was not built with", "no: its clang++ was built from")
+    t.git("commit", "-q", "-a", "-m", "three")
+    t.clang(commit=t.git("rev-parse", "HEAD"))
+    asked("the compiler built again with it", "fits")
     return out
 
 

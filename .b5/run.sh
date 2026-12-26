@@ -25,6 +25,8 @@ for j in 1 0; do page loop$j 3 env JSC_useJIT=$j "$b" "$here/loop.html" loop.png
 step look 12 python3 look.py page.png
 page reach 12 "$b" "$here/reach.html" reach.png 1024 768 60
 step lookreach 12 python3 look.py reach.png reach
+page find 5 "$b" --find the "$here/page.html" find.png 1024 768 60
+step lookfind 3 python3 look.py find.png find
 page moves 12 "$b" "$here/reach.html#moves" moves.png 1024 768 60
 if grep -q 'STEP moves rc [1-9]' steps; then # who switches compositing on?
     sudo apt-get install -y -q bpftrace > bpftrace-install.log 2>&1; p=

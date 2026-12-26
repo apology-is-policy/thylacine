@@ -1,6 +1,6 @@
-From 42624896ce36c8b06dc40a323a36ff040113950e Mon Sep 17 00:00:00 2001
+From 3146edbf2aeb09ce770bd0fb89ae6e6ef9a16687 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 09:01:40 +0100
+Date: Sat, 26 Dec 2026 09:48:25 +0100
 Subject: [PATCH 12/12] thylacine: B-5 pagepaint, a program that paints a page
  without a display
 
@@ -11,10 +11,10 @@ It is the program of its own web and network process.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
- Tools/PagePaint/CMakeLists.txt |  17 +++
- Tools/PagePaint/pagepaint.cpp  | 251 +++++++++++++++++++++++++++++++++
+ Tools/PagePaint/CMakeLists.txt |  17 ++
+ Tools/PagePaint/pagepaint.cpp  | 286 +++++++++++++++++++++++++++++++++
  Tools/PlatformThylacine.cmake  |   3 +
- 3 files changed, 271 insertions(+)
+ 3 files changed, 306 insertions(+)
  create mode 100644 Tools/PagePaint/CMakeLists.txt
  create mode 100644 Tools/PagePaint/pagepaint.cpp
  create mode 100644 Tools/PlatformThylacine.cmake
@@ -44,10 +44,10 @@ index 0000000000..1780867b70
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000000..09bb1afb60
+index 0000000000..b94f2c3d70
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,286 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -73,7 +73,7 @@ index 0000000000..09bb1afb60
 + * THE POSSIBILITY OF SUCH DAMAGE.
 + */
 +
-+// pagepaint URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
++// pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
 +// Ends with 0 only when the page finished loading, its view was told that pixels changed, and the picture was written.
 +#if defined(HAVE_CONFIG_H) && HAVE_CONFIG_H && defined(BUILDING_WITH_CMAKE)
 +#include "cmakeconfig.h"
@@ -82,8 +82,10 @@ index 0000000000..09bb1afb60
 +#include <WebKit/WKContextConfigurationPlayStation.h>
 +#include <WebKit/WKContextConfigurationRef.h>
 +#include <WebKit/WKErrorRef.h>
++#include <WebKit/WKFindOptions.h>
 +#include <WebKit/WKPage.h>
 +#include <WebKit/WKPageConfigurationRef.h>
++#include <WebKit/WKPageFindClient.h>
 +#include <WebKit/WKPageNavigationClient.h>
 +#include <WebKit/WKPagePrivatePlayStation.h>
 +#include <WebKit/WKRetainPtr.h>
@@ -115,6 +117,7 @@ index 0000000000..09bb1afb60
 +    const char* output { nullptr };
 +    unsigned width { 1024 };
 +    unsigned height { 768 };
++    const char* find { nullptr };
 +    WKViewRef view { nullptr };
 +    unsigned displayRequests { 0 };
 +    int result { 1 };
@@ -204,8 +207,28 @@ index 0000000000..09bb1afb60
 +            return;
 +        }
 +        printf("pagepaint: loaded, its title is \"%s\"\n", title.c_str());
++        auto& job = *static_cast<Job*>(info);
++        if (!job.find)
++            return repaint(WKViewGetPage(job.view), info);
++        auto text = adoptWK(WKStringCreateWithUTF8CString(job.find));
++        WKPageFindString(WKViewGetPage(job.view), text.get(), kWKFindOptionsCaseInsensitive | kWKFindOptionsWrapAround | kWKFindOptionsShowOverlay | kWKFindOptionsShowHighlight, 1000);
++    });
++}
++
++// What was found stays marked while the page's scrollbar goes and comes.
++void textFound(WKPageRef page, WKStringRef text, unsigned matches, const void* info)
++{
++    printf("pagepaint: \"%s\" found %u times\n", toText(text).c_str(), matches);
++    auto script = adoptWK(WKStringCreateWithUTF8CString("{ const { style } = document.body, before = style.height; for (const height of ['10px', '5000px', '10px', before]) { style.height = height; document.body.offsetHeight; } }"));
++    WKPageEvaluateJavaScriptInMainFrame(page, script.get(), const_cast<void*>(info), [](WKTypeRef, WKErrorRef, void* info) {
 +        repaint(WKViewGetPage(static_cast<Job*>(info)->view), info);
 +    });
++}
++
++void textNotFound(WKPageRef, WKStringRef text, const void* info)
++{
++    printf("pagepaint: \"%s\" is not on the page\n", toText(text).c_str());
++    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
 +}
 +
 +void finished(WKPageRef, WKNavigationRef, WKTypeRef, const void* info)
@@ -234,14 +257,21 @@ index 0000000000..09bb1afb60
 +    bool keep = argc > 1 && !strcmp(argv[1], "--keep");
 +    argc -= keep;
 +    argv += keep;
++    // With --find the picture shows the page with every place of TEXT marked.
++    const char* find = argc > 2 && !strcmp(argv[1], "--find") ? argv[2] : nullptr;
++    if (find) {
++        argc -= 2;
++        argv += 2;
++    }
 +    if (argc < 3) {
-+        fprintf(stderr, "usage: pagepaint [--keep] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
++        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
 +        return 2;
 +    }
 +    setvbuf(stdout, nullptr, _IOLBF, 0);
 +
 +    Job job;
 +    job.output = argv[2];
++    job.find = find;
 +    if (argc > 4) {
 +        job.width = strtoul(argv[3], nullptr, 10);
 +        job.height = strtoul(argv[4], nullptr, 10);
@@ -288,6 +318,11 @@ index 0000000000..09bb1afb60
 +    navigationClient.didFinishNavigation = finished;
 +    navigationClient.webProcessDidTerminate = webProcessEnded;
 +    WKPageSetPageNavigationClient(WKViewGetPage(view.get()), &navigationClient.base);
++    WKPageFindClientV0 findClient { };
++    findClient.base.clientInfo = &job;
++    findClient.didFindString = textFound;
++    findClient.didFailToFindString = textNotFound;
++    WKPageSetPageFindClient(WKViewGetPage(view.get()), &findClient.base);
 +
 +    auto url = adoptWK(WKURLCreateWithUTF8CString(argv[1]));
 +    if (!strncmp(argv[1], "file:", 5))

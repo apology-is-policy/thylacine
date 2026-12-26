@@ -28,6 +28,63 @@ index f0e43a5..21c3ed4 100644
        default: false
  
  OpenPseudoClassEnabled:
+diff --git a/Source/WTF/wtf/CurrentTime.cpp b/Source/WTF/wtf/CurrentTime.cpp
+index f4b97e5..c1acbad 100644
+--- a/Source/WTF/wtf/CurrentTime.cpp
++++ b/Source/WTF/wtf/CurrentTime.cpp
+@@ -303,7 +303,7 @@ MonotonicTime MonotonicTime::now()
+     return fromMachAbsoluteTime(mach_absolute_time());
+ #elif OS(FUCHSIA)
+     return fromRawSeconds(zx_clock_get_monotonic() / static_cast<double>(ZX_SEC(1)));
+-#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD)
++#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD) || OS(THYLACINE)
+     struct timespec ts { };
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+@@ -348,6 +348,10 @@ ContinuousTime ContinuousTime::now()
+     struct timespec ts { };
+     clock_gettime(CLOCK_BOOTTIME, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
++#elif OS(THYLACINE)
++    struct timespec ts { };
++    clock_gettime(CLOCK_MONOTONIC, &ts); // Since the boot.
++    return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+ #else
+     static double lastTime = 0;
+     double currentTimeNow = currentTime();
+@@ -366,6 +370,10 @@ ContinuousApproximateTime ContinuousApproximateTime::now()
+     struct timespec ts { };
+     clock_gettime(CLOCK_BOOTTIME, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
++#elif OS(THYLACINE)
++    struct timespec ts { };
++    clock_gettime(CLOCK_MONOTONIC, &ts); // Since the boot.
++    return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+ #else
+     static double lastTime = 0;
+     double currentTimeNow = currentTime();
+diff --git a/Source/WTF/wtf/NumberOfCores.cpp b/Source/WTF/wtf/NumberOfCores.cpp
+index 74e17da..70cb071 100644
+--- a/Source/WTF/wtf/NumberOfCores.cpp
++++ b/Source/WTF/wtf/NumberOfCores.cpp
+@@ -33,7 +33,7 @@
+ 
+ #if OS(DARWIN)
+ #include <sys/sysctl.h>
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU) || OS(THYLACINE)
+ #include <unistd.h>
+ #elif OS(QNX)
+ #include <sys/syspage.h>
+@@ -75,7 +75,7 @@ int numberOfProcessorCores()
+     int sysctlResult = sysctl(name.data(), name.size(), &result, &length, 0, 0);
+ 
+     s_numberOfCores = sysctlResult < 0 ? defaultIfUnavailable : result;
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU) || OS(THYLACINE)
+     long sysconfResult = sysconf(_SC_NPROCESSORS_ONLN);
+ 
+     s_numberOfCores = sysconfResult < 0 ? defaultIfUnavailable : static_cast<int>(sysconfResult);
 diff --git b/Source/WTF/wtf/PlatformThylacine.cmake b/Source/WTF/wtf/PlatformThylacine.cmake
 new file mode 100644
 index 0000000..af83368
@@ -241,6 +298,32 @@ index cfc7adf..78fb369 100644
      if (!rsa)
          return nullptr;
  
+diff --git a/Source/WebCore/dom/Document.cpp b/Source/WebCore/dom/Document.cpp
+index c27d8d4..87fea49 100644
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -9004,7 +9004,7 @@ void Document::dispatchPagehideEvent(PageshowEventPersistence persisted)
+ // https://www.w3.org/TR/css-view-transitions-2/#vt-rule-algo
+ Variant<Document::SkipTransition, Vector<AtomString>> Document::resolveViewTransitionRule()
+ {
+-    if (hidden())
++    if (hidden() || !settings().acceleratedCompositingEnabled())
+         return SkipTransition { };
+ 
+     RefPtr rule = protect(styleScope().resolver())->viewTransitionRule();
+@@ -12263,6 +12263,12 @@ RefPtr<ViewTransition> Document::startViewTransition(StartViewTransitionCallback
+         }
+     );
+ 
++    // The captured states are shown by compositing layers. Without them the page changes at once.
++    if (!settings().acceleratedCompositingEnabled()) {
++        viewTransition->skipViewTransition(Exception { ExceptionCode::InvalidStateError, "View transition was skipped because accelerated compositing is off."_s });
++        return viewTransition;
++    }
++
+     if (hidden()) {
+         viewTransition->skipViewTransition(Exception { ExceptionCode::InvalidStateError, "View transition was skipped because document visibility state is hidden."_s });
+         return viewTransition;
 diff --git a/Source/WebCore/editing/libwpe/EditorLibWPE.cpp b/Source/WebCore/editing/libwpe/EditorLibWPE.cpp
 index d0a3d5c..94c1991 100644
 --- a/Source/WebCore/editing/libwpe/EditorLibWPE.cpp
@@ -280,6 +363,19 @@ index c884441..7b180d2 100644
      virtual void postAccessibilityNotification(AccessibilityObject&, AXNotification) = 0;
      virtual void postAccessibilityNodeTextChangeNotification(AccessibilityObject*, AXTextChange, unsigned, const String&) = 0;
      virtual void postAccessibilityFrameLoadingEventNotification(AccessibilityObject*, AXLoadingEvent) = 0;
+diff --git a/Source/WebCore/page/NavigatorBase.cpp b/Source/WebCore/page/NavigatorBase.cpp
+index 93a8e71..074076d 100644
+--- a/Source/WebCore/page/NavigatorBase.cpp
++++ b/Source/WebCore/page/NavigatorBase.cpp
+@@ -110,6 +110,8 @@ String NavigatorBase::platform() const
+     return "Win32"_s;
+ #elif OS(HAIKU)
+     return "Haiku"_s;
++#elif OS(THYLACINE)
++    return "Thylacine aarch64"_s;
+ #else
+     return ""_s;
+ #endif
 diff --git a/Source/WebCore/page/Page.cpp b/Source/WebCore/page/Page.cpp
 index 00eb128..7819a39 100644
 --- a/Source/WebCore/page/Page.cpp
@@ -444,10 +540,20 @@ index 8cd9741..8e05c66 100644
      WEBCORE_EXPORT void setProxySettings(const CurlProxySettings&);
  
 diff --git a/Source/WebCore/platform/network/curl/CookieJarDB.cpp b/Source/WebCore/platform/network/curl/CookieJarDB.cpp
-index d49c443..b90ed23 100644
+index d49c443..5a9e617 100644
 --- a/Source/WebCore/platform/network/curl/CookieJarDB.cpp
 +++ b/Source/WebCore/platform/network/curl/CookieJarDB.cpp
-@@ -59,6 +59,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
+@@ -45,9 +45,6 @@ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
+ 
+-// At least 50 cookies per domain (RFC6265 6.1. Limits)
+-#define MAX_COOKIE_PER_DOMAIN 80
+-
+ #define CREATE_COOKIE_TABLE_SQL \
+     "CREATE TABLE IF NOT EXISTS Cookie ("\
+     "  name TEXT NOT NULL,"\
+@@ -59,6 +56,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
      "  session INTEGER NOT NULL,"\
      "  httponly INTEGER NOT NULL DEFAULT 0,"\
      "  secure INTEGER NOT NULL DEFAULT 0,"\
@@ -455,7 +561,7 @@ index d49c443..b90ed23 100644
      "  lastupdated INTEGER NOT NULL DEFAULT CURRENT_TIMESTAMP, "\
      "  UNIQUE(name, domain, path));"_s
  #define CREATE_DOMAIN_INDEX_SQL \
-@@ -71,9 +72,16 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
+@@ -71,9 +69,16 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
      "SELECT domain FROM Cookie WHERE ((domain = ?) OR (domain GLOB ?));"_s
  #define CHECK_EXISTS_HTTPONLY_COOKIE_SQL \
      "SELECT name FROM Cookie WHERE (name = ?) AND (domain = ?) AND (path = ?) AND (httponly = 1);"_s
@@ -474,7 +580,7 @@ index d49c443..b90ed23 100644
  #define DELETE_COOKIE_BY_NAME_DOMAIN_PATH_SQL \
      "DELETE FROM Cookie WHERE name = ? AND domain = ? AND path = ?;"_s
  #define DELETE_COOKIE_BY_NAME_DOMAIN_SQL \
-@@ -91,7 +99,10 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
+@@ -91,7 +96,10 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
  // If the database schema is updated:
  // - Increment schemaVersion
  // - Add upgrade logic in verifySchemaVersion to migrate databases from the previous schema version
@@ -486,7 +592,7 @@ index d49c443..b90ed23 100644
  
  
  CookieJarDB::CookieJarDB(const String& databasePath)
-@@ -174,6 +185,8 @@ bool CookieJarDB::openDatabase()
+@@ -174,6 +182,8 @@ bool CookieJarDB::openDatabase()
      createPrepareStatement(SET_COOKIE_SQL);
      createPrepareStatement(CHECK_EXISTS_COOKIE_SQL);
      createPrepareStatement(CHECK_EXISTS_HTTPONLY_COOKIE_SQL);
@@ -495,7 +601,7 @@ index d49c443..b90ed23 100644
      createPrepareStatement(DELETE_COOKIE_BY_NAME_DOMAIN_PATH_SQL);
      createPrepareStatement(DELETE_COOKIE_BY_NAME_DOMAIN_SQL);
      createPrepareStatement(DELETE_COOKIES_BY_DOMAIN_SQL);
-@@ -207,6 +220,11 @@ void CookieJarDB::verifySchemaVersion()
+@@ -207,6 +217,11 @@ void CookieJarDB::verifySchemaVersion()
      case 0:
          deleteAllTables();
          break;
@@ -507,7 +613,7 @@ index d49c443..b90ed23 100644
      default:
          // This case can be reached when downgrading versions
          LOG_ERROR("Unknown cookie database version: %d", version);
-@@ -367,7 +385,27 @@ bool CookieJarDB::hasCookies(const URL& url)
+@@ -367,7 +382,27 @@ bool CookieJarDB::hasCookies(const URL& url)
      return statement.step() == SQLITE_ROW;
  }
  
@@ -536,7 +642,7 @@ index d49c443..b90ed23 100644
  {
      if (!isEnabled() || !m_database.isOpen())
          return std::nullopt;
-@@ -385,7 +423,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+@@ -385,7 +420,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
  
      RegistrableDomain registrableDomain { requestUrl };
  
@@ -545,7 +651,17 @@ index d49c443..b90ed23 100644
          "(NOT ((session = 0) AND (expires < ?)))"
          "AND (httponly = COALESCE(NULLIF(?, -1), httponly)) "\
          "AND (secure = COALESCE(NULLIF(?, -1), secure)) "\
-@@ -422,9 +460,14 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+@@ -410,9 +445,6 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+ 
+     while (pstmt->step() == SQLITE_ROW) {
+ 
+-        if (results.size() > MAX_COOKIE_PER_DOMAIN)
+-            break;
+-
+         String cookieName = pstmt->columnText(0);
+         String cookieValue = pstmt->columnText(1);
+         String cookieDomain = pstmt->columnText(2).convertToASCIILowercase();
+@@ -422,9 +454,14 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
          bool cookieSecure = (pstmt->columnInt(6) == 1);
          bool cookieSession = (pstmt->columnInt(7) == 1);
  
@@ -560,7 +676,7 @@ index d49c443..b90ed23 100644
          // https://tools.ietf.org/html/rfc6265#section-5.1.4 "Paths and Path-Match"
          bool isPathMatched = cookiePath == requestPath
              || (requestPath.startsWith(cookiePath) && cookiePath.endsWith('/'))
-@@ -443,6 +486,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+@@ -443,6 +480,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
          cookie.httpOnly = cookieHttpOnly;
          cookie.secure = cookieSecure;
          cookie.session = cookieSession;
@@ -568,7 +684,7 @@ index d49c443..b90ed23 100644
          results.append(WTF::move(cookie));
      }
  
-@@ -455,7 +499,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
+@@ -455,7 +493,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
      if (!isEnabled() || !m_database.isOpen())
          return result;
  
@@ -577,7 +693,7 @@ index d49c443..b90ed23 100644
      if (!pstmt)
          return result;
  
-@@ -471,6 +515,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
+@@ -471,6 +509,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
          cookie.httpOnly = (pstmt->columnInt(5) == 1);
          cookie.secure = (pstmt->columnInt(6) == 1);
          cookie.session = (pstmt->columnInt(7) == 1);
@@ -585,7 +701,7 @@ index d49c443..b90ed23 100644
          result.append(WTF::move(cookie));
      }
      return result;
-@@ -487,6 +532,54 @@ bool CookieJarDB::hasHttpOnlyCookie(const String& name, const String& domain, co
+@@ -487,6 +526,54 @@ bool CookieJarDB::hasHttpOnlyCookie(const String& name, const String& domain, co
      return statement.step() == SQLITE_ROW;
  }
  
@@ -640,7 +756,7 @@ index d49c443..b90ed23 100644
  static bool checkSecureCookie(const Cookie& cookie)
  {
      if (cookie.name.startsWith("__Secure-"_s) && !cookie.secure)
-@@ -499,11 +592,19 @@ static bool checkSecureCookie(const Cookie& cookie)
+@@ -499,11 +586,19 @@ static bool checkSecureCookie(const Cookie& cookie)
      return true;
  }
  
@@ -661,7 +777,7 @@ index d49c443..b90ed23 100644
      bool fromJavaScript = source == CookieJarDB::Source::Script;
      if (fromJavaScript && (cookie.httpOnly || hasHttpOnlyCookie(cookie.name, cookie.domain, cookie.path)))
          return false;
-@@ -520,7 +621,7 @@ bool CookieJarDB::canAcceptCookie(const Cookie& cookie, const URL& firstParty, c
+@@ -520,12 +615,11 @@ bool CookieJarDB::canAcceptCookie(const Cookie& cookie, const URL& firstParty, c
  bool CookieJarDB::setCookie(const Cookie& cookie)
  {
      auto expires = cookie.expires.value_or(0.0);
@@ -670,7 +786,12 @@ index d49c443..b90ed23 100644
          return deleteCookieInternal(cookie.name, cookie.domain, cookie.path);
  
      auto& statement = preparedStatement(SET_COOKIE_SQL);
-@@ -535,10 +636,14 @@ bool CookieJarDB::setCookie(const Cookie& cookie)
+ 
+-    // FIXME: We should have some eviction policy when a domain goes over MAX_COOKIE_PER_DOMAIN
+     statement.bindText(1, cookie.name);
+     statement.bindText(2, cookie.value);
+     statement.bindText(3, cookie.domain);
+@@ -535,10 +629,14 @@ bool CookieJarDB::setCookie(const Cookie& cookie)
      statement.bindInt(7, cookie.session ? 1 : 0);
      statement.bindInt(8, cookie.httpOnly ? 1 : 0);
      statement.bindInt(9, cookie.secure ? 1 : 0);
@@ -687,7 +808,7 @@ index d49c443..b90ed23 100644
  {
      if (!isEnabled() || !m_database.isOpen())
          return false;
-@@ -559,7 +664,7 @@ bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const String&
+@@ -559,7 +657,7 @@ bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const String&
      if (cookie->path.isEmpty())
          cookie->path = CookieUtil::defaultPathForURL(url);
  
@@ -998,6 +1119,21 @@ index 0000000..3697675
 +}
 +
 +} // namespace WebCore
+diff --git a/Source/WebCore/rendering/RenderLayerCompositor.cpp b/Source/WebCore/rendering/RenderLayerCompositor.cpp
+index 55bea0d..1748b24 100644
+--- a/Source/WebCore/rendering/RenderLayerCompositor.cpp
++++ b/Source/WebCore/rendering/RenderLayerCompositor.cpp
+@@ -593,6 +593,10 @@ RenderLayerCompositor::~RenderLayerCompositor()
+ 
+ void RenderLayerCompositor::enableCompositingMode(bool enable /* = true */)
+ {
++    // With accelerated compositing off nobody shows the layers that this mode paints into. A page overlay asks for it all the same.
++    if (enable && !m_renderView.settings().acceleratedCompositingEnabled())
++        return;
++
+     if (enable != m_compositing) {
+         m_compositing = enable;
+         
 diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 index 3ee848d..cd1990a 100644
 --- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
@@ -1060,6 +1196,24 @@ index 815baec..9b471b2 100644
      HashSet<String> hostNamesWithHSTSCache(PAL::SessionID) const;
      void deleteHSTSCacheForHostNames(PAL::SessionID, const Vector<String>&);
      void clearHSTSCache(PAL::SessionID, WallTime modifiedSince);
+diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
+index eccd8b1..f943d62 100644
+--- a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
++++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
+@@ -1018,7 +1018,13 @@ void Storage::dispatchPendingWriteOperations()
+ 
+ bool Storage::shouldStoreBodyAsBlob(const Data& bodyData)
+ {
++#if OS(THYLACINE)
++    // A blob is a file that its records share by hard links and that is filled through a shared map. There are neither: every body goes into its record.
++    UNUSED_PARAM(bodyData);
++    return false;
++#else
+     return bodyData.size() > maximumInlineBodySize();
++#endif
+ }
+ 
+ void Storage::dispatchWriteOperation(std::unique_ptr<WriteOperation> writeOperationPtr)
 diff --git b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
 new file mode 100644
 index 0000000..29228dd
@@ -3456,10 +3610,10 @@ index 0000000..1780867
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git b/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000..09bb1af
+index 0000000..b94f2c3
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,286 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3485,7 +3639,7 @@ index 0000000..09bb1af
 + * THE POSSIBILITY OF SUCH DAMAGE.
 + */
 +
-+// pagepaint URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
++// pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
 +// Ends with 0 only when the page finished loading, its view was told that pixels changed, and the picture was written.
 +#if defined(HAVE_CONFIG_H) && HAVE_CONFIG_H && defined(BUILDING_WITH_CMAKE)
 +#include "cmakeconfig.h"
@@ -3494,8 +3648,10 @@ index 0000000..09bb1af
 +#include <WebKit/WKContextConfigurationPlayStation.h>
 +#include <WebKit/WKContextConfigurationRef.h>
 +#include <WebKit/WKErrorRef.h>
++#include <WebKit/WKFindOptions.h>
 +#include <WebKit/WKPage.h>
 +#include <WebKit/WKPageConfigurationRef.h>
++#include <WebKit/WKPageFindClient.h>
 +#include <WebKit/WKPageNavigationClient.h>
 +#include <WebKit/WKPagePrivatePlayStation.h>
 +#include <WebKit/WKRetainPtr.h>
@@ -3527,6 +3683,7 @@ index 0000000..09bb1af
 +    const char* output { nullptr };
 +    unsigned width { 1024 };
 +    unsigned height { 768 };
++    const char* find { nullptr };
 +    WKViewRef view { nullptr };
 +    unsigned displayRequests { 0 };
 +    int result { 1 };
@@ -3616,8 +3773,28 @@ index 0000000..09bb1af
 +            return;
 +        }
 +        printf("pagepaint: loaded, its title is \"%s\"\n", title.c_str());
++        auto& job = *static_cast<Job*>(info);
++        if (!job.find)
++            return repaint(WKViewGetPage(job.view), info);
++        auto text = adoptWK(WKStringCreateWithUTF8CString(job.find));
++        WKPageFindString(WKViewGetPage(job.view), text.get(), kWKFindOptionsCaseInsensitive | kWKFindOptionsWrapAround | kWKFindOptionsShowOverlay | kWKFindOptionsShowHighlight, 1000);
++    });
++}
++
++// What was found stays marked while the page's scrollbar goes and comes.
++void textFound(WKPageRef page, WKStringRef text, unsigned matches, const void* info)
++{
++    printf("pagepaint: \"%s\" found %u times\n", toText(text).c_str(), matches);
++    auto script = adoptWK(WKStringCreateWithUTF8CString("{ const { style } = document.body, before = style.height; for (const height of ['10px', '5000px', '10px', before]) { style.height = height; document.body.offsetHeight; } }"));
++    WKPageEvaluateJavaScriptInMainFrame(page, script.get(), const_cast<void*>(info), [](WKTypeRef, WKErrorRef, void* info) {
 +        repaint(WKViewGetPage(static_cast<Job*>(info)->view), info);
 +    });
++}
++
++void textNotFound(WKPageRef, WKStringRef text, const void* info)
++{
++    printf("pagepaint: \"%s\" is not on the page\n", toText(text).c_str());
++    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
 +}
 +
 +void finished(WKPageRef, WKNavigationRef, WKTypeRef, const void* info)
@@ -3646,14 +3823,21 @@ index 0000000..09bb1af
 +    bool keep = argc > 1 && !strcmp(argv[1], "--keep");
 +    argc -= keep;
 +    argv += keep;
++    // With --find the picture shows the page with every place of TEXT marked.
++    const char* find = argc > 2 && !strcmp(argv[1], "--find") ? argv[2] : nullptr;
++    if (find) {
++        argc -= 2;
++        argv += 2;
++    }
 +    if (argc < 3) {
-+        fprintf(stderr, "usage: pagepaint [--keep] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
++        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
 +        return 2;
 +    }
 +    setvbuf(stdout, nullptr, _IOLBF, 0);
 +
 +    Job job;
 +    job.output = argv[2];
++    job.find = find;
 +    if (argc > 4) {
 +        job.width = strtoul(argv[3], nullptr, 10);
 +        job.height = strtoul(argv[4], nullptr, 10);
@@ -3700,6 +3884,11 @@ index 0000000..09bb1af
 +    navigationClient.didFinishNavigation = finished;
 +    navigationClient.webProcessDidTerminate = webProcessEnded;
 +    WKPageSetPageNavigationClient(WKViewGetPage(view.get()), &navigationClient.base);
++    WKPageFindClientV0 findClient { };
++    findClient.base.clientInfo = &job;
++    findClient.didFindString = textFound;
++    findClient.didFailToFindString = textNotFound;
++    WKPageSetPageFindClient(WKViewGetPage(view.get()), &findClient.base);
 +
 +    auto url = adoptWK(WKURLCreateWithUTF8CString(argv[1]));
 +    if (!strncmp(argv[1], "file:", 5))

@@ -1,6 +1,6 @@
-From d9b42ca8dc4d580b1c419bbdb7d04575c3981abc Mon Sep 17 00:00:00 2001
+From a192219a8b9d5b62d247ce2d58cd49249f082957 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 09:01:34 +0100
+Date: Sat, 26 Dec 2026 09:48:23 +0100
 Subject: [PATCH 09/12] thylacine: B-5 the port's options and its platform
  files
 
@@ -15,6 +15,11 @@ FreeType and fontconfig; Adwaita's controls, which WebKit draws itself; every
 library an archive, since the system runs static programs only. EGL and GLES are
 there to compile against.
 
+Thylacine leaves two branches of WTF for an unknown system: time is the clock
+since the boot, where the wall clock stood in for it and every timer waited when
+somebody set that back, and the number of processors is asked for, where it was
+one.
+
 The port can be built for the host that builds it too (CMAKE_SYSTEM_NAME other
 than Thylacine): with WebKit's own unix sockets in place of hyphae, so its page
 can be looked at before there is a device.
@@ -23,11 +28,13 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  .../Preferences/UnifiedWebPreferences.yaml    |   8 +-
+ Source/WTF/wtf/CurrentTime.cpp                |  10 +-
+ Source/WTF/wtf/NumberOfCores.cpp              |   4 +-
  Source/WTF/wtf/PlatformThylacine.cmake        |  52 ++++++++
  Source/WTF/wtf/PlatformUse.h                  |   2 +-
  Source/cmake/OptionsThylacine.cmake           | 123 ++++++++++++++++++
  Source/cmake/WebKitCommon.cmake               |   1 +
- 5 files changed, 181 insertions(+), 5 deletions(-)
+ 7 files changed, 192 insertions(+), 8 deletions(-)
  create mode 100644 Source/WTF/wtf/PlatformThylacine.cmake
  create mode 100644 Source/cmake/OptionsThylacine.cmake
 
@@ -61,6 +68,63 @@ index f0e43a5faf..21c3ed4939 100644
        default: false
  
  OpenPseudoClassEnabled:
+diff --git a/Source/WTF/wtf/CurrentTime.cpp b/Source/WTF/wtf/CurrentTime.cpp
+index f4b97e5614..c1acbade00 100644
+--- a/Source/WTF/wtf/CurrentTime.cpp
++++ b/Source/WTF/wtf/CurrentTime.cpp
+@@ -303,7 +303,7 @@ MonotonicTime MonotonicTime::now()
+     return fromMachAbsoluteTime(mach_absolute_time());
+ #elif OS(FUCHSIA)
+     return fromRawSeconds(zx_clock_get_monotonic() / static_cast<double>(ZX_SEC(1)));
+-#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD)
++#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD) || OS(THYLACINE)
+     struct timespec ts { };
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+@@ -348,6 +348,10 @@ ContinuousTime ContinuousTime::now()
+     struct timespec ts { };
+     clock_gettime(CLOCK_BOOTTIME, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
++#elif OS(THYLACINE)
++    struct timespec ts { };
++    clock_gettime(CLOCK_MONOTONIC, &ts); // Since the boot.
++    return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+ #else
+     static double lastTime = 0;
+     double currentTimeNow = currentTime();
+@@ -366,6 +370,10 @@ ContinuousApproximateTime ContinuousApproximateTime::now()
+     struct timespec ts { };
+     clock_gettime(CLOCK_BOOTTIME, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
++#elif OS(THYLACINE)
++    struct timespec ts { };
++    clock_gettime(CLOCK_MONOTONIC, &ts); // Since the boot.
++    return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+ #else
+     static double lastTime = 0;
+     double currentTimeNow = currentTime();
+diff --git a/Source/WTF/wtf/NumberOfCores.cpp b/Source/WTF/wtf/NumberOfCores.cpp
+index 74e17da4de..70cb071fb6 100644
+--- a/Source/WTF/wtf/NumberOfCores.cpp
++++ b/Source/WTF/wtf/NumberOfCores.cpp
+@@ -33,7 +33,7 @@
+ 
+ #if OS(DARWIN)
+ #include <sys/sysctl.h>
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU) || OS(THYLACINE)
+ #include <unistd.h>
+ #elif OS(QNX)
+ #include <sys/syspage.h>
+@@ -75,7 +75,7 @@ int numberOfProcessorCores()
+     int sysctlResult = sysctl(name.data(), name.size(), &result, &length, 0, 0);
+ 
+     s_numberOfCores = sysctlResult < 0 ? defaultIfUnavailable : result;
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU) || OS(THYLACINE)
+     long sysconfResult = sysconf(_SC_NPROCESSORS_ONLN);
+ 
+     s_numberOfCores = sysconfResult < 0 ? defaultIfUnavailable : static_cast<int>(sysconfResult);
 diff --git a/Source/WTF/wtf/PlatformThylacine.cmake b/Source/WTF/wtf/PlatformThylacine.cmake
 new file mode 100644
 index 0000000000..af83368a3f

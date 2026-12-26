@@ -1,11 +1,11 @@
-From 68ab805ddd3a62319e2d0b74d2ef2671354e8534 Mon Sep 17 00:00:00 2001
+From a4f36b56b04e0a06ee6dc844e51c834ec5ab90b0 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 09:01:36 +0100
+Date: Sat, 26 Dec 2026 09:48:24 +0100
 Subject: [PATCH 10/12] thylacine: B-5 WebCore
 
 The shared conditions that name PlayStation, or WPE for its keyboard and its
 pasteboard, name Thylacine as well. Its own are the keyboard's keys, the user
-agent and where curl finds the certificates (/etc/ssl/certs/ca-certificates.crt).
+agent, navigator.platform and where curl finds the certificates (/etc/ssl/certs/ca-certificates.crt).
 
 Adwaita's scrollbars painted the border of a corner that is not there: a dot in
 the first point of every page with one scrollbar.
@@ -20,9 +20,16 @@ another of its name beside it. Until now each cookie went along with each reques
 that a page of another site made. A cookie that a past date ends is deleted;
 upstream compared the date with the time since boot and kept it. One site keeps
 at most 180 cookies: the ended ones go first, then the unprotected ones, the
-oldest first. Upstream had no bound.
+oldest first. Upstream had no bound, and stopped reading after 80 with the oldest
+first: a site's newest cookies were the ones that it never got back.
 A session that was given no file keeps its cookies in memory here, not in the
 directory the program was started in.
+
+RenderLayerCompositor::enableCompositingMode refuses while accelerated
+compositing is off, and a view transition is skipped then, like one of a hidden
+page. Both a transition and a page overlay switched the mode on without a look
+at the setting, and the page's process ended at the next scrollbar that came or
+went.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
@@ -31,9 +38,11 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  Source/WebCore/PlatformThylacine.cmake        |  58 ++++++++
  Source/WebCore/accessibility/AXCoreObject.h   |   4 +-
  .../crypto/openssl/CryptoKeyRSAOpenSSL.cpp    |   8 +-
+ Source/WebCore/dom/Document.cpp               |   8 +-
  .../WebCore/editing/libwpe/EditorLibWPE.cpp   |   2 +-
  Source/WebCore/loader/EmptyClients.h          |   2 +-
  Source/WebCore/page/ChromeClient.h            |   2 +-
+ Source/WebCore/page/NavigatorBase.cpp         |   2 +
  Source/WebCore/page/Page.cpp                  |   2 +-
  Source/WebCore/platform/Pasteboard.h          |   2 +-
  Source/WebCore/platform/PasteboardStrategy.h  |   2 +-
@@ -44,14 +53,15 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../graphics/texmap/TextureMapperGLHeaders.h  |  20 +++
  .../platform/libwpe/PasteboardLibWPE.cpp      |   2 +-
  .../platform/network/NetworkStorageSession.h  |   2 +-
- .../platform/network/curl/CookieJarDB.cpp     | 127 ++++++++++++++++--
+ .../platform/network/curl/CookieJarDB.cpp     | 134 +++++++++++++++---
  .../platform/network/curl/CookieJarDB.h       |   9 +-
  .../platform/network/curl/CookieUtil.cpp      |  11 +-
  .../curl/NetworkStorageSessionCurl.cpp        |  26 ++--
  .../thylacine/CurlSSLHandleThylacine.cpp      |  36 +++++
- .../PlatformKeyboardEventThylacine.cpp        |  46 +++++++
+ .../PlatformKeyboardEventThylacine.cpp        |  46 ++++++
  .../platform/thylacine/UserAgentThylacine.cpp |  48 +++++++
- 24 files changed, 387 insertions(+), 47 deletions(-)
+ .../rendering/RenderLayerCompositor.cpp       |   4 +
+ 27 files changed, 400 insertions(+), 55 deletions(-)
  create mode 100644 Source/WebCore/PAL/pal/PlatformThylacine.cmake
  create mode 100644 Source/WebCore/PlatformThylacine.cmake
  create mode 100644 Source/WebCore/platform/network/thylacine/CurlSSLHandleThylacine.cpp
@@ -200,6 +210,32 @@ index cfc7adfc97..78fb3699d0 100644
      if (!rsa)
          return nullptr;
  
+diff --git a/Source/WebCore/dom/Document.cpp b/Source/WebCore/dom/Document.cpp
+index c27d8d47e4..87fea49a7f 100644
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -9004,7 +9004,7 @@ void Document::dispatchPagehideEvent(PageshowEventPersistence persisted)
+ // https://www.w3.org/TR/css-view-transitions-2/#vt-rule-algo
+ Variant<Document::SkipTransition, Vector<AtomString>> Document::resolveViewTransitionRule()
+ {
+-    if (hidden())
++    if (hidden() || !settings().acceleratedCompositingEnabled())
+         return SkipTransition { };
+ 
+     RefPtr rule = protect(styleScope().resolver())->viewTransitionRule();
+@@ -12263,6 +12263,12 @@ RefPtr<ViewTransition> Document::startViewTransition(StartViewTransitionCallback
+         }
+     );
+ 
++    // The captured states are shown by compositing layers. Without them the page changes at once.
++    if (!settings().acceleratedCompositingEnabled()) {
++        viewTransition->skipViewTransition(Exception { ExceptionCode::InvalidStateError, "View transition was skipped because accelerated compositing is off."_s });
++        return viewTransition;
++    }
++
+     if (hidden()) {
+         viewTransition->skipViewTransition(Exception { ExceptionCode::InvalidStateError, "View transition was skipped because document visibility state is hidden."_s });
+         return viewTransition;
 diff --git a/Source/WebCore/editing/libwpe/EditorLibWPE.cpp b/Source/WebCore/editing/libwpe/EditorLibWPE.cpp
 index d0a3d5c048..94c19913e3 100644
 --- a/Source/WebCore/editing/libwpe/EditorLibWPE.cpp
@@ -239,6 +275,19 @@ index c884441710..7b180d27fd 100644
      virtual void postAccessibilityNotification(AccessibilityObject&, AXNotification) = 0;
      virtual void postAccessibilityNodeTextChangeNotification(AccessibilityObject*, AXTextChange, unsigned, const String&) = 0;
      virtual void postAccessibilityFrameLoadingEventNotification(AccessibilityObject*, AXLoadingEvent) = 0;
+diff --git a/Source/WebCore/page/NavigatorBase.cpp b/Source/WebCore/page/NavigatorBase.cpp
+index 93a8e71c57..074076d4aa 100644
+--- a/Source/WebCore/page/NavigatorBase.cpp
++++ b/Source/WebCore/page/NavigatorBase.cpp
+@@ -110,6 +110,8 @@ String NavigatorBase::platform() const
+     return "Win32"_s;
+ #elif OS(HAIKU)
+     return "Haiku"_s;
++#elif OS(THYLACINE)
++    return "Thylacine aarch64"_s;
+ #else
+     return ""_s;
+ #endif
 diff --git a/Source/WebCore/page/Page.cpp b/Source/WebCore/page/Page.cpp
 index 00eb128cda..7819a39a45 100644
 --- a/Source/WebCore/page/Page.cpp
@@ -403,10 +452,20 @@ index 8cd9741c85..8e05c66161 100644
      WEBCORE_EXPORT void setProxySettings(const CurlProxySettings&);
  
 diff --git a/Source/WebCore/platform/network/curl/CookieJarDB.cpp b/Source/WebCore/platform/network/curl/CookieJarDB.cpp
-index d49c4431f7..b90ed23699 100644
+index d49c4431f7..5a9e617681 100644
 --- a/Source/WebCore/platform/network/curl/CookieJarDB.cpp
 +++ b/Source/WebCore/platform/network/curl/CookieJarDB.cpp
-@@ -59,6 +59,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
+@@ -45,9 +45,6 @@ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
+ 
+-// At least 50 cookies per domain (RFC6265 6.1. Limits)
+-#define MAX_COOKIE_PER_DOMAIN 80
+-
+ #define CREATE_COOKIE_TABLE_SQL \
+     "CREATE TABLE IF NOT EXISTS Cookie ("\
+     "  name TEXT NOT NULL,"\
+@@ -59,6 +56,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
      "  session INTEGER NOT NULL,"\
      "  httponly INTEGER NOT NULL DEFAULT 0,"\
      "  secure INTEGER NOT NULL DEFAULT 0,"\
@@ -414,7 +473,7 @@ index d49c4431f7..b90ed23699 100644
      "  lastupdated INTEGER NOT NULL DEFAULT CURRENT_TIMESTAMP, "\
      "  UNIQUE(name, domain, path));"_s
  #define CREATE_DOMAIN_INDEX_SQL \
-@@ -71,9 +72,16 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
+@@ -71,9 +69,16 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
      "SELECT domain FROM Cookie WHERE ((domain = ?) OR (domain GLOB ?));"_s
  #define CHECK_EXISTS_HTTPONLY_COOKIE_SQL \
      "SELECT name FROM Cookie WHERE (name = ?) AND (domain = ?) AND (path = ?) AND (httponly = 1);"_s
@@ -433,7 +492,7 @@ index d49c4431f7..b90ed23699 100644
  #define DELETE_COOKIE_BY_NAME_DOMAIN_PATH_SQL \
      "DELETE FROM Cookie WHERE name = ? AND domain = ? AND path = ?;"_s
  #define DELETE_COOKIE_BY_NAME_DOMAIN_SQL \
-@@ -91,7 +99,10 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
+@@ -91,7 +96,10 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(CookieJarDB);
  // If the database schema is updated:
  // - Increment schemaVersion
  // - Add upgrade logic in verifySchemaVersion to migrate databases from the previous schema version
@@ -445,7 +504,7 @@ index d49c4431f7..b90ed23699 100644
  
  
  CookieJarDB::CookieJarDB(const String& databasePath)
-@@ -174,6 +185,8 @@ bool CookieJarDB::openDatabase()
+@@ -174,6 +182,8 @@ bool CookieJarDB::openDatabase()
      createPrepareStatement(SET_COOKIE_SQL);
      createPrepareStatement(CHECK_EXISTS_COOKIE_SQL);
      createPrepareStatement(CHECK_EXISTS_HTTPONLY_COOKIE_SQL);
@@ -454,7 +513,7 @@ index d49c4431f7..b90ed23699 100644
      createPrepareStatement(DELETE_COOKIE_BY_NAME_DOMAIN_PATH_SQL);
      createPrepareStatement(DELETE_COOKIE_BY_NAME_DOMAIN_SQL);
      createPrepareStatement(DELETE_COOKIES_BY_DOMAIN_SQL);
-@@ -207,6 +220,11 @@ void CookieJarDB::verifySchemaVersion()
+@@ -207,6 +217,11 @@ void CookieJarDB::verifySchemaVersion()
      case 0:
          deleteAllTables();
          break;
@@ -466,7 +525,7 @@ index d49c4431f7..b90ed23699 100644
      default:
          // This case can be reached when downgrading versions
          LOG_ERROR("Unknown cookie database version: %d", version);
-@@ -367,7 +385,27 @@ bool CookieJarDB::hasCookies(const URL& url)
+@@ -367,7 +382,27 @@ bool CookieJarDB::hasCookies(const URL& url)
      return statement.step() == SQLITE_ROW;
  }
  
@@ -495,7 +554,7 @@ index d49c4431f7..b90ed23699 100644
  {
      if (!isEnabled() || !m_database.isOpen())
          return std::nullopt;
-@@ -385,7 +423,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+@@ -385,7 +420,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
  
      RegistrableDomain registrableDomain { requestUrl };
  
@@ -504,7 +563,17 @@ index d49c4431f7..b90ed23699 100644
          "(NOT ((session = 0) AND (expires < ?)))"
          "AND (httponly = COALESCE(NULLIF(?, -1), httponly)) "\
          "AND (secure = COALESCE(NULLIF(?, -1), secure)) "\
-@@ -422,9 +460,14 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+@@ -410,9 +445,6 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+ 
+     while (pstmt->step() == SQLITE_ROW) {
+ 
+-        if (results.size() > MAX_COOKIE_PER_DOMAIN)
+-            break;
+-
+         String cookieName = pstmt->columnText(0);
+         String cookieValue = pstmt->columnText(1);
+         String cookieDomain = pstmt->columnText(2).convertToASCIILowercase();
+@@ -422,9 +454,14 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
          bool cookieSecure = (pstmt->columnInt(6) == 1);
          bool cookieSession = (pstmt->columnInt(7) == 1);
  
@@ -519,7 +588,7 @@ index d49c4431f7..b90ed23699 100644
          // https://tools.ietf.org/html/rfc6265#section-5.1.4 "Paths and Path-Match"
          bool isPathMatched = cookiePath == requestPath
              || (requestPath.startsWith(cookiePath) && cookiePath.endsWith('/'))
-@@ -443,6 +486,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
+@@ -443,6 +480,7 @@ std::optional<Vector<Cookie>> CookieJarDB::searchCookies(const URL& firstParty,
          cookie.httpOnly = cookieHttpOnly;
          cookie.secure = cookieSecure;
          cookie.session = cookieSession;
@@ -527,7 +596,7 @@ index d49c4431f7..b90ed23699 100644
          results.append(WTF::move(cookie));
      }
  
-@@ -455,7 +499,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
+@@ -455,7 +493,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
      if (!isEnabled() || !m_database.isOpen())
          return result;
  
@@ -536,7 +605,7 @@ index d49c4431f7..b90ed23699 100644
      if (!pstmt)
          return result;
  
-@@ -471,6 +515,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
+@@ -471,6 +509,7 @@ Vector<Cookie> CookieJarDB::getAllCookies()
          cookie.httpOnly = (pstmt->columnInt(5) == 1);
          cookie.secure = (pstmt->columnInt(6) == 1);
          cookie.session = (pstmt->columnInt(7) == 1);
@@ -544,7 +613,7 @@ index d49c4431f7..b90ed23699 100644
          result.append(WTF::move(cookie));
      }
      return result;
-@@ -487,6 +532,54 @@ bool CookieJarDB::hasHttpOnlyCookie(const String& name, const String& domain, co
+@@ -487,6 +526,54 @@ bool CookieJarDB::hasHttpOnlyCookie(const String& name, const String& domain, co
      return statement.step() == SQLITE_ROW;
  }
  
@@ -599,7 +668,7 @@ index d49c4431f7..b90ed23699 100644
  static bool checkSecureCookie(const Cookie& cookie)
  {
      if (cookie.name.startsWith("__Secure-"_s) && !cookie.secure)
-@@ -499,11 +592,19 @@ static bool checkSecureCookie(const Cookie& cookie)
+@@ -499,11 +586,19 @@ static bool checkSecureCookie(const Cookie& cookie)
      return true;
  }
  
@@ -620,7 +689,7 @@ index d49c4431f7..b90ed23699 100644
      bool fromJavaScript = source == CookieJarDB::Source::Script;
      if (fromJavaScript && (cookie.httpOnly || hasHttpOnlyCookie(cookie.name, cookie.domain, cookie.path)))
          return false;
-@@ -520,7 +621,7 @@ bool CookieJarDB::canAcceptCookie(const Cookie& cookie, const URL& firstParty, c
+@@ -520,12 +615,11 @@ bool CookieJarDB::canAcceptCookie(const Cookie& cookie, const URL& firstParty, c
  bool CookieJarDB::setCookie(const Cookie& cookie)
  {
      auto expires = cookie.expires.value_or(0.0);
@@ -629,7 +698,12 @@ index d49c4431f7..b90ed23699 100644
          return deleteCookieInternal(cookie.name, cookie.domain, cookie.path);
  
      auto& statement = preparedStatement(SET_COOKIE_SQL);
-@@ -535,10 +636,14 @@ bool CookieJarDB::setCookie(const Cookie& cookie)
+ 
+-    // FIXME: We should have some eviction policy when a domain goes over MAX_COOKIE_PER_DOMAIN
+     statement.bindText(1, cookie.name);
+     statement.bindText(2, cookie.value);
+     statement.bindText(3, cookie.domain);
+@@ -535,10 +629,14 @@ bool CookieJarDB::setCookie(const Cookie& cookie)
      statement.bindInt(7, cookie.session ? 1 : 0);
      statement.bindInt(8, cookie.httpOnly ? 1 : 0);
      statement.bindInt(9, cookie.secure ? 1 : 0);
@@ -646,7 +720,7 @@ index d49c4431f7..b90ed23699 100644
  {
      if (!isEnabled() || !m_database.isOpen())
          return false;
-@@ -559,7 +664,7 @@ bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const String&
+@@ -559,7 +657,7 @@ bool CookieJarDB::setCookie(const URL& firstParty, const URL& url, const String&
      if (cookie->path.isEmpty())
          cookie->path = CookieUtil::defaultPathForURL(url);
  
@@ -957,6 +1031,21 @@ index 0000000000..3697675bc3
 +}
 +
 +} // namespace WebCore
+diff --git a/Source/WebCore/rendering/RenderLayerCompositor.cpp b/Source/WebCore/rendering/RenderLayerCompositor.cpp
+index 55bea0d0a4..1748b24c79 100644
+--- a/Source/WebCore/rendering/RenderLayerCompositor.cpp
++++ b/Source/WebCore/rendering/RenderLayerCompositor.cpp
+@@ -593,6 +593,10 @@ RenderLayerCompositor::~RenderLayerCompositor()
+ 
+ void RenderLayerCompositor::enableCompositingMode(bool enable /* = true */)
+ {
++    // With accelerated compositing off nobody shows the layers that this mode paints into. A page overlay asks for it all the same.
++    if (enable && !m_renderView.settings().acceleratedCompositingEnabled())
++        return;
++
+     if (enable != m_compositing) {
+         m_compositing = enable;
+         
 -- 
 2.43.0
 

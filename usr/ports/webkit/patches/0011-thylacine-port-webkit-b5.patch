@@ -1,6 +1,6 @@
-From 6a8ecd94ed1124046573544ac308b6556fdfa951 Mon Sep 17 00:00:00 2001
+From a8a815536ee31541a63e7496d20ab6a08db6b288 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 09:01:38 +0100
+Date: Sat, 26 Dec 2026 09:48:24 +0100
 Subject: [PATCH 11/12] thylacine: B-5 WebKit2: one program for every process,
  a page painted for its caller
 
@@ -19,6 +19,9 @@ A page's context menu goes to the client of the page, which shows it.
 The pasteboard is kept in memory by type. Website data stands under
 $HOME/lib/webkit, which is made for its owner alone.
 
+The disk cache keeps every body in its record: a body in a file of its own needs
+hard links and a shared map that is written through, and there are neither.
+
 The curl half remembers the hosts that asked for https alone (RFC 6797), as
 libsoup's does: a page there is not asked for over http first.
 
@@ -27,6 +30,7 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  .../WebKit/NetworkProcess/NetworkProcess.cpp  |  10 +-
  Source/WebKit/NetworkProcess/NetworkProcess.h |   2 +-
+ .../cache/NetworkCacheStorage.cpp             |   6 +
  .../NetworkProcess/curl/HSTSPoliciesCurl.cpp  | 227 ++++++++++++++++++
  .../NetworkProcess/curl/HSTSPoliciesCurl.h    |  69 ++++++
  .../curl/NetworkDataTaskCurl.cpp              |  48 +++-
@@ -83,7 +87,7 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../LayerTreeHostPlayStation.cpp              |   2 +-
  Source/WebKit/WebProcess/WebPage/WebPage.cpp  |   4 +-
  .../thylacine/WebProcessMainThylacine.cpp     |  63 +++++
- 58 files changed, 1438 insertions(+), 52 deletions(-)
+ 59 files changed, 1444 insertions(+), 52 deletions(-)
  create mode 100644 Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
  create mode 100644 Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
  create mode 100644 Source/WebKit/PlatformThylacine.cmake
@@ -160,6 +164,24 @@ index 815baec748..9b471b23ca 100644
      HashSet<String> hostNamesWithHSTSCache(PAL::SessionID) const;
      void deleteHSTSCacheForHostNames(PAL::SessionID, const Vector<String>&);
      void clearHSTSCache(PAL::SessionID, WallTime modifiedSince);
+diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
+index eccd8b1303..f943d620c1 100644
+--- a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
++++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
+@@ -1018,7 +1018,13 @@ void Storage::dispatchPendingWriteOperations()
+ 
+ bool Storage::shouldStoreBodyAsBlob(const Data& bodyData)
+ {
++#if OS(THYLACINE)
++    // A blob is a file that its records share by hard links and that is filled through a shared map. There are neither: every body goes into its record.
++    UNUSED_PARAM(bodyData);
++    return false;
++#else
+     return bodyData.size() > maximumInlineBodySize();
++#endif
+ }
+ 
+ void Storage::dispatchWriteOperation(std::unique_ptr<WriteOperation> writeOperationPtr)
 diff --git a/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
 new file mode 100644
 index 0000000000..29228dd5aa

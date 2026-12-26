@@ -39,6 +39,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/step" llvm-clone git clone -q --depth 1 --branch llvmorg-22.1.8 https://github.com/llvm/llvm-project.git "$LLVMFORK"
           git -C "$LLVMFORK" apply --index "$PWD/.b5/llvm.diff" && GIT_AUTHOR_DATE='1798254322 +0000' GIT_COMMITTER_DATE='1798254322 +0000' git -C "$LLVMFORK" -c user.name=b -c user.email=b@example.invalid commit -q -m series && git -C "$LLVMFORK" rev-parse HEAD
+          [ ! -s .b5/runtime.diff ] || { git -C "$LLVMFORK" apply --index "$PWD/.b5/runtime.diff" && git -C "$LLVMFORK" -c user.name=b -c user.email=b@example.invalid commit -q -m runtime; }
       - name: the compiler
         if: steps.tc.outputs.cache-hit != 'true'
         run: |
@@ -84,7 +85,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /home/runner/libs.tar.zst
-          key: libs-e3cfdb391cc6bb4ee276c6e23a4b5a23aeb0d460
+          key: libs-b06c1ce30262fb6495b2c48af7fc4dd83f6031d0
       - name: the C library
         if: steps.libs.outputs.cache-hit != 'true'
         run: '"$RUNNER_TEMP/step" sysroot tools/build.sh sysroot'
@@ -108,7 +109,7 @@ jobs:
         if: steps.libs.outputs.cache-hit != 'true'
         with:
           path: /home/runner/libs.tar.zst
-          key: libs-e3cfdb391cc6bb4ee276c6e23a4b5a23aeb0d460
+          key: libs-b06c1ce30262fb6495b2c48af7fc4dd83f6031d0
       - name: unpack the libraries
         if: steps.libs.outputs.cache-hit == 'true'
         run: tar -I zstd -xf /home/runner/libs.tar.zst

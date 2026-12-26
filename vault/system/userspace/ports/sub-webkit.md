@@ -119,13 +119,21 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
   runs its interpreters. Any refusal does the same; only EACCES is quiet.
 - `USE_SYSTEM_MALLOC=ON`: bmalloc/libpas is out, mallocng is in. Gigacage
   is therefore off.
+- `MonotonicTime`, `ContinuousTime` and their approximations are the clock since
+  the boot (`SYS_CLOCK_GETTIME` 1), and `numberOfProcessorCores` is the C
+  library's `_SC_NPROCESSORS_ONLN`, so the collector's markers and the
+  compilers' threads are as many as on Linux. WTF's branches for a system it
+  does not know take the wall clock, which stands still for every timer after
+  somebody set it back, and one processor. A process that sees no `/ctl/sched`
+  counts one still; `WTF_numberOfProcessorCores` in its environment says otherwise.
 - `Thread::suspend` is fatal on Thylacine rather than silently wrong, and
   since gcpark no collector path reaches it: the conservative scan reads the
   stack image a thread parks when it releases heap access (see Mechanism).
 
-- `/webkit/pagepaint URL OUT.png [WIDTH HEIGHT [SECONDS]]` ends with 0 only when the page
+- `/webkit/pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]` ends with 0 only when the page
   loaded, its view was told that pixels changed, and the picture was written; with 1 for a page that
   did not load, a page process that ended, or SECONDS gone by; with 2 for wrong arguments.
+  `--find` marks every place of TEXT first, and ends with 1 when the page has none.
 - The engine is three processes of ONE program. The launcher starts the file that the client named
   (`WKContextConfigurationSetWebProcessPath`; `/webkit/webkit` when it named none) and says the
   role in `argv[0]`: `WebKitWebProcess` or `WebKitNetworkProcess`.
@@ -569,9 +577,14 @@ under `thylacine/`.
 - *Painting.* Accelerated compositing is off (`WebPreferencesPlayStation.cpp`), so
   `DrawingAreaCoordinatedGraphics` makes no layer tree host: Skia paints in the page's process into shared
   memory and sends rectangles, `BackingStoreSkia` keeps them in the client's process, and `WKPagePaint` draws them
-  into the caller's pixels, the page's background where nothing was painted. No `PlatformDisplay` exists. Page overlays (find in
-  page with its overlay) ask for layers whatever the setting says: `enterAcceleratedCompositingMode` makes no host for them while
-  compositing is off, so such an overlay is not seen; matches are shown by `kWKFindOptionsShowHighlight`, which paints. EGL and
+  into the caller's pixels, the page's background where nothing was painted. No `PlatformDisplay` exists. Two parts of upstream switch
+  compositing on without a look at the setting: a page overlay (find in page with its overlay) and a view transition. A page's process
+  that follows them has half a tree of layers and ends at the next scrollbar that comes or goes.
+  `RenderLayerCompositor::enableCompositingMode` therefore refuses while the setting is off, and `enterAcceleratedCompositingMode`
+  makes no host. An overlay is then not seen; matches are shown by `kWKFindOptionsShowHighlight`, which paints. A view transition is
+  skipped, as upstream skips one of a hidden page: `Document::startViewTransition` still runs the page's change, `ready` is refused and
+  `finished` kept, and `Document::resolveViewTransitionRule` answers for changes from page to page. Threaded scrolling is off, and
+  `DrawingAreaCoordinatedGraphics::updatePreferences` takes the layers of scrolled boxes away with it. EGL and
   GLES are archives to link against: the EGL has no display, a GLES function aborts with its name.
 - *A page's process that was taken over.* `isUpdateOfThisView` drops an update whose view is not of the size that this process gave
   last, whose scale it never gave, or that lists more rectangles than an honest process sends. The area to scroll is cut to the view.
@@ -604,14 +617,18 @@ under `thylacine/`.
   line, and only `https` makes a secure cookie, writes over one or stands another of its name beside it (`hasSecureCookie`: the same
   host, one above it or below it, the same path or one below). `NetworkDataTaskCurl` judges each redirect again: a request that its
   own site moves to another is a request of another site. One site keeps at most `maximumCookiesPerSite` cookies
-  (`deleteSurplusCookies`: ended ones go first, then unprotected ones, the oldest first), and a cookie that a past date ends is
-  deleted; upstream has no bound, and compares that date with the time since boot.
+  (`deleteSurplusCookies`: ended ones go first, then unprotected ones, the oldest first) and gets all of them, and a cookie that a
+  past date ends is deleted. Upstream has no bound for what is kept, stops reading after eighty with the oldest first, so that a
+  site's newest cookies are the ones it never sees again, and compares that date with the time since boot.
 - *Hosts that want https alone* (RFC 6797), which upstream's curl half did not remember either: `HSTSPolicies` of the network session
   keeps them in `cache/HSTS/hsts.txt` (at most 4096), `NetworkDataTaskCurl::upgradeToHTTPS` sends a page's own request there at
   once, as if its server had redirected it, and `noteTransportSecurity` learns from https answers alone whose certificate was
   checked, and only from the page's own host. Requests of a page for its parts are not upgraded (libsoup's port draws the same line):
   the upgrades of many hosts would tell a site who was there before. Every answer moves the end of a promise in memory; the file is
   written when it is off by a tenth of the promise's length or by a day.
+- *The disk cache keeps every body in its record.* `shouldStoreBodyAsBlob` says no here: elsewhere a large body is a file of its own
+  that its records share by hard links and that is filled through a shared map, and the C library has neither. What a database keeps
+  beside itself is copied where upstream would link it (`hardLinkOrCopyFile`).
 - *Canvases without a page* (`OffscreenCanvas`, in workers too) are on, as in GTK and WPE: their pictures reach the page through its
   ordinary painting.
 - *A host without hyphae.* The port also builds for the Linux host that builds it: `CMAKE_SYSTEM_NAME` picks
@@ -628,8 +645,8 @@ the page itself for the title (`document.title`): the browser is told a new titl
 the page was loaded. `tests/loop.html` puts the time of a loop into its title: with
 the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. `tests/keep.html`
 comes over HTTP from the device's own `httpd`, with `pagepaint --keep` (the default data store in the place of one in memory): the
-first load leaves a word in a cookie, local storage, a database and a script's cache, the second, a program with processes of its own,
-has to find all four, the cookies' file has to lie in the home, and nothing where the program was started. A page that is not there
+first load leaves a word in a cookie, local storage, a database and a script's cache, and 100 KiB in the last two, which keep that
+much in files of their own; the second, a program with processes of its own, has to find all of it, the cookies' file has to lie in the home, and nothing where the program was started. A page that is not there
 is said not to have loaded and ends with 1, and no process of the engine is left.
 
 ## Data structures

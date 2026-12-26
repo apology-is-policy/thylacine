@@ -446,8 +446,10 @@ are copied into the sysroot and nothing in it is built from them, so a change
 in them is a copy and no new libc. The boot probe stays underneath: a wrong
 `libclang_rt` fails `/pouch-hello`'s outline-atomics agreement check.
 
-The C++ runtime has the same (`libcxx_is_stale`, `.libcxx-made-of`): its recipe
-and the bytes of the compiler that built it. `need_cxx_sysroot` asks both and is
+The C++ runtime has the same (`libcxx_is_stale`, `.libcxx-made-of`): its recipe,
+its sources in the LLVM fork as they lie there (`runtime_sources_sum` over
+`RUNTIME_SOURCES`; a file nobody committed counts), and the bytes of the compiler
+that built it. `need_cxx_sysroot` asks both and is
 what everything linked with libc++ calls first. `recipe_text NAME...` is how a recipe
 is read: the functions' lines without comments, and every setting at the top of
 `build.sh` that they name. `recipe_sum NAME...` adds the compiler and the sysroot's
@@ -944,7 +946,9 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
   libraries, is not in it: it differs between the machines.
 - *The build follows the record.* `build_jsc` and `build_webkit` call `need_cxx_sysroot` before the first
   library. `fork_compiler_ok` asks the fork's clang++ which commit it was built from and refuses it
-  unless that commit's tree is the base with `usr/ports/llvm/patches`. `webkit_build_dir` empties a
+  unless that commit's tree is the base with `usr/ports/llvm/patches`. The C++ runtime is no part of the
+  compiler: a patch that touches `RUNTIME_SOURCES` alone leaves it this tree's, and what lies in the fork
+  there has to be the series' too. `webkit_build_dir` empties a
   directory in which another compiler wrote, because ninja asks for dates and commands only. Both
   programs are configured with `--fresh`: a CMake cache keeps every option it was told or chose by
   itself, so a new default of the port, or an option of yesterday, would stay.
