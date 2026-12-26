@@ -570,6 +570,8 @@ queued note whose family it has unmasked.
 the wait's kind (`Thread.caught_wait`: none, unwinds, holds) under the thread's
 `wait_lock` before anything else (`sleep_caught_wait_enter`), and restore the
 outer kind on the way out, since a stop park nests a wait inside a wait.
+A wait that only CPUs bound (`sleep_brief`, [[sub-kernel-rendez]]) publishes none and hands
+nothing off: the thread is at its tail soon, and stays the walk's first choice.
 `thread_caught_wait_kind` answers "unwinds" exactly when every gate of
 `thread_caught_note_unwinds` that cannot change during the wait passes. The calls of a
 native Proc that no table governs are given no class, so its waits hold until they end:
@@ -773,7 +775,8 @@ same exec leg. Five waits read
 alone with the same hold. They are the tail's stop park, the
 birth park, the nested stop park a sleep detours into, the vfork suspend and
 the held spawn's birth wait, all through `sleep_death_only`
-([[sub-kernel-rendez]]). `thread_death_reaches` asks the question the other
+([[sub-kernel-rendez]]). The wait for a fork's copy reads `thread_death_decided`, which is that or a
+death already committed (`sleep_brief`). `thread_death_reaches` asks the question the other
 way round, for a caller choosing whether it may start a wait at all: a death
 can end the thread's sleeps unless it is a kernel thread or held (dev9p's
 clunk, [[sub-kernel-ninep-dev9p]]). All three read one hold,
@@ -1131,6 +1134,11 @@ a death instead, and does not return then; `Thread.note_holds_copies` says so, a
 its own park, so `debug_trapframe` is set before it, or `/proc/<pid>/regs` would have nothing to
 show (F4). A thread
 that is to die does not wait: the tail returns true, and the caller's die check ends it.
+A terminate latch is not that yet: the fatal note may stand behind the very one that waits,
+whose handler goes first (audit round 41, F2). And when the wait is over the tail looks for a
+stop and for a death once more, and gives the hold back if it finds one: a stop that came after
+the wake found no CPU to kick this thread on, and the handler would have run past it
+(F3, `fork_copy.a_stop_behind_the_wait`).
 Witness: `fork_copy.who_waits`, a note for each kind of handler, and one whose handler is
 replaced meanwhile, each with two holds on copies while its frame is written, the wait's own and the
 frame's; `fork_copy.notes_beside_forks`, a hundred notes beside two CPUs that fork.

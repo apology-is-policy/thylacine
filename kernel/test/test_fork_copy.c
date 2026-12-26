@@ -17,6 +17,7 @@
 //   fork_copy.waits_once            who waited for a copy goes on before the next one begins
 //   fork_copy.a_stopped_waiter      but one that is stopped keeps no copy off
 //   fork_copy.a_resumed_waiter      until it goes on
+//   fork_copy.a_stop_behind_the_wait   a stop that comes as a note's wait ends goes before its handler
 //   fork_copy.notes_beside_forks    a note waits once too, and holds copies off to its frame's end
 //   fork_copy.a_store_among_forks   and its store is made, though a fork outranks it on its CPU
 //   fork_copy.a_rest_after_a_fault  for no copy begins while its instruction has its first chance
@@ -81,6 +82,7 @@ static struct {
     hidx_t         fd;
     u32            gaps;
     bool (*meanwhile)(struct Proc *p);      // by the fork's thread while the sibling waits, or NULL
+    bool           given;                   // the sibling's note is given to it before its tail
     volatile bool  done, ok;
     bool           slept, early;            // the sibling slept for the copy; was answered in the middle
     const char    *error;
@@ -313,7 +315,7 @@ static bool fc_linux_handler(struct Proc *p) {
 }
 static struct exception_context *g_fc_frame;
 static u64 g_fc_enters;
-static bool fc_a_note(struct Proc *p) {
+static bool fc_a_note(struct Proc *p, bool over) {
     struct Thread *t = current_thread();
     struct exception_context ctx;
     g_fc_frame = &ctx;
@@ -324,13 +326,15 @@ static bool fc_a_note(struct Proc *p) {
     t->note_call_unwound = t->note_restartable = true;
     t->note_call_x0 = 5u;
     if (notes_post(p, NOTE_NAME_USR1, 0u, NULL, true) != 0) return false;
+    if (g_fc.given) proc_caught_note_wake(p);
     irq_state_t s = spin_lock_irqsave(NULL);    // the tail runs masked (#713)
     notes_deliver_at_el0_return(&ctx);
     spin_unlock_irqrestore(NULL, s);
     u32 w = 0;
     const bool entered = ctx.elr == g_fc_enters && ctx.sp < g_fc.va + 3 * PAGE_SIZE && uaccess_load_u32(ctx.sp, &w) == 0;
-    if (p->phenotype != PHENO_LINUX) return entered && w == 0x31727375u;        // "usr1"
-    return entered && t->note_saved_elr == 0x8000u - 4u && t->note_saved_regs[0] == 5u;
+    if (p->phenotype != PHENO_LINUX && w != 0x31727375u) return false;          // "usr1"
+    return entered && t->note_saved_elr == (over ? 0x8000u : 0x8000u - 4u) &&
+           t->note_saved_regs[0] == (over ? (u64)-(s64)T_E_INTR : 5u);
 }
 
 // An unmap that has helped another's along, piece by piece, and finds that a copy has begun since.
@@ -342,7 +346,8 @@ static bool fc_helped(struct Proc *p) {
     return none;
 }
 
-static bool fc_note(struct Proc *p) { g_fc_enters = FC_HANDLER; return fc_a_note(p); }
+// Without a row nothing says that the call goes again.
+static bool fc_note(struct Proc *p) { g_fc_enters = FC_HANDLER; return fc_a_note(p, p->sigtab == NULL); }
 // One that waited holds the next copy off from then on, so twice while the frame is written.
 static bool fc_note_that_waits(struct Proc *p) { return fc_note(p) && notes_frame_holds_for_test() == 2u; }
 // Another handler is set while the thread waits, whose code may be gone when that returns. And a
@@ -350,13 +355,50 @@ static bool fc_note_that_waits(struct Proc *p) { return fc_note(p) && notes_fram
 #define FC_ANOTHER 0x3000ull
 static bool fc_note_for_another(struct Proc *p) {
     g_fc_enters = FC_ANOTHER;
-    return fc_a_note(p) && notes_frame_holds_for_test() == 2u;
+    return fc_a_note(p, true) && notes_frame_holds_for_test() == 2u;
 }
 static bool fc_another_handler(struct Proc *p) {
     notes_set_handler(p, FC_ANOTHER);
     return g_fc.peer->debug_trapframe == g_fc_frame;
 }
 static bool fc_handler_then_another(struct Proc *p) { g_fc.meanwhile = fc_another_handler; return fc_handler(p); }
+
+// The call was promised not to wait (SYS_NOTED's NINTR), so it is over whatever the row says.
+static bool fc_native_row(struct Proc *p) {
+    return sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT, NOTE_DISP_RESTART) == 0 && fc_handler(p);
+}
+static bool fc_note_promised(struct Proc *p) {
+    current_thread()->note_break = NOTE_BREAK_NOW;
+    g_fc_enters = FC_HANDLER;
+    return fc_a_note(p, true) && notes_frame_holds_for_test() == 2u;
+}
+
+// Who takes a caught note (ARCH 8.8.3). The forking thread lets none in, as musl's fork has it.
+// The one that waits for the copy is at its tail soon, so it is chosen, and keeps what it was
+// chosen for; else a sibling's poll would end with EINTR in its place.
+static bool fc_chosen(void) { return __atomic_load_n(&g_fc.peer->note_target, __ATOMIC_ACQUIRE) != 0; }
+static bool fc_masked(struct Proc *p) { g_fc.main->note_mask = ~0ull; return fc_linux_handler(p); }
+static bool fc_posts(struct Proc *p) {
+    if (notes_post(p, NOTE_NAME_USR1, 0u, NULL, true) != 0) return false;
+    proc_caught_note_wake(p);
+    return fc_chosen();
+}
+static bool fc_still_chosen(struct Proc *p) { (void)p; return fc_chosen(); }
+static bool fc_posted_meanwhile(struct Proc *p) { g_fc.meanwhile = fc_posts; return fc_masked(p); }
+static bool fc_given(struct Proc *p) {
+    g_fc.given     = true;
+    g_fc.meanwhile = fc_still_chosen;
+    return fc_masked(p);
+}
+
+// A note that ends the Proc comes behind one that has a handler, which goes first.
+static bool fc_a_fatal_one(struct Proc *p) {
+    if (notes_post(p, NOTE_NAME_TERM, 0u, NULL, false) != 0) return false;
+    proc_interrupt_terminate_wake(p);
+    return true;
+}
+static bool fc_fatal_meanwhile(struct Proc *p) { g_fc.meanwhile = fc_a_fatal_one; return fc_masked(p); }
+static bool fc_note_first(struct Proc *p) { return fc_note_that_waits(p) && !notes_death_committed(p); }
 
 static const struct fc_case g_fc_waits[] = {
     { "a store to a page that is copied",   NULL,           fc_store,         FC_PAGES },
@@ -380,6 +422,12 @@ static const struct fc_case g_fc_waits[] = {
     { "a note for a handler",               fc_handler,     fc_note_that_waits, FC_PAGES },
     { "a note, and then another handler",   fc_handler_then_another, fc_note_for_another, FC_PAGES },
     { "a note for a Linux handler",         fc_linux_handler, fc_note_that_waits, FC_PAGES },
+    { "a note for a native row",            fc_native_row,  fc_note_that_waits, FC_PAGES },
+    { "the same, for a call that is over",  fc_native_row,  fc_note_promised, FC_PAGES },
+    { "and with a Linux handler",           fc_linux_handler, fc_note_promised, FC_PAGES },
+    { "a store, and a note for the Proc",   fc_posted_meanwhile, fc_store,    FC_PAGES },
+    { "a note, given to the thread",        fc_given,       fc_note_that_waits, FC_PAGES },
+    { "a note, and a fatal one behind it",  fc_fatal_meanwhile, fc_note_first, FC_PAGES },
     { "a share over the weft",              fc_a_block,     fc_share,         FC_REFUSED },
     { "memory for a ring",                  fc_a_ring,      fc_ring_memory,   FC_REFUSED },
     { "memory for a private one",           fc_a_private_ring, fc_private_ring_memory, FC_REFUSED },
@@ -767,6 +815,42 @@ static const char *fc_resumed(struct Proc *p) {
 void test_fork_copy_a_resumed_waiter(void) {
     static const struct fc_case c = { "stores", NULL, fc_store, 0 };
     const char *err = fc_run(&c, fc_resumed);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// A stop that comes when the thread is awake again and has no CPU yet: nobody wakes it for that,
+// and there is no CPU to kick. It parks at that very tail, holds nothing off, and has not entered
+// the handler.
+static bool fc_stop_unseen(struct Proc *p) {
+    __atomic_store_n(&p->debug_stop_req, 1u, __ATOMIC_RELEASE);
+    return true;
+}
+static bool fc_parked_or_done(void) { return fc_parked() || fc_done(); }
+static const char *fc_stop_behind(struct Proc *p) {
+    if (!g_fc.c->first(p)) return "fixture: a handler";
+    g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
+    if (!g_fc.peer) return "fixture: a second thread";
+    g_fc.meanwhile = fc_stop_unseen;
+    addrspace_copy_hook_for_test(fc_gap);
+    struct AddrSpace *kid = addrspace_clone(p->as, true);
+    addrspace_copy_hook_for_test(NULL);
+    if (g_fc.gaps == 0) ready(g_fc.peer);
+    const bool parked = fc_until(fc_parked_or_done) && fc_parked();
+    const bool outside = parked && g_fc_frame->elr == 0x8000u, held = p->as->copy_holds != 0;
+    (void)fc_stop(p, false);
+    const bool ended = fc_until(fc_done);
+    if (kid) addrspace_unref(kid);
+    if (g_fc.error)         return g_fc.error;
+    if (!kid || !g_fc.slept) return "fixture: a note waits for a copy";
+    if (!parked || !outside) return "a stop that comes as the wait ends goes before the handler";
+    if (held)               return "a stopped thread keeps no copy off";
+    if (!ended || !g_fc.ok) return "and the note is delivered when it goes on";
+    if (p->as->copy_holds)  return "nobody holds copies off when all of it is over";
+    return NULL;
+}
+void test_fork_copy_a_stop_behind_the_wait(void) {
+    static const struct fc_case c = { "a note", fc_handler, fc_note, FC_PAGES };
+    const char *err = fc_run(&c, fc_stop_behind);
     TEST_ASSERT(err == NULL, err);
 }
 

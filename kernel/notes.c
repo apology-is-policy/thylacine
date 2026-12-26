@@ -1838,6 +1838,11 @@ bool thread_group_death_pending(struct Thread *t) {
                  proc_exec_dooms(p, t));
 }
 
+bool thread_death_decided(struct Thread *t) {
+    if (thread_group_death_pending(t)) return true;
+    return t && t->proc && !thread_death_held(t) && notes_death_committed(t->proc) != NULL;
+}
+
 void notes_fault_dying_latch(struct Thread *t) {
     if (!t) return;
     struct Proc *p = t->proc;
@@ -2921,6 +2926,12 @@ static bool notes_deliver_tail(struct exception_context *ctx, u32 *passes) {
     struct Thread *t = current_thread();
     t->debug_trapframe = ctx;        // a stop may find the thread asleep here, short of its own park
     if (!addrspace_wait_hold_copies(t->proc->as)) return true;      // to die: the caller looks
+    // A stop that came after the wake found no CPU to kick this thread on, so nothing would park
+    // it before the handler has run a while. The caller looks, as for one that came earlier.
+    if (proc_stop_owned(t->proc) || thread_death_decided(t)) {
+        addrspace_let_copies(t->proc->as);
+        return true;
+    }
     t->note_holds_copies = true;
     copy = false;
     const bool then = notes_tail_pass(ctx, passes, &copy);

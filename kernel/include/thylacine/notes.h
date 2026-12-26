@@ -824,6 +824,10 @@ bool notes_lets_a_fatal_in(struct Proc *p, const struct Thread *t);
 // predicate of sleep_death_only (DEBUG-FS-DESIGN §5g).
 bool thread_group_death_pending(struct Thread *t);
 
+// The same, or a death that some thread of the Proc has committed (ARCH 8.8.2). Commits none
+// itself. The predicate of sleep_brief.
+bool thread_death_decided(struct Thread *t);
+
 // The EL0 fault arm's act on a death a page-in gave up for: thread_die_pending
 // read true and the caller filtered group death, so a death is committed (ARCH
 // 8.8.2), and this exits() with the note it names. The tail would defer it while

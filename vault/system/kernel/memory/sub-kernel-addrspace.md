@@ -228,7 +228,9 @@ a tick for each look that finds a hold (Caveats). Without turns a fork that slep
 later, hundreds of times (F2; `fork_copy.forks_take_turns`). With them each of 8 threads that fork
 without a pause waited for the 7 others and no more (one boot). A fork that is stopped in its sleep
 gives its turn back, parks, and asks again when it goes on, for the next one may be another
-Proc's; one that is to die, or is refused, gives it back too (`fork_copy.a_stopped_fork`).
+Proc's; one that is to die, or is refused, gives it back too (`fork_copy.a_stopped_fork`). The wait
+for a turn is not a brief one, and a terminate latch ends it: the first of the forks helps with
+what others unmap, and they may unmap for as long as they like.
 
 `copy_begin` sets `AddrSpace.copying` to the thread that forks, in a hold that found all of
 this: it is this fork's turn, so no other copy runs; nothing of the space is leaving, or a page on its way out would be
@@ -239,8 +241,9 @@ off; it does not rest; and it maps no memory that another program lent, which no
 
 - **Whoever would change the space waits, asleep.** `addrspace_lock_change` is the lock for a
   call that changes the mappings, takes their pages, or changes what a block is to a fork (a
-  share over the weft, memory registered with a ring). False: the thread is to die, and does
-  not have the lock. So the list cannot change, and the copy keeps its place in it.
+  share over the weft, memory registered with a ring). The sleep is a brief one
+  ([[sub-kernel-rendez]]): no note ends it, and to the choice of who takes one the thread is as good
+  as running. False: a death is decided, and the thread does not have the lock. So the list cannot change, and the copy keeps its place in it.
   `addrspace_check_change`, wherever the list or a mapping in it changes, stops the kernel at a
   change by anybody but the forking thread. A change that even a dying thread has to make takes
   `addrspace_lock_to_finish`, a sleep that no death ends (`Thread.death_held`,

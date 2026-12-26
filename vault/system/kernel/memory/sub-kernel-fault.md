@@ -413,9 +413,9 @@ refused fork leaves the parent as it was found but for the leaves.
 to look, and sleeps until the copy has ended (`addrspace_await_copy`). With its page in it asks for
 a rest (`addrspace_rest_from_copies`), in which no copy begins and the instruction can run. In the middle of a copy no
 mapping is flagged yet, so a fault that went on would put a writable leaf on a page the child
-has: [[spec-fork-copy]], bug 1, `ChildIsAlone`. A caught note does not cut the wait short, as
-none cuts a page-in short. A faulter that holds a counted lock is refused, as it is for a page-in,
-and one that is to die does not wait. `fork_copy.who_waits`, `.who_does_not_wait`,
+has: [[spec-fork-copy]], bug 1, `ChildIsAlone`. No note cuts the wait short, a fatal one
+neither: the tail judges it in its turn (`sleep_brief`, [[sub-kernel-rendez]]). A faulter that holds a counted lock is refused, as it is for a page-in,
+and one whose death is decided does not wait. `fork_copy.who_waits`, `.who_does_not_wait`,
 `.dying_waiter`.
 
 **The COW flag is never cleared.** The flag is *routing*; the per-page count is

@@ -43,8 +43,8 @@ _Static_assert(THREAD_STATE_INVALID == 0,
                "zero-initialized Thread structs detectably invalid "
                "(P2-A audit R4 F46 close)");
 
-// Thread.caught_wait (ARCH 8.8.3). NONE: not in a wait, so the thread reaches
-// an EL0-return tail soon. UNWINDS: in a wait a caught note unwinds, from the
+// Thread.caught_wait (ARCH 8.8.3). NONE: not in a wait, or in one that only CPUs
+// bound (sleep_brief), so the thread reaches an EL0-return tail soon. UNWINDS: in a wait a caught note unwinds, from the
 // moment a table governs the Proc. HOLDS: in a wait that rides a caught note out,
 // which the posting walk never designates.
 enum caught_wait {

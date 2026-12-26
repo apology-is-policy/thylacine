@@ -293,14 +293,11 @@ void addrspace_private_end(struct AddrSpace *as) {
 
 // Asleep until copy_waiters is walked; the lock is let go meanwhile, and held again. False: the
 // thread is to die. The hook is listed in the hold that looked, and what is waited for changes
-// in a hold before its walk, so none is missed (fork_copy.tla, BUGGY_LATE_REGISTER). A caught
-// note does not cut the wait short, as none cuts a page-in short (fault.c, userland_demand_page).
+// in a hold before its walk, so none is missed (fork_copy.tla, BUGGY_LATE_REGISTER). A copy
+// waits for nothing but a CPU, so the wait is a brief one: no note cuts it short, and to the
+// choice of who takes a note the thread is as good as running.
 static bool copy_sleep(struct AddrSpace *as) {
-    struct Thread *t = current_thread();
-    const bool intr = t->note_interruptible;
-    t->note_interruptible = false;
-    const int rc = poll_block_locked(&as->copy_waiters, &as->lock);
-    t->note_interruptible = intr;
+    const int rc = poll_block_brief_locked(&as->copy_waiters, &as->lock);
     spin_lock(&as->lock);
     return rc != SLEEP_INTR;
 }
@@ -428,7 +425,8 @@ static void turn_leave(struct AddrSpace *as, struct copy_turn *me) {
 static int turn_called(void *arg) { return __atomic_load_n(&((struct copy_turn *)arg)->called, __ATOMIC_ACQUIRE); }
 
 // Asleep until it is called, or until then if that is not 0. The lock and the answer are as
-// copy_sleep's. A stop is as long as its debugger or its shell likes, and the forks behind it
+// copy_sleep's. Not a brief wait: the first of the forks helps with what others unmap, and they
+// may unmap for as long as they like, so a terminate latch ends it. A stop is as long as its debugger or its shell likes, and the forks behind it
 // may be another Proc's: the thread gives its turn back, parks, and asks again.
 static bool turn_sleep(struct AddrSpace *as, struct copy_turn *me, u64 until) {
     struct Thread *t = current_thread();
