@@ -1022,10 +1022,12 @@ bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi) {
     return false;                                     // a gap at the tail
 }
 
-// Whether the space is charged for each leaf of v's.
+// Whether the space is charged for each leaf of v's. The type first: who pays is asked of the
+// stake, which a long unmap would fetch for each mapping.
 static bool leaves_cost(const struct Vma *v) {
-    return v->burrow && !vma_pays(v) &&
-           (v->burrow->type == BURROW_TYPE_FILE || v->burrow->type == BURROW_TYPE_ANON_SHARED);
+    return v->burrow &&
+           (v->burrow->type == BURROW_TYPE_FILE || v->burrow->type == BURROW_TYPE_ANON_SHARED) &&
+           !vma_pays(v);
 }
 
 bool vma_leaf_charge_in(struct AddrSpace *as, struct Vma *v, bool exempt) {
