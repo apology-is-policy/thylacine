@@ -39,6 +39,13 @@
 #include <thylacine/memaccount.h>   // the ledger reddens a test that breaks its pairing
 #include <thylacine/torpor.h>       // a stall a failing test left armed
 #include <thylacine/devsrv.h>       // the poll hook a failing test left set
+#include <thylacine/srvconn.h>      // the connections a test left listed
+#include <thylacine/image.h>        // the images a test left held in the cache
+#include <thylacine/allowance.h>    // the allowance a test left on kproc
+#include <thylacine/irqfwd.h>       // the claims on hardware a test left
+#include <thylacine/mmio_handle.h>
+#include <thylacine/pci_handle.h>
+#include <thylacine/weft.h>
 #include <thylacine/handle.h>       // the growth hooks a failing test left armed
 #include <thylacine/poll.h>         // the snapshot bound's test knob, released per test
 #include <thylacine/notes.h>        // test_caught: the interrupt post
@@ -1024,6 +1031,7 @@ static void test_harness_scratch_freed_after_its_test(void);
 static void test_harness_scratch_held_while_a_child_may_read(void);
 static void test_harness_fixture_made_once(void);           // beside test_fixture, below
 static void test_harness_fixture_outlives_its_test(void);
+static void test_harness_leftovers_are_put_back(void);       // beside test_release_leftovers, below
 static void test_harness_dying_start_refuses_an_unreaped_slot(void);   // beside test_dying_start, above
 static void test_harness_dying_reads_name_only_its_thread(void);
 
@@ -1049,6 +1057,7 @@ struct test_case g_tests[] = {
     { "harness.scratch_held_while_a_child_may_read", test_harness_scratch_held_while_a_child_may_read, false, NULL },
     { "harness.fixture_made_once", test_harness_fixture_made_once, false, NULL },
     { "harness.fixture_outlives_its_test", test_harness_fixture_outlives_its_test, false, NULL },
+    { "harness.leftovers_are_put_back", test_harness_leftovers_are_put_back, false, NULL },
     { "harness.dying_start_refuses_an_unreaped_slot", test_harness_dying_start_refuses_an_unreaped_slot, false, NULL },
     { "harness.dying_reads_name_only_its_thread", test_harness_dying_reads_name_only_its_thread, false, NULL },
     { "harness.kthread_free_leaves_the_list", test_harness_kthread_free_leaves_the_list, false, NULL },
@@ -1597,6 +1606,7 @@ struct test_case g_tests[] = {
     { "image.distinct_offset_distinct_entry", test_image_distinct_offset_distinct_entry, false, NULL },
     { "image.exec_discriminates_key",       test_image_exec_discriminates_key,       false, NULL },
     { "image.eviction_bounds_cache",      test_image_eviction_bounds_cache,      false, NULL },
+    { "image.a_left_image_leaves_the_cache", test_image_a_left_image_leaves_the_cache, false, NULL },
     { "image.bad_arg_retains_spoor",      test_image_bad_arg_retains_spoor,      false, NULL },
     { "asid.width_valid",              test_asid_width_valid,              false, NULL },
     { "asid.resolve_reuse",            test_asid_resolve_reuse,            false, NULL },
@@ -4242,6 +4252,7 @@ struct test_case g_tests[] = {
                                        test_p9_attached_walked_outlives_root_no_uaf,
                                                                            false, NULL },
     { "p9_attached.ctl_registry",      test_p9_attached_ctl_registry,      false, NULL },
+    { "p9_attached.a_left_session_is_unlisted", test_p9_attached_a_left_session_is_unlisted, false, NULL },
     { "p9_attached.ctl_label_alphabet", test_p9_attached_ctl_label_alphabet, false, NULL },
     { "p9_closer.dying_close_delivers_tclunk",
                                        test_p9_closer_dying_close_delivers_tclunk, false, NULL },
@@ -5435,6 +5446,247 @@ static void check_boot_cpu(void) {
     }
 }
 
+// A lock that a failing assertion walked out of. This thread's count of them stays up, and
+// where the lock masked interrupts no tick comes: the next sleep or wait would end the run,
+// at a test that did nothing. First of all the sweeps, since they sleep. The lock itself
+// stays taken: nearly always it is the test's own, and else the name says who has it.
+static irq_state_t g_test_irqs;
+
+static u32 test_locks_release(void) {
+    struct Thread *t = current_thread();
+    u32 left = 0;
+    for (; t->preempt_count != 0; left++) spin_preempt_dec();
+    for (; t->defer_depth != 0; left++) poll_defer_exit();
+    if (irqs_masked()) {
+        spin_unlock_irqrestore(NULL, g_test_irqs);
+        left++;
+    }
+    return left;
+}
+
+// What kproc held before the first test, a bit for each number, and what a test left open
+// in its table: closed, and counted.
+#define TEST_KPROC_HANDLES 4096u
+static u64 g_kproc_standing[TEST_KPROC_HANDLES / 64u];
+
+static u32 test_kproc_handles(bool note) {
+    struct HandleTable *t = kproc()->handles;
+    u32 n = 0;
+    if (!t) return 0;
+    for (hidx_t h = 0; h < (hidx_t)TEST_KPROC_HANDLES; h++) {
+        handle_table_lock(t);
+        bool live = handle_next_live(t, &h) != NULL;
+        handle_table_unlock(t);
+        if (!live || h >= (hidx_t)TEST_KPROC_HANDLES) break;
+        u64 bit = 1ull << ((u32)h % 64u);
+        if (note) g_kproc_standing[(u32)h / 64u] |= bit;
+        else if (!(g_kproc_standing[(u32)h / 64u] & bit)) {
+            (void)handle_close(kproc(), h);
+            n++;
+        }
+    }
+    return n;
+}
+
+static bool test_kproc_handles_release(void) { return test_kproc_handles(false) != 0; }
+
+// A device function first: its interrupts name it, and it holds the claims on its windows.
+static bool test_hw_claims_release(void) {
+    u32 n = kobj_irq_test_release();
+    n += kobj_pci_test_release();
+    n += kobj_mmio_test_release();
+    return n != 0;
+}
+
+static bool test_weft_release(void) { return weft_test_release() != 0; }
+
+static bool test_images_release(void) { return image_cache_test_release() != 0; }
+
+// The rows of /ctl/9p-sessions.
+static bool test_a_session(const char *label, int id, u32 msize, u32 owner, u32 server,
+                           const struct p9_client_ctl *snap, void *arg) {
+    (void)label; (void)id; (void)msize; (void)owner; (void)server; (void)snap;
+    *(bool *)arg = true;
+    return false;
+}
+
+static bool test_a_conn(const struct srvconn_ctl_row *row, void *arg) {
+    (void)row;
+    *(bool *)arg = true;
+    return false;
+}
+
+// The kernel's own threads may be the last to let a session go: a closer that has just sent
+// its clunks, or the poll pump that read for a server held up by a full ring. They get a
+// moment, and what is there after it has been left.
+static bool test_sessions_end(u64 wait_ns) {
+    u64 deadline = timer_now_ns() + wait_ns;
+    for (;;) {
+        bool any = false;
+        p9_attached_ctl_iterate(test_a_session, &any);
+        if (!any) srvconn_ctl_iterate(test_a_conn, &any);
+        if (!any) return false;
+        if (timer_now_ns() >= deadline) break;
+        sched();
+    }
+    (void)p9_attached_test_unlist();
+    (void)srvconn_test_unlist();
+    return true;
+}
+
+static bool test_sessions_release(void) { return test_sessions_end(TEST_STRAY_WAIT_NS); }
+
+// State that every later test shares, and that a test undoes on its last lines: a failing
+// assertion returns before them. Each is put back after the test, passed or failed, named,
+// and red for a test that passed and left it. The handles go before the claims they hold.
+static const struct {
+    const char *name;
+    bool      (*release)(void);
+    const char *why;
+} g_test_leftovers[] = {
+    { "KPROC-NARROWED ", test_allowance_release, "test left kproc's allowance narrowed (see KPROC-NARROWED)" },
+    { "KPROC-HANDLE ", test_kproc_handles_release, "test left a handle open in kproc's table (see KPROC-HANDLE)" },
+    { "HW-CLAIM ", test_hw_claims_release, "test left a claim on hardware (see HW-CLAIM)" },
+    { "WEFT-LEFT ", test_weft_release, "test left a weft share, binding or hook (see WEFT-LEFT)" },
+    { "DEMAND-KNOB ", test_demand_page_release, "test left a page-in knob set (see DEMAND-KNOB)" },
+    { "CLOCK-STEPPED ", test_clock_release, "test left the wall clock stepped (see CLOCK-STEPPED)" },
+    { "IMAGE-LEFT ", test_images_release, "test left an image of the cache held (see IMAGE-LEFT)" },
+    { "SESSION-LEFT ", test_sessions_release, "test left a 9P session or connection (see SESSION-LEFT)" },
+};
+
+// Each hook finds nothing here, finds what is made for it, and then nothing again; and what
+// a later test asks of that state is granted.
+#define LEFT_PA 0xF00100000ull      // no device and no RAM (test_mmio_handle.c)
+static void test_harness_leftovers_are_put_back(void) {
+    bool none = true, found[5], again = true;
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
+        none = !g_test_leftovers[k].release() && none;
+
+    u32 irq[1] = { 40 };
+    bool narrow = proc_confer_allowance(kproc(), NULL, 0, irq, 1, 0, NULL, 0) == 0;
+    found[0] = test_allowance_release() && kproc()->allowance == NULL;
+
+    struct KObj_MMIO *held = kobj_mmio_create(LEFT_PA, PAGE_SIZE, NULL);
+    hidx_t h = held ? handle_alloc(kproc(), KOBJ_MMIO, RIGHT_READ, held) : -1;
+    found[1] = test_kproc_handles_release() && !kobj_mmio_pa_claimed(LEFT_PA, PAGE_SIZE);
+
+    struct KObj_MMIO *mmio = kobj_mmio_create(LEFT_PA, PAGE_SIZE, NULL);
+    struct KObj_IRQ *sgi = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
+    bool made = mmio != NULL && sgi != NULL;
+    if (mmio) kobj_mmio_ref(mmio);      // a mapping's
+    found[2] = test_hw_claims_release() && !kobj_mmio_pa_claimed(LEFT_PA, PAGE_SIZE) &&
+               !kobj_irq_intid_claimed(IPI_IRQFWD_TEST);
+
+    timer_reset_wallclock_anchor_ns(timer_realtime_ns() + 60000000000ull);
+    found[3] = test_clock_release();
+
+    struct SrvConn *cn = srvconn_create(0xAAAAu, 4242, PRINCIPAL_INVALID, false, 0,
+                                        PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    found[4] = test_sessions_end(0);
+    if (cn) srvconn_unref(cn);      // unlisted already, and freed all the same
+
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
+        again = !g_test_leftovers[k].release() && again;
+
+    TEST_ASSERT(none, "nothing is left at the start");
+    TEST_ASSERT(narrow && found[0], "kproc is broad again");
+    TEST_ASSERT(h >= 0 && found[1], "a handle in kproc's table is closed, and its claim is gone");
+    TEST_ASSERT(made && found[2], "claims with no handle are given back, a second reference or not");
+    TEST_ASSERT(found[3], "a stepped clock is put back");
+    TEST_ASSERT(cn != NULL && found[4], "a connection left listed is taken off the list");
+    TEST_ASSERT(again, "and nothing is left then");
+}
+
+static void test_release_leftovers(void) {
+    for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++) {
+        if (!g_test_leftovers[k].release()) continue;
+        uart_puts(g_test_leftovers[k].name);
+        if (!current_test->failed) test_fail(g_test_leftovers[k].why);
+    }
+}
+
+#include "sab.h"
+static struct Thread *g_sab_runner;
+static u32 g_sab_n, g_sab_at;
+static u16 g_sab_count[4096];
+// An assertion that something was MADE is no point to fail: where the fork worked, a forced
+// "rfork failed" leaves a child that no real failure of that line would.
+static bool sab_made(const char *m) {
+    static const char *const words[] = { "fork", "thread", "child)", "a dying" };
+    for (u32 w = 0; w < sizeof(words) / sizeof(words[0]); w++)
+        for (const char *p = m; *p; p++) {
+            u32 k = 0;
+            while (words[w][k] && p[k] == words[w][k]) k++;
+            if (!words[w][k]) return true;
+        }
+    return false;
+}
+static bool g_sab_done;
+bool test_sab(const char *msg) {
+    if (current_thread() != g_sab_runner) return false;
+    u32 n = ++g_sab_n;
+    if (g_sab_at == 0 || g_sab_done || n < g_sab_at || (msg && sab_made(msg))) return false;
+    g_sab_done = true;
+    return true;
+}
+static int g_sab_pass, g_sab_i, g_sab_sub, g_sab_tests;
+static u32 sab_point(u32 n, int which) {
+    if (which == 0) return 1;
+    if (which == 1) return n > 2 ? n / 2 + 1 : 0;
+    return n > 1 ? n : 0;
+}
+// The next run: its index, or -1 at the end.
+static int sab_next(void) {
+    g_sab_n = 0;
+    g_sab_at = 0;
+    g_sab_done = false;
+    if (g_sab_pass == 0) {
+        while (g_tests[g_sab_tests].fn != NULL) g_sab_tests++;
+        g_sab_runner = current_thread();
+        g_sab_pass = 1;
+        g_sab_i = -1;
+    }
+    if (g_sab_pass == 1) {
+        if (++g_sab_i < g_sab_tests) return g_sab_i;
+        uart_puts("\n@PASS 2\n");
+        g_sab_pass = 2;
+        g_sab_i = (int)((u64)g_sab_tests * SAB_PART / SAB_PARTS);
+        g_sab_sub = 0;
+    }
+    if (g_sab_pass == 2) {
+        int end = SAB_CONTROL ? 0 : (int)((u64)g_sab_tests * (SAB_PART + 1) / SAB_PARTS);
+        for (; g_sab_i < end; g_sab_i++, g_sab_sub = 0) {
+            u32 n = g_sab_count[g_sab_i];
+            while (g_sab_sub < 6) {
+                int s = g_sab_sub++;
+                u32 at = n ? sab_point(n, s / 2) : 0;
+                if (at == 0) continue;
+                if ((s & 1) == 0) g_sab_at = at;
+                return g_sab_i;
+            }
+        }
+        uart_puts("\n@PASS 3\n");
+        g_sab_pass = 3;
+        g_sab_i = -1;
+    }
+    if (++g_sab_i < g_sab_tests) return g_sab_i;
+    return -1;
+}
+static void sab_record(int i) {
+    u32 n = g_sab_n;
+    if (g_sab_pass == 1) g_sab_count[i] = (u16)(n > 65535u ? 65535u : n);
+    uart_puts("\n@R ");
+    uart_puts(g_sab_pass == 1 ? "1" : g_sab_pass == 3 ? "3" : g_sab_at ? "sab" : "rec");
+    uart_puts(" "); uart_putdec((u64)i);
+    uart_puts(" "); uart_putdec(g_sab_at);
+    uart_puts("/"); uart_putdec(g_sab_count[i]);
+    uart_puts(current_test->failed ? " FAIL " : g_test_skipped ? " SKIP " : " PASS ");
+    uart_puts(current_test->name);
+    uart_puts(" | ");
+    if (current_test->failed) uart_puts(current_test->fail_msg ? current_test->fail_msg : "-");
+    uart_puts("\n");
+}
+
 void test_run_all(void) {
     // Legacy console transition tests require the serial recovery posture.
     // Select it explicitly for the fixture; the real boot policy is restored
@@ -5453,19 +5705,32 @@ void test_run_all(void) {
     // every test would only cost the bound each time.
     int stray_probe = -1;
     bool standing_child = wait_pid_for(-1, WAIT_WNOHANG, &stray_probe) == 0;
+    (void)test_kproc_handles(true);
+    g_test_irqs = spin_lock_irqsave(NULL);
+    spin_unlock_irqrestore(NULL, g_test_irqs);
+    test_clock_note();
 
-    for (int i = 0; g_tests[i].fn != NULL; i++) {
+    for (int i = sab_next(); i >= 0; i = sab_next()) {
         current_test = &g_tests[i];
         current_test->failed = false;
         current_test->fail_msg = NULL;
         g_test_skipped = false;
         total_count++;
 
-        uart_puts("    [test] ");
+        uart_puts(g_sab_at ? "    [sab] " : "    [test] ");
         uart_puts(current_test->name);
         uart_puts(" ... ");
 
         current_test->fn();
+
+        u32 locks_left = test_locks_release();
+        if (locks_left != 0) {
+            uart_puts("LOCK-HELD(");
+            uart_putdec(locks_left);
+            uart_puts(") ");
+            if (!current_test->failed)
+                test_fail("test returned with a lock held or interrupts masked (see LOCK-HELD)");
+        }
 
         // #130-R2 F2: release console/UART state the test left armed, and FAIL
         // the test that left it. Every one of these is armed for a window and
@@ -5789,6 +6054,9 @@ void test_run_all(void) {
                 test_fail("test left a child behind (see STRAY-CHILD)");
         }
 
+        // After the threads, the Procs and the children, which may hold any of it.
+        test_release_leftovers();
+
         // Held while any child of the runner lives. A test's own stray is already
         // red; a child standing since the suite began reds only the scratch
         // witnesses, and every later test's buffers are held under its verdict.
@@ -5833,6 +6101,7 @@ void test_run_all(void) {
             uart_puts("PASS\n");
             passed_count++;
         }
+        sab_record(i);
     }
 
     // The waits' positive control (test.h). "spun" counts guards that actually
