@@ -4495,10 +4495,10 @@ index 0000000..1780867
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git b/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000..e8b14c0
+index 0000000..e75f195
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,344 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -4524,7 +4524,7 @@ index 0000000..e8b14c0
 + * THE POSSIBILITY OF SUCH DAMAGE.
 + */
 +
-+// pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
++// pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]: loads a page without a display and writes what WebKit painted.
 +// Ends with 0 only when the page finished loading, its view was told that pixels changed, and the picture was written.
 +#if defined(HAVE_CONFIG_H) && HAVE_CONFIG_H && defined(BUILDING_WITH_CMAKE)
 +#include "cmakeconfig.h"
@@ -4761,8 +4761,14 @@ index 0000000..e8b14c0
 +        argc -= 2;
 +        argv += 2;
 +    }
++    // With --agent the page's servers are told TEXT instead of the port's own name for itself.
++    const char* agent = argc > 2 && !strcmp(argv[1], "--agent") ? argv[2] : nullptr;
++    if (agent) {
++        argc -= 2;
++        argv += 2;
++    }
 +    if (argc < 3) {
-+        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
++        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
 +        return 2;
 +    }
 +    setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -4823,6 +4829,9 @@ index 0000000..e8b14c0
 +    findClient.didFindString = textFound;
 +    findClient.didFailToFindString = textNotFound;
 +    WKPageSetPageFindClient(WKViewGetPage(view.get()), &findClient.base);
++
++    if (agent)
++        WKPageSetCustomUserAgent(WKViewGetPage(view.get()), adoptWK(WKStringCreateWithUTF8CString(agent)).get());
 +
 +    auto url = adoptWK(WKURLCreateWithUTF8CString(argv[1]));
 +    if (!strncmp(argv[1], "file:", 5))

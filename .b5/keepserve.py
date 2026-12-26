@@ -26,6 +26,9 @@ class Answer(http.server.SimpleHTTPRequestHandler):
         self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
         if self.path=='/cookie?told': return self.say('; '.join(filter(None,[Answer.told,self.headers.get('Cookie')])).encode(),Content_Type='text/plain')
+        if self.path=='/agent?asked': return self.say((self.headers.get('User-Agent') or 'none').encode(),Content_Type='text/plain')
+        if self.path=='/agent': return self.say(('<!doctype html><title>agent: ...</title><script>fetch("/agent?asked").then(a => a.text()).then(asked => { document.title = "agent: '
+            +(self.headers.get('User-Agent') or 'none')+' " + (asked == navigator.userAgent) + " " + asked; });</script>').encode(),Content_Type='text/html')
         if self.path=='/named': return self.say(b'''<!doctype html><title>named: ...</title><script>
 for (const line of ["domain=eu; path=/", "path=/away; path=/", "secure=1; path=/", "max-age=0; path=/"]) document.cookie = line;
 location.href = "/saw";</script>''',Content_Type='text/html')

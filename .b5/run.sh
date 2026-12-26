@@ -36,5 +36,6 @@ if grep -q 'STEP moves rc [1-9]' steps; then # who switches compositing on?
 fi
 step keeptest 60 env TRUST=1 bash keeptest.sh "$b" keep
 for f in keep/*.out keep/server.log keep/files.txt; do echo "== $f"; tail -n 25 "$f" | cut -c1-200; done > keep.out
-page real 5 "$b" https://example.com/ real.png 1024 768 60
+# A server that is not ours is told nothing of whose browser this is.
+page real 5 "$b" --agent "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15" https://example.com/ real.png 1024 768 60
 exit 0
