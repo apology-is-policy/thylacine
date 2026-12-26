@@ -115,7 +115,7 @@ pub mod identity;
 pub mod io;
 pub mod jit;
 #[cfg_attr(feature = "host-test", allow(dead_code))]
-mod last_words;
+pub mod last_words;
 pub mod loom;
 pub mod mycelium;
 pub mod net;
@@ -4510,10 +4510,15 @@ pub(crate) fn vdso_now_pair_ns() -> Option<(u64, u64)> {
 //
 // Required by no_std: one line (`last_words`), then status 1. The line goes to fd 2 only where that
 // is a terminal. A program that was started without standard files has something else there, a
-// connection or a file of its own, and says it on the kernel's console, as services do.
+// connection or a file of its own, and says it on the kernel's console, as services do. One that
+// asked for it (`last_words::withhold`) says nothing.
 #[cfg(not(feature = "host-test"))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    if last_words::withheld() {
+        // SAFETY: SVC wrapper; does not return.
+        unsafe { t_exits(1) }
+    }
     let (file, line) = info.location().map_or(("?", 0), |l| (l.file(), l.line()));
     let name = env::args().next().unwrap_or(b"?");
     let said = last_words::Line::new(name, file, line, info.message().as_str());

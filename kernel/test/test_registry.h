@@ -2718,6 +2718,7 @@ void test_poll_devsrv_client_kernel_attached_pollnval(void);
 void test_poll_devsrv_client_wakes_on_teardown(void);
 void test_poll_timeout_survives_a_busy_list(void);
 void test_poll_the_first_due_time_ends_the_park(void);
+void test_poll_a_due_time_beside_the_deadline(void);
 void test_poll_death_ends_a_noise_driven_poll(void);
 void test_poll_caught_note_ends_park(void);
 void test_poll_caught_note_after_readiness_before_deadline(void);

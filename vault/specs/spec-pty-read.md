@@ -5,8 +5,8 @@ title: "pty_read.tla"
 models: [sub-kernel-pts, sub-kernel-ninep-dev9p, sub-ptyfs]
 pins: [inv-i20]
 cfgs:
-  - "pty_read.cfg -- clean: three lines, three ^Z; TypeOk + NoTheft + FrontRuns (changed 2026-12-25 after the audit, not run since)"
-  - "pty_read_liveness.cfg -- BehindStops + JobReads (not run since the same change)"
+  - "pty_read.cfg -- clean: three lines, three ^Z; TypeOk + NoTheft + FrontRuns (8289 distinct states)"
+  - "pty_read_liveness.cfg -- BehindStops + JobReads (8289)"
   - "pty_read_window.cfg -- red on purpose: a read let through before the ^Z may take the line typed right behind it (Window fails)"
   - "pty_read_buggy_waits_at_server.cfg -- the read waits at the server, as before PTY-DESIGN 4.2 (NoTheft counterexample)"
   - "pty_read_buggy_asks_once.cfg -- no question after the wait (NoTheft counterexample)"
@@ -16,7 +16,7 @@ cfgs:
   - "pty_read_buggy_lifts_first.cfg -- a resume lifts the stop before it leaves its mark (NoTheft counterexample)"
 gate: "any change to who may read a terminal, to where such a read waits, or to what ends that wait -- specs/check-pty-read.sh"
 created: 2026-12-25
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Abstraction
 

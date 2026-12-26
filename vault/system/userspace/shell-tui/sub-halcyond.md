@@ -279,7 +279,9 @@ restarts the compositor under such a limit: every surface of the dead one is dro
 (`session_gone`), so with room for no tile the session comes back whole and none waits. It also presses F10 while a tile waits, and
 with 24 MiB left in the machine. `ls-halcyon-footprint.exp` sets no limit: it uses the session for 30 rounds and leaves it alone for
 two minutes, and holds what the session has at rest, what it took at most and what the machine has free in the first five rounds
-against the last five. The three share `under-limit.tcl`. None has run in a guest yet.
+against the last five. The three share `under-limit.tcl`. On the Pi, on whole boots (2026-12-26), the first passed; the second
+up to its last leg, F10 with 24 MiB left, which S29-543 keeps from being tested; the third showed the session flat over 30 rounds
+and stopped at a wrong reading of the machine's free memory (S29-541).
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 

@@ -75,7 +75,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -196,7 +196,8 @@ the keeper starts again without counting it for up to 30 s ([[sub-warden]]). The
 is short because of the secure attention key. While a peer is held the kernel names a
 living compositor, and that one cannot acknowledge an episode, so the key would fail.
 Refusing the held peers at the chord instead would fail it too: the kernel ends an
-episode whose designated client dies in it. A
+episode whose designated client dies in it. Lictor's own death ends it as well, so Lictor panics
+without a line (`last_words::withhold`, [[sub-libthyla-rs]]): a line would wait for the episode's end. A
 retire waits longer only on chains the device may still run. With a dead engine,
 or scanout 0 still on the dead compositor's frame, it cannot begin
 (`Retire::Stuck`): that is said once, with the count of objects left, no compositor

@@ -450,4 +450,7 @@ impl Lictor {
     }
 }
 #[no_mangle]
-pub extern "C" fn rs_main() -> i64 { run::<Lictor>() }
+pub extern "C" fn rs_main() -> i64 {
+    libthyla_rs::last_words::withhold();
+    run::<Lictor>()
+}

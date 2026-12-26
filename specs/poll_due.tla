@@ -211,7 +211,7 @@ Return(r) ==
 
 Named == {due[o] : o \in Objs} \ {0}
 
-\* poll_first_due, then the comparison with the call's deadline.
+\* The time the call's hooks share (struct poll_park), then the comparison with its deadline.
 ParkEnd ==
     LET first == IF Named = {} THEN 0
                  ELSE IF BUGGY_LAST_DUE THEN Max(Named) ELSE Min(Named)

@@ -178,6 +178,7 @@ fn resolve_stdio(stdio: &mut Stdio, slot_index: u32) -> Result<PreparedStdio> {
             parent_keeps: None,
         }),
         Stdio::Null => {
+            *stdio = Stdio::Null; // nothing of it is used up, and the next child is to have it too
             let input = slot_index == 0;
             let null = OpenOptions::new().read(input).write(!input).open("/dev/null")?;
             resolve_stdio(&mut Stdio::File(null), slot_index)

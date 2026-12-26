@@ -23,6 +23,20 @@ needed the operator.
 
 ---
 
+## 2026-12-26 (corona, 00:13Z-00:42Z): the pool promises memory that is not there, and what TLC saw that my search did not
+
+On main 61d743b26, branch corona/relief (042a67996, 36dc36c49 and the commit of this entry). Opus 5.6. Two whole boots with the memory scenarios came back red, and neither red was in Halcyon.
+
+**`free 24` left 208 MiB (S29-539).** The probe took blocks of 1 MiB and more. My first reading was a machine broken into small pieces. A kernel that prints the free blocks of every order at a refusal showed the end of it: 0 pages free, in the buddy and in every CPU's stock, while the pool stood at 439051 of 458752 pages. **S29-543:** `capacity_init` takes its 256 MiB reserve from all RAM, of which 151 MiB (118 of them the initrd) are gone before the first program. The kernel had 182 MiB more in use, so a user's program could take the last page. The console's renderer could then not present, and ended. It is so on main; thylacine-main left it to me and asked that the count be taken right before the first Proc. The formula stands in ARCH 6.5 as ratified, so it is a question to the operator before it lands. NOT CURED HERE.
+
+**The footprint's red was a reading (S29-541).** Over 30 rounds the session stayed at 18,292 to 18,296 KiB. What the machine had free went among 1541.7, 1558.1 and 1574.5 thousand KiB: 16 MiB is the eight blocks of 2 MiB that one CPU's stock takes at once, and `phys_free_pages` does not count them. A cure for that, and for idle images that are not asked when only a block is wanting (S29-540), is written and was green (3082/3082), and waits for the merge of main 47cb9c2b8: leda's `mag_alloc_last` there does the first half of what I had written, and better. I had not looked at the other branches first.
+
+**Audit round 7, two reviewers, Opus on Opus: 0/0/1/6 and 0/0/1/8.** The first half is cured in this commit (S29-542). Its P2 was mine of the day before: a native program that panics says so on the console, and a trusted episode holds whoever writes there. Lictor and tapestryd would have stayed half alive in one until it ended, up to about 90 s, instead of ending it by their death. They withhold the line now, and the test lever that kills the compositor in an episode panics, so the scenario asks for this; it has NOT been run. The second half (S29-545) is open: a dark window does not look again when the compositor speaks to it.
+
+**TLC ran on the two new models for the first time (S29-544).** In pressure.tla the step that refuses counted `refusals` up and left it unchanged as well, so it was never possible, and nothing about refusals had been checked. My own search had the state counts right because it was a transcription, and a transcription checks the idea and not the text. Corrected, TLC finds the counts that check-pressure.sh now pins. pty_read.tla's fairness left `lifting` unsaid, which TLC refuses. poll_due.tla and the rest of check-poll.sh are as claimed.
+
+**Shown.** Kernel suite on the Pi, whole: 3081 of 3081 with this commit's kernel. Six planted faults of the poll's due time, each booted alone with the phys and poll tests, each red by the test written for it. Six of the allocator are compiled and not booted. Relief whole on a whole boot; under-pressure three legs of four.
+
 ## 2026-12-26 (corona, 23:43Z-00:12Z): the memory scenarios meet a real guest
 
 Opus 5.6. The three scenarios of SHARED-MEMORY-ACCOUNTING section 20 had been written against scripted guests. Their first real runs, on the Pi:

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -215,7 +215,8 @@ A test of two CPUs against each other must not count on their taking turns: a hy
 CPU for both stops one of them wherever it waits, also with the page in its hand (S29-531, red once).
 `account.one_page_has_one_owner` goes by rounds in which each has the page, and
 `account.siblings_share_one_limit` begins with a page for each. The first runs at most a second and says so
-when that was fewer than its 20000 rounds, since a fault that wants many is then not found.
+when that was fewer than its 20000 rounds, since a fault that wants many is then not found. The second
+says so when the two never had a turn beside each other.
 
 ## Seams
 

@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-poll, spec-poll-due, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
 locks: [lock-poll-list, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -52,7 +52,10 @@ client's lock are deferred past it (Concurrency below).
   object: name the time only while it is ahead and the object is not ready, and walk the list when it
   moves EARLIER. A later time (a renewed seat deadline, a PCI ticket put back for a retry) or none
   owes no walk: the park ends at the old time, for nothing, and the next pass names the new one.
-  `/dev/seat` and a PCI interrupt endpoint use it ([[spec-poll-due]]).
+  `/dev/seat` and a PCI interrupt endpoint use it ([[spec-poll-due]]). Tests:
+  `poll.the_first_due_time_ends_the_park` (three times, one that moves) and
+  `poll.a_due_time_beside_the_deadline` (a later one, and a call without a deadline); their times
+  count from the asking that names them, so a CPU that stands still leaves no asking out.
 
 - `sys_poll_for_proc(p, kfds, nfds, timeout_ms)` → count of pollfds
   with `revents != 0`, or -1 (bad args). `timeout_ms < 0` blocks

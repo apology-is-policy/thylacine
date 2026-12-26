@@ -583,6 +583,8 @@ static struct sib {
     u32                   had, refused;
     const char           *error;
     volatile u32          at;
+    volatile u32          turn;
+    u32                   beside;       // own turns in which the other had one too
     volatile bool         exited;
 } g_sib[SIBS];
 static struct MemoryAccount *g_sib_up;
@@ -627,6 +629,8 @@ static void sib_run(void *arg) {
     struct sib *s = arg;
     u32 rnd = 0x9e3779b9u * (u32)(1 + (s - g_sib));
     u64 aside = 0, used = 0;
+    const struct sib *other = &g_sib[s == g_sib];
+    u32 seen = 0;
     // Each has a page while the other has one, whatever the turns after that make of it.
     if (!sib_take(s, &s->hold[0], 0u, 0u)) s->error = "a page of eight for each";
     else used = 1u;
@@ -635,6 +639,10 @@ static void sib_run(void *arg) {
     sib_meet(s, 2u);
     for (u32 i = 0; i < SIB_TURNS && !s->error; i++) {
         rnd = rnd * 1664525u + 1013904223u;
+        __atomic_store_n(&s->turn, i + 1u, __ATOMIC_RELAXED);
+        u32 theirs = __atomic_load_n(&other->turn, __ATOMIC_RELAXED);
+        if (theirs != seen) s->beside++;
+        seen = theirs;
         struct sib_hold *h = &s->hold[(rnd >> 30) % SIB_HOLDS];
         u32 pages = h->pages;
         if (pages) {
@@ -674,9 +682,9 @@ void test_account_siblings_share_one_limit(void) {
         struct sib *s = &g_sib[i];
         s->maker = NULL;
         s->error = NULL;
-        s->had = s->refused = 0u;
+        s->had = s->refused = s->beside = 0u;
         s->exited = false;
-        s->at = 0u;
+        s->at = s->turn = 0u;
         for (u32 j = 0; j < SIB_HOLDS; j++) s->hold[j].pages = 0u;
     }
     OC(own_begin(&o) && (b = account_child(o.up)), "two accounts under one");
@@ -699,6 +707,10 @@ void test_account_siblings_share_one_limit(void) {
     for (u32 i = 0; i < SIBS; i++)
         if (!test_kthread_join_free(t[i], &g_sib[i].exited)) joined = false;
     if (!joined) return;                // the test has failed, and a program may still use the accounts
+    // Two CPUs of a guest can share one real one, and each then has all its turns by itself. That
+    // is no fault, and shows nothing of two at once.
+    if (!g_sib[0].beside || !g_sib[1].beside)
+        uart_puts("    account.siblings_share_one_limit: the two never had a turn beside each other\n");
     for (u32 i = 0; i < SIBS; i++) {
         OC(!g_sib[i].error, g_sib[i].error);
         OC(g_sib[i].had && g_sib[i].refused, "each had some of the room, and was refused some");

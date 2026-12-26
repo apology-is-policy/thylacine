@@ -270,9 +270,10 @@ Job  == Ask \/ Decide \/ StopSelf \/ Send \/ Mark \/ Push \/ WaitEnds
 Next == \/ (Type \/ StopKey \/ TakeBack \/ Fg \/ ShellReads \/ Job \/ Answer \/ HeldAnswer) /\ UNCHANGED lifting
         \/ FgContinues \/ Bg \/ End
 
+\* A fairness condition is asked of an action by itself, so it has to say what `lifting` does.
+Fair(A)   == WF_vars(A /\ UNCHANGED lifting)
 Spec      == Init /\ [][Next]_vars
-Spec_Live == Spec /\ WF_vars(Job) /\ WF_vars(Answer) /\ WF_vars(HeldAnswer) /\ WF_vars(FgContinues)
-                  /\ WF_vars(End)
+Spec_Live == Spec /\ Fair(Job) /\ Fair(Answer) /\ Fair(HeldAnswer) /\ WF_vars(FgContinues) /\ WF_vars(End)
 
 NoTheft   == ~theft
 FrontRuns == ~wrong

@@ -1445,9 +1445,9 @@ or two who charge, refund and are refused, a poller, another program that only a
 
 | Config | Checked | Result | Distinct |
 |---|---|---|---|
-| `pressure.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | not run yet |
-| `pressure_beside.cfg` | the same | clean | not run yet |
-| `pressure_levels.cfg` | the same | clean | not run yet |
+| `pressure.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | 3393219 |
+| `pressure_beside.cfg` | the same | clean | 2154388 |
+| `pressure_levels.cfg` | the same | clean | 3798612 |
 | `pressure_reached.cfg` | `Reached` | red on purpose | -- |
 | `pressure_one_look_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_clears_late_buggy.cfg` | `NothingMissed` | violation | -- |
@@ -1478,8 +1478,8 @@ one queue, a shell, a job with one reader.
 
 | Config | Checked | Result | Distinct |
 |---|---|---|---|
-| `pty_read.cfg` | `TypeOk`, `NoTheft`, `FrontRuns` | clean | not run since the audit of 2026-12-25 |
-| `pty_read_liveness.cfg` | safety + `BehindStops` + `JobReads` | clean | not run since the audit of 2026-12-25 |
+| `pty_read.cfg` | `TypeOk`, `NoTheft`, `FrontRuns` | clean | 8289 |
+| `pty_read_liveness.cfg` | safety + `BehindStops` + `JobReads` | clean | 8289 |
 | `pty_read_window.cfg` | `Window` | red on purpose | -- |
 | `pty_read_buggy_waits_at_server.cfg` | `NoTheft` | violation | -- |
 | `pty_read_buggy_asks_once.cfg` | `NoTheft` | violation | -- |

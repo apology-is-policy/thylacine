@@ -17,9 +17,9 @@ cfgs:
   - "poll_due_buggy_replaces.cfg -- a due time replaces the deadline (DeadlineKept counterexample)"
   - "poll_due_buggy_last.cfg -- the last time named bounds the park, not the first (NoMissedDue counterexample)"
   - "poll_due_buggy_kept.cfg -- a due time outlives its pass (ParkIsAhead counterexample)"
-gate: "any change to poll_waiter_due, poll_first_due or the park's bound, and any new object whose readiness falls due -- specs/check-poll.sh"
+gate: "any change to poll_waiter_due, struct poll_park or the park's bound, and any new object whose readiness falls due -- specs/check-poll.sh"
 created: 2026-12-25
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Abstraction
 

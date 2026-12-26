@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -2003,8 +2003,8 @@ arms nothing in the broker: tapestryd ends just before READY for as long as the 
 offers the Venus capset, so warden restarts the pair, and the restarted Lictor offers none
 (`tools/warp/warp-pair-restart.exp`). `thylacine.test-episode-death`
 arms nothing in the broker either: at the first reading of the boot's first seat
-generation as exclusive, tapestryd waits 1.5 s and ends its whole process. It says
-nothing, before or as it dies: an episode freezes the console for every process but
+generation as exclusive, tapestryd waits 1.5 s and panics. It says
+nothing, before or as it dies (`last_words::withhold`, called first thing in `rs_main`): an episode freezes the console for every process but
 the attached one, so a line would hold the dying compositor until the episode ended
 (`tools/interactive/ls-graphical-sak-client-death.exp`). The battery and its expect
 scenario (`usr/tapestry-battery/src`, `tools/interactive/ls-gfx-panes.exp`)

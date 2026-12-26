@@ -53,7 +53,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -217,7 +217,14 @@ its return value. A panic says one line and exits with status 1 (`last_words.rs`
 made of values is left out, for it can hold what the program was given, and some are
 given passphrases. The line goes to fd 2 where that is a terminal. A program started
 without standard files has something else there, a connection or a file of its own, and
-says it on the kernel's console.
+says it on the kernel's console. A program that called `last_words::withhold` says nothing:
+a trusted episode holds whoever writes to the console until it ends, and the death of the seat's
+service or of the compositor is what ends it. [[sub-lictor]] and [[sub-tapestryd]] call it first
+thing (S29-542; from December 25 to 26 a panic of theirs in an episode would have kept the
+display dead for up to about 90 s).
+
+`Command` keeps `Stdio::Null` after a spawn, so each child of one command gets it; `Piped` and
+`File` are used up by the first, and the next inherits.
 
 ## Mechanism
 

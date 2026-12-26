@@ -1460,19 +1460,21 @@ void test_poll_timeout_survives_a_busy_list(void) {
     drop_test_proc(p);
 }
 
-// Objects that are ready by the clock alone, each at its own time (specs/poll_due.tla).
-// The second moves its time once, when it is asked after the first one came.
+// Objects that are ready by the clock alone, each at its own time (specs/poll_due.tla). A time
+// counts from the asking that names it, so a CPU that stands still between two of them leaves
+// none out. The second object moves its time once, when it is asked after the first one came.
 #define DUE_MS          (1000ull * 1000ull)
 #define DUE_OBJS        3
-static u64 g_due_at[DUE_OBJS], g_due_moved_to;
+static u64 g_due_in[DUE_OBJS], g_due_at[DUE_OBJS], g_due_again;
 static u32 g_due_asked[DUE_OBJS];
 
 static short due_poll(struct Spoor *c, short events, struct poll_waiter *pw) {
     u64 i = c->qid.path, now = timer_now_ns();
-    g_due_asked[i]++;
-    if (now >= g_due_at[i] && g_due_moved_to) {
-        g_due_at[i]    = g_due_moved_to;
-        g_due_moved_to = 0;
+    if (g_due_asked[i]++ == 0u) {
+        g_due_at[i] = now + g_due_in[i];
+    } else if (now >= g_due_at[i] && g_due_again) {
+        g_due_at[i] = now + g_due_again;
+        g_due_again = 0;
     }
     if (now >= g_due_at[i]) return (short)(events & POLLIN);
     poll_waiter_due(pw, g_due_at[i]);
@@ -1485,34 +1487,63 @@ static struct Dev g_due_dev = {
     .poll = due_poll,
 };
 
+static hidx_t due_object(struct Proc *p, u32 i, u64 in_ms) {
+    struct Spoor *sp = dev_simple_attach(&g_due_dev, 0);
+    if (!sp) return -1;
+    sp->qid.path   = i;
+    g_due_in[i]    = in_ms * DUE_MS;
+    g_due_asked[i] = 0;
+    return install_spoor(p, sp, RIGHT_READ);
+}
+
 void test_poll_the_first_due_time_ends_the_park(void) {
     struct Proc *p = make_test_proc();
     TEST_ASSERT(p != NULL, "test proc");
+    // Neither the first asked nor the last, so neither the first time named nor the last is it.
+    static const u64 in_ms[DUE_OBJS] = { 3000, 10, 4000 };
     struct pollfd fds[DUE_OBJS];
     for (u32 i = 0; i < DUE_OBJS; i++) {
-        struct Spoor *sp = dev_simple_attach(&g_due_dev, 0);
-        TEST_ASSERT(sp != NULL, "due object");
-        sp->qid.path = i;
-        fds[i] = (struct pollfd){ .fd = install_spoor(p, sp, RIGHT_READ), .events = POLLIN };
+        fds[i] = (struct pollfd){ .fd = due_object(p, i, in_ms[i]), .events = POLLIN };
         TEST_ASSERT(fds[i].fd >= 0, "due fd installed");
-        g_due_asked[i] = 0;
     }
-    // Neither the first asked nor the last, so neither the first time named nor the last is it.
+    g_due_again = 50 * DUE_MS;
     u64 t0 = timer_now_ns();
-    g_due_at[0] = t0 + 3000 * DUE_MS;
-    g_due_at[1] = t0 + 10 * DUE_MS;
-    g_due_at[2] = t0 + 4000 * DUE_MS;
-    g_due_moved_to = t0 + 60 * DUE_MS;
     s64 rc = sys_poll_for_proc(p, fds, DUE_OBJS, 10000);
     u64 took = timer_now_ns() - t0;
     drop_test_proc(p);
 
     TEST_EXPECT_EQ(rc, 1L, "one object is ready");
     TEST_ASSERT(fds[1].revents == POLLIN && !fds[0].revents && !fds[2].revents, "the one that came first");
-    TEST_ASSERT(took >= 60 * DUE_MS && took < 2000 * DUE_MS, "at its later time, and not at another's");
+    TEST_ASSERT(took >= 60 * DUE_MS && took < 3000 * DUE_MS, "at its later time, and not at another's");
     // Asked at the start, at the time it moved, and at the one it moved to. A park that ended at
     // the old time again and again would ask without a rest.
     TEST_ASSERT(g_due_asked[1] >= 3 && g_due_asked[1] <= 6, "a time that is past ends one park");
+}
+
+// The due time beside the call's own: the earlier of the two ends the park, and a call without a
+// deadline has the due time alone.
+void test_poll_a_due_time_beside_the_deadline(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    struct pollfd fd = { .fd = due_object(p, 0, 3000), .events = POLLIN };
+    TEST_ASSERT(fd.fd >= 0, "due fd installed");
+    g_due_again = 0;
+    u64 t0 = timer_now_ns();
+    s64 rc = sys_poll_for_proc(p, &fd, 1, 20);
+    u64 took = timer_now_ns() - t0;
+    TEST_EXPECT_EQ(rc, 0L, "the deadline came before the object");
+    TEST_ASSERT(took >= 20 * DUE_MS && took < 3000 * DUE_MS, "and ended the call, not the later due time");
+
+    // On a thread of its own, which a kernel that sleeps for ever keeps.
+    g_cp_proc = p;         g_cp_fd = due_object(p, 0, 10);
+    g_cp_events = POLLIN;  g_cp_timeout = -1;
+    g_cp_result = -999;    g_cp_revents = 0;
+    TEST_ASSERT(g_cp_fd >= 0, "due fd installed");
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL, /*dead_now=*/false), "poller");
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
+    TEST_ASSERT(poll_reap(), "a poll without a deadline ends at the due time");
+    TEST_EXPECT_EQ(g_cp_result, 1L, "with the object ready");
+    drop_test_proc(p);
 }
 
 // A dying poller is not held by a producer's noise, and a stopped one parks

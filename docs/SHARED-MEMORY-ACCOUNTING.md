@@ -1378,7 +1378,7 @@ as every SDL program does, still takes the room of what is shown (S29-514).
   with the headroom of each class is ABI (S29-520). Until login sets limits nothing has two of them.
 - The run in a guest: `ls-halcyon-relief.exp`, where `capacity-probe under` starts a session in an
   account of its own and narrows it. Nothing else can limit a session from outside login yet. It needs an image
-  with the Instrument profile. Each time a tile has its pixels after a refusal the session says what is left,
+  with the Instrument profile. All eight legs passed on the Pi on 2026-12-26, on a whole boot. Each time a tile has its pixels after a refusal the session says what is left,
   and the scenario holds it to the table.
 
 ## 20. MM-4: what each gate has
@@ -1415,11 +1415,11 @@ The production gate, which needs guests, has less:
 | section 10 asks for | what there is |
 | --- | --- |
 | multiple users | `ls-session-account` has one session's account. joey's boot check has four logins at once, three users and one of them twice (`sessions_beside_each_other`): each on an account of its own, what a session holds and sets aside on that one alone, and a logout with all of it still held gives it back (run on the Pi, 2026-12-25). One seat shows one session, so no two of them meet at the compositor; two accounts do, in `ls-halcyon-relief`, where the probe's window opens while the session has no room |
-| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after; `ls-halcyon-under-pressure` hides and shows a program that is not the session (not run) |
-| multiple resolutions and the backend's limits | `ls-halcyon-relief` at 1280x800 and `ls-halcyon-under-pressure` at 1920x1080 read the account (neither run); the backend's limits: nothing |
-| the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16 (not run) |
-| a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (not run) |
-| idle and peak footprint over a long run | `ls-halcyon-footprint`: 30 rounds of a terminal opened, filled, given a picture, hidden, shown and ended, after five that fill the caches, then 120 s of rest. What the session has at rest, what it took at most, looked at ten times a second, and what the machine has free may not have moved past a bound between the first five rounds and the last five (not run; the bounds are chosen, not measured). Longer runs by its two settings |
+| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after; `ls-halcyon-under-pressure` hides and shows a program that is not the session (both run on the Pi, 2026-12-26) |
+| multiple resolutions and the backend's limits | `ls-halcyon-relief` at 1280x800 and `ls-halcyon-under-pressure` at 1920x1080 read the account (both run on the Pi, 2026-12-26); the backend's limits: nothing |
+| the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16. The first ran on the Pi, 2026-12-26. The second has not passed yet: the machine has less than its pool promises (S29-543), so what `free 24` leaves is not there |
+| a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (run on the Pi, 2026-12-26: 2 tiles have their pixels, 16 KiB more than before) |
+| idle and peak footprint over a long run | `ls-halcyon-footprint`: 30 rounds of a terminal opened, filled, given a picture, hidden, shown and ended, after five that fill the caches, then 120 s of rest. What the session has at rest, what it took at most, looked at ten times a second, and what the machine has free may not have moved past a bound between the first five rounds and the last five. On the Pi, 2026-12-26, whole boot: the session had 18,292 KiB in round 3 and 18,296 in round 30, 45,388 at most; the bounds are 256 KiB at rest and 2 MiB at most. The scenario did not pass: what the machine has free is read without the CPUs' stocks of 2 MiB blocks and went up and down by 16 MiB (S29-541). The 120 s of rest have not run after 30 rounds. Longer runs by its two settings |
 
 What takes the constant's place is section 11's capacity-derived ceiling: the budget of shared-in mappings
 would be the address space's page budget, as a waterhole's mapping has it already

@@ -5,6 +5,22 @@
 // TEXT only where it is fixed in the source. A message made of values can hold what the program
 // was given, and some are given passphrases. No allocation: the heap may be what failed.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
+static WITHHELD: AtomicBool = AtomicBool::new(false);
+
+/// From now on this program panics without a word. For one whose death must be seen at once: while
+/// a trusted episode is open the console takes no line and holds who writes one until it ends, and
+/// the death of the seat's service, or of the compositor, is what ends it.
+pub fn withhold() {
+    WITHHELD.store(true, Ordering::Relaxed);
+}
+
+#[cfg_attr(feature = "host-test", allow(dead_code))]
+pub(crate) fn withheld() -> bool {
+    WITHHELD.load(Ordering::Relaxed)
+}
+
 pub(crate) const ROOM: usize = 256;
 
 pub(crate) struct Line {
