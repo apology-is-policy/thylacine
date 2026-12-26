@@ -26,7 +26,7 @@ jobs:
       - name: the whole engine's source and the port
         run: |
           "$RUNNER_TEMP/step" forage tools/forage.sh webkit
-          cd "$WEBKITFORK" && "$RUNNER_TEMP/step" whole git sparse-checkout disable && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && git diff --cached --stat | tail -n 1; du -sm Source
+          cd "$WEBKITFORK" && "$RUNNER_TEMP/step" whole git sparse-checkout add Source Tools/Scripts && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && git diff --cached --stat | tail -n 1; du -sm Source
       - name: compiled objects from the last run
         uses: actions/cache/restore@v4
         with:

@@ -422,6 +422,936 @@ index 0000000..3697675
 +}
 +
 +} // namespace WebCore
+diff --git b/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
+new file mode 100644
+index 0000000..09c36ed
+--- /dev/null
++++ b/Source/WebKit/PlatformThylacine.cmake
+@@ -0,0 +1,104 @@
++include(Headers.cmake)
++include(Platform/Curl.cmake)
++include(Platform/Skia.cmake)
++
++WEBKIT_ADD_TARGET_CXX_FLAGS(WebKit -Wno-unused-lambda-capture)
++
++list(APPEND WebProcess_SOURCES
++    WebProcess/EntryPoint/unix/WebProcessMain.cpp
++)
++
++list(APPEND NetworkProcess_SOURCES
++    NetworkProcess/EntryPoint/unix/NetworkProcessMain.cpp
++)
++
++# The files under playstation/ are the port that paints into memory the client gives (WKPagePaint) and has no display of its own.
++list(APPEND WebKit_SOURCES
++    NetworkProcess/NetworkDataTaskDataURL.cpp
++
++    NetworkProcess/Classifier/WebResourceLoadStatisticsStore.cpp
++
++    Platform/IPC/thylacine/ConnectionThylacine.cpp
++    Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
++
++    Platform/IPC/unix/ArgumentCodersUnix.cpp
++    Platform/IPC/unix/IPCUtilitiesUnix.cpp
++
++    Platform/classifier/ResourceLoadStatisticsClassifier.cpp
++
++    Platform/unix/LoggingUnix.cpp
++    Platform/unix/ModuleUnix.cpp
++
++    Shared/API/c/playstation/WKEventPlayStation.cpp
++
++    Shared/unix/AuxiliaryProcessMain.cpp
++
++    UIProcess/DefaultUndoController.cpp
++    UIProcess/LegacySessionStateCodingNone.cpp
++    UIProcess/WebGrammarDetail.cpp
++    UIProcess/WebMemoryPressureHandler.cpp
++    UIProcess/WebViewportAttributes.cpp
++
++    UIProcess/API/C/WKUserScriptRef.cpp
++    UIProcess/API/C/WKViewportAttributes.cpp
++
++    UIProcess/API/C/playstation/WKContextConfigurationPlayStation.cpp
++    UIProcess/API/C/playstation/WKRunLoop.cpp
++    UIProcess/API/C/playstation/WKView.cpp
++
++    UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
++
++    UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
++
++    UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
++
++    UIProcess/WebsiteData/playstation/WebsiteDataStorePlayStation.cpp
++
++    UIProcess/playstation/PageClientImpl.cpp
++    UIProcess/playstation/PlayStationWebView.cpp
++    UIProcess/playstation/WebPageProxyPlayStation.cpp
++    UIProcess/playstation/WebPreferencesPlayStation.cpp
++    UIProcess/playstation/WebProcessPoolPlayStation.cpp
++
++    UIProcess/skia/BackingStoreSkia.cpp
++
++    UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
++
++    WebProcess/InjectedBundle/playstation/InjectedBundlePlayStation.cpp
++
++    WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurfacePlayStation.cpp
++    WebProcess/WebPage/CoordinatedGraphics/CompositingRunLoop.cpp
++    WebProcess/WebPage/CoordinatedGraphics/CoordinatedSceneState.cpp
++    WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
++    WebProcess/WebPage/CoordinatedGraphics/LayerTreeHostPlayStation.cpp
++    WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositorPlayStation.cpp
++    WebProcess/WebPage/CoordinatedGraphics/ThreadedDisplayRefreshMonitorPlayStation.cpp
++
++    WebProcess/WebPage/playstation/WebPagePlayStation.cpp
++
++    WebProcess/playstation/WebProcessMainPlayStation.cpp
++    WebProcess/playstation/WebProcessPlayStation.cpp
++)
++
++list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
++    "${WEBKIT_DIR}/Platform/IPC/thylacine"
++    "${WEBKIT_DIR}/Platform/IPC/unix"
++    "${WEBKIT_DIR}/Platform/classifier"
++    "${WEBKIT_DIR}/Platform/generic"
++    "${WEBKIT_DIR}/UIProcess/API/C/playstation"
++    "${WEBKIT_DIR}/UIProcess/API/playstation"
++    "${WEBKIT_DIR}/UIProcess/CoordinatedGraphics"
++    "${WEBKIT_DIR}/UIProcess/playstation"
++    "${WEBKIT_DIR}/WebProcess/WebPage/CoordinatedGraphics"
++)
++
++list(APPEND WebKit_PUBLIC_FRAMEWORK_HEADERS
++    Shared/API/c/playstation/WKBasePlayStation.h
++    Shared/API/c/playstation/WKEventPlayStation.h
++
++    UIProcess/API/C/playstation/WKContextConfigurationPlayStation.h
++    UIProcess/API/C/playstation/WKPagePrivatePlayStation.h
++    UIProcess/API/C/playstation/WKRunLoop.h
++    UIProcess/API/C/playstation/WKView.h
++    UIProcess/API/C/playstation/WKViewClient.h
++)
+diff --git a/Source/WebKit/Shared/API/c/WKBase.h b/Source/WebKit/Shared/API/c/WKBase.h
+index f920a7c..8cca438 100644
+--- a/Source/WebKit/Shared/API/c/WKBase.h
++++ b/Source/WebKit/Shared/API/c/WKBase.h
+@@ -38,7 +38,7 @@
+ #include <WebKit/WKBaseMac.h>
+ #elif defined(_WIN32)
+ #include <WebKit/WKBaseWin.h>
+-#elif defined(__SCE__)
++#elif defined(__SCE__) || defined(__thylacine__)
+ #include <WebKit/WKBasePlayStation.h>
+ #endif
+ 
+diff --git a/Source/WebKit/Shared/NativeWebKeyboardEvent.h b/Source/WebKit/Shared/NativeWebKeyboardEvent.h
+index 63cfe7f..fd4a5c1 100644
+--- a/Source/WebKit/Shared/NativeWebKeyboardEvent.h
++++ b/Source/WebKit/Shared/NativeWebKeyboardEvent.h
+@@ -87,6 +87,11 @@ public:
+     NativeWebKeyboardEvent(WPEEvent*, const String&, bool isAutoRepeat);
+     NativeWebKeyboardEvent(const String&, std::optional<Vector<WebCore::CompositionUnderline>>&&, std::optional<EditingRange>&&);
+ #endif
++#elif PLATFORM(THYLACINE)
++    explicit NativeWebKeyboardEvent(WebKeyboardEvent&& event)
++        : WebKeyboardEvent(WTF::move(event))
++    {
++    }
+ #elif PLATFORM(PLAYSTATION)
+     enum class HandledByInputMethod : bool { No, Yes };
+     NativeWebKeyboardEvent(struct wpe_input_keyboard_event*, const String&, bool isAutoRepeat, HandledByInputMethod, std::optional<Vector<WebCore::CompositionUnderline>>&&, std::optional<EditingRange>&&);
+diff --git a/Source/WebKit/Shared/NativeWebMouseEvent.h b/Source/WebKit/Shared/NativeWebMouseEvent.h
+index c1f47b7..3e33e5d 100644
+--- a/Source/WebKit/Shared/NativeWebMouseEvent.h
++++ b/Source/WebKit/Shared/NativeWebMouseEvent.h
+@@ -85,6 +85,11 @@ public:
+ #if ENABLE(WPE_PLATFORM)
+     explicit NativeWebMouseEvent(WPEEvent*);
+ #endif
++#elif PLATFORM(THYLACINE)
++    explicit NativeWebMouseEvent(WebMouseEvent&& event)
++        : WebMouseEvent(WTF::move(event))
++    {
++    }
+ #elif PLATFORM(PLAYSTATION)
+     NativeWebMouseEvent(struct wpe_input_pointer_event*, float deviceScaleFactor, WebMouseEventSyntheticClickType = WebMouseEventSyntheticClickType::NoTap);
+ #elif PLATFORM(WIN)
+diff --git a/Source/WebKit/Shared/NativeWebWheelEvent.h b/Source/WebKit/Shared/NativeWebWheelEvent.h
+index b5361fe..efb2705 100644
+--- a/Source/WebKit/Shared/NativeWebWheelEvent.h
++++ b/Source/WebKit/Shared/NativeWebWheelEvent.h
+@@ -73,6 +73,11 @@ public:
+     explicit NativeWebWheelEvent(WPEEvent*);
+     NativeWebWheelEvent(WPEEvent*, WebWheelEvent::Phase);
+ #endif
++#elif PLATFORM(THYLACINE)
++    explicit NativeWebWheelEvent(WebWheelEvent&& event)
++        : WebWheelEvent(WTF::move(event))
++    {
++    }
+ #elif PLATFORM(PLAYSTATION)
+     NativeWebWheelEvent(struct wpe_input_axis_event*, float deviceScaleFactor, WebWheelEvent::Phase, WebWheelEvent::Phase momentumPhase);
+ #elif PLATFORM(WIN)
+diff --git a/Source/WebKit/Shared/WebKeyboardEvent.cpp b/Source/WebKit/Shared/WebKeyboardEvent.cpp
+index fcadde7..a3c6646 100644
+--- a/Source/WebKit/Shared/WebKeyboardEvent.cpp
++++ b/Source/WebKit/Shared/WebKeyboardEvent.cpp
+@@ -94,7 +94,7 @@ WebKeyboardEvent::WebKeyboardEvent(WebEvent&& event, const String& text, const S
+     ASSERT(isKeyboardEventType(type()));
+ }
+ 
+-#elif USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#elif USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+ 
+ WebKeyboardEvent::WebKeyboardEvent(WebEvent&& event, const String& text, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, bool handledByInputMethod, std::optional<Vector<WebCore::CompositionUnderline>>&& preeditUnderlines, std::optional<EditingRange>&& preeditSelectionRange, bool isAutoRepeat, bool isKeypad)
+     : WebEvent(WTF::move(event))
+diff --git a/Source/WebKit/Shared/WebKeyboardEvent.h b/Source/WebKit/Shared/WebKeyboardEvent.h
+index 8915f44..606d304 100644
+--- a/Source/WebKit/Shared/WebKeyboardEvent.h
++++ b/Source/WebKit/Shared/WebKeyboardEvent.h
+@@ -46,7 +46,7 @@ public:
+     WebKeyboardEvent(WebEvent&&, const String& text, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, bool handledByInputMethod, std::optional<Vector<WebCore::CompositionUnderline>>&&, std::optional<EditingRange>&&, Vector<String>&& commands, bool isAutoRepeat, bool isKeypad);
+ #elif PLATFORM(IOS_FAMILY)
+     WebKeyboardEvent(WebEvent&&, const String& text, const String& unmodifiedText, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, int macCharCode, bool handledByInputMethod, bool isAutoRepeat, bool isKeypad, bool isSystemKey);
+-#elif USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#elif USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+     WebKeyboardEvent(WebEvent&&, const String& text, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, bool handledByInputMethod, std::optional<Vector<WebCore::CompositionUnderline>>&&, std::optional<EditingRange>&&, bool isAutoRepeat, bool isKeypad);
+ #else
+     WebKeyboardEvent(WebEvent&&, const String& text, const String& unmodifiedText, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, int macCharCode, bool isAutoRepeat, bool isKeypad, bool isSystemKey);
+@@ -63,10 +63,10 @@ public:
+ #endif
+     int32_t nativeVirtualKeyCode() const { return m_nativeVirtualKeyCode; }
+     int32_t macCharCode() const { return m_macCharCode; }
+-#if USE(APPKIT) || PLATFORM(IOS_FAMILY) || PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if USE(APPKIT) || PLATFORM(IOS_FAMILY) || PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+     bool handledByInputMethod() const { return m_handledByInputMethod; }
+ #endif
+-#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+     const std::optional<Vector<WebCore::CompositionUnderline>>& preeditUnderlines() const LIFETIME_BOUND { return m_preeditUnderlines; }
+     const std::optional<EditingRange>& preeditSelectionRange() const LIFETIME_BOUND { return m_preeditSelectionRange; }
+ #endif
+@@ -105,10 +105,10 @@ private:
+     int32_t m_windowsVirtualKeyCode { 0 };
+     int32_t m_nativeVirtualKeyCode { 0 };
+     int32_t m_macCharCode { 0 };
+-#if USE(APPKIT) || PLATFORM(IOS_FAMILY) || PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if USE(APPKIT) || PLATFORM(IOS_FAMILY) || PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+     bool m_handledByInputMethod { false };
+ #endif
+-#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+     std::optional<Vector<WebCore::CompositionUnderline>> m_preeditUnderlines;
+     std::optional<EditingRange> m_preeditSelectionRange;
+ #endif
+diff --git a/Source/WebKit/UIProcess/API/APIProcessPoolConfiguration.cpp b/Source/WebKit/UIProcess/API/APIProcessPoolConfiguration.cpp
+index 182dacc..72faed0 100644
+--- a/Source/WebKit/UIProcess/API/APIProcessPoolConfiguration.cpp
++++ b/Source/WebKit/UIProcess/API/APIProcessPoolConfiguration.cpp
+@@ -70,7 +70,7 @@ Ref<ProcessPoolConfiguration> ProcessPoolConfiguration::copy()
+     copy->m_usesWebProcessCache = this->m_usesWebProcessCache;
+     copy->m_usesBackForwardCache = this->m_usesBackForwardCache;
+     copy->m_usesSingleWebProcess = m_usesSingleWebProcess;
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     copy->m_webProcessPath = this->m_webProcessPath;
+     copy->m_networkProcessPath = this->m_networkProcessPath;
+     copy->m_userId = this->m_userId;
+diff --git a/Source/WebKit/UIProcess/API/APIProcessPoolConfiguration.h b/Source/WebKit/UIProcess/API/APIProcessPoolConfiguration.h
+index 2b0e556..f4e4796 100644
+--- a/Source/WebKit/UIProcess/API/APIProcessPoolConfiguration.h
++++ b/Source/WebKit/UIProcess/API/APIProcessPoolConfiguration.h
+@@ -132,7 +132,7 @@ public:
+     bool processSwapsOnNavigationWithinSameNonHTTPFamilyProtocol() const { return m_processSwapsOnNavigationWithinSameNonHTTPFamilyProtocol; }
+     void setProcessSwapsOnNavigationWithinSameNonHTTPFamilyProtocol(bool swaps) { m_processSwapsOnNavigationWithinSameNonHTTPFamilyProtocol = swaps; }
+ 
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     const WTF::String& webProcessPath() const LIFETIME_BOUND { return m_webProcessPath; }
+     void setWebProcessPath(const WTF::String& webProcessPath) { m_webProcessPath = webProcessPath; }
+ 
+@@ -192,7 +192,7 @@ private:
+     bool m_shouldConfigureJSCForTesting { false };
+     bool m_isJITEnabled { true };
+     bool m_usesSingleWebProcess { false };
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     WTF::String m_webProcessPath;
+     WTF::String m_networkProcessPath;
+     int32_t m_userId { -1 };
+diff --git a/Source/WebKit/UIProcess/API/C/WKAPICast.h b/Source/WebKit/UIProcess/API/C/WKAPICast.h
+index f49fc98..73d12d3 100644
+--- a/Source/WebKit/UIProcess/API/C/WKAPICast.h
++++ b/Source/WebKit/UIProcess/API/C/WKAPICast.h
+@@ -444,7 +444,7 @@ inline WKStorageBlockingPolicy toAPI(WebCore::StorageBlockingPolicy policy)
+ #include "WKAPICastWin.h"
+ #endif
+ 
+-#if defined(__SCE__)
++#if defined(__SCE__) || defined(__thylacine__)
+ #include "WKAPICastPlayStation.h"
+ #endif
+ 
+diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
+new file mode 100644
+index 0000000..3f8ae35
+--- /dev/null
++++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
+@@ -0,0 +1,162 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WKPagePrivatePlayStation.h"
++
++#include "DrawingAreaProxyCoordinatedGraphics.h"
++#include "NativeWebKeyboardEvent.h"
++#include "NativeWebMouseEvent.h"
++#include "NativeWebWheelEvent.h"
++#include "WKAPICast.h"
++#include "WebPageProxy.h"
++#include <WebCore/Region.h>
++#include <skia/core/SkCanvas.h>
++#include <skia/core/SkColorSpace.h>
++#include <skia/core/SkSurface.h>
++
++using namespace WebKit;
++
++static OptionSet<WebEventModifier> toModifiers(uint32_t modifiers)
++{
++    OptionSet<WebEventModifier> result;
++    if (modifiers & kWKEventModifiersShiftKey)
++        result.add(WebEventModifier::ShiftKey);
++    if (modifiers & kWKEventModifiersControlKey)
++        result.add(WebEventModifier::ControlKey);
++    if (modifiers & kWKEventModifiersAltKey)
++        result.add(WebEventModifier::AltKey);
++    if (modifiers & kWKEventModifiersMetaKey)
++        result.add(WebEventModifier::MetaKey);
++    if (modifiers & kWKEventModifiersCapsLockKey)
++        result.add(WebEventModifier::CapsLockKey);
++    return result;
++}
++
++void WKPageHandleKeyboardEvent(WKPageRef page, WKKeyboardEvent event)
++{
++    WebEventType type;
++    switch (event.type) {
++    case kWKEventKeyDown:
++        type = WebEventType::KeyDown;
++        break;
++    case kWKEventKeyUp:
++        type = WebEventType::KeyUp;
++        break;
++    default:
++        return;
++    }
++
++    auto text = event.length > 0 ? String::fromUTF8(unsafeMakeSpan(event.text, event.length)) : emptyString();
++    auto identifier = event.keyIdentifier ? String::fromUTF8(event.keyIdentifier) : emptyString();
++    auto key = text.isEmpty() ? identifier : text;
++    toImpl(page)->handleKeyboardEvent(NativeWebKeyboardEvent { WebKeyboardEvent { WebEvent { type, toModifiers(event.modifiers), MonotonicTime::now() },
++        text, key, emptyString(), identifier, event.virtualKeyCode, event.virtualKeyCode, false, std::nullopt, std::nullopt, false, false } });
++}
++
++void WKPageHandleMouseEvent(WKPageRef page, WKMouseEvent event)
++{
++    WebEventType type;
++    switch (event.type) {
++    case kWKEventMouseDown:
++        type = WebEventType::MouseDown;
++        break;
++    case kWKEventMouseUp:
++        type = WebEventType::MouseUp;
++        break;
++    case kWKEventMouseMove:
++        type = WebEventType::MouseMove;
++        break;
++    default:
++        return;
++    }
++
++    auto button = WebMouseEventButton::None;
++    unsigned short buttons = 0;
++    switch (event.button) {
++    case kWKEventMouseButtonLeftButton:
++        button = WebMouseEventButton::Left;
++        buttons = 1;
++        break;
++    case kWKEventMouseButtonRightButton:
++        button = WebMouseEventButton::Right;
++        buttons = 2;
++        break;
++    case kWKEventMouseButtonMiddleButton:
++        button = WebMouseEventButton::Middle;
++        buttons = 4;
++        break;
++    default:
++        break;
++    }
++    // The buttons that are down after the event.
++    if (type == WebEventType::MouseUp)
++        buttons = 0;
++
++    WebCore::DoublePoint position { event.position.x, event.position.y };
++    toImpl(page)->handleMouseEvent(NativeWebMouseEvent { WebMouseEvent { WebEvent { type, toModifiers(event.modifiers), MonotonicTime::now() },
++        button, buttons, position, position, 0, 0, 0, event.clickCount, 0, WebEventInputSource::UserDriven } });
++}
++
++void WKPageHandleWheelEvent(WKPageRef page, WKWheelEvent event)
++{
++    WebCore::IntPoint position { static_cast<int>(event.position.x), static_cast<int>(event.position.y) };
++    WebCore::FloatSize delta { static_cast<float>(event.delta.width), static_cast<float>(event.delta.height) };
++    WebCore::FloatSize ticks { static_cast<float>(event.wheelTicks.width), static_cast<float>(event.wheelTicks.height) };
++    toImpl(page)->handleNativeWheelEvent(NativeWebWheelEvent { WebWheelEvent { WebEvent { WebEventType::Wheel, toModifiers(event.modifiers), MonotonicTime::now() },
++        position, position, delta, ticks, WebWheelEvent::Granularity::ScrollByPixelWheelEvent } });
++}
++
++void WKPagePaint(WKPageRef pageRef, unsigned char* pixels, WKSize wkSurfaceSize, WKRect wkPaintRect)
++{
++    auto surfaceSize = toIntSize(wkSurfaceSize);
++    if (!pixels || surfaceSize.isEmpty())
++        return;
++
++    auto info = SkImageInfo::MakeN32Premul(surfaceSize.width(), surfaceSize.height(), SkColorSpace::MakeSRGB());
++    auto surface = SkSurfaces::WrapPixels(info, pixels, info.minRowBytes(), nullptr);
++    if (!surface)
++        return;
++    auto* canvas = surface->getCanvas();
++
++    RefPtr page = toImpl(pageRef);
++    page->endPrinting();
++
++    auto paintRect = toIntRect(wkPaintRect);
++    WebCore::Region unpainted { paintRect };
++    if (auto* drawingArea = page->drawingArea()) {
++        unpainted = { };
++        downcast<DrawingAreaProxyCoordinatedGraphics>(*drawingArea).paint(canvas, paintRect, unpainted);
++    }
++
++    // What the page has not painted yet shows its background: white, or what the client asked for.
++    auto background = page->backgroundColor().value_or(WebCore::Color::white);
++    for (auto& rect : unpainted.rects()) {
++        canvas->save();
++        canvas->clipIRect(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()));
++        canvas->clear(SkColor(background));
++        canvas->restore();
++    }
++}
+diff --git a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
+index ae33a6b..ec5720a 100644
+--- a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
++++ b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
+@@ -99,7 +99,7 @@ struct ProcessLaunchOptions {
+ #endif
+ #endif
+ 
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     String processPath { };
+     int32_t userId { -1 };
+ #endif
+diff --git b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
+new file mode 100644
+index 0000000..4f50e3e
+--- /dev/null
++++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
+@@ -0,0 +1,116 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "ProcessLauncher.h"
++
++#include "IPCUtilities.h"
++#include <errno.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdlib.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <wtf/RunLoop.h>
++#include <wtf/SafeStrerror.h>
++#include <wtf/Threading.h>
++#include <wtf/text/CString.h>
++#include <wtf/text/WTFString.h>
++
++extern char** environ;
++
++namespace WebKit {
++
++// The child finds its end of the channel under this number.
++static constexpr int childConnectionDescriptor = 3;
++
++static CString executablePath(const ProcessLauncher::LaunchOptions& options)
++{
++    if (!options.processPath.isEmpty())
++        return options.processPath.utf8();
++
++    switch (options.processType) {
++    case ProcessLauncher::ProcessType::Web:
++        return "/webkit/WebKitWebProcess"_s;
++    case ProcessLauncher::ProcessType::Network:
++        return "/webkit/WebKitNetworkProcess"_s;
++    }
++    RELEASE_ASSERT_NOT_REACHED();
++}
++
++void ProcessLauncher::launchProcess()
++{
++    auto socketPair = IPC::createPlatformConnection(SOCK_SEQPACKET);
++    auto path = executablePath(m_launchOptions);
++    auto processIdentifier = String::number(m_launchOptions.processIdentifier.toUInt64()).utf8();
++    auto connectionIdentifier = String::number(childConnectionDescriptor).utf8();
++    char* arguments[] = { const_cast<char*>(path.data()), const_cast<char*>(processIdentifier.data()), const_cast<char*>(connectionIdentifier.data()), nullptr };
++
++    posix_spawn_file_actions_t actions;
++    RELEASE_ASSERT(!posix_spawn_file_actions_init(&actions));
++    RELEASE_ASSERT(!posix_spawn_file_actions_adddup2(&actions, socketPair.client.value(), childConnectionDescriptor));
++    pid_t child = 0;
++    int error = posix_spawn(&child, path.data(), &actions, nullptr, arguments, environ);
++    posix_spawn_file_actions_destroy(&actions);
++
++    // Without a child nobody holds the other end: the connection that the client makes of ours closes at once.
++    if (error) {
++        WTFLogAlways("%s could not be started: %s", path.data(), safeStrerror(error).data());
++        child = 0;
++    }
++
++    RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, child, server = WTF::move(socketPair.server)] mutable {
++        protectedThis->didFinishLaunchingProcess(child, IPC::Connection::Identifier { WTF::move(server) });
++    });
++}
++
++// A child stays ours to name until it is waited for, also when it has ended by itself: its number is not given out again before.
++static void endChild(pid_t child)
++{
++    kill(child, SIGKILL);
++    Thread::create("WebKit: child's end"_s, [child] {
++        while (waitpid(child, nullptr, 0) == -1 && errno == EINTR) { }
++    })->detach();
++}
++
++void ProcessLauncher::terminateProcess()
++{
++    if (m_isLaunching) {
++        invalidate();
++        return;
++    }
++
++    if (auto child = std::exchange(m_processID, 0))
++        endChild(child);
++}
++
++void ProcessLauncher::platformInvalidate()
++{
++    if (auto child = std::exchange(m_processID, 0))
++        endChild(child);
++}
++
++} // namespace WebKit
+diff --git a/Source/WebKit/UIProcess/WebPasteboardProxy.h b/Source/WebKit/UIProcess/WebPasteboardProxy.h
+index a237676..859fb54 100644
+--- a/Source/WebKit/UIProcess/WebPasteboardProxy.h
++++ b/Source/WebKit/UIProcess/WebPasteboardProxy.h
+@@ -147,7 +147,7 @@ private:
+     void writeToClipboard(const String& pasteboardName, WebCore::SelectionData&&);
+     void clearClipboard(const String& pasteboardName);
+     void getPasteboardChangeCount(IPC::Connection&, const String& pasteboardName, CompletionHandler<void(int64_t)>&&);
+-#elif USE(LIBWPE)
++#elif USE(LIBWPE) || PLATFORM(THYLACINE)
+     void getPasteboardTypes(CompletionHandler<void(Vector<String>&&)>&&);
+     void writeWebContentToPasteboard(const WebCore::PasteboardWebContent&);
+     void writeStringToPasteboard(const String& pasteboardType, const String&);
+diff --git a/Source/WebKit/UIProcess/WebPasteboardProxy.messages.in b/Source/WebKit/UIProcess/WebPasteboardProxy.messages.in
+index e67c693..caa6114 100644
+--- a/Source/WebKit/UIProcess/WebPasteboardProxy.messages.in
++++ b/Source/WebKit/UIProcess/WebPasteboardProxy.messages.in
+@@ -81,7 +81,7 @@ messages -> WebPasteboardProxy {
+     GetPasteboardChangeCount(String pasteboardName) -> (int64_t changeCount) Synchronous
+ #endif
+ 
+-#if USE(LIBWPE) && !PLATFORM(WPE)
++#if (USE(LIBWPE) && !PLATFORM(WPE)) || PLATFORM(THYLACINE)
+     GetPasteboardTypes() -> (Vector<String> types) Synchronous
+     WriteWebContentToPasteboard(struct WebCore::PasteboardWebContent content)
+     WriteStringToPasteboard(String pasteboardType, String text)
+diff --git a/Source/WebKit/UIProcess/WebPreferences.cpp b/Source/WebKit/UIProcess/WebPreferences.cpp
+index c0d067c..c5dc3c6 100644
+--- a/Source/WebKit/UIProcess/WebPreferences.cpp
++++ b/Source/WebKit/UIProcess/WebPreferences.cpp
+@@ -259,7 +259,7 @@ void WebPreferences::registerDefaultUInt32ValueForKey(const String& key, uint32_
+         m_store.setUInt32ValueForKey(key, userValue);
+ }
+ 
+-#if !PLATFORM(COCOA) && !PLATFORM(GTK) && !PLATFORM(WPE) && !PLATFORM(PLAYSTATION)
++#if !PLATFORM(COCOA) && !PLATFORM(GTK) && !PLATFORM(WPE) && !PLATFORM(PLAYSTATION) && !PLATFORM(THYLACINE)
+ void WebPreferences::platformInitializeStore()
+ {
+     notImplemented();
+diff --git a/Source/WebKit/UIProcess/WebProcessPool.h b/Source/WebKit/UIProcess/WebProcessPool.h
+index cad2f07..43d252c 100644
+--- a/Source/WebKit/UIProcess/WebProcessPool.h
++++ b/Source/WebKit/UIProcess/WebProcessPool.h
+@@ -540,7 +540,7 @@ public:
+     void notifyPreferencesChanged(const String& domain, const String& key, const std::optional<String>& encodedValue);
+ #endif
+ 
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     const String& webProcessPath() const LIFETIME_BOUND { return m_resolvedPaths.webProcessPath; }
+     const String& networkProcessPath() const LIFETIME_BOUND { return m_resolvedPaths.networkProcessPath; }
+     int32_t userId() const { return m_userId; }
+@@ -915,7 +915,7 @@ private:
+         String injectedBundlePath;
+         String uiProcessBundleResourcePath;
+ 
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+         String webProcessPath;
+         String networkProcessPath;
+ #endif
+@@ -971,7 +971,7 @@ private:
+     WebProcessWithMediaStreamingCounter m_webProcessWithMediaStreamingCounter;
+     bool m_mediaStreamingActivity { false };
+ 
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     int32_t m_userId { -1 };
+ #endif
+ 
+diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
+index 15b71da..5599ac9 100644
+--- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
++++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
+@@ -609,7 +609,7 @@ void WebProcessProxy::getLaunchOptions(ProcessLauncher::LaunchOptions& launchOpt
+     if (isPrewarmed())
+         launchOptions.extraInitializationData.add<HashTranslatorASCIILiteral>("is-prewarmed"_s, "1"_s);
+ 
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     launchOptions.processPath = m_processPool->webProcessPath();
+     launchOptions.userId = m_processPool->userId();
+ #endif
+diff --git a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
+index 738e401..b7d5524 100644
+--- a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
++++ b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
+@@ -2366,7 +2366,7 @@ String WebsiteDataStore::defaultCacheStorageDirectory(const String& baseCacheDir
+ 
+ String WebsiteDataStore::defaultGeneralStorageDirectory(const String& baseDataDirectory)
+ {
+-#if PLATFORM(PLAYSTATION) || USE(GLIB)
++#if PLATFORM(PLAYSTATION) || USE(GLIB) || PLATFORM(THYLACINE)
+     return websiteDataDirectoryFileSystemRepresentation("storage"_s, baseDataDirectory);
+ #else
+     return websiteDataDirectoryFileSystemRepresentation("Storage"_s, baseDataDirectory);
+@@ -2375,7 +2375,7 @@ String WebsiteDataStore::defaultGeneralStorageDirectory(const String& baseDataDi
+ 
+ String WebsiteDataStore::defaultNetworkCacheDirectory(const String& baseCacheDirectory)
+ {
+-#if PLATFORM(PLAYSTATION) || USE(GLIB)
++#if PLATFORM(PLAYSTATION) || USE(GLIB) || PLATFORM(THYLACINE)
+     return cacheDirectoryFileSystemRepresentation("WebKitCache"_s, baseCacheDirectory);
+ #else
+     return cacheDirectoryFileSystemRepresentation("NetworkCache"_s, baseCacheDirectory);
+@@ -2389,7 +2389,7 @@ String WebsiteDataStore::defaultMediaCacheDirectory(const String& baseCacheDirec
+ 
+ String WebsiteDataStore::defaultIndexedDBDatabaseDirectory(const String& baseDataDirectory)
+ {
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     return websiteDataDirectoryFileSystemRepresentation("indexeddb"_s, baseDataDirectory);
+ #elif USE(GLIB)
+     return websiteDataDirectoryFileSystemRepresentation(String::fromUTF8("databases" G_DIR_SEPARATOR_S "indexeddb"), baseDataDirectory);
+@@ -2400,7 +2400,7 @@ String WebsiteDataStore::defaultIndexedDBDatabaseDirectory(const String& baseDat
+ 
+ String WebsiteDataStore::defaultServiceWorkerRegistrationDirectory(const String& baseDataDirectory)
+ {
+-#if PLATFORM(PLAYSTATION) || USE(GLIB)
++#if PLATFORM(PLAYSTATION) || USE(GLIB) || PLATFORM(THYLACINE)
+     return websiteDataDirectoryFileSystemRepresentation("serviceworkers"_s, baseDataDirectory);
+ #else
+     return websiteDataDirectoryFileSystemRepresentation("ServiceWorkers"_s, baseDataDirectory);
+@@ -2409,7 +2409,7 @@ String WebsiteDataStore::defaultServiceWorkerRegistrationDirectory(const String&
+ 
+ String WebsiteDataStore::defaultWebSQLDatabaseDirectory(const String& baseDataDirectory)
+ {
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     return websiteDataDirectoryFileSystemRepresentation("websql"_s, baseDataDirectory);
+ #elif USE(GLIB)
+     return websiteDataDirectoryFileSystemRepresentation("databases"_s, baseDataDirectory);
+@@ -2432,7 +2432,7 @@ String WebsiteDataStore::defaultHSTSStorageDirectory(const String& baseCacheDire
+ 
+ String WebsiteDataStore::defaultLocalStorageDirectory(const String& baseDataDirectory)
+ {
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     return websiteDataDirectoryFileSystemRepresentation("local"_s, baseDataDirectory);
+ #elif USE(GLIB)
+     return websiteDataDirectoryFileSystemRepresentation("localstorage"_s, baseDataDirectory);
+@@ -2443,7 +2443,7 @@ String WebsiteDataStore::defaultLocalStorageDirectory(const String& baseDataDire
+ 
+ String WebsiteDataStore::defaultMediaKeysStorageDirectory(const String& baseDataDirectory)
+ {
+-#if PLATFORM(PLAYSTATION) || USE(GLIB)
++#if PLATFORM(PLAYSTATION) || USE(GLIB) || PLATFORM(THYLACINE)
+     return websiteDataDirectoryFileSystemRepresentation("mediakeys"_s, baseDataDirectory);
+ #elif OS(WINDOWS)
+     return websiteDataDirectoryFileSystemRepresentation("MediaKeyStorage"_s, baseDataDirectory);
+@@ -2479,7 +2479,7 @@ String WebsiteDataStore::defaultMediaKeysHashSaltsStorageDirectory(const String&
+ 
+ String WebsiteDataStore::defaultResourceLoadStatisticsDirectory(const String& baseDataDirectory)
+ {
+-#if PLATFORM(PLAYSTATION) || USE(GLIB)
++#if PLATFORM(PLAYSTATION) || USE(GLIB) || PLATFORM(THYLACINE)
+     return websiteDataDirectoryFileSystemRepresentation("itp"_s, baseDataDirectory);
+ #else
+     return websiteDataDirectoryFileSystemRepresentation("ResourceLoadStatistics"_s, baseDataDirectory);
+@@ -2499,7 +2499,7 @@ String WebsiteDataStore::defaultJavaScriptConfigurationDirectory(const String&)
+ #if ENABLE(CONTENT_EXTENSIONS)
+ String WebsiteDataStore::defaultResourceMonitorThrottlerDirectory(const String& baseDataDirectory)
+ {
+-#if PLATFORM(PLAYSTATION) || USE(GLIB)
++#if PLATFORM(PLAYSTATION) || USE(GLIB) || PLATFORM(THYLACINE)
+     return websiteDataDirectoryFileSystemRepresentation("resourcemonitorthrottler"_s, baseDataDirectory);
+ #else
+     return websiteDataDirectoryFileSystemRepresentation("ResourceMonitorThrottler"_s, baseDataDirectory);
+diff --git b/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
+new file mode 100644
+index 0000000..1ab74a1
+--- /dev/null
++++ b/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
+@@ -0,0 +1,73 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WebPasteboardProxy.h"
++
++#include <WebCore/Pasteboard.h>
++#include <wtf/CompletionHandler.h>
++#include <wtf/HashMap.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/text/StringHash.h>
++#include <wtf/text/WTFString.h>
++
++namespace WebKit {
++using namespace WebCore;
++
++// One pasteboard for all pages of this process, by type. The desktop's clipboard is not asked yet.
++static HashMap<String, String>& pasteboard()
++{
++    static NeverDestroyed<HashMap<String, String>> contents;
++    return contents;
++}
++
++static constexpr auto plainText = "text/plain;charset=utf-8"_s;
++
++void WebPasteboardProxy::getPasteboardTypes(CompletionHandler<void(Vector<String>&&)>&& completionHandler)
++{
++    completionHandler(copyToVector(pasteboard().keys()));
++}
++
++void WebPasteboardProxy::readStringFromPasteboard(IPC::Connection&, size_t, const String& pasteboardType, const String&, std::optional<WebPageProxyIdentifier>, CompletionHandler<void(String&&)>&& completionHandler)
++{
++    completionHandler(pasteboardType.isEmpty() ? String() : pasteboard().get(pasteboardType));
++}
++
++void WebPasteboardProxy::writeWebContentToPasteboard(const PasteboardWebContent& content)
++{
++    pasteboard().clear();
++    pasteboard().set(plainText, content.text);
++    pasteboard().set("text/html"_s, content.markup);
++}
++
++void WebPasteboardProxy::writeStringToPasteboard(const String& pasteboardType, const String& text)
++{
++    if (pasteboardType.isEmpty())
++        return;
++    pasteboard().clear();
++    pasteboard().set(pasteboardType, text);
++}
++
++} // namespace WebKit
+diff --git a/Source/WebKit/WebProcess/Inspector/WebInspectorBackendClient.cpp b/Source/WebKit/WebProcess/Inspector/WebInspectorBackendClient.cpp
+index a20c4a1..2138ffd 100644
+--- a/Source/WebKit/WebProcess/Inspector/WebInspectorBackendClient.cpp
++++ b/Source/WebKit/WebProcess/Inspector/WebInspectorBackendClient.cpp
+@@ -136,7 +136,7 @@ void WebInspectorBackendClient::highlight()
+         return;
+ 
+     if (!page->corePage()->settings().acceleratedCompositingEnabled()) {
+-#if PLATFORM(GTK) || PLATFORM(WIN) || PLATFORM(PLAYSTATION) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WIN) || PLATFORM(PLAYSTATION) || PLATFORM(WPE) || PLATFORM(THYLACINE)
+         // FIXME: It can be optimized by marking only highlighted rect dirty.
+         // setNeedsDisplay always makes whole rect dirty, and could lead to poor performance.
+         // https://bugs.webkit.org/show_bug.cgi?id=195933
+@@ -168,7 +168,7 @@ void WebInspectorBackendClient::hideHighlight()
+     if (!page)
+         return;
+ 
+-#if PLATFORM(GTK) || PLATFORM(WIN) || PLATFORM(PLAYSTATION) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WIN) || PLATFORM(PLAYSTATION) || PLATFORM(WPE) || PLATFORM(THYLACINE)
+     if (!page->corePage()->settings().acceleratedCompositingEnabled()) {
+         // FIXME: It can be optimized by marking only highlighted rect dirty.
+         // setNeedsDisplay always makes whole rect dirty, and could lead to poor performance.
+diff --git a/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp b/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp
+index 8c58d5d..d5fd3c7 100644
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp
+@@ -2191,7 +2191,7 @@ void WebChromeClient::setMockWebAuthenticationConfiguration(const MockWebAuthent
+ }
+ #endif
+ 
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+ void WebChromeClient::postAccessibilityNotification(WebCore::AccessibilityObject&, WebCore::AXNotification)
+ {
+     notImplemented();
+diff --git a/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.h b/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.h
+index 063d0b2..417bddb 100644
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.h
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.h
+@@ -262,7 +262,7 @@ private:
+     void AXFinishFrameLoad() final { }
+ #endif
+ 
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+     void postAccessibilityNotification(WebCore::AccessibilityObject&, WebCore::AXNotification) final;
+     void postAccessibilityNodeTextChangeNotification(WebCore::AccessibilityObject*, WebCore::AXTextChange, unsigned, const String&) final;
+     void postAccessibilityFrameLoadingEventNotification(WebCore::AccessibilityObject*, WebCore::AXLoadingEvent) final;
+diff --git a/Source/WebKit/WebProcess/WebCoreSupport/WebPlatformStrategies.cpp b/Source/WebKit/WebProcess/WebCoreSupport/WebPlatformStrategies.cpp
+index b6170e5..b2f01d5 100644
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebPlatformStrategies.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebPlatformStrategies.cpp
+@@ -434,7 +434,7 @@ int64_t WebPlatformStrategies::changeCount(const String& pasteboardName)
+     return changeCount;
+ }
+ 
+-#elif USE(LIBWPE)
++#elif USE(LIBWPE) || PLATFORM(THYLACINE)
+ // PasteboardStrategy
+ 
+ void WebPlatformStrategies::getTypes(Vector<String>& types)
+diff --git a/Source/WebKit/WebProcess/WebCoreSupport/WebPlatformStrategies.h b/Source/WebKit/WebProcess/WebCoreSupport/WebPlatformStrategies.h
+index 86e9151..448eb7e 100644
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebPlatformStrategies.h
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebPlatformStrategies.h
+@@ -95,7 +95,7 @@ private:
+     void writeToClipboard(const String& pasteboardName, WebCore::SelectionData&&) override;
+     void clearClipboard(const String& pasteboardName) override;
+     int64_t changeCount(const String& pasteboardName) override;
+-#elif USE(LIBWPE)
++#elif USE(LIBWPE) || PLATFORM(THYLACINE)
+     void getTypes(Vector<String>& types) override;
+     void writeToPasteboard(const WebCore::PasteboardWebContent&) override;
+     void writeToPasteboard(const String& pasteboardType, const String&) override;
+diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
+index 7a3949d..e096a5f 100644
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
+@@ -47,7 +47,7 @@
+ #include <WebCore/ShareableBitmap.h>
+ #include <wtf/SetForScope.h>
+ 
+-#if PLATFORM(PLAYSTATION)
++#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
+ #include "LayerTreeHostPlayStation.h"
+ #endif
+ 
+diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.cpp b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+index 979839e..85a7fc3 100644
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -2768,7 +2768,7 @@ void WebPage::drawRect(GraphicsContext& graphicsContext, const IntRect& rect)
+ 
+     protect(m_mainFrame->coreLocalFrame()->view())->paint(graphicsContext, rect);
+ 
+-#if PLATFORM(GTK) || PLATFORM(WIN) || PLATFORM(PLAYSTATION) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WIN) || PLATFORM(PLAYSTATION) || PLATFORM(WPE) || PLATFORM(THYLACINE)
+     if (!m_page->settings().acceleratedCompositingEnabled() && m_page->inspectorController().enabled() && m_page->inspectorController().shouldShowOverlay()) {
+         graphicsContext.beginTransparencyLayer(1);
+         m_page->inspectorController().drawHighlight(graphicsContext);
+@@ -5270,7 +5270,7 @@ void WebPage::updatePreferences(const WebPreferencesStore& store)
+ 
+     updateSettingsGenerated(store, settings);
+ 
+-#if !PLATFORM(GTK) && !PLATFORM(WIN) && !PLATFORM(PLAYSTATION) && !PLATFORM(WPE)
++#if !PLATFORM(GTK) && !PLATFORM(WIN) && !PLATFORM(PLAYSTATION) && !PLATFORM(WPE) && !PLATFORM(THYLACINE)
+     if (!settings.acceleratedCompositingEnabled()) {
+         WEBPAGE_RELEASE_LOG(Layers, "updatePreferences: acceleratedCompositingEnabled setting was false. WebKit cannot function in this mode; changing setting to true");
+         settings.setAcceleratedCompositingEnabled(true);
 diff --git b/Source/cmake/OptionsThylacine.cmake b/Source/cmake/OptionsThylacine.cmake
 new file mode 100644
 index 0000000..44495eb
