@@ -52,6 +52,7 @@
 #include <stddef.h>           // size_t (P3-Bb mmu_map_mmio)
 #include <stdint.h>
 #include <thylacine/extinction.h>   // extinction (P3-Bb mmu_map_mmio guards)
+#include <thylacine/sched.h>        // sched_loop_offer (the table teardown)
 #include <thylacine/fault_test.h>   // fault_test_unaligned_load (the vbar_pre_mmu variant)
 #include <thylacine/smp.h>          // g_secondary_boot_stacks (P5-secondary-stack-guard)
 #include <thylacine/spinlock.h>     // spin_lock_irqsave(NULL): bare IRQ mask (#806 BBM window)
@@ -1386,14 +1387,17 @@ static inline void clear_page_then_free(paddr_t pa) {
     free_pages(pa_to_page(pa), 0);
 }
 
-static void l3_walk_and_free(paddr_t l3_pa) {
+// `n` counts the L3 tables that went. A space has as many as its budget allows, one for
+// each page of a program that touches one page in 2 MiB, so they offer the CPU.
+static void l3_walk_and_free(paddr_t l3_pa, size_t *n) {
     // L3 entries are LEAF page descriptors. We do NOT free the pages
     // they point at — those belong to the VMA layer (BURROW refcount).
     // We zero + free only the L3 table page itself (F4 hardening).
     clear_page_then_free(l3_pa);
+    sched_loop_offer((*n)++);
 }
 
-static void l2_walk_and_free(paddr_t l2_pa) {
+static void l2_walk_and_free(paddr_t l2_pa, size_t *n) {
     u64 *l2 = (u64 *)pa_to_kva(l2_pa);
     for (u32 i = 0; i < ENTRIES_PER_TABLE; i++) {
         u64 e = l2[i];
@@ -1403,19 +1407,19 @@ static void l2_walk_and_free(paddr_t l2_pa) {
         // pages owned by VMA layer, same as L3 leaf pages).
         if (!(e & PTE_TYPE_TABLE)) continue;
         paddr_t l3_pa = e & ~0xFFFull;
-        l3_walk_and_free(l3_pa);
+        l3_walk_and_free(l3_pa, n);
     }
     clear_page_then_free(l2_pa);
 }
 
-static void l1_walk_and_free(paddr_t l1_pa) {
+static void l1_walk_and_free(paddr_t l1_pa, size_t *n) {
     u64 *l1 = (u64 *)pa_to_kva(l1_pa);
     for (u32 i = 0; i < ENTRIES_PER_TABLE; i++) {
         u64 e = l1[i];
         if (!(e & PTE_VALID)) continue;
         if (!(e & PTE_TYPE_TABLE)) continue;     // 1 GiB block → leaf
         paddr_t l2_pa = e & ~0xFFFull;
-        l2_walk_and_free(l2_pa);
+        l2_walk_and_free(l2_pa, n);
     }
     clear_page_then_free(l1_pa);
 }
@@ -1598,12 +1602,53 @@ void mmu_fault_test_wxe_install(void) {
 
 static inline struct page *table_page(paddr_t pa) { return pa_to_page(pa); }
 
+// Beside the count, which cache lines of the table hold a valid entry: 8 entries to a line,
+// a bit for each of the 64 in page->table_lines. A program can keep one leaf in each of
+// many tables, and a walk then reads a line of each and not 512 entries. The root has
+// neither count nor lines.
+#define TABLE_LINE 8u
+_Static_assert(ENTRIES_PER_TABLE == 64u * TABLE_LINE, "page->table_lines has a bit for each line");
+
+static inline void table_entry_put(struct page *pg, u32 i) {
+    pg->refcount++;
+    pg->table_lines |= 1ull << (i / TABLE_LINE);
+}
+
+// `n` entries of the line that entry i is in have been cleared. 0 -> -1 is a miscount that
+// would free a live table later.
+static void table_entries_gone(struct page *pg, const u64 *table, u32 i, u32 n) {
+    if (pg->refcount < n) extinction("user page table occupancy underflow");
+    pg->refcount -= n;
+    const u64 *line = &table[i & ~(TABLE_LINE - 1u)];
+    for (u32 k = 0; k < TABLE_LINE; k++) if (line[k] & PTE_VALID) return;
+    pg->table_lines &= ~(1ull << (i / TABLE_LINE));
+}
+
+// The first valid entry in [i, stop), or `stop`. An entry read that is not valid is a step;
+// when *steps is 0 the next one that would be read is returned, not valid.
+static u32 table_next(const u64 *table, u64 lines, u32 i, u32 stop, u32 *steps) {
+    while (i < stop) {
+        const u64 from = lines >> (i / TABLE_LINE);
+        if (!from) break;
+        if (!(from & 1u)) {
+            i = (i / TABLE_LINE + (u32)__builtin_ctzll(from)) * TABLE_LINE;
+            continue;
+        }
+        do {
+            if ((table[i] & PTE_VALID) || *steps == 0) return i;
+            (*steps)--;
+        } while (++i < stop && i % TABLE_LINE);
+    }
+    return stop;
+}
+
 // One fresh, charged, empty table page, or 0 with nothing changed.
 static paddr_t user_table_alloc(struct AddrSpace *as, bool exempt) {
     if (!addrspace_charge_table(as, exempt)) return 0;
     struct page *pg = alloc_user_pages(0, KP_ZERO, exempt);
     if (!pg) { addrspace_uncharge_table(as); return 0; }
-    pg->refcount = 0;                    // occupancy: ESTABLISHED, never inherited
+    pg->refcount    = 0;                 // occupancy: ESTABLISHED, never inherited
+    pg->table_lines = 0;
     return page_to_pa(pg);
 }
 
@@ -1645,7 +1690,7 @@ static inline void l3_set_add(struct l3_set *s, u32 idx3) {
 // share the first barrier and the invalidates the second. The wait is the dear part:
 // it is for every CPU in the inner-shareable domain. Nothing may rely on a leaf of `s`
 // being gone, or seen, before this returns.
-static void user_tlbi_set(u64 vaddr, const struct l3_set *s) {
+static bool user_tlbi_issue(u64 vaddr, const struct l3_set *s) {
     u64 page0 = (vaddr >> BLOCK_SHIFT_L2) << (BLOCK_SHIFT_L2 - PAGE_SHIFT);
     bool any = false;
     for (u32 w = 0; w < ENTRIES_PER_TABLE / 64; w++) {
@@ -1657,9 +1702,14 @@ static void user_tlbi_set(u64 vaddr, const struct l3_set *s) {
                                  : "memory");
         }
     }
-    if (!any) return;
+    return any;
+}
+static void user_tlbi_wait(void) {
     user_tlbi_counted();
     __asm__ __volatile__("dsb ish\nisb\n" ::: "memory");
+}
+static void user_tlbi_set(u64 vaddr, const struct l3_set *s) {
+    if (user_tlbi_issue(vaddr, s)) user_tlbi_wait();
 }
 
 // Unlink the empty table at `pa` from `*parent_entry`, invalidate, prove it
@@ -1698,21 +1748,14 @@ static void user_tables_reclaim(struct AddrSpace *as, u64 vaddr) {
             paddr_t l3_pa = e2 & ~0xFFFull;
             if (table_page(l3_pa)->refcount != 0) return;
             user_table_free(as, &l2[idx2], l3_pa, vaddr);
-            table_page(l2_pa)->refcount--;
+            table_entries_gone(table_page(l2_pa), l2, idx2, 1);
         }
         if (table_page(l2_pa)->refcount != 0) return;
         user_table_free(as, &l1[idx1], l2_pa, vaddr);
-        table_page(l1_pa)->refcount--;
+        table_entries_gone(table_page(l1_pa), l1, idx1, 1);
     }
     if (table_page(l1_pa)->refcount != 0) return;
     user_table_free(as, &l0[idx0], l1_pa, vaddr);
-}
-
-// A table's occupancy only ever falls by a clear of something this file
-// counted; 0 -> -1 is a miscount that would free a live table later.
-static inline void table_occupancy_drop(struct page *pg) {
-    if (pg->refcount == 0) extinction("user page table occupancy underflow");
-    pg->refcount--;
 }
 
 int mmu_install_user_pte(struct AddrSpace *as, bool exempt,
@@ -1753,7 +1796,7 @@ static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
         l2_pa = user_table_alloc(as, exempt);
         if (!l2_pa) { user_tables_reclaim(as, vaddr); return 0; }   // an L1 this call linked goes back
         l1[idx1] = make_table_pte_pa(l2_pa);
-        table_page(l1_pa)->refcount++;
+        table_entry_put(table_page(l1_pa), idx1);
     } else {
         // 1-GiB block at L1 not expected for v1.0 user mappings.
         if (!(e & PTE_TYPE_TABLE)) return 0;
@@ -1770,7 +1813,7 @@ static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
     paddr_t l3_pa = user_table_alloc(as, exempt);
     if (!l3_pa) { user_tables_reclaim(as, vaddr); return 0; }   // the L2, and the L1 if this call linked it
     l2[idx2] = make_table_pte_pa(l3_pa);
-    table_page(l2_pa)->refcount++;
+    table_entry_put(table_page(l2_pa), idx2);
     return l3_pa;
 }
 
@@ -1797,7 +1840,7 @@ static int user_leaf_put(paddr_t l3_pa, u64 vaddr, u64 want) {
         return existing == want ? 1 : -1;
     }
     l3[idx3] = want;
-    table_page(l3_pa)->refcount++;
+    table_entry_put(table_page(l3_pa), idx3);
     return 0;
 }
 
@@ -1960,31 +2003,72 @@ bool mmu_user_pte_admits(struct AddrSpace *as, u64 vaddr, bool write, bool exec)
     return true;
 }
 
-// B-1a audit F2: leaf visits -- one per page visited inside a PRESENT table by
-// the range clear -- the diagnostic its subtree skip is pinned against (a test,
-// not a gauge).
+// B-1a audit F2: what range clears have read: each leaf cleared, each entry that was not
+// valid, each walk from the root. The diagnostic that their skipping is pinned against (a
+// test, not a gauge).
 static u64 g_mmu_uninstall_pte_calls;
 
-// The first VA past the `shift`-sized block containing `v`, clamped to `end`.
-// v < 2^47 and shift <= 39, so the shifted sum cannot wrap.
-static u64 uninstall_next_block(u64 v, u32 shift, u64 end) {
-    u64 nb = ((v >> shift) + 1) << shift;
+// The first VA of the `n`th `shift`-sized block after the one containing `v`, clamped to
+// `end`. v < 2^47, shift <= 39 and n <= 512, so the shifted sum cannot wrap.
+static u64 uninstall_next_block(u64 v, u32 shift, u32 n, u64 end) {
+    u64 nb = ((v >> shift) + n) << shift;
     return (nb < end) ? nb : end;
 }
 
-// The range clear behind the two public forms: `reclaim` says whether a table
-// the clears empty goes back to the pool once its block is done. The leaf flush
+// Walks from the root that next_leaf_table made (a diagnostic, as the visits are).
+static u64 g_mmu_root_walks;
+
+// The leaf table that holds *v, or the next one in the range: *v moves over whatever is
+// absent (or malformed) below the root, and along one table without a walk for each of its
+// entries. 0: no more of them, and *v is `end`; or the steps are at 0, and *v is where. A
+// step is an entry read that leads nowhere, or a walk from the root. Each call starts from
+// there, so a caller may reclaim a table between two of them.
+static paddr_t next_leaf_table(struct AddrSpace *as, u64 *v, u64 end, u32 *steps) {
+    static const u32 shift[3] = { BLOCK_SHIFT_L0, BLOCK_SHIFT_L1, BLOCK_SHIFT_L2 };
+    while (*v < end) {
+        if (*steps == 0) return 0;
+        (*steps)--;
+        __atomic_add_fetch(&g_mmu_root_walks, 1, __ATOMIC_RELAXED);
+        paddr_t pa = as->pgtable_root;
+        u32 lvl = 0;
+        for (; lvl < 3; lvl++) {
+            const u64 *table = (const u64 *)pa_to_kva(pa);
+            const u64 lines  = lvl == 0 ? ~0ull : table_page(pa)->table_lines;
+            const u32 i    = (u32)(*v >> shift[lvl]) & 0x1ff;
+            const u64 last = i + ((end - 1) >> shift[lvl]) - (*v >> shift[lvl]);
+            const u32 stop = last < ENTRIES_PER_TABLE ? (u32)last + 1 : ENTRIES_PER_TABLE;
+            const u32 at   = table_next(table, lines, i, stop, steps);
+            if (at > i) *v = uninstall_next_block(*v, shift[lvl], at - i, end);
+            if (*v == end)               return 0;
+            if (at == ENTRIES_PER_TABLE) break;     // on to the table's neighbour
+            const u64 e = table[at];
+            if (!(e & PTE_VALID))        return 0;
+            if (!(e & PTE_TYPE_TABLE)) {
+                *v = uninstall_next_block(*v, shift[lvl], 1, end);
+                break;
+            }
+            pa = e & ~0xFFFull;
+        }
+        if (lvl == 3) return pa;
+    }
+    return 0;
+}
+
+static bool user_range_ok(const struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end) {
+    return as && as->pgtable_root != 0 && !((vaddr_start | vaddr_end) & (PAGE_SIZE - 1)) &&
+           vaddr_start < vaddr_end && vaddr_end <= (1ULL << 47);
+}
+
+// The range clear behind the three public forms: `tables` says how many of the leaf
+// tables that the clears empty go back to the pool, each once its block is done; the
+// first that stays is noted in `c`, which also puts the wait off. The leaf flush
 // here covers a live unmap; a dead Proc's remaining translations need none. In
 // the rolling-ASID model (RW-1 B-F1) every user PTE is non-global, so it is
 // reachable only under its address space's own ASID, which cannot go live again
 // until the rollover's per-CPU flush_pending has run.
 static long uninstall_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
-                            bool reclaim) {
-    if (!as || as->pgtable_root == 0) return -1;
-    if (vaddr_start & (PAGE_SIZE - 1)) return -1;
-    if (vaddr_end & (PAGE_SIZE - 1)) return -1;
-    if (vaddr_start >= vaddr_end) return -1;
-    if (vaddr_end > (1ULL << 47)) return -1;
+                            u32 tables, struct user_clear *c) {
+    if (!user_range_ok(as, vaddr_start, vaddr_end)) return -1;
 
     // Walk by SUBTREE, not by page (B-1a audit F2). An absent L0 / L1 / L2
     // entry means nothing is mapped under it, so the walk skips 512 GiB /
@@ -1993,80 +2077,130 @@ static long uninstall_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end
     // per-page loop under a non-preemptible lock, bounded only by the range
     // (the burrow window is 64 TiB; SYS_BURROW_PROTECT caps no length, on
     // purpose: a whole-region protect over a 4 GiB engine reservation is the
-    // producer this chunk exists for). Inside a PRESENT L3 table each page in
-    // the range is still visited (the diagnostic counts the visits), and every
-    // valid leaf cleared gets its own TLBI, with one DSB ISH for a table's worth
-    // (user_tlbi_set): the load-bearing invariant is that no stale cached
-    // translation is observable when this returns, and no caller frees a page
-    // before that. The per-leaf cost is bounded by the pages the address space
-    // has faulted in, which I-32 bounds, and by those of its shared mappings. A malformed (non-table) intermediate entry is
-    // skipped like an absent one -- the per-page walk answered -1 for it and
+    // producer this chunk exists for). Inside a present table only the lines with
+    // a valid entry are read (page->table_lines), and every valid leaf cleared
+    // gets its own TLBI, with one DSB ISH for a table's worth, or for all when the
+    // caller waits (mmu_clear_end): the load-bearing invariant is that no stale
+    // cached translation is observable after that wait, and no caller frees a page
+    // before it. The per-leaf cost is bounded by the pages the address space
+    // has faulted in, which I-32 bounds, and by those of its shared mappings. A
+    // malformed (non-table) intermediate entry is skipped like an absent one -- the per-page walk answered -1 for it and
     // this loop ignored that, so the behaviour is the same. A table the
     // clears empty is reclaimed once its block is done (B-1a' audit F1), its
     // ancestors with it if they empty too -- unless the caller keeps its
     // tables (audit F9: the leaves are about to be put back, so the path
-    // stays); l0 is the root, never freed, and l1 / l2 are re-derived per
-    // block, so a reclaim never leaves a dangling pointer in this walk. The
+    // stays); next_leaf_table starts from the root, which is never freed, for
+    // each block, so a reclaim never leaves a dangling pointer in this walk. The
     // count of leaves cleared is returned: it is what a FILE mapping's holder
     // is refunded (vma_uninstall_range_in).
-    u64 *l0 = (u64 *)pa_to_kva(as->pgtable_root);
     u64 v = vaddr_start;
     long cleared = 0;
-    while (v < vaddr_end) {
-        u64 e0 = l0[(v >> BLOCK_SHIFT_L0) & 0x1ff];
-        if (!(e0 & PTE_VALID) || !(e0 & PTE_TYPE_TABLE)) {
-            v = uninstall_next_block(v, BLOCK_SHIFT_L0, vaddr_end);
-            continue;
-        }
-        u64 *l1 = (u64 *)pa_to_kva(e0 & ~0xFFFull);
-        u64 e1 = l1[(v >> BLOCK_SHIFT_L1) & 0x1ff];
-        if (!(e1 & PTE_VALID) || !(e1 & PTE_TYPE_TABLE)) {
-            v = uninstall_next_block(v, BLOCK_SHIFT_L1, vaddr_end);
-            continue;
-        }
-        u64 *l2 = (u64 *)pa_to_kva(e1 & ~0xFFFull);
-        u64 e2 = l2[(v >> BLOCK_SHIFT_L2) & 0x1ff];
-        if (!(e2 & PTE_VALID) || !(e2 & PTE_TYPE_TABLE)) {
-            v = uninstall_next_block(v, BLOCK_SHIFT_L2, vaddr_end);
-            continue;
-        }
+    u32 steps = ~0u;                        // more than a space has entries it paid for
+    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end, &steps)) != 0; ) {
         // A present L3 table: its valid leaves in the range are cleared, then
-        // invalidated together, before anything is reclaimed or counted as gone.
-        paddr_t l3_pa = e2 & ~0xFFFull;
+        // invalidated together, before anything is reclaimed or counted as gone. A
+        // line that is empty (its leaves went ahead, or a fork kept the table) is not read.
         u64 *l3 = (u64 *)pa_to_kva(l3_pa);
         struct page *l3_pg = table_page(l3_pa);
-        u64 blk_va = v;
-        u64 blk_end = uninstall_next_block(v, BLOCK_SHIFT_L2, vaddr_end);
+        const u64 blk_va = v;
+        const u32 from = (u32)(v >> PAGE_SHIFT) & 0x1ff;
+        v = uninstall_next_block(v, BLOCK_SHIFT_L2, 1, vaddr_end);
+        const u32 stop = from + (u32)((v - blk_va) >> PAGE_SHIFT);
         struct l3_set gone = {{0}};
-        for (; v < blk_end; v += PAGE_SIZE) {
-            __atomic_add_fetch(&g_mmu_uninstall_pte_calls, 1, __ATOMIC_RELAXED);
-            u32 idx3 = (u32)((v >> PAGE_SHIFT) & 0x1ff);
-            if (!(l3[idx3] & PTE_VALID)) continue;
-            l3[idx3] = 0;
-            l3_set_add(&gone, idx3);
-            table_occupancy_drop(l3_pg);
-            cleared++;
+        for (u32 i = from; (i = table_next(l3, l3_pg->table_lines, i, stop, &steps)) < stop; ) {
+            const u32 first = i;
+            u32 n = 0;
+            do {
+                if (!(l3[i] & PTE_VALID)) { steps--; continue; }
+                l3[i] = 0;
+                l3_set_add(&gone, i);
+                n++;
+            } while (++i < stop && i % TABLE_LINE);
+            table_entries_gone(l3_pg, l3, first, n);
+            cleared += n;
         }
-        user_tlbi_set(blk_va, &gone);
-        if (reclaim && l3_pg->refcount == 0) user_tables_reclaim(as, blk_va);
+        const bool owed = user_tlbi_issue(blk_va, &gone);
+        if (!c && owed)          user_tlbi_wait();
+        if (c)                   c->waits |= owed;
+        if (l3_pg->refcount > 0) continue;
+        if (tables > 0) {
+            tables--;
+            user_tables_reclaim(as, blk_va);
+        } else if (c && c->kept == 0) {
+            c->kept = blk_va;
+        }
     }
+    __atomic_add_fetch(&g_mmu_uninstall_pte_calls, ~0u - steps + (u64)cleared, __ATOMIC_RELAXED);
+    if (v != vaddr_end) extinction("a range clear stopped short");
+    if (c) c->tables = tables;
     return cleared;
 }
 
 long mmu_uninstall_user_range(struct AddrSpace *as,
                               u64 vaddr_start, u64 vaddr_end) {
-    return uninstall_range(as, vaddr_start, vaddr_end, true);
+    return uninstall_range(as, vaddr_start, vaddr_end, ~0u, NULL);
 }
 
 long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
                                           u64 vaddr_start, u64 vaddr_end) {
-    return uninstall_range(as, vaddr_start, vaddr_end, false);
+    return uninstall_range(as, vaddr_start, vaddr_end, 0, NULL);
+}
+
+long mmu_clear_user_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
+                          struct user_clear *c) {
+    return uninstall_range(as, vaddr_start, vaddr_end, c->tables, c);
+}
+
+void mmu_clear_end(struct user_clear *c) {
+    if (c->waits) user_tlbi_wait();
+    c->waits = false;
+}
+
+u64 mmu_reclaim_tables(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end, u32 steps) {
+    u64 v = vaddr_start;
+    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end, &steps)) != 0; ) {
+        if (table_page(l3_pa)->refcount == 0) {
+            if (steps < MMU_EMPTY_TABLE_STEPS) return v;
+            steps -= MMU_EMPTY_TABLE_STEPS;
+            user_tables_reclaim(as, v);
+        }
+        v = uninstall_next_block(v, BLOCK_SHIFT_L2, 1, vaddr_end);
+    }
+    return v;
+}
+
+u64 mmu_leaves_end(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
+                   struct leaf_budget *left) {
+    if (!user_range_ok(as, vaddr_start, vaddr_end)) return vaddr_end;
+    u64 v = vaddr_start;
+    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end, &left->steps)) != 0; ) {
+        const u64 *l3 = (const u64 *)pa_to_kva(l3_pa);
+        const struct page *l3_pg = table_page(l3_pa);
+        const u64 blk_end = uninstall_next_block(v, BLOCK_SHIFT_L2, 1, vaddr_end);
+        if (l3_pg->refcount == 0) {
+            if (left->steps < MMU_EMPTY_TABLE_STEPS) return v;
+            left->steps -= MMU_EMPTY_TABLE_STEPS;
+            v = blk_end;
+        }
+        while (v < blk_end) {
+            const u32 i    = (u32)(v >> PAGE_SHIFT) & 0x1ff;
+            const u32 stop = i + (u32)((blk_end - v) >> PAGE_SHIFT);
+            const u32 at   = table_next(l3, l3_pg->table_lines, i, stop, &left->steps);
+            if (at > i) v = uninstall_next_block(v, PAGE_SHIFT, at - i, blk_end);
+            if (v == blk_end) break;
+            if (!(l3[at] & PTE_VALID) || left->leaves == 0) return v;
+            left->leaves--;
+            v += PAGE_SIZE;
+        }
+    }
+    return v;                               // vaddr_end, or where the steps ended
 }
 
 #ifdef KERNEL_TESTS
 u64 mmu_uninstall_pte_calls(void) {
     return __atomic_load_n(&g_mmu_uninstall_pte_calls, __ATOMIC_RELAXED);
 }
+u64 mmu_root_walks(void) { return __atomic_load_n(&g_mmu_root_walks, __ATOMIC_RELAXED); }
 #endif // KERNEL_TESTS
 
 // =============================================================================
@@ -2249,13 +2383,14 @@ long mmu_cross_proc_write(paddr_t pgtable_root, u64 vaddr, const void *src, long
 void proc_pgtable_destroy(paddr_t root) {
     if (root == 0) return;             // kproc / unwound failure path
 
+    size_t n = 0;
     u64 *l0 = (u64 *)pa_to_kva(root);
     for (u32 i = 0; i < ENTRIES_PER_TABLE; i++) {
         u64 e = l0[i];
         if (!(e & PTE_VALID)) continue;
         if (!(e & PTE_TYPE_TABLE)) continue;     // unreachable at v1.0 (L0 has no block form)
         paddr_t l1_pa = e & ~0xFFFull;
-        l1_walk_and_free(l1_pa);
+        l1_walk_and_free(l1_pa, &n);
     }
     // F4 hardening: clear the L0 page contents (table pointers) before
     // it goes back to the buddy. Same rationale as the lower-level

@@ -29,7 +29,9 @@ inconsistencies" (TOOLING.md §3).
 - Runs the `qemu-system-aarch64` on PATH, or the one `THYLACINE_QEMU` names.
   That one has to have the same file name (the interactive harness finds its
   guests, to end them, by it) and has to run: the accelerator probes read a
-  QEMU that says nothing as one without the accelerator. No device asks for a
+  QEMU that says nothing as one without the accelerator. Its list is read once,
+  whole, and then matched: a probe that stopped reading at its match could kill the
+  writer and take an accelerator that is there for missing. No device asks for a
   boot ROM (`romfile=` on the PCI NIC), which a QEMU without data files, such
   as the Mac app's, does not have.
 - Wires the full device complement: two virtio-blk (pool + scratch disk),

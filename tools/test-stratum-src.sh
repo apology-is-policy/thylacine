@@ -113,6 +113,26 @@ fi
 mkdir -p "$W/b-plain"; : > "$W/b-plain/object.o"
 fits "$W/b-plain" "$src_new" 2>/dev/null
 assert_eq "$(kept "$W/b-plain")" kept "a dir that is no CMake build dir is left alone"
+# A build dir knows its own place too: a worktree's build/ is often a copy of another's.
+placed() { cache "$1" "$src_new"; printf 'CMAKE_CACHEFILE_DIR:INTERNAL=%s\n' "$2" >> "$1/CMakeCache.txt"; }
+gone() { [[ -e "$1" ]] && echo kept || echo dropped; }
+placed "$W/b-here" "$W/b-here"
+fits "$W/b-here" "$src_new" 2>/dev/null
+assert_eq "$(kept "$W/b-here")" kept "a build dir where it was made is kept"
+ln -s "$W/b-here" "$W/link-to-here"
+fits "$W/link-to-here" "$src_new" 2>/dev/null
+assert_eq "$(kept "$W/b-here")" kept "the same build dir under another name is the same place"
+placed "$W/b-copy" "$W/b-here"
+fits "$W/b-copy" "$src_new" 2> "$W/said"
+assert_eq "$(gone "$W/b-copy")" dropped "a build dir copied from another place is dropped"
+assert_eq "$([[ "$(cat "$W/said")" == *"is a copy of $W/b-here"* ]] && echo said || echo silent)" said "and the drop names the place"
+assert_eq "$(kept "$W/b-here")" kept "and the one it was copied from stays"
+placed "$W/b-moved" "$W/a-place-that-is-gone"
+fits "$W/b-moved" "$src_new" 2>/dev/null
+assert_eq "$(gone "$W/b-moved")" dropped "a build dir whose first place is gone is dropped"
+placed "$W/b-copy-nosrc" "$W/b-here"
+fits "$W/b-copy-nosrc" "$W/no-such-source" 2>/dev/null
+assert_eq "$(kept "$W/b-copy-nosrc")" kept "a copy, too, is not dropped for a source that is not there"
 # Relative names, as STRATUM_SRC may give them: one that starts with a dash is still a
 # name, and CDPATH does not send a bare one to another tree.
 mkdir -p "$W/cwd" "$W/cdp"

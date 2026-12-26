@@ -164,8 +164,9 @@ def main():
         (work / "bin").mkdir()
         fake = work / "bin/qemu-system-aarch64"
         # Answers -accel help as a host with every accelerator would, so
-        # run-vm.sh keeps the accelerator each configuration asks for.
-        fake.write_text('#!/bin/sh\n[ "$1 $2" = "-accel help" ] && { printf "tcg\\nhvf\\nkvm\\n"; exit 0; }\n'
+        # run-vm.sh keeps the accelerator each configuration asks for. In two
+        # pieces: a launcher that stops reading at its match loses it every time.
+        fake.write_text('#!/bin/sh\n[ "$1 $2" = "-accel help" ] && { printf "tcg\\n"; sleep 0.02; printf "hvf\\nkvm\\n"; exit 0; }\n'
                         'for a in "$@"; do printf "%s\\n" "$a"; done > "$FAKEQ_OUT"\n')
         fake.chmod(0o755)
         (work / "kernel").mkdir()

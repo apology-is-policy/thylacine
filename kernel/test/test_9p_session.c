@@ -666,48 +666,6 @@ void test_9p_session_flushed_reply_honoured_for_waiting_owner(void) {
     p9_session_destroy(&s);
 }
 
-// A flush that never reached the wire, for an owner that still waits: the
-// retract frees the flush's tag and leaves the op LIVE -- unlike rollback's
-// abandon, it still guards its fid -- and its reply completes it.
-void test_9p_session_flush_retract_restores_live_op(void) {
-    struct p9_session s;
-    TEST_EXPECT_EQ(drive_session_open(&s, /*root_fid=*/0), 0, "drive_session_open");
-    u32 sz; u8 ty;
-    u16 t;
-    struct p9_dispatch_result r;
-
-    u32 nf = P9_NOFID;
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "send_walk(0->new)");
-    p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
-    int rlen = synth_rwalk_single(g_buf, sizeof(g_buf), t, P9_QTFILE, 1, 205);
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "the walked fid bound");
-
-    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), nf, 0);
-    TEST_ASSERT(len > 0, "send_fsync(walked fid)");
-    p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
-    p9_session_flush_retract(&s, t);
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1, "no-op before any flush");
-    len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t);
-    TEST_ASSERT(len > 0, "send_flush(fsync)");
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)2, "op + flush staged");
-
-    p9_session_flush_retract(&s, t);
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1, "the flush's tag is freed");
-    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true) < 0,
-                "the op is live again: a clunk of its fid is refused");
-
-    rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFSYNC, t, NULL, 0);
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0,
-                   "its reply completes it");
-    TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TFSYNC, "as the fsync");
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "and frees its tag");
-    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true) > 0,
-                "then the clunk builds");
-
-    p9_session_destroy(&s);
-}
-
 // A flushed op whose owner still waits may yet act on its fid, so it guards the
 // fid like a live op: a clunk of it is refused until the reply that beat the
 // Rflush has been applied, and then builds with the tag still reserved. An owner
@@ -2008,35 +1966,35 @@ void test_9p_session_late_reply_does_not_free_awaiting_flush(void) {
     p9_session_destroy(&s);
 }
 
-// #52: a never-sent op's tag is reclaimed by abort_unsent and the freed slot
+// #52: a never-sent op's tag is reclaimed by retract_unsent and the freed slot
 // completes a fresh op end-to-end. Also pins the fail-soft guards: an
 // inactive tag and an awaiting_flush victim are both left untouched.
-void test_9p_session_abort_unsent_reclaims_tag(void) {
+void test_9p_session_retract_unsent_reclaims_tag(void) {
     struct p9_session s;
     TEST_EXPECT_EQ(drive_session_open(&s, /*root_fid=*/0), 0, "drive_session_open");
 
-    // Mark an op (the frame is built but -- per the #52 scenario -- never
-    // pushed to the wire: reply-buffer OOM / self-dying / spill-OOM).
+    // Mark an op whose frame is built and never pushed to the wire, as an async
+    // submit's that the ring has no room for.
     int len = p9_session_send_getattr(&s, g_buf, sizeof(g_buf), 0, P9_GETATTR_BASIC);
     TEST_ASSERT(len > 0, "send_getattr ok");
     u32 sz; u8 ty; u16 t;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1, "1 inflight (marked)");
 
-    // Never-sent abort reclaims the slot immediately (I-10-safe: the server
+    // The retract reclaims the slot immediately (I-10-safe: the server
     // never saw the tag).
-    p9_session_abort_unsent(&s, t);
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "abort_unsent reclaimed");
+    TEST_EXPECT_EQ(p9_session_retract_unsent(&s, t), 0, "taken back");
+    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "the tag is reclaimed");
 
     // Idempotent / fail-soft on the now-inactive tag.
-    p9_session_abort_unsent(&s, t);
+    TEST_EXPECT_EQ(p9_session_retract_unsent(&s, t), -1, "nothing there to take back");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "no-op on inactive tag");
 
     // The reclaimed tag completes a fresh op end-to-end (reuse proof).
     u32 nf = P9_NOFID;
     len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), /*src=*/0, true, &nf,
                                 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "post-abort walk ok");
+    TEST_ASSERT(len > 0, "post-retract walk ok");
     u32 sz2; u8 ty2; u16 wt;
     p9_peek_header(g_buf, (size_t)len, &sz2, &ty2, &wt);
     int wlen = synth_rwalk_single(g_buf, sizeof(g_buf), wt, P9_QTDIR, 1, 7);
@@ -2047,16 +2005,16 @@ void test_9p_session_abort_unsent_reclaims_tag(void) {
     TEST_ASSERT(p9_session_fid_bound(&s, nf), "reused-tag walk bound its fid");
 
     // Fail-soft: an AWAITING_FLUSH victim is owned by the flush protocol --
-    // abort_unsent must leave it reserved.
+    // retract_unsent must leave it reserved.
     len = p9_session_send_getattr(&s, g_buf, sizeof(g_buf), 0, P9_GETATTR_BASIC);
     TEST_ASSERT(len > 0, "send_getattr 2 ok");
     u16 t2; p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t2);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t2);
     TEST_ASSERT(len > 0, "send_flush ok");
     u64 before = (u64)p9_session_inflight(&s);
-    p9_session_abort_unsent(&s, t2);
+    TEST_EXPECT_EQ(p9_session_retract_unsent(&s, t2), -1, "refused");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), before,
-                   "awaiting_flush victim untouched by abort_unsent");
+                   "awaiting_flush victim untouched by retract_unsent");
 
     p9_session_destroy(&s);
 }
@@ -2144,17 +2102,17 @@ void test_9p_session_flush_rollback_restores_victim(void) {
                    "abandoned victim's late reply consumed");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0,
                    "all tags reclaimed (abandoned bit does not block reclaim)");
-    // abort_unsent must NOT touch an abandoned (sent) tag: park + roll back
-    // another victim, then abort_unsent it -- the slot must survive.
+    // retract_unsent must NOT touch an abandoned (sent) tag: park + roll back
+    // another victim, then retract it -- the slot must survive.
     len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), 0, 0);
     TEST_ASSERT(len > 0, "send_fsync 3");
     u16 vt3; p9_peek_header(g_buf, (size_t)len, &szw, &tyw, &vt3);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), vt3);
     TEST_ASSERT(len > 0, "send_flush 3");
     p9_session_flush_rollback(&s, vt3);
-    p9_session_abort_unsent(&s, vt3);
+    TEST_EXPECT_EQ(p9_session_retract_unsent(&s, vt3), -1, "refused");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1,
-                   "abort_unsent refuses an abandoned (sent) tag");
+                   "an abandoned (sent) tag stays");
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFSYNC, vt3, NULL, 0);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0,
                    "victim 3 drained");
@@ -2504,7 +2462,7 @@ void test_9p_session_sync_owner_index(void) {
     (void)p9_session_set_owner(&s, st, &sync_tok);
     u32 t4 = 0;
     bool back = p9_session_next_sync_owned(&s, &t4) != NULL && t4 == st;
-    p9_session_abort_unsent(&s, (u16)st);
+    (void)p9_session_retract_unsent(&s, (u16)st);
     u32 t5 = 0;
     bool gone_freed = p9_session_next_sync_owned(&s, &t5) == NULL;
     u32 chunks = s.n_chunks;

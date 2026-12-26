@@ -367,7 +367,7 @@ def cases(files):
     def sysroot():
         """Made here, then asked of: by the same tree, by the same without links, with another name, and without its note."""
         body = ('sysroot=$BUILD_DIR/sysroot; mkdir -p "$sysroot/lib"; touch "$sysroot"/lib/lib{c,clang_rt.builtins,clang_rt.builtins_pic}.a\n'
-                'echo made > "$sysroot/.made-of"; mkdir -p "$REPO_ROOT/usr/lib/libt/include/thyla" "$sysroot/include/thyla"\n'
+                'echo made > "$sysroot/.made-of"; echo sum > "$sysroot/.headers"; mkdir -p "$REPO_ROOT/usr/lib/libt/include/thyla" "$sysroot/include/thyla"\n'
                 'export POUCH_CC=/none; ask() { if sysroot_is_stale; then echo "$1 stale"; else echo "$1 fresh"; fi; }\n'
                 + b.sysroot_says + 'touch "$sysroot/.complete"; ask same\nHOME=$HOME_REAL REPO_ROOT=$REPO_REAL\n' + b.names + "ask moved\n"
                 'SOURCE_NAMES[3]="${SOURCE_NAMES[3]}s"; ask renamed; ' + b.names + 'rm "${sysroot:?}/.source-names"; ask none')

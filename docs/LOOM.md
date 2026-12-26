@@ -598,10 +598,8 @@ the one dev9p poll kthread now reads every QTPOLL session, pipe-served ones
 included, and any process can serve a 9P mount over pipes and keep the read
 end -- a server that stopped inside a frame, or a holder that took the bytes a
 readiness sample saw, would have held that kthread, and with it every poller
-in the system. The blocking readers (a sync op's election, the send path's
-self-pump) still finish a frame they are inside before a stop or a death
-unwinds them (#90, I-9), resumed frames included; that bound stays the
-trusted-server one (the vault's `seam-90-hung-server`).
+in the system. (The one blocking reader, a sync op's election, gives the role up
+at any byte for a death, a stop or a caught note: ARCH 8.8.1.1.)
 
 *Superseded 2026-10-06:* the NULL-permitted `set_recv_deadline` /
 `recv_timed_out` ops and the deadline-aware pump

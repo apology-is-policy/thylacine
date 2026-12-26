@@ -1425,7 +1425,7 @@ it should not.
 **The fork.** `clone_one_vma` maps the parent's Burrow into the child at the
 same addresses, with the parent's ceiling and nothing else: no
 `VMA_FLAG_COW` (so no break or take-in-place can ever reach a page of it, and
-the parent's leaves stay writable), no payer flag, and no charge. Writes are
+the parent's leaves stay writable), a stake that does not pay, and no charge. Writes are
 then every sharer's, as the object's semantics require; I-44's "a break leaves
 every other sharer's view unchanged" is a statement about COW Burrows, which
 this never is. It is never executable, so I-12 holds; and an unmap never

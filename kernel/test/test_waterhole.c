@@ -669,18 +669,21 @@ void test_waterhole_map_waits_by_the_run(void) {
     u64  w0 = g_user_tlbi_waits_for_test;
     s64  va = wh_map(p, (hidx_t)h, 0, (u64)n * PAGE_SIZE, WH_RW);
     u64  w1 = g_user_tlbi_waits_for_test;
+    const u32 tables = p->as->pgtable_pages;
     bool in = va > 0 && wh_leaves(p->as, (u64)va, n, true);
     s64  un = va > 0 ? sys_burrow_detach_for_proc(p, (u64)va, (u64)n * PAGE_SIZE) : -1;
     u64  w2 = g_user_tlbi_waits_for_test;
+    const u32 freed = tables - p->as->pgtable_pages;
     g_user_tlbi_owner_for_test = NULL;
     bool out = va > 0 && wh_no_leaf(p->as, (u64)va, n);
     wh_drop(p);
 
     TEST_ASSERT(h >= 0 && in && un == 0 && out, "1024 pages mapped and unmapped");
-    // Eight runs of 128 and a table's edge in two of them; then three tables cleared
-    // and at most six tables given back.
+    // Eight runs of 128 and a table's edge in two of them; then the leaves of two tables
+    // or three, cleared in one hold, and each table that goes.
     TEST_ASSERT(w1 - w0 >= 8u && w1 - w0 <= 10u, "a map waits once a run");
-    TEST_ASSERT(w2 - w1 >= 4u && w2 - w1 <= 9u, "an unmap once a table, and once for each it frees");
+    TEST_ASSERT(freed >= 3u, "fixture: the unmap gives tables back");
+    TEST_EXPECT_EQ(w2 - w1, (u64)freed + 1u, "an unmap once for all leaves, and once for each table it frees");
 }
 
 // A part of a waterhole keeps all of it alive, so it counts as all of it, and goes whole.

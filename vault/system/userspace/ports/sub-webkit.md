@@ -611,6 +611,13 @@ under `thylacine/`.
   (`defaultCookieStorageFile`, which upstream has for Cocoa alone); a session without a file keeps them in memory, where upstream's
   curl half would open `cookie.jar.db` in the directory the program was started in. Fonts come through fontconfig from `/lib/font`. The
   pasteboard is kept in memory by type; more than 4 Mi characters empty it, for a page's process writes unasked.
+- *One browser of a user keeps data at a time.* A database file cannot be shared by two processes here: its log's index would be a shared
+  map of a file. `isOursToKeep` (`WebsiteDataStoreThylacine.cpp`) takes `lib/webkit/lock` with `flock`, and the browser's process holds it until it
+  ends, however it ends. A second one is refused, keeps nothing, as without a home, and says so in one line. `SQLiteDatabase::open` asks for
+  `EXCLUSIVE` itself, so that a build for Linux meets the same rule, and waits up to 6 s: the network's process of the last browser has 5 to
+  end. A file that cannot be opened or read is neither broken nor empty: `CookieJarDB` deletes its file only when SQLite calls it corrupt and
+  keeps this session's cookies in memory otherwise (`saysThatFileIsBroken`, `continueInMemory`), and `SQLiteStorageArea::isEmpty` answers no.
+  Upstream's curl half deleted the cookies, and its local storage every area that it met, when another process had the database.
 - *Cookies between sites* follow RFC 6265bis, which upstream's curl half did not: `CookieUtil::parseCookieHeader` reads `SameSite`
   (nothing said, or something unknown, is `Lax`), `CookieJarDB` keeps it, and `searchCookies` leaves out what may not go with a
   request of another site: `Lax` cookies go only with a safe walk of the top frame, `Strict` ones never. Setting one obeys the same
@@ -620,15 +627,28 @@ under `thylacine/`.
   (`deleteSurplusCookies`: ended ones go first, then unprotected ones, the oldest first) and gets all of them, and a cookie that a
   past date ends is deleted. Upstream has no bound for what is kept, stops reading after eighty with the oldest first, so that a
   site's newest cookies are the ones it never sees again, and compares that date with the time since boot.
+- *What a cookie may say* (the same RFC). `CookieUtil::domainMatch` wants the host itself or a domain above it with its dot, and never a part of an
+  address: upstream looked whether the host begins with the domain, so `other.te` wrote over and deleted the cookies of `other.test`.
+  `parseCookieHeader` refuses control characters, because curl sends a header as it gets it and a line break in a cookie wrote header lines into
+  every request the cookie went with. A cookie without a name is judged by the name that a server reads out of it (`nameAsRead`), and `__Host-` and
+  `__Secure-` count in any case. The jar holds bytes; scripts read and write them as UTF-8 (`bytesOfText`, `textOfBytes`).
 - *Hosts that want https alone* (RFC 6797), which upstream's curl half did not remember either: `HSTSPolicies` of the network session
-  keeps them in `cache/HSTS/hsts.txt` (at most 4096), `NetworkDataTaskCurl::upgradeToHTTPS` sends a page's own request there at
+  keeps them in `cache/HSTS/hsts.txt` (at most 4096, and 64 of one site: `makeRoom` takes from the site itself first, so that no site
+  can push the others out), `NetworkDataTaskCurl::upgradeToHTTPS` sends a page's own request there at
   once, as if its server had redirected it, and `noteTransportSecurity` learns from https answers alone whose certificate was
   checked, and only from the page's own host. Requests of a page for its parts are not upgraded (libsoup's port draws the same line):
   the upgrades of many hosts would tell a site who was there before. Every answer moves the end of a promise in memory; the file is
   written when it is off by a tenth of the promise's length or by a day.
 - *The disk cache keeps every body in its record.* `shouldStoreBodyAsBlob` says no here: elsewhere a large body is a file of its own
   that its records share by hard links and that is filled through a shared map, and the C library has neither. What a database keeps
-  beside itself is copied where upstream would link it (`hardLinkOrCopyFile`).
+  beside itself is copied where upstream would link it (`hardLinkOrCopyFile`). No call tells a program how much room a disk has, so the
+  cache takes the smallest size that upstream has for a browser, 100 MB, and counts the sizes of its files as they are.
+- *Answers from the cache alone.* `NetworkDataTaskCurl::resume` refuses a request with the policy `ReturnCacheDataDontLoad`: the loader has asked the
+  cache by then. A page asks so with `only-if-cached`, and the engine itself on the way back to a page that a form had sent for: it learns
+  from the refusal that the form would be sent again, and loads once more as `NavigationType::FormResubmitted`, which the client may refuse.
+  Upstream leaves this to Apple's library; the other ports send the form again without a word.
+- *A service worker's script* of a page of memory or more is written with `write`, checked and mapped privately (`mapToFile`, WTF), and one that did
+  not get written whole is deleted. Upstream fills the file through a shared map, which the C library refuses: the worker was gone at the next start.
 - *Databases in memory* (all of them without a home, and those of other sites' frames always) have a directory of their own for
   what they keep in files: `SQLiteIDBBackingStore::addRecord` makes it in `/tmp` at the first Blob, `~SQLiteMemoryIDBBackingStore`
   deletes it, and `NetworkProcess::didClose` closes the storage behind its last sync, so that the destructor runs. Upstream writes
@@ -651,7 +671,10 @@ the page was loaded. `tests/loop.html` puts the time of a loop into its title: w
 the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. `tests/keep.html`
 comes over HTTP from the device's own `httpd`, with `pagepaint --keep` (the default data store in the place of one in memory): the
 first load leaves a word in a cookie, local storage, a database and a script's cache, and 100 KiB in the last two, which keep that
-much in files of their own; the second, a program with processes of its own, has to find all of it, the cookies' file has to lie in the home, and nothing where the program was started. A page that is not there
+much in files of their own, an answer in the disk's cache and a service worker whose script is larger than a page of memory; the second, a
+program with processes of its own, has to find all of it, the cookies' file has to lie in the home, and nothing where the program was started.
+`tests/hold.html` keeps the same stores open and is never done: a program beside it has to say that it keeps nothing, and after the first one was
+killed the next has to find everything. A page that is not there
 is said not to have loaded and ends with 1, and no process of the engine is left.
 
 ## Data structures
@@ -855,6 +878,9 @@ Nothing tells the engine that memory runs short. The port takes WTF's generic fi
 `MemoryPressureHandler` never fires; GTK and WPE free their caches near a limit and end a page above it. Here a page's
 process grows until the kernel refuses it a page (I-32) and ends by itself: contained, but with nothing given back first.
 A cure needs the process's own page count.
+
+A process that is killed leaves its temporary Blob files in `/tmp` (`WebKit-*`, mode 0700), which is memory: nothing takes them away
+before the next boot. The lock covers `$HOME/lib/webkit` alone: a client that names directories of its own has to keep a second browser out of them.
 
 ## Caveats
 

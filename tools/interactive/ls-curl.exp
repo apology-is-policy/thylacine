@@ -98,6 +98,10 @@ lc_pass "curl over http and https: 3 MB, gzip, eight at once, two refusals"
 lc_send "httpd -p 8099 /tmp/lscurl > /tmp/lscurl-httpd.log &"
 leg curllo "$C -sS --retry 10 --retry-connrefused --retry-delay 1 -o lo http://localhost:8099/big" 0 "localhost by name"
 lc_run_expect "$C -sS --data-binary @lo $H/same/3000000 | tr a-z A-Z" "SAME 3000000"
+# The file with its date, and then only if it has another one.
+leg curldt "$C -sS -R -o dated http://localhost:8099/big" 0 "a file with its date"
+lc_run_expect "$C -sS -z dated -o none -w 'CODE=%{http_code}' http://localhost:8099/big" "CODE=304"
+lc_run_expect "touch dated; $C -sS -z dated -o none -w 'CODE=%{http_code} %{size_download}' http://localhost:8099/big" "CODE=200 3000000"
 # Also when no server answers: the public host below is what tells whether one did.
 leg curlnx "$C -sS http://no-such-host.invalid/" 6 "a host without an address"
 lc_pass "curl's names: localhost through netd's table, and a host without an address"

@@ -200,11 +200,11 @@ static int map_at(struct Proc *p, struct Burrow *b, u64 va, u64 len, u32 prot) {
 // (the production arms' shape; a FILE free may sleep).
 static int map_fixed_locked(struct Proc *p, struct Burrow *b, u64 va,
                             size_t len, u32 prot, u64 off) {
-    struct Burrow *tf = NULL;
+    struct vma_gone gone;
     spin_lock(&p->as->lock);
-    int rc = burrow_map_fixed(p, b, va, len, prot, off, &tf);
+    int rc = burrow_map_fixed(p, b, va, len, prot, off, &gone);
     spin_unlock(&p->as->lock);
-    if (tf) burrow_free_deferred(tf);
+    burrow_gone_end(p->as, &gone);
     return rc;
 }
 

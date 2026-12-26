@@ -12,13 +12,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = open(os.path.join(ROOT, "tools/build.sh")).read()
-LINES = ["webkit", "port", "pouch", "compiler", "libraries", "recipes", "arguments"]
+LINES = ["webkit", "port", "pouch", "compiler", "libraries", "recipes", "switches", "arguments"]
 # Of the C library's own source some files are enough: the sum is over what is there.
-READ = ["usr/ports/*/patches/*", "usr/ports/webkit/nogl/*.py", "usr/ports/webkit/tests/*.html", "usr/ports/webkit/sunspider-run.js",
+READ = ["usr/ports/*/patches/*", "usr/ports/webkit/nogl/*.py", "usr/ports/webkit/tests/*", "usr/ports/webkit/sunspider-run.js",
         "usr/lib/thylajit/*", "usr/lib/pouch/*", "usr/lib/pouch/patches/*", "usr/lib/pouch/compiler-rt/*", "usr/lib/libt/include/thyla/*",
         "third_party/musl/include/*.h", "third_party/compiler-rt/builtins/int_*", "third_party/mesa-gl-headers/KHR/*", "third_party/zlib/*",
         "cmake/Toolchain-*.cmake", "cmake/Platform/*", "tools/pouch-clang", "tools/pouch-ld", "tools/build-manifest.toml"]
-FUNCTIONS = ["files_sum", "recipe_text", "fork_llvm_base", "webkit_made_of", "webkit_staged", "webkit_stage_fits", "stage_jsc_runner", "build_jsc"]
+FUNCTIONS = ["files_sum", "recipe_text", "sysroot_switches", "fork_llvm_base", "webkit_made_of", "webkit_staged", "webkit_stage_fits", "stage_jsc_runner", "build_jsc"]
 
 
 def function(text, name):
@@ -69,8 +69,10 @@ def main():
             open(f"{stage}/{program}", "w").write("a program\n")
             r = run(tree, f"webkit_made_of {program}")
             first[program] = r.stdout
-            say(f"{program}: seven lines, each with its sum", r.returncode == 0 and not r.stderr and [l.split()[0] for l in r.stdout.splitlines()] == LINES
-                and all(re.fullmatch(r"\w+ [0-9a-f]{40,64}|arguments none", l) for l in r.stdout.splitlines()), (r.returncode, r.stdout, r.stderr))
+            say(f"{program}: eight lines, each with its sum", r.returncode == 0 and not r.stderr and [l.split()[0] for l in r.stdout.splitlines()] == LINES
+                and all(re.fullmatch(r"\w+ [0-9a-f]{40,64}|(switches|arguments) none", l) for l in r.stdout.splitlines()), (r.returncode, r.stdout, r.stderr))
+            r = run(tree, f"webkit_made_of {program}", POUCH_MALLOCNG_DIAG="1")
+            say(f"{program}: so is a switch of the C library", r.stdout == first[program].replace("switches none", "switches POUCH_MALLOCNG_DIAG"), r)
             r = run(tree, f"webkit_made_of {program}", WEBKIT_CMAKE_ARGS="-DENABLE_JIT=OFF")
             say(f"{program}: an option of the day is in it", r.stdout == first[program].replace("arguments none", "arguments -DENABLE_JIT=OFF"), r)
             for shell in sorted({os.path.realpath(p) for p in ("/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash") if os.path.exists(p)}):

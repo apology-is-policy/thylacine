@@ -85,8 +85,9 @@ one is the current year (the caller passes it), a seconds field of 60 names the
 second after :59, and a fraction past nanoseconds is truncated, never rounded
 into the next second. A time before the epoch or past signed 64-bit seconds is
 refused, since the kernel's `tv_sec` is signed and the 9P wire's is unsigned.
-`days_from_civil` and `year_of` are Hinnant's algorithms; the host tests check
-them against dates computed independently.
+`days_from_civil` and `date_of` are Hinnant's algorithms, each the other's check over
+eight hundred years of days; the host tests check them against dates computed independently.
+`http_date` writes a time as HTTP has it (RFC 9110's fixed form), for `httpd`.
 
 **`beacon_gate` is the crate's new centre** (BEACON.md 12.4). One call --
 `resolve(flag)` -- composes the three inputs the emission gate needs: the

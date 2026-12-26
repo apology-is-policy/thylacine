@@ -1,6 +1,6 @@
-From bec13efe7bf5872fe49f80980247f1dc77bbd476 Mon Sep 17 00:00:00 2001
+From a4d9c35a21a7b6a32f5812959d5e529a4fa98258 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 10:21:24 +0100
+Date: Sat, 26 Dec 2026 12:31:29 +0100
 Subject: [PATCH 12/12] thylacine: B-5 pagepaint, a program that paints a page
  without a display
 
@@ -8,13 +8,16 @@ pagepaint URL OUT.png [WIDTH HEIGHT [SECONDS]] loads a page through WebKit's C
 API, waits until it was loaded and repainted, and writes what WKPagePaint gives.
 It is the program of its own web and network process.
 
+For a page whose title ends in "..." it says once that the page was loaded and goes
+on, so that a test knows when the page has its stores open.
+
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  Tools/PagePaint/CMakeLists.txt |  17 ++
- Tools/PagePaint/pagepaint.cpp  | 286 +++++++++++++++++++++++++++++++++
+ Tools/PagePaint/pagepaint.cpp  | 308 +++++++++++++++++++++++++++++++++
  Tools/PlatformThylacine.cmake  |   3 +
- 3 files changed, 306 insertions(+)
+ 3 files changed, 328 insertions(+)
  create mode 100644 Tools/PagePaint/CMakeLists.txt
  create mode 100644 Tools/PagePaint/pagepaint.cpp
  create mode 100644 Tools/PlatformThylacine.cmake
@@ -44,10 +47,10 @@ index 0000000000..1780867b70
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000000..b94f2c3d70
+index 0000000000..9a001ef54d
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,308 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -83,6 +86,8 @@ index 0000000000..b94f2c3d70
 +#include <WebKit/WKContextConfigurationRef.h>
 +#include <WebKit/WKErrorRef.h>
 +#include <WebKit/WKFindOptions.h>
++#include <WebKit/WKFramePolicyListener.h>
++#include <WebKit/WKNavigationActionRef.h>
 +#include <WebKit/WKPage.h>
 +#include <WebKit/WKPageConfigurationRef.h>
 +#include <WebKit/WKPageFindClient.h>
@@ -104,6 +109,7 @@ index 0000000000..b94f2c3d70
 +#include <string>
 +#include <thread>
 +#include <unistd.h>
++#include <utility>
 +#include <vector>
 +
 +namespace WebKit {
@@ -120,6 +126,7 @@ index 0000000000..b94f2c3d70
 +    const char* find { nullptr };
 +    WKViewRef view { nullptr };
 +    unsigned displayRequests { 0 };
++    bool goesOn { false };
 +    int result { 1 };
 +};
 +
@@ -176,8 +183,21 @@ index 0000000000..b94f2c3d70
 +
 +void failed(WKPageRef, WKNavigationRef, WKErrorRef error, WKTypeRef, const void* info)
 +{
++    // The engine calls a load off when it puts another one in its place. With none behind it, endAfter speaks.
++    if (WKErrorGetErrorCode(error) == kWKErrorCodeCancelled) {
++        printf("pagepaint: a load was called off\n");
++        return;
++    }
 +    printf("pagepaint: the page did not load: %s\n", toText(adoptWK(WKErrorCopyLocalizedDescription(error)).get()).c_str());
 +    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
++}
++
++// A browser asks its user here before it sends a form a second time.
++void decide(WKPageRef, WKNavigationActionRef action, WKFramePolicyListenerRef listener, WKTypeRef, const void*)
++{
++    if (WKNavigationActionGetNavigationType(action) == kWKFrameNavigationTypeFormResubmitted)
++        printf("pagepaint: a form is sent again\n");
++    WKFramePolicyListenerUse(listener);
 +}
 +
 +void repaint(WKPageRef page, void* info)
@@ -200,6 +220,10 @@ index 0000000000..b94f2c3d70
 +    WKPageEvaluateJavaScriptInMainFrame(WKViewGetPage(static_cast<Job*>(info)->view), script.get(), info, [](WKTypeRef result, WKErrorRef, void* info) {
 +        auto title = result && WKGetTypeID(result) == WKStringGetTypeID() ? toText(static_cast<WKStringRef>(result)) : std::string();
 +        if (title.ends_with("...")) {
++            if (!std::exchange(static_cast<Job*>(info)->goesOn, true)) {
++                printf("pagepaint: loaded, and it goes on\n");
++                fflush(stdout);
++            }
 +            std::thread([info] {
 +                std::this_thread::sleep_for(std::chrono::milliseconds(50));
 +                WKRunLoopCallOnMainThread(paintWhenDone, info);
@@ -313,6 +337,7 @@ index 0000000000..b94f2c3d70
 +    WKPageNavigationClientV1 navigationClient { };
 +    navigationClient.base.version = 1;
 +    navigationClient.base.clientInfo = &job;
++    navigationClient.decidePolicyForNavigationAction = decide;
 +    navigationClient.didFailProvisionalNavigation = failed;
 +    navigationClient.didFailNavigation = failed;
 +    navigationClient.didFinishNavigation = finished;

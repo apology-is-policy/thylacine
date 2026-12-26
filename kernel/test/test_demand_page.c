@@ -486,6 +486,12 @@ static volatile int g_rev_gave_up;
 static struct AddrSpace *g_rev_probe_as = NULL;
 static int               g_rev_probe_ok = -1;
 
+// A sibling's fault on the same page while the read sleeps: it reads too, and installs the
+// leaf first. Set to the Proc; the stub takes that fault once.
+static struct Proc             *g_rev_sibling_proc = NULL;
+static const struct fault_info *g_rev_sibling_fi   = NULL;
+static enum fault_result        g_rev_sibling_got;
+
 static long rev_test_read(struct Spoor *c, void *buf, long n, s64 off) {
     (void)c;
     g_rev_read_calls++;
@@ -511,6 +517,11 @@ static long rev_test_read(struct Spoor *c, void *buf, long n, s64 off) {
         g_rev_probe_ok = addrspace_charge_pages(g_rev_probe_as, 1, false) ? 1 : 0;
         if (g_rev_probe_ok) addrspace_uncharge_pages(g_rev_probe_as, 1);
         g_rev_probe_as = NULL;           // probe ONCE
+    }
+    if (g_rev_sibling_proc) {
+        struct Proc *p = g_rev_sibling_proc;
+        g_rev_sibling_proc = NULL;       // ONCE: its own read comes here again
+        g_rev_sibling_got  = userland_demand_page(p, g_rev_sibling_fi);
     }
     if (g_rev_read_fail) return -1;
     long m = n;
@@ -1690,10 +1701,8 @@ void test_demand_page_lazy_decommit_refault(void) {
     TEST_ASSERT(burrow_lazy_slot_for_test(v, 2) != NULL, "slot 2 resident");
     TEST_ASSERT(burrow_lazy_slot_for_test(v, 3) == NULL, "slot 3 sparse");
 
-    // Decommit the whole 4-page range (under as->lock, like the syscall path).
-    spin_lock(&p->as->lock);
+    // Decommit the whole 4-page range.
     int drc = burrow_decommit(p, USER_VA, FOUR_PAGES);
-    spin_unlock(&p->as->lock);
     TEST_EXPECT_EQ(drc, 0, "decommit succeeds");
     TEST_EXPECT_EQ((u64)p->as->page_count, 0ull, "decommit uncharges the 3 resident pages");
     TEST_ASSERT(burrow_lazy_slot_for_test(v, 0) == NULL, "slot 0 released");
@@ -2017,8 +2026,7 @@ void test_demand_page_file_pages_charge_the_holder(void) {
     TEST_EXPECT_EQ(p->as->page_count - p->as->pgtable_pages, data0 + 2, "two file pages charged");
     TEST_EXPECT_EQ(p->as->file_pages, 2u, "file: 2");
 
-    // A re-fault on a mapped page charges nothing more: the install finds the
-    // leaf already there (1) and the charge taken for it goes back.
+    // A re-fault on a mapped page charges nothing: the leaf is found before an install.
     make_fi(&fi, USER_VA + 0x100, /*is_write=*/false, /*is_instr=*/true);
     TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_HANDLED, "page 0 re-faults");
     TEST_EXPECT_EQ(p->as->page_count - p->as->pgtable_pages, data0 + 2, "a re-fault charges nothing");
@@ -2064,6 +2072,79 @@ void test_demand_page_file_pages_charge_the_holder(void) {
 
     drop_proc(p);
     burrow_unref(v);
+}
+
+// A leaf that was charged for and does not go in is not paid for: a sibling's is there
+// already, or the space has room for the leaf and none for its table.
+void test_demand_page_file_leaf_not_installed_costs_nothing(void) {
+    static const size_t pages[2] = { 1, 8 };        // the single fill, and the cluster's
+    enum fault_result got[2], sibling[2], refused = FAULT_HANDLED, then = FAULT_UNHANDLED_USER;
+    u32  leaf[2], file[2], back[2], held = 0, short_file = 0, after = 0;
+    int  reads[2];
+    bool made = true, second = false;
+    g_rev_read_fail  = false;
+    g_rev_read_eof   = -1;
+    g_rev_read_chunk = 0;
+    for (u32 i = 0; i < 2 && made; i++) {
+        struct Proc *p = make_proc(), *q = i ? make_proc() : NULL;
+        struct Spoor *s = spoor_alloc(&g_rev_test_dev);
+        struct Burrow *v = s ? burrow_create_file(s, 0, pages[i] * ONE_PAGE, true) : NULL;
+        made = p && v && (!i || q) &&
+               burrow_map(p, v, USER_VA, pages[i] * ONE_PAGE, VMA_PROT_RX) == 0;
+        if (made) {
+            const u32 d0 = p->as->page_count - p->as->pgtable_pages;
+            struct fault_info fi;
+            make_fi(&fi, USER_VA, /*is_write=*/false, /*is_instr=*/true);
+            g_rev_sibling_got  = FAULT_UNHANDLED_USER;
+            g_rev_sibling_fi   = &fi;
+            g_rev_sibling_proc = p;
+            g_rev_read_calls   = 0;
+            got[i]     = userland_demand_page(p, &fi);
+            sibling[i] = g_rev_sibling_got;
+            reads[i]   = g_rev_read_calls;
+            leaf[i]    = p->as->page_count - p->as->pgtable_pages - d0;
+            file[i]    = p->as->file_pages;
+            struct Burrow *dead = NULL;
+            spin_lock(&p->as->lock);
+            (void)vma_detach_range_in(p->as, false, NULL, USER_VA, pages[i] * ONE_PAGE, 0, &dead);
+            spin_unlock(&p->as->lock);
+            burrow_free_deferred(dead);
+            back[i] = p->as->page_count - p->as->pgtable_pages - d0;
+        }
+        // The other: the page is resident, so nothing but the leaf and its tables is asked for.
+        second = made && q && burrow_map(q, v, USER_VA, pages[i] * ONE_PAGE, VMA_PROT_RX) == 0;
+        if (second) {
+            struct fault_info fi;
+            make_fi(&fi, USER_VA, /*is_write=*/false, /*is_instr=*/true);
+            const u32 budget = q->as->page_budget;
+            held = q->as->page_count;
+            q->as->page_budget = held + 1u;
+            refused    = userland_demand_page(q, &fi);
+            after      = q->as->page_count;
+            short_file = q->as->file_pages;
+            q->as->page_budget = budget;
+            then       = userland_demand_page(q, &fi);
+        }
+        if (p) drop_proc(p);
+        if (q) drop_proc(q);
+        if (v) burrow_unref(v);
+        else if (s) spoor_clunk(s);
+    }
+    g_rev_sibling_proc = NULL;
+    g_rev_sibling_fi   = NULL;
+    TEST_ASSERT(made && second, "fixture: three spaces with an image");
+    for (u32 i = 0; i < 2; i++) {
+        TEST_EXPECT_EQ(sibling[i], FAULT_HANDLED, "the sibling's fault puts the leaf in");
+        TEST_EXPECT_EQ(reads[i], 2, "premise: both read, so the first came to its install late");
+        TEST_EXPECT_EQ(got[i], FAULT_HANDLED, "and the first is served by it");
+        TEST_EXPECT_EQ(leaf[i], 1u, "one leaf is one page of the budget");
+        TEST_EXPECT_EQ(file[i], 1u, "and one of the file's");
+        TEST_EXPECT_EQ(back[i], 0u, "which the unmap gives back");
+    }
+    TEST_EXPECT_EQ(refused, FAULT_UNHANDLED_USER, "room for a leaf and none for its table: refused");
+    TEST_EXPECT_EQ(after, held, "the refused leaf costs nothing");
+    TEST_EXPECT_EQ(short_file, 0u, "nor is it counted as the file's");
+    TEST_EXPECT_EQ(then, FAULT_HANDLED, "control: with room for the table it goes in");
 }
 
 // =============================================================================
@@ -2130,7 +2211,7 @@ void test_demand_page_file_private_charges_its_payer(void) {
     bool payer_set = burrow_payer_for_test(v) == p->as;
     int  mrc       = burrow_map(p, v, USER_VA, V118_PAGES * ONE_PAGE, VMA_PROT_READ);
     struct Vma *vma = vma_lookup(p, USER_VA);
-    bool flagged   = vma && (vma->flags & VMA_FLAG_PAYER);
+    bool flagged   = vma && vma_pays(vma);
     burrow_unref(v);                      // the mapping holds it now
     const bool floored = v118_floor(p->as);
     const u32 d0 = v118_data(p->as);
@@ -2368,7 +2449,7 @@ void test_demand_page_file_private_holder_pays_leaves(void) {
     if (child) {
         q->as = child;
         cv = vma_lookup(q, USER_VA);
-        child_flagged = cv && (cv->flags & VMA_FLAG_PAYER);
+        child_flagged = cv && vma_pays(cv);
         dq0 = v118_data(child); fq0 = child->file_pages;
         rq  = v118_fault(q, 0);                       // the child mints
         dp1 = v118_data(p->as); dq1 = v118_data(child); fq1 = child->file_pages;
@@ -2396,7 +2477,7 @@ void test_demand_page_file_private_holder_pays_leaves(void) {
 
 // A dying payer lapses the record; the next faulter that mints becomes the
 // payer, charged the whole residency, and its own mappings of the image
-// become payer mappings (their charged leaves refunded and re-faulted).
+// become payer mappings (their charged leaves refunded where they are).
 void test_demand_page_file_private_payer_death_hands_over(void) {
     struct Proc *p = make_proc();
     struct Proc *q = make_proc();
@@ -2411,10 +2492,10 @@ void test_demand_page_file_private_payer_death_hands_over(void) {
 
     struct AddrSpace *child = addrspace_clone(p->as, false);
     struct AddrSpace *qown  = q->as;
-    u32 dq0 = 0, fq0 = 0, fq1 = 0, rec_lapsed = 0, dq2 = 0, fq2 = 0, rec2 = 0, dq3 = 0;
+    u32 dq0 = 0, fq0 = 0, fq1 = 0, rec_lapsed = 0, dq2 = 0, fq2 = 0, rec2 = 0, dq3 = 0, fq3 = 0;
     enum fault_result r1 = FAULT_UNHANDLED_USER, r2 = FAULT_UNHANDLED_USER,
                       r3 = FAULT_UNHANDLED_USER;
-    bool lapsed = false, handed = false, flagged = false, old_leaf_gone = false;
+    bool lapsed = false, handed = false, flagged = false, old_leaf_stays = false;
     if (child) {
         q->as = child;
         dq0 = v118_data(child); fq0 = child->file_pages;
@@ -2431,11 +2512,12 @@ void test_demand_page_file_private_payer_death_hands_over(void) {
         r2  = v118_fault(q, 64);                      // a mint into a lapsed record
         handed  = cb && burrow_payer_for_test(cb) == child;
         rec2    = cb ? burrow_payer_charge_pages_for_test(cb) : 0;
-        flagged = cv && (cv->flags & VMA_FLAG_PAYER);
-        old_leaf_gone = walk_to_l3_entry(child->pgtable_root, USER_VA + ONE_PAGE) == 0;
+        flagged = cv && vma_pays(cv);
+        old_leaf_stays = walk_to_l3_entry(child->pgtable_root, USER_VA + ONE_PAGE) != 0;
         dq2 = v118_data(child); fq2 = child->file_pages;
-        r3  = v118_fault(q, 1);                       // re-faults as a payer leaf
-        dq3 = v118_data(child);
+        r3  = burrow_protect(q, USER_VA + ONE_PAGE, ONE_PAGE, 0, false) == 0 ? FAULT_HANDLED
+                                                                            : FAULT_UNHANDLED_USER;
+        dq3 = v118_data(child); fq3 = child->file_pages;
         q->as = qown;
         addrspace_unref(child);                       // the last mapping: the free
     }
@@ -2454,11 +2536,11 @@ void test_demand_page_file_private_payer_death_hands_over(void) {
     TEST_ASSERT(handed, "the minting faulter became the payer");
     TEST_EXPECT_EQ(rec2, 129u, "the record: 65 inherited (64 pages, the node) + 64 minted");
     TEST_ASSERT(flagged, "the new payer's mapping became a payer mapping");
-    TEST_ASSERT(old_leaf_gone, "the adoption uninstalled the leaf it had paid for");
-    TEST_EXPECT_EQ(fq2, fq0, "and refunded it");
+    TEST_ASSERT(old_leaf_stays, "the leaf it had paid for stays");
+    TEST_EXPECT_EQ(fq2, fq0, "and is refunded");
     TEST_EXPECT_EQ(dq2, dq0 + 129u, "the new payer pays the whole residency, and no leaf");
-    TEST_EXPECT_EQ(r3, FAULT_HANDLED, "the refunded page re-faults");
-    TEST_EXPECT_EQ(dq3, dq2, "as a payer leaf, free");
+    TEST_EXPECT_EQ(r3, FAULT_HANDLED, "a protect takes that leaf out");
+    TEST_ASSERT(dq3 == dq2 && fq3 == fq2, "and refunds nothing: it was a payer's");
 }
 
 // Round 35 F2: a read-ahead mint can make the hand-over. The payer's space
@@ -2510,7 +2592,7 @@ void test_demand_page_file_private_readahead_hand_over_adopts(void) {
         g_v118_lapse_as = NULL;
         handed  = cb && burrow_payer_for_test(cb) == child;
         rec2    = cb ? burrow_payer_charge_pages_for_test(cb) : 0;
-        flagged = cv && (cv->flags & VMA_FLAG_PAYER);
+        flagged = cv && vma_pays(cv);
         dq2 = v118_data(child); fq2 = child->file_pages;
         v118_unfloor(child, cfl);
         q->as = qown;
@@ -2663,7 +2745,7 @@ void test_demand_page_file_private_node_hand_over_adopts(void) {
         dq0 = v118_data(child); fq0 = child->file_pages;
         struct Vma *cv = vma_lookup(q, USER_VA);
         struct Burrow *cb = cv ? cv->burrow : NULL;
-        flagged_before = cv && (cv->flags & VMA_FLAG_PAYER);
+        flagged_before = cv && vma_pays(cv);
         const u32 budget0 = p->as->page_budget;
         p->as->page_budget = p->as->page_count + 2u;  // a one-slot window: the single fill
         g_v124_lapse_as = p->as;
@@ -2674,7 +2756,7 @@ void test_demand_page_file_private_node_hand_over_adopts(void) {
         p->as->page_budget = budget0;
         handed  = cb && burrow_payer_for_test(cb) == child;
         rec     = cb ? burrow_payer_charge_pages_for_test(cb) : 0;
-        flagged = cv && (cv->flags & VMA_FLAG_PAYER);
+        flagged = cv && vma_pays(cv);
         dq1 = v118_data(child); fq1 = child->file_pages;
         v118_unfloor(child, cfl);
         q->as = qown;
@@ -2846,7 +2928,7 @@ void test_demand_page_file_cached_image_takes_no_payer(void) {
     bool no_payer = !v->payer_record && burrow_payer_for_test(v) == NULL;
     int mrc = burrow_map(p, v, USER_VA, V118_PAGES * ONE_PAGE, VMA_PROT_READ);
     struct Vma *vma = vma_lookup(p, USER_VA);
-    bool flagged = vma && (vma->flags & VMA_FLAG_PAYER);
+    bool flagged = vma && vma_pays(vma);
     const u32 d0 = v118_data(p->as), f0 = p->as->file_pages;
     enum fault_result r0 = v118_fault(p, 0);
     u32 d1 = v118_data(p->as), f1 = p->as->file_pages;

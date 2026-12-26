@@ -1,12 +1,12 @@
 ---
 id: lock-magazine-set
 type: lock
-title: "percpu_data.lock — one CPU's magazine sets"
+title: "percpu_data.lock — one CPU's magazine"
 kind: spin-irqsave
-guards: "one CPU's two magazine stacks (count + entries[]) at orders 0 and 9"
+guards: "one CPU's magazine: a stack of single pages (count + entries[])"
 orders-before: [lock-buddy-zone]
 created: 2026-10-21
-updated: 2026-10-27
+updated: 2026-12-25
 ---
 ## Discipline
 
@@ -37,7 +37,7 @@ spinlock in 2022 so a peer can drain them without an IPI. Operator vote,
 
 The pop or push, and a refill or drain-on-full: at most `MAGAZINE_SIZE/2`
 buddy calls, each taking and dropping the zone lock. A full drain holds
-it across at most `2 * MAGAZINE_SIZE` buddy frees. Never across page-field
+it across at most `MAGAZINE_SIZE` buddy frees. Never across page-field
 initialisation (that runs after release, on a page private to the caller).
 
 ## Prosecution

@@ -229,7 +229,8 @@ TROUBLE = re.compile(r'Failure$|FAILED  \]|(WARNING|ERROR): \w+Sanitizer|runtime
 
 
 def suite_run(out, program, only, limit, shard=None, first=False):
-    env = dict(os.environ, TSAN_OPTIONS='suppressions=%s' % (out.parent / 'webkit-ipc/tsan.supp'))
+    env = dict(os.environ, TSAN_OPTIONS='suppressions=%s' % (out.parent / 'webkit-ipc/tsan.supp'),
+               LSAN_OPTIONS='suppressions=%s' % (out.parent / 'webkit-ipc/lsan.supp'))
     # One test of this suite opens 800 connections, each with a thread, and ASan keeps a second stack for each.
     if 'ConnectionTestABBA' in only:
         env['ASAN_OPTIONS'] = 'detect_stack_use_after_return=0'

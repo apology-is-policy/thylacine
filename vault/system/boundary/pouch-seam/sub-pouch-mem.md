@@ -218,7 +218,7 @@ workload — tracked with the B-1 arc.
 - The prot normalisation: W implies R before the X check, so `PROT_WRITE |
   PROT_EXEC` is EACCES, never a silent RW.
 - `MAP_FIXED`'s two steps and the state between them; a range straddling a
-  hole is refused before the first page goes (`burrow_decommit_in`'s
+  hole is refused before the first page goes (`advise_release`'s
   admission pass, [[sub-kernel-burrow]]).
 - The madvise wrapper's single errno for the kernel's flat -1 (ENOMEM covers
   "a hole", "not anonymous", "below the window" alike — the native 84 keeps

@@ -16,7 +16,7 @@ cfgs:
   - "9p_client_buggy_bind_any_answer.cfg -- buggy: counterexample of BoundAtServer (a walk's fid bound whatever the answer was)"
 gate: "Run specs/check-9p-client.sh (each cfg's verdict by name, the counts pinned). Pre-commit buggy-cfg re-run for ANY change to tag/fid/outstanding semantics on the 9P surfaces (the standing spec-suspension terms keep existing-spec buggy cfgs as gates)."
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-25
 ---
 ## Abstraction
 
@@ -25,8 +25,8 @@ not depend on per-op semantics — the whole 9P2000.L family plus Stratum
 extensions ride the `io` kind). Deliberately beneath the model:
 
 - **Flow control** (#349): back-pressure appears only as `BoundedOutstanding`
-  send-precondition refusal; the EAGAIN/spill/self-pump/park machinery is not
-  modeled (prose + audit + [[gate-smp]]).
+  send-precondition refusal; the wait for a tag and for room before the build is
+  [[spec-send-room]]'s.
 - **The reader election** (#841): who drains the wire is below the
   abstraction — `ReceiveOp(t)` IS the ownerless drain, whoever performs it.
 - **Cross-session isolation**: the server's responsibility (Stratum's own

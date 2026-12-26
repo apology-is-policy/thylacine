@@ -1,6 +1,6 @@
-From ca8673d2809d66c0e046c7d7909d467f4f2b7777 Mon Sep 17 00:00:00 2001
+From c6ae699fc6f90c2866e6c4efd9551305d6e79aed Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 10:21:23 +0100
+Date: Sat, 26 Dec 2026 12:31:28 +0100
 Subject: [PATCH 11/12] thylacine: B-5 WebKit2: one program for every process,
  a page painted for its caller
 
@@ -28,24 +28,42 @@ libsoup's does: a page there is not asked for over http first.
 The network process closes its sessions' storage before it ends: only then do the
 databases in memory remove the files of their Blobs.
 
+One browser of a user keeps data at a time: its process holds $HOME/lib/webkit/lock
+for its life, and another one keeps nothing and says so. An area of local storage
+whose file cannot be read is not an empty one: those are deleted.
+
+The cache takes upstream's smallest size where nobody can say how much room there
+is, which was none at all, and counts its files as large as they are.
+
+A request that only the cache may answer fails when the cache has nothing. It went
+to the network, and the way back to a page that a form had sent for sent the form
+again: the engine asks in this way first, to know that it would.
+
+The list of hosts that asked for https takes 64 of one site, and makes room among
+the site's own.
+
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  .../WebKit/NetworkProcess/NetworkProcess.cpp  |  14 +-
  Source/WebKit/NetworkProcess/NetworkProcess.h |   2 +-
- .../cache/NetworkCacheStorage.cpp             |   6 +
- .../NetworkProcess/curl/HSTSPoliciesCurl.cpp  | 227 ++++++++++++++++++
- .../NetworkProcess/curl/HSTSPoliciesCurl.h    |  69 ++++++
- .../curl/NetworkDataTaskCurl.cpp              |  48 +++-
+ .../NetworkProcess/NetworkResourceLoader.cpp  |   4 +
+ .../NetworkProcess/cache/NetworkCache.cpp     |   5 +
+ .../cache/NetworkCacheFileSystem.cpp          |   4 +
+ .../cache/NetworkCacheStorage.cpp             |  12 +
+ .../NetworkProcess/curl/HSTSPoliciesCurl.cpp  | 242 ++++++++++++++++++
+ .../NetworkProcess/curl/HSTSPoliciesCurl.h    |  71 +++++
+ .../curl/NetworkDataTaskCurl.cpp              |  60 ++++-
  .../NetworkProcess/curl/NetworkDataTaskCurl.h |   3 +
  .../curl/NetworkProcessCurl.cpp               |  18 ++
  .../curl/NetworkSessionCurl.cpp               |   1 +
  .../NetworkProcess/curl/NetworkSessionCurl.h  |   6 +
  .../NetworkProcess/curl/WebSocketTaskCurl.cpp |   2 +-
+ .../storage/SQLiteStorageArea.cpp             |   5 +-
  Source/WebKit/Platform/Curl.cmake             |   1 +
  Source/WebKit/Platform/IPC/Connection.h       |   2 +-
  .../Platform/IPC/unix/ConnectionUnix.cpp      |   4 +-
- Source/WebKit/PlatformThylacine.cmake         | 124 ++++++++++
+ Source/WebKit/PlatformThylacine.cmake         | 124 +++++++++
  Source/WebKit/Shared/API/c/WKBase.h           |   2 +-
  Source/WebKit/Shared/NativeWebKeyboardEvent.h |   5 +
  Source/WebKit/Shared/NativeWebMouseEvent.h    |   5 +
@@ -57,8 +75,8 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../API/APIProcessPoolConfiguration.cpp       |   2 +-
  .../API/APIProcessPoolConfiguration.h         |   4 +-
  Source/WebKit/UIProcess/API/C/WKAPICast.h     |   2 +-
- .../C/thylacine/WKPagePrivateThylacine.cpp    | 162 +++++++++++++
- .../DrawingAreaProxyCoordinatedGraphics.cpp   |  42 ++++
+ .../C/thylacine/WKPagePrivateThylacine.cpp    | 162 ++++++++++++
+ .../DrawingAreaProxyCoordinatedGraphics.cpp   |  42 +++
  .../DrawingAreaProxyCoordinatedGraphics.h     |   6 +
  .../Launcher/thylacine/EngineProgram.h        |  35 +++
  .../thylacine/ProcessLauncherThylacine.cpp    | 158 ++++++++++++
@@ -70,7 +88,7 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../WebsiteData/WebsiteDataStore.cpp          |  18 +-
  .../UIProcess/WebsiteData/WebsiteDataStore.h  |   3 +
  .../WebsiteDataStoreConfiguration.cpp         |   3 +
- .../thylacine/WebsiteDataStoreThylacine.cpp   |  84 +++++++
+ .../thylacine/WebsiteDataStoreThylacine.cpp   | 111 ++++++++
  .../UIProcess/playstation/PageClientImpl.cpp  |  11 +
  .../UIProcess/playstation/PageClientImpl.h    |   3 +
  .../playstation/PlayStationWebView.cpp        |   4 +
@@ -90,7 +108,7 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../LayerTreeHostPlayStation.cpp              |   2 +-
  Source/WebKit/WebProcess/WebPage/WebPage.cpp  |   4 +-
  .../thylacine/WebProcessMainThylacine.cpp     |  63 +++++
- 59 files changed, 1448 insertions(+), 52 deletions(-)
+ 63 files changed, 1525 insertions(+), 55 deletions(-)
  create mode 100644 Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
  create mode 100644 Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
  create mode 100644 Source/WebKit/PlatformThylacine.cmake
@@ -178,15 +196,80 @@ index 815baec748..9b471b23ca 100644
      HashSet<String> hostNamesWithHSTSCache(PAL::SessionID) const;
      void deleteHSTSCacheForHostNames(PAL::SessionID, const Vector<String>&);
      void clearHSTSCache(PAL::SessionID, WallTime modifiedSince);
+diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
+index ebb8c4af92..027b1ff020 100644
+--- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
+@@ -406,6 +406,10 @@ bool NetworkResourceLoader::isLocalFileLoadAllowed(const URL& url)
+ 
+ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoad load)
+ {
++    // A redirect out of the cache brings the policy of the request that it was the answer to.
++    if (originalRequest().cachePolicy() == ResourceRequestCachePolicy::ReturnCacheDataDontLoad)
++        request.setCachePolicy(ResourceRequestCachePolicy::ReturnCacheDataDontLoad);
++
+ #if ENABLE(BLOCKING_OF_LOCAL_FILE_LOADS_WITHOUT_SANDBOX_EXTENSION)
+         if (request.url().protocolIsFile() && !isLocalFileLoadAllowed(request.url())) {
+             LOADER_RELEASE_LOG("startNetworkLoad: stop local file load because a sandbox extension is not provided");
+diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
+index 04b8521805..83f4ef3196 100644
+--- a/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
++++ b/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
+@@ -80,7 +80,12 @@ static size_t computeCapacity(CacheModel cacheModel, const String& cachePath)
+         *diskFreeSize /= KB * 1000;
+         return calculateURLCacheDiskCapacity(cacheModel, *diskFreeSize);
+     }
++#if PLATFORM(THYLACINE)
++    // Nobody tells how much room there is: as on a disk with little.
++    return calculateURLCacheDiskCapacity(cacheModel, 0);
++#else
+     return 0;
++#endif
+ }
+ 
+ RefPtr<Cache> Cache::open(NetworkProcess& networkProcess, const String& cachePath, OptionSet<CacheOption> options, PAL::SessionID sessionID)
+diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheFileSystem.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCacheFileSystem.cpp
+index a6d35607df..2c734ff147 100644
+--- a/Source/WebKit/NetworkProcess/cache/NetworkCacheFileSystem.cpp
++++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheFileSystem.cpp
+@@ -82,6 +82,10 @@ FileTimes fileTimes(const String& path)
+     auto createTime = FileSystem::fileCreationTime(path);
+     auto modifyTime = FileSystem::fileModificationTime(path);
+     return { valueOrDefault(createTime), valueOrDefault(modifyTime) };
++#else
++    // Nobody tells when a file was made. As new as its last use it is worth no more than any other, and a full cache drops a third of all at random.
++    auto modifyTime = valueOrDefault(FileSystem::fileModificationTime(path));
++    return { modifyTime, modifyTime };
+ #endif
+ }
+ 
 diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
-index eccd8b1303..f943d620c1 100644
+index eccd8b1303..014fb9d121 100644
 --- a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
 +++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
-@@ -1018,7 +1018,13 @@ void Storage::dispatchPendingWriteOperations()
+@@ -517,11 +517,17 @@ void Storage::synchronize()
+             }
+ 
+             ++recordCount;
++#if PLATFORM(THYLACINE)
++            // The bodies lie in the records, whatever their size.
++            recordsSize += FileSystem::fileSize(filePath).value_or(0);
++#endif
+ 
+             recordFilter->add(hash);
+         });
+ 
++#if !PLATFORM(THYLACINE)
+         recordsSize = estimateRecordsSize(recordCount, blobCount);
++#endif
+ 
+         m_blobStorage.synchronize();
+ 
+@@ -1018,7 +1024,13 @@ void Storage::dispatchPendingWriteOperations()
  
  bool Storage::shouldStoreBodyAsBlob(const Data& bodyData)
  {
-+#if OS(THYLACINE)
++#if PLATFORM(THYLACINE)
 +    // A blob is a file that its records share by hard links and that is filled through a shared map. There are neither: every body goes into its record.
 +    UNUSED_PARAM(bodyData);
 +    return false;
@@ -198,10 +281,10 @@ index eccd8b1303..f943d620c1 100644
  void Storage::dispatchWriteOperation(std::unique_ptr<WriteOperation> writeOperationPtr)
 diff --git a/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
 new file mode 100644
-index 0000000000..29228dd5aa
+index 0000000000..10214d1698
 --- /dev/null
 +++ b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.cpp
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,242 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -230,6 +313,7 @@ index 0000000000..29228dd5aa
 +#include "config.h"
 +#include "HSTSPoliciesCurl.h"
 +
++#include <WebCore/RegistrableDomain.h>
 +#include <wtf/FileSystem.h>
 +#include <wtf/StdLibExtras.h>
 +#include <wtf/text/MakeString.h>
@@ -239,6 +323,7 @@ index 0000000000..29228dd5aa
 +namespace WebKit {
 +
 +static constexpr size_t maximumHosts = 4096;
++static constexpr size_t maximumHostsPerSite = 64;
 +static constexpr unsigned maximumHostLength = 253;
 +static constexpr uint64_t maximumAge = 10ull * 365 * 24 * 60 * 60;
 +// Most answers of a host only move the end of its policy a little. The file follows when it is off by a tenth of the policy's length or by this much.
@@ -318,6 +403,25 @@ index 0000000000..29228dd5aa
 +    });
 +}
 +
++// Of the policies that count there is one fewer than the most: the one that ends first makes way for the next.
++void HSTSPolicies::makeRoom(size_t mostHosts, NOESCAPE const Function<bool(const String&)>& isCounted)
++{
++    size_t count = 0;
++    String first;
++    auto end = WallTime::infinity();
++    for (auto& entry : m_policies) {
++        if (!isCounted(entry.key))
++            continue;
++        ++count;
++        if (entry.value.expires < end) {
++            first = entry.key;
++            end = entry.value.expires;
++        }
++    }
++    if (count >= mostHosts)
++        m_policies.remove(first);
++}
++
 +void HSTSPolicies::didReceiveHeader(StringView hostView, StringView value)
 +{
 +    auto host = normalizedHost(hostView);
@@ -357,18 +461,12 @@ index 0000000000..29228dd5aa
 +    auto known = m_policies.find(host);
 +    if (known == m_policies.end()) {
 +        dropExpired();
-+        // Full: the policy that would end first makes room. A site cannot fill it, for only the address of the page itself counts.
-+        if (m_policies.size() >= maximumHosts) {
-+            String first;
-+            auto end = WallTime::infinity();
-+            for (auto& entry : m_policies) {
-+                if (entry.value.expires < end) {
-+                    first = entry.key;
-+                    end = entry.value.expires;
-+                }
-+            }
-+            m_policies.remove(first);
-+        }
++        // A site's pages can send each other through as many of its hosts as they like: they make room among themselves, and not among the others'.
++        auto site = WebCore::RegistrableDomain::uncheckedCreateFromHost(host).string();
++        makeRoom(maximumHostsPerSite, [&](auto& known) {
++            return known.endsWith(site) && (known.length() == site.length() || known[known.length() - site.length() - 1] == '.');
++        });
++        makeRoom(maximumHosts, [](auto&) { return true; });
 +        m_policies.set(host, policy);
 +        return save();
 +    }
@@ -431,10 +529,10 @@ index 0000000000..29228dd5aa
 +} // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
 new file mode 100644
-index 0000000000..68acdb1ef6
+index 0000000000..8fbcd3833f
 --- /dev/null
 +++ b/Source/WebKit/NetworkProcess/curl/HSTSPoliciesCurl.h
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,71 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -462,6 +560,7 @@ index 0000000000..68acdb1ef6
 +
 +#pragma once
 +
++#include <wtf/Function.h>
 +#include <wtf/HashMap.h>
 +#include <wtf/HashSet.h>
 +#include <wtf/Noncopyable.h>
@@ -498,6 +597,7 @@ index 0000000000..68acdb1ef6
 +    void load();
 +    void save();
 +    void dropExpired();
++    void makeRoom(size_t mostHosts, NOESCAPE const Function<bool(const String&)>& isCounted);
 +
 +    String m_path;
 +    HashMap<String, Policy> m_policies;
@@ -505,13 +605,23 @@ index 0000000000..68acdb1ef6
 +
 +} // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-index 0a2c25f815..8a8efc6126 100644
+index 0a2c25f815..02515ba484 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
 +++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-@@ -100,10 +100,53 @@ void NetworkDataTaskCurl::resume()
+@@ -100,10 +100,63 @@ void NetworkDataTaskCurl::resume()
  
      m_state = State::Running;
  
++    if (m_firstRequest.cachePolicy() == ResourceRequestCachePolicy::ReturnCacheDataDontLoad && m_firstRequest.url().protocolIsInHTTPFamily()) {
++        // The loader has asked the cache before it came here.
++        RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
++            if (m_state != State::Running || !m_client)
++                return;
++            m_client->didCompleteWithError(ResourceError { String(), 0, m_firstRequest.url(), "The cache has no answer, and the network was not to be asked."_s });
++        });
++        return;
++    }
++
 +    if (upgradeToHTTPS())
 +        return;
 +
@@ -562,7 +672,7 @@ index 0a2c25f815..8a8efc6126 100644
  void NetworkDataTaskCurl::cancel()
  {
      if (m_state == State::Canceling || m_state == State::Completed)
-@@ -168,6 +211,7 @@ void NetworkDataTaskCurl::curlDidReceiveResponse(CurlRequest& request, CurlRespo
+@@ -168,6 +221,7 @@ void NetworkDataTaskCurl::curlDidReceiveResponse(CurlRequest& request, CurlRespo
      m_response.setDeprecatedNetworkLoadMetrics(Box<NetworkLoadMetrics>::create(WTF::move(receivedResponse.networkLoadMetrics)));
  
      handleCookieHeaders(request.resourceRequest(), receivedResponse);
@@ -570,7 +680,7 @@ index 0a2c25f815..8a8efc6126 100644
  
      if (shouldStartHTTPRedirection()) {
          willPerformHTTPRedirection();
-@@ -350,6 +394,8 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
+@@ -350,6 +404,8 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
      if (!redirectedURL.hasFragmentIdentifier() && request.url().hasFragmentIdentifier())
          redirectedURL.setFragmentIdentifier(request.url().fragmentIdentifier());
      request.setURL(WTF::move(redirectedURL));
@@ -579,7 +689,14 @@ index 0a2c25f815..8a8efc6126 100644
  
      m_hasCrossOriginRedirect = m_hasCrossOriginRedirect || !SecurityOrigin::create(m_response.url())->canRequest(request.url(), WebCore::EmptyOriginAccessPatterns::singleton());
  
-@@ -557,7 +603,7 @@ void NetworkDataTaskCurl::handleCookieHeaders(const WebCore::ResourceRequest& re
+@@ -551,13 +607,13 @@ void NetworkDataTaskCurl::appendCookieHeader(WebCore::ResourceRequest& request)
+ 
+ void NetworkDataTaskCurl::handleCookieHeaders(const WebCore::ResourceRequest& request, const CurlResponse& response)
+ {
+-    static constexpr auto setCookieHeader = "set-cookie: "_s;
++    static constexpr auto setCookieHeader = "set-cookie:"_s;
+ 
+     if (auto* storageSession = m_session->networkStorageSession()) {
          for (auto header : response.headers) {
              if (header.startsWithIgnoringASCIICase(setCookieHeader)) {
                  String setCookieString = header.right(header.length() - setCookieHeader.length());
@@ -684,6 +801,30 @@ index d94cbabdd7..0fdc3fcdf4 100644
      }
  
      m_state = State::Opened;
+diff --git a/Source/WebKit/NetworkProcess/storage/SQLiteStorageArea.cpp b/Source/WebKit/NetworkProcess/storage/SQLiteStorageArea.cpp
+index 246315dc31..7cb11fa1a1 100644
+--- a/Source/WebKit/NetworkProcess/storage/SQLiteStorageArea.cpp
++++ b/Source/WebKit/NetworkProcess/storage/SQLiteStorageArea.cpp
+@@ -113,8 +113,9 @@ bool SQLiteStorageArea::isEmpty()
+     if (m_cache)
+         return m_cache->isEmpty();
+ 
++    // What cannot be read is not empty: the file of an empty area is deleted with it.
+     if (!prepareDatabase(ShouldCreateIfNotExists::No))
+-        return true;
++        return false;
+ 
+     if (!m_database)
+         return true;
+@@ -122,7 +123,7 @@ bool SQLiteStorageArea::isEmpty()
+     CheckedPtr statement = cachedStatement(StatementType::CountItems).get();
+     if (!statement || statement->step() != SQLITE_ROW) {
+         RELEASE_LOG_ERROR(Storage, "SQLiteStorageArea::isEmpty failed on executing statement (%d) - %" PUBLIC_LOG_STRING, m_database->lastError(), m_database->lastErrorMsg());
+-        return true;
++        return false;
+     }
+ 
+     return !statement->columnInt(0);
 diff --git a/Source/WebKit/Platform/Curl.cmake b/Source/WebKit/Platform/Curl.cmake
 index afa3e34d54..b8067bb739 100644
 --- a/Source/WebKit/Platform/Curl.cmake
@@ -1723,10 +1864,10 @@ index 9961b2bd88..0c60a4d069 100644
      setResourceMonitorThrottlerDirectory(WebsiteDataStore::defaultResourceMonitorThrottlerDirectory(m_baseDataDirectory));
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 new file mode 100644
-index 0000000000..2a333c4982
+index 0000000000..ea32e368e7
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,111 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1755,12 +1896,34 @@ index 0000000000..2a333c4982
 +#include "config.h"
 +#include "WebsiteDataStore.h"
 +
++#include <errno.h>
++#include <fcntl.h>
 +#include <mutex>
 +#include <stdlib.h>
++#include <sys/file.h>
 +#include <sys/stat.h>
++#include <unistd.h>
++#include <wtf/Assertions.h>
 +#include <wtf/FileSystem.h>
++#include <wtf/SafeStrerror.h>
 +
 +namespace WebKit {
++
++// One browser of a user at a time keeps what websites leave: SQLite holds each file alone here, and every other store counts on one writer. The lock ends
++// with this process, however that ends. The network's process of the last browser may be there for some seconds more: SQLiteDatabase::open waits for it.
++static bool isOursToKeep(const String& directory)
++{
++    auto path = FileSystem::fileSystemRepresentation(FileSystem::pathByAppendingComponent(directory, "lock"_s));
++    int descriptor = open(path.data(), O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR);
++    if (descriptor >= 0 && !flock(descriptor, LOCK_EX | LOCK_NB))
++        return true;
++
++    int error = errno;
++    WTFLogAlways("Nothing that websites leave is kept: %s: %s", path.data(), error == EWOULDBLOCK ? "another browser holds it" : safeStrerror(error).data());
++    if (descriptor >= 0)
++        close(descriptor);
++    return false;
++}
 +
 +static String underHome(const String& base, ASCIILiteral place, const String& name)
 +{
@@ -1772,12 +1935,17 @@ index 0000000000..2a333c4982
 +    if (home.isEmpty())
 +        return { };
 +    // What websites leave is nobody else's to read, and the files under this directory are made with the modes of any file.
++    static bool isKept = false;
 +    static std::once_flag onceFlag;
 +    std::call_once(onceFlag, [&] {
 +        auto library = FileSystem::pathByAppendingComponent(home, "lib"_s);
 +        FileSystem::makeAllDirectories(library);
-+        mkdir(FileSystem::fileSystemRepresentation(FileSystem::pathByAppendingComponent(library, "webkit"_s)).data(), S_IRWXU);
++        auto directory = FileSystem::pathByAppendingComponent(library, "webkit"_s);
++        mkdir(FileSystem::fileSystemRepresentation(directory).data(), S_IRWXU);
++        isKept = isOursToKeep(directory);
 +    });
++    if (!isKept)
++        return { };
 +    return FileSystem::pathByAppendingComponents(home, std::initializer_list<StringView> { "lib/webkit"_s, place, name });
 +}
 +

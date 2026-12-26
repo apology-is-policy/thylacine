@@ -145,8 +145,8 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
 // g_image_lock; the frees run outside it and may sleep. Returns how many files
 // that closed: an entry whose file something else still holds closes none. A file
 // whose other holder lets go in the same moment may be missed. One too many is
-// counted only where a last unmap on another CPU holds the image for a moment more,
-// which it does for a session nobody can walk on: no walk waits for that number.
+// counted where a last unmap or a fault on another CPU holds the image for a moment
+// more: a walk that waits for a fid then takes one look for nothing.
 int image_cache_reclaim_dev(int dc, u64 devno);
 
 #ifdef KERNEL_TESTS

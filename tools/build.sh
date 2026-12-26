@@ -351,14 +351,39 @@ recipe_text() {
         || { echo "==> a recipe of these is not in $script: $*" >&2; return 1; }
 }
 
-# What the sysroot is built from.
+# The compiler of the C library, the build host's own: what it says of itself, its directory
+# included, and its file. The file alone tells nothing where it is a small front of a shared library.
+host_compiler_sum() {
+    local clang="$LLVM_PREFIX/bin/clang" said
+    said="$("$clang" --version)" || return 1
+    { echo "$said"; shasum -a 256 < "$clang"; } | shasum -a 256 | cut -c1-64
+}
+
+# What the environment changes in the C library, and what it is set to now.
+sysroot_switches() {
+    if [[ "${POUCH_MALLOCNG_DIAG:-0}" == "1" ]]; then echo "POUCH_MALLOCNG_DIAG"; else echo none; fi
+}
+
+# What the sysroot is built from, and by what: libc.a by the host's compiler, libc.so by the fork's.
 sysroot_made_of() {
-    local source recipes
+    local source recipes host fork
     source="$(files_sum third_party/musl third_party/compiler-rt third_party/libsodium third_party/mesa-gl-headers usr/lib/pouch)" \
         && recipes="$(recipe_text apply_patch_exact build_sysroot build_compiler_rt build_libc_shared build_libsodium | shasum -a 256 | cut -c1-64)" \
+        && host="$(host_compiler_sum)" \
         || { echo "==> pouch sysroot: what it is built from could not be read" >&2; return 1; }
+    fork="$(fork_compiler_sum)" || fork=none
     echo "source $source"
     echo "recipes $recipes"
+    echo "compilers $host $fork"
+    echo "switches $(sysroot_switches)"
+}
+
+# The C library's headers and those that lie beside them, summed when build_sysroot has put the
+# last one there: ports install their own later (zlib's, SDL's), and those are no part of it. The
+# system call headers are no library's: nothing that is installed in the sysroot includes one.
+sysroot_headers_sum() {
+    ( cd "$BUILD_DIR/sysroot/include" && find . -type f ! -path './thyla/*' ! -path './c++/*' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256 ) \
+        | shasum -a 256 | cut -c1-64
 }
 
 # sysroot_is_stale — true (0) iff the pouch POSIX sysroot must be rebuilt: it
@@ -394,7 +419,10 @@ sysroot_is_stale() {
     [[ "$(cat "$BUILD_DIR/sysroot/.source-names" 2>/dev/null)" == "${SOURCE_NAMES[*]##*=}" ]] || return 0
     # Everything in the tree that it is built from, by content. A file's date says nothing when the
     # file came from another machine or an older commit, and nothing at all about a recipe.
-    [[ "$(cat "$BUILD_DIR/sysroot/.made-of" 2>/dev/null)" == "$(sysroot_made_of)" ]] || return 0
+    # What cannot be read is no input that has stayed the same, though a missing record is empty too.
+    local made; made="$(sysroot_made_of)" || return 0
+    [[ -n "$made" && "$(cat "$BUILD_DIR/sysroot/.made-of" 2>/dev/null)" == "$made" ]] || return 0
+    [[ -s "$BUILD_DIR/sysroot/.headers" ]] || return 0
     # The system call headers are copied, and nothing in the sysroot is built from them: a change
     # in them is a copy, not a new C library with everything that is linked with it.
     if ! diff -r "$REPO_ROOT/usr/lib/libt/include/thyla" "$BUILD_DIR/sysroot/include/thyla" > /dev/null 2>&1; then
@@ -1253,6 +1281,14 @@ DOSBOXCONF
         || { tail -20 "$BUILD_DIR/skip-verdict.log" >&2
              echo "==> skip verdict check FAILED -- see tools/test-skip-verdict.py" >&2
              echo "    and $BUILD_DIR/skip-verdict.log" >&2
+             exit 1; }
+
+    # The symbol table's second link (regen-halls-symtab.sh): it went on when the
+    # link failed, with no kernel left and exit 0. Under stand-ins; a second.
+    python3 "$REPO_ROOT/tools/test-regen-halls-symtab.py" --logs "$BUILD_DIR/regen-halls-symtab" \
+        > "$BUILD_DIR/regen-halls-symtab.log" 2>&1 \
+        || { tail -20 "$BUILD_DIR/regen-halls-symtab.log" >&2
+             echo "==> symbol table link check FAILED -- see tools/test-regen-halls-symtab.py" >&2
              exit 1; }
 }
 
@@ -3185,6 +3221,8 @@ build_sysroot() {
     echo "    seam      syscall table retargeted to the Thylacine ABI"
     printf '%s\n' "${SOURCE_NAMES[*]##*=}" > "$sysroot/.source-names"
     printf '%s\n' "$made" > "$sysroot/.made-of"
+    local headers; headers="$(sysroot_headers_sum)" || { echo "==> pouch sysroot: its headers could not be read" >&2; exit 1; }
+    printf '%s\n' "$headers" > "$sysroot/.headers"
     # Completion sentinel, LAST: the rm -rf at step 1 removed it, so its
     # presence certifies every install step above ran to the end.
     touch "$sysroot/.complete"
@@ -5358,7 +5396,9 @@ PAGEPAINT /webkit/pagepaint
 PAGETEST /webkit/tests/page.html
 PAGELOOP /webkit/tests/loop.html
 PAGEREACH /webkit/tests/reach.html
-PAGEKEEP /webkit/tests/keep.html"
+PAGEKEEP /webkit/tests/keep.html
+PAGEWORK /webkit/tests/keepworker.js
+PAGEHOLD /webkit/tests/hold.html"
     fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/var/icu_tests/bin/intltest" ]]; then
         bake_want="$bake_want
@@ -7371,9 +7411,13 @@ build_gnumake() {
 }
 
 # The compiler that everything linked with libc++ is built with: its bytes, because one that
-# was built again from another source has the same name and version.
+# was built again from another source has the same name and version. Fails without one.
 fork_compiler_sum() {
-    shasum -a 256 "${POUCH_CXX:-${LLVMFORK:-$HOME/projects/llvm-thylacine}/build/bin/clang++}" 2>/dev/null | cut -c1-64
+    local bin="${LLVMFORK:-$HOME/projects/llvm-thylacine}/build/bin"
+    local cc="${POUCH_CC:-$bin/clang}" cxx="${POUCH_CXX:-$bin/clang++}"
+    [[ -f "$cc" && -f "$cxx" ]] || return 1
+    if [[ "$cc" -ef "$cxx" ]]; then shasum -a 256 < "$cxx" | cut -c1-64; return; fi
+    { shasum -a 256 < "$cc" && shasum -a 256 < "$cxx"; } | shasum -a 256 | cut -c1-64
 }
 
 # What the C++ runtime takes from the LLVM fork. No part of it is in the compiler.
@@ -7395,17 +7439,18 @@ runtime_sources_sum() {
 # What the C++ runtime in the sysroot is built by. The sysroot itself is no part of it: a new
 # one has no runtime.
 libcxx_made_of() {
-    local recipe sources; recipe="$(recipe_text build_libcxx | shasum -a 256 | cut -c1-64)" || return 1
-    sources="$(runtime_sources_sum)" || return 1
+    local recipe sources compiler; recipe="$(recipe_text build_libcxx | shasum -a 256 | cut -c1-64)" || return 1
+    sources="$(runtime_sources_sum)" && compiler="$(fork_compiler_sum)" || return 1
     echo "recipe $recipe"
     echo "sources $sources"
-    echo "compiler $(fork_compiler_sum)"
+    echo "compiler $compiler"
 }
 
 libcxx_is_stale() {
-    local sysroot="$BUILD_DIR/sysroot"
+    local sysroot="$BUILD_DIR/sysroot" made
     [[ -f "$sysroot/lib/libc++.a" && -f "$sysroot/include/c++/v1/__config_site" ]] || return 0
-    [[ "$(cat "$sysroot/.libcxx-made-of" 2>/dev/null)" != "$(libcxx_made_of)" ]]
+    made="$(libcxx_made_of)" && [[ -n "$made" ]] || return 0
+    [[ "$(cat "$sysroot/.libcxx-made-of" 2>/dev/null)" != "$made" ]]
 }
 
 # The C library and the C++ runtime of this tree and this compiler are in the sysroot, whatever
@@ -7797,7 +7842,7 @@ build_icu() {
     # The reuse test compares the flags too: a stage built under other flags is
     # not up to date because its files are newer than their inputs.
     local stamp="$stage/.thylacine-config"
-    local recipe; recipe="$(recipe_sum build_icu)" || exit 1
+    local recipe; recipe="$(recipe_sum_cxx build_icu)" || exit 1
     local want_stamp="$recipe | $tflags | $cflags | $cxxflags | ${cfgargs[*]}"
 
     if [[ -f "$stage/lib/libicuuc.a" && -f "$stage/lib/libicui18n.a" && -f "$stage/lib/libicudata.a" \
@@ -7896,7 +7941,7 @@ cmake_lib() {
         fi
     done
     local -a common=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON )
-    local recipe; recipe="$(recipe_sum cmake_lib "${FUNCNAME[1]}")" || exit 1
+    local recipe; recipe="$(recipe_sum_cxx cmake_lib "${FUNCNAME[1]}")" || exit 1
     local want_stamp="$sha | $patch_sums | ${extras[*]-} | $dep_sums| $recipe | ${common[*]} | $*"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" \
@@ -8102,7 +8147,7 @@ endian = 'little'
     dep_sums="$(for d in "${pcdirs[@]}"; do find "$d" "$d/.." -maxdepth 1 -type f \( -name '*.pc' -o -name '*.a' \); done \
                 | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')"
     cross_sum="$(printf '%s' "$cross" | shasum -a 256 | awk '{print $1}')"
-    local recipe; recipe="$(recipe_sum meson_tool meson_lib "${FUNCNAME[1]}")" || exit 1
+    local recipe; recipe="$(recipe_sum_cxx meson_tool meson_lib "${FUNCNAME[1]}")" || exit 1
     local want_stamp="$sha | $patch_sums | meson $MESON_VER | $recipe | cross $cross_sum | deps $dep_sums | ${prefix:+prefix $prefix | }$*"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" ]]; then
@@ -8425,12 +8470,19 @@ need_source() {
 }
 
 # The recipes NAMED, the compiler and the sysroot's headers, for the stamp of a library's stage:
-# with another of these the same source gives another library. The system call headers are no
-# library's: nothing that is installed in the sysroot includes one.
+# with another of these the same source gives another library. The headers as build_sysroot summed
+# them, not as they lie there now: a port that installs its own beside them later (zlib) would have
+# every library that was built before it built again. Who links libz.a has its bytes in the stamp.
 recipe_sum() {
-    { recipe_text "$@" && fork_compiler_sum \
-        && ( cd "$BUILD_DIR/sysroot/include" && find . -type f ! -path './thyla/*' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256 ); } \
-        | shasum -a 256 | cut -c1-64
+    { recipe_text "$@" && fork_compiler_sum && grep -s . "$BUILD_DIR/sysroot/.headers"; } | shasum -a 256 | cut -c1-64 \
+        || { echo "==> what $* works with could not be read" >&2; return 1; }
+}
+
+# The same for a recipe that has a C++ compiler: the C++ runtime's headers are an input then.
+recipe_sum_cxx() {
+    local sum; sum="$(recipe_sum "$@")" || return 1
+    { echo "$sum" && grep -s . "$BUILD_DIR/sysroot/.libcxx-made-of"; } | shasum -a 256 | cut -c1-64 \
+        || { echo "==> $*: no C++ runtime in $BUILD_DIR/sysroot" >&2; return 1; }
 }
 
 # libpsl, for curl's cookies and WebKit's: the public suffix list compiled in.
@@ -9082,6 +9134,8 @@ ISBSYMS
 # compiler, and those files are the series' too. Prints why not.
 fork_compiler_ok() {
     local fork="$1" said commit base have want other
+    [[ -z "${POUCH_CC:-}" || "$POUCH_CC" -ef "$fork/build/bin/clang" ]] && [[ -z "${POUCH_CXX:-}" || "$POUCH_CXX" -ef "$fork/build/bin/clang++" ]] \
+        || { echo "POUCH_CC and POUCH_CXX name another one for the C++ runtime: ${POUCH_CC:-} ${POUCH_CXX:-}"; return 1; }
     said="$("$fork/build/bin/clang++" --version)" || { echo "its clang++ does not run"; return 1; }
     commit="$(sed -nE '1s/^clang version .* ([0-9a-f]{40})\)$/\1/p' <<< "$said")"
     [[ -n "$commit" ]] || { echo "its clang++ does not name the commit that it was built from"; return 1; }
@@ -9099,14 +9153,20 @@ fork_llvm_base() {
     awk '/^\[/ { on = ($0 == "[fork.llvm]") } on && $1 == "base" { gsub(/"/, "", $3); print $3; n++ } END { exit (n != 1) }' "$REPO_ROOT/tools/build-manifest.toml"
 }
 
-# The build directory of a program of the engine. Ninja asks for dates and commands and not for
-# the compiler's bytes, so what another compiler left there goes. CMake keeps every option it
-# was ever told or chose by itself: both programs are configured with --fresh.
+# webkit_build_dir DIR MADE -- the build directory of a program of the engine, which is made of MADE.
+# Ninja asks for dates and commands: not for the compiler's bytes, and a library's header has the
+# date that its tarball gave it, which is older than the objects of the header before it. So what was
+# built with another compiler or other libraries goes. The engine's own files are left to ninja: git
+# dates them when it writes them. CMake keeps every option it was ever told or chose by itself: both
+# programs are configured with --fresh.
 webkit_build_dir() {
-    local bdir="$1" compiler; compiler="$(fork_compiler_sum)"
-    if [[ -d "$bdir" && "$(cat "$bdir/.compiler" 2>/dev/null)" != "$compiler" ]]; then rm -rf "$bdir"; fi
+    local bdir="$1" compiler with
+    compiler="$(fork_compiler_sum)" && with="$(grep -Ev '^(webkit|port|arguments) ' <<< "$2")" \
+        || { echo "==> webkit: what $bdir is built with could not be read" >&2; exit 1; }
+    with="$with"$'\n'"by $compiler"
+    if [[ -d "$bdir" && "$(cat "$bdir/.built-with" 2>/dev/null)" != "$with" ]]; then rm -rf "$bdir"; fi
     mkdir -p "$bdir"
-    echo "$compiler" > "$bdir/.compiler"
+    echo "$with" > "$bdir/.built-with"
 }
 
 build_jsc() {
@@ -9151,7 +9211,7 @@ build_jsc() {
     local out="$bdir/bin/jsc"
     echo "==> building JavaScriptCore (WebKit $WEBKIT_PIN, PORT=JSCOnly, static, every tier built and on, -j$jobs)"
     mkdir -p "$stage"
-    webkit_build_dir "$bdir"
+    webkit_build_dir "$bdir" "$made"
     # Ninja's depfiles name the sysroot's headers too.
     cmake --fresh -S "$wk" -B "$bdir" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="$REPO_ROOT/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
@@ -9217,7 +9277,9 @@ build_nogl() {
 # work on a small machine and may come from another one, so its stage carries this and the bake
 # compares: a program of another port, by another compiler, or over another C library, OpenSSL
 # or curl than this tree's is no part of an image. The stage adds the program's own sum: the
-# record of one program says nothing about another that was copied over it.
+# record of one program says nothing about another that was copied over it. No line may say
+# anything of the machine: the C library in it was compiled by that machine's own clang, whose
+# sum stands in the sysroot's record and not here.
 webkit_made_of() {
     local fns pins base recipes port pouch compiler libraries lib
     local -a libs=() trees=()
@@ -9248,6 +9310,7 @@ webkit_made_of() {
     echo "compiler $(shasum -a 256 <<< "$base $compiler" | cut -c1-64)"
     echo "libraries $(shasum -a 256 <<< "$pins $libraries" | cut -c1-64)"
     echo "recipes $(shasum -a 256 <<< "$recipes" | cut -c1-64)"
+    echo "switches $(sysroot_switches)"
     echo "arguments ${WEBKIT_CMAKE_ARGS:-none}"
 }
 
@@ -9282,8 +9345,9 @@ webkit_stage_fits() {
     webkit_staged pagepaint \
         || { echo "    build it again ('tools/build.sh webkit'), or take it out of the stage" >&2; exit 1; }
     # The pages it is tried on are no part of it: this tree's, at every bake.
+    rm -rf "${stage:?}/tests"
     mkdir -p "$stage/tests"
-    cp "$REPO_ROOT"/usr/ports/webkit/tests/*.html "$stage/tests/"
+    cp "$REPO_ROOT"/usr/ports/webkit/tests/* "$stage/tests/"
     ledger "webkit (the engine): STAGED -> $stage/pagepaint (baked at /webkit/pagepaint)"
 }
 
@@ -9326,7 +9390,7 @@ build_webkit() {
 
     echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, pagepaint; static, -j$jobs)"
     mkdir -p "$stage"
-    webkit_build_dir "$bdir"
+    webkit_build_dir "$bdir" "$made"
     # Half of the stages are installed under /usr, the others under /, and the platform file
     # names neither: without the prefix path cmake looks at the top of each root for no library.
     cmake --fresh -S "$wk" -B "$bdir" -G Ninja \

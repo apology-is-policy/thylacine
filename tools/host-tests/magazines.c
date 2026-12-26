@@ -143,8 +143,8 @@ static bool scene(int parked,void (*gap)(void)) {
 }
 static bool scenes(void) {
     return scene(8,NULL)      // a peer has parked pages: the drain brings them
-        && scene(0,give)      // the only page comes back in the gap: into the zone, not a set
-        && scene(8,own);      // a peer allocates in the gap: it takes one page, not half a set
+        && scene(0,give)      // the only page comes back in the gap: into the zone, not a magazine
+        && scene(8,own);      // a peer allocates in the gap: it takes one page, not half a magazine
 }
 #else
 static bool scenes(void) {return true;}

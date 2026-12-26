@@ -9,7 +9,7 @@ guarded-by: []
 validated-by: [gate-smp]
 locks: [lock-kmem-cache, lock-cache-list, lock-buddy-zone]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -67,8 +67,8 @@ structs; requests above `SLUB_MAX_OBJECT_SIZE` (2048) bypass to
 
 ## Mechanism
 
-Alloc: pop the cache's first partial slab (or `slab_new` from the
-buddy), pop its freelist head, bump the inuse count; a now-full slab
+Alloc: pop the cache's first partial slab (or `slab_new`, a page from
+`alloc_pages`, which gets the caller's `KP_NOWAIT` and no other flag), pop its freelist head, bump the inuse count; a now-full slab
 moves partial → full (**F33** — the explicit full list exists
 precisely because untracked full slabs leaked at destroy). Free:
 push onto the slab freelist; full → partial on the transition;

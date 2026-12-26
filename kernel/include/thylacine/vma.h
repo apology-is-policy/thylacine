@@ -70,25 +70,13 @@ struct Thread;
 // setup path may stamp it, never registration of an ordinary user I/O buffer.
 #define VMA_FLAG_PRIVATE_RING (1u << 2)
 
-// VMA_FLAG_PAYER (votes 118 + 119; ARCH 25.4, the REVENANT private-page charge
-// addendum and the LINEAGE shared anonymous memory addendum): this VMA maps a
-// Burrow with a payer record -- a PRIVATE FILE one or an ANON_SHARED one --
-// into the space that pays for its pages, so its leaves are not charged (the
-// mint was) and their uninstall refunds nothing. Set on a FRESH mapping into the payer's own space
-// (vma_payer_mark_fresh) or by vma_payer_adopt_in, which first
-// uninstalls -- and so refunds -- every leaf the space holds into the Burrow.
-// A split piece copies it (the piece's leaves were installed under it); a
-// fork's child does not get it (clone_one_vma keeps only the ceiling), and
-// it is never derived onto an existing mapping, whose leaves were charged.
-#define VMA_FLAG_PAYER   (1u << 3)
-
 // VMA_FLAG_WHOLE (I-32): this VMA maps an eager block whose pages the space paid for,
 // all of them, though no record on the Burrow names it: a fork's child, which shares the
 // block its parent's record names, and an executable's segment. A cut copies it, a
 // clone sets it anew, and the range detach gives the block's pages back with the space's
 // last mapping of it, whoever holds the block by a handle: such a mapping can never be
 // written, and a ring registers only what can, so the handle is not this space's.
-#define VMA_FLAG_WHOLE   (1u << 4)
+#define VMA_FLAG_WHOLE   (1u << 3)
 
 // The permission CEILING (B-1a; ARCH 6.5 "The permission ceiling"; I-12): bits
 // 8..10 of `flags` hold the VMA_PROT_* set this mapping may never be raised past.
@@ -110,7 +98,7 @@ struct Thread;
 #define VMA_FLAG_MAX_SHIFT  8
 #define VMA_FLAG_MAX_MASK   (7u << VMA_FLAG_MAX_SHIFT)
 #define VMA_FLAG_STATE_MASK (VMA_FLAG_SHARED_IN | VMA_FLAG_COW | VMA_FLAG_PRIVATE_RING | \
-                             VMA_FLAG_PAYER | VMA_FLAG_WHOLE)
+                             VMA_FLAG_WHOLE)
 
 // VMA_MAGIC at offset 0 — SLUB freelist clobber defense (mirrors
 // struct Proc / struct Thread / struct Burrow / struct Handle pattern).
@@ -138,30 +126,42 @@ _Static_assert(sizeof(struct Vma) == 64,
 _Static_assert(__builtin_offsetof(struct Vma, magic) == 0,
                "magic must be at offset 0 for SLUB freelist clobber defense");
 
-// The descriptor of a mapping whose Burrow names its futexes (Burrow.futex_id): the
-// same, with a second pair of links, which join a space's few such mappings so that a
-// futex call searches those and not the whole space. vma_alloc chooses by the Burrow,
-// so a Vma of such a Burrow is always one of these; an ordinary mapping keeps to one
-// cache line. The links are part of the descriptor because a mapping can be cut in two
-// where nothing may fail.
-struct KeyedVma {
-    struct Vma       v;
-    struct KeyedVma *knext;
-    struct KeyedVma *kprev;
+// What a space has in one Burrow that it may have to pay for: an eager block
+// (BURROW_TYPE_ANON), or a Burrow with a payer record (Burrow.payer_record: a private
+// image, shared anonymous memory). The pieces that a detach or a protect cut from one
+// mapping have one stake between them, and nothing maps such a Burrow into a space twice,
+// but as somebody's share, which cannot be cut. So these are answered in one step, however
+// many pieces there are:
+//   - whether a mapping that goes is the space's last of a block, which gives back what
+//     the space paid for it (I-32);
+//   - whether a clone is at the first piece of it, for which the child pays;
+//   - what the space has paid for single leaves, which a hand-over gives back (votes 117
+//     to 119; ARCH 25.4). A fault makes that one, with interrupts masked.
+// Under as->lock, as the list is.
+struct Stake {
+    struct Stake *twin;     // the child's, while addrspace_clone makes it; else NULL
+    u32           pieces;   // the mappings that have this stake
+    u32           leaves;   // the leaves installed that the space was charged for, one each
+    bool          pays;     // the space is the record's payer: its mints were charged, and
+                            // its leaves are not. Never taken back while the space lives.
 };
 
-// The descriptor of a mapping of an eager block (BURROW_TYPE_ANON, fixed at the block's
-// birth): the same, and a place in the ring of this space's pieces of that block, in the
-// order of their addresses. They are one mapping that a detach or a protect cut: nothing
-// maps a block into a space twice, but as somebody's share, which cannot be cut and so
-// stands alone. So a mapping that goes knows without a search whether it is the space's
-// last, which gives back what the space paid for the block (I-32), and a clone knows the
-// first, for which the child pays. Under as->lock, as the list is.
-struct BlockVma {
-    struct Vma       v;
-    struct BlockVma *bnext;     // itself, when it is the only one
-    struct BlockVma *bprev;
-    struct BlockVma *twin;      // the child's, while addrspace_clone makes it; else NULL
+// The descriptor of such a mapping. vma_alloc chooses the descriptor by the Burrow, whose
+// type, record and futex_id are fixed before anything can map it; an ordinary mapping
+// keeps to one cache line.
+struct StakeVma {
+    struct Vma    v;
+    struct Stake *stake;
+};
+
+// The descriptor of a mapping whose Burrow names its futexes (Burrow.futex_id): the
+// same (a waterhole's stake is NULL), with a second pair of links, which join a space's
+// few such mappings so that a futex call searches those and not the whole space. The links
+// are part of the descriptor because a mapping can be cut in two where nothing may fail.
+struct KeyedVma {
+    struct StakeVma  s;
+    struct KeyedVma *knext;
+    struct KeyedVma *kprev;
 };
 
 // What `v` was counted for against its space's shared-in limit, and so what its
@@ -361,10 +361,47 @@ void vma_drain(struct Proc *p);
 // Burrows whose last mapping went, for the caller to hand to
 // burrow_free_deferred AFTER the unlock (a FILE Burrow's free may sleep).
 //
-// CALLER MUST HOLD as->lock.
+// CALLER MUST HOLD as->lock. The whole release is in that hold, so this form is for a
+// range the caller knows to be short; a program's own range goes through vma_unmap_in.
 int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                         u64 vaddr, u64 length, u32 extra_vmas,
                         struct Burrow **out_dead);
+
+// What an unmap took from its addresses and has still to give back. It lives with the
+// call, which does not return before burrow_gone_end has emptied it.
+struct vma_gone {
+    struct Burrow   *dead;      // whose last mapping went: burrow_free_deferred
+    struct Vma      *leaving;   // mappings in no list of the space, linked by `next`
+    struct vma_gone *next;      // AddrSpace.leaving
+    u64              tables;    // from here to tables_end empty tables are still linked
+    u64              tables_end;
+    bool             settles;   // the detach had a payer
+    bool             linked;    // in AddrSpace.leaving: set by the unmap, cleared by the call
+};
+
+// The same detach for a range of any length: one hold decides, takes the range from its
+// addresses and re-shapes, all as above, but releases SCHED_LOOP_STRIDE pages at most. A
+// mapping past that leaves the list as it is, with its pages, its charge and its hold on
+// the Burrow; a mapping the range cuts leaves in part, as a mapping of its own. So
+// NoOrphan holds with `leaving` counted among the mappings (capacity.tla, Unmap and
+// ReleaseLeft), and two calls have to know of it:
+//   - the anonymous merge, which would map the slots of a page that is leaving, extends no
+//     Burrow that has more mappings than the list shows (burrow_lazy_extend);
+//   - a fork copies whole Burrows, so it finishes what is leaving first
+//     (burrow_fork_ahead).
+// With no struct for a part, that part is released in the hold. A shared-in mapping never
+// leaves, for its sharer's teardown looks for it in the list or not at all; nor does a
+// device window, whose claim is free when the unmap returns. The leaves of either go in the
+// hold, and past GONE_TABLES the tables they empty after it.
+#define GONE_TABLES 64u
+//
+// *out is written on every path. Caller holds as->lock, then calls burrow_gone_end.
+int vma_unmap_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
+                 u64 vaddr, u64 length, struct vma_gone *out);
+
+// Releases SCHED_LOOP_STRIDE pages of what is leaving, a mapping with none counting for
+// one. False when nothing is left. Caller holds as->lock, and frees *dead after it.
+bool vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct Burrow **dead);
 
 // DISTRO D-3b / B-1a': place a mapping at a CHOSEN address over whatever is
 // there. The MAP_FIXED primitive: musl's map_library reserves a whole-span
@@ -382,11 +419,18 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
 // are refused by vma_alloc as NOMEM, so I-12 needs no separate gate here).
 // `*out_free` (mandatory; written on every path) receives the dead-Burrow chain
 // for burrow_free_deferred AFTER the unlock. CALLER MUST HOLD as->lock --
-// burrow_map_fixed_in is the wrapper callers outside vma.c use.
+// burrow_map_fixed is the wrapper callers outside vma.c use.
 int vma_replace_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                          u64 vaddr, u64 length,
                          struct Burrow *nb, u32 prot, u64 nb_offset,
                          struct Burrow **out_free);
+
+// The same over a range of any length (vma_unmap_in): what was there may be leaving still
+// when the new mapping stands.
+int vma_replace_gone_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
+                        u64 vaddr, u64 length,
+                        struct Burrow *nb, u32 prot, u64 nb_offset,
+                        struct vma_gone *out);
 
 // LINEAGE L-2: the same four operations, addressed by AddrSpace instead of by
 // Proc. The Proc-taking forms above are thin wrappers over these -- they resolve
@@ -444,15 +488,19 @@ struct Vma *vma_next_overlap_in(struct AddrSpace *as, u64 lo, u64 hi);
 // as->lock. An empty range is not mapped.
 bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi);
 
-// B-1a' audit F8: clear the leaves of [lo, hi) mapping by mapping, so each
-// leaf's refund lands on the right counter: a FILE mapping's pages are the
-// Image cache's, charged to this space per leaf installed (the holder reading)
-// and refunded here per leaf cleared; every other type's pages settle with
-// their own release. Tables the range empties are reclaimed
-// (mmu_uninstall_user_range). Returns the leaves cleared. CALLER MUST HOLD
-// as->lock; the range may cover holes and mappings of any type. A payer
-// mapping of a private image (VMA_FLAG_PAYER) refunds no leaf: none was
-// charged (vote 118).
+// The charge of one leaf that a fault installs in `v`, and its return, `n` at a time: a
+// FILE mapping's (B-1a' audit F8: the pages are the Image cache's, the mapping is the
+// holder's) and a shared anonymous one's (votes 117 + 119). Nothing for any other type,
+// whose pages settle with their own release, nor in a space that pays for the Burrow
+// (Stake.pays), whose mints were charged. The charge is false when the space has no room.
+// CALLER HOLDS as->lock.
+bool vma_leaf_charge_in(struct AddrSpace *as, struct Vma *v, bool exempt);
+void vma_leaves_refund_in(struct AddrSpace *as, const struct Vma *v, u32 n);
+
+// Clear the leaves of [lo, hi) mapping by mapping, so each leaf's refund lands on the
+// right counter. Tables the range empties are reclaimed (mmu_uninstall_user_range).
+// Returns the leaves cleared. CALLER MUST HOLD as->lock; the range may cover holes and
+// mappings of any type.
 long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi);
 
 // The part of that which is `v`'s, for a caller that walks the range itself: a walk from
@@ -463,20 +511,23 @@ long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64
 // CALLER holds as->lock, or a space nobody else has.
 void vma_paid_whole_in(struct AddrSpace *as, u64 vaddr);
 
-// For addrspace_clone, of a mapping of an eager block: whether it is the first of its
-// space's pieces; to put the child's piece `nv` in the child's ring, piece after piece in
-// the order of the addresses; and to forget the child's again, whatever became of it.
-bool vma_block_first(const struct Vma *v);
-void vma_block_cloned(struct Vma *v, struct Vma *nv);
-void vma_block_clone_done(struct Vma *v);
+// For addrspace_clone, which goes through a space's mappings in the order of their
+// addresses: the child's mapping of `b` where `v` is, in no list yet, whose stake is the
+// one of the child's pieces before it (`b` is v's Burrow, or a copy-on-write clone, which
+// has none); whether no piece of v's Burrow has been cloned yet; and to forget the child's
+// stake again, whatever became of it. Under the source's lock.
+struct Vma *vma_alloc_clone(const struct Vma *v, struct Burrow *b);
+bool vma_clone_first(const struct Vma *v);
+void vma_clone_done(struct Vma *v);
 
-// Vote 118. vma_payer_mark_fresh: `v` was just allocated and holds no
-// leaf; flag it if it maps a private image into that image's payer `as`.
-// vma_payer_adopt_in: `as` has become the payer of private image `b` (a
-// hand-over); uninstall every leaf of each of its unflagged mappings of `b`
-// (each refunded, it was charged) and flag them. CALLER HOLDS as->lock.
+// Votes 118 + 119. vma_pays: whether the space pays for the pages behind `v` by their
+// Burrow's record. vma_payer_mark_fresh: `v` was just allocated and holds no leaf; `as`
+// may be the payer already. vma_payer_adopt_in: `as` has become the payer of v's Burrow (a
+// hand-over): what it paid for single leaves goes back. The leaves stay, and are the
+// payer's from here on. CALLER HOLDS as->lock.
+bool vma_pays(const struct Vma *v);
 void vma_payer_mark_fresh(struct AddrSpace *as, struct Vma *v);
-void vma_payer_adopt_in(struct AddrSpace *as, struct Burrow *b);
+void vma_payer_adopt_in(struct AddrSpace *as, struct Vma *v);
 void        vma_drain_in(struct AddrSpace *as);
 
 // B-1a: the permission change (ARCH 6.5 "The permission ceiling"). Move every

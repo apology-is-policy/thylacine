@@ -7,7 +7,9 @@ from pathlib import Path
 import argparse,importlib.util,os,shlex,subprocess,tempfile,re
 ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('host_sanitizer_cc',ROOT/'tools/host-sanitizer-cc.py');sanitizer_cc=importlib.util.module_from_spec(spec);spec.loader.exec_module(sanitizer_cc)
-NAMES=['client_lock','client_unlock','map_error','client_copy','client_owner','client_register','client_unregister','client_death_status_locked','client_mark_dead_locked','client_send_progress_signal','client_frame_pushed_locked','client_orphan_fid_locked','ownerless_dispatch_locked','client_fill_into_locked','client_apply_reply_locked','demux_frame_locked','p9_client_async_error','p9_client_submit_async','p9_client_progress_bind','p9_client_progress_abort','p9_client_progress_step','p9_client_init_storage','p9_client_init','p9_client_init_preallocated','p9_client_destroy','p9_client_handshake','p9_client_read_most','client_await_tag_locked','p9_client_read']
+NAMES=['client_lock','client_unlock','map_error','client_copy','client_owner','client_register','client_unregister','client_death_status_locked','client_mark_dead_locked','client_send_progress_signal','client_frame_pushed_locked','client_orphan_fid_locked','ownerless_dispatch_locked','client_fill_into_locked','client_apply_reply_locked','demux_frame_locked','p9_client_async_error','client_frame_cap','p9_client_submit_async','p9_client_progress_bind','p9_client_progress_abort','p9_client_progress_step','p9_client_init_storage','p9_client_init','p9_client_init_preallocated','p9_client_destroy','client_frame_most','client_room_seen_locked','client_await_frame_locked','client_await_send_locked','p9_client_handshake','p9_client_read_most','p9_client_read']
+# What those functions take from the file beside each other.
+MACROS=['P9_FRAME_FIXED','P9_MEMORY_ASK_NS']
 MUTANTS=[
  ('provided-cap','send_cap < msize','false','short provided TX refused'),
  ('provided-rx','recv_cap < msize','false','short provided RX refused'),
@@ -40,9 +42,12 @@ def function(s,name):
   if s[i]=='}':depth-=1
   i+=1
  return s[start:i]
+def macro(s,name):
+ m=re.findall(r'^#define '+name+r' +.*$',s,re.M);assert len(m)==1,name
+ return m[0]
 def main():
  p=argparse.ArgumentParser();p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true');a=p.parse_args();a.logs.mkdir(parents=True,exist_ok=True)
- source=(ROOT/'kernel/9p_client.c').read_text();actual='\n\n'.join(function(source,n) for n in NAMES)
+ source=(ROOT/'kernel/9p_client.c').read_text();actual='\n\n'.join([macro(source,n) for n in MACROS]+[function(source,n) for n in NAMES])
  template=(ROOT/'tools/host-tests/9p-client-progress.c').read_text();assert template.count('/* ACTUAL_CLIENT */')==1
  cc,cc_extra=sanitizer_cc.select(a.logs,a.sanitize)
  with tempfile.TemporaryDirectory(prefix='9p-client-progress-') as tmp:

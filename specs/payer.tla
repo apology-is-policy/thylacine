@@ -47,9 +47,9 @@
 (*   or lose it to a peer and refund the mint). The leaf goes in at the    *)
 (*   Install either way, on the winner's page.                             *)
 (*                                                                         *)
-(*   flagged[sp] is the payer flag on sp's mappings of the Burrow (every   *)
-(*   one of them: a split carries it, the insert while paying sets it, the *)
-(*   adopt sets it on all). It decides whether a leaf is charged, and the  *)
+(*   flagged[sp] is `pays` in sp's stake in the Burrow (struct Stake, one  *)
+(*   for all pieces of its mapping: a cut keeps it, the insert while       *)
+(*   paying sets it, the adopt too). It decides if a leaf is charged; the  *)
 (*   invariant checks that decision against the truth (payer = sp).        *)
 (*                                                                         *)
 (*   Death is one step: the drain (which may free the Burrow, refunding    *)
@@ -69,8 +69,8 @@
 (*       keeps its leaves charged: each such page is paid twice.           *)
 (*       ChargeExact.                                                      *)
 (*   payer_buggy_fork_copies_payer.cfg  BUGGY_FORK_COPIES_PAYER -- the     *)
-(*       child's mapping carries the parent's payer flag, so its leaves    *)
-(*       are free though nobody pays them. ChargeExact.                    *)
+(*       child's stake pays as the parent's does, so its leaves are free   *)
+(*       though nobody pays them. ChargeExact.                             *)
 (*   payer_buggy_loser_keeps_charge.cfg BUGGY_LOSER_KEEPS_CHARGE -- the    *)
 (*       faulter that loses the install race keeps its mint: the payer     *)
 (*       pays for a page that does not exist. RecordIsResidency, with      *)
@@ -121,7 +121,7 @@ VARIABLES
     st,         \* [Spaces -> {"unborn", "alive", "dead"}]
     maps,       \* [Spaces -> SUBSET Slots]: the slots a mapping of sp covers
     leaf,       \* [Spaces -> SUBSET Slots]: the slots sp has a leaf for
-    flagged,    \* [Spaces -> BOOLEAN]: sp's mappings carry the payer flag
+    flagged,    \* [Spaces -> BOOLEAN]: sp's stake says that it pays
     inflight,   \* [Spaces -> Slots \cup {0}]: the slot sp has charged and not installed
     resident,   \* SUBSET Slots: the slots that hold a page
     live,       \* BOOLEAN: the Burrow exists
@@ -169,8 +169,8 @@ LeafCost(f) == IF f THEN 0 ELSE 1
 
 (***************************************************************************)
 (* Fork(p, c) -- the child maps the slots its parent maps, the same        *)
-(* Burrow, with no leaf yet (clone_one_vma's shared arm). The payer flag  *)
-(* is NOT inherited: the child pays a leaf for every page it touches.      *)
+(* Burrow, with no leaf yet (clone_one_vma's shared arm). Its stake is     *)
+(* its own and does not pay: it pays a leaf for every page it touches.     *)
 (***************************************************************************)
 Fork(p, c) ==
     /\ Idle(p) /\ st[c] = "unborn" /\ maps[p] # {}
@@ -180,12 +180,12 @@ Fork(p, c) ==
     /\ UNCHANGED <<leaf, inflight, resident, live, payer, record, paidonce, pc, frozen>>
 
 (* The adopt (vma_payer_adopt_in): a space that has just become the payer   *)
-(* turns its mappings into payer mappings -- each charged leaf uninstalled  *)
-(* and refunded -- before any leaf of its own is decided. Returns the new   *)
-(* <<leaf, flagged, pc>> for sp.                                            *)
+(* turns its mappings into payer mappings (Stake.pays) -- each charged leaf  *)
+(* refunded (Stake.leaves counts them), and left where it is -- before any   *)
+(* leaf of its own is decided. Returns the new <<leaf, flagged, pc>> for sp. *)
 Adopt(sp, newpayer, l, f, c) ==
     IF newpayer = sp /\ ~f[sp] /\ ~BUGGY_NO_ADOPT
-    THEN <<[l EXCEPT ![sp] = {}],
+    THEN <<l,
            [f EXCEPT ![sp] = TRUE],
            [c EXCEPT ![sp] = @ - Cardinality(l[sp])]>>
     ELSE <<l, f, c>>

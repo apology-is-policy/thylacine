@@ -198,6 +198,43 @@ expect {
 }
 lc_pass "a page over HTTP finds again what it left, and all of it lies in the home"
 
+# The engine's processes that run, by the process list: {pid ...}, the browser's own first, which started the others.
+proc engine {} {
+    global timeout expect_out
+    set timeout 30
+    lc_send "ps --color=never > procs; grep --color=never pagepaint procs; echo engine-end | tr a-z A-Z"
+    expect {
+        -re {ENGINE-END\r} {}
+        timeout { lc_fail "timeout: the engine's processes" }
+        eof     { lc_fail "unexpected EOF: the engine's processes" }
+    }
+    set pids {}
+    foreach {- pid} [regexp -all -inline {[\r\n] *([0-9]+) +[0-9]+ +pagepaint} $expect_out(buffer)] { lappend pids $pid }
+    return [lsort -integer $pids]
+}
+
+# Two at once with one home. hold.html is never done and has every store open: the program beside it keeps nothing and says so, and leaves the
+# first one's files alone. Then the first one is killed, and what lies in the home has to be all there for the next one.
+lc_send "env HOME=/home/michael/lswebkit /webkit/pagepaint --keep http://127.0.0.1:8731/hold.html hold.png 320 240 600 > hold.log &"
+set holds 0
+for {set i 0} {$i < 60 && !$holds} {incr i} {
+    lc_send "sleep 1; grep -c 'it goes on' hold.log | tr 0-9 A-J; echo holds-end | tr a-z A-Z"
+    expect {
+        -re {([A-J]+)\r?\nHOLDS-END\r} { set holds [expr {$expect_out(1,string) ne "A"}] }
+        timeout { lc_fail "timeout: the log of the program that holds the stores" }
+        eof     { lc_fail "unexpected EOF: the log of the program that holds the stores" }
+    }
+}
+if {!$holds} { lc_fail "the program that is to hold the stores has no page" }
+leg beside $keep 0 "a second program beside one that has the home" "keep: first" "/home/michael/lswebkit/lib/webkit/lock: another browser holds it"
+set holder [lindex [engine] 0]
+if {$holder eq ""} { lc_fail "the program that is to hold the stores is not in the process list" }
+lc_send "echo killgrp > /proc/$holder/ctl"
+for {set i 0} {$i < 20 && $holder in [engine]} {incr i} { lc_send "sleep 1" }
+if {$i == 20} { lc_fail "the program that held the stores does not end" }
+leg kept3 $keep 0 "the page after the program that held its stores was killed" "keep: again"
+lc_pass "of two programs with one home the first one keeps what pages leave, and the second one harms none of it"
+
 leg gone "/webkit/pagepaint file:///webkit/tests/not-there.html none.png 1024 768 90" 1 "a page that is not there" "" "pagepaint: the page did not load: "
 
 # ps names a process by its program. The shell's own row is the control: a listing that failed would count none of either.

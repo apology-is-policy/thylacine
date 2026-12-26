@@ -1,0 +1,3 @@
+# WebKit asks for the list of high-priority threads before the first such thread has its own identity
+# (Thread::entryPoint), and a build with assertions makes it a second one that nobody frees: one per process.
+leak:WTF::HighPriorityThreads::singleton

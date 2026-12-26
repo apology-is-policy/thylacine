@@ -85,8 +85,9 @@ counted too low, and nothing says so: whoever writes one adds its row.
 
 Three tables hold what a graph cannot know, a reason in each row: `ONLY` (an indirect call's
 receiver is one device), `NEVER` (what is not reached below a function: a walk closes no
-connection), `HELD` (the reference dropped there is not the last). A row that keeps nothing out
-fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
+connection), `HELD` (the reference dropped there is not the last). The pipe ends of a pipe mount are in
+no row of `NEVER`: whoever holds the last file of its session closes them, an unmap too. A row that
+keeps nothing out fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
 small kernel of its own, with sums worked out by hand.
 
 It needs `llvm-objdump` and `llvm-symbolizer` (`LLVM_PREFIX`) and the `-g` that every kernel build has.
@@ -392,8 +393,11 @@ since CMake refuses to configure it and the directory is only a cache; trees
 are compared by their real paths (`CDPATH` ignored, a name starting with a dash
 still a name), and nothing is dropped for a refused source, so a `STRATUM_SRC`
 that is briefly wrong costs no warm build. (A checkout pulled to the new layout
-drops its dirs once, since they were configured from its `v2/`.) A tree that is
-gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
+drops its dirs once, since they were configured from its `v2/`.) A directory
+whose cache names another place is dropped as well: it came with a `build/`
+copied from another worktree, and CMake refuses it the first time a newer
+Stratum makes the tools stale, which can be days after the copy. A tree or a
+place that is gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
 `cd` into it is caught, never left to end the build without a word, and a cache
 that cannot be read is kept for CMake to report. `test-stratum-src.sh` runs
 these rules against made-up checkouts (each call of the build-dir rule as
@@ -438,8 +442,12 @@ STALE libc. That is exactly what masked the A-2a `t_stat` 72→80 growth: the
 kernel wrote 80 bytes into stratumd's stale 72-byte buffer, a silent stack
 overflow that a "passing" boot hid. `build_sysroot` leaves a record of what it
 read (`sysroot_made_of`, kept as `.made-of`): one sum over the vendored sources and
-everything under `usr/lib/pouch`, one over the text of its recipes. The check
-compares the record with the tree. It used to compare dates, for two directories
+everything under `usr/lib/pouch`, one over the text of its recipes, the two compilers
+(`host_compiler_sum`: what the host's clang says of itself with its directory, and its file,
+which alone tells nothing where it is a small front of a shared library; `fork_compiler_sum`
+for `libc.so`), and `sysroot_switches`, what the environment changes in it. The check
+compares the record with the tree, and an input that cannot be read is stale: its empty
+answer once equalled the empty answer of a record that was not there. It used to compare dates, for two directories
 that somebody had thought of; a date is silent about a file that came with an
 older commit or from another machine, and about a recipe. The system call headers
 are copied into the sysroot and nothing in it is built from them, so a change
@@ -454,8 +462,14 @@ what everything linked with libc++ calls first. `recipe_text NAME...` is how a r
 is read: the functions' lines without comments, and every setting at the top of
 `build.sh` that they name. `recipe_sum NAME...` adds the compiler and the sysroot's
 headers and stands in the stamp of every library's stage, so another recipe,
-option or compiler builds the library again. `tools/test-build-inputs.py` changes each
-of these alone.
+option or compiler builds the library again; `recipe_sum_cxx` adds the C++ runtime's record for a
+recipe that has a C++ compiler. The headers are summed once, when `build_sysroot` has put
+the last one there (`sysroot_headers_sum`, kept as `.headers`): `build_zlib` and SDL install
+theirs beside them later, and a sum taken at every question made each library that was built
+before them another one at the next build. `tools/test-build-inputs.py` changes each
+of these alone, and lists every variable of the environment that a recipe reads with the
+record that holds it: a new one is red until somebody says which. `tools/test-libcxx-copy.py`
+takes `copy_file`'s loop out of the LLVM series and drives it with short, broken-off and failing calls.
 
 `stratum_host_tools_stale` mirrors it for the host-native Stratum tools. Its
 predecessor rebuilt only when a *binary was missing*, so a Stratum source
@@ -953,14 +967,15 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
   takes names and bytes in one order on every machine and leaves documents out. The record is
   taken when the build begins, and the build ends in an error if the tree says something else at
   its end (`webkit_stage_record`, which adds the program's own sum: the record of one program says
-  nothing about another that was copied over it). The host's own compiler, which compiles the C
-  libraries, is not in it: it differs between the machines.
+  nothing about another that was copied over it). `sysroot_switches` is a line of it. The host's own
+  compiler, which compiles the C library, is not: it differs between the machines, and stands in the sysroot's record.
 - *The build follows the record.* `build_jsc` and `build_webkit` call `need_cxx_sysroot` before the first
   library. `fork_compiler_ok` asks the fork's clang++ which commit it was built from and refuses it
   unless that commit's tree is the base with `usr/ports/llvm/patches`. The C++ runtime is no part of the
   compiler: a patch that touches `RUNTIME_SOURCES` alone leaves it this tree's, and what lies in the fork
-  there has to be the series' too. `webkit_build_dir` empties a
-  directory in which another compiler wrote, because ninja asks for dates and commands only. Both
+  there has to be the series' too, and `POUCH_CC` and `POUCH_CXX` may name no other. `webkit_build_dir` empties a
+  directory in which something was built with another compiler, C library or library, because ninja asks for dates and
+  commands only, and an installed header has the date that its tarball gave it. What git writes, the engine's own files, it dates anew. Both
   programs are configured with `--fresh`: a CMake cache keeps every option it was told or chose by
   itself, so a new default of the port, or an option of yesterday, would stay.
 - *What a bake does with it.* `webkit_staged` compares and names the lines that differ.
@@ -1478,6 +1493,10 @@ its acceptance one variable away. A boot from the tree is never touched. Until
 then nothing ran it, and it went stale for nine days: f48fc214c made run-vm.sh
 declare an MSI controller for GICv3 under hvf, and the check still wanted none
 (fixed in 35af3e4ce). The operator put it in the build (vote M39, 2026-11-19).
+
+Beside it runs `tools/test-regen-halls-symtab.py`, under a stand-in compiler driver and symbol lister: the second
+link, which puts the symbol table into the kernel ([[sub-kernel-halls]]), has to end the build when it fails. Until
+2026-12-25 it did not, and a UBSan build that was over the linker's floor ended green with no ELF.
 
 ## The kernel test registry check (2026-10-28)
 
