@@ -3,9 +3,10 @@
 
 An image for people names neither its builder nor where it was built, and has no secret of the test account. What
 tools/build.sh does for that is taken out of it here and driven: the names it gives to compilers, no_builder_paths,
-the two ways into the pool, and the look at the end that lets the pool's record say `builder-paths=none` and
-`test-secrets=none`. A stand-in for stratum-fs keeps the pool as a directory. What cannot be driven here is read in
-the script, where a form that is not known is refused.
+the two ways into the pool with what tools/people-image.list keeps out of it, and the look at the end that lets the
+pool's record say `builder-paths=none`, `test-secrets=none` and `people-list=kept`. A stand-in for stratum-fs keeps the pool as a directory.
+So are two places that take what this build did not make: Go's checkout, and the DOSBox-X of an earlier build. What cannot
+be driven here is read in the script, where a form that is not known is refused.
 tools/build.sh runs this before every target but clean; --mutants plants a fault for each case and wants it red.
 """
 import concurrent.futures
@@ -21,12 +22,15 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # account and its imperium key, pack-guest.py looks at the ramfs once more.
 SECRETS = {"usr/joey/joey.c": (r'#define DEV_MICHAEL_PASS "([^"]*)"', r'the trusted path\.\n *\{\n *static const char key\[\] = "([^"]*)"'),
            "macrunner/pack-guest.py": (r'PUBLIC_PASSWORD = b"([^"]*)"',)}
-RECORD = "builder-paths=none\ntest-secrets=none\n"
+RECORD = "builder-paths=none\ntest-secrets=none\npeople-list=kept\n"
+# What the bench's own image for people has.
+LIST = "in /lib/\nin /version\nout /lib/games/\nout /game\nout bin/probe\nin bin/cat\n"
 TOOLCHAINS = {name: f"cmake/Toolchain-aarch64-{name}.cmake" for name in ("pouch", "pouch-cxx", "userspace")}
-FILES = {"sh": "tools/build.sh", "wrapper": "tools/pouch-clang", "check": "tools/check-builder-paths.py", **TOOLCHAINS, **{path: path for path in SECRETS}}
+FILES = {"sh": "tools/build.sh", "wrapper": "tools/pouch-clang", "check": "tools/check-builder-paths.py", "people": "tools/people-image.py", "list": "tools/people-image.list",
+         "config": "tools/build-config.sh", "preset": "configs/people.config", **TOOLCHAINS, **{path: path for path in SECRETS}}
 FS = '''#!/bin/sh
 case "$3" in
-write) [ "$4" != /refuse ] || exit 1; mkdir -p "$POOL$(dirname "$4")" && cat > "$POOL$4" ;;
+write) [ "$4" != /lib/refuse ] || exit 1; mkdir -p "$POOL$(dirname "$4")" && cat > "$POOL$4" ;;
 put) mkdir -p "$POOL$5" && cp -R "$4/." "$POOL$5" ;;
 esac
 '''
@@ -69,16 +73,20 @@ class Bench:
         self.put("cc", '#!/bin/sh\nprintf "%s\\n" "$@"\n', 0o755)
         self.put("fs", FS, 0o755)
         self.put("ask.cmake", ASK_CMAKE)
+        self.put("tools/people-image.list", LIST)
         # A python3 that looks for itself in the home it is started from would find nothing in this one.
         self.put("bin/python3", '#!/bin/sh\nexec "$PYTHON" "$@"\n', 0o755)
         self.names = cut(sh, '\nHOME_REAL="', "\nrust_source_names() {")[:-len("rust_source_names() {")] + cut(sh, "\nrust_source_names() {", "\n}\n")
-        self.look = cut(sh, "\nno_builder_paths() {", "\n}\n")
+        self.look = cut(sh, "\nno_builder_paths() {", "\n}\n") + cut(sh, "\npeople_image() {", "\n}\n")
+        self.ramfs = cut(sh, '\n    people_image ramfs "$ramfs_src"', "|| exit 1\n")
         self.sysroot = cut(sh, "\nsysroot_is_stale() {", "\n}\n")
         self.sysroot_says = cut(sh, "\n    printf '%s\\n' \"${SOURCE_NAMES[", '.source-names"\n')
         ways = cut(sh, "\n    pool_put() {", "\n    }\n") + cut(sh, "\n    pool_write() {", "\n    }\n")
         place = cut(sh, '\n    local pool_files="', 'mkdir -p "$pool_files"\n').replace("local ", "")
-        end = cut(sh, "\n    no_builder_paths \"the pool's single files\"", "test-secrets=none\\n' >> \"$BUILD_DIR/pool-contents\"\n")
+        end = cut(sh, "\n    no_builder_paths \"the pool's single files\"", "people-list=kept\\n' >> \"$BUILD_DIR/pool-contents\"\n")
         self.pool_first, self.pool_last = place + ways, end
+        self.go = "go_stage() {\n" + cut(sh, "\n    # People get what the fork's repository has", "\n    fi\n") + cut(sh, '\n    local header\n', "\n    done\n") + "}\n"
+        self.no_dosbox = "no_dosbox() {\n" + cut(sh, '\n    if [[ ! -x "$clangxx" ]]; then\n        echo "==> dosbox-x:', "\n    fi\n") + "}\n"
 
     def put(self, name, text, mode=0o644):
         p = os.path.join(self.repo, name)
@@ -123,6 +131,23 @@ def maps(b, out, option="-ffile-prefix-map="):
     return len(flags) == 4 and got == ["/build/x.c", "/build/x.c", "/thylacine/usr/x.c", "/thylacine/usr/x.c", "/opt/x.c"], f"{got} of {out}"
 
 
+def writers(sh):
+    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation."""
+    asked, found = [], []
+    for line in re.sub(r"(?m)\s*\\\n\s*|\s+#.*$", " ", cut(sh, "\npopulate_stratum_pool() {", "\n}\n")).splitlines():
+        if m := re.match(r" *if (.*); then *$", line):
+            asked.append(m.group(1))
+        elif re.match(r" *else *$", line):
+            asked[-1] = f"! {{ {asked[-1]}; }}"
+        elif re.match(r" *elif ", line):
+            raise SystemExit(f"test-builder-paths.py: not known: {line.strip()}")
+        elif re.match(r" *fi *$", line):
+            asked.pop()
+        elif m := re.search(r'\bpool_(?:write|put "[^"]*") "?(/[^" $]*)', line):
+            found.append((m.group(1), list(asked)))
+    return found
+
+
 def read(sh):
     """[(name, a function that says (held, what was seen))] for what is read in the script, its long lines joined."""
     lines = re.sub(r"\s*\\\n\s*", " ", re.sub(r"(?m)^\s*#.*\n", "", sh)).splitlines()
@@ -146,11 +171,9 @@ def read(sh):
         ("a call that fails stops the bake", lambda: (len(calls) > 10 and not loose, f"{len(calls)} calls, not stopped by: {loose}")),
         ("the kernel is looked at, and next said whom it is for", next_to(
             'no_builder_paths "the kernel" "$KERNEL_BUILD/thylacine.bin" || exit 1', 'bc_say_whom "$KERNEL_BUILD/thylacine.bin"')),
-        ("the ramfs is looked at, and next packed", next_to(
-            'no_builder_paths "the ramfs" "$ramfs_src" || exit 1', 'python3 "$REPO_ROOT/tools/mkcpio.py" "$ramfs_src" "$ramfs_out"')),
-        ("who logs in with it stays out of an image for people", next_to(
-            'local with_password=" jit-prover legate-prover "', 'for bin in "${usr_rs_bins[@]}"; do',
-            '[[ "$first_start" != ON || "$with_password" != *" $bin "* ]] || continue')),
+        ("the ramfs is sorted, looked at, and next packed", next_to(
+            'people_image ramfs "$ramfs_src" || exit 1', 'no_builder_paths "the ramfs" "$ramfs_src" || exit 1',
+            'python3 "$REPO_ROOT/tools/mkcpio.py" "$ramfs_src" "$ramfs_out"')),
         ("nothing that can fail stands between stratumd and its trap", next_to("local stratumd_pid=$!", 'trap "kill -TERM $stratumd_pid')),
     ]
 
@@ -204,6 +227,43 @@ def cases(files):
                     and (rc != 0 or not left)), f"exit {rc}, the pool has {pool}, its record {record!r}, copies left {left}: {out}"
         return run
 
+    def sorted_out(first_start, names, want_rc, want):
+        def run():
+            d = f"r{first_start}{len(names)}"
+            for name in names:
+                b.put(f"{d}/{name}", name)
+            rc, out, *_ = b.bash("", "ramfs_src=$F\n" + b.ramfs + "echo WHOLE", first_start, os.path.join(b.repo, d))
+            left = sorted(n for n in names if os.path.exists(os.path.join(b.repo, d, n)))
+            return rc == want_rc and left == want and ("WHOLE" in out) == (want_rc == 0), f"exit {rc}, there is {left}: {out}"
+        return run
+
+    def go(first_start, more, want_rc, want):
+        def run():
+            body = ('GOFORK=$B/go stage=$B/stage; mkdir -p "$GOFORK"/{src/runtime,lib,pkg/include}; cd "$GOFORK"\n'
+                    "echo /pkg/ > .gitignore; echo 1 > VERSION; echo x > go.env; echo z > lib/z; echo right > src/runtime/textflag.h; echo c > src/runtime/c.go\n"
+                    "git init -q . && git add . && git -c user.name=x -c user.email=x@x commit -q -m x\n"
+                    "echo right > pkg/include/textflag.h\n" + more + '\ngo_stage || { echo "not staged"; exit 7; }; cd "$stage/pkg/include"; grep "" /dev/null *')
+            rc, out, *_ = b.bash(b.go, body, first_start)
+            return rc == want_rc and want in out and ("not staged" in out) == (want_rc != 0), f"exit {rc}: {out}"
+        return run
+
+    def no_dosbox():
+        rc, out, *_ = b.bash(b.no_dosbox, 'clangxx=/none out=$B/dosbox-x; echo old > "$out"; no_dosbox; ls "$B"')
+        return rc == 0 and "Skipping" in out and "dosbox-x\n" not in out.split("Skipping")[1], out
+
+    def reached():
+        """Each name of the pool that people are to have is written under the settings that are theirs. What a condition
+        asks of the disk holds here: a source that is not there is what the bake itself refuses."""
+        ways, names = writers(files["sh"]), re.findall(r"(?m)^in (/\S+)", files["list"])
+        ask = [" && ".join(["true"] + [re.sub(r'-[dfxL] "[^"]*"|(?<=compgen -G )"[^"]*"', "-d /", c).replace("compgen -G", "test") for c in asked
+                                       if not c.startswith("pool_data_stage")]) for _, asked in ways]
+        rc, out, *_ = b.bash("", 'BC_DIR_CONFIGS=$REPO_ROOT/configs; . "$REPO_ROOT/tools/build-config.sh"; bc_reset; bc_apply_preset people; bc_resolve; bc_export\n'
+                             + "\n".join(f"if {c}; then echo WAY yes; else echo WAY no; fi" for c in ask))
+        said = re.findall(r"(?m)^WAY (yes|no)$", out)
+        there = [path for (path, _), yes in zip(ways, said) if yes == "yes"]
+        gone = [n for n in names if not any(n.startswith(p) or p.startswith(n) and n.endswith("/") for p in there)]
+        return rc == 0 and len(said) == len(ways) > 15 and "no" in said and len(names) > 20 and not gone, f"exit {rc}, {len(said)} of {len(ways)} ways, not written: {gone}: {out[-600:]}"
+
     def sysroot():
         """Made here, then asked of: by the same tree, by the same without links, with another name, and without its note."""
         body = ('sysroot=$BUILD_DIR/sysroot; mkdir -p "$sysroot/lib"; touch "$sysroot"/lib/lib{c,clang_rt.builtins,clang_rt.builtins_pic}.a\n'
@@ -214,28 +274,46 @@ def cases(files):
         return out.splitlines() == ["same fresh", "moved fresh", "renamed stale", "none stale"], out
     # As the bakes do it: a file made for this, written, and gone before anybody looks at the end.
     gone = 'echo fine > "$B/tmp"; pool_write /lib/a < "$B/tmp"; rm "${B:?}/tmp"; echo word | pool_write /version'
-    named = gone + '; printf "x %s y" "$HOME/a.c" | pool_write /etc/b'
-    late = 'printf "x %s y" "$HOME/a.c" | pool_write /etc/late || { echo "not written"; exit 9; }'
+    named = gone + '; printf "x %s y" "$HOME/a.c" | pool_write /lib/b'
+    late = 'printf "x %s y" "$HOME/a.c" | pool_write /lib/late || { echo "not written"; exit 9; }'
     return (b, outside), [
         ("clang is told both names, in both spellings", clang), ("rustc too", rust), ("tools/pouch-clang too", pouch),
         *((f"{path} too", toolchain(path)) for path in TOOLCHAINS.values()),
         ("a sysroot with the same names is kept", sysroot),
+        ("what people are to have in the pool is written there for them", reached),
+        ("Go's headers, for people", go("ON", "", 0, "textflag.h:right")),
+        ("a file beside Go's repository, for people", go("ON", "echo x > src/mine.go", 7, "REFUSED")),
+        ("a file beside it, for a developer", go("OFF", "echo x > src/mine.go", 0, "textflag.h:right")),
+        ("another version of Go, for people", go("ON", "echo 2 > VERSION", 7, "REFUSED")),
+        ("a header that is not the repository's", go("ON", "echo wrong > pkg/include/textflag.h", 0, "textflag.h:right")),
+        ("a header that the repository does not have", go("ON", "echo x > pkg/include/mine.h", 7, "mine.h is not one of")),
+        ("a DOSBox-X that is not built leaves no old one", no_dosbox),
         ("nothing of the builder, for people", look(b, "/opt", "ON", 0, "none says")),
         ("nothing of the builder, for a developer", look(b, "/opt", "OFF", 0, "none says")),
         ("the home, for people", look(b, b.home, "ON", 7, "REFUSED")), ("the home, for a developer", look(b, b.home, "OFF", 0, "LEDGER the thing: NAMES")),
         ("the home without links", look(b, b.real, "ON", 7, "REFUSED")), ("a tree outside the home", look(outside, outside.repo, "ON", 7, "REFUSED")),
         ("the same without links", look(outside, outside.repo_real, "ON", 7, "REFUSED")),
-        ("a test account's password, for people", look(b, word, "ON", 7, "REFUSED")), ("the same, for a developer", look(b, word, "OFF", 0, "none says")),
+        ("a test account's password, for people", look(b, word, "ON", 7, "REFUSED")), ("the password, for a developer", look(b, word, "OFF", 0, "none says")),
         ("its imperium key, for people", look(b, key, "ON", 7, "REFUSED")), ("they are the ones that joey gives it", secrets),
         ("what is not there, for people", look(b, "", "ON", 7, "NOT LOOKED AT")), ("what is not there, for a developer", look(b, "", "OFF", 7, "NOT LOOKED AT")),
         ("a tree goes into the pool", tree("ON", "fine", 0, ["/lib/x/lib/a"])), ("one with a path does not, for people", tree("ON", b.home + "/a", 7, [])),
         ("nor by a link", tree("ON", b.home + "/a", 7, [], True)), ("and does for a developer", tree("OFF", b.home + "/b", 0, ["/lib/x/lib/a"])),
         ("single files whose sources are gone", single("ON", gone, 0, ["/lib/a", "/version"], RECORD)),
+        ("a file that people do not get", single("ON", "echo a | pool_write /game || { echo 'not written'; exit 9; }", 9, [], "", "not written")),
+        ("a file that only a developer gets", single("OFF", "echo a | pool_write /game", 0, ["/game"], "")),
+        ("a file nobody has decided on", single("OFF", "echo a | pool_write /new || { echo 'not written'; exit 9; }", 9, [], "", "no line in")),
+        ("a tree with something that people do not get", single("ON", 'mkdir -p "$B/t/games"; echo a > "$B/t/games/x"; pool_put "$B/t" /lib || { echo "not put"; exit 9; }', 9, [], "", "not put")),
+        ("a program that people do not get", sorted_out("ON", ["bin/cat", "bin/probe"], 0, ["bin/cat"])),
+        ("a program that people are to have and that is not there", sorted_out("ON", ["bin/probe"], 1, [])),
+        ("a file that people are to have and that is not there", single("ON", "echo a | pool_write /version", 1, ["/version"], "", "people are to have")),
+        ("the same, for a developer's pool", single("OFF", "echo a | pool_write /version", 0, ["/version"], "")),
+        ("a developer keeps it", sorted_out("OFF", ["bin/cat", "bin/probe"], 0, ["bin/cat", "bin/probe"])),
+        ("a program nobody has decided on", sorted_out("OFF", ["bin/cat", "bin/new", "bin/probe"], 1, ["bin/cat", "bin/new", "bin/probe"])),
         ("a developer's pool says nothing of it", single("OFF", gone, 0, ["/lib/a", "/version"], "")),
-        ("a path in a single file, for people", single("ON", named, 1, ["/etc/b", "/lib/a", "/version"], "", "pool-files/etc/b")),
-        ("a path in a single file, for a developer", single("OFF", named, 0, ["/etc/b", "/lib/a", "/version"], "", "LEDGER")),
-        ("a path in its name in the pool", single("ON", 'echo a | pool_write "$HOME/b"', 1, [b.home + "/b"], "", "REFUSED")),
-        ("a write that fails is told", single("ON", 'echo a | pool_write /refuse || { echo "not written"; exit 9; }', 9, [], "", "not written")),
+        ("a path in a single file, for people", single("ON", named, 1, ["/lib/a", "/lib/b", "/version"], "", "pool-files/lib/b")),
+        ("a path in a single file, for a developer", single("OFF", named, 0, ["/lib/a", "/lib/b", "/version"], "", "LEDGER")),
+        ("a path in its name in the pool", single("ON", 'echo a | pool_write "/lib$HOME/b"', 1, ["/lib" + b.home + "/b"], "", "REFUSED")),
+        ("a write that fails is told", single("ON", 'echo a | pool_write /lib/refuse || { echo "not written"; exit 9; }', 9, [], "", "not written")),
         ("a write behind the look at the end", single("ON", gone, 9, ["/lib/a", "/version"], RECORD, "not written", late)),
         *read(files["sh"]),
     ]
@@ -254,6 +332,15 @@ MUTANTS = [  # (name, which file, from, to, the case that is meant)
     ("C for the system is not told the real tree", "userspace", '"-ffile-prefix-map=${_thylacine_repo_real}=/thylacine"', "", TOOLCHAINS["userspace"] + " too"),
     ("the sysroot forgets the names", "sh", '" == "${SOURCE_NAMES[*]##*=}" ]] || return 0', '" == * ]] || return 0', "a sysroot with the same names is kept"),
     ("the sysroot belongs to one directory", "sh", '"${SOURCE_NAMES[*]##*=}" > "$sysroot', '"${SOURCE_NAMES[*]}" > "$sysroot', "a sysroot with the same names is kept"),
+    ("the list wants what no setting of theirs brings", "list", "out /lib/halcyon/theme.toml", "in /lib/halcyon/theme.toml", "what people are to have in the pool is written there for them"),
+    ("their settings lose what the list wants", "preset", "HALCYON_SESSION=y", "HALCYON_SESSION=n", "what people are to have in the pool is written there for them"),
+    ("Go's headers stay behind", "sh", '"$stage/pkg/include/" \\\n            ||', '/dev/null \\\n            ||', "Go's headers, for people"),
+    ("nobody asks what lies beside Go's sources", "sh", "--ignored -- src lib ", "--ignored -- lib ", "a file beside Go's repository, for people"),
+    ("a developer's checkout has to be clean", "sh", '    if [[ "$first_start" == ON ]]; then\n        local beside', '    if true; then\n        local beside', "a file beside it, for a developer"),
+    ("nor of its version", "sh", "-- src lib VERSION go.env", "-- src lib", "another version of Go, for people"),
+    ("the copies of Go's headers are taken", "sh", 'cp "$GOFORK/src/runtime/${header##*/}"', 'cp "$header"', "a header that is not the repository's"),
+    ("a header of nobody's is passed over", "sh", "is not one of src/runtime's headers\" >&2; return 1;", "is not one of src/runtime's headers\" >&2;", "a header that the repository does not have"),
+    ("the old DOSBox-X stays", "sh", '        rm -f "$out"   # an', '        # an', "a DOSBox-X that is not built leaves no old one"),
     ("nothing found is a find", "sh", "        0:*)  return 0 ;;", "        0:ON)  return 1 ;;", "nothing of the builder, for people"),
     ("nothing found stops a developer", "sh", "        0:*)  return 0 ;;", "        0:ON)  return 0 ;;", "nothing of the builder, for a developer"),
     ("no tree goes in", "sh", '        no_builder_paths "$2" "$1" || return 1\n', "        return 1\n", "a tree goes into the pool"),
@@ -283,16 +370,26 @@ MUTANTS = [  # (name, which file, from, to, the case that is meant)
     ("one by another name", "sh", "    pool_write() {\n", '    local fs="$stratum_fs_bin"\n    pool_write() {\n', "nothing else writes into the pool"),
     ("a refused tree is passed over", "sh", '        pool_put "$goroot_stage" /goroot \\\n', '        pool_put "$goroot_stage" /goroot || true \\\n', "a call that fails stops the bake"),
     ("no password is looked for", "sh", ' ${text[@]+"${text[@]}"}', "", "a test account's password, for people"),
-    ("a developer's image is refused with it", "sh", '    [[ "$first_start" != ON ]] || text=(', "    text=(", "the same, for a developer"),
+    ("a developer's image is refused with it", "sh", '    [[ "$first_start" != ON ]] || text=(', "    text=(", "the password, for a developer"),
     ("the account gets another password", "usr/joey/joey.c", 'DEV_MICHAEL_PASS "', 'DEV_MICHAEL_PASS "x', "they are the ones that joey gives it"),
     ("and another key", "usr/joey/joey.c", 'key[] = "imperium', 'key[] = "x', "they are the ones that joey gives it"),
     ("another key is looked for", "sh", " --text imperium-key-michael-v1", " --text another", "they are the ones that joey gives it"),
     ("one of the two is not looked for", "sh", '${text[@]+"${text[@]}"}', '${text[@]+"${text[@]:0:2}"}', "its imperium key, for people"),
-    ("the record says one thing alone", "sh", "'builder-paths=none\\ntest-secrets=none\\n'", "'test-secrets=none\\n'", "single files whose sources are gone"),
-    ("a prover with it is staged for people", "sh", '" jit-prover legate-prover "', '" jit-prover "', "who logs in with it stays out of an image for people"),
+    ("the record says one thing alone", "sh", "'builder-paths=none\\ntest-secrets=none\\npeople-list=kept\\n'", "'test-secrets=none\\npeople-list=kept\\n'", "single files whose sources are gone"),
+    ("the list is not asked of a tree", "sh", '        people_image pool "$2" "$1" || return 1\n', "", "a tree with something that people do not get"),
+    ("nor of a single file", "sh", '        people_image pool "$1" || return 1\n', "", "a file that people do not get"),
+    ("a developer's image is held to it", "sh", '    [[ "$first_start" != ON ]] || people=(--for-people)\n', "    people=(--for-people)\n", "a file that only a developer gets"),
+    ("a developer's ramfs is held to it", "sh", '    [[ "$first_start" != ON ]] || people=(--for-people)\n', "    people=(--for-people)\n", "a developer keeps it"),
+    ("nobody's is", "sh", "people=(--for-people)\n", "people=()\n", "a program that people do not get"),
+    ("nobody asks what is missing in the pool", "sh", '    people_image met || { kill -TERM "$stratumd_pid"; exit 1; }\n', "", "a file that people are to have and that is not there"),
+    ("nor in the ramfs", "people", "        return absent(rules, staged(top), False)\n", "", "a program that people are to have and that is not there"),
+    ("a developer's pool is held to it", "sh", '    [[ "$first_start" != ON ]] || people=(--for-people)\n', "    people=(--for-people)\n", "the same, for a developer's pool"),
+    ("the notes of the build before are still there", "sh", '    : > "$BUILD_DIR/people-met"', '    printf "/lib/\\n/version\\n" > "$BUILD_DIR/people-met"', "a file that people are to have and that is not there"),
+    ("what is new passes in the pool", "people", "    if new:\n        return unknown(new)\n    if people and out:", "    if people and out:", "a file nobody has decided on"),
+    ("and in the ramfs", "people", "    if new:\n        return unknown(new)\n    if people:", "    if people:", "a program nobody has decided on"),
     ("the kernel is not looked at", "sh", '    no_builder_paths "the kernel" "$KERNEL_BUILD/thylacine.bin" || exit 1\n', "", "the kernel is looked at, and next said whom it is for"),
-    ("the ramfs is not looked at", "sh", LOOK_AT_THE_RAMFS, "", "the ramfs is looked at, and next packed"),
-    ("a file comes behind the look at the ramfs", "sh", LOOK_AT_THE_RAMFS, LOOK_AT_THE_RAMFS + '    cp x "$ramfs_src/bin/"\n', "the ramfs is looked at, and next packed"),
+    ("the ramfs is not looked at", "sh", LOOK_AT_THE_RAMFS, "", "the ramfs is sorted, looked at, and next packed"),
+    ("a file comes behind the look at the ramfs", "sh", LOOK_AT_THE_RAMFS, LOOK_AT_THE_RAMFS + '    cp x "$ramfs_src/bin/"\n', "the ramfs is sorted, looked at, and next packed"),
     ("a step between stratumd and its trap", "sh", "    local stratumd_pid=$!\n", '    local stratumd_pid=$!\n    mkdir -p "$BUILD_DIR/more"\n', "nothing that can fail stands between stratumd and its trap"),
 ]
 
@@ -317,6 +414,10 @@ def main(args):
         if not held:
             bad += 1
             print(f"FAIL {name}\n     {seen.strip()}")
+    twice = {n for n in names if names.count(n) > 1}
+    if twice:
+        bad += 1
+        print(f"FAIL more than one case has the name: {'; '.join(sorted(twice))}")
     turned = set()
     for name, which, old, new, meant in MUTANTS if args else []:
         if files[which].count(old) < 1:

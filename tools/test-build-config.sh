@@ -89,6 +89,18 @@ for cfg in "$BC_DIR_CONFIGS"/*.config "$BC_DIR_CONFIGS"/fragments/*.config; do
     eq "${cfg#"$BC_DIR_CONFIGS"/} loads without a warning" "$w" ""
 done
 
+# An export stays in the environment of this test, and wins over the next preset.
+forget() { local m; for m in "${BC_MAP[@]}"; do [[ "$m" != env:* ]] || unset "${m#env:}"; done; }
+
+echo "== T-pool-size: a size in M or G, up to 1024G, and nothing else =="
+eval "$(sed -n '/^pool_size_mb() {/,/^}/p' "$REPO_ROOT/tools/build.sh")"
+for with in 64G:65536 3072M:3072 1M:1 1024G:1048576; do
+    eq "pool size ${with%%:*}" "$(pool_size_mb "${with%%:*}" 2>&1)" "${with#*:}"
+done
+for with in "" 0G 064G 64 64g 64GB 1T -1G 1.5G 1025G 9999999G "64G M"; do
+    if said="$(pool_size_mb "$with" 2>/dev/null)"; then bad "pool size '$with' is taken for $said"; else ok "pool size '$with' is refused"; fi
+done
+
 echo "== T-implies: BOOT_PROBES=y auto-raises DEV_ACCOUNTS =="
 bc_reset; bc_set BOOT_PROBES=y; bc_set DEV_ACCOUNTS=n
 eq "pre-resolve DEV_ACCOUNTS" "$(bc_get DEV_ACCOUNTS)" "n"
@@ -98,7 +110,8 @@ eq "post-resolve DEV_ACCOUNTS" "$(bc_get DEV_ACCOUNTS)" "y"
 echo "== T-excludes: FIRST_START=y is refused with anything that is not for people, and takes no other value =="
 eq "default FIRST_START" "$(bc_reset; bc_get FIRST_START)" "n"
 for_people() { local n; bc_reset; bc_set FIRST_START=y; for n in $BC_NOT_FOR_PEOPLE; do bc_set "$n=n"; done; }
-for with in DEV_ACCOUNTS BOOT_PROBES TESTS TEST_LEVERS READINESS_QUAL PRIVATE_ASYNC_QUAL HALCYON_CONSOLE HALCYON_INTERACTION_QUALIFICATION CHUNK_GITNET; do
+for with in DEV_ACCOUNTS BOOT_PROBES TESTS TEST_LEVERS READINESS_QUAL PRIVATE_ASYNC_QUAL HALCYON_CONSOLE HALCYON_INTERACTION_QUALIFICATION CHUNK_GITNET \
+            CHUNK_GITWF CHUNK_ALPINE CHUNK_QUAKE CHUNK_DUKE3D CHUNK_TOMBRAIDER CHUNK_CLADE CHUNK_CHASE_W2 CHUNK_WEBKIT CHUNK_LIBTESTS CHUNK_AURORA_CFG; do
     for_people; bc_set "$with=y"
     said="$(bc_resolve 2>&1)" && bad "FIRST_START=y passes with $with" || case "$said" in
         *" $with=n too"*|*" $with=n "*) ok "refused with $with, which it names" ;;
@@ -110,12 +123,21 @@ if bc_resolve 2>/dev/null; then ok "alone it passes"; else bad "FIRST_START=y is
 first_start=""; bc_export
 eq "export first_start" "$first_start" "ON"
 # The environment is heard behind bc_resolve, and wins: what it turns back on is refused there.
-for with in THYLACINE_HALCYON:HALCYON_CONSOLE THYLACINE_TEST_LEVERS:TEST_LEVERS THYLACINE_BAKE_GITNET:CHUNK_GITNET; do
+for with in THYLACINE_HALCYON:HALCYON_CONSOLE THYLACINE_TEST_LEVERS:TEST_LEVERS THYLACINE_BAKE_GITNET:CHUNK_GITNET THYLACINE_BAKE_DUKE3D:CHUNK_DUKE3D; do
     for_people; bc_resolve
     said="$(export "${with%%:*}=1"; bc_export 2>&1)" && bad "FIRST_START=y passes with ${with%%:*}=1 in the environment" || case "$said" in
         *" ${with#*:}=n too"*) ok "refused with ${with%%:*}=1 in the environment" ;;
         *) bad "refused with ${with%%:*}=1, but it says: $said" ;;
     esac
+done
+# The preset is that image, whole: it needs no other word, and every switch that is not for people is written out in it.
+bc_reset; bc_apply_preset people
+if bc_resolve 2>/dev/null; then ok "the preset people passes"; else bad "the preset people is refused: $(bc_not_for_people)"; fi
+eq "the preset people: FIRST_START" "$(bc_get FIRST_START)" "y"
+eq "the preset people: what a person sees after the login" "$(bc_get HALCYON_SESSION)" "y"
+eq "the preset people: POOL_SIZE" "$(bc_get POOL_SIZE)" "64G"
+for n in $BC_NOT_FOR_PEOPLE; do
+    if grep -qx "$n=n" "$BC_DIR_CONFIGS/people.config"; then ok "the preset people says $n=n"; else bad "the preset people does not say $n=n"; fi
 done
 said_of() { local f; f="$(mktemp)"; echo x > "$f"; bc_say_whom "$f"; cut -d' ' -f1 "$f.for"; rm -f "$f" "$f.for"; }
 for_people
@@ -344,7 +366,7 @@ eq "explicit private async qualification -> ON" "$private_async_qual" "ON"
 for rq_preset in "$BC_DIR_CONFIGS"/*.config; do
     rq_name="$(basename "$rq_preset" .config)"
     unset THYLACINE_READINESS_QUALIFICATION
-    bc_reset; bc_apply_preset "$rq_name"; bc_resolve 2>/dev/null; bc_export
+    forget; bc_reset; bc_apply_preset "$rq_name"; bc_resolve 2>/dev/null; bc_export
     eq "preset $rq_name leaves readiness qualification n" "$(bc_get READINESS_QUAL)" "n"
     eq "preset $rq_name exports readiness qualification 0" "${THYLACINE_READINESS_QUALIFICATION:-}" "0"
 done
@@ -353,13 +375,12 @@ bc_reset; bc_apply_preset default; bc_set READINESS_QUAL=y; bc_export
 eq "explicit readiness qualification export" "${THYLACINE_READINESS_QUALIFICATION:-}" "1"
 unset THYLACINE_READINESS_QUALIFICATION
 
-# The test levers (vote 136): stripped by the production preset only, and
+# The test levers (vote 136): stripped by the presets production and people only, and
 # exported both ways (build.sh keys the strip on the exported value).
 for tl_preset in "$BC_DIR_CONFIGS"/*.config; do
     tl_name="$(basename "$tl_preset" .config)"
-    unset THYLACINE_TEST_LEVERS
-    bc_reset; bc_apply_preset "$tl_name"; bc_resolve 2>/dev/null; bc_export
-    if [[ "$tl_name" == production ]]; then want_tl=n want_env=0; else want_tl=y want_env=1; fi
+    forget; bc_reset; bc_apply_preset "$tl_name"; bc_resolve 2>/dev/null; bc_export
+    if [[ "$tl_name" == production || "$tl_name" == people ]]; then want_tl=n want_env=0; else want_tl=y want_env=1; fi
     eq "preset $tl_name leaves test levers $want_tl" "$(bc_get TEST_LEVERS)" "$want_tl"
     eq "preset $tl_name exports test levers $want_env" "${THYLACINE_TEST_LEVERS:-}" "$want_env"
 done

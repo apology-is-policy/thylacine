@@ -13,10 +13,11 @@ edited.
 - Upstream: DOSBox-X (https://github.com/joncampbell123/dosbox-x)
 - Release tag: `dosbox-x-v2026.08.31`
 - Commit: `4f19017c5f565dc40d01fede0f1382892e7243d7`
-- License: **GPL-2.0-or-later** (`COPYING` is the GPLv2 text; every source file
-  header carries "either version 2 ... or (at your option) any later version").
-  Compatible with Thylacine's GPLv3 via the "or later" clause. No vendored
-  GPL-2.0-only or GPLv3-incompatible component (audited at vendor time).
+- License: **GPL-2.0-or-later** (`COPYING` is the GPLv2 text), with some files
+  under BSD terms, each of which says so at its head. Compatible with Thylacine's
+  GPLv3 via the "or later" clause. `src/hardware/RetroWaveLib/` is under the
+  **AGPL-3.0**: it is kept here as upstream has it and is not compiled
+  (`usr/ports/dosbox-x/patches/0009`, `tools/dosbox-x-sources.py`).
 
 ## Kept
 

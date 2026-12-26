@@ -25,6 +25,8 @@ code:
   - tools/check-audit-rows.py
   - tools/check-builder-paths.py
   - tools/test-builder-paths.py
+  - tools/people-image.py
+  - tools/people-image.list
   - tools/check-doc-tables.sh
   - tools/check-test-registry.py
   - tools/check-test-dying-slots.py
@@ -278,11 +280,27 @@ from.
 `/var/lib/corvus/unfounded` where it otherwise gets `corvus-mint`'s two identity files, and no
 recovery phrase is made or logged. `bc_resolve` refuses it beside anything that `BC_NOT_FOR_PEOPLE`
 names (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial
-line on, the bundle that can carry the builder's token) and changes nothing for the caller. `bc_export` refuses
+line on, the bundle that can carry the builder's token, and what the list below leaves out) and changes nothing for the caller. `bc_export` refuses
 it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
 `owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
 Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest: the
-three can be of three builds, and `pack-guest.py` asks each.
+three can be of three builds, and `pack-guest.py` asks each. `configs/people.config` is the image that is given away.
+
+**What an image for people holds is written out** (vote M139). `tools/people-image.list` has a line for each program of the
+ramfs and each path of the pool, `in` or `out`; the longest name that fits counts, and a pattern stands only in `out`.
+`people_image` asks `tools/people-image.py` in three places: `build_ramfs` of everything that is staged, just before the look
+for the builder's paths, and `pool_put` and `pool_write` of each thing on its way into the pool. For people the ramfs loses
+what is `out`, and the pool refuses it, so a stage that people do not get has to ask `first_start` itself: the test containers, the
+card pictures, Go's warmed cache and `ambush-child` do. In a developer's image everything stays, but a name without a line ends
+the bake: whoever adds a program decides there whether people get it. The pool's record says `people-list=kept` at the
+end. `net-demo.ut` and `fun.ut` are demonstrations and stay out; the deck stays, for the manual opens it.
+A path that is `in` has to be written under the settings of `configs/people.config`, or no image for people is made: `test-builder-paths.py`
+reads the conditions around each write into the pool and asks them with those settings, so that is known before a bake.
+Of what this build does not make, Go's checkout has to be clean (`src`, `lib`, `VERSION`, `go.env`; the headers of `pkg/include`,
+which no repository has, are taken from `src/runtime`), and a DOSBox-X that is passed over leaves none of an earlier build.
+
+`POOL_SIZE` (`THYLACINE_POOL_SIZE`) makes the pool larger than the bake needs, for one that is somebody's for good: a pool
+cannot grow. A size that the bake would not fit into is refused.
 
 **No program of the image says on whose machine it was built, or where.** Panic messages, `__FILE__`, debug
 information and Go's line tables hold the paths of the sources, and an image had some 5,000 of them in its ramfs
@@ -309,10 +327,9 @@ and in `/home/ann/x`, and `/home/anna` is another one.
 
 An image for people (`FIRST_START=y`) is refused with one path in it, and so it is with the password or the imperium key
 of the test account michael, which stand in this repository (`--text`): a program that has them would log in as that user. At the end
-its pool's record says `builder-paths=none` and `test-secrets=none`, which `pack-guest.py` asks for, each by itself. A developer's image is made all the same and says which files have one: the clade
+its pool's record says `builder-paths=none` and `test-secrets=none` beside `people-list=kept`, which `pack-guest.py` asks for, each by itself. A developer's image is made all the same and says which files have one: the clade
 takes hours to build, is mostly fetched and has no maps, and an image for people that is asked to have it is refused when
-it names the builder. What cannot be looked at goes into neither. The two
-Vulkan boot probes, which are fetched, are left out of an image for people. The look sees nothing in what is compressed or
+it names the builder. What cannot be looked at goes into neither. The look sees nothing in what is compressed or
 encrypted, and of directories it asks for the two only, so a fork or a cargo home outside both keeps its path. The other test
 secrets are words that stand in other texts too; joey alone has them, and has these two beside them.
 
@@ -323,7 +340,7 @@ now compared with `libc.a` and with `libunwind.a`, both of which it holds: a new
 a new sysroot, and the program kept the old one.
 
 `tools/test-builder-paths.py` runs before every target but `clean`, with the checker's own test. It takes the names, `no_builder_paths`,
-the two ways into the pool and the look at the end out of `build.sh` and drives them against a stand-in for `stratum-fs`,
+the two ways into the pool with `people_image`, and the look at the end out of `build.sh` and drives them against a stand-in for `stratum-fs`,
 for a tree inside the builder's home and for one outside it, each reached by a link. It reads the three toolchains with
 `cmake`, and in `build.sh` it refuses a compiler for the guest without the names, a third way into the pool, a call of
 the two that does not stop the bake when it fails, and anything between the look at the ramfs and its packing.

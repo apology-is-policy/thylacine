@@ -142,6 +142,9 @@ bc_def display HALCYON_INTERACTION_QUALIFICATION bool n "env:THYLACINE_INTERACTI
 bc_def pool DISK_SIZE string 16M "env:THYLACINE_DISK_SIZE" \
   "Scratch disk size" \
   "Size of the scratch disk.img (NOT the Stratum pool). Default 16M; rarely changed."
+bc_def pool POOL_SIZE string "" "env:THYLACINE_POOL_SIZE" \
+  "Pool size" \
+  "How large the Stratum pool is, as 64G or 3072M. Empty = as large as the bake needs, with room for a gate's run. It cannot grow later, and it takes on this machine only what is written to it."
 bc_def pool MKFS_SEED string "" "env:THYLACINE_MKFS_SEED" \
   "mkfs RNG seed" \
   "Pin the pool mkfs RNG seed to make pool.img reproducible. Empty = a fresh random seed each pool bake (which also re-keys ramfs -- keep the paired set together)."
@@ -247,8 +250,10 @@ bc_apply_fragment() { bc_load_file "$BC_DIR_CONFIGS/fragments/$1.config"; }
 # What an image for people must not have: an account whose password is in this repository, what
 # tests or drives the system from inside, an interface that is nobody's to use, and a console
 # renderer that leaves the serial line on, over which the recovery phrase would go out. The
-# git-net bundle can carry the builder's own access token (THYLACINE_GITNET_PAT).
-BC_NOT_FOR_PEOPLE="DEV_ACCOUNTS BOOT_PROBES TESTS TEST_LEVERS READINESS_QUAL PRIVATE_ASYNC_QUAL HALCYON_CONSOLE HALCYON_INTERACTION_QUALIFICATION CHUNK_GITNET"
+# git-net bundle can carry the builder's own access token (THYLACINE_GITNET_PAT). Nor what the list
+# of its contents leaves out (vote M139, tools/people-image.list): the games' data, which is others'
+# work, the containers and libraries of the gates, and the large payloads that nobody has voted in.
+BC_NOT_FOR_PEOPLE="DEV_ACCOUNTS BOOT_PROBES TESTS TEST_LEVERS READINESS_QUAL PRIVATE_ASYNC_QUAL HALCYON_CONSOLE HALCYON_INTERACTION_QUALIFICATION CHUNK_GITNET CHUNK_GITWF CHUNK_ALPINE CHUNK_QUAKE CHUNK_DUKE3D CHUNK_TOMBRAIDER CHUNK_CLADE CHUNK_CHASE_W2 CHUNK_WEBKIT CHUNK_LIBTESTS CHUNK_AURORA_CFG"
 bc_not_for_people() {
     local n
     for n in $BC_NOT_FOR_PEOPLE; do
@@ -261,7 +266,7 @@ bc_people_ok() {
     local not
     not="$(bc_not_for_people)"
     if [[ "$(bc_get FIRST_START)" == y && -n "$not" ]]; then
-        echo "build-config: FIRST_START=y makes an image for people: it needs$not too" >&2
+        echo "build-config: FIRST_START=y makes an image for people: it needs$not too (--config people has them)" >&2
         return 1
     fi
 }
