@@ -889,9 +889,9 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         break;                              // -> step-5 PTE install at vma->prot
     }
     case BURROW_TYPE_WATERHOLE: {
-        // Every leaf came with the mapping (burrow_map_waterhole), and step 2b answers
-        // an access that finds it. An unmap takes them out ahead of its hold
-        // (leaves_ahead) and keeps the tables: one that is touched in between comes
+        // Every leaf is there when the call that maps it returns (burrow_fill_waterhole),
+        // and step 2b answers an access that finds it. An unmap takes them out ahead of its
+        // hold (leaves_ahead) and keeps the tables: one that is touched in between comes
         // back, needing no memory.
         struct Burrow *v = vma->burrow;
         spin_lock(&v->lock);

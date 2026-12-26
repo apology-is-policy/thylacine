@@ -51,10 +51,10 @@ other reference to the Spoor is counted nowhere. The file drops its one handle r
 there; a mapping keeps its own, counted by the shared-in limit, and a read or write in
 flight has one for its length.
 
-**Every leaf before the call returns** (`burrow_map_waterhole`), in one hold of `as->lock`,
-128 at a time: `mmu_install_user_run` writes them and waits for the other CPUs once
-([[sub-kernel-mmu]]). The hold is as long as the mapping. The unmap goes in pieces
-([[sub-kernel-burrow]]), and one that is refused after its first pieces, or whose thread is to
+**Every leaf before the call returns** (`burrow_fill_waterhole`), 256 in a hold of `as->lock`:
+`mmu_install_user_run` writes 128 and waits for the other CPUs once ([[sub-kernel-mmu]]). The
+mapping is in the space from the first hold on, and the program learns the address when the
+last leaf is in. The unmap goes in pieces too ([[sub-kernel-burrow]]), and one that is refused after its first pieces, or whose thread is to
 die, leaves the mapping with leaves missing. Then a touch faults, and the fault finds the page
 where it is and puts the leaf back; the tables were kept, so that takes no memory
 (`long_loops.lent_comes_back`). A failure halfway through the map

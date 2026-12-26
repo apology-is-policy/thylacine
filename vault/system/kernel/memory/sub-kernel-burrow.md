@@ -494,10 +494,15 @@ survivor by the private images and shared anonymous Burrows it maps.
 `BURROW_TYPE_WATERHOLE` is the memory behind an open file ([[sub-kernel-waterhole]]): the
 sparse pagemap with every page installed at creation, nodes charged to the pool alone, no
 payer. `burrow_create_waterhole` asks `sched_loop_pause` after each page ([[sub-kernel-sched]]),
-so its caller holds no lock, and answers NULL to a thread that is to die. `burrow_map_waterhole` is its only way into a space. It installs every leaf in the
-hold that inserts the VMA, 128 at a time (`mmu_install_user_run`, [[sub-kernel-mmu]]), marks it
-`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_waterhole_map`), so
-nothing is charged or allocated at a touch. `futex_id` names it and an ANON_SHARED Burrow to a
+so its caller holds no lock, and answers NULL to a thread that is to die. `burrow_map_waterhole` is its only way into a space: it inserts the VMA, marks it
+`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_waterhole_map`).
+`burrow_fill_waterhole` then puts every leaf in before the call returns, 256 a hold and 128 to a
+wait (`mmu_install_user_run`, [[sub-kernel-mmu]]), so nothing is charged or allocated at a
+touch. Each hold looks the mapping up again and takes its pages and its rights from what it
+finds: the lock was free, and a sibling that guesses the address may have unmapped it
+(the rest is left out, and the call answers as if that had come after it) or put another
+mapping there. A page table that is refused takes the mapping back out by the ordinary unmap,
+if it is still there (`long_loops.map_a_waterhole`). `futex_id` names it and an ANON_SHARED Burrow to a
 futex ([[sub-kernel-torpor]]): a counter's next value, set while the creator's reference is
 the only one, never used again. It is not `shared_out`'s, which is set on a Burrow in use.
 

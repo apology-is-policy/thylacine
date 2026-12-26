@@ -4755,6 +4755,7 @@ struct test_case g_tests[] = {
     { "long_loops.lent_comes_back",                           test_long_loops_lent_comes_back,                  false, NULL },
     { "long_loops.lent_and_refused",                          test_long_loops_lent_and_refused,                 false, NULL },
     { "long_loops.many_lent_mappings",                        test_long_loops_many_lent_mappings,               false, NULL },
+    { "long_loops.map_a_waterhole",                           test_long_loops_map_a_waterhole,                  false, NULL },
     { "long_loops.protect_refused_late",                      test_long_loops_protect_refused_late,             false, NULL },
     { "long_loops.dying_file_map",                            test_long_loops_dying_file_map,                   false, NULL },
     { "long_loops.small_burrows",                             test_long_loops_small_burrows,                    false, NULL },

@@ -1224,20 +1224,29 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot);
 #define WATERHOLE_PAGES_MAX  32768u     // 128 MiB: what one process may hold (I-32)
 struct Burrow *burrow_create_waterhole(size_t size, bool exempt);
 
-// Maps [offset, offset + length) of waterhole `v` at `vaddr`, R or RW, and installs
-// every leaf before it returns. Counts the WHOLE object against p's shared-in limit,
+// Maps [offset, offset + length) of waterhole `v` at `vaddr`, R or RW, without a leaf:
+// burrow_fill_waterhole puts them in. Counts the WHOLE object against p's shared-in limit,
 // whatever part is mapped, because any part keeps the whole alive; the VMA carries
 // VMA_FLAG_SHARED_IN, so its teardown gives that back, a fork is refused, and no
-// protect, decommit or partial detach touches it. The page tables are charged to
-// p's space as any mapping's are.
+// protect, decommit or partial detach touches it.
 //   -T_E_INVAL  not a waterhole, a range outside it, unaligned, or W without R
 //   -T_E_ACCES  X
 //   -T_E_NOMEM  the shared-in limit or p's page budget (whichever is smaller), the mapping
-//               limit, a page table, the slab
+//               limit, the slab
 // On a refusal nothing is mapped and nothing charged. Caller holds p->as->lock and a
 // reference to v, and found [vaddr, vaddr + length) free under that lock.
 int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
                          size_t length, u32 prot, u64 offset);
+
+// Every leaf of the mapping just made, SCHED_LOOP_STRIDE a hold, so that no touch of it
+// needs memory once the program has the address. Called with p->as->lock held, in the hold
+// that made it; the lock is free after. The page tables are charged to p's space as any
+// mapping's are.
+//   -T_E_NOMEM  a page table is refused: the mapping has gone, and all that it cost
+//   -T_E_IO     the thread is to die; the mapping stands, with the leaves so far
+// A sibling may unmap it between two holds. Then the rest is left out, and the answer is 0,
+// as if that had come after the call.
+int burrow_fill_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
 
 // The direct-map address of page `slot` of waterhole `v`, which the caller holds a
 // reference to; NULL past its end. Good for as long as the reference: a waterhole's

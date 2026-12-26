@@ -1218,6 +1218,95 @@ void test_long_loops_many_lent_mappings(void) {
     TEST_ASSERT(after == live && test_retained_same(&was), "or left");
 }
 
+// The map of a waterhole puts its leaves in a piece a hold. Between two of them a sibling that
+// guesses the address touches the mapping, or unmaps it, or puts another there; and one
+// whose tables are refused half way goes, but not what stands in its place by then.
+enum ll_guess { LL_TOUCHES, LL_UNMAPS, LL_SWAPS, LL_REFUSED, LL_REFUSED_SWAPS, LL_GUESSES };
+#define LL_HOLE_PAGES 1024u
+static enum ll_guess g_ll_guess;
+static hidx_t        g_ll_other;
+static u32           g_ll_calls;
+static s64 ll_map_hole(struct Proc *p, hidx_t h, u64 prot) {
+    return sys_burrow_map_file_for_proc(p, (u64)h, 0, LL_HOLE_PAGES * PAGE_SIZE, prot, BURROW_MAP_SHARED, 0);
+}
+static bool ll_swap_hole(void) {
+    return sys_burrow_detach_for_proc(g_ll_p, g_ll_lo, LL_HOLE_PAGES * PAGE_SIZE) == 0 &&
+           ll_map_hole(g_ll_p, g_ll_other, BURROW_PROT_READ) == (s64)g_ll_lo;
+}
+static void ll_guess_the_address(struct AddrSpace *as, u64 at) {
+    if (g_ll_did) return;                // the pauses of what this does itself
+    g_ll_calls++;
+    const u32 full = as->page_budget;
+    const u64 far  = g_ll_lo + 1000 * PAGE_SIZE;
+    if (g_ll_calls == 1) {
+        g_ll_clean = at == g_ll_lo + 256 * PAGE_SIZE && mmu_user_pte_admits(as, at - PAGE_SIZE, true, false) &&
+                     !mmu_user_pte_admits(as, at, false, false) && as->shared_map_pages == LL_HOLE_PAGES;
+        g_ll_did   = true;
+        switch (g_ll_guess) {
+        case LL_TOUCHES: g_ll_made = ll_access(g_ll_p, far, true) && mmu_user_pte_admits(as, far, true, false) ? 0 : -1; break;
+        case LL_UNMAPS:  g_ll_made = sys_burrow_detach_for_proc(g_ll_p, g_ll_lo, LL_HOLE_PAGES * PAGE_SIZE); break;
+        case LL_SWAPS:   g_ll_made = ll_swap_hole() ? 0 : -1; break;
+        default:         g_ll_made = 0; as->page_budget = as->page_count; break;
+        }
+        g_ll_did = false;
+    } else if (g_ll_guess == LL_REFUSED_SWAPS && g_ll_calls == 3) {
+        g_ll_did        = true;          // the refused one's leaves are on their way out
+        as->page_budget = full + 100;
+        g_ll_made       = ll_swap_hole() ? 0 : -1;
+    }
+}
+static u32 ll_leaves(struct AddrSpace *as, bool write) {
+    u32 n = 0;
+    for (u32 i = 0; i < LL_HOLE_PAGES; i++) n += mmu_user_pte_admits(as, g_ll_lo + i * PAGE_SIZE, write, false);
+    return n;
+}
+void test_long_loops_map_a_waterhole(void) {
+    struct test_retained was = test_retained_now();
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    u32 made = 0, first = 0, beside = 0, answered = 0, right = 0;
+    for (g_ll_guess = LL_TOUCHES; g_ll_guess < LL_GUESSES; g_ll_guess++) {
+        struct Proc *p = ll_borrower();
+        const s64 h = p ? sys_waterhole_for_proc(p, LL_HOLE_PAGES * PAGE_SIZE, 0) : -1;
+        const s64 o = p ? sys_waterhole_for_proc(p, LL_HOLE_PAGES * PAGE_SIZE, 0) : -1;
+        if (h >= 0 && o >= 0) {
+            made++;
+            struct AddrSpace *as = p->as;
+            const u32 budget = as->page_budget;
+            g_ll_p     = p;
+            g_ll_lo    = EXEC_USER_BURROW_BASE;
+            g_ll_other = (hidx_t)o;
+            g_ll_calls = 0;
+            g_ll_did   = g_ll_clean = false;
+            g_ll_made  = -1;
+            burrow_piece_pause_hook_for_test(ll_guess_the_address);
+            const s64 rc = ll_map_hole(p, (hidx_t)h, BURROW_PROT_READ | BURROW_PROT_WRITE);
+            burrow_piece_pause_hook_for_test(NULL);
+            as->page_budget = budget;
+            const struct Vma *v = vma_lookup(p, g_ll_lo);
+            const u32 r = ll_leaves(as, false), w = ll_leaves(as, true);
+            const bool refused = g_ll_guess == LL_REFUSED || g_ll_guess == LL_REFUSED_SWAPS;
+            const bool swapped = g_ll_guess == LL_SWAPS   || g_ll_guess == LL_REFUSED_SWAPS;
+            first    += g_ll_clean;
+            beside   += g_ll_made == 0;
+            answered += rc == (refused ? -(s64)T_E_NOMEM : (s64)g_ll_lo);
+            if (g_ll_guess == LL_TOUCHES)
+                right += v && r == LL_HOLE_PAGES && w == LL_HOLE_PAGES && g_ll_calls == 3;
+            else if (swapped)            // a leaf that the refused one's unmap took comes back
+                right += v && w == 0 && as->vma_count == 1 && as->shared_map_pages == LL_HOLE_PAGES &&
+                         (refused ? ll_access(p, g_ll_lo + 1000 * PAGE_SIZE, false) : r == LL_HOLE_PAGES);
+            else
+                right += !v && !as->vmas && r == 0 && as->page_count == 0 && as->shared_map_pages == 0;
+        }
+        if (p) ll_space_free(p);
+    }
+    TEST_EXPECT_EQ(made, (u32)LL_GUESSES, "fixture: two waterholes of 1024 pages each time");
+    TEST_EXPECT_EQ(first, (u32)LL_GUESSES, "at the first pause a quarter of the leaves is in, and all is counted");
+    TEST_EXPECT_EQ(beside, (u32)LL_GUESSES, "a sibling touches it, unmaps it, and maps another there");
+    TEST_EXPECT_EQ(answered, (u32)LL_GUESSES, "the address, or ENOMEM for a table that is refused");
+    TEST_EXPECT_EQ(right, (u32)LL_GUESSES, "every leaf is there, or none, or those of the mapping put in its place");
+    TEST_ASSERT(burrow_total_created() - burrow_total_destroyed() == live && test_retained_same(&was), "nothing is left");
+}
+
 // With no struct for a mapping a call that needs one is refused, and one that does not
 // releases in the hold what it could not take along.
 void test_long_loops_no_struct(void) {

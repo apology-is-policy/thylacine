@@ -8702,8 +8702,10 @@ static s64 map_shared_for_proc(struct Proc *p, u64 fd_raw, u64 offset, u64 lengt
         if (rc == 0) {
             vma_retain_in(p->as, vaddr, v, hold);
             hold = NULL;
+            rc = burrow_fill_waterhole(p, v, vaddr, (size_t)length);
+        } else {
+            spin_unlock(&p->as->lock);
         }
-        spin_unlock(&p->as->lock);
     }
     burrow_unref(v);                                 // the mapping holds its own
     retain_hold_put(hold);

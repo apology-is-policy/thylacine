@@ -2333,9 +2333,6 @@ void *burrow_waterhole_kva(struct Burrow *v, size_t slot) {
 // Leaves installed between two waits for the other CPUs (mmu_install_user_run).
 #define WATERHOLE_RUN 128u
 
-// All of it under one hold of as->lock. The hold is as long as the mapping is, but so
-// is the one that unmaps it; dropping the lock between pieces would shorten only this
-// half, and let a peer thread unmap a range still being built.
 int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
                          size_t length, u32 prot, u64 offset) {
     if (!p || !p->as || !v || v->magic != VMO_MAGIC || v->type != BURROW_TYPE_WATERHOLE)
@@ -2361,26 +2358,64 @@ int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
         return -(int)T_E_NOMEM;
     }
     vma->flags |= VMA_FLAG_SHARED_IN;
+    return 0;
+}
 
+// The leaves of [at, end), which lies in the mapping `m` of a waterhole. False when a page
+// table is refused.
+static bool waterhole_leaves_in(struct AddrSpace *as, bool exempt, const struct Vma *m,
+                                u64 at, u64 end) {
+    struct Burrow *v = m->burrow;
     paddr_t pa[WATERHOLE_RUN];
-    for (u64 done = 0, step = 0; done < length; done += step) {
+    while (at < end) {
+        const size_t slot = (size_t)((m->burrow_offset + (at - m->vaddr_start)) / PAGE_SIZE);
         u32 n = 0;
         spin_lock(&v->lock);
-        for (; n < WATERHOLE_RUN && done + (u64)n * PAGE_SIZE < length; n++) {
-            struct page *pg = pagemap_get(&v->pm, (size_t)((offset + done) / PAGE_SIZE) + n);
-            if (!pg) extinction("burrow_map_waterhole: a waterhole with a page missing");
+        for (; n < WATERHOLE_RUN && at + (u64)n * PAGE_SIZE < end; n++) {
+            struct page *pg = pagemap_get(&v->pm, slot + n);
+            if (!pg) extinction("waterhole_leaves_in: a waterhole with a page missing");
             pa[n] = page_to_pa(pg);
         }
         spin_unlock(&v->lock);
-        step = (u64)n * PAGE_SIZE;
-        if (mmu_install_user_run(as, exempt, vaddr + done, pa, n, prot,
-                                 MAIR_IDX_NORMAL_WB) != 0) {
-            // The leaves so far, their tables, the count and the VMA go together.
-            if (burrow_unmap_in(as, vaddr, length) != 0)
-                extinction("burrow_map_waterhole: a half-built mapping would not go");
+        if (mmu_install_user_run(as, exempt, at, pa, n, m->prot, MAIR_IDX_NORMAL_WB) != 0)
+            return false;
+        at += (u64)n * PAGE_SIZE;
+    }
+    return true;
+}
+
+// The mapping that burrow_map_waterhole made at `vaddr`, or one like it: a sibling that
+// guesses the address may have unmapped the first, and put anything in its place.
+static struct Vma *waterhole_at_in(struct AddrSpace *as, const struct Burrow *v,
+                                   u64 vaddr, u64 length) {
+    struct Vma *m = vma_lookup_in(as, vaddr);
+    return m && m->burrow == v && m->vaddr_start == vaddr && m->vaddr_end - vaddr == length ? m : NULL;
+}
+
+int burrow_fill_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
+    struct AddrSpace *as = p->as;
+    const bool exempt = proc_resource_exempt(p);
+    const u64 end = vaddr + length, piece = (u64)SCHED_LOOP_STRIDE * PAGE_SIZE;
+    for (u64 at = vaddr; ; at += piece) {
+        // Asked again in each hold: nobody knows the address yet, but the lock was free.
+        // The leaves carry the rights and the pages of the mapping that is there now.
+        const struct Vma *m = waterhole_at_in(as, v, vaddr, length);
+        if (!m) break;
+        if (!waterhole_leaves_in(as, exempt, m, at, end - at > piece ? at + piece : end)) {
+            spin_unlock(&as->lock);
+            struct vma_gone gone = { 0 };
+            if (burrow_unmap_ahead(p, vaddr, length) != 0) return -(int)T_E_IO;
+            if (waterhole_at_in(as, v, vaddr, length) &&
+                vma_unmap_in(as, exempt, p, vaddr, length, &gone) != 0)
+                extinction("burrow_fill_waterhole: a half-built mapping would not go");
+            spin_unlock(&as->lock);
+            burrow_gone_end(as, &gone);
             return -(int)T_E_NOMEM;
         }
+        if (end - at <= piece) break;
+        if (burrow_piece_pause(as, at + piece)) return -(int)T_E_IO;
     }
+    spin_unlock(&as->lock);
     return 0;
 }
 
