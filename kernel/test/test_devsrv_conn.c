@@ -583,8 +583,8 @@ struct ka_rig {
 
 static struct Spoor   *volatile g_ka_cs;
 static struct SrvConn *volatile g_ka_cn;
-// On the heap, allocated once and never freed: every static counts against the image's
-// 8 MiB window (the UBSan build sits near it), and the writer thread may outlive a
+// On the heap, allocated once and never freed: every static counts against the kernel's
+// window (ARCH 6.2; the image with the tests sits near it), and the writer thread may outlive a
 // failed test, so test_scratch will not do.
 #define KA_WBUF_LEN  (2u * SRVCONN_MSIZE + KA_TAIL)
 static u8            *g_ka_wbuf;

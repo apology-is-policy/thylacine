@@ -98,7 +98,7 @@ int test_image_lookup(const char *path, const char *key, const void **blob, size
 int test_probe_lookup(const char *path, const void **blob, size_t *size);
 
 // A heap buffer the runner owns, at least 16-byte aligned, so a large test
-// buffer costs the kernel image nothing (every static counts against its 8 MiB
+// buffer costs the kernel image nothing (every static counts against its
 // window, ARCH 6.2). Valid until the test returns; the runner frees it once no
 // child is left to read it, and otherwise holds it for good. Hand it to a forked
 // child only, never to a kernel thread that can outlive the test. NULL, with the
@@ -153,9 +153,10 @@ bool test_strong_entropy(void);
 // Convenience macros. TEST_ASSERT short-circuits the current test on
 // failure (returns from the test_case's fn). TEST_EXPECT_EQ is a
 // thin wrapper that stringifies operands for a more useful message.
+bool test_sab(const char *msg);
 #define TEST_ASSERT(cond, msg)                                  \
     do {                                                        \
-        if (!(cond)) {                                          \
+        if (!(cond) || test_sab(msg)) {                            \
             test_fail(msg);                                     \
             return;                                             \
         }                                                       \
