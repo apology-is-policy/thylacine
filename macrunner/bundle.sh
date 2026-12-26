@@ -2,10 +2,12 @@
 # Put Thylacine.app together: the hidden helper (helper/build.sh), the app, and the bundle around both
 # (docs/MAC-RUNNER.md 4.7).
 #
-# usage: bundle.sh [--guest <build directory> [--developer]]
+# usage: bundle.sh [--guest <build directory> [--developer]] [--updates <public key> <feed>]
 #   --guest       what tools/build.sh built there goes into the bundle, for the app to make a person's
 #                 system from at its first run. Without it the app has none, and --boot names one
 #   --developer   that guest may have an owner whose passwords are public (pack-guest.py)
+#   --updates     the app looks at the address <feed> for newer versions of itself, and takes one that is
+#                 signed with the other half of <public key> (32 bytes in base64). Without it it never looks
 #   THYLACINE_MACRUNNER_BUILD, THYLACINE_MACRUNNER_JOBS   as for helper/build.sh
 # Needs what helper/build.sh needs, and cargo. Leaves in the build directory:
 #   Thylacine.app        signed ad hoc, checked by check-macho.py
@@ -16,11 +18,14 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 export THYLACINE_MACRUNNER_BUILD=${THYLACINE_MACRUNNER_BUILD:-$REPO/build/macrunner}
 die() { echo "bundle.sh: $*" >&2; exit 1; }
-guest= developer=
+guest= developer= key= feed=
 while [ $# -gt 0 ]; do
     case "$1" in
         --guest)     [ $# -ge 2 ] || die "--guest takes a build directory"; guest=$(cd "$2" && pwd -P); shift 2 ;;
         --developer) developer=--developer; shift ;;
+        --updates)
+            [ $# -ge 3 ] || die "--updates takes a public key and an address"
+            key=$2 feed=$3; shift 3 ;;
         *)           die "unknown argument $1" ;;
     esac
 done
@@ -42,11 +47,15 @@ if pgrep -f "^$APP/Contents/" > /dev/null; then die "$APP is running"; fi
 rm -rf "${OUT:?}/Thylacine.app" "${OUT:?}/Thylacine.app.dSYM"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/XPCServices" "$APP/Contents/Resources"
 cp "$HERE/app/Info.plist" "$APP/Contents/Info.plist"
+# Which sources these are: a release names them (release.sh).
+source=$("$HERE/updates/source.sh" "$REPO")
+[ -z "$source" ] || plutil -insert ThylacineSource -string "$source" "$APP/Contents/Info.plist"
 cp "$OUT/app/release/thylacine-mac" "$APP/Contents/MacOS/Thylacine"
 cp -R "$OUT/helper/thylacine-vmm.xpc" "$APP/Contents/XPCServices/"
 # On whose terms the app is, and all that is linked into it. The helper has its own.
 "$OUT/tools/bin/python3" -B "$HERE/licences.py" "$HERE/app/Cargo.toml" "$APP/Contents/Resources/licences"
 [ -z "$guest" ] || "$OUT/tools/bin/python3" -B "$HERE/pack-guest.py" $developer "$guest" "$APP/Contents/Resources/guest"
+[ -z "$feed" ] || "$HERE/updates/into.sh" "$APP" "$key" "$feed"
 dsymutil "$APP/Contents/MacOS/Thylacine" -o "$APP.dSYM"
 strip -S "$APP/Contents/MacOS/Thylacine"
 # The helper inside is signed already, with its entitlement; the app has none.

@@ -39,8 +39,9 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalDrawable, CAMetalLayer};
 
-use crate::display::{pixels, Display, Input, Order, Pixels, Place, Pointer, Rect, UiInfo};
+use crate::display::{pixels, Display, Input, Memory, Order, Pixels, Place, Pointer, Rect, UiInfo};
 use crate::keymap;
+use crate::saved::Free;
 use crate::surfaces::{Frame, Surface};
 
 const SHADERS: &str = r#"
@@ -1193,8 +1194,34 @@ impl GuestView {
     }
 
     // The machine has been told all it needs before its guest starts.
-    pub fn run_machine(&self) {
-        self.send(Input::Run);
+    pub fn run_machine(&self, free: Free) {
+        self.send(Input::Run(free));
+    }
+
+    // One that was stopped, or stopped by itself, runs on.
+    pub fn continue_machine(&self) {
+        self.send(Input::Continue);
+    }
+
+    // The machine stands still until it is told to go on.
+    pub fn stop_machine(&self) {
+        self.send(Input::Stop);
+    }
+
+    // The machine stops, and what it has in memory goes out.
+    pub fn put_away(&self, memory: Memory) {
+        self.send(Input::PutAway(memory));
+    }
+
+    // The machine gets the memory of one that was put away. That guest knows of no size that this one was
+    // told before, so it is told again. QEMU says nothing to the guest of a size that it has already, and
+    // another one goes ahead: the guest looks when it runs, and sees the last.
+    pub fn take_out(&self, memory: Memory) {
+        self.send(Input::TakeOut(memory));
+        if let Some(size) = self.ivars().told.take() {
+            self.send(Input::Size(size.another()));
+        }
+        self.tell_size();
     }
 
     // Press the machine's power button.

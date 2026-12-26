@@ -53,6 +53,9 @@ def unpack(out):
                 at, n = int(w[1]), int(w[2])
                 files[name][at:at + n] = data.read(n)
         assert not data.read(1)
+        length = data.tell()
+        data.seek(0)
+        assert w == ["end", str(length), hashlib.sha256(data.read()).hexdigest()], w
     return files
 
 
