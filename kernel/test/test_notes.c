@@ -5435,6 +5435,113 @@ void test_notes_noted_answers(void) {
     TEST_EXPECT_EQ((u32)after, 0u, "and no other's");
 }
 
+// A native Proc of its own, whose table governs and which has no handler. It makes
+// SYS_POLL with no fds, a plain sleep, through the dispatcher.
+#define RW_WAIT_MS 3000u                // what a wait takes that nothing ends
+static volatile s64 g_rw_rc[2];
+static volatile u32 g_rw_broken;
+
+static s64 rw_poll(u64 ms) {
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    ctx.regs[2] = ms;
+    ctx.regs[8] = SYS_POLL;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    return (s64)ctx.regs[0];
+}
+
+static void rw_entry(void *arg) {
+    struct Thread *t = current_thread();
+    if (sys_note_dispose_for_proc(t->proc, NOTE_NAME_PIPE, NOTE_DISP_IGNORE, 0) != 0)
+        exits_code(9, "setup");
+    if (arg) t->note_break = NOTE_BREAK_NEXT;       // as SYS_NOTED's NINTR leaves it
+    g_rw_rc[0] = rw_poll(RW_WAIT_MS);
+    if (arg) g_rw_rc[1] = rw_poll(20u);
+    exits_code(7, "lived");
+}
+
+static int rw_reap(int pid) {
+    int st  = -1;
+    int got = pid > 0 ? wait_pid_for(pid, WAIT_PACKED, &st) : -1;
+    return (pid > 0 && got == pid) ? st : -1;
+}
+
+void test_notes_break_ends_a_real_wait(void) {
+    g_rw_rc[0] = g_rw_rc[1] = 0x7fff;
+    int st = rw_reap(rfork(RFPROC, rw_entry, (void *)1));
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_EXITED(7), "the child ran to its end");
+    TEST_EXPECT_EQ(g_rw_rc[0], -(s64)T_E_INTR, "the call that was promised not to wait does not");
+    TEST_EXPECT_EQ(g_rw_rc[1], (s64)0, "and the one behind it waits its time out");
+}
+
+// The first handler of a Proc comes while a thread of it waits already, as
+// pthread_cancel's does: the note that follows ends the wait.
+void test_notes_handler_comes_during_the_wait(void) {
+    g_rw_rc[0] = 0x7fff;
+    int pid = rfork(RFPROC, rw_entry, NULL);
+    struct Proc *c = pid > 0 ? proc_find_by_pid(pid) : NULL;
+    int  tid = -1;
+    bool waits = false;
+    u64  deadline = timer_now_ns() + 1000000000ull;
+    while (c && !waits && timer_now_ns() < deadline) {
+        irq_state_t s = proc_threads_lock(c);
+        struct Thread *x = c->threads;
+        if (x) {
+            irq_state_t ws = spin_lock_irqsave(&x->wait_lock);
+            waits = x->state == THREAD_SLEEPING && x->rendez_blocked_on != NULL;
+            tid   = x->tid;
+            spin_unlock_irqrestore(&x->wait_lock, ws);
+        }
+        proc_threads_unlock(c, s);
+        if (!waits) sched();
+    }
+    int row = -1, posted = -1;
+    if (waits) {
+        notes_set_handler(c, 0x1000ull);
+        row    = (int)sys_note_dispose_for_proc(c, NOTE_NAME_THREADINT, NOTE_DISP_CAUGHT, 0);
+        posted = proc_note_thread(c, tid, NOTE_NAME_THREADINT, NULL);
+    }
+    int st = rw_reap(pid);
+    TEST_ASSERT(waits, "the child waited before there was a handler");
+    TEST_ASSERT(row == 0 && posted == 0, "then came the handler, its row and the note");
+    TEST_EXPECT_EQ(g_rw_rc[0], -(s64)T_E_INTR, "and the wait that stood already ended");
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_EXITED(7), "the child ran to its end");
+}
+
+static void rw_forked(void *arg) {
+    (void)arg;
+    struct Thread *t = current_thread();
+    g_rw_broken = 0x100u | t->note_break | (t->in_handler ? 0x200u : 0u);
+    t->in_handler = false;
+    t->note_break = 0u;
+    exits_code(7, "lived");
+}
+
+static void rw_forker(void *arg) {
+    struct Thread *t = current_thread();
+    __atomic_store_n(&t->proc->phenotype, PHENO_LINUX, __ATOMIC_RELEASE);
+    t->in_handler = true;
+    t->note_break = (u8)(u64)arg;
+    int pid = rfork(RFPROC, rw_forked, NULL);
+    t->in_handler = false;
+    t->note_break = 0u;
+    exits_code(rw_reap(pid) == (int)WAIT_STATUS_EXITED(7) ? 7 : 8, "forked");
+}
+
+// A fork from inside a handler: the child returns from it too, to code that was
+// promised the same. What the forking call itself was promised is the parent's.
+void test_notes_break_crosses_a_fork(void) {
+    g_rw_broken = 0u;
+    int st = rw_reap(rfork(RFPROC, rw_forker, (void *)(u64)NOTE_BREAK_SAVED));
+    u32 saved = g_rw_broken;
+    g_rw_broken = 0u;
+    int st2 = rw_reap(rfork(RFPROC, rw_forker, (void *)(u64)NOTE_BREAK_NOW));
+    u32 now = g_rw_broken;
+    TEST_ASSERT(st == (int)WAIT_STATUS_EXITED(7) && st2 == (int)WAIT_STATUS_EXITED(7), "all four ran to their ends");
+    TEST_EXPECT_EQ(saved, 0x300u | NOTE_BREAK_SAVED, "the child has the interrupted code's promise");
+    TEST_EXPECT_EQ(now, 0x300u, "and not the call's");
+}
+
 static void nt_class_expect(struct Thread *t, struct Proc *p, u64 nr, u64 x0, u64 x2, u64 x3,
                             bool intr, bool restart) {
     struct exception_context ctx;

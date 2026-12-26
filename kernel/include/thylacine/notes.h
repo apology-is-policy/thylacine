@@ -74,8 +74,9 @@
 //   - arg = 2 (NINTR; vote 233): as NCONT, and the next system call that the
 //     resumed code makes does not wait: a wait of it that a caught note may
 //     end answers -T_E_INTR at once, whatever SA_RESTART says, and a call
-//     that has no need to wait answers as always. It lasts for that one call,
-//     used or not. A handler between the two that calls the kernel itself
+//     that has no need to wait answers as always. A poll that finds nothing
+//     ready answers -T_E_INTR at a zero timeout too, as with a note pending.
+//     It lasts for that one call, used or not. A handler between the two that calls the kernel itself
 //     does not use it up. (FreeBSD's thr_wake(2) on the caller's own thread
 //     and NetBSD's _lwp_wakeup are the kin.) It closes the window between a
 //     program's look at a flag that a handler sets and the wait behind it.

@@ -18298,10 +18298,11 @@ s64 viv_session_for_test(struct Proc *p, u64 linux_num, u64 a0, u64 a1) {
 #endif
 
 // ARCH 8.8.3: is `fd` a signal(7)-"slow" file -- a socket, a pipe or FIFO, a
-// character device? A socket is its socktab row (whatever Dev backs it); any
-// other file is its Dev's stat type, learned on the first call that asks and
-// cached on the Spoor, so a 9P file costs one Tgetattr per open file, not one
-// per read. A failed stat answers "not slow" UNCACHED: a stat that a group exit
+// character device? A socket is its socktab row (whatever Dev backs it). A file
+// whose Dev says that its bytes are stored or made up never keeps a reader waiting,
+// and costs no stat. Any other file is its Dev's stat type, learned on the first
+// call that asks and cached on the Spoor, so a 9P file costs one Tgetattr per open
+// file, not one per read. A failed stat answers "not slow" UNCACHED: a stat that a group exit
 // cut short must not pin a pts that fork shares with a live Proc as
 // uninterruptible. A peer thread may close and reuse the fd between this and
 // the call. That misclassifies only that one call, for a guest racing its own
@@ -18313,6 +18314,7 @@ static bool file_is_slow(struct Proc *p, hidx_t fd) {
 
     struct Spoor *c = sys_lookup_rw_handle(p, fd, 0);
     if (!c) return false;
+    if (spoor_is_stored(c)) { spoor_clunk(c); return false; }
     u32 f = spoor_flag_get(c);
     if (!(f & CSLOWKNOWN)) {
         struct t_stat ks;
@@ -18652,13 +18654,9 @@ static void syscall_dispatch_body(struct exception_context *ctx) {
             ctx->regs[8] = kept_x8;
             return;
         }
-        // SYS_NOTE_DISPOSE refuses a caught row with no handler and no notes fd, and
-        // SYS_NOTIFY(0) takes them back, so without one no note can unwind a wait,
-        // and a program that only ignores SIGPIPE pays no stat per open file. A
-        // handler a peer is installing right now makes this call's note late.
-        if (vp && notes_table_governs(vp) &&
-            (__atomic_load_n(&vp->handler_va, __ATOMIC_ACQUIRE) != 0 ||
-             proc_is_self_managing_notes(vp)))
+        // Whether or not a handler stands yet: a peer can install the first one while
+        // this call waits, and the kind of a wait is settled when it begins.
+        if (vp && notes_table_governs(vp))
             native_note_class(vt, vp, ctx);
     }
     syscall_native_switch(ctx);
