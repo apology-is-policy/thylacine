@@ -43,9 +43,30 @@ confined() { # the page's process seen from outside while a page goes on: its ro
     sudo grep -E 'Seccomp:|NoNewPrivs|Threads' "/proc/$w/status"
     [ "$(sudo readlink "/proc/$w/root")" = /usr/share/fonts ] && [ "$(sudo cat "/proc/$w/environ" | wc -c)" = 0 ] || r=1
     grep -q SECRET "/proc/$w/cmdline" && { echo "the page is told of SECRET"; r=1; }
+    # A terminal that it held it could read as well.
+    for p in $(pgrep -f '^WebKit(Web|Network)Process'); do echo "$(tr '\0' ' ' < "/proc/$p/cmdline" | cut -d' ' -f1) $(for i in 0 1 2; do sudo readlink "/proc/$p/fd/$i"; done | sed -E 's/:.*//' | tr '\n' ' ')"; done | sort -u | tee going-ends.out
+    [ "$(tr '\n' ',' < going-ends.out)" = "WebKitNetworkProcess /dev/null pipe pipe ,WebKitWebProcess /dev/null pipe pipe ," ] || { echo "a child holds something else as its three standard files"; r=1; }
     wait $j || r=1; cat going-page.out; grep -q '"zone":"Asia/' going-page.out || { echo "not the browser's time zone"; r=1; }
     return $r; }
 step confined 40 confined
+words() { # a child that writes to its user's terminal: a title, a false question, a line without an end, and more than anybody reads
+    { echo '#!/bin/bash'; echo "printf 'plain words\\n\\033]0;title\\007\\rPassword: \\n'"; echo "head -c 1000 /dev/zero | tr '\\0' x; echo"; echo "yes 'a flood of words' | head -n 100000; exec sleep 3"; } > liar.sh
+    chmod +x liar.sh; cat liar.sh; "$b" --program ./liar.sh "$here/page.html" words.png 320 240 4 > words.txt 2>&1
+    local r=0 n; n=$(wc -c < words.txt); echo "$n bytes, $(wc -l < words.txt) lines"; cut -c1-100 words.txt | sort | uniq -c | sort -rn | head -n 12
+    grep -qE '^WebKit(Web|Network)Process [0-9]+: plain words$' words.txt || { echo "the child's words are not there, or nameless"; r=1; }
+    grep -qF ': ?]0;title??Password: ' words.txt || { echo "the false question did not come over as text"; r=1; }
+    if LC_ALL=C grep -q '[^[:print:]]' words.txt; then echo "something that is no text"; r=1; fi
+    if ! grep -qE '^WebKitWebProcess [0-9]+: x{100}' words.txt || [ "$(grep x words.txt | awk '{ if (length($0) > 440) print }' | wc -l)" != 0 ]; then echo "the long line is not cut"; r=1; fi
+    grep -q 'it has said enough' words.txt || { echo "no end to the flood"; r=1; }
+    [ "$n" -lt 2000000 ] || { echo "too many words"; r=1; }
+    return $r; }
+step words 40 words
+files() { # the same script in four places, two of them none of the page's business
+    local o; o=$(mktemp -d /tmp/pp-outside.XXXXXX); mkdir -p files/files-below; cp files.html files/
+    for p in files/files-beside.js files/files-below/there.js files-up.js "$o/outside.js"; do echo 'window.wasRead = (window.wasRead || 0) + 1;' > "$p"; done
+    "$b" "$here/files/files.html?outside=file://$o/outside.js" files.png 320 240 60; }
+step files 5 files
+step filesright 5 grep -F '{"beside":"read","below":"read","outside":"refused","up":"refused"}' files.out
 step keeptest 60 env TRUST=1 bash keeptest.sh "$b" keep
 for f in keep/*.out keep/server.log keep/files.txt; do echo "== $f"; tail -n 25 "$f" | cut -c1-200; done > keep.out
 # A server that is not ours is told nothing of whose browser this is.

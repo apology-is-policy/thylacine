@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>asking...</title>
+<p>Which files a local page can read: what lies beside and below it, and no other of its user's.</p>
+<script>
+const places = { beside: "files-beside.js", below: "files-below/there.js", outside: new URLSearchParams(location.search).get("outside"), up: "../files-up.js" };
+const answers = { };
+function ask(name, place) {
+    return new Promise((resolve) => {
+        const script = document.createElement("script");
+        script.src = place;
+        script.onload = () => resolve(answers[name] = "read");
+        script.onerror = () => resolve(answers[name] = "refused");
+        document.head.append(script);
+    });
+}
+Promise.all(Object.entries(places).map(([name, place]) => ask(name, place))).then(() => { document.title = JSON.stringify(answers, Object.keys(places)); });
+</script>
