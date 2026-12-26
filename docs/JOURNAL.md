@@ -42,6 +42,33 @@ The Mac runner arc, for the beta (vote M143), on main b6bd0bc69. Opus 5.6. The d
 
 **Not covered.** The update itself, the copy from before it and the way back (section 7 of docs/SYSTEM-DISK-DESIGN.md); four questions for the operator stand in its section 9. If the second server dies later, nothing starts it again. No scenario asks sntp and https; they were run once by hand against servers on the net. Whether the second server's memory stays small over a long session was not measured, only its limit is known.
 
+## 2026-12-26 (corona, 09:05Z-09:11Z): a program watches its own account
+
+Branch corona/account-watch, on corona/exit-memory. Opus 5.6. The operator's fifth answer of 2026-12-26: `ACCOUNT_WATCH`, and the room of each class in the query's record (S29-520).
+
+**A kind of its own, not a control with fewer rights.** The first idea was a `KOBJ_ACCOUNT` with the right to read alone. Then every place that takes one for control would have to ask for a right it never asked for, the spawn tail among them, and one that forgot would let a program lift its own limit. With another kind each of those places refuses it by what it asks already.
+
+**What has been read belongs to the handle.** It was the account's own field, sound while one control handle was all there was. All programs of a session are charged to one account, so with that field the first to read would have taken the news from the others and from login.
+
+**The registry of kinds was a kind behind.** `abi-handle-rights` said twelve kinds in four partitions since the control handle came in November. Put right with this one: thirteen in five.
+
+**State.** Source checkers green, the three mirrors of the records agree byte for byte, `cargo check` of libthyla-rs passes. NOT RUN: any boot, and the thirteen faults that are written. Halcyon does not use it yet.
+
+---
+## 2026-12-26 (corona, 08:22Z-08:32Z): a dead program gives its memory back
+
+Branch corona/exit-memory, on eeb767788. Opus 5.6. **Compiled by syntax only: not booted, and the model's new step has not been through TLC.**
+
+The operator's yes of this morning (S29-526). The last thread out leaves the address space before its Proc is a ZOMBIE, as Plan 9's pexit and Linux's exit_mm do. ARCH 7.9 has the order and I-48 the rule.
+
+**What the design memo of 12-25 did not have, found by reading every reader of `Proc.as`:**
+- The pointer and the translation have to change in one masked hold. exec may be switched out between the two, for a switch back composes the new space's value. With no space there is none to compose, and the thread would come back on an ASID that a rollover may have given to somebody else.
+- A dying thread can park for its debugger in a wait of its last drops. `mem` followed the target's space without asking whether it had one.
+- The debug gate weighs the image and not the Proc alone. A Proc that has left its image would have been weighed for less, with registers that came out of it. It keeps the caps its image had on record.
+- Dropping the owner count after the hold leaves a moment in which a parent released from its suspend is refused an elevation. exec has that gap today (S29-556); both go through one function now, and the count drops in the hold.
+
+**What went away:** the join's counting of zombies, since no dead Proc holds a space, and the test that made one by hand. The new tests let Procs die for real and ask at the instant of the leaving.
+
 ## 2026-12-26 (corona, 08:06Z-08:17Z): who pays, and how long it may take
 
 Branch corona/relief, on 899c2ba35. Opus 5.6. **Compiled by syntax only; nothing of this merge has booted.**

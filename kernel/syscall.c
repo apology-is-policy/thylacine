@@ -13613,35 +13613,52 @@ s64 sys_account_child_for_proc(struct Proc *p, struct MemoryAccount *a, struct M
     return nh;
 }
 
-// One operation on the account `a`, which the caller keeps alive. The header is read once
+// A handle that reads the caller's own account and does nothing else (section 18). Its holder is
+// not sealed: a watch lifts no limit.
+static s64 sys_account_watch(struct Proc *p, struct MemoryAccount *a, u64 rec_va) {
+    struct account_watch *w = account_watch_new(a);
+    if (!w) return -(s64)T_E_NOMEM;
+    hidx_t nh = handle_alloc_cloexec(p, KOBJ_ACCOUNT_WATCH, RIGHT_READ, w, true);
+    if (nh < 0) {
+        account_watch_unref(w);
+        return nh;
+    }
+    const struct account_watch_rec out = {
+        .h = { .version = ACCOUNT_VERSION, .size = (u32)sizeof(out), .incarnation = a->incarnation },
+    };
+    if (uaccess_copy_out(rec_va, &out, sizeof(out)) != 0) {
+        (void)handle_close_obj(p, nh, KOBJ_ACCOUNT_WATCH, w);
+        return -(s64)T_E_FAULT;
+    }
+    return nh;
+}
+
+// One operation on the account `a`, which the caller keeps alive. `r` is the handle it came
+// through, or NULL for the self selector. The header is read once
 // and the record then replaced, so a peer thread rewriting it during the call can change
 // only what its own thread reads back. Section 4's expected incarnation: 0 means "whatever
 // I am" and only the self selector may say that, so a handle number that was closed and
 // reused cannot steer a request at an account the caller did not mean. Any other
 // incarnation that is not the account's is stale (vote 76).
-static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, bool self, u64 op,
+static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, struct account_reader *r, u64 op,
                           u64 rec_va, u64 rec_size) {
     if (!sys_validate_user_buf(rec_va, rec_size))      return -(s64)T_E_FAULT;
 
     struct account_rec_hdr h;
     if (uaccess_copy_in(&h, rec_va, sizeof(h)) != 0)   return -(s64)T_E_FAULT;
     if (!account_rec_hdr_ok(op, rec_size, &h))         return -(s64)T_E_INVAL;
-    if (h.incarnation == 0u && !self)                  return -(s64)T_E_INVAL;
+    if (h.incarnation == 0u && r)                      return -(s64)T_E_INVAL;
     if (h.incarnation != 0u && h.incarnation != a->incarnation)
         return -(s64)T_E_STALE;
 
-    if (op == ACCOUNT_QUERY && rec_size == sizeof(struct account_query2)) {
-        struct account_query2 q;
-        account_query2_fill(a, &q);
-        if (uaccess_copy_out(rec_va, &q, sizeof(q)) != 0) return -(s64)T_E_FAULT;
-        if (!self) account_seen(a, q.q.generation);
-        return 0;
-    }
     if (op == ACCOUNT_QUERY) {
-        struct account_query q;
-        account_query_fill(a, &q);
-        if (uaccess_copy_out(rec_va, &q, sizeof(q)) != 0) return -(s64)T_E_FAULT;
-        if (!self) account_seen(a, q.generation);
+        // Each version is the start of the next, and only the one asked for is filled.
+        struct account_query3 q;
+        if (h.version == ACCOUNT_VERSION)              account_query_fill(a, &q.q.q);
+        else if (h.version == ACCOUNT_QUERY_VERSION2)  account_query2_fill(a, &q.q);
+        else                                           account_query3_fill(a, &q);
+        if (uaccess_copy_out(rec_va, &q, rec_size) != 0) return -(s64)T_E_FAULT;
+        if (r) account_seen(r, q.q.q.generation);
         return 0;
     }
 
@@ -13655,6 +13672,7 @@ static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, bool self, u6
 
     if (op == VOUCHER_CREATE || op == VOUCHER_CLOSE)   return sys_voucher_op(p, a, op, rec_va);
     if (op == ALLOCATE_FUNDED)                         return sys_allocate_funded(p, rec_va);
+    if (op == ACCOUNT_WATCH)                           return sys_account_watch(p, a, rec_va);
 
     // ACCOUNT_CHILD.
     struct MemoryAccount *c;
@@ -13677,25 +13695,30 @@ static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size)
     struct Thread *t = current_thread();
     if (!t || !t->proc)                                return -(s64)T_E_INVAL;
     struct Proc *p = t->proc;
-    if (op < ACCOUNT_QUERY || op > ALLOCATE_FUNDED)    return -(s64)T_E_INVAL;
+    if (op < ACCOUNT_QUERY || op > ACCOUNT_WATCH)      return -(s64)T_E_INVAL;
     if (account_record_version(op, rec_size) == 0u)    return -(s64)T_E_INVAL;
 
     // A Proc's own account never changes while it runs, so its reference is held for this
-    // call. The handle is the authority on any other, and no Proc holds its own: nobody
-    // adjusts their own account (section 13).
+    // call. The handle is the authority on any other, and no Proc holds the control of its own:
+    // nobody adjusts their own account (section 13).
     if ((s64)handle_raw == ACCOUNT_SELF) {
         if (op == ACCOUNT_SET_LIMITS)                  return -(s64)T_E_ACCES;
-        return sys_account_op(p, p->account, true, op, rec_va, rec_size);
+        return sys_account_op(p, p->account, NULL, op, rec_va, rec_size);
     }
-    // The voucher names who pays, so the server speaks only for itself.
-    if (op == ALLOCATE_FUNDED)                         return -(s64)T_E_INVAL;
+    // The voucher names who pays, so the server speaks only for itself; and a watch is on the
+    // account of whoever asks for it.
+    if (op == ALLOCATE_FUNDED || op == ACCOUNT_WATCH)  return -(s64)T_E_INVAL;
     struct Handle hh;
     if (handle_get(p, sys_hidx_arg(handle_raw), &hh) != 0) return -(s64)T_E_BADF;
-    if (hh.kind != KOBJ_ACCOUNT) {
-        handle_put(&hh);
-        return -(s64)T_E_BADF;
+    s64 rc = -(s64)T_E_BADF;
+    if (hh.kind == KOBJ_ACCOUNT) {
+        struct MemoryAccount *a = (struct MemoryAccount *)hh.obj;
+        rc = sys_account_op(p, a, &a->control, op, rec_va, rec_size);
+    } else if (hh.kind == KOBJ_ACCOUNT_WATCH) {
+        struct account_watch *w = (struct account_watch *)hh.obj;
+        rc = op == ACCOUNT_QUERY ? sys_account_op(p, w->account, &w->read, op, rec_va, rec_size)
+                                 : -(s64)T_E_ACCES;
     }
-    s64 rc = sys_account_op(p, (struct MemoryAccount *)hh.obj, false, op, rec_va, rec_size);
     handle_put(&hh);
     return rc;
 }

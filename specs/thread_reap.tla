@@ -70,7 +70,8 @@ CONSTANTS
     BUGGY_CAP_COUNTS_EXITED,    \* the cap counts every linked thread, the dead too
     BUGGY_EXEC_PERTHREAD,       \* exec dooms by per-thread flags, checked and set in two holds
     BUGGY_DOOM_MISSED,          \* a doomed thread's waits do not read the exec as death
-    BUGGY_PID_AT_CLAIM          \* the execer takes the pid at its claim, not at the swap
+    BUGGY_PID_AT_CLAIM,         \* the execer takes the pid at its claim, not at the swap
+    BUGGY_LEAVE_EARLY           \* the last out leaves the space while a peer runs its tail
 
 ASSUME Main \in Threads /\ Cap \in Nat /\ Cap >= 1 /\ NoThread \notin Threads
 
@@ -82,13 +83,14 @@ ASSUME Main \in Threads /\ Cap \in Nat /\ Cap >= 1 /\ NoThread \notin Threads
      "exec_wait" -- claimed the Proc for exec, waiting to be alone
      "exit_read" -- BUGGY_COUNT_SPLIT: read the live count, not committed yet
      "closing"   -- the last out, between its decision and its close
+     "left"      -- the last out, off the address space, not yet committed
      "zclosed"   -- BUGGY_ZOMBIE_BEFORE_COMMIT: ZOMBIE published, EXITING not
      "exiting"   -- committed THREAD_EXITING, still on its CPU in the exit tail
      "dead"      -- its last switch-out is complete; in its reaper's hand
      "unlock"    -- its reaper has unlinked it and still holds threads_lock
      "gone"      -- freed                                                    *)
 PCs == {"unborn", "admit_ok", "run", "exec_ok", "exec_wait", "exit_read",
-        "closing", "zclosed", "exiting", "dead", "unlock", "gone"}
+        "closing", "left", "zclosed", "exiting", "dead", "unlock", "gone"}
 
 VARIABLES
     pc,       \* [Threads -> PCs]
@@ -104,7 +106,8 @@ VARIABLES
     inhand,   \* SUBSET Threads -- switched out, held by the resume path that did it
     frees,    \* [Threads -> 0..2] -- how many times each Thread was freed
     tlheld,   \* a reaper holds threads_lock between its unlink and its unlock
-    execbad,  \* history: exec swapped the space while a peer was linked or on a CPU
+    execbad,  \* history: a thread left the space (exec's swap, the last out's leave)
+              \* while a peer was linked or on a CPU
     exectask, \* p->exec_task: the thread whose exec holds the Proc, or NoThread
     dset,     \* SUBSET Threads -- BUGGY_EXEC_PERTHREAD's per-thread die flags
     pidtid    \* SUBSET Threads -- the threads whose tid is the pid
@@ -314,6 +317,22 @@ ExitApply(t) ==
     /\ UNCHANGED C5Vars
 
 (***************************************************************************)
+(* The last out leaves the address space (ARCH 7.9), as exec does and under *)
+(* the same rule: once it is the only thread on the list. A peer's exit     *)
+(* tail writes its clear-child-tid word through that space, and the space   *)
+(* may be freed right after. BUGGY_LEAVE_EARLY: it does not wait.           *)
+(***************************************************************************)
+Leave(t) ==
+    /\ ~tlheld
+    /\ pc[t] = "closing"
+    /\ BUGGY_LEAVE_EARLY \/ linked = {t}
+    /\ execbad' = (execbad \/ (oncpu \ {t}) # {} \/ linked # {t})
+    /\ pc'      = [pc EXCEPT ![t] = "left"]
+    /\ UNCHANGED <<linked, live, seen, gflag, lastout, zombie, reaped, late>>
+    /\ UNCHANGED <<oncpu, inhand, frees, tlheld>>
+    /\ UNCHANGED C5Vars
+
+(***************************************************************************)
 (* The close: g_proc_table_lock, threads_lock nested for the commit, then  *)
 (* the ZOMBIE publish -- one g_proc_table_lock hold, so wait_pid (which     *)
 (* holds it) never sees ZOMBIE with a thread not yet EXITING.               *)
@@ -321,7 +340,7 @@ ExitApply(t) ==
 CloseDone(t) ==
     /\ ~BUGGY_ZOMBIE_BEFORE_COMMIT
     /\ ~tlheld
-    /\ pc[t] = "closing"
+    /\ pc[t] = "left"
     /\ pc'     = [pc EXCEPT ![t] = "exiting"]
     /\ live'   = live - 1
     /\ zombie' = TRUE
@@ -335,7 +354,7 @@ CloseDone(t) ==
 CloseZombie(t) ==
     /\ BUGGY_ZOMBIE_BEFORE_COMMIT
     /\ ~tlheld
-    /\ pc[t] = "closing"
+    /\ pc[t] = "left"
     /\ pc'     = [pc EXCEPT ![t] = "zclosed"]
     /\ zombie' = TRUE
     /\ UNCHANGED <<linked, live, seen, gflag, lastout, reaped, late>>
@@ -524,7 +543,7 @@ Next ==
     \/ \E t \in Threads : AdmitLink(t) \/ AdmitFree(t)
     \/ Claim
     \/ \E t \in Threads : ExitDecide(t) \/ DieDecide(t) \/ ExitRead(t) \/ ExitApply(t)
-    \/ \E t \in Threads : CloseDone(t) \/ CloseZombie(t) \/ CloseCommit(t)
+    \/ \E t \in Threads : Leave(t) \/ CloseDone(t) \/ CloseZombie(t) \/ CloseCommit(t)
     \/ \E t \in Threads : SwitchOut(t) \/ ReapUnlink(t) \/ ReapUnlock(t)
     \/ \E t \in Threads : FreeEarly(t) \/ Sweep(t)
     \/ \E s \in Threads : ExecClaim(s) \/ ExecCheck(s) \/ ExecDoom(s)
@@ -543,6 +562,7 @@ Fairness ==
     /\ \A t \in Threads : WF_vars(ExitRead(t))
     /\ \A t \in Threads : WF_vars(ExitApply(t))
     /\ \A t \in Threads : WF_vars(AdmitLink(t))
+    /\ \A t \in Threads : WF_vars(Leave(t))
     /\ \A t \in Threads : WF_vars(CloseDone(t))
     /\ \A t \in Threads : WF_vars(CloseZombie(t))
     /\ \A t \in Threads : WF_vars(CloseCommit(t))
@@ -599,7 +619,7 @@ NoOrphanedProc ==
 (* The drop-and-retake's premise: while the last out is closing, it is the *)
 (* only live thread and nothing can join it.                                *)
 CloseStable ==
-    \A t \in Threads : pc[t] = "closing" =>
+    \A t \in Threads : pc[t] \in {"closing", "left"} =>
         /\ live = 1
         /\ \A s \in linked \ {t} : pc[s] \in Exited
 
@@ -614,9 +634,9 @@ NoFreeOnCpu == \A t \in Threads : frees[t] > 0 => t \notin oncpu
 (* I-48: a thread is freed at most once.                                   *)
 ExactlyOnce == \A t \in Threads : frees[t] <= 1
 
-(* I-48: no address space is swapped while a peer is on a CPU (F-1), or    *)
-(* while a peer of the old image is still on the list (C5: the new image    *)
-(* starts as the execer alone).                                             *)
+(* I-48: no thread leaves the address space, by exec's swap or at the      *)
+(* Proc's exit, while a peer is on a CPU (F-1) or still on the list (C5:    *)
+(* the new image starts as the execer alone).                               *)
 NoSwapWhileOnCpu == ~execbad
 
 (* I-48: the Proc is freed only after its last thread is freed and its     *)
@@ -637,7 +657,7 @@ OneExecer == Cardinality({s \in Threads : pc[s] \in {"exec_ok", "exec_wait"}}) <
 (* last out unless the group itself is dying: the execer stays live until   *)
 (* it swaps or a group death reaches it.                                    *)
 DoomedNeverLast ==
-    \A t \in Threads : pc[t] = "closing" => (gflag \/ ~Doomed(t))
+    \A t \in Threads : pc[t] \in {"closing", "left"} => (gflag \/ ~Doomed(t))
 
 (* C6: the pid names at most one thread on the list, so a lookup of the    *)
 (* pid as a tid finds the main thread, never a dying one beside it.         *)

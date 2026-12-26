@@ -7,8 +7,10 @@
 #include <thylacine/types.h>
 
 #define ACCOUNT_VERSION 1u
-// The query's second record, `struct account_query2`; every other record is version 1.
+// The query's longer records, `struct account_query2` and `account_query3`; every other record is
+// version 1.
 #define ACCOUNT_QUERY_VERSION2 2u
+#define ACCOUNT_QUERY_VERSION3 3u
 
 // In place of a handle, the caller's own account. No handle is negative.
 #define ACCOUNT_SELF (-1)
@@ -23,6 +25,7 @@ enum {
     VOUCHER_CREATE = 4,
     VOUCHER_CLOSE = 5,
     ALLOCATE_FUNDED = 6,
+    ACCOUNT_WATCH = 7,
 };
 
 enum {
@@ -86,6 +89,19 @@ struct account_query {
 struct account_query2 {
     struct account_query q;
     struct account_class fids;
+};
+
+// ACCOUNT_QUERY version 3: version 2's record, then the room of each class in bytes, under its
+// nearest limit and, for a RAM class that meets none, in the pool. `headroom` is one of them.
+struct account_query3 {
+    struct account_query2 q;
+    u64 room[ACCOUNT_CLASSES];
+};
+
+// ACCOUNT_WATCH, through the self selector: returns a handle on the caller's own account that can
+// be queried and polled and nothing else. `h.incarnation` comes back as the account's.
+struct account_watch_rec {
+    struct account_rec_hdr h;
 };
 
 // ACCOUNT_CHILD: `h.incarnation` is the account being subdivided. The call returns the new
@@ -162,6 +178,10 @@ _Static_assert(__builtin_offsetof(struct account_query, c) == 72, "account_query
 _Static_assert(sizeof(struct account_query2) == 192, "account_query2 ABI: 192 bytes");
 _Static_assert(__builtin_offsetof(struct account_query2, fids) == 168,
                "account_query2 ABI: fids@168");
+_Static_assert(sizeof(struct account_query3) == 224, "account_query3 ABI: 224 bytes");
+_Static_assert(__builtin_offsetof(struct account_query3, room) == 192,
+               "account_query3 ABI: room@192");
+_Static_assert(sizeof(struct account_watch_rec) == 24, "account_watch_rec ABI: 24 bytes");
 _Static_assert(sizeof(struct account_child_rec) == 32, "account_child_rec ABI: 32 bytes");
 _Static_assert(__builtin_offsetof(struct account_child_rec, created) == 24,
                "account_child_rec ABI: created@24");

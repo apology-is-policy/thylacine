@@ -67,10 +67,18 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   level, and among equals the least room; the pool speaks as ALLOC. `generation` is the account's own count of
   the looks that found one of those levels changed, a refusal it hears of, or a limit come or gone. It is never
   0, rises by one, and never comes back to an earlier value.
-- `account_poll` is POLLIN while the generation is not the one that the last query through the control
-  handle returned (`account_seen`) and that query is 10 ms old. A poll that is too early names the time
+- `account_poll` is POLLIN while the generation is not the one that the last query through the same
+  handle returned (`account_seen` on its `struct account_reader`) and that query is 10 ms old. A poll that is too early names the time
   (`poll_waiter_due`) and ends then, so a watcher makes at most one turn of poll and query in 10 ms, whatever the
   account it watches does. A change that lands before or while the poller goes to sleep wakes it.
+- **A program watches its own account** (`ACCOUNT_WATCH`, vote 5 of 2026-12-26). `struct account_watch` is the object of a
+  `KOBJ_ACCOUNT_WATCH`: a reference to the account and a reader of its own, so programs charged to one account, and
+  login with the control, each hear of a change however the others read. The kind is what keeps it from being control:
+  the operations and the spawn tail that want control ask for `KOBJ_ACCOUNT`. It costs a `CLASS_META` page as a child does
+  (`meta_new`, `meta_free`), and seals nobody. `pressure.a_program_watches_its_own_account` makes two through the call,
+  beside the control, and asks each of them.
+- `account_query3_fill` adds the room of each class, `struct tightest`'s `each`: the figure `look` reads for the levels, and
+  for a class that reaches the pool never more than the pool has left. `account.query_v3_has_the_room_of_each_class`.
 - A child costs its parent one `CLASS_META` page and the pool one page, until its last
   reference goes.
 
@@ -128,8 +136,8 @@ that comes or goes counts at its level too, and is told.
 `struct MemoryAccount`: incarnation, parent, refs, depth, `used[ACCOUNT_CLASSES]` in
 pages, `limit[ACCOUNT_CLASSES]` in bytes with `ACCOUNT_LIMIT_NONE` for unset, `fids` in
 slots, a `struct pressure` (level, counter, two thresholds) for each class, `refused`, `generation` with the
-`heard` and `reads` of the last look, and `seen` and `seen_at`, the generation last read through the control handle
-and when. Each level's `used` and `fids` include its descendants'. The root and the system cache are
+`heard` and `reads` of the last look, and `control`, a `struct account_reader`: the generation last read through the
+control handle, and when. Each level's `used` and `fids` include its descendants'. The root and the system cache are
 static, with incarnations 1 and 2, and start with a reference nothing drops.
 
 `struct page` keeps its 48 bytes. `holder` is a union of `slab_cache` and `sponsor`, and

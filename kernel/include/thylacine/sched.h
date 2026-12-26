@@ -90,6 +90,11 @@ void sched_install_asid_ttbr0(struct Thread *next);
 // tear the OUTGOING address space down.
 void sched_activate_addrspace(struct Thread *t);
 
+// The exit's half: `t`, the caller, whose Proc has no address space any more, goes on with a
+// translation that maps nothing, as a kernel thread's does. The caller holds the lock it
+// cleared Proc.as under, with interrupts masked since before that.
+void sched_leave_addrspace(struct Thread *t);
+
 // B-2e2, SYS_ICACHE_SYNC_SPACE (JIT-ON-WX-DESIGN B-2 item 4): interrupt every
 // other CPU whose last-installed address space is `as`, and return once each
 // has acknowledged an interrupt taken after the call began. No timeout; the

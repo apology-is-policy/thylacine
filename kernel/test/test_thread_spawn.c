@@ -1168,7 +1168,7 @@ void test_proc_exec_waits_for_exiting_peer(void) {
     g_ewp_ready = g_ewp_setup_failed = g_ewp_swapped = g_ewp_abandoned = false;
     g_ewp_maker_had = g_ewp_maker_left = false;
     g_ewp_count_after = -1;
-    u64 waits0 = proc_exec_peer_waits_for_test();
+    u64 waits0 = proc_peer_waits_for_test();
 
     int child_pid = rfork(RFPROC, ewp_entry, NULL);
     TEST_ASSERT(child_pid > 0, "rfork failed");
@@ -1184,10 +1184,10 @@ void test_proc_exec_waits_for_exiting_peer(void) {
     if (g_ewp_ready) {
         struct Proc *cp = g_ewp_proc;
         u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (proc_exec_peer_waits_for_test() == waits0 && !ewp_as_swapped(cp) &&
+        while (proc_peer_waits_for_test() == waits0 && !ewp_as_swapped(cp) &&
                timer_now_ns() < deadline)
             sched();
-        waited = proc_exec_peer_waits_for_test() != waits0;
+        waited = proc_peer_waits_for_test() != waits0;
         // The peer stays on its CPU a while longer; exec must keep waiting.
         u64 hold = timer_now_ns() + 20000000ull;
         while (timer_now_ns() < hold)
@@ -1313,10 +1313,10 @@ static void ewr_tail_hook(void) {
     g_ewr_peer_cpu = smp_cpu_idx_self();
     __atomic_store_n(&g_ewr_in_tail, true, __ATOMIC_RELEASE);
     u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (proc_exec_peer_waits_for_test() == g_ewr_waits0 && !ewr_as_swapped() &&
+    while (proc_peer_waits_for_test() == g_ewr_waits0 && !ewr_as_swapped() &&
            timer_now_ns() < deadline)
         __asm__ __volatile__("yield" ::: "memory");
-    g_ewr_waited = proc_exec_peer_waits_for_test() != g_ewr_waits0;
+    g_ewr_waited = proc_peer_waits_for_test() != g_ewr_waits0;
     u64 hold = timer_now_ns() + 20000000ull;
     while (timer_now_ns() < hold)
         __asm__ __volatile__("yield" ::: "memory");
@@ -1346,7 +1346,7 @@ static void ewr_entry(void *arg) {
     g_ewr_old = p->as;
     proc_table_lock_release(s);
     g_ewr_proc   = p;
-    g_ewr_waits0 = proc_exec_peer_waits_for_test();
+    g_ewr_waits0 = proc_peer_waits_for_test();
     peer->cpu_pinned = true;
     ready_on(cpu, peer);
     (void)gic_send_ipi(cpu, IPI_RESCHED);

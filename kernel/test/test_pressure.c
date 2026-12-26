@@ -329,7 +329,7 @@ void test_pressure_poll_says_what_is_unread(void) {
     TEST_EXPECT_EQ(sys_poll_for_proc(p, q, 1, 0), 1L, "nothing has been read yet");
     TEST_EXPECT_EQ((s64)q[0].revents, (s64)POLLIN, "so there is something to read");
     u64 at = timer_now_ns();
-    account_seen(a, gen(a));
+    account_seen(&a->control, gen(a));
     TEST_EXPECT_EQ(sys_poll_for_proc(p, q, 1, 0), 0L, "once read, there is not");
     account_charge(a, CLASS_ALLOC, TO_WARNING);
     s64 up = sys_poll_for_proc(p, q, 1, POLL_MS);
@@ -338,7 +338,7 @@ void test_pressure_poll_says_what_is_unread(void) {
     q[0].events = POLLOUT;
     s64 unasked = sys_poll_for_proc(p, q, 1, 0);
     q[0].events = POLLIN;
-    account_seen(a, gen(a));
+    account_seen(&a->control, gen(a));
     s64 read = sys_poll_for_proc(p, q, 1, 0);
     account_refund(a, CLASS_ALLOC, TO_WARNING);
     s64 down = sys_poll_for_proc(p, q, 1, POLL_MS);
@@ -368,11 +368,11 @@ void test_pressure_a_watcher_rests_between_two_reads(void) {
     struct pollfd q[1] = { { .fd = h, .events = POLLIN } };
     u32 heard = 0, short_turns = 0;
     u64 t0 = timer_now_ns(), at = t0;
-    account_seen(a, gen(a));
+    account_seen(&a->control, gen(a));
     for (u32 i = 0; i < REST_TURNS; i++) {
         account_refused(a);
         if (sys_poll_for_proc(p, q, 1, POLL_MS) == 1) heard++;
-        account_seen(a, gen(a));
+        account_seen(&a->control, gen(a));
         u64 now = timer_now_ns();
         if (now - at < POLL_MS * 1000000ull / 2u) short_turns++;
         at = now;
@@ -446,6 +446,114 @@ void test_pressure_a_query_through_the_handle_is_a_read(void) {
     TEST_EXPECT_EQ(g_qh.by_handle2, 0ll, "in the longer record too");
 }
 
+// A program's watch on its own account, made and used through the call. The Proc also holds the
+// control here, as login would, so all three readers of one account are at hand.
+static struct {
+    s64 w[2], made_at, again, cost;
+    s64 news[6];
+    s64 q0, stale, refused[4], limited;
+    u32 sealed;
+    u64 incarnation, room;
+    s16 woke;
+} g_w;
+static s64 watch_call(s64 handle, u64 op, u64 incarnation, u64 size) {
+    struct account_rec_hdr h = { .version = account_record_version(op, size), .size = (u32)size,
+                                 .incarnation = incarnation };
+    if (uaccess_copy_out(g_qh.va, &h, sizeof(h)) != 0) return 1;
+    struct exception_context ctx;
+    for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
+    ctx.regs[0] = (u64)handle;
+    ctx.regs[1] = op;
+    ctx.regs[2] = g_qh.va;
+    ctx.regs[3] = size;
+    ctx.regs[8] = SYS_ACCOUNT;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    return (s64)ctx.regs[0];
+}
+static s64 new_watch(void) { return watch_call(ACCOUNT_SELF, ACCOUNT_WATCH, 0, sizeof(struct account_watch_rec)); }
+// Who has something to read: the control 1, the first watch 2, the second 4.
+static s64 who_has_news(void) {
+    struct pollfd q[3] = { { .fd = g_qh.h, .events = POLLIN }, { .fd = (s32)g_w.w[0], .events = POLLIN },
+                           { .fd = (s32)g_w.w[1], .events = POLLIN } };
+    u64 t0 = timer_now_ns();
+    while (timer_now_ns() - t0 <= PRESSURE_WALK_GAP_NS) sched();        // no read is too fresh
+    (void)sys_poll_for_proc(g_qh.p, q, 3, 0);
+    return (q[0].revents == POLLIN) | (q[1].revents == POLLIN) << 1 | (q[2].revents == POLLIN) << 2;
+}
+static long watch_legs(void *arg) {
+    (void)arg;
+    struct MemoryAccount *a = g_qh.a;
+    const u64 meta = account_used(a, CLASS_META), size = sizeof(struct account_query3);
+    g_w.w[0] = new_watch();
+    struct account_watch_rec r = { { 0 } };
+    if (uaccess_copy_in(&r, g_qh.va, sizeof(r)) != 0) return -1;
+    g_w.incarnation = r.h.incarnation;
+    g_w.w[1] = new_watch();
+    g_w.cost = (s64)(account_used(a, CLASS_META) - meta);
+    g_w.sealed = __atomic_load_n(&g_qh.p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_NOTRACE;
+
+    g_w.news[0] = who_has_news();
+    g_w.q0 = watch_call(g_w.w[0], ACCOUNT_QUERY, a->incarnation, size);
+    struct account_query3 q;
+    if (uaccess_copy_in(&q, g_qh.va, sizeof(q)) != 0) return -1;
+    g_w.room = q.room[CLASS_ALLOC];
+    g_w.news[1] = who_has_news();
+    (void)watch_call(g_qh.h, ACCOUNT_QUERY, a->incarnation, size);
+    g_w.news[2] = who_has_news();
+    (void)watch_call(g_w.w[1], ACCOUNT_QUERY, a->incarnation, size);
+    g_w.news[3] = who_has_news();
+    account_refused(a);
+    g_w.news[4] = who_has_news();
+
+    g_w.stale      = watch_call(g_w.w[0], ACCOUNT_QUERY, 0, size);
+    g_w.refused[0] = watch_call(g_w.w[0], ACCOUNT_SET_LIMITS, a->incarnation, sizeof(struct account_limits_rec));
+    g_w.refused[1] = watch_call(g_w.w[0], ACCOUNT_CHILD, a->incarnation, sizeof(struct account_child_rec));
+    g_w.refused[2] = watch_call(g_w.w[0], VOUCHER_CREATE, a->incarnation, sizeof(struct account_voucher_rec));
+    g_w.refused[3] = watch_call(g_qh.h, ACCOUNT_WATCH, a->incarnation, sizeof(struct account_watch_rec));
+
+    (void)handle_close(g_qh.p, (hidx_t)g_w.w[1]);
+    g_w.again = (s64)(account_used(a, CLASS_META) - meta);
+    u64 most[ACCOUNT_CLASSES] = { ~0ull, ~0ull, account_used(a, CLASS_META) << PAGE_SHIFT, ~0ull };
+    if (account_set_limits(a, most) != 0) return -1;
+    g_w.limited = new_watch();
+    return 0;
+}
+void test_pressure_a_program_watches_its_own_account(void) {
+    for (size_t i = 0; i < sizeof(g_qh); i++) ((u8 *)&g_qh)[i] = 0;
+    for (size_t i = 0; i < sizeof(g_w); i++) ((u8 *)&g_w)[i] = 0;
+    struct test_retained was = test_retained_now();
+    struct Proc *p = g_qh.p = test_caught_proc(/*linux_pheno=*/false);
+    bool made = p && test_proc_own_account(p);
+    u64 incarnation = 0;
+    if (made) {
+        account_ref(g_qh.a = p->account);
+        incarnation = g_qh.a->incarnation;
+        g_qh.h = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, g_qh.a, true);
+        g_qh.va = g_qh.h >= 0 ? test_user_pages(p, PAGE_SIZE) : 0;
+    }
+    struct test_caught_leg leg = test_caught_run(g_qh.va ? p : NULL, watch_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(p, &leg);
+    TEST_ASSERT(made && g_qh.va && leg.joined, "a Proc with an account of its own, and a thread of it");
+    TEST_ASSERT(g_w.w[0] >= 0 && g_w.w[1] >= 0 && g_w.w[0] != g_w.w[1], "a program may watch its account, twice too");
+    TEST_EXPECT_EQ(g_w.incarnation, incarnation, "and is told which it is");
+    TEST_EXPECT_EQ(g_w.cost, 2ll, "for a page of META each");
+    TEST_EXPECT_EQ(g_w.sealed, 0u, "and can be debugged as before");
+    TEST_EXPECT_EQ(g_w.news[0], 7ll, "nobody has read yet");
+    TEST_EXPECT_EQ(g_w.q0, 0ll, "a watch is asked as a handle is");
+    TEST_ASSERT(g_w.room != 0u, "and answers with the room of a class");
+    TEST_EXPECT_EQ(g_w.news[1], 5ll, "who has read is quiet, and nobody else is");
+    TEST_EXPECT_EQ(g_w.news[2], 4ll, "the holder of the control reads for itself");
+    TEST_EXPECT_EQ(g_w.news[3], 0ll, "then all have read");
+    TEST_EXPECT_EQ(g_w.news[4], 7ll, "and all hear what comes next");
+    TEST_EXPECT_EQ(g_w.stale, -(s64)T_E_INVAL, "a query through a handle names the account");
+    for (u32 i = 0; i < 3u; i++)
+        TEST_EXPECT_EQ(g_w.refused[i], -(s64)T_E_ACCES, "a watch sets no limit, makes no child and no voucher");
+    TEST_EXPECT_EQ(g_w.refused[3], -(s64)T_E_INVAL, "and is on the asker's own account only");
+    TEST_EXPECT_EQ(g_w.again, 1ll, "its close gives the page back");
+    TEST_EXPECT_EQ(g_w.limited, -(s64)T_E_NOMEM, "past a limit there is none");
+    TEST_ASSERT(test_retained_same(&was), "and the account goes with its Proc");
+}
+
 // What ends a poll that has no end. Each is done once the poller is asleep and the teller too: what
 // this did before is told by then, and wakes nobody in the cause's place. Undone after.
 enum { BY_CHARGE, BY_REFUND, BY_RESERVE, BY_REFUSAL, BY_POOL_REFUSAL, BY_LIMIT, BY_FIRST_LIMIT, BY_POOL, BY_POOL_BACK, CAUSES };
@@ -507,7 +615,7 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
             account_charge(a, cls, held);
         }
         if (which == BY_POOL_BACK) capacity_pool_park_for_test(room);
-        account_seen(a, gen(a));
+        account_seen(&a->control, gen(a));
         g_prevents = 0;
         __atomic_store_n(&g_presult, -999, __ATOMIC_RELEASE);
         if (!test_dying_start(&g_pslot, poll_for_ever, NULL, /*dead_now=*/false)) error = "start the poller";

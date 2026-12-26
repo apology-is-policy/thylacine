@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -252,6 +252,10 @@ that releases only on that signal cannot release early, by construction.
 
 This mechanism is built, modelled and tested. It has **no production caller** —
 see [[seam-f-notif-unwired]].
+
+A close that comes after its Proc has left its address space, from one of the last drops
+of a dying Proc ([[sub-kernel-death]]), unmaps nothing: the mapping went with the space
+(`weft_binding_clunk_unmap`). The reaper reads the same NULL as "teardown owns it".
 
 ### The orphan reaper
 

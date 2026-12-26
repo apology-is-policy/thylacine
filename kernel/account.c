@@ -18,7 +18,7 @@
 static u64 g_account_unpaired;
 // Sponsored pages outside the capacity pool, which is what separates the two totals.
 static u64 g_account_unpooled;
-static struct kmem_cache *g_account_cache;
+static struct kmem_cache *g_account_cache, *g_watch_cache;
 // Section 6's tree lock. A leaf: nothing is allocated, sleeps or takes another lock inside.
 static spin_lock_t g_account_tree_lock = SPIN_LOCK_INIT;
 
@@ -82,6 +82,8 @@ void account_init(void) {
     if (g_account_cache) extinction("account_init called twice");
     g_account_cache = kmem_cache_create("memory_account", sizeof(struct MemoryAccount), 8, 0);
     if (!g_account_cache) extinction("kmem_cache_create(memory_account) returned NULL");
+    g_watch_cache = kmem_cache_create("account_watch", sizeof(struct account_watch), 8, 0);
+    if (!g_watch_cache) extinction("kmem_cache_create(account_watch) returned NULL");
 }
 
 // 1 and 2 are the two static accounts. The counter is 64 bits and only ever rises, so
@@ -94,20 +96,32 @@ static bool account_payer_exempt(void) {
     return t && t->proc && proc_resource_exempt(t->proc);
 }
 
+// What a handle keeps of an account costs `payer` a page of CLASS_META, and the pool that page.
+static void *meta_new(struct kmem_cache *cache, struct MemoryAccount *payer, bool exempt) {
+    if (!account_admit(payer, CLASS_META, ACCOUNT_META_PAGES)) return NULL;
+    void *o = NULL;
+    if (capacity_charge(ACCOUNT_META_PAGES, exempt)) {
+        o = kmem_cache_alloc(cache, KP_ZERO);
+        if (!o) capacity_uncharge(ACCOUNT_META_PAGES);
+    }
+    if (!o) {
+        account_refund(payer, CLASS_META, ACCOUNT_META_PAGES);
+        account_refused(payer);
+    }
+    return o;
+}
+
+static void meta_free(struct kmem_cache *cache, struct MemoryAccount *payer, void *o) {
+    kmem_cache_free(cache, o);
+    capacity_uncharge(ACCOUNT_META_PAGES);
+    account_refund(payer, CLASS_META, ACCOUNT_META_PAGES);
+}
+
 VISIBLE_IF_KERNEL_TESTS
 struct MemoryAccount *account_child_as(struct MemoryAccount *parent, bool exempt) {
     if (parent->depth + 1u >= ACCOUNT_MAX_DEPTH) return NULL;
-    if (!account_admit(parent, CLASS_META, ACCOUNT_META_PAGES)) return NULL;
-    struct MemoryAccount *a = NULL;
-    if (capacity_charge(ACCOUNT_META_PAGES, exempt)) {
-        a = kmem_cache_alloc(g_account_cache, KP_ZERO);
-        if (!a) capacity_uncharge(ACCOUNT_META_PAGES);
-    }
-    if (!a) {
-        account_refund(parent, CLASS_META, ACCOUNT_META_PAGES);
-        account_refused(parent);
-        return NULL;
-    }
+    struct MemoryAccount *a = meta_new(g_account_cache, parent, exempt);
+    if (!a) return NULL;
     a->incarnation = __atomic_fetch_add(&g_account_incarnation, 1u, __ATOMIC_RELAXED);
     a->parent = parent;
     a->refs = 1;
@@ -120,6 +134,29 @@ struct MemoryAccount *account_child_as(struct MemoryAccount *parent, bool exempt
 
 struct MemoryAccount *account_child(struct MemoryAccount *parent) {
     return account_child_as(parent, account_payer_exempt());
+}
+
+struct account_watch *account_watch_new(struct MemoryAccount *a) {
+    struct account_watch *w = meta_new(g_watch_cache, a, account_payer_exempt());
+    if (!w) return NULL;
+    account_ref(a);
+    w->account = a;
+    w->refs = 1;
+    return w;
+}
+
+void account_watch_ref(struct account_watch *w) {
+    if (__atomic_fetch_add(&w->refs, 1u, __ATOMIC_RELAXED) == 0u)
+        extinction("account_watch_ref of a dead watch");
+}
+
+void account_watch_unref(struct account_watch *w) {
+    u32 was = __atomic_fetch_sub(&w->refs, 1u, __ATOMIC_ACQ_REL);
+    if (was == 0u) extinction("account_watch_unref of a dead watch");
+    if (was != 1u) return;
+    struct MemoryAccount *a = w->account;
+    meta_free(g_watch_cache, a, w);
+    account_unref(a);
 }
 
 bool account_within(const struct MemoryAccount *a, const struct MemoryAccount *top) {
@@ -148,9 +185,7 @@ void account_unref(struct MemoryAccount *a) {
         // A slot's record holds a reference, so slots still counted here were never refunded.
         if (__atomic_load_n(&a->fids, __ATOMIC_RELAXED) != 0u)
             __atomic_fetch_add(&g_account_unpaired, 1u, __ATOMIC_RELAXED);
-        kmem_cache_free(g_account_cache, a);
-        capacity_uncharge(ACCOUNT_META_PAGES);
-        account_refund(parent, CLASS_META, ACCOUNT_META_PAGES);
+        meta_free(g_account_cache, parent, a);
         a = parent;
     }
 }
@@ -354,8 +389,9 @@ int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]
 }
 
 // The tightest of what bounds an account, for section 8: the highest level, and among equals the
-// least room.
+// least room. `each` is the room of every class.
 struct tightest {
+    u64 each[ACCOUNT_CLASSES];      // bytes
     u32 level;
     u32 cls;
     u64 room;       // bytes
@@ -390,6 +426,7 @@ static u64 look(struct MemoryAccount *a, struct tightest *t) {
         u64 limit = own_limit(up, cls), pages = account_used(up, cls) + up->reserved[cls];
         u64 used = pages << PAGE_SHIFT, room = limit > used ? limit - used : 0u;
         u32 level = up->pressure[cls].level;
+        t->each[cls] = room;
         tighten(t, cls, level, room,
                 level == ACCOUNT_NORMAL ? 0u : pressure_excess(limit >> PAGE_SHIFT, pages) << PAGE_SHIFT);
         if (reaches_pool(up, cls)) reads_pool = true;
@@ -398,7 +435,10 @@ static u64 look(struct MemoryAccount *a, struct tightest *t) {
         judge_pool();
         u64 pool = capacity_pool_pages(), charged = capacity_pool_charged();
         u32 level = capacity_pressure()->level;
-        tighten(t, CLASS_ALLOC, level, (pool > charged ? pool - charged : 0u) << PAGE_SHIFT,
+        const u64 left = (pool > charged ? pool - charged : 0u) << PAGE_SHIFT;
+        for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++)
+            if ((reads >> (8u * cls)) & 1u && t->each[cls] > left) t->each[cls] = left;
+        tighten(t, CLASS_ALLOC, level, left,
                 level == ACCOUNT_NORMAL ? 0u : pressure_excess(pool, charged) << PAGE_SHIFT);
         heard += changes(capacity_pressure());
     }
@@ -412,7 +452,7 @@ static u64 look(struct MemoryAccount *a, struct tightest *t) {
 }
 
 // Field by field: the tree has no memset for the compiler to call on a large aggregate.
-void account_query_fill(struct MemoryAccount *a, struct account_query *q) {
+static void fill(struct MemoryAccount *a, struct account_query *q, struct tightest *t) {
     q->h.version = ACCOUNT_VERSION;
     q->h.size = (u32)sizeof(*q);
     q->h.flags = 0u;
@@ -420,51 +460,67 @@ void account_query_fill(struct MemoryAccount *a, struct account_query *q) {
     q->h.incarnation = a->incarnation;
     q->retained_after_exit = 0u;
     q->awaiting_device = 0u;
-    struct tightest t;
     irq_state_t s = spin_lock_irqsave(&g_account_tree_lock);
-    q->generation = look(a, &t);
+    q->generation = look(a, t);
     for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
         q->c[cls].used = account_used(a, cls) << PAGE_SHIFT;
         q->c[cls].reserved = a->reserved[cls] << PAGE_SHIFT;
         q->c[cls].limit = own_limit(nearest(a, cls), cls);
     }
     account_tree_unlock(s);
-    q->level = t.level;
-    q->limiting = t.cls;
-    q->headroom = t.room;
-    q->reclaim_target = t.target;
+    q->level = t->level;
+    q->limiting = t->cls;
+    q->headroom = t->room;
+    q->reclaim_target = t->target;
 }
 
-// There is one control handle to an account, since the kind has no dup and no fork copies it, so
-// what has been read through it is the account's own field.
-void account_seen(struct MemoryAccount *a, u64 generation) {
-    __atomic_store_n(&a->seen_at, timer_now_ns(), __ATOMIC_RELAXED);
-    __atomic_store_n(&a->seen, generation, __ATOMIC_RELAXED);
+void account_query_fill(struct MemoryAccount *a, struct account_query *q) {
+    struct tightest t;
+    fill(a, q, &t);
 }
 
-short account_poll(struct MemoryAccount *a, short events, struct poll_waiter *pw) {
+void account_seen(struct account_reader *r, u64 generation) {
+    __atomic_store_n(&r->seen_at, timer_now_ns(), __ATOMIC_RELAXED);
+    __atomic_store_n(&r->seen, generation, __ATOMIC_RELAXED);
+}
+
+short account_poll(struct MemoryAccount *a, const struct account_reader *r, short events,
+                   struct poll_waiter *pw) {
     if (!(events & POLLIN)) return 0;
     if (pw) pressure_watch(pw);
     struct tightest t;
     irq_state_t s = spin_lock_irqsave(&g_account_tree_lock);
     u64 generation = look(a, &t);
     account_tree_unlock(s);
-    if (generation == __atomic_load_n(&a->seen, __ATOMIC_RELAXED)) return 0;
+    if (generation == __atomic_load_n(&r->seen, __ATOMIC_RELAXED)) return 0;
     // What is unread waits until the last read is as old as the teller's rest is long. A program
     // that is refused without end would otherwise keep whoever watches it from ever sleeping.
-    u64 seen_at = __atomic_load_n(&a->seen_at, __ATOMIC_RELAXED), due = seen_at + PRESSURE_WALK_GAP_NS;
+    u64 seen_at = __atomic_load_n(&r->seen_at, __ATOMIC_RELAXED), due = seen_at + PRESSURE_WALK_GAP_NS;
     if (timer_now_ns() >= due) return POLLIN;
     poll_waiter_due(pw, due);
     return 0;
 }
 
-void account_query2_fill(struct MemoryAccount *a, struct account_query2 *q) {
-    account_query_fill(a, &q->q);
+static void fill2(struct MemoryAccount *a, struct account_query2 *q, struct tightest *t) {
+    fill(a, &q->q, t);
     q->q.h.version = ACCOUNT_QUERY_VERSION2;
     q->q.h.size = (u32)sizeof(*q);
     q->fids.used = __atomic_load_n(&a->fids, __ATOMIC_RELAXED);
     q->fids.reserved = 0u;
     q->fids.limit = ACCOUNT_LIMIT_NONE;
+}
+
+void account_query2_fill(struct MemoryAccount *a, struct account_query2 *q) {
+    struct tightest t;
+    fill2(a, q, &t);
+}
+
+void account_query3_fill(struct MemoryAccount *a, struct account_query3 *q) {
+    struct tightest t;
+    fill2(a, &q->q, &t);
+    q->q.q.h.version = ACCOUNT_QUERY_VERSION3;
+    q->q.q.h.size = (u32)sizeof(*q);
+    for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) q->room[cls] = t.each[cls];
 }
 
 // A caller that knows only version 1 sends 168 bytes and is answered in 168, so a new
@@ -474,6 +530,7 @@ u32 account_record_version(u64 op, u64 size) {
     case ACCOUNT_QUERY:
         if (size == sizeof(struct account_query)) return ACCOUNT_VERSION;
         if (size == sizeof(struct account_query2)) return ACCOUNT_QUERY_VERSION2;
+        if (size == sizeof(struct account_query3)) return ACCOUNT_QUERY_VERSION3;
         return 0u;
     case ACCOUNT_CHILD:
         return size == sizeof(struct account_child_rec) ? ACCOUNT_VERSION : 0u;
@@ -484,6 +541,8 @@ u32 account_record_version(u64 op, u64 size) {
         return size == sizeof(struct account_voucher_rec) ? ACCOUNT_VERSION : 0u;
     case ALLOCATE_FUNDED:
         return size == sizeof(struct account_fund_rec) ? ACCOUNT_VERSION : 0u;
+    case ACCOUNT_WATCH:
+        return size == sizeof(struct account_watch_rec) ? ACCOUNT_VERSION : 0u;
     default:
         return 0u;
     }

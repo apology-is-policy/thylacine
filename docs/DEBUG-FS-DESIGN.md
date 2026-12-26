@@ -566,19 +566,20 @@ holders that have left it (below; the share family's part, 3.4) -- no other owne
 walk -- which is the overwhelmingly common case, so a
 per-operation join costs nothing in the ordinary one.
 
-**`shared` is "references, minus the zombies the traversal saw".** It asks whether
-another Proc could still *use* the image, and a ZOMBIE cannot: an attach refuses a
-non-`ALIVE` target and the stopped-only gate requires `ALIVE`, so neither its
-memory nor its registers is reachable. It keeps its address-space reference until
-it is reaped, though, so counting references alone would refuse every elevation
-its parent attempts — permanently, for a parent that never waits, which a vfork
-child that `_exit`s instead of exec'ing produces. Subtracting only the zombies the
-traversal *saw* keeps the reap window conservative: a Proc unlinked but not yet
-freed is invisible to the traversal while its reference still counts, so it lands
-in the difference and `shared` stays true. That is the direction that matters,
-since a missed sharer at the redeem is a privilege question rather than a cosmetic
-one. (The caps and flags union still includes zombies — their bytes are still in
-the image.)
+**`shared` is "another owner".** It asks whether another Proc could still *use* the
+image. A Proc leaves its space at its exit, before it is a ZOMBIE (ARCH 7.9; operator
+vote 2026-12-26), and its owner count drops in the `g_proc_table_lock` hold that takes
+it out of the traversal, as an exec's does. So no dead Proc is ever a sharer, and a
+parent whose vfork child has `_exit`ed or exec'd may elevate from the moment it runs
+again. Until then a dead child kept its reference to the reap, and the traversal had to
+count the zombies it saw and subtract them.
+
+**A Proc that has left its own image still answers for it.** Between the leaving and the
+ZOMBIE the Proc is ALIVE with no address space, and its last thread can still park for a
+debugger in a wait of its last drops. There is no memory to read, but the thread's
+registers came out of that image. So the leaving stores what the join says of the image
+at that moment: the caps in `Proc.left_caps`, which is what the join answers from then
+on, and the seals and the taint on the Proc's own word.
 
 **The traversal is iterative, deliberately.** `proc_for_each_walk` descends one C
 frame per tree level, and the join runs *inside* a walk already doing that, so a
@@ -635,18 +636,17 @@ that path and the only one on a DMA window, which is RAM); and a seal, since sea
 still in the shared bytes. So the `AddrSpace` keeps `caps_ever`, the OR of the caps
 of every holder that has left it, and `guards_ever`, the OR of those holders'
 `NODUMP`, `NOTRACE` and `DEBUG_TAINTED` bits, and the join ORs both in, sole mapper
-or not. Live holders, zombies included, are the walk; holders that have left are
+or not. Live holders are the walk; holders that have left are
 the record; the union is every Proc that has ever held the image.
 
-A holder leaves at exactly three points, and each records: its ZOMBIE transition
-(`proc_become_zombie_locked`), its exec onto a fresh space (`proc_exec_replace`'s
-swap), and `proc_free`. Only the first two carry a production departure: every
+A holder leaves at exactly three points, and each records: its exit and its exec onto
+a fresh space (both `proc_leave_space_locked`), and `proc_free`. Only the first two carry a production departure: every
 `proc_free` that does not follow a reap frees a Proc that was never published (the
 `proc_alloc_in` and `rfork` rollbacks, whose caps are the parent's or none), so the
 third repeats an OR, or records a unit fixture's unlinked Proc. The first two run
 under `g_proc_table_lock`, the lock every join reads the record under, so the
 record needs no ordering argument of its own; and the
-ZOMBIE transition records before any reap can unlink the Proc, which closes the
+exit records in the hold that takes the Proc out of the walk, which closes the
 reap-window miss named below. A live Proc's caps only grow (every write is a
 `fetch_or`, and a legate scope ends by tearing its members down, not by clearing
 bits), so the caps a holder carries when it leaves are every cap it held.

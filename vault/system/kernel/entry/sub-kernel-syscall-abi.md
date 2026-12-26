@@ -535,7 +535,7 @@ Reserved at MM-0 as a number and a layout; MM-1b gave it an arm, which serves th
 on the caller's own account ([[abi-memory-account]]). On corona's tree `SYS__NATIVE_TOP`
 was 141 and `VIV_NATIVE_CEILING` 140; the aux join made them 142 and 141 (the note waits,
 below). The live count below does not move. [[abi-memory-account]]
-holds the records.
+holds the records. Operation 7, `ACCOUNT_WATCH`, and the query's version 3 (2026-12-26) take no number either.
 
 **Thread-directed notes (2026-11-02, operator vote 14).** `SYS_POSTNOTE_TID` = 138:
 tid, name pointer, name length. Tid 0 is the calling thread, and the call reaches the
