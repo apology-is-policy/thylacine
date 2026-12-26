@@ -1,6 +1,6 @@
-From da9ad81ab04719f5e782e6e7d8abeafd23cdd23b Mon Sep 17 00:00:00 2001
+From 42624896ce36c8b06dc40a323a36ff040113950e Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 08:51:34 +0100
+Date: Sat, 26 Dec 2026 09:01:40 +0100
 Subject: [PATCH 12/12] thylacine: B-5 pagepaint, a program that paints a page
  without a display
 
@@ -11,22 +11,26 @@ It is the program of its own web and network process.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
- Tools/PagePaint/CMakeLists.txt |  13 ++
+ Tools/PagePaint/CMakeLists.txt |  17 +++
  Tools/PagePaint/pagepaint.cpp  | 251 +++++++++++++++++++++++++++++++++
  Tools/PlatformThylacine.cmake  |   3 +
- 3 files changed, 267 insertions(+)
+ 3 files changed, 271 insertions(+)
  create mode 100644 Tools/PagePaint/CMakeLists.txt
  create mode 100644 Tools/PagePaint/pagepaint.cpp
  create mode 100644 Tools/PlatformThylacine.cmake
 
 diff --git a/Tools/PagePaint/CMakeLists.txt b/Tools/PagePaint/CMakeLists.txt
 new file mode 100644
-index 0000000000..dd8075f726
+index 0000000000..1780867b70
 --- /dev/null
 +++ b/Tools/PagePaint/CMakeLists.txt
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,17 @@
 +set(PagePaint_SOURCES
 +    pagepaint.cpp
++)
++
++set(PagePaint_PRIVATE_INCLUDE_DIRECTORIES
++    ${CMAKE_BINARY_DIR}
 +)
 +
 +set(PagePaint_FRAMEWORKS WebKit)
