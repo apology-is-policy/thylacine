@@ -1,23 +1,72 @@
 diff --git a/libcxx/src/filesystem/operations.cpp b/libcxx/src/filesystem/operations.cpp
-index 745db87ce..e205bbf43 100644
+index 745db87ce..b3675471d 100644
 --- a/libcxx/src/filesystem/operations.cpp
 +++ b/libcxx/src/filesystem/operations.cpp
-@@ -41,11 +41,12 @@
+@@ -41,11 +41,17 @@
  #include <time.h>
  
  // since Linux 4.5 and FreeBSD 13, but the Linux libc wrapper is only provided by glibc >= 2.27 and musl
 -#if _LIBCPP_GLIBC_PREREQ(2, 27) || _LIBCPP_HAS_MUSL_LIBC || defined(__FreeBSD__)
-+// Thylacine's musl declares both calls, but its kernel has neither: ENOSYS from sendfile would end every copy.
++// Thylacine's musl declares both calls, but its kernel has neither: ENOSYS from sendfile would end every copy. The streams
++// are no way out: a disk that is full is an error of the last buffer, which they write when nobody asks them any more.
 +#if (_LIBCPP_GLIBC_PREREQ(2, 27) || _LIBCPP_HAS_MUSL_LIBC || defined(__FreeBSD__)) && !defined(__thylacine__)
  #  define _LIBCPP_FILESYSTEM_USE_COPY_FILE_RANGE
  #endif
  
 -#if __has_include(<sys/sendfile.h>)
-+#if __has_include(<sys/sendfile.h>) && !defined(__thylacine__)
++#if defined(__thylacine__)
++#  include <memory>
++#  include <new>
++#  define _LIBCPP_FILESYSTEM_USE_READ_WRITE
++#elif __has_include(<sys/sendfile.h>)
  #  include <sys/sendfile.h>
  #  define _LIBCPP_FILESYSTEM_USE_SENDFILE
  #elif defined(__APPLE__) || __has_include(<copyfile.h>)
-@@ -818,7 +819,8 @@ bool __remove(const path& p, error_code* ec) {
+@@ -359,6 +365,43 @@ bool copy_file_impl(FileDescriptor& read_fd, FileDescriptor& write_fd, error_cod
+   ec.clear();
+   return true;
+ }
++#elif defined(_LIBCPP_FILESYSTEM_USE_READ_WRITE)
++bool copy_file_impl(FileDescriptor& read_fd, FileDescriptor& write_fd, error_code& ec) {
++  constexpr size_t size = 64 * 1024;
++  unique_ptr<char[]> buffer(new (nothrow) char[size]);
++  if (!buffer) {
++    ec = make_error_code(errc::not_enough_memory);
++    return false;
++  }
++  while (true) {
++    ssize_t there = ::read(read_fd.fd, buffer.get(), size);
++    if (there < 0 && errno == EINTR)
++      continue;
++    if (there < 0) {
++      ec = capture_errno();
++      return false;
++    }
++    if (there == 0)
++      break;
++    for (ssize_t done = 0; done < there;) {
++      ssize_t now = ::write(write_fd.fd, buffer.get() + done, there - done);
++      if (now < 0 && errno == EINTR)
++        continue;
++      if (now < 0) {
++        ec = capture_errno();
++        return false;
++      }
++      if (now == 0) {
++        ec = make_error_code(errc::io_error);
++        return false;
++      }
++      done += now;
++    }
++  }
++
++  ec.clear();
++  return true;
++}
+ #elif defined(_LIBCPP_FILESYSTEM_USE_FSTREAM)
+ bool copy_file_impl(FileDescriptor& read_fd, FileDescriptor& write_fd, error_code& ec) {
+   return copy_file_impl_fstream(read_fd, write_fd, ec);
+@@ -818,7 +861,8 @@ bool __remove(const path& p, error_code* ec) {
  //
  // The second implementation is used on platforms where `openat()` & friends are available,
  // and it threads file descriptors through recursive calls to avoid such race conditions.

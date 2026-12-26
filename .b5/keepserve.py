@@ -4,13 +4,14 @@
 # on TLSPORT the same with a certificate nobody vouches for (made here, a copy to CERTFILE): a browser that shows a page from it checks nothing.
 # /how says in its title which way the request came; ?set asks for https from now on, ?short for 100 seconds, ?forget takes that back.
 # /frames holds two frames of other sites; each puts its name into a Blob in a database of the same name, and says what it finds there when both have.
+# /behind asks for /old, a kept redirect, three times, once out of the cache alone: /new says how often it was asked. /form is sent to /posted, which goes on to /away, which goes back.
 # /large is an answer to keep for a day. /lines plants a header line by a cookie and writes one that is not ASCII, /lined says what came of it.
 # /crowd?N goes through seventy hosts that all ask for https. /logs leaves a refused cookie behind and writes many: how long is the database's log (its path is KEEPLOG) by then?
 # /guard names the cookies that came; ?secure sets one for https alone, ?plain tries to stand six beside it; ?mine sets one for other.test, ?foreign tries that from elsewhere. /flood leaves 400 cookies. /turn goes on to /turned, both ask for a moving change.
 import gzip, http.server, json, os, socketserver, ssl, subprocess, sys, tempfile, threading
 root,port,tls=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
 class Answer(http.server.SimpleHTTPRequestHandler):
-    protocol_version='HTTP/1.1'
+    protocol_version='HTTP/1.1'; news=posts=0
     def __init__(self,*a): super().__init__(*a,directory=root)
     def say(self,body,status=200,**heads):
         self.send_response(status)
@@ -25,8 +26,8 @@ class Answer(http.server.SimpleHTTPRequestHandler):
         if self.path=='/cookie': return self.say((self.headers.get('Cookie') or '').encode(),Content_Type='text/plain')
         if self.path.startswith('/hop?'): return self.say(b'',302,Location=self.path[5:])
         if self.path.startswith('/how'):
-            tls=isinstance(self.connection,ssl.SSLSocket); h={'?set':'max-age=86400; includeSubDomains','?short':'max-age=100','?forget':'max-age=0'}.get(self.path[4:])
-            return self.say(('<!doctype html><title>how: %s</title>'%('https' if tls else 'http')).encode(),Content_Type='text/html',**({'Strict_Transport_Security':h} if h else {}))
+            safe=isinstance(self.connection,ssl.SSLSocket); h={'?set':'max-age=86400; includeSubDomains','?short':'max-age=100','?forget':'max-age=0'}.get(self.path[4:])
+            return self.say(('<!doctype html><title>how: %s</title>'%('https' if safe else 'http')).encode(),Content_Type='text/html',**({'Strict_Transport_Security':h} if h else {}))
         if self.path=='/saw':
             n=' '.join(sorted(c.split('=')[0] for c in (self.headers.get('Cookie') or '').split('; ') if c)) or 'nothing'
             return self.say(('<!doctype html><title>saw: %s</title>'%n).encode(),Content_Type='text/html')
@@ -36,6 +37,13 @@ class Answer(http.server.SimpleHTTPRequestHandler):
                 '?mine':['guard=1; Domain=other.test; Path=/; Max-Age=86400'],'?foreign':['guard=9; Domain=other.test; Path=/; Max-Age=86400','guard=; Domain=.other.test; Path=/; Max-Age=0']}.get(self.path[6:],[])
             return self.say(('<!doctype html><title>guard: %s</title>'%(self.headers.get('Cookie') or 'nothing')).encode(),Content_Type='text/html')
         if self.path=='/large': return self.say(b'0123456789abcdef'*19200,Content_Type='text/plain',Cache_Control='max-age=86400')
+        if self.path=='/old': return self.say(b'',301,Location='/new',Cache_Control='max-age=86400')
+        if self.path=='/new': Answer.news+=1; return self.say(str(Answer.news).encode(),Content_Type='text/plain')
+        if self.path=='/behind': return self.say(b'''<!doctype html><title>behind: ...</title><script>
+(async () => { const ask = options => fetch("/old", options).then(answer => answer.text(), () => "refused"); const said = [await ask(), await ask({ cache: "only-if-cached", mode: "same-origin" }), await ask()]; document.title = "behind: " + said.join(", "); })();
+</script>''',Content_Type='text/html')
+        if self.path=='/form': return self.say(b'<!doctype html><title>form: ...</title><form method="post" action="/posted"><input name="a" value="1"></form><script>onload = () => setTimeout(() => document.forms[0].submit())</script>',Content_Type='text/html')
+        if self.path=='/away': return self.say(b'<!doctype html><title>away: ...</title><script>onload = () => setTimeout(() => history.back())</script>',Content_Type='text/html')
         if self.path=='/lines':
             self.cookies=[('server=\u017elu\u0165; Path=/').encode().decode('latin-1')]; self.near='near=1; Path=/'
             return self.say('''<!doctype html><meta charset="utf-8"><title>lines: ...</title><script>document.cookie = "line=1\\r\\nX-Planted: yes; Path=/"; document.cookie = "script=k\u016f\u0148; Path=/"; location.href = "/lined";</script>'''.encode(),Content_Type='text/html')
@@ -89,6 +97,8 @@ opened.then(() => "open", error => "wrong: " + error.message).then(text => paren
         super().do_GET()
     def do_POST(self):
         sent=self.rfile.read(int(self.headers.get('Content-Length') or 0)).decode()
+        if self.path=='/posted':
+            Answer.posts+=1; return self.say((f'<!doctype html><title>posted: {Answer.posts} times, {sent}</title>' if Answer.posts>1 else '<!doctype html><title>posted: ...</title><script>onload = () => setTimeout(() => { location.href = "/away" })</script>').encode(),Content_Type='text/html')
         if self.path=='/set': self.cookies=sent.split('\n'); return self.say(b'')
         self.say(b'',Set_Cookie='served=thylacine; Max-Age=86400; HttpOnly; Path=/')
     def log_message(self,f,*a): print('SERVED',f%a,flush=True)

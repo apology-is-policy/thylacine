@@ -48,6 +48,7 @@ run sites-own "sites: own lax none odd plain strict written, script ended lax no
 run sites-other "sites: asked none, then latenone none, moved latenone none, framed latenone none" env HOME="$d/sites" "$b" --keep "$t/sites.html" "$d/sites2.png" 640 480 60
 run sites-walk "saw: latenone lax none odd plain" env HOME="$d/sites" "$b" --keep "$t/hop?$o/saw" "$d/sites3.png" 640 480 60
 run sites-direct "saw: latenone lax none odd plain strict written" env HOME="$d/sites" "$b" --keep "$o/saw" "$d/sites4.png" 640 480 60
+mkdir "$d/behind"; run behind "behind: 1, refused, 2" env HOME="$d/behind" "$b" --keep http://127.0.0.1:8731/behind "$d/behind.png" 320 240 60
 mkdir "$d/lines"; run lines "lined: nothing planted, near=1 script=kůň server=žluť, script near=1 script=kůň server=žluť" env HOME="$d/lines" "$b" --keep "$o/lines" "$d/lines.png" 320 240 60
 run turned "turned: plain" "$b" "$o/turn" "$d/turned.png" 320 240 60
 mkdir "$d/flood"; run flood "flood: done" env HOME="$d/flood" "$b" --keep "$o/flood" "$d/flood.png" 320 240 60
@@ -79,6 +80,8 @@ if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched
     guard prefix-set nothing "http://other.test:8731/guard?mine"
     guard prefix-try nothing "http://other.te:8731/guard?foreign"
     guard prefix-kept "guard=1" http://other.test:8731/guard
+    # Over https and with "no-store" a page is not kept as it was: the way back has to send the form again, once the cache alone has had nothing.
+    run posted "posted: 2 times, a=1" env HOME="$H" "$b" --keep https://strict.test:8732/form "$d/posted.png" 320 240 60
     run crowd "crowd: done" env HOME="$H" "$b" --keep "https://h0.strict.test:8732/crowd?0" "$d/crowd.png" 320 240 60
     n=$(grep -c 'strict.test ' "$H/lib/webkit/cache/HSTS/hsts.txt"); [ "$n" = 64 ]; say $? "of one site's seventy hosts 64 are in the list: $n"
     mkdir "$d/logs"; run logs "logs: short" env HOME="$d/logs" "$b" --keep "https://strict.test:8732/logs?secure" "$d/logs.png" 320 240 60

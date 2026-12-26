@@ -1665,6 +1665,21 @@ index 815baec..9b471b2 100644
      HashSet<String> hostNamesWithHSTSCache(PAL::SessionID) const;
      void deleteHSTSCacheForHostNames(PAL::SessionID, const Vector<String>&);
      void clearHSTSCache(PAL::SessionID, WallTime modifiedSince);
+diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
+index ebb8c4a..027b1ff 100644
+--- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
+@@ -406,6 +406,10 @@ bool NetworkResourceLoader::isLocalFileLoadAllowed(const URL& url)
+ 
+ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoad load)
+ {
++    // A redirect out of the cache brings the policy of the request that it was the answer to.
++    if (originalRequest().cachePolicy() == ResourceRequestCachePolicy::ReturnCacheDataDontLoad)
++        request.setCachePolicy(ResourceRequestCachePolicy::ReturnCacheDataDontLoad);
++
+ #if ENABLE(BLOCKING_OF_LOCAL_FILE_LOADS_WITHOUT_SANDBOX_EXTENSION)
+         if (request.url().protocolIsFile() && !isLocalFileLoadAllowed(request.url())) {
+             LOADER_RELEASE_LOG("startNetworkLoad: stop local file load because a sandbox extension is not provided");
 diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
 index 04b8521..83f4ef3 100644
 --- a/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
@@ -2059,13 +2074,23 @@ index 0000000..8fbcd38
 +
 +} // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-index 0a2c25f..9f0e7ba 100644
+index 0a2c25f..02515ba 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
 +++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-@@ -100,10 +100,53 @@ void NetworkDataTaskCurl::resume()
+@@ -100,10 +100,63 @@ void NetworkDataTaskCurl::resume()
  
      m_state = State::Running;
  
++    if (m_firstRequest.cachePolicy() == ResourceRequestCachePolicy::ReturnCacheDataDontLoad && m_firstRequest.url().protocolIsInHTTPFamily()) {
++        // The loader has asked the cache before it came here.
++        RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
++            if (m_state != State::Running || !m_client)
++                return;
++            m_client->didCompleteWithError(ResourceError { String(), 0, m_firstRequest.url(), "The cache has no answer, and the network was not to be asked."_s });
++        });
++        return;
++    }
++
 +    if (upgradeToHTTPS())
 +        return;
 +
@@ -2116,7 +2141,7 @@ index 0a2c25f..9f0e7ba 100644
  void NetworkDataTaskCurl::cancel()
  {
      if (m_state == State::Canceling || m_state == State::Completed)
-@@ -168,6 +211,7 @@ void NetworkDataTaskCurl::curlDidReceiveResponse(CurlRequest& request, CurlRespo
+@@ -168,6 +221,7 @@ void NetworkDataTaskCurl::curlDidReceiveResponse(CurlRequest& request, CurlRespo
      m_response.setDeprecatedNetworkLoadMetrics(Box<NetworkLoadMetrics>::create(WTF::move(receivedResponse.networkLoadMetrics)));
  
      handleCookieHeaders(request.resourceRequest(), receivedResponse);
@@ -2124,7 +2149,7 @@ index 0a2c25f..9f0e7ba 100644
  
      if (shouldStartHTTPRedirection()) {
          willPerformHTTPRedirection();
-@@ -350,6 +394,8 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
+@@ -350,6 +404,8 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
      if (!redirectedURL.hasFragmentIdentifier() && request.url().hasFragmentIdentifier())
          redirectedURL.setFragmentIdentifier(request.url().fragmentIdentifier());
      request.setURL(WTF::move(redirectedURL));
@@ -2133,7 +2158,7 @@ index 0a2c25f..9f0e7ba 100644
  
      m_hasCrossOriginRedirect = m_hasCrossOriginRedirect || !SecurityOrigin::create(m_response.url())->canRequest(request.url(), WebCore::EmptyOriginAccessPatterns::singleton());
  
-@@ -551,13 +597,13 @@ void NetworkDataTaskCurl::appendCookieHeader(WebCore::ResourceRequest& request)
+@@ -551,13 +607,13 @@ void NetworkDataTaskCurl::appendCookieHeader(WebCore::ResourceRequest& request)
  
  void NetworkDataTaskCurl::handleCookieHeaders(const WebCore::ResourceRequest& request, const CurlResponse& response)
  {
