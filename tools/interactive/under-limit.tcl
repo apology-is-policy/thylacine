@@ -50,11 +50,12 @@ proc terminal {what} {
     }
     return $leaf
 }
-# What a tile that was refused left when it had its pixels: two and a half MiB, less the tables that
-# map them. A page of the session's own that it finds no room for would end it.
+# What a tile that was refused left when it had its pixels, the tables that map them taken: two and a
+# half MiB on these displays at 100 %, of which the card that asks about a tile takes two and leaves the
+# rest. A page of the session's own that it finds no room for would end it.
 proc left {where what} {
     if {![regexp {, (\d+) KiB left} $what -> kib]} { lc_fail "$where: not said what was left: $what" }
-    if {$kib < 2304} { lc_fail "$where: a tile left the session $kib KiB" }
+    if {$kib < 2560} { lc_fail "$where: a tile left the session $kib KiB" }
 }
 # Until each tile of `want` has pixels and, with `opens`, a terminal has opened: its pane. Adds the
 # refusals and the tiles that had their pixels after one to the lists of those names. One pattern for

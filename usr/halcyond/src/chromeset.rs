@@ -34,9 +34,11 @@ use halcyond::chrome::{
 };
 use halcyond::layout::Sheet;
 use halcyond::raster::GlyphSource;
-use libhalcyon::fund::Leaves;
+use libhalcyon::fund::{Figures, Leaves};
 use libhalcyon::instrument::Profile;
 use libthyla_rs::{t_close, t_open, t_read, t_write, T_OREAD, T_OWRITE};
+use libthyla_rs::time::monotonic_ns;
+use tapestry::relief::{Answer, Relief};
 use tapestry::{
     Event, EventRing, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_PTR_BTN, TEV_PTR_LEAVE,
     TEV_PTR_MOVE,
@@ -196,7 +198,8 @@ impl Kind {
 struct Tile {
     surf: Surface,
     /// The size last offered, until the reconcile, which knows what the
-    /// surface is now, has it. One there was no memory for stays.
+    /// surface is now, has it. One there was no memory for stays, and the pane
+    /// is among those that wait (`ChromeSet::waits`).
     offer: Option<Event>,
     kind: Kind,
     /// The legacy key (the strip's row).
@@ -279,6 +282,12 @@ pub struct ChromeSet {
     /// closed -- and the bar keeps its own default rather than painting a
     /// guess.
     workspaces: Option<(Vec<u8>, u8)>,
+    /// The panes whose chrome there was no memory for, or no memory for its
+    /// size (SHARED-MEMORY-ACCOUNTING 19). A wait of its own beside the tiles':
+    /// a pane's header and its tile can both be short.
+    waits: Relief<()>,
+    /// The next reconcile asks for them again because of what `look` read.
+    looked: bool,
 }
 
 impl ChromeSet {
@@ -293,7 +302,34 @@ impl ChromeSet {
             actions: Vec::new(),
             pane_count: 1,
             workspaces: None,
+            waits: Relief::new(),
+            looked: false,
         }
+    }
+
+    /// Whether a surface there was no memory for is to be asked for again, by
+    /// the next reconcile: the account is looked at when it is time to.
+    pub fn look(&mut self, figures: impl Fn() -> Figures, now: u64) -> bool {
+        while self.waits.due(now) && self.waits.look(figures(), now).is_some() {
+            self.looked = true;
+        }
+        self.looked
+    }
+
+    /// The bytes of pixels the session holds now: fewer than before is memory
+    /// on its way back.
+    pub fn holds(&mut self, bytes: u64, now: u64) {
+        self.waits.holds(bytes, now);
+    }
+
+    /// Whether the caches are to be dropped for one that begins to wait.
+    pub fn take_caches(&mut self) -> bool {
+        self.waits.take_caches()
+    }
+
+    /// When the account is to be looked at next.
+    pub fn deadline(&self) -> Option<u64> {
+        self.waits.deadline()
     }
 
     /// 8.2: the panes of the last layout read (a stack counts once).
@@ -471,15 +507,19 @@ impl ChromeSet {
                 meta,
             });
         }
+        let now = monotonic_ns();
+        let looked = core::mem::take(&mut self.looked);
+        let keep: Vec<u32> = want.iter().map(|w| w.id).collect();
+        self.waits.keep(|id, _| keep.contains(&id));
+        for w in &want {
+            if let Some(t) = self.tiles.get_mut(&w.id) {
+                let answer = t.take_size(w.kind);
+                self.waits.tried(w.id, (), answer, looked, now);
+            }
+        }
         // Gone (or bar-free): drop -- the tile lives on the shared session,
         // so its Drop says `destroy` (the explicit retire) before closing
         // its fds; a bare close would leak the slot server-side.
-        for w in &want {
-            if let Some(t) = self.tiles.get_mut(&w.id) {
-                t.take_size(w.kind);
-            }
-        }
-        let keep: Vec<u32> = want.iter().map(|w| w.id).collect();
         self.tiles.retain(|id, t| keep.contains(id) && !t.dead);
         for w in want {
             match self.tiles.get_mut(&w.id) {
@@ -561,9 +601,15 @@ impl ChromeSet {
                             ));
                         }
                         self.failed_said.retain(|&f| f != w.id);
+                        self.waits.settled(w.id);
                         self.tiles.insert(w.id, t);
                     }
                     Err(e) => {
+                        let answer = match e {
+                            TapError::NoRoom => Answer::Refused(self.ring.needs(w.kind.leaves(), w.w, w.h)),
+                            _ => Answer::Over,
+                        };
+                        self.waits.tried(w.id, (), answer, looked, now);
                         if !self.failed_said.contains(&w.id) {
                             self.failed_said.push(w.id);
                             say(&format!("halcyond: chrome for pane {} failed {:?}", w.id, e));
@@ -700,13 +746,19 @@ impl ChromeSet {
 
 impl Tile {
     /// Take the size the compositor offered, as the `kind` the surface is now.
-    fn take_size(&mut self, kind: Kind) {
+    fn take_size(&mut self, kind: Kind) -> Answer {
         self.surf.leave(kind.leaves());
-        let Some(e) = self.offer.take() else { return };
+        let Some(e) = self.offer.take() else { return Answer::Done };
         match self.surf.handle_configure(&e) {
-            Ok(_) | Err(TapError::Busy) => {}
-            Err(TapError::NoRoom) => self.offer = Some(e),
-            Err(_) => self.dead = true,
+            Ok(_) | Err(TapError::Busy) => Answer::Done,
+            Err(TapError::NoRoom) => {
+                self.offer = Some(e);
+                Answer::Refused(self.surf.needs(e.value >> 16, e.value & 0xffff))
+            }
+            Err(_) => {
+                self.dead = true;
+                Answer::Over
+            }
         }
     }
 }

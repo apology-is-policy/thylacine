@@ -6,7 +6,10 @@
 #   start:   workspace 1 holds what the session starts with, workspace 2 one full terminal.
 #   gallery: a picture's window beside a terminal on workspace 3 holds no pixels while that is hidden,
 #            and has them again under a limit with room for neither: it is another program on the
-#            session's account, and asks for itself.
+#            session's account, and asks for itself. The picture is on the screen again, as large as it was.
+#   dark:    the picture is opened with no room for its window, which opens all the same and stays dark.
+#            Nobody tells its program when there is room again. The next change of its workspace does,
+#            although its own pane stays as it is.
 #   restart: the compositor dies while the session has 8 MiB of room, which no tile fits in. The
 #            session comes back with every tile and none waits: what the dead compositor held was given
 #            back first. Both workspaces are shown, and the account counts what it did before.
@@ -140,14 +143,29 @@ lc_within 60 {
 proc beside {where shown now} {
     if {abs($now - $shown) > 6000} { lc_fail "$where: [expr {$now - $shown}] KiB more than with the picture shown" }
 }
+# The strongly coloured pixels on the screen: the picture's, since the environment has hardly any.
+proc coloured {name} {
+    global repo qmp
+    set out $repo/build/under-pressure-$name.png
+    if {[catch {exec $repo/tools/screendump.sh -s $qmp $out; exec python3 $repo/tools/interactive/gfx_media.py $out} n]} {
+        lc_fail "$name: $n"
+    }
+    lc_step "$name: $n strongly coloured pixels"
+    return $n
+}
 after 3000
 set shown [room all]
+set picture [coloured picture-shown]
 show 2 $two
 after 1500
 beside "the picture's window is hidden" $shown [room 8]
+set without [coloured picture-hidden]
+if {$picture < 50000 || $without > $picture / 10} { lc_fail "control: $picture coloured pixels with the picture, $without without" }
 show 3 $three
 after 1500
 beside "the picture's window is shown again" $shown [room all]
+set again [coloured picture-again]
+if {abs($again - $picture) > $picture / 20} { lc_fail "the picture's window is shown again with $again coloured pixels of $picture" }
 key "esc"
 lc_within 20 {
     -re "EXTINCTION:|halcyond: session tile leaf=[lindex $three 0] fit 1\\d\\d\\dx" {
@@ -156,10 +174,50 @@ lc_within 20 {
     timeout { lc_fail "gallery does not end, or its terminal has not got the workspace back" }
     eof { lc_fail "EOF at gallery's end" }
 }
-show 2 $two
-typed "echo close [lindex $three 0] > /dev/tapestry/layout\n"
+lc_pass "a picture's window gives its pixels back while it is hidden, and shows its picture again under a limit"
+
+# Its half of the workspace takes 11 MiB, and has to leave two and a half.
+proc no_picture {where secs} {
+    lc_within $secs {
+        -re {EXTINCTION:|gallery: [^\r\n]*[\r\n]} {
+            if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail $where }
+            lc_fail "$where: [string trim $expect_out(0,string)]"
+        }
+        timeout {}
+        eof { lc_fail "EOF: $where" }
+    }
+}
 after 1500
-lc_pass "a picture's window gives its pixels back while it is hidden, and has them again under a limit"
+room 10
+typed "gallery /test.png\n"
+no_picture "a picture there is no room for" 8
+if {[set n [coloured picture-dark]] > $picture / 10} { lc_fail "$n coloured pixels of a picture there is no room for" }
+room all
+no_picture "control: nobody told the picture's program that there is room" 4
+key "meta_l+left meta_l+v"
+set shown_again 0
+set beneath ""
+while {!$shown_again || $beneath eq ""} {
+    lc_within 20 {
+        -re {EXTINCTION:|(?:gallery: |halcyond: session (?:tile leaf=\d+ (?:spawned|refused)|logout))[^\r\n]*[\r\n]} {
+            set line [string trim $expect_out(0,string)]
+            switch -glob -- $line {
+                "EXTINCTION:" { lc_extinction_fail "a workspace that changes beside a dark window" }
+                "gallery: /test.png 640x400 shown *" { set shown_again 1 }
+                "*spawned*" { regexp {leaf=(\d+)} $line -> beneath }
+                default { lc_fail "a workspace that changes beside a dark window: $line" }
+            }
+        }
+        timeout { lc_fail "beside a workspace that changed: the picture shown $shown_again, the terminal \"$beneath\"" }
+        eof { lc_fail "EOF at a workspace that changes beside a dark window" }
+    }
+}
+after 1500
+if {[set n [coloured picture-late]] < $picture / 2} { lc_fail "$n coloured pixels of a picture that is shown" }
+show 2 $two
+foreach leaf [concat $beneath $three] { typed "echo close $leaf > /dev/tapestry/layout\n" }
+after 1500
+lc_pass "a picture opened with no room for its window waits, and is shown at the next change of its workspace"
 
 room 8
 show 1 $one

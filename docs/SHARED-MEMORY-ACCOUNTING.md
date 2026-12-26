@@ -1270,14 +1270,17 @@ first glyph painted in it would end the session.
 be used: once a tile was granted, the heap and the other programs grow into it, so room below 2 MiB is
 the ordinary state after a shortage. To keep it from everything would keep it from the bars, which are
 made anew when the scale changes, and from the dialog that asks whether a running tile may be closed.
+That dialog grows with the display's scale, and it is what ends the tile that holds the memory. So its
+pixels are kept too (`Keep`): 480 by 256 logical pixels, which is the dialog with the longest command it shows.
 
-| surface | leaves | at 1280x800 |
-|---|---|---|
-| a terminal, and a placard, which is as large as one | what is kept and a quarter of it | 2.5 MiB |
-| a menu, a dialog, the help card | a quarter | 0.5 MiB |
-| the bar, the rail, a header, and a surface of one pixel that holds a place | nothing | 0 |
+| surface | leaves | at 1280x800, 100 % | 150 % | 200 % |
+|---|---|---|---|---|
+| a terminal, and a placard, which is as large as one | the larger of what is kept for the heap and the dialog's pixels, a quarter of the first, and the tables that map its own pixels | 2.5 MiB and the tables | 4.5 | 6.5 |
+| a menu, a dialog, the help card | a quarter of what is kept for the heap | 0.5 MiB | 0.5 | 0.5 |
+| the bar, the rail, a header, and a surface of one pixel that holds a place | nothing | 0 | 0 | 0 |
 
-A dialog of 2 MiB so fits after every grant to a tile. libtapestry keeps the figure (`EventRing::keep_free`)
+The dialog that asks about a tile so fits after every grant to one, on every display and at every scale.
+A long menu and the help card may take more and can be refused. libtapestry keeps the figure (`EventRing::keep_free`)
 and refuses what would leave less as the account would, with nothing sent, the first time and later.
 The room itself is read as the account says it; what is to be left is part of what a waiting tile needs. The
 heap gives back what it has free only while the account has the room left that the surface it is done for
@@ -1287,9 +1290,10 @@ A chrome surface outlives what it shows: a pane that is filled turns its placard
 that is emptied turns the header into a placard. So the size it is offered is taken by the reconcile, which has read the layout and
 knows which of the two it is now, and not where the event is read.
 
-**The compositor does not close a tile unasked for want of a rail.** Super+Q goes to the rail's owner, who
-asks when a program runs. With a declared session under Instrument whose rail is not up, for want of memory or
-otherwise, the chord is refused and said (HALCYON-INSTRUMENT 14.5).
+**The compositor does not close a tile unasked because a rail is being made anew.** Super+Q goes to the
+rail's owner, who asks when a program runs. In a declared session under Instrument the chord is refused and said
+for 5 seconds after its rail went (HALCYON-INSTRUMENT 14.5). After that it closes the tile: what the tile holds
+may be the memory that the rail has none of. The session says on the bottom rail that there is none for the top one.
 
 **A tile is asked for again once memory has come back,** as the account counts it. The session
 keeps the offer that was refused, which still stands, and asks again when it reads room enough:
@@ -1329,6 +1333,11 @@ session does not stop for it, since what it waits for may be the session's own t
 split made smaller gives its old pixels back once it has drawn the new ones. While it waits the pane
 shows no placard. A placard fills an empty pane, so it can take as much as the terminal does.
 
+**A header and a placard wait too,** with looks of their own beside the tiles', since a pane's header and
+its tile can both be short. When a look finds room, the next pass over the layout asks for all that is
+missing. Until 2026-12-26 they were asked for again only when something else changed the layout, and an
+empty pane stood black, without its way to open a terminal, although there was room.
+
 It is looked for behind the reading of the layout, which drops a pane that went, was filled or is
 hidden, so nothing opens where nobody sees it. The room is read before the pane is claimed: a claim
 reserves its pane, and a workspace with one in it does not vanish when it is left. A pane is closed for want of memory only
@@ -1362,7 +1371,10 @@ says `NoRoom` for the first and `Map` for the second. A refused resize says `NoR
 its offer stands either way. A refused create says `NoRoom` when either end had no memory.
 
 **Another program on the session's account** answers a refusal the same way if it has one window made by libtapestry's
-`Window` (`gallery` is the first). It leaves the account what a session's tile leaves. A program that keeps its pixels while it is hidden,
+`Window` (`gallery` is the first). It leaves the account what a session's tile leaves. Its window is made at one pixel and
+comes to its pane's size with the first offer, so it needs no more than the pane does, at the start and when it
+returns to a compositor that was restarted. It holds no other pixels whose going would make it look again, so it looks at
+the account again also when the compositor speaks to it: a pane beside it that went gives memory back. A program that keeps its pixels while it is hidden,
 as every SDL program does, still takes the room of what is shown (S29-514).
 
 ### Owed
@@ -1419,8 +1431,8 @@ The production gate, which needs guests, has less:
 | multiple users | `ls-session-account` has one session's account. joey's boot check has four logins at once, three users and one of them twice (`sessions_beside_each_other`): each on an account of its own, what a session holds and sets aside on that one alone, and a logout with all of it still held gives it back (run on the Pi, 2026-12-25). One seat shows one session, so no two of them meet at the compositor; two accounts do, in `ls-halcyon-relief`, where the probe's window opens while the session has no room |
 | retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after; `ls-halcyon-under-pressure` hides and shows a program that is not the session (both run on the Pi, 2026-12-26) |
 | multiple resolutions and the backend's limits | `ls-halcyon-relief` at 1280x800 and `ls-halcyon-under-pressure` at 1920x1080 read the account (both run on the Pi, 2026-12-26); the backend's limits: nothing |
-| the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16. The first ran on the Pi, 2026-12-26. The second has not passed yet: the machine has less than its pool promises (S29-543), so what `free 24` leaves is not there |
-| a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (run on the Pi, 2026-12-26: 2 tiles have their pixels, 16 KiB more than before) |
+| the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16. The first ran on the Pi, 2026-12-26. The second passed there the same day on a kernel whose pool is what is free when the first program starts (corona/pool-free, S29-543, waiting for the operator). Without that the machine has less than its pool promises, and what `free 24` leaves is not there |
+| a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (run on the Pi, 2026-12-26: 2 tiles have their pixels, 16 and 20 KiB more than before) |
 | idle and peak footprint over a long run | `ls-halcyon-footprint`: 30 rounds of a terminal opened, filled, given a picture, hidden, shown and ended, after five that fill the caches, then 120 s of rest. What the session has at rest, what it took at most, looked at ten times a second, and what the machine has free may not have moved past a bound between the first five rounds and the last five. On the Pi, 2026-12-26, whole boot: the session had 18,292 KiB in round 3 and 18,296 in round 30, 45,388 at most; the bounds are 256 KiB at rest and 2 MiB at most. The scenario did not pass: what the machine has free is read without the CPUs' stocks of 2 MiB blocks and went up and down by 16 MiB (S29-541). The 120 s of rest have not run after 30 rounds. Longer runs by its two settings |
 
 What takes the constant's place is section 11's capacity-derived ceiling: the budget of shared-in mappings

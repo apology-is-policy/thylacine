@@ -4,6 +4,7 @@
 // own account with a voucher and names the voucher in the ctl line that has them allocated. This is
 // what the two ends must agree on: how much that is, and how the line says it.
 
+use crate::scale;
 use alloc::string::String;
 use core::fmt::Write;
 
@@ -46,33 +47,68 @@ pub struct Figures {
     pub room: u64,
 }
 
-/// What a program that keeps room for itself has left of it when it has paid for the pixels of a
-/// surface, by what the surface is.
+/// What the tables that map a `w` by `h` weave take of the same account, at most: one for each 2 MiB
+/// begun, one more where it lies across, and one above them.
+pub fn table_bytes(w: u32, h: u32) -> u64 {
+    weave_bytes(w, h).div_ceil(BLOCK).saturating_add(2).saturating_mul(PAGE)
+}
+
+/// The largest card that asks whether a window may be closed, in logical pixels: a dialog with the
+/// longest command it shows.
+pub const CARD: (i32, i32) = (480, 256);
+/// The least that `Keep::on` keeps for a program itself.
+const OWN: u64 = 2 << 20;
+
+/// The room in its account that a program keeps when it asks for pixels, in bytes. What it touches
+/// next is above all the glyphs of what it shows. Without that room a window could take the bytes that
+/// the caches had just given back, and the first glyph painted in it would end the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keep {
+    /// For its heap.
+    pub own: u64,
+    /// For the pixels of the card that asks about a window.
+    pub card: u64,
+}
+
+impl Keep {
+    pub const NONE: Keep = Keep { own: 0, card: 0 };
+
+    /// On a `w` by `h` display at `pct` percent: a byte for each of its pixels, which no glyphs on
+    /// it cover more than, and 2 MiB at the least, for all else on a small one; and a card's pixels.
+    pub fn on(w: u32, h: u32, pct: u16) -> Keep {
+        let pct = scale::nearest_pct(pct);
+        let card = |logical| scale::ipx(logical, pct) as u32;
+        Keep { own: (w as u64 * h as u64).max(OWN), card: funded_bytes(card(CARD.0), card(CARD.1)) }
+    }
+}
+
+/// What a program that keeps room has left of it when it has paid for the pixels of a surface, by what
+/// the surface is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leaves {
-    /// A window's, or a picture's as large as one: all that is kept, and a quarter more, which is
-    /// for the card that asks about it.
+    /// A window's, or a picture's as large as one: what the program keeps for its heap, or a card's
+    /// pixels if they are more, and what the card leaves; all that once the window is mapped.
     Most,
-    /// A card's: a quarter.
+    /// A card's: a quarter of what is kept for the heap.
     Quarter,
     /// A bar's and a strip's: nothing. They are small, and the program speaks to its user on them.
     Nothing,
 }
 
 impl Leaves {
-    /// The bytes to be left by the pixels of a `w` by `h` surface when `keep` are kept. One of a
+    /// The bytes to be left by the pixels of a `w` by `h` surface when `keep` is kept. One of a
     /// single pixel only holds its place.
-    pub fn of(self, keep: u64, w: u32, h: u32) -> u64 {
+    pub fn of(self, keep: Keep, w: u32, h: u32) -> u64 {
         match self {
-            _ if (w, h) == (1, 1) => 0,
-            Leaves::Most => keep.saturating_add(keep / 4),
-            Leaves::Quarter => keep / 4,
+            _ if (w, h) == (1, 1) || keep == Keep::NONE => 0,
+            Leaves::Most => keep.own.max(keep.card).saturating_add(keep.own / 4).saturating_add(table_bytes(w, h)),
+            Leaves::Quarter => keep.own / 4,
             Leaves::Nothing => 0,
         }
     }
 
     /// The room there has to be for those pixels: what they take, and what they leave.
-    pub fn need(self, keep: u64, w: u32, h: u32) -> u64 {
+    pub fn need(self, keep: Keep, w: u32, h: u32) -> u64 {
         funded_bytes(w, h).saturating_add(self.of(keep, w, h))
     }
 }
@@ -142,24 +178,58 @@ mod tests {
         assert_eq!(Figures::new(90, 20, 100, None).room, 0, "past its limit");
     }
 
-    /// On the smallest display, where 2 MiB are kept: whatever was granted, the card that asks about
-    /// it still fits, and a bar that is made anew fits wherever it was.
     #[test]
     fn what_is_left_goes_with_what_the_surface_is() {
-        let keep = 2 << 20;
+        let keep = Keep { own: 4 << 20, card: 3 << 20 };
         let (tile, card, bar) = ((1272, 701), (480, 192), (1280, 34));
-        assert_eq!(Leaves::Most.of(keep, tile.0, tile.1), keep + keep / 4);
-        assert_eq!(Leaves::Quarter.of(keep, card.0, card.1), keep / 4);
+        let most = |w, h| (5 << 20) + table_bytes(w, h);
+        assert_eq!(Leaves::Most.of(keep, tile.0, tile.1), most(tile.0, tile.1));
+        assert_eq!(Leaves::Most.of(Keep { card: 6 << 20, ..keep }, tile.0, tile.1), most(tile.0, tile.1) + (2 << 20));
+        assert_eq!(Leaves::Quarter.of(keep, card.0, card.1), 1 << 20);
         assert_eq!(Leaves::Nothing.of(keep, bar.0, bar.1), 0);
         assert_eq!(Leaves::Most.of(keep, 1, 1), 0, "it holds a place");
         assert_ne!(Leaves::Most.of(keep, 1, 2), 0);
-        assert_eq!(Leaves::Most.need(keep, tile.0, tile.1), funded_bytes(tile.0, tile.1) + keep + keep / 4);
+        assert_eq!(Leaves::Most.need(keep, tile.0, tile.1), funded_bytes(tile.0, tile.1) + most(tile.0, tile.1));
         assert_eq!(Leaves::Nothing.need(keep, bar.0, bar.1), funded_bytes(bar.0, bar.1));
-        assert!(Leaves::Quarter.need(keep, card.0, card.1) <= Leaves::Most.of(keep, tile.0, tile.1));
         for l in [Leaves::Most, Leaves::Quarter, Leaves::Nothing] {
-            assert_eq!(l.need(0, 640, 400), funded_bytes(640, 400), "nothing is kept: {l:?}");
+            assert_eq!(l.need(Keep::NONE, 640, 400), funded_bytes(640, 400), "nothing is kept: {l:?}");
         }
-        assert_eq!(Leaves::Most.need(u64::MAX, 640, 400), u64::MAX);
+        assert_eq!(Leaves::Most.need(Keep { own: u64::MAX, card: 0 }, 640, 400), u64::MAX);
+    }
+
+    /// Whatever window was granted, the card that asks about it fits once the window is mapped, on
+    /// every display and at every scale.
+    #[test]
+    fn a_card_fits_after_every_grant_to_a_window() {
+        for (dw, dh) in [(0, 0), (1280, 800), (1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320)] {
+            for pct in (scale::SCALE_MIN..=scale::SCALE_MAX).step_by(scale::SCALE_STEP as usize) {
+                let keep = Keep::on(dw, dh, pct);
+                let (cw, ch) = (scale::ipx(CARD.0, pct) as u32, scale::ipx(CARD.1, pct) as u32);
+                for (w, h) in [(1, 2), (634, 701), (1272, 701), (dw.max(2), dh.max(2))] {
+                    let left = Leaves::Most.of(keep, w, h) - table_bytes(w, h);
+                    assert!(Leaves::Quarter.need(keep, cw, ch) <= left, "{dw}x{dh} at {pct}, after {w}x{h}");
+                    assert!(left >= keep.own + keep.own / 4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_keeps_room_for_what_it_paints_and_for_a_card() {
+        assert_eq!(Keep::on(1280, 800, 100), Keep { own: 2 << 20, card: 2 << 20 });
+        assert_eq!(Keep::on(0, 0, 100).own, 2 << 20);
+        assert_eq!(Keep::on(3840, 2160, 100).own, 3840 * 2160);
+        assert_eq!(Keep::on(u32::MAX, u32::MAX, 100).own, (u32::MAX as u64).pow(2));
+        assert!(Keep::on(1280, 800, 200).card > Keep::on(1280, 800, 100).card);
+        assert_eq!(Keep::on(1280, 800, 0), Keep::on(1280, 800, 100), "a scale that there is not");
+        assert_eq!(Keep::on(1280, 800, u16::MAX), Keep::on(1280, 800, 200));
+    }
+
+    #[test]
+    fn a_table_maps_two_mib() {
+        assert_eq!(table_bytes(1, 1), 3 * PAGE);
+        assert_eq!(table_bytes(1272, 701), (6 + 2) * PAGE, "10.2 MiB");
+        assert!(table_bytes(u32::MAX, u32::MAX) > 1 << 50);
     }
 
     #[test]

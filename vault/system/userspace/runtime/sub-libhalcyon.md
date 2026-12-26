@@ -40,7 +40,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## `fund` -- who pays for a surface's pixels (2026-12-24)
 
@@ -49,11 +49,16 @@ What libtapestry and tapestryd must agree on when a program pays for the weave i
 alike, and the ctl word `fund=<16 hex digits>` (`push`, `parse`, and `tail` for a line that ends with
 it). `funded_bytes` is what the weave takes of an account, as the kernel plans an object (`kobj_dma_plan_pages`): blocks of
 2 MiB and a last one of a power of two in pages. `Figures` is what an account query says of pixels: taken, and the room. `Leaves` is what a
-surface's pixels leave of the room a program keeps for itself, by what the surface is (`of`, and `need` with what they take): a window
-all of it and a quarter more, a card a quarter, a bar nothing, one pixel nothing. A size that nobody can have saturates. Zero, another length, a sign or a second word names
+surface's pixels leave of the room a program keeps, by what the surface is (`of`, and `need` with what they take). `Keep` is that room:
+`own` for the heap, a byte for each pixel of the display and 2 MiB at the least, and `card`, the pixels of the dialog that asks whether a window may be closed
+(`CARD`, 480 by 256 logical pixels), which grow with the scale (`Keep::on`). A window leaves the larger of the two, a quarter of `own`, and the page tables that map
+its own pixels (`table_bytes`, at most); a card a quarter of `own`; a bar nothing, one pixel nothing. So the dialog fits after every window that was granted
+(`a_card_fits_after_every_grant_to_a_window`: six displays, five scales), and halcyond's
+`what_asks_about_a_tile_is_no_larger_than_the_room_kept_for_it` holds the real dialog to `CARD`. A size that nobody can have saturates. Zero, another length, a sign or a second word names
 no voucher. Host tests: `a_weave_is_whole_pages_a_slot`, `a_word_is_read_as_it_was_written`,
 `another_form_names_no_voucher`, `an_account_pays_for_whole_blocks_and_a_rounded_last_one`,
-`the_room_is_the_nearer_of_the_limit_and_the_headroom`, `what_is_left_goes_with_what_the_surface_is`; twenty-four planted faults, each red. In the guest
+`the_room_is_the_nearer_of_the_limit_and_the_headroom`, `what_is_left_goes_with_what_the_surface_is`,
+`a_program_keeps_room_for_what_it_paints_and_for_a_card`, `a_table_maps_two_mib`; twenty-four planted faults, each red. In the guest
 `kaua-term-probe --storage` compares `funded_bytes` with what the kernel sets aside.
 
 ## The layout dump and the skeleton's executor (December 15, M86 d2)

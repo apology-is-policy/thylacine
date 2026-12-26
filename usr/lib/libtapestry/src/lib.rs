@@ -61,7 +61,7 @@ use core::cell::RefCell;
 #[cfg(feature = "guest")]
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "guest")]
-use libhalcyon::fund::{funded_bytes, Figures, Leaves};
+use libhalcyon::fund::{funded_bytes, Figures, Keep, Leaves};
 #[cfg(feature = "guest")]
 use libthyla_rs::loom::{RegisteredBuffer, Ring, Sqe, ENTER_GETEVENTS, SETUP_SQPOLL};
 #[cfg(feature = "guest")]
@@ -692,7 +692,7 @@ impl Surface {
 
     /// The room there has to be for its pixels at `w` by `h`, with what they leave.
     pub fn needs(&self, w: u32, h: u32) -> u64 {
-        self.leaves.need(self.ring.core.borrow().keep, w, h)
+        self.ring.needs(self.leaves, w, h)
     }
 
     /// H-3c: a Role::Menu surface on `ring` -- the one ephemeral menu the
@@ -1623,7 +1623,7 @@ struct RingCore {
     /// Pumps in a row that reaped only refused reads (`ring::refusal_streak`).
     refusals: u32,
     /// `EventRing::keep_free`.
-    keep: u64,
+    keep: Keep,
     /// A read ended with the kernel's device-gone completion: the compositor
     /// is gone, and every surface on this ring with it. Never cleared; a
     /// client re-attaches on a new ring.
@@ -1756,7 +1756,7 @@ impl EventRing {
             root: OwnedFd(root),
             layout_hint: false,
             refusals: 0,
-            keep: 0,
+            keep: Keep::NONE,
             gone: false,
             asks: 0,
         };
@@ -1767,12 +1767,12 @@ impl EventRing {
         Ok(EventRing { core: Rc::new(RefCell::new(core)) })
     }
 
-    /// Keep `bytes` of the room that this program's account has: pixels that would leave less than
+    /// Keep so much of the room that this program's account has: pixels that would leave less than
     /// their surface has to (`Leaves`) are refused here as the account itself refuses them, with
     /// nothing sent. Heap and pixels are paid by one account, and the kernel ends a program that
     /// touches a heap page there is no room for.
-    pub fn keep_free(&self, bytes: u64) {
-        self.core.borrow_mut().keep = bytes;
+    pub fn keep_free(&self, keep: Keep) {
+        self.core.borrow_mut().keep = keep;
     }
 
     /// What this program's account says of the memory for pixels, with nothing taken off for what is
@@ -1786,9 +1786,9 @@ impl EventRing {
         Figures::new(c.used, c.reserved, c.limit, (q.limiting == CLASS_ALLOC).then_some(q.headroom))
     }
 
-    /// The room there has to be for a window of `w` by `h`, with what it leaves.
-    pub fn needs(&self, w: u32, h: u32) -> u64 {
-        Leaves::Most.need(self.core.borrow().keep, w, h)
+    /// The room there has to be for the pixels of a `w` by `h` surface, with what they leave.
+    pub fn needs(&self, leaves: Leaves, w: u32, h: u32) -> u64 {
+        leaves.need(self.core.borrow().keep, w, h)
     }
 
     /// Whether there is that room. True when nothing is kept: the account then answers when it is

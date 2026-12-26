@@ -61,14 +61,18 @@ the verb does not.
 ## A program with one window that gives its pixels back (2026-12-25)
 
 `window::Window` is a fullscreen storage surface (TAPESTRY-STORAGE) on a private SQPOLL ring, with the answer to a
-refusal (SHARED-MEMORY-ACCOUNTING section 19) in it. `turn()` waits and takes the compositor's offers itself. It hands out
-`Paint` (the whole window, at the size it has now), `Dark(why)` once when the user is to be told that it has no pixels, and
-every other event. `follows` decides which: a stale offer and pixels given back are nothing to the program; a size refused for
+refusal (SHARED-MEMORY-ACCOUNTING section 19) in it. It is made at one pixel, as a session's rebuilt tile is, and comes to its pane's size in the first `turn()`: made at the
+display's size it would need more than its pane does, and that refusal would be final. `turn()` waits and takes the compositor's offers itself. It hands out
+`Paint` (the whole window, at the size it has now; never the one pixel, `paintable`), `Dark(why)` once when the user is to be told that it has nothing to show, and
+every other event. While it waits for another size with a picture at the old one, `Dark` is not said. `follows` decides which: a stale offer and pixels given back are nothing to the program; a size refused for
 memory leaves the old pixels, which want the paint all the same; a resume that failed for good leaves it dark until it is
 shown anew; a size that failed for good ends it, as `handle_configure`'s error did. The ring is SQPOLL because the waits between
 two looks at the account have an end, and a plain ring's reads are driven only inside a wait that has none. Its pixels leave the account what
-a session's tile leaves (`own_room` and a quarter): a program of a session is on the session's account, and one that took the last of the room
+a session's tile leaves (`Keep::on`, read again with each size since the display may be another): a program of a session is on the session's account, and one that took the last of the room
 would have the kernel end the session at the next page it touches.
+
+A window holds no other pixels whose going would begin its looks again. So `Relief::came` begins them for every `CONFIGURE` that a waiting pane takes note of, also at the size
+it has: the compositor sends those when a pane beside it went. What the last try read stays, so another try needs news of the account.
 
 `relief::Relief` (when to ask again for what was refused) and `offers::answer` (what an answer to an offer comes to) are halcyond's
 session's too, which has a pane for each tile ([[sub-halcyond]] says how it uses them). They came from there and are pure.
@@ -508,11 +512,11 @@ renderers, the chrome sets and `gallery` go on where they took every error but `
 surface's end; a tile of a session says that its new size is unavailable, as before. It was a
 CONFIGURE all the same, so `handle_configure` invalidates every slot and the caller repaints.
 `Surface::pixel_bytes` is what the pixels a surface holds take on the account of who made it, 0 without a mapping.
-`EventRing::keep_free(bytes)` keeps that much of the account's room: `pay`, through which every surface of the ring has its
+`EventRing::keep_free(keep)` keeps that much of the account's room: `pay`, through which every surface of the ring has its
 pixels allocated, answers `ENOMEM` with nothing sent when less would be left than the surface leaves. That goes with what it is
-(`Leaves`, [[sub-libhalcyon]]; `Mint::leaves`): a window all that is kept and a quarter more, a menu a quarter, the bar and the rail nothing, a
-chrome surface what its owner says (`chrome_on`, and `leave` when the pane was filled or emptied). `needs(w, h)` is the room there has to be, on a surface for its
-own kind and on the ring for a window, and `figures` the reading, with nothing taken off. A query and
+(`Leaves` and `Keep`, [[sub-libhalcyon]]; `Mint::leaves`): a window all that is kept, a menu a quarter of the heap's part, the bar and the rail nothing, a
+chrome surface what its owner says (`chrome_on`, and `leave` when the pane was filled or emptied). `needs` is the room there has to be, on a surface for its
+own kind and on the ring for the kind it is given, and `figures` the reading, with nothing taken off. A query and
 not a second voucher, which would for a moment hold the room that another thread's next page needs. 0 by default, and then
 the account alone answers.
 A storage surface that is not dormant and has no pixels, since a granted resize could not be mapped, answers any

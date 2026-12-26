@@ -239,13 +239,17 @@ summed before the looks and before each wait, so no path that frees them has to 
 once, after 70 ms: "No memory for this tile's display; switch away and back to retry". The layout is read first, since
 nothing tells a tile without pixels that it was hidden.
 
-`own_room` is what the session keeps of its account's room: a byte for each pixel of the
-display, at least 2 MiB. `new_ring` gives it to each ring (`keep_free`), and the layout pass anew when the display changes. The heap is
-charged to the same account at first touch, and a touch past the limit ends the session. A tile and a placard leave that and a
-quarter more, a dialog a quarter, the bars and headers nothing (`Leaves`, [[sub-libtapestry]]), so what a tile left has room for
-the dialog that closes it and for a rail made anew. `ChromeSet::pump` only notes the size a chrome surface is offered; `reconcile` takes it
+`Keep` is what the session keeps of its account's room: for its heap a byte for each pixel of the
+display, at least 2 MiB, and the pixels of the dialog that closes a tile, at the display's scale. `new_ring` gives it to each ring (`keep_free`), and so does each layout pass. The heap is
+charged to the same account at first touch, and a touch past the limit ends the session. A tile and a placard leave room for
+the dialog that closes it, a dialog a quarter of the heap's part, the bars and headers nothing (`Leaves`, [[sub-libhalcyon]]). `ChromeSet::pump` only notes the size a chrome surface is offered; `reconcile` takes it
 (`Tile::take_size`), since the layout says whether the pane shows a placard or a header now, and tries one there was no memory for again each time.
 `drop_caches` trims the heap only while the account has left what the surface it is called for leaves.
+
+The chrome waits in a `Relief` of its own (`ChromeSet::waits`), beside the tiles': a pane's header and its tile can both be short. `ChromeSet::look`
+reads the account when it is time and says that the chrome is to be reconciled; `Relief::tried` then keeps apart a surface refused again at a look, which waits for more news, and one
+refused by a pass that the layout asked for. Without it an empty pane stood without its placard, and so without `Open shell`, until something else moved the layout (audit round 7).
+`RailBar::ensure` has the bottom rail say `NO MEMORY FOR THE TOP BAR` when that is why there is none, since without it Super+Shift+Q asks nobody.
 
 `offers::answer` says what a tile's answer to an offer comes to (`Answer`), and `Relief::came` and `asked` what follows,
 for an event and for a look. An offer outlives its refusal after `NoRoom`, and after `Map` for a size, which was accepted
@@ -268,7 +272,7 @@ started: there the pane goes with its surface, and the user was not told (S29-51
 loop ends (`Seen::Before`): a pane may have been split beside the last terminal since it was read, and `reconcile` opens it.
 Only a pass that has just reconciled and still has nothing ends (`Seen::Now`), or one without a compositor to ask (`Seen::Nobody`). The same
 holds when the last pane that waited for memory was given up. A pane that its splitter still holds gives no claim, and the session ends without it.
-`ls-gfx-session.exp` splits a pane and exits the last shell in one line (not run yet).
+`ls-gfx-session.exp` splits a pane and exits the last shell in one line, until the exit was first once (not run yet).
 
 `leaf_size` is the size a terminal is made at: `geometry`, or for a pane that shows its placard `body_of_placard` of
 its `tagbar`, since the compositor carves no body there.
@@ -279,9 +283,10 @@ restarts the compositor under such a limit: every surface of the dead one is dro
 (`session_gone`), so with room for no tile the session comes back whole and none waits. It also presses F10 while a tile waits, and
 with 24 MiB left in the machine. `ls-halcyon-footprint.exp` sets no limit: it uses the session for 30 rounds and leaves it alone for
 two minutes, and holds what the session has at rest, what it took at most and what the machine has free in the first five rounds
-against the last five. The three share `under-limit.tcl`. On the Pi, on whole boots (2026-12-26), the first passed; the second
-up to its last leg, F10 with 24 MiB left, which S29-543 keeps from being tested; the third showed the session flat over 30 rounds
-and stopped at a wrong reading of the machine's free memory (S29-541).
+against the last five. The three share `under-limit.tcl`. On the Pi, on whole boots (2026-12-26), the first two passed; the last leg of the second,
+F10 with 24 MiB left, needs a kernel whose pool is what is free (S29-543, corona/pool-free). The third showed the session flat over 30 rounds
+and stopped at a wrong reading of the machine's free memory (S29-541, cured since). Not run yet: the first's leg `placard`, the second's leg `dark` and its count of the
+picture's pixels on the screen, and what the kernel holds for the session in the third's figures.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 

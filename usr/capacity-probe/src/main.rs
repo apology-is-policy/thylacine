@@ -828,25 +828,35 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
     }
 }
 
-// What the account has taken, in bytes, what it set aside included. None once it cannot be asked.
-fn taken_of(h: u32, made: u64) -> Option<u64> {
+// What the account has taken of `class`, in bytes, what it set aside included. None once it cannot be
+// asked.
+fn taken_in(h: u32, made: u64, class: u32) -> Option<u64> {
     let mut q = AccountQuery::default();
     let ok = t_account_query_of(h as i32, made, &mut q) == 0;
-    ok.then(|| q.c[CLASS_ALLOC as usize].used + q.c[CLASS_ALLOC as usize].reserved)
+    ok.then(|| q.c[class as usize].used + q.c[class as usize].reserved)
+}
+
+fn taken_of(h: u32, made: u64) -> Option<u64> {
+    taken_in(h, made, CLASS_ALLOC)
 }
 
 // The line `footprint`: what the account has taken now and, seen each tenth of a second, at most
-// since the last such line, and what the whole machine has free, the kernel's own memory counted.
+// since the last such line; what the whole machine has free, the kernel's own memory counted; and what
+// the kernel holds for the account's programs, their stacks and records, and what they retain.
 fn say_footprint(h: u32, made: u64, most: &mut u64) -> bool {
     let mut buf = [0u8; 1024];
     let Some(now) = taken_of(h, made) else { return false };
+    let Some(meta) = taken_in(h, made, CLASS_META) else { return false };
+    let Some(retained) = taken_in(h, made, CLASS_RETAIN) else { return false };
     let Some(n) = read_path(b"/ctl/memory", &mut buf) else { return false };
     let Some(free) = field(&buf[..n], b"free:") else { return false };
     t_putstr(&alloc::format!(
-        "capacity-probe: under footprint: {} KiB taken, {} at most, {} free\n",
+        "capacity-probe: under footprint: {} KiB taken, {} at most, {} free, {} of the kernel's, {} retained\n",
         now >> 10,
         now.max(*most) >> 10,
-        free * PAGE >> 10
+        free * PAGE >> 10,
+        meta >> 10,
+        retained >> 10
     ));
     *most = 0;
     true

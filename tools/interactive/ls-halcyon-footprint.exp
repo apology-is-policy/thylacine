@@ -26,20 +26,22 @@ set idle [expr {[info exists ::env(LS_FOOTPRINT_IDLE)] ? $::env(LS_FOOTPRINT_IDL
 set warm 5
 if {$rounds < 10} { lc_fail "$rounds rounds: the first five and the last five have to be others" }
 
-# What the session takes now, what it took at most since the last time, what the machine has free: KiB.
+# What the session takes now, what it took at most since the last time, what the machine has free, and
+# what the kernel holds for the session's programs: KiB.
 proc footprint {where} {
     set all {}
     lc_raw_send "footprint\r" "the footprint: $where"
     lc_within 20 {
-        -re {capacity-probe: under footprint: (\d+) KiB taken, (\d+) at most, (\d+) free} {
-            set all [list $expect_out(1,string) $expect_out(2,string) $expect_out(3,string)]
+        -re {capacity-probe: under footprint: (\d+) KiB taken, (\d+) at most, (\d+) free, (\d+) of the kernel's, (\d+) retained} {
+            set all [list $expect_out(1,string) $expect_out(2,string) $expect_out(3,string) \
+                [expr {$expect_out(4,string) + $expect_out(5,string)}]]
         }
         -re {capacity-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "$where: [string trim $expect_out(0,string)]" }
         -re {EXTINCTION:} { lc_extinction_fail $where }
         timeout { lc_fail "$where: no footprint" }
         eof { lc_fail "EOF: $where" }
     }
-    send_user "\nLS-CI FOOTPRINT $where: [lindex $all 0] KiB taken, [lindex $all 1] at most, [lindex $all 2] free\n"
+    send_user "\nLS-CI FOOTPRINT $where: [lindex $all 0] KiB taken, [lindex $all 1] at most, [lindex $all 2] free, [lindex $all 3] of the kernel's\n"
     return $all
 }
 # Waits `secs` for the one line that `pattern` is, with an end of the session or a refusal before it a

@@ -1129,7 +1129,7 @@ pub extern "C" fn rs_main() -> i64 {
             // buttons act here as the renderer (pane ctl), the picker and
             // the help say what they are not yet.
             rail.rearm();
-            rail.ensure(&sheet);
+            let _ = rail.ensure(&sheet);
             let _ = rail.pump(&sheet, &mut gs);
             let (cwd, title) = match chrome.focused() {
                 Some((id, _, _)) if Some(*id) == chrome.own_pane() => {

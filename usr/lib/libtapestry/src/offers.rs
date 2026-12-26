@@ -37,7 +37,7 @@ pub fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libhalcyon::fund::Leaves;
+    use libhalcyon::fund::{Keep, Leaves};
     use crate::TEV_STORAGE;
 
     #[test]
@@ -45,7 +45,7 @@ mod tests {
         let e = |kind| Event { kind, code: 1, value: 640 << 16 | 400, rune: 0, mods: 0, flags: 0, tick: 0 };
         let (size, pixels) = (e(TEV_CONFIGURE), e(TEV_STORAGE));
         let has = (320, 200);
-        let needs = |w, h| Leaves::Most.need(2 << 20, w, h);
+        let needs = |w, h| Leaves::Most.need(Keep::on(1280, 800, 100), w, h);
         let (offered, own) = (needs(640, 400), needs(320, 200));
         assert!(offered > own && own > MAPPING && MAPPING > 0);
         for (e, took, drawable, want) in [

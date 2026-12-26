@@ -145,6 +145,11 @@ bottom rail, and the menu's Close is unavailable for such a tile. Super+Shift+Q
 has no such restriction, which is how a pane's last tile, and finally the
 session, is closed.
 
+The question is asked through the top rail. If the session's memory limit
+leaves no room for that rail, the bottom rail reports `NO MEMORY FOR THE TOP BAR`.
+Super+Shift+Q then does nothing for five seconds, and after that it closes
+the tile without asking, whatever runs in it.
+
 Super+Shift+Q never closes the console's tile, where the login prompt is
 shown, in any profile, whether or not a session is running. Nothing changes on
 the screen, and `tapestryd` reports `chord close refused` on the serial

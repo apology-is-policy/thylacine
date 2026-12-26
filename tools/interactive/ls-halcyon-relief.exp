@@ -26,8 +26,9 @@
 #            answered, so this is done until one was.
 #   open:    a terminal there is no memory for is not opened, the user is told, and the next
 #            one opens once there is room, at the size of its pane from the start.
-#   empty:   what an empty pane shows is as large as the terminal that opens there. With room
-#            for one of them it is given back first, and the terminal opens.
+#   placard: what an empty pane shows is as large as a terminal. There is no room for it on the
+#            second empty workspace, and it comes when there is, with nothing else changed.
+#   empty:   with room for one of them it is given back first, and the terminal opens.
 #   last:    the only tile of the session is closed on workspace 1, where the console's own
 #            surface is, while a terminal beside it waits. That one opens, has the whole display
 #            to itself, and the session goes on with it and ends with it.
@@ -107,6 +108,7 @@ foreach n {3 2 1} {
     after 1500
     show 2 $two
 }
+if {!$granted} { lc_fail "no tile had pixels after a refusal, so what one leaves was not put to the test" }
 lc_pass "changes with 3, 2 and 1 MiB of room: $granted tiles had pixels after a refusal, and none took what the session leaves itself"
 
 # Less than any tile needs, and nothing of the session's own to give back.
@@ -213,6 +215,29 @@ while {!$empty} {
         eof { lc_fail "EOF at an empty workspace" }
     }
 }
+after 1500
+room 1
+key "meta_l+4"
+set empty 0
+while {$empty < 2} {
+    lc_within 20 {
+        -re {EXTINCTION:|halcyond: chrome (?:for pane \d+ failed|\d+ for pane \d+ at)[^\r\n]*[\r\n]} {
+            set line [string trim $expect_out(0,string)]
+            if {$line eq "EXTINCTION:"} { lc_extinction_fail "a placard with no memory" }
+            if {[string match "*failed NoRoom" $line]} {
+                incr empty
+                room all
+            } elseif {[regexp { at \d+,\d+ (\d+)x} $line -> wide] && $wide > 400} {
+                if {!$empty} { lc_fail "a placard has pixels that there was no room for" }
+                set empty 2
+            }
+        }
+        timeout { lc_fail "a placard [expr {$empty ? "does not come although there is room" : "is neither shown nor refused"}]" }
+        eof { lc_fail "EOF at a placard with no memory" }
+    }
+}
+lc_pass "a placard there was no memory for comes once there is, with nothing else changed"
+key "meta_l+3"
 after 1500
 room 4
 key "meta_l+n"

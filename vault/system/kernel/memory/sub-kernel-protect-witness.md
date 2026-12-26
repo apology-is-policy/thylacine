@@ -244,7 +244,7 @@ still to take before it looks again. So it does not matter in what blocks the me
 pressure level; `free all` gives everything back. `blocks` says how much of what is left can be had in blocks of 2 MiB
 and more, which pixels are made of; it asks for all but 32 MiB and gives it back at once. `footprint` says what the account
 has taken, what that was at most since the last such line, looked at each tenth of a second, and what `/ctl/memory`
-has free in the whole machine. It ends with the program, and says
+has free in the whole machine, and what the kernel holds for the account's programs (META) and they retain. It ends with the program, and says
 the status it passes on. It is the one way to narrow a whole session, whose own account only login can limit; `ls-halcyon-relief.exp`,
 `ls-halcyon-under-pressure.exp` and `ls-halcyon-footprint.exp` run `halcyond --session` with it.
 

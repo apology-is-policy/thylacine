@@ -16,20 +16,6 @@ pub const LOOKS: u32 = 8;
 /// How long a tile waits before the user is told.
 pub const TELL_NS: u64 = 70_000_000;
 
-/// The least that `own_room` keeps.
-const OWN_ROOM: u64 = 2 << 20;
-
-/// What the session keeps for itself of the room in its account when it asks for
-/// a terminal's pixels, on a display of this size, and a quarter of it when it
-/// asks for a dialog's (`libhalcyon::fund::Leaves`). What it touches next is above all the
-/// glyphs of what it shows, which cover no more than the display at one byte a
-/// pixel; the least is for all else, on a small one. Without it a tile could
-/// take the bytes that the caches had just given back, and the first glyph
-/// painted in it would end the session with every terminal.
-pub fn own_room(display_w: u32, display_h: u32) -> u64 {
-    (display_w as u64 * display_h as u64).max(OWN_ROOM)
-}
-
 /// How a tile answered an offer, one that just came or one asked for again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -122,7 +108,14 @@ impl<T: Copy> Relief<T> {
         match answer {
             Answer::Stale => {}
             Answer::Refused(need) => self.refused(pane, offer, need, now),
-            Answer::Noted(need) => self.needs(pane, need, now),
+            Answer::Noted(need) => {
+                self.needs(pane, need, now);
+                // The compositor lays panes out anew when one went or changed its size, which
+                // gives memory back. The last try stays noted: another one needs news of the account.
+                if self.wants.iter().any(|w| w.pane == pane) {
+                    self.look_again(now);
+                }
+            }
             Answer::Done | Answer::Over => self.settled(pane),
         }
     }
@@ -133,6 +126,17 @@ impl<T: Copy> Relief<T> {
         match answer {
             Answer::Refused(need) => self.needs(pane, need, now),
             Answer::Done | Answer::Noted(_) | Answer::Stale | Answer::Over => self.settled(pane),
+        }
+    }
+
+    /// `asked` or `came`, for an owner that asks for all it is short of each time it lays its panes
+    /// out: `looked` says that it did so for what a look read. A pane refused again then waits for
+    /// more news, and any other refusal is a new one.
+    pub fn tried(&mut self, pane: u32, offer: T, answer: Answer, looked: bool, now: u64) {
+        if looked && self.wants.iter().any(|w| w.pane == pane) {
+            self.asked(pane, answer, now);
+        } else {
+            self.came(pane, offer, answer, now);
         }
     }
 
@@ -452,6 +456,58 @@ mod tests {
     }
 
     #[test]
+    fn an_event_that_changes_nothing_has_the_account_looked_at_again() {
+        let mut r = Relief::new();
+        r.came(7, 'p', Answer::Refused(30), 0);
+        while let Some(t) = r.deadline() {
+            look(&mut r, 75, t);
+        }
+        // Another program's window went, and the compositor asks this one to draw itself anew.
+        let now = 9_000 * MS;
+        r.came(7, 's', Answer::Noted(30), now);
+        assert_eq!(r.look(f(70), now), Some((7, 'p')), "with the offer that stands");
+        r.asked(7, Answer::Refused(30), now);
+        assert_eq!(r.look(f(70), now), None, "that look is over");
+        r.came(7, 's', Answer::Noted(30), now + MS);
+        assert_eq!(look(&mut r, 70, now + MS), [], "nothing has come back since that try");
+        assert_eq!(r.deadline(), Some(now + 11 * MS), "but it is looked for");
+        r.settled(7);
+        r.came(7, 's', Answer::Noted(30), now + 20 * MS);
+        assert_eq!(r.deadline(), None, "one that does not wait has nothing looked at");
+    }
+
+    #[test]
+    fn an_owner_that_asks_for_all_at_once_asks_as_seldom() {
+        let mut r = Relief::new();
+        let (mut now, mut tries) = (0, 0);
+        // Refused although there is room, which the figures do not explain.
+        r.tried(7, (), Answer::Refused(30), false, now);
+        while let Some(t) = r.deadline() {
+            now = t;
+            let mut looked = false;
+            while r.due(now) && r.look(f(50), now).is_some() {
+                looked = true;
+            }
+            if looked {
+                tries += 1;
+                assert!(tries < 5, "it asks at every look");
+                r.tried(7, (), Answer::Refused(30), true, now);
+                r.tried(8, (), Answer::Done, true, now);
+            }
+        }
+        assert_eq!(tries, 1, "again only with news");
+        assert!(r.waiting().eq([(7, ())]));
+        now += 1_000 * MS;
+        r.tried(7, (), Answer::Refused(30), false, now);
+        assert_eq!(r.look(f(50), now), Some((7, ())), "it was laid out anew");
+        r.tried(9, (), Answer::Refused(20), true, now);
+        assert_eq!(r.waiting().count(), 2, "one that is short for the first time, at a look");
+        r.tried(7, (), Answer::Done, true, now);
+        r.tried(9, (), Answer::Over, false, now);
+        assert_eq!(r.deadline(), None);
+    }
+
+    #[test]
     fn a_tile_waits_from_a_refusal_until_an_answer_ends_it() {
         for (answer, waits) in [
             (Answer::Done, false),
@@ -476,14 +532,6 @@ mod tests {
                 assert_eq!(r.waiting().any(|w| w.0 == pane), still, "asked again: {answer:?}");
             }
         }
-    }
-
-    #[test]
-    fn the_session_keeps_room_for_what_it_paints() {
-        assert_eq!(own_room(1280, 800), 2 << 20);
-        assert_eq!(own_room(0, 0), 2 << 20);
-        assert_eq!(own_room(3840, 2160), 3840 * 2160);
-        assert_eq!(own_room(u32::MAX, u32::MAX), (u32::MAX as u64).pow(2));
     }
 
     #[test]

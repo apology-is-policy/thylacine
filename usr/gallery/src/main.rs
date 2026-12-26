@@ -170,6 +170,7 @@ struct Gone;
 /// code) or the compositor goes (`Err`).
 fn show(window: &mut Window, path: &str, title: &str, raster: &Raster) -> Result<i64, Gone> {
     let surf = window.surface();
+    let mut said = false;
     match surf.surface_ctl(title) {
         Ok(()) => {}
         Err(TapError::Gone) => return Err(Gone),
@@ -182,27 +183,6 @@ fn show(window: &mut Window, path: &str, title: &str, raster: &Raster) -> Result
     // clock (we present once, and again only when the window says so).
     let _ = surf.intent(FrameIntent::Static);
 
-    let fit = match repaint(surf, raster) {
-        Ok(fit) => fit,
-        Err(TapError::Gone) => return Err(Gone),
-        Err(e) => {
-            eprintln!("gallery: present failed: {:?}", e);
-            return Ok(1);
-        }
-    };
-    say!(
-        "gallery: {} {}x{} shown {}x{} at {},{} on {}x{}",
-        path,
-        raster.w,
-        raster.h,
-        fit.fw,
-        fit.fh,
-        fit.ox,
-        fit.oy,
-        surf.w,
-        surf.h
-    );
-
     loop {
         match window.turn() {
             Ok(Turn::Event(ev)) => match ev.kind {
@@ -211,10 +191,18 @@ fn show(window: &mut Window, path: &str, title: &str, raster: &Raster) -> Result
                 _ => {}
             },
             Ok(Turn::Paint) => match repaint(window.surface(), raster) {
+                Ok(fit) if !said => {
+                    said = true;
+                    let (w, h) = (window.surface().w, window.surface().h);
+                    say!(
+                        "gallery: {} {}x{} shown {}x{} at {},{} on {}x{}",
+                        path, raster.w, raster.h, fit.fw, fit.fh, fit.ox, fit.oy, w, h
+                    );
+                }
                 Ok(_) => {}
                 Err(TapError::Gone) => return Err(Gone),
                 Err(e) => {
-                    eprintln!("gallery: re-present failed: {:?}", e);
+                    eprintln!("gallery: present failed: {:?}", e);
                     return Ok(1);
                 }
             },

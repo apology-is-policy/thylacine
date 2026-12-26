@@ -48,7 +48,7 @@ use libthyla_rs::{
     t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
 };
 use tapestry::offers;
-use tapestry::relief::{own_room, Answer, Relief};
+use tapestry::relief::{Answer, Relief};
 use tapestry::{
     DisplayInfo, EventRing, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
     TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
@@ -56,7 +56,7 @@ use tapestry::{
 use halcyond::rebinds::{Rebinds, Step};
 use halcyond::relayout::{self, Copies};
 use libhalcyon::dump::{self, Dump};
-use libhalcyon::fund::Leaves;
+use libhalcyon::fund::{Keep, Leaves};
 use libhalcyon::layout::LayoutNode;
 use libhalcyon::skeleton;
 
@@ -1455,7 +1455,7 @@ fn reconcile(
         let now = libthyla_rs::time::monotonic_ns();
         if relief.waiting().any(|(pane, _)| pane == leaf) {
             let (w, h) = leaf_size(troot, leaf, geom, sheet);
-            relief.needs(leaf, ring.needs(w, h), now);
+            relief.needs(leaf, ring.needs(Leaves::Most, w, h), now);
         } else if let Err(need) =
             open_tile(ring, troot, leaf, tiles, closed, not_ours, geom, home, places, sheet, status)
         {
@@ -1502,7 +1502,7 @@ fn open_tile(
             return Ok(());
         }
         not_ours.remove(&leaf);
-        return Err(ring.needs(w, h));
+        return Err(ring.needs(Leaves::Most, w, h));
     }
     // The claim IS the owner+emptiness authority: a leaf that is not ours
     // (or already taken) fails here and is skipped.
@@ -1521,7 +1521,7 @@ fn open_tile(
     let (first_w, first_h) = if tiles.is_empty() { (UNSIZED, UNSIZED) } else { (w, h) };
     let surf = match Surface::open_storage_claim_on(ring, first_w, first_h, token) {
         Ok(s) => s,
-        Err(TapError::NoRoom) => return Err(ring.needs(w, h)),
+        Err(TapError::NoRoom) => return Err(ring.needs(Leaves::Most, w, h)),
         Err(e) => {
             say!("halcyond: session tile leaf={} refused {:?} -- closing", leaf, e);
             refuse_tile(troot, closed, status, leaf, "display resources unavailable");
@@ -2260,6 +2260,7 @@ pub fn run(home: Option<String>) -> i64 {
                     // The old compositor's pane ids mean nothing on this one.
                     closed.clear();
                     opened.clear();
+                    not_ours.clear();
                     for t in tiles.values_mut() {
                         t.tile.hold.cut();
                         t.dirty = true;
@@ -2833,7 +2834,6 @@ pub fn run(home: Option<String>) -> i64 {
                         display.w = di.w;
                         display.h = di.h;
                         gs.set_display(di.w, di.h);
-                        ring.keep_free(own_room(di.w, di.h));
                     }
                     if di.scale != sheet.scale && !scale::is_valid_pct(di.scale) {
                         if scale_refused != Some(di.scale) {
@@ -2866,6 +2866,7 @@ pub fn run(home: Option<String>) -> i64 {
                             t.dirty = true;
                         }
                     }
+                    ring.keep_free(Keep::on(di.w, di.h, sheet.scale));
                 }
                 hints = hints_from_chords(&read_file(troot, "chords").unwrap_or_default());
                 // A relayout re-arms the status bar's mint retry (the console
@@ -2881,8 +2882,10 @@ pub fn run(home: Option<String>) -> i64 {
             // which has dropped the panes that went, were filled or are hidden.
             let now = libthyla_rs::time::monotonic_ns();
             relief.keep(|leaf, ask| matches!(ask, Ask::Open) || tiles.contains_key(&leaf));
-            relief.holds(pixels_held(&tiles, &chrome, &menus), now);
-            if relief.take_caches() {
+            let held = pixels_held(&tiles, &chrome, &menus);
+            relief.holds(held, now);
+            chrome.holds(held, now);
+            if relief.take_caches() | chrome.take_caches() {
                 drop_caches(&ring, &mut gs, Leaves::Most);
             }
             let mut lost = false;
@@ -2922,6 +2925,7 @@ pub fn run(home: Option<String>) -> i64 {
             if lost {
                 continue; // the next pass takes the death in
             }
+            chrome_dirty |= chrome.look(|| ring.figures(), now);
             if relief.deadline().is_none() {
                 // No look is left, and a terminal without a display is not opened.
                 for leaf in opening(&relief) {
@@ -3183,7 +3187,9 @@ pub fn run(home: Option<String>) -> i64 {
                 // buttons act under THIS session's authority (the layout
                 // file), the picker and the help say what they are not yet.
                 rail.rearm();
-                rail.ensure(&sheet);
+                if rail.ensure(&sheet) {
+                    status.notify("NO MEMORY FOR THE TOP BAR", true);
+                }
                 let _ = rail.pump(&sheet, &mut gs);
                 let title = focused_leaf
                     .and_then(|l| tiles.get(&l))
@@ -3473,11 +3479,14 @@ pub fn run(home: Option<String>) -> i64 {
             (!dying.is_empty()).then_some(TEARDOWN_POLL_MS as i32),
         );
         // Again, for what went since (3a).
-        relief.holds(pixels_held(&tiles, &chrome, &menus), hold_now);
+        let held = pixels_held(&tiles, &chrome, &menus);
+        relief.holds(held, hold_now);
+        chrome.holds(held, hold_now);
         let due = [
             rebinds.deadline(),
             (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
             relief.deadline(),
+            chrome.deadline(),
             // What (3a) and the chrome changed is reconciled in the next pass.
             (relayout && down.is_none()).then_some(hold_now),
         ];
@@ -3755,8 +3764,8 @@ fn session_gone(
 /// needs for itself.
 fn new_ring() -> Result<EventRing, TapError> {
     let r = EventRing::connect_sqpoll()?;
-    let (w, h) = r.display_dims().unwrap_or((0, 0));
-    r.keep_free(own_room(w, h));
+    let d = r.display_info().unwrap_or(DisplayInfo { w: 0, h: 0, scale: scale::SCALE_MIN });
+    r.keep_free(Keep::on(d.w, d.h, d.scale));
     Ok(r)
 }
 

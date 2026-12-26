@@ -23,6 +23,20 @@ needed the operator.
 
 ---
 
+## 2026-12-26 (corona, 01:20Z-01:36Z): a dark window looks again, and three whole boots of the merge
+
+Branch corona/relief, on 91d218036. Opus 5.6.
+
+**Audit round 7B is cured in the code (0/0/1/8, S29-545).** The P2: a program with one window had eight looks at its account and then none, also when the compositor told it that the pane beside it had gone. Closing a pane is how a user gets memory back. The other eight are in the commit.
+
+**What the tests found that the reading had not.** The room kept for the dialog that closes a tile was reckoned from a dialog 192 logical pixels tall, a figure that stood in the old test alone. Held against the real one, with the longest command it shows, it is 256. The new test asks the dialog itself, at the five scales.
+
+**Two tests of mine were weak, and the planted faults said so.** One left a look unfinished, and the mark for "asked in this look" hid a fault that forgets the last try. The other had no bound, so a fault that asks at every look hung it instead of failing it.
+
+**Whole boots of the merge, the Pi, KVM, 4 CPUs, kernel of corona/pool-free, all native programs of 91d218036 (without this entry's cures):** `ls-halcyon-under-pressure` passes with all its legs, the one with 24 MiB left in the machine for the first time, which decides S29-535: the cause was the pool's promise (S29-543). `tile-follow` and `ls-logout` pass, so their reds were old programs (S29-547). `ls-halcyon-footprint` was still running when this was written.
+
+**Not run in a guest:** the cures of this entry and the new legs.
+
 ## 2026-12-26 (corona, 00:58Z-01:10Z): the merge boots, and a missing block is a reason to reclaim
 
 Branch corona/relief, on 7f1cae7b2. Opus 5.6.

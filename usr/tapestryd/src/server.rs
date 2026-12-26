@@ -129,7 +129,7 @@ use tapestryd::va::VaWindow;
 const PRESENT_BURST_WINDOW_MS: u64 = 250;
 const PRESENT_BURST_MIN: u32 = 4;
 
-use tapestryd::chords::{ChordAction, Chords};
+use tapestryd::chords::{closes_unasked, ChordAction, Chords};
 use libhalcyon::display::{self, Follow};
 use libhalcyon::scale;
 use libhalcyon::theme::Metrics;
@@ -2113,6 +2113,8 @@ pub struct Comp {
     /// between the two rails); registration only PLACES the surface there
     /// and, like the bar, keeps the display off Direct.
     rail: Option<StatusState>,
+    /// When the last rail there was went, on the monotonic clock.
+    rail_went: Option<u64>,
     /// H-3c round F1: where each pressed KEY went -- packed (slot+1) |
     /// gen<<16, 0 = none -- so a release or a repeat FOLLOWS ITS PRESS (the
     /// chord layer's rule): to the leaf that saw the press across a grab
@@ -2983,6 +2985,7 @@ impl Comp {
             fx_save_failed_said: false,
             status: None,
             rail: None,
+            rail_went: None,
             key_owner: [0; KEYCODE_SPAN],
             btn_owner: [0; BTNCODE_SPAN],
             menu_reason: "retire",
@@ -10052,6 +10055,7 @@ impl Comp {
         // the strip stays carved (the compositor's own `rail` fill shows).
         if self.rail.map_or(false, |r| r.n == n) {
             self.rail = None;
+            self.rail_went = Some(libthyla_rs::time::monotonic_ns());
             say!("tapestryd: rail {} retired", n);
         }
         // A stale last_focus naming this slot would suppress the gained
@@ -11675,9 +11679,11 @@ impl Comp {
                 // final-tile protection: Super+Q is the structural act, 6.5).
                 // With no rail there is nobody to ask, and the compositor
                 // closes it here: under the legacy profile, which has none,
-                // and with no session declared. A declared session's rail may
-                // be gone for a while (there was no memory for it), and a
-                // pane of it is not closed unasked for that.
+                // and with no session declared. A declared session's rail that
+                // went is waited for (`RAIL_BACK_NS`), and the chord refused
+                // meanwhile. After that it closes: the chord is the only way
+                // to remove a pane that holds an ended program, and what it
+                // frees may be the memory that the rail has none of.
                 // 9.5 as amended 2026-11-13: never a pane that hosts a system
                 // surface (the console renderer's, where the login prompt is),
                 // with or without a session: closed with no rail, the renderer
@@ -11689,7 +11695,7 @@ impl Comp {
                     } else if !self.deliver_chord(3, id) {
                         let asks = !self.session_conns.is_empty()
                             && self.bundle.profile == libhalcyon::instrument::Profile::Instrument;
-                        if asks {
+                        if !closes_unasked(asks, self.rail_went, libthyla_rs::time::monotonic_ns()) {
                             say!("tapestryd: chord close refused: pane {} and no rail to ask on", id);
                         } else {
                             let _ = self.pane_cmd(Actor::Renderer, (0, 0), id, "close");

@@ -4,7 +4,7 @@
 use crate::storage::{check, open, write, Result};
 use alloc::format;
 use alloc::string::String;
-use libhalcyon::fund::{funded_bytes, weave_bytes};
+use libhalcyon::fund::{funded_bytes, table_bytes, weave_bytes, Keep};
 use libthyla_rs::account::{AccountQuery, ACCOUNT_SELF, CLASS_ALLOC};
 use libthyla_rs::fs::File;
 use libthyla_rs::io::Read;
@@ -165,12 +165,12 @@ pub fn reckoned(r: &EventRing) -> Result {
     write(&ctl, "destroy")?;
 
     let open = || Surface::open_on(r, 320, 200).map(drop);
-    r.keep_free(1);
+    r.keep_free(Keep { own: 1, card: 0 });
     check(r.has_room(320, 200) && open().is_ok(), "control: there is room")?;
-    r.keep_free(u64::MAX);
+    r.keep_free(Keep { own: u64::MAX, card: 0 });
     check(!r.has_room(320, 200) && matches!(open(), Err(TapError::NoRoom)), "all the room is kept")?;
     on_the_edge(r)?;
-    r.keep_free(0);
+    r.keep_free(Keep::NONE);
     check(open().is_ok(), "none is kept")?;
     libthyla_rs::println!("FUND reckoned PASS");
     Ok(())
@@ -190,8 +190,8 @@ fn on_the_edge(r: &EventRing) -> Result {
             let room = r.figures().room;
             check(room > 2 * takes, "control: room to keep")?;
             let need = if fits { room - OFF } else { room + OFF };
-            // A window leaves what is kept and a quarter of it.
-            r.keep_free((need - takes) / 5 * 4);
+            // A window leaves a card's pixels, with its own mapped.
+            r.keep_free(Keep { own: 0, card: need - takes - table_bytes(w, h) });
             let says = r.has_room(w, h);
             if r.figures().room.abs_diff(room) < OFF / 2 {
                 check(says == fits, what)?;

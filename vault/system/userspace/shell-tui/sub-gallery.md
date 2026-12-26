@@ -15,7 +15,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON.md", "docs/BROWSER-IPC-DESIGN.md section 10"]
 created: 2026-09-09
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -70,7 +70,7 @@ than panics.
 `view::confined::decode(bytes, GALLERY_MAX_PIXELS)`, which takes the bytes, so the
 compressed input is gone before the event loop -> `Window::fullscreen`
 (bounded connect retry, a labelled block that yields the Window -- no post-loop
-`unwrap`) -> a `Gallery · <path>` pane title -> `FrameIntent::Static` -> `paint` into `pixels()` -> `present(None)`.
+`unwrap`) -> a `Gallery · <path>` pane title -> `FrameIntent::Static` -> at each `Turn::Paint`, the first of which brings the pane's size, `paint` into `pixels()` -> `present(None)`.
 `GALLERY_MAX_PIXELS` = 12 Mpx is told to the decoder, which checks it from the headers
 BEFORE the decode, and again to `Answer::parse` and the claim, which hold the answer to
 it. The decoder's page budget follows from it (`view::decoder_pages`, 432 MiB: the
@@ -116,8 +116,8 @@ EventRing + one Loom ring), whose ring lifecycle libtapestry owns.
 - `no compositor` (connect retries exhausted) -> exit 1.
 - `not a PNG or JPEG picture`, a decode error, or one of the decoder's own failures
   ([[sub-view]], Error paths) -> exit 1 (no fallback).
-- `present failed` / `re-present failed` / `its window ended` -> exit 1.
-- No memory for the pixels when the window is shown again -> it stays, dark, asks again as memory comes back, and says so once.
+- `present failed` / `its window ended` -> exit 1.
+- No memory for the pixels, at the start or when the window is shown again -> it stays, dark, asks again as memory comes back, and says so once.
 - The compositor gone (`TapError::Gone` from an event, a present, the title
   ctl or a configure; COMPOSITOR-SUPERVISION 6) -> the pass ends, dropping the
   surface and its mapping before the kernel's reaper, and the viewer
