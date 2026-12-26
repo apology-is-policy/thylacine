@@ -1,0 +1,43 @@
+# THROWAWAY: not to land.
+name: aux-app
+on:
+  push:
+    branches: ['try/aux-app**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+jobs:
+  mac:
+    name: ${{ matrix.g.name }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: app, ref: '', part: app}
+          - {name: faults-0, ref: '', part: faults, n: 0}
+          - {name: faults-1, ref: '', part: faults, n: 1}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.g.ref }}
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc --version; sw_vers -productVersion; xcrun --show-sdk-version; uname -m
+          python3 -B tools/patch-crates.py
+      - name: app
+        if: matrix.g.part == 'app'
+        run: cd macrunner/app && cargo test --locked --no-fail-fast 2>&1
+      - name: keys
+        if: matrix.g.part == 'keys'
+        run: cd usr && cargo test --offline --locked --no-fail-fast --lib --no-default-features --target aarch64-apple-darwin -p corvus -p founding 2>&1
+      - name: programs
+        if: matrix.g.part == 'programs'
+        run: cd usr && cargo build --offline --locked --release -p corvus -p founding -p login 2>&1
+      - name: faults
+        if: matrix.g.part == 'faults'
+        run: CARGO_INCREMENTAL=1 python3 -B .fault/appmut.py "$PWD" ${{ matrix.g.n }} 2
