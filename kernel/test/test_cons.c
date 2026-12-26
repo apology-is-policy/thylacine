@@ -4593,7 +4593,9 @@ void test_cons_episode_forgets_what_the_feed_kept(void) {
     TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
     const char *err = NULL;
     for (u32 sak = 0; sak < 2 && !err; sak++) {
-        cons_test_reset();
+        cons_test_reset();                              // which disarms it too
+        if (proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_ARM) != 0)
+                                                        { err = "premise: armed for each round"; break; }
         cons_test_set_termios(0u);
         while (cons_rx_input((u8)'.', false)) { }
         cons_test_set_termios(CONS_ICANON);

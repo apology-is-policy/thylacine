@@ -94,6 +94,7 @@ void test_pressure_thresholds_are_where_the_level_changes(void) {
                    "the largest limit there is does not wrap");
     TEST_EXPECT_EQ(pressure_level(~0ull >> PAGE_SHIFT, ~0ull >> PAGE_SHIFT, ACCOUNT_NORMAL),
                    (u32)ACCOUNT_CRITICAL, "nor when it is full");
+    pressure_deliver();     // what a judgement told is owed to the teller, also of a record of ours
 }
 
 void test_pressure_a_level_is_left_later_than_it_is_entered(void) {
