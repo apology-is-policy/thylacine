@@ -20,17 +20,18 @@ proc type {text} {
     global repo qmp
     if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp $text} e]} { lc_fail $e }
 }
-# Keep a line of Lictor's; true if it was one.
+# Keep a line of Lictor's.
 proc heard {line} {
     global rest up deaf
-    if {[string match "*serve loop is at rest*" $line]} { set rest 1; return 1 }
-    if {[regexp {input\[([0-9]+)\] up } $line -> n]} { lappend up $n; return 1 }
-    if {[regexp {input\[([0-9]+)\] lost its interrupt} $line -> n]} { lappend deaf $n; return 1 }
-    return 0
+    if {[string match "*serve loop is at rest*" $line]} { set rest 1 }
+    if {[regexp {input\[([0-9]+)\] up } $line -> n]} { lappend up $n }
+    if {[regexp {input\[([0-9]+)\] lost its interrupt} $line -> n]} { lappend deaf $n }
 }
-# Boot and log in on the serial console, keeping what Lictor says on the way.
+# Boot and log in on the serial console, keeping what Lictor says on the way. Each stage looks
+# for its own line only: joey tries /ut during the boot, and that shell prints its banner too.
 proc boot_heard {} {
     global lc_boot_timeout
+    set said {lictor: the serve loop is at rest[\r\n]|tapestryd: input\[[0-9]+\] up [^\r\n]*[\r\n]|lictor: input\[[0-9]+\] lost its interrupt[^\r\n]*[\r\n]}
     lc_boot
     foreach {want send what} [list "Thylacine login: " "michael\r" "the login prompt" \
                                    "password: " "correct-horse-battery-staple-v1\r" "the password prompt" \
@@ -38,10 +39,10 @@ proc boot_heard {} {
         set there 0
         while {!$there} {
             lc_within $lc_boot_timeout {
-                -re {lictor: the serve loop is at rest[\r\n]|tapestryd: input\[[0-9]+\] up [^\r\n]*[\r\n]|lictor: input\[[0-9]+\] lost its interrupt[^\r\n]*[\r\n]|Thylacine login: |password: |Thylacine textual shell|EXTINCTION:} {
+                -re "$said|$want|EXTINCTION:" {
                     set m [string trim $expect_out(0,string) "\r\n"]
                     if {$m eq "EXTINCTION:"} { lc_extinction_fail "kernel extinction before $what" }
-                    if {$m eq $want} { set there 1 } elseif {![heard $m]} { lc_fail "'$m' came before $what" }
+                    if {$m eq $want} { set there 1 } else { heard $m }
                 }
                 timeout { lc_fail "$what never came" }
                 eof { lc_fail "unexpected EOF before $what" }

@@ -315,7 +315,10 @@ the handler after it, so a child that takes a row also takes what it was written
 `proc_exec_drop_image_state`). A note posted before the write was judged by the old row.
 Under `q->lock` the re-read walks the queue and sets both latches to what the rows now
 say; with the lock dropped it runs the terminate wake, the caught wake and
-`proc_note_direct_rouse`. That closes [[seam-queue-note-fatal-after-post-wakes-nobody]]:
+`proc_note_direct_rouse`. A default that stops arms no latch, so where one is queued it asks
+`proc_job_stop_queued` last ([[sub-kernel-jobctl]]) and answers true if the Proc stopped: a
+delivery that resets its own row (`SA_RESETHAND`) then goes back to the tail's stop check, and
+the thread parks before the handler's first instruction. That closes [[seam-queue-note-fatal-after-post-wakes-nobody]]:
 a note a wait rode out now ends the wait when its row turns fatal. Exec commits
 `p->phenotype` before the drop, and the drop's test hook does not, so a test stores it.
 
@@ -908,7 +911,13 @@ finding nothing ready, so a ready fd answers first. A note only the tail can act
 nothing a poll reads, so begin marks an unwind and answers `EINTR`, with `NOHAND` even for a
 timed call, since no time has gone. Begin leaves that out for a Proc no table governs, whose
 tail would leave a default-ignored note queued and re-issue for ever
-([[fnd-note-wait-r2-f3]]). End is Linux's `restore_saved_sigmask_unless`: an answer that is no
+([[fnd-note-wait-r2-f3]]). A call that goes on to its wait takes a default stop itself
+(`notes_stop_take_locked`, every one that is queued) and applies it with
+`proc_job_stop_self`; the wait then parks for it like any other sleep. Without that it would
+sleep over the stop, which arms nothing: in a Proc with no table, and behind a caught note,
+which a peer may have claimed ([[spec-pty-stop-post]]). A stop beside a fatal note that the
+mask lets in is left, and begin decides nothing by that: a ready fd still answers, and puts
+back a mask that may hold both. End is Linux's `restore_saved_sigmask_unless`: an answer that is no
 note's doing puts the mask back and clears both marks at once, so no handler runs for a note
 only the call's mask let in. `EINTR` keeps it, and so does the 0 the poll core gives a death
 wake: restored, the fatal note would wait behind the caller's mask and an untimed poll would
@@ -929,14 +938,15 @@ the mask a running handler OBSERVES and PASSES ON: an `rt_sigprocmask` read insi
 it, an `execve` from inside it (the image inherits `mask|sa_mask|sig`), a `fork`
 from inside it (the child inherits the handler-time mask and its own `sigreturn`
 restores the saved one). Delivery itself is unchanged — the `in_handler` guard
-still holds every note for the handler's duration, so the widened mask cannot
-admit a nested delivery here; it only stops a handler's own `rt_sigprocmask` from
+still holds every caught note for the handler's duration, so the widened mask cannot
+admit a nested delivery here (a default stop it lets in is taken); it only stops a handler's own `rt_sigprocmask` from
 outliving the handler.
 
 ### A masked STOP-class note becomes pending, and is consumed by its own scan
 
 `tty:ttin` (2026-12-25, a read of the terminal from the background) is the second STOP row, and what is said of
-`tty:susp` here holds for it; `notes_stop_signal` gives the signal a stop by either is reported as.
+`tty:susp` here holds for it; `notes_stop_signal` gives the signal a stop by either is reported as, and
+`notes_stop_name(i)` the i-th STOP row's name, for whoever has to ask for every one.
 
 Most `tty:susp` suspends never reach the note queue: the job-control fan
 ([[sub-kernel-jobctl]]) takes the stop at POST time. The queue path exists for one
@@ -954,6 +964,54 @@ misses, and on a hit applies the stop through `proc_job_stop_self` — the same
 primitive `SYS_NOTED(NDFLT)` uses, so the #240 freshness (`susp_stop_armed`) and
 orphan-rule guards both apply without restating.
 
+**A stop goes before a handler.** `notes_deliver_tail` takes a deliverable default stop
+ahead of everything but a kill and a fatal note, wherever it stands in the queue and
+in a handler too (`notes_stop_take_locked`), and every one that the mask lets in at once. Until 2026-12-26 it was taken only in the
+arm for a note with no handler, so a caught note ahead of it ran its handler first. A
+`sigsuspend` whose mask let both in then put the old mask back at the handler's end,
+and the stop was held again until the program's next wait. Linux's `get_signal` stops
+before the program runs an instruction of the handler it has picked. A fatal note comes
+first, since a stopped Proc would die of it only when its job goes on, and the stop is left
+in the queue (`notewait.tail_stops_before_a_handler`,
+`notewait.a_fatal_note_goes_before_a_stop`, `notewait.poll_leaves_a_stop_for_a_death`).
+
+**A stop that was left decides no death, and is not slept over** ([[spec-pty-stop-left]]).
+The thread that leaves it dies of the fatal note, or looks again when its mask changes. One
+change of a mask has no look after it, the entry of a handler, which may wait at once. So
+the tail reads the row of the note it would deliver before it looks for a stop
+(`notes_row_handler_locked`, the one reader for both), and `notes_stop_take_locked` takes
+the mask the thread goes on with: where that one holds the fatal note and lets the stop in,
+the stop goes first (`notewait.the_handlers_mask_decides`). Two events of a wait for notes
+can leave the stop to nobody, and each asks for the other threads afterwards
+(`proc_job_stop_queued`, [[sub-kernel-jobctl]]): the take of a fatal note while a stop is
+queued, and a put-back of a stop, which a peer that opened its mask meanwhile did not find
+(`notewait.who_bares_a_stop_looks_for_it`). `devnotes_read` takes notes as well, and asks
+where its Proc keeps the defaults: an fd inherited by a Proc that never opened one of its
+own (`notewait.a_reader_and_a_late_take_look`).
+
+**The handler's mask goes in under the lock of the look** (`notes_handler_mask_enter`, in
+both deliveries before `q->lock` is given up). A peer that lets a stop out judges the masks
+in force. Between a look that chose a handler and a mask stored later it would find the
+wait's mask, which may let the fatal note in beside the stop, leave the stop to this thread,
+and the handler would sleep over it (`notewait.a_peers_look_in_a_delivery`).
+
+**`NDFLT` of a suspend asks what the tail behind it would do** (`notes_dies_at_the_tail`),
+once the mask is back: what the tail would die of goes before the stop there too. The
+question passes by what that tail would discard, by the tail's own predicate
+(`notes_tail_discards`), and drops it, so a handler behind an ignored note is found and its
+mask decides. While a stop is in force the answer is no: that tail parks before it looks at
+a note (`notes.ndflt_dies_of_what_the_mask_lets_in`,
+`notewait.the_death_that_a_tail_would_find`).
+
+**The tail looks twice where a wait's mask was in.** `notes_deliver_at_el0_return` passes over
+the queue under the wait's mask, settles the call, puts the thread's own mask back, and passes
+over the queue again (`notes_tail_passes`, each look with a budget of its own: spent on what
+the first one dropped, a shared one would leave a caught note's handler to a later return,
+`notewait.each_look_has_its_own_budget`). The own mask may let in what
+the wait's held, and a default stop among it would be slept over at the thread's next wait. A
+call that `notes_call_settle` re-issues gets no second look: it goes back under the wait's
+mask (`notewait.the_own_mask_is_looked_with_too`).
+
 **A stop the leg applies is parked in the leg.** Since 2026-10-05 the tail's
 stop check runs before the notes leg (DEBUG-FS-DESIGN 4.2), so a stop the leg
 applies has no later check to park it. The thread must not run another EL0
@@ -962,7 +1020,7 @@ instruction under its own stop, so `notes_deliver_tail` reports the applied stop
 `notes_deliver_at_el0_return` runs the tail's die check and stop check again,
 parks, and then looks at the queue afresh. Linux does the same: `get_signal`
 parks in `do_signal_stop` and loops back for the next signal. The re-pass and
-the discard loop share one budget of `NOTE_QUEUE_DEPTH`, so the masked tail is
+the discard loop of one look share a budget of `NOTE_QUEUE_DEPTH`, so the masked tail is
 bounded however the queue is flooded. `tail_order.tla` checks the order, the
 re-pass and the budget ([[spec-tail-order]]). The kernel witness is
 `rendez.tail_parks_for_the_stop_it_applies`. It runs the real leg, masked, on a
@@ -970,8 +1028,10 @@ thread with a queued `tty:susp` and asserts that the thread parks on its own
 `debug_rendez` and returns only once the stop is lifted. Its control, one
 variable away, queues a `child_exit`, which stops nothing and returns at once. The peek only yields a note once
 its family bit is *unmasked*, so the deferred stop lands exactly when the guest
-unblocks the signal; a `tty:cont` that arrived meanwhile has already disarmed the
-freshness flag, so the superseded `^Z` evaporates rather than resurrecting.
+unblocks the signal; a `tty:cont` that arrived meanwhile has already cleared its
+freshness bit, so the superseded `^Z` evaporates rather than resurrecting. Each stop
+note has a bit of its own (`notes_stop_bit`): a `tty:ttin` posted since then makes no
+old `^Z` fresh ([[spec-pty-stop-pair]]).
 
 **The consume is its own function because a decision and its consumption written
 as two scans are two predicates (P1).** `notes_stop_dequeue_locked` is

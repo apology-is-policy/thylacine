@@ -6275,7 +6275,7 @@ static void proc_exec_drop_image_state(struct Proc *p, struct Thread *self,
     // The queue survives and the dispositions just changed, so what is pending is
     // judged by the new image's (ARCH 8.8.3). A note the old image caught is the
     // default's now, and arms what a post now would.
-    notes_disposition_reread(p);
+    (void)notes_disposition_reread(p);
 }
 
 #ifdef KERNEL_TESTS
@@ -7174,6 +7174,7 @@ static bool proc_job_stop_one_locked(struct Proc *m, const char *name) {
     if (!m || m->magic != PROC_MAGIC) return false;
     if (m == g_kproc) return false;   // the boot Proc is never a job-stop target
     if (__atomic_load_n(&m->group_exit_msg, __ATOMIC_ACQUIRE) != NULL) return false;
+    if (notes_death_committed(m)) return false;     // its thread is on the way to the tail
     if (__atomic_load_n(&m->job_stop_req, __ATOMIC_ACQUIRE) != 0) return false;
     __atomic_store_n(&m->job_stop_req, 1u, __ATOMIC_RELEASE);
     m->stop_report = notes_stop_signal(name);
@@ -7265,7 +7266,14 @@ static void proc_job_resume_one_locked(struct Proc *m) {
 // at least one thread leaves NOTE_BIT_TTY unmasked (the POSIX
 // any-thread-unblocked delivery shape; all-masked defers to a note-only post,
 // whose stop is then applied at delivery -- see the NOTE_DFL_STOP arm in
-// notes_deliver_at_el0_return).
+// notes_deliver_at_el0_return -- at the start of a wait whose mask lets it in, by the
+// poster's second answer, in job_stop_cb, or by proc_job_stop_queued).
+//
+// A thread that has exited, or that an exec has doomed, looks at no note again, so
+// its mask lets nothing in. With `alone` a thread that lets a fatal note in beside
+// the stop does not count either: the stop is left to it (proc_job_stop_queued).
+// The poster weighs no fatal note: an interrupt waits for a stop to end
+// (DEBUG-FS-DESIGN 5g).
 //
 // The disposition test is DELEGATED rather than spelled here, and that is the
 // whole point of the round-2 F1 fix: this function used to load handler_va
@@ -7284,14 +7292,16 @@ static void proc_job_resume_one_locked(struct Proc *m) {
 // latch is armed here). The thread walk holds m->threads_lock; note_mask is
 // owner-written once the thread is linked (thread.h), so the cross-thread load
 // is the same benign-race read, made explicit atomic.
-static bool proc_tty_would_stop_locked(struct Proc *m, const char *name) {
+static bool proc_tty_would_stop_locked(struct Proc *m, const char *name, bool alone) {
     if (!notes_proc_default_applies(m, name)) return false;
     if (proc_is_self_managing_notes(m)) return false;
     bool any = false;
     irq_state_t ts = proc_threads_lock(m);
     for (struct Thread *th = m->threads; th; th = th->next_in_proc) {
+        if (th->state == THREAD_EXITING || proc_exec_dooms(m, th)) continue;
         if ((__atomic_load_n(&th->note_mask, __ATOMIC_RELAXED) &
-             (1ull << NOTE_BIT_TTY)) == 0) {
+             (1ull << NOTE_BIT_TTY)) == 0 &&
+            !(alone && notes_lets_a_fatal_in(m, th))) {
             any = true;
             break;
         }
@@ -7445,19 +7455,60 @@ static bool job_stop_waits_for_spawner_locked(const struct Proc *q) {
            __atomic_load_n(&par->job_stop_req, __ATOMIC_ACQUIRE) == 0;
 }
 
+// Between the fan's first answer for a member and its post, and between the post and the
+// second answer: where a thread of that member may let the class in, look at the queue, or
+// take the note. A test runs a function there, on the thread that set it (NULL clears it),
+// with g_proc_table_lock held.
+#ifdef KERNEL_TESTS
+static void (*g_job_stop_test_window)(struct Proc *q, bool posted);
+static struct Thread *g_job_stop_test_owner;
+
+void proc_test_set_job_stop_window(void (*fn)(struct Proc *q, bool posted)) {
+    __atomic_store_n(&g_job_stop_test_owner, fn ? current_thread() : NULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_job_stop_test_window, fn, __ATOMIC_RELEASE);
+}
+
+static inline void job_stop_test_window(struct Proc *q, bool posted) {
+    void (*fn)(struct Proc *, bool) =
+        __atomic_load_n(&g_job_stop_test_window, __ATOMIC_ACQUIRE);
+    if (fn && __atomic_load_n(&g_job_stop_test_owner, __ATOMIC_RELAXED) == current_thread())
+        fn(q, posted);
+}
+#else
+static inline void job_stop_test_window(const struct Proc *q, bool posted) {
+    (void)q; (void)posted;
+}
+#endif
+
 static int job_stop_cb(struct Proc *q, void *arg) {
     struct job_stop_ctx *c = arg;
     if (q->state != PROC_STATE_ALIVE || q->pgid != c->pgid) return 0;
     if (job_stop_waits_for_spawner_locked(q)) return 0;
-    if (!proc_tty_would_stop_locked(q, c->name)) {
+    bool stops = proc_tty_would_stop_locked(q, c->name, false);
+    if (!stops) {
         // CAUGHT (handler / self-managing / all-masked): the note delivers
         // on the target's own terms; NO stop (round-2 R2-F3 -- tmux/bash
         // catch SIGTSTP to save terminal state; an uncatchable susp would
         // fail PTY-4's own gate).
-        if (notes_post(q, c->name, 0u, NULL, true) == 0)
-            c->affected++;
-        proc_caught_note_wake(q);   // ARCH 8.8.3: the handler runs now, not a wait late
-    } else if (!c->orphaned) {
+        job_stop_test_window(q, false);
+        bool posted = notes_post(q, c->name, 0u, NULL, true) == 0;
+        job_stop_test_window(q, true);
+        // Asked again (specs/pty_stop_post.tla). A wait with a mask of its own may have
+        // let the class in since the first answer, looked at the queue before the post,
+        // and gone to sleep, and a queued default stop wakes nobody. That look and the
+        // post are ordered by the queue's lock, so the mask it was made with is seen
+        // here. What was queued is taken back, and the stop is applied here if there
+        // was something. Else a thread has taken it, at its tail or at the start of a
+        // wait, and applies it; or a wait or a notes fd that asked for the note has it,
+        // or the post dropped it for a row that ignores, and there is no stop.
+        stops = proc_tty_would_stop_locked(q, c->name, false) &&
+                (notes_discard_name(q, c->name) != 0 || !posted);
+        if (!stops) {
+            if (posted) c->affected++;
+            proc_caught_note_wake(q);   // ARCH 8.8.3: the handler runs now, not a wait late
+        }
+    }
+    if (stops && !c->orphaned) {
         // UNCAUGHT + resumable: the default STOP consumes the signal.
         if (proc_job_stop_one_locked(q, c->name)) c->any_stopped = true;
         c->affected++;
@@ -7503,7 +7554,7 @@ int proc_job_read_behind(struct Thread *t, struct Spoor *sp) {
         proc_table_lock_release(s);
         return -T_E_IO;
     }
-    bool stops   = proc_tty_would_stop_locked(p, name);
+    bool stops   = proc_tty_would_stop_locked(p, name, false);
     bool handled = !stops && !notes_proc_default_applies(p, name);
     (void)job_stop_fan_locked(p->pgid, name);
     proc_table_lock_release(s);
@@ -7536,10 +7587,11 @@ int proc_job_read_behind(struct Thread *t, struct Spoor *sp) {
 // place. Re-asking it here would read `handler_va != 0`, conclude "caught",
 // and refuse the very stop the handler just asked for -- which is the ignore
 // behaviour #15 exists to remove.
-bool proc_job_stop_self(struct Proc *m, const char *name) {
-    if (!m || m->magic != PROC_MAGIC) return false;
-    bool stopped = false;
-    irq_state_t s = proc_table_lock_acquire();
+//
+// `stops`: the notes that were taken. One is applied, the first in the table's order that
+// no cont has overtaken: asked for one name alone, the answer may be about an old one,
+// and the fresh one is gone from the queue (specs/pty_stop_pair.tla).
+static bool proc_job_stop_self_locked(struct Proc *m, u32 stops) {
     // #240: the SECOND premise. The orphan re-check below covers the shell-
     // DEATH variant of "nobody can resume this"; nothing covered carrier
     // loss, where the shell is alive and the terminal is gone. Both are the
@@ -7547,13 +7599,40 @@ bool proc_job_stop_self(struct Proc *m, const char *name) {
     // an EL0 handler later, and the world may have moved. Read under
     // g_proc_table_lock, the same lock proc_job_resume_one_locked's clear
     // runs under, so a cont cannot land between this load and the stop.
-    if (__atomic_load_n(&m->susp_stop_armed, __ATOMIC_ACQUIRE) != 0 &&
-        !pgrp_orphaned_locked(m->pgid, NULL))
-        stopped = proc_job_stop_one_locked(m, name);
+    u32 fresh = __atomic_load_n(&m->susp_stop_armed, __ATOMIC_ACQUIRE) & stops;
+    return fresh != 0 && !pgrp_orphaned_locked(m->pgid, NULL) &&
+           proc_job_stop_one_locked(m, notes_stop_name((u32)__builtin_ctz(fresh)));
+}
+
+bool proc_job_stop_self(struct Proc *m, u32 stops) {
+    if (!m || m->magic != PROC_MAGIC) return false;
+    irq_state_t s = proc_table_lock_acquire();
+    bool stopped = proc_job_stop_self_locked(m, stops);
     // The peers, not the caller: this thread parks at its own EL0-return tail
-    // a few instructions from here, but a peer RUNNING at EL0 on another CPU
+    // a few instructions from here, or in the wait it is about to begin
+    // (notes_wait_mask_begin), but a peer RUNNING at EL0 on another CPU
     // only reaches its tail when something traps it. Sleeping peers were woken
     // inside the one_locked helper.
+    if (stopped) smp_resched_others();
+    proc_table_lock_release(s);
+    return stopped;
+}
+
+// job_stop_cb's second answer, for a stop that somebody else let out. A thread that lets a
+// fatal note in as well keeps its stop, as at its own look (notes_stop_take_locked): asked
+// thread by thread, since another one may sleep with the stop alone let in. Full contract in
+// proc.h.
+bool proc_job_stop_queued(struct Proc *m) {
+    if (!m || m->magic != PROC_MAGIC) return false;
+    irq_state_t s = proc_table_lock_acquire();
+    // One stop, whichever and however many of its notes were there.
+    u32 stops = 0;
+    const char *name;
+    for (u32 i = 0; (name = notes_stop_name(i)) != NULL; i++) {
+        if (proc_tty_would_stop_locked(m, name, true) && notes_discard_name(m, name) != 0)
+            stops |= notes_stop_bit(name);
+    }
+    bool stopped = proc_job_stop_self_locked(m, stops);
     if (stopped) smp_resched_others();
     proc_table_lock_release(s);
     return stopped;

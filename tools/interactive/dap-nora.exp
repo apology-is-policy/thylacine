@@ -25,9 +25,9 @@
 # nora -- goes through Ambush's disconnect, so Ambush ends its own debuggee and
 # the kernel never has to (no `proc: orphan ... name="ambush-child"` line).
 #
-# HVF-only: the LS-CI tcg default wedges at a kernel boot probe (task #70,
-# pre-existing, NOT nora); the dev-loop accel is hvf, where ls-7 + the debugger
-# run. Drive it with THYLACINE_ACCEL=hvf; the wrapper's retry absorbs jitter.
+# HVF only, and it says so itself: QEMU's TCG never delivers an EL0 watchpoint (#70), so a
+# debugger is tried on the machine's own CPU.
+set ::env(THYLACINE_ACCEL) hvf
 
 source [file join [file dirname [info script]] lib.exp]
 

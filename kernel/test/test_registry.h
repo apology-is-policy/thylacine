@@ -1024,6 +1024,12 @@ void test_notes_self_kill_through_full_ring(void);     // aux#253
 void test_notes_ndflt_stop_discarded_after_cont(void); // #240
 void test_notes_susp_gate_reads_phenotype_sigtab(void); // #251
 void test_notes_masked_susp_stops_at_delivery(void);   // #252
+void test_notes_susp_crosses_a_masked_wait(void);      // the fan's second answer
+void test_notes_a_queued_stop_has_its_own_name(void);
+void test_notes_a_cont_takes_back_its_own_stop(void);
+void test_notes_two_stops_at_once_are_one(void);
+void test_notes_a_disposition_lets_a_stop_out(void);
+void test_notes_ndflt_dies_of_what_the_mask_lets_in(void);
 void test_notes_stop_dequeue_picks_its_own_note(void);  // the class-blind pop
 void test_notes_class_scans_read_phenotype_sigtab(void); // c8ab2744 F1
 void test_notes_discard_name_purges_pending(void);      // the install-time SIG_IGN discard
@@ -1053,8 +1059,22 @@ void test_notewait_poll_deadline_restores(void); // the mask is back at 0
 void test_notewait_poll_death_wake_keeps_the_mask(void);
 void test_notewait_mask_end_reads_the_answer(void);
 void test_notewait_poll_no_table_has_no_tail_note(void);
+void test_notewait_poll_takes_a_stop_it_would_sleep_over(void);
+void test_notewait_tail_stops_before_a_handler(void);
+void test_notewait_a_fatal_note_goes_before_a_stop(void);
 void test_notewait_poll_note_ends_the_wait(void); // the call's mask until the tail
 void test_notewait_poll_tail_note_goes_to_the_tail(void); // no time lost
+void test_notewait_poll_a_stop_that_crossed_the_mask(void);  // the sleeper is stopped
+void test_notewait_a_stop_let_out_reaches_a_sleeper(void);
+void test_notewait_a_stop_let_out_by_its_own_handler(void);
+void test_notewait_the_own_mask_is_looked_with_too(void);
+void test_notewait_each_look_has_its_own_budget(void);
+void test_notewait_poll_leaves_a_stop_for_a_death(void);
+void test_notewait_who_bares_a_stop_looks_for_it(void);
+void test_notewait_a_reader_and_a_late_take_look(void);
+void test_notewait_the_handlers_mask_decides(void);
+void test_notewait_a_peers_look_in_a_delivery(void);
+void test_notewait_the_death_that_a_tail_would_find(void);
 void test_notewait_poll_in_a_handler(void); // the masks stay
 void test_notewait_pending_reads_what_is_held(void); // sigpending's word
 void test_notewait_pending_sigset_names_the_row(void); // the word as a sigset
@@ -2929,6 +2949,7 @@ void test_tty_read_waits_for_readiness(void);
 void test_tty_read_from_behind_stops_the_job(void);
 void test_tty_read_stopped_wait_takes_nothing(void);
 void test_tty_read_resume_reaches_a_sleeper(void);
+void test_tty_read_from_behind_asks_again(void);
 void test_tty_read_fg_beats_the_stop(void);
 void test_tty_read_stop_beats_the_request(void);
 void test_tty_read_resume_marks_first(void);
