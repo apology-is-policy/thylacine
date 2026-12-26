@@ -8,8 +8,8 @@
 #
 # T-1a was the pure cell-buffer foundation (style/rect/buffer). T-1b adds the
 # pure event/input/encode layers (still host-testable) + the cons backend
-# (kaua::term), the only libthyla-rs + audit-bearing layer, behind the
-# `backend` feature.
+# (kaua::term), audit-bearing, behind the `backend` feature. It and `source`
+# are what needs libthyla-rs.
 #
 # Build (device): `cargo build -p kaua` (default features -> term compiled).
 # Host tests (pure layers): `cargo test -p kaua --no-default-features
@@ -28,9 +28,10 @@ path = "src/lib.rs"
 
 [features]
 # `source` compiles kaua::source (the fd-0 input: PollSource), which needs
-# libthyla-rs. `backend` adds kaua::term (the fd-1 alt-screen Terminal) and the
-# size probe. On by default for the device build; host tests drop both. A
-# program that must never own the alt screen (lantern) takes `source` alone.
+# libthyla-rs, and what follows the terminal's size. `backend` adds kaua::term
+# (the fd-1 alt-screen Terminal) and the size probe of a launch. On by default
+# for the device build; host tests drop both. A program that must never own the
+# alt screen (lantern) takes `source` alone.
 default = ["backend"]
 source = ["dep:libthyla-rs"]
 backend = ["source"]

@@ -78,12 +78,17 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
     put(os.path.join(build, "kernel/thylacine.bin"), [(0, os.urandom(100000))])
     # An image for people has every program that they are told of.
     with open(people_image.LIST) as f:
-        told = [name for name, ok in people_image.read_list(f.read()).items() if ok and name[0] != "/" and name != "bin/system.key"]
-    whole = ("bin/system.key", key), *((name, b"rest" * (5000 if name == "bin/cat" else 5)) for name in told)
+        told = [name for name, ok in people_image.read_list(f.read()).items() if ok and name[0] != "/" and name not in ("bin/system.key", "bin/system-disk.key", "bin/system-disk.version")]
+    system_key, version = os.urandom(3656), b"a build, a commit and " + os.urandom(8).hex().encode() + b"\n"
+    whole = ("bin/system.key", key), ("bin/system-disk.key", system_key), ("bin/system-disk.version", version), *((name, b"rest" * (5000 if name == "bin/cat" else 5)) for name in told)
     put(os.path.join(build, "ramfs.cpio"), [(0, archive(*whole))])
     put(os.path.join(build, "fixtures/pool.img.baked-snapshot"), pool, 64 * MIB)
     put(os.path.join(build, "fixtures/pool.img"), [(0, b"what a guest wrote")], 64 * MIB)
     put(os.path.join(build, "fixtures/system.key.baked-snapshot"), [(0, key)])
+    system_img, system_keys, system_version = (os.path.join(build, "fixtures", n) for n in ("system.img", "system-disk.key", "system-disk.version"))
+    put(system_img, [(0, b"the system's"), (30 * MIB - 5, os.urandom(70000))], 48 * MIB)
+    put(system_keys, [(0, system_key)])
+    put(system_version, [(0, version)])
     mk = os.path.join(HERE, "../../../tools/mkdisk.py")
     disk = os.path.join(build, "disk.img")
     subprocess.run([sys.executable, "-B", mk, disk, str(MIB)], check=True, stdout=subprocess.DEVNULL)
@@ -156,6 +161,7 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
         same = lambda name, path: got[name] == open(os.path.join(build, path), "rb").read()
         say(same("kernel/thylacine.bin", "kernel/thylacine.bin") and same("ramfs.cpio", "ramfs.cpio"), "its kernel and ramfs are the build's")
         say(same("fixtures/pool.img", "fixtures/pool.img.baked-snapshot"), "its pool is the baked one, holes and all")
+        say(same("fixtures/system.img", "fixtures/system.img"), "the system's disk is the build's, holes and all")
         say(bytes(got["disk.img"]) == fresh, "its disk is a new one")
         say(sorted(os.listdir(out)) == ["data", "for", "from", "manifest"], "and nothing else is there")
         say(os.path.getsize(os.path.join(out, "data")) < 8 * MIB, "what is empty is not packed")
@@ -190,6 +196,19 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
         refused("the accounts' public password", "public passwords", "--check", out)
     put(os.path.join(build, "fixtures/system.key.baked-snapshot"), [(0, os.urandom(3656))])
     refused("a pool of another bake", "two bakes", "--developer", build, os.path.join(tmp, "out2"))
+    put(os.path.join(build, "fixtures/system.key.baked-snapshot"), [(0, key)])
+    rc, said = pack("--developer", build, os.path.join(tmp, "again"))
+    say(rc == 0, f"with the pool's own key it is packed again{'' if rc == 0 else ': ' + said}")
+    for n, (path, good, bad_one, words) in enumerate([(system_keys, system_key, os.urandom(3656), "not the key of the system's disk"), (system_version, version, version.replace(b"build", b"bake"), "not the version of the system's disk"),
+                                                      (system_version, version, b"", "not the version of the system's disk")]):
+        put(path, [(0, bad_one)])
+        refused(f"a system's disk of another bake, by its {os.path.basename(path)}", words, "--developer", build, os.path.join(tmp, f"out4{n}"))
+        os.remove(path)
+        refused(f"and one without its {os.path.basename(path)}", f"no fixtures/{os.path.basename(path)}", "--developer", build, os.path.join(tmp, f"out5{n}"))
+        put(path, [(0, good)])
+    os.rename(system_img, system_img + ".away")
+    refused("a build without the system's disk", "no fixtures/system.img", "--developer", build, os.path.join(tmp, "out6"))
+    os.rename(system_img + ".away", system_img)
     os.remove(os.path.join(build, "ramfs.cpio"))
     refused("a build with a file missing", "no ramfs.cpio", "--developer", build, os.path.join(tmp, "out3"))
 print("PASS" if not bad else f"{bad} failed")

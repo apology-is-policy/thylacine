@@ -231,7 +231,8 @@ command line, where the person's own system comes from, and what is done when ei
   helper's program by its SHA-256, the Mac's processor, `Machine::kind` (the arguments without paths),
   the pool and the disk by size and times. Its refusal says which it is: `No::Never`, and the state is thrown away
   with a notice, or `No::Now` (a locked keychain, a file that cannot be read now, a helper that ended while it read:
-  `Loading::failed`), and the person is asked while the state stays (`starts_all_the_same`). `Loading::used` takes page and state away before the machine runs.
+  `Loading::failed`; the disk with the system's files not there, though the page has its mark), and the person is asked while the
+  state stays (`starts_all_the_same`). Where the system could not start from the beginning either (`Place::could_start`), that is no way they are offered. `Loading::used` takes page and state away before the machine runs.
   Two types have the compiler hold the order: `saved::Free`, without which no machine runs (`Input::Run`), comes
   only from a page that is gone or never was (`Boot::free`); `helper::Ended`, without which no page is named, only from
   `Helper::end`: the app has let go of the machine for good. What becomes of a machine when its window is closed
@@ -445,6 +446,15 @@ between `whole` and `keep` nothing writes to them, and an image that changed the
 
 **An app with a newer guest** goes on with the system that is there. The ramfs has the key its pool
 was made with (`/bin/system.key`), so no part of one bake goes with another's.
+
+**Three disks.** The pool, the system's files (`fixtures/system.img`, `readonly=on`) and the block tests' disk have
+the slots 31, 8 and 0 of the virtio-mmio bank by name, and the first two are said to the guest
+(`thylacine.pool-disk`, `thylacine.system-disk`; `docs/SYSTEM-DISK-DESIGN.md`). A system that an older app made has no
+`system.img`: `Guest::as_it_is` leaves that drive and its word out, and everything is in the pool. `Boot::machine` asks at
+each start and at each save, since a person can go from one of their systems to another in between. One that has lost it
+is not told from those by the app, unless a saved machine waits whose page has the disk's mark; its guest ends the start and says why.
+`Running` keeps the mark of the disk that its machine was given, and a save that finds none or another fails (`Belongs::of_one_with`): the machine stays open. A saved machine belongs to that disk too, since
+its memory has files of it. The packer refuses a disk whose key or version is not the ramfs's.
 
 **A restart** is another process: launchd starts one at the next message, once the last has ended. The
 two images are locked by QEMU while it runs, so a second machine on them is refused by QEMU, whoever

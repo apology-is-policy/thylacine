@@ -22,6 +22,26 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (aux): the system's files on a disk of their own, and six tools that say what was lost
+
+The Mac runner arc, for the beta (vote M143), on main b6bd0bc69. Opus 5.6. The design first, then the build, joey, the harness and the Mac app; before them a change of Stratum's block device.
+
+**What came out.** A bake makes two pools. The system's is read-only and the same for everybody, and joey puts it into the tree behind what the host owner has. An image without the second disk starts as it always did. Whoever makes the machine names both slots, and a disk of another build ends the start with one line.
+
+**Numbers.** Kernel tests 3073 of 3073. Nine scenarios on the full test image, git-shell skipped for want of a git in it. The image for people: 255 MiB packed, its first start and ls-people pass, 248 tests of the app and the twelve legs of boot.sh. To the first question 1.55 s with two disks and 1.54 with one (medians of eight). The two servers hold 7.0 MiB in a session where the one held 7.7, and 109 MiB after a build with Go on both images; each may cache up to 128 MiB.
+
+**Wrong turns.**
+- Two file servers in one machine were taken for granted in the first sketch. Stratum's driver claimed the whole bank of 32 slots, so the second would not have started. It claims the page of its own slot now, which is also what a seam in the vault had been waiting for since August.
+- The pool's server took the highest slot with a disk. With a system disk and no pool that is the system's, which would have been served for writing. Beside a system disk nothing starts now without both slots in words.
+- A scenario waited for words that nobody prints, twice, and a review found it twice by reading. The first look in a guest was made without a bake, for which the Mac had no room: the ready image's disk cloned twice, and from each copy went what belongs on the other.
+- The first full image did not start, though every part of it had been green. The kernel's table of services had 16 places, a name keeps its place until the next boot, and a start of the test image posts 17: the second file server's was one, and a probe that I had landed the same morning another. The stand-in image was older than that probe. A throwaway kernel printed the names as they were taken; there are 24 places now, which is what fits into the two pages that a registry has always had. A budget that all programs of a start share is measured on a full image and on the merged tree, or not at all.
+
+**Decisions of the operator.** M143, 2026-12-25: a read-only disk from the beta on, and every later Stratum opens every format that was given out.
+
+**Beside it.** halcyon, lantern, manual, nocturne-vol, sntp and https say when their result was not taken, as the coreutils do since this morning.
+
+**Not covered.** The update itself, the copy from before it and the way back (section 7 of docs/SYSTEM-DISK-DESIGN.md); four questions for the operator stand in its section 9. If the second server dies later, nothing starts it again. No scenario asks sntp and https; they were run once by hand against servers on the net. Whether the second server's memory stays small over a long session was not measured, only its limit is known.
+
 ## 2026-12-26 (aux): a kept copy under every name of its file, and output that nobody took
 
 The Mac runner arc, station 6, on main fa768852d. Opus 5.6. Three defects that reviews had found beside their subject.

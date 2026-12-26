@@ -120,7 +120,7 @@ bad() { echo "FAIL: $leg: $*"; failed=1; legbad=1; }
 fresh() { # a guest of its own for the leg
     d=$work/$leg; whose=(--boot "$d/guest"); mkdir -p "$d/guest/kernel" "$d/guest/fixtures" "$d/tmp"
     cp -c "$build/kernel/thylacine.bin" "$d/guest/kernel/" && cp -c "$build/ramfs.cpio" "$build/disk.img" "$d/guest/" &&
-        cp -c "$build/fixtures/pool.img" "$d/guest/fixtures/" || { bad "no guest in $build"; return 1; }
+        cp -c "$build/fixtures/pool.img" "$build/fixtures/system.img" "$d/guest/fixtures/" || { bad "no guest in $build"; return 1; }
 }
 # A shell without job control has SIGINT ignored in what it puts in the background, and a program keeps that.
 hears_sigint='import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])'
@@ -593,11 +593,25 @@ leg_later() {
     [ "$(grep -ac "$asks" "$d/b.err")" = 2 ] || bad "asked $(grep -ac "$asks" "$d/b.err") times, not 2"
     start c --exit-after 60 --state-keys "$d/keys"
     ends_with 20 1; says c "$why"; nothing_left; waits_there "with nobody to ask"
+    says b "$asks: Try Again, Quit, Start From the Beginning"
     ! runs b && ! runs c || bad "a guest started"
     chmod 600 "$d/keys"/*
-    start e --exit-after $LONG --state-keys "$d/keys" --choose 'Close Window'
+    # Without the disk with the system's files there is no start from the beginning either.
+    local its="$system/fixtures/system.img" gone='the disk with the system.s files is not there'
+    mv "$its" "$d/away" || { bad "no such disk to take away"; return; }
+    start g --exit-after $LONG --state-keys "$d/keys" --answer Quit
+    ends_with 20 0; says g "cannot be read now: $gone"; says g "$asks: Try Again, Quit$"; nothing_left; waits_there "without the system's disk"
+    ! runs g || bad "a guest started without the system's disk"
+    mv "$d/away" "$its"
+    start e --exit-after $LONG --state-keys "$d/keys" --answer OK --choose 'Close Window' --choose 'Close Window'
     until_true 20 goes_on e || { bad "the saved machine does not go on: $(tail -4 "$d/e.err" | tr '\n' ' ')"; return; }
-    sleep 3; nothing_saved "once it goes on"; closes e; [ -z "$legbad" ] || return
+    sleep 3; nothing_saved "once it goes on"
+    # A machine that has that disk is not put away as one without it.
+    mv "$its" "$d/away"; kill -USR1 "$pid"
+    until_true 30 has_said e 1 "the machine is not put away: $gone" || bad "a machine is put away without its disk: $(tail -3 "$d/e.err" | tr '\n' ' ')"
+    until_true $SOON has_said e 1 'the person is told: Thylacine could not be saved' || bad "the person is not told"
+    mv "$d/away" "$its"; nothing_saved "given up"; [ -z "$legbad" ] || return
+    sleep 3; closes e; [ -z "$legbad" ] || return
     chmod 0 "$d/keys"/*
     start f --exit-after $LONG --state-keys "$d/keys" --answer 'Start From the Beginning' --dump "$d/f.ppm"
     boots f "no boot from the beginning" || return

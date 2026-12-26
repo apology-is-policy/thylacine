@@ -370,22 +370,26 @@ fn live_query(server: &str) -> i64 {
     let corrected = corrected_time(transmit, rtt);
     let offset = fmt_offset(corrected, SystemTime::now());
     let (cs, _) = transmit.to_unix();
-    println!(
-        "sntp: {} -> server time {} Unix, rtt {}ms, offset {}",
-        peer,
-        cs,
-        rtt.as_millis(),
-        offset
+    let mut out = io::OutSink::new();
+    out.put(
+        format!(
+            "sntp: {} -> server time {} Unix, rtt {}ms, offset {}\n",
+            peer,
+            cs,
+            rtt.as_millis(),
+            offset
+        )
+        .as_bytes(),
     );
 
     match time::set_realtime(corrected) {
         Ok(()) => {
-            println!("sntp: CLOCK_REALTIME stepped");
-            0
+            out.put(b"sntp: CLOCK_REALTIME stepped\n");
+            out.finish("sntp", 0)
         }
         Err(Error::PermissionDenied) => {
-            println!("sntp: not stepped -- CAP_HOSTOWNER required (run elevated to step)");
-            0
+            out.put(b"sntp: not stepped -- CAP_HOSTOWNER required (run elevated to step)\n");
+            out.finish("sntp", 0)
         }
         Err(_) => fail("sntp: clock step failed\n"),
     }

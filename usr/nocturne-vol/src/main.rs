@@ -54,8 +54,9 @@ fn show(root: i64) -> i64 {
         eprintln!("nocturne-vol: empty volume read");
         return 1;
     }
-    io::out(&buf[..n as usize]);
-    0
+    let mut out = io::OutSink::new();
+    out.put(&buf[..n as usize]);
+    out.finish("nocturne-vol", 0)
 }
 
 #[no_mangle]

@@ -1369,13 +1369,13 @@ Size: section 3.6 P4.
 - Bundle (`macrunner/bundle.sh`): `Thylacine.app/Contents/{MacOS/Thylacine,
   XPCServices/thylacine-vmm.xpc, Resources/guest/{manifest, data}}`. The guest
   (`bundle.sh --guest`) is what `tools/build.sh` built, packed by `macrunner/pack-guest.py`: the
-  names and sizes of the kernel, the ramfs, the disk and the baked pool, and those runs of their
-  bytes that are not zero. A bundle's signature is made and checked over every byte a file appears
+  names and sizes of the kernel, the ramfs, the tests' disk, the system's disk and the baked pool, and those
+  runs of their bytes that are not zero. A bundle's signature is made and checked over every byte a file appears
   to have, and a pool is mostly hole: the ci image's is 2.5 GB with 312 MB in it, and a person's
   has to be much larger, because a pool cannot grow. The helper's dylibs are in the helper's own `Contents/Frameworks`, with the licences
   and what it was built from in its `Resources`: it is a GPLv2 program whole by itself, and
   the app loads none of its libraries.
-- A person's system is `~/Library/Application Support/Thylacine/system`, those four files laid out as
+- A person's system is `~/Library/Application Support/Thylacine/system`, those five files laid out as
   in a build directory. The app without arguments runs it, and makes it at the first run
   (`app/src/install.rs`): unpacked under another name, synced, renamed, so that it is there whole or
   not at all. One app at a time has it (a lock on the directory). It says what guest it was made from.
@@ -1389,10 +1389,15 @@ Size: section 3.6 P4.
   are.
   The unpacking takes the place of the `clonefile` of a sparse template that E5 proposed, for
   the reason above.
-- **The four files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so
-  the ramfs of a newer app could not open an older pool; and the programs in `/bin` are the ramfs's
-  while `/lib` is the pool's. An app that carries a newer guest therefore goes on with the system
-  that is there.
+- **The five files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so
+  the ramfs of a newer app could not open an older pool; and it has the key and the version of the
+  system's disk, whose `/lib` belongs to its `/bin`. An app that carries a newer guest therefore goes on
+  with the system that is there.
+- **The system's files are on a disk that the machine only reads** (vote M143, `docs/SYSTEM-DISK-DESIGN.md`):
+  `/goroot`, `/manual`, `/lib` and the rest of what a build brings. The app gives the three disks slots by name
+  and says two of them to the guest. From the beta on that disk, the kernel and the ramfs are what an update
+  changes (section 7 of that design; not built). A system that an app from before made has no such disk, and
+  starts as it did.
 - **A newer guest gets a system of its own, beside the old one** (vote M142, for the test versions). The menu
   System has "Start With This Version's System" when the bundle's guest is one that no system here was made from:
   a system says in `made-from` the SHA-256 of the packed bytes it came from, and the manifest ends with
@@ -1533,7 +1538,7 @@ Size: section 3.6 P4.
     and the app does not, the app says at once that what was open is lost.
   - What this Mac refuses now takes nothing away. The keychain is locked, or the person said no to its
     question: nothing starts, and the app asks. Try Again; Quit, and the state stays; or Start From the
-    Beginning. It asks the same when the helper is ended while it reads the state, or the file does not read:
+    Beginning, unless what cannot be read is a disk that such a start needs too. It asks the same when the helper is ended while it reads the state, or the file does not read:
     only bytes that are not the state's own, and QEMU's word that it cannot load them, are for good. A state
     that is not read after 20 s is asked about too: Keep Waiting, or Start From the Beginning.
   - A test's run says where its keys go (`--state-keys <dir>`), and the names of those keys begin with
