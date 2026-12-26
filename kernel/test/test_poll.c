@@ -2721,10 +2721,11 @@ void test_poll_owed_records_chain_once_and_cancel(void) {
 
     struct poll_waiter mark;
     struct poll_waiter_list *l = poll_owed_begin(&c, &mark);
-    TEST_ASSERT(l == &g_tpw_list && a.chain == NULL && c.head == NULL,
-        "begin pops the record and returns its list");
-    TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(l), 1u, "with the bookmark listed");
-    poll_waiter_list_wake_from(l, &mark);
+    bool popped = l == &g_tpw_list && a.chain == NULL && c.head == NULL;
+    u32  during = popped ? poll_waiter_list_marks_for_test(l) : 0u;
+    if (l) poll_waiter_list_wake_from(l, &mark);
+    TEST_ASSERT(popped, "begin pops the record and returns its list");
+    TEST_EXPECT_EQ(during, 1u, "with the bookmark listed");
     TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(l), 0u, "the finished walk unlisted it");
     TEST_ASSERT(poll_owed_begin(&c, &mark) == NULL, "nothing owed: begin returns NULL");
 }
@@ -2764,19 +2765,22 @@ void test_poll_notes_post_under_the_table_lock_owes_its_walk(void) {
     bool owed = p->notes->owed.chain != NULL;
     bool early = pw.ready;
     proc_table_lock_release(s);
-    TEST_EXPECT_EQ(rc, 0, "the post landed");
-    TEST_ASSERT(owed, "a post under the table lock owes the queue's walk");
-    TEST_ASSERT(!early, "and walks nothing under it");
-    TEST_ASSERT(pw.ready, "the release walked it");
-    TEST_ASSERT(p->notes->owed.chain == NULL, "nothing is owed after");
+    bool walked = pw.ready, none = p->notes->owed.chain == NULL;
 
     pw.ready = false;
-    TEST_EXPECT_EQ(notes_post(p, "pipe", 2u, NULL, true), 0, "an unlocked post");
-    TEST_ASSERT(pw.ready && p->notes->owed.chain == NULL, "walks in the call");
+    int  rc2    = notes_post(p, "pipe", 2u, NULL, true);
+    bool direct = pw.ready && p->notes->owed.chain == NULL;
 
     poll_waiter_list_unregister(&pw);
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
+    TEST_EXPECT_EQ(rc, 0, "the post landed");
+    TEST_ASSERT(owed, "a post under the table lock owes the queue's walk");
+    TEST_ASSERT(!early, "and walks nothing under it");
+    TEST_ASSERT(walked, "the release walked it");
+    TEST_ASSERT(none, "nothing is owed after");
+    TEST_EXPECT_EQ(rc2, 0, "an unlocked post");
+    TEST_ASSERT(direct, "walks in the call");
 }
 
 // The child chains its own records on a chain no thread drains, then exits:
@@ -2822,12 +2826,13 @@ void test_poll_cons_episode_walks_owed_under_the_table_lock(void) {
     for (struct poll_owed *o = current_thread()->table_owed.head; o; o = o->next) owed++;
     bool early = pw.ready;
     proc_table_lock_release(s);
+    bool walked = pw.ready, none = current_thread()->table_owed.head == NULL;
+    poll_waiter_list_unregister(&pw);
 
     TEST_EXPECT_EQ(owed, 4u, "a transition under the table lock owes all four console walks");
     TEST_ASSERT(!early, "and walks none of them under it");
-    TEST_ASSERT(pw.ready, "the release walked them");
-    TEST_ASSERT(current_thread()->table_owed.head == NULL, "nothing is owed after");
-    poll_waiter_list_unregister(&pw);
+    TEST_ASSERT(walked, "the release walked them");
+    TEST_ASSERT(none, "nothing is owed after");
 }
 
 // =============================================================================
@@ -3054,14 +3059,16 @@ void test_poll_srvconn_send_under_a_client_lock_owes_its_walk(void) {
     bool early = pw.ready;
     int held = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
     poll_defer_exit();
+    bool walked = pw.ready;
+    int  left   = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
+    poll_waiter_list_unregister(&pw);
+    srvconn_unref(cn);
     TEST_EXPECT_EQ(put, (long)sizeof(frame), "the frame went in");
     TEST_ASSERT(owed, "the send under the lock owed the conn's walk");
     TEST_ASSERT(!early, "and walked nothing under it");
     TEST_EXPECT_EQ(held, 2, "the owed walk holds a conn reference");
-    TEST_ASSERT(pw.ready, "the release walked it");
-    TEST_EXPECT_EQ(__atomic_load_n(&cn->ref, __ATOMIC_RELAXED), 1, "and dropped the reference");
-    poll_waiter_list_unregister(&pw);
-    srvconn_unref(cn);
+    TEST_ASSERT(walked, "the release walked it");
+    TEST_EXPECT_EQ(left, 1, "and dropped the reference");
 }
 
 // p9_client_close: the transport's close tears the conn down and drops its
@@ -3111,14 +3118,12 @@ void test_poll_pipe_hangup_under_a_client_lock_owes_its_walk(void) {
     rendez_init(&r);
     poll_waiter_init(&pw, &r);
     short rev = rd->dev->poll(rd, POLLIN, &pw);
-    TEST_EXPECT_EQ(rev & (POLLIN | POLLHUP), 0, "an empty pipe is not ready; the hook is listed");
 
     poll_defer_enter();
-    TEST_ASSERT(pipe_hangup_write(wr), "the hangup");
+    bool hung  = pipe_hangup_write(wr);
     bool early = pw.ready;
     poll_defer_exit();
-    TEST_ASSERT(!early, "the hangup under the lock walked nothing");
-    TEST_ASSERT(pw.ready, "the release walked the ring");
+    bool walked = pw.ready;
     poll_waiter_list_unregister(&pw);
 
     pw.ready = false;
@@ -3130,6 +3135,10 @@ void test_poll_pipe_hangup_under_a_client_lock_owes_its_walk(void) {
     spoor_clunk(rd);
     u64 freed_held = pipe_total_freed();
     poll_defer_exit();
+    TEST_EXPECT_EQ(rev & (POLLIN | POLLHUP), 0, "an empty pipe is not ready; the hook is listed");
+    TEST_ASSERT(hung, "the hangup");
+    TEST_ASSERT(!early, "the hangup under the lock walked nothing");
+    TEST_ASSERT(walked, "the release walked the ring");
     TEST_EXPECT_EQ(freed_held, freed0, "the owed walk kept the ring past both closes");
     TEST_EXPECT_EQ(pipe_total_freed(), freed0 + 1u, "the drain's put freed it");
 }
