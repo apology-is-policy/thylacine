@@ -900,6 +900,8 @@ losses! x
 loading! 2
 sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 shot at60.png
+trouble This page did not load
+because xyz
 STEPS
 run "pb-$i" "$bank/late?900" <<STEPS
 title late
