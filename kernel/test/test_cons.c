@@ -885,6 +885,203 @@ void test_cons_log_off_the_screen(void) {
     TEST_ASSERT(w[APART] == 5 && w[QUIET] == 5 && w[COOKED] == 3, "each write is reported whole");
 }
 
+// A line of the kernel's that is for the serial log alone, and one for both.
+void test_cons_line_for_the_serial_side(void) {
+    static const char text[] = "cons: a line for the serial log\n";
+    const u32 n = sizeof text;                  // its line end is two bytes, and there is no NUL
+    u8 bytes[64];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_test_reset();
+    const int opened = cons_drain_open();
+    const u32 before = cons_test_drain_count();
+    cons_diag_line_puts(&l, text);
+    cons_diag_line_say(&l);
+    const u32 said = cons_test_drain_count() - before, left = l.len;
+    cons_diag_line_puts(&l, text);
+    const bool landed = cons_diag_line_emit_serial(&l);
+    const u32 serial = cons_test_drain_count() - before;
+    cons_diag_line_puts(&l, text);
+    const bool both = cons_diag_line_emit(&l);
+    const u32 tapped = cons_test_drain_count() - before;
+    cons_drain_close();
+    cons_test_reset();
+    TEST_EXPECT_EQ(opened, 0, "the screen's side is there");
+    TEST_ASSERT(landed && both && left == 0 && l.len == 0, "each line went out, and the next one starts empty");
+    TEST_ASSERT(said == 0 && serial == 0, "neither is on the screen");
+    TEST_EXPECT_EQ(tapped, n, "where the third one is");
+}
+
+static u32 g_lines_behind;
+static void push_a_line_behind(void) {
+    static const u8 text[] = "x\n";
+    u8 bytes[8];
+    struct cons_diag_line l;
+    if (!g_lines_behind) return;
+    g_lines_behind--;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, (const char *)text);
+    (void)cons_diag_line_emit_serial(&l);
+}
+
+// A line that waits for its room in a full ring goes in behind all that is there, and does not
+// keep the room afterwards.
+void test_cons_line_waits_for_its_room(void) {
+    static const char text[] = "cons: a line for a full ring\n";
+    const u32 cap = cons_test_tx_ring_capacity(), n = sizeof text;
+    u8 bytes[64], tail[sizeof text + 1];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_test_reset();
+    (void)cons_kernel_flush();
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    uart_test_tx_stall(true);
+    const long filled = cons_output_write(g_txw_fill, (long)cap);
+
+    uart_test_tx_sink(40u, NULL);
+    const u32 dropped = cons_test_tx_dropped();
+    cons_diag_line_puts(&l, text);
+    cons_diag_line_say(&l);
+    const u32 lost_read = cons_test_tx_dropped() - dropped, read = cons_test_tx_ring_count();
+    cons_test_tx_ring_free(read - (n < read ? n : read), false);
+    const u32 got = cons_test_tx_ring_peek(tail, sizeof tail);
+    const long again = cons_output_write(g_txw_fill, (long)(cap - got));
+    const u32 refilled = cons_test_tx_ring_count();
+    cons_test_tx_ring_free(cap, true);
+
+    // The role is there for the whole of the ring, also for what is pushed while it is waited for.
+    (void)cons_output_write(g_txw_fill, 200);
+    g_lines_behind = 4u;
+    uart_test_tx_sink(40u, push_a_line_behind);
+    const bool held = cons_kernel_writer_begin();
+    const u32 left = cons_test_tx_ring_count(), pushed = 4u - g_lines_behind;
+    if (held) cons_kernel_writer_end();
+    // One that was too long for its buffer ends as a line all the same.
+    cons_test_tx_ring_free(cap, true);
+    u8 cut[12];
+    cons_diag_line_init(&l, bytes, sizeof cut);
+    cons_diag_line_puts(&l, text);
+    cons_diag_line_say(&l);
+    const u32 cut_len = cons_test_tx_ring_peek(cut, sizeof cut), cut_all = cons_test_tx_ring_count();
+    uart_test_tx_stall(false);
+    cons_test_tx_ring_free(cap, true);
+    cons_test_reset();
+    u32 same = 0;
+    while (same + 2u < n && same < got && tail[same] == (u8)text[same]) same++;
+
+    TEST_EXPECT_EQ(filled, (long)cap, "the ring is full");
+    TEST_ASSERT(lost_read == 0u && read == cap - 40u + n, "on a wire that is read it goes in, and none of it is counted as lost");
+    TEST_ASSERT(got == n && same == n - 2u && tail[n - 2u] == (u8)'\r' && tail[n - 1u] == (u8)'\n', "behind all that was there, and whole");
+    TEST_ASSERT(again == (long)(cap - n) && refilled == cap, "the room is the writers' again");
+    TEST_ASSERT(held && pushed == 4u && left == 0u, "the role comes with an empty ring");
+    TEST_ASSERT(cut_all == sizeof cut && cut_len == sizeof cut && cut[9] == (u8)text[9] && cut[10] == (u8)'\r' && cut[11] == (u8)'\n', "a line that was cut has its end");
+}
+
+static u32 g_wire_stands;
+static void stand_a_while(void) { if (--g_wire_stands == 0u) uart_test_tx_sink(40u, NULL); }
+static void stand_from_now_on(void) { uart_test_tx_sink(0u, NULL); }
+static u32  g_beside_waits;
+static bool g_beside_in_time;
+static void start_beside(void) {
+    if (g_beside_waits++ == 0u) (void)test_beside_start();
+    else if (test_beside_ran()) g_beside_in_time = true;
+}
+
+// Fills the ring, and says a line on the wire that uart_test_tx_sink makes. How much of it was
+// lost, and how often the wire was waited for.
+static u32 say_in_a_full_ring(const char *text, u32 a_wait, void (*behind)(void), u32 *waits) {
+    u8 bytes[64];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    (void)cons_output_write(g_txw_fill, (long)(cons_test_tx_ring_capacity() - cons_test_tx_ring_count()));
+    uart_test_tx_sink(a_wait, behind);
+    const u32 lost = cons_test_tx_dropped(), before = uart_test_tx_waits_out();
+    cons_diag_line_puts(&l, text);
+    cons_diag_line_say(&l);
+    *waits = uart_test_tx_waits_out() - before;
+    return cons_test_tx_dropped() - lost;
+}
+
+// The same on a wire that stands for a while, one on which what is typed is echoed all the time,
+// one that stops for good, and before there is a ring.
+void test_cons_line_on_a_wire_that_stands(void) {
+    static const char text[] = "cons: a line for a full ring\n";
+    const u32 cap = cons_test_tx_ring_capacity(), n = sizeof text;
+    u8 bytes[64], tail[sizeof text];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_test_reset();
+    (void)cons_kernel_flush();
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    uart_test_tx_stall(true);
+    cons_test_tx_ring_free(cap, true);
+
+    u32 stood_waits, echo_waits, waits;
+    g_wire_stands = 30u;
+    const u32 stood = say_in_a_full_ring(text, 0u, stand_a_while, &stood_waits);
+    cons_test_tx_ring_free(cap, true);
+
+    // Each wait makes room for three bytes, and an echo of three is there for it.
+    g_lines_behind = cap * 2u;
+    (void)say_in_a_full_ring(text, 3u, push_a_line_behind, &echo_waits);
+    const u32 echoed = cap * 2u - g_lines_behind;
+    g_lines_behind = 0u;
+    cons_test_tx_ring_free(cons_test_tx_ring_count() - n, false);
+    const u32 got = cons_test_tx_ring_peek(tail, sizeof tail);
+    cons_test_tx_ring_free(cap, true);
+
+    g_beside_waits = 0u;
+    g_beside_in_time = false;
+    const struct sched_body body = sched_body_begin();
+    (void)say_in_a_full_ring(text, 3u, start_beside, &waits);
+    sched_body_end(body);
+    const bool beside = test_beside_end();
+    cons_test_tx_ring_free(cap, true);
+
+    u32 last_waits, unread_waits, known_waits;
+    const u32 last = say_in_a_full_ring(text, 1u, stand_from_now_on, &last_waits);
+    uart_test_tx_sink(0u, NULL);
+    u32 lost = cons_test_tx_dropped(), before = uart_test_tx_waits_out();
+    cons_diag_line_puts(&l, text);
+    cons_diag_line_say(&l);
+    unread_waits = uart_test_tx_waits_out() - before;
+    before = uart_test_tx_waits_out();
+    cons_diag_line_puts(&l, text);
+    cons_diag_line_say(&l);
+    known_waits = uart_test_tx_waits_out() - before;
+    lost = cons_test_tx_dropped() - lost;
+    const u32 untouched = cons_test_tx_ring_count();
+    // It goes on: four bytes leave in the interrupt, which is not enough for the line.
+    uart_test_tx_sink(4u, NULL);
+    (void)uart_tx_drain_sync();
+    before = cons_test_tx_dropped();
+    cons_diag_line_puts(&l, text);
+    cons_diag_line_say(&l);
+    const u32 goes_on = cons_test_tx_dropped() - before;
+    cons_test_tx_ring_free(cap, true);
+    uart_test_tx_stall(false);
+
+    cons_test_tx_disarm();
+    cons_diag_line_puts(&l, text);
+    cons_diag_line_say(&l);
+    const u32 stays = cons_test_tx_ring_count(), left = l.len;
+    cons_tx_arm();
+    cons_test_tx_ring_free(cap, true);
+    cons_test_reset();
+    u32 same = 0;
+    while (same + 2u < n && same < got && tail[same] == (u8)text[same]) same++;
+
+    TEST_ASSERT(stood == 0u && stood_waits > 30u, "a wire that stands for a while and goes on has the line");
+    TEST_ASSERT(got == n && same == n - 2u && tail[n - 1u] == (u8)'\n', "what is echoed does not keep it out");
+    TEST_ASSERT(echoed == echo_waits && echo_waits == n / 3u, "though there was an echo for each room that came free");
+    TEST_ASSERT(beside && g_beside_in_time, "another thread has the CPU between two waits");
+    TEST_ASSERT(last == n && last_waits != 0u, "a wire that stops loses it, and it is counted");
+    TEST_ASSERT(unread_waits != 0u && known_waits == 0u, "one from which nothing went in a whole wait is not waited for again");
+    TEST_ASSERT(lost == 2u * n && untouched == cap - 1u, "the lines are all that is lost");
+    TEST_EXPECT_EQ(goes_on, 0u, "until something goes");
+    TEST_ASSERT(stays == 0u && left == 0u, "without a ring a line goes to the wire itself");
+}
+
 // Whoever carries a shutdown through speaks to the person in front of the screen
 // (docs/POWER-DESIGN.md section 5): with line ends of its own, on both media, and whole on
 // the screen though nobody takes from the serial line. The rest of the log stays off it.
