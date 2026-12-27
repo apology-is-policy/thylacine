@@ -7,6 +7,7 @@
 //   anew         the same in a new window, as the next browser begins with it
 //   crash        the page's process ends
 //   forget       no page is kept any more as it stood
+//   holds        the page's process goes on when the page is left, as it does when its site has a second window
 //   js=SCRIPT    the user does something on the page
 //   choose=PATH  the file that is given when the page asks for one, from now on
 //   worker=ADDRESS  the network's process says that a service worker sends the page there
@@ -76,6 +77,7 @@ struct Walk {
     WKRetainPtr<WKViewRef> view;
     WKPageRef page { nullptr };
     std::string chosen;
+    WebKit::WebProcessProxy::ShutdownPreventingScopeCounter::Token held;
     // Since the step began.
     std::string happened;
     std::vector<std::string> said;
@@ -230,6 +232,8 @@ void takeStep()
         WKPageRestoreFromSessionState(walk.page, session.get());
     } else if (word == "crash")
         page().legacyMainFrameProcess().requestTermination(WebKit::ProcessTerminationReason::Crash);
+    else if (word == "holds")
+        walk.held = page().legacyMainFrameProcess().shutdownPreventingScope();
     else if (word == "forget")
         page().configuration().processPool().backForwardCache().clear();
     else if (word == "js") {

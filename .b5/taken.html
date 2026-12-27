@@ -278,14 +278,14 @@ const deeds = {
     // Every local page is the same to the one who asks which site a Blob was made for: a file, of no host.
     takes: async () => {
         const frame = document.createElement('iframe'), name = its.get('blob'); frame.sandbox = 'allow-scripts';
-        frame.srcdoc = `<script>window.kept = URL.createObjectURL(new Blob(['<script>parent.postMessage("of the website", "*")<\\/script>'], { type: 'text/html' }))<\/script>`;
-        await later(1500);
+        frame.srcdoc = `<script>window.kept = new Blob(['<script>parent.postMessage("of the website", "*")<\\/script>'], { type: 'text/html' }); URL.createObjectURL(kept);<\/script>`;
         const message = await caught('Networking', 'NetworkConnectionToWebProcess_RegisterBlobURL', 'blob:null/', () => { document.body.append(frame); });
         const honest = body(message), mine = honest.slice(places(honest, 'blob:null/')[0]).slice(0, name.length), site = places(honest, 'http').pop() - 5;
         const forged = written(honest, new TextDecoder().decode(mine), name);
-        IPC.sendMessage('Networking', message.destinationID, id('NetworkConnectionToWebProcess_RegisterBlobURL'),
-            joined(forged.slice(0, site), new Uint8Array([4, 0, 0, 0, 1, ...bytes('file'), 0, 0, 0, 0, 0, 0, 0, 1, 0])));
-        await later(300); tell('sent');
+        const local = joined(forged.slice(0, site), new Uint8Array([4, 0, 0, 0, 1, ...bytes('file'), 0, 0, 0, 0, 0, 0, 0, 1, 0]));
+        // Again and again: the process that had the name takes it along when it ends at last, whoever has it then.
+        for (let n = 0; n < 15; n++) { IPC.sendMessage('Networking', message.destinationID, id('NetworkConnectionToWebProcess_RegisterBlobURL'), local); await later(200); }
+        tell('sent');
     },
     // A new item under the number that this page's has.
     doubles: async () => { const { to, other, ...mine } = await ownNumbers(); say(to, adds, stateOf({ ...mine, number: mine.number + other })); await later(300); tell('sent'); },

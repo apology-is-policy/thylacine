@@ -240,9 +240,10 @@ run names --taken <<STEPS
 open=$L?shows#then=names&$its => names: sent | web/taken.html?names# | - | 2/2
 back => ~its own \| blob: \| /one/ \| 2/2.* || shows: here | /one/taken.html?shows# | /one/ | 1/2
 STEPS
-# Nor to the page that comes back when that Blob was in a frame of it.
+# Nor to the page that comes back when that Blob was in a frame of it. What the website has registered lasts as long as its process.
 run takes --taken <<STEPS
 open=$L?blobs#then=takes&$its => takes: sent | web/taken.html?takes# | - | 2/2
+holds!= => 
 back => blobs: its own | /one/taken.html?blobs# | /one/ | 1/2 || blobs: nothing | /one/taken.html?blobs# | /one/ | 1/2
 STEPS
 # Numbers that are there already, and frames that no page has. The browser goes on, and the list is what it was.
