@@ -650,7 +650,7 @@ index 6416200..6fca863 100644
  
  void DrawingAreaProxyCoordinatedGraphics::exitAcceleratedCompositingMode(uint64_t, UpdateInfo&& updateInfo)
 diff --git a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
-index b0c1309..574a2b2 100644
+index fa40315..e5f4377 100644
 --- a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
 @@ -188,6 +188,9 @@ ProvisionalPageProxy::~ProvisionalPageProxy()
@@ -664,10 +664,10 @@ index b0c1309..574a2b2 100644
          page->backForwardList().takeBackFrom(process);
  #endif
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index 106cc5e..52abd7d 100644
+index 1acf970..0d758eb 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
-@@ -2729,6 +2729,15 @@ void WebPageProxy::stopLoading()
+@@ -2744,6 +2744,15 @@ void WebPageProxy::stopLoading()
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading:");
  
@@ -683,7 +683,7 @@ index 106cc5e..52abd7d 100644
      if (!hasRunningProcess()) {
          WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading: page is not valid");
          return;
-@@ -8337,8 +8346,91 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
+@@ -8361,8 +8370,91 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
      RefPtr protectedPageClient { pageClient() };
  
      m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
@@ -775,7 +775,7 @@ index 106cc5e..52abd7d 100644
  #if PLATFORM(THYLACINE)
  // A process has its place before it hears of the page, so an honest one names no other.
  static bool mayBeAddressOf(const WebProcessProxy& process, const URL& url)
-@@ -8643,6 +8735,18 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8673,6 +8765,18 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
      RefPtr<API::Navigation> navigation;
      if (frame.isMainFrame() && navigationID)
          navigation = m_navigationState->takeNavigation(*navigationID);
@@ -794,7 +794,7 @@ index 106cc5e..52abd7d 100644
  
      if (protect(preferences())->siteIsolationEnabled()) {
          // A provisional frame does not necessarily know the current frame URL as previous URL is not sent to provisional process.
-@@ -8689,7 +8793,7 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8719,7 +8823,7 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
  #endif
  
      if (willInternallyHandleFailure == WillInternallyHandleFailure::No) {
@@ -803,7 +803,7 @@ index 106cc5e..52abd7d 100644
              if (m_loaderClient)
                  m_loaderClient->didFailProvisionalLoadWithErrorForFrame(*this, frame, navigation.get(), error, process->transformHandlesToObjects(protectedObject.get()).get());
              else {
-@@ -8884,6 +8988,16 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8914,6 +9018,16 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
      }
  #endif
  
@@ -820,7 +820,7 @@ index 106cc5e..52abd7d 100644
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -9611,6 +9725,9 @@ void WebPageProxy::viewIsBecomingInvisible()
+@@ -9641,6 +9755,9 @@ void WebPageProxy::viewIsBecomingInvisible()
  void WebPageProxy::processIsNoLongerAssociatedWithPage(WebProcessProxy& process)
  {
      m_navigationState->clearNavigationsFromProcess(process.coreProcessIdentifier());
@@ -830,7 +830,7 @@ index 106cc5e..52abd7d 100644
  }
  
  void WebPageProxy::isNoLongerAssociatedWithRemotePage(RemotePageProxy&)
-@@ -13963,6 +14080,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -14020,6 +14137,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
          // If it does *during* process swapping, and the client triggers a reload, that causes bizarre WebKit re-entry.
          // FIXME: This might have to change
          m_navigationState->clearAllNavigations();
@@ -840,7 +840,7 @@ index 106cc5e..52abd7d 100644
  
          if (m_controlledByAutomation) {
              if (RefPtr automationSession = configuration().processPool().automationSession())
-@@ -13974,7 +14094,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -14031,7 +14151,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
  void WebPageProxy::provisionalProcessDidTerminate()
  {
      ASSERT(m_provisionalPage);

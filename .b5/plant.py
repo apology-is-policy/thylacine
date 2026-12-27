@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # plant.py WEBKITTREE | --list : takes back, behind a number in the environment (WEBKIT_PLANTED=n), each of the walls that takentest.sh asks for. The engine built
 # from the planted tree is as it was without the variable. --list: "number deed what", one line each: with that number the deed must turn red, and `near` stay right.
-# A deed that begins with walk: is a run of walktest.sh.
+# A deed that begins with walk: is a run of walktest.sh, one that begins with litter: a leg of littertest.sh.
 import pathlib, sys
 U='Source/WebKit/UIProcess/'; N='Source/WebKit/NetworkProcess/'
 HEAD='''
@@ -19,6 +19,7 @@ static bool planted(int number)
 #endif
 '''
 B=U+'WebBackForwardList.cpp'; V=U+'ProvisionalPageProxy.cpp'; PO=U+'WebProcessPool.cpp'; I='Source/WebKit/Shared/WebBackForwardListItem.cpp'; R=U+'thylacine/LocalFileReader.cpp'; NC=N+'NetworkConnectionToWebProcess.cpp'; W=U+'WebPageProxy.cpp'; L=N+'NetworkResourceLoader.cpp'
+WD=U+'WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp'
 # number, deed, what, file, old, new
 F=[
  (1,'far','the reader asks no place',R,'if (!process->localPlace().holds(path) ||','if ((!process->localPlace().holds(path) && !planted(1) && !(planted(2) && process->checkURLReceivedFromWebProcess(request.url()))) ||'),
@@ -106,6 +107,11 @@ F=[
  (57,'walk:keeps','what the browser made up for a new process is written into the item',I,'    return m_documentOfNobody && state','    return !planted(57) && m_documentOfNobody && state'),
  (58,'walk:late','a website hears the local address that the user asks for',W,'    if (!parameters.request.url().protocolIsFile() || process','    if (planted(58) || !parameters.request.url().protocolIsFile() || process'),
  # No fault: the browser says what it sends to a website's process when it holds a word of a local page, or a file's address. walktest.sh wants none. (The scripts of its steps are its own words.)
+ # What a killed browser left.
+ (59,'litter:many','of a directory only what is read at once goes',WD,'        if (!isAnyGone)\n            return false;\n','        if (!isAnyGone || planted(59))\n            return false;\n'),
+ (60,'litter:deep','the way down has no end',WD,'    if (depth == mostDepth)\n','    if (depth == mostDepth && !planted(60))\n'),
+ (61,'litter:deep','the lock goes before the rest',WD,'            if (!depth && !strcmp(entry->d_name, lockName.characters()))\n','            if (!depth && !planted(61) && !strcmp(entry->d_name, lockName.characters()))\n'),
+ (62,'litter:next','what cannot be cleared away keeps the next browser from its place',WD,'        for (unsigned i = 0; i < 100; ++i) {\n            auto name = i ?','        for (unsigned i = 0; i < (planted(62) ? 1 : 100); ++i) {\n            auto name = i ?'),
  (0,'','',U+'AuxiliaryProcessProxy.cpp','    if (!std::holds_alternative<std::monostate>(asyncReplyHandler) && canSendMessage() && shouldStart','''    if (auto* process = dynamicDowncast<WebProcessProxy>(*this); process && process->localPlace().hasWebsite() && encoder->messageName() != IPC::MessageName::WebPage_RunJavaScriptInFrameInScriptWorld && getenv("WEBKIT_TELLS")) {
         auto is = [&](const char* word) {
             auto whole = encoder->span();

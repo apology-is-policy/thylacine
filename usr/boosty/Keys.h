@@ -9,7 +9,7 @@ namespace Boosty {
 // evdev's numbers.
 enum Key : uint16_t {
     Escape = 1, Digit1 = 2, Digit8 = 9, Digit9 = 10, Digit0 = 11, Minus = 12, Equal = 13, Backspace = 14, TabKey = 15, Enter = 28,
-    F3 = 61, F5 = 63, F6 = 64, KeypadMinus = 74, KeypadPlus = 78, KeypadEnter = 96, Home = 102, Up = 103, Up = 103, PageUp = 104, Left = 105, Right = 106, End = 107, Down = 108, Down = 108, PageDown = 109, Delete = 111
+    F3 = 61, F5 = 63, F6 = 64, KeypadMinus = 74, KeypadPlus = 78, KeypadEnter = 96, Home = 102, Up = 103, PageUp = 104, Left = 105, Right = 106, End = 107, Down = 108, PageDown = 109, Delete = 111
 };
 
 // The letter on a key that is pressed with Control, which most layouts turn into a control character.
