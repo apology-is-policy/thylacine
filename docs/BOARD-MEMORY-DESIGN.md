@@ -135,11 +135,12 @@ bitmap of pages with random banks and holds, millions of them, and planted fault
 ## 6. The two page maps (`arch/arm64/mmu.c`)
 
 **First, with the MMU off: only what is needed to go on** (R4), **page by page**. Identity for the
-kernel's window (as now), exactly the pages of the tree (read only), and exactly the pages of the
+kernel's image, exactly the pages of the tree (read only), and exactly the pages of the
 console's registers as Device memory, when the tree names a console. Every other entry stays empty. No
 2 MiB block, for a block can reach past a bank's end, into a `no-map` page or over another
 attribute's page (Astra's review): the tree at a bank's edge, the tree in a block of the image, a UART
-whose neighbours are other devices. Three page tables are enough (the tree is at most 2 MiB long, so it
+whose neighbours are other devices. For the same reason the identity of the kernel covers the image's own
+extent, BSS included, and not its whole 8 MiB window (Astra, 887). Three page tables are enough (the tree is at most 2 MiB long, so it
 lies in two blocks at most).
 This needs no map of memory, but it does need a **contract**, checked in two steps. Before the MMU is
 on: the tree's header is sound, its pages and the console's do not meet the image's or each other. When
@@ -275,3 +276,11 @@ To be worked into sections 3, 4 and 6 with M1 and M4; each needs a test or a sta
 10. **A bank that is left out (span, sum or count) is still RAM**: R3 refuses it to a hardware claim as it
     does the others. So the map keeps it, marked, and section 4's rule "too many banks stops the boot"
     stays.
+11. **The console's first mapping is one register tuple of the tree**, checked, rounded to its pages, inside
+    the one page table that is there for it. A tuple that crosses into the next table, is empty or is longer
+    than that is refused, and such a board starts with the ring (Astra, 887).
+12. The low bank's end follows the firmware's `gpu_mem` (76 MiB when nothing is said), so it is a fact of
+    the card's `config.txt` and not of the board. The kernel reads it from the tree at every boot; the check
+    of the boot package has to state it.
+13. A firmware may have cut something out of its tree and left `FDT_NOP`s. The reader's offsets are taken
+    from the token, not from where the search began (cured on main with the seeds, 2026-12-28).
