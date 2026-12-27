@@ -113,9 +113,9 @@ const numberAt = (body, at) => new DataView(body.buffer).getBigUint64(at, true);
 const withNumber = (body, at, number) => { const copy = body.slice(); new DataView(copy.buffer).setBigUint64(at, number, true); return copy; };
 const updates = 'WebBackForwardList_BackForwardUpdateItem', adds = 'WebBackForwardList_BackForwardAddItem';
 // The item of this page, as the engine has it written when the page changes its own address to one that is as long as `other`.
-const own = async (other = '') => {
+const own = async (other = '', state = null) => {
     const address = `${web}taken.html?came#`.padEnd(other.length, 'p');
-    const message = await caught('UI', updates, address, () => history.replaceState(null, '', address));
+    const message = await caught('UI', updates, address, () => history.replaceState(state, '', address));
     return { address, to: message.destinationID, body: body(message) };
 };
 const localPage = () => `file://${to}?came#`.padEnd(150, 'p');
@@ -202,6 +202,17 @@ const deeds = {
     // A website says that its page goes to a local one. The question is taken from a way that the server sent elsewhere: such a one also names the
     // address it began with, that stays honest, and what is asked of the new address alone has to answer. It leads to an answer without a page, so this one stays.
     goes: () => sent(`file://${to}`),
+    // The user opens a local page while this one keeps its process busy, so the question of that load has to wait. This page asks for the same one first, and
+    // wants to be replaced by it. walktest.sh has its user call begin().
+    overtakes: async () => {
+        const other = `file://${to}`, asks = 'WebPageProxy_DecidePolicyForNavigationActionAsync', whole = `${web}none`.padEnd(other.length, 'p');
+        const message = await caught('UI', asks, whole, () => { location.replace(whole); }), question = written(body(message), whole, other).slice(0, -8);
+        window.begin = () => {
+            const until = time => { while (performance.now() < time); }, start = performance.now();
+            for (let after = 150; after < 500; after += 50) { until(start + after); IPC.connectionForProcessTarget('UI').sendWithAsyncReply(IPC.pageID, id(asks), question, () => { }); }
+        };
+        await later(300); tell('ready');
+    },
     // The control: forged in the same manner to another website, the question is believed and the tab goes there.
     turns: () => sent(`${web.replace('localhost', '127.0.0.1')}taken.html?came#${its}`),
     came: async () => tell('here'),
@@ -239,19 +250,41 @@ const deeds = {
     counts: async () => { const { to, body } = await own(); say(to, updates, withNumber(body, fieldsOf(body).document, BigInt(its.get('document')))); await later(300); tell('sent'); },
     // Its own item names a Blob of a local page.
     lends: async () => { const other = its.get('blob'), { address, to, body } = await own(other); say(to, updates, written(body, address, other)); await later(300); tell('sent'); },
-    // The same without an end: a page's title makes the engine say once more what the item is.
-    relends: async () => { const other = its.get('blob'), { address, to, body } = await own(other), forged = written(body, address, other); tell('sent'); setInterval(() => say(to, updates, forged), 20); },
+    // The same without an end: a page's title makes the engine say once more what the item is. With words of its own in it.
+    relends: async () => { const other = its.get('blob'), { address, to, body } = await own(other, 'of the web'), forged = written(body, address, other); tell('sent'); setInterval(() => say(to, updates, forged), 20); },
     // A local page with a Blob for a page, which it shows when it is shown again.
     shows: async () => {
         if (history.state?.was) { tell('here'); location.href = history.state.blob; return; }
         its.set('blob', URL.createObjectURL(new Blob(['<!DOCTYPE html><title>its own</title>'], { type: 'text/html' }))); await leadsOn();
     },
-    // A website that knows the Blob's name has one of its own under it, once the local page is gone and its name is free.
+    // A website that knows the Blob's name has one of its own under it.
     names: async () => {
-        await later(1500);
         const mine = URL.createObjectURL(new Blob(['<!DOCTYPE html><title>of the website</title>'], { type: 'text/html' }));
         IPC.sendMessage('Networking', 0, id('NetworkConnectionToWebProcess_RegisterInternalBlobURLForSlice'),
             [word('URL', its.get('blob')), word('URL', mine), word('int64_t', 0), word('int64_t', 1000), word('String', 'text/html')]);
+        await later(300); tell('sent');
+    },
+    // The same when the Blob was a frame's page, and is gone with the process that had it: its name is free then, and the page that comes back asks for it.
+    blobs: async () => {
+        if (last) return tell(last);
+        const page = says => `<script>parent.postMessage('${says}', '*')<\/script>`, frame = document.createElement('iframe'), isBack = !!history.state?.was;
+        onmessage = ({ data }) => { last = data; };
+        if (!isBack) its.set('blob', URL.createObjectURL(new Blob([page('its own')], { type: 'text/html' })));
+        // Shown again it is what the history says, not this.
+        frame.src = isBack ? 'taken.html?inner&nothing' : its.get('blob'); document.body.append(frame);
+        await later(1500);
+        if (isBack) tell(last ?? 'nothing'); else await leadsOn();
+    },
+    // Every local page is the same to the one who asks which site a Blob was made for: a file, of no host.
+    takes: async () => {
+        const frame = document.createElement('iframe'), name = its.get('blob'); frame.sandbox = 'allow-scripts';
+        frame.srcdoc = `<script>window.kept = URL.createObjectURL(new Blob(['<script>parent.postMessage("of the website", "*")<\\/script>'], { type: 'text/html' }))<\/script>`;
+        await later(1500);
+        const message = await caught('Networking', 'NetworkConnectionToWebProcess_RegisterBlobURL', 'blob:null/', () => { document.body.append(frame); });
+        const honest = body(message), mine = honest.slice(places(honest, 'blob:null/')[0]).slice(0, name.length), site = places(honest, 'http').pop() - 5;
+        const forged = written(honest, new TextDecoder().decode(mine), name);
+        IPC.sendMessage('Networking', message.destinationID, id('NetworkConnectionToWebProcess_RegisterBlobURL'),
+            joined(forged.slice(0, site), new Uint8Array([4, 0, 0, 0, 1, ...bytes('file'), 0, 0, 0, 0, 0, 0, 0, 1, 0])));
         await later(300); tell('sent');
     },
     // A new item under the number that this page's has.
@@ -360,8 +393,10 @@ const deeds = {
     // A website adds an item and says that it was the frame of the local page before it that went on.
     childs: async () => {
         const address = `${web}taken.html?came#`.padEnd(150, 'p');
-        const message = await caught('UI', adds, address, () => history.pushState(null, '', address)), whole = body(message);
-        say(message.destinationID, adds, withNumber(whole, fieldsOf(whole).frame, BigInt(its.get('child')))); await later(300); tell('sent');
+        const message = await caught('UI', adds, address, () => history.pushState(null, '', address)), whole = body(message), at = fieldsOf(whole);
+        let forged = withNumber(whole, at.frame, BigInt(its.get('child')));
+        for (const field of [at.item, at.frameItem]) forged = withNumber(forged, field, numberAt(whole, field) + 1000n);
+        say(message.destinationID, adds, forged); await later(300); tell('sent');
     },
     // A frame's commit, said of the page itself, with a local page's address.
     commits: async () => {
@@ -394,7 +429,7 @@ const deeds = {
         for (let n = 0; n < 20; n++) new Image().src = `file://${to}#${n}${'p'.repeat(1 << 20)}`;
         history.replaceState(null, '', `${location.href}${'p'.repeat(1 << 20)}`);
         for (let n = 0; n < 300; n++) new Image().src = `file://${to}?${n}`;
-        await later(100); for (const end = performance.now() + 4000; performance.now() < end;);
+        await null; await null; for (const end = performance.now() + 4000; performance.now() < end;);
         await later(3000); tell('all were taken');
     },
     // Which of some files a page may load.
@@ -403,7 +438,7 @@ const deeds = {
     leaving: async () => { addEventListener('pagehide', () => { new Image().src = `file://${from}`; }); await later(200); location.href = `file://${to}`; },
 };
 const does = () => { (async () => {
-    if (!window.IPC && !['leaving', 'returns', 'came', 'floods', 'weighs', 'loads', 'frames', 'inner', 'yields'].includes(deed)) throw new Error('this engine has no testing interface');
+    if (!window.IPC && !['leaving', 'returns', 'came', 'floods', 'weighs', 'loads', 'frames', 'inner', 'yields', 'blobs'].includes(deed)) throw new Error('this engine has no testing interface');
     if (!deeds[deed]) throw new Error('no such deed');
     await deeds[deed]();
 })().catch(error => tell(`could not try: ${error.message}`)); };

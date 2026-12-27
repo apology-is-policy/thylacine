@@ -6,6 +6,7 @@
 //   restore      the history that the page has is given to it again
 //   anew         the same in a new window, as the next browser begins with it
 //   crash        the page's process ends
+//   forget       no page is kept any more as it stood
 //   js=SCRIPT    the user does something on the page
 //   choose=PATH  the file that is given when the page asks for one, from now on
 //   worker=ADDRESS  the network's process says that a service worker sends the page there
@@ -20,8 +21,10 @@
 #include "FrameTreeNodeData.h"
 #include "NetworkProcessProxy.h"
 #include "PageLoadState.h"
+#include "WebBackForwardCache.h"
 #include "WebBackForwardList.h"
 #include "WebPageProxy.h"
+#include "WebProcessPool.h"
 #include "WebProcessProxy.h"
 #include "WebsiteDataStore.h"
 #include <WebKit/WKArray.h>
@@ -227,6 +230,8 @@ void takeStep()
         WKPageRestoreFromSessionState(walk.page, session.get());
     } else if (word == "crash")
         page().legacyMainFrameProcess().requestTermination(WebKit::ProcessTerminationReason::Crash);
+    else if (word == "forget")
+        page().configuration().processPool().backForwardCache().clear();
     else if (word == "js") {
         WKPageEvaluateJavaScriptInMainFrame(walk.page, adoptWK(WKStringCreateWithUTF8CString(what.c_str())).get(), nullptr, [](WKTypeRef, WKErrorRef error, void*) {
             if (error)

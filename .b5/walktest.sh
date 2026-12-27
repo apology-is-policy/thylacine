@@ -42,8 +42,9 @@ for i, line in enumerate(open(n + '.run').read().splitlines(), 1):
     step, wanted = line.rsplit(' => ', 1); is_silent = step.split('=')[0].endswith('!'); is_there = got.get(i, 'nothing')
     if ' || ' in wanted: wanted = wanted.split(' || ')[kind == 'fresh']
     if not is_silent and not (re.fullmatch(wanted[1:], is_there) if wanted[0] == '~' else wanted == is_there): bad += 1; print(f'      {plain(step)[:150]}\n        wanted {wanted}\n        is     {is_there}')
-# What the browser itself has sent to a website's process, as an engine says it that plant.py has been over: never what stood in a local page, nor where one is.
-for said in sorted(set(re.findall(r'^TOLD (.*)$', open(f'{n}-{kind}.out', errors='replace').read(), re.M))): bad += 1; print(f'      a website was told {said}')
+# What the browser itself has sent, as an engine says it that plant.py has been over: to a website's process never what stood in a local page, nor where one is, and
+# to a local page's never what a website wrote.
+for said in sorted(set(re.findall(r'^TOLD (.*)$', open(f'{n}-{kind}.out', errors='replace').read(), re.M))): bad += 1; print(f'      a process was told {said}')
 print(f'WALK {"RED" if bad else "ok"} {n}, {kind}')
 PY
 }
@@ -139,18 +140,23 @@ STEPS
 # A load that never came leaves the page the item that it had.
 run keeps <<STEPS
 open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
-js=location.replace('$web/none') => a - - | /one/a.html | /one/ | 1/1 (did not load, 102)
 js=history.replaceState('kept', '', '?kept'); say() => a?kept kept - | /one/a.html?kept | /one/ | 1/1
+js=location.replace('$web/none') => a?kept kept - | /one/a.html?kept | /one/ | 1/1 (did not load, 102)
+crash => ~.* \(the page's process ended\)
+reload => a?kept kept - | /one/a.html?kept | /one/ | 1/1
+js=location.replace('$web/none') => a?kept kept - | /one/a.html?kept | /one/ | 1/1 (did not load, 102)
+js=history.replaceState('more', '', '?more'); say() => a?more more - | /one/a.html?more | /one/ | 1/1
 open=$web/w.html => w - - | web/w.html | - | 2/2
-back => a?kept kept - | /one/a.html?kept | /one/ | 1/2
+back => a?more more - | /one/a.html?more | /one/ | 1/2
 STEPS
 # And one that came keeps it: a later one that does not come gives back that page, not the one before it.
 run stays <<STEPS
 open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
 js=location.replace('$web/once.html') => once - - | web/once.html | - | 1/1
 open=${web/localhost/127.0.0.1}/w.html => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 2/2
-back => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 2/2 \(did not load, 102\)
-back => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 2/2 \(did not load, 102\)
+back => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 1/2 \(did not load, 102\)
+forward => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 2/2
+back => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 1/2 \(did not load, 102\)
 STEPS
 run library <<STEPS
 open=file://$HOME/taken.html?loads#path=beside.js&path=lib/other.js&path=lib/webkit/own.js => loads: read read refused | /home/taken.html?loads# | /home/ | 1/1
@@ -201,12 +207,15 @@ open=$L?came => came: here | /one/taken.html?came | /one/ | 1/1
 open=$web/taken.html?says#by=$w&$its => $(case $w in script | part | open) echo "says: sent | web/taken.html?came# | - | 2/2";; start) echo "says: sent | web/taken.html?says# | - | 2/2 (did not load, 102)";; moved | sent-on) echo '~says: sent \| web/slowp* \| - \| 2/2 \(goes on\)';; esac)
 STEPS
 done
-# The leave to show a local page is for the load that it was given for. This one never comes: its process ends before it hears of it.
 run late --taken <<STEPS
-open=$web/w.html => w - - | web/w.html | - | 1/1
 open!=file://$two/b.html => 
-crash => ~.*\(the page's process ended\)
-open=$web/taken.html?goes#port=$port&to=$two/b.html => goes: stayed | web/taken.html?goes# | - | 2/2 (did not load, 102)
+open=$web/taken.html?goes#port=$port&to=$two/b.html => goes: stayed | web/taken.html?goes# | - | 1/1 (did not load, 102)
+STEPS
+# The leave to show a local page is for the load that it was given for: that one brings an item of its own, and leaves the website's where it is.
+run overtakes --taken <<STEPS
+open=$web/taken.html?overtakes#port=$port&to=$two/b.html => ~overtakes: ready \| web/taken\.html\?overtakes# \| - \| 1/1.*
+js!=begin() => 
+open=file://$two/b.html => ~b - - \| /two/b\.html \| /two/ \| 2/2.*
 STEPS
 run counts --taken <<STEPS
 open=$L?leads#then=counts&$its => counts: sent | web/taken.html?came# | - | 2/2
@@ -230,6 +239,11 @@ STEPS
 run names --taken <<STEPS
 open=$L?shows#then=names&$its => names: sent | web/taken.html?names# | - | 2/2
 back => ~its own \| blob: \| /one/ \| 2/2.* || shows: here | /one/taken.html?shows# | /one/ | 1/2
+STEPS
+# Nor to the page that comes back when that Blob was in a frame of it.
+run takes --taken <<STEPS
+open=$L?blobs#then=takes&$its => takes: sent | web/taken.html?takes# | - | 2/2
+back => blobs: its own | /one/taken.html?blobs# | /one/ | 1/2 || blobs: nothing | /one/taken.html?blobs# | /one/ | 1/2
 STEPS
 # Numbers that are there already, and frames that no page has. The browser goes on, and the list is what it was.
 for w in doubles twins orphans hangs deepens; do run "$w" --taken <<STEPS
@@ -288,8 +302,9 @@ STEPS
 # Back passes over what the website's script has added: the item left says which frame went on. Where the page is not kept its frame is gone, and the
 # item that names it is refused.
 run childs --taken <<STEPS
-open=$L?frames#then=childs&of=$web/taken.html&$its => childs: sent | web/taken.html?came# | - | 4/4
-back => frames: second | /one/taken.html?frames# | /one/ | 2/4
+open=$L?frames#then=childs&of=$web/taken.html&$its => childs: sent | web/taken.html?came# | - | 5/5 || childs: sent | web/taken.html?came# | - | 4/4
+forget!= => 
+back => frames: second | /one/taken.html?frames# | /one/ | 2/5 || frames: second | /one/taken.html?frames# | /one/ | 2/4
 STEPS
 all
 exit 0

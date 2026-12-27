@@ -202,7 +202,7 @@ index b9c680d..6763c4e 100644
  
  void CurlHandle::enableAltSvc()
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-index 4ce5076..d761b85 100644
+index 4ce5076..6393531 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 @@ -724,6 +724,11 @@ void NetworkConnectionToWebProcess::loadPing(NetworkResourceLoadParameters&& loa
@@ -239,7 +239,7 @@ index 4ce5076..d761b85 100644
      if (!request.firstPartyForCookies().isEmpty())
          MESSAGE_CHECK(m_networkProcess->allowsFirstPartyForCookies(m_webProcessIdentifier, request.firstPartyForCookies()) == NetworkProcess::AllowCookieAccess::Allow);
  
-@@ -1266,6 +1279,36 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
+@@ -1266,6 +1279,37 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
      return false;
  }
  
@@ -259,10 +259,11 @@ index 4ce5076..d761b85 100644
 +#endif
 +
 +#if PLATFORM(THYLACINE)
-+// "blob:file:" stands before every Blob of a local page, whichever directory it is from. So such a page has the ones that its own process made.
++// A local page's origin is no other page's, so its Blobs are named "blob:null/", like those of a frame that a website keeps apart: the name does not say whose
++// it is. So whoever loads one has made it.
 +bool NetworkConnectionToWebProcess::isLocalBlobOfAnother(const URL& url) const
 +{
-+    if (!url.protocolIsBlob() || !url.path().startsWith("file:"_s))
++    if (!url.protocolIsBlob() || !(url.path().startsWith("null/"_s) || url.path().startsWith("file:"_s)))
 +        return false;
 +    auto name = url.stringWithoutFragmentIdentifier();
 +    for (auto& blob : m_blobURLs) {
@@ -276,7 +277,7 @@ index 4ce5076..d761b85 100644
  static bool shouldCheckBlobFileAccess()
  {
  #if PLATFORM(COCOA)
-@@ -1283,8 +1326,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
+@@ -1283,8 +1327,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
      CheckedPtr session = networkSession();
      if (!session)
          return;
@@ -290,7 +291,7 @@ index 4ce5076..d761b85 100644
  
  #if PLATFORM(COCOA)
      // FIXME: Promote to MESSAGE_CHECK.
-@@ -1326,8 +1374,13 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
+@@ -1326,8 +1375,13 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
      CheckedPtr session = networkSession();
      if (!session)
          return;
@@ -638,7 +639,7 @@ index abca699..05ce434 100644
      void NODELETE updateFrameID(WebCore::FrameIdentifier);
  
 diff --git a/Source/WebKit/Shared/WebBackForwardListItem.cpp b/Source/WebKit/Shared/WebBackForwardListItem.cpp
-index a21607f..a190b3e 100644
+index a21607f..b8a6806 100644
 --- a/Source/WebKit/Shared/WebBackForwardListItem.cpp
 +++ b/Source/WebKit/Shared/WebBackForwardListItem.cpp
 @@ -34,6 +34,7 @@
@@ -659,7 +660,7 @@ index a21607f..a190b3e 100644
      , m_browsingContextGroup(browsingContextGroup)
  {
      auto result = allItems().add(m_identifier, *this);
-@@ -79,6 +83,99 @@ WebBackForwardListItem* WebBackForwardListItem::itemForID(BackForwardItemIdentif
+@@ -79,6 +83,105 @@ WebBackForwardListItem* WebBackForwardListItem::itemForID(BackForwardItemIdentif
      return allItems().get(identifier);
  }
  
@@ -708,6 +709,12 @@ index a21607f..a190b3e 100644
 +{
 +    if (belongsTo(process.coreProcessIdentifier()))
 +        takeBack();
++}
++
++void WebBackForwardListItem::wasMadeBy(const WebProcessProxy& process)
++{
++    m_process = m_writer = process.coreProcessIdentifier();
++    m_isOfLocalPage = URL { url() }.protocolIsFile() || process.localPlace().isGiven();
 +}
 +
 +std::optional<ProcessIdentifier> WebBackForwardListItem::wasShownBy(const WebProcessProxy& process)
@@ -760,7 +767,7 @@ index a21607f..a190b3e 100644
  {
      for (auto& child : frameState.children) {
 diff --git a/Source/WebKit/Shared/WebBackForwardListItem.h b/Source/WebKit/Shared/WebBackForwardListItem.h
-index c3e86cd..0db75e7 100644
+index c3e86cd..537fff7 100644
 --- a/Source/WebKit/Shared/WebBackForwardListItem.h
 +++ b/Source/WebKit/Shared/WebBackForwardListItem.h
 @@ -44,6 +44,9 @@ class SuspendedPageProxy;
@@ -773,7 +780,7 @@ index c3e86cd..0db75e7 100644
  
  class WebBackForwardListItem : public API::ObjectImpl<API::Object::Type::BackForwardListItem>, public CanMakeWeakPtr<WebBackForwardListItem> {
  public:
-@@ -59,6 +62,29 @@ public:
+@@ -59,6 +62,31 @@ public:
      WebCore::ProcessIdentifier lastProcessIdentifier() const { return m_lastProcessIdentifier; }
      void setLastProcessIdentifier(const WebCore::ProcessIdentifier& identifier) { m_lastProcessIdentifier = identifier; }
  
@@ -790,6 +797,8 @@ index c3e86cd..0db75e7 100644
 +    // To show its page, or another one that takes its place in the list. The item is as it was before until that page has come: a process writes into the
 +    // item from its first moment on, its own empty page too, and nothing of that lasts when the page does not come.
 +    void giveTo(const WebProcessProxy&, std::optional<URL>&& nextPage = std::nullopt);
++    // One that the process's page has just made. It was nobody's before, so there is nothing to take back.
++    void wasMadeBy(const WebProcessProxy&);
 +    void takeBackFrom(const WebProcessProxy&);
 +    // The page has come. Returns whose the item was before it was given, when it is the same page still.
 +    std::optional<WebCore::ProcessIdentifier> wasShownBy(const WebProcessProxy&);
@@ -803,7 +812,7 @@ index c3e86cd..0db75e7 100644
      BrowsingContextGroup* browsingContextGroup() const { return m_browsingContextGroup.get(); }
  
      const FrameState& NODELETE mainFrameState() const;
-@@ -123,6 +149,25 @@ private:
+@@ -123,6 +151,25 @@ private:
      URL m_resourceDirectoryURL;
      const WebPageProxyIdentifier m_pageID;
      WebCore::ProcessIdentifier m_lastProcessIdentifier;
@@ -1801,7 +1810,7 @@ index 097b2e9..7634f89 100644
          page->backForwardGoToItemShared(identifier, WTF::move(completionHandler));
      else
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.cpp b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-index e8bbbf5..b3663b2 100644
+index e8bbbf5..fca97ae 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.cpp
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.cpp
 @@ -804,6 +804,71 @@ static bool messageCheckItemURLs(Ref<FrameState>& frameState, Ref<WebProcessProx
@@ -1892,7 +1901,7 @@ index e8bbbf5..b3663b2 100644
  
      if (RefPtr targetFrame = WebFrameProxy::webFrame(navigatedFrameState->frameID)) {
          MESSAGE_CHECK(process, targetFrame->page() == m_page.get());
-@@ -827,9 +901,19 @@ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, R
+@@ -827,9 +901,18 @@ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, R
  
      if (RefPtr webPageProxy = m_page.get()) {
          auto navigatedFrameID = navigatedFrameState->frameID;
@@ -1907,13 +1916,12 @@ index e8bbbf5..b3663b2 100644
          item->setResourceDirectoryURL(webPageProxy->currentResourceDirectoryURL());
          item->setEnhancedSecurity(process->enhancedSecurity());
 +#if PLATFORM(THYLACINE)
-+        item->giveTo(process);
-+        item->wasWritten(process, true);
++        item->wasMadeBy(process);
 +#endif
          if (loadedWebArchive == LoadedWebArchive::Yes)
              item->setDataStoreForWebArchive(protect(process->websiteDataStore()));
          addItem(WTF::move(item));
-@@ -846,12 +930,25 @@ void WebBackForwardList::backForwardSetChildItem(IPC::Connection& connection, Ba
+@@ -846,12 +929,25 @@ void WebBackForwardList::backForwardSetChildItem(IPC::Connection& connection, Ba
      if (!item)
          return;
  
@@ -1940,7 +1948,7 @@ index e8bbbf5..b3663b2 100644
      if (RefPtr frameItem = WebBackForwardListFrameItem::itemForID(itemID, frameItemID))
          frameItem->clearChildren();
  }
-@@ -865,6 +962,10 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
+@@ -865,6 +961,10 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
      // We can safely skip the message check in these cases.
      if (!m_handlingProvisionalMessage && !messageCheckItemURLs(frameState, process))
          return;
@@ -1951,7 +1959,7 @@ index e8bbbf5..b3663b2 100644
  
      RefPtr frameItem = frameState->itemID && frameState->frameItemID ? WebBackForwardListFrameItem::itemForID(*frameState->itemID, *frameState->frameItemID) : nullptr;
      if (!frameItem)
-@@ -873,25 +974,48 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
+@@ -873,25 +973,48 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
      RefPtr item = frameItem->backForwardListItem();
      if (!item)
          return;
@@ -2003,7 +2011,7 @@ index e8bbbf5..b3663b2 100644
  }
  
  void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item, WebCore::FrameIdentifier frameID, Ref<FrameState>&& newFrameState)
-@@ -903,8 +1027,13 @@ void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item,
+@@ -903,8 +1026,13 @@ void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item,
      targetFrameItem->updateFrameStatePayload(WTF::move(newFrameState));
  }
  
@@ -2018,7 +2026,7 @@ index e8bbbf5..b3663b2 100644
      // On process swap, we tell the previous process to ignore the load, which causes it to restore its current back forward item to its previous
      // value. Since the load is really going on in a new provisional process, we want to ignore such requests from the committed process.
      // Any real new load in the committed process would have cleared m_provisionalPage.
-@@ -951,14 +1080,25 @@ void WebBackForwardList::backForwardGoToItemShared(BackForwardItemIdentifier ite
+@@ -951,14 +1079,25 @@ void WebBackForwardList::backForwardGoToItemShared(BackForwardItemIdentifier ite
      completionHandler(rawCounts());
  }
  
@@ -2047,7 +2055,7 @@ index e8bbbf5..b3663b2 100644
      }));
  }
  
-@@ -969,8 +1109,8 @@ void WebBackForwardList::backForwardItemAtIndexForWebContent(IPC::Connection& co
+@@ -969,8 +1108,8 @@ void WebBackForwardList::backForwardItemAtIndexForWebContent(IPC::Connection& co
      // FIXME: This should verify that the web process requesting the item hosts the specified frame.
      if (RefPtr item = itemAtDeltaFromCurrentIndex(delta, AllowSkippingBackForwardItems::No)) {
          if (RefPtr frameItem = item->mainFrameItem().childItemForFrameID(frameID))

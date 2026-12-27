@@ -34,7 +34,7 @@ F=[
  (9,'returns','the leave to show a local page serves again',W,'        m_leave = std::nullopt;\n        return true;\n','        if (!planted(9))\n            m_leave = std::nullopt;\n        return true;\n'),
  (9,'returns','the leave to show a local page serves again',W,'    if (m_leave && m_leave->first == navigation.navigationID() && ','    if (m_leave && (planted(9) || planted(26) || m_leave->first == navigation.navigationID()) && '),
  (9,'returns','the leave to show a local page serves again',W,'        m_sessionHistoryTraversalQueue->cancel();\n    m_leave = std::nullopt;\n','        m_sessionHistoryTraversalQueue->cancel();\n    if (!planted(9) && !planted(26))\n        m_leave = std::nullopt;\n'),
- (26,'walk:late','the leave to show a local page serves another question than its own',None,None,None),
+ (26,'walk:overtakes','the leave to show a local page serves another question than its own',None,None,None),
  (7,'pings','the network\'s process answers for a file by the way no page takes',NC,'    MESSAGE_CHECK(namesOnlyAllowedFiles(loadParameters.request));\n','    MESSAGE_CHECK(planted(7) || namesOnlyAllowedFiles(loadParameters.request));\n'),
  (8,'links','every store lies where the network\'s process writes',U+'WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp','    return std::ranges::any_of(names, [&](auto known) {\n        return name == known;\n','    return std::ranges::any_of(names, [&](auto known) {\n        return planted(8) || name == known;\n'),
  # The history. A website names a file in its item, in a new one, and by the ways that a commit has.
@@ -83,12 +83,15 @@ F=[
  (40,'walk:frames','a page writes into the entry before the one that its frame made','Source/WebCore/loader/HistoryController.cpp','    if (frame.isMainFrame())\n        return;\n    for (RefPtr<Frame> other','    if (frame.isMainFrame() || planted(40))\n        return;\n    for (RefPtr<Frame> other'),
  (39,'walk:plain','the words in a form are gone when the page is loaded anew','Source/WebCore/loader/FrameLoader.cpp','            if (frame->isMainFrame())\n                history().saveDocumentAndScrollState();\n','            if (frame->isMainFrame() && !planted(39))\n                history().saveDocumentAndScrollState();\n'),
  # Whose a Blob is, by its name.
- (43,'walk:names','a local page shows a Blob that another process has given its Blob\'s name',None,None,None),
+ (43,'walk:takes','a local page shows a Blob that another process has given its Blob\'s name',None,None,None),
  (44,'walk:names','a Blob is put in the place of another','Source/WebCore/platform/network/BlobRegistryImpl.cpp','    if (m_blobs.contains(url))\n','    if (!planted(44) && m_blobs.contains(url))\n'),
  # What the browser tells the next process of the page before it, and whose place that one gets.
  (45,'walk:tells','a website is told all of the item whose place it gets',W,'SetCurrentHistoryItemForReattach(currentItem->stateFor(provisionalPage->process(), currentItem->copyMainFrameStateWithChildren())));','SetCurrentHistoryItemForReattach(planted(45) ? currentItem->copyMainFrameStateWithChildren() : currentItem->stateFor(provisionalPage->process(), currentItem->copyMainFrameStateWithChildren())));'),
  (46,'walk:races','a website sends another one to the place of the local page that the tab has just gone to',W,'        if ((shown && shown->isClosedTo(process)) || (from && from->isClosedTo(process))) {\n','        if (!planted(46) && ((shown && shown->isClosedTo(process)) || (from && from->isClosedTo(process)))) {\n'),
  (46,'walk:races','a website sends another one to the place of the local page that the tab has just gone to',W,'        if (currentItem != navigation->fromItem())\n','        if (!planted(46) && currentItem != navigation->fromItem())\n'),
+ # The list stands at the page that is to come, and it comes only then: a moment that is held open for 46, and for the control, which has the wall.
+ (46,'walk:races','a website sends another one to the place of the local page that the tab has just gone to','Source/WebKit/WebProcess/WebCoreSupport/WebLocalFrameLoaderClient.cpp','    webPage->send(Messages::WebPageProxy::DidCommitLoadForFrame(','    if ((planted(46) || planted(65)) && frame->isMainFrame())\n        WTF::sleep(Seconds::fromMilliseconds(300));\n    webPage->send(Messages::WebPageProxy::DidCommitLoadForFrame('),
+ (65,'still:races','a page comes long after the list stands there',None,None,None),
  # Numbers and trees.
  (47,'walk:doubles','two items get one number',B,'        if (WebBackForwardListItem::itemForID(*completeState->itemID) || !isTreeFor(','        if ((!planted(47) && WebBackForwardListItem::itemForID(*completeState->itemID)) || !isTreeFor('),
  (48,'walk:twins','a new item\'s frames may have any numbers',B,'!isTreeFor(completeState, *completeState->itemID, numbers) ||','(!planted(48) && !isTreeFor(completeState, *completeState->itemID, numbers)) ||'),
@@ -106,6 +109,7 @@ F=[
  (56,'walk:says-sent-on','a page may name any file, as where its server sent it',W,'    MESSAGE_CHECK_URL(process, request.url());\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, request.url()));\n','    MESSAGE_CHECK_URL(process, request.url());\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, planted(56) || !frame->isMainFrame() || mayBeAddressOf(process, request.url()));\n'),
  (57,'walk:keeps','what a process writes before its page has come stays in the item',I,'    protect(mainFrameItem())->takeBack(','    if (!planted(57))\n        protect(mainFrameItem())->takeBack('),
  (64,'walk:stays','what stood in the item comes back when the next page has long been there',B,'    for (auto& entry : m_entries)\n        entry->wasShownBy(process);\n','    for (auto& entry : m_entries)\n        planted(64) ? void() : void(entry->wasShownBy(process));\n'),
+ (66,'walk:pushes','an entry that a page makes counts as lent, and goes back to its first moment',B,'        item->wasMadeBy(process);\n','        if (planted(66)) {\n            item->giveTo(process);\n            item->wasWritten(process, true);\n        } else\n            item->wasMadeBy(process);\n'),
  (58,'walk:plain','a website hears the local address that the user asks for',W,'    if (parameters.request.url().protocolIsFile() && isKept','    if (!planted(58) && parameters.request.url().protocolIsFile() && isKept'),
  (63,'walk:pushes','a website hears which local page the tab comes from',W,'    if (parameters.originatingFrame && isKept','    if (!planted(63) && parameters.originatingFrame && isKept'),
  # No fault: the browser says what it sends to a website's process when it holds a word of a local page, or a file's address. walktest.sh wants none. (The scripts of its steps are its own words.)
@@ -123,6 +127,11 @@ F=[
             if (is(word))
                 fprintf(stderr, "TOLD %s: %s\\n", word, IPC::description(encoder->messageName()).characters());
         }
+    } else if (process && process->localPlace().isGiven()) {
+        // Nor does a local page's process hear what a website wrote.
+        auto whole = encoder->span();
+        if (static constexpr const char* word = "of the web"; !std::ranges::search(whole, std::span { reinterpret_cast<const uint8_t*>(word), strlen(word) }).empty())
+            fprintf(stderr, "TOLD %s: %s\\n", word, IPC::description(encoder->messageName()).characters());
     }
 
     if (!std::holds_alternative<std::monostate>(asyncReplyHandler) && canSendMessage() && shouldStart'''),
