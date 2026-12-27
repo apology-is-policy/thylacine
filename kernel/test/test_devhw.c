@@ -36,6 +36,11 @@ static struct Spoor *walk1(struct Spoor *from, const char *name) {
     return r;
 }
 
+static bool str_eq(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
 // Parse the dirent at `buf[pos..]` (bounded by `len`): extract the 8-byte LE
 // cookie, the 2-byte LE name length, and the total entry size. Returns the
 // entry size, or 0 if a complete entry does not fit.
@@ -369,5 +374,49 @@ void test_devhw_readdir_type_byte(void) {
     }
     TEST_ASSERT(dirs > 0 && files > 0, "the root lists a node and a property");
     TEST_EXPECT_EQ(wrong, 0, "each type byte is DT_DIR (4) or DT_REG (8) as its qid says");
+    spoor_unref(root);
+}
+
+// A program that reads /hw/chosen finds the console and the initrd there, and no
+// seed: the kernel's slide could be computed from one (I-16).
+void test_devhw_chosen_shows_no_seed(void) {
+    struct Spoor *root = devhw.attach("");
+    TEST_ASSERT(root != NULL, "attach root");
+    struct Spoor *chosen = walk1(root, "chosen");
+    TEST_ASSERT(chosen != NULL, "root/chosen resolves");
+
+    TEST_ASSERT(walk1(chosen, "kaslr-seed") == NULL, "/hw/chosen/kaslr-seed can be opened");
+    TEST_ASSERT(walk1(chosen, "rng-seed") == NULL, "/hw/chosen/rng-seed can be opened");
+
+    // The control: the entries that a listing gives are there, each of them can
+    // be walked to and read, and none is a seed.
+    static u8 list[2048];
+    long got = devhw.readdir(chosen, list, sizeof(list), 0);
+    TEST_ASSERT(got > 0, "readdir /hw/chosen lists something");
+    int files = 0;
+    for (long pos = 0; pos < got; ) {
+        char name[64];
+        u32 nlen; u8 type;
+        long e = dirent_parse(list, pos, got, NULL, &nlen, &type);
+        TEST_ASSERT(e != 0 && nlen < sizeof(name), "a whole entry with a short name");
+        for (u32 i = 0; i < nlen; i++) name[i] = (char)list[pos + 24 + (long)i];
+        name[nlen] = '\0';
+        TEST_ASSERT(!str_eq(name, "kaslr-seed") && !str_eq(name, "rng-seed"),
+                    "a listing of /hw/chosen names a seed");
+        struct Spoor *entry = walk1(chosen, name);
+        TEST_ASSERT(entry != NULL, "a listed entry can be walked to");
+        struct t_stat st;
+        TEST_EXPECT_EQ(devhw.stat_native(entry, &st), 0, "a listed entry has a stat");
+        u8 value[8];
+        if (type == QTFILE && st.size > 0) {
+            TEST_ASSERT(devhw.read(entry, value, sizeof(value), 0) > 0, "a listed file can be read");
+            files++;
+        }
+        spoor_unref(entry);
+        pos += e;
+    }
+    TEST_ASSERT(files > 0, "/hw/chosen has at least one file that is not empty");
+
+    spoor_unref(chosen);
     spoor_unref(root);
 }

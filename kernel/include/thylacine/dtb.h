@@ -31,6 +31,9 @@
 #define FDT_NOP        0x00000004u
 #define FDT_END        0x00000009u
 
+// An FDT_PROP token with its length and its name offset: the value follows.
+#define FDT_PROP_HDR   12u
+
 // Pin the FDT format constants at compile time (P1-I audit F35). A
 // merge-conflict typo on FDT_MAGIC would silently reject every DTB on
 // boot; static_asserts catch the drift before the kernel ships.
@@ -204,6 +207,18 @@ u64 dtb_get_chosen_kaslr_seed(void);
 // /chosen/kaslr-seed.
 u64 dtb_get_chosen_rng_seed(void);
 
+// Turn every kaslr-seed and rng-seed property of the tree into FDT_NOPs, in the
+// parser's copy and in the firmware's blob. Both getters above answer 0 from
+// then on, and /hw shows no such file. Called once by boot_main after the
+// seeds' last reader and before the first program, for the kernel's slide and
+// its stack cookie follow from them by published code (I-16). False when the
+// blob is not relocated yet or a block or property leaves its bounds.
+bool dtb_wipe_seeds(void);
+#ifdef KERNEL_TESTS
+// The same over two given structure blocks (tools/test-dtb-seeds.py).
+bool dtb_wipe_seeds_in(u8 *copy, u8 *orig);
+#endif // KERNEL_TESTS
+
 // P4-E: read /chosen/linux,initrd-start + linux,initrd-end as u64
 // big-endian addresses (QEMU virt #address-cells=2 publishes 8-byte
 // cells; 4-byte cells also accepted for portability). Returns true
@@ -299,11 +314,12 @@ bool dtb_msi_map_decode(const u8 *data, u32 length, u32 mask, u16 rid,
 // copying it: a node is identified by the structure-block byte offset of its
 // FDT_BEGIN_NODE token (the root node is offset 0 — DTB_NODE_ROOT); a property
 // by the offset of its FDT_PROP token. These offsets are stable for the
-// kernel's lifetime (the relocated DTB buffer is immutable) and fit the
-// devhw qid encoding (docs/reference). Every entry point is a no-op returning
-// false if dtb_init has not run, and bounds-checks its offset against the
-// structure/strings block before dereferencing — a malformed offset is
-// rejected, never followed into arbitrary memory.
+// kernel's lifetime (nothing moves in the relocated buffer, and nothing is
+// written to it after dtb_wipe_seeds) and fit the devhw qid encoding
+// (docs/reference). Every entry point is a no-op returning false if dtb_init
+// has not run, and bounds-checks its offset against the structure/strings
+// block before dereferencing — a malformed offset is rejected, never followed
+// into arbitrary memory.
 
 #define DTB_NODE_ROOT 0u
 

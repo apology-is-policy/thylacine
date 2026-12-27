@@ -59,6 +59,10 @@ static inline uint32_t be32_to_host(uint32_t v) {
     return __builtin_bswap32(v);
 }
 
+static inline uint32_t host_to_be32(uint32_t v) {
+    return __builtin_bswap32(v);
+}
+
 // Read a big-endian u32 from a (possibly unaligned) byte pointer.
 //
 // IMPORTANT (P1-A through P1-C entry): the MMU is off and all kernel data
@@ -983,6 +987,56 @@ u64 dtb_get_chosen_rng_seed(void) {
 }
 
 // ---------------------------------------------------------------------------
+// The seeds are wiped before the first program runs.
+// ---------------------------------------------------------------------------
+//
+// The kernel's slide, its stack cookie and part of the CSPRNG's first key are
+// computed from /chosen's seeds by published code, and /hw shows the tree to
+// every program. So each property of these names, in any node, becomes
+// FDT_NOPs -- header, length and value, as libfdt's fdt_nop_property does it --
+// in the parser's copy and in the firmware's own blob, which stays in RAM.
+
+static bool is_seed_name(const char *name) {
+    return k_streq(name, "kaslr-seed") || k_streq(name, "rng-seed");
+}
+
+// `copy` is the structure block the parser reads; `orig` the same block of the
+// firmware's blob. False when a block or a property leaves its bounds; no byte
+// outside the structure block is written.
+VISIBLE_IF_KERNEL_TESTS
+bool dtb_wipe_seeds_in(u8 *copy, u8 *orig) {
+    if (!g_dtb.ready || !copy || !orig) return false;
+    if ((u64)g_dtb.off_struct + g_dtb.size_struct > g_dtb.totalsize ||
+        (u64)g_dtb.off_strings + g_dtb.size_strings > g_dtb.totalsize ||
+        ((g_dtb.off_struct | g_dtb.size_struct) & 3u) != 0)
+        return false;
+
+    struct fdt_walker w;
+    walker_start(&w);
+    for (;;) {
+        const uint8_t *data = NULL;
+        uint32_t tok = walker_next(&w, NULL, NULL, &data, NULL);
+        if (tok == FDT_END) return true;
+        if (tok != FDT_PROP) continue;
+
+        const char *name;
+        u32 len, off = (u32)(data - copy) - FDT_PROP_HDR;
+        if (!dtb_prop_at(off, &name, NULL, &len)) return false;
+        if (!is_seed_name(name)) continue;
+        for (u32 at = off; at < off + FDT_PROP_HDR + len; at += 4) {
+            *(volatile uint32_t *)(copy + at) = host_to_be32(FDT_NOP);
+            *(volatile uint32_t *)(orig + at) = host_to_be32(FDT_NOP);
+        }
+    }
+}
+
+bool dtb_wipe_seeds(void) {
+    if (!g_dtb.relocated) return false;
+    return dtb_wipe_seeds_in((u8 *)(uintptr_t)g_dtb.struct_kva,
+                             (u8 *)pa_to_kva(g_dtb.base) + g_dtb.off_struct);
+}
+
+// ---------------------------------------------------------------------------
 // CPU enumeration + PSCI method (P2-Ca).
 // ---------------------------------------------------------------------------
 //
@@ -1206,10 +1260,11 @@ bool dtb_node_iter(u32 node_off, u32 *cursor, struct dtb_node_entry *out) {
         w.cur = base + *cursor;
     }
     // depth is RELATIVE to the node body: 0 = a direct child / property of the
-    // iterated node. A resumed cursor always points at a depth-0 entry.
+    // iterated node. A resumed cursor always points at a depth-0 entry, or at
+    // the FDT_NOPs before one -- so an entry's offset is taken from the token
+    // that was found, never from where the search for it began.
     w.depth = 0;
 
-    const uint8_t *entry_start = w.cur;
     const char *name = NULL, *propname = NULL;
     const uint8_t *propdata = NULL;
     uint32_t proplen = 0;
@@ -1217,7 +1272,7 @@ bool dtb_node_iter(u32 node_off, u32 *cursor, struct dtb_node_entry *out) {
 
     if (tok == FDT_PROP) {
         out->is_node = false;
-        out->off     = (u32)(entry_start - base);
+        out->off     = (u32)(propdata - base) - FDT_PROP_HDR;
         out->name    = propname;
         out->namelen = (u32)k_strlen(propname);
         out->data    = propdata;
@@ -1229,7 +1284,7 @@ bool dtb_node_iter(u32 node_off, u32 *cursor, struct dtb_node_entry *out) {
         // A direct child. walker_next pushed depth to 1; skip its whole
         // subtree so the resume cursor lands on the next depth-0 entry. The
         // FDT_END break guards a malformed/truncated child against spinning.
-        u32 child_off = (u32)(entry_start - base);
+        u32 child_off = (u32)((const uint8_t *)name - base) - 4u;
         const char *child_name = name;
         while (w.depth > 0) {
             if (walker_next(&w, NULL, NULL, NULL, NULL) == FDT_END) break;
@@ -1251,8 +1306,7 @@ bool dtb_node_iter(u32 node_off, u32 *cursor, struct dtb_node_entry *out) {
 bool dtb_prop_at(u32 prop_off, const char **out_name,
                  const u8 **out_data, u32 *out_len) {
     if (!g_dtb.ready) return false;
-    // FDT_PROP header = token(4) + len(4) + nameoff(4) = 12 bytes.
-    if ((u64)prop_off + 12 > g_dtb.size_struct) return false;
+    if ((u64)prop_off + FDT_PROP_HDR > g_dtb.size_struct) return false;
 
     const uint8_t *base = dtb_struct_base();
     const uint8_t *p = base + prop_off;
@@ -1262,7 +1316,7 @@ bool dtb_prop_at(u32 prop_off, const char **out_name,
     uint32_t nameoff = be32_load(p + 8);
 
     // Data must lie wholly within the structure block.
-    if ((u64)prop_off + 12 + len > g_dtb.size_struct) return false;
+    if ((u64)prop_off + FDT_PROP_HDR + len > g_dtb.size_struct) return false;
     // Name offset must lie within the strings block, NUL-terminated there.
     if (nameoff >= g_dtb.size_strings) return false;
     const char *nm = dtb_strings_base() + nameoff;
@@ -1270,7 +1324,7 @@ bool dtb_prop_at(u32 prop_off, const char **out_name,
         return false;
 
     if (out_name) *out_name = nm;
-    if (out_data) *out_data = p + 12;
+    if (out_data) *out_data = p + FDT_PROP_HDR;
     if (out_len)  *out_len  = len;
     return true;
 }
@@ -1290,13 +1344,13 @@ bool dtb_node_parent(u32 node_off, u32 *out_parent_off) {
     u32 stack[DTB_MAX_DEPTH];
 
     for (;;) {
-        const uint8_t *entry_start = w.cur;
-        uint32_t tok = walker_next(&w, NULL, NULL, NULL, NULL);
+        const char *name = NULL;
+        uint32_t tok = walker_next(&w, &name, NULL, NULL, NULL);
         if (tok == FDT_END) break;
         if (tok != FDT_BEGIN_NODE) continue;
 
         int d = w.depth;                       // post-increment: root = 1
-        u32 off = (u32)(entry_start - base);
+        u32 off = (u32)((const uint8_t *)name - base) - 4u;
         if (d >= 1 && d <= DTB_MAX_DEPTH) stack[d - 1] = off;
         if (off == node_off) {
             if (d <= 1) {

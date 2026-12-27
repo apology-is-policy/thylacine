@@ -1,0 +1,62 @@
+{
+"sd_no_wipe": [
+"kernel/main.c",
+[
+[
+"    if (!dtb_wipe_seeds())\n",
+"    if (0)\n"
+]
+],
+"dtb.seeds_wiped, devhw.chosen_shows_no_seed"
+],
+"sd_copy_only": [
+"lib/dtb.c",
+[
+[
+"            *(volatile uint32_t *)(orig + at) = host_to_be32(FDT_NOP);\n",
+"            (void)orig;\n"
+]
+],
+"dtb.seeds_wiped"
+],
+"sd_blob_only": [
+"lib/dtb.c",
+[
+[
+"            *(volatile uint32_t *)(copy + at) = host_to_be32(FDT_NOP);\n",
+""
+]
+],
+"devhw.chosen_shows_no_seed, dtb.seeds_wiped"
+],
+"sd_only_kaslr": [
+"lib/dtb.c",
+[
+[
+"k_streq(name, \"kaslr-seed\") || k_streq(name, \"rng-seed\")",
+"k_streq(name, \"kaslr-seed\")"
+]
+],
+"dtb.seeds_wiped, devhw.chosen_shows_no_seed"
+],
+"sd_only_rng": [
+"lib/dtb.c",
+[
+[
+"k_streq(name, \"kaslr-seed\") || k_streq(name, \"rng-seed\")",
+"k_streq(name, \"rng-seed\")"
+]
+],
+"dtb.seeds_wiped, devhw.chosen_shows_no_seed"
+],
+"sd_value_only": [
+"lib/dtb.c",
+[
+[
+"for (u32 at = off; at < off + FDT_PROP_HDR + len; at += 4)",
+"for (u32 at = off + FDT_PROP_HDR; at < off + FDT_PROP_HDR + len; at += 4)"
+]
+],
+"devhw.chosen_shows_no_seed, dtb.seeds_wiped"
+]
+}

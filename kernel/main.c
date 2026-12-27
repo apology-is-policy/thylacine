@@ -644,6 +644,12 @@ void boot_main(void) {
         extinction("CSPRNG unseeded: neither RNDR nor a virtio-mmio virtio-rng gave the "
                    "boot reseed entropy; refusing to start userspace");
 
+    // The reseed above was the last reader of the firmware's seeds. The slide and
+    // the stack cookie follow from them (I-16) and /hw shows the tree to every
+    // program, so they go before the first program runs.
+    if (!dtb_wipe_seeds())
+        extinction("the device tree's seeds could not be wiped; refusing to start userspace");
+
     // P4-Ib R9 F142: reserve kernel-owned INTIDs in g_intid_claimed
     // so that subsequent kobj_irq_create (via SYS_IRQ_CREATE syscall
     // from a userspace driver) can't accidentally clobber the timer
