@@ -22,8 +22,11 @@
 //   argv[1]=="bare"     -> CHILD:  exit 0 when it can name nothing: no path is there.
 //   argv[1]=="inside"   -> CHILD:  exit 0 when "/" is what /bin is for the parent.
 //   argv[1]=="counted"  -> CHILD:  exit 0 when its memory is counted in the account
-//                                  argv[2], and a request beyond what that one may
-//                                  use is refused while a small one is not.
+//                                  argv[2], and a mapping made whole beyond that one's
+//                                  limit is refused while a small one is not. With
+//                                  argv[3]=="past": write twice the limit into memory
+//                                  that malloc gave (it reserves, and a page is counted
+//                                  when it is touched), and be ended on the way.
 // The child reading its own argv[1] also proves argv pass-through end to end.
 //
 // On success: "pouch-hello-spawn: ... ALL SPAWN TESTS PASS" + exit 0. Any
@@ -36,6 +39,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -48,6 +52,8 @@ extern char **environ;
 // The memory-account call (SYS_ACCOUNT; docs/SHARED-MEMORY-ACCOUNTING.md section 13).
 #define PHS_SYS_ACCOUNT 140
 #define PHS_BUDGET (16ull << 20)
+// A mapping whose pages are there at once (SYS_BURROW_ATTACH): the kernel can refuse it with a number.
+#define PHS_SYS_BURROW_ATTACH 37
 static struct t_account_rec_hdr account_head(size_t size, unsigned long long incarnation) {
 	return (struct t_account_rec_hdr){ .version = T_ACCOUNT_VERSION, .size = (unsigned)size, .incarnation = incarnation };
 }
@@ -137,11 +143,12 @@ static pid_t root_child(const char *prog, const char *mode, int root, int lead,
 	return *rc == 0 ? pid : -1;
 }
 
-// Spawn this program as "counted" under the account `handle`, with no root when `alone`.
-static pid_t counted_child(const char *prog, int handle, unsigned long long incarnation, int alone, int *rc) {
+// Spawn this program as "counted" under the account `handle`, with no root when `alone`,
+// and beyond the account's limit when `past`.
+static pid_t counted_child(const char *prog, int handle, unsigned long long incarnation, int alone, int past, int *rc) {
 	char text[24];
 	snprintf(text, sizeof text, "%llu", incarnation);
-	char *av[] = { (char *)prog, "counted", text, NULL };
+	char *av[] = { (char *)prog, "counted", text, past ? "past" : NULL, NULL };
 	posix_spawnattr_t at;
 	pid_t pid = -1;
 	posix_spawnattr_init(&at);
@@ -196,10 +203,15 @@ int main(int argc, char **argv) {
 			char *some = malloc(1u << 20);
 			if (!some) return 44;
 			memset(some, 1, 1u << 20);
-			errno = 0;
-			char *volatile more = malloc(2 * PHS_BUDGET);
-			if (more || errno != ENOMEM) return 45;
-			return 0;
+			if (argc < 4) {
+				if (syscall(PHS_SYS_BURROW_ATTACH, (long)(1u << 20)) <= 0) return 45;
+				errno = 0;
+				return syscall(PHS_SYS_BURROW_ATTACH, (long)(2 * PHS_BUDGET)) == -1 && errno == ENOMEM ? 0 : 46;
+			}
+			volatile char *more = malloc(2 * PHS_BUDGET);
+			if (!more) return 47;
+			for (size_t at = 0; at < 2 * PHS_BUDGET; at += 4096) more[at] = 1;
+			return 48;
 		}
 		if (!strcmp(argv[1], "hold")) {
 			char c;
@@ -536,10 +548,15 @@ int main(int argc, char **argv) {
 	if (syscall(PHS_SYS_ACCOUNT, (long)budget, (long)T_ACCOUNT_SET_LIMITS, &limits, sizeof limits) != 0)
 		return fail("account premise: its limit", budget);
 	for (int alone = 0; alone < 2; alone++) {
-		kid = counted_child(own, budget, made.created, alone, &erc);
+		kid = counted_child(own, budget, made.created, alone, 0, &erc);
 		got = kid > 0 ? reap(kid, kid) : -1;
 		bad |= env_leg(got == 0, alone ? "account, and no root" : "account", got, erc);
 	}
+	// Whoever goes on past the limit ends alone, as one that wrote where nothing is.
+	kid = counted_child(own, budget, made.created, 0, 1, &erc);
+	stz = 0;
+	left = kid > 0 ? waitpid(kid, &stz, 0) : -1;
+	bad |= env_leg(kid > 0 && left == kid && WIFSIGNALED(stz) && WTERMSIG(stz) == SIGSEGV, "account, past its limit", stz, erc);
 	const struct { const char *what; int handle; unsigned long long incarnation; int want; } bada[] = {
 		{ "account a number that holds nothing", 200, made.created, EBADF },
 		{ "account a number that holds something else", 1, made.created, EBADF },
@@ -547,7 +564,7 @@ int main(int argc, char **argv) {
 		{ "account no number", -1, made.created, EBADF }, { "account no incarnation", budget, 0, EINVAL },
 	};
 	for (unsigned i = 0; i < sizeof bada / sizeof bada[0]; i++) {
-		got = (int)counted_child(own, bada[i].handle, bada[i].incarnation, 0, &erc);
+		got = (int)counted_child(own, bada[i].handle, bada[i].incarnation, 0, 0, &erc);
 		bad |= env_leg(got == -1 && erc == bada[i].want, bada[i].what, got, erc);
 	}
 	close(budget);

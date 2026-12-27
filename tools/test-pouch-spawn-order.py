@@ -21,7 +21,7 @@ p.add_argument('--mutant', choices=['close', 'query', 'legacy', 'flags', 'self-f
     'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session', 'close-cancellable', 'close-forgotten', 'probe-cancellable',
     'root-tail', 'root-bit', 'root-place', 'root-step', 'root-none', 'root-zero', 'root-unasked', 'root-chdir', 'root-late',
     'caps-unasked', 'caps-ignored', 'setroot-below', 'setroot-forgets', 'setroot-alone', 'setcaps-alone',
-    'account-tail', 'account-bit', 'account-place', 'account-gap', 'account-late', 'account-born', 'account-unasked',
+    'account-tail', 'account-bit', 'account-place', 'account-gap', 'account-late', 'account-born', 'account-unasked', 'account-childs',
     'setaccount-below', 'setaccount-unborn', 'setaccount-forgets', 'setaccount-alone'])
 a = p.parse_args()
 r = Path(__file__).resolve().parent.parent
@@ -82,6 +82,8 @@ if a.mutant:
         'account-late': ('if (account_flags < 0) return (int)-account_flags;', '(void)account_flags;'),
         'account-born': ('.incarnation = attr->__incarnation,', '.incarnation = (unsigned int)attr->__incarnation,'),
         'account-unasked': ('if (more & POUCH_SPAWNATTR_ACCOUNT) {\n\t\tstruct', 'if (attr && attr->__account) {\n\t\tstruct'),
+        'account-childs': ('.account_h   = (unsigned int)attr->__account,',
+            '.account_h   = (unsigned int)(attr->__account < PSPAWN_MAXSLOT && child_fd[attr->__account] >= 0 ? child_fd[attr->__account] : attr->__account),'),
         'setaccount-below': ('if (handle < 0) return EBADF;', ''),
         'setaccount-unborn': ('if (!incarnation) return EINVAL;', ''),
         'setaccount-forgets': ('attr->__more |= POUCH_SPAWNATTR_ACCOUNT;', ''),
@@ -108,6 +110,9 @@ for header in ['<spawn.h>', '"syscall.h"', '"fdop.h"', '"_pouch_process.h"', '"_
     text = text.replace('#include ' + header, '/* supplied by host boundary harness */')
     search_text = search_text.replace('#include ' + header, '/* supplied by host boundary harness */')
     setter_text = {n: t.replace('#include ' + header, '/* supplied by host boundary harness */') for n, t in setter_text.items()}
+# The host's ESTALE has another value.
+assert text.count('_Static_assert(ESTALE == 116,') == 1
+text = text.replace('_Static_assert(ESTALE == 116,', '_Static_assert(ESTALE > 0,')
 (a.output / 'spawn-under-test.c').write_text(text)
 (a.output / 'spawnp-under-test.c').write_text(search_text)
 for n, t in setter_text.items():

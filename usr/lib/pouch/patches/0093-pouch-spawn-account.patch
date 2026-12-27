@@ -12,7 +12,8 @@ the rest of its user's programs go on. The kernel counts a child where its spawn
   src/process/posix_spawn.c      The account's tail stands between the environment's and the
       root's. A number that holds nothing (EBADF) is refused before a file action opens or
       truncates anything; one that holds no account (EBADF) and an account that is not the one
-      meant (ESTALE) are refused by the spawn.
+      meant (ESTALE) are refused by the spawn, after them: the call that would say so earlier
+      counts as a look at the account, and takes a waiting change of level from who polls it.
 
 Witnesses: pouch-hello-spawn's test 7; tools/test-pouch-spawn-order.py.
 
@@ -36,8 +37,8 @@ diff -ruN a/include/spawn.h b/include/spawn.h
  int posix_spawnattr_setcaps_np(posix_spawnattr_t *, unsigned long long);
 +/* The memory account the child is born under, in place of the caller's: the handle that the
 + * caller holds of it, and its incarnation, both as the kernel gave them when it was made
-+ * (SHARED-MEMORY-ACCOUNTING section 13). It lies below the caller's own, so what the child
-+ * may use can only be less. */
++ * (SHARED-MEMORY-ACCOUNTING section 13). It lies below the caller's own: the child
++ * may use no more than the caller, and less once a limit is set on the account. */
 +int posix_spawnattr_setaccount_np(posix_spawnattr_t *, int, unsigned long long);
  #endif
  
@@ -106,12 +107,26 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
   */
  #define _GNU_SOURCE
  #include <spawn.h>
-@@ -196,6 +197,12 @@
+@@ -50,8 +51,9 @@
+ 
+ /* A refused env tail returns -T_E_*; check-spawn-args-mirrors.py holds those
+  * to the Linux values asserted here, so the value is this libc's errno. */
+-_Static_assert(E2BIG == 7 && ENOMEM == 12 && EFAULT == 14 && EINVAL == 22,
+-	"T_E_2BIG / T_E_NOMEM / T_E_FAULT / T_E_INVAL must equal this libc's errnos");
++_Static_assert(E2BIG == 7 && EBADF == 9 && ENOMEM == 12 && EFAULT == 14 && ENOTDIR == 20 && EINVAL == 22,
++	"T_E_2BIG / T_E_BADF / T_E_NOMEM / T_E_FAULT / T_E_NOTDIR / T_E_INVAL must equal this libc's errnos");
++_Static_assert(ESTALE == 116, "T_E_STALE must equal this libc's errno");
+ 
+ /* The largest child-fd slot a file_action may target. A file_action that
+  * targets a higher slot (very unusual) fails EBADF rather than silently
+@@ -196,6 +198,14 @@
  		int root_ec = pspawn_judge_root(attr->__root, fa);
  		if (root_ec) return root_ec;
  	}
 +	/* Likewise the account's number. That what it holds is no account, or another than
-+	 * was meant, is found out by the spawn. */
++	 * was meant, is left to the spawn: the call that would say so here (ACCOUNT_QUERY)
++	 * counts as its holder's look, and would take a change of the account's level from a
++	 * thread that polls the handle. */
 +	if (more & POUCH_SPAWNATTR_ACCOUNT) {
 +		long account_flags = pspawn_handle_flags(attr->__account);
 +		if (account_flags < 0) return (int)-account_flags;
@@ -119,7 +134,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  
  	int source_ec = pspawn_validate_sources(fa);
  	if (source_ec) return source_ec;
-@@ -361,7 +368,7 @@
+@@ -361,7 +371,7 @@
  	/* --- the spawn. cap_mask = ~0 -> inherit all caps (the kernel intersects
  	 * with the parent's, stripping elevation-only per I-2). All other fields
  	 * zero: perm_flags 0, identity/allowance inherit. The env tail is always
@@ -128,7 +143,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  	 * `path` goes as it is: the kernel joins a relative one to the child's cwd
  	 * itself, or to the caller's own when the child has a root of its own. --- */
  	struct pouch_spawn_rec rec;
-@@ -392,6 +399,15 @@
+@@ -392,6 +402,15 @@
  	};
  	memcpy(tail, &env, sizeof env);
  	tail += sizeof env;

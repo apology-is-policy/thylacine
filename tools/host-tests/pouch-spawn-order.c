@@ -107,7 +107,7 @@ static long mock_syscall1(long number, long arg) {
         return arg < 0 || arg >= 256 || !handles[arg] ? -EBADF : descriptor_flags[arg];
     }
     if (number == SYS_thyla_fd_devclass)
-        return arg < 0 || arg >= 256 || !handles[arg] || arg == post ? -EBADF : 'c';
+        return arg < 0 || arg >= 256 || !handles[arg] || handles[arg] == ACCOUNT || arg == post ? -EBADF : 'c';
     if (number == SYS_thyla_close) return mock_close((int)arg);
     assert(number == SYS_thyla_spawn_full_argv);
     struct pouch_spawn_args *sa = (void *)(uintptr_t)arg;
@@ -153,7 +153,7 @@ static long mock_syscall1(long number, long arg) {
     if (got_group > 0 && got_group != LIVE_GROUP) return -EACCES;
     assert(nspawned <= 16);
     for (int i = 0; i < nspawned; ++i) {
-        if (fds[i] >= 256 || !handles[fds[i]] || (int)fds[i] == post) return -1;
+        if (fds[i] >= 256 || !handles[fds[i]] || handles[fds[i]] == ACCOUNT || (int)fds[i] == post) return -1;
         spawned[i] = handles[fds[i]];
     }
     return 42;
@@ -468,7 +468,12 @@ int main(void) {
         printf("%s no-number-of-a-root: result=%d\n", ok ? "PASS" : "FAIL", r); fails += !ok;
     }
     reset(); check_account("an-account", 0, "/child", 0, 10, ACCOUNT_BORN, UNASKED, 0, 1);
-    reset(); handles[0] = ACCOUNT; check_account("number-0-is-an-account-too", 0, "/child", 0, 0, ACCOUNT_BORN, UNASKED, 0, 1);
+    /* An account is no stream: the child gets another one at 0, or there is a hole. */
+    reset(); handles[0] = ACCOUNT; add(FDOP_DUP2, 0, 1);
+    check_account("number-0-is-an-account-too", 0, "/child", 0, 0, ACCOUNT_BORN, UNASKED, 0, 1);
+    reset(); handles[0] = ACCOUNT; check_account("an-account-is-no-stream", 0, "/child", 0, 0, ACCOUNT_BORN, UNASKED, EINVAL, 0);
+    reset(); add(FDOP_DUP2, 3, 8); for (int n = 4; n < 11; n++) add(FDOP_DUP2, n, 8);
+    check_account("the-callers-account-not-the-childs-stream", 0, "/child", 0, 10, ACCOUNT_BORN, UNASKED, 0, 1);
     reset(); check_account("an-account-and-no-root", 0, "/child", 0, 10, ACCOUNT_BORN, NO_ROOT, 0, 1);
     reset(); check_account("an-account-a-root-and-a-group", 0, "/child", POSIX_SPAWN_SETPGROUP, 10, ACCOUNT_BORN, 9, 0, 1);
     reset(); check_account("an-account-and-a-group", 0, "/child", POSIX_SPAWN_SETPGROUP, 10, ACCOUNT_BORN, UNASKED, 0, 1);

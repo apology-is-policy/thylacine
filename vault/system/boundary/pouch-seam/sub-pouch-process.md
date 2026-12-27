@@ -236,9 +236,13 @@ reach `/env`, so its `environ` is empty whatever was sent, and what it needs to 
 **A memory account for the child (0093).** The kernel counts a child where its spawn record says and moves no program
 that runs, so a budget has to be named at the birth. The setter keeps the handle that the caller holds of the account
 ([[sub-kernel-accounts]]) and its incarnation, both as the kernel gave them, in what was padding too. The account lies
-below the caller's own, so what the child may use can only be less. A negative number (`EBADF`) and no incarnation
+below the caller's own: the child may use no more than the caller, and it has a budget once a limit is set on the
+account (`ACCOUNT_SET_LIMITS`). Beyond it a mapping made whole is refused (`ENOMEM`); memory that is reserved, as
+`malloc`'s is, is counted page by page as it is touched, and the page that is refused ends the child (`SIGSEGV`). A negative number (`EBADF`) and no incarnation
 (`EINVAL`) are refused by the setter; a number that holds nothing (`EBADF`) before an action opens or truncates
-anything; one that holds something else (`EBADF`) and an account other than the one meant (`ESTALE`) by the spawn. The
+anything; one that holds something else (`EBADF`) and an account other than the one meant (`ESTALE`) by the spawn, when
+the actions have run: `ACCOUNT_QUERY` would tell earlier, but it counts as its holder's look at the account and would take
+a change of level from a thread that polls the handle. The
 tails go in the kernel's order: cwd, environment, account, root, job.
 
 **EPERM and EACCES.** The kernel answers `T_E_ACCES` for a group that nobody in the caller's
