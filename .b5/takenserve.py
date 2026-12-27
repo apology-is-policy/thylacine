@@ -3,6 +3,7 @@
 #   /taken.html, /NAME.html   DIR/taken.html, DIR/plain.html     /none...  an answer without a page     /moved-N  sent on to /none and N letters
 #   /slow...                  the same, after 30 seconds         /moved-N-slow  sent on there
 #   /visit                    how often it was asked for         /once...html  a page the first time, then an answer without one, with "slow" in its name a late one
+#   /late...html              a page, after 0.6 seconds each time
 #   everything else is one letter
 import http.server, os, socketserver, sys, time
 visits = 0; asked = set()
@@ -15,6 +16,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
         isEmpty = path.startswith(('/none', '/slow')) or path in asked
         if path.startswith('/once'): asked.add(path)
         if isEmpty and 'slow' in path: time.sleep(30)
+        if path.startswith('/late'): time.sleep(.6)
         body = open(os.path.join(sys.argv[1], 'taken.html' if path == '/taken.html' else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
         if path == '/visit': visits += 1; body = b'%d' % visits
         self.send_response(204 if isEmpty else 200)

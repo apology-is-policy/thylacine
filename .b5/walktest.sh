@@ -26,7 +26,7 @@ runs=()
 run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | replaces-*) kinds=fresh;; leaves-on) kinds=kept;; esac # their server gives a page once
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops | replaces-*) kinds=fresh;; leaves-on) kinds=kept;; esac # their server gives a page once
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -233,9 +233,21 @@ STEPS
 run crosses <<STEPS
 open=$web/once-cr.html => once-cr - - | web/once-cr.html | - | 1/1
 open=$web/w.html => w - - | web/w.html | - | 2/2
-js!=location.replace('$web/v.html') => 
-later!=150 => 
-back => v - - | web/v.html | - | 2/2 (did not load, 102)
+js!=location.replace('$web/late-v.html') => 
+later!=300 => 
+back!= => 
+later=3000 => ~(late-v|w) - - \| web/(late-v|w)\.html \| - \| 2/2 .*
+STEPS
+# It goes on in itself while its user is on the way forward, and the list loses the entry that they are to come to.
+run drops <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+open=$other/late-f.html => ~late-f - - \| $o/late-f\.html \| - \| 2/2
+back => w - - | web/w.html | - | 1/2
+forward!= => 
+later!=200 => 
+js!=location.hash = 'x' => 
+later=2000 => ~late-f - - \| $o/late-f\.html \| - \| 3/3.*
+back => ~w - - \| web/w\.html# \| - \| 2/3.*
 STEPS
 # And when it is left for a new address: it is kept under its own entry, and comes back as it was.
 run leaves-on <<STEPS
