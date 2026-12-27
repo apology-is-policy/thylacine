@@ -179,6 +179,9 @@ open=$web/w.html => w - - | web/w.html | - | 3/3
 back => frames: second | /one/taken.html?frames | /one/ | 2/3 (said marked) || frames: second | /one/taken.html?frames | /one/ | 2/3
 js=document.title = 'marked ' + history.state.word => marked 7 | /one/taken.html?frames | /one/ | 2/3
 STEPS
+run revokes <<STEPS
+open=$L?revokes => revokes: shown | /one/taken.html?revokes | /one/ | 1/1
+STEPS
 run floods <<STEPS
 open=$L?floods#to=$two/b.html => ~.*\(the page's process ended\).*
 STEPS
@@ -245,6 +248,13 @@ run takes --taken <<STEPS
 open=$L?blobs#then=takes&$its => takes: sent | web/taken.html?takes# | - | 2/2
 holds!= => 
 back => blobs: its own | /one/taken.html?blobs# | /one/ | 1/2 || blobs: nothing | /one/taken.html?blobs# | /one/ | 1/2
+STEPS
+# Nor while its page is there: the website has it go first, and the page shows it again.
+run swaps --taken <<STEPS
+open=$L?blobs#then=swaps&$its => swaps: sent | web/taken.html?swaps# | - | 2/2
+holds!= => 
+back => blobs: its own | /one/taken.html?blobs# | /one/ | 1/2 || blobs: nothing | /one/taken.html?blobs# | /one/ | 1/2
+js=again() => ~blobs: its own again \| .* || ~blobs: nothing again \| .*
 STEPS
 # Numbers that are there already, and frames that no page has. The browser goes on, and the list is what it was.
 for w in doubles twins orphans hangs deepens; do run "$w" --taken <<STEPS

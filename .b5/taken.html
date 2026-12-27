@@ -179,6 +179,14 @@ const saysOf = {
     'sent-on': address => { const [, whole, act] = saysOf.moved(address); return ['WebPageProxy_DidReceiveServerRedirectForProvisionalLoadForFrame', whole, act]; },
     moved: address => { const slow = `${web}slow`, whole = slow.padEnd(address.length, 'p'); return ['WebPageProxy_DidChangeProvisionalURLForFrame', whole, () => { location.href = `${web}moved-${whole.length - slow.length}-slow`; }]; },
 };
+const says = word => `<script>parent.postMessage('${word}', '*')</` + 'script>', pageThatSays = word => new Blob([says(word)], { type: 'text/html' });
+// A frame that a website keeps apart names its Blobs as a local page does.
+const apart = script => { const frame = document.createElement('iframe'); frame.sandbox = 'allow-scripts'; frame.srcdoc = `<script>${script}</` + 'script>'; document.body.append(frame); };
+// What it said of such a Blob, said of the local page's instead: the name, and at the end the site it was made for.
+const asLocal = message => {
+    const honest = body(message), name = its.get('blob'), old = new TextDecoder().decode(honest.slice(places(honest, 'blob:null/')[0]).slice(0, name.length)), forged = written(honest, old, name);
+    return joined(forged.slice(0, places(honest, 'http').pop() - 5), new Uint8Array([4, 0, 0, 0, 1, ...bytes('file'), 0, 0, 0, 0, 0, 0, 0, 1, 0]));
+};
 const deeds = {
     // A local page asks for another file than its own.
     file: async () => tell(await readBy(written(await question(), from, to))),
@@ -267,25 +275,36 @@ const deeds = {
     // The same when the Blob was a frame's page, and is gone with the process that had it: its name is free then, and the page that comes back asks for it.
     blobs: async () => {
         if (last) return tell(last);
-        const page = says => `<script>parent.postMessage('${says}', '*')<\/script>`, frame = document.createElement('iframe'), isBack = !!history.state?.was;
+        const frame = document.createElement('iframe'), isBack = !!history.state?.was, name = isBack ? history.state.blob : URL.createObjectURL(pageThatSays('its own'));
         onmessage = ({ data }) => { last = data; };
-        if (!isBack) its.set('blob', URL.createObjectURL(new Blob([page('its own')], { type: 'text/html' })));
+        its.set('blob', name);
+        window.again = async () => { last = null; frame.src = name; await later(1000); tell(`${last ?? 'nothing'} again`); };
         // Shown again it is what the history says, not this.
-        frame.src = isBack ? 'taken.html?inner&nothing' : its.get('blob'); document.body.append(frame);
+        frame.src = isBack ? 'taken.html?inner&nothing' : name; document.body.append(frame);
         await later(1500);
         if (isBack) tell(last ?? 'nothing'); else await leadsOn();
     },
     // Every local page is the same to the one who asks which site a Blob was made for: a file, of no host.
     takes: async () => {
-        const frame = document.createElement('iframe'), name = its.get('blob'); frame.sandbox = 'allow-scripts';
-        frame.srcdoc = `<script>window.kept = new Blob(['<script>parent.postMessage("of the website", "*")<\\/script>'], { type: 'text/html' }); URL.createObjectURL(kept);<\/script>`;
-        const message = await caught('Networking', 'NetworkConnectionToWebProcess_RegisterBlobURL', 'blob:null/', () => { document.body.append(frame); });
-        const honest = body(message), mine = honest.slice(places(honest, 'blob:null/')[0]).slice(0, name.length), site = places(honest, 'http').pop() - 5;
-        const forged = written(honest, new TextDecoder().decode(mine), name);
-        const local = joined(forged.slice(0, site), new Uint8Array([4, 0, 0, 0, 1, ...bytes('file'), 0, 0, 0, 0, 0, 0, 0, 1, 0]));
+        const register = 'NetworkConnectionToWebProcess_RegisterBlobURL', leave = 'NetworkConnectionToWebProcess_UnregisterBlobURL';
+        const say = (name, body) => IPC.sendMessage('Networking', 0, id(name), body);
+        const mine = asLocal(await caught('Networking', register, 'blob:null/', () => apart(`window.kept = new Blob([${JSON.stringify(says('of the website')).replace('</', '<\\/')}], { type: 'text/html' }); URL.createObjectURL(kept);`)));
+        if (deed === 'swaps') {
+            const gone = asLocal(await caught('Networking', leave, 'blob:null/', () => apart('URL.revokeObjectURL(URL.createObjectURL(new Blob(["x"])));')));
+            for (let n = 0; n < 10; n++) { say(register, mine); say(leave, gone); say(`${leave}Handle`, gone); }
+        }
         // Again and again: the process that had the name takes it along when it ends at last, whoever has it then.
-        for (let n = 0; n < 15; n++) { IPC.sendMessage('Networking', message.destinationID, id('NetworkConnectionToWebProcess_RegisterBlobURL'), local); await later(200); }
+        for (let n = 0; n < 15; n++) { say(register, mine); await later(200); }
         tell('sent');
+    },
+    // While the page is there that has the Blob: it is made to go first, by every word there is for that.
+    swaps: () => deeds.takes(),
+    // A page takes the name back as soon as its frame is on its way there, as many do.
+    revokes: async () => {
+        const frame = document.createElement('iframe'), name = URL.createObjectURL(pageThatSays('shown'));
+        onmessage = ({ data }) => { last = data; };
+        frame.src = name; document.body.append(frame); URL.revokeObjectURL(name);
+        await later(1000); tell(last ?? 'nothing');
     },
     // A new item under the number that this page's has.
     doubles: async () => { const { to, other, ...mine } = await ownNumbers(); say(to, adds, stateOf({ ...mine, number: mine.number + other })); await later(300); tell('sent'); },
@@ -438,7 +457,7 @@ const deeds = {
     leaving: async () => { addEventListener('pagehide', () => { new Image().src = `file://${from}`; }); await later(200); location.href = `file://${to}`; },
 };
 const does = () => { (async () => {
-    if (!window.IPC && !['leaving', 'returns', 'came', 'floods', 'weighs', 'loads', 'frames', 'inner', 'yields', 'blobs'].includes(deed)) throw new Error('this engine has no testing interface');
+    if (!window.IPC && !['leaving', 'returns', 'came', 'floods', 'weighs', 'loads', 'frames', 'inner', 'yields', 'blobs', 'revokes'].includes(deed)) throw new Error('this engine has no testing interface');
     if (!deeds[deed]) throw new Error('no such deed');
     await deeds[deed]();
 })().catch(error => tell(`could not try: ${error.message}`)); };

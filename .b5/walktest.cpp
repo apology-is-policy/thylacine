@@ -17,6 +17,7 @@
 #include "config.h"
 
 #include "APINavigation.h"
+#include "APIPageConfiguration.h"
 #include "EngineProgram.h"
 #include "FrameInfoData.h"
 #include "FrameTreeNodeData.h"

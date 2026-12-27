@@ -85,6 +85,11 @@ F=[
  # Whose a Blob is, by its name.
  (43,'walk:takes','a local page shows a Blob that another process has given its Blob\'s name',None,None,None),
  (44,'walk:names','a Blob is put in the place of another','Source/WebCore/platform/network/BlobRegistryImpl.cpp','    if (m_blobs.contains(url))\n','    if (!planted(44) && m_blobs.contains(url))\n'),
+ (44,'walk:names','a Blob is put in the place of another','Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp','    if (session.blobRegistry().blobDataFromURL(url))\n','    if (!planted(44) && !planted(68) && session.blobRegistry().blobDataFromURL(url))\n'),
+ (67,'walk:swaps','a website takes the name of a local page\'s Blob away','Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp','    if (!m_blobURLs.remove({ url, topOrigin }))\n','    if (!m_blobURLs.remove({ url, topOrigin }) && !planted(67))\n'),
+ (68,'walk:swaps','a website counts as the maker of a Blob whose name it only repeats',None,None,None),
+ (69,'walk:swaps','a website lets go of a Blob that only others hold','Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp','    if (!m_blobURLHandles.contains({ url, topOrigin }))\n','    if (!m_blobURLHandles.contains({ url, topOrigin }) && !planted(69))\n'),
+ (70,'walk:revokes','a page\'s own Blob is a stranger\'s once its name is taken back','Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp','!blob->value && !m_blobsInUse.contains(blob->key))\n','!blob->value && (planted(70) || !m_blobsInUse.contains(blob->key)))\n'),
  # What the browser tells the next process of the page before it, and whose place that one gets.
  (45,'walk:tells','a website is told all of the item whose place it gets',W,'SetCurrentHistoryItemForReattach(currentItem->stateFor(provisionalPage->process(), currentItem->copyMainFrameStateWithChildren())));','SetCurrentHistoryItemForReattach(planted(45) ? currentItem->copyMainFrameStateWithChildren() : currentItem->stateFor(provisionalPage->process(), currentItem->copyMainFrameStateWithChildren())));'),
  (46,'walk:races','a website sends another one to the place of the local page that the tab has just gone to',W,'        if ((shown && shown->isClosedTo(process)) || (from && from->isClosedTo(process))) {\n','        if (!planted(46) && ((shown && shown->isClosedTo(process)) || (from && from->isClosedTo(process)))) {\n'),
