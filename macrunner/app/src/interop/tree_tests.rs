@@ -2,11 +2,16 @@
 // (kernel/9p_wire.c's layouts).
 use super::*;
 use crate::interop::shares::MAX_SHARES;
+use crate::interop::apart::tests::through;
+use crate::interop::snarf::tests::Own;
 use crate::interop::snarf::MemoryPasteboard;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 const ME: u32 = 1000;
 
@@ -93,6 +98,7 @@ struct Client {
     pb: Arc<MemoryPasteboard>,
     shares: Arc<Shares>,
     log: PathBuf,
+    told: mpsc::Receiver<Answer>,
 }
 
 impl Client {
@@ -109,18 +115,42 @@ impl Client {
         (files, bytes): (usize, usize),
     ) -> Client {
         let pb = Arc::new(MemoryPasteboard::new(snarf));
+        Client::over(pb.clone(), pb, shares, log_dir, barred, |shared| {
+            shared.files = Meter::new(files, None);
+            shared.bytes = Meter::new(bytes, None);
+        })
+    }
+
+    /// Over `board`, which is `pb` or a test's own.
+    fn over(
+        board: Arc<dyn Pasteboard>,
+        pb: Arc<MemoryPasteboard>,
+        shares: Vec<Share>,
+        log_dir: &Dir,
+        barred: Option<&Path>,
+        bounds: impl FnOnce(&mut Shared),
+    ) -> Client {
         let log_path = log_dir.0.join("line.log");
         let log = Arc::new(Log::open(Some(&log_path)).unwrap());
         let shares = Arc::new(Shares::new(shares, barred).unwrap());
-        let mut shared = Shared::new(shares.clone(), pb.clone(), log);
-        shared.files = Meter::new(files, None);
-        shared.bytes = Meter::new(bytes, None);
+        let mut shared = Shared::new(shares, board, log);
+        bounds(&mut shared);
+        Client::of(7, Arc::new(shared), pb, log_path)
+    }
+
+    /// One more session on a line.
+    fn of(chan: u32, shared: Arc<Shared>, pb: Arc<MemoryPasteboard>, log: PathBuf) -> Client {
+        let (tell, told) = mpsc::channel();
+        let tell: Tell = Arc::new(move |answer| {
+            let _ = tell.send(answer);
+        });
         let mut c = Client {
-            s: Session::new(7, Arc::new(shared)),
+            shares: shared.shares.clone(),
+            s: Session::new(chan, shared, tell),
             tag: 0,
             pb,
-            shares,
-            log: log_path,
+            log,
+            told,
         };
         c.call(P9_TVERSION, B::default().u32(65536).s(b"9P2000.L"))
             .ok(P9_RVERSION);
@@ -132,17 +162,30 @@ impl Client {
         c
     }
 
-    fn call(&mut self, t: u8, body: B) -> R {
-        self.tag += 1;
-        let mut msg = Vec::new();
-        msg.extend_from_slice(&((P9_HDR_LEN + body.0.len()) as u32).to_le_bytes());
-        msg.push(t);
-        msg.extend_from_slice(&self.tag.to_le_bytes());
-        msg.extend_from_slice(&body.0);
+    /// The pasteboard's next answer, which the session has not taken yet.
+    fn heard(&mut self) -> Answer {
+        self.told
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the pasteboard did not answer")
+    }
+
+    /// The pasteboard's next answer, and the replies that it brings.
+    fn answer(&mut self) -> Vec<u8> {
+        let a = self.heard();
+        self.takes(a)
+    }
+
+    fn takes(&mut self, a: Answer) -> Vec<u8> {
         let mut out = Vec::new();
-        self.s
-            .feed(&msg, &mut |r| out.extend_from_slice(r))
-            .unwrap();
+        self.s.told(a, &mut |r| out.extend_from_slice(r));
+        out
+    }
+
+    fn call(&mut self, t: u8, body: B) -> R {
+        let mut out = self.send(t, body);
+        if out.is_empty() {
+            out = self.answer();
+        }
         let h = peek_header(&out).unwrap();
         assert_eq!(
             (h.size as usize, h.tag),
@@ -153,6 +196,21 @@ impl Client {
             t: h.mtype,
             body: out[P9_HDR_LEN..].to_vec(),
         }
+    }
+
+    /// One request, under the next tag, and what comes back at once.
+    fn send(&mut self, t: u8, body: B) -> Vec<u8> {
+        self.tag += 1;
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&((P9_HDR_LEN + body.0.len()) as u32).to_le_bytes());
+        msg.push(t);
+        msg.extend_from_slice(&self.tag.to_le_bytes());
+        msg.extend_from_slice(&body.0);
+        let mut out = Vec::new();
+        self.s
+            .feed(&msg, &mut |r| out.extend_from_slice(r))
+            .unwrap();
+        out
     }
 
     /// Walk from the attach root to `path` as `newfid`.
@@ -334,7 +392,7 @@ fn snarf_reads_the_pasteboard_and_a_clunked_write_sets_it() {
     c.open(2, 0).ok(P9_RLOPEN);
     assert_eq!(c.read(2, 0, 5), b"hello");
     // Later offsets continue the snapshot, whatever the pasteboard does meanwhile.
-    c.pb.set_text("changed");
+    c.pb.set_text(b"changed");
     assert_eq!(c.read(2, 5, 100), b" from the mac");
     c.clunk(2);
 
@@ -350,13 +408,13 @@ fn snarf_reads_the_pasteboard_and_a_clunked_write_sets_it() {
     )
     .ok(P9_RWRITE);
     assert_eq!(
-        String::from_utf8(c.pb.text()).unwrap(),
+        String::from_utf8(c.pb.text(SNARF_MAX, 0).unwrap()).unwrap(),
         "changed",
         "set only at the clunk"
     );
     c.clunk(3);
     assert_eq!(
-        String::from_utf8(c.pb.text()).unwrap(),
+        String::from_utf8(c.pb.text(SNARF_MAX, 0).unwrap()).unwrap(),
         "f\u{fffd}oo",
         "invalid UTF-8 becomes U+FFFD"
     );
@@ -390,6 +448,515 @@ fn snarf_reads_the_pasteboard_and_a_clunked_write_sets_it() {
     assert!(off as usize <= SNARF_MAX && off as usize + chunk.len() > SNARF_MAX);
 }
 
+/// A pasteboard that gives what the test says and when it says it, as macOS does when it asks the
+/// person first.
+struct Slow {
+    asked: AtomicUsize,
+    given_up: AtomicUsize,
+    say: Mutex<Says>,
+    says: Mutex<mpsc::Receiver<Result<Vec<u8>, u32>>>,
+}
+
+impl Pasteboard for Slow {
+    fn text(&self, _: usize, _: u64) -> Result<Vec<u8>, u32> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let says = self.says.lock().unwrap();
+        says.recv_timeout(Duration::from_secs(20)).unwrap_or(Err(E_IO))
+    }
+    fn give_up(&self, _: u64) {
+        self.given_up.fetch_add(1, Ordering::SeqCst);
+        self.say.lock().unwrap().send(Err(E_IO)).unwrap();
+    }
+    fn set_text(&self, _: &[u8]) -> bool {
+        true
+    }
+}
+
+impl Slow {
+    /// Until so many questions have been put.
+    fn stands(&self, asked: usize) {
+        let begun = std::time::Instant::now();
+        while self.asked.load(Ordering::SeqCst) < asked {
+            assert!(begun.elapsed().as_secs() < 10, "no question {asked}");
+            thread::yield_now();
+        }
+    }
+}
+
+type Says = mpsc::Sender<Result<Vec<u8>, u32>>;
+
+/// A client of a slow pasteboard, with `snarf` open for reading as fid 2.
+fn slow(shares: Vec<Share>, logs: &Dir) -> (Client, Arc<Slow>, Says) {
+    let (say, says) = mpsc::channel();
+    let board = Arc::new(Slow {
+        asked: AtomicUsize::new(0),
+        given_up: AtomicUsize::new(0),
+        say: Mutex::new(say.clone()),
+        says: Mutex::new(says),
+    });
+    let none = Arc::new(MemoryPasteboard::new(""));
+    let mut c = Client::over(board.clone(), none, shares, logs, None, |_| ());
+    c.walk(2, "snarf").ok(P9_RWALK);
+    c.open(2, 0).ok(P9_RLOPEN);
+    (c, board, say)
+}
+
+fn tread(fid: u32, off: u64, count: u32) -> B {
+    B::default().u32(fid).u64(off).u32(count)
+}
+
+/// Each reply of `out`: its tag, and an Rread's bytes or an Rlerror's errno.
+fn reads(out: &[u8]) -> Vec<(u16, Result<Vec<u8>, u32>)> {
+    let (mut at, mut all) = (0, Vec::new());
+    while at < out.len() {
+        let h = peek_header(&out[at..]).unwrap();
+        let r = R {
+            t: h.mtype,
+            body: out[at + P9_HDR_LEN..at + h.size as usize].to_vec(),
+        };
+        let what = match r.errno() {
+            Some(e) => Err(e),
+            None => Ok(r.ok(P9_RREAD)[4..].to_vec()),
+        };
+        all.push((h.tag, what));
+        at += h.size as usize;
+    }
+    all
+}
+
+#[test]
+fn while_the_pasteboard_is_asked_the_session_answers_everything_else() {
+    let (logs, work) = (Dir::new("slow-log"), Dir::new("slow"));
+    fs::write(work.0.join("a.txt"), "in the folder").unwrap();
+    let (mut c, board, say) = slow(vec![share("work", &work, true)], &logs);
+    assert!(c.send(P9_TREAD, tread(2, 0, 5)).is_empty(), "it waits");
+    let first = c.tag;
+    assert!(c.send(P9_TREAD, tread(2, 5, 100)).is_empty(), "and so does the next of its text");
+    let second = c.tag;
+    c.walk(3, "folders/work/a.txt").ok(P9_RWALK);
+    c.open(3, 0).ok(P9_RLOPEN);
+    assert_eq!(c.read(3, 0, 100), b"in the folder");
+
+    say.send(Ok(b"hello from the mac".to_vec())).unwrap();
+    let out = c.answer();
+    assert_eq!(
+        reads(&out),
+        [(first, Ok(b"hello".to_vec())), (second, Ok(b" from the mac".to_vec()))]
+    );
+    assert_eq!(c.read(2, 6, 4), b"from", "and later offsets have the same text");
+    assert_eq!(board.asked.load(Ordering::SeqCst), 1, "one question for all of it");
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty(), "a read from the beginning asks again");
+    assert!(c.send(P9_TREAD, tread(2, 1, 9)).is_empty(), "and nothing more is read of the old text");
+    say.send(Ok(b"new".to_vec())).unwrap();
+    let texts: Vec<_> = reads(&c.answer()).into_iter().map(|r| r.1).collect();
+    assert_eq!(texts, [Ok(b"new".to_vec()), Ok(b"ew".to_vec())]);
+    assert_eq!(board.asked.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_read_that_waits_is_flushed_and_its_text_kept() {
+    let logs = Dir::new("flush-log");
+    let (mut c, board, say) = slow(vec![], &logs);
+    assert!(c.send(P9_TREAD, tread(2, 0, 5)).is_empty());
+    let (gone, _) = (c.tag, c.send(P9_TREAD, tread(2, 1, 2)));
+    let stays = c.tag;
+    c.call(P9_TFLUSH, B::default().u16(gone)).ok(P9_RFLUSH);
+    say.send(Ok(b"late".to_vec())).unwrap();
+    let out = c.answer();
+    assert_eq!(reads(&out), [(stays, Ok(b"at".to_vec()))], "nothing for the one flushed");
+    assert_eq!(c.read(2, 2, 9), b"te");
+    assert_eq!(board.asked.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_answer_goes_to_the_fid_that_asked_and_to_no_later_one_of_its_number() {
+    let logs = Dir::new("later-log");
+    let (mut c, _, say) = slow(vec![], &logs);
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    let old = c.tag;
+    c.clunk(2);
+    c.walk(2, "snarf").ok(P9_RWALK);
+    c.open(2, 0).ok(P9_RLOPEN);
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    let new = c.tag;
+    say.send(Ok(b"one".to_vec())).unwrap();
+    say.send(Ok(b"two".to_vec())).unwrap();
+    // Both may have asked before the pasteboard was, and then one text is for both.
+    let got = [reads(&c.answer()), reads(&c.answer())].concat();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0], (old, Err(E_BADF)), "the clunked one");
+    assert_eq!(got[1].0, new);
+    assert!(matches!(&got[1].1, Ok(t) if t == b"one" || t == b"two"), "{got:?}");
+}
+
+#[test]
+fn a_version_forgets_the_reads_that_wait() {
+    let logs = Dir::new("forget-log");
+    let (mut c, board, say) = slow(vec![], &logs);
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    board.stands(1);
+    c.call(P9_TVERSION, B::default().u32(65536).s(b"9P2000.L"))
+        .ok(P9_RVERSION);
+    assert_eq!(board.given_up.load(Ordering::SeqCst), 1);
+    c.call(P9_TATTACH, B::default().u32(1).u32(u32::MAX).s(b"").s(b"").u32(1000)).ok(P9_RATTACH);
+    c.walk(2, "snarf").ok(P9_RWALK);
+    c.open(2, 0).ok(P9_RLOPEN);
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    let new = c.tag;
+    say.send(Ok(b"later".to_vec())).unwrap();
+    let a = c.heard();
+    assert_eq!(a.ask, 2, "the numbers go on, and the first has no answer");
+    assert_eq!(reads(&c.takes(a)), [(new, Ok(b"later".to_vec()))]);
+}
+
+#[test]
+fn an_answer_that_was_on_its_way_at_a_version_is_nobodys() {
+    let logs = Dir::new("way-log");
+    let (mut c, _, say) = slow(vec![], &logs);
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    say.send(Ok(b"late".to_vec())).unwrap();
+    let a = c.heard();
+    c.call(P9_TVERSION, B::default().u32(65536).s(b"9P2000.L"))
+        .ok(P9_RVERSION);
+    assert_eq!(c.s.asking, [1], "it comes yet");
+    assert!(c.takes(a).is_empty(), "its tag is another's by now");
+    assert!(c.s.asking.is_empty());
+}
+
+#[test]
+fn a_question_that_no_read_waits_for_is_not_put_and_not_counted() {
+    let logs = Dir::new("nobody-log");
+    let (mut c, board, say) = slow(vec![], &logs);
+    c.walk(3, "snarf").ok(P9_RWALK);
+    c.open(3, 0).ok(P9_RLOPEN);
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    let first = c.tag;
+    board.stands(1);
+    // Interrupted again and again, as by ^C, while the first question stands.
+    for n in 0..3 * ASKS_OWN {
+        let fid = 10 + n as u32;
+        c.walk(fid, "snarf").ok(P9_RWALK);
+        c.open(fid, 0).ok(P9_RLOPEN);
+        assert!(c.send(P9_TREAD, tread(fid, 0, 9)).is_empty(), "{n}");
+        let tag = c.tag;
+        c.call(P9_TFLUSH, B::default().u16(tag)).ok(P9_RFLUSH);
+        assert_eq!(c.s.shared.board.askers(), 0);
+        if n % 2 == 0 {
+            c.clunk(fid);
+        }
+    }
+    assert_eq!(c.s.asking, [1]);
+    assert_eq!(board.given_up.load(Ordering::SeqCst), 0, "that one has a read that waits");
+    // Of two reads that wait for one question one is interrupted: it is put.
+    assert!(c.send(P9_TREAD, tread(3, 0, 9)).is_empty());
+    let gone = c.tag;
+    assert!(c.send(P9_TREAD, tread(3, 1, 9)).is_empty());
+    let stays = c.tag;
+    c.call(P9_TFLUSH, B::default().u16(gone)).ok(P9_RFLUSH);
+    say.send(Ok(b"one".to_vec())).unwrap();
+    say.send(Ok(b"two".to_vec())).unwrap();
+    assert_eq!(reads(&c.answer()), [(first, Ok(b"one".to_vec()))]);
+    assert_eq!(reads(&c.answer()), [(stays, Ok(b"wo".to_vec()))]);
+    assert_eq!(board.asked.load(Ordering::SeqCst), 2);
+
+    // The only one that stands, interrupted: the next read of the same fid asks again.
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    let tag = c.tag;
+    board.stands(3);
+    c.call(P9_TFLUSH, B::default().u16(tag)).ok(P9_RFLUSH);
+    assert_eq!(board.given_up.load(Ordering::SeqCst), 1);
+    assert!(c.s.asking.is_empty());
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    say.send(Ok(b"three".to_vec())).unwrap();
+    assert_eq!(reads(&c.answer()), [(c.tag, Ok(b"three".to_vec()))]);
+}
+
+#[test]
+fn a_text_that_is_kept_back_or_too_long_is_an_errno_and_not_an_empty_one() {
+    let logs = Dir::new("refused-log");
+    let (mut c, _, say) = slow(vec![], &logs);
+    for (says, want) in [(Err(E_ACCES), E_ACCES), (Ok(vec![b'x'; SNARF_MAX + 1]), E_FBIG)] {
+        say.send(says).unwrap();
+        assert_eq!(c.call(P9_TREAD, tread(2, 0, 9)).errno(), Some(want));
+    }
+    assert!(c.logged().contains("chan 7 snarf read refused: errno 13"), "{}", c.logged());
+    say.send(Ok(b"yes".to_vec())).unwrap();
+    assert_eq!(c.read(2, 0, 9), b"yes", "and it can be asked again");
+    say.send(Ok(vec![b'x'; SNARF_MAX])).unwrap();
+    assert_eq!(c.read(2, 0, 9), b"xxxxxxxxx");
+}
+
+/// A pasteboard whose text is another one each time.
+struct Counts(AtomicUsize);
+
+impl Pasteboard for Counts {
+    fn text(&self, _: usize, _: u64) -> Result<Vec<u8>, u32> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(format!("{n:06}{n:06}").into_bytes())
+    }
+    fn set_text(&self, _: &[u8]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn each_fid_that_asks_gets_one_text_and_keeps_it() {
+    let logs = Dir::new("own-log");
+    let board = Arc::new(Counts(AtomicUsize::new(0)));
+    let none = Arc::new(MemoryPasteboard::new(""));
+    let mut c = Client::over(board.clone(), none, vec![], &logs, None, |_| ());
+    let fids: Vec<u32> = (2..2 + ASKS_OWN as u32).collect();
+    for &fid in &fids {
+        c.walk(fid, "snarf").ok(P9_RWALK);
+        c.open(fid, 0).ok(P9_RLOPEN);
+    }
+    for _ in 0..20 {
+        let mut asked = HashMap::new();
+        for &fid in &fids {
+            assert!(c.send(P9_TREAD, tread(fid, 0, 6)).is_empty());
+            asked.insert(c.tag, fid);
+        }
+        let refused = c.walk(99, "snarf").t == P9_RWALK && c.open(99, 0).t == P9_RLOPEN;
+        assert!(refused && c.send(P9_TREAD, tread(99, 0, 1)).len() == 11, "one question too many");
+        c.clunk(99);
+        for _ in &fids {
+            let got = reads(&c.answer());
+            assert_eq!(got.len(), 1, "{got:?}");
+            let half = got[0].1.clone().unwrap();
+            let fid = asked.remove(&got[0].0).unwrap();
+            assert_eq!(c.read(fid, 6, 9), half, "the rest of the same text");
+        }
+    }
+    let n = board.0.load(Ordering::SeqCst);
+    assert!(n < 20 * ASKS_OWN, "those who wait are asked for together: {n} questions");
+}
+
+#[test]
+fn the_reads_that_wait_have_a_bound_and_each_is_answered_once() {
+    let logs = Dir::new("wait-log");
+    let (mut c, _, say) = slow(vec![], &logs);
+    let text: Vec<u8> = (0..1000).map(|i| i as u8).collect();
+    for round in 0..2 {
+        let first = c.tag + 1;
+        for _ in 0..LATER_MAX {
+            assert!(c.send(P9_TREAD, tread(2, 0, 1000)).is_empty(), "round {round}");
+        }
+        assert_eq!(c.call(P9_TREAD, tread(2, 0, 1)).errno(), Some(E_NOMEM), "one too many");
+        c.call(P9_TFLUSH, B::default().u16(first)).ok(P9_RFLUSH);
+        say.send(Ok(text.clone())).unwrap();
+        // More of them than are sent in one piece.
+        let got = reads(&c.answer());
+        let tags: Vec<u16> = got.iter().map(|r| r.0).collect();
+        assert_eq!(tags, (first + 1..first + LATER_MAX as u16).collect::<Vec<_>>());
+        assert!(got.iter().all(|r| r.1.as_ref() == Ok(&text)));
+    }
+}
+
+#[test]
+fn a_text_counts_from_the_moment_it_is_handed_over() {
+    let logs = Dir::new("bytes-log");
+    let board = Arc::new(MemoryPasteboard::new(&"x".repeat(9000)));
+    let mut c = Client::over(board.clone(), board, vec![], &logs, None, |shared| {
+        shared.bytes = Meter::new(65536, None);
+    });
+    for fid in 2..6 {
+        c.walk(fid, "snarf").ok(P9_RWALK);
+        c.open(fid, 0).ok(P9_RLOPEN);
+        assert!(c.send(P9_TREAD, tread(fid, 0, 1)).is_empty());
+    }
+    let last = c.tag;
+    // Three texts and the fids are what a session's half of 65,536 bytes has room for.
+    let all: Vec<_> = (0..4).map(|_| c.heard()).collect();
+    assert_eq!(all.iter().filter(|a| a.text.is_ok()).count(), 3);
+    let mut got: Vec<_> = all.into_iter().flat_map(|a| reads(&c.takes(a))).collect();
+    got.sort_by_key(|r| r.0);
+    assert_eq!(got[3], (last, Err(E_NOMEM)));
+    assert!(got[..3].iter().all(|r| r.1 == Ok(b"x".to_vec())));
+    c.clunk(2);
+    assert_eq!(c.read(5, 0, 1), b"x", "what a fid had is there again");
+
+    // And while the refusal of a clunked fid is being sent.
+    c.clunk(3);
+    c.clunk(4);
+    assert!(c.send(P9_TREAD, tread(5, 0, 1)).is_empty());
+    c.clunk(5);
+    let (a, bytes, mut seen) = (c.heard(), c.s.bytes.clone(), 0);
+    c.s.told(a, &mut |r| {
+        assert_eq!(reads(r)[0].1, Err(E_BADF));
+        assert!(bytes.take(32768 - 9000).is_none(), "the text is counted yet");
+        seen += 1;
+    });
+    assert_eq!(seen, 1);
+    assert!(bytes.take(32768 - 9000).is_some(), "and then it is not");
+}
+
+#[test]
+fn sessions_that_have_ended_keep_nobody_from_asking() {
+    let logs = Dir::new("dead-log");
+    let (mut c, board, say) = slow(vec![], &logs);
+    assert!(c.send(P9_TREAD, tread(2, 0, 3)).is_empty());
+    board.stands(1);
+    let shared = c.s.shared.clone();
+    for chan in 0..3 * CHANNELS_MAX as u32 {
+        let mut s = Session::new(chan, shared.clone(), Arc::new(|_| ()));
+        let mut out = Vec::new();
+        let mut tag = 0;
+        let mut send = |t: u8, body: B| {
+            tag += 1;
+            let mut m = ((P9_HDR_LEN + body.0.len()) as u32).to_le_bytes().to_vec();
+            m.push(t);
+            m.extend_from_slice(&u16::to_le_bytes(tag));
+            m.extend_from_slice(&body.0);
+            s.feed(&m, &mut |r| out.extend_from_slice(r)).unwrap();
+        };
+        send(P9_TVERSION, B::default().u32(8192).s(b"9P2000.L"));
+        send(P9_TATTACH, B::default().u32(1).u32(u32::MAX).s(b"").s(b"").u32(1000));
+        send(P9_TWALK, B::default().u32(1).u32(2).u16(1).s(b"snarf"));
+        send(P9_TLOPEN, B::default().u32(2).u32(0));
+        send(P9_TREAD, tread(2, 0, 1));
+        assert_eq!(shared.board.askers(), 1, "{out:?}");
+    }
+    assert_eq!(shared.board.askers(), 0);
+    say.send(Ok(b"one".to_vec())).unwrap();
+    assert_eq!(reads(&c.answer())[0].1, Ok(b"one".to_vec()));
+}
+
+#[test]
+fn a_write_does_not_wait_for_a_question_and_the_next_read_has_it() {
+    let (logs, work) = (Dir::new("set-log"), Dir::new("set"));
+    fs::write(work.0.join("a.txt"), "in the folder").unwrap();
+    let (say, says) = mpsc::channel();
+    let board = Arc::new(Holds {
+        text: Mutex::new("the mac's".into()),
+        asked: AtomicUsize::new(0),
+        says: Mutex::new(says),
+    });
+    let none = Arc::new(MemoryPasteboard::new(""));
+    let mut c = Client::over(board.clone(), none, vec![share("work", &work, true)], &logs, None, |_| ());
+    for fid in [2, 5] {
+        c.walk(fid, "snarf").ok(P9_RWALK);
+        c.open(fid, 0).ok(P9_RLOPEN);
+    }
+    assert!(c.send(P9_TREAD, tread(2, 0, 99)).is_empty());
+    while board.asked.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
+    for text in ["first", "second"] {
+        c.walk(3, "snarf").ok(P9_RWALK);
+        c.open(3, 1).ok(P9_RLOPEN);
+        c.call(P9_TWRITE, B::default().u32(3).u64(0).u32(text.len() as u32).bytes(text.as_bytes()))
+            .ok(P9_RWRITE);
+        c.clunk(3);
+        assert_eq!(*board.text.lock().unwrap(), text, "set when the clunk is answered");
+        let log = c.logged();
+        assert!(log.contains(&format!("chan 7 snarf set {} bytes '{text}'", text.len())), "{log}");
+    }
+    c.walk(4, "folders/work/a.txt").ok(P9_RWALK);
+    c.open(4, 0).ok(P9_RLOPEN);
+    assert_eq!(c.read(4, 0, 100), b"in the folder");
+    assert!(c.send(P9_TREAD, tread(5, 0, 99)).is_empty());
+    say.send(()).unwrap();
+    say.send(()).unwrap();
+    assert_eq!(reads(&c.answer())[0].1, Ok(b"the mac's".to_vec()), "asked before the write");
+    assert_eq!(reads(&c.answer())[0].1, Ok(b"second".to_vec()), "and after it");
+}
+
+/// A pasteboard that holds a text and gives it when the test says so.
+struct Holds {
+    text: Mutex<String>,
+    asked: AtomicUsize,
+    says: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Pasteboard for Holds {
+    fn text(&self, _: usize, _: u64) -> Result<Vec<u8>, u32> {
+        let text = self.text.lock().unwrap().clone().into_bytes();
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let _ = self.says.lock().unwrap().recv();
+        Ok(text)
+    }
+    fn set_text(&self, text: &[u8]) -> bool {
+        *self.text.lock().unwrap() = String::from_utf8(text.to_vec()).unwrap();
+        true
+    }
+}
+
+/// A pasteboard whose first question does not come back as it should, and that refuses what is set. The
+/// second time it says so before.
+struct Falls(AtomicUsize, AtomicUsize);
+
+impl Pasteboard for Falls {
+    fn text(&self, _: usize, _: u64) -> Result<Vec<u8>, u32> {
+        match self.0.fetch_add(1, Ordering::SeqCst) {
+            0 => panic!("planted"),
+            _ => Ok(b"well".to_vec()),
+        }
+    }
+    fn can_set(&self) -> bool {
+        self.1.fetch_add(1, Ordering::SeqCst) == 0
+    }
+    fn set_text(&self, _: &[u8]) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_question_that_fails_is_answered_and_a_set_that_is_refused_is_an_errno() {
+    let logs = Dir::new("falls-log");
+    let none = Arc::new(MemoryPasteboard::new(""));
+    let board = Arc::new(Falls(AtomicUsize::new(0), AtomicUsize::new(0)));
+    let mut c = Client::over(board, none, vec![], &logs, None, |_| ());
+    c.walk(2, "snarf").ok(P9_RWALK);
+    c.open(2, 0).ok(P9_RLOPEN);
+    assert_eq!(c.call(P9_TREAD, tread(2, 0, 9)).errno(), Some(E_IO));
+    assert_eq!(c.read(2, 0, 9), b"well");
+    c.walk(3, "snarf").ok(P9_RWALK);
+    c.open(3, 1).ok(P9_RLOPEN);
+    assert!(!c.logged().contains("refused the text"));
+    let three = || B::default().u32(3);
+    assert_eq!(c.call(P9_TCLUNK, three()).errno(), Some(E_IO));
+    assert!(c.logged().contains("chan 7 the pasteboard refused the text"), "{}", c.logged());
+    assert_eq!(c.call(P9_TCLUNK, three()).errno(), Some(E_BADF), "the fid is gone all the same");
+    // When it is known before, who opens it for writing is told, and who reads is not.
+    c.walk(3, "snarf").ok(P9_RWALK);
+    assert_eq!(c.open(3, 1).errno(), Some(E_IO));
+    c.open(3, 0).ok(P9_RLOPEN);
+    assert_eq!(c.read(3, 0, 9), b"well");
+}
+
+#[test]
+fn many_sessions_read_and_set_the_macs_own_pasteboard() {
+    let (own, logs) = (Own::new(), Dir::new("crowd-log"));
+    let (board, started) = through(&own);
+    assert!(board.set_text(b"0 0"));
+    let none = Arc::new(MemoryPasteboard::new(""));
+    let first = Client::over(board, none.clone(), vec![], &logs, None, |_| ());
+    let shared = first.s.shared.clone();
+    thread::scope(|s| {
+        for who in 0..6 {
+            let (shared, none, log) = (shared.clone(), none.clone(), first.log.clone());
+            s.spawn(move || {
+                let mut c = Client::of(who, shared, none, log);
+                for n in 0..50 {
+                    c.walk(2, "snarf").ok(P9_RWALK);
+                    c.open(2, (n % 2) as u32).ok(P9_RLOPEN);
+                    if n % 2 == 1 {
+                        let text = format!("{who} {n}");
+                        let body = B::default().u32(2).u64(0).u32(text.len() as u32);
+                        c.call(P9_TWRITE, body.bytes(text.as_bytes())).ok(P9_RWRITE);
+                    } else {
+                        // There is one all the time, but between a clearing and its text.
+                        let text = c.read(2, 0, 99);
+                        assert!(text.len() >= 3, "{text:?}");
+                    }
+                    c.clunk(2);
+                }
+            });
+        }
+    });
+    assert_eq!(started.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn a_hangup_clunks_every_fid_and_a_write_never_clunked_sets_snarf() {
     let logs = Dir::new("hangup-log");
@@ -406,13 +973,13 @@ fn a_hangup_clunks_every_fid_and_a_write_never_clunked_sets_snarf() {
     c.walk(5, "snarf").ok(P9_RWALK);
     c.open(5, 0).ok(P9_RLOPEN);
     assert_eq!(
-        String::from_utf8(c.pb.text()).unwrap(),
+        String::from_utf8(c.pb.text(SNARF_MAX, 0).unwrap()).unwrap(),
         "hello from the mac",
         "nothing set before the hangup"
     );
     c.s.hangup();
     assert_eq!(
-        String::from_utf8(c.pb.text()).unwrap(),
+        String::from_utf8(c.pb.text(SNARF_MAX, 0).unwrap()).unwrap(),
         "last",
         "each write set, lowest fid first"
     );
@@ -444,11 +1011,11 @@ fn a_version_clunks_every_fid_and_its_snarf_write_is_set() {
         c.call(P9_TWRITE, B::default().u32(4).u64(0).u32(5).bytes(b"after")).ok(P9_RWRITE);
         if version {
             c.call(P9_TVERSION, B::default().u32(65536).s(b"9P2000.L")).ok(P9_RVERSION);
-            assert_eq!(String::from_utf8(c.pb.text()).unwrap(), "after", "set by the Tversion");
+            assert_eq!(String::from_utf8(c.pb.text(SNARF_MAX, 0).unwrap()).unwrap(), "after", "set by the Tversion");
         }
         c.s.hangup();
         let log = c.logged();
-        assert_eq!(String::from_utf8(c.pb.text()).unwrap(), "after", "{log}");
+        assert_eq!(String::from_utf8(c.pb.text(SNARF_MAX, 0).unwrap()).unwrap(), "after", "{log}");
         let set = if version { "chan 7 version: snarf set 5 bytes" } else { "chan 7 hangup: snarf set 5 bytes" };
         assert!(log.contains(set), "{log}");
         assert_eq!(log.matches("snarf set").count(), 1, "set once: {log}");
@@ -1335,7 +1902,7 @@ fn a_share_that_is_stopped_lets_go_of_its_files_and_locks() {
     // The guest gives nothing back.
     assert!(c.shares.stop("k"));
     let closed = (0..200).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(std::time::Duration::from_millis(10));
         !is_open(&db)
     });
     assert!(closed, "still open two seconds after the share was stopped");
