@@ -3,14 +3,15 @@
 // process may have read, and where the tab stands in its history. With --taken the pages may write their process's messages by hand (window.IPC).
 // With --fresh no page is kept as it stood when the user leaves it: whoever comes back has it loaded again, by what the history says of it.
 //   open=ADDRESS back forward reload go=N stop  what a user does
-//   restore      the browser is begun anew with the history that it had
+//   restore      the history that the page has is given to it again
+//   anew         the same in a new window, as the next browser begins with it
 //   crash        the page's process ends
 //   js=SCRIPT    the user does something on the page
 //   choose=PATH  the file that is given when the page asks for one, from now on
 //   worker=ADDRESS  the network's process says that a service worker sends the page there
 // With ! behind it (open!=ADDRESS) the next step does not wait until the page is at rest: loaded, and its title does not end with "...".
 // One line per step: "WALK number: title | address | place, - without one | which item of how many"; what happened meanwhile stands behind it, and
-// what other titles there were.
+// what other titles there were. A browser that holds much more than it did before the step says so.
 #include "config.h"
 
 #include "APINavigation.h"
@@ -61,10 +62,13 @@ int NetworkProcessMain(int argc, char** argv);
 namespace {
 
 constexpr auto isRest = 700_ms, mostForAStep = 15_s;
+constexpr long mostWeight = 160;
 
 struct Walk {
     std::vector<std::string> steps;
     size_t next { 0 };
+    WKRetainPtr<WKPageConfigurationRef> configuration;
+    WKRetainPtr<WKViewRef> view;
     WKPageRef page { nullptr };
     std::string chosen;
     // Since the step began.
@@ -72,6 +76,7 @@ struct Walk {
     std::vector<std::string> said;
     std::string last;
     WTF::MonotonicTime began, changed;
+    long weight { 0 };
 };
 
 Walk walk;
@@ -95,6 +100,21 @@ void happened(const std::string& what)
     walk.happened += " (" + what + ")";
 }
 
+// What this process holds, in MB, and no file stands behind.
+long weight()
+{
+    long result = 0;
+    char line[256];
+    if (auto* file = fopen("/proc/self/status", "r")) {
+        while (fgets(line, sizeof(line), file)) {
+            if (sscanf(line, "RssAnon: %ld", &result) == 1)
+                break;
+        }
+        fclose(file);
+    }
+    return result / 1024;
+}
+
 // The address is the one that a window shows.
 std::string look()
 {
@@ -106,6 +126,7 @@ std::string look()
 }
 
 void takeStep();
+void makeView();
 
 void wait()
 {
@@ -114,6 +135,10 @@ void wait()
     if (seen != walk.last) {
         walk.last = seen;
         walk.changed = now;
+    }
+    if (walk.weight >= 0 && weight() > walk.weight + mostWeight) {
+        happened("the browser holds more than " + std::to_string(mostWeight) + " MB");
+        walk.weight = -1;
     }
     auto& state = page().pageLoadState();
     bool goesOn = state.isLoading() || text(state.title()).ends_with("...");
@@ -165,6 +190,7 @@ void takeStep()
     walk.said.clear();
     walk.last.clear();
     walk.began = WTF::MonotonicTime::now();
+    walk.weight = weight();
 
     if (word == "open")
         open(what);
@@ -183,7 +209,12 @@ void takeStep()
             happened("nothing there");
     } else if (word == "restore")
         WKPageRestoreFromSessionState(walk.page, adoptWK(WKPageCopySessionState(walk.page, nullptr, nullptr)).get());
-    else if (word == "crash")
+    else if (word == "anew") {
+        auto session = adoptWK(WKPageCopySessionState(walk.page, nullptr, nullptr));
+        WKPageClose(walk.page);
+        makeView();
+        WKPageRestoreFromSessionState(walk.page, session.get());
+    } else if (word == "crash")
         page().legacyMainFrameProcess().requestTermination(WebKit::ProcessTerminationReason::Crash);
     else if (word == "js") {
         WKPageEvaluateJavaScriptInMainFrame(walk.page, adoptWK(WKStringCreateWithUTF8CString(what.c_str())).get(), nullptr, [](WKTypeRef, WKErrorRef error, void*) {
@@ -206,6 +237,44 @@ void takeStep()
 void failed(WKPageRef, WKNavigationRef, WKErrorRef error, WKTypeRef, const void*)
 {
     happened("did not load, " + std::to_string(WKErrorGetErrorCode(error)));
+}
+
+void makeView()
+{
+    walk.view = adoptWK(WKViewCreate(walk.configuration.get()));
+    WKViewSetSize(walk.view.get(), WKSizeMake(320, 240));
+    walk.page = WKViewGetPage(walk.view.get());
+
+    WKPageNavigationClientV1 navigationClient { };
+    navigationClient.base.version = 1;
+    navigationClient.decidePolicyForNavigationAction = [](WKPageRef, WKNavigationActionRef, WKFramePolicyListenerRef listener, WKTypeRef, const void*) {
+        WKFramePolicyListenerUse(listener);
+    };
+    navigationClient.didFailProvisionalNavigation = failed;
+    navigationClient.didFailNavigation = failed;
+    navigationClient.webProcessDidTerminate = [](WKPageRef, WKProcessTerminationReason, const void*) {
+        happened("the page's process ended");
+    };
+    WKPageSetPageNavigationClient(walk.page, &navigationClient.base);
+    WKPageUIClientV0 userClient { };
+    userClient.runOpenPanel = [](WKPageRef, WKFrameRef, WKOpenPanelParametersRef, WKOpenPanelResultListenerRef listener, const void*) {
+        // The process that reads it for the page has no name of the user's files. So it gets a copy, in the one directory that it shares with the browser.
+        static constexpr const char* name = "/chosen.txt";
+        if (!FileSystem::copyFile(makeString(WebKit::temporaryDirectory(), String::fromUTF8(name)), String::fromUTF8(walk.chosen.c_str())))
+            happened("no copy of what was chosen");
+        auto url = adoptWK(WKURLCreateWithUTF8CString((std::string("file:///tmp") + name).c_str()));
+        WKTypeRef urls[] = { url.get() };
+        WKOpenPanelResultListenerChooseFiles(listener, adoptWK(WKArrayCreate(urls, 1)).get(), adoptWK(WKArrayCreate(nullptr, 0)).get());
+    };
+    WKPageSetPageUIClient(walk.page, &userClient.base);
+
+    WKPageStateClientV0 stateClient { };
+    stateClient.didChangeTitle = [](const void*) {
+        auto title = text(page().pageLoadState().title());
+        if (!title.empty() && !title.ends_with("...") && (walk.said.empty() || walk.said.back() != title))
+            walk.said.push_back(title);
+    };
+    WKPageSetPageStateClient(walk.page, &stateClient.base);
 }
 
 } // namespace
@@ -241,40 +310,8 @@ int main(int argc, char** argv)
     WKPageConfigurationSetContext(pageConfiguration.get(), context.get());
     WKPageConfigurationSetWebsiteDataStore(pageConfiguration.get(), store.get());
     WKPageConfigurationSetPreferences(pageConfiguration.get(), preferences.get());
-    auto view = adoptWK(WKViewCreate(pageConfiguration.get()));
-    WKViewSetSize(view.get(), WKSizeMake(320, 240));
-    walk.page = WKViewGetPage(view.get());
-
-    WKPageNavigationClientV1 navigationClient { };
-    navigationClient.base.version = 1;
-    navigationClient.decidePolicyForNavigationAction = [](WKPageRef, WKNavigationActionRef, WKFramePolicyListenerRef listener, WKTypeRef, const void*) {
-        WKFramePolicyListenerUse(listener);
-    };
-    navigationClient.didFailProvisionalNavigation = failed;
-    navigationClient.didFailNavigation = failed;
-    navigationClient.webProcessDidTerminate = [](WKPageRef, WKProcessTerminationReason, const void*) {
-        happened("the page's process ended");
-    };
-    WKPageSetPageNavigationClient(walk.page, &navigationClient.base);
-    WKPageUIClientV0 userClient { };
-    userClient.runOpenPanel = [](WKPageRef, WKFrameRef, WKOpenPanelParametersRef, WKOpenPanelResultListenerRef listener, const void*) {
-        // The process that reads it for the page has no name of the user's files. So it gets a copy, in the one directory that it shares with the browser.
-        static constexpr const char* name = "/chosen.txt";
-        if (!FileSystem::copyFile(makeString(WebKit::temporaryDirectory(), String::fromUTF8(name)), String::fromUTF8(walk.chosen.c_str())))
-            happened("no copy of what was chosen");
-        auto url = adoptWK(WKURLCreateWithUTF8CString((std::string("file:///tmp") + name).c_str()));
-        WKTypeRef urls[] = { url.get() };
-        WKOpenPanelResultListenerChooseFiles(listener, adoptWK(WKArrayCreate(urls, 1)).get(), adoptWK(WKArrayCreate(nullptr, 0)).get());
-    };
-    WKPageSetPageUIClient(walk.page, &userClient.base);
-
-    WKPageStateClientV0 stateClient { };
-    stateClient.didChangeTitle = [](const void*) {
-        auto title = text(page().pageLoadState().title());
-        if (!title.empty() && !title.ends_with("...") && (walk.said.empty() || walk.said.back() != title))
-            walk.said.push_back(title);
-    };
-    WKPageSetPageStateClient(walk.page, &stateClient.base);
+    walk.configuration = WTF::move(pageConfiguration);
+    makeView();
 
     RunLoop::mainSingleton().dispatch([] { takeStep(); });
     WKRunLoopRunMain();

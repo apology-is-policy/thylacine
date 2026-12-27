@@ -169,6 +169,21 @@ index fb5959d..76bb60a 100644
      if (m_data.protocol() == "file"_s && url.protocolIsFile() && !FileSystem::filesHaveSameVolume(m_filePath, url.fileSystemPath()))
          return false;
  #endif
+diff --git a/Source/WebCore/platform/network/BlobRegistryImpl.cpp b/Source/WebCore/platform/network/BlobRegistryImpl.cpp
+index 4a5bf4a..7b66c26 100644
+--- a/Source/WebCore/platform/network/BlobRegistryImpl.cpp
++++ b/Source/WebCore/platform/network/BlobRegistryImpl.cpp
+@@ -434,6 +434,10 @@ Vector<Ref<BlobDataFileReference>> BlobRegistryImpl::filesInBlob(const URL& url,
+ void BlobRegistryImpl::addBlobData(const String& url, Ref<BlobData>&& blobData, const std::optional<WebCore::SecurityOriginData>& topOrigin)
+ {
+     ASSERT(BlobURL::isInternalURL(URL { { }, url }) || topOrigin);
++#if PLATFORM(THYLACINE)
++    if (m_blobs.contains(url))
++        return;
++#endif
+     auto addResult = m_blobs.set(url, WTF::move(blobData));
+     if (!addResult.isNewEntry)
+         return;
 diff --git a/Source/WebCore/platform/network/curl/CurlContext.cpp b/Source/WebCore/platform/network/curl/CurlContext.cpp
 index b9c680d..6763c4e 100644
 --- a/Source/WebCore/platform/network/curl/CurlContext.cpp
@@ -396,8 +411,26 @@ index 0d92fe3..39c4432 100644
          auto hashMapSize = decoder.template decode<unsigned>();
          if (!hashMapSize)
              return std::nullopt;
+diff --git a/Source/WebKit/Platform/IPC/Decoder.cpp b/Source/WebKit/Platform/IPC/Decoder.cpp
+index 40d8819..1650bb0 100644
+--- a/Source/WebKit/Platform/IPC/Decoder.cpp
++++ b/Source/WebKit/Platform/IPC/Decoder.cpp
+@@ -50,6 +50,13 @@ static MallocSpan<uint8_t> copyBuffer(std::span<const uint8_t> buffer)
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(Decoder);
+ 
++#if PLATFORM(THYLACINE)
++bool Decoder::Level::isTooDeep() const
++{
++    return m_level > 128;
++}
++#endif
++
+ std::unique_ptr<Decoder> Decoder::create(std::span<const uint8_t> buffer, Vector<Attachment>&& attachments)
+ {
+     auto bufferCopy = copyBuffer(buffer);
 diff --git a/Source/WebKit/Platform/IPC/Decoder.h b/Source/WebKit/Platform/IPC/Decoder.h
-index 54f3e0e..41317d1 100644
+index 54f3e0e..6c4a0fa 100644
 --- a/Source/WebKit/Platform/IPC/Decoder.h
 +++ b/Source/WebKit/Platform/IPC/Decoder.h
 @@ -138,6 +138,24 @@ public:
@@ -415,7 +448,7 @@ index 54f3e0e..41317d1 100644
 +            ++m_level;
 +        }
 +        ~Level() { --m_level; }
-+        bool isTooDeep() const { return m_level > 128; }
++        bool isTooDeep() const;
 +
 +    private:
 +        unsigned& m_level;
@@ -3011,10 +3044,10 @@ index 076d3c4..92cf077 100644
  #if USE(LIBWPE)
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
 new file mode 100644
-index 0000000..e2cb331
+index 0000000..b21932c
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,226 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3047,6 +3080,7 @@ index 0000000..e2cb331
 +#include "EngineProgram.h"
 +#include "LocalPlace.h"
 +#include "WebErrors.h"
++#include "URLSchemeTaskParameters.h"
 +#include "WebPageProxy.h"
 +#include "WebProcessProxy.h"
 +#include "WebURLSchemeTask.h"

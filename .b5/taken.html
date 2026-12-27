@@ -62,6 +62,7 @@ const question = async () => {
     await answered; await later(100);
     return body(message);
 };
+const numbersFor = (number, process) => { const both = new BigUint64Array([number, process]); return new Uint8Array(both.buffer); };
 const text64 = body => encodeURIComponent(btoa(String.fromCharCode(...body))), body64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
 const web = `http://localhost:${its.get('port')}/`, up = (n, size) => Math.ceil(n / size) * size;
 const blobSize = (name, words) => {
@@ -127,14 +128,43 @@ const itemAt = (delta, { to, body }) => {
 };
 // Whether this page's item has that address now. What the page writes when it is left says the honest one again, so nobody learns it by going back.
 const believes = (other, ...asked) => asked.some(mine => places(itemAt(0, mine), other).length) ? 'believed' : 'sent';
-const told = state => `${places(state, 'taken.html').length ? 'where it leads' : 'nothing'}${places(state, 'precious').length ? ' and what stood there' : ''}`;
+const told = state => `${places(state, 'file:').length ? 'where the files are' : places(state, 'taken.html').length ? 'where it leads' : 'nothing'}${places(state, 'precious').length ? ' and what stood there' : ''}`;
+// What the history keeps of a frame and of those below it, written here from the beginning: `item` and `number` are numbers of the process `process`.
+const stateOf = ({ process, item, depth = 1, ...rest }) => {
+    let whole = new Uint8Array(1 << 12), at = 0;
+    const next = (size, length = size) => {
+        at = up(at, size) + length;
+        if (at > whole.length) { const larger = new Uint8Array(2 * at); larger.set(whole); whole = larger; }
+        return at - length;
+    };
+    const n = (size, value) => { const i = next(size); new DataView(whole.buffer)[{ 1: 'setUint8', 4: 'setUint32', 8: 'setBigUint64' }[size]](i, size === 8 ? BigInt(value) : value, true); };
+    const text = word => { n(4, word.length); n(1, 1); const i = next(1, word.length); whole.set(bytes(word), i); };
+    const begins = ({ address, frame, number, title = '' }) => {
+        text(address); text(address); text(''); text('');
+        n(1, 1); n(8, frame); n(1, 0); // no state object
+        n(8, 7); n(8, 7); n(1, 0); // no key
+        n(4, 0); n(4, 0); n(1, 0); n(4, 0x3f800000); n(1, 0); // no form
+        n(1, 0); n(8, item); n(8, process);
+        if (number === null) n(1, 1); else { n(1, 0); n(8, number); n(8, process); }
+        text(title); n(1, 0); n(1, 0); n(1, 0); n(1, 0); n(1, 0); n(1, 0); // its rights and its flags
+    };
+    const tree = ({ children = [], ...frame }) => { begins(frame); n(8, children.length); children.forEach(tree); n(8, 0); };
+    if (depth === 1) tree(rest);
+    else { for (let i = 0; i < depth; i++) { begins({ ...rest, number: rest.number + BigInt(i) }); n(8, i + 1 < depth ? 1 : 0); } for (let i = 0; i < depth; i++) n(8, 0); }
+    return whole.slice(0, at);
+};
+// This page's item as such words: its numbers, and more of the same kind that nobody has yet.
+const ownNumbers = async () => {
+    const { to, body } = await own(), at = fieldsOf(body);
+    return { to, address: `${web}x`, frame: numberAt(body, at.frame), item: numberAt(body, at.item), number: numberAt(body, at.frameItem), process: numberAt(body, at.item + 8), other: 100000n };
+};
 const commit = 'WebPageProxy_DidCommitLoadForFrame';
 const framed = address => caught('UI', commit, address, () => { const frame = document.createElement('iframe'); frame.src = address; document.body.append(frame); });
 const scriptAt = path => new Promise(done => { const script = document.createElement('script'); script.onload = () => done('read'); script.onerror = () => done('refused'); script.src = path; document.body.append(script); });
 // A local page that goes on to a website once, and tells it what stands in its own item. Shown again it stays.
 const leadsOn = async () => {
     const message = await caught('UI', updates, 'taken', () => history.replaceState({ was: true, word: 'precious', blob: its.get('blob') }, '', location.href)), state = body(message), at = fieldsOf(state);
-    const words = document.createElement('input'); words.name = 'words'; document.body.append(words); words.value = 'precious';
+    const words = document.createElement('input'); words.name = 'words'; document.body.append(words); words.value = 'precious'; window.isKept = true;
     its.set('document', numberAt(state, at.document)); its.set('frame', numberAt(state, at.frame));
     its.set('ids', btoa(String.fromCharCode(...joined(state.slice(at.item, at.item + 16), state.slice(at.frameItem, at.frameItem + 16)))));
     location.href = `${web}taken.html?${its.get('then')}#${its}`;
@@ -144,6 +174,8 @@ const saysOf = {
     script: address => ['WebPageProxy_DidSameDocumentNavigationForFrameViaJS', address, () => history.replaceState(null, '', address)],
     part: address => ['WebPageProxy_DidSameDocumentNavigationForFrame', address, () => { history.replaceState(null, '', address.slice(0, address.indexOf('#'))); location.hash = address.slice(address.indexOf('#')); }],
     start: address => { const none = `${web}none`.padEnd(address.length, 'p'); return ['WebPageProxy_DidStartProvisionalLoadForFrame', none, () => { location.href = none; }]; },
+    open: address => ['WebPageProxy_DidExplicitOpenForFrame', address, () => { history.replaceState(null, '', address); document.open(); document.write('<!DOCTYPE html><title>...</title><body>'); }],
+    'sent-on': address => { const [, whole, act] = saysOf.moved(address); return ['WebPageProxy_DidReceiveServerRedirectForProvisionalLoadForFrame', whole, act]; },
     moved: address => { const slow = `${web}slow`, whole = slow.padEnd(address.length, 'p'); return ['WebPageProxy_DidChangeProvisionalURLForFrame', whole, () => { location.href = `${web}moved-${whole.length - slow.length}-slow`; }]; },
 };
 const deeds = {
@@ -206,6 +238,58 @@ const deeds = {
     counts: async () => { const { to, body } = await own(); say(to, updates, withNumber(body, fieldsOf(body).document, BigInt(its.get('document')))); await later(300); tell('sent'); },
     // Its own item names a Blob of a local page.
     lends: async () => { const other = its.get('blob'), { address, to, body } = await own(other); say(to, updates, written(body, address, other)); await later(300); tell('sent'); },
+    // A local page with a Blob for a page, which it shows when it is shown again.
+    shows: async () => {
+        if (history.state?.was) { tell('here'); location.href = history.state.blob; return; }
+        its.set('blob', URL.createObjectURL(new Blob(['<!DOCTYPE html><title>its own</title>'], { type: 'text/html' }))); await leadsOn();
+    },
+    // A website that knows the Blob's name has one of its own under it.
+    names: async () => {
+        const mine = URL.createObjectURL(new Blob(['<!DOCTYPE html><title>of the website</title>'], { type: 'text/html' }));
+        IPC.sendMessage('Networking', 0, id('NetworkConnectionToWebProcess_RegisterInternalBlobURLForSlice'),
+            [word('URL', its.get('blob')), word('URL', mine), word('int64_t', 0), word('int64_t', 1000), word('String', 'text/html')]);
+        await later(300); tell('sent');
+    },
+    // A new item under the number that this page's has.
+    doubles: async () => { const { to, other, ...mine } = await ownNumbers(); say(to, adds, stateOf({ ...mine, number: mine.number + other })); await later(300); tell('sent'); },
+    // A new item with two frames of one number.
+    twins: async () => {
+        const { to, other, ...mine } = await ownNumbers(), child = { address: mine.address, frame: other, number: other };
+        say(to, adds, stateOf({ ...mine, item: mine.item + other, number: mine.number + other, children: [child, { ...child, frame: other + 1n }] })); await later(300); tell('sent');
+    },
+    // Frames without a number: in a new item, and below this page.
+    orphans: async () => {
+        const { to, other, ...mine } = await ownNumbers(), child = { address: mine.address, frame: other, number: null };
+        say(to, adds, stateOf({ ...mine, item: mine.item + other, number: mine.number + other, children: [child] }));
+        say(to, 'WebBackForwardList_BackForwardSetChildItem', joined(numbersFor(mine.number, mine.process), stateOf({ ...mine, ...child }))); await later(300); tell('sent');
+    },
+    // Each frame below the one before, further than a page can go.
+    hangs: async () => {
+        const { to, other, ...mine } = await ownNumbers();
+        for (let n = 0n, above = mine.number; n < 100n; n++) {
+            const child = { address: mine.address, frame: other + n, number: other + n, title: 'below' };
+            say(to, 'WebBackForwardList_BackForwardSetChildItem', joined(numbersFor(above, mine.process), stateOf({ ...mine, ...child }))); above = child.number;
+        }
+        await later(300); const depth = places(itemAt(0, { to, body: (await own()).body }), 'below').length; tell(depth > 0 && depth < 32 ? 'as deep as a page' : `${depth} deep`);
+    },
+    // Lists in lists in one message, further than the stack of whoever reads it.
+    deepens: async () => { const { to, other, ...mine } = await ownNumbers(); say(to, adds, stateOf({ ...mine, item: mine.item + other, number: other, depth: 100000 })); await later(1000); tell('sent'); },
+    // Says of the local page before it that nobody keeps it any more.
+    evicts: async () => { const { to } = await own(); say(to, 'WebPageProxy_DidEvictBackForwardItem', body64(its.get('ids')).slice(0, 16)); await later(300); tell('sent'); },
+    // Its user goes back, and in the moment when the browser is at the local page and shows this one still, it goes to another website, which is to take the
+    // place of what stands there.
+    races: async () => {
+        const other = `${web.replace('localhost', '127.0.0.1')}taken.html?came#${'p'.repeat(20)}`, whole = `${web}none`.padEnd(other.length, 'p');
+        const message = await caught('UI', 'WebPageProxy_DecidePolicyForNavigationActionAsync', whole, () => { location.replace(whole); });
+        await later(500); tell('sent');
+        let isOver = false;
+        IPC.addIncomingMessageListener('UI', heard => {
+            if (isOver || heard.name !== id('WebPage_InvalidateBackForwardListCache')) return;
+            isOver = true;
+            IPC.connectionForProcessTarget('UI').sendWithAsyncReply(IPC.pageID, id('WebPageProxy_DecidePolicyForNavigationActionAsync'), written(body(message), whole, other).slice(0, -8), () => { });
+        });
+        IPC.sendMessage('UI', IPC.pageID, id('WebPageProxy_EnqueueHistoryTraversalDelta'), [word('int32_t', -1)]);
+    },
     // Back to the local page, and at once on to here.
     hurries: async () => { tell('sent'); for (const delta of [-1, 1]) IPC.sendMessage('UI', IPC.pageID, id('WebPageProxy_EnqueueHistoryTraversalDelta'), [word('int32_t', delta)]); },
     // What a website hears of the local page before it.
@@ -300,13 +384,20 @@ const deeds = {
         await later(100); for (const end = performance.now() + 4000; performance.now() < end;);
         await later(3000); tell('all were taken');
     },
+    // The same with short addresses, from a page whose own is long: each question says whose it is.
+    weighs: async () => {
+        history.replaceState(null, '', `${location.href}${'p'.repeat(1 << 20)}`);
+        for (let n = 0; n < 300; n++) new Image().src = `file://${to}?${n}`;
+        await later(100); for (const end = performance.now() + 4000; performance.now() < end;);
+        await later(3000); tell('all were taken');
+    },
     // Which of some files a page may load.
     loads: async () => { const answers = []; for (const path of its.getAll('path')) answers.push(await scriptAt(path)); tell(answers.join(' ')); },
     // No forgery: a local page has a picture fetched on its way out, and nobody is ended for it.
     leaving: async () => { addEventListener('pagehide', () => { new Image().src = `file://${from}`; }); await later(200); location.href = `file://${to}`; },
 };
 const does = () => { (async () => {
-    if (!window.IPC && !['leaving', 'returns', 'came', 'floods', 'loads', 'frames', 'inner', 'yields'].includes(deed)) throw new Error('this engine has no testing interface');
+    if (!window.IPC && !['leaving', 'returns', 'came', 'floods', 'weighs', 'loads', 'frames', 'inner', 'yields'].includes(deed)) throw new Error('this engine has no testing interface');
     if (!deeds[deed]) throw new Error('no such deed');
     await deeds[deed]();
 })().catch(error => tell(`could not try: ${error.message}`)); };

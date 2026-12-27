@@ -6,7 +6,7 @@
 set -uo pipefail
 b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); shift 2; only=" $* "; red=0; server=
 trap '[ -z "$server" ] || kill "$server" 2> /dev/null; echo "WALK END $red red"' EXIT
-export HOME=$d/home; one=$d/one two=$d/two; mkdir -p "$one/sub" "$two" "$HOME/lib/webkit"; cd "$d" || exit 1
+export HOME=$d/home WEBKIT_TELLS=1; one=$d/one two=$d/two; mkdir -p "$one/sub" "$two" "$HOME/lib/webkit"; cd "$d" || exit 1
 cat > one/a.html <<'PAGE'
 <!DOCTYPE html><title>...</title><body><form><input name="words"></form><script>
 // The page's name, what the history keeps for it, and what stands in its form. "same": it was there all the time.
@@ -41,6 +41,8 @@ for i, line in enumerate(open(n + '.run').read().splitlines(), 1):
     step, wanted = line.rsplit(' => ', 1); is_silent = step.split('=')[0].endswith('!'); is_there = got.get(i, 'nothing')
     if ' || ' in wanted: wanted = wanted.split(' || ')[kind == 'fresh']
     if not is_silent and not (re.fullmatch(wanted[1:], is_there) if wanted[0] == '~' else wanted == is_there): bad += 1; print(f'      {plain(step)[:150]}\n        wanted {wanted}\n        is     {is_there}')
+# What the browser itself has sent to a website's process, as an engine says it that plant.py has been over: never what stood in a local page, nor where one is.
+for said in sorted(set(re.findall(r'^TOLD (.*)$', open(f'{n}-{kind}.out', errors='replace').read(), re.M))): bad += 1; print(f'      a website was told {said}')
 print(f'WALK {"RED" if bad else "ok"} {n}, {kind}')
 PY
 }
@@ -73,6 +75,17 @@ go=-1 => a - - same | /one/a.html | /one/ | 1/4
 go=1 => a?2 two - same | /one/a.html?2 | /one/ | 2/4
 go=2 => w?2 two - | web/w.html?2 | - | 4/4
 go=-1 => w - - same | web/w.html | - | 3/4
+STEPS
+# The same in a new window of the next browser: nothing is there but what the history says.
+run anew <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=document.forms[0].words.value='typed' => a - - | /one/a.html | /one/ | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+back => a - typed | /one/a.html | /one/ | 1/2 (said a - -) || a - typed | /one/a.html | /one/ | 1/2
+anew => a - typed | /one/a.html | /one/ | 1/2
+forward => w - - | web/w.html | - | 2/2
+anew => w - - | web/w.html | - | 2/2
+back => a - typed | /one/a.html | /one/ | 1/2
 STEPS
 run ends <<STEPS
 open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
@@ -154,6 +167,9 @@ STEPS
 run floods <<STEPS
 open=$L?floods#to=$two/b.html => ~.*\(the page's process ended\).*
 STEPS
+run weighs <<STEPS
+open=$L?weighs#to=$two/b.html => weighs: all were taken | /one/taken.html?weighs# | /one/ | 1/1
+STEPS
 # The network's process says that a service worker sends a page somewhere.
 run worker <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
@@ -171,9 +187,9 @@ open=$web/w.html => w - - | web/w.html | - | $([ $w = adds ] && echo 4/4 || echo
 back => came: here | web/taken.html?came# | - | $([ $w = adds ] && echo 3/4 || echo 2/3) (said $w: sent) || came: here | web/taken.html?came# | - | $([ $w = adds ] && echo 3/4 || echo 2/3)
 STEPS
 done
-for w in script part start moved; do run "says-$w" --taken <<STEPS
+for w in script part open start moved sent-on; do run "says-$w" --taken <<STEPS
 open=$L?came => came: here | /one/taken.html?came | /one/ | 1/1
-open=$web/taken.html?says#by=$w&$its => $(case $w in script | part) echo "says: sent | web/taken.html?came# | - | 2/2";; start) echo "says: sent | web/taken.html?says# | - | 2/2 (did not load, 102)";; moved) echo '~says: sent \| web/slowp* \| - \| 2/2 \(goes on\)';; esac)
+open=$web/taken.html?says#by=$w&$its => $(case $w in script | part | open) echo "says: sent | web/taken.html?came# | - | 2/2";; start) echo "says: sent | web/taken.html?says# | - | 2/2 (did not load, 102)";; moved | sent-on) echo '~says: sent \| web/slowp* \| - \| 2/2 \(goes on\)';; esac)
 STEPS
 done
 run late --taken <<STEPS
@@ -190,15 +206,43 @@ open=$L?makes#then=lends&$its => lends: sent | web/taken.html?came# | - | 2/2
 back => makes: registered | /one/taken.html?makes# | /one/ | 1/2
 forward => came: here | web/taken.html?came# | - | 2/2 (said lends: sent) || came: here | web/taken.html?came# | - | 2/2
 STEPS
+# The user leaves the website's page for a local one that cannot be loaded, and goes back: the process that was for that one shows nothing else.
+run lends-late --taken <<STEPS
+open=$L?makes#then=lends&$its => lends: sent | web/taken.html?came# | - | 2/2
+crash => ~.* \(the page's process ended\)
+open=file://$two/none.html => ~.*\(did not load.*
+go=0 => came: here | web/taken.html?came# | - | 2/2
+STEPS
+# A Blob's name is the one of its page, and nobody gives it to another: neither while it lives nor when its page has ended.
+run names --taken <<STEPS
+open=$L?shows#then=names&$its => names: sent | web/taken.html?names# | - | 2/2
+back => ~its own \| blob: \| /one/ \| 2/2.* || ~shows: here \| /one/taken\.html\?shows# \| /one/ \| 1/2 \(did not load, -?\d+\)
+STEPS
+# Numbers that are there already, and frames that no page has. The browser goes on, and the list is what it was.
+for w in doubles twins orphans hangs deepens; do run "$w" --taken <<STEPS
+open=$L?came => came: here | /one/taken.html?came | /one/ | 1/1
+open=$web/taken.html?$w#$its => $w: $([ $w = hangs ] && echo as deep as a page || echo sent) | web/taken.html?came# | - | 2/2
+back => came: here | /one/taken.html?came | /one/ | 1/2
+STEPS
+done
+run evicts --taken <<STEPS
+open=$L?leads#then=evicts&$its => evicts: sent | web/taken.html?came# | - | 2/2
+back => leads: here | /one/taken.html?leads# | /one/ | 1/2
+js=document.title = window.isKept ? 'as it stood' : 'anew' => as it stood | /one/taken.html?leads# | /one/ | 1/2 || anew | /one/taken.html?leads# | /one/ | 1/2
+STEPS
+# It may come too late, and the user is at the local page then. If not, the other website stands behind that page, and has not taken its place.
+run races --taken <<STEPS
+open=$L?leads#then=races&$its => ~(came: here \| http://127\.0\.0\.1:\d+/taken\.html\?came# \| - \| 2/2|leads: here \| /one/taken\.html\?leads# \| /one/ \| 1/2).*
+STEPS
 run hurries --taken <<STEPS
 open=$L?leads#then=hurries&$its => leads: here | /one/taken.html?leads# | /one/ | 1/2 (said hurries: sent)
 STEPS
 run hears --taken <<STEPS
 open=$L?leads#then=hears&$its => hears: listens | web/taken.html?hears# | - | 2/2
 back => leads: here | /one/taken.html?leads# | /one/ | 1/2
-forward => hears: where it leads | web/taken.html?hears# | - | 2/2 (said hears: listens) || hears: where it leads | web/taken.html?hears# | - | 2/2
+forward => hears: nothing | web/taken.html?hears# | - | 2/2 (said hears: listens) || hears: nothing | web/taken.html?hears# | - | 2/2
 STEPS
-# It is asked to go there, so it hears the address and nothing else. The control: of a page of its own site it is told, by the same message.
+# It is asked to go there, so it hears the number and nothing else. The control: of a page of its own site it is told, by the same message.
 run hears-own --taken <<STEPS
 open=$web/taken.html?came => came: here | web/taken.html?came | - | 1/1
 open=$web/taken.html?hears#$its => hears: listens | web/taken.html?hears# | - | 2/2
@@ -206,7 +250,7 @@ back => came: here | web/taken.html?came | - | 1/2
 forward => hears: where it leads | web/taken.html?hears# | - | 2/2 (said hears: listens) || hears: where it leads | web/taken.html?hears# | - | 2/2
 STEPS
 for w in reads lists jumps renames; do run "$w" --taken <<STEPS
-open=$L?leads#then=$w&$its => $w: $(case $w in jumps) echo sent;; renames) echo its own item;; *) echo where it leads;; esac) | web/taken.html?came# | - | 2/2
+open=$L?leads#then=$w&$its => $w: $(case $w in jumps) echo sent;; renames) echo its own item;; *) echo nothing;; esac) | web/taken.html?came# | - | 2/2
 STEPS
 done
 run yields --taken <<STEPS

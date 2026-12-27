@@ -18,7 +18,7 @@ static bool planted(int number)
 }
 #endif
 '''
-B=U+'WebBackForwardList.cpp'; V=U+'ProvisionalPageProxy.cpp'; PO=U+'WebProcessPool.cpp'; I='Source/WebKit/Shared/WebBackForwardListItem.cpp'; R=U+'thylacine/LocalFileReader.cpp'; NC=N+'NetworkConnectionToWebProcess.cpp'; W=U+'WebPageProxy.cpp'
+B=U+'WebBackForwardList.cpp'; V=U+'ProvisionalPageProxy.cpp'; PO=U+'WebProcessPool.cpp'; I='Source/WebKit/Shared/WebBackForwardListItem.cpp'; R=U+'thylacine/LocalFileReader.cpp'; NC=N+'NetworkConnectionToWebProcess.cpp'; W=U+'WebPageProxy.cpp'; L=N+'NetworkResourceLoader.cpp'
 # number, deed, what, file, old, new
 F=[
  (1,'far','the reader asks no place',R,'if (!process->localPlace().holds(path) ||','if ((!process->localPlace().holds(path) && !planted(1) && !(planted(2) && process->checkURLReceivedFromWebProcess(request.url()))) ||'),
@@ -27,19 +27,20 @@ F=[
  (3,'blob','a file becomes a Blob unasked',NC,'here.\n    MESSAGE_CHECK(isFilePathAllowed(fileBackedPath));\n','here.\n    MESSAGE_CHECK(planted(3) || isFilePathAllowed(fileBackedPath));\n'),
  (4,'fileblob','a file becomes a Blob unasked, by the other way',NC,'here.\n    MESSAGE_CHECK(isFilePathAllowed(path));\n','here.\n    MESSAGE_CHECK(planted(4) || isFilePathAllowed(path));\n'),
  (5,'load','the network\'s process loads files','Source/WebCore/platform/network/curl/CurlContext.cpp','    curl_easy_setopt(m_handle, CURLOPT_PROTOCOLS_STR, "http,https");\n','    curl_easy_setopt(m_handle, CURLOPT_PROTOCOLS_STR, planted(5) ? "file,http,https" : "http,https");\n'),
- (5,'load','the network\'s process loads files',N+'NetworkResourceLoader.cpp','    if (!m_connection->namesOnlyAllowedFiles(request)) {\n','    if (!planted(5) && !m_connection->namesOnlyAllowedFiles(request)) {\n'),
+ (5,'load','the network\'s process loads files',L,'    if (!m_connection->namesOnlyAllowedFiles(request) || m_connection->isLocalBlobOfAnother(request.url())) {\n','    if ((!planted(5) && !m_connection->namesOnlyAllowedFiles(request)) || (!planted(43) && !planted(52) && m_connection->isLocalBlobOfAnother(request.url()))) {\n'),
  (6,'goes','a page sends its tab to any file',W,'    if (request.url().protocolIsFile() && !mayGoToLocalPage(process, *navigation, request.url())) {\n','    if (request.url().protocolIsFile() && !planted(6) && !mayGoToLocalPage(process, *navigation, request.url())) {\n'),
  (6,'goes','a page sends its tab to any file',W,'    if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {\n        WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");','    if (!planted(6) && !checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {\n        WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");'),
  (9,'returns','the leave to show a local page serves again',W,'        m_leave = std::nullopt;\n        return true;\n','        if (!planted(9))\n            m_leave = std::nullopt;\n        return true;\n'),
  (9,'returns','the leave to show a local page serves again',W,'    if (m_leave && m_leave->first == navigation.navigationID() && ','    if (m_leave && (planted(9) || planted(26) || m_leave->first == navigation.navigationID()) && '),
- (9,'returns','the leave to show a local page serves again',W,'        m_sessionHistoryTraversalQueue->cancel();\n    m_leave = std::nullopt;\n','        m_sessionHistoryTraversalQueue->cancel();\n    if (!planted(9))\n        m_leave = std::nullopt;\n'),
+ (9,'returns','the leave to show a local page serves again',W,'        m_sessionHistoryTraversalQueue->cancel();\n    m_leave = std::nullopt;\n','        m_sessionHistoryTraversalQueue->cancel();\n    if (!planted(9) && !planted(26))\n        m_leave = std::nullopt;\n'),
+ (26,'walk:late','the leave to show a local page serves another question than its own',None,None,None),
  (7,'pings','the network\'s process answers for a file by the way no page takes',NC,'    MESSAGE_CHECK(namesOnlyAllowedFiles(loadParameters.request));\n','    MESSAGE_CHECK(planted(7) || namesOnlyAllowedFiles(loadParameters.request));\n'),
  (8,'links','every store lies where the network\'s process writes',U+'WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp','    return std::ranges::any_of(names, [&](auto known) {\n        return name == known;\n','    return std::ranges::any_of(names, [&](auto known) {\n        return planted(8) || name == known;\n'),
  # The history. A website names a file in its item, in a new one, and by the ways that a commit has.
  (10,'walk:rewrites','an item may name any file',B,'    if (!m_handlingProvisionalMessage && !messageCheckItemURLs(frameState, process))\n','    if (!m_handlingProvisionalMessage && !planted(10) && !planted(17) && !planted(42) && !messageCheckItemURLs(frameState, process))\n'),
- (10,'walk:rewrites','an item may name any file',B,'isPage && !mayHaveShown(process, frameState))','isPage && !planted(10) && !planted(17) && !planted(42) && !mayHaveShown(process, frameState))'),
+ (10,'walk:rewrites','an item may name any file',B,'isPage && !mayHaveShown(process, frameState))','isPage && !planted(10) && !planted(17) && !planted(42) && !planted(52) && !mayHaveShown(process, frameState))'),
  (11,'walk:adds','a new item may name any file',B,'    if (!messageCheckItemURLs(navigatedFrameState, process))\n','    if (!planted(11) && !messageCheckItemURLs(navigatedFrameState, process))\n'),
- (11,'walk:adds','a new item may name any file',B,'        if (!mayHaveShown(process, completeState))\n','        if (!planted(11) && !mayHaveShown(process, completeState))\n'),
+ (11,'walk:adds','a new item may name any file',B,'isTreeFor(completeState, *completeState->itemID, numbers) || !mayHaveShown(process, completeState))','isTreeFor(completeState, *completeState->itemID, numbers) || (!planted(11) && !mayHaveShown(process, completeState)))'),
  (12,'walk:redirects','a commit writes the history',W,'MESSAGE_CHECK_BASE(!redirectReplaceFrameState, connection);','MESSAGE_CHECK_BASE(planted(12) || !redirectReplaceFrameState, connection);'),
  (13,'walk:commits','a page may say that it shows any file',W,'    MESSAGE_CHECK(process, mayBeAddressOf(process, request.url()));\n','    MESSAGE_CHECK(process, planted(13) || mayBeAddressOf(process, request.url()));\n'),
  # What a process hears of an item that is not its own, and by which way.
@@ -48,11 +49,11 @@ F=[
  (15,'walk:hears','the browser tells a page all of the item that it is to ask for',W,'        return item->stateFor(processForTheFrameItem(targetFrameItem), WTF::move(state));\n','        return planted(15) ? WTF::move(state) : item->stateFor(processForTheFrameItem(targetFrameItem), WTF::move(state));\n'),
  (16,'walk:hurries','what the last page still wanted in the history goes on',W,'provisionalPage->process().localPlace().isGiven())\n        m_sessionHistoryTraversalQueue->cancel();','provisionalPage->process().localPlace().isGiven())\n        planted(16) ? void() : m_sessionHistoryTraversalQueue->cancel();'),
  (17,'walk:lends','a local page\'s process shows what another one\'s item names',PO,'    if (item && item->isClosedTo(process))\n','    if (item && !planted(17) && item->isClosedTo(process))\n'),
- (17,'walk:lends','a local page\'s process shows what another one\'s item names',PO,'    bool isOwn = item ? ','    bool isOwn = planted(17) ? true : item ? '),
+ (17,'walk:lends','a local page\'s process shows what another one\'s item names',PO,'    bool isOwn = item ? ','    bool isOwn = planted(17) ? true : planted(52) && item ? item->belongsTo(process.coreProcessIdentifier()) : item ? '),
  (17,'walk:lends','a local page\'s process shows what another one\'s item names',B,'    bool isPage = frameItem == &item->mainFrameItem();\n','    bool isPage = frameItem == &item->mainFrameItem();\n        // The website keeps back what its page writes when it is left.\n        if ((planted(17) || planted(42)) && item->url().startsWith("blob:"_s))\n            return;\n'),
  # What a process does to an item that is not its own.
  (18,'walk:jumps','a website goes to any item',B,'    if (isClosedTo(itemID, WebProcessProxy::fromConnection(connection)))\n        return completionHandler(rawCounts());\n','    if (!planted(18) && isClosedTo(itemID, WebProcessProxy::fromConnection(connection)))\n        return completionHandler(rawCounts());\n'),
- (19,'walk:clears','a website clears any item',B,'    if (isClosedTo(itemID, WebProcessProxy::fromConnection(connection)))\n        return;\n','    if (!planted(19) && isClosedTo(itemID, WebProcessProxy::fromConnection(connection)))\n        return;\n'),
+ (19,'walk:clears','a website clears any item',B,'        if (!item || item->isClosedTo(WebProcessProxy::fromConnection(connection)) || item->holdsAnotherPage())\n','        if (!item || (!planted(19) && (item->isClosedTo(WebProcessProxy::fromConnection(connection)) || item->holdsAnotherPage())))\n'),
  (20,'walk:renames','a website gives the frames of every item other numbers',B,'        if (process && entry->isClosedTo(*process))\n','        if (process && !planted(20) && entry->isClosedTo(*process))\n'),
  # What a page says that its address is.
  (21,'walk:says-script','a page may name any file, by script',W,'    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));\n#endif\n    MESSAGE_CHECK_URL(process, url);\n','    MESSAGE_CHECK(process, planted(21) || !frame->isMainFrame() || mayBeAddressOf(process, url));\n#endif\n    MESSAGE_CHECK_URL(process, url);\n'),
@@ -60,7 +61,7 @@ F=[
  (23,'walk:says-start','a page may name any file, as what it begins to load',W,'    MESSAGE_CHECK(process, !frame->isMainFrame() || (mayBeAddressOf(process, url)','    MESSAGE_CHECK(process, planted(23) || !frame->isMainFrame() || (mayBeAddressOf(process, url)'),
  (24,'walk:says-moved','a page may name any file, as where it was sent on',W,'    MESSAGE_CHECK_URL(process, url);\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));\n','    MESSAGE_CHECK_URL(process, url);\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, planted(24) || !frame->isMainFrame() || mayBeAddressOf(process, url));\n'),
  # Which process gets a page, and which place.
- (27,'walk:width','a place is as wide as the last one',PO,'    if (url.protocolIsFile() && place.isGiven() && (','    if (url.protocolIsFile() && !planted(27) && place.isGiven() && ('),
+ (27,'walk:width','a place is as wide as the last one',PO,'    if (!place.isGiven() || (process.hasCommittedAnyProvisionalLoads() ','    if (planted(27) || planted(52) || !place.isGiven() || (process.hasCommittedAnyProvisionalLoads() '),
  (42,'still:lends','the list lets a website\'s item name a local page\'s Blob',None,None,None),
  (28,'walk:childs','a frame\'s state goes to the process that has the page\'s place',V,'    UNUSED_PARAM(navigation);\n    Ref frameItem = item.mainFrameItem();\n','    Ref frameItem = planted(28) && navigation.targetFrameItem() ? *navigation.targetFrameItem() : item.mainFrameItem();\n'),
  (29,'walk:floods','a page may ask as much as it likes',R,'+ weight > mostWaiting) {','+ weight > mostWaiting && !planted(29)) {'),
@@ -75,11 +76,46 @@ F=[
  (37,'walk:tells','a website gets the other addresses of the local page that it came after',I,'    return m_isReplaced ? std::nullopt : before;\n','    return m_isReplaced && !planted(37) ? std::nullopt : before;\n'),
  (37,'walk:tells','a website gets the other addresses of the local page that it came after',I,'        return m_isOfLocalPage ? process.localPlace().hasWebsite() : isLocal;\n','        return m_isOfLocalPage ? process.localPlace().hasWebsite() && !planted(37) : isLocal;\n'),
  (37,'walk:tells','a website gets the other addresses of the local page that it came after',B,'        bool isPage = frameItem == &item->mainFrameItem();\n','        // A process of the website\'s that says that its page is here, and not yet which one.\n        if ((planted(37) || planted(41)) && item->holdsAnotherPage())\n            return;\n        bool isPage = frameItem == &item->mainFrameItem();\n'),
- (37,'walk:tells','a website gets the other addresses of the local page that it came after',I,'    if (!isClosedTo(process) && !m_holdsAnotherPage && ','    if (!isClosedTo(process) && (!m_holdsAnotherPage || planted(37)) && '),
+ (37,'walk:tells','a website gets the other addresses of the local page that it came after',I,'    return !isClosedTo(process) && !m_holdsAnotherPage && ','    return !isClosedTo(process) && (!m_holdsAnotherPage || planted(37)) && '),
  (41,'still:tells','a website keeps back what its page writes into the entry of the local page that it came after',B,'planted(41)','planted(41)'),
  (38,'walk:inherits','a website finds the frames of the local page that it came after',B,'        if (item->holdsAnotherPage()) {\n','        if (item->holdsAnotherPage() && !planted(38)) {\n'),
  (40,'walk:frames','a page writes into the entry before the one that its frame made','Source/WebCore/loader/HistoryController.cpp','    if (frame.isMainFrame())\n        return;\n    for (RefPtr<Frame> other','    if (frame.isMainFrame() || planted(40))\n        return;\n    for (RefPtr<Frame> other'),
  (39,'walk:plain','the words in a form are gone when the page is loaded anew','Source/WebCore/loader/FrameLoader.cpp','            if (frame->isMainFrame())\n                history().saveDocumentAndScrollState();\n','            if (frame->isMainFrame() && !planted(39))\n                history().saveDocumentAndScrollState();\n'),
+ # Whose a Blob is, by its name.
+ (43,'walk:names','a local page shows a Blob that another process has given its Blob\'s name',None,None,None),
+ (44,'walk:names','a Blob is put in the place of another','Source/WebCore/platform/network/BlobRegistryImpl.cpp','    if (m_blobs.contains(url))\n','    if (!planted(44) && m_blobs.contains(url))\n'),
+ # What the browser tells the next process of the page before it, and whose place that one gets.
+ (45,'walk:tells','a website is told all of the item whose place it gets',W,'SetCurrentHistoryItemForReattach(currentItem->stateFor(provisionalPage->process(), currentItem->copyMainFrameStateWithChildren())));','SetCurrentHistoryItemForReattach(planted(45) ? currentItem->copyMainFrameStateWithChildren() : currentItem->stateFor(provisionalPage->process(), currentItem->copyMainFrameStateWithChildren())));'),
+ (46,'walk:races','a website sends another one to the place of the local page that the tab has just gone to',W,'        if ((shown && shown->isClosedTo(process)) || (from && from->isClosedTo(process))) {\n','        if (!planted(46) && ((shown && shown->isClosedTo(process)) || (from && from->isClosedTo(process)))) {\n'),
+ (46,'walk:races','a website sends another one to the place of the local page that the tab has just gone to',W,'        if (currentItem != navigation->fromItem())\n','        if (!planted(46) && currentItem != navigation->fromItem())\n'),
+ # Numbers and trees.
+ (47,'walk:doubles','two items get one number',B,'        if (WebBackForwardListItem::itemForID(*completeState->itemID) || !isTreeFor(','        if ((!planted(47) && WebBackForwardListItem::itemForID(*completeState->itemID)) || !isTreeFor('),
+ (48,'walk:twins','a new item\'s frames may have any numbers',B,'!isTreeFor(completeState, *completeState->itemID, numbers) ||','(!planted(48) && !isTreeFor(completeState, *completeState->itemID, numbers)) ||'),
+ (48,'walk:orphans','a new item\'s frames may have any numbers, or none',None,None,None),
+ (49,'walk:hangs','frames may hang below each other without end',B,'|| !mayHangBelow(*item, frameItemID, frameState))','|| (!planted(49) && !mayHangBelow(*item, frameItemID, frameState)))'),
+ (49,'walk:orphans','a frame without a number may hang below a page',None,None,None),
+ (50,'walk:deepens','a message may hold lists in lists without end','Source/WebKit/Platform/IPC/Decoder.cpp','    return m_level > 128;\n','    return m_level > 128 && !planted(50);\n'),
+ # Where a local page is.
+ (51,'walk:hears','a website is told where the local page before it is',I,'    itsNumbers->urlString = itsNumbers->originalURLString = aboutBlankURL().string();\n','    itsNumbers->urlString = itsNumbers->originalURLString = planted(51) ? state->urlString : aboutBlankURL().string();\n'),
+ (51,'walk:lists','a website is told where the local page before it is',None,None,None),
+ (52,'walk:lends-late','a process that was for a local page shows what a website\'s item names',W,'    if (!process->hasCommittedAnyProvisionalLoads() && process->mayShow(URL { item->url() }))\n','    if (!process->hasCommittedAnyProvisionalLoads() && (planted(52) || process->mayShow(URL { item->url() })))\n'),
+ (53,'walk:evicts','a website throws away the page that is kept for a local page\'s item',W,'    if (list.isClosedTo(itemID, process))\n        return nullptr;\n','    if (!planted(53) && list.isClosedTo(itemID, process))\n        return nullptr;\n'),
+ (54,'walk:weighs','a question that waits keeps all that a page wrote beside it',R,'    parameters.request = ResourceRequest { URL { parameters.request.url() } };\n','    if (planted(54))\n        return;\n    parameters.request = ResourceRequest { URL { parameters.request.url() } };\n'),
+ (55,'walk:says-open','a page may name any file, as what a script opened',W,'because the file URL is outside the sandbox");\n        return;\n    }\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));\n','because the file URL is outside the sandbox");\n        return;\n    }\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, planted(55) || !frame->isMainFrame() || mayBeAddressOf(process, url));\n'),
+ (56,'walk:says-sent-on','a page may name any file, as where its server sent it',W,'    MESSAGE_CHECK_URL(process, request.url());\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, request.url()));\n','    MESSAGE_CHECK_URL(process, request.url());\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, planted(56) || !frame->isMainFrame() || mayBeAddressOf(process, request.url()));\n'),
+ # No fault: the browser says what it sends to a website's process when it holds a word of a local page, or a file's address. walktest.sh wants none.
+ (0,'','',U+'AuxiliaryProcessProxy.cpp','    if (!std::holds_alternative<std::monostate>(asyncReplyHandler) && canSendMessage() && shouldStart','''    if (auto* process = dynamicDowncast<WebProcessProxy>(*this); process && !process->localPlace().isGiven() && getenv("WEBKIT_TELLS")) {
+        auto is = [&](const char* word) {
+            auto whole = encoder->span();
+            return !std::ranges::search(whole, std::span { reinterpret_cast<const uint8_t*>(word), strlen(word) }).empty();
+        };
+        for (auto* word : { "precious", "file:///" }) {
+            if (is(word))
+                fprintf(stderr, "TOLD %s: %s\\n", word, IPC::description(encoder->messageName()).characters());
+        }
+    }
+
+    if (!std::holds_alternative<std::monostate>(asyncReplyHandler) && canSendMessage() && shouldStart'''),
  # The children have no environment but the words of their launcher.
  (0,'','',U+'Launcher/thylacine/ProcessLauncherThylacine.cpp','    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());\n','    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());\n    if (auto* word = getenv("WEBKIT_PLANTED"))\n        words.append(makeString("WEBKIT_PLANTED="_s, StringView::fromLatin1(word)).utf8());\n'),
 ]
