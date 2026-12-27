@@ -50,7 +50,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## The fid cap check (2026-12-15)
 
@@ -301,7 +301,8 @@ ramfs and each path of the pool, `in` or `out`; the longest name that fits count
 for the builder's paths, and `pool_put` and `pool_write` of each thing on its way into the pool. For people the ramfs loses
 what is `out`, and the pool refuses it, so a stage that people do not get has to ask `first_start` itself: the test containers, the
 card pictures, Go's warmed cache and `ambush-child` do. In a developer's image everything stays, but a name without a line ends
-the bake: whoever adds a program decides there whether people get it. The pool's record says `people-list=kept` at the
+the bake: whoever adds a program decides there whether people get it. `--self-test`, which every build runs, reads joey too: what
+it names outside `#if THYLA_BOOT_PROBES` may not be a program that is `out`, or an image for people ends at its start. The pool's record says `people-list=kept` at the
 end. `net-demo.ut` and `fun.ut` are demonstrations and stay out; the deck stays, for the manual opens it.
 A path that is `in` has to be written under the settings of `configs/people.config`, or no image for people is made: `test-builder-paths.py`
 reads the conditions around each write into the pool and asks them with those settings, so that is known before a bake.
