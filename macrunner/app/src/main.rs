@@ -16,6 +16,7 @@ mod keymap;
 mod private;
 mod record;
 mod saved;
+mod script;
 mod seal;
 mod stuck;
 mod surfaces;
@@ -48,7 +49,7 @@ use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadOnly
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuDelegate,
     NSMenuDidBeginTrackingNotification, NSMenuItem, NSModalResponse, NSModalResponseAbort,
     NSModalResponseOK, NSOpenPanel, NSProgressIndicator, NSResponder, NSTextField, NSWindow,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
@@ -92,6 +93,24 @@ define_class!(
                     return;
                 }
             }
+            // A key with Command is the guest's Super and a key, from here on: Log Out, Shift-Command-Q, is macOS's
+            // from this event, and AppKit asks no view about it. Only while the guest has the keys, which it has not
+            // while a menu is open.
+            if ev.r#type() == NSEventType::KeyDown {
+                let menu = NSRunLoop::currentRunLoop().currentMode();
+                // SAFETY: a constant of AppKit's.
+                let menu = menu.is_some_and(|mode| *mode == *unsafe { NSEventTrackingRunLoopMode });
+                let has = ev.window(self.mtm()).filter(|_| !menu).and_then(|w| w.firstResponder());
+                if has.and_then(|r| r.downcast::<GuestView>().ok()).is_some_and(|view| view.command_key(ev)) {
+                    return;
+                }
+                // The chord closes a tile of the guest's. Where a question has come up over the window meanwhile, or a
+                // menu is open, it closes nothing, and does not log a person out either.
+                let letter = ev.charactersIgnoringModifiers().map_or(String::new(), |s| s.to_string());
+                if keymap::is_log_out(ev.modifierFlags().0, &letter) && self.shows_a_guest() {
+                    return;
+                }
+            }
             let _: () = unsafe { msg_send![super(self), sendEvent: ev] };
         }
 
@@ -107,6 +126,13 @@ define_class!(
         }
     }
 );
+
+impl Application {
+    // Whether a window of the app's shows a machine, whichever window has the keys.
+    fn shows_a_guest(&self) -> bool {
+        self.windows().iter().any(|w| w.contentView().is_some_and(|v| v.downcast::<GuestView>().is_ok()))
+    }
+}
 
 // Whose machine the window shows.
 enum Source {
@@ -653,8 +679,25 @@ impl Delegate {
         view.tell_size();
         self.appear();
         self.ivars().window.set(window).ok();
-        self.ivars().view.set(view).ok();
+        self.ivars().view.set(view.clone()).ok();
         self.begin();
+        if let Some(path) = &self.ivars().opts.script {
+            let view = Arc::new(MainThreadBound::new(view, mtm));
+            script::follow(path.into(), move |step| {
+                let view = view.clone();
+                DispatchQueue::main().exec_async(move || {
+                    let play = RcBlock::new(move || {
+                        let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                        view.get(mtm).play(&step);
+                    });
+                    // By the run loop, for the reason that `quit_on` has.
+                    // SAFETY: this is the main thread already.
+                    unsafe {
+                        NSRunLoop::currentRunLoop().performInModes_block(&common_modes(), &play)
+                    };
+                });
+            });
+        }
         if let Some(all) = &self.ivars().folders {
             self.folders_changed(all.all_taken());
         }
@@ -2666,7 +2709,7 @@ fn menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
 const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build directory> | --attach <qmp socket>]
   a machine of its own: [--cpus <n>] [--memory <MiB>] [--silent] [--gl] [--logs <directory>] [--boot-word <word>]...
     [--print-machine] [--answer <button>]... [--choose <menu item>]... [--state-keys <directory>]
-  the window: [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--scripted-input]
+  the window: [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--script <pipe>] [--scripted-input]
     [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>]
   the line to the Mac: [--mac-line <socket>] [--share <name>=<path>[:ro]]... [--line-log <path>]
     [--snarf-memory <text> | --snarf-board <name>] [--line-once]";
@@ -2854,6 +2897,10 @@ fn main() {
             }
             "--dump" => {
                 opts.dump = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--script" => {
+                opts.script = args.get(i + 1).cloned();
                 i += 1;
             }
             "--scripted-input" => opts.scripted_input = true,
