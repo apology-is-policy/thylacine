@@ -14,7 +14,7 @@ abis: []
 design:
   - "docs/ARCHITECTURE.md section 5.3"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -43,6 +43,14 @@ counter as a last resort. Which one was used is recorded and printed, because th
 counter path is materially weaker — a few milliseconds of boot variance in the
 low bits — and a developer needs to be able to tell at a glance whether the
 randomization is real.
+
+**The seed is a secret for as long as the kernel runs.** The mix is a bijection
+and published, so whoever reads the firmware's seed has the slide and the stack
+cookie. `boot_main` therefore wipes both properties from the device tree after
+their last reader and before the first program (`dtb_wipe_seeds`,
+[[sub-kernel-dtb]]). Until 2026-12-28 every program could read them in
+`/hw/chosen`. The slide itself is shown to the host owner alone
+(`/ctl/kernel-base`), and on the console's boot lines.
 
 **Mixing.** A standard multiply-xorshift avalanche spreads structured low-bit
 entropy across all 64 bits. It matters most on the counter path, where the raw
@@ -132,6 +140,10 @@ Irrelevant. One counter read, one hash, a walk over an empty section.
 
 ## Prosecution
 
+- **Where the seed can be read.** A new source of entropy, or a new view of what
+  the firmware left, owes the question who can read it once programs run.
+- **The cookie gives the seed back.** `mix64` can be undone, so one leaked stack
+  cookie is the slide as well (`dtb.seeds_wiped` does just that).
 - **The never-zero guarantee** must survive any change to the mask or the mixing.
   A slide of zero is not a crash; it is a silently unrandomized kernel.
 - **The seed-source reporting must stay honest.** The value of the diagnostic is
@@ -180,6 +192,7 @@ boot CPU's PA vectors turn into an `EXTINCTION:` line ([[sub-kernel-boot-sequenc
 
 Read from `arch/arm64/kaslr.c` (275 lines) and `kaslr.h` (115) in full,
 2026-08-02, during the boot sweep. One registered test covers the avalanche
-property of the mix function; the slide choice, the relocation walk, and the
-canary seeding have no direct test — they are covered by the boot succeeding and
-by the banner reporting a plausible base, which is the area's general condition.
+property of the mix function. `dtb.seeds_wiped` (2026-12-28) computes the seed
+from the cookie and the slide from the seed, so it fails when the slide and the
+cookie do not come from one draw. The relocation walk has no direct test — it is
+covered by the boot succeeding.
