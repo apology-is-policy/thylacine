@@ -1505,10 +1505,14 @@ and on no account, as before.
 
 Kernel: `weft.shared_map_budget_cap` (at the budget a share is refused whole; past 128 MiB it is not),
 `waterhole.map_limit`, `waterhole.map_within_the_budget`. On the Pi the old constant put back, no bound at all, and each mapping asked
-for alone are each red in all three, and the system's own memory held to the budget in the last. Two things are owed besides the table above: the
-scenarios that showed a session living within 128 MiB (`ls-halcyon-session-rebuild`,
-`ls-halcyon-hidden-storage`) pass now without having been near a limit, and need one set for them; and
-the files one process holds keep their own 128 MiB (`PROC_HELD_MAX_PAGES`).
+for alone are each red in all three, and the system's own memory held to the budget in the last.
+
+The scenarios that showed a session living within 128 MiB (`ls-halcyon-session-rebuild`,
+`ls-halcyon-hidden-storage`) pass now without having been near a limit. What they showed is asked at a
+real one, with room for one tile or for none: that a hidden tile's pixels go and come again, by
+`ls-halcyon-relief` (`change`, forty times at once in `storm`, with the account read before and after),
+and that every tile has its pixels after the compositor's restart, by `ls-halcyon-under-pressure` (`restart`).
+Still as it was: the files one process holds keep their own 128 MiB (`PROC_HELD_MAX_PAGES`).
 
 ## 21. The commit call, and a heap that can be refused
 
