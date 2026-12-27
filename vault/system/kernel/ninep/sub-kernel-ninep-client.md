@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 to 21.13 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -827,7 +827,8 @@ op's reply can fail. The residue's dispatch is best effort and never fatal.
 Only the last is a defect signal, and it reads **zero on every healthy
 boot including death flows**, which is what makes it usable: a
 single-digit non-zero is a misroute, tag corruption, or genuine loss
-surfacing. The first four per client are logged. Collapsing any of the
+surfacing. The first four per client that the console's ring had room for are logged
+(`demux_orphan_told`), each as one push that never waits. Collapsing any of the
 three named flows back into the residue would restore the original
 condition, where a constant stream of legitimate async Rclunks buried
 the one frame that mattered.
