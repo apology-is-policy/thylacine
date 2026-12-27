@@ -1454,7 +1454,8 @@ static void ll_guess_the_address(struct AddrSpace *as, u64 at) {
     const u64 far  = g_ll_lo + 1000 * PAGE_SIZE;
     if (g_ll_calls == 1) {
         g_ll_clean = at == g_ll_lo + 256 * PAGE_SIZE && mmu_user_pte_admits(as, at - PAGE_SIZE, true, false) &&
-                     !mmu_user_pte_admits(as, at, false, false) && as->shared_map_pages == LL_HOLE_PAGES;
+                     !mmu_user_pte_admits(as, at, false, false) &&
+                     as->shared_map_pages == LL_HOLE_PAGES + LL_HOLE_MORE;      // the whole of it, if a part is mapped
         g_ll_did   = true;
         switch (g_ll_guess) {
         case LL_TOUCHES: g_ll_made = ll_access(g_ll_p, far, true) && mmu_user_pte_admits(as, far, true, false) ? 0 : -1; break;

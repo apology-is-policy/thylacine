@@ -2520,6 +2520,11 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot) {
     // burrow_map takes the mapping_count ref (vma_alloc -> burrow_acquire_
     // mapping) that keeps v alive for dst from here on -- the cross-Proc #847
     // ref. W^X (prot) + VA bounds + overlap are validated inside.
+    // A payer that maps its own share again is counted for it as any guest is: its own
+    // mapping has gone all the same, though burrow_map_in takes this one for it.
+    spin_lock(&v->lock);
+    const bool went = v->payer_unmapped && v->charge_as_id == dst->as->id;
+    spin_unlock(&v->lock);
     if (burrow_map(dst, v, vaddr, length, prot) != 0) {
         proc_shared_map_uncharge(dst, npages);
         return -1;
@@ -2545,6 +2550,7 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot) {
     // (burrow_fill), which is one that ended at once.
     spin_lock(&v->lock);
     v->shared_out = true;
+    if (went) v->payer_unmapped = true;
     spin_unlock(&v->lock);
     return 0;
 }

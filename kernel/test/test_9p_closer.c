@@ -2528,8 +2528,9 @@ void test_p9_closer_orphan_oom_on_dead_session_quiet(void) {
 // =============================================================================
 // A server named a share in an answer whose asker had died. The closer gives it
 // back to the registry, whose few entries are the whole system's. Not when the id
-// is another server's, and not without memory for the hand-off: then it is the
-// server's until it takes it back itself.
+// is another server's, and not when the session's list is full: then it is the
+// server's until it takes it back itself. Many are one entry of the closer's, which
+// the end of the machine does not wait for.
 // =============================================================================
 
 static u64 g_late_share;
@@ -2548,7 +2549,7 @@ static void late_asks(void *arg) {
 }
 
 void test_p9_closer_late_share_goes_back(void) {
-    enum { OWN, ANOTHERS, NO_NODE, LEGS };
+    enum { OWN, ANOTHERS, FULL, LEGS };
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     struct Proc *server = proc_alloc();
@@ -2562,9 +2563,9 @@ void test_p9_closer_late_share_goes_back(void) {
     TEST_ASSERT(root != NULL, "root Spoor");
     struct p9_client *c = a->client;
 
-    bool asked[LEGS], left[LEGS];
-    int  holds[LEGS];
-    for (int leg = 0; leg < LEGS; leg++) {
+    bool asked[LEGS] = { false }, left[LEGS] = { false }, stuck = false;
+    int  holds[LEGS] = { 0 };
+    for (int leg = 0; leg < LEGS && !stuck; leg++) {
         p9_client_set_server(c, proc_stripes(server) + (leg == ANOTHERS));
         g_late_share = weft_share_register(server, v);
         hold_reader(c, true);
@@ -2573,20 +2574,35 @@ void test_p9_closer_late_share_goes_back(void) {
             TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_t1_dying));
             test_dying_kill(&g_t1_dying);
             TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_t1_dying));
-            asked[leg] = test_dying_done(&g_t1_dying);
-            if (asked[leg]) test_dying_reap(&g_t1_dying);
+            stuck = !test_dying_done(&g_t1_dying);
+            if (!stuck) test_dying_reap(&g_t1_dying);
         }
-        if (leg == NO_NODE) (void)p9_closer_fail_nodes_for_test(1);
+        if (stuck) break;
+        if (leg == FULL) p9_late_shares_full_for_test(a, true);
         hold_reader(c, false);
         for (int i = 0; i < 2; i++) (void)p9_client_reader_pump_ready(c);   // the Rweft, the Rflush
-        (void)p9_closer_fail_nodes_for_test(0);
+        if (leg == FULL) p9_late_shares_full_for_test(a, false);
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
         holds[leg] = burrow_handle_count(v);
         struct Burrow *still = weft_share_claim_from(g_late_share, proc_stripes(server), NULL);
         left[leg] = still != NULL;
         if (still) burrow_unref(still);
     }
+    TEST_ASSERT(!stuck, "an asker did not end: the session it waits on, its server and its ring stay");
     const u64 handed = c->shares_handed, kept = c->shares_kept;
+
+    // As many at once as the registry has room for, and one more.
+    u64 id[WEFT_MAX_SHARES];
+    u32 shared = 0, took = 0;
+    while (shared < WEFT_MAX_SHARES && (id[shared] = weft_share_register(server, v)) != 0) shared++;
+    spin_lock(&c->lock);
+    for (u32 i = 0; i < shared; i++) took += c->share_sink(c->share_sink_arg, id[i]) == 0;
+    spin_unlock(&c->lock);
+    const u32 waited_for = p9_closer_jobs_left();
+    const u64 pending    = closer_now().pending - base.pending;
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    const int after = burrow_handle_count(v);
+    weft_share_release_owner(server);
     struct p9_closer_stats st = closer_now();
     spoor_clunk(root);
     p9_attached_unref(a);
@@ -2595,15 +2611,20 @@ void test_p9_closer_late_share_goes_back(void) {
     server->state = PROC_STATE_ZOMBIE;
     proc_free(server);
 
-    TEST_ASSERT(asked[OWN] && asked[ANOTHERS] && asked[NO_NODE], "three askers died in their calls");
+    TEST_ASSERT(asked[OWN] && asked[ANOTHERS] && asked[FULL], "three askers died in their calls");
     TEST_ASSERT(!left[OWN], "the share is out of the registry");
     TEST_EXPECT_EQ(holds[OWN], 1, "and its hold on the ring has gone");
     TEST_ASSERT(left[ANOTHERS], "a server gives back what it offered, and nobody else's");
-    TEST_ASSERT(left[NO_NODE], "without memory for the hand-off it stays the server's");
+    TEST_ASSERT(left[FULL], "with no room in the list it stays the server's");
     TEST_EXPECT_EQ(handed, (u64)2, "two were handed on");
     TEST_EXPECT_EQ(kept, (u64)1, "and one was not");
-    TEST_EXPECT_EQ(st.jobs, base.jobs + 2, "a job each");
-    TEST_EXPECT_EQ(st.job_errors, base.job_errors, "none of them a loss");
+    TEST_ASSERT(shared > 8u, "many shares at once");
+    TEST_EXPECT_EQ(took, shared, "are all taken");
+    TEST_ASSERT(pending <= 2u, "by one entry, which may be queued again as it is served");
+    TEST_EXPECT_EQ(waited_for, 0u, "that nobody waits for");
+    TEST_EXPECT_EQ(after, 1, "and all given back");
+    TEST_EXPECT_EQ(st.jobs, base.jobs, "none of them is a close's job");
+    TEST_EXPECT_EQ(st.job_errors, base.job_errors, "nor a loss");
 }
 
 // =============================================================================

@@ -445,6 +445,9 @@ struct weft_binding {
 #endif
 };
 
+// The registry's entries, for every server together.
+#define WEFT_MAX_SHARES 64u
+
 // Register a per-flow ring `v` (netd's backing ANON Burrow) owned by `owner`
 // (the registering netd Proc, for owner-death GC). Takes the I-30 registration
 // pin (burrow_ref) and returns a fresh kernel-scoped share_id (monotonic; never

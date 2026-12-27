@@ -210,7 +210,9 @@ retirement rules are mechanically enforced.
 - `p9_dispatch_result.bound_new_fid`: the new fid a walk's reply bound, or
   `P9_NOFID`. An ownerless dispatch hands it to the client's orphan sink.
   `weft_geom.share_id` is the other thing a late reply can leave the server holding for
-  nobody: an absorbed Rweft fills it, an Rweft that does not parse leaves it 0.
+  nobody: an absorbed Rweft fills it, an Rweft that does not parse leaves it 0. Once for an op:
+  the tag stays reserved until the Rflush, and `offered` marks that an answer was taken, by the
+  owner or for nobody, so a server that repeats it names nothing more (S29-688).
 
 ## Mechanism
 

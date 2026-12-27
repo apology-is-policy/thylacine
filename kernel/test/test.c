@@ -1733,6 +1733,7 @@ struct test_case g_tests[] = {
     { "weft.share_owner_gc",              test_weft_share_owner_gc,           false, NULL },
     { "weft.share_given_back",            test_weft_share_given_back,         false, NULL },
     { "weft.sharer_unmaps_first",         test_weft_sharer_unmaps_first,      false, NULL },
+    { "weft.owner_left_the_space",        test_weft_owner_left_the_space,     false, NULL },
     { "weft.hostmem_share",               test_weft_hostmem_share,            false, NULL },
     { "weft.hostmem_refcount",            test_weft_hostmem_refcount,         false, NULL },
     { "weft.hostmem_resolve",             test_weft_hostmem_resolve,          false, NULL },

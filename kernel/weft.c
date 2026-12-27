@@ -294,8 +294,6 @@ u32 weft_notif_result_flags(const struct weft_notif *n) {
 // lock never nests another lock and cannot deadlock.
 // =============================================================================
 
-#define WEFT_MAX_SHARES 64u
-
 struct weft_share {
     u64            share_id;   // 0 == free slot
     struct Burrow *burrow;     // registration pin held (burrow_ref)
@@ -400,9 +398,7 @@ void weft_sharer_settle(struct Burrow *v) {
 // Drops a pin that `owner`'s registration held and gives its account the claim back.
 static void share_let_go(struct Proc *owner, struct Burrow *v) {
     struct retain_claim own = retain_name(burrow_retainee(v), owner->account);
-    u32 refund = 0;
-    (void)burrow_unref_settled(v, owner, &refund);
-    if (refund) proc_page_uncharge(owner, refund);
+    weft_pin_drop(v);                    // the space that paid may be one the owner has left
     retain_settle(&own);
 }
 

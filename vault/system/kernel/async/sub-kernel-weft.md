@@ -61,9 +61,13 @@ Three calls, and none of them hands a shared object to anyone:
   claimed pin is then what its charge hangs on (`Burrow.payer_unmapped`). A claim that is
   refused drops the pin by `weft_pin_drop`, which refunds the space that paid; once a guest has
   the block mapped, `weft_sharer_settle` does (`burrow_shared_charged`), for from then on the
-  guest is counted for it. So no binding's pin and no reaper's drop ever carries a charge.
+  guest is counted for it, also when the sharer is its own guest (`burrow_share_into` keeps the
+  mark that a mapping of the payer's would clear). So no binding's pin and no reaper's drop ever
+  carries a charge. What a registration held goes the same way (`share_let_go`): the space
+  that paid is found by its number, for the owner may have left it by an exec.
   Until 2026-12-27 those drops told nobody, and the sharer paid for the block to its own end.
-  Witnesses: `weft.sharer_unmaps_first`, `devsrv.seat_import_gates`.
+  Witnesses: `weft.sharer_unmaps_first`, `weft.owner_left_the_space`,
+  `devsrv.seat_import_gates`.
 - **Import** (Lictor's seat import, 2026-09-22) — a trusted broker claims an
   identifier only if its registrant's stripes match the peer the broker's accepted
   connection names. The seat-import syscall checks the seat service and its

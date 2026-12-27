@@ -1981,14 +1981,14 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)anon_id), -T_E_INVAL,
         "an ANON share is never importable");
     IMPORT_CHECK_EQ(burrow_handle_count(anon), anon_h, "ANON refusal drops the claimed pin");
-    pays = peer->as->page_count;
+    pays = peer->as->page_count - peer->as->pgtable_pages;       // its tables come and go
     anon_va = sys_burrow_attach_for_proc(peer, PAGE_SIZE);
     anon_id = anon_va > 0 ? sys_weft_share_for_proc(peer, (u64)anon_va, PAGE_SIZE) : -1;
     IMPORT_CHECK(anon_id > 0 && sys_burrow_detach_for_proc(peer, (u64)anon_va, PAGE_SIZE) == 0,
         "another, which the peer unmaps");
     IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)anon_id), -T_E_INVAL,
         "is refused too");
-    IMPORT_CHECK_EQ(peer->as->page_count, pays, "and the peer pays for it no more");
+    IMPORT_CHECK_EQ(peer->as->page_count - peer->as->pgtable_pages, pays, "and the peer pays for it no more");
 
     plain = seat_import_mint(peer, SEAT_IMPORT_VA2, 1, false);
     IMPORT_CHECK(plain != NULL, "the peer mints + maps a plain DMA region");

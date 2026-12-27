@@ -349,8 +349,9 @@ struct p9_client {
     void                *orphan_sink_arg;
     u64                  orphan_handed;
     u64                  orphan_kept;
-    // The same for a share (Weft): one not taken is the server's until it takes it
-    // back itself or ends, and is counted in shares_kept.
+    // The same for a share (Weft), of a session whose server the kernel knows: one not
+    // taken is the server's until it takes it back itself or ends. It is counted in
+    // shares_kept, and the first of a session is said on the console.
     p9_share_sink_fn     share_sink;
     void                *share_sink_arg;
     u64                  shares_handed;

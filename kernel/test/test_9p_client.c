@@ -7162,14 +7162,26 @@ static int test_share_sink(void *arg, u64 share_id) {
     return 0;
 }
 
+// A server that answers a Tweft twice.
+static int weft_twice_responder(void *ctx, const u8 *req, size_t req_len,
+                                u8 *resp, size_t resp_cap) {
+    int n = recording_responder(ctx, req, req_len, resp, resp_cap);
+    if (n < (int)P9_HDR_LEN || resp[4] != P9_RWEFT || 2u * (size_t)n > resp_cap) return n;
+    for (int i = 0; i < n; i++) resp[n + i] = resp[i];
+    return 2 * n;
+}
+
 // The server registers a share and names it in its Rweft. An asker that died first never
 // claims it, so the client hands it on: flushed or not, once, and only what a whole Rweft
-// named. The asker that lives keeps its answer.
+// named. The asker that lives keeps its answer. A second answer offers nothing, whoever had
+// the first, for a server could go on for ever.
 void test_9p_client_late_weft_share_to_sink(void) {
-    enum { FLUSHED, UNFLUSHED, MALFORMED, NO_SINK, LIVES, LEGS };
+    enum { FLUSHED, UNFLUSHED, MALFORMED, NO_SINK, NO_SERVER, AGAIN, NOTED, LIVES, LEGS };
     static const char *const what[LEGS] = {
         "a flushed Tweft's share is handed on", "and that of one abandoned without a flush",
         "no share is named by an Rweft that no parser takes", "without a sink it is counted as kept",
+        "a server that the kernel does not know offers none", "answered twice, it is handed on once",
+        "the asker that a note woke has the first answer, and nobody the second",
         "the asker that lives has it",
     };
     for (int leg = 0; leg < LEGS; leg++) {
@@ -7177,22 +7189,28 @@ void test_9p_client_late_weft_share_to_sink(void) {
         g_shares_n = 0;
         g_share_id = 0;
         if (leg != NO_SINK)   p9_client_set_share_sink(fx_client(), test_share_sink, NULL);
+        if (leg != NO_SERVER) p9_client_set_server(fx_client(), 1);
         if (leg == MALFORMED) g_rec_bad_reply_to = P9_TWEFT;
+        const bool twice = leg == AGAIN || leg == NOTED, has = leg == NOTED || leg == LIVES;
+        if (twice) g_mq.responder = weft_twice_responder;
 
         dy_hold_reader(true);
-        TEST_ASSERT(dy_start(DY_WEFT, 0, /*dying=*/false), "an asker");
-        TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && rec_count(P9_TWEFT) == 1);
+        TEST_ASSERT(leg == NOTED ? dy_start_noted(DY_WEFT, 0) : dy_start(DY_WEFT, 0, /*dying=*/false), "an asker");
+        bool parked = true, waits = true;
+        if (leg == NOTED) waits = dy_note_and_flush(P9_TWEFT, &parked);
+        else              TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && rec_count(P9_TWEFT) == 1);
         if (leg == UNFLUSHED) p9_mq_loopback_set_eagain_budget(&g_mq, 1);
-        if (leg != LIVES) {
+        if (!has) {
             test_dying_kill(&g_dy);
             TEST_YIELD_UNTIL(test_dying_done(&g_dy));
         }
         const u32 before = g_shares_n;
         dy_hold_reader(false);
         const int answer = p9_client_reader_pump_ready(fx_client());
-        const int flush  = leg == UNFLUSHED || leg == LIVES ? 1 : p9_client_reader_pump_ready(fx_client());
         bool killed;
         dy_finish(&killed);
+        const int second = twice ? p9_client_reader_pump_ready(fx_client()) : 1;
+        const int flush  = leg == UNFLUSHED || leg == LIVES ? 1 : p9_client_reader_pump_ready(fx_client());
         const u32 flushes  = rec_count(P9_TFLUSH);
         const u64 inflight = p9_session_inflight(&fx_client()->session);
         const u64 handed   = fx_client()->shares_handed, kept = fx_client()->shares_kept;
@@ -7200,8 +7218,10 @@ void test_9p_client_late_weft_share_to_sink(void) {
         const bool dead    = fx_client()->dead;
         dy_client_close();
 
-        const bool goes = leg == FLUSHED || leg == UNFLUSHED;
+        const bool goes = leg == FLUSHED || leg == UNFLUSHED || leg == AGAIN;
+        TEST_ASSERT(parked && waits, "a note wakes the asker, which flushes and waits");
         TEST_EXPECT_EQ(answer, 1, "the Rweft");
+        TEST_EXPECT_EQ(second, 1, "and the same again");
         TEST_EXPECT_EQ(flush, 1, "the Rflush");
         TEST_EXPECT_EQ((u64)flushes, (u64)(leg != UNFLUSHED && leg != LIVES), "a Tflush where one could leave");
         TEST_EXPECT_EQ((u64)before, (u64)0, "nothing before the answer came");
@@ -7209,8 +7229,8 @@ void test_9p_client_late_weft_share_to_sink(void) {
         TEST_EXPECT_EQ(g_share_id, goes ? 0x1122334455667788ull : 0ull, "the share it named");
         TEST_EXPECT_EQ(handed, (u64)goes, "counted as handed on");
         TEST_EXPECT_EQ(kept, (u64)(leg == NO_SINK), "counted as kept");
-        TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, leg == LIVES ? (u64)0 : (u64)(s64)-P9_E_IO, "the asker's answer");
-        TEST_EXPECT_EQ(g_dyop.geom.share_id, leg == LIVES ? 0x1122334455667788ull : 0ull, "and its share");
+        TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, has ? (u64)0 : (u64)(s64)-P9_E_IO, "the asker's answer");
+        TEST_EXPECT_EQ(g_dyop.geom.share_id, has ? 0x1122334455667788ull : 0ull, "and its share");
         TEST_ASSERT(!killed, "it ended by itself");
         TEST_EXPECT_EQ(inflight, (u64)0, "tags freed");
         TEST_EXPECT_EQ(strays, (u64)0, "no unexplained frame");

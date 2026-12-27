@@ -367,6 +367,7 @@ static void entry_zero(struct p9_outstanding *e) {
     e->awaiting_flush = false;
     e->owner_waits    = false;
     e->abandoned      = false;
+    e->offered        = false;
     e->sent           = false;
     e->holds_slot     = false;
     e->slot_unsent    = false;
@@ -1899,9 +1900,11 @@ int p9_session_dispatch_rmsg(struct p9_session *s,
         honour_late_walk(s, op, tag, type, rmsg, len, out);
         u16 tag_check;
         struct p9_weft_geom geom;
-        if (op->kind == P9_TWEFT && type == P9_RWEFT &&
-            p9_parse_rweft(rmsg, len, &tag_check, &geom) == 0)
+        if (op->kind == P9_TWEFT && type == P9_RWEFT && !op->offered &&
+            p9_parse_rweft(rmsg, len, &tag_check, &geom) == 0) {
             out->weft_geom = geom;
+            op->offered    = true;
+        }
         return 0;
     }
 
@@ -1930,6 +1933,7 @@ int p9_session_dispatch_flushed_rmsg(struct p9_session *s,
     int rc = apply_rmsg(s, op, tag, type, rmsg, len, out);
     op->owner_waits = false;
     op->mutates     = false;   // the owner has its answer and invalidates for itself
+    op->offered     = true;
     return rc;
 }
 
