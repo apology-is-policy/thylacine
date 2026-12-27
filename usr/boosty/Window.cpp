@@ -1233,7 +1233,7 @@ auto Window::state() const -> State
     auto* tab = current();
     if (!tab)
         return { };
-    return { m_tabs.size(), static_cast<int>(WKPageGetProcessIdentifier(tab->page())), m_paintedLine, m_notice, tab->trouble().heading, tab->trouble().words, tab->isLoading(), tab->awaitsPicture(),
+    return { m_tabs.size(), static_cast<int>(WKPageGetProcessIdentifier(tab->page())), m_paintedLine, m_notice, tab->trouble().heading, tab->trouble().words, tab->isLoading(), tab->awaitsPicture(), tab->timesLost(),
         static_cast<size_t>(std::ranges::count_if(m_tabs, [](auto& tab) { return tab->isAsleep(); })), tab->sheet() ? tab->sheet()->state() : emptyString(), m_menu ? m_menu->state() : emptyString(), m_finder ? m_finder->state() : emptyString(), m_files.state() };
 }
 

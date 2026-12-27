@@ -444,6 +444,7 @@ key 19 18 2
 trouble
 title the window's page
 line $at|open|here
+losses! 0
 STEPS
 run ends-pushed "$evil/act?history.pushState('','','/account')" <<STEPS
 title ready
@@ -497,6 +498,20 @@ title ready
 trouble
 loading 0
 line http://|evil.localhost|:$port/act?while(true);|open|here
+losses! 0
+STEPS
+# The page that is there is asked first whether another one may come. One that hangs keeps the user's "no more" from nobody.
+run hangs-escape "$evil/act?while(true);" <<STEPS
+title ready
+click 600 300
+sleep 200
+key 38 12 2
+type bank.localhost:$port/second.html
+key 28 13 0
+line http://|bank.localhost|:$port/second.html|none|asked
+key 1 27 0
+line http://|evil.localhost|:$port/act?while(true);|open|here
+loading 0
 STEPS
 # It hangs after it was asked: at the end of the page, and while the server takes its time.
 run hangs-later "$evil/act?onpagehide=()=>{while(true);}" <<STEPS
@@ -595,6 +610,28 @@ title the second page
 line http://|bank.localhost|:$port/second.html|open|here
 sleep 700
 title the second page
+STEPS
+# The same where the page needs a while: the one that goes on by itself ends that load for certain, again and again, until its process is gone.
+run back-late "$bank/late?900" <<STEPS
+title late
+key 38 12 2
+type evil.localhost:$port/restless
+key 28 13 0
+title restless
+sleep 500
+sh $others
+sleep 300
+key 105 0 4
+title late
+line http://|bank.localhost|:$port/late?900|open|here
+STEPS
+run restless-late "$evil/restless" <<STEPS
+title restless
+key 38 12 2
+type bank.localhost:$port/late?900
+key 28 13 0
+title late
+line http://|bank.localhost|:$port/late?900|open|here
 STEPS
 # A place in the same page, whose address the page changes while it goes there.
 run back-moves "$evil/act?history.pushState(1,'','/a');onpopstate=()=>{history.replaceState(3,'','/c');document.title='popped'}" <<STEPS

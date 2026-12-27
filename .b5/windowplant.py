@@ -8,17 +8,19 @@ HEAD='''
 #include <cstdlib>
 inline bool planted(int number)
 {
-    static const int chosen = [] {
-        auto* word = getenv("BOOSTY_PLANTED");
-        return word ? atoi(word) : 0;
-    }();
-    return chosen == number;
+    static const char* const chosen = getenv("BOOSTY_PLANTED");
+    for (auto* word = chosen; word && *word;) {
+        if (atoi(word) == number)
+            return true;
+        while (*word && *word++ != ',') { }
+    }
+    return false;
 }
 #endif
 '''
 W,T,TH,A,S='Window.cpp','Tab.cpp','Tab.h','Address.cpp','TileScreen.cpp'; M='Menu.cpp'; N='Finder.cpp'; D='Downloads.cpp'; C='Chooser.cpp'
 P='Source/WebKit/UIProcess/WebPageProxy.cpp'; K='Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp'
-# number, run, what, file, old, new
+# number, run, what, file, old, new. "116,128": both at once. A fault whose words begin with "still:" must leave its run green: by itself it takes nothing away.
 F=[
  (1,'asks','the page before gets the keys while another one is awaited',TH,'!m_isAsleep && !isAsked() && m_trouble','!m_isAsleep && (planted(1) || !isAsked()) && m_trouble'),
  (2,'asks','an awaited address has a sign and is no other than one that is here',W,'    bool isAsked = tab && tab->isAsked();','    bool isAsked = tab && tab->isAsked() && !planted(2);'),
@@ -55,7 +57,7 @@ F=[
  (32,'blank-frame','what a frame opens is said to be the page\'s',T,'        if (!opened)\n            return nullptr;\n','        if (!opened)\n            return nullptr;\n        if (planted(32))\n            plantedMaker = adoptWK(WKPageCopyOriginOfPage(tab.page()));\n'),
  (32,'blank-frame','what a frame opens is said to be the page\'s',T,'    setMaker(','    if (plantedMaker)\n        setMaker(WKRetainPtr { plantedMaker }, true);\n    else\n        setMaker('),
  (33,'stops','a page that is there and still loads cannot be stopped',T,'return isAwaited() || WKPageIsLoading(page());','return isAwaited() || (!planted(33) && WKPageIsLoading(page()));'),
- (34,'restless','a load that is given up before its process began is awaited for ever',P,'    if (!m_awaitedNavigation || std::exchange(','    if (!m_awaitedNavigation || planted(34) || std::exchange('),
+ (34,'restless-late','a load that is given up before its process began is awaited for ever',P,'    if (!m_awaitedNavigation || std::exchange(','    if (!m_awaitedNavigation || planted(34) || std::exchange('),
  (35,'hangs','a page that does not answer keeps its tab',T,'    if (isAwaited() && WKPageStandsInTheWay(','    if (isAwaited() && !planted(35) && WKPageStandsInTheWay('),
  (36,'silent','a page that does not answer cannot be loaded again',T,'    if (isSilent())\n        endProcess(','    if (isSilent() && !planted(36))\n        endProcess('),
  (37,'held-goes','a key that is held goes on in the next page',W,'held.tab == taker && held.page == page &&','held.tab == taker && (planted(37) || held.page == page) &&'),
@@ -78,19 +80,21 @@ F=[
  (104,'hangs-waiting','nobody asks a page that hangs later whether it answers',T,'m_askTimer.startRepeating(1_s);','m_askTimer.startRepeating(planted(104) ? 1000_s : 1_s);'),
  (105,'slow','a process that begins slowly is taken for a page that does not answer',P,'hasRunningProcess() && m_legacyMainFrameProcess->hasCommittedAnyProvisionalLoads()\n','hasRunningProcess() && (planted(105) || m_legacyMainFrameProcess->hasCommittedAnyProvisionalLoads())\n'),
  (106,'hangs-left','a page that has ended is loaded again where another process is',T,'        if (m_end.isNull())\n            return WKPageBeginReload','        if (m_end.isNull() || planted(106))\n            return WKPageBeginReload'),
- (107,'back-ends','what was asked for and ended stays under way',P,'        protectedPageLoadState->clearPendingAPIRequest(transaction);\n    }\n#endif\n\n    if (!hasRunningProcess()) {','        if (!planted(107))\n            protectedPageLoadState->clearPendingAPIRequest(transaction);\n    }\n#endif\n\n    if (!hasRunningProcess()) {'),
+ (107,'hangs-escape','what was asked for and ended stays under way',P,'        protectedPageLoadState->clearPendingAPIRequest(transaction);\n    }\n#endif\n\n    if (!hasRunningProcess()) {','        if (!planted(107))\n            protectedPageLoadState->clearPendingAPIRequest(transaction);\n    }\n#endif\n\n    if (!hasRunningProcess()) {'),
  (108,'back-moves','a place in the page is known by its address',T,'        if (tab.isOwn(navigation) && ','        if (tab.isOwn(navigation) && (!planted(108) || URL { toString(adoptWK(WKPageCopyCommittedURL(tab.page()))) } == tab.m_wanted.url) && '),
  (109,'blank-waits','a page that waits for its address does not say who writes in it',T,'        opened->setMaker(','        if (!planted(109))\n            opened->setMaker('),
- (110,'back-restless','a page that goes on by itself swallows the way back',T,'    if (isReloading())\n        return leaveRequest();','    if (isReloading() || (planted(110) && m_wanted.kind == Wanted::Kind::Item))\n        return leaveRequest();'),
+ (110,'back-late','a page that goes on by itself swallows the way back',T,'    if (isReloading())\n        return leaveRequest();','    if (isReloading() || (planted(110) && m_wanted.kind == Wanted::Kind::Item))\n        return leaveRequest();'),
  (111,'moved-away','a site that ends its load costs the page that is there its process',P,'hasEndedItself = error.isCancellation() &&','hasEndedItself = !planted(111) && error.isCancellation() &&'),
  (112,'reload-click','the page is loaded again over what the user clicked',T,'    if (isReloading() || (planted(110)','    if ((isReloading() && !planted(112)) || (planted(110)'),
  (113,'reload-click','a page that is loaded again counts as one that is not here',TH,'return isWanted() && !isReloading(); }','return isWanted() && (planted(113) || !isReloading()); }'),
  (114,'waits-on','the notice goes when the load is begun again',TH,'return isAsked() && m_trouble.heading.isNull(); }','return isAsked() && m_trouble.heading.isNull() && (!planted(114) || isAwaited()); }'),
  (115,'steals','a page that ends every load keeps its process',T,'    if (m_timesLost > enough)\n','    if (m_timesLost > enough && !planted(115))\n'),
- (116,'opens-next','a click in one page is a leave for the next',T,'    m_mayOpen = false;\n','    if (!planted(116))\n        m_mayOpen = false;\n'),
+ ('116,128','opens-next','a click in one page is a leave for the next',T,'    m_mayOpen = false;\n','    if (!planted(116))\n        m_mayOpen = false;\n'),
  (117,'ends-two','a tab does not say that another one has ended its page',T,'RequestedByClient && tab.m_isEndingProcess)','RequestedByClient && (planted(117) || tab.m_isEndingProcess))'),
  (118,'released','a page hears of the end of a press that it did not see',W,'m_pressedTab != taker || m_pressedPage != page)','m_pressedTab != taker || (m_pressedPage != page && !planted(118)))'),
- (126,'ends','a way through the history counts as lost before the browser has said whether it may be gone','Source/WebKit/WebProcess/WebPage/WebPage.cpp','    if (m_navigationWithOpenQuestion && *m_navigationWithOpenQuestion == *navigationID)\n        return;','    if (!planted(126) && m_navigationWithOpenQuestion && *m_navigationWithOpenQuestion == *navigationID)\n        return;'),
+ (126,'ends','the question whether it may go through the history takes the number away from the load','Source/WebKit/WebProcess/WebPage/WebPage.cpp','    if (!m_pendingNavigationID)\n        return WTF::move(completionHandler);','    if (!m_pendingNavigationID || planted(126))\n        return WTF::move(completionHandler);'),
+ (127,'ends','a way through the history counts as lost while the browser has not said yet whether it may be gone','Source/WebKit/WebProcess/WebPage/WebPage.cpp','    if (m_navigationWithOpenQuestion && *m_navigationWithOpenQuestion == *navigationID)\n        return;','    if (!planted(127) && m_navigationWithOpenQuestion && *m_navigationWithOpenQuestion == *navigationID)\n        return;'),
+ (128,'opens-next','still: the engine lets a page open others without a click','Source/WebCore/page/LocalDOMWindow.cpp','    if (!popupAllowed) {\n','    if (!popupAllowed && !planted(128)) {\n'),
  (52,'sleeps','a page that the user has written into goes like any other',TH,'return m_writtenPage && m_writtenPage','return !planted(52) && m_writtenPage && m_writtenPage'),
  (53,'sleeps-not','one of two that share a process is put aside',W,'return other->processIdentifier() == process; }) > 1)','return other->processIdentifier() == process; }) > (planted(53) ? 100 : 1))'),
  (54,'sleeps-not','the answer to a form is put aside',T,' || WKPageAnsweredForm(page()))',' || (WKPageAnsweredForm(page()) && !planted(54)))'),

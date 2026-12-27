@@ -80,6 +80,7 @@ public:
     // themselves is shown at once, and isAsked() says that nothing seen is from there.
     const ShownAddress& shownAddress() const;
     bool isAsked() const { return isWanted() && !isReloading(); }
+    unsigned timesLost() const { return m_timesLost; }
     // All of the address, as the user may change it: without a name or a password in it.
     String addressToEdit() const;
 

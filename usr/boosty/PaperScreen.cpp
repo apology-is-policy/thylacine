@@ -289,6 +289,9 @@ private:
         else if (step == "loading!") {
             if (m_client.state().isLoading != (rest == "1"))
                 wrong(line, m_client.state().isLoading ? "1" : "0");
+        } else if (step == "losses!") {
+            if (auto is = std::to_string(m_client.state().timesLost); is != rest)
+                wrong(line, is);
         } else if (step == "because")
             return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().reason), rest); }, [this] { return PaperScreen::words(m_client.state().reason); });
         else if (step == "goes" || step == "shows")
