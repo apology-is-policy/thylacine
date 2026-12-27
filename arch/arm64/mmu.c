@@ -2059,7 +2059,7 @@ static bool user_range_ok(const struct AddrSpace *as, u64 vaddr_start, u64 vaddr
            vaddr_start < vaddr_end && vaddr_end <= (1ULL << 47);
 }
 
-// The range clear behind the three public forms: `tables` says how many of the leaf
+// The range clear behind the two public forms: `tables` says how many of the leaf
 // tables that the clears empty go back to the pool, each once its block is done; the
 // first that stays is noted in `c`, which also puts the wait off. The leaf flush
 // here covers a live unmap; a dead Proc's remaining translations need none. In
@@ -2139,11 +2139,6 @@ static long uninstall_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end
 long mmu_uninstall_user_range(struct AddrSpace *as,
                               u64 vaddr_start, u64 vaddr_end) {
     return uninstall_range(as, vaddr_start, vaddr_end, ~0u, NULL);
-}
-
-long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
-                                          u64 vaddr_start, u64 vaddr_end) {
-    return uninstall_range(as, vaddr_start, vaddr_end, 0, NULL);
 }
 
 long mmu_clear_user_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,

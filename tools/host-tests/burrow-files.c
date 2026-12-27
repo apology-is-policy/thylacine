@@ -6,7 +6,8 @@
 // open anything of its session either (ARCH 21.12 part 7). Whoever drops the last mapping
 // then has to ask the cache, and may only be another call that finishes an unmap: so the
 // Burrow comes back alive, with a handle reference, on the stack of the dead ones. Random
-// calls run here, and at every gap of an unmap more of them, up to five deep. What is asked:
+// calls run here, and in every gap of an unmap or a fork more of them, up to five deep.
+// What is asked:
 //
 //   - a file is closed once, with no lock held, and when nothing refers to it;
 //   - with no call in progress, a file of a session that nobody holds is open only while a
@@ -40,7 +41,7 @@ static u64 g_devno;
 enum by { MAP, UNMAP, FORK, EXIT, SESSION, PIN, KINDS };
 static struct { enum by by; int space; } g_call[DEPTH + 1];
 static int g_depth;
-static u64 g_calls, g_gaps, g_died, g_refused, g_closed[KINDS], g_sessions;
+static u64 g_calls, g_copies, g_gaps, g_died, g_refused, g_closed[KINDS], g_sessions;
 
 static struct file *file_of(const struct Spoor *c) { return (struct file *)c; }
 
@@ -100,7 +101,6 @@ static struct Spoor *file_open(int s, u32 path) {
 // ---- No leaves ------------------------------------------------------------------------
 
 long mmu_uninstall_user_range(struct AddrSpace *as, u64 lo, u64 hi) { (void)as; (void)lo; (void)hi; return 0; }
-long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as, u64 lo, u64 hi) { (void)as; (void)lo; (void)hi; return 0; }
 u64  mmu_leaves_end(struct AddrSpace *as, u64 lo, u64 hi, struct leaf_budget *left) { (void)as; (void)lo; (void)left; return hi; }
 long mmu_clear_user_range(struct AddrSpace *as, u64 lo, u64 hi, struct user_clear *c) { (void)c; return mmu_uninstall_user_range(as, lo, hi); }
 void mmu_clear_end(struct user_clear *c) { (void)c; }
@@ -129,19 +129,30 @@ static void leave(void) {
 }
 static void any_call(void);
 static void fork_(int space);
-static void some_calls(void) { if (g_depth < DEPTH) for (u32 k = rnd(4); k > 0; k--) any_call(); }
+static void some_calls(void) { if (g_depth < DEPTH) siblings(4, any_call); }
+static int g_fork_in;
+static void a_fork(void) { fork_(g_fork_in); }
 static void paused(struct AddrSpace *as, u64 at) {
     (void)as; (void)at;
     if (g_locks) FAIL("a pause under a lock");
     g_gaps++;
-    if (g_depth < DEPTH && rnd(4) == 0) fork_(g_call[g_depth].space);   // it finishes this unmap
+    if (g_depth < DEPTH && rnd(2)) {
+        g_fork_in = g_call[g_depth].space;
+        siblings(2, a_fork);                // it finishes this unmap
+    }
+    some_calls();
+}
+static void copied(struct AddrSpace *as) {
+    (void)as;
+    if (g_locks) FAIL("a copy pauses under a lock");
+    g_copies++;
     some_calls();
 }
 
 static bool map(int space, struct Burrow *b, u64 length, u32 prot) {
     struct AddrSpace *as = g_proc[space]->as;
     u64 va = 0;
-    spin_lock(&as->lock);
+    if (!addrspace_lock_change(as)) return false;
     const bool ok = vma_find_gap(g_proc[space], length, WIN_LO, WIN_HI, &va) == 0 &&
                     burrow_map(g_proc[space], b, va, length, prot) == 0;
     spin_unlock(&as->lock);
@@ -306,6 +317,7 @@ int main(int argc, char **argv) {
     retain_init();
     image_cache_init();
     burrow_piece_pause_hook_for_test(paused);
+    addrspace_copy_hook_for_test(copied);
     const u64 structs = g_structs;
     const u32 pages = g_nused;
     for (int p = 0; p < SPACES; p++) {
@@ -335,7 +347,7 @@ int main(int argc, char **argv) {
     // What a fork takes over of another call's unmap is that call's to free.
     if (g_closed[FORK]) FAIL("a fork closed %llu files", g_closed[FORK]);
     const struct { const char *what; u64 n; } seen[] = {
-        { "calls", g_calls }, { "gaps", g_gaps }, { "deaths", g_died }, { "refusals", g_refused },
+        { "calls", g_calls }, { "gaps", g_gaps }, { "pauses of a copy", g_copies }, { "waits for a copy", g_copy_waits }, { "deaths", g_died }, { "refusals", g_refused },
         { "sessions", g_sessions }, { "images found", image_cache_hits_for_test() },
         { "closed by a map", g_closed[MAP] }, { "by an unmap", g_closed[UNMAP] },
         { "by an exit", g_closed[EXIT] },

@@ -41,7 +41,7 @@ count drops `vma_remove_in` folds the share family's taint into the space's
 `guards_ever`, so a taint taken through another member outlives this space's
 mapping, and then lowers the count with a release store; the image join reads
 the count (acquire), the family and `guards_ever` without this lock (audit round
-37 P2-1: a clone holds it across its whole copy), so it sees the mapping or the
+37 P2-1: others hold it for long walks), so it sees the mapping or the
 fold, never neither (an `mprotect` split shrinks the original and inserts the
 pieces, a merge removes a piece beside its counted survivor, so the count never
 passes through zero while the bytes stay mapped; a `MAP_FIXED` replace of the
@@ -190,9 +190,24 @@ A mapping past that *leaves*. It goes out of `as->vmas` as it is, onto
 mapping that the range only cuts leaves in part, as a mapping of its own. No address names
 it any more. `vma_leaving_piece_in` gives it back, 256 pages at each call, and a page that
 is leaving counts as mapped for `NoOrphan` ([[spec-capacity]], `Unmap` and `ReleaseLeft`).
-With no struct for a part, that part is released in the hold (`long_loops.no_struct`). A
-shared-in mapping never leaves: its sharer's teardown finds it in the list or not at all. Nor
-does a device window, whose claim another call may ask for next (`may_leave`).
+With no struct for a part, that part is released in the hold (`long_loops.no_struct`). Lent
+memory leaves as any other since 2026-12-26: its lender's teardown looks for the mapping by its
+address, and one that is in no list has no leaf left either; it counts in `shared_map_pages` to
+its end. A device window never leaves, whose claim another call may ask for next (`may_leave`).
+
+One hold for the whole range is what makes a refused call change nothing and a sibling find the
+range mapped whole or not at all, so that hold is as long as the range has mappings, 65,536 at
+most (`PROC_VMA_MAX`). What each costs in it is kept to one look. The walk that decides
+(`detach_decide_in`) also finds whether a mapping counts its leaves, and the last that goes
+whole. With none that counts them the leaves go in one walk of the tables and not in a walk
+from the root for each mapping. And past the first 256 the mappings leave in one step, linked to
+each other as they were (`vma_run_leaves_in`), if each may leave and the list is all that knows
+it (`vma_in_list_alone`): shared anonymous memory is in `shared_maps` too and a waterhole in
+`keyed`, and one of those in the range has each mapping taken out by itself
+(`long_loops.a_run_leaves`). The walk asks all of it by the Burrow's type, for each further
+cache line is a miss for each mapping: `leaves_cost` asks the stake only of a type whose leaves
+can be counted, and `futex_id`, which says who is in `keyed`, is not read, so `vma_keyed_link`
+stops the kernel at a type that has one and is not named in `vma_in_list_alone`.
 
 *Phase 1 decides every refusal and mutates nothing.* The shape first
 (`-T_E_INVAL`: a zero length, an unaligned base or length, a wrap, an end above
@@ -346,7 +361,7 @@ anything left in the record is an extinction rather than a leak.
 **The PTE uninstall is the caller's half of the contract, and it runs FIRST.**
 `burrow_protect_in` ([[sub-kernel-burrow]]) is precheck ->
 `vma_uninstall_range_in` over the range -> `vma_reprotect_range_in`, one
-locked step. The order is the D-3b rule and `addrspace_clone`'s phase-1
+locked step. The order is the D-3b rule and `addrspace_clone`'s
 argument: hardware resolves a PTE without taking `as->lock`, so a writable PTE
 must be gone before the prot that justified it is
 (`cow.tla::BUGGY_PROTECT_KEEPS_PTE`). The uninstall runs on a raise too,
@@ -407,8 +422,8 @@ then settles the claims, so the account pays until the pages have gone. The reco
 caller's stack and no other removal sees it, with one exception. An unmap of a long range has it
 in its `struct vma_gone`, for the mappings that go in the hold and then for those of each later
 piece, which another call may take (`vma_leaving_piece_in`). So it is under `as->lock` while the
-unmap is linked, and only the unmap's own call finishes it. No mapping that leaves late has a claim: `may_leave` admits neither a
-share nor a device window, and nothing else is claimed. A free inline (`vma_free`) is for a mapping that has no claim,
+unmap is linked, and only the unmap's own call finishes it. Lent memory that leaves
+late keeps its claim until the piece it goes in, whose record that call finishes as well. A free inline (`vma_free`) is for a mapping that has no claim,
 and stops the machine at one that ends there.
 
 Every removal adds to the record and none begins it anew, so a caller may give one to several under
@@ -417,8 +432,8 @@ one hold. `vma.removals_share_a_list` has two of each kind do so (a range detach
 claims. The orphan sweep ([[sub-kernel-weft]]) is the only caller that gives one record to several: a
 batch's refills and unmaps. The bindings' pins keep the objects past the hold there, but each mapping
 has a claim of its own, and one that a later refill dropped from the record would be paid for ever.
-`long_loops.kinds_that_leave` looks, while a long unmap lets others run, that neither a device window
-nor a shared-in mapping is among the mappings that left the list.
+`long_loops.kinds_that_leave` looks, while a long unmap lets others run, that no device window
+is among the mappings that left the list, and that lent memory is.
 
 ## Data structures
 
@@ -656,9 +671,27 @@ row, which hands the values to a Linux guest as Linux's own.
 
 ## Performance
 
-O(N) per operation against an N of a handful. The tradeoff is stated in the
-header and remains right: an interval tree pays its complexity back only past
-roughly thirty entries per Proc, which nothing here reaches.
+A lookup, an insert and a first-fit walk the sorted list, so each costs what the space has
+mappings; the index under Seams is the cure.
+
+An unmap's one hold, for 32,768 mappings of one page each, two in every GiB, on the Pi (KVM, one
+boot, 2026-12-26, 066a0d360; `measure5` in microseconds):
+
+| Whose memory | The hold | Deciding | Leaves and tables | Longest piece before it |
+|---|---|---|---|---|
+| the program's own, a page at a time | 4,684 | 3,163 | 97 | 1,735 |
+| the same, never touched | 3,201 | 2,168 | 2 | 882 |
+| the program's own, whole blocks | 3,950 | 2,576 | 77 | 1,777 |
+| half of it lent by another program | 3,696 | 2,319 | 104 | 1,778 |
+| half of it a waterhole's | 18,638 | 1,772 | 12,639 | 980 |
+
+With three walks instead of one the first row was 12,607. The last row is the longest hold known:
+16,384 mappings of one waterhole, each in a page table of its own, and each table keeps a leaf
+until the hold ([[sub-kernel-waterhole]]). In five more boots that day it was 19.2 to 21.3 ms, and
+the same 16,384 side by side, with nothing between them, 4.9 to 5.5. Before the long calls gave way
+(dfe6c7492) the two were 30.1 and 18.5. `PROC_SHARED_MAP_MAX_PAGES` allows twice as many. A table
+that no other memory uses must keep its leaf too: a sibling may map and unmap beside it between
+two pieces, and that unmap gives an empty table back.
 
 ## Prosecution
 
@@ -940,12 +973,12 @@ free slot, a replacement at the cap and a removal of nothing.
 ## The round-2 close: the range clear per mapping (2026-09-23; B-1a' audit F8)
 
 `vma_uninstall_range_in(as, lo, hi)` is the range clear of
-`burrow_protect`, `burrow_unmap` and `burrow_decommit` (the detach's phase 2 does the same
-with `mmu_clear_user_range` since 2026-12-25) -- and it exists so a leaf's refund lands on the right
+`burrow_protect`, `burrow_unmap` and `burrow_decommit` -- and it exists so a leaf's refund lands on the right
 counter. It walks the mappings overlapping `[lo, hi)` (`vma_next_overlap_in`
-and successors) and clears each one's share of the range with
-`mmu_uninstall_user_range` (which returns the valid leaves it cleared since
-the close); a FILE mapping's count is refunded to the space
+and successors) and clears each one's share of the range with `vma_clear_one_in`, which the
+pieces that go ahead, `vma_uninstall_one_in` and, where a mapping in the range counts its leaves, the
+detach's phase 2 use as well. The wait for
+the other CPUs is one for the whole range (`mmu_clear_end`, [[sub-kernel-mmu]]); a FILE mapping's count is refunded to the space
 (`addrspace_uncharge_file`: the Image cache's pages are charged to each holder
 per leaf the fault installs, [[sub-kernel-fault]]), as is an ANON_SHARED
 mapping's that is not the payer's (`addrspace_uncharge_pages`, since

@@ -198,27 +198,19 @@ int  pagemap_grow(struct pagemap *pm, spin_lock_t *lock, size_t count,
 bool pagemap_swap(struct pagemap *pm, spin_lock_t *lock, size_t idx,
                   struct page *expect, struct page *replacement);
 
-// The clone (Plan 9 dupseg, burrow_clone_cow). `dst` must be init'd with the
-// SAME count as `src` and be empty. Copies every slot pointer and every node,
-// calling `on_page` for each page copied (the COW share is taken there), using
-// node pages from `pool` -- exactly pagemap_node_count(src) of them, allocated
-// by the caller with pagemap_pool_alloc OUTSIDE every lock, because this runs
-// under `src`'s lock (the caller takes it) and may not enter the buddy.
-// Returns 0, or -1 with `dst` partially built (the pool ran short: the source
-// grew under a lock the caller did not hold -- a caller bug) -- the caller
-// destroys `dst`, whose put hook undoes each `on_page`. Pool pages consumed are
-// NULLed in `pool`; the caller frees the rest with pagemap_pool_free.
-int  pagemap_mirror(struct pagemap *dst, const struct pagemap *src,
-                    struct page **pool, u32 pool_n,
-                    void (*on_page)(struct page *pg, void *ctx), void *ctx);
+// The clone (Plan 9 dupseg, burrow_clone_some), under one leaf at a time. `dst` was init'd
+// with the SAME count as `src` and nobody else has it. Gives it the resident pages of
+// [from, hi), of which `from` is one and which ends at pagemap_leaf_end(from) at most, with
+// `on_page` called for each (the COW share is taken there); a slot that `dst` has stays as
+// it is. The nodes `dst` lacks are user pages under `exempt`'s pool policy, all allocated
+// before a page is shared. Returns the pages and nodes `dst` has more, charged to no address
+// space: that is the caller's; or -1 with nothing changed. Takes `lock`, which is `src`'s.
+int  pagemap_share_leaf(struct pagemap *dst, const struct pagemap *src, spin_lock_t *lock,
+                        size_t from, size_t hi, bool exempt,
+                        void (*on_page)(struct page *pg, void *ctx), void *ctx);
 
-// Allocate / free `n` node pages for pagemap_mirror. Each is KP_ZERO with its
-// occupancy established at 0, a user page under `exempt`'s pool policy.
-// Returns the number allocated (< n on OOM or a pool refusal; the caller
-// frees what it got). Charged to no address space: the caller charges the
-// clone's footprint (resident + nodes) as one decision after the mirror.
-u32  pagemap_pool_alloc(struct page **pool, u32 n, bool exempt);
-void pagemap_pool_free(struct page **pool, u32 n);
+// Where the leaf that has slot `idx` ends.
+static inline size_t pagemap_leaf_end(size_t idx) { return (idx | (PAGEMAP_NODE_ENTRIES - 1u)) + 1u; }
 
 // Tear the map down: `put` is called for every resident page (the caller's
 // free policy: a COW put, a plain free), every node page is freed, the inline

@@ -282,6 +282,7 @@ set(KERNEL_TEST_SRCS
     test/test_hypha.c
     test/test_waterhole.c
     test/test_long_loops.c
+    test/test_fork_copy.c
     test/test_mycelium.c
     test/test_poll.c
     test/test_srvconn.c

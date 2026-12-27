@@ -1151,9 +1151,9 @@ static void loom_free(struct Loom *l) {
     // memory -- a silent UAF, and the worse half of the reason there is no
     // abandon path.
     //
-    // `kthread_join_active` is that mechanism: while it is set no death
+    // `death_held` is that mechanism: while it is set no death
     // reaches this thread's sleeps -- not even the kill that forces a final
-    // close (ARCH 7.9.1 part B), which makes every OTHER wait of that close
+    // close (ARCH 7.9.1 part B), which makes that close's waits for a server
     // unwind, and under which a join that honoured death would spin right here.
     // Its own flag, not exit_close_active, for exactly that reason: the final
     // close's waits are held only until a kill forces them; this one is held
@@ -1173,11 +1173,11 @@ static void loom_free(struct Loom *l) {
         __atomic_store_n(&l->sqpoll_stopping, true, __ATOMIC_RELEASE);
         wakeup(&l->sqpoll_park);
         struct Thread *self       = current_thread();
-        bool           prev_join  = self->kthread_join_active;
-        self->kthread_join_active = true;
+        bool           prev_join  = self->death_held;
+        self->death_held = true;
         while (!__atomic_load_n(&l->sqpoll_exited, __ATOMIC_ACQUIRE))
             (void)sleep(&l->sqpoll_join, loom_sqpoll_exited_cond, l);
-        self->kthread_join_active = prev_join;
+        self->death_held = prev_join;
         thread_free(l->sqpoll);
         l->sqpoll = NULL;
     }
@@ -1446,7 +1446,7 @@ int loom_private_register_buffers(struct Loom *l, struct Proc *p,
     int rc = 0;
     // Resolve the complete set against the retained creator image. Refuse the
     // ring itself, even when its mapping passes the ordinary ANON/RW gates.
-    spin_lock(&as->lock);
+    if (!addrspace_lock_change(as)) return -T_E_IO;     // the resolve's mark counts to a fork
     while (done < n) {
         if (loom_resolve_buf(p, &bufs[done], &fresh[done])) {
             rc = -T_E_INVAL;
@@ -1884,7 +1884,7 @@ int loom_register_buffers(struct Loom *l, struct Proc *p,
     // failure roll back the refs taken so far and leave the live table untouched.
     struct loom_reg_buffer fresh[LOOM_MAX_REG_BUFFERS];
     for (u32 i = 0; i < LOOM_MAX_REG_BUFFERS; i++) fresh[i] = (struct loom_reg_buffer){0};
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) return -T_E_IO;  // the resolve's mark counts to a fork
     u32 done = 0;
     int rc = 0;
     for (; done < n; done++) {

@@ -1747,6 +1747,7 @@ struct test_case g_tests[] = {
     { "weft.reap_settles_retention",      test_weft_reap_settles_retention,   false, NULL },
     { "weft.shared_map_budget_cap",       test_weft_shared_map_budget_cap,    false, NULL },
     { "weft.weave_clunk_unmap_guard",     test_weft_weave_clunk_unmap_guard,  false, NULL },
+    { "weft.weave_let_go_while_it_leaves", test_weft_weave_let_go_while_it_leaves, false, NULL },
     { "weft.sharer_charge_released_at_detach", test_weft_sharer_charge_released_at_detach, false, NULL },
     { "weft.reap_kproc_pid_survives_walk", test_weft_reap_kproc_pid_survives_walk, false, NULL },
     { "weft.reap_unmaps_the_space_it_pinned", test_weft_reap_unmaps_the_space_it_pinned, false, NULL },
@@ -4798,9 +4799,10 @@ struct test_case g_tests[] = {
     { "long_loops.protect",                                   test_long_loops_protect,                          false, NULL },
     { "long_loops.protect_in_one_step",                       test_long_loops_protect_in_one_step,              false, NULL },
     { "long_loops.fork_pieces",                               test_long_loops_fork_pieces,                      false, NULL },
-    { "long_loops.fork_looks_again",                          test_long_loops_fork_looks_again,                 false, NULL },
-    { "long_loops.fork_looks_four_times",                     test_long_loops_fork_looks_four_times,            false, NULL },
-    { "long_loops.fork_passes_mappings",                      test_long_loops_fork_passes_mappings,             false, NULL },
+    { "long_loops.fork_of_far_pages",                         test_long_loops_fork_of_far_pages,                false, NULL },
+    { "long_loops.unmap_looks_again",                         test_long_loops_unmap_looks_again,                false, NULL },
+    { "long_loops.unmap_looks_four_times",                    test_long_loops_unmap_looks_four_times,           false, NULL },
+    { "long_loops.fork_of_many_mappings",                     test_long_loops_fork_of_many_mappings,            false, NULL },
     { "long_loops.hold_reads_lines",                          test_long_loops_hold_reads_lines,                 false, NULL },
     { "long_loops.images_let_go",                             test_long_loops_images_let_go,                    false, NULL },
     { "long_loops.images_let_go_one_by_one",                  test_long_loops_images_let_go_one_by_one,         false, NULL },
@@ -4827,10 +4829,37 @@ struct test_case g_tests[] = {
     { "long_loops.help_frees_nothing",                        test_long_loops_help_frees_nothing,               false, NULL },
     { "long_loops.the_older_ends_first",                      test_long_loops_the_older_ends_first,             false, NULL },
     { "long_loops.kinds_that_leave",                          test_long_loops_kinds_that_leave,                 false, NULL },
+    { "long_loops.lent_comes_back",                           test_long_loops_lent_comes_back,                  false, NULL },
+    { "long_loops.lent_and_refused",                          test_long_loops_lent_and_refused,                 false, NULL },
+    { "long_loops.lent_beside_own",                           test_long_loops_lent_beside_own,                  false, NULL },
+    { "long_loops.many_lent_mappings",                        test_long_loops_many_lent_mappings,               false, NULL },
+    { "long_loops.a_run_leaves",                              test_long_loops_a_run_leaves,                     false, NULL },
+    { "long_loops.map_a_waterhole",                           test_long_loops_map_a_waterhole,                  false, NULL },
     { "long_loops.protect_refused_late",                      test_long_loops_protect_refused_late,             false, NULL },
     { "long_loops.dying_file_map",                            test_long_loops_dying_file_map,                   false, NULL },
     { "long_loops.small_burrows",                             test_long_loops_small_burrows,                    false, NULL },
     { "long_loops.map_file_over",                             test_long_loops_map_file_over,                    false, NULL },
+    { "fork_copy.who_waits",                                  test_fork_copy_who_waits,                         false, NULL },
+    { "fork_copy.who_does_not_wait",                          test_fork_copy_who_does_not_wait,                 false, NULL },
+    { "fork_copy.stores_in_order",                            test_fork_copy_stores_in_order,                   false, NULL },
+    { "fork_copy.failed_at_each_piece",                       test_fork_copy_failed_at_each_piece,              false, NULL },
+    { "fork_copy.refused_before_any_work",                    test_fork_copy_refused_before_any_work,           false, NULL },
+    { "fork_copy.exit_waits",                                 test_fork_copy_exit_waits,                        false, NULL },
+    { "fork_copy.exit_waits_when_killed",                     test_fork_copy_exit_waits_when_killed,            false, NULL },
+    { "fork_copy.waits_for_who_holds",                        test_fork_copy_waits_for_who_holds,               false, NULL },
+    { "fork_copy.two_at_once",                                test_fork_copy_two_at_once,                       false, NULL },
+    { "fork_copy.waits_once",                                 test_fork_copy_waits_once,                        false, NULL },
+    { "fork_copy.a_stopped_waiter",                           test_fork_copy_a_stopped_waiter,                  false, NULL },
+    { "fork_copy.a_resumed_waiter",                           test_fork_copy_a_resumed_waiter,                  false, NULL },
+    { "fork_copy.a_stop_behind_the_wait",                     test_fork_copy_a_stop_behind_the_wait,            false, NULL },
+    { "fork_copy.notes_beside_forks",                         test_fork_copy_notes_beside_forks,                false, NULL },
+    { "fork_copy.a_store_among_forks",                        test_fork_copy_a_store_among_forks,               false, NULL },
+    { "fork_copy.a_rest_after_a_fault",                       test_fork_copy_a_rest_after_a_fault,              false, NULL },
+    { "fork_copy.forks_take_turns",                           test_fork_copy_forks_take_turns,                  false, NULL },
+    { "fork_copy.a_stopped_fork",                             test_fork_copy_a_stopped_fork,                    false, NULL },
+    { "fork_copy.looks_again_at_what_leaves",                 test_fork_copy_looks_again_at_what_leaves,        false, NULL },
+    { "fork_copy.dying_waiter",                               test_fork_copy_dying_waiter,                      false, NULL },
+    { "fork_copy.dying_at_the_end",                           test_fork_copy_dying_at_the_end,                  false, NULL },
     { "mycelium.a_file_crosses",                              test_mycelium_a_file_crosses,                      false, NULL },
     { "mycelium.groups",                                      test_mycelium_groups,                              false, NULL },
     { "mycelium.opt_in",                                      test_mycelium_opt_in,                              false, NULL },
@@ -6173,6 +6202,18 @@ static u32 test_kproc_handles(bool note) {
 
 static bool leftover_handles(void) { return test_kproc_handles(false) != 0; }
 
+// kproc's flags before the first test. The kernel's own threads run in it, and a flag that a
+// test leaves there changes what they are for the rest of the boot (cons_caller_frozen).
+static u32 g_kproc_flags;
+
+static bool leftover_flags(void) {
+    u32 *flags = &kproc()->proc_flags;
+    if (__atomic_load_n(flags, __ATOMIC_ACQUIRE) == g_kproc_flags) return false;
+    __atomic_fetch_and(flags, g_kproc_flags, __ATOMIC_RELAXED);
+    __atomic_fetch_or(flags, g_kproc_flags, __ATOMIC_RELAXED);
+    return true;
+}
+
 // A device function first: its interrupts name it, and it holds the claims on its windows.
 static bool leftover_hw_claims(void) {
     u32 n = kobj_irq_test_release();
@@ -6237,6 +6278,7 @@ static const struct {
     bool        frees;
 } g_test_leftovers[] = {
     { "KPROC-NARROWED ", allowance_test_release, "test left kproc's allowance narrowed (see KPROC-NARROWED)", false },
+    { "KPROC-FLAGS ", leftover_flags, "test left kproc with other flags than it had (see KPROC-FLAGS)", false },
     { "KPROC-HANDLE ", leftover_handles, "test left a handle open in kproc's table (see KPROC-HANDLE)", false },
     { "HW-CLAIM ", leftover_hw_claims, "test left a claim on hardware (see HW-CLAIM)", true },
     { "WEFT-LEFT ", leftover_weft, "test left a weft share or binding (see WEFT-LEFT)", true },
@@ -6254,7 +6296,7 @@ static const struct {
 static void left_window(void) {}
 static void test_release_leftovers(bool standing, bool ended);
 static void test_harness_leftovers_are_put_back(void) {
-    bool none = true, found[10], again = true;
+    bool none = true, found[11], again = true;
     for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
         none = !g_test_leftovers[k].release() && none;
 
@@ -6298,6 +6340,13 @@ static void test_harness_leftovers_are_put_back(void) {
     demand_page_test_leave();
     found[8] = demand_page_test_release();
 
+    // One time a flag is missing, one time there is one too many.
+    const u32 flags = g_kproc_flags, odd = PROC_FLAG_CONSOLE_ATTACHED | PROC_FLAG_POWER_KEEPER;
+    g_kproc_flags = flags ^ odd;
+    found[10] = leftover_flags() && kproc()->proc_flags == (flags ^ odd);
+    g_kproc_flags = flags;
+    found[10] = leftover_flags() && kproc()->proc_flags == flags && found[10];
+
     // A lock of its own, which stays taken.
     static spin_lock_t left_lock;
     spin_lock_init(&left_lock);
@@ -6320,6 +6369,7 @@ static void test_harness_leftovers_are_put_back(void) {
     TEST_ASSERT(found[7], "and so is a window hook left set");
     TEST_ASSERT(found[8], "a page-in knob left set is put back");
     TEST_ASSERT(found[9], "a lock walked out of, with its interrupts, is taken off this thread");
+    TEST_ASSERT(found[10], "kproc has the flags again that it had before the first test");
     TEST_ASSERT(again, "and nothing is left then");
 }
 
@@ -6381,6 +6431,7 @@ void test_run_all(void) {
     test_children_note(&standing);
     test_children_note(&g_from_boot);
     (void)test_kproc_handles(true);
+    g_kproc_flags = __atomic_load_n(&kproc()->proc_flags, __ATOMIC_ACQUIRE);
     g_test_irqs = spin_lock_irqsave(NULL);
     spin_unlock_irqrestore(NULL, g_test_irqs);
     clock_test_note();

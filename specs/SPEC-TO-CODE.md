@@ -1558,7 +1558,7 @@ a thread that lets it in.
 | `Swap` (the wait's mask goes in), `Look` (one look at the queue, then sleep) | `kernel/notes.c::notes_wait_mask_begin`, `notes_wait_suspend` |
 | `LookTakes` (the look takes the stop itself, and the wait goes on) | `notes_wait_mask_begin`, for a call that does not go to its tail: behind a caught note, or in a Proc no table governs |
 | `Block`, `OwnMask` (a wait under the thread's own mask; that mask changes) | any other sleep; `SYS_NOTE_MASK`, `rt_sigprocmask`, each returning through the tail |
-| `TailTakes` (a thread takes one note a pass) | `kernel/notes.c::notes_deliver_tail`, `notes_stop_take_locked` |
+| `TailTakes` (a thread takes one note a pass) | `kernel/notes.c::notes_tail_pass` (through `notes_deliver_tail`), `notes_stop_take_locked` |
 | `Apply` (its stop, under the poster's lock) | `kernel/proc.c::proc_job_stop_self` |
 | `TailHandler` | the delivery to a handler, and `SYS_NOTED`'s restore |
 | `TailPut` (the own mask goes back, and the tail looks again), `TailReissues`, `Enter` | `notes_deliver_at_el0_return`, `notes_call_settle` |
@@ -1627,7 +1627,7 @@ mask goes in with the look, in one hold of the queue's lock.
 | `Take`, `Give`, `PutBack` | `notes_wait_on_queue`, both of its takes, and `kernel/devnotes.c::devnotes_read` (`notes_take_bares_a_stop_locked`); the copy to the program; `notes_wait_untake` |
 | `Row` | `notes_disposition_reread` |
 | `Owed` (the look for others, thread by thread) | `kernel/proc.c::proc_job_stop_queued`: `proc_tty_would_stop_locked` with `alone`, `notes_lets_a_fatal_in` |
-| `Tail`, `HandlerTail` | `notes_deliver_tail` |
+| `Tail`, `HandlerTail` | `notes_tail_pass`, through `notes_deliver_tail` |
 | `TailHandler` (a handler comes first, and its mask is asked) | `notes_row_handler_locked`'s mask, handed to `notes_stop_take_locked`; `notes_handler_mask_enter`, under the same hold of `q->lock`. `BUGGY_MASK_LATE` = that call after the unlock. |
 | `HandlerReturns` | `SYS_NOTED`, `rt_sigreturn` |
 
@@ -3558,9 +3558,9 @@ out, and a terminating note to be held behind a frame; the verdicts did not chan
 | Spec action | Code site (as-built) | Invariant pinned |
 |---|---|---|
 | `Enter` / `IrqEnter` / `DieCheck` / `StopLeg` / `Park` (the first two legs; the park as one step) | `arch/arm64/vectors.S` `.Lel0_return`, which the `0x400` sync slot and, since #964, the `0x480` IRQ slot both branch to: `bl el0_return_die_check`, `bl el0_return_stop_check`, `bl notes_deliver_at_el0_return`; `userland_enter_held`: the die-check, `el0_birth_park`, `notes_deliver_at_el0_return` | `MeetsQueue`: the stop leg runs before the notes leg, so a note posted during a stop is met as the stop ends. `BUGGY_NOTES_FIRST` = the order before the vote (the S1 sabotage's shape). |
-| `NotesLeg` (`"plain"` / `"caught"` / `"term"` / `"susp"`) | `kernel/notes.c::notes_deliver_tail`: the discard loop (`if (++*passes < NOTE_QUEUE_DEPTH) goto again; return false;`), a frame build (returns false, or true where a one-shot's row lets a stop out), a terminating default (`exits`), the stop arm ahead of them all (`notes_stop_take_locked` -> `proc_job_stop_self`, returns true, as does the orphan rule's discard) | `StopsBeforeHandler`. `BUGGY_STOP_IN_LINE` = the stop arm behind the handler's, as it was. |
+| `NotesLeg` (`"plain"` / `"caught"` / `"term"` / `"susp"`) | `kernel/notes.c::notes_tail_pass`, through `notes_deliver_tail` (which waits for a fork's copy and passes once more): the discard loop (`if (++*passes < NOTE_QUEUE_DEPTH) goto again; return false;`), a frame build (returns false, or true where a one-shot's row lets a stop out), a terminating default (`exits`), the stop arm ahead of them all (`notes_stop_take_locked` -> `proc_job_stop_self`, returns true, as does the orphan rule's discard) | `StopsBeforeHandler`. `BUGGY_STOP_IN_LINE` = the stop arm behind the handler's, as it was. |
 | `Repass` + `Proceed` at `leg = "repass"` (the die-check, the stop leg, then `++passes`) | `kernel/notes.c::notes_tail_passes`: `while (notes_deliver_tail(ctx, &passes)) { el0_return_die_check(); el0_return_stop_check(ctx); if (++passes >= NOTE_QUEUE_DEPTH) break; }` | `NoEretUnderOwnStop`. `BUGGY_NO_REPASS` = the stop arm returns false (the S3 sabotage's shape); `BUGGY_BUDGET_FIRST` = the budget break before the die-check and the stop leg. |
-| `Spend` (one budget for the passes and the discards) | `notes_deliver_tail`'s `*passes` and the loop's `++passes` | `TailEnds`: a flood cannot hold the masked tail. `BUGGY_NO_BUDGET` = neither counts. |
+| `Spend` (one budget for the passes and the discards) | `notes_tail_pass`'s `*passes` and the loop's `++passes` | `TailEnds`: a flood cannot hold the masked tail. `BUGGY_NO_BUDGET` = neither counts. |
 | `Post` / `DebugStop` / `DebugResume` / `JobStop` / `JobCont` / `Kill` / `Release` | `notes_post`; `proc_debug_stop_deliver` / `proc_debug_resume`; the job stop and continue (`proc_job_stop_self`, `proc_job_cont_proc`); `proc_group_terminate`; `proc_birth_hold_release_locked` | -- |
 
 `RunMeets` (2026-10-12, #964) is the IRQ tail's: a Thread at EL0 with a note
@@ -3601,6 +3601,10 @@ enters a wait that will not unwind for a caught note, released at its tail,
 dropped at its exit, and every walk re-wakes a holder blocked in an unwinding
 wait. The walk may pick ANY candidate in the model, so the preference order is
 the tests' to pin, not this model's.
+
+A wait that only CPUs bound (`sleep_brief`, the one for a fork's copy) is no wait
+to this model: its thread is in `pre`, as one that runs. So it hands nothing off,
+and it stays a candidate (`fork_copy.who_waits`).
 
 Revised while the code was written (same day, before any of it was built). The
 walk's re-check reads a thread's mask and handler flag without the lock their
@@ -4200,7 +4204,7 @@ site:
   COW read arm's `install_prot = vma->prot & ~WRITE` is `ptew` staying FALSE.
 - **`Held(s)` / `InitShare` / `ShareIsHolderCount`** ->
   `kernel/addrspace.c::clone_one_vma`'s `clone_cursor` dedupe: ONE
-  `burrow_clone_cow` per SOURCE Burrow per fork, every later piece of the same
+  `burrow_clone_empty` per SOURCE Burrow per fork, every later piece of the same
   Burrow mapping that clone. `cow_buggy_clone_per_piece` (`Pieces = 2`) is the
   pre-B-1a clone-per-VMA shape, and it is violated by the INITIAL state -- the
   fork itself is where that bug lives. Runtime twin:
@@ -4391,7 +4395,7 @@ second invariant and why both buggy cfgs are judged on it.
   20:36Z). Witness: `anon_merge.unmap_releases_lazy_slots`.
 
 What the model cannot see, listed so the green reads no larger: one address
-space, so no fork clone of the pagemap (`pagemap_mirror` is `cow.tla`'s
+space, so no fork clone of the pagemap (`pagemap_share_leaf` is `cow.tla`'s
 territory); the pool as a second bound above `page_count`, PHYSICAL since the round-1
 close -- charged at `alloc_user_pages`, returned at `free_pages`, a mirror of
 no counter (`capacity.pool_refuses_users_keeps_tcb`: refused at exactly K
@@ -4421,6 +4425,61 @@ HOLDING -- a run that reported the counter instead would mean the model no
 longer says the counter is blind; `capacity_buggy_extend_alias.cfg` must
 violate `NoAlias` with `ChargeConserved`, `NoOrphan` and `ZeroRead` ahead of
 it and holding, and so must `capacity_buggy_extend_over_leaving.cfg`.
+
+## `fork_copy.tla` -- a fork's copy of the address space, in pieces (ARCH 6.5, I-44, 2026-12-26)
+
+**Model-first, and the code follows it.** `cow.tla` begins where a fork has
+ended, with every leaf read-only; this module is the fork itself, whose copy
+lets the space's lock go between two pieces.
+
+- **`Begin`** -- `kernel/addrspace.c::copy_begin`: the hold that sets
+  `AddrSpace.copying`. Not while another copy runs (it is this fork's turn,
+  `fork_turns.tla`), nor while something is leaving (`burrow_leaving_finish`), nor
+  while `copy_holds` counts a thread between `ExitSays` and its store, or one that
+  has waited and not had the lock. Then the fork looks again at the next tick, by
+  itself, so there is no wake here to lose. The code begins later still, when the
+  space has rested after a page fault that waited (`copy_rest_until`). That is time,
+  and the module has none: it only ever puts `Begin` off, and it ends, so what is
+  shown here holds with it. What it is for, that the access itself is made, `Pass`
+  does not say; `fork_copy.a_store_among_forks` does.
+- **`Piece`** -- `kernel/burrow.c::burrow_clone_some`, from `clone_lazy`: in one
+  hold the leaves of the piece go and its pages are shared.
+- **`Finish`**, **`Fail`** -- the last walk of `addrspace_clone`, which flags
+  the parent only for a child that lives, then `copy_end`: the mark goes and
+  every waiter is woken.
+- **`Wait`** -- `addrspace_await_copy`, for a page fault
+  (`arch/arm64/fault.c::demand_page_one`) and through `addrspace_lock_change`
+  for a call that changes the mappings: it looks and registers in one hold, then
+  sleeps. **`Pass`**: it holds copies off while it waits (`copy_holds`), so the next
+  begins only when it has had the lock. **`Park`**: a stop ends that wait
+  (`stop_unwinds`), and the thread parks (`proc_stop_sleeper_park`) holding
+  nothing off. **`Resume`**: it takes the lock and looks again.
+  `Die`: a thread that is to die does not wait, but in
+  `addrspace_lock_to_finish`, where no death reaches it. `addrspace_check_change`
+  stops the kernel at a change that did not ask.
+- **`ExitSays`**, **`ExitStore`** -- `kernel/proc.c::thread_exit_self`:
+  `addrspace_hold_copies` while the thread may sleep, then
+  `thread_clear_child_tid_handoff` when it may not, then `addrspace_let_copies`.
+  The frame of a note is another such stretch (`kernel/notes.c::notes_frame_begin`).
+- **`Store`** -- a store through a leaf that is still writable. The hardware
+  does it, and nothing stops it.
+
+## `fork_turns.tla` -- which of several forks copies the space next (ARCH 6.5, I-8, I-9, 2026-12-26)
+
+All of it is in `kernel/addrspace.c`, under the space's lock.
+
+- **`Ask`** -- `turn_join`, at the top of `copy_begin`.
+- **`Turned`**, **`Falls`** -- `turn_sleep`: `called` goes in the hold that looked, and
+  `tsleep` asks it once more (`turn_called`) under the rendezvous' lock. With no
+  deadline for one that is not the first; to the next tick for the first beside a
+  hold or a rest, whose **`Tick`** is `timerwait_tick`.
+- **`Begin`** -- the end of `copy_begin`; the turn stays in the ring.
+- **`End`** -- `copy_end`. **`Leave`**, in every action that uses it -- `turn_leave`:
+  out of the ring, and the next one called in the same hold.
+- **`Refused`**, **`Die`** -- the end of `copy_begin` that answers false.
+- **`Stop`**, **`Resume`** -- `turn_sleep`'s `stopped`: the turn goes back, the thread
+  parks (`proc_stop_sleeper_park`), and joins again behind the others.
+- **`Hold`**, **`LetGo`** -- `copy_holds` and `copy_rest_until`.
 
 ## `payer.tla` -- the payer record: pages that outlive the mapping that faulted them (vote 119, 2026-11-14)
 

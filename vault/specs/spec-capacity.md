@@ -109,7 +109,7 @@ handle count is already zero throughout.
   ride the slot ([[sub-kernel-pagemap]]);
 - **the fork.** One address space, so no clone of the pagemap, nor the fork that finishes what is
   leaving before it copies (`long_loops.beside_what_leaves`);
-  `pagemap_mirror` and the per-page share counts are `cow.tla`'s territory;
+  the copy is `fork_copy.tla`'s territory and the per-page share counts are `cow.tla`'s;
 - **the user pool**, the second bound above `page_count` -- PHYSICAL since the
   round-1 close, charged at `alloc_user_pages` and returned at `free_pages`
   ([[sub-kernel-mm-phys]]), a mirror of no counter the model has;

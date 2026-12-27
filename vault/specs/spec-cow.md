@@ -15,7 +15,7 @@ cfgs:
   - "cow_buggy_clone_per_piece.cfg -- a fork mints one clone Burrow PER VMA piece (Pieces = 2): ShareIsHolderCount, violated in the initial state (B-1a)"
   - "cow_leaf.cfg -- clean, MODEL_LEAF, three sharers: Safety + LeafSafety (NoReadableFreed + NoCrossSpaceRead) and EventuallyReleased; 2996 distinct states, pinned (B-1a')"
   - "cow_buggy_put_before_replace.cfg -- the copy's share is put BEFORE its writable leaf replaces the read-only one: NoReadableFreed (B-1a')"
-gate: "any change to kernel/cow.c, to addrspace_clone's phase order or its clone_cursor dedupe, to the vfork suspend/release path, to burrow_protect_in's uninstall-before-prot order, to vma_reprotect_range_in's cut, or to the order of the COW break's step-5 replace and its cow_page_put; specs/check-cow.sh runs all ten cfgs and pins the clean counts and the buggy cfgs by invariant name"
+gate: "any change to kernel/cow.c, to addrspace_clone's copy and its last walk ([[spec-fork-copy]] has their order) or its clone_cursor dedupe, to the vfork suspend/release path, to burrow_protect_in's uninstall-before-prot order, to vma_reprotect_range_in's cut, or to the order of the COW break's step-5 replace and its cow_page_put; specs/check-cow.sh runs all ten cfgs and pins the clean counts and the buggy cfgs by invariant name"
 created: 2026-08-06
 updated: 2026-09-23
 ---

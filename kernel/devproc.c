@@ -714,8 +714,8 @@ static size_t format_maps_in(struct AddrSpace *as, bool show_code, char *buf, si
     for (u32 c = 0; c < MAPS_CLASSES; c++) withheld[c] = 0;
 
     // No interrupt mask: this runs after the table walk, under no other lock,
-    // and no handler takes a space's lock, so a long holder (a fork's clone)
-    // costs this CPU its wait, never its tick.
+    // and no handler takes a space's lock, so a long holder costs this CPU
+    // its wait, never its tick.
     spin_lock(&as->lock);
     for (struct Vma *v = as->vmas; v; v = v->next) {
         // The house SLUB-clobber defense every vma.c list walker runs
@@ -2262,7 +2262,7 @@ static bool devproc_target_fully_stopped(struct Proc *target) {
 #define DEBUG_MEM_CHUNK  ((long)4096)
 
 // The hold never waits for the target space's lock, which a sharing (RFMEM)
-// sibling's fork holds across a whole clone (DEBUG-FS-DESIGN 3.2): a walk that
+// sibling may hold for a walk of its whole list (DEBUG-FS-DESIGN 3.2): a walk that
 // finds it busy pins the space, and the caller waits outside and walks again.
 // After this many busy walks the copy answers EBUSY (vote 134).
 #define DEBUG_MEM_TRIES  8u

@@ -875,7 +875,9 @@ void test_protect_uninstall_range_passes_tables_in_place(void) {
     for (u64 i = 0; in && i < 8; i++)
         in = fault(p, (u64)va + i * GIB + (300ull << 21) + 5 * PAGE_SIZE, true) == FAULT_HANDLED;
     u64 walks = mmu_root_walks();
-    long kept = in ? mmu_uninstall_user_range_keep_tables(p->as, (u64)va, (u64)va + 8 * GIB) : -1;
+    struct user_clear keeps = { .tables = 0 };
+    long kept = in ? mmu_clear_user_range(p->as, (u64)va, (u64)va + 8 * GIB, &keeps) : -1;
+    mmu_clear_end(&keeps);
     walks = mmu_root_walks() - walks;
     long none = in ? mmu_uninstall_user_range(p->as, (u64)va, (u64)va + 8 * GIB) : -1;
     drop(p);

@@ -175,7 +175,8 @@ half of a Dev whose blocked readers and writers wait beside its pollers: the pip
 the hypha. Entered with the object's lock held after a sample that found it not ready,
 it puts a hook on in the same hold, drops the lock, sleeps on a Rendez private to the
 call, takes the hook off and returns `sleep()`'s verdict. The rule for which waits a
-caught note may end is [[sub-kernel-pipe]]'s.
+caught note may end is [[sub-kernel-pipe]]'s. `poll_block_brief_locked` is the same for a wait
+that only CPUs bound (`sleep_brief`, [[sub-kernel-rendez]]).
 
 
 0. **Resolve** (`poll_resolve_one`, before each pass): a reference on the object of

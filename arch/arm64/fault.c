@@ -888,10 +888,20 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         mair_idx      = MAIR_IDX_NORMAL_WB;
         break;                              // -> step-5 PTE install at vma->prot
     }
-    case BURROW_TYPE_WATERHOLE:
-        // Every leaf was installed with the mapping, and nothing takes one from
-        // under it (burrow_map_waterhole), so step 2b answered any access the prot
-        // admits.
+    case BURROW_TYPE_WATERHOLE: {
+        // Every leaf is there when the call that maps it returns (burrow_fill_waterhole),
+        // and step 2b answers an access that finds it. An unmap takes them out ahead of its
+        // hold, but for one in each table (leaves_go_in): so one that is touched in between
+        // comes back into a table that is there, and needs no memory.
+        struct Burrow *v = vma->burrow;
+        spin_lock(&v->lock);
+        struct page *there = pagemap_get(&v->pm, (size_t)(burrow_byte_off / PAGE_SIZE));
+        spin_unlock(&v->lock);
+        if (!there) extinction("a waterhole with a page missing");
+        page_pa  = page_to_pa(there);
+        mair_idx = MAIR_IDX_NORMAL_WB;
+        break;
+    }
     case BURROW_TYPE_INVALID:
     default:
         return FAULT_UNHANDLED_USER;
@@ -1551,8 +1561,21 @@ static enum fault_result demand_page_one(struct Proc *p,
     struct file_fault_req freq = {0};
     struct Thread *ft = current_thread();
     freq.no_page_in = ft && ft->preempt_count != 0u;   // before as->lock adds to it
+    // The space stands still while a fork copies it (ARCH 6.5): a leaf put back in the
+    // middle would let every thread store to a page the child has already. A faulter that
+    // may not sleep is refused, as for a page-in, and one that is to die does not wait.
+    bool waited = false;
     spin_lock(&p->as->lock);
+    if (p->as->copying) {
+        if (freq.no_page_in) {
+            spin_unlock(&p->as->lock);
+            return FAULT_UNHANDLED_USER;
+        }
+        if (!addrspace_await_copy(p->as)) return FAULT_UNHANDLED_USER;
+        waited = true;
+    }
     enum fault_result r = demand_page_locked(p, fi, &freq);
+    if (waited) addrspace_rest_from_copies(p->as);
     spin_unlock(&p->as->lock);
 
     if (freq.needed)
