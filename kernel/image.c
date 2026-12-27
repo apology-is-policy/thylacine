@@ -73,6 +73,7 @@ struct image_entry {
     size_t         size;            // page-rounded segment size (== Burrow->size)
     struct Burrow *burrow;          // cache's single handle ref
     u64            lru;             // last-use stamp (LRU victim selection)
+    bool           unnamed;         // its file lost a name: leaves once nobody uses it
 };
 
 // BSS-zeroed: every slot starts used=false; the lock starts unlocked
@@ -93,6 +94,7 @@ static u64 g_image_bypass;        // created un-cached (table full of live image
 static u64 g_image_private;       // created un-cached (the file is not versioned content)
 static u64 g_image_reclaims;      // B-1a' audit F8: reclaim calls that freed a page
 static u64 g_image_reclaimed_pages;
+static u32 g_image_unnamed;       // entries marked `unnamed`, so a pass with none looks at nothing
 
 static u32 image_cache_reclaim(u32 want);
 
@@ -159,7 +161,44 @@ static struct Burrow *entry_leave(struct image_entry *e) {
     b->cached = false;
     e->used   = false;
     e->burrow = NULL;
+    if (e->unnamed) { e->unnamed = false; g_image_unnamed--; }
     return b;
+}
+
+// The idle images whose file lost a name leave. One at a time: each free is past the lock and may sleep.
+static void unnamed_leave(void) {
+    for (u32 gone = 0;; gone++) {
+        struct Burrow *victim = NULL;
+        spin_lock(&g_image_lock);
+        for (int i = 0; g_image_unnamed && !victim && i < IMAGE_CACHE_MAX; i++) {
+            const struct image_entry *e = &g_image[i];
+            if (!e->used || !e->unnamed || burrow_handle_count(e->burrow) != 1 ||
+                burrow_mapping_count(e->burrow) != 0)
+                continue;
+            victim = entry_leave(&g_image[i]);
+            g_image_evictions++;
+        }
+        spin_unlock(&g_image_lock);
+        if (!victim) return;
+        if (gone > 0) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
+        burrow_unref(victim);
+    }
+}
+
+// An image in use stays an entry until it is idle: out of the table its pages would be
+// nobody's, and the table's size would bound no longer how many such images there are.
+// Another name of the file, if it has one, costs a mapper no more than a new image.
+void image_cache_name_gone(int dc, u64 devno, u64 qid_path) {
+    spin_lock(&g_image_lock);
+    for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
+        struct image_entry *e = &g_image[i];
+        if (e->used && !e->unnamed && e->dc == dc && e->devno == devno && e->qid_path == qid_path) {
+            e->unnamed = true;
+            g_image_unnamed++;
+        }
+    }
+    spin_unlock(&g_image_lock);
+    unnamed_leave();
 }
 
 struct Burrow *image_lookup_or_create(struct Spoor *spoor, u64 file_offset,
@@ -214,6 +253,9 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
         spin_unlock(&g_image_lock);
         return own;
     }
+
+    // A program that ran when its file was removed has ended since, perhaps.
+    unnamed_leave();
 
     // --- pass 1: search the cache ---
     spin_lock(&g_image_lock);

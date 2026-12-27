@@ -4226,6 +4226,7 @@ static int dev9p_rename(struct Spoor *olddir, const char *oldname,
         s64 g2df = p9_client_dirfid_drop(od->client, g2victim);
         if (g2df >= 0) dev9p_clunk_fid(od->client, od->attached_owner, (u32)g2df);
         larder_attr_invalidate(&od->client->larder, g2victim);
+        image_cache_name_gone(dev9p.dc, od->client->spoor_devno, g2victim);
     }
     // L1c OwnWrite: both dirs' attrs (nlink/mtime/cvers) changed -- G3
     // DOWNGRADE (a rename edits the dirs' child sets + times, never their
@@ -4282,6 +4283,7 @@ static int dev9p_unlink(struct Spoor *parent, const char *name, u32 flags) {
         s64 g2df = p9_client_dirfid_drop(p->client, g2victim);
         if (g2df >= 0) dev9p_clunk_fid(p->client, p->attached_owner, (u32)g2df);
         larder_attr_invalidate(&p->client->larder, g2victim);
+        image_cache_name_gone(dev9p.dc, p->client->spoor_devno, g2victim);
     }
     // L1c OwnWrite: unlink changed the parent dir's attrs (nlink/mtime/cvers)
     // -- G3 DOWNGRADE (an unlink cannot edit the parent's mode/uid/gid). The

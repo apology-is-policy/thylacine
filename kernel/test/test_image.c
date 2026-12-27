@@ -577,6 +577,77 @@ void test_image_reclaim_counts_what_it_closes(void) {
     TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "both entries gone");
 }
 
+// A file that lost a name: its idle images go at once, one in use when it is idle and
+// somebody maps anything, and no other file's do.
+void test_image_a_lost_name_lets_the_file_go(void) {
+    keep_reset();
+    struct Spoor *fd = mk_spoor_keep(0xF020, 1), *other = mk_spoor_keep(0xF021, 1);
+    TEST_ASSERT(fd != NULL && other != NULL, "two open files");
+    bool mapped = map_once(fd, 0) && map_once(fd, PAGE_SIZE) && map_once(other, 0);
+    spoor_ref(fd);
+    struct Burrow *used = image_lookup_or_create(fd, 2 * PAGE_SIZE, PAGE_SIZE, /*exec=*/false,
+                                                 BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    if (!used) spoor_clunk(fd);
+    spoor_clunk(fd);
+    spoor_clunk(other);
+
+    image_cache_name_gone('K', 1, 0xF020);              // the same number on another device
+    image_cache_name_gone('J', 0, 0xF020);              // and of another kind
+    int before = image_cache_live_count_for_test();
+    image_cache_name_gone('K', 0, 0xF020);
+    int after = image_cache_live_count_for_test();
+    u32 closed_in_use = g_image_keep_closes;
+    int refs = used ? burrow_handle_count(used) : -1;
+    if (used) burrow_unref(used);                        // idle now
+    int idle = image_cache_live_count_for_test();
+    other = mk_spoor_keep(0xF021, 1);
+    bool next = other && map_once(other, 0);
+    int swept = image_cache_live_count_for_test();
+    u32 closed = g_image_keep_closes;
+    if (other) spoor_clunk(other);
+    int left = image_cache_evict_idle_for_test();
+
+    TEST_ASSERT(mapped && used != NULL, "three idle images and one in use");
+    TEST_EXPECT_EQ(before, 4, "control: another file's name is none of theirs");
+    TEST_EXPECT_EQ(after, 2, "the file's two idle images are gone");
+    TEST_EXPECT_EQ((u64)closed_in_use, 0ull, "the one in use has the file open");
+    TEST_EXPECT_EQ(refs, 2, "and is an entry still");
+    TEST_EXPECT_EQ(idle, 2, "nobody uses it, and nobody has looked");
+    TEST_ASSERT(next, "somebody maps another file");
+    TEST_EXPECT_EQ(swept, 1, "then it goes");
+    TEST_EXPECT_EQ((u64)closed, 1ull, "and its file is closed");
+    TEST_EXPECT_EQ(left, 1, "the other file's image was there all along");
+}
+
+// The mark is the entry's and not the slot's: an image that comes into the slot stays.
+void test_image_a_lost_name_is_not_the_slots(void) {
+    keep_reset();
+    struct Spoor *fd = mk_spoor_keep(0xF030, 1);
+    TEST_ASSERT(fd != NULL, "an open file");
+    struct Burrow *used = image_lookup_or_create(fd, 0, PAGE_SIZE, /*exec=*/false,
+                                                 BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    TEST_ASSERT(used != NULL, "its image");
+    image_cache_name_gone('K', 0, 0xF030);
+    image_cache_name_gone('K', 0, 0xF030);              // a second name of it
+    u32 took = image_cache_test_release();               // marked, and out by another way
+    burrow_unref(used);
+    struct Spoor *next = mk_spoor_keep(0xF030, 2);
+    TEST_ASSERT(next != NULL, "a later file");
+    u64  made0  = image_cache_creates_for_test();
+    bool mapped = map_once(next, 0);
+    bool again  = map_once(next, 0);
+    u64  made   = image_cache_creates_for_test() - made0;
+    int  live   = image_cache_live_count_for_test();
+    spoor_clunk(next);
+    int  left   = image_cache_evict_idle_for_test();
+
+    TEST_EXPECT_EQ(took, 1u, "the marked image left");
+    TEST_ASSERT(mapped && again, "the later file maps, twice");
+    TEST_EXPECT_EQ(made, 1ull, "the second time by the image of the first");
+    TEST_EXPECT_EQ(live, 1, "which stays");
+    TEST_EXPECT_EQ(left, 1, "until it is evicted");
+}
+
 // The reclaim for one session evicts only that device's idle entries.
 void test_image_reclaim_dev_takes_only_its_idle(void) {
     image_cache_evict_idle_for_test();

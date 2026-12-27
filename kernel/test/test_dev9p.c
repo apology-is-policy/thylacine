@@ -8289,6 +8289,57 @@ void test_dev9p_stored_is_a_plain_versioned_file(void) {
     TEST_EXPECT_EQ(fc, 0, "close");
 }
 
+// A program that has run leaves an idle image, which has the file open; the server keeps the
+// bytes of a removed file for as long. The image goes with the name, by unlink and by a
+// rename over it, and stays where the server refuses.
+void test_dev9p_a_removed_files_image_goes(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    (void)image_cache_evict_idle_for_test();
+    struct larder *l = &fx_client()->larder;
+    static const char name[] = "wbfile";
+    int  live[2][3] = { { -1, -1, -1 }, { -1, -1, -1 } };
+    u32  clunks[2]  = { 0, 0 };
+    s64  rc[2][2]   = { { 0, 0 }, { 0, 0 } };
+    bool same = true;
+    const bool was = __atomic_load_n(&fx_client()->cacheable, __ATOMIC_RELAXED);
+    for (u32 ren = 0; ren < 2; ren++) {
+        struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+        if (!o) break;
+        same = same && o->qid.path == M23_PATH && o->devno == fx_client()->spoor_devno;
+        // Only what a server versions is kept as an image; the open above has its own fid.
+        __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+        struct Burrow *b = image_lookup_or_create(o, 0, PAGE_SIZE, /*exec=*/true, PAGE_SIZE, NULL, false);
+        __atomic_store_n(&fx_client()->cacheable, was, __ATOMIC_RELAXED);
+        if (b) burrow_unref(b);
+        else   spoor_clunk(o);
+        live[ren][0] = image_cache_live_count_for_test();
+        larder_dentry_install(l, larder_gen_snapshot(l), root->qid.path, name, sizeof(name) - 1,
+                              M23_PATH, /*negative=*/false);
+        g_unlinkat_fail_ecode = g_renameat_fail_ecode = 13;
+        rc[ren][0]   = ren ? dev9p.rename(root, "new", root, name) : dev9p.unlink(root, name, 0u);
+        live[ren][1] = image_cache_live_count_for_test();
+        g_unlinkat_fail_ecode = g_renameat_fail_ecode = 0;
+        u32 seen     = g_clunk_seen;
+        rc[ren][1]   = ren ? dev9p.rename(root, "new", root, name) : dev9p.unlink(root, name, 0u);
+        live[ren][2] = image_cache_live_count_for_test();
+        clunks[ren]  = g_clunk_seen - seen;
+    }
+    (void)image_cache_evict_idle_for_test();
+    larder_destroy(l);
+    m23_end(root);
+
+    TEST_ASSERT(same, "premise: the image's file is the name's");
+    for (u32 ren = 0; ren < 2; ren++) {
+        TEST_EXPECT_EQ(live[ren][0], 1, "an idle image");
+        TEST_EXPECT_EQ(rc[ren][0], -(s64)T_E_ACCES, "the server refuses");
+        TEST_EXPECT_EQ(live[ren][1], 1, "and it stays");
+        TEST_EXPECT_EQ(rc[ren][1], 0, "the name goes");
+        TEST_EXPECT_EQ(live[ren][2], 0, "and the image with it");
+        TEST_EXPECT_EQ((u64)clunks[ren], 1ull, "which closes the file at the server");
+    }
+}
+
 // A terminal or a socket has no bytes at an offset, so it backs no mapping, whatever
 // size its server gives: ENODEV as Linux has it, and EPERM where code is asked for, whose
 // floor stands before it. The control is the same open as a plain file: it passes all
