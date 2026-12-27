@@ -2248,11 +2248,9 @@ fn a_share_nobody_came_for_ends_with_its_flow() {
         let ring = m.net.slots[at].weft.unwrap();
         assert_eq!(asked[0][..8], ring.share_id.to_le_bytes());
         assert!(!claimed || libthyla_rs::claim(ring.share_id));
-        for fid in [ctl, d] {
-            let t = m.start(p9::P9_TCLUNK, &fid.to_le_bytes());
-            m.wait(t).unwrap();
-        }
-        assert!(m.net.slots[at].weft.is_none());
+        m.close(ctl);
+        m.close(d);
+        assert!(!m.net.slots.get(at).is_some_and(|s| s.weft.is_some()));
         assert!(!libthyla_rs::claim(ring.share_id), "claimed: {claimed}");
         let gone = unsafe { libthyla_rs::t_burrow_protect(ring.ring_va, ring.ring_size, 0, 0) };
         assert_eq!(gone, -12);
