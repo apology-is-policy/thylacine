@@ -1,0 +1,220 @@
+# What a board has: the device tree read right, and one map of its memory
+
+**Draft for review, 2026-12-28, Leda. Reviewer: Astra. No code yet.** Branch `bare-metal`, on main
+71324a138. This is part B1/B2 of the uConsole review (Astra, `docs/uconsole-cm4-review/`), and what
+B3 to B5 stand on. The text of ARCHITECTURE.md that it changes is listed in section 9 and needs the
+operator's approval before this reaches main.
+
+## 1. What is wrong today
+
+Everything below was read in the code at 71324a138; the first two were also run on the host by Astra.
+
+| Where | What it assumes | On a BCM2711 |
+|---|---|---|
+| `lib/dtb.c` `dtb_get_memory` | one tuple of 2+2 cells | two banks of 2+1 cells: finds one absurd size or nothing |
+| `dtb_get_compat_reg_n`, `dtb_for_each_compat_reg` | 2+2 cells, no bus translation, disabled nodes count | wrong GIC address, no UART, no RNG |
+| `mm/phys.c` `phys_init` | one bank; the frame array lies right behind the kernel; reservations never overlap; only kernel, tree and initrd are reserved | hole and firmware's own memory go to the allocator |
+| `mm/phys.c` RAM cap | relative to the bank's start | the direct map is absolute |
+| `arch/arm64/mmu.c` direct map | GiB 1 to 8 as whole blocks, GiB 0 left out | bank 0 unreachable; peripherals at `0xfc000000` mapped as Normal memory |
+| `arch/arm64/mmu.c` identity map | all of the low 4 GiB Normal cacheable, a Device block at `0x09000000` | the CPU may read ahead into peripherals; a Device block over real RAM |
+| `uart.c`, `rtc.c` | PL011 at `0x09000000`, PL031 at `0x09010000` when the tree does not say | both addresses are RAM of bank 0 |
+| `kernel/mmio_handle.c` | the first node of a kind, its first one or two registers | GIC-400 has four frames; GICH and GICV could be claimed by a driver (I-5) |
+| `start.S`, `kernel.ld` | loaded at `0x40080000` | loaded where `config.txt` says |
+
+The first fixture is the operator's own unit and, with the same tuples, a Raspberry Pi 400:
+
+```
+/ #address-cells 2, #size-cells 1      soc 1/1, ranges 7e000000 -> 0_fe000000 + 01800000
+memory@0 reg  0_00000000 3b400000      7c000000 -> 0_fc000000 + 02000000
+              0_40000000 bc000000      40000000 -> 0_ff800000 + 00800000
+cpu-release-addr d8 e0 e8 f0           memreserve: the first 4 KiB
+reserved-memory: two no-map children on one page in the hole; a dynamic reusable 512 MiB request
+```
+
+## 2. What must hold
+
+- **R1.** A page that the allocator gives out lies in one bank, in no reservation, is not page 0, and
+  the direct map reaches it.
+- **R2.** The direct map covers the banks less the `no-map` regions, page for page, and nothing else.
+  No address that is not RAM is ever mapped as Normal memory, for the CPU may read ahead in it.
+- **R3.** No hardware claim (`SYS_MMIO_CREATE`, a PCI window) overlaps a bank or a reservation.
+- **R4.** Before the direct map stands, the CPU can reach the kernel's window, the tree and the
+  console, and nothing else.
+- **R5.** No address of a board is written in the kernel. What the tree does not name is not there.
+  (I-15 without its two exceptions.)
+- **R6.** A tree that contradicts itself stops the boot with a line, before a page is given out. One
+  that only has things we do not know goes on.
+
+R1 to R3 are properties of one data structure, and that is the design: **one map of memory, built
+once from the tree, that the allocator, both page maps and the hardware claims all ask.** Today each
+of the four has its own idea of where RAM is.
+
+## 3. The reader (`lib/dtb.c`)
+
+One function translates, for everybody:
+
+```c
+enum dtb_reg { DTB_REG_OK, DTB_REG_NONE, DTB_REG_BAD };
+enum dtb_reg dtb_node_reg(u32 node, u32 idx, u64 *pa, u64 *size);
+```
+
+It takes the widths from the parent (2 and 1 when they are not given, as the specification says),
+picks tuple `idx`, and carries the address up through every parent's `ranges`. It is
+`node_reg_translated`, which the MSI code has, with an index and three answers.
+
+- An empty `ranges` is identity. A missing one means that the CPU cannot reach the bus: `BAD`.
+- A length that is no multiple of the tuple, an overflow, two ranges that both contain the address, a
+  tuple that leaves its range: `BAD`. A width other than 1 or 2 is `NONE` for this call (PCI's 3 cells
+  and the 0 of a CPU or I2C bus are no CPU addresses).
+- `dtb_get_compat_reg_n` and `dtb_for_each_compat_reg` become callers of it. **They skip a node that
+  is disabled, or whose parent is:** `serial@7e201400` and its three siblings are PL011s that nobody
+  may touch. One caller wants the disabled ones as well, section 7.
+- The header is checked once: `totalsize` at most 2 MiB (the boot protocol's bound), both blocks
+  inside it, every string ended inside its block. A property whose name or data leaves the block ends
+  the walk.
+- It has to run with the MMU off, on Device memory: word loads aligned to four, bytes for strings, as
+  now.
+
+`/hw` shows a program the raw cells, and `libdriver` decodes them with fixed widths in turn. Two
+translators are two truths. **Question to Astra (section 8).**
+
+## 4. The map (`mm/rammap.c`, new, no hardware in it)
+
+```c
+struct ram_range { paddr_t start, end; };              // whole pages, half open
+struct ram_map {
+    struct ram_range bank[RAM_BANKS_MAX];     u32 nbanks;    // sorted, disjoint, not touching
+    struct ram_range held[RAM_HELD_MAX];      u32 nheld;     // sorted, disjoint: never given out
+    struct ram_range nomap[RAM_NOMAP_MAX];    u32 nnomap;    // the part of `held` nobody may map
+};
+```
+
+- **Banks**: every enabled node with `device_type = "memory"`, every tuple. Rounded inwards. Empty
+  tuples are left out (the vendor's source has one for firmware to fill). Banks that touch or overlap
+  become one: a union cannot give a page out twice.
+- **Held**: rounded outwards, a union again, for firmware names the same page more than once (the
+  header's reserve table has page 0, and the four release words lie in it):
+  the header's table; each child of `/reserved-memory` with a `reg`; page 0, which is also the
+  kernel's NULL; the page of each `cpu-release-addr`; the kernel's image and the firmware's rest of
+  its 2 MiB; the tree; the initrd; the early pages of section 5.
+- **A child of `/reserved-memory` without a `reg` is a request, not a place.** It asks an operating
+  system to find room for a Linux driver. Nothing lies there when we start, so it holds nothing. It is
+  named in the log.
+- **`reusable` counts as held.** We have no driver that would hand it back.
+- **What may not overlap**: the kernel's image with the tree, the initrd or any firmware reservation;
+  the tree with the initrd. Each means that somebody was loaded over somebody: the boot stops. A
+  reservation outside every bank is fine (the two NVRAM children lie in the hole).
+- Too many banks or reservations: the boot stops and says which. Never a truncated map.
+
+Questions it answers: is this page RAM, does this range touch a bank or a hold (R3), the next free run
+of at least n pages below a bound, and an iterator over free runs and over mapped runs.
+
+The file takes a list of ranges and knows nothing of trees, so a host program can drive it against a
+bitmap of pages with random banks and holds, millions of them, and planted faults.
+
+## 5. The allocator (`mm/phys.c`, `mm/buddy.c`)
+
+- One zone from the lowest to the highest page of all banks, with one frame array, as now. The pages of
+  a hole have frames that stay `PG_RESERVED`: no block grows over them, because a buddy that is
+  reserved is not free. On the CM4 that is 47.3 MiB of frames, 0.9 of them for the 76 MiB hole.
+- **The array is placed by asking the map**, not put behind the kernel: the lowest free run that holds
+  it. Firmware may have put the initrd right behind the kernel (`followkernel`).
+- The bound becomes absolute: what the direct map can reach, and at most 8 GiB of RAM in all (the
+  kernel stack range is sized by it, `thread.c:216`). RAM past it is left out and named, as now.
+- `phys_total_pages` counts pages of banks and not the span, or the reserve in `capacity_init` would
+  count the hole. `phys_pa_is_ram` and `phys_range_touches_ram` ask the map; the second also sees the
+  holds, for the NVRAM page is no device either.
+- `mem:` in the banner keeps its form with the sum and the first base, so QEMU's line does not change
+  by a letter. A board with more than one bank gets one line more for each.
+
+## 6. The two page maps (`arch/arm64/mmu.c`)
+
+**First, with the MMU off: only what is needed to go on** (R4). Identity for the kernel's window (page
+by page, as now), the 2 MiB blocks that the tree lies in (read only), and one Device block for the
+console when the tree names one. Every other entry stays empty. This needs no map of memory: the
+tree's place comes in `x0` and its size in its header.
+
+**Then, with the MMU on, the direct map from the map of memory** (R2), before `phys_init` needs it:
+1 GiB blocks where the whole GiB is RAM, 2 MiB blocks below that, pages at an edge that falls inside
+a block. Both banks of the CM4 end on 2 MiB. The kernel's window keeps its page tables, so W^X and the
+guard pages hold under this alias too.
+
+- **The tables come from the map** (the lowest free run, held from then on), not from the image: the
+  kernel with the suite has 184 KiB left in its window. They are written through one spare page of the
+  `vmalloc` range, mapped, filled, unmapped, before they are linked. No table is reachable before it is
+  whole, so no break-before-make is owed.
+- QEMU's guests get what they have now, less the addresses past their RAM.
+
+**Three things that a virtual machine forgives and a board does not:**
+
+1. **The caches.** The first tables, the BSS and the relocated pointers are written with the MMU off,
+   so past the cache. The boot protocol lets clean lines of the image's range be in it. They would be
+   read as soon as the caches are on. So: `dc ivac` over the image and its BSS before `SCTLR.M`. That
+   may also be what the note in `dtb_init` describes ("direct-map reads at this point empirically
+   fail"); to be looked at, not assumed.
+2. **The load address.** The high map works only when the load address and the link address agree below
+   2 MiB: `load & 0x1fffff == 0x80000`. Checked at run time, with a halt that a debugger can name.
+   The window may lie in any GiB below 4, and may not cross into the next; today the linker asserts that
+   for `0x40080000` alone. **For the boot package: `kernel_address=0x80000`** (or `0x280000`), for the
+   firmware's default for 64-bit kernels is not that on every version.
+3. **EL2's leftovers.** Firmware enters at EL2 and our guests start at EL1, so `.Lat_el2` is code that
+   has not run (its own comment says so).
+   It leaves `CPTR_EL2` (would trap the kernel's FP state), `MDCR_EL2`, `HSTR_EL2`, and
+   `VPIDR_EL2`/`VMPIDR_EL2` (what `MIDR_EL1` and `MPIDR_EL1` answer from then on) at values that the
+   architecture does not define. All of them are set. **QEMU can run this path today**:
+   `-M virt,virtualization=on` starts the guest at EL2.
+
+## 7. The addresses that are written down
+
+- **Console**: `/chosen/stdout-path`, by path or alias, up to the colon; else the first enabled PL011.
+  Its base is empty until then and output goes to a small ring in the BSS, which is printed when a
+  console comes up and can be read from memory when none does. `kaslr_init` asks right after it has
+  read the header, so every fault test after that point keeps its line. A fault inside the header's
+  own check has none, on QEMU neither.
+  The alias on the uConsole names the auxiliary UART. Its driver is the next piece (B3), with this
+  lookup as its ground. Until then such a board has the ring and no console, and must boot with that.
+- **Clock**: no `arm,pl031`, no clock. `rtc.c` keeps no address.
+- **What the kernel keeps for itself (R3, I-5)**: all registers of all nodes of the kinds it drives,
+  disabled ones too. That closes GICH and GICV on a GIC-400. Our guests have only the first two frames
+  (QEMU 11.1's tree, `gic-version=2`); with `virtualization=on` it has all four, so the test for this
+  runs there. QEMU's tree also names its console (`stdout-path`) and its clock (`arm,pl031`), so
+  nothing changes for it when the written addresses go.
+
+## 8. Questions to Astra
+
+1. **`/hw` and the second translator.** I would add one file to each node that has registers, `regs`:
+   a line for each tuple, `ADDRESS SIZE` in hex, as the kernel translated them. `libdriver` reads that
+   and drops its own arithmetic. Raw `reg` stays. Is that what your board profile wants, or do you need
+   the walk over parents in user space anyway (for `dma-ranges`, clocks, pins)?
+2. Is `kernel_address=0x80000` acceptable for the package, with the tree and the cpio placed above
+   16 MiB?
+3. Does anything of yours need a page from inside a firmware reservation?
+
+## 9. What the operator decides, before main
+
+- ARCHITECTURE.md 5.2 (what the kernel needs of a loader), 6.2 and 6.3 (direct map and frames from the
+  tree's banks), 22.2, and I-15 without its two exceptions. CLAUDE.md's row of I-15 with it.
+- The first board: VISION 4.3, ARCHITECTURE 4.4 and 22.4, ROADMAP 12.1 and PORTABILITY 7 say Pi 400 or
+  Pi 5; the operator has chosen the uConsole CM4. One text for all of them, a commit of its own.
+- `/hw/<node>/regs`, if Astra wants it: a new name that programs see.
+
+## 10. Order of work, each a commit that stands by itself
+
+| | What | Shown by |
+|---|---|---|
+| M0 | Fixtures and the host program over the real `lib/dtb.c` | the CM4 cases are red on main, QEMU's are green |
+| M1 | The reader | CM4, Pi 400, QEMU `virt` with GICv2 and v3; malformed trees; planted faults |
+| M2 | `mm/rammap.c` | random banks and holds against a bitmap; planted faults |
+| M3 | Allocator on the map | kernel suite, odd sizes of guest memory, a fake hole on `virt` |
+| M4 | Both page maps, caches, load address, EL2 | suite with GICv2 and v3; `virtualization=on`; a walk of the finished tables against the map (R2) |
+| M5 | No written addresses, holds of the GIC | fault tests, a tree without a console |
+| M6 | Rehearsal on QEMU's `raspi4b` with a CM4-like tree | a boot as far as that machine goes; what is missing is named |
+
+An adversarial audit follows M5 (`lib/dtb.c`, `mm/phys.c`, `mmu.c` and `start.S` are all trigger
+surfaces) and another whatever its cures touch. Main gets nothing before the suite is whole on `virt`.
+
+**Fixtures**: `tools/host-tests/dtb/*.dts`, written by hand from the scans, no identifiers and no seeds,
+compiled by `dtc` at test time. Host program `tools/test-board-tree.py`. Astra's `probe.c` is its model.
+
+**What this cannot show**: how the real firmware places things, caches that are really stale, and
+whether the ring can be read on the unit. That is the station after this one.
