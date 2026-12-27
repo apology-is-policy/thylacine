@@ -23,6 +23,16 @@ needed the operator.
 
 ---
 
+## 2026-12-27 -- aux: every version leaves a disk behind for the ones after it
+
+A person's disk stays when the system is replaced, so from the beta on a new system has to read what an old one wrote. A test that makes its disk with the build under test cannot see that go wrong. Each version now leaves a disk that its own guest has made and used, and `ls-kept-disk` starts every later build on all of them: an owner logs in, finds the session as it was left, opens the account with the phrase and reads the files.
+
+**What the review was right about.** The scenario left its disk before it had started on it, and passed in the same words with no older disk there as with twenty. Both are a green line that looked at nothing. The disk appears after the last start now, with the versions it was tried with on its page, and `release.sh` asks for that line.
+
+**Numbers.** `ls-kept-disk` passes in 62 s on an image for people, with three starts of its own disk. 18 disks that each lack one thing, or have it wrong, are each red in the check of that thing; the first run had one green, a changed file whose text the scenario never looked at. 34 faults planted in `kept-disk.sh`, its scenario and `release.sh` are each caught.
+
+**Open.** Whether programs that people built with one version's Go run on later ones: nobody has promised it, and it is the operator's to say.
+
 ## 2026-12-27 -- aux: a new version of the system, and the person's disk stays theirs
 
 The system's files have a disk of their own since the last landings, so a newer Mac app can bring new ones and leave the person's disk alone. This is the part in the app. It keeps each version of the system once, makes the person's disk on their own Mac with Stratum's own `stratum-mkfs`, with a key that is drawn there, and an update is one rename of a page that names the version. Before it the disk is cloned, and until the next update the menu offers the way back (votes M148 to M150).
