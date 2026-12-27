@@ -137,7 +137,7 @@ void wait()
         walk.changed = now;
     }
     if (walk.weight >= 0 && weight() > walk.weight + mostWeight) {
-        happened("the browser holds more than " + std::to_string(mostWeight) + " MB");
+        happened("the browser holds " + std::to_string(weight() - walk.weight) + " MB more");
         walk.weight = -1;
     }
     auto& state = page().pageLoadState();

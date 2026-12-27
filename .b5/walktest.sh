@@ -216,7 +216,7 @@ STEPS
 # A Blob's name is the one of its page, and nobody gives it to another: neither while it lives nor when its page has ended.
 run names --taken <<STEPS
 open=$L?shows#then=names&$its => names: sent | web/taken.html?names# | - | 2/2
-back => ~its own \| blob: \| /one/ \| 2/2.* || ~shows: here \| /one/taken\.html\?shows# \| /one/ \| 1/2 \(did not load, -?\d+\)
+back => ~its own \| blob: \| /one/ \| 2/2.* || shows: here | /one/taken.html?shows# | /one/ | 1/2
 STEPS
 # Numbers that are there already, and frames that no page has. The browser goes on, and the list is what it was.
 for w in doubles twins orphans hangs deepens; do run "$w" --taken <<STEPS
@@ -275,8 +275,8 @@ STEPS
 # Back passes over what the website's script has added: the item left says which frame went on. Where the page is not kept its frame is gone, and the
 # item that names it is refused.
 run childs --taken <<STEPS
-open=$L?frames#then=childs&of=$web/taken.html&$its => childs: sent | web/taken.html?came# | - | 5/5 || childs: sent | web/taken.html?came# | - | 4/4
-back => frames: second | /one/taken.html?frames# | /one/ | 2/5 || frames: second | /one/taken.html?frames# | /one/ | 2/4
+open=$L?frames#then=childs&of=$web/taken.html&$its => childs: sent | web/taken.html?came# | - | 4/4
+back => frames: second | /one/taken.html?frames# | /one/ | 2/4
 STEPS
 all
 exit 0

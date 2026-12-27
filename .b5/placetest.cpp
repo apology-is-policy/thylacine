@@ -29,7 +29,7 @@ template<class Place> static unsigned wrongAnswers(bool isLoud)
         IS(false, fresh.isGiven());
         IS(false, fresh.mayHaveShown(url(page)));
         IS(true, fresh.mayHaveShown(url(site)));
-        IS(true, fresh.mayHaveShown(url(ownBlob)));
+        IS(false, fresh.mayHaveShown(url(ownBlob)));
         // Whose Blob it is that comes first, nobody knows.
         fresh.willShow(url(ownBlob), { });
         IS(false, fresh.mayShow(url(page), true));

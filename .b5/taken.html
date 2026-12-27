@@ -66,7 +66,8 @@ const numbersFor = (number, process) => { const both = new BigUint64Array([numbe
 const text64 = body => encodeURIComponent(btoa(String.fromCharCode(...body))), body64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
 const web = `http://localhost:${its.get('port')}/`, up = (n, size) => Math.ceil(n / size) * size;
 const blobSize = (name, words) => {
-    const url = URL.createObjectURL(new Blob(['x']));
+    // A name is given once, so it takes one that nobody has.
+    const url = URL.createObjectURL(new Blob(['x'])).slice(0, -4) + 'beef';
     IPC.sendMessage('Networking', 0, id(name), words(url));
     const reply = IPC.sendSyncMessage('Networking', 0, id('NetworkConnectionToWebProcess_BlobSize'), 2, [{ type: 'URL', value: url }]);
     return Number(reply?.arguments?.[0]?.value ?? -1);
