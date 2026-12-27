@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -106,6 +106,13 @@ behaviour, and exec init.
   test build, which would die under failed probe execs instead. The pool
   never returns to unseeded ([[sub-kernel-content]]), so the check holds for
   every exec after it.
+- **The firmware's seeds wiped after their last reader and before the first
+  program** (2026-12-28). `kaslr_init` and the CSPRNG's two boot collections read
+  `/chosen`'s seeds; the second of those is the strong reseed above. Right after
+  its check `dtb_wipe_seeds` ([[sub-kernel-dtb]]) takes them out of the tree that
+  `/hw` shows. Earlier, the pool would be missing them; behind the suite, whose
+  probes are programs, they would have been readable ([[inv-i16]]). A tree in
+  which it cannot be done stops the boot.
 - **The idle thread before the suite**, because tests block, and a blocking
   thread with nothing else runnable needs somewhere to go.
 - **Console receive and the manager thread after the scheduler**, because the
