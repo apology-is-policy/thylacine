@@ -2549,7 +2549,8 @@ static void late_asks(void *arg) {
 }
 
 void test_p9_closer_late_share_goes_back(void) {
-    enum { OWN, ANOTHERS, FULL, LEGS };
+    // The server's own comes second: the session's one entry has then been round before.
+    enum { ANOTHERS, OWN, FULL, LEGS };
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     struct Proc *server = proc_alloc();
@@ -2596,7 +2597,7 @@ void test_p9_closer_late_share_goes_back(void) {
     u32 shared = 0, took = 0;
     while (shared < WEFT_MAX_SHARES && (id[shared] = weft_share_register(server, v)) != 0) shared++;
     spin_lock(&c->lock);
-    for (u32 i = 0; i < shared; i++) took += c->share_sink(c->share_sink_arg, id[i]) == 0;
+    for (u32 i = 0; i < shared; i++) took += c->share_sink && c->share_sink(c->share_sink_arg, id[i]) == 0;
     spin_unlock(&c->lock);
     const u32 waited_for = p9_closer_jobs_left();
     const u64 pending    = closer_now().pending - base.pending;
