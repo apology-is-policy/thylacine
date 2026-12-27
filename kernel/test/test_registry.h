@@ -1580,6 +1580,7 @@ void test_devctl_procs_rows_whole(void);       // a /ctl/procs row is committed 
 void test_devctl_procs_snapshot(void);        // /ctl/procs: one rendering per open file
 void test_devctl_backs_no_mapping(void);      // /ctl: no mapping keeps a snapshot
 void test_power_words(void);
+void test_power_slow_wire(void);
 void test_power_right(void);
 void test_power_hangup_ends_sessions(void);
 void test_power_login_died(void);

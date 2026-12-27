@@ -84,13 +84,29 @@ static long hangup(const struct Proc *p, enum sessions_end end, long n) {
     return n;
 }
 
+// A line behind all that programs have written so far, in one push: the ring drains while
+// uart_puts is at its bytes, and another CPU's line got in between them. A full ring has
+// room again once what lies in it has gone out. Only when nobody reads that, or programs
+// fill it again at once, does the line go past it.
+static void tell(const char *s) {
+    for (int go = 0; go < 2; go++) {
+        u8 bytes[48];
+        struct cons_diag_line l;
+        cons_diag_line_init(&l, bytes, sizeof bytes);
+        cons_diag_line_puts(&l, s);
+        if (cons_diag_line_emit(&l)) return;
+        if (!cons_kernel_flush()) break;
+    }
+    uart_puts(s);
+}
+
 // What the driver has said last is on the wire before the power goes.
 static long finish(bool reboot) {
-    cons_kernel_flush();
-    uart_puts(reboot ? "power: restarting\n" : "power: switching off\n");
+    tell(reboot ? "power: restarting\n" : "power: switching off\n");
+    (void)cons_kernel_flush();
     uart_tx_drain_sync();
     (void)g_firmware(reboot);
-    uart_puts("power: the firmware refused\n");
+    tell("power: the firmware refused\n");
     return -(long)T_E_OPNOTSUPP;
 }
 

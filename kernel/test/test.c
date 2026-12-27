@@ -3053,6 +3053,7 @@ struct test_case g_tests[] = {
     { "devctl.procs_snapshot",          test_devctl_procs_snapshot,          false, NULL },
     { "devctl.backs_no_mapping",        test_devctl_backs_no_mapping,        false, NULL },
     { "power.words",                     test_power_words,                    false, NULL },
+    { "power.slow_wire",                 test_power_slow_wire,                false, NULL },
     { "power.right",                     test_power_right,                    false, NULL },
     { "power.hangup_ends_sessions",      test_power_hangup_ends_sessions,     false, NULL },
     { "power.login_died",                test_power_login_died,               false, NULL },
