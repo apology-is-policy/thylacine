@@ -4,18 +4,13 @@
 #   /never      takes the question and never answers      /gone   hangs up without an answer
 #   /half?N,MS  after MS sends a page's title and nothing that could be painted, and the rest N seconds later
 #   /act?CODE   a page that runs CODE when it is clicked  /closes?MS   one that closes itself
-#   /restless   one that loads itself again and again     /late?MS   an answer after a while      /stream   a page that never ends
+#   /busy       asks for a load of nothing without a pause      /restless   one that loads itself again and again     /late?MS   an answer after a while      /stream   a page that never ends
 #   /framed?U   a page with http://U in a frame
 #   /cookies    says which cookies came with the question, and gives one that no other site's page may use
-#   /sleeper?N  a long page with a field, whose title says where it stands and what is written there     /once?N   a page the first time, and then nothing
-#   /form       a form, and its answer       /links      links to open beside the page             /find?q=WORDS   says WORDS
+#   /links      links to open beside the page             /find?q=WORDS   says WORDS
 #   /page?TITLE,CODE   a page that runs CODE at once      /to?URL    sends whoever asks there      /frame?N   says "frame N" in the page around it; a click goes to the next
 #   /again?HOW,NAME    a page whose click goes to second.html. Who asks for it once more gets no answer (gone; it comes again after that), or waits for ever (never)
-#   /file?NAME  a file of 17,000 bytes that calls itself NAME       /files     links to files      /many   asks to save six of them
-#   /slowfile   two of ten million bytes, and no more       /cutfile   breaks off after 5,000 of 100,000      /odd   a kind that nobody shows
-#   /secret?N   for "cat" with the password "right"   /secrets   six frames of it        /leaves     a page that wants its user to stay
-# "tls N" is a port where the same is served with a certificate that nobody vouches for.
-import base64, collections, http.server, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
+import collections, http.server, sys, time, urllib.parse
 ASKED = collections.Counter()
 PAGE = '<!doctype html><meta charset="utf-8"><title>%s</title><body style="margin:0;background:#eef4ee">'
 class Site(http.server.SimpleHTTPRequestHandler):
@@ -43,6 +38,8 @@ class Site(http.server.SimpleHTTPRequestHandler):
             ASKED[query] += 1
             if ASKED[query] > 1 and query.startswith('never'): time.sleep(300)
             elif ASKED[query] != 2: self.say(PAGE % 'again' + '<script>onclick = () => location = "/second.html"</script>')
+        elif path == '/nothing': self.send_response(204); self.end_headers()
+        elif path == '/busy': self.say(PAGE % 'busy' + '<a href="/nothing">more</a><script>const a = document.querySelector("a"), c = new MessageChannel; let n = 0; c.port1.onmessage = () => { if (!(++n % 20)) a.click(); c.port2.postMessage(0) }; onload = () => c.port2.postMessage(0)</script>')
         elif path == '/restless': self.say(PAGE % 'restless' + '<script>setTimeout(() => location.reload(), 1)</script>')
         elif path == '/late': time.sleep(float(query) / 1000); self.say('<!doctype html><title>late</title><body style="background:#123456">')
         elif path == '/stream': self.send_response(200); self.send_header('Content-Type', 'text/html'); self.end_headers(); self.wfile.write((PAGE % 'stream' + 'here ' * 1000).encode()); self.wfile.flush(); time.sleep(300)
@@ -50,50 +47,6 @@ class Site(http.server.SimpleHTTPRequestHandler):
         elif path == '/closes': self.say(PAGE % 'closes' + '<script>setTimeout(() => window.close(), Number(location.search.slice(1)))</script>')
         elif path == '/cookies': self.say(PAGE % ('cookies: ' + (self.headers.get('Cookie') or 'none')), ('Set-Cookie', 'strict=1; SameSite=Strict; Path=/'))
         elif path == '/find': self.say(PAGE % ('found: ' + urllib.parse.parse_qs(query.replace('+', '%2B')).get('q', ['nothing'])[0].replace('&', '&amp;')))
-        elif path == '/sleeper':
-            self.say(PAGE % query + '<input id="field" style="position:absolute;left:0;top:0;width:200px;height:30px"><div style="height:4000px"></div>'
-                '<script>setInterval(() => { document.title = `${location.search.slice(1)} at ${Math.round(scrollY)} says ${field.value || "-"}`; }, 100)</script>')
-        elif path == '/once':
-            if query not in seen: seen.add(query); self.say(PAGE % ('once ' + query))
-        elif path == '/form': self.say(PAGE % 'form' + '<form method="post" action="' + self.path + '"><input type="submit" style="position:absolute;left:0;top:0;width:200px;height:30px"></form>')
-        elif path == '/secret':
-            words = base64.b64decode((self.headers.get('Authorization') or 'Basic ').split(' ')[1]).decode()
-            if words == 'cat:right': self.say(PAGE % ('secret ' + words.split(':')[0]))
-            else:
-                body = (PAGE % ('refused ' + (words or 'nobody'))).encode(); self.send_response(401); self.send_header('WWW-Authenticate', 'Basic realm="Your bank%s"' % query)
-                self.send_header('Content-Type', 'text/html'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
-        elif path == '/secrets': self.say(PAGE % 'secrets' + ''.join(f'<iframe src="/secret?{i}"></iframe>' for i in range(6)))
-        elif path == '/stuck': self.say(PAGE % 'stuck' + '<script>onbeforeunload = () => { while (true); }</script>')
-        elif path == '/leaves': self.say(PAGE % 'leaves' + '<script>onbeforeunload = event => { event.preventDefault(); return "Your bank says: stay"; }</script>')
-        elif path == '/words': # "needle" at five places, two in sight and the last in a frame; the page says where it stands and which keys it got
-            self.say(PAGE % 'words' + ''.join(f'<p style="position:absolute;margin:0;left:20px;top:{y}px">a {word} here</p>' for y, word in ((100, 'needle'), (130, 'Needle'), (900, 'needle'), (1700, 'needle')))
-                + '<iframe style="position:absolute;border:0;left:20px;top:2500px;height:100px" srcdoc="<p>a needle here"></iframe><div style="height:3400px"></div>'
-                '<script>all = ""; onscroll = () => document.title = `at ${Math.round(scrollY / 800)}`; onkeydown = event => document.title = `typed ${all += event.key}`</script>')
-        elif path in ('/file', '/slowfile', '/cutfile', '/odd'):
-            name, size, sent = {'/file': (urllib.parse.unquote(query), 17000, 17000), '/slowfile': ('slow.bin', 10000000, 2000000), '/cutfile': ('cut.bin', 100000, 5000), '/odd': (None, 700, 700)}[path]
-            self.send_response(200); self.send_header('Content-Type', 'application/x-odd' if name is None else 'text/plain'); self.send_header('Content-Length', str(size))
-            if name is not None: self.send_header('Content-Disposition', 'attachment; filename="%s"' % name.replace('\\', '\\\\').replace('"', '\\"'))
-            self.end_headers(); self.wfile.write((b'0123456789abcde\n' * (sent // 16 + 1))[:sent]); self.wfile.flush()
-            if path == '/slowfile': time.sleep(300)
-        elif path == '/files':
-            style = 'style="position:absolute;left:20px;top:%dpx;width:300px;height:30px"'
-            self.say(PAGE % 'files' + f'<a {style % 0} href="/file?report.txt">report</a><a {style % 40} download="note: all.txt" id="made">note</a><a {style % 80} target="_blank" href="/file?beside.txt">beside</a>'
-                f'<a {style % 120} href="/slowfile">slow</a><a {style % 160} href="/cutfile">cut</a><a {style % 200} href="/odd">odd</a>'
-                '<script>made.href = URL.createObjectURL(new Blob(["what the page made"], { type: "text/plain" }))</script>')
-        elif path == '/many': self.say(PAGE % 'many' + '<script>onclick = async () => { for (let i = 1; i < 7; ++i) { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([`${i}`])); a.download = `f${i}`; a.click(); await new Promise(yes => setTimeout(yes, 300)); } document.title = "asked"; }</script>')
-        elif path == '/wants': # /wants?KIND: a field for files that covers the page's top; what the page can read of them stands in the title, and then what the server got
-            self.say(PAGE % 'wants' + f'<input id="field" type="file" {query} style="position:absolute;left:0;top:0;width:400px;height:30px;font:16px sans-serif">' + '''<script>
-field.oncancel = () => document.title = "nothing given";
-field.onchange = async () => {
-    const files = [...field.files], words = [];
-    for (const file of files) words.push(`${file.name} ${file.size} ${(await file.text()).slice(0, 20)}`);
-    document.title = words.join(", ") + (field.value.includes("tmp") || files.some(file => file.webkitRelativePath) ? " and where" : "");
-    onclick = async event => { if (event.clientY > 100) document.title = await (await fetch("/took", { method: "POST", body: files[0] })).text(); };
-};</script>''')
-        elif path == '/lists': # N options, or a few of every kind; the control stands at the place Y
-            query, _, y = query.partition(','); many = ''.join(f'<option>number {n + 1}' for n in range(int(query or 0)))
-            self.say(PAGE % 'lists' + f'<select style="position:absolute;left:20px;top:{y or 40}px;width:300px;height:30px" onchange="document.title = `took ${value}`">'
-                + (many or '<option>one<option disabled>two<optgroup label="more"><option>three<option>four</optgroup><hr><option>five') + '</select><a style="position:absolute;left:500px;top:40px;width:300px;height:30px" href="/window.html">a link</a>')
         elif path == '/links':
             port = self.server.server_address[1]; style = 'style="position:absolute;left:20px;top:%dpx;width:300px;height:30px"'
             self.say(PAGE % 'links' + f'<a {style % 0} href="data:text/html,<title>bad</title>">data</a><a {style % 40} href="http://bank.localhost:{port}/cookies">bank</a>'
@@ -101,15 +54,7 @@ field.onchange = async () => {
                 f'<iframe {style % 120} sandbox="allow-popups" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" href="/window.html">free of the box</a>\'></iframe>'
                 f'<iframe {style % 160} sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" href="/window.html">free as the page</a>\'></iframe>')
         else: super().do_GET()
-    def do_POST(self):
-        if self.path == '/took': body = self.rfile.read(int(self.headers.get('Content-Length') or 0)); return self.say('%d bytes %08x' % (len(body), zlib.crc32(body)))
-        self.rfile.read(int(self.headers.get('Content-Length') or 0)); counted[self.path] = counted.get(self.path, 0) + 1; self.say(PAGE % ('answer %d' % counted[self.path] if '?' in self.path else 'answer'))
-counted = { }
-seen = set()
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     def server_bind(self): self.socket.bind(self.server_address); self.server_address = self.socket.getsockname(); self.server_name = 'localhost'; self.server_port = self.server_address[1]
-s = Server(('127.0.0.1', 0), Site); k = tempfile.mkdtemp() + '/k'
-subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', k, '-out', k + 'c', '-days', '2', '-subj', '/CN=evil.localhost', '-addext', 'subjectAltName=DNS:evil.localhost'], check=True, stderr=subprocess.DEVNULL)
-t = Server(('127.0.0.1', 0), Site); c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(k + 'c', k); t.socket = c.wrap_socket(t.socket, server_side=True)
-threading.Thread(target=t.serve_forever, daemon=True).start(); print('tls', t.server_address[1], flush=True); print('port', s.server_address[1], flush=True); s.serve_forever()
+s = Server(('127.0.0.1', 0), Site); print('port', s.server_address[1], flush=True); s.serve_forever()

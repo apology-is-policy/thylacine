@@ -65,11 +65,6 @@ public:
         bool awaitsPicture { false };
         // How often the load that the user asked for last was ended by others and begun again.
         unsigned timesLost { 0 };
-        size_t asleep { 0 };
-        String question;
-        String list;
-        String finder;
-        String files;
     };
     virtual State state() const = 0;
 };
