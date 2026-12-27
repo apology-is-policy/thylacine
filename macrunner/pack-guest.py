@@ -4,6 +4,7 @@ person's system is to start with it (docs/SYSTEM-DISK-DESIGN.md 7; app/src/insta
 
 usage: pack-guest.py [--developer] <build directory> <output directory>
        pack-guest.py --check <output directory> [<text>...]
+       pack-guest.py --digest <output directory> <name>
 
   manifest   the number of the app's build, by which the app knows which of two is the newer one; what the files
              are called, how long they are, and where in them their bytes belong
@@ -23,7 +24,8 @@ down), and neither the accounts' public password nor the test levers' own words 
 tools/people-image.list does not let in. Beside what is packed a file says whom it is for (`for`), and one which commit
 of this repository and of Stratum's it was made from (`from`), for a release to name.
 --check refuses a guest that is not for people in so many words, and one that has the accounts' public
-password or a test lever in it, a ramfs with another file than the list has, or one of the texts (the builder's home)."""
+password or a test lever in it, a ramfs with another file than the list has, or one of the texts (the builder's home).
+--digest says the SHA-256 of one of the files, as it is when it is unpacked."""
 import hashlib
 import importlib.util
 import os
@@ -181,6 +183,13 @@ def take_out(out, name, path):
                 at += int(words[2])
 
 
+def digest_of(out, name):
+    with tempfile.NamedTemporaryFile(prefix="guest.") as f:
+        take_out(out, name, f.name)
+        with open(f.name, "rb") as g:
+            return hashlib.sha256(g.read()).hexdigest()
+
+
 def check(data, texts):
     if not os.path.isfile(data):
         die(f"no {data}")
@@ -210,8 +219,11 @@ def main():
     args = [a for a in args if a != "--developer"]
     if len(args) >= 2 and args[0] == "--check":
         return check(os.path.join(args[1], "data"), args[2:])
+    if len(args) == 3 and args[0] == "--digest":
+        return print(digest_of(args[1], args[2]))
     if len(args) != 2 or any(a.startswith("-") for a in args):
-        die("usage: pack-guest.py [--developer] <build directory> <output directory> | --check <output directory> [<text>...]")
+        die("usage: pack-guest.py [--developer] <build directory> <output directory> | --check <output directory> [<text>...]"
+            " | --digest <output directory> <name>")
     build, out = args
     for _, source in FILES:
         if not os.path.isfile(os.path.join(build, source)):

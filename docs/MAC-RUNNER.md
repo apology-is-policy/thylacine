@@ -1476,14 +1476,16 @@ Size: section 3.6 P4.
   - The feed is a file of a GitHub release whose name stays the same, `mac-feed`, and has one version in it, the
     newest. That version's image is in a release of its own, `mac-<version>`. The operator, who has the key
     (Sparkle's `generate_keys` makes it, once; `sparkle.sh` leaves it in the build directory's `sparkle/bin`),
-    makes both with `macrunner/release.sh <image>` from what `dmg.sh` left. Sparkle's `sign_update` signs, with
+    makes both with `macrunner/release.sh <image> --disk <directory>` from what `dmg.sh` left and from the disk that
+    `ls-kept-disk` made with the same guest, once that guest had started on the disk of every version that is out
+    (`updates/kept-disk.sh fetch` gets those). It goes out with the version for the ones after it (`docs/SYSTEM-DISK-DESIGN.md` 7.7). Sparkle's `sign_update` signs, with
     the key in the operator's keychain; `updates/feed.py` writes the feed, and then reads feed and image as an
     app does, with the key that the app has in it. `release.sh` refuses an app that does not come from one commit
     alone (`bundle.sh` writes the commit into it; a changed file counts against it, and so does one that git does
     not know, or a tree that was at another commit when the build began), a guest that is of another commit or has
     a file server that no commit of Stratum's has (kernel, ramfs and pool each say it), a guest that is not for people, a version that is not higher than the one that is out, and an app
     with another key than the feed that is out is signed with: no app that is out would take it. It refuses as
-    well when something is at the image's address already, since a feed's signature fits one image alone, and
+    well without that disk, or with one of another guest, when something is at the image's address already, since a feed's signature fits one image alone, and
     when the feed's release is there without its feed: then nobody can tell what is out. It publishes nothing.
     Its last lines are one command that does, the image's part first, because the apps look at the feed.
   - **What a signature does not say is when.** Whoever has the network, or the account that the releases are in,

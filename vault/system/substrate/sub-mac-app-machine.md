@@ -29,6 +29,7 @@ code:
   - macrunner/app/test/pack.py
   - macrunner/dmg.sh
   - macrunner/release.sh
+  - macrunner/updates/kept-disk.sh
   - macrunner/updates/feed.py
   - macrunner/updates/into.sh
   - macrunner/updates/sparkle.sh
@@ -330,8 +331,8 @@ command line, where the person's own system comes from, and what is done when ei
   question back that a change has made untrue. Two more
   settings close what Sparkle leaves open: `SUSignedFeedFailureExpirationInterval` 0, without which a feed with a
   bad signature is read after 20 days, and `SURequireFeedBundleIdentifier`, by which another app's feed is none.
-- **`release.sh <image>`** makes a release of an image of `dmg.sh`: a clone of the image and `appcast.xml`, in
-  `release-<version>` of the build directory. It publishes nothing and prints the commands that do.
+- **`release.sh <image> --disk <directory>`** makes a release of an image of `dmg.sh`: a clone of the image, `appcast.xml` and
+  `disk-<version>.tar.xz`, in `release-<version>` of the build directory. It publishes nothing and prints the commands that do.
   `updates/feed.py` has the feed's three sides: it writes one (`make`; `sign_update` of Sparkle's release then
   adds the signature), it tells the newest version of the one that is out, if this app would believe it
   (`newest`), and it reads feed and image as the app will (`check`), with an Ed25519 of its own (RFC 8032) and
@@ -344,6 +345,14 @@ command line, where the person's own system comes from, and what is done when ei
   that git does not know says so, one that was another when the build began too, and a copy without its history says
   nothing): the release's tag goes there. The guest has to be of the same commit, and of one of Stratum's: its kernel, its
   ramfs and its pool each say what they are made of ([[sub-substrate-build]]), and `pack-guest.py` puts that beside them (`from`).
+- **The disk that a version leaves behind** (`docs/SYSTEM-DISK-DESIGN.md` 7.7) is made by `ls-kept-disk` ([[sub-substrate-interactive]]). A release for
+  GitHub has to have one, whose page `kept` names the archive of this app's guest by its SHA-256 (`pack-guest.py --digest`).
+  `updates/kept-disk.sh pack` makes one file of its three, with nothing of whoever packs it, unpacks that again and compares; `fetch` gets
+  those of all versions that are out, and a version without one ends it: a disk that is not there would look like one that starts. It then
+  lists them (`out`), and the scenario starts on that list and nothing else. The page's line `tried` names the versions whose disks the
+  guest has started on; `tried` holds it against what is out when the release is made, and `release.sh` asks that. The first version that
+  counts is one line of the script (`SINCE`). `updates/kept-disk-test.sh` drives the script with a `gh` of its own and the scenario on a
+  stand-in for the machine: a run that fails anywhere leaves no disk to release.
 
 ## Mechanism
 

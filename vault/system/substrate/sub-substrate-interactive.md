@@ -558,7 +558,14 @@ set the console's mode reads right there and wrong on the screen.
 the power button, and the files after the next start. Such an image has no test mode, so Halcyon says
 nothing of its state on the serial line, and a tile's shell cannot write there. The scenario types on
 the machine's keyboard and has the shell tell by `nc` what it has, to a listener inside the
-scenario (`hear`). Expect serves that listener while it waits for the serial line.
+scenario (`lc_session`, `lc_type`, `lc_telling`, `lc_told`). Expect serves that listener while it waits for the serial line.
+
+`ls-kept-disk` holds a build to the disks of the versions before it (`docs/SYSTEM-DISK-DESIGN.md` 7.7). It makes a disk with
+this build and starts on it as on the older ones, in `LS_KEPT_DISKS`, whose keys it puts into the archive as the app does
+(`mkcpio.py --add` to `ramfs-people.cpio`, `THYLACINE_RAMFS_CPIO`). The older ones are those that the page `out` names, each of them, and
+without that page nothing starts; `LS_KEPT_DISKS=none` tries none, says so at the end, and shows only that the build reads its own. The
+new disk is left (`LS_KEEP_DISK`) after the last start, with the names of the versions that were tried on its page. A picture that a
+failing scenario takes has the scenario's name and its pid.
 
 ## Performance
 

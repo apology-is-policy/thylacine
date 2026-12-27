@@ -252,6 +252,21 @@ It has to be read by every later one: Stratum's pool, and corvus's identities, c
 mark, aurora's config, and Halcyon's and nora's files in a home. The pool of each version that was given out is kept as a file of
 its release, founded and with a home in it. A scenario starts every later build on each of them.
 
+The scenario is `ls-kept-disk`, on the image for people. It makes such a disk with the build that it is run on: the console's theme, an owner with a key for
+`imperium`, the session's theme and a layout, a tree of files, a script for the start of the session, a changed file of the system's. `LS_KEEP_DISK` names a
+directory to leave it in: `pool.img`, `pool.key`, and the page `kept`, which says which archive made it, who the owner is with all their secrets, what
+the disk `has`, and with which older disks the build was `tried`. Before that it starts three times on a copy of each: the owner logs in and changes something; the
+session is as it was left; the phrase opens the account, and what both builds have written is there. Its own disk comes first. A check that fails on that one says
+nothing of an older one. The directory appears after the last start, so a run that fails leaves none.
+
+`macrunner/updates/kept-disk.sh fetch` gets the disk of each version that is out, and ends with an error if one has none. Then it writes the page `out`, which names
+those versions. The scenario starts nothing without that page, with a disk missing, or with one there that the page does not name; the word `none` in
+`LS_KEPT_DISKS` says that no older one is meant, and goes on the new disk's page as such. `release.sh` takes the directory (`--disk`), makes one file of it for the
+release, and makes no release for people without it, with a disk that another guest has made, or when a version is out by then that is not on the page's line `tried`.
+
+What a disk has is on its page, so a later scenario can put more on its own and ask an older one for what that has. A thing on the page that the scenario does not
+know is a failure, and so is one that it did not look at. What the first version's disk has, every later one has to have. Not kept are programs that people built with an older Go: which of those a newer kernel has to run is a promise that nobody has made yet.
+
 ## 8. What proves it
 
 - The build: a path on the wrong disk, a path that no rule knows, and a name on both disks each end it. The three are planted in the host test.
@@ -271,4 +286,4 @@ whoever has authority through `imperium` may put files into the pool's own direc
 ## 10. Order
 
 1. Stratum: the slot's page and the path (Stratum's main, 595d6ff8). 2. The build's two pools and `run-vm.sh`. 3. joey: the second server, the check, the binds.
-Steps 2 and 3 land together. 4. The harness and the app attach the disk. 5. The app's versions, the copy and the way back (7.1 to 7.5; 7.6 is not built). 6. The kept pools.
+Steps 2 and 3 land together. 4. The harness and the app attach the disk. 5. The app's versions, the copy and the way back (7.1 to 7.5; 7.6 is not built). 6. The kept pools (7.7).

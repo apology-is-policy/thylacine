@@ -87,21 +87,13 @@ proc name_and_passphrase {phase} {
 proc act_on_the_system {phase} {
     lc_send "touch /thylacine-version"
     lc_expect "'/thylacine-version': permission denied" "a file of the system's is not the owner's ($phase)"
-    lc_send "imperium dac"
     if {$::KEY eq ""} {
+        lc_send "imperium dac"
         lc_expect "imperium: not eligible for the imperium level" "without a second key there is no imperium ($phase)"
         lc_pass "ls-first-start: an owner who went without a second key has no imperium"
         return
     }
-    lc_expect "as pid" "the request is posted ($phase)"
-    lc_raw_send "\001b" "the SAK"
-    lc_expect "cons: SAK (episode)" "the trusted path opens ($phase)"
-    lc_expect "imperium key: " "the key is asked for ($phase)"
-    lc_raw_send "$::KEY\r" "the second key"
-    lc_expect "Authority conferred to the requesting process." "the second key is the right one ($phase)"
-    lc_raw_send "\r" "Enter closes the panel"
-    lc_expect "imperium: conferred" "the grant is redeemed ($phase)"
-    lc_expect "Thylacine textual shell" "the elevated shell ($phase)"
+    lc_imperium $::KEY $phase
     lc_send "echo by-the-owner >> /thylacine-version; tail -n 1 /thylacine-version | tr a-z A-Z"
     lc_expect "BY-THE-OWNER" "a file of the system's is written to ($phase)"
     lc_send "exit"
@@ -109,65 +101,11 @@ proc act_on_the_system {phase} {
     lc_pass "ls-first-start: the second key gives a shell that acts on the system"
 }
 
-# How many scan lines of the screen hold something left of column 92, and how many right of it.
-# No line of the questions is that long.
-proc picture {} {
-    set ppm [file rootname [lc_pool]].ppm
-    file delete -force $ppm
-    if {[catch {exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] -P $ppm}]} { return {0 0} }
-    set f [open $ppm rb]; set p [read $f]; close $f
-    if {![regexp {^P6\s+([0-9]+)\s+([0-9]+)\s+255\s} $p head w h]} { return {0 0} }
-    set x [expr {92 * 10 * 3}]
-    set row [expr {$w * 3}]
-    set ground [string repeat [binary format c3 {14 12 12}] $w]
-    set left 0; set right 0
-    for {set y 0} {$y < $h} {incr y} {
-        set line [string range $p [expr {[string length $head] + $y * $row}] [expr {[string length $head] + ($y + 1) * $row - 1}]]
-        if {[string range $line 0 [expr {$x - 1}]] ne [string range $ground 0 [expr {$x - 1}]]} { incr left }
-        if {[string range $line $x end] ne [string range $ground $x end]} { incr right }
-    }
-    return [list $left $right]
-}
-
-# The questions stand on the screen as they do on the serial line, whose text ends its lines itself.
-proc must_stand_left {phase} {
-    for {set i 0} {$i < 60} {incr i} {
-        if {[lindex [picture] 0] >= 100} {
-            after 500
-            lassign [picture] left right
-            if {$left < 100} { continue }
-            if {$right} { lc_fail "$right scan lines of the questions stand at the right edge of the screen ($phase)" }
-            lc_step "the questions begin at the left edge of the screen, $left scan lines ($phase)"
-            return
-        }
-        after 250
-    }
-    lc_fail "the questions are not on the screen ($phase)"
-}
-
-# The console's own panel: the next theme. Its ground is on the screen at once, and aurora saves with it.
-proc another_theme {phase} {
-    foreach chord {f10 right esc} {
-        if {[catch {exec $::lc_repo/tools/qmp-sendtext.sh -s [lc_qmp_sock] -k $chord} err]} { lc_fail "the key $chord: $err ($phase)" }
-        after 700
-    }
-    set ppm [file rootname [lc_pool]].ppm
-    for {set i 0} {$i < 20} {incr i} {
-        file delete -force $ppm
-        if {![catch {
-            exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] -P $ppm
-            exec python3 $::lc_repo/tools/ppm-colorfrac.py $ppm F1EAE0 0.3 1
-        }]} { lc_step "the console has another theme ($phase)"; return }
-        after 500
-    }
-    lc_fail "the console keeps its theme ($phase)"
-}
-
 # ---------- boot 1 ----------
 lc_boot
 must_ask "boot 1" "empty"
-must_stand_left "boot 1"
-another_theme "boot 1"
+lc_questions_stand "boot 1"
+lc_console_theme "boot 1"
 answer "name: " "ada lovelace" "a name"
 lc_expect "no blanks and no accents" "a name with a blank is refused"
 answer "name: " "system" "a name again"
