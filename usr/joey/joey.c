@@ -9140,7 +9140,7 @@ static int joey_main(void) {
     // (pre-pivot devramfs), so it runs here alongside the other pouch probes.
     {
         static const char phsp_name[] = "pouch-hello-spawn";
-        static const char phsp_expect[] = "group new/joined/none, 4 refusals -- ALL SPAWN TESTS PASS";
+        static const char phsp_expect[] = POUCH_CENSUS_SPAWN;
         if (pouch_smoke_one(phsp_name, sizeof(phsp_name) - 1,
                             phsp_expect, sizeof(phsp_expect) - 1) != 0) {
             t_putstr("joey: /pouch-hello-spawn FAILED (CL-1b posix_spawn/wait regression)\n");

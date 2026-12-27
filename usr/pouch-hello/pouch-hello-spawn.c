@@ -36,6 +36,8 @@
 #include <spawn.h>
 #include <sys/wait.h>
 
+#include "pouch-census.h"
+
 extern char **environ;
 
 static int fail(const char *why, int extra) {
@@ -485,9 +487,6 @@ int main(int argc, char **argv) {
 	bad |= env_leg(left == -1 && errno == ECHILD, "root refusal made a child", (int)left, errno);
 	if (bad) return 1;
 
-	printf("pouch-hello-spawn: pipe+spawn+wait ok; WEXITSTATUS ok=0 fail=3; "
-	       "env block/environ/empty ok, 4 refusals; cwd 5 places, 1 search, 7 refusals; "
-	       "group new/joined/none, 4 refusals; root none/own, 4 refusals -- "
-	       "ALL SPAWN TESTS PASS\n");
+	printf("%s\n", POUCH_CENSUS_SPAWN);
 	return 0;
 }
