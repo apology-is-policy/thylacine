@@ -205,8 +205,8 @@ void test_weft_share_owner_gc(void) {
 void test_weft_share_given_back(void) {
     enum { MAPPED, UNMAPPED, CLAIMED, ANOTHERS, LEGS };
     struct test_retained was = test_retained_now();
-    struct Proc *netd = make_proc();
-    TEST_ASSERT(netd != NULL, "proc_alloc failed");
+    struct Proc *netd = make_proc(), *other = make_proc();
+    TEST_ASSERT(netd != NULL && other != NULL, "proc_alloc failed");
     netd->caps = CAP_HW_CREATE;
     const u64 me = proc_stripes(netd);
     const u32 base = __atomic_load_n(&netd->as->page_count, __ATOMIC_ACQUIRE);
@@ -216,6 +216,8 @@ void test_weft_share_given_back(void) {
     u64  freed[LEGS];
     bool left[LEGS];
     proc_test_link(netd);                // a refund looks for the space among the Procs
+    proc_test_link(other);               // and finds this one's before it
+    const u32 had = other->as->page_count += 8;
     for (int leg = 0; leg < LEGS; leg++) {
         va[leg] = sys_burrow_attach_for_proc(netd, PAGE_SIZE);
         id[leg] = va[leg] > 0 ? sys_weft_share_for_proc(netd, (u64)va[leg], PAGE_SIZE) : -1;
@@ -236,7 +238,11 @@ void test_weft_share_given_back(void) {
         if (leg != UNMAPPED) (void)sys_burrow_detach_for_proc(netd, (u64)va[leg], PAGE_SIZE);
     }
     const u32 end = __atomic_load_n(&netd->as->page_count, __ATOMIC_ACQUIRE) - base;
+    const u32 others = had - other->as->page_count;
+    other->as->page_count -= 8;
+    proc_test_unlink(other);
     proc_test_unlink(netd);
+    drop_proc(other);
     drop_proc(netd);
 
     const u32 one = (u32)burrow_backing_pages(PAGE_SIZE);
@@ -251,6 +257,7 @@ void test_weft_share_given_back(void) {
     TEST_ASSERT(left[ANOTHERS], "another server cannot give it back");
     TEST_EXPECT_EQ(holds[ANOTHERS], 1, "nor touch its hold");
     TEST_EXPECT_EQ((u64)end, (u64)0, "everything is paid back");
+    TEST_EXPECT_EQ((u64)others, (u64)0, "to the space that paid");
     TEST_ASSERT(test_retained_same(&was), "and the sharer's account has no claim left");
 }
 
