@@ -2,13 +2,19 @@
 // these two lines or hangs from them and breaks the line above the page, which no page can paint.
 #pragma once
 
+#include "Clipboard.h"
 #include "Colors.h"
+#include "Downloads.h"
+#include "Finder.h"
 #include "LineEdit.h"
+#include "Menu.h"
 #include "Screen.h"
 #include "Tab.h"
 #include <WebCore/Region.h>
 #include <map>
+#include <wtf/Deque.h>
 #include <wtf/MonotonicTime.h>
+#include <wtf/RunLoop.h>
 
 namespace Boosty {
 
@@ -29,12 +35,16 @@ private:
     static constexpr int tabLine = 28;
     static constexpr int addressLine = 34;
     static constexpr int pageTop = tabLine + addressLine;
-    // Every page takes a process, and the engine ends the browser when it cannot make one more thing that it needs.
-    static constexpr size_t mostTabs = 24;
+    // Every page takes a process, and the engine ends the browser when it cannot make one more thing that it needs. Beyond this many, tabs that the user
+    // has not looked at for the longest time are put aside.
+    static constexpr unsigned mostProcesses = 24;
+    // When none of them can be put aside, this many more, and then no other tab.
+    static constexpr unsigned spareProcesses = 6;
+    static constexpr size_t mostTabs = 100;
     // Some of the places stay the user's, whatever the pages open.
-    static constexpr size_t mostTabsForPages = 20;
+    static constexpr size_t mostTabsForPages = 80;
 
-    enum class Place : uint8_t { Nowhere, Tab, NewTab, Back, Forward, Reload, Field, Notice, Page };
+    enum class Place : uint8_t { Nowhere, Tab, NewTab, TabsBefore, TabsBehind, Back, Forward, Reload, Field, Notice, Sheet, Finder, Files, Page };
     struct Hit {
         Place place { Place::Nowhere };
         size_t tab { 0 };
@@ -46,7 +56,7 @@ private:
         Tab::Number tab { 0 };
         unsigned page { 0 }; // of the tab: Tab::pagesSoFar()
         char32_t character { 0 };
-        bool isInField { false };
+        bool isInField { false }; // the address line's, the finder's, or that of a question
     };
 
     // ScreenClient
@@ -62,6 +72,8 @@ private:
     Tab* openTabFor(Tab& opener, WKPageConfigurationRef) final;
     void openBehind(Tab& opener, WKURLRequestRef) final;
     void tabAsksToClose(Tab&) final;
+    void fileComes(Tab&, WKDownloadRef) final;
+    void filesChanged();
     void tell(Tab&, const String&, Until = Until::UserActs) final;
 
     Tab* current() const { return m_current < m_tabs.size() ? m_tabs[m_current].get() : nullptr; }
@@ -74,6 +86,10 @@ private:
     void closeTab(size_t);
     // The tab that the user comes to when this one is closed.
     size_t neighbourOf(size_t) const;
+    unsigned processes() const;
+    void makeRoom();
+    Tab* nextToSleep() const;
+    void wakeCurrent();
     // The page that has input still gets the end of it.
     void sendRelease(uint16_t place, const Held&);
     void updateStates();
@@ -81,11 +97,39 @@ private:
     void letGoOfButton();
     void updateTitle();
 
+    // The line of tabs: what is to be seen of it, how long it is, and where the one to be seen begins in it.
+    IntRect stripRect() const;
+    int lengthOfTabs() const;
+    int leftOfTabs() const;
+    void moveTabs(int pixels);
     IntRect tabRect(size_t) const;
     IntRect newTabRect() const;
     IntRect fieldRect() const;
     IntRect fieldTextRect() const;
     IntRect noticeRect() const;
+    IntRect sheetRect() const;
+    void damageSheet();
+    IntRect finderRect() const;
+    void damageFinder();
+    void find();
+    void findAgain(bool isBackwards);
+    void closeFinder();
+    void lookAfterFinder();
+    void finderDid(Finder::Did);
+    void wordsWereFound(Tab&, const String& words, unsigned count, int index) final;
+    bool finderGetsKeys() const { return m_finder && m_finder->hasKeys() && !m_isEditing; }
+    bool pageGetsKeys() const { return !m_isEditing && !finderGetsKeys(); }
+    void pageOffers(Tab&, Vector<MenuItem>&&, int chosen, const IntRect&) final;
+    void pageTakesBack(Tab&) final;
+    void menuWasAsked(Tab&, const String& link, bool isEditable) final;
+    void openMenu(Tab&, Vector<MenuItem>&&, int chosen, const IntRect& anchor, bool isOfPage, Menu::Answer&&);
+    void closeMenu();
+    void menuDid(Menu::Did);
+    void lookAfterMenu();
+    void openLinkAt(Tab&, const IntPoint&);
+    void command(Tab&, ASCIILiteral, const Clipboard::Content& = { });
+    void sheetDid(Sheet::Did);
+    void closeByUser(size_t index);
     IntRect pageRect() const;
     Hit hitTest(IntPoint) const;
 
@@ -96,6 +140,23 @@ private:
     void handleButton(const Event&);
     void sendMouse(Tab&, const Event&, int type);
     void sendWheel(const Event&);
+
+    // The line of text that gets the keys, null for none.
+    struct Field {
+        const LineEdit* edit { nullptr };
+        bool isSecret { false };
+    };
+    Field fieldWithKeys() const;
+    void fieldDid(const Event&);
+    void copy(const String&);
+    void pageCopied(const String&);
+    void awaitCopyOf(Tab&);
+    void paste(Clipboard::Pasted&& then);
+    void askClipboard();
+    void pasteTakesLong();
+    void pasted(Clipboard::Content&&);
+    void tellOfClipboard(Clipboard::Trouble);
+    bool isLastCopyOfPage(const Clipboard::Content& content) const { return content.which && content.which == m_lastCopyOfPage; }
 
     void tellWhatIsAwaited();
     void tellOfSilence();
@@ -120,12 +181,36 @@ private:
     WKRetainPtr<WKPageConfigurationRef> m_configuration;
     Colors m_colors;
     std::unique_ptr<Screen> m_screen;
+    // A file outlives the tab that it came with.
+    Downloads m_files { [this] { filesChanged(); } };
+    // The user has heard that a file is on its way still, and that it ends with the window.
+    bool m_isToldOfFiles { false };
     Vector<std::unique_ptr<Tab>> m_tabs;
     size_t m_current { 0 };
+    int m_leftOfTabs { 0 };
+    RunLoop::Timer m_roomTimer;
+    RunLoop::Timer m_wakeTimer;
     String m_title;
     String m_notice;
     // It says that a page is awaited, and goes with that.
     Until m_noticeUntil { Until::UserActs };
+    IntRect m_sheetRect; // as it was painted
+    std::unique_ptr<Finder> m_finder;
+    Tab::Number m_finderTab { 0 };
+    unsigned m_finderPage { 0 };
+    IntRect m_finderRect; // as it was painted
+    String m_wordsLookedFor { emptyString() };
+    std::unique_ptr<Menu> m_menu;
+    Tab::Number m_menuTab { 0 };
+    unsigned m_menuPage { 0 };
+    bool m_isMenuOfPage { false }; // a <select>'s
+    // A click with the right button has gone to a page, and no menu has come of it yet.
+    struct Awaited {
+        Tab::Number tab { 0 };
+        unsigned page { 0 };
+        IntPoint position;
+    };
+    std::optional<Awaited> m_menuAwaited;
 
     Picture m_picture;
     IntSize m_size;
@@ -138,6 +223,19 @@ private:
     bool m_isUntouched { false };
     int m_fieldScroll { 0 };
     bool m_isActive { true };
+
+    // What a key or a command pastes is asked for first. Until the answer is here, all that the user does waits behind it, so that it comes in their order.
+    Clipboard::Pasted m_pasteThen;
+    Deque<Event> m_waiting;
+    RunLoop::Timer m_pasteTimer;
+    unsigned m_pastes { 0 };
+    bool m_isClipboardAsked { false };
+    String m_wordsBehindPaste;
+    // Pages that have been told to copy and have not come to it, and how many of them are waited for no more.
+    unsigned m_copiesUnderWay { 0 };
+    unsigned m_lateCopies { 0 };
+    unsigned m_copiesOfPages { 0 };
+    uint64_t m_lastCopyOfPage { 0 };
 
     std::map<uint16_t, Held> m_held;
     Place m_pressed { Place::Nowhere };

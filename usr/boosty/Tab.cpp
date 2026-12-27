@@ -2,17 +2,32 @@
 #include "Tab.h"
 
 #include <WebKit/WKBackForwardListRef.h>
+#include <WebKit/WKAuthenticationChallenge.h>
+#include <WebKit/WKAuthenticationDecisionListener.h>
+#include <WebKit/WKCredential.h>
 #include <WebKit/WKErrorRef.h>
 #include <WebKit/WKFramePolicyListener.h>
+#include <WebKit/WKURLResponse.h>
 #include <WebKit/WKNavigationActionRef.h>
 #include <WebKit/WKNavigationResponseRef.h>
+#include <WebKit/WKContextMenuListener.h>
+#include <WebKit/WKHitTestResult.h>
+#include <WebKit/WKMutableArray.h>
 #include <WebKit/WKPage.h>
+#include <WebKit/WKPageContextMenuClient.h>
+#include <WebKit/WKPageFindThylacine.h>
+#include <WebKit/WKPageListThylacine.h>
 #include <WebKit/WKPageNavigationClient.h>
 #include <WebKit/WKPagePrivate.h>
 #include <WebKit/WKPagePrivatePlayStation.h>
 #include <WebKit/WKPagePrivateThylacine.h>
 #include <WebKit/WKPageStateClient.h>
+#include <WebKit/WKArray.h>
+#include <WebKit/WKFrame.h>
+#include <WebKit/WKOpenPanelParametersRef.h>
 #include <WebKit/WKPageUIClient.h>
+#include <WebKit/WKProtectionSpace.h>
+#include <WebKit/WKSecurityOriginRef.h>
 #include <WebKit/WKString.h>
 #include <WebKit/WKURL.h>
 #include <WebKit/WKURLRequest.h>
@@ -30,7 +45,7 @@ static constexpr size_t longestTitle = 1000;
 // curl's numbers, which it does not change.
 enum CurlError { NoSuchName = 6, NoConnection = 7, PartialFile = 18, TimedOut = 28, NoSecureConnection = 35, TooManyRedirects = 47, GotNothing = 52, SendError = 55, ReceiveError = 56, NotProven = 60 };
 
-static String toString(WKStringRef string, size_t longest = std::numeric_limits<unsigned>::max() / 2)
+String toString(WKStringRef string, size_t longest)
 {
     if (!string)
         return emptyString();
@@ -40,9 +55,14 @@ static String toString(WKStringRef string, size_t longest = std::numeric_limits<
     return String { spanReinterpretCast<const char16_t>(buffer.span().first(length)) };
 }
 
-static String toString(WKRetainPtr<WKURLRef>&& url, size_t longest = std::numeric_limits<unsigned>::max() / 2)
+String toString(WKRetainPtr<WKURLRef>&& url, size_t longest)
 {
     return url ? toString(adoptWK(WKURLCopyString(url.get())).get(), longest) : emptyString();
+}
+
+static WKRetainPtr<WKStringRef> toWK(const String& string)
+{
+    return adoptWK(WKStringCreateWithUTF8CString(string.utf8().data()));
 }
 
 static WKRetainPtr<WKURLRef> toWK(const URL& url)
@@ -107,7 +127,9 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
     , m_askTimer(RunLoop::mainSingleton(), "Boosty: whether the page answers"_s, [this] {
         if (!isAwaited())
             return m_askTimer.stop();
-        WKPageAskForAnswer(page());
+        // A page that has asked something waits, and gives no answer to anything else.
+        if (!m_sheet)
+            WKPageAskForAnswer(page());
     })
     , m_hasPage(opener)
     , m_silenceTimer(RunLoop::mainSingleton(), "Boosty: a page does not answer"_s, [this] { processIsSilent(); })
@@ -134,15 +156,27 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
     };
     WKViewSetViewClient(m_view.get(), &viewClient.base);
 
-    WKPageNavigationClientV1 navigationClient { };
-    navigationClient.base.version = 1;
+    WKPageNavigationClientV3 navigationClient { };
+    navigationClient.base.version = 3;
     navigationClient.base.clientInfo = this;
     navigationClient.decidePolicyForNavigationAction = [](WKPageRef, WKNavigationActionRef action, WKFramePolicyListenerRef listener, WKTypeRef, const void* info) {
         auto& tab = from(info);
+        if (WKNavigationActionShouldPerformDownload(action)) {
+            auto request = adoptWK(WKNavigationActionCopyRequest(action));
+            if (URL url { toString(adoptWK(WKURLRequestCopyURL(request.get()))) }; !url.protocolIsFile())
+                return WKFramePolicyListenerUse(listener); // the engine makes a download of it
+            WKFramePolicyListenerIgnore(listener);
+            return tab.m_client.tell(tab, "This file is on this computer already."_s);
+        }
         auto type = WKNavigationActionGetNavigationType(action);
         if (type == kWKFrameNavigationTypeFormResubmitted) {
-            WKFramePolicyListenerIgnore(listener);
-            return tab.m_client.tell(tab, "This page was the answer to a form. To see it again, send the form again."_s);
+            return tab.ask({ "This page was the answer to a form."_s, { }, "To see it again, the form has to be sent again, and what it did may happen a second time."_s, { }, "Send again"_s, "Not now"_s, false,
+                [listener = WKRetainPtr { listener }, &tab](Answer&& answer) {
+                    if (answer.isYes)
+                        return WKFramePolicyListenerUse(listener.get());
+                    WKFramePolicyListenerIgnore(listener.get());
+                    tab.leaveRequest();
+                } });
         }
         if (type == kWKFrameNavigationTypeLinkClicked && WKNavigationActionIsForPageOfItsOwn(action)) {
             WKFramePolicyListenerIgnore(listener);
@@ -155,11 +189,25 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
         WKFramePolicyListenerUse(listener);
     };
     navigationClient.decidePolicyForNavigationResponse = [](WKPageRef, WKNavigationResponseRef response, WKFramePolicyListenerRef listener, WKTypeRef, const void* info) {
-        if (WKNavigationResponseCanShowMIMEType(response))
+        auto what = adoptWK(WKNavigationResponseCopyResponse(response));
+        if (WKNavigationResponseCanShowMIMEType(response) && !WKURLResponseIsAttachment(what.get()))
             return WKFramePolicyListenerUse(listener);
+        if (URL url { toString(adoptWK(WKURLResponseCopyURL(what.get()))) }; !url.protocolIsFile())
+            return WKFramePolicyListenerDownload(listener);
         WKFramePolicyListenerIgnore(listener);
         auto& tab = from(info);
-        tab.m_client.tell(tab, "Boosty cannot show a file of this kind, and it cannot save files yet."_s);
+        tab.m_client.tell(tab, "Boosty cannot show a file of this kind."_s);
+    };
+    navigationClient.navigationActionDidBecomeDownload = [](WKPageRef, WKNavigationActionRef, WKDownloadRef download, const void* info) {
+        auto& tab = from(info);
+        tab.m_client.fileComes(tab, download);
+    };
+    navigationClient.navigationResponseDidBecomeDownload = [](WKPageRef, WKNavigationResponseRef, WKDownloadRef download, const void* info) {
+        auto& tab = from(info);
+        tab.m_client.fileComes(tab, download);
+    };
+    navigationClient.didReceiveAuthenticationChallenge = [](WKPageRef, WKAuthenticationChallengeRef challenge, const void* info) {
+        from(info).askForLogin(challenge);
     };
     navigationClient.didCommitNavigation = [](WKPageRef, WKNavigationRef navigation, WKTypeRef, const void* info) {
         from(info).pageCame(navigation);
@@ -196,8 +244,8 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
     };
     WKPageSetPageStateClient(page(), &stateClient.base);
 
-    WKPageUIClientV6 uiClient { };
-    uiClient.base.version = 6;
+    WKPageUIClientV7 uiClient { };
+    uiClient.base.version = 7;
     uiClient.base.clientInfo = this;
     uiClient.createNewPage = [](WKPageRef, WKPageConfigurationRef configuration, WKNavigationActionRef action, WKWindowFeaturesRef, const void* info) -> WKPageRef {
         auto& tab = from(info);
@@ -210,15 +258,233 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
         WKRetain(opened->page());
         return opened->page();
     };
+    uiClient.runJavaScriptAlert = [](WKPageRef, WKStringRef words, WKFrameRef, WKSecurityOriginRef origin, WKPageRunJavaScriptAlertResultListenerRef listener, const void* info) {
+        from(info).askForPage(origin, words, { { }, { }, { }, { }, "Go on"_s, { }, false, [listener = WKRetainPtr { listener }](Answer&&) {
+            WKPageRunJavaScriptAlertResultListenerCall(listener.get());
+        } });
+    };
+    uiClient.runJavaScriptConfirm = [](WKPageRef, WKStringRef words, WKFrameRef, WKSecurityOriginRef origin, WKPageRunJavaScriptConfirmResultListenerRef listener, const void* info) {
+        from(info).askForPage(origin, words, { { }, { }, { }, { }, "Yes"_s, "No"_s, false, [listener = WKRetainPtr { listener }](Answer&& answer) {
+            WKPageRunJavaScriptConfirmResultListenerCall(listener.get(), answer.isYes);
+        } });
+    };
+    uiClient.runJavaScriptPrompt = [](WKPageRef, WKStringRef words, WKStringRef text, WKFrameRef, WKSecurityOriginRef origin, WKPageRunJavaScriptPromptResultListenerRef listener, const void* info) {
+        from(info).askForPage(origin, words, { { }, { }, { }, { { { }, toString(text, longestShown), false } }, "Send"_s, "Send nothing"_s, false, [listener = WKRetainPtr { listener }](Answer&& answer) {
+            // Null is what a page gets that was refused, and not the empty text.
+            WKPageRunJavaScriptPromptResultListenerCall(listener.get(), answer.isYes ? toWK(answer.fields[0]).get() : nullptr);
+        } });
+    };
+    // The page's own words for it are not shown: no user ever knew whose they were.
+    uiClient.runBeforeUnloadConfirmPanel = [](WKPageRef, WKStringRef, WKFrameRef, WKPageRunBeforeUnloadConfirmPanelResultListenerRef listener, const void* info) {
+        auto& tab = from(info);
+        tab.ask({ "This page may hold something that you have not saved."_s, { }, { }, { }, "Leave it"_s, "Stay"_s, false, [listener = WKRetainPtr { listener }, &tab](Answer&& answer) {
+            if (!answer.isYes) {
+                // What it was to be left for is not wanted any more, or it would be begun again.
+                tab.m_isClosing = false;
+                tab.leaveRequest();
+            }
+            WKPageRunBeforeUnloadConfirmPanelResultListenerCall(listener.get(), answer.isYes);
+        } });
+    };
+    uiClient.runOpenPanel = [](WKPageRef, WKFrameRef frame, WKOpenPanelParametersRef parameters, WKOpenPanelResultListenerRef listener, const void* info) {
+        auto& tab = from(info);
+        URL url { toString(adoptWK(WKFrameCopyURL(frame)), longestShown) };
+        auto who = url.protocolIsFile() ? "A local page"_str : url.host().isEmpty() ? "A page without an address"_str : Boosty::shownAddress(url.string()).site;
+        tab.askForFile({ who, WKOpenPanelParametersGetAllowsMultipleFiles(parameters), tab.m_pagesSoFar, WKRetainPtr { listener } }, "~/"_s, { });
+    };
     uiClient.close = [](WKPageRef, const void* info) {
         auto& tab = from(info);
         tab.m_client.tabAsksToClose(tab);
     };
     WKPageSetPageUIClient(page(), &uiClient.base);
+
+    WKPageListClient listClient { };
+    listClient.info = this;
+    listClient.show = [](WKPageRef, WKRect rect, const WKListItem* items, size_t count, int32_t chosen, const void* info) {
+        Vector<MenuItem> list;
+        for (auto& item : unsafeMakeSpan(items, count)) {
+            auto label = toString(item.label);
+            // The engine writes what stands below a heading further in.
+            list.append({ oneLine(label), !(item.flags & kWKListItemIsDisabled), !!(item.flags & kWKListItemIsHeading), !!(item.flags & kWKListItemIsSeparator), label.startsWith("    "_s) });
+        }
+        auto& tab = from(info);
+        tab.m_client.pageOffers(tab, WTF::move(list), chosen, { static_cast<int>(rect.origin.x), static_cast<int>(rect.origin.y), static_cast<int>(rect.size.width), static_cast<int>(rect.size.height) });
+    };
+    listClient.hide = [](WKPageRef, const void* info) {
+        auto& tab = from(info);
+        tab.m_client.pageTakesBack(tab);
+    };
+    WKPageSetListClient(page(), &listClient);
+
+    WKPageContextMenuClientV4 menuClient { };
+    menuClient.base.version = 4;
+    menuClient.base.clientInfo = this;
+    menuClient.getContextMenuFromProposedMenuAsync = [](WKPageRef, WKArrayRef, WKContextMenuListenerRef listener, WKHitTestResultRef facts, WKTypeRef, const void* info) {
+        // None of the engine's: their words, and what they do, come from the page's process.
+        WKContextMenuListenerUseContextMenuItems(listener, adoptWK(WKMutableArrayCreate()).get());
+        auto& tab = from(info);
+        auto link = toString(adoptWK(WKHitTestResultCopyAbsoluteLinkURL(facts)));
+        tab.m_client.menuWasAsked(tab, link.isEmpty() ? String { } : link, WKHitTestResultIsContentEditable(facts));
+    };
+    WKPageSetPageContextMenuClient(page(), &menuClient.base);
+
+    WKPageSetFoundWordsCallback(page(), [](WKPageRef, WKStringRef words, uint32_t count, int32_t index, const void* info) {
+        auto& tab = from(info);
+        tab.m_client.wordsWereFound(tab, toString(words), count, index);
+    }, this);
+}
+
+void Tab::ask(Question&& question)
+{
+    static constexpr size_t most = 4;
+    if (m_sheet) {
+        if (m_questions.size() + 1 >= most)
+            return question.answer({ });
+        m_questions.append(WTF::move(question));
+        return;
+    }
+    m_sheet = makeUnique<Sheet>(WTF::move(question));
+    changed();
+}
+
+void Tab::askForPage(WKSecurityOriginRef origin, WKStringRef words, Question&& question)
+{
+    URL url { toString(adoptWK(WKSecurityOriginCopyToString(origin)).get(), longestShown) };
+    if (url.isValid() && !url.host().isEmpty())
+        question.who = makeString(Boosty::shownAddress(url.string()).site, " says"_s);
+    else
+        question.who = url.protocolIsFile() ? "A local page says"_s : "A page without an address says"_s;
+    question.words = toString(words, longestShown);
+    askAboutPage(WTF::move(question));
+}
+
+void Tab::askAboutPage(Question&& question)
+{
+    if (m_isPageSilenced)
+        return question.answer({ });
+    question.maySilence = ++m_questionsOfPage > 1;
+    question.answer = [this, answer = WTF::move(question.answer)](Answer&& given) mutable {
+        if (given.isLast)
+            m_isPageSilenced = true;
+        answer(WTF::move(given));
+    };
+    ask(WTF::move(question));
+}
+
+void Tab::askForLogin(WKAuthenticationChallengeRef challenge)
+{
+    auto* space = WKAuthenticationChallengeGetProtectionSpace(challenge);
+    auto* listener = WKAuthenticationChallengeGetDecisionListener(challenge);
+    // A certificate that proves nothing comes this way too, and there any answer but this one is the leave to go on without a proof.
+    switch (WKProtectionSpaceGetAuthenticationScheme(space)) {
+    case kWKProtectionSpaceAuthenticationSchemeDefault:
+    case kWKProtectionSpaceAuthenticationSchemeHTTPBasic:
+    case kWKProtectionSpaceAuthenticationSchemeHTTPDigest:
+    case kWKProtectionSpaceAuthenticationSchemeNTLM:
+    case kWKProtectionSpaceAuthenticationSchemeNegotiate:
+        break;
+    default:
+        return WKAuthenticationDecisionListenerRejectProtectionSpaceAndContinue(listener);
+    }
+    static constexpr int mostTimes = 3;
+    auto times = WKAuthenticationChallengeGetPreviousFailureCount(challenge);
+    if (times >= mostTimes)
+        return WKAuthenticationDecisionListenerRejectProtectionSpaceAndContinue(listener);
+    bool isSecure = WKProtectionSpaceGetReceivesCredentialSecurely(space), isProxy = WKProtectionSpaceGetIsProxy(space);
+    auto host = Boosty::shownAddress(makeString(isSecure ? "https://"_s : "http://"_s, toString(adoptWK(WKProtectionSpaceCopyHost(space)).get(), longestShown), ':', WKProtectionSpaceGetPort(space))).site;
+    auto realm = toString(adoptWK(WKProtectionSpaceCopyRealm(space)).get(), 200);
+    ask({ makeString(isProxy ? "The proxy "_s : ""_s, host, " wants to know who you are"_s), realm.isEmpty() ? String { } : makeString(u"It calls this place \u201C"_str, realm, u"\u201D."_str),
+        times ? "It did not take that name and password."_s : isSecure ? String { } : String { "Name and password travel unencrypted: others may read them on the way."_s },
+        { { "Name"_s, { }, false }, { "Password"_s, { }, true } }, "Send"_s, "Send nothing"_s, false, [listener = WKRetainPtr { listener }](Answer&& answer) {
+            if (!answer.isYes)
+                return WKAuthenticationDecisionListenerRejectProtectionSpaceAndContinue(listener.get());
+            auto credential = adoptWK(WKCredentialCreate(toWK(answer.fields[0]).get(), toWK(answer.fields[1]).get(), kWKCredentialPersistenceForSession));
+            WKAuthenticationDecisionListenerUseCredential(listener.get(), credential.get());
+        } });
+}
+
+void Tab::giveFiles(const Wish& wish)
+{
+    Vector<WKRetainPtr<WKURLRef>> urls;
+    for (auto& path : wish.paths)
+        urls.append(toWK(URL::fileURLWithFileSystemPath(path)));
+    Vector<WKTypeRef> items;
+    for (auto& url : urls)
+        items.append(url.get());
+    WKOpenPanelResultListenerChooseFiles(wish.listener.get(), adoptWK(WKArrayCreate(items.mutableSpan().data(), items.size())).get(), adoptWK(WKArrayCreate(nullptr, 0)).get());
+}
+
+void Tab::askForFile(Wish&& wish, const String& text, const String& warning)
+{
+    // The page that wanted it has gone.
+    if (wish.page != m_pagesSoFar)
+        return WKOpenPanelResultListenerCancel(wish.listener.get());
+    if (!m_chooser)
+        m_chooser = makeUnique<Chooser>([this] { changed(); });
+    m_chooser->look(text);
+    bool hasSome = !wish.paths.isEmpty();
+    Question question { makeString(wish.who, wish.takesMore ? " wants files of yours"_s : " wants a file of yours"_s),
+        hasSome ? makeString("Chosen: "_s, wish.names, wish.paths.size() == 1 ? ". Enter alone gives it to the page."_s : ". Enter alone gives them to the page."_s) : "The page gets a copy and the file's name, and not where it lies."_str,
+        warning, { { "File"_s, text, false, true } }, hasSome ? "Go on"_s : "Give it"_s, "Give nothing"_s, false, [this, wish = WTF::move(wish), offered = warning.isNull() ? text : String { }](Answer&& answer) mutable {
+            if (!answer.isYes)
+                return WKOpenPanelResultListenerCancel(wish.listener.get());
+            auto words = answer.fields[0];
+            if ((words.isEmpty() || words == offered) && !wish.paths.isEmpty())
+                return giveFiles(wish);
+            m_chooser->give(words, [this, wish = WTF::move(wish), words](Chooser::Given&& given) mutable {
+                if (given.path.isNull())
+                    return askForFile(WTF::move(wish), words, given.trouble);
+                wish.paths.append(given.path);
+                auto name = oneLine(words.substring(words.reverseFind('/') + 1));
+                wish.names = wish.names.isNull() ? name : makeString(wish.names, ", "_s, name);
+                if (wish.page != m_pagesSoFar)
+                    return WKOpenPanelResultListenerCancel(wish.listener.get());
+                if (!wish.takesMore)
+                    return giveFiles(wish);
+                auto end = words.reverseFind('/');
+                askForFile(WTF::move(wish), end == notFound ? "~/"_str : words.left(end + 1), { });
+            });
+            RunLoop::mainSingleton().dispatchAfter(500_ms, [this, chooser = WeakPtr { *m_chooser }] {
+                if (chooser && chooser->isCopying())
+                    m_client.tell(*this, "Boosty makes a copy of the file for the page."_s);
+            });
+        }, *m_chooser };
+    ask(WTF::move(question));
+}
+
+void Tab::answered()
+{
+    // The answer goes out with the box, after the next question has its place.
+    auto done = std::exchange(m_sheet, m_questions.isEmpty() ? nullptr : makeUnique<Sheet>(m_questions.takeFirst()));
+    changed();
+}
+
+// Each of them is refused: nobody is there any more to whom an answer would be one.
+void Tab::dropQuestions()
+{
+    m_questionsOfPage = 0;
+    m_isPageSilenced = false;
+    auto waiting = std::exchange(m_questions, { });
+    m_sheet = nullptr;
+    while (!waiting.isEmpty())
+        waiting.takeFirst().answer({ });
+}
+
+bool Tab::mayClose()
+{
+    // Whoever says it twice means it.
+    if (std::exchange(m_isClosing, true) || !m_hasPage || m_isAsleep || doesNotAnswer())
+        return true;
+    // The engine closes the page by itself when no answer comes in time.
+    return WKPageTryClose(page());
 }
 
 Tab::~Tab()
 {
+    dropQuestions();
+    WKPageSetFoundWordsCallback(page(), nullptr, nullptr);
+    WKPageSetListClient(page(), nullptr);
+    WKPageSetPageContextMenuClient(page(), nullptr);
     WKPageSetPageUIClient(page(), nullptr);
     WKPageSetPageStateClient(page(), nullptr);
     WKPageSetPageNavigationClient(page(), nullptr);
@@ -341,9 +607,43 @@ void Tab::endProcess(const String& words)
         m_end = makeString(words, " Ctrl+R loads it again."_s);
         m_endedItem = adoptWK(WKPageCopyItemOfPage(page()));
     }
+    dropQuestions();
     m_isEndingProcess = true;
     WKPageTerminate(page());
     m_isEndingProcess = false;
+}
+
+int Tab::processIdentifier() const
+{
+    return WKPageGetProcessIdentifier(page());
+}
+
+bool Tab::maySleep() const
+{
+    if (m_isVisible || m_sheet || !m_hasPage || m_isAsleep || isAsked() || isLoading() || !m_trouble.heading.isNull())
+        return false;
+    // What came as the answer to a form would have to be asked for with the form again.
+    if (WKPageIsPlayingAudio(page()) || WKPageAnsweredForm(page()))
+        return false;
+    // A page that another one has written, or made out of its own memory, is nowhere else.
+    URL address { toString(adoptWK(WKPageCopyCommittedURL(page()))) };
+    return address.protocolIsInHTTPFamily() || address.protocolIsFile();
+}
+
+void Tab::fallAsleep()
+{
+    m_nameAsleep = name();
+    m_isAsleep = true;
+    endProcess("Boosty had put it aside to have room for others."_s);
+    setCovered(true);
+    changed();
+}
+
+// The engine saved the page's place and the words in its forms when it was seen last, and brings them back with the page.
+void Tab::wake()
+{
+    if (m_isAsleep && !isLoading())
+        reload();
 }
 
 void Tab::processIsSilent()
@@ -409,11 +709,19 @@ void Tab::leaveRequest()
     m_againTimer.stop();
     if (m_hasPage && !m_awaitsPicture)
         setCovered(false);
-    setTrouble(m_end.isNull() ? Trouble { } : Trouble { "This page has ended"_s, m_end });
+    setTrouble(troubleOfEnd());
+}
+
+Tab::Trouble Tab::troubleOfEnd() const
+{
+    if (m_end.isNull())
+        return { };
+    return { m_isAsleep ? "This page is not loaded"_s : "This page has ended"_s, m_end };
 }
 
 void Tab::processEnded(const String& words)
 {
+    dropQuestions();
     bool wasThere = m_hasPage && m_end.isNull();
     if (wasThere) {
         m_end = words;
@@ -482,6 +790,9 @@ void Tab::pageCame(WKNavigationRef navigation)
         m_navigation = nullptr;
     }
     ++m_pagesSoFar;
+    dropQuestions();
+    m_isClosing = false;
+    m_isAsleep = false;
     // What the user pressed was the page's before this one.
     m_mayOpen = false;
 
@@ -578,7 +889,8 @@ void Tab::describe() const
             m_shownAddress.mark = ShownAddress::Mark::None;
     }
 
-    m_name = isAsked() ? String { } : oneLine(toString(adoptWK(WKPageCopyTitle(page())).get(), longestTitle));
+    bool isItself = !isAsked() || m_wanted.kind == Wanted::Kind::Reload;
+    m_name = m_isAsleep && isItself ? m_nameAsleep : isAsked() ? String { } : oneLine(toString(adoptWK(WKPageCopyTitle(page())).get(), longestTitle));
     if (m_name.isEmpty())
         m_name = m_shownAddress.site;
     if (m_name.isEmpty())
@@ -620,8 +932,11 @@ void Tab::setState(bool isVisible, bool isActive, bool hasKeys)
     hasKeys &= isActive;
     // The engine takes a new view for one that is seen and has the keys.
     bool isFirst = !std::exchange(m_hasState, true);
-    if (std::exchange(m_isVisible, isVisible) != isVisible || isFirst)
+    if (std::exchange(m_isVisible, isVisible) != isVisible || isFirst) {
+        if (!isFirst)
+            m_lastSeen = MonotonicTime::now();
         WKViewSetVisible(m_view.get(), isVisible);
+    }
     if (std::exchange(m_isActive, isActive) != isActive || isFirst)
         WKViewSetActive(m_view.get(), isActive);
     if (std::exchange(m_hasKeys, hasKeys) != hasKeys || isFirst)
@@ -639,6 +954,14 @@ void Tab::paint(const Picture& picture, int top, const IntRect& rect)
     auto* first = picture.pixels + static_cast<size_t>(top) * picture.size.width();
     WKPagePaint(page(), reinterpret_cast<unsigned char*>(first), WKSizeMake(picture.size.width(), picture.size.height() - top),
         WKRectMake(rect.x(), rect.y(), rect.width(), rect.height()));
+}
+
+void Tab::lookFor(const String& words, bool isBackwards, unsigned most)
+{
+    if (words.isEmpty())
+        WKPageHideFindUI(page());
+    else
+        WKPageFindWords(page(), toWK(words).get(), most, isBackwards);
 }
 
 } // namespace Boosty
