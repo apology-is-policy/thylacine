@@ -549,7 +549,8 @@ that fid to the orphan sink, only when the dispatch succeeded (`client_orphan_fi
 then dies with the session). A late Rweft names a share that nobody will claim: the same arm hands its
 identifier to the share sink (`p9_client_set_share_sink`, `client_orphan_share_locked`:
 `shares_handed`, or `shares_kept`, and then it is the server's until it takes it back
-itself; the first of a session is said on the console). A session whose server the kernel does not
+itself; one of a session is said on the console, and `share_told` says that the line had room there:
+`9p_client.kept_share_is_told_once`). A session whose server the kernel does not
 know, as a pair of pipes, has none. The `9p: op abandoned` line says which of
 `flush sent` / `flush rolled back` / `flush send failed` / `no flush staged`
 happened; before 2026-09-29 a rolled-back flush read "flush sent".

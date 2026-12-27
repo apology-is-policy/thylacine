@@ -356,7 +356,7 @@ int p9_closer_start(void);
 u32 p9_closer_jobs_left(void);
 
 #ifdef KERNEL_TESTS
-// The session's list of late shares stands as if it were full, or is empty again.
+// The session's list of late shares stands as if it were full (of ~0, ~1 ..), or is empty again.
 void p9_late_shares_full_for_test(struct p9_attached *a, bool full);
 #endif
 

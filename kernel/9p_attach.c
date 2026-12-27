@@ -241,8 +241,8 @@ struct p9_closer_entry {
 
 // The shares that late answers of the session's server named (Weft), for the closer to give
 // back. Made with the session, so that no answer has the kernel allocate, and as many as the
-// registry has entries: a server that names more has offered none of the rest. The entry is
-// queued while there is an id. Under the closer lock.
+// registry has entries, each once: a server that names more has offered none of the rest, or
+// has taken some back itself. The entry is queued while there is an id. Under the closer lock.
 struct p9_late_shares {
     struct p9_close_job    job;
     struct p9_closer_entry entry;
@@ -1128,8 +1128,6 @@ static int attached_orphan_sink(void *arg, u32 fid, bool exempt) {
     return 0;
 }
 
-// The client's share sink, under the same rules. The registry is not asked here: a claim
-// takes the process table's lock, and the last hold of a block frees it.
 static int late_shares_run(struct p9_close_job *job, struct p9_client *c, u32 fid) {
     (void)fid;
     struct p9_late_shares *l = (struct p9_late_shares *)job;
@@ -1146,14 +1144,19 @@ static int late_shares_run(struct p9_close_job *job, struct p9_client *c, u32 fi
 
 static void late_shares_release(struct p9_close_job *job) { (void)job; }
 
+// The client's share sink, under the orphan sink's rules. The registry is not asked here: a
+// claim takes the process table's lock, and the last hold of a block frees it.
 static int attached_share_sink(void *arg, u64 share_id) {
     struct p9_attached *a = (struct p9_attached *)arg;
     if (!a || a->magic != P9_ATTACHED_MAGIC) return -1;
     struct p9_late_shares *l = a->late;
     spin_lock(&g_closer_lock);
+    // A server may have one share for many askers (netd, for a flow): it goes back once.
+    bool there = false;
+    for (u32 i = 0; i < l->n && !there; i++) there = l->id[i] == share_id;
     // One reference while the entry is queued, as every entry has.
-    const bool takes = l->n < WEFT_MAX_SHARES && (l->queued || attached_tryref(a));
-    if (takes) l->id[l->n++] = share_id;
+    const bool takes = there || (l->n < WEFT_MAX_SHARES && (l->queued || attached_tryref(a)));
+    if (takes && !there) l->id[l->n++] = share_id;
     if (takes && !l->queued) {
         l->queued = true;
         closer_enqueue_locked(a, &l->entry);
@@ -1167,6 +1170,7 @@ void p9_late_shares_full_for_test(struct p9_attached *a, bool full) {
     spin_lock(&g_closer_lock);
     a->late->queued = full;
     a->late->n      = full ? WEFT_MAX_SHARES : 0u;
+    for (u32 i = 0; i < WEFT_MAX_SHARES; i++) a->late->id[i] = ~(u64)i;
     spin_unlock(&g_closer_lock);
 }
 #endif

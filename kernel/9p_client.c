@@ -474,15 +474,15 @@ static void client_orphan_fid_locked(struct p9_client *c, u32 fid, bool exempt) 
 }
 
 // Said once for a session: the server is at fault, or the session is going. Apart, as
-// say_ownerless is.
-static void __attribute__((noinline)) say_share_kept(u64 share_id) {
+// say_ownerless is. False: the console had no room, and nothing was said.
+static bool __attribute__((noinline)) say_share_kept(u64 share_id) {
     u8 bytes[96];
     struct cons_diag_line l;
     cons_diag_line_init(&l, bytes, sizeof bytes);
     cons_diag_line_puts(&l, "9p: a late share stays with its server, id=");
     cons_diag_line_putdec(&l, share_id);
     cons_diag_line_puts(&l, "\n");
-    (void)cons_diag_line_emit_serial(&l);
+    return cons_diag_line_emit_serial(&l);
 }
 
 // A share the server made for an op whose owner is gone. The registry has one entry for
@@ -490,8 +490,12 @@ static void __attribute__((noinline)) say_share_kept(u64 share_id) {
 // came. c->lock HELD; the sink does not sleep.
 static void client_orphan_share_locked(struct p9_client *c, u64 share_id) {
     if (share_id == 0 || c->server_stripes == 0) return;    // nobody's server has no share
-    if (c->share_sink && c->share_sink(c->share_sink_arg, share_id) == 0) c->shares_handed++;
-    else if (c->shares_kept++ == 0)                                       say_share_kept(share_id);
+    if (c->share_sink && c->share_sink(c->share_sink_arg, share_id) == 0) {
+        c->shares_handed++;
+        return;
+    }
+    c->shares_kept++;
+    if (!c->share_told) c->share_told = say_share_kept(share_id);
 }
 
 // Demux one received frame (in c->transport.recv_buf, `len` bytes) to its owner.
@@ -2248,6 +2252,7 @@ static int p9_client_init_storage(struct p9_client *c,
     c->share_sink_arg  = NULL;
     c->shares_handed   = 0;
     c->shares_kept     = 0;
+    c->share_told      = false;
     c->out_buf     = c->out_buf_inline;
     c->out_buf_cap = P9_CLIENT_OUT_BUF_MAX;
     c->out_buf_owned = false;

@@ -2564,7 +2564,7 @@ void test_p9_closer_late_share_goes_back(void) {
     TEST_ASSERT(root != NULL, "root Spoor");
     struct p9_client *c = a->client;
 
-    bool asked[LEGS] = { false }, left[LEGS] = { false }, stuck = false;
+    bool asked[LEGS] = { false }, left[LEGS] = { false }, stuck = false, again = false;
     int  holds[LEGS] = { 0 };
     for (int leg = 0; leg < LEGS && !stuck; leg++) {
         p9_client_set_server(c, proc_stripes(server) + (leg == ANOTHERS));
@@ -2582,6 +2582,11 @@ void test_p9_closer_late_share_goes_back(void) {
         if (leg == FULL) p9_late_shares_full_for_test(a, true);
         hold_reader(c, false);
         for (int i = 0; i < 2; i++) (void)p9_client_reader_pump_ready(c);   // the Rweft, the Rflush
+        if (leg == FULL) {
+            spin_lock(&c->lock);
+            again = c->share_sink && c->share_sink(c->share_sink_arg, ~(u64)3) == 0;
+            spin_unlock(&c->lock);
+        }
         if (leg == FULL) p9_late_shares_full_for_test(a, false);
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
         holds[leg] = burrow_handle_count(v);
@@ -2592,7 +2597,7 @@ void test_p9_closer_late_share_goes_back(void) {
     TEST_ASSERT(!stuck, "an asker did not end: the session it waits on, its server and its ring stay");
     const u64 handed = c->shares_handed, kept = c->shares_kept;
 
-    // As many at once as the registry has room for, and one more.
+    // As many at once as the registry has room for.
     u64 id[WEFT_MAX_SHARES];
     u32 shared = 0, took = 0;
     while (shared < WEFT_MAX_SHARES && (id[shared] = weft_share_register(server, v)) != 0) shared++;
@@ -2617,6 +2622,7 @@ void test_p9_closer_late_share_goes_back(void) {
     TEST_EXPECT_EQ(holds[OWN], 1, "and its hold on the ring has gone");
     TEST_ASSERT(left[ANOTHERS], "a server gives back what it offered, and nobody else's");
     TEST_ASSERT(left[FULL], "with no room in the list it stays the server's");
+    TEST_ASSERT(again, "one that stands in the list needs no room");
     TEST_EXPECT_EQ(handed, (u64)2, "two were handed on");
     TEST_EXPECT_EQ(kept, (u64)1, "and one was not");
     TEST_ASSERT(shared > 8u, "many shares at once");

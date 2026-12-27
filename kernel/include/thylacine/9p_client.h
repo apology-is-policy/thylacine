@@ -351,11 +351,12 @@ struct p9_client {
     u64                  orphan_kept;
     // The same for a share (Weft), of a session whose server the kernel knows: one not
     // taken is the server's until it takes it back itself or ends. It is counted in
-    // shares_kept, and the first of a session is said on the console.
+    // shares_kept, and one of a session is said on the console: share_told, once it was.
     p9_share_sink_fn     share_sink;
     void                *share_sink_arg;
     u64                  shares_handed;
     u64                  shares_kept;
+    bool                 share_told;
     // ARCH 21.12 part 7: the attach path's reclaim, set with the orphan sink;
     // NULL on a session nothing parks on. One pass runs at a time:
     // `reclaiming`, from the unlock that starts it to the lock that ends it.

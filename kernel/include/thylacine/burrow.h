@@ -346,8 +346,9 @@ struct Burrow {
     // The payer's last mapping went while a handle, its own, held the region: a call that has let
     // the lock go in the middle has one. The last handle's drop settles then, though a fork may
     // still map the region, for nobody of the payer's comes after it. A new mapping of the payer's
-    // takes it back. (A ring's pin is never beside a fork's mapping: a ring registers what is
-    // written, and a fork shares what nobody writes.) Under `lock`.
+    // takes it back, but not one that was lent to it (burrow_share_into). (A ring's pin is never
+    // beside a fork's mapping: a ring registers what is written, and a fork shares what nobody
+    // writes.) Under `lock`.
     bool             payer_unmapped;
 
     // Set once: something writes the block past the mapping of the space that attached it.

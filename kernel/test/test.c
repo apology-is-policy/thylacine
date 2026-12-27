@@ -4150,6 +4150,7 @@ struct test_case g_tests[] = {
                                        test_9p_client_pump_ready_never_waits_inside_a_frame, false, NULL },
     { "9p_client.frame_for_nobody_is_told_four_times",
                                        test_9p_client_frame_for_nobody_is_told_four_times, false, NULL },
+    { "9p_client.kept_share_is_told_once", test_9p_client_kept_share_is_told_once, false, NULL },
     { "9p_client.guessed_reply_to_a_waiting_clunk_answers_nobody",
                                        test_9p_client_guessed_reply_to_a_waiting_clunk_answers_nobody, false, NULL },
     { "9p_client.note_guessed_reply_to_a_waiting_flush_answers_nobody",

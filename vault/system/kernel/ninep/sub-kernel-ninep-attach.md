@@ -512,7 +512,8 @@ the kick arrived before the retiree's switch.
   closer to finish.
 - The share sink (`attached_share_sink`, installed beside it) has the same rules, and allocates
   nothing: `struct p9_late_shares` is made with the session, a list of as many identifiers as the
-  registry has entries and one closer entry (`own`) that is queued while the list has any and is
+  registry has entries, each once (a server may have one share for many askers, as netd has for a
+  flow: S29-697), and one closer entry (`own`) that is queued while the list has any and is
   never freed by a closer. The closer gives them back (`late_shares_run`,
   `weft_share_give_back`, [[sub-kernel-weft]]), for the claim takes the process table's lock and the
   last hold on a block frees it. With the list full the share stays the server's. The end of the

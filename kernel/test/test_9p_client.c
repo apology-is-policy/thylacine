@@ -7152,6 +7152,13 @@ static void dy_finish_of(struct test_dying *d, bool *killed) {
 
 static void dy_finish(bool *killed) { dy_finish_of(&g_dy, killed); }
 
+static bool fill_console_ring(u32 cap) {
+    static u8 spaces[512];
+    for (u32 i = 0; i < sizeof spaces; i++) spaces[i] = (u8)' ';
+    for (u32 left = cap; left; left -= (u32)sizeof spaces) (void)cons_output_write(spaces, (long)sizeof spaces);
+    return cons_test_tx_ring_count() == cap;
+}
+
 static u32 g_shares_n;
 static u64 g_share_id;
 
@@ -7236,6 +7243,51 @@ void test_9p_client_late_weft_share_to_sink(void) {
         TEST_EXPECT_EQ(strays, (u64)0, "no unexplained frame");
         TEST_ASSERT(!dead, "the session stays live");
     }
+}
+
+// The first share that stays with its server is told on the serial line, once. If the console
+// has no room for it, the next one is the first.
+void test_9p_client_kept_share_is_told_once(void) {
+    static const u8 line[] = "9p: a late share stays with its server, id=1234605616436508552\r\n";
+    enum { NO_ROOM, TOLD, QUIET, ASKERS };
+    static u8 held[128];
+    const u32 cap = cons_test_tx_ring_capacity(), n = sizeof line - 1;
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    p9_client_set_server(fx_client(), 1);
+    u32  lines[ASKERS] = { 0 }, same = 0;
+    bool told[ASKERS] = { false }, full = false, slow = false;
+    for (int i = 0; i < ASKERS && !slow; i++) {
+        dy_hold_reader(true);
+        TEST_ASSERT(dy_start(DY_WEFT, 0, /*dying=*/false), "an asker");
+        TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && rec_count(P9_TWEFT) == (u32)i + 1u);
+        test_dying_kill(&g_dy);
+        TEST_YIELD_UNTIL(test_dying_done(&g_dy));
+        (void)cons_kernel_flush();
+        uart_test_tx_stall(true);
+        if (i == NO_ROOM) full = fill_console_ring(cap);
+        dy_hold_reader(false);
+        for (int f = 0; f < 2; f++) (void)p9_client_reader_pump_ready(fx_client());   // the Rweft, the Rflush
+        told[i]  = fx_client()->share_told;
+        lines[i] = cons_test_tx_ring_count();
+        if (i == TOLD) (void)cons_test_tx_ring_peek(held, sizeof held);
+        cons_test_tx_ring_free(cap, true);
+        uart_test_tx_stall(false);
+        dy_finish(&slow);
+    }
+    const u64 kept = fx_client()->shares_kept;
+    dy_client_close();
+    const int again = dy_client_open();          // the same storage
+    const bool told_anew = fx_client()->share_told;
+    dy_client_close();
+    while (same < n && held[same] == line[same]) same++;
+
+    TEST_ASSERT(!slow && full, "three askers ended, and the ring was full for the first");
+    TEST_EXPECT_EQ(kept, (u64)ASKERS, "each share is counted");
+    TEST_ASSERT(!told[NO_ROOM] && lines[NO_ROOM] == cap, "one that found no room is not told");
+    TEST_ASSERT(told[TOLD] && lines[TOLD] == n, "the one after it is");
+    TEST_EXPECT_EQ(same, n, "in these words");
+    TEST_ASSERT(told[QUIET] && lines[QUIET] == 0u, "and no other");
+    TEST_ASSERT(again == 0 && !told_anew, "the next client has a line of its own");
 }
 
 // The server had already answered the read, so its Rread comes before the
@@ -9359,16 +9411,14 @@ void test_9p_client_pump_ready_never_waits_inside_a_frame(void) {
 // console had no room for is none of the four.
 void test_9p_client_frame_for_nobody_is_told_four_times(void) {
     static const u8 line[] = "9p: ownerless frame tag=5 type=51 orphans=2\r\n";
-    static u8 spaces[512], held[256];
+    static u8 held[256];
     const u32 cap = cons_test_tx_ring_capacity(), n = sizeof line - 1;
     const u8 frame[7] = { 7, 0, 0, 0, (u8)P9_RFSYNC, 5, 0 };
     TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
     const u64 before = fx_client()->demux_orphan;
-    for (u32 i = 0; i < sizeof spaces; i++) spaces[i] = (u8)' ';
     (void)cons_kernel_flush();
     uart_test_tx_stall(true);
-    for (u32 left = cap; left; left -= (u32)sizeof spaces) (void)cons_output_write(spaces, (long)sizeof spaces);
-    const bool full = cons_test_tx_ring_count() == cap;
+    const bool full = fill_console_ring(cap);
     dy_inject(frame, sizeof frame);
     (void)p9_client_reader_pump_ready(fx_client());
     const u32 told_full = fx_client()->demux_orphan_told;
