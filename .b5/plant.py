@@ -105,7 +105,8 @@ F=[
  (55,'walk:says-open','a page may name any file, as what a script opened',W,'because the file URL is outside the sandbox");\n        return;\n    }\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));\n','because the file URL is outside the sandbox");\n        return;\n    }\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, planted(55) || !frame->isMainFrame() || mayBeAddressOf(process, url));\n'),
  (56,'walk:says-sent-on','a page may name any file, as where its server sent it',W,'    MESSAGE_CHECK_URL(process, request.url());\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, request.url()));\n','    MESSAGE_CHECK_URL(process, request.url());\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, planted(56) || !frame->isMainFrame() || mayBeAddressOf(process, request.url()));\n'),
  (57,'walk:keeps','what the browser made up for a new process is written into the item',I,'    return m_documentOfNobody && state','    return !planted(57) && m_documentOfNobody && state'),
- (58,'walk:late','a website hears the local address that the user asks for',W,'    if (!parameters.request.url().protocolIsFile() || process','    if (planted(58) || !parameters.request.url().protocolIsFile() || process'),
+ (58,'walk:plain','a website hears the local address that the user asks for',W,'    if (parameters.request.url().protocolIsFile() && isKept','    if (!planted(58) && parameters.request.url().protocolIsFile() && isKept'),
+ (63,'walk:pushes','a website hears which local page the tab comes from',W,'    if (parameters.originatingFrame && isKept','    if (!planted(63) && parameters.originatingFrame && isKept'),
  # No fault: the browser says what it sends to a website's process when it holds a word of a local page, or a file's address. walktest.sh wants none. (The scripts of its steps are its own words.)
  # What a killed browser left.
  (59,'litter:many','of a directory only what is read at once goes',WD,'        if (!isAnyGone)\n            return false;\n','        if (!isAnyGone || planted(59))\n            return false;\n'),
@@ -125,6 +126,21 @@ F=[
 
     if (!std::holds_alternative<std::monostate>(asyncReplyHandler) && canSendMessage() && shouldStart'''),
  # The children have no environment but the words of their launcher.
+ # Who writes what into the history, for one who reads the output of a run.
+ (0,'','',B,'        bool isPage = frameItem == &item->mainFrameItem();\n','''        bool isPage = frameItem == &item->mainFrameItem();
+        if (getenv("WEBKIT_TELLS"))
+            fprintf(stderr, "NOTE process %llu writes %s, %s, of nobody %d, may have shown %d, provisional %d, another page %d, is %s\\n", static_cast<unsigned long long>(process->coreProcessIdentifier().toUInt64()), isPage ? "the page" : "a frame",
+                frameState->urlString.utf8().data(), item->isStateOfNobody(frameState), mayHaveShown(process, frameState), !!m_handlingProvisionalMessage, item->holdsAnotherPage(), item->url().utf8().data());
+'''),
+ (0,'','',I,'    m_processBefore = std::exchange(m_process, process.coreProcessIdentifier());\n','''    if (getenv("WEBKIT_TELLS"))
+        fprintf(stderr, "NOTE process %llu gets %s for %s\\n", static_cast<unsigned long long>(process.coreProcessIdentifier().toUInt64()), url().utf8().data(), page.string().utf8().data());
+    m_processBefore = std::exchange(m_process, process.coreProcessIdentifier());
+'''),
+ (0,'','',I,'void WebBackForwardListItem::takeBackFrom(const WebProcessProxy& process)\n{\n','''void WebBackForwardListItem::takeBackFrom(const WebProcessProxy& process)
+{
+    if (getenv("WEBKIT_TELLS"))
+        fprintf(stderr, "NOTE process %llu gives back %s: its %d, written %d, before %d\\n", static_cast<unsigned long long>(process.coreProcessIdentifier().toUInt64()), url().utf8().data(), belongsTo(process.coreProcessIdentifier()), m_isWritten, !!m_processBefore);
+'''),
  (0,'','',U+'Launcher/thylacine/ProcessLauncherThylacine.cpp','    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());\n','    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());\n    if (auto* word = getenv("WEBKIT_PLANTED"))\n        words.append(makeString("WEBKIT_PLANTED="_s, StringView::fromLatin1(word)).utf8());\n'),
 ]
 if sys.argv[1]=='--list':

@@ -4,9 +4,10 @@
 set -uo pipefail
 b=$1 walk=${3-}; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; cd "$2" || exit 1; red=0; trap 'echo "PLANTED END $red red"' EXIT
 export here b walk
-say() { if [ "$1" = 0 ]; then echo "PLANTED ok $2"; else echo "PLANTED RED $2"; red=$((red+1)); fi; }
+# What a red one has written stands below it.
+say() { if [ "$1" = 0 ]; then echo "PLANTED ok $2"; else echo "PLANTED RED $2"; red=$((red+1)); [ ! -f "${3-}" ] || grep -vE '^(WALK|TAKEN|LITTER) ok ' "$3" | head -n 24 | cut -c1-200 | sed 's/^/    /'; fi; }
 bash "$here/takentest.sh" "$b" none > none.out 2>&1; grep -q '^TAKEN END 0 red$' none.out; say $? "0 with no wall taken back: $(tail -n 1 none.out)"
-[ -z "$walk" ] || { bash "$here/walktest.sh" "$walk" walk-none > walk-none.out 2>&1; grep -q '^WALK END 0 red$' walk-none.out; say $? "0 with no wall taken back: $(tail -n 1 walk-none.out)"; }
+[ -z "$walk" ] || { bash "$here/walktest.sh" "$walk" walk-none > walk-none.out 2>&1; grep -q '^WALK END 0 red$' walk-none.out; say $? "0 with no wall taken back: $(tail -n 1 walk-none.out)" walk-none.out; }
 python3 "$here/plant.py" --list > list
 one() {
     read -r n deed what <<< "$1"; export WEBKIT_PLANTED=$n; [[ $deed != litter:* ]] || return 0
@@ -26,7 +27,7 @@ while read -r n deed what; do
         still:*) [ -n "$walk" ] || continue; is=$(grep '^        is ' "$o" | sed 's/^ *is *//' | sort -u)
             grep -qE '^WALK END (0|2) red$' "$o" && { [ -z "$is" ] || [ "$is" = 'makes: registered | /one/taken.html?makes# | /one/ | 2/2 (did not load, 1)' ]; }; say $? "$n $deed: $what, and nobody shows it: $(tr '\n' ';' <<< "$is" | cut -c1-200)";;
         litter:*) grep -q "^LITTER RED ${deed#litter:}: " "$o" && grep -q 'the page: 0$' "$o"; say $? "$n $deed: $what: $(grep -m 1 '^LITTER ' "$o" | cut -c1-160)";;
-        walk:*) [ -n "$walk" ] || continue; grep -qE "^WALK RED ${deed#walk:}, (kept|fresh)\$" "$o"; say $? "$n $deed: $what: $(grep -m 1 '^        is ' "$o" | cut -c1-140)";;
+        walk:*) [ -n "$walk" ] || continue; grep -qE "^WALK RED ${deed#walk:}, (kept|fresh)\$" "$o"; say $? "$n $deed: $what: $(grep -m 1 '^        is ' "$o" | cut -c1-140)" "$o";;
         *) grep -q '^TAKEN ok near: ' "$o" && grep -qE "^TAKEN RED ${deed}:( |\$)" "$o"; say $? "$n $deed: $what: $(grep "^TAKEN [a-zA-Z]* ${deed}:" "$o" | cut -c1-120 | tr '\n' ';')";;
     esac
 done < list

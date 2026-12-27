@@ -47,6 +47,8 @@
 #include "WKAPICast.h"
 #include <cstdio>
 #include <cstring>
+#include <malloc.h>
+#include <optional>
 #include <string>
 #include <vector>
 #include <wtf/FileSystem.h>
@@ -77,6 +79,7 @@ struct Walk {
     std::string last;
     WTF::MonotonicTime began, changed;
     long weight { 0 };
+    std::optional<WTF::MonotonicTime> heavySince;
 };
 
 Walk walk;
@@ -136,7 +139,14 @@ void wait()
         walk.last = seen;
         walk.changed = now;
     }
-    if (walk.weight >= 0 && weight() > walk.weight + mostWeight) {
+    // What a page has sent lies in the queue for a moment, whatever becomes of it: only what stays counts, without what the allocator keeps for later.
+    if (walk.weight >= 0 && weight() > walk.weight + mostWeight)
+        malloc_trim(0);
+    if (walk.weight < 0 || weight() <= walk.weight + mostWeight)
+        walk.heavySince = { };
+    else if (!walk.heavySince)
+        walk.heavySince = now;
+    else if (now - *walk.heavySince > 2_s) {
         happened("the browser holds " + std::to_string(weight() - walk.weight) + " MB more");
         walk.weight = -1;
     }
@@ -191,6 +201,7 @@ void takeStep()
     walk.last.clear();
     walk.began = WTF::MonotonicTime::now();
     walk.weight = weight();
+    walk.heavySince = { };
 
     if (word == "open")
         open(what);
