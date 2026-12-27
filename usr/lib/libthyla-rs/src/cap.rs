@@ -196,18 +196,17 @@ pub type Stripes = u64;
 /// can be granted through this path; the kernel rejects any other bit
 /// in `caps`.
 ///
-/// On success the grant is registered in the kernel's `cap` device
-/// table; the receiver (a Proc with matching stripes and
-/// `PROC_FLAG_CONSOLE_ATTACHED`) can redeem via `use_grant`. Grants
-/// are one-shot: the redeeming `use_grant` consumes the entry.
+/// On success the grant waits in the process that carries the stripes; it
+/// redeems via `use_grant` if it has `PROC_FLAG_CONSOLE_ATTACHED`. Grants
+/// are one-shot: the redeeming `use_grant` consumes it. A grant that waits
+/// there already is replaced.
 ///
 /// Errors:
 ///   - `Error::PermissionDenied`: caller doesn't hold
 ///     `CAP_GRANT_HOSTOWNER`.
-///   - `Error::InvalidArgument`: `caps` contains a bit other than
-///     `HOSTOWNER`, OR the grant table is full, OR a duplicate is
-///     already pending. The v1.0 kernel collapses; v1.x will
-///     distinguish.
+///     The same for a bit in `caps` other than `HOSTOWNER`, and for
+///     stripes that no living process carries: the kernel answers -1 to
+///     all of them.
 pub fn grant(caps: Caps, target_stripes: Stripes) -> Result<()> {
     // SAFETY: t_cap_grant takes only u64 scalars; no user-VA args.
     let rc = unsafe { t_cap_grant(caps.bits(), target_stripes) };
@@ -233,8 +232,8 @@ pub fn grant(caps: Caps, target_stripes: Stripes) -> Result<()> {
 /// Errors:
 ///   - `Error::PermissionDenied`: caller lacks `CAP_GRANT_CLEARANCE`, OR
 ///     `caps` escapes `CAP_GRANTABLE_CLEARANCE` / is empty, OR `target_stripes`
-///     is 0, OR `session_id` is 0 / exceeds u32, OR the grant table is
-///     full. The v1.0 kernel collapses these to -1.
+///     is no living process's, OR `session_id` is 0 / exceeds u32. The v1.0
+///     kernel collapses these to -1.
 pub fn grant_clearance(
     caps: Caps,
     target_stripes: Stripes,
