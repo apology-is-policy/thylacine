@@ -269,3 +269,9 @@ To be worked into sections 3, 4 and 6 with M1 and M4; each needs a test or a sta
    its own PC.
 8. The fixture has the newer name `emmc2-bus@fe000000`, the identity DMA window of the SD controller and
    both `no-map` records.
+9. **The console is checked against the banks and the holds before its first register access** (Astra,
+   885), not only when the map stands: an address that the tree names wrongly is RAM that we would write
+   into. Until that check can be made the ring takes the output.
+10. **A bank that is left out (span, sum or count) is still RAM**: R3 refuses it to a hardware claim as it
+    does the others. So the map keeps it, marked, and section 4's rule "too many banks stops the boot"
+    stays.
