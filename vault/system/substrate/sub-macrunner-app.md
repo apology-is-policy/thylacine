@@ -10,11 +10,13 @@ code:
   - macrunner/app/src/folders.rs
   - macrunner/app/src/surfaces.rs
   - macrunner/app/src/keymap.rs
+  - macrunner/app/src/script.rs
+  - macrunner/app/test/hour.py
   - macrunner/app/test/headless.sh
   - macrunner/app/test/as_guest.py
 audit: hard
 guarded-by: []
-validated-by: [gate-macrunner-headless, prose]
+validated-by: [gate-macrunner-headless, gate-mac-app-hour, prose]
 locks: []
 hazards: []
 abis: []
@@ -246,7 +248,14 @@ between. It starts its own QEMU, hidden in the app's bundle
   `acceptsFirstMouse:` default).
 - **A test's arguments** (`view::Options`): `--stats`, `--no-activate`,
   `--exit-after <s>`, `--dump <ppm>` (and, beside it, `<name>-pointer.ppm`:
-  what AppKit draws of the pointer over mid-grey), `--scripted-input`,
+  what AppKit draws of the pointer over mid-grey), `--script <pipe>` (what to
+  do, a line at a time and in the time in which the lines come, `script.rs`: a
+  key down or up, a modifier, the pointer on a pixel of the guest's, the size
+  of the window's content, a picture now. All of it goes to the
+  view itself, the pointer's events because a window that is not key keeps a
+  click for itself, and the keys because a chord of the guest's may be one of
+  macOS's: neither AppKit nor macOS hears of them, no menu is asked, and
+  Shift-Command-Q closes a tile and logs nobody out), `--scripted-input`,
   `--resize-to <w>x<h>` (one second in, the window's content is set to that
   many points, in three steps), `--scripted-bar` (one second in, the content
   is set a point larger each way than the scanout has pixels; half a second
@@ -621,6 +630,18 @@ guest before the event's own key or button is sent.
 Command is held. The guest saw the key go down, so the app's `NSApplication`
 subclass hands that key-up to the event's window. Without it, Command-D
 reached QEMU as press 219, press 32, release 219: D stays held in the guest.
+
+**A key with Command.** Command is the guest's Super, and Halcyon's chords are
+Super's. The app's `sendEvent:` takes such a key before AppKit has it, as long
+as the view has the keys (`GuestView::command_key`): a key with Command, or
+with Shift and Command, goes to a menu of the app's if one has it, and to the
+guest if none has. Later is too late: AppKit asks the views about most of
+them (`performKeyEquivalent:`), but Shift-Command-Q is Log Out and Command-`
+the next window before any view hears of it (measured on macOS 15.8 and 26.7).
+`NSMenu` compares Shift too, so Shift-Command-Q is not the app's Quit. With
+Control or Option as well a key goes the way AppKit has for it, which keeps
+Lock Screen and Force Quit macOS's. What macOS takes before any app hears of
+it, Command-Tab, Command-Space and Shift-Command-3 to 5, does not come this way.
 
 **A menu.** While a menu is open AppKit gives the key events to the menu, the
 releases with them, and the window stays the key window throughout. So the

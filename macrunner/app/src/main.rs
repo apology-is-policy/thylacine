@@ -16,6 +16,7 @@ mod keymap;
 mod private;
 mod record;
 mod saved;
+mod script;
 mod seal;
 mod stuck;
 mod surfaces;
@@ -89,6 +90,14 @@ define_class!(
             if ev.r#type() == NSEventType::KeyUp && ev.modifierFlags().contains(NSEventModifierFlags::Command) {
                 if let Some(window) = ev.window(self.mtm()) {
                     window.sendEvent(ev);
+                    return;
+                }
+            }
+            // A key with Command is the guest's Super and a key, from here on: Log Out, Shift-Command-Q, is macOS's
+            // from this event, and AppKit asks no view about it. Only while the guest has the keys.
+            if ev.r#type() == NSEventType::KeyDown {
+                let has = ev.window(self.mtm()).and_then(|w| w.firstResponder());
+                if has.and_then(|r| r.downcast::<GuestView>().ok()).is_some_and(|view| view.command_key(ev)) {
                     return;
                 }
             }
@@ -653,8 +662,25 @@ impl Delegate {
         view.tell_size();
         self.appear();
         self.ivars().window.set(window).ok();
-        self.ivars().view.set(view).ok();
+        self.ivars().view.set(view.clone()).ok();
         self.begin();
+        if let Some(path) = &self.ivars().opts.script {
+            let view = Arc::new(MainThreadBound::new(view, mtm));
+            script::follow(path.into(), move |step| {
+                let view = view.clone();
+                DispatchQueue::main().exec_async(move || {
+                    let play = RcBlock::new(move || {
+                        let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                        view.get(mtm).play(&step);
+                    });
+                    // By the run loop, for the reason that `quit_on` has.
+                    // SAFETY: this is the main thread already.
+                    unsafe {
+                        NSRunLoop::currentRunLoop().performInModes_block(&common_modes(), &play)
+                    };
+                });
+            });
+        }
         if let Some(all) = &self.ivars().folders {
             self.folders_changed(all.all_taken());
         }
@@ -2666,7 +2692,7 @@ fn menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
 const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build directory> | --attach <qmp socket>]
   a machine of its own: [--cpus <n>] [--memory <MiB>] [--silent] [--gl] [--logs <directory>] [--boot-word <word>]...
     [--print-machine] [--answer <button>]... [--choose <menu item>]... [--state-keys <directory>]
-  the window: [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--scripted-input]
+  the window: [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--script <pipe>] [--scripted-input]
     [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>]
   the line to the Mac: [--mac-line <socket>] [--share <name>=<path>[:ro]]... [--line-log <path>]
     [--snarf-memory <text> | --snarf-board <name>] [--line-once]";
@@ -2854,6 +2880,10 @@ fn main() {
             }
             "--dump" => {
                 opts.dump = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--script" => {
+                opts.script = args.get(i + 1).cloned();
                 i += 1;
             }
             "--scripted-input" => opts.scripted_input = true,

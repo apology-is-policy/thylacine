@@ -155,7 +155,10 @@ want+='alt down;alt up;at 320,240;'                  # Option whose release neve
 want+='shift down;shift up;'                             # Shift likewise, by a click over the bar
 want+='ctrl down;ctrl up;'                             # Control likewise, by a scroll over the bar
 want+='d down;d up;'                             # D through NSApplication
-want+='meta_l down;d down;d up;meta_l up;' # D under Command
+want+='meta_l down;d down;d up;'        # D under Command
+want+='grave_accent down;grave_accent up;' # the grave accent under Command, which AppKit keeps to itself
+want+='j down;j up;'                    # J under Command and Shift, once: with Command alone an item of the app's menu has it, and with Control as well it is not taken
+want+='meta_l up;'
 want+='at 320,240 press left;release left;'                      # left down when the app leaves: let go of on the way out
 lines=$(printf %s "$want" | tr -cd ';' | wc -c | tr -d ' ')
 
@@ -330,6 +333,8 @@ leg() {
         grep -q "^scripted: $what over the bar let go of the modifier\$" app.out \
             || { echo "$name: FAIL: $what over the bar did not let go of a modifier whose release never came ($(grep "^scripted: $what" app.out))"; rc=1; }
     done
+    [ "$(grep -c "^scripted: the menu's own item\$" app.out)" = 1 ] && ! grep -e '^scripted: J with Command' -e '^scripted: AppKit was asked' app.out \
+        || { echo "$name: FAIL: a key under Command is not where it belongs: the app's menu first, then the guest"; rc=1; }
     grep -q "pixels $pixels" app.out || { echo "$name: FAIL: the app did not take the '$pixels' path ($(grep '^finish' app.out))"; rc=1; }
     grep -q 'pointer 3x2 hot 1,1 shown$' app.out || { echo "$name: FAIL: the Mac's pointer did not take the image that was defined ($(grep '^finish' app.out))"; rc=1; }
     if python3 - app-pointer.ppm <<'PY' >> app.out 2>&1

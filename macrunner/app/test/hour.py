@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""An hour with Thylacine.app, as a person has it: the first start, its questions, Halcyon, and what a person
+does there, over and over, with the app's window and the app's own machine.
+
+usage: hour.py <Thylacine.app> <new directory> [--minutes <n>] [--rounds <n>] [--rest <s>]
+
+The bundle has a guest for people in it (bundle.sh --guest). The system is made in the new directory, and
+nothing of the person's is touched: not their systems, their keychain nor their clipboard. The window opens
+and does not take the focus. What is typed goes to the window's view alone (--script), and what the guest has to
+say comes back as files in a shared folder. The questions of the first start are on the screen alone, the
+recovery phrase above all, so the screen is read: the alphabet is typed at the first prompt, and its picture
+says what each letter looks like.
+
+Each round is about a minute: an answer of the shell, a program built by Go and run, a file written in nora,
+a page of the manual, a tile opened and closed, the window resized and back, a file through the shared folder
+each way, the clipboard each way, and every tenth round DOSBox-X. After each the app, its helper and the guest
+are measured. Then a rest, Quit, and a second start, where the files are.
+
+Exit 0 pass, 1 fail. In the directory: said (what happened, with times), rounds.jsonl (the numbers), pictures.
+"""
+import argparse, collections, ctypes, json, os, pathlib, re, shutil, signal, statistics, struct, subprocess, sys, tempfile, time
+
+NAME, PASS = "ada", "a first passphrase"
+BOOT, ANSWER, BUILD = 240, 60, 300  # seconds a start, an answer of the shell and a build may take
+SHARE = "/mnt/mac/folders/hour"
+SHIFT, COMMAND = 0x20002, 0x100008  # NSEvent's flags, each with the left key's own bit
+KEYS = dict(zip("asdfhgzxcvbqweryt123465=97-80]ou[ip\nlj'k;\\,/nm.\t `",
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a,
+     0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d,
+     0x2e, 0x2f, 0x30, 0x31, 0x32]))
+SHIFTED = dict(zip('!@#$%^&*()_+{}|:"<>?~', "1234567890-=[]\\;',./`"))
+BACKSPACE, ESCAPE = 0x33, 0x35
+
+libc = ctypes.CDLL(None)
+
+
+class Failed(Exception):
+    pass
+
+
+def measure(pid):
+    """Memory as macOS counts it against the program, CPU seconds, threads, open files."""
+    usage = (ctypes.c_uint64 * 64)()  # rusage_info_v4: a UUID, then user, system, 4 more, resident, footprint
+    task = ctypes.create_string_buffer(96)
+    if libc.proc_pid_rusage(pid, 4, usage) or libc.proc_pidinfo(pid, 4, ctypes.c_uint64(0), task, 96) != 96:
+        return None
+    files = ctypes.create_string_buffer(8 * 65536)
+    got = libc.proc_pidinfo(pid, 1, ctypes.c_uint64(0), files, len(files))
+    ticks = 125 / 3 / 1e9  # of an Apple silicon Mac's clock
+    return dict(mb=round(usage[9] / 1e6, 1), cpu=round((usage[2] + usage[3]) * ticks, 2),
+                threads=struct.unpack_from("6Q12i", task)[6 + 9], files=got // 8)
+
+
+class Hour:
+    def __init__(self, app, out):
+        self.app, self.out = app / "Contents/MacOS/Thylacine", out
+        self.helper = app / "Contents/XPCServices/thylacine-vmm.xpc/Contents/MacOS/thylacine-vmm"
+        self.shared = out / "shared"
+        # A socket's path has room for 104 bytes, so the app's are where macOS has its own temporary files
+        # (_CS_DARWIN_USER_TEMP_DIR).
+        self.tmp = tempfile.mkdtemp(prefix="hour.", dir=os.confstr(65537))
+        for d in (self.shared, out / "home", out / "keys"):
+            d.mkdir()
+        self.log = open(out / "said", "a", buffering=1)
+        self.began, self.runs, self.letters, self.count = time.monotonic(), 0, {}, 0
+        self.pipe = self.proc = None
+
+    def say(self, what):
+        line = f"{time.monotonic() - self.began:8.1f} {what}"
+        print(line, flush=True)
+        self.log.write(line + "\n")
+
+    # ---------- the app ----------
+    def start(self):
+        self.runs += 1
+        self.logs = self.out / f"logs{self.runs}"
+        fifo = self.out / f"script{self.runs}"
+        os.mkfifo(fifo)
+        self.err = self.out / f"err{self.runs}"
+        self.proc = subprocess.Popen(
+            [self.app, "--home", self.out / "home", "--state-keys", self.out / "keys", "--logs", self.logs, "--silent",
+             "--no-activate", "--snarf-memory", "from the Mac 0", "--share", f"hour={self.shared}", "--script", fifo],
+            stderr=open(self.err, "wb"), stdin=subprocess.DEVNULL, env=dict(os.environ, TMPDIR=self.tmp))
+        # The app opens its end when its window is there.
+        until = time.monotonic() + BOOT
+        while self.pipe is None:
+            try:
+                self.pipe = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:
+                self.alive()
+                if time.monotonic() > until:
+                    raise Failed("the app does not open its script")
+                time.sleep(0.05)
+        os.set_blocking(self.pipe, True)
+
+    def alive(self):
+        if self.proc.poll() is not None:
+            raise Failed(f"the app ended with {self.proc.returncode}: {self.err.read_text(errors='replace')[-400:]}")
+        if "\nEXTINCTION" in self.console():
+            raise Failed("the guest went extinct")
+
+    def console(self):
+        try:
+            return (self.logs / "console.log").read_text(errors="replace").replace("\r", "")
+        except OSError:
+            return ""
+
+    def wait(self, what, true, seconds=ANSWER):
+        until = time.monotonic() + seconds
+        while not (got := true()):
+            self.alive()
+            if time.monotonic() > until:
+                self.picture("failed")
+                raise Failed(f"{what}: not within {seconds} s")
+            time.sleep(0.02)
+        return got
+
+    def heard(self, words, seconds=BOOT):
+        self.wait(f"the log says '{words}'", lambda: words in self.console(), seconds)
+
+    # ---------- a hand ----------
+    def step(self, line):
+        try:
+            os.write(self.pipe, (line + "\n").encode())
+        except BrokenPipeError:
+            time.sleep(1)
+            self.alive()
+            raise Failed("the app does not read its script any more")
+
+    def press(self, code, flags=0, modifier=None):
+        if modifier:
+            self.step(f"flags {modifier:x} {flags:x}")
+        self.step(f"down {code:x} {flags:x}")
+        time.sleep(0.008)
+        self.step(f"up {code:x} {flags:x}")
+        if modifier:
+            self.step(f"flags {modifier:x} 0")
+        time.sleep(0.008)
+
+    def type(self, text):
+        for c in text:
+            if c in KEYS:
+                self.press(KEYS[c])
+            else:
+                base = c.lower() if c.isupper() else SHIFTED[c]
+                self.press(KEYS[base], SHIFT, 0x38)
+
+    def chord(self, key, shift=False):
+        """Super, which is Command here, and a key."""
+        self.step(f"flags 37 {COMMAND:x}")
+        flags = COMMAND | (SHIFT if shift else 0)
+        if shift:
+            self.step(f"flags 38 {flags:x}")
+        self.press(KEYS[key], flags)
+        if shift:
+            self.step(f"flags 38 {COMMAND:x}")
+        self.step("flags 37 0")
+
+    # ---------- the screen ----------
+    def picture(self, name):
+        """The window's picture as (width, height, bytes), kept under this name."""
+        path = self.out / f"{name}.ppm"
+        path.unlink(missing_ok=True)
+        self.step(f"dump {path}")
+        until, size = time.monotonic() + 20, -1
+        while time.monotonic() < until and self.proc.poll() is None:
+            if path.exists() and (now := path.stat().st_size) and now == size:
+                break
+            size = path.stat().st_size if path.exists() else -1
+            time.sleep(0.05)
+        else:
+            return None
+        whole = path.read_bytes()
+        head = re.match(rb"P6\n(\d+) (\d+)\n255\n", whole)
+        return int(head[1]), int(head[2]), whole[head.end():]
+
+    def cells(self, name="screen"):
+        """The text screen as a table of cells: for each place that is not blank, its shape."""
+        grid = re.findall(r"aurora: console up (\d+)x(\d+) cells \((\d+)x(\d+) px, cell (\d+)x(\d+)\)", self.console())
+        if not grid or not (shot := self.picture(name)):
+            return {}
+        (cols, rows, w, h, cw, ch), (pw, ph, pixels) = map(int, grid[-1]), shot
+        if (pw, ph) != (w, h):
+            raise Failed(f"the screen is {pw}x{ph} and the console {w}x{h}")
+        ink, found = bytes(i > 100 for i in range(256)), {}
+        for r in range(rows):
+            lines = [pixels[3 * (r * ch + y) * w:3 * (r * ch + y + 1) * w][1::3].translate(ink) for y in range(ch)]
+            if not any(1 in line for line in lines):
+                continue
+            for c in range(cols):
+                shape = b"".join(line[c * cw:(c + 1) * cw] for line in lines)
+                if 1 in shape:
+                    found[r, c] = shape
+        return found
+
+    def screen(self):
+        table = collections.defaultdict(dict)
+        for (r, c), shape in self.cells().items():
+            table[r][c] = self.letters.get(shape, "?")
+        return ["".join(row.get(c, " ") for c in range(max(row) + 1)) for _, row in sorted(table.items())]
+
+    def learn(self):
+        """The letters, from the console's own echo of them at a prompt."""
+        every = "abcdefghijklmnopqrstuvwxyz0123456789.,:;()'-!ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        before = self.cells("before")
+        self.type(every)
+        time.sleep(1.5)
+        after = self.cells("letters")
+        new = [shape for place, shape in sorted(after.items()) if before.get(place) != shape]
+        if len(new) < len(every):
+            raise Failed(f"{len(every)} letters were typed and {len(new)} places changed")
+        for letter, shape in zip(every, new):
+            if (other := self.letters.setdefault(shape, letter)) != letter:
+                raise Failed(f"{other} and {letter} look the same: the screen is not read as it is drawn")
+        for _ in every:
+            self.press(BACKSPACE)
+        self.shown("Welcome to Thylacine.")  # and so the keys are the letters they are meant to be
+
+    def shown(self, words, seconds=ANSWER, last=False):
+        """Wait until the screen says this, in its last line if that is meant."""
+        def there():
+            lines = self.screen()
+            # What the cursor stands on is no letter.
+            return lines if any(words in " ".join(l.split()) for l in (lines[-1:] if last else lines)) else None
+        return self.wait(f"the screen says '{words}'", there, seconds)
+
+    # ---------- the first start ----------
+    def found(self):
+        self.heard("founding: asks for an owner")
+        time.sleep(1.5)
+        self.learn()
+        for prompt, answer in [("name:", NAME), ("passphrase (not shown):", PASS), ("the same once more:", PASS),
+                               ("or Enter for none:", "")]:
+            self.shown(prompt, last=True)
+            self.type(answer + "\n")
+        table = "\n".join(self.shown("Press Enter when you have written them down."))
+        words = {int(n): w for n, w in re.findall(r"(\d+)\. ([a-z]+)", table)}
+        if sorted(words) != list(range(1, 25)):
+            raise Failed(f"the phrase was read as {len(words)} words of 24")
+        self.type("\n")
+        asked = None
+        for _ in range(2):
+            def another():
+                found = re.search(r"word +(\d+):", (self.screen() or [""])[-1])
+                return found and found[1] != asked and found[1]
+            asked = self.wait("a word of the phrase is asked for", another)
+            self.type(words[int(asked)] + "\n")
+        for f in ("screen.ppm", "before.ppm", "letters.ppm"):
+            (self.out / f).unlink(missing_ok=True)  # one has the phrase on it
+        if any(f"{words[n]} {words[n + 1]}" in " ".join(self.console().split()) for n in range(1, 24)):
+            raise Failed("the phrase is in the log")
+
+    def login(self):
+        self.shown("Thylacine login:", BOOT, last=True) if self.letters else self.heard("login: asks for a name")
+        time.sleep(0.5)
+        self.type(NAME + "\n")
+        time.sleep(1.5)
+        self.type(PASS + "\n")
+        self.heard("halcyond: session up", ANSWER)
+        for _ in range(20):
+            self.type(f"\necho here > {SHARE}/here\n")
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                if (self.shared / "here").exists():
+                    (self.shared / "here").unlink()
+                    return
+                self.alive()
+                time.sleep(0.02)
+        self.picture("failed")
+        raise Failed("no shell of the session answers")
+
+    # ---------- the shell ----------
+    def tell(self, command, seconds=ANSWER):
+        """Run a command, and what it prints. The time is from the last Enter to the answer."""
+        self.count += 1
+        name = f"t{self.count}"
+        self.type(f"{command} > /home/{NAME}/{name}; mv /home/{NAME}/{name} {SHARE}/.{name}; mv {SHARE}/.{name} {SHARE}/{name}")
+        t0 = time.monotonic()
+        self.type("\n")
+        path = self.shared / name
+        self.wait(f"the shell answers '{command}'", path.exists, seconds)
+        self.took = round(time.monotonic() - t0, 3)
+        text = path.read_text(errors="replace")
+        path.unlink()
+        return text
+
+    def expect(self, what, got, want):
+        if got != want:
+            raise Failed(f"{what}: {got[:200]!r}, not {want[:200]!r}")
+
+    def helpers(self):
+        ps = subprocess.run(["pgrep", "-f", f"^{self.helper}"], capture_output=True, text=True).stdout.split()
+        return [int(p) for p in ps]
+
+    def pasteboard(self):
+        ps = subprocess.run(["pgrep", "-P", str(self.proc.pid)], capture_output=True, text=True).stdout.split()
+        return [int(p) for p in ps]
+
+    def numbers(self):
+        got = dict(app=measure(self.proc.pid), helper=measure((self.helpers() or [0])[0]))
+        if None in got.values():
+            self.alive()
+            raise Failed("the helper is gone")
+        got["others"] = [m for p in self.pasteboard() if (m := measure(p))]
+        return got
+
+    def round(self, n):
+        took = {}
+        self.expect("echo", self.tell(f"echo round {n}"), f"round {n}\n")
+        took["echo"] = self.took
+        self.type(f"clear; cd /home/{NAME}/sums; echo // {n} >> nora-demo.go; go build -o ../total .; cd\n")
+        out = self.tell("./total", BUILD)
+        took["go"] = self.took
+        if not re.search(r"^grand: \d+$", out, re.M):
+            raise Failed(f"Go's program says {out[:200]!r}")
+        self.type(f"nora note{n}\n")
+        time.sleep(2)
+        self.type(f"iround {n}, by hand")
+        self.press(ESCAPE)
+        time.sleep(0.5)
+        self.type(":wq\n")
+        time.sleep(1)
+        self.expect("nora's file", self.tell(f"cat note{n}"), f"round {n}, by hand")  # nora adds no line's end
+        self.type("clear; manual halcyon\n")
+        time.sleep(2)
+        (self.shared / "in").write_text(f"in {n}\n" * 1000)
+        self.expect("a file from the Mac", self.tell(f"cat {SHARE}/in"), f"in {n}\n" * 1000)
+        took["in"] = self.took
+        self.tell(f"echo to the Mac {n} > /mnt/mac/snarf; echo")
+        self.expect("the clipboard", self.tell("cat /mnt/mac/snarf"), f"to the Mac {n}\n")
+        self.chord("h")
+        time.sleep(2)
+        self.expect("a new tile", self.tell("echo beside"), "beside\n")
+        took["tile"] = self.took
+        self.step("size 1000x700")
+        time.sleep(2)
+        self.expect("in a smaller window", self.tell("echo small"), "small\n")
+        self.step("size 1280x800")
+        time.sleep(2)
+        self.type("ls -l /bin\n")
+        time.sleep(1)
+        self.chord("q", shift=True)
+        time.sleep(2)
+        self.expect("the first tile", self.tell("echo alone"), "alone\n")
+        if n % 10 == 1:
+            self.type(f'mkdir -p dos; dosbox-x -c "mount c /home/{NAME}/dos" -c "c:" -c "echo round {n}> SAID.TXT"\n')
+            time.sleep(15)
+            self.type("exit\n")
+            time.sleep(3)
+            self.expect("DOSBox-X's file", self.tell("cat dos/SAID.TXT").strip(), f"round {n}")
+        pages = re.search(r"^charged: +(\d+) pages", self.tell("cat /ctl/memory"), re.M)
+        if not pages:
+            raise Failed("/ctl/memory does not say what is charged")
+        guest = dict(mb=round(int(pages[1]) * 4096 / 1e6, 1))  # what its programs hold
+        procs = self.tell("ps").count("\n") - 1
+        return dict(took=took, guest=guest, procs=procs)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("app", type=pathlib.Path)
+    ap.add_argument("out", type=pathlib.Path)
+    ap.add_argument("--minutes", type=float, default=60)
+    ap.add_argument("--rounds", type=int, default=10**6)
+    ap.add_argument("--rest", type=float, default=60)
+    a = ap.parse_args()
+    a.out.mkdir()
+    h = Hour(a.app.absolute(), a.out.absolute())
+    if h.helpers():
+        sys.exit("hour.py: a helper of this bundle is running already")
+    rounds = []
+    try:
+        h.say("the first start")
+        h.start()
+        h.found()
+        h.say("the system has an owner; the phrase was read off the screen, and is not in the log")
+        h.login()
+        h.say("Halcyon is up, and its shell answers")
+        h.picture("session")
+        h.type("cp -r /goroot/demo sums\n")
+        end = time.monotonic() + 60 * a.minutes
+        while time.monotonic() < end and len(rounds) < a.rounds:
+            t0 = time.monotonic()
+            r = h.round(len(rounds) + 1)
+            r.update(h.numbers(), at=round(time.monotonic() - h.began, 1), s=round(time.monotonic() - t0, 1))
+            rounds.append(r)
+            with open(h.out / "rounds.jsonl", "a") as f:
+                f.write(json.dumps(r) + "\n")
+            h.say(f"round {len(rounds)}: {r['s']} s, {r['took']}, app {r['app']}, helper {r['helper']}, guest {r['guest']['mb']} MB, {r['procs']} processes")
+        h.picture("end")
+        was, t0 = h.numbers(), time.monotonic()
+        time.sleep(a.rest)
+        now, s = h.numbers(), time.monotonic() - t0
+        rest = {w: round(100 * (now[w]["cpu"] - was[w]["cpu"]) / s, 1) for w in ("app", "helper")}
+        h.say(f"at rest for {s:.0f} s: {rest} percent of a processor")
+        h.proc.send_signal(signal.SIGTERM)
+        t0 = time.monotonic()
+        if h.proc.wait(120) != 0:
+            raise Failed(f"Quit: the app ended with {h.proc.returncode}")
+        h.say(f"Quit took {time.monotonic() - t0:.1f} s")
+        if h.helpers():
+            raise Failed("the helper is still there")
+        os.close(h.pipe)
+        h.pipe = None
+        h.start()
+        h.say("the second start")
+        h.login()
+        for n in (1, len(rounds)):
+            h.expect(f"the file of round {n}", h.tell(f"cat note{n}"), f"round {n}, by hand")
+        h.proc.send_signal(signal.SIGTERM)
+        h.proc.wait(120)
+        # An hour's later half against its middle: what grows on is a leak.
+        third = max(1, len(rounds) // 3)
+        for who in ("app", "helper", "guest"):
+            mid, late = (statistics.median(r[who]["mb"] for r in part) for part in (rounds[third:2 * third] or rounds, rounds[-third:]))
+            h.say(f"{who}: {mid} MB in the middle third, {late} MB in the last")
+            if len(rounds) >= 30 and late > 1.1 * mid + 20:
+                raise Failed(f"the {who} grows")
+        echo = [r["took"]["echo"] for r in rounds]
+        h.say(f"an answer took {statistics.median(echo)} s, at most {max(echo)}")
+        if max(echo) > 10 * max(0.1, statistics.median(echo)):
+            raise Failed("an answer came late")
+        h.say(f"PASS: {len(rounds)} rounds")
+    except Failed as e:
+        h.say(f"FAIL: {e}")
+        return 1
+    finally:
+        if h.proc and h.proc.poll() is None:
+            h.proc.send_signal(signal.SIGTERM)
+            try:
+                h.proc.wait(60)
+            except subprocess.TimeoutExpired:
+                h.proc.kill()
+        if left := os.listdir(h.tmp):
+            h.say(f"left in the temporary directory: {left}")
+        shutil.rmtree(h.tmp)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

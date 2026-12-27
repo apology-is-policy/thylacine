@@ -42,6 +42,7 @@ use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalDrawable, CAMetalLayer};
 use crate::display::{pixels, Display, Input, Memory, Order, Pixels, Place, Pointer, Rect, UiInfo};
 use crate::keymap;
 use crate::saved::Free;
+use crate::script::{Hand, Mouse, Step};
 use crate::surfaces::{Frame, Surface};
 
 const SHADERS: &str = r#"
@@ -994,6 +995,7 @@ pub struct Options {
     pub print_stats: bool,
     pub exit_after: Option<f64>,                               // seconds
     pub dump: Option<String>, // a PPM of the pipeline's output, written at exit_after
+    pub script: Option<String>, // a pipe that says what to do, a line at a time (script.rs)
     pub scripted_input: bool, // one second in, a fixed run of key and pointer events through the window
     pub resize_to: Option<(f64, f64)>, // one second in, the window's content set to this many points, and nudged a second later
     pub scripted_bar: bool, // one second in, the content set a point past the scanout each way; then clicks on the picture's corners and on the bars
@@ -1053,6 +1055,9 @@ define_class!(
 
         #[unsafe(method(scripted:))]
         fn scripted(&self, _timer: &NSTimer) { self.scripted_input(); }
+
+        #[unsafe(method(scriptedItem:))]
+        fn scripted_item(&self, _sender: Option<&AnyObject>) { eprintln!("scripted: the menu's own item"); }
 
         #[unsafe(method(resize:))]
         fn resize(&self, _timer: &NSTimer) { self.scripted_resize(); }
@@ -1126,6 +1131,16 @@ define_class!(
         fn key_down(&self, ev: &NSEvent) {
             self.settle_modifiers(ev);
             self.key(ev.keyCode(), true);
+        }
+
+        // The app takes a key with Command before AppKit has it (main.rs, sendEvent:), so there is none to ask about.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, ev: &NSEvent) -> bool {
+            let others = NSEventModifierFlags::Control | NSEventModifierFlags::Option;
+            if self.ivars().opts.scripted_input && ev.modifierFlags().contains(NSEventModifierFlags::Command) && !ev.modifierFlags().intersects(others) {
+                eprintln!("scripted: AppKit was asked about key {:#x} with Command", ev.keyCode());
+            }
+            false
         }
 
         #[unsafe(method(keyUp:))]
@@ -1580,7 +1595,7 @@ impl GuestView {
         if let Some(r) = iv.renderer.borrow_mut().as_mut() {
             r.upload(&iv.display(), &mut iv.stats.borrow_mut());
         }
-        let Some((rect, _, (tw, th))) = self.picture() else {
+        let Some((_, _, (tw, th))) = self.picture() else {
             eprintln!("scripted: no scanout, the pointer is not tried");
             return;
         };
@@ -1595,9 +1610,7 @@ impl GuestView {
             w: tw,
             h: th,
         };
-        let x = rect.origin.x + (gx as f64 + 0.5) * rect.size.width / tw as f64;
-        let y = rect.origin.y + rect.size.height - (gy as f64 + 0.5) * rect.size.height / th as f64;
-        let p = self.convertPoint_toView(NSPoint::new(x, y), None);
+        let Some(p) = self.over(gx, gy) else { return };
         let wn = window.windowNumber();
         // What the view sent for one event: None if nothing, or else the place it gave it.
         let sent = |ty: NSEventType, button: Option<bool>| {
@@ -1938,6 +1951,31 @@ impl GuestView {
         }
     }
 
+    // A key with Command, or with Shift and Command, is the guest's unless a menu of the app's has it. With
+    // Control or Option as well it goes the way AppKit has for it: Lock Screen and Force Quit are such.
+    // Whether it was taken.
+    pub fn command_key(&self, ev: &NSEvent) -> bool {
+        let flags = ev.modifierFlags();
+        if ev.r#type() != NSEventType::KeyDown
+            || !flags.contains(NSEventModifierFlags::Command)
+            || flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option)
+        {
+            return false;
+        }
+        // The bar has the app's menus; macOS's own is not in it.
+        let bar = NSApplication::sharedApplication(self.mtm()).mainMenu();
+        let ours = bar.is_some_and(|bar| {
+            bar.itemArray()
+                .iter()
+                .filter_map(|top| top.submenu())
+                .any(|menu| menu.performKeyEquivalent(ev))
+        });
+        if !ours {
+            self.keyDown(ev);
+        }
+        true
+    }
+
     // Where the scanout is shown in the view, how many view points a guest pixel takes, and the
     // scanout's size. None while there is no scanout, or while a frame is being drawn.
     fn picture(&self) -> Option<(NSRect, f64, (u32, u32))> {
@@ -1956,6 +1994,64 @@ impl GuestView {
         let rect = (r.origin.x, r.origin.y, r.size.width, r.size.height);
         let (x, y) = guest_pixel(p.x, p.y, rect, w, h)?;
         Some(Place { x, y, w, h })
+    }
+
+    // The place in the window over the middle of a pixel of the guest's.
+    fn over(&self, gx: u32, gy: u32) -> Option<NSPoint> {
+        let (rect, _, (tw, th)) = self.picture()?;
+        let x = rect.origin.x + (gx as f64 + 0.5) * rect.size.width / tw as f64;
+        let y = rect.origin.y + rect.size.height - (gy as f64 + 0.5) * rect.size.height / th as f64;
+        Some(self.convertPoint_toView(NSPoint::new(x, y), None))
+    }
+
+    // One step of a test's script. A key goes to the window, as AppKit hands it one; the pointer's events to
+    // the view, because a window that is not key keeps a click for itself.
+    pub fn play(&self, step: &Step) {
+        let Some(window) = self.window() else {
+            return eprintln!("script: no window");
+        };
+        let (now, wn) = (uptime(), window.windowNumber());
+        match step {
+            // The guest's keys and no one else's: the view is told itself, and neither AppKit nor macOS hears of an
+            // event. A chord of the guest's may be one of theirs, and Shift-Command-Q is Log Out.
+            Step::Key(hand, code, flags) => {
+                let ty = if *hand == Hand::Flags { NSEventType::FlagsChanged } else { NSEventType::KeyDown };
+                match NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    ty, NSPoint::new(0.0, 0.0), NSEventModifierFlags(*flags), now, wn, None, ns_string!(""), ns_string!(""), false, *code) {
+                    None => eprintln!("script: no event for {step:?}"),
+                    Some(ev) => match hand {
+                        Hand::Down => self.keyDown(&ev),
+                        Hand::Up => self.keyUp(&ev),
+                        Hand::Flags => self.flagsChanged(&ev),
+                    },
+                }
+            }
+            Step::Mouse(how, x, y) => {
+                let ty = match how {
+                    Mouse::Move => NSEventType::MouseMoved,
+                    Mouse::Drag => NSEventType::LeftMouseDragged,
+                    Mouse::Press => NSEventType::LeftMouseDown,
+                    Mouse::Release => NSEventType::LeftMouseUp,
+                };
+                let ev = self.over(*x, *y).and_then(|p| {
+                    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                        ty, p, NSEventModifierFlags::empty(), now, wn, None, 0, 1, 1.0)
+                });
+                let sent = ev.is_some_and(|ev| match how {
+                    Mouse::Move | Mouse::Drag => self.pointer(&ev),
+                    Mouse::Press => self.button(&ev, button_code(0), true),
+                    Mouse::Release => self.button(&ev, button_code(0), false),
+                });
+                if !sent {
+                    eprintln!("script: not sent: {step:?}");
+                }
+            }
+            Step::Size(w, h) => window.setContentSize(NSSize::new(*w, *h)),
+            Step::Dump(path) => {
+                self.catch_up();
+                self.dump(path);
+            }
+        }
     }
 
     // Bring the Mac's pointer up to the guest's: its image, whether it shows one, and the size a
@@ -2492,6 +2588,34 @@ impl GuestView {
         } // Command down -> 219
         akey(NSEventType::KeyDown, 0x02, cmd); // D down with Command -> 32
         akey(NSEventType::KeyUp, 0x02, cmd); // D up with Command -> 32 release, IF AppKit delivers it
+        // The grave accent with Command is AppKit's, for the next window, and no view hears of it: the guest's here.
+        if let Some(ev) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::new(0.0, 0.0), cmd, 0.0, wn, None, ns_string!("`"), ns_string!("`"), false, 0x32) {
+            app.sendEvent(&ev);
+        }
+        akey(NSEventType::KeyUp, 0x32, cmd);
+        // An item of the app's own menu has its key before the guest does, and only the key it names: with Shift as
+        // well it is the guest's, or closing a tile would be Quit. With Control as well the view does not take it. J,
+        // for which macOS has nothing: Q with either would leave the session or lock it.
+        if let Some(menu) = app.mainMenu().and_then(|bar| bar.itemAtIndex(0)?.submenu()) {
+            let j = |other: NSEventModifierFlags, name: &NSString| {
+                NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    NSEventType::KeyDown, NSPoint::new(0.0, 0.0), cmd | other, 0.0, wn, None, name, name, false, 0x26)
+            };
+            // SAFETY: the selector is this view's own, and the view outlives the script.
+            unsafe {
+                let it = menu.addItemWithTitle_action_keyEquivalent(ns_string!("Trial"), Some(sel!(scriptedItem:)), ns_string!("j"));
+                it.setTarget(Some(self));
+                for ev in [j(none, ns_string!("j")), j(NSEventModifierFlags::Shift, ns_string!("J"))].into_iter().flatten() {
+                    app.sendEvent(&ev);
+                }
+                menu.removeItem(&it);
+            }
+            akey(NSEventType::KeyUp, 0x26, cmd | NSEventModifierFlags::Shift);
+            if j(NSEventModifierFlags::Control, ns_string!("j")).is_none_or(|ev| self.command_key(&ev)) {
+                eprintln!("scripted: J with Command and Control was taken");
+            }
+        }
         let fl = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
             NSEventType::FlagsChanged, NSPoint::new(0.0, 0.0), none, 0.0, wn, None, ns_string!(""), ns_string!(""), false, 0x37);
         if let Some(ev) = fl {
@@ -2509,15 +2633,7 @@ impl GuestView {
     // write what the pipeline makes of it.
     pub fn finish(&self) {
         let iv = self.ivars();
-        if let Some(r) = iv.renderer.borrow_mut().as_mut() {
-            r.upload(&iv.display(), &mut iv.stats.borrow_mut());
-        }
-        // A display that sleeps gives no ticks, so the pointer is brought up to date here as well,
-        // and with it what is drawn of the guest's own.
-        self.wear_pointer();
-        if let Some(r) = iv.renderer.borrow_mut().as_mut() {
-            self.draw_pointer(r);
-        }
+        self.catch_up();
         let b = self.bounds();
         let told = match iv.told.get() {
             Some(t) => format!(
@@ -2571,33 +2687,56 @@ impl GuestView {
                     lag_said(iv.lag.get().ever)
                 );
             }
-            if let Some(path) = &iv.opts.dump {
-                match r.snapshot() {
-                    Some((w, h, rgb)) => {
-                        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-                        out.extend_from_slice(&rgb);
-                        match std::fs::write(path, out) {
-                            Ok(()) => eprintln!("dump: {w}x{h} to {path}"),
-                            Err(e) => eprintln!("dump: {path}: {e}"),
-                        }
-                    }
-                    None => eprintln!("dump: no scanout to show"),
+        }
+        if let Some(path) = &iv.opts.dump {
+            self.dump(path);
+        }
+    }
+
+    // The frame and the pointer as the guest has them now. A display that sleeps gives no ticks, and a
+    // script does not wait for one.
+    fn catch_up(&self) {
+        let iv = self.ivars();
+        if let Some(r) = iv.renderer.borrow_mut().as_mut() {
+            r.upload(&iv.display(), &mut iv.stats.borrow_mut());
+        }
+        self.wear_pointer();
+        if let Some(r) = iv.renderer.borrow_mut().as_mut() {
+            self.draw_pointer(r);
+        }
+    }
+
+    // The pipeline's output as a PPM, and beside it the pointer that the Mac wears.
+    fn dump(&self, path: &str) {
+        let iv = self.ivars();
+        let (guard, worn) = (iv.renderer.borrow(), iv.worn.borrow());
+        let Some(r) = guard.as_ref() else {
+            return eprintln!("dump: nothing is drawn yet");
+        };
+        match r.snapshot() {
+            Some((w, h, rgb)) => {
+                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                out.extend_from_slice(&rgb);
+                match std::fs::write(path, out) {
+                    Ok(()) => eprintln!("dump: {w}x{h} to {path}"),
+                    Err(e) => eprintln!("dump: {path}: {e}"),
                 }
-                // The pointer the Mac wears, beside the picture: <name>-pointer.ppm.
-                if let (Some(p), Some(cursor), true) = (&worn.image, &worn.cursor, worn.on) {
-                    let beside = format!("{}-pointer.ppm", path.trim_end_matches(".ppm"));
-                    match over_grey(cursor, p.w, p.h) {
-                        Some(rgb) => {
-                            let mut out = format!("P6\n{} {}\n255\n", p.w, p.h).into_bytes();
-                            out.extend_from_slice(&rgb);
-                            match std::fs::write(&beside, out) {
-                                Ok(()) => eprintln!("dump: pointer {}x{} to {beside}", p.w, p.h),
-                                Err(e) => eprintln!("dump: {beside}: {e}"),
-                            }
-                        }
-                        None => eprintln!("dump: the pointer could not be drawn"),
+            }
+            None => eprintln!("dump: no scanout to show"),
+        }
+        // The pointer the Mac wears, beside the picture: <name>-pointer.ppm.
+        if let (Some(p), Some(cursor), true) = (&worn.image, &worn.cursor, worn.on) {
+            let beside = format!("{}-pointer.ppm", path.trim_end_matches(".ppm"));
+            match over_grey(cursor, p.w, p.h) {
+                Some(rgb) => {
+                    let mut out = format!("P6\n{} {}\n255\n", p.w, p.h).into_bytes();
+                    out.extend_from_slice(&rgb);
+                    match std::fs::write(&beside, out) {
+                        Ok(()) => eprintln!("dump: pointer {}x{} to {beside}", p.w, p.h),
+                        Err(e) => eprintln!("dump: {beside}: {e}"),
                     }
                 }
+                None => eprintln!("dump: the pointer could not be drawn"),
             }
         }
     }
