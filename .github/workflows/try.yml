@@ -1,0 +1,49 @@
+# THROWAWAY: not to land.
+name: aux-chords
+on:
+  push:
+    branches: ['try/aux-chords**']
+permissions:
+  contents: read
+jobs:
+  mac:
+    name: ${{ matrix.on }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        on: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v4
+      - name: the app
+        run: |
+          swiftc -o "$RUNNER_TEMP/keys" trial/keys3.swift; ls -l "$RUNNER_TEMP/keys"
+          a=$RUNNER_TEMP/Trial.app/Contents; mkdir -p "$a/MacOS"; cp "$RUNNER_TEMP/keys" "$a/MacOS/Trial"
+          for x in "CFBundleIdentifier org.example.trial" "CFBundleExecutable Trial" "CFBundleName Trial" "CFBundlePackageType APPL"; do defaults write "$a/Info.plist" ${x% *} -string ${x#* }; done
+          codesign --force --sign - "$RUNNER_TEMP/Trial.app"
+      - name: plain
+        if: always()
+        run: |
+          l=$RUNNER_TEMP/plain.log; open "$RUNNER_TEMP/Trial.app" --args app plain "$l"; sleep 5
+          /usr/bin/perl -e 'alarm 150; exec @ARGV' "$RUNNER_TEMP/keys" press "$l" || echo "hand rc $?"; cat "$l"; pkill -x Trial || true; sleep 1
+      - name: send
+        if: always()
+        run: |
+          l=$RUNNER_TEMP/send.log; open "$RUNNER_TEMP/Trial.app" --args app send "$l"; sleep 5
+          /usr/bin/perl -e 'alarm 150; exec @ARGV' "$RUNNER_TEMP/keys" press "$l" || echo "hand rc $?"; cat "$l"; pkill -x Trial || true; sleep 1
+      - name: hot
+        if: always()
+        run: |
+          l=$RUNNER_TEMP/hot.log; open "$RUNNER_TEMP/Trial.app" --args app hot "$l"; sleep 5
+          /usr/bin/perl -e 'alarm 150; exec @ARGV' "$RUNNER_TEMP/keys" press "$l" || echo "hand rc $?"; cat "$l"; pkill -x Trial || true; sleep 1
+      - name: cgs
+        if: always()
+        run: |
+          l=$RUNNER_TEMP/cgs.log; open "$RUNNER_TEMP/Trial.app" --args app cgs "$l"; sleep 5
+          /usr/bin/perl -e 'alarm 150; exec @ARGV' "$RUNNER_TEMP/keys" press "$l" || echo "hand rc $?"; cat "$l"; pkill -x Trial || true; sleep 1
+      - name: push
+        if: always()
+        run: |
+          l=$RUNNER_TEMP/push.log; open "$RUNNER_TEMP/Trial.app" --args app push "$l"; sleep 5
+          /usr/bin/perl -e 'alarm 150; exec @ARGV' "$RUNNER_TEMP/keys" press "$l" || echo "hand rc $?"; cat "$l"; pkill -x Trial || true; sleep 1
