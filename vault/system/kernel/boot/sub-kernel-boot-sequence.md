@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -254,7 +254,8 @@ quotes one, with the commit it was measured on.
 
 The banner contract [[abi-boot-banner]] is UNCHANGED: `Thylacine boot OK` and
 the `EXTINCTION:` prefix are what it pins, and this is an additive diagnostic
-line of the same class as its two neighbours.
+line of the same class as its two neighbours. Each of the four is one push into the
+console's ring (`cons_diag_line_say`, [[sub-kernel-cons]]), at most 256 bytes long.
 
 ### Service kernel threads started late, and why the retirer is one of them
 
