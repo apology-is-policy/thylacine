@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Colors.h"
+#include "Downloads.h"
 #include "Finder.h"
 #include "LineEdit.h"
 #include "Menu.h"
@@ -41,7 +42,7 @@ private:
     // Some of the places stay the user's, whatever the pages open.
     static constexpr size_t mostTabsForPages = 80;
 
-    enum class Place : uint8_t { Nowhere, Tab, NewTab, TabsBefore, TabsBehind, Back, Forward, Reload, Field, Notice, Sheet, Finder, Page };
+    enum class Place : uint8_t { Nowhere, Tab, NewTab, TabsBefore, TabsBehind, Back, Forward, Reload, Field, Notice, Sheet, Finder, Files, Page };
     struct Hit {
         Place place { Place::Nowhere };
         size_t tab { 0 };
@@ -69,6 +70,8 @@ private:
     Tab* openTabFor(Tab& opener, WKPageConfigurationRef) final;
     void openBehind(Tab& opener, WKURLRequestRef) final;
     void tabAsksToClose(Tab&) final;
+    void fileComes(Tab&, WKDownloadRef) final;
+    void filesChanged();
     void tell(Tab&, const String&, Until = Until::UserActs) final;
 
     Tab* current() const { return m_current < m_tabs.size() ? m_tabs[m_current].get() : nullptr; }
@@ -158,6 +161,10 @@ private:
     WKRetainPtr<WKPageConfigurationRef> m_configuration;
     Colors m_colors;
     std::unique_ptr<Screen> m_screen;
+    // A file outlives the tab that it came with.
+    Downloads m_files { [this] { filesChanged(); } };
+    // The user has heard that a file is on its way still, and that it ends with the window.
+    bool m_isToldOfFiles { false };
     Vector<std::unique_ptr<Tab>> m_tabs;
     size_t m_current { 0 };
     int m_leftOfTabs { 0 };

@@ -34,6 +34,8 @@ namespace Boosty {
 //   tabs N        there are N tabs
 //   asleep N      waits until N tabs have been put aside
 //   list TEXT     waits until the user has the list TEXT before their eyes (Menu.h says how it is written), nothing for none
+//   saves TEXT    waits until the lines of the files that are saved have been painted as TEXT (Downloads.h), nothing for none
+//   close?        asks the window to close when it may stay
 //   find TEXT     waits until the finder has been painted as TEXT (Finder.h says how that is written), nothing for none
 //   asks TEXT     waits until the user has the question TEXT before their eyes (Sheet.h says how it is written), nothing for none; "asks!" looks once
 //   process NAME  the page's process is called NAME from now on
@@ -331,7 +333,9 @@ private:
             event.kind = Event::Kind::Focus;
             words >> event.isDown;
             m_client.handle(event);
-        } else if (step == "close")
+        } else if (step == "close?")
+            m_client.closeWasAsked();
+        else if (step == "close")
             return m_client.closeWasAsked();
         else if (step == "title")
             return waitFor(line, [this, rest] { return m_title == rest; });
@@ -379,6 +383,8 @@ private:
                 printf("paper: wrong: %s, there are %zu\n", line.c_str(), there);
         } else if (step == "list")
             return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().list), rest); }, [this] { return PaperScreen::words(m_client.state().list); });
+        else if (step == "saves")
+            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().files), rest); }, [this] { return PaperScreen::words(m_client.state().files); });
         else if (step == "find")
             return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().finder), rest); }, [this] { return PaperScreen::words(m_client.state().finder); });
         else if (step == "asks")

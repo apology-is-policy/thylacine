@@ -1182,6 +1182,142 @@ key 33 6 2
 find
 STEPS
 
+# Files are saved after a question only, whole, below a name that was free; and what the sender calls a file is no place.
+run saves "$evil/files" <<'STEPS'
+title files
+click 100 75
+asks evil.localhost gives you a file of 17 kB|||report.txt|1|Save/Do not save
+still
+shot saves-asks.png
+sleep 600
+key 28 13 0
+asks
+saves report.txt|in ~/downloads
+click 100 75
+asks evil.localhost gives you a file of 17 kB|||report.txt|1|Save/Do not save/No more of these
+sleep 600
+key 28 13 0
+saves report.txt|in ~/downloads/report (2).txt|in ~/downloads
+click 100 115
+asks This page gives you a file of 18 bytes|||...
+type ../../up/.made.txt
+sleep 600
+key 28 13 0
+saves report.txt|in ~/downloads/report (2).txt|in ~/downloads/made.txt|in ~/downloads
+still
+shot saves.png
+whole
+title files
+tabs 1
+STEPS
+run saves-names "$evil/file?..%2F..%2F.profile" <<STEPS
+asks evil.localhost gives you a file of 17 kB|||profile|1|Save/Do not save
+sleep 600
+key 1 27 0
+asks
+saves
+key 38 12 2
+type evil.localhost:$port/odd
+key 28 13 0
+asks evil.localhost gives you a file of 700 bytes|||odd|1|Save/Do not save
+sleep 600
+key 28 13 0
+saves odd|in ~/downloads
+STEPS
+# A tab that was opened for a file alone does not stay, whoever opened it.
+run saves-link "$evil/files" <<'STEPS'
+title files
+click 100 155
+asks evil.localhost gives you a file of 17 kB|||beside.txt|1|Save/Do not save
+tabs 1
+sleep 600
+key 28 13 0
+saves beside.txt|in ~/downloads
+middle 100 75
+asks evil.localhost gives you a file of 17 kB|||report.txt|1|Save/Do not save/No more of these
+tabs 1
+sleep 600
+key 28 13 0
+saves beside.txt|in ~/downloads/report.txt|in ~/downloads
+title files
+STEPS
+# What does not come whole is not there, and what the user ends does not come.
+run saves-cut "$evil/files" <<'STEPS'
+title files
+click 100 235
+asks evil.localhost gives you a file of 100 kB|||cut.bin|1|Save/Do not save
+sleep 600
+key 28 13 0
+saves cut.bin|Not saved: it broke off
+click 100 195
+asks evil.localhost gives you a file of 10.0 MB|||slow.bin|1|Save/Do not save/No more of these
+sleep 600
+key 28 13 0
+saves cut.bin|Not saved: it broke off/slow.bin|2.0 MB of 10.0 MB
+still
+shot saves-cut.png
+click 545 617
+saves cut.bin|Not saved: it broke off
+click 545 617
+saves
+still
+whole
+STEPS
+# Closing the window ends it too, and that is said once.
+run saves-close "$evil/files" <<'STEPS'
+title files
+click 100 195
+asks evil.localhost gives you a file of 10.0 MB|||slow.bin|1|Save/Do not save
+sleep 600
+key 28 13 0
+saves slow.bin|2.0 MB of 10.0 MB
+close?
+notice A file is still on its way. Close once more, and it ends too.
+title files
+click 545 617
+saves
+click 100 195
+asks evil.localhost gives you a file of 10.0 MB|||slow.bin|1|Save/Do not save/No more of these
+sleep 600
+key 28 13 0
+saves slow.bin|2.0 MB of 10.0 MB
+key 17 23 2
+notice A file is still on its way. Close once more, and it ends too.
+title New page
+tabs 1
+saves slow.bin|2.0 MB of 10.0 MB
+STEPS
+# A page that wants more and more is asked to be quiet, and five files are more than there are lines.
+run saves-most "$evil/many" < <(echo "title many"; echo "click 600 300"; echo "title asked"; for i in 1 2 3; do printf '%s\n' "asks This page gives you a file of 1 byte|||f$i|..." "sleep 600" "key 28 13 0"; done
+    printf '%s\n' "asks This page gives you a file of 1 byte|||f4|1|Save/Do not save/No more of these" "sleep 600" "key 28 13 0" "asks" "saves f1|in ~/downloads/f2|in ~/downloads/f3|in ~/downloads/f4|in ~/downloads" "click 600 300" \
+        "asks This page gives you a file of 1 byte|||f1|1|Save/Do not save/No more of these" "sleep 600" "key 28 13 0" "saves f2|in ~/downloads/f3|in ~/downloads/f4|in ~/downloads/f1 (2)|in ~/downloads")
+# Another file system: the file is copied. A home without the right to write there says so.
+run saves-far "$evil/file?far.txt" <<'STEPS'
+asks evil.localhost gives you a file of 17 kB|||far.txt|1|Save/Do not save
+sleep 600
+key 28 13 0
+saves far.txt|in ~/downloads
+STEPS
+far=$(mktemp -d /dev/shm/far.XXXXXX); mkdir -p home-saves-far; ln -s "$far" home-saves-far/downloads
+run saves-shut "$evil/file?shut.txt" <<'STEPS'
+asks evil.localhost gives you a file of 17 kB|||shut.txt|1|Save/Do not save
+sleep 600
+key 28 13 0
+saves shut.txt|Not saved: ...
+STEPS
+mkdir -p home-saves-shut/downloads; chmod 555 home-saves-shut/downloads
+# What lies on this computer is not saved from there.
+cp "$page" near.odd; printf '<!doctype html><title>near</title><body style="margin:0"><a style="display:block;height:30px" href="near.odd">it</a><a style="display:block;height:30px" download href="near.odd">it</a>' > near.html
+run saves-near "$PWD/near.html" <<'STEPS'
+title near
+click 5 75
+notice Boosty cannot show a file of this kind.
+click 5 105
+notice This file is on this computer already.
+asks
+saves
+STEPS
+
 run table "$page" <<'STEPS'
 goes example.org => https://example.org/
 goes example.org:81/x => https://example.org:81/x
@@ -1228,6 +1364,20 @@ for name in $names; do
     r=$(cat "$name.rc"); [ "$r" = 0 ] && grep -q 'pictures shown' "$name.out" && ! grep -q 'waited too long\|not written\|no such step\|paper: wrong' "$name.out" && ! grep 'were not told of' "$name.out" | grep -qv 'paper: 0 pixels'
     say $? "$name$([ "$r" = 0 ] || echo ": it ended with $r")"; grep -E 'waited|not written|no such|wrong|not told of' "$name.out" | sort | uniq -c | cut -c1-200; head -n 5 "$name.err" | cut -c1-200
 done
+
+# What lies in the homes now: each file whole, for its user and readable, nothing beside them, and nothing left where the engine wrote.
+saved() { # RUN WANTED...: "NAME SIZE" each
+    case " $names " in *" $1 "*) ;; *) return;; esac
+    local is wanted; is=$(cd "home-$1/downloads" 2>/dev/null && find . -type f -printf '%P %s %m\n' | sort); wanted=$([ $# = 1 ] || printf '%s 644\n' "${@:2}" | sort)
+    [ "$is" = "$wanted" ] && [ -z "$(find "home-$1" -name 'file-*')" ]; say $? "$1: what was saved: $(tr '\n' ';' <<< "$is")$(find "home-$1" -name 'file-*' | tr '\n' ' ')"
+}
+saved saves "report.txt 17000" "report (2).txt 17000" "made.txt 18"
+saved saves-names "odd 700"
+saved saves-link "beside.txt 17000" "report.txt 17000"
+saved saves-cut; saved saves-close; saved saves-near; saved saves-shut
+saved saves-most "f1 1" "f2 1" "f3 1" "f4 1" "f1 (2) 1"
+saved saves-far "far.txt 17000"
+rm -r "$far"
 
 if [ -n "${ONLY:-}" ]; then
     case " $ONLY " in *" tiletest "*) tile;; esac

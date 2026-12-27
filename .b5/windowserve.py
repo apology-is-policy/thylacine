@@ -9,6 +9,8 @@
 #   /cookies    says which cookies came with the question, and gives one that no other site's page may use
 #   /sleeper?N  a long page with a field, whose title says where it stands and what is written there     /once?N   a page the first time, and then nothing
 #   /form       a form, and its answer       /links      links to open beside the page             /find?q=WORDS   says WORDS
+#   /file?NAME  a file of 17,000 bytes that calls itself NAME       /files     links to files      /many   asks to save six of them
+#   /slowfile   two of ten million bytes, and no more       /cutfile   breaks off after 5,000 of 100,000      /odd   a kind that nobody shows
 #   /secret?N   for "cat" with the password "right"   /secrets   six frames of it        /leaves     a page that wants its user to stay
 # "tls N" is a port where the same is served with a certificate that nobody vouches for.
 import base64, http.server, ssl, subprocess, sys, tempfile, threading, time, urllib.parse
@@ -56,6 +58,18 @@ class Site(http.server.SimpleHTTPRequestHandler):
             self.say(PAGE % 'words' + ''.join(f'<p style="position:absolute;margin:0;left:20px;top:{y}px">a {word} here</p>' for y, word in ((100, 'needle'), (130, 'Needle'), (900, 'needle'), (1700, 'needle')))
                 + '<iframe style="position:absolute;border:0;left:20px;top:2500px;height:100px" srcdoc="<p>a needle here"></iframe><div style="height:3400px"></div>'
                 '<script>all = ""; onscroll = () => document.title = `at ${Math.round(scrollY / 800)}`; onkeydown = event => document.title = `typed ${all += event.key}`</script>')
+        elif path in ('/file', '/slowfile', '/cutfile', '/odd'):
+            name, size, sent = {'/file': (urllib.parse.unquote(query), 17000, 17000), '/slowfile': ('slow.bin', 10000000, 2000000), '/cutfile': ('cut.bin', 100000, 5000), '/odd': (None, 700, 700)}[path]
+            self.send_response(200); self.send_header('Content-Type', 'application/x-odd' if name is None else 'text/plain'); self.send_header('Content-Length', str(size))
+            if name is not None: self.send_header('Content-Disposition', 'attachment; filename="%s"' % name.replace('\\', '\\\\').replace('"', '\\"'))
+            self.end_headers(); self.wfile.write((b'0123456789abcde\n' * (sent // 16 + 1))[:sent]); self.wfile.flush()
+            if path == '/slowfile': time.sleep(300)
+        elif path == '/files':
+            style = 'style="position:absolute;left:20px;top:%dpx;width:300px;height:30px"'
+            self.say(PAGE % 'files' + f'<a {style % 0} href="/file?report.txt">report</a><a {style % 40} download="note: all.txt" id="made">note</a><a {style % 80} target="_blank" href="/file?beside.txt">beside</a>'
+                f'<a {style % 120} href="/slowfile">slow</a><a {style % 160} href="/cutfile">cut</a><a {style % 200} href="/odd">odd</a>'
+                '<script>made.href = URL.createObjectURL(new Blob(["what the page made"], { type: "text/plain" }))</script>')
+        elif path == '/many': self.say(PAGE % 'many' + '<script>onclick = async () => { for (let i = 1; i < 7; ++i) { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([`${i}`])); a.download = `f${i}`; a.click(); await new Promise(yes => setTimeout(yes, 300)); } document.title = "asked"; }</script>')
         elif path == '/lists': # N options, or a few of every kind; the control stands at the place Y
             query, _, y = query.partition(','); many = ''.join(f'<option>number {n + 1}' for n in range(int(query or 0)))
             self.say(PAGE % 'lists' + f'<select style="position:absolute;left:20px;top:{y or 40}px;width:300px;height:30px" onchange="document.title = `took ${value}`">'

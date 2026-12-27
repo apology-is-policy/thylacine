@@ -139,6 +139,38 @@ void Window::openBehind(Tab& opener, WKURLRequestRef request)
     }
 }
 
+void Window::fileComes(Tab& tab, WKDownloadRef download)
+{
+    auto asker = tab.number();
+    // A tab that was opened for the file alone has nothing to show. It goes, and the question stands where the link is.
+    if (auto from = tab.pagesSoFar() ? notFound : indexOf(tab.opener() ? tab.opener() : tab.linkedFrom()); from != notFound && !m_tabs[from]->isAsleep()) {
+        asker = m_tabs[from]->number();
+        RunLoop::mainSingleton().dispatch([this, number = tab.number()] {
+            if (auto index = indexOf(number); index != notFound && !m_tabs[index]->pagesSoFar())
+                closeTab(index);
+        });
+    }
+    m_files.take(download, [this, asker](Question&& question) {
+        auto index = indexOf(asker);
+        if (index == notFound)
+            return question.answer({ });
+        if (m_tabs[index]->isPageSilenced())
+            tell(*m_tabs[index], "You wanted no more questions from this page, so its file is not saved."_s);
+        m_tabs[index]->askAboutPage(WTF::move(question));
+    });
+}
+
+void Window::filesChanged()
+{
+    if (!m_files.onTheirWay())
+        m_isToldOfFiles = false;
+    auto before = m_files.rect();
+    if (!before.isEmpty())
+        damage(before);
+    if (auto now = m_files.placeIn(pageRect()); !now.isEmpty())
+        damage(now);
+}
+
 void Window::showTab(size_t index)
 {
     if (index >= m_tabs.size())
@@ -662,6 +694,8 @@ Window::Hit Window::hitTest(IntPoint point) const
         return { Place::Sheet };
     if (finderRect().contains(point))
         return { Place::Finder };
+    if (m_files.rect().contains(point))
+        return { Place::Files };
     if (point.y() < tabLine) {
         auto strip = stripRect();
         if (strip.x() && point.x() < strip.x())
@@ -1049,6 +1083,9 @@ void Window::handleButton(const Event& event)
         finderDid(m_finder->handlePress(event.position, event.modifiers & Modifier::Shift));
         updateStates();
         break;
+    case Place::Files:
+        m_files.handlePress(event.position);
+        break;
     case Place::Page:
     case Place::Nowhere:
         break;
@@ -1183,7 +1220,12 @@ void Window::pictureIsHere(Picture picture, bool isNew)
 
 void Window::closeWasAsked()
 {
-    WKRunLoopStopMain();
+    auto files = m_files.onTheirWay();
+    if (!files || std::exchange(m_isToldOfFiles, true))
+        return WKRunLoopStopMain();
+    if (m_tabs.isEmpty())
+        openEmptyTab();
+    setNotice(files == 1 ? String { "A file is still on its way. Close once more, and it ends too."_s } : makeString(files, " files are still on their way. Close once more, and they end too."_s));
 }
 
 auto Window::state() const -> State
@@ -1192,7 +1234,7 @@ auto Window::state() const -> State
     if (!tab)
         return { };
     return { m_tabs.size(), static_cast<int>(WKPageGetProcessIdentifier(tab->page())), m_paintedLine, m_notice, tab->trouble().heading, tab->trouble().words, tab->isLoading(), tab->awaitsPicture(),
-        static_cast<size_t>(std::ranges::count_if(m_tabs, [](auto& tab) { return tab->isAsleep(); })), tab->sheet() ? tab->sheet()->state() : emptyString(), m_menu ? m_menu->state() : emptyString(), m_finder ? m_finder->state() : emptyString() };
+        static_cast<size_t>(std::ranges::count_if(m_tabs, [](auto& tab) { return tab->isAsleep(); })), tab->sheet() ? tab->sheet()->state() : emptyString(), m_menu ? m_menu->state() : emptyString(), m_finder ? m_finder->state() : emptyString(), m_files.state() };
 }
 
 void Window::screenIsGone()
@@ -1248,6 +1290,8 @@ void Window::paint()
             paintAddress(ink);
         if (auto page = intersection(rect, pageRect()); !page.isEmpty())
             paintPage(page);
+        if (rect.intersects(m_files.placeIn(pageRect())))
+            m_files.paint(ink, m_colors);
         if (auto box = sheetRect(); rect.intersects(box)) {
             current()->sheet()->paint(ink, box, m_colors, m_isActive && !m_isEditing);
             isSheetShown = true;

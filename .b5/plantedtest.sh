@@ -17,7 +17,9 @@ tr '\n' '\0' < list | xargs -0 -P 4 -I{} bash -c 'one "$1"' one {}
 while read -r n deed what; do
     o=$n-${deed#*:}.out
     case $deed in
-        still:*) [ -n "$walk" ] || continue; grep -q '^WALK END 0 red$' "$o"; say $? "$n $deed: $what, and learns nothing";;
+        # The entry names the Blob then, and only a process that has none of it is asked: it finds nothing, and the page that was there stays.
+        still:*) [ -n "$walk" ] || continue; is=$(grep '^        is ' "$o" | sed 's/^ *is *//' | sort -u)
+            grep -qE '^WALK END (0|2) red$' "$o" && { [ -z "$is" ] || [ "$is" = 'makes: registered | /one/taken.html?makes# | /one/ | 2/2 (did not load, 1)' ]; }; say $? "$n $deed: $what, and nobody shows it: $(tr '\n' ';' <<< "$is" | cut -c1-200)";;
         walk:*) [ -n "$walk" ] || continue; grep -qE "^WALK RED ${deed#walk:}, (kept|fresh)\$" "$o"; say $? "$n $deed: $what: $(grep -m 1 '^        is ' "$o" | cut -c1-140)";;
         *) grep -q '^TAKEN ok near: ' "$o" && grep -qE "^TAKEN RED ${deed}:( |\$)" "$o"; say $? "$n $deed: $what: $(grep "^TAKEN [a-zA-Z]* ${deed}:" "$o" | cut -c1-120 | tr '\n' ';')";;
     esac

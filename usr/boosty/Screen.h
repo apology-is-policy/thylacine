@@ -67,6 +67,7 @@ public:
         String question;
         String list;
         String finder;
+        String files;
     };
     virtual State state() const = 0;
 };

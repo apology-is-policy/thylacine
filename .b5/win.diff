@@ -603,7 +603,7 @@ index 6416200..6fca863 100644
  
  void DrawingAreaProxyCoordinatedGraphics::exitAcceleratedCompositingMode(uint64_t, UpdateInfo&& updateInfo)
 diff --git a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
-index 097b2e9..95ab731 100644
+index b0c1309..574a2b2 100644
 --- a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
 @@ -188,6 +188,9 @@ ProvisionalPageProxy::~ProvisionalPageProxy()
@@ -613,14 +613,14 @@ index 097b2e9..95ab731 100644
 +#if PLATFORM(THYLACINE)
 +        page->lookAfterAwaitedNavigation();
 +#endif
-         page->inspectorController().willDestroyProvisionalPage(*this, m_mainFrame->frameID(), protect(m_frameProcess->process())->coreProcessIdentifier());
- 
-         RefPtr dataStore = process->websiteDataStore();
+ #if PLATFORM(THYLACINE)
+         page->backForwardList().takeBackFrom(process);
+ #endif
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index 8400595..71f544a 100644
+index 106cc5e..a9b84e8 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
-@@ -8286,8 +8286,65 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
+@@ -8337,8 +8337,65 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
      RefPtr protectedPageClient { pageClient() };
  
      m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
@@ -683,10 +683,10 @@ index 8400595..71f544a 100644
 +}
 +#endif
 +
- void WebPageProxy::didStartProvisionalLoadForFrame(IPC::Connection& connection, FrameIdentifier frameID, FrameInfoData&& frameInfo, ResourceRequest&& request, std::optional<WebCore::NavigationIdentifier> navigationID, URL&& url, URL&& unreachableURL, const UserData& userData, WallTime timestamp)
- {
-     Ref process = WebProcessProxy::fromConnection(connection);
-@@ -8577,6 +8634,11 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+ #if PLATFORM(THYLACINE)
+ // A process has its place before it hears of the page, so an honest one names no other.
+ static bool mayBeAddressOf(const WebProcessProxy& process, const URL& url)
+@@ -8643,6 +8700,11 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
      RefPtr<API::Navigation> navigation;
      if (frame.isMainFrame() && navigationID)
          navigation = m_navigationState->takeNavigation(*navigationID);
@@ -698,7 +698,7 @@ index 8400595..71f544a 100644
  
      if (protect(preferences())->siteIsolationEnabled()) {
          // A provisional frame does not necessarily know the current frame URL as previous URL is not sent to provisional process.
-@@ -8817,6 +8879,16 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8884,6 +8946,16 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
      }
  #endif
  
@@ -715,7 +715,7 @@ index 8400595..71f544a 100644
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -9538,6 +9610,9 @@ void WebPageProxy::viewIsBecomingInvisible()
+@@ -9611,6 +9683,9 @@ void WebPageProxy::viewIsBecomingInvisible()
  void WebPageProxy::processIsNoLongerAssociatedWithPage(WebProcessProxy& process)
  {
      m_navigationState->clearNavigationsFromProcess(process.coreProcessIdentifier());
@@ -725,7 +725,7 @@ index 8400595..71f544a 100644
  }
  
  void WebPageProxy::isNoLongerAssociatedWithRemotePage(RemotePageProxy&)
-@@ -13885,6 +13960,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -13963,6 +14038,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
          // If it does *during* process swapping, and the client triggers a reload, that causes bizarre WebKit re-entry.
          // FIXME: This might have to change
          m_navigationState->clearAllNavigations();
@@ -735,7 +735,7 @@ index 8400595..71f544a 100644
  
          if (m_controlledByAutomation) {
              if (RefPtr automationSession = configuration().processPool().automationSession())
-@@ -13896,7 +13974,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -13974,7 +14052,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
  void WebPageProxy::provisionalProcessDidTerminate()
  {
      ASSERT(m_provisionalPage);
@@ -759,7 +759,7 @@ index 8400595..71f544a 100644
  
  static bool NODELETE shouldReloadAfterProcessTermination(ProcessTerminationReason reason)
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
-index 8710146..8079016 100644
+index fe0a0d9..4d98944 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.h
 +++ b/Source/WebKit/UIProcess/WebPageProxy.h
 @@ -1821,6 +1821,17 @@ public:
@@ -780,7 +780,7 @@ index 8710146..8079016 100644
      void dispatchProcessDidTerminate(WebProcessProxy&, ProcessTerminationReason);
      void willChangeProcessIsResponsive();
      void didChangeProcessIsResponsive();
-@@ -4347,6 +4358,11 @@ private:
+@@ -4349,6 +4360,11 @@ private:
      bool m_hasNetworkRequestsInProgress { false };
  
      HashSet<CheckedRef<WebProcessProxy>> m_unresponsiveProcesses;

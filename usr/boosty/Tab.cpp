@@ -6,6 +6,7 @@
 #include <WebKit/WKCredential.h>
 #include <WebKit/WKErrorRef.h>
 #include <WebKit/WKFramePolicyListener.h>
+#include <WebKit/WKURLResponse.h>
 #include <WebKit/WKNavigationActionRef.h>
 #include <WebKit/WKNavigationResponseRef.h>
 #include <WebKit/WKContextMenuListener.h>
@@ -40,7 +41,7 @@ static constexpr size_t longestTitle = 1000;
 // curl's numbers, which it does not change.
 enum CurlError { NoSuchName = 6, NoConnection = 7, PartialFile = 18, TimedOut = 28, NoSecureConnection = 35, TooManyRedirects = 47, GotNothing = 52, SendError = 55, ReceiveError = 56, NotProven = 60 };
 
-static String toString(WKStringRef string, size_t longest = std::numeric_limits<unsigned>::max() / 2)
+String toString(WKStringRef string, size_t longest)
 {
     if (!string)
         return emptyString();
@@ -50,7 +51,7 @@ static String toString(WKStringRef string, size_t longest = std::numeric_limits<
     return String { spanReinterpretCast<const char16_t>(buffer.span().first(length)) };
 }
 
-static String toString(WKRetainPtr<WKURLRef>&& url, size_t longest = std::numeric_limits<unsigned>::max() / 2)
+String toString(WKRetainPtr<WKURLRef>&& url, size_t longest)
 {
     return url ? toString(adoptWK(WKURLCopyString(url.get())).get(), longest) : emptyString();
 }
@@ -139,11 +140,18 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
     };
     WKViewSetViewClient(m_view.get(), &viewClient.base);
 
-    WKPageNavigationClientV1 navigationClient { };
-    navigationClient.base.version = 1;
+    WKPageNavigationClientV3 navigationClient { };
+    navigationClient.base.version = 3;
     navigationClient.base.clientInfo = this;
     navigationClient.decidePolicyForNavigationAction = [](WKPageRef, WKNavigationActionRef action, WKFramePolicyListenerRef listener, WKTypeRef, const void* info) {
         auto& tab = from(info);
+        if (WKNavigationActionShouldPerformDownload(action)) {
+            auto request = adoptWK(WKNavigationActionCopyRequest(action));
+            if (URL url { toString(adoptWK(WKURLRequestCopyURL(request.get()))) }; !url.protocolIsFile())
+                return WKFramePolicyListenerUse(listener); // the engine makes a download of it
+            WKFramePolicyListenerIgnore(listener);
+            return tab.m_client.tell(tab, "This file is on this computer already."_s);
+        }
         auto type = WKNavigationActionGetNavigationType(action);
         if (type == kWKFrameNavigationTypeFormResubmitted) {
             return tab.ask({ "This page was the answer to a form."_s, { }, "To see it again, the form has to be sent again, and what it did may happen a second time."_s, { }, "Send again"_s, "Not now"_s, false,
@@ -165,11 +173,22 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
         WKFramePolicyListenerUse(listener);
     };
     navigationClient.decidePolicyForNavigationResponse = [](WKPageRef, WKNavigationResponseRef response, WKFramePolicyListenerRef listener, WKTypeRef, const void* info) {
-        if (WKNavigationResponseCanShowMIMEType(response))
+        auto what = adoptWK(WKNavigationResponseCopyResponse(response));
+        if (WKNavigationResponseCanShowMIMEType(response) && !WKURLResponseIsAttachment(what.get()))
             return WKFramePolicyListenerUse(listener);
+        if (URL url { toString(adoptWK(WKURLResponseCopyURL(what.get()))) }; !url.protocolIsFile())
+            return WKFramePolicyListenerDownload(listener);
         WKFramePolicyListenerIgnore(listener);
         auto& tab = from(info);
-        tab.m_client.tell(tab, "Boosty cannot show a file of this kind, and it cannot save files yet."_s);
+        tab.m_client.tell(tab, "Boosty cannot show a file of this kind."_s);
+    };
+    navigationClient.navigationActionDidBecomeDownload = [](WKPageRef, WKNavigationActionRef, WKDownloadRef download, const void* info) {
+        auto& tab = from(info);
+        tab.m_client.fileComes(tab, download);
+    };
+    navigationClient.navigationResponseDidBecomeDownload = [](WKPageRef, WKNavigationResponseRef, WKDownloadRef download, const void* info) {
+        auto& tab = from(info);
+        tab.m_client.fileComes(tab, download);
     };
     navigationClient.didReceiveAuthenticationChallenge = [](WKPageRef, WKAuthenticationChallengeRef challenge, const void* info) {
         from(info).askForLogin(challenge);
@@ -305,15 +324,19 @@ void Tab::ask(Question&& question)
 
 void Tab::askForPage(WKSecurityOriginRef origin, WKStringRef words, Question&& question)
 {
-    if (m_isPageSilenced)
-        return question.answer({ });
     URL url { toString(adoptWK(WKSecurityOriginCopyToString(origin)).get(), longestShown) };
     if (url.isValid() && !url.host().isEmpty())
         question.who = makeString(Boosty::shownAddress(url.string()).site, " says"_s);
     else
         question.who = url.protocolIsFile() ? "A local page says"_s : "A page without an address says"_s;
     question.words = toString(words, longestShown);
-    // Whoever asks once more may be asked to be quiet.
+    askAboutPage(WTF::move(question));
+}
+
+void Tab::askAboutPage(Question&& question)
+{
+    if (m_isPageSilenced)
+        return question.answer({ });
     question.maySilence = ++m_questionsOfPage > 1;
     question.answer = [this, answer = WTF::move(question.answer)](Answer&& given) mutable {
         if (given.isLast)

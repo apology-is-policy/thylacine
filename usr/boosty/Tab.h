@@ -13,6 +13,9 @@
 
 namespace Boosty {
 
+String toString(WKStringRef, size_t longest = std::numeric_limits<unsigned>::max() / 2);
+String toString(WKRetainPtr<WKURLRef>&&, size_t longest = std::numeric_limits<unsigned>::max() / 2);
+
 class Tab;
 
 class TabClient {
@@ -25,6 +28,8 @@ public:
     virtual Tab* openTabFor(Tab& opener, WKPageConfigurationRef) = 0;
     virtual void openBehind(Tab& opener, WKURLRequestRef) = 0;
     virtual void tabAsksToClose(Tab&) = 0;
+    // What the page's network sends is a file and no page.
+    virtual void fileComes(Tab&, WKDownloadRef) = 0;
     // What the page's <select> at a place of the page offers, in the page's words. To be answered by WKPageAnswerList.
     virtual void pageOffers(Tab&, Vector<MenuItem>&&, int chosen, const IntRect&) = 0;
     virtual void pageTakesBack(Tab&) = 0;
@@ -108,6 +113,9 @@ public:
     // The user has typed into the page that is there.
     // The next place where the words stand is selected and shown. With empty words the marks go that the page has for the last ones.
     void lookFor(const String& words, bool isBackwards, unsigned most);
+    // A question that comes of what the page does. Whoever asks once more may be asked to be quiet.
+    void askAboutPage(Question&&);
+    bool isPageSilenced() const { return m_isPageSilenced; }
     bool isWrittenIn() const { return m_writtenPage && m_writtenPage == m_pagesSoFar; }
     void wasWrittenIn() { m_writtenPage = m_pagesSoFar; }
 

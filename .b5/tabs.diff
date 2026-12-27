@@ -528,19 +528,20 @@ index 0000000..0ba296b
 +
 +} // namespace WTF
 diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
-index 66548e5..914e34e 100644
+index 66548e5..96369fb 100644
 --- a/Source/WebKit/PlatformThylacine.cmake
 +++ b/Source/WebKit/PlatformThylacine.cmake
-@@ -45,6 +45,8 @@ list(APPEND WebKit_SOURCES
+@@ -45,6 +45,9 @@ list(APPEND WebKit_SOURCES
      UIProcess/API/C/playstation/WKRunLoop.cpp
      UIProcess/API/C/playstation/WKView.cpp
  
 +    UIProcess/API/C/thylacine/WKContextPrivateThylacine.cpp
++    UIProcess/API/C/thylacine/WKDownloadThylacine.cpp
 +    UIProcess/API/C/thylacine/WKPageFindThylacine.cpp
      UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
      UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
  
-@@ -65,6 +67,7 @@ list(APPEND WebKit_SOURCES
+@@ -65,6 +68,7 @@ list(APPEND WebKit_SOURCES
      UIProcess/thylacine/LocalPlace.cpp
      UIProcess/thylacine/WebContextMenuProxyThylacine.cpp
      UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
@@ -548,11 +549,12 @@ index 66548e5..914e34e 100644
      UIProcess/thylacine/WebProcessPoolThylacine.cpp
  
      WebProcess/InjectedBundle/thylacine/InjectedBundleThylacine.cpp
-@@ -128,5 +131,8 @@ list(APPEND WebKit_PUBLIC_FRAMEWORK_HEADERS
+@@ -128,5 +132,9 @@ list(APPEND WebKit_PUBLIC_FRAMEWORK_HEADERS
      UIProcess/API/C/playstation/WKRunLoop.h
      UIProcess/API/C/playstation/WKView.h
      UIProcess/API/C/playstation/WKViewClient.h
 +    UIProcess/API/C/thylacine/WKContextPrivateThylacine.h
++    UIProcess/API/C/thylacine/WKDownloadThylacine.h
 +    UIProcess/API/C/thylacine/WKPageFindThylacine.h
 +    UIProcess/API/C/thylacine/WKPageListThylacine.h
      UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
@@ -648,6 +650,232 @@ index 0000000..064be5a
 +
 +// Pages that were left are no longer kept for the way back. Going back loads them again.
 +WK_EXPORT void WKContextForgetPagesLeft(WKContextRef);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.cpp
+new file mode 100644
+index 0000000..744957d
+--- /dev/null
++++ b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.cpp
+@@ -0,0 +1,158 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WKDownloadThylacine.h"
++
++#include "APIData.h"
++#include "APIDownloadClient.h"
++#include "AuthenticationChallengeDisposition.h"
++#include "AuthenticationChallengeProxy.h"
++#include "AuthenticationDecisionListener.h"
++#include "DownloadProxy.h"
++#include "EngineProgram.h"
++#include "ProcessStart.h"
++#include "WKAPICast.h"
++#include <WebCore/ResourceError.h>
++#include <WebCore/ResourceRequest.h>
++#include <WebCore/ResourceResponse.h>
++#include <wtf/FileSystem.h>
++#include <wtf/HashMap.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/text/MakeString.h>
++
++using namespace WebKit;
++
++namespace {
++
++class Taker final : public API::DownloadClient {
++public:
++    explicit Taker(const WKDownloadTaker& client)
++        : m_client(client)
++    {
++    }
++
++    ~Taker()
++    {
++        answer(false);
++    }
++
++    void answer(bool isWanted)
++    {
++        auto answer = std::exchange(m_answer, nullptr);
++        if (!answer)
++            return;
++        if (!isWanted)
++            return answer(AllowOverwrite::No, { });
++        // No name of the sender's reaches the file system there: it would have to be a name that the file system takes.
++        static unsigned number;
++        auto name = makeString("file-"_s, ++number);
++        m_path = FileSystem::pathByAppendingComponent(WebKit::temporaryDirectory(), name);
++        answer(AllowOverwrite::No, FileSystem::pathByAppendingComponent(String { NetworkProcessStart::temporaryDirectory }, name));
++    }
++
++    void leave()
++    {
++        m_client = { };
++        answer(false);
++        // The process that wrote it may have come to its end without clearing away.
++        if (!m_path.isNull())
++            FileSystem::deleteFile(std::exchange(m_path, { }));
++    }
++
++private:
++    void decideDestinationWithSuggestedFilename(DownloadProxy& download, const WebCore::ResourceResponse& response, const String& name, CompletionHandler<void(AllowOverwrite, String)>&& answer) final
++    {
++        m_answer = WTF::move(answer);
++        if (!m_client.comes)
++            return this->answer(false);
++        auto length = response.expectedContentLength();
++        m_client.comes(toAPI(&download), toURLRef(response.url().string().impl()), toAPI(name.impl()), length > 0 ? length : -1, m_client.info);
++    }
++
++    void didReceiveData(DownloadProxy& download, uint64_t bytes, uint64_t, uint64_t) final
++    {
++        if (m_client.wrote)
++            m_client.wrote(toAPI(&download), bytes, m_client.info);
++    }
++
++    void didFinish(DownloadProxy& download) final
++    {
++        auto path = std::exchange(m_path, { });
++        if (m_client.finished)
++            return m_client.finished(toAPI(&download), toAPI(path.impl()), m_client.info);
++        FileSystem::deleteFile(path);
++    }
++
++    void didFail(DownloadProxy& download, const WebCore::ResourceError& error, API::Data*) final
++    {
++        auto client = std::exchange(m_client, { });
++        leave();
++        if (client.failed)
++            client.failed(toAPI(&download), toAPI(error), client.info);
++    }
++
++    void processDidCrash(DownloadProxy& download) final
++    {
++        didFail(download, WebCore::ResourceError { WebCore::errorDomainWebKitInternal, 0, download.request().url(), "The network's process ended"_s }, nullptr);
++    }
++
++    WKDownloadTaker m_client;
++    CompletionHandler<void(AllowOverwrite, String)> m_answer;
++    String m_path; // the browser's name for it
++};
++
++HashMap<DownloadProxy*, Ref<Taker>>& takers()
++{
++    static NeverDestroyed<HashMap<DownloadProxy*, Ref<Taker>>> takers;
++    return takers;
++}
++
++} // namespace
++
++void WKDownloadSetTaker(WKDownloadRef downloadRef, const WKDownloadTaker* client)
++{
++    Ref download = *toImpl(downloadRef);
++    if (RefPtr before = takers().take(download.ptr()))
++        before->leave();
++    if (!client)
++        return download->setClient(adoptRef(*new API::DownloadClient));
++    Ref taker = adoptRef(*new Taker { *client });
++    takers().set(download.ptr(), taker.copyRef());
++    download->setClient(WTF::move(taker));
++}
++
++void WKDownloadTake(WKDownloadRef download, bool isWanted)
++{
++    if (RefPtr taker = takers().get(toImpl(download)))
++        taker->answer(isWanted);
++}
++
++void WKDownloadEnd(WKDownloadRef downloadRef)
++{
++    Ref download = *toImpl(downloadRef);
++    WKDownloadSetTaker(downloadRef, nullptr);
++    download->cancel([](auto*) { });
++}
+diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.h b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.h
+new file mode 100644
+index 0000000..5f9d79d
+--- /dev/null
++++ b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.h
+@@ -0,0 +1,56 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include <WebKit/WKBase.h>
++#include <WebKit/WKDownloadRef.h>
++#include <WebKit/WKString.h>
++#include <WebKit/WKURL.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Who takes a file that comes from the network. The network's process writes it into the one directory that it shares with the browser; when it is
++// complete, the browser owns it under the name that `finished` gets. One that failed is gone.
++typedef struct {
++    const void* info;
++    // To be answered by WKDownloadTake, now or later. The name is the sender's idea; the length is -1 when the sender does not say.
++    void (*comes)(WKDownloadRef, WKURLRef from, WKStringRef name, int64_t length, const void* info);
++    void (*wrote)(WKDownloadRef, uint64_t bytes, const void* info); // so many more
++    void (*finished)(WKDownloadRef, WKStringRef path, const void* info);
++    void (*failed)(WKDownloadRef, WKErrorRef, const void* info);
++} WKDownloadTaker;
++
++// Null takes the taker away, which its owner has to do before it goes. A download without one is refused.
++WK_EXPORT void WKDownloadSetTaker(WKDownloadRef, const WKDownloadTaker*);
++WK_EXPORT void WKDownloadTake(WKDownloadRef, bool isWanted);
++// Ends one that is on its way. Its taker hears nothing more of it.
++WK_EXPORT void WKDownloadEnd(WKDownloadRef);
 +
 +#ifdef __cplusplus
 +}
@@ -1467,13 +1695,14 @@ index 971e04e..d8a6a13 100644
  WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_USER_MESSAGE_HANDLERS PRIVATE OFF)
  WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBDRIVER PRIVATE OFF)
 diff --git a/Tools/Boosty/CMakeLists.txt b/Tools/Boosty/CMakeLists.txt
-index eac8eee..f7eb69a 100644
+index eac8eee..e4afb72 100644
 --- a/Tools/Boosty/CMakeLists.txt
 +++ b/Tools/Boosty/CMakeLists.txt
-@@ -4,8 +4,12 @@ set(BOOSTY_DIR "" CACHE PATH "The directory of Boosty's source; without one ther
+@@ -4,8 +4,13 @@ set(BOOSTY_DIR "" CACHE PATH "The directory of Boosty's source; without one ther
  set(Boosty_SOURCES
      ${BOOSTY_DIR}/Address.cpp
      ${BOOSTY_DIR}/Colors.cpp
++    ${BOOSTY_DIR}/Downloads.cpp
 +    ${BOOSTY_DIR}/Finder.cpp
      ${BOOSTY_DIR}/Ink.cpp
 +    ${BOOSTY_DIR}/Keys.cpp

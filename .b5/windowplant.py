@@ -16,7 +16,7 @@ inline bool planted(int number)
 }
 #endif
 '''
-W,T,TH,A,S='Window.cpp','Tab.cpp','Tab.h','Address.cpp','TileScreen.cpp'; M='Menu.cpp'; N='Finder.cpp'
+W,T,TH,A,S='Window.cpp','Tab.cpp','Tab.h','Address.cpp','TileScreen.cpp'; M='Menu.cpp'; N='Finder.cpp'; D='Downloads.cpp'
 P='Source/WebKit/UIProcess/WebPageProxy.cpp'; K='Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp'
 # number, run, what, file, old, new
 F=[
@@ -114,6 +114,15 @@ F=[
  (92,'find-ends','the finder of one page stands over the next',W,'    if (m_finder && (!tab || tab->number() != m_finderTab ||','    if (m_finder && !planted(92) && (!tab || tab->number() != m_finderTab ||'),
  (93,'find-ends','whoever clicks a page goes on writing in the finder',W,'        if (m_finder)\n            m_finder->leaveKeys();\n','        if (m_finder && !planted(93))\n            m_finder->leaveKeys();\n'),
  (94,'find-ends','the finder stays where it was when a notice comes',W,'    damageSheet();\n    damageFinder();\n}\n\n// Painting.','    damageSheet();\n    if (!planted(94))\n        damageFinder();\n}\n\n// Painting.'),
+ (95,'saves','a file takes the name of one that is there',D,'O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644)','O_WRONLY | O_CREAT | (planted(95) ? 0 : O_EXCL) | O_NOFOLLOW | O_CLOEXEC, 0644)'),
+ (96,'saves','a name is a place',D,'String fileNameFor(const String& words)\n{\n','String fileNameFor(const String& words)\n{\n    if (planted(96))\n        return words;\n'),
+ (97,'saves-names','a file is saved unasked',D,'    auto ask = std::exchange(file.ask, nullptr);\n','    auto ask = std::exchange(file.ask, nullptr);\n    if (planted(97))\n        return answered(file.number, { true, false, { file.name } });\n'),
+ (98,'saves-link','the tab of a file stays',W,'    if (auto from = tab.pagesSoFar() ? notFound :','    if (auto from = tab.pagesSoFar() || planted(98) ? notFound :'),
+ (99,'saves-cut','what broke off is there',D,'    file.stage = Stage::Lost;\n    m_changed();\n}\n\nvoid Downloads::comes','    file.stage = planted(99) ? Stage::Here : Stage::Lost;\n    m_changed();\n}\n\nvoid Downloads::comes'),
+ (100,'saves-close','the window closes without a word about the file',W,'    if (!files || std::exchange(m_isToldOfFiles, true))','    if (!files || planted(100) || std::exchange(m_isToldOfFiles, true))'),
+ (101,'saves-most','files push each other out of sight',D,'    while (lines() >= mostShown) {','    while (!planted(101) && lines() >= mostShown) {'),
+ (102,'saves-far','only what can be renamed is saved',D,'        bool isCopied = copy(file.value(), place.value(), isOver);','        bool isCopied = !planted(102) && copy(file.value(), place.value(), isOver);'),
+ (103,'saves-near','a local file is saved from the place where it lies',T,'        if (URL url { toString(adoptWK(WKURLResponseCopyURL(what.get()))) }; !url.protocolIsFile())','        if (URL url { toString(adoptWK(WKURLResponseCopyURL(what.get()))) }; !url.protocolIsFile() || planted(103))'),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)
