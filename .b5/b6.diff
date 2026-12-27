@@ -202,7 +202,7 @@ index b9c680d..6763c4e 100644
  
  void CurlHandle::enableAltSvc()
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-index 4ce5076..bca5289 100644
+index 4ce5076..14a90c5 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 @@ -724,6 +724,11 @@ void NetworkConnectionToWebProcess::loadPing(NetworkResourceLoadParameters&& loa
@@ -217,7 +217,7 @@ index 4ce5076..bca5289 100644
      // PingLoad manages its own lifetime, derefing itself when its purpose has been fulfilled.
      PingLoad::create(*this, WTF::move(loadParameters), WTF::move(completionHandler));
  }
-@@ -883,6 +888,10 @@ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const R
+@@ -883,10 +888,18 @@ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const R
      if (!consumeDownloadAuthorization(downloadID))
          return;
  
@@ -228,7 +228,15 @@ index 4ce5076..bca5289 100644
      if (!request.firstPartyForCookies().isEmpty())
          MESSAGE_CHECK(m_networkProcess->allowsFirstPartyForCookies(m_webProcessIdentifier, request.firstPartyForCookies()) == NetworkProcess::AllowCookieAccess::Allow);
  
-@@ -901,6 +910,10 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
++#if PLATFORM(THYLACINE)
++    protect(m_networkProcess->downloadManager())->startDownload(m_sessionID, downloadID, toOwnBlob(request), topOrigin, isNavigatingToAppBoundDomain, suggestedName, fromDownloadAttribute, frameID, pageID, webProcessIdentifier());
++#else
+     protect(m_networkProcess->downloadManager())->startDownload(m_sessionID, downloadID, request, topOrigin, isNavigatingToAppBoundDomain, suggestedName, fromDownloadAttribute, frameID, pageID, webProcessIdentifier());
++#endif
+ }
+ 
+ void NetworkConnectionToWebProcess::loadCancelledDownloadRedirectRequestInFrame(const WebCore::ResourceRequest& request, const WebCore::FrameIdentifier& frameID, const WebCore::PageIdentifier& pageID)
+@@ -901,11 +914,19 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
      if (!consumeDownloadAuthorization(downloadID))
          return;
  
@@ -239,7 +247,16 @@ index 4ce5076..bca5289 100644
      if (!request.firstPartyForCookies().isEmpty())
          MESSAGE_CHECK(m_networkProcess->allowsFirstPartyForCookies(m_webProcessIdentifier, request.firstPartyForCookies()) == NetworkProcess::AllowCookieAccess::Allow);
  
-@@ -1266,6 +1279,49 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
+     if (!mainResourceLoadIdentifier) {
++#if PLATFORM(THYLACINE)
++        protect(m_networkProcess->downloadManager())->startDownload(m_sessionID, downloadID, toOwnBlob(request), topOrigin, isNavigatingToAppBoundDomain);
++#else
+         protect(m_networkProcess->downloadManager())->startDownload(m_sessionID, downloadID, request, topOrigin, isNavigatingToAppBoundDomain);
++#endif
+         return;
+     }
+ 
+@@ -1266,6 +1287,61 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
      return false;
  }
  
@@ -269,12 +286,18 @@ index 4ce5076..bca5289 100644
 +}
 +
 +// A name is given once, and nobody but its maker takes it away. Else one process could have the other's Blob go and give the name to one of its own.
-+bool NetworkConnectionToWebProcess::takeBlobName(NetworkSession& session, const URL& url)
++bool NetworkConnectionToWebProcess::isBlobNameFree(NetworkSession& session, const URL& url) const
++{
++    return !url.hasFragmentIdentifier() && !session.blobRegistry().blobDataFromURL(url);
++}
++
++// There is none when what it was to be made of is gone. Then the name is still free, for others too.
++void NetworkConnectionToWebProcess::noteBlob(NetworkSession& session, const URL& url, const std::optional<SecurityOriginData>& topOrigin)
 +{
 +    if (session.blobRegistry().blobDataFromURL(url))
-+        return false;
-+    m_ownBlobs.set(url.stringWithoutFragmentIdentifier(), true);
-+    return true;
++        m_ownBlobs.set(url.string(), true);
++    else
++        m_blobURLs.remove({ url, topOrigin });
 +}
 +
 +// A page may take the name back as soon as it has begun to load the Blob. While it holds the Blob the registry does so too, and the name is nobody else's.
@@ -284,12 +307,18 @@ index 4ce5076..bca5289 100644
 +    if (blob != m_ownBlobs.end() && !blob->value && !m_blobsInUse.contains(blob->key))
 +        m_ownBlobs.remove(blob);
 +}
++
++// What is saved to a file is loaded too. Another's Blob is nowhere.
++ResourceRequest NetworkConnectionToWebProcess::toOwnBlob(const ResourceRequest& request) const
++{
++    return isLocalBlobOfAnother(request.url()) ? ResourceRequest { URL { "blob:null/"_s } } : request;
++}
 +#endif
 +
  static bool shouldCheckBlobFileAccess()
  {
  #if PLATFORM(COCOA)
-@@ -1283,8 +1339,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
+@@ -1283,8 +1359,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
      CheckedPtr session = networkSession();
      if (!session)
          return;
@@ -303,40 +332,55 @@ index 4ce5076..bca5289 100644
  
  #if PLATFORM(COCOA)
      // FIXME: Promote to MESSAGE_CHECK.
-@@ -1296,6 +1357,10 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
+@@ -1296,8 +1377,15 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
      MESSAGE_CHECK(replacementPath.isEmpty() || isFilePathAllowed(replacementPath));
  #endif
  
 +#if PLATFORM(THYLACINE)
-+    if (!takeBlobName(*session, url))
++    if (!isBlobNameFree(*session, url))
 +        return;
 +#endif
      m_blobURLs.add({ url, std::nullopt });
      session->blobRegistry().registerInternalFileBlobURL(url, BlobDataFileReferenceWithSandboxExtension::create(path, replacementPath, SandboxExtension::create(WTF::move(extensionHandle))), contentType);
++#if PLATFORM(THYLACINE)
++    noteBlob(*session, url, std::nullopt);
++#endif
  }
-@@ -1306,6 +1371,10 @@ void NetworkConnectionToWebProcess::registerInternalBlobURL(const URL& url, Vect
+ 
+ void NetworkConnectionToWebProcess::registerInternalBlobURL(const URL& url, Vector<BlobPart>&& blobParts, const String& contentType)
+@@ -1306,8 +1394,15 @@ void NetworkConnectionToWebProcess::registerInternalBlobURL(const URL& url, Vect
      if (!session)
          return;
  
 +#if PLATFORM(THYLACINE)
-+    if (!takeBlobName(*session, url))
++    if (!isBlobNameFree(*session, url))
 +        return;
 +#endif
      m_blobURLs.add({ url, std::nullopt });
      session->blobRegistry().registerInternalBlobURL(url, WTF::move(blobParts), contentType);
++#if PLATFORM(THYLACINE)
++    noteBlob(*session, url, std::nullopt);
++#endif
  }
-@@ -1316,6 +1385,10 @@ void NetworkConnectionToWebProcess::registerBlobURL(const URL& url, const URL& s
+ 
+ void NetworkConnectionToWebProcess::registerBlobURL(const URL& url, const URL& srcURL, PolicyContainer&& policyContainer, const std::optional<SecurityOriginData>& topOrigin)
+@@ -1316,8 +1411,15 @@ void NetworkConnectionToWebProcess::registerBlobURL(const URL& url, const URL& s
      if (!session)
          return;
  
 +#if PLATFORM(THYLACINE)
-+    if (!takeBlobName(*session, url))
++    if (!isBlobNameFree(*session, url))
 +        return;
 +#endif
      m_blobURLs.add({ url, topOrigin });
      session->blobRegistry().registerBlobURL(url, srcURL, WTF::move(policyContainer), topOrigin);
++#if PLATFORM(THYLACINE)
++    noteBlob(*session, url, topOrigin);
++#endif
  }
-@@ -1326,9 +1399,18 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
+ 
+ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(URL&& url, URL&& srcURL, const String& fileBackedPath, String&& contentType)
+@@ -1326,11 +1428,23 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
      CheckedPtr session = networkSession();
      if (!session)
          return;
@@ -349,24 +393,34 @@ index 4ce5076..bca5289 100644
 +#endif
  
 +#if PLATFORM(THYLACINE)
-+    if (!takeBlobName(*session, url))
++    if (!isBlobNameFree(*session, url))
 +        return;
 +#endif
      m_blobURLs.add({ url, std::nullopt });
      session->blobRegistry().registerInternalBlobURLOptionallyFileBacked(url, srcURL, BlobDataFileReferenceWithSandboxExtension::create(fileBackedPath), contentType, { });
++#if PLATFORM(THYLACINE)
++    noteBlob(*session, url, std::nullopt);
++#endif
  }
-@@ -1339,6 +1421,10 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLForSlice(const URL& u
+ 
+ void NetworkConnectionToWebProcess::registerInternalBlobURLForSlice(const URL& url, const URL& srcURL, int64_t start, int64_t end, const String& contentType)
+@@ -1339,8 +1453,15 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLForSlice(const URL& u
      if (!session)
          return;
  
 +#if PLATFORM(THYLACINE)
-+    if (!takeBlobName(*session, url))
++    if (!isBlobNameFree(*session, url))
 +        return;
 +#endif
      m_blobURLs.add({ url, std::nullopt });
      session->blobRegistry().registerInternalBlobURLForSlice(url, srcURL, start, end, contentType);
++#if PLATFORM(THYLACINE)
++    noteBlob(*session, url, std::nullopt);
++#endif
  }
-@@ -1349,8 +1435,17 @@ void NetworkConnectionToWebProcess::unregisterBlobURL(const URL& url, const std:
+ 
+ void NetworkConnectionToWebProcess::unregisterBlobURL(const URL& url, const std::optional<WebCore::SecurityOriginData>& topOrigin)
+@@ -1349,8 +1470,17 @@ void NetworkConnectionToWebProcess::unregisterBlobURL(const URL& url, const std:
      if (!session)
          return;
  
@@ -384,7 +438,7 @@ index 4ce5076..bca5289 100644
  }
  
  void NetworkConnectionToWebProcess::registerBlobURLHandle(const URL& url, const std::optional<SecurityOriginData>& topOrigin)
-@@ -1359,6 +1454,12 @@ void NetworkConnectionToWebProcess::registerBlobURLHandle(const URL& url, const
+@@ -1359,6 +1489,12 @@ void NetworkConnectionToWebProcess::registerBlobURLHandle(const URL& url, const
      if (!session)
          return;
  
@@ -397,7 +451,7 @@ index 4ce5076..bca5289 100644
      m_blobURLHandles.add({ url, topOrigin });
      session->blobRegistry().registerBlobURLHandle(url, topOrigin);
  }
-@@ -1369,8 +1470,16 @@ void NetworkConnectionToWebProcess::unregisterBlobURLHandle(const URL& url, cons
+@@ -1369,8 +1505,16 @@ void NetworkConnectionToWebProcess::unregisterBlobURLHandle(const URL& url, cons
      if (!session)
          return;
  
@@ -415,23 +469,25 @@ index 4ce5076..bca5289 100644
  
  void NetworkConnectionToWebProcess::blobType(const URL& url, CompletionHandler<void(String)>&& completionHandler)
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
-index 08c63d6..a182072 100644
+index 08c63d6..dcb2595 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
 +++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
-@@ -281,6 +281,12 @@ public:
+@@ -281,6 +281,14 @@ public:
      WebSWServerToContextConnection* swContextConnection() { return m_swContextConnection.get(); }
      void clearFrameLoadRecordsForStorageAccess(WebCore::FrameIdentifier);
      void allowAccessToFile(const String& path);
 +#if PLATFORM(THYLACINE)
 +    bool namesOnlyAllowedFiles(const WebCore::ResourceRequest&);
 +    bool isLocalBlobOfAnother(const URL&) const;
-+    bool takeBlobName(NetworkSession&, const URL&);
++    bool isBlobNameFree(NetworkSession&, const URL&) const;
++    void noteBlob(NetworkSession&, const URL&, const std::optional<WebCore::SecurityOriginData>& topOrigin);
 +    void leaveBlobName(const URL&);
++    WebCore::ResourceRequest toOwnBlob(const WebCore::ResourceRequest&) const;
 +#endif
      void loadCancelledDownloadRedirectRequestInFrame(const WebCore::ResourceRequest&, const WebCore::FrameIdentifier&, const WebCore::PageIdentifier&);
  
      bool NODELETE isAlwaysOnLoggingAllowed() const;
-@@ -574,6 +580,11 @@ private:
+@@ -574,6 +582,11 @@ private:
      using BlobURLKey = std::pair<URL, std::optional<WebCore::SecurityOriginData>>;
      HashSet<BlobURLKey> m_blobURLs;
      HashCountedSet<BlobURLKey> m_blobURLHandles;
@@ -1869,20 +1925,23 @@ index f5db2f7..50a22a7 100644
          return frame->navigateServiceWorkerClient(documentIdentifier, url, WTF::move(callback));
      callback({ }, { });
 diff --git a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
-index 097b2e9..7634f89 100644
+index 097b2e9..295db51 100644
 --- a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
-@@ -188,6 +188,9 @@ ProvisionalPageProxy::~ProvisionalPageProxy()
+@@ -188,6 +188,12 @@ ProvisionalPageProxy::~ProvisionalPageProxy()
  
      if (!m_wasCommitted && m_page) {
          Ref page = *m_page;
 +#if PLATFORM(THYLACINE)
 +        page->backForwardList().takeBackFrom(process);
++        // One that has failed said so when it did, and the list may have gone on since.
++        if (!m_didFailProvisionalLoad)
++            page->backForwardList().standAtPage();
 +#endif
          page->inspectorController().willDestroyProvisionalPage(*this, m_mainFrame->frameID(), protect(m_frameProcess->process())->coreProcessIdentifier());
  
          RefPtr dataStore = process->websiteDataStore();
-@@ -342,6 +345,12 @@ void ProvisionalPageProxy::loadRequest(API::Navigation& navigation, WebCore::Res
+@@ -342,6 +348,12 @@ void ProvisionalPageProxy::loadRequest(API::Navigation& navigation, WebCore::Res
      // If this is a client-side redirect continuing in a new process, then the new process will overwrite the fromItem's URL. In this case,
      // we need to make sure we update fromItem's processIdentifier as we want future navigations to this BackForward item to happen in the
      // new process.
@@ -1895,7 +1954,7 @@ index 097b2e9..7634f89 100644
      if (navigation.fromItem() && navigation.lockBackForwardList() == WebCore::LockBackForwardList::Yes)
          navigation.fromItem()->setLastProcessIdentifier(process().coreProcessIdentifier());
  
-@@ -386,6 +395,9 @@ void ProvisionalPageProxy::goToBackForwardItem(API::Navigation& navigation, WebB
+@@ -386,6 +398,9 @@ void ProvisionalPageProxy::goToBackForwardItem(API::Navigation& navigation, WebB
  
      SandboxExtension::Handle sandboxExtensionHandle;
      URL itemURL { item.url() };
@@ -1905,7 +1964,7 @@ index 097b2e9..7634f89 100644
      Ref frameState = copyFrameStateForBackForwardNavigation(navigation, item);
      page->maybeInitializeSandboxExtensionHandle(process, itemURL, item.resourceDirectoryURL(), true, [
          weakThis = WeakPtr { *this },
-@@ -417,7 +429,14 @@ void ProvisionalPageProxy::goToBackForwardItem(API::Navigation& navigation, WebB
+@@ -417,7 +432,14 @@ void ProvisionalPageProxy::goToBackForwardItem(API::Navigation& navigation, WebB
  
  Ref<FrameState> ProvisionalPageProxy::copyFrameStateForBackForwardNavigation(API::Navigation& navigation, WebBackForwardListItem& item) const
  {
@@ -1920,7 +1979,7 @@ index 097b2e9..7634f89 100644
      if (RefPtr page = m_page.get()) {
          if (protect(page->preferences())->useUIProcessForBackForwardItemLoading())
              return frameItem->copyFrameState();
-@@ -597,6 +616,11 @@ void ProvisionalPageProxy::startURLSchemeTask(IPC::Connection& connection, URLSc
+@@ -597,6 +619,11 @@ void ProvisionalPageProxy::startURLSchemeTask(IPC::Connection& connection, URLSc
  
  void ProvisionalPageProxy::backForwardGoToItem(WebCore::BackForwardItemIdentifier identifier, CompletionHandler<void(const WebBackForwardListCounts&)>&& completionHandler)
  {
@@ -1933,10 +1992,28 @@ index 097b2e9..7634f89 100644
          page->backForwardGoToItemShared(identifier, WTF::move(completionHandler));
      else
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.cpp b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-index e8bbbf5..fca97ae 100644
+index e8bbbf5..31d78c0 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.cpp
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-@@ -804,6 +804,71 @@ static bool messageCheckItemURLs(Ref<FrameState>& frameState, Ref<WebProcessProx
+@@ -37,6 +37,7 @@
+ #include "WebBackForwardListSwiftUtilities.h"
+ #include "WebFrameProxy.h"
+ #include "WebInspectorUtilities.h"
++#include "WebPageMessages.h"
+ #include "WebPageProxy.h"
+ #include <WebCore/DiagnosticLoggingClient.h>
+ #include <WebCore/DiagnosticLoggingKeys.h>
+@@ -590,6 +591,9 @@ void WebBackForwardList::restoreFromState(BackForwardListState backForwardListSt
+     if (!m_page)
+         return;
+ 
++#if PLATFORM(THYLACINE)
++    m_itemOfPage = std::nullopt;
++#endif
+     // FIXME: Enable restoring resourceDirectoryURL.
+     m_entries = WTF::map(WTF::move(backForwardListState.items), [this](auto&& itemState) {
+         Ref stateCopy = itemState.frameState->copy();
+@@ -804,6 +808,97 @@ static bool messageCheckItemURLs(Ref<FrameState>& frameState, Ref<WebProcessProx
      return true;
  }
  
@@ -1996,6 +2073,32 @@ index e8bbbf5..fca97ae 100644
 +    // And the item whose place the page has taken: what stood there before does not come back.
 +    for (auto& entry : m_entries)
 +        entry->wasShownBy(process);
++
++    RefPtr shown = item ? item : currentItem();
++    m_itemOfPage = shown ? std::optional { shown->identifier() } : std::nullopt;
++}
++
++RefPtr<WebBackForwardListItem> WebBackForwardList::itemOfPage() const
++{
++    for (auto& entry : m_entries) {
++        if (m_itemOfPage == entry->identifier())
++            return entry.ptr();
++    }
++    return nullptr;
++}
++
++// WebKit leaves the list at an entry whose page did not come. From there the way forward leads to the page that is there already, and the next page takes that
++// one out of the list.
++void WebBackForwardList::standAtPage()
++{
++    RefPtr page = m_page.get();
++    RefPtr item = itemOfPage();
++    if (!page || !item || item == currentItem())
++        return;
++    goToItem(*item);
++    // The page counts the entries before and behind it from where the list stood.
++    if (page->hasRunningProcess())
++        page->legacyMainFrameProcess().send(Messages::WebPage::InvalidateBackForwardListCache(), page->webPageIDInMainFrameProcess());
 +}
 +
 +void WebBackForwardList::takeBackFrom(const WebProcessProxy& process)
@@ -2008,13 +2111,14 @@ index e8bbbf5..fca97ae 100644
  void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, Ref<FrameState>&& navigatedFrameState, LoadedWebArchive loadedWebArchive)
  {
      Ref process = WebProcessProxy::fromConnection(connection);
-@@ -813,6 +878,15 @@ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, R
+@@ -813,6 +908,16 @@ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, R
  
      if (!messageCheckItemURLs(navigatedFrameState, process))
          return;
 +#if PLATFORM(THYLACINE)
 +    if (!navigatedFrameState->itemID || !navigatedFrameState->frameItemID)
 +        return;
++    standAtPage();
 +    // What a frame in the page does is written into the page's item, or into a copy of it.
 +    if (RefPtr frame = WebFrameProxy::webFrame(navigatedFrameState->frameID); frame && !frame->isMainFrame()) {
 +        if (RefPtr item = currentItem(); item && item->isClosedTo(process))
@@ -2024,7 +2128,7 @@ index e8bbbf5..fca97ae 100644
  
      if (RefPtr targetFrame = WebFrameProxy::webFrame(navigatedFrameState->frameID)) {
          MESSAGE_CHECK(process, targetFrame->page() == m_page.get());
-@@ -827,9 +901,18 @@ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, R
+@@ -827,11 +932,25 @@ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, R
  
      if (RefPtr webPageProxy = m_page.get()) {
          auto navigatedFrameID = navigatedFrameState->frameID;
@@ -2043,8 +2147,15 @@ index e8bbbf5..fca97ae 100644
 +#endif
          if (loadedWebArchive == LoadedWebArchive::Yes)
              item->setDataStoreForWebArchive(protect(process->websiteDataStore()));
++#if PLATFORM(THYLACINE)
++        // One of a page that is still to come is that page's when it has come.
++        if (process.ptr() == &webPageProxy->legacyMainFrameProcess())
++            m_itemOfPage = item->identifier();
++#endif
          addItem(WTF::move(item));
-@@ -846,12 +929,25 @@ void WebBackForwardList::backForwardSetChildItem(IPC::Connection& connection, Ba
+     }
+ }
+@@ -846,12 +965,25 @@ void WebBackForwardList::backForwardSetChildItem(IPC::Connection& connection, Ba
      if (!item)
          return;
  
@@ -2071,7 +2182,7 @@ index e8bbbf5..fca97ae 100644
      if (RefPtr frameItem = WebBackForwardListFrameItem::itemForID(itemID, frameItemID))
          frameItem->clearChildren();
  }
-@@ -865,6 +961,10 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
+@@ -865,6 +997,10 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
      // We can safely skip the message check in these cases.
      if (!m_handlingProvisionalMessage && !messageCheckItemURLs(frameState, process))
          return;
@@ -2082,7 +2193,7 @@ index e8bbbf5..fca97ae 100644
  
      RefPtr frameItem = frameState->itemID && frameState->frameItemID ? WebBackForwardListFrameItem::itemForID(*frameState->itemID, *frameState->frameItemID) : nullptr;
      if (!frameItem)
-@@ -873,25 +973,48 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
+@@ -873,25 +1009,48 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
      RefPtr item = frameItem->backForwardListItem();
      if (!item)
          return;
@@ -2134,7 +2245,7 @@ index e8bbbf5..fca97ae 100644
  }
  
  void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item, WebCore::FrameIdentifier frameID, Ref<FrameState>&& newFrameState)
-@@ -903,8 +1026,13 @@ void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item,
+@@ -903,8 +1062,13 @@ void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item,
      targetFrameItem->updateFrameStatePayload(WTF::move(newFrameState));
  }
  
@@ -2149,7 +2260,15 @@ index e8bbbf5..fca97ae 100644
      // On process swap, we tell the previous process to ignore the load, which causes it to restore its current back forward item to its previous
      // value. Since the load is really going on in a new provisional process, we want to ignore such requests from the committed process.
      // Any real new load in the committed process would have cleared m_provisionalPage.
-@@ -951,14 +1079,25 @@ void WebBackForwardList::backForwardGoToItemShared(BackForwardItemIdentifier ite
+@@ -948,17 +1112,33 @@ void WebBackForwardList::backForwardGoToItemShared(BackForwardItemIdentifier ite
+     }
+ 
+     goToItem(*item);
++#if PLATFORM(THYLACINE)
++    // Another entry of the page that is there: no page has to come for it.
++    if (RefPtr shown = itemOfPage(); shown && shown->mainFrameState().documentSequenceNumber == item->mainFrameState().documentSequenceNumber)
++        m_itemOfPage = item->identifier();
++#endif
      completionHandler(rawCounts());
  }
  
@@ -2178,7 +2297,7 @@ index e8bbbf5..fca97ae 100644
      }));
  }
  
-@@ -969,8 +1108,8 @@ void WebBackForwardList::backForwardItemAtIndexForWebContent(IPC::Connection& co
+@@ -969,8 +1149,8 @@ void WebBackForwardList::backForwardItemAtIndexForWebContent(IPC::Connection& co
      // FIXME: This should verify that the web process requesting the item hosts the specified frame.
      if (RefPtr item = itemAtDeltaFromCurrentIndex(delta, AllowSkippingBackForwardItems::No)) {
          if (RefPtr frameItem = item->mainFrameItem().childItemForFrameID(frameID))
@@ -2190,7 +2309,7 @@ index e8bbbf5..fca97ae 100644
          completionHandler(nullptr);
  }
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.h b/Source/WebKit/UIProcess/WebBackForwardList.h
-index f1c2a0f..21c7985 100644
+index f1c2a0f..94ab996 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.h
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.h
 @@ -44,6 +44,7 @@ namespace WebKit {
@@ -2201,7 +2320,7 @@ index f1c2a0f..21c7985 100644
  
  struct BackForwardListState;
  struct WebBackForwardListCounts;
-@@ -103,7 +104,15 @@ public:
+@@ -103,7 +104,19 @@ public:
      void backForwardGoToItemShared(WebCore::BackForwardItemIdentifier, CompletionHandler<void(const WebBackForwardListCounts&)>&&);
  
      FrameState* findFrameStateInItem(WebCore::BackForwardItemIdentifier, WebCore::FrameIdentifier parentFrameID, WebCore::FrameIdentifier childFrameID, uint64_t childFrameIndex);
@@ -2214,11 +2333,15 @@ index f1c2a0f..21c7985 100644
 +    // The process shows a page now: this item's, or a new one.
 +    void pageCame(WebBackForwardListItem*, const WebProcessProxy&);
 +    void takeBackFrom(const WebProcessProxy&);
++    // The entry whose page is there, or was until its process ended. The list itself goes ahead: it stands at the entry that is asked for before that one's page
++    // has come. standAtPage() takes it back when that page does not come, or when the one that is there goes on.
++    RefPtr<WebBackForwardListItem> itemOfPage() const;
++    void standAtPage();
 +#endif
  
      void replaceFrameStateForChild(WebBackForwardListItem&, WebCore::FrameIdentifier, Ref<FrameState>&& newFrameState);
  
-@@ -134,10 +143,10 @@ private:
+@@ -134,10 +147,10 @@ private:
      // IPC messages
      void backForwardAddItem(IPC::Connection&, Ref<FrameState>&&);
      void backForwardSetChildItem(IPC::Connection&, WebCore::BackForwardFrameItemIdentifier, Ref<FrameState>&&);
@@ -2232,8 +2355,18 @@ index f1c2a0f..21c7985 100644
      void backForwardItemAtIndexForWebContent(IPC::Connection&, int32_t index, WebCore::FrameIdentifier, CompletionHandler<void(RefPtr<FrameState>&&)>&&);
      void backForwardListContainsItem(WebCore::BackForwardItemIdentifier, CompletionHandler<void(bool)>&&);
      void backForwardListCounts(CompletionHandler<void(WebBackForwardListCounts&&)>&&);
+@@ -145,6 +158,9 @@ private:
+     WeakPtr<WebPageProxy> m_page;
+     BackForwardListItemVector m_entries;
+     std::optional<size_t> m_currentIndex;
++#if PLATFORM(THYLACINE)
++    std::optional<WebCore::BackForwardItemIdentifier> m_itemOfPage;
++#endif
+     bool m_handlingProvisionalMessage { false };
+ };
+ 
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..9cf3a32 100644
+index a3ca585..2244479 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -1610,6 +1610,13 @@ void WebPageProxy::swapToProvisionalPage(Ref<ProvisionalPageProxy>&& provisional
@@ -2279,13 +2412,13 @@ index a3ca585..9cf3a32 100644
  #if !RELEASE_LOG_DISABLED
      auto urlHash = url.isValid() ? WTF::URLHash::hash(url) : 0;
      auto resourceDirectoryURLHash = resourceDirectoryURL.isValid() ? WTF::URLHash::hash(resourceDirectoryURL) : 0;
-@@ -2182,7 +2204,49 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+@@ -2182,8 +2204,50 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
  
      WEBPAGEPROXY_RELEASE_LOG_ERROR(Sandbox, "maybeInitializeSandboxExtensionHandle: unable to create sandbox extension");
      completionHandler(std::nullopt);
 +#endif
-+}
-+
+ }
+ 
 +#if PLATFORM(THYLACINE)
 +// A process that will not show a local page only asks whether it may go there. Which one it is the browser puts in itself, at decidePolicyForNavigationAction.
 +// And no website is told which local page the tab comes from.
@@ -2324,11 +2457,12 @@ index a3ca585..9cf3a32 100644
 +    }
 +    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
 +    return item && URL { item->url() } == url;
- }
++}
 +#endif
- 
++
  void WebPageProxy::prepareToLoadWebPage(WebProcessProxy& process, LoadParameters& parameters)
  {
+     addPlatformLoadParameters(process, parameters);
 @@ -2233,6 +2297,10 @@ RefPtr<API::Navigation> WebPageProxy::loadRequest(WebCore::ResourceRequest&& req
  
      Ref navigation = m_navigationState->createLoadRequestNavigation(legacyMainFrameProcess().coreProcessIdentifier(), ResourceRequest(request), protect(backForwardList().currentItem()));
@@ -2511,7 +2645,19 @@ index a3ca585..9cf3a32 100644
  
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
-@@ -8748,6 +8883,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8547,6 +8682,11 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+     if (frame.isMainFrame() && navigationID)
+         navigation = m_navigationState->takeNavigation(*navigationID);
+ 
++#if PLATFORM(THYLACINE)
++    if (frame.isMainFrame() && (process.ptr() != m_legacyMainFrameProcess.ptr() || (navigation && navigation->targetItem() && navigation->targetItem() == backForwardList().currentItem())))
++        backForwardList().standAtPage();
++#endif
++
+     if (protect(preferences())->siteIsolationEnabled()) {
+         // A provisional frame does not necessarily know the current frame URL as previous URL is not sent to provisional process.
+         auto currentFrameURL = frame.url();
+@@ -8748,6 +8888,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
              m_mainFrameWebsitePolicies = websitePolicies->copy();
      }
  
@@ -2522,7 +2668,7 @@ index a3ca585..9cf3a32 100644
      if (redirectReplaceFrameState) {
          MESSAGE_CHECK_BASE(!frame->isMainFrame(), connection);
          MESSAGE_CHECK_BASE(redirectReplaceFrameState->children.isEmpty(), connection);
-@@ -8772,6 +8911,17 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8772,6 +8916,21 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
          }
      }
  
@@ -2532,6 +2678,10 @@ index a3ca585..9cf3a32 100644
 +    if (frame->isMainFrame()) {
 +        if (!request.url().protocolIsFile())
 +            process->willShow(request.url(), { });
++        // The list did not go ahead to this entry if a page for another one was on its way then. It has gone past it if the user has asked for one more since.
++        std::optional<WebCore::NavigationIdentifier> asked = internals().pageLoadState.pendingAPIRequest().navigationID;
++        if (RefPtr target = navigation ? navigation->targetItem() : nullptr; target && target != backForwardList().currentItem() && (!asked || asked == navigationID))
++            backForwardList().goToItem(*target);
 +        RefPtr item = navigation ? (navigation->reloadItem() ? navigation->reloadItem() : navigation->targetItem()) : nullptr;
 +        backForwardList().pageCame(item.get(), process);
 +    }
@@ -2540,7 +2690,7 @@ index a3ca585..9cf3a32 100644
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -9321,6 +9471,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9321,6 +9480,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
          return;
  
      MESSAGE_CHECK_URL(m_legacyMainFrameProcess, url);
@@ -2550,7 +2700,7 @@ index a3ca585..9cf3a32 100644
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrame: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
  
-@@ -9378,6 +9531,9 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
+@@ -9378,6 +9540,9 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
          return;
      }
  
@@ -2560,7 +2710,7 @@ index a3ca585..9cf3a32 100644
      MESSAGE_CHECK_URL(process, url);
      MESSAGE_CHECK(process, url.protocolIsFile() || frame->url().isEmpty() || protocolHostAndPortAreEqual(url, frame->url()));
  
-@@ -9700,6 +9856,29 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9700,6 +9865,29 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          }
      }
  
@@ -2590,7 +2740,7 @@ index a3ca585..9cf3a32 100644
      auto completionHandler = [
          originalCompletionHandler = WTF::move(originalCompletionHandler),
          frameStateForBackForwardNavigation
-@@ -9753,6 +9932,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9753,6 +9941,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          if (auto targetBackForwardItemIdentifier = navigationActionData.targetBackForwardItemIdentifier) {
              if (RefPtr item = backForwardList().itemForID(*targetBackForwardItemIdentifier)) {
                  RefPtr fromItem = navigationActionData.sourceBackForwardItemIdentifier ? backForwardList().itemForID(*navigationActionData.sourceBackForwardItemIdentifier) : nullptr;
@@ -2601,7 +2751,7 @@ index a3ca585..9cf3a32 100644
                  if (!fromItem)
                      fromItem = backForwardList().currentItem();
                  navigation = m_navigationState->createBackForwardNavigation(process->coreProcessIdentifier(), item->mainFrameItem(), WTF::move(fromItem), FrameLoadType::IndexedBackForward);
-@@ -9766,6 +9949,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9766,6 +9958,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      if (frameStateForBackForwardNavigation && navigation)
          navigation->setBackForwardFrameState(WTF::move(frameStateForBackForwardNavigation));
  
@@ -2615,7 +2765,7 @@ index a3ca585..9cf3a32 100644
      if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");
  #if PLATFORM(COCOA)
-@@ -10241,6 +10431,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
+@@ -10241,6 +10440,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
          return completionHandler({ });
  
      Ref process = WebProcessProxy::fromConnection(connection);
@@ -2627,7 +2777,7 @@ index a3ca585..9cf3a32 100644
      MESSAGE_CHECK_COMPLETION(process, frame->page() == this, completionHandler({ }));
      MESSAGE_CHECK_COMPLETION(process, !frameInfo.webPageProxyID || *frameInfo.webPageProxyID == m_identifier, completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
-@@ -10766,6 +10961,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10766,6 +10970,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
      bool openedBlobURL = request.url().protocolIsBlob();
      Ref process = WebProcessProxy::fromConnection(connection);
  
@@ -2640,7 +2790,7 @@ index a3ca585..9cf3a32 100644
      MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), reply(std::nullopt, std::nullopt));
  
-@@ -13033,6 +13234,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
+@@ -13033,6 +13243,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
  
          openPanelResultListener->invalidate();
      };
@@ -2650,7 +2800,7 @@ index a3ca585..9cf3a32 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  #endif
-@@ -13172,6 +13376,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
+@@ -13172,6 +13385,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
  
          openPanelResultListener->invalidate();
      };
@@ -2660,7 +2810,7 @@ index a3ca585..9cf3a32 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  
-@@ -19433,14 +19640,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
+@@ -19433,14 +19649,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
  
  // When enabled, resolves a WebContent-supplied identifier through the page's own list.
  // When disabled, falls back to the process-global map.
@@ -2681,7 +2831,7 @@ index a3ca585..9cf3a32 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didCacheBackForwardItem: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return completionHandler(false);
-@@ -19454,6 +19665,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
+@@ -19454,6 +19674,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
          WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "didCacheBackForwardItem: redirecting cache from stale itemID %" PUBLIC_LOG_STRING " to current itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data(), currentItem->identifier().toString().utf8().data());
          item = WTF::move(currentItem);
          itemID = item->identifier();
@@ -2692,7 +2842,7 @@ index a3ca585..9cf3a32 100644
      }
  
      // Race guard: skip when the item is the target of a pending API navigation
-@@ -19509,7 +19724,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
+@@ -19509,7 +19733,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
      // WP-initiated eviction (capacity / expiration). Idempotent: drop our entry
      // if any. UI→WP discard IPCs are NOT sent because the WP that informed us
      // has already evicted on its side.
@@ -2701,7 +2851,7 @@ index a3ca585..9cf3a32 100644
      if (!item || !item->backForwardCacheEntry())
          return;
      protect(backForwardCache())->removeEntry(*item);
-@@ -19521,7 +19736,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19521,7 +19745,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
      // immediately after BackForwardCache::take() succeeds, ahead of any
      // DidCacheBackForwardItem for the outgoing page in the same load. Drops
      // the UI-side entry.
@@ -2710,7 +2860,7 @@ index a3ca585..9cf3a32 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didTakeBackForwardItemForRestoration: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return;
-@@ -19540,7 +19755,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19540,7 +19764,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
  
  void WebPageProxy::discardBackForwardCacheEntry(BackForwardItemIdentifier itemID)
  {
@@ -3886,6 +4036,19 @@ index 85a7fc3..076fb19 100644
      auto schemeResult = m_schemeToURLSchemeHandlerProxyMap.add(scheme, WebURLSchemeHandlerProxy::create(*this, handlerIdentifier));
      m_identifierToURLSchemeHandlerProxyMap.add(handlerIdentifier, Ref { schemeResult.iterator->value }.get());
  }
+diff --git a/Source/WebKit/WebProcess/WebProcess.cpp b/Source/WebKit/WebProcess/WebProcess.cpp
+index a2e5585..828a7d1 100644
+--- a/Source/WebKit/WebProcess/WebProcess.cpp
++++ b/Source/WebKit/WebProcess/WebProcess.cpp
+@@ -1353,7 +1353,7 @@ void WebProcess::setInjectedBundleParameters(std::span<const uint8_t> value)
+ 
+ [[noreturn]] inline void failedToGetNetworkProcessConnection()
+ {
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(THYLACINE)
+     // GTK and WPE ports don't exit on send sync message failure.
+     // In this particular case, the network process can be terminated by the UI process while the
+     // Web process is still initializing, so we always want to exit instead of crashing. This can
 diff --git a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 index 79a2428..e6f86b0 100644
 --- a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp

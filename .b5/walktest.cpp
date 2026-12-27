@@ -9,6 +9,7 @@
 //   forget       no page is kept any more as it stood
 //   holds        the page's process goes on when the page is left, as it does when its site has a second window
 //   js=SCRIPT    the user does something on the page
+//   later=MS     nothing, for so long; also while a page is on its way
 //   choose=PATH  the file that is given when the page asks for one, from now on
 //   worker=ADDRESS  the network's process says that a service worker sends the page there
 // With ! behind it (open!=ADDRESS) the next step does not wait until the page is at rest: loaded, and its title does not end with "...".
@@ -237,7 +238,10 @@ void takeStep()
         walk.held = page().legacyMainFrameProcess().shutdownPreventingScope();
     else if (word == "forget")
         page().configuration().processPool().backForwardCache().clear();
-    else if (word == "js") {
+    else if (word == "later") {
+        RunLoop::mainSingleton().dispatchAfter(Seconds::fromMilliseconds(atoi(what.c_str())), [] { takeStep(); });
+        return;
+    } else if (word == "js") {
         WKPageEvaluateJavaScriptInMainFrame(walk.page, adoptWK(WKStringCreateWithUTF8CString(what.c_str())).get(), nullptr, [](WKTypeRef, WKErrorRef error, void*) {
             if (error)
                 happened("the script threw");

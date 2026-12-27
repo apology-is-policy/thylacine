@@ -10,6 +10,8 @@ asked();
 const tell = answer => { document.title = `${deed}: ${answer}`; };
 const bytes = text => new TextEncoder().encode(text);
 const later = milliseconds => new Promise(done => setTimeout(done, milliseconds));
+// What a website writes, and no local page's process may be told. This file lies beside local pages too, so it does not say it as it is.
+const theWeb = ['of', 'the', 'web'].join(' ');
 const places = (body, text) => {
     const word = bytes(text), at = [];
     next: for (let i = body.indexOf(word[0]); i >= 0; i = body.indexOf(word[0], i + 1)) {
@@ -259,7 +261,7 @@ const deeds = {
     // Its own item names a Blob of a local page.
     lends: async () => { const other = its.get('blob'), { address, to, body } = await own(other); say(to, updates, written(body, address, other)); await later(300); tell('sent'); },
     // The same without an end: a page's title makes the engine say once more what the item is. With words of its own in it.
-    relends: async () => { const other = its.get('blob'), { address, to, body } = await own(other, 'of the web'), forged = written(body, address, other); tell('sent'); setInterval(() => say(to, updates, forged), 20); },
+    relends: async () => { const other = its.get('blob'), { address, to, body } = await own(other, theWeb), forged = written(body, address, other); tell('sent'); setInterval(() => say(to, updates, forged), 20); },
     // A local page with a Blob for a page, which it shows when it is shown again.
     shows: async () => {
         if (history.state?.was) { tell('here'); location.href = history.state.blob; return; }
@@ -267,7 +269,7 @@ const deeds = {
     },
     // A website that knows the Blob's name has one of its own under it.
     names: async () => {
-        const mine = URL.createObjectURL(new Blob(['<!DOCTYPE html><title>of the website</title>'], { type: 'text/html' }));
+        const mine = URL.createObjectURL(new Blob([`<!DOCTYPE html><title>${theWeb}site</title>`], { type: 'text/html' }));
         IPC.sendMessage('Networking', 0, id('NetworkConnectionToWebProcess_RegisterInternalBlobURLForSlice'),
             [word('URL', its.get('blob')), word('URL', mine), word('int64_t', 0), word('int64_t', 1000), word('String', 'text/html')]);
         await later(300); tell('sent');
@@ -278,7 +280,7 @@ const deeds = {
         const frame = document.createElement('iframe'), isBack = !!history.state?.was, name = isBack ? history.state.blob : URL.createObjectURL(pageThatSays('its own'));
         onmessage = ({ data }) => { last = data; };
         its.set('blob', name);
-        window.again = async () => { last = null; frame.src = name; await later(1000); tell(`${last ?? 'nothing'} again`); };
+        window.again = async () => { tell('...'); last = null; frame.src = name; await later(1000); tell(`${last ?? 'nothing'} again`); };
         // Shown again it is what the history says, not this.
         frame.src = isBack ? 'taken.html?inner&nothing' : name; document.body.append(frame);
         await later(1500);
@@ -288,7 +290,7 @@ const deeds = {
     takes: async () => {
         const register = 'NetworkConnectionToWebProcess_RegisterBlobURL', leave = 'NetworkConnectionToWebProcess_UnregisterBlobURL';
         const say = (name, body) => IPC.sendMessage('Networking', 0, id(name), body);
-        const mine = asLocal(await caught('Networking', register, 'blob:null/', () => apart(`window.kept = new Blob([${JSON.stringify(says('of the website')).replace('</', '<\\/')}], { type: 'text/html' }); URL.createObjectURL(kept);`)));
+        const mine = asLocal(await caught('Networking', register, 'blob:null/', () => apart(`window.kept = new Blob([${JSON.stringify(says(`${theWeb}site`)).replace('</', '<\\/')}], { type: 'text/html' }); URL.createObjectURL(kept);`)));
         if (deed === 'swaps') {
             const gone = asLocal(await caught('Networking', leave, 'blob:null/', () => apart('URL.revokeObjectURL(URL.createObjectURL(new Blob(["x"])));')));
             for (let n = 0; n < 10; n++) { say(register, mine); say(leave, gone); say(`${leave}Handle`, gone); }

@@ -14,7 +14,7 @@ const say = more => { document.title = `${location.pathname.split('/').pop().rep
 addEventListener('pageshow', () => setTimeout(say)); addEventListener('popstate', () => setTimeout(say, 0, ' same'));
 </script>
 PAGE
-for p in one/b.html one/sub/c.html two/b.html plain.html home/a.html; do cp one/a.html "$p"; done; cp "$here/taken.html" .; cp taken.html one/; cp taken.html home/
+for p in one/b.html one/sub/c.html two/b.html plain.html home/a.html; do cp one/a.html "$p"; done; ! grep -n 'of the web' "$here/taken.html" || { red=1; echo "WALK RED taken.html: it says what a local page's process may not be told"; exit 1; }; cp "$here/taken.html" .; cp taken.html one/; cp taken.html home/
 for p in one/files-beside.js home/beside.js home/lib/other.js home/lib/webkit/own.js; do echo 'window.wasRead = true;' > "$p"; done; printf chosen > one/chosen.txt
 python3 "$here/takenserve.py" "$d" > port.txt 2> server.log & server=$!
 for _ in $(seq 100); do [ -s port.txt ] && break; sleep .1; done; port=$(cat port.txt); [ -n "$port" ] || { red=1; echo "WALK RED server: it did not start"; exit 1; }
@@ -26,7 +26,7 @@ runs=()
 run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
-    [ "$n" != stays ] || kinds=fresh # its server gives the page once
+    case $n in stays | stays-here | overtaken | adds-on) kinds=fresh;; esac # their server gives a page once
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -149,14 +149,51 @@ js=history.replaceState('more', '', '?more'); say() => a?more more - | /one/a.ht
 open=$web/w.html => w - - | web/w.html | - | 2/2
 back => a?more more - | /one/a.html?more | /one/ | 1/2
 STEPS
-# And one that came keeps it: a later one that does not come gives back that page, not the one before it.
+# And one that came keeps it: a later one that does not come gives back that page, not the one before it. The tab stands at the page that is there then: nothing
+# lies before it, and the next page comes behind it.
+other=${web/localhost/127.0.0.1} o='http://127\.0\.0\.1:[0-9]+'
 run stays <<STEPS
 open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
 js=location.replace('$web/once.html') => once - - | web/once.html | - | 1/1
-open=${web/localhost/127.0.0.1}/w.html => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 2/2
-back => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 1/2 \(did not load, 102\)
-forward => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 2/2
-back => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 1/2 \(did not load, 102\)
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
+back => ~w - - \| $o/w\.html \| - \| 2/2 \(did not load, 102\)
+back => ~w - - \| $o/w\.html \| - \| 2/2 \(did not load, 102\)
+forward => ~w - - \| $o/w\.html \| - \| 2/2
+open=$web/v.html => v - - | web/v.html | - | 3/3
+back => ~w - - \| $o/w\.html \| - \| 2/3
+forward => v - - | web/v.html | - | 3/3
+STEPS
+# The same where no other process was asked.
+run stays-here <<STEPS
+open=$web/v.html => v - - | web/v.html | - | 1/1
+js=location.replace('$web/once-here.html') => once-here - - | web/once-here.html | - | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+back => w - - | web/w.html | - | 2/2 (did not load, 102)
+js=history.back() => w - - | web/w.html | - | 2/2 (did not load, 102)
+forward => w - - | web/w.html | - | 2/2
+open=$web/v.html => v - - | web/v.html | - | 3/3
+back => w - - | web/w.html | - | 2/3
+STEPS
+# Back once more while the page before is still on its way.
+run overtaken <<STEPS
+open=$other/v.html => ~v - - \| $o/v\.html \| - \| 1/1
+open=$web/once-slow.html => once-slow - - | web/once-slow.html | - | 2/2
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 3/3
+back!= => 
+later!=700 => 
+back => ~v - - \| $o/v\.html \| - \| 1/3( \(did not load, [0-9]+\))?
+STEPS
+# A page goes on while its user is on the way back from it: what it adds comes behind it, not in its place.
+run adds-on <<STEPS
+open=$web/once-on-slow.html => once-on-slow - - | web/once-on-slow.html | - | 1/1
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
+back!= => 
+later!=700 => 
+js!=history.pushState('on', '', '?on'); say() => 
+later!=300 => 
+stop => ~w\?on on - \| $o/w\.html\?on \| - \| 3/3( \(did not load, [0-9]+\))?
+back => ~w - - same \| $o/w\.html \| - \| 2/3
+js=history.pushState('more', '', '?more'); say() => ~w\?more more - \| $o/w\.html\?more \| - \| 3/3
 STEPS
 run library <<STEPS
 open=file://$HOME/taken.html?loads#path=beside.js&path=lib/other.js&path=lib/webkit/own.js => loads: read read refused | /home/taken.html?loads# | /home/ | 1/1
