@@ -27,7 +27,7 @@ class Site(http.server.SimpleHTTPRequestHandler):
             self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.end_headers()
             self.wfile.write(b'<!doctype html><title>half</title><script>onclick = () => document.title = "clicked unseen"</script>' + b'<!--' + b' ' * 4000 + b'-->'); self.wfile.flush(); time.sleep(float(query)); self.wfile.write(b'<body style="background:#123456">here')
         elif path == '/act': self.say(PAGE % 'ready' + '<script>onclick = () => eval(decodeURIComponent(location.search.slice(1)))</script>')
-        elif path == '/restless': self.say(PAGE % 'restless' + '<script>setTimeout(() => location.reload(), 50)</script>')
+        elif path == '/restless': self.say(PAGE % 'restless' + '<script>setTimeout(() => location.reload(), 1)</script>')
         elif path == '/late': time.sleep(float(query) / 1000); self.say('<!doctype html><title>late</title><body style="background:#123456">')
         elif path == '/stream': self.send_response(200); self.send_header('Content-Type', 'text/html'); self.end_headers(); self.wfile.write((PAGE % 'stream' + 'here ' * 1000).encode()); self.wfile.flush(); time.sleep(300)
         elif path == '/framed': self.say(PAGE % 'news' + f'<iframe style="border:0;width:800px;height:500px" src="http://{urllib.parse.unquote(query)}"></iframe>')
