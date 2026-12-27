@@ -18,6 +18,7 @@
 #include <thylacine/9p_transport_mq.h>   // Loom-6c multi-in-flight queueing transport
 #include <thylacine/9p_wire.h>
 #include <thylacine/burrow.h>     // Loom-6 white-box registered-buffer install
+#include <thylacine/cons.h>
 #include <thylacine/caps.h>       // LOOM.md 8.5.1: the DAC-override + chown-any caps
 #include <thylacine/dev.h>        // dev9p.walk (the 8.5.1 second directory fid)
 #include <thylacine/dev9p.h>
@@ -43,6 +44,7 @@
 #include <thylacine/thread.h>     // flush(5) legs: current_thread()->note_interruptible
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>  // flush(5) legs: a Linux sigtab row catches child_exit
+#include "../../arch/arm64/uart.h"  // a stalled line, to look at the ring
 #include "../../mm/phys.h"       // phys_free_pages: what a waiting call holds
 #include "../../mm/slub.h"       // flush(5) legs: kzalloc a sigtab proc_free frees
 
@@ -6221,6 +6223,7 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
 #define DY_READ         4
 #define DY_CLUNK_NOWAIT 5
 #define DY_WRITE        6
+#define DY_WEFT         7
 
 static struct test_dying g_dy;
 static struct {
@@ -6233,6 +6236,7 @@ static struct {
     bool marked;      // the call's mark as the op returned: the kernel may re-issue it
     u32  claim;       // the claim it held then
     u8   data[16];
+    struct p9_weft_geom geom;   // what a DY_WEFT was answered
 } g_dyop;
 
 static const struct viv_ksigaction g_dy_hand = { .handler = 0x4000u, .flags = 0,
@@ -6263,6 +6267,8 @@ static void dy_run(void *arg) {
         rc = p9_client_clunk_nowait(fx_client(), g_dyop.fid);
     else if (g_dyop.op == DY_WALK)
         rc = p9_client_walk_one(fx_client(), 0, &g_dyop.walked, (const u8 *)"w", 1, NULL);
+    else if (g_dyop.op == DY_WEFT)
+        rc = p9_client_weft(fx_client(), g_dyop.fid, &g_dyop.geom);
     else if (g_dyop.op == DY_WRITE) {
         u32 acc = 0;
         rc = p9_client_write(fx_client(), g_dyop.fid, 0, 16, g_dyop.data, &acc);
@@ -6287,6 +6293,7 @@ static bool dy_launch(int op, u32 fid, bool dying, bool noted) {
     g_dyop.marked   = false;
     g_dyop.claim    = 0xffffffffu;
     for (u32 i = 0; i < sizeof(g_dyop.data); i++) g_dyop.data[i] = 0;
+    g_dyop.geom.share_id = 0;
     return test_dying_start(&g_dy, dy_run, NULL, dying);
 }
 
@@ -7144,6 +7151,144 @@ static void dy_finish_of(struct test_dying *d, bool *killed) {
 }
 
 static void dy_finish(bool *killed) { dy_finish_of(&g_dy, killed); }
+
+static bool fill_console_ring(u32 cap) {
+    static u8 spaces[512];
+    for (u32 i = 0; i < sizeof spaces; i++) spaces[i] = (u8)' ';
+    for (u32 left = cap; left; left -= (u32)sizeof spaces) (void)cons_output_write(spaces, (long)sizeof spaces);
+    return cons_test_tx_ring_count() == cap;
+}
+
+static u32 g_shares_n;
+static u64 g_share_id;
+
+static int test_share_sink(void *arg, u64 share_id) {
+    (void)arg;
+    g_shares_n++;
+    g_share_id = share_id;
+    return 0;
+}
+
+// A server that answers a Tweft twice.
+static int weft_twice_responder(void *ctx, const u8 *req, size_t req_len,
+                                u8 *resp, size_t resp_cap) {
+    int n = recording_responder(ctx, req, req_len, resp, resp_cap);
+    if (n < (int)P9_HDR_LEN || resp[4] != P9_RWEFT || 2u * (size_t)n > resp_cap) return n;
+    for (int i = 0; i < n; i++) resp[n + i] = resp[i];
+    return 2 * n;
+}
+
+// The server registers a share and names it in its Rweft. An asker that died first never
+// claims it, so the client hands it on: flushed or not, once, and only what a whole Rweft
+// named. The asker that lives keeps its answer. A second answer offers nothing, whoever had
+// the first, for a server could go on for ever.
+void test_9p_client_late_weft_share_to_sink(void) {
+    enum { FLUSHED, UNFLUSHED, MALFORMED, NO_SINK, NO_SERVER, AGAIN, NOTED, LIVES, LEGS };
+    static const char *const what[LEGS] = {
+        "a flushed Tweft's share is handed on", "and that of one abandoned without a flush",
+        "no share is named by an Rweft that no parser takes", "without a sink it is counted as kept",
+        "a server that the kernel does not know offers none", "answered twice, it is handed on once",
+        "the asker that a note woke has the first answer, and nobody the second",
+        "the asker that lives has it",
+    };
+    for (int leg = 0; leg < LEGS; leg++) {
+        TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+        g_shares_n = 0;
+        g_share_id = 0;
+        if (leg != NO_SINK)   p9_client_set_share_sink(fx_client(), test_share_sink, NULL);
+        if (leg != NO_SERVER) p9_client_set_server(fx_client(), 1);
+        if (leg == MALFORMED) g_rec_bad_reply_to = P9_TWEFT;
+        const bool twice = leg == AGAIN || leg == NOTED, has = leg == NOTED || leg == LIVES;
+        if (twice) g_mq.responder = weft_twice_responder;
+
+        dy_hold_reader(true);
+        TEST_ASSERT(leg == NOTED ? dy_start_noted(DY_WEFT, 0) : dy_start(DY_WEFT, 0, /*dying=*/false), "an asker");
+        bool parked = true, waits = true;
+        if (leg == NOTED) waits = dy_note_and_flush(P9_TWEFT, &parked);
+        else              TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && rec_count(P9_TWEFT) == 1);
+        if (leg == UNFLUSHED) p9_mq_loopback_set_eagain_budget(&g_mq, 1);
+        if (!has) {
+            test_dying_kill(&g_dy);
+            TEST_YIELD_UNTIL(test_dying_done(&g_dy));
+        }
+        const u32 before = g_shares_n;
+        dy_hold_reader(false);
+        const int answer = p9_client_reader_pump_ready(fx_client());
+        bool killed;
+        dy_finish(&killed);
+        const int second = twice ? p9_client_reader_pump_ready(fx_client()) : 1;
+        const int flush  = leg == UNFLUSHED || leg == LIVES ? 1 : p9_client_reader_pump_ready(fx_client());
+        const u32 flushes  = rec_count(P9_TFLUSH);
+        const u64 inflight = p9_session_inflight(&fx_client()->session);
+        const u64 handed   = fx_client()->shares_handed, kept = fx_client()->shares_kept;
+        const u64 strays   = fx_client()->demux_orphan;
+        const bool dead    = fx_client()->dead;
+        dy_client_close();
+
+        const bool goes = leg == FLUSHED || leg == UNFLUSHED || leg == AGAIN;
+        TEST_ASSERT(parked && waits, "a note wakes the asker, which flushes and waits");
+        TEST_EXPECT_EQ(answer, 1, "the Rweft");
+        TEST_EXPECT_EQ(second, 1, "and the same again");
+        TEST_EXPECT_EQ(flush, 1, "the Rflush");
+        TEST_EXPECT_EQ((u64)flushes, (u64)(leg != UNFLUSHED && leg != LIVES), "a Tflush where one could leave");
+        TEST_EXPECT_EQ((u64)before, (u64)0, "nothing before the answer came");
+        TEST_EXPECT_EQ((u64)g_shares_n, (u64)goes, what[leg]);
+        TEST_EXPECT_EQ(g_share_id, goes ? 0x1122334455667788ull : 0ull, "the share it named");
+        TEST_EXPECT_EQ(handed, (u64)goes, "counted as handed on");
+        TEST_EXPECT_EQ(kept, (u64)(leg == NO_SINK), "counted as kept");
+        TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, has ? (u64)0 : (u64)(s64)-P9_E_IO, "the asker's answer");
+        TEST_EXPECT_EQ(g_dyop.geom.share_id, has ? 0x1122334455667788ull : 0ull, "and its share");
+        TEST_ASSERT(!killed, "it ended by itself");
+        TEST_EXPECT_EQ(inflight, (u64)0, "tags freed");
+        TEST_EXPECT_EQ(strays, (u64)0, "no unexplained frame");
+        TEST_ASSERT(!dead, "the session stays live");
+    }
+}
+
+// The first share that stays with its server is told on the serial line, once. If the console
+// has no room for it, the next one is the first.
+void test_9p_client_kept_share_is_told_once(void) {
+    static const u8 line[] = "9p: a late share stays with its server, id=1234605616436508552\r\n";
+    enum { NO_ROOM, TOLD, QUIET, ASKERS };
+    static u8 held[128];
+    const u32 cap = cons_test_tx_ring_capacity(), n = sizeof line - 1;
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    p9_client_set_server(fx_client(), 1);
+    u32  lines[ASKERS] = { 0 }, same = 0;
+    bool told[ASKERS] = { false }, full = false, slow = false;
+    for (int i = 0; i < ASKERS && !slow; i++) {
+        dy_hold_reader(true);
+        TEST_ASSERT(dy_start(DY_WEFT, 0, /*dying=*/false), "an asker");
+        TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && rec_count(P9_TWEFT) == (u32)i + 1u);
+        test_dying_kill(&g_dy);
+        TEST_YIELD_UNTIL(test_dying_done(&g_dy));
+        (void)cons_kernel_flush();
+        uart_test_tx_stall(true);
+        if (i == NO_ROOM) full = fill_console_ring(cap);
+        dy_hold_reader(false);
+        for (int f = 0; f < 2; f++) (void)p9_client_reader_pump_ready(fx_client());   // the Rweft, the Rflush
+        told[i]  = fx_client()->share_told;
+        lines[i] = cons_test_tx_ring_count();
+        if (i == TOLD) (void)cons_test_tx_ring_peek(held, sizeof held);
+        cons_test_tx_ring_free(cap, true);
+        uart_test_tx_stall(false);
+        dy_finish(&slow);
+    }
+    const u64 kept = fx_client()->shares_kept;
+    dy_client_close();
+    const int again = dy_client_open();          // the same storage
+    const bool told_anew = fx_client()->share_told;
+    dy_client_close();
+    while (same < n && held[same] == line[same]) same++;
+
+    TEST_ASSERT(!slow && full, "three askers ended, and the ring was full for the first");
+    TEST_EXPECT_EQ(kept, (u64)ASKERS, "each share is counted");
+    TEST_ASSERT(!told[NO_ROOM] && lines[NO_ROOM] == cap, "one that found no room is not told");
+    TEST_ASSERT(told[TOLD] && lines[TOLD] == n, "the one after it is");
+    TEST_EXPECT_EQ(same, n, "in these words");
+    TEST_ASSERT(told[QUIET] && lines[QUIET] == 0u, "and no other");
+    TEST_ASSERT(again == 0 && !told_anew, "the next client has a line of its own");
+}
 
 // The server had already answered the read, so its Rread comes before the
 // Rflush: the read returns its bytes, not EINTR, and its tag stays reserved
@@ -9260,6 +9405,48 @@ void test_9p_client_pump_ready_never_waits_inside_a_frame(void) {
                 "the op completes with the server's error");
     TEST_EXPECT_EQ((u64)kept_after, 0ULL, "nothing of the frame is left behind");
     TEST_ASSERT(!dead, "the session lives");
+}
+
+// A frame that answers nobody is told on the serial line, for four of a client. One that the
+// console had no room for is none of the four.
+void test_9p_client_frame_for_nobody_is_told_four_times(void) {
+    static const u8 line[] = "9p: ownerless frame tag=5 type=51 orphans=2\r\n";
+    static u8 held[256];
+    const u32 cap = cons_test_tx_ring_capacity(), n = sizeof line - 1;
+    const u8 frame[7] = { 7, 0, 0, 0, (u8)P9_RFSYNC, 5, 0 };
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    const u64 before = fx_client()->demux_orphan;
+    (void)cons_kernel_flush();
+    uart_test_tx_stall(true);
+    const bool full = fill_console_ring(cap);
+    dy_inject(frame, sizeof frame);
+    (void)p9_client_reader_pump_ready(fx_client());
+    const u32 told_full = fx_client()->demux_orphan_told;
+    cons_test_tx_ring_free(cap, true);
+    for (int i = 0; i < 6; i++) {
+        dy_inject(frame, sizeof frame);
+        (void)p9_client_reader_pump_ready(fx_client());
+    }
+    const u32 lines = cons_test_tx_ring_count();
+    (void)cons_test_tx_ring_peek(held, sizeof held);
+    cons_test_tx_ring_free(cap, true);
+    uart_test_tx_stall(false);
+    const u64 seen = fx_client()->demux_orphan - before;
+    const bool dead = fx_client()->dead;
+    const u32 told = fx_client()->demux_orphan_told;
+    dy_client_close();
+    const int again = dy_client_open();          // the same storage
+    const u32 told_anew = fx_client()->demux_orphan_told;
+    dy_client_close();
+    u32 same = 0;
+    while (same < n && held[same] == line[same]) same++;
+
+    TEST_ASSERT(full && !dead, "the ring was full, and the session lives");
+    TEST_EXPECT_EQ(seen, 7ULL, "each of them is counted");
+    TEST_EXPECT_EQ(told_full, 0u, "one that found no room is not told");
+    TEST_EXPECT_EQ(lines, 4u * n, "four of the six after it are");
+    TEST_EXPECT_EQ(same, n, "each a line of its own");
+    TEST_ASSERT(told == 4u && again == 0 && told_anew == 0u, "the next client has four of its own");
 }
 
 // A server that answers a request it was never sent, on the tag that a waiting

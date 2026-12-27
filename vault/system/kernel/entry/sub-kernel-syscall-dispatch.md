@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -1445,6 +1445,11 @@ EFAULT. The cursor goes by the answer, once, after the copy (`rw_file_read_at`, 
 (R2K-2), so a peer thread's lseek in between left it negative; and it asked `seekable`,
 which a terminal is (R3K-2).
 
+**The two peer queries share their gate and their way out.** `srv_conn_of_poster` resolves the connection,
+refuses the client's end and asks that the caller posted the service; `srv_peer_info_store` writes the record and
+leaves nothing of it behind a fault. `sys_srv_peer_for_proc` and `sys_srv_peer_child_for_proc` differ in whom they
+then look up.
+
 **The vector calls are one function**, `sys_vector_io`: SYS_VECTOR_IO with a direction
 and perhaps a position, and a guest's readv and writev, which differ in the most
 entries they may have (1040 and 1024). It looks the descriptor up once, before the
@@ -2173,7 +2178,8 @@ the eager record claimed and refunded iff the drop freed the pages or the
 region lives on only in another Proc (#130/#131), a whole shared-in mapping
 refunding its shared-in budget, a CODE alias anywhere refused (I-42), a CUT
 shared-in mapping refused, a middle cut refused at `PROC_VMA_MAX` -- is the
-core's ([[sub-kernel-vma]]), and the identity rule is unchanged: outside the
+core's ([[sub-kernel-vma]]). Such a map's leaves go ahead in pieces as others' do (`burrow_unmap_ahead`, since
+2026-12-27), between two looks at what is there. The identity rule is unchanged: outside the
 window only the exact geometry of a DMA / MMIO map, whole. Any length up to
 the window: `detach_in_window` bounds it by `BURROW_RESERVE_MAX`, which is the
 window since B-1a' (`_Static_assert(BURROW_RESERVE_MAX == EXEC_USER_BURROW_TOP
@@ -2205,7 +2211,9 @@ mapping in, and what it held given back after it (`burrow_unmap_ahead`,
 `burrow_map_fixed`, `burrow_gone_end`). A writable file arm that
 fails after its copy gives back the copy's footprint, pages and pagemap nodes
 (`mmap_eager_unwind`; `demand_page.eager_copy_charge_pairing` asks it of a
-run with nodes and of one without).
+run with nodes and of one without). Once it is mapped the copy has its page tables put in as well
+(2026-12-27, `burrow_fill_private`); refused those, it goes again by an unmap, which gives the footprint
+back by itself, and the window is left empty.
 
 **The other window bounds.** `sys_burrow_attach_lazy_for_proc` and
 `sys_burrow_reserve_for_proc` admit any length up to the window: a lazy
@@ -2887,9 +2895,9 @@ path and are never served by an extension; the anonymous arm drops its handle
 in the same hold on success, and a later kernel-placed reservation may extend
 the mapping like any lazy mapping in the window.
 
-`unmap_if_still_ours(p, b, va, len)` guards the five unmaps that re-take
-`as->lock` after dropping it since their own map -- the Loom ring setup's three
-failure paths and weft map's failure and CAS-loser paths. It unmaps only while
+Five unmaps re-take `as->lock` after dropping it since their own map: the Loom ring
+setup's three failure paths (`sys_loom_ring_detach`) and weft map's failure and CAS-loser
+paths (`burrow_unmap_made`, [[sub-kernel-burrow]]). Each unmaps only while
 the VMA at `va` is still the Burrow this call mapped, over exactly that range:
 the identity check the weft clunk already made (G-2 audit F1). Without it a
 sibling thread could swap its own lazy mapping in at the VA and have it

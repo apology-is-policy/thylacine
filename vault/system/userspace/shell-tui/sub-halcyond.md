@@ -242,8 +242,8 @@ there is one in two seconds while a tile waits; what may be given up, a terminal
 once, after 70 ms: "No memory for this tile's display; it returns when memory is free". The layout is read first, since
 nothing tells a tile without pixels that it was hidden.
 
-`Keep` is what the session keeps of its account's room: for its heap a byte for each pixel of the
-display, at least 2 MiB, and the pixels of the dialog that closes a tile, at the display's scale. `new_ring` gives it to each ring (`keep_free`), and so does each layout pass. The heap is
+`Keep` is what the session keeps of its account's room: for its heap what a frame takes (`fund::frame_bytes`, the
+ballast's own figure: three bytes for two pixels of the display, at least 2 MiB), and the pixels of the dialog that closes a tile, at the display's scale. `new_ring` gives it to each ring (`keep_free`), and so does each layout pass. The heap is
 charged to the same account, as it grows; what it does when that is refused is the next section. A tile and a placard leave room for
 the dialog that closes it, a dialog a quarter of the heap's part, the bars and headers nothing (`Leaves`, [[sub-libhalcyon]]). `ChromeSet::pump` only notes the size a chrome surface is offered; `reconcile` takes it
 (`Tile::take_size`), since the layout says whether the pane shows a placard or a header now, and tries one there was no memory for again each time.
@@ -303,7 +303,7 @@ probes, one of which gives michael the level imperium.
 ## A refusal the session lives through (2026-12-26, S29-518)
 
 What the session leaves itself keeps its own heap going against its own pixels, and not against what others in the account
-take. So it lays a ballast at the start (`ballast::bytes_for` the display: a byte a pixel, at least 2 MiB, S29-635; [[sub-thyla-heap]] lives on it when the kernel refuses the heap, and no surface or program of the account can have it first, S29-636; a display of another size has it laid to that)
+take. So it lays a ballast at the start (`ballast::bytes_for` the display: a byte and a half a pixel, at least 2 MiB, S29-635 and S29-643; [[sub-thyla-heap]] lives on it when the kernel refuses the heap, and no surface or program of the account can have it first, S29-636; a display of another size has it laid to that)
 and looks at it once a pass, behind `evict_if_full`, where nothing is borrowed. `halcyond::ballast::Ballast` is the
 state, without a clock or a system call of its own:
 
@@ -313,8 +313,8 @@ state, without a clock or a system call of its own:
   service answers `ENOMEM`, in the middle of one too. It is said again in
   every pass while there is no ballast, for the tiles that came meanwhile.
 - *Asked for again* in the next pass and after 10, 20, 40 ms and so on up to two seconds, or at once when the account's level
-  falls. Only with room for it twice, what is there of it included. The heap's own trims fill it too, and a whole one without
-  that room is not *back*: the histories would grow at once by what the caches gave up.
+  falls, as soon as there is room for it (S29-647). It is *back* only with room for it twice, what is there of it included. The heap's own trims fill it too, and a whole one without
+  that room is not back: the histories would grow at once by what the caches gave up.
 - *Back*: the tiles have their share of the budget again.
 - The user is told once of a shortage that comes and goes: not of a ballast that had been back for under ten seconds.
 
@@ -1200,6 +1200,8 @@ wherever it is (`LaidBlock.row`: the cursor's row drags the view by it) and whos
 are the union of a run's pieces); of a `pre`, one unit in a selection and as long as a block, the place alone.
 `Shapes` gives each item's frame and role one after the other, with the next one to look at, so no table of them is made; a table's cells are measured again where they
 are aligned. The heights of frozen blocks are a layout that keeps nothing.
+
+**What a line holds is bounded by its width (S29-643, 644, 649).** `lay_span` keeps no glyph for a sliver, a letter without a width or a blank narrower than a pixel: the glyph before it counts it (`LaidGlyph.after`), and at a run's start one empty glyph does. A line has at most one run for each `RUN_PX` pixels of the tile, and past that a span joins the last run and wears what it wears to the end of the line; on the next one it has its own look again. That is so for inline code beside plain text and for objects too (S29-652: 4,096 joiners in turn as code and as text made 4,096 runs on one row): the first run past the bound that is not the last one's object belongs to none, and the others join that, so a click there finds no neighbour's object. A run past the bound has neither pads nor a chip (S29-661: single spaces of one object in two colours had pads, never wrapped, and made 4,096 runs on a line), and a table's row that has its runs keeps nothing of a further cell. Letters are bounded with them: from the tile's edge on a space that hangs is a sliver, a table's row has no more letters than the tile has pixels (cells longer than their group lie over one another), and of marks, which have no width and show over the letter before them (`vt::is_combining`, S29-665), a line has at most one for each four pixels (`MARK_PX`, S29-671: more of them beside a line full of letters was past what `fund::frame_bytes` promises). A blank narrower than a pixel wraps like any glyph, and what has no width adds no tracking to a measured one (S29-656). Of what is right of the tile the line keeps which columns those are and where they begin (`LaidLine.cut`), so `x_of(col)`, the caret, `menu::run_rect` and the bands of a selected row answer the edge for them, and not nothing. A run's first glyph wraps like any other when the line has something before it: a raw line whose colour changed with every letter never wrapped. Menus, dialogs and the help are measured by `run_width`, which packs nothing (S29-645). `tile.rs`'s `a_view_of_narrow_letters_fits_the_ballast` measures a view of the narrowest letters against `ballast::bytes_for`, and `layout.rs`'s `a_line_has_a_bound_on_its_runs_whatever_they_are` code and objects in turn, with pads and as blanks, and `a_tables_row_has_the_same_bound` cells.
 
 **A frame full of colours is held in little (S29-629).** With a colour in each cell one frame took up to 4.1 MiB above what the session held for a terminal of 80x24, 9.0 for 160x50 and 12.8 for 240x70, and up to 6.1 MiB of it stayed. A `LaidLine` has one list of runs and
 one of glyphs, both copied out of the builder at their exact size when the line stays, so a line that does not stay costs no block; a `Seg` is 40 bytes and names its glyphs by

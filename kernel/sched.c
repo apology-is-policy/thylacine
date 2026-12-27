@@ -3215,7 +3215,8 @@ void preempt_check_irq(void) {
     // from one flag and no extra state.
     //
     // A kernel THREAD is not gated here: it carries no marker, stays
-    // preemptible, and #810 depends on that. Modelled as `Defers` in
+    // preemptible, and #810 depends on that, but for a stretch it runs as a
+    // body (sched_body_begin). Modelled as `Defers` in
     // specs/syscall_irqs.tla; `syscall_irqs_buggy_marker_ignored` is this
     // check removed, and `syscall_irqs_kthread` is the control proving the
     // machinery can still switch when the marker is absent.

@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/HALCYON.md section 13.4", "docs/HALCYON.md section 14.3", "docs/KAUA-TERM.md", "docs/UTOPIA-VISUAL.md section 1", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -317,8 +317,9 @@ than by a kernel check:
   cosmetic + session-scoped, and control bytes are rejected before a value is
   ever re-parsed.
 - **A glyph occupies exactly its columns** -- one for narrow, two for wide
-  (left marked `ATTR_WIDE`, right a pen-carrying blank), zero for combining;
-  the grid can never desync from the cursor.
+  (left marked `ATTR_WIDE`, right a pen-carrying blank), zero for combining
+  (`is_combining`, which Halcyon's layout asks too: there such a mark is laid over the
+  letter before it); the grid can never desync from the cursor.
 - **Capture-off is byte-identical to the pre-KT-1 machine** -- the property
   that lets the console renderer share the crate at zero behavioural cost.
 

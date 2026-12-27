@@ -15,6 +15,11 @@
     "pouch-hello-poll: legs=poll,select,no-fds,huge,high-fd,high-closed,many-fds,both-ways,hup-not-writable,hup-waits: exit 0"
 #define POUCH_CENSUS_THREADS \
     "pouch-hello-threads: legs=pthread,mutex,main-stack-maps-row,main-stack-8mib,deep-frame,guard-vma,held-counted,exited-freed,join-churn,mask,mask-c11,mask-queued,kill-worker,kill-usr,kill-masked,raise-masked,kill-blocked,kill-answers: exit 0"
+#define POUCH_CENSUS_SPAWN \
+    "pouch-hello-spawn: pipe+spawn+wait ok; WEXITSTATUS ok=0 fail=3; " \
+    "env block/environ/empty ok, 4 refusals; cwd 5 places, 1 search, 7 refusals; " \
+    "group new/joined/none, 4 refusals; root none/own, knows what it was sent, capabilities cut, 4 refusals; " \
+    "account own, its limit kept, 5 refusals -- ALL SPAWN TESTS PASS"
 #define POUCH_CENSUS_CANCEL \
     "pouch-hello-cancel: legs=waits,gap,late,disabled,goes-on,masked,async,child: exit 0"
 #define POUCH_CENSUS_SOCKETS \

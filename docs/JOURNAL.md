@@ -23,6 +23,97 @@ needed the operator.
 
 ---
 
+## 2026-12-27 -- main: a page's process gets the JIT by name
+
+The operator voted (238) that the browser asks for its pages: corvus gives the right to compile to one process, a child of the one that asks, by its number. Before, a process had to walk up to corvus itself, and a page's process that can name nothing cannot.
+
+- **Who may be named.** `SYS_SRV_PEER_CHILD` (147) tells a server, of its connection's other end, whether a process is its living child, and answers only a holder of `CAP_GRANT_CLEARANCE`. corvus asks it before it makes a grant out (verb 22), so nobody gets the right for a process that is not theirs.
+- **Where a grant waits.** It used to lie in one of sixteen places that every process shared, so sixteen grants that nobody took kept the seventeenth from being made. It waits in the process that it is for now, under the process table's lock, and goes with it. CORVUS-DESIGN 5.5.1 says so.
+- **posix_spawn can give a child a root of its own, or none** (Pouch 0090). The browser starts its pages with none.
+- **And an account of its own** (Pouch 0093, `posix_spawnattr_setaccount_np`): what the child uses is counted there, and a limit set on it is the child's alone. The spawn probe has a child that is refused 32 MiB made at once with `ENOMEM`, and one that writes past its limit into memory that `malloc` gave: it ends by SIGSEGV, alone. The probe first took the refused `malloc` for the witness, and the review showed that none would come: a reservation costs nothing, a page is counted when it is touched. That line would have stopped the boot.
+- **Review**: two rounds. The first read the kernel's and corvus's half and Pouch 0093: 0 P0, 0 P1, 0 P2, 6 P3. Reading the list of commits for the landing showed that Pouch 0090 had been written after it and had been read by nobody. The second round read it: 0 P0, 0 P1, 1 P2, 5 P3. All twelve are cured.
+- **What the second round found.** The dossier said that a child without a root starts with an empty environment whatever it was sent. It does not: it cannot read `/env`, but what `exec` laid on its stack stays, so it knows every variable that it was sent. The browser sends none, so no page ever knew one. The sentence is right now in the three places that had it, and the probe has a child that must know and one that must not. Six planted faults had passed every case, among them three that let a page's process keep the browser's capabilities when they are taken away in the browser's order; they are seen now, with the 55 from before.
+- **main did not build with its host checks on.** `test-9p-client-progress` cuts the client's functions out by name, and main's landing before this one had added one that it did not know (`8f7060b36`). The stand-in is here (`d095e3ff3`).
+- **A check that went red by chance.** The first landing run stopped at `loom-threads`: its planted fault `kick-no-chain` was not seen in 24 seeds, over a kernel and a test that had been green an hour before. Measured, it was seen at seed 1 to 5 with nothing beside it, at seed 8 beside five others, and beside the rest of the gate not at all. It needs an operation that is held back while the ring's thread goes to sleep on a full completion queue. The test has a ring of its own shape for that now (`67eaff7ad`): under the same load it is seen at seed 1, 2 or 3 in six of six.
+
+**What ran.** On the Mac over `57456d81d`: the host gate (47 checkers, 591 legs, 0 failed), the suite in a guest (3355 of 3355), `ls-ci`, `ls-power`, `ls-corvus-kept`, the stack gate (13120 of 16384 bytes, limit 13312). On GitHub the kernel suite with the planted faults over `4820b4d6a`, whose kernel is the same: no test red that main has green, 25 of 25 faults seen. After the merges with main (`a95da8ee1` the last): over `9040ea976` on the Mac the host gate (47 checkers, 597 legs, 0 failed), the suite in a guest (3360 of 3360, the spawn probe among what boots with it), `ls-ci`, `ls-power` and `ls-corvus-kept` (16 boots in all, the suite whole in each), and the stack gate (13120 of 16384 bytes, limit 13312). The run before that one, over `67eaff7ad`, stopped in the eighth boot of `ls-corvus-kept` at `fork_copy.notes_beside_forks`, a test that is on main: it counts forks that nobody waited for when the host takes a CPU away. corona found and proved that, and has a cure for the test, which is not in here; until it is on main the test can go red by chance. Not run: the sanitizer kernels' boots and the multi-boot gate.
+
+## 2026-12-27 -- aux: what is copied on the Mac is there at once, also after a question that was given up
+
+A guest that asks for the Mac's clipboard and takes the question back is made to wait before the next one, so that macOS does not ask the person each time. A copy on the Mac meanwhile was read up to 10 s late.
+
+**The cure and its price.** The wait looks at the clipboard's change count twenty times a second, and another count ends it. A review read what follows from that beside a program that copies all the time: a question to the person every second and a half, more than before the cure. So the look comes later each time a copy has ended a wait.
+
+**Two gaps that were there before.** A text that the app had set while the last question stood did not end the wait. And when macOS starts its pasteboard's server again, the counts begin again; only a question that stood for 2 s saw that, so a guest that gives up after one second got nothing any more.
+
+**A test that was wrong with the change.** An old test said that no process is started while nothing is known of the count. That is what the second gap needed, so the sentence went, and what it was there for stays: the question is not answered before its time.
+
+**Numbers.** 134 tests of the app's folder and clipboard part, 194 planted faults, each caught. Fifteen of them only made a test stand for good, which a run by hand sees and a machine does not name: such a test ends the run now after two minutes, with its name.
+
+**Beside it.** The test of the disks that versions leave behind was run by nobody but a release. `tools/test-kept-disk.py` makes it one of the host checkers.
+
+**Two things that no guest had shown.** `ut` keeps its own lines out of the machine's log when its terminal is gone, which a host test knew: `ut-errors` kills a terminal now and lets a script go on without it. And a program in a guest had never asked virglrenderer for the count of primitives that it keeps itself on a host of OpenGL ES: `gl-sdl-prove` does, on llvmpipe and on the Mac's GPU, and is told 1, 4 and 0 by both. That scenario has not met a helper without the cure; only the helper's own test has.
+
+**Not known.** Whether macOS asks for the change count is read out of AppKit's header, not measured.
+
+## 2026-12-27 -- aux: the kernel's own lines on the serial wire are whole
+
+A guest that was switched off said `stratumdpower: swit ching opff`, once in some 40 times. The kernel emptied the console's ring and wrote its last line past it, while init was still telling of the file server's end.
+
+**Four forms.** The line as one push into the ring was the easy part. The flush behind it took a wait that ran out for a wire that nobody reads. That is wrong for each wire of finite speed, and nothing here could show it, since QEMU's takes bytes at once: a review read it out of the code. So a test has a wire now that takes some bytes in each wait. The second form still wrote past the ring when that stayed full, and a program that writes on keeps it full: it is parked for room and takes each byte that comes free. The third kept that room for the kernel's line, and took the way past the ring away. It also gave up on a wire that stands for a moment, where the old code had waited for each byte, and the echo of a paste could take the room. The fourth gives any wire two seconds, and remembers one that nobody reads.
+
+**The banner.** `Thylacine boot OK` went the same way past the ring. The writer role keeps programs out, not an echo or a diagnostic line of another CPU. Nobody has seen it torn; who greps for it would have called a good start a bad one.
+
+**Numbers.** Five new tests, green with four CPUs, with one, and under UBSan, where the rest of the suite is as on main. 26 planted faults, each red in its own test. The old `power.c` under the new tests is red in the two that look at the switch-off. On the Mac's guests (HVF) the suite is 3354 of 3354 in seven starts, and `ls-power`, `ls-ci`, `ls-power-session` and, with the kernel without tests, `ls-people` pass; each of nine banners and each last line is whole. `ls-power-session` had been skipped on the third form, on an image whose login starts no session, and I had counted it as run. Three reviews found four, six and seven of P3, and nothing above that.
+
+**Open.** On a wire below some 41000 baud a full ring takes longer than the two seconds that a switch-off gives it.
+
+## 2026-12-27 -- aux: every version leaves a disk behind for the ones after it
+
+A person's disk stays when the system is replaced, so from the beta on a new system has to read what an old one wrote. A test that makes its disk with the build under test cannot see that go wrong. Each version now leaves a disk that its own guest has made and used, and `ls-kept-disk` starts every later build on all of them: an owner logs in, finds the session as it was left, opens the account with the phrase and reads the files.
+
+**What the review was right about.** The scenario left its disk before it had started on it, and passed in the same words with no older disk there as with twenty. Both are a green line that looked at nothing. The disk appears after the last start now, with the versions it was tried with on its page, and `release.sh` asks for that line.
+
+**Numbers.** `ls-kept-disk` passes in 62 s on an image for people, with three starts of its own disk. 18 disks that each lack one thing, or have it wrong, are each red in the check of that thing; the first run had one green, a changed file whose text the scenario never looked at. 34 faults planted in `kept-disk.sh`, its scenario and `release.sh` are each caught.
+
+**Open.** Whether programs that people built with one version's Go run on later ones: nobody has promised it, and it is the operator's to say.
+
+## 2026-12-27 -- aux: a new version of the system, and the person's disk stays theirs
+
+The system's files have a disk of their own since the last landings, so a newer Mac app can bring new ones and leave the person's disk alone. This is the part in the app. It keeps each version of the system once, makes the person's disk on their own Mac with Stratum's own `stratum-mkfs`, with a key that is drawn there, and an update is one rename of a page that names the version. Before it the disk is cloned, and until the next update the menu offers the way back (votes M148 to M150).
+
+**Three things that were wrong and looked right.**
+
+- The way back leaves two copies of one disk, and both go on writing under one key. A pool's nonce is made of where a block lies and of a count that begins again at each start. Under `aegis256` two writes with one nonce give away what the blocks have in common, to whoever can copy the folder. The review found it; the design had looked at whether each copy is whole and not at the two together. A disk keeps its cipher for good, so this had to be settled before the first one is given out: `xchacha20-siv` (vote M152).
+- A disk of 64 GB was full at some 265,000 small files, with most of its blocks free. What a pool keeps about its files has a place whose size is fixed when it is made, and `stratum-mkfs` gave every volume from 4 GiB on the same 256 MiB. Stratum gives a large volume more now, for some two million files on this one, and a mount's check of all its records had to become faster and smaller before that was safe to do.
+- Kept systems have numbers, and numbers are used again. By the number alone the app would have taken a system that somebody had made since for the old copy, and removed it. A copy has a word drawn at random now, in its own page and in the page that names it.
+
+**How it is tried.** The host tests end the app before every step of an update, of a way back, of a removal and of a first run, and have the disk refuse from every step on. 25 planted faults are each red in their own test.
+
+**Numbers.** The whole app has 334 tests that pass and three that only run where they may touch what they need. Seventeen legs drive the real app with a real guest from a bundle for people: a first start, an update and the way back, a change of systems, an app killed at work, a saved machine that goes on. One of them, the way back, was red in the last full run, and I found no earlier run of it with a guest. The fault was its own: it kills the app twice and then wants nothing left in the temporary directory, where the app leaves alone what is younger than a minute. The leg makes them old now, and so sees each next start take them away.
+
+**Open.** A file of the host owner's in front of the system's needs two rules of the kernel changed, which is the operator's to say.
+
+## 2026-12-27 -- aux: the clipboard gets processes of its own
+
+The Mac app is meant to go to strangers, and its clipboard could end it, together with the machine that was running in it. A review found the first way: two sessions that read `/mnt/mac/snarf` at the same moment. I had one thread make every call, and the second review ended that design with two trials of its own. AppKit uses the same pasteboard object on the main thread when somebody presses Copy in an alert, and a single byte of one odd kind ends any process that asks for the text. So the clipboard is used in two small processes now, and what ends one of them is an error for the guest.
+
+**What the planted faults brought.** Twice a fault turned a test red that had nothing to do with it, and both times the test was right about the code without the fault. A read just after a set could get the text from before: macOS tells the other process up to 2 ms later. My first cure for that was to ask for the change count after the set. It rested on a guess about how macOS orders the two. A control run refuted it, 116 stale reads of 20,000 with it and 59 without, and it went out again. The count is handed over now and the reader waits until it sees it. The other was a read in the middle of a copy, which found the clipboard cleared and not yet filled.
+
+**The third review** found nine small things and nothing worse. The one I had not expected: a guest that reads and takes it back in a loop had the app start 500 programs a second, since each question that was taken back ended its process. And a set that was lost was answered as one that was made. A guest does not wait for the answer to a close, so the app says it at the open now.
+
+**The fourth and the fifth** looked at the cures of the one before. A cure can bring the next small thing: a text that takes a second to come was an error at the very moment it was there, and three tests could have been red on a slow Mac without a fault. Beside the last one I read the loop myself and found that the two seconds for `a text is being set just now` ran from the question, so they were over when a person had been asked first.
+
+Three faults of the first full run stayed green, and each was a test that did not look: at who holds a lock while an answer is handed over, at a change that had not happened, and at a program that has moved. For it one test is stricter, one is new, and the last is asked from outside by a script that plays QEMU to the real program. A fourth showed a check that did nothing, which is gone.
+
+**Numbers.** The clipboard part has 126 tests, and GitHub's Macs ran the whole app's 303 on macOS 15 and on 26, the clipboard's 40 times over, and the script against the real program ten times, half of them from a small app bundle: none red. 170 faults planted in the part and 8 in the whole app were each caught, fifteen of them by a test that never ended. One of each was not at first. The script had not tried a helper that is dead when a guest opens the file for writing. And a test that shortens both time limits of a helper did not look whether they were there, so it could not miss one.
+
+**Not seen.** macOS's own question, whether the app may read the clipboard: it needs a person at the window.
+
+**What the guests showed on the way.** An image for people did not start on main at all. joey ran a test program at each start that such an image does not have, since one leg of `capacity-probe` stood outside the guard of the others. An image for developers has the program, so no gate could see it. Each build looks for such a program now.
+
+A small thing beside it: the app's version stands in two files, and nothing made them agree. `bundle.sh` refuses two that differ.
+
 ## 2026-12-26 -- aux: what a passing test leaves behind
 
 The probe that makes every kernel test fail was run again over the new main, to close the runner's old entry. Nothing that a failure left spoiled a later test any more, two known tests excepted. Its control, which breaks nothing and only runs the suite twice in one boot, had seventeen red tests in the second run, thirteen of them the console's.

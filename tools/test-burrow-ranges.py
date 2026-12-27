@@ -14,7 +14,7 @@ STEPS='a fork of [0-9]+ steps paused'
 # (name, file, old, new, how it is run, what must stop it)
 MUTANTS=[
  ('leaves-in-one-hold','burrow','        if (upto >= end) return false;\n','        if (upto >= end || at != end) return false;\n','alone',LEAVES),
- ('block-counts-for-one','burrow','    case BURROW_TYPE_ANON:\n    case BURROW_TYPE_ANON_LAZY:\n    case BURROW_TYPE_ANON_SHARED:\n    case BURROW_TYPE_FILE:\n    case BURROW_TYPE_WATERHOLE:\n        return true;\n','    case BURROW_TYPE_ANON_LAZY:\n    case BURROW_TYPE_ANON_SHARED:\n    case BURROW_TYPE_FILE:\n    case BURROW_TYPE_WATERHOLE:\n        return true;\n','alone',LEAVES),
+ ('block-counts-for-one','burrow','v->burrow->magic == VMO_MAGIC && v->burrow->type != BURROW_TYPE_CODE;\n','v->burrow->magic == VMO_MAGIC && v->burrow->type != BURROW_TYPE_CODE && v->burrow->type != BURROW_TYPE_ANON;\n','alone',LEAVES),
  ('release-in-one-hold','burrow','        const u64 upto = piece_end_in(as, at, end, leaves_return, &first);\n','        (void)piece_end_in(as, at, end, leaves_return, &first);\n        const u64 upto = end;\n','alone',LEAVES),
  ('fork-in-one-hold','addrspace','static void copy_took(struct copy *c, u32 n) { c->left -= n < c->left ? n : c->left; }','static void copy_took(struct copy *c, u32 n) { (void)c; (void)n; }','alone',LEAVES+'|'+STEPS),
  ('mapping-copied-for-nothing','addrspace','clone_one_vma(&c, v);\n        copy_took(&c, 1);\n','clone_one_vma(&c, v);\n','alone',STEPS),
@@ -30,7 +30,7 @@ MUTANTS=[
  ('pages-before-counted-leaves','vma','        (void)vma_clear_one_in(as, v, vaddr, end, &clear);\n','        ;\n','siblings','leaves name it|has no mapping|names another page|pays for'),
  ('counted-leaves-in-one-walk','vma','        if (leaves_cost(v)) plan->counted = true;\n','','siblings','pays for|nobody was charged'),
  ('run-counts-for-one','vma','    addrspace_uncharge_vmas(as, n);\n','    addrspace_uncharge_vmas(as, 1);\n','siblings','vma_count is'),
- ('run-past-its-last','vma','            nx = plan.last_whole->next;\n','            nx = plan.last_whole->next ? plan.last_whole->next->next : NULL;\n','siblings','is of kind|has no mapping|vma_count is'),
+ ('run-past-its-last','vma','            nx = plan.last_whole->next;\n','            nx = plan.last_whole->next ? plan.last_whole->next->next : NULL;\n','siblings','is of kind|has no mapping|vma_count is|insert refused into the range'),
  ('run-with-a-window','vma','            if (!may_leave(v) || !vma_in_list_alone(v)) plan->alike = false;\n','            if (!vma_in_list_alone(v)) plan->alike = false;\n','siblings','a device window leaves'),
  ('run-with-shared-memory','vma','            if (!may_leave(v) || !vma_in_list_alone(v)) plan->alike = false;\n','            if (!may_leave(v)) plan->alike = false;\n','siblings','shared_maps is'),
  ('charge-back-twice','vma','    if (paid) addrspace_uncharge_pages(as, paid);\n','    if (paid) { addrspace_uncharge_pages(as, paid); addrspace_uncharge_pages(as, paid); }\n','siblings','pays for|given back twice'),
@@ -47,7 +47,7 @@ MUTANTS=[
  ('copy-shuts-for-good','addrspace','    as->copying = NULL;\n    turn_leave(as, me);\n','    turn_leave(as, me);\n','siblings','a copy has no end'),
  ('turn-never-ends','addrspace','    as->copying = NULL;\n    turn_leave(as, me);\n','    as->copying = NULL;\n','siblings','a turn outlived its fork'),
  ('failed-fork-flags','addrspace','            if (ok) v->flags |= VMA_FLAG_COW;\n','            v->flags |= VMA_FLAG_COW;\n','siblings','a failed fork flagged'),
- ('fork-flags-nothing','addrspace','            if (ok) v->flags |= VMA_FLAG_COW;\n','','siblings','writes into a page that a fork shares'),
+ ('fork-flags-nothing','addrspace','            if (ok) v->flags |= VMA_FLAG_COW;\n','','siblings','writes into a page that a fork shares|has run out of copies'),
  ('cursor-stays','addrspace','            v->burrow->clone_cursor = NULL;\n','','siblings','a cursor outlived'),
  ('merge-over-what-leaves','burrow','    if (maps != maps_here)                       return -1;\n','    (void)maps; (void)maps_here;\n','siblings','NoOrphan broken|is freed|holds'),
  ('adoption-takes-the-leaves','vma','    vma_leaves_refund_in(as, v, s->leaves);\n','    (void)vma_uninstall_range_in(as, 0, USER_VA_TOP);\n','siblings','a hand-over took leaves out'),
@@ -87,10 +87,24 @@ MUTANTS=[
  ('what-was-not-fetched-stays-paid-for','burrow','            user_pages_unpay(payer, pages - got);\n','','alone','has paid for'),
  ('copy-pauses-before-the-wait','addrspace','    if (c->left) return true;\n    mmu_clear_end(&c->clear);\n','    if (c->left) return true;\n','siblings','a hold ends before the wait'),
  ('copy-ends-before-the-wait','addrspace','    mmu_clear_end(&c.clear);\n','','siblings','a hold ends before the wait'),
- ('leaves-ahead-without-the-wait','burrow','        mmu_clear_end(&clear);\n','','siblings','a hold ends before the wait'),
+ ('leaves-ahead-without-the-wait','burrow','            if (leaves_return(v)) leaves_go_in(as, v, at, upto, &clear);\n        mmu_clear_end(&clear);\n','            if (leaves_return(v)) leaves_go_in(as, v, at, upto, &clear);\n','siblings','a hold ends before the wait'),
+ ('last-handle-settles-nothing','burrow','should_free || (v->handle_count == 0 && v->payer_unmapped)','should_free','siblings','pays for'),
+ ('taken-back-without-the-wait','burrow','        leaves_go_in(as, m, at, upto, &clear);\n        mmu_clear_end(&clear);\n','        leaves_go_in(as, m, at, upto, &clear);\n','siblings','a hold ends before the wait'),
+ ('taken-back-in-one-hold','burrow','        if (upto >= end) break;\n        struct user_clear clear','        break;\n        struct user_clear clear','alone',LEAVES),
+ ('taken-back-whoever-s-it-is','burrow','    if (made_at_in(p->as, v, vaddr, length)) range_goes(p, v, vaddr, length);\n','    if (vma_lookup_in(p->as, vaddr)) range_goes(p, v, vaddr, length);\n','siblings','is gone|would not go'),
+ ('fill-passes-a-cut-piece','burrow','            if (m->burrow == v && m->prot)\n','            if (m->burrow == v && m->prot && m->vaddr_start <= at && m->vaddr_end >= upto)\n','siblings','was made without its leaf'),
+ ('refused-fill-leaves-its-pieces','burrow','            return made_rest_goes(p, v, vaddr, length);\n','            spin_lock(&as->lock);\n            made_goes(p, v, vaddr, length);\n            return -(int)T_E_NOMEM;\n','siblings','a piece of what it made is left'),
+ ('refused-copy-leaves-its-pieces','burrow','    return rc == -(int)T_E_NOMEM ? made_rest_goes(p, v, vaddr, length) : rc;\n','    if (rc == -(int)T_E_NOMEM) (void)burrow_unmap_made(p, v, vaddr, length);\n    return rc;\n','siblings','a piece of what it made is left'),
+ ('refused-copy-waits-for-nobody','burrow','            if (burrow_leaving_finish(as)) {     // the lock','            if (false) {     // the lock','siblings','long unmaps give back at once|something leaves while'),
+ ('refused-fill-answers-0','burrow','            return made_rest_goes(p, v, vaddr, length);\n','            (void)made_rest_goes(p, v, vaddr, length);\n            return 0;\n','siblings','answers that it is there'),
+ ('refused-copy-answers-0','burrow','    return rc == -(int)T_E_NOMEM ? made_rest_goes(p, v, vaddr, length) : rc;\n','    return rc == -(int)T_E_NOMEM ? made_rest_goes(p, v, vaddr, length), 0 : rc;\n','siblings','answers that it is there'),
+ ('refused-and-waits-for-nothing','burrow','    while (at < end) {\n        spin_lock(&as->lock);\n','    for (;;) {\n        spin_lock(&as->lock);\n        if (burrow_leaving_finish(as)) {\n            rc = -(int)T_E_IO;\n            break;\n        }\n','siblings','answers that some stands'),
+ ('refused-and-does-not-look-again','burrow','                dying = true;\n                continue;\n','                rc = -(int)T_E_IO;\n                break;\n','siblings','answers that some stands'),
+ ('rest-in-one-hold','burrow','            if (upto < hi) {\n','            if (false) {\n','alone',LEAVES),
+ ('rest-takes-what-lies-between','burrow','made_piece(m, v, vaddr, end) != ours) break;\n','false) break;\n','siblings','is gone|would not go|a piece of what it made is left'),
  ('fork-keeps-a-leaf','burrow','    (void)mmu_clear_user_range(as, at + (u64)(from - slot) * PAGE_SIZE, *stop, c);\n','','siblings','outlived the fork|writes into a page that a fork shares'),
 ]
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')
     p.add_argument('--only',default='',help='of the faults, those whose name matches');p.add_argument('--seeds',type=int,help='this many random runs of each kind, for a longer look')
-    burrow_host.main(p.parse_args(),'burrow-ranges',['burrow','vma','pagemap','addrspace','retain'],{'alone':(['40','alone'],15),'siblings':(['40'],20)},MUTANTS)
+    burrow_host.main(p.parse_args(),'burrow-ranges',['burrow','vma','pagemap','addrspace','retain'],{'alone':(['40','alone'],18),'siblings':(['40'],23)},MUTANTS)

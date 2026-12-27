@@ -84,13 +84,25 @@ static long hangup(const struct Proc *p, enum sessions_end end, long n) {
     return n;
 }
 
-// What the driver has said last is on the wire before the power goes.
+// A line behind all that programs have written so far, in one push: the ring drains while
+// uart_puts is at its bytes, and another CPU's line got in between them.
+static void tell(const char *s) {
+    u8 bytes[48];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, s);
+    cons_diag_line_say(&l);
+}
+
+// What the driver has said last is on the wire before the power goes, and this line behind it.
+// The wait for the line's room and the one for the wire take two seconds each at most: a wire
+// that needs more loses the rest, this line first.
 static long finish(bool reboot) {
-    cons_kernel_flush();
-    uart_puts(reboot ? "power: restarting\n" : "power: switching off\n");
+    tell(reboot ? "power: restarting\n" : "power: switching off\n");
+    (void)cons_kernel_flush();
     uart_tx_drain_sync();
     (void)g_firmware(reboot);
-    uart_puts("power: the firmware refused\n");
+    tell("power: the firmware refused\n");
     return -(long)T_E_OPNOTSUPP;
 }
 

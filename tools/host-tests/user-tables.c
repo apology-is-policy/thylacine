@@ -498,7 +498,7 @@ static void holds(u32 gibs, int kind, bool between_them, bool fork) {
         if (kind == RING && burrow_share_into(g_p, server, last, VMA_PROT_RW) != 0) FAIL("the fixture's lent page");
         if (kind != HOLE) spin_unlock(&g_as->lock);
         else if (burrow_map_waterhole(g_p, server, last, PAGE_SIZE, VMA_PROT_READ, 0) != 0 ||
-                 burrow_fill_waterhole(g_p, server, last, PAGE_SIZE) != 0) FAIL("the fixture's waterhole");
+                 burrow_fill(g_p, server, last, PAGE_SIZE) != 0) FAIL("the fixture's waterhole");
         if (kind == OWN) map(burrow_create_anon_shared(PAGE_SIZE, g_as, true), last, PAGE_SIZE);
         if (kind != HOLE && mmu_install_user_pte(g_as, true, last, page_to_pa(page), VMA_PROT_READ, false) != 0) FAIL("the fixture's leaf");
         if (between_them && fork) map_between(at);

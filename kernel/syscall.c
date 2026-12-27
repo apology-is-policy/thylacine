@@ -478,6 +478,14 @@ static s64 sys_irq_wait_handler(u64 hraw, u64 timeout_ns) {
     return (s64)count;
 }
 
+// Maps the whole of `b` at `va` with every leaf in (burrow_fill), or not at all. Called with
+// p->as->lock held and with the caller's own reference to `b`; the lock is free after.
+static int map_and_fill(struct Proc *p, struct Burrow *b, u64 va, size_t length, u32 prot) {
+    if (burrow_map(p, b, va, length, prot) == 0) return burrow_fill(p, b, va, length);
+    spin_unlock(&p->as->lock);
+    return -1;
+}
+
 // =============================================================================
 // SYS_MMIO_MAP — install a user-VA mapping for a KObj_MMIO handle (P4-Ic2).
 // =============================================================================
@@ -487,11 +495,10 @@ static s64 sys_irq_wait_handler(u64 hraw, u64 timeout_ns) {
 // Validates the handle (KOBJ_MMIO + RIGHT_MAP), bounds the requested
 // prot by the handle's rights (a holder without RIGHT_WRITE can't map
 // RW), creates a BURROW_TYPE_MMIO Burrow wrapping the KObj_MMIO,
-// installs a VMA via burrow_map, and drops the construction reference
-// (transferring ownership to the VMA's mapping ref). The actual PTE
-// installation happens lazily via userland_demand_page on first access.
+// installs a VMA via burrow_map with its leaves in, and drops the construction
+// reference (transferring ownership to the VMA's mapping ref).
 //
-// Returns 0 on success, -1 on:
+// Returns 0 on success, -T_E_NOMEM when a page table is refused, -1 on:
 //   - NULL Proc / corrupted Proc (handler entry guard)
 //   - cap-missing CAP_HW_CREATE (defense-in-depth — spec invariant
 //     HwHandleImpliesCap already requires the cap to hold the handle)
@@ -502,7 +509,8 @@ static s64 sys_irq_wait_handler(u64 hraw, u64 timeout_ns) {
 //   - burrow_create_mmio OOM
 //   - burrow_map failure (overlap with existing VMA, vaddr misalign,
 //     overflow, SLUB OOM for the Vma struct)
-static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
     struct Proc *p = t->proc;
@@ -560,25 +568,17 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     // P6 #713 vma_lock audit F1: burrow_map walks + splices p->as->vmas
     // (vma_insert), so it MUST hold p->as->lock -- same discipline as
     // SYS_BURROW_ATTACH. Without it a sibling thread's fault-path
-    // vma_lookup (or another mapper) races this vma_insert. Lock order
-    // as->lock -> buddy zone->lock holds (burrow_unref-on-failure ->
-    // free_pages). burrow_create_mmio stays outside (no VMA touch).
+    // vma_lookup (or another mapper) races this vma_insert. burrow_create_mmio
+    // stays outside (no VMA touch).
     if (!addrspace_lock_change(p->as)) {
         burrow_unref(b);
         handle_put(&hh);
         return -1;
     }
-    int rc = burrow_map(p, b, vaddr, km->size, prot);
-    if (rc < 0) {
-        burrow_unref(b);
-        spin_unlock(&p->as->lock);
-        handle_put(&hh);
-        return -1;
-    }
+    int rc = map_and_fill(p, b, vaddr, km->size, prot);
     burrow_unref(b);
-    spin_unlock(&p->as->lock);
     handle_put(&hh);
-    return 0;
+    return rc;
 }
 
 // =============================================================================
@@ -768,8 +768,9 @@ int hostmem_resolve_subrange(const struct KObj_PCI *k, u64 shmid, u64 offset,
 // cacheable/NC attribute conveying zero hardware authority. I-32: the caller's
 // page-budget is NOT charged (BAR pages, not RAM); a CLIENT that later maps this
 // via burrow_share_into is charged its own shared_map_pages.
-static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
-                                           u64 length, u64 cache_policy) {
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
+                                    u64 length, u64 cache_policy) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
     struct Proc *p = t->proc;
@@ -827,16 +828,10 @@ static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
         handle_put(&hh);
         return -1;
     }
-    if (burrow_map(p, b, va, (size_t)length, VMA_PROT_RW) != 0) {
-        spin_unlock(&p->as->lock);
-        burrow_unref(b);
-        handle_put(&hh);
-        return -1;
-    }
+    int rc = map_and_fill(p, b, va, (size_t)length, VMA_PROT_RW);
     burrow_unref(b);                    // drop construction ref; VMA owns it
-    spin_unlock(&p->as->lock);
     handle_put(&hh);
-    return (s64)va;
+    return rc == 0 ? (s64)va : rc;
 }
 
 // =============================================================================
@@ -951,6 +946,7 @@ static s64 sys_hostmem_refcount_handler(u64 va, u64 len) {
 //   - burrow_create_dma OOM.
 //   - burrow_map failure (overlap with existing VMA, vaddr misalign,
 //     overflow, SLUB OOM for the Vma struct).
+//   - no memory for the claim or for a page table: -T_E_NOMEM.
 //
 // NOT a failure case, listed here because it is the one non-obvious return:
 //   - the object is a skein (nblk > 1) -> SYS_DMA_MAP_PA_SCATTERED. The map
@@ -1032,8 +1028,12 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
         return -1;
     }
     vma_retain_in(p->as, vaddr, b, hold);
+    rc = burrow_fill(p, b, vaddr, kd->size);
     burrow_unref(b);
-    spin_unlock(&p->as->lock);
+    if (rc != 0) {
+        handle_put(&hh);                // the claim went with the mapping
+        return rc;
+    }
 
     // WEAVE-SKEIN: FAIL CLOSED on a scattered object rather than approximate.
     // The mapping SUCCEEDED and is live at `vaddr` (it is the point of the
@@ -1257,7 +1257,8 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
 // prot by the handle rights (R+W needs RIGHT_WRITE; EXEC rejected; W-without-R
 // rejected -- AArch64 has no W-only AP), resolves bar_index -> the BAR's
 // KObj_MMIO, wraps it in a BURROW_TYPE_MMIO Burrow, installs the VMA under
-// p->as->lock, and drops the construction ref. Returns 0 / -1.
+// p->as->lock with every leaf in, and drops the construction ref. Returns 0,
+// -T_E_NOMEM for a page table that is refused, or -1.
 static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
                          u64 offset, u64 length, bool whole_bar) {
     if (hraw >= HANDLE_NUMBER_MAX) return -1;
@@ -1318,17 +1319,10 @@ static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
         handle_put(&hh);
         return -1;
     }
-    int rc = burrow_map(p, b, vaddr, length, prot);
-    if (rc < 0) {
-        burrow_unref(b);
-        spin_unlock(&p->as->lock);
-        handle_put(&hh);
-        return -1;
-    }
+    int rc = map_and_fill(p, b, vaddr, length, prot);
     burrow_unref(b);
-    spin_unlock(&p->as->lock);
     handle_put(&hh);
-    return 0;
+    return rc;
 }
 
 // The original four-argument syscall retains its ABI; a protected BAR now
@@ -7677,8 +7671,8 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     }
 
     // burrow_map installs the VMA (vma_alloc → burrow_acquire_mapping,
-    // mapping_count → 1). Then drop the construction handle: handle_count
-    // → 0, mapping_count = 1 keeps the Burrow alive — the exec.c
+    // mapping_count → 1). The construction handle is dropped once the leaves
+    // are in: mapping_count = 1 keeps the Burrow alive — the exec.c
     // discipline (Tier 1: no handle, the VMA owns the Burrow). On
     // burrow_map failure the construction handle is the only reference;
     // burrow_unref frees the Burrow (mapping_count still 0).
@@ -7692,13 +7686,15 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // the record exists for every path that can later settle this region --
     // including one in another Proc, after this one has walked away. Recorded
     // only on success: the failure paths above uncharge directly and free the
-    // Burrow, so there is nothing left to attribute. The handle goes under this
-    // hold: after it a sibling's detach could drop the mapping first, and this
-    // drop, which settles nothing, would be the last.
+    // Burrow, so there is nothing left to attribute. The handle's drop settles
+    // too: it is the last one when a page table was refused, or when a sibling's
+    // detach dropped the mapping first.
     burrow_charge_record(b, p, npages);
-    burrow_unref(b);
-
-    spin_unlock(&p->as->lock);
+    const int rc = burrow_fill(p, b, vaddr, length);
+    u32 refund = 0;
+    (void)burrow_unref_settled(b, p, &refund);
+    if (refund) proc_page_uncharge(p, refund);
+    if (rc != 0)                                     return rc;
 
     // vaddr is in [EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP) — far
     // below the s64 sign bit, so a valid base is never mistaken for -1.
@@ -7798,6 +7794,10 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     struct vma_dead gone = { 0 };
     int rc = -1;
     if (!addrspace_lock_change(p->as)) return -1;
+    const bool hw = detach_is_hw_map_locked(p, vaddr_raw, length);
+    spin_unlock(&p->as->lock);
+    // Its leaves go ahead, in pieces. What is there is asked again in the hold that takes it.
+    if (!hw || burrow_unmap_ahead(p, vaddr_raw, length) != 0) return -1;
     if (detach_is_hw_map_locked(p, vaddr_raw, length))
         rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
                                  vaddr_raw, length, 0, &gone);
@@ -8438,6 +8438,8 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
         mmap_eager_unwind(p->as, b);
         return (s64)rc;                              // the surgery's -T_E_* (B-1a')
     }
+    // The copy is there and paid for, so its page tables come with it (ARCH 6.5).
+    if (writable) rc = burrow_fill_private(p, b, addr, (size_t)length);
     burrow_unref(b);
     if (rc != 0)                                     return (s64)rc;
     return (s64)addr;
@@ -8715,7 +8717,7 @@ static s64 map_shared_for_proc(struct Proc *p, u64 fd_raw, u64 offset, u64 lengt
         if (rc == 0) {
             vma_retain_in(p->as, vaddr, v, hold);
             hold = NULL;
-            rc = burrow_fill_waterhole(p, v, vaddr, (size_t)length);
+            rc = burrow_fill(p, v, vaddr, (size_t)length);
         } else {
             spin_unlock(&p->as->lock);
         }
@@ -9036,8 +9038,7 @@ static s64 sys_jit_create_handler(u64 length_raw, u64 out_va) {
 // CAS-safe without the lock (proc_page_charge). Only then is the one alias
 // mapped, execute-only, under as->lock -- so no state of the region ever has
 // a writer, or a readable view of its bytes in EL0. Its pages are already
-// resident, so the first fetch maps a leaf and needs no sync (the CODE fault
-// arm's resident hit).
+// resident and synced, so its leaves go in with it.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_jit_create_sealed_region(struct Proc *p, const u8 *ksrc, u64 usrc,
                                  u64 length_raw, u64 *out_exec) {
@@ -9102,9 +9103,14 @@ s64 sys_jit_create_sealed_region(struct Proc *p, const u8 *ksrc, u64 usrc,
         spin_unlock(&p->as->lock);
         goto fail;
     }
+    // All of it in this hold, or, refused, none: what this space paid is still its own to
+    // give back, which a sibling's SYS_JIT_DESTROY could have done otherwise.
+    _Static_assert(JIT_SEALED_MAX <= (u64)SCHED_LOOP_STRIDE * PAGE_SIZE, "a sealed region is one piece");
+    rc = burrow_fill(p, b, xva, length);
+    if (rc == -T_E_NOMEM) goto fail;
     // The mapping owns the Burrow now (handle_count 0, mapping_count 1).
     burrow_unref(b);
-    spin_unlock(&p->as->lock);
+    if (rc != 0) return rc;
 
     *out_exec = xva;
     return 0;
@@ -9441,25 +9447,12 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     spin_unlock(&p->as->lock);
 
     u64 share_id = weft_share_register(p, v);   // takes its OWN registration pin
-    burrow_unref(v);                            // drop the temp ref
+    weft_pin_drop(v);                           // the last, if a sibling unmapped the ring meanwhile
     if (share_id == 0) return -1;               // full registry -> the flow stays byte-copy
 
     // share_id is a u64 monotonic from 1; it stays well below the s64 sign bit
     // (a positive return) until 2^63 zero-copy flows -- unreachable. Cast.
     return (s64)share_id;
-}
-
-// Undo a mapping of `b` this call made at [va, va + len), only while that is
-// still exactly what sits there. The caller dropped as->lock since the map,
-// and a sibling thread may have detached it and placed its own mapping at
-// the same VA: the weft clunk's identity guard (G-2 audit F1). Caller holds
-// as->lock, and finishes `gone` after it. No fork's copy runs if it is still there: a space
-// that maps lent memory is not copied.
-static void unmap_if_still_ours(struct Proc *p, struct Burrow *b, u64 va, size_t len,
-                                struct vma_dead *gone) {
-    struct Vma *v = vma_lookup(p, va);
-    if (v && v->burrow == b && v->vaddr_start == va && v->vaddr_end - va == len)
-        (void)burrow_unmap_dead_in(p->as, va, len, gone);
 }
 
 // The claim-and-map half of SYS_WEFT_MAP (after Tweft returned a share_id).
@@ -9497,7 +9490,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     bool paid = kind >= 0 && retain_hold_new(burrow_retainee(v), p->account, &mapped) &&
                 retain_hold_new(burrow_retainee(v), p->account, &pinned);
     if (!paid) {
-        burrow_unref(v);                 // the sharer's pin, and only then its claim
+        weft_pin_drop(v);                // the sharer's pin, and only then its claim
         retain_settle(&sharer);
         retain_hold_put(mapped);
         return kind < 0 ? -1 : -T_E_NOMEM;
@@ -9513,7 +9506,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // fifth axis -- R2-F3): the pages are the SHARER's commit, so page_count is
     // untouched, but the cross-Proc pin is bounded + accounted.
     if (!addrspace_lock_change(p->as)) {
-        burrow_unref(v);                 // drop the claimed registration pin
+        weft_pin_drop(v);                // the claimed registration pin
         retain_hold_put(mapped);
         retain_hold_put(pinned);
         return -1;
@@ -9521,20 +9514,21 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     u64 va;
     if (vma_find_gap(p, bsize, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &va) != 0) {
         spin_unlock(&p->as->lock);
-        burrow_unref(v);                 // drop the claimed registration pin
+        weft_pin_drop(v);                // the claimed registration pin
         retain_hold_put(mapped);
         retain_hold_put(pinned);
         return -1;
     }
     if (burrow_share_into(p, v, va, VMA_PROT_RW) != 0) {
         spin_unlock(&p->as->lock);
-        burrow_unref(v);
+        weft_pin_drop(v);
         retain_hold_put(mapped);
         retain_hold_put(pinned);
         return -1;
     }
     vma_retain_in(p->as, va, v, mapped);
-    spin_unlock(&p->as->lock);
+    const int filled = burrow_fill(p, v, va, bsize);    // lets the lock go
+    weft_sharer_settle(v);               // the pin holds it, whatever became of the mapping
 
     // Build the binding -- it will OWN the registration pin (transferred from
     // the claim). RING: compute the kernel-private ring view (geometry) from
@@ -9542,19 +9536,19 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // §18.11 F10 framebuffer branch -- the map IS the deliverable; the kind
     // gate keeps every Tweftio consumer off it); record the mapping pid for
     // the clunk-unmap. On OOM / invalid geometry / a non-weave Burrow, drop
-    // BOTH the guest mapping AND the pin.
-    struct weft_binding *b = weft_kind_maponly(kind)
+    // BOTH the guest mapping AND the pin. For a thread that is to die too: the
+    // space may live on, and no close would end a mapping that has no binding.
+    // A refused page table has taken the mapping out already, and its claim.
+    struct weft_binding *b = filled != 0 ? NULL : weft_kind_maponly(kind)
         ? weft_binding_alloc_maponly(v, va, (u32)bsize, p->pid)
         : weft_binding_alloc(v, va, (u32)bsize, ring_entries);
-    struct vma_dead gone = { 0 };
     if (!b) {
-        spin_lock(&p->as->lock);
-        unmap_if_still_ours(p, v, va, bsize, &gone);
-        spin_unlock(&p->as->lock);
-        vma_dead_finish(&gone);
+        // The lock was free since the map: only if a sibling has not put its own there. After a
+        // refused page table there is nothing of ours, and the same buffer there is a sibling's.
+        if (filled != -(int)T_E_NOMEM) (void)burrow_unmap_made(p, v, va, bsize);
         burrow_unref(v);
         retain_hold_put(pinned);
-        return -1;
+        return filled != 0 ? filled : -1;
     }
     b->hold = pinned;
 
@@ -9566,10 +9560,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     struct weft_binding *expected = NULL;
     if (!__atomic_compare_exchange_n(&priv->weft, &expected, b, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        spin_lock(&p->as->lock);
-        unmap_if_still_ours(p, v, va, bsize, &gone);
-        spin_unlock(&p->as->lock);
-        vma_dead_finish(&gone);
+        (void)burrow_unmap_made(p, v, va, bsize);
         weft_binding_release(b);         // unrefs b->burrow (the pin) + frees b
         return (s64)expected->guest_va;  // expected == the winner's live binding
     }
@@ -9752,7 +9743,11 @@ int sys_loom_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
     l->owner_pid  = p->pid;
     l->ring_pages = ring_pages;
     burrow_charge_record(l->ring, p, ring_pages);
-    spin_unlock(&p->as->lock);
+    const int filled = burrow_fill(p, l->ring, vaddr, (size_t)l->ring_size);
+    if (filled != 0) {
+        loom_unref(l);
+        return filled;
+    }
 #ifdef KERNEL_TESTS
     loom_setup_mapped_for_test(p, vaddr);
 #endif
@@ -13302,12 +13297,10 @@ static s64 sys_srv_accept_handler(u64 service_h_raw) {
 // SrvPeerOp resolves the peer FRESH every op; ConnOpPeerWasLive — a dead
 // peer fail-closes.
 //
-// Returns 0 on success (*out filled), -1 on failure.
-VISIBLE_IF_KERNEL_TESTS
-int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
-                          struct srv_peer_info *out) {
-    if (!p || !out) return -1;
-
+// The connection such a query is about, for its service's poster: the peer's
+// stripes and console mark as they were captured at the mint. 0, or -1.
+static int srv_conn_of_poster(struct Proc *p, hidx_t conn_h,
+                              u64 *peer_stripes_out, bool *peer_console_out) {
     // Resolve the connection handle: a KObj_Spoor endpoint the caller
     // holds (SYS_SRV_ACCEPT minted it). RIGHT_READ is defense-in-depth —
     // the accept installs READ|WRITE on the endpoint.
@@ -13348,6 +13341,20 @@ int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
     u64 caller = proc_stripes(p);
     if (caller == 0)                            return -1;
     if (server_stripes != caller)               return -1;
+    *peer_stripes_out = peer_stripes;
+    *peer_console_out = peer_console;
+    return 0;
+}
+
+// Returns 0 on success (*out filled), -1 on failure.
+VISIBLE_IF_KERNEL_TESTS
+int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
+                          struct srv_peer_info *out) {
+    if (!p || !out) return -1;
+
+    u64  peer_stripes = 0;
+    bool peer_console = false;
+    if (srv_conn_of_poster(p, conn_h, &peer_stripes, &peer_console) != 0) return -1;
 
     // Live caps + identity + the dead-Proc guard: re-find the peer by
     // stripes under the process-table lock. A peer that exited / is a
@@ -13384,6 +13391,38 @@ int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
     // V-4a-0b: the peer's pid, same alive gate as caps/identity -- a dead peer
     // reports 0, never a pid a REUSED table entry now owns.
     out->pid          = peer_alive ? (u32)peer_pid : 0u;
+    return 0;
+}
+
+// SYS_SRV_PEER_CHILD: the contract stands at the number. A child that is not
+// there and one that is not the peer's are one answer, so a peer learns nothing
+// about processes that are none of its own.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_srv_peer_child_for_proc(struct Proc *p, hidx_t conn_h, u64 child_pid,
+                                struct srv_peer_info *out) {
+    if (!p || !out)                                return -T_E_INVAL;
+    if (!(__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & (caps_t)CAP_GRANT_CLEARANCE))
+        return -T_E_ACCES;
+    if (child_pid == 0 || child_pid > 0x7FFFFFFFu) return -T_E_INVAL;
+
+    u64  peer_stripes = 0;
+    bool peer_console = false;
+    if (srv_conn_of_poster(p, conn_h, &peer_stripes, &peer_console) != 0)
+        return -T_E_BADF;
+
+    struct proc_child_facts c;
+    if (!proc_child_snapshot_by_stripes(peer_stripes, (int)child_pid, &c))
+        return -T_E_SRCH;
+
+    out->stripes      = c.stripes;
+    out->caps         = (u64)c.caps;
+    out->console      = c.console_attached ? 1u : 0u;
+    out->alive        = 1u;
+    out->principal_id = c.principal_id;
+    out->primary_gid  = c.primary_gid;
+    out->flags        = (c.renderer ? SRV_PEER_FLAG_CONSOLE_RENDERER : 0u)
+                      | (c.console_owner ? SRV_PEER_FLAG_CONSOLE_OWNER : 0u);
+    out->pid          = (u32)child_pid;
     return 0;
 }
 
@@ -13432,7 +13471,7 @@ s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id) {
     }
     // The handle has its claim, or there is none: either way the sharer's ends here, after
     // the reference that it stood for.
-    burrow_unref(v);
+    weft_pin_drop(v);
     retain_settle(&sharer);
     return fd;
 }
@@ -13441,6 +13480,23 @@ static s64 sys_seat_import_handler(u64 conn, u64 share_id) {
     struct Thread *t = current_thread();
     if (!t || !t->proc) return -T_E_INVAL;
     return sys_seat_import_for_proc(t->proc, conn, share_id);
+}
+
+// One record of a peer into the caller's memory: 0, or -1 with nothing left of it.
+VISIBLE_IF_KERNEL_TESTS
+int srv_peer_info_store(u64 out_va, const struct srv_peer_info *info) {
+    // Store the struct per-byte with fault fixup (the sys_wait_pid_handler
+    // pattern). On a partial-write fault, scrub the bytes already written
+    // so userspace can never read a torn peer identity, then fail.
+    const u8 *bytes = (const u8 *)info;
+    for (u64 i = 0; i < sizeof(*info); i++) {
+        if (uaccess_store_u8(out_va + i, bytes[i]) != 0) {
+            for (u64 j = 0; j < i; j++)
+                (void)uaccess_store_u8(out_va + j, 0);
+            return -1;
+        }
+    }
+    return 0;
 }
 
 static s64 sys_srv_peer_handler(u64 conn_h_raw, u64 out_va) {
@@ -13458,18 +13514,19 @@ static s64 sys_srv_peer_handler(u64 conn_h_raw, u64 out_va) {
     if (sys_srv_peer_for_proc(p, sys_hidx_arg(conn_h_raw), &info) != 0)
         return -1;
 
-    // Store the struct per-byte with fault fixup (the sys_wait_pid_handler
-    // pattern). On a partial-write fault, scrub the bytes already written
-    // so userspace can never read a torn peer identity, then fail.
-    const u8 *bytes = (const u8 *)&info;
-    for (u64 i = 0; i < sizeof(info); i++) {
-        if (uaccess_store_u8(out_va + i, bytes[i]) != 0) {
-            for (u64 j = 0; j < i; j++)
-                (void)uaccess_store_u8(out_va + j, 0);
-            return -1;
-        }
-    }
-    return 0;
+    return srv_peer_info_store(out_va, &info);
+}
+
+static s64 sys_srv_peer_child_handler(u64 conn_h_raw, u64 child_pid, u64 out_va) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                                return -T_E_INVAL;
+    if (!sys_validate_user_buf(out_va, sizeof(struct srv_peer_info)))
+        return -T_E_FAULT;
+
+    struct srv_peer_info info = {0};
+    s64 rc = sys_srv_peer_child_for_proc(t->proc, sys_hidx_arg(conn_h_raw), child_pid, &info);
+    if (rc != 0) return rc;
+    return srv_peer_info_store(out_va, &info) == 0 ? 0 : -T_E_FAULT;
 }
 
 // The connection behind the caller's descriptor, with a reference, when the descriptor is that
@@ -13809,7 +13866,8 @@ static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size)
 //
 // Both syscalls return 0 on success (a synthetic "wrote frame" ack; we
 // don't echo the byte count since this is a syscall, not an fd write)
-// and -1 on any gate fail / bad args / table full / no pending grant.
+// and -1 on any gate fail / bad args / no living Proc with the stripes / no
+// pending grant.
 // =============================================================================
 
 static s64 sys_cap_grant_handler(u64 cap_mask, u64 target_stripes) {
@@ -19262,6 +19320,11 @@ static void syscall_native_switch(struct exception_context *ctx) {
     case SYS_SRV_PEER:
         ctx->regs[0] = (u64)sys_srv_peer_handler(ctx->regs[0],
                                                  ctx->regs[1]);
+        return;
+
+    case SYS_SRV_PEER_CHILD:
+        ctx->regs[0] = (u64)sys_srv_peer_child_handler(ctx->regs[0], ctx->regs[1],
+                                                       ctx->regs[2]);
         return;
 
     case SYS_POLL:

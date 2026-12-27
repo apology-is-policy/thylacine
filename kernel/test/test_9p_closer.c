@@ -39,6 +39,7 @@
 #include "../../arch/arm64/uart.h"
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
+#include <thylacine/weft.h>
 
 #include "../../mm/phys.h"           // the user pool, full
 
@@ -2522,6 +2523,115 @@ void test_p9_closer_orphan_oom_on_dead_session_quiet(void) {
     spoor_clunk(root);
     p9_attached_unref(a);
     p9_mq_loopback_destroy(fx_mq_a());
+}
+
+// =============================================================================
+// A server named a share in an answer whose asker had died. The closer gives it
+// back to the registry, whose few entries are the whole system's. Not when the id
+// is another server's, and not when the session's list is full: then it is the
+// server's until it takes it back itself. Many are one entry of the closer's, which
+// the end of the machine does not wait for.
+// =============================================================================
+
+static u64 g_late_share;
+
+static int share_responder(void *ctx, const u8 *req, size_t req_len,
+                           u8 *resp, size_t resp_cap) {
+    int n = rec_responder(ctx, req, req_len, resp, resp_cap);
+    if (n == P9_HDR_LEN + 16 && resp[4] == P9_RWEFT)
+        for (u32 i = 0; i < 8; i++) resp[P9_HDR_LEN + i] = (u8)(g_late_share >> (8 * i));
+    return n;
+}
+
+static void late_asks(void *arg) {
+    struct p9_weft_geom geom;
+    (void)p9_client_weft((struct p9_client *)arg, 0, &geom);
+}
+
+void test_p9_closer_late_share_goes_back(void) {
+    // The server's own comes second: the session's one entry has then been round before.
+    enum { ANOTHERS, OWN, FULL, LEGS };
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct Proc *server = proc_alloc();
+    struct Burrow *v = burrow_create_anon(PAGE_SIZE, false);
+    TEST_ASSERT(server && v, "a server and its ring");
+    g_rec_a = (struct srv_rec){0};
+    TEST_EXPECT_EQ(p9_mq_loopback_init(fx_mq_a(), share_responder, &g_rec_a), 0, "mq");
+    struct p9_attached *a = closer_session(p9_mq_loopback_ops_for(fx_mq_a()));
+    TEST_ASSERT(a != NULL, "session");
+    struct Spoor *root = p9_attached_root_spoor(a);   // installs the share sink
+    TEST_ASSERT(root != NULL, "root Spoor");
+    struct p9_client *c = a->client;
+
+    bool asked[LEGS] = { false }, left[LEGS] = { false }, stuck = false, again = false;
+    int  holds[LEGS] = { 0 };
+    for (int leg = 0; leg < LEGS && !stuck; leg++) {
+        p9_client_set_server(c, proc_stripes(server) + (leg == ANOTHERS));
+        g_late_share = weft_share_register(server, v);
+        hold_reader(c, true);
+        asked[leg] = g_late_share && test_dying_start(&g_t1_dying, late_asks, c, false);
+        if (asked[leg]) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_t1_dying));
+            test_dying_kill(&g_t1_dying);
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_t1_dying));
+            stuck = !test_dying_done(&g_t1_dying);
+            if (!stuck) test_dying_reap(&g_t1_dying);
+        }
+        if (stuck) break;
+        if (leg == FULL) p9_late_shares_full_for_test(a, true);
+        hold_reader(c, false);
+        for (int i = 0; i < 2; i++) (void)p9_client_reader_pump_ready(c);   // the Rweft, the Rflush
+        if (leg == FULL) {
+            spin_lock(&c->lock);
+            again = c->share_sink && c->share_sink(c->share_sink_arg, ~(u64)3) == 0;
+            spin_unlock(&c->lock);
+        }
+        if (leg == FULL) p9_late_shares_full_for_test(a, false);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        holds[leg] = burrow_handle_count(v);
+        struct Burrow *still = weft_share_claim_from(g_late_share, proc_stripes(server), NULL);
+        left[leg] = still != NULL;
+        if (still) burrow_unref(still);
+    }
+    TEST_ASSERT(!stuck, "an asker did not end: the session it waits on, its server and its ring stay");
+    const u64 handed = c->shares_handed, kept = c->shares_kept;
+
+    // As many at once as the registry has room for.
+    u64 id[WEFT_MAX_SHARES];
+    u32 shared = 0, took = 0;
+    while (shared < WEFT_MAX_SHARES && (id[shared] = weft_share_register(server, v)) != 0) shared++;
+    spin_lock(&c->lock);
+    for (u32 i = 0; i < shared; i++) took += c->share_sink && c->share_sink(c->share_sink_arg, id[i]) == 0;
+    spin_unlock(&c->lock);
+    const u32 waited_for = p9_closer_jobs_left();
+    const u64 pending    = closer_now().pending - base.pending;
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    const int after = burrow_handle_count(v);
+    weft_share_release_owner(server);
+    struct p9_closer_stats st = closer_now();
+    spoor_clunk(root);
+    p9_attached_unref(a);
+    p9_mq_loopback_destroy(fx_mq_a());
+    burrow_unref(v);
+    server->state = PROC_STATE_ZOMBIE;
+    proc_free(server);
+
+    TEST_ASSERT(asked[OWN] && asked[ANOTHERS] && asked[FULL], "three askers died in their calls");
+    TEST_ASSERT(!left[OWN], "the share is out of the registry");
+    TEST_EXPECT_EQ(holds[OWN], 1, "and its hold on the ring has gone");
+    TEST_ASSERT(left[ANOTHERS], "a server gives back what it offered, and nobody else's");
+    TEST_ASSERT(left[FULL], "with no room in the list it stays the server's");
+    TEST_ASSERT(again, "one that stands in the list needs no room");
+    TEST_EXPECT_EQ(handed, (u64)2, "two were handed on");
+    TEST_EXPECT_EQ(kept, (u64)1, "and one was not");
+    TEST_ASSERT(shared > 8u, "many shares at once");
+    TEST_EXPECT_EQ(took, shared, "are all taken");
+    TEST_ASSERT(pending <= 2u, "by one entry, which may be queued again as it is served");
+    TEST_EXPECT_EQ(waited_for, 0u, "that nobody waits for");
+    TEST_EXPECT_EQ(after, 1, "and all given back");
+    TEST_EXPECT_EQ(st.jobs, base.jobs, "none of them is a close's job");
+    TEST_EXPECT_EQ(st.job_errors, base.job_errors, "nor a loss");
 }
 
 // =============================================================================

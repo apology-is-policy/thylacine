@@ -521,7 +521,7 @@ enum { OP_NOP, OP_FAIL, OP_ASYNC, OP_STREAM };
 // What a ring's program is like: small rings and many LINKs and DRAINs; long, and every op with a
 // round trip of its own before its submit; or neither. Solo: one thread, which goes by what a wait
 // promises. Any: each ring draws one.
-enum shape { SHAPE_ANY, SHAPE_LINKED, SHAPE_STATS, SHAPE_PLAIN, SHAPE_SOLO };
+enum shape { SHAPE_ANY, SHAPE_LINKED, SHAPE_STATS, SHAPE_PLAIN, SHAPE_SOLO, SHAPE_HELD };
 static enum shape g_shape;
 static u32 g_polled_percent, g_users, g_seed;
 static u64 g_min_rings, g_deadline;
@@ -636,6 +636,9 @@ static void new_ring(void) {
     static const enum shape draw[5] = {SHAPE_LINKED, SHAPE_STATS, SHAPE_PLAIN, SHAPE_PLAIN, SHAPE_SOLO};
     enum shape shape = g_shape == SHAPE_ANY ? draw[rnd() % 5] : g_shape;
     u32 sq = 1u << rnd() % (shape == SHAPE_LINKED ? 2 : 4), cq = sq * (1u + rnd() % 2);
+    // A ring that soon has nothing left but held ops: as many slots as entries, and a program that is
+    // done publishing while they wait for room, and makes it when the poll thread sleeps already.
+    if (shape == SHAPE_HELD) sq = cq = 2;
     struct Loom *l = calloc(1, sizeof *l);
     u8 *mem = calloc(1, RING_SIZE);
     struct loom_chain_op *pool = calloc(cq, sizeof *pool);
@@ -664,10 +667,10 @@ static void new_ring(void) {
     R.cq = cq;
     R.open = true;
     R.users = shape == SHAPE_SOLO ? 1 : g_users == 2 ? 2 : 2 + rnd() % 2;
-    R.want = shape == SHAPE_STATS ? MAX_OPS : 1 + rnd() % (rnd() % 4 ? 12 : MAX_OPS);
-    R.link_percent = shape == SHAPE_LINKED ? 50 : rnd() % 3 ? 0 : rnd() % 30;
+    R.want = shape == SHAPE_STATS ? MAX_OPS : shape == SHAPE_HELD ? 3 + rnd() % 3 : 1 + rnd() % (rnd() % 4 ? 12 : MAX_OPS);
+    R.link_percent = shape == SHAPE_LINKED || shape == SHAPE_HELD ? 50 : rnd() % 3 ? 0 : rnd() % 30;
     R.by_flag = rnd() % 2;
-    R.one_waiter = shape != SHAPE_SOLO && rnd() % 2;
+    R.one_waiter = shape == SHAPE_HELD || (shape != SHAPE_SOLO && rnd() % 2);
     R.polled = rnd() % 100 < g_polled_percent;
     __atomic_store_n(&g_loom_fanin_test_cap, rnd() % 4 ? 0u : 1u, __ATOMIC_RELAXED);
     if (R.polled) {
@@ -761,7 +764,9 @@ static void use_ring(void) {
     u32 idle = 0;
     for (;;) {
         spin_lock(&R.user);
-        bool reaped = reap();
+        bool late = R.shape == SHAPE_HELD && rnd() % 8 &&
+                    !(__atomic_load_n(&h->flags, __ATOMIC_SEQ_CST) & LOOM_RING_SQ_NEED_WAKEUP);
+        bool reaped = !late && reap();
         // one_waiter: user 0 alone publishes and enters, the others reap and make no call, so
         // nothing they do tells the kernel of the room they make. User 0's ENTER has to see it.
         bool only_reaps = R.polled && R.one_waiter && t_me != 0;

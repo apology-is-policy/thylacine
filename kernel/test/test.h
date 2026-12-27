@@ -296,6 +296,18 @@ u64 test_proc_retains(struct Proc *p);
 // page of CLASS_META until its last reference goes, which is how `accounts` counts them.
 struct test_retained { u64 units, members, holds, unpaired, accounts; };
 struct test_retained test_retained_now(void);
+
+// `call` gives memory of `length` bytes that is there, `undo` ends it. With a page budget of
+// exactly what it costs p's space, every page has its leaf; with fewer, down to none for its
+// page tables, it answers -T_E_NOMEM and nothing has changed. NULL, or what is not so.
+struct Proc;
+const char *test_comes_with_its_leaves(struct Proc *p, s64 (*call)(void *), void (*undo)(void *, u64),
+                                       void *arg, u64 length, bool write);
+// A page that p attaches and keeps: what it attaches next lies beside it and finds the page
+// tables there, so that a count which follows is of memory alone.
+bool test_tables_first(struct Proc *p);
+// The last-level entry for `vaddr`, 0 without a table for it.
+u64 test_user_leaf(paddr_t pgtable_root, u64 vaddr);
 bool test_retained_same(const struct test_retained *was);
 
 // A user-Proc fixture thread is freed at its last switch-out (ARCH 7.3.2), so

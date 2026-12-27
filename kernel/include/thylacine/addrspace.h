@@ -514,6 +514,8 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt);
 void addrspace_copy_hook_for_test(void (*hook)(struct AddrSpace *src));
 // The forks that wait for this space, and the one that copies it.
 u32  addrspace_turns_for_test(struct AddrSpace *as);
+// The copies that threads have waited for so far, each counted for each of them.
+u32  addrspace_copy_waits_for_test(void);
 #endif // KERNEL_TESTS
 
 // Total lifetime references, including kernel pins. 0 for NULL. Diagnostic

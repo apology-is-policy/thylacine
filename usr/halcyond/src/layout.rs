@@ -603,7 +603,7 @@ pub const CHROME_OBJ: u8 = 2;
 /// pair adjustment in the pen's unit, 0 under legacy) and a heading's
 /// letter-spacing -- a measure that omits a term the lay adds is the drift
 /// above.
-fn run_width(gs: &mut GlyphSource, face: u8, px: f32, chars: impl Iterator<Item = char>) -> i32 {
+pub(crate) fn run_width(gs: &mut GlyphSource, face: u8, px: f32, chars: impl Iterator<Item = char>) -> i32 {
     run_width_fx(gs, face, px, 0.0, chars).div_euclid(GlyphSource::PEN_SCALE)
 }
 
@@ -621,7 +621,7 @@ fn run_width_fx(gs: &mut GlyphSource, face: u8, px: f32, track_em: f32, chars: i
             }
         }
         if let Some(a) = gs.advance_fx(face, px, ch) {
-            q += a + track_q;
+            q += a + if a > 0 { track_q } else { 0 };
             prev = Some(ch);
         }
     }
@@ -666,6 +666,9 @@ pub struct LaidGlyph {
     /// of the true pen that the whole position dropped, which the atlas
     /// serves as a distinct raster (HALCYON-TYPE 4.3).
     pub phase: u8,
+    /// How many source columns after its own it stands for: slivers, which are in its advance
+    /// and of which nothing shows.
+    pub after: u8,
 }
 
 /// One positioned run: glyphs sharing a face/color/background, `len` of its
@@ -683,7 +686,7 @@ pub struct Seg {
     pub at: u32,
     pub len: u32,
     /// Source addressing for selection: the starting cell column this seg
-    /// covers in its line's source row (columns advance one per glyph).
+    /// covers in its line's source row (`LaidLine::cols_of`).
     pub src_col: u32,
     /// The obj-table index+1 covering this seg (0 = none) -- the
     /// presentation hit target.
@@ -696,11 +699,16 @@ impl Seg {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+}
 
-    /// The columns of its source row that it shows.
-    pub fn cols(&self) -> Range<usize> {
-        self.src_col as usize..self.src_col as usize + self.len as usize
-    }
+/// The source columns of a line of which nothing is kept, `from` to before `to`, none when they are equal:
+/// what is right of the tile, and in a table's row that has as many runs or letters as one may have, all
+/// that follows. `x` is where the first of them would begin, at most the tile's edge.
+#[derive(Clone, Copy, Default)]
+pub struct Cut {
+    pub from: u32,
+    pub to: u32,
+    pub x: i32,
 }
 
 pub struct LaidLine {
@@ -714,6 +722,7 @@ pub struct LaidLine {
     pub segs: Vec<Seg>,
     /// Its runs' glyphs, one run after another.
     pub glyphs: Vec<LaidGlyph>,
+    pub cut: Cut,
     /// Source addressing for selection: the block item this visual line
     /// came from (usize::MAX = layout furniture), and the table row when
     /// the item is a table (usize::MAX for a plain line). Wrapped lines
@@ -727,16 +736,40 @@ impl LaidLine {
         &self.glyphs[s.at as usize..][..s.len as usize]
     }
 
-    /// The pen x of glyph `i` of its run `s`; past the last, the run's end.
-    pub fn x_of(&self, s: &Seg, i: usize) -> i32 {
-        s.x + self.glyphs_of(s).iter().take(i).map(|g| g.advance).sum::<i32>()
+    /// The columns of its source row that its run `s` stands for.
+    pub fn cols_of(&self, s: &Seg) -> Range<usize> {
+        let from = s.src_col as usize;
+        from..from + self.glyphs_of(s).iter().map(|g| 1 + g.after as usize).sum::<usize>()
     }
 
-    /// The columns of its source row that it shows, first run to last.
+    /// Where column `col` of its source row begins; for one that is not kept, where those begin (`Cut`).
+    /// None for one that this line does not have.
+    pub fn x_of(&self, col: usize) -> Option<i32> {
+        if let Some(s) = self.segs.iter().find(|s| self.cols_of(s).contains(&col)) {
+            let (mut x, mut at) = (s.x, s.src_col as usize);
+            for g in self.glyphs_of(s) {
+                if col <= at {
+                    break;
+                }
+                x += g.advance;
+                at += 1 + g.after as usize;
+            }
+            return Some(x);
+        }
+        let Cut { from, to, x } = self.cut;
+        (from < to && (from as usize..=to as usize).contains(&col)).then_some(x)
+    }
+
+    /// The columns of its source row that it has, from the first to the last, whether they show or are
+    /// right of the tile.
     pub fn cols(&self) -> Range<usize> {
+        let (from, to) = (self.cut.from as usize, self.cut.to as usize);
         match (self.segs.first(), self.segs.last()) {
-            (Some(a), Some(b)) => a.cols().start..b.cols().end,
-            _ => 0..0,
+            (Some(a), Some(b)) => {
+                let shown = a.src_col as usize..self.cols_of(b).end;
+                if from < to { shown.start.min(from)..shown.end.max(to) } else { shown }
+            }
+            _ => from..to,
         }
     }
 }
@@ -1086,7 +1119,20 @@ struct LineBuilder<'a> {
     edge: i32,
     /// The line under construction has had a glyph, kept or not.
     filled: bool,
+    /// The marks on it so far (`MARK_PX`).
+    marks: i32,
+    /// What of it is right of the tile.
+    cut: Cut,
+    /// The source column after its last run.
+    col_end: usize,
 }
+
+/// A line has at most one run for so many pixels of the tile's width: past that, what comes wears what the
+/// last run does, without pads or a chip, and belongs to an object only if that one does, to the same. Two
+/// colours closer than that are one to the eye, and what a frame holds has a bound.
+const RUN_PX: i32 = 3;
+/// And at most one mark over a letter for so many.
+const MARK_PX: i32 = 4;
 
 /// An inline image where the flow placed it: the cached image it shows, the
 /// raster, and its size there.
@@ -1139,6 +1185,9 @@ impl<'a> LineBuilder<'a> {
                 .fold(0, |most, px| round_px(*px).max(most)),
             edge: width,
             filled: false,
+            marks: 0,
+            cut: Cut::default(),
+            col_end: 0,
         }
     }
 
@@ -1182,10 +1231,11 @@ impl<'a> LineBuilder<'a> {
         if self.row == Some(self.src) || self.line_shows(y, h) {
             let (segs, glyphs) = (self.segs.to_vec(), self.glyphs.to_vec());
             let before = self.rects.len() as u32;
-            self.lines.push(LaidLine { y, h, baseline, ink, before, segs, glyphs, src_item: item, src_row: row });
+            self.lines.push(LaidLine { y, h, baseline, ink, before, segs, glyphs, cut: self.cut, src_item: item, src_row: row });
         }
         self.segs.clear();
         self.glyphs.clear();
+        self.cut = Cut::default();
         if matches!(self.view, View::Last(_)) {
             self.leave();
         }
@@ -1433,6 +1483,7 @@ impl<'a> LineBuilder<'a> {
         self.y_q = self.y_q.saturating_add(pitch_q);
         self.line(y, h, baseline, (asc_c, desc_c));
         self.filled = false;
+        self.marks = 0;
         self.pen_x = self.x0;
         self.pen_q = 0;
         self.any_body = false;
@@ -1443,6 +1494,17 @@ impl<'a> LineBuilder<'a> {
     fn push_seg(&mut self, seg: Seg) {
         self.filled = true;
         self.segs.push(seg);
+    }
+
+    /// Of the line under construction the columns `from` to before `to` are not kept.
+    fn cut(&mut self, from: usize, to: usize) {
+        let was = self.cut;
+        let x = self.pen_x.min(self.edge);
+        self.cut = if was.from == was.to {
+            Cut { from: from as u32, to: to as u32, x }
+        } else {
+            Cut { from: was.from.min(from as u32), to: was.to.max(to as u32), x: was.x.min(x) }
+        };
     }
 
     /// Lay one styled span, wrapping at the right edge (word-wrap breaks at
@@ -1464,7 +1526,7 @@ impl<'a> LineBuilder<'a> {
     ) {
         let sheet = self.sheet;
         let mono = matches!(mode, SpanMode::Pre | SpanMode::Raw);
-        let face = if mono {
+        let mut face = if mono {
             // 7.2: an SGR italic in a mono run is the true Italic cell (the
             // role resolves to the Regular's cell under legacy, so the
             // legacy bytes stand).
@@ -1481,7 +1543,7 @@ impl<'a> LineBuilder<'a> {
         } else {
             sheet.body_px
         };
-        let px = span_px(face, st, base_px, sheet);
+        let mut px = span_px(face, st, base_px, sheet);
         // 7.2: a heading run is tracked (the H1's -0.025 em); the term rides
         // every advance below -- the fit, the wrap, the spill, the pen.
         let track_em = if mono { 0.0 } else { hdr_track_em(sheet, st.hdr) };
@@ -1522,7 +1584,7 @@ impl<'a> LineBuilder<'a> {
         } else {
             CHROME_NONE
         };
-        let pad = match chrome {
+        let own_pad = match chrome {
             CHROME_OBJ => sheet.ipx(OBJ_PAD),
             CHROME_CODE => sheet.code_pad,
             _ => 0,
@@ -1551,7 +1613,7 @@ impl<'a> LineBuilder<'a> {
         // indicator lane's two-pass forever (r2 B-F1); without it the break
         // rule is monotone in the width again.
         if word_wrap && self.pen_x > self.x0 && !cells.iter().any(|c| c.ch == ' ') {
-            let w = 2 * pad
+            let w = 2 * own_pad
                 + run_width_fx(gs, face, px, track_em, cells.iter().map(|c| c.ch))
                     .div_euclid(GlyphSource::PEN_SCALE);
             let fits_a_line = w <= right_edge - self.x0;
@@ -1561,8 +1623,17 @@ impl<'a> LineBuilder<'a> {
         }
         let hdr = hdr_level(st.hdr);
         self.note_metrics(face, px, hdr);
+        let full = self.segs.len() as i32 >= self.edge / RUN_PX;
+        if full && in_table && self.col_end != src_col {
+            // The row has no run left for another cell.
+            self.filled = true;
+            self.cut(src_col, src_col + cells.len());
+            return;
+        }
+        let mut pad = if full { 0 } else { own_pad };
         self.pen_x += pad;
-        let mut seg = Seg {
+        // What the span wears on the next line, where nothing is before it.
+        let own = Seg {
             x: self.pen_x,
             x_end: self.pen_x,
             color,
@@ -1575,113 +1646,139 @@ impl<'a> LineBuilder<'a> {
             obj: st.obj,
             chrome,
         };
-        let mut col = src_col;
-        let mut last_space: Option<(u32, usize)> = None; // (the run's glyphs up to and with the space, col after)
+        let mut seg = own;
+        if full {
+            let goes_on = self.col_end == src_col;
+            let joins =
+                |last: &mut Seg| goes_on && last.x_end == self.pen_x && (last.obj == 0 || last.obj == own.obj);
+            match self.segs.pop_if(joins) {
+                Some(last) => (seg, face, px) = (last, last.face, last.px),
+                // The next ones join this one, whatever they belong to.
+                None => (seg.obj, seg.chrome) = (0, CHROME_NONE),
+            }
+        }
+        // The run's glyphs up to and with its last space, and the cell after it.
+        let mut last_space: Option<(u32, usize)> = None;
         let mut i = 0;
-        let right = right_edge - pad;
+        let mut right = right_edge - pad;
         while i < cells.len() {
-            if self.pen_x >= end {
+            // The cells of a table may lie over one another, each as long as the tile is wide; a line of
+            // letters side by side has fewer than pixels.
+            if self.pen_x >= end || in_table && self.glyphs.len() as i32 >= self.edge {
                 self.filled = true;
                 break;
             }
             let ch = cells[i].ch;
             let Some(adv_q) = gs.advance_fx(face, px, ch) else {
                 i += 1;
-                col += 1;
                 continue;
             };
-            let adv_q = adv_q + track_q;
+            // A space that hangs past the tile, where nobody sees how wide it is.
+            let hung = word_wrap && !in_table && ch == ' ' && self.pen_x >= self.edge;
+            // A sliver: a soft hyphen or a joiner has no width, a hair space not a pixel. Nothing of it
+            // shows, and a line can have any number of them. A mark has no width either, but it shows, over
+            // the letter before it: a line has as many as `MARK_PX` lets it. (A terminal takes none.)
+            let mark = adv_q <= 0 && vt::is_combining(ch) && self.marks < self.edge / MARK_PX;
+            let sliver = hung || !mark && (adv_q <= 0 || adv_q < GlyphSource::PEN_SCALE && ch.is_whitespace());
+            let adv_q = if hung || adv_q <= 0 { 0 } else { adv_q + track_q };
             // The pen advances in 1/256 px and so does the kern this glyph's
             // step carries toward the next (I-5d; 0 under legacy). The
             // glyph's own phase and whole step are resolved AFTER the wrap
-            // decision below, because a wrap moves the pen to a line start
+            // decision, because a wrap moves the pen to a line start
             // and re-zeroes the fraction. The wrap is judged on the glyph's
             // OWN advance: the kern toward the next glyph belongs to a pair
             // that may not share the line (r2 A-F9 -- a space-less run
             // otherwise broke a glyph late by up to the widest pair).
+            let provisional = (self.pen_q + adv_q).div_euclid(GlyphSource::PEN_SCALE);
+            let over = adv_q > 0 && self.pen_x + provisional > right;
+            if cut_at_box && over && self.pen_x > self.x0 {
+                // The code block's overflow is cut at its box (the rest of
+                // the line is unaddressable, as clipped text is).
+                break;
+            }
+            // The first glyph of a run wraps too, when the line has something before it; a space that opens a
+            // run of prose there hangs.
+            let opens = self.pen_x == self.x0 + pad || seg.is_empty() && word_wrap && ch == ' ';
+            if !no_wrap && over && !opens && !(hang && ch == ' ') {
+                match last_space.filter(|&(len, _)| word_wrap && len < seg.len) {
+                    // At the last space of this run: what came after it is laid again from the new line's
+                    // start, for a phase and a kern belong to the pen they were laid at.
+                    Some((len, after)) => {
+                        self.glyphs.truncate((seg.at + len) as usize);
+                        seg.len = len;
+                        seg.x_end = seg.x + self.glyphs[seg.at as usize..].iter().map(|g| g.advance).sum::<i32>();
+                        i = after;
+                    }
+                    // Before this glyph.
+                    None => seg.x_end = self.pen_x,
+                }
+                if !seg.is_empty() {
+                    self.push_seg(seg);
+                }
+                self.break_line(gs);
+                (face, px) = (own.face, own.px);
+                self.note_metrics(face, px, hdr);
+                pad = own_pad;
+                right = right_edge - pad;
+                self.pen_x += pad;
+                seg = Seg { x: self.pen_x, x_end: self.pen_x, at: 0, src_col: (src_col + i) as u32, ..own };
+                last_space = None;
+                continue;
+            }
+            // The glyph before a sliver stands for it, and at a run's start one that is empty.
+            if sliver {
+                let total = self.pen_q + adv_q;
+                let step = total.div_euclid(GlyphSource::PEN_SCALE);
+                self.pen_q = total.rem_euclid(GlyphSource::PEN_SCALE);
+                self.pen_x += step;
+                i += 1;
+                match self.glyphs.last_mut().filter(|g| !seg.is_empty() && g.after < u8::MAX) {
+                    Some(g) => {
+                        g.after += 1;
+                        g.advance += step;
+                        if let Some((_, after)) = last_space.as_mut().filter(|(len, _)| *len == seg.len) {
+                            *after = i;
+                        }
+                    }
+                    None => {
+                        self.glyphs.push(LaidGlyph { ch: ' ', advance: step, phase: 0, after: 0 });
+                        seg.len += 1;
+                    }
+                }
+                if hung {
+                    last_space = Some((seg.len, i));
+                }
+                continue;
+            }
             let step_q = adv_q
                 + if !is_mono_face(face) && i + 1 < cells.len() {
                     gs.kern(face, px, ch, cells[i + 1].ch)
                 } else {
                     0
                 };
-            let provisional = (self.pen_q + adv_q).div_euclid(GlyphSource::PEN_SCALE);
-            if cut_at_box && self.pen_x + provisional > right && self.pen_x > self.x0 {
-                // The code block's overflow is cut at its box (the rest of
-                // the line is unaddressable, as clipped text is).
-                break;
-            }
-            if !no_wrap && self.pen_x + provisional > right && !seg.is_empty() && !(hang && ch == ' ') {
-                let cut = match last_space {
-                    Some((c, cc)) if word_wrap && c > 0 && c < seg.len => Some((c, cc)),
-                    _ => None,
-                };
-                if let Some((cut, cut_col)) = cut {
-                    // Wrap at the last space boundary inside this seg; the
-                    // spilled glyphs re-lay at the new line start.
-                    let spill = self.glyphs.split_off((seg.at + cut) as usize);
-                    seg.len = cut;
-                    seg.x_end = seg.x + self.glyphs[seg.at as usize..].iter().map(|g| g.advance).sum::<i32>();
-                    self.push_seg(seg);
-                    self.break_line(gs);
-                    self.note_metrics(face, px, hdr);
-                    self.pen_x += pad;
-                    seg = Seg { x: self.pen_x, x_end: self.pen_x, at: 0, len: spill.len() as u32, src_col: cut_col as u32, ..seg };
-                    // The spilled glyphs re-lay at a NEW pen, so their
-                    // phases and whole steps are re-derived rather than
-                    // carried: a phase is relative to the pen it was laid
-                    // at, and reusing one across a line break offsets the
-                    // whole tail by up to 3/4 px. Re-deriving also drops the
-                    // kern folded into the old advance, so each spilled
-                    // glyph re-kerns with the pair it now opens: its spilled
-                    // successor, or -- for the last one -- the glyph that
-                    // caused the wrap, which the main loop lays next. The
-                    // pair at the wrap boundary itself is gone with the
-                    // line: the space's step keeps a kern that ends a line.
-                    for (j, &(mut r)) in spill.iter().enumerate() {
-                        let aq = gs
-                            .advance_fx(face, px, r.ch)
-                            .unwrap_or(r.advance * GlyphSource::PEN_SCALE)
-                            + track_q;
-                        let next = spill.get(j + 1).map_or(ch, |n| n.ch);
-                        let k = if mono { 0 } else { gs.kern(face, px, r.ch, next) };
-                        let total = self.pen_q + aq + k;
-                        r.phase = crate::raster::phase_of(self.pen_q);
-                        r.advance = total.div_euclid(GlyphSource::PEN_SCALE);
-                        self.pen_x += r.advance;
-                        self.pen_q = total.rem_euclid(GlyphSource::PEN_SCALE);
-                        self.glyphs.push(r);
-                    }
-                    seg.x_end = self.pen_x;
-                } else {
-                    // Hard break before the current glyph.
-                    seg.x_end = self.pen_x;
-                    self.push_seg(seg);
-                    self.break_line(gs);
-                    self.note_metrics(face, px, hdr);
-                    self.pen_x += pad;
-                    seg = Seg { x: self.pen_x, x_end: self.pen_x, at: 0, len: 0, src_col: col as u32, ..seg };
-                }
-                last_space = None;
-            }
             let total = self.pen_q + step_q;
             let gr = LaidGlyph {
                 ch,
                 advance: total.div_euclid(GlyphSource::PEN_SCALE),
                 phase: crate::raster::phase_of(self.pen_q),
+                after: 0,
             };
             self.pen_x += gr.advance;
             self.pen_q = total.rem_euclid(GlyphSource::PEN_SCALE);
             self.glyphs.push(gr);
+            self.marks += i32::from(mark);
             seg.len += 1;
-            if ch == ' ' {
-                last_space = Some((seg.len, col + 1));
-            }
             i += 1;
-            col += 1;
+            if ch == ' ' {
+                last_space = Some((seg.len, i));
+            }
+        }
+        if i < cells.len() {
+            self.cut(src_col + i, src_col + cells.len());
         }
         seg.x_end = self.pen_x;
         self.pen_x += pad;
+        self.col_end = src_col + i;
         if !seg.is_empty() {
             self.push_seg(seg);
         }
@@ -2544,7 +2641,7 @@ fn lay_exit_badge(lb: &mut LineBuilder, code: i64, sheet: &Sheet, gs: &mut Glyph
             prev = Some(c.ch);
             let total = q + aq;
             let whole = total.div_euclid(GlyphSource::PEN_SCALE);
-            lb.glyphs.push(LaidGlyph { ch: c.ch, advance: whole, phase: crate::raster::phase_of(q) });
+            lb.glyphs.push(LaidGlyph { ch: c.ch, advance: whole, phase: crate::raster::phase_of(q), after: 0 });
             seg.len += 1;
             seg_start_x += whole;
             q = total.rem_euclid(GlyphSource::PEN_SCALE);
@@ -2589,18 +2686,12 @@ pub fn layout_pending(
 
 /// The cursor's pixel position on a laid single-item block: the x of
 /// column `col` (or the end of the content when col is past it) plus the
-/// line's y/h. Columns count glyphs across the laid segs in order.
+/// line's y/h. The block's one item is its only source of columns.
 pub fn cursor_pos(laid: &LaidBlock, col: usize, sheet: &Sheet) -> (i32, i32, i32) {
-    let mut remaining = col;
     for line in laid.lines.iter() {
-        for seg in line.segs.iter() {
-            if remaining < seg.len as usize {
-                return (line.x_of(seg, remaining), line.y, line.h);
-            }
-            remaining -= seg.len as usize;
+        if let Some(x) = line.x_of(col) {
+            return (x, line.y, line.h);
         }
-        // Column beyond this line's content: if it is the LAST line, the
-        // cursor sits at the content end; otherwise spill to the next.
     }
     if let Some(last) = laid.lines.last() {
         let x = last.segs.last().map(|s| s.x_end).unwrap_or(sheet.pad_x);
@@ -2615,8 +2706,8 @@ pub fn cursor_pos(laid: &LaidBlock, col: usize, sheet: &Sheet) -> (i32, i32, i32
 /// lines; this scopes to the LaidLines of source (`item`, `row`) (a logical
 /// line's wrapped pieces share both; `row` is `usize::MAX` for a plain line
 /// and matches any row then, a table row's / pre line's index otherwise).
-/// `col` is the column within that logical line. A column past the item's content lands at the end of its
-/// last laid line. Returns (x, line.y, line.h); a line box of the sheet's
+/// `col` is the column within that logical line. One right of the tile is at its edge, and one past the
+/// item's content at the end of its last laid line. Returns (x, line.y, line.h); a line box of the sheet's
 /// fallback height when the item laid nothing.
 pub fn caret_in_block(
     laid: &LaidBlock,
@@ -2640,8 +2731,8 @@ pub fn caret_in_block(
         if line.src_item != item || (row != usize::MAX && line.src_row != row) {
             continue;
         }
-        if let Some(seg) = line.segs.iter().find(|s| s.cols().contains(&col)) {
-            return (line.x_of(seg, col - seg.cols().start), line.y, box_h(line.h));
+        if let Some(x) = line.x_of(col) {
+            return (x, line.y, box_h(line.h));
         }
         // A blank line's caret sits at the text inset, as `cursor_pos`'s
         // does (r2 B-F6: it sat at the tile's left edge).
@@ -3082,8 +3173,8 @@ pub(crate) mod tests {
             for seg in line.segs.iter() {
                 // The executor's arithmetic, replayed exactly.
                 let mut pen = seg.x;
-                for (i, gl) in line.glyphs_of(seg).iter().enumerate() {
-                    assert_eq!(pen, line.x_of(seg, i), "glyph {i}: executor pen != laid x");
+                for (col, gl) in line.cols_of(seg).zip(line.glyphs_of(seg)) {
+                    assert_eq!(Some(pen), line.x_of(col), "column {col}: executor pen != laid x");
                     assert!(gl.phase < 4, "phase {} out of range", gl.phase);
                     phases[gl.phase as usize] += 1;
                     pen += gl.advance;
@@ -3533,7 +3624,7 @@ pub(crate) mod tests {
         assert_eq!(ls[3].y, ls[2].y + ls[2].h + DECK_BOTTOM);
         assert_eq!(ls[1].segs[0].color, sheet.dim, "the deck is dim");
         // The hit map moved with the glyphs.
-        assert_eq!(ls[0].x_of(&ls[0].segs[0], 0), ls[0].segs[0].x);
+        assert_eq!(ls[0].x_of(ls[0].segs[0].src_col as usize), Some(ls[0].segs[0].x));
     }
 
     #[test]
@@ -3966,11 +4057,13 @@ pub(crate) mod tests {
                 fp_u32(h, l.src_item as u32);
                 fp_u32(h, s.src_col);
                 fp_u32(h, s.obj as u32);
-                for (i, g) in l.glyphs_of(s).iter().enumerate() {
+                let mut pen = s.x;
+                for g in l.glyphs_of(s) {
                     fp_u32(h, g.ch as u32);
                     fp_i32(h, g.advance);
                     fnv(h, &[g.phase]);
-                    fp_i32(h, l.x_of(s, i));
+                    fp_i32(h, pen);
+                    pen += g.advance;
                 }
             }
         }
@@ -4196,6 +4289,69 @@ pub(crate) mod tests {
         }
         assert!(cut > 100 && pictures > 10, "premise: {cut} views were cut and {pictures} showed a picture");
         assert!(part_and_whole > 2, "premise: {part_and_whole} views showed part of a picture and the whole of it below");
+    }
+
+    /// A line whose colour changes with every letter wraps where one of a single colour does.
+    #[test]
+    fn a_colour_for_each_letter_does_not_keep_a_line_from_wrapping() {
+        let mut g = gs();
+        for sheet in [inst_sheet(1440), daylight_sheet(100)] {
+            let mut lines = |coloured: bool, prose: bool| {
+                let t = inst_transcript(sheet.theme.terminal, |b| {
+                    wire::open(b, BOp::Zone, &[("k", "output")]);
+                    if prose {
+                        em(b, "strong", "p");
+                    }
+                    for c in 0..300u32 {
+                        if coloured {
+                            b.extend_from_slice(alloc::format!("\x1b[3{}m", 1 + c % 2).as_bytes());
+                        }
+                        b.push(b'a' + (c % 26) as u8);
+                    }
+                    b.push(b'\n');
+                    wire::close(b, BOp::Zone);
+                });
+                let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the line");
+                let laid = layout_block(block, 400, &sheet, &mut g);
+                let ends = laid.lines.iter().filter_map(|l| l.segs.last()).map(|s| s.x_end).max().unwrap();
+                (laid.lines.iter().map(|l| l.cols()).collect::<Vec<_>>(), ends)
+            };
+            let plain = lines(false, false);
+            assert!(plain.0.len() > 3 && plain.0.last().unwrap().end == 300, "premise: {plain:?}");
+            assert_eq!(lines(true, false), plain);
+            let (cols, end) = lines(true, true);
+            assert!(end <= 400 - sheet.pad_x, "prose ends inside: {end}");
+            assert!(cols.windows(2).all(|w| w[0].end == w[1].start) && cols.last().unwrap().end == 301, "{cols:?}");
+        }
+    }
+
+    /// Of a row whose cells all begin right of the tile nothing is kept but its height.
+    #[test]
+    fn a_row_of_which_nothing_shows_is_as_high_as_one_that_shows() {
+        let mut g = gs();
+        for sheet in [inst_sheet(1440), daylight_sheet(100)] {
+            let t = inst_transcript(sheet.theme.terminal, |buf| {
+                wire::open(buf, BOp::Table, &[("cols", "ll")]);
+                for first in ["i".repeat(400), String::new(), String::new()] {
+                    wire::open(buf, BOp::Row, &[]);
+                    for text in [first.as_str(), "right"] {
+                        wire::open(buf, BOp::Cell, &[]);
+                        buf.extend_from_slice(text.as_bytes());
+                        wire::close(buf, BOp::Cell);
+                    }
+                    wire::close(buf, BOp::Row);
+                    buf.extend_from_slice(b"\n");
+                }
+                wire::close(buf, BOp::Table);
+            });
+            let block = t.frozen_blocks().iter().chain([t.open_block()]).find(|b| !b.items.is_empty()).expect("the table");
+            let whole = layout_block(block, i32::MAX / 4, &sheet, &mut g);
+            let laid = layout_block(block, 300, &sheet, &mut g);
+            let of = |l: &LaidBlock| l.lines.iter().map(|l| (l.y, l.h, l.baseline)).collect::<Vec<_>>();
+            assert_eq!((laid.height, of(&laid)), (whole.height, of(&whole)));
+            assert!(whole.lines.len() == 3 && whole.lines[1].segs.len() == 1, "premise: the second row has one run");
+            assert!(laid.lines[1].segs.is_empty() && laid.lines[1].h > 0, "and it does not show");
+        }
     }
 
     #[test]
@@ -5008,6 +5164,277 @@ pub(crate) mod tests {
         assert!(segs.iter().all(|sg| sg.face == FACE_SANS && sg.px == 15.0), "the body size on the Sans");
         assert!(segs[0].x_end <= segs[1].x && segs[1].x_end <= segs[2].x, "left to right");
         assert_ne!(a, s.ink_prompt, "the amber is not the prompt role's default (else this proves nothing)");
+    }
+
+    /// A line has a bound on its runs (`RUN_PX`) whatever they are: inline code beside plain text, an
+    /// object of a prompt beside plain text, two objects in turn, one with pads in two colours; it has no more
+    /// letters than pixels, however many of its spaces hang, and so many marks beside all of that; and what it
+    /// takes fits the ballast.
+    #[test]
+    fn a_line_has_a_bound_on_its_runs_whatever_they_are() {
+        let (w, h) = (1272i32, 240i32);
+        let may = (w * h / 2 * 3) as isize;
+        let obj = |b: &mut Vec<u8>, at: &str, ch: char| {
+            wire::open(b, BOp::Obj, &[("type", "path"), ("ref", at)]);
+            b.extend_from_slice(alloc::format!("{ch}").as_bytes());
+            wire::close(b, BOp::Obj);
+        };
+        let (mut full, mut marked) = (0, Vec::new());
+        for sheet in [inst_sheet(1280), daylight_sheet(100)] {
+            for ch in ['\u{200b}', '\u{200a}', 'i', ' '] {
+                for kind in ["code", "object", "objects", "padded", "blanks", "marks"] {
+                    let output = matches!(kind, "code" | "padded" | "blanks" | "marks");
+                    let t = inst_transcript(sheet.theme.terminal, |b| {
+                        wire::open(b, BOp::Zone, &[("k", if output { "output" } else { "prompt" })]);
+                        for _ in 0..if output { 12 } else { 1 } {
+                            if output {
+                                em(b, "strong", "p");
+                            }
+                            if kind == "padded" {
+                                wire::open(b, BOp::Obj, &[("type", "path"), ("ref", "/a")]);
+                            }
+                            if kind == "marks" {
+                                // As many runs as a line may have, of no width; marks; and words to its end, for
+                                // one without a space would leave the line.
+                                for c in 0..w / RUN_PX {
+                                    b.extend_from_slice(alloc::format!("\x1b[3{}m\u{200b}", c % 2 + 1).as_bytes());
+                                }
+                                b.extend_from_slice(alloc::format!("{ch}{}", "\u{301}".repeat(1500)).as_bytes());
+                                b.extend_from_slice("iiiiiiiii ".repeat(70).as_bytes());
+                                b.extend_from_slice(b"\x1b[0m");
+                            }
+                            for c in 0..if kind == "marks" { 0 } else { 4000 } {
+                                match (kind, c % 2) {
+                                    ("padded", _) => b.extend_from_slice(
+                                        alloc::format!("\x1b[3{}m{ch}", c % 2 + 1).as_bytes(),
+                                    ),
+                                    ("blanks", _) => b.push(b' '),
+                                    ("code", 0) => em(b, "code", &alloc::format!("{ch}")),
+                                    ("object", 0) | ("objects", 0) => obj(b, "/a", ch),
+                                    ("objects", _) => obj(b, "/b", ch),
+                                    _ => b.extend_from_slice(alloc::format!("{ch}").as_bytes()),
+                                }
+                            }
+                            if kind == "padded" {
+                                b.extend_from_slice(b"\x1b[0m");
+                                wire::close(b, BOp::Obj);
+                            }
+                            b.extend_from_slice(b"\n");
+                        }
+                        wire::close(b, BOp::Zone);
+                    });
+                    let mut g = gs();
+                    let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the lines");
+                    let (laid, took, _) =
+                        crate::short::peak(|| layout_block_in(block, w, &sheet, &mut g, None, View::Last(h), None));
+                    let most = laid.lines.iter().map(|l| l.segs.len()).max().unwrap_or(0);
+                    assert!(most as i32 <= w / RUN_PX + 2, "{kind} of {ch:?}: {most} runs on a line");
+                    let letters = laid.lines.iter().map(|l| l.glyphs.len()).max().unwrap_or(0);
+                    assert!(letters as i32 <= w, "{kind} of {ch:?}: {letters} letters on a line");
+                    assert!(took <= may, "{kind} of {ch:?}: {took} bytes, not {may}");
+                    full += usize::from(most as i32 >= w / RUN_PX);
+                    let marks = |l: &LaidLine| l.glyphs.iter().filter(|g| g.ch == '\u{301}').count();
+                    if kind == "marks" {
+                        let of = |l: &LaidLine| (l.segs.len(), marks(l), l.glyphs.len());
+                        marked.push((ch, laid.lines.iter().map(of).max().unwrap_or_default(), took));
+                    }
+                }
+            }
+        }
+        let both = marked.iter().filter(|(_, (runs, marks, _), _)| *runs as i32 >= w / RUN_PX && *marks > 300).count();
+        assert_eq!(both, 8, "premise: {both} have a full line with marks: {marked:?}");
+        assert!(full >= 12, "premise: {full} have a line with as many runs as one may have");
+    }
+
+    /// So has a table's row: cells whose pads are in no column's width, and the cells of a pair list that are
+    /// longer than their group, which lie over one another.
+    #[test]
+    fn a_tables_row_has_the_same_bound() {
+        const ROWS: usize = 16;         // more than the view shows
+        let (w, h) = (1272i32, 240i32);
+        let may = (w * h / 2 * 3) as isize;
+        let pairs = "lr".repeat(8);
+        let (mut full, mut many, mut seen) = (0, 0, Vec::new());
+        for sheet in [inst_sheet(1280), daylight_sheet(100)] {
+            for (cols, cells, ch, n, looks) in
+                [("l", 200, '\u{200b}', 80, 2), (&pairs[..], 16, 'i', 340, 2), (&pairs[..], 16, 'i', 340, 1)]
+            {
+                let t = inst_transcript(sheet.theme.terminal, |b| {
+                    wire::open(b, BOp::Zone, &[("k", "output")]);
+                    wire::open(b, BOp::Table, &[("cols", cols)]);
+                    for _ in 0..ROWS {
+                        wire::open(b, BOp::Row, &[]);
+                        for _ in 0..cells {
+                            wire::open(b, BOp::Cell, &[]);
+                            wire::open(b, BOp::Obj, &[("type", "path"), ("ref", "/a")]);
+                            for c in 0..n {
+                                b.extend_from_slice(alloc::format!("\x1b[3{}m{ch}", c % looks + 1).as_bytes());
+                            }
+                            b.extend_from_slice(b"\x1b[0m");
+                            wire::close(b, BOp::Obj);
+                            wire::close(b, BOp::Cell);
+                        }
+                        wire::close(b, BOp::Row);
+                        b.extend_from_slice(b"\n");
+                    }
+                    wire::close(b, BOp::Table);
+                    wire::close(b, BOp::Zone);
+                });
+                let mut g = gs();
+                let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the table");
+                assert!(block.items.iter().any(|i| matches!(i, Item::Table(t) if t.rows.len() == ROWS)), "premise: a table");
+                let (laid, took, _) =
+                    crate::short::peak(|| layout_block_in(block, w, &sheet, &mut g, None, View::Last(h), None));
+                let runs = laid.lines.iter().map(|l| l.segs.len()).max().unwrap_or(0) as i32;
+                let letters = laid.lines.iter().map(|l| l.glyphs.len()).max().unwrap_or(0) as i32;
+                assert!(runs <= w / RUN_PX + 2, "{runs} runs in a row of {ch:?}");
+                assert!(letters <= w, "{letters} letters in a row of {ch:?}");
+                assert!(took <= may, "{took} bytes for rows of {ch:?}, not {may}");
+                full += usize::from(runs >= w / RUN_PX);
+                many += usize::from(letters == w);
+                seen.push((runs, letters));
+            }
+        }
+        assert!(full >= 2 && many >= 2, "premise: {full} have a row with as many runs, {many} with as many letters: {seen:?}");
+    }
+
+    /// A mark has no width and is drawn over the letter before it; only so many are.
+    #[test]
+    fn a_mark_shows_over_its_letter() {
+        let s = inst_sheet(1280);
+        let mut g = gs();
+        assert_eq!(g.advance_fx(s.face_body, s.body_px, '\u{301}'), Some(0), "premise: no width");
+        let mut lay = |text: &str| {
+            let t = inst_transcript(s.theme.terminal, |b| {
+                wire::open(b, BOp::Zone, &[("k", "output")]);
+                em(b, "strong", "p");
+                b.extend_from_slice(text.as_bytes());
+                b.extend_from_slice(b"\n");
+                wire::close(b, BOp::Zone);
+            });
+            layout_block(&t.frozen_blocks()[0], 600, &s, &mut g)
+        };
+        let (bare, marked) = (lay("cafe x"), lay("cafe\u{301} x"));
+        let letters = |l: &LaidBlock| l.lines[0].glyphs.iter().map(|g| g.ch).collect::<String>();
+        assert_eq!(letters(&bare), "pcafe x");
+        assert_eq!(letters(&marked), "pcafe\u{301} x");
+        let end = |l: &LaidBlock| l.lines[0].segs.last().map(|r| r.x_end);
+        assert_eq!(end(&bare), end(&marked), "and it moves nothing");
+        let many = lay(&alloc::format!("e{}", "\u{301}".repeat(3000)));
+        let shown = many.lines[0].glyphs.iter().filter(|g| g.ch == '\u{301}').count();
+        assert_eq!(shown, 600 / MARK_PX as usize, "the marks that show");
+        let two = lay(&alloc::format!("e{}\ncafe\u{301}", "\u{301}".repeat(3000)));
+        assert_eq!(two.lines[1].glyphs.iter().map(|g| g.ch).collect::<String>(), "cafe\u{301}", "each line has its own");
+    }
+
+    /// Spaces that hang past the tile are the line's, each with its column, and the word after them begins
+    /// the next line.
+    #[test]
+    fn spaces_that_hang_past_the_tile_keep_their_columns() {
+        let s = inst_sheet(1280);
+        let t = inst_transcript(s.theme.terminal, |b| {
+            wire::open(b, BOp::Zone, &[("k", "output")]);
+            em(b, "strong", "p");
+            b.extend_from_slice(alloc::format!("one{}two\n", " ".repeat(900)).as_bytes());
+            wire::close(b, BOp::Zone);
+        });
+        let laid = layout_block(&t.frozen_blocks()[0], 300, &s, &mut gs());
+        assert_eq!(laid.lines.len(), 2, "two lines");
+        assert_eq!(laid.lines[0].cols(), 0..904, "the spaces are the first one's");
+        assert!(laid.lines[0].glyphs.len() < 150, "{} letters", laid.lines[0].glyphs.len());
+        assert!(laid.lines[0].x_of(903).is_some_and(|x| x >= 300), "past the tile");
+        assert_eq!(laid.lines[1].glyphs.iter().map(|g| g.ch).collect::<String>(), "two");
+        assert_eq!(laid.lines[1].cols(), 904..907);
+    }
+
+    /// Past that bound a run wears what the one before it does to the end of the line and no further, and
+    /// what follows belongs to nobody else's object.
+    #[test]
+    fn a_borrowed_look_ends_with_the_line() {
+        let s = inst_sheet(1280);
+        let t = inst_transcript(s.theme.terminal, |b| {
+            wire::open(b, BOp::Zone, &[("k", "output")]);
+            em(b, "strong", "p");
+            for c in 0..200 {
+                b.extend_from_slice(["\x1b[31m\u{200b}", "\x1b[32m\u{200b}"][c % 2].as_bytes());
+            }
+            b.extend_from_slice(b"\x1b[0m");
+            b.extend_from_slice("word ".repeat(40).as_bytes());
+            b.extend_from_slice(b"\n");
+            wire::close(b, BOp::Zone);
+        });
+        let laid = layout_block(&t.frozen_blocks()[0], 300, &s, &mut gs());
+        let looks = |l: &LaidLine| l.segs.last().map(|r| (r.color, r.face, r.px)).expect("a run");
+        let (first, second) = (looks(&laid.lines[0]), looks(&laid.lines[1]));
+        assert!(laid.lines[0].segs.len() >= 100, "premise: a full line");
+        assert_ne!(first.0, s.ink_prose, "premise: the words there wear the last colour");
+        assert_eq!(second, (s.ink_prose, s.face_body, s.body_px), "and their own on the next line");
+
+        let t = inst_transcript(s.theme.terminal, |b| {
+            wire::open(b, BOp::Zone, &[("k", "prompt")]);
+            for c in 0..200 {
+                wire::open(b, BOp::Obj, &[("type", "path"), ("ref", ["/a", "/b"][c % 2])]);
+                b.extend_from_slice("\u{200b}".as_bytes());
+                wire::close(b, BOp::Obj);
+            }
+            b.extend_from_slice(b"plain\n");
+            wire::close(b, BOp::Zone);
+        });
+        let laid = layout_block(&t.frozen_blocks()[0], 300, &s, &mut gs());
+        let segs = &laid.lines[0].segs;
+        assert!(segs.len() >= 100 && segs[0].obj != 0 && segs[0].obj != segs[1].obj, "premise: objects in turn");
+        let word = segs.last().expect("the word");
+        assert!(word.x_end - word.x > 10 && word.obj == 0, "the word is no object's");
+
+        // An object with a chip has neither it nor its pads past the bound, and both again on the next line.
+        let t = inst_transcript(s.theme.terminal, |b| {
+            wire::open(b, BOp::Zone, &[("k", "output")]);
+            wire::open(b, BOp::Obj, &[("type", "path"), ("ref", "/a")]);
+            for c in 0..200 {
+                b.extend_from_slice(["\x1b[31m ", "\x1b[32m "][c % 2].as_bytes());
+            }
+            b.extend_from_slice("word ".repeat(200).as_bytes());
+            wire::close(b, BOp::Obj);
+            b.extend_from_slice(b"\x1b[0m\n");
+            wire::close(b, BOp::Zone);
+        });
+        let laid = layout_block(&t.frozen_blocks()[0], 1200, &s, &mut gs());
+        let runs = |l: usize| &laid.lines[l].segs;
+        assert!(runs(0).len() >= 200 && runs(0).iter().all(|r| r.chrome == CHROME_OBJ), "premise: chips");
+        let next = &runs(1)[0];
+        assert_eq!((next.chrome, next.obj != 0), (CHROME_OBJ, true), "its own look on the next line");
+        assert_eq!(next.x, runs(0)[0].x, "and its pad");
+        let laid = layout_block(&t.frozen_blocks()[0], 300, &s, &mut gs());
+        let full = laid.lines.iter().position(|l| l.segs.len() as i32 >= 300 / RUN_PX).expect("premise: a full line");
+        let (last, next) = (laid.lines[full].segs.last().expect("a run"), &laid.lines[full + 1].segs[0]);
+        assert_eq!((last.chrome, last.obj), (CHROME_NONE, 0), "nothing of it past the bound");
+        assert_eq!((next.chrome, next.obj != 0), (CHROME_OBJ, true), "its own look after the full line");
+        assert_eq!(next.x, laid.lines[0].segs[0].x, "and its pad");
+    }
+
+    /// Hair spaces have a width, if not a pixel, and a line of them ends where any other does; what has
+    /// none adds nothing to a measured width, tracked or not.
+    #[test]
+    fn slivers_are_measured_as_they_are_laid() {
+        let s = inst_sheet(1280);
+        let t = inst_transcript(s.theme.terminal, |b| {
+            wire::open(b, BOp::Zone, &[("k", "output")]);
+            em(b, "strong", "p");
+            b.extend_from_slice("\u{200a}".repeat(3000).as_bytes());
+            b.extend_from_slice(b"end\n");
+            wire::close(b, BOp::Zone);
+        });
+        let laid = layout_block(&t.frozen_blocks()[0], 300, &s, &mut gs());
+        assert!(laid.lines.len() > 3, "{} lines", laid.lines.len());
+        for l in &laid.lines {
+            for r in &l.segs {
+                assert!(r.x_end <= 300, "a run ends at {}", r.x_end);
+            }
+        }
+        let mut g = gs();
+        let mut width = |t: &str| run_width_fx(&mut g, s.face_body, 32.0, -0.025, t.chars());
+        assert_eq!(width("n\u{ad}n\u{200b}n"), width("nnn"));
+        assert!(width("nnn") < 3 * width("n") + 1, "premise: a width");
     }
 
     /// 7.2: an SGR italic takes the true Italic cell in a mono run and the

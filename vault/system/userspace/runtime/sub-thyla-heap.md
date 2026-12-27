@@ -112,10 +112,11 @@ the heap costs, and what is committed and unused is what dlmalloc holds unused: 
 
 The ballast is `ahead` bytes behind the latest reservation's bump, committed and in nobody's hands. A carve commits as
 much behind it as it takes in front, so the ballast moves on with the bump; when that is refused, the bump moves into it and
-no call is made. So no other program of the account can have the memory in between, which it could while a used
+no call is made. A piece larger than the ballast is had from both: the kernel is asked for what the ballast lacks of it. So no other program of the account can have the memory in between, which it could while a used
 ballast went back to the kernel (S29-636). A trim fills it up to `want` first and decommits the rest. A new reservation
-commits a ballast of its own before the old one's goes back, or has none if there is no room. It is laid `LAY_STEP` at a time, each in
-one hold of the lock; one that is refused half way is cut to what it was. Its size is the block it is for and 128 KiB: dlmalloc asks for up to 64 KiB more than a
+commits a ballast of its own before the old one's goes back. If there is no room for the block and a ballast, the old one stays and the reservation is
+refused; only for a block that is larger than the ballast, and that the program needs (`spare` is not set), is it opened without one. The ballast is laid `LAY_STEP` at a time, each in
+one hold of the lock; when a step is refused, what the ones before it laid goes back. Its size is the block it is for and 128 KiB: dlmalloc asks for up to 64 KiB more than a
 block, and keeps up to as much at its end after a trim. Its memory may have been a segment's before, so dlmalloc is told that nothing is
 zero (`allocates_zeros`), and a large block from there is cleared for who asks for zeros. A program that wants to go on
 asks `ballast_used()` where nothing is borrowed, gives up what it can and asks for what lacks; Halcyon's session is the
@@ -181,8 +182,8 @@ through repeated trims.
 - A refused reservation: a carve asks again at half, down to its own size, then
   returns nothing, and dlmalloc's `malloc` returns null; a direct block returns
   null at once.
-- A refused commit: the ballast goes if there is one and the kernel is asked once more; then the carve or
-  the direct block is refused as a refused reservation is, and the ballast is laid again if there is room for it.
+- A refused commit: the bump moves into the ballast if there is one; a direct block that is refused comes from dlmalloc, and so from the ballast too.
+  What neither has is refused as a refused reservation is.
 - A refused decommit: `free_part` returns false, dlmalloc keeps the segment's
   size, and the bump stays. The memory is kept, not lost.
 - A refused detach: the reservation or direct block stays in the table and the

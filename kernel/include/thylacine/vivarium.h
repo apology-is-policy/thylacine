@@ -663,10 +663,11 @@ enum {
 // has an argument of its own in vivarium.c, and setreuid, which has no row.
 //
 // SYS_VECTOR_IO lands at 146 (operator vote 225), over setuid, whose argument is
-// setgid's. The lowest row still argued by the ceiling is setpgid (154).
+// setgid's.
 //
-// SYS_BURROW_COMMIT lands at 148 (operator vote 2026-12-26), over getresuid; 147 and 148
-// have no rows, so the argument is SYS_CLAIM's.
+// SYS_SRV_PEER_CHILD lands at 147 (operator vote 238), over setresuid, and SYS_BURROW_COMMIT
+// at 148 (operator vote 2026-12-26), over getresuid. Neither has a row; their arguments are in
+// vivarium.c. The lowest row still argued by the ceiling is setpgid (154).
 #define VIV_NATIVE_CEILING 148
 
 // -----------------------------------------------------------------------------

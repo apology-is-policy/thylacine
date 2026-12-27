@@ -407,8 +407,8 @@ struct vma_gone {
 //   - a fork's copy stands on a list that does not change, so nothing leaves while it runs
 //     (burrow_leaving_finish).
 // With no struct for a part, that part is released in the hold. A device window never
-// leaves: its claim is free when the unmap returns. Its leaves go in the hold, and past
-// GONE_TABLES the tables they empty after it.
+// leaves: its claim is free when the unmap returns. Its leaves go in the hold, those that
+// burrow_unmap_ahead has left of them, and past GONE_TABLES the tables they empty after it.
 #define GONE_TABLES 64u
 //
 // *out is written on every path. Caller holds as->lock, then calls burrow_gone_end.

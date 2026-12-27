@@ -619,8 +619,10 @@ the payer one page while it sleeps, under a three-page window: it lands),
 
 ### Shared anonymous memory: the payer pays the mint, a sharer pays its leaf (2026-11-14; operator votes 117 + 119)
 
-A waterhole has no arm: its leaves are all there from the map to the unmap
-([[sub-kernel-waterhole]]), so the peer probe answers whatever the prot admits.
+An eager block, a device's window, a DMA buffer, host memory and a waterhole share one arm, which asks
+`burrow_pages_there` ([[sub-kernel-burrow]]) for the page and its attribute. Their leaves are there from the map on
+(`burrow_fill`), so the peer probe answers whatever the prot admits, and what reaches the arm is a page that exec mapped
+or a leaf that a protect or an unmap took out.
 
 The `BURROW_TYPE_ANON_SHARED` arm is demand-zero like lazy-anonymous and runs
 entirely under the held `as->lock` (no slow path), with three differences.

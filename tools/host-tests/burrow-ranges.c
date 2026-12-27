@@ -25,6 +25,9 @@
 //   - a commit puts in all of its range, in pieces of 256 pages, or is refused; it takes for
 //     that what the touches would and not a page more, in one payment; what it holds meanwhile
 //     is paid for and is nobody else's; refused, it had charged the space for no moment;
+//   - memory that a call makes with its leaves has all of them, piece by piece and whatever a
+//     sibling has cut from it meanwhile; refused, nothing of it is left, and what a sibling
+//     has put between its pieces is;
 //   - a space that a fork copies stands still: a call that would change it, or a touch that
 //     needs a leaf, changes nothing. A store through a leaf that is still there goes on, and
 //     the child has the memory as it is at the copy's end;
@@ -36,6 +39,7 @@
 
 #define WINDOWS
 #define COMMITS
+#define BLOCKS
 #include "burrow-machine.h"
 #include <thylacine/dma_handle.h>
 
@@ -74,8 +78,6 @@ static struct { struct Burrow *burrow; int space; } g_pin[PINS];
 static struct { struct Burrow *burrow; int space; u32 pages; bool copy; } g_block[4096];
 static u32 g_nblocks;
 static void block(struct Burrow *b, int s, bool copy) {
-    for (u32 k = 0; k < g_nblocks; k++)             // a dead one's address, used again
-        if (g_block[k].burrow == b && (!copy || g_block[k].space == s)) g_block[k].burrow = NULL;
     u32 k = 0;
     while (k < g_nblocks && g_block[k].burrow) k++;
     if (k == sizeof(g_block) / sizeof(g_block[0])) FAIL("too many blocks");
@@ -84,6 +86,10 @@ static void block(struct Burrow *b, int s, bool copy) {
     g_block[k].space  = s;
     g_block[k].pages  = (u32)burrow_backing_pages(b->size);
     g_block[k].copy   = copy;
+}
+// Its address may soon be that of memory of another kind, which nobody pays for as a block.
+static void block_gone(const void *p) {
+    for (u32 k = 0; k < g_nblocks; k++) if (g_block[k].burrow == p) g_block[k].burrow = NULL;
 }
 
 static u64 addr(u32 i)  { return WIN_LO + (u64)i * PAGE_SIZE; }
@@ -285,6 +291,7 @@ static u32 look_at_mappings(int s, const char *when, u32 *shared_in, u32 *pays) 
     return n;
 }
 
+static bool is_made(const struct Burrow *b);
 static void look(int s, const char *when) {
     struct AddrSpace *as = g_proc[s]->as;
     u32 shared_in = 0, pays = 0;
@@ -324,6 +331,7 @@ static void look(int s, const char *when) {
         if (!g_block[k].burrow || g_block[k].space != s) continue;
         bool has = seen(g_block[k].burrow);
         for (u32 q = 0; q < PINS && !g_block[k].copy; q++) has |= g_pin[q].burrow == g_block[k].burrow;
+        has |= !g_block[k].copy && is_made(g_block[k].burrow);
         if (has) pays += g_block[k].pages;
         else     g_block[k].burrow = NULL;
     }
@@ -338,8 +346,9 @@ static void look(int s, const char *when) {
 
 // ---- Calls in progress ----------------------------------------------------------------
 
-// COMMIT looks at its range, and then puts it in: `taken` since it has begun to.
-enum what { UNMAP, RELEASE, MAP_OVER, PROTECT, FORK, COMMIT };
+// COMMIT looks at its range, and then puts it in: `taken` since it has begun to. FILL gives new
+// memory its leaves. `of`: what the call has made, if that goes again when it is refused.
+enum what { UNMAP, RELEASE, MAP_OVER, PROTECT, FORK, COMMIT, FILL };
 struct call {
     int space;
     enum what what;
@@ -348,21 +357,39 @@ struct call {
     bool taken;
     const struct Thread *by;
     const struct user_stock *stock;
+    const struct Burrow *of;
+    u32 undoing;                        // calls beneath it that were
+    bool lent;                          // the kernel takes it back
+    bool undone, left;                  // the call has taken some of `of` out; some was there at the last gap
 };
 static struct call g_call[2 * DEPTH];
+static bool g_made[2 * DEPTH][WIN];     // where `of` was when the lock went last
 static int  g_depth;
 static bool g_alone, g_quiet;           // no sibling has a turn: never, or not now
 static bool g_forked[SPACES];           // some fork of it, or that made it, lives
 static u64  g_stores, g_copy_pauses, g_blocks_forked, g_claims, g_windows, g_ended_inside, g_calls, g_pauses, g_gaps, g_joins, g_forks, g_refused, g_died;
 
 static void any_call(void);
+static void meddle(void);
+static void refused_beside(void);
+static bool g_aims;                     // the next range is that of the call beneath
+static bool g_refuse;                   // the next copy is refused
 
 // What the commits in progress in space `s` have charged it for and not put in yet. False
 // when one of them has not shown its stock.
+// The calls that were refused and undo what they made hold copies off, and have no stock any more.
+static u32 undoing(int s) {
+    const struct AddrSpace *as = g_proc[s]->as;
+    return as->copy_holds - (g_held == as);
+}
 static bool stocks_of(int s, u32 *charged) {
     bool known = true;
-    for (int i = 0; i < g_depth; i++) {
-        if (g_call[i].space != s || g_call[i].what != COMMIT) continue;
+    u32 undo = undoing(s);
+    for (int i = g_depth - 1; i >= 0; i--) {
+        if (g_call[i].space != s) continue;
+        const bool undone = g_call[i].of && undo > g_call[i].undoing;
+        if (g_call[i].of) undo = g_call[i].undoing;     // a block's fill has no stock, and may undo too
+        if (undone || g_call[i].what != COMMIT) continue;
         if (g_call[i].stock) *charged += g_call[i].stock->charged;
         else                 known = false;
     }
@@ -398,6 +425,60 @@ static void leave(int rc) {
     if (rc == -(int)T_E_IO) g_died++;
     else if (rc != 0)       g_refused++;
 }
+static bool is_made(const struct Burrow *b) {
+    for (int i = 0; i < g_depth; i++) if (g_call[i].of == b) return true;
+    return false;
+}
+static bool held_beneath(void) { return g_depth && undoing(g_call[g_depth - 1].space) > 0; }
+static void made_there(const struct call *c) {
+    bool *made = g_made[c - g_call];
+    for (u32 i = index_(c->lo); addr(i) < c->hi; i++) made[i] = false;
+    for (const struct Vma *v = g_proc[c->space]->as->vmas; v; v = v->next)
+        for (u64 va = v->vaddr_start; v->burrow == c->of && va < v->vaddr_end; va += PAGE_SIZE) made[index_(va)] = true;
+}
+// Refused, the call takes out what it had made, and nothing else.
+static void made_gone(struct call *c) {
+    for (u32 i = index_(c->lo); addr(i) < c->hi; i++) {
+        if (!g_made[c - g_call][i] || vma_lookup(g_proc[c->space], addr(i))) continue;
+        g_want[c->space][i] = (struct want){ NOTHING, 0 };
+        c->undone = true;
+    }
+    c->left = false;
+    for (const struct Vma *v = g_proc[c->space]->as->vmas; v; v = v->next) c->left |= v->burrow == c->of;
+}
+// Has every page of [lo, hi) that is left of what the call makes its leaf, with its rights?
+static void is_filled(const struct call *c, u64 lo, u64 hi) {
+    for (const struct Vma *v = g_proc[c->space]->as->vmas; v; v = v->next) {
+        if (v->burrow != c->of || !v->prot) continue;
+        for (u64 va = v->vaddr_start > lo ? v->vaddr_start : lo; va < v->vaddr_end && va < hi; va += PAGE_SIZE) {
+            const struct leaf *l = &g_leaf[c->space][index_(va)];
+            if (!l->page || l->writes != ((v->prot & VMA_PROT_WRITE) != 0)) FAIL("page %u was made without its leaf", index_(va));
+        }
+    }
+}
+static struct call *make(int s, enum what what, u64 lo, u64 hi, const struct Burrow *of) {
+    struct call *c = enter(s, what, lo, hi);
+    c->of      = of;
+    c->undoing = undoing(s);
+    made_there(c);
+    return c;
+}
+static u64 g_filled, g_unmade, g_taken_back;
+static void made(struct call *c, int rc) {
+    if (rc == -(int)T_E_NOMEM) {
+        made_gone(c);
+        for (const struct Vma *v = g_proc[c->space]->as->vmas; v; v = v->next)
+            if (v->burrow == c->of) FAIL("a call was refused, and a piece of what it made is left");
+        g_unmade++;
+    } else if (rc != 0 && rc != -(int)T_E_IO) {
+        FAIL("a call that makes memory answers %d", rc);
+    } else if (c->undone && rc == 0) {
+        FAIL("a call takes out what it made, and answers that it is there");
+    } else if (c->undone && !c->left) {
+        FAIL("a call has taken out all that it made, and answers that some stands");
+    }
+    g_filled += rc == 0;
+}
 static void released(struct call *c, u64 upto) {
     for (u64 va = c->at; va < upto; va += PAGE_SIZE)
         if (g_want[c->space][index_(va)].kind == LAZY) g_want[c->space][index_(va)].word = 0;
@@ -422,7 +503,7 @@ static u32 steps_to(const struct AddrSpace *as, const struct call *c, u64 at) {
 // Can every page of [lo, hi) that is still plain be written?
 static void is_put_in(const struct call *c, u64 lo, u64 hi) {
     for (struct Vma *v = vma_next_overlap_in(g_proc[c->space]->as, lo, hi); v && v->vaddr_start < hi; v = v->next) {
-        if (kind_of(v) != LAZY || !(v->prot & VMA_PROT_WRITE)) continue;
+        if (kind_of(v) != LAZY || !(v->prot & VMA_PROT_WRITE) || (c->of && v->burrow != c->of)) continue;
         for (u64 va = v->vaddr_start > lo ? v->vaddr_start : lo; va < v->vaddr_end && va < hi; va += PAGE_SIZE)
             if (!g_leaf[c->space][index_(va)].page || !g_leaf[c->space][index_(va)].writes)
                 FAIL("a commit has passed page %u, which no write is admitted to", index_(va));
@@ -436,7 +517,16 @@ static void paused(struct AddrSpace *as, u64 at) {
     struct call *c = &g_call[g_depth - 1];
     if (g_locks)                  FAIL("a pause under a lock");
     if (space_of(as) != c->space) FAIL("a pause of another space's");
-    if (c->what == COMMIT) {
+    if (c->of && !at) {                 // it waits for another's unmap, or is refused and undoes
+        c->stock = NULL;
+        made_gone(c);
+        g_gaps++;
+    } else if (c->what == FILL) {
+        if (at != c->at + (u64)SCHED_LOOP_STRIDE * PAGE_SIZE || at >= c->hi) FAIL("a fill's piece is of another size");
+        is_filled(c, c->at, at);
+        c->at = at;
+        g_pauses++;
+    } else if (c->what == COMMIT) {
         if (at <= c->at && !c->taken) { c->taken = true; c->at = c->lo; }
         if (at != c->at + (u64)SCHED_LOOP_STRIDE * PAGE_SIZE || at >= c->hi) FAIL("a commit's piece is of another size");
         if (c->taken) is_put_in(c, c->at, at);
@@ -463,7 +553,12 @@ static void paused(struct AddrSpace *as, u64 at) {
         g_gaps++;
     }
     look(c->space, at ? "at a pause" : "at a gap");
-    if (!g_alone && !g_quiet && g_depth < DEPTH) siblings(4, any_call);
+    if (!g_alone && !g_quiet && g_depth < DEPTH) {
+        siblings(4, any_call);
+        if (c->of || c->lent) siblings(5, meddle);
+        if (c->what == UNMAP && c->taken && !at) siblings(4, refused_beside);
+    }
+    if (c->of) made_there(c);
     g_walked = 0;
 }
 
@@ -484,6 +579,7 @@ static void copied(struct AddrSpace *as) {
     if (as->copying != g_thread)                     FAIL("two copies of a space at once");
 }
 
+static void touch(int s, u32 i, bool write);
 static u64 room(int s, u64 length) {
     u64 va;
     return vma_find_gap(g_proc[s], length, WIN_LO, WIN_HI, &va) == 0 ? va : 0;
@@ -523,11 +619,37 @@ static void attach(int s, u32 pages) {
     }
     const u64 va = b ? room(s, length) : 0;
     const bool mapped = va && burrow_map(p, b, va, length, VMA_PROT_RW) == 0;
-    if (mapped) { burrow_charge_record(b, p, pays); block(b, s, false); }
-    else        addrspace_uncharge_pages(p->as, pays);
-    if (b) burrow_unref(b);
-    spin_unlock(&p->as->lock);
-    if (mapped) want(s, va, va + length, EAGER);
+    if (!mapped) {
+        addrspace_uncharge_pages(p->as, pays);
+        if (b) burrow_unref(b);
+        spin_unlock(&p->as->lock);
+        return;
+    }
+    burrow_charge_record(b, p, pays);
+    block(b, s, false);
+    want(s, va, va + length, EAGER);
+    struct call *c = make(s, FILL, va, va + length, b);
+    const int rc = burrow_fill(p, b, va, length);       // lets the lock go
+    made(c, rc);
+    if (rc == 0) is_filled(c, c->at, va + length);
+    leave(rc);
+    u32 refund = 0;                     // the handle may be the last there is of it
+    (void)burrow_unref_settled(b, p, &refund);
+    if (refund) addrspace_uncharge_pages(p->as, refund);
+}
+
+// The leaves of a run of pages (arch/arm64/mmu.c), or a part of them and then no table for more.
+int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
+                         const paddr_t *pa, u32 n, u32 prot, u32 mair_idx) {
+    (void)exempt; (void)mair_idx;
+    if (!g_locks) FAIL("leaves go in without the lock");
+    const struct call *c = &g_call[g_depth - 1];
+    const bool refused = g_no_room && rnd(c->at > c->lo ? 3 : g_no_room) == 0;    // most often in the middle
+    for (u32 i = 0; i < (refused ? n / 2 : n); i++) {
+        leaf_in(space_of(as), index_(vaddr) + i, _g_struct_pages + (pa[i] / PAGE_SIZE - _g_zone_base_pfn), (prot & VMA_PROT_WRITE) != 0);
+        cost(PUT);
+    }
+    return refused ? -1 : 0;
 }
 
 // The page fault of anonymous memory (arch/arm64/fault.c).
@@ -635,7 +757,7 @@ bool userland_put_in(struct Proc *p, struct Vma *v, u64 va, struct user_stock *s
         if (!pg) FAIL("the stock has run out");
         cow_page_set_sole(pg);
         if (pagemap_install_from(&b->pm, &b->lock, slot, pg, stock, &won) != 0) FAIL("the stock has run out of nodes");
-    } else if (pg->cow_share > 1) {
+    } else if ((v->flags & VMA_FLAG_COW) && pg->cow_share > 1) {    // a fork that failed flags nothing
         struct page *copy = user_stock_take(stock, false);
         if (!copy) FAIL("the stock has run out of copies");
         words(copy)[0] = words(pg)[0];
@@ -654,12 +776,23 @@ bool userland_put_in(struct Proc *p, struct Vma *v, u64 va, struct user_stock *s
 
 // A range, half of the time one that a mapping has.
 static void range(int s, u64 *lo, u64 *hi) {
+    // What the call beneath works on, or a part of it.
+    const struct call *c = g_depth ? &g_call[g_depth - 1] : NULL;
+    if (c && c->space == s && c->what != FORK && (g_aims || rnd(3) == 0)) {
+        const u32 from = index_(c->lo), pages = index_(c->hi) - from;
+        const bool whole = rnd(3) == 0;
+        const u32 skip = !whole && rnd(3) ? rnd(pages) : 0;
+        *lo = addr(from + skip);
+        *hi = !whole && rnd(3) ? addr(from + skip + 1 + rnd(pages - skip)) : c->hi;
+        return;
+    }
     u32 at = rnd(WIN), n = 1 + rnd(rnd(4) ? 1400 : 20);
     struct Vma *v = g_proc[s]->as->vmas;
     if (v && rnd(2)) {
         for (u32 k = rnd(12); v->next && k > 0; k--) v = v->next;
         at = index_(v->vaddr_start);
         if (rnd(2)) n = (u32)((v->vaddr_end - v->vaddr_start) / PAGE_SIZE);
+        if (at + n > WIN) n = WIN - at;
         if (rnd(4) == 0 && n > 3) { at++; n -= 2; }
     }
     if (at + n > WIN) n = WIN - at;
@@ -737,6 +870,60 @@ static void commit(int s) {
     if (alone && as->page_peak != as->page_count && g_short == short_ && rc != -(int)T_E_IO)
         FAIL("a commit (%d) has charged the space for %u pages, and it has %u", rc, as->page_peak, as->page_count);
     leave(rc);
+}
+
+// A file's private copy: its pages are there, mapped and paid for, and it has no leaves yet.
+static void own_copy(int s, u32 pages) {
+    struct Proc *p = g_proc[s];
+    const u64 length = (u64)pages * PAGE_SIZE;
+    struct Burrow *b = burrow_create_anon_lazy(length);
+    if (!addrspace_lock_change(p->as)) {
+        if (b) burrow_unref(b);
+        return;
+    }
+    const u64 va = b ? room(s, length) : 0;
+    const bool mapped = va && burrow_map(p, b, va, length, VMA_PROT_RW) == 0;
+    if (mapped) vma_set_prot_max(vma_lookup(p, va), VMA_PROT_RW);
+    spin_unlock(&p->as->lock);
+    if (mapped) {
+        want(s, va, va + length, LAZY);
+        const bool quiet = g_quiet;
+        g_quiet = true;
+        for (u32 i = g_refuse || rnd(2); i < pages; i++) touch(s, index_(va) + i, true);
+        g_quiet = quiet;
+        const u32 budget = p->as->page_budget;
+        if (g_refuse || rnd(3) == 0) p->as->page_budget = p->as->page_count;   // short of the page that it lacks
+        g_refuse = false;
+        (void)leaves_out(p->as, va, va + length, true);
+        const u64 calls = g_calls, ended = g_ended_inside;
+        struct call *c = make(s, COMMIT, va, va + length, b);
+        const int rc = burrow_fill_private(p, b, va, length);
+        p->as->page_budget = budget;
+        if (g_paid) FAIL("a private copy (%d) has paid for %llu pages that nobody has", rc, g_paid);
+        if (rc == 0 && g_calls == calls && g_ended_inside == ended) is_put_in(c, va, va + length);
+        made(c, rc);
+        leave(rc);
+    }
+    if (b) burrow_unref(b);
+}
+
+// Lent memory that the kernel takes out by itself, if it is there still: a close, an undo, the reaper.
+static void take_back(int s) {
+    struct Proc *p = g_proc[s];
+    struct Vma *v = p->as->vmas;
+    for (u32 k = rnd(3); v; v = v->next) if (kind_of(v) == SHARED && k-- == 0) break;
+    if (!v) return;
+    struct Burrow *b = v->burrow;
+    const u64 lo = v->vaddr_start, hi = v->vaddr_end;
+    burrow_ref(b);
+    const u32 by = 1 + rnd(3);
+    for (u32 i = index_(lo); by < 3 && addr(i) < hi; i += by) touch(s, i, false);
+    struct call *c = enter(s, UNMAP, lo, hi);
+    c->lent = true;
+    if (burrow_unmap_made(p, b, lo, hi - lo)) { taken(c); g_taken_back++; }
+    else if (c->taken)                        FAIL("lent memory was taken, and the answer is that it was not there");
+    leave(0);
+    burrow_unref(b);
 }
 
 static void map_over(int s) {
@@ -896,6 +1083,7 @@ static void fork_(int s, int child) {
     if (g_proc[child]) space_end(child);
     struct call *c = enter(s, FORK, 0, USER_VA_TOP);
     struct AddrSpace *as = addrspace_clone(g_proc[s]->as, false);
+    const u32 pauses = c->pauses;               // what is called from here on may use `c`
     leave(as ? 0 : g_dying ? -(int)T_E_IO : -(int)T_E_NOMEM);
     const struct AddrSpace *from = g_proc[s]->as;
     if (from->copying == g_thread) FAIL("a copy has no end");
@@ -927,8 +1115,8 @@ static void fork_(int s, int child) {
         g_blocks_forked++;
     }
     look(child, "in the child");             // what it pays for is part of the work
-    if (c->pauses > work / SCHED_LOOP_STRIDE || c->pauses + 1u < work / (SCHED_LOOP_STRIDE + 8u))
-        FAIL("a fork of %llu steps paused %u times", work, c->pauses);
+    if (pauses > work / SCHED_LOOP_STRIDE || pauses + 1u < work / (SCHED_LOOP_STRIDE + 8u))
+        FAIL("a fork of %llu steps paused %u times", work, pauses);
     g_forks++;
 }
 
@@ -995,6 +1183,7 @@ static void share_in(int s) {
 // close before. An unmap cuts such a mapping, and the pieces share its claim.
 static struct KObj_DMA *g_buffer[4];
 void kobj_dma_ref(struct KObj_DMA *k) { k->ref++; }
+u64 kobj_dma_pa_at(const struct KObj_DMA *k, u64 off) { (void)k; (void)off; FAIL("no window here is filled"); }
 void kobj_dma_unref(struct KObj_DMA *k) {
     if (--k->ref) return;
     retain_object_gone(&k->retain);
@@ -1146,7 +1335,7 @@ static void any_call(void) {
     int s = g_depth && rnd(4) ? g_call[g_depth - 1].space : (int)rnd(SPACES);
     if (!g_proc[s]) s = 0;
     g_calls++;
-    switch (rnd(24)) {
+    switch (rnd(26)) {
     case 0: case 1: case 2:
         (void)reserve(s, rnd(3) ? 1 + rnd(rnd(2) ? 900 : 30) : 256, rnd(5) ? VMA_PROT_RW : VMA_PROT_READ);
         break;
@@ -1175,8 +1364,35 @@ static void any_call(void) {
     case 20: sleeper(s); break;
     case 21: case 22: commit(s); break;
     case 23: hold_copies(s); break;
+    case 24: own_copy(s, 1 + rnd(rnd(3) ? 900 : 9)); break;
+    case 25: take_back(s); break;
     }
     for (int k = 0; k < SPACES; k++) if (g_proc[k]) look(k, "after a call");
+}
+
+// A sibling that knows where the call beneath works: it cuts what is there, takes it, or puts its own in.
+static void meddle(void) {
+    const int s = g_call[g_depth - 1].space;
+    g_calls++;
+    g_aims = true;
+    switch (rnd(5)) {
+    case 0: case 1: protect(s); break;
+    case 2: unmap(s); break;
+    case 3: map_over(s); break;
+    case 4: sleeper(s); break;
+    }
+    g_aims = false;
+    look(s, "after a sibling that knows where");
+}
+
+// A sibling's private copy that is refused, and undoes itself, while the unmap beneath gives back.
+static void refused_beside(void) {
+    const int s = g_call[g_depth - 1].space;
+    g_calls++;
+    g_refuse = true;
+    own_copy(s, 200 + rnd(400));
+    g_refuse = false;
+    look(s, "after a copy that was refused beside an unmap");
 }
 
 static void space_begin(void) {
@@ -1251,9 +1467,9 @@ int main(int argc, char **argv) {
     snprintf(inside, sizeof(inside), ", %llu commits topped up, %llu ended inside another, %llu of them beside a helper, "
              "%llu stores in a copy, %llu waits for a copy", g_topped_up, g_ended_inside, g_let_go, g_stores, g_copy_waits);
     if (!g_alone && rounds >= 40 && g_let_go == 0) FAIL("no unmap ended while another call freed a piece of it");
-    printf("ok: %llu calls, %llu pauses, %llu gaps, %llu joins, %llu commits, %llu forks, %llu blocks forked, %llu refused, "
+    printf("ok: %llu calls, %llu pauses, %llu gaps, %llu joins, %llu commits, %llu filled, %llu made and refused, %llu taken back, %llu forks, %llu blocks forked, %llu refused, "
            "%llu died, %llu lent, %llu windows, %llu claims refused, %llu pauses of a copy, %llu copies held off, %llu rests%s; "
-           "longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_commits, g_forks, g_blocks_forked,
+           "longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_commits, g_filled, g_unmade, g_taken_back, g_forks, g_blocks_forked,
            g_refused, g_died, g_claims, g_windows, g_claims_refused, g_copy_pauses, g_holds_waited, g_rests, g_alone ? "" : inside,
            g_longest[LEAVES], g_longest[FREED], g_longest[STRUCTS]);
     return 0;

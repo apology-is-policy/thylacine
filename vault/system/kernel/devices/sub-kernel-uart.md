@@ -15,7 +15,7 @@ design:
   - "docs/ARCHITECTURE.md section 23.5"
   - "docs/TRUSTED-PATH.md"
 created: 2026-09-06
-updated: 2026-12-25
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -45,8 +45,9 @@ FIFO push, safe under a lock and from IRQ context), armed and cleared by
 `uart_tx_irq_set_enabled` / `uart_tx_irq_clear`, drained synchronously before a
 crash dump and before the end of the machine by `uart_tx_drain_sync`, and probed empty by
 `uart_tx_fifo_empty`. `uart_tx_drain_sync` waits for the shift register too, so that the
-last character is not cut, and answers false when its bound of 50 ms ended the wait. A
-caller that drains in a loop ([[sub-kernel-cons]]) has to stop at the first false.
+last character is not cut, and answers false when its bound of 50 ms ended the wait. That
+alone does not say that nobody reads: while the ring has bytes, the interrupt fills the FIFO
+again. A caller that drains in a loop ([[sub-kernel-cons]]) goes on for two seconds.
 
 The RX path is `uart_rx_init` (bring-up), `uart_irq_handler` (the GIC dispatch
 target for the shared PL011 SPI), and `uart_rx_path_enabled` (tests build only; the #943 regression predicate — RX is live
@@ -205,9 +206,10 @@ loop masks or unmasks.
   spin is the live direct TX path rather than a compatibility shim. The ring
   drain (`uart_tx_try_putc` + the cons TX ring) is the buffered path that did
   land.
-- **The test hooks** (`uart_test_tx_stall`, `uart_selftest_tx_bounded`) live in
-  the production file for access to the static base and PL011 offsets — the same
-  precedent as other test-only hooks in production files.
+- **The test hooks** (`uart_test_tx_stall`, `uart_test_tx_sink` for a wire that takes some
+  bytes in each wait or stands, `uart_selftest_tx_bounded`) live in the production file for
+  access to the static base and PL011 offsets — the same precedent as other test-only hooks in
+  production files. An extinction holds the ring's lock for good, so the sink is off under one.
 
 ## Caveats
 

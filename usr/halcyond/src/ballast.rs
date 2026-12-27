@@ -2,15 +2,19 @@
 //! by itself, from the middle of whatever was refused; here, once in each turn of the loop, the
 //! session finds out, gives up what it can, and asks for what it lacks until it is whole.
 
-/// The least it is.
-pub const LEAST: usize = 2 << 20;
+use libhalcyon::fund;
 
-/// The ballast for a display: what a frame of all its tiles takes when each letter has a colour of its
-/// own. That is some 60 bytes a letter, and one takes more pixels than that. Beside it a frame needs
-/// one page of glyphs, which the session keeps.
+/// The least it is.
+pub const LEAST: usize = fund::OWN as usize;
+
+/// The ballast for a display: what a frame of all its tiles takes at most, whatever the letters and
+/// their colours. A line has a run of 40 bytes for every three pixels at most (`layout::RUN_PX`) and 12
+/// bytes for each letter that has a width, or is a mark over one (`MARK_PX`), and no line is lower than 15 pixels. Beside it a frame needs one
+/// page of glyphs, which the session keeps.
 pub fn bytes_for(w: u32, h: u32) -> usize {
-    (w as usize * h as usize).max(LEAST)
+    fund::frame_bytes(w, h) as usize
 }
+
 /// The pause between the first two looks; each after it is twice as long as the last, up to
 /// `SLOW_PAUSE_NS`.
 pub const FIRST_PAUSE_NS: u64 = 10_000_000;
@@ -50,9 +54,10 @@ impl Ballast {
         2 * self.bytes as u64
     }
 
-    /// `there`: whether it is whole, which it can be again by itself, from what the heap gives up; the
-    /// shortage is over only with `room`, the bytes the account has left and what is there of it.
-    /// `lay` asks for what it lacks of so many bytes.
+    /// `there`: whether it is whole, which it can be again by itself, from what the heap gives up.
+    /// `lay` asks for what it lacks of so many bytes, as soon as `room`, the bytes the account has left and
+    /// what is there of it, is enough: another program may have them next. The shortage is over only with
+    /// twice that.
     pub fn turn(&mut self, there: bool, now: u64, room: impl FnOnce() -> u64, lay: impl FnOnce(usize) -> bool) -> Turn {
         let Some((at, pause)) = self.look else {
             if there {
@@ -66,7 +71,8 @@ impl Ballast {
         if now < at {
             return Turn::Same;
         }
-        if room() >= self.room() && lay(self.bytes) {
+        let room = room();
+        if room >= self.bytes as u64 && lay(self.bytes) && room >= self.room() {
             self.look = None;
             self.since = Some(now);
             return Turn::Back;
@@ -121,13 +127,18 @@ mod tests {
         let mut pauses = alloc::vec::Vec::new();
         for _ in 0..11 {
             assert_eq!(b.deadline(false, now), Some(now));
-            assert_eq!(b.turn(false, now, || ROOM - 1, |_| panic!("laid without room")), Turn::Same);
+            assert_eq!(b.turn(false, now, || LEAST as u64 - 1, |_| panic!("laid without room")), Turn::Same);
             let next = b.deadline(false, now).unwrap();
             assert_eq!(b.turn(false, next - 1, never, |_| panic!("laid")), Turn::Same, "before its time");
             pauses.push((next - now) / 1_000_000);
             now = next;
         }
         assert_eq!(pauses, [10, 20, 40, 80, 160, 320, 640, 1280, 2000, 2000, 2000]);
+        // With room for it and no more it is laid, and the histories stand still.
+        let mut laid = 0;
+        assert_eq!(b.turn(false, now, || ROOM - 1, |n| { laid = n; true }), Turn::Same);
+        assert!(laid == LEAST && b.used());
+        now += SLOW_PAUSE_NS;
         // A refusal of the ballast itself is one more pause.
         assert_eq!(b.turn(false, now, || ROOM, |_| false), Turn::Same);
         assert!(b.used());
@@ -164,7 +175,7 @@ mod tests {
     fn one_that_is_whole_again_by_itself_is_back_only_with_room() {
         let mut b = Ballast::new(LEAST, true, 0);
         assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
-        assert_eq!(b.turn(true, 60 * S, || ROOM - 1, |_| panic!("laid")), Turn::Same, "the histories stand still");
+        assert_eq!(b.turn(true, 60 * S, || ROOM - 1, |_| true), Turn::Same, "the histories stand still");
         assert_eq!(b.deadline(true, 60 * S), Some(60 * S + FIRST_PAUSE_NS), "and the loop does not spin over it");
         let next = b.deadline(true, 60 * S).unwrap();
         assert_eq!(b.turn(true, next, || ROOM, |_| true), Turn::Back);
@@ -173,13 +184,26 @@ mod tests {
 
     #[test]
     fn a_large_display_has_a_larger_one() {
-        assert_eq!([bytes_for(1280, 800), bytes_for(1920, 1080)], [LEAST; 2]);
-        assert_eq!(bytes_for(3840, 2160), 8_294_400);
+        assert_eq!([bytes_for(1280, 800), bytes_for(1920, 1080), bytes_for(3840, 2160)], [LEAST, 3_110_400, 12_441_600]);
         let mut b = Ballast::new(bytes_for(3840, 2160), true, 0);
         assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
-        assert_eq!(b.turn(false, 60 * S, || 16_588_799, |_| panic!("laid without room")), Turn::Same);
+        assert_eq!(b.turn(false, 60 * S, || 12_441_599, |_| panic!("laid without room")), Turn::Same);
         let next = b.deadline(false, 60 * S).unwrap();
-        assert_eq!(b.turn(false, next, || 16_588_800, |n| n == 8_294_400), Turn::Back);
+        assert_eq!(b.turn(false, next, || 24_883_200, |n| n == 12_441_600), Turn::Back);
+    }
+
+    /// Whatever window was granted, a ballast that is used after that is whole again from what the window
+    /// left, on every display: with less a shortage would last until something closes.
+    #[test]
+    fn a_window_leaves_room_for_the_ballast_to_come_back() {
+        for (w, h) in [(1280, 800), (1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320)] {
+            let keep = fund::Keep::on(w, h, 100);
+            let left = fund::Leaves::Most.of(keep, w, h) - fund::table_bytes(w, h);
+            let mut b = Ballast::new(bytes_for(w, h), true, 0);
+            let room = left + b.bytes as u64;
+            assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
+            assert_eq!(b.turn(false, 60 * S, || room, |_| true), Turn::Back, "{w}x{h}");
+        }
     }
 
     #[test]

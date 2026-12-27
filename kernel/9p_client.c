@@ -19,7 +19,6 @@
 #include <thylacine/thread.h>
 
 #include "../arch/arm64/timer.h"  // timer_now_ns: when to ask for memory again
-#include "../arch/arm64/uart.h"   // #210: the bounded ownerless-frame log
 #include <thylacine/types.h>
 
 #include "../mm/slub.h"
@@ -474,6 +473,31 @@ static void client_orphan_fid_locked(struct p9_client *c, u32 fid, bool exempt) 
         c->orphan_kept++;
 }
 
+// Said once for a session: the server is at fault, or the session is going. Apart, as
+// say_ownerless is. False: the console had no room, and nothing was said.
+static bool __attribute__((noinline)) say_share_kept(u64 share_id) {
+    u8 bytes[96];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, "9p: a late share stays with its server, id=");
+    cons_diag_line_putdec(&l, share_id);
+    cons_diag_line_puts(&l, "\n");
+    return cons_diag_line_emit_serial(&l);
+}
+
+// A share the server made for an op whose owner is gone. The registry has one entry for
+// it, of the few there are for the whole system, and the server may never hear that nobody
+// came. c->lock HELD; the sink does not sleep.
+static void client_orphan_share_locked(struct p9_client *c, u64 share_id) {
+    if (share_id == 0 || c->server_stripes == 0) return;    // nobody's server has no share
+    if (c->share_sink && c->share_sink(c->share_sink_arg, share_id) == 0) {
+        c->shares_handed++;
+        return;
+    }
+    c->shares_kept++;
+    if (!c->share_told) c->share_told = say_share_kept(share_id);
+}
+
 // Demux one received frame (in c->transport.recv_buf, `len` bytes) to its owner.
 // c->lock HELD. An OWNED frame is applied HERE (ARCH 21.11 part 4): a sync
 // owner's is applied into its `out` and `into`, an async
@@ -557,6 +581,21 @@ static void client_apply_reply_locked(struct p9_client *c, struct p9_rpc *rpc, s
     }
     if (rpc->apply_rc == 0) client_fill_into_locked(rpc);
     if (rpc->apply_rc < 0) client_mark_dead_locked(c, false);
+}
+
+// Apart, so that its bytes are not on the stack of the chain that carries every frame.
+static bool __attribute__((noinline)) say_ownerless(u32 tag, u32 type, u64 orphans) {
+    u8 bytes[96];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, "9p: ownerless frame tag=");
+    cons_diag_line_putdec(&l, tag);
+    cons_diag_line_puts(&l, " type=");
+    cons_diag_line_putdec(&l, type);
+    cons_diag_line_puts(&l, " orphans=");
+    cons_diag_line_putdec(&l, orphans);
+    cons_diag_line_puts(&l, "\n");
+    return cons_diag_line_emit_serial(&l);
 }
 
 static void demux_frame_locked(struct p9_client *c, size_t len) {
@@ -678,7 +717,8 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
         // (`abandoned`: no Tflush could be staged or sent) is the same flow,
         // and its late reply is what frees the tag. Session state read under c->lock (every session
         // mutation on this client runs lock-held). A late walk reply binds its
-        // new fid (flush(5)), which goes to the closer. An awaiting_flush tag
+        // new fid (flush(5)), which goes to the closer; so does the share that a
+        // late Rweft names. An awaiting_flush tag
         // absorbs any reply; only an abandoned op's can fail, and one that
         // fails bound nothing and may not have filled in the result.
         c->demux_orphan_late++;
@@ -687,8 +727,10 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
         // one is coming, finds nothing more to do.
         bool forget = te->mutates;
         te->mutates = false;
-        if (ownerless_dispatch_locked(c, len, &discard) == 0)
+        if (ownerless_dispatch_locked(c, len, &discard) == 0) {
             client_orphan_fid_locked(c, discard.bound_new_fid, discard.bound_exempt);
+            client_orphan_share_locked(c, discard.weft_geom.share_id);
+        }
         if (forget) larder_forget_all(&c->larder);
     } else {
         // #210: the ownerless discard is no longer silent. With all three
@@ -696,19 +738,11 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
         // living mechanism accounts for — a misroute, tag corruption, or a
         // genuine loss surfacing. Zero on every healthy boot (the full
         // suite, death flows included, is the witness). Bounded to the
-        // first few per client so a storm cannot flood the console (uart
-        // TX is lockless-bounded and cons never re-enters c->lock, so
-        // printing lock-held is safe).
+        // first few per client so a storm cannot flood the console (the push
+        // into its ring never waits and takes only leaf locks, so printing
+        // lock-held is safe).
         c->demux_orphan++;
-        if (c->demux_orphan <= 4) {
-            uart_puts("9p: ownerless frame tag=");
-            uart_putdec(tag);
-            uart_puts(" type=");
-            uart_putdec(type);
-            uart_puts(" orphans=");
-            uart_putdec(c->demux_orphan);
-            uart_puts("\n");
-        }
+        if (c->demux_orphan_told < 4 && say_ownerless(tag, type, c->demux_orphan)) c->demux_orphan_told++;
         struct p9_dispatch_result discard;
         (void)p9_session_dispatch_rmsg(&c->session, c->transport.recv_buf,
                                        len, &discard);
@@ -2214,6 +2248,11 @@ static int p9_client_init_storage(struct p9_client *c,
     c->orphan_sink_arg = NULL;
     c->orphan_handed   = 0;
     c->orphan_kept     = 0;
+    c->share_sink      = NULL;
+    c->share_sink_arg  = NULL;
+    c->shares_handed   = 0;
+    c->shares_kept     = 0;
+    c->share_told      = false;
     c->out_buf     = c->out_buf_inline;
     c->out_buf_cap = P9_CLIENT_OUT_BUF_MAX;
     c->out_buf_owned = false;
@@ -2239,6 +2278,7 @@ static int p9_client_init_storage(struct p9_client *c,
     c->frames_rx          = 0;     // #210 demux counters (explicit for the
     c->demux_owned        = 0;     // destroy->init recycled-client shape,
     c->demux_orphan       = 0;     // same reason as the cache-mode flags)
+    c->demux_orphan_told  = 0;
     c->demux_orphan_clunk = 0;
     c->demux_orphan_flush = 0;
     c->demux_orphan_late  = 0;
@@ -3314,6 +3354,15 @@ void p9_client_set_orphan_sink(struct p9_client *c, p9_orphan_sink_fn fn,
     client_lock(c);
     c->orphan_sink     = fn;
     c->orphan_sink_arg = arg;
+    client_unlock(c);
+}
+
+void p9_client_set_share_sink(struct p9_client *c, p9_share_sink_fn fn, void *arg) {
+    if (!c) return;
+    if (c->magic != P9_CLIENT_MAGIC) return;
+    client_lock(c);
+    c->share_sink     = fn;
+    c->share_sink_arg = arg;
     client_unlock(c);
 }
 

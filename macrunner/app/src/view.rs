@@ -326,7 +326,34 @@ const MAX_POINTER_POINTS: f64 = 256.0;
 pub const TITLE: &str = "Thylacine";
 // While the pointer is captured the window says how to get it back.
 pub const LEAVING_TITLE: &str = "Thylacine \u{2014} shutting down";
+/// Until a version that was just put in asks for a name.
+pub const UPDATED_TITLE: &str = "Thylacine \u{2014} starting its new version";
 const CAPTURED_TITLE: &str = "Thylacine \u{2014} \u{2303}\u{2318}G gives the pointer back";
+
+/// What a person is told once the machine runs, if it is not as they left it: why it did not go on from where it
+/// was, and why their system has its old version still. In one message, for a second one would take the first away.
+pub fn began(anew: Option<&str>, not_updated: Option<&str>) -> Option<(&'static str, String)> {
+    let anew = anew.map(|why| {
+        format!(
+            "It was saved as it was when you closed its window, and could not go on from there: {why}.\n\n\
+             Your files are there as they were last written to the disk. What was open and not saved is lost."
+        )
+    });
+    const AS_IT_WAS: &str =
+        "The system starts with the version it had. The next time it starts, the update is tried again.";
+    match (anew, not_updated) {
+        (None, None) => None,
+        (Some(anew), None) => Some(("Thylacine started from the beginning", anew)),
+        (None, Some(why)) => Some((
+            "Thylacine could not update your system",
+            format!("{why}\n\n{AS_IT_WAS}"),
+        )),
+        (Some(anew), Some(why)) => Some((
+            "Thylacine started from the beginning",
+            format!("{anew}\n\nIt could not update your system either: {why}\n\n{AS_IT_WAS}"),
+        )),
+    }
+}
 
 // The whole guest pixels in a move of `points`, where a guest pixel takes `scale` points of the
 // view. What is left over is kept in `carry` for the next move, so that slow motion is not lost.
@@ -2650,9 +2677,9 @@ impl GuestView {
 #[cfg(test)]
 mod tests {
     use super::{
-        button_code, fit, guest_motion, guest_pixel, lag_said, notches, place, pointer_scale,
-        replace, stale_at, stamp, uptime, Lag, Renderer, Stats, Way, LAG_MOST, LAG_SPAN,
-        STALE_WITHIN,
+        began, button_code, fit, guest_motion, guest_pixel, lag_said, notches, place,
+        pointer_scale, replace, stale_at, stamp, uptime, Lag, Renderer, Stats, Way, LAG_MOST,
+        LAG_SPAN, STALE_WITHIN,
     };
     use crate::display::{pixels, Display, Order, Pointer, Rect};
     use objc2::runtime::ProtocolObject;
@@ -3759,6 +3786,30 @@ mod tests {
         for y in 0..8 {
             for x in 0..16 {
                 assert_eq!(px[(y * 16 + x) as usize * 4..][..4], own(x, y), "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_message_has_all_that_a_start_has_to_tell() {
+        assert_eq!(began(None, None), None);
+        for (anew, not_updated) in [
+            (Some("the first why"), None),
+            (None, Some("the second why")),
+            (Some("the first why"), Some("the second why")),
+        ] {
+            let (what, why) = began(anew, not_updated).unwrap();
+            let first = match anew {
+                Some(_) => "Thylacine started from the beginning",
+                None => "Thylacine could not update your system",
+            };
+            assert_eq!(what, first);
+            for (said, words) in [
+                (anew, "not saved is lost"),
+                (not_updated, "the version it had"),
+            ] {
+                assert_eq!(why.contains(words), said.is_some(), "{why}");
+                assert!(why.contains(said.unwrap_or_default()), "{why}");
             }
         }
     }

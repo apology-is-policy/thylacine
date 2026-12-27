@@ -18,7 +18,7 @@ design:
   - "docs/ASYNC-SERVICE-ABI.md"
   - "docs/ASYNC-SERVICE-BUFFERS.md"
 created: 2026-10-12
-updated: 2026-12-24
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -64,7 +64,7 @@ refused setup charges nothing.
   - -EINVAL: geometry or Proc;
   - -EBUSY: the address space is shared, or its private-ring guard count would
     wrap;
-  - -ENOMEM: budget or allocation.
+  - -ENOMEM: budget or allocation; from the setup itself also a page table of the mapping.
 
   A thread-budget refusal starting the executor is -EAGAIN, and a full handle
   table is -EMFILE, and one that cannot grow for want of memory -ENOMEM.
@@ -88,7 +88,10 @@ refused setup charges nothing.
 which charges the ring's pages with its metadata and records that charge on the
 ring Burrow. It then maps the ring and tags the VMA `VMA_FLAG_PRIVATE_RING` in
 one `as->lock` hold, so no clone can see the mapping untagged: fork omits a
-tagged VMA, and exec closes the ring. Next it starts the executor
+tagged VMA, and exec closes the ring. The ring's last-level page table entries go in
+next (`burrow_fill`, [[sub-kernel-burrow]]), so that no touch of the ring needs memory:
+a refused page table is -ENOMEM, and takes the mapping out by itself (witness, in the
+qualification image: `loom.private_setup_rollback_identity`, its last step). Then it starts the executor
 (`loom_private_start_executor(l, p)`), whose charge counts against the Proc's
 thread budget beside its live threads, as the public SQPOLL charge does
 ([[sub-kernel-proc]]), and whose stack and slot are charged to `p`'s share of

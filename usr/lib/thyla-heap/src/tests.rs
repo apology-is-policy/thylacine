@@ -909,6 +909,22 @@ fn a_block_too_large_for_the_ballast_takes_none_of_it() {
 }
 
 #[test]
+fn a_large_block_has_what_the_system_has_and_the_ballast_together() {
+    let (m, h) = heap(16 * MIB);
+    assert!(h.lay_ballast(2 * MIB));
+    m.leave(MIB);
+    let had = h.ballast();
+    let l = |size| Layout::from_size_align(size, 8).unwrap();
+    assert!(unsafe { h.alloc(l(4 * MIB)) }.is_null() && h.alloc_spare(l(5 * MIB / 2)).is_null());
+    assert_eq!((h.ballast(), h.footprint()), (had, m.cost()), "a refusal takes nothing of it");
+    let p = unsafe { h.alloc(l(5 * MIB / 2)) };
+    assert!(!p.is_null() && h.ballast_used());
+    unsafe { p.write_bytes(7, 5 * MIB / 2) };
+    assert_eq!(h.footprint(), m.cost());
+    m.assert_uncommitted_untouched();
+}
+
+#[test]
 fn a_ballast_takes_another_size_and_moves_with_the_heap() {
     let (m, h) = heap(4 * MIB);
     let l = Layout::from_size_align(60 * KIB, 8).unwrap();
@@ -916,34 +932,50 @@ fn a_ballast_takes_another_size_and_moves_with_the_heap() {
         assert!(h.lay_ballast(size));
         assert_eq!((h.ballast(), h.footprint(), m.cost()), (size + BESIDE, size + BESIDE, size + BESIDE));
     }
-    // Past the end of the reservation, and at that moment there is room for the block alone.
     let mut held = Vec::new();
+    let mut take = |l: Layout| {
+        let p = unsafe { h.alloc(l) };
+        assert!(!p.is_null() && h.footprint() == m.cost());
+        held.push((p, l));
+    };
     for reservations in [2, 3] {
         while h.reservations() < reservations {
-            held.push(unsafe { h.alloc(l) });
-            assert!(!h.ballast_used() && h.footprint() == m.cost(), "after {} blocks", held.len());
+            take(l);
+            assert!(!h.ballast_used());
         }
     }
-    while m.reserves.load(Ordering::SeqCst) == 3 {
-        m.leave(GRANULE);
-        held.push(unsafe { h.alloc(l) });
-        assert!(!held.last().unwrap().is_null() && h.footprint() == m.cost());
-    }
-    assert_eq!((h.reservations(), h.ballast(), h.ballast_used()), (4, 0, true), "the old one's went back");
+    // Past the end of the reservation there is room for a block, but not for the ballast too.
+    let fill = |take: &mut dyn FnMut(Layout)| {
+        let asked = m.reserves.load(Ordering::SeqCst);
+        while m.reserves.load(Ordering::SeqCst) == asked {
+            m.leave(GRANULE);
+            take(l);
+        }
+    };
+    fill(&mut take);
+    let had = MIB + BESIDE - GRANULE;
+    assert_eq!((h.reservations(), h.ballast()), (3, had), "the block comes from it, and the rest of it stays");
+    let larger = Layout::from_size_align(120 * KIB, 8).unwrap();
+    m.leave(2 * GRANULE);
+    assert!(h.alloc_spare(larger).is_null(), "there is no room for both");
+    assert!(!h.lay_ballast(2 * MIB), "nor for a larger one");
+    assert_eq!((h.reservations(), h.ballast(), h.footprint()), (3, had, m.cost()));
     m.limit.store(usize::MAX, Ordering::SeqCst);
     assert!(h.lay_ballast(MIB) && !h.ballast_used());
-    // Without room for the block there is no new reservation, and the old one's ballast has it.
-    while m.reserves.load(Ordering::SeqCst) == 4 {
-        m.leave(GRANULE);
-        if h.ballast_used() {
-            m.limit.store(usize::MAX, Ordering::SeqCst);
-            assert!(h.lay_ballast(MIB));
-            m.leave(0);
-        }
-        held.push(unsafe { h.alloc(l) });
-        assert!(!held.last().unwrap().is_null() && h.footprint() == m.cost());
+    assert_eq!((h.reservations(), h.ballast(), h.footprint()), (4, MIB + BESIDE, m.cost()), "it has moved");
+    // One that is too small for the block goes, when there is room for the block alone.
+    fill(&mut take);
+    while h.ballast() > GRANULE {
+        m.leave(0);
+        take(l);
     }
-    for p in held {
+    assert_eq!((h.reservations(), h.ballast()), (4, GRANULE));
+    m.leave(2 * GRANULE);
+    assert!(h.alloc_spare(larger).is_null(), "but not for a block that can be done without");
+    assert_eq!((h.reservations(), h.ballast(), h.footprint()), (4, GRANULE, m.cost()));
+    take(larger);
+    assert_eq!((h.reservations(), h.ballast(), h.ballast_used()), (5, 0, true));
+    for (p, l) in held {
         unsafe { h.dealloc(p, l) };
     }
     h.trim();

@@ -1815,10 +1815,10 @@ impl Net {
                 // public slot and Weft mapping are released immediately.
                 let proto = self.slots[i].proto;
                 // Capture the Weft ring (if any) before the slot is cleared, so
-                // we can detach netd's mapping (drop netd's #847 mapping ref) --
-                // the netd half of ShareBoundedByFlow (Weft-6). The registration
-                // pin transferred to the kernel at the guest's claim (dropped at
-                // the guest's dev9p_close); netd only owns its own mapping.
+                // we can let go of netd's half of it (ShareBoundedByFlow, Weft-6):
+                // its own mapping (the #847 mapping ref), and the share, if no guest
+                // came for it. At a guest's claim the registration pin becomes the
+                // kernel's, which drops it at the guest's dev9p_close.
                 let weft = self.slots[i].weft;
                 if proto == PROTO_TCP {
                     self.tcp_drop(n);
@@ -1835,9 +1835,12 @@ impl Net {
                     self.udp.close(n);
                 }
                 if let Some(w) = weft {
-                    // SYS_BURROW_DETACH netd's own ring mapping. ring_size is
+                    // The share first: one that is not claimed would keep the ring, and
+                    // an entry of the few there are for the whole system, as long as netd
+                    // runs. Of a claimed one there is nothing to take back. ring_size is
                     // page-aligned (== the attach mapped size), so it matches.
                     unsafe {
+                        let _ = libthyla_rs::t_weft_unshare(w.share_id);
                         let _ = libthyla_rs::t_burrow_detach(w.ring_va, w.ring_size);
                     }
                 }

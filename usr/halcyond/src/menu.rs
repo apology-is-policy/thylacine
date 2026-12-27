@@ -21,7 +21,7 @@ use beacon::verbs::{expand, is_internal, rules_for, Rule};
 use cartoon::{Cartoon, Op};
 
 use crate::chrome::NAME_PX;
-use crate::layout::{LaidBlock, Sheet};
+use crate::layout::{run_width, LaidBlock, Sheet};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
 use crate::select::{FlatRow, Rows};
 use crate::transcript::{Block, Item, TCell, Transcript};
@@ -144,7 +144,8 @@ pub fn step_run_with(
 }
 
 /// The run's pixel rect within a laid block (block-relative): the union of
-/// its segs across the (possibly wrapped) lines of its item/row. None when
+/// its segs across the (possibly wrapped) lines of its item/row. One that is
+/// right of the tile has no seg: it is at the edge, without a width. None when
 /// the run laid nothing (evicted / clipped away).
 pub fn run_rect(
     laid: &LaidBlock,
@@ -153,9 +154,13 @@ pub fn run_rect(
     obj: u16,
 ) -> Option<(i32, i32, i32, i32)> {
     let mut acc: Option<(i32, i32, i32, i32)> = None; // x0, y0, x1, y1
+    let mut cut = None;
     for line in laid.lines.iter() {
         if line.src_item != item || line.src_row != row {
             continue;
+        }
+        if line.cut.from < line.cut.to {
+            cut = Some((line.cut.x, line.y, line.cut.x, line.y + line.h));
         }
         for seg in line.segs.iter() {
             if seg.obj != obj || seg.is_empty() {
@@ -168,7 +173,7 @@ pub fn run_rect(
             });
         }
     }
-    acc.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
+    acc.or(cut).map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Hit-test a block-relative point against a laid block: the obj run under
@@ -425,7 +430,7 @@ fn body_width(gs: &mut GlyphSource, sheet: &Sheet, s: &str) -> i32 {
     // The sub-pixel pen's width, so the menu measures what it paints
     // (HALCYON-TYPE 4.3; `push_body` shapes with the same call).
     let px = sheet.px(NAME_PX);
-    gs.shape_run(FACE_BODY, px, s.chars()).1
+    run_width(gs, FACE_BODY, px, s.chars())
 }
 
 fn mono_width(gs: &GlyphSource, s: &str) -> i32 {
@@ -528,14 +533,14 @@ fn menu_size_inst(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> 
     let tpx = sheet.px(INST_TITLE_PX);
     let ipx = sheet.px(INST_ITEM_PX);
     let (title_face, item_face) = (sheet.face_medium, sheet.face_body);
-    let mut w = gs.shape_run(title_face, tpx, m.ty.chars()).1
+    let mut w = run_width(gs, title_face, tpx, m.ty.chars())
         + sheet.ipx(INST_PAD_X)
-        + gs.shape_run(title_face, tpx, m.refv.chars()).1;
+        + run_width(gs, title_face, tpx, m.refv.chars());
     if m.items.is_empty() {
-        w = w.max(gs.shape_run(item_face, ipx, NO_VERBS.chars()).1);
+        w = w.max(run_width(gs, item_face, ipx, NO_VERBS.chars()));
     }
     for it in m.items.iter() {
-        w = w.max(gs.shape_run(item_face, ipx, it.label.chars()).1);
+        w = w.max(run_width(gs, item_face, ipx, it.label.chars()));
     }
     let w = (w + 2 * sheet.ipx(INST_PAD_X) + 2 * sheet.ipx(INST_PAD))
         .clamp(sheet.ipx(INST_MIN_W), sheet.ipx(INST_MAX_W))
@@ -955,6 +960,78 @@ mod tests {
             None,
             "the padding between runs hits nothing"
         );
+    }
+
+    /// The cursor can be on an object that is right of the tile: it is at the edge, on its own row.
+    #[test]
+    fn an_object_right_of_the_tile_is_at_its_edge() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut b = Vec::new();
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        wire::open(&mut b, BOp::Table, &[("cols", "ll")]);
+        for first in ["short", "a much longer cell, which keeps the second column away from the first"] {
+            wire::open(&mut b, BOp::Row, &[]);
+            wire::open(&mut b, BOp::Cell, &[]);
+            b.extend_from_slice(first.as_bytes());
+            wire::close(&mut b, BOp::Cell);
+            wire::open(&mut b, BOp::Cell, &[]);
+            wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", first)]);
+            b.extend_from_slice(b"there");
+            wire::close(&mut b, BOp::Obj);
+            wire::close(&mut b, BOp::Cell);
+            wire::close(&mut b, BOp::Row);
+            b.extend_from_slice(b"\n");
+        }
+        wire::close(&mut b, BOp::Table);
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let flat = Rows::of(&t, 0);
+        let mut gs = GlyphSource::new_vendored(64);
+        for (i, width) in [(0, 200), (1, 200), (0, 900), (1, 900)] {
+            let fr = flat.get(&t, i).unwrap();
+            let run = &runs_on_row(&t, fr)[0];
+            let laid = layout_block(&t.frozen_blocks()[fr.block], width, &sheet(), &mut gs);
+            let (x, y, w, h) = run_rect(&laid, fr.item, fr.row, run.obj).expect("it has a place");
+            let line = laid.lines.iter().find(|l| (l.src_item, l.src_row) == (fr.item, fr.row)).unwrap();
+            assert_eq!((y, h), (line.y, line.h));
+            assert!(if width == 200 { (x, w) == (200, 0) } else { x + w < 900 && w > 0 }, "row {i} of {width}: {x}, {w}");
+            assert_eq!(run_rect(&laid, fr.item, fr.row + 7, run.obj), None, "a row that is not there has none");
+        }
+    }
+
+    /// A menu, a dialog and the help are measured without a glyph of them in the store, so one that is
+    /// full does not make them narrow.
+    #[test]
+    fn a_full_store_does_not_change_what_a_surface_measures() {
+        use crate::{dialog, help};
+        let instrument = crate::layout::sheet_for(
+            &libhalcyon::instrument::Bundle::builtin(libhalcyon::instrument::Profile::Instrument),
+            100,
+            crate::layout::TEST_DISPLAY_W,
+        );
+        let menu = tile_menu(7, "renderer.rs", 3, true);
+        let h = help::Help::from_chords("super+h split-h\nsuper+t picker\n");
+        crate::short::without_spare(|| {
+            for s in [sheet(), instrument] {
+                let sizes = |full: bool| {
+                    let mut gs = GlyphSource::new_vendored(512);
+                    while full && !gs.crowded() {
+                        let cp = 0x4E00 + gs.packer.store.glyphs.len() as u32;
+                        let _ = gs.glyph(FACE_BODY, 64.0, char::from_u32(cp).unwrap());
+                    }
+                    let held = gs.packer.store.glyphs.len();
+                    let d = dialog::Dialog::close_running("transcript", "a program with a long name");
+                    let all = [
+                        menu_size(&menu, &s, &mut gs, 900),
+                        dialog::dialog_size(&d, &s, 1440, 900, &mut gs),
+                        help::help_size(&h, &s, 1440, 900, &mut gs),
+                    ];
+                    assert_eq!(gs.packer.store.glyphs.len(), held, "nothing is packed to measure");
+                    all
+                };
+                assert_eq!(sizes(true), sizes(false));
+            }
+        });
     }
 
     #[test]

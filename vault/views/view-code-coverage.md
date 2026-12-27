@@ -65,9 +65,9 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**822 owned · 35 unowned · 857 files (95% owned) · ~13543 unswept lines.**
+**822 owned · 36 unowned · 858 files (95% owned) · ~13772 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **108 files, ~56525 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **108 files, ~56631 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
@@ -75,9 +75,10 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56525 li
 | usr/pouch-hello | 31 | 13 | 1917 |
 | usr/ports | 19 | 5 | 1864 |
 | kernel | 214 | 10 | 1243 |
-| usr/gl-sdl-prove | 0 | 1 | 262 |
+| usr/gl-sdl-prove | 0 | 1 | 333 |
+| usr/halcyond | 49 | 1 | 215 |
 | usr/libthyla-rs | 40 | 1 | 196 |
-| usr/halcyond | 49 | 1 | 191 |
+| usr/corvus | 9 | 1 | 134 |
 | usr/lib | 139 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | usr/tapestryd | 20 | 1 | 2 |
@@ -85,7 +86,6 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56525 li
 | mm | 8 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
-| usr/corvus | 9 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
 | usr/diorama | 2 | 0 | 0 |
 | usr/founding | 2 | 0 | 0 |
@@ -139,17 +139,18 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56525 li
 | usr/warp-prove/src/main.rs | 7733 |
 | usr/ports/gnumake/config.h | 1357 |
 | usr/pouch-hello/pouch-hello-stream.c | 465 |
+| usr/gl-sdl-prove/gl-sdl-prove.c | 333 |
 | usr/pouch-hello/pouch-hello-pty.c | 296 |
 | kernel/include/thylacine/spinlock.h | 287 |
 | usr/pouch-hello/pouch-hello.c | 277 |
 | kernel/include/thylacine/smp.h | 274 |
-| usr/gl-sdl-prove/gl-sdl-prove.c | 262 |
 | usr/ports/rust/r1-hello/src/main.rs | 233 |
+| usr/halcyond/src/ballast.rs | 215 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |
-| usr/halcyond/src/ballast.rs | 191 |
 | usr/ports/gnumake/generated/glob.h | 163 |
 | kernel/cpio.c | 154 |
+| usr/corvus/src/child.rs | 134 |
 | usr/pouch-hello/pouch-hello-reentry.c | 133 |
 | usr/pouch-hello/pouch-hello-mallocng-torture.c | 126 |
 | kernel/include/thylacine/9p_transport_mq.h | 105 |

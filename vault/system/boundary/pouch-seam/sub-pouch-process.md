@@ -16,6 +16,8 @@ code:
   - usr/lib/pouch/patches/0064-pouch-spawn-env.patch
   - usr/lib/pouch/patches/0076-pouch-spawn-cwd.patch
   - usr/lib/pouch/patches/0077-pouch-spawn-group.patch
+  - usr/lib/pouch/patches/0090-pouch-spawn-root.patch
+  - usr/lib/pouch/patches/0093-pouch-spawn-account.patch
   - usr/lib/pouch/patches/0088-pouch-cancel.patch
   - usr/lib/pouch/patches/0089-pouch-dead-numbers.patch
   - usr/pouch-hello/pouch-hello-spawn.c
@@ -32,7 +34,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Descriptor operations checkpoint (October 11; main B-3b)
 
@@ -141,7 +143,11 @@ is a Burrow.
   environment, sent as the `SPAWN_EXT_ENV` tail (0064); a NULL `envp` is an
   empty one. A CHDIR action names the directory the child is born in, sent as the
   `SPAWN_EXT_CWD` tail (0076). The SETPGROUP attribute names its process group, sent
-  as the `SPAWN_EXT_JOB` tail (0077).
+  as the `SPAWN_EXT_JOB` tail (0077). `posix_spawnattr_setroot_np(attr, fd)` gives it a root of its own, the
+  directory the caller holds at `fd`, or none for -1 (the `SPAWN_EXT_ROOT` tail);
+  `posix_spawnattr_setcaps_np(attr, mask)` cuts the caller's capabilities to the mask (`cap_mask`) (0090).
+  `posix_spawnattr_setaccount_np(attr, handle, incarnation)` has the child's memory counted in an account that the
+  caller made for it (the `SPAWN_EXT_ACCOUNT` tail, 0093).
 - `waitpid` / `wait4` → `SYS_WAIT_PID` (22), with flag and status-word
   translation; `wait4`'s `rusage` is zero-filled. `waitpid`, and `wait` and
   `system` on it, are cancellation points (0088, [[sub-pouch-thread]]); `wait3`,
@@ -218,13 +224,38 @@ SETSIGMASK does not fail the spawn, although it is not done. `system()` asks for
 mask with it, so an error would break `system()` in every program that has a signal blocked,
 and a caller that does not set the attribute loses its mask as well (OPEN-BUGS 2026-12-22).
 
+**A root of the child's own, or none (0090).** The two setters write into what was padding of
+`posix_spawnattr_t` and mark in `__more` what was asked for, so a cleared attribute asks for neither and the
+struct keeps its size. The number is the caller's when it spawns, whatever the actions put there for the child.
+The program and the actions' paths are looked up in the caller's tree. A CHDIR beside a root is `EINVAL` and a
+number that holds nothing `EBADF`, both before an action opens or truncates anything; the second look also keeps
+the number from the temporary of an OPEN. That the descriptor is no directory is found out by the spawn
+(`ENOTDIR`). A child without a root is the kernel's confined child (BROWSER-IPC-DESIGN.md section 10); it cannot
+reach `/env`, so its `environ` stays what `exec` laid on its stack: every variable that it was sent. Who wants it to
+know none sends none; the probe has a child for each. A capability mask of 0 holds beside a root, an account and in
+any order of the setters. A program whose interpreter is not in the child's root is spawned and ends with status 1,
+since the interpreter is the child's own load.
+
+**A memory account for the child (0093).** The kernel counts a child where its spawn record says and moves no program
+that runs, so a budget has to be named at the birth. The setter keeps the handle that the caller holds of the account
+([[sub-kernel-accounts]]) and its incarnation, both as the kernel gave them, in what was padding too. The account lies
+below the caller's own: the child may use no more than the caller, and it has a budget once a limit is set on the
+account (`ACCOUNT_SET_LIMITS`). Beyond it a mapping made whole is refused (`ENOMEM`); memory that is reserved, as
+`malloc`'s is, is counted page by page as it is touched, and the page that is refused ends the child (`SIGSEGV`). A negative number (`EBADF`) and no incarnation
+(`EINVAL`) are refused by the setter; a number that holds nothing (`EBADF`) before an action opens or truncates
+anything; one that holds something else (`EBADF`) and an account other than the one meant (`ESTALE`) by the spawn, when
+the actions have run: `ACCOUNT_QUERY` would tell earlier, but it counts as its holder's look at the account and would take
+a change of level from a thread that polls the handle. The
+tails go in the kernel's order: cwd, environment, account, root, job.
+
 **EPERM and EACCES.** The kernel answers `T_E_ACCES` for a group that nobody in the caller's
 session is in, as `SYS_SETPGID` does, and for a program the child may not run. POSIX calls the
 first `EPERM`. The kernel judges the program first, so after an `EACCES` with a group to join,
 `posix_spawn` opens the program for execution (`POUCH_OEXEC`): when that works, it was the
-group. `access()` would not do, since it reads the owner's bits alone. Two refusals the open does
-not see are called `EPERM` with the group: a mount that refuses execution, and an image the kernel
-refuses for what is in it (a segment both writable and executable, an executable stack). `setpgid`
+group. `access()` would not do, since it reads the owner's bits alone. Three refusals the open does
+not see are called `EPERM` with the group: a mount that refuses execution, an image the kernel
+refuses for what is in it (a segment both writable and executable, an executable stack), and a server
+that refuses the directory that is to be the root. `setpgid`
 and `setsid` have no second meaning to separate, and say `EPERM` for every `T_E_ACCES`.
 
 A negative group is `EINVAL` before any file action runs. That a group has ended is found out by
@@ -393,9 +424,10 @@ it. Since 0064 pouch sets one bit in it, `SPAWN_EXT_ENV`, and
 series edits a pouch spawn mirror (it reads patches, not the series' result).
 
 **The tails follow in bit order (0076).** `SPAWN_EXT_CWD` is bit 0 and `SPAWN_EXT_ENV` bit 2, so the env tail sits at
-offset 104 without a directory and at 120 with one. `SPAWN_EXT_JOB`, bit 5, comes after both (0077). `struct
-pouch_spawn_rec` is the record with room for all three, and `posix_spawn` writes each announced tail right after the one
-before it. The checker holds `struct pouch_spawn_ext_cwd`, `struct pouch_spawn_ext_job` and their bits to the kernel.
+offset 104 without a directory and at 120 with one. `SPAWN_EXT_JOB`, bit 5, comes after both (0077), and
+`SPAWN_EXT_ROOT`, bit 4, before it (0090). The root's tail is eight bytes, the others sixteen. `struct
+pouch_spawn_rec` is the record with room for all of them, and `posix_spawn` writes each announced tail right after the one
+before it, stepping by that one's size. The checker holds each tail's struct and bit to the kernel.
 
 ### The asserts all held and the binaries were wrong anyway
 
@@ -512,7 +544,7 @@ per process. Every `malloc` past mallocng's first is userspace-only.
   pouch-hello-signals' `abort` leg requires `SIGABRT` and fails on `SIGTRAP`. mallocng's
   `assert` must keep calling `abort()`, not `a_crash()` (which reads as
   `snare:segv`).
-- The three tails go in bit order, each right after the last one announced. A tail written at a fixed
+- The four tails go in bit order, each right after the last one announced. A tail written at a fixed
   place is read as another one when a lower bit is clear.
 - `__pouch_env_init` must stay fail-soft and stay ordered after
   `__init_libc` and before the ctors.

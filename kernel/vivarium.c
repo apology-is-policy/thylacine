@@ -100,8 +100,12 @@ _Static_assert(SYS_CLAIM == 145, "revisit Linux setreuid's row on renumber");
 // TRANSLATED must re-argue this.
 _Static_assert(VIV_LINUX_SETUID == SYS_VECTOR_IO,
                "revisit setuid / VECTOR_IO collision on renumber");
-// SYS_BURROW_COMMIT at 148 lifted the ceiling over Linux setresuid and getresuid, which have
-// no rows: SYS_CLAIM's argument. The call takes nothing away and gives the caller no more
+// SYS_SRV_PEER_CHILD at 147 (vote 238) lifted the ceiling over Linux setresuid, which has
+// no row, so the argument is SYS_CLAIM's: the native call only reads, for the poster of a
+// service, and a native program mis-declared as Linux reads ENOSYS.
+_Static_assert(SYS_SRV_PEER_CHILD == 147, "revisit Linux setresuid's row on renumber");
+// SYS_BURROW_COMMIT at 148 (operator vote 2026-12-26) lifted it over Linux getresuid, which has
+// no row either: SYS_CLAIM's argument. The call takes nothing away and gives the caller no more
 // than its own writes would.
 _Static_assert(SYS_BURROW_COMMIT == 148, "revisit Linux getresuid's row on renumber");
 // SYS_POSTNOTE_TID at 138 (vote 2026-11-02) lifted the ceiling over 135..138.

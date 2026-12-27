@@ -294,12 +294,14 @@ fn is_wide(cp: u32) -> bool {
             || (0x20000..=0x3FFFD).contains(&cp)) // CJK Ext B..G
 }
 
+/// Whether `c` is a mark that is drawn over the letter before it, and has no cell of its own.
+pub fn is_combining(c: char) -> bool {
+    in_ranges(c as u32, COMBINING)
+}
+
 fn char_width(c: char) -> usize {
     let cp = c as u32;
-    if cp == 0 {
-        return 0;
-    }
-    if in_ranges(cp, COMBINING) {
+    if cp == 0 || is_combining(c) {
         return 0;
     }
     if is_wide(cp) {

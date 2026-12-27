@@ -1,0 +1,184 @@
+pouch boundary-line patch 0093 - posix_spawn has a child's memory counted in an account that the caller made for it.
+
+A browser gives each of its pages a budget, so that one page that takes too much ends alone and
+the rest of its user's programs go on. The kernel counts a child where its spawn record says
+(SPAWN_EXT_ACCOUNT, SHARED-MEMORY-ACCOUNTING section 13), and no call moves a program that runs.
+
+  include/spawn.h                posix_spawnattr_setaccount_np: the handle that the caller
+      holds of the account and its incarnation, as the kernel gave them. posix_spawnattr_t
+      keeps its size: they stand in its padding, and a cleared one asks for neither.
+  src/internal/_pouch_process.h  POUCH_SPAWN_EXT_ACCOUNT, struct pouch_spawn_ext_account (the
+      kernel's sys_spawn_ext_account, held to it by tools/check-spawn-args-mirrors.py).
+  src/process/posix_spawn.c      The account's tail stands between the environment's and the
+      root's. A number that holds nothing (EBADF) is refused before a file action opens or
+      truncates anything; one that holds no account (EBADF) and an account that is not the one
+      meant (ESTALE) are refused by the spawn, after them: the call that would say so earlier
+      counts as a look at the account, and takes a waiting change of level from who polls it.
+
+      The attribute's size and that of its capability mask are asserted here.
+
+Witnesses: pouch-hello-spawn's test 7; tools/test-pouch-spawn-order.py.
+
+diff -ruN a/include/spawn.h b/include/spawn.h
+--- a/include/spawn.h
++++ b/include/spawn.h
+@@ -33,7 +33,9 @@
+ 	unsigned long long __caps;
+ 	int __root;
+ 	unsigned __more;
+-	char __pad[48-sizeof(void *)];
++	unsigned long long __incarnation;
++	int __account;
++	char __pad[36-sizeof(void *)];
+ } posix_spawnattr_t;
+ 
+ typedef struct {
+@@ -92,6 +94,11 @@
+  * elevation gives does not cross, unless the caller's scope passes its powers on to children
+  * (IMPERIUM 11.4): so name what the child may have, not what it may not. */
+ int posix_spawnattr_setcaps_np(posix_spawnattr_t *, unsigned long long);
++/* The memory account the child is born under, in place of the caller's: the handle that the
++ * caller holds of it, and its incarnation, both as the kernel gave them when it was made
++ * (SHARED-MEMORY-ACCOUNTING section 13). It lies below the caller's own: the child
++ * may use no more than the caller, and less once a limit is set on the account. */
++int posix_spawnattr_setaccount_np(posix_spawnattr_t *, int, unsigned long long);
+ #endif
+ 
+ #ifdef __cplusplus
+diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
+--- a/src/internal/_pouch_process.h
++++ b/src/internal/_pouch_process.h
+@@ -136,6 +136,20 @@
+ _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_cwd, cwd_len)   ==  8, "cwd_len@8");
+ _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_cwd, cwd_flags) == 12, "cwd_flags@12");
+ 
++/* The SPAWN_EXT_ACCOUNT tail (struct sys_spawn_ext_account): ext_flags bit 3 names the
++ * memory account the child is born under. */
++#define POUCH_SPAWN_EXT_ACCOUNT (1u << 3)
++struct pouch_spawn_ext_account {
++	unsigned int account_h;            /* 0 -- the caller's handle of it */
++	unsigned int account_flags;        /* 4 */
++	unsigned long long incarnation;    /* 8 */
++};
++_Static_assert(sizeof(struct pouch_spawn_ext_account) == 16,
++	"struct pouch_spawn_ext_account must match the kernel sys_spawn_ext_account ABI");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_ext_account, account_h)     ==  0, "account_h@0");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_ext_account, account_flags) ==  4, "account_flags@4");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_ext_account, incarnation)   ==  8, "incarnation@8");
++
+ /* The SPAWN_EXT_ROOT tail (struct sys_spawn_ext_root): ext_flags bit 4 names the child's
+  * root. It is half as long as the others, so the job tail after it starts on 8 bytes. */
+ #define POUCH_SPAWN_EXT_ROOT (1u << 4)
+@@ -149,10 +163,11 @@
+ _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_root, root_fd)    ==  0, "root_fd@0");
+ _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_root, root_flags) ==  4, "root_flags@4");
+ 
+-/* What posix_spawnattr_t's __more says was asked for: __root, __caps. Not in __flags, whose
++/* What posix_spawnattr_t's __more says was asked for: __root, __caps, __account. Not in __flags, whose
+  * bits are POSIX's and are set and read back whole. */
+ #define POUCH_SPAWNATTR_ROOT 1u
+ #define POUCH_SPAWNATTR_CAPS 2u
++#define POUCH_SPAWNATTR_ACCOUNT 4u
+ 
+ /* The SPAWN_EXT_JOB tail (struct sys_spawn_ext_job): ext_flags bit 5 names the
+  * process group the child is born in. The other fields give that group a
+@@ -177,8 +192,8 @@
+ struct pouch_spawn_rec {
+ 	struct pouch_spawn_args args;
+ 	_Alignas(8) unsigned char tails[sizeof(struct pouch_spawn_ext_cwd) +
+-		sizeof(struct pouch_spawn_ext_env) + sizeof(struct pouch_spawn_ext_root) +
+-		sizeof(struct pouch_spawn_ext_job)];
++		sizeof(struct pouch_spawn_ext_env) + sizeof(struct pouch_spawn_ext_account) +
++		sizeof(struct pouch_spawn_ext_root) + sizeof(struct pouch_spawn_ext_job)];
+ };
+ _Static_assert(__builtin_offsetof(struct pouch_spawn_rec, tails) == 104,
+ 	"the tails must sit directly after the 104-byte record");
+diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
+--- a/src/process/posix_spawn.c
++++ b/src/process/posix_spawn.c
+@@ -23,9 +23,10 @@
+  * the caller's mask, so an error here would fail it wherever one is blocked.
+  * The setters of the scheduling attributes answer ENOSYS themselves.
+  *
+- * Two attributes of this system's own. setroot_np becomes the SPAWN_EXT_ROOT
++ * Three attributes of this system's own. setroot_np becomes the SPAWN_EXT_ROOT
+  * tail: the child is born in a directory the caller holds, or without a root.
+- * setcaps_np is the record's cap_mask, which is otherwise all ones.
++ * setcaps_np is the record's cap_mask, which is otherwise all ones. setaccount_np
++ * becomes the SPAWN_EXT_ACCOUNT tail: the child's memory is counted there.
+  */
+ #define _GNU_SOURCE
+ #include <spawn.h>
+@@ -50,8 +51,12 @@
+ 
+ /* A refused env tail returns -T_E_*; check-spawn-args-mirrors.py holds those
+  * to the Linux values asserted here, so the value is this libc's errno. */
+-_Static_assert(E2BIG == 7 && ENOMEM == 12 && EFAULT == 14 && EINVAL == 22,
+-	"T_E_2BIG / T_E_NOMEM / T_E_FAULT / T_E_INVAL must equal this libc's errnos");
++_Static_assert(E2BIG == 7 && EBADF == 9 && ENOMEM == 12 && EFAULT == 14 && ENOTDIR == 20 && EINVAL == 22,
++	"T_E_2BIG / T_E_BADF / T_E_NOMEM / T_E_FAULT / T_E_NOTDIR / T_E_INVAL must equal this libc's errnos");
++_Static_assert(ESTALE == 116, "T_E_STALE must equal this libc's errno");
++/* The attributes of our own stand in what was padding: programs are built against this size. */
++_Static_assert(sizeof(posix_spawnattr_t) == 336 && sizeof(((posix_spawnattr_t *)0)->__caps) == 8,
++	"posix_spawnattr_t keeps musl's size and its whole capability mask");
+ 
+ /* The largest child-fd slot a file_action may target. A file_action that
+  * targets a higher slot (very unusual) fails EBADF rather than silently
+@@ -196,6 +201,14 @@
+ 		int root_ec = pspawn_judge_root(attr->__root, fa);
+ 		if (root_ec) return root_ec;
+ 	}
++	/* Likewise the account's number. That what it holds is no account, or another than
++	 * was meant, is left to the spawn: the call that would say so here (ACCOUNT_QUERY)
++	 * counts as its holder's look, and would take a change of the account's level from a
++	 * thread that polls the handle. */
++	if (more & POUCH_SPAWNATTR_ACCOUNT) {
++		long account_flags = pspawn_handle_flags(attr->__account);
++		if (account_flags < 0) return (int)-account_flags;
++	}
+ 
+ 	int source_ec = pspawn_validate_sources(fa);
+ 	if (source_ec) return source_ec;
+@@ -362,7 +375,7 @@
+ 	 * with the parent's, stripping what only an elevation gives and the scope
+ 	 * does not pass on, I-2 and I-25). All other fields
+ 	 * zero: perm_flags 0, identity/allowance inherit. The env tail is always
+-	 * announced; a cwd tail goes before it, a root and a job tail after it.
++	 * announced; a cwd tail goes before it, an account, a root and a job tail after it.
+ 	 * `path` goes as it is: the kernel joins a relative one to the child's cwd
+ 	 * itself, or to the caller's own when the child has a root of its own. --- */
+ 	struct pouch_spawn_rec rec;
+@@ -393,6 +406,15 @@
+ 	};
+ 	memcpy(tail, &env, sizeof env);
+ 	tail += sizeof env;
++	if (more & POUCH_SPAWNATTR_ACCOUNT) {
++		struct pouch_spawn_ext_account account = {
++			.account_h   = (unsigned int)attr->__account,
++			.incarnation = attr->__incarnation,
++		};
++		sa->ext_flags |= POUCH_SPAWN_EXT_ACCOUNT;
++		memcpy(tail, &account, sizeof account);
++		tail += sizeof account;
++	}
+ 	if (more & POUCH_SPAWNATTR_ROOT) {
+ 		struct pouch_spawn_ext_root root = { .root_flags = POUCH_SPAWN_ROOT_NONE };
+ 		if (attr->__root != -1)
+diff -ruN a/src/process/posix_spawnattr_setaccount_np.c b/src/process/posix_spawnattr_setaccount_np.c
+--- a/src/process/posix_spawnattr_setaccount_np.c
++++ b/src/process/posix_spawnattr_setaccount_np.c
+@@ -0,0 +1,14 @@
++#include <spawn.h>
++#include <errno.h>
++#include "syscall.h"
++#include "_pouch_process.h"
++
++int posix_spawnattr_setaccount_np(posix_spawnattr_t *attr, int handle, unsigned long long incarnation)
++{
++	if (handle < 0) return EBADF;
++	if (!incarnation) return EINVAL;
++	attr->__account = handle;
++	attr->__incarnation = incarnation;
++	attr->__more |= POUCH_SPAWNATTR_ACCOUNT;
++	return 0;
++}
