@@ -1642,8 +1642,10 @@ ended there, by painting a window it had just been given (S29-650; `ls-halcyon-b
 hands out memory which is there, puts the leaves in before it answers, or answers `-ENOMEM` (ARCHITECTURE 6.5).
 
 The session does not count on that answer. It asks for pixels only while the account has room for them and for what is to
-stay beside them, which is far more than their page tables. So the map is refused only when something else of the same account takes
-that room in between. The compositor has given the window its pane by then, and a pane goes with its window: a new tile is closed and the user is
+stay beside them, which is far more than their page tables. So the map is refused when something else of the same account takes
+that room in between, or by the limit that stands until its replacement does: what a process has mapped of others' memory is 128 MiB at
+most (section 1), and the room that the session reads does not say how much of that is left. The compositor has given the window its pane by
+then, and a pane goes with its window (a workspace's last one stays, empty): a new tile is closed and the user is
 told why, and one that was to be shown again stays dark until it is shown the next time. It is not the wait of a tile that was refused its pixels.
 
 ### The host of a terminal
@@ -1685,7 +1687,7 @@ terminal keeps the size it has, and tries again every half second. A smaller siz
 | No page of the stock outlives the call, and none is charged twice | I-32 |
 | A page that a sibling wrote to is never taken back or replaced | no undo |
 | Nobody but the call takes a page from its stock | a fault or a fill of another thread pays for itself |
-| When a call hands out memory that is there, every page of it has its leaf, or the call is refused and nothing has changed | a touch must not be what asks for a page table |
+| When a call hands out memory that is there, every page of it has its leaf, or the call is refused and nothing of it is left; and nothing has changed, but for a file's copy at a fixed address, where what it replaced has gone | a touch must not be what asks for a page table |
 | Nothing but plain lazy memory is put in by a commit | I-12: no device, file or code mapping gains a leaf here |
 
 `specs/capacity.tla` has the paying and the putting in as steps of their own, with what a call holds in between.
