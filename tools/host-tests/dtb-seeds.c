@@ -7,7 +7,7 @@
 //   wipe BLOB OUT    wipe two copies, compare them, write one to OUT
 //
 // Behind each copy lies what a step outside it runs into: the address
-// sanitizer's red zone, or without it a page that is not mapped. Status: 0 done, 3 no tree, 4 wipe refused,
+// sanitizer's red zone, or without it a page that is not mapped. Status: 0 done, 3 the tree is refused,
 // 5 the reader contradicts itself, 6 the two copies differ, 2 anything else.
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,11 +84,11 @@ static int command(const char *what, const char *in, const char *to) {
         return fclose(out) != 0 ? 2 : 0;
     }
     if (strcmp(what, "wipe") != 0) return 2;
-    bool done = dtb_wipe_seeds_in(copy, orig);
+    dtb_wipe_seeds_in(copy, orig);
     if (memcmp(copy, orig, len) != 0) return 6;
-    if (done && (dtb_get_chosen_kaslr_seed() != 0 || dtb_get_chosen_rng_seed() != 0)) return 5;
+    if ((dtb_get_chosen_kaslr_seed() != 0 || dtb_get_chosen_rng_seed() != 0)) return 5;
     if (fwrite(copy, 1, len, out) != len || fclose(out) != 0) return 2;
-    return done ? 0 : 4;
+    return 0;
 }
 
 int main(void) {

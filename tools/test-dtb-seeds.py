@@ -214,7 +214,7 @@ def check(exe: pathlib.Path, trees: pathlib.Path, work: pathlib.Path, say) -> in
         verdict(name, why)
     for src in refused:
         rc = status["wipe", src]
-        verdict(src.stem, "" if rc == 4 else f"the wipe ends with {rc}")
+        verdict(src.stem, "" if rc == 3 else f"the wipe ends with {rc}")
     return bad
 
 

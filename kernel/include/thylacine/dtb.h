@@ -55,6 +55,23 @@ _Static_assert(FDT_BEGIN_NODE == 1 && FDT_END_NODE == 2 &&
 // base re-points the parser; subsequent calls operate on the new DTB.
 bool dtb_init(paddr_t base);
 
+// Why dtb_init answered as it did. A stop before there is a console has only this
+// to say, so the values are kept.
+enum dtb_health {
+    DTB_SOUND     = 0,
+    DTB_ABSENT    = 1,   // no address was handed over
+    DTB_MISPLACED = 2,   // not on eight bytes
+    DTB_NOT_A_TREE = 3,  // the magic number is not there
+    DTB_VERSION   = 4,
+    DTB_BLOCKS    = 5,   // a block leaves the blob, meets another or is not aligned
+    DTB_RESERVES  = 6,   // the reserve table does not end
+    DTB_STRUCTURE = 7,   // the structure block is not one whole tree
+};
+enum dtb_health dtb_health(void);
+
+// The most that Linux's boot protocol for arm64 lets a tree be.
+#define DTB_SIZE_MAX (2u << 20)
+
 // Whether dtb_init() previously succeeded.
 bool dtb_is_ready(void);
 
@@ -80,14 +97,44 @@ u32 dtb_get_total_size(void);
 //     v1.0 DTB is ~1 KiB, which always fits).
 bool dtb_relocate_to_buffer(void);
 
-// Get the first /memory@... node's first (base, size) pair.
-//
-// Assumes #address-cells = 2 and #size-cells = 2 at the root, which is
-// the QEMU virt and ARM64 Linux convention. If a DTB uses different
-// cell sizes, this returns false. (P1-C may extend to read cell sizes
-// dynamically from the parent node.)
-//
-// Returns true on success; *base and *size are populated.
+// The registers of a node, as the CPU sees them: the widths come from the parent
+// (2 and 1 when it gives none) and the address goes up through every `ranges`.
+// This is the one place in the kernel that turns a `reg` into an address.
+enum dtb_reg {
+    DTB_REG_OK,
+    DTB_REG_NONE,   // no such tuple, an empty one, or no CPU address (PCI, a CPU, I2C)
+    DTB_REG_BAD,    // it is there and contradicts itself, or the CPU cannot reach it
+};
+enum dtb_reg dtb_node_reg(u32 node, u32 idx, u64 *pa, u64 *size);
+// How many tuples `reg` holds, empty ones too; 0 without one; -1 when malformed.
+int dtb_node_regs(u32 node);
+
+// The nodes in the tree's order. Start with DTB_NODE_NONE; false at the end.
+#define DTB_NODE_NONE 0xffffffffu
+bool dtb_next_node(u32 *node);
+// Those of a kind, disabled ones too.
+bool dtb_next_compat(const char *compat, u32 *node);
+// Neither the node nor a parent of it has a `status` other than okay.
+bool dtb_node_enabled(u32 node);
+
+// The idx-th bank of memory, over all enabled nodes with device_type "memory" at
+// the root and all their tuples, empty ones passed over.
+enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size);
+
+// The idx-th entry of the header's table of reserved memory.
+enum dtb_reg dtb_memreserve(u32 idx, u64 *pa, u64 *size);
+
+// The enabled children of /reserved-memory. Start with *cursor = 0. One without
+// registers (dtb_node_regs == 0) names no place: it asks a system to find one.
+struct dtb_reserved {
+    u32 node;
+    const char *name;
+    bool nomap;
+    bool reusable;
+};
+bool dtb_next_reserved(u32 *cursor, struct dtb_reserved *out);
+
+// The first bank alone.
 bool dtb_get_memory(u64 *base, u64 *size);
 
 // Find the first node whose "compatible" property contains `compat`,
@@ -212,13 +259,12 @@ u64 dtb_get_chosen_rng_seed(void);
 // then on, and /hw shows no such file. Called once by boot_main after the
 // seeds' last reader and before the first program, for the kernel's slide and
 // its stack cookie follow from them by published code (I-16). False when the
-// blob is not relocated yet or the tree is not whole and sound, so that a seed
-// may have been missed: the caller must not let a program run then.
+// blob is not relocated yet: the caller must not let a program run then.
 bool dtb_wipe_seeds(void);
 #ifdef KERNEL_TESTS
 // The same over two given blobs with the header dtb_init read
 // (tools/test-dtb-seeds.py).
-bool dtb_wipe_seeds_in(u8 *copy, u8 *orig);
+void dtb_wipe_seeds_in(u8 *copy, u8 *orig);
 #endif // KERNEL_TESTS
 
 // P4-E: read /chosen/linux,initrd-start + linux,initrd-end as u64
