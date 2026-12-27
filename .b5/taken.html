@@ -239,13 +239,16 @@ const deeds = {
     counts: async () => { const { to, body } = await own(); say(to, updates, withNumber(body, fieldsOf(body).document, BigInt(its.get('document')))); await later(300); tell('sent'); },
     // Its own item names a Blob of a local page.
     lends: async () => { const other = its.get('blob'), { address, to, body } = await own(other); say(to, updates, written(body, address, other)); await later(300); tell('sent'); },
+    // The same without an end: a page's title makes the engine say once more what the item is.
+    relends: async () => { const other = its.get('blob'), { address, to, body } = await own(other), forged = written(body, address, other); tell('sent'); setInterval(() => say(to, updates, forged), 20); },
     // A local page with a Blob for a page, which it shows when it is shown again.
     shows: async () => {
         if (history.state?.was) { tell('here'); location.href = history.state.blob; return; }
         its.set('blob', URL.createObjectURL(new Blob(['<!DOCTYPE html><title>its own</title>'], { type: 'text/html' }))); await leadsOn();
     },
-    // A website that knows the Blob's name has one of its own under it.
+    // A website that knows the Blob's name has one of its own under it, once the local page is gone and its name is free.
     names: async () => {
+        await later(1500);
         const mine = URL.createObjectURL(new Blob(['<!DOCTYPE html><title>of the website</title>'], { type: 'text/html' }));
         IPC.sendMessage('Networking', 0, id('NetworkConnectionToWebProcess_RegisterInternalBlobURLForSlice'),
             [word('URL', its.get('blob')), word('URL', mine), word('int64_t', 0), word('int64_t', 1000), word('String', 'text/html')]);
@@ -385,8 +388,10 @@ const deeds = {
         await later(100); for (const end = performance.now() + 4000; performance.now() < end;);
         await later(3000); tell('all were taken');
     },
-    // The same with short addresses, from a page whose own is long: each question says whose it is.
+    // The same with short addresses, from a page whose own is long: each question says whose it is. Some with long ones go before them, so that these wait
+    // until the page takes its answers.
     weighs: async () => {
+        for (let n = 0; n < 20; n++) new Image().src = `file://${to}#${n}${'p'.repeat(1 << 20)}`;
         history.replaceState(null, '', `${location.href}${'p'.repeat(1 << 20)}`);
         for (let n = 0; n < 300; n++) new Image().src = `file://${to}?${n}`;
         await later(100); for (const end = performance.now() + 4000; performance.now() < end;);

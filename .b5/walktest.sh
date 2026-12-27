@@ -201,9 +201,12 @@ open=$L?came => came: here | /one/taken.html?came | /one/ | 1/1
 open=$web/taken.html?says#by=$w&$its => $(case $w in script | part | open) echo "says: sent | web/taken.html?came# | - | 2/2";; start) echo "says: sent | web/taken.html?says# | - | 2/2 (did not load, 102)";; moved | sent-on) echo '~says: sent \| web/slowp* \| - \| 2/2 \(goes on\)';; esac)
 STEPS
 done
+# The leave to show a local page is for the load that it was given for. This one never comes: its process ends before it hears of it.
 run late --taken <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
 open!=file://$two/b.html => 
-open=$web/taken.html?goes#port=$port&to=$two/b.html => goes: stayed | web/taken.html?goes# | - | 1/1 (did not load, 102)
+crash => ~.*\(the page's process ended\)
+open=$web/taken.html?goes#port=$port&to=$two/b.html => goes: stayed | web/taken.html?goes# | - | 2/2 (did not load, 102)
 STEPS
 run counts --taken <<STEPS
 open=$L?leads#then=counts&$its => counts: sent | web/taken.html?came# | - | 2/2
@@ -215,12 +218,13 @@ open=$L?makes#then=lends&$its => lends: sent | web/taken.html?came# | - | 2/2
 back => makes: registered | /one/taken.html?makes# | /one/ | 1/2
 forward => came: here | web/taken.html?came# | - | 2/2 (said lends: sent) || came: here | web/taken.html?came# | - | 2/2
 STEPS
-# The user leaves the website's page for a local one that cannot be loaded, and goes back: the process that was for that one shows nothing else.
+# The user leaves the website's page for a local one that cannot be loaded, and goes back to an item that names a Blob: the process that was for the local
+# one does not show it.
 run lends-late --taken <<STEPS
-open=$L?makes#then=lends&$its => lends: sent | web/taken.html?came# | - | 2/2
+open=$L?makes#then=relends&$its => relends: sent | web/taken.html?came# | - | 2/2
 crash => ~.* \(the page's process ended\)
 open=file://$two/none.html => ~.*\(did not load.*
-go=0 => came: here | web/taken.html?came# | - | 2/2
+go=0 => ~.*\(did not load.*
 STEPS
 # A Blob's name is the one of its page, and nobody gives it to another: neither while it lives nor when its page has ended.
 run names --taken <<STEPS
