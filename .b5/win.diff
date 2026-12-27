@@ -291,10 +291,10 @@ index 437e9be..66548e5 100644
  )
 diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
 new file mode 100644
-index 0000000..b297af1
+index 0000000..292458d
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,250 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -330,6 +330,7 @@ index 0000000..b297af1
 +#include "NativeWebKeyboardEvent.h"
 +#include "PageLoadState.h"
 +#include "WKAPICast.h"
++#include "WebBackForwardList.h"
 +#include "WebFrameProxy.h"
 +#include "WebPageProxy.h"
 +#include <WebCore/WindowsKeyboardCodes.h>
@@ -477,6 +478,28 @@ index 0000000..b297af1
 +    return begun(page, page->loadFile(toWTFString(file), toWTFString(directory)));
 +}
 +
++WKNavigationRef WKPageBeginReload(WKPageRef pageRef)
++{
++    Ref page = *toImpl(pageRef);
++    return begun(page, page->reload({ }));
++}
++
++WKNavigationRef WKPageBeginGoingTo(WKPageRef pageRef, WKBackForwardListItemRef itemRef)
++{
++    Ref page = *toImpl(pageRef);
++    Ref item = *toImpl(itemRef);
++    // The page may have taken it out of the list since.
++    if (item->pageID() != page->identifier() || !page->backForwardList().itemForID(item->identifier()))
++        return nullptr;
++    return begun(page, page->goToBackForwardItem(item));
++}
++
++WKBackForwardListItemRef WKPageCopyItemToGoTo(WKPageRef pageRef, bool isForward)
++{
++    auto& list = toImpl(pageRef)->backForwardList();
++    return toAPILeakingRef(isForward ? list.goForwardItemSkippingItemsWithoutUserGesture() : list.goBackItemSkippingItemsWithoutUserGesture());
++}
++
 +bool WKPageIsLoading(WKPageRef page)
 +{
 +    return toImpl(page)->pageLoadState().isLoading();
@@ -485,6 +508,17 @@ index 0000000..b297af1
 +WKStringRef WKPageCopyOriginOfPage(WKPageRef page)
 +{
 +    return toCopiedAPI(toImpl(page)->originOfPage());
++}
++
++WKStringRef WKNavigationActionCopyOriginOfSource(WKNavigationActionRef action)
++{
++    RefPtr source = toImpl(action)->sourceFrame();
++    return toCopiedAPI(source ? source->frameInfoData().securityOrigin.toString() : String { });
++}
++
++void WKPageAskForAnswer(WKPageRef page)
++{
++    toImpl(page)->askForAnswer();
 +}
 +
 +bool WKPageDoesNotAnswer(WKPageRef page)
@@ -513,10 +547,10 @@ index 0000000..b297af1
 +}
 diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
 new file mode 100644
-index 0000000..67e26c2
+index 0000000..490a2e2
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,79 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -545,6 +579,7 @@ index 0000000..67e26c2
 +#pragma once
 +
 +#include <WebKit/WKBase.h>
++#include <WebKit/WKBackForwardListItemRef.h>
 +#include <WebKit/WKEvent.h>
 +#include <WebKit/WKURLRequest.h>
 +
@@ -556,13 +591,23 @@ index 0000000..67e26c2
 +// none. What a page sees of it is made here.
 +WK_EXPORT void WKPageHandleKey(WKPageRef, uint16_t place, uint32_t character, WKEventModifiers, bool isDown, bool isRepeat);
 +
-+// WKPageLoadURLRequest and WKPageLoadFile, and the caller learns which navigation it has begun: a page's own ones come in between. To be released by
-+// the caller; null when nothing was begun. Its end is always told, whoever gave it up: a load that nothing came of has failed, "cancelled".
++// WKPageLoadURLRequest, WKPageLoadFile, WKPageReload and WKPageGoToBackForwardListItem, and the caller learns which navigation it has begun: a page's own
++// ones come in between. To be released by the caller; null when nothing was begun. The last one begun has one end, and it is told whoever brought it:
++//   didCommitNavigation           its page is here
++//   didSameDocumentNavigation     the page that is here has the place that was asked for
++//   didFailProvisionalNavigation  it has failed. "Cancelled" is the page that is here, which went on by itself.
++//   webProcessDidTerminate        the process of the page that is here has ended, and it with that
++// After WKPageStopLoading nothing is told.
 +WK_EXPORT WKNavigationRef WKPageBeginLoad(WKPageRef, WKURLRequestRef);
 +WK_EXPORT WKNavigationRef WKPageBeginLoadOfFile(WKPageRef, WKURLRef file, WKURLRef directory);
++WK_EXPORT WKNavigationRef WKPageBeginReload(WKPageRef);
++WK_EXPORT WKNavigationRef WKPageBeginGoingTo(WKPageRef, WKBackForwardListItemRef);
++
++// Where WKPageGoBack and WKPageGoForward would go. To be released by the caller.
++WK_EXPORT WKBackForwardListItemRef WKPageCopyItemToGoTo(WKPageRef, bool isForward);
 +
 +// Of an error with the domain "ThylacineErrorDomain".
-+enum { kWKErrorCodeThylacineProcessEnded = 1 };
++enum { kWKErrorCodeThylacineProcessEnded = 1, kWKErrorCodeThylacineEndedItself = 2 };
 +
 +// Whether something is loading, whoever asked for it (WKPageStateClient tells of each change).
 +WK_EXPORT bool WKPageIsLoading(WKPageRef);
@@ -570,11 +615,13 @@ index 0000000..67e26c2
 +// Whose content an address without a site has ("about:blank"): the origin that the page writes with which is there, and the one of the frame that asks for
 +// something. "null" for one that shares its content with nobody.
 +WK_EXPORT WKStringRef WKPageCopyOriginOfPage(WKPageRef);
++WK_EXPORT WKStringRef WKNavigationActionCopyOriginOfSource(WKNavigationActionRef);
 +
-+// The process of the page that is there has not answered for some seconds (WKPageStateClient tells of each change), and what WKPageBeginLoad began still
-+// waits for it.
++// The process has not answered for some seconds (WKPageStateClient tells of each change); it is the one of a page that is there, and what was begun last
++// still waits for it. Nobody would notice that without a question: WKPageAskForAnswer, again and again for as long as something is awaited.
 +WK_EXPORT bool WKPageDoesNotAnswer(WKPageRef);
 +WK_EXPORT bool WKPageStandsInTheWay(WKPageRef);
++WK_EXPORT void WKPageAskForAnswer(WKPageRef);
 +
 +// Whether the user asked for a link's page beside this one: with the middle button, or with Control held. Never in a frame that may not open pages, or
 +// whose pages would have to keep its sandbox.
@@ -617,10 +664,26 @@ index b0c1309..574a2b2 100644
          page->backForwardList().takeBackFrom(process);
  #endif
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index 106cc5e..a9b84e8 100644
+index 106cc5e..52abd7d 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
-@@ -8337,8 +8337,65 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
+@@ -2729,6 +2729,15 @@ void WebPageProxy::stopLoading()
+ 
+     WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading:");
+ 
++#if PLATFORM(THYLACINE)
++    m_awaitedNavigation = nullptr;
++    {
++        Ref protectedPageLoadState = pageLoadState();
++        auto transaction = protectedPageLoadState->transaction();
++        protectedPageLoadState->clearPendingAPIRequest(transaction);
++    }
++#endif
++
+     if (!hasRunningProcess()) {
+         WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading: page is not valid");
+         return;
+@@ -8337,8 +8346,91 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
      RefPtr protectedPageClient { pageClient() };
  
      m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
@@ -672,33 +735,75 @@ index 106cc5e..a9b84e8 100644
 +    m_navigationClient->didFailProvisionalNavigationWithError(*this, legacyEmptyFrameInfo(ResourceRequest { navigation.currentRequest() }), &navigation, navigation.currentRequest().url(), error, nullptr);
 +}
 +
++void WebPageProxy::didEndNavigationInPage(IPC::Connection& connection, NavigationIdentifier navigationID)
++{
++    Ref process = WebProcessProxy::fromConnection(connection);
++    MESSAGE_CHECK(process, WebNavigationState::NavigationMap::isValidKey(navigationID));
++    m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
++    RefPtr navigation = m_awaitedNavigation;
++    if (!navigation || navigation->navigationID() != navigationID || navigation->processID() != process->coreProcessIdentifier())
++        return;
++    m_awaitedNavigation = nullptr;
++    Ref protectedPageLoadState = pageLoadState();
++    {
++        auto transaction = protectedPageLoadState->transaction();
++        protectedPageLoadState->clearPendingAPIRequest(transaction);
++    }
++    m_navigationClient->didSameDocumentNavigation(*this, navigation.get(), SameDocumentNavigationType::AnchorNavigation, nullptr);
++}
++
 +bool WebPageProxy::doesNotAnswer() const
 +{
-+    return m_unresponsiveProcesses.contains(m_legacyMainFrameProcess.get());
++    return hasRunningProcess() && m_unresponsiveProcesses.contains(m_legacyMainFrameProcess.get());
++}
++
++// A process that has shown nothing yet is the one that is to bring the page, and it may need long to begin.
++bool WebPageProxy::needsAnswer() const
++{
++    return m_awaitedNavigation && hasRunningProcess() && m_legacyMainFrameProcess->hasCommittedAnyProvisionalLoads()
++        && !(m_provisionalPage && m_provisionalPage->navigationID() == m_awaitedNavigation->navigationID());
  }
  
-+bool WebPageProxy::standsInTheWay() const
++// It may have taken the question for the load, and be silent since.
++void WebPageProxy::askForAnswer()
 +{
-+    return doesNotAnswer() && m_awaitedNavigation && !(m_provisionalPage && m_provisionalPage->navigationID() == m_awaitedNavigation->navigationID());
++    if (needsAnswer())
++        protect(legacyMainFrameProcess())->checkForResponsiveness();
 +}
 +#endif
 +
  #if PLATFORM(THYLACINE)
  // A process has its place before it hears of the page, so an honest one names no other.
  static bool mayBeAddressOf(const WebProcessProxy& process, const URL& url)
-@@ -8643,6 +8700,11 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8643,6 +8735,18 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
      RefPtr<API::Navigation> navigation;
      if (frame.isMainFrame() && navigationID)
          navigation = m_navigationState->takeNavigation(*navigationID);
 +#if PLATFORM(THYLACINE)
-+    // The client is told below.
-+    if (navigation && navigation == m_awaitedNavigation)
++    // The client is told below. The page that is there ends what loads in its own process, and "cancelled" says that. What loads in another one, or where no
++    // page is yet, has ended by itself.
++    bool hasEndedItself = false;
++    if (navigation && navigation == m_awaitedNavigation) {
 +        m_awaitedNavigation = nullptr;
++        hasEndedItself = error.isCancellation() && (process.ptr() != m_legacyMainFrameProcess.ptr() || !process->hasCommittedAnyProvisionalLoads());
++    }
++    auto said = hasEndedItself ? ResourceError { "ThylacineErrorDomain"_s, 2, request.url(), "The load has ended itself"_s } : error;
++#else
++    auto& said = error;
 +#endif
  
      if (protect(preferences())->siteIsolationEnabled()) {
          // A provisional frame does not necessarily know the current frame URL as previous URL is not sent to provisional process.
-@@ -8884,6 +8946,16 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8689,7 +8793,7 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+ #endif
+ 
+     if (willInternallyHandleFailure == WillInternallyHandleFailure::No) {
+-        auto callClientFunctions = [this, protectedThis = Ref { *this }, frame = protect(frame), navigation, error, process, request = WTF::move(request), frameInfo = WTF::move(frameInfo), protectedObject = protect(userData.object())]() mutable {
++        auto callClientFunctions = [this, protectedThis = Ref { *this }, frame = protect(frame), navigation, error = said, process, request = WTF::move(request), frameInfo = WTF::move(frameInfo), protectedObject = protect(userData.object())]() mutable {
+             if (m_loaderClient)
+                 m_loaderClient->didFailProvisionalLoadWithErrorForFrame(*this, frame, navigation.get(), error, process->transformHandlesToObjects(protectedObject.get()).get());
+             else {
+@@ -8884,6 +8988,16 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
      }
  #endif
  
@@ -715,7 +820,7 @@ index 106cc5e..a9b84e8 100644
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -9611,6 +9683,9 @@ void WebPageProxy::viewIsBecomingInvisible()
+@@ -9611,6 +9725,9 @@ void WebPageProxy::viewIsBecomingInvisible()
  void WebPageProxy::processIsNoLongerAssociatedWithPage(WebProcessProxy& process)
  {
      m_navigationState->clearNavigationsFromProcess(process.coreProcessIdentifier());
@@ -725,7 +830,7 @@ index 106cc5e..a9b84e8 100644
  }
  
  void WebPageProxy::isNoLongerAssociatedWithRemotePage(RemotePageProxy&)
-@@ -13963,6 +14038,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -13963,6 +14080,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
          // If it does *during* process swapping, and the client triggers a reload, that causes bizarre WebKit re-entry.
          // FIXME: This might have to change
          m_navigationState->clearAllNavigations();
@@ -735,7 +840,7 @@ index 106cc5e..a9b84e8 100644
  
          if (m_controlledByAutomation) {
              if (RefPtr automationSession = configuration().processPool().automationSession())
-@@ -13974,7 +14052,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -13974,7 +14094,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
  void WebPageProxy::provisionalProcessDidTerminate()
  {
      ASSERT(m_provisionalPage);
@@ -759,10 +864,10 @@ index 106cc5e..a9b84e8 100644
  
  static bool NODELETE shouldReloadAfterProcessTermination(ProcessTerminationReason reason)
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
-index fe0a0d9..4d98944 100644
+index fe0a0d9..c810f4d 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.h
 +++ b/Source/WebKit/UIProcess/WebPageProxy.h
-@@ -1821,6 +1821,17 @@ public:
+@@ -1821,6 +1821,21 @@ public:
      void processDidBecomeResponsive(WebProcessProxy&);
      void resetStateAfterProcessTermination(ProcessTerminationReason);
      void provisionalProcessDidTerminate();
@@ -771,16 +876,20 @@ index fe0a0d9..4d98944 100644
 +    void awaitNavigation(API::Navigation&);
 +    void lookAfterAwaitedNavigation();
 +    void tellOfLostNavigation(API::Navigation&, const WebCore::ResourceError&);
++    // The page that is there has what was asked for, or will not have it: no load comes of it.
++    void didEndNavigationInPage(IPC::Connection&, WebCore::NavigationIdentifier);
 +    // The process of the page that is there, and whether what is awaited still needs an answer from it.
 +    bool doesNotAnswer() const;
-+    bool standsInTheWay() const;
++    bool needsAnswer() const;
++    bool standsInTheWay() const { return doesNotAnswer() && needsAnswer(); }
++    void askForAnswer();
 +    // The origin that the page writes with which is there: "null" when it shares it with nobody.
 +    const String& originOfPage() const { return m_originOfPage; }
 +#endif
      void dispatchProcessDidTerminate(WebProcessProxy&, ProcessTerminationReason);
      void willChangeProcessIsResponsive();
      void didChangeProcessIsResponsive();
-@@ -4349,6 +4360,11 @@ private:
+@@ -4349,6 +4364,11 @@ private:
      bool m_hasNetworkRequestsInProgress { false };
  
      HashSet<CheckedRef<WebProcessProxy>> m_unresponsiveProcesses;
@@ -792,6 +901,20 @@ index fe0a0d9..4d98944 100644
  } SWIFT_SHARED_REFERENCE(refWebPageProxy, derefWebPageProxy) SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT;
  
  using WeakPtrWebPageProxy = WeakPtr<WebPageProxy>;
+diff --git a/Source/WebKit/UIProcess/WebPageProxy.messages.in b/Source/WebKit/UIProcess/WebPageProxy.messages.in
+index 0968f7d..f00f969 100644
+--- a/Source/WebKit/UIProcess/WebPageProxy.messages.in
++++ b/Source/WebKit/UIProcess/WebPageProxy.messages.in
+@@ -166,6 +166,9 @@ messages -> WebPageProxy {
+     DidChangeMainDocument(WebCore::FrameIdentifier frameID, std::optional<WebCore::NavigationIdentifier> navigationID)
+     DidExplicitOpenForFrame(WebCore::FrameIdentifier frameID, URL url, String mimeType)
+     DidDestroyNavigation(WebCore::NavigationIdentifier navigationID)
++#if PLATFORM(THYLACINE)
++    DidEndNavigationInPage(WebCore::NavigationIdentifier navigationID)
++#endif
+     UpdateSandboxFlags(WebCore::FrameIdentifier frameID, WebCore::SandboxFlags sandboxFlags)
+     UpdateReferrerPolicy(WebCore::FrameIdentifier frameID, WebCore::ReferrerPolicy referrerPolicy)
+     UpdateOpener(WebCore::FrameIdentifier frameID, std::optional<WebCore::FrameIdentifier> newOpener)
 diff --git a/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp b/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp
 index f99547b..b7ae4ed 100644
 --- a/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp
@@ -875,6 +998,88 @@ index b3f2fc8..19031ef 100644
  }
  
  #if !PLATFORM(COCOA) && !PLATFORM(GTK) && !PLATFORM(WPE)
+diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.cpp b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+index 076fb19..341bb26 100644
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -2426,6 +2426,31 @@ void WebPage::loadDidCommitInAnotherProcess(WebCore::FrameIdentifier frameID, We
+     }
+ }
+ 
++#if PLATFORM(THYLACINE)
++void WebPage::lookForLoaderOf(std::optional<NavigationIdentifier> navigationID)
++{
++    if (!navigationID)
++        return;
++    if (m_pendingNavigationID && *m_pendingNavigationID == *navigationID)
++        m_pendingNavigationID = std::nullopt;
++    bool hasPage = false;
++    for (RefPtr frame : { RefPtr { m_mainFrame->coreLocalFrame() }, RefPtr { m_mainFrame->provisionalFrame() } }) {
++        if (!frame)
++            continue;
++        auto& loader = frame->loader();
++        for (RefPtr documentLoader : { RefPtr { loader.policyDocumentLoader() }, RefPtr { loader.provisionalDocumentLoader() }, RefPtr { loader.documentLoader() } }) {
++            if (documentLoader && documentLoader->navigationID() == navigationID)
++                return;
++        }
++        hasPage |= loader.stateMachine().committedFirstRealDocumentLoad();
++    }
++    if (hasPage)
++        send(Messages::WebPageProxy::DidEndNavigationInPage(*navigationID));
++    else
++        send(Messages::WebPageProxy::DidDestroyNavigation(*navigationID));
++}
++#endif
++
+ void WebPage::loadRequest(LoadParameters&& loadParameters)
+ {
+     WEBPAGE_RELEASE_LOG_FORWARDABLE(Loading, WebPageLoadRequest, loadParameters.navigationID ? loadParameters.navigationID->toUInt64() : 0, static_cast<unsigned>(loadParameters.shouldTreatAsContinuingLoad), loadParameters.request.isAppInitiated(), loadParameters.existingNetworkResourceLoadIdentifierToResume ? loadParameters.existingNetworkResourceLoadIdentifierToResume->toUInt64() : 0);
+@@ -2503,6 +2528,9 @@ void WebPage::loadRequest(LoadParameters&& loadParameters)
+         userGestureIndicator.emplace(IsProcessingUserGesture::Yes);
+ 
+     localFrame->loader().load(WTF::move(frameLoadRequest), WTF::move(loadParameters.requester));
++#if PLATFORM(THYLACINE)
++    lookForLoaderOf(loadParameters.navigationID);
++#endif
+ 
+     ASSERT(!m_pendingNavigationID);
+     ASSERT(!m_internals->pendingWebsitePolicies);
+@@ -2660,6 +2688,9 @@ void WebPage::reload(WebCore::NavigationIdentifier navigationID, OptionSet<WebCo
+         // The reload does nothing so we need to reset the pending navigation. See webkit.org/b/153210.
+         m_pendingNavigationID = std::nullopt;
+     }
++#if PLATFORM(THYLACINE)
++    lookForLoaderOf(navigationID);
++#endif
+ }
+ 
+ void WebPage::goToBackForwardItem(GoToBackForwardItemParameters&& parameters)
+@@ -2698,6 +2729,11 @@ void WebPage::goToBackForwardItem(GoToBackForwardItemParameters&& parameters)
+ #endif
+ 
+     m_pendingNavigationID = parameters.navigationID;
++#if PLATFORM(THYLACINE)
++    auto looksForLoader = makeScopeExit([this, protectedThis = Ref { *this }, navigationID = parameters.navigationID] {
++        lookForLoaderOf(navigationID);
++    });
++#endif
+     m_internals->pendingWebsitePolicies = WTF::move(parameters.websitePolicies);
+ 
+     Ref targetFrame = m_mainFrame;
+diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.h b/Source/WebKit/WebProcess/WebPage/WebPage.h
+index cc441df..b5d9028 100644
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.h
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.h
+@@ -3253,6 +3253,9 @@ private:
+     bool m_isAppNapEnabled { true };
+ 
+     Markable<WebCore::NavigationIdentifier> m_pendingNavigationID;
++#if PLATFORM(THYLACINE)
++    void lookForLoaderOf(std::optional<WebCore::NavigationIdentifier>);
++#endif
+ 
+     bool m_shouldConsiderEnhancedSecurityForInsecureResponseForCurrentNavigation { false };
+     bool m_mainFrameProgressCompleted { false };
 diff --git b/Source/WebKit/WebProcess/WebPage/thylacine/WebPageThylacine.cpp b/Source/WebKit/WebProcess/WebPage/thylacine/WebPageThylacine.cpp
 new file mode 100644
 index 0000000..0215362

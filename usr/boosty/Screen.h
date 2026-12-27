@@ -63,11 +63,6 @@ public:
         String reason;
         bool isLoading { false };
         bool awaitsPicture { false };
-        size_t asleep { 0 };
-        String question;
-        String list;
-        String finder;
-        String files;
     };
     virtual State state() const = 0;
 };

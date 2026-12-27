@@ -32,14 +32,8 @@ namespace Boosty {
 //   shot FILE     writes the paper
 //   whole         asks for all of it again: nothing on the paper may change
 //   tabs N        there are N tabs
-//   asleep N      waits until N tabs have been put aside
-//   list TEXT     waits until the user has the list TEXT before their eyes (Menu.h says how it is written), nothing for none
-//   saves TEXT    waits until the lines of the files that are saved have been painted as TEXT (Downloads.h), nothing for none
-//   close?        asks the window to close when it may stay
-//   find TEXT     waits until the finder has been painted as TEXT (Finder.h says how that is written), nothing for none
-//   asks TEXT     waits until the user has the question TEXT before their eyes (Sheet.h says how it is written), nothing for none; "asks!" looks once
 //   process NAME  the page's process is called NAME from now on
-//   same NAME     the page's process is the one that was called NAME; other NAME: it is not
+//   other NAME    the page's process is not the one that was called NAME
 //   line TEXT     waits until the address line has been painted as TEXT (Screen.h says how that is written); "line!" looks once
 //   notice TEXT   waits until the window says TEXT, or something that begins with it when it ends in "..."; nothing for an empty one
 //   trouble TEXT  the same for the heading that stands in the page's place
@@ -124,7 +118,7 @@ private:
         }
         m_stepBegan = Clock::now();
         // Who clicks sees the page first. "click!" does not wait for that.
-        static constexpr std::array ofTheMouse { "click ", "press ", "middle ", "right ", "move " };
+        static constexpr std::array ofTheMouse { "click ", "press ", "middle ", "move " };
         if (std::ranges::any_of(ofTheMouse, [&](auto* word) { return line.starts_with(word); }))
             return waitFor(line, [this] { return !m_client.state().awaitsPicture; }, { }, [this, line] { doStep(line); });
         doStep(line);
@@ -314,11 +308,10 @@ private:
                 press(Event::Button::Left, true);
                 press(Event::Button::Left, false);
             }
-        } else if (step == "middle" || step == "right") {
-            auto button = step == "middle" ? Event::Button::Middle : Event::Button::Right;
+        } else if (step == "middle") {
             moveTo(words);
-            press(button, true);
-            press(button, false);
+            press(Event::Button::Middle, true);
+            press(Event::Button::Middle, false);
         } else if (step == "move")
             moveTo(words);
         else if (step == "wheel") {
@@ -333,9 +326,7 @@ private:
             event.kind = Event::Kind::Focus;
             words >> event.isDown;
             m_client.handle(event);
-        } else if (step == "close?")
-            m_client.closeWasAsked();
-        else if (step == "close")
+        } else if (step == "close")
             return m_client.closeWasAsked();
         else if (step == "title")
             return waitFor(line, [this, rest] { return m_title == rest; });
@@ -381,27 +372,9 @@ private:
             words >> wanted;
             if (auto there = m_client.state().tabs; there != wanted)
                 printf("paper: wrong: %s, there are %zu\n", line.c_str(), there);
-        } else if (step == "list")
-            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().list), rest); }, [this] { return PaperScreen::words(m_client.state().list); });
-        else if (step == "saves")
-            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().files), rest); }, [this] { return PaperScreen::words(m_client.state().files); });
-        else if (step == "find")
-            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().finder), rest); }, [this] { return PaperScreen::words(m_client.state().finder); });
-        else if (step == "asks")
-            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().question), rest); }, [this] { return PaperScreen::words(m_client.state().question); });
-        else if (step == "asks!") {
-            if (auto is = PaperScreen::words(m_client.state().question); !matches(is, rest))
-                wrong(line, is);
-        } else if (step == "asleep") {
-            size_t wanted = 0;
-            words >> wanted;
-            return waitFor(line, [this, wanted] { return m_client.state().asleep == wanted; });
         } else if (step == "process")
             m_processes[rest] = m_client.state().pageProcess;
-        else if (step == "same") {
-            if (int process = m_client.state().pageProcess; process <= 0 || process != m_processes[rest])
-                printf("paper: wrong: %s, it is %d\n", line.c_str(), process);
-        } else if (step == "other") {
+        else if (step == "other") {
             auto named = m_processes.find(rest);
             int process = m_client.state().pageProcess;
             if (process <= 0 || named == m_processes.end() || named->second <= 0 || process == named->second)
