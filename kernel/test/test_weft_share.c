@@ -204,6 +204,7 @@ void test_weft_share_owner_gc(void) {
 // another server offers, is left alone.
 void test_weft_share_given_back(void) {
     enum { MAPPED, UNMAPPED, CLAIMED, ANOTHERS, LEGS };
+    struct test_retained was = test_retained_now();
     struct Proc *netd = make_proc();
     TEST_ASSERT(netd != NULL, "proc_alloc failed");
     netd->caps = CAP_HW_CREATE;
@@ -250,6 +251,7 @@ void test_weft_share_given_back(void) {
     TEST_ASSERT(left[ANOTHERS], "another server cannot give it back");
     TEST_EXPECT_EQ(holds[ANOTHERS], 1, "nor touch its hold");
     TEST_EXPECT_EQ((u64)end, (u64)0, "everything is paid back");
+    TEST_ASSERT(test_retained_same(&was), "and the sharer's account has no claim left");
 }
 
 void test_weft_syscall_share(void) {
