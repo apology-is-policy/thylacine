@@ -2376,7 +2376,7 @@ index f1c2a0f..94ab996 100644
  };
  
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..6418870 100644
+index a3ca585..e1f5e55 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -1610,6 +1610,13 @@ void WebPageProxy::swapToProvisionalPage(Ref<ProvisionalPageProxy>&& provisional
@@ -2439,7 +2439,7 @@ index a3ca585..6418870 100644
  #if !RELEASE_LOG_DISABLED
      auto urlHash = url.isValid() ? WTF::URLHash::hash(url) : 0;
      auto resourceDirectoryURLHash = resourceDirectoryURL.isValid() ? WTF::URLHash::hash(resourceDirectoryURL) : 0;
-@@ -2182,8 +2214,50 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+@@ -2182,7 +2214,49 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
  
      WEBPAGEPROXY_RELEASE_LOG_ERROR(Sandbox, "maybeInitializeSandboxExtensionHandle: unable to create sandbox extension");
      completionHandler(std::nullopt);
@@ -2470,8 +2470,8 @@ index a3ca585..6418870 100644
 +        m_leave = { navigation.navigationID(), url.string() };
 +    else
 +        m_leave = std::nullopt;
- }
- 
++}
++
 +bool WebPageProxy::mayGoToLocalPage(const WebProcessProxy& process, const API::Navigation& navigation, const URL& url)
 +{
 +    // To what it may have read, once to the page that the browser itself has it load now, and to where the history leads: no process puts an address of
@@ -2484,12 +2484,11 @@ index a3ca585..6418870 100644
 +    }
 +    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
 +    return item && URL { item->url() } == url;
-+}
+ }
 +#endif
-+
+ 
  void WebPageProxy::prepareToLoadWebPage(WebProcessProxy& process, LoadParameters& parameters)
  {
-     addPlatformLoadParameters(process, parameters);
 @@ -2231,7 +2305,11 @@ RefPtr<API::Navigation> WebPageProxy::loadRequest(WebCore::ResourceRequest&& req
      if (!hasRunningProcess())
          launchProcess(Site { request.url() }, ProcessLaunchReason::InitialProcess);
@@ -2867,7 +2866,20 @@ index a3ca585..6418870 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  
-@@ -19433,14 +19667,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
+@@ -14155,6 +14389,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
+     if (terminationReason != ProcessTerminationReason::NavigationSwap)
+         m_provisionalPage = nullptr;
+ 
++#if PLATFORM(THYLACINE)
++    // What the page that ended was on the way to by itself goes with it, and then nobody else puts the list back.
++    if (terminationReason != ProcessTerminationReason::NavigationSwap)
++        backForwardList().standAtPage();
++#endif
++
+     if (protectedPageClient) {
+         if (terminationReason == ProcessTerminationReason::NavigationSwap)
+             protectedPageClient->processWillSwap();
+@@ -19433,14 +19673,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
  
  // When enabled, resolves a WebContent-supplied identifier through the page's own list.
  // When disabled, falls back to the process-global map.
@@ -2888,7 +2900,7 @@ index a3ca585..6418870 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didCacheBackForwardItem: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return completionHandler(false);
-@@ -19454,6 +19692,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
+@@ -19454,6 +19698,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
          WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "didCacheBackForwardItem: redirecting cache from stale itemID %" PUBLIC_LOG_STRING " to current itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data(), currentItem->identifier().toString().utf8().data());
          item = WTF::move(currentItem);
          itemID = item->identifier();
@@ -2899,7 +2911,7 @@ index a3ca585..6418870 100644
      }
  
      // Race guard: skip when the item is the target of a pending API navigation
-@@ -19509,7 +19751,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
+@@ -19509,7 +19757,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
      // WP-initiated eviction (capacity / expiration). Idempotent: drop our entry
      // if any. UI→WP discard IPCs are NOT sent because the WP that informed us
      // has already evicted on its side.
@@ -2908,7 +2920,7 @@ index a3ca585..6418870 100644
      if (!item || !item->backForwardCacheEntry())
          return;
      protect(backForwardCache())->removeEntry(*item);
-@@ -19521,7 +19763,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19521,7 +19769,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
      // immediately after BackForwardCache::take() succeeds, ahead of any
      // DidCacheBackForwardItem for the outgoing page in the same load. Drops
      // the UI-side entry.
@@ -2917,7 +2929,7 @@ index a3ca585..6418870 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didTakeBackForwardItemForRestoration: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return;
-@@ -19540,7 +19782,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19540,7 +19788,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
  
  void WebPageProxy::discardBackForwardCacheEntry(BackForwardItemIdentifier itemID)
  {

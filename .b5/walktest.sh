@@ -26,7 +26,7 @@ runs=()
 run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | replaces-*) kinds=fresh;; leaves-on) kinds=kept;; esac # their server gives a page once
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | replaces-*) kinds=fresh;; leaves-on) kinds=kept;; esac # their server gives a page once
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -203,6 +203,16 @@ back!= =>
 later!=700 => 
 reload => ~w - - \| $o/w\.html \| - \| 2/2( \(did not load, [0-9]+\))?
 js=history.pushState('on', '', '?on'); say() => ~w\?on on - \| $o/w\.html\?on \| - \| 3/3
+STEPS
+# Its process ends while its user is on the way back within the same site: the entry that ended is still where the tab stands, and nothing lies behind it.
+run ends-on <<STEPS
+open=$web/once-end-slow.html => once-end-slow - - | web/once-end-slow.html | - | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+back!= => 
+later!=700 => 
+crash => ~.* \| 2/2 .*\(the page's process ended\).*
+go=1 => ~.* \| 2/2 .*\(nothing there\).*
+reload => w - - | web/w.html | - | 2/2
 STEPS
 # And when it puts another page in its own place, one of another site and one of its own.
 run replaces-on <<STEPS
