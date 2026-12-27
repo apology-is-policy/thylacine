@@ -2023,7 +2023,7 @@ index f1c2a0f..ba2ade2 100644
      void backForwardListContainsItem(WebCore::BackForwardItemIdentifier, CompletionHandler<void(bool)>&&);
      void backForwardListCounts(CompletionHandler<void(WebBackForwardListCounts&&)>&&);
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..3074948 100644
+index a3ca585..1acf970 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -1610,6 +1610,13 @@ void WebPageProxy::swapToProvisionalPage(Ref<ProvisionalPageProxy>&& provisional
@@ -2122,16 +2122,16 @@ index a3ca585..3074948 100644
      if (lastNavigationAction)
          navigation->setLastNavigationAction(*lastNavigationAction);
  
-@@ -2348,6 +2408,9 @@ void WebPageProxy::loadRequestWithNavigationShared(Ref<WebProcessProxy>&& proces
+@@ -2347,6 +2407,9 @@ void WebPageProxy::loadRequestWithNavigationShared(Ref<WebProcessProxy>&& proces
+ 
          navigation->setIsLoadedWithNavigationShared(true);
          protectedProcess->markProcessAsRecentlyUsed();
-         if (!protectedProcess->isLaunching() || !url.protocolIsFile())
 +#if PLATFORM(THYLACINE)
-+            keepBackLocalPage(loadParameters, *protectedProcess);
++        keepBackLocalPage(loadParameters, *protectedProcess);
 +#endif
+         if (!protectedProcess->isLaunching() || !url.protocolIsFile())
              protectedProcess->send(Messages::WebPage::LoadRequest(WTF::move(loadParameters)), webPageID);
          else
-             protectedProcess->send(Messages::WebPage::LoadRequestWaitingForProcessLaunch(WTF::move(loadParameters), protectedThis->pageLoadState().resourceDirectoryURL(), protectedThis->identifier(), true), webPageID);
 @@ -2398,6 +2461,10 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
  
      Ref navigation = m_navigationState->createLoadRequestNavigation(legacyMainFrameProcess().coreProcessIdentifier(), ResourceRequest(URL { fileURL }), protect(backForwardList().currentItem()));
@@ -2143,16 +2143,16 @@ index a3ca585..3074948 100644
      navigation->markRequestAsFromClientInput();
  
      if (shouldForceForegroundPriorityForClientNavigation())
-@@ -2436,6 +2503,9 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
+@@ -2433,6 +2500,9 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
+         protectedThis->prepareToLoadWebPage(*protectedProcess, loadParameters);
+ 
+         protectedProcess->markProcessAsRecentlyUsed();
++#if PLATFORM(THYLACINE)
++        keepBackLocalPage(loadParameters, *protectedProcess);
++#endif
          if (protectedProcess->isLaunching())
              protectedThis->send(Messages::WebPage::LoadRequestWaitingForProcessLaunch(WTF::move(loadParameters), resourceDirectoryURL, protectedThis->identifier(), checkAssumedReadAccessToResourceURL));
          else
-+#if PLATFORM(THYLACINE)
-+            keepBackLocalPage(loadParameters, *protectedProcess);
-+#endif
-             protectedThis->send(Messages::WebPage::LoadRequest(WTF::move(loadParameters)));
-         protectedProcess->startResponsivenessTimer();
-     });
 @@ -2668,6 +2738,10 @@ void WebPageProxy::loadAlternateHTML(Ref<WebCore::DataSegment>&& htmlData, const
  
  void WebPageProxy::stopLoading()
