@@ -1448,6 +1448,18 @@ bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out) {
     return should_free;
 }
 
+void burrow_shared_charged(struct Burrow *v, struct burrow_charge *out) {
+    *out = (struct burrow_charge){ 0, 0 };
+    if (v->magic != VMO_MAGIC) extinction("burrow_shared_charged of corrupted BURROW (use-after-free?)");
+    spin_lock(&v->lock);
+    if (v->shared_out && v->payer_unmapped) {
+        *out = (struct burrow_charge){ v->charge_as_id, v->charge_pages };
+        v->charge_as_id = 0;
+        v->charge_pages = 0;
+    }
+    spin_unlock(&v->lock);
+}
+
 bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
                              u32 *out_refund) {
     struct burrow_charge paid;

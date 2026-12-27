@@ -1952,6 +1952,67 @@ void test_weft_retention_ends_last(void) {
     TEST_ASSERT(none, "no claim, record or account is left");
 }
 
+// A ring that its sharer unmaps before the guest comes is paid for by the sharer until then, and
+// no longer. Refused, its memory goes too; mapped, it is the guest that is counted for it. One that
+// it unmaps after the guest came (NOT_FIRST) it pays for until then.
+enum { FIRST_KIND, FIRST_CLAIM, FIRST_LIMIT, FIRST_GEOMETRY, FIRST_MAPPED, NOT_FIRST, FIRSTS };
+static const char *sharer_unmaps_first(const struct share_pay *f, struct dev9p_priv *priv) {
+    static const char *const pays[FIRSTS] = {
+        "a ring said to be a window is refused, and its sharer pays on", "so is one whose claim is refused",
+        "and one past the guest's limit", "and one of three entries", "a guest maps it, and its sharer pays on",
+        "a sharer that maps its ring yet pays for it" };
+    struct Proc *s = f->server, *c = f->client;
+    const u64 size = 2u * PAGE_SIZE;
+    for (u32 how = 0; how < FIRSTS; how++) {
+        const u32 paid = s->as->page_count, count = c->as->shared_map_pages;
+        const u64 gone = burrow_total_destroyed();
+        s64 va = sys_burrow_attach_for_proc(s, size);
+        s64 id = va > 0 ? sys_weft_share_for_proc(s, (u64)va, size) : -1;
+        const u64 at = (u64)va;
+        if (id <= 0 || (how != NOT_FIRST && sys_burrow_detach_for_proc(s, at, size) != 0))
+            return "a ring, shared and unmapped";
+        const u32 pages = (u32)burrow_backing_pages(size);
+        if (s->as->page_count != paid + pages) return "the share keeps it, and its sharer pays";
+        if (how == FIRST_CLAIM) kmem_cache_test_refuse("retain_hold", 0);
+        if (how == FIRST_LIMIT) c->as->shared_map_pages = PROC_SHARED_MAP_MAX_PAGES;
+        va = weft_map_claimed(c, priv, (u64)id, how == FIRST_KIND ? 0 : how == FIRST_GEOMETRY ? 3 : 8, 0);
+        if (how == FIRST_LIMIT) c->as->shared_map_pages = count;
+        if (how == FIRST_CLAIM && !kmem_cache_test_refused()) return "no claim was asked for";
+        if ((how >= FIRST_MAPPED) != (va > 0)) return "the last two are mapped";
+        if (s->as->page_count != paid + (how == NOT_FIRST ? pages : 0u)) return pays[how];
+        if (how == NOT_FIRST && sys_burrow_detach_for_proc(s, at, size) != 0) return "the sharer unmaps it too";
+        if (how >= FIRST_MAPPED) {
+            if (s->as->page_count != paid) return "its last unmap ends what it pays";
+            if (c->as->shared_map_pages != count + 2u) return "the guest is counted for it";
+            pay_close(priv, c);                         // and its mapping outlives the binding
+            if (sys_burrow_detach_for_proc(c, (u64)va, size) != 0) return "the guest unmaps it";
+        }
+        if (burrow_total_destroyed() != gone + 1u) return "then the memory goes";
+        if (s->as->page_count != paid) return "and nothing is given back twice";
+    }
+    return NULL;
+}
+void test_weft_sharer_unmaps_first(void) {
+    struct share_pay f;
+    struct dev9p_priv *priv = share_pay_begin(&f) ? pay_priv(f.server) : NULL;
+    const char *error = "two Procs and their accounts";
+    if (priv) {
+        proc_test_link(f.server);        // a refund looks for the space among the Procs
+        proc_test_link(f.client);        // and finds this one's before it
+        const u32 had = f.client->as->page_count += 8;
+        error = sharer_unmaps_first(&f, priv);
+        if (!error && f.client->as->page_count != had) error = "the space that paid is refunded";
+        f.client->as->page_count -= 8;
+        if (priv->weft) pay_close(priv, f.client);
+        proc_test_unlink(f.client);
+        proc_test_unlink(f.server);
+    }
+    if (f.server) weft_share_release_owner(f.server);
+    bool none = share_pay_end(&f);
+    TEST_ASSERT(error == NULL, error);
+    TEST_ASSERT(none, "no claim, record or account is left");
+}
+
 // The reaper takes a dead server's buffer away: from a weave's client the mapping too, from
 // a GPU buffer's the pages under it. Either way nobody pays for the buffer any more, and the
 // zero pages put in its place are the client's private memory, which no claim is for.

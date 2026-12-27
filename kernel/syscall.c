@@ -9447,7 +9447,7 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     spin_unlock(&p->as->lock);
 
     u64 share_id = weft_share_register(p, v);   // takes its OWN registration pin
-    burrow_unref(v);                            // drop the temp ref
+    weft_pin_drop(v);                           // the last, if a sibling unmapped the ring meanwhile
     if (share_id == 0) return -1;               // full registry -> the flow stays byte-copy
 
     // share_id is a u64 monotonic from 1; it stays well below the s64 sign bit
@@ -9490,7 +9490,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     bool paid = kind >= 0 && retain_hold_new(burrow_retainee(v), p->account, &mapped) &&
                 retain_hold_new(burrow_retainee(v), p->account, &pinned);
     if (!paid) {
-        burrow_unref(v);                 // the sharer's pin, and only then its claim
+        weft_pin_drop(v);                // the sharer's pin, and only then its claim
         retain_settle(&sharer);
         retain_hold_put(mapped);
         return kind < 0 ? -1 : -T_E_NOMEM;
@@ -9506,7 +9506,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // fifth axis -- R2-F3): the pages are the SHARER's commit, so page_count is
     // untouched, but the cross-Proc pin is bounded + accounted.
     if (!addrspace_lock_change(p->as)) {
-        burrow_unref(v);                 // drop the claimed registration pin
+        weft_pin_drop(v);                // the claimed registration pin
         retain_hold_put(mapped);
         retain_hold_put(pinned);
         return -1;
@@ -9514,20 +9514,21 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     u64 va;
     if (vma_find_gap(p, bsize, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &va) != 0) {
         spin_unlock(&p->as->lock);
-        burrow_unref(v);                 // drop the claimed registration pin
+        weft_pin_drop(v);                // the claimed registration pin
         retain_hold_put(mapped);
         retain_hold_put(pinned);
         return -1;
     }
     if (burrow_share_into(p, v, va, VMA_PROT_RW) != 0) {
         spin_unlock(&p->as->lock);
-        burrow_unref(v);
+        weft_pin_drop(v);
         retain_hold_put(mapped);
         retain_hold_put(pinned);
         return -1;
     }
     vma_retain_in(p->as, va, v, mapped);
-    const int filled = burrow_fill(p, v, va, bsize);
+    const int filled = burrow_fill(p, v, va, bsize);    // lets the lock go
+    weft_sharer_settle(v);               // the pin holds it, whatever became of the mapping
 
     // Build the binding -- it will OWN the registration pin (transferred from
     // the claim). RING: compute the kernel-private ring view (geometry) from
@@ -13470,7 +13471,7 @@ s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id) {
     }
     // The handle has its claim, or there is none: either way the sharer's ends here, after
     // the reference that it stood for.
-    burrow_unref(v);
+    weft_pin_drop(v);
     retain_settle(&sharer);
     return fd;
 }

@@ -381,10 +381,20 @@ void weft_share_give_back(u64 share_id, u64 server_stripes) {
     struct retain_claim sharer;
     struct Burrow *v = weft_share_claim_offered(share_id, server_stripes, &sharer);
     if (!v) return;
+    weft_pin_drop(v);
+    retain_settle(&sharer);
+}
+
+void weft_pin_drop(struct Burrow *v) {
     struct burrow_charge paid;
     (void)burrow_unref_charged(v, &paid);
     if (paid.pages) proc_page_refund_space(paid.as_id, paid.pages);
-    retain_settle(&sharer);
+}
+
+void weft_sharer_settle(struct Burrow *v) {
+    struct burrow_charge paid;
+    burrow_shared_charged(v, &paid);
+    if (paid.pages) proc_page_refund_space(paid.as_id, paid.pages);
 }
 
 // Drops a pin that `owner`'s registration held and gives its account the claim back.
@@ -574,7 +584,9 @@ void weft_binding_release(struct weft_binding *b) {
     if (!b) return;
     // Drop the registration pin (handle_count). The guest's ring MAPPING
     // (mapping_count) is owned by the guest VMA + reclaimed by vma_drain at
-    // guest exit (the Loom-ring precedent) -- never here.
+    // guest exit (the Loom-ring precedent) -- never here. The sharer pays nothing that
+    // this pin holds: a region that a guest has mapped is settled by its map, or by the
+    // sharer's own last unmap.
     if (b->burrow) burrow_unref(b->burrow);
     b->burrow = NULL;
     retain_hold_put(b->hold);

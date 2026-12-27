@@ -450,6 +450,7 @@ void test_weft_share_register_claim(void);
 void test_weft_share_full(void);
 void test_weft_share_owner_gc(void);
 void test_weft_share_given_back(void);
+void test_weft_sharer_unmaps_first(void);
 void test_weft_hostmem_share(void);
 void test_weft_hostmem_refcount(void);
 void test_weft_hostmem_resolve(void);

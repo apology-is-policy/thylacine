@@ -483,6 +483,12 @@ struct Burrow *weft_share_claim_offered(u64 share_id, u64 server_stripes,
 // if its own mapping has gone. The last hold of the block frees it: hold no lock.
 void weft_share_give_back(u64 share_id, u64 server_stripes);
 
+// The sharer may unmap its memory before anybody comes for the share. Drops a claimed pin of
+// such a share: what the sharer pays goes back to its space, if no guest has it mapped.
+void weft_pin_drop(struct Burrow *v);
+// The same when a guest has mapped it: the guest is counted for it now.
+void weft_sharer_settle(struct Burrow *v);
+
 // GC every UN-claimed share owned by `owner` (drops each registration pin). The
 // share_outlives_flow backstop: a netd that registered a ring but died before
 // the kernel claimed it must not leak the pinned ring Burrow. Called by every

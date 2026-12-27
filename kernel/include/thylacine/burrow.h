@@ -857,6 +857,11 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // owed), and the caller finds the space it names (proc_page_refund).
 struct burrow_charge { u64 as_id; u32 pages; };
 bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out);
+// burrow_shared_charged: for the one who has just shared the region out. The payer's last
+// unmap settles a region that is shared out by then; when it came first, and a handle held the
+// region (payer_unmapped), the record comes out here, and the sharer does not pay until the
+// guest is done.
+void burrow_shared_charged(struct Burrow *v, struct burrow_charge *out);
 bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
                              u32 *out_refund);
 bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer,

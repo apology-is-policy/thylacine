@@ -1900,6 +1900,7 @@ void test_devsrv_seat_import_gates(void) {
     int anon_h = 0;
     s64 id = 0, anon_va = 0, anon_id = 0, sid = 0, fd = -1, big_id = 0, raced_id = 0, kept_id = 0;
     u64 live0 = 0, plain_id = 0;
+    u32 pays = 0;
     bool shape = false;
     struct MemoryAccount *sa = account_child(account_root()), *pa = account_child(account_root());
 
@@ -1980,6 +1981,14 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)anon_id), -T_E_INVAL,
         "an ANON share is never importable");
     IMPORT_CHECK_EQ(burrow_handle_count(anon), anon_h, "ANON refusal drops the claimed pin");
+    pays = peer->as->page_count;
+    anon_va = sys_burrow_attach_for_proc(peer, PAGE_SIZE);
+    anon_id = anon_va > 0 ? sys_weft_share_for_proc(peer, (u64)anon_va, PAGE_SIZE) : -1;
+    IMPORT_CHECK(anon_id > 0 && sys_burrow_detach_for_proc(peer, (u64)anon_va, PAGE_SIZE) == 0,
+        "another, which the peer unmaps");
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)anon_id), -T_E_INVAL,
+        "is refused too");
+    IMPORT_CHECK_EQ(peer->as->page_count, pays, "and the peer pays for it no more");
 
     plain = seat_import_mint(peer, SEAT_IMPORT_VA2, 1, false);
     IMPORT_CHECK(plain != NULL, "the peer mints + maps a plain DMA region");

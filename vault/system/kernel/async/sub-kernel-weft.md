@@ -57,6 +57,13 @@ Three calls, and none of them hands a shared object to anyone:
   server ended, and 64 of them left none for a window or a flow. Witnesses:
   `weft.share_given_back`, `p9_closer.late_share_goes_back`,
   `9p_client.late_weft_share_to_sink`.
+- **A sharer that unmaps first** — it may unmap the block while the share is on offer, and the
+  claimed pin is then what its charge hangs on (`Burrow.payer_unmapped`). A claim that is
+  refused drops the pin by `weft_pin_drop`, which refunds the space that paid; once a guest has
+  the block mapped, `weft_sharer_settle` does (`burrow_shared_charged`), for from then on the
+  guest is counted for it. So no binding's pin and no reaper's drop ever carries a charge.
+  Until 2026-12-27 those drops told nobody, and the sharer paid for the block to its own end.
+  Witnesses: `weft.sharer_unmaps_first`, `devsrv.seat_import_gates`.
 - **Import** (Lictor's seat import, 2026-09-22) — a trusted broker claims an
   identifier only if its registrant's stripes match the peer the broker's accepted
   connection names. The seat-import syscall checks the seat service and its
