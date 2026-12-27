@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-slice, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -64,11 +64,14 @@ machinery around it.
   and the tables of a dead space ([[sub-kernel-vma]], [[sub-kernel-mmu]]). Tests: `long_loops.last_drop`,
   `.small_burrows`, `.drain_of_mappings`, `.tables`.
 - `sched_body_begin()`, `sched_body_end(was)` — around a stretch as long as its program
-  chose, where a thread runs with interrupts masked. Between them it runs like a syscall
+  chose, on a thread that is in no syscall's body: with interrupts masked, or a kernel
+  thread's. Between them it runs like a syscall
   body: marked, so that the offers above count, and with interrupts served. The end puts
   both back as they were. The caller holds no lock. Callers: the last close of a dying Proc
   and the release of its namespace ([[sub-kernel-death]]), and a page fault's last drop of
-  a Burrow ([[sub-kernel-fault]]). Tests: `long_loops.exit_close`, `.drop_by_a_fault`.
+  a Burrow ([[sub-kernel-fault]]), and the leaves that Weft's reaper takes out ahead
+  ([[sub-kernel-weft]]). Tests: `long_loops.exit_close`, `.drop_by_a_fault`,
+  `weft.what_it_unmaps_goes_in_pieces`.
 - `sched_tick()` — called from every timer IRQ. Charges the running thread
   and, with its slice over, requests preemption.
 - `preempt_check_irq()` — called from the IRQ-return and syscall-return

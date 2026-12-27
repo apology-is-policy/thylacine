@@ -95,9 +95,11 @@ MUTANTS=[
  ('fill-passes-a-cut-piece','burrow','            if (m->burrow == v && m->prot)\n','            if (m->burrow == v && m->prot && m->vaddr_start <= at && m->vaddr_end >= upto)\n','siblings','was made without its leaf'),
  ('refused-fill-leaves-its-pieces','burrow','            return made_rest_goes(p, v, vaddr, length);\n','            spin_lock(&as->lock);\n            made_goes(p, v, vaddr, length);\n            return -(int)T_E_NOMEM;\n','siblings','a piece of what it made is left'),
  ('refused-copy-leaves-its-pieces','burrow','    return rc == -(int)T_E_NOMEM ? made_rest_goes(p, v, vaddr, length) : rc;\n','    if (rc == -(int)T_E_NOMEM) (void)burrow_unmap_made(p, v, vaddr, length);\n    return rc;\n','siblings','a piece of what it made is left'),
- ('refused-copy-waits-for-nobody','burrow','        spin_lock(&as->lock);\n        if (burrow_leaving_finish(as)) {\n            rc =','        spin_lock(&as->lock);\n        if (false) {\n            rc =','siblings','long unmaps give back at once|something leaves while'),
+ ('refused-copy-waits-for-nobody','burrow','            if (burrow_leaving_finish(as)) {     // the lock','            if (false) {     // the lock','siblings','long unmaps give back at once|something leaves while'),
+ ('refused-fill-answers-0','burrow','            return made_rest_goes(p, v, vaddr, length);\n','            (void)made_rest_goes(p, v, vaddr, length);\n            return 0;\n','siblings','answers that it is there'),
+ ('refused-copy-answers-0','burrow','    return rc == -(int)T_E_NOMEM ? made_rest_goes(p, v, vaddr, length) : rc;\n','    return rc == -(int)T_E_NOMEM ? made_rest_goes(p, v, vaddr, length), 0 : rc;\n','siblings','answers that it is there'),
  ('rest-in-one-hold','burrow','            if (upto < hi) {\n','            if (false) {\n','alone',LEAVES),
- ('rest-takes-what-lies-between','burrow','(m->burrow == v) != ours) break;\n','false) break;\n','siblings','is gone|would not go|a piece of what it made is left'),
+ ('rest-takes-what-lies-between','burrow','made_piece(m, v, vaddr, end) != ours) break;\n','false) break;\n','siblings','is gone|would not go|a piece of what it made is left'),
  ('fork-keeps-a-leaf','burrow','    (void)mmu_clear_user_range(as, at + (u64)(from - slot) * PAGE_SIZE, *stop, c);\n','','siblings','outlived the fork|writes into a page that a fork shares'),
 ]
 if __name__=='__main__':

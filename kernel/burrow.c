@@ -2699,35 +2699,53 @@ bool burrow_unmap_made(struct Proc *p, struct Burrow *v, u64 vaddr, size_t lengt
     return there;
 }
 
+// Is `m` what a call has made of `v` at [vaddr, end), or what is left of that? Lent memory and a
+// waterhole are mapped whole or not at all, for no unmap and no protect cuts such a mapping: one
+// that is longer or shorter is a sibling's own.
+static bool made_piece(const struct Vma *m, const struct Burrow *v, u64 vaddr, u64 end) {
+    return m->burrow == v &&
+           (!(m->flags & VMA_FLAG_SHARED_IN) || (m->vaddr_start == vaddr && m->vaddr_end == end));
+}
+
 // Takes out what is left of the mapping that a call has made of `v` at `vaddr`, before the call is
 // refused. Between two holds a sibling may have cut it with protects, into as many mappings as it
 // has pages, and have put memory of its own between them. So a hold looks at SCHED_LOOP_STRIDE
-// mappings side by side, all of `v` or none, and takes a piece of their leaves, or them. One long
-// unmap at a time gives back (ready_in), and this may be one. Called with no lock held; the answer
-// is the call's: -T_E_NOMEM, or -T_E_IO for a thread that is to die, and then some may stand.
+// mappings side by side, all of the call's or none, and takes a piece of their leaves, or them.
+// One long unmap at a time gives back (ready_in), and this may be one: with something left to take
+// it waits for the others. Called with no lock held; the answer is the call's: -T_E_NOMEM, nothing
+// is left, or -T_E_IO, the thread is to die and something is.
 static int made_rest_goes(struct Proc *p, struct Burrow *v, u64 vaddr, u64 length) {
     struct AddrSpace *as = p->as;
     const u64 end = vaddr + length;
     u64 at = vaddr, ahead = vaddr;       // nothing of `v` before the one, no leaf of it before the other
     int rc = -(int)T_E_NOMEM;
+    bool dying = false;
     addrspace_hold_copies(as);
-    for (;;) {
+    while (at < end) {
         spin_lock(&as->lock);
-        if (burrow_leaving_finish(as)) {
-            rc = -(int)T_E_IO;
-            break;
-        }
         const struct Vma *m = vma_next_overlap_in(as, at, end);
+        if (m && made_piece(m, v, vaddr, end)) {
+            if (dying) {
+                spin_unlock(&as->lock);
+                rc = -(int)T_E_IO;
+                break;
+            }
+            if (burrow_leaving_finish(as)) {     // the lock is free, and was: look again
+                dying = true;
+                continue;
+            }
+            m = vma_next_overlap_in(as, at, end);
+        }
         if (!m) {
             spin_unlock(&as->lock);
             break;
         }
-        const bool ours = m->burrow == v;
+        const bool ours = made_piece(m, v, vaddr, end);
         const u64 lo = m->vaddr_start;
         u64 hi = m->vaddr_end;
         for (u32 looked = 1; looked < SCHED_LOOP_STRIDE; looked++) {
             m = m->next;
-            if (!m || m->vaddr_start >= end || (m->burrow == v) != ours) break;
+            if (!m || m->vaddr_start >= end || made_piece(m, v, vaddr, end) != ours) break;
             hi = m->vaddr_end;
         }
         if (!ours) {

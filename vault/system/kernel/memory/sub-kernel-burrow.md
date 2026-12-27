@@ -527,12 +527,15 @@ mapping there. A fork in between is refused, as for any memory that is mapped he
 the space may live on, and the next unmap finds it. Only `weft_map_claimed` has to take its own out ([[sub-kernel-weft]]). The caller keeps its reference to the Burrow meanwhile, so the address of `v` names it for certain, and the
 attach's drop of it settles the charge, for it can be the last. That may be the payer's last hold and not the block's: if a sibling forks meanwhile the child maps the block too, and if another unmaps it here,
 neither that unmap, for the handle is held, nor the handle's drop, for the child has a mapping, used to settle, and the space paid until its end (S29-673). `payer_unmapped`, set by the payer's last unmap that could not settle and taken back by a new mapping of the payer's, has the last handle do it. A
-ring's registered buffer is held in the same way. Witness: `burrow.settled_by_the_last_handle`, and `tools/test-burrow-ranges.py`, which found it. A page table that is refused in the first hold takes the mapping back out
+ring's pin is never beside a fork's mapping: a ring registers a block that may be written and marks it (`written_past`), and `clone_one_vma` shares neither. Witness: `burrow.settled_by_the_last_handle`, and `tools/test-burrow-ranges.py`, which found it. A page table that is refused in the first hold takes the mapping back out
 in the same hold (`made_goes`), before a sibling has seen it; that is all there is for a sealed code region, one piece at most, which a range detach would not take. Later it goes piece by piece, whatever a sibling's protect has
 cut it into (`made_rest_goes`; until S29-663 only the whole one was looked for, so a cut one stayed, paid for, behind a call that had said `-T_E_NOMEM`), and a thread that is to die goes on to the end of it (`long_loops.map_a_waterhole`).
 The pieces may be as many as the pages, with a sibling's own memory between them. So a hold looks at `SCHED_LOOP_STRIDE` mappings side by side, all of `v` or none of it, takes a
 piece of their leaves out or the mappings themselves (`range_goes`), and gives the CPU away behind that; one mapping a turn walked the list six times for each and paused nowhere (S29-668). A
-private copy's pages may be a long unmap, so each hold first waits for those of others (`burrow_leaving_finish`), and only there a thread that is to die ends early: `-T_E_IO`, and what is left stands as after any such end.
+private copy's pages may be a long unmap, so a hold that finds something to take first waits for those of others (`burrow_leaving_finish`) and looks again, for the lock was free; only there a thread that is to die ends early: `-T_E_IO`, and
+only while something is left, which then stands as after any such end. With nothing left the answer is `-T_E_NOMEM`, at once (S29-676: a turn more, which waited first, could tell a dying caller that its mapping stood, and Weft then took a
+sibling's of the same buffer). What is the call's is asked of each mapping (`made_piece`): one of `v`, and, of a kind that neither an unmap nor a protect cuts (`VMA_FLAG_SHARED_IN`: lent memory, a waterhole), exactly the call's extent. Until
+S29-677 any mapping of `v` that touched the range went whole, also more of the same waterhole that a sibling had mapped there.
 Witness: `long_loops.file_copy_has_its_leaves`, a copy of 600 pages in 600 pieces, refused: 256 of them a hold.
 
 What the kernel unmaps without the program's asking goes the same way (S29-660): `burrow_unmap_made(p, v, vaddr, length)` takes out

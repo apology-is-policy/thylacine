@@ -1647,9 +1647,10 @@ void test_weft_map_killed_between_the_leaves(void) {
 
 // What Weft takes out by itself, a long weave or GPU buffer, goes as an unmap of the program's
 // does: its leaves in pieces, with the space's lock free between two of them, and the mapping at
-// the end. A sibling that puts something else there in between keeps it.
+// the end. A sibling that puts something else there in between keeps it. The reaper is a thread of
+// the kernel's, and gives the CPU away between two pieces only, as a call's body does.
 enum { GOES_CLOSED, GOES_LOST, GOES_REAPED, GOES_REFILLED, GOES_REPLACED, GOES_QUIESCED, GOES };
-static struct { struct Proc *p; u64 va; u32 gaps; bool whole, replace, quiesce, ok; } g_goes;
+static struct { struct Proc *p; u64 va; u32 gaps, bodies; bool whole, replace, quiesce, ok; } g_goes;
 static bool goes_leaf(const struct AddrSpace *as, u64 at) {
     return mmu_user_pte_admits((struct AddrSpace *)as, g_goes.va + at, true, false);
 }
@@ -1657,6 +1658,7 @@ static void goes_gap(struct AddrSpace *as, u64 at) {
     struct Proc *p = g_goes.p;
     if (at || !p || as != p->as) return;             // a fill's pause, or another space's
     const u32 gap = g_goes.gaps++;
+    g_goes.bodies += current_thread()->in_syscall != 0;
     const u64 piece = (u64)SCHED_LOOP_STRIDE * PAGE_SIZE;
     spin_lock(&as->lock);
     const struct Vma *m = vma_lookup_in(as, g_goes.va);
@@ -1704,11 +1706,12 @@ static const char *weft_goes(const struct share_pay *f, struct dev9p_priv *priv,
         }
     }
     g_goes.p = c;
-    g_goes.gaps = 0;
+    g_goes.gaps = g_goes.bodies = 0;
     g_goes.whole = g_goes.ok = true;
     g_goes.replace = how == GOES_REPLACED;
     g_goes.quiesce = how == GOES_QUIESCED;
     int swept = 1;
+    const u8 marker = current_thread()->in_syscall;
     burrow_piece_pause_hook_for_test(goes_gap);
     if (how == GOES_CLOSED)    pay_close(priv, c);
     else if (how == GOES_LOST) won = weft_map_claimed(c, priv, id, 0, 0);
@@ -1723,6 +1726,8 @@ static const char *weft_goes(const struct share_pay *f, struct dev9p_priv *priv,
     const char *error = NULL;
     if (!g_goes.whole)                                     error = "a piece a hold, and the mapping there until the end";
     else if (g_goes.gaps != (how >= GOES_REPLACED ? 1u : 2u)) error = "three pieces of 600 leaves";
+    else if (how >= GOES_REAPED && (g_goes.bodies != g_goes.gaps || current_thread()->in_syscall != marker))
+        error = "the reaper's pieces go as a call's do, and then it is a thread of the kernel's again";
     else if (swept != 1 || !g_goes.ok || (how == GOES_LOST && won != va)) error = "what was asked for came of it";
     else if (how == GOES_QUIESCED ? !m || first || !last || still != lent + 600u
            : how == GOES_REPLACED ? !m || !first || !last || still != lent

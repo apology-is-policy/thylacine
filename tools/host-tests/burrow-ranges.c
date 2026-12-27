@@ -357,6 +357,7 @@ struct call {
     const struct Burrow *of;
     u32 undoing;                        // calls beneath it that were
     bool lent;                          // the kernel takes it back
+    bool undone, left;                  // the call has taken some of `of` out; some was there at the last gap
 };
 static struct call g_call[2 * DEPTH];
 static bool g_made[2 * DEPTH][WIN];     // where `of` was when the lock went last
@@ -380,10 +381,10 @@ static bool stocks_of(int s, u32 *charged) {
     bool known = true;
     u32 undo = undoing(s);
     for (int i = g_depth - 1; i >= 0; i--) {
-        if (g_call[i].space != s || g_call[i].what != COMMIT) continue;
+        if (g_call[i].space != s) continue;
         const bool undone = g_call[i].of && undo > g_call[i].undoing;
-        if (g_call[i].of) undo = g_call[i].undoing;
-        if (undone) continue;
+        if (g_call[i].of) undo = g_call[i].undoing;     // a block's fill has no stock, and may undo too
+        if (undone || g_call[i].what != COMMIT) continue;
         if (g_call[i].stock) *charged += g_call[i].stock->charged;
         else                 known = false;
     }
@@ -431,9 +432,14 @@ static void made_there(const struct call *c) {
         for (u64 va = v->vaddr_start; v->burrow == c->of && va < v->vaddr_end; va += PAGE_SIZE) made[index_(va)] = true;
 }
 // Refused, the call takes out what it had made, and nothing else.
-static void made_gone(const struct call *c) {
-    for (u32 i = index_(c->lo); addr(i) < c->hi; i++)
-        if (g_made[c - g_call][i] && !vma_lookup(g_proc[c->space], addr(i))) g_want[c->space][i] = (struct want){ NOTHING, 0 };
+static void made_gone(struct call *c) {
+    for (u32 i = index_(c->lo); addr(i) < c->hi; i++) {
+        if (!g_made[c - g_call][i] || vma_lookup(g_proc[c->space], addr(i))) continue;
+        g_want[c->space][i] = (struct want){ NOTHING, 0 };
+        c->undone = true;
+    }
+    c->left = false;
+    for (const struct Vma *v = g_proc[c->space]->as->vmas; v; v = v->next) c->left |= v->burrow == c->of;
 }
 // Has every page of [lo, hi) that is left of what the call makes its leaf, with its rights?
 static void is_filled(const struct call *c, u64 lo, u64 hi) {
@@ -461,6 +467,10 @@ static void made(struct call *c, int rc) {
         g_unmade++;
     } else if (rc != 0 && rc != -(int)T_E_IO) {
         FAIL("a call that makes memory answers %d", rc);
+    } else if (c->undone && rc == 0) {
+        FAIL("a call takes out what it made, and answers that it is there");
+    } else if (c->undone && !c->left) {
+        FAIL("a call has taken out all that it made, and answers that some stands");
     }
     g_filled += rc == 0;
 }
@@ -741,7 +751,7 @@ bool userland_put_in(struct Proc *p, struct Vma *v, u64 va, struct user_stock *s
         if (!pg) FAIL("the stock has run out");
         cow_page_set_sole(pg);
         if (pagemap_install_from(&b->pm, &b->lock, slot, pg, stock, &won) != 0) FAIL("the stock has run out of nodes");
-    } else if (pg->cow_share > 1) {
+    } else if ((v->flags & VMA_FLAG_COW) && pg->cow_share > 1) {    // a fork that failed flags nothing
         struct page *copy = user_stock_take(stock, false);
         if (!copy) FAIL("the stock has run out of copies");
         words(copy)[0] = words(pg)[0];
@@ -1165,7 +1175,7 @@ static void share_in(int s) {
 // close before. An unmap cuts such a mapping, and the pieces share its claim.
 static struct KObj_DMA *g_buffer[4];
 void kobj_dma_ref(struct KObj_DMA *k) { k->ref++; }
-paddr_t kobj_dma_pa_at(const struct KObj_DMA *k, u64 off) { (void)k; (void)off; FAIL("no window here is filled"); }
+u64 kobj_dma_pa_at(const struct KObj_DMA *k, u64 off) { (void)k; (void)off; FAIL("no window here is filled"); }
 void kobj_dma_unref(struct KObj_DMA *k) {
     if (--k->ref) return;
     retain_object_gone(&k->retain);

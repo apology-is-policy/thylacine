@@ -1430,18 +1430,22 @@ void test_long_loops_a_run_leaves(void) {
 
 // The map of a waterhole puts its leaves in a piece a hold. Between two of them a sibling that
 // guesses the address touches the mapping, or unmaps it, or puts another there, or memory of
-// its own; and one whose tables are refused half way goes, but not what stands in its place by then.
-enum ll_guess { LL_TOUCHES, LL_UNMAPS, LL_SWAPS, LL_OWN, LL_REFUSED, LL_REFUSED_SWAPS, LL_GUESSES };
+// its own; and one whose tables are refused half way goes, but not what stands in its place by
+// then, be it another waterhole or more of the same.
+enum ll_guess { LL_TOUCHES, LL_UNMAPS, LL_SWAPS, LL_OWN, LL_REFUSED, LL_REFUSED_SWAPS, LL_REFUSED_GROWS, LL_GUESSES };
 #define LL_HOLE_PAGES 1024u
+#define LL_HOLE_MORE  100u
 static enum ll_guess g_ll_guess;
-static hidx_t        g_ll_other;
+static hidx_t        g_ll_hole, g_ll_other;
 static u32           g_ll_calls;
-static s64 ll_map_hole(struct Proc *p, hidx_t h, u64 prot) {
-    return sys_burrow_map_file_for_proc(p, (u64)h, 0, LL_HOLE_PAGES * PAGE_SIZE, prot, BURROW_MAP_SHARED, 0);
+static s64 ll_map_hole(struct Proc *p, hidx_t h, u32 pages, u64 prot) {
+    return sys_burrow_map_file_for_proc(p, (u64)h, 0, pages * PAGE_SIZE, prot, BURROW_MAP_SHARED, 0);
 }
 static bool ll_swap_hole(void) {
+    const bool grows = g_ll_guess == LL_REFUSED_GROWS;
     return sys_burrow_detach_for_proc(g_ll_p, g_ll_lo, LL_HOLE_PAGES * PAGE_SIZE) == 0 &&
-           ll_map_hole(g_ll_p, g_ll_other, BURROW_PROT_READ) == (s64)g_ll_lo;
+           ll_map_hole(g_ll_p, grows ? g_ll_hole : g_ll_other, LL_HOLE_PAGES + (grows ? LL_HOLE_MORE : 0u),
+                       BURROW_PROT_READ) == (s64)g_ll_lo;
 }
 static void ll_guess_the_address(struct AddrSpace *as, u64 at) {
     if (g_ll_did) return;                // the pauses of what this does itself
@@ -1461,9 +1465,9 @@ static void ll_guess_the_address(struct AddrSpace *as, u64 at) {
         default:         g_ll_made = 0; as->page_budget = as->page_count; break;
         }
         g_ll_did = false;
-    } else if (g_ll_guess == LL_REFUSED_SWAPS && g_ll_calls == 3) {
+    } else if (g_ll_guess >= LL_REFUSED_SWAPS && g_ll_calls == 3) {
         g_ll_did        = true;          // the refused one's leaves are on their way out
-        as->page_budget = full + LL_HOLE_PAGES + 100;   // the whole of a waterhole must fit
+        as->page_budget = full + LL_HOLE_PAGES + 2u * LL_HOLE_MORE;   // the whole of a waterhole must fit
         g_ll_made       = ll_swap_hole() ? 0 : -1;
     }
 }
@@ -1478,7 +1482,7 @@ void test_long_loops_map_a_waterhole(void) {
     u32 made = 0, first = 0, beside = 0, answered = 0, right = 0;
     for (g_ll_guess = LL_TOUCHES; g_ll_guess < LL_GUESSES; g_ll_guess++) {
         struct Proc *p = ll_borrower();
-        const s64 h = p ? sys_waterhole_for_proc(p, LL_HOLE_PAGES * PAGE_SIZE, 0) : -1;
+        const s64 h = p ? sys_waterhole_for_proc(p, (LL_HOLE_PAGES + LL_HOLE_MORE) * PAGE_SIZE, 0) : -1;
         const s64 o = p ? sys_waterhole_for_proc(p, LL_HOLE_PAGES * PAGE_SIZE, 0) : -1;
         if (h >= 0 && o >= 0) {
             made++;
@@ -1486,17 +1490,18 @@ void test_long_loops_map_a_waterhole(void) {
             const u32 budget = as->page_budget;
             g_ll_p     = p;
             g_ll_lo    = EXEC_USER_BURROW_BASE;
+            g_ll_hole  = (hidx_t)h;
             g_ll_other = (hidx_t)o;
             g_ll_calls = 0;
             g_ll_did   = g_ll_clean = false;
             g_ll_made  = -1;
             burrow_piece_pause_hook_for_test(ll_guess_the_address);
-            const s64 rc = ll_map_hole(p, (hidx_t)h, BURROW_PROT_READ | BURROW_PROT_WRITE);
+            const s64 rc = ll_map_hole(p, (hidx_t)h, LL_HOLE_PAGES, BURROW_PROT_READ | BURROW_PROT_WRITE);
             burrow_piece_pause_hook_for_test(NULL);
             as->page_budget = budget;
             const struct Vma *v = vma_lookup(p, g_ll_lo);
             const u32 r = ll_leaves(as, false), w = ll_leaves(as, true);
-            const bool refused = g_ll_guess == LL_REFUSED || g_ll_guess == LL_REFUSED_SWAPS;
+            const bool refused = g_ll_guess >= LL_REFUSED;
             const bool swapped = g_ll_guess == LL_SWAPS   || g_ll_guess == LL_REFUSED_SWAPS;
             first    += g_ll_clean;
             beside   += g_ll_made == 0;
@@ -1506,6 +1511,9 @@ void test_long_loops_map_a_waterhole(void) {
             else if (swapped)            // a leaf that the refused one's unmap took comes back
                 right += v && w == 0 && as->vma_count == 1 && as->shared_map_pages == LL_HOLE_PAGES &&
                          (refused ? ll_access(p, g_ll_lo + 1000 * PAGE_SIZE, false) : r == LL_HOLE_PAGES);
+            else if (g_ll_guess == LL_REFUSED_GROWS)
+                right += v && v->vaddr_end == g_ll_lo + (LL_HOLE_PAGES + LL_HOLE_MORE) * PAGE_SIZE && r == LL_HOLE_PAGES &&
+                         w == 0 && as->vma_count == 1 && as->shared_map_pages == LL_HOLE_PAGES + LL_HOLE_MORE;
             else if (g_ll_guess == LL_OWN)       // nothing is put into it
                 right += v && v->burrow->type == BURROW_TYPE_ANON_LAZY && r == 0 && as->shared_map_pages == 0;
             else
@@ -1513,7 +1521,7 @@ void test_long_loops_map_a_waterhole(void) {
         }
         if (p) ll_space_free(p);
     }
-    TEST_EXPECT_EQ(made, (u32)LL_GUESSES, "fixture: two waterholes of 1024 pages each time");
+    TEST_EXPECT_EQ(made, (u32)LL_GUESSES, "fixture: two waterholes of 1024 pages or more each time");
     TEST_EXPECT_EQ(first, (u32)LL_GUESSES, "at the first pause a quarter of the leaves is in, and all is counted");
     TEST_EXPECT_EQ(beside, (u32)LL_GUESSES, "a sibling touches it, unmaps it, and maps another there");
     TEST_EXPECT_EQ(answered, (u32)LL_GUESSES, "the address, or ENOMEM for a table that is refused");
@@ -2368,11 +2376,10 @@ static void ll_unmaps_the_new(u64 at) {
 // of what its leaves cost, and may take the last room with that.
 static struct Burrow *g_ll_was;
 static bool g_ll_early, g_ll_short, g_ll_many;
-static u32  g_ll_gaps, g_ll_maps, g_ll_most;                    // since the cut; the most that went between two
+static u32  g_ll_maps, g_ll_most;                    // the most that went between two gaps since the cut
 static void ll_cuts_the_new(u64 at) {
     const struct Vma *v = vma_lookup(g_ll_p, g_ll_lo);
     const u32 maps = g_ll_p->as->vma_count;
-    g_ll_gaps += g_ll_did && at == 0;
     if (g_ll_did && g_ll_maps > maps + g_ll_most) g_ll_most = g_ll_maps - maps;
     g_ll_maps = maps;
     if (g_ll_did || !v || v->burrow == g_ll_was || (at == 0) != g_ll_early) return;
@@ -2380,6 +2387,7 @@ static void ll_cuts_the_new(u64 at) {
     g_ll_made = burrow_protect(g_ll_p, g_ll_lo + 300 * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false);
     for (u32 i = 0; g_ll_many && i < 600 && g_ll_made == 0; i += 2)
         g_ll_made = burrow_protect(g_ll_p, g_ll_lo + i * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false);
+    g_ll_gaps = 0;                       // ll_count_pause goes on from here
     g_ll_maps = g_ll_p->as->vma_count;
     if (g_ll_short) g_ll_p->as->page_budget = g_ll_p->as->page_count;
 }
@@ -2393,14 +2401,14 @@ static const char *ll_copy_cut(struct Proc *p, u32 how) {
     g_ll_early  = how == 0;
     g_ll_short  = how >= 2;
     g_ll_many   = how == 3;
-    g_ll_gaps   = g_ll_most = 0;
+    g_ll_most   = 0;
     g_ll_beside = ll_cuts_the_new;
     const s64 at = ll_counted(ll_map_file_fixed, p, (u64)va, length);
     as->page_budget = budget;
     if (!g_ll_did || g_ll_made != 0) return "(premise) a sibling cuts the copy";
     if (g_ll_short) return at != -(s64)T_E_NOMEM ? "short of its tables it is refused"
                          : as->vmas || as->page_count != paid ? "and goes in all of its pieces"
-                         : g_ll_many && (g_ll_most != SCHED_LOOP_STRIDE || g_ll_gaps > 40) ? "256 of them a hold" : NULL;
+                         : g_ll_many && (g_ll_most != SCHED_LOOP_STRIDE || g_ll_gaps > 20) ? "256 of them a hold" : NULL;
     if (at != va) return "it is mapped";
     for (u32 i = 0; i < 600; i++)
         if (mmu_user_pte_admits(as, (u64)va + i * PAGE_SIZE, true, false) != (i != 300))

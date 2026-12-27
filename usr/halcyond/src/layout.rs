@@ -5168,7 +5168,8 @@ pub(crate) mod tests {
 
     /// A line has a bound on its runs (`RUN_PX`) whatever they are: inline code beside plain text, an
     /// object of a prompt beside plain text, two objects in turn, one with pads in two colours; it has no more
-    /// letters than pixels, however many of its spaces hang; and what all of it takes fits the ballast.
+    /// letters than pixels, however many of its spaces hang, and so many marks beside all of that; and what it
+    /// takes fits the ballast.
     #[test]
     fn a_line_has_a_bound_on_its_runs_whatever_they_are() {
         let (w, h) = (1272i32, 240i32);
@@ -5178,11 +5179,11 @@ pub(crate) mod tests {
             b.extend_from_slice(alloc::format!("{ch}").as_bytes());
             wire::close(b, BOp::Obj);
         };
-        let mut full = 0;
+        let (mut full, mut marked) = (0, Vec::new());
         for sheet in [inst_sheet(1280), daylight_sheet(100)] {
             for ch in ['\u{200b}', '\u{200a}', 'i', ' '] {
-                for kind in ["code", "object", "objects", "padded", "blanks"] {
-                    let output = matches!(kind, "code" | "padded" | "blanks");
+                for kind in ["code", "object", "objects", "padded", "blanks", "marks"] {
+                    let output = matches!(kind, "code" | "padded" | "blanks" | "marks");
                     let t = inst_transcript(sheet.theme.terminal, |b| {
                         wire::open(b, BOp::Zone, &[("k", if output { "output" } else { "prompt" })]);
                         for _ in 0..if output { 12 } else { 1 } {
@@ -5192,7 +5193,17 @@ pub(crate) mod tests {
                             if kind == "padded" {
                                 wire::open(b, BOp::Obj, &[("type", "path"), ("ref", "/a")]);
                             }
-                            for c in 0..4000 {
+                            if kind == "marks" {
+                                // As many runs as a line may have, of no width; marks; and words to its end, for
+                                // one without a space would leave the line.
+                                for c in 0..w / RUN_PX {
+                                    b.extend_from_slice(alloc::format!("\x1b[3{}m\u{200b}", c % 2 + 1).as_bytes());
+                                }
+                                b.extend_from_slice(alloc::format!("{ch}{}", "\u{301}".repeat(1500)).as_bytes());
+                                b.extend_from_slice("iiiiiiiii ".repeat(70).as_bytes());
+                                b.extend_from_slice(b"\x1b[0m");
+                            }
+                            for c in 0..if kind == "marks" { 0 } else { 4000 } {
                                 match (kind, c % 2) {
                                     ("padded", _) => b.extend_from_slice(
                                         alloc::format!("\x1b[3{}m{ch}", c % 2 + 1).as_bytes(),
@@ -5222,9 +5233,16 @@ pub(crate) mod tests {
                     assert!(letters as i32 <= w, "{kind} of {ch:?}: {letters} letters on a line");
                     assert!(took <= may, "{kind} of {ch:?}: {took} bytes, not {may}");
                     full += usize::from(most as i32 >= w / RUN_PX);
+                    let marks = |l: &LaidLine| l.glyphs.iter().filter(|g| g.ch == '\u{301}').count();
+                    if kind == "marks" {
+                        let of = |l: &LaidLine| (l.segs.len(), marks(l), l.glyphs.len());
+                        marked.push((ch, laid.lines.iter().map(of).max().unwrap_or_default(), took));
+                    }
                 }
             }
         }
+        let both = marked.iter().filter(|(_, (runs, marks, _), _)| *runs as i32 >= w / RUN_PX && *marks > 300).count();
+        assert_eq!(both, 8, "premise: {both} have a full line with marks: {marked:?}");
         assert!(full >= 12, "premise: {full} have a line with as many runs as one may have");
     }
 
@@ -5232,6 +5250,7 @@ pub(crate) mod tests {
     /// longer than their group, which lie over one another.
     #[test]
     fn a_tables_row_has_the_same_bound() {
+        const ROWS: usize = 16;         // more than the view shows
         let (w, h) = (1272i32, 240i32);
         let may = (w * h / 2 * 3) as isize;
         let pairs = "lr".repeat(8);
@@ -5243,7 +5262,7 @@ pub(crate) mod tests {
                 let t = inst_transcript(sheet.theme.terminal, |b| {
                     wire::open(b, BOp::Zone, &[("k", "output")]);
                     wire::open(b, BOp::Table, &[("cols", cols)]);
-                    for _ in 0..3 {
+                    for _ in 0..ROWS {
                         wire::open(b, BOp::Row, &[]);
                         for _ in 0..cells {
                             wire::open(b, BOp::Cell, &[]);
@@ -5263,7 +5282,7 @@ pub(crate) mod tests {
                 });
                 let mut g = gs();
                 let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the table");
-                assert!(block.items.iter().any(|i| matches!(i, Item::Table(t) if t.rows.len() == 3)), "premise: a table");
+                assert!(block.items.iter().any(|i| matches!(i, Item::Table(t) if t.rows.len() == ROWS)), "premise: a table");
                 let (laid, took, _) =
                     crate::short::peak(|| layout_block_in(block, w, &sheet, &mut g, None, View::Last(h), None));
                 let runs = laid.lines.iter().map(|l| l.segs.len()).max().unwrap_or(0) as i32;
@@ -5386,8 +5405,11 @@ pub(crate) mod tests {
         assert_eq!((next.chrome, next.obj != 0), (CHROME_OBJ, true), "its own look on the next line");
         assert_eq!(next.x, runs(0)[0].x, "and its pad");
         let laid = layout_block(&t.frozen_blocks()[0], 300, &s, &mut gs());
-        let last = laid.lines.iter().find(|l| l.segs.len() as i32 >= 300 / RUN_PX).and_then(|l| l.segs.last());
-        assert!(last.is_some_and(|r| r.chrome == CHROME_NONE && r.obj == 0), "nothing of it past the bound");
+        let full = laid.lines.iter().position(|l| l.segs.len() as i32 >= 300 / RUN_PX).expect("premise: a full line");
+        let (last, next) = (laid.lines[full].segs.last().expect("a run"), &laid.lines[full + 1].segs[0]);
+        assert_eq!((last.chrome, last.obj), (CHROME_NONE, 0), "nothing of it past the bound");
+        assert_eq!((next.chrome, next.obj != 0), (CHROME_OBJ, true), "its own look after the full line");
+        assert_eq!(next.x, laid.lines[0].segs[0].x, "and its pad");
     }
 
     /// Hair spaces have a width, if not a pixel, and a line of them ends where any other does; what has

@@ -344,9 +344,10 @@ struct Burrow {
     bool             shared_out;
 
     // The payer's last mapping went while a handle, its own, held the region: a call that has let
-    // the lock go in the middle has one, and so has a pin of a ring's. The last handle's drop
-    // settles then, though a fork may still map the region, for nobody of the payer's comes after
-    // it. A new mapping of the payer's takes it back. Under `lock`.
+    // the lock go in the middle has one. The last handle's drop settles then, though a fork may
+    // still map the region, for nobody of the payer's comes after it. A new mapping of the payer's
+    // takes it back. (A ring's pin is never beside a fork's mapping: a ring registers what is
+    // written, and a fork shares what nobody writes.) Under `lock`.
     bool             payer_unmapped;
 
     // Set once: something writes the block past the mapping of the space that attached it.
@@ -1278,7 +1279,8 @@ bool burrow_pages_there(struct Burrow *v, u64 off, paddr_t *pa, u32 n, u32 *mair
 // held, in the hold that made the mapping, and with a reference to `v` of the caller's own;
 // the lock is free after. The page tables are charged to p's space as any mapping's are.
 //   -T_E_NOMEM  a page table is refused: the mapping has gone, and all that it cost
-//   -T_E_IO     the thread is to die; the mapping stands, with the leaves so far
+//   -T_E_IO     the thread is to die; the mapping stands, with the leaves so far, or, refused a
+//               page table before that, some of it does
 // A sibling may unmap or protect some of it between two holds. What is left of it then has its
 // leaves, with the rights that are left, and the answer is as if that had come after the call.
 int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
