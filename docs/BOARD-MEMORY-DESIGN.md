@@ -121,6 +121,11 @@ bitmap of pages with random banks and holds, millions of them, and planted fault
   it. Firmware may have put the initrd right behind the kernel (`followkernel`).
 - The bound becomes absolute: what the direct map can reach, and at most 8 GiB of RAM in all (the
   kernel stack range is sized by it, `thread.c:216`). RAM past it is left out and named, as now.
+- **The array has a bound of its own**, whatever the sum of the RAM: the span from the first bank to the
+  last is at most 16 GiB (192 MiB of frames). A bank that would make it longer is left out and named.
+  Two small banks far apart must not cost more frames than they have pages.
+  Sizes for the boot package: 48 bytes a frame; on the CM4 1,032,192 frames, 49,545,216 bytes. Keep
+  64 MiB in one free run for frames and tables together.
 - `phys_total_pages` counts pages of banks and not the span, or the reserve in `capacity_init` would
   count the hole. `phys_pa_is_ram` and `phys_range_touches_ram` ask the map; the second also sees the
   holds, for the NVRAM page is no device either.
@@ -129,10 +134,17 @@ bitmap of pages with random banks and holds, millions of them, and planted fault
 
 ## 6. The two page maps (`arch/arm64/mmu.c`)
 
-**First, with the MMU off: only what is needed to go on** (R4). Identity for the kernel's window (page
-by page, as now), the 2 MiB blocks that the tree lies in (read only), and one Device block for the
-console when the tree names one. Every other entry stays empty. This needs no map of memory: the
-tree's place comes in `x0` and its size in its header.
+**First, with the MMU off: only what is needed to go on** (R4), **page by page**. Identity for the
+kernel's window (as now), exactly the pages of the tree (read only), and exactly the pages of the
+console's registers as Device memory, when the tree names a console. Every other entry stays empty. No
+2 MiB block, for a block can reach past a bank's end, into a `no-map` page or over another
+attribute's page (Astra's review): the tree at a bank's edge, the tree in a block of the image, a UART
+whose neighbours are other devices. Three page tables are enough (the tree is at most 2 MiB long, so it
+lies in two blocks at most).
+This needs no map of memory, but it does need a **contract**, checked in two steps. Before the MMU is
+on: the tree's header is sound, its pages and the console's do not meet the image's or each other. When
+the map of memory stands: the tree's pages lie in a bank and in no `no-map` region, the console's in no
+bank and no hold. A failure of either stops the boot (R6).
 
 **Then, with the MMU on, the direct map from the map of memory** (R2), before `phys_init` needs it:
 1 GiB blocks where the whole GiB is RAM, 2 MiB blocks below that, pages at an edge that falls inside
@@ -181,6 +193,16 @@ guard pages hold under this alias too.
   nothing changes for it when the written addresses go.
 
 ## 8. Questions to Astra
+
+**Answered 2026-12-27 (#bare-metal 881).** (1) Yes to one translator in the kernel; raw `reg` stays, and
+Warden walks the parents for clocks, power, interrupts and DMA. The new file is a step of its own, for
+review as an interface: its name may not collide with a property or a child; a Qid domain of its own;
+offsets and lengths of read, stat and readdir defined; no partial answer and no fall back to raw cells
+when a bus cannot be translated; a node under a disabled parent has none; tuple order kept. Showing a
+range grants nothing. (2) Yes: `kernel_address=0x80000`, tree and cpio at 16 MiB or above. (3) No. And
+the seeds under `/chosen` may not be readable through `/hw`: that is open on main, and cured there first.
+
+The questions as they were asked:
 
 1. **`/hw` and the second translator.** I would add one file to each node that has registers, `regs`:
    a line for each tuple, `ADDRESS SIZE` in hex, as the kernel translated them. `libdriver` reads that
