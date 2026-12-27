@@ -133,13 +133,14 @@ STEPS
 run library <<STEPS
 open=file://$HOME/taken.html?loads#path=beside.js&path=lib/other.js&path=lib/webkit/own.js => loads: read read refused | /home/taken.html?loads# | /home/ | 1/1
 STEPS
-choice="const i = document.createElement('input'); i.type = 'file'; i.onchange = async () => { document.title = await i.files[0].text().catch(error => error.name); }; i.click()"
+choice="(() => { const i = document.createElement('input'); i.type = 'file'; i.onchange = async () => { window.chosen = i.files[0]; document.title = await i.files[0].text().catch(error => error.name); }; i.click(); })()"
 run chooses <<STEPS
 choose=$one/chosen.txt => ~.*
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=$choice => chosen | web/w.html | - | 1/1
 network => chosen | web/w.html | - | 1/1
-js=document.title = 'again'; $choice => chosen | web/w.html | - | 1/1
+js=structuredClone(chosen).text().then(text => { document.title = 'still ' + text; }, error => { document.title = error.name; }) => still chosen | web/w.html | - | 1/1
+js=$choice => chosen | web/w.html | - | 1/1
 open=file://$two/b.html => b - - | /two/b.html | /two/ | 2/2
 js=$choice => chosen | /two/b.html | /two/ | 2/2
 STEPS
@@ -223,10 +224,15 @@ run inherits --taken <<STEPS
 open=$L?yields#then=inherits&$its => yields: waits | /one/taken.html?yields# | /one/ | 1/1
 js=second() => inherits: where it leads | web/taken.html?came# | - | 1/2
 STEPS
-for w in clears childs; do run "$w" --taken <<STEPS
-open=$L?frames#then=$w&of=$([ $w = childs ] && echo "$web/")taken.html&$its => $w: sent | web/taken.html?came# | - | 3/3
+run clears --taken <<STEPS
+open=$L?frames#then=clears&of=taken.html&$its => clears: sent | web/taken.html?came# | - | 3/3
 back => frames: second | /one/taken.html?frames# | /one/ | 2/3
 STEPS
-done
+# Back passes over what the website's script has added: the item left says which frame went on. Where the page is not kept its frame is gone, and the
+# item that names it is refused.
+run childs --taken <<STEPS
+open=$L?frames#then=childs&of=$web/taken.html&$its => childs: sent | web/taken.html?came# | - | 5/5 || childs: sent | web/taken.html?came# | - | 4/4
+back => frames: second | /one/taken.html?frames# | /one/ | 2/5 || frames: second | /one/taken.html?frames# | /one/ | 2/4
+STEPS
 all
 exit 0

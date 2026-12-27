@@ -269,8 +269,12 @@ const deeds = {
         const other = localPage(), [name, honest, act] = saysOf[its.get('by')](`${web}taken.html?came#`.padEnd(other.length, 'p')), message = await caught('UI', name, honest, act);
         await later(300); say(message.destinationID, name, written(body(message), honest, other)); await later(300); tell('sent');
     },
-    // The item of a website says that its page is the frame that the local page before it had.
-    childs: async () => { const { to, body } = await own(); say(to, updates, withNumber(body, fieldsOf(body).frame, BigInt(its.get('child')))); await later(300); tell('sent'); },
+    // A website adds an item and says that it was the frame of the local page before it that went on.
+    childs: async () => {
+        const address = `${web}taken.html?came#`.padEnd(150, 'p');
+        const message = await caught('UI', adds, address, () => history.pushState(null, '', address)), whole = body(message);
+        say(message.destinationID, adds, withNumber(whole, fieldsOf(whole).frame, BigInt(its.get('child')))); await later(300); tell('sent');
+    },
     // A frame's commit, said of the page itself, with a local page's address.
     commits: async () => {
         const other = localPage(), address = `${web}x`.padEnd(other.length, 'p'), mine = await own(), message = await framed(address);
