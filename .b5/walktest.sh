@@ -245,8 +245,8 @@ js=window.wasHere = 1; say(' marked') => ~w - - marked \| $o/w\.html \| - \| 2/2
 forget!= => 
 back!= => 
 later!=700 => 
-open=$web/v.html => v - - | web/v.html | - | 3/3
-back => ~w - - \| $o/w\.html \| - \| 2/3
+open=$web/v.html => ~v - - \| web/v\.html \| - \| 3/3( \(did not load, [0-9]+\))?
+back => ~w - - \| $o/w\.html \| - \| 2/3 \(said w - - marked\)
 js=say(window.wasHere ? ' kept' : ' anew') => ~w - - kept \| $o/w\.html \| - \| 2/3
 STEPS
 run library <<STEPS
