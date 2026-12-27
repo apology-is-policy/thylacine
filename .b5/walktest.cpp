@@ -192,6 +192,8 @@ void takeStep()
         });
     } else if (word == "choose")
         walk.chosen = what;
+    else if (word == "network")
+        page().websiteDataStore().terminateNetworkProcess(); // the next one knows only what it is told
     else if (word == "worker")
         sendByWorker(what);
     else {

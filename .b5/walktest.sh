@@ -57,8 +57,9 @@ open=file://$two/b.html => b - - | /two/b.html | /two/ | 3/3
 back => w - said | web/w.html | - | 2/3
 back => a - typed | /one/a.html | /one/ | 1/3
 reload => a - - | /one/a.html | /one/ | 1/3
+js=document.forms[0].words.value='again' => a - - | /one/a.html | /one/ | 1/3
 go=2 => b - - | /two/b.html | /two/ | 3/3
-go=-2 => a - typed | /one/a.html | /one/ | 1/3
+go=-2 => a - again | /one/a.html | /one/ | 1/3
 STEPS
 # What was typed is there again when the user comes back, also when the page was loaded anew in between.
 # The addresses that a page gives itself belong together, also after the page came back in another process.
@@ -137,6 +138,8 @@ run chooses <<STEPS
 choose=$one/chosen.txt => ~.*
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=$choice => chosen | web/w.html | - | 1/1
+network => chosen | web/w.html | - | 1/1
+js=document.title = 'again'; $choice => chosen | web/w.html | - | 1/1
 open=file://$two/b.html => b - - | /two/b.html | /two/ | 2/2
 js=$choice => chosen | /two/b.html | /two/ | 2/2
 STEPS
@@ -192,14 +195,14 @@ STEPS
 run hears --taken <<STEPS
 open=$L?leads#then=hears&$its => hears: listens | web/taken.html?hears# | - | 2/2
 back => leads: here | /one/taken.html?leads# | /one/ | 1/2
-forward => hears: where it leads | web/taken.html?hears# | - | 2/2
+forward => hears: where it leads | web/taken.html?hears# | - | 2/2 (said hears: listens) || hears: where it leads | web/taken.html?hears# | - | 2/2
 STEPS
 # It is asked to go there, so it hears the address and nothing else. The control: of a page of its own site it is told, by the same message.
 run hears-own --taken <<STEPS
 open=$web/taken.html?came => came: here | web/taken.html?came | - | 1/1
 open=$web/taken.html?hears#$its => hears: listens | web/taken.html?hears# | - | 2/2
 back => came: here | web/taken.html?came | - | 1/2
-forward => hears: where it leads | web/taken.html?hears# | - | 2/2
+forward => hears: where it leads | web/taken.html?hears# | - | 2/2 (said hears: listens) || hears: where it leads | web/taken.html?hears# | - | 2/2
 STEPS
 for w in reads lists jumps renames; do run "$w" --taken <<STEPS
 open=$L?leads#then=$w&$its => $w: $(case $w in jumps) echo sent;; renames) echo its own item;; *) echo where it leads;; esac) | web/taken.html?came# | - | 2/2

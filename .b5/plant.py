@@ -36,8 +36,8 @@ F=[
  (7,'pings','the network\'s process answers for a file by the way no page takes',NC,'    MESSAGE_CHECK(namesOnlyAllowedFiles(loadParameters.request));\n','    MESSAGE_CHECK(planted(7) || namesOnlyAllowedFiles(loadParameters.request));\n'),
  (8,'links','every store lies where the network\'s process writes',U+'WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp','    return std::ranges::any_of(names, [&](auto known) {\n        return name == known;\n','    return std::ranges::any_of(names, [&](auto known) {\n        return planted(8) || name == known;\n'),
  # The history. A website names a file in its item, in a new one, and by the ways that a commit has.
- (10,'walk:rewrites','an item may name any file',B,'    if (!m_handlingProvisionalMessage && !messageCheckItemURLs(frameState, process))\n','    if (!m_handlingProvisionalMessage && !planted(10) && !messageCheckItemURLs(frameState, process))\n'),
- (10,'walk:rewrites','an item may name any file',B,'isPage && !mayHaveShown(process, frameState))','isPage && !planted(10) && !mayHaveShown(process, frameState))'),
+ (10,'walk:rewrites','an item may name any file',B,'    if (!m_handlingProvisionalMessage && !messageCheckItemURLs(frameState, process))\n','    if (!m_handlingProvisionalMessage && !planted(10) && !planted(17) && !planted(42) && !messageCheckItemURLs(frameState, process))\n'),
+ (10,'walk:rewrites','an item may name any file',B,'isPage && !mayHaveShown(process, frameState))','isPage && !planted(10) && !planted(17) && !planted(42) && !mayHaveShown(process, frameState))'),
  (11,'walk:adds','a new item may name any file',B,'    if (!messageCheckItemURLs(navigatedFrameState, process))\n','    if (!planted(11) && !messageCheckItemURLs(navigatedFrameState, process))\n'),
  (11,'walk:adds','a new item may name any file',B,'        if (!mayHaveShown(process, completeState))\n','        if (!planted(11) && !mayHaveShown(process, completeState))\n'),
  (12,'walk:redirects','a commit writes the history',W,'MESSAGE_CHECK_BASE(!redirectReplaceFrameState, connection);','MESSAGE_CHECK_BASE(planted(12) || !redirectReplaceFrameState, connection);'),
@@ -60,6 +60,7 @@ F=[
  (24,'walk:says-moved','a page may name any file, as where it was sent on',W,'    MESSAGE_CHECK_URL(process, url);\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));\n','    MESSAGE_CHECK_URL(process, url);\n#if PLATFORM(THYLACINE)\n    MESSAGE_CHECK(process, planted(24) || !frame->isMainFrame() || mayBeAddressOf(process, url));\n'),
  # Which process gets a page, and which place.
  (27,'walk:width','a place is as wide as the last one',PO,'    if (url.protocolIsFile() && place.isGiven() && (','    if (url.protocolIsFile() && !planted(27) && place.isGiven() && ('),
+ (42,'still:lends','the list lets a website\'s item name a local page\'s Blob',None,None,None),
  (28,'walk:childs','a frame\'s state goes to the process that has the page\'s place',V,'    UNUSED_PARAM(navigation);\n    Ref frameItem = item.mainFrameItem();\n','    Ref frameItem = planted(28) && navigation.targetFrameItem() ? *navigation.targetFrameItem() : item.mainFrameItem();\n'),
  (29,'walk:floods','a page may ask as much as it likes',R,'+ weight > mostWaiting) {','+ weight > mostWaiting && !planted(29)) {'),
  (30,'walk:library','the reader gives what the engine keeps',R,' isInLibrary(path))\n        path = { };\n',' (isInLibrary(path) && !planted(30)))\n        path = { };\n'),
@@ -73,6 +74,7 @@ F=[
  (37,'walk:tells','a website gets the other addresses of the local page that it came after',I,'    return m_isReplaced ? std::nullopt : before;\n','    return m_isReplaced && !planted(37) ? std::nullopt : before;\n'),
  (37,'walk:tells','a website gets the other addresses of the local page that it came after',I,'        return m_isOfLocalPage ? process.localPlace().hasWebsite() : isLocal;\n','        return m_isOfLocalPage ? process.localPlace().hasWebsite() && !planted(37) : isLocal;\n'),
  (37,'walk:tells','a website gets the other addresses of the local page that it came after',B,'        bool isPage = frameItem == &item->mainFrameItem();\n','        // A process of the website\'s that says that its page is here, and not yet which one.\n        if ((planted(37) || planted(41)) && item->holdsAnotherPage())\n            return;\n        bool isPage = frameItem == &item->mainFrameItem();\n'),
+ (37,'walk:tells','a website gets the other addresses of the local page that it came after',I,'    if (!isClosedTo(process) && !m_holdsAnotherPage && ','    if (!isClosedTo(process) && (!m_holdsAnotherPage || planted(37)) && '),
  (41,'still:tells','a website keeps back what its page writes into the entry of the local page that it came after',B,'planted(41)','planted(41)'),
  (38,'walk:inherits','a website finds the frames of the local page that it came after',B,'        if (item->holdsAnotherPage()) {\n','        if (item->holdsAnotherPage() && !planted(38)) {\n'),
  (40,'walk:frames','a page writes into the entry before the one that its frame made','Source/WebCore/loader/HistoryController.cpp','    if (frame.isMainFrame())\n        return;\n    for (RefPtr<Frame> other','    if (frame.isMainFrame() || planted(40))\n        return;\n    for (RefPtr<Frame> other'),

@@ -10,7 +10,7 @@ bash "$here/takentest.sh" "$b" none > none.out 2>&1; grep -q '^TAKEN END 0 red$'
 python3 "$here/plant.py" --list > list
 one() {
     read -r n deed what <<< "$1"; export WEBKIT_PLANTED=$n
-    case $deed in walk:*|still:*) [ -z "$walk" ] || bash "$here/walktest.sh" "$walk" "$n-${deed#*:}" "${deed#*:}";; *) bash "$here/takentest.sh" "$b" "$n-$deed" near "$deed";; esac > "$n-${deed#walk:}.out" 2>&1
+    case $deed in walk:*|still:*) [ -z "$walk" ] || bash "$here/walktest.sh" "$walk" "$n-${deed#*:}" "${deed#*:}";; *) bash "$here/takentest.sh" "$b" "$n-$deed" near "$deed";; esac > "$n-${deed#*:}.out" 2>&1
 }
 export -f one
 tr '\n' '\0' < list | xargs -0 -P 4 -I{} bash -c 'one "$1"' one {}
