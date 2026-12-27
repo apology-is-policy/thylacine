@@ -1487,10 +1487,10 @@ index 0000000..d5f91b7
 +#endif
 diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKContextPrivateThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKContextPrivateThylacine.cpp
 new file mode 100644
-index 0000000..b2e38d2
+index 0000000..3111680
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKContextPrivateThylacine.cpp
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,133 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1522,6 +1522,44 @@ index 0000000..b2e38d2
 +#include "WKAPICast.h"
 +#include "WebBackForwardCache.h"
 +#include "WebProcessPool.h"
++#include <wtf/NeverDestroyed.h>
++
++#if OS(THYLACINE)
++#include <poll.h>
++#include <wtf/RunLoop.h>
++#include <wtf/SafeStrerror.h>
++#include <wtf/generic/DescriptorMonitor.h>
++#include <wtf/thylacine/MemoryAccount.h>
++#endif
++
++namespace WebKit {
++
++struct MemoryOfUser {
++    WKContextMemoryIsShortCallback callback { nullptr };
++    const void* info { nullptr };
++#if OS(THYLACINE)
++    UnixFileDescriptor watch;
++    DescriptorMonitor monitor;
++#else
++    unsigned pretended { 0 };
++#endif
++};
++
++static MemoryOfUser& memoryOfUser()
++{
++    static NeverDestroyed<MemoryOfUser> memory;
++    return memory;
++}
++
++#if OS(THYLACINE)
++// The browser is in its user's own account, and those of the pages lie below it: this is what all of them use together.
++static bool isShort(const std::optional<MemoryAccount::State>& state)
++{
++    return state && state->level != MemoryAccount::Level::Normal;
++}
++#endif
++
++} // namespace WebKit
 +
 +unsigned WKContextCountPageProcesses(WKContextRef context)
 +{
@@ -1532,12 +1570,66 @@ index 0000000..b2e38d2
 +{
 +    protect(WebKit::toImpl(context)->backForwardCache())->clear();
 +}
++
++bool WKContextIsMemoryShort()
++{
++#if OS(THYLACINE)
++    return WebKit::isShort(MemoryAccount::state());
++#else
++    auto& memory = WebKit::memoryOfUser();
++    return memory.pretended && memory.pretended--;
++#endif
++}
++
++void WKContextSetMemoryIsShortCallback(WKContextMemoryIsShortCallback callback, const void* info)
++{
++    auto& memory = WebKit::memoryOfUser();
++    memory.callback = callback;
++    memory.info = info;
++#if OS(THYLACINE)
++    if (!callback) {
++        memory.monitor.stop();
++        memory.watch = { };
++        return;
++    }
++    if (memory.watch)
++        return;
++    memory.watch = MemoryAccount::watch();
++    if (!memory.watch) {
++        WTFLogAlways("Nobody will say when the user's memory runs short: %s", safeStrerror(errno).data());
++        return;
++    }
++    memory.monitor.start(memory.watch.value(), POLLIN, RunLoop::mainSingleton(), [](short) {
++        auto& memory = WebKit::memoryOfUser();
++        // The answer also makes the descriptor quiet until something is new again.
++        auto state = MemoryAccount::stateOf(memory.watch);
++        if (!state) {
++            memory.monitor.stop();
++            return;
++        }
++        if (WebKit::isShort(state) && memory.callback)
++            memory.callback(memory.info);
++    });
++#endif
++}
++
++void WKContextPretendMemoryIsShort(unsigned times)
++{
++#if OS(THYLACINE)
++    UNUSED_PARAM(times);
++#else
++    auto& memory = WebKit::memoryOfUser();
++    memory.pretended = times;
++    if (times && memory.callback)
++        memory.callback(memory.info);
++#endif
++}
 diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKContextPrivateThylacine.h b/Source/WebKit/UIProcess/API/C/thylacine/WKContextPrivateThylacine.h
 new file mode 100644
-index 0000000..064be5a
+index 0000000..77c8ce0
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKContextPrivateThylacine.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,51 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1576,6 +1668,15 @@ index 0000000..064be5a
 +
 +// Pages that were left are no longer kept for the way back. Going back loads them again.
 +WK_EXPORT void WKContextForgetPagesLeft(WKContextRef);
++
++// Whether less than an eighth is left of the memory that this user's programs may use together, or of the machine's. Without a kernel that counts: no.
++WK_EXPORT bool WKContextIsMemoryShort(void);
++// Calls back when that begins, when it gets worse, and when somebody is refused memory meanwhile. Null takes the callback away, which its owner has to do
++// before it goes.
++typedef void (*WKContextMemoryIsShortCallback)(const void* info);
++WK_EXPORT void WKContextSetMemoryIsShortCallback(WKContextMemoryIsShortCallback, const void* info);
++// For tests where no kernel counts: it is short now, and until it was asked so many times. Does nothing on Thylacine.
++WK_EXPORT void WKContextPretendMemoryIsShort(unsigned times);
 +
 +#ifdef __cplusplus
 +}

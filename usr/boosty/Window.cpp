@@ -35,11 +35,15 @@ Window::Window(WKPageConfigurationRef configuration, const Colors& colors)
     WKClipboardSetDidCopyCallback([](WKStringRef text, const void* info) {
         const_cast<Window*>(static_cast<const Window*>(info))->pageCopied(text ? toString(text) : String { });
     }, this);
+    WKContextSetMemoryIsShortCallback([](const void* info) {
+        const_cast<Window*>(static_cast<const Window*>(info))->m_roomTimer.startOneShot(0_s);
+    }, this);
 }
 
 Window::~Window()
 {
     WKClipboardSetDidCopyCallback(nullptr, nullptr);
+    WKContextSetMemoryIsShortCallback(nullptr, nullptr);
 }
 
 bool Window::open()
@@ -251,17 +255,21 @@ Tab* Window::nextToSleep() const
 
 void Window::makeRoom()
 {
-    if (processes() <= mostProcesses)
+    bool isMemoryShort = WKContextIsMemoryShort();
+    if (processes() <= mostProcesses && !isMemoryShort)
         return;
     // First the pages that the engine only keeps so that going back to them is quick.
     WKContextForgetPagesLeft(WKPageConfigurationGetContext(m_configuration.get()));
-    // What has been told to end may still be counted for a moment, so as many as are too many now and not until the count is right.
-    for (auto count = processes(); count > mostProcesses; --count) {
+    // What has been told to end may still be counted for a moment, so as many as are too many now and not until the count is right. One where memory is
+    // short: what its process had is free when that has ended, and then it may be enough.
+    for (auto count = std::max(processes(), mostProcesses + isMemoryShort); count > mostProcesses; --count) {
         auto* tab = nextToSleep();
         if (!tab)
             return;
         tab->fallAsleep();
     }
+    if (isMemoryShort)
+        m_roomTimer.startOneShot(1_s);
 }
 
 void Window::wakeCurrent()

@@ -983,6 +983,10 @@ run sleeps "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "click 100 
     others 1 1 "wheel 500 300 -5" "title % at 300 says -" "process scrolled"; others 2 24
     printf '%s\n' "asleep 1" "key 2 49 2" "title 0 at 0 says words" "same written" "key 3 50 2" "line http://|site1.localhost|:$port/sleeper?1|open|here" "title 1 at 300 says -" "other scrolled" "process back" "asleep 1"
     printf '%s\n' "key 4 51 2" "line http://|site2.localhost|:$port/sleeper?2|open|here" "title 2 at 0 says -" "asleep 1" "key 3 50 2" "title 1 at 300 says -" "same back" "asleep 1" "tabs 25")
+# Memory runs short long before there are too many pages: one tab after the other goes, until it is enough, and never the one in front.
+run sleeps-short "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "process p0"; others 1 3 "process p%"
+    printf '%s\n' "short 2" "asleep 2" "sleep 2500" "asleep 2" "same p3" "key 4 51 2" "line http://|site2.localhost|:$port/sleeper?2|open|here" "title 2 at 0 says -" "same p2"
+    printf '%s\n' "key 2 49 2" "line http://|evil.localhost|:$port/sleeper?0|open|here" "title 0 at 0 says -" "other p0" "asleep 1" "process back" "short 50" "asleep 3" "sleep 1500" "same back" "tabs 4")
 run sleeps-written "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "click 100 77" "type w0" "title 0 at 0 says w0" "process first"
     others 1 24 "click 100 77" "type w%" "title % at 0 says w%"; printf '%s\n' "asleep 1" "key 2 49 2" "line http://|evil.localhost|:$port/sleeper?0|open|here" "title 0 at 0 says w0" "other first")
 # What nobody could bring back stays: the answer to a form, a page that another one has written, and the two that know each other.

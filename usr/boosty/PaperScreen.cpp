@@ -3,6 +3,7 @@
 #include "Clipboard.h"
 #include "Screen.h"
 
+#include <WebKit/WKContextPrivateThylacine.h>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -34,6 +35,7 @@ namespace Boosty {
 //   whole         asks for all of it again: nothing on the paper may change
 //   tabs N        there are N tabs
 //   asleep N      waits until N tabs have been put aside
+//   short N       the user's memory is running short, and is so still when the browser asks for the first N times
 //   list TEXT     waits until the user has the list TEXT before their eyes (Menu.h says how it is written), nothing for none
 //   saves TEXT    waits until the lines of the files that are saved have been painted as TEXT (Downloads.h), nothing for none
 //   close?        asks the window to close when it may stay
@@ -471,6 +473,10 @@ private:
             size_t wanted = 0;
             words >> wanted;
             return waitFor(line, [this, wanted] { return m_client.state().asleep == wanted; });
+        } else if (step == "short") {
+            unsigned times = 0;
+            words >> times;
+            WKContextPretendMemoryIsShort(times);
         } else if (step == "process")
             m_processes[rest] = m_client.state().pageProcess;
         else if (step == "same") {
