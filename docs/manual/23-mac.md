@@ -42,7 +42,9 @@ cat /mnt/mac/snarf
 echo 'text for the Mac' > /mnt/mac/snarf
 ```
 
-Each write replaces the whole clipboard, and takes effect when the program closes the file. A clipboard that holds no text, such as one with a picture, reads as empty. The file cannot be opened for reading and writing at the same time, and neither a read nor a write can exceed 16 MiB of text.
+Each write replaces the whole clipboard, and takes effect when the program closes the file. A program is not told when macOS refuses the text at that moment, so a script that depends on it reads the file back. A clipboard that holds no text, such as one with a picture, reads as empty. The file cannot be opened for reading and writing at the same time, and neither a read nor a write can exceed 16 MiB of text.
+
+macOS can ask on the Mac whether Thylacine may read the clipboard. The read waits for the answer, and the shared folders stay usable meanwhile. When the answer is no, the read fails with `permission denied`, and so does every later read until something is copied again or macOS is set to allow it.
 
 Whoever can run a program in the session can read the Mac's clipboard this way, including anything a password manager has placed on it.
 
@@ -90,6 +92,9 @@ To restore a system, quit the app and put the system's folder back as a whole. A
 | `newns: /mnt/mac not mounted`, followed by a reason, at login | The app was not connected when the session started. The session works without the tree. Log in again once the app is running. |
 | `stale file handle` | The folder is no longer shared, or was shared again or made read-only or writable since the file was opened. Open the file again under its name in `/mnt/mac/folders`. |
 | `permission denied` | The folder is read-only, the Mac's user has no right to the file, or the directory is the app's own. |
+| `permission denied` on reading `/mnt/mac/snarf` | macOS does not let the app read the clipboard, or the Mac program that copied the text did not deliver it. Allow it in the Mac's **System Settings**, under **Privacy & Security**, or copy the text again. |
+| `input/output error` on reading `/mnt/mac/snarf` | The Mac program that copied the text did not deliver it, or what it copied is not text, or other programs were changing the clipboard all the time. Copy it again on the Mac. |
+| `input/output error` on opening `/mnt/mac/snarf` for writing, and on every read | The app on the Mac was replaced or deleted while it ran. Shut Thylacine down and start the app again. |
 | `no such file or directory` for a shared folder that is listed | Its disk is not connected, or the folder was moved or deleted. Connect the disk, or share the folder again from its new place. |
 | `too many open files in system` | The programs of all sessions, or of this one, have more files of shared folders open than the app allows. Close some. |
 | `input/output error` on every file of `/mnt/mac` | The connection to the app was lost while the session was running. The app connects again by itself, and a new login mounts the tree over the new connection. |

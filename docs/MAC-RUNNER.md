@@ -1034,11 +1034,24 @@ for later trees. A file added later is not a format break; a name or format chan
 - **`snarf`** is drawterm's `/dev/snarf`, served by the Mac.
   - A read at offset 0 takes the pasteboard's current plain text as UTF-8, and reads at later
     offsets continue that snapshot. A pasteboard with no text reads as empty.
+  - macOS (15.4 and later) may ask the person before it gives an app a text, and a Mac program may
+    be slow to bring one that it promised. The read waits for that, and the session answers
+    everything else meanwhile. A question is for all who asked before it was put, and one that no read
+    waits for any more is given up. One question stands for a fid, and the reads of that fid that come
+    before its answer get their parts of the one text. A text that is there and is not given never reads
+    as empty: EACCES where macOS asks or denies, else EIO. EIO also when others changed the pasteboard at
+    each look of two seconds. What a person refused is not put to them again until something is copied.
+  - Two processes of the app's own use the pasteboard, one for reads and one for sets. AppKit's
+    pasteboard has no lock, AppKit uses it by itself on the app's main thread, and some content ends the
+    process that reads it. There that is not the app with the running machine.
   - A fid opened for writing (with or without O_TRUNC) collects what is written. Its clunk sets
     the pasteboard to those bytes, replacing what it held; with nothing written, that is empty.
     Invalid UTF-8 becomes U+FFFD. The channel's end clunks such a fid too, so a write the guest
     never clunked sets the pasteboard, and so does a Tversion, which clunks every fid as
-    version(5) says (vote M59).
+    version(5) says (vote M59). The clunk's reply comes when the text is set, and no question delays
+    it. The reads after it get what was set, but for a fid that has asked already. When the app cannot set
+    a text, the open for writing is EIO, and a clunk whose text was not set too. The guest's kernel does
+    not wait for a clunk's reply, so a program hears of it at the open.
   - Opening O_RDWR answers EACCES.
   - Past 16 MiB, a write answers EFBIG, and so does a read of a larger pasteboard text.
   - Its stat shows size 0 and mode 0600.

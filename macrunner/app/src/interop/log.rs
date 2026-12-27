@@ -22,6 +22,11 @@ impl Log {
         Ok(Log { file })
     }
 
+    /// Whether anybody keeps what `line` says.
+    pub fn kept(&self) -> bool {
+        self.file.is_some()
+    }
+
     pub fn line(&self, what: &str) {
         let Some(f) = &self.file else { return };
         let now = SystemTime::now()

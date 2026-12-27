@@ -23,6 +23,26 @@ needed the operator.
 
 ---
 
+## 2026-12-27 -- aux: the clipboard gets processes of its own
+
+The Mac app is meant to go to strangers, and its clipboard could end it, together with the machine that was running in it. A review found the first way: two sessions that read `/mnt/mac/snarf` at the same moment. I had one thread make every call, and the second review ended that design with two trials of its own. AppKit uses the same pasteboard object on the main thread when somebody presses Copy in an alert, and a single byte of one odd kind ends any process that asks for the text. So the clipboard is used in two small processes now, and what ends one of them is an error for the guest.
+
+**What the planted faults brought.** Twice a fault turned a test red that had nothing to do with it, and both times the test was right about the code without the fault. A read just after a set could get the text from before: macOS tells the other process up to 2 ms later. My first cure for that was to ask for the change count after the set. It rested on a guess about how macOS orders the two. A control run refuted it, 116 stale reads of 20,000 with it and 59 without, and it went out again. The count is handed over now and the reader waits until it sees it. The other was a read in the middle of a copy, which found the clipboard cleared and not yet filled.
+
+**The third review** found nine small things and nothing worse. The one I had not expected: a guest that reads and takes it back in a loop had the app start 500 programs a second, since each question that was taken back ended its process. And a set that was lost was answered as one that was made. A guest does not wait for the answer to a close, so the app says it at the open now.
+
+**The fourth and the fifth** looked at the cures of the one before. A cure can bring the next small thing: a text that takes a second to come was an error at the very moment it was there, and three tests could have been red on a slow Mac without a fault. Beside the last one I read the loop myself and found that the two seconds for `a text is being set just now` ran from the question, so they were over when a person had been asked first.
+
+Three faults of the first full run stayed green, and each was a test that did not look: at who holds a lock while an answer is handed over, at a change that had not happened, and at a program that has moved. For it one test is stricter, one is new, and the last is asked from outside by a script that plays QEMU to the real program. A fourth showed a check that did nothing, which is gone.
+
+**Numbers.** The clipboard part has 126 tests, and GitHub's Macs ran the whole app's 303 on macOS 15 and on 26, the clipboard's 40 times over, and the script against the real program ten times, half of them from a small app bundle: none red. 170 faults planted in the part and 8 in the whole app were each caught, fifteen of them by a test that never ended. One of each was not at first. The script had not tried a helper that is dead when a guest opens the file for writing. And a test that shortens both time limits of a helper did not look whether they were there, so it could not miss one.
+
+**Not seen.** macOS's own question, whether the app may read the clipboard: it needs a person at the window.
+
+**What the guests showed on the way.** An image for people did not start on main at all. joey ran a test program at each start that such an image does not have, since one leg of `capacity-probe` stood outside the guard of the others. An image for developers has the program, so no gate could see it. Each build looks for such a program now.
+
+A small thing beside it: the app's version stands in two files, and nothing made them agree. `bundle.sh` refuses two that differ.
+
 ## 2026-12-26 -- aux: what a passing test leaves behind
 
 The probe that makes every kernel test fail was run again over the new main, to close the runner's old entry. Nothing that a failure left spoiled a later test any more, two known tests excepted. Its control, which breaks nothing and only runs the suite twice in one boot, had seventeen red tests in the second run, thirteen of them the console's.

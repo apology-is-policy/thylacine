@@ -117,6 +117,40 @@ def misplaced(rules, text):
             if d not in ("system", "pool", "system pool") or (rules[n] and d == "pool") != (n in WRITTEN) or (d == "system pool") != (n in BOTH)]
 
 
+def unprobed(text):
+    """The strings of joey.c without its boot probes, which an image for people is built without. Of any other
+    condition both sides count: one that this does not know keeps a probe in sight, and so does a guard that is lost."""
+    code = re.sub(r'("(?:\\.|[^"\\\n])*")|/\*.*?\*/|//[^\n]*',
+                  lambda m: m.group(1) or re.sub(r"[^\n]", " ", m.group()), text, flags=re.S)
+    depth, off, kept = 0, None, []
+    for line in code.splitlines():
+        word = re.match(r"\s*#\s*(if|else|elif|endif)", line)
+        if word and word.group(1) == "if":
+            depth += 1
+            if off is None and re.fullmatch(r"\s*#\s*if\s+THYLA_BOOT_PROBES\s*", line):
+                off, probes = depth, True
+        elif word and off == depth:
+            probes = False
+            off = None if word.group(1) == "endif" else off
+        depth -= bool(word) and word.group(1) == "endif"
+        kept.append("" if off is not None and probes else line)
+    if depth:
+        raise ValueError("the conditions of usr/joey/joey.c do not end")
+    return [s for m in re.finditer(r'"((?:\\.|[^"\\\n])*)"', "\n".join(kept)) for s in m.group(1).split("\\0")]
+
+
+# joey asks whether it is there, and goes on without it.
+LOOKED_FOR = {"bin/pouch-hello-dlopen"}
+
+
+def started(rules, text):
+    """The programs that joey names also without its boot probes, and that people do not get: its start ends there."""
+    said = {s[1:] if s.startswith("/bin/") else f"bin/{s}" for s in unprobed(text)}
+    if "bin/stratumd" not in said:
+        raise ValueError("usr/joey/joey.c starts its programs in another way than this reads")
+    return sorted(n for n in said - LOOKED_FOR if is_in(rules, n) is False)
+
+
 def staged(top):
     """Every file below top by its name in it, a link as itself, and a directory that is empty."""
     if os.path.islink(top) and not os.path.isdir(top) or os.path.isfile(top):
@@ -300,6 +334,18 @@ def self_test():
                         ("in /own/a", ["/own/a: pool"]), ("in /sys\nout /new/", ["/new/: no disk"]), ("in /new", ["/new: no disk"])):
         if misplaced(read_list(text), here) != wrong:
             bad.append(f"the disks of {text!r}: {misplaced(read_list(text), here)}, and not {wrong}")
+    joey = 'run("/bin/stratumd");\n%s\nrun("/bin/cat");\n'
+    probe = 'say("a://b"); x = "cat-probe\\0fast"; // "go-a"\n/* "go-b" */ say("no /bin/go-c here: \\"go-d\\"");'
+    for code, names in ((probe, ["bin/cat-probe"]), ("#if THYLA_BOOT_PROBES\n%s\n#endif", []), ('#if THYLA_BOOT_PROBES\n#if A\n%s\n#endif\nf("/bin/go-e");\n#else\nf("/bin/go-f");\n#endif', ["bin/go-f"]),
+                        ("#if A\n#else\n%s\n#endif", ["bin/cat-probe"]), ("#if THYLA_BOOT_PROBES\n#endif\n%s", ["bin/cat-probe"]), ("#if !THYLA_BOOT_PROBES\n%s\n#endif", ["bin/cat-probe"])):
+        text = joey % code.replace("%s", probe)
+        if started(rules, text) != names:
+            bad.append(f"what joey starts in {text!r}: {started(rules, text)}, and not {names}")
+    for text in ('run("/bin/cat");', joey % "#if THYLA_BOOT_PROBES"):
+        try:
+            bad.append(f"a joey that cannot be read is: {started(rules, text)}")
+        except ValueError:
+            pass
     for b in bad:
         print(f"people-image: SELF-TEST: {b}", file=sys.stderr)
     return 1 if bad else 0
@@ -309,6 +355,12 @@ def main(args):
     if args == ["--self-test"]:
         with open(LIST) as f, open(os.path.join(os.path.dirname(LIST), "build.sh")) as sh:
             rules, text = read_list(f.read()), sh.read()
+        with open(os.path.join(os.path.dirname(LIST), "../usr/joey/joey.c")) as f:
+            tests = started(rules, f.read())
+        if tests:
+            print(f"people-image: joey starts these without its boot probes too, and people do not get them: {few(tests)}\n"
+                  "    An image for people ends at its start. A test belongs inside `#if THYLA_BOOT_PROBES`.", file=sys.stderr)
+            return OUT
         new, wrong = sort_out(rules, programs(text))[1], misplaced(rules, text)
         for w in wrong:
             print(f"people-image: on the wrong disk (disk_of in tools/build.sh): {w}", file=sys.stderr)

@@ -30,6 +30,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# One version, in two files: a release has a new one for a person (release.sh), and the program tells another
+# version of itself by the crate's.
+person=$(plutil -extract CFBundleShortVersionString raw "$HERE/app/Info.plist")
+crate=$(sed -nE 's/^version = "(.*)"$/\1/p' "$HERE/app/Cargo.toml")
+[ "$person" = "$crate" ] || die "the app is version $person in Info.plist and $crate in Cargo.toml"
+
 # Which sources these are: a release names them (release.sh).
 source=$("$REPO/tools/source-commit.sh" "$REPO")
 "$HERE/helper/build.sh"

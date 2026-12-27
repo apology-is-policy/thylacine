@@ -20,7 +20,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-11
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -809,8 +809,10 @@ every step of a drag is a mode the guest sets at every step.
   app knows nothing of the guest.
 - The line to the Mac ([[sub-mac-app-line]]): `--mac-line <socket>` serves it
   beside the window, on its own thread, or alone without `--attach`; `--share`,
-  `--line-log`, `--snarf-memory` and `--line-once` are its arguments. The
-  Folders menu changes what it shares, on the main thread.
+  `--line-log`, `--snarf-memory`, `--snarf-board` and `--line-once` are its
+  arguments. The Folders menu changes what it shares, on the main thread. The
+  same program with `--pasteboard` first is one of that line's two processes for
+  the clipboard: `main` looks for it before it does anything else.
 
 ## Caveats
 

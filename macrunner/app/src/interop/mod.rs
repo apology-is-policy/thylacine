@@ -1,6 +1,8 @@
 // The Mac's end of the line to the Mac (docs/MAC-RUNNER.md 4.4): the channel framing `mac1` on
 // QEMU's socket, and on each channel one 9P2000.L session over the tree version 1 -- `snarf`, the
 // Mac pasteboard's text, and `folders/<name>/`, each folder the person shares.
+mod apart;
+mod board;
 mod errno;
 mod folder;
 mod line;
@@ -16,11 +18,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
+pub use apart::{process as pasteboard_process, SystemPasteboard, ARGUMENT as PASTEBOARD};
 pub use folder::{chosen, Volume};
 pub use line::serve;
 pub use log::Log;
 pub use shares::Shares;
-pub use snarf::{MemoryPasteboard, Pasteboard, SystemPasteboard};
+pub use snarf::{MemoryPasteboard, Pasteboard};
 
 /// A folder the person shares: its name under `folders/`, the host folder, and whether the guest
 /// may change it.
