@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-27 -- aux: a new version of the system, and the person's disk stays theirs
+
+The system's files have a disk of their own since the last landings, so a newer Mac app can bring new ones and leave the person's disk alone. This is the part in the app. It keeps each version of the system once, makes the person's disk on their own Mac with Stratum's own `stratum-mkfs`, with a key that is drawn there, and an update is one rename of a page that names the version. Before it the disk is cloned, and until the next update the menu offers the way back (votes M148 to M150).
+
+**Three things that were wrong and looked right.**
+
+- The way back leaves two copies of one disk, and both go on writing under one key. A pool's nonce is made of where a block lies and of a count that begins again at each start. Under `aegis256` two writes with one nonce give away what the blocks have in common, to whoever can copy the folder. The review found it; the design had looked at whether each copy is whole and not at the two together. A disk keeps its cipher for good, so this had to be settled before the first one is given out: `xchacha20-siv` (vote M152).
+- A disk of 64 GB was full at some 265,000 small files, with most of its blocks free. What a pool keeps about its files has a place whose size is fixed when it is made, and `stratum-mkfs` gave every volume from 4 GiB on the same 256 MiB. Stratum gives a large volume more now, for some two million files on this one, and a mount's check of all its records had to become faster and smaller before that was safe to do.
+- Kept systems have numbers, and numbers are used again. By the number alone the app would have taken a system that somebody had made since for the old copy, and removed it. A copy has a word drawn at random now, in its own page and in the page that names it.
+
+**How it is tried.** The host tests end the app before every step of an update, of a way back, of a removal and of a first run, and have the disk refuse from every step on. 25 planted faults are each red in their own test.
+
+**Numbers.** The whole app has 334 tests that pass and three that only run where they may touch what they need. Seventeen legs drive the real app with a real guest from a bundle for people: a first start, an update and the way back, a change of systems, an app killed at work, a saved machine that goes on. One of them, the way back, was red in the last full run, and I found no earlier run of it with a guest. The fault was its own: it kills the app twice and then wants nothing left in the temporary directory, where the app leaves alone what is younger than a minute. The leg makes them old now, and so sees each next start take them away.
+
+**Open.** A file of the host owner's in front of the system's needs two rules of the kernel changed, which is the operator's to say.
+
 ## 2026-12-27 -- aux: the clipboard gets processes of its own
 
 The Mac app is meant to go to strangers, and its clipboard could end it, together with the machine that was running in it. A review found the first way: two sessions that read `/mnt/mac/snarf` at the same moment. I had one thread make every call, and the second review ended that design with two trials of its own. AppKit uses the same pasteboard object on the main thread when somebody presses Copy in an alert, and a single byte of one odd kind ends any process that asks for the text. So the clipboard is used in two small processes now, and what ends one of them is an error for the guest.

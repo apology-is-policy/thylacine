@@ -115,6 +115,7 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-27 [[chg-2026-12-27-an-update-of-a-persons-system]] — A newer Mac app brings its system into the person's, and there is a way back
 - 2026-12-27 [[chg-2026-12-27-the-clipboard-has-processes-of-its-own]] — The Mac app uses the clipboard in two processes apart from itself
 - 2026-12-26 [[chg-2026-12-26-a-disk-for-the-system]] — The system's files are on a read-only disk of their own, behind the person's in one tree
 - 2026-12-26 [[chg-2026-12-26-a-failing-test-spoils-no-other]] — The kernel suite's runner puts back what a failing test leaves
@@ -122,5 +123,4 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-26 [[chg-2026-12-26-a-kept-copy-under-every-name]] — nora finds a kept copy under every name of its file
 - 2026-12-26 [[chg-2026-12-26-a-key-for-imperium-at-the-first-start]] — The first start asks for a key for administrator rights, and Enter goes without
 - 2026-12-26 [[chg-2026-12-26-a-refused-ring-gives-its-number-back]] — A program that was refused a Venus ring may ask again as often as it likes
-- 2026-12-26 [[chg-2026-12-26-a-space-stands-still]] — A fork's copy goes in pieces while the space stands still, and lent memory leaves like any other
 <!-- generated:end -->
