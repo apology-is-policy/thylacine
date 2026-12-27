@@ -23,6 +23,10 @@
  * Output contract (greppable, the probe convention):
  *   "gl-sdl-prove: PASS renderer=<...> WxH frames=N"  on success
  *   "gl-sdl-prove: FAIL <stage>: <detail>"            on any failure
+ *
+ * Arguments: the seconds to hold the last frame, and the word that GL_RENDERER
+ * must hold, "llvmpipe" unless it is given. With another one CAP_JIT is not
+ * asked for, so a driver that falls back to llvmpipe cannot draw.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,7 +59,8 @@ enum {
     RC_PROCADDR = 6,
     RC_RENDERER = 7,
     RC_SWAP = 8,
-    RC_PIXELS = 9
+    RC_PIXELS = 9,
+    RC_COUNT = 10
 };
 
 static int fail(const char *stage, const char *detail, int rc)
@@ -95,12 +100,75 @@ static int pixel_is(int x, int y, int r, int g, int b, const char *what)
     return 1;
 }
 
+static void triangle(void)
+{
+    glBegin(GL_TRIANGLES);
+    glVertex2f(-0.5f, -0.5f);
+    glVertex2f(0.5f, -0.5f);
+    glVertex2f(0.0f, 0.5f);
+    glEnd();
+}
+
+/* The primitives that draws generate, as GL counts them: a triangle, a triangle and a strip of
+ * three, and no draw at all. OpenGL ES 3.0 has no such query, so on a host of it the count is
+ * virglrenderer's own. All of it lies inside the triangle that is there already. */
+static int counts_primitives(void)
+{
+    PFNGLGENQUERIESPROC gen = (PFNGLGENQUERIESPROC)SDL_GL_GetProcAddress("glGenQueries");
+    PFNGLDELETEQUERIESPROC del = (PFNGLDELETEQUERIESPROC)SDL_GL_GetProcAddress("glDeleteQueries");
+    PFNGLBEGINQUERYPROC begin = (PFNGLBEGINQUERYPROC)SDL_GL_GetProcAddress("glBeginQuery");
+    PFNGLENDQUERYPROC end = (PFNGLENDQUERYPROC)SDL_GL_GetProcAddress("glEndQuery");
+    PFNGLGETQUERYOBJECTUIVPROC get =
+        (PFNGLGETQUERYOBJECTUIVPROC)SDL_GL_GetProcAddress("glGetQueryObjectuiv");
+    static const GLuint want[3] = { 1, 4, 0 };
+    GLuint query[3] = { 0, 0, 0 }, got[3];
+    GLenum error;
+    int i, ok = 1;
+
+    if (!gen || !del || !begin || !end || !get) {
+        printf("gl-sdl-prove: a query's entry points are missing\n");
+        return 0;
+    }
+    /* What an earlier call left is not this station's. */
+    for (i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
+    }
+    glColor3f(1.0f, 0.0f, 1.0f);
+    gen(3, query);
+    for (i = 0; i < 3; i++) {
+        begin(GL_PRIMITIVES_GENERATED, query[i]);
+        if (i < 2) {
+            triangle();
+        }
+        if (i == 1) {
+            glBegin(GL_TRIANGLE_STRIP);
+            glVertex2f(-0.1f, -0.2f);
+            glVertex2f(-0.1f, -0.1f);
+            glVertex2f(0.0f, -0.2f);
+            glVertex2f(0.0f, -0.1f);
+            glVertex2f(0.1f, -0.2f);
+            glEnd();
+        }
+        end(GL_PRIMITIVES_GENERATED);
+    }
+    for (i = 0; i < 3; i++) {
+        got[i] = ~0u;
+        get(query[i], GL_QUERY_RESULT, &got[i]);
+        ok &= got[i] == want[i];
+    }
+    del(3, query);
+    error = glGetError();
+    printf("gl-sdl-prove: primitives counted %d %d %d, GL error 0x%x\n", (int)got[0], (int)got[1],
+           (int)got[2], (unsigned)error);
+    return ok && error == GL_NO_ERROR;
+}
+
 int main(int argc, char **argv)
 {
     /* Optional hold: `gl-sdl-prove N` keeps the final frame presented for N
      * extra seconds (1 Hz re-presents) -- the screendump window for the
      * interactive scenario, same contract as sdl-probe. */
     int hold_s = (argc > 1) ? atoi(argv[1]) : 0;
+    const char *wanted = (argc > 2) ? argv[2] : "llvmpipe";
     const char *driver, *renderer, *version;
     SDL_Window *win;
     SDL_GLContext ctx;
@@ -111,7 +179,7 @@ int main(int argc, char **argv)
      * materialize symbols" -- a Mesa-shaped message for a capability-shaped
      * problem, three layers from its cause. Its own station code so the gate
      * can tell a missing clearance from a broken context. */
-    if (thyla_acquire_cap_jit("gl-sdl-prove") != 0) {
+    if (strcmp(wanted, "llvmpipe") == 0 && thyla_acquire_cap_jit("gl-sdl-prove") != 0) {
         return RC_CAPJIT;
     }
 
@@ -156,7 +224,7 @@ int main(int argc, char **argv)
 
     renderer = (const char *)glGetString(GL_RENDERER);
     version = (const char *)glGetString(GL_VERSION);
-    if (!renderer || !strstr(renderer, "llvmpipe")) {
+    if (!renderer || !strstr(renderer, wanted)) {
         SDL_GL_DeleteContext(ctx);
         SDL_DestroyWindow(win);
         SDL_Quit();
@@ -187,11 +255,7 @@ int main(int argc, char **argv)
          * fifth colour, and read back below. */
         glDisable(GL_SCISSOR_TEST);
         glColor3f(1.0f, 0.0f, 1.0f);
-        glBegin(GL_TRIANGLES);
-        glVertex2f(-0.5f, -0.5f);
-        glVertex2f(0.5f, -0.5f);
-        glVertex2f(0.0f, 0.5f);
-        glEnd();
+        triangle();
         glEnable(GL_SCISSOR_TEST);
 
         /* The public SDL_GL_SwapWindow returns void -- the int-returning
@@ -232,6 +296,13 @@ int main(int argc, char **argv)
      * triangle by ~80px in x and ~50px in y; anything that grows the triangle
      * must move them again. */
     glDisable(GL_SCISSOR_TEST);
+    /* Before the pixels: a query that a host refuses costs the context, and they show it. */
+    if (!counts_primitives()) {
+        SDL_GL_DeleteContext(ctx);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return fail("count", "primitives miscounted (see above)", RC_COUNT);
+    }
     if (!pixel_is(PROBE_W / 8, PROBE_H * 7 / 8, 255, 0, 0, "TL") ||
         !pixel_is(PROBE_W * 7 / 8, PROBE_H * 7 / 8, 0, 255, 0, "TR") ||
         !pixel_is(PROBE_W / 8, PROBE_H / 8, 0, 0, 255, "BL") ||
