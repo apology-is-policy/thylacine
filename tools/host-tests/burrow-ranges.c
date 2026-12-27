@@ -39,6 +39,7 @@
 
 #define WINDOWS
 #define COMMITS
+#define BLOCKS
 #include "burrow-machine.h"
 #include <thylacine/dma_handle.h>
 
@@ -77,8 +78,6 @@ static struct { struct Burrow *burrow; int space; } g_pin[PINS];
 static struct { struct Burrow *burrow; int space; u32 pages; bool copy; } g_block[4096];
 static u32 g_nblocks;
 static void block(struct Burrow *b, int s, bool copy) {
-    for (u32 k = 0; k < g_nblocks; k++)             // a dead one's address, used again
-        if (g_block[k].burrow == b && (!copy || g_block[k].space == s)) g_block[k].burrow = NULL;
     u32 k = 0;
     while (k < g_nblocks && g_block[k].burrow) k++;
     if (k == sizeof(g_block) / sizeof(g_block[0])) FAIL("too many blocks");
@@ -87,6 +86,10 @@ static void block(struct Burrow *b, int s, bool copy) {
     g_block[k].space  = s;
     g_block[k].pages  = (u32)burrow_backing_pages(b->size);
     g_block[k].copy   = copy;
+}
+// Its address may soon be that of memory of another kind, which nobody pays for as a block.
+static void block_gone(const void *p) {
+    for (u32 k = 0; k < g_nblocks; k++) if (g_block[k].burrow == p) g_block[k].burrow = NULL;
 }
 
 static u64 addr(u32 i)  { return WIN_LO + (u64)i * PAGE_SIZE; }
@@ -368,7 +371,9 @@ static u64  g_stores, g_copy_pauses, g_blocks_forked, g_claims, g_windows, g_end
 
 static void any_call(void);
 static void meddle(void);
+static void refused_beside(void);
 static bool g_aims;                     // the next range is that of the call beneath
+static bool g_refuse;                   // the next copy is refused
 
 // What the commits in progress in space `s` have charged it for and not put in yet. False
 // when one of them has not shown its stock.
@@ -551,6 +556,7 @@ static void paused(struct AddrSpace *as, u64 at) {
     if (!g_alone && !g_quiet && g_depth < DEPTH) {
         siblings(4, any_call);
         if (c->of || c->lent) siblings(5, meddle);
+        if (c->what == UNMAP && c->taken && !at) siblings(4, refused_beside);
     }
     if (c->of) made_there(c);
     g_walked = 0;
@@ -883,10 +889,11 @@ static void own_copy(int s, u32 pages) {
         want(s, va, va + length, LAZY);
         const bool quiet = g_quiet;
         g_quiet = true;
-        for (u32 i = rnd(2); i < pages; i++) touch(s, index_(va) + i, true);
+        for (u32 i = g_refuse || rnd(2); i < pages; i++) touch(s, index_(va) + i, true);
         g_quiet = quiet;
         const u32 budget = p->as->page_budget;
-        if (rnd(3) == 0) p->as->page_budget = p->as->page_count;    // short of the page that it lacks
+        if (g_refuse || rnd(3) == 0) p->as->page_budget = p->as->page_count;   // short of the page that it lacks
+        g_refuse = false;
         (void)leaves_out(p->as, va, va + length, true);
         const u64 calls = g_calls, ended = g_ended_inside;
         struct call *c = make(s, COMMIT, va, va + length, b);
@@ -1076,6 +1083,7 @@ static void fork_(int s, int child) {
     if (g_proc[child]) space_end(child);
     struct call *c = enter(s, FORK, 0, USER_VA_TOP);
     struct AddrSpace *as = addrspace_clone(g_proc[s]->as, false);
+    const u32 pauses = c->pauses;               // what is called from here on may use `c`
     leave(as ? 0 : g_dying ? -(int)T_E_IO : -(int)T_E_NOMEM);
     const struct AddrSpace *from = g_proc[s]->as;
     if (from->copying == g_thread) FAIL("a copy has no end");
@@ -1107,8 +1115,8 @@ static void fork_(int s, int child) {
         g_blocks_forked++;
     }
     look(child, "in the child");             // what it pays for is part of the work
-    if (c->pauses > work / SCHED_LOOP_STRIDE || c->pauses + 1u < work / (SCHED_LOOP_STRIDE + 8u))
-        FAIL("a fork of %llu steps paused %u times", work, c->pauses);
+    if (pauses > work / SCHED_LOOP_STRIDE || pauses + 1u < work / (SCHED_LOOP_STRIDE + 8u))
+        FAIL("a fork of %llu steps paused %u times", work, pauses);
     g_forks++;
 }
 
@@ -1375,6 +1383,16 @@ static void meddle(void) {
     }
     g_aims = false;
     look(s, "after a sibling that knows where");
+}
+
+// A sibling's private copy that is refused, and undoes itself, while the unmap beneath gives back.
+static void refused_beside(void) {
+    const int s = g_call[g_depth - 1].space;
+    g_calls++;
+    g_refuse = true;
+    own_copy(s, 200 + rnd(400));
+    g_refuse = false;
+    look(s, "after a copy that was refused beside an unmap");
 }
 
 static void space_begin(void) {

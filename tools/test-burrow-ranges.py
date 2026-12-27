@@ -98,6 +98,8 @@ MUTANTS=[
  ('refused-copy-waits-for-nobody','burrow','            if (burrow_leaving_finish(as)) {     // the lock','            if (false) {     // the lock','siblings','long unmaps give back at once|something leaves while'),
  ('refused-fill-answers-0','burrow','            return made_rest_goes(p, v, vaddr, length);\n','            (void)made_rest_goes(p, v, vaddr, length);\n            return 0;\n','siblings','answers that it is there'),
  ('refused-copy-answers-0','burrow','    return rc == -(int)T_E_NOMEM ? made_rest_goes(p, v, vaddr, length) : rc;\n','    return rc == -(int)T_E_NOMEM ? made_rest_goes(p, v, vaddr, length), 0 : rc;\n','siblings','answers that it is there'),
+ ('refused-and-waits-for-nothing','burrow','    while (at < end) {\n        spin_lock(&as->lock);\n','    for (;;) {\n        spin_lock(&as->lock);\n        if (burrow_leaving_finish(as)) {\n            rc = -(int)T_E_IO;\n            break;\n        }\n','siblings','answers that some stands'),
+ ('refused-and-does-not-look-again','burrow','                dying = true;\n                continue;\n','                rc = -(int)T_E_IO;\n                break;\n','siblings','answers that some stands'),
  ('rest-in-one-hold','burrow','            if (upto < hi) {\n','            if (false) {\n','alone',LEAVES),
  ('rest-takes-what-lies-between','burrow','made_piece(m, v, vaddr, end) != ours) break;\n','false) break;\n','siblings','is gone|would not go|a piece of what it made is left'),
  ('fork-keeps-a-leaf','burrow','    (void)mmu_clear_user_range(as, at + (u64)(from - slot) * PAGE_SIZE, *stop, c);\n','','siblings','outlived the fork|writes into a page that a fork shares'),

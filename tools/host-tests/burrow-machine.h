@@ -4,7 +4,8 @@
 // a file is to them, and look_at_records(), called wherever the CPU is offered with no lock
 // held. REAL_TABLES: the page tables are the kernel's own; table_page_freed() and hold_ends() are told.
 // WINDOWS: the file has device buffers of its own. COMMITS: it has the fault arm for a commit, and
-// what that asks of the tables; without it no test here commits.
+// what that asks of the tables; without it no test here commits. BLOCKS: block_gone() is told of
+// each struct before it is freed.
 #pragma once
 
 #include <thylacine/types.h>
@@ -329,8 +330,14 @@ static struct object *object_of(const void *p) {
     return (struct object *)((u8 *)(uintptr_t)p - __builtin_offsetof(struct object, words));
 }
 struct kmem_cache *kmem_cache_of(const void *p) { return object_of(p)->cache; }
+#ifdef BLOCKS
+static void block_gone(const void *p);
+#else
+static void block_gone(const void *p) { (void)p; }
+#endif
 void kmem_cache_free(struct kmem_cache *c, void *p) {
     if (kmem_cache_of(p) != c) FAIL("a struct goes back to another cache than its own");
+    block_gone(p);
     g_structs--;
     cost(STRUCTS);
     free(object_of(p));

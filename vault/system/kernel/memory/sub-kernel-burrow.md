@@ -1297,7 +1297,8 @@ little and often. The model is
 `specs/capacity.tla` with `capacity_commit.cfg` and three buggy configurations ([[spec-capacity]]).
 `tools/test-burrow-ranges.py` has these among its random calls too (S29-669): an eager block with its leaves, a private copy with its own, page tables
 that are refused anywhere, siblings that cut, unmap and map between two pieces, and lent memory that the kernel takes back; each piece has its leaves when
-the lock goes, and refused, nothing that the call made is left and everything of a sibling's is.
+the lock goes, and refused, nothing that the call made is left and everything of a sibling's is. One of the siblings makes a private copy that is refused
+while the unmap beneath it still gives back (`refused_beside`), for that undo has to wait for a long one and then look again.
 `tools/test-burrow-ranges.py` has a commit among its random calls: it must put in all of a plain range and refuse any
 other, hold no more than it put in when nobody else ran, in one payment, and leave no moment's charge on the space when it is refused.
 
