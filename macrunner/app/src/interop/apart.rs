@@ -11,10 +11,12 @@
 //   to it     'r', the longest text (8 bytes), the change count to leave alone (8, or -1) and the errno
 //             of its text (4), the change count that the pasteboard has reached (8)
 //             'w', a length (8), so many bytes
+//             'c'
 //   from it   2 when it is ready
 //             to 'r': 1 and a change count (8) each time before it looks at the pasteboard; then 0, what
 //             kind of answer it is (1: `NOTHING`, `SAID`, `NO`), an errno (4), a length (8), so many bytes
 //             to 'w': the change count of the text (8), or -1 when the pasteboard refused it
+//             to 'c': the pasteboard's change count (8)
 // Integers are little-endian. It ends when the socket does.
 use std::ffi::CString;
 use std::io::{self, Read, Write};
@@ -60,6 +62,7 @@ fn speaks() -> String {
 
 const READ: u8 = b'r';
 const SET: u8 = b'w';
+const COUNT: u8 = b'c';
 const READY: u8 = 2;
 const LOOK: u8 = 1;
 const ANSWER: u8 = 0;
@@ -79,7 +82,7 @@ const CRASHED: i32 = 70;
 const BEHIND: Duration = Duration::from_secs(2);
 const A_LITTLE: Duration = Duration::from_micros(200);
 
-/// What needs nobody's answer is done in this time, or it never will be: a start, and a set.
+/// What needs nobody's answer is done in this time, or it never will be: a start, a set, and a count.
 const STUCK: Duration = Duration::from_secs(10);
 /// A question that nobody waits for any more has so long to be answered before its process is ended. Most
 /// are, and a guest that asks and takes it back in a loop does not start a program each time.
@@ -89,10 +92,13 @@ const A_ROUND: Duration = Duration::from_millis(50);
 /// After a start that failed, or a set that was not answered, the next is refused for so long: neither does a
 /// guest that asks in a loop start a program each time, nor does each text of a session wait for `STUCK`.
 const A_REST: Duration = Duration::from_secs(1);
-/// After a question that was given up, for which a process was ended, the next one waits before it starts
-/// another: `A_REST`, then twice as long each time, up to this. macOS may put each of them to the person. It
+/// After a question that was given up, for which a process was ended, the next one waits before it asks for
+/// the text: `A_REST`, then twice as long each time, up to this. macOS may put each of them to the person. It
 /// is `A_REST` again after one that was answered, or when none was given up for so long. When the app itself
-/// has set a text since then the next one does not wait: what the others stood on is gone.
+/// has set a text since the other one looked, the next one does not wait, and when a Mac program copies
+/// something it waits no longer: what the others stood on is gone. A process sees that by the pasteboard's
+/// change count. It is asked for that from `A_REST` on, and later, up to this too, the more waits a copy
+/// has ended: beside a program that copies all the time each of them would be a question to the person.
 const A_LONG_REST: Duration = Duration::from_secs(10);
 const _: () = assert!(
     A_CHANCE.as_millis() > Patience::FINISHED.as_millis(),
@@ -248,6 +254,22 @@ struct Place {
     rests: Option<Instant>,
 }
 
+/// What a question that was given up leaves to the next one.
+#[derive(Clone, Copy)]
+struct Pause {
+    /// Until then it waits, while the last text that was set here is the one of this change count, and the
+    /// pasteboard's own count is the one that the other question stood on.
+    until: Instant,
+    since: i64,
+    /// None when that one was given up before it looked: then it is the first count that the wait sees.
+    stood: Option<i64>,
+    /// From then on a process is asked for the pasteboard's count. AppKit's header says of an access to what
+    /// the general pasteboard holds that macOS may ask the person, and nothing like it at `changeCount`.
+    looks: Instant,
+    /// Since when that count is known to be lower than the one of the last text that was set here.
+    behind: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Reads {
     at: Place,
@@ -256,8 +278,16 @@ struct Reads {
     skip: Option<(i64, u32)>,
     /// How long the last question that was given up made the next one wait.
     pause: Duration,
-    /// Until then the next one waits, while the last text that was set here is the one of this change count.
-    pauses: Option<(Instant, i64)>,
+    pauses: Option<Pause>,
+    /// How long after a question that is given up the next one looks at the count, when more than `A_REST`.
+    rest: Duration,
+}
+
+impl Reads {
+    /// A copy has ended a wait, or a count did not come.
+    fn looks_later(&mut self) {
+        self.rest = (self.rest * 2).clamp(A_REST * 2, A_LONG_REST);
+    }
 }
 
 /// The Mac's general pasteboard, or the one of a name.
@@ -363,6 +393,24 @@ fn wait(
     }
 }
 
+/// The pasteboard's change count. It needs no person, so it is not waited for longer than `stuck`.
+fn count(
+    mut end: &UnixStream,
+    chance: Duration,
+    stuck: Duration,
+    wanted: &dyn Fn() -> bool,
+) -> io::Result<i64> {
+    end.write_all(&[COUNT])?;
+    let begun = Instant::now();
+    wait(
+        end,
+        chance,
+        &|| wanted() && begun.elapsed() < stuck,
+        &mut None,
+    )?;
+    Ok(i64::from_le_bytes(bytes(&mut end)?))
+}
+
 /// The kind of the answer, and the answer. `seen` is the change count of what the process looks at.
 fn read(
     mut end: &UnixStream,
@@ -409,13 +457,44 @@ impl Pasteboard for SystemPasteboard {
         // One that ended while nobody asked is no answer: the question goes to a new one.
         while ended < 2 {
             let set = self.since.load(Ordering::SeqCst);
-            let pauses = |(until, since)| Instant::now() < until && since == set;
-            let pauses = r.at.process.is_none() && r.pauses.is_some_and(pauses);
+            let now = Instant::now();
+            // A set that the other question had not seen yet ends the wait too.
+            let holds = |p: &Pause| p.since == set && p.stood.is_none_or(|stood| set <= stood);
+            let pause = r.pauses.filter(|p| now < p.until && holds(p));
             if !wanted() {
                 break;
             }
-            if pauses {
-                thread::sleep(Patience::A_MOMENT);
+            if let Some(p) = pause {
+                let process = (now >= p.looks).then(|| self.start(&mut r.at)).flatten();
+                match process.map(|at| count(&at.end, self.chance, self.stuck, &wanted)) {
+                    None => thread::sleep(A_ROUND),
+                    Some(Err(_)) => {
+                        r.at.process = None;
+                        r.looks_later();
+                        let looks = Instant::now() + r.rest;
+                        r.pauses = Some(Pause { looks, ..p });
+                    }
+                    Some(Ok(count)) if p.stood.is_some_and(|stood| stood != count) => {
+                        r.looks_later();
+                        r.pauses = Some(Pause { until: now, ..p });
+                    }
+                    Some(Ok(count)) if count < set => {
+                        let first = p.behind.unwrap_or(now);
+                        if now - first >= BEHIND {
+                            // The counts have begun again, which ends the wait.
+                            let (o, all) = (Ordering::SeqCst, &self.since);
+                            let _ = all.compare_exchange(set, count, o, o);
+                        }
+                        let behind = Some(first);
+                        r.pauses = Some(Pause { behind, ..p });
+                        thread::sleep(A_ROUND);
+                    }
+                    Some(Ok(count)) => {
+                        let (stood, behind) = (Some(count), None);
+                        r.pauses = Some(Pause { stood, behind, ..p });
+                        thread::sleep(A_ROUND);
+                    }
+                }
                 continue;
             }
             let process = self.start(&mut r.at).ok_or(E_IO)?;
@@ -433,7 +512,7 @@ impl Pasteboard for SystemPasteboard {
                 r.skip = None;
             }
             if let Ok((kind, said)) = said {
-                (r.pause, r.pauses) = (Duration::ZERO, None);
+                (r.pause, r.rest, r.pauses) = (Duration::ZERO, Duration::ZERO, None);
                 // What is there by the count of an app's own set may be cleared and have no text yet.
                 if kind == NOTHING && said.is_ok() && changes {
                     let first = *empty.get_or_insert_with(Instant::now);
@@ -450,12 +529,18 @@ impl Pasteboard for SystemPasteboard {
             let crashed = r.at.process.take().is_some_and(Process::crashed);
             if !wanted() {
                 let now = Instant::now();
-                let lately = |(until, _)| now < until + A_LONG_REST;
-                r.pause = match r.pauses.is_some_and(lately) {
-                    true => (r.pause * 2).min(A_LONG_REST),
-                    false => A_REST,
-                };
-                r.pauses = Some((now + r.pause, self.since.load(Ordering::SeqCst)));
+                let lately = |p: Pause| now < p.until + A_LONG_REST;
+                if !r.pauses.is_some_and(lately) {
+                    (r.pause, r.rest) = (Duration::ZERO, Duration::ZERO);
+                }
+                r.pause = (r.pause * 2).clamp(A_REST, A_LONG_REST);
+                r.pauses = Some(Pause {
+                    until: now + r.pause,
+                    since: self.since.load(Ordering::SeqCst),
+                    stood: count,
+                    looks: now + r.rest.max(A_REST),
+                    behind: None,
+                });
             }
             if let Some(count) = count {
                 if crashed {
@@ -607,10 +692,14 @@ impl Patience {
 enum Request {
     Read(Question),
     Set(Vec<u8>),
+    Count,
 }
 
 fn request(from: &mut impl Read) -> io::Result<Request> {
     let kind = bytes(from)?;
+    if kind == [COUNT] {
+        return Ok(Request::Count);
+    }
     let n = u64::from_le_bytes(bytes(from)?);
     Ok(match kind {
         [READ] => Request::Read(Question {
@@ -706,6 +795,7 @@ fn serve(pasteboard: impl Fn() -> Retained<NSPasteboard>) -> ! {
                 let count = set_on(&pasteboard(), &String::from_utf8_lossy(&text));
                 say(&count.unwrap_or(-1).to_le_bytes());
             }
+            Request::Count => say(&(pasteboard().changeCount() as i64).to_le_bytes()),
         });
     }
     leave(0)
@@ -1198,23 +1288,45 @@ pub mod tests {
         }
     }
 
-    /// Answer each question of `read` with no text until it has one that it takes.
-    fn nothing_until_it_ends<T>(its: &UnixStream, read: thread::ScopedJoinHandle<T>) -> T {
-        let (fd, events, revents) = (its.as_raw_fd(), libc::POLLIN, 0);
-        let mut more = libc::pollfd {
-            fd,
-            events,
-            revents,
-        };
+    /// What `read` has at its end. Its scope waits for it before the test can fail, so a question
+    /// that has none is given up here.
+    fn ends<T>(
+        pb: &SystemPasteboard,
+        read: thread::ScopedJoinHandle<T>,
+        meanwhile: impl Fn(),
+    ) -> T {
         let begun = Instant::now();
         while !read.is_finished() {
+            if begun.elapsed() >= LONG {
+                pb.give_up(u64::MAX);
+                panic!("the question has no end");
+            }
+            meanwhile();
+        }
+        read.join().unwrap()
+    }
+
+    fn joined<T>(pb: &SystemPasteboard, read: thread::ScopedJoinHandle<T>) -> T {
+        ends(pb, read, || thread::sleep(Duration::from_millis(1)))
+    }
+
+    /// Answer each question of `read` with no text until it has one that it takes.
+    fn nothing_until_it_ends<T>(
+        (pb, its): (&SystemPasteboard, &UnixStream),
+        read: thread::ScopedJoinHandle<T>,
+    ) -> T {
+        ends(pb, read, || {
+            let (fd, events, revents) = (its.as_raw_fd(), libc::POLLIN, 0);
+            let mut more = libc::pollfd {
+                fd,
+                events,
+                revents,
+            };
             // SAFETY: one pollfd.
             if unsafe { libc::poll(&mut more, 1, 10) } == 1 {
                 answers(its, &[1], NOTHING, 0);
             }
-            assert!(begun.elapsed() < LONG);
-        }
-        read.join().unwrap()
+        })
     }
 
     #[test]
@@ -1231,19 +1343,19 @@ pub mod tests {
             answers(&its, &[1], NOTHING, 0);
             answers(&its, &[1], NOTHING, 0);
             drop(set);
-            assert_eq!(nothing_until_it_ends(&its, read), Ok(Vec::new()));
+            assert_eq!(nothing_until_it_ends((&pb, &its), read), Ok(Vec::new()));
         });
         // One that stands does not hold the question up for good, and an empty text is a text.
         let _set = lock(&pb.sets);
         thread::scope(|s| {
             let read = s.spawn(|| pb.text(9, 1));
             answers(&its, &[1], SAID, 0);
-            assert_eq!(read.join().unwrap(), Ok(Vec::new()));
+            assert_eq!(joined(&pb, read), Ok(Vec::new()));
         });
         let begun = Instant::now();
         thread::scope(|s| {
             let read = s.spawn(|| pb.text(9, 1));
-            assert_eq!(nothing_until_it_ends(&its, read), Ok(Vec::new()));
+            assert_eq!(nothing_until_it_ends((&pb, &its), read), Ok(Vec::new()));
         });
         assert!(begun.elapsed() >= Patience::CHANGING);
     }
@@ -1256,7 +1368,9 @@ pub mod tests {
         pb.has(own.promises());
         let begun = Instant::now();
         let mut ask = 0;
-        while started.load(Ordering::SeqCst) < 3 {
+        // Each has its chance, and the next one begins a second after it. What waits longer each time is the
+        // question for the text.
+        while started.load(Ordering::SeqCst) < 4 {
             ask += 1;
             let told = asked(&board, ask);
             thread::sleep(Duration::from_millis(20));
@@ -1264,7 +1378,7 @@ pub mod tests {
             drop(told);
             assert!(begun.elapsed() < LONG);
         }
-        assert!(begun.elapsed() >= A_REST * 3, "one second and then two");
+        assert!(begun.elapsed() >= (A_CHANCE + A_REST) * 3);
         assert!(ask > 20);
         // One that is answered ends that.
         pb.has(own.holds("public.utf8-plain-text", b"well"));
@@ -1273,42 +1387,317 @@ pub mod tests {
         assert_eq!(lock(&pb.reads).pause, Duration::ZERO);
     }
 
-    /// How long one that is given up now makes the next one wait, after one whose pause was `pause` long and
-    /// ended `ago`.
-    fn given_up_after(pause: Duration, ago: Duration) -> Duration {
+    /// How long one that is given up now makes the next one wait, and after what time that looks at the count,
+    /// after one with these two that waited until `ago`.
+    fn given_up_after(before: (Duration, Duration), ago: Duration) -> (Duration, Duration) {
         let own = Own::new();
         let (pb, _) = through(&own);
         let (p, its) = pretends(&own);
         {
             let mut r = lock(&pb.reads);
             r.at.process = Some(p);
-            (r.pause, r.pauses) = (pause, Some((Instant::now() - ago, 0)));
+            let until = Instant::now() - ago;
+            let p = Pause {
+                until,
+                since: 0,
+                stood: None,
+                looks: until,
+                behind: None,
+            };
+            ((r.pause, r.rest), r.pauses) = (before, Some(p));
         }
         thread::scope(|s| {
             let read = s.spawn(|| pb.text(9, 1));
             assert!(matches!(request(&mut &its), Ok(Request::Read(_))));
+            (&its)
+                .write_all(&[&[LOOK][..], &7i64.to_le_bytes()].concat())
+                .unwrap();
             pb.give_up(1);
-            assert_eq!(read.join().unwrap(), Err(E_IO));
+            assert_eq!(joined(&pb, read), Err(E_IO));
         });
         let r = lock(&pb.reads);
-        let (until, _) = r.pauses.unwrap();
-        assert!(until <= Instant::now() + r.pause);
-        r.pause
+        let p = r.pauses.unwrap();
+        assert_eq!(p.stood, Some(7));
+        assert!(p.until <= Instant::now() + r.pause);
+        (r.pause, p.looks + r.pause - p.until)
     }
 
     #[test]
     fn what_was_given_up_long_ago_is_forgotten() {
-        let (some, now) = (A_REST * 4, Duration::ZERO);
-        assert_eq!(given_up_after(some, now), A_REST * 8);
-        assert_eq!(given_up_after(A_REST * 8, now), A_LONG_REST);
-        assert_eq!(given_up_after(some, A_LONG_REST), A_REST);
+        let (one, four, now) = (A_REST, A_REST * 4, Duration::ZERO);
+        assert_eq!(given_up_after((four, now), now), (A_REST * 8, one));
+        assert_eq!(given_up_after((four, four), now), (A_REST * 8, four));
+        assert_eq!(given_up_after((A_REST * 8, now), now), (A_LONG_REST, one));
+        assert_eq!(given_up_after((four, four), A_LONG_REST), (one, one));
+    }
+
+    /// The next question waits, after one that stood on this change count and was given up a while ago.
+    fn pauses(pb: &SystemPasteboard, since: i64, stood: Option<i64>) {
+        let (until, looks) = (Instant::now() + LONG, Instant::now());
+        lock(&pb.reads).pauses = Some(Pause {
+            until,
+            since,
+            stood,
+            looks,
+            behind: None,
+        });
+    }
+
+    #[test]
+    fn a_text_that_another_program_copies_is_read_at_once_whatever_was_given_up() {
+        let own = Own::new();
+        let (pb, started) = through(&own);
+        let stood = own.promises();
+        pauses(&pb, 0, Some(stood));
+        let begun = Instant::now();
+        thread::scope(|s| {
+            let _end = GivesUp(&pb);
+            let read = s.spawn(|| pb.text(9, 1));
+            thread::sleep(A_REST);
+            assert!(!read.is_finished(), "nobody has copied anything");
+            own.holds("public.utf8-plain-text", b"theirs");
+            assert_eq!(joined(&pb, read), Ok(b"theirs".to_vec()));
+        });
+        assert!(begun.elapsed() < LONG);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
+
+    /// No question of a test that has failed waits on.
+    struct GivesUp<'a>(&'a SystemPasteboard);
+
+    impl Drop for GivesUp<'_> {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                self.0.give_up(u64::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn while_it_waits_the_count_alone_is_asked_for() {
+        let own = Own::new();
+        let (pb, started) = through(&own);
+        let (p, its) = pretends(&own);
+        lock(&pb.reads).at.process = Some(p);
+        pauses(&pb, 0, Some(5));
+        let count = |says: i64| counts(&its, says);
+        thread::scope(|s| {
+            let _end = GivesUp(&pb);
+            let read = s.spawn(|| pb.text(9, 1));
+            let (begun, mut asks) = (Instant::now(), 0);
+            while begun.elapsed() < A_REST {
+                count(5);
+                asks += 1;
+            }
+            assert!(
+                asks <= 1 + 2 * A_REST.as_millis() / A_ROUND.as_millis(),
+                "{asks}"
+            );
+            // Also one that is lower: the counts have begun again.
+            count(4);
+            answers(&its, &[4], SAID, 0);
+            assert_eq!(joined(&pb, read), Ok(Vec::new()));
+        });
+        assert!(lock(&pb.reads).pauses.is_none());
+        // When the other one had not looked, the first count is the one that it stood on.
+        pauses(&pb, 0, None);
+        thread::scope(|s| {
+            let _end = GivesUp(&pb);
+            let read = s.spawn(|| pb.text(9, 2));
+            [5, 5, 6].into_iter().for_each(count);
+            answers(&its, &[6], SAID, 0);
+            assert_eq!(joined(&pb, read), Ok(Vec::new()));
+        });
+        // Not at once.
+        pauses(&pb, 0, Some(5));
+        lock(&pb.reads).pauses.as_mut().unwrap().looks += LONG;
+        its.set_read_timeout(Some(A_REST)).unwrap();
+        thread::scope(|s| {
+            let _end = GivesUp(&pb);
+            let read = s.spawn(|| pb.text(9, 3));
+            assert!(request(&mut &its).is_err(), "nothing is asked");
+            pb.give_up(3);
+            assert_eq!(joined(&pb, read), Err(E_IO));
+        });
+        // One that does not come is given up with the question, and the next process looks later.
+        its.set_read_timeout(Some(LONG)).unwrap();
+        pauses(&pb, 0, Some(5));
+        thread::scope(|s| {
+            let _end = GivesUp(&pb);
+            let read = s.spawn(|| pb.text(9, 4));
+            assert!(matches!(request(&mut &its), Ok(Request::Count)));
+            let begun = Instant::now();
+            pb.give_up(4);
+            assert_eq!(joined(&pb, read), Err(E_IO));
+            assert!(begun.elapsed() < LONG);
+            let r = lock(&pb.reads);
+            assert!(r.at.process.is_none());
+            assert_eq!(r.rest, A_REST * 2);
+            assert!(r.pauses.unwrap().looks >= begun + r.rest);
+        });
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+    }
+
+    /// The question for the count that comes, and this answer.
+    fn counts(mut its: &UnixStream, says: i64) {
+        assert!(matches!(request(&mut its), Ok(Request::Count)));
+        its.write_all(&says.to_le_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_count_that_does_not_come_is_not_waited_for_without_an_end() {
+        let own = Own::new();
+        let (pb, _) = through(&own);
+        let mut pb = Arc::into_inner(pb).unwrap();
+        pb.stuck = Duration::from_millis(500);
+        let (p, its) = pretends(&own);
+        lock(&pb.reads).at.process = Some(p);
+        pauses(&pb, 0, Some(5));
+        let begun = Instant::now();
+        thread::scope(|s| {
+            let _end = GivesUp(&pb);
+            let read = s.spawn(|| pb.text(9, 1));
+            assert!(matches!(request(&mut &its), Ok(Request::Count)));
+            // The process is ended while somebody still waits for the answer.
+            let gone = bytes::<1>(&mut &its).unwrap_err().kind();
+            assert_eq!(gone, io::ErrorKind::UnexpectedEof);
+            assert!(begun.elapsed() >= pb.stuck);
+            pb.give_up(1);
+            assert_eq!(joined(&pb, read), Err(E_IO));
+        });
+    }
+
+    #[test]
+    fn beside_a_program_that_copies_all_the_time_each_wait_lets_the_count_be_for_longer() {
+        let own = Own::new();
+        let (pb, _) = through(&own);
+        let begins = |ask: u64, stood: i64| {
+            let (p, its) = pretends(&own);
+            pauses(&pb, 0, Some(stood));
+            let mut r = lock(&pb.reads);
+            r.at.process = Some(p);
+            (its, ask, stood)
+        };
+        let mut long = Vec::new();
+        for n in 1..=5 {
+            let (its, ask, stood) = begins(n, n as i64);
+            thread::scope(|s| {
+                let _end = GivesUp(&pb);
+                let read = s.spawn(|| pb.text(9, ask));
+                // A copy ends the wait, and the question for the text is given up again.
+                counts(&its, stood + 1);
+                assert!(matches!(request(&mut &its), Ok(Request::Read(_))));
+                let look = [&[LOOK][..], &(stood + 1).to_le_bytes()].concat();
+                (&its).write_all(&look).unwrap();
+                pb.give_up(ask);
+                assert_eq!(joined(&pb, read), Err(E_IO));
+            });
+            let r = lock(&pb.reads);
+            let p = r.pauses.unwrap();
+            assert_eq!(p.stood, Some(stood + 1));
+            long.push((r.pause.as_secs(), (p.looks + r.pause - p.until).as_secs()));
+        }
+        assert_eq!(long, [(1, 2), (2, 4), (4, 8), (8, 10), (10, 10)]);
+        // One that is answered ends that.
+        let (its, ask, stood) = begins(6, 6);
+        thread::scope(|s| {
+            let _end = GivesUp(&pb);
+            let read = s.spawn(|| pb.text(9, ask));
+            counts(&its, stood + 1);
+            answers(&its, &[stood + 1], SAID, 0);
+            assert_eq!(joined(&pb, read), Ok(Vec::new()));
+        });
+        let r = lock(&pb.reads);
+        assert_eq!((r.pause, r.rest), (Duration::ZERO, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_text_that_was_set_while_the_other_question_stood_is_asked_for_at_once() {
+        let own = Own::new();
+        let (pb, _) = through(&own);
+        let (p, its) = pretends(&own);
+        lock(&pb.reads).at.process = Some(p);
+        pb.has(7);
+        pauses(&pb, 7, Some(5));
+        thread::scope(|s| {
+            let _end = GivesUp(&pb);
+            let read = s.spawn(|| pb.text(9, 1));
+            assert_eq!(answers(&its, &[7], SAID, 0).since, 7);
+            assert_eq!(joined(&pb, read), Ok(Vec::new()));
+        });
+    }
+
+    #[test]
+    fn counts_that_have_begun_again_are_seen_also_where_nobody_waits_for_long() {
+        let own = Own::new();
+        let (pb, _) = through(&own);
+        let (p, its) = pretends(&own);
+        lock(&pb.reads).at.process = Some(p);
+        pb.has(1000);
+        pauses(&pb, 1000, None);
+        thread::scope(|s| {
+            let _end = GivesUp(&pb);
+            let read = s.spawn(|| pb.text(9, 1));
+            // One that is behind for a moment has not: it is a process that has not seen the set yet.
+            counts(&its, 3);
+            counts(&its, 1000);
+            pb.give_up(1);
+            // A count may be on its way, and is none that is waited for.
+            its.set_read_timeout(Some(A_REST)).unwrap();
+            if let Ok(Request::Count) = request(&mut &its) {
+                (&its).write_all(&1000i64.to_le_bytes()).unwrap();
+            }
+            assert_eq!(joined(&pb, read), Err(E_IO));
+        });
+        its.set_read_timeout(Some(LONG)).unwrap();
+        let p = lock(&pb.reads).pauses.unwrap();
+        assert!(p.stood == Some(1000) && p.behind.is_none());
+        pauses(&pb, 1000, None);
+        thread::scope(|s| {
+            let _end = GivesUp(&pb);
+            let read = s.spawn(|| pb.text(9, 2));
+            let begun = Instant::now();
+            let q = loop {
+                match request(&mut &its) {
+                    Ok(Request::Count) => (&its).write_all(&3i64.to_le_bytes()).unwrap(),
+                    Ok(Request::Read(q)) => break q,
+                    _ => panic!("neither"),
+                }
+                assert!(begun.elapsed() < LONG);
+            };
+            assert_eq!(q.since, 3);
+            assert!(begun.elapsed() >= BEHIND);
+            let look = [&[LOOK][..], &3i64.to_le_bytes()].concat();
+            let answer = [&[ANSWER, SAID][..], &[0; 12]].concat();
+            (&its).write_all(&[look, answer].concat()).unwrap();
+            assert_eq!(joined(&pb, read), Ok(Vec::new()));
+        });
+        assert_eq!(pb.since.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_text_comes_after_the_counts_have_begun_again_though_each_question_is_given_up_soon() {
+        let own = Own::new();
+        let (pb, _) = through(&own);
+        let board = Board::new(pb.clone(), 9);
+        pb.has(own.holds("public.utf8-plain-text", b"theirs") + 1000);
+        let begun = Instant::now();
+        for ask in 1.. {
+            let told = asked(&board, ask);
+            if let Ok(said) = told.recv_timeout(A_REST) {
+                assert_eq!(said.unwrap()[..], b"theirs"[..]);
+                break;
+            }
+            board.forget(1, ask);
+            assert!(begun.elapsed() < LONG);
+        }
     }
 
     #[test]
     fn a_text_that_the_app_has_set_is_read_at_once_whatever_was_given_up() {
         let own = Own::new();
         let (pb, _) = through(&own);
-        let pauses = |since| lock(&pb.reads).pauses = Some((Instant::now() + LONG, since));
+        let pauses = |since| pauses(&pb, since, None);
         pauses(0);
         assert!(pb.set_text(b"mine"));
         let begun = Instant::now();
@@ -1322,9 +1711,8 @@ pub mod tests {
             thread::sleep(A_REST);
             assert!(!read.is_finished());
             pb.give_up(1);
-            assert_eq!(read.join().unwrap(), Err(E_IO));
+            assert_eq!(joined(&pb, read), Err(E_IO));
         });
-        assert!(lock(&pb.reads).at.process.is_none());
     }
 
     #[test]
@@ -1367,7 +1755,7 @@ pub mod tests {
                     thread::sleep(Duration::from_millis(20));
                     assert!(begun.elapsed() < LONG, "it does not end");
                 }
-                read.join().unwrap()
+                joined(&pb, read)
             })
         };
         // A Mac that is busy may let one copy rest for as long as a finished one does.
@@ -1402,7 +1790,7 @@ pub mod tests {
                     pb.give_up(1);
                 }
             }
-            let (said, at) = read.join().unwrap();
+            let (said, at) = joined(&pb, read);
             assert_eq!(said, Err(E_IO));
             assert!(at - given_up.unwrap() >= A_CHANCE);
         });
@@ -1631,7 +2019,7 @@ pub mod tests {
                 let still = !read.is_finished();
                 own.with(|pb| set_on_as_it_is(pb, "text"));
                 let set = begun.elapsed();
-                (read.join().unwrap(), still.then_some(set))
+                (joined(&pb, read), still.then_some(set))
             });
             if set.is_some_and(|set| set < Patience::FINISHED / 2) {
                 waited += 1;
