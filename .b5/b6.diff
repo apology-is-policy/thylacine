@@ -573,10 +573,36 @@ index 1d1252b..e5c03aa 100644
 +#endif
  };
 diff --git a/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp b/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp
-index dbf795c..a6bea22 100644
+index dbf795c..b508cc6 100644
 --- a/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp
 +++ b/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp
-@@ -144,6 +144,19 @@ void WebBackForwardListFrameItem::updateFrameStatePayload(Ref<FrameState>&& fram
+@@ -47,15 +47,25 @@ WebBackForwardListFrameItem::WebBackForwardListFrameItem(WebBackForwardListItem&
+     , m_parent(parentItem)
+ {
+     m_frameState->itemID = item.identifier();
++#if PLATFORM(THYLACINE)
++    // One that is made anew by takeBack() is the one from now on, while a load may still hold the last.
++    allItems().set({ *m_frameState->frameItemID, *m_frameState->itemID }, *this);
++#else
+     auto result = allItems().add({ *m_frameState->frameItemID, *m_frameState->itemID }, *this);
+     ASSERT_UNUSED(result, result.isNewEntry);
++#endif
+     for (auto& child : std::exchange(m_frameState->children, { }))
+         m_children.append(WebBackForwardListFrameItem::create(item, this, WTF::move(child)));
+ }
+ 
+ WebBackForwardListFrameItem::~WebBackForwardListFrameItem()
+ {
++#if PLATFORM(THYLACINE)
++    if (allItems().get({ *m_frameState->frameItemID, *m_frameState->itemID }) != this)
++        return;
++#else
+     ASSERT(allItems().get({ *m_frameState->frameItemID, *m_frameState->itemID }) == this);
++#endif
+     allItems().remove({ *m_frameState->frameItemID, *m_frameState->itemID });
+ }
+ 
+@@ -144,6 +154,19 @@ void WebBackForwardListFrameItem::updateFrameStatePayload(Ref<FrameState>&& fram
      m_frameState->replacePayloadFrom(WTF::move(frameState));
  }
  
