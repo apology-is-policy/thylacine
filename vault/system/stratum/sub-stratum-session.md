@@ -15,7 +15,7 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 9.9", "docs/CORVUS-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Route to the console renderer's place channel
 
@@ -218,6 +218,9 @@ That last part is why ordering rather than narrowing is the fix. The symptom is
 "wrong password" — indistinguishable from actually typing the wrong password —
 so the defect has no diagnostic signature of its own and could not be found from
 a report.
+
+**The log says when login asks.** `login: asks for a name` goes to the log (`t_putstr`, not the console) just before the username
+prompt, each time. The Mac app reads it ([[sub-founding]], [[sub-mac-app-machine]]).
 
 **The username prompt above it already had the ordering right.** A correct
 instance and an incorrect one, adjacent, in one function — which is how the

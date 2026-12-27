@@ -26,6 +26,10 @@ A bootable Thylacine is **two artifacts**, and QEMU is handed both:
 | **The pool** | `build/fixtures/pool.img` (+ `system.key`) | A pre-formatted, pre-populated **Stratum** filesystem image, mounted read-write over 9P. Passed as a `virtio-blk` drive. | **Persistent** (survives reboots; this is the real disk) |
 | **The disk** | `build/disk.img` | A small secondary scratch `virtio-blk` drive (default 16 MiB). | Persistent |
 
+An image for people (`FIRST_START=y`) has a second archive, `build/ramfs-people.cpio`: the same one without the pool's
+key. That is what the Mac app's bundle gets, and the app adds the key of each person's own disk, as the build adds its
+own for the harness (`tools/mkcpio.py --add`). Its pool is as `stratum-mkfs` made it, and `joey` fills it at the first start.
+
 **The load-bearing invariant: the ramfs and the pool are cryptographically
 paired.** Re-baking the pool mints a *fresh random* `system.key`; the ramfs
 bakes a copy of that key at `/system.key`, and the initramfs feeds it to

@@ -1431,6 +1431,7 @@ pub extern "C" fn rs_main() -> i64 {
         }
     }
 
+    t_putstr(founding::LOGIN_ASKS);
     write_out(b"\nThylacine login: ");
     if !read_line(FD_IN, &mut user) || user.is_empty() {
         set_console_mode(consctl_fd, MODE_DEFAULT); // restore before exit
