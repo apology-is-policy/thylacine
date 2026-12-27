@@ -11,7 +11,9 @@
 //! What the heap hands out is committed first: a reservation costs address space
 //! only, and its pages are charged at their first touch, where a refusal ends the
 //! program. So a refusal is met here, as a null allocation (SHARED-MEMORY-ACCOUNTING
-//! 21). [`Heap::lay_ballast`] is for a program that has to live past one.
+//! 21). [`Heap::lay_ballast`] is for a program that has to live past one. A large
+//! block that the system refuses comes from dlmalloc, if that has the room: what it
+//! holds free is the program's already.
 //!
 //! The kernel calls belong to a [`Backend`]. libthyla-rs supplies the
 //! syscalls; a host test supplies its own, so what it measures is the guest's
@@ -50,6 +52,17 @@ const RESERVATION_DOUBLINGS: u32 = 17;
 /// ones the table holds the smaller reservations a full or fragmented window
 /// still grants; it fills only once the window is all but exhausted.
 const RESERVATIONS_MAX: usize = 64;
+
+/// dlmalloc asks for its segments in steps of this much, a block's own overhead
+/// included.
+const GRANULE: usize = 64 * 1024;
+
+/// What a ballast has beyond the block it is for: dlmalloc asks for a block with up to
+/// a step more, and what it keeps at its end after a trim is up to another.
+const BESIDE: usize = 2 * GRANULE;
+
+/// So much of a ballast is committed in one hold of the heap's lock.
+const LAY_STEP: usize = 4 * GRANULE;
 
 /// The kernel calls the heap is built from. A refusal (`None` or `false`)
 /// changes nothing.
@@ -117,27 +130,54 @@ struct Table {
     /// reserved until after it is detached. They are the heap's, not
     /// dlmalloc's, and are counted here so one lock covers the footprint.
     direct: usize,
-    /// The most `carved + direct` has been since the last reset.
+    /// The most `held` has been since the last reset.
     peak: usize,
-    /// The ballast, a direct block that nobody was given; `len` is 0 without one.
-    ballast: Direct,
-    /// How often a ballast has gone back to the system.
-    spent: usize,
+    /// The ballast: so many bytes behind the latest reservation's bump are committed,
+    /// and nobody was given them.
+    ahead: usize,
+    /// How many of them there are to be; `ahead` is never more.
+    want: usize,
     /// The block that dlmalloc is making room for is one its asker can do without.
     spare: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Direct {
-    base: usize,
-    len: usize,
-}
-
-const NO_BALLAST: Direct = Direct { base: 0, len: 0 };
-
 impl Table {
+    fn held(&self) -> usize {
+        self.carved + self.direct + self.ahead
+    }
+
     fn grew(&mut self) {
-        self.peak = cmp::max(self.peak, self.carved + self.direct);
+        self.peak = cmp::max(self.peak, self.held());
+    }
+
+    /// Whether `len` bytes more can be: no system holds more than `isize::MAX`, and past
+    /// it the counts could overflow.
+    fn counts(&self, len: usize) -> bool {
+        self.held().checked_add(len).is_some_and(|f| f <= isize::MAX as usize)
+    }
+
+    /// Whether the latest reservation has room for `size` bytes behind the ballast, and
+    /// strictly more: see [`Reservations`].
+    fn fits(&self, size: usize) -> bool {
+        self.n > 0 && {
+            let r = &self.live[self.n - 1];
+            r.base + r.len - r.bump - self.ahead > size
+        }
+    }
+
+    /// Where the ballast ends, or would begin. There is a reservation.
+    fn end(&self) -> usize {
+        self.live[self.n - 1].bump + self.ahead
+    }
+
+    /// dlmalloc gets the next `size` bytes, which are committed.
+    fn take(&mut self, size: usize) -> usize {
+        let r = &mut self.live[self.n - 1];
+        let va = r.bump;
+        r.bump += size;
+        self.carved += size;
+        self.grew();
+        va
     }
 }
 
@@ -151,6 +191,10 @@ impl Table {
 /// memory that was free. So every segment is carved at a bump pointer inside a
 /// reservation this type owns. A trim decommits the tail and moves the bump back
 /// over it, and only a whole reservation is ever detached.
+///
+/// The ballast lies behind the latest bump, so a segment that is refused more grows
+/// into it without a call to the system: nobody else can have had the memory in between.
+/// What a trim gives up fills it again first.
 ///
 /// Reservations never merge in dlmalloc's view. A carve never fills its
 /// reservation, so each reservation's tail stays mapped and no new reservation
@@ -175,8 +219,8 @@ impl<B> Reservations<B> {
                 carved: 0,
                 direct: 0,
                 peak: 0,
-                ballast: NO_BALLAST,
-                spent: 0,
+                ahead: 0,
+                want: 0,
                 spare: false,
             }),
         }
@@ -193,8 +237,7 @@ impl<B> Reservations<B> {
     }
 
     fn footprint(&self) -> usize {
-        let t = self.table.borrow();
-        t.carved + t.direct
+        self.table.borrow().held()
     }
 
     fn peak(&self) -> usize {
@@ -203,144 +246,142 @@ impl<B> Reservations<B> {
 
     fn reset_peak(&self) {
         let mut t = self.table.borrow_mut();
-        t.peak = t.carved + t.direct;
+        t.peak = t.held();
     }
 
-    /// Count a direct block, unless the footprint would pass `isize::MAX`: no
-    /// system holds that much, and past it the counts could overflow. Returns how
-    /// many ballasts were spent by then.
-    fn add_direct(&self, len: usize) -> Option<usize> {
+    /// Count a direct block, unless no system could hold it.
+    fn add_direct(&self, len: usize) -> bool {
         let mut t = self.table.borrow_mut();
-        match t.carved.checked_add(t.direct).and_then(|f| f.checked_add(len)) {
-            Some(f) if f <= isize::MAX as usize => {
-                t.direct += len;
-                t.grew();
-                Some(t.spent)
-            }
-            _ => None,
+        let counts = t.counts(len);
+        if counts {
+            t.direct += len;
+            t.grew();
         }
+        counts
     }
 
     fn sub_direct(&self, len: usize) {
         self.table.borrow_mut().direct -= len;
     }
+
+    /// Whether `va` is in a segment of dlmalloc's.
+    fn holds(&self, va: usize) -> bool {
+        let t = self.table.borrow();
+        t.live[..t.n].iter().any(|r| r.base <= va && va < r.bump)
+    }
 }
 
 impl<B: Backend> Reservations<B> {
-    /// Whether a commit refused since `spent` was read is worth asking for again:
-    /// the ballast goes back now, and its bytes are the answer, or it has gone back
-    /// meanwhile for another thread, and that is `Some(0)`.
-    fn spend_ballast(&self, t: &mut Table, spent: usize) -> Option<usize> {
-        let Direct { base, len } = t.ballast;
-        if len != 0 && self.backend.detach(base, len) {
-            t.ballast = NO_BALLAST;
-            t.direct -= len;
-            t.spent += 1;
-            return Some(len);
-        }
-        (t.spent != spent).then_some(0)
-    }
-
-    /// The ballast of `len` bytes that was spent did not help either: the program
-    /// keeps it for a refusal that it can.
-    fn lay_again(&self, t: &mut Table, len: usize) {
-        if len == 0 || t.ballast.len != 0 {
-            return;
-        }
-        let Some(base) = self.backend.reserve(len, 0) else {
-            return;
-        };
-        if !self.backend.commit(base, len) {
-            self.backend.detach(base, len);
-            return;
-        }
-        t.ballast = Direct { base, len };
-        t.direct += len;
-        t.grew();
-    }
-
-    fn commit(&self, t: &mut Table, va: usize, len: usize) -> bool {
-        let spent = t.spent;
-        if self.backend.commit(va, len) {
-            return true;
-        }
-        if t.spare {
-            return false;
-        }
-        let Some(ballast) = self.spend_ballast(t, spent) else {
-            return false;
-        };
-        if self.backend.commit(va, len) {
-            return true;
-        }
-        self.lay_again(t, ballast);
-        false
-    }
-
+    /// The next `size` bytes of the latest reservation, or the first of a new one. Those
+    /// that the system refuses come from the ballast, unless their asker can do without.
     fn carve(&self, size: usize) -> Option<usize> {
         if size == 0 || !size.is_multiple_of(PAGE) {
             return None;
         }
-        let mut t = self.table.borrow_mut();
-        if t.n > 0 {
-            let latest = t.n - 1;
-            let Reservation { base, len, bump: va } = t.live[latest];
-            // Strictly more room than asked: see the type's comment.
-            if base + len - va > size {
-                if !self.commit(&mut t, va, size) {
-                    return None;
-                }
-                t.live[latest].bump += size;
-                t.carved += size;
-                t.grew();
-                return Some(va);
-            }
-        }
-        if t.n == RESERVATIONS_MAX {
+        let t = &mut *self.table.borrow_mut();
+        if !t.counts(size) {
             return None;
         }
-        let least = size.checked_add(PAGE)?;
+        let had = if t.fits(size) { self.backend.commit(t.end(), size) } else { self.open(t, size) };
+        if !had {
+            if t.spare || t.ahead < size {
+                return None;
+            }
+            t.ahead -= size;
+        }
+        Some(t.take(size))
+    }
+
+    /// A new latest reservation, `size` bytes at its start committed and the ballast
+    /// behind them, or as much of that as the system has.
+    fn open(&self, t: &mut Table, size: usize) -> bool {
+        if t.n == RESERVATIONS_MAX {
+            return false;
+        }
+        let Some(least) = size.checked_add(t.want).and_then(|l| l.checked_add(PAGE)) else {
+            return false;
+        };
         let doublings = cmp::min(t.n as u32, RESERVATION_DOUBLINGS);
-        let mut len = cmp::max(self.first_len.checked_mul(1usize << doublings)?, least);
+        let mut len = match self.first_len.checked_mul(1usize << doublings) {
+            Some(len) => cmp::max(len, least),
+            None => return false,
+        };
         let base = loop {
             if let Some(base) = self.backend.reserve(len, 0) {
                 break base;
             }
             if len == least {
-                return None;
+                return false;
             }
             len = cmp::max(len / 2 / PAGE * PAGE, least);
         };
-        if !self.commit(&mut t, base, size) {
-            self.backend.detach(base, len);
-            return None;
+        let has = |len| len == 0 || self.backend.commit(base, len);
+        let mut ahead = t.ahead;
+        if !has(size + ahead) {
+            ahead = 0;
+            if t.ahead == 0 || !has(size) {
+                self.backend.detach(base, len);
+                return false;
+            }
         }
-        let n = t.n;
-        t.live[n] = Reservation { base, len, bump: base + size };
+        if t.ahead != 0 {
+            self.backend.decommit(t.end() - t.ahead, t.ahead);
+        }
+        t.ahead = ahead;
+        t.live[t.n] = Reservation { base, len, bump: base };
         t.n += 1;
-        t.carved += size;
         t.grew();
-        Some(base)
+        true
+    }
+
+    /// The ballast is to be `want` bytes from now on; what it has now, which is not more.
+    fn aim(&self, want: usize) -> usize {
+        self.cut(want);
+        let mut t = self.table.borrow_mut();
+        t.want = cmp::max(want, t.ahead);
+        t.ahead
+    }
+
+    /// Up to `LAY_STEP` more of what the ballast lacks: whether it is there now, or None
+    /// when that is refused.
+    fn lay(&self) -> Option<bool> {
+        let t = &mut *self.table.borrow_mut();
+        let step = cmp::min(t.want - t.ahead, LAY_STEP);
+        if step != 0 {
+            if !t.fits(t.want - t.ahead) && !self.open(t, 0) || !self.backend.commit(t.end(), step) {
+                return None;
+            }
+            t.ahead += step;
+            t.grew();
+        }
+        Some(t.ahead == t.want)
+    }
+
+    /// What the ballast has beyond `most` bytes goes back to the system.
+    fn cut(&self, most: usize) {
+        let mut t = self.table.borrow_mut();
+        if t.ahead > most && self.backend.decommit(t.end() - (t.ahead - most), t.ahead - most) {
+            t.ahead = most;
+        }
     }
 
     fn shrink(&self, ptr: *mut u8, old: usize, new: usize) -> bool {
-        let mut t = self.table.borrow_mut();
+        let t = &mut *self.table.borrow_mut();
         if t.n == 0 {
             return false;
         }
-        let latest = t.n - 1;
-        let r = &mut t.live[latest];
+        let r = &mut t.live[t.n - 1];
         let base = ptr as usize;
         if base != r.base || r.bump - r.base != old || new > old || !(old - new).is_multiple_of(PAGE) {
             return false;
         }
-        if new == old {
-            return true;
-        }
-        if !self.backend.decommit(base + new, old - new) {
+        let kept = cmp::min(old - new, t.want - t.ahead);
+        let gone = old - new - kept;
+        if gone != 0 && !self.backend.decommit(r.bump + t.ahead - gone, gone) {
             return false;
         }
         r.bump = base + new;
+        t.ahead += kept;
         t.carved -= old - new;
         true
     }
@@ -359,6 +400,9 @@ impl<B: Backend> Reservations<B> {
         }
         if !self.backend.detach(r.base, r.len) {
             return false;
+        }
+        if i == n - 1 {
+            t.ahead = 0;
         }
         t.live.copy_within(i + 1..n, i);
         t.n -= 1;
@@ -392,9 +436,9 @@ unsafe impl<B: Backend + Send> Allocator for Reservations<B> {
         true
     }
 
-    // A carve was never committed before, or decommitted since it was last used.
+    // The ballast may lie where a segment was before a trim.
     fn allocates_zeros(&self) -> bool {
-        true
+        false
     }
 
     fn page_size(&self) -> usize {
@@ -455,45 +499,48 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         unsafe { self.small.lock().trim(0) }
     }
 
-    /// Commit `size` bytes, rounded up to a page, that nobody is given. When the
-    /// system refuses memory the heap gives them back, once, and asks again: so the
-    /// allocation that met the limit succeeds, and the program finds the ballast gone
-    /// ([`Heap::ballast`]) at a place of its own choosing. An allocation that is too large
-    /// even then is refused, and the ballast laid again. True when there is a ballast,
-    /// one that was laid before included.
+    /// Hold memory back, committed, that nobody is given: enough for a block of `size`
+    /// bytes. What the system refuses the heap from now on comes from there, and the
+    /// program finds that out ([`Heap::ballast_used`]) at a place of its own choosing. A
+    /// block that is too large even for that is refused, and takes nothing of it. What is
+    /// trimmed fills it again; so does this call, when there is room. False when there is
+    /// not: then nothing has changed but the size it is to have.
     pub fn lay_ballast(&self, size: usize) -> bool {
-        if self.ballast() != 0 {
-            return true;
-        }
-        let va = self.direct_alloc(size, PAGE, false);
-        if va.is_null() {
+        let Some(want) = page_round(size).and_then(|s| s.checked_add(BESIDE)) else {
             return false;
+        };
+        let before = self.small.lock().allocator().aim(want);
+        loop {
+            let there = self.small.lock().allocator().lay();
+            match there {
+                Some(true) => return true,
+                Some(false) => {}
+                None => {
+                    self.small.lock().allocator().cut(before);
+                    return false;
+                }
+            }
         }
-        let laid = Direct { base: va as usize, len: page_round(size).unwrap_or(0) };
-        let small = self.small.lock();
-        let mut t = small.allocator().table.borrow_mut();
-        let first = t.ballast.len == 0;
-        if first {
-            t.ballast = laid;
-        }
-        drop(t);
-        drop(small);
-        if !first {
-            self.direct_free(va, size);
-        }
-        true
     }
 
-    /// The bytes of the ballast; 0 before one is laid and once the heap has used it.
+    /// The bytes of the ballast that are there.
     pub fn ballast(&self) -> usize {
-        self.small.lock().allocator().table.borrow().ballast.len
+        self.small.lock().allocator().table.borrow().ahead
+    }
+
+    /// Whether some of the ballast lacks: the heap was refused memory and lives on it, or
+    /// there was no room to lay it.
+    pub fn ballast_used(&self) -> bool {
+        let small = self.small.lock();
+        let t = small.allocator().table.borrow();
+        t.ahead < t.want
     }
 
     /// As `GlobalAlloc::alloc`, for what the program can do without: null when the system
     /// has no memory for it, and the ballast stays for what the program cannot.
     pub fn alloc_spare(&self, layout: Layout) -> *mut u8 {
         if is_direct(layout.size(), layout.align()) {
-            return self.direct_alloc(layout.size(), layout.align(), true);
+            return self.direct_alloc(layout.size(), layout.align());
         }
         let mut small = self.small.lock();
         small.allocator().table.borrow_mut().spare = true;
@@ -503,7 +550,32 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         p
     }
 
-    fn direct_alloc(&self, size: usize, align: usize, spare: bool) -> *mut u8 {
+    /// A block that is mapped on its own, or from dlmalloc when the system refuses that.
+    fn large_alloc(&self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
+        let p = self.direct_alloc(size, align);
+        if !p.is_null() || align >= DIRECT_MIN {
+            return p;
+        }
+        // SAFETY: any size has an answer.
+        let p = unsafe { self.small.lock().malloc(size, align) };
+        if zeroed && !p.is_null() {
+            // SAFETY: the block just had. Of dlmalloc's memory nothing is known to be zero.
+            unsafe { ptr::write_bytes(p, 0, size) };
+        }
+        p
+    }
+
+    unsafe fn large_free(&self, p: *mut u8, size: usize, align: usize) {
+        let mut small = self.small.lock();
+        if small.allocator().holds(p as usize) {
+            small.free(p, size, align);
+            return;
+        }
+        drop(small);
+        self.direct_free(p, size)
+    }
+
+    fn direct_alloc(&self, size: usize, align: usize) -> *mut u8 {
         let len = match page_round(size) {
             Some(len) => len,
             None => return ptr::null_mut(),
@@ -511,34 +583,17 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         let align_log2 = if align > PAGE { align.trailing_zeros() } else { 0 };
         // Counted before the reservation exists, as a free uncounts only after
         // the detach, so the footprint is never below what the heap holds.
-        let Some(spent) = self.small.lock().allocator().add_direct(len) else {
+        if !self.small.lock().allocator().add_direct(len) {
             return ptr::null_mut();
-        };
-        let mut ballast = 0;
+        }
         if let Some(va) = self.backend.reserve(len, align_log2) {
             if self.backend.commit(va, len) {
                 return va as *mut u8;
             }
-            if let Some(bytes) = if spare { None } else { self.spend_ballast(spent) } {
-                if self.backend.commit(va, len) {
-                    return va as *mut u8;
-                }
-                ballast = bytes;
-            }
             self.backend.detach(va, len);
         }
-        let small = self.small.lock();
-        let r = small.allocator();
-        r.sub_direct(len);
-        r.lay_again(&mut r.table.borrow_mut(), ballast);
+        self.small.lock().allocator().sub_direct(len);
         ptr::null_mut()
-    }
-
-    fn spend_ballast(&self, spent: usize) -> Option<usize> {
-        let small = self.small.lock();
-        let r = small.allocator();
-        let mut t = r.table.borrow_mut();
-        r.spend_ballast(&mut t, spent)
     }
 
     fn direct_free(&self, p: *mut u8, size: usize) {
@@ -549,32 +604,28 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         }
     }
 
-    unsafe fn direct_realloc(&self, p: *mut u8, old: usize, align: usize, new: usize) -> *mut u8 {
-        let old_len = page_round(old).unwrap_or(0);
-        let new_len = match page_round(new) {
-            Some(len) => len,
-            None => return ptr::null_mut(),
+    /// A direct block where it is, `new` bytes long, or null if it has to move for that.
+    unsafe fn direct_resize(&self, p: *mut u8, old: usize, align: usize, new: usize) -> *mut u8 {
+        let (Some(old_len), Some(new_len)) = (page_round(old), page_round(new)) else {
+            return ptr::null_mut();
         };
-        if new_len == old_len {
-            return p;
+        if !is_direct(new, align) || new_len > old_len {
+            return ptr::null_mut();
         }
-        if new_len < old_len && self.backend.detach(p as usize + new_len, old_len - new_len) {
+        if new_len < old_len {
+            if !self.backend.detach(p as usize + new_len, old_len - new_len) {
+                return ptr::null_mut();
+            }
             self.small.lock().allocator().sub_direct(old_len - new_len);
-            return p;
         }
-        let q = self.direct_alloc(new, align, false);
-        if !q.is_null() {
-            ptr::copy_nonoverlapping(p, q, cmp::min(old, new));
-            self.direct_free(p, old);
-        }
-        q
+        p
     }
 }
 
 unsafe impl<B: Backend + Copy + Send + Sync> GlobalAlloc for Heap<B> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_direct(layout.size(), layout.align()) {
-            self.direct_alloc(layout.size(), layout.align(), false)
+            self.large_alloc(layout.size(), layout.align(), false)
         } else {
             self.small.lock().malloc(layout.size(), layout.align())
         }
@@ -583,7 +634,7 @@ unsafe impl<B: Backend + Copy + Send + Sync> GlobalAlloc for Heap<B> {
     // A direct block is a fresh reservation, and what a commit puts there is zero.
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if is_direct(layout.size(), layout.align()) {
-            self.direct_alloc(layout.size(), layout.align(), false)
+            self.large_alloc(layout.size(), layout.align(), true)
         } else {
             self.small.lock().calloc(layout.size(), layout.align())
         }
@@ -591,26 +642,40 @@ unsafe impl<B: Backend + Copy + Send + Sync> GlobalAlloc for Heap<B> {
 
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         if is_direct(layout.size(), layout.align()) {
-            self.direct_free(p, layout.size())
+            self.large_free(p, layout.size(), layout.align())
         } else {
             self.small.lock().free(p, layout.size(), layout.align())
         }
     }
 
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let align = layout.align();
-        match (is_direct(layout.size(), align), is_direct(new_size, align)) {
-            (false, false) => self.small.lock().realloc(p, layout.size(), align, new_size),
-            (true, true) => self.direct_realloc(p, layout.size(), align, new_size),
-            _ => {
-                let q = self.alloc(Layout::from_size_align_unchecked(new_size, align));
-                if !q.is_null() {
-                    ptr::copy_nonoverlapping(p, q, cmp::min(layout.size(), new_size));
-                    self.dealloc(p, layout);
-                }
-                q
-            }
+        let (old, align) = (layout.size(), layout.align());
+        let large = is_direct(new_size, align);
+        let mut small = self.small.lock();
+        let inside = !is_direct(old, align) || small.allocator().holds(p as usize);
+        if inside && (new_size <= old || !large) {
+            return small.realloc(p, old, align, new_size);
         }
+        drop(small);
+        let mut q = if inside { ptr::null_mut() } else { self.direct_resize(p, old, align, new_size) };
+        if !q.is_null() {
+            return q;
+        }
+        if large {
+            q = self.direct_alloc(new_size, align);
+        }
+        if q.is_null() && align < DIRECT_MIN {
+            let mut small = self.small.lock();
+            if inside {
+                return small.realloc(p, old, align, new_size);
+            }
+            q = small.malloc(new_size, align);
+        }
+        if !q.is_null() {
+            ptr::copy_nonoverlapping(p, q, cmp::min(old, new_size));
+            self.dealloc(p, layout);
+        }
+        q
     }
 }
 

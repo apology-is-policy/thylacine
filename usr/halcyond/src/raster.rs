@@ -447,6 +447,7 @@ impl GlyphSource {
         let faces: Vec<Option<Face>> = VENDORED.into_iter().map(Face::parse).collect();
         let mut packer = AtlasPacker::new(page, page);
         packer.set_max_pages((MAX_ATLAS_PAGES + ATLAS_PAGE_SLACK) as u32);
+        packer.set_room(cartoon::Room { page: crate::spare::vec, glyphs: crate::spare::vec });
         // The system mono face. A None here is the same class of defect a
         // failed `Face::parse` is above -- caught loudly by `mono_ok` at
         // startup, not silently by an empty grid.
@@ -1055,11 +1056,28 @@ impl GlyphSource {
         u
     }
 
-    /// Evict everything: pages, glyph table, cache -- and bump the store
-    /// generation. The author's stylesheet/size-change point.
+    /// Evict everything: glyph table, cache, pages (their memory too, but the
+    /// first one's) -- and bump the store generation. The author's stylesheet/size-change point.
     pub fn regen(&mut self) {
         self.packer.regen();
         self.cache.clear();
+    }
+
+    /// Whether a glyph was refused that a new store has room for: this one is full, or there is no
+    /// memory for more of it.
+    pub fn crowded(&self) -> bool {
+        self.packer.crowded()
+    }
+
+    /// The whole list of a small surface, made again over a new store when a glyph of it had no room in
+    /// this one.
+    pub fn whole<T>(&mut self, mut list: impl FnMut(&mut GlyphSource) -> T) -> T {
+        let made = list(self);
+        if !self.crowded() {
+            return made;
+        }
+        self.regen();
+        list(self)
     }
 
     /// Give the memory of the caches back, between frames: the pages and
@@ -1082,7 +1100,7 @@ impl GlyphSource {
     /// invalidates no layout -- the next paint simply re-resolves the
     /// visible glyphs. Returns true when it evicted.
     pub fn evict_if_full(&mut self) -> bool {
-        if self.packer.store.pages.len() >= self.evict_pages {
+        if self.packer.store.pages.len() >= self.evict_pages || self.crowded() {
             self.regen();
             return true;
         }
@@ -1903,7 +1921,7 @@ mod tests {
         assert!(gs.glyph(FACE_BODY, 11.5, refused).is_none(), "at the cap: refused");
         assert_eq!(gs.packer.store.pages.len(), cap, "a refusal opens nothing");
         assert!(gs.evict_if_full(), "over the bound: evicted");
-        assert_eq!(gs.packer.store.pages.len(), 0);
+        assert_eq!((gs.packer.store.pages.len(), gs.packer.store.glyphs.len()), (1, 0));
         assert_eq!(gs.gen(), 1, "the generation bumped");
         assert!(!gs.evict_if_full(), "empty: nothing to evict");
         assert!(gs.glyph(FACE_BODY, 11.5, refused).is_some(), "the eviction reopened the store");

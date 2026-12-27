@@ -2214,8 +2214,10 @@ pub fn run(home: Option<String>) -> i64 {
     let mut ballast = Ballast::new(bytes, laid, libthyla_rs::time::monotonic_ns());
     // Whether the memory no allocation asks for is had, and whether to ask for it.
     let (mut own, mut own_due) = (false, false);
-    // Whether much was freed in the last pass: a history, or a tile of the so many there were.
-    let (mut freed, mut tiles_were) = (false, 0usize);
+    // Whether much was freed since the heap last gave back what it has free: a history, or a tile
+    // of those there were.
+    let mut freed = false;
+    let mut tiles_were: Vec<u32> = Vec::new();
     let mut dying: Vec<Dying> = Vec::new();
     // The session init child (H-4c: rio's `-i` idiom), spawned once after the
     // first present; reaped at the loop top; killed at logout.
@@ -2241,13 +2243,13 @@ pub fn run(home: Option<String>) -> i64 {
         // re-pack and nothing holds a stale id across it.
         gs.evict_if_full();
 
-        // The heap was refused something in the last pass and lived on its
+        // The heap was refused something in the last pass and lives on its
         // ballast: here nothing is borrowed, and what can go goes.
-        let there = libthyla_rs::alloc::ballast() != 0;
+        let there = !libthyla_rs::alloc::ballast_used();
         let turn = ballast.turn(
             there,
             libthyla_rs::time::monotonic_ns(),
-            || ring.figures().room,
+            || ring.figures().room.saturating_add(libthyla_rs::alloc::ballast() as u64),
             libthyla_rs::alloc::lay_ballast,
         );
         match turn {
@@ -2255,7 +2257,8 @@ pub fn run(home: Option<String>) -> i64 {
             ballast::Turn::Used { tell } => {
                 drop_caches(&ring, &mut gs, Leaves::Most);
                 if tell || cfg!(feature = "test-mode") {
-                    say!("halcyond: the ballast is used, {} KiB left", ring.figures().room >> 10);
+                    let (own, room) = (libthyla_rs::alloc::ballast() >> 10, ring.figures().room >> 10);
+                    say!("halcyond: the ballast is used, {} KiB of it left and {} KiB of the account", own, room);
                 }
                 if tell {
                     status.notify("Memory is short; history stops growing until some is free", true);
@@ -2277,10 +2280,15 @@ pub fn run(home: Option<String>) -> i64 {
             }
         }
         // What the heap keeps free is paid for (SHARED-MEMORY-ACCOUNTING 21).
-        if core::mem::take(&mut freed) | (tiles.len() < tiles_were) && ring.has_left(Leaves::Most) {
+        if !tiles.keys().eq(&tiles_were) {
+            freed |= tiles_were.iter().any(|leaf| !tiles.contains_key(leaf));
+            tiles_were.clear();
+            tiles_were.extend(tiles.keys());
+        }
+        if freed && ring.has_left(Leaves::Most) {
+            freed = false;
             let _ = libthyla_rs::alloc::trim();
         }
-        tiles_were = tiles.len();
         if core::mem::take(&mut own_due) {
             own = memory::have_own(STACK_AHEAD, ballast.room());
             #[cfg(feature = "test-mode")]
@@ -2907,6 +2915,9 @@ pub fn run(home: Option<String>) -> i64 {
                         display.h = di.h;
                         gs.set_display(di.w, di.h);
                         ballast.bytes = ballast::bytes_for(di.w, di.h);
+                        if !ballast.used() {
+                            let _ = libthyla_rs::alloc::lay_ballast(ballast.bytes);
+                        }
                     }
                     if di.scale != sheet.scale && !scale::is_valid_pct(di.scale) {
                         if scale_refused != Some(di.scale) {
@@ -3568,7 +3579,7 @@ pub fn run(home: Option<String>) -> i64 {
             (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
             relief.deadline(),
             chrome.deadline(),
-            ballast.deadline(libthyla_rs::alloc::ballast() != 0, hold_now),
+            ballast.deadline(!libthyla_rs::alloc::ballast_used(), hold_now),
             // What (3a) and the chrome changed is reconciled in the next pass.
             (relayout && down.is_none()).then_some(hold_now),
         ];

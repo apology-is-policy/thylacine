@@ -707,6 +707,10 @@ pub struct LaidLine {
     pub y: i32,
     pub h: i32,
     pub baseline: i32,
+    /// How far the letters' box goes above and below the baseline.
+    ink: (i32, i32),
+    /// How many of the block's rects are painted before what is under its runs.
+    before: u32,
     pub segs: Vec<Seg>,
     /// Its runs' glyphs, one run after another.
     pub glyphs: Vec<LaidGlyph>,
@@ -748,6 +752,63 @@ pub struct RectSpec {
     pub color: u32,
 }
 
+/// What a run wears, by its `chrome`: the ground under inline code (the island's cell; none under
+/// Instrument), the pill around an object (the letters' box and a hairline). It is the run's to say,
+/// not a rect of the block: a screen can hold an object for every cell.
+#[derive(Clone, Copy)]
+struct Chrome {
+    code: Option<u32>,
+    code_pad: i32,
+    /// The island cell's baseline and height.
+    cell: (i32, i32),
+    pill: u32,
+    stroke: u32,
+    obj_pad: i32,
+    hair: i32,
+}
+
+impl Chrome {
+    fn new(sheet: &Sheet, gs: &GlyphSource) -> Chrome {
+        let (_, h, base) = gs.island_cell();
+        Chrome {
+            code: sheet.ground_code,
+            code_pad: sheet.code_pad,
+            cell: (base, h),
+            pill: sheet.island_ground,
+            stroke: sheet.rule,
+            obj_pad: sheet.ipx(OBJ_PAD),
+            hair: sheet.hairline,
+        }
+    }
+
+    fn under(&self, l: &LaidLine, s: &Seg) -> impl Iterator<Item = RectSpec> {
+        let mut rects = [None; 5];
+        let around = |pad: i32, up: i32, h: i32, color: u32| RectSpec {
+            x: s.x - pad,
+            y: l.baseline - up,
+            w: (s.x_end - s.x + 2 * pad).max(0) as u32,
+            h: h as u32,
+            color,
+        };
+        match s.chrome {
+            CHROME_CODE => rects[0] = self.code.map(|ground| around(self.code_pad, self.cell.0, self.cell.1, ground)),
+            CHROME_OBJ => {
+                let r = around(self.obj_pad, l.ink.0, l.ink.0 + l.ink.1, self.pill);
+                let (edge, hair) = (RectSpec { color: self.stroke, ..r }, self.hair as u32);
+                rects = [
+                    Some(r),
+                    Some(RectSpec { h: hair, ..edge }),
+                    Some(RectSpec { y: r.y + r.h as i32 - self.hair, h: hair, ..edge }),
+                    Some(RectSpec { w: hair, ..edge }),
+                    Some(RectSpec { x: r.x + r.w as i32 - self.hair, w: hair, ..edge }),
+                ];
+            }
+            _ => {}
+        }
+        rects.into_iter().flatten()
+    }
+}
+
 /// A laid inline image (I-47 inline media): one placement of a raster in
 /// `LaidBlock::blobs` at its block-relative top-left, shown at that raster's
 /// size. Built in `layout_block` (letterbox + resample), blitted in
@@ -787,8 +848,9 @@ pub struct LaidBlock {
     /// Where the source row asked for lies, kept or not: y and height (`laid_line_for`).
     pub row: Option<(i32, i32)>,
     pub lines: Vec<LaidLine>,
-    /// All but the grounds of its runs, which are theirs to say (`under`).
+    /// All but what its runs wear, which is theirs to say (`under`).
     pub rects: Vec<RectSpec>,
+    chrome: Chrome,
     /// The block's resampled rasters. A cached image that many rows name is
     /// resampled once per size and shared by their placements, so what a
     /// block lays is bounded by the tile's raster cache, not by its rows. Only
@@ -812,7 +874,14 @@ impl LaidBlock {
                 Some(RectSpec { x: s.x, y: l.y, w: (s.x_end - s.x).max(0) as u32, h: l.h as u32, color: s.bg? })
             })
         });
-        self.rects.iter().copied().chain(grounds)
+        let mut at = 0;
+        let rest = self.lines.last().map_or(0, |l| l.before as usize);
+        let worn = self.lines.iter().flat_map(move |l| {
+            let own = &self.rects[at..l.before as usize];
+            at = l.before as usize;
+            own.iter().copied().chain(l.segs.iter().flat_map(move |s| self.chrome.under(l, s)))
+        });
+        worn.chain(self.rects[rest..].iter().copied()).chain(grounds)
     }
 
     /// Whether all that shows from `top` to before `end` was kept.
@@ -1012,6 +1081,11 @@ struct LineBuilder<'a> {
     row_at: Option<(i32, i32)>,
     /// How far a line's ink can lie outside its box, px.
     reach: i32,
+    /// The tile's right edge. A line that does not wrap may go on past it, and of what begins there
+    /// nothing is kept.
+    edge: i32,
+    /// The line under construction has had a glyph, kept or not.
+    filled: bool,
 }
 
 /// An inline image where the flow placed it: the cached image it shows, the
@@ -1063,6 +1137,8 @@ impl<'a> LineBuilder<'a> {
                 .iter()
                 .chain([&sheet.body_px, &sheet.prompt_px, &sheet.code_px, &sheet.mono_island_px])
                 .fold(0, |most, px| round_px(*px).max(most)),
+            edge: width,
+            filled: false,
         }
     }
 
@@ -1089,7 +1165,7 @@ impl<'a> LineBuilder<'a> {
     }
 
     fn rect(&mut self, r: RectSpec) {
-        if self.shows(r.y, r.y.saturating_add(r.h as i32)) {
+        if r.x < self.edge && self.shows(r.y, r.y.saturating_add(r.h as i32)) {
             self.rects.push(r);
             self.look();
         }
@@ -1097,7 +1173,7 @@ impl<'a> LineBuilder<'a> {
 
     /// Keep the line under construction, or let it go. Under `View::Last` what
     /// was kept leaves as the flow goes on.
-    fn line(&mut self, y: i32, h: i32, baseline: i32) {
+    fn line(&mut self, y: i32, h: i32, baseline: i32, ink: (i32, i32)) {
         let (item, row) = self.src;
         if self.row.is_some_and(|(i, r)| i == item && (r == usize::MAX || r == row)) {
             let top = self.row_at.map_or(y, |at| at.0);
@@ -1105,7 +1181,8 @@ impl<'a> LineBuilder<'a> {
         }
         if self.row == Some(self.src) || self.line_shows(y, h) {
             let (segs, glyphs) = (self.segs.to_vec(), self.glyphs.to_vec());
-            self.lines.push(LaidLine { y, h, baseline, segs, glyphs, src_item: item, src_row: row });
+            let before = self.rects.len() as u32;
+            self.lines.push(LaidLine { y, h, baseline, ink, before, segs, glyphs, src_item: item, src_row: row });
         }
         self.segs.clear();
         self.glyphs.clear();
@@ -1146,10 +1223,20 @@ impl<'a> LineBuilder<'a> {
         lines.retain(|l| self.line_stays(l));
         self.left = lines.iter().take_while(|l| !self.line_shows(l.y, l.h)).count();
         self.emptied = 0;
-        self.lines = lines;
         let mut rects = core::mem::take(&mut self.rects);
-        rects.retain(|r| self.shows(r.y, r.y.saturating_add(r.h as i32)));
-        self.rects = rects;
+        let (mut was, mut is) = (0, 0);
+        let mut of = lines.iter_mut().peekable();
+        rects.retain(|r| {
+            while let Some(l) = of.next_if(|l| l.before == was) {
+                l.before = is;
+            }
+            let stays = self.shows(r.y, r.y.saturating_add(r.h as i32));
+            was += 1;
+            is += u32::from(stays);
+            stays
+        });
+        of.for_each(|l| l.before = is);
+        (self.lines, self.rects) = (lines, rects);
         if matches!(self.view, View::Last(_)) {
             let mut images = core::mem::take(&mut self.images);
             images.retain(|p| self.shows(p.y, p.y.saturating_add(p.to.1 as i32)));
@@ -1241,7 +1328,7 @@ impl<'a> LineBuilder<'a> {
     /// descent) -- `body_box` / `mono_box` by the line's kind.
     fn per_line_box(&self, gs: &GlyphSource) -> (i32, i32, i32, i32) {
         let sheet = self.sheet;
-        let ((asc, desc), (asc_c, desc_c)) = if self.segs.is_empty() {
+        let ((asc, desc), (asc_c, desc_c)) = if !self.filled {
             // An empty line still occupies its class's line box.
             match self.line_class {
                 LineClass::Raw => Self::mono_box(gs, sheet),
@@ -1295,7 +1382,7 @@ impl<'a> LineBuilder<'a> {
         if self.line_class == LineClass::Raw {
             return mono_pitch(sheet.lh_raw);
         }
-        if self.segs.is_empty() && self.line_class != LineClass::Prompt {
+        if !self.filled && self.line_class != LineClass::Prompt {
             return (0, 0, 0, 0);
         }
         let (px, factor) = if self.any_body {
@@ -1343,66 +1430,9 @@ impl<'a> LineBuilder<'a> {
                 }
             }
         }
-        // The inline chrome: the code ground under a mono island (the cell
-        // box; none under Instrument), the pill around an obj (the content
-        // box + a hairline).
-        let (_, ichh, ibase) = gs.island_cell();
-        let (code_pad, obj_pad, hair) = (
-            self.sheet.code_pad,
-            self.sheet.ipx(OBJ_PAD),
-            self.sheet.hairline,
-        );
-        for i in 0..self.segs.len() {
-            let s = self.segs[i];
-            if s.is_empty() {
-                continue;
-            }
-            match s.chrome {
-                CHROME_CODE => {
-                    if let Some(ground) = self.sheet.ground_code {
-                        self.rect(RectSpec {
-                            x: s.x - code_pad,
-                            y: baseline - ibase,
-                            w: (s.x_end - s.x + 2 * code_pad).max(0) as u32,
-                            h: ichh as u32,
-                            color: ground,
-                        });
-                    }
-                }
-                CHROME_OBJ => {
-                    let x = s.x - obj_pad;
-                    let w = (s.x_end - s.x + 2 * obj_pad).max(0) as u32;
-                    let y = baseline - asc_c;
-                    let hh = (asc_c + desc_c) as u32;
-                    self.rect(RectSpec {
-                        x,
-                        y,
-                        w,
-                        h: hh,
-                        color: self.sheet.island_ground,
-                    });
-                    let stroke = self.sheet.rule;
-                    let hu = hair as u32;
-                    for (rx, ry, rw, rh) in [
-                        (x, y, w, hu),
-                        (x, y + hh as i32 - hair, w, hu),
-                        (x, y, hu, hh),
-                        (x + w as i32 - hair, y, hu, hh),
-                    ] {
-                        self.rect(RectSpec {
-                            x: rx,
-                            y: ry,
-                            w: rw,
-                            h: rh,
-                            color: stroke,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
         self.y_q = self.y_q.saturating_add(pitch_q);
-        self.line(y, h, baseline);
+        self.line(y, h, baseline, (asc_c, desc_c));
+        self.filled = false;
         self.pen_x = self.x0;
         self.pen_q = 0;
         self.any_body = false;
@@ -1410,11 +1440,17 @@ impl<'a> LineBuilder<'a> {
         self.line_hdr = 0;
     }
 
+    fn push_seg(&mut self, seg: Seg) {
+        self.filled = true;
+        self.segs.push(seg);
+    }
+
     /// Lay one styled span, wrapping at the right edge (word-wrap breaks at
     /// the last space on the line when one exists, else hard-breaks; a raw
     /// line breaks at the character; a pre line never breaks -- and under
     /// Instrument is cut at its box, since the cartoon cannot clip and the
-    /// kit's horizontal scroll is not built).
+    /// kit's horizontal scroll is not built). One that never breaks, a table's
+    /// too, ends where nothing of it shows any more.
     #[allow(clippy::too_many_arguments)]
     fn lay_span(
         &mut self,
@@ -1494,6 +1530,8 @@ impl<'a> LineBuilder<'a> {
         let word_wrap = matches!(mode, SpanMode::Doc | SpanMode::Prompt);
         let no_wrap = mode == SpanMode::Pre;
         let cut_at_box = no_wrap && sheet.flow == Flow::Fractional;
+        // A line that wraps ends inside the tile.
+        let end = if no_wrap || self.width > self.edge { self.edge.saturating_add(self.reach) } else { i32::MAX };
         // A line-end space hangs (7.5): it never decides a wrap; the next
         // glyph does, and cuts after it. Proportional runs only -- a mono
         // grid has no collapsing space.
@@ -1542,6 +1580,10 @@ impl<'a> LineBuilder<'a> {
         let mut i = 0;
         let right = right_edge - pad;
         while i < cells.len() {
+            if self.pen_x >= end {
+                self.filled = true;
+                break;
+            }
             let ch = cells[i].ch;
             let Some(adv_q) = gs.advance_fx(face, px, ch) else {
                 i += 1;
@@ -1580,7 +1622,7 @@ impl<'a> LineBuilder<'a> {
                     let spill = self.glyphs.split_off((seg.at + cut) as usize);
                     seg.len = cut;
                     seg.x_end = seg.x + self.glyphs[seg.at as usize..].iter().map(|g| g.advance).sum::<i32>();
-                    self.segs.push(seg);
+                    self.push_seg(seg);
                     self.break_line(gs);
                     self.note_metrics(face, px, hdr);
                     self.pen_x += pad;
@@ -1614,7 +1656,7 @@ impl<'a> LineBuilder<'a> {
                 } else {
                     // Hard break before the current glyph.
                     seg.x_end = self.pen_x;
-                    self.segs.push(seg);
+                    self.push_seg(seg);
                     self.break_line(gs);
                     self.note_metrics(face, px, hdr);
                     self.pen_x += pad;
@@ -1641,7 +1683,7 @@ impl<'a> LineBuilder<'a> {
         seg.x_end = self.pen_x;
         self.pen_x += pad;
         if !seg.is_empty() {
-            self.segs.push(seg);
+            self.push_seg(seg);
         }
     }
 }
@@ -2274,6 +2316,7 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
         row: lb.row_at.map(|(top, end)| (top, end - top)),
         lines: lb.lines,
         rects: lb.rects,
+        chrome: Chrome::new(sheet, gs),
         blobs,
         images,
     }
@@ -2508,7 +2551,7 @@ fn lay_exit_badge(lb: &mut LineBuilder, code: i64, sheet: &Sheet, gs: &mut Glyph
         }
     }
     seg.x_end = seg_start_x;
-    lb.segs.push(seg);
+    lb.push_seg(seg);
     lb.width = saved;
     lb.break_line(gs);
 }
@@ -2651,7 +2694,6 @@ pub fn paint_block(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &mut Glyp
             color: r.color,
         });
     }
-    let gen = gs.gen();
     let mut refs: Vec<GlyphRef> = Vec::new();
     for line in laid.lines.iter() {
         for seg in line.segs.iter() {
@@ -2659,19 +2701,9 @@ pub fn paint_block(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &mut Glyp
                 continue;
             }
             to.flow(&gs.packer.store);
-            refs.clear();
-            for g in line.glyphs_of(seg) {
-                let id = gs
-                    .glyph_at(seg.face, seg.px, g.ch, g.phase)
-                    .map(|r| r.glyph)
-                    .unwrap_or(u32::MAX);
-                refs.push(GlyphRef {
-                    glyph: id,
-                    advance: g.advance,
-                });
-            }
             // `baseline` is block-absolute (line.y + ascent).
-            to.cart.push_glyphs(gen, seg.x, y0 + line.baseline, seg.color, &refs);
+            let pen = (seg.x, y0 + line.baseline);
+            paint_glyphs(to, gs, (seg.face, seg.px), line.glyphs_of(seg), pen, seg.color, &mut refs);
         }
     }
     if laid.images.is_empty() {
@@ -2696,6 +2728,36 @@ pub fn paint_block(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &mut Glyp
         });
     }
     to.paint(&gs.packer.store);
+}
+
+/// A run of glyphs with the first one's pen at `pen`; `refs` is room to work in. When the glyph store is
+/// full, the frame as far as it has come is painted and the store begun anew: a frame can show more glyphs
+/// than there is memory for at once.
+pub(crate) fn paint_glyphs(
+    to: &mut Canvas<'_>,
+    gs: &mut GlyphSource,
+    (face, px): (u8, f32),
+    glyphs: &[LaidGlyph],
+    (mut x, baseline): (i32, i32),
+    color: u32,
+    refs: &mut Vec<GlyphRef>,
+) {
+    refs.clear();
+    for g in glyphs {
+        let mut got = gs.glyph_at(face, px, g.ch, g.phase);
+        if got.is_none() && gs.crowded() && to.paints() {
+            if !refs.is_empty() {
+                to.cart.push_glyphs(gs.gen(), x, baseline, color, refs);
+                x += refs.iter().map(|r| r.advance).sum::<i32>();
+                refs.clear();
+            }
+            to.paint(&gs.packer.store);
+            gs.regen();
+            got = gs.glyph_at(face, px, g.ch, g.phase);
+        }
+        refs.push(GlyphRef { glyph: got.map_or(u32::MAX, |r| r.glyph), advance: g.advance });
+    }
+    to.cart.push_glyphs(gs.gen(), x, baseline, color, refs);
 }
 
 /// Frozen-block layout, cached by block id (stable identity; the open block
@@ -3104,7 +3166,7 @@ pub(crate) mod tests {
         // Evict between frames: the laid block is untouched and paints
         // against the new generation (no stale id: every run resolves).
         g.regen();
-        assert_eq!(g.packer.store.pages.len(), 0);
+        assert_eq!((g.packer.store.pages.len(), g.packer.store.glyphs.len()), (1, 0), "but for the first page's memory");
         cart.reset();
         render_block(&mut cart, &laid, 0, &mut g);
         assert_eq!(g.packer.store.glyphs.len(), painted, "re-resolved the visible set only");
@@ -3196,13 +3258,12 @@ pub(crate) mod tests {
         assert_eq!(line.segs[1].chrome, CHROME_OBJ, "the obj wears the pill");
         // The pill: a ground rect + a hairline stroke around the obj seg.
         let pill = laid
-            .rects
-            .iter()
+            .under()
             .filter(|r| r.color == sheet.island_ground && r.x == line.segs[1].x - OBJ_PAD)
             .count();
         assert_eq!(pill, 1, "one pill ground under the obj");
         assert!(
-            laid.rects.iter().filter(|r| r.color == sheet.rule).count() >= 4,
+            laid.under().filter(|r| r.color == sheet.rule).count() >= 4,
             "the pill's four hairline strokes"
         );
         assert_eq!(line.h, body_h(&g, &sheet), "the prose line box is the 1.5 line-height");
@@ -4443,7 +4504,7 @@ pub(crate) mod tests {
         assert!((code.px - 12.9).abs() < 1e-4);
         assert_eq!(code.color, s.inst.code_text);
         assert_eq!(code.chrome, CHROME_CODE);
-        assert!(laid.rects.is_empty(), "no ground under the span");
+        assert_eq!(laid.under().count(), 0, "no ground under the span");
         assert_eq!((laid.lines[0].h, laid.lines[0].baseline), (24, 17), "the body box, unchanged by the span");
         assert_eq!((laid.lines[1].y, laid.lines[1].h, laid.lines[1].baseline - laid.lines[1].y), (24, 25, 17), "code alone: still the body box (24.297 .. 48.59: the accumulation's 25)");
         assert_eq!(laid.lines[0].segs[0].color, s.inst.body_text);
@@ -4456,7 +4517,7 @@ pub(crate) mod tests {
         let legacy = layout_block(&t.frozen_blocks()[0], 733, &l, &mut g);
         let code = legacy.lines[0].segs.iter().find(|sg| sg.face == FACE_MONO).expect("the cell span");
         assert_eq!(code.px, l.mono_island_px);
-        assert!(legacy.rects.iter().any(|r| r.color == l.island_ground), "the legacy ground");
+        assert!(legacy.under().any(|r| r.color == l.island_ground), "the legacy ground");
     }
 
     /// 7.3 / 7.6: raw output is the terminal view (`terminal_bg`, no rule,
@@ -4503,6 +4564,9 @@ pub(crate) mod tests {
         let l = daylight_sheet(100);
         let t = inst_transcript(daylight(), build);
         let legacy = layout_block(&t.frozen_blocks()[1], 1000, &l, &mut g);
+        let long = legacy.lines[1].segs[0];
+        assert!(long.x_end >= 1000 && long.len < 200, "past the tile's edge nothing shows: {} glyphs", long.len);
+        let legacy = layout_block(&t.frozen_blocks()[1], 1300, &l, &mut g);
         assert_eq!(legacy.lines[1].segs[0].len, 200);
     }
 

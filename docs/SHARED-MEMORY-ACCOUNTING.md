@@ -1561,15 +1561,18 @@ Programs with another heap are as they were. Pouch's malloc and Go's follow Linu
 ### The ballast
 
 `Vec::push` cannot fail, only end the program. And what a program could give up, its caches, may be borrowed by
-the very code that is allocating, so the heap cannot call back for them. So a program that has to live keeps a ballast: a
-block that it committed and does not use. When the heap is refused it gives the ballast back to the kernel, once,
-and asks again. The program finds out at a place of its own choosing, where nothing is borrowed: it asks whether the ballast is still there,
-and if not it gives up what it can and lays in a new one. An allocation that is too large even with the ballast's room is refused, and
-the heap lays the ballast again at once: it is worth more for the next small one. Who has seen it gone in that moment takes it as
-laid again.
+the very code that is allocating, so the heap cannot call back for them. So a program that has to live keeps a ballast:
+memory behind the end of its heap that is committed and that nobody was given. When the kernel refuses the heap a commit, the
+heap's end moves into the ballast instead. That is no call, so nobody else in the account can have had the memory in between. (It
+went back to the account at first, and then the session's own surfaces and the programs in its terminals had it before its next
+frame: S29-636.) What dlmalloc trims fills the ballast again before the kernel gets any. A block of 256 KiB or more that is refused a
+mapping of its own comes from dlmalloc too, from what is free there or from the ballast; one that is too large even for that is refused,
+and takes nothing of it. The program finds out at a place of its own choosing, where nothing is borrowed: it asks whether the
+ballast is whole, and if not it gives up what it can and asks for what is missing.
 
-    alloc::lay_ballast(bytes) -> bool     // at the start, and again when there is room
-    alloc::ballast() -> usize             // 0 when the heap has used it
+    alloc::lay_ballast(bytes) -> bool     // at the start, for another size, and again when there is room
+    alloc::ballast_used() -> bool         // some of it lacks
+    alloc::ballast() -> usize             // the bytes of it that are there
     alloc::spare_vec(n) -> Option<Vec<T>> // for what the program can do without: never from the ballast
 
 ### Halcyon
@@ -1582,13 +1585,14 @@ the next MiB of its stack and its variables, and reads each page of its code and
 them. A page that a running program maps is not taken back. The stack of its service thread is committed whole
 when the thread is made, as that of any `service_worker` is: 128 KiB, or no thread.
 
-The session lays in 2 MiB at the start, on a display of more than five and a half million pixels 3/8 byte for each, so that a first frame of all its
-tiles in the worst colours fits, and looks at the ballast once in each turn of its loop. When it is gone:
+The session lays in 2 MiB at the start, on a display of more than two million pixels a byte for each, so that a frame of all its
+tiles fits with a colour for every letter, and looks at the ballast once in each turn of its loop. When some of it is used:
 
 1. The caches go, as for a warning (section 19).
-2. A new ballast is asked for, after 10 ms, 20 ms and so on up to every two seconds, and at once when the account's
-   level falls. Only when there is room for it twice: with less, the caches that fill again would have it used at once.
-3. While there is none, histories and images do not grow: each takes the size it has as its bound, at least 64 KiB for a history, and its
+2. What it lacks is asked for, after 10 ms, 20 ms and so on up to every two seconds, and at once when the account's
+   level falls. Only when there is room for it twice, what is there of it included: with less, the caches that fill again would have
+   it used at once. That holds for one that a trim has filled again too.
+3. Until then histories and images do not grow: each takes the size it has as its bound, at least 64 KiB for a history, and its
    oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room. A
    program that sends an image hears `ENOMEM`, also in the middle of one. With a ballast the limit an image is held to leaves
    the account room for a ballast twice, and an image that is refused memory all the same is refused, and no more.
@@ -1602,11 +1606,20 @@ in view is let go when its height has been counted, and of a picture the rows in
 be refused; the place then stays empty for that frame. Normal mode keeps a count of rows for each block and the two ends of a selection, and
 no list of rows. What a frame holds is thus what the view holds, and some tens of bytes for each block.
 
+A row that does not wrap, a table's or a `pre` line's, may be much wider than the tile. It counts whole for widths and heights, and
+of what begins right of the tile nothing is kept.
+
 Nor may it be large because the view is full of colours, which any program can do: a run of one colour can be a single cell. A
 laid line is two blocks of exactly its size, its runs and their glyphs, and one that leaves the view gives both back at once. The
 rows of the open block that a frame will show are worked out from what lies below it, so it is laid for them and not for some views more.
+What a run wears, its ground or an object's frame, is worked out when it is painted.
 The list of what to paint goes onto the frame's pixels each time a thousand entries have come, for they are nobody's before the frame is
 presented. The live screen is read where the grid has it. Measured with a colour in each cell of a terminal of 240x70: up to 12.8 MiB for one frame before, 1.1 MiB for the first one now, 0.2 for one after it and 1.0 with the view at the top of the history.
+
+The pictures of the letters are kept in pages of 256 KiB, and a program that prints thousands of different ones fills many. The
+session keeps the first page always. Each further one, and more places in the table of glyphs, are asked for with `spare_vec`. When
+that is refused, the frame is painted as far as it has come and the pages are begun anew, as often as it takes: one page is
+enough for any frame, and what changes is only how often a letter is drawn.
 
 What the heap keeps free is committed too, up to 2 MiB before it gives some back by itself. After a terminal has closed or a history was
 forgotten the session has it give back all it can, as with the caches only while the account has room for more.
@@ -1618,7 +1631,7 @@ the clipboard are asked for with `spare_vec`, which is refused as if there were 
 
 Each terminal has a process between its program and the session (`kaua-term`), and it was the first to be refused at a
 limit: what it holds is bounded, but it was had when the program printed for the first time (S29-619). A
-ballast is not for it. Pages that a ballast gives back are anybody's, and there is nothing it could give up for them later. So
+ballast is not for it: there is nothing it could give up later to have another. So
 its memory is fixed, and it takes it before its program is started: the buffers that its size decides, each by a reservation that can be
 refused, 64 KiB of stack, its variables, its own program read once, and the stack of the thread that listens. What a program prints is
 encoded from the screen straight into the buffer that is written, so no output needs another page; a host test counts what the heap

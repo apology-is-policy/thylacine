@@ -47,8 +47,11 @@ and the fixed 16 to 192 MiB variants six programs declared (B-1c, 2026-09-24;
   freed.
 - What the heap hands out is committed, so no store to it is refused at a limit (2026-12-26,
   `dec-2026-12-26-heap-commit`; SHARED-MEMORY-ACCOUNTING 21).
-- `lay_ballast(bytes)` commits a block that nobody gets, and `ballast()` is its size, 0 when there is
-  none. The first time the kernel refuses memory the heap gives the ballast back and asks again.
+- `lay_ballast(bytes)` commits memory behind the end of the heap that nobody gets, enough for a block of that size, and
+  brings a ballast that is there to another size. What the kernel refuses the heap comes from it, without a call.
+  `ballast()` is what is there of it, `ballast_used()` whether some lacks.
+- A block that is refused a reservation of its own comes from dlmalloc, if that has the room, unless its
+  alignment is 256 KiB or more. Its free and its realloc find that out by its address (`Reservations::holds`).
 - `alloc_spare(layout)` is `alloc` for what the program can do without: a refusal is the answer, and the
   ballast stays.
 - A refusal returns null. There is no fixed size and no initialization: the heap
@@ -107,11 +110,16 @@ one moves no bump and is no carve. A direct block is committed whole, and a refu
 back. What a trim decommits is committed again by the carve that reuses it. So the footprint is what
 the heap costs, and what is committed and unused is what dlmalloc holds unused: at most the 2 MiB it keeps before a trim.
 
-The ballast is spent under the heap's lock (`spend_ballast`): detached, counted off and asked for no second time. A
-thread whose commit was refused while a peer spent the ballast asks again too, which the `spent` count tells
-it. When the kernel says no the second time too, the ballast could not help, and `lay_again` commits it anew in the same
-hold of the lock (a direct block's: in the hold that uncounts it), unless a peer has laid one. A program that wants to go on looks at `ballast()` where nothing is borrowed, gives up what it
-can and lays another; Halcyon's session is the one that does ([[sub-halcyond]]).
+The ballast is `ahead` bytes behind the latest reservation's bump, committed and in nobody's hands. A carve commits as
+much behind it as it takes in front, so the ballast moves on with the bump; when that is refused, the bump moves into it and
+no call is made. So no other program of the account can have the memory in between, which it could while a used
+ballast went back to the kernel (S29-636). A trim fills it up to `want` first and decommits the rest. A new reservation
+commits a ballast of its own before the old one's goes back, or has none if there is no room. It is laid `LAY_STEP` at a time, each in
+one hold of the lock; one that is refused half way is cut to what it was. Its size is the block it is for and 128 KiB: dlmalloc asks for up to 64 KiB more than a
+block, and keeps up to as much at its end after a trim. Its memory may have been a segment's before, so dlmalloc is told that nothing is
+zero (`allocates_zeros`), and a large block from there is cleared for who asks for zeros. A program that wants to go on
+asks `ballast_used()` where nothing is borrowed, gives up what it can and asks for what lacks; Halcyon's session is the
+one that does ([[sub-halcyond]]).
 
 ### Direct blocks
 
@@ -144,7 +152,7 @@ that much, and past it the counts could overflow.
 ## Data structures
 
 - `Reservation { base, len, bump }`: dlmalloc's segment in it is `[base, bump)`.
-- `Table { live: [Reservation; 64], n, carved, direct, peak, ballast, spent, spare }`, oldest first (`spare`: for the length of one hold of the lock), in
+- `Table { live: [Reservation; 64], n, carved, direct, peak, ahead, want, spare }`, oldest first (`spare`: for the length of one hold of the lock), in
   a `RefCell` inside `Reservations`, which dlmalloc owns inside the heap's lock.
 - `Heap { small: Spinlock<Dlmalloc<Reservations<B>>>, backend: B }`, built by a
   `const fn`, so a program's heap is a plain static.

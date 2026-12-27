@@ -793,7 +793,7 @@ impl Tile {
             // through a proportional cache.
             paint_grid(to, &self.grid, 0, top, gs, sheet, ground);
             if top > 0 {
-                paint_notice_strip(to.cart, w, top, sheet, gs);
+                paint_notice_strip(to, w, top, sheet, gs);
             }
             return grid_h + top;
         }
@@ -1115,11 +1115,11 @@ impl Tile {
         if let Some((code, lh)) = ended_line {
             let ly = y + live_lb.height;
             if ly + lh >= 0 && ly <= view_end {
-                paint_ended_line(to.cart, code, ly, sheet, gs);
+                paint_ended_line(to, code, ly, sheet, gs);
             }
         }
         if top > 0 {
-            paint_notice_strip(to.cart, w, top, sheet, gs);
+            paint_notice_strip(to, w, top, sheet, gs);
         }
         // 7.7: the position indicator, over everything, only while the
         // content overflows (the lane it sits in is already reserved).
@@ -1474,23 +1474,34 @@ pub fn ended_line_h(sheet: &Sheet, gs: &mut GlyphSource) -> i32 {
 }
 
 /// `Process ended \u{b7} exit n` at `y`, in `secondary`, at the text inset.
-fn paint_ended_line(cart: &mut Cartoon, code: i32, y: i32, sheet: &Sheet, gs: &mut GlyphSource) {
+fn paint_ended_line(to: &mut Canvas<'_>, code: i32, y: i32, sheet: &Sheet, gs: &mut GlyphSource) {
     let px = sheet.px(STATE_PX);
     let (asc, _) = state_line(gs, sheet);
     let mut text = String::from("Process ended \u{b7} exit ");
     let _ = core::fmt::write(&mut text, format_args!("{}", code));
-    let (refs, _) = gs.shape_run(FACE_BODY, px, text.chars());
-    if !refs.is_empty() {
-        cart.push_glyphs(gs.gen(), sheet.pad_x, y + sheet.block_gap + asc, sheet.inst.secondary, &refs);
+    paint_text(to, gs, px, &text, (sheet.pad_x, y + sheet.block_gap + asc), sheet.inst.secondary);
+}
+
+/// `text` in the body face; how wide it is. As `layout::paint_glyphs` when the glyph store is full.
+fn paint_text(to: &mut Canvas<'_>, gs: &mut GlyphSource, px: f32, text: &str, (x, baseline): (i32, i32), color: u32) -> i32 {
+    let (mut refs, mut w) = gs.shape_run(FACE_BODY, px, text.chars());
+    if gs.crowded() && to.paints() {
+        to.paint(&gs.packer.store);
+        gs.regen();
+        (refs, w) = gs.shape_run(FACE_BODY, px, text.chars());
     }
+    if !refs.is_empty() {
+        to.cart.push_glyphs(gs.gen(), x, baseline, color, &refs);
+    }
+    w
 }
 
 /// The disconnected tile's notice strip over the top `h` rows: `header`
 /// ground, a 1 px `separator` below, the `error` `!` then the text in
 /// `secondary`, at the strip's paddings, vertically centred.
-fn paint_notice_strip(cart: &mut Cartoon, w: usize, h: i32, sheet: &Sheet, gs: &mut GlyphSource) {
+fn paint_notice_strip(to: &mut Canvas<'_>, w: usize, h: i32, sheet: &Sheet, gs: &mut GlyphSource) {
     let i = &sheet.inst;
-    cart.ops.push(Op::Rect {
+    to.cart.ops.push(Op::Rect {
         x: 0,
         y: 0,
         w: w as u32,
@@ -1498,7 +1509,7 @@ fn paint_notice_strip(cart: &mut Cartoon, w: usize, h: i32, sheet: &Sheet, gs: &
         color: i.header,
     });
     let hair = sheet.hairline.max(1);
-    cart.ops.push(Op::Rect {
+    to.cart.ops.push(Op::Rect {
         x: 0,
         y: (h - hair).max(0),
         w: w as u32,
@@ -1509,15 +1520,8 @@ fn paint_notice_strip(cart: &mut Cartoon, w: usize, h: i32, sheet: &Sheet, gs: &
     let (asc, lh) = state_line(gs, sheet);
     let base = (h - lh) / 2 + asc;
     let x = sheet.ipx(NOTICE_PAD_X);
-    let (bang, bw) = gs.shape_run(FACE_BODY, px, "!".chars());
-    let gen = gs.gen();
-    if !bang.is_empty() {
-        cart.push_glyphs(gen, x, base, i.error, &bang);
-    }
-    let (refs, _) = gs.shape_run(FACE_BODY, px, NOTICE_TEXT.chars());
-    if !refs.is_empty() {
-        cart.push_glyphs(gen, x + bw + sheet.ipx(NOTICE_PAD_Y), base, i.secondary, &refs);
-    }
+    let bw = paint_text(to, gs, px, "!", (x, base), i.error);
+    paint_text(to, gs, px, NOTICE_TEXT, (x + bw + sheet.ipx(NOTICE_PAD_Y), base), i.secondary);
 }
 
 fn paint_grid(
@@ -1531,7 +1535,7 @@ fn paint_grid(
 ) {
     let (cw, ch, base) = gs.mono_cell();
     let (cols, rows) = grid.dims();
-    let gen = gs.gen(); // stable across this frame: glyph() inserts never regen
+    let mut refs = Vec::with_capacity(1);
     for r in 0..rows {
         let cy = y0 + r as i32 * ch;
         for c in 0..cols {
@@ -1571,9 +1575,8 @@ fn paint_grid(
                 } else {
                     FACE_MONO
                 };
-                if let Some(gref) = gs.glyph(face, sheet.mono_grid_px, cell.ch) {
-                    to.cart.push_glyphs(gen, cx, cy + base, fg, &[gref]);
-                }
+                let glyph = crate::layout::LaidGlyph { ch: cell.ch, advance: cw, phase: 0 };
+                crate::layout::paint_glyphs(to, gs, (face, sheet.mono_grid_px), &[glyph], (cx, cy + base), fg, &mut refs);
             }
             if cell.attrs & ATTR_UNDERLINE != 0 {
                 to.cart.ops.push(Op::Rect {
@@ -5696,6 +5699,95 @@ mod tests {
             cartoon::execute(&whole, &gs.packer.store, &whole.blobs, &mut again, w, None);
             assert!(again == px, "painted as it comes, it is the frame of its whole list");
         }
+    }
+
+    /// Rows that do not wrap go on past the tile, and objects have a frame: what is held is what shows.
+    #[test]
+    fn wide_rows_and_objects_in_colour_are_held_in_little() {
+        use beacon::wire::{self, Op as BOp};
+        use libhalcyon::instrument::{Bundle, Profile};
+        let inst = crate::layout::sheet_for(&Bundle::builtin(Profile::Instrument), 100, 1280);
+        let (w, h) = (1272usize, 701usize);
+        for sheet in [inst, crate::layout::daylight_sheet(100)] {
+            for table in [true, false] {
+                let mut t = Transcript::new(sheet.theme.terminal);
+                let mut b = Vec::new();
+                wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+                if table {
+                    wire::open(&mut b, BOp::Table, &[("cols", "l")]);
+                } else {
+                    wire::open(&mut b, BOp::Pre, &[]);
+                }
+                for _ in 0..12 {
+                    if table {
+                        wire::open(&mut b, BOp::Row, &[]);
+                        wire::open(&mut b, BOp::Cell, &[]);
+                    }
+                    wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", "/x")]);
+                    for c in 0..4000 {
+                        b.extend_from_slice(alloc::format!("\x1b[3{}mi", 1 + c % 2).as_bytes());
+                    }
+                    wire::close(&mut b, BOp::Obj);
+                    if table {
+                        wire::close(&mut b, BOp::Cell);
+                        wire::close(&mut b, BOp::Row);
+                    }
+                    b.extend_from_slice(b"\n");
+                }
+                wire::close(&mut b, if table { BOp::Table } else { BOp::Pre });
+                wire::close(&mut b, BOp::Zone);
+                t.feed(&b);
+                let mut gs = GlyphSource::new_vendored(512);
+                let (mut rows, mut most) = (0, 0);
+                for block in t.frozen_blocks().iter().chain([t.open_block()]) {
+                    let whole = layout_block(block, i32::MAX / 4, &sheet, &mut gs);
+                    let (laid, peak, _) = crate::short::peak(|| layout_block(block, w as i32, &sheet, &mut gs));
+                    if table || sheet.flow == crate::layout::Flow::PerLine {
+                        assert_eq!(laid.height, whole.height, "what is not kept counts");
+                    }
+                    rows += laid.lines.iter().filter(|l| l.segs.len() > 80).count();
+                    most = most.max(peak);
+                    let mut px = [vec![0u32; w * h], vec![0u32; w * h]];
+                    for (laid, px) in [&whole, &laid].into_iter().zip(&mut px) {
+                        let mut cart = Cartoon::new();
+                        let mut to = Canvas::onto(&mut cart, px, w);
+                        crate::layout::paint_block(&mut to, laid, 0, &mut gs);
+                        to.paint(&gs.packer.store);
+                    }
+                    let same = px[0].chunks(w).zip(px[1].chunks(w)).all(|(a, b)| a[..w - 60] == b[..w - 60]);
+                    assert!(same || !table, "the same shows (table {table})");
+                }
+                assert!(rows >= 8, "premise: {rows} rows (table {table}, {:?})", sheet.flow);
+                assert!(most <= 12 * 400 * 60 + (96 << 10), "table {table}: {most} bytes");
+            }
+        }
+    }
+
+    /// More glyphs in a frame than the store has room for: it is begun anew on the way, and nothing is blank.
+    #[test]
+    fn a_frame_with_one_page_of_glyphs_is_the_whole_frame() {
+        let sheet = crate::layout::daylight_sheet(200);
+        let (cols, rows) = (100usize, 40usize);
+        let mut t = daylight_tile(cols, rows);
+        let at = |r: usize, c: usize| cell(char::from_u32(0x4E00 + (r * cols + c) as u32).unwrap());
+        for r in 0..rows {
+            t.apply(Record::ScrollOff { rows: vec![(0..cols).map(|c| at(r, c)).collect()], wrapped: vec![false] });
+        }
+        let (w, h) = (1600usize, 1000usize);
+        let mut frames = Vec::new();
+        for spare in [true, false] {
+            let mut gs = GlyphSource::new_vendored(512);
+            gs.set_scale(200);
+            let (mut cart, mut px) = (Cartoon::new(), vec![0u32; w * h]);
+            let mut draw = || {
+                t.render_selected(&mut Canvas::onto(&mut cart, &mut px, w), w, h, &mut gs, &sheet, &mut 0, None, None);
+            };
+            if spare { draw() } else { crate::short::without_spare(draw) }
+            let pages = gs.packer.store.pages.len();
+            assert!(if spare { pages > 1 && gs.gen() == 1 } else { pages == 1 && gs.gen() > 2 }, "{pages} pages, store {}", gs.gen());
+            frames.push(px);
+        }
+        assert!(frames[0] == frames[1], "the frame lacks something");
     }
 
     #[test]

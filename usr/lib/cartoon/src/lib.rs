@@ -212,6 +212,11 @@ impl<'a> Canvas<'a> {
         Canvas { cart, onto: Some((px, w)) }
     }
 
+    /// Whether what is held can be painted before the frame is done.
+    pub fn paints(&self) -> bool {
+        self.onto.is_some()
+    }
+
     /// Between two ops, wherever many can follow one another.
     #[inline]
     pub fn flow(&mut self, atlas: &AtlasStore) {
@@ -264,6 +269,29 @@ pub struct AtlasStore {
     pub glyphs: Vec<GlyphEntry>,
 }
 
+/// How the packer comes by more room than it begins with: an empty list for so many, or None when
+/// there is no memory to spare. A glyph it then has no place for is refused.
+#[derive(Clone, Copy)]
+pub struct Room {
+    pub page: fn(usize) -> Option<Vec<u8>>,
+    pub glyphs: fn(usize) -> Option<Vec<GlyphEntry>>,
+}
+
+impl Default for Room {
+    fn default() -> Room {
+        fn list<T>(n: usize) -> Option<Vec<T>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).ok()?;
+            Some(v)
+        }
+        Room { page: list, glyphs: list }
+    }
+}
+
+/// The glyphs a store begins with places for, and the most it keeps places for over a `regen`.
+const FIRST_GLYPHS: usize = 256;
+const KEPT_GLYPHS: usize = 4096;
+
 /// Shelf packer state for one page under construction.
 struct Shelf {
     x: u32,
@@ -285,6 +313,8 @@ pub struct AtlasPacker {
     /// be, because the untrusted stream decides how many distinct glyphs
     /// one frame paints.
     max_pages: u32,
+    room: Room,
+    crowded: bool,
 }
 
 impl AtlasPacker {
@@ -296,7 +326,18 @@ impl AtlasPacker {
             page_h,
             shelf: Shelf { x: 0, y: 0, h: 0 },
             max_pages: 0,
+            room: Room::default(),
+            crowded: false,
         }
+    }
+
+    pub fn set_room(&mut self, room: Room) {
+        self.room = room;
+    }
+
+    /// Whether a glyph was refused, since the last `regen`, that fits a page.
+    pub fn crowded(&self) -> bool {
+        self.crowded
     }
 
     /// Bound the store at `n` pages (0 = unbounded): past it `insert`
@@ -316,7 +357,8 @@ impl AtlasPacker {
 
     /// Insert one alpha bitmap (`w x h`, rows tight) with its bearing;
     /// returns the glyph id, or None when the bitmap can never fit (larger
-    /// than a page) or the store is at its page cap. An insert that fills
+    /// than a page), or the store is at its page cap or gets no more memory
+    /// (`crowded`). The first page and the first glyphs are not refused. An insert that fills
     /// the current page opens a new one WITHOUT a gen bump (pages are
     /// append-only within a gen); `regen()` is the author's explicit reset
     /// for eviction, which is what bumps.
@@ -333,7 +375,8 @@ impl AtlasPacker {
             let ny = self.shelf.y + self.shelf.h;
             self.shelf = Shelf { x: 0, y: ny, h: 0 };
         }
-        if self.shelf.y + h > self.page_h && !self.open_page() {
+        if self.shelf.y + h > self.page_h && !self.open_page() || !self.has_place() {
+            self.crowded = true;
             return None;
         }
         let page_idx = (self.store.pages.len() - 1) as u32;
@@ -356,22 +399,52 @@ impl AtlasPacker {
         Some(id)
     }
 
-    /// Drop every page and glyph and bump the generation: the author's
+    /// Drop every glyph and every page but the first, which the next glyph
+    /// needs, and bump the generation: the author's
     /// eviction point (a stylesheet/size change). Ops authored against the
     /// old gen skip harmlessly at execute (the 13.2 stale rule).
     pub fn regen(&mut self) {
-        self.store.pages.clear();
+        self.store.pages.truncate(1);
         self.store.glyphs.clear();
+        if self.store.glyphs.capacity() > KEPT_GLYPHS {
+            self.store.glyphs = Vec::new();
+        }
         self.store.gen += 1;
         self.shelf = Shelf { x: 0, y: 0, h: 0 };
+        self.crowded = false;
     }
 
-    /// Open a page; false (and nothing opened) at the page cap.
+    /// A place for one more glyph in the table.
+    fn has_place(&mut self) -> bool {
+        let (n, places) = (self.store.glyphs.len(), self.store.glyphs.capacity());
+        if places == 0 {
+            self.store.glyphs = Vec::with_capacity(FIRST_GLYPHS);
+        } else if n == places {
+            let Some(mut more) = (self.room.glyphs)(2 * places) else {
+                return false;
+            };
+            more.extend_from_slice(&self.store.glyphs);
+            self.store.glyphs = more;
+        }
+        true
+    }
+
+    /// Open a page; false (and nothing opened) at the page cap, or when it is
+    /// not the first and there is no memory for it.
     fn open_page(&mut self) -> bool {
         if self.max_pages != 0 && self.store.pages.len() >= self.max_pages as usize {
             return false;
         }
-        let alpha = alloc::vec![0u8; (self.page_w * self.page_h) as usize];
+        let bytes = (self.page_w * self.page_h) as usize;
+        let alpha = if self.store.pages.is_empty() {
+            alloc::vec![0u8; bytes]
+        } else {
+            let Some(mut page) = (self.room.page)(bytes) else {
+                return false;
+            };
+            page.resize(bytes, 0);
+            page
+        };
         self.store.pages.push(AtlasPage { w: self.page_w, h: self.page_h, alpha });
         self.shelf = Shelf { x: 0, y: 0, h: 0 };
         true
@@ -1431,14 +1504,44 @@ mod tests {
         assert!(q.insert(2, 2, &[1u8; 4], 0, 0).is_some(), "shelf 1 on the same page");
         assert!(q.insert(2, 2, &[1u8; 4], 0, 0).is_some());
         assert!(q.insert(2, 2, &[1u8; 4], 0, 0).is_none(), "the page is full and a second is past the cap");
+        assert!(p.crowded() && !q.insert(5, 5, &[0; 25], 0, 0).is_some());
         p.regen();
-        assert_eq!(p.store.pages.len(), 0);
+        assert_eq!((p.store.pages.len(), p.crowded()), (1, false), "the next glyph needs a page at once");
         assert!(p.insert(4, 4, &[3u8; 16], 0, 0).is_some(), "the regen reopened the store");
+        assert_eq!(p.store.pages[0].alpha, [3u8; 16]);
         // Unbounded (the default) still grows.
         let mut u = AtlasPacker::new(4, 4);
         for _ in 0..5 {
             assert!(u.insert(4, 4, &[0u8; 16], 0, 0).is_some());
         }
         assert_eq!(u.store.pages.len(), 5);
+    }
+
+    #[test]
+    fn packer_refuses_what_there_is_no_memory_for_and_goes_on_with_one_page() {
+        fn none<T>(_: usize) -> Option<Vec<T>> {
+            None
+        }
+        let mut p = AtlasPacker::new(64, 64);
+        p.set_room(Room { page: none, glyphs: none });
+        assert!(p.insert(65, 1, &[0; 65], 0, 0).is_none() && !p.crowded(), "no store has room for that");
+        for round in 0..3 {
+            for _ in 0..4 {
+                assert!(p.insert(32, 32, &[7; 1024], 0, 0).is_some(), "round {round}: the first page is had");
+            }
+            assert!(!p.crowded() && p.insert(32, 32, &[7; 1024], 0, 0).is_none() && p.crowded());
+            assert_eq!((p.store.pages.len(), p.store.glyphs.len()), (1, 4));
+            p.regen();
+        }
+        // The table's places end before the page does.
+        for _ in 0..FIRST_GLYPHS {
+            assert!(p.insert(1, 1, &[7], 0, 0).is_some());
+        }
+        assert!(!p.crowded() && p.insert(1, 1, &[7], 0, 0).is_none() && p.crowded());
+        p.set_room(Room::default());
+        for k in 0..2 * FIRST_GLYPHS {
+            let id = p.insert(1, 1, &[7], k as i32, 0).unwrap() as usize;
+            assert_eq!((id, p.store.glyphs[id].left), (FIRST_GLYPHS + k, k as i32), "the table moved whole");
+        }
     }
 }

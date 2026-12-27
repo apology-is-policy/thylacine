@@ -47,7 +47,7 @@ capacities but drops the individual raster payloads. `Blob::resampled` performs 
 
 `Canvas` is where the author of a frame puts it: a list alone (`Canvas::list`), or a list and the pixels it is for (`Canvas::onto`). In the second case `flow`, called between two
 ops, executes and empties the list once it holds 1,024 ops or 4,096 glyphs, and `paint` does so at once; the author ends a frame with `paint`, and calls it after a block's images, whose
-raster rows then go. The order of the ops is the order of the paint either way, so the pixels are the same (`Blur`, which reads what is under it, included).
+raster rows then go. `paints` says which of the two it is. The order of the ops is the order of the paint either way, so the pixels are the same (`Blur`, which reads what is under it, included).
 
 ## Mechanism
 
@@ -192,7 +192,8 @@ form serializes. `AtlasPage` is a w-tight 8-bit alpha page; `GlyphEntry` is a
 glyph's blit rect on its page plus its FreeType-convention bearing
 (`left`/`top`, the blit origin being `(pen + left, baseline - top)`).
 `AtlasStore` bundles the pages + glyph table + the `gen`; `AtlasPacker`/`Shelf`
-is the shelf packer. `BlobStore` holds decoded images; `ClipRect` is a
+is the shelf packer. It keeps its first page over a `regen`, and asks `Room` (two functions its owner gives) for each further page and for more
+places in the table; refused, or at the page cap, an insert is None and the packer `crowded` until the next `regen`, unless the bitmap fits no page. `BlobStore` holds decoded images; `ClipRect` is a
 half-open pixel bound.
 
 ## Concurrency

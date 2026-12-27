@@ -1,14 +1,15 @@
-//! When the session's ballast has been used (SHARED-MEMORY-ACCOUNTING 21). The heap gives it up
-//! by itself, in the middle of whatever was refused; here, once in each turn of the loop, the
-//! session finds out, gives up what it can, and asks for another until there is one.
+//! When the session's ballast has been used (SHARED-MEMORY-ACCOUNTING 21). The heap lives on it
+//! by itself, from the middle of whatever was refused; here, once in each turn of the loop, the
+//! session finds out, gives up what it can, and asks for what it lacks until it is whole.
 
 /// The least it is.
 pub const LEAST: usize = 2 << 20;
 
-/// The ballast for a display: what a frame of all its tiles takes when each cell has a colour of its
-/// own for the first time, and more. That is some 60 bytes a cell, and a cell is 210 pixels or more.
+/// The ballast for a display: what a frame of all its tiles takes when each letter has a colour of its
+/// own. That is some 60 bytes a letter, and one takes more pixels than that. Beside it a frame needs
+/// one page of glyphs, which the session keeps.
 pub fn bytes_for(w: u32, h: u32) -> usize {
-    (w as usize * h as usize / 8 * 3).max(LEAST)
+    (w as usize * h as usize).max(LEAST)
 }
 /// The pause between the first two looks; each after it is twice as long as the last, up to
 /// `SLOW_PAUSE_NS`.
@@ -43,15 +44,15 @@ impl Ballast {
         Ballast { bytes, look: None, since: laid.then_some(now) }
     }
 
-    /// It is asked for again when the account has room for it twice. With less, the caches that fill
-    /// again would have it used at once.
+    /// It is whole again when the account has room for it twice, what is there of it included. With
+    /// less, the caches that fill again would have it used at once.
     pub fn room(&self) -> u64 {
         2 * self.bytes as u64
     }
 
-    /// `there`: whether the heap has one, which can be again by itself: an allocation that one did not
-    /// help leaves it, and another thread may have looked in between. `room` is what the account has
-    /// left, and `lay` asks for a new one of so many bytes.
+    /// `there`: whether it is whole, which it can be again by itself, from what the heap gives up; the
+    /// shortage is over only with `room`, the bytes the account has left and what is there of it.
+    /// `lay` asks for what it lacks of so many bytes.
     pub fn turn(&mut self, there: bool, now: u64, room: impl FnOnce() -> u64, lay: impl FnOnce(usize) -> bool) -> Turn {
         let Some((at, pause)) = self.look else {
             if there {
@@ -62,10 +63,10 @@ impl Ballast {
             let tell = self.since.is_none_or(|t| now.saturating_sub(t) >= AGAIN_NS);
             return Turn::Used { tell };
         };
-        if !there && now < at {
+        if now < at {
             return Turn::Same;
         }
-        if there || (room() >= self.room() && lay(self.bytes)) {
+        if room() >= self.room() && lay(self.bytes) {
             self.look = None;
             self.since = Some(now);
             return Turn::Back;
@@ -82,12 +83,11 @@ impl Ballast {
     }
 
     /// When the next turn is due, for the caller's wait: at once when the heap has used the ballast
-    /// since the last one, or has it again; `there` as for `turn`.
+    /// since the last one; `there` as for `turn`.
     pub fn deadline(&self, there: bool, now: u64) -> Option<u64> {
         match self.look {
-            Some((at, _)) if !there => Some(at),
-            None if there => None,
-            _ => Some(now),
+            Some((at, _)) => Some(at),
+            None => (!there).then_some(now),
         }
     }
 
@@ -161,24 +161,25 @@ mod tests {
     }
 
     #[test]
-    fn one_that_is_there_again_by_itself_is_back() {
+    fn one_that_is_whole_again_by_itself_is_back_only_with_room() {
         let mut b = Ballast::new(LEAST, true, 0);
         assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
-        assert_eq!(b.turn(false, 60 * S, || 0, |_| panic!("laid")), Turn::Same);
-        assert_eq!(b.deadline(true, 60 * S + 1), Some(60 * S + 1), "nobody sleeps over that either");
-        assert_eq!(b.turn(true, 60 * S + 1, never, |_| panic!("a second one laid")), Turn::Back);
-        assert!(!b.used() && b.deadline(true, 60 * S + 1).is_none());
+        assert_eq!(b.turn(true, 60 * S, || ROOM - 1, |_| panic!("laid")), Turn::Same, "the histories stand still");
+        assert_eq!(b.deadline(true, 60 * S), Some(60 * S + FIRST_PAUSE_NS), "and the loop does not spin over it");
+        let next = b.deadline(true, 60 * S).unwrap();
+        assert_eq!(b.turn(true, next, || ROOM, |_| true), Turn::Back);
+        assert!(!b.used() && b.deadline(true, next).is_none());
     }
 
     #[test]
     fn a_large_display_has_a_larger_one() {
-        assert_eq!([bytes_for(1280, 800), bytes_for(2560, 1440)], [LEAST; 2]);
-        assert_eq!(bytes_for(3840, 2160), 3_110_400);
+        assert_eq!([bytes_for(1280, 800), bytes_for(1920, 1080)], [LEAST; 2]);
+        assert_eq!(bytes_for(3840, 2160), 8_294_400);
         let mut b = Ballast::new(bytes_for(3840, 2160), true, 0);
         assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
-        assert_eq!(b.turn(false, 60 * S, || 6_220_799, |_| panic!("laid without room")), Turn::Same);
+        assert_eq!(b.turn(false, 60 * S, || 16_588_799, |_| panic!("laid without room")), Turn::Same);
         let next = b.deadline(false, 60 * S).unwrap();
-        assert_eq!(b.turn(false, next, || 6_220_800, |n| n == 3_110_400), Turn::Back);
+        assert_eq!(b.turn(false, next, || 16_588_800, |n| n == 8_294_400), Turn::Back);
     }
 
     #[test]

@@ -303,7 +303,7 @@ probes, one of which gives michael the level imperium.
 ## A refusal the session lives through (2026-12-26, S29-518)
 
 What the session leaves itself keeps its own heap going against its own pixels, and not against what others in the account
-take. So it lays a ballast at the start (`ballast::bytes_for` the display: 3/8 byte a pixel, at least 2 MiB, S29-635; [[sub-thyla-heap]] spends it when the kernel refuses the heap)
+take. So it lays a ballast at the start (`ballast::bytes_for` the display: a byte a pixel, at least 2 MiB, S29-635; [[sub-thyla-heap]] lives on it when the kernel refuses the heap, and no surface or program of the account can have it first, S29-636; a display of another size has it laid to that)
 and looks at it once a pass, behind `evict_if_full`, where nothing is borrowed. `halcyond::ballast::Ballast` is the
 state, without a clock or a system call of its own:
 
@@ -313,9 +313,9 @@ state, without a clock or a system call of its own:
   service answers `ENOMEM`, in the middle of one too. It is said again in
   every pass while there is no ballast, for the tiles that came meanwhile.
 - *Asked for again* in the next pass and after 10, 20, 40 ms and so on up to two seconds, or at once when the account's level
-  falls. Only with room for it twice.
-- *Back*: the tiles have their share of the budget again. Also when the heap has one again by itself: it lays the
-  ballast again after an allocation that it did not help, and the session may have looked in between.
+  falls. Only with room for it twice, what is there of it included. The heap's own trims fill it too, and a whole one without
+  that room is not *back*: the histories would grow at once by what the caches gave up.
+- *Back*: the tiles have their share of the budget again.
 - The user is told once of a shortage that comes and goes: not of a ballast that had been back for under ten seconds.
 
 The wait ends at once when the heap has used the ballast in the pass before it, so the session does not sleep
@@ -1203,10 +1203,14 @@ are aligned. The heights of frozen blocks are a layout that keeps nothing.
 
 **A frame full of colours is held in little (S29-629).** With a colour in each cell one frame took up to 4.1 MiB above what the session held for a terminal of 80x24, 9.0 for 160x50 and 12.8 for 240x70, and up to 6.1 MiB of it stayed. A `LaidLine` has one list of runs and
 one of glyphs, both copied out of the builder at their exact size when the line stays, so a line that does not stay costs no block; a `Seg` is 40 bytes and names its glyphs by
-place (`glyphs_of`, `x_of`, `cols`), and the ground of a run is its own to say (`LaidBlock::under`), not a rect beside it. `paint_block` and `paint_grid` paint onto a
+place (`glyphs_of`, `x_of`, `cols`), and what a run wears, its SGR ground, the ground of inline code and an object's frame, is worked out from it (`Chrome`, `LaidBlock::under`) and no rect beside it; `LaidLine.before` keeps the order among the block's own rects. A line that does not wrap, a table's or a legacy `pre`'s, is laid as far as `edge` and `reach`, and of what begins right of that nothing is kept (S29-638); heights and column widths count it. `paint_block` and `paint_grid` paint onto a
 `cartoon::Canvas`, which puts a session's frame onto its pixels as it comes; `Canvas::list` keeps the whole list, for the console's renderer and the tests. `live_block` borrows
 the grid's cells and shares the text of each object (`Obj` is two `Rc<str>`, S29-631). The last frame's live tail goes before the next is laid.
 The same frames take 0.4, 0.7 and 1.1 MiB the first time, a page of the glyph atlas among it, 0.2 MiB at most from then on, and up to 1.0 MiB with the view at the top of the history (host test `a_frame_in_colour_is_held_in_little`, dlmalloc's block sizes).
+
+**One page of glyphs is enough for a frame (S29-637).** The pages were had by allocations that cannot fail, 24 of 256 KiB at 1280x800. Now the first is kept for good, and further ones and places in the
+glyph table come from `spare::vec`. A glyph that is refused for want of either makes the store `crowded`: `paint_glyphs` and `paint_text` then paint the frame as far as it has come, begin the store anew and go on, and `GlyphSource::whole` makes
+the list of a small surface (header, bar, rail, menu) a second time. The console's renderer has no pixels to go on with; it shows a blank for that frame, and `evict_if_full` begins the store anew before the next.
 
 **What can be done without spends no ballast (S29-630).** `spare::vec` is asked for the rows of a picture in a frame, for both blocks of a picture on its way to a tile and for a text on its
 way to the clipboard; in the guest it is `libthyla_rs::alloc::spare_vec`.

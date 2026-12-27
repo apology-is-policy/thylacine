@@ -127,11 +127,13 @@ pub fn trim() -> bool {
     HEAP.trim()
 }
 
-/// Hold `bytes` back for the first time the system refuses this program memory.
-/// The allocation that is refused gets them, and [`ballast`] then answers 0: the
-/// program gives up what it can, at a place where nothing is borrowed, and lays
-/// another. An allocation too large for them too is refused, and they are held back
-/// still. False when there is no room for one.
+/// Hold memory back for when the system refuses this program any: enough for a block
+/// of `bytes`. The heap has it already, so no other program can take it, and
+/// lives on it from the first refusal on. [`ballast_used`] is then true: the
+/// program gives up what it can, at a place where nothing is borrowed, and asks
+/// for it again. An allocation too large for it is refused, and takes nothing of
+/// it. Called again, it brings the ballast to that size; false when there is no
+/// room for that, and it is as it was.
 pub fn lay_ballast(bytes: usize) -> bool {
     HEAP.lay_ballast(bytes)
 }
@@ -151,9 +153,15 @@ pub unsafe fn spare_vec<T>(n: usize) -> Option<Vec<T>> {
     (!p.is_null()).then(|| unsafe { Vec::from_raw_parts(p.cast(), 0, n) })
 }
 
-/// The bytes of the ballast, 0 when there is none.
+/// The bytes of the ballast that are there.
 pub fn ballast() -> usize {
     HEAP.ballast()
+}
+
+/// Whether the ballast is not whole: the heap was refused memory, or there was no
+/// room to lay it.
+pub fn ballast_used() -> bool {
+    HEAP.ballast_used()
 }
 
 /// How many reservations dlmalloc's segments occupy.

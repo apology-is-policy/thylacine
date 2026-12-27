@@ -659,9 +659,10 @@ fn refused() -> bool {
     }
 
     // With a ballast the first refusal is the program's to hear of, not the allocation's.
-    if !heap::lay_ballast(BALLAST) || heap::ballast() != BALLAST {
+    if !heap::lay_ballast(BALLAST) || heap::ballast() < BALLAST || heap::ballast_used() {
         return fail("ballast-laid");
     }
+    let whole = heap::ballast();
     // What can be done without has all the room but the ballast.
     let left = room().unwrap_or(0) as usize;
     let mut spares = Vec::with_capacity(left / DIRECT + 2);
@@ -670,21 +671,32 @@ fn refused() -> bool {
         spares.push(b);
     }
     good &= at_least("spare-fill", (spares.len() * DIRECT) as u64, left as u64 / 10 * 8);
-    good &= fail_unless("spare-leaves-the-ballast", heap::ballast() as u64, BALLAST as u64);
+    good &= fail_unless("spare-leaves-the-ballast", heap::ballast() as u64, whole as u64);
     drop(spares);
-    let n = fill(&mut v, || heap::ballast() == 0);
+    let n = fill(&mut v, heap::ballast_used);
     good &= fail_unless("ballast-spares-the-allocation", n, 0);
-    good &= at_most("ballast-used", heap::ballast() as u64, 0);
-    if heap::lay_ballast(BALLAST) || heap::ballast() != 0 {
+    let left = heap::ballast();
+    good &= at_most("ballast-used", left as u64, whole as u64 - 1);
+    // Whoever else in the account takes all that it has left has none of the ballast.
+    let mut taken = [0i64; 128];
+    for t in taken.iter_mut() {
+        *t = unsafe { t_burrow_attach(PAGE as u64) };
+    }
+    good &= fail_unless("ballast-last-page", room().unwrap_or(u64::MAX), 0);
+    if heap::lay_ballast(BALLAST) || heap::ballast() != left {
         good = fail("ballast-refused-without-room");
     }
-    let more = v.len();
+    let more: usize = v.iter().map(|b| b.1).sum();
     good &= fail_unless("ballast-only-once", fill(&mut v, || false), 3);
-    good &= at_least("ballast-is-the-heaps", (v.len() - more) as u64, 1);
+    let had = v.iter().map(|b| b.1).sum::<usize>() - more;
+    good &= at_least("ballast-is-the-heaps", had as u64, left as u64 / 10 * 8);
+    for t in taken.into_iter().filter(|&t| t > 0) {
+        good &= unsafe { t_burrow_detach(t as u64, PAGE as u64) } == 0 || fail("ballast-last-page-detach");
+    }
     if !give_back(&mut v) {
         good = fail("ballast-intact");
     }
-    if !heap::lay_ballast(BALLAST) || heap::ballast() != BALLAST {
+    if !heap::lay_ballast(BALLAST) || heap::ballast() != whole {
         good = fail("ballast-laid-again");
     }
     if good {

@@ -52,6 +52,7 @@ proc heard {where line} {
             }
             lc_step "$where: $line"
         }
+        "halcyond: session tile leaf=* crashed*" { lc_fail "$where: a terminal is lost, $line" }
         "halcyond: session logout*" - "capacity-probe: under ended*" { lc_fail "$where: the session is gone, $line" }
         "capacity-probe: FAIL*" { lc_fail "$where: $line" }
     }

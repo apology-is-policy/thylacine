@@ -546,7 +546,8 @@ fn a_direct_block_is_counted_for_as_long_as_it_is_held() {
     assert_eq!(WATCHED.footprint(), 0);
 
     // Refused: counted while it was asked for, and not after.
-    let huge = Layout::from_size_align(2 * ARENA, 8).unwrap();
+    // An alignment that is never dlmalloc's, which would be asked next.
+    let huge = Layout::from_size_align(2 * ARENA, DIRECT_MIN).unwrap();
     assert!(unsafe { WATCHED.alloc(huge) }.is_null());
     assert_eq!(AT_RESERVE.load(Ordering::SeqCst), 2 * ARENA);
     assert_eq!(WATCHED.footprint(), 0, "a refused block stayed counted");
@@ -725,7 +726,7 @@ fn a_refused_direct_block_gives_its_reservation_back() {
     unsafe { fill(p, l.size(), 1) };
     let commits = m.commits.load(Ordering::SeqCst);
     assert!(unsafe { h.alloc(l) }.is_null(), "a page short of two");
-    assert_eq!(m.commits.load(Ordering::SeqCst), commits + 1, "asked again with nothing given back");
+    assert_eq!(m.commits.load(Ordering::SeqCst), commits + 2, "for itself, and for dlmalloc");
     assert!(unsafe { h.realloc(p, l, 2 * MIB) }.is_null());
     assert_eq!((m.live_maps(), h.footprint(), m.cost()), (1, MIB, MIB));
     unsafe { check(p, l.size(), 1) };
@@ -738,55 +739,130 @@ fn a_refused_direct_block_gives_its_reservation_back() {
 }
 
 #[test]
-fn the_ballast_is_spent_once_on_the_allocation_that_was_refused() {
-    const BALLAST: usize = 2 * MIB;
+fn a_refused_large_block_comes_from_what_the_heap_holds() {
+    let (m, h) = heap(RESERVATION_LEN);
+    let small = Layout::from_size_align(60 * KIB, 8).unwrap();
+    let held: Vec<*mut u8> = (0..30).map(|_| unsafe { h.alloc(small) }).collect();
+    for &p in &held {
+        unsafe {
+            fill(p, small.size(), 1);
+            h.dealloc(p, small);
+        }
+    }
+    m.leave(0);
+    let (cost, maps) = (m.cost(), m.live_maps());
+    assert!(cost > MIB, "fixture: what is free at the end stays with the heap");
+    let l = Layout::from_size_align(DIRECT_MIN, 8).unwrap();
+    let p = unsafe { h.alloc_zeroed(l) };
+    assert!(!p.is_null(), "refused with {cost} bytes free");
+    assert!((0..l.size()).all(|i| unsafe { *p.add(i) } == 0), "not zero");
+    unsafe { fill(p, l.size(), 2) };
+    // It grows, stays when it shrinks, and goes back to dlmalloc.
+    let q = unsafe { h.realloc(p, l, 3 * DIRECT_MIN) };
+    assert!(!q.is_null());
+    unsafe { check(q, l.size(), 2) };
+    let grown = Layout::from_size_align(3 * DIRECT_MIN, 8).unwrap();
+    assert_eq!(unsafe { h.realloc(q, grown, 2 * DIRECT_MIN) }, q);
+    let less = Layout::from_size_align(2 * DIRECT_MIN, 8).unwrap();
+    assert_eq!(unsafe { h.realloc(q, less, KIB) }, q, "a shrink cannot be refused");
+    unsafe { check_upto(q, l.size(), KIB, 2) };
+    assert_eq!((m.cost(), h.footprint(), m.live_maps()), (cost, cost, maps));
+    unsafe { h.dealloc(q, Layout::from_size_align(KIB, 8).unwrap()) };
+    // With room again it is one of its own.
+    m.leave(MIB);
+    let p = unsafe { h.alloc(l) };
+    assert_eq!((m.cost(), m.live_maps()), (cost + l.size(), maps + 1));
+    unsafe { h.dealloc(p, l) };
+    h.trim();
+    assert!(h.footprint() <= TRIMMED && h.footprint() == m.cost());
+    m.assert_dead_untouched();
+    m.assert_uncommitted_untouched();
+}
+
+const BALLAST: usize = 2 * MIB;
+/// What a ballast for a block of that size takes.
+const WHOLE: usize = BALLAST + BESIDE;
+
+#[test]
+fn the_heap_lives_on_the_ballast_and_nobody_else_gets_it() {
     for l in [Layout::from_size_align(10 * KIB, 8).unwrap(), Layout::from_size_align(300 * KIB, 8).unwrap()] {
         let (m, h) = heap(RESERVATION_LEN);
-        assert_eq!(h.ballast(), 0);
+        assert!(h.ballast() == 0 && !h.ballast_used(), "one that nobody asked for does not lack");
         m.limit.store((MIB) / PAGE, Ordering::SeqCst);
         assert!(!h.lay_ballast(BALLAST), "there is no room for one");
-        assert_eq!((h.ballast(), h.footprint(), m.live_maps()), (0, 0, 0));
-        m.limit.store((BALLAST + MIB) / PAGE, Ordering::SeqCst);
+        assert_eq!((h.ballast(), h.ballast_used(), h.footprint(), m.cost()), (0, true, 0, 0), "nothing of it stays");
+        m.limit.store((WHOLE + MIB) / PAGE, Ordering::SeqCst);
         assert!(h.lay_ballast(BALLAST));
         let commits = m.commits.load(Ordering::SeqCst);
         assert!(h.lay_ballast(BALLAST) && m.commits.load(Ordering::SeqCst) == commits, "a second is the first");
-        assert_eq!((h.ballast(), h.footprint(), m.cost()), (BALLAST, BALLAST, BALLAST));
+        assert_eq!((h.ballast(), h.ballast_used(), h.footprint(), m.cost()), (WHOLE, false, WHOLE, WHOLE));
 
+        let gone = m.decommitted.load(Ordering::SeqCst);
         let mut held = Vec::new();
-        while h.ballast() != 0 {
+        while !h.ballast_used() {
             let p = unsafe { h.alloc(l) };
             assert!(!p.is_null(), "refused with a ballast at hand");
             unsafe { fill(p, l.size(), held.len()) };
             held.push(p);
         }
         let used = held.len() * l.size();
-        assert!(used > MIB * 7 / 10 && used < MIB + l.size() + 64 * KIB, "spent after {} bytes", used);
-        assert_eq!(h.footprint(), m.cost(), "the ballast went back to the system");
-        assert!(!h.lay_ballast(BALLAST), "no room for another");
+        assert!(used > MIB * 7 / 10 && used < MIB + l.size() + GRANULE, "used after {} bytes", used);
+        let left = h.ballast();
+        assert!(left > 0 && left < WHOLE);
+        assert_eq!((m.decommitted.load(Ordering::SeqCst), m.live_maps() - held.len() * usize::from(l.size() >= DIRECT_MIN)),
+            (gone, usize::from(l.size() < DIRECT_MIN)), "a page went back to the system");
 
-        // The ballast's room, and then a refusal is one.
-        held.extend(unsafe { until_refused(&h, l) });
-        assert!(held.len() * l.size() > (BALLAST + MIB) * 7 / 10);
+        // Somebody else takes all there is; the rest of it is the heap's all the same.
+        m.limit.store(m.cost() / PAGE, Ordering::SeqCst);
+        assert!(!h.lay_ballast(BALLAST) && h.ballast() == left, "no room for the rest");
+        let more = unsafe { until_refused(&h, l) };
+        assert!(more.len() * l.size() > left * 7 / 10, "{} bytes of {left}", more.len() * l.size());
+        assert_eq!(h.footprint(), m.cost());
         for (k, &p) in held.iter().enumerate() {
-            if k < used / l.size() {
-                unsafe { check(p, l.size(), k) };
+            unsafe { check(p, l.size(), k) };
+        }
+
+        // What is freed fills it before the system gets any.
+        for (k, &p) in more.iter().enumerate() {
+            unsafe {
+                check(p, l.size(), k);
+                h.dealloc(p, l);
             }
+        }
+        for &p in &held {
             unsafe { h.dealloc(p, l) };
         }
         h.trim();
-        assert!(h.lay_ballast(BALLAST), "with room again there is another");
-        assert_eq!(h.ballast(), BALLAST);
+        assert!(h.ballast() >= WHOLE - GRANULE, "{} bytes of it are there", h.ballast());
+        m.leave(GRANULE);
+        assert!(h.lay_ballast(BALLAST) && !h.ballast_used(), "a step was all it lacked");
+        assert_eq!(h.footprint(), m.cost());
+        assert!(h.footprint() <= WHOLE + TRIMMED);
         m.assert_dead_untouched();
         m.assert_uncommitted_untouched();
     }
 }
 
 #[test]
-fn what_can_be_done_without_spends_no_ballast() {
-    const BALLAST: usize = 2 * MIB;
+fn a_block_as_large_as_the_ballast_was_asked_for_fits() {
+    let (m, h) = heap(RESERVATION_LEN);
+    m.limit.store(WHOLE / PAGE, Ordering::SeqCst);
+    assert!(h.lay_ballast(BALLAST));
+    let l = Layout::from_size_align(BALLAST, 8).unwrap();
+    let p = unsafe { h.alloc_zeroed(l) };
+    assert!(!p.is_null() && h.ballast() <= GRANULE);
+    unsafe { fill(p, l.size(), 5) };
+    unsafe { h.dealloc(p, l) };
+    // Its memory is not zero any more, and who asks for zeros gets them.
+    let p = unsafe { h.alloc_zeroed(l) };
+    assert!(!p.is_null() && (0..l.size()).all(|i| unsafe { *p.add(i) } == 0));
+}
+
+#[test]
+fn what_can_be_done_without_takes_none_of_the_ballast() {
     for l in [Layout::from_size_align(10 * KIB, 8).unwrap(), Layout::from_size_align(300 * KIB, 8).unwrap()] {
         let (m, h) = heap(RESERVATION_LEN);
-        m.limit.store((BALLAST + MIB) / PAGE, Ordering::SeqCst);
+        m.limit.store((WHOLE + MIB) / PAGE, Ordering::SeqCst);
         assert!(h.lay_ballast(BALLAST));
         let mut held = Vec::new();
         loop {
@@ -798,10 +874,10 @@ fn what_can_be_done_without_spends_no_ballast() {
             held.push(p);
         }
         assert!(held.len() * l.size() > MIB * 7 / 10, "all but the ballast is there for it");
-        assert_eq!((h.ballast(), h.footprint()), (BALLAST, m.cost()), "{} bytes each", l.size());
+        assert_eq!((h.ballast(), h.footprint()), (WHOLE, m.cost()), "{} bytes each", l.size());
         // The same, for what the program cannot do without.
         let p = unsafe { h.alloc(l) };
-        assert!(!p.is_null() && h.ballast() == 0, "the ballast is for this one");
+        assert!(!p.is_null() && h.ballast_used(), "the ballast is for this one");
         unsafe { h.dealloc(p, l) };
         for (k, &p) in held.iter().enumerate() {
             unsafe {
@@ -815,25 +891,137 @@ fn what_can_be_done_without_spends_no_ballast() {
 }
 
 #[test]
-fn a_ballast_that_does_not_help_is_kept() {
-    // A block from a carve of 64 KiB, and one of its own.
-    for (ballast, size) in [(16 * KIB, 10 * KIB), (2 * MIB, 3 * MIB)] {
+fn a_block_too_large_for_the_ballast_takes_none_of_it() {
+    // A block from a carve, and one of its own.
+    for (ballast, size) in [(16 * KIB, 200 * KIB), (2 * MIB, 3 * MIB)] {
         let (m, h) = heap(RESERVATION_LEN);
-        let l = Layout::from_size_align(size, 8).unwrap();
-        m.limit.store(ballast / PAGE, Ordering::SeqCst);
+        let (l, whole) = (Layout::from_size_align(size, 8).unwrap(), ballast + BESIDE);
+        m.limit.store(whole / PAGE, Ordering::SeqCst);
         assert!(h.lay_ballast(ballast));
         assert!(unsafe { h.alloc(l) }.is_null(), "{size} bytes in {ballast}");
-        assert_eq!((h.ballast(), h.footprint(), m.cost(), m.live_maps()), (ballast, ballast, ballast, 1));
-        m.leave(64 * KIB);
+        assert_eq!((h.ballast(), h.footprint(), m.cost(), m.live_maps()), (whole, whole, whole, 1));
+        m.leave(GRANULE);
         let p = unsafe { h.alloc(Layout::from_size_align(KIB, 8).unwrap()) };
-        assert!(!p.is_null() && h.ballast() == ballast, "control: what there is room for leaves it alone");
+        assert!(!p.is_null() && h.ballast() == whole, "control: what there is room for leaves it alone");
         m.assert_dead_untouched();
         m.assert_uncommitted_untouched();
     }
 }
 
-// A backend with a peer thread that comes in at a commit: it is refused beside the one that
-// is, and spends the ballast first; or it lays a ballast while one is being laid.
+#[test]
+fn a_ballast_takes_another_size_and_moves_with_the_heap() {
+    let (m, h) = heap(4 * MIB);
+    let l = Layout::from_size_align(60 * KIB, 8).unwrap();
+    for size in [MIB, 2 * MIB, MIB / 2, MIB] {
+        assert!(h.lay_ballast(size));
+        assert_eq!((h.ballast(), h.footprint(), m.cost()), (size + BESIDE, size + BESIDE, size + BESIDE));
+    }
+    // Past the end of the reservation, and at that moment there is room for the block alone.
+    let mut held = Vec::new();
+    for reservations in [2, 3] {
+        while h.reservations() < reservations {
+            held.push(unsafe { h.alloc(l) });
+            assert!(!h.ballast_used() && h.footprint() == m.cost(), "after {} blocks", held.len());
+        }
+    }
+    while m.reserves.load(Ordering::SeqCst) == 3 {
+        m.leave(GRANULE);
+        held.push(unsafe { h.alloc(l) });
+        assert!(!held.last().unwrap().is_null() && h.footprint() == m.cost());
+    }
+    assert_eq!((h.reservations(), h.ballast(), h.ballast_used()), (4, 0, true), "the old one's went back");
+    m.limit.store(usize::MAX, Ordering::SeqCst);
+    assert!(h.lay_ballast(MIB) && !h.ballast_used());
+    // Without room for the block there is no new reservation, and the old one's ballast has it.
+    while m.reserves.load(Ordering::SeqCst) == 4 {
+        m.leave(GRANULE);
+        if h.ballast_used() {
+            m.limit.store(usize::MAX, Ordering::SeqCst);
+            assert!(h.lay_ballast(MIB));
+            m.leave(0);
+        }
+        held.push(unsafe { h.alloc(l) });
+        assert!(!held.last().unwrap().is_null() && h.footprint() == m.cost());
+    }
+    for p in held {
+        unsafe { h.dealloc(p, l) };
+    }
+    h.trim();
+    assert_eq!(h.footprint(), m.cost());
+    m.assert_dead_untouched();
+    m.assert_uncommitted_untouched();
+}
+
+#[test]
+fn churn_at_a_limit_that_moves_keeps_the_count_and_every_block() {
+    let (m, h) = heap(4 * MIB);
+    let mut rng = Rng(0x5eed);
+    let mut live: Vec<(*mut u8, Layout, usize)> = Vec::new();
+    let (mut refused, mut used, mut whole) = (0, 0, 0);
+    for k in 0..15_000 {
+        if rng.next().is_multiple_of(64) {
+            m.leave(rng.next() % (4 * MIB));
+        }
+        let op = if live.len() >= 1000 { 6 + rng.next() % 4 } else { rng.next() % 11 };
+        if op < 6 || live.is_empty() {
+            let size = match rng.next() % 20 {
+                0 => DIRECT_MIN + rng.next() % MIB,
+                1..=4 => 2 * KIB + rng.next() % (120 * KIB),
+                _ => 1 + rng.next() % 512,
+            };
+            let l = Layout::from_size_align(size, 8).unwrap();
+            let had = h.ballast();
+            let spare = rng.next().is_multiple_of(4);
+            let p = if spare { h.alloc_spare(l) } else { unsafe { h.alloc(l) } };
+            assert!(!spare || h.ballast() == had, "the ballast went for what can be done without");
+            if p.is_null() {
+                refused += 1;
+            } else {
+                unsafe { fill(p, size, k) };
+                live.push((p, l, k));
+            }
+        } else if op < 9 {
+            let (p, l, key) = live.swap_remove(rng.next() % live.len());
+            unsafe {
+                check(p, l.size(), key);
+                h.dealloc(p, l);
+            }
+        } else if op == 9 {
+            let i = rng.next() % live.len();
+            let (p, l, key) = live[i];
+            let new = 1 + rng.next() % (DIRECT_MIN * 3);
+            let q = unsafe { h.realloc(p, l, new) };
+            if q.is_null() {
+                unsafe { check(p, l.size(), key) };
+                refused += 1;
+            } else {
+                unsafe { check_upto(q, l.size(), new, key) };
+                unsafe { fill(q, new, k) };
+                live[i] = (q, Layout::from_size_align(new, 8).unwrap(), k);
+            }
+        } else if rng.next().is_multiple_of(8) {
+            h.trim();
+        } else {
+            h.lay_ballast([MIB, 2 * MIB][rng.next() % 2]);
+        }
+        assert_eq!(h.footprint(), m.cost(), "after step {k}");
+        used += usize::from(h.ballast_used());
+        whole += usize::from(!h.ballast_used());
+    }
+    assert!(refused > 100 && used > 500 && whole > 500, "premise: {refused} refusals, {used} steps on the ballast, {whole} with a whole one");
+    m.assert_uncommitted_untouched();
+    m.assert_dead_untouched();
+    for (p, l, key) in live.drain(..) {
+        unsafe {
+            check(p, l.size(), key);
+            h.dealloc(p, l);
+        }
+    }
+    h.trim();
+    assert!(h.footprint() <= WHOLE + TRIMMED && h.footprint() == m.cost());
+}
+
+// A backend with a peer thread that allocates while a direct block of ours is refused.
 #[derive(Clone, Copy)]
 struct Pair;
 
@@ -841,21 +1029,14 @@ static PAIRED: Heap<Pair> = Heap::new(Pair);
 static PAIRED_MOCK: std::sync::OnceLock<&'static Mock> = std::sync::OnceLock::new();
 static PAIRED_PEER: AtomicUsize = AtomicUsize::new(0);
 const PAIRED_ARMED: usize = 1;
-// The peer lays a ballast in the commit that takes this to 0.
-static PAIRED_LAYS: AtomicUsize = AtomicUsize::new(0);
 
 impl Backend for Pair {
     fn reserve(&self, len: usize, align_log2: u32) -> Option<usize> {
         PAIRED_MOCK.get().unwrap().reserve(len, align_log2)
     }
     fn commit(&self, va: usize, len: usize) -> bool {
-        let lays = PAIRED_LAYS.load(Ordering::SeqCst);
-        PAIRED_LAYS.store(lays.saturating_sub(1), Ordering::SeqCst);
-        if lays == 1 {
-            assert!(PAIRED.lay_ballast(MIB));
-        }
         let done = PAIRED_MOCK.get().unwrap().commit(va, len);
-        if !done && PAIRED_PEER.swap(0, Ordering::SeqCst) == PAIRED_ARMED {
+        if !done && PAIRED_PEER.compare_exchange(PAIRED_ARMED, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             let p = unsafe { PAIRED.alloc(Layout::from_size_align(DIRECT_MIN, 8).unwrap()) };
             PAIRED_PEER.store(p as usize, Ordering::SeqCst);
         }
@@ -870,26 +1051,21 @@ impl Backend for Pair {
 }
 
 #[test]
-fn a_ballast_beside_a_peer_is_one_and_is_worth_another_ask_when_it_is_spent() {
+fn two_threads_lay_one_ballast_and_both_live_on_it() {
     let m = *PAIRED_MOCK.get_or_init(Mock::new);
     let l = Layout::from_size_align(DIRECT_MIN, 8).unwrap();
-    PAIRED_LAYS.store(1, Ordering::SeqCst);
-    assert!(PAIRED.lay_ballast(2 * MIB));
-    assert_eq!((PAIRED.ballast(), PAIRED.footprint(), m.cost()), (MIB, MIB, MIB), "two that are laid at once are one");
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| assert!(PAIRED.lay_ballast(2 * MIB)));
+        }
+    });
+    let whole = WHOLE;
+    assert_eq!((PAIRED.ballast(), PAIRED.footprint(), m.cost()), (whole, whole, whole), "laid at once they are one");
     m.leave(0);
     PAIRED_PEER.store(PAIRED_ARMED, Ordering::SeqCst);
     let p = unsafe { PAIRED.alloc(l) };
-    assert!(PAIRED_PEER.load(Ordering::SeqCst) > PAIRED_ARMED, "fixture: the peer got its block from the ballast");
-    assert_eq!(PAIRED.ballast(), 0);
-    assert!(!p.is_null(), "refused with three quarters of the ballast free");
-    assert_eq!(m.cost(), 2 * DIRECT_MIN);
-
-    // It is spent for nothing on a block too large, and a peer lays one before it is laid again.
-    m.leave(2 * MIB);
-    assert!(PAIRED.lay_ballast(MIB));
-    PAIRED_LAYS.store(2, Ordering::SeqCst);
-    assert!(unsafe { PAIRED.alloc(Layout::from_size_align(3 * MIB, 8).unwrap()) }.is_null());
-    assert_eq!(PAIRED_LAYS.load(Ordering::SeqCst), 0, "fixture: the peer laid one at the second ask");
-    let one = 2 * DIRECT_MIN + MIB;
-    assert_eq!((PAIRED.ballast(), PAIRED.footprint(), m.cost()), (MIB, one, one), "there are two");
+    let q = PAIRED_PEER.load(Ordering::SeqCst);
+    assert!(!p.is_null() && q > PAIRED_ARMED && p as usize != q, "both had theirs from it");
+    assert!(PAIRED.ballast() > MIB);
+    assert_eq!((PAIRED.footprint(), m.cost()), (whole, whole));
 }
