@@ -18,6 +18,7 @@
 #include <thylacine/9p_transport_mq.h>   // Loom-6c multi-in-flight queueing transport
 #include <thylacine/9p_wire.h>
 #include <thylacine/burrow.h>     // Loom-6 white-box registered-buffer install
+#include <thylacine/cons.h>
 #include <thylacine/caps.h>       // LOOM.md 8.5.1: the DAC-override + chown-any caps
 #include <thylacine/dev.h>        // dev9p.walk (the 8.5.1 second directory fid)
 #include <thylacine/dev9p.h>
@@ -43,6 +44,7 @@
 #include <thylacine/thread.h>     // flush(5) legs: current_thread()->note_interruptible
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>  // flush(5) legs: a Linux sigtab row catches child_exit
+#include "../../arch/arm64/uart.h"  // a stalled line, to look at the ring
 #include "../../mm/phys.h"       // phys_free_pages: what a waiting call holds
 #include "../../mm/slub.h"       // flush(5) legs: kzalloc a sigtab proc_free frees
 
@@ -9260,6 +9262,50 @@ void test_9p_client_pump_ready_never_waits_inside_a_frame(void) {
                 "the op completes with the server's error");
     TEST_EXPECT_EQ((u64)kept_after, 0ULL, "nothing of the frame is left behind");
     TEST_ASSERT(!dead, "the session lives");
+}
+
+// A frame that answers nobody is told on the serial line, for four of a client. One that the
+// console had no room for is none of the four.
+void test_9p_client_frame_for_nobody_is_told_four_times(void) {
+    static const u8 line[] = "9p: ownerless frame tag=5 type=51 orphans=2\r\n";
+    static u8 spaces[512], held[256];
+    const u32 cap = cons_test_tx_ring_capacity(), n = sizeof line - 1;
+    const u8 frame[7] = { 7, 0, 0, 0, (u8)P9_RFSYNC, 5, 0 };
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    const u64 before = fx_client()->demux_orphan;
+    for (u32 i = 0; i < sizeof spaces; i++) spaces[i] = (u8)' ';
+    (void)cons_kernel_flush();
+    uart_test_tx_stall(true);
+    for (u32 left = cap; left; left -= (u32)sizeof spaces) (void)cons_output_write(spaces, (long)sizeof spaces);
+    const bool full = cons_test_tx_ring_count() == cap;
+    dy_inject(frame, sizeof frame);
+    (void)p9_client_reader_pump_ready(fx_client());
+    const u32 told_full = fx_client()->demux_orphan_told;
+    cons_test_tx_ring_free(cap, true);
+    for (int i = 0; i < 6; i++) {
+        dy_inject(frame, sizeof frame);
+        (void)p9_client_reader_pump_ready(fx_client());
+    }
+    const u32 lines = cons_test_tx_ring_count();
+    (void)cons_test_tx_ring_peek(held, sizeof held);
+    cons_test_tx_ring_free(cap, true);
+    uart_test_tx_stall(false);
+    const u64 seen = fx_client()->demux_orphan - before;
+    const bool dead = fx_client()->dead;
+    const u32 told = fx_client()->demux_orphan_told;
+    dy_client_close();
+    const int again = dy_client_open();          // the same storage
+    const u32 told_anew = fx_client()->demux_orphan_told;
+    dy_client_close();
+    u32 same = 0;
+    while (same < n && held[same] == line[same]) same++;
+
+    TEST_ASSERT(full && !dead, "the ring was full, and the session lives");
+    TEST_EXPECT_EQ(seen, 7ULL, "each of them is counted");
+    TEST_EXPECT_EQ(told_full, 0u, "one that found no room is not told");
+    TEST_EXPECT_EQ(lines, 4u * n, "four of the six after it are");
+    TEST_EXPECT_EQ(same, n, "each a line of its own");
+    TEST_ASSERT(told == 4u && again == 0 && told_anew == 0u, "the next client has four of its own");
 }
 
 // A server that answers a request it was never sent, on the tag that a waiting

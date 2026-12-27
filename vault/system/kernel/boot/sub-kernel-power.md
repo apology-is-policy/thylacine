@@ -17,7 +17,7 @@ hazards: []
 abis: [abi-caps]
 design: ["docs/POWER-DESIGN.md"]
 created: 2026-12-24
-updated: 2026-12-25
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -117,10 +117,34 @@ the while. The count can rise from 0 for a few seconds: a child refused with
 ### The last lines reach the wire
 
 `off` ends the machine with whatever the console's ring still holds, and that is where
-the driver's last line lies. So `finish` empties the ring (`cons_kernel_flush`,
-[[sub-kernel-cons]]), writes its own line past it and waits for the UART. It takes no
-writer role, since the wait for that has no bound, so its line can stand inside another
-writer's. A wire that nobody reads ends each of the two waits after 50 ms.
+the driver's last line lies. So `finish` puts its own line behind that as one push
+(`tell`, with a `cons_diag_line`), empties the ring (`cons_kernel_flush`,
+[[sub-kernel-cons]]) and waits for the UART. Other programs still write then: init tells
+of the file server's end. With `uart_puts` past the ring their bytes got in between the
+kernel's (2026-12-27, once in some 40 switch-offs). `tell` takes no writer role, since the
+wait for that has no bound. So its line can stand between two chunks of a program's write
+(512 bytes, or fewer up to a line's end). Nothing that goes through the ring can stand
+inside the line; an extinction on another CPU writes past the ring and can.
+
+A full ring is no sign that nobody reads: a program that has just written much leaves one on
+a slow wire. So `tell` waits for room (`cons_diag_line_say`), which the console keeps for the
+line as it comes free. A program that goes on writing takes none of it, nor does the echo of
+what is typed, and the line is in as soon as the wire has taken as many bytes as it has.
+After the line the wait goes only as far as the line itself, whatever is written behind it.
+
+Each of the two waits, for the room and for the wire, ends after two seconds. At 115200 baud
+a full ring takes 0.7 s, so all of it is out. Below some 41000 baud a full ring takes longer
+than that, and then the power goes with the rest unsent, the kernel's line included. So the
+firmware is called some four seconds after the word at the latest, and a refusal is told
+within two more. A wire that lets nothing go in a whole wait has no reader, and is not waited
+for again until something goes. A line for a ring that is full is lost then, and counted.
+Between two looks at the wire, 50 ms apart, other threads get the CPU.
+What an open episode ([[sub-kernel-cons]]) still keeps back is not in
+the ring and is not waited for. The witnesses are `power.words` for a wire that nobody reads
+and `power.slow_wire` for one that is read slowly, behind a full ring too, one that
+programs write to all the time, also when they take each byte of room in a full ring, and
+one that would need four seconds. `cons.line_waits_for_its_room` and
+`cons.line_on_a_wire_that_stands` have the line by itself.
 
 ### Why a hangup waits for the end of the start
 

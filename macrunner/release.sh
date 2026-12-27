@@ -2,8 +2,11 @@
 # Make a release out of the app's disk image: the image, signed for the apps that are out already, and the
 # feed that tells them of it (docs/MAC-RUNNER.md 4.7). It publishes nothing. Its last lines say what does.
 #
-# usage: release.sh <image> [--notes <file.md>] [--ed-key-file <file>]
+# usage: release.sh <image> [--disk <directory>] [--notes <file.md>] [--ed-key-file <file>]
 #   <image>          dmg.sh's, with an app that bundle.sh made with --guest and --updates
+#   --disk           what this version leaves behind for the ones after it: a disk that its guest has made and used
+#                    (tools/interactive/ls-kept-disk.exp with LS_KEEP_DISK). A release on GitHub has to have one,
+#                    from a run that has started this guest on the disk of every version that is out
 #   --notes          what is new, in Markdown: the app shows it to the person before it asks
 #   --ed-key-file    the private key, for a test. Without it Sparkle's tool takes the one that Sparkle's
 #                    generate_keys has put into the keychain of whoever runs this, and macOS asks
@@ -13,16 +16,17 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 die() { echo "release.sh: $*" >&2; exit 1; }
-image= notes= key=()
+image= notes= disk= key=()
 while [ $# -gt 0 ]; do
     case "$1" in
+        --disk)        [ -d "${2:-}" ] || die "--disk takes a directory"; disk=$2; shift 2 ;;
         --notes)       [ -f "${2:-}" ] || die "--notes takes a file"; notes=$2; shift 2 ;;
         --ed-key-file) [ -f "${2:-}" ] || die "--ed-key-file takes a file"; key=(--ed-key-file "$2"); shift 2 ;;
         -*)            die "unknown argument $1" ;;
         *)             [ -z "$image" ] || die "one image at a time"; image=$1; shift ;;
     esac
 done
-[ -f "$image" ] || die "usage: release.sh <image> [--notes <file.md>] [--ed-key-file <file>]"
+[ -f "$image" ] || die "usage: release.sh <image> [--disk <directory>] [--notes <file.md>] [--ed-key-file <file>]"
 name=${image##*/}
 # GitHub gives a file another name if it has other characters in it, and Sparkle goes by the ending.
 [[ $name =~ ^[A-Za-z0-9._-]+\.dmg$ ]] || die "'$name' cannot be the name of a release's image"
@@ -55,6 +59,10 @@ if [[ $feed =~ ^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/
     [[ $from =~ ^thylacine\ $source$'\n'stratum\ [0-9a-f]{40}$ ]] ||
         die "the app is made of $source, and its guest does not come from there and one commit of Stratum alone: ${from//$'\n'/, }"
     [ "$(stat -f %z "$image")" -lt $((1 << 31)) ] || die "GitHub takes no file of 2 GiB"
+    [ -n "$disk" ] || die "a version leaves a disk behind, for the ones after it to be tried with: --disk"
+    archive=$(python3 -B "$HERE/pack-guest.py" --digest "$APP/Contents/Resources/guest" ramfs.cpio)
+    grep -qx "archive $archive" "$disk/kept" || die "$disk is not a disk that this app's guest has made"
+    "$HERE/updates/kept-disk.sh" tried "$repo" "$disk"
 elif [[ $feed =~ ^http://127\.0\.0\.1:[0-9]+/([^/]+\.xml)$ ]]; then
     repo= file=${BASH_REMATCH[1]} address=${feed%/*}/$name
 else
@@ -100,17 +108,19 @@ signature=$(sign -p "$PART/$name") || die "the image is not signed: $signature"
 python3 -B "$HERE/updates/feed.py" make "$PART/$name" "$INFO" "$address" "$signature" ${notes:+"$notes"} > "$PART/$file"
 said=$(sign "$PART/$file") || die "the feed is not signed: $said"
 python3 -B "$HERE/updates/feed.py" check "$PART/$file" "$PART/$name" "$INFO" "$address"
+[ -z "$disk" ] || "$HERE/updates/kept-disk.sh" pack "$disk" "$PART/disk-$short.tar.xz"
 mv "$PART" "$OUT/release-$short"
 
 new=$OUT/release-$short
 echo "==> $new"
 echo "    $name, version $version, $(shasum -a 256 "$new/$name" | cut -d' ' -f1)"
 echo "    $file, signed: $([ -n "$first" ] && echo 'no feed is out yet' || echo "version $newest is out")"
+[ -z "$disk" ] || echo "    disk-$short.tar.xz, for the versions after this one"
 [ -n "$repo" ] || exit 0
 say() { printf '  '; printf ' %q' "$@"; }
 echo "Nothing is published. This does it, the image first, for the apps look at the feed:"
 if [ -n "$notes" ]; then notes=$(cd "$(dirname "$notes")" && pwd -P)/${notes##*/}; words=(--notes-file "$notes"); else words=(--notes ''); fi
-say gh release create "mac-$short" --repo "$repo" --target "$source" --latest=false --title "Thylacine $short for the Mac" "${words[@]}" "$new/$name"
+say gh release create "mac-$short" --repo "$repo" --target "$source" --latest=false --title "Thylacine $short for the Mac" "${words[@]}" "$new/$name" "$new/disk-$short.tar.xz"
 echo ' &&'
 if [ -n "$first" ]; then
     say gh release create "$feeds" --repo "$repo" --target "$source" --latest=false --title "Thylacine for the Mac: its newest version" \

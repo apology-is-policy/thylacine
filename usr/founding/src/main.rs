@@ -14,11 +14,11 @@ extern crate alloc;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use corvus::founding::VERB_FOUND;
-use founding::{read_line, run, Line, Machine, Secret, Terminal};
+use founding::{read_line, run, Line, Machine, Secret, Terminal, FOUNDING_ASKS};
 use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::io::{Read, Write};
 use libthyla_rs::time::{sleep, Duration};
-use libthyla_rs::{env, io, t_set_dumpable, t_set_traceable, t_write, T_ORDWR};
+use libthyla_rs::{env, io, t_putstr, t_set_dumpable, t_set_traceable, t_write, T_ORDWR};
 
 const PROTOCOL: u8 = 1;
 const CORVUS: &str = "/srv/corvus";
@@ -131,6 +131,7 @@ pub extern "C" fn rs_main() -> i64 {
     // Nobody has set the console's mode yet, and without it a line does not begin at the left edge
     // of the screen. The serial line does not show that.
     console.mode(SHOWN);
+    t_putstr(FOUNDING_ASKS);
     let founded = run(&mut console);
     console.mode(PLAIN);
     if founded {

@@ -195,13 +195,14 @@ impl Kept {
 impl Record {
     /// Keep what comes from `source` in `path`, on a thread of its own, until its other end closes.
     /// The source is read on whatever becomes of the file: QEMU waits for the reader of a guest's
-    /// console.
+    /// console. `hears` is told all of it on that thread, as it comes.
     pub fn keep(
         name: &str,
         source: impl Read + Send + 'static,
         path: &Path,
+        hears: impl FnMut(&[u8]) + Send + 'static,
     ) -> std::io::Result<Record> {
-        Record::keep_under(name, source, path, FILE_MAX)
+        Record::keep_under(name, source, path, FILE_MAX, hears)
     }
 
     fn keep_under(
@@ -209,6 +210,7 @@ impl Record {
         mut source: impl Read + Send + 'static,
         path: &Path,
         max: u64,
+        mut hears: impl FnMut(&[u8]) + Send + 'static,
     ) -> std::io::Result<Record> {
         let last: Arc<(Mutex<Last>, Condvar)> = Arc::default();
         let kept = Arc::new(Mutex::new(Kept {
@@ -240,6 +242,7 @@ impl Record {
                         tail.drain(..over);
                     }
                     keeps.lock().unwrap().take(&buf[..n]);
+                    hears(&buf[..n]);
                 }
                 keeps.lock().unwrap().never_came_up();
                 heard.0.lock().unwrap().ended = true;
@@ -334,7 +337,7 @@ mod tests {
         let d = Dir::new("flood");
         let path = d.0.join("a.log");
         let (mut said, heard) = UnixStream::pair().unwrap();
-        let r = Record::keep_under("test", heard, &path, 10_000).unwrap();
+        let r = Record::keep_under("test", heard, &path, 10_000, |_| ()).unwrap();
         r.came_up();
         for i in 0..5000 {
             writeln!(said, "line {i:06}").unwrap();
@@ -357,7 +360,7 @@ mod tests {
         let path = d.0.join("a.log");
         for run in ["first", "second"] {
             let (mut said, heard) = UnixStream::pair().unwrap();
-            let r = Record::keep_under("test", heard, &path, 10_000).unwrap();
+            let r = Record::keep_under("test", heard, &path, 10_000, |_| ()).unwrap();
             writeln!(said, "{run}").unwrap();
             r.came_up();
             until("the file", || {
@@ -379,7 +382,7 @@ mod tests {
         let may =
             |mode| std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(mode)).unwrap();
         let (mut said, heard) = UnixStream::pair().unwrap();
-        let r = Record::keep_under("test", heard, &path, 10).unwrap();
+        let r = Record::keep_under("test", heard, &path, 10, |_| ()).unwrap();
         r.came_up();
         let mut say = |what: &str| {
             said.write_all(what.as_bytes()).unwrap();
@@ -439,7 +442,7 @@ mod tests {
         std::fs::write(&path, "an assertion\n").unwrap();
         for gone_first in [true, false] {
             let (mut said, heard) = UnixStream::pair().unwrap();
-            let r = Record::keep_under("test", heard, &path, 10_000).unwrap();
+            let r = Record::keep_under("test", heard, &path, 10_000, |_| ()).unwrap();
             writeln!(said, "no lock").unwrap();
             let now = Duration::ZERO;
             until("it is heard", || r.last_words(now).is_some());
@@ -461,7 +464,7 @@ mod tests {
     fn words_of_long_ago_are_not_the_last() {
         let d = Dir::new("long-ago");
         let (mut said, heard) = UnixStream::pair().unwrap();
-        let r = Record::keep_under("test", heard, &d.0.join("a.log"), 10_000).unwrap();
+        let r = Record::keep_under("test", heard, &d.0.join("a.log"), 10_000, |_| ()).unwrap();
         writeln!(said, "a warning").unwrap();
         drop(said);
         assert_eq!(r.last_line(LONG, LONG).as_deref(), Some("a warning"));
@@ -470,10 +473,25 @@ mod tests {
     }
 
     #[test]
+    fn whoever_listens_hears_all_of_it_in_its_order() {
+        let d = Dir::new("hears");
+        let (mut said, heard) = UnixStream::pair().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        let hears = move |bytes: &[u8]| tell.send(bytes.to_vec()).unwrap();
+        // Of a file that takes nothing too.
+        let r = Record::keep_under("test", heard, &d.0.join("no/a.log"), 10, hears).unwrap();
+        r.came_up();
+        let all: Vec<u8> = (0..20_000u32).flat_map(u32::to_le_bytes).collect();
+        said.write_all(&all).unwrap();
+        drop(said);
+        assert!(told.iter().flatten().eq(all), "until the source ends");
+    }
+
+    #[test]
     fn what_came_after_a_mark() {
         let d = Dir::new("mark");
         let (mut said, heard) = UnixStream::pair().unwrap();
-        let r = Record::keep_under("test", heard, &d.0.join("a.log"), 1 << 20).unwrap();
+        let r = Record::keep_under("test", heard, &d.0.join("a.log"), 1 << 20, |_| ()).unwrap();
         assert_eq!((r.now(), r.since(0).as_str()), (0, ""));
         said.write_all(b"before\n").unwrap();
         until("it is heard", || r.now() == 7);
@@ -529,7 +547,7 @@ mod tests {
         let path = Logs::open(&nowhere).path("a");
         assert_eq!(path, nowhere.join("a.log"));
         let (mut said, heard) = UnixStream::pair().unwrap();
-        let r = Record::keep_under("test", heard, &path, 10_000).unwrap();
+        let r = Record::keep_under("test", heard, &path, 10_000, |_| ()).unwrap();
         r.came_up();
         writeln!(said, "heard").unwrap();
         drop(said);
