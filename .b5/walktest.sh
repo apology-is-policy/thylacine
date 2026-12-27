@@ -26,6 +26,7 @@ runs=()
 run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
+    [ "$n" != stays ] || kinds=fresh # its server gives the page once
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -142,6 +143,14 @@ js=location.replace('$web/none') => a - - | /one/a.html | /one/ | 1/1 (did not l
 js=history.replaceState('kept', '', '?kept'); say() => a?kept kept - | /one/a.html?kept | /one/ | 1/1
 open=$web/w.html => w - - | web/w.html | - | 2/2
 back => a?kept kept - | /one/a.html?kept | /one/ | 1/2
+STEPS
+# And one that came keeps it: a later one that does not come gives back that page, not the one before it.
+run stays <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=location.replace('$web/once.html') => once - - | web/once.html | - | 1/1
+open=${web/localhost/127.0.0.1}/w.html => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 2/2
+back => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 2/2 \(did not load, 102\)
+back => ~w - - \| http://127\.0\.0\.1:[0-9]+/w\.html \| - \| 2/2 \(did not load, 102\)
 STEPS
 run library <<STEPS
 open=file://$HOME/taken.html?loads#path=beside.js&path=lib/other.js&path=lib/webkit/own.js => loads: read read refused | /home/taken.html?loads# | /home/ | 1/1

@@ -572,8 +572,47 @@ index 1d1252b..e5c03aa 100644
 +    Vector<String> allowedFilePaths;
 +#endif
  };
+diff --git a/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp b/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp
+index dbf795c..a6bea22 100644
+--- a/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp
++++ b/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp
+@@ -144,6 +144,19 @@ void WebBackForwardListFrameItem::updateFrameStatePayload(Ref<FrameState>&& fram
+     m_frameState->replacePayloadFrom(WTF::move(frameState));
+ }
+ 
++#if PLATFORM(THYLACINE)
++void WebBackForwardListFrameItem::takeBack(Ref<FrameState>&& state)
++{
++    RefPtr item = m_backForwardListItem.get();
++    if (!item)
++        return;
++    m_children.clear();
++    for (auto& child : std::exchange(state->children, { }))
++        m_children.append(WebBackForwardListFrameItem::create(*item, this, WTF::move(child)));
++    updateFrameStatePayload(WTF::move(state));
++}
++#endif
++
+ void WebBackForwardListFrameItem::updateFrameID(FrameIdentifier newFrameID)
+ {
+     m_frameState->frameID = newFrameID;
+diff --git a/Source/WebKit/Shared/WebBackForwardListFrameItem.h b/Source/WebKit/Shared/WebBackForwardListFrameItem.h
+index abca699..05ce434 100644
+--- a/Source/WebKit/Shared/WebBackForwardListFrameItem.h
++++ b/Source/WebKit/Shared/WebBackForwardListFrameItem.h
+@@ -67,6 +67,10 @@ public:
+ 
+     void setChild(Ref<FrameState>&&);
+     void clearChildren() { m_children.clear(); }
++#if PLATFORM(THYLACINE)
++    // As it was when the state was copied, with the frames below it.
++    void takeBack(Ref<FrameState>&&);
++#endif
+ 
+     void NODELETE updateFrameID(WebCore::FrameIdentifier);
+ 
 diff --git a/Source/WebKit/Shared/WebBackForwardListItem.cpp b/Source/WebKit/Shared/WebBackForwardListItem.cpp
-index a21607f..bf4d761 100644
+index a21607f..a190b3e 100644
 --- a/Source/WebKit/Shared/WebBackForwardListItem.cpp
 +++ b/Source/WebKit/Shared/WebBackForwardListItem.cpp
 @@ -34,6 +34,7 @@
@@ -594,7 +633,7 @@ index a21607f..bf4d761 100644
      , m_browsingContextGroup(browsingContextGroup)
  {
      auto result = allItems().add(m_identifier, *this);
-@@ -79,6 +83,89 @@ WebBackForwardListItem* WebBackForwardListItem::itemForID(BackForwardItemIdentif
+@@ -79,6 +83,99 @@ WebBackForwardListItem* WebBackForwardListItem::itemForID(BackForwardItemIdentif
      return allItems().get(identifier);
  }
  
@@ -608,36 +647,53 @@ index a21607f..bf4d761 100644
 +    return isLocal || m_isOfLocalPage;
 +}
 +
-+void WebBackForwardListItem::giveTo(const WebProcessProxy& process, const URL& page)
++void WebBackForwardListItem::giveTo(const WebProcessProxy& process, std::optional<URL>&& nextPage)
 +{
-+    if (belongsTo(process.coreProcessIdentifier()))
++    auto identifier = process.coreProcessIdentifier();
++    if (belongsTo(identifier))
 +        return;
-+    m_processBefore = std::exchange(m_process, process.coreProcessIdentifier());
-+    m_wasOfLocalPage = std::exchange(m_isOfLocalPage, page.protocolIsFile() || process.localPlace().isGiven());
-+    m_isWritten = false;
-+    m_isReplaced = m_holdsAnotherPage = (m_wasOfLocalPage || m_isOfLocalPage) && page != URL { url() };
++    // From one whose page never came.
++    takeBack();
++    if (belongsTo(identifier))
++        return;
++
++    m_before = Before { m_process, m_writer, m_lastProcessIdentifier, m_isOfLocalPage, copyMainFrameStateWithChildren() };
++    m_process = identifier;
++    URL page { url() };
++    bool isAnotherPage = nextPage && *nextPage != page;
++    m_isOfLocalPage = (nextPage ? *nextPage : page).protocolIsFile() || process.localPlace().isGiven();
++    m_isReplaced = m_holdsAnotherPage = isAnotherPage && (m_before->isOfLocalPage || m_isOfLocalPage);
++}
++
++void WebBackForwardListItem::takeBack()
++{
++    auto before = std::exchange(m_before, std::nullopt);
++    if (!before)
++        return;
++    m_process = before->process;
++    m_writer = before->writer;
++    m_lastProcessIdentifier = before->lastProcess;
++    m_isOfLocalPage = before->isOfLocalPage;
++    m_isReplaced = m_holdsAnotherPage = false;
++    protect(mainFrameItem())->takeBack(WTF::move(before->state));
 +}
 +
 +void WebBackForwardListItem::takeBackFrom(const WebProcessProxy& process)
 +{
-+    if (!belongsTo(process.coreProcessIdentifier()) || m_isWritten || !m_processBefore)
-+        return;
-+    m_process = std::exchange(m_processBefore, std::nullopt);
-+    m_isOfLocalPage = m_wasOfLocalPage;
-+    m_holdsAnotherPage = false;
++    if (belongsTo(process.coreProcessIdentifier()))
++        takeBack();
 +}
 +
 +std::optional<ProcessIdentifier> WebBackForwardListItem::wasShownBy(const WebProcessProxy& process)
 +{
 +    if (!belongsTo(process.coreProcessIdentifier()))
 +        return std::nullopt;
-+    auto before = std::exchange(m_processBefore, std::nullopt);
-+    return m_isReplaced ? std::nullopt : before;
++    auto before = std::exchange(m_before, std::nullopt);
++    return before && !m_isReplaced ? before->process : std::nullopt;
 +}
 +
 +void WebBackForwardListItem::wasWritten(const WebProcessProxy& process, bool isPage)
 +{
-+    m_isWritten = true;
 +    m_holdsAnotherPage = false;
 +    if (isPage)
 +        m_writer = process.coreProcessIdentifier();
@@ -668,16 +724,9 @@ index a21607f..bf4d761 100644
 +    itsNumbers->frameID = state->frameID;
 +    itsNumbers->itemID = state->itemID;
 +    itsNumbers->frameItemID = state->frameItemID;
-+    if (!m_documentOfNobody)
-+        m_documentOfNobody = numberOfNoOther();
-+    itsNumbers->documentSequenceNumber = m_documentOfNobody;
++    itsNumbers->documentSequenceNumber = numberOfNoOther();
 +    itsNumbers->itemSequenceNumber = numberOfNoOther();
 +    return itsNumbers;
-+}
-+
-+bool WebBackForwardListItem::isStateOfNobody(const FrameState& state) const
-+{
-+    return m_documentOfNobody && state.documentSequenceNumber == m_documentOfNobody;
 +}
 +#endif
 +
@@ -685,7 +734,7 @@ index a21607f..bf4d761 100644
  {
      for (auto& child : frameState.children) {
 diff --git a/Source/WebKit/Shared/WebBackForwardListItem.h b/Source/WebKit/Shared/WebBackForwardListItem.h
-index c3e86cd..584b19e 100644
+index c3e86cd..0db75e7 100644
 --- a/Source/WebKit/Shared/WebBackForwardListItem.h
 +++ b/Source/WebKit/Shared/WebBackForwardListItem.h
 @@ -44,6 +44,9 @@ class SuspendedPageProxy;
@@ -698,7 +747,7 @@ index c3e86cd..584b19e 100644
  
  class WebBackForwardListItem : public API::ObjectImpl<API::Object::Type::BackForwardListItem>, public CanMakeWeakPtr<WebBackForwardListItem> {
  public:
-@@ -59,6 +62,31 @@ public:
+@@ -59,6 +62,29 @@ public:
      WebCore::ProcessIdentifier lastProcessIdentifier() const { return m_lastProcessIdentifier; }
      void setLastProcessIdentifier(const WebCore::ProcessIdentifier& identifier) { m_lastProcessIdentifier = identifier; }
  
@@ -710,15 +759,13 @@ index c3e86cd..584b19e 100644
 +    bool isClosedTo(const WebProcessProxy&) const;
 +    // Whether the process hears all that stands in it.
 +    bool isToldTo(const WebProcessProxy&) const;
-+    // What stateFor made up for one that is not told. A new process writes it back when it begins to load the next page in the item's place, and that is no page's writing.
-+    bool isStateOfNobody(const FrameState&) const;
 +    // The page's address is this process's own word, not only one that it was given.
 +    bool wasWrittenBy(WebCore::ProcessIdentifier process) const { return m_writer == process; }
-+    // The page is what the process will show there: this item's, or another one that takes its place in the list.
-+    void giveTo(const WebProcessProxy&, const URL& page);
-+    // The process did not show it, and wrote nothing.
++    // To show its page, or another one that takes its place in the list. The item is as it was before until that page has come: a process writes into the
++    // item from its first moment on, its own empty page too, and nothing of that lasts when the page does not come.
++    void giveTo(const WebProcessProxy&, std::optional<URL>&& nextPage = std::nullopt);
 +    void takeBackFrom(const WebProcessProxy&);
-+    // Returns whose it was before it was given, when it is the same page still.
++    // The page has come. Returns whose the item was before it was given, when it is the same page still.
 +    std::optional<WebCore::ProcessIdentifier> wasShownBy(const WebProcessProxy&);
 +    void wasWritten(const WebProcessProxy&, bool isPage);
 +    // What stands in it is of the page before, until the process that it was given to has written it.
@@ -730,19 +777,25 @@ index c3e86cd..584b19e 100644
      BrowsingContextGroup* browsingContextGroup() const { return m_browsingContextGroup.get(); }
  
      const FrameState& NODELETE mainFrameState() const;
-@@ -123,6 +151,19 @@ private:
+@@ -123,6 +149,25 @@ private:
      URL m_resourceDirectoryURL;
      const WebPageProxyIdentifier m_pageID;
      WebCore::ProcessIdentifier m_lastProcessIdentifier;
 +#if PLATFORM(THYLACINE)
 +    // None: from a session before.
 +    std::optional<WebCore::ProcessIdentifier> m_process;
-+    std::optional<WebCore::ProcessIdentifier> m_processBefore;
 +    std::optional<WebCore::ProcessIdentifier> m_writer;
-+    mutable int64_t m_documentOfNobody { 0 };
 +    bool m_isOfLocalPage;
-+    bool m_wasOfLocalPage { false };
-+    bool m_isWritten { false };
++    // From the moment that another process gets the item until its page has come there.
++    struct Before {
++        std::optional<WebCore::ProcessIdentifier> process;
++        std::optional<WebCore::ProcessIdentifier> writer;
++        WebCore::ProcessIdentifier lastProcess;
++        bool isOfLocalPage;
++        Ref<FrameState> state;
++    };
++    std::optional<Before> m_before;
++    void takeBack();
 +    // Given for another page than the one that it had.
 +    bool m_isReplaced { false };
 +    bool m_holdsAnotherPage { false };
@@ -1658,7 +1711,7 @@ index f5db2f7..50a22a7 100644
          return frame->navigateServiceWorkerClient(documentIdentifier, url, WTF::move(callback));
      callback({ }, { });
 diff --git a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
-index 097b2e9..fa40315 100644
+index 097b2e9..7634f89 100644
 --- a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
 @@ -188,6 +188,9 @@ ProvisionalPageProxy::~ProvisionalPageProxy()
@@ -1671,31 +1724,30 @@ index 097b2e9..fa40315 100644
          page->inspectorController().willDestroyProvisionalPage(*this, m_mainFrame->frameID(), protect(m_frameProcess->process())->coreProcessIdentifier());
  
          RefPtr dataStore = process->websiteDataStore();
-@@ -345,6 +348,13 @@ void ProvisionalPageProxy::loadRequest(API::Navigation& navigation, WebCore::Res
-     if (navigation.fromItem() && navigation.lockBackForwardList() == WebCore::LockBackForwardList::Yes)
-         navigation.fromItem()->setLastProcessIdentifier(process().coreProcessIdentifier());
- 
+@@ -342,6 +345,12 @@ void ProvisionalPageProxy::loadRequest(API::Navigation& navigation, WebCore::Res
+     // If this is a client-side redirect continuing in a new process, then the new process will overwrite the fromItem's URL. In this case,
+     // we need to make sure we update fromItem's processIdentifier as we want future navigations to this BackForward item to happen in the
+     // new process.
 +#if PLATFORM(THYLACINE)
 +    // Who asked may have it written over (WebPageProxy::decidePolicyForNavigationAction), and it is the one that is shown now
 +    // (WebPageProxy::continueNavigationInNewProcess).
 +    if (RefPtr item = navigation.fromItem(); item && navigation.lockBackForwardList() == WebCore::LockBackForwardList::Yes)
-+        item->giveTo(process(), request.url());
++        item->giveTo(process(), URL { request.url() });
 +#endif
-+
-     if (RefPtr page = m_page.get())
-         page->loadRequestWithNavigationShared(protect(process()), m_webPageID, navigation, WTF::move(request), navigation.shouldOpenExternalURLsPolicy(), navigationUpgradeToHTTPSBehavior, userData, shouldTreatAsContinuingLoad, isNavigatingToAppBoundDomain, WTF::move(websitePolicies), existingNetworkResourceLoadIdentifierToResume);
- }
-@@ -386,6 +396,9 @@ void ProvisionalPageProxy::goToBackForwardItem(API::Navigation& navigation, WebB
+     if (navigation.fromItem() && navigation.lockBackForwardList() == WebCore::LockBackForwardList::Yes)
+         navigation.fromItem()->setLastProcessIdentifier(process().coreProcessIdentifier());
+ 
+@@ -386,6 +395,9 @@ void ProvisionalPageProxy::goToBackForwardItem(API::Navigation& navigation, WebB
  
      SandboxExtension::Handle sandboxExtensionHandle;
      URL itemURL { item.url() };
 +#if PLATFORM(THYLACINE)
-+    item.giveTo(process, itemURL);
++    item.giveTo(process);
 +#endif
      Ref frameState = copyFrameStateForBackForwardNavigation(navigation, item);
      page->maybeInitializeSandboxExtensionHandle(process, itemURL, item.resourceDirectoryURL(), true, [
          weakThis = WeakPtr { *this },
-@@ -417,7 +430,14 @@ void ProvisionalPageProxy::goToBackForwardItem(API::Navigation& navigation, WebB
+@@ -417,7 +429,14 @@ void ProvisionalPageProxy::goToBackForwardItem(API::Navigation& navigation, WebB
  
  Ref<FrameState> ProvisionalPageProxy::copyFrameStateForBackForwardNavigation(API::Navigation& navigation, WebBackForwardListItem& item) const
  {
@@ -1710,7 +1762,7 @@ index 097b2e9..fa40315 100644
      if (RefPtr page = m_page.get()) {
          if (protect(page->preferences())->useUIProcessForBackForwardItemLoading())
              return frameItem->copyFrameState();
-@@ -597,6 +617,11 @@ void ProvisionalPageProxy::startURLSchemeTask(IPC::Connection& connection, URLSc
+@@ -597,6 +616,11 @@ void ProvisionalPageProxy::startURLSchemeTask(IPC::Connection& connection, URLSc
  
  void ProvisionalPageProxy::backForwardGoToItem(WebCore::BackForwardItemIdentifier identifier, CompletionHandler<void(const WebBackForwardListCounts&)>&& completionHandler)
  {
@@ -1723,7 +1775,7 @@ index 097b2e9..fa40315 100644
          page->backForwardGoToItemShared(identifier, WTF::move(completionHandler));
      else
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.cpp b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-index e8bbbf5..40f626f 100644
+index e8bbbf5..b3663b2 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.cpp
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.cpp
 @@ -804,6 +804,71 @@ static bool messageCheckItemURLs(Ref<FrameState>& frameState, Ref<WebProcessProx
@@ -1773,19 +1825,19 @@ index e8bbbf5..40f626f 100644
 +    return !item || item->isClosedTo(process);
 +}
 +
-+void WebBackForwardList::pageCame(WebBackForwardListItem& item, const WebProcessProxy& process)
++void WebBackForwardList::pageCame(WebBackForwardListItem* item, const WebProcessProxy& process)
 +{
-+    auto before = item.wasShownBy(process);
-+    if (!before)
-+        return;
-+    // The other addresses of the same document (pushState) lead to it as before, without a load.
-+    auto number = item.mainFrameState().documentSequenceNumber;
-+    for (auto& entry : m_entries) {
-+        if (entry->belongsTo(*before) && entry->mainFrameState().documentSequenceNumber == number) {
-+            entry->giveTo(process, URL { entry->url() });
-+            entry->wasShownBy(process);
++    if (auto before = item ? item->wasShownBy(process) : std::nullopt) {
++        // The other addresses of the same document (pushState) lead to it as before, without a load.
++        auto number = item->mainFrameState().documentSequenceNumber;
++        for (auto& entry : m_entries) {
++            if (entry->belongsTo(*before) && entry->mainFrameState().documentSequenceNumber == number)
++                entry->giveTo(process);
 +        }
 +    }
++    // And the item whose place the page has taken: what stood there before does not come back.
++    for (auto& entry : m_entries)
++        entry->wasShownBy(process);
 +}
 +
 +void WebBackForwardList::takeBackFrom(const WebProcessProxy& process)
@@ -1829,7 +1881,7 @@ index e8bbbf5..40f626f 100644
          item->setResourceDirectoryURL(webPageProxy->currentResourceDirectoryURL());
          item->setEnhancedSecurity(process->enhancedSecurity());
 +#if PLATFORM(THYLACINE)
-+        item->giveTo(process, URL { item->url() });
++        item->giveTo(process);
 +        item->wasWritten(process, true);
 +#endif
          if (loadedWebArchive == LoadedWebArchive::Yes)
@@ -1887,7 +1939,7 @@ index e8bbbf5..40f626f 100644
  
 +#if PLATFORM(THYLACINE)
 +        bool isPage = frameItem == &item->mainFrameItem();
-+        if (isPage && (!mayHaveShown(process, frameState) || item->isStateOfNobody(frameState)))
++        if (isPage && !mayHaveShown(process, frameState))
 +            return;
 +        // The page itself is what is written first, and nothing stays below it of the one before: neither for the new page to read, nor for the old one
 +        // to find there when it gets the item back.
@@ -1981,7 +2033,7 @@ index e8bbbf5..40f626f 100644
          completionHandler(nullptr);
  }
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.h b/Source/WebKit/UIProcess/WebBackForwardList.h
-index f1c2a0f..ba2ade2 100644
+index f1c2a0f..21c7985 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.h
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.h
 @@ -44,6 +44,7 @@ namespace WebKit {
@@ -1992,7 +2044,7 @@ index f1c2a0f..ba2ade2 100644
  
  struct BackForwardListState;
  struct WebBackForwardListCounts;
-@@ -103,7 +104,14 @@ public:
+@@ -103,7 +104,15 @@ public:
      void backForwardGoToItemShared(WebCore::BackForwardItemIdentifier, CompletionHandler<void(const WebBackForwardListCounts&)>&&);
  
      FrameState* findFrameStateInItem(WebCore::BackForwardItemIdentifier, WebCore::FrameIdentifier parentFrameID, WebCore::FrameIdentifier childFrameID, uint64_t childFrameIndex);
@@ -2002,13 +2054,14 @@ index f1c2a0f..ba2ade2 100644
 +#if PLATFORM(THYLACINE)
 +    // Also for one that is not in this list.
 +    bool isClosedTo(WebCore::BackForwardItemIdentifier, const WebProcessProxy&);
-+    void pageCame(WebBackForwardListItem&, const WebProcessProxy&);
++    // The process shows a page now: this item's, or a new one.
++    void pageCame(WebBackForwardListItem*, const WebProcessProxy&);
 +    void takeBackFrom(const WebProcessProxy&);
 +#endif
  
      void replaceFrameStateForChild(WebBackForwardListItem&, WebCore::FrameIdentifier, Ref<FrameState>&& newFrameState);
  
-@@ -134,10 +142,10 @@ private:
+@@ -134,10 +143,10 @@ private:
      // IPC messages
      void backForwardAddItem(IPC::Connection&, Ref<FrameState>&&);
      void backForwardSetChildItem(IPC::Connection&, WebCore::BackForwardFrameItemIdentifier, Ref<FrameState>&&);
@@ -2023,7 +2076,7 @@ index f1c2a0f..ba2ade2 100644
      void backForwardListContainsItem(WebCore::BackForwardItemIdentifier, CompletionHandler<void(bool)>&&);
      void backForwardListCounts(CompletionHandler<void(WebBackForwardListCounts&&)>&&);
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..e125c13 100644
+index a3ca585..9cf3a32 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -1610,6 +1610,13 @@ void WebPageProxy::swapToProvisionalPage(Ref<ProvisionalPageProxy>&& provisional
@@ -2045,7 +2098,7 @@ index a3ca585..e125c13 100644
      }
  
 +#if PLATFORM(THYLACINE)
-+    currentItem->giveTo(legacyMainFrameProcess(), URL { currentItem->url() });
++    currentItem->giveTo(legacyMainFrameProcess());
 +#endif
 +
      Ref navigation = m_navigationState->createReloadNavigation(legacyMainFrameProcess().coreProcessIdentifier(), protect(backForwardList().currentItem()));
@@ -2179,7 +2232,7 @@ index a3ca585..e125c13 100644
 +#if PLATFORM(THYLACINE)
 +    // A new one goes on with what it is told now, if the page is one for it.
 +    if (!process->hasCommittedAnyProvisionalLoads() && process->mayShow(URL { item->url() }))
-+        item->giveTo(process, URL { item->url() });
++        item->giveTo(process);
 +#endif
 +
      Ref navigation = m_navigationState->createBackForwardNavigation(process->coreProcessIdentifier(), frameItem, protect(backForwardList().currentItem()), frameLoadType);
@@ -2206,7 +2259,7 @@ index a3ca585..e125c13 100644
 +#if PLATFORM(THYLACINE)
 +        // Another process gets it with the provisional page.
 +        if (RefPtr item = navigation->reloadItem() ? navigation->reloadItem() : navigation->targetItem(); item && !navigationChangesFrameProcess && frame->isMainFrame() && policyAction == PolicyAction::Use)
-+            item->giveTo(processNavigatingTo, URL { item->url() });
++            item->giveTo(processNavigatingTo);
 +#endif
 +
          if (navigationChangesFrameProcess) {
@@ -2322,8 +2375,8 @@ index a3ca585..e125c13 100644
 +    if (frame->isMainFrame()) {
 +        if (!request.url().protocolIsFile())
 +            process->willShow(request.url(), { });
-+        if (RefPtr item = navigation ? (navigation->reloadItem() ? navigation->reloadItem() : navigation->targetItem()) : nullptr)
-+            backForwardList().pageCame(*item, process);
++        RefPtr item = navigation ? (navigation->reloadItem() ? navigation->reloadItem() : navigation->targetItem()) : nullptr;
++        backForwardList().pageCame(item.get(), process);
 +    }
 +#endif
 +

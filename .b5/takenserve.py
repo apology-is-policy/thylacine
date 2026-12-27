@@ -2,16 +2,18 @@
 # takenserve.py DIR: the website of takentest.sh and walktest.sh, on a port of its own that it says first.
 #   /taken.html, /NAME.html   DIR/taken.html, DIR/plain.html     /none...  an answer without a page     /moved-N  sent on to /none and N letters
 #   /slow...                  the same, after 30 seconds         /moved-N-slow  sent on there
-#   /visit                    how often it was asked for         everything else is one letter
+#   /visit                    how often it was asked for         /once...html  a page the first time, then an answer without one
+#   everything else is one letter
 import http.server, os, socketserver, sys, time
-visits = 0
+visits = 0; asked = set()
 class Answer(http.server.BaseHTTPRequestHandler):
     def do_POST(self): self.send_response(204); self.end_headers()
     def do_GET(self):
         global visits
         path = self.path.partition('?')[0]
         if path.startswith('/moved-'): self.send_response(302); self.send_header('Location', ('/slow' if path.endswith('-slow') else '/none') + 'p' * int(path.split('-')[1])); self.send_header('Cache-Control', 'no-store'); self.end_headers(); return
-        isEmpty = path.startswith(('/none', '/slow'))
+        isEmpty = path.startswith(('/none', '/slow')) or path in asked
+        if path.startswith('/once'): asked.add(path)
         if path.startswith('/slow'): time.sleep(30)
         body = open(os.path.join(sys.argv[1], 'taken.html' if path == '/taken.html' else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
         if path == '/visit': visits += 1; body = b'%d' % visits
