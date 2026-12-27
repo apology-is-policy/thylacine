@@ -110,7 +110,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-12-23
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -273,6 +273,9 @@ command line, where the person's own system comes from, and what is done when ei
   it may not be), that has one of the forbidden texts in it (the build directory, the
   repository, the builder's home), whose signature is not whole, or that carries an entitlement other
   than the hypervisor's.
+- **The app's version** stands in `app/Info.plist`, for a person and for a release's address, and in
+  `app/Cargo.toml`, for the program: a system's page says which app made it, and a clipboard process is
+  refused by another version ([[sub-mac-app-line]]). `bundle.sh` refuses two that differ.
 - **`bundle.sh --updates <public key> <feed>`** makes an app that looks for newer versions of itself
   (votes M7, M144; `docs/MAC-RUNNER.md` 4.7). `updates/into.sh` puts Sparkle's framework into it, which
   `updates/sparkle.sh` takes from the release that it names by its sum, and the feed's address and the key
