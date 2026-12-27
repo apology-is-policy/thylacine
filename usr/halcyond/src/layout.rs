@@ -603,7 +603,7 @@ pub const CHROME_OBJ: u8 = 2;
 /// pair adjustment in the pen's unit, 0 under legacy) and a heading's
 /// letter-spacing -- a measure that omits a term the lay adds is the drift
 /// above.
-fn run_width(gs: &mut GlyphSource, face: u8, px: f32, chars: impl Iterator<Item = char>) -> i32 {
+pub(crate) fn run_width(gs: &mut GlyphSource, face: u8, px: f32, chars: impl Iterator<Item = char>) -> i32 {
     run_width_fx(gs, face, px, 0.0, chars).div_euclid(GlyphSource::PEN_SCALE)
 }
 
@@ -666,6 +666,9 @@ pub struct LaidGlyph {
     /// of the true pen that the whole position dropped, which the atlas
     /// serves as a distinct raster (HALCYON-TYPE 4.3).
     pub phase: u8,
+    /// How many source columns after its own it stands for: slivers, which are in its advance
+    /// and of which nothing shows.
+    pub after: u8,
 }
 
 /// One positioned run: glyphs sharing a face/color/background, `len` of its
@@ -683,7 +686,7 @@ pub struct Seg {
     pub at: u32,
     pub len: u32,
     /// Source addressing for selection: the starting cell column this seg
-    /// covers in its line's source row (columns advance one per glyph).
+    /// covers in its line's source row (`LaidLine::cols_of`).
     pub src_col: u32,
     /// The obj-table index+1 covering this seg (0 = none) -- the
     /// presentation hit target.
@@ -696,11 +699,15 @@ impl Seg {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+}
 
-    /// The columns of its source row that it shows.
-    pub fn cols(&self) -> Range<usize> {
-        self.src_col as usize..self.src_col as usize + self.len as usize
-    }
+/// The source columns of a line that are right of what the tile shows, of which nothing is kept: `from`
+/// to before `to`, none when they are equal. `x` is where they begin, at most the tile's edge.
+#[derive(Clone, Copy, Default)]
+pub struct Cut {
+    pub from: u32,
+    pub to: u32,
+    pub x: i32,
 }
 
 pub struct LaidLine {
@@ -714,6 +721,7 @@ pub struct LaidLine {
     pub segs: Vec<Seg>,
     /// Its runs' glyphs, one run after another.
     pub glyphs: Vec<LaidGlyph>,
+    pub cut: Cut,
     /// Source addressing for selection: the block item this visual line
     /// came from (usize::MAX = layout furniture), and the table row when
     /// the item is a table (usize::MAX for a plain line). Wrapped lines
@@ -727,16 +735,40 @@ impl LaidLine {
         &self.glyphs[s.at as usize..][..s.len as usize]
     }
 
-    /// The pen x of glyph `i` of its run `s`; past the last, the run's end.
-    pub fn x_of(&self, s: &Seg, i: usize) -> i32 {
-        s.x + self.glyphs_of(s).iter().take(i).map(|g| g.advance).sum::<i32>()
+    /// The columns of its source row that its run `s` stands for.
+    pub fn cols_of(&self, s: &Seg) -> Range<usize> {
+        let from = s.src_col as usize;
+        from..from + self.glyphs_of(s).iter().map(|g| 1 + g.after as usize).sum::<usize>()
     }
 
-    /// The columns of its source row that it shows, first run to last.
+    /// Where column `col` of its source row begins; the tile's edge when it is right of that. None for
+    /// one that this line does not have.
+    pub fn x_of(&self, col: usize) -> Option<i32> {
+        if let Some(s) = self.segs.iter().find(|s| self.cols_of(s).contains(&col)) {
+            let (mut x, mut at) = (s.x, s.src_col as usize);
+            for g in self.glyphs_of(s) {
+                if col <= at {
+                    break;
+                }
+                x += g.advance;
+                at += 1 + g.after as usize;
+            }
+            return Some(x);
+        }
+        let Cut { from, to, x } = self.cut;
+        (from < to && (from as usize..=to as usize).contains(&col)).then_some(x)
+    }
+
+    /// The columns of its source row that it has, from the first to the last, whether they show or are
+    /// right of the tile.
     pub fn cols(&self) -> Range<usize> {
+        let (from, to) = (self.cut.from as usize, self.cut.to as usize);
         match (self.segs.first(), self.segs.last()) {
-            (Some(a), Some(b)) => a.cols().start..b.cols().end,
-            _ => 0..0,
+            (Some(a), Some(b)) => {
+                let shown = a.src_col as usize..self.cols_of(b).end;
+                if from < to { shown.start.min(from)..shown.end.max(to) } else { shown }
+            }
+            _ => from..to,
         }
     }
 }
@@ -1086,7 +1118,15 @@ struct LineBuilder<'a> {
     edge: i32,
     /// The line under construction has had a glyph, kept or not.
     filled: bool,
+    /// What of it is right of the tile.
+    cut: Cut,
+    /// The source column after its last run.
+    col_end: usize,
 }
+
+/// A line has at most one run for so many pixels of the tile's width: past that, what comes wears what the
+/// last run does. Two colours closer than that are one to the eye, and what a frame holds has a bound.
+const RUN_PX: i32 = 3;
 
 /// An inline image where the flow placed it: the cached image it shows, the
 /// raster, and its size there.
@@ -1139,6 +1179,8 @@ impl<'a> LineBuilder<'a> {
                 .fold(0, |most, px| round_px(*px).max(most)),
             edge: width,
             filled: false,
+            cut: Cut::default(),
+            col_end: 0,
         }
     }
 
@@ -1182,10 +1224,11 @@ impl<'a> LineBuilder<'a> {
         if self.row == Some(self.src) || self.line_shows(y, h) {
             let (segs, glyphs) = (self.segs.to_vec(), self.glyphs.to_vec());
             let before = self.rects.len() as u32;
-            self.lines.push(LaidLine { y, h, baseline, ink, before, segs, glyphs, src_item: item, src_row: row });
+            self.lines.push(LaidLine { y, h, baseline, ink, before, segs, glyphs, cut: self.cut, src_item: item, src_row: row });
         }
         self.segs.clear();
         self.glyphs.clear();
+        self.cut = Cut::default();
         if matches!(self.view, View::Last(_)) {
             self.leave();
         }
@@ -1445,6 +1488,17 @@ impl<'a> LineBuilder<'a> {
         self.segs.push(seg);
     }
 
+    /// Of the line under construction the columns `from` to before `to` are not kept.
+    fn cut(&mut self, from: usize, to: usize) {
+        let was = self.cut;
+        let x = self.pen_x.min(self.edge);
+        self.cut = if was.from == was.to {
+            Cut { from: from as u32, to: to as u32, x }
+        } else {
+            Cut { from: was.from.min(from as u32), to: was.to.max(to as u32), x: was.x.min(x) }
+        };
+    }
+
     /// Lay one styled span, wrapping at the right edge (word-wrap breaks at
     /// the last space on the line when one exists, else hard-breaks; a raw
     /// line breaks at the character; a pre line never breaks -- and under
@@ -1464,7 +1518,7 @@ impl<'a> LineBuilder<'a> {
     ) {
         let sheet = self.sheet;
         let mono = matches!(mode, SpanMode::Pre | SpanMode::Raw);
-        let face = if mono {
+        let mut face = if mono {
             // 7.2: an SGR italic in a mono run is the true Italic cell (the
             // role resolves to the Regular's cell under legacy, so the
             // legacy bytes stand).
@@ -1481,7 +1535,7 @@ impl<'a> LineBuilder<'a> {
         } else {
             sheet.body_px
         };
-        let px = span_px(face, st, base_px, sheet);
+        let mut px = span_px(face, st, base_px, sheet);
         // 7.2: a heading run is tracked (the H1's -0.025 em); the term rides
         // every advance below -- the fit, the wrap, the spill, the pen.
         let track_em = if mono { 0.0 } else { hdr_track_em(sheet, st.hdr) };
@@ -1575,8 +1629,16 @@ impl<'a> LineBuilder<'a> {
             obj: st.obj,
             chrome,
         };
-        let mut col = src_col;
-        let mut last_space: Option<(u32, usize)> = None; // (the run's glyphs up to and with the space, col after)
+        if self.segs.len() as i32 >= self.edge / RUN_PX && self.col_end == src_col {
+            let joins = |last: &mut Seg| {
+                last.x_end == self.pen_x && (last.obj, last.chrome, seg.chrome) == (seg.obj, CHROME_NONE, CHROME_NONE)
+            };
+            if let Some(last) = self.segs.pop_if(joins) {
+                (seg, face, px) = (last, last.face, last.px);
+            }
+        }
+        // The run's glyphs up to and with its last space, and the cell after it.
+        let mut last_space: Option<(u32, usize)> = None;
         let mut i = 0;
         let right = right_edge - pad;
         while i < cells.len() {
@@ -1587,9 +1649,35 @@ impl<'a> LineBuilder<'a> {
             let ch = cells[i].ch;
             let Some(adv_q) = gs.advance_fx(face, px, ch) else {
                 i += 1;
-                col += 1;
                 continue;
             };
+            // A sliver: a soft hyphen or a joiner has no width, a hair space not a pixel. Nothing of it
+            // shows, and a line can have any number of them. The glyph before it stands for it.
+            if adv_q <= 0 || adv_q < GlyphSource::PEN_SCALE && ch.is_whitespace() {
+                let total = self.pen_q + if adv_q <= 0 { 0 } else { adv_q + track_q };
+                let step = total.div_euclid(GlyphSource::PEN_SCALE);
+                self.pen_q = total.rem_euclid(GlyphSource::PEN_SCALE);
+                i += 1;
+                let next = Seg { x: self.pen_x + step, src_col: (src_col + i) as u32, ..seg };
+                match self.glyphs.last_mut().filter(|_| !seg.is_empty()) {
+                    None => seg = next,
+                    Some(g) if g.after < u8::MAX => {
+                        g.after += 1;
+                        g.advance += step;
+                        if let Some((_, after)) = last_space.as_mut().filter(|(len, _)| *len == seg.len) {
+                            *after = i;
+                        }
+                    }
+                    Some(_) => {
+                        seg.x_end = self.pen_x;
+                        self.push_seg(seg);
+                        seg = Seg { at: self.glyphs.len() as u32, len: 0, ..next };
+                        last_space = None;
+                    }
+                }
+                self.pen_x += step;
+                continue;
+            }
             let adv_q = adv_q + track_q;
             // The pen advances in 1/256 px and so does the kern this glyph's
             // step carries toward the next (I-5d; 0 under legacy). The
@@ -1611,77 +1699,54 @@ impl<'a> LineBuilder<'a> {
                 // the line is unaddressable, as clipped text is).
                 break;
             }
-            if !no_wrap && self.pen_x + provisional > right && !seg.is_empty() && !(hang && ch == ' ') {
-                let cut = match last_space {
-                    Some((c, cc)) if word_wrap && c > 0 && c < seg.len => Some((c, cc)),
-                    _ => None,
-                };
-                if let Some((cut, cut_col)) = cut {
-                    // Wrap at the last space boundary inside this seg; the
-                    // spilled glyphs re-lay at the new line start.
-                    let spill = self.glyphs.split_off((seg.at + cut) as usize);
-                    seg.len = cut;
-                    seg.x_end = seg.x + self.glyphs[seg.at as usize..].iter().map(|g| g.advance).sum::<i32>();
-                    self.push_seg(seg);
-                    self.break_line(gs);
-                    self.note_metrics(face, px, hdr);
-                    self.pen_x += pad;
-                    seg = Seg { x: self.pen_x, x_end: self.pen_x, at: 0, len: spill.len() as u32, src_col: cut_col as u32, ..seg };
-                    // The spilled glyphs re-lay at a NEW pen, so their
-                    // phases and whole steps are re-derived rather than
-                    // carried: a phase is relative to the pen it was laid
-                    // at, and reusing one across a line break offsets the
-                    // whole tail by up to 3/4 px. Re-deriving also drops the
-                    // kern folded into the old advance, so each spilled
-                    // glyph re-kerns with the pair it now opens: its spilled
-                    // successor, or -- for the last one -- the glyph that
-                    // caused the wrap, which the main loop lays next. The
-                    // pair at the wrap boundary itself is gone with the
-                    // line: the space's step keeps a kern that ends a line.
-                    for (j, &(mut r)) in spill.iter().enumerate() {
-                        let aq = gs
-                            .advance_fx(face, px, r.ch)
-                            .unwrap_or(r.advance * GlyphSource::PEN_SCALE)
-                            + track_q;
-                        let next = spill.get(j + 1).map_or(ch, |n| n.ch);
-                        let k = if mono { 0 } else { gs.kern(face, px, r.ch, next) };
-                        let total = self.pen_q + aq + k;
-                        r.phase = crate::raster::phase_of(self.pen_q);
-                        r.advance = total.div_euclid(GlyphSource::PEN_SCALE);
-                        self.pen_x += r.advance;
-                        self.pen_q = total.rem_euclid(GlyphSource::PEN_SCALE);
-                        self.glyphs.push(r);
+            // The first glyph of a run wraps too, when the line has something before it; a space that opens a
+            // run of prose there hangs.
+            let opens = seg.is_empty() && (self.pen_x == self.x0 + pad || word_wrap && ch == ' ');
+            if !no_wrap && self.pen_x + provisional > right && !opens && !(hang && ch == ' ') {
+                match last_space.filter(|&(len, _)| word_wrap && len < seg.len) {
+                    // At the last space of this run: what came after it is laid again from the new line's
+                    // start, for a phase and a kern belong to the pen they were laid at.
+                    Some((len, after)) => {
+                        self.glyphs.truncate((seg.at + len) as usize);
+                        seg.len = len;
+                        seg.x_end = seg.x + self.glyphs[seg.at as usize..].iter().map(|g| g.advance).sum::<i32>();
+                        i = after;
                     }
-                    seg.x_end = self.pen_x;
-                } else {
-                    // Hard break before the current glyph.
-                    seg.x_end = self.pen_x;
-                    self.push_seg(seg);
-                    self.break_line(gs);
-                    self.note_metrics(face, px, hdr);
-                    self.pen_x += pad;
-                    seg = Seg { x: self.pen_x, x_end: self.pen_x, at: 0, len: 0, src_col: col as u32, ..seg };
+                    // Before this glyph.
+                    None => seg.x_end = self.pen_x,
                 }
+                if !seg.is_empty() {
+                    self.push_seg(seg);
+                }
+                self.break_line(gs);
+                self.note_metrics(face, px, hdr);
+                self.pen_x += pad;
+                seg = Seg { x: self.pen_x, x_end: self.pen_x, at: 0, len: 0, src_col: (src_col + i) as u32, ..seg };
                 last_space = None;
+                continue;
             }
             let total = self.pen_q + step_q;
             let gr = LaidGlyph {
                 ch,
                 advance: total.div_euclid(GlyphSource::PEN_SCALE),
                 phase: crate::raster::phase_of(self.pen_q),
+                after: 0,
             };
             self.pen_x += gr.advance;
             self.pen_q = total.rem_euclid(GlyphSource::PEN_SCALE);
             self.glyphs.push(gr);
             seg.len += 1;
-            if ch == ' ' {
-                last_space = Some((seg.len, col + 1));
-            }
             i += 1;
-            col += 1;
+            if ch == ' ' {
+                last_space = Some((seg.len, i));
+            }
+        }
+        if i < cells.len() {
+            self.cut(src_col + i, src_col + cells.len());
         }
         seg.x_end = self.pen_x;
         self.pen_x += pad;
+        self.col_end = src_col + i;
         if !seg.is_empty() {
             self.push_seg(seg);
         }
@@ -2544,7 +2609,7 @@ fn lay_exit_badge(lb: &mut LineBuilder, code: i64, sheet: &Sheet, gs: &mut Glyph
             prev = Some(c.ch);
             let total = q + aq;
             let whole = total.div_euclid(GlyphSource::PEN_SCALE);
-            lb.glyphs.push(LaidGlyph { ch: c.ch, advance: whole, phase: crate::raster::phase_of(q) });
+            lb.glyphs.push(LaidGlyph { ch: c.ch, advance: whole, phase: crate::raster::phase_of(q), after: 0 });
             seg.len += 1;
             seg_start_x += whole;
             q = total.rem_euclid(GlyphSource::PEN_SCALE);
@@ -2589,18 +2654,12 @@ pub fn layout_pending(
 
 /// The cursor's pixel position on a laid single-item block: the x of
 /// column `col` (or the end of the content when col is past it) plus the
-/// line's y/h. Columns count glyphs across the laid segs in order.
+/// line's y/h. The block's one item is its only source of columns.
 pub fn cursor_pos(laid: &LaidBlock, col: usize, sheet: &Sheet) -> (i32, i32, i32) {
-    let mut remaining = col;
     for line in laid.lines.iter() {
-        for seg in line.segs.iter() {
-            if remaining < seg.len as usize {
-                return (line.x_of(seg, remaining), line.y, line.h);
-            }
-            remaining -= seg.len as usize;
+        if let Some(x) = line.x_of(col) {
+            return (x, line.y, line.h);
         }
-        // Column beyond this line's content: if it is the LAST line, the
-        // cursor sits at the content end; otherwise spill to the next.
     }
     if let Some(last) = laid.lines.last() {
         let x = last.segs.last().map(|s| s.x_end).unwrap_or(sheet.pad_x);
@@ -2615,8 +2674,8 @@ pub fn cursor_pos(laid: &LaidBlock, col: usize, sheet: &Sheet) -> (i32, i32, i32
 /// lines; this scopes to the LaidLines of source (`item`, `row`) (a logical
 /// line's wrapped pieces share both; `row` is `usize::MAX` for a plain line
 /// and matches any row then, a table row's / pre line's index otherwise).
-/// `col` is the column within that logical line. A column past the item's content lands at the end of its
-/// last laid line. Returns (x, line.y, line.h); a line box of the sheet's
+/// `col` is the column within that logical line. One right of the tile is at its edge, and one past the
+/// item's content at the end of its last laid line. Returns (x, line.y, line.h); a line box of the sheet's
 /// fallback height when the item laid nothing.
 pub fn caret_in_block(
     laid: &LaidBlock,
@@ -2640,8 +2699,8 @@ pub fn caret_in_block(
         if line.src_item != item || (row != usize::MAX && line.src_row != row) {
             continue;
         }
-        if let Some(seg) = line.segs.iter().find(|s| s.cols().contains(&col)) {
-            return (line.x_of(seg, col - seg.cols().start), line.y, box_h(line.h));
+        if let Some(x) = line.x_of(col) {
+            return (x, line.y, box_h(line.h));
         }
         // A blank line's caret sits at the text inset, as `cursor_pos`'s
         // does (r2 B-F6: it sat at the tile's left edge).
@@ -4196,6 +4255,35 @@ pub(crate) mod tests {
         }
         assert!(cut > 100 && pictures > 10, "premise: {cut} views were cut and {pictures} showed a picture");
         assert!(part_and_whole > 2, "premise: {part_and_whole} views showed part of a picture and the whole of it below");
+    }
+
+    /// Of a row whose cells all begin right of the tile nothing is kept but its height.
+    #[test]
+    fn a_row_of_which_nothing_shows_is_as_high_as_one_that_shows() {
+        let mut g = gs();
+        for sheet in [inst_sheet(1440), daylight_sheet(100)] {
+            let t = inst_transcript(sheet.theme.terminal, |buf| {
+                wire::open(buf, BOp::Table, &[("cols", "ll")]);
+                for first in ["i".repeat(400), String::new(), String::new()] {
+                    wire::open(buf, BOp::Row, &[]);
+                    for text in [first.as_str(), "right"] {
+                        wire::open(buf, BOp::Cell, &[]);
+                        buf.extend_from_slice(text.as_bytes());
+                        wire::close(buf, BOp::Cell);
+                    }
+                    wire::close(buf, BOp::Row);
+                    buf.extend_from_slice(b"\n");
+                }
+                wire::close(buf, BOp::Table);
+            });
+            let block = t.frozen_blocks().iter().chain([t.open_block()]).find(|b| !b.items.is_empty()).expect("the table");
+            let whole = layout_block(block, i32::MAX / 4, &sheet, &mut g);
+            let laid = layout_block(block, 300, &sheet, &mut g);
+            let of = |l: &LaidBlock| l.lines.iter().map(|l| (l.y, l.h, l.baseline)).collect::<Vec<_>>();
+            assert_eq!((laid.height, of(&laid)), (whole.height, of(&whole)));
+            assert!(whole.lines.len() == 3 && whole.lines[1].segs.len() == 1, "premise: the second row has one run");
+            assert!(laid.lines[1].segs.is_empty() && laid.lines[1].h > 0, "and it does not show");
+        }
     }
 
     #[test]

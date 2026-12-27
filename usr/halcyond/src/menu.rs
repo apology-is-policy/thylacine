@@ -21,7 +21,7 @@ use beacon::verbs::{expand, is_internal, rules_for, Rule};
 use cartoon::{Cartoon, Op};
 
 use crate::chrome::NAME_PX;
-use crate::layout::{LaidBlock, Sheet};
+use crate::layout::{run_width, LaidBlock, Sheet};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
 use crate::select::{FlatRow, Rows};
 use crate::transcript::{Block, Item, TCell, Transcript};
@@ -144,7 +144,8 @@ pub fn step_run_with(
 }
 
 /// The run's pixel rect within a laid block (block-relative): the union of
-/// its segs across the (possibly wrapped) lines of its item/row. None when
+/// its segs across the (possibly wrapped) lines of its item/row. One that is
+/// right of the tile has no seg: it is at the edge, without a width. None when
 /// the run laid nothing (evicted / clipped away).
 pub fn run_rect(
     laid: &LaidBlock,
@@ -153,9 +154,13 @@ pub fn run_rect(
     obj: u16,
 ) -> Option<(i32, i32, i32, i32)> {
     let mut acc: Option<(i32, i32, i32, i32)> = None; // x0, y0, x1, y1
+    let mut cut = None;
     for line in laid.lines.iter() {
         if line.src_item != item || line.src_row != row {
             continue;
+        }
+        if line.cut.from < line.cut.to {
+            cut = Some((line.cut.x, line.y, line.cut.x, line.y + line.h));
         }
         for seg in line.segs.iter() {
             if seg.obj != obj || seg.is_empty() {
@@ -168,7 +173,7 @@ pub fn run_rect(
             });
         }
     }
-    acc.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
+    acc.or(cut).map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Hit-test a block-relative point against a laid block: the obj run under
@@ -425,7 +430,7 @@ fn body_width(gs: &mut GlyphSource, sheet: &Sheet, s: &str) -> i32 {
     // The sub-pixel pen's width, so the menu measures what it paints
     // (HALCYON-TYPE 4.3; `push_body` shapes with the same call).
     let px = sheet.px(NAME_PX);
-    gs.shape_run(FACE_BODY, px, s.chars()).1
+    run_width(gs, FACE_BODY, px, s.chars())
 }
 
 fn mono_width(gs: &GlyphSource, s: &str) -> i32 {
@@ -528,14 +533,14 @@ fn menu_size_inst(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> 
     let tpx = sheet.px(INST_TITLE_PX);
     let ipx = sheet.px(INST_ITEM_PX);
     let (title_face, item_face) = (sheet.face_medium, sheet.face_body);
-    let mut w = gs.shape_run(title_face, tpx, m.ty.chars()).1
+    let mut w = run_width(gs, title_face, tpx, m.ty.chars())
         + sheet.ipx(INST_PAD_X)
-        + gs.shape_run(title_face, tpx, m.refv.chars()).1;
+        + run_width(gs, title_face, tpx, m.refv.chars());
     if m.items.is_empty() {
-        w = w.max(gs.shape_run(item_face, ipx, NO_VERBS.chars()).1);
+        w = w.max(run_width(gs, item_face, ipx, NO_VERBS.chars()));
     }
     for it in m.items.iter() {
-        w = w.max(gs.shape_run(item_face, ipx, it.label.chars()).1);
+        w = w.max(run_width(gs, item_face, ipx, it.label.chars()));
     }
     let w = (w + 2 * sheet.ipx(INST_PAD_X) + 2 * sheet.ipx(INST_PAD))
         .clamp(sheet.ipx(INST_MIN_W), sheet.ipx(INST_MAX_W))

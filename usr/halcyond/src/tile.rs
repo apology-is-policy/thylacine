@@ -1344,10 +1344,7 @@ fn paint_run(cart: &mut Cartoon, lb: &LaidBlock, y: i32, sheet: &Sheet, m: Optio
 /// PL-4: the x of column `col` within ONE laid line (line-scoped, for the
 /// per-line banding + underline geometry). Past the line's content -> its end.
 fn line_col_x(line: &LaidLine, col: usize) -> i32 {
-    match line.segs.iter().find(|s| s.cols().contains(&col)) {
-        Some(seg) => line.x_of(seg, col - seg.cols().start),
-        None => line.segs.last().map(|s| s.x_end).unwrap_or(0),
-    }
+    line.x_of(col).unwrap_or_else(|| line.segs.last().map_or(0, |s| s.x_end))
 }
 
 /// PL-4b: the logical column of laid line `line` under block-relative x `x` --
@@ -1356,13 +1353,16 @@ fn line_col_x(line: &LaidLine, col: usize) -> i32 {
 /// glyph, or in a gap between runs, hits no cell (so no run).
 fn col_at_x(line: &LaidLine, x: i32) -> Option<usize> {
     let seg = line.segs.iter().find(|s| x >= s.x && x < s.x_end)?;
-    let mut end = seg.x;
-    let before = line.glyphs_of(seg).iter().take_while(|g| {
+    let (mut end, mut col, mut next) = (seg.x, seg.src_col as usize, seg.src_col as usize);
+    for g in line.glyphs_of(seg) {
+        col = next;
         end += g.advance;
-        end <= x
-    });
-    let i = before.count().min((seg.len as usize).saturating_sub(1));
-    Some(seg.cols().start + i)
+        if end > x {
+            break;
+        }
+        next += 1 + g.after as usize;
+    }
+    Some(col)
 }
 
 /// PL-4b: the inverse of `prov` -- the grid (row, col-in-row) that logical
@@ -1386,8 +1386,8 @@ fn prov_inverse(
     None
 }
 
-/// PL-4: the (block-relative y, h) spans of `live`'s laid lines that show grid
-/// row `r`'s columns. A soft-wrapped row can span several laid lines; a laid
+/// PL-4: the (block-relative y, h) spans of `live`'s laid lines that have grid
+/// row `r`'s columns, also right of the tile. A soft-wrapped row can span several laid lines; a laid
 /// line shared by two grid rows bands for both (matching the mono full-row
 /// band). Empty for a row past `prov`.
 fn live_row_spans(
@@ -1575,7 +1575,7 @@ fn paint_grid(
                 } else {
                     FACE_MONO
                 };
-                let glyph = crate::layout::LaidGlyph { ch: cell.ch, advance: cw, phase: 0 };
+                let glyph = crate::layout::LaidGlyph { ch: cell.ch, advance: cw, phase: 0, after: 0 };
                 crate::layout::paint_glyphs(to, gs, (face, sheet.mono_grid_px), &[glyph], (cx, cy + base), fg, &mut refs);
             }
             if cell.attrs & ATTR_UNDERLINE != 0 {

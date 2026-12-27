@@ -1091,9 +1091,9 @@ impl GlyphSource {
     /// eviction bound (`evict_pages`: the display's `atlas_pages_for`, the
     /// `MAX_ATLAS_PAGES` floor before a display is known) or more, evict
     /// everything (`regen`) so the next frame re-packs only its working
-    /// set. Within a frame `glyph()` only ever inserts, so a frame's
-    /// `gen()` stamp stays valid across it (tile::paint_grid reads it
-    /// once). The frame itself is bounded by the packer's hard cap
+    /// set. Within a frame the store may be begun anew too, when it is full
+    /// (`layout::paint_glyphs`), so nobody keeps a glyph's id or a `gen()`
+    /// stamp over a run. The frame itself is bounded by the packer's hard cap
     /// (`ATLAS_PAGE_SLACK`), and its working set is what it PAINTS: layout
     /// measures through `advance`, which packs nothing, and a laid block
     /// holds codepoints + advances, not glyph ids, so an eviction

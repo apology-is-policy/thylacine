@@ -273,7 +273,8 @@ impl<B> Reservations<B> {
 
 impl<B: Backend> Reservations<B> {
     /// The next `size` bytes of the latest reservation, or the first of a new one. Those
-    /// that the system refuses come from the ballast, unless their asker can do without.
+    /// that the system refuses come from the ballast, unless their asker can do without; what
+    /// the ballast lacks for them, from the system.
     fn carve(&self, size: usize) -> Option<usize> {
         if size == 0 || !size.is_multiple_of(PAGE) {
             return None;
@@ -284,8 +285,15 @@ impl<B: Backend> Reservations<B> {
         }
         let had = if t.fits(size) { self.backend.commit(t.end(), size) } else { self.open(t, size) };
         if !had {
-            if t.spare || t.ahead < size {
+            if t.spare || t.ahead == 0 {
                 return None;
+            }
+            if t.ahead < size {
+                let lacks = size - t.ahead;
+                if !t.fits(lacks) || !self.backend.commit(t.end(), lacks) {
+                    return None;
+                }
+                t.ahead = size;
             }
             t.ahead -= size;
         }
@@ -293,7 +301,8 @@ impl<B: Backend> Reservations<B> {
     }
 
     /// A new latest reservation, `size` bytes at its start committed and the ballast
-    /// behind them, or as much of that as the system has.
+    /// behind them. There is none without room for both: what is asked for then comes
+    /// from the ballast where that is. One too small for a block that is needed goes back.
     fn open(&self, t: &mut Table, size: usize) -> bool {
         if t.n == RESERVATIONS_MAX {
             return false;
@@ -318,11 +327,11 @@ impl<B: Backend> Reservations<B> {
         let has = |len| len == 0 || self.backend.commit(base, len);
         let mut ahead = t.ahead;
         if !has(size + ahead) {
-            ahead = 0;
-            if t.ahead == 0 || !has(size) {
+            if t.spare || ahead >= size || !has(size) {
                 self.backend.detach(base, len);
                 return false;
             }
+            ahead = 0;
         }
         if t.ahead != 0 {
             self.backend.decommit(t.end() - t.ahead, t.ahead);
@@ -502,7 +511,7 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
     /// Hold memory back, committed, that nobody is given: enough for a block of `size`
     /// bytes. What the system refuses the heap from now on comes from there, and the
     /// program finds that out ([`Heap::ballast_used`]) at a place of its own choosing. A
-    /// block that is too large even for that is refused, and takes nothing of it. What is
+    /// block that is too large for that and all the system has is refused, and takes nothing of it. What is
     /// trimmed fills it again; so does this call, when there is room. False when there is
     /// not: then nothing has changed but the size it is to have.
     pub fn lay_ballast(&self, size: usize) -> bool {

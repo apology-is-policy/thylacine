@@ -5,12 +5,14 @@
 /// The least it is.
 pub const LEAST: usize = 2 << 20;
 
-/// The ballast for a display: what a frame of all its tiles takes when each letter has a colour of its
-/// own. That is some 60 bytes a letter, and one takes more pixels than that. Beside it a frame needs
-/// one page of glyphs, which the session keeps.
+/// The ballast for a display: what a frame of all its tiles takes at most, whatever the letters and
+/// their colours. A line has a run of 40 bytes for every three pixels at most (`layout::RUN_PX`) and 12
+/// bytes for each letter that has a width, and no line is lower than 15 pixels. Beside it a frame needs one
+/// page of glyphs, which the session keeps.
 pub fn bytes_for(w: u32, h: u32) -> usize {
-    (w as usize * h as usize).max(LEAST)
+    (w as usize * h as usize / 2 * 3).max(LEAST)
 }
+
 /// The pause between the first two looks; each after it is twice as long as the last, up to
 /// `SLOW_PAUSE_NS`.
 pub const FIRST_PAUSE_NS: u64 = 10_000_000;
@@ -50,9 +52,10 @@ impl Ballast {
         2 * self.bytes as u64
     }
 
-    /// `there`: whether it is whole, which it can be again by itself, from what the heap gives up; the
-    /// shortage is over only with `room`, the bytes the account has left and what is there of it.
-    /// `lay` asks for what it lacks of so many bytes.
+    /// `there`: whether it is whole, which it can be again by itself, from what the heap gives up.
+    /// `lay` asks for what it lacks of so many bytes, as soon as `room`, the bytes the account has left and
+    /// what is there of it, is enough: another program may have them next. The shortage is over only with
+    /// twice that.
     pub fn turn(&mut self, there: bool, now: u64, room: impl FnOnce() -> u64, lay: impl FnOnce(usize) -> bool) -> Turn {
         let Some((at, pause)) = self.look else {
             if there {
@@ -66,7 +69,8 @@ impl Ballast {
         if now < at {
             return Turn::Same;
         }
-        if room() >= self.room() && lay(self.bytes) {
+        let room = room();
+        if room >= self.bytes as u64 && lay(self.bytes) && room >= self.room() {
             self.look = None;
             self.since = Some(now);
             return Turn::Back;
@@ -121,13 +125,18 @@ mod tests {
         let mut pauses = alloc::vec::Vec::new();
         for _ in 0..11 {
             assert_eq!(b.deadline(false, now), Some(now));
-            assert_eq!(b.turn(false, now, || ROOM - 1, |_| panic!("laid without room")), Turn::Same);
+            assert_eq!(b.turn(false, now, || LEAST as u64 - 1, |_| panic!("laid without room")), Turn::Same);
             let next = b.deadline(false, now).unwrap();
             assert_eq!(b.turn(false, next - 1, never, |_| panic!("laid")), Turn::Same, "before its time");
             pauses.push((next - now) / 1_000_000);
             now = next;
         }
         assert_eq!(pauses, [10, 20, 40, 80, 160, 320, 640, 1280, 2000, 2000, 2000]);
+        // With room for it and no more it is laid, and the histories stand still.
+        let mut laid = 0;
+        assert_eq!(b.turn(false, now, || ROOM - 1, |n| { laid = n; true }), Turn::Same);
+        assert!(laid == LEAST && b.used());
+        now += SLOW_PAUSE_NS;
         // A refusal of the ballast itself is one more pause.
         assert_eq!(b.turn(false, now, || ROOM, |_| false), Turn::Same);
         assert!(b.used());
@@ -164,7 +173,7 @@ mod tests {
     fn one_that_is_whole_again_by_itself_is_back_only_with_room() {
         let mut b = Ballast::new(LEAST, true, 0);
         assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
-        assert_eq!(b.turn(true, 60 * S, || ROOM - 1, |_| panic!("laid")), Turn::Same, "the histories stand still");
+        assert_eq!(b.turn(true, 60 * S, || ROOM - 1, |_| true), Turn::Same, "the histories stand still");
         assert_eq!(b.deadline(true, 60 * S), Some(60 * S + FIRST_PAUSE_NS), "and the loop does not spin over it");
         let next = b.deadline(true, 60 * S).unwrap();
         assert_eq!(b.turn(true, next, || ROOM, |_| true), Turn::Back);
