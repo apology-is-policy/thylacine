@@ -226,6 +226,13 @@ void cons_diag_line_puthex64(struct cons_diag_line *l, u64 v);
 bool cons_diag_line_emit(struct cons_diag_line *l);                  // one push; all-or-nothing.
 // Returns FALSE when the ring was too full and the unit was dropped whole. A
 // caller that spends a latch or a bounded budget on the line MUST check it.
+bool cons_diag_line_emit_serial(struct cons_diag_line *l);           // the same, and never on the screen
+
+// The same for a line that must not be lost, from a caller that may wait and holds no lock.
+// A full ring has room again once what lies in it has gone out. Only when nobody reads that
+// (cons_kernel_flush), or programs fill it again at once, does the line go past the ring,
+// where the ring's bytes can get between its own.
+void cons_diag_line_say(struct cons_diag_line *l);
 
 // #152: bracket a KERNEL diagnostic emission (a run of uart_puts/uart_putdec)
 // so a peer's cons_output_write on another CPU cannot interleave with it. The
@@ -246,10 +253,10 @@ bool cons_diag_line_emit(struct cons_diag_line *l);                  // one push
 bool cons_kernel_writer_begin(void);
 void cons_kernel_writer_end(void);
 
-// What programs have written so far goes to the wire, for a caller after which nothing
-// drains the ring any more (power.c). It gives up when nobody reads the wire, and takes
-// no role, since the wait for that one has no bound.
-void cons_kernel_flush(void);
+// What lies in the ring now goes to the wire, for a caller after which nothing drains the
+// ring any more (power.c). False when nobody reads the wire, or it has not taken all of
+// that in two seconds. It takes no role, since the wait for that one has no bound.
+bool cons_kernel_flush(void);
 
 #ifdef KERNEL_TESTS
 // #75 test hooks (test-only). The RING needs no dedicated test -- every byte of

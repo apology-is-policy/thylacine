@@ -1350,6 +1350,7 @@ void test_cons_serial_silent_gate(void);
 void test_cons_serial_silent_sak_restores(void);
 void test_cons_log_off_the_screen(void);
 void test_cons_log_of_the_keeper(void);
+void test_cons_line_for_the_serial_side(void);
 void test_cons_sys_puts_is_the_log(void);
 void test_cons_rx_side_sak_and_intr_behind_full_ring(void);
 void test_cons_rx_side_cooked_intr_in_order(void);
@@ -1580,6 +1581,7 @@ void test_devctl_procs_rows_whole(void);       // a /ctl/procs row is committed 
 void test_devctl_procs_snapshot(void);        // /ctl/procs: one rendering per open file
 void test_devctl_backs_no_mapping(void);      // /ctl: no mapping keeps a snapshot
 void test_power_words(void);
+void test_power_slow_wire(void);
 void test_power_right(void);
 void test_power_hangup_ends_sessions(void);
 void test_power_login_died(void);
@@ -2357,6 +2359,7 @@ void test_9p_client_loom_enter_partial_set_rescans(void);
 void test_9p_client_loom_sqpoll_parks_on_a_held_role(void);
 void test_9p_client_loom_enter_sees_a_sibling_submit(void);
 void test_9p_client_pump_ready_never_waits_inside_a_frame(void);
+void test_9p_client_frame_for_nobody_is_told_four_times(void);
 void test_9p_client_guessed_reply_to_a_waiting_clunk_answers_nobody(void);
 void test_9p_client_note_guessed_reply_to_a_waiting_flush_answers_nobody(void);
 void test_9p_client_loom_quiesce_drains_the_late_reply(void);

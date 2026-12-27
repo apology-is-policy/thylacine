@@ -19,7 +19,6 @@
 #include <thylacine/thread.h>
 
 #include "../arch/arm64/timer.h"  // timer_now_ns: when to ask for memory again
-#include "../arch/arm64/uart.h"   // #210: the bounded ownerless-frame log
 #include <thylacine/types.h>
 
 #include "../mm/slub.h"
@@ -559,6 +558,21 @@ static void client_apply_reply_locked(struct p9_client *c, struct p9_rpc *rpc, s
     if (rpc->apply_rc < 0) client_mark_dead_locked(c, false);
 }
 
+// Apart, so that its bytes are not on the stack of the chain that carries every frame.
+static bool __attribute__((noinline)) say_ownerless(u32 tag, u32 type, u64 orphans) {
+    u8 bytes[96];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, "9p: ownerless frame tag=");
+    cons_diag_line_putdec(&l, tag);
+    cons_diag_line_puts(&l, " type=");
+    cons_diag_line_putdec(&l, type);
+    cons_diag_line_puts(&l, " orphans=");
+    cons_diag_line_putdec(&l, orphans);
+    cons_diag_line_puts(&l, "\n");
+    return cons_diag_line_emit_serial(&l);
+}
+
 static void demux_frame_locked(struct p9_client *c, size_t len) {
     u32 size; u8 type; u16 tag;
     c->frames_rx++;                // #210: every frame that reached the demux
@@ -696,19 +710,11 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
         // living mechanism accounts for — a misroute, tag corruption, or a
         // genuine loss surfacing. Zero on every healthy boot (the full
         // suite, death flows included, is the witness). Bounded to the
-        // first few per client so a storm cannot flood the console (uart
-        // TX is lockless-bounded and cons never re-enters c->lock, so
-        // printing lock-held is safe).
+        // first few per client so a storm cannot flood the console (the push
+        // into its ring never waits and takes only leaf locks, so printing
+        // lock-held is safe).
         c->demux_orphan++;
-        if (c->demux_orphan <= 4) {
-            uart_puts("9p: ownerless frame tag=");
-            uart_putdec(tag);
-            uart_puts(" type=");
-            uart_putdec(type);
-            uart_puts(" orphans=");
-            uart_putdec(c->demux_orphan);
-            uart_puts("\n");
-        }
+        if (c->demux_orphan_told < 4 && say_ownerless(tag, type, c->demux_orphan)) c->demux_orphan_told++;
         struct p9_dispatch_result discard;
         (void)p9_session_dispatch_rmsg(&c->session, c->transport.recv_buf,
                                        len, &discard);

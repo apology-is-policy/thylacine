@@ -17,7 +17,7 @@ hazards: []
 abis: [abi-caps]
 design: ["docs/POWER-DESIGN.md"]
 created: 2026-12-24
-updated: 2026-12-25
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -117,10 +117,26 @@ the while. The count can rise from 0 for a few seconds: a child refused with
 ### The last lines reach the wire
 
 `off` ends the machine with whatever the console's ring still holds, and that is where
-the driver's last line lies. So `finish` empties the ring (`cons_kernel_flush`,
-[[sub-kernel-cons]]), writes its own line past it and waits for the UART. It takes no
-writer role, since the wait for that has no bound, so its line can stand inside another
-writer's. A wire that nobody reads ends each of the two waits after 50 ms.
+the driver's last line lies. So `finish` puts its own line behind that as one push
+(`tell`, with a `cons_diag_line`), empties the ring (`cons_kernel_flush`,
+[[sub-kernel-cons]]) and waits for the UART. Other programs still write then: init tells
+of the file server's end. With `uart_puts` past the ring their bytes got in between the
+kernel's (2026-12-27, once in some 40 switch-offs). `tell` takes no writer role, since the
+wait for that has no bound. So its line can stand between two chunks of a program's write
+(512 bytes, or fewer up to a line's end), but nothing can stand inside the line.
+
+A full ring is no sign that nobody reads: a program that has just written much leaves one on
+a slow wire. So `tell` waits for what lies in it and tries once more. The line goes past the
+ring only when the wire takes nothing, or not all of that in two seconds, or when programs
+have filled the ring again at once. After the line the same wait goes only as far as the
+line itself, whatever is written behind it.
+
+With nobody at the wire and room in the ring that costs two waits of 50 ms. With a full ring
+it is one more, and 20 ms for each character of the line, about half a second. A slow wire has
+two seconds each time. What an open episode ([[sub-kernel-cons]]) still keeps back is not in
+the ring and is not waited for. The witnesses are `power.words` for a wire that nobody reads
+and `power.slow_wire` for one that is read slowly, behind a full ring too, one that
+programs write to all the time, and one that would need four seconds.
 
 ### Why a hangup waits for the end of the start
 

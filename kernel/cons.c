@@ -566,6 +566,7 @@ struct cons_tx {
     u32         head;                  // next byte to hand the FIFO
     u32         tail;                  // next slot to fill
     u32         count;
+    u64         gone;                  // bytes that have left it, ever
     bool        armed;                 // the IRQ-driven path is live (post-GIC)
     bool        writing;               // the writer role (one cons_output_write)
     u32         dropped;               // overrun + deadline drops (diagnostic)
@@ -600,6 +601,7 @@ static void cons_tx_drain_locked(void) {
     while (tx_count_load() != 0u) {
         if (!uart_tx_try_putc((char)g_cons_tx.ring[g_cons_tx.head])) break;  // FIFO full
         g_cons_tx.head = (g_cons_tx.head + 1u) & (CONS_TX_RING_SIZE - 1u);
+        g_cons_tx.gone++;
         tx_count_store(tx_count_load() - 1u);
     }
     uart_tx_irq_set_enabled(tx_count_load() != 0u);
@@ -745,18 +747,35 @@ bool cons_tx_claimed_for_dump(void) {
 // between the byte-by-byte uart_putc calls of the direct-path "Thylacine boot OK"
 // banner and TEAR that tooling-ABI line (TOOLING.md section 10; a torn banner =
 // a false boot-failure, the #74 gate-blindness class). Draining the ring to the
-// wire before the banner closes that window. Bounded: each iteration drains >= 1
-// FIFO or the ring is empty, and a wait that runs out ends it, since nobody reads
-// then. Blocking-lock is safe: the ring lock is held for one FIFO's worth.
-static void cons_tx_flush(void) {
+// wire before the banner closes that window. Blocking-lock is safe: the ring lock
+// is held for one FIFO's worth.
+//
+// `all`: until the ring is empty, for a caller that holds the writer role. Without it,
+// until what lies in the ring now has left it, whatever is written behind that. True
+// when that is so.
+//
+// A wait that runs out does not say that nobody reads: on a wire of finite speed the
+// TX interrupt keeps the FIFO full while the ring has bytes. Nobody reads when nothing
+// has left the ring from one wait to the next.
+#define CONS_TX_FLUSH_MAX_NS (2ull * 1000ull * 1000ull * 1000ull)   // a full ring at 115200 baud takes 0.7 s
+static bool cons_tx_flush(bool all) {
+    const u64 begun = timer_now_ns();
+    u64 upto = 0, last = 0;
+    bool full = false;                       // the last wait ran out
     for (u32 i = 0; i < CONS_TX_RING_SIZE + 1u; i++) {
         irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
-        cons_tx_drain_locked();          // ring -> FIFO (as much as fits) + TXIM re-eval
-        bool empty = (tx_count_load() == 0u);
+        if (i == 0) upto = g_cons_tx.gone + tx_count_load();
+        cons_tx_drain_locked();              // ring -> FIFO (as much as fits) + TXIM re-eval
+        const u64 gone = g_cons_tx.gone;
+        const bool done = tx_count_load() == 0u || (!all && gone >= upto);
         spin_unlock_irqrestore(&g_cons_tx.lock, s);
-        if (empty) return;
-        if (!uart_tx_drain_sync()) return;   // FIFO full -> wait it out, then drain more
+        if (done) return true;
+        if (full && gone == last) return false;
+        if (timer_now_ns() - begun >= CONS_TX_FLUSH_MAX_NS) return false;
+        last = gone;
+        full = !uart_tx_drain_sync();        // FIFO full -> wait it out, then drain more
     }
+    return false;
 }
 
 // Push a UNIT of `n` bytes under ONE lock hold (ARCH 23.5.2 "UNIT ATOMICITY").
@@ -927,13 +946,13 @@ static void cons_tx_role_release(void) {
 // note never ends this park: a diagnostic line is not the call's to abandon.
 bool cons_kernel_writer_begin(void) {
     if (cons_tx_role_acquire(false) != 0) return false;
-    cons_tx_flush();
+    (void)cons_tx_flush(true);
     return true;
 }
 
 void cons_kernel_writer_end(void) { cons_tx_role_release(); }
 
-void cons_kernel_flush(void) { cons_tx_flush(); }
+bool cons_kernel_flush(void) { return cons_tx_flush(false); }
 
 #ifdef KERNEL_TESTS
 // #75 test hook -- the release half of cons_test_tx_role_hold.
@@ -963,6 +982,7 @@ u32 cons_test_tx_ring_free(u32 n, bool wake) {
     u32 have  = tx_count_load();
     u32 freed = (n < have) ? n : have;
     g_cons_tx.head = (g_cons_tx.head + freed) & (CONS_TX_RING_SIZE - 1u);
+    g_cons_tx.gone += freed;
     tx_count_store(have - freed);
     uart_tx_irq_set_enabled(tx_count_load() != 0u);
     spin_unlock_irqrestore(&g_cons_tx.lock, s);
@@ -1254,8 +1274,7 @@ void cons_diag_line_puthex64(struct cons_diag_line *l, u64 v) {
     for (int i = 60; i >= 0; i -= 4) cons_diag_line_putc(l, (u8)hexdigits[(v >> i) & 0xF]);
 }
 
-bool cons_diag_line_emit(struct cons_diag_line *l) {
-    if (!l || l->len == 0u) return true;
+static bool cons_diag_line_push(struct cons_diag_line *l, bool screen) {
     // A truncated line still ends as a line: the two reserved bytes take the
     // terminator, so the next writer's output never joins it; the truncation
     // is visible as the missing tail, not as a joined line. A dangling CR from
@@ -1264,17 +1283,48 @@ bool cons_diag_line_emit(struct cons_diag_line *l) {
         if (l->buf[l->len - 1u] == (u8)'\r') l->len--;
         l->buf[l->len++] = (u8)'\r';
         l->buf[l->len++] = (u8)'\n';
+        l->truncated = false;
     }
-    cons_drain_tap_bulk(l->buf, l->len);
+    if (screen) cons_drain_tap_bulk(l->buf, l->len);
     // The push is ALL-OR-NOTHING, so a full ring drops the whole unit. Report
     // it: a caller that spent a one-shot latch or a bounded budget on this
     // line needs to know the line never landed, or its instrument silently
     // under-reports and still reads as a measurement.
     bool landed = cons_tx_push_bulk(l->buf, l->len, true) == l->len;
     if (landed) cons_tx_kick();
+    return landed;
+}
+
+static void cons_diag_line_empty(struct cons_diag_line *l) {
     l->len = 0u;
     l->truncated = false;
+}
+
+bool cons_diag_line_emit(struct cons_diag_line *l) {
+    if (!l || l->len == 0u) return true;
+    const bool landed = cons_diag_line_push(l, true);
+    cons_diag_line_empty(l);
     return landed;
+}
+
+bool cons_diag_line_emit_serial(struct cons_diag_line *l) {
+    if (!l || l->len == 0u) return true;
+    const bool landed = cons_diag_line_push(l, false);
+    cons_diag_line_empty(l);
+    return landed;
+}
+
+void cons_diag_line_say(struct cons_diag_line *l) {
+    if (!l || l->len == 0u) return;
+    for (int go = 0; go < 2; go++) {
+        if (cons_diag_line_push(l, false)) {
+            cons_diag_line_empty(l);
+            return;
+        }
+        if (!cons_kernel_flush()) break;
+    }
+    for (u32 i = 0; i < l->len; i++) uart_putc((char)l->buf[i]);
+    cons_diag_line_empty(l);
 }
 
 // Stage one echoed/output byte into `echo[*necho]`, applying ONLCR (NL -> CR NL).

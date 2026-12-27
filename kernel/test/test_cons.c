@@ -885,6 +885,33 @@ void test_cons_log_off_the_screen(void) {
     TEST_ASSERT(w[APART] == 5 && w[QUIET] == 5 && w[COOKED] == 3, "each write is reported whole");
 }
 
+// A line of the kernel's that is for the serial log alone, and one for both.
+void test_cons_line_for_the_serial_side(void) {
+    static const char text[] = "cons: a line for the serial log\n";
+    const u32 n = sizeof text;                  // its line end is two bytes, and there is no NUL
+    u8 bytes[64];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_test_reset();
+    const int opened = cons_drain_open();
+    const u32 before = cons_test_drain_count();
+    cons_diag_line_puts(&l, text);
+    cons_diag_line_say(&l);
+    const u32 said = cons_test_drain_count() - before, left = l.len;
+    cons_diag_line_puts(&l, text);
+    const bool landed = cons_diag_line_emit_serial(&l);
+    const u32 serial = cons_test_drain_count() - before;
+    cons_diag_line_puts(&l, text);
+    const bool both = cons_diag_line_emit(&l);
+    const u32 tapped = cons_test_drain_count() - before;
+    cons_drain_close();
+    cons_test_reset();
+    TEST_EXPECT_EQ(opened, 0, "the screen's side is there");
+    TEST_ASSERT(landed && both && left == 0 && l.len == 0, "each line went out, and the next one starts empty");
+    TEST_ASSERT(said == 0 && serial == 0, "neither is on the screen");
+    TEST_EXPECT_EQ(tapped, n, "where the third one is");
+}
+
 // Whoever carries a shutdown through speaks to the person in front of the screen
 // (docs/POWER-DESIGN.md section 5): with line ends of its own, on both media, and whole on
 // the screen though nobody takes from the serial line. The rest of the log stays off it.

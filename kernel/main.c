@@ -176,9 +176,15 @@ bool boot_mark_complete(void) {
     // was measured in; on TCG it is the virtual-clock elapsed, comparable
     // run-to-run. Printed BEFORE the banner so the "Thylacine boot OK" tooling
     // ABI line (TOOLING.md section 10) stays a clean standalone line.
-    uart_puts("boot-ms: ");
-    uart_putdec(timer_now_ns() / 1000000ull);
-    uart_puts("\n");
+    // Each line is one push into the ring. The role keeps programs' writes out, but
+    // not what is pushed without it: an echo, or a diagnostic line on another CPU.
+    u8 bytes[CONS_DIAG_LINE_MAX];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, "boot-ms: ");
+    cons_diag_line_putdec(&l, timer_now_ns() / 1000000ull);
+    cons_diag_line_puts(&l, "\n");
+    cons_diag_line_say(&l);
     // TI-4d work-conservation summary for the boot itself: how much idle time
     // was spent parked WHILE work was queued elsewhere (a steal/handoff gap).
     // This is THE diagnostic for the tickless boot regression -- a large
@@ -188,31 +194,32 @@ bool boot_mark_complete(void) {
     // live counters; this is the boot-window snapshot the ci-gate can grep.
     struct sched_wc_stats wc;
     sched_wc_stats(&wc);
-    uart_puts("boot-wc: parks=");
-    uart_putdec(wc.park_events);
-    uart_puts(" idle_ms=");
-    uart_putdec(wc.idle_ns / 1000000ull);
-    uart_puts(" starved=");
-    uart_putdec(wc.starved_events);
-    uart_puts(" starved_ms=");
-    uart_putdec(wc.starved_ns / 1000000ull);
-    uart_puts(" max_ms=");
-    uart_putdec(wc.max_starved_ns / 1000000ull);
+    cons_diag_line_puts(&l, "boot-wc: parks=");
+    cons_diag_line_putdec(&l, wc.park_events);
+    cons_diag_line_puts(&l, " idle_ms=");
+    cons_diag_line_putdec(&l, wc.idle_ns / 1000000ull);
+    cons_diag_line_puts(&l, " starved=");
+    cons_diag_line_putdec(&l, wc.starved_events);
+    cons_diag_line_puts(&l, " starved_ms=");
+    cons_diag_line_putdec(&l, wc.starved_ns / 1000000ull);
+    cons_diag_line_puts(&l, " max_ms=");
+    cons_diag_line_putdec(&l, wc.max_starved_ns / 1000000ull);
     // The tickless subset is the regression signal -- starved parks here can run
     // to the backstop (the periodic remainder ends at the next <=1ms tick).
-    uart_puts(" | tickless: parks=");
-    uart_putdec(wc.tickless_parks);
-    uart_puts(" starved=");
-    uart_putdec(wc.tickless_starved_events);
-    uart_puts(" starved_ms=");
-    uart_putdec(wc.tickless_starved_ns / 1000000ull);
-    uart_puts(" max_ms=");
-    uart_putdec(wc.tickless_max_starved_ns / 1000000ull);
-    uart_puts(" wake-ipi=");
-    uart_putdec(wc.tickless_ipi_wakes);
-    uart_puts(" wake-oneshot=");
-    uart_putdec(wc.tickless_oneshot_wakes);
-    uart_puts("\n");
+    cons_diag_line_puts(&l, " | tickless: parks=");
+    cons_diag_line_putdec(&l, wc.tickless_parks);
+    cons_diag_line_puts(&l, " starved=");
+    cons_diag_line_putdec(&l, wc.tickless_starved_events);
+    cons_diag_line_puts(&l, " starved_ms=");
+    cons_diag_line_putdec(&l, wc.tickless_starved_ns / 1000000ull);
+    cons_diag_line_puts(&l, " max_ms=");
+    cons_diag_line_putdec(&l, wc.tickless_max_starved_ns / 1000000ull);
+    cons_diag_line_puts(&l, " wake-ipi=");
+    cons_diag_line_putdec(&l, wc.tickless_ipi_wakes);
+    cons_diag_line_puts(&l, " wake-oneshot=");
+    cons_diag_line_putdec(&l, wc.tickless_oneshot_wakes);
+    cons_diag_line_puts(&l, "\n");
+    cons_diag_line_say(&l);
     // ARCH 8.12 audit F8: the kernel-stack bound that sized this chunk is
     // STATIC and has 797 unfollowed indirect edges under it, so it is a LOWER
     // bound. The runtime watermark is the other side of that question, and an
@@ -230,17 +237,19 @@ bool boot_mark_complete(void) {
     {
         int   kpid = 0, ktid = 0;
         u32   kpeak = proc_kstack_peak_system(&kpid, &ktid);
-        uart_puts("boot-kstack: peak=");
-        uart_putdec(kpeak);
-        uart_puts(" usable=");
-        uart_putdec((u64)THREAD_KSTACK_SIZE);
-        uart_puts(" pid=");
-        uart_putdec((u64)kpid);
-        uart_puts(" tid=");
-        uart_putdec((u64)ktid);
-        uart_puts("\n");
+        cons_diag_line_puts(&l, "boot-kstack: peak=");
+        cons_diag_line_putdec(&l, kpeak);
+        cons_diag_line_puts(&l, " usable=");
+        cons_diag_line_putdec(&l, (u64)THREAD_KSTACK_SIZE);
+        cons_diag_line_puts(&l, " pid=");
+        cons_diag_line_putdec(&l, (u64)kpid);
+        cons_diag_line_puts(&l, " tid=");
+        cons_diag_line_putdec(&l, (u64)ktid);
+        cons_diag_line_puts(&l, "\n");
+        cons_diag_line_say(&l);
     }
-    uart_puts("Thylacine boot OK\n");
+    cons_diag_line_puts(&l, "Thylacine boot OK\n");
+    cons_diag_line_say(&l);
     if (held) cons_kernel_writer_end();
     power_machine_up();
     return true;
