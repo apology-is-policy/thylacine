@@ -258,38 +258,45 @@ static void check_root(const char *name, int search, const char *prog, int flags
                        const unsigned long long *caps, int want, int sent, int group) {
     int before[256]; memcpy(before, handles, sizeof before);
     posix_spawn_file_actions_t fa = { .__actions = head };
-    posix_spawnattr_t attr = { .__flags = flags, .__pgrp = group > 0 ? group : 0 };
-    int set = root == UNASKED ? 0 : posix_spawnattr_setroot_np(&attr, root);
-    if (caps) set |= posix_spawnattr_setcaps_np(&attr, *caps);
-    pid_t pid = -123;
-    char *argv[] = { "child", NULL }, *envp[] = { "K=v", NULL };
-    int r = (search ? pouch_spawnp_under_test : pouch_spawn_under_test)(&pid, prog, &fa, &attr, argv, envp);
-    int ok = !set && attr.__flags == flags && r == want && calls == sent && pid == (want ? -123 : 42) &&
-        !memcmp(before, handles, sizeof before) && (sent || !opens);
-    if (sent) ok &= got_root == root && got_group == group && got_caps == (caps ? *caps : ~0ULL) &&
-        !strcmp(got_env, "K=v");
-    printf("%s %s: result=%d spawn=%d opens=%d root=%d group=%d caps=%llx\n", ok ? "PASS" : "FAIL",
-           name, r, calls, opens, got_root, got_group, got_caps);
-    fails += !ok;
+    for (int first = 0; first < 2; first++) {
+        posix_spawnattr_t attr = { .__flags = flags, .__pgrp = group > 0 ? group : 0 };
+        int set = 0;
+        if (first && caps) set |= posix_spawnattr_setcaps_np(&attr, *caps);
+        if (root != UNASKED) set |= posix_spawnattr_setroot_np(&attr, root);
+        if (!first && caps) set |= posix_spawnattr_setcaps_np(&attr, *caps);
+        pid_t pid = -123;
+        char *argv[] = { "child", NULL }, *envp[] = { "K=v", NULL };
+        got_root = UNASKED; got_group = -1; got_caps = 0; calls = opens = 0;
+        int r = (search ? pouch_spawnp_under_test : pouch_spawn_under_test)(&pid, prog, &fa, &attr, argv, envp);
+        int ok = !set && attr.__flags == flags && r == want && calls == sent && pid == (want ? -123 : 42) &&
+            !memcmp(before, handles, sizeof before) && (sent || !opens);
+        if (sent) ok &= got_root == root && got_group == group && got_caps == (caps ? *caps : ~0ULL) &&
+            !strcmp(got_env, "K=v");
+        printf("%s %s: result=%d spawn=%d opens=%d root=%d group=%d caps=%llx\n", ok ? "PASS" : "FAIL",
+               name, r, calls, opens, got_root, got_group, got_caps);
+        fails += !ok;
+    }
 }
-/* `root`: as above. The account is asked for before the root or after it, which is the same. */
+/* `root`: as above. The account is asked for before the root or after it, which is the same, and each
+ * once more for a child that keeps no capability, which is asked for first, as a browser does it. */
 static void check_account(const char *name, int search, const char *prog, int flags, int account, unsigned long long incarnation,
                           int root, int want, int sent) {
     int before[256]; memcpy(before, handles, sizeof before);
     posix_spawn_file_actions_t fa = { .__actions = head };
-    for (int first = 0; first < 2; first++) {
+    for (int way = 0; way < 4; way++) {
+        int first = way & 1, cut = way & 2;
         posix_spawnattr_t attr = { .__flags = flags, .__pgrp = flags ? LIVE_GROUP : 0 };
-        int set = 0;
+        int set = cut ? posix_spawnattr_setcaps_np(&attr, 0) : 0;
         if (first && root != UNASKED) set |= posix_spawnattr_setroot_np(&attr, root);
         set |= posix_spawnattr_setaccount_np(&attr, account, incarnation);
         if (!first && root != UNASKED) set |= posix_spawnattr_setroot_np(&attr, root);
         pid_t pid = -123;
         char *argv[] = { "child", NULL }, *envp[] = { "K=v", NULL };
-        got_root = UNASKED; got_group = got_account = -1; got_incarnation = got_caps = 0; calls = opens = 0;
+        got_root = UNASKED; got_group = got_account = -1; got_incarnation = 0; got_caps = 1; calls = opens = 0;
         int r = (search ? pouch_spawnp_under_test : pouch_spawn_under_test)(&pid, prog, &fa, &attr, argv, envp);
         int ok = !set && attr.__flags == flags && r == want && calls == sent && pid == (want ? -123 : 42) &&
             !memcmp(before, handles, sizeof before) && (sent || !opens);
-        if (sent) ok &= got_account == account && got_incarnation == incarnation && got_caps == ~0ULL && !strcmp(got_env, "K=v");
+        if (sent) ok &= got_account == account && got_incarnation == incarnation && got_caps == (cut ? 0 : ~0ULL) && !strcmp(got_env, "K=v");
         if (!want) ok &= got_root == root && got_group == (flags ? LIVE_GROUP : -1);
         printf("%s %s: result=%d spawn=%d opens=%d account=%d of %llx root=%d group=%d\n", ok ? "PASS" : "FAIL",
                name, r, calls, opens, got_account, got_incarnation, got_root, got_group);
@@ -446,6 +453,9 @@ int main(void) {
     reset(); handles[0] = DIRECTORY; check_root("number-0-is-a-root-too", 0, "/child", 0, 0, NULL, 0, 1, -1);
     reset(); check_root("root-and-group", 0, "/child", POSIX_SPAWN_SETPGROUP, 9, &some, 0, 1, LIVE_GROUP);
     reset(); check_root("no-root-and-group", 0, "/child", POSIX_SPAWN_SETPGROUP, NO_ROOT, NULL, 0, 1, 0);
+    reset(); check_root("a-program-with-a-slash-is-not-searched", 1, "/child", 0, NO_ROOT, &none, 0, 1, -1);
+    reset(); handles[70] = DIRECTORY; check_root("a-high-number-is-a-root-too", 0, "/child", 0, 70, NULL, 0, 1, -1);
+    reset(); check_root("a-root-and-a-group-with-nobody-in-it", 0, "/child", POSIX_SPAWN_SETPGROUP, 9, &none, EPERM, 1, 501);
     reset(); search_path = "/bin"; strcpy(found, "/bin/prog");
     check_root("root-of-a-searched-program", 1, "prog", 0, 9, NULL, 0, 1, -1);
     reset(); path_action(FDOP_OPEN, 1, "f");

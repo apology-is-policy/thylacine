@@ -15,6 +15,8 @@ the rest of its user's programs go on. The kernel counts a child where its spawn
       meant (ESTALE) are refused by the spawn, after them: the call that would say so earlier
       counts as a look at the account, and takes a waiting change of level from who polls it.
 
+      The attribute's size and that of its capability mask are asserted here.
+
 Witnesses: pouch-hello-spawn's test 7; tools/test-pouch-spawn-order.py.
 
 diff -ruN a/include/spawn.h b/include/spawn.h
@@ -31,9 +33,9 @@ diff -ruN a/include/spawn.h b/include/spawn.h
  } posix_spawnattr_t;
  
  typedef struct {
-@@ -86,6 +88,11 @@
- /* The child's capabilities: those of the caller's that are in the mask, and never one that
-  * only an elevation gives. */
+@@ -92,6 +94,11 @@
+  * elevation gives does not cross, unless the caller's scope passes its powers on to children
+  * (IMPERIUM 11.4): so name what the child may have, not what it may not. */
  int posix_spawnattr_setcaps_np(posix_spawnattr_t *, unsigned long long);
 +/* The memory account the child is born under, in place of the caller's: the handle that the
 + * caller holds of it, and its incarnation, both as the kernel gave them when it was made
@@ -107,7 +109,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
   */
  #define _GNU_SOURCE
  #include <spawn.h>
-@@ -50,8 +51,9 @@
+@@ -50,8 +51,12 @@
  
  /* A refused env tail returns -T_E_*; check-spawn-args-mirrors.py holds those
   * to the Linux values asserted here, so the value is this libc's errno. */
@@ -116,10 +118,13 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
 +_Static_assert(E2BIG == 7 && EBADF == 9 && ENOMEM == 12 && EFAULT == 14 && ENOTDIR == 20 && EINVAL == 22,
 +	"T_E_2BIG / T_E_BADF / T_E_NOMEM / T_E_FAULT / T_E_NOTDIR / T_E_INVAL must equal this libc's errnos");
 +_Static_assert(ESTALE == 116, "T_E_STALE must equal this libc's errno");
++/* The attributes of our own stand in what was padding: programs are built against this size. */
++_Static_assert(sizeof(posix_spawnattr_t) == 336 && sizeof(((posix_spawnattr_t *)0)->__caps) == 8,
++	"posix_spawnattr_t keeps musl's size and its whole capability mask");
  
  /* The largest child-fd slot a file_action may target. A file_action that
   * targets a higher slot (very unusual) fails EBADF rather than silently
-@@ -196,6 +198,14 @@
+@@ -196,6 +201,14 @@
  		int root_ec = pspawn_judge_root(attr->__root, fa);
  		if (root_ec) return root_ec;
  	}
@@ -134,16 +139,16 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  
  	int source_ec = pspawn_validate_sources(fa);
  	if (source_ec) return source_ec;
-@@ -361,7 +371,7 @@
- 	/* --- the spawn. cap_mask = ~0 -> inherit all caps (the kernel intersects
- 	 * with the parent's, stripping elevation-only per I-2). All other fields
+@@ -362,7 +375,7 @@
+ 	 * with the parent's, stripping what only an elevation gives and the scope
+ 	 * does not pass on, I-2 and I-25). All other fields
  	 * zero: perm_flags 0, identity/allowance inherit. The env tail is always
 -	 * announced; a cwd tail goes before it, a root and a job tail after it.
 +	 * announced; a cwd tail goes before it, an account, a root and a job tail after it.
  	 * `path` goes as it is: the kernel joins a relative one to the child's cwd
  	 * itself, or to the caller's own when the child has a root of its own. --- */
  	struct pouch_spawn_rec rec;
-@@ -392,6 +402,15 @@
+@@ -393,6 +406,15 @@
  	};
  	memcpy(tail, &env, sizeof env);
  	tail += sizeof env;

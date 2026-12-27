@@ -20,7 +20,7 @@ p.add_argument('--mutant', choices=['close', 'query', 'legacy', 'flags', 'self-f
     'listener', 'cwd-tail', 'cwd-open', 'cwd-probe', 'cwd-join', 'search-cwd', 'search-probe',
     'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session', 'close-cancellable', 'close-forgotten', 'probe-cancellable',
     'root-tail', 'root-bit', 'root-place', 'root-step', 'root-none', 'root-zero', 'root-unasked', 'root-chdir', 'root-late',
-    'caps-unasked', 'caps-ignored', 'setroot-below', 'setroot-forgets', 'setroot-alone', 'setcaps-alone',
+    'caps-unasked', 'caps-ignored', 'setroot-below', 'setroot-forgets', 'setroot-alone', 'setcaps-alone', 'setroot-cuts', 'setaccount-cuts', 'caps-or-account', 'root-narrow', 'root-group', 'search-slash',
     'account-tail', 'account-bit', 'account-place', 'account-gap', 'account-late', 'account-born', 'account-unasked', 'account-childs',
     'setaccount-below', 'setaccount-unborn', 'setaccount-forgets', 'setaccount-alone'])
 a = p.parse_args()
@@ -75,6 +75,12 @@ if a.mutant:
         'setroot-forgets': ('attr->__more |= POUCH_SPAWNATTR_ROOT;', ''),
         'setroot-alone': ('attr->__more |= POUCH_SPAWNATTR_ROOT;', 'attr->__flags |= 1 << 8; attr->__more |= POUCH_SPAWNATTR_ROOT;'),
         'setcaps-alone': ('attr->__more |= POUCH_SPAWNATTR_CAPS;', 'attr->__more = POUCH_SPAWNATTR_CAPS;'),
+        'setroot-cuts': ('attr->__more |= POUCH_SPAWNATTR_ROOT;', 'attr->__more = (attr->__more & ~POUCH_SPAWNATTR_CAPS) | POUCH_SPAWNATTR_ROOT;'),
+        'setaccount-cuts': ('attr->__more |= POUCH_SPAWNATTR_ACCOUNT;', 'attr->__more = (attr->__more & ~POUCH_SPAWNATTR_CAPS) | POUCH_SPAWNATTR_ACCOUNT;'),
+        'caps-or-account': ('more & POUCH_SPAWNATTR_CAPS ? attr->__caps : ~0ULL', '(more & POUCH_SPAWNATTR_CAPS) && !(more & POUCH_SPAWNATTR_ACCOUNT) ? attr->__caps : ~0ULL'),
+        'root-narrow': ('.root_fd = (unsigned int)attr->__root }', '.root_fd = (unsigned int)attr->__root & 63 }'),
+        'root-group': ('if (ec == EACCES && in_group && attr->__pgrp &&', 'if (ec == EACCES && in_group && attr->__pgrp && !(more & POUCH_SPAWNATTR_ROOT) &&'),
+        'search-slash': ('return posix_spawn(res, file, fa, attr, argv, envp);', 'return posix_spawn(res, file, fa, 0, argv, envp);'),
         'account-tail': ('memcpy(tail, &account, sizeof account);', '(void)account;'),
         'account-bit': ('sa->ext_flags |= POUCH_SPAWN_EXT_ACCOUNT;', ''),
         'account-place': ('tail += sizeof account;', ''),
@@ -113,6 +119,9 @@ for header in ['<spawn.h>', '"syscall.h"', '"fdop.h"', '"_pouch_process.h"', '"_
 # The host's ESTALE has another value.
 assert text.count('_Static_assert(ESTALE == 116,') == 1
 text = text.replace('_Static_assert(ESTALE == 116,', '_Static_assert(ESTALE > 0,')
+# The harness has an attribute of its own, with none of the other fields.
+assert text.count('_Static_assert(sizeof(posix_spawnattr_t) == 336') == 1
+text = text.replace('_Static_assert(sizeof(posix_spawnattr_t) == 336', '_Static_assert(sizeof(posix_spawnattr_t) > 0')
 (a.output / 'spawn-under-test.c').write_text(text)
 (a.output / 'spawnp-under-test.c').write_text(search_text)
 for n, t in setter_text.items():

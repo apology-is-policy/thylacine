@@ -16,6 +16,9 @@ meaning of each refusal written a second time. Two attributes, in the manner of 
       group's. A CHDIR beside a root (EINVAL) and a number that holds nothing (EBADF) are
       refused before a file action opens or truncates anything.
 
+  src/env/_pouch_env.c           A comment only: without /env the environ is no empty one, it
+      stays the envp on the stack. A child without a root knows all that it was sent.
+
 Witnesses: pouch-hello-spawn's test 6; tools/test-pouch-spawn-order.py.
 
 diff -ruN a/include/spawn.h b/include/spawn.h
@@ -33,22 +36,40 @@ diff -ruN a/include/spawn.h b/include/spawn.h
  } posix_spawnattr_t;
  
  typedef struct {
-@@ -74,6 +77,15 @@
+@@ -74,6 +77,21 @@
  #if defined(_BSD_SOURCE) || defined(_GNU_SOURCE)
  int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *__restrict, const char *__restrict);
  int posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *, int);
 +
 +/* The child's root: the directory the caller holds open at this number when it spawns,
 + * whatever the file actions put there for the child; -1 for no root at all, and then the
-+ * child can name nothing and keeps to what it was handed (BROWSER-IPC-DESIGN section 10).
-+ * The program is looked up in the caller's tree, and so are the paths of the actions. */
++ * child can name nothing and keeps to what it was handed (BROWSER-IPC-DESIGN section 10):
++ * it starts no children, runs no code out of a file, and ends with its parent. What it was
++ * handed includes the environment, all of it: who wants it to know none passes none.
++ * The program is looked up in the caller's tree, and so are the paths of the actions; a
++ * CHDIR among them is EINVAL, since the child stands at its root. The interpreter that a
++ * program names is looked up by the child, in its own tree: without it the spawn has worked
++ * and the child ends with status 1. */
 +int posix_spawnattr_setroot_np(posix_spawnattr_t *, int);
-+/* The child's capabilities: those of the caller's that are in the mask, and never one that
-+ * only an elevation gives. */
++/* The child's capabilities: those of the caller's that are in the mask. One that only an
++ * elevation gives does not cross, unless the caller's scope passes its powers on to children
++ * (IMPERIUM 11.4): so name what the child may have, not what it may not. */
 +int posix_spawnattr_setcaps_np(posix_spawnattr_t *, unsigned long long);
  #endif
  
  #ifdef __cplusplus
+diff -ruN a/src/env/_pouch_env.c b/src/env/_pouch_env.c
+--- a/src/env/_pouch_env.c
++++ b/src/env/_pouch_env.c
+@@ -48,7 +48,7 @@
+ hidden void __pouch_env_init(void)
+ {
+ 	DIR *d = opendir("/env");
+-	if (!d) return;                     /* no /env -> empty environ, as before */
++	if (!d) return;     /* no /env (a child without a root has none): the stack's envp stays */
+ 
+ 	char **arr = NULL;
+ 	size_t n = 0, cap = 0;
 diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
 --- a/src/internal/_pouch_process.h
 +++ b/src/internal/_pouch_process.h
@@ -147,9 +168,13 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  
  	int source_ec = pspawn_validate_sources(fa);
  	if (source_ec) return source_ec;
-@@ -339,8 +361,9 @@
+@@ -337,10 +359,12 @@
+ 	}
+ 
  	/* --- the spawn. cap_mask = ~0 -> inherit all caps (the kernel intersects
- 	 * with the parent's, stripping elevation-only per I-2). All other fields
+-	 * with the parent's, stripping elevation-only per I-2). All other fields
++	 * with the parent's, stripping what only an elevation gives and the scope
++	 * does not pass on, I-2 and I-25). All other fields
  	 * zero: perm_flags 0, identity/allowance inherit. The env tail is always
 -	 * announced; a cwd tail goes before it and a job tail after it. `path` goes
 -	 * as it is: the kernel joins a relative one to the child's cwd itself. --- */
@@ -159,7 +184,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  	struct pouch_spawn_rec rec;
  	memset(&rec, 0, sizeof rec);
  	struct pouch_spawn_args *sa = &rec.args;
-@@ -352,7 +375,7 @@
+@@ -352,7 +376,7 @@
  	sa->argv_data_len = (unsigned int)argv_len;
  	sa->argc          = argc;
  	sa->fd_count      = fd_count;
@@ -168,7 +193,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  	sa->ext_flags     = POUCH_SPAWN_EXT_ENV;
  	if (dir.path[0]) {
  		struct pouch_spawn_ext_cwd cwd = {
-@@ -361,14 +384,22 @@
+@@ -361,14 +385,22 @@
  		};
  		sa->ext_flags |= POUCH_SPAWN_EXT_CWD;
  		memcpy(tail, &cwd, sizeof cwd);
@@ -193,7 +218,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  	if (in_group) {
  		struct pouch_spawn_ext_job job = { .pgid = (unsigned int)attr->__pgrp };
  		sa->ext_flags |= POUCH_SPAWN_EXT_JOB;
-@@ -385,7 +416,8 @@
+@@ -385,7 +417,8 @@
  		 * and for a group nobody in this session is in, which POSIX calls EPERM
  		 * (setpgid here says so too). The program is judged first, so if its file
  		 * may be opened to be run, it was the group; the two refusals that open

@@ -41,6 +41,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/random.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thyla/account.h>
@@ -53,6 +54,8 @@ extern char **environ;
 #define PHS_SYS_ACCOUNT 140
 #define PHS_BUDGET (16ull << 20)
 // A mapping whose pages are there at once (SYS_BURROW_ATTACH): the kernel can refuse it with a number.
+// CAP_CSPRNG_READ (kernel/include/thylacine/caps.h), which joey gives this program: without it getrandom() is refused.
+#define PHS_CAP_RANDOM (1ull << 2)
 #define PHS_SYS_BURROW_ATTACH 37
 static struct t_account_rec_hdr account_head(size_t size, unsigned long long incarnation) {
 	return (struct t_account_rec_hdr){ .version = T_ACCOUNT_VERSION, .size = (unsigned)size, .incarnation = incarnation };
@@ -143,6 +146,20 @@ static pid_t root_child(const char *prog, const char *mode, int root, int lead,
 	return *rc == 0 ? pid : -1;
 }
 
+// Spawn `prog` in `mode` with the environment `envp`, in the order in which a browser asks: its
+// capabilities cut to *caps unless that is NULL, then the root `root` unless that is -3.
+static pid_t cut_child(const char *prog, const char *mode, const unsigned long long *caps, int root, char **envp, int *rc) {
+	char *av[] = { (char *)prog, (char *)mode, NULL };
+	posix_spawnattr_t at;
+	pid_t pid = -1;
+	posix_spawnattr_init(&at);
+	*rc = caps ? posix_spawnattr_setcaps_np(&at, *caps) : 0;
+	if (*rc == 0 && root != -3) *rc = posix_spawnattr_setroot_np(&at, root);
+	if (*rc == 0) *rc = posix_spawn(&pid, prog, NULL, &at, av, envp);
+	posix_spawnattr_destroy(&at);
+	return *rc == 0 ? pid : -1;
+}
+
 // Spawn this program as "counted" under the account `handle`, with no root when `alone`,
 // and beyond the account's limit when `past`.
 static pid_t counted_child(const char *prog, int handle, unsigned long long incarnation, int alone, int past, int *rc) {
@@ -223,6 +240,10 @@ int main(int argc, char **argv) {
 			if (setsid() != -1 || errno != EPERM) return 22;
 			if (setpgid(0, 0x7fffffff) != -1 || errno != EPERM) return 23;
 			return 0;
+		}
+		if (!strcmp(argv[1], "random")) {
+			unsigned char drawn[16];
+			return getrandom(drawn, sizeof drawn, 0) == (ssize_t)sizeof drawn ? 0 : 61;
 		}
 		if (!strcmp(argv[1], "bare")) {
 			if (open("/", O_RDONLY) != -1 || errno != ENOENT) return 31;
@@ -518,6 +539,24 @@ int main(int argc, char **argv) {
 		int led = !rooted[i].lead || getpgid(kid) == kid;
 		got = kid > 0 ? reap(kid, kid) : -1;
 		bad |= env_leg(got == rooted[i].want && led, rooted[i].what, got, erc);
+	}
+	// A child without a root cannot read /env, and what it was sent is on its stack all the same:
+	// it knows nothing only when nothing was sent. And capabilities are cut whatever else is asked.
+	const unsigned long long nothing = 0, random_alone = PHS_CAP_RANDOM;
+	char *marked[] = { (char *)"PHS_MARK=rich", NULL }, *unmarked[] = { NULL };
+	const struct { const char *what, *mode; const unsigned long long *caps; int root; char **envp; int want; } cut[] = {
+		{ "root none, and what it was sent", "envchk", NULL, -1, marked, ENV_MARK },
+		{ "root none, and nothing sent", "envcount", NULL, -1, unmarked, 0 },
+		{ "capabilities control: whole", "random", NULL, -3, environ, 0 },
+		{ "capabilities control: whole, without a root", "random", NULL, -1, environ, 0 },
+		{ "capabilities cut to the one that is asked for", "random", &random_alone, -1, environ, 0 },
+		{ "capabilities cut to none", "random", &nothing, -3, environ, 61 },
+		{ "capabilities cut to none, without a root", "random", &nothing, -1, environ, 61 },
+	};
+	for (unsigned i = 0; i < sizeof cut / sizeof cut[0]; i++) {
+		kid = cut_child(own, cut[i].mode, cut[i].caps, cut[i].root, cut[i].envp, &erc);
+		got = kid > 0 ? reap(kid, kid) : -1;
+		bad |= env_leg(got == cut[i].want, cut[i].what, got, erc);
 	}
 	const struct { const char *what; int root, want; } badr[] = {
 		{ "root a file", file, ENOTDIR }, { "root a number that holds nothing", 200, EBADF },

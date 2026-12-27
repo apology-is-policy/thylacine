@@ -231,7 +231,10 @@ The program and the actions' paths are looked up in the caller's tree. A CHDIR b
 number that holds nothing `EBADF`, both before an action opens or truncates anything; the second look also keeps
 the number from the temporary of an OPEN. That the descriptor is no directory is found out by the spawn
 (`ENOTDIR`). A child without a root is the kernel's confined child (BROWSER-IPC-DESIGN.md section 10); it cannot
-reach `/env`, so its `environ` is empty whatever was sent, and what it needs to know goes into its arguments.
+reach `/env`, so its `environ` stays what `exec` laid on its stack: every variable that it was sent. Who wants it to
+know none sends none; the probe has a child for each. A capability mask of 0 holds beside a root, an account and in
+any order of the setters. A program whose interpreter is not in the child's root is spawned and ends with status 1,
+since the interpreter is the child's own load.
 
 **A memory account for the child (0093).** The kernel counts a child where its spawn record says and moves no program
 that runs, so a budget has to be named at the birth. The setter keeps the handle that the caller holds of the account
@@ -249,9 +252,10 @@ tails go in the kernel's order: cwd, environment, account, root, job.
 session is in, as `SYS_SETPGID` does, and for a program the child may not run. POSIX calls the
 first `EPERM`. The kernel judges the program first, so after an `EACCES` with a group to join,
 `posix_spawn` opens the program for execution (`POUCH_OEXEC`): when that works, it was the
-group. `access()` would not do, since it reads the owner's bits alone. Two refusals the open does
-not see are called `EPERM` with the group: a mount that refuses execution, and an image the kernel
-refuses for what is in it (a segment both writable and executable, an executable stack). `setpgid`
+group. `access()` would not do, since it reads the owner's bits alone. Three refusals the open does
+not see are called `EPERM` with the group: a mount that refuses execution, an image the kernel
+refuses for what is in it (a segment both writable and executable, an executable stack), and a server
+that refuses the directory that is to be the root. `setpgid`
 and `setsid` have no second meaning to separate, and say `EPERM` for every `T_E_ACCES`.
 
 A negative group is `EINVAL` before any file action runs. That a group has ended is found out by
