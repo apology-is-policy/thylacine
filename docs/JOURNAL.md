@@ -23,6 +23,18 @@ needed the operator.
 
 ---
 
+## 2026-12-27 -- aux: the kernel's own lines on the serial wire are whole
+
+A guest that was switched off said `stratumdpower: swit ching opff`, once in some 40 times. The kernel emptied the console's ring and wrote its last line past it, while init was still telling of the file server's end.
+
+**Four forms.** The line as one push into the ring was the easy part. The flush behind it took a wait that ran out for a wire that nobody reads. That is wrong for each wire of finite speed, and nothing here could show it, since QEMU's takes bytes at once: a review read it out of the code. So a test has a wire now that takes some bytes in each wait. The second form still wrote past the ring when that stayed full, and a program that writes on keeps it full: it is parked for room and takes each byte that comes free. The third kept that room for the kernel's line, and took the way past the ring away. It also gave up on a wire that stands for a moment, where the old code had waited for each byte, and the echo of a paste could take the room. The fourth gives any wire two seconds, and remembers one that nobody reads.
+
+**The banner.** `Thylacine boot OK` went the same way past the ring. The writer role keeps programs out, not an echo or a diagnostic line of another CPU. Nobody has seen it torn; who greps for it would have called a good start a bad one.
+
+**Numbers.** Five new tests, green with four CPUs, with one, and under UBSan, where the rest of the suite is as on main. 26 planted faults, each red in its own test. The old `power.c` under the new tests is red in the two that look at the switch-off. On the Mac's guests (HVF) the suite is 3354 of 3354 in seven starts, and `ls-power`, `ls-ci`, `ls-power-session` and, with the kernel without tests, `ls-people` pass; each of nine banners and each last line is whole. `ls-power-session` had been skipped on the third form, on an image whose login starts no session, and I had counted it as run. Three reviews found four, six and seven of P3, and nothing above that.
+
+**Open.** On a wire below some 41000 baud a full ring takes longer than the two seconds that a switch-off gives it.
+
 ## 2026-12-27 -- aux: every version leaves a disk behind for the ones after it
 
 A person's disk stays when the system is replaced, so from the beta on a new system has to read what an old one wrote. A test that makes its disk with the build under test cannot see that go wrong. Each version now leaves a disk that its own guest has made and used, and `ls-kept-disk` starts every later build on all of them: an owner logs in, finds the session as it was left, opens the account with the phrase and reads the files.
