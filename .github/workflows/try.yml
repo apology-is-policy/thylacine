@@ -1,0 +1,65 @@
+# THROWAWAY: not to land. The Mac app's tests, its window's test, and that with Shift-Command-Q for J.
+name: aux-app
+on:
+  push:
+    branches: ['try/aux-app**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+  HOMEBREW_NO_AUTO_UPDATE: 1
+jobs:
+  mac:
+    name: ${{ matrix.g.name }}
+    runs-on: ${{ matrix.g.on }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: app-15, on: macos-15}
+          - {name: app-26, on: macos-26}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc --version; sw_vers -productVersion; xcrun --show-sdk-version; uname -m
+          python3 -B tools/patch-crates.py
+          brew install qemu > "$RUNNER_TEMP/brew" 2>&1 || { tail -n 20 "$RUNNER_TEMP/brew"; exit 1; }
+          qemu-system-aarch64 --version | head -n 1; qemu-system-aarch64 -display help
+          swiftc -o "$RUNNER_TEMP/owners" trial/owners.swift; swiftc -o "$RUNNER_TEMP/keys" trial/keys4.swift
+          a=$RUNNER_TEMP/Trial.app/Contents; mkdir -p "$a/MacOS"; cp "$RUNNER_TEMP/keys" "$a/MacOS/Trial"
+          for x in "CFBundleIdentifier org.example.trial" "CFBundleExecutable Trial" "CFBundleName Trial" "CFBundlePackageType APPL"; do defaults write "$a/Info.plist" ${x% *} -string ${x#* }; done
+          codesign --force --sign - "$RUNNER_TEMP/Trial.app"
+      - name: app
+        run: cd macrunner/app && cargo test --locked --no-fail-fast 2>&1
+      - name: window
+        if: always()
+        run: |
+          cd macrunner/app && cargo build --release --locked 2>&1 | tail -n 2; bash test/headless.sh
+      - name: the same with Q
+        if: always()
+        run: |
+          set +e; "$RUNNER_TEMP/owners" | sort | uniq -c > "$RUNNER_TEMP/before"
+          python3 -B trial/q.py "$PWD" || exit 1
+          cd macrunner/app && cargo build --release --locked 2>&1 | tail -n 2; bash test/headless.sh; r=$?
+          "$RUNNER_TEMP/owners" | sort | uniq -c > "$RUNNER_TEMP/after"; diff "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"
+          ! grep loginwindow "$RUNNER_TEMP/after"; l=$?; echo "Q rc $r, no question about a log out: $l"; [ "$r" = 0 ] && [ "$l" = 0 ]
+      - name: and where the app does not take it (this one has to be asked)
+        if: always()
+        run: |
+          set +e; python3 - <<'PY'
+          p = 'macrunner/app/src/main.rs'; s = open(p).read(); a = '.is_some_and(|view| view.command_key(ev)) {'
+          assert s.count(a) == 1; open(p, 'w').write(s.replace(a, '.is_some_and(|view| false && view.command_key(ev)) {'))
+          PY
+          cd macrunner/app && cargo build --release --locked 2>&1 | tail -n 2; bash test/headless.sh; echo "the control: rc $?"
+          "$RUNNER_TEMP/owners" | sort | uniq -c > "$RUNNER_TEMP/control"; diff "$RUNNER_TEMP/after" "$RUNNER_TEMP/control"; grep loginwindow "$RUNNER_TEMP/control"
+      - name: macOS's hot keys off, and back
+        if: always()
+        run: |
+          for m in send cgs; do
+            l=$RUNNER_TEMP/after-$m.log; open "$RUNNER_TEMP/Trial.app" --args app $m "$l"; sleep 5
+            /usr/bin/perl -e 'alarm 150; exec @ARGV' "$RUNNER_TEMP/keys" after "$l" || echo "hand rc $?"; cat "$l"; pkill -9 -x Trial || true; sleep 1
+          done
