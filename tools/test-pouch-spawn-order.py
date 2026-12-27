@@ -20,7 +20,9 @@ p.add_argument('--mutant', choices=['close', 'query', 'legacy', 'flags', 'self-f
     'listener', 'cwd-tail', 'cwd-open', 'cwd-probe', 'cwd-join', 'search-cwd', 'search-probe',
     'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session', 'close-cancellable', 'close-forgotten', 'probe-cancellable',
     'root-tail', 'root-bit', 'root-place', 'root-step', 'root-none', 'root-zero', 'root-unasked', 'root-chdir', 'root-late',
-    'caps-unasked', 'caps-ignored', 'setroot-below', 'setroot-forgets', 'setroot-alone', 'setcaps-alone'])
+    'caps-unasked', 'caps-ignored', 'setroot-below', 'setroot-forgets', 'setroot-alone', 'setcaps-alone',
+    'account-tail', 'account-bit', 'account-place', 'account-gap', 'account-late', 'account-born', 'account-unasked',
+    'setaccount-below', 'setaccount-unborn', 'setaccount-forgets', 'setaccount-alone'])
 a = p.parse_args()
 r = Path(__file__).resolve().parent.parent
 sdk_flags = []
@@ -31,7 +33,7 @@ source = a.musl / 'src/process/posix_spawn.c'
 text = source.read_text()
 search = a.musl / 'src/process/posix_spawnp.c'
 search_text = search.read_text()
-setters = {n: a.musl / f'src/process/posix_spawnattr_{n}_np.c' for n in ('setroot', 'setcaps')}
+setters = {n: a.musl / f'src/process/posix_spawnattr_{n}_np.c' for n in ('setroot', 'setcaps', 'setaccount')}
 setter_text = {n: f.read_text() for n, f in setters.items()}
 if a.mutant:
     old, new = {
@@ -73,6 +75,17 @@ if a.mutant:
         'setroot-forgets': ('attr->__more |= POUCH_SPAWNATTR_ROOT;', ''),
         'setroot-alone': ('attr->__more |= POUCH_SPAWNATTR_ROOT;', 'attr->__flags |= 1 << 8; attr->__more |= POUCH_SPAWNATTR_ROOT;'),
         'setcaps-alone': ('attr->__more |= POUCH_SPAWNATTR_CAPS;', 'attr->__more = POUCH_SPAWNATTR_CAPS;'),
+        'account-tail': ('memcpy(tail, &account, sizeof account);', '(void)account;'),
+        'account-bit': ('sa->ext_flags |= POUCH_SPAWN_EXT_ACCOUNT;', ''),
+        'account-place': ('tail += sizeof account;', ''),
+        'account-gap': ('tail += sizeof env;', 'tail += sizeof env + (more & POUCH_SPAWNATTR_ROOT ? 8 : 0);'),
+        'account-late': ('if (account_flags < 0) return (int)-account_flags;', '(void)account_flags;'),
+        'account-born': ('.incarnation = attr->__incarnation,', '.incarnation = (unsigned int)attr->__incarnation,'),
+        'account-unasked': ('if (more & POUCH_SPAWNATTR_ACCOUNT) {\n\t\tstruct', 'if (attr && attr->__account) {\n\t\tstruct'),
+        'setaccount-below': ('if (handle < 0) return EBADF;', ''),
+        'setaccount-unborn': ('if (!incarnation) return EINVAL;', ''),
+        'setaccount-forgets': ('attr->__more |= POUCH_SPAWNATTR_ACCOUNT;', ''),
+        'setaccount-alone': ('attr->__more |= POUCH_SPAWNATTR_ACCOUNT;', 'attr->__more = POUCH_SPAWNATTR_ACCOUNT;'),
         'cwd-open': ('int pf = open(at, ', 'int pf = open(op->path, '),
         'cwd-probe': ('if (stat(to, &st)) return errno;', 'if (0 && stat(to, &st)) return errno;'),
         'cwd-join': ("size_t dl = path[0] == '/' ? 0 : strlen(dir->path)", 'size_t dl = 0 * strlen(dir->path)'),

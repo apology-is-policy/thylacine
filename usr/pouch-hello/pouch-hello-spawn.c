@@ -21,6 +21,9 @@
 //                                  session, and may not join a group nobody is in.
 //   argv[1]=="bare"     -> CHILD:  exit 0 when it can name nothing: no path is there.
 //   argv[1]=="inside"   -> CHILD:  exit 0 when "/" is what /bin is for the parent.
+//   argv[1]=="counted"  -> CHILD:  exit 0 when its memory is counted in the account
+//                                  argv[2], and a request beyond what that one may
+//                                  use is refused while a small one is not.
 // The child reading its own argv[1] also proves argv pass-through end to end.
 //
 // On success: "pouch-hello-spawn: ... ALL SPAWN TESTS PASS" + exit 0. Any
@@ -34,11 +37,20 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <spawn.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+#include <thyla/account.h>
 
 #include "pouch-census.h"
 
 extern char **environ;
+
+// The memory-account call (SYS_ACCOUNT; docs/SHARED-MEMORY-ACCOUNTING.md section 13).
+#define PHS_SYS_ACCOUNT 140
+#define PHS_BUDGET (16ull << 20)
+static struct t_account_rec_hdr account_head(size_t size, unsigned long long incarnation) {
+	return (struct t_account_rec_hdr){ .version = T_ACCOUNT_VERSION, .size = (unsigned)size, .incarnation = incarnation };
+}
 
 static int fail(const char *why, int extra) {
 	printf("pouch-hello-spawn: %s FAIL (errno=%d, x=%d)\n", why, errno, extra);
@@ -125,6 +137,21 @@ static pid_t root_child(const char *prog, const char *mode, int root, int lead,
 	return *rc == 0 ? pid : -1;
 }
 
+// Spawn this program as "counted" under the account `handle`, with no root when `alone`.
+static pid_t counted_child(const char *prog, int handle, unsigned long long incarnation, int alone, int *rc) {
+	char text[24];
+	snprintf(text, sizeof text, "%llu", incarnation);
+	char *av[] = { (char *)prog, "counted", text, NULL };
+	posix_spawnattr_t at;
+	pid_t pid = -1;
+	posix_spawnattr_init(&at);
+	*rc = posix_spawnattr_setaccount_np(&at, handle, incarnation);
+	if (*rc == 0 && alone) *rc = posix_spawnattr_setroot_np(&at, -1);
+	if (*rc == 0) *rc = posix_spawn(&pid, prog, NULL, &at, av, environ);
+	posix_spawnattr_destroy(&at);
+	return *rc == 0 ? pid : -1;
+}
+
 // The exit byte of `want` (a pid, or -N for a member of group N), -2 for anything else.
 static int reap(pid_t want, pid_t pid) {
 	int st = 0;
@@ -160,6 +187,19 @@ int main(int argc, char **argv) {
 			if (!getcwd(at, sizeof at) || strcmp(at, argv[2]) != 0) return 11;
 			if (argc < 4) return 0;
 			return read(0, in, sizeof in - 1) > 0 && !strcmp(in, argv[3]) ? 0 : 12;
+		}
+		if (!strcmp(argv[1], "counted") && argc >= 3) {
+			struct t_account_query q = { .h = account_head(sizeof q, 0) };
+			if (syscall(PHS_SYS_ACCOUNT, (long)T_ACCOUNT_SELF, (long)T_ACCOUNT_QUERY, &q, sizeof q) != 0) return 41;
+			if (q.h.incarnation != strtoull(argv[2], NULL, 10)) return 42;
+			if (q.c[T_CLASS_ALLOC].limit != PHS_BUDGET) return 43;
+			char *some = malloc(1u << 20);
+			if (!some) return 44;
+			memset(some, 1, 1u << 20);
+			errno = 0;
+			char *volatile more = malloc(2 * PHS_BUDGET);
+			if (more || errno != ENOMEM) return 45;
+			return 0;
 		}
 		if (!strcmp(argv[1], "hold")) {
 			char c;
@@ -485,6 +525,35 @@ int main(int argc, char **argv) {
 	errno = 0;
 	left = waitpid(-1, &stz, WNOHANG);
 	bad |= env_leg(left == -1 && errno == ECHILD, "root refusal made a child", (int)left, errno);
+
+	// === test 7: a memory account that the caller made for the child (the SPAWN_EXT_ACCOUNT
+	//     tail, 0093). The last one: whoever holds an account's control is seen by no debugger. ===
+	struct t_account_child_rec made = { .h = account_head(sizeof made, 0) };
+	int budget = (int)syscall(PHS_SYS_ACCOUNT, (long)T_ACCOUNT_SELF, (long)T_ACCOUNT_CHILD, &made, sizeof made);
+	if (budget < 0 || !made.created) return fail("account premise: one below the caller's own", budget);
+	struct t_account_limits_rec limits = { .h = account_head(sizeof limits, made.created),
+		.limit = { PHS_BUDGET, T_ACCOUNT_LIMIT_NONE, T_ACCOUNT_LIMIT_NONE, T_ACCOUNT_LIMIT_NONE } };
+	if (syscall(PHS_SYS_ACCOUNT, (long)budget, (long)T_ACCOUNT_SET_LIMITS, &limits, sizeof limits) != 0)
+		return fail("account premise: its limit", budget);
+	for (int alone = 0; alone < 2; alone++) {
+		kid = counted_child(own, budget, made.created, alone, &erc);
+		got = kid > 0 ? reap(kid, kid) : -1;
+		bad |= env_leg(got == 0, alone ? "account, and no root" : "account", got, erc);
+	}
+	const struct { const char *what; int handle; unsigned long long incarnation; int want; } bada[] = {
+		{ "account a number that holds nothing", 200, made.created, EBADF },
+		{ "account a number that holds something else", 1, made.created, EBADF },
+		{ "account another than meant", budget, made.created + 1, ESTALE },
+		{ "account no number", -1, made.created, EBADF }, { "account no incarnation", budget, 0, EINVAL },
+	};
+	for (unsigned i = 0; i < sizeof bada / sizeof bada[0]; i++) {
+		got = (int)counted_child(own, bada[i].handle, bada[i].incarnation, 0, &erc);
+		bad |= env_leg(got == -1 && erc == bada[i].want, bada[i].what, got, erc);
+	}
+	close(budget);
+	errno = 0;
+	left = waitpid(-1, &stz, WNOHANG);
+	bad |= env_leg(left == -1 && errno == ECHILD, "account refusal made a child", (int)left, errno);
 	if (bad) return 1;
 
 	printf("%s\n", POUCH_CENSUS_SPAWN);

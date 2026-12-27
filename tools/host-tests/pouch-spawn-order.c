@@ -20,7 +20,7 @@
 #define POSIX_SPAWN_SETSIGMASK 8
 #define POSIX_SPAWN_USEVFORK 64
 #define POSIX_SPAWN_SETSID 128
-typedef struct { int __flags; pid_t __pgrp; unsigned long long __caps; int __root; unsigned __more; } posix_spawnattr_t;
+typedef struct { int __flags; pid_t __pgrp; unsigned long long __caps; int __root; unsigned __more; unsigned long long __incarnation; int __account; } posix_spawnattr_t;
 typedef struct { void *__actions; } posix_spawn_file_actions_t;
 #include "fdop-test.h"
 #define hidden
@@ -50,6 +50,11 @@ static int got_group; static char got_probe[64];
 #define UNASKED (-2)
 #define DIRECTORY 700
 static int got_root; static unsigned long long got_caps;
+/* The account tail: the caller's number, -1 without a tail; the account of that number was made
+ * as the ACCOUNT_BORN-th. */
+#define ACCOUNT 701
+#define ACCOUNT_BORN 0x100000007ull
+static int got_account; static unsigned long long got_incarnation;
 static int alloc_handle(int object) {
     for (int i = 0; i < 256; ++i) if (!handles[i]) {
         handles[i] = object; return i;
@@ -116,12 +121,20 @@ static long mock_syscall1(long number, long arg) {
         assert(!c.cwd_flags && c.cwd_len);
         snprintf(got_cwd, sizeof got_cwd, "%.*s", (int)c.cwd_len, (const char *)(uintptr_t)c.cwd_va);
     }
-    assert((sa->ext_flags & ~(1u | 1u << 4 | 1u << 5)) == 4u);
+    assert((sa->ext_flags & ~(1u | 1u << 3 | 1u << 4 | 1u << 5)) == 4u);
     struct pouch_spawn_ext_env e; memcpy(&e, tail, sizeof e); tail += sizeof e;
     /* Another tail's words read as an address. */
     if (e.env_len && e.env_va <= 1ull << 32) return -EFAULT;
     if (e.env_len && e.env_len < sizeof got_env) memcpy(got_env, (const char *)(uintptr_t)e.env_va, e.env_len);
     got_caps = sa->cap_mask;
+    if (sa->ext_flags & 1u << 3) {
+        struct pouch_spawn_ext_account a; memcpy(&a, tail, sizeof a); tail += sizeof a;
+        if (a.account_flags) return -1;
+        got_account = (int)a.account_h; got_incarnation = a.incarnation;
+        if (a.account_h >= 256 || handles[a.account_h] != ACCOUNT) return -EBADF;
+        if (!a.incarnation) return -EINVAL;
+        if (a.incarnation != ACCOUNT_BORN) return -ESTALE;
+    }
     if (sa->ext_flags & 1u << 4) {
         struct pouch_spawn_ext_root r; memcpy(&r, tail, sizeof r); tail += sizeof r;
         if (r.root_flags & ~1u) return -1;
@@ -161,6 +174,7 @@ static long mock_syscall1(long number, long arg) {
 #undef posix_spawn
 #include "setroot-under-test.c"
 #include "setcaps-under-test.c"
+#include "setaccount-under-test.c"
 #undef stat
 #undef access
 #undef getenv
@@ -190,7 +204,7 @@ static void reset(void) {
     got_name[0] = got_cwd[0] = got_open[0] = found[0] = 0; search_path = NULL;
     memset(got_env, 0, sizeof got_env);
     got_group = -1; got_probe[0] = 0;
-    got_root = UNASKED; got_caps = 0; handles[9] = DIRECTORY;
+    got_root = UNASKED; got_caps = 0; handles[9] = DIRECTORY; got_account = -1; got_incarnation = 0; handles[10] = ACCOUNT;
 }
 static void check(const char *name, int want, int stdout_object, int want_opens) {
     int before[256], before_flags[256]; memcpy(before, handles, sizeof before);
@@ -257,6 +271,30 @@ static void check_root(const char *name, int search, const char *prog, int flags
     printf("%s %s: result=%d spawn=%d opens=%d root=%d group=%d caps=%llx\n", ok ? "PASS" : "FAIL",
            name, r, calls, opens, got_root, got_group, got_caps);
     fails += !ok;
+}
+/* `root`: as above. The account is asked for before the root or after it, which is the same. */
+static void check_account(const char *name, int search, const char *prog, int flags, int account, unsigned long long incarnation,
+                          int root, int want, int sent) {
+    int before[256]; memcpy(before, handles, sizeof before);
+    posix_spawn_file_actions_t fa = { .__actions = head };
+    for (int first = 0; first < 2; first++) {
+        posix_spawnattr_t attr = { .__flags = flags, .__pgrp = flags ? LIVE_GROUP : 0 };
+        int set = 0;
+        if (first && root != UNASKED) set |= posix_spawnattr_setroot_np(&attr, root);
+        set |= posix_spawnattr_setaccount_np(&attr, account, incarnation);
+        if (!first && root != UNASKED) set |= posix_spawnattr_setroot_np(&attr, root);
+        pid_t pid = -123;
+        char *argv[] = { "child", NULL }, *envp[] = { "K=v", NULL };
+        got_root = UNASKED; got_group = got_account = -1; got_incarnation = got_caps = 0; calls = opens = 0;
+        int r = (search ? pouch_spawnp_under_test : pouch_spawn_under_test)(&pid, prog, &fa, &attr, argv, envp);
+        int ok = !set && attr.__flags == flags && r == want && calls == sent && pid == (want ? -123 : 42) &&
+            !memcmp(before, handles, sizeof before) && (sent || !opens);
+        if (sent) ok &= got_account == account && got_incarnation == incarnation && got_caps == ~0ULL && !strcmp(got_env, "K=v");
+        if (!want) ok &= got_root == root && got_group == (flags ? LIVE_GROUP : -1);
+        printf("%s %s: result=%d spawn=%d opens=%d account=%d of %llx root=%d group=%d\n", ok ? "PASS" : "FAIL",
+               name, r, calls, opens, got_account, got_incarnation, got_root, got_group);
+        fails += !ok;
+    }
 }
 int main(void) {
     reset(); add(FDOP_CLOSE, 8, 0); add(FDOP_DUP2, 1, 8);
@@ -428,6 +466,26 @@ int main(void) {
         int r = posix_spawnattr_setroot_np(&attr, -2);
         int ok = r == EBADF && !attr.__more && !attr.__root;
         printf("%s no-number-of-a-root: result=%d\n", ok ? "PASS" : "FAIL", r); fails += !ok;
+    }
+    reset(); check_account("an-account", 0, "/child", 0, 10, ACCOUNT_BORN, UNASKED, 0, 1);
+    reset(); handles[0] = ACCOUNT; check_account("number-0-is-an-account-too", 0, "/child", 0, 0, ACCOUNT_BORN, UNASKED, 0, 1);
+    reset(); check_account("an-account-and-no-root", 0, "/child", 0, 10, ACCOUNT_BORN, NO_ROOT, 0, 1);
+    reset(); check_account("an-account-a-root-and-a-group", 0, "/child", POSIX_SPAWN_SETPGROUP, 10, ACCOUNT_BORN, 9, 0, 1);
+    reset(); check_account("an-account-and-a-group", 0, "/child", POSIX_SPAWN_SETPGROUP, 10, ACCOUNT_BORN, UNASKED, 0, 1);
+    reset(); path_action(FDOP_CHDIR, -1, "/a"); check_account("a-directory-beside-an-account", 0, "/child", 0, 10, ACCOUNT_BORN, UNASKED, 0, 1);
+    if (strcmp(got_cwd, "/a")) { printf("FAIL a-directory-beside-an-account: cwd '%s'\n", got_cwd); ++fails; }
+    reset(); search_path = "/bin"; strcpy(found, "/bin/prog");
+    check_account("account-of-a-searched-program", 1, "prog", 0, 10, ACCOUNT_BORN, UNASKED, 0, 1);
+    /* 3 is the first free number, as above. */
+    reset(); path_action(FDOP_OPEN, 1, "f");
+    check_account("an-account-that-is-not-there", 0, "/child", 0, 3, ACCOUNT_BORN, UNASKED, EBADF, 0);
+    reset(); check_account("a-number-that-holds-no-account", 0, "/child", 0, 9, ACCOUNT_BORN, UNASKED, EBADF, 1);
+    reset(); check_account("another-account-than-meant", 0, "/child", 0, 10, ACCOUNT_BORN + 1, UNASKED, ESTALE, 1);
+    {
+        posix_spawnattr_t attr = { 0 };
+        int below = posix_spawnattr_setaccount_np(&attr, -1, ACCOUNT_BORN), unborn = posix_spawnattr_setaccount_np(&attr, 10, 0);
+        int ok = below == EBADF && unborn == EINVAL && !attr.__more && !attr.__account && !attr.__incarnation;
+        printf("%s no-number-and-no-incarnation: results=%d %d\n", ok ? "PASS" : "FAIL", below, unborn); fails += !ok;
     }
     if (points) { printf("FAIL no-cancellation-point: %d\n", points); ++fails; }
     reset(); printf("failures=%d\n", fails); return !!fails;

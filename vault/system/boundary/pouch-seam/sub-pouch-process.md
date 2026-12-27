@@ -17,6 +17,7 @@ code:
   - usr/lib/pouch/patches/0076-pouch-spawn-cwd.patch
   - usr/lib/pouch/patches/0077-pouch-spawn-group.patch
   - usr/lib/pouch/patches/0090-pouch-spawn-root.patch
+  - usr/lib/pouch/patches/0093-pouch-spawn-account.patch
   - usr/lib/pouch/patches/0088-pouch-cancel.patch
   - usr/lib/pouch/patches/0089-pouch-dead-numbers.patch
   - usr/pouch-hello/pouch-hello-spawn.c
@@ -33,7 +34,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Descriptor operations checkpoint (October 11; main B-3b)
 
@@ -145,6 +146,8 @@ is a Burrow.
   as the `SPAWN_EXT_JOB` tail (0077). `posix_spawnattr_setroot_np(attr, fd)` gives it a root of its own, the
   directory the caller holds at `fd`, or none for -1 (the `SPAWN_EXT_ROOT` tail);
   `posix_spawnattr_setcaps_np(attr, mask)` cuts the caller's capabilities to the mask (`cap_mask`) (0090).
+  `posix_spawnattr_setaccount_np(attr, handle, incarnation)` has the child's memory counted in an account that the
+  caller made for it (the `SPAWN_EXT_ACCOUNT` tail, 0093).
 - `waitpid` / `wait4` → `SYS_WAIT_PID` (22), with flag and status-word
   translation; `wait4`'s `rusage` is zero-filled. `waitpid`, and `wait` and
   `system` on it, are cancellation points (0088, [[sub-pouch-thread]]); `wait3`,
@@ -229,6 +232,14 @@ number that holds nothing `EBADF`, both before an action opens or truncates anyt
 the number from the temporary of an OPEN. That the descriptor is no directory is found out by the spawn
 (`ENOTDIR`). A child without a root is the kernel's confined child (BROWSER-IPC-DESIGN.md section 10); it cannot
 reach `/env`, so its `environ` is empty whatever was sent, and what it needs to know goes into its arguments.
+
+**A memory account for the child (0093).** The kernel counts a child where its spawn record says and moves no program
+that runs, so a budget has to be named at the birth. The setter keeps the handle that the caller holds of the account
+([[sub-kernel-accounts]]) and its incarnation, both as the kernel gave them, in what was padding too. The account lies
+below the caller's own, so what the child may use can only be less. A negative number (`EBADF`) and no incarnation
+(`EINVAL`) are refused by the setter; a number that holds nothing (`EBADF`) before an action opens or truncates
+anything; one that holds something else (`EBADF`) and an account other than the one meant (`ESTALE`) by the spawn. The
+tails go in the kernel's order: cwd, environment, account, root, job.
 
 **EPERM and EACCES.** The kernel answers `T_E_ACCES` for a group that nobody in the caller's
 session is in, as `SYS_SETPGID` does, and for a program the child may not run. POSIX calls the

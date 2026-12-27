@@ -18,7 +18,8 @@
 #define POUCH_CENSUS_SPAWN \
     "pouch-hello-spawn: pipe+spawn+wait ok; WEXITSTATUS ok=0 fail=3; " \
     "env block/environ/empty ok, 4 refusals; cwd 5 places, 1 search, 7 refusals; " \
-    "group new/joined/none, 4 refusals; root none/own, 4 refusals -- ALL SPAWN TESTS PASS"
+    "group new/joined/none, 4 refusals; root none/own, 4 refusals; " \
+    "account own, 5 refusals -- ALL SPAWN TESTS PASS"
 #define POUCH_CENSUS_CANCEL \
     "pouch-hello-cancel: legs=waits,gap,late,disabled,goes-on,masked,async,child: exit 0"
 #define POUCH_CENSUS_SOCKETS \
