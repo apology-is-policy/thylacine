@@ -47,7 +47,7 @@
 - **SrvConn endpoint poll: BOTH endpoints + the four-edge wake (ARCH 23.3)** -- `kernel/srvconn.c` (`srvconn_poll(cn, client, ...)` + a list walk after EVERY ring mutation), `kernel/devsrv.c` (`devsrv_poll`'s `CSRVCLIENT` dispatch), pouch `poll()`'s stream-socket shaping ...
 - **Notes / signals** -- `kernel/notes.c`, `kernel/devnotes.c`, `kernel/include/thylacine/notes.h`, `kernel/proc.c` ...
 - **Capability checks** -- All syscall entry points
-- **KASLR / ASLR** -- `arch/arm64/start.S`, `arch/arm64/kaslr.c`
+- **KASLR / ASLR** -- `arch/arm64/start.S`, `arch/arm64/kaslr.c`, `KERNEL_WINDOW_BITS` in `kernel/CMakeLists.txt`
 - **ELF loader** -- `kernel/elf.c`
 - **ELF loader: ET_DYN placement + AT_ENTRY (DISTRO D-2)** -- `kernel/elf.c` (the `e_type` gate + the one-place PIE bias), `kernel/inclu ...
 - **`AT_HWCAP` exec-auxv CPU-feature word (the CF-4 A AEAD lever)** -- `arch/arm64/hwfeat.{c,h}` (`g_hw_features.linux_hwcap` — the Linux-uapi-numbered word deri ...
@@ -332,3 +332,4 @@
 - **`threadint`: a process ends a wait of one of its own threads (operator vote 227; I-9 / I-19 / I-26)** -- `kernel/notes.c`, `kernel/include/thylacine/notes.h`, `kernel/proc.c` (`proc_note_thread`), `kernel/vivarium.c`, libthyla-rs
 - **The programs of a shutdown: `power-key`, which carries it with `fshalt::carry`, `fshalt`, which asks, the warden that keeps the driver, `joey`'s last login, the app's Quit (votes M12, M16, M124, M125, M131, M132, M133; `docs/POWER-DESIGN.md`; I-34 / I-27)** -- `usr/power-key/`, `usr/fshalt/`, `usr/warden/src/main.rs` (`keep`), `usr/joey/joey.c` (`machine_is_closing`), Stratum's `/ctl/halt`, `macrunner/app/src/main.rs`: the power only after an answered `halt`.
 - **A server's answers are always read: the starved mark, its bell, the poll pump thread as the reader nobody else is (docs/SRV-DRAIN-DESIGN.md; `specs/srv_drain.tla`; I-9 / I-29 / I-32)** -- `kernel/srvconn.c` (`srvconn_server_send_blocking`, `chan_mark_starved`), `kernel/9p_attach.c` (`p9_attached_each_starved`), `kernel/dev9p_poll.c` (`dev9p_poll_collect_starved`), `kernel/9p_transport.{c,h}` (`server_starved`), `kernel/9p_client.c`
+- **A commit of memory before it is touched, and the heap that uses it (`SYS_BURROW_COMMIT` 148, `MADV_POPULATE_WRITE`; ARCH 6.5, SHARED-MEMORY-ACCOUNTING 21; `specs/capacity.tla`; I-7 / I-12 / I-32 / I-44)** -- `kernel/burrow.c` (`burrow_commit`), `arch/arm64/fault.c` (`userland_put_in`), `arch/arm64/mmu.c`, `kernel/pagemap.c`, `mm/phys.{c,h}` (`struct user_stock`), `usr/lib/thyla-heap/`, `usr/lib/libthyla-rs/src/{alloc,memory}.rs`, `usr/halcyond/src/ballast.rs`

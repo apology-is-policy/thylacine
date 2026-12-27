@@ -18,7 +18,7 @@ p.add_argument('output', type=Path)
 p.add_argument('--cc', default=os.environ.get('CC') or shutil.which('/opt/homebrew/opt/llvm/bin/clang') or 'clang')
 p.add_argument('--mutant', choices=['close', 'query', 'legacy', 'flags', 'self-flags', 'open-flags', 'status-word',
     'listener', 'cwd-tail', 'cwd-open', 'cwd-probe', 'cwd-join', 'search-cwd', 'search-probe',
-    'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session'])
+    'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session', 'close-cancellable', 'close-forgotten', 'probe-cancellable'])
 a = p.parse_args()
 r = Path(__file__).resolve().parent.parent
 sdk_flags = []
@@ -51,6 +51,9 @@ if a.mutant:
         'group-late': ('if (in_group && attr->__pgrp < 0) return EINVAL;', ''),
         'group-unasked': ('if (in_group && attr->__pgrp < 0) return EINVAL;', 'if (attr && attr->__pgrp < 0) return EINVAL;'),
         'session': ('if (attrs & POSIX_SPAWN_SETSID) return ENOSYS;', ''),
+        'close-cancellable': ('__syscall1(SYS_thyla_close, opened[i]);', 'close(opened[i]);'),
+        'close-forgotten': ('i < nopened; i++) __syscall1', 'i < nopened - 1; i++) __syscall1'),
+        'probe-cancellable': ('__syscall1(SYS_thyla_close, fd);', 'close((int)fd);'),
         'cwd-open': ('int pf = open(at, ', 'int pf = open(op->path, '),
         'cwd-probe': ('if (stat(to, &st)) return errno;', 'if (0 && stat(to, &st)) return errno;'),
         'cwd-join': ("size_t dl = path[0] == '/' ? 0 : strlen(dir->path)", 'size_t dl = 0 * strlen(dir->path)'),

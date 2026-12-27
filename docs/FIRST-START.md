@@ -137,7 +137,7 @@ phrase in `joey` and none in the build's log. It is refused together with anythi
 people (`BC_NOT_FOR_PEOPLE` in `tools/build-config.sh`): the accounts with public passwords, the tests,
 the development levers and private interfaces, a console renderer that leaves the serial line on,
 over which the phrase would go out, a bundle that can carry the builder's own access token, and the parts that
-are not on the list of what such an image holds. It is asked
+are not on the list of what such an image holds. A sanitizer's kernel is refused too. It is asked
 once more when the environment was heard, since a variable there wins over the configuration.
 `--config people` is the image that is given away (`configs/people.config`): a release build with the
 Halcyon session, the manual, DOSBox-X without games and Go, on a pool of 64 GB (votes M139 and M140).

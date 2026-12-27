@@ -53,13 +53,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
-static void drain_zombies(void) {
-    int status = 0;
-    while (wait_pid(&status) > 0) { /* drain */ }
-}
-
 void test_sys_spawn_full_argv_no_argv_acts_as_spawn_with_perms(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -82,7 +76,6 @@ void test_sys_spawn_full_argv_no_argv_acts_as_spawn_with_perms(void) {
 }
 
 void test_sys_spawn_full_argv_golden_argc4(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -106,7 +99,6 @@ void test_sys_spawn_full_argv_golden_argc4(void) {
 }
 
 void test_sys_spawn_full_argv_rejects_argc_over_max(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -120,7 +112,6 @@ void test_sys_spawn_full_argv_rejects_argc_over_max(void) {
 }
 
 void test_sys_spawn_full_argv_rejects_data_len_over_max(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -138,7 +129,6 @@ void test_sys_spawn_full_argv_rejects_data_len_over_max(void) {
 }
 
 void test_sys_spawn_full_argv_rejects_missing_trailing_nul(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -156,7 +146,6 @@ void test_sys_spawn_full_argv_rejects_missing_trailing_nul(void) {
 }
 
 void test_sys_spawn_full_argv_rejects_nul_count_mismatch(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -178,7 +167,6 @@ void test_sys_spawn_full_argv_rejects_nul_count_mismatch(void) {
 }
 
 void test_sys_spawn_full_argv_rejects_argc_with_zero_data_len(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -191,7 +179,6 @@ void test_sys_spawn_full_argv_rejects_argc_with_zero_data_len(void) {
 }
 
 void test_sys_spawn_full_argv_rejects_zero_argc_with_nonzero_data(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -344,7 +331,6 @@ void test_sys_spawn_full_argv_validate_req_rejects_oversize_fields(void) {
 // attached by default), invoke the gate from that Proc's context, then
 // dispose. This is independent of kproc's flag state.
 void test_sys_spawn_full_argv_rejects_non_console_attached_perm_flags(void) {
-    drain_zombies();
     struct Proc *unprivileged = proc_alloc();
     TEST_ASSERT(unprivileged != NULL, "proc_alloc fresh unprivileged Proc");
     TEST_ASSERT(!proc_is_console_attached(unprivileged),

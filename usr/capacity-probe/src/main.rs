@@ -35,13 +35,13 @@ use libthyla_rs::account::{
     VOUCHER_CREATE,
 };
 use libthyla_rs::process::{Child, Command, Stdio};
-use libthyla_rs::time::{sleep, Duration};
+use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
     t_account, t_account_child, t_account_query, t_account_query_of, t_account_set_limits,
     t_burrow_attach, t_burrow_attach_lazy, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
-    t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_poll, t_putstr, t_read,
+    t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_poll, t_pread, t_putstr, t_read,
     t_spawn_full_argv, t_voucher_create, t_wait_pid_for, t_write, TPollFd, TSpawnArgs,
-    TSpawnExtAccount, T_BURROW_PROT_READ, T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_POLLIN,
+    TSpawnExtAccount, T_BURROW_PROT_READ, T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_OWRITE, T_POLLIN,
     T_SPAWN_EXT_ACCOUNT, T_WALK_OPEN_FROM_ROOT,
 };
 use tapestry::Surface;
@@ -876,6 +876,129 @@ fn say_memory(mode: &str) -> i64 {
     0
 }
 
+// `talk N [M]`: M seconds of silence, then lines for N seconds, about 2,000 each second and none like another,
+// from memory it has before it says the first: a terminal's history grows by them while this program needs
+// nothing more.
+fn talk_mode(secs: u64, silent: u64) -> i64 {
+    let mut line = *b"talk 000000000 the quick brown fox jumps over the lazy dog and does it once more\n";
+    let _ = sleep(Duration::from_secs(silent));
+    let end = monotonic_ns().saturating_add(secs.saturating_mul(1_000_000_000));
+    let mut n = 0u64;
+    while monotonic_ns() < end {
+        for _ in 0..20 {
+            n += 1;
+            let mut v = n;
+            for d in line[5..14].iter_mut().rev() {
+                *d = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+            let mut rest = &line[..];
+            while !rest.is_empty() {
+                match unsafe { t_write(1, rest.as_ptr(), rest.len()) } {
+                    n if n > 0 => rest = &rest[n as usize..],
+                    _ => return 1, // nobody reads any more
+                }
+            }
+        }
+        let _ = sleep(Duration::from_millis(10));
+    }
+    0
+}
+
+// `capacity-probe image`: for each line that it reads, one image for its terminal's place channel, of
+// as many pixels as that says it takes, or 64 Kpx when it says none; the last bytes come a second and
+// a half after the others. All that it needs it has before it says that it is ready. One reference for
+// all of them, so the terminal keeps the first and drops the rest. A line `free N` or `free all` is
+// `leave_free`'s, and no image.
+fn image_mode() -> i64 {
+    const W: u32 = 256;
+    const SMALL: u64 = 64 << 10;
+    const LAST: usize = 1024;
+    let Some(addr) = libthyla_rs::env::var("HALCYON_PLACE") else { return fail("image-no-channel") };
+    // `/srv/<service>/<pane>/place`: the service answers an open, and the rest is walked in it.
+    let Some(cut) = addr.match_indices('/').nth(2).map(|(i, _)| i) else { return fail("image-channel-name") };
+    let (service, place) = (&addr[..cut], &addr[cut + 1..]);
+    let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, service.as_ptr(), service.len(), T_OREAD) };
+    if root < 0 {
+        return fail_rc("image-service", root, 0);
+    }
+    let open = |how: u32| unsafe { t_open(root, place.as_ptr(), place.len(), how) };
+    let (says, mut to) = (open(T_OREAD), open(T_OWRITE));
+    if says < 0 || to < 0 {
+        return fail_rc("image-place", says.min(to), 0);
+    }
+    let bytes = alloc::vec![0x7Fu8; 32 << 10];
+    let mut line = [0u8; 64];
+    let mut at = 0i64;
+    let mut held = None;
+    say(format_args!("capacity-probe: image ready\n"));
+    loop {
+        let n = unsafe { t_read(0, line.as_mut_ptr(), line.len()) };
+        if n <= 0 {
+            break;
+        }
+        let asked = line[..n as usize].trim_ascii();
+        if asked.starts_with(b"free ") {
+            if !leave_free(&mut held, asked) {
+                return fail("image-free");
+            }
+            continue;
+        }
+        let mut text = [0u8; inlinewire::LIMIT_TEXT_MAX];
+        let n = unsafe { t_pread(says, text.as_mut_ptr(), text.len(), 0) };
+        // The text is a number and a newline. A client takes one that says 0 for none; here it is an answer.
+        let limit = match usize::try_from(n).map(|n| &text[..n]) {
+            Ok(b"0\n") => Some(0),
+            Ok(says) => inlinewire::parse_limit(says),
+            Err(_) => None,
+        };
+        let Some(limit) = limit else {
+            say(format_args!("capacity-probe: FAIL image-limit, the read says {n}\n"));
+            return 1;
+        };
+        let h = (if limit == 0 { SMALL } else { limit } / W as u64).min(inlinewire::MAX_H as u64) as u32;
+        let mut header = inlinewire::PlaceHeader::argb(W, h);
+        header.id = 1;
+        let mut send = |to: i64, mut b: &[u8]| -> i64 {
+            while !b.is_empty() {
+                match unsafe { t_write(to, b.as_ptr(), b.len()) } {
+                    n if n > 0 => {
+                        at += n;
+                        b = &b[n as usize..];
+                    }
+                    n => return n.min(-1),
+                }
+            }
+            0
+        };
+        let mut left = header.payload_len() - LAST;
+        let mut rc = send(to, &header.pack());
+        while rc == 0 && left > 0 {
+            let n = left.min(bytes.len());
+            rc = send(to, &bytes[..n]);
+            left -= n;
+        }
+        if rc == 0 {
+            let _ = sleep(Duration::from_millis(1500));
+            rc = send(to, &bytes[..LAST]);
+        }
+        let px = W as u64 * h as u64;
+        if rc == 0 {
+            say(format_args!("capacity-probe: image {px} pixels of {limit}, taken\n"));
+        } else {
+            say(format_args!("capacity-probe: image {px} pixels of {limit}, refused {} at byte {at}\n", -rc));
+            // What was refused ends the transfer, and the next is another's.
+            unsafe { t_close(to) };
+            at = 0;
+            to = open(T_OWRITE);
+            if to < 0 {
+                return fail_rc("image-place-again", to, 0);
+            }
+        }
+    }
+    0
+}
+
 // `capacity-probe hold <N> [<S>]`: N MiB of its own and N more set aside at the root file system's
 // connection, which every session shares, for S seconds or until something ends it. It looks at its
 // bytes each second and ends before only if one is another.
@@ -1548,6 +1671,13 @@ pub extern "C" fn rs_main() -> i64 {
             (Some(mib), Some(secs)) => hold_mode(mib, secs),
             _ => 35,
         };
+    }
+    if mode == Some(&b"talk"[..]) {
+        let Some(secs) = args.next().and_then(parse_num) else { return 36 };
+        return talk_mode(secs, args.next().and_then(parse_num).unwrap_or(0));
+    }
+    if mode == Some(&b"image"[..]) {
+        return image_mode();
     }
     if mode == Some(&b"account-wait"[..]) {
         return account_wait_mode();

@@ -29,6 +29,7 @@ Generated from note fields — do not edit between the markers
 | [[seam-exited-threads-wait-for-a-create]] | closed | sub-kernel-thread | chg-2026-10-20-in-proc-reap | OPEN-BUGS 2026-10-20 (the multi-threading overhaul, chunk C1) |
 | [[seam-extinction-line-unserialized]] | closed | abi-boot-banner | chg-2026-08-16-cons-writer-set | unfiled -- yip to main 2026-08-16 |
 | [[seam-fstat-errno-flattened-above-the-leaf]] | closed | sub-kernel-ninep-dev9p | chg-2026-08-16-dev9p-errno-class | unfiled -- yip to main 2026-08-16 |
+| [[seam-kaslr-link-va-unchecked]] | closed | sub-kernel-kaslr, sub-kernel-boot-entry | chg-2026-08-02-boot-sweep | task #24 |
 | [[seam-kobj-handle-release]] | closed | sub-stratum-bdev | chg-2026-08-02-stratum-sweep |  |
 | [[seam-login-halcyond-fallback]] | closed | sub-stratum-session | fnd-kt1-r1-c12 | the KT-1 audit round 1 (C-F12); the d-1a deferral |
 | [[seam-loom-sqpoll-owner-unbackstopped]] | closed | sub-kernel-loom | chg-2026-08-16-loom-charge-ledger | unfiled -- yip to main 2026-08-16 |
@@ -81,7 +82,6 @@ Generated from note fields — do not edit between the markers
 | [[seam-handle-based-dot]] | open | sub-kernel-territory | chg-2026-06-09-ls4-cwd | unfiled |
 | [[seam-hmp-push]] | open | sub-kernel-sched-smp | chg-2026-06-05-864-hmp-foundation | ARCH 8.4.4 -- the verification boundary |
 | [[seam-hwcap-boot-cpu-only]] | open | sub-kernel-boot-sequence, sub-kernel-alternatives | chg-2026-08-02-boot-sweep |  |
-| [[seam-kaslr-link-va-unchecked]] | open | sub-kernel-kaslr, sub-kernel-boot-entry | chg-2026-08-02-boot-sweep | task #24 |
 | [[seam-kstack-va-predictable]] | open | sub-kernel-thread | fnd-c10-r1-f7 | OPEN-BUGS 2026-11-03T13:06Z |
 | [[seam-larder-cacheable-proxy]] | open | sub-kernel-larder, sub-kernel-ninep-dev9p | chg-2026-07-09-larder-l1e |  |
 | [[seam-larder-lazy-array-robustness]] | open | sub-kernel-larder | fnd-25-r1-f1 |  |

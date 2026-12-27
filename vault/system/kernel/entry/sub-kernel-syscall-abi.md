@@ -231,7 +231,9 @@ confer no authority.
   form decides everything else under the hold -- a non-live source EBADF (a
   closed fd outranks a bad floor, as on Linux), the floor's range EINVAL, a
   forbidden alias EACCES, no free index at or above the floor EMFILE. Rights
-  are copied verbatim, never widened.
+  are copied verbatim, never widened. `SYS_HANDLE_EXPECT` (8, exact form only) reads x3 and x4 as
+  the devno and the qid path of the one file that may be replaced; a target that is free, names another
+  or is a /srv listener or a 9P session's root is ESTALE. Without the bit the two registers are not read.
 - `SYS_GETPPID` (132, vote 6) returns the parent's pid through
   `proc_parent_pid` under `g_proc_table_lock`: 0 when the parent is kproc
   (pid 0 -- init, and an orphan adopted while init is not alive) and for
@@ -549,6 +551,10 @@ Measured on this tree: **128** live numbers, the span runs to 138 with holes at 
 differences are empty. `syscall.native_holes_unassigned`, then named `native_gap_unassigned`, counts the eight holes above 128.
 libt has `t_postnote_tid`, libthyla-rs the same name.
 
+**`SYS_NOTED` = 46 knows three answers**: 0 goes on, 1 takes the note's default action, 2 (NINTR, operator vote 233,
+2026-12-26) goes on and lets the interrupted code's next system call answer `-EINTR` where it would wait
+([[sub-kernel-notes]]). Any other is -1, and the handler runs on.
+
 **The note table (2026-11-03, operator votes 18 and 20).** `SYS_NOTE_DISPOSE` = 139:
 name pointer, name length, disposition (`NOTE_DISP_DEFAULT` 0, `_IGNORE` 1, `_CAUGHT` 2),
 flags (`NOTE_DISP_RESTART` 1, on a caught row only). A name with no row (`sak`, any
@@ -572,6 +578,15 @@ descriptor, then the count, then the lengths of all entries, then the memory the
 [[sub-kernel-syscall-dispatch]]'s "Staging". `SYS__NATIVE_TOP` is 147 and `VIV_NATIVE_CEILING`
 146. libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
 calls are on it (0085).
+
+**The commit (2026-12-26, `dec-2026-12-26-heap-commit`).** `SYS_BURROW_COMMIT` = 148: `vaddr` (x0, page-aligned), `length`
+(x1, rounded up to a page). 0: every page of the range is there and charged, and no touch of it can
+be refused until the program changes the range itself. `-T_E_INVAL`: a zero or absurd length, an
+unaligned address, a hole, or anything but plain lazy memory that may be written. `-T_E_NOMEM`: a limit or the
+machine has no room, and only that. `-T_E_IO`: the thread is to die. Unlike the decommit it answers an errno and is
+not confined to the burrow window. libthyla-rs has `t_burrow_commit`; its heap and its `memory` module use it
+([[sub-libthyla-rs]]). `SYS__NATIVE_TOP` is 149 and `VIV_NATIVE_CEILING` 148; 147 is held for
+`SYS_SRV_PEER_CHILD`.
 
 **Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of
 `struct t_offer_file` (`fd`, `rights`; 8 bytes), `count` 1 to 256, `flags` 0; answers a positive

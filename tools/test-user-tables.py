@@ -53,7 +53,7 @@ def cut(s):
 MUTANTS=[
  ('leaf-in-no-line','mmu','    pg->table_lines |= 1ull << (i / TABLE_LINE);\n','    if (i % 9) pg->table_lines |= 1ull << (i / TABLE_LINE);\n','random',"a table's lines are"),
  ('line-kept','mmu','    pg->table_lines &= ~(1ull << (i / TABLE_LINE));\n','','random',"a table's lines are"),
- ('line-dropped-early','mmu','    for (u32 k = 0; k < TABLE_LINE; k++) if (line[k] & PTE_VALID) return;\n','    if (line[i % TABLE_LINE] & PTE_VALID) return;\n','random',"a table's lines are|a leaf is missing|a clear read"),
+ ('line-dropped-early','mmu','    for (u32 k = 0; k < TABLE_LINE; k++) if (line[k] & PTE_VALID) return;\n','    if (line[i % TABLE_LINE] & PTE_VALID) return;\n','random',"a table's lines are|a leaf is missing|a clear read|an empty table is forgotten"),
  ('lines-of-the-last-owner','mmu','    pg->table_lines = 0;\n','    pg->table_lines |= 2;\n','random',"a table's lines are"),
  ('reads-every-line','mmu','        const u64 from = lines >> (i / TABLE_LINE);\n','        const u64 from = ~0ull >> (i / TABLE_LINE);\n','random','a clear read|a piece ends at'),
  ('reads-every-line-in-the-hold','mmu','        const u64 from = lines >> (i / TABLE_LINE);\n','        const u64 from = ~0ull >> (i / TABLE_LINE);\n','holds','one hold read'),
@@ -74,6 +74,8 @@ MUTANTS=[
  ('way-back-in-one-hold','burrow','gone->tables_end, PIECE_STEPS);\n','gone->tables_end, ~0u);\n','holds','one hold gave back'),
  ('some-more-tables-in-the-hold','vma','at_once ? ~0u : GONE_TABLES','at_once ? ~0u : 2 * GONE_TABLES','holds','one hold gave back 256'),
  ('a-wait-for-each-table','mmu','        if (!c && owed)          user_tlbi_wait();\n','        if (owed)          user_tlbi_wait();\n','holds','one hold waited'),
+ ('a-wait-for-each-mapping-ahead','burrow','            if (leaves_return(v)) leaves_go_in(as, v, at, upto, &clear);\n','            if (leaves_return(v)) { leaves_go_in(as, v, at, upto, &clear); mmu_clear_end(&clear); }\n','holds','one hold waited'),
+ ('a-wait-for-each-mapping-copied','burrow','(from - slot) * PAGE_SIZE, *stop, c);\n','(from - slot) * PAGE_SIZE, *stop, c);\n    mmu_clear_end(c);\n','holds','one hold waited'),
  ('way-back-without-an-offer','burrow','gone->tables_end, PIECE_STEPS);\n        spin_unlock(&as->lock);\n        sched_loop_offer(SCHED_LOOP_STRIDE - 1u);\n','gone->tables_end, PIECE_STEPS);\n        spin_unlock(&as->lock);\n','holds','no offer between'),
  ('table-by-another-address','mmu','    *parent_entry = 0;\n    user_tlbi_va(vaddr);\n','    *parent_entry = 0;\n    user_tlbi_va(0);\n','random','a CPU may still'),
  ('unlinked-after-the-invalidate','mmu','    *parent_entry = 0;\n    user_tlbi_va(vaddr);\n','    user_tlbi_va(vaddr);\n    *parent_entry = 0;\n','random','a CPU may still'),

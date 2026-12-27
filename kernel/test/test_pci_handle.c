@@ -18,6 +18,7 @@
 #include <thylacine/mmio_handle.h>     // kobj_mmio_pa_claimed
 #include <thylacine/page.h>            // PAGE_SIZE
 #include <thylacine/pci_handle.h>
+#include <thylacine/pci_irq.h>         // pci_irq_create, and the runner's release
 #include <thylacine/virtio.h>          // VIRTIO_DEVICE_ID_RNG
 #include <thylacine/virtio_pci.h>      // virtio_pci_find_by_device_id
 #include <thylacine/handle.h>          // handle_get/put/close, RIGHT_*, KOBJ_PCI
@@ -488,6 +489,26 @@ void test_pci_claim_rng(void) {
     // The DTB interrupt-map is present on QEMU virt (proven by dtb.pci_intx_route).
     TEST_ASSERT(intid_valid, "INTx routing did not resolve from the DTB");
     TEST_ASSERT(intid >= 35 && intid <= 38, "swizzled INTID outside the [35,38] window");
+}
+
+// What the runner does with a function that a failing test has left claimed, and with an endpoint of it.
+void test_pci_claims_left_are_given_back(void) {
+    if (!rng_pci_present()) return;
+
+    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
+    int err = 0;
+    struct KObj_IRQ *irq = k ? pci_irq_create(k, PCI_IRQ_INTX, 0, &err) : NULL;
+    u32 ends   = pci_irq_test_release();
+    u32 claims = kobj_pci_test_release();
+    struct KObj_PCI *next = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
+    if (next) kobj_pci_unref(next);
+    u32 none = pci_irq_test_release() + kobj_pci_test_release();
+
+    TEST_ASSERT(k != NULL && irq != NULL, "a function and an endpoint of it");
+    TEST_EXPECT_EQ(ends, 1u, "the endpoint was not found");
+    TEST_EXPECT_EQ(claims, 1u, "the function was not found");
+    TEST_ASSERT(next != NULL, "it can be claimed again");
+    TEST_EXPECT_EQ(none, 0u, "something is found where nothing is left");
 }
 
 // Claiming a device-id with no matching VirtIO-PCI function returns NULL.

@@ -33,12 +33,10 @@
 // the child's thunk before exec_setup, so a successful spawn means the
 // flag is already there; we don't need to wait).
 //
-// IMPORTANT: this test marks the current Proc (kproc) console-attached
-// as a one-way side effect. The post-test boot path (joey_run + the
-// per-Proc tests that follow) is unaffected: rfork does NOT propagate
-// the console bit, so joey starts un-attached and self-stamps inside
-// joey_thunk (the existing pattern). kproc carrying the bit after this
-// test is benign.
+// A test that marks the current Proc (kproc) console-attached takes the mark
+// back. The kernel's own threads are not attached (cons_caller_frozen), so a
+// kproc left with it would have their log lines cut into a trusted episode for
+// the rest of the boot.
 
 #include "test.h"
 
@@ -50,13 +48,7 @@
 #include <thylacine/types.h>
 #include <thylacine/devproc.h>
 
-static void drain_zombies(void) {
-    int status = 0;
-    while (wait_pid(&status) > 0) { /* drain */ }
-}
-
 void test_sys_spawn_with_perms_zero_perm_is_spawn_full(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -79,14 +71,9 @@ void test_sys_spawn_with_perms_zero_perm_is_spawn_full(void) {
 }
 
 void test_sys_spawn_with_perms_console_attached_grants_may_post(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
-    // Mark the calling Proc (kproc) console-attached. proc_mark_console_-
-    // attached is idempotent; if the previous test ran first this is a
-    // no-op. The mark is permanent for kproc's lifetime — see the test
-    // file header for the rationale on why that's benign.
     proc_mark_console_attached(t->proc);
     TEST_ASSERT(proc_is_console_attached(t->proc),
         "kproc is now console-attached (pre-spawn invariant)");
@@ -94,6 +81,7 @@ void test_sys_spawn_with_perms_console_attached_grants_may_post(void) {
     int pid = sys_spawn_with_perms_for_proc(t->proc, "hello", 5,
                                             NULL, 0, CAP_NONE,
                                             SPAWN_PERM_MAY_POST_SERVICE);
+    proc_revoke_console_attached(t->proc);
     TEST_ASSERT(pid > 0, "spawn_with_perms + console-attached parent → pid");
 
     struct Proc *child = proc_find_by_pid(pid);
@@ -124,8 +112,6 @@ void test_sys_spawn_with_perms_console_attached_grants_may_post(void) {
 }
 
 void test_sys_spawn_with_perms_rejects_non_console_attached_parent(void) {
-    drain_zombies();
-
     // Make a fresh, NON-console-attached Proc to act as the parent.
     // The gate check inspects this Proc's flags, not current_thread's,
     // so we exercise the "ordinary unauthorized caller" path without
@@ -177,17 +163,17 @@ void test_sys_spawn_with_perms_rejects_non_console_attached_parent(void) {
 }
 
 void test_sys_spawn_with_perms_rejects_unknown_perm_bits(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
-    // Even from a console-attached parent (set by an earlier test), a
-    // perm_flags carrying garbage bits beyond SPAWN_PERM_ALL is rejected.
+    // Even from a console-attached parent, a perm_flags carrying garbage
+    // bits beyond SPAWN_PERM_ALL is rejected.
     proc_mark_console_attached(t->proc);
     u32 bad_perm = 0xDEAD0000u | SPAWN_PERM_MAY_POST_SERVICE;
     int rc = sys_spawn_with_perms_for_proc(t->proc, "hello", 5,
                                             NULL, 0, CAP_NONE,
                                             bad_perm);
+    proc_revoke_console_attached(t->proc);
     TEST_EXPECT_EQ(rc, -1, "unknown SPAWN_PERM_* bits → -1");
 }
 
@@ -198,8 +184,6 @@ void test_sys_spawn_with_perms_rejects_unknown_perm_bits(void) {
 // must not weaken. Driven through spawn_perm_grant_check directly: the gate
 // DECISION is the security-relevant logic, decoupled from the spawn body.
 void test_sys_spawn_with_perms_holder_delegates_may_post(void) {
-    drain_zombies();
-
     struct Proc *holder = proc_alloc();
     TEST_ASSERT(holder != NULL, "proc_alloc holder Proc");
     TEST_ASSERT(!proc_is_console_attached(holder),
@@ -227,8 +211,6 @@ void test_sys_spawn_with_perms_holder_delegates_may_post(void) {
 // by the held-MAY_POST_SERVICE path — it stays console-attach-only, so a
 // service-poster can never confer the console-trust used for elevation (I-27).
 void test_sys_spawn_with_perms_console_trusted_not_delegable(void) {
-    drain_zombies();
-
     struct Proc *holder = proc_alloc();
     TEST_ASSERT(holder != NULL, "proc_alloc holder Proc");
     proc_mark_may_post_service(holder);
@@ -250,9 +232,10 @@ void test_sys_spawn_with_perms_console_trusted_not_delegable(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
     proc_mark_console_attached(t->proc);
-    TEST_EXPECT_EQ(spawn_perm_grant_check(t->proc,
-        SPAWN_PERM_MAY_POST_SERVICE | SPAWN_PERM_CONSOLE_TRUSTED), 0,
-        "console-attached grants both bits");
+    int both = spawn_perm_grant_check(t->proc,
+        SPAWN_PERM_MAY_POST_SERVICE | SPAWN_PERM_CONSOLE_TRUSTED);
+    proc_revoke_console_attached(t->proc);
+    TEST_EXPECT_EQ(both, 0, "console-attached grants both bits");
 }
 
 // LS-5 (P1 console owner): SPAWN_PERM_CONSOLE_OWNER takes a console-attached
@@ -260,8 +243,6 @@ void test_sys_spawn_with_perms_console_trusted_not_delegable(void) {
 // from joey -- confers console ownership on the session shell. But it is NOT a back door to
 // CONSOLE_TRUSTED: a mere holder still cannot grant console-trust (I-27).
 void test_sys_spawn_with_perms_console_owner_grant_gate(void) {
-    drain_zombies();
-
     struct Proc *holder = proc_alloc();
     TEST_ASSERT(holder != NULL, "proc_alloc holder Proc");
     TEST_ASSERT(!proc_is_console_attached(holder),
@@ -307,8 +288,9 @@ void test_sys_spawn_with_perms_console_owner_grant_gate(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
     proc_mark_console_attached(t->proc);
-    TEST_EXPECT_EQ(spawn_perm_grant_check(t->proc, SPAWN_PERM_CONSOLE_OWNER), 0,
-        "console-attached grants CONSOLE_OWNER");
+    int owner = spawn_perm_grant_check(t->proc, SPAWN_PERM_CONSOLE_OWNER);
+    proc_revoke_console_attached(t->proc);
+    TEST_EXPECT_EQ(owner, 0, "console-attached grants CONSOLE_OWNER");
 }
 
 // LS-5 (P1 console owner): the bit->action WIRING. apply_spawn_perms is what
@@ -317,8 +299,6 @@ void test_sys_spawn_with_perms_console_owner_grant_gate(void) {
 // note), and NOTHING else must touch the owner pointer. Driven on a synthetic
 // Proc because a real spawn races the child's exit clearing the owner.
 void test_sys_spawn_with_perms_console_owner_set_wiring(void) {
-    drain_zombies();
-
     // Save the live owner so the test leaves the boot/session state untouched
     // (NULL during the suite -- joey has not relinquished, no session yet).
     struct Proc *saved = proc_test_console_owner();
@@ -356,7 +336,6 @@ void test_sys_spawn_with_perms_console_owner_set_wiring(void) {
 // input) AND single-holder (refused while a live renderer holds the role; the
 // child-thunk claim is a CAS that at most one concurrent grant wins).
 void test_sys_spawn_with_perms_renderer_gate(void) {
-    drain_zombies();
     proc_test_clear_console_renderer();          // known state
 
     // A non-attached Proc -- even holding MAY_POST_SERVICE -- cannot grant it.
@@ -425,7 +404,6 @@ static u64 seat_roles_bound_client(struct Proc *service) {
 }
 
 void test_sys_spawn_with_perms_seat_roles(void) {
-    drain_zombies();
     proc_test_seat_reset();
 
     struct Proc *plain = proc_alloc(), *poster = proc_alloc(), *manager = proc_alloc();
@@ -497,8 +475,6 @@ void test_sys_spawn_with_perms_seat_roles(void) {
 //     equally satisfied by a fixture nothing could ever debug.
 //   - the refusal runs the word login passes NOW.
 void test_sys_spawn_with_perms_seal_blocks_debug_and_dump(void) {
-    drain_zombies();
-
     struct Proc *shell = proc_alloc();
     struct Proc *bare  = proc_alloc();
     struct Proc *proxy = proc_alloc();

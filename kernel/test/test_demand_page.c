@@ -187,7 +187,7 @@ void test_pgtable_install_user_pte_attr_index(void) {
     // _attr with NORMAL_NC: the new capability -- an AttrIndx == 1 (NC) PTE.
     paddr_t nc_pa = page_to_pa(alloc_pages(0, KP_ZERO));
     TEST_ASSERT(nc_pa != 0, "alloc NC backing");
-    TEST_EXPECT_EQ(mmu_install_user_pte_attr(p->as, proc_resource_exempt(p), USER_VA,
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(p->as, NULL, proc_resource_exempt(p), USER_VA,
                        nc_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_NC), 0,
         "install NC PTE via _attr");
     u64 nc = walk_to_l3_entry(p->as->pgtable_root, USER_VA);
@@ -198,7 +198,7 @@ void test_pgtable_install_user_pte_attr_index(void) {
     // _attr with NORMAL_WB.
     paddr_t wb_pa = page_to_pa(alloc_pages(0, KP_ZERO));
     TEST_ASSERT(wb_pa != 0, "alloc WB backing");
-    TEST_EXPECT_EQ(mmu_install_user_pte_attr(p->as, proc_resource_exempt(p),
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(p->as, NULL, proc_resource_exempt(p),
                        USER_VA + ONE_PAGE, wb_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_WB), 0,
         "install WB PTE via _attr");
     u64 wb = walk_to_l3_entry(p->as->pgtable_root, USER_VA + ONE_PAGE);
@@ -491,6 +491,28 @@ static int               g_rev_probe_ok = -1;
 static struct Proc             *g_rev_sibling_proc = NULL;
 static const struct fault_info *g_rev_sibling_fi   = NULL;
 static enum fault_result        g_rev_sibling_got;
+
+// The runner's, after every test: a knob that a failed test left set answers the next
+// test's page-in.
+bool demand_page_test_release(void) {
+    bool set = g_rev_read_fail || g_rev_read_chunk != 0 || g_rev_read_eof >= 0 || g_rev_shift_vma ||
+               g_rev_protect_proc || g_rev_record_intr || g_rev_revoke_proc || g_rev_probe_as ||
+               g_rev_sibling_proc || g_rev_sibling_fi;
+    g_rev_read_fail    = false;
+    g_rev_read_chunk   = 0;
+    g_rev_read_eof     = -1;
+    g_rev_shift_vma    = NULL;
+    g_rev_protect_proc = NULL;
+    g_rev_record_intr  = false;
+    g_rev_revoke_proc  = NULL;
+    g_rev_probe_as     = NULL;
+    g_rev_sibling_proc = NULL;
+    g_rev_sibling_fi   = NULL;
+    return set;
+}
+
+// For the runner's own test of that.
+void demand_page_test_leave(void) { g_rev_read_fail = true; }
 
 static long rev_test_read(struct Spoor *c, void *buf, long n, s64 off) {
     (void)c;
@@ -1899,6 +1921,7 @@ void test_demand_page_file_past_limit_bus(void) {
     TEST_EXPECT_EQ(g_rev_read_calls, calls_before,
                    "refused BEFORE any read was issued");
 
+    g_rev_read_eof = -1;                     // the other tests read without an EOF
     drop_proc(p);
     burrow_unref(v);
 }
@@ -1941,6 +1964,7 @@ void test_demand_page_file_partial_page_zero_with_limit(void) {
     TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_USER_BUS,
                    "first wholly-past page refuses");
 
+    g_rev_read_eof = -1;                     // the other tests read without an EOF
     drop_proc(p);
     burrow_unref(v);
 }
@@ -1987,6 +2011,7 @@ void test_demand_page_file_cluster_clamps_at_limit(void) {
     TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_USER_BUS,
                    "past-limit slot refuses after the clamped cluster");
 
+    g_rev_read_eof = -1;                     // the other tests read without an EOF
     drop_proc(p);
     burrow_unref(v);
 }
@@ -3036,7 +3061,8 @@ void test_demand_page_idle_image_reclaimed_under_pressure(void) {
 // request. An exempt overshoot (the pool charged past its size by the TCB) is
 // folded in: one scan of the cache frees what the allocation is short by,
 // rather than one scan per page of the overshoot -- each of those under the
-// faulter's address-space lock.
+// faulter's address-space lock. No more than 512 pages go in one scan, for the
+// cache's lock is held through it.
 void test_demand_page_reclaim_asks_for_the_shortfall(void) {
     (void)image_cache_evict_idle_for_test();      // start from no idle image
     struct Proc *p = make_proc();
@@ -3046,40 +3072,43 @@ void test_demand_page_reclaim_asks_for_the_shortfall(void) {
 
     struct Spoor *s = spoor_alloc(&g_rev_test_dev);
     TEST_ASSERT(s != NULL, "spoor_alloc");
-    struct Burrow *v = image_lookup_or_create(s, 0, 2 * ONE_PAGE, /*exec=*/false,
+    const u32 n = 514;
+    struct Burrow *v = image_lookup_or_create(s, 0, n * ONE_PAGE, /*exec=*/false,
                                               BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
     TEST_ASSERT(v != NULL, "image_lookup_or_create");
-    TEST_EXPECT_EQ(burrow_map(p, v, USER_VA, 2 * ONE_PAGE, VMA_PROT_READ), 0, "burrow_map R");
+    TEST_EXPECT_EQ(burrow_map(p, v, USER_VA, n * ONE_PAGE, VMA_PROT_READ), 0, "burrow_map R");
     struct fault_info fi;
-    make_fi(&fi, USER_VA, /*is_write=*/false, /*is_instr=*/false);
-    TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_HANDLED, "page 0 in");
-    make_fi(&fi, USER_VA + ONE_PAGE, /*is_write=*/false, /*is_instr=*/false);
-    TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_HANDLED, "page 1 in");
+    bool in = true;
+    for (u32 i = 0; i < n; i++) {
+        make_fi(&fi, USER_VA + i * ONE_PAGE, /*is_write=*/false, /*is_instr=*/false);
+        in = in && userland_demand_page(p, &fi) == FAULT_HANDLED;
+    }
+    TEST_ASSERT(in, "every page in");
     drop_proc(p);
     burrow_unref(v);
     TEST_EXPECT_EQ(burrow_handle_count(v), 1, "the cache's ref alone");
-    TEST_EXPECT_EQ(burrow_image_resident_count(v), 2u, "an idle image holding two pages");
+    TEST_EXPECT_EQ(burrow_image_resident_count(v), n, "an idle image holding them all");
 
-    // Park the pool ONE PAST full (an exempt overshoot): a one-page allocation
-    // is short by two. Asked per page, the reclaim would strip one, the charge
-    // would be refused again, and a second scan would strip the other.
+    // Park the pool n - 1 PAST full (an exempt overshoot): a one-page allocation
+    // is short by n. Asked per page, the reclaim would strip one, the charge
+    // would be refused again, and so on for every page.
     const u32 pool = capacity_pool_pages();
     const u32 room = pool - capacity_pool_charged();
     TEST_ASSERT(room > 0, "the pool has room to park");
-    capacity_pool_park_for_test(room + 1);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool + 1, "over-full by one");
+    capacity_pool_park_for_test(room + n - 1);
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool + n - 1, "over-full");
     const u64 r0  = image_cache_reclaims_for_test();
     const u64 rp0 = image_cache_reclaimed_pages_for_test();
     struct page *pg = alloc_user_pages(0, 0, /*exempt=*/false);
     TEST_ASSERT(pg != NULL, "served at the overshoot");
-    TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 1,
-                   "ONE reclaim call: the shortfall was asked for whole (per page it would be two)");
-    TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + 2,
-                   "and it freed the two pages the charge was short by");
-    TEST_EXPECT_EQ(burrow_image_resident_count(v), 0u, "the image is stripped");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "over-full + 1 - 2 = at the edge");
+    TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 2,
+                   "TWO reclaim calls, of 512 pages and of the rest: not one, and not one per page");
+    TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + n - 1,
+                   "and they freed what the charge was short by: these and the node over the first 512");
+    TEST_EXPECT_EQ(burrow_image_resident_count(v), 1u, "so the image keeps a page");
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "at the edge");
     free_pages(pg, 0);
-    capacity_pool_unpark_for_test(room + 1);
+    capacity_pool_unpark_for_test(room + n - 1);
     TEST_ASSERT(image_cache_evict_idle_for_test() >= 1, "evicted at the end");
 }
 

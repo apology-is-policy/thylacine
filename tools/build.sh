@@ -407,6 +407,19 @@ stratum_host_tools_stale() {
     return 1
 }
 
+# How far the image may still grow before kernel.ld refuses it.
+kernel_room() {
+    local syms name; local -a at=()
+    syms="$("$LLVM_PREFIX/bin/llvm-nm" --defined-only "$1")" || return 1
+    for name in _kernel_start _kernel_end KERNEL_LOAD_PA KERNEL_WINDOW KERNEL_WINDOW_FLOOR; do
+        at+=("$(awk -v n="$name" '$3 == n { print $1 }' <<< "$syms")")
+        [[ ${at[${#at[@]}-1]} =~ ^[0-9a-f]+$ ]] || { echo "==> $1 has no $name" >&2; return 1; }
+    done
+    local end=$(( 16#${at[1]} - 16#${at[0]} + (16#${at[2]} & (16#${at[3]} - 1)) ))
+    printf '==> the kernel ends at 0x%x of its window of 0x%x: %d KiB more, and the linker refuses it\n' \
+        "$end" "$(( 16#${at[3]} ))" "$(( (16#${at[3]} - 16#${at[4]} - end) / 1024 ))"
+}
+
 build_kernel() {
     echo "==> Building kernel (build_type=$build_type, sanitize='${sanitize_cmake}', tests=$kernel_tests, dir=$KERNEL_BUILD)"
     cmake -S "$REPO_ROOT" -B "$KERNEL_BUILD" \
@@ -421,6 +434,7 @@ build_kernel() {
     # HX-2: bake the live symbol table from the linked ELF + re-link (two-pass;
     # shared with tools/test-fault.sh so every dump path is symbolized).
     "$REPO_ROOT/tools/regen-halls-symtab.sh" "$KERNEL_BUILD" "$verbose"
+    kernel_room "$KERNEL_BUILD/thylacine.elf" || exit 1
     no_builder_paths "the kernel" "$KERNEL_BUILD/thylacine.bin" || exit 1
     bc_say_whom "$KERNEL_BUILD/thylacine.bin"
 
@@ -955,7 +969,7 @@ EOF
     # build_rust_progs, staged into $pouch_progs like the pouch binaries). The
     # -f guard in the copy loop below stages nothing when build_rust_progs
     # self-skipped off the track-R box, so this entry is inert there.
-    local pouch_bins=( "pouch-hello" "pouch-hello-stdio" "pouch-hello-printf" "pouch-hello-malloc" "pouch-hello-mallocng-torture" "pouch-hello-threads" "pouch-hello-exitgroup" "pouch-hello-poll" "pouch-hello-getrandom" "pouch-hello-sockets" "pouch-hello-net" "pouch-hello-pair" "pouch-hello-dgram" "pouch-hello-stream" "pouch-hello-signals" "pouch-hello-sodium" "pouch-hello-argv" "pouch-hello-fault" "pouch-hello-pty" "pouch-hello-fopen" "pouch-hello-fd" "pouch-hello-links" "pouch-hello-times" "pouch-hello-tz" "pouch-hello-locks" "pouch-hello-fs" "pouch-hello-env" "pouch-hello-spawn" "pouch-hello-susp" "pouch-hello-reentry" "pouch-hello-identity" "pouch-hello-mem" "pouch-hello-guard" "pouch-hello-jitthunk" "pouch-hello-descriptor-ops" "pouch-hello-dup2-self" "pouch-hello-handle-query" "pouch-hello-spawn-actions" "pouch-hello-fdfull" "pouch-hello-dlopen" "pouch-hello-cxx" "sdl-probe" "sdl-audio-probe" "make" "r1hello" )
+    local pouch_bins=( "pouch-hello" "pouch-hello-stdio" "pouch-hello-printf" "pouch-hello-malloc" "pouch-hello-mallocng-torture" "pouch-hello-threads" "pouch-hello-cancel" "pouch-hello-exitgroup" "pouch-hello-poll" "pouch-hello-getrandom" "pouch-hello-sockets" "pouch-hello-net" "pouch-hello-pair" "pouch-hello-dgram" "pouch-hello-stream" "pouch-hello-signals" "pouch-hello-sodium" "pouch-hello-argv" "pouch-hello-fault" "pouch-hello-pty" "pouch-hello-fopen" "pouch-hello-fd" "pouch-hello-links" "pouch-hello-times" "pouch-hello-tz" "pouch-hello-locks" "pouch-hello-fs" "pouch-hello-env" "pouch-hello-spawn" "pouch-hello-susp" "pouch-hello-reentry" "pouch-hello-identity" "pouch-hello-mem" "pouch-hello-guard" "pouch-hello-jitthunk" "pouch-hello-descriptor-ops" "pouch-hello-dup2-self" "pouch-hello-handle-query" "pouch-hello-spawn-actions" "pouch-hello-fdfull" "pouch-hello-dlopen" "pouch-hello-cxx" "sdl-probe" "sdl-audio-probe" "make" "r1hello" )
     local pouch_progs="$BUILD_DIR/pouch/progs"
     # DX-2 (Cryptid): dosbox-x (17.6 MB) is DEFAULT-ON (operator direction
     # 2026-09-03; mirrors build_go_goroot's opt-out). THYLACINE_BAKE_DOSBOX=0
@@ -1238,6 +1252,13 @@ DOSBOXCONF
         > "$BUILD_DIR/regen-halls-symtab.log" 2>&1 \
         || { tail -20 "$BUILD_DIR/regen-halls-symtab.log" >&2
              echo "==> symbol table link check FAILED -- see tools/test-regen-halls-symtab.py" >&2
+             exit 1; }
+
+    # The key that test.sh sends to the guest's input probe goes out whether or not
+    # the injector's log can be written. Under a stand-in QEMU; about two seconds.
+    python3 "$REPO_ROOT/tools/test-qmp-inject-key.py" > "$BUILD_DIR/qmp-inject-key.log" 2>&1 \
+        || { tail -20 "$BUILD_DIR/qmp-inject-key.log" >&2
+             echo "==> key injector check FAILED -- see tools/test-qmp-inject-key.py" >&2
              exit 1; }
 }
 
@@ -4252,7 +4273,7 @@ build_stratum_pool_fixture() {
     #
     # A guard must ask what the MINT decided, not re-derive it from an input.
     printf 'cipher=%s\nclade=%s\ngoroot=%s\nowner=%s\nnot-for-people=%s\n' "$mkfs_cipher" "$bake_clade" "$bake_goroot" \
-        "$([[ "$first_start" == ON ]] && echo none || echo baked)" "$(bc_not_for_people | sed 's/=n//g')" > "$BUILD_DIR/pool-contents"
+        "$([[ "$first_start" == ON ]] && echo none || echo baked)" "$(bc_not_for_people | sed 's/=[a-z]*//g')" > "$BUILD_DIR/pool-contents"
 
     # P6-pouch-stratumd-boot 16c: populate the freshly-formatted pool with
     # the boot binary corpus + a sentinel for joey's post-pivot probe. The
@@ -5697,7 +5718,7 @@ build_pouch_progs() {
     rm -f "$progs_out"/pouch-hello*.o "$progs_out"/pouch-hello*
 
     local prog
-    for prog in pouch-hello pouch-hello-stdio pouch-hello-printf pouch-hello-malloc pouch-hello-mallocng-torture pouch-hello-threads pouch-hello-exitgroup pouch-hello-poll pouch-hello-getrandom pouch-hello-sockets pouch-hello-net pouch-hello-pair pouch-hello-dgram pouch-hello-stream pouch-hello-signals pouch-hello-sodium pouch-hello-argv pouch-hello-fault pouch-hello-pty pouch-hello-fopen pouch-hello-fd pouch-hello-links pouch-hello-times pouch-hello-tz pouch-hello-locks pouch-hello-fs pouch-hello-env pouch-hello-spawn pouch-hello-susp pouch-hello-reentry pouch-hello-identity pouch-hello-mem pouch-hello-guard pouch-hello-jitthunk pouch-hello-descriptor-ops pouch-hello-dup2-self pouch-hello-handle-query pouch-hello-spawn-actions pouch-hello-fdfull; do
+    for prog in pouch-hello pouch-hello-stdio pouch-hello-printf pouch-hello-malloc pouch-hello-mallocng-torture pouch-hello-threads pouch-hello-cancel pouch-hello-exitgroup pouch-hello-poll pouch-hello-getrandom pouch-hello-sockets pouch-hello-net pouch-hello-pair pouch-hello-dgram pouch-hello-stream pouch-hello-signals pouch-hello-sodium pouch-hello-argv pouch-hello-fault pouch-hello-pty pouch-hello-fopen pouch-hello-fd pouch-hello-links pouch-hello-times pouch-hello-tz pouch-hello-locks pouch-hello-fs pouch-hello-env pouch-hello-spawn pouch-hello-susp pouch-hello-reentry pouch-hello-identity pouch-hello-mem pouch-hello-guard pouch-hello-jitthunk pouch-hello-descriptor-ops pouch-hello-dup2-self pouch-hello-handle-query pouch-hello-spawn-actions pouch-hello-fdfull; do
         echo "==> pouch prog: $prog"
         # 1. compile (clang). -nostdinc + -isystem: pouch owns the include
         #    path. -fno-pie: non-PIC codegen for a fixed-address ET_EXEC.

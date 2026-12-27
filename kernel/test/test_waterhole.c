@@ -694,11 +694,15 @@ void test_waterhole_map_waits_by_the_run(void) {
     wh_drop(p);
 
     TEST_ASSERT(h >= 0 && in && un == 0 && out, "1024 pages mapped and unmapped");
-    // Eight runs of 128 and a table's edge in two of them; then the leaves of two tables
-    // or three, cleared in one hold, and each table that goes.
+    // Eight runs of 128 and a table's edge in two of them. Then three pieces of 256 leaves
+    // ahead of the hold, each with a wait for each table it is in, one wait for the leaves the
+    // hold takes, and each table that goes.
+    u64 ahead = 0;
+    for (u64 at = (u64)va, len = 256ull * PAGE_SIZE, i = 0; i < 3; i++, at += len)
+        ahead += ((at + len - 1) >> 21) - (at >> 21) + 1u;
     TEST_ASSERT(w1 - w0 >= 8u && w1 - w0 <= 10u, "a map waits once a run");
     TEST_ASSERT(freed >= 3u, "fixture: the unmap gives tables back");
-    TEST_EXPECT_EQ(w2 - w1, (u64)freed + 1u, "an unmap once for all leaves, and once for each table it frees");
+    TEST_EXPECT_EQ(w2 - w1, ahead + 1u + freed, "an unmap once for the leaves of a piece, and once for each table it frees");
 }
 
 // A part of a waterhole keeps all of it alive, so it counts as all of it, and goes whole.

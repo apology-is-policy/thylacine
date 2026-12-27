@@ -24,6 +24,7 @@ code:
   - usr/lib/libthyla-rs/src/io.rs
   - usr/lib/libthyla-rs/src/jit.rs
   - usr/lib/libthyla-rs/src/loom.rs
+  - usr/lib/libthyla-rs/src/memory.rs
   - usr/lib/libthyla-rs/src/loom/ring_abi.rs
   - usr/lib/libthyla-rs/src/mycelium.rs
   - usr/lib/libthyla-rs/src/net.rs
@@ -53,7 +54,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -220,7 +221,10 @@ walks the auxv once, then calls `rs_main` and tail-calls the exit syscall with
 its return value. A panic says one line and exits with status 1 (`last_words.rs`):
 `NAME: panicked at FILE:LINE`, and the text where that is fixed in the source. A message
 made of values is left out, for it can hold what the program was given, and some are
-given passphrases. The line goes to fd 2 where that is a terminal. A program started
+given passphrases. Where the heap has refused something the line ends in
+`; the heap last refused N KiB` (`alloc::refused`): every allocation that fails panics at the
+same line of the `alloc` crate, and the size tells which it was. In whole KiB, so no
+passphrase's length is told. The line goes to fd 2 where that is a terminal. A program started
 without standard files has something else there, a connection or a file of its own, and
 says it on the kernel's console. A program that called `last_words::withhold` says nothing:
 a trusted episode holds whoever writes to the console until it ends, and the death of the seat's
@@ -233,19 +237,20 @@ display dead for up to about 90 s).
 
 ## Mechanism
 
-### The prologue does one auxv walk and services two tags
+### The prologue does one auxv walk and services four tags
 
 Before `rs_main` runs, the shim walks past argv and envp to the auxv and reads
-it once, servicing both tags the runtime cares about:
+it once, servicing the tags the runtime cares about:
 
 - the vDSO clock page (a Thylacine-private tag, deliberately outside the
   System V range so a ported libc ignores it) — validated for magic, version
   and a non-zero frequency, then cached in a static;
 - the standard hardware-capability word, which is republished into
   `compiler_builtins`' `__aarch64_have_lse_atomics` byte when the CPU reports
-  FEAT_LSE.
+  FEAT_LSE;
+- the base and the size of the initial thread's stack, for `stack_base()` and `stack_size()`.
 
-That second one is the userspace twin of the kernel's boot-time atomics
+The second one is the userspace twin of the kernel's boot-time atomics
 patcher: same question (does this core have LSE?), same answer source (the ID
 registers, via the kernel), different mechanism (a byte the outline helpers
 branch on, rather than rewritten instructions). It is per-binary rather than
@@ -307,12 +312,27 @@ trim decommits the free tail of its top segment once that tail passes 2 MiB,
 and releases a reservation it has emptied; a large block's pages leave with its
 detach.
 
-This module supplies the three kernel calls the policy is built from —
-`SYS_BURROW_RESERVE` at read-write, `SYS_BURROW_DECOMMIT` and the range form of
-`SYS_BURROW_DETACH` — and exposes the heap's `footprint()`, `trim()` and
-`reservations()`. dlmalloc runs under a spinlock, so peer threads' small
+This module supplies the four kernel calls the policy is built from —
+`SYS_BURROW_RESERVE` at read-write, `SYS_BURROW_COMMIT`, `SYS_BURROW_DECOMMIT` and the range form of
+`SYS_BURROW_DETACH` — and exposes the heap's `footprint()`, `trim()`,
+`reservations()`, `lay_ballast()`, `ballast()`, `ballast_used()` and `spare_vec()`, a list for what the program can do without, which is never
+had from the ballast (unsafe: the program's global allocator has to be `ThylaAlloc`). Since 2026-12-26 the heap commits what it hands out, so at a
+limit an allocation is refused and no store to it is. dlmalloc runs under a spinlock, so peer threads' small
 allocations serialize; a large block's reserve and detach run outside it, taking
 the lock only to count the block.
+
+### Memory that no allocation asks for
+
+A program at its limit can still end by a touch: its stack goes deeper, or a page of its own code runs for
+the first time. `memory` has that memory before it is needed (2026-12-26, S29-518). `commit_stack(below)` commits
+the pages from the stack pointer down, not past the stack's end, and is false on any stack but the initial
+thread's. `commit_data()` commits `.data` and `.bss` (`data_len()` bytes), which the kernel gives page by page as well. `read_image()` has each page of `.text` and `.rodata` read once: a file's mapping cannot be committed, but a page
+that a running program maps is not taken back. The pages are the system cache's; the account pays for the page tables, and for the pages of a file that the cache does not keep. The kernel does the reading, by a futex wait that is over at once: a page that is refused
+is `EFAULT` there and false here, where the program's own touch would end it. The bounds are symbols that `usr/scripts/aarch64-userspace.ld` provides
+to a program that asks for them. `have_own(stack, beside)` does all three, if the account has room for the first two and for `beside` bytes more, and is false
+when a part is refused or `beside` is not free after it; `room()` is that figure, of `CLASS_ALLOC`, and 0 when the account cannot be asked. Halcyon's session calls it ([[sub-halcyond]]), and so does the
+host of each terminal ([[sub-kaua-term]]). A `service_worker` has its whole stack, 128 KiB,
+committed when it is made, or is not made.
 
 ### The kernel resolves; userspace only splits
 
@@ -685,9 +705,9 @@ does is *compose* with several invariants, in one of two ways:
 **[[inv-i5]]** and **I-42** — composed by absence, as described in Mechanism.
 The library cannot express the violating operation.
 
-**[[inv-i32]]** — the heap's reservations are lazy, so its pages are charged
-to the program's page budget as they are touched, not at reservation, and
-uncharged as the heap decommits or detaches them: a native program's footprint
+**[[inv-i32]]** — the heap's reservations cost nothing, and its pages are charged
+to the program's page budget as the heap commits them, before it hands them out, and
+uncharged as it decommits or detaches them: a native program's footprint
 follows what it holds, in both directions.
 
 **I-2** and **I-6** (capability and rights monotonic reduction — neither has a
@@ -882,12 +902,10 @@ instant, and falling back to the syscall when the page is absent.
 - **Exhausting memory and a panic are one exit status.** A refused allocation
   panics, and its line names the allocator's source (2026-12-25; until then no
   panic said anything). A program that the kernel ends at a page it finds no
-  memory for says nothing. The fallible forms (`Vec::try_reserve` and the like) see a refusal, but the
-  heap reserves lazily, so a refusal means the address space ran out; memory
-  runs out at the page a program first touches, and the kernel ends whichever
-  program touched it -- not necessarily the one that grew, since nothing picks
-  a victim (ARCH 6.5) -- with the same status 1. So no allocation form lets a
-  program survive exhaustion, and a program whose status 1 is a verdict
+  memory for says nothing. Since 2026-12-26 the heap is refused at the allocation, so the fallible forms
+  (`Vec::try_reserve` and the like) report want of memory and the program goes on; a touch that is not the
+  heap's still ends it with the same status 1, and whichever program touches ends, since nothing picks a
+  victim (ARCH 6.5). So a program whose status 1 is a verdict
   (`cmp`'s "differ", `grep`'s "no match") must not hold an input of unbounded
   size -- the filters stream theirs, a line of at most `LINE_MAX`
   (`coreutils::stream`, sub-coreutils-lib).

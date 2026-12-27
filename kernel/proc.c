@@ -1285,8 +1285,9 @@ static void proc_reparent_children(struct Proc *p) {
         // interleaved byte-for-byte with tapestryd's posture line on another
         // CPU (`ttaappeessttrryydd`, thyla-pi). name[] is always NUL-terminated
         // (proc_set_name) and "" on a never-exec'd Proc.
+        u8 bytes[CONS_DIAG_LINE_MAX];
         struct cons_diag_line dl;
-        cons_diag_line_init(&dl);
+        cons_diag_line_init(&dl, bytes, sizeof(bytes));
         cons_diag_line_puts(&dl, "proc: orphan pid=");
         cons_diag_line_putdec(&dl, (u64)c->pid);
         cons_diag_line_puts(&dl, " name=\"");
@@ -2302,6 +2303,7 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
             ct->note_saved_elr    = t->note_saved_elr;
             ct->note_saved_spsr   = t->note_saved_spsr;
             ct->note_saved_mask   = t->note_saved_mask;
+            ct->note_break        = t->note_break & NOTE_BREAK_SAVED;
             for (u32 i = 0; i < sizeof(ct->note_saved_fp); i++)
                 ct->note_saved_fp[i] = t->note_saved_fp[i];
             for (u32 i = 0; i < sizeof(ct->note_handling_name); i++)
@@ -3111,8 +3113,9 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
     // kernel and what it decided (tools/interactive: the BREAK lever). Outside
     // the lock -- the emitter takes the TX ring lock and needs nothing of the
     // table.
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "cons: SAK (");
     cons_diag_line_puts(&l, why);
     cons_diag_line_puts(&l, ")\n");
@@ -3338,7 +3341,7 @@ struct ShareFamily *proc_image_share_fork_locked(struct Proc *parent, struct Pro
     // the child onto the parent's: a space is in one family, and the parent's
     // is published. A published space's pointer is written only here, under
     // this lock, once (NULL to a family), and without the parent's as->lock,
-    // which a clone holds across its copy (audit round 37 P2-1). The two
+    // which others hold for long walks (audit round 37 P2-1). The two
     // readers that do not hold this lock see it either way and are sound
     // either way: a clone that reads NULL gives its child a new family, which
     // its own publication moves onto this one (the arm below); an unmap fold
@@ -4101,10 +4104,9 @@ static struct Thread *caught_pick(struct Proc *p, u32 fam, struct Thread *poster
 }
 
 // Make a designee take its note: wake it if it is blocked in an unwinding wait,
-// else kick it, so a thread running at EL0 takes an IRQ into its tail. Until a
-// table governs the Proc, a wait of that kind rides the note out and the first
-// row's re-read is what ends it, so a wake here would be for nothing. Caller
-// holds x->wait_lock.
+// else kick it, so a thread running at EL0 takes an IRQ into its tail. Only a
+// Proc that a table governs has waits of that kind (thread_caught_wait_kind).
+// Caller holds x->wait_lock.
 static void caught_rouse_locked(struct Thread *x) {
     if (caught_waits(x, CAUGHT_WAIT_UNWINDS) && notes_table_governs(x->proc)) {
         struct Rendez *r = x->rendez_blocked_on;
@@ -5387,8 +5389,12 @@ static inline void left_space_test_hook(struct Proc *p) { (void)p; }
 // Nothing after this may touch user memory.
 static void proc_leave_space_at_exit(struct Thread *t, struct Proc *p) {
     if (!p->as) return;
-    thread_clear_child_tid_handoff(t, p);
-    t->clear_child_tid = 0;
+    if (t->clear_child_tid) {
+        addrspace_hold_copies(p->as);    // or a fault of one that is to die is refused
+        thread_clear_child_tid_handoff(t, p);
+        addrspace_let_copies(p->as);
+        t->clear_child_tid = 0;
+    }
     proc_wait_alone(p);
     struct AddrSpace *old;
     irq_state_t s = proc_table_lock_acquire();
@@ -5543,8 +5549,9 @@ void proc_fault_terminate(const char *name, uintptr_t faulting_addr) {
     // was also invisible to the framebuffer console (#76). The cons_diag_line
     // API fixes both, keeps this file's emits on one sanctioned path, and lands
     // the line as ONE push (ARCH 23.5.2 "UNIT ATOMICITY").
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line dl;
-    cons_diag_line_init(&dl);
+    cons_diag_line_init(&dl, bytes, sizeof(bytes));
     cons_diag_line_puts(&dl, "user fault: pid=");
     cons_diag_line_putdec(&dl, (u64)p->pid);
     cons_diag_line_puts(&dl, " reason=\"");
@@ -5651,6 +5658,7 @@ static void exits_term(int code, int sig, const char *msg) {
     if (p == g_kproc)        extinction("exits from kproc (boot thread)");
     if (p->state != PROC_STATE_ALIVE)
                              extinction("exits from non-ALIVE proc (double exits?)");
+    notes_let_copies(t);        // the death may be one that the delivery of a note came upon
 
     // P3-A (R5-H F75 close): all lineage mutations + parent wakeup
     // happen UNDER g_proc_table_lock atomically. The previous code did
@@ -5809,6 +5817,11 @@ void thread_exit_self(void) {
     if (t->state != THREAD_RUNNING)
                              extinction("thread_exit from non-RUNNING thread (defensive — kernel state corruption?)");
 
+    // The store after the commit may not sleep, so no fork copies the space until it is made
+    // (ARCH 6.5). A thread that is to make one says so while it may still wait for a copy.
+    const bool stores = t->clear_child_tid != 0 && p->as != NULL;
+    if (stores) addrspace_hold_copies(p->as);
+
     // ARCH 7.3.1: the decision is one p->threads_lock hold. live_threads counts
     // t, so the last live thread reads 1. A non-last exit takes nothing else.
     irq_state_t s = proc_threads_lock(p);
@@ -5846,6 +5859,7 @@ void thread_exit_self(void) {
         if (p->handles)
             __atomic_or_fetch(&p->proc_flags, PROC_FLAG_EXIT_CLOSING, __ATOMIC_RELEASE);
         proc_threads_unlock(p, s);
+        if (stores) addrspace_let_copies(p->as);    // the last one out stores while it may wait
 
         // #68 (completes the #926 multi-thread seam): the LAST Thread out closes
         // the Proc's handles HERE, in a deliberately-opened RUNNING+ALIVE window
@@ -5927,9 +5941,10 @@ void thread_exit_self(void) {
     // live-peer decision relies on it --
     // and with no lock held (torpor_wake takes a bucket's lock). The store may
     // fault but never sleeps: demand_page_locked refuses a thread that is not
-    // RUNNING the one page-in that would. The last thread out has done its own
-    // before it left the space.
+    // RUNNING the one page-in that would, and no fork copies the space. The last thread out
+    // has done its own before it left the space.
     thread_clear_child_tid_handoff(t, p);
+    if (stores && !become_zombie) addrspace_let_copies(p->as);
 
     sched();
     extinction("thread_exit_self: returned from sched (impossible)");
@@ -8188,9 +8203,9 @@ void proc_test_unlink(struct Proc *p) {
 // helpers above mark every Proc they splice in and rfork never does, so the
 // rule follows from how a Proc entered the table, not from its shape: a fixture
 // with a hand-linked thread, or one fabricated a zombie, is caught as surely as
-// a thread-less one. Left linked, it holds every later
-// `while (wait_pid(&st) > 0)` drain for good (a live one never exits) or
-// extincts it (a fabricated zombie has no exiting thread to reap). Unlink each
+// a thread-less one. Left linked, it holds every later wait for any child
+// for good (a live one never exits) or extincts it (a fabricated zombie has
+// no exiting thread to reap). Unlink each
 // marked child of kproc, its subtree with it, and return how many (the first
 // `max` pids land in `pids`). The memory stays allocated, threads and all: the
 // failed test may have left pointers to it anywhere.
@@ -8214,6 +8229,33 @@ u32 proc_test_release_leaked(int *pids, u32 max) {
     }
     proc_table_lock_release(s);
     return n;
+}
+
+// proc_test_children -- the caller's children that nobody has reaped, by pid:
+// how many, of which the first `max` land in `pids`.
+u32 proc_test_children(int *pids, u32 max) {
+    u32 n = 0;
+    irq_state_t s = proc_table_lock_acquire();
+    for (struct Proc *c = current_thread()->proc->children; c; c = c->sibling) {
+        if (n < max) pids[n] = c->pid;
+        n++;
+    }
+    proc_table_lock_release(s);
+    return n;
+}
+
+// proc_test_kill_child -- kill one of the caller's children, asleep or stopped
+// as it may be. False where there is none of that pid that still lives.
+bool proc_test_kill_child(int pid) {
+    bool killed = false;
+    irq_state_t s = proc_table_lock_acquire();
+    for (struct Proc *c = current_thread()->proc->children; c && !killed; c = c->sibling) {
+        if (c->pid != pid || c->state != PROC_STATE_ALIVE) continue;
+        proc_group_kill(c);
+        killed = true;
+    }
+    proc_table_lock_release(s);
+    return killed;
 }
 
 // proc_test_legate_teardown — run the A-4a legate-scope teardown walk for

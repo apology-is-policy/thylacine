@@ -39,7 +39,7 @@ static volatile u8 *g_rtc;
 
 #ifdef KERNEL_TESTS
 static s64 g_rtc_skew;
-void rtc_skew_for_test(s64 seconds) { __atomic_store_n(&g_rtc_skew, seconds, __ATOMIC_RELAXED); }
+s64 rtc_skew_for_test(s64 seconds) { return __atomic_exchange_n(&g_rtc_skew, seconds, __ATOMIC_RELAXED); }
 #endif
 
 static u64 read_seconds(volatile u8 *rtc) {

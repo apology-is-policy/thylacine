@@ -122,6 +122,8 @@ all the others.
   gives up the rest of its message. No call here copies, allocates or maps.
 - A stream's vector is one call, and the kernel sends all of it.
   `MSG_WAITALL` alone goes on by itself.
+  Behind the first bytes a cancellation is left for the next call, on a socketpair as on
+  a connection, so what was moved is told (`__pouch_cancel_later`).
 - `recvmsg` gives `IP_PKTINFO` whenever there is room for it: the option that
   asks for it would be state.
 - `setsockopt` accepts what already holds (no Nagle, fixed buffers, no
@@ -137,17 +139,18 @@ then that file, and **no socket**: a `send` on it is `ENOTSOCK`, a `write`
 works).
 
 **A step makes its object on a number of its own and MOVEs it onto the
-socket's** (`become`, `SYS_HANDLE_DUP_TO` with `MOVE`), in one step of the
+socket's** (`become`, `SYS_HANDLE_DUP_TO` with `MOVE` and `EXPECT`), in one step of the
 kernel's. A call on another thread meets the socket as it was or as it is,
 never a number that is nobody's. Close-on-exec and "do not wait" go along, read
 only when the object is there: what another thread says of the descriptor while
 `connect` waits is kept.
-Right before the MOVE the step looks at the socket once more (`is_still`): the
+The MOVE names the socket that the step began with, and the kernel compares
+as it puts the new object there: the
 device and inode number that `fstat` gives of a fresh socket are its own for
 good, and an object that is nothing yet stays that. (They are a pair's own too,
 but no connection's: all connections have number 0 of one device.) Another
-object there is another
-thread's doing. If it closed the socket, the call is `EBADF` and whatever has
+object there (`ESTALE`, which `gone` puts into the call's own words) is another
+thread's doing, and so is the step's own object on the socket's number, which was free then. If it closed the socket, the call is `EBADF` and whatever has
 the number now is not touched; if it bound or connected it first, the call
 answers what it would have on such a socket. Two threads that bind one fresh
 socket: both may post, and the later one is `EINVAL`; its name stays taken, as
@@ -343,8 +346,8 @@ one question to the kernel said just now, on the caller's stack.
 There is no shared state here, so there is no lock. What is left is the race
 every descriptor has, a close and reuse of its number by another thread, and
 it is met at four places: a verb (asked again once `ctl` is open), `accept`
-and `connect` after a wait (asked again), an AF_UNIX step before its MOVE
-(`is_still`), and a number this library made and gives back, which is not
+and `connect` after a wait (asked again), an AF_UNIX step at its MOVE
+(the kernel compares), and a number this library made and gives back, which is not
 closed again after `EBADF` (`shut`).
 
 ## Invariants enforced
@@ -428,10 +431,8 @@ stays taken until its poster exits.
 
 [[seam-pouch-sendmsg]] (no descriptor goes with a message).
 
-The look before an AF_UNIX step's MOVE and the MOVE are two system calls. A
-`close` and an `open` of other threads that both fall between them are not
-seen, and the MOVE replaces that thread's new file. Only a MOVE that names the
-object it expects closes this, which is a change of the kernel's call.
+What another thread says of the descriptor's flags between `become`'s look at them
+and its MOVE is lost: the MOVE brings the flags along that were read.
 
 ## Caveats
 

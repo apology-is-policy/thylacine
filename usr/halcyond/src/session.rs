@@ -20,19 +20,20 @@ use alloc::vec::Vec;
 
 use alloc::string::String;
 use beacon::verbs::{parse as parse_verbs, Rule};
+use halcyond::ballast::{self, Ballast};
 use halcyond::chrome::{abbrev_home, body_of_placard, parse_leaves_all, parse_rect, tile_name};
 use halcyond::downq::DownQueue;
 use halcyond::input::{map_key, normal_key, Mode, NormalAct};
-use halcyond::layout::{sheet_for, Sheet};
+use halcyond::layout::{sheet_for, Sheet, View};
 use halcyond::menu::{
     build_menu, hit_run, obj_of, run_rect, runs_on_row, step_run_with, Action, Menu, ObjRun,
 };
 use halcyond::paneroute::Quiet;
 use halcyond::raster::GlyphSource;
-use halcyond::select::{FlatRow, Sel, Stamp, GRID_BLOCK};
+use halcyond::select::{FlatRow, Rows, Sel, Stamp, GRID_BLOCK};
 use halcyond::session_init;
 use halcyond::tile::Tile;
-use halcyond::tile::{block_key, selection_bands, Band, Mark, GRID_KEY};
+use halcyond::tile::{block_key, selection_bands, Bands, Mark, GRID_KEY};
 use halcyond::tiles::{plan_tiles, when_none_is_left, Next, Seen};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
@@ -45,7 +46,7 @@ use libthyla_rs::io::Write;
 use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
+    memory, t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
 };
 use tapestry::offers;
 use tapestry::relief::{Answer, News, Relief, Watch};
@@ -333,7 +334,7 @@ struct SessionTile {
     mode: Mode,
     /// The flat row list + the cursor, live only in Normal mode (rebuilt
     /// when the transcript moved: `flat_seq` vs `scrollback.seq`).
-    flat: Vec<FlatRow>,
+    flat: Rows,
     flat_seq: u64,
     sel: Option<Sel>,
     /// The view's offset from the content bottom (pixels); the cursor drags
@@ -512,7 +513,7 @@ impl SessionTile {
             #[cfg(feature = "test-mode")]
             lat_took: false,
             mode: Mode::Insert,
-            flat: Vec::new(),
+            flat: Rows::default(),
             flat_seq: u64::MAX,
             sel: None,
             program: tile_name(tag, argv),
@@ -583,9 +584,9 @@ impl SessionTile {
             return None;
         }
         let s = self.sel.as_ref()?;
-        let fr = self.flat.get(s.cursor)?;
+        let fr = self.flat.get(&self.tile.scrollback, s.cursor)?;
         Some(Mark {
-            block: block_key(&self.tile.scrollback, *fr)?,
+            block: block_key(&self.tile.scrollback, fr)?,
             item: fr.item,
             row: fr.row,
             obj: s.obj,
@@ -594,10 +595,10 @@ impl SessionTile {
 
     /// The rows of an anchored Normal-mode selection, banded like the
     /// cursor's (HALCYON 4: the selection shows as it extends).
-    fn bands(&self) -> Vec<Band> {
+    fn bands(&self) -> Option<Bands> {
         match (self.mode, self.sel.as_ref()) {
             (Mode::Normal, Some(s)) => selection_bands(&self.tile.scrollback, &self.flat, s),
-            _ => Vec::new(),
+            _ => None,
         }
     }
 
@@ -642,12 +643,15 @@ impl SessionTile {
         }
     }
 
-    /// Lay out the block at `index` (the open block for usize::MAX).
+    /// Lay out the block at `index` (the open block for usize::MAX): of it what `view` says, and the
+    /// source row `row`.
     fn lay(
         &self,
         index: usize,
         sheet: &Sheet,
         gs: &mut GlyphSource,
+        view: View,
+        row: Option<(usize, usize)>,
     ) -> Option<halcyond::layout::LaidBlock> {
         let sb = &self.tile.scrollback;
         let b = if index == usize::MAX {
@@ -655,7 +659,7 @@ impl SessionTile {
         } else {
             sb.frozen_blocks().get(index)?
         };
-        Some(halcyond::layout::layout_block_media(b, self.surf_w(), sheet, gs, Some(&self.tile.media)))
+        Some(halcyond::layout::layout_block_in(b, self.surf_w(), sheet, gs, Some(&self.tile.media), view, row))
     }
 
     /// A KEY in Normal mode, or the Esc that enters it (the caller gates on
@@ -762,7 +766,7 @@ impl SessionTile {
                 let stepped = self.sel.as_ref().map(|s| {
                     (
                         s.cursor,
-                        step_run_with(&self.flat, s.cursor, s.obj, fwd, |fr| self.runs_for(fr)),
+                        step_run_with(&self.tile.scrollback, &self.flat, s.cursor, s.obj, fwd, |fr| self.runs_for(fr)),
                     )
                 });
                 if let (Some(s), Some((from, stepped))) = (self.sel.as_mut(), stepped) {
@@ -798,7 +802,7 @@ impl SessionTile {
                 let at = self
                     .sel
                     .as_ref()
-                    .and_then(|s| self.flat.get(s.cursor).map(|fr| (*fr, s.obj)));
+                    .and_then(|s| self.flat.get(&self.tile.scrollback, s.cursor).map(|fr| (fr, s.obj)));
                 let (fr, cur) = match at {
                     Some(v) => v,
                     None => {
@@ -869,7 +873,7 @@ impl SessionTile {
                         let by = key
                             .and_then(|k| self.tile.frame.iter().find(|f| f.0 == k).map(|f| f.1));
                         let rect = self
-                            .lay(fr.block, sheet, gs)
+                            .lay(fr.block, sheet, gs, View::NONE, Some((fr.item, fr.row)))
                             .and_then(|l| run_rect(&l, fr.item, fr.row, obj));
                         let o = obj_of(&self.tile.scrollback, fr.block, obj)
                             .map(|(t, r)| (String::from(t), String::from(r)));
@@ -924,8 +928,11 @@ impl SessionTile {
             ((rx, by + ry, rw, rh), (String::from(t), String::from(rf)))
         } else {
             let bi = self.block_index(key)?;
-            let laid = self.lay(bi, sheet, gs)?;
-            let (i, r, o) = hit_run(&laid, self.ptr.0, self.ptr.1 - by)?;
+            let at = self.ptr.1 - by;
+            let laid = self.lay(bi, sheet, gs, View::Rows(at, at + 1), None)?;
+            let (i, r, o) = hit_run(&laid, self.ptr.0, at)?;
+            // All of the run: it can go on below or above the line that was hit.
+            let laid = self.lay(bi, sheet, gs, View::NONE, Some((i, r)))?;
             let (rx, ry, rw, rh) = run_rect(&laid, i, r, o)?;
             let (t, rf) = obj_of(&self.tile.scrollback, bi, o)?;
             ((rx, by + ry, rw, rh), (String::from(t), String::from(rf)))
@@ -1032,12 +1039,12 @@ impl SessionTile {
         }
         let mark = self.mark();
         let bands = self.bands();
-        self.tile
-            .render_selected(cart, sw, sh, gs, sheet, &mut self.scroll_up, mark, &bands);
         let Some(surf) = self.surf.as_mut() else {
             return Ok(());
         };
-        cartoon::execute(cart, &gs.packer.store, &cart.blobs, surf.pixels(), sw, None);
+        let mut to = cartoon::Canvas::onto(cart, surf.pixels(), sw);
+        self.tile
+            .render_selected(&mut to, sw, sh, gs, sheet, &mut self.scroll_up, mark, bands.as_ref());
         let presented = surf.present(None);
         if presented.is_err() {
             // A dropped frame, never death (#31); re-render next pass.
@@ -1343,7 +1350,7 @@ fn mint_place_token() -> u128 {
 /// 64 MiB working-budget residual after the shared 32 MiB scrollback budget, the ~10 MiB
 /// baseline, and the display-scaled atlas, DIVIDED by the server's MAX_CONNS so
 /// the aggregate of all in-flight transfers still fits the residual (8 bytes/px
-/// peak: the accumulator + its completion Vec). paneplace clamps it to
+/// peak: the accumulator + its completion Vec). `ImageLimits::of` holds it to
 /// [PLACE_MIN_PIXELS, PLACE_MAX_PIXELS_HARD]. Mirrors main.rs `place_cap_for`,
 /// divided for the multi-connection session service.
 fn place_residual(gs: &GlyphSource) -> u64 {
@@ -1356,8 +1363,13 @@ fn place_residual(gs: &GlyphSource) -> u64 {
         + (libthyla_rs::service_worker::STACK_BYTES + libthyla_rs::service_worker::GUARD_BYTES + if cfg!(feature="interaction-qualification") { halcyond::servicepool::WORKING_RESERVE as u64 } else { 64 * 1024 }))
 }
 
-fn place_cap(gs: &GlyphSource) -> u64 {
-    place_residual(gs) / (8 * crate::paneplace::MAX_CONNS as u64)
+/// The pixels an image may have now. The panes keep it in what they have for images, `kept`, and it is
+/// not to take the room that the ballast is laid in, which is not in `room`. No `room`: there is no ballast.
+fn place_limits(gs: &GlyphSource, kept: u64, room: Option<u64>) -> halcyond::inlineaccum::ImageLimits {
+    use crate::paneplace::{MAX_CONNS, PLACE_MAX_PIXELS_HARD, PLACE_MIN_PIXELS};
+    let conns = MAX_CONNS as u64;
+    let share = place_residual(gs) / (8 * conns);
+    halcyond::inlineaccum::ImageLimits::of(share, kept, room, conns, PLACE_MIN_PIXELS, PLACE_MAX_PIXELS_HARD)
 }
 
 /// Mint + register a pane's inline-media channel (I-47, 14.7.2): a fresh token
@@ -2196,6 +2208,16 @@ pub fn run(home: Option<String>) -> i64 {
     if watch.is_none() {
         say!("halcyond: no watch on the memory account");
     }
+    // What the heap lives on when it is refused (SHARED-MEMORY-ACCOUNTING 21).
+    let bytes = ballast::bytes_for(display.w, display.h);
+    let laid = libthyla_rs::alloc::lay_ballast(bytes);
+    let mut ballast = Ballast::new(bytes, laid, libthyla_rs::time::monotonic_ns());
+    // Whether the memory no allocation asks for is had, and whether to ask for it.
+    let (mut own, mut own_due) = (false, false);
+    // Whether much was freed since the heap last gave back what it has free: a history, or a tile
+    // of those there were.
+    let mut freed = false;
+    let mut tiles_were: Vec<u32> = Vec::new();
     let mut dying: Vec<Dying> = Vec::new();
     // The session init child (H-4c: rio's `-i` idiom), spawned once after the
     // first present; reaped at the loop top; killed at logout.
@@ -2220,6 +2242,58 @@ pub fn run(home: Option<String>) -> i64 {
         // glyphs up afresh on repaint, so an eviction here costs one frame's
         // re-pack and nothing holds a stale id across it.
         gs.evict_if_full();
+
+        // The heap was refused something in the last pass and lives on its
+        // ballast: here nothing is borrowed, and what can go goes.
+        let there = !libthyla_rs::alloc::ballast_used();
+        let turn = ballast.turn(
+            there,
+            libthyla_rs::time::monotonic_ns(),
+            || ring.figures().room.saturating_add(libthyla_rs::alloc::ballast() as u64),
+            libthyla_rs::alloc::lay_ballast,
+        );
+        match turn {
+            ballast::Turn::Same => {}
+            ballast::Turn::Used { tell } => {
+                drop_caches(&ring, &mut gs, Leaves::Most);
+                if tell || cfg!(feature = "test-mode") {
+                    let (own, room) = (libthyla_rs::alloc::ballast() >> 10, ring.figures().room >> 10);
+                    say!("halcyond: the ballast is used, {} KiB of it left and {} KiB of the account", own, room);
+                }
+                if tell {
+                    status.notify("Memory is short; history stops growing until some is free", true);
+                }
+            }
+            ballast::Turn::Back => {
+                for t in tiles.values_mut() {
+                    t.tile.stop_growing(false);
+                }
+                own_due = !own;
+                #[cfg(feature = "test-mode")]
+                say!("halcyond: the ballast is back, {} KiB left", ring.figures().room >> 10);
+            }
+        }
+        if ballast.used() {
+            // Each pass, for the tiles that came in the last one.
+            for t in tiles.values_mut() {
+                t.tile.stop_growing(true);
+            }
+        }
+        // What the heap keeps free is paid for (SHARED-MEMORY-ACCOUNTING 21).
+        if !tiles.keys().eq(&tiles_were) {
+            freed |= tiles_were.iter().any(|leaf| !tiles.contains_key(leaf));
+            tiles_were.clear();
+            tiles_were.extend(tiles.keys());
+        }
+        if freed && ring.has_left(Leaves::Most) {
+            freed = false;
+            let _ = libthyla_rs::alloc::trim();
+        }
+        if core::mem::take(&mut own_due) {
+            own = memory::have_own(STACK_AHEAD, ballast.room());
+            #[cfg(feature = "test-mode")]
+            say!("halcyond: stack and program {}, {} KiB left", if own { "had" } else { "wait" }, ring.figures().room >> 10);
+        }
 
         // (0) Reap the session init child when it exits (the bounded poll
         // below keeps this reachable while it runs).
@@ -2572,6 +2646,7 @@ pub fn run(home: Option<String>) -> i64 {
                     // first tile that presents.
                     if !up_announced {
                         up_announced = true;
+                        own_due = true;
                         say!(
                             "halcyond: session up {}x{} px{}",
                             disp_w,
@@ -2839,6 +2914,10 @@ pub fn run(home: Option<String>) -> i64 {
                         display.w = di.w;
                         display.h = di.h;
                         gs.set_display(di.w, di.h);
+                        ballast.bytes = ballast::bytes_for(di.w, di.h);
+                        if !ballast.used() {
+                            let _ = libthyla_rs::alloc::lay_ballast(ballast.bytes);
+                        }
                     }
                     if di.scale != sheet.scale && !scale::is_valid_pct(di.scale) {
                         if scale_refused != Some(di.scale) {
@@ -3326,6 +3405,7 @@ pub fn run(home: Option<String>) -> i64 {
                                 Some(t) => {
                                     t.tile.forget_history();
                                     t.dirty = true;
+                                    freed = true;
                                     say!("halcyond: session tile leaf={} history forgotten", id);
                                 }
                                 None => say!(
@@ -3499,6 +3579,7 @@ pub fn run(home: Option<String>) -> i64 {
             (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
             relief.deadline(),
             chrome.deadline(),
+            ballast.deadline(!libthyla_rs::alloc::ballast_used(), hold_now),
             // What (3a) and the chrome changed is reconciled in the next pass.
             (relayout && down.is_none()).then_some(hold_now),
         ];
@@ -3583,6 +3664,8 @@ pub fn run(home: Option<String>) -> i64 {
                 Ok(Some(News::Eased)) => {
                     relief.eased(now);
                     chrome.eased(now);
+                    ballast.eased(now);
+                    own_due = !own;
                 }
                 Ok(None) => {}
                 Err(rc) => {
@@ -3602,11 +3685,13 @@ pub fn run(home: Option<String>) -> i64 {
         // ONE session budget. Admit against the smallest live cache as well
         // as the heap residual, so a successful upload fits its pane even
         // after the budget was redistributed by a new split. MAX_PANES bounds
-        // this share above the place server's 64 Kpx admission floor.
+        // this share above the place server's 64 Kpx admission floor, unless
+        // the tiles have stopped growing: then there is no image.
         if let Some(p) = places.as_mut() {
             let stored_cap = tiles.values().map(|t| t.tile.media.max_pixels())
                 .min().unwrap_or(0);
-            p.set_budget(place_cap(&gs).min(stored_cap), place_residual(&gs));
+            let room = (!ballast.used()).then(|| ring.figures().room.saturating_sub(ballast.room()));
+            p.set_budget(place_limits(&gs, stored_cap, room), place_residual(&gs));
             if let Err(error) = p.service() {
                 say!("halcyond: media readiness failed: {:?}; ending session", error);
                 logout = Some(1);
@@ -4361,6 +4446,11 @@ pub(crate) fn drop_caches(ring: &EventRing, gs: &mut GlyphSource, leaves: Leaves
     #[cfg(feature = "test-mode")]
     say!("halcyond: caches dropped, heap {} -> {} KiB", before >> 10, libthyla_rs::alloc::footprint() >> 10);
 }
+
+/// How much deeper the session's calls may go: its frames, and those of a panic that says why. Had with
+/// all else that a touch and no allocation asks for, before a limit that others reach ends the session
+/// by it (SHARED-MEMORY-ACCOUNTING 21).
+const STACK_AHEAD: usize = 1 << 20;
 
 /// What a pane there was no memory for waits for.
 #[derive(Clone, Copy)]

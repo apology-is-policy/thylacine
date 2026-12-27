@@ -63,7 +63,8 @@ table lists it as a trigger surface in its own right.
   reddening a test that passed while leaking it -- a failing assertion in a
   parking test otherwise left the pool full for the rest of the boot. `capacity_set_reclaim(fn)`
   registers one more reclaim step the allocator tries before refusing, in the order
-  of the calls (the Image cache's `image_cache_reclaim`, then the Larder's
+  of the calls and one at a time, the next only when the one before has nothing (the Image cache's
+  `image_cache_reclaim`, at most 512 pages a step, then the Larder's
   `larder_reclaim`; two at most, and a third is an extinction at boot; the round-2
   close, below).
 - `alloc_user_pages_spare(order, flags)` — the same for a cache that can do
@@ -418,7 +419,8 @@ used IDLE entries -- one handle (the cache's), no mapping, resident pages --
 of their pages (`burrow_image_strip`, [[sub-kernel-burrow]]) and leaves
 them cached and empty for the next mapper to page in again: Plan 9's
 `imagereclaim` when the page pool runs low, Linux's page cache giving way
-to anonymous demand. What is still missing then comes out of the pages that users' 9P
+to anonymous demand. It gives at most 512 pages in one step, for its lock is held through it, and is asked again as long as it gives
+any. What is still missing then comes out of the pages that users' 9P
 sessions cache (`larder_reclaim`, [[sub-kernel-larder]]: `g_pooled_lock` -> one
 `l->lock` -> the allocator's own locks). A thread create reaches it too, through
 `capacity_charge`, holding no lock. It runs in the allocating context, under whatever that
@@ -444,6 +446,24 @@ tables counted, the physical footprint bounded by the room, a decommit
 returning everything, the second round refused at the same point), and
 the REDs `nopool` (the refusal skipped) and `nofreereturn` (the return
 skipped).
+
+### Pages paid for together (2026-12-26, S29-518)
+
+`user_pages_pay(sponsor, n, exempt)` is the account's and the pool's yes to `n` single pages, or neither's. It looks for room first:
+in the limits (`account_has_room`, which tells whom a limit refuses, as a charge does), then in the pool, which reclaims until it has it
+or nothing is left (the account is told). Its caller holds no lock, so the CPU is offered between two steps of the reclaim
+(`sched_loop_pause`), and a thread that is to die gets `-T_E_IO`. Then both are charged. While the pool reclaims nobody is charged, so a request that is
+refused took no page from anybody for that time. When somebody takes the room between the look and the charge,
+the account's charge goes back and it looks again. `alloc_user_page_paid` then takes one of
+them: it is the sponsor's as any other is, so `free_pages` returns the charge. `user_pages_unpay` returns
+what was paid for and not taken. A page that is paid for and that the machine has not got is NULL and stays
+paid for.
+
+`struct user_stock` is a list of such pages on their way into an address space, with the number of charges the space
+has made for pages that are not in it yet. It belongs to one thread, on whose stack it lies, and it is
+handed down as a parameter to whoever takes a page for the space. `user_stock_take(s, own)` and
+`user_stock_put(s, pg, own)` move one page; `own` says that a charge of the space goes with it, as for all but the
+copy of a page that a fork shares.
 
 ## Prosecution
 

@@ -54,6 +54,9 @@ static int mock_close(int fd) {
     assert(fd >= 0 && fd < 256 && handles[fd]);
     handles[fd] = 0; return 0;
 }
+/* The public close is a cancellation point, and posix_spawn is none. */
+static int points;
+static int __attribute__((unused)) a_cancellation_point(int fd) { ++points; return mock_close(fd); }
 static int mock_open(const char *path, int flags, ...) {
     (void)flags; ++opens; snprintf(got_open, sizeof got_open, "%s", path);
     if (!strcmp(path, "fail")) { errno = EACCES; return -1; }
@@ -127,7 +130,7 @@ static long mock_syscall1(long number, long arg) {
 }
 #define posix_spawn pouch_spawn_under_test
 #define open mock_open
-#define close mock_close
+#define close a_cancellation_point
 #define stat(path, st) mock_stat(path, st)
 #define access mock_access
 #define getenv mock_getenv
@@ -357,5 +360,6 @@ int main(void) {
     reset(); path_action(FDOP_OPEN, 1, "f");
     check_attr("new-session-refused-before-an-open", 0, "/child", POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP, 0, ENOSYS, 0, -1, "", "");
     if (opens) { printf("FAIL new-session-refused-before-an-open: %d opens\n", opens); ++fails; }
+    if (points) { printf("FAIL no-cancellation-point: %d\n", points); ++fails; }
     reset(); printf("failures=%d\n", fails); return !!fails;
 }

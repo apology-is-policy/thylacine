@@ -2,9 +2,9 @@
 //
 // At P1-C-extras Part B, the kernel is linked at high VA
 // KASLR_LINK_VA (0xFFFFA00000080000) and randomized at boot by a
-// 8 MiB-aligned offset. mmu.c builds TWO mappings sharing
-// KERNEL_L3_TABLES contiguous L3 page-grain tables (an 8 MiB
-// kernel-image span):
+// window-aligned offset. mmu.c builds TWO mappings sharing
+// KERNEL_L3_TABLES contiguous L3 page-grain tables (the kernel's
+// window, which holds the image):
 //
 //   - TTBR0 identity for the low 4 GiB. Required for early boot
 //     (PC = load PA pre-branch), DTB access (DTB at PA 0x48000000),
@@ -73,13 +73,13 @@
 //   TTBR1 (kernel high-half):
 //     - 1 L0 table (only one entry used — KASLR_L0_IDX).
 //     - 1 L1 table (one entry used — L1 index of slide).
-//     - 1 L2 table (two consecutive entries used — L2 index of slide
-//       and slide+2 MiB; point at the two SHARED l3_kernel tables).
+//     - 1 L2 table (KERNEL_L3_TABLES consecutive entries used, from the
+//       L2 index of slide on; they point at the SHARED l3_kernel tables).
 //   Shared:
-//     - KERNEL_L3_TABLES L3 tables for the kernel-image 8 MiB region (fine-grained
+//     - KERNEL_L3_TABLES L3 tables for the kernel's window (fine-grained
 //       perms; serve both TTBR0 and TTBR1 mappings).
 //
-// Memory cost: 11 × 4 KiB = 44 KiB. Negligible.
+// Memory cost: 9 tables and the shared ones, 52 KiB with a window of 8 MiB.
 // ---------------------------------------------------------------------------
 
 #define ENTRIES_PER_TABLE 512
@@ -105,26 +105,23 @@ static u64 l2_ttbr1[ENTRIES_PER_TABLE]    __attribute__((aligned(PAGE_SIZE)));
 // Shared L3 tables for the kernel-image region — KERNEL_L3_TABLES
 // contiguous 512-entry L3 tables (2 MiB each): l3_kernel[0..511] maps the
 // first 2 MiB, l3_kernel[512..1023] the second, and so on. Both TTBR0 and
-// TTBR1 walks land here for kernel-image accesses. The span has grown with
-// the image: 2 MiB originally, 4 MiB at P5-kernel-l3-4mib (the UBSan build
-// crossed 2 MiB), 8 MiB at the F1 write-behind chunk (the UBSan build
-// crossed 4 MiB). kernel.ld's overflow ASSERT keeps the literal in sync.
-#define KERNEL_L3_TABLES 4
-#define KERNEL_L3_SPAN   ((u64)KERNEL_L3_TABLES * BLOCK_SIZE_L2)   /* 8 MiB */
+// TTBR1 walks land here for kernel-image accesses. The span is the kernel's
+// window: 8 MiB, and 16 MiB in a sanitizer's kernel, whose image outgrows
+// that. kernel/CMakeLists.txt sets it, for kernel.ld's ASSERTs too.
+#define KERNEL_L3_TABLES (1 << (KERNEL_WINDOW_BITS - BLOCK_SHIFT_L2))
+#define KERNEL_L3_SPAN   ((u64)KERNEL_L3_TABLES * BLOCK_SIZE_L2)
 static u64 l3_kernel[ENTRIES_PER_TABLE * KERNEL_L3_TABLES]
     __attribute__((aligned(PAGE_SIZE)));
 
-// The kernel's 8 MiB region occupies KERNEL_L3_TABLES consecutive 2 MiB
-// L2 entries. The TTBR1 high-VA wiring relies on those entries living in
-// one l2_ttbr1 table — i.e. on the KASLR slide being 8 MiB-aligned, so
-// the region never straddles a 1 GiB (L2-table) boundary. Pin the
-// kaslr.h constant the wiring depends on.
-_Static_assert(KASLR_ALIGN_BITS >= 23,
-               "KASLR slide must be >= 8 MiB-aligned so the kernel's "
-               "8 MiB L3 region maps to KERNEL_L3_TABLES consecutive "
-               "same-table L2 entries (build_page_tables TTBR1 wiring)");
-_Static_assert((1u << KASLR_ALIGN_BITS) >= KERNEL_L3_SPAN,
-               "KASLR alignment must cover the kernel L3 span");
+// The window occupies KERNEL_L3_TABLES consecutive 2 MiB L2 entries. The
+// TTBR1 high-VA wiring relies on those entries living in one l2_ttbr1
+// table — i.e. on the KASLR slide being aligned to the window, so that it
+// never straddles a 1 GiB (L2-table) boundary. Pin the kaslr.h constant
+// the wiring depends on.
+_Static_assert((1ull << KASLR_ALIGN_BITS) >= KERNEL_L3_SPAN,
+               "the KASLR slide must be aligned to the kernel's window, so that "
+               "it maps to KERNEL_L3_TABLES consecutive same-table L2 entries "
+               "(build_page_tables TTBR1 wiring)");
 
 // =============================================================================
 // P3-Bb: Direct map + vmalloc tables (TTBR1 high half).
@@ -209,7 +206,7 @@ _Static_assert(VMALLOC_MMIO_ENTRIES >=
 // (struct_pages, free RAM for buddy/SLUB).
 static u64 l2_directmap_kernel[ENTRIES_PER_TABLE]   __attribute__((aligned(PAGE_SIZE)));
 // KERNEL_L3_TABLES contiguous L3 tables — the direct-map alias of the
-// kernel-image 8 MiB region, matching l3_kernel's span in lockstep (the
+// kernel's window, matching l3_kernel's span in lockstep (the
 // RO/XN demotion must cover every PA the image can occupy, or .text bytes
 // past the alias span stay writable via the direct map).
 static u64 l3_directmap_kernel[ENTRIES_PER_TABLE * KERNEL_L3_TABLES]
@@ -371,9 +368,9 @@ static void build_page_tables(u64 slide) {
     // runtime load PA when called pre-MMU-on with PC = load PA.
     u64 pa_kernel_start = (u64)(uintptr_t)_kernel_start;
     // The 2 MiB-aligned PA below the load PA. It is also the base of the
-    // kernel image's 8 MiB L3-mapped region [kernel_2mib_pa, +KERNEL_L3_SPAN):
-    // the load PA is fixed (0x40080000 on QEMU virt) so this is likewise
-    // 8 MiB-aligned, and per-page L3 overrides index off it linearly.
+    // kernel's L3-mapped window [kernel_2mib_pa, +KERNEL_L3_SPAN): the load PA
+    // is fixed (0x40080000 on QEMU virt) so this is aligned to the window, and
+    // per-page L3 overrides index off it linearly.
     u64 kernel_2mib_pa  = pa_kernel_start & ~(BLOCK_SIZE_L2 - 1);
 
     // P3-Bdb: capture the PA of l0_ttbr0 — used as the kernel-only
@@ -406,7 +403,7 @@ static void build_page_tables(u64 slide) {
     }
 
     // Build the SHARED kernel L3 tables — KERNEL_L3_TABLES contiguous
-    // 512-entry L3 tables covering the 8 MiB region containing the kernel
+    // 512-entry L3 tables covering the window that contains the kernel
     // image. Same content under TTBR0 (low VA) and TTBR1 (high VA): page
     // descriptors mapping to PA. Per-section perm overrides below index
     // l3_kernel[] linearly by page offset from kernel_2mib_pa, so an offset
@@ -480,9 +477,9 @@ static void build_page_tables(u64 slide) {
 
         // #867: cpu0's idle stack guard (g_bootcpu_idle_stack, a struct
         // secondary_stack co-located with g_secondary_boot_stacks above in this
-        // 8 MiB image). Bounds-checked: the guard page MUST index inside the
-        // l3_kernel table (ENTRIES_PER_TABLE * KERNEL_L3_TABLES = the kernel-
-        // image 8 MiB L3 region) -- extinct loudly if a future BSS layout ever
+        // image). Bounds-checked: the guard page MUST index inside the
+        // l3_kernel table (ENTRIES_PER_TABLE * KERNEL_L3_TABLES = the kernel's
+        // window) -- extinct loudly if a future BSS layout ever
         // moves it out, rather than an out-of-bounds l3_kernel[] write that
         // would corrupt the page tables. (The secondary loop above shares this
         // co-location assumption unchecked; it holds today.)
@@ -491,7 +488,7 @@ static void build_page_tables(u64 slide) {
             if (ig_pa < kernel_2mib_pa ||
                 ((ig_pa - kernel_2mib_pa) >> PAGE_SHIFT) >=
                     (u64)(ENTRIES_PER_TABLE * KERNEL_L3_TABLES))
-                extinction("g_bootcpu_idle_stack guard outside the kernel 8 MiB L3 region");
+                extinction("g_bootcpu_idle_stack guard outside the kernel's window");
             u32 ig_idx = (u32)((ig_pa - kernel_2mib_pa) >> PAGE_SHIFT);
             l3_kernel[ig_idx] = 0;
         }
@@ -502,19 +499,19 @@ static void build_page_tables(u64 slide) {
             if (og_pa < kernel_2mib_pa ||
                 ((og_pa - kernel_2mib_pa) >> PAGE_SHIFT) >=
                     (u64)(ENTRIES_PER_TABLE * KERNEL_L3_TABLES))
-                extinction("g_overflow_stacks guard outside the kernel 8 MiB L3 region");
+                extinction("g_overflow_stacks guard outside the kernel's window");
             l3_kernel[(og_pa - kernel_2mib_pa) >> PAGE_SHIFT] = 0;
         }
     }
 
-    // TTBR0: link the two kernel L3 tables into the identity map (so the
-    // kernel image is reachable at PA pre-branch). The image spans a
-    // 8 MiB region = KERNEL_L3_TABLES contiguous 2 MiB L2 entries; wire each to its
+    // TTBR0: link the shared kernel L3 tables into the identity map (so the
+    // kernel image is reachable at PA pre-branch). The image lies in the
+    // window = KERNEL_L3_TABLES contiguous 2 MiB L2 entries; wire each to its
     // L3 slice. kernel_2mib_pa derives from the fixed KERNEL_LOAD_PA, so
     // the KERNEL_L3_TABLES consecutive `idx` values stay inside one
-    // per-GiB l2_ttbr0 table — that the 8 MiB region does not straddle a
+    // per-GiB l2_ttbr0 table — that the window does not straddle a
     // 1 GiB (L2-table) boundary is pinned at link time by kernel.ld's
-    // "8 MiB L3 region within a 1 GiB L2 table" ASSERT. (The TTBR1 path
+    // "window within a single 1 GiB L2 table" ASSERT. (The TTBR1 path
     // below is guarded at runtime instead — its index derives from the
     // KASLR slide, a runtime value, not a link-time constant.)
     for (int slice = 0; slice < KERNEL_L3_TABLES; slice++) {
@@ -528,14 +525,14 @@ static void build_page_tables(u64 slide) {
     // TTBR1: kernel high-half mapping at KASLR_LINK_VA + slide.
     //
     // The high VA we want to land at is KASLR_LINK_VA + slide. Compute
-    // the L0 / L1 / L2 indices for that VA. Slide is 4 MiB-aligned
+    // the L0 / L1 / L2 indices for that VA. Slide is window-aligned
     // (kaslr.h KASLR_ALIGN_BITS) and bounded so L0 stays fixed inside the
     // kernel-modules KASLR region (per ARCH §6.2: 0xFFFF_A000_*).
     //
     // The 2 MiB block containing KASLR_LINK_VA + slide is always
     // kernel_2mib_va_base + slide (where kernel_2mib_va_base is
     // KASLR_LINK_VA & ~(2 MiB - 1) = 0xFFFFA00000000000), because slide
-    // is itself 4 MiB-aligned (hence 2 MiB-aligned). Equivalently:
+    // is itself window-aligned (hence 2 MiB-aligned). Equivalently:
     // high_va & ~(2 MiB - 1).
     {
         u64 kernel_high_va = KASLR_LINK_VA + slide;
@@ -545,16 +542,16 @@ static void build_page_tables(u64 slide) {
         u32 l1_idx = (u32)((high_va_2mib >> BLOCK_SHIFT_L1) & 0x1ff);
         u32 l2_idx = (u32)((high_va_2mib >> BLOCK_SHIFT_L2) & 0x1ff);
 
-        // The kernel image spans an 8 MiB region — KERNEL_L3_TABLES
-        // contiguous 2 MiB L2 entries. The KASLR slide is 8 MiB-aligned
-        // (kaslr.h KASLR_ALIGN_BITS = 23), so high_va_2mib is 8 MiB-
-        // aligned, l2_idx is a multiple of KERNEL_L3_TABLES, and the run
+        // The kernel's window is KERNEL_L3_TABLES contiguous 2 MiB L2
+        // entries. The KASLR slide is aligned to it (kaslr.h
+        // KASLR_ALIGN_BITS), so high_va_2mib is too,
+        // l2_idx is a multiple of KERNEL_L3_TABLES, and the run
         // stays inside this same l2_ttbr1 table — it never straddles a
         // 1 GiB (L2-table) boundary.
         if ((l2_idx & (KERNEL_L3_TABLES - 1)) != 0 ||
             l2_idx + (KERNEL_L3_TABLES - 1) >= ENTRIES_PER_TABLE)
-            extinction("kernel 8 MiB region misaligned in the L2 table "
-                       "(KASLR slide not 8 MiB-aligned — kaslr.h drift)");
+            extinction("the kernel's window is misaligned in the L2 table "
+                       "(KASLR slide not aligned to it — kaslr.h drift)");
 
         l0_ttbr1[l0_idx] = make_table_pte(l1_ttbr1);
         l1_ttbr1[l1_idx] = make_table_pte(l2_ttbr1);
@@ -580,7 +577,7 @@ static void build_page_tables(u64 slide) {
     // unset entries — the BSS-init invariant makes them inaccessible.
     //
     // P3-Bb-hardening: the GiB containing the kernel image is demoted
-    // to 2-MiB-block L2 + page-grain L3 for the kernel image's 2 MiB.
+    // to 2-MiB-block L2 + page-grain L3 for the kernel's window.
     // The L3 enforces PTE_PXN | PTE_UXN on every entry — .text accessed
     // via direct map is RO + XN (vs R/X via kernel image VA), .rodata
     // is RO + XN, .data + .bss are R/W + XN. Closes the W^X alias-
@@ -597,8 +594,8 @@ static void build_page_tables(u64 slide) {
 
             if (gib == kernel_gib) {
                 // Demote to L2: populate l2_directmap_kernel with default
-                // 2 MiB R/W + XN blocks for this GiB; override the
-                // kernel-image 2 MiB to a page-grain table.
+                // 2 MiB R/W + XN blocks for this GiB; the kernel's
+                // window is overridden with page-grain tables.
                 for (u32 i = 0; i < ENTRIES_PER_TABLE; i++) {
                     paddr_t block_pa = pa + ((paddr_t)i << BLOCK_SHIFT_L2);
                     l2_directmap_kernel[i] = make_block_pte_l2(block_pa, PTE_KERN_RW_BLOCK);
@@ -607,7 +604,7 @@ static void build_page_tables(u64 slide) {
                 // Build l3_directmap_kernel: mirror l3_kernel's per-
                 // section perms but force PTE_PXN | PTE_UXN. Default
                 // R/W + XN; sections override below. KERNEL_L3_TABLES
-                // contiguous L3 tables span the 8 MiB kernel region.
+                // contiguous L3 tables span the kernel's window.
                 for (u32 j = 0; j < ENTRIES_PER_TABLE * KERNEL_L3_TABLES; j++) {
                     paddr_t page_pa = kernel_2mib_pa + ((paddr_t)j << PAGE_SHIFT);
                     l3_directmap_kernel[j] = make_page_pte_l3(page_pa, PTE_KERN_RW);
@@ -661,7 +658,7 @@ static void build_page_tables(u64 slide) {
                     if (ig_pa < kernel_2mib_pa ||
                         ((ig_pa - kernel_2mib_pa) >> PAGE_SHIFT) >=
                             (u64)(ENTRIES_PER_TABLE * KERNEL_L3_TABLES))
-                        extinction("g_bootcpu_idle_stack guard outside the kernel 8 MiB L3 region (directmap)");
+                        extinction("g_bootcpu_idle_stack guard outside the kernel's window (directmap)");
                     u32 ig_idx = (u32)((ig_pa - kernel_2mib_pa) >> PAGE_SHIFT);
                     l3_directmap_kernel[ig_idx] = 0;
                 }
@@ -673,13 +670,13 @@ static void build_page_tables(u64 slide) {
                     l3_directmap_kernel[(og_pa - kernel_2mib_pa) >> PAGE_SHIFT] = 0;
                 }
 
-                // Wire the kernel-image 8 MiB → l3_directmap_kernel's
+                // Wire the kernel's window → l3_directmap_kernel's
                 // KERNEL_L3_TABLES L3 tables (consecutive L2 entries).
                 // kernel_l2_idx derives from the fixed KERNEL_LOAD_PA, so
                 // the run stays inside this per-GiB l2_directmap_kernel
-                // table — that the 8 MiB region does not straddle a 1 GiB
-                // boundary is pinned at link time by kernel.ld's "8 MiB
-                // L3 region within a 1 GiB L2 table" ASSERT (the same pin
+                // table — that the window does not straddle a 1 GiB
+                // boundary is pinned at link time by kernel.ld's "window
+                // within a single 1 GiB L2 table" ASSERT (the same pin
                 // as the TTBR0 path).
                 for (u32 s = 0; s < KERNEL_L3_TABLES; s++)
                     l2_directmap_kernel[kernel_l2_idx + s] =
@@ -1142,22 +1139,25 @@ static inline u64 kernel_tlbi_operand(u64 va) {
 }
 
 #ifdef KERNEL_TESTS
-// Test hooks: the invalidate operand for a page, and whether a privileged read of
-// `kva` translates right now -- AT S1E1R with PAR_EL1.F as the fault bit, IRQs
-// masked across the pair so no handler can replace PAR_EL1 between them.
+// Test hooks: the invalidate operand for a page, and what a privileged read or write
+// of `kva` translates to right now -- AT S1E1R or S1E1W, whose answer in PAR_EL1 has
+// the fault in bit 0. IRQs are masked across the pair so no handler can replace
+// PAR_EL1 between them.
 u64 mmu_kernel_tlbi_operand_for_test(u64 va) {
     return kernel_tlbi_operand(va);
 }
-bool mmu_kva_readable_for_test(const void *kva) {
+u64 mmu_translate_for_test(const void *kva, bool write) {
     u64 par;
     irq_state_t s = spin_lock_irqsave(NULL);
-    __asm__ __volatile__(
-        "at s1e1r, %1\n"
-        "isb\n"
-        "mrs %0, par_el1\n"
-        : "=r"(par) : "r"(kva) : "memory");
+    if (write)
+        __asm__ __volatile__("at s1e1w, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par) : "r"(kva) : "memory");
+    else
+        __asm__ __volatile__("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par) : "r"(kva) : "memory");
     spin_unlock_irqrestore(NULL, s);
-    return (par & 1ull) == 0;
+    return par;
+}
+bool mmu_kva_readable_for_test(const void *kva) {
+    return (mmu_translate_for_test(kva, false) & 1ull) == 0;
 }
 #endif
 
@@ -1270,7 +1270,7 @@ void mmu_kstack_unmap(u64 va, paddr_t *pa, unsigned n) {
 // Whether the 2 MiB of the direct map holding `pa` is page-mapped: l1_directmap[gib]
 // and the covering L2 entry are both table descriptors. False for PAs outside the
 // direct map. Nothing writes a direct-map leaf at runtime, so this is true only of
-// the image's 8 MiB, and everything else keeps the blocks build_page_tables gave it.
+// the kernel's window, and everything else keeps the blocks build_page_tables gave it.
 bool mmu_directmap_is_pagemapped(paddr_t pa) {
     u32 gib = (u32)(pa >> BLOCK_SHIFT_L1);
     if (gib < 1 || gib > 8) return false;
@@ -1643,10 +1643,17 @@ static u32 table_next(const u64 *table, u64 lines, u32 i, u32 stop, u32 *steps) 
 }
 
 // One fresh, charged, empty table page, or 0 with nothing changed.
-static paddr_t user_table_alloc(struct AddrSpace *as, bool exempt) {
-    if (!addrspace_charge_table(as, exempt)) return 0;
-    struct page *pg = alloc_user_pages(0, KP_ZERO, exempt);
-    if (!pg) { addrspace_uncharge_table(as); return 0; }
+static paddr_t user_table_alloc(struct AddrSpace *as, struct user_stock *stock, bool exempt) {
+    struct page *pg;
+    if (stock) {
+        pg = user_stock_take(stock, true);
+        if (!pg) return 0;
+        addrspace_table_from_stock(as);
+    } else {
+        if (!addrspace_charge_table(as, exempt)) return 0;
+        pg = alloc_user_pages(0, KP_ZERO, exempt);
+        if (!pg) { addrspace_uncharge_table(as); return 0; }
+    }
     pg->refcount    = 0;                 // occupancy: ESTABLISHED, never inherited
     pg->table_lines = 0;
     return page_to_pa(pg);
@@ -1760,7 +1767,7 @@ static void user_tables_reclaim(struct AddrSpace *as, u64 vaddr) {
 
 int mmu_install_user_pte(struct AddrSpace *as, bool exempt,
                          u64 vaddr, paddr_t pa, u32 prot, bool device_memory) {
-    return mmu_install_user_pte_attr(as, exempt, vaddr, pa, prot,
+    return mmu_install_user_pte_attr(as, NULL, exempt, vaddr, pa, prot,
                                      device_memory ? MAIR_IDX_DEVICE
                                                    : MAIR_IDX_NORMAL_WB);
 }
@@ -1768,7 +1775,8 @@ int mmu_install_user_pte(struct AddrSpace *as, bool exempt,
 // The L3 table that maps `vaddr`, with the path to it grown where it is missing, or
 // 0: a refused table, with every table this call linked given back, or a malformed
 // entry. A table returned may be empty; its caller fills it or reclaims it.
-static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
+static paddr_t user_l3_grow(struct AddrSpace *as, struct user_stock *stock, bool exempt,
+                            u64 vaddr) {
     u32 idx0 = (u32)((vaddr >> BLOCK_SHIFT_L0) & 0x1ff);
     u32 idx1 = (u32)((vaddr >> BLOCK_SHIFT_L1) & 0x1ff);
     u32 idx2 = (u32)((vaddr >> BLOCK_SHIFT_L2) & 0x1ff);
@@ -1778,7 +1786,7 @@ static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
     u64 e = l0[idx0];
     paddr_t l1_pa;
     if (!(e & PTE_VALID)) {
-        l1_pa = user_table_alloc(as, exempt);
+        l1_pa = user_table_alloc(as, stock, exempt);
         if (!l1_pa) return 0;
         l0[idx0] = make_table_pte_pa(l1_pa);
     } else {
@@ -1793,7 +1801,7 @@ static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
     e = l1[idx1];
     paddr_t l2_pa;
     if (!(e & PTE_VALID)) {
-        l2_pa = user_table_alloc(as, exempt);
+        l2_pa = user_table_alloc(as, stock, exempt);
         if (!l2_pa) { user_tables_reclaim(as, vaddr); return 0; }   // an L1 this call linked goes back
         l1[idx1] = make_table_pte_pa(l2_pa);
         table_entry_put(table_page(l1_pa), idx1);
@@ -1810,7 +1818,7 @@ static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
         // 2-MiB block at L2 not expected for v1.0 user mappings.
         return (e & PTE_TYPE_TABLE) ? e & ~0xFFFull : 0;
     }
-    paddr_t l3_pa = user_table_alloc(as, exempt);
+    paddr_t l3_pa = user_table_alloc(as, stock, exempt);
     if (!l3_pa) { user_tables_reclaim(as, vaddr); return 0; }   // the L2, and the L1 if this call linked it
     l2[idx2] = make_table_pte_pa(l3_pa);
     table_entry_put(table_page(l2_pa), idx2);
@@ -1855,7 +1863,7 @@ int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
 
     for (u32 i = 0; i < n; ) {
         u64 blk = vaddr + (u64)i * PAGE_SIZE;
-        paddr_t l3_pa = user_l3_grow(as, exempt, blk);
+        paddr_t l3_pa = user_l3_grow(as, NULL, exempt, blk);
         if (!l3_pa) return -1;
         struct l3_set fresh = {{0}};
         int rc = 0;
@@ -1872,7 +1880,23 @@ int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
     return 0;
 }
 
-int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
+u32 mmu_tables_lacking(const struct AddrSpace *as, u64 vaddr, u64 prev) {
+    static const u32 shift[] = { BLOCK_SHIFT_L2, BLOCK_SHIFT_L1, BLOCK_SHIFT_L0 };  // what one L3, L2, L1 maps
+    if (as->pgtable_root == 0 || vaddr >> 47) return 0;
+    u32 missing = 0;
+    paddr_t table = as->pgtable_root;
+    for (u32 below = 3; below > 0; below--) {
+        const u64 e = ((const u64 *)pa_to_kva(table))[(vaddr >> shift[below - 1]) & 0x1ff];
+        if (!(e & PTE_VALID)) { missing = below; break; }
+        if (!(e & PTE_TYPE_TABLE)) return 0;
+        table = e & ~0xFFFull;
+    }
+    for (u32 k = 0; k < missing && prev != ~0ull; k++)
+        if (vaddr >> shift[k] == prev >> shift[k]) return k;
+    return missing;
+}
+
+int mmu_install_user_pte_attr(struct AddrSpace *as, struct user_stock *stock, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx) {
     // Argument validation.
@@ -1895,7 +1919,7 @@ int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
     // VMA layer rejects W+X already; defense-in-depth duplicate check.
     if ((prot & VMA_PROT_WRITE) && (prot & VMA_PROT_EXEC)) return -1;
 
-    paddr_t l3_pa = user_l3_grow(as, exempt, vaddr);
+    paddr_t l3_pa = user_l3_grow(as, stock, exempt, vaddr);
     if (!l3_pa) return -1;
     int rc = user_leaf_put(l3_pa, vaddr, make_user_pte_l3(pa, prot, mair_idx));
     if (rc != 0) return rc;
@@ -1925,7 +1949,7 @@ int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
 // re-install re-allocated them from the pool: at the pool's edge a peer took
 // the released pages and the Proc was terminated for writing a page it held.
 // Without a valid leaf it is the install.
-int mmu_replace_user_pte_attr(struct AddrSpace *as, bool exempt,
+int mmu_replace_user_pte_attr(struct AddrSpace *as, struct user_stock *stock, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx) {
     if (!as || as->pgtable_root == 0) return -1;
@@ -1945,23 +1969,23 @@ int mmu_replace_user_pte_attr(struct AddrSpace *as, bool exempt,
     u64 *l0 = (u64 *)pa_to_kva(as->pgtable_root);
     u64 e = l0[idx0];
     if (!(e & PTE_VALID))
-        return mmu_install_user_pte_attr(as, exempt, vaddr, pa, prot, mair_idx);
+        return mmu_install_user_pte_attr(as, stock, exempt, vaddr, pa, prot, mair_idx);
     if (!(e & PTE_TYPE_TABLE))           return -1;
     u64 *l1 = (u64 *)pa_to_kva(e & ~0xFFFull);
     e = l1[idx1];
     if (!(e & PTE_VALID))
-        return mmu_install_user_pte_attr(as, exempt, vaddr, pa, prot, mair_idx);
+        return mmu_install_user_pte_attr(as, stock, exempt, vaddr, pa, prot, mair_idx);
     if (!(e & PTE_TYPE_TABLE))           return -1;
     u64 *l2 = (u64 *)pa_to_kva(e & ~0xFFFull);
     e = l2[idx2];
     if (!(e & PTE_VALID))
-        return mmu_install_user_pte_attr(as, exempt, vaddr, pa, prot, mair_idx);
+        return mmu_install_user_pte_attr(as, stock, exempt, vaddr, pa, prot, mair_idx);
     if (!(e & PTE_TYPE_TABLE))           return -1;
     u64 *l3 = (u64 *)pa_to_kva(e & ~0xFFFull);
     u64 want = make_user_pte_l3(pa, prot, mair_idx);
     u64 existing = l3[idx3];
     if (!(existing & PTE_VALID))
-        return mmu_install_user_pte_attr(as, exempt, vaddr, pa, prot, mair_idx);
+        return mmu_install_user_pte_attr(as, stock, exempt, vaddr, pa, prot, mair_idx);
     if (existing == want)                return 1;
 
     l3[idx3] = 0;
@@ -2059,7 +2083,7 @@ static bool user_range_ok(const struct AddrSpace *as, u64 vaddr_start, u64 vaddr
            vaddr_start < vaddr_end && vaddr_end <= (1ULL << 47);
 }
 
-// The range clear behind the three public forms: `tables` says how many of the leaf
+// The range clear behind the two public forms: `tables` says how many of the leaf
 // tables that the clears empty go back to the pool, each once its block is done; the
 // first that stays is noted in `c`, which also puts the wait off. The leaf flush
 // here covers a live unmap; a dead Proc's remaining translations need none. In
@@ -2139,11 +2163,6 @@ static long uninstall_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end
 long mmu_uninstall_user_range(struct AddrSpace *as,
                               u64 vaddr_start, u64 vaddr_end) {
     return uninstall_range(as, vaddr_start, vaddr_end, ~0u, NULL);
-}
-
-long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
-                                          u64 vaddr_start, u64 vaddr_end) {
-    return uninstall_range(as, vaddr_start, vaddr_end, 0, NULL);
 }
 
 long mmu_clear_user_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,

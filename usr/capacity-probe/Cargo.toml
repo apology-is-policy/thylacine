@@ -10,5 +10,6 @@ name = "capacity-probe"
 path = "src/main.rs"
 
 [dependencies]
+inlinewire = { path = "../lib/inlinewire" }
 libthyla-rs = { path = "../lib/libthyla-rs" }
 libtapestry = { path = "../lib/libtapestry" }

@@ -149,12 +149,11 @@ static void exec_thunk(void *arg) {
 }
 
 static void run_one_iteration(int iteration) {
-    size_t size = build_blob();
-    struct exec_args args = {
-        .blob = g_blob,
-        .size = size,
-        .iteration = iteration,
-    };
+    // Static: a child that outlives a failed assertion here still reads them.
+    static struct exec_args args;
+    args.blob      = g_blob;
+    args.size      = build_blob();
+    args.iteration = iteration;
 
     int pid = rfork(RFPROC, exec_thunk, &args);
     TEST_ASSERT(pid > 0, "rfork failed");

@@ -100,6 +100,10 @@ _Static_assert(SYS_CLAIM == 145, "revisit Linux setreuid's row on renumber");
 // TRANSLATED must re-argue this.
 _Static_assert(VIV_LINUX_SETUID == SYS_VECTOR_IO,
                "revisit setuid / VECTOR_IO collision on renumber");
+// SYS_BURROW_COMMIT at 148 lifted the ceiling over Linux setresuid and getresuid, which have
+// no rows: SYS_CLAIM's argument. The call takes nothing away and gives the caller no more
+// than its own writes would.
+_Static_assert(SYS_BURROW_COMMIT == 148, "revisit Linux getresuid's row on renumber");
 // SYS_POSTNOTE_TID at 138 (vote 2026-11-02) lifted the ceiling over 135..138.
 // Linux rt_sigqueueinfo (138) collides with it. The row is VIV_ENOSYS, so a Linux
 // Proc never reaches the post (tgkill is how it names a thread). A native program
@@ -1805,6 +1809,9 @@ enum viv_verdict vivarium_madvise_decide(u64 advice, enum viv_madvise_kind *kind
     case VIV_MADV_FREE:
         *kind_out = VIV_MADVISE_RELEASE;
         return VIV_TRANSLATED;
+    case VIV_MADV_POPULATE_WRITE:
+        *kind_out = VIV_MADVISE_POPULATE;
+        return VIV_TRANSLATED;
     case VIV_MADV_NORMAL:
     case VIV_MADV_RANDOM:
     case VIV_MADV_SEQUENTIAL:
@@ -1816,7 +1823,6 @@ enum viv_verdict vivarium_madvise_decide(u64 advice, enum viv_madvise_kind *kind
     case VIV_MADV_COLD:
     case VIV_MADV_PAGEOUT:
     case VIV_MADV_POPULATE_READ:
-    case VIV_MADV_POPULATE_WRITE:
         *kind_out = VIV_MADVISE_HINT;
         return VIV_TRANSLATED;
     default:

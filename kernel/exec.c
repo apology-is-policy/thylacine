@@ -252,8 +252,9 @@ static u32 g_exec_fail_reports;
 static void exec_say(const char *msg) {
     if (__atomic_load_n(&g_exec_fail_reports, __ATOMIC_RELAXED) >= EXEC_FAIL_MAX_REPORTS)
         return;
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, msg);
     if (cons_diag_line_emit(&l))
         __atomic_fetch_add(&g_exec_fail_reports, 1u, __ATOMIC_RELAXED);
@@ -262,8 +263,9 @@ static void exec_say(const char *msg) {
 static void exec_report_fail(const char *why, u64 detail) {
     if (__atomic_load_n(&g_exec_fail_reports, __ATOMIC_RELAXED) >= EXEC_FAIL_MAX_REPORTS)
         return;
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "exec: ");
     cons_diag_line_puts(&l, why);
     cons_diag_line_puts(&l, " ");

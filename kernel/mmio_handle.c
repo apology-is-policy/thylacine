@@ -289,6 +289,22 @@ void kobj_mmio_unref(struct KObj_MMIO *k) {
     }
 }
 
+#ifdef KERNEL_TESTS
+u32 kobj_mmio_test_release(void) {
+    u32 n = 0;
+    for (int i = 0; i < KOBJ_MMIO_MAX; i++) {
+        irq_state_t s = spin_lock_irqsave(&g_mmio_lock);
+        struct KObj_MMIO *k = g_mmio_claims[i].owner;
+        spin_unlock_irqrestore(&g_mmio_lock, s);
+        if (!k || k == KOBJ_MMIO_KERNEL_RESERVED) continue;
+        __atomic_store_n(&k->ref, 1, __ATOMIC_RELAXED);
+        kobj_mmio_unref(k);
+        n++;
+    }
+    return n;
+}
+#endif
+
 // =============================================================================
 // R10 F154 (P1) close: kernel-MMIO reservation.
 // =============================================================================

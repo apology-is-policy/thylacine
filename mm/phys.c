@@ -22,9 +22,11 @@
 #include "../arch/arm64/uart.h"
 
 #include <thylacine/dtb.h>
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
+#include <thylacine/sched.h>
 #include <thylacine/types.h>
 
 // Snapshot of the layout for diagnostic queries (banner).
@@ -327,6 +329,12 @@ static bool pool_charge(u32 npages, bool exempt) {
     }
 }
 
+// Whether that would succeed now.
+static bool pool_has_room(u32 npages, bool exempt) {
+    const u64 count = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED) + npages;
+    return count <= (exempt ? 0xFFFFFFFFu : g_user_pool_pages);
+}
+
 // Clamps at 0 rather than wrapping: every return pairs with a charge, so a
 // wrap would mean the pairing is already broken, and a four-billion-page
 // counter would hide it behind a pool that refuses everyone.
@@ -406,9 +414,11 @@ static u32 capacity_reclaim(u32 want) {
     if (__atomic_load_n(&g_reclaim_replaced, __ATOMIC_ACQUIRE))
         return g_reclaim_stand_in ? g_reclaim_stand_in(want) : 0u;
 #endif
+    // One gives in a step, and the next only when it has nothing: each may give less than was
+    // asked for, and what comes after it is dearer to lose.
     u32 got = 0;
-    for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX && got < want && g_capacity_reclaim[i]; i++)
-        got += g_capacity_reclaim[i](want - got);
+    for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX && got == 0 && g_capacity_reclaim[i]; i++)
+        got = g_capacity_reclaim[i](want);
     return got;
 }
 
@@ -529,6 +539,40 @@ struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
 
 struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags) {
     return user_block(sponsor, order, flags | KP_NOWAIT, false, false, false);
+}
+
+// Charged when both have room, and not while the pool looks for it: until then the pages are
+// there for whoever touches one. Between the look and the charge somebody else can have taken
+// the room; then it looks again.
+int user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt) {
+    for (;;) {
+        if (!account_has_room(sponsor, CLASS_ALLOC, n)) return -(int)T_E_NOMEM;
+        while (!pool_has_room(n, exempt)) {
+            if (capacity_reclaim(pool_shortfall(n)) == 0) {
+                account_refused(sponsor);
+                return -(int)T_E_NOMEM;
+            }
+            // There are as many steps as the caches are large.
+            if (sched_loop_pause(SCHED_LOOP_STRIDE - 1u)) return -(int)T_E_IO;
+        }
+        if (!account_admit(sponsor, CLASS_ALLOC, n)) return -(int)T_E_NOMEM;
+        if (pool_charge(n, exempt)) return 0;
+        account_refund(sponsor, CLASS_ALLOC, n);
+    }
+}
+
+void user_pages_unpay(struct MemoryAccount *sponsor, u32 n) {
+    if (n == 0) return;
+    pool_uncharge(n);
+    account_refund(sponsor, CLASS_ALLOC, n);
+}
+
+struct page *alloc_user_page_paid(struct MemoryAccount *sponsor, unsigned flags) {
+    struct page *p = alloc_pages_reclaiming(0, flags);
+    if (!p) return NULL;
+    p->flags |= PG_USER;
+    account_sponsor_admitted(p, sponsor);
+    return p;
 }
 
 static unsigned bytes_order(size_t bytes) {

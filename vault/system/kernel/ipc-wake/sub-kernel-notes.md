@@ -243,6 +243,20 @@ does nothing where the Proc is self-managing already. It is no signal's note:
 `viv_signal_note` never answers `VIV_SIGNOTE_THREADINT`, whose row in `struct viv_sigtab`
 exists because `SYS_NOTE_DISPOSE` keeps a native Proc's dispositions there.
 
+**A handler's third answer, NINTR (operator vote 233, 2026-12-26, `dec-2026-12-26-a-handler-can-say-do-not-wait`).**
+`SYS_NOTED(2)` is NCONT, and the resumed code's next system call does not wait. The window it closes: a thread looks at a
+flag that its handler sets, finds nothing, and is interrupted before the `svc` of the wait; the note is spent on the
+handler, and the wait has nothing left to end it. Three bits in `Thread.note_break` carry the promise. `notes_noted_break`
+sets `NOTE_BREAK_NEXT`; `notes_break_enter`, at every call's entry, makes that `NOTE_BREAK_NOW` for this call and drops
+what the last call had; `notes_handler_mask_enter`, which both deliveries go through, puts it aside as `NOTE_BREAK_SAVED`,
+and `notes_noted_restore` puts it back, so the calls of a second handler neither use the promise nor lose it. In the call,
+`thread_wait_breaks` makes `thread_caught_note_unwinds` answer true with no note and no claim, for every wait of the call
+that a caught note may end (`thread_caught_wait_kind`, a table that governs). The unwind sets `note_call_unwound` like any
+other, because the 9P and handle code read their errors by it; `notes_call_unwound_eintr` then refuses the re-issue.
+Both deliveries ask that before `notes_handler_mask_enter`, which ends the promise: asked behind it, a caught note at
+the tail of such a call issues it again, and it waits with nothing left that ends it
+(`notewait.a_promised_call_is_not_reissued`).
+
 The lesson generalises past this pair: in a design where the name is the
 identity, **collapsing two identities onto one name is a decision that cannot
 be un-made downstream** — no later layer can recover the distinction, because
@@ -286,7 +300,8 @@ Operator votes 18, 19 and 20 ([[dec-2026-11-03-note-dispose-table]], ARCH 8.8.3)
 a note does is read from one per-note table, `struct viv_sigtab`, for the Linux
 phenotype and for a native Proc alike. `SYS_NOTE_DISPOSE` (139) writes a native row:
 default, ignore or caught, with a restart flag on a caught one. The first call sets
-`PROC_FLAG_NOTE_TABLE` (bit 25), and the table governs until the next exec. A native
+`PROC_FLAG_NOTE_TABLE` (bit 25), and the table governs until the next exec. It belongs
+before a second thread waits: a wait that is older than the table rides notes out. A native
 fork copies the flag, the table and `handler_va`, as Plan 9's `sysrfork` copies
 `p->notify`; exec clears all three. `notes_table_governs` is the one spelling of the
 question, and every disposition reader asks it, never the phenotype. `SYS_NOTIFY` with
@@ -330,8 +345,11 @@ note, which ARCH 8.8.2's committed death relies on, since the two die with diffe
 signals; a latch drains when the last queued note of its name goes.
 
 **Which native calls a note may unwind** is `native_note_class` (syscall.c). It runs
-only where a table governs and there is a handler or a notes fd, so a program that only
-ignores SIGPIPE pays no stat per open file.
+wherever a table governs, whether a handler or a notes fd stands yet or not. The class is
+settled when the call begins, and a peer can bring the first handler while it waits: the
+first `pthread_cancel` of a program does just that, and with the class taken only behind a
+handler its note ended nothing (`notes.handler_comes_during_the_wait`). `file_is_slow` asks a
+stat of a file only when its Dev does not say that its bytes are stored or made up.
 
 | call | unwinds | restarts |
 |---|---|---|
@@ -552,11 +570,13 @@ queued note whose family it has unmasked.
 the wait's kind (`Thread.caught_wait`: none, unwinds, holds) under the thread's
 `wait_lock` before anything else (`sleep_caught_wait_enter`), and restore the
 outer kind on the way out, since a stop park nests a wait inside a wait.
+A wait that only CPUs bound (`sleep_brief`, [[sub-kernel-rendez]]) publishes none and hands
+nothing off: the thread is at its tail soon, and stays the walk's first choice.
 `thread_caught_wait_kind` answers "unwinds" exactly when every gate of
-`thread_caught_note_unwinds` that cannot change during the wait passes. Whether a
-table governs the Proc can change, since a peer's first row can come while the
-wait stands, so the kind does not read it: the walk designates nobody until one
-does, and from then on it finds that wait. A
+`thread_caught_note_unwinds` that cannot change during the wait passes. The calls of a
+native Proc that no table governs are given no class, so its waits hold until they end:
+a first row that a peer writes meanwhile reaches the next wait and not that one, which
+`SYS_NOTE_DISPOSE` and `notes::dispose` say to the program. A
 designation the wait cannot honour -- every family when it holds, a masked one
 when it unwinds -- is handed off before the thread blocks
 (`notes_handoff_target`): the wait lock is dropped, the families leave the
@@ -755,12 +775,13 @@ same exec leg. Five waits read
 alone with the same hold. They are the tail's stop park, the
 birth park, the nested stop park a sleep detours into, the vfork suspend and
 the held spawn's birth wait, all through `sleep_death_only`
-([[sub-kernel-rendez]]). `thread_death_reaches` asks the question the other
+([[sub-kernel-rendez]]). The wait for a fork's copy reads `thread_death_decided`, which is that or a
+death already committed (`sleep_brief`). `thread_death_reaches` asks the question the other
 way round, for a caller choosing whether it may start a wait at all: a death
 can end the thread's sleeps unless it is a kernel thread or held (dev9p's
-clunk, [[sub-kernel-ninep-dev9p]]). All three read one hold,
-`thread_death_held`: `loom_free`'s SQPOLL kthread join (`kthread_join_active`)
-always, and the final close (`exit_close_active`) until a kill finds the Proc
+clunk, [[sub-kernel-ninep-dev9p]]). All four read one hold,
+`thread_death_held`: `death_held` (`loom_free`'s SQPOLL kthread join, and the wait
+for a fork's copy in `addrspace_lock_to_finish`) always, and the final close (`exit_close_active`) until a kill finds the Proc
 already terminating and sets `PROC_FLAG_EXIT_CLOSE_FORCED` (ARCH 7.9.1 part B,
 [[sub-kernel-death]]). Caught delivery stays shut under either flag, forced or
 not: a forced close unwinds as a death, never for a caught note. The latch's walk passes
@@ -873,9 +894,8 @@ no `noted`.
 `note_saved_mask` until the handler's return or the call's tail. `notes_interrupted_mask`
 reads through it, so a frame's `uc_sigmask` reads the caller's mask and never the wait's.
 `NOTE_WF_NOHAND` is Linux's `ERESTARTNOHAND`: re-issue the call if it unwound and no handler
-ran. The call sets it itself and not its class, because `native_note_class` runs only for
-a Proc with a table and either a handler or a fd, and a call with neither must still
-re-issue after its tail. A tail that refuses the sp takes nothing, so the settle does not
+ran. The call sets it itself: it is no row of `native_note_class`, whose answers are only
+"unwinds" and "restarts". A tail that refuses the sp takes nothing, so the settle does not
 re-issue there. It sets `note_interruptible` the same way: a peer can install the
 first handler while the wait stands, and the wait has no other end. At the tail's end, in order: settle, restore if held, clear the
 byte, release claims. The settle rewinds on `note_restartable || NOHAND`; the handler arm's
@@ -1097,6 +1117,32 @@ sleeps. The stated justification and the real one differ, and the real one
 depends on a property (no writable file-backed mapping) that
 [[sub-kernel-fault]] records as a v1.x seam. See Caveats.
 
+**A fork's copy is the other thing such a fault would wait for** (2026-12-26, ARCH 6.5): while a
+sibling's fork copies the space every fault sleeps, and one under a counted lock is refused.
+The refusal would leave the note queued and the call that it ended with `-T_E_INTR`, handler not
+run, though the handler asks for a restart. So both arms hold copies off from before the first
+store until after the last (`notes_frame_begin`, `notes_frame_end`, over
+`addrspace_try_hold_copies`, which never sleeps). When a copy runs already, the tail lets the
+queue's lock go, waits for the copy to end, and judges all of it anew in a second pass
+(`notes_tail_pass`): the
+thread's sp, which a debugger may have written, the handler, which a sibling may have replaced
+(audit round 36, F3), and the queue. No other copy begins until that pass is over
+(`addrspace_wait_hold_copies`), so one is enough: siblings that fork without a pause could
+begin the next in the moment between the wait and the frame (every time, before forks looked at ticks only). The pass may come upon
+a death instead, and does not return then; `Thread.note_holds_copies` says so, and
+`exits_term` gives the hold back (`notes_let_copies`). A stop may find the thread asleep in that wait, short of
+its own park, so `debug_trapframe` is set before it, or `/proc/<pid>/regs` would have nothing to
+show (F4). A thread
+that is to die does not wait: the tail returns true, and the caller's die check ends it.
+A terminate latch is not that yet: the fatal note may stand behind the very one that waits,
+whose handler goes first (audit round 41, F2). And when the wait is over the tail looks for a
+stop and for a death once more, and gives the hold back if it finds one: a stop that came after
+the wake found no CPU to kick this thread on, and the handler would have run past it
+(F3, `fork_copy.a_stop_behind_the_wait`).
+Witness: `fork_copy.who_waits`, a note for each kind of handler, and one whose handler is
+replaced meanwhile, each with two holds on copies while its frame is written, the wait's own and the
+frame's; `fork_copy.notes_beside_forks`, a hundred notes beside two CPUs that fork.
+
 The caught-note claim takes no lock: a CAS on `Proc.note_caught` takes it, an atomic
 AND releases it, and only the release's walk -- run from the EL0-return tail,
 which holds nothing, and only while the family is still caught -- takes the
@@ -1152,7 +1198,8 @@ failure path inside it re-enqueues; that kill keeps its two asymmetries (scanned
 before the mask, skipped by the fd path); that the `tty:` prefix gate survives —
 it is one string comparison holding an [[inv-i39]] boundary; that the stack
 pointer validation stays *first*; that the two 32-byte structs keep the assert
-tying them to **each other**, not only to 32; that any new note name lands
+tying them to **each other**, not only to 32; that no store to user memory under the queue
+lock lies outside `notes_frame_begin` and `_end`, and that no path between them ends the thread; that any new note name lands
 in both the name table and [[abi-note-names]]; and that a terminating name
 carries a death signal and a non-terminating one carries none
 (`notes.death_signal_table` walks both tables, so a new row is checked without

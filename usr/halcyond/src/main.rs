@@ -35,7 +35,7 @@ use halcyond::menu::{build_menu, hit_run, obj_of, run_rect, runs_on_row, step_ru
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 use crate::chromeset::ChromeAction;
 use halcyond::raster::GlyphSource;
-use halcyond::select::{FlatRow, Sel};
+use halcyond::select::{Rows, Sel};
 use halcyond::transcript::Transcript;
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
@@ -159,7 +159,8 @@ fn drain_console(
 fn run_mark(
     mode: Mode,
     sel: Option<&Sel>,
-    flat: &[FlatRow],
+    t: &Transcript,
+    flat: &Rows,
     bi: usize,
     laid: &LaidBlock,
 ) -> Option<(i32, i32, i32, i32)> {
@@ -168,7 +169,7 @@ fn run_mark(
     }
     let s = sel?;
     let obj = s.obj?;
-    let fr = flat.get(s.cursor)?;
+    let fr = flat.get(t, s.cursor)?;
     if fr.block != bi {
         return None;
     }
@@ -527,7 +528,7 @@ pub extern "C" fn rs_main() -> i64 {
     // Helix-modal selection (v0, row-wise): the flat row list + the
     // selection state live only while in Normal mode; new output while
     // selecting re-flattens + clamps (the transcript keeps moving).
-    let mut flat: Vec<halcyond::select::FlatRow> = Vec::new();
+    let mut flat = Rows::default();
     let mut flat_seq: u64 = u64::MAX;
     let mut sel: Option<halcyond::select::Sel> = None;
     let mut yank_buf: Vec<u8> = Vec::new();
@@ -794,7 +795,7 @@ pub extern "C" fn rs_main() -> i64 {
             // adjust scroll_up so it is visible BEFORE anchoring.
             if mode == Mode::Normal {
                 if let Some(s) = sel.as_ref() {
-                    if let Some(fr) = flat.get(s.cursor).copied() {
+                    if let Some(fr) = flat.get(&t, s.cursor) {
                         let (rel, lh) = if fr.block == usize::MAX {
                             match laid_line_for(&open_laid, fr.item, fr.row) {
                                 Some((ly, lh)) => (open_rel + ly, lh),
@@ -837,13 +838,10 @@ pub extern "C" fn rs_main() -> i64 {
                 viewh - total + scroll_up
             };
 
-            // The selection band set, grouped for the emit pass.
-            let sel_rows: Vec<halcyond::select::FlatRow> = match (mode, sel.as_ref()) {
-                (Mode::Normal, Some(s)) => {
-                    let (lo, hi) = s.range();
-                    flat.iter().skip(lo).take(hi - lo + 1).copied().collect()
-                }
-                _ => Vec::new(),
+            // The selected rows, for the emit pass of the block they are in.
+            let selected = |bi: usize| {
+                let range = sel.as_ref().filter(|_| mode == Mode::Normal).map(|s| s.range());
+                range.into_iter().flat_map(|(lo, hi)| flat.within(&t, lo, hi)).filter(move |fr| fr.block == bi)
             };
 
             let mut cart = cartoon::Cartoon::new();
@@ -861,7 +859,7 @@ pub extern "C" fn rs_main() -> i64 {
                 frame.push((b.id, y, lh));
                 if y + lh >= 0 && y <= viewh {
                     // Bands under the block's selected rows, then the text.
-                    for fr in sel_rows.iter().filter(|fr| fr.block == bi) {
+                    for fr in selected(bi) {
                         let laid = cache.get(b, widthi, &sheet, &mut gs);
                         if let Some(line) = laid_line_for(laid, fr.item, fr.row) {
                             cart.ops.push(cartoon::Op::Rect {
@@ -875,7 +873,7 @@ pub extern "C" fn rs_main() -> i64 {
                     }
                     let laid = cache.get(b, widthi, &sheet, &mut gs);
                     render_block(&mut cart, laid, y, &mut gs);
-                    if let Some(r) = run_mark(mode, sel.as_ref(), &flat, bi, laid) {
+                    if let Some(r) = run_mark(mode, sel.as_ref(), &t, &flat, bi, laid) {
                         cart.ops.push(cartoon::Op::Rect {
                             x: r.0,
                             y: y + r.1 + r.3 - sheet.mark_w,
@@ -889,7 +887,7 @@ pub extern "C" fn rs_main() -> i64 {
             }
             frame.push((u64::MAX, y, open_h));
             if y + open_h >= 0 && y <= viewh {
-                for fr in sel_rows.iter().filter(|fr| fr.block == usize::MAX) {
+                for fr in selected(usize::MAX) {
                     if let Some(line) = laid_line_for(&open_laid, fr.item, fr.row) {
                         cart.ops.push(cartoon::Op::Rect {
                             x: 0,
@@ -901,7 +899,7 @@ pub extern "C" fn rs_main() -> i64 {
                     }
                 }
                 render_block(&mut cart, &open_laid, y, &mut gs);
-                if let Some(r) = run_mark(mode, sel.as_ref(), &flat, usize::MAX, &open_laid) {
+                if let Some(r) = run_mark(mode, sel.as_ref(), &t, &flat, usize::MAX, &open_laid) {
                     cart.ops.push(cartoon::Op::Rect {
                         x: r.0,
                         y: y + r.1 + r.3 - sheet.mark_w,
@@ -1635,7 +1633,7 @@ pub extern "C" fn rs_main() -> i64 {
                                     #[cfg(feature = "test-mode")]
                                     {
                                         let at = sel.as_ref().and_then(|s| {
-                                            flat.get(s.cursor).map(|fr| (*fr, s.obj))
+                                            flat.get(&t, s.cursor).map(|fr| (fr, s.obj))
                                         });
                                         if let Some((fr, Some(obj))) = at {
                                             let key = if fr.block == usize::MAX {
@@ -1688,7 +1686,7 @@ pub extern "C" fn rs_main() -> i64 {
                                     // frame laid it.
                                     let at = sel
                                         .as_ref()
-                                        .and_then(|s| flat.get(s.cursor).map(|fr| (*fr, s.obj)));
+                                        .and_then(|s| flat.get(&t, s.cursor).map(|fr| (fr, s.obj)));
                                     if let Some((fr, cur)) = at {
                                         let obj = cur
                                             .or_else(|| runs_on_row(&t, fr).first().map(|r| r.obj));
@@ -1781,7 +1779,7 @@ pub extern "C" fn rs_main() -> i64 {
                             );
                             mode = Mode::Normal;
                             flat_seq = t.seq;
-                            flat = halcyond::select::flatten(&t);
+                            flat = Rows::of(&t, 0);
                             sel = Some(halcyond::select::Sel::at_end(
                                 flat.len(),
                                 halcyond::select::Stamp::of(&t, &flat),
@@ -1960,7 +1958,7 @@ fn serve_places(
     place_cap: u64,
     mode: Mode,
     t: &mut Transcript,
-    flat: &mut Vec<FlatRow>,
+    flat: &mut Rows,
     flat_seq: &mut u64,
     sel: &mut Option<Sel>,
     placed_quiet: &mut halcyond::paneroute::Quiet,

@@ -263,6 +263,10 @@ static u64 class_limit_bytes(unsigned cls) {
     return (u64)capacity_pool_pages() << PAGE_SHIFT;
 }
 
+// Pages on the ledger that the pool did not pay for.
+VISIBLE_IF_KERNEL_TESTS
+u64 account_unpooled(void) { return __atomic_load_n(&g_account_unpooled, __ATOMIC_RELAXED); }
+
 // The caller holds the tree lock.
 static u64 own_limit(const struct MemoryAccount *a, unsigned cls) {
     return a->limit[cls] == ACCOUNT_LIMIT_NONE ? class_limit_bytes(cls) : a->limit[cls];
@@ -427,6 +431,11 @@ static u64 look(struct MemoryAccount *a, struct tightest *t) {
         reads |= read_at(up, cls);
         heard += changes(&up->pressure[cls]);       // after the judgement, which can raise it
         u64 limit = own_limit(up, cls), pages = account_used(up, cls) + up->reserved[cls];
+        // With no limit it is the pool that bounds, and a driver's DMA is on the ledger and not in the pool.
+        if (cls == CLASS_ALLOC && reaches_pool(up, cls)) {
+            const u64 unpooled = account_unpooled();
+            pages = pages > unpooled ? pages - unpooled : 0u;
+        }
         u64 used = pages << PAGE_SHIFT, room = limit > used ? limit - used : 0u;
         u32 level = up->pressure[cls].level;
         t->each[cls] = room;
@@ -674,6 +683,14 @@ bool account_admit_quiet(struct MemoryAccount *a, unsigned cls, u64 pages) {
     return admit(a, cls, pages, true);
 }
 
+bool account_has_room(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    if (!account_limited(a, cls)) return true;
+    irq_state_t s = account_tree_lock();
+    const bool room = chain_fits(a, cls, pages);
+    account_tree_unlock(s);
+    return room;
+}
+
 // After what is set aside on `a` and above it has changed. The caller holds the tree lock.
 static void judge_chain(struct MemoryAccount *a, unsigned cls) {
     for (; a; a = a->parent)
@@ -733,6 +750,9 @@ u64 account_reserved_for_test(const struct MemoryAccount *a, unsigned cls) {
     account_tree_unlock(s);
     return pages;
 }
+void account_unpool_for_test(s64 pages) {
+    __atomic_fetch_add(&g_account_unpooled, (u64)pages, __ATOMIC_RELAXED);
+}
 void account_unpaired_rewind_for_test(u64 count) {
     __atomic_store_n(&g_account_unpaired, count, __ATOMIC_RELAXED);
 }
@@ -742,7 +762,7 @@ void account_unpaired_rewind_for_test(u64 count) {
 // unpooled the larger of the two for this one reading.
 u64 account_pool_share(void) {
     u64 alloc = account_used(&g_account_root, CLASS_ALLOC);
-    u64 unpooled = __atomic_load_n(&g_account_unpooled, __ATOMIC_RELAXED);
+    u64 unpooled = account_unpooled();
     irq_state_t s = account_tree_lock();
     u64 reserved = g_account_root.reserved[CLASS_ALLOC];
     account_tree_unlock(s);

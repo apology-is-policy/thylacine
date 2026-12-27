@@ -338,8 +338,8 @@ _real_start:
     // load-PA mapping is gone and any load-PA access faults.
     //
     // The boot stack at load PA and at high VA are the SAME physical
-    // memory (l3_kernel covers the kernel image's 2 MiB block under
-    // both TTBR0 identity and TTBR1 high-VA — same L3 table), so moving
+    // memory (l3_kernel covers the kernel's window under both TTBR0
+    // identity and TTBR1 high-VA, with the same L3 tables), so moving
     // sp loses no data. _real_start has no live stack frame here (all
     // bl calls have returned + popped their saved lr), so resetting sp
     // to the stack top is safe. The kernel runs at SPSel=1 (§4.6), so

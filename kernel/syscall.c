@@ -563,7 +563,11 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     // vma_lookup (or another mapper) races this vma_insert. Lock order
     // as->lock -> buddy zone->lock holds (burrow_unref-on-failure ->
     // free_pages). burrow_create_mmio stays outside (no VMA touch).
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(b);
+        handle_put(&hh);
+        return -1;
+    }
     int rc = burrow_map(p, b, vaddr, km->size, prot);
     if (rc < 0) {
         burrow_unref(b);
@@ -810,7 +814,11 @@ static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
     // shape). burrow_map takes the mapping ref; drop the construction ref so the
     // VMA owns the Burrow (mapping_count=1 keeps it alive). The whole
     // find-gap -> map runs under p->as->lock (the #713 vmas-mutator rule).
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(b);
+        handle_put(&hh);
+        return -1;
+    }
     u64 va;
     if (vma_find_gap(p, (size_t)length, EXEC_USER_BURROW_BASE,
                      EXEC_USER_BURROW_TOP, &va) != 0) {
@@ -1009,7 +1017,12 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     // so it MUST hold p->as->lock -- same discipline as SYS_BURROW_ATTACH /
     // SYS_MMIO_MAP. stratumd (multi-thread, CAP_HW_CREATE) maps its
     // virtio-blk DMA buffer here concurrently with sibling-thread faults.
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(b);
+        handle_put(&hh);
+        retain_hold_put(hold);
+        return -1;
+    }
     int rc = burrow_map(p, b, vaddr, kd->size, prot);
     if (rc < 0) {
         burrow_unref(b);
@@ -1300,7 +1313,11 @@ static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
     // discipline). Lock order as->lock -> buddy zone->lock holds. km->size is the
     // full decoded BAR size; the user maps the whole BAR and indexes the
     // VIRTIO_PCI_CAP regions within it.
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(b);
+        handle_put(&hh);
+        return -1;
+    }
     int rc = burrow_map(p, b, vaddr, length, prot);
     if (rc < 0) {
         burrow_unref(b);
@@ -7107,6 +7124,7 @@ static s64 sys_notify_handler(u64 handler_va) {
 // SYS_NOTED(ctx, arg) — return from a handler.
 //   arg = 0 (NCONT) — restore ctx from t->note_saved_*
 //   arg = 1 (NDFLT) — exits with the note name
+//   arg = 2 (NINTR) — NCONT, and the next system call does not wait
 // On invalid arg / not-in-handler, sets ctx->regs[0] = -1 + returns.
 static void sys_noted_handler(struct exception_context *ctx, u64 arg) {
     struct Thread *t = current_thread();
@@ -7149,6 +7167,10 @@ static void sys_noted_handler(struct exception_context *ctx, u64 arg) {
         if (notes_noted_default(ctx, t) != 0) {
             ctx->regs[0] = (u64)(s64)-1;
         }
+        return;
+    }
+    if (arg == 2) {
+        if (notes_noted_break(ctx, t) != 0) ctx->regs[0] = (u64)(s64)-1;
         return;
     }
     // Anything else — -EINVAL via -1.
@@ -7633,8 +7655,10 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // mapping_count = 0; pages allocated eagerly (power-of-2 rounded).
     struct Burrow *b = burrow_create_anon(length, proc_resource_exempt(p));
 
-    spin_lock(&p->as->lock);
-    if (!b) {
+    const bool lives = addrspace_lock_change(p->as);
+    if (!lives) spin_lock(&p->as->lock);    // to give the charge back
+    if (!b || !lives) {
+        if (b) burrow_unref(b);
         proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
         return -T_E_NOMEM;              // the pool refused: the cap's verdict (audit F10)
@@ -7773,7 +7797,7 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
         return burrow_detach_range(p, vaddr_raw, length) == 0 ? 0 : -1;
     struct vma_dead gone = { 0 };
     int rc = -1;
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) return -1;
     if (detach_is_hw_map_locked(p, vaddr_raw, length))
         rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
                                  vaddr_raw, length, 0, &gone);
@@ -7831,7 +7855,7 @@ static s64 sys_burrow_detach_handler(u64 vaddr_raw, u64 length_raw) {
 // would take the neighbour's). Returns the address, or -T_E_NOMEM.
 static s64 lazy_reserve_core(struct Proc *p, u64 length, u64 align, u32 prot,
                              u32 ceiling, bool shared) {
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) return -(s64)T_E_NOMEM;
     u64 vaddr;
     if (vma_find_gap_aligned(p, length, align, EXEC_USER_BURROW_BASE,
                              EXEC_USER_BURROW_TOP, &vaddr) != 0) {
@@ -8135,7 +8159,10 @@ static s64 mmap_file_body(struct Proc *p, struct Spoor *sp, u64 length,
     // gates).
     u32 prot = exec ? (u32)(VMA_PROT_READ | VMA_PROT_EXEC) : (u32)VMA_PROT_READ;
 
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(b);
+        return -(s64)T_E_NOMEM;
+    }
     u64 vaddr;
     if (vma_find_gap(p, length, EXEC_USER_BURROW_BASE,
                      EXEC_USER_BURROW_TOP, &vaddr) != 0) {
@@ -8546,6 +8573,13 @@ s64 sys_burrow_decommit_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) 
     return sys_burrow_decommit_core(p, vaddr_raw, length_raw) == 0 ? 0 : -1;
 }
 
+// SYS_BURROW_COMMIT: the shape, and burrow_commit's answer.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_burrow_commit_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
+    if (!p || length_raw == 0 || length_raw > USER_VA_TOP) return -(s64)T_E_INVAL;
+    return burrow_commit(p, vaddr_raw, (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1));
+}
+
 static s64 sys_burrow_decommit_handler(u64 vaddr_raw, u64 length_raw) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
@@ -8671,17 +8705,20 @@ static s64 map_shared_for_proc(struct Proc *p, u64 fd_raw, u64 offset, u64 lengt
         rc = -(s64)T_E_INVAL;
     } else if (!retain_hold_new(burrow_retainee(v), p->account, &hold)) {
         rc = -(s64)T_E_NOMEM;
+    } else if (!addrspace_lock_change(p->as)) {
+        rc = -(s64)T_E_NOMEM;
     } else {
         u64 length = (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
-        spin_lock(&p->as->lock);
         rc = vma_find_gap(p, length, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &vaddr) != 0
            ? -(s64)T_E_NOMEM
            : burrow_map_waterhole(p, v, vaddr, (size_t)length, prot, offset);
         if (rc == 0) {
             vma_retain_in(p->as, vaddr, v, hold);
             hold = NULL;
+            rc = burrow_fill_waterhole(p, v, vaddr, (size_t)length);
+        } else {
+            spin_unlock(&p->as->lock);
         }
-        spin_unlock(&p->as->lock);
     }
     burrow_unref(v);                                 // the mapping holds its own
     retain_hold_put(hold);
@@ -8888,7 +8925,7 @@ s64 sys_jit_create_region(struct Proc *p, u64 length_raw,
     u64 rnd[2];
     if (jit_draw(rnd, 2) != 0)                       return -T_E_AGAIN;
 
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as))               return -T_E_NOMEM;
 
     // B-2a: a code region is a RESERVATION. Nothing is allocated or charged
     // here; each page is committed, zeroed, I-cache-invalidated and charged
@@ -9058,7 +9095,7 @@ s64 sys_jit_create_sealed_region(struct Proc *p, const u8 *ksrc, u64 usrc,
         }
     }
 
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) goto fail;
     u64 xva = 0;
     if (jit_place_locked(p, length, rnd, &xva) != 0 ||
         burrow_map(p, b, xva, length, VMA_PROT_EXEC) != 0) {
@@ -9160,7 +9197,7 @@ s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va) {
                    "a sealed region is one step: more than one has a peer");
     struct Vma *w, *x;
     u64 length;
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as))               return -T_E_IO;
     for (u64 at = 0; ; at += step) {
         // Asked anew in each hold: a sibling can destroy the region in between.
         if (!jit_region_at_locked(p, writer_va, &w, &x)) {
@@ -9353,7 +9390,7 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     // TEMPORARY ref so v survives the gap between dropping as->lock and
     // weft_share_register taking its own (registration) ref -- a multi-thread
     // netd could SYS_BURROW_DETACH the ring concurrently in that window.
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) return -1;       // the mark below counts to a fork
     struct Vma *vma = vma_lookup(p, ring_va);
     if (!vma || vma->burrow == NULL || vma->vaddr_start != ring_va) {
         spin_unlock(&p->as->lock);
@@ -9416,7 +9453,8 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
 // still exactly what sits there. The caller dropped as->lock since the map,
 // and a sibling thread may have detached it and placed its own mapping at
 // the same VA: the weft clunk's identity guard (G-2 audit F1). Caller holds
-// as->lock, and finishes `gone` after it.
+// as->lock, and finishes `gone` after it. No fork's copy runs if it is still there: a space
+// that maps lent memory is not copied.
 static void unmap_if_still_ours(struct Proc *p, struct Burrow *b, u64 va, size_t len,
                                 struct vma_dead *gone) {
     struct Vma *v = vma_lookup(p, va);
@@ -9474,7 +9512,12 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // charges the guest's shared-in budget (Proc.shared_map_pages, the I-32
     // fifth axis -- R2-F3): the pages are the SHARER's commit, so page_count is
     // untouched, but the cross-Proc pin is bounded + accounted.
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        burrow_unref(v);                 // drop the claimed registration pin
+        retain_hold_put(mapped);
+        retain_hold_put(pinned);
+        return -1;
+    }
     u64 va;
     if (vma_find_gap(p, bsize, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &va) != 0) {
         spin_unlock(&p->as->lock);
@@ -9674,7 +9717,10 @@ int sys_loom_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
     // its handle_count ref, so the ring stays alive while EITHER side holds it
     // (the #847 dual-refcount). vma_find_gap + burrow_map under one as->lock so
     // a sibling thread cannot claim the same gap.
-    spin_lock(&p->as->lock);
+    if (!addrspace_lock_change(p->as)) {
+        loom_unref(l);
+        return -T_E_NOMEM;
+    }
     u64 vaddr;
     if (vma_find_gap(p, (size_t)l->ring_size, EXEC_USER_BURROW_BASE,
                      EXEC_USER_BURROW_TOP, &vaddr) != 0) {
@@ -9864,7 +9910,7 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
 bool sys_loom_ring_detach(struct Proc *p, struct Loom *l, u64 ring_va, u32 ring_size) {
     struct vma_dead gone = { 0 };
     bool detached = false;
-    spin_lock(&p->as->lock);
+    addrspace_lock_to_finish(p->as);        // the ring goes even if the thread is to die
     // The exact mapping setup made, decided in the hold that removes it: a range
     // detach would remove whatever a sibling thread mapped there since. Not
     // burrow_unmap either: that drops the mapping with no payer, so when it is
@@ -10109,10 +10155,12 @@ static s64 sys_handle_flags_set_in(struct Proc *p, u64 hraw, u64 flags) {
 // can, since the source's own slot is occupied. A floor too wide to be a number
 // is clamped to HANDLE_NUMBER_MAX rather than refused here, so the checked core
 // decides it AFTER the source (a closed source is EBADF whatever the floor).
-static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) {
-    if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE))
+static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags,
+                                u64 devno, u64 qid_path) {
+    if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE |
+                       SYS_HANDLE_EXPECT))
         return -(s64)T_E_INVAL;
-    if ((flags & SYS_HANDLE_DUP_LOWEST) && (flags & SYS_HANDLE_MOVE))
+    if ((flags & SYS_HANDLE_DUP_LOWEST) && (flags & (SYS_HANDLE_MOVE | SYS_HANDLE_EXPECT)))
         return -(s64)T_E_INVAL;
     bool cloexec = (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0;
     if (old >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
@@ -10123,6 +10171,11 @@ static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) 
     }
     if (target >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
     if (old == target) return -(s64)T_E_INVAL;
+    if (flags & SYS_HANDLE_EXPECT) {
+        const struct file_ident want = { devno, qid_path };
+        return handle_replace_expected(p, (hidx_t)old, (hidx_t)target, cloexec,
+                                       (flags & SYS_HANDLE_MOVE) != 0, &want);
+    }
     if (flags & SYS_HANDLE_MOVE)
         return handle_move_to(p, (hidx_t)old, (hidx_t)target, cloexec);
     return handle_dup_to_checked(p, (hidx_t)old, (hidx_t)target, cloexec);
@@ -10140,10 +10193,10 @@ static s64 sys_handle_flags_set_handler(u64 hraw, u64 flags) {
     return sys_handle_flags_set_in(t->proc, hraw, flags);
 }
 
-static s64 sys_handle_dup_to_handler(u64 old, u64 target, u64 flags) {
+static s64 sys_handle_dup_to_handler(u64 old, u64 target, u64 flags, u64 devno, u64 qid_path) {
     struct Thread *t = current_thread();
     if (!t || !t->proc) return -(s64)T_E_INVAL;
-    return sys_handle_dup_to_in(t->proc, old, target, flags);
+    return sys_handle_dup_to_in(t->proc, old, target, flags, devno, qid_path);
 }
 
 #ifdef KERNEL_TESTS
@@ -10158,7 +10211,11 @@ s64 sys_handle_flags_set_for_test(struct Proc *p, u64 h, u64 flags) {
 #endif // KERNEL_TESTS
 #ifdef KERNEL_TESTS
 s64 sys_handle_dup_to_for_test(struct Proc *p, u64 old, u64 target, u64 flags) {
-    return sys_handle_dup_to_in(p, old, target, flags);
+    return sys_handle_dup_to_in(p, old, target, flags, 0, 0);
+}
+s64 sys_handle_dup_to_expect_for_test(struct Proc *p, u64 old, u64 target, u64 flags,
+                                      u64 devno, u64 qid_path) {
+    return sys_handle_dup_to_in(p, old, target, flags, devno, qid_path);
 }
 #endif // KERNEL_TESTS
 
@@ -17569,7 +17626,10 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         spin_lock(&p->as->lock);
         bool mapped = vma_range_is_mapped_in(p->as, args[0], args[0] + hlen);
         spin_unlock(&p->as->lock);
-        return mapped ? 0 : -(s64)T_E_NOMEM;
+        if (!mapped) return -(s64)T_E_NOMEM;
+        // Whole or nothing, where Linux may leave a part. What a commit is not for is
+        // EINVAL, as from a kernel before 5.14: the program touches the pages by hand.
+        return kind == VIV_MADVISE_POPULATE ? sys_burrow_commit_for_proc(p, args[0], args[1]) : 0;
     }
 
     case VIV_LINUX_RT_SIGACTION: {
@@ -18359,8 +18419,9 @@ static void viv_report_unserved(u64 nr, const char *why) {
     // So: emit, and only then take the dedupe bit and charge the cap. A
     // dropped line stays unreported and unspent, and is retried the next time
     // that number is declined.
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "vivarium: unserved linux syscall nr=");
     cons_diag_line_putdec(&l, nr);
     cons_diag_line_puts(&l, " (");
@@ -18561,10 +18622,11 @@ s64 viv_session_for_test(struct Proc *p, u64 linux_num, u64 a0, u64 a1) {
 #endif
 
 // ARCH 8.8.3: is `fd` a signal(7)-"slow" file -- a socket, a pipe or FIFO, a
-// character device? A socket is its socktab row (whatever Dev backs it); any
-// other file is its Dev's stat type, learned on the first call that asks and
-// cached on the Spoor, so a 9P file costs one Tgetattr per open file, not one
-// per read. A failed stat answers "not slow" UNCACHED: a stat that a group exit
+// character device? A socket is its socktab row (whatever Dev backs it). A file
+// whose Dev says that its bytes are stored or made up never keeps a reader waiting,
+// and costs no stat. Any other file is its Dev's stat type, learned on the first
+// call that asks and cached on the Spoor, so a 9P file costs one Tgetattr per open
+// file, not one per read. A failed stat answers "not slow" UNCACHED: a stat that a group exit
 // cut short must not pin a pts that fork shares with a live Proc as
 // uninterruptible. A peer thread may close and reuse the fd between this and
 // the call. That misclassifies only that one call, for a guest racing its own
@@ -18576,6 +18638,7 @@ static bool file_is_slow(struct Proc *p, hidx_t fd) {
 
     struct Spoor *c = sys_lookup_rw_handle(p, fd, 0);
     if (!c) return false;
+    if (spoor_is_stored(c)) { spoor_clunk(c); return false; }
     u32 f = spoor_flag_get(c);
     if (!(f & CSLOWKNOWN)) {
         struct t_stat ks;
@@ -18899,6 +18962,7 @@ static void syscall_dispatch_body(struct exception_context *ctx) {
             vt->note_call_x0      = ctx->regs[0];
             vt->note_call_unwound = false;
             vt->note_restartable  = false;
+            vt->note_break        = notes_break_enter(vt->note_break);
         }
         if (vp && vp->phenotype == PHENO_LINUX) {
             // Linux hands back every register but x0 as the guest left it, and a
@@ -18914,13 +18978,9 @@ static void syscall_dispatch_body(struct exception_context *ctx) {
             ctx->regs[8] = kept_x8;
             return;
         }
-        // SYS_NOTE_DISPOSE refuses a caught row with no handler and no notes fd, and
-        // SYS_NOTIFY(0) takes them back, so without one no note can unwind a wait,
-        // and a program that only ignores SIGPIPE pays no stat per open file. A
-        // handler a peer is installing right now makes this call's note late.
-        if (vp && notes_table_governs(vp) &&
-            (__atomic_load_n(&vp->handler_va, __ATOMIC_ACQUIRE) != 0 ||
-             proc_is_self_managing_notes(vp)))
+        // Whether or not a handler stands yet: a peer can install the first one while
+        // this call waits, and the kind of a wait is settled when it begins.
+        if (vp && notes_table_governs(vp))
             native_note_class(vt, vp, ctx);
     }
     syscall_native_switch(ctx);
@@ -19115,7 +19175,8 @@ static void syscall_native_switch(struct exception_context *ctx) {
         return;
 
     case SYS_HANDLE_DUP_TO:
-        ctx->regs[0] = (u64)sys_handle_dup_to_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2]);
+        ctx->regs[0] = (u64)sys_handle_dup_to_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2],
+                                                      ctx->regs[3], ctx->regs[4]);
         return;
 
     case SYS_DUP:
@@ -19643,6 +19704,13 @@ static void syscall_native_switch(struct exception_context *ctx) {
                                                         ctx->regs[1]);
         return;
 
+    case SYS_BURROW_COMMIT: {
+        struct Thread *t = current_thread();
+        ctx->regs[0] = (u64)sys_burrow_commit_for_proc(t ? t->proc : NULL, ctx->regs[0],
+                                                       ctx->regs[1]);
+        return;
+    }
+
     case SYS_BURROW_RESERVE:
         ctx->regs[0] = (u64)sys_burrow_reserve_handler(ctx->regs[0], ctx->regs[1],
                                                        ctx->regs[2]);
@@ -19718,6 +19786,7 @@ static void syscall_native_switch(struct exception_context *ctx) {
         //   - NCONT (arg=0): rewrites ctx with the saved pre-handler
         //     state; regs[0] becomes the saved value. NO post-write.
         //   - NDFLT (arg=1): exits, never returns.
+        //   - NINTR (arg=2): as NCONT.
         //   - Invalid: sets ctx->regs[0] = -1 internally.
         sys_noted_handler(ctx, ctx->regs[0]);
         return;

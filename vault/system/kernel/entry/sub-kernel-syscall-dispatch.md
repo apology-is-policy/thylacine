@@ -1497,9 +1497,10 @@ The single exit also clears the thread's `note_interruptible`, which the
 vivarium dispatcher sets for a Linux call on signal(7)'s list
 ([[sub-kernel-vivarium]]) and `native_note_class` sets for a native call on the same
 list where a table governs ([[sub-kernel-notes]]), `SYS_FILE_LOCK`'s waiting take (F_SETLKW)
-among them. The class is asked only with a handler
-or a notes fd present, so a program that only ignores SIGPIPE pays no stat per open
-file. Both also record `note_call_x0` and `note_restartable`, which the return tail
+among them. The class is asked for every Proc a table governs, with or without a
+handler: a peer can install the first one while the call waits, and what may end a
+wait is settled when it begins (`notes.handler_comes_during_the_wait`). The stat that
+the class may need is spared for a file whose Dev is stored (`file_is_slow`). Both also record `note_call_x0` and `note_restartable`, which the return tail
 reads and clears, for the kernel's re-issue under `SA_RESTART`. Clearing it at the one exit is what keeps a wait
 outside that syscall -- a page-in at EL0, the next syscall's own waits -- from
 inheriting its interruptibility ([[dec-2026-09-29-caught-signal-slow-calls]]).

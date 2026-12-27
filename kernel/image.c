@@ -311,14 +311,17 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
 // until `want` pages are freed or no idle image holds a page -- each pick
 // strips only what is still wanted (B-1a' audit F14), so a refused allocation
 // costs the cache its own size and an image stripped in part yields the rest
-// on the next pick. The entry stays cached, and empty once every page has
-// gone; the next mapper pages it in again (the Plan 9 imagereclaim shape: the
-// Image outlives its pages). Returns the pages freed. Runs in the
+// on the next pick. At most IMAGE_RECLAIM_STEP pages go in one call, for they go
+// under the cache's lock; who wants more asks again. The entry stays cached, and
+// empty once every page has gone; the next mapper pages it in again (the Plan 9
+// imagereclaim shape: the Image outlives its pages). Returns the pages freed. Runs in the
 // allocating context under whatever that holds (as->lock for a
 // fault); takes g_image_lock -> v->lock -> the buddy, never the cache's own
 // allocation path, and allocates nothing.
+#define IMAGE_RECLAIM_STEP 512u
 static u32 image_cache_reclaim(u32 want) {
     u32 freed = 0;
+    if (want > IMAGE_RECLAIM_STEP) want = IMAGE_RECLAIM_STEP;
     spin_lock(&g_image_lock);
     while (freed < want) {
         // The least recently used IDLE entry that still holds pages. An idle
@@ -407,6 +410,24 @@ int image_cache_evict_idle_for_test(void) {
     for (int i = 0; i < nv; i++)
         burrow_unref(victims[i]);
     return nv;
+}
+
+u32 image_cache_test_release(void) {
+    struct Burrow *held[IMAGE_CACHE_MAX];
+    u32 n = 0;
+    spin_lock(&g_image_lock);
+    for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
+        if (!g_image[i].used)
+            continue;
+        const struct Burrow *b = g_image[i].burrow;
+        if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0)
+            continue;
+        held[n++] = entry_leave(&g_image[i]);
+    }
+    spin_unlock(&g_image_lock);
+    for (u32 i = 0; i < n; i++)
+        burrow_unref(held[i]);      // the cache's own; the leaked one keeps the image
+    return n;
 }
 
 u64 image_cache_hits_for_test(void)      { return g_image_hits; }

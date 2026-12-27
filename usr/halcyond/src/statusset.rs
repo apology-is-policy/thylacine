@@ -343,7 +343,7 @@ impl StatusBar {
         if w == 0 || h == 0 {
             return;
         }
-        let (cart, slots) = status_list(model, w, h, sheet, gs);
+        let (cart, slots) = gs.whole(|gs| status_list(model, w, h, sheet, gs));
         let px = surf.pixels();
         cartoon::execute(
             &cart,

@@ -181,6 +181,23 @@ void srvconn_vouchers_end(const struct voucher_maker *maker) {
     vouchers_end(gone);
 }
 
+#ifdef KERNEL_TESTS
+// Off the list: a last unref still to come unlinks nothing. Its vouchers end here, since the end of the program
+// that made them looks for them on the list. Under the lock, which whoever frees the connection has to take first.
+u32 srvconn_test_unlist(void) {
+    u32 n = 0;
+    spin_lock(&g_srvconn_ctl_lock);
+    for (struct SrvConn *cn = g_srvconn_ctl_head, *next; cn; cn = next, n++) {
+        next = cn->ctl_next;
+        cn->ctl_next = NULL;
+        voucher_list_close(&cn->vouchers);
+    }
+    g_srvconn_ctl_head = NULL;
+    spin_unlock(&g_srvconn_ctl_lock);
+    return n;
+}
+#endif
+
 // =============================================================================
 // Ring buffer ops. PRECONDITION: the caller holds the channel's lock.
 // =============================================================================
@@ -1150,8 +1167,9 @@ static void chan_mark_starved(struct srvconn_chan *ch) {
 // srvconn_server_send_blocking — #348. The BLOCKING s2c producer: deliver
 // the WHOLE buffer, parking on s2c.wrendez when the ring is full until the
 // kernel client drains it (srvconn_client_recv wakes wrendez) or teardown
-// latches eof. The s2c twin of #349's c2s client_send_flow. See srvconn.h
-// for the contract + the EPIPE-close hazard it closes.
+// latches eof. The c2s side waits for room before it builds a frame
+// (client_await_frame_locked); here the frame is the server's and is already
+// whole. See srvconn.h for the contract + the EPIPE-close hazard it closes.
 //
 // The `writing` busy-guard mirrors srvconn_client_recv's `reading`: only
 // ONE blocking producer parks on wrendez (stratumd is thread-per-conn; a

@@ -102,6 +102,20 @@ static void attached_ctl_unlink(struct p9_attached *a) {
     a->ctl_next = NULL;
 }
 
+#ifdef KERNEL_TESTS
+u32 p9_attached_test_unlist(void) {
+    u32 n = 0;
+    spin_lock(&g_p9_ctl_lock);
+    for (struct p9_attached *a = g_p9_ctl_head, *next; a; a = next, n++) {
+        next = a->ctl_next;
+        a->ctl_next = NULL;
+    }
+    g_p9_ctl_head = NULL;
+    spin_unlock(&g_p9_ctl_lock);
+    return n;
+}
+#endif
+
 VISIBLE_IF_KERNEL_TESTS
 void p9_attached_set_ctl_ident(struct p9_attached *a, const char *label,
                                int id) {
@@ -414,6 +428,8 @@ static void attached_destroy_inner(struct p9_attached *a) {
 // cached; its last unmap reads `held` after it wrote the counts read here
 // (burrow_only_cached_locked), and with a full fence on either side one of the two sees
 // what the other did. The caller's own reference keeps `a`.
+// Not inlined: tools/check-kernel-stack.py names it, for no session ends below it.
+__attribute__((noinline))
 static void attached_let_go(struct p9_attached *a) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     (void)image_cache_reclaim_dev(DEV9P_DC, a->client->spoor_devno);
@@ -1087,13 +1103,18 @@ void p9_clunk_refused_quiet_for_test(bool quiet) {
     __atomic_store_n(&g_clunk_refused_quiet, quiet, __ATOMIC_RELAXED);
 }
 
+// The longest line of the three below is 58 bytes. They stand at the bottom of the deepest chains there
+// are: a full-size line would cost every close 192 bytes of the kernel stack.
+#define CLOSE_LINE_MAX 64u
+
 void p9_clunk_refused(u32 fid, int rc) {
     spin_lock(&g_closer_lock);
     g_closer_st.live_refusals++;
     spin_unlock(&g_closer_lock);
     if (__atomic_load_n(&g_clunk_refused_quiet, __ATOMIC_RELAXED)) return;
+    u8 bytes[CLOSE_LINE_MAX];
     struct cons_diag_line dl;
-    cons_diag_line_init(&dl);
+    cons_diag_line_init(&dl, bytes, sizeof(bytes));
     cons_diag_line_puts(&dl, "9p: close: clunk of fid ");
     cons_diag_line_putdec(&dl, (u64)fid);
     cons_diag_line_puts(&dl, " refused rc ");
@@ -1110,8 +1131,9 @@ void p9_close_flush_quiet_for_test(bool quiet) {
 
 void p9_close_flush_failed(u32 fid, int rc) {
     if (__atomic_load_n(&g_close_flush_quiet, __ATOMIC_RELAXED)) return;
+    u8 bytes[CLOSE_LINE_MAX];
     struct cons_diag_line dl;
-    cons_diag_line_init(&dl);
+    cons_diag_line_init(&dl, bytes, sizeof(bytes));
     cons_diag_line_puts(&dl, "9p: close: flush of fid ");
     cons_diag_line_putdec(&dl, (u64)fid);
     cons_diag_line_puts(&dl, " failed rc ");
@@ -1125,8 +1147,9 @@ void p9_close_unlock_lost(u32 fid, int rc) {
     g_closer_st.unlocks_lost++;
     spin_unlock(&g_closer_lock);
     if (__atomic_load_n(&g_close_flush_quiet, __ATOMIC_RELAXED)) return;
+    u8 bytes[CLOSE_LINE_MAX];
     struct cons_diag_line dl;
-    cons_diag_line_init(&dl);
+    cons_diag_line_init(&dl, bytes, sizeof(bytes));
     cons_diag_line_puts(&dl, "9p: close: unlock of fid ");
     cons_diag_line_putdec(&dl, (u64)fid);
     cons_diag_line_puts(&dl, " failed rc ");

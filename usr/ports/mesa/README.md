@@ -492,7 +492,6 @@ Three things about that set are not guessable and cost a round each:
   `763485ee8ff1e9593e105ab707ee65d4b9c9ff5d`, the commit's own.
 - `0027` — the memory code includes the instance it writes to. 0025 does not
   compile without it. It applies with 0026 in front of it and without.
-
 - `0026` — a buffer's guest memory is paid for by its program. `warp_bo_create` names
   a voucher on the program's own memory account in the `create3d` line, one voucher
   for buffer after buffer (Thylacine's SHARED-MEMORY-ACCOUNTING.md section 17).
@@ -504,8 +503,19 @@ Three things about that set are not guessable and cost a round each:
   and without `vn_instance.h` it does not compile. Only a build with a Mesa tree shows
   that. Applied to 0026's tree, the emitted file gives the tree
   `12dba40feb110e4037697fd08d16b5195441fc09`, the one that was built.
+- `0028` — a refused ring gives its number back. The client numbers its rings, 64 to
+  a context, and kept the number after every failure, so a context at its memory limit
+  had no number left after 64 refusals and could never have a ring again. Rings, memory
+  and images are minted by one function now (`slot_mint`): a refusal that leaves nothing
+  standing frees the number, a duplicate keeps it, and after anything else the server is
+  asked to tear the slot down. A ring that cannot be mapped is torn down
+  (`test/ring-index.py <mesa> <new directory>` compiles the client whole over a made-up
+  server and counts the numbers that are left, with twenty-seven faults; run it when 0028 is
+  exported). It applies with 0026 in front of it and without. Applied to 0025's tree, the
+  emitted file gives the tree `c6f5f1698525acdeba6ee94c600551c8cdc99ef2`, the commit's own;
+  applied to 0027's, `6d6175930fe22d6b9209334d495317363daab754`.
 
-  **Both archive sets were built from that tree on 2026-12-25.** `libOSMesa.a` in
+  **Both archive sets were built from 0027's tree on 2026-12-25, so 0028 is not in them.** `libOSMesa.a` in
   `build/clade/gl/` and the Venus set in `build/clade/venus/` are copies, one for each
   checkout, so a checkout has these patches only once the new set is put there. A set has
   them when `llvm-nm` finds `warp_again` in both `libOSMesa.a` and

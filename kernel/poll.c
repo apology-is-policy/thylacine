@@ -115,8 +115,9 @@ bool poll_test_snap_bound_release(void) {
 static void poll_note_failsafe(u64 waited_ns, bool quiet) {
     u64 n = __atomic_add_fetch(&g_poll_snap_failsafes, 1u, __ATOMIC_RELAXED);
     if (quiet || n > POLL_FAILSAFE_PRINTS) return;
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "poll: FAILSAFE a readiness snapshot went unanswered for ");
     cons_diag_line_putdec(&l, waited_ns / 1000000u);
     cons_diag_line_puts(&l, " ms and was reported not ready (count=");
@@ -247,19 +248,30 @@ static int poll_waiter_ready(void *arg) {
     return pw->ready ? 1 : 0;
 }
 
-int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
-    struct Thread *t = current_thread();
-    bool caught_ok = !(t && t->stop_no_park) || t->recv_caught_ok;
+enum block_kind { BLOCK_PLAIN, BLOCK_NOTEINTR, BLOCK_BRIEF };
+
+static int poll_block_as(struct poll_waiter_list *l, spin_lock_t *lock, enum block_kind kind) {
     struct Rendez      priv;
     struct poll_waiter pw;
     rendez_init(&priv);
     poll_waiter_init(&pw, &priv);
     poll_waiter_list_register(l, &pw);
     spin_unlock(lock);
-    int rc = caught_ok ? sleep_noteintr(&priv, poll_waiter_ready, &pw)
-                       : sleep(&priv, poll_waiter_ready, &pw);
+    int rc = kind == BLOCK_BRIEF    ? sleep_brief(&priv, poll_waiter_ready, &pw)
+           : kind == BLOCK_NOTEINTR ? sleep_noteintr(&priv, poll_waiter_ready, &pw)
+                                    : sleep(&priv, poll_waiter_ready, &pw);
     poll_waiter_list_unregister(&pw);
     return rc;
+}
+
+int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
+    struct Thread *t = current_thread();
+    bool caught_ok = !(t && t->stop_no_park) || t->recv_caught_ok;
+    return poll_block_as(l, lock, caught_ok ? BLOCK_NOTEINTR : BLOCK_PLAIN);
+}
+
+int poll_block_brief_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
+    return poll_block_as(l, lock, BLOCK_BRIEF);
 }
 
 #ifdef KERNEL_TESTS

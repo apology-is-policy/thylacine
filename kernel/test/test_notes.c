@@ -806,7 +806,7 @@ void test_notes_die_pending_predicate(void) {
     fake_t.proc              = p;
     fake_t.note_mask         = 0u;
     fake_t.exit_close_active = false;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
 
     TEST_ASSERT(!thread_die_pending(NULL), "NULL thread -> false");
     TEST_ASSERT(!thread_die_pending(&fake_t), "fresh Proc -> false");
@@ -885,7 +885,7 @@ void test_notes_death_reaches_predicate(void) {
     fake_t.note_direct = 0;
     fake_t.proc              = p;
     fake_t.exit_close_active = false;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
     bool user = thread_death_reaches(&fake_t);
     fake_t.exit_close_active = true;
     bool ecl  = thread_death_reaches(&fake_t);
@@ -916,7 +916,7 @@ void test_notes_forced_close_lifts_the_hold(void) {
     fake_t.proc                = p;
     fake_t.note_mask           = 0u;
     fake_t.exit_close_active   = true;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
     bool held_die   = thread_die_pending(&fake_t);
     bool held_group = thread_group_death_pending(&fake_t);
     bool held_reach = thread_death_reaches(&fake_t);
@@ -927,7 +927,7 @@ void test_notes_forced_close_lifts_the_hold(void) {
     bool f_reach  = thread_death_reaches(&fake_t);
     bool f_caught = thread_caught_note_deliverable(&fake_t);
 
-    fake_t.kthread_join_active = true;
+    fake_t.death_held = true;
     bool j_die   = thread_die_pending(&fake_t);
     bool j_group = thread_group_death_pending(&fake_t);
     bool j_reach = thread_death_reaches(&fake_t);
@@ -971,7 +971,7 @@ void test_notes_pipe_die_pending(void) {
     fake_t.proc              = p;
     fake_t.note_mask         = 0u;
     fake_t.exit_close_active = false;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
 
     TEST_ASSERT(!thread_die_pending(&fake_t), "fresh Proc -> false");
 
@@ -1046,7 +1046,7 @@ void test_notes_term_die_pending(void) {
     fake_t.proc                = p;
     fake_t.note_mask           = 0u;
     fake_t.exit_close_active   = false;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
 
     bool fresh = thread_die_pending(&fake_t);
     int  dfl   = (int)notes_default_action(NOTE_NAME_TERM);
@@ -1188,7 +1188,7 @@ void test_notes_caught_note_deliverable_predicate(void) {
     fake_t.proc               = p;
     fake_t.note_mask          = 0u;
     fake_t.exit_close_active  = false;
-    fake_t.kthread_join_active = false;
+    fake_t.death_held = false;
     fake_t.in_handler         = false;
     fake_t.note_interruptible = true;   // a wait on signal(7)'s list
 
@@ -2765,7 +2765,7 @@ void test_notes_usr_notes_die_apart(void) {
         fake_t.proc                = p;
         fake_t.note_mask           = 0u;
         fake_t.exit_close_active   = false;
-        fake_t.kthread_join_active = false;
+        fake_t.death_held = false;
 
         const char *name = rows[i].name;
         bool fresh = thread_die_pending(&fake_t);
@@ -3983,8 +3983,7 @@ void test_notes_masked_susp_stops_at_delivery(void) {
     // ---- OBSERVE FIRST, ASSERT LAST -- the idiom stop_dequeue_picks_its_own_
     // note states below and this test did not follow until now: TEST_ASSERT
     // *returns*, so any assertion placed before the unlink leaves `leader` and
-    // `m` alive and linked, and the next test's `while (wait_pid(&st) > 0)`
-    // hangs the boot. Every observation is captured; every assertion waits
+    // `m` alive and linked, for the runner to take out. Every observation is captured; every assertion waits
     // for the teardown. Name-comparisons are guarded on the observation that
     // produced them so a NULL peek reads as a false leg, not a fault.
 
@@ -4182,8 +4181,8 @@ void test_notes_stop_dequeue_picks_its_own_note(void) {
     // so an assertion placed before the unlink leaves `leader` and `m` ALIVE
     // and linked in the proc table. That is not hypothetical: it was measured.
     // Under the sabotage that reddens leg B, this test returned early, and the
-    // next test to run `while (wait_pid(&st) > 0)` (cons.sys_puts_uses_shared_
-    // console_path) waited forever on a child that could never exit -- the boot
+    // next test that waited for every child to end (cons.sys_puts_uses_shared_
+    // console_path, then) waited forever on a child that could never exit -- the boot
     // hung at 99% CPU with no further output. A sabotage that HANGS the harness
     // downstream is a different experiment, not a stronger one: it destroys the
     // clean per-assertion verdict the control exists to produce.
@@ -4673,7 +4672,7 @@ static void cd_thread(struct Thread *t, struct Proc *p, u64 mask) {
     t->proc                = p;
     t->note_mask           = mask;
     t->exit_close_active   = false;
-    t->kthread_join_active = false;
+    t->death_held = false;
 }
 
 static u32 cd_latches(const struct Proc *p) {
@@ -5908,6 +5907,242 @@ void test_notes_unwind_sets_the_mark(void) {
     th.note_interruptible = false;
     th.proc = NULL;
     nt_free(p);
+}
+
+// SYS_NOTED's NINTR (vote 233): the resumed code's next call does not wait, and answers
+// EINTR for it. No note is posted anywhere here, so nothing else can unwind a wait.
+void test_notes_noted_breaks_one_call(void) {
+    static struct Thread th;
+    struct exception_context ctx;
+    const u64 eintr = (u64)-(s64)T_E_INTR;
+    th.magic = THREAD_MAGIC;
+    struct Proc *p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    th.proc = p;
+    fp_save_area(th.note_saved_fp);
+    th.note_break = 0u;
+    th.note_interruptible = true;
+
+    nt_settle_ctx(&ctx);
+    TEST_EXPECT_EQ(notes_noted_break(&ctx, &th), -1, "not in a handler");
+    TEST_EXPECT_EQ((u32)th.note_break, 0u, "and nothing is promised");
+
+    // With NCONT the call after the handler waits; with NINTR it does not.
+    th.in_handler = true;
+    TEST_EXPECT_EQ(notes_noted_restore(&ctx, &th), 0, "CONTROL: NCONT");
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "CONTROL: the next call waits");
+    th.note_saved_elr = 0x9000u;
+    th.in_handler     = true;
+    TEST_EXPECT_EQ(notes_noted_break(&ctx, &th), 0, "NINTR");
+    TEST_ASSERT(!th.in_handler, "out of the handler");
+    TEST_EXPECT_EQ(ctx.elr, 0x9000ull, "and back where it was");
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "the promise is for a call, not for EL0's own faults");
+
+    // In the call: every wait of it, but one that no caught note may end.
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "no table, no EINTR, as for a caught note");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT,
+                                             NOTE_DISP_RESTART), 0, "usr1 caught");
+    th.note_interruptible = false;
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "a call off the list rides it out");
+    th.note_interruptible = true;
+    TEST_ASSERT(thread_caught_note_unwinds(&th), "a listed wait unwinds");
+    TEST_ASSERT(thread_caught_note_unwinds(&th), "and so does the call's next one");
+    TEST_ASSERT(th.note_call_unwound, "the call is marked as for a caught note");
+
+    // The answer is the caller's: neither the row's restart nor NOHAND re-issues it.
+    nt_settle_ctx(&ctx);
+    th.note_restartable = true;
+    th.note_wait_flags  = NOTE_WF_NOHAND;
+    nt_settle_expect(&th, &ctx, false, eintr);
+    th.note_wait_flags  = 0;
+
+    // For that one call.
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_EXPECT_EQ((u32)th.note_break, 0u, "the call after it waits again");
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "it does");
+
+    th.note_restartable   = false;
+    th.note_interruptible = false;
+    th.proc = NULL;
+    nt_free(p);
+}
+
+// A second note's handler between NINTR and the call it is for makes calls of its own,
+// and they wait: the promise is saved with the interrupted context, and comes back.
+void test_notes_break_waits_out_a_handler(void) {
+    static struct Thread th;
+    struct exception_context ctx;
+    th.magic = THREAD_MAGIC;
+    fp_save_area(th.note_saved_fp);
+    nt_settle_ctx(&ctx);
+    th.in_handler = true;
+    TEST_EXPECT_EQ(notes_noted_break(&ctx, &th), 0, "NINTR");
+
+    notes_handler_mask_enter_for_test(&th, 0u);
+    th.in_handler = true;
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_ASSERT((th.note_break & NOTE_BREAK_NOW) == 0, "the second handler's call may wait");
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_EXPECT_EQ(notes_noted_restore(&ctx, &th), 0, "its NCONT");
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_ASSERT((th.note_break & NOTE_BREAK_NOW) != 0, "the call it was for does not");
+
+    // A handler that comes with the call already over has nothing to keep.
+    notes_handler_mask_enter_for_test(&th, 0u);
+    th.in_handler = true;
+    TEST_EXPECT_EQ(notes_noted_restore(&ctx, &th), 0, "NCONT");
+    TEST_EXPECT_EQ((u32)th.note_break, 0u, "the promise ended with its call");
+}
+
+// The same two through the dispatcher: the answer 2 itself, an answer nobody knows, and
+// the entry that hands the promise to the next call and takes it back at the one after.
+void test_notes_noted_answers(void) {
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t && t->proc && !t->in_handler, "a thread of the harness");
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    const u64 mask = t->note_mask;
+    t->note_saved_mask = mask;
+    fp_save_area(t->note_saved_fp);
+    t->in_handler   = true;
+
+    ctx.regs[8] = SYS_NOTED;
+    ctx.regs[0] = 3u;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    const u64  other    = ctx.regs[0];
+    const bool still_in = t->in_handler;
+
+    t->note_saved_elr = 0x9000u;
+    ctx.regs[8] = SYS_NOTED;
+    ctx.regs[0] = 2u;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    const u64 elr = ctx.elr;
+    const u8  ninr = t->note_break;
+    ctx.regs[8] = SYS_GETPID;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    const u8  next = t->note_break;
+    ctx.regs[8] = SYS_GETPID;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    const u8  after = t->note_break;
+
+    t->in_handler = false;
+    t->note_break = 0u;
+    t->note_mask  = mask;
+    TEST_EXPECT_EQ(other, (u64)-1LL, "3 is no answer");
+    TEST_ASSERT(still_in, "and the handler runs on");
+    TEST_EXPECT_EQ(elr, 0x9000ull, "2 goes back to the interrupted code");
+    TEST_EXPECT_EQ((u32)ninr, NOTE_BREAK_NEXT, "with the promise");
+    TEST_EXPECT_EQ((u32)next, NOTE_BREAK_NOW, "which is the next call's");
+    TEST_EXPECT_EQ((u32)after, 0u, "and no other's");
+}
+
+// A native Proc of its own, whose table governs and which has no handler. It makes
+// SYS_POLL with no fds, a plain sleep, through the dispatcher.
+#define RW_WAIT_MS 3000u                // what a wait takes that nothing ends
+static volatile s64 g_rw_rc[2];
+static volatile u32 g_rw_broken;
+
+static s64 rw_poll(u64 ms) {
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    ctx.regs[2] = ms;
+    ctx.regs[8] = SYS_POLL;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    return (s64)ctx.regs[0];
+}
+
+static void rw_entry(void *arg) {
+    struct Thread *t = current_thread();
+    if (sys_note_dispose_for_proc(t->proc, NOTE_NAME_PIPE, NOTE_DISP_IGNORE, 0) != 0)
+        exits_code(9, "setup");
+    if (arg) t->note_break = NOTE_BREAK_NEXT;       // as SYS_NOTED's NINTR leaves it
+    g_rw_rc[0] = rw_poll(RW_WAIT_MS);
+    if (arg) g_rw_rc[1] = rw_poll(20u);
+    exits_code(7, "lived");
+}
+
+static int rw_reap(int pid) {
+    int st  = -1;
+    int got = pid > 0 ? wait_pid_for(pid, WAIT_PACKED, &st) : -1;
+    return (pid > 0 && got == pid) ? st : -1;
+}
+
+void test_notes_break_ends_a_real_wait(void) {
+    g_rw_rc[0] = g_rw_rc[1] = 0x7fff;
+    int st = rw_reap(rfork(RFPROC, rw_entry, (void *)1));
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_EXITED(7), "the child ran to its end");
+    TEST_EXPECT_EQ(g_rw_rc[0], -(s64)T_E_INTR, "the call that was promised not to wait does not");
+    TEST_EXPECT_EQ(g_rw_rc[1], (s64)0, "and the one behind it waits its time out");
+}
+
+// The first handler of a Proc comes while a thread of it waits already, as
+// pthread_cancel's does: the note that follows ends the wait.
+void test_notes_handler_comes_during_the_wait(void) {
+    g_rw_rc[0] = 0x7fff;
+    int pid = rfork(RFPROC, rw_entry, NULL);
+    struct Proc *c = pid > 0 ? proc_find_by_pid(pid) : NULL;
+    int  tid = -1;
+    bool waits = false;
+    u64  deadline = timer_now_ns() + 1000000000ull;
+    while (c && !waits && timer_now_ns() < deadline) {
+        irq_state_t s = proc_threads_lock(c);
+        struct Thread *x = c->threads;
+        if (x) {
+            irq_state_t ws = spin_lock_irqsave(&x->wait_lock);
+            waits = x->state == THREAD_SLEEPING && x->rendez_blocked_on != NULL;
+            tid   = x->tid;
+            spin_unlock_irqrestore(&x->wait_lock, ws);
+        }
+        proc_threads_unlock(c, s);
+        if (!waits) sched();
+    }
+    int row = -1, posted = -1;
+    if (waits) {
+        notes_set_handler(c, 0x1000ull);
+        row    = (int)sys_note_dispose_for_proc(c, NOTE_NAME_THREADINT, NOTE_DISP_CAUGHT, 0);
+        posted = proc_note_thread(c, tid, NOTE_NAME_THREADINT, NULL);
+    }
+    int st = rw_reap(pid);
+    TEST_ASSERT(waits, "the child waited before there was a handler");
+    TEST_ASSERT(row == 0 && posted == 0, "then came the handler, its row and the note");
+    TEST_EXPECT_EQ(g_rw_rc[0], -(s64)T_E_INTR, "and the wait that stood already ended");
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_EXITED(7), "the child ran to its end");
+}
+
+static void rw_forked(void *arg) {
+    (void)arg;
+    struct Thread *t = current_thread();
+    g_rw_broken = 0x100u | t->note_break | (t->in_handler ? 0x200u : 0u);
+    t->in_handler = false;
+    t->note_break = 0u;
+    exits_code(7, "lived");
+}
+
+static void rw_forker(void *arg) {
+    struct Thread *t = current_thread();
+    __atomic_store_n(&t->proc->phenotype, PHENO_LINUX, __ATOMIC_RELEASE);
+    t->in_handler = true;
+    t->note_break = (u8)(u64)arg;
+    int pid = rfork(RFPROC, rw_forked, NULL);
+    t->in_handler = false;
+    t->note_break = 0u;
+    exits_code(rw_reap(pid) == (int)WAIT_STATUS_EXITED(7) ? 7 : 8, "forked");
+}
+
+// A fork from inside a handler: the child returns from it too, to code that was
+// promised the same. What the forking call itself was promised is the parent's.
+void test_notes_break_crosses_a_fork(void) {
+    g_rw_broken = 0u;
+    int st = rw_reap(rfork(RFPROC, rw_forker, (void *)(u64)NOTE_BREAK_SAVED));
+    u32 saved = g_rw_broken;
+    g_rw_broken = 0u;
+    int st2 = rw_reap(rfork(RFPROC, rw_forker, (void *)(u64)NOTE_BREAK_NOW));
+    u32 now = g_rw_broken;
+    TEST_ASSERT(st == (int)WAIT_STATUS_EXITED(7) && st2 == (int)WAIT_STATUS_EXITED(7), "all four ran to their ends");
+    TEST_EXPECT_EQ(saved, 0x300u | NOTE_BREAK_SAVED, "the child has the interrupted code's promise");
+    TEST_EXPECT_EQ(now, 0x300u, "and not the call's");
 }
 
 static void nt_class_expect(struct Thread *t, struct Proc *p, u64 nr, u64 x0, u64 x2, u64 x3,

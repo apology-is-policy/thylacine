@@ -23,7 +23,7 @@ use cartoon::{Cartoon, Op};
 use crate::chrome::NAME_PX;
 use crate::layout::{LaidBlock, Sheet};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
-use crate::select::FlatRow;
+use crate::select::{FlatRow, Rows};
 use crate::transcript::{Block, Item, TCell, Transcript};
 
 /// One obj run on a row: the obj index (idx+1) and the run's text.
@@ -93,36 +93,35 @@ pub fn runs_on_row(t: &Transcript, fr: FlatRow) -> Vec<ObjRun> {
 pub fn obj_of(t: &Transcript, block: usize, obj: u16) -> Option<(&str, &str)> {
     let b = block_of(t, block)?;
     let o = b.objs.get((obj as usize).checked_sub(1)?)?;
-    Some((o.ty.as_str(), o.refv.as_str()))
+    Some((&*o.ty, &*o.refv))
 }
 
 /// Step the run selection: from (cursor row, selected run or none) to the
 /// next (`forward`) or previous run, crossing rows. None = no run that way.
 pub fn step_run(
     t: &Transcript,
-    flat: &[FlatRow],
+    rows: &Rows,
     cursor: usize,
     cur: Option<u16>,
     forward: bool,
 ) -> Option<(usize, u16)> {
-    step_run_with(flat, cursor, cur, forward, |fr| runs_on_row(t, fr))
+    step_run_with(t, rows, cursor, cur, forward, |fr| runs_on_row(t, fr))
 }
 
 /// `step_run` over any row source: `runs` gives a row's obj runs (a tile's
 /// grid rows have theirs in the cell spans, not the transcript -- H-4d).
 pub fn step_run_with(
-    flat: &[FlatRow],
+    t: &Transcript,
+    rows: &Rows,
     cursor: usize,
     cur: Option<u16>,
     forward: bool,
     runs: impl Fn(FlatRow) -> Vec<ObjRun>,
 ) -> Option<(usize, u16)> {
-    if flat.is_empty() {
-        return None;
-    }
-    let cursor = cursor.min(flat.len() - 1);
+    let mut row = cursor.min(rows.len().checked_sub(1)?);
+    let mut fr = rows.get(t, row)?;
     // Within the cursor row first.
-    let here = runs(flat[cursor]);
+    let here = runs(fr);
     let at = cur.and_then(|o| here.iter().position(|r| r.obj == o));
     let next_here = match (at, forward) {
         (Some(i), true) => here.get(i + 1),
@@ -131,23 +130,17 @@ pub fn step_run_with(
         (None, false) => None,
     };
     if let Some(r) = next_here {
-        return Some((cursor, r.obj));
+        return Some((row, r.obj));
     }
     // Then the following rows, in the step direction.
-    if forward {
-        for row in cursor + 1..flat.len() {
-            if let Some(r) = runs(flat[row]).first() {
-                return Some((row, r.obj));
-            }
-        }
-    } else {
-        for row in (0..cursor).rev() {
-            if let Some(r) = runs(flat[row]).last() {
-                return Some((row, r.obj));
-            }
+    loop {
+        fr = rows.next_to(t, fr, forward)?;
+        row = if forward { row + 1 } else { row - 1 };
+        let runs = runs(fr);
+        if let Some(r) = if forward { runs.first() } else { runs.last() } {
+            return Some((row, r.obj));
         }
     }
-    None
 }
 
 /// The run's pixel rect within a laid block (block-relative): the union of
@@ -165,7 +158,7 @@ pub fn run_rect(
             continue;
         }
         for seg in line.segs.iter() {
-            if seg.obj != obj || seg.refs.is_empty() {
+            if seg.obj != obj || seg.is_empty() {
                 continue;
             }
             let (x0, y0, x1, y1) = (seg.x, line.y, seg.x_end, line.y + line.h);
@@ -829,7 +822,6 @@ mod tests {
     fn sheet() -> Sheet {
         daylight_sheet(100)
     }
-    use crate::select::flatten;
     use beacon::verbs::parse;
     use beacon::wire::{self, Op as BOp};
 
@@ -873,31 +865,31 @@ mod tests {
     #[test]
     fn runs_are_per_obj_index_in_cell_order() {
         let t = corpus();
-        let flat = flatten(&t);
+        let flat = Rows::of(&t, 0);
         // rows: "$ ls /lib", "aurora  ndb", "plain line", the table row.
-        assert_eq!(flat.len(), 4, "{:?}", flat);
-        let r = runs_on_row(&t, flat[1]);
+        assert_eq!(flat.len(), 4);
+        let r = runs_on_row(&t, flat.get(&t, 1).unwrap());
         assert_eq!(r.len(), 2);
         assert_eq!(r[0].text, "aurora");
         assert_eq!(r[1].text, "ndb");
         assert_ne!(r[0].obj, r[1].obj, "an obj index is minted per frame");
         assert_eq!(
-            obj_of(&t, flat[1].block, r[0].obj),
+            obj_of(&t, flat.get(&t, 1).unwrap().block, r[0].obj),
             Some(("path", "/lib/aurora"))
         );
         assert_eq!(
-            obj_of(&t, flat[1].block, r[1].obj),
+            obj_of(&t, flat.get(&t, 1).unwrap().block, r[1].obj),
             Some(("path", "/lib/ndb"))
         );
         assert!(
-            runs_on_row(&t, flat[2]).is_empty(),
+            runs_on_row(&t, flat.get(&t, 2).unwrap()).is_empty(),
             "a plain line has no runs"
         );
-        let tr = runs_on_row(&t, flat[3]);
+        let tr = runs_on_row(&t, flat.get(&t, 3).unwrap());
         assert_eq!(tr.len(), 1, "the table row's obj cell is one run");
-        assert_eq!(obj_of(&t, flat[3].block, tr[0].obj), Some(("pid", "42")));
+        assert_eq!(obj_of(&t, flat.get(&t, 3).unwrap().block, tr[0].obj), Some(("pid", "42")));
         assert_eq!(
-            obj_of(&t, flat[3].block, 0),
+            obj_of(&t, flat.get(&t, 3).unwrap().block, 0),
             None,
             "0 is the no-obj sentinel"
         );
@@ -906,7 +898,7 @@ mod tests {
     #[test]
     fn stepping_crosses_rows_both_ways() {
         let t = corpus();
-        let flat = flatten(&t);
+        let flat = Rows::of(&t, 0);
         let (r1, a) =
             step_run(&t, &flat, 0, None, true).expect("first run forward from the prompt row");
         assert_eq!(r1, 1);
@@ -941,22 +933,22 @@ mod tests {
     #[test]
     fn run_rect_and_hit_agree_on_the_laid_geometry() {
         let t = corpus();
-        let flat = flatten(&t);
-        let b = &t.frozen_blocks()[flat[1].block];
+        let flat = Rows::of(&t, 0);
+        let b = &t.frozen_blocks()[flat.get(&t, 1).unwrap().block];
         let sheet = daylight_sheet(100);
         let mut gs = GlyphSource::new_vendored(64);
         let laid = layout_block(b, 800, &sheet, &mut gs);
-        let runs = runs_on_row(&t, flat[1]);
+        let runs = runs_on_row(&t, flat.get(&t, 1).unwrap());
         let (x, y, w, h) =
-            run_rect(&laid, flat[1].item, flat[1].row, runs[1].obj).expect("ndb laid");
+            run_rect(&laid, flat.get(&t, 1).unwrap().item, flat.get(&t, 1).unwrap().row, runs[1].obj).expect("ndb laid");
         assert!(w > 0 && h > 0);
         let hit = hit_run(&laid, x + w / 2, y + h / 2);
         assert_eq!(
             hit,
-            Some((flat[1].item, flat[1].row, runs[1].obj)),
+            Some((flat.get(&t, 1).unwrap().item, flat.get(&t, 1).unwrap().row, runs[1].obj)),
             "the rect's centre hits its own run"
         );
-        let (ax, _, aw, _) = run_rect(&laid, flat[1].item, flat[1].row, runs[0].obj).unwrap();
+        let (ax, _, aw, _) = run_rect(&laid, flat.get(&t, 1).unwrap().item, flat.get(&t, 1).unwrap().row, runs[0].obj).unwrap();
         assert!(ax + aw <= x, "aurora lies left of ndb");
         assert_eq!(
             hit_run(&laid, x - 1, y + h / 2),

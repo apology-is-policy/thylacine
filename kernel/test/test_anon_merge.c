@@ -152,6 +152,8 @@ static bool bias_is(const struct Vma *v, u64 va0) {
 
 static void put_free(struct page *pg, void *ctx) { (void)ctx; free_pages(pg, 0); }
 
+static void no_share(struct page *pg, void *ctx) { (void)pg; (void)ctx; }
+
 void test_pagemap_grow_keeps_every_page(void) {
     u64 free_before = test_free_pages_settled();
     struct verdict vd = { NULL };
@@ -197,17 +199,18 @@ void test_pagemap_grow_keeps_every_page(void) {
     CHECK(vd, pagemap_next_resident(&pm, &lk, 40, 599) == 599,  "none in [40, 599): hi");
     CHECK(vd, pagemap_resident(&pm) == 4, "the walk took nothing");
 
-    // A clone inits at the grown count and finds the same shape to mirror.
+    // A clone inits at the grown count and finds the same shape to share into, leaf by leaf.
     struct pagemap cl;
-    struct page *pool[3] = { NULL, NULL, NULL };
     bool cl_ok = pagemap_init(&cl, 600) == 0;
     CHECK(vd, cl_ok && cl.depth == pm.depth, "init at 600 picks the grown depth");
     if (cl_ok) {
-        u32 got = pagemap_pool_alloc(pool, 3, true);
-        CHECK(vd, got == 3, "a pool for the mirror");
-        CHECK(vd, got == 3 && pagemap_mirror(&cl, &pm, pool, 3, NULL, NULL) == 0, "the mirror");
-        CHECK(vd, pagemap_get(&cl, 599) == pg[3] && pagemap_get(&cl, 39) == pg[2], "the mirror's pages");
-        pagemap_pool_free(pool, 3);
+        CHECK(vd, pagemap_share_leaf(&cl, &pm, &lk, 0, 600, true, no_share, NULL) == -1 && cl.nodes == 0,
+              "no more than one leaf at a time");
+        CHECK(vd, pagemap_share_leaf(&cl, &pm, &lk, 0, 512, true, no_share, NULL) == 5, "three pages, a root and a leaf");
+        CHECK(vd, pagemap_share_leaf(&cl, &pm, &lk, 599, 600, true, no_share, NULL) == 2, "one page and its leaf");
+        CHECK(vd, pagemap_share_leaf(&cl, &pm, &lk, 0, 512, true, no_share, NULL) == 0, "nothing twice");
+        CHECK(vd, pagemap_get(&cl, 599) == pg[3] && pagemap_get(&cl, 39) == pg[2], "the clone's pages");
+        CHECK(vd, pagemap_resident(&cl) == 4 && cl.nodes == 3, "all four, under three nodes");
         pagemap_destroy(&cl, NULL, NULL);          // the pages stay pm's
     }
 
@@ -582,10 +585,6 @@ void test_anon_merge_second_bias_is_never_extended(void) {
     TEST_ASSERT(vd.why == NULL, vd.why);
 }
 
-// A lazy Burrow a kernel caller maps into a second address space, at the same
-// bias, is never extended: an extension in one space cannot see the other's
-// mapping of the offsets it would hand out. The control is the same Burrow
-// mapped into one space only, one variable away, which merges.
 // A claim is paid for the size its object had. Nothing claims lazy memory today; what does one
 // day finds that its Burrow does not grow. The control is the last leg of the test below.
 void test_anon_merge_a_claimed_burrow_is_never_extended(void) {
@@ -614,6 +613,10 @@ void test_anon_merge_a_claimed_burrow_is_never_extended(void) {
     TEST_ASSERT(test_retained_same(&was), "the claim is settled");
 }
 
+// A lazy Burrow a kernel caller maps into a second address space, at the same
+// bias, is never extended: an extension in one space cannot see the other's
+// mapping of the offsets it would hand out. The control is the same Burrow
+// mapped into one space only, one variable away, which merges.
 void test_anon_merge_another_space_is_never_extended(void) {
     struct verdict vd = { NULL };
     s64 s_two = -1, s_one = -1;

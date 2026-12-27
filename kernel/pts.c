@@ -361,8 +361,9 @@ enum pts_reader pts_reader_of(const struct Proc *p, struct Spoor *sp) {
 // cannot route), so a pts whose leader outlives its master can be read off
 // the console log rather than inferred.
 static void pts_hup_diag(u64 pts_id, u32 ct_sid, u32 fg, s64 posted) {
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line dl;
-    cons_diag_line_init(&dl);
+    cons_diag_line_init(&dl, bytes, sizeof(bytes));
     cons_diag_line_puts(&dl, "pts: carrier loss pts_id=");
     cons_diag_line_putdec(&dl, pts_id);
     cons_diag_line_puts(&dl, " ct_sid=");
@@ -908,6 +909,9 @@ bool pts_interaction_test_counters(u64 binding_id, u64 epoch, u64 revision) {
     return okay;
 }
 
+// The ID that a fixture's seed has put aside, until the fixture brings it back.
+static u64 g_pti_seeded_over;
+
 // Only an EMPTY pool may be seeded/reset: no live observer or retired watcher
 // can see IDs jump back when the fixture restores the boot allocator afterward.
 u64 pts_interaction_test_exchange_next_id(u64 next) {
@@ -917,8 +921,42 @@ u64 pts_interaction_test_exchange_next_id(u64 next) {
         if (g_pti[i].used) { spin_unlock(&g_pts_lock); return 0; }
     }
     u64 previous = g_pti_next_id;
+    if (next == g_pti_seeded_over) g_pti_seeded_over = 0;
+    else if (!g_pti_seeded_over && next != previous) g_pti_seeded_over = previous;
     g_pti_next_id = next;
     spin_unlock(&g_pts_lock);
     return previous;
+}
+
+u32 pts_test_release(void) {
+    u32 freed = 0;
+    for (u32 i = 0; i < PTS_MAX; i++) {
+        struct SrvConn *drop[PTS_BINDINGS_MAX];
+        struct pti_binding *wake = NULL;
+        int ndrop = 0;
+        spin_lock(&g_pts_lock);
+        if (g_pts[i].live) {
+            ndrop = pts_clear_locked(&g_pts[i], drop, NULL, NULL, &wake);
+            freed++;
+        }
+        spin_unlock(&g_pts_lock);
+        pti_wake(wake);
+        for (int k = 0; k < ndrop; k++) srvconn_unref(drop[k]);
+    }
+    // A binding is retired by now, and keeps its place in the pool for a watch whose Spoor the test has
+    // lost: nobody will close that one.
+    spin_lock(&g_pts_lock);
+    for (u32 i = 0; i < PTS_MAX; i++) {
+        if (!g_pti[i].used) continue;
+        g_pti[i] = (struct pti_binding){ 0 };
+        freed++;
+    }
+    if (g_pti_seeded_over) {
+        g_pti_next_id = g_pti_seeded_over;
+        g_pti_seeded_over = 0;
+        freed++;
+    }
+    spin_unlock(&g_pts_lock);
+    return freed;
 }
 #endif

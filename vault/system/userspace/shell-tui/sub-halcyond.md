@@ -7,6 +7,7 @@ code:
   - tools/interactive/ls-halcyon-modes.exp
   - tools/interactive/ls-halcyon-hidden-storage.exp
   - tools/interactive/ls-halcyon-storage-output.exp
+  - usr/halcyond/src/spare.rs
   - usr/halcyond/src/hostbindings.rs
   - tools/test-host-bindings.py
   - tools/fixtures/interaction-protocol.rs
@@ -19,6 +20,7 @@ code:
   - tools/interactive/ls-halcyon-relief.exp
   - tools/interactive/ls-halcyon-under-pressure.exp
   - tools/interactive/ls-halcyon-footprint.exp
+  - tools/interactive/ls-halcyon-ballast.exp
   - tools/interactive/under-limit.tcl
   - usr/halcyond/src/rebinds.rs
   - usr/halcyond/src/lib.rs
@@ -67,7 +69,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -242,7 +244,7 @@ nothing tells a tile without pixels that it was hidden.
 
 `Keep` is what the session keeps of its account's room: for its heap a byte for each pixel of the
 display, at least 2 MiB, and the pixels of the dialog that closes a tile, at the display's scale. `new_ring` gives it to each ring (`keep_free`), and so does each layout pass. The heap is
-charged to the same account at first touch, and a touch past the limit ends the session. A tile and a placard leave room for
+charged to the same account, as it grows; what it does when that is refused is the next section. A tile and a placard leave room for
 the dialog that closes it, a dialog a quarter of the heap's part, the bars and headers nothing (`Leaves`, [[sub-libhalcyon]]). `ChromeSet::pump` only notes the size a chrome surface is offered; `reconcile` takes it
 (`Tile::take_size`), since the layout says whether the pane shows a placard or a header now, and tries one there was no memory for again each time.
 `drop_caches` trims the heap only while the account has left what the surface it is called for leaves.
@@ -297,6 +299,42 @@ where the picture comes by itself, passed on the Pi on 2026-12-26 (27722b6a2, jo
 nothing held the watch's half (audit round 10 A, F4). A tile that a slow look relieved is now said to be, `given` refuses that, and `little` has it: 6 MiB
 come back of about 100, which changes no level. Not run yet: `given` as it is now, and `little`. The second's leg `pool` wants an image with joey's boot
 probes, one of which gives michael the level imperium.
+
+## A refusal the session lives through (2026-12-26, S29-518)
+
+What the session leaves itself keeps its own heap going against its own pixels, and not against what others in the account
+take. So it lays a ballast at the start (`ballast::bytes_for` the display: a byte a pixel, at least 2 MiB, S29-635; [[sub-thyla-heap]] lives on it when the kernel refuses the heap, and no surface or program of the account can have it first, S29-636; a display of another size has it laid to that)
+and looks at it once a pass, behind `evict_if_full`, where nothing is borrowed. `halcyond::ballast::Ballast` is the
+state, without a clock or a system call of its own:
+
+- *Used*: the caches go, the user is told, and each tile stops growing. `Tile::stop_growing` makes the bound of the history
+  what it has, at least 64 KiB, and that of the images what they have; the oldest go as new ones come, and nothing goes when
+  it begins (`Transcript::hold_max_cost`: the open block keeps its cap until its next line). No image is taken: the place
+  service answers `ENOMEM`, in the middle of one too. It is said again in
+  every pass while there is no ballast, for the tiles that came meanwhile.
+- *Asked for again* in the next pass and after 10, 20, 40 ms and so on up to two seconds, or at once when the account's level
+  falls. Only with room for it twice, what is there of it included. The heap's own trims fill it too, and a whole one without
+  that room is not *back*: the histories would grow at once by what the caches gave up.
+- *Back*: the tiles have their share of the budget again.
+- The user is told once of a shortage that comes and goes: not of a ballast that had been back for under ten seconds.
+
+The wait ends at once when the heap has used the ballast in the pass before it, so the session does not sleep
+over it.
+
+Three touches are not the heap's. Once the first tile is up, `memory::have_own` ([[sub-libthyla-rs]]) commits the next MiB of the stack and the variables, and reads each page
+of the program's code and constants (`libthyla_rs::memory`, [[sub-libthyla-rs]]), if the account has room for that and a ballast twice;
+if not, it is asked for again when there is a ballast again or the level falls.
+
+An image is held to `inlineaccum::ImageLimits`, worked out in every pass. `new` is for one whose header comes: the pane's share of the
+working budget, at least 64 Kpx, but no more than its image cache keeps and than the account has room for with a ballast twice left over; if
+that is not 64 Kpx, none, and the program hears `ENOMEM`. `kept`, what every pane keeps, is for one that is finished. An image's own bytes
+take of the room while they come, so held to `new` again the largest that fits was refused at its last byte (audit round 14).
+Without a ballast both are 0, and one that is half here ends too. Both of an image's
+allocations may be refused, the transfer's and the raster's, and that is `ENOMEM` as well.
+
+What ends the session still: two refusals in one pass that want more than the ballast has. SHARED-MEMORY-ACCOUNTING 21
+has the rest of what this does not cover. `ls-halcyon-ballast` is the scenario; on 2026-12-26 it ran on the Pi.
+Images with little memory left are asked for by `ls-halcyon-session-short`, in a session that login starts.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 
@@ -1061,8 +1099,8 @@ cursor and anchor are flat positions, and both hosts used to clamp them after a
 re-flatten, so a budget eviction moved the selection onto other rows, and yank
 and Enter acted on those. `Sel` now keeps a `select::Stamp` of the list it
 indexes: the transcript's `rows_dropped` (front drops, budget evictions and
-forgets alike, counted by `Item::flat_rows`, the one row rule `select::flatten`
-uses), `rows_left`, `rewraps` and `repaints` (below), and how many leading rows
+forgets alike, counted by `Item::flat_rows`, the one row rule `select::Rows`
+counts by), `rows_left`, `rewraps` and `repaints` (below), and how many leading rows
 were the transcript's. `Sel::rebase` moves a transcript row up by the front
 drops. A live-grid row follows its text. It moves up one per row the grid has
 SHOWN leaving, and one that left is found through the transcript's record of
@@ -1123,9 +1161,9 @@ flush and the ScreenErased pin still ask the mode, since they read the
 producer's state. The
 console's one mid-list insert (a placed inline image freezes in front of the
 open block's rows) is followed by `Sel::shift_from`. `select::refresh` is the
-one re-flatten and rebase: both hosts call it before a key and before a paint,
+one recount and rebase: both hosts call it before a key and before a paint,
 and it re-reads on a `seq` change or a grid height change. Every transcript
-entry point that changes the flat list bumps `seq`; before TC-1b, scroll-off, a
+entry point that changes the rows bumps `seq`; before TC-1b, scroll-off, a
 held half's flush and a budget re-share did not, so a tile's list could index
 blocks the budget had already dropped until the next Beacon frame arrived.
 
@@ -1146,8 +1184,43 @@ the tags into scrollback, and `local_obj` copies the open block's obj into the
 landing block -- through a `BTreeMap` remap cache (B-F3) -- so a scrolled row keeps
 its reference. `Transcript::{span_tag, block_by_id, obj_in_block}` and
 `Tile::{grid_runs, grid_run, grid_run_obj, grid_hit}` (the GRID_KEY render arms)
-are the readers; `select::flatten_with_grid` folds the grid tail into selection as
-a `GRID_BLOCK`.
+are the readers; `select::Rows` lets the grid tail trail the transcript's rows in a
+selection as a `GRID_BLOCK`.
+
+**What a frame needs is a view's, not a block's (S29-623, S29-624, S29-625; SHARED-MEMORY-ACCOUNTING 21).** `Tile::render_selected`
+used to lay the open block out whole at each frame, 5,343 lines and several MiB of glyphs of one command, and a session at its
+account's limit ended by it. `layout_block_in` lays every line, for the height has to be exact, and keeps those that a `View` says: `Rows(top, end)`;
+`Last(px)`, a guess for a block whose height is not known before the end; `Likely(top, end)`, a guess from the height of the last frame. The live tail is laid
+first, so what lies below the open block is known: near the end `Last` is exact, and further up `Likely` is as long as the block has not grown by more than a quarter
+of a view. A line's ink may leave its
+box, so lines within twice the largest type size of the view stay as well; rects are kept by their own extent. Under `Last` what was kept leaves as the flow goes
+on: a line's two lists at once (`leave`), its place in the list of lines when half of them are empty, and rects and pictures each time as much again has come. `LaidBlock.kept` says for which rows everything was kept, and `keeps(top, end)` is what a caller
+asks: when a guess was wrong, `render_selected` lays the open block a second time with the view it knows by then. `row` names a source row whose place is reported
+wherever it is (`LaidBlock.row`: the cursor's row drags the view by it) and whose lines stay whole (its underline and the verb menu's place
+are the union of a run's pieces); of a `pre`, one unit in a selection and as long as a block, the place alone.
+`Shapes` gives each item's frame and role one after the other, with the next one to look at, so no table of them is made; a table's cells are measured again where they
+are aligned. The heights of frozen blocks are a layout that keeps nothing.
+
+**A frame full of colours is held in little (S29-629).** With a colour in each cell one frame took up to 4.1 MiB above what the session held for a terminal of 80x24, 9.0 for 160x50 and 12.8 for 240x70, and up to 6.1 MiB of it stayed. A `LaidLine` has one list of runs and
+one of glyphs, both copied out of the builder at their exact size when the line stays, so a line that does not stay costs no block; a `Seg` is 40 bytes and names its glyphs by
+place (`glyphs_of`, `x_of`, `cols`), and what a run wears, its SGR ground, the ground of inline code and an object's frame, is worked out from it (`Chrome`, `LaidBlock::under`) and no rect beside it; `LaidLine.before` keeps the order among the block's own rects. A line that does not wrap, a table's or a legacy `pre`'s, is laid as far as `edge` and `reach`, and of what begins right of that nothing is kept (S29-638); heights and column widths count it. `paint_block` and `paint_grid` paint onto a
+`cartoon::Canvas`, which puts a session's frame onto its pixels as it comes; `Canvas::list` keeps the whole list, for the console's renderer and the tests. `live_block` borrows
+the grid's cells and shares the text of each object (`Obj` is two `Rc<str>`, S29-631). The last frame's live tail goes before the next is laid.
+The same frames take 0.4, 0.7 and 1.1 MiB the first time, a page of the glyph atlas among it, 0.2 MiB at most from then on, and up to 1.0 MiB with the view at the top of the history (host test `a_frame_in_colour_is_held_in_little`, dlmalloc's block sizes).
+
+**One page of glyphs is enough for a frame (S29-637).** The pages were had by allocations that cannot fail, 24 of 256 KiB at 1280x800. Now the first is kept for good, and further ones and places in the
+glyph table come from `spare::vec`. A glyph that is refused for want of either makes the store `crowded`: `paint_glyphs` and `paint_text` then paint the frame as far as it has come, begin the store anew and go on, and `GlyphSource::whole` makes
+the list of a small surface (header, bar, rail, menu) a second time. The console's renderer has no pixels to go on with; it shows a blank for that frame, and `evict_if_full` begins the store anew before the next.
+
+**What can be done without spends no ballast (S29-630).** `spare::vec` is asked for the rows of a picture in a frame, for both blocks of a picture on its way to a tile and for a text on its
+way to the clipboard; in the guest it is `libthyla_rs::alloc::spare_vec`.
+
+**What the heap keeps free is paid for (S29-633).** dlmalloc gives its free end back by itself only past 2 MiB, and since the heap commits that end is charged. So in the turn after a
+tile has gone or a history was forgotten the loop calls `alloc::trim()`, if the account has the room left that a window's pixels leave (`has_left(Leaves::Most)`): else what is
+free is what the session lives on.
+
+Normal mode addresses rows by place. `select::Rows` holds a count for each block, finds a row in the transcript (`get`) and walks from
+one to the next (`next_to`, `within`); a selection is its two ends (`tile::Bands`), and a frame asks for each line it shows whether it lies between them.
 
 **An aside is a frame the layout draws, not an item (2026-09-29; BEACON.md 12.2,
 HALCYON-VISUAL 8.4, `dec-2026-09-28-beacon-aside`).** Beacon's `aside` is a
@@ -1631,7 +1704,7 @@ halcyond's exposure is a bounded WRITE of untrusted bytes, not a codec.
 - **The limit read** (2026-09-29, HALCYON 14.7's refinement of that date): a
   `Tread` on `place` answers the per-image cap the channel's admission applies
   to a new transfer -- `max_pixels` on the console (`set_max_pixels`),
-  `budget.max_pixels` in a session -- as `inlinewire::limit_read`'s window:
+  `budget.limits.new` in a session -- as `inlinewire::limit_read`'s window:
   ASCII decimal and a LF at offset 0, end of file past the text. `h_read` checks
   what it checked when a read answered end of file (a known, opened fid that is
   not a directory) and allocates nothing. The figure tells a pane's programs the
@@ -1716,8 +1789,8 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
   route at every reap site (reconcile drop, the surface-event reap, the ingest
   reap).
 - **The DoS floor.** `MAX_CONNS` = 2 bounds concurrent transfers (a third
-  `view` WAITS); the per-image cap is `place_cap(&gs)` = the same heap residual
-  as the console DIVIDED by `MAX_CONNS`, so the aggregate in-flight
+  `view` WAITS); the per-image cap is `place_limits(..).new`: the same heap residual
+  as the console DIVIDED by `MAX_CONNS`, or less when the account has not the room, so the aggregate in-flight
   (`MAX_CONNS x per-image-peak`) stays within the residual at every display scale
   -- a static bound, no cross-connection byte sum, `inlineaccum` untouched. The
   per-pane stored budget is split equally between transcript and raster cache.
@@ -1747,7 +1820,7 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
 - `PanePlaceServer` / `Conn` / `Fid{node}` (`paneplace.rs`, I-47, the session
   deployment) -- the `/srv/halcyon-<user>` listener + `routes: BTreeMap<u128,u32>`
   (token -> live leaf) + `principal` (the accept gate) + `user` (the addresses it
-  hands panes) + `max_pixels`; `MAX_CONNS` = 2. A fid's node is
+  hands panes) + `limits`; `MAX_CONNS` = 2. A fid's node is
   `paneroute::Node` (`Root` | `Dir(token)` | `Place(token)`); completions are
   `PaneCompletedImage { leaf, w, h, argb }`. `paneroute` (PURE): `hex32` /
   `parse_hex32` (the canonical 32-lowercase-hex token codec) + `walk_child` (the
@@ -1844,10 +1917,16 @@ anchors are the H-2 / H-3b / H-3c / H-3d / KT-1 trigger rows +
   holds at most 64 rasters in half the tile's content allowance and evicts its
   oldest, the caption staying as text.
 - **What a block lays is bounded by the cache, not by its rows** (I-47 (d)).
-  `layout_block_media` resamples a cached image once per (id, size) per block
-  into `LaidBlock.blobs`, and every row that names it is a `LaidImage` placement
-  of that raster; `render_block` adds each raster to the frame's blob table once.
-  One picture named on thousands of rows costs one resampled copy.
+  A layout resamples of a placed image the rows that its `View` keeps, once the walk is
+  over, and placements of the same rows of a cached image at one size share the raster
+  (`LaidBlock.blobs`, `LaidImage`); the frame's blob table shares it too (`cartoon::Blob`
+  counts its holders). It is had by a reservation that can be refused: the place is then a
+  plain rect for that frame. A guess (`View::Last`, `View::Likely`) resamples nothing and
+  vouches for no row when an image lies among its own. The live tail is kept between frames for
+  the click's sake, with all its lines and no picture; the frame lays it again for the view
+  when a picture is in it, and the blob table goes once the frame is painted. Before that a
+  session held two whole copies of the last picture it had shown: 8 MiB of the room that the
+  limit for the next one was made of (S29-625, measured with a picture of 256 x 4096).
 
 ## Error paths
 
@@ -2099,8 +2178,8 @@ presents are a recorded optimization.
   accepts ONLY the canonical form -- rejecting short/long/uppercase/non-hex so a
   token has no alias; `walk_child` resolves only LIVE tokens and fail-closes on a
   dead one; `.`/`..` climb; the address tail matches the walk) and
-  **inlineaccum's 11** (the I-47 place-request accumulator, adversarial:
-  `set_max_pixels_gates_the_reused_accum` -- the F2 regression, discriminating
+  **inlineaccum's 14** (the I-47 place-request accumulator, adversarial:
+  `the_limits_gate_the_reused_accum` -- the F2 regression, discriminating
   that a refreshed cap gates a reused accum's next image; plus a
   one-write and a split-write complete
   to the right pixels; bad magic, over-cap dimensions, a giant-claiming header,

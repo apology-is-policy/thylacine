@@ -72,6 +72,16 @@
 //         doing nothing IS the default action.
 //     Returns 0 for STOP/IGNORE (with ctx restored, so the EL0 x0 is the
 //     saved pre-handler value, not this 0), -1 if not in a handler.
+//   - arg = 2 (NINTR; vote 233): as NCONT, and the next system call that the
+//     resumed code makes does not wait: a wait of it that a caught note may
+//     end answers -T_E_INTR at once, whatever SA_RESTART says, and a call
+//     that has no need to wait answers as always. A poll that finds nothing
+//     ready answers -T_E_INTR at a zero timeout too, as with a note pending.
+//     It lasts for that one call, used or not. A handler between the two that
+//     calls the kernel itself does not use it up. (FreeBSD's thr_wake(2) on
+//     the caller's own thread and NetBSD's _lwp_wakeup are the kin.) It closes
+//     the window between a program's look at a flag that a handler sets and
+//     the wait behind it.
 //
 //     HISTORY, because the removed rule outlived its removal in this comment:
 //     NDFLT once required `live_peers == 0` and returned -1 in a multi-thread
@@ -197,6 +207,13 @@ struct Thread;
 // unwound and no handler ran, whatever the row says, as Linux's ERESTARTNOHAND does.
 #define NOTE_WF_MASK_HELD  0x01u
 #define NOTE_WF_NOHAND     0x02u
+
+// Thread.note_break, NINTR's promise (SYS_NOTED). NEXT: to the code that runs in EL0
+// now, for its next system call. NOW: that call is in hand, and its waits unwind. SAVED:
+// to the code that the running handler interrupted; the handler's own calls wait.
+#define NOTE_BREAK_NEXT   0x01u
+#define NOTE_BREAK_NOW    0x02u
+#define NOTE_BREAK_SAVED  0x04u
 
 // #15: the DEFAULT ACTION of a note -- what happens when nobody catches it.
 // One value per row of `g_known_notes`, so a note's disposition is a property
@@ -773,9 +790,11 @@ bool notes_take_word_valid(u64 take);
 // The SYS_NOTED bodies. notes_noted_restore puts back the user context saved
 // at delivery (NCONT): 0, or -1 when `t` is not in a handler. notes_noted_default
 // takes the note's default action (NDFLT); its STOP and IGNORE dispositions
-// return, but a STOP that another note's death goes before does not.
+// return, but a STOP that another note's death goes before does not. notes_noted_break
+// is NCONT with the promise of NINTR.
 struct exception_context;
 int notes_noted_restore(struct exception_context *ctx, struct Thread *t);
+int notes_noted_break(struct exception_context *ctx, struct Thread *t);
 int notes_noted_default(struct exception_context *ctx, struct Thread *t);
 
 // The WIDENED #811 death predicate (ARCH 8.8.1 + 8.8.2): true iff `t`, on
@@ -804,6 +823,10 @@ bool notes_lets_a_fatal_in(struct Proc *p, const struct Thread *t);
 // close until forced, the kthread join): never a terminate latch. The
 // predicate of sleep_death_only (DEBUG-FS-DESIGN §5g).
 bool thread_group_death_pending(struct Thread *t);
+
+// The same, or a death that some thread of the Proc has committed (ARCH 8.8.2). Commits none
+// itself. The predicate of sleep_brief.
+bool thread_death_decided(struct Thread *t);
 
 // The EL0 fault arm's act on a death a page-in gave up for: thread_die_pending
 // read true and the caller filtered group death, so a death is committed (ARCH
@@ -898,8 +921,14 @@ bool proc_caught_note_eintr_ready(struct Proc *p);
 // ask it, and so does a wait loop whose sleep a producer can keep satisfied
 // (poll's verdict), so the rule has one spelling. A caller that sees true
 // RETURNS -T_E_INTR; it never sleeps again in the same call, where its own claim
-// would unwind every sleep at once.
+// would unwind every sleep at once. A call that NINTR promised not to wait
+// (NOTE_BREAK_NOW) unwinds here too, with no note and no claim.
 bool thread_caught_note_unwinds(struct Thread *t);
+
+// What a system call's entry makes of Thread.note_break: the promise is this call's.
+static inline u8 notes_break_enter(u8 was) {
+    return (u8)((was & NOTE_BREAK_SAVED) | ((was & NOTE_BREAK_NEXT) ? NOTE_BREAK_NOW : 0u));
+}
 
 // =============================================================================
 // Synthetic posters — kernel-internal callers (proc.c::exits, pipe.c write
@@ -929,6 +958,9 @@ void notes_post_pipe(struct Proc *writer);
 // checks: delivers the deliverable notes before the thread re-enters EL0.
 void notes_deliver_at_el0_return(struct exception_context *ctx);
 
+// A death ends the delivery it came upon: gives back what that held off (Thread.note_holds_copies).
+void notes_let_copies(struct Thread *t);
+
 #ifdef KERNEL_TESTS
 // The in-kernel tests' reach into notes.c (.claude/rules/kernel-code.md,
 // "Cross-file declarations"): hooks compiled only with the tests, and
@@ -945,6 +977,8 @@ void notes_tail_unconsume_for_test(struct Proc *p, struct Thread *t, int direct,
                                    const struct Note *n);
 u64  notes_interrupted_mask_for_test(const struct Thread *t);
 void notes_handler_mask_enter_for_test(struct Thread *t, u64 handler_mask);
+// How many held copies off as the last handler's frame was begun, itself among them.
+u32 notes_frame_holds_for_test(void);
 void notes_handler_resets_for_test(struct Proc *p, u32 sn);   // an enum viv_signote
 #endif // KERNEL_TESTS
 

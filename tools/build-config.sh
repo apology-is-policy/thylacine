@@ -254,11 +254,13 @@ bc_apply_fragment() { bc_load_file "$BC_DIR_CONFIGS/fragments/$1.config"; }
 # of its contents leaves out (vote M139, tools/people-image.list): the games' data, which is others'
 # work, the containers and libraries of the gates, and the large payloads that nobody has voted in.
 BC_NOT_FOR_PEOPLE="DEV_ACCOUNTS BOOT_PROBES TESTS TEST_LEVERS READINESS_QUAL PRIVATE_ASYNC_QUAL HALCYON_CONSOLE HALCYON_INTERACTION_QUALIFICATION CHUNK_GITNET CHUNK_GITWF CHUNK_ALPINE CHUNK_QUAKE CHUNK_DUKE3D CHUNK_TOMBRAIDER CHUNK_CLADE CHUNK_CHASE_W2 CHUNK_WEBKIT CHUNK_LIBTESTS CHUNK_AURORA_CFG"
+# And a sanitizer's kernel: with the tests in it that one has fewer random bits in its base (ARCH 6.2).
 bc_not_for_people() {
     local n
     for n in $BC_NOT_FOR_PEOPLE; do
         [[ "$(bc_get "$n")" == n ]] || printf ' %s=n' "$n"
     done
+    [[ "$(bc_get SANITIZE)" == none ]] || printf ' SANITIZE=none'
 }
 # Never lowered or raised for the caller: either way round the image would be another one than was
 # asked for, and one with published passwords must not pass for one without.

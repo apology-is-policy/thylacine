@@ -54,7 +54,7 @@
 // One buffer per Spoor (in aux), 8 KiB cap, FIFO semantics. write
 // appends; read drains from the head. Not registered in the bestiary;
 // used only by these tests. A test takes its pair from test_scratch(), not static
-// storage: every static counts against the kernel image's 8 MiB window.
+// storage: every static counts against the kernel's window (ARCH 6.2).
 // =============================================================================
 
 #define TEST_PIPE_CAP  8192u

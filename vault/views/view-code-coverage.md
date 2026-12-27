@@ -65,18 +65,19 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**819 owned · 34 unowned · 853 files (96% owned) · ~13312 unswept lines.**
+**822 owned · 35 unowned · 857 files (95% owned) · ~13543 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **108 files, ~56079 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **108 files, ~56525 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
 | usr/warp-prove | 1 | 1 | 7733 |
-| usr/pouch-hello | 30 | 13 | 1877 |
+| usr/pouch-hello | 31 | 13 | 1917 |
 | usr/ports | 19 | 5 | 1864 |
 | kernel | 214 | 10 | 1243 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
-| usr/libthyla-rs | 39 | 1 | 196 |
+| usr/libthyla-rs | 40 | 1 | 196 |
+| usr/halcyond | 49 | 1 | 191 |
 | usr/lib | 139 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | usr/tapestryd | 20 | 1 | 2 |
@@ -91,7 +92,6 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56079 li
 | usr/fshalt | 4 | 0 | 0 |
 | usr/gallery | 2 | 0 | 0 |
 | usr/halcyon | 2 | 0 | 0 |
-| usr/halcyond | 48 | 0 | 0 |
 | usr/haul | 6 | 0 | 0 |
 | usr/httpd | 1 | 0 | 0 |
 | usr/https | 1 | 0 | 0 |
@@ -139,14 +139,15 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56079 li
 | usr/warp-prove/src/main.rs | 7733 |
 | usr/ports/gnumake/config.h | 1357 |
 | usr/pouch-hello/pouch-hello-stream.c | 465 |
+| usr/pouch-hello/pouch-hello-pty.c | 296 |
 | kernel/include/thylacine/spinlock.h | 287 |
 | usr/pouch-hello/pouch-hello.c | 277 |
 | kernel/include/thylacine/smp.h | 274 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 262 |
-| usr/pouch-hello/pouch-hello-pty.c | 256 |
 | usr/ports/rust/r1-hello/src/main.rs | 233 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |
+| usr/halcyond/src/ballast.rs | 191 |
 | usr/ports/gnumake/generated/glob.h | 163 |
 | kernel/cpio.c | 154 |
 | usr/pouch-hello/pouch-hello-reentry.c | 133 |

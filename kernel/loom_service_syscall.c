@@ -104,8 +104,9 @@ int loom_private_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
     u64 va = 0;
     bool mapped = false;
     struct AddrSpace *as = p->as;
-    spin_lock(&as->lock);
-    if (vma_find_gap(p, ring_size, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &va) != 0 ||
+    const bool lives = addrspace_lock_change(as);
+    if (!lives ||
+        vma_find_gap(p, ring_size, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &va) != 0 ||
         burrow_map(p, l->ring, va, ring_size, VMA_PROT_RW) != 0) {
         rc = -T_E_NOMEM;
     } else {
@@ -115,7 +116,7 @@ int loom_private_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
         v->flags |= VMA_FLAG_PRIVATE_RING;
         mapped = true;
     }
-    spin_unlock(&as->lock);
+    if (lives) spin_unlock(&as->lock);
     if (!rc) rc = loom_private_start_executor(l, p);
 
     // Everything the caller learns is read before the handle exists: once it is

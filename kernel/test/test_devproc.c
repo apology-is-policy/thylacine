@@ -2833,9 +2833,9 @@ void test_devproc_debug_mem(void) {
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RO_VA, ro_pa, VMA_PROT_READ, false), 0, "map RO page");
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, DEV_VA,  dev_pa, VMA_PROT_RW, true), 0, "map a device leaf");
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, DEV2_VA, dev_pa, VMA_PROT_RW, true), 0, "map a second device leaf");
-    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, exempt, DEVWB_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_WB), 0,
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, NULL, exempt, DEVWB_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_WB), 0,
                    "map the device address behind Normal-WB");
-    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, exempt, DEVNC_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_NC), 0,
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, NULL, exempt, DEVNC_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_NC), 0,
                    "map the device address behind Normal-NC");
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RAMDEV_VA, rw_pa, VMA_PROT_RW, true), 0,
                    "map the RW page behind the Device attribute");
@@ -5192,13 +5192,13 @@ void test_devproc_account_read_gated(void) {
     caller->caps         = CAP_HOSTOWNER;
     denied = true;
     n = devproc_account_read_gated(caller, target, buf, sizeof(buf), &denied);
+    account_refund(a, CLASS_META, 2);       // two pages that nobody has: the ledger's own tests count them
     TEST_ASSERT(!denied && n > 0, "CAP_HOSTOWNER account read allowed");
     TEST_ASSERT(!contains(buf, n, "incarnation: 1\n"), "the target's account, not the boot one");
     TEST_ASSERT(contains(buf, n, "alloc: used 0 reserved 0 limit "), "alloc line");
     TEST_ASSERT(contains(buf, n, "meta: used 8192 reserved 0 limit "), "meta line, in bytes");
     TEST_ASSERT(contains(buf, n, "device: used 0 reserved 0 limit none\n"), "device has no ceiling");
 
-    account_refund(a, CLASS_META, 2);
     caller->state = PROC_STATE_ZOMBIE;
     target->state = PROC_STATE_ZOMBIE;
     proc_free(caller);

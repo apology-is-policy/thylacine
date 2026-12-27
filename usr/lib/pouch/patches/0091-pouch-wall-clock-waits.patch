@@ -56,7 +56,7 @@ diff -ruN a/src/thread/__timedwait.c b/src/thread/__timedwait.c
 diff -ruN a/src/time/clock_nanosleep.c b/src/time/clock_nanosleep.c
 --- a/src/time/clock_nanosleep.c
 +++ b/src/time/clock_nanosleep.c
-@@ -24,6 +24,11 @@
+@@ -25,6 +25,11 @@
  
  #define THYLA_TORPOR_CHUNK_US 3000000000LL /* 50 min, under the 1 h clamp */
  
@@ -68,7 +68,7 @@ diff -ruN a/src/time/clock_nanosleep.c b/src/time/clock_nanosleep.c
  /* 285 years: what a long long holds in nanoseconds. A longer sleep, the usual
   * "for ever", is this long. */
  #define THYLA_SLEEP_MAX_S 9000000000LL
-@@ -64,6 +69,7 @@
+@@ -68,6 +73,7 @@
  	}
  
  	for (;;) {
@@ -76,7 +76,7 @@ diff -ruN a/src/time/clock_nanosleep.c b/src/time/clock_nanosleep.c
  		long long us, left = thyla_left_ns(clk, &dl);
  		unsigned int word = 0;
  		long r;
-@@ -71,7 +77,7 @@
+@@ -75,7 +81,7 @@
  		if (left <= 0) return 0;
  
  		us = (left + 999) / 1000;

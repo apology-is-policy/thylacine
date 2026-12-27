@@ -80,7 +80,8 @@ a function neither the C nor the assembly shows, unless it calls nobody (the ato
 macro writes), a frame set from a register, a function the vectors call that the lists do not name. Values that only `kernel/test/` sets add nothing.
 A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
 path is resolved again once it is joined, and the end of a session ends the one that took its
-place. A row whose number no chain reaches fails: a function on the ring is then missing from it, and
+place, whose cached images then go in the same chain. `ONCE` takes that back below a function that
+holds the session: there each of them is in a chain once at most. A row whose number no chain reaches fails: a function on the ring is then missing from it, and
 the way round ends there. A ring of calls that is gone round and is not in that table at all is
 counted too low, and nothing says so: whoever writes one adds its row.
 
@@ -89,7 +90,8 @@ receiver is one device), `NEVER` (what is not reached below a function: a walk c
 connection), `HELD` (the reference dropped there is not the last). The pipe ends of a pipe mount are in
 no row of `NEVER`: whoever holds the last file of its session closes them, an unmap too. A row that
 keeps nothing out fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
-small kernel of its own, with sums worked out by hand.
+small kernel of its own, with sums worked out by hand, and the search over 400 small graphs beside a
+walk of every chain in them: it leaves out what an answer it has already says is not the deepest.
 
 It needs `llvm-objdump` and `llvm-symbolizer` (`LLVM_PREFIX`) and the `-g` that every kernel build has.
 
@@ -286,7 +288,7 @@ from.
 `/var/lib/corvus/unfounded` where it otherwise gets `corvus-mint`'s two identity files, and no
 recovery phrase is made or logged. `bc_resolve` refuses it beside anything that `BC_NOT_FOR_PEOPLE`
 names (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial
-line on, the bundle that can carry the builder's token, and what the list below leaves out) and changes nothing for the caller. `bc_export` refuses
+line on, the bundle that can carry the builder's token, and what the list below leaves out) and beside a sanitizer's kernel, and changes nothing for the caller. `bc_export` refuses
 it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
 `owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
 Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest, and the

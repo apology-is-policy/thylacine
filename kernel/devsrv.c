@@ -343,8 +343,9 @@ static void srv_say_full(const char *name, u8 name_len) {
     char text[SRV_NAME_MAX + 1];
     for (u8 i = 0; i < name_len; i++) text[i] = name[i];
     text[name_len] = '\0';
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line dl;
-    cons_diag_line_init(&dl);
+    cons_diag_line_init(&dl, bytes, sizeof(bytes));
     cons_diag_line_puts(&dl, "devsrv: no place for the service ");
     cons_diag_line_puts(&dl, text);
     cons_diag_line_puts(&dl, ": all ");

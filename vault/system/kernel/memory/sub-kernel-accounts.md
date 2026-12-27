@@ -79,6 +79,9 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   beside the control, and asks each of them.
 - `account_query3_fill` adds the room of each class, `struct tightest`'s `each`: the figure `look` reads for the levels, and
   for a class that reaches the pool never more than the pool has left. `account.query_v3_has_the_room_of_each_class`.
+  A driver's DMA is on the ledger and not in the pool (`account_unpooled`), so where no limit is set it takes nothing
+  off anybody's room: `account.room_is_not_less_by_what_no_pool_pays` (S29-628; until 2026-12-26 `room` and `headroom`
+  were too small by all of it, 8.6 MiB in a graphical session, and Halcyon refused images there was memory for).
 - A child costs its parent one `CLASS_META` page and the pool one page, until its last
   reference goes.
 
@@ -174,7 +177,8 @@ a reservation: neither can take room that the other saw. It lands under whatever
 holds, `as->lock` in a fault, and that is the one lock the tree lock may be taken under (section 6's
 exception, operator 2026-12-25). A caller that holds any other lock has `account_admit_unlimited`, which takes
 none and refuses where a limit is set (a 9P session's tables, [[sub-kernel-ninep-session]]). One that can do
-without the memory has `account_admit_quiet`, which asks the same and tells nobody of a refusal. The first is also how
+without the memory has `account_admit_quiet`, which asks the same and tells nobody of a refusal. `account_has_room` asks and
+charges nothing, for a caller with something slow to do between the question and the charge (`user_pages_pay`, [[sub-kernel-mm-phys]]). The first is also how
 `account_admit` charges a chain with no limit: with
 preemption off and this CPU's count in `g_admitting` odd, it looks for a limit (`bounded`, a bit a class) and
 charges. `account_set_limits` announces a class's first limit in `bounded`, drops the lock, waits until no CPU
@@ -260,8 +264,7 @@ because the claim walks the chain itself. Its holders are listed in [[sub-kernel
    its room can exceed what its ancestors or the pool have left. What a diorama Proc reaches
    is still to be measured (vote 59).
 5. If an account's creator exits, nobody can change its limits. They stay as they are.
-6. `headroom` can read low: `CLASS_ALLOC` counts DMA blocks outside the pool, against a limit
-   that is the pool. And high, by caveat 4. MM-2 must not admit on it, and its refusal has to
+6. `headroom` can read high, by caveat 4. MM-2 must not admit on it, and its refusal has to
    read every ancestor and the pool.
 7. A DMA create that fails part way releases its blocks' charges through `dma_free_blocks` and the
    rest itself. `HW_FAULT_OOM_LATER` refuses its second block, and

@@ -219,11 +219,11 @@ void mmu_patch_text(void *dst, const void *src, u32 n);
 //      then on, code runs through TTBR1.
 //
 // Per-section permissions (W^X invariant I-12) apply to BOTH mappings —
-// the two L3 tables covering the kernel's 4 MiB region are shared
+// the L3 tables that cover the kernel's window (mmu.c) are shared
 // between TTBR0 and TTBR1. The boot-stack guard page is non-present in
 // the shared L3, so a stack overflow faults via either translation root.
 //
-// `slide` is the KASLR offset (4 MiB-aligned, < 16 GiB), as chosen by
+// `slide` is the KASLR offset (a multiple of the window, < 16 GiB), as chosen by
 // kaslr_init(). Pass 0 to disable KASLR (used for debug builds; not
 // recommended for normal operation).
 //
@@ -433,9 +433,16 @@ void    proc_pgtable_destroy(paddr_t root);
 int mmu_install_user_pte(struct AddrSpace *as, bool exempt,
                          u64 vaddr, paddr_t pa, u32 prot,
                          bool device_memory);
-int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
+// `stock`, here and in mmu_replace_user_pte_attr: where a missing table comes from, paid
+// for (mm/phys.h), or NULL to charge and allocate it.
+struct user_stock;
+int mmu_install_user_pte_attr(struct AddrSpace *as, struct user_stock *stock, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx);
+
+// How many tables an install at `vaddr` would add, less those that one at `prev` would have
+// added too (~0: none went before). Caller holds as->lock.
+u32 mmu_tables_lacking(const struct AddrSpace *as, u64 vaddr, u64 prev);
 
 // mmu_install_user_run installs `n` leaves at consecutive pages from `vaddr`, page i
 // of them on pa[i], with one wait for the other CPUs per table and not per leaf. Every
@@ -453,7 +460,7 @@ int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
 // already maps. Returns 1 when the leaf already is the one asked for, 0 on a
 // replace; with no valid leaf it is mmu_install_user_pte_attr (grows tables,
 // may refuse). The same argument checks, the same -1s.
-int mmu_replace_user_pte_attr(struct AddrSpace *as, bool exempt,
+int mmu_replace_user_pte_attr(struct AddrSpace *as, struct user_stock *stock, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx);
 
@@ -487,20 +494,14 @@ bool mmu_user_pte_admits(struct AddrSpace *as, u64 vaddr, bool write, bool exec)
 long mmu_uninstall_user_range(struct AddrSpace *as,
                               u64 vaddr_start, u64 vaddr_end);
 
-// The same clear WITHOUT the table reclaim (B-1a' audit F9): a table the range
-// empties stays linked at occupancy 0, still charged to `as`, so leaves the
-// caller is about to put back -- addrspace_clone's phase 1, whose every leaf
-// the parent re-faults -- find their tables in place instead of freeing and
-// re-allocating the path per page. An empty linked table is a state the
-// install already tolerates; the next range clear over it, or the space's
-// death, reclaims it.
-long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
-                                          u64 vaddr_start, u64 vaddr_end);
-
 // The same clear for a hold that others wait for, over several ranges: of the leaf tables it
 // empties, `tables` go back at once and the rest stay linked, `kept` the first of them (0:
 // none), for mmu_reclaim_tables. No translation is known to be gone, and no page may be
 // freed, before mmu_clear_end, which waits for the other CPUs once for all.
+//
+// A table that stays has no leaf and is still charged to `as`; an install tolerates it, and the
+// next clear over it, or the space's death, gives it back. So `tables` is 0 where a touch is
+// about to put the leaves back, as after a fork (B-1a' audit F9).
 struct user_clear { u32 tables; bool waits; u64 kept; };
 long mmu_clear_user_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
                           struct user_clear *c);
@@ -564,6 +565,7 @@ long mmu_cross_proc_write(paddr_t pgtable_root, u64 vaddr, const void *src, long
 u64 mmu_kernel_tlbi_operand_for_test(u64 va);
 u64 mmu_kstack_changes_for_test(void);   // maps + unmaps
 u32 mmu_kstack_tables_for_test(void);    // L3 tables made so far
+u64 mmu_translate_for_test(const void *kva, bool write);   // PAR_EL1; bit 0 is the fault
 bool mmu_kva_readable_for_test(const void *kva);
 #endif // KERNEL_TESTS
 

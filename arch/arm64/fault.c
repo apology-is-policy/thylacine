@@ -459,13 +459,27 @@ static inline void copy_page_words(void *dst, const void *src) {
         d[w] = s[w];
 }
 
-static enum fault_result demand_page_locked(struct Proc *p,
-                                            const struct fault_info *fi,
-                                            struct file_fault_req *freq) {
-    // 1. VMA lookup.
-    struct Vma *vma = vma_lookup(p, fi->vaddr);
-    if (!vma)                            return FAULT_UNHANDLED_USER;
+// A page for a touch, zeroed: charged and allocated here, or with `stock` from a commit's
+// (mm/phys.h). `own` and the way back as there; the way back is for one that is still zero.
+static struct page *touch_page_new(struct Proc *p, struct user_stock *stock, bool own) {
+    if (stock) return user_stock_take(stock, own);
+    if (own && !proc_page_charge(p, 1)) return NULL;
+    struct page *pg = alloc_user_pages(0, KP_ZERO, proc_resource_exempt(p));
+    if (!pg && own) proc_page_uncharge(p, 1);
+    return pg;
+}
 
+static void touch_page_back(struct Proc *p, struct user_stock *stock, struct page *pg) {
+    if (stock) { user_stock_put(stock, pg, true); return; }
+    free_pages(pg, 0);
+    proc_page_uncharge(p, 1);
+}
+
+// The touch `fi` of the mapping it falls in. `stock` is a commit's, or NULL.
+static enum fault_result demand_vma_locked(struct Proc *p, struct Vma *vma,
+                                           const struct fault_info *fi,
+                                           struct file_fault_req *freq,
+                                           struct user_stock *stock) {
     // 2. Permission check vs fault type.
     //    - Write fault → VMA must permit WRITE.
     //    - Instruction fault → VMA must permit EXEC.
@@ -700,7 +714,7 @@ static enum fault_result demand_page_locked(struct Proc *p,
                     // concurrent exit in the other address space from driving the
                     // count to zero and freeing the page we are reading from
                     // (cow.tla::BUGGY_TEARDOWN_NO_PIN).
-struct page *priv = alloc_user_pages(0, KP_ZERO, proc_resource_exempt(p));
+struct page *priv = touch_page_new(p, stock, false);
                     if (!priv) return FAULT_UNHANDLED_USER;  // graceful per-Proc OOM
 
                     copy_page_words((void *)pa_to_kva(page_to_pa(priv)),
@@ -760,15 +774,11 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         // fails the fault here -> the caller proc_fault_terminates (graceful OOM,
         // never a box extinction -- I-32; the same backstop the eager attach gives at
         // attach time, moved to fault time for the free reservation).
-        if (!proc_page_charge(p, 1))
-            return FAULT_UNHANDLED_USER;
         // The page itself is the user pool's charge (alloc_user_pages): the
         // machine-wide bound is decided at the allocation and returns at the free.
-        struct page *newpg = alloc_user_pages(0, KP_ZERO, proc_resource_exempt(p));
-        if (!newpg) {
-            proc_page_uncharge(p, 1);
-            return FAULT_UNHANDLED_USER;    // OOM -> graceful per-Proc terminate
-        }
+        // A commit's page has both charges already.
+        struct page *newpg = touch_page_new(p, stock, true);
+        if (!newpg) return FAULT_UNHANDLED_USER;
         // LINEAGE L-4b: entry site 2 of 3. ESTABLISH the COW share while newpg
         // is still private to this fault -- a page fresh from the buddy carries
         // its previous owner's count, and the two paths below that free newpg
@@ -799,16 +809,16 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         // node OOM installs nothing and takes the same graceful per-Proc
         // terminate as a refused page.
         struct page *winner = NULL;
-        int irc = pagemap_install(&v->pm, &v->lock, slot, newpg, p->as,
-                                  proc_resource_exempt(p), &winner);
+        int irc = stock
+            ? pagemap_install_from(&v->pm, &v->lock, slot, newpg, stock, &winner)
+            : pagemap_install(&v->pm, &v->lock, slot, newpg, p->as,
+                              proc_resource_exempt(p), &winner);
         if (irc < 0) {
-            free_pages(newpg, 0);
-            proc_page_uncharge(p, 1);
+            touch_page_back(p, stock, newpg);
             return FAULT_UNHANDLED_USER;    // node OOM / cap hit -> graceful per-Proc terminate
         }
         if (irc == 1) {
-            free_pages(newpg, 0);           // a sibling won: free OUTSIDE v->lock (leaf order)
-            proc_page_uncharge(p, 1);       // we double-charged; give it back
+            touch_page_back(p, stock, newpg);   // a sibling won: back, with its charge, outside v->lock
         } else {
             winner = newpg;                 // we win -- the Burrow owns newpg now
         }
@@ -888,10 +898,20 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         mair_idx      = MAIR_IDX_NORMAL_WB;
         break;                              // -> step-5 PTE install at vma->prot
     }
-    case BURROW_TYPE_WATERHOLE:
-        // Every leaf was installed with the mapping, and nothing takes one from
-        // under it (burrow_map_waterhole), so step 2b answered any access the prot
-        // admits.
+    case BURROW_TYPE_WATERHOLE: {
+        // Every leaf is there when the call that maps it returns (burrow_fill_waterhole),
+        // and step 2b answers an access that finds it. An unmap takes them out ahead of its
+        // hold, but for one in each table (leaves_go_in): so one that is touched in between
+        // comes back into a table that is there, and needs no memory.
+        struct Burrow *v = vma->burrow;
+        spin_lock(&v->lock);
+        struct page *there = pagemap_get(&v->pm, (size_t)(burrow_byte_off / PAGE_SIZE));
+        spin_unlock(&v->lock);
+        if (!there) extinction("a waterhole with a page missing");
+        page_pa  = page_to_pa(there);
+        mair_idx = MAIR_IDX_NORMAL_WB;
+        break;
+    }
     case BURROW_TYPE_INVALID:
     default:
         return FAULT_UNHANDLED_USER;
@@ -913,9 +933,9 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         g_cow_copy_probe_for_test(p, cow_release);
 #endif
     int rc = cow_replace
-           ? mmu_replace_user_pte_attr(p->as, proc_resource_exempt(p),
+           ? mmu_replace_user_pte_attr(p->as, stock, proc_resource_exempt(p),
                                        page_va, page_pa, install_prot, mair_idx)
-           : mmu_install_user_pte_attr(p->as, proc_resource_exempt(p),
+           : mmu_install_user_pte_attr(p->as, stock, proc_resource_exempt(p),
                                        page_va, page_pa, install_prot, mair_idx);
     if (rc != 0) vma_leaves_refund_in(p->as, vma, 1);
     // B-1a' audit F12: the copy's original is released only now, when no leaf
@@ -927,6 +947,20 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
     if (rc < 0)                          return FAULT_UNHANDLED_USER;
 
     return FAULT_HANDLED;
+}
+
+static enum fault_result demand_page_locked(struct Proc *p,
+                                            const struct fault_info *fi,
+                                            struct file_fault_req *freq) {
+    // 1. VMA lookup.
+    struct Vma *vma = vma_lookup(p, fi->vaddr);
+    return vma ? demand_vma_locked(p, vma, fi, freq, NULL) : FAULT_UNHANDLED_USER;
+}
+
+bool userland_put_in(struct Proc *p, struct Vma *vma, u64 vaddr, struct user_stock *stock) {
+    const struct fault_info fi = { .vaddr = vaddr, .is_write = true };
+    struct file_fault_req none = { 0 };     // for a file's page, which `vma` has not
+    return demand_vma_locked(p, vma, &fi, &none, stock) == FAULT_HANDLED;
 }
 
 // P3-Dc: userland_demand_page — VMA → BURROW → PTE install pipeline.
@@ -1551,8 +1585,21 @@ static enum fault_result demand_page_one(struct Proc *p,
     struct file_fault_req freq = {0};
     struct Thread *ft = current_thread();
     freq.no_page_in = ft && ft->preempt_count != 0u;   // before as->lock adds to it
+    // The space stands still while a fork copies it (ARCH 6.5): a leaf put back in the
+    // middle would let every thread store to a page the child has already. A faulter that
+    // may not sleep is refused, as for a page-in, and one that is to die does not wait.
+    bool waited = false;
     spin_lock(&p->as->lock);
+    if (p->as->copying) {
+        if (freq.no_page_in) {
+            spin_unlock(&p->as->lock);
+            return FAULT_UNHANDLED_USER;
+        }
+        if (!addrspace_await_copy(p->as)) return FAULT_UNHANDLED_USER;
+        waited = true;
+    }
     enum fault_result r = demand_page_locked(p, fi, &freq);
+    if (waited) addrspace_rest_from_copies(p->as);
     spin_unlock(&p->as->lock);
 
     if (freq.needed)
