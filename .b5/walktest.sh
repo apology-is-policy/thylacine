@@ -26,7 +26,7 @@ runs=()
 run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | replaces-*) kinds=fresh;; leaves-on) kinds=kept;; esac # their server gives a page once
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | replaces-*) kinds=fresh;; leaves-on) kinds=kept;; esac # their server gives a page once
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -229,6 +229,14 @@ back!= =>
 later!=700 => 
 js=location.replace('$web/v.html') => ~v - - \| web/v.html \| - \| 2/2( \(did not load, [0-9]+\))?
 STEPS
+# It comes into the place of another one just when its user goes back, and nothing comes from there.
+run crosses <<STEPS
+open=$web/once-cr.html => once-cr - - | web/once-cr.html | - | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+js!=location.replace('$web/v.html') => 
+later!=150 => 
+back => v - - | web/v.html | - | 2/2 (did not load, 102)
+STEPS
 # And when it is left for a new address: it is kept under its own entry, and comes back as it was.
 run leaves-on <<STEPS
 open=$web/once-lv-slow.html => once-lv-slow - - | web/once-lv-slow.html | - | 1/1
@@ -314,12 +322,12 @@ back => makes: registered | /one/taken.html?makes# | /one/ | 1/2
 forward => came: here | web/taken.html?came# | - | 2/2 (said lends: sent) || came: here | web/taken.html?came# | - | 2/2
 STEPS
 # The user leaves the website's page for a local one that cannot be loaded, and goes back to an item that names a Blob: the process that was for the local
-# one does not show it.
+# one does not show it, and does not even ask for it.
 run lends-late --taken <<STEPS
 open=$L?makes#then=relends&$its => relends: sent | web/taken.html?came# | - | 2/2
 crash => ~.* \(the page's process ended\)
 open=file://$two/none.html => ~.*\(did not load.*
-go=0 => ~.*\(did not load.*
+go=0 => ~\s*\| about:blank \| /two/ \| 2/2 \(did not load, 101\)
 STEPS
 # A Blob's name is the one of its page, and nobody gives it to another: neither while it lives nor when its page has ended.
 run names --taken <<STEPS
