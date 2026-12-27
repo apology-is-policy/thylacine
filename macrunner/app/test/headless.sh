@@ -112,7 +112,10 @@
 #            place, and three on the mouse, the motion, the press and the release.
 # The window opens three times more, for three seconds each.
 #
+# The size and capture legs need a screen with room for a window of 1280x800 points.
+#
 #   macrunner/app/test/headless.sh       exit 0 pass, 1 fail, 77 skipped (not macOS, or no D-Bus display)
+#   macrunner/app/test/headless.sh real  one leg of its own, with real keys (real_leg below); 77 anywhere but on GitHub's Macs
 #   THYLACINE_QEMU=<qemu-system-aarch64>  the QEMU to attach to (default: the one on PATH)
 #   THYLACINE_MAC_APP=<binary>            the app (default: target/release/thylacine-mac of this crate)
 set -u
@@ -155,7 +158,10 @@ want+='alt down;alt up;at 320,240;'                  # Option whose release neve
 want+='shift down;shift up;'                             # Shift likewise, by a click over the bar
 want+='ctrl down;ctrl up;'                             # Control likewise, by a scroll over the bar
 want+='d down;d up;'                             # D through NSApplication
-want+='meta_l down;d down;d up;meta_l up;' # D under Command
+want+='meta_l down;d down;d up;'        # D under Command
+want+='grave_accent down;grave_accent up;' # the grave accent under Command, which AppKit keeps to itself
+want+='j down;j up;'                    # J under Command and Shift, once: with Command alone an item of the app's menu has it, and with Control as well it is not taken
+want+='meta_l up;'
 want+='at 320,240 press left;release left;'                      # left down when the app leaves: let go of on the way out
 lines=$(printf %s "$want" | tr -cd ';' | wc -c | tr -d ' ')
 
@@ -330,6 +336,8 @@ leg() {
         grep -q "^scripted: $what over the bar let go of the modifier\$" app.out \
             || { echo "$name: FAIL: $what over the bar did not let go of a modifier whose release never came ($(grep "^scripted: $what" app.out))"; rc=1; }
     done
+    [ "$(grep -c "^scripted: the menu's own item\$" app.out)" = 1 ] && ! grep -e '^scripted: J with Command' -e '^scripted: AppKit was asked' app.out \
+        || { echo "$name: FAIL: a key under Command is not where it belongs: the app's menu first, then the guest"; rc=1; }
     grep -q "pixels $pixels" app.out || { echo "$name: FAIL: the app did not take the '$pixels' path ($(grep '^finish' app.out))"; rc=1; }
     grep -q 'pointer 3x2 hot 1,1 shown$' app.out || { echo "$name: FAIL: the Mac's pointer did not take the image that was defined ($(grep '^finish' app.out))"; rc=1; }
     if python3 - app-pointer.ppm <<'PY' >> app.out 2>&1
@@ -787,6 +795,32 @@ PY
     return $rc
 }
 
+# real_leg: real keys, pressed by a program of its own (realkeys.swift) with the app in front, in a bundle that has
+# been given no right. Command with the grave accent and Shift-Command-Q are the guest's, and no window of macOS's
+# comes up. With the app gone the same chord brings Log Out's question, so the leg knows that its keys are real
+# and that macOS listens for them.
+real_leg() {
+    [ "${GITHUB_ACTIONS:-}" = true ] || { echo "real: SKIP: Shift-Command-Q is pressed, which logs a person out: only on GitHub's Macs"; return 77; }
+    local d=$repo/build/macrunner-app-test/real b rc=0 got want
+    rm -rf "${d:?}"; mkdir -p "$d/Thylacine.app/Contents/MacOS" && cd "$d" || return 1
+    b=$d/Thylacine.app
+    cp "$here/../Info.plist" "$b/Contents/" && cp "$app" "$b/Contents/MacOS/Thylacine" && codesign --force --sign - "$b" 2> /dev/null \
+        && swiftc -o realkeys "$here/realkeys.swift" || { echo "real: FAIL: no bundle, or no hand"; return 1; }
+    start_qemu real || return 1
+    open -n "$b" --args --attach "$d/q.sock" --exit-after 24; sleep 5
+    ./realkeys a h+command '`+command' q+command+shift > with.out 2>&1
+    pkill -x Thylacine; sleep 2; got=$(seen 640 480); quit_qemu
+    ./realkeys q+command+shift > without.out 2>&1
+    want='a down;a up;meta_l down;h down;h up;meta_l up;meta_l down;grave_accent down;grave_accent up;meta_l up;'
+    want+='meta_l down;shift down;q down;q up;shift up;meta_l up;'
+    [ "$got" = "$want" ] || { echo "real: FAIL: input differs"; echo "  got:  $got"; echo "  want: $want"; rc=1; }
+    [ "$(grep -c ': front Thylacine, new windows $' with.out)" = 4 ] || { echo "real: FAIL: something else came to the front"; cat with.out; rc=1; }
+    grep -q 'new windows .*loginwindow:' without.out || { echo "real: FAIL: without the app the chord does not log out, so this says nothing"; cat without.out; rc=1; }
+    [ $rc -ne 0 ] || echo "real: Command's keys, Shift-Command-Q among them, are the guest's while the app is in front, and Log Out's without it"
+    return $rc
+}
+
+if [ "${1:-}" = real ]; then real_leg; exit; fi
 rc=0
 pixels="mapped";          leg map || rc=1
 pixels="in the messages"; leg in-band THYLACINE_NO_MAP=1 || rc=1

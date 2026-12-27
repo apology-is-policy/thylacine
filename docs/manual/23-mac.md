@@ -56,6 +56,21 @@ Whoever can run a program in the session can read the Mac's clipboard this way, 
 
 The app does not connect the guest to servers that listen only on the Mac's own loopback address, `127.0.0.1`. Such servers commonly accept every request without asking who sent it. Use a shared folder to exchange files. A server that must be reached from the guest has to listen on the Mac's network address, where other computers on that network can reach it too unless the Mac's firewall prevents it.
 
+### Press the Super key
+
+In the app the Mac's Command key is Super, and its Option key is Alt. Super+H, which opens a shell in a new pane of Halcyon, is Command-H, and Super+Shift+Q, which closes a tile, is Shift-Command-Q. While the app's window has the keyboard, that shortcut does not log you out of the Mac.
+
+The app keeps three shortcuts: Command-Q quits, Control-Command-F enters and leaves full screen, and Control-Command-G captures the pointer. Command together with Control or Option stays the Mac's, as in every app; Option-Command-Escape still opens the window to force an app to quit.
+
+macOS takes a few shortcuts before any app sees them, so they do not reach Halcyon:
+
+| Shortcut | On the Mac | In Halcyon |
+| --- | --- | --- |
+| Command-Tab, Shift-Command-Tab | changes to another app | next or previous tile of a stack |
+| Shift-Command-3, 4 and 5 | takes a picture of the screen | moves the tile to workspace 3, 4 or 5 |
+
+A click on a tile's header shows that tile of a stack as well. To have the other three in Halcyon, turn off the screenshot shortcuts of the Mac in **System Settings**, under **Keyboard**, **Keyboard Shortcuts**.
+
 ### Read the system's log
 
 The programs that make up the system report in a log what they do: a service that starts, a login that failed, and the reason. A program that a user starts can write to the log too, unless it runs confined, and a line does not name the program that wrote it. The screen does not show the log. The app keeps it on the Mac in `~/Library/Logs/Thylacine/console.log`, readable by the Mac's user alone. The app starts a new file with each run, and when a file has reached 4 MiB. The file before it is `console.log.old` in the same folder.
