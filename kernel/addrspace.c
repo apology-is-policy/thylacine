@@ -309,6 +309,11 @@ static void copy_hold_ends(struct AddrSpace *as) {
     as->copy_holds--;
 }
 
+#ifdef KERNEL_TESTS
+static u32 g_copy_waits;
+u32 addrspace_copy_waits_for_test(void) { return __atomic_load_n(&g_copy_waits, __ATOMIC_RELAXED); }
+#endif
+
 // Out of line: a page fault comes here from the deepest frames there are.
 //
 // Whoever waits holds copies off, so the next one begins only when this thread has had the
@@ -329,6 +334,9 @@ bool addrspace_await_copy(struct AddrSpace *as) {
             continue;
         }
         as->copy_holds++;
+#ifdef KERNEL_TESTS
+        (void)__atomic_fetch_add(&g_copy_waits, 1u, __ATOMIC_RELAXED);
+#endif
         t->stop_unwinds = true;
         lives = copy_sleep(as) || t->stop_unwound;
         t->stop_unwinds = t->stop_unwound = false;

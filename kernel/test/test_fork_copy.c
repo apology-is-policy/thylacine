@@ -318,6 +318,7 @@ static bool fc_linux_handler(struct Proc *p) {
 }
 static struct exception_context *g_fc_frame;
 static u64 g_fc_enters;
+static u32 g_fc_note_waits;                                     // for copies, of the last note
 static bool fc_a_note(struct Proc *p, bool over) {
     struct Thread *t = current_thread();
     struct exception_context ctx;
@@ -330,9 +331,11 @@ static bool fc_a_note(struct Proc *p, bool over) {
     t->note_call_x0 = 5u;
     if (notes_post(p, NOTE_NAME_USR1, 0u, NULL, true) != 0) return false;
     if (g_fc.given) proc_caught_note_wake(p);
+    const u32 waits = addrspace_copy_waits_for_test();
     irq_state_t s = spin_lock_irqsave(NULL);    // the tail runs masked (#713)
     notes_deliver_at_el0_return(&ctx);
     spin_unlock_irqrestore(NULL, s);
+    g_fc_note_waits = addrspace_copy_waits_for_test() - waits;
     u32 w = 0;
     const bool entered = ctx.elr == g_fc_enters && ctx.sp < g_fc.va + 3 * PAGE_SIZE && uaccess_load_u32(ctx.sp, &w) == 0;
     if (p->phenotype != PHENO_LINUX && w != 0x31727375u) return false;          // "usr1"
@@ -860,17 +863,18 @@ void test_fork_copy_a_stop_behind_the_wait(void) {
 // ---------------------------------------------------------------------------
 // Notes, one after another, beside siblings on other CPUs that fork without a pause: the next
 // fork is asked for before the last has ended. A note waits for the copy it finds and for no
-// other, though its thread lets the lock go between the wait and the frame.
-#define FC_NOTES 100u
+// other, though its thread lets the lock go between the wait and the frame. Counted by its waits:
+// forks go on ending while nobody waits, and the host may take this thread's CPU away there.
+#define FC_NOTES 400u
 #define FC_KIDS  8u
-static struct { volatile bool stop; volatile u32 forks, left, failed; } g_fc_storm;
+static struct { volatile bool stop; volatile u32 left, failed; } g_fc_storm;
 static void fc_storms(void *arg) {
     struct Proc *p = (struct Proc *)arg;
     while (!__atomic_load_n(&g_fc_storm.stop, __ATOMIC_ACQUIRE)) {
         struct AddrSpace *kid[FC_KIDS];
         for (u32 i = 0; i < FC_KIDS; i++) {
             kid[i] = addrspace_clone(p->as, true);
-            __atomic_fetch_add(kid[i] ? &g_fc_storm.forks : &g_fc_storm.failed, 1u, __ATOMIC_RELEASE);
+            if (!kid[i]) __atomic_fetch_add(&g_fc_storm.failed, 1u, __ATOMIC_RELEASE);
         }
         for (u32 i = 0; i < FC_KIDS; i++) if (kid[i]) addrspace_unref(kid[i]);
     }
@@ -884,7 +888,7 @@ static const char *fc_beside_forks(struct Proc *p) {
     const unsigned home = smp_cpu_idx_self(), cpus = smp_cpu_online_count();
     const char *err = NULL;
     g_fc_storm.stop = false;
-    g_fc_storm.forks = g_fc_storm.left = g_fc_storm.failed = 0;
+    g_fc_storm.left = g_fc_storm.failed = 0;
     if (!fc_handler(p)) return "fixture: a handler";
     me->cpu_pinned = true;
     for (unsigned i = 1; i < cpus && i < 3u && !err; i++) {
@@ -897,11 +901,9 @@ static const char *fc_beside_forks(struct Proc *p) {
     u32 met = 0, most = 0;
     for (u32 i = 0; i < FC_NOTES && !err; i++) {
         if (!fc_until(fc_copying)) { err = "fixture: a fork copies"; break; }
-        const u32 before = __atomic_load_n(&g_fc_storm.forks, __ATOMIC_ACQUIRE);
-        met += fc_copying();
         if (!fc_note(p)) err = "each note is delivered";
-        const u32 ended = __atomic_load_n(&g_fc_storm.forks, __ATOMIC_ACQUIRE) - before;
-        if (ended > most) most = ended;
+        met += g_fc_note_waits != 0;
+        if (g_fc_note_waits > most) most = g_fc_note_waits;
         me->in_handler = false;
         me->note_mask  = me->note_saved_mask;
     }
@@ -912,8 +914,7 @@ static const char *fc_beside_forks(struct Proc *p) {
     if (!calm)                 return "fixture: the forks end";
     if (g_fc_storm.failed)     return "fixture: every fork is made";
     if (met < FC_NOTES / 2u)   return "fixture: the notes meet copies";
-    // The copy it found, and one more whose thread had yet to count itself.
-    if (most > 2u + 1u)        return "a note waits for one copy, however many follow";
+    if (most > 1u)             return "a note waits for one copy, however many follow";
     return p->as->copy_holds ? "nobody holds copies off when all of it is over" : NULL;
 }
 void test_fork_copy_notes_beside_forks(void) {
