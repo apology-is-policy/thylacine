@@ -659,246 +659,246 @@ key 28 13 0
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 shot at5.png
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 shot at15.png
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 shot at30.png
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 shot at60.png
 STEPS
 run "pb-$i" "$bank/late?900" <<STEPS
@@ -913,246 +913,246 @@ key 105 0 4
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 shot at5.png
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 shot at15.png
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 shot at30.png
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 sleep 200
 losses! x
 loading! 2
-sh echo "PAGE $PAGE $(date +%H:%M:%S.%3N)"
+sh echo "PAGE \$PAGE \$(date +%H:%M:%S.%3N)"
 shot at60.png
 STEPS
 done

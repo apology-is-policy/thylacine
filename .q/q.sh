@@ -5,6 +5,7 @@ for f in $(find prog -name '*.zst'); do zstd -q -d $f -o $(basename ${f%.zst}); 
 (sudo apt-get update -qq; sudo apt-get install -y -qq libgles2 libegl1 libharfbuzz-icu0 fonts-dejavu-core) > apt.out 2>&1 || tail -n 5 apt.out
 sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
 ONLY="pl-1 pb-1" bash $h/windowtest.sh $w/boosty $w/boosty $w/o > o.txt 2>&1
+tail -n 4 o.txt | cut -c1-200
 for r in pl-1 pb-1; do echo "=== $r"; python3 - $w/o/$r.out <<'PY'
 import sys,re
 last=None; n=0; loss=load=''
